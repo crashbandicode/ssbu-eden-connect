@@ -266,6 +266,10 @@ impl Control {
     pub fn close_station(&mut self) -> Result<(), u32> {
         self.transition(State::Initialized)
     }
+    pub fn close_ap(&mut self)->Result<(),u32>{
+        if self.state==State::Created {self.destroy()?;}
+        self.transition(State::Initialized)
+    }
     pub fn open_ap(&mut self) -> Result<(), u32> {
         self.transition(State::AccessPoint)
     }

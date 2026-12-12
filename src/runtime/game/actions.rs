@@ -123,7 +123,7 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session)->Result<(),&'s
         let rc=match action.data{
             Data::Plain=>match action.index{
                 0=>{c.initialize();Ok(())},8=>c.open_station(),9=>l.service.close_station(),
-                12=>l.service.disconnect(),22=>c.open_ap(),23=>c.close_station(),26=>c.destroy(),_=>Err(BAD_STATE)
+                12=>l.service.disconnect(),22=>c.open_ap(),23=>c.close_ap(),26=>c.destroy(),_=>Err(BAD_STATE)
             },
             Data::Advert(a,n)=>c.set_advertise_data(&a[..n]),
             Data::Create(n)=>c.create_with_advert(n),
@@ -136,6 +136,15 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session)->Result<(),&'s
             }
         };
         if let Err(rc)=rc{event(&format!("control_action_failed import={} rc={rc:#x}",action.index));return Err("control_error");}
+        // Drain destroys and syncs before a later action can reuse their slots.
+        if matches!(client,Session::Host(..)){
+            let mut sent=true;
+            l.service.worker.control.host_updates(|m|{
+                let mut buf=[0;15+0x480];
+                if let Some(n)=m.write(&mut buf){sent &=client.send_room(&buf[..n]);}
+            });
+            if !sent {return Err("send_failed");}
+        }
         l.observe();
         if action.index==25{PREVIEW.get().unwrap().created_applied.store(QUEUE.get().unwrap().consumed(),Release);}
         // Preserve wire order across a queued Disconnect, Close and Finalize.

@@ -116,7 +116,7 @@ mod tests {
         let q=Incoming::default();
         let mut producer=Producer::default();
         let from=SocketAddrV4::new(Ipv4Addr::LOCALHOST,1);
-        for data in [b'a',b'b'] {assert!(producer.deliver(&q,1,from,&[data]));}
+        for data in *b"ab" {assert!(producer.deliver(&q,1,from,&[data]));}
         assert!(producer.deliver(&q,2,from,b"c"));
         assert_eq!(producer.purged,2);
         let mut out=[0xff;2];
