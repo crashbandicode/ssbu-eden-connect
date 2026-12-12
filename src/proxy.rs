@@ -5,6 +5,32 @@ use std::net::SocketAddrV4;
 pub const MAX_UDP: usize = 65535 - 20 - 8;
 const HEADER: usize = 21;
 
+/// Single, sized Zstandard frame sent by Eden. Worker-only: `out` is worker
+/// scratch; nothing may publish it until the size, tail and checksum agree.
+pub fn decode_frame(mut frame: &[u8], out: &mut [u8]) -> Option<usize> {
+    use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
+    use std::io::Read;
+    // With neither a single segment nor a content-size field, 0 is unknown,
+    // not an empty datagram. The decoder reports zero for both cases.
+    if frame.get(4)? & 0xe0 == 0 { return None; }
+    let mut decoder = FrameDecoder::new();
+    decoder.set_max_window_size(65536);
+    decoder.init(&mut frame).ok()?;
+    let len = usize::try_from(decoder.content_size()).ok()?;
+    if len > MAX_UDP || len > out.len() { return None; }
+    let mut written = 0;
+    while !decoder.is_finished() {
+        decoder.decode_blocks(&mut frame, BlockDecodingStrategy::UptoBlocks(1)).ok()?;
+        let end = written + decoder.can_collect();
+        if end > len { return None; }
+        decoder.read_exact(&mut out[written..end]).ok()?;
+        written = end;
+    }
+    if !frame.is_empty() || written != len || decoder.get_checksum_from_data()
+        .is_some_and(|sum| Some(sum) != decoder.get_calculated_checksum()) { return None; }
+    Some(written)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Route {
     pub from: SocketAddrV4,
@@ -82,6 +108,22 @@ mod tests {
     unsafe extern "C" {
         fn ZSTD_getFrameContentSize(src: *const u8, len: usize) -> u64;
         fn ZSTD_decompress(dst: *mut u8, cap: usize, src: *const u8, len: usize) -> usize;
+        fn ZSTD_compress(dst: *mut u8, cap: usize, src: *const u8, len: usize, level: i32) -> usize;
+    }
+    #[test]
+    fn libzstd_frames_decode_to_exact_datagrams() {
+        let mut compressed = vec![0; MAX_UDP + 512];
+        let mut out = vec![0; MAX_UDP];
+        for size in [0, 1, 255, 256, 4096, MAX_UDP] {
+            let data: Vec<_> = (0..size).map(|i| (i % 37) as u8).collect();
+            let n = unsafe { ZSTD_compress(compressed.as_mut_ptr(), compressed.len(), data.as_ptr(), size, 3) };
+            assert!(n < compressed.len());
+            assert_eq!(decode_frame(&compressed[..n], &mut out), Some(size));
+            assert_eq!(&out[..size], data);
+            assert_eq!(decode_frame(&compressed[..n-1], &mut out), None);
+            assert_eq!(decode_frame(&compressed[..n+1], &mut out), None);
+            if size > 0 { assert_eq!(decode_frame(&compressed[..n], &mut out[..size-1]), None); }
+        }
     }
     #[test]
     fn stock_decoder_reads_explicit_size_and_payload() {
