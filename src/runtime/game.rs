@@ -168,7 +168,14 @@ pub(super) fn install() -> Result<(), &'static str> {
         patching::Patch,
     };
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
-    let orig = crate::imports::qualify().map_err(|_| "guest_import_guard")?;
+    let orig = crate::imports::qualify().map_err(|(i, why)| {
+        let s = &crate::imports::GUEST[i];
+        event(&format!(
+            "guard import={:?} plt={:#x} slot={:#x} main={base:#x} {why:x?}",
+            s.symbol, s.plt, s.slot
+        ));
+        "unavailable: guard"
+    })?;
     let funcs: [unsafe extern "C" fn(); 22] = [
         init,
         fini,

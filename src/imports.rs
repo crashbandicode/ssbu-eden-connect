@@ -9,18 +9,21 @@ pub struct Import {
 }
 impl Import {
     pub fn guarded(&self, live: &[u32; 16]) -> bool {
-        live.as_chunks::<4>().0.iter().enumerate().all(|(i, w)| {
-            let pc = self.plt + 16 * i;
-            let slot = self.slot + 8 * i;
-            let pages = ((slot >> 12) as i64 - (pc >> 12) as i64) as u32;
-            let imm = (slot & 0xfff) as u32;
-            *w == [
-                0x90000010 | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5),
-                0xf9400211 | ((imm >> 3) << 10),
-                0x91000210 | (imm << 10),
-                0xd61f0220,
-            ]
-        })
+        live.iter()
+            .enumerate()
+            .all(|(i, w)| *w == self.expected_word(i))
+    }
+    fn expected_word(&self, index: usize) -> u32 {
+        let pc = self.plt + 16 * (index / 4);
+        let slot = self.slot + 8 * (index / 4);
+        let pages = ((slot >> 12) as i64 - (pc >> 12) as i64) as u32;
+        let imm = (slot & 0xfff) as u32;
+        [
+            0x90000010 | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5),
+            0xf9400211 | ((imm >> 3) << 10),
+            0x91000210 | (imm << 10),
+            0xd61f0220,
+        ][index % 4]
     }
 }
 macro_rules! import {
@@ -57,25 +60,75 @@ pub const GUEST:[Import;22]=[
     import!(0x39c0b20,0x529f470,c"_ZN2nn6socket5CloseEi"),
 ];
 
+#[derive(Debug, PartialEq)]
+pub enum Rejected {
+    Window {
+        word: usize,
+        expected: u32,
+        found: u32,
+    },
+    Lookup {
+        rc: u32,
+    },
+    Slot {
+        expected: usize,
+        found: usize,
+    },
+}
+impl Import {
+    // Preserve the order: qualify code before resolving or accessing the slot.
+    pub fn target(
+        &self,
+        words: &[u32; 16],
+        resolve: impl FnOnce() -> (u32, usize),
+        load: impl FnOnce() -> usize,
+    ) -> Result<usize, Rejected> {
+        if !self.guarded(words) {
+            let i = (0..16)
+                .find(|&i| words[i] != self.expected_word(i))
+                .unwrap();
+            return Err(Rejected::Window {
+                word: i,
+                expected: self.expected_word(i),
+                found: words[i],
+            });
+        }
+        let (rc, target) = resolve();
+        if rc != 0 || target == 0 {
+            return Err(Rejected::Lookup { rc });
+        }
+        let found = load();
+        if found != target {
+            return Err(Rejected::Slot {
+                expected: target,
+                found,
+            });
+        }
+        Ok(target)
+    }
+}
 #[cfg(target_os = "switch")]
-pub fn qualify() -> Result<[usize; 22], &'static CStr> {
+pub fn qualify() -> Result<[usize; 22], (usize, Rejected)> {
     use skyline::{
         hooks::{getRegionAddress, Region},
         nn,
     };
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
     let mut originals = [0; 22];
-    for (site, original) in GUEST.iter().zip(&mut originals) {
+    for (i, (site, original)) in GUEST.iter().zip(&mut originals).enumerate() {
         let words = unsafe { &*((base + site.plt) as *const [u32; 16]) };
-        if !site.guarded(words) {
-            return Err(site.symbol);
-        }
-        unsafe { nn::ro::LookupSymbol(original, site.symbol.as_ptr().cast()) };
-        if *original == 0
-            || unsafe { ((base + site.slot) as *const usize).read_volatile() } != *original
-        {
-            return Err(site.symbol);
-        }
+        *original = site
+            .target(
+                words,
+                || {
+                    let mut addr = 0;
+                    let rc =
+                        unsafe { nn::ro::LookupSymbol(&mut addr, site.symbol.as_ptr().cast()) };
+                    (rc as u32, addr)
+                },
+                || unsafe { ((base + site.slot) as *const usize).read_volatile() },
+            )
+            .map_err(|e| (i, e))?;
     }
     Ok(originals)
 }
@@ -83,6 +136,50 @@ pub fn qualify() -> Result<[usize; 22], &'static CStr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Replay input is extracted from the owned 13.0.5 main and SDK, never
+    /// included in a distributed NRO or a public test fixture.
+    #[test]
+    #[ignore = "requires private dump stream; run explicitly on gate host"]
+    fn replay_stock_imports() {
+        use std::io::Read;
+        let mut input = Vec::new();
+        std::io::stdin().read_to_end(&mut input).unwrap();
+        assert_eq!(input.len(), GUEST.len() * 96);
+        for (site, row) in GUEST.iter().zip(input.as_chunks::<96>().0) {
+            let q = |n: usize| u64::from_le_bytes(row[n..n + 8].try_into().unwrap()) as usize;
+            assert_eq!((q(0), q(8)), (site.plt, site.slot));
+            let sdk = q(16);
+            let unbound = q(24);
+            let w: [u32; 16] = std::array::from_fn(|n| {
+                u32::from_le_bytes(row[32 + 4 * n..36 + 4 * n].try_into().unwrap())
+            });
+            assert_eq!(site.target(&w, || (0, sdk), || sdk), Ok(sdk));
+            assert_eq!(
+                site.target(&w, || (0, sdk), || unbound),
+                Err(Rejected::Slot {
+                    expected: sdk,
+                    found: unbound
+                })
+            );
+            assert_eq!(
+                site.target(&w, || (91, 0), || panic!()),
+                Err(Rejected::Lookup { rc: 91 })
+            );
+            for i in 0..16 {
+                let mut bad = w;
+                bad[i] ^= 1;
+                assert_eq!(
+                    site.target(&bad, || panic!(), || panic!()),
+                    Err(Rejected::Window {
+                        word: i,
+                        expected: w[i],
+                        found: bad[i]
+                    })
+                );
+            }
+        }
+        println!("22 dump windows; resolved controls accepted; 22 unbound and 22 unresolved rejected; 352 window mutations rejected");
+    }
     #[test]
     fn get_state_window_rejects_each_mutated_bit() {
         let s = GUEST.iter().find(|s| s.plt == 0x39c0e70).unwrap();
