@@ -53,6 +53,7 @@ impl<S: Socket> Client<S> {
         }
         if self.since.elapsed()>=Duration::from_secs(5) {self.state=self.state.deadline();}
     }
+    pub fn flush_room(&mut self) { self.host.flush(); }
     pub fn leave(&mut self) { for p in self.host.peers_mut() {p.disconnect_now(0);} self.host.flush(); }
 }
 #[cfg(test)] mod tests {

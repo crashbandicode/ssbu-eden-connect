@@ -12,7 +12,7 @@ macro_rules! verbs {
 verbs!(ConnectQueued, ConnectQueueFailed, SyncAccepted, SyncRejected, ConnectOk,
        ConnectFailed, CompletionCleanup, GameDisconnectOk, GameDisconnectFailed,
        SocketTagged, SocketFailed, SocketNative, BindOk, BindFailed, SendQueued,
-       SendFailed, ProxyQueued, ProxyQueueFailed, ProxyDelivered, ProxyDropped,
+       SendFailed, ProxyQueued, ProxyQueueFailed, ProxyDelivered, ProxyDropped, ProxyDeferred, DeferredDelivered, IngressFull,
        ConnectEntry, ConnectElapsedMs, RecvOk, RecvFailed, Initialize, Finalize,
        GetState, Restrict, AttachEvent, GetNetworkInfo, GetDisconnectReason,
        GetIpv4Address, OpenStation, CloseStation, Scan, GetNetworkConfig, GetSecurityParameter);

@@ -23,6 +23,7 @@ const CMD: &str = "sd:/ultimate/eden-connect/command.txt";
 const EVENTS: &str = "sd:/ultimate/eden-connect/events.log";
 const LAST: &str = "sd:/ultimate/eden-connect/last-host.txt";
 pub(crate) static ADMISSION: crate::ldn::Admission = crate::ldn::Admission::empty();
+static SOCKET_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SOCKETS: std::sync::OnceLock<std::sync::Mutex<crate::datagram::Plane>> =
     std::sync::OnceLock::new();
 use crate::state_event::{
@@ -204,6 +205,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut next = Instant::now();
     let mut poll_errors = model::PollErrors::default();
     let mut seen = MARKS.cursor();
+    let mut ingress = crate::datagram::Ingress::default();
     let mut counts = [0u64;2];
     loop {
         if Instant::now() >= next {
@@ -260,12 +262,17 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 epoch: epoch.into(),
             };
             game::service(c);
+            let generation = || SOCKET_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+            if ingress.flush(&relay,generation(),&mut scratch)>0 {
+                MARKS.mark(epoch.into(),Verb::DeferredDelivered);
+            }
             c.tick_room(|wire, out| {
                 if wire[0] == 5 {
                     counts[1] = counts[1].saturating_add(1);
                     let net = game::network()?;
-                    let ok = relay.incoming(&net, wire, &mut scratch);
-                    MARKS.mark(epoch.into(), if ok { Verb::ProxyDelivered } else { Verb::ProxyDropped });
+                    let delivery = ingress.incoming(&relay,generation(),&net,wire,&mut scratch);
+                    use crate::datagram::Delivery;
+                    MARKS.mark(epoch.into(), match delivery { Delivery::Delivered=>Verb::ProxyDelivered, Delivery::Deferred=>Verb::ProxyDeferred, Delivery::Rejected=>Verb::ProxyDropped, Delivery::Full=>Verb::IngressFull });
                     None
                 } else {
                     game::receive(wire, out)
@@ -274,6 +281,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if matches!(c.state, State::Joined(_))
                 && LDN_STATE.load() == crate::ldn::State::Connected as u32
             {
+                let before = counts[0];
                 for _ in 0..32 {
                     let Some(n) = relay.outgoing(&mut scratch, &mut encoded) else {
                         break;
@@ -286,6 +294,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         break;
                     }
                 }
+                if counts[0] != before { c.flush_room(); }
             }
             if c.state != prev {
                 match c.state {

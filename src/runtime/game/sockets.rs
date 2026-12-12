@@ -71,6 +71,7 @@ pub(super) unsafe fn call(
             unsafe { close(fd) };
             return Some(fail(24));
         }
+        SOCKET_GENERATION.store(p.tag().unwrap().generation, Release);
         OWNER.store(epoch, Release);
         FD.store(fd, Release);
         return Some(fd as usize);
@@ -87,6 +88,7 @@ pub(super) unsafe fn call(
         return Some(fail(9));
     };
     if i == 21 {
+        SOCKET_GENERATION.store(0, Release);
         p.close(t);
         FD.store(-1, Release);
         return None;
