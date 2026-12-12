@@ -13,7 +13,7 @@ struct Udp(i32);
 fn native(a: SocketAddrV4) -> libc::sockaddr_in {
     libc::sockaddr_in { sin_len:size_of::<libc::sockaddr_in>() as u8, sin_family:libc::AF_INET as _, sin_port:a.port().to_be(),sin_addr:libc::in_addr{s_addr:u32::from_ne_bytes(a.ip().octets())},sin_zero:[0;8] }
 }
-fn errno() -> io::Error { unsafe { io::Error::from_raw_os_error(*libc::errno_loc()) } }
+fn errno() -> io::Error { unsafe { io::Error::from_raw_os_error(*libc::errno_loc() as i32) } }
 impl Drop for Udp { fn drop(&mut self) { unsafe { libc::close(self.0); } } }
 impl Udp {
     fn open() -> io::Result<Self> {
@@ -66,7 +66,8 @@ unsafe impl Sync for Stack {}
 static STACK:Stack=Stack(UnsafeCell::new([0;131072]));
 static mut THREAD:MaybeUninit<nn::os::ThreadType>=MaybeUninit::uninit();
 #[skyline::main(name="ssbu-eden-connect")]
-pub fn main(){
+pub fn main(){ install(); }
+fn install(){
     let mut v=nn::oe::DisplayVersion{name:[0;16]}; unsafe{nn::oe::GetDisplayVersion(&mut v)};
     let _=fs::create_dir_all(DIR);
     if v.name.split(|&ch|ch==0).next()!=Some(model::SUPPORTED_VERSION.as_bytes()){event("result=unsupported_version");return;}
