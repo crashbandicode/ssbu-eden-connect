@@ -1,4 +1,5 @@
-//! Switch transport and command consumer; no game hooks in the admission phase.
+//! Switch transport, station worker and guarded main-import adapter.
+mod game;
 use crate::{
     client::{Client, State},
     model::{self, Command},
@@ -194,11 +195,8 @@ fn event(msg: &str) {
 extern "C" fn worker(_: *mut libc::c_void) {
     let nick = format!("Switch{:08x}", unsafe { nn::os::GetSystemTick() } as u32);
     let mut session: Option<(Client<Udp>, SocketAddrV4)> = None;
-    // Only the room worker owns the discovery records, never a Skyline callback.
-    let mut discovery: Option<Box<crate::discovery::Worker<24>>> = None;
     let plane = SOCKETS.get_or_init(|| std::sync::Mutex::new(crate::datagram::Plane::default()));
     let mut epoch = 0u32;
-    let mut notice: Option<Notice> = None;
     let mut scratch = vec![0; crate::proxy::MAX_UDP];
     let mut encoded = vec![0; crate::proxy::MAX_UDP + 40];
     let mut next = Instant::now();
@@ -220,9 +218,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     model::consume(Path::new(CMD), |cmd| match cmd {
                         Command::Join(to, pw) => {
                             ADMISSION.publish(None);
-                            notice = None;
+                            game::retire();
                             event(&format!("join {to}"));
-                            discovery = None;
                             if let Some((mut old, _)) = session.take() {
                                 old.leave();
                             }
@@ -236,8 +233,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         }
                         Command::Leave => {
                             ADMISSION.publish(None);
-                            notice = None;
-                            discovery = None;
+                            game::retire();
                             if let Some((mut c, _)) = session.take() {
                                 c.leave();
                             }
@@ -259,24 +255,18 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 plane,
                 epoch: epoch.into(),
             };
+            game::service(c);
             c.tick_room(|wire, out| {
-                let w = discovery.as_mut()?;
                 if wire[0] == 5 {
-                    let net = w.control.network().ok()?;
-                    relay.incoming(net, wire, &mut scratch);
+                    let net = game::network()?;
+                    relay.incoming(&net, wire, &mut scratch);
                     None
                 } else {
-                    let response = w.receive(Instant::now(), wire, out);
-                    if let Some(e) = &mut notice {
-                        e.observe(&w.control);
-                    }
-                    response
+                    game::receive(wire, out)
                 }
             });
             if matches!(c.state, State::Joined(_))
-                && discovery
-                    .as_ref()
-                    .is_some_and(|w| w.control.network().is_ok())
+                && LDN_STATE.load() == crate::ldn::State::Connected as u32
             {
                 for _ in 0..32 {
                     let Some(n) = relay.outgoing(&mut scratch, &mut encoded) else {
@@ -295,9 +285,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                             match Notice::new(id) {
                                 Ok(e) => {
                                     epoch = id.get();
-                                    notice = Some(e);
-                                    discovery =
-                                        Some(Box::new(crate::discovery::Worker::new(ip.octets())));
+                                    game::admit(id, ip.octets(), e);
                                     ADMISSION.publish_session(Some((id, ip.octets())));
                                     event(&format!(
                                         "joined host={to} nick={nick} fake_ip={ip} members={}",
@@ -320,8 +308,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             }
             if matches!(c.state, State::End(_)) {
                 ADMISSION.publish(None);
-                notice = None;
-                discovery = None;
+                game::retire();
                 c.leave();
                 session = None;
             }
@@ -359,6 +346,10 @@ fn install() {
             event("result=stale_command_not_removed");
             return;
         }
+    }
+    if let Err(reason) = game::install() {
+        event(reason);
+        return;
     }
     unsafe {
         let t = (&raw mut THREAD).cast::<nn::os::ThreadType>();
