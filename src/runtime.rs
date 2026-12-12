@@ -9,6 +9,7 @@ const CMD: &str = "sd:/ultimate/eden-connect/command.txt";
 const EVENTS: &str = "sd:/ultimate/eden-connect/events.log";
 const LAST: &str = "sd:/ultimate/eden-connect/last-host.txt";
 pub(crate) static ADMISSION:crate::ldn::Admission=crate::ldn::Admission::empty();
+static SOCKETS:std::sync::OnceLock<std::sync::Mutex<crate::datagram::Plane>>=std::sync::OnceLock::new();
 const NONBLOCK: i32 = 0x80; // Horizon MSG_DONTWAIT
 struct Udp(i32);
 fn native(a: SocketAddrV4) -> libc::sockaddr_in {
@@ -45,6 +46,10 @@ extern "C" fn worker(_: *mut libc::c_void){
     let mut session:Option<(Client<Udp>,SocketAddrV4)>=None;
     // Only the room worker owns the discovery records, never a Skyline callback.
     let mut discovery:Option<Box<crate::discovery::Worker<24>>>=None;
+    let plane=SOCKETS.get_or_init(||std::sync::Mutex::new(crate::datagram::Plane::default()));
+    let mut epoch=0u64;
+    let mut scratch=vec![0;crate::proxy::MAX_UDP];
+    let mut encoded=vec![0;crate::proxy::MAX_UDP+40];
     let mut next=Instant::now();
     let mut poll_errors=model::PollErrors::default();
     loop {
@@ -58,8 +63,16 @@ extern "C" fn worker(_: *mut libc::c_void){
                 Command::Host(port,_)=>event(&format!("host {port} result=not_implemented")),
             })}); if let Some((kind,code))=poll_errors.update(checked){event(&format!("command_error kind={kind:?} code={code:?}"));}
         }
-        if let Some((c,to))=&mut session {let prev=c.state; c.tick_control(|wire,out|discovery.as_mut()?.receive(Instant::now(),wire,out)); if c.state!=prev {match c.state {
-            State::Joined(ip)=>{discovery=Some(Box::new(crate::discovery::Worker::new(ip.octets())));ADMISSION.publish(Some(ip.octets()));event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",c.members));let _=fs::write(LAST,to.to_string());},
+        if let Some((c,to))=&mut session {let prev=c.state;let relay=crate::datagram::Relay{plane,epoch};
+            c.tick_room(|wire,out|{let w=discovery.as_mut()?;if wire[0]==5 {
+                let net=w.control.network().ok()?;relay.incoming(net,wire,&mut scratch);None
+            }else{w.receive(Instant::now(),wire,out)}});
+            if matches!(c.state,State::Joined(_)) && discovery.as_ref().is_some_and(|w|w.control.network().is_ok()) {
+                for _ in 0..32 {let Some(n)=relay.outgoing(&mut scratch,&mut encoded) else{break;};
+                    if !c.send_room(&encoded[..n]) {c.state=State::End("send_failed");break;}}
+            }
+            if c.state!=prev {match c.state {
+            State::Joined(ip)=>{epoch=epoch.checked_add(1).expect("session generation exhausted");discovery=Some(Box::new(crate::discovery::Worker::new(ip.octets())));ADMISSION.publish(Some(ip.octets()));event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",c.members));let _=fs::write(LAST,to.to_string());},
             State::End(reason)=>event(reason), _=>(),
         }} if matches!(c.state,State::End(_)){ADMISSION.publish(None);discovery=None;c.leave();session=None;} }
         std::thread::sleep(Duration::from_millis(if session.is_some(){5}else{100}));

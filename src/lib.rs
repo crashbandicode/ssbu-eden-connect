@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod control_hooks;
 pub mod client;
 pub mod proxy;
+pub mod datagram;
 pub mod state_event;
 #[cfg(target_os = "switch")]
 mod runtime;

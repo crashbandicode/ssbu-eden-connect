@@ -1,0 +1,267 @@
+//! Bounded, reusable storage between the socket calls and the room worker.
+use crate::ldn::Network;
+use crate::proxy::{Route, MAX_UDP};
+use std::{
+    collections::VecDeque,
+    net::{Ipv4Addr, SocketAddrV4},
+};
+
+struct Queue {
+    meta: VecDeque<(Route, usize)>,
+    bytes: VecDeque<u8>,
+}
+impl Queue {
+    fn new() -> Self {
+        Self {
+            meta: VecDeque::with_capacity(256),
+            bytes: VecDeque::with_capacity(2 * MAX_UDP),
+        }
+    }
+    fn push(&mut self, r: Route, bytes: &[u8]) -> bool {
+        if self.meta.len() == self.meta.capacity()
+            || bytes.len() > MAX_UDP
+            || bytes.len() > self.bytes.capacity() - self.bytes.len()
+        {
+            return false;
+        }
+        self.bytes.extend(bytes);
+        self.meta.push_back((r, bytes.len()));
+        true
+    }
+    fn read(&mut self, out: &mut [u8], peek: bool) -> Option<(Route, usize)> {
+        let &(route, n) = self.meta.front()?;
+        let copied = n.min(out.len());
+        let (a, b) = self.bytes.as_slices();
+        let split = copied.min(a.len());
+        out[..split].copy_from_slice(&a[..split]);
+        out[split..copied].copy_from_slice(&b[..copied - split]);
+        if !peek {
+            self.meta.pop_front();
+            self.bytes.drain(..n);
+        }
+        Some((route, n))
+    }
+    fn clear(&mut self) {
+        self.meta.clear();
+        self.bytes.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tag {
+    pub fd: i32,
+    generation: u64,
+    session: u64,
+}
+
+pub struct Plane {
+    tag: Option<Tag>,
+    generation: u64,
+    bound: Option<SocketAddrV4>,
+    broadcast: bool,
+    outgoing: Queue,
+    incoming: Queue,
+}
+impl Default for Plane {
+    /// Allocate once on the worker, before the game can claim a descriptor.
+    fn default() -> Self {
+        Self {
+            tag: None,
+            generation: 0,
+            bound: None,
+            broadcast: false,
+            outgoing: Queue::new(),
+            incoming: Queue::new(),
+        }
+    }
+}
+impl Plane {
+    pub fn tag(&self) -> Option<Tag> {
+        self.tag
+    }
+    pub fn open(&mut self, session: u64, fd: i32) -> Option<Tag> {
+        if session == 0 {
+            return None;
+        }
+        if self.tag.is_some_and(|t| t.session != session) {
+            self.clear();
+        }
+        if fd < 0 || self.tag.is_some() {
+            return None;
+        }
+        self.generation = self.generation.checked_add(1)?;
+        self.tag = Some(Tag {
+            fd,
+            generation: self.generation,
+            session,
+        });
+        self.tag
+    }
+    pub fn clear(&mut self) {
+        self.tag = None;
+        self.bound = None;
+        self.broadcast = false;
+        self.incoming.clear();
+        self.outgoing.clear();
+    }
+    pub fn close(&mut self, t: Tag) -> bool {
+        if self.tag != Some(t) {
+            return false;
+        }
+        self.clear();
+        true
+    }
+    pub fn bind(&mut self, t: Tag, local: SocketAddrV4) -> bool {
+        if self.tag != Some(t) || self.bound.is_some() {
+            return false;
+        }
+        self.bound = Some(local);
+        true
+    }
+    pub fn broadcast(&mut self, t: Tag, on: bool) -> bool {
+        if self.tag != Some(t) {
+            return false;
+        }
+        self.broadcast = on;
+        true
+    }
+    pub fn send(&mut self, t: Tag, to: SocketAddrV4, data: &[u8]) -> bool {
+        let Some(from) = self.bound else {
+            return false;
+        };
+        self.tag == Some(t)
+            && self.outgoing.push(
+                Route {
+                    from,
+                    to,
+                    broadcast: self.broadcast && to.ip().octets()[3] == 255,
+                },
+                data,
+            )
+    }
+    pub fn next_send(&mut self, out: &mut [u8]) -> Option<(Route, usize)> {
+        if out.len() < self.outgoing.meta.front()?.1 {
+            return None;
+        }
+        self.outgoing.read(out, false)
+    }
+    pub fn destination(&self, r: Route) -> Option<Tag> {
+        let bound = self.bound?;
+        (r.to.port() == bound.port()
+            && if r.broadcast {
+                self.broadcast
+            } else {
+                r.to.ip() == bound.ip()
+            })
+        .then_some(self.tag)?
+    }
+    pub fn deliver(&mut self, expected: Tag, r: Route, bytes: &[u8]) -> bool {
+        self.destination(r) == Some(expected) && self.incoming.push(r, bytes)
+    }
+    /// The returned length is the original datagram's size, so the SDK adapter
+    /// can report EMSGSIZE after copying a truncated prefix, including on peek.
+    pub fn receive(&mut self, t: Tag, out: &mut [u8], peek: bool) -> Option<(SocketAddrV4, usize)> {
+        if self.tag != Some(t) {
+            return None;
+        }
+        self.incoming.read(out, peek).map(|(r, n)| (r.from, n))
+    }
+}
+
+/// Routing corroboration only; an Eden relay doesn't attest the wire source.
+pub fn active_node(net: &Network, ip: Ipv4Addr) -> bool {
+    let mut addr = ip.octets();
+    addr.reverse();
+    net[0x68..0x268]
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .any(|n| n[11] == 1 && n[..4] == addr)
+}
+
+/// Borrow no game-owned storage while encoding, decoding or servicing ENet.
+pub struct Relay<'a> {
+    pub plane: &'a std::sync::Mutex<Plane>,
+    pub epoch: u64,
+}
+impl Relay<'_> {
+    pub fn incoming(&self, net: &Network, wire: &[u8], scratch: &mut [u8]) -> bool {
+        let Some((r, f)) = Route::read(wire) else {
+            return false;
+        };
+        if !active_node(net, *r.from.ip()) {
+            return false;
+        }
+        let Some(tag) = self
+            .plane
+            .try_lock()
+            .ok()
+            .and_then(|p| p.destination(r))
+            .filter(|t| t.session == self.epoch)
+        else {
+            return false;
+        };
+        let Some(n) = crate::proxy::decode_frame(f, scratch) else {
+            return false;
+        };
+        self.plane
+            .try_lock()
+            .is_ok_and(|mut p| p.deliver(tag, r, &scratch[..n]))
+    }
+    pub fn outgoing(&self, scratch: &mut [u8], wire: &mut [u8]) -> Option<usize> {
+        let (r, n) = {
+            let mut plane = self.plane.try_lock().ok()?;
+            if plane.tag()?.session != self.epoch {
+                return None;
+            }
+            plane.next_send(scratch)?
+        };
+        r.encode(&scratch[..n], wire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn queue_full_peek_truncation_and_fd_reuse() {
+        let mut p = Plane::default();
+        let t = p.open(1, 71).unwrap();
+        let local = "192.168.1.2:4321".parse().unwrap();
+        let peer = "192.168.1.1:7891".parse().unwrap();
+        p.bind(t, local);
+        let r = Route {
+            from: peer,
+            to: local,
+            broadcast: false,
+        };
+        let large = vec![3; MAX_UDP];
+        assert!(p.deliver(t, r, &large));
+        assert!(p.deliver(t, r, &large));
+        while p.deliver(t, r, &large) {} // allocator may round the requested capacity up
+        let mut short = [0; 5];
+        assert_eq!(p.receive(t, &mut short, true), Some((peer, MAX_UDP)));
+        assert_eq!(short, [3; 5]);
+        assert_eq!(p.receive(t, &mut short, false), Some((peer, MAX_UDP)));
+        assert!(p.send(t, peer, b"old"));
+        assert!(p.close(t));
+        let next = p.open(1, 71).unwrap();
+        p.bind(next, local);
+        assert!(!p.deliver(t, r, b"late"));
+        assert!(!p.close(t));
+        assert!(p.next_send(&mut short).is_none());
+        assert!(p.receive(next, &mut short, false).is_none());
+        let br = Route {
+            to: "192.168.1.255:4321".parse().unwrap(),
+            broadcast: true,
+            ..r
+        };
+        assert!(!p.deliver(next, br, b"b"));
+        p.broadcast(next, true);
+        assert!(p.deliver(next, br, b"b"));
+        let replacement = p.open(2, 71).unwrap();
+        assert_ne!(replacement, next);
+        assert!(p.receive(replacement, &mut short, false).is_none());
+        assert!(!p.deliver(next, r, b"late"));
+    }
+}

@@ -156,14 +156,20 @@ mod tests {
         guest.receive(end, &sync, &mut []);
         assert_eq!(guest.control.connect_result(end), Some(Ok(())));
         assert_eq!(guest.control.network().unwrap().as_slice(), &sync[15..]);
-        assert_eq!(&guest.control.security_parameter().unwrap()[16..], &net[16..32]);
+        assert_eq!(
+            &guest.control.security_parameter().unwrap()[16..],
+            &net[16..32]
+        );
         let mut leave = [0; 79];
-        assert_eq!(guest.control.disconnect(&mut leave),Ok(79));
-        assert_eq!(leave[1],4);
-        assert_eq!(&leave[15..],&sync[15+0xa8..15+0xe8]);
-        assert_eq!(guest.control.network_config(),Err(crate::ldn::BAD_STATE));
-        guest.control.begin_connect(end,&net,&user,0x1234).unwrap();
-        guest.receive(end,&sync,&mut []);
+        assert_eq!(guest.control.disconnect(&mut leave), Ok(79));
+        assert_eq!(leave[1], 4);
+        assert_eq!(&leave[15..], &sync[15 + 0xa8..15 + 0xe8]);
+        assert_eq!(guest.control.network_config(), Err(crate::ldn::BAD_STATE));
+        guest
+            .control
+            .begin_connect(end, &net, &user, 0x1234)
+            .unwrap();
+        guest.receive(end, &sync, &mut []);
         guest.receive(
             end,
             &[6, 5, 192, 168, 1, 1, 192, 168, 1, 2, 0, 0, 0, 0, 0],

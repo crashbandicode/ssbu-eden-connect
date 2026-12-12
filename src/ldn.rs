@@ -262,10 +262,21 @@ impl Control {
     pub fn disconnect(&mut self, out: &mut [u8]) -> Result<usize, u32> {
         let n = self.network()?;
         let association = self.association.as_ref().ok_or(BAD_STATE)?;
-        let node = n[0x68..0x268].as_chunks::<64>().0.iter().skip(1)
-            .find(|n| n[11] == 1 && n[..10] == association.node[..10]).ok_or(BAD_STATE)?;
-        let written = Message {source:self.ip, destination:association.host, broadcast:false,
-            body:Body::Disconnect(node)}.write(out).ok_or(BAD_STATE)?;
+        let node = n[0x68..0x268]
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .skip(1)
+            .find(|n| n[11] == 1 && n[..10] == association.node[..10])
+            .ok_or(BAD_STATE)?;
+        let written = Message {
+            source: self.ip,
+            destination: association.host,
+            broadcast: false,
+            body: Body::Disconnect(node),
+        }
+        .write(out)
+        .ok_or(BAD_STATE)?;
         self.transition(State::Station)?;
         Ok(written)
     }
