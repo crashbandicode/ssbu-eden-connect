@@ -322,7 +322,9 @@ impl Control {
             return false;
         }
         if !net[0x68..0x268]
-            .chunks_exact(64)
+            .as_chunks::<64>()
+            .0
+            .iter()
             .skip(1)
             .any(|n| n[11] == 1 && n[..10] == peer.node[..10])
         {
