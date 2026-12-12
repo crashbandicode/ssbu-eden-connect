@@ -86,6 +86,7 @@ pub(super) fn receive(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
             }),
         }
     }, |control| l.notice.observe(control));
+    if l.service.worker.invalid_records>0 {MARKS.value(epoch,Verb::InvalidRecord,l.service.worker.invalid_records.min(u32::MAX.into()) as u32);}
     if cleanup { MARKS.mark(epoch, Verb::CompletionCleanup); }
     result
 }

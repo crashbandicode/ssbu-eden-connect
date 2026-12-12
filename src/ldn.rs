@@ -22,8 +22,35 @@ pub struct Message<'a> {
     pub body: Body<'a>,
 }
 
+fn valid_node(n:&Node)->bool {
+    n[10]<8 && n[11]<=1 && n[12..45].contains(&0)
+}
+fn valid_network(n:&Network)->bool {
+    let ssid=usize::from(n[0x26]);
+    let cap=n[0x66];let count=n[0x67];
+    if ssid>32 || n[0x27+ssid]!=0 || u16::from_le_bytes([n[0x26a],n[0x26b]])>384
+        || !(1..=8).contains(&cap) || count==0 || count>cap || n[0x73]!=1 { return false; }
+    let mut active=0;
+    for (index,node) in n[0x68..0x268].as_chunks::<64>().0.iter().enumerate(){
+        if node[11]>1 {return false;}
+        if node[11]==1{
+            if !valid_node(node) || usize::from(node[10])!=index {return false;}
+            active+=1;
+        }
+    }
+    active==count
+}
 impl<'a> Message<'a> {
     pub fn read(bytes: &'a [u8]) -> Option<Self> {
+        let msg=Self::envelope(bytes)?;
+        let valid=match msg.body {
+            Body::ScanResponse(n)|Body::Sync(n)=>valid_network(n),
+            Body::Connect(n)|Body::Disconnect(n)=>valid_node(n),
+            _=>true,
+        };
+        valid.then_some(msg)
+    }
+    fn envelope(bytes: &'a [u8]) -> Option<Self> {
         let payload = bytes.get(HEADER..)?;
         let declared = u32::from_be_bytes(bytes[11..15].try_into().ok()?);
         if bytes[0] != 6 || bytes[10] > 1 || payload.len() != declared as usize {
@@ -471,7 +498,7 @@ mod tests {
             bytes.extend(be);
             bytes.resize(15 + length, 0xa5);
             bytes[14 + length] = 0x76;
-            let msg = Message::read(&bytes).unwrap();
+            let msg = Message::envelope(&bytes).unwrap();
             assert!(matches!(
                 (kind, msg.body),
                 (1, Body::ScanResponse(_)) | (2, Body::Connect(_)) | (3, Body::Sync(_))
@@ -483,6 +510,19 @@ mod tests {
             assert!(Message::read(&bytes).is_none());
             bytes[11..15].copy_from_slice(&((length - 1) as u32).to_be_bytes());
             assert!(Message::read(&bytes).is_none());
+        }
+    }
+    #[test]
+    fn reject_invalid_scan_and_sync_records_before_publication() {
+        let mut n=[0;0x480];
+        n[0x66]=8;n[0x67]=1;n[0x73]=1;
+        for kind in [1,3] {
+            let mut w=vec![6,kind,192,168,1,1,192,168,1,2,0,0,0,4,0x80];w.extend(n);
+            assert!(Message::read(&w).is_some());
+            for (offset,value) in [(0x26,33),(0x26b,2),(0x66,9),(0x67,2),(0x73,2),(0x72,8)]{
+                let mut bad=w.clone();bad[15+offset]=value;
+                assert!(Message::read(&bad).is_none());
+            }
         }
     }
     #[test]

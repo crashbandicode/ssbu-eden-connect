@@ -208,7 +208,7 @@ mod tests {
         let now = Instant::now(); let guest = [192,168,1,2]; let host = [192,168,1,1];
         let mut station = Service::new(1,guest,Gate(tx,Mutex::new(false),Condvar::new()));
         station.worker.control.initialize(); station.worker.control.open_station().unwrap();
-        let mut net = [0;0x480]; net[0x67]=1; net[0x68..0x6c].copy_from_slice(&[1,1,168,192]);
+        let mut net = [0;0x480]; net[0x66]=8;net[0x73]=1;net[0x67]=1; net[0x68..0x6c].copy_from_slice(&[1,1,168,192]);
         let t = station.submit(Input::Connect{network:&net,user:&[0;48],version:1},now).unwrap();
         let _wire = station.take_wire().unwrap();
         let visible = Published::empty();
@@ -236,7 +236,7 @@ mod tests {
         s.worker.control.initialize();
         s.worker.control.open_station().unwrap();
         let mut network = [0; 0x480];
-        network[0x67] = 1;
+        network[0x66]=8;network[0x73]=1;network[0x67] = 1;
         network[0x68..0x6c].copy_from_slice(&[1, 1, 168, 192]);
         let ticket = s.submit(Input::Scan(&[0; 0x60]), start).unwrap();
         let (w, n) = s.take_wire().unwrap();

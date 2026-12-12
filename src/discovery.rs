@@ -9,12 +9,14 @@ pub type Filter = [u8; 0x60];
 pub struct Worker<const N: usize> {
     pub control: crate::ldn::Control,
     scan: Option<ScanRound<N>>,
+    pub invalid_records:u64,
 }
 impl<const N: usize> Worker<N> {
     pub fn new(ip: Ip) -> Self {
         Self {
             control: crate::ldn::Control::new(ip),
             scan: None,
+            invalid_records:0,
         }
     }
     pub fn begin_scan(&mut self, now: Instant, filter: Filter) -> Result<Message<'static>, u32> {
@@ -27,6 +29,7 @@ impl<const N: usize> Worker<N> {
     }
     pub fn receive_observed(&mut self, now: Instant, bytes: &[u8], out: &mut [u8], sync: impl FnOnce(Result<(), &'static str>)) -> Option<usize> {
         let Some(msg) = Message::read(bytes) else {
+            self.invalid_records=self.invalid_records.saturating_add(1);
             if bytes.starts_with(&[6,3]) { sync(Err("encoding")); }
             return None;
         };
@@ -113,7 +116,7 @@ mod tests {
         // Host uses packet.local_ip for the Sync destination, never the node's reversed IP.
         let now = Instant::now(); let mut g = Worker::<1>::new([192,168,7,31]);
         g.control.initialize(); g.control.open_station().unwrap();
-        let mut advertised = [0;0x480]; advertised[16]=0x73; advertised[0x67]=1;
+        let mut advertised = [0;0x480]; advertised[16]=0x73; advertised[0x66]=8;advertised[0x67]=1;
         advertised[0x68..0x74].copy_from_slice(&[12,7,168,192,2,0,192,168,7,12,0,1]);
         let mut user=[0;48]; user[..2].copy_from_slice(b"P2");
         let mut expected=[0;79]; expected[..29].copy_from_slice(&[
@@ -142,7 +145,7 @@ mod tests {
         guest.control.open_station().unwrap();
         let mut net = [0; 0x480];
         net[16] = 0xd3;
-        net[0x67] = 1;
+        net[0x66]=8;net[0x73]=1;net[0x67] = 1;
         net[0x68..0x6c].copy_from_slice(&[1, 1, 168, 192]);
         let mut user = [0; 48];
         user[..3].copy_from_slice(b"P2\0");

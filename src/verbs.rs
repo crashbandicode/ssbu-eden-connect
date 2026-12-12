@@ -9,7 +9,7 @@ macro_rules! verbs {
         const ALL: &[Verb] = &[$(Verb::$name),+];
     }
 }
-verbs!(ConnectQueued, ConnectQueueFailed, SyncAccepted, SyncRejected, ConnectOk,
+verbs!(InvalidRecord, ConnectQueued, ConnectQueueFailed, SyncAccepted, SyncRejected, ConnectOk,
        ConnectFailed, CompletionCleanup, GameDisconnectOk, GameDisconnectFailed,
        SocketTagged, SocketFailed, SocketNative, BindOk, BindFailed, SendQueued,
        SendFailed, SendProducerBusy, SendOutboxFull, ProxyQueued, ProxyQueueFailed, ProxyDelivered, ProxyDropped, ProxyDeferred, DeferredDelivered, IngressFull,
