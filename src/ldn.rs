@@ -102,6 +102,58 @@ pub struct Control {
     ip: Ip,
 }
 impl Control {
+    /// Build the raw room advertisement from the SDK's public CreateNetwork arguments.
+    /// The worker supplies a fresh session ID for each creation; neither passphrase nor
+    /// references to caller memory enter the advertised record.
+    pub fn create_from_config(
+        &mut self,
+        config: &[u8; 32],
+        security: &[u8; 68],
+        user: &[u8; 48],
+        session: [u8; 16],
+    ) -> Result<(), u32> {
+        if self.state != State::AccessPoint {
+            return Err(BAD_STATE);
+        }
+        if !(1..=8).contains(&config[18]) {
+            return Err(0x3ccb);
+        }
+        let mut info = [0; 0x480];
+        info[..16].copy_from_slice(&config[..16]);
+        info[16..32].copy_from_slice(&session);
+        let [a, b, c, d] = self.ip;
+        let mac = [2, 0, a, b, c, d];
+        info[0x20..0x26].copy_from_slice(&mac);
+        const SSID: &[u8] = b"YuzuFakeSsidForLdn";
+        info[0x26] = SSID.len() as u8;
+        info[0x27..0x27 + SSID.len()].copy_from_slice(SSID);
+        let channel = i16::from_le_bytes([config[16], config[17]]);
+        info[0x48..0x4a].copy_from_slice(&(if channel == 0 { 6 } else { channel }).to_le_bytes());
+        info[0x4a] = 2;
+        info[0x4b] = 2;
+        info[0x60..0x62].copy_from_slice(&security[..2]);
+        info[0x66] = config[18];
+        info[0x67] = 1;
+        for i in 0..8 {
+            info[0x68 + 64 * i + 10] = i as u8;
+        }
+        info[0x68..0x6c].copy_from_slice(&[d, c, b, a]);
+        info[0x6c..0x72].copy_from_slice(&mac);
+        info[0x73] = 1;
+        info[0x74..0x95].copy_from_slice(&user[..33]);
+        info[0x96..0x98].copy_from_slice(&config[20..22]);
+        info[0x26a..0x3ec].copy_from_slice(&self.network[0x26a..0x3ec]);
+        self.create(&info)
+    }
+    /// The observed host sets its advertisement before Create and updates it afterwards.
+    pub fn set_advertise_data(&mut self, data: &[u8]) -> Result<(), u32> {
+        if data.len() > 384 {
+            return Err(0x14cb);
+        }
+        self.network[0x26a..0x26c].copy_from_slice(&(data.len() as u16).to_le_bytes());
+        self.network[0x26c..0x26c + data.len()].copy_from_slice(data);
+        Ok(())
+    }
     pub fn new(ip: Ip) -> Self {
         Self {
             state: State::None,
@@ -242,5 +294,34 @@ mod tests {
         visit.finalize();
         assert_eq!(visit.initialize(Some(ip)), Backend::Room(ip));
         assert_eq!(visit.initialize(None), Backend::Room(ip));
+    }
+
+    #[test]
+    fn create_from_public_arguments() {
+        let mut host = Control::new([192, 168, 1, 1]);
+        host.initialize();
+        host.open_ap().unwrap();
+        let mut config = [0; 32];
+        config[18] = 8;
+        config[20] = 11;
+        let mut security = [0xcc; 68];
+        security[..2].copy_from_slice(&[1, 0]);
+        let mut user = [0; 48];
+        user[..4].copy_from_slice(b"Host");
+        host.set_advertise_data(b"abc").unwrap();
+        host.create_from_config(&config, &security, &user, [0x24; 16])
+            .unwrap();
+        let net = host.network().unwrap();
+        assert_eq!(&net[0x20..0x26], &[2, 0, 192, 168, 1, 1]);
+        assert_eq!(&net[0x48..0x4c], &[6, 0, 2, 2]);
+        assert_eq!(&net[0x60..0x68], &[1, 0, 0, 0, 0, 0, 8, 1]);
+        assert_eq!(
+            &net[0x68..0x78],
+            &[1, 1, 168, 192, 2, 0, 192, 168, 1, 1, 0, 1, b'H', b'o', b's', b't']
+        );
+        assert_eq!(&net[0x26a..0x26f], b"\x03\0abc");
+        assert!(!net.contains(&0xcc));
+        assert_eq!(net[0x96], 11);
+        assert_eq!(host.set_advertise_data(&[1; 385]), Err(0x14cb));
     }
 }
