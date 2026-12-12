@@ -205,6 +205,26 @@ mod tests {
         }
     }
     #[test]
+    fn finalize_drains_a_disconnect_after_cancel_or_connected_close() {
+        use crate::ldn::{Control,Message};
+        for direct in [false,true] {
+            let now=Instant::now();
+            let mut s=Service::new(1,[192,168,1,2],Bell);
+            let mut h=Control::new([192,168,1,1]);
+            h.initialize();h.open_ap().unwrap();let mut cfg=[0;32];cfg[18]=8;
+            h.create_from_config(&cfg,&[0;68],&[0;48],[1;16]).unwrap();
+            s.worker.control.initialize();s.worker.control.open_station().unwrap();
+            h.host_request(&s.worker.control.begin_connect(now,h.network().unwrap(),&[0;48],1).unwrap());
+            h.host_updates(|m|s.worker.control.station_update(now,&m).unwrap());
+            if direct{s.close_station().unwrap();}else{s.disconnect().unwrap();}
+            s.cancel();
+            let (w,n)=s.final_wire().unwrap().unwrap();
+            h.host_request(&Message::read(&w[..n]).unwrap());
+            assert_eq!(h.network().unwrap()[0x67],1);
+            assert!(s.final_wire().unwrap().is_none());
+        }
+    }
+    #[test]
     fn connect_waiter_sees_published_sync_before_success() {
         use crate::{ldn::{State, Body, Message}, state_event::Published};
         use std::sync::{mpsc, Condvar, Mutex};

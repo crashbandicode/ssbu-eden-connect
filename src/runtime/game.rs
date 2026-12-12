@@ -260,10 +260,9 @@ pub(super) fn install() -> Result<(), &'static str> {
         let mut installed=Vec::new();
         for i in (0..COUNT).filter(|&i|imports::roles(i)==group) {
             let site=imports::site(i);
-        if !imports::callers(i,base){event(&format!("guard caller import={:?}",site.symbol));return None;}
             let previous=orig[i].unwrap().1;
             let target=(base+site.slot) as *const usize;
-            if unsafe {target.read_volatile()} == previous {
+            if imports::callers(i,base) && unsafe {target.read_volatile()} == previous {
                 installed.push(i);
                 if Patch::in_text(site.slot).data(funcs[i] as usize).is_ok()
                     && unsafe {target.read_volatile()} == funcs[i] as usize {continue}
