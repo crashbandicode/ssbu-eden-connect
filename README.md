@@ -7,4 +7,7 @@ Install path: `atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libssb
 ### Automation entry
 After the install line in `sd:/ultimate/eden-connect/events.log`, atomically rename one complete UTF-8 file to `sd:/ultimate/eden-connect/command.txt`. Use `join <IPv4> <port> <password>` or `leave`. The remainder of the join line is the password, including spaces. The worker removes the file before acting; wait for the outcome before publishing another. An old command at startup is discarded. `host <port> <password>` is reserved for the host phase. Only the most recent admitted endpoint is written to `last-host.txt`; it is never an automatic join instruction. Use a unique room password: the Eden v1 protocol does not encrypt it.
 
+### Security notes
+Anyone who has the room password can send traffic to the other members. A stock Eden host forwards game traffic without verifying which member supplied its source address. Guests cannot use that address to verify who sent a packet. Use a unique password and share it only with the people you play with.
+
 Build: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo skyline build --release`. MIT licensed. Developed with AI assistance.
