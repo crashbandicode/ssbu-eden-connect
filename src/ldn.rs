@@ -112,6 +112,9 @@ impl Control {
     pub fn state(&self) -> State {
         self.state
     }
+    pub fn ip(&self) -> Ip {
+        self.ip
+    }
     pub fn initialize(&mut self) {
         self.state = State::Initialized;
     }
