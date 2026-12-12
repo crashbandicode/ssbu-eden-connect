@@ -10,6 +10,8 @@ pub enum Body<'a> {
     ScanResponse(&'a Network),
     Connect(&'a Node),
     Sync(&'a Network),
+    Disconnect(&'a Node),
+    Destroy,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -32,6 +34,8 @@ impl<'a> Message<'a> {
             1 => Body::ScanResponse(payload.try_into().ok()?),
             2 => Body::Connect(payload.try_into().ok()?),
             3 => Body::Sync(payload.try_into().ok()?),
+            4 => Body::Disconnect(payload.try_into().ok()?),
+            5 if payload.is_empty() => Body::Destroy,
             _ => return None,
         };
         Some(Self {
@@ -48,6 +52,8 @@ impl<'a> Message<'a> {
             Body::ScanResponse(n) => (1, n),
             Body::Connect(n) => (2, n),
             Body::Sync(n) => (3, n),
+            Body::Disconnect(n) => (4, n),
+            Body::Destroy => (5, &[]),
         };
         let dst = output.get_mut(..HEADER + record.len())?;
         dst[..2].copy_from_slice(&[6, kind]);
@@ -113,13 +119,23 @@ pub enum State {
     AccessPoint = 2,
     Created = 3,
     Station = 4,
+    Connected = 5,
 }
 pub const BAD_STATE: u32 = 0x40cb;
+pub const CONNECTION_FAILED: u32 = 0x3ecb;
+
+struct Association {
+    host: Ip,
+    identity: [u8; 38], // NetworkId + BSSID
+    node: Node,
+    until: std::time::Instant,
+}
 
 pub struct Control {
     state: State,
     network: Network,
     ip: Ip,
+    association: Option<Association>,
 }
 impl Control {
     /// Build the raw room advertisement from the SDK's public CreateNetwork arguments.
@@ -179,6 +195,7 @@ impl Control {
             state: State::None,
             network: [0; 0x480],
             ip,
+            association: None,
         }
     }
     pub fn state(&self) -> State {
@@ -197,6 +214,7 @@ impl Control {
             return Err(BAD_STATE);
         }
         self.state = next;
+        self.association = None;
         Ok(())
     }
     pub fn open_station(&mut self) -> Result<(), u32> {
@@ -217,7 +235,7 @@ impl Control {
         Ok(())
     }
     pub fn network(&self) -> Result<&Network, u32> {
-        (self.state == State::Created)
+        matches!(self.state, State::Created | State::Connected)
             .then_some(&self.network)
             .ok_or(BAD_STATE)
     }
@@ -233,7 +251,8 @@ impl Control {
         })
     }
     pub fn answer(&self, request: &Message<'_>) -> Option<Message<'_>> {
-        if request.body != Body::Scan
+        if self.state != State::Created
+            || request.body != Body::Scan
             || request.source == self.ip
             || (!request.broadcast && request.destination != self.ip)
         {
@@ -245,6 +264,85 @@ impl Control {
             broadcast: false,
             body: Body::ScanResponse(self.network().ok()?),
         })
+    }
+
+    pub fn begin_connect(
+        &mut self,
+        now: std::time::Instant,
+        network: &Network,
+        user: &[u8; 48],
+        version: u16,
+    ) -> Result<Message<'_>, u32> {
+        if self.state != State::Station || self.association.is_some() {
+            return Err(BAD_STATE);
+        }
+        if network[0x67] == 0 {
+            return Err(0x3ccb);
+        }
+        let [d, c, b, a] = network[0x68..0x6c].try_into().unwrap();
+        let [i, j, k, l] = self.ip;
+        let mut node = [0; 64];
+        node[..10].copy_from_slice(&[l, k, j, i, 2, 0, i, j, k, l]);
+        node[11] = 1;
+        node[12..45].copy_from_slice(&user[..33]);
+        node[46..48].copy_from_slice(&version.to_le_bytes());
+        let association = self.association.insert(Association {
+            host: [a, b, c, d],
+            identity: network[..38].try_into().unwrap(),
+            node,
+            until: now + std::time::Duration::from_secs(1),
+        });
+        Ok(Message {
+            source: self.ip,
+            destination: association.host,
+            broadcast: false,
+            body: Body::Connect(&association.node),
+        })
+    }
+    /// State publication is separate from the game's subsequent challenger approval.
+    pub fn station_update(&mut self, now: std::time::Instant, msg: &Message<'_>) -> bool {
+        let Some(peer) = self.association.as_ref() else {
+            return false;
+        };
+        if msg.broadcast || msg.destination != self.ip || msg.source != peer.host {
+            return false;
+        }
+        if msg.body == Body::Destroy {
+            self.association = None;
+            self.state = State::Station;
+            return true;
+        }
+        let Body::Sync(net) = msg.body else {
+            return false;
+        };
+        if self.state == State::Station && now >= peer.until {
+            return false;
+        }
+        if net[..38] != peer.identity || !(1..=8).contains(&net[0x67]) {
+            return false;
+        }
+        if !net[0x68..0x268]
+            .chunks_exact(64)
+            .skip(1)
+            .any(|n| n[11] == 1 && n[..10] == peer.node[..10])
+        {
+            return false;
+        }
+        self.network = *net;
+        self.state = State::Connected;
+        true
+    }
+    /// A completed Sync remains observable after the caller's scheduling deadline;
+    /// an expired outstanding request is retired before a late Sync can complete it.
+    pub fn connect_result(&mut self, now: std::time::Instant) -> Option<Result<(), u32>> {
+        if self.state == State::Connected {
+            return Some(Ok(()));
+        }
+        if self.association.as_ref().is_some_and(|p| now < p.until) {
+            return None;
+        }
+        self.association = None;
+        Some(Err(CONNECTION_FAILED))
     }
 }
 

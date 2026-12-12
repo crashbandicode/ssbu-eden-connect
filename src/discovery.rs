@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 
 pub type Filter = [u8; 0x60];
 
-/// Runs on the ENet service thread. A decoded association or network sync does not
-/// establish a station connection until that native contract is known.
+/// Runs on the ENet service thread. Only a matching, timely host Sync may publish membership.
 pub struct Worker<const N: usize> {
     pub control: crate::ldn::Control,
     scan: Option<ScanRound<N>>,
@@ -25,6 +24,7 @@ impl<const N: usize> Worker<N> {
     }
     pub fn receive(&mut self, now: Instant, bytes: &[u8], out: &mut [u8]) -> Option<usize> {
         let msg = Message::read(bytes)?;
+        self.control.station_update(now, &msg);
         if let Some(scan) = &mut self.scan {
             scan.receive(now, &msg);
         }
@@ -98,6 +98,71 @@ impl<const N: usize> ScanRound<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connect_requires_timely_sync_for_own_station() {
+        use crate::ldn::{State, CONNECTION_FAILED};
+        let now = Instant::now();
+        let end = now + Duration::from_secs(1);
+        let mut guest = Worker::<1>::new([192, 168, 1, 2]);
+        guest.control.initialize();
+        guest.control.open_station().unwrap();
+        let mut net = [0; 0x480];
+        net[16] = 0xd3;
+        net[0x67] = 1;
+        net[0x68..0x6c].copy_from_slice(&[1, 1, 168, 192]);
+        let mut user = [0; 48];
+        user[..3].copy_from_slice(b"P2\0");
+        let mut request = [0; 79];
+        guest
+            .control
+            .begin_connect(now, &net, &user, 0x1234)
+            .unwrap()
+            .write(&mut request)
+            .unwrap();
+        assert_eq!(
+            &request[..27],
+            &[
+                6, 2, 192, 168, 1, 2, 192, 168, 1, 1, 0, 0, 0, 0, 64, 2, 1, 168, 192, 2, 0, 192,
+                168, 1, 2, 0, 1
+            ]
+        );
+        assert_eq!(&request[27..30], b"P2\0");
+        assert_eq!(&request[61..63], &[0x34, 0x12]);
+        let mut sync = [0; 15 + 0x480];
+        sync[..15].copy_from_slice(&[6, 3, 192, 168, 1, 1, 192, 168, 1, 2, 0, 0, 0, 4, 0x80]);
+        sync[15..].copy_from_slice(&net);
+        guest.receive(now, &sync, &mut []);
+        assert_eq!(guest.control.connect_result(now), None);
+        sync[15 + 0x67] = 2;
+        sync[15 + 0xa8..15 + 0xe8].copy_from_slice(&request[15..]);
+        sync[15 + 0xb2] = 1;
+        for i in [5, 9, 15 + 16, 15 + 0xae] {
+            sync[i] ^= 1;
+            guest.receive(now, &sync, &mut []);
+            assert_eq!(guest.control.connect_result(now), None);
+            sync[i] ^= 1;
+        }
+        guest.receive(end, &sync, &mut []);
+        assert_eq!(
+            guest.control.connect_result(end),
+            Some(Err(CONNECTION_FAILED))
+        );
+        guest.receive(end, &sync, &mut []);
+        assert_eq!(guest.control.state(), State::Station);
+        guest
+            .control
+            .begin_connect(end, &net, &user, 0x1234)
+            .unwrap();
+        guest.receive(end, &sync, &mut []);
+        assert_eq!(guest.control.connect_result(end), Some(Ok(())));
+        assert_eq!(guest.control.network().unwrap().as_slice(), &sync[15..]);
+        guest.receive(
+            end,
+            &[6, 5, 192, 168, 1, 1, 192, 168, 1, 2, 0, 0, 0, 0, 0],
+            &mut [],
+        );
+        assert_eq!(guest.control.state(), State::Station);
+    }
     #[test]
     fn discover_over_room_envelopes() {
         let now = Instant::now();
