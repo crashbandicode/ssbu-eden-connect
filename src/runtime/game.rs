@@ -74,7 +74,13 @@ pub(super) fn receive(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
     let now = Instant::now();
     let epoch = u64::from(l.epoch.get());
     let result = l.service.worker.receive_observed(now, bytes, out, |ok| {
-        MARKS.mark(epoch, if ok { Verb::SyncAccepted } else { Verb::SyncRejected });
+        match ok {
+            Ok(()) => MARKS.mark(epoch, Verb::SyncAccepted),
+            Err(why) => MARKS.value(epoch, Verb::SyncRejected, match why {
+                "encoding" => 1, "no_association" => 2, "broadcast" => 3, "destination" => 4,
+                "sender" => 5, "expired" => 6, "room" => 7, "node_count" => 8, "member" => 9, _ => 10,
+            }),
+        }
     });
     l.observe();
     l.complete(now);
@@ -259,9 +265,10 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
         let outcome = unsafe { sockets::call(i, epoch, pc, &get) };
         match (i, outcome) {
             (15, v) if pc == crate::thread_gate::SOCKET_RETURN && (get(0),get(1),get(2)) == (2,2,17) =>
-                MARKS.mark(epoch, match v { Some(usize::MAX) => Verb::SocketFailed, Some(_) => Verb::SocketTagged, None => Verb::SocketNative }),
-            (16, Some(v)) => MARKS.mark(epoch, if v == 0 { Verb::BindOk } else { Verb::BindFailed }),
-            (18, Some(v)) => MARKS.mark(epoch, if v == usize::MAX { Verb::SendFailed } else { Verb::SendQueued }),
+                MARKS.value(epoch, match v { Some(usize::MAX) => Verb::SocketFailed, Some(_) => Verb::SocketTagged, None => Verb::SocketNative }, v.unwrap_or(0) as u32),
+            (16, Some(v)) => MARKS.value(epoch, if v == 0 { Verb::BindOk } else { Verb::BindFailed }, v as u32),
+            (18, Some(v)) => MARKS.value(epoch, if v == usize::MAX { Verb::SendFailed } else { Verb::SendQueued }, v as u32),
+            (19, Some(v)) => MARKS.value(epoch, if v == usize::MAX { Verb::RecvFailed } else { Verb::RecvOk }, v as u32),
             _ => (),
         }
         return match outcome {
@@ -288,7 +295,14 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
         }
         2 => LDN_STATE.load(),
         6 => 0,
-        10 | 11 => unsafe { request(i, epoch, pc, &get) },
+        10 => unsafe { request(i, epoch, pc, &get) },
+        11 => {
+            MARKS.mark(epoch,Verb::ConnectEntry);
+            let start = Instant::now();
+            let rc = unsafe { request(i, epoch, pc, &get) };
+            MARKS.value(epoch,Verb::ConnectElapsedMs,start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32);
+            rc
+        }
         _ => with_live(epoch, |l| {
             let c = &mut l.service.worker.control;
             match i {
@@ -326,8 +340,16 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
         .err()
         .unwrap_or(0),
     };
-    if i == 11 { MARKS.mark(epoch, if rc == 0 { Verb::ConnectOk } else { Verb::ConnectFailed }); }
-    if i == 12 { MARKS.mark(epoch, if rc == 0 { Verb::GameDisconnectOk } else { Verb::GameDisconnectFailed }); }
+    if i == 11 { MARKS.value(epoch, if rc == 0 { Verb::ConnectOk } else { Verb::ConnectFailed }, rc); }
+    if i == 12 { MARKS.value(epoch, if rc == 0 { Verb::GameDisconnectOk } else { Verb::GameDisconnectFailed }, rc); }
+    if MARKS.has(epoch,Verb::ConnectOk) || MARKS.has(epoch,Verb::ConnectFailed) {
+        let kind = match i {
+            0=>Some(Verb::Initialize),1=>Some(Verb::Finalize),2=>Some(Verb::GetState),3=>Some(Verb::Restrict),
+            4=>Some(Verb::AttachEvent),5=>Some(Verb::GetNetworkInfo),6=>Some(Verb::GetDisconnectReason),7=>Some(Verb::GetIpv4Address),
+            8=>Some(Verb::OpenStation),9=>Some(Verb::CloseStation),10=>Some(Verb::Scan),13=>Some(Verb::GetNetworkConfig),14=>Some(Verb::GetSecurityParameter),_=>None,
+        };
+        if let Some(v) = kind { MARKS.value(epoch,v,rc); }
+    }
     Outcome {
         value: rc as usize,
         native: 0,

@@ -236,10 +236,10 @@ mod tests {
         let mut accepted = None;
         bytes[2] ^= 1;
         s.worker.receive_observed(start, &bytes, &mut [], |v| accepted = Some(v));
-        assert_eq!(accepted, Some(false));
+        assert_eq!(accepted, Some(Err("sender")));
         bytes[2] ^= 1;
         s.worker.receive_observed(start, &bytes, &mut [], |v| accepted = Some(v));
-        assert_eq!(accepted, Some(true));
+        assert_eq!(accepted, Some(Ok(())));
         assert!(!s.complete(start));
         assert_eq!(t.wait(), 0);
         assert_eq!(s.worker.control.network().unwrap(), &network);

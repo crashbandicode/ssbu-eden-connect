@@ -352,27 +352,26 @@ impl Control {
         })
     }
     /// State publication is separate from the game's subsequent challenger approval.
-    pub fn station_update(&mut self, now: std::time::Instant, msg: &Message<'_>) -> bool {
+    pub fn station_update(&mut self, now: std::time::Instant, msg: &Message<'_>) -> Result<(), &'static str> {
         let Some(peer) = self.association.as_ref() else {
-            return false;
+            return Err("no_association");
         };
-        if msg.broadcast || msg.destination != self.ip || msg.source != peer.host {
-            return false;
-        }
+        if msg.broadcast { return Err("broadcast"); }
+        if msg.destination != self.ip { return Err("destination"); }
+        if msg.source != peer.host { return Err("sender"); }
         if msg.body == Body::Destroy {
             self.association = None;
             self.state = State::Station;
-            return true;
+            return Ok(());
         }
         let Body::Sync(net) = msg.body else {
-            return false;
+            return Err("not_sync");
         };
         if self.state == State::Station && now >= peer.until {
-            return false;
+            return Err("expired");
         }
-        if net[..38] != peer.identity || !(1..=8).contains(&net[0x67]) {
-            return false;
-        }
+        if net[..38] != peer.identity { return Err("room"); }
+        if !(1..=8).contains(&net[0x67]) { return Err("node_count"); }
         if !net[0x68..0x268]
             .as_chunks::<64>()
             .0
@@ -380,11 +379,11 @@ impl Control {
             .skip(1)
             .any(|n| n[11] == 1 && n[..10] == peer.node[..10])
         {
-            return false;
+            return Err("member");
         }
         self.network = *net;
         self.state = State::Connected;
-        true
+        Ok(())
     }
     /// A completed Sync remains observable after the caller's scheduling deadline;
     /// an expired outstanding request is retired before a late Sync can complete it.

@@ -1,6 +1,6 @@
 //! First occurrence per admission and outcome, not a chronological packet trace.
 //! Hooks publish only a monotonically increasing epoch. Only the worker logs.
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 macro_rules! verbs {
     ($($name:ident),+) => {
@@ -12,21 +12,35 @@ macro_rules! verbs {
 verbs!(ConnectQueued, ConnectQueueFailed, SyncAccepted, SyncRejected, ConnectOk,
        ConnectFailed, CompletionCleanup, GameDisconnectOk, GameDisconnectFailed,
        SocketTagged, SocketFailed, SocketNative, BindOk, BindFailed, SendQueued,
-       SendFailed, ProxyQueued, ProxyQueueFailed, ProxyDelivered, ProxyDropped);
+       SendFailed, ProxyQueued, ProxyQueueFailed, ProxyDelivered, ProxyDropped,
+       ConnectEntry, ConnectElapsedMs, RecvOk, RecvFailed, Initialize, Finalize,
+       GetState, Restrict, AttachEvent, GetNetworkInfo, GetDisconnectReason,
+       GetIpv4Address, OpenStation, CloseStation, Scan, GetNetworkConfig, GetSecurityParameter);
 
-pub struct Marks([AtomicU32; ALL.len()]);
+pub struct Marks([AtomicU64; ALL.len()]);
 impl Marks {
-    pub const fn new() -> Self { Self([const { AtomicU32::new(0) }; ALL.len()]) }
+    pub const fn new() -> Self { Self([const { AtomicU64::new(0) }; ALL.len()]) }
     pub fn mark(&self, epoch: u64, verb: Verb) {
-        if let Ok(epoch) = u32::try_from(epoch) {
-            let slot = &self.0[verb as usize];
-            if epoch > slot.load(Ordering::Relaxed) { slot.fetch_max(epoch, Ordering::Relaxed); }
+        self.value(epoch, verb, 0);
+    }
+    pub fn value(&self, epoch: u64, verb: Verb, value: u32) {
+        if epoch == 0 || epoch > u64::from(u32::MAX) { return; }
+        let slot = &self.0[verb as usize];
+        let mut old = slot.load(Ordering::Relaxed);
+        while epoch > old >> 32 {
+            match slot.compare_exchange(old,(epoch<<32)|u64::from(value),Ordering::Relaxed,Ordering::Relaxed) {
+                Ok(_) => return, Err(actual) => old = actual,
+            }
         }
     }
-    pub fn drain(&self, seen: &mut [u32; ALL.len()], mut emit: impl FnMut(u32, Verb)) {
+    pub fn has(&self, epoch: u64, verb: Verb) -> bool {
+        epoch != 0 && self.0[verb as usize].load(Ordering::Relaxed) >> 32 == epoch
+    }
+    pub fn cursor(&self) -> [u32; ALL.len()] { [0; ALL.len()] }
+    pub fn drain(&self, seen: &mut [u32; ALL.len()], mut emit: impl FnMut(u32, Verb, u32)) {
         for (i, &verb) in ALL.iter().enumerate() {
-            let e = self.0[i].load(Ordering::Relaxed);
-            if e > seen[i] { seen[i] = e; emit(e, verb); }
+            let raw = self.0[i].load(Ordering::Relaxed); let e = (raw >> 32) as u32;
+            if e > seen[i] { seen[i] = e; emit(e, verb, raw as u32); }
         }
     }
 }
@@ -35,15 +49,16 @@ mod tests {
     use super::*;
     #[test]
     fn stale_epochs_and_repeated_outcomes_do_not_relog() {
-        let marks = Marks::new(); let mut seen = Default::default();
+        let marks = Marks::new(); let mut seen = marks.cursor();
         marks.mark(2, Verb::ConnectOk); marks.mark(2, Verb::ConnectOk);
         marks.mark(1, Verb::ConnectOk); marks.mark(u64::MAX, Verb::BindOk);
         let mut rows = Vec::new();
-        marks.drain(&mut seen, |e,v| rows.push((e,v as usize)));
-        marks.drain(&mut seen, |_,_| panic!());
+        assert!(marks.has(2,Verb::ConnectOk));
+        marks.drain(&mut seen, |e,v,_| rows.push((e,v as usize)));
+        marks.drain(&mut seen, |_,_,_| panic!());
         assert_eq!(rows, [(2, Verb::ConnectOk as usize)]);
         marks.mark(3, Verb::ConnectOk); marks.mark(3, Verb::BindFailed);
-        marks.drain(&mut seen, |e,v| rows.push((e,v as usize)));
+        marks.drain(&mut seen, |e,v,_| rows.push((e,v as usize)));
         assert_eq!(&rows[1..], &[(3, Verb::ConnectOk as usize),(3, Verb::BindFailed as usize)]);
     }
 }

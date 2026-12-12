@@ -203,7 +203,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut encoded = vec![0; crate::proxy::MAX_UDP + 40];
     let mut next = Instant::now();
     let mut poll_errors = model::PollErrors::default();
-    let mut seen = Default::default();
+    let mut seen = MARKS.cursor();
+    let mut counts = [0u64;2];
     loop {
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(100);
@@ -261,6 +262,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             game::service(c);
             c.tick_room(|wire, out| {
                 if wire[0] == 5 {
+                    counts[1] = counts[1].saturating_add(1);
                     let net = game::network()?;
                     let ok = relay.incoming(&net, wire, &mut scratch);
                     MARKS.mark(epoch.into(), if ok { Verb::ProxyDelivered } else { Verb::ProxyDropped });
@@ -277,6 +279,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         break;
                     };
                     let queued = c.send_room(&encoded[..n]);
+                    if queued { counts[0] = counts[0].saturating_add(1); }
                     MARKS.mark(epoch.into(), if queued { Verb::ProxyQueued } else { Verb::ProxyQueueFailed });
                     if !queued {
                         c.state = State::End("send_failed");
@@ -291,6 +294,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                             match Notice::new(id) {
                                 Ok(e) => {
                                     epoch = id.get();
+                                    counts = [0;2];
                                     game::admit(id, ip.octets(), e);
                                     ADMISSION.publish_session(Some((id, ip.octets())));
                                     event(&format!(
@@ -319,7 +323,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 session = None;
             }
         }
-        MARKS.drain(&mut seen, |epoch, verb| event(&format!("station epoch={epoch} observed={verb:?}")));
+        MARKS.drain(&mut seen, |epoch, verb, value| event(&format!("station epoch={epoch} observed={verb:?} value={value} proxy_tx_queued={} proxy_rx={} ",counts[0],counts[1])));
         std::thread::sleep(Duration::from_millis(if session.is_some() {
             5
         } else {

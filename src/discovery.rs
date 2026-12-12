@@ -25,8 +25,11 @@ impl<const N: usize> Worker<N> {
     pub fn receive(&mut self, now: Instant, bytes: &[u8], out: &mut [u8]) -> Option<usize> {
         self.receive_observed(now, bytes, out, |_| {})
     }
-    pub fn receive_observed(&mut self, now: Instant, bytes: &[u8], out: &mut [u8], sync: impl FnOnce(bool)) -> Option<usize> {
-        let msg = Message::read(bytes)?;
+    pub fn receive_observed(&mut self, now: Instant, bytes: &[u8], out: &mut [u8], sync: impl FnOnce(Result<(), &'static str>)) -> Option<usize> {
+        let Some(msg) = Message::read(bytes) else {
+            if bytes.starts_with(&[6,3]) { sync(Err("encoding")); }
+            return None;
+        };
         let accepted = self.control.station_update(now, &msg);
         if matches!(msg.body, Body::Sync(_)) { sync(accepted); }
         if let Some(scan) = &mut self.scan {
