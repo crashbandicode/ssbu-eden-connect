@@ -359,6 +359,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if Instant::now()>=report_at || failure.is_some(){
                 report_at=Instant::now()+Duration::from_secs(10);
                 let (allocations,heap_peak)=heap::reading();
+                if let Session::Host(server,_) = c {
+                    let d=&server.delivery;
+                    event(&format!("host_delivery failures={} partial={} expired={} rejected={}", d.failures,d.partial,d.expired,d.rejected));
+                }
                 let invalid=game::invalid_records();
                 event(&format!("metrics epoch={epoch} rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_refusals={refusals} pre_network={} rejected={} ingress_full={} outbound_stale={} ingress_purged={} invalid_ldn={invalid}",losses[0],losses[1],losses[2],losses[3],ingress.purged));
             }

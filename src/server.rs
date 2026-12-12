@@ -4,10 +4,34 @@ use crate::{
     proxy::Route,
 };
 use rusty_enet::{Event, Host, HostSettings, PeerID, Socket};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const HOST_IP: Ip = [192, 168, 1, 1];
 const SLOTS: usize = 8;
+const PENDING_LIMIT: usize = 2;
+const ADMISSION_TIME: Duration = Duration::from_secs(5);
+const MAX_JOIN_BYTES: usize = 4096;
+const MAX_GAME_NAME: usize = 256;
+const MAX_VERSION: usize = 64;
+const ROOM_NAME: &[u8] = b"Eden Connect";
+const GAME_NAME: &[u8] = b"Super Smash Bros. Ultimate";
+
+fn valid_metadata(body: &[u8]) -> bool {
+    let mut f = Fields(body);
+    f.string().is_some_and(|s| s.len() <= MAX_GAME_NAME)
+        && f.bytes(8).is_some()
+        && f.string().is_some_and(|s| s.len() <= MAX_VERSION)
+        && f.0.is_empty()
+}
+
+#[derive(Default)]
+pub struct Delivery {
+    pub failures: u64,
+    pub partial: u64,
+    pub expired: u64,
+    pub rejected: u64,
+}
+
 
 struct Fields<'a>(&'a [u8]);
 impl<'a> Fields<'a> {
@@ -40,6 +64,8 @@ pub struct Server<S: Socket> {
     members: Vec<Member>,
     port: u16,
     password: Vec<u8>,
+    pending: Vec<(PeerID, Instant)>,
+    pub delivery: Delivery,
 }
 impl<S: Socket> Server<S> {
     pub fn new(socket: S, port: u16, password: &str, nick: &str) -> Result<Self, &'static str> {
@@ -47,7 +73,7 @@ impl<S: Socket> Server<S> {
         let host = Host::new(
             socket,
             HostSettings {
-                peer_limit: SLOTS,
+                peer_limit: SLOTS - 1 + PENDING_LIMIT,
                 channel_limit: 1,
                 time: Box::new(move || start.elapsed()),
                 ..Default::default()
@@ -57,6 +83,8 @@ impl<S: Socket> Server<S> {
         Ok(Self {
             budget:Default::default(),
             host,
+            pending: Vec::with_capacity(PENDING_LIMIT),
+            delivery: Delivery::default(),
             port,
             password: password.as_bytes().to_vec(),
             members: vec![Member {
@@ -68,6 +96,7 @@ impl<S: Socket> Server<S> {
         })
     }
     fn admit(&mut self, peer: PeerID, body: &[u8]) -> Option<Result<Ip, u8>> {
+        if body.len()>MAX_JOIN_BYTES {return None;}
         let mut f = Fields(body);
         let nick = f.string()?;
         let preferred: Ip = f.bytes(4)?.try_into().ok()?;
@@ -115,24 +144,70 @@ impl<S: Socket> Server<S> {
         });
         Some(Ok(ip))
     }
-    fn roster(&mut self) {
-        let mut w = vec![3];
-        string(&mut w, b"Eden Connect");
-        string(&mut w, b"");
+    pub fn member_count(&self)->usize { self.members.len() }
+
+    fn roster_packet(&self)->Option<rusty_enet::Packet> {
+        let fixed = 1 + 4*6 + ROOM_NAME.len() + 2 + GAME_NAME.len() + self.members[0].nick.len();
+        let size = fixed + self.members.iter().map(|m| 20+m.nick.len()+m.game.len()).sum::<usize>();
+        if !self.budget.fits(size) {return None;}
+        let mut w=Vec::with_capacity(size);
+        w.push(3);
+        string(&mut w,ROOM_NAME);
+        string(&mut w,b"");
         w.extend_from_slice(&(SLOTS as u32).to_be_bytes());
         w.extend_from_slice(&self.port.to_be_bytes());
-        string(&mut w, b"Super Smash Bros. Ultimate");
-        string(&mut w, &self.members[0].nick);
+        string(&mut w,GAME_NAME);
+        string(&mut w,&self.members[0].nick);
         w.extend_from_slice(&(self.members.len() as u32).to_be_bytes());
         for m in &self.members {
-            string(&mut w, &m.nick);
+            string(&mut w,&m.nick);
             w.extend_from_slice(&m.ip);
             w.extend_from_slice(&m.game);
-            w.extend_from_slice(&[0; 12]);
+            w.extend_from_slice(&[0;12]);
         }
-        let Some(pkt)=self.budget.packet(&w) else{return;};
-        for id in self.members.iter().filter_map(|m| m.peer) {
-            let _ = self.host.peer_mut(id).send(0, &pkt);
+        debug_assert_eq!(size,w.len());
+        self.budget.packet(&w)
+    }
+
+    fn publish_roster(&mut self, skip: Option<PeerID>) {
+        let pkt=self.roster_packet();
+        let mut delivered=0;
+        let mut failed=0;
+        for id in self.members.iter().filter_map(|m| m.peer).filter(|id| Some(*id)!=skip) {
+            if pkt.as_ref().is_some_and(|p|self.host.peer_mut(id).send(0,p).is_ok()) {delivered+=1;} else {failed+=1;}
+        }
+        self.delivery.failures+=failed;
+        self.delivery.partial+=u64::from(failed>0 && delivered>0);
+    }
+
+    fn joined(&mut self,id:PeerID,ip:Ip)->bool {
+        let mut success=[2u8;5];
+        success[1..].copy_from_slice(&ip);
+        let admitted=self.roster_packet().zip(self.budget.packet(&success))
+            .is_some_and(|(roster,reply)| {
+                let peer=self.host.peer_mut(id);
+                peer.send(0,&roster).and_then(|_|peer.send(0,&reply)).is_ok()
+            });
+        if admitted {
+            self.pending.retain(|(p,_)|*p!=id);
+            self.publish_roster(Some(id));
+        } else {
+            self.members.retain(|m|m.peer!=Some(id));
+            self.delivery.failures+=1;
+            self.disconnect_pending(id);
+        }
+        admitted
+    }
+
+    fn disconnect_pending(&mut self,id:PeerID) {
+        self.pending.retain(|(p,_)|*p!=id);
+        self.host.peer_mut(id).disconnect_now(0);
+    }
+
+    fn expire(&mut self,now:Instant) {
+        while let Some(&(id,_))=self.pending.iter().find(|(_,at)|now>=*at) {
+            self.disconnect_pending(id);
+            self.delivery.expired+=1;
         }
     }
     fn route(&mut self, source: Option<PeerID>, wire: &[u8]) -> Option<bool> {
@@ -154,20 +229,20 @@ impl<S: Socket> Server<S> {
         {
             return None;
         }
-        let mut local = false;
-        let pkt=self.budget.packet(wire)?;
-        for m in self
-            .members
-            .iter()
-            .filter(|m| m.peer != source && (broadcast || m.ip == to))
-        {
-            if let Some(id) = m.peer {
-                self.host.peer_mut(id).send(0, &pkt).ok()?;
-            } else {
-                local = true
-            }
+        let mut local=false;
+        let mut sent=0;
+        let mut failed=0;
+        let pkt=self.budget.packet(wire);
+        for m in self.members.iter().filter(|m|m.peer!=source && (broadcast || m.ip==to)) {
+            if let Some(id)=m.peer {
+                if pkt.as_ref().is_some_and(|p|self.host.peer_mut(id).send(0,p).is_ok()) {sent+=1;} else {failed+=1;}
+            } else {local=true;}
         }
-        Some(local)
+        if !broadcast && !local && sent==0 && failed==0 {failed=1;}
+        self.delivery.failures+=failed;
+        self.delivery.partial+=u64::from(failed>0 && (sent>0 || local));
+        // Deliver the host's own copy even if another destination refused.
+        if failed>0 && !local {None} else {Some(local)}
     }
     pub fn send_room(&mut self, w: &[u8]) -> bool {
         self.route(None, w).is_some()
@@ -180,14 +255,25 @@ impl<S: Socket> Server<S> {
         mut receive: impl FnMut(&[u8], &mut [u8]) -> Option<usize>,
         mut lost: impl FnMut(Ip),
     ) -> Result<(), S::Error> {
+        self.expire(Instant::now());
         for _ in 0..32 {
             match self.host.service()? {
                 None => break,
+                Some(Event::Connect {peer,..}) => {
+                    let id=peer.id();
+                    if self.pending.len()<PENDING_LIMIT {
+                        self.pending.push((id,Instant::now()+ADMISSION_TIME));
+                    } else {
+                        self.delivery.rejected+=1;
+                        peer.disconnect_now(0);
+                    }
+                }
                 Some(Event::Disconnect { peer, .. }) => {
                     let id = peer.id();
+                    self.pending.retain(|(p,_)|*p!=id);
                     if let Some(i) = self.members.iter().position(|m| m.peer == Some(id)) {
                         lost(self.members.remove(i).ip);
-                        self.roster();
+                        self.publish_roster(None);
                     }
                 }
                 Some(Event::Receive {
@@ -200,34 +286,26 @@ impl<S: Socket> Server<S> {
                         continue;
                     };
                     match kind {
-                        1 => {
-                            if let Some(result) = self.admit(id, body) {
-                                let reply = match result {
-                                    Ok(ip) => {
-                                        self.roster();
-                                        let mut w = vec![2];
-                                        w.extend(ip);
-                                        w
-                                    }
-                                    Err(10) => vec![10, 0, 0, 0, 1],
-                                    Err(rc) => vec![rc],
-                                };
-                                if let Some(pkt)=self.budget.packet(&reply){let _=self.host.peer_mut(id).send(0,&pkt);}
-                            }
-                        }
-                        4 => {
-                            if let Some(m) = self.members.iter_mut().find(|m| m.peer == Some(id)) {
-                                let mut f = Fields(body);
-                                if f.string().is_some()
-                                    && f.bytes(8).is_some()
-                                    && f.string().is_some()
-                                    && f.0.is_empty()
-                                {
-                                    m.game = body.to_vec();
-                                    self.roster();
+                        1 if self.pending.iter().any(|(p,_)|*p==id) => {
+                            match self.admit(id,body) {
+                                Some(Ok(ip))=>{self.joined(id,ip);}
+                                Some(Err(rc))=>{
+                                    let status=[rc,0,0,0,1];
+                                    let len=if rc==10 {5} else {1};
+                                    if self.budget.packet(&status[..len]).is_some_and(|p|self.host.peer_mut(id).send(0,&p).is_ok()) {
+                                        self.host.peer_mut(id).disconnect_later(0);
+                                    } else {self.delivery.failures+=1;self.disconnect_pending(id);}
                                 }
+                                None=>{self.delivery.rejected+=1;self.disconnect_pending(id);}
                             }
                         }
+                        4 if valid_metadata(body) => {
+                            if let Some(m)=self.members.iter_mut().find(|m|m.peer==Some(id)) {
+                                m.game=body.to_vec();
+                                self.publish_roster(None);
+                            }
+                        }
+                        4 => {self.delivery.rejected+=1;}
                         5 | 6 if self.route(Some(id), packet.data()) == Some(true) => {
                                 let mut out = [0; 15 + 0x480];
                                 if let Some(w) =
@@ -260,6 +338,37 @@ mod tests {
     use super::*;
     use crate::model::join_request;
     use std::net::UdpSocket;
+
+    #[test]
+    fn failed_success_send_releases_member_and_pending_slot() {
+        let mut s=Server::new(UdpSocket::bind("127.0.0.1:0").unwrap(),24872,"pw","Host").unwrap();
+        let peer=PeerID(0);
+        s.pending.push((peer,Instant::now()+ADMISSION_TIME));
+        let ip=s.admit(peer,&join_request("Guest","pw")[1..]).unwrap().unwrap();
+        // No connected transport peer can accept either reliable packet.
+        assert!(!s.joined(peer,ip));
+        assert_eq!(s.member_count(),1);
+        assert!(s.pending.is_empty());
+        assert_eq!(s.delivery.failures,1);
+    }
+
+    #[test]
+    fn metadata_bounds_apply_before_copy_and_deadlines_release_peers() {
+        fn fields(name:usize,version:usize)->Vec<u8> {
+            let mut b=Vec::new();string(&mut b,&vec![b'x';name]);b.extend_from_slice(&[0;8]);
+            string(&mut b,&vec![b'1';version]);b
+        }
+        assert!(valid_metadata(&fields(MAX_GAME_NAME,MAX_VERSION)));
+        assert!(!valid_metadata(&fields(MAX_GAME_NAME+1,1)));
+        assert!(!valid_metadata(&fields(1,MAX_VERSION+1)));
+        let mut s=Server::new(UdpSocket::bind("127.0.0.1:0").unwrap(),24872,"pw","Host").unwrap();
+        let now=Instant::now();
+        s.pending.push((PeerID(0),now));
+        s.pending.push((PeerID(1),now+ADMISSION_TIME));
+        s.expire(now);
+        assert_eq!(s.pending.len(),1);
+        assert_eq!(s.delivery.expired,1);
+    }
 
     #[test]
     fn password_and_address_ownership_follow_peer_lifetime() {

@@ -11,6 +11,11 @@ struct Retained { data:Box<[u8]>, totals:Arc<Totals>, charge:usize }
 impl AsRef<[u8]> for Retained {fn as_ref(&self)->&[u8]{&self.data}}
 impl Drop for Retained {fn drop(&mut self){self.totals.live.fetch_sub(self.charge,Relaxed);}}
 impl Budget {
+    // The room worker is the sole producer. Transport releases can only
+    // decrease the charge between this preflight and packet construction.
+    pub fn fits(&self,len:usize)->bool {
+        self.0.live.load(Relaxed).checked_add(len.max(128)).is_some_and(|n| n<=LIMIT)
+    }
     pub fn packet(&self,data:&[u8])->Option<Packet>{
         // A minimum charge bounds the number of small reliable packets too.
         let charge=data.len().max(128);
