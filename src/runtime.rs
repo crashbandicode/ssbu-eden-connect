@@ -24,6 +24,7 @@ const EVENTS: &str = "sd:/ultimate/eden-connect/events.log";
 const LAST: &str = "sd:/ultimate/eden-connect/last-host.txt";
 pub(crate) static ADMISSION: crate::ldn::Admission = crate::ldn::Admission::empty();
 static SOCKET_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OUTBOX: std::sync::OnceLock<std::sync::Mutex<crate::outbox::Writer>> = std::sync::OnceLock::new();
 static SOCKETS: std::sync::OnceLock<std::sync::Mutex<crate::datagram::Plane>> =
     std::sync::OnceLock::new();
 use crate::state_event::{
@@ -199,6 +200,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let nick = format!("Switch{:08x}", unsafe { nn::os::GetSystemTick() } as u32);
     let mut session: Option<(Client<Udp>, SocketAddrV4)> = None;
     let plane = SOCKETS.get_or_init(|| std::sync::Mutex::new(crate::datagram::Plane::default()));
+    let (writer, mut outbound) = crate::outbox::channel();
+    if OUTBOX.set(std::sync::Mutex::new(writer)).is_err() { return; }
     let mut epoch = 0u32;
     let mut scratch = vec![0; crate::proxy::MAX_UDP];
     let mut encoded = vec![0; crate::proxy::MAX_UDP + 40];
@@ -283,9 +286,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
             {
                 let before = counts[0];
                 for _ in 0..32 {
-                    let Some(n) = relay.outgoing(&mut scratch, &mut encoded) else {
-                        break;
-                    };
+                    let Some(next) = outbound.next(epoch.into(),generation(), &mut encoded) else { break };
+                    let Some(n) = next else { continue };
                     let queued = c.send_room(&encoded[..n]);
                     if queued { counts[0] = counts[0].saturating_add(1); }
                     MARKS.mark(epoch.into(), if queued { Verb::ProxyQueued } else { Verb::ProxyQueueFailed });

@@ -51,7 +51,7 @@ impl Queue {
 pub struct Tag {
     pub fd: i32,
     pub(crate) generation: u64,
-    session: u64,
+    pub(crate) session: u64,
 }
 
 pub struct Plane {
@@ -59,7 +59,6 @@ pub struct Plane {
     generation: u64,
     bound: Option<SocketAddrV4>,
     broadcast: bool,
-    outgoing: Queue,
     incoming: Queue,
 }
 impl Default for Plane {
@@ -70,7 +69,6 @@ impl Default for Plane {
             generation: 0,
             bound: None,
             broadcast: false,
-            outgoing: Queue::new(),
             incoming: Queue::new(),
         }
     }
@@ -102,7 +100,6 @@ impl Plane {
         self.bound = None;
         self.broadcast = false;
         self.incoming.clear();
-        self.outgoing.clear();
     }
     pub fn close(&mut self, t: Tag) -> bool {
         if self.tag != Some(t) {
@@ -124,26 +121,6 @@ impl Plane {
         }
         self.broadcast = on;
         true
-    }
-    pub fn send(&mut self, t: Tag, to: SocketAddrV4, data: &[u8]) -> bool {
-        let Some(from) = self.bound else {
-            return false;
-        };
-        self.tag == Some(t)
-            && self.outgoing.push(
-                Route {
-                    from,
-                    to,
-                    broadcast: self.broadcast && to.ip().octets()[3] == 255,
-                },
-                data,
-            )
-    }
-    pub fn next_send(&mut self, out: &mut [u8]) -> Option<(Route, usize)> {
-        if out.len() < self.outgoing.meta.front()?.1 {
-            return None;
-        }
-        self.outgoing.read(out, false)
     }
     pub fn destination(&self, r: Route) -> Option<Tag> {
         let bound = self.bound?;
@@ -282,19 +259,6 @@ impl Ingress {
         }
     }
 }
-impl Relay<'_> {
-    pub fn outgoing(&self, scratch: &mut [u8], wire: &mut [u8]) -> Option<usize> {
-        let (r, n) = {
-            let mut plane = self.plane.try_lock().ok()?;
-            if plane.tag()?.session != self.epoch {
-                return None;
-            }
-            plane.next_send(scratch)?
-        };
-        r.encode(&scratch[..n], wire)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,12 +272,9 @@ mod tests {
             assert!(plane.bind(tag, endpoint));
             (tag, std::sync::Mutex::new(plane))
         };
-        let (at, ap) = setup(5, a);
+        let (at, _ap) = setup(5, a);
         let (bt, bp) = setup(11, b);
-        let sender = Relay {
-            plane: &ap,
-            epoch: 5,
-        };
+        let (mut writer, mut reader) = crate::outbox::channel();
         let receiver = Relay {
             plane: &bp,
             epoch: 11,
@@ -323,8 +284,8 @@ mod tests {
         net[0x73] = 1;
         let mut scratch = [0; 84];
         let mut wire = [0; 128];
-        assert!(ap.lock().unwrap().send(at, b, b"first"));
-        let n = sender.outgoing(&mut scratch, &mut wire).unwrap();
+        assert!(writer.send(at, Route { from: a, to: b, broadcast: false }, b"first"));
+        let n = reader.next(5, at.generation, &mut wire).unwrap().unwrap();
         let stale = Relay {
             plane: &bp,
             epoch: 10,
@@ -442,13 +403,11 @@ mod tests {
         assert_eq!(p.receive(t, &mut short, true), Some((peer, MAX_UDP)));
         assert_eq!(short, [3; 5]);
         assert_eq!(p.receive(t, &mut short, false), Some((peer, MAX_UDP)));
-        assert!(p.send(t, peer, b"old"));
         assert!(p.close(t));
         let next = p.open(1, 71).unwrap();
         p.bind(next, local);
         assert!(!p.deliver(t, r, b"late"));
         assert!(!p.close(t));
-        assert!(p.next_send(&mut short).is_none());
         assert!(p.receive(next, &mut short, false).is_none());
         let br = Route {
             to: "192.168.1.255:4321".parse().unwrap(),

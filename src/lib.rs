@@ -5,6 +5,7 @@ pub mod control_hooks;
 pub mod client;
 pub mod proxy;
 pub mod datagram;
+pub mod outbox;
 pub mod imports;
 pub mod completion;
 pub mod station;
