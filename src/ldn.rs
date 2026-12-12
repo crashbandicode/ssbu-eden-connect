@@ -239,6 +239,36 @@ impl Control {
             .then_some(&self.network)
             .ok_or(BAD_STATE)
     }
+    /// SDK projections of the committed Sync/Create record. The version is
+    /// node zero's (host), never the guest's requested communication version.
+    pub fn network_config(&self) -> Result<[u8; 32], u32> {
+        let n = self.network()?;
+        let mut out = [0; 32];
+        out[..16].copy_from_slice(&n[..16]);
+        out[16..18].copy_from_slice(&n[0x48..0x4a]);
+        out[18] = n[0x66];
+        out[20..22].copy_from_slice(&n[0x96..0x98]);
+        Ok(out)
+    }
+    pub fn security_parameter(&self) -> Result<[u8; 32], u32> {
+        let n = self.network()?;
+        let mut out = [0; 32];
+        out[..16].copy_from_slice(&n[0x50..0x60]);
+        out[16..].copy_from_slice(&n[16..32]);
+        Ok(out)
+    }
+    /// Disconnect sends the selected host the guest's assigned node, including
+    /// the node ID from Sync (not the provisional node in Connect).
+    pub fn disconnect(&mut self, out: &mut [u8]) -> Result<usize, u32> {
+        let n = self.network()?;
+        let association = self.association.as_ref().ok_or(BAD_STATE)?;
+        let node = n[0x68..0x268].as_chunks::<64>().0.iter().skip(1)
+            .find(|n| n[11] == 1 && n[..10] == association.node[..10]).ok_or(BAD_STATE)?;
+        let written = Message {source:self.ip, destination:association.host, broadcast:false,
+            body:Body::Disconnect(node)}.write(out).ok_or(BAD_STATE)?;
+        self.transition(State::Station)?;
+        Ok(written)
+    }
     pub fn scan_request(&self) -> Result<Message<'static>, u32> {
         if self.state != State::Station {
             return Err(BAD_STATE);
