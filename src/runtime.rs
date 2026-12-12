@@ -8,6 +8,7 @@ const DIR: &str = "sd:/ultimate/eden-connect";
 const CMD: &str = "sd:/ultimate/eden-connect/command.txt";
 const EVENTS: &str = "sd:/ultimate/eden-connect/events.log";
 const LAST: &str = "sd:/ultimate/eden-connect/last-host.txt";
+pub(crate) static ADMISSION:crate::ldn::Admission=crate::ldn::Admission::empty();
 const NONBLOCK: i32 = 0x80; // Horizon MSG_DONTWAIT
 struct Udp(i32);
 fn native(a: SocketAddrV4) -> libc::sockaddr_in {
@@ -51,16 +52,16 @@ extern "C" fn worker(_: *mut libc::c_void){
             next=Instant::now()+Duration::from_millis(100);
             let mut entry=0; let present=model::entry_present(unsafe {nn::fs::GetEntryType(&mut entry,c"sd:/ultimate/eden-connect/command.txt".as_ptr().cast())} as u32);
             let checked=present.and_then(|found| if !found {Ok(false)} else {model::consume(Path::new(CMD),|cmd|match cmd {
-                Command::Join(to,pw)=>{event(&format!("join {to}")); discovery=None; if let Some((mut old,_))=session.take(){old.leave();}
+                Command::Join(to,pw)=>{ADMISSION.publish(None);event(&format!("join {to}")); discovery=None; if let Some((mut old,_))=session.take(){old.leave();}
                     match Udp::open().map_err(|_|"socket_open").and_then(|s|Client::new(s,to,&nick,pw)) {Ok(c)=>session=Some((c,to)),Err(msg)=>event(msg)}},
-                Command::Leave=>{discovery=None; if let Some((mut c,_))=session.take(){c.leave();} event("leave");},
+                Command::Leave=>{ADMISSION.publish(None);discovery=None; if let Some((mut c,_))=session.take(){c.leave();} event("leave");},
                 Command::Host(port,_)=>event(&format!("host {port} result=not_implemented")),
             })}); if let Some((kind,code))=poll_errors.update(checked){event(&format!("command_error kind={kind:?} code={code:?}"));}
         }
         if let Some((c,to))=&mut session {let prev=c.state; c.tick_control(|wire,out|discovery.as_mut()?.receive(Instant::now(),wire,out)); if c.state!=prev {match c.state {
-            State::Joined(ip)=>{discovery=Some(Box::new(crate::discovery::Worker::new(ip.octets())));event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",c.members));let _=fs::write(LAST,to.to_string());},
+            State::Joined(ip)=>{discovery=Some(Box::new(crate::discovery::Worker::new(ip.octets())));ADMISSION.publish(Some(ip.octets()));event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",c.members));let _=fs::write(LAST,to.to_string());},
             State::End(reason)=>event(reason), _=>(),
-        }} if matches!(c.state,State::End(_)){discovery=None;c.leave();session=None;} }
+        }} if matches!(c.state,State::End(_)){ADMISSION.publish(None);discovery=None;c.leave();session=None;} }
         std::thread::sleep(Duration::from_millis(if session.is_some(){5}else{100}));
     }
 }

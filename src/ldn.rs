@@ -68,6 +68,26 @@ pub enum Backend {
     Room(Ip),
 }
 
+/// The worker publishes the assigned IPv4 for the next Local Wireless visit. A separate
+/// presence bit preserves every IPv4 value; one load cannot mix the two sessions' octets.
+#[derive(Default)]
+pub struct Admission(std::sync::atomic::AtomicU64);
+impl Admission {
+    pub const fn empty() -> Self {
+        Self(std::sync::atomic::AtomicU64::new(0))
+    }
+    pub fn publish(&self, ip: Option<Ip>) {
+        self.0.store(
+            ip.map_or(0, |v| (1u64 << 32) | u64::from(u32::from_be_bytes(v))),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+    pub fn assigned(&self) -> Option<Ip> {
+        let value = self.0.load(std::sync::atomic::Ordering::Acquire);
+        (value != 0).then_some((value as u32).to_be_bytes())
+    }
+}
+
 #[derive(Default)]
 pub struct Visit(Option<Backend>);
 impl Visit {
@@ -294,6 +314,24 @@ mod tests {
         visit.finalize();
         assert_eq!(visit.initialize(Some(ip)), Backend::Room(ip));
         assert_eq!(visit.initialize(None), Backend::Room(ip));
+    }
+
+    #[test]
+    fn admission_changes_only_affect_new_visits() {
+        let admission = Admission::empty();
+        let mut visit = Visit::default();
+        assert_eq!(visit.initialize(admission.assigned()), Backend::Native);
+        let ip = [192, 168, 1, 2];
+        admission.publish(Some(ip));
+        assert_eq!(visit.initialize(admission.assigned()), Backend::Native);
+        visit.finalize();
+        assert_eq!(visit.initialize(admission.assigned()), Backend::Room(ip));
+        admission.publish(None);
+        assert_eq!(visit.initialize(admission.assigned()), Backend::Room(ip));
+        visit.finalize();
+        assert_eq!(visit.initialize(admission.assigned()), Backend::Native);
+        admission.publish(Some([0; 4]));
+        assert_eq!(admission.assigned(), Some([0; 4]));
     }
 
     #[test]
