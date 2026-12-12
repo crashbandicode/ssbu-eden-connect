@@ -6,8 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Stock-3 public Scan: 1.014 s, including the one-second discovery interval.
-pub const SCAN_BOUND: Duration = Duration::from_millis(1014);
+// One second of discovery and one second for worker scheduling and publication.
+pub const SCAN_BOUND: Duration = Duration::from_secs(2);
 // LANDiscovery::Connect in Eden 3c9c161a4a uses a one-second association window.
 pub const CONNECT_BOUND: Duration = Duration::from_secs(1);
 const PENDING: u32 = u32::MAX;

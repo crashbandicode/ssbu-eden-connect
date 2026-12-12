@@ -56,7 +56,9 @@ pub(super) fn admit(epoch: NonZeroU32, ip: Ip, notice: Notice) {
     }));
 }
 pub(super) fn set_role(epoch:NonZeroU32,host:bool){HOST_EPOCH.store(if host {epoch.get().into()}else{0},Release);}
+pub(super) fn warm(){drop(LIVE.lock().unwrap());}
 pub(super) fn retire() {
+    sockets::retire();
     LIVE.lock().unwrap().take();
 }
 pub(super) fn network() -> Option<Network> {
@@ -97,14 +99,26 @@ pub(super) fn lost(ip: Ip) {
     }
 }
 pub(super) fn service(client: &mut Session) -> Result<(), &'static str> {
+    sockets::reap();
     if REFUSED.swap(false, AcqRel) && !LOGGED.swap(true, AcqRel) {
         event("station_wait_refused thread_or_caller");
     }
     let reset = RESET.load(Acquire);
     if reset != 0 {
         let mut g = LIVE.lock().unwrap();
-        if let Some(l) = g.as_ref() {
+        if let Some(l) = g.as_mut() {
             if u64::from(l.epoch.get()) == reset {
+                if let Some((buf,n))=l.service.final_wire()? {
+                    if !client.send_room(&buf[..n]){return Err("send_failed");}
+                    client.flush();
+                }
+                let mut sent=true;
+                l.service.worker.control.host_updates(|message|{
+                    let mut buf=[0;15+0x480];
+                    if let Some(n)=message.write(&mut buf){sent &= client.send_room(&buf[..n]);}
+                });
+                if !sent{return Err("send_failed");}
+                sockets::retire();
                 let epoch = l.epoch;
                 let ip = l.service.worker.control.ip();
                 g.take();
@@ -370,7 +384,7 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
                     c.open_station()?;
                     l.threads.observe(pc, thread());
                 }
-                9 => c.close_station()?,
+                9 => l.service.close_station()?,
                 12 => l.service.disconnect()?,
                 13 => unsafe { output(get(0), c.network_config()?)? },
                 14 => unsafe { output(get(0), c.security_parameter()?)? },

@@ -219,7 +219,15 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut session: Option<Session> = None;
     let plane = SOCKETS.get_or_init(|| std::sync::Mutex::new(crate::datagram::Plane::default()));
     let (writer, mut outbound) = crate::outbox::channel();
-    if OUTBOX.set(std::sync::Mutex::new(writer)).is_err() { return; }
+    let writer_lock=std::sync::Mutex::new(writer);
+    drop(writer_lock.lock().unwrap());
+    drop(plane.lock().unwrap());
+    game::warm();
+    if OUTBOX.set(writer_lock).is_err() { return; }
+    if let Err(reason)=game::install(){event(reason);if reason!="unavailable: guard"{return;}}
+    heap::arm();
+    let (other, peak)=heap::reading();
+    event(&format!("eden-connect/0.1.0 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
     let mut new_host=false;
     let mut epoch = 0u32;
     let mut scratch = vec![0; crate::proxy::MAX_UDP];
@@ -407,10 +415,6 @@ fn install() {
             return;
         }
     }
-    if let Err(reason) = game::install() {
-        event(reason);
-        if reason != "unavailable: guard" {return;}
-    }
     unsafe {
         let t = (&raw mut THREAD).cast::<nn::os::ThreadType>();
         let p = nn::os::GetThreadPriority(nn::os::GetCurrentThread());
@@ -427,9 +431,6 @@ fn install() {
             return;
         }
         nn::os::SetThreadNamePointer(t, c"eden-connect".as_ptr().cast());
-        let (other, peak) = heap::reading();
-        event(&format!("eden-connect/0.1.0 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}", env!("EDEN_CONNECT_REV")));
-        heap::arm();
         nn::os::StartThread(t);
     }
 }

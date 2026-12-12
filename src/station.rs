@@ -133,6 +133,19 @@ impl<N: Notify> Service<N> {
         self.pending = Some((buf, n));
         Ok(())
     }
+    pub fn close_station(&mut self)->Result<(),u32> {
+        if self.worker.control.state()==crate::ldn::State::Connected {self.disconnect()?;}
+        self.worker.control.close_station()
+    }
+    pub fn final_wire(&mut self)->Result<Option<([u8;79],usize)>, &'static str>{
+        if self.worker.control.state()==crate::ldn::State::Connected {
+            self.disconnect().map_err(|_|"disconnect_failed")?;
+        }
+        if self.worker.control.state()==crate::ldn::State::Created {
+            self.worker.control.destroy().map_err(|_|"destroy_failed")?;
+        }
+        Ok(self.pending.take().filter(|(wire,_)|wire[..2]==[6,4]))
+    }
     /// True only when an unsuccessful public completion scheduled its own disconnect.
     pub fn complete(&mut self, now: Instant) -> bool {
         let rc = match self.round {
@@ -171,7 +184,7 @@ impl<N: Notify> Service<N> {
             c.cancel();
         }
         self.round = None;
-        self.pending = None;
+        if self.pending.as_ref().is_some_and(|(wire,_)|wire[..2]!=[6,4]) {self.pending=None;}
     }
 }
 impl<N: Notify> Drop for Service<N> {

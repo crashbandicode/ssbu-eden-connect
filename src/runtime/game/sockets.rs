@@ -29,6 +29,26 @@ unsafe fn endpoint(ptr: usize, len: usize) -> Option<SocketAddrV4> {
         u16::from_be_bytes([bytes[2], bytes[3]]),
     ))
 }
+// The game owns the actual SDK reservation until its native Close. Retirement
+// detaches our bookkeeping; it cannot close a descriptor behind the game's back.
+pub(super) fn retire() {
+    if let Some(plane)=SOCKETS.get() {
+        let mut p=plane.lock().unwrap();
+        if let Some(t)=p.tag(){
+            let _=FD.compare_exchange(t.fd,-1,AcqRel,Acquire);
+            p.close(t);
+        }
+        SOCKET_GENERATION.store(0,Release);
+    }
+}
+pub(super) fn reap() {
+    if FD.load(Acquire)==-1 {
+        if let Some(plane)=SOCKETS.get(){
+            let mut p=plane.lock().unwrap();
+            if FD.load(Acquire)==-1 && p.tag().is_some(){p.clear();}
+        }
+    }
+}
 pub(super) unsafe fn call(
     i: usize,
     epoch: u64,
@@ -62,6 +82,8 @@ pub(super) unsafe fn call(
         if FD.load(Acquire) != -1 {
             return Some(fail(24));
         }
+        if !ADMISSION.session().is_some_and(|(id,_)|u64::from(id.get())==epoch){return Some(fail(107));}
+        p.clear(); // A preceding Close may have detached while this mutex was busy.
         let original: unsafe extern "C" fn(i32, i32, i32) -> i32 =
             unsafe { std::mem::transmute(ORIGINAL.get()?[15]) };
         let fd = unsafe { original(2, 2, 17) };
@@ -84,6 +106,16 @@ pub(super) unsafe fn call(
     if fd < 0 || FD.load(Acquire) != fd {
         return None;
     }
+    if i==21 {
+        // Claim Close before touching the receive mutex. No new tagged open can
+        // publish while the native Close runs on this same caller thread.
+        if FD.compare_exchange(fd,-2,AcqRel,Acquire).is_err(){return None;}
+        SOCKET_GENERATION.store(0,Release);
+        let close:unsafe extern "C" fn(i32)->i32=unsafe {std::mem::transmute(ORIGINAL.get()?[21])};
+        let rc=unsafe {close(fd)};
+        FD.store(-1,Release);
+        return Some(rc as usize);
+    }
     if i == 18 {
         return Some(unsafe { send(fd, epoch, &get) });
     }
@@ -94,12 +126,6 @@ pub(super) unsafe fn call(
     let Some(t) = p.tag().filter(|t| t.fd == fd) else {
         return Some(fail(9));
     };
-    if i == 21 {
-        SOCKET_GENERATION.store(0, Release);
-        p.close(t);
-        FD.store(-1, Release);
-        return None;
-    } // original owns native reservation
     if OWNER.load(Acquire) != epoch
         || ADMISSION
             .session()
