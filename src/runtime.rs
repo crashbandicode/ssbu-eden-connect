@@ -217,6 +217,46 @@ impl Session {
         match self {Self::Guest(c,_)=>c.leave(),Self::Host(s,_)=>s.close()}
     }
 }
+// UI and command-file entry both dispatch only on the room worker.
+fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_host: &mut bool) {
+    match cmd {
+        Command::Join(to, pw) => {
+            if !game::available(crate::imports::GUEST_ROLE){event("unavailable: guard");return;}
+            ADMISSION.publish(None);
+            game::retire();
+            event(&format!("join {to}"));
+            if let Some(mut old) = session.take() {
+                old.leave();
+            }
+            match Udp::open(0)
+                .map_err(|_| "socket_open")
+                .and_then(|s| Client::new(s, to, nick, pw))
+            {
+                Ok(c) => *session = Some(Session::Guest(c, to)),
+                Err(msg) => event(msg),
+            }
+        }
+        Command::Leave => {
+            ADMISSION.publish(None);
+            game::retire();
+            if let Some(mut c) = session.take() {
+                c.leave();
+            }
+            event("leave");
+        }
+        Command::Host(port, pw) => {
+            if !game::available(crate::imports::HOST_ROLE){event("unavailable: guard");return;}
+            ADMISSION.publish(None);
+            game::retire();
+            if let Some(mut old)=session.take(){old.leave();}
+            match Udp::open(port).map_err(|_|"socket_open").and_then(|s|crate::server::Server::new(s,port,pw,nick)){
+                Ok(server)=>{*session=Some(Session::Host(server,port));*new_host=true;}
+                Err(reason)=>event(reason),
+            }
+        }
+    }
+}
+
 fn in_network()->bool {
     let state=game::actions::state();
     state==crate::ldn::State::Connected as u32 || state==crate::ldn::State::Created as u32
@@ -263,42 +303,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 if !found {
                     Ok(false)
                 } else {
-                    model::consume(Path::new(CMD), |cmd| match cmd {
-                        Command::Join(to, pw) => {
-                            if !game::available(crate::imports::GUEST_ROLE){event("unavailable: guard");return;}
-                            ADMISSION.publish(None);
-                            game::retire();
-                            event(&format!("join {to}"));
-                            if let Some(mut old) = session.take() {
-                                old.leave();
-                            }
-                            match Udp::open(0)
-                                .map_err(|_| "socket_open")
-                                .and_then(|s| Client::new(s, to, &nick, pw))
-                            {
-                                Ok(c) => session = Some(Session::Guest(c, to)),
-                                Err(msg) => event(msg),
-                            }
-                        }
-                        Command::Leave => {
-                            ADMISSION.publish(None);
-                            game::retire();
-                            if let Some(mut c) = session.take() {
-                                c.leave();
-                            }
-                            event("leave");
-                        }
-                        Command::Host(port, pw) => {
-                            if !game::available(crate::imports::HOST_ROLE){event("unavailable: guard");return;}
-                            ADMISSION.publish(None);
-                            game::retire();
-                            if let Some(mut old)=session.take(){old.leave();}
-                            match Udp::open(port).map_err(|_|"socket_open").and_then(|s|crate::server::Server::new(s,port,pw,&nick)){
-                                Ok(server)=>{session=Some(Session::Host(server,port));new_host=true;}
-                                Err(reason)=>event(reason),
-                            }
-                        }
-                    })
+                    model::consume(Path::new(CMD), |cmd| dispatch(cmd, &mut session, &nick, &mut new_host))
                 }
             });
             if let Some((kind, code)) = poll_errors.update(checked) {
