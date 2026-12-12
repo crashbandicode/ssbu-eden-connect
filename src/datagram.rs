@@ -224,6 +224,51 @@ impl Relay<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn two_workers_exchange_a_datagram_and_ignore_retired_session() {
+        let a = "192.168.1.1:35671".parse::<SocketAddrV4>().unwrap();
+        let b = "192.168.1.2:49212".parse::<SocketAddrV4>().unwrap();
+        let setup = |epoch, endpoint| {
+            let mut plane = Plane::default();
+            let tag = plane.open(epoch, 4).unwrap();
+            assert!(plane.bind(tag, endpoint));
+            (tag, std::sync::Mutex::new(plane))
+        };
+        let (at, ap) = setup(5, a);
+        let (bt, bp) = setup(11, b);
+        let sender = Relay {
+            plane: &ap,
+            epoch: 5,
+        };
+        let receiver = Relay {
+            plane: &bp,
+            epoch: 11,
+        };
+        let mut net = [0; 0x480];
+        net[0x68..0x6c].copy_from_slice(&[1, 1, 168, 192]);
+        net[0x73] = 1;
+        let mut scratch = [0; 84];
+        let mut wire = [0; 128];
+        assert!(ap.lock().unwrap().send(at, b, b"first"));
+        let n = sender.outgoing(&mut scratch, &mut wire).unwrap();
+        let stale = Relay {
+            plane: &bp,
+            epoch: 10,
+        };
+        assert!(!stale.incoming(&net, &wire[..n], &mut scratch));
+        assert!(!receiver.incoming(&[0; 0x480], &wire[..n], &mut scratch));
+        assert!(receiver.incoming(&net, &wire[..n], &mut scratch));
+        assert_eq!(
+            bp.lock().unwrap().receive(bt, &mut scratch, false),
+            Some((a, 5))
+        );
+        assert_eq!(&scratch[..5], b"first");
+        assert!(bp
+            .lock()
+            .unwrap()
+            .receive(bt, &mut scratch, false)
+            .is_none());
+    }
+    #[test]
     fn queue_full_peek_truncation_and_fd_reuse() {
         let mut p = Plane::default();
         let t = p.open(1, 71).unwrap();
