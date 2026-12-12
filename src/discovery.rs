@@ -106,6 +106,32 @@ impl<const N: usize> ScanRound<N> {
 mod tests {
     use super::*;
     #[test]
+    fn eden_3c9c161a_station_node_and_host_sync_vectors() {
+        // lan_discovery.cpp GetNodeInfo, Connect, ReceivePacket(Connect), UpdateNodes;
+        // ldn_types.h NodeInfo=64, nodes offset 0x68. Zeroed synthetic user/config.
+        // Host uses packet.local_ip for the Sync destination, never the node's reversed IP.
+        let now = Instant::now(); let mut g = Worker::<1>::new([192,168,7,31]);
+        g.control.initialize(); g.control.open_station().unwrap();
+        let mut advertised = [0;0x480]; advertised[16]=0x73; advertised[0x67]=1;
+        advertised[0x68..0x74].copy_from_slice(&[12,7,168,192,2,0,192,168,7,12,0,1]);
+        let mut user=[0;48]; user[..2].copy_from_slice(b"P2");
+        let mut expected=[0;79]; expected[..29].copy_from_slice(&[
+            6,2,192,168,7,31,192,168,7,12,0,0,0,0,64,
+            31,7,168,192,2,0,192,168,7,31,0,1,b'P',b'2']);
+        expected[61..63].copy_from_slice(&[0x34,0x12]);
+        let mut got=[0;79]; assert_eq!(g.control.begin_connect(now,&advertised,&user,0x1234).unwrap().write(&mut got),Some(79));
+        assert_eq!(got,expected);
+        let mut synced = advertised; synced[0x67]=2;
+        synced[0xa8..0xb6].copy_from_slice(&[31,7,168,192,2,0,192,168,7,31,1,1,b'P',b'2']);
+        synced[0xd6..0xd8].copy_from_slice(&[0x34,0x12]);
+        let mut wire=[0;15+0x480];wire[..15].copy_from_slice(&[6,3,192,168,7,12,192,168,7,31,0,0,0,4,0x80]);wire[15..].copy_from_slice(&synced);
+        wire[15+0xa8..15+0xac].reverse(); let mut decision=None;
+        g.receive_observed(now,&wire,&mut [],|r| decision=Some(r));assert_eq!(decision,Some(Err("member")));
+        assert!(g.control.network().is_err());
+        wire[15+0xa8..15+0xac].reverse();g.receive_observed(now,&wire,&mut [],|r| decision=Some(r));
+        assert_eq!(decision,Some(Ok(())));assert_eq!(g.control.network(),Ok(&synced));
+    }
+    #[test]
     fn connect_requires_timely_sync_for_own_station() {
         use crate::ldn::{State, CONNECTION_FAILED};
         let now = Instant::now();
