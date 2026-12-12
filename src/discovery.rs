@@ -30,6 +30,7 @@ impl<const N: usize> Worker<N> {
             if bytes.starts_with(&[6,3]) { sync(Err("encoding")); }
             return None;
         };
+        self.control.host_request(&msg);
         let accepted = self.control.station_update(now, &msg);
         if matches!(msg.body, Body::Sync(_)) { sync(accepted); }
         if let Some(scan) = &mut self.scan {

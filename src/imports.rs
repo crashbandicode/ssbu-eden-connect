@@ -108,17 +108,41 @@ impl Import {
         Ok((target, found))
     }
 }
+pub const HOST: [Import; 5] = [
+    import!(0x39c0ee0,0x529f650,c"_ZN2nn3ldn15OpenAccessPointEv"),
+    import!(0x39c0ef0,0x529f658,c"_ZN2nn3ldn16CloseAccessPointEv"),
+    import!(0x39c0f40,0x529f680,c"_ZN2nn3ldn16SetAdvertiseDataEPKvm"),
+    import!(0x39c0f80,0x529f6a0,c"_ZN2nn3ldn13CreateNetworkERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_10UserConfigE"),
+    import!(0x39c0fc0,0x529f6c0,c"_ZN2nn3ldn14DestroyNetworkEv"),
+];
+pub const COUNT: usize = GUEST.len() + HOST.len();
+pub fn site(i: usize) -> &'static Import {
+    if i < GUEST.len() { &GUEST[i] } else { &HOST[i-GUEST.len()] }
+}
+pub const GUEST_ROLE: u8 = 1;
+pub const HOST_ROLE: u8 = 2;
+pub fn roles(i: usize) -> u8 {
+    match i {
+        11 | 12 => GUEST_ROLE,
+        22.. => HOST_ROLE,
+        _ => GUEST_ROLE | HOST_ROLE,
+    }
+}
+pub fn qualified_roles(qualified: &[bool; COUNT]) -> u8 {
+    qualified.iter().enumerate().fold(GUEST_ROLE | HOST_ROLE, |mask,(i,&ok)| {
+        if ok {mask} else {mask & !roles(i)}
+    })
+}
 #[cfg(target_os = "switch")]
-pub fn qualify() -> Result<[(usize, usize); 22], (usize, Rejected)> {
+pub fn qualify(site: &Import) -> Result<(usize, usize), Rejected> {
     use skyline::{
         hooks::{getRegionAddress, Region},
         nn,
     };
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
-    let mut originals = [(0, 0); 22];
-    for (i, (site, original)) in GUEST.iter().zip(&mut originals).enumerate() {
+
         let words = unsafe { &*((base + site.plt) as *const [u32; 16]) };
-        *original = site
+        site
             .target(
                 base,
                 words,
@@ -130,14 +154,26 @@ pub fn qualify() -> Result<[(usize, usize); 22], (usize, Rejected)> {
                 },
                 || unsafe { ((base + site.slot) as *const usize).read_volatile() },
             )
-            .map_err(|e| (i, e))?;
-    }
-    Ok(originals)
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refused_host_import_preserves_guest() {
+        for i in GUEST.len()..COUNT {
+            let mut good=[true;COUNT];good[i]=false;
+            assert_eq!(qualified_roles(&good),GUEST_ROLE);
+        }
+    }
+    #[test]
+    fn refused_guest_only_import_preserves_host() {
+        for i in [11,12] {
+            let mut good=[true;COUNT];good[i]=false;
+            assert_eq!(qualified_roles(&good),HOST_ROLE);
+        }
+    }
     /// Replay input is extracted from the owned 13.0.5 main and SDK, never
     /// included in a distributed NRO or a public test fixture.
     #[test]

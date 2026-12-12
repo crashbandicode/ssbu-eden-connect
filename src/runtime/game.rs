@@ -36,7 +36,10 @@ static REFUSED: AtomicBool = AtomicBool::new(false);
 static LOGGED: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static ORIGINAL: OnceLock<[usize; 22]> = OnceLock::new();
+static HOST_EPOCH: AtomicU64 = AtomicU64::new(0);
+static ROLES: AtomicUsize = AtomicUsize::new(0);
+pub(super) fn available(role: u8) -> bool { ROLES.load(Acquire) & usize::from(role) != 0 }
+static ORIGINAL: OnceLock<[usize; crate::imports::COUNT]> = OnceLock::new();
 unsafe extern "C" {
     #[link_name = "_ZN2nn2os11GetThreadIdEPKNS0_10ThreadTypeE"]
     fn tid(t: *const nn::os::ThreadType) -> u64;
@@ -52,6 +55,7 @@ pub(super) fn admit(epoch: NonZeroU32, ip: Ip, notice: Notice) {
         threads: Threads::default(),
     }));
 }
+pub(super) fn set_role(epoch:NonZeroU32,host:bool){HOST_EPOCH.store(if host {epoch.get().into()}else{0},Release);}
 pub(super) fn retire() {
     LIVE.lock().unwrap().take();
 }
@@ -85,7 +89,13 @@ pub(super) fn receive(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
     if cleanup { MARKS.mark(epoch, Verb::CompletionCleanup); }
     result
 }
-pub(super) fn service(client: &mut Client<Udp>) {
+pub(super) fn lost(ip: Ip) {
+    if let Some(l)=LIVE.lock().unwrap().as_mut() {
+        l.service.worker.control.remove_guest(ip);
+        l.observe();
+    }
+}
+pub(super) fn service(client: &mut Session) -> Result<(), &'static str> {
     if REFUSED.swap(false, AcqRel) && !LOGGED.swap(true, AcqRel) {
         event("station_wait_refused thread_or_caller");
     }
@@ -101,34 +111,41 @@ pub(super) fn service(client: &mut Client<Udp>) {
                 match Notice::new(epoch) {
                     Ok(n) => admit(epoch, ip, n),
                     Err(_) => {
-                        client.state = State::End("state_event_error");
-                        return;
+                        return Err("state_event_error");
                     }
                 }
             }
         }
         RESET.store(0, Release);
     }
+    let mut host_updates=Vec::new();
     let wire = {
         let mut g = LIVE.lock().unwrap();
         let Some(l) = g.as_mut() else {
-            return;
+            return Ok(());
         };
         l.complete(Instant::now());
         l.observe();
+        if matches!(client,Session::Host(..)){
+            l.service.worker.control.host_updates(|message|{
+                let mut buf=[0;15+0x480];
+                if let Some(len)=message.write(&mut buf){host_updates.push(buf[..len].to_vec());}
+            });
+        }
         l.service.replenish(Event::prepare);
         l.service.take_wire().map(|wire| (u64::from(l.epoch.get()), wire))
     };
+    for w in host_updates {if !client.send_room(&w){return Err("send_failed");}}
     if let Some((epoch, (buf, n))) = wire {
         let queued = client.send_room(&buf[..n]);
         if buf[..n].starts_with(&[6, 2]) {
             MARKS.mark(epoch, if queued { Verb::ConnectQueued } else { Verb::ConnectQueueFailed });
         }
         if !queued {
-            client.state = State::End("send_failed");
-            retire();
+            return Err("send_failed");
         }
     }
+    Ok(())
 }
 fn with_live<T>(epoch: u64, f: impl FnOnce(&mut Live) -> Result<T, u32>) -> Result<T, u32> {
     let mut g = LIVE.try_lock().map_err(|_| BAD_STATE)?;
@@ -177,21 +194,25 @@ entry!(send, 18);
 entry!(recv, 19);
 entry!(errno_import, 20);
 entry!(close, 21);
+entry!(open_ap, 22);
+entry!(close_ap, 23);
+entry!(advertise, 24);
+entry!(create, 25);
+entry!(destroy, 26);
 pub(super) fn install() -> Result<(), &'static str> {
     use skyline::{
         hooks::{getRegionAddress, Region},
         patching::Patch,
     };
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
-    let orig = crate::imports::qualify().map_err(|(i, why)| {
-        let s = &crate::imports::GUEST[i];
-        event(&format!(
-            "guard import={:?} plt={:#x} slot={:#x} main={base:#x} {why:x?}",
-            s.symbol, s.plt, s.slot
-        ));
-        "unavailable: guard"
-    })?;
-    let funcs: [unsafe extern "C" fn(); 22] = [
+    use crate::imports::{self, COUNT, GUEST_ROLE, HOST_ROLE};
+    let orig = std::array::from_fn::<_, COUNT, _>(|i| {
+        let site=imports::site(i);
+        imports::qualify(site).map_err(|why| event(&format!("guard import={:?} plt={:#x} slot={:#x} main={base:#x} {why:x?}",site.symbol,site.plt,site.slot))).ok()
+    });
+    let mut roles=imports::qualified_roles(&orig.map(|v|v.is_some()));
+    if roles==0 { return Err("unavailable: guard"); }
+    let funcs: [unsafe extern "C" fn(); COUNT] = [
         init,
         fini,
         state,
@@ -213,29 +234,34 @@ pub(super) fn install() -> Result<(), &'static str> {
         send,
         recv,
         errno_import,
-        close,
+        close, open_ap, close_ap, advertise, create, destroy,
     ];
-    // Native dispatch always uses the looked-up SDK definition, never PLT0.
-    ORIGINAL.set(orig.map(|(sdk, _)| sdk)).map_err(|_| "guest_import_duplicate")?;
-    let resolver_mask = orig.iter().enumerate().fold(0u32, |bits,(i,(sdk,seen))| bits | (u32::from(sdk != seen) << i));
-    event(&format!("guard slots resolver_mask={resolver_mask:#08x} order=GUEST remaining=sdk"));
+    ORIGINAL.set(orig.map(|v|v.map_or(0,|v|v.0))).map_err(|_|"duplicate install")?;
     BASE.store(base, Release);
-    for (i, site) in crate::imports::GUEST.iter().enumerate() {
-        let slot = (base + site.slot) as *const usize;
-        if unsafe { slot.read_volatile() } != orig[i].1
-            || Patch::in_text(site.slot).data(funcs[i] as usize).is_err()
-            || unsafe { slot.read_volatile() } != funcs[i] as usize
-        {
-            // Partial installs remain native even if a foreign owner has taken a slot.
-            for j in (0..=i).rev() {
-                let s = crate::imports::GUEST[j].slot;
-                if unsafe { ((base + s) as *const usize).read_volatile() } == funcs[j] as usize {
-                    let _ = Patch::in_text(s).data(orig[j].1);
+    for group in [GUEST_ROLE | HOST_ROLE, GUEST_ROLE, HOST_ROLE] {
+        if roles & group == 0 { continue; }
+        let mut installed=Vec::new();
+        for i in (0..COUNT).filter(|&i|imports::roles(i)==group) {
+            let site=imports::site(i);
+            let previous=orig[i].unwrap().1;
+            let target=(base+site.slot) as *const usize;
+            if unsafe {target.read_volatile()} == previous {
+                installed.push(i);
+                if Patch::in_text(site.slot).data(funcs[i] as usize).is_ok()
+                    && unsafe {target.read_volatile()} == funcs[i] as usize {continue}
+            }
+            roles &= !group;
+            for j in installed.into_iter().rev() {
+                let slot=imports::site(j).slot;
+                if unsafe {((base+slot) as *const usize).read_volatile()} == funcs[j] as usize {
+                    let _=Patch::in_text(slot).data(orig[j].unwrap().1);
                 }
             }
-            return Err("guest_import_install");
+            break;
         }
     }
+    if roles==0 { return Err("unavailable: guard"); }
+    ROLES.store(roles.into(), Release);
     ENABLED.store(true, Release);
     Ok(())
 }
@@ -259,8 +285,9 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
             .err()
             .unwrap_or(selected);
     }
+    if i>=22 && (epoch==0 || HOST_EPOCH.load(Acquire)!=epoch){return native();}
     let pc = get(6).wrapping_sub(BASE.load(Acquire));
-    if i >= 15 {
+    if (15..=21).contains(&i) {
         let outcome = unsafe { sockets::call(i, epoch, pc, &get) };
         match (i, outcome) {
             (15, v) if pc == crate::thread_gate::SOCKET_RETURN && (get(0),get(1),get(2)) == (2,2,17) =>
@@ -323,6 +350,21 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
                         output(get(1), 0xffff0000u32)?;
                     }
                 }
+                22 => { c.open_ap()?; l.threads.observe(pc,thread()); }
+                23 => c.close_station()?,
+                24 => {
+                    let n=get(1);
+                    if n>384 || (n!=0 && get(0)==0){return Err(0x14cb);}
+                    let data=if n==0 {&[]} else {unsafe {std::slice::from_raw_parts(get(0) as *const u8,n)}};
+                    c.set_advertise_data(data)?;
+                }
+                25 => {
+                    if (0..3).any(|n|get(n)==0){return Err(BAD_STATE);}
+                    let mut id=[0u8;16];
+                    unsafe {nn::os::GenerateRandomBytes(id.as_mut_ptr(),id.len() as u64);}
+                    unsafe {c.create_from_config(&*(get(0) as *const [u8;32]),&*(get(1) as *const [u8;68]),&*(get(2) as *const [u8;48]),id)?;}
+                }
+                26 => c.destroy()?,
                 8 => {
                     c.open_station()?;
                     l.threads.observe(pc, thread());

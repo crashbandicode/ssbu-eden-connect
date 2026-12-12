@@ -9,6 +9,7 @@ pub struct Threads {
 }
 pub const RESTRICTION_RETURN: usize = 0x16a5f34;
 pub const OPEN_STATION_RETURN: usize = 0x16c074;
+pub const OPEN_AP_RETURN: usize = 0x16c014;
 pub const SCAN_RETURN: usize = 0x16ed48;
 pub const CONNECT_RETURN: usize = 0x16f1b4;
 pub const SOCKET_RETURN: usize = 0xb9f98;
@@ -17,7 +18,7 @@ impl Threads {
     pub fn observe(&mut self, pc: usize, thread: u64) {
         let slot = match pc {
             RESTRICTION_RETURN => &mut self.frame,
-            OPEN_STATION_RETURN => &mut self.station,
+            OPEN_STATION_RETURN | OPEN_AP_RETURN => &mut self.station,
             _ => return,
         };
         if thread == 0 || slot.is_some_and(|id| id != thread) {

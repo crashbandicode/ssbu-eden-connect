@@ -104,7 +104,7 @@ pub(super) unsafe fn call(
         || ADMISSION
             .session()
             .is_none_or(|(id, _)| u64::from(id.get()) != epoch)
-        || LDN_STATE.load() != crate::ldn::State::Connected as u32
+        || !in_network()
     {
         return Some(fail(107));
     }
@@ -193,7 +193,7 @@ unsafe fn send(fd: i32, epoch: u64, get: &impl Fn(usize) -> usize) -> usize {
     if generation == 0
         || u64::from(id.get()) != epoch
         || OWNER.load(Acquire) != epoch
-        || LDN_STATE.load() != crate::ldn::State::Connected as u32
+        || !in_network()
     {
         return fail(107);
     }

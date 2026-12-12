@@ -99,13 +99,13 @@ impl Drop for Udp {
     }
 }
 impl Udp {
-    fn open() -> io::Result<Self> {
+    fn open(port:u16) -> io::Result<Self> {
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
         if fd < 0 {
             return Err(socket_failure("socket", errno()));
         }
         let sock = Self(fd);
-        let a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+        let a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
         if unsafe {
             libc::bind(
                 fd,
@@ -197,13 +197,36 @@ fn event(msg: &str) {
         let _ = writeln!(f, "{msg}");
     }
 }
+enum Session {
+    Guest(Client<Udp>,SocketAddrV4),
+    Host(crate::server::Server<Udp>,u16),
+}
+impl Session {
+    fn state(&self)->State {
+        match self { Self::Guest(c,_)=>c.state,Self::Host(..)=>State::Joined(crate::server::HOST_IP.into()) }
+    }
+    fn send_room(&mut self, wire:&[u8])->bool {
+        match self {Self::Guest(c,_)=>c.send_room(wire),Self::Host(s,_)=>s.send_room(wire)}
+    }
+    fn flush(&mut self) {
+        match self {Self::Guest(c,_)=>c.flush_room(),Self::Host(s,_)=>s.flush()}
+    }
+    fn leave(&mut self) {
+        match self {Self::Guest(c,_)=>c.leave(),Self::Host(s,_)=>s.close()}
+    }
+}
+fn in_network()->bool {
+    let state=LDN_STATE.load();
+    state==crate::ldn::State::Connected as u32 || state==crate::ldn::State::Created as u32
+}
 extern "C" fn worker(_: *mut libc::c_void) {
     heap::identify_worker();
     let nick = format!("Switch{:08x}", unsafe { nn::os::GetSystemTick() } as u32);
-    let mut session: Option<(Client<Udp>, SocketAddrV4)> = None;
+    let mut session: Option<Session> = None;
     let plane = SOCKETS.get_or_init(|| std::sync::Mutex::new(crate::datagram::Plane::default()));
     let (writer, mut outbound) = crate::outbox::channel();
     if OUTBOX.set(std::sync::Mutex::new(writer)).is_err() { return; }
+    let mut new_host=false;
     let mut epoch = 0u32;
     let mut scratch = vec![0; crate::proxy::MAX_UDP];
     let mut encoded = vec![0; crate::proxy::MAX_UDP + 40];
@@ -228,30 +251,38 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 } else {
                     model::consume(Path::new(CMD), |cmd| match cmd {
                         Command::Join(to, pw) => {
+                            if !game::available(crate::imports::GUEST_ROLE){event("unavailable: guard");return;}
                             ADMISSION.publish(None);
                             game::retire();
                             event(&format!("join {to}"));
-                            if let Some((mut old, _)) = session.take() {
+                            if let Some(mut old) = session.take() {
                                 old.leave();
                             }
-                            match Udp::open()
+                            match Udp::open(0)
                                 .map_err(|_| "socket_open")
                                 .and_then(|s| Client::new(s, to, &nick, pw))
                             {
-                                Ok(c) => session = Some((c, to)),
+                                Ok(c) => session = Some(Session::Guest(c, to)),
                                 Err(msg) => event(msg),
                             }
                         }
                         Command::Leave => {
                             ADMISSION.publish(None);
                             game::retire();
-                            if let Some((mut c, _)) = session.take() {
+                            if let Some(mut c) = session.take() {
                                 c.leave();
                             }
                             event("leave");
                         }
-                        Command::Host(port, _) => {
-                            event(&format!("host {port} result=not_implemented"))
+                        Command::Host(port, pw) => {
+                            if !game::available(crate::imports::HOST_ROLE){event("unavailable: guard");return;}
+                            ADMISSION.publish(None);
+                            game::retire();
+                            if let Some(mut old)=session.take(){old.leave();}
+                            match Udp::open(port).map_err(|_|"socket_open").and_then(|s|crate::server::Server::new(s,port,pw,&nick)){
+                                Ok(server)=>{session=Some(Session::Host(server,port));new_host=true;}
+                                Err(reason)=>event(reason),
+                            }
                         }
                     })
                 }
@@ -260,18 +291,19 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 event(&format!("command_error kind={kind:?} code={code:?}"));
             }
         }
-        if let Some((c, to)) = &mut session {
-            let prev = c.state;
+        if let Some(c) = &mut session {
+            let prev = if std::mem::take(&mut new_host) { State::Connecting } else { c.state() };
+            let mut failure=None;
             let relay = crate::datagram::Relay {
                 plane,
                 epoch: epoch.into(),
             };
-            game::service(c);
+            if let Err(e)=game::service(c){failure=Some(e);}
             let generation = || SOCKET_GENERATION.load(std::sync::atomic::Ordering::Acquire);
             if ingress.flush(&relay,generation(),&mut scratch)>0 {
                 MARKS.mark(epoch.into(),Verb::DeferredDelivered);
             }
-            c.tick_room(|wire, out| {
+            let receive=|wire:&[u8], out:&mut [u8]| {
                 if wire[0] == 5 {
                     counts[1] = counts[1].saturating_add(1);
                     let net = game::network()?;
@@ -282,9 +314,12 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 } else {
                     game::receive(wire, out)
                 }
-            });
-            if matches!(c.state, State::Joined(_))
-                && LDN_STATE.load() == crate::ldn::State::Connected as u32
+            };
+            match c {
+                Session::Guest(client,_)=>client.tick_room(receive),
+                Session::Host(server,_)=>if server.tick(receive,game::lost).is_err(){failure=Some("socket_error")},
+            }
+            if matches!(c.state(), State::Joined(_)) && in_network()
             {
                 let before = counts[0];
                 for _ in 0..32 {
@@ -294,42 +329,46 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     if queued { counts[0] = counts[0].saturating_add(1); }
                     MARKS.mark(epoch.into(), if queued { Verb::ProxyQueued } else { Verb::ProxyQueueFailed });
                     if !queued {
-                        c.state = State::End("send_failed");
+                        failure=Some("send_failed");
                         break;
                     }
                 }
-                if counts[0] != before { c.flush_room(); }
+                if counts[0] != before { c.flush(); }
             }
-            if c.state != prev {
-                match c.state {
+            let state=failure.map_or_else(||c.state(),State::End);
+            if state != prev {
+                match state {
                     State::Joined(ip) => {
                         if let Some(id) = epoch.checked_add(1).and_then(NonZeroU32::new) {
                             match Notice::new(id) {
                                 Ok(e) => {
                                     epoch = id.get();
                                     counts = [0;2];
+                                    game::set_role(id,matches!(c,Session::Host(..)));
                                     game::admit(id, ip.octets(), e);
                                     ADMISSION.publish_session(Some((id, ip.octets())));
-                                    event(&format!(
-                                        "joined host={to} nick={nick} fake_ip={ip} members={}",
-                                        c.members
-                                    ));
-                                    let _ = fs::write(LAST, to.to_string());
+                                    match c {
+                                        Session::Guest(client,to)=>{
+                                            event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",client.members));
+                                            let _=fs::write(LAST,to.to_string());
+                                        }
+                                        Session::Host(_,port)=>event(&format!("hosting port={port} nick={nick} fake_ip={ip} members=1")),
+                                    }
                                 }
                                 Err(rc) => {
                                     event(&format!("state_event_error rc={rc:#x}"));
-                                    c.state = State::End("state_event_error");
+                                    failure=Some("state_event_error");
                                 }
                             }
                         } else {
-                            c.state = State::End("generation_exhausted");
+                            failure=Some("generation_exhausted");
                         }
                     }
                     State::End(reason) => event(reason),
                     _ => (),
                 }
             }
-            if matches!(c.state, State::End(_)) {
+            if failure.is_some() || matches!(state, State::End(_)) {
                 ADMISSION.publish(None);
                 game::retire();
                 c.leave();
@@ -376,7 +415,7 @@ fn install() {
     }
     if let Err(reason) = game::install() {
         event(reason);
-        return;
+        if reason != "unavailable: guard" {return;}
     }
     unsafe {
         let t = (&raw mut THREAD).cast::<nn::os::ThreadType>();

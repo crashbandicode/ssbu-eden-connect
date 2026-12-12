@@ -147,6 +147,8 @@ pub struct Control {
     network: Network,
     ip: Ip,
     association: Option<Association>,
+    host_sync: bool,
+    destroy_to: [Option<Ip>; 7],
 }
 impl Control {
     /// Build the raw room advertisement from the SDK's public CreateNetwork arguments.
@@ -197,6 +199,7 @@ impl Control {
         if data.len() > 384 {
             return Err(0x14cb);
         }
+        self.host_sync |= self.state == State::Created;
         self.network[0x26a..0x26c].copy_from_slice(&(data.len() as u16).to_le_bytes());
         self.network[0x26c..0x26c + data.len()].copy_from_slice(data);
         Ok(())
@@ -207,6 +210,8 @@ impl Control {
             network: [0; 0x480],
             ip,
             association: None,
+            host_sync: false,
+            destroy_to: [None;7],
         }
     }
     pub fn state(&self) -> State {
@@ -316,6 +321,56 @@ impl Control {
             broadcast: false,
             body: Body::ScanResponse(self.network().ok()?),
         })
+    }
+
+    fn guests(&self) -> [Option<Ip>; 7] {
+        std::array::from_fn(|i| {
+            let n=&self.network[0xa8+i*64..][..64];
+            (n[11]==1).then(|| [n[3],n[2],n[1],n[0]])
+        })
+    }
+    pub fn remove_guest(&mut self, ip: Ip) {
+        if self.state != State::Created { return; }
+        if let Some(i)=self.guests().iter().position(|&v|v==Some(ip)) {
+            self.network[0xa8+i*64+11]=0;
+            self.network[0x67]-=1;
+            self.host_sync=true;
+        }
+    }
+    pub fn host_request(&mut self, m: &Message<'_>) {
+        if self.state!=State::Created || m.broadcast || m.destination!=self.ip || m.source==self.ip { return; }
+        match m.body {
+            Body::Connect(node)=>{
+                if node[..4]!=[m.source[3],m.source[2],m.source[1],m.source[0]] {return;}
+                let guests=self.guests();
+                if !guests.contains(&Some(m.source)) {
+                    if self.network[0x67]>=self.network[0x66] {return;}
+                    let Some(i)=guests.iter().position(Option::is_none) else{return;};
+                    let dst=&mut self.network[0xa8+i*64..][..64];
+                    dst.copy_from_slice(node);dst[10]=(i+1) as u8;dst[11]=1;
+                    self.network[0x67]+=1;
+                }
+                self.host_sync=true;
+            }
+            Body::Disconnect(_)=>self.remove_guest(m.source),
+            _=>()
+        }
+    }
+    pub fn destroy(&mut self) -> Result<(),u32> {
+        if self.state!=State::Created{return Err(BAD_STATE);}
+        self.destroy_to=self.guests();
+        self.host_sync=false;
+        self.transition(State::AccessPoint)
+    }
+    pub fn host_updates(&mut self, mut send: impl FnMut(Message<'_>)) {
+        for ip in self.destroy_to.iter_mut().filter_map(Option::take) {
+            send(Message{source:self.ip,destination:ip,broadcast:false,body:Body::Destroy});
+        }
+        if std::mem::take(&mut self.host_sync) && self.state==State::Created {
+            for ip in self.guests().into_iter().flatten() {
+                send(Message{source:self.ip,destination:ip,broadcast:false,body:Body::Sync(&self.network)});
+            }
+        }
     }
 
     pub fn begin_connect(
@@ -483,6 +538,26 @@ mod tests {
         assert_eq!(visit.initialize(admission.assigned()), Backend::Native);
         admission.publish(Some([0; 4]));
         assert_eq!(admission.assigned(), Some([0; 4]));
+    }
+
+    #[test]
+    fn host_admits_station_syncs_then_releases_slot() {
+        let mut h=Control::new([192,168,1,1]);
+        let mut g=Control::new([192,168,1,2]);
+        h.initialize();h.open_ap().unwrap();
+        let mut config=[0;32];config[18]=8;
+        h.create_from_config(&config,&[0;68],&[0;48],[1;16]).unwrap();
+        g.initialize();g.open_station().unwrap();
+        let now=std::time::Instant::now();
+        h.host_request(&g.begin_connect(now,h.network().unwrap(),&[0;48],1).unwrap());
+        h.host_updates(|message|g.station_update(now,&message).unwrap());
+        assert_eq!(g.state(),State::Connected);
+        assert_eq!(h.network().unwrap()[0x67],2);
+        let mut out=[0;79];g.disconnect(&mut out).unwrap();
+        h.host_request(&Message::read(&out).unwrap());
+        assert_eq!(h.network().unwrap()[0x67],1);
+        h.destroy().unwrap();
+        assert_eq!(h.state(),State::AccessPoint);
     }
 
     #[test]
