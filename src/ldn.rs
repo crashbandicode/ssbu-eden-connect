@@ -83,14 +83,25 @@ impl Admission {
         Self(std::sync::atomic::AtomicU64::new(0))
     }
     pub fn publish(&self, ip: Option<Ip>) {
+        self.publish_session(ip.map(|v| (std::num::NonZeroU32::MIN, v)));
+    }
+    pub fn publish_session(&self, session: Option<(std::num::NonZeroU32, Ip)>) {
         self.0.store(
-            ip.map_or(0, |v| (1u64 << 32) | u64::from(u32::from_be_bytes(v))),
+            session.map_or(0, |(epoch, v)| {
+                (u64::from(epoch.get()) << 32) | u64::from(u32::from_be_bytes(v))
+            }),
             std::sync::atomic::Ordering::Release,
         );
     }
-    pub fn assigned(&self) -> Option<Ip> {
+    pub fn session(&self) -> Option<(std::num::NonZeroU32, Ip)> {
         let value = self.0.load(std::sync::atomic::Ordering::Acquire);
-        (value != 0).then_some((value as u32).to_be_bytes())
+        Some((
+            std::num::NonZeroU32::new((value >> 32) as u32)?,
+            (value as u32).to_be_bytes(),
+        ))
+    }
+    pub fn assigned(&self) -> Option<Ip> {
+        self.session().map(|(_, ip)| ip)
     }
 }
 

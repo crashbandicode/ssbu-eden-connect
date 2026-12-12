@@ -1,7 +1,39 @@
 //! The worker owns the writable endpoint. The caller receives its own readable
 //! endpoint and storage: no later signal accesses memory belonging to Smash.
 use crate::ldn::State;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+/// Worker deposits one owned handle. An older visit must never take a later
+/// reader, even when the OS recycles exactly the same numeric handle.
+pub struct Mailbox(AtomicU64);
+impl Mailbox {
+    pub const fn empty() -> Self {
+        Self(AtomicU64::new(0))
+    }
+    fn pack(visit: std::num::NonZeroU32, handle: u32) -> u64 {
+        (u64::from(visit.get()) << 32) | u64::from(handle)
+    }
+    pub fn offer(&self, visit: std::num::NonZeroU32, handle: u32) -> bool {
+        self.0
+            .compare_exchange(
+                0,
+                Self::pack(visit, handle),
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+    pub fn take(&self, visit: std::num::NonZeroU32) -> Option<u32> {
+        let old = self.0.load(Ordering::Acquire);
+        if (old >> 32) as u32 != visit.get() {
+            return None;
+        }
+        self.0
+            .compare_exchange(old, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()
+            .map(|v| v as u32)
+    }
+}
 
 pub struct Published(AtomicU32);
 impl Published {
@@ -72,6 +104,17 @@ pub mod sdk {
         }
     }
     impl Reader {
+        /// Only an accepted offer gives the mailbox ownership of our handle.
+        pub fn offer(self, mailbox: &Mailbox, visit: std::num::NonZeroU32) -> bool {
+            let offered = mailbox.offer(visit, self.0);
+            if offered {
+                std::mem::forget(self);
+            }
+            offered
+        }
+        pub fn take(mailbox: &Mailbox, visit: std::num::NonZeroU32) -> Option<Self> {
+            mailbox.take(visit).map(Self)
+        }
         /// # Safety
         /// `out` must be the caller's valid, uninitialized SDK SystemEventType.
         pub unsafe fn install(self, out: NonNull<SystemEventType>) {
@@ -90,6 +133,21 @@ pub mod sdk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reader_handoff_disjoint_across_handle_reuse() {
+        use std::num::NonZeroU32;
+        let m = Mailbox::empty();
+        let first = NonZeroU32::new(1).unwrap();
+        let second = NonZeroU32::new(2).unwrap();
+        assert!(m.offer(first, 100));
+        assert!(!m.offer(second, 200));
+        assert_eq!(m.take(second), None);
+        assert_eq!(m.take(first), Some(100));
+        assert_eq!(m.take(first), None);
+        assert!(m.offer(second, 100));
+        assert_eq!(m.take(first), None);
+        assert_eq!(m.take(second), Some(100));
+    }
     #[test]
     fn wake_observes_published_state_and_same_state_network_updates() {
         let shared = Published::empty();
