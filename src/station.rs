@@ -116,6 +116,14 @@ impl<N: Notify> Service<N> {
     pub fn take_wire(&mut self) -> Option<([u8; 79], usize)> {
         self.pending.take()
     }
+    /// Commit the network and publish the caller-visible state before waking Connect.
+    pub fn receive(&mut self, now: Instant, bytes: &[u8], out: &mut [u8],
+        sync: impl FnOnce(Result<(), &'static str>), observe: impl FnOnce(&crate::ldn::Control),
+    ) -> (Option<usize>, bool) {
+        let reply = self.worker.receive_observed(now, bytes, out, sync);
+        observe(&self.worker.control);
+        (reply, self.complete(now))
+    }
     pub fn disconnect(&mut self) -> Result<(), u32> {
         if self.pending.is_some() {
             return Err(BAD_STATE);
@@ -182,6 +190,42 @@ mod tests {
         fn wait(&self, _: Duration) {
             panic!("completed ticket waited")
         }
+    }
+    #[test]
+    fn connect_waiter_sees_published_sync_before_success() {
+        use crate::{ldn::{State, Body, Message}, state_event::Published};
+        use std::sync::{mpsc, Condvar, Mutex};
+        struct Gate(mpsc::SyncSender<()>, Mutex<bool>, Condvar);
+        impl Notify for Gate {
+            fn wait(&self, d: Duration) {
+                let ready = self.1.lock().unwrap();
+                self.0.send(()).unwrap();
+                drop(self.2.wait_timeout_while(ready, d, |v| !*v).unwrap());
+            }
+            fn signal(&self) { *self.1.lock().unwrap() = true; self.2.notify_one(); }
+        }
+        let (tx,rx) = mpsc::sync_channel(1);
+        let now = Instant::now(); let guest = [192,168,1,2]; let host = [192,168,1,1];
+        let mut station = Service::new(1,guest,Gate(tx,Mutex::new(false),Condvar::new()));
+        station.worker.control.initialize(); station.worker.control.open_station().unwrap();
+        let mut net = [0;0x480]; net[0x67]=1; net[0x68..0x6c].copy_from_slice(&[1,1,168,192]);
+        let t = station.submit(Input::Connect{network:&net,user:&[0;48],version:1},now).unwrap();
+        let _wire = station.take_wire().unwrap();
+        let visible = Published::empty();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| (t.wait(), visible.load()));
+            rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(!station.complete(now));
+            assert_eq!(t.done.get().unwrap().result(),None);
+            net[0x67]=2; net[0xa8..0xb4].copy_from_slice(&[2,1,168,192,2,0,192,168,1,2,1,1]);
+            let mut buf=[0;15+0x480];
+            Message{source:host,destination:guest,broadcast:false,body:Body::Sync(&net)}.write(&mut buf).unwrap();
+            station.receive(Instant::now(), &buf, &mut [], |result| result.unwrap(), |c| {
+                assert_eq!(t.done.get().unwrap().result(),None);
+                assert_eq!(c.network(),Ok(&net)); visible.publish(c.state(),true,||{});
+            });
+            assert_eq!(waiter.join().unwrap(),(0,State::Connected as u32));
+        });
     }
     #[test]
     fn station_scan_connect_and_session_loss_through_owned_tickets() {

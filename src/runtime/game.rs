@@ -73,7 +73,7 @@ pub(super) fn receive(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
     let l = guard.as_mut()?;
     let now = Instant::now();
     let epoch = u64::from(l.epoch.get());
-    let result = l.service.worker.receive_observed(now, bytes, out, |ok| {
+    let (result, cleanup) = l.service.receive(now, bytes, out, |ok| {
         match ok {
             Ok(()) => MARKS.mark(epoch, Verb::SyncAccepted),
             Err(why) => MARKS.value(epoch, Verb::SyncRejected, match why {
@@ -81,9 +81,8 @@ pub(super) fn receive(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
                 "sender" => 5, "expired" => 6, "room" => 7, "node_count" => 8, "member" => 9, _ => 10,
             }),
         }
-    });
-    l.observe();
-    l.complete(now);
+    }, |control| l.notice.observe(control));
+    if cleanup { MARKS.mark(epoch, Verb::CompletionCleanup); }
     result
 }
 pub(super) fn service(client: &mut Client<Udp>) {
