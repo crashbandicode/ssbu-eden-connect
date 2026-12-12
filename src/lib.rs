@@ -7,6 +7,7 @@ pub mod proxy;
 pub mod datagram;
 pub mod imports;
 pub mod completion;
+pub mod thread_gate;
 pub mod state_event;
 #[cfg(target_os = "switch")]
 mod runtime;
