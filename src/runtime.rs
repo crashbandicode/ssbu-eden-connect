@@ -76,5 +76,5 @@ fn install(){
         if nn::os::CreateThread(t,worker,std::ptr::null_mut(),STACK.0.get().cast(),131072,p)!=0{event("result=thread_error");return;}
         nn::os::SetThreadNamePointer(t,c"eden-connect".as_ptr().cast()); nn::os::StartThread(t);
     }
-    event("eden-connect/0.1.0 result=installed");
+    event(concat!("eden-connect/0.1.0 result=installed rev=", env!("EDEN_CONNECT_REV")));
 }
