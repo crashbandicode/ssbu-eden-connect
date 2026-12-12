@@ -2,6 +2,21 @@
 use std::{fs, io::{self, Read}, net::{Ipv4Addr, SocketAddrV4}, path::Path};
 
 pub const SUPPORTED_VERSION: &str = "13.0.5";
+/// Eden's guest BSD service translates Network::Errno::AGAIN to 11; physical BSD uses 35.
+/// Same mapping as ssbu-hw-bridge's nonblocking send path.
+pub fn would_block(code: Option<i32>) -> bool { matches!(code, Some(11 | 35)) }
+
+/// nn::fs result: FS module (2), PathNotFound description (1). Other failures stay errors.
+pub fn entry_present(result:u32)->io::Result<bool>{ match result {0=>Ok(true),0x202=>Ok(false),r=>Err(io::Error::from_raw_os_error(r as i32))} }
+
+#[derive(Default)]
+pub struct PollErrors(Option<(io::ErrorKind,Option<i32>)>);
+impl PollErrors {
+    pub fn update(&mut self, outcome: io::Result<bool>) -> Option<(io::ErrorKind,Option<i32>)> {
+        let cause=outcome.err().map(|e|(e.kind(),e.raw_os_error()));
+        let changed=self.0!=cause; self.0=cause; if changed {cause}else{None}
+    }
+}
 pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str), Leave }
 
 pub fn command(text: &str) -> Option<Command<'_>> {
@@ -74,6 +89,16 @@ pub fn reply(packet: &[u8]) -> Option<Reply> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn command_idle_and_distinct_errors() {
+        let mut reports=PollErrors::default();
+        for _ in 0..2522 {assert!(reports.update(entry_present(0x202)).is_none());}
+        assert!(reports.update(entry_present(0x402)).is_some());
+        assert!(reports.update(entry_present(0x402)).is_none());
+        assert!(reports.update(entry_present(0x602)).is_some());
+        assert!(reports.update(Ok(true)).is_none());
+        assert!(reports.update(entry_present(0x602)).is_some());
+        assert!(would_block(Some(11)) && would_block(Some(35)) && !would_block(Some(9)));
+    }
     #[test] fn join_wire_order() {
         assert_eq!(join_request("Name", "AB"), b"\x01\0\0\0\x04Name\xff\xff\xff\xff\0\0\0\x01\0\0\0\x02AB\0\0\0\0");
     }

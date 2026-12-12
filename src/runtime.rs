@@ -14,24 +14,25 @@ fn native(a: SocketAddrV4) -> libc::sockaddr_in {
     libc::sockaddr_in { sin_len:size_of::<libc::sockaddr_in>() as u8, sin_family:libc::AF_INET as _, sin_port:a.port().to_be(),sin_addr:libc::in_addr{s_addr:u32::from_ne_bytes(a.ip().octets())},sin_zero:[0;8] }
 }
 fn errno() -> io::Error { unsafe { io::Error::from_raw_os_error(*libc::errno_loc() as i32) } }
+fn socket_failure(call:&str,e:io::Error)->io::Error { event(&format!("socket_error call={call} errno={:?}",e.raw_os_error())); e }
 impl Drop for Udp { fn drop(&mut self) { unsafe { libc::close(self.0); } } }
 impl Udp {
     fn open() -> io::Result<Self> {
-        let fd=unsafe { libc::socket(libc::AF_INET,libc::SOCK_DGRAM,0) }; if fd<0 {return Err(errno());}
+        let fd=unsafe { libc::socket(libc::AF_INET,libc::SOCK_DGRAM,0) }; if fd<0 {return Err(socket_failure("socket",errno()));}
         let sock=Self(fd); let a=native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED,0));
-        if unsafe {libc::bind(fd,(&a as *const libc::sockaddr_in).cast(),size_of::<libc::sockaddr_in>() as _)}<0 {return Err(errno());} Ok(sock)
+        if unsafe {libc::bind(fd,(&a as *const libc::sockaddr_in).cast(),size_of::<libc::sockaddr_in>() as _)}<0 {return Err(socket_failure("bind",errno()));} Ok(sock)
     }
 }
 impl Socket for Udp {
     type Address=SocketAddrV4; type Error=io::Error;
     fn send(&mut self,to:SocketAddrV4,bytes:&[u8])->io::Result<usize>{let a=native(to);
         let n=unsafe {libc::sendto(self.0,bytes.as_ptr().cast(),bytes.len(),NONBLOCK,(&a as *const libc::sockaddr_in).cast(),size_of::<libc::sockaddr_in>() as _)};
-        if n<0 {let e=errno();if e.raw_os_error()==Some(35){Ok(0)}else{Err(e)}}else{Ok(n as usize)}
+        if n<0 {let e=errno();if model::would_block(e.raw_os_error()){Ok(0)}else{Err(socket_failure("sendto",e))}}else{Ok(n as usize)}
     }
     fn receive(&mut self,buf:&mut [u8;MTU_MAX])->io::Result<Option<(SocketAddrV4,PacketReceived)>> {
         let mut a=native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED,0)); let mut len=size_of::<libc::sockaddr_in>() as _;
         let mut wire=[0u8;MTU_MAX+1]; let n=unsafe{libc::recvfrom(self.0,wire.as_mut_ptr().cast(),wire.len(),NONBLOCK,(&mut a as *mut libc::sockaddr_in).cast(),&mut len)};
-        if n<0 {let e=errno();return if e.raw_os_error()==Some(35){Ok(None)}else{Err(e)}}
+        if n<0 {let e=errno();return if model::would_block(e.raw_os_error()){Ok(None)}else{Err(socket_failure("recvfrom",e))}}
         let n=n as usize; let kind=if n>buf.len(){PacketReceived::Partial}else{buf[..n].copy_from_slice(&wire[..n]);PacketReceived::Complete(n)};
         Ok(Some((SocketAddrV4::new(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()),u16::from_be(a.sin_port)),kind)))
     }
@@ -42,15 +43,17 @@ extern "C" fn worker(_: *mut libc::c_void){
     let nick=format!("Switch{:08x}",unsafe{nn::os::GetSystemTick()} as u32);
     let mut session:Option<(Client<Udp>,SocketAddrV4)>=None;
     let mut next=Instant::now();
+    let mut poll_errors=model::PollErrors::default();
     loop {
         if Instant::now()>=next {
             next=Instant::now()+Duration::from_millis(100);
-            if model::consume(Path::new(CMD),|cmd|match cmd {
+            let mut entry=0; let present=model::entry_present(unsafe {nn::fs::GetEntryType(&mut entry,c"sd:/ultimate/eden-connect/command.txt".as_ptr().cast())} as u32);
+            let checked=present.and_then(|found| if !found {Ok(false)} else {model::consume(Path::new(CMD),|cmd|match cmd {
                 Command::Join(to,pw)=>{event(&format!("join {to}")); if let Some((mut old,_))=session.take(){old.leave();}
                     match Udp::open().map_err(|_|"socket_open").and_then(|s|Client::new(s,to,&nick,pw)) {Ok(c)=>session=Some((c,to)),Err(msg)=>event(msg)}},
                 Command::Leave=>{if let Some((mut c,_))=session.take(){c.leave();} event("leave");},
                 Command::Host(port,_)=>event(&format!("host {port} result=not_implemented")),
-            }).is_err(){event("command_error");}
+            })}); if let Some((kind,code))=poll_errors.update(checked){event(&format!("command_error kind={kind:?} code={code:?}"));}
         }
         if let Some((c,to))=&mut session {let prev=c.state; c.tick(); if c.state!=prev {match c.state {
             State::Joined(ip)=>{event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",c.members));let _=fs::write(LAST,to.to_string());},
