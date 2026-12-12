@@ -9,12 +9,12 @@ pub struct Import {
 }
 impl Import {
     pub fn guarded(&self, live: &[u32; 16]) -> bool {
-        live.chunks_exact(4).enumerate().all(|(i, w)| {
+        live.as_chunks::<4>().0.iter().enumerate().all(|(i, w)| {
             let pc = self.plt + 16 * i;
             let slot = self.slot + 8 * i;
             let pages = ((slot >> 12) as i64 - (pc >> 12) as i64) as u32;
             let imm = (slot & 0xfff) as u32;
-            w == [
+            *w == [
                 0x90000010 | ((pages & 3) << 29) | (((pages >> 2) & 0x7ffff) << 5),
                 0xf9400211 | ((imm >> 3) << 10),
                 0x91000210 | (imm << 10),
