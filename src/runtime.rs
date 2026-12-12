@@ -1,5 +1,6 @@
 //! Switch transport, station worker and guarded main-import adapter.
 mod game;
+mod heap;
 use crate::verbs::{Marks, Verb};
 static MARKS: Marks = Marks::new();
 use crate::{
@@ -197,6 +198,7 @@ fn event(msg: &str) {
     }
 }
 extern "C" fn worker(_: *mut libc::c_void) {
+    heap::identify_worker();
     let nick = format!("Switch{:08x}", unsafe { nn::os::GetSystemTick() } as u32);
     let mut session: Option<(Client<Udp>, SocketAddrV4)> = None;
     let plane = SOCKETS.get_or_init(|| std::sync::Mutex::new(crate::datagram::Plane::default()));
@@ -334,7 +336,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 session = None;
             }
         }
-        MARKS.drain(&mut seen, |epoch, verb, value| event(&format!("station epoch={epoch} observed={verb:?} value={value} proxy_tx_queued={} proxy_rx={} ",counts[0],counts[1])));
+        MARKS.drain(&mut seen, |epoch, verb, value| {
+            let (other, peak) = heap::reading();
+            event(&format!("station epoch={epoch} observed={verb:?} value={value} proxy_tx_queued={} proxy_rx={} heap_allocations={other} rust_heap_peak_bytes={peak}",counts[0],counts[1]));
+        });
         std::thread::sleep(Duration::from_millis(if session.is_some() {
             5
         } else {
@@ -389,10 +394,9 @@ fn install() {
             return;
         }
         nn::os::SetThreadNamePointer(t, c"eden-connect".as_ptr().cast());
+        let (other, peak) = heap::reading();
+        event(&format!("eden-connect/0.1.0 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}", env!("EDEN_CONNECT_REV")));
+        heap::arm();
         nn::os::StartThread(t);
     }
-    event(concat!(
-        "eden-connect/0.1.0 result=installed rev=",
-        env!("EDEN_CONNECT_REV")
-    ));
 }

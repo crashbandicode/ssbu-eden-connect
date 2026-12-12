@@ -1,6 +1,6 @@
 # Eden Connect
 
-Eden Connect is a Skyline plugin for Smash Ultimate 13.0.5. This development phase implements private Eden room admission. Hosting and Local Wireless gameplay are later milestones.
+Eden Connect is a Skyline plugin for Smash Ultimate 13.0.5. The guest can join a private Eden room with a command file and request entry to the host’s Local Wireless lobby in Smash. On the December 12 build, the stock host approved the guest and both players became Ready. Full-match and hosting validation are in progress. See [Eden validation](VALIDATION.md).
 
 Install path: `atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libssbu_eden_connect.nro`.
 
@@ -10,4 +10,4 @@ After the install line in `sd:/ultimate/eden-connect/events.log`, atomically ren
 ### Security notes
 Anyone who has the room password can send traffic to the other members. A stock Eden host checks the password for normal Join, but does not check that every sender of game traffic joined the room or owns the source address it claims. Guests cannot verify who sent a packet. Use a unique password, share it only with the people you play with, and do not rely on it to filter hostile traffic.
 
-Build: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo skyline build --release`. MIT licensed. Developed with AI assistance.
+Build: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo skyline build --release`. MIT licensed. Developed with the assistance of AI.
