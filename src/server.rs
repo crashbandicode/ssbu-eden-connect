@@ -97,7 +97,7 @@ impl<S: Socket> Server<S> {
             (1..=254)
                 .flat_map(|a| (1..=254).map(move |b| [192, 168, a, b]))
                 .find(|&ip| !occupied(ip))?
-        } else if occupied(preferred) {
+        } else if !crate::model::fake_ip(preferred) || occupied(preferred) {
             return Some(Err(9));
         } else {
             preferred
@@ -226,15 +226,13 @@ impl<S: Socket> Server<S> {
                                 }
                             }
                         }
-                        5 | 6 => {
-                            if self.route(Some(id), packet.data()) == Some(true) {
+                        5 | 6 if self.route(Some(id), packet.data()) == Some(true) => {
                                 let mut out = [0; 15 + 0x480];
                                 if let Some(w) =
                                     receive(packet.data(), &mut out).and_then(|n| out.get(..n))
                                 {
                                     self.send_room(w);
                                 }
-                            }
                         }
                         _ => (),
                     }

@@ -347,7 +347,7 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
                     }
                     unsafe {
                         output(get(0), u32::from_be_bytes(c.ip()))?;
-                        output(get(1), 0xffff0000u32)?;
+                        output(get(1), crate::model::SUBNET_MASK)?;
                     }
                 }
                 22 => { c.open_ap()?; l.threads.observe(pc,thread()); }

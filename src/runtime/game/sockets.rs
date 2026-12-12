@@ -234,7 +234,7 @@ unsafe fn send(fd: i32, epoch: u64, get: &impl Fn(usize) -> usize) -> usize {
     let route = crate::proxy::Route {
         from: SocketAddrV4::new(ip.into(), bound as u16),
         to,
-        broadcast: bound & BROADCAST != 0 && to.ip().octets()[3] == 255,
+        broadcast: bound & BROADCAST != 0 && crate::model::directed_broadcast(ip,to.ip().octets()),
     };
     if writer.send(tag, route, data) {
         n

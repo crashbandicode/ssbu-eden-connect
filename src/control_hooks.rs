@@ -1,6 +1,6 @@
 //! Dispatch bodies for the observed SDK calls. Native output pointers belong to the
 //! original function; only the selected backend gets access to the output buffer.
-use crate::ldn::{Control, Ip, Network};
+use crate::ldn::{Control, Network};
 
 pub enum Hooks<'a> {
     Native,
@@ -70,14 +70,13 @@ impl Hooks<'_> {
         &self,
         out: &mut u32,
         mask: &mut u32,
-        room_mask: Ip,
         native: impl FnOnce(&mut u32, &mut u32) -> u32,
     ) -> u32 {
         match self {
             Self::Native => native(out, mask),
             Self::Room(c) => {
                 *out = u32::from_be_bytes(c.ip());
-                *mask = u32::from_be_bytes(room_mask);
+                *mask = crate::model::SUBNET_MASK;
                 0
             }
         }
@@ -129,10 +128,10 @@ mod tests {
         );
         assert_eq!(out, [0xa5; 0x480]);
         assert_eq!(
-            h.get_ipv4_address(&mut ip, &mut mask, [255, 255, 0, 0], |_, _| panic!()),
+            h.get_ipv4_address(&mut ip, &mut mask, |_, _| panic!()),
             0
         );
-        assert_eq!((ip, mask), (0xc0a80102, 0xffff0000));
+        assert_eq!((ip, mask), (0xc0a80102, 0xffffff00));
         assert_eq!(h.open_access_point(|| panic!()), 0);
         assert_eq!(h.create_network(|| [7; 0x480], || panic!()), 0);
         assert_eq!(h.get_network_info(&mut out, |_| panic!()), 0);

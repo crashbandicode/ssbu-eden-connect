@@ -1,6 +1,13 @@
 //! Private Eden room protocol v1. No game-state or platform dependencies.
 use std::{fs, io::{self, Read}, net::{Ipv4Addr, SocketAddrV4}, path::Path};
 
+pub const SUBNET_MASK: u32 = 0xffff_ff00;
+pub fn fake_ip(ip: [u8;4]) -> bool {
+    matches!(ip, [192,168,1..=254,1..=254])
+}
+pub fn directed_broadcast(ip:[u8;4], destination:[u8;4]) -> bool {
+    destination == [ip[0],ip[1],ip[2],255]
+}
 pub const SUPPORTED_VERSION: &str = "13.0.5";
 /// Eden's guest BSD service translates Network::Errno::AGAIN to 11; physical BSD uses 35.
 /// Same mapping as ssbu-hw-bridge's nonblocking send path.
@@ -73,7 +80,10 @@ impl Reader<'_> {
 pub fn reply(packet: &[u8]) -> Option<Reply> {
     let (&id, body) = packet.split_first()?;
     Some(match id {
-        2 | 24 => Reply::Joined(Ipv4Addr::from(<[u8; 4]>::try_from(body).ok()?)),
+        2 | 24 => {
+            let ip = <[u8;4]>::try_from(body).ok()?;
+            if fake_ip(ip) { Reply::Joined(ip.into()) } else { Reply::End("invalid_assignment") }
+        },
         3 => {
             let mut r = Reader(body); r.string()?; r.string()?; let slots = r.num()?; r.take(2)?;
             r.string()?; r.string()?; let n = r.num()?; if n > slots || n > 254 { return None; }
@@ -109,6 +119,13 @@ mod tests {
     #[test] fn one_shot_before_dispatch() {
         let p=std::env::temp_dir().join(format!("eden-connect-{}-cmd",std::process::id())); fs::write(&p,"leave").unwrap();
         assert!(consume(&p, |_| assert!(!p.exists())).unwrap()); assert!(!consume(&p, |_| panic!()).unwrap());
+    }
+    #[test] fn stock_subnet_and_assignment() {
+        for ip in [[10,0,1,1],[192,168,0,1],[192,168,255,1],[192,168,1,0],[192,168,1,255]] {
+            let mut p=vec![2];p.extend(ip);assert_eq!(reply(&p),Some(Reply::End("invalid_assignment")));
+        }
+        assert!(directed_broadcast([192,168,1,2],[192,168,1,255]));
+        assert!(!directed_broadcast([192,168,1,2],[192,168,255,255]));
     }
     #[test] fn admission_reply_order() {
         let mut roster=vec![3]; roster.extend([0;8]); roster.extend(8u32.to_be_bytes()); roster.extend([0;2+8+4]);
