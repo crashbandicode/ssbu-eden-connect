@@ -24,10 +24,9 @@ const CMD: &str = "sd:/ultimate/eden-connect/command.txt";
 const EVENTS: &str = "sd:/ultimate/eden-connect/events.log";
 const LAST: &str = "sd:/ultimate/eden-connect/last-host.txt";
 pub(crate) static ADMISSION: crate::ldn::Admission = crate::ldn::Admission::empty();
-static SOCKET_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static OUTBOX: std::sync::OnceLock<std::sync::Mutex<crate::outbox::Writer>> = std::sync::OnceLock::new();
-static SOCKETS: std::sync::OnceLock<std::sync::Mutex<crate::datagram::Plane>> =
-    std::sync::OnceLock::new();
+static BOOK:crate::socket_book::Book=crate::socket_book::Book::new();
+static OUTBOX:std::sync::OnceLock<crate::outbox::Writer>=std::sync::OnceLock::new();
+static INCOMING:std::sync::OnceLock<crate::incoming::Incoming>=std::sync::OnceLock::new();
 use crate::state_event::{
     sdk::{Reader, Writer},
     Published,
@@ -50,13 +49,16 @@ impl Notice {
         let changed = self.last.as_ref() != n;
         if changed {
             if let Some(net)=n {if !NETWORK.publish(self.epoch.get().into(),net){return;}}
+            if n.is_none(){NETWORK.publish(0,&[0;0x480]);}
             self.last = n.copied();
         }
+        game::actions::observe(c.state());
         STATE_EVENT.get().unwrap().0.publish(&LDN_STATE, c.state(), changed);
     }
 }
 impl Drop for Notice {
     fn drop(&mut self) {
+        game::actions::observe(crate::ldn::State::None);
         STATE_EVENT.get().unwrap().0
             .publish(&LDN_STATE, crate::ldn::State::None, true);
     }
@@ -216,7 +218,7 @@ impl Session {
     }
 }
 fn in_network()->bool {
-    let state=LDN_STATE.load();
+    let state=game::actions::state();
     state==crate::ldn::State::Connected as u32 || state==crate::ldn::State::Created as u32
 }
 extern "C" fn worker(_: *mut libc::c_void) {
@@ -227,13 +229,11 @@ extern "C" fn worker(_: *mut libc::c_void) {
     }
     let nick = format!("Switch{:08x}", unsafe { nn::os::GetSystemTick() } as u32);
     let mut session: Option<Session> = None;
-    let plane = SOCKETS.get_or_init(|| std::sync::Mutex::new(crate::datagram::Plane::default()));
+    let incoming=INCOMING.get_or_init(crate::incoming::Incoming::default);
     let (writer, mut outbound) = crate::outbox::channel();
-    let writer_lock=std::sync::Mutex::new(writer);
-    drop(writer_lock.lock().unwrap());
-    drop(plane.lock().unwrap());
     game::warm();
-    if OUTBOX.set(writer_lock).is_err() { return; }
+    let mut actions=game::actions::prepare();
+    if OUTBOX.set(writer).is_err() { return; }
     if let Err(reason)=game::install(){event(reason);if reason!="unavailable: guard"{return;}}
     heap::arm();
     let (other, peak)=heap::reading();
@@ -245,7 +245,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut next = Instant::now();
     let mut poll_errors = model::PollErrors::default();
     let mut seen = MARKS.cursor();
-    let mut ingress = crate::datagram::Ingress::default();
+    let mut ingress=crate::incoming::Producer::default();
     let mut counts = [0u64;2];
     let mut losses = [0u64;4];
     let mut report_at=Instant::now();
@@ -308,23 +308,23 @@ extern "C" fn worker(_: *mut libc::c_void) {
         if let Some(c) = &mut session {
             let prev = if std::mem::take(&mut new_host) { State::Connecting } else { c.state() };
             let mut failure=None;
-            let relay = crate::datagram::Relay {
-                plane,
-                epoch: epoch.into(),
-            };
-            if let Err(e)=game::service(c){failure=Some(e);}
-            let generation = || SOCKET_GENERATION.load(std::sync::atomic::Ordering::Acquire);
-            if ingress.flush(&relay,generation(),&mut scratch)>0 {
-                MARKS.mark(epoch.into(),Verb::DeferredDelivered);
-            }
+            if let Err(e)=game::service(c,&mut actions){failure=Some(e);}
+            let generation=||BOOK.tag().map_or(0,|t|t.generation);
             let receive=|wire:&[u8], out:&mut [u8]| {
                 if wire[0] == 5 {
                     counts[1] = counts[1].saturating_add(1);
                     let Some(net)=game::network() else{losses[0]+=1;return None;};
-                    let delivery = ingress.incoming(&relay,generation(),&net,wire,&mut scratch);
-                    use crate::datagram::Delivery;
-                    match delivery{Delivery::Rejected=>losses[1]+=1,Delivery::Full=>losses[2]+=1,_=>()}
-                    MARKS.mark(epoch.into(), match delivery { Delivery::Delivered=>Verb::ProxyDelivered, Delivery::Deferred=>Verb::ProxyDeferred, Delivery::Rejected=>Verb::ProxyDropped, Delivery::Full=>Verb::IngressFull });
+                    let Some(tag)=BOOK.tag().filter(|t|t.session==u64::from(epoch)) else{losses[1]+=1;return None;};
+                    let Some((route,frame))=crate::proxy::Route::read(wire) else{losses[1]+=1;return None;};
+                    let options=BOOK.options(tag).unwrap_or(0);
+                    if options as u16!=route.to.port() || options as u16==0
+                        || (route.broadcast && options&crate::socket_book::BROADCAST==0)
+                        || (!route.broadcast && ADMISSION.assigned()!=Some(route.to.ip().octets()))
+                        || !crate::datagram::active_node(&net,*route.from.ip()){losses[1]+=1;return None;}
+                    let Some(n)=crate::proxy::decode_frame(frame,&mut scratch) else{losses[1]+=1;return None;};
+                    if ingress.deliver(incoming,tag.generation,route.from,&scratch[..n]){
+                        MARKS.mark(epoch.into(),Verb::ProxyDelivered);
+                    }else{losses[2]+=1;MARKS.mark(epoch.into(),Verb::IngressFull);}
                     None
                 } else {
                     game::receive(wire, out)
@@ -355,7 +355,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 report_at=Instant::now()+Duration::from_secs(10);
                 let (allocations,heap_peak)=heap::reading();
                 let invalid=game::invalid_records();
-                event(&format!("metrics epoch={epoch} rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_refusals={refusals} pre_network={} rejected={} ingress_full={} outbound_stale={} deferred_discarded={} invalid_ldn={invalid}",losses[0],losses[1],losses[2],losses[3],ingress.discarded));
+                event(&format!("metrics epoch={epoch} rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_refusals={refusals} pre_network={} rejected={} ingress_full={} outbound_stale={} deferred_discarded={} invalid_ldn={invalid}",losses[0],losses[1],losses[2],losses[3],0));
             }
             if failure.is_some() {event(&format!("room_failure reliable_peak_charge={peak} reliable_refusals={refusals}"));}
             let state=failure.map_or_else(||c.state(),State::End);

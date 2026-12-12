@@ -14,11 +14,12 @@ use std::{
     },
 };
 mod sockets;
+pub(super) mod actions;
+static THREADS:Threads=Threads::new();
 struct Live {
     epoch: NonZeroU32,
     service: Service<Event>,
     notice: Notice,
-    threads: Threads,
 }
 impl Live {
     fn complete(&mut self, now: Instant) {
@@ -31,7 +32,6 @@ impl Live {
 static LIVE: Mutex<Option<Box<Live>>> = Mutex::new(None);
 // 0 outside wireless, MAX a native visit. Loss never turns a room visit native.
 static VISIT: AtomicU64 = AtomicU64::new(0);
-static RESET: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicBool = AtomicBool::new(false);
 static LOGGED: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -52,7 +52,6 @@ pub(super) fn admit(epoch: NonZeroU32, ip: Ip, notice: Notice) {
         epoch,
         service: Service::new(epoch.get(), ip, Event::prepare()),
         notice,
-        threads: Threads::default(),
     }));
 }
 pub(super) fn set_role(epoch:NonZeroU32,host:bool){HOST_EPOCH.store(if host {epoch.get().into()}else{0},Release);}
@@ -99,13 +98,41 @@ pub(super) fn lost(ip: Ip) {
         l.observe();
     }
 }
-pub(super) fn service(client: &mut Session) -> Result<(), &'static str> {
-    sockets::reap();
+pub(super) fn service(client: &mut Session,rx:&mut crate::action_queue::Consumer<actions::Action>) -> Result<(), &'static str> {
     if REFUSED.swap(false, AcqRel) && !LOGGED.swap(true, AcqRel) {
         event("station_wait_refused thread_or_caller");
     }
-    let reset = RESET.load(Acquire);
-    if reset != 0 {
+    actions::drain(rx,client)?;
+    let mut host_updates=Vec::new();
+    let wire = {
+        let mut g = LIVE.lock().unwrap();
+        let Some(l) = g.as_mut() else {
+            return Ok(());
+        };
+        l.complete(Instant::now());
+        l.observe();
+        if matches!(client,Session::Host(..)){
+            l.service.worker.control.host_updates(|message|{
+                let mut buf=[0;15+0x480];
+                if let Some(len)=message.write(&mut buf){host_updates.push(buf[..len].to_vec());}
+            });
+        }
+
+        l.service.take_wire().map(|wire| (u64::from(l.epoch.get()), wire))
+    };
+    for w in host_updates {if !client.send_room(&w){return Err("send_failed");}}
+    if let Some((epoch, (buf, n))) = wire {
+        let queued = client.send_room(&buf[..n]);
+        if buf[..n].starts_with(&[6, 2]) {
+            MARKS.mark(epoch, if queued { Verb::ConnectQueued } else { Verb::ConnectQueueFailed });
+        }
+        if !queued {
+            return Err("send_failed");
+        }
+    }
+    Ok(())
+}
+fn reset(client:&mut Session,reset:u64)->Result<(),&'static str>{
         let mut g = LIVE.lock().unwrap();
         if let Some(l) = g.as_mut() {
             if u64::from(l.epoch.get()) == reset {
@@ -132,45 +159,7 @@ pub(super) fn service(client: &mut Session) -> Result<(), &'static str> {
                 }
             }
         }
-        RESET.store(0, Release);
-    }
-    let mut host_updates=Vec::new();
-    let wire = {
-        let mut g = LIVE.lock().unwrap();
-        let Some(l) = g.as_mut() else {
-            return Ok(());
-        };
-        l.complete(Instant::now());
-        l.observe();
-        if matches!(client,Session::Host(..)){
-            l.service.worker.control.host_updates(|message|{
-                let mut buf=[0;15+0x480];
-                if let Some(len)=message.write(&mut buf){host_updates.push(buf[..len].to_vec());}
-            });
-        }
-        l.service.replenish(Event::prepare);
-        l.service.take_wire().map(|wire| (u64::from(l.epoch.get()), wire))
-    };
-    for w in host_updates {if !client.send_room(&w){return Err("send_failed");}}
-    if let Some((epoch, (buf, n))) = wire {
-        let queued = client.send_room(&buf[..n]);
-        if buf[..n].starts_with(&[6, 2]) {
-            MARKS.mark(epoch, if queued { Verb::ConnectQueued } else { Verb::ConnectQueueFailed });
-        }
-        if !queued {
-            return Err("send_failed");
-        }
-    }
     Ok(())
-}
-fn with_live<T>(epoch: u64, f: impl FnOnce(&mut Live) -> Result<T, u32>) -> Result<T, u32> {
-    let mut g = LIVE.try_lock().map_err(|_| BAD_STATE)?;
-    let l = g.as_mut().ok_or(CONNECTION_FAILED)?;
-    if u64::from(l.epoch.get()) != epoch || RESET.load(Acquire) != 0 || VISIT.load(Acquire) != epoch
-    {
-        return Err(CONNECTION_FAILED);
-    }
-    f(l)
 }
 
 // Six or fewer integer/pointer arguments for every selected main import. Save
@@ -324,28 +313,14 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
         return native();
     }
     let rc = match i {
-        1 => {
-            RESET.store(epoch, Release);
-            let _ = LIVE.try_lock().map(|mut g| {
-                if let Some(l) = g.as_mut() {
-                    l.service.cancel();
-                }
-            });
-            VISIT.store(0, Release);
-            0
-        }
-        2 => LDN_STATE.load(),
+        2 => actions::state(),
         4 => {
             // A virtual visit can only latch after STATE_EVENT publication.
             let out=NonNull::new(get(0) as *mut nn::os::SystemEventType).expect("Attach caller storage");
             unsafe {STATE_EVENT.get().unwrap().1.install(out)};
             0
         } ,
-        5 => {
-            if in_network() {
-                NETWORK.get(epoch).ok_or(BAD_STATE).and_then(|net|unsafe {output(get(0),net)}).err().unwrap_or(0)
-            } else {BAD_STATE}
-        }
+        5=>actions::net(epoch).and_then(|net|unsafe{output(get(0),net)}).err().unwrap_or(0),
         7 => {
             let assigned=ADMISSION.session().filter(|(id,_)|u64::from(id.get())==epoch);
             match assigned {
@@ -357,49 +332,13 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
             }
         }
         6 => 0,
-        10 => unsafe { request(i, epoch, pc, &get) },
-        11 => {
-            MARKS.mark(epoch,Verb::ConnectEntry);
-            let start = Instant::now();
-            let rc = unsafe { request(i, epoch, pc, &get) };
-            MARKS.value(epoch,Verb::ConnectElapsedMs,start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32);
+        _ => {
+            let start=Instant::now();
+            if i==11{MARKS.mark(epoch,Verb::ConnectEntry);}
+            let rc=unsafe{actions::dispatch(i,epoch,pc,&get)}.err().unwrap_or(0);
+            if i==11{MARKS.value(epoch,Verb::ConnectElapsedMs,start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32);}
             rc
         }
-        _ => with_live(epoch, |l| {
-            let c = &mut l.service.worker.control;
-            match i {
-                0 => c.initialize(),
-                3 => l.threads.observe(pc, thread()),
-                22 => { c.open_ap()?; l.threads.observe(pc,thread()); }
-                23 => c.close_station()?,
-                24 => {
-                    let n=get(1);
-                    if n>384 || (n!=0 && get(0)==0){return Err(0x14cb);}
-                    let data=if n==0 {&[]} else {unsafe {std::slice::from_raw_parts(get(0) as *const u8,n)}};
-                    c.set_advertise_data(data)?;
-                }
-                25 => {
-                    if (0..3).any(|n|get(n)==0){return Err(BAD_STATE);}
-                    let mut id=[0u8;16];
-                    unsafe {nn::os::GenerateRandomBytes(id.as_mut_ptr(),id.len() as u64);}
-                    unsafe {c.create_from_config(&*(get(0) as *const [u8;32]),&*(get(1) as *const [u8;68]),&*(get(2) as *const [u8;48]),id)?;}
-                }
-                26 => c.destroy()?,
-                8 => {
-                    c.open_station()?;
-                    l.threads.observe(pc, thread());
-                }
-                9 => l.service.close_station()?,
-                12 => l.service.disconnect()?,
-                13 => unsafe { output(get(0), c.network_config()?)? },
-                14 => unsafe { output(get(0), c.security_parameter()?)? },
-                _ => return Err(BAD_STATE),
-            }
-            l.observe();
-            Ok(())
-        })
-        .err()
-        .unwrap_or(0),
     };
     if i == 11 { MARKS.value(epoch, if rc == 0 { Verb::ConnectOk } else { Verb::ConnectFailed }, rc); }
     if i == 12 { MARKS.value(epoch, if rc == 0 { Verb::GameDisconnectOk } else { Verb::GameDisconnectFailed }, rc); }
@@ -422,54 +361,4 @@ unsafe fn output<T>(address: usize, value: T) -> Result<(), u32> {
     }
     unsafe { (address as *mut T).write_unaligned(value) };
     Ok(())
-}
-unsafe fn request(i: usize, epoch: u64, pc: usize, get: &impl Fn(usize) -> usize) -> u32 {
-    let submitted = with_live(epoch, |l| {
-        if !l.threads.station_call(pc, thread()) {
-            REFUSED.store(true, Release);
-            return Err(CONNECTION_FAILED);
-        }
-        let input = if i == 10 {
-            if get(0) == 0 || get(1) == 0 || get(2) as i32 <= 0 || get(3) == 0 {
-                return Err(BAD_STATE);
-            }
-            Input::Scan(unsafe { &*(get(3) as *const crate::discovery::Filter) })
-        } else {
-            if get(0) == 0 || get(2) == 0 {
-                return Err(BAD_STATE);
-            }
-            Input::Connect {
-                network: unsafe { &*(get(0) as *const Network) },
-                user: unsafe { &*(get(2) as *const [u8; 48]) },
-                version: get(3) as u16,
-            }
-        };
-        l.service.submit(input, Instant::now())
-    });
-    let t = match submitted {
-        Ok(t) => t,
-        Err(rc) => return rc,
-    };
-    let rc = t.wait();
-    if rc != 0 {
-        return rc;
-    }
-    if ADMISSION
-        .session()
-        .is_none_or(|(id, _)| u64::from(id.get()) != epoch)
-        || VISIT.load(Acquire) != epoch
-    {
-        return CONNECTION_FAILED;
-    }
-    if i == 10 {
-        let Some(rows) = t.scan_output() else {
-            return CONNECTION_FAILED;
-        };
-        let n = rows.len().min(get(2) as i32 as usize);
-        unsafe {
-            std::ptr::copy_nonoverlapping(rows.as_ptr(), get(0) as *mut Network, n);
-            (get(1) as *mut i32).write(n as i32);
-        }
-    }
-    0
 }

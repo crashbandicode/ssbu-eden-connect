@@ -1,10 +1,5 @@
 use super::*;
-use std::sync::atomic::{AtomicI32, AtomicU32};
-// Low 16 bits are the bound port, bit 16 carries SO_BROADCAST.
-static TX_BIND: AtomicU32 = AtomicU32::new(0);
-const BROADCAST: u32 = 1 << 16;
-static FD: AtomicI32 = AtomicI32::new(-1);
-static OWNER: AtomicU64 = AtomicU64::new(0);
+use crate::{datagram::Tag,socket_book::BROADCAST};
 unsafe extern "C" {
     #[link_name = "_ZN2nn6socket12SetLastErrnoEi"]
     fn set_errno(e: i32);
@@ -32,22 +27,7 @@ unsafe fn endpoint(ptr: usize, len: usize) -> Option<SocketAddrV4> {
 // The game owns the actual SDK reservation until its native Close. Retirement
 // detaches our bookkeeping; it cannot close a descriptor behind the game's back.
 pub(super) fn retire() {
-    if let Some(plane)=SOCKETS.get() {
-        let mut p=plane.lock().unwrap();
-        if let Some(t)=p.tag(){
-            let _=FD.compare_exchange(t.fd,-1,AcqRel,Acquire);
-            p.close(t);
-        }
-        SOCKET_GENERATION.store(0,Release);
-    }
-}
-pub(super) fn reap() {
-    if FD.load(Acquire)==-1 {
-        if let Some(plane)=SOCKETS.get(){
-            let mut p=plane.lock().unwrap();
-            if FD.load(Acquire)==-1 && p.tag().is_some(){p.clear();}
-        }
-    }
+    BOOK.retire();
 }
 pub(super) unsafe fn call(
     i: usize,
@@ -67,66 +47,32 @@ pub(super) unsafe fn call(
         {
             return None;
         }
-        let valid = with_live(epoch, |l| {
-            Ok(l.threads.station_call(pc, thread()) && l.service.worker.control.network().is_ok())
-        });
-        match valid {
-            Ok(true) => (),
-            Ok(false) => return None,
-            Err(_) => return Some(again()),
-        }
-        let mut p = match SOCKETS.get()?.try_lock() {
-            Ok(p) => p,
-            Err(_) => return Some(again()),
-        };
-        if FD.load(Acquire) != -1 {
-            return Some(fail(24));
-        }
+        if !THREADS.station_call(pc,thread()) || !in_network(){return None;}
+        if BOOK.tag().is_some(){return Some(fail(24));}
         if !ADMISSION.session().is_some_and(|(id,_)|u64::from(id.get())==epoch){return Some(fail(107));}
-        p.clear(); // A preceding Close may have detached while this mutex was busy.
         let original: unsafe extern "C" fn(i32, i32, i32) -> i32 =
             unsafe { std::mem::transmute(ORIGINAL.get()?[15]) };
         let fd = unsafe { original(2, 2, 17) };
         if fd < 0 {
             return Some(usize::MAX);
         }
-        if p.open(epoch, fd).is_none() {
+        if BOOK.open(epoch,fd).is_none() {
             let close: unsafe extern "C" fn(i32) -> i32 =
                 unsafe { std::mem::transmute(ORIGINAL.get()?[21]) };
             unsafe { close(fd) };
             return Some(fail(24));
         }
-        TX_BIND.store(0, Release);
-        SOCKET_GENERATION.store(p.tag().unwrap().generation, Release);
-        OWNER.store(epoch, Release);
-        FD.store(fd, Release);
         return Some(fd as usize);
     }
-    let fd = get(0) as i32;
-    if fd < 0 || FD.load(Acquire) != fd {
-        return None;
+    let fd=get(0) as i32;
+    let t=BOOK.tag().filter(|t|t.fd==fd)?;
+    if i==21{
+        if !BOOK.close(t){return Some(fail(9));}
+        let close:unsafe extern "C" fn(i32)->i32=unsafe{std::mem::transmute(ORIGINAL.get()?[21])};
+        return Some(unsafe{close(fd)} as usize);
     }
-    if i==21 {
-        // Claim Close before touching the receive mutex. No new tagged open can
-        // publish while the native Close runs on this same caller thread.
-        if FD.compare_exchange(fd,-2,AcqRel,Acquire).is_err(){return None;}
-        SOCKET_GENERATION.store(0,Release);
-        let close:unsafe extern "C" fn(i32)->i32=unsafe {std::mem::transmute(ORIGINAL.get()?[21])};
-        let rc=unsafe {close(fd)};
-        FD.store(-1,Release);
-        return Some(rc as usize);
-    }
-    if i == 18 {
-        return Some(unsafe { send(fd, epoch, &get) });
-    }
-    let mut p = match SOCKETS.get()?.try_lock() {
-        Ok(p) => p,
-        Err(_) => return Some(again()),
-    };
-    let Some(t) = p.tag().filter(|t| t.fd == fd) else {
-        return Some(fail(9));
-    };
-    if OWNER.load(Acquire) != epoch
+    if i==18{return Some(unsafe{send(t,epoch,&get)});}
+    if t.session != epoch
         || ADMISSION
             .session()
             .is_none_or(|(id, _)| u64::from(id.get()) != epoch)
@@ -148,10 +94,9 @@ pub(super) unsafe fn call(
             if a.ip().is_unspecified() {
                 a.set_ip(ip.into());
             }
-            if a.ip().octets() != ip || a.port() == 0 || !p.bind(t, a) {
+            if a.ip().octets() != ip || a.port() == 0 || !BOOK.bind(t, a.port()) {
                 fail(22)
             } else {
-                TX_BIND.fetch_or(u32::from(a.port()), Release);
                 0
             }
         }
@@ -160,16 +105,7 @@ pub(super) unsafe fn call(
                 return None;
             }
             let on = unsafe { (get(3) as *const i32).read_unaligned() } != 0;
-            if p.broadcast(t, on) {
-                if on {
-                    TX_BIND.fetch_or(BROADCAST, Release);
-                } else {
-                    TX_BIND.fetch_and(!BROADCAST, Release);
-                }
-                0
-            } else {
-                fail(9)
-            }
+            if BOOK.broadcast(t,on){0}else{fail(9)}
         }
         19 => {
             let n = get(2).min(crate::proxy::MAX_UDP);
@@ -182,7 +118,7 @@ pub(super) unsafe fn call(
             } else {
                 unsafe { std::slice::from_raw_parts_mut(get(1) as *mut u8, n) }
             };
-            let Some((from, size)) = p.receive(t, out, flags & 2 != 0) else {
+            let Some((from, size)) = INCOMING.get()?.receive(t.generation,out,flags & 2 != 0) else {
                 return Some(again());
             };
             if get(4) != 0 {
@@ -211,19 +147,19 @@ pub(super) unsafe fn call(
 
 /// Send uses its own preallocated producer. Worker ingress and queue drains
 /// cannot refuse an otherwise admissible game send by holding a mutex.
-unsafe fn send(fd: i32, epoch: u64, get: &impl Fn(usize) -> usize) -> usize {
-    let generation = SOCKET_GENERATION.load(Acquire);
+unsafe fn send(t: Tag, epoch: u64, get: &impl Fn(usize) -> usize) -> usize {
+    let generation = t.generation;
     let Some((id, ip)) = ADMISSION.session() else {
         return fail(107);
     };
     if generation == 0
         || u64::from(id.get()) != epoch
-        || OWNER.load(Acquire) != epoch
+        || t.session != epoch
         || !in_network()
     {
         return fail(107);
     }
-    let bound = TX_BIND.load(Acquire);
+    let Some(bound)=BOOK.options(t) else{return fail(9);};
     if bound as u16 == 0 {
         return again();
     }
@@ -245,24 +181,12 @@ unsafe fn send(fd: i32, epoch: u64, get: &impl Fn(usize) -> usize) -> usize {
     let Some(outbox) = OUTBOX.get() else {
         return fail(107);
     };
-    let Ok(mut writer) = outbox.try_lock() else {
-        MARKS.mark(epoch, Verb::SendProducerBusy);
-        return again();
-    };
-    if generation != SOCKET_GENERATION.load(Acquire) || fd != FD.load(Acquire) {
-        return fail(9);
-    }
-    let tag = crate::datagram::Tag {
-        fd,
-        session: epoch,
-        generation,
-    };
     let route = crate::proxy::Route {
         from: SocketAddrV4::new(ip.into(), bound as u16),
         to,
         broadcast: bound & BROADCAST != 0 && crate::model::directed_broadcast(ip,to.ip().octets()),
     };
-    if writer.send(tag, route, data) {
+    if outbox.send(t, route, data) {
         n
     } else {
         MARKS.mark(epoch, Verb::SendOutboxFull);

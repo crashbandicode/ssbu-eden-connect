@@ -32,13 +32,18 @@ pub struct Ticket<N> {
     reply: OnceLock<([Network; 24], usize)>,
 }
 impl<N: Notify> Ticket<N> {
-    fn new(event: N) -> Self {
+    pub fn new(event: N) -> Self {
         Self {
             event: Arc::new(event),
             done: OnceLock::new(),
             reply: OnceLock::new(),
         }
     }
+    pub fn arm(&self,epoch:u32,id:u64,deadline:Instant)->Result<(),u32>{
+        self.done.set(Completion::new((epoch,id),deadline,self.event.clone())).map_err(|_|BAD_STATE)
+    }
+    pub fn cancel(&self){if let Some(c)=self.done.get(){c.cancel();}}
+    pub fn fail(&self,epoch:u32,id:u64,rc:u32){if let Some(c)=self.done.get(){c.publish((epoch,id),Instant::now(),rc);}}
     pub fn wait(&self) -> u32 {
         self.done.get().map_or(CONNECTION_FAILED, Completion::wait)
     }
@@ -84,8 +89,20 @@ impl<N: Notify> Service<N> {
             return Err(CONNECTION_FAILED);
         }
         let gen = self.generation.checked_add(1).ok_or(CONNECTION_FAILED)?;
-        let (msg, round, bound) = match input {
-            Input::Scan(f) => (self.worker.begin_scan(now, *f)?, Round::Scan, SCAN_BOUND),
+        let bound=match input{Input::Scan(_)=>SCAN_BOUND,Input::Connect{..}=>CONNECT_BOUND};
+        self.start(input,now,gen)?;
+        self.ticket.arm(self.epoch,gen,now+bound)?;
+        Ok(self.ticket.clone())
+    }
+    pub fn accept(&mut self,input:Input<'_>,now:Instant,gen:u64,ticket:Arc<Ticket<N>>)->Result<(),u32>{
+        if self.round.is_some() || self.pending.is_some(){return Err(CONNECTION_FAILED);}
+        self.start(input,now,gen)?;
+        self.ticket=ticket;
+        Ok(())
+    }
+    fn start(&mut self,input:Input<'_>,now:Instant,gen:u64)->Result<(),u32>{
+        let (msg, round) = match input {
+            Input::Scan(f) => (self.worker.begin_scan(now, *f)?, Round::Scan),
             Input::Connect {
                 network,
                 user,
@@ -95,7 +112,6 @@ impl<N: Notify> Service<N> {
                     .control
                     .begin_connect(now, network, user, version)?,
                 Round::Connect,
-                CONNECT_BOUND,
             ),
         };
         let mut wire = [0; 79];
@@ -103,15 +119,7 @@ impl<N: Notify> Service<N> {
         self.generation = gen;
         self.pending = Some((wire, n));
         self.round = Some(round);
-        self.ticket
-            .done
-            .set(Completion::new(
-                (self.epoch, gen),
-                now + bound,
-                self.ticket.event.clone(),
-            ))
-            .map_err(|_| BAD_STATE)?;
-        Ok(self.ticket.clone())
+        Ok(())
     }
     pub fn take_wire(&mut self) -> Option<([u8; 79], usize)> {
         self.pending.take()

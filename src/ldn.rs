@@ -284,21 +284,21 @@ impl Control {
     }
     /// SDK projections of the committed Sync/Create record. The version is
     /// node zero's (host), never the guest's requested communication version.
-    pub fn network_config(&self) -> Result<[u8; 32], u32> {
-        let n = self.network()?;
+    pub fn network_config(&self)->Result<[u8;32],u32>{Ok(Self::network_config_from(self.network()?))}
+    pub fn network_config_from(n:&Network)->[u8;32]{
         let mut out = [0; 32];
         out[..16].copy_from_slice(&n[..16]);
         out[16..18].copy_from_slice(&n[0x48..0x4a]);
         out[18] = n[0x66];
         out[20..22].copy_from_slice(&n[0x96..0x98]);
-        Ok(out)
+        out
     }
-    pub fn security_parameter(&self) -> Result<[u8; 32], u32> {
-        let n = self.network()?;
+    pub fn security_parameter(&self)->Result<[u8;32],u32>{Ok(Self::security_parameter_from(self.network()?))}
+    pub fn security_parameter_from(n:&Network)->[u8;32]{
         let mut out = [0; 32];
         out[..16].copy_from_slice(&n[0x50..0x60]);
         out[16..].copy_from_slice(&n[16..32]);
-        Ok(out)
+        out
     }
     /// Disconnect sends the selected host the guest's assigned node, including
     /// the node ID from Sync (not the provisional node in Connect).
