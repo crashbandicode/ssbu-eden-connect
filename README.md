@@ -14,6 +14,8 @@ Install path: `atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libssb
 
 Palutena hosts and Pyra joins through stock Direct Connect. Both seats reported Game Set at 0:40.53 and the same placements on XPS, December 12, 2026, release `573fcde2`. [Open the host clip](docs/media/host-stock.mp4)
 
+Two plugin seats also completed a one-stock match on `9a5b7ebc`. Both recorded the same result and returned to the room. Measured peak Rust heap was 1,123,828 bytes for the host and 1,107,336 for the guest. [Validation record](VALIDATION.md)
+
 ### Automation entry
 After the install line in `sd:/ultimate/eden-connect/events.log`, atomically rename one complete UTF-8 file to `sd:/ultimate/eden-connect/command.txt`. Use `join <IPv4> <port> <password>` or `leave`. The remainder of the join line is the password, including spaces. The worker removes the file before acting; wait for the outcome before publishing another. An old command at startup is discarded. Use `host <port> <password>` to open a room. A stock Eden guest can join through Direct Connect using that port and password. In Smash, open Local Wireless, create the lobby and approve the guest’s request. Guests outside your home network need the host’s UDP port forwarded on the router. The recorded runs used a single XPS. Only the most recent admitted endpoint is written to `last-host.txt`; it is never an automatic join instruction. Use a unique room password: the Eden v1 protocol does not encrypt it.
 
