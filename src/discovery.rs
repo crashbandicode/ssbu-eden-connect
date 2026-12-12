@@ -4,6 +4,40 @@ use crate::ldn::{Body, Ip, Message, Network};
 use std::time::{Duration, Instant};
 
 pub type Filter = [u8; 0x60];
+
+/// Runs on the ENet service thread. A decoded association or network sync does not
+/// establish a station connection until that native contract is known.
+pub struct Worker<const N: usize> {
+    pub control: crate::ldn::Control,
+    scan: Option<ScanRound<N>>,
+}
+impl<const N: usize> Worker<N> {
+    pub fn new(ip: Ip) -> Self {
+        Self {
+            control: crate::ldn::Control::new(ip),
+            scan: None,
+        }
+    }
+    pub fn begin_scan(&mut self, now: Instant, filter: Filter) -> Result<Message<'static>, u32> {
+        let request = self.control.scan_request()?;
+        self.scan = Some(ScanRound::begin(now, self.control.ip(), filter));
+        Ok(request)
+    }
+    pub fn receive(&mut self, now: Instant, bytes: &[u8], out: &mut [u8]) -> Option<usize> {
+        let msg = Message::read(bytes)?;
+        if let Some(scan) = &mut self.scan {
+            scan.receive(now, &msg);
+        }
+        self.control.answer(&msg)?.write(out)
+    }
+    pub fn finish_scan(&mut self, now: Instant, out: &mut [Network]) -> Option<usize> {
+        let records = self.scan.as_ref()?.completed(now)?;
+        let len = out.len().min(records.len());
+        out[..len].copy_from_slice(&records[..len]);
+        self.scan = None;
+        Some(len)
+    }
+}
 fn selected(f: &Filter, n: &Network) -> bool {
     let flags = u32::from_le_bytes(f[0x5c..].try_into().unwrap());
     let len = usize::from(f[0x2a]);
@@ -64,6 +98,36 @@ impl<const N: usize> ScanRound<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discover_over_room_envelopes() {
+        let now = Instant::now();
+        let mut host = Worker::<2>::new([192, 168, 1, 1]);
+        let mut station = Worker::<2>::new([192, 168, 1, 2]);
+        for side in [&mut host, &mut station] {
+            side.control.initialize();
+        }
+        host.control.open_ap().unwrap();
+        host.control.create(&[0x5a; 0x480]).unwrap();
+        host.control.initialize();
+        station.control.open_station().unwrap();
+        let mut query = [0; 15];
+        station
+            .begin_scan(now, [0; 0x60])
+            .unwrap()
+            .write(&mut query)
+            .unwrap();
+        let mut wire = [0; 0x480 + 15];
+        let n = host.receive(now, &query, &mut wire).unwrap();
+        assert_eq!(n, wire.len());
+        assert_eq!(station.receive(now, &wire, &mut query), None);
+        let mut records = [[0x45; 0x480]; 2];
+        assert_eq!(station.finish_scan(now, &mut records), None);
+        assert_eq!(records[0][0], 0x45);
+        let end = now + Duration::from_secs(1);
+        assert_eq!(station.finish_scan(end, &mut records), Some(1));
+        assert_eq!(records, [[0x5a; 0x480], [0x45; 0x480]]);
+        assert_eq!(station.finish_scan(end, &mut records), None);
+    }
     #[test]
     fn scan_filters_deduplicates_and_waits_even_when_empty() {
         let now = Instant::now();

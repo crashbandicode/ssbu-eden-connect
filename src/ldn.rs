@@ -116,7 +116,9 @@ impl Control {
         self.ip
     }
     pub fn initialize(&mut self) {
-        self.state = State::Initialized;
+        if self.state == State::None {
+            self.state = State::Initialized;
+        }
     }
     fn transition(&mut self, next: State) -> Result<(), u32> {
         if self.state == State::None {

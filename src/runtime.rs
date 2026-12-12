@@ -42,6 +42,8 @@ fn event(msg:&str){skyline::logging::log(msg); if let Ok(mut f)=fs::OpenOptions:
 extern "C" fn worker(_: *mut libc::c_void){
     let nick=format!("Switch{:08x}",unsafe{nn::os::GetSystemTick()} as u32);
     let mut session:Option<(Client<Udp>,SocketAddrV4)>=None;
+    // Only the room worker owns the discovery records, never a Skyline callback.
+    let mut discovery:Option<Box<crate::discovery::Worker<24>>>=None;
     let mut next=Instant::now();
     let mut poll_errors=model::PollErrors::default();
     loop {
@@ -49,16 +51,16 @@ extern "C" fn worker(_: *mut libc::c_void){
             next=Instant::now()+Duration::from_millis(100);
             let mut entry=0; let present=model::entry_present(unsafe {nn::fs::GetEntryType(&mut entry,c"sd:/ultimate/eden-connect/command.txt".as_ptr().cast())} as u32);
             let checked=present.and_then(|found| if !found {Ok(false)} else {model::consume(Path::new(CMD),|cmd|match cmd {
-                Command::Join(to,pw)=>{event(&format!("join {to}")); if let Some((mut old,_))=session.take(){old.leave();}
+                Command::Join(to,pw)=>{event(&format!("join {to}")); discovery=None; if let Some((mut old,_))=session.take(){old.leave();}
                     match Udp::open().map_err(|_|"socket_open").and_then(|s|Client::new(s,to,&nick,pw)) {Ok(c)=>session=Some((c,to)),Err(msg)=>event(msg)}},
-                Command::Leave=>{if let Some((mut c,_))=session.take(){c.leave();} event("leave");},
+                Command::Leave=>{discovery=None; if let Some((mut c,_))=session.take(){c.leave();} event("leave");},
                 Command::Host(port,_)=>event(&format!("host {port} result=not_implemented")),
             })}); if let Some((kind,code))=poll_errors.update(checked){event(&format!("command_error kind={kind:?} code={code:?}"));}
         }
-        if let Some((c,to))=&mut session {let prev=c.state; c.tick(); if c.state!=prev {match c.state {
-            State::Joined(ip)=>{event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",c.members));let _=fs::write(LAST,to.to_string());},
+        if let Some((c,to))=&mut session {let prev=c.state; c.tick_control(|wire,out|discovery.as_mut()?.receive(Instant::now(),wire,out)); if c.state!=prev {match c.state {
+            State::Joined(ip)=>{discovery=Some(Box::new(crate::discovery::Worker::new(ip.octets())));event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",c.members));let _=fs::write(LAST,to.to_string());},
             State::End(reason)=>event(reason), _=>(),
-        }} if matches!(c.state,State::End(_)){c.leave();session=None;} }
+        }} if matches!(c.state,State::End(_)){discovery=None;c.leave();session=None;} }
         std::thread::sleep(Duration::from_millis(if session.is_some(){5}else{100}));
     }
 }

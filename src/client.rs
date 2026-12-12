@@ -16,7 +16,9 @@ impl<S: Socket> Client<S> {
         host.connect(addr,1,0).map_err(|_| "transport_connect")?;
         Ok(Self {host,state:State::Connecting,members:0,since,join:Some(model::join_request(nick,password))})
     }
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self) { self.tick_control(|_,_|None); }
+    /// The worker consumes payloads only after fake-IP assignment, on reliable room channel 0.
+    pub fn tick_control(&mut self, mut on_ldn:impl FnMut(&[u8], &mut [u8])->Option<usize>) {
         // A bounded batch leaves command consumption responsive even with busy room traffic.
         for _ in 0..32 {
             match self.host.service() {
@@ -24,6 +26,13 @@ impl<S: Socket> Client<S> {
                     let Some(join)=self.join.take() else {self.state=State::End("protocol_error");break};
                     if peer.send(0,&Packet::reliable(join)).and_then(|_| peer.send(0,&Packet::reliable(model::game_info()))).is_err() { self.state=State::End("send_failed");break; }
                     self.state=State::Admitting;self.since=Instant::now();
+                }
+                Ok(Some(Event::Receive{channel_id:0,packet,peer})) if matches!(self.state,State::Joined(_)) && packet.data().first()==Some(&6) => {
+                    let mut response=[0u8;15+0x480];
+                    if let Some(n)=on_ldn(packet.data(),&mut response) {
+                        let Some(bytes)=response.get(..n) else { self.state=State::End("protocol_error");break; };
+                        if peer.send(0,&Packet::reliable(bytes)).is_err(){self.state=State::End("send_failed");break;}
+                    }
                 }
                 Ok(Some(Event::Receive{channel_id:0,packet,..})) => match model::reply(packet.data()) {
                     Some(Reply::Roster(n))=>self.members=n,
