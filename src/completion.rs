@@ -58,6 +58,10 @@ impl<N: Notify> Completion<N> {
     pub fn cancel(&self) {
         self.finish(CONNECTION_FAILED);
     }
+    pub fn result(&self) -> Option<u32> {
+        let rc = self.status.load(Ordering::Acquire);
+        (rc != PENDING).then_some(rc)
+    }
     /// Called by the sole LDN waiter. A signal which precedes wait is retained.
     pub fn wait(&self) -> u32 {
         if self.status.load(Ordering::Acquire) == PENDING {

@@ -1,0 +1,248 @@
+//! Shared station visit. A hook borrows the service only to submit an owned
+//! request; the private completion and result remain valid across room loss.
+use crate::{
+    completion::{Completion, Notify, CONNECT_BOUND, SCAN_BOUND},
+    discovery::{Filter, Worker},
+    ldn::{Ip, Network, BAD_STATE, CONNECTION_FAILED},
+};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
+
+pub enum Input<'a> {
+    Scan(&'a Filter),
+    Connect {
+        network: &'a Network,
+        user: &'a [u8; 48],
+        version: u16,
+    },
+}
+impl<N: Notify> Notify for Arc<N> {
+    fn signal(&self) {
+        (**self).signal()
+    }
+    fn wait(&self, d: std::time::Duration) {
+        (**self).wait(d)
+    }
+}
+pub struct Ticket<N> {
+    event: Arc<N>,
+    done: OnceLock<Completion<Arc<N>>>,
+    reply: OnceLock<([Network; 24], usize)>,
+}
+impl<N: Notify> Ticket<N> {
+    fn new(event: N) -> Self {
+        Self {
+            event: Arc::new(event),
+            done: OnceLock::new(),
+            reply: OnceLock::new(),
+        }
+    }
+    pub fn wait(&self) -> u32 {
+        self.done.get().map_or(CONNECTION_FAILED, Completion::wait)
+    }
+    pub fn scan_output(&self) -> Option<&[Network]> {
+        let (list, n) = self.reply.get()?;
+        Some(&list[..*n])
+    }
+}
+enum Round {
+    Scan,
+    Connect,
+}
+pub struct Service<N: Notify> {
+    pub worker: Worker<24>,
+    epoch: u32,
+    generation: u64,
+    ticket: Arc<Ticket<N>>,
+    round: Option<Round>,
+    pending: Option<([u8; 79], usize)>,
+}
+impl<N: Notify> Service<N> {
+    pub fn new(epoch: u32, ip: Ip, event: N) -> Self {
+        Self {
+            worker: Worker::new(ip),
+            epoch,
+            generation: 0,
+            ticket: Arc::new(Ticket::new(event)),
+            round: None,
+            pending: None,
+        }
+    }
+    /// Worker only, after the previous caller has dropped its ticket.
+    pub fn replenish(&mut self, event: impl FnOnce() -> N) {
+        if self.round.is_none()
+            && self.ticket.done.get().is_some()
+            && Arc::strong_count(&self.ticket) == 1
+        {
+            self.ticket = Arc::new(Ticket::new(event()));
+        }
+    }
+    pub fn submit(&mut self, input: Input<'_>, now: Instant) -> Result<Arc<Ticket<N>>, u32> {
+        if self.round.is_some() || self.ticket.done.get().is_some() || self.pending.is_some() {
+            return Err(CONNECTION_FAILED);
+        }
+        let gen = self.generation.checked_add(1).ok_or(CONNECTION_FAILED)?;
+        let (msg, round, bound) = match input {
+            Input::Scan(f) => (self.worker.begin_scan(now, *f)?, Round::Scan, SCAN_BOUND),
+            Input::Connect {
+                network,
+                user,
+                version,
+            } => (
+                self.worker
+                    .control
+                    .begin_connect(now, network, user, version)?,
+                Round::Connect,
+                CONNECT_BOUND,
+            ),
+        };
+        let mut wire = [0; 79];
+        let n = msg.write(&mut wire).ok_or(BAD_STATE)?;
+        self.generation = gen;
+        self.pending = Some((wire, n));
+        self.round = Some(round);
+        self.ticket
+            .done
+            .set(Completion::new(
+                (self.epoch, gen),
+                now + bound,
+                self.ticket.event.clone(),
+            ))
+            .map_err(|_| BAD_STATE)?;
+        Ok(self.ticket.clone())
+    }
+    pub fn take_wire(&mut self) -> Option<([u8; 79], usize)> {
+        self.pending.take()
+    }
+    pub fn disconnect(&mut self) -> Result<(), u32> {
+        if self.pending.is_some() {
+            return Err(BAD_STATE);
+        }
+        let mut buf = [0; 79];
+        let n = self.worker.control.disconnect(&mut buf)?;
+        self.pending = Some((buf, n));
+        Ok(())
+    }
+    pub fn complete(&mut self, now: Instant) {
+        let rc = match self.round {
+            Some(Round::Scan) => {
+                let mut records = [[0; 0x480]; 24];
+                let Some(n) = self.worker.finish_scan(now, &mut records) else {
+                    return;
+                };
+                if self.ticket.reply.set((records, n)).is_ok() {
+                    0
+                } else {
+                    BAD_STATE
+                }
+            }
+            Some(Round::Connect) => {
+                let Some(result) = self.worker.control.connect_result(now) else {
+                    return;
+                };
+                result.err().unwrap_or(0)
+            }
+            None => return,
+        };
+        let done = self.ticket.done.get().unwrap();
+        done.publish((self.epoch, self.generation), now, rc);
+        // A timely Sync is not allowed to leave a connected control plane if
+        // the public caller already expired before the result was published.
+        if matches!(self.round, Some(Round::Connect))
+            && self.worker.control.network().is_ok()
+            && done.result() != Some(0)
+        {
+            let _ = self.disconnect();
+        }
+        self.round = None;
+    }
+    pub fn cancel(&mut self) {
+        if let Some(c) = self.ticket.done.get() {
+            c.cancel();
+        }
+        self.round = None;
+        self.pending = None;
+    }
+}
+impl<N: Notify> Drop for Service<N> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    struct Bell;
+    impl Notify for Bell {
+        fn signal(&self) {}
+        fn wait(&self, _: Duration) {
+            panic!("completed ticket waited")
+        }
+    }
+    #[test]
+    fn station_scan_connect_and_session_loss_through_owned_tickets() {
+        let start = Instant::now();
+        let guest = [192, 168, 1, 2];
+        let host = [192, 168, 1, 1];
+        let mut s = Service::new(47, guest, Bell);
+        s.worker.control.initialize();
+        s.worker.control.open_station().unwrap();
+        let mut network = [0; 0x480];
+        network[0x67] = 1;
+        network[0x68..0x6c].copy_from_slice(&[1, 1, 168, 192]);
+        let ticket = s.submit(Input::Scan(&[0; 0x60]), start).unwrap();
+        let (w, n) = s.take_wire().unwrap();
+        assert_eq!((w[1], n), (0, 15));
+        let mut bytes = [0; 15 + 0x480];
+        let msg = crate::ldn::Message {
+            source: host,
+            destination: guest,
+            broadcast: false,
+            body: crate::ldn::Body::ScanResponse(&network),
+        };
+        msg.write(&mut bytes).unwrap();
+        s.worker.receive(start, &bytes, &mut []);
+        s.complete(start + Duration::from_secs(1));
+        assert_eq!(ticket.wait(), 0);
+        assert_eq!(ticket.scan_output(), Some(&[network][..]));
+        drop(ticket);
+        s.replenish(|| Bell);
+        let t = s
+            .submit(
+                Input::Connect {
+                    network: &network,
+                    user: &[0; 48],
+                    version: 1,
+                },
+                start,
+            )
+            .unwrap();
+        let (w, n) = s.take_wire().unwrap();
+        assert_eq!((w[1], n), (2, 79));
+        network[0x67] = 2;
+        network[0xa8..0xe8].copy_from_slice(&w[15..]);
+        network[0xb2] = 1;
+        let sync = crate::ldn::Message {
+            source: host,
+            destination: guest,
+            broadcast: false,
+            body: crate::ldn::Body::Sync(&network),
+        };
+        sync.write(&mut bytes).unwrap();
+        s.worker.receive(start, &bytes, &mut []);
+        s.complete(start);
+        assert_eq!(t.wait(), 0);
+        assert_eq!(s.worker.control.network().unwrap(), &network);
+        drop(t);
+        s.disconnect().unwrap();
+        assert_eq!(s.take_wire().unwrap().0[1], 4);
+        s.replenish(|| Bell);
+        let pending = s.submit(Input::Scan(&[0; 0x60]), start).unwrap();
+        drop(s);
+        assert_eq!(pending.wait(), CONNECTION_FAILED);
+    }
+}
