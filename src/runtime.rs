@@ -60,6 +60,10 @@ impl Drop for Notice {
 }
 const NONBLOCK: i32 = 0x80; // Horizon MSG_DONTWAIT
 struct Udp(i32);
+unsafe extern "C" {
+    #[link_name="nnsocketClose"]
+    fn close_udp(fd:i32)->i32;
+}
 fn native(a: SocketAddrV4) -> libc::sockaddr_in {
     libc::sockaddr_in {
         sin_len: size_of::<libc::sockaddr_in>() as u8,
@@ -84,7 +88,9 @@ fn socket_failure(call: &str, e: io::Error) -> io::Error {
 impl Drop for Udp {
     fn drop(&mut self) {
         unsafe {
-            libc::close(self.0);
+            if close_udp(self.0)<0 {
+                event(&format!("socket_error call=close errno={:?}",errno().raw_os_error()));
+            }
         }
     }
 }
