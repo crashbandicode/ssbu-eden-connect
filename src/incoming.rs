@@ -19,7 +19,7 @@ pub struct Incoming {
     tail: AtomicU64,
 }
 #[derive(Default)]
-pub struct Producer { offset: u64 }
+pub struct Producer { offset: u64, generation:u64 }
 impl Default for Incoming {
     fn default()->Self {
         Self{records:(0..RECORDS).map(|_|Header::default()).collect(),
@@ -30,8 +30,9 @@ impl Default for Incoming {
 impl Producer {
     /// Exactly one Producer is kept by the worker for the life of this ring.
     pub fn deliver(&mut self,q:&Incoming,generation:u64,from:SocketAddrV4,data:&[u8])->bool{
-        let head=q.head.load(SeqCst);
         let tail=q.tail.load(SeqCst);
+        if self.generation!=generation{self.generation=generation;q.head.fetch_max(tail,SeqCst);}
+        let head=q.head.load(SeqCst);
         if tail-head>=RECORDS as u64 || data.len()>MAX_UDP{return false;}
         let start=if head==tail {self.offset}else{q.records[head as usize%RECORDS].begin.load(SeqCst)};
         let end=self.offset+data.len() as u64;

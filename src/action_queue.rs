@@ -28,7 +28,8 @@ pub fn transition(index:usize,state:u32)->Result<u32,u32>{
 }
 impl<T> Queue<T>{
     pub fn state(&self)->u32{self.front.load(Acquire) as u8 as u32}
-    pub fn submit(&self,index:usize,value:T)->Result<(),u32>{
+    pub fn submit(&self,index:usize,value:T)->Result<(),u32>{self.submit_with(index,value,|_,_|{})}
+    pub fn submit_with(&self,index:usize,value:T,preview:impl FnOnce(u64,&T))->Result<(),u32>{
         let mut old=self.front.load(Acquire);
         loop{
             let seq=old>>8;
@@ -36,6 +37,7 @@ impl<T> Queue<T>{
             let next=transition(index,old as u8 as u32)?;
             match self.front.compare_exchange_weak(old,((seq+1)<<8)|u64::from(next),AcqRel,Acquire){
                 Ok(_)=>{let slot=&self.slots[seq as usize%CAPACITY];
+                    preview(seq+1,&value);
                     unsafe{(*slot.value.get()).write(value);}
                     slot.written.store(true,Release);return Ok(());
                 }

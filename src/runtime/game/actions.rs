@@ -5,8 +5,9 @@ type Call=Ticket<Event>;
 static QUEUE:OnceLock<Arc<Queue<Action>>>=OnceLock::new();
 static SPARE:AtomicPtr<Call>=AtomicPtr::new(std::ptr::null_mut());
 static NUMBER:AtomicU64=AtomicU64::new(1);
-static CREATED:crate::network_snapshot::Snapshot=crate::network_snapshot::Snapshot::new();
-static ADVERT:crate::network_snapshot::Snapshot=crate::network_snapshot::Snapshot::new();
+use crate::network_snapshot::Recent;
+struct Preview{created:Recent<288>,advert:Recent<97>,created_applied:AtomicU64}
+static PREVIEW:OnceLock<Preview>=OnceLock::new();
 enum Data{
     Plain, Advert([u8;384],usize), Create(Network),
     Scan(crate::discovery::Filter),Connect(Network,[u8;48],u16),
@@ -17,6 +18,7 @@ pub(in crate::runtime) struct Action{
 pub(in crate::runtime) fn prepare()->Consumer<Action>{
     let (queue,rx)=action_queue::channel();
     assert!(QUEUE.set(queue).is_ok());
+    PREVIEW.get_or_init(||Preview{created:Recent::default(),advert:Recent::default(),created_applied:AtomicU64::new(0)});
     replenish();rx
 }
 fn replenish(){
@@ -30,7 +32,12 @@ pub(in crate::runtime) fn state()->u32{QUEUE.get().map_or(0,|q|q.state())}
 pub(in crate::runtime) fn observe(s:crate::ldn::State){if let Some(q)=QUEUE.get(){q.observe(q.consumed(),s);}}
 pub(super) fn net(epoch:u64)->Result<Network,u32>{
     if !in_network(){return Err(BAD_STATE);}
-    NETWORK.get(epoch).or_else(||CREATED.get(epoch)).ok_or(BAD_STATE)
+    let p=PREVIEW.get().ok_or(BAD_STATE)?;
+    if state()==crate::ldn::State::Created as u32{
+        let mut n=[0;0x480];
+        if p.created.copy(epoch,&mut n).is_some_and(|seq|seq>p.created_applied.load(Acquire)){return Ok(n);}
+    }
+    NETWORK.get(epoch).ok_or(BAD_STATE)
 }
 fn check(epoch:u64)->Result<(),u32>{
     if VISIT.load(Acquire)==epoch && ADMISSION.session().is_some_and(|(id,_)|u64::from(id.get())==epoch){Ok(())}else{Err(CONNECTION_FAILED)}
@@ -52,17 +59,15 @@ pub(super) unsafe fn dispatch(index:usize,epoch:u64,pc:usize,get:&impl Fn(usize)
             let n=get(1);if n>384 || (n>0 && get(0)==0){return Err(0x14cb);}
             let mut bytes=[0;384];
             if n>0{unsafe{std::ptr::copy_nonoverlapping(get(0) as *const u8,bytes.as_mut_ptr(),n);}}
-            let mut cache=[0;0x480];cache[..2].copy_from_slice(&(n as u16).to_le_bytes());cache[2..2+n].copy_from_slice(&bytes[..n]);
-            ADVERT.publish(epoch,&cache);
             Data::Advert(bytes,n)
         }
         25=>{
             if (0..3).any(|i|get(i)==0){return Err(BAD_STATE);}
             let mut c=crate::ldn::Control::new(ADMISSION.assigned().ok_or(CONNECTION_FAILED)?);c.initialize();c.open_ap()?;
-            if let Some(cache)=ADVERT.get(epoch){let n=u16::from_le_bytes([cache[0],cache[1]]) as usize;c.set_advertise_data(&cache[2..2+n])?;}
+            let mut cache=[0;388];if PREVIEW.get().unwrap().advert.copy(epoch,&mut cache).is_some(){let n=u16::from_le_bytes([cache[0],cache[1]]) as usize;c.set_advertise_data(&cache[2..2+n])?;}
             let mut id=[0;16];unsafe{nn::os::GenerateRandomBytes(id.as_mut_ptr(),16);}
             unsafe{c.create_from_config(&*(get(0) as *const [u8;32]),&*(get(1) as *const [u8;68]),&*(get(2) as *const [u8;48]),id)?;}
-            let n=*c.network()?;CREATED.publish(epoch,&n);Data::Create(n)
+            Data::Create(*c.network()?)
         }
         10|11=>{
             if !THREADS.station_call(pc,thread()){REFUSED.store(true,Release);return Err(CONNECTION_FAILED);}
@@ -84,7 +89,14 @@ pub(super) unsafe fn dispatch(index:usize,epoch:u64,pc:usize,get:&impl Fn(usize)
         t.arm(epoch as u32,id,deadline)?;
         Some((id,deadline,t))
     }else{None};
-    QUEUE.get().ok_or(CONNECTION_FAILED)?.submit(index,Action{epoch,index,data,request:wait.clone()})?;
+    QUEUE.get().ok_or(CONNECTION_FAILED)?.submit_with(index,Action{epoch,index,data,request:wait.clone()},|seq,a|{
+        let p=PREVIEW.get().unwrap();
+        match &a.data{
+            Data::Create(n)=>p.created.publish(seq,epoch,n),
+            Data::Advert(bytes,n)=>{let mut cache=[0;388];cache[..2].copy_from_slice(&(*n as u16).to_le_bytes());cache[2..2+n].copy_from_slice(&bytes[..*n]);p.advert.publish(seq,epoch,&cache);}
+            _=>{}
+        }
+    })?;
     if matches!(index,8|22){THREADS.observe(pc,thread());}
     if index==1{THREADS.reset();VISIT.store(0,Release);}
     if let Some((_,_,t))=wait{
@@ -114,7 +126,7 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session)->Result<(),&'s
                 12=>l.service.disconnect(),22=>c.open_ap(),23=>c.close_station(),26=>c.destroy(),_=>Err(BAD_STATE)
             },
             Data::Advert(a,n)=>c.set_advertise_data(&a[..n]),
-            Data::Create(n)=>c.create(&n),
+            Data::Create(n)=>c.create_with_advert(n),
             data=>{
                 let (id,deadline,t)=action.request.unwrap();let now=Instant::now();
                 if now>=deadline{t.cancel();continue;}
@@ -125,6 +137,7 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session)->Result<(),&'s
         };
         if let Err(rc)=rc{event(&format!("control_action_failed import={} rc={rc:#x}",action.index));return Err("control_error");}
         l.observe();
+        if action.index==25{PREVIEW.get().unwrap().created_applied.store(QUEUE.get().unwrap().consumed(),Release);}
         // Preserve wire order across a queued Disconnect, Close and Finalize.
         if let Some((buf,n))=l.service.take_wire(){
             let queued=client.send_room(&buf[..n]);

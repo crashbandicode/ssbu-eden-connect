@@ -269,6 +269,10 @@ impl Control {
     pub fn open_ap(&mut self) -> Result<(), u32> {
         self.transition(State::AccessPoint)
     }
+    pub fn create_with_advert(&mut self,mut network:Network)->Result<(),u32>{
+        network[0x26a..0x3ec].copy_from_slice(&self.network[0x26a..0x3ec]);
+        self.create(&network)
+    }
     pub fn create(&mut self, network: &Network) -> Result<(), u32> {
         if self.state != State::AccessPoint {
             return Err(BAD_STATE);

@@ -277,7 +277,7 @@ mod tests {
         };
         let (at, _ap) = setup(5, a);
         let (bt, bp) = setup(11, b);
-        let (mut writer, mut reader) = crate::outbox::channel();
+        let (writer, mut reader) = crate::outbox::channel();
         let receiver = Relay {
             plane: &bp,
             epoch: 11,

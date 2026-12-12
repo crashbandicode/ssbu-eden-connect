@@ -48,7 +48,7 @@ impl Notice {
         let n = c.network().ok();
         let changed = self.last.as_ref() != n;
         if changed {
-            if let Some(net)=n {if !NETWORK.publish(self.epoch.get().into(),net){return;}}
+            if let Some(net)=n {NETWORK.publish(self.epoch.get().into(),net);}
             if n.is_none(){NETWORK.publish(0,&[0;0x480]);}
             self.last = n.copied();
         }

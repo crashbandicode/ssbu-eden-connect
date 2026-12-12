@@ -52,7 +52,7 @@ fn station_wait(index:usize){
 #[test]fn connect(){station_wait(11);}
 fn read_projection(f:impl FnOnce(&crate::ldn::Network)){
     let live=Mutex::new(Control::new([0;4]));let _held=live.lock().unwrap();let snapshot=Snapshot::new();
-    let mut n=[0;0x480];n[0]=3;n[16]=5;n[0x66]=8;assert!(snapshot.publish(11,&n));f(&snapshot.get(11).unwrap());
+    let mut n=[0;0x480];n[0]=3;n[16]=5;n[0x66]=8;snapshot.publish(11,&n);f(&snapshot.get(11).unwrap());
 }
 #[test]fn get_network_config(){read_projection(|n|assert_eq!(Control::network_config_from(n)[18],8));}
 #[test]fn get_security_parameter(){read_projection(|n|assert_eq!(Control::security_parameter_from(n)[16],5));}
