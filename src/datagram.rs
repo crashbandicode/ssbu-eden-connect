@@ -166,6 +166,7 @@ pub struct Relay<'a> {
 /// sampled at arrival and rechecked on delivery, including after fd reuse.
 #[derive(Default)]
 pub struct Ingress {
+    pub discarded:u64,
     pending: Option<Queue>,
     identity: Option<(u64, u64)>,
 }
@@ -180,6 +181,7 @@ impl Ingress {
     fn select(&mut self, epoch: u64, generation: u64) {
         if self.identity != Some((epoch, generation)) {
             if let Some(q) = &mut self.pending {
+                self.discarded+=q.meta.len() as u64;
                 q.clear();
             }
             self.identity = Some((epoch, generation));
@@ -197,6 +199,7 @@ impl Ingress {
             .tag()
             .filter(|t| (t.session, t.generation) == (relay.epoch, generation))
         else {
+            self.discarded+=q.meta.len() as u64;
             q.clear();
             return 0;
         };
@@ -211,7 +214,7 @@ impl Ingress {
                     break;
                 }
                 delivered += 1;
-            }
+            } else {self.discarded+=1;}
             q.meta.pop_front();
             q.bytes.drain(..n);
         }

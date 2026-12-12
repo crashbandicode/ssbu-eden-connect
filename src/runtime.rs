@@ -198,6 +198,7 @@ impl Session {
     fn send_room(&mut self, wire:&[u8])->bool {
         match self {Self::Guest(c,_)=>c.send_room(wire),Self::Host(s,_)=>s.send_room(wire)}
     }
+    fn backlog(&self)->(usize,usize){match self{Self::Guest(c,_)=>c.budget.stats(),Self::Host(s,_)=>s.budget.stats()}}
     fn flush(&mut self) {
         match self {Self::Guest(c,_)=>c.flush_room(),Self::Host(s,_)=>s.flush()}
     }
@@ -237,6 +238,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut seen = MARKS.cursor();
     let mut ingress = crate::datagram::Ingress::default();
     let mut counts = [0u64;2];
+    let mut losses = [0u64;4];
+    let mut report_at=Instant::now();
     loop {
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(100);
@@ -308,9 +311,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
             let receive=|wire:&[u8], out:&mut [u8]| {
                 if wire[0] == 5 {
                     counts[1] = counts[1].saturating_add(1);
-                    let net = game::network()?;
+                    let Some(net)=game::network() else{losses[0]+=1;return None;};
                     let delivery = ingress.incoming(&relay,generation(),&net,wire,&mut scratch);
                     use crate::datagram::Delivery;
+                    match delivery{Delivery::Rejected=>losses[1]+=1,Delivery::Full=>losses[2]+=1,_=>()}
                     MARKS.mark(epoch.into(), match delivery { Delivery::Delivered=>Verb::ProxyDelivered, Delivery::Deferred=>Verb::ProxyDeferred, Delivery::Rejected=>Verb::ProxyDropped, Delivery::Full=>Verb::IngressFull });
                     None
                 } else {
@@ -326,7 +330,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 let before = counts[0];
                 for _ in 0..32 {
                     let Some(next) = outbound.next(epoch.into(),generation(), &mut encoded) else { break };
-                    let Some(n) = next else { continue };
+                    let Some(n) = next else {losses[3]+=1;continue};
                     let queued = c.send_room(&encoded[..n]);
                     if queued { counts[0] = counts[0].saturating_add(1); }
                     MARKS.mark(epoch.into(), if queued { Verb::ProxyQueued } else { Verb::ProxyQueueFailed });
@@ -337,6 +341,14 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 }
                 if counts[0] != before { c.flush(); }
             }
+            let (peak,refusals)=c.backlog();
+            if Instant::now()>=report_at || failure.is_some(){
+                report_at=Instant::now()+Duration::from_secs(10);
+                let (allocations,heap_peak)=heap::reading();
+                let invalid=game::invalid_records();
+                event(&format!("metrics epoch={epoch} rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_refusals={refusals} pre_network={} rejected={} ingress_full={} outbound_stale={} deferred_discarded={} invalid_ldn={invalid}",losses[0],losses[1],losses[2],losses[3],ingress.discarded));
+            }
+            if failure.is_some() {event(&format!("room_failure reliable_peak_charge={peak} reliable_refusals={refusals}"));}
             let state=failure.map_or_else(||c.state(),State::End);
             if state != prev {
                 match state {
@@ -379,7 +391,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
         }
         MARKS.drain(&mut seen, |epoch, verb, value| {
             let (other, peak) = heap::reading();
-            event(&format!("station epoch={epoch} observed={verb:?} value={value} proxy_tx_queued={} proxy_rx={} heap_allocations={other} rust_heap_peak_bytes={peak}",counts[0],counts[1]));
+            let (reliable_peak_charge,reliable_refusals)=session.as_ref().map_or((0,0),Session::backlog);
+            event(&format!("station reliable_peak_charge={reliable_peak_charge} reliable_refusals={reliable_refusals} epoch={epoch} observed={verb:?} value={value} proxy_tx_queued={} proxy_rx={} heap_allocations={other} rust_heap_peak_bytes={peak}",counts[0],counts[1]));
         });
         std::thread::sleep(Duration::from_millis(if session.is_some() {
             5

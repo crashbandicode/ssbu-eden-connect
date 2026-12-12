@@ -223,7 +223,9 @@ mod tests {
             side.control.initialize();
         }
         host.control.open_ap().unwrap();
-        host.control.create(&[0x5a; 0x480]).unwrap();
+        let mut config=[0;32];config[18]=8;
+        host.control.create_from_config(&config,&[0;68],&[0;48],[0x5a;16]).unwrap();
+        let expected=*host.control.network().unwrap();
         host.control.initialize();
         station.control.open_station().unwrap();
         let mut query = [0; 15];
@@ -241,7 +243,7 @@ mod tests {
         assert_eq!(records[0][0], 0x45);
         let end = now + Duration::from_secs(1);
         assert_eq!(station.finish_scan(end, &mut records), Some(1));
-        assert_eq!(records, [[0x5a; 0x480], [0x45; 0x480]]);
+        assert_eq!(records, [expected, [0x45; 0x480]]);
         assert_eq!(station.finish_scan(end, &mut records), None);
     }
     #[test]

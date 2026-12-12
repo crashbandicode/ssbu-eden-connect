@@ -1,6 +1,6 @@
 //! One outgoing room session; only the worker services the host.
 use crate::model::{self, Reply};
-use rusty_enet::{Event, Host, HostSettings, Packet, Socket};
+use rusty_enet::{Event, Host, HostSettings, Socket};
 use std::{net::Ipv4Addr, time::{Duration, Instant}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,13 +8,13 @@ pub enum State { Connecting, Admitting, Joined(Ipv4Addr), End(&'static str) }
 impl State {
     fn deadline(self) -> Self { match self { Self::Connecting => Self::End("unreachable"), Self::Admitting => Self::End("admission_timeout"), other => other } }
 }
-pub struct Client<S: Socket> { host: Host<S>, pub state: State, pub members: u32, since: Instant, join: Option<Vec<u8>> }
+pub struct Client<S: Socket> { pub budget:crate::reliable::Budget, host: Host<S>, pub state: State, pub members: u32, since: Instant, join: Option<Vec<u8>> }
 impl<S: Socket> Client<S> {
     pub fn new(sock: S, addr: S::Address, nick: &str, password: &str) -> Result<Self,&'static str> {
         let since=Instant::now();
         let mut host=Host::new(sock, HostSettings {peer_limit:1,channel_limit:1,time:Box::new(move || since.elapsed()),..Default::default()}).map_err(|_| "transport_init")?;
         host.connect(addr,1,0).map_err(|_| "transport_connect")?;
-        Ok(Self {host,state:State::Connecting,members:0,since,join:Some(model::join_request(nick,password))})
+        Ok(Self {budget:Default::default(),host,state:State::Connecting,members:0,since,join:Some(model::join_request(nick,password))})
     }
     pub fn tick(&mut self) { self.tick_control(|_,_|None); }
     /// The worker consumes payloads only after fake-IP assignment, on reliable room channel 0.
@@ -23,7 +23,8 @@ impl<S: Socket> Client<S> {
     }
     pub fn send_room(&mut self, wire:&[u8]) -> bool {
         if !matches!(self.state,State::Joined(_)) || !matches!(wire.first(),Some(5|6)){return false;}
-        self.host.peers_mut().next().is_some_and(|peer|peer.send(0,&Packet::reliable(wire)).is_ok())
+        let Some(packet)=self.budget.packet(wire) else{return false;};
+        self.host.peers_mut().next().is_some_and(|peer|peer.send(0,&packet).is_ok())
     }
     pub fn tick_room(&mut self, mut on_room:impl FnMut(&[u8], &mut [u8])->Option<usize>) {
         // A bounded batch leaves command consumption responsive even with busy room traffic.
@@ -31,19 +32,21 @@ impl<S: Socket> Client<S> {
             match self.host.service() {
                 Ok(Some(Event::Connect {peer,..})) if self.state==State::Connecting => {
                     let Some(join)=self.join.take() else {self.state=State::End("protocol_error");break};
-                    if peer.send(0,&Packet::reliable(join)).and_then(|_| peer.send(0,&Packet::reliable(model::game_info()))).is_err() { self.state=State::End("send_failed");break; }
+                    let (Some(join),Some(game))=(self.budget.packet(&join),self.budget.packet(&model::game_info())) else {self.state=State::End("send_budget");break;};
+                    if peer.send(0,&join).and_then(|_| peer.send(0,&game)).is_err() { self.state=State::End("send_failed");break; }
                     self.state=State::Admitting;self.since=Instant::now();
                 }
                 Ok(Some(Event::Receive{channel_id:0,packet,peer})) if matches!(self.state,State::Joined(_)) && matches!(packet.data().first(),Some(5|6)) => {
                     let mut response=[0u8;15+0x480];
                     if let Some(n)=on_room(packet.data(),&mut response) {
                         let Some(bytes)=response.get(..n) else { self.state=State::End("protocol_error");break; };
-                        if peer.send(0,&Packet::reliable(bytes)).is_err(){self.state=State::End("send_failed");break;}
+                        let Some(packet)=self.budget.packet(bytes) else{self.state=State::End("send_budget");break;};
+                        if peer.send(0,&packet).is_err(){self.state=State::End("send_failed");break;}
                     }
                 }
                 Ok(Some(Event::Receive{channel_id:0,packet,..})) => match model::reply(packet.data()) {
                     Some(Reply::Roster(n))=>self.members=n,
-                    Some(Reply::Joined(ip)) if self.state==State::Admitting=>self.state=State::Joined(ip),
+                    Some(Reply::Joined(ip)) if self.state==State::Admitting=>{self.state=State::Joined(ip);break;},
                     Some(Reply::End(msg))=>{self.state=State::End(msg);break},
                     Some(Reply::Other)=>(), _=>{self.state=State::End("protocol_error");break},
                 },

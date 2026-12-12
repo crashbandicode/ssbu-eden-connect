@@ -3,7 +3,7 @@ use crate::{
     ldn::{Ip, Message},
     proxy::Route,
 };
-use rusty_enet::{Event, Host, HostSettings, Packet, PeerID, Socket};
+use rusty_enet::{Event, Host, HostSettings, PeerID, Socket};
 use std::time::Instant;
 
 pub const HOST_IP: Ip = [192, 168, 1, 1];
@@ -35,6 +35,7 @@ fn string(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(s);
 }
 pub struct Server<S: Socket> {
+    pub budget:crate::reliable::Budget,
     host: Host<S>,
     members: Vec<Member>,
     port: u16,
@@ -54,6 +55,7 @@ impl<S: Socket> Server<S> {
         )
         .map_err(|_| "transport_init")?;
         Ok(Self {
+            budget:Default::default(),
             host,
             port,
             password: password.as_bytes().to_vec(),
@@ -128,7 +130,7 @@ impl<S: Socket> Server<S> {
             w.extend_from_slice(&m.game);
             w.extend_from_slice(&[0; 12]);
         }
-        let pkt = Packet::reliable(w);
+        let Some(pkt)=self.budget.packet(&w) else{return;};
         for id in self.members.iter().filter_map(|m| m.peer) {
             let _ = self.host.peer_mut(id).send(0, &pkt);
         }
@@ -153,7 +155,7 @@ impl<S: Socket> Server<S> {
             return None;
         }
         let mut local = false;
-        let pkt = Packet::reliable(wire);
+        let pkt=self.budget.packet(wire)?;
         for m in self
             .members
             .iter()
@@ -210,7 +212,7 @@ impl<S: Socket> Server<S> {
                                     Err(10) => vec![10, 0, 0, 0, 1],
                                     Err(rc) => vec![rc],
                                 };
-                                let _ = self.host.peer_mut(id).send(0, &Packet::reliable(reply));
+                                if let Some(pkt)=self.budget.packet(&reply){let _=self.host.peer_mut(id).send(0,&pkt);}
                             }
                         }
                         4 => {
@@ -243,10 +245,10 @@ impl<S: Socket> Server<S> {
         Ok(())
     }
     pub fn close(&mut self) {
-        let pkt = Packet::reliable([12].as_slice());
+        let pkt = self.budget.packet(&[12]);
         for id in self.members.iter().filter_map(|m| m.peer) {
             let peer = self.host.peer_mut(id);
-            let _ = peer.send(0, &pkt);
+            if let Some(p)=&pkt{let _=peer.send(0,p);}
             peer.disconnect_later(0);
         }
         self.host.flush();

@@ -1,140 +1,19 @@
-//! Dispatch bodies for the observed SDK calls. Native output pointers belong to the
-//! original function; only the selected backend gets access to the output buffer.
-use crate::ldn::{Control, Network};
+//! Decisions shared with the main-import dispatcher.
+use std::num::NonZeroU32;
 
-pub enum Hooks<'a> {
-    Native,
-    Room(&'a mut Control),
+pub fn visit_epoch(admission:Option<(NonZeroU32,[u8;4])>)->u64 {
+    admission.map_or(u64::MAX,|(id,_)|u64::from(id.get()))
 }
-impl Hooks<'_> {
-    pub fn get_state(&self, native: impl FnOnce() -> u32) -> u32 {
-        match self {
-            Self::Native => native(),
-            Self::Room(c) => c.state() as u32,
-        }
-    }
-    pub fn initialize(&mut self, native: impl FnOnce() -> u32) -> u32 {
-        match self {
-            Self::Native => native(),
-            Self::Room(c) => {
-                c.initialize();
-                0
-            }
-        }
-    }
-    pub fn open_station(&mut self, native: impl FnOnce() -> u32) -> u32 {
-        match self {
-            Self::Native => native(),
-            Self::Room(c) => status(c.open_station()),
-        }
-    }
-    pub fn close_station(&mut self, native: impl FnOnce() -> u32) -> u32 {
-        match self {
-            Self::Native => native(),
-            Self::Room(c) => status(c.close_station()),
-        }
-    }
-    pub fn open_access_point(&mut self, native: impl FnOnce() -> u32) -> u32 {
-        match self {
-            Self::Native => native(),
-            Self::Room(c) => status(c.open_ap()),
-        }
-    }
-    pub fn create_network(
-        &mut self,
-        record: impl FnOnce() -> Network,
-        native: impl FnOnce() -> u32,
-    ) -> u32 {
-        match self {
-            Self::Native => native(),
-            Self::Room(c) => status(c.create(&record())),
-        }
-    }
-    pub fn get_network_info(
-        &self,
-        out: &mut Network,
-        native: impl FnOnce(&mut Network) -> u32,
-    ) -> u32 {
-        match self {
-            Self::Native => native(out),
-            Self::Room(c) => match c.network() {
-                Ok(n) => {
-                    *out = *n;
-                    0
-                }
-                Err(rc) => rc,
-            },
-        }
-    }
-    pub fn get_ipv4_address(
-        &self,
-        out: &mut u32,
-        mask: &mut u32,
-        native: impl FnOnce(&mut u32, &mut u32) -> u32,
-    ) -> u32 {
-        match self {
-            Self::Native => native(out, mask),
-            Self::Room(c) => {
-                *out = u32::from_be_bytes(c.ip());
-                *mask = crate::model::SUBNET_MASK;
-                0
-            }
-        }
-    }
-    pub fn get_disconnect_reason(&self, native: impl FnOnce() -> i16) -> i16 {
-        // No connected-station transitions in this control plane. Opening AP/station resets to None.
-        match self {
-            Self::Native => native(),
-            Self::Room(_) => 0,
-        }
-    }
+pub fn ipv4_address(ip:[u8;4])->(u32,u32) {
+    (u32::from_be_bytes(ip),crate::model::SUBNET_MASK)
 }
-fn status(value: Result<(), u32>) -> u32 {
-    value.err().unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn native_return_and_output_are_untouched() {
-        let mut h = Hooks::Native;
-        let mut out = [0xa5; 0x480];
-        assert_eq!(h.initialize(|| 13), 13);
-        assert_eq!(h.open_station(|| 19), 19);
-        assert_eq!(
-            h.create_network(|| panic!("inactive virtual backend"), || 73),
-            73
-        );
-        assert_eq!(
-            h.get_network_info(&mut out, |p| {
-                p[5] = 8;
-                91
-            }),
-            91
-        );
-        assert_eq!((out[4], out[5]), (0xa5, 8));
-    }
-    #[test]
-    fn room_outputs_written_only_on_success() {
-        let mut state = Control::new([192, 168, 1, 2]);
-        let mut h = Hooks::Room(&mut state);
-        let mut out = [0xa5; 0x480];
-        let (mut ip, mut mask) = (0, 0);
-        assert_eq!(h.initialize(|| panic!()), 0);
-        assert_eq!(
-            h.get_network_info(&mut out, |_| panic!()),
-            crate::ldn::BAD_STATE
-        );
-        assert_eq!(out, [0xa5; 0x480]);
-        assert_eq!(
-            h.get_ipv4_address(&mut ip, &mut mask, |_, _| panic!()),
-            0
-        );
-        assert_eq!((ip, mask), (0xc0a80102, 0xffffff00));
-        assert_eq!(h.open_access_point(|| panic!()), 0);
-        assert_eq!(h.create_network(|| [7; 0x480], || panic!()), 0);
-        assert_eq!(h.get_network_info(&mut out, |_| panic!()), 0);
-        assert_eq!(out, [7; 0x480]);
+    fn native_and_admitted_dispatch() {
+        assert_eq!(visit_epoch(None),u64::MAX);
+        assert_eq!(visit_epoch(Some((NonZeroU32::MIN,[192,168,1,3]))),1);
+        assert_eq!(ipv4_address([192,168,1,3]),(0xc0a80103,0xffffff00));
     }
 }

@@ -92,6 +92,7 @@ pub(super) fn receive(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
     if cleanup { MARKS.mark(epoch, Verb::CompletionCleanup); }
     result
 }
+pub(super) fn invalid_records()->u64{LIVE.lock().unwrap().as_ref().map_or(0,|l|l.service.worker.invalid_records)}
 pub(super) fn lost(ip: Ip) {
     if let Some(l)=LIVE.lock().unwrap().as_mut() {
         l.service.worker.control.remove_guest(ip);
@@ -223,6 +224,7 @@ pub(super) fn install() -> Result<(), &'static str> {
     use crate::imports::{self, COUNT, GUEST_ROLE, HOST_ROLE};
     let orig = std::array::from_fn::<_, COUNT, _>(|i| {
         let site=imports::site(i);
+        if !imports::callers(i,base){event(&format!("guard caller import={:?}",site.symbol));return None;}
         imports::qualify(site).map_err(|why| event(&format!("guard import={:?} plt={:#x} slot={:#x} main={base:#x} {why:x?}",site.symbol,site.plt,site.slot))).ok()
     });
     let mut roles=imports::qualified_roles(&orig.map(|v|v.is_some()));
@@ -258,6 +260,7 @@ pub(super) fn install() -> Result<(), &'static str> {
         let mut installed=Vec::new();
         for i in (0..COUNT).filter(|&i|imports::roles(i)==group) {
             let site=imports::site(i);
+        if !imports::callers(i,base){event(&format!("guard caller import={:?}",site.symbol));return None;}
             let previous=orig[i].unwrap().1;
             let target=(base+site.slot) as *const usize;
             if unsafe {target.read_volatile()} == previous {
@@ -292,9 +295,7 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     }
     let mut epoch = VISIT.load(Acquire);
     if i == 0 && epoch == 0 {
-        let selected = ADMISSION
-            .session()
-            .map_or(u64::MAX, |(id, _)| u64::from(id.get()));
+        let selected=crate::control_hooks::visit_epoch(ADMISSION.session());
         epoch = VISIT
             .compare_exchange(0, selected, AcqRel, Acquire)
             .err()
@@ -361,8 +362,8 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
                         return Err(BAD_STATE);
                     }
                     unsafe {
-                        output(get(0), u32::from_be_bytes(c.ip()))?;
-                        output(get(1), crate::model::SUBNET_MASK)?;
+                        let (ip,mask)=crate::control_hooks::ipv4_address(c.ip());
+                        output(get(0),ip)?;output(get(1),mask)?;
                     }
                 }
                 22 => { c.open_ap()?; l.threads.observe(pc,thread()); }

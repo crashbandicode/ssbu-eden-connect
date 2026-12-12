@@ -1,0 +1,35 @@
+//! Charge each outbound payload until ENet releases its last reference.
+use rusty_enet::Packet;
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}};
+
+const LIMIT:usize=1024*1024;
+#[derive(Default)]
+struct Totals { live:AtomicUsize, peak:AtomicUsize, refused:AtomicUsize }
+#[derive(Default)]
+pub struct Budget(Arc<Totals>);
+struct Retained { data:Box<[u8]>, totals:Arc<Totals>, charge:usize }
+impl AsRef<[u8]> for Retained {fn as_ref(&self)->&[u8]{&self.data}}
+impl Drop for Retained {fn drop(&mut self){self.totals.live.fetch_sub(self.charge,Relaxed);}}
+impl Budget {
+    pub fn packet(&self,data:&[u8])->Option<Packet>{
+        // A minimum charge bounds the number of small reliable packets too.
+        let charge=data.len().max(128);
+        let old=self.0.live.fetch_update(Relaxed,Relaxed,|n|n.checked_add(charge).filter(|&sum|sum<=LIMIT));
+        let Ok(old)=old else{self.0.refused.fetch_add(1,Relaxed);return None;};
+        self.0.peak.fetch_max(old+charge,Relaxed);
+        Some(Packet::reliable(Box::new(Retained{data:data.into(),totals:self.0.clone(),charge})))
+    }
+    pub fn stats(&self)->(usize,usize){(self.0.peak.load(Relaxed),self.0.refused.load(Relaxed))}
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn last_transport_reference_releases_credit(){
+        let b=Budget::default();
+        let packet=b.packet(&vec![0;LIMIT]).unwrap();
+        let transport=packet.clone();drop(packet);
+        assert!(b.packet(&[1]).is_none());drop(transport);
+        assert!(b.packet(&[1]).is_some());assert_eq!(b.stats(),(LIMIT,1));
+    }
+}

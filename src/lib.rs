@@ -3,6 +3,7 @@ pub mod ldn;
 pub mod discovery;
 pub mod control_hooks;
 pub mod client;
+pub mod reliable;
 pub mod server;
 pub mod proxy;
 pub mod datagram;
