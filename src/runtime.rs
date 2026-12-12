@@ -30,27 +30,18 @@ static SOCKETS: std::sync::OnceLock<std::sync::Mutex<crate::datagram::Plane>> =
     std::sync::OnceLock::new();
 use crate::state_event::{
     sdk::{Reader, Writer},
-    Mailbox, Published,
+    Published,
 };
 use std::num::NonZeroU32;
-static EVENT_READER: Mailbox = Mailbox::empty();
+static STATE_EVENT: std::sync::OnceLock<(Writer, Reader)> = std::sync::OnceLock::new();
 static LDN_STATE: Published = Published::empty();
 struct Notice {
-    epoch: NonZeroU32,
-    writer: Writer,
     last: Option<crate::ldn::Network>,
 }
 impl Notice {
-    fn new(epoch: NonZeroU32) -> Result<Self, u32> {
-        let (writer, reader) = Writer::prepare()?;
-        if !reader.offer(&EVENT_READER, epoch) {
-            return Err(crate::ldn::BAD_STATE);
-        }
-        Ok(Self {
-            epoch,
-            writer,
-            last: None,
-        })
+    fn new(_: NonZeroU32) -> Result<Self, u32> {
+        if STATE_EVENT.get().is_none(){return Err(crate::ldn::BAD_STATE);}
+        Ok(Self{last:None})
     }
     fn observe(&mut self, c: &crate::ldn::Control) {
         let n = c.network().ok();
@@ -58,14 +49,13 @@ impl Notice {
         if changed {
             self.last = n.copied();
         }
-        self.writer.publish(&LDN_STATE, c.state(), changed);
+        STATE_EVENT.get().unwrap().0.publish(&LDN_STATE, c.state(), changed);
     }
 }
 impl Drop for Notice {
     fn drop(&mut self) {
-        self.writer
+        STATE_EVENT.get().unwrap().0
             .publish(&LDN_STATE, crate::ldn::State::None, true);
-        drop(Reader::take(&EVENT_READER, self.epoch));
     }
 }
 const NONBLOCK: i32 = 0x80; // Horizon MSG_DONTWAIT
@@ -221,6 +211,10 @@ fn in_network()->bool {
 }
 extern "C" fn worker(_: *mut libc::c_void) {
     heap::identify_worker();
+    match Writer::prepare(){
+        Ok(event_pair)=>{if STATE_EVENT.set(event_pair).is_err(){return;}}
+        Err(rc)=>{event(&format!("state_event_error rc={rc:#x}"));return;}
+    }
     let nick = format!("Switch{:08x}", unsafe { nn::os::GetSystemTick() } as u32);
     let mut session: Option<Session> = None;
     let plane = SOCKETS.get_or_init(|| std::sync::Mutex::new(crate::datagram::Plane::default()));

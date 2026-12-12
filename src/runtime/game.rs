@@ -320,6 +320,12 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
             0
         }
         2 => LDN_STATE.load(),
+        4 => {
+            // A virtual visit can only latch after STATE_EVENT publication.
+            let out=NonNull::new(get(0) as *mut nn::os::SystemEventType).expect("Attach caller storage");
+            unsafe {STATE_EVENT.get().unwrap().1.install(out)};
+            0
+        } ,
         6 => 0,
         10 => unsafe { request(i, epoch, pc, &get) },
         11 => {
@@ -334,12 +340,6 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
             match i {
                 0 => c.initialize(),
                 3 => l.threads.observe(pc, thread()),
-                4 => {
-                    let out =
-                        NonNull::new(get(0) as *mut nn::os::SystemEventType).ok_or(BAD_STATE)?;
-                    let reader = Reader::take(&EVENT_READER, l.epoch).ok_or(BAD_STATE)?;
-                    unsafe { reader.install(out) };
-                }
                 5 => unsafe { output(get(0), *c.network()?)? },
                 7 => {
                     if get(0) == 0 || get(1) == 0 {
