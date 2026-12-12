@@ -1,5 +1,7 @@
 //! Switch transport, station worker and guarded main-import adapter.
 mod game;
+use crate::verbs::{Marks, Verb};
+static MARKS: Marks = Marks::new();
 use crate::{
     client::{Client, State},
     model::{self, Command},
@@ -201,6 +203,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut encoded = vec![0; crate::proxy::MAX_UDP + 40];
     let mut next = Instant::now();
     let mut poll_errors = model::PollErrors::default();
+    let mut seen = Default::default();
     loop {
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(100);
@@ -259,7 +262,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
             c.tick_room(|wire, out| {
                 if wire[0] == 5 {
                     let net = game::network()?;
-                    relay.incoming(&net, wire, &mut scratch);
+                    let ok = relay.incoming(&net, wire, &mut scratch);
+                    MARKS.mark(epoch.into(), if ok { Verb::ProxyDelivered } else { Verb::ProxyDropped });
                     None
                 } else {
                     game::receive(wire, out)
@@ -272,7 +276,9 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     let Some(n) = relay.outgoing(&mut scratch, &mut encoded) else {
                         break;
                     };
-                    if !c.send_room(&encoded[..n]) {
+                    let queued = c.send_room(&encoded[..n]);
+                    MARKS.mark(epoch.into(), if queued { Verb::ProxyQueued } else { Verb::ProxyQueueFailed });
+                    if !queued {
                         c.state = State::End("send_failed");
                         break;
                     }
@@ -313,6 +319,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 session = None;
             }
         }
+        MARKS.drain(&mut seen, |epoch, verb| event(&format!("station epoch={epoch} observed={verb:?}")));
         std::thread::sleep(Duration::from_millis(if session.is_some() {
             5
         } else {

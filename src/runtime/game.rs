@@ -21,6 +21,9 @@ struct Live {
     threads: Threads,
 }
 impl Live {
+    fn complete(&mut self, now: Instant) {
+        if self.service.complete(now) { MARKS.mark(self.epoch.get().into(), Verb::CompletionCleanup); }
+    }
     fn observe(&mut self) {
         self.notice.observe(&self.service.worker.control)
     }
@@ -69,9 +72,12 @@ pub(super) fn receive(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
     let mut guard = LIVE.lock().ok()?;
     let l = guard.as_mut()?;
     let now = Instant::now();
-    let result = l.service.worker.receive(now, bytes, out);
+    let epoch = u64::from(l.epoch.get());
+    let result = l.service.worker.receive_observed(now, bytes, out, |ok| {
+        MARKS.mark(epoch, if ok { Verb::SyncAccepted } else { Verb::SyncRejected });
+    });
     l.observe();
-    l.service.complete(now);
+    l.complete(now);
     result
 }
 pub(super) fn service(client: &mut Client<Udp>) {
@@ -103,13 +109,17 @@ pub(super) fn service(client: &mut Client<Udp>) {
         let Some(l) = g.as_mut() else {
             return;
         };
-        l.service.complete(Instant::now());
+        l.complete(Instant::now());
         l.observe();
         l.service.replenish(Event::prepare);
-        l.service.take_wire()
+        l.service.take_wire().map(|wire| (u64::from(l.epoch.get()), wire))
     };
-    if let Some((buf, n)) = wire {
-        if !client.send_room(&buf[..n]) {
+    if let Some((epoch, (buf, n))) = wire {
+        let queued = client.send_room(&buf[..n]);
+        if buf[..n].starts_with(&[6, 2]) {
+            MARKS.mark(epoch, if queued { Verb::ConnectQueued } else { Verb::ConnectQueueFailed });
+        }
+        if !queued {
             client.state = State::End("send_failed");
             retire();
         }
@@ -246,7 +256,15 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     }
     let pc = get(6).wrapping_sub(BASE.load(Acquire));
     if i >= 15 {
-        return match unsafe { sockets::call(i, epoch, pc, &get) } {
+        let outcome = unsafe { sockets::call(i, epoch, pc, &get) };
+        match (i, outcome) {
+            (15, v) if pc == crate::thread_gate::SOCKET_RETURN && (get(0),get(1),get(2)) == (2,2,17) =>
+                MARKS.mark(epoch, match v { Some(usize::MAX) => Verb::SocketFailed, Some(_) => Verb::SocketTagged, None => Verb::SocketNative }),
+            (16, Some(v)) => MARKS.mark(epoch, if v == 0 { Verb::BindOk } else { Verb::BindFailed }),
+            (18, Some(v)) => MARKS.mark(epoch, if v == usize::MAX { Verb::SendFailed } else { Verb::SendQueued }),
+            _ => (),
+        }
+        return match outcome {
             Some(value) => Outcome { value, native: 0 },
             None => native(),
         };
@@ -308,6 +326,8 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
         .err()
         .unwrap_or(0),
     };
+    if i == 11 { MARKS.mark(epoch, if rc == 0 { Verb::ConnectOk } else { Verb::ConnectFailed }); }
+    if i == 12 { MARKS.mark(epoch, if rc == 0 { Verb::GameDisconnectOk } else { Verb::GameDisconnectFailed }); }
     Outcome {
         value: rc as usize,
         native: 0,

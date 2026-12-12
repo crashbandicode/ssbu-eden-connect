@@ -10,5 +10,7 @@ pub mod completion;
 pub mod station;
 pub mod thread_gate;
 pub mod state_event;
+#[cfg(any(test, target_os = "switch"))]
+mod verbs;
 #[cfg(target_os = "switch")]
 mod runtime;

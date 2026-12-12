@@ -125,12 +125,13 @@ impl<N: Notify> Service<N> {
         self.pending = Some((buf, n));
         Ok(())
     }
-    pub fn complete(&mut self, now: Instant) {
+    /// True only when an unsuccessful public completion scheduled its own disconnect.
+    pub fn complete(&mut self, now: Instant) -> bool {
         let rc = match self.round {
             Some(Round::Scan) => {
                 let mut records = [[0; 0x480]; 24];
                 let Some(n) = self.worker.finish_scan(now, &mut records) else {
-                    return;
+                    return false;
                 };
                 if self.ticket.reply.set((records, n)).is_ok() {
                     0
@@ -140,23 +141,22 @@ impl<N: Notify> Service<N> {
             }
             Some(Round::Connect) => {
                 let Some(result) = self.worker.control.connect_result(now) else {
-                    return;
+                    return false;
                 };
                 result.err().unwrap_or(0)
             }
-            None => return,
+            None => return false,
         };
         let done = self.ticket.done.get().unwrap();
         done.publish((self.epoch, self.generation), now, rc);
         // A timely Sync is not allowed to leave a connected control plane if
         // the public caller already expired before the result was published.
-        if matches!(self.round, Some(Round::Connect))
+        let cleanup = matches!(self.round, Some(Round::Connect))
             && self.worker.control.network().is_ok()
             && done.result() != Some(0)
-        {
-            let _ = self.disconnect();
-        }
+            && self.disconnect().is_ok();
         self.round = None;
+        cleanup
     }
     pub fn cancel(&mut self) {
         if let Some(c) = self.ticket.done.get() {
@@ -233,8 +233,14 @@ mod tests {
             body: crate::ldn::Body::Sync(&network),
         };
         sync.write(&mut bytes).unwrap();
-        s.worker.receive(start, &bytes, &mut []);
-        s.complete(start);
+        let mut accepted = None;
+        bytes[2] ^= 1;
+        s.worker.receive_observed(start, &bytes, &mut [], |v| accepted = Some(v));
+        assert_eq!(accepted, Some(false));
+        bytes[2] ^= 1;
+        s.worker.receive_observed(start, &bytes, &mut [], |v| accepted = Some(v));
+        assert_eq!(accepted, Some(true));
+        assert!(!s.complete(start));
         assert_eq!(t.wait(), 0);
         assert_eq!(s.worker.control.network().unwrap(), &network);
         drop(t);
