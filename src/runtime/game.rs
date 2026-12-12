@@ -341,6 +341,21 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
             unsafe {STATE_EVENT.get().unwrap().1.install(out)};
             0
         } ,
+        5 => {
+            if in_network() {
+                NETWORK.get(epoch).ok_or(BAD_STATE).and_then(|net|unsafe {output(get(0),net)}).err().unwrap_or(0)
+            } else {BAD_STATE}
+        }
+        7 => {
+            let assigned=ADMISSION.session().filter(|(id,_)|u64::from(id.get())==epoch);
+            match assigned {
+                Some((_,ip)) if get(0)!=0 && get(1)!=0=>{
+                    let (addr,mask)=crate::control_hooks::ipv4_address(ip);
+                    unsafe {output(get(0),addr).and_then(|_|output(get(1),mask))}.err().unwrap_or(0)
+                }
+                _=>BAD_STATE
+            }
+        }
         6 => 0,
         10 => unsafe { request(i, epoch, pc, &get) },
         11 => {
@@ -355,16 +370,6 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
             match i {
                 0 => c.initialize(),
                 3 => l.threads.observe(pc, thread()),
-                5 => unsafe { output(get(0), *c.network()?)? },
-                7 => {
-                    if get(0) == 0 || get(1) == 0 {
-                        return Err(BAD_STATE);
-                    }
-                    unsafe {
-                        let (ip,mask)=crate::control_hooks::ipv4_address(c.ip());
-                        output(get(0),ip)?;output(get(1),mask)?;
-                    }
-                }
                 22 => { c.open_ap()?; l.threads.observe(pc,thread()); }
                 23 => c.close_station()?,
                 24 => {

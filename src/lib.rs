@@ -17,3 +17,4 @@ pub mod state_event;
 mod verbs;
 #[cfg(target_os = "switch")]
 mod runtime;
+pub mod network_snapshot;

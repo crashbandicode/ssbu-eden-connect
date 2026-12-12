@@ -35,18 +35,21 @@ use crate::state_event::{
 use std::num::NonZeroU32;
 static STATE_EVENT: std::sync::OnceLock<(Writer, Reader)> = std::sync::OnceLock::new();
 static LDN_STATE: Published = Published::empty();
+static NETWORK:crate::network_snapshot::Snapshot=crate::network_snapshot::Snapshot::new();
 struct Notice {
+    epoch:NonZeroU32,
     last: Option<crate::ldn::Network>,
 }
 impl Notice {
-    fn new(_: NonZeroU32) -> Result<Self, u32> {
+    fn new(epoch: NonZeroU32) -> Result<Self, u32> {
         if STATE_EVENT.get().is_none(){return Err(crate::ldn::BAD_STATE);}
-        Ok(Self{last:None})
+        Ok(Self{epoch,last:None})
     }
     fn observe(&mut self, c: &crate::ldn::Control) {
         let n = c.network().ok();
         let changed = self.last.as_ref() != n;
         if changed {
+            if let Some(net)=n {if !NETWORK.publish(self.epoch.get().into(),net){return;}}
             self.last = n.copied();
         }
         STATE_EVENT.get().unwrap().0.publish(&LDN_STATE, c.state(), changed);
