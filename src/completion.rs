@@ -1,0 +1,194 @@
+//! Private one-shot notification for the two synchronous station operations.
+//! Never reuse an event between requests; the SDK state-change reader is separate.
+use crate::ldn::CONNECTION_FAILED;
+use std::{
+    sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
+};
+
+// Stock-3 public Scan: 1.014 s, including the one-second discovery interval.
+pub const SCAN_BOUND: Duration = Duration::from_millis(1014);
+// LANDiscovery::Connect in Eden 3c9c161a4a uses a one-second association window.
+pub const CONNECT_BOUND: Duration = Duration::from_secs(1);
+const PENDING: u32 = u32::MAX;
+
+pub trait Notify {
+    fn signal(&self);
+    fn wait(&self, remaining: Duration);
+}
+
+pub struct Completion<N> {
+    id: (u32, u64),
+    deadline: Instant,
+    status: AtomicU32,
+    event: N,
+}
+
+impl<N: Notify> Completion<N> {
+    pub fn new(id: (u32, u64), deadline: Instant, event: N) -> Self {
+        Self {
+            id,
+            deadline,
+            status: AtomicU32::new(PENDING),
+            event,
+        }
+    }
+    fn finish(&self, rc: u32) -> bool {
+        if rc == PENDING
+            || self
+                .status
+                .compare_exchange(PENDING, rc, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return false;
+        }
+        self.event.signal();
+        true
+    }
+    /// Reply bytes must already be in request-owned storage. No caller output
+    /// pointer is needed on the worker, including when a waiter expires early.
+    pub fn publish(&self, id: (u32, u64), now: Instant, rc: u32) -> bool {
+        id == self.id
+            && self.finish(if now >= self.deadline {
+                CONNECTION_FAILED
+            } else {
+                rc
+            })
+    }
+    pub fn cancel(&self) {
+        self.finish(CONNECTION_FAILED);
+    }
+    /// Called by the sole LDN waiter. A signal which precedes wait is retained.
+    pub fn wait(&self) -> u32 {
+        if self.status.load(Ordering::Acquire) == PENDING {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                self.event.wait(remaining);
+            }
+        }
+        match self.status.compare_exchange(
+            PENDING,
+            CONNECTION_FAILED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => CONNECTION_FAILED,
+            Err(rc) => rc,
+        }
+    }
+}
+
+#[cfg(target_os = "switch")]
+pub mod sdk {
+    use super::*;
+    use skyline::nn::{self, os};
+    use std::{cell::UnsafeCell, mem::MaybeUninit};
+
+    pub struct Event(Box<UnsafeCell<MaybeUninit<os::EventType>>>);
+    // The allocation never moves. Its only concurrent users call the SDK's
+    // thread-safe signal/wait operations, and finalization needs exclusive ownership.
+    unsafe impl Sync for Event {}
+    unsafe impl Send for Event {}
+    impl Event {
+        /// Worker only. No allocation or event initialization on a hook thread.
+        pub fn prepare() -> Self {
+            let e = Self(Box::new(UnsafeCell::new(MaybeUninit::uninit())));
+            unsafe {
+                os::InitializeEvent(
+                    e.raw(),
+                    false,
+                    os::EventClearMode_EventClearMode_ManualClear,
+                )
+            };
+            e
+        }
+        fn raw(&self) -> *mut os::EventType {
+            self.0.get().cast()
+        }
+    }
+    impl Notify for Event {
+        fn signal(&self) {
+            unsafe { os::SignalEvent(self.raw()) }
+        }
+        fn wait(&self, remaining: Duration) {
+            unsafe {
+                os::TimedWaitEvent(
+                    self.raw(),
+                    nn::TimeSpan {
+                        nanoseconds: remaining.as_nanos().min(u128::from(u64::MAX)) as u64,
+                    },
+                )
+            };
+        }
+    }
+    impl Drop for Event {
+        fn drop(&mut self) {
+            unsafe { os::FinalizeEvent(self.raw()) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Condvar, Mutex};
+    #[derive(Default)]
+    struct Event(Mutex<bool>, Condvar);
+    impl Notify for Event {
+        fn signal(&self) {
+            *self.0.lock().unwrap() = true;
+            self.1.notify_one();
+        }
+        fn wait(&self, d: Duration) {
+            drop(
+                self.1
+                    .wait_timeout_while(self.0.lock().unwrap(), d, |v| !*v)
+                    .unwrap(),
+            );
+        }
+    }
+    #[test]
+    fn synchronous_request_lifetime() {
+        let id = (1, 4);
+        let now = Instant::now();
+        let end = now + CONNECT_BOUND;
+        let c = Completion::new(id, end, Event::default());
+        assert!(!c.publish((2, 4), now, 0));
+        assert!(!c.publish((1, 3), now, 0));
+        assert!(c.publish(id, now, 0));
+        assert_eq!(c.wait(), 0);
+        let c = Completion::new(id, now, Event::default());
+        assert_eq!(c.wait(), CONNECTION_FAILED);
+        assert!(!c.publish(id, now, 0));
+        let c = Completion::new(id, end, Event::default());
+        assert!(c.publish(id, end, 0));
+        assert_eq!(c.wait(), CONNECTION_FAILED);
+    }
+    #[test]
+    fn teardown_releases_blocked_waiter() {
+        use std::sync::mpsc::{sync_channel, SyncSender};
+        struct Entered(Event, SyncSender<()>);
+        impl Notify for Entered {
+            fn wait(&self, d: Duration) {
+                self.1.send(()).unwrap();
+                self.0.wait(d)
+            }
+            fn signal(&self) {
+                self.0.signal()
+            }
+        }
+        let (tx, rx) = sync_channel(1);
+        let c = Completion::new(
+            (1, 2),
+            Instant::now() + Duration::from_secs(5),
+            Entered(Event::default(), tx),
+        );
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| c.wait());
+            rx.recv().unwrap();
+            c.cancel();
+            assert_eq!(waiter.join().unwrap(), CONNECTION_FAILED);
+        });
+        assert!(!c.publish((1, 2), Instant::now(), 0));
+    }
+}
