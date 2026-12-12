@@ -79,10 +79,11 @@ impl Import {
     // Preserve the order: qualify code before resolving or accessing the slot.
     pub fn target(
         &self,
+        main: usize,
         words: &[u32; 16],
         resolve: impl FnOnce() -> (u32, usize),
         load: impl FnOnce() -> usize,
-    ) -> Result<usize, Rejected> {
+    ) -> Result<(usize, usize), Rejected> {
         if !self.guarded(words) {
             let i = (0..16)
                 .find(|&i| words[i] != self.expected_word(i))
@@ -98,27 +99,28 @@ impl Import {
             return Err(Rejected::Lookup { rc });
         }
         let found = load();
-        if found != target {
+        if found != target && main.checked_add(0x39c0020) != Some(found) {
             return Err(Rejected::Slot {
                 expected: target,
                 found,
             });
         }
-        Ok(target)
+        Ok((target, found))
     }
 }
 #[cfg(target_os = "switch")]
-pub fn qualify() -> Result<[usize; 22], (usize, Rejected)> {
+pub fn qualify() -> Result<[(usize, usize); 22], (usize, Rejected)> {
     use skyline::{
         hooks::{getRegionAddress, Region},
         nn,
     };
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
-    let mut originals = [0; 22];
+    let mut originals = [(0, 0); 22];
     for (i, (site, original)) in GUEST.iter().zip(&mut originals).enumerate() {
         let words = unsafe { &*((base + site.plt) as *const [u32; 16]) };
         *original = site
             .target(
+                base,
                 words,
                 || {
                     let mut addr = 0;
@@ -153,23 +155,22 @@ mod tests {
             let w: [u32; 16] = std::array::from_fn(|n| {
                 u32::from_le_bytes(row[32 + 4 * n..36 + 4 * n].try_into().unwrap())
             });
-            assert_eq!(site.target(&w, || (0, sdk), || sdk), Ok(sdk));
+            let base = 0x806ac000;
+            let lazy = base + unbound;
+            assert_eq!(site.target(base, &w, || (0, sdk), || sdk), Ok((sdk,sdk)));
+            assert_eq!(site.target(base, &w, || (0, sdk), || lazy), Ok((sdk,lazy)));
+            for foreign in [0, unbound, lazy - 4, lazy + 4, sdk + 4] {
+                assert_eq!(site.target(base, &w, || (0, sdk), || foreign), Err(Rejected::Slot { expected:sdk, found:foreign }));
+            }
             assert_eq!(
-                site.target(&w, || (0, sdk), || unbound),
-                Err(Rejected::Slot {
-                    expected: sdk,
-                    found: unbound
-                })
-            );
-            assert_eq!(
-                site.target(&w, || (91, 0), || panic!()),
+                site.target(base,&w, || (91, 0), || panic!()),
                 Err(Rejected::Lookup { rc: 91 })
             );
             for i in 0..16 {
                 let mut bad = w;
                 bad[i] ^= 1;
                 assert_eq!(
-                    site.target(&bad, || panic!(), || panic!()),
+                    site.target(base,&bad, || panic!(), || panic!()),
                     Err(Rejected::Window {
                         word: i,
                         expected: w[i],
@@ -178,7 +179,7 @@ mod tests {
                 );
             }
         }
-        println!("22 dump windows; resolved controls accepted; 22 unbound and 22 unresolved rejected; 352 window mutations rejected");
+        println!("22 dump windows; 22 SDK and 22 relocated resolver slots accepted; 110 foreign slots, 22 unresolved lookups and 352 window mutations rejected");
     }
     #[test]
     fn get_state_window_rejects_each_mutated_bit() {

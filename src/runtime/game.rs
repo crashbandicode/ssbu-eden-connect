@@ -200,11 +200,14 @@ pub(super) fn install() -> Result<(), &'static str> {
         errno_import,
         close,
     ];
-    ORIGINAL.set(orig).map_err(|_| "guest_import_duplicate")?;
+    // Native dispatch always uses the looked-up SDK definition, never PLT0.
+    ORIGINAL.set(orig.map(|(sdk, _)| sdk)).map_err(|_| "guest_import_duplicate")?;
+    let resolver_mask = orig.iter().enumerate().fold(0u32, |bits,(i,(sdk,seen))| bits | (u32::from(sdk != seen) << i));
+    event(&format!("guard slots resolver_mask={resolver_mask:#08x} order=GUEST remaining=sdk"));
     BASE.store(base, Release);
     for (i, site) in crate::imports::GUEST.iter().enumerate() {
         let slot = (base + site.slot) as *const usize;
-        if unsafe { slot.read_volatile() } != orig[i]
+        if unsafe { slot.read_volatile() } != orig[i].1
             || Patch::in_text(site.slot).data(funcs[i] as usize).is_err()
             || unsafe { slot.read_volatile() } != funcs[i] as usize
         {
@@ -212,7 +215,7 @@ pub(super) fn install() -> Result<(), &'static str> {
             for j in (0..=i).rev() {
                 let s = crate::imports::GUEST[j].slot;
                 if unsafe { ((base + s) as *const usize).read_volatile() } == funcs[j] as usize {
-                    let _ = Patch::in_text(s).data(orig[j]);
+                    let _ = Patch::in_text(s).data(orig[j].1);
                 }
             }
             return Err("guest_import_install");
