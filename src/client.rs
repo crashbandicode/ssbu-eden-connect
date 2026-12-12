@@ -1,0 +1,48 @@
+//! One outgoing room session; only the worker services the host.
+use crate::model::{self, Reply};
+use rusty_enet::{Event, Host, HostSettings, Packet, Socket};
+use std::{net::Ipv4Addr, time::{Duration, Instant}};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State { Connecting, Admitting, Joined(Ipv4Addr), End(&'static str) }
+impl State {
+    fn deadline(self) -> Self { match self { Self::Connecting => Self::End("unreachable"), Self::Admitting => Self::End("admission_timeout"), other => other } }
+}
+pub struct Client<S: Socket> { host: Host<S>, pub state: State, pub members: u32, since: Instant, join: Option<Vec<u8>> }
+impl<S: Socket> Client<S> {
+    pub fn new(sock: S, addr: S::Address, nick: &str, password: &str) -> Result<Self,&'static str> {
+        let since=Instant::now();
+        let mut host=Host::new(sock, HostSettings {peer_limit:1,channel_limit:1,time:Box::new(move || since.elapsed()),..Default::default()}).map_err(|_| "transport_init")?;
+        host.connect(addr,1,0).map_err(|_| "transport_connect")?;
+        Ok(Self {host,state:State::Connecting,members:0,since,join:Some(model::join_request(nick,password))})
+    }
+    pub fn tick(&mut self) {
+        // A bounded batch leaves command consumption responsive even with busy room traffic.
+        for _ in 0..32 {
+            match self.host.service() {
+                Ok(Some(Event::Connect {peer,..})) if self.state==State::Connecting => {
+                    let Some(join)=self.join.take() else {self.state=State::End("protocol_error");break};
+                    if peer.send(0,&Packet::reliable(join)).and_then(|_| peer.send(0,&Packet::reliable(model::game_info()))).is_err() { self.state=State::End("send_failed");break; }
+                    self.state=State::Admitting;self.since=Instant::now();
+                }
+                Ok(Some(Event::Receive{channel_id:0,packet,..})) => match model::reply(packet.data()) {
+                    Some(Reply::Roster(n))=>self.members=n,
+                    Some(Reply::Joined(ip)) if self.state==State::Admitting=>self.state=State::Joined(ip),
+                    Some(Reply::End(msg))=>{self.state=State::End(msg);break},
+                    Some(Reply::Other)=>(), _=>{self.state=State::End("protocol_error");break},
+                },
+                Ok(Some(Event::Disconnect{..}))=>{self.state=State::End(if self.state==State::Connecting {"unreachable"}else{"disconnected"});break},
+                Err(_)=>{self.state=State::End("socket_error");break}, Ok(None)=>break, Ok(Some(_))=>(),
+            }
+        }
+        if self.since.elapsed()>=Duration::from_secs(5) {self.state=self.state.deadline();}
+    }
+    pub fn leave(&mut self) { for p in self.host.peers_mut() {p.disconnect_now(0);} self.host.flush(); }
+}
+#[cfg(test)] mod tests {
+    use super::*;
+    #[test] fn admission_outcomes() {
+        assert_eq!(model::reply(&[11]), Some(Reply::End("wrong_password"))); assert_eq!(State::Connecting.deadline(),State::End("unreachable"));
+        assert_eq!(State::Admitting.deadline(),State::End("admission_timeout")); let joined=State::Joined(Ipv4Addr::LOCALHOST);assert_eq!(joined.deadline(),joined);
+    }
+}

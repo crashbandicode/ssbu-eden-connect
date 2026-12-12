@@ -1,0 +1,93 @@
+//! Private Eden room protocol v1. No game-state or platform dependencies.
+use std::{fs, io::{self, Read}, net::{Ipv4Addr, SocketAddrV4}, path::Path};
+
+pub const SUPPORTED_VERSION: &str = "13.0.5";
+pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str), Leave }
+
+pub fn command(text: &str) -> Option<Command<'_>> {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    if text.contains(['\n', '\r', '\0']) { return None; }
+    if text == "leave" { return Some(Command::Leave); }
+    let (verb, tail) = text.split_once(' ')?;
+    let (ip, tail) = match verb {
+        "join" => { let (host, tail) = tail.split_once(' ')?; (Some(host.parse::<Ipv4Addr>().ok()?), tail) }
+        "host" => (None, tail),
+        _ => return None,
+    };
+    let (port, password) = tail.split_once(' ')?;
+    let port = port.parse::<std::num::NonZeroU16>().ok()?.get();
+    Some(match ip { Some(ip) => Command::Join(SocketAddrV4::new(ip, port), password), None => Command::Host(port, password) })
+}
+
+/// A producer publishes one complete file by rename. Never dispatch on read/unlink failure.
+pub fn consume(path: &Path, run: impl FnOnce(Command<'_>)) -> io::Result<bool> {
+    let file = match fs::File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    // A command fits an IPv4 endpoint, the keyboard's 500 Unicode scalars, and separators.
+    let mut bytes = Vec::new();
+    let read = file.take(2049).read_to_end(&mut bytes);
+    fs::remove_file(path)?;
+    read?;
+    let cmd = (bytes.len() <= 2048).then(|| std::str::from_utf8(&bytes).ok()).flatten().and_then(command)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid command"))?;
+    run(cmd);
+    Ok(true)
+}
+
+fn string(out: &mut Vec<u8>, s: &str) { out.extend((s.len() as u32).to_be_bytes()); out.extend(s.bytes()); }
+pub fn join_request(nick: &str, password: &str) -> Vec<u8> {
+    let mut out = vec![1]; string(&mut out, nick); out.extend([255; 4]); out.extend(1u32.to_be_bytes());
+    string(&mut out, password); string(&mut out, ""); out
+}
+pub fn game_info() -> Vec<u8> {
+    let mut out = vec![4]; string(&mut out, "Super Smash Bros. Ultimate");
+    out.extend(0x01006a800016e000u64.to_be_bytes()); string(&mut out, SUPPORTED_VERSION); out
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Reply { Roster(u32), Joined(Ipv4Addr), End(&'static str), Other }
+struct Reader<'a>(&'a [u8]);
+impl Reader<'_> {
+    fn take(&mut self, n: usize) -> Option<&[u8]> { let (v, rest) = self.0.split_at_checked(n)?; self.0 = rest; Some(v) }
+    fn num(&mut self) -> Option<u32> { Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?)) }
+    fn string(&mut self) -> Option<()> { let n = self.num()?; self.take(n as usize)?; Some(()) }
+}
+pub fn reply(packet: &[u8]) -> Option<Reply> {
+    let (&id, body) = packet.split_first()?;
+    Some(match id {
+        2 | 24 => Reply::Joined(Ipv4Addr::from(<[u8; 4]>::try_from(body).ok()?)),
+        3 => {
+            let mut r = Reader(body); r.string()?; r.string()?; let slots = r.num()?; r.take(2)?;
+            r.string()?; r.string()?; let n = r.num()?; if n > slots || n > 254 { return None; }
+            for _ in 0..n { r.string()?; r.take(4)?; r.string()?; r.take(8)?; for _ in 0..4 { r.string()?; } }
+            if !r.0.is_empty() { return None; } Reply::Roster(n)
+        }
+        8 => Reply::End("name_collision"), 9 => Reply::End("ip_collision"), 10 => Reply::End("version_mismatch"),
+        11 => Reply::End("wrong_password"), 12 => Reply::End("room_closed"), 13 => Reply::End("room_full"),
+        15 => Reply::End("kicked"), 16 => Reply::End("banned"), _ => Reply::Other,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn join_wire_order() {
+        assert_eq!(join_request("Name", "AB"), b"\x01\0\0\0\x04Name\xff\xff\xff\xff\0\0\0\x01\0\0\0\x02AB\0\0\0\0");
+    }
+    #[test] fn command_preserves_password() {
+        let Some(Command::Join(a,p))=command("join 127.0.0.1 24872  a b  \r\n") else {panic!()};
+        assert_eq!(a.port(),24872); assert_eq!(p," a b  "); assert!(command("leave\nleave").is_none());
+    }
+    #[test] fn one_shot_before_dispatch() {
+        let p=std::env::temp_dir().join(format!("eden-connect-{}-cmd",std::process::id())); fs::write(&p,"leave").unwrap();
+        assert!(consume(&p, |_| assert!(!p.exists())).unwrap()); assert!(!consume(&p, |_| panic!()).unwrap());
+    }
+    #[test] fn admission_reply_order() {
+        let mut roster=vec![3]; roster.extend([0;8]); roster.extend(8u32.to_be_bytes()); roster.extend([0;2+8+4]);
+        assert_eq!(reply(&roster),Some(Reply::Roster(0))); assert_eq!(reply(&[2,192,168,1,2]),Some(Reply::Joined(Ipv4Addr::new(192,168,1,2))));
+        roster.pop(); assert_eq!(reply(&roster),None);
+    }
+}

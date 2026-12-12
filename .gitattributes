@@ -1,0 +1,11 @@
+# The "Source code" downloads on a release page are built with `git archive`.
+# They hold the code, scripts, configuration and text. Clips, pictures, logs and
+# run recordings stay in the repository and are left out of those downloads.
+*.mp4 export-ignore
+docs/**/*.png export-ignore
+docs/**/*.webp export-ignore
+docs/**/*.jpg export-ignore
+eden/**/*.png export-ignore
+eden/**/*.jpg export-ignore
+eden/**/*.log export-ignore
+eden/**/*.jsonl export-ignore
