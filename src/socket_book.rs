@@ -7,26 +7,40 @@ pub const BROADCAST:u32=1<<16;
 pub struct Book { current:AtomicU64, serial:AtomicU32, options:AtomicU64,owner:AtomicU64 }
 impl Book {
     pub const fn new()->Self{Self{current:AtomicU64::new(0),serial:AtomicU32::new(0),options:AtomicU64::new(0),owner:AtomicU64::new(0)}}
-    pub fn open(&self,session:u64,fd:i32)->Option<Tag>{
-        if fd<0 || session==0 {return None;}
-        let gen=self.serial.fetch_update(SeqCst,SeqCst,|v|v.checked_add(1)).ok()?+1;
-        let id=(u64::from(gen)<<32)|u64::from(fd as u32);
-        // Only the verified station thread opens this socket. Reserve before
-        // returning fd, and keep a retire racing publication from restoring it.
-        self.current.compare_exchange(0,u64::MAX,SeqCst,SeqCst).ok()?;
-        self.options.store(u64::from(gen)<<32,SeqCst);
-        self.owner.store(session,SeqCst);
-        self.current.compare_exchange(u64::MAX,id,SeqCst,SeqCst).ok()?;
-        Some(Tag{fd,generation:gen.into(),session})
+    fn idle(session:u64)->u64{(session<<32)|u64::from(u32::MAX)}
+    pub fn admit(&self,session:u64){self.current.store(Self::idle(session),SeqCst);}
+    pub fn open_with(&self,session:u64,open:impl FnOnce()->i32,close:impl FnOnce(i32))->Result<Tag,i32>{
+        if session==0 || session>u64::from(u32::MAX){return Err(107);}
+        let last=self.serial.load(SeqCst);
+        let gen=last.checked_add(1).ok_or(24)?;
+        self.serial.compare_exchange(last,gen,SeqCst,SeqCst).map_err(|_|24)?;
+        let prefix=u64::from(gen)<<32;
+        let reservation=prefix|u64::from(u32::MAX-1);
+        self.current.compare_exchange(Self::idle(session),reservation,SeqCst,SeqCst)
+            .map_err(|actual|if actual==0 || actual as u32==u32::MAX {107}else{24})?;
+        let fd=open();
+        if fd<0{
+            let _=self.current.compare_exchange(reservation,Self::idle(session),SeqCst,SeqCst);
+            return Err(0); // Preserve native errno.
+        }
+        // Generation tags keep late stores from replacing a newer opener's data.
+        self.options.fetch_max(prefix,SeqCst);
+        self.owner.fetch_max(prefix|session,SeqCst);
+        if self.current.compare_exchange(reservation,prefix|fd as u64,SeqCst,SeqCst).is_err(){
+            close(fd);return Err(107);
+        }
+        Ok(Tag{fd,generation:gen.into(),session})
     }
     pub fn tag(&self)->Option<Tag>{
         let id=self.current.load(SeqCst);
-        if id==0 || id==u64::MAX{return None;}
-        let tag=Tag{fd:id as u32 as i32,generation:id>>32,session:self.owner.load(SeqCst)};
+        if id==0 || id as u32>i32::MAX as u32{return None;}
+        let owner=self.owner.load(SeqCst);
+        if owner>>32!=id>>32{return None;}
+        let tag=Tag{fd:id as u32 as i32,generation:id>>32,session:u64::from(owner as u32)};
         (self.current.load(SeqCst)==id).then_some(tag)
     }
     fn id(t:Tag)->u64{(t.generation<<32)|u64::from(t.fd as u32)}
-    pub fn close(&self,t:Tag)->bool{self.current.compare_exchange(Self::id(t),0,SeqCst,SeqCst).is_ok()}
+    pub fn close(&self,t:Tag)->bool{self.current.compare_exchange(Self::id(t),Self::idle(t.session),SeqCst,SeqCst).is_ok()}
     pub fn retire(&self){self.current.store(0,SeqCst);}
     pub fn options(&self,t:Tag)->Option<u32>{
         let bits=self.options.load(SeqCst);
@@ -41,4 +55,22 @@ impl Book {
     }
     pub fn bind(&self,t:Tag,port:u16)->bool{self.change(t,|v|(port!=0 && v as u16==0).then_some(v|u32::from(port)))}
     pub fn broadcast(&self,t:Tag,on:bool)->bool{self.change(t,|v|Some(if on {v|BROADCAST}else{v & !BROADCAST}))}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_open_returning_after_retirement_closes_only_its_fd(){
+        let book=Book::new();book.admit(1);
+        let mut closed=None;
+        let old=book.open_with(1,||{
+            book.retire();book.admit(2);
+            book.open_with(2,||8,|_|panic!()).unwrap();
+            7
+        },|fd|closed=Some(fd));
+        assert_eq!(old,Err(107));assert_eq!(closed,Some(7));
+        let next=book.tag().unwrap();assert_eq!((next.fd,next.session),(8,2));
+        assert!(book.bind(next,12345));
+    }
 }

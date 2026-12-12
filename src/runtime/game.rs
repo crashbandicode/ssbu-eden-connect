@@ -48,6 +48,7 @@ fn thread() -> u64 {
     unsafe { tid(nn::os::GetCurrentThread()) }
 }
 pub(super) fn admit(epoch: NonZeroU32, ip: Ip, notice: Notice) {
+    BOOK.admit(epoch.get().into());
     *LIVE.lock().unwrap() = Some(Box::new(Live {
         epoch,
         service: Service::new(epoch.get(), ip, Event::prepare()),

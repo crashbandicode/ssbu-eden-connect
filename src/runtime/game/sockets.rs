@@ -52,17 +52,10 @@ pub(super) unsafe fn call(
         if !ADMISSION.session().is_some_and(|(id,_)|u64::from(id.get())==epoch){return Some(fail(107));}
         let original: unsafe extern "C" fn(i32, i32, i32) -> i32 =
             unsafe { std::mem::transmute(ORIGINAL.get()?[15]) };
-        let fd = unsafe { original(2, 2, 17) };
-        if fd < 0 {
-            return Some(usize::MAX);
-        }
-        if BOOK.open(epoch,fd).is_none() {
-            let close: unsafe extern "C" fn(i32) -> i32 =
-                unsafe { std::mem::transmute(ORIGINAL.get()?[21]) };
-            unsafe { close(fd) };
-            return Some(fail(24));
-        }
-        return Some(fd as usize);
+        let close:unsafe extern "C" fn(i32)->i32=unsafe{std::mem::transmute(ORIGINAL.get()?[21])};
+        return Some(match BOOK.open_with(epoch,||unsafe{original(2,2,17)},|fd|{unsafe{close(fd)};}) {
+            Ok(tag)=>tag.fd as usize,Err(0)=>usize::MAX,Err(errno)=>fail(errno),
+        });
     }
     let fd=get(0) as i32;
     let t=BOOK.tag().filter(|t|t.fd==fd)?;

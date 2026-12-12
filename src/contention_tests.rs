@@ -59,12 +59,12 @@ fn read_projection(f:impl FnOnce(&crate::ldn::Network)){
 #[test]fn get_network_info(){read_projection(|n|assert_eq!(n[0],3));}
 #[test]fn get_state(){let l=Mutex::new(Control::new([0;4]));let _held=l.lock().unwrap();let(tx,_)=action_queue::channel::<()>();tx.observe(0,State::Connected);assert_eq!(tx.state(),State::Connected as u32);}
 fn socket(f:impl FnOnce(&Book,Tag)){
-    let plane=Mutex::new(Plane::default());let _held=plane.lock().unwrap();let book=Book::new();let tag=book.open(1,6).unwrap();f(&book,tag);
+    let plane=Mutex::new(Plane::default());let _held=plane.lock().unwrap();let book=Book::new();let tag={book.admit(1);book.open_with(1,||6,|_|panic!()).unwrap()};f(&book,tag);
 }
 #[test]fn open_socket(){socket(|b,t|assert_eq!(b.tag(),Some(t)));}
 #[test]fn bind(){socket(|b,t|{assert!(b.bind(t,777));assert!(!b.bind(t,778));assert_eq!(b.options(t),Some(777));});}
 #[test]fn set_sock_opt(){socket(|b,t|{assert!(b.broadcast(t,true));assert_eq!(b.options(t),Some(crate::socket_book::BROADCAST));});}
-#[test]fn close(){socket(|b,t|{assert!(b.close(t));let next=b.open(2,t.fd).unwrap();assert!(!b.close(t));assert_eq!(b.tag(),Some(next));});}
+#[test]fn close(){socket(|b,t|{assert!(b.close(t));b.admit(2);let next=b.open_with(2,||t.fd,|_|panic!()).unwrap();assert!(!b.close(t));assert_eq!(b.tag(),Some(next));});}
 #[test]fn recv_from(){socket(|_,t|{
     let q=Incoming::default();let mut worker=Producer::default();let peer="192.168.1.1:42".parse().unwrap();
     assert!(worker.deliver(&q,t.generation,peer,b"abc"));let mut dst=[0;2];
