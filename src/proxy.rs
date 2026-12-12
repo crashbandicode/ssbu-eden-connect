@@ -77,7 +77,8 @@ impl Route {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[link(name = "zstd")]
+    #[cfg_attr(target_os = "linux", link(name = "libzstd.so.1", modifiers = "+verbatim"))]
+    #[cfg_attr(not(target_os = "linux"), link(name = "zstd"))]
     unsafe extern "C" {
         fn ZSTD_getFrameContentSize(src: *const u8, len: usize) -> u64;
         fn ZSTD_decompress(dst: *mut u8, cap: usize, src: *const u8, len: usize) -> usize;
