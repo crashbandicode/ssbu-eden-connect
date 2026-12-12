@@ -12,7 +12,8 @@ pub fn decode_frame(mut frame: &[u8], out: &mut [u8]) -> Option<usize> {
     use std::io::Read;
     // With neither a single segment nor a content-size field, 0 is unknown,
     // not an empty datagram. The decoder reports zero for both cases.
-    if frame.get(4)? & 0xe0 == 0 {
+    // Covers ZSTD_compressBound(MAX_UDP) as well as the stock raw encoder.
+    if frame.len() > MAX_UDP + 512 || frame.get(4)? & 0xe0 == 0 {
         return None;
     }
     let mut decoder = FrameDecoder::new();
@@ -127,6 +128,46 @@ mod tests {
         fn ZSTD_decompress(dst: *mut u8, cap: usize, src: *const u8, len: usize) -> usize;
         fn ZSTD_compress(dst: *mut u8, cap: usize, src: *const u8, len: usize, level: i32)
             -> usize;
+    }
+    #[test]
+    fn malformed_records_never_publish_a_datagram() {
+        let route = Route {
+            from: "192.168.1.1:99".parse().unwrap(),
+            to: "192.168.1.2:101".parse().unwrap(),
+            broadcast: false,
+        };
+        let mut wire = [0; 160];
+        let end = route.encode(b"guest", &mut wire).unwrap();
+        let mut scratch = [0; 48];
+        for n in 0..end {
+            assert!(Route::read(&wire[..n]).is_none());
+        }
+        for i in [0, 1, 8, 15, 16, 17, 18, 19, 20] {
+            let mut bad = wire;
+            bad[i] ^= 0x80;
+            assert!(Route::read(&bad[..end]).is_none());
+        }
+        for n in 0..end - HEADER {
+            assert_eq!(decode_frame(&wire[HEADER..HEADER + n], &mut scratch), None);
+        }
+        for declared in [0, 1, 4, 6, 47, 255] {
+            let mut bad = wire;
+            bad[HEADER + 5] = declared;
+            assert_eq!(decode_frame(&bad[HEADER..end], &mut scratch), None);
+        }
+        let mut large = vec![0; MAX_UDP + 513];
+        large[..end - HEADER].copy_from_slice(&wire[HEADER..end]);
+        assert_eq!(decode_frame(&large, &mut scratch), None);
+        let mut rng = 7u32;
+        for n in 0..128 {
+            for b in &mut wire[..n] {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = (rng >> 24) as u8;
+            }
+            let _ = crate::ldn::Message::read(&wire[..n]);
+            let _ = Route::read(&wire[..n]);
+            assert!(decode_frame(&wire[..n], &mut scratch).is_none());
+        }
     }
     #[test]
     fn libzstd_frames_decode_to_exact_datagrams() {
