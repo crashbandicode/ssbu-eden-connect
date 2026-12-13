@@ -16,6 +16,7 @@ pub(super) enum Status {
 
 static LINE: Mutex<(Status, [u8; 96], u64)> = Mutex::new((Status::Idle, [0; 96], 0));
 
+pub(super) fn prepare_line() { drop(LINE.lock().unwrap()); }
 pub(super) fn publish(value: Status) {
     let mut guard = LINE.lock().unwrap_or_else(|poison| poison.into_inner());
     let visit=super::local_scene::MODE.visit().map_or(0, std::num::NonZeroU64::get);

@@ -20,7 +20,7 @@ const DOWN:u64=(1<<15)|(1<<19);
 
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
 enum Page { #[default] Native, Button, Menu, Join, Host, Returning, Departing }
-#[derive(Default)]
+#[derive(Clone,Copy,Default)]
 struct Navigation {page:Page,index:usize,held:u64,controller:usize,visible:bool}
 static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,held:0,controller:0,visible:false});
 
@@ -172,6 +172,10 @@ unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
         // close at 1afd670 and discards the new Local Wireless decision.
         ((selector+0x280) as *mut u16).write(0);
         ((selector+0x25c) as *mut i32).write(-1);
+        // Mirror the stock LDR Q0 / STP Q0,Q0 using its relocated constant.
+        let base=getRegionAddress(Region::Text) as usize;
+        let vector=*((base+0x52a8a80) as *const *const [u8;16]);
+        ((selector+0x260) as *mut [[u8;16];2]).write([*vector;2]);
     }
 }
 
@@ -184,8 +188,15 @@ unsafe fn move_native_cursor(selector:usize,index:i32) {
 #[skyline::hook(offset=FRAME)]
 unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     let base=getRegionAddress(Region::Text) as usize;
-    let Some(selector)=ptr(ctx,0x138) else {clear_main_row();return original!()(ctx);};
-    let Ok(mut nav)=NAV.try_lock() else{return original!()(ctx);};
+    let captured=CAPTURED_SELECTOR.load(Ordering::Acquire);
+    let Some(selector)=ptr(ctx,0x138) else {
+        if crate::local_mode::native_input_on_miss(captured,None) {clear_main_row();original!()(ctx);}
+        return;
+    };
+    let Ok(mut nav)=NAV.try_lock() else{
+        if crate::local_mode::native_input_on_miss(captured,Some(selector)) {original!()(ctx);}
+        return;
+    };
     if ptr(selector,0)!=Some(base+0x523d7f8) || *((ctx+0x1f3) as *const u8)!=1 {
         clear_main_row();
         nav.visible=false;
@@ -203,7 +214,11 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         if nav.page!=Page::Departing && nav.page!=Page::Native {editor::close();}
         nav.page=Page::Native;nav.controller=0;drop(nav);return original!()(ctx);
     }
-    let Some(root)=root(ctx,selector) else {clear_main_row();drop(nav);return original!()(ctx);};
+    let Some(root)=root(ctx,selector) else {
+        drop(nav);
+        if crate::local_mode::native_input_on_miss(captured,Some(selector)) {clear_main_row();original!()(ctx);}
+        return;
+    };
     if nav.controller!=ctx {nav.controller=ctx;nav.held=buttons();nav.index=0;nav.page=Page::Native;}
     let held=buttons(); let edge=held & !nav.held; nav.held=held;
     let selected=(selector+0x254) as *mut i32;
@@ -308,7 +323,8 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     if layout.is_null() || (*layout).layout_name.is_null(){return;}
     let name=CStr::from_ptr((*layout).layout_name).to_bytes();
     if name==b"pallet_menu" && super::local_scene::main_menu() {
-        if let Ok(nav)=NAV.try_lock(){if nav.visible {draw((*layout).root_pane,&nav);}}
+        let snapshot=NAV.try_lock().ok().map(|nav|*nav);
+        if let Some(nav)=snapshot.filter(|nav|nav.visible){draw((*layout).root_pane,&nav);}
         return;
     }
     if super::local_scene::MODE.visit().is_none(){return;}
@@ -331,6 +347,11 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
 }
 
 pub(super) fn install() {
+    // Switch std mutexes initialize their SDK handle on first lock.
+    // Complete initialization for every dashboard reader before publication.
+    drop(NAV.lock().unwrap());
+    editor::prepare_labels();
+    super::room_status::prepare_line();
     let base=unsafe{getRegionAddress(Region::Text)} as usize;
     let guard=|offset, expected| {
         let bytes=unsafe{std::slice::from_raw_parts((base+offset) as *const u8,64)};

@@ -137,6 +137,7 @@ pub(super) fn service(client: &mut Session,rx:&mut crate::action_queue::Consumer
         };
         l.complete(Instant::now());
         l.observe();
+        if CONTROL_FAILED.load(Relaxed){return Err("control_error");}
         if matches!(client,Session::Host(..)){
             l.service.worker.control.host_updates(|message|{
                 let mut buf=[0;15+0x480];
@@ -320,7 +321,11 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
             }
             return if i==0 { native() } else { Outcome{value:0,native:0} };
         }
-        if (15..=21).contains(&i) {return native();}
+        if (15..=21).contains(&i) {
+            let pc=get(6).wrapping_sub(BASE.load(Acquire));
+            return sockets::tail(i,pc,||get(0) as i32)
+                .map_or_else(native,|value|Outcome{value,native:0});
+        }
         let rc=match i {
             4=>{
                 if let Some(out)=NonNull::new(get(0) as *mut nn::os::SystemEventType) {
@@ -376,6 +381,8 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
             let start=Instant::now();
             if i==11{MARKS.mark(epoch,Verb::ConnectEntry);}
             let rc=unsafe{actions::dispatch(i,epoch,pc,&get)}.err().unwrap_or(0);
+            crate::local_mode::finish_visit(&VISIT,epoch,i,rc);
+            if i==1 {THREADS.reset();}
             if i==11{MARKS.value(epoch,Verb::ConnectElapsedMs,start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32);}
             rc
         }

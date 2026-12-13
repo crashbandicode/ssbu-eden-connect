@@ -67,7 +67,7 @@ impl Notice {
                 }
             }
             Ok(())
-        }).is_err(){ game::actions::terminate();return; }
+        }).is_err(){ CONTROL_FAILED.store(true,Relaxed);game::actions::terminate();return; }
         STATE_EVENT.get().unwrap().0.publish(&LDN_STATE,c.state(),changed);
     }
 }
@@ -80,6 +80,9 @@ impl Drop for Notice {
 }
 const NONBLOCK: i32 = 0x80; // Horizon MSG_DONTWAIT
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+// Only the single room worker opens and services a transport. A terminal
+// control error can also be discovered inside an ENet receive callback.
+static CONTROL_FAILED: std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 static UDP_SENT:AtomicU64=AtomicU64::new(0);
 static UDP_RECEIVED:AtomicU64=AtomicU64::new(0);
 struct Udp(i32, std::num::NonZeroU64, Option<crate::closing::Closing>);
@@ -124,6 +127,7 @@ impl Udp {
         if fd < 0 {
             return Err(socket_failure("socket", errno()));
         }
+        CONTROL_FAILED.store(false,Relaxed);
         let sock = Self(fd,visit,None);
         let a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
         if unsafe {
@@ -148,7 +152,7 @@ impl Socket for Udp {
             if !local_scene::MODE.permits(Some(self.1)) && !local_scene::closing_window(self.1) {return Err(io::ErrorKind::NotConnected.into());}
             let Some(n)=closing.terminal(to,bytes,&mut terminal) else {return Ok(0);};
             &terminal[..n]
-        } else if local_scene::MODE.permits(Some(self.1)) { bytes }
+        } else if !CONTROL_FAILED.load(Relaxed) && local_scene::MODE.permits(Some(self.1)) { bytes }
         else { return Err(io::ErrorKind::NotConnected.into()); };
         let a = native(to);
         let n = unsafe {
@@ -449,11 +453,14 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     game::receive(wire, out)
                 }
             };
-            match c {
+            if crate::closing::normal_service(failure,CONTROL_FAILED.load(Relaxed)) {
+                match c {
                 Session::Guest(client,_)=>client.tick_room(receive),
                 Session::Host(server,_)=>if server.tick(receive,game::lost).is_err(){failure=Some("socket_error")},
             }
-            if matches!(c.state(), State::Joined(_)) && in_network()
+            }
+            if CONTROL_FAILED.load(Relaxed){failure=Some("control_error");}
+            if crate::closing::normal_service(failure,CONTROL_FAILED.load(Relaxed)) && matches!(c.state(), State::Joined(_)) && in_network()
             {
                 let before = counts[0];
                 for _ in 0..32 {
@@ -467,7 +474,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         break;
                     }
                 }
-                if counts[0] != before { c.flush(); }
+                if failure.is_none() && counts[0] != before { c.flush(); }
             }
             let (peak,refusals)=c.backlog();
             if Instant::now()>=report_at || failure.is_some(){

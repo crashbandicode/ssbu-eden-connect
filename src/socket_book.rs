@@ -41,7 +41,18 @@ impl Book {
     }
     fn id(t:Tag)->u64{(t.generation<<32)|u64::from(t.fd as u32)}
     pub fn close(&self,t:Tag)->bool{self.current.compare_exchange(Self::id(t),Self::idle(t.session),SeqCst,SeqCst).is_ok()}
-    pub fn retire(&self){self.current.store(0,SeqCst);}
+    pub fn retire(&self){
+        // Revoke pending opens, but leave a published SDK fd owned until Close.
+        self.current.fetch_update(SeqCst,SeqCst,|id|
+            (id as u32>i32::MAX as u32).then_some(0)).ok();
+    }
+    pub fn tail_refuses(&self,index:usize,pc:usize,fd:i32)->bool {
+        match index {
+            15=>pc==crate::thread_gate::SOCKET_RETURN,
+            16..=19=>self.tag().is_some_and(|tag|tag.fd==fd),
+            _=>false,
+        }
+    }
     pub fn options(&self,t:Tag)->Option<u32>{
         let bits=self.options.load(SeqCst);
         (bits>>32==t.generation && self.current.load(SeqCst)==Self::id(t)).then_some(bits as u32)
@@ -60,6 +71,21 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disconnected_gameplay_fd_and_open_never_forward_to_sdk() {
+        let book=Book::new();
+        book.admit(3);
+        let tag=book.open_with(3,||7,|_|panic!()).unwrap();
+        book.retire();
+        for i in 16..=19 {
+            assert!(book.tail_refuses(i,0,7));
+            assert!(!book.tail_refuses(i,0,8));
+        }
+        assert!(book.tail_refuses(15,crate::thread_gate::SOCKET_RETURN,0));
+        assert!(!book.tail_refuses(15,0,0));
+        assert!(book.close(tag));
+        assert!(!book.tail_refuses(18,0,7));
+    }
     #[test]
     fn native_open_returning_after_retirement_closes_only_its_fd(){
         let book=Book::new();book.admit(1);

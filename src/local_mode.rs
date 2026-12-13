@@ -31,8 +31,14 @@ pub fn hook_visit(active_room:bool, admission:u32, initialize:bool, visit:&Atomi
     let current=visit.load(Acquire);
     if current==id {return Some(id);}
     if current!=0 || !initialize { return None; }
-    match visit.compare_exchange(0,id,AcqRel,Acquire) {
-        Ok(_) => Some(id), Err(other) => (other==id).then_some(id),
+    Some(id)
+}
+
+pub fn finish_visit(visit:&AtomicU64,epoch:u64,index:usize,result:u32) {
+    if index==0 && result==0 {
+        let _=visit.compare_exchange(0,epoch,AcqRel,Acquire);
+    } else if index==1 {
+        let _=visit.compare_exchange(epoch,0,AcqRel,Acquire);
     }
 }
 
@@ -94,6 +100,18 @@ mod tests {
     }
 
     #[test]
+    fn virtual_visit_follows_successful_initialize_and_every_finalize() {
+        let visit=AtomicU64::new(0);
+        assert_eq!(hook_visit(true,9,true,&visit),Some(9));
+        finish_visit(&visit,9,0,1);
+        assert_eq!(visit.load(Acquire),0);
+        finish_visit(&visit,9,0,0);
+        assert_eq!(visit.load(Acquire),9);
+        finish_visit(&visit,9,1,1);
+        assert_eq!(visit.load(Acquire),0);
+    }
+
+    #[test]
     fn inactive_initialize_performs_no_visit_write() {
         for previous in [0,77] {
             let visit=AtomicU64::new(previous);
@@ -138,5 +156,22 @@ mod native_exit_tests {
             assert!(exit.returned(5,5));
             assert!(!exit.returned(5,6));
         }
+    }
+}
+
+/// A temporary loss of the selector pointer cannot transfer an owned form
+/// to the native dashboard. Independent dashboard instances still run.
+pub fn native_input_on_miss(captured:usize,selector:Option<usize>)->bool {
+    captured==0 || selector.is_some_and(|s|s!=captured)
+}
+
+#[cfg(test)]
+mod form_tests {
+    #[test]
+    fn capture_survives_busy_navigation_and_missing_root() {
+        use super::native_input_on_miss;
+        for selector in [None,Some(7)] { assert!(!native_input_on_miss(7,selector)); }
+        assert!(native_input_on_miss(7,Some(8)));
+        assert!(native_input_on_miss(0,None));
     }
 }

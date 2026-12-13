@@ -8,6 +8,17 @@ fn fail(e: i32) -> usize {
     unsafe { set_errno(e) };
     usize::MAX
 }
+pub(super) fn tail(i:usize,pc:usize,arg:impl FnOnce()->i32)->Option<usize>{
+    if i==20 {return None;}
+    let fd=if i==15 {0}else{arg()};
+    if BOOK.tail_refuses(i,pc,fd){return Some(fail(107));}
+    if i==21 {
+        if let Some(tag)=BOOK.tag().filter(|tag|tag.fd==fd) {
+            if !BOOK.close(tag){return Some(fail(9));}
+        }
+    }
+    None
+}
 fn again() -> usize {
     fail(11)
 }
@@ -25,7 +36,7 @@ unsafe fn endpoint(ptr: usize, len: usize) -> Option<SocketAddrV4> {
     ))
 }
 // The game owns the actual SDK reservation until its native Close. Retirement
-// detaches our bookkeeping; it cannot close a descriptor behind the game's back.
+// cancels pending opens while preserving ownership of a published fd.
 pub(super) fn retire() {
     BOOK.retire();
 }

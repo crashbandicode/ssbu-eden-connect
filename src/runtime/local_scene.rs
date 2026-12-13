@@ -98,8 +98,19 @@ unsafe extern "C" fn frame(scene:usize, context:usize) {
     unsafe{native(scene,context)};
 }
 
+mod called;
+const CALLED:[(usize,[u32;16]);3]=[
+    (0x23309d0,[0xd10143ff,0xf9000bf7,0xa90257f6,0xa9034ff4,0xa9047bfd,0x910103fd,0xaa0003f3,0x91014015,0x5280d401,0x321c03e0,0x9457f626,0xaa0003f4,0xb5000260,0xd0018008,0xf9478100,0xb40001e0]),
+    (0x2330d30,[0xf81e0ff3,0xa9017bfd,0x910043fd,0xf9407413,0xf900741f,0xb40001f3,0xf9400260,0x90017fc1,0x91252021,0x944fcc47,0xf940d260,0xf900d27f,0xb4000080,0xf9400008,0xf9400d08,0xd63f0100]),
+    (0x2330d90,[0xa9be4ff4,0xa9017bfd,0x910043fd,0xf9407414,0xb9818e88,0x71004d1f,0x54000742,0x8b080a88,0xb9414108,0xb9419289,0xaa0103f3,0x6b08013f,0x54000280,0x7100451f,0xb9019a89,0xb9019288]),
+];
+
 pub(super) fn install() -> bool {
     let base=unsafe{getRegionAddress(Region::Text)} as usize;
+    for (offset,stock) in &CALLED {
+        let at=base+offset;
+        if !called::called_entry(stock,unsafe{&*(at as *const [u32;16])},at as u64){return false;}
+    }
     let table=(base+TABLE+0x28) as *const usize;
     if !WINDOW.iter().enumerate().all(|(i,offset)|unsafe{table.add(i).read()}==base+offset) {return false;}
     let main=(base+MAIN_TABLE+0x50) as *const usize;

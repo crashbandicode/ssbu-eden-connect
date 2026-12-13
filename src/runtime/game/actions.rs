@@ -51,10 +51,9 @@ fn check(epoch:u64)->Result<(),u32>{
     if VISIT.load(Acquire)==epoch && ADMISSION.session().is_some_and(|(id,_)|u64::from(id.get())==epoch){Ok(())}else{Err(CONNECTION_FAILED)}
 }
 pub(super) unsafe fn dispatch(index:usize,epoch:u64,pc:usize,get:&impl Fn(usize)->usize)->Result<(),u32>{
-    if index==1 && check(epoch).is_err(){
-        THREADS.reset();VISIT.store(0,Release);return Ok(());
-    }
-    check(epoch)?;
+    if index==0 {
+        if u64::from(ADMISSION.epoch())!=epoch{return Err(CONNECTION_FAILED);}
+    } else {check(epoch)?;}
     if index==3{THREADS.observe(pc,thread());return Ok(());}
     if matches!(index,13|14){
         let n=net(epoch)?;
@@ -109,7 +108,6 @@ pub(super) unsafe fn dispatch(index:usize,epoch:u64,pc:usize,get:&impl Fn(usize)
     })?;
     slot.publish(epoch,seq,Action{epoch,index,data,request:wait.clone()});
     if matches!(index,8|22){THREADS.observe(pc,thread());}
-    if index==1{THREADS.reset();VISIT.store(0,Release);}
     if let Some((_,_,t))=wait{
         check(epoch)?;let rc=t.wait();if rc!=0{return Err(rc);}check(epoch)?;
         if index==10{
@@ -182,6 +180,7 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session,exit:&mut crate
             if !sent {return Err("send_failed");}
         }
         l.observe();
+        if CONTROL_FAILED.load(Relaxed){return Err("control_error");}
         if let Some((id,t,rc))=created{
             t.fail(action.epoch as u32,id,rc.err().unwrap_or(0));
             if rc.is_ok() && t.wait()!=0{return Err("create_timeout");}

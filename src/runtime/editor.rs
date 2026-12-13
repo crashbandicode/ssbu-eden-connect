@@ -85,6 +85,7 @@ pub(super) struct Labels {
 static LABELS: Mutex<Labels> = Mutex::new(Labels {
     address:[0;16],port:[0;6],has_password:false,message:"",
 });
+pub(super) fn prepare_labels() { drop(LABELS.lock().unwrap()); }
 pub(super) fn labels() -> Option<Labels> { LABELS.try_lock().ok().map(|v| *v) }
 
 pub(super) struct Editor {

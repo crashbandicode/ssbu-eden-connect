@@ -160,3 +160,21 @@ mod tests {
         assert_eq!(guest.terminal(peer,&[128,1,0,9,0x84,255,0,2,0,0,0,0],&mut output),Some(12));
     }
 }
+
+/// The normal room tick and subsequent gameplay sends must each recheck
+/// control status, since a receive callback can discover publication failure.
+pub fn normal_service(failure: Option<&str>, publication_failed:bool)->bool {
+    failure.is_none() && !publication_failed
+}
+
+#[cfg(test)]
+mod service_tests {
+    #[test]
+    fn terminal_control_result_skips_normal_service() {
+        assert!(super::normal_service(None,false));
+        for failure in [Some("send_failed"),Some("control_error")] {
+            assert!(!super::normal_service(failure,false));
+        }
+        assert!(!super::normal_service(None,true));
+    }
+}

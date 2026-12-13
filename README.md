@@ -48,3 +48,5 @@ The Switch software keyboard supports masked password entry. In Eden, enabling a
 Anyone who has the room password can send traffic to the other members. A stock Eden host checks the password for normal Join, but does not check that every sender of game traffic joined the room or owns the source address it claims. Guests cannot verify who sent a packet. Use a unique password, share it only with the people you play with, and do not rely on it to filter hostile traffic.
 
 Build: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo skyline build --release`. MIT licensed. Developed with the assistance of AI.
+
+ENet uses its default inbound fragment assembly limits before Eden Connect can validate a room packet.
