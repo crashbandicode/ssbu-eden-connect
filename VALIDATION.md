@@ -1,5 +1,11 @@
 # Hardware and Eden validation
 
+## December 13, 2026 · v0.1.1 pre-release in Eden
+
+Two Eden seats ran the release build `f7710e2f` with the 22-plugin lineup. The host’s displayed public IPv4 matched an independent check. Blocking both discovery attempts showed **Public IP: unavailable**. The same password room still admitted its guest. The Host form remembered port 25137. The address keyboard showed digits and a period, and the port keyboard showed digits.
+
+Both seats ranked Daisy first and Sheik second. Both detectors ended at frame 1511 with no desync. After the host closed the room, the guest dismissed Smash’s disconnect message, returned to Main and hosted a fresh password room. The former host cancelled an empty address field, reopened it, retyped, and joined. The physical keyboard crash did not reproduce in Eden; the input that also navigated the underlying dashboard did, and the fix kept the form in place. This build awaits Switch testing.
+
 ## 2026-12-13 · Nintendo Switch and stock Eden over LAN
 
 Release build `2aa57f442334b8688beb633d84c46daa4f9bb99c` booted on Switch. With the Switch as guest and then as host, the host approved the challenger and both seats played to results. Both ranked Simon first and Pyra second in each match. The Switch returned to Main in both roles. With an incorrect password, the Switch showed **Wrong password** and the host stayed alone. The end of the guest match falls in a gap in the physical recording. The paired results pictures cover it. The Eden guest’s return to Main after the Switch closed its room was unobserved in this session.

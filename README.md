@@ -1,8 +1,8 @@
 # Eden Connect
 
-<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/9534024887790a879ebb770cf7d0bd542ce8f04f" autoplay muted loop playsinline controls></video>
+<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/f55382cea44a245abfd140117c92e7f9ba2af795" autoplay muted loop playsinline controls></video>
 
-*Hosting shows the address and port to share. Eden recording with a documentation address.* [Open the hosting clip](docs/media/share-host-endpoint.mp4) · [Watch a Switch join a match](docs/media/switch-joins.mp4)
+*Hosting shows the address and port to share. Eden, December 13, 2026, build `f7710e2f`. Documentation addresses replace the recorded IPv4 addresses.* [Open the hosting clip](docs/media/share-host-endpoint.mp4) · [Watch a Switch join a match](docs/media/switch-joins.mp4)
 
 Eden Connect lets a Nintendo Switch join or host a password room with Eden emulator players through Smash Ultimate’s **Local Wireless** mode. The Eden player can use stock Eden. Ordinary Local Wireless still uses the console’s radio, and the plugin does nothing in online play.
 

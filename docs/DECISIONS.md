@@ -7,3 +7,7 @@ The response must come from the queried endpoint and match the random 96-bit tra
 The first line of last-host.txt keeps the last joined IPv4 endpoint. The optional second line stores host_port after successful host admission. Missing or invalid host ports default to 24872.
 
 Both room roles can use either Local Wireless station or access-point calls. They qualify the same main imports and dispatch through the same virtual LDN state. After room loss, opening an access point or creating its network returns the existing connection-failed result. A newly opened form starts disconnected.
+
+### 2026-12-13 · Private LDN migration
+
+The room protocol carries ordinary LDN networks. After its host leaves, Smash may try to create a private replacement network. Keep all 25 stateful LDN imports on the virtual backend during that visit. Private creation and connection return the game's existing connection-failed result, and private scans report zero networks. Accept-all on an active AP succeeds. Unsupported policies and individual rejection return an error. The two pure address constructors use the SDK.
