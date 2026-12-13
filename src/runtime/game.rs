@@ -32,6 +32,7 @@ impl Live {
 static LIVE: Mutex<Option<Box<Live>>> = Mutex::new(None);
 // 0 outside wireless, MAX a native visit. Loss never turns a room visit native.
 static VISIT: AtomicU64 = AtomicU64::new(0);
+pub(super) fn visit()->u64{VISIT.load(Acquire)}
 static REFUSED: AtomicBool = AtomicBool::new(false);
 static LOGGED: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -314,7 +315,7 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
         return native();
     }
     let rc = match i {
-        2 => actions::state(),
+        2 => actions::state(epoch),
         4 => {
             // A virtual visit can only latch after STATE_EVENT publication.
             let out=NonNull::new(get(0) as *mut nn::os::SystemEventType).expect("Attach caller storage");

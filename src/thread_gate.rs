@@ -7,6 +7,7 @@ pub struct Threads{frame:AtomicU64,station:AtomicU64,ambiguous:AtomicBool}
 pub const RESTRICTION_RETURN: usize = 0x16a5f34;
 pub const OPEN_STATION_RETURN: usize = 0x16c074;
 pub const OPEN_AP_RETURN: usize = 0x16c014;
+pub const CREATE_RETURN:usize=0x16e5f0;
 pub const SCAN_RETURN: usize = 0x16ed48;
 pub const CONNECT_RETURN: usize = 0x16f1b4;
 pub const SOCKET_RETURN: usize = 0xb9f98;
@@ -23,7 +24,7 @@ impl Threads {
         !self.ambiguous.load(SeqCst) && frame!=0 && frame!=thread && thread!=0 && self.station.load(SeqCst)==thread
             && matches!(
                 pc,
-                SCAN_RETURN | CONNECT_RETURN | SOCKET_RETURN | BIND_RETURN
+                CREATE_RETURN | SCAN_RETURN | CONNECT_RETURN | SOCKET_RETURN | BIND_RETURN
             )
     }
 }

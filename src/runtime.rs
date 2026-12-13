@@ -23,7 +23,7 @@ const DIR: &str = "sd:/ultimate/eden-connect";
 const CMD: &str = "sd:/ultimate/eden-connect/command.txt";
 const EVENTS: &str = "sd:/ultimate/eden-connect/events.log";
 const LAST: &str = "sd:/ultimate/eden-connect/last-host.txt";
-pub(crate) static ADMISSION: crate::ldn::Admission = crate::ldn::Admission::empty();
+pub(crate) static ADMISSION: crate::session_record::Store = crate::session_record::Store::new();
 static BOOK:crate::socket_book::Book=crate::socket_book::Book::new();
 static OUTBOX:std::sync::OnceLock<crate::outbox::Writer>=std::sync::OnceLock::new();
 static INCOMING:std::sync::OnceLock<crate::incoming::Incoming>=std::sync::OnceLock::new();
@@ -34,31 +34,39 @@ use crate::state_event::{
 use std::num::NonZeroU32;
 static STATE_EVENT: std::sync::OnceLock<(Writer, Reader)> = std::sync::OnceLock::new();
 static LDN_STATE: Published = Published::empty();
-static NETWORK:crate::network_snapshot::Snapshot=crate::network_snapshot::Snapshot::new();
 struct Notice {
     epoch:NonZeroU32,
-    last: Option<crate::ldn::Network>,
+    last:Option<crate::ldn::Network>,
+    last_state:crate::ldn::State,
 }
 impl Notice {
-    fn new(epoch: NonZeroU32) -> Result<Self, u32> {
-        if STATE_EVENT.get().is_none(){return Err(crate::ldn::BAD_STATE);}
-        Ok(Self{epoch,last:None})
+    fn new(epoch:NonZeroU32)->Result<Self,u32>{
+        STATE_EVENT.get().ok_or(crate::ldn::BAD_STATE)?;
+        Ok(Self{epoch,last:None,last_state:crate::ldn::State::None})
     }
-    fn observe(&mut self, c: &crate::ldn::Control) {
-        let n = c.network().ok();
-        let changed = self.last.as_ref() != n;
-        if changed {
-            if let Some(net)=n {NETWORK.publish(self.epoch.get().into(),net);}
-            if n.is_none(){NETWORK.publish(0,&[0;0x480]);}
-            self.last = n.copied();
-        }
-        game::actions::observe(c.state());
-        STATE_EVENT.get().unwrap().0.publish(&LDN_STATE, c.state(), changed);
+    fn observe(&mut self,c:&crate::ldn::Control){
+        let network=c.network().ok();
+        let changed=network!=self.last.as_ref();
+        if !changed && c.state()==self.last_state{return;}
+        self.last=network.copied();self.last_state=c.state();
+        let through=game::actions::applied();
+        if ADMISSION.change(self.epoch.get().into(),|v|{
+            if v.state_at<=through {v.state=c.state();}
+            if let Some(n)=network {
+                if v.advert_at<=through {v.network=*n;}
+                else {
+                    v.network[..0x26a].copy_from_slice(&n[..0x26a]);
+                    v.network[0x3ec..].copy_from_slice(&n[0x3ec..]);
+                }
+            }
+            Ok(())
+        }).is_err(){ game::actions::terminate();return; }
+        STATE_EVENT.get().unwrap().0.publish(&LDN_STATE,c.state(),changed);
     }
 }
 impl Drop for Notice {
     fn drop(&mut self) {
-        game::actions::observe(crate::ldn::State::None);
+
         STATE_EVENT.get().unwrap().0
             .publish(&LDN_STATE, crate::ldn::State::None, true);
     }
@@ -222,7 +230,7 @@ fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_hos
     match cmd {
         Command::Join(to, pw) => {
             if !game::available(crate::imports::GUEST_ROLE){event("unavailable: guard");return;}
-            ADMISSION.publish(None);
+            game::actions::terminate();
             game::retire();
             event(&format!("join {to}"));
             if let Some(mut old) = session.take() {
@@ -237,7 +245,7 @@ fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_hos
             }
         }
         Command::Leave => {
-            ADMISSION.publish(None);
+            game::actions::terminate();
             game::retire();
             if let Some(mut c) = session.take() {
                 c.leave();
@@ -246,7 +254,7 @@ fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_hos
         }
         Command::Host(port, pw) => {
             if !game::available(crate::imports::HOST_ROLE){event("unavailable: guard");return;}
-            ADMISSION.publish(None);
+            game::actions::terminate();
             game::retire();
             if let Some(mut old)=session.take(){old.leave();}
             match Udp::open(port).map_err(|_|"socket_open").and_then(|s|crate::server::Server::new(s,port,pw,nick)){
@@ -258,7 +266,7 @@ fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_hos
 }
 
 fn in_network()->bool {
-    let state=game::actions::state();
+    let state=game::actions::state(game::visit());
     state==crate::ldn::State::Connected as u32 || state==crate::ldn::State::Created as u32
 }
 extern "C" fn worker(_: *mut libc::c_void) {
@@ -310,10 +318,12 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 event(&format!("command_error kind={kind:?} code={code:?}"));
             }
         }
+        if session.is_none(){game::actions::discard_idle(&mut actions);}
         if let Some(c) = &mut session {
             let prev = if std::mem::take(&mut new_host) { State::Connecting } else { c.state() };
             let mut failure=None;
             if let Err(e)=game::service(c,&mut actions){failure=Some(e);}
+            if matches!(prev,State::Joined(_)) && ADMISSION.session().is_none(){failure=Some("control_error");}
             let generation=||BOOK.tag().map_or(0,|t|t.generation);
             let receive=|wire:&[u8], out:&mut [u8]| {
                 if wire[0] == 5 {
@@ -363,8 +373,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     let d=&server.delivery;
                     event(&format!("host_delivery failures={} partial={} expired={} rejected={}", d.failures,d.partial,d.expired,d.rejected));
                 }
-                let invalid=game::invalid_records();
-                event(&format!("metrics epoch={epoch} rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_refusals={refusals} pre_network={} rejected={} ingress_full={} outbound_stale={} ingress_purged={} invalid_ldn={invalid}",losses[0],losses[1],losses[2],losses[3],ingress.purged));
+                let invalid=game::invalid_records();let retired=game::actions::purged();let publication_retries=ADMISSION.exhausted.load(std::sync::atomic::Ordering::Relaxed);
+                event(&format!("metrics epoch={epoch} rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_refusals={refusals} pre_network={} rejected={} ingress_full={} outbound_stale={} ingress_purged={} invalid_ldn={invalid} retired_actions={retired} publication_exhausted={publication_retries}",losses[0],losses[1],losses[2],losses[3],ingress.purged));
             }
             if failure.is_some() {event(&format!("room_failure reliable_peak_charge={peak} reliable_refusals={refusals}"));}
             let state=failure.map_or_else(||c.state(),State::End);
@@ -378,7 +388,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                     counts = [0;2];
                                     game::set_role(id,matches!(c,Session::Host(..)));
                                     game::admit(id, ip.octets(), e);
-                                    ADMISSION.publish_session(Some((id, ip.octets())));
+                                    ADMISSION.admit(id, ip.octets());
                                     match c {
                                         Session::Guest(client,to)=>{
                                             event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",client.members));
@@ -401,7 +411,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 }
             }
             if failure.is_some() || matches!(state, State::End(_)) {
-                ADMISSION.publish(None);
+                game::actions::terminate();
                 game::retire();
                 c.leave();
                 session = None;
