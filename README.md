@@ -1,6 +1,6 @@
 # Eden Connect
 
-Eden Connect is a Skyline plugin for Smash Ultimate 13.0.5. The guest can join a private Eden room with a command file and request entry to the host’s Local Wireless lobby in Smash. On December 12, both players completed a one-stock match, saw the same winner and returned to character select. The guest then left through the native menu. A plugin host also completed a match with a stock Direct Connect guest on XPS. See [Eden validation](VALIDATION.md).
+Eden Connect is a Skyline plugin for Smash Ultimate 13.0.5. Open Eden Connect beside Local Wireless to host a private password room or join one from Smash. A stock Eden player can join a plugin host through Direct Connect. On Yoga, the UI guest joined a stock host, played a one-stock match, saw the same placements and left through the game's waiting-room menu. See [Eden validation](VALIDATION.md).
 
 Install path: `atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libssbu_eden_connect.nro`.
 
@@ -21,6 +21,10 @@ Two plugin seats also completed a one-stock match on `9a5b7ebc`. Both recorded t
 Open the dashboard on the Main Menu and highlight Local Wireless. Press Left for Eden Connect, then A. Choose **Join a room** to enter the host’s IPv4 address, UDP port and room password. Choose **Host a room** to set the port and password for a stock Eden guest using Direct Connect. The keyboard masks the password and enforces a 32-character limit. The password field starts empty each time you edit it. The command file supports longer passwords. Eden Connect remembers only the most recent successfully joined address and port.
 
 Submitting the form takes effect when Smash enters Local Wireless. The host creates the in-game lobby and approves the challenger. The room status shows the endpoint and member count. Use the game’s own Back and room-exit controls to leave. After a normal return to the Rooms List the status line reads “Left the room”.
+
+<video src="docs/media/ui-guest-leave.mp4" autoplay muted loop playsinline controls></video>
+
+*Confirming Leave Battle returns the guest to Rooms List with “Left the room”. Yoga, 2026-12-13, release `c8e299cd`.* [Open the clip](docs/media/ui-guest-leave.mp4)
 
 Guests on another network need the host’s public IPv4 address and chosen UDP port. Forward that UDP port on the router to the console’s displayed LAN address. A carrier-grade NAT can prevent inbound hosting. Switch hardware and WAN play are untested.
 
