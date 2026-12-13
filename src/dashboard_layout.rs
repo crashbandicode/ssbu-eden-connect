@@ -30,16 +30,16 @@ fn put32(bytes: &mut [u8], at: usize, value: usize) {
     bytes[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
 }
 
-// The native loader sizes its runtime TextBox from its initial string. Provide
-// actual UTF-16 units, including a terminator, in the plugin-owned section.
-fn reserve_text(text:&mut [u8]) {
-    let bytes=(text.len()-168) as u16;
+// Use the same ForceAssignTextLength recipe as TrainingRooms' layout builder.
+fn reserve_text(text: &mut [u8]) {
+    const FORCE_ASSIGN_TEXT_LENGTH: u16 = 2;
+    let bytes = (text.len() - 168) as u16;
     text[84..86].copy_from_slice(&bytes.to_le_bytes());
     text[86..88].copy_from_slice(&bytes.to_le_bytes());
-    put32(text,128,0);
-    for unit in text[168..].as_chunks_mut::<2>().0 {unit.copy_from_slice(&32u16.to_le_bytes());}
-    let end=text.len();
-    text[end-2..].fill(0);
+    let flags = u16::from_le_bytes([text[94], text[95]]) | FORCE_ASSIGN_TEXT_LENGTH;
+    text[94..96].copy_from_slice(&flags.to_le_bytes());
+    put32(text, 128, 0);
+    text[168..].fill(0);
 }
 
 /// Returns the new archive length. A different layout remains byte-for-byte intact.
@@ -64,7 +64,7 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
             icon[12..36].fill(0);
             icon[12..21].copy_from_slice(b"eden_icon");
             icon[8]&=!1;
-            icon[44..48].copy_from_slice(&(-285f32).to_le_bytes());
+            icon[44..48].copy_from_slice(&(-525f32).to_le_bytes());
             icon[68..72].copy_from_slice(&0.70f32.to_le_bytes());
             icon[72..76].copy_from_slice(&0.70f32.to_le_bytes());
         }
@@ -78,15 +78,19 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
             pane[8] &= !1;
             pane[12..36].fill(0);
             pane[12..12 + name.len()].copy_from_slice(name);
-            pane[44..48].copy_from_slice(&(-590f32).to_le_bytes());
+            pane[44..48].copy_from_slice(&(-367f32).to_le_bytes());
             pane[48..52].copy_from_slice(&y.to_le_bytes());
         }
         row[9]=0;
+        // Stock untextured dashboard material (set_txt_clock_00).
+        row[100..102].copy_from_slice(&1u16.to_le_bytes());
         row[76..80].copy_from_slice(&400f32.to_le_bytes());
         row[80..84].copy_from_slice(&143f32.to_le_bytes());
         put32(label, 4, LABEL_SIZE);
-        label[44..48].copy_from_slice(&(-550f32).to_le_bytes());
+        label[44..48].copy_from_slice(&(-327f32).to_le_bytes());
         label[76..80].copy_from_slice(&310f32.to_le_bytes());
+        label[112..116].copy_from_slice(&32f32.to_le_bytes());
+        label[116..120].copy_from_slice(&38f32.to_le_bytes());
         reserve_text(label);
     }
     let layout=&mut buffer[REPLACEMENT..CAPACITY];
@@ -128,8 +132,7 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
     t[12..36].fill(0);t[12..23].copy_from_slice(b"eden_status");
     t[44..48].copy_from_slice(&(-465f32).to_le_bytes());t[48..52].copy_from_slice(&398f32.to_le_bytes());
     t[76..80].copy_from_slice(&860f32.to_le_bytes());t[80..84].copy_from_slice(&58f32.to_le_bytes());
-    t[84..86].copy_from_slice(&192u16.to_le_bytes());t[86..88].copy_from_slice(&2u16.to_le_bytes());
-    t[116..120].copy_from_slice(&30f32.to_le_bytes());t[120..124].copy_from_slice(&38f32.to_le_bytes());
+    t[112..116].copy_from_slice(&30f32.to_le_bytes());t[116..120].copy_from_slice(&38f32.to_le_bytes());
     reserve_text(t);
     put32(buffer,832+8,LOCAL_NEW-LOCAL_DATA);
     put32(buffer,832+12,LOCAL_CAPACITY-LOCAL_DATA);
@@ -176,8 +179,8 @@ pub fn add_waiting_status(archive: &mut [u8]) -> bool {
     pane[72..76].copy_from_slice(&1f32.to_le_bytes());
     pane[76..80].copy_from_slice(&745f32.to_le_bytes());
     pane[80..84].copy_from_slice(&58f32.to_le_bytes());
-    pane[116..120].copy_from_slice(&28f32.to_le_bytes());
-    pane[120..124].copy_from_slice(&34f32.to_le_bytes());
+    pane[112..116].copy_from_slice(&28f32.to_le_bytes());
+    pane[116..120].copy_from_slice(&34f32.to_le_bytes());
     reserve_text(pane);
     true
 }
