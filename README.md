@@ -1,55 +1,46 @@
 # Eden Connect
 
-Eden Connect is a Skyline plugin for Smash Ultimate 13.0.5. Open Eden Connect beside Local Wireless to host a private password room or join one from Smash. A stock Eden player can join a plugin host through Direct Connect. On Yoga, the UI guest joined a stock host, played a one-stock match, saw the same placements and left through the game's waiting-room menu. See [Eden validation](VALIDATION.md).
+<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/05f4519fe72731e77040740fcdddbea5270d555b" autoplay muted loop playsinline controls></video>
 
-Install path: `atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libssbu_eden_connect.nro`.
+*The Switch requests entry, both players ready up, and the match starts. Nintendo Switch, December 13, 2026, build `2aa57f44`.* [Open the join clip](docs/media/switch-joins.mp4)
 
-<video src="docs/media/guest-match.mp4" autoplay muted loop playsinline controls></video>
+Eden Connect lets a Nintendo Switch join or host a password room with Eden emulator players through Smash Ultimate’s **Local Wireless** mode. The Eden player can use stock Eden. Ordinary Local Wireless still uses the console’s radio, and the plugin does nothing in online play.
 
-*The guest goes offstage and the match ends. Eden, 2026-12-12, plugin build `bd59f063`.* [Open the clip](docs/media/guest-match.mp4)
+## Install
 
-### Hosting a stock Eden guest
+Use **Super Smash Bros. Ultimate 13.0.5**, Skyline and ARCropolis on the Switch. With Smash closed, download [the release NRO](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/download/v0.1.0/libssbu_eden_connect.nro) and copy it to this SD card path. To uninstall, close Smash and remove the same file.
 
-<video src="docs/media/host-stock.mp4" muted playsinline controls></video>
+```text
+atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libssbu_eden_connect.nro
+```
 
-Palutena hosts and Pyra joins through stock Direct Connect. Both seats reported Game Set at 0:40.53 and the same placements on XPS, December 12, 2026, release `573fcde2`. [Open the host clip](docs/media/host-stock.mp4)
+## Join an Eden room from Switch
 
-Two plugin seats also completed a one-stock match on `9a5b7ebc`. Both recorded the same result and returned to the room. Measured peak Rust heap was 1,123,828 bytes for the host and 1,107,336 for the guest. [Validation record](VALIDATION.md)
+1. Have the Eden player host a password-protected multiplayer room, then create a lobby in Smash’s Local Wireless mode. Ask for the host’s IPv4 address, UDP port and password.
+2. On the Switch Main Menu, open the dashboard and highlight **Local Wireless**. Press **Left**, then **A** on **Eden Connect**. Choose **Join a room**, enter those three values and select **Join**.
+3. In the Rooms List, look for **Connected to** and the member count. Select the host’s in-game lobby and request entry. Once the host approves, pick a fighter and ready up. The host starts with **L+R**.
 
-### Join or host from Smash
+The keyboard masks passwords and accepts up to **32 characters**. An incorrect entry shows **Wrong password** in the Rooms List. Press **B** to return to the dashboard and retry. The plugin remembers the last successful address and port.
 
-Open the dashboard on the Main Menu and highlight Local Wireless. Press Left for Eden Connect, then A. Choose **Join a room** to enter the host’s IPv4 address, UDP port and room password. Choose **Host a room** to set the port and password for a stock Eden guest using Direct Connect. The keyboard masks the password and enforces a 32-character limit. The password field starts empty each time you edit it. The command file supports longer passwords. Eden Connect remembers only the most recent successfully joined address and port.
+## Host on Switch
 
-Submitting the form takes effect when Smash enters Local Wireless. The host creates the in-game lobby and approves the challenger. The room status shows the endpoint and member count. Use the game’s own Back and room-exit controls to leave. After a normal return to the Rooms List the status line reads “Left the room”.
+1. Open **Eden Connect** the same way. Choose **Host a room**, set a UDP port and password, and select **Host**. In Smash’s Rooms List choose **Create a Room**.
+2. Give the Eden player the address and port shown on the Switch and the room password. In Eden, use **Multiplayer → Direct Connect**, then open Smash’s **Local Wireless** and request entry to the Switch lobby.
+3. On the Switch, select **OK** on the challenger prompt. When both fighters are ready, press **L+R**. Use the game’s own back and room-exit controls to leave or close the room.
 
-<video src="docs/media/ui-guest-leave.mp4" autoplay muted loop playsinline controls></video>
+<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/65140a0bf486c1fb76ca2ddaf13627124c0a10be" autoplay muted loop playsinline controls></video>
 
-*Confirming Leave Battle returns the guest to Rooms List with “Left the room”. Yoga, 2026-12-13, release `c8e299cd`.* [Open the clip](docs/media/ui-guest-leave.mp4)
+*The Switch host accepts the Eden challenger and P2 joins the waiting room. Nintendo Switch, December 13, 2026, build `2aa57f44`.* [Open the host clip](docs/media/switch-hosts.mp4)
 
-<video src="docs/media/ui-host-leave.mp4" autoplay muted loop playsinline controls></video>
+<details>
+<summary>Network limits, testing and build</summary>
 
-*The host confirms closing the room and returns to Rooms List. The stock guest receives the room closure. Yoga, 2026-12-13, release `705ff552`.* [Open the host exit clip](docs/media/ui-host-leave.mp4)
+Both directions reached matching results on a physical Switch and Eden over LAN. WAN play is untested. Guests outside the host’s network need its public IPv4 address and the chosen UDP port forwarded to the host’s LAN address. Carrier-grade NAT can prevent inbound hosting.
 
-Guests on another network need the host’s public IPv4 address and chosen UDP port. Forward that UDP port on the router to the console’s displayed LAN address. A carrier-grade NAT can prevent inbound hosting. Switch hardware and WAN play are untested.
+Play with people you trust. A room password controls normal admission. Room traffic does not authenticate every sender. Eden’s own applet debug logs can record keyboard input if enabled. Other plugins reading `nn::ldn` directly see the real radio.
 
-### Automation entry
+[Validation](VALIDATION.md) · [Automation and technical limits](docs/OPERATING-NOTES.md)
 
-After the install line appears in `sd:/ultimate/eden-connect/events.log`, atomically rename one complete UTF-8 file to `sd:/ultimate/eden-connect/command.txt`. Use `join <IPv4> <port> <password>`, `host <port> <password>`, or `leave`. The remainder of a Join or Host line is the password, including spaces. The worker removes the file before acting. Wait for its outcome before publishing another. Startup discards a stale command.
+Build with `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo skyline build --release`. [MIT license](LICENSE). Developed with the assistance of AI.
 
-On the Main Menu, highlight the native Local Wireless dashboard row, issue Join or Host, then press A after `pending: enter local wireless`. From the stock Rooms List, the command reports `pending: re-enter local wireless`. Return to Main and deliberately re-enter through the native Local Wireless row. The pending selection stays in memory. Cancel, a different destination, a new command, or closing the game discards it.
-
-### Wi-Fi safe
-
-Eden Connect opens a room socket only after a deliberate entry into Local Wireless. Ordinary entry uses the stock radio. For stock visits, the socket and wireless hooks pass calls directly to the SDK. If an Eden Connect room ends while Smash still has its virtual Local Wireless visit open, the game receives disconnected wireless state until it finalizes that visit, leaves the scene, or starts a new native visit. The disconnected visit has no room socket. Online refuses a room command. Leaving Local Wireless revokes game traffic immediately. The worker may send a final room disconnect to existing peers, then closes the socket within one second or immediately on entry to Online. In an owned Eden Quickplay match with the plugin installed on one seat, both seats recorded normal end frame 11121 with zero desync detected. All 111 plugin traffic samples across that boot were zero.
-
-An idle Socket call passes straight to the SDK. If it stays there while another thread opens and closes a virtual socket and then receives that same descriptor number, one operation on the unrelated socket could be refused inside Local Wireless. This has not been observed.
-
-### Security notes
-The Switch software keyboard supports masked password entry. In Eden, enabling applet debug logging can write submitted keyboard text to the emulator’s own log. Other plugins that call nn::ldn directly see the real radio.
-
-Anyone who has the room password can send traffic to the other members. A stock Eden host checks the password for normal Join, but does not check that every sender of game traffic joined the room or owns the source address it claims. Guests cannot verify who sent a packet. Use a unique password, share it only with the people you play with, and do not rely on it to filter hostile traffic.
-
-Build: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo skyline build --release`. MIT licensed. Developed with the assistance of AI.
-
-ENet uses its default inbound fragment assembly limits before Eden Connect can validate a room packet.
-Scan, Connect and CreateNetwork first initialize a completion cell in an exclusively owned, worker-prepared ticket. This hook path allocates no memory.
+</details>

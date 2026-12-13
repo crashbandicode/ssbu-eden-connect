@@ -1,4 +1,10 @@
-# Eden validation
+# Hardware and Eden validation
+
+## 2026-12-13 · Nintendo Switch and stock Eden over LAN
+
+Release build `2aa57f442334b8688beb633d84c46daa4f9bb99c` booted on Switch. With the Switch as guest and then as host, the host approved the challenger and both seats played to results. Both ranked Simon first and Pyra second in each match. The Switch returned to Main in both roles. With an incorrect password, the Switch showed **Wrong password** and the host stayed alone. The end of the guest match falls in a gap in the physical recording. The paired results pictures cover it. The Eden guest’s return to Main after the Switch closed its room was unobserved in this session.
+
+The shipped NRO is 311,296 bytes. SHA-256: `201575610d9b8b1f31ca818de9c17dd1514270cd83d6ee1c284ff55db76769b6`. The release tag adds documentation and footage to the hardware-tested source. The build embeds the source revision.
 
 ## 2026-12-12 · Private room admission
 
