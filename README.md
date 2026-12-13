@@ -1,14 +1,14 @@
 # Eden Connect
 
-<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/05f4519fe72731e77040740fcdddbea5270d555b" autoplay muted loop playsinline controls></video>
+<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/9534024887790a879ebb770cf7d0bd542ce8f04f" autoplay muted loop playsinline controls></video>
 
-*The Switch requests entry, both players ready up, and the match starts. Nintendo Switch, December 13, 2026, build `2aa57f44`.* [Open the join clip](docs/media/switch-joins.mp4)
+*Hosting shows the address and port to share. Eden recording with a documentation address.* [Open the hosting clip](docs/media/share-host-endpoint.mp4) · [Watch a Switch join a match](docs/media/switch-joins.mp4)
 
 Eden Connect lets a Nintendo Switch join or host a password room with Eden emulator players through Smash Ultimate’s **Local Wireless** mode. The Eden player can use stock Eden. Ordinary Local Wireless still uses the console’s radio, and the plugin does nothing in online play.
 
 ## Install
 
-Use **Super Smash Bros. Ultimate 13.0.5**, Skyline and ARCropolis on the Switch. With Smash closed, download [the release NRO](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/download/v0.1.0/libssbu_eden_connect.nro) and copy it to this SD card path. To uninstall, close Smash and remove the same file.
+Use **Super Smash Bros. Ultimate 13.0.5**, Skyline and ARCropolis on the Switch. With Smash closed, download [the release NRO](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/download/v0.1.1/libssbu_eden_connect.nro) and copy it to this SD card path. To uninstall, close Smash and remove the same file.
 
 ```text
 atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libssbu_eden_connect.nro
@@ -20,7 +20,7 @@ atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libssbu_eden_connect.
 2. On the Switch Main Menu, open the dashboard and highlight **Local Wireless**. Press **Left**, then **A** on **Eden Connect**. Choose **Join a room**, enter those three values and select **Join**.
 3. In the Rooms List, look for **Connected to** and the member count. Select the host’s in-game lobby and request entry. Once the host approves, pick a fighter and ready up. The host starts with **L+R**.
 
-The keyboard masks passwords and accepts up to **32 characters**. An incorrect entry shows **Wrong password** in the Rooms List. Press **B** to return to the dashboard and retry. The plugin remembers the last successful address and port.
+The address uses a number pad with a period, and the port uses digits. The full keyboard masks passwords and accepts up to **32 characters**. An incorrect entry shows **Wrong password** in the Rooms List. Press **B** to return to the dashboard and retry. The plugin remembers the last successful address and port.
 
 ## Host on Switch
 

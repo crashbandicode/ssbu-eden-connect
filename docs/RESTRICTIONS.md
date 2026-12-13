@@ -5,4 +5,5 @@
 | LW-SCOPE | Submit arms a selection for deliberate Local Wireless entry. Other destinations discard it. Online rejects Join and Host. | Wi-Fi safety and entry rulings, 2026-12-13 00:36 and 01:43 UTC |
 | NATIVE-GUARD | Unsupported game code or layout leaves native behavior in control. A missing required import makes its role unavailable. | Host import ruling, 2026-12-12 21:36 UTC and approved phase 4 plan |
 | KEYBOARD | Entry uses the native software keyboard. If its worker or applet cannot open, the form reports the failure and preserves the field. | Normal keyboard path ruling, 2026-12-12 23:50 UTC |
+| PRIVATE-MIGRATION | Losing the upstream host ends the local match room. Private LDN migration is unavailable in Eden rooms. | Post-match host-loss ruling, 2026-12-13 |
 | ROOM-ADMISSION | Join reports the room host's admission decision, including a ban. | Accepted private room protocol plan and phase 1 admission proof |

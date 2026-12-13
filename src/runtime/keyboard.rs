@@ -24,6 +24,8 @@ impl Field {
 unsafe extern "C" {
     #[link_name="_ZN2nn5swkbd18MakePresetPasswordEPNS0_14KeyboardConfigE"]
     fn make_preset_password(config:*mut [u8;0x4d0]);
+    #[link_name="_ZN2nn5swkbd24SetLeftOptionalSymbolKeyEPNS0_14KeyboardConfigEDs"]
+    fn set_left_symbol(config:*mut [u8;0x4d0], symbol:u16);
 }
 pub(super) fn show_native(field:Field, initial: &str) -> KeyboardResult {
     let title=field.title();
@@ -56,6 +58,10 @@ pub(super) fn show_native(field:Field, initial: &str) -> KeyboardResult {
             make_preset_password(&mut arg.keyboard_config);
         } else {
             make_preset_default(&mut arg.keyboard_config);
+            arg.keyboard_config[..4].copy_from_slice(&1u32.to_le_bytes()); // Number pad.
+            if field == Field::Address {
+                set_left_symbol(&mut arg.keyboard_config, u16::from(b'.'));
+            }
         }
         // Keep `header` and `initial` alive until ShowKeyboard returns. The
         // setters take raw pointers and the binding does not say they copy.

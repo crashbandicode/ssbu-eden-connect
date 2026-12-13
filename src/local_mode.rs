@@ -123,6 +123,21 @@ pub fn disconnected_reply(import: usize, state: &std::sync::atomic::AtomicU32) -
     }
 }
 
+/// Eden rooms carry ordinary LDN networks. A private migration has no
+/// discoverable target, including while the outer Eden room is still live.
+pub fn private_or_policy_reply(
+    import: usize, state: crate::ldn::State, policy: impl FnOnce() -> usize,
+    empty_scan: impl FnOnce() -> Result<(), u32>,
+) -> u32 {
+    use crate::ldn::{State, BAD_STATE, CONNECTION_FAILED};
+    match import {
+        28 | 30 => CONNECTION_FAILED,
+        29 => empty_scan().err().unwrap_or(0),
+        31 if matches!(state, State::Created | State::AccessPoint) && policy() == 0 => 0,
+        _ => BAD_STATE,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,17 +166,38 @@ mod tests {
             owner.activate(epoch);
             assert!(owner.begin(owner.snapshot()));
             owner.initialized(epoch.into(), true);
-            for import in (0..15).chain(22..27) {
+            let ldn_imports = || (0..crate::imports::COUNT).filter(|&i|
+                crate::imports::site(i).symbol.to_bytes().starts_with(b"_ZN2nn3ldn"));
+            assert_eq!(ldn_imports().count(), 25); // All stateful 13.0.5 main LDN imports.
+            for import in ldn_imports() {
                 assert_eq!(sdk_route(import, owner.snapshot(), true, true), SdkRoute::Active);
             }
             owner.retire();
-            for import in (0..15).chain(22..27) {
+            for import in ldn_imports() {
                 assert_eq!(sdk_route(import, owner.snapshot(), false, true), SdkRoute::Disconnected);
             }
             owner.release();
-            assert_eq!(sdk_route(22, owner.snapshot(), false, false), SdkRoute::Native);
+            for import in ldn_imports() {
+                assert_eq!(sdk_route(import, owner.snapshot(), false, false), SdkRoute::Native);
+            }
         }
     }
+    #[test]
+    fn private_migration_after_station_exit_cannot_enter_the_native_sdk() {
+        use crate::ldn::{State, BAD_STATE, CONNECTION_FAILED};
+        let state = State::AccessPoint;
+        for i in [28, 30] {
+            assert_eq!(private_or_policy_reply(i, state, || panic!(), || panic!()), CONNECTION_FAILED);
+        }
+        let mut count = 7;
+        assert_eq!(private_or_policy_reply(29, state, || panic!(), || {count = 0; Ok(())}), 0);
+        assert_eq!(count, 0);
+        assert_eq!(private_or_policy_reply(29, state, || panic!(), || Err(BAD_STATE)), BAD_STATE);
+        assert_eq!(private_or_policy_reply(31, state, || 0, || panic!()), 0);
+        assert_eq!(private_or_policy_reply(31, state, || 1, || panic!()), BAD_STATE);
+        assert_eq!(private_or_policy_reply(32, state, || panic!(), || panic!()), BAD_STATE);
+    }
+
     #[test]
     fn open_and_transmit_require_the_same_local_wireless_visit() {
         let mode=LocalMode::new();

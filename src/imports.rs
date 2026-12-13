@@ -116,9 +116,21 @@ pub const HOST: [Import; 5] = [
     import!(0x39c0fc0,0x529f6c0,c"_ZN2nn3ldn14DestroyNetworkEv"),
 ];
 const POLL: Import = import!(0x39c0ec0,0x529f640,c"_ZN2nn2os18TryWaitSystemEventEPNS0_15SystemEventTypeE");
-pub const COUNT: usize = GUEST.len() + HOST.len() + 1;
+const PRIVATE_AND_POLICY: [Import; 5] = [
+    import!(0x39c1010,0x529f6e8,c"_ZN2nn3ldn20CreateNetworkPrivateERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_17SecurityParameterERKNS0_10UserConfigEiPKNS0_12AddressEntryE"),
+    import!(0x39c1020,0x529f6f0,c"_ZN2nn3ldn11ScanPrivateEPNS0_11NetworkInfoEPiiRKNS0_10ScanFilterEi"),
+    import!(0x39c1030,0x529f6f8,c"_ZN2nn3ldn14ConnectPrivateERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_17SecurityParameterERKNS0_10UserConfigEiNS0_13ConnectOptionE"),
+    import!(0x39c0f20,0x529f670,c"_ZN2nn3ldn22SetStationAcceptPolicyENS0_12AcceptPolicyE"),
+    import!(0x39c0f30,0x529f678,c"_ZN2nn3ldn6RejectENS0_11Ipv4AddressE"),
+];
+pub const COUNT: usize = GUEST.len() + HOST.len() + 1 + PRIVATE_AND_POLICY.len();
 pub fn site(i: usize) -> &'static Import {
-    if i == COUNT - 1 { &POLL } else if i < GUEST.len() { &GUEST[i] } else { &HOST[i-GUEST.len()] }
+    match i {
+        0..=21 => &GUEST[i],
+        22..=26 => &HOST[i - GUEST.len()],
+        27 => &POLL,
+        _ => &PRIVATE_AND_POLICY[i - 28],
+    }
 }
 pub fn all_qualified(qualified: &[bool; COUNT]) -> bool {
     qualified.iter().all(|&ok| ok)

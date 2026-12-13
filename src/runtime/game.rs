@@ -222,6 +222,11 @@ entry!(advertise, 24);
 entry!(create, 25);
 entry!(destroy, 26);
 entry!(try_wait_event, 27);
+entry!(create_private, 28);
+entry!(scan_private, 29);
+entry!(connect_private, 30);
+entry!(accept_policy, 31);
+entry!(reject, 32);
 pub(super) fn install() -> Result<(), &'static str> {
     use skyline::{
         hooks::{getRegionAddress, Region},
@@ -258,6 +263,7 @@ pub(super) fn install() -> Result<(), &'static str> {
         recv,
         errno_import,
         close, open_ap, close_ap, advertise, create, destroy, try_wait_event,
+        create_private, scan_private, connect_private, accept_policy, reject,
     ];
     ORIGINAL.set(orig.map(|v|v.map_or(0,|v|v.0))).map_err(|_|"duplicate install")?;
     IDLE_TARGETS.store(ORIGINAL.get().unwrap().as_ptr() as usize, Release);
@@ -322,6 +328,12 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
         return Outcome { value, native: 0 };
     }
     let route = crate::local_mode::sdk_route(i, word, admitted, local_scene::MODE.visit().is_some());
+    if i >= 28 && route != crate::local_mode::SdkRoute::Native {
+        let state = if i == 31 && admitted { ADMISSION.state(epoch) } else { crate::ldn::State::None };
+        let value = crate::local_mode::private_or_policy_reply(i, state, || get(0),
+            || unsafe { output(get(1), 0i32) });
+        return Outcome { value: value as usize, native: 0 };
+    }
     if route != crate::local_mode::SdkRoute::Active {
         if (16..=21).contains(&i) && i != 20 && BOOK.held() != 0 {
             if let Some(value) = sockets::retained(i, get(0) as i32) {
