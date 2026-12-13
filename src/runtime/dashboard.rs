@@ -19,7 +19,7 @@ const RIGHT:u64=(1<<14)|(1<<18);
 const DOWN:u64=(1<<15)|(1<<19);
 
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
-enum Page { #[default] Native, Button, Menu, Join, Host, Departing }
+enum Page { #[default] Native, Button, Menu, Join, Host, Returning, Departing }
 #[derive(Default)]
 struct Navigation {page:Page,index:usize,held:u64,controller:usize,visible:bool}
 static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,held:0,controller:0,visible:false});
@@ -210,6 +210,14 @@ unsafe fn frame(ctx:usize) {
     let mut stock=true;
     if nav.page==Page::Native {
         if selected.read()==3 && edge&LEFT!=0 && find(root,NAMES[0]).is_some(){CAPTURED_SELECTOR.store(selector,Ordering::Release);move_native_cursor(selector,-1);nav.page=Page::Button;stock=false;decided.write(-1);}
+    } else if nav.page==Page::Returning {
+        // The native dashboard treats Right as close. Return its input ownership
+        // on the release frame so the press that moved focus cannot close it.
+        stock=false;
+        if held&RIGHT==0 {
+            CAPTURED_SELECTOR.store(0,Ordering::Release);
+            nav.page=Page::Native;
+        }
     } else if nav.page==Page::Departing {
         // The native decision was already submitted; wait for the observed scene entry.
     } else if matches!(nav.page,Page::Host|Page::Join|Page::Menu) && edge&B!=0 {
@@ -219,8 +227,8 @@ unsafe fn frame(ctx:usize) {
         move_native_cursor(selector,3);CAPTURED_SELECTOR.store(0,Ordering::Release);
         nav.page=Page::Native;
     } else if nav.page==Page::Button && edge&RIGHT!=0 {
-        move_native_cursor(selector,3);CAPTURED_SELECTOR.store(0,Ordering::Release);
-        nav.page=Page::Native;
+        move_native_cursor(selector,3);stock=false;
+        nav.page=Page::Returning;
     } else {
         stock=false;
         decided.write(-1);
