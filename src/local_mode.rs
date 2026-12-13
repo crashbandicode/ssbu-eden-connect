@@ -112,6 +112,20 @@ mod tests {
     }
 
     #[test]
+    fn retirement_after_classification_cannot_forward_an_owned_socket() {
+        let visit=AtomicU64::new(12);
+        let admission=std::sync::atomic::AtomicU32::new(12);
+        let classified=admission.load(Acquire);
+        admission.store(0,Release);
+        assert_eq!(hook_visit(true,classified,false,&visit),Some(12));
+        let book=crate::socket_book::Book::new();book.admit(12);
+        let tag=book.open_with(12,||5,|_|panic!()).unwrap();
+        book.retire();
+        assert!(book.tail_refuses(18,0,tag.fd));
+        assert!(book.tail_refuses(15,crate::thread_gate::SOCKET_RETURN,0));
+    }
+
+    #[test]
     fn inactive_initialize_performs_no_visit_write() {
         for previous in [0,77] {
             let visit=AtomicU64::new(previous);

@@ -311,7 +311,11 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     if !ENABLED.load(Acquire) {
         return native();
     }
-    if !local_scene::active() || ADMISSION.epoch()==0 {
+    // Classify this call once. Retirement between two admission reads must
+    // never turn a call from an owned visit into an unqualified native call.
+    let active=local_scene::active();
+    let admission=ADMISSION.epoch();
+    if !active || admission==0 {
         let previous=visit();
         if previous==0 || local_scene::MODE.visit().is_none(){return native();}
         if i==0 || i==1 {
@@ -339,7 +343,7 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
         return Outcome{value:rc as usize,native:0};
     }
     let Some(epoch) = crate::local_mode::hook_visit(
-        local_scene::active(), ADMISSION.epoch(), i == 0, &VISIT
+        active, admission, i == 0, &VISIT
     ) else { return native(); };
     if i>=22 && HOST_EPOCH.load(Acquire)!=epoch { return native(); }
     let pc = get(6).wrapping_sub(BASE.load(Acquire));

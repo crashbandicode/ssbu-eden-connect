@@ -58,7 +58,8 @@ pub(super) unsafe fn call(
         {
             return None;
         }
-        if !THREADS.station_call(pc,thread()) || !in_network(){return None;}
+        if !in_network(){return Some(fail(107));}
+        if !THREADS.station_call(pc,thread()){return None;}
         if BOOK.tag().is_some(){return Some(fail(24));}
         if !ADMISSION.session().is_some_and(|(id,_)|u64::from(id.get())==epoch){return Some(fail(107));}
         let original: unsafe extern "C" fn(i32, i32, i32) -> i32 =
