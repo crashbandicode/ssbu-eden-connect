@@ -1,6 +1,7 @@
 //! Switch transport, station worker and guarded main-import adapter.
 mod game;
 mod dashboard_asset;
+mod dashboard;
 mod keyboard;
 mod editor;
 mod local_scene;
@@ -540,7 +541,7 @@ fn install() {
         return;
     }
     if !local_scene::install() { event("local wireless scene guard unavailable"); }
-    if dashboard_asset::register().is_none() { event("dashboard resource service unavailable"); }
+    if dashboard_asset::register().is_some() { dashboard::install(); } else { event("dashboard resource service unavailable"); }
     match fs::remove_file(CMD) {
         Ok(()) => (),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
