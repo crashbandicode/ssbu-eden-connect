@@ -7,7 +7,7 @@ pub struct NoticeEvent {
 }
 
 impl NoticeEvent {
-    pub const fn new() -> Self {
+    pub const fn empty() -> Self {
         Self { reader: AtomicUsize::new(0), pending: AtomicBool::new(false) }
     }
 
@@ -48,7 +48,7 @@ mod tests {
     use super::*;
     #[test]
     fn only_attached_reader_consumes_a_coalesced_wake() {
-        let event = NoticeEvent::new();
+        let event = NoticeEvent::empty();
         event.signal();
         event.reader.store(17, Ordering::Release);
         event.signal();

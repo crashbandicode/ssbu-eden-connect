@@ -35,7 +35,7 @@ static BOOK:crate::socket_book::Book=crate::socket_book::Book::new();
 static OUTBOX:std::sync::OnceLock<crate::outbox::Writer>=std::sync::OnceLock::new();
 static INCOMING:std::sync::OnceLock<crate::incoming::Incoming>=std::sync::OnceLock::new();
 use std::num::NonZeroU32;
-static STATE_EVENT: crate::state_event::NoticeEvent = crate::state_event::NoticeEvent::new();
+static STATE_EVENT: crate::state_event::NoticeEvent = crate::state_event::NoticeEvent::empty();
 struct Notice {
     epoch:NonZeroU32,
     last:Option<crate::ldn::Network>,
