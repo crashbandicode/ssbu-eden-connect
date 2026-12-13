@@ -16,15 +16,26 @@ Palutena hosts and Pyra joins through stock Direct Connect. Both seats reported 
 
 Two plugin seats also completed a one-stock match on `9a5b7ebc`. Both recorded the same result and returned to the room. Measured peak Rust heap was 1,123,828 bytes for the host and 1,107,336 for the guest. [Validation record](VALIDATION.md)
 
+### Join or host from Smash
+
+Open the dashboard on the Main Menu and highlight Local Wireless. Press Left for Eden Connect, then A. Choose **Join a room** to enter the host’s IPv4 address, UDP port and room password. Choose **Host a room** to set the port and password for a stock Eden guest using Direct Connect. The keyboard masks the password, which starts empty each time you edit it. Eden Connect remembers only the most recent successfully joined address and port.
+
+Submitting the form takes effect when Smash enters Local Wireless. The host creates the in-game lobby and approves the challenger. The room status shows the endpoint and member count. On the Rooms List or in the Waiting Room, click and release the right stick by itself to leave. The shortcut is inactive in matches and on results.
+
+Guests on another network need the host’s public IPv4 address and chosen UDP port. Forward that UDP port on the router to the console’s displayed LAN address. A carrier-grade NAT can prevent inbound hosting. Switch hardware and WAN play are untested.
+
 ### Automation entry
-Enter Local Wireless before sending a room command. After the install line in `sd:/ultimate/eden-connect/events.log`, atomically rename one complete UTF-8 file to `sd:/ultimate/eden-connect/command.txt`. Use `join <IPv4> <port> <password>` or `leave`. The remainder of the join line is the password, including spaces. The worker removes the file before acting; wait for the outcome before publishing another. An old command at startup is discarded. Use `host <port> <password>` to open a room. A stock Eden guest can join through Direct Connect using that port and password. In Local Wireless, create the lobby and approve the guest’s request. Guests outside your home network need the host’s UDP port forwarded on the router. The recorded runs used a single XPS. Only the most recent admitted endpoint is written to `last-host.txt`; it is never an automatic join instruction. Use a unique room password: the Eden v1 protocol does not encrypt it.
+
+After the install line appears in `sd:/ultimate/eden-connect/events.log`, atomically rename one complete UTF-8 file to `sd:/ultimate/eden-connect/command.txt`. Use `join <IPv4> <port> <password>`, `host <port> <password>`, or `leave`. The remainder of a Join or Host line is the password, including spaces. The worker removes the file before acting. Wait for its outcome before publishing another. Startup discards a stale command.
+
+On the Main Menu, highlight the native Local Wireless dashboard row, issue Join or Host, then press A after `pending: enter local wireless`. From the stock Rooms List, the command reports `pending: re-enter local wireless`. Return to Main and deliberately re-enter through the native Local Wireless row. The pending selection stays in memory. Cancel, a different destination, a new command, or closing the game discards it.
 
 ### Wi-Fi safe
 
-Eden Connect limits its room transport to a player-initiated Local Wireless visit. Outside that mode, Join and Host are refused. Without an active room, the socket and wireless imports call the original SDK functions. Leaving Local Wireless ends game traffic immediately. During shutdown the room worker may send a final disconnect to existing peers and must close the port within one second, or immediately on entry to Online. The owned-seat Quickplay comparison for this change is pending. Switch hardware and WAN play are untested.
+Eden Connect opens a room socket only after a deliberate entry into Local Wireless. Ordinary entry uses the stock radio. Without an active session, the socket and wireless hooks pass calls directly to the SDK. Online refuses a room command. Leaving Local Wireless revokes game traffic immediately. The worker may send a final room disconnect to existing peers, then closes the socket within one second or immediately on entry to Online. The owned-seat Quickplay comparison for this change is pending.
 
 ### Security notes
-The Switch software keyboard supports masked password entry. In Eden, enabling applet debug logging can write submitted keyboard text to the emulator’s own log. Other plugins that call nn::ldn directly see the real radio. Switch hardware and WAN play are untested.
+The Switch software keyboard supports masked password entry. In Eden, enabling applet debug logging can write submitted keyboard text to the emulator’s own log. Other plugins that call nn::ldn directly see the real radio.
 
 Anyone who has the room password can send traffic to the other members. A stock Eden host checks the password for normal Join, but does not check that every sender of game traffic joined the room or owns the source address it claims. Guests cannot verify who sent a packet. Use a unique password, share it only with the people you play with, and do not rely on it to filter hostile traffic.
 
