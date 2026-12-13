@@ -16,7 +16,9 @@ pub(in crate::runtime) fn terminate(){
     // Worker only: includes a ticket already removed from SPARE whose action
     // has not yet made it into a FIFO slot. Dispatch rechecks after arming.
     for t in TICKETS.lock().unwrap().iter(){t.cancel();}
-    STATE_EVENT.signal();
+    if local_scene::MODE.visit().is_some() && visit() != 0 {
+        STATE_EVENT.signal();
+    }
 }
 enum Data{
     Plain, Advert([u8;384],usize), Create([u8;32],[u8;68],[u8;48]),
@@ -171,14 +173,12 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session,exit:&mut crate
         if let Err(rc)=rc{event(&format!("control_action_failed import={} rc={rc:#x}",action.index));return Err("control_error");}
         if matches!(action.index,9|12|23|26){exit.observe(epoch,action.index,previous,super::super::dashboard::tick());}
         // Drain destroys and syncs before a later action can reuse their slots.
-        if matches!(client,Session::Host(..)){
-            let mut sent=true;
-            l.service.worker.control.host_updates(|m|{
-                let mut buf=[0;15+0x480];
-                if let Some(n)=m.write(&mut buf){sent &=client.send_room(&buf[..n]);}
-            });
-            if !sent {return Err("send_failed");}
-        }
+        let mut sent=true;
+        l.service.worker.control.host_updates(|m|{
+            let mut buf=[0;15+0x480];
+            if let Some(n)=m.write(&mut buf){sent &=client.send_room(&buf[..n]);}
+        });
+        if !sent {return Err("send_failed");}
         l.observe();
         if CONTROL_FAILED.load(Relaxed){return Err("control_error");}
         if let Some((id,t,rc))=created{

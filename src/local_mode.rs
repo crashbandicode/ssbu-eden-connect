@@ -96,6 +96,18 @@ impl Ownership {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum SdkRoute { Native, Active, Disconnected }
+
+/// Transport role never selects an SDK implementation. Both participants
+/// can change between station and access point within the same game visit.
+pub fn sdk_route(index: usize, word: u64, admitted: bool, local: bool) -> SdkRoute {
+    let owned = Ownership::visit(word) != 0;
+    if admitted && (owned || index == 0) { SdkRoute::Active }
+    else if local && owned { SdkRoute::Disconnected }
+    else { SdkRoute::Native }
+}
+
 /// The virtual SDK remains initialized while its room is disconnected.
 pub fn disconnected_reply(import: usize, state: &std::sync::atomic::AtomicU32) -> u32 {
     use crate::ldn::{State, BAD_STATE, CONNECTION_FAILED};
@@ -105,8 +117,8 @@ pub fn disconnected_reply(import: usize, state: &std::sync::atomic::AtomicU32) -
         6 => 2, // nn::ldn::DisconnectReason::DisconnectedBySystem
         8 | 12 => {state.store(State::Station as u32,Release);0}
         9 | 23 => {state.store(State::Initialized as u32,Release);0}
-        22 | 26 => {state.store(State::AccessPoint as u32,Release);0}
-        11 | 25 => CONNECTION_FAILED,
+        26 => {state.store(State::AccessPoint as u32,Release);0}
+        11 | 22 | 25 => CONNECTION_FAILED,
         _ => BAD_STATE,
     }
 }
@@ -119,15 +131,37 @@ mod tests {
     fn lost_room_cannot_create_or_join_and_can_close_both_roles() {
         use crate::ldn::{State, CONNECTION_FAILED};
         let state=std::sync::atomic::AtomicU32::new(State::Station as u32);
-        for (open,close,role,connect) in [(8,9,State::Station,11),(22,23,State::AccessPoint,25)] {
-            assert_eq!(disconnected_reply(open,&state),0);
-            assert_eq!(disconnected_reply(2,&state),role as u32);
-            assert_eq!(disconnected_reply(connect,&state),CONNECTION_FAILED);
-            assert_eq!(disconnected_reply(close,&state),0);
-            assert_eq!(disconnected_reply(2,&state),State::Initialized as u32);
+        assert_eq!(disconnected_reply(8, &state), 0);
+        for i in [11, 22, 25] {
+            assert_eq!(disconnected_reply(i, &state), CONNECTION_FAILED);
+            assert_eq!(disconnected_reply(2, &state), State::Station as u32);
+        }
+        for close in [9, 23] {
+            assert_eq!(disconnected_reply(close, &state), 0);
+            assert_eq!(disconnected_reply(2, &state), State::Initialized as u32);
         }
     }
 
+    #[test]
+    fn all_ldn_imports_follow_the_virtual_visit_for_both_transport_roles() {
+        use crate::model::Command;
+        for command in [Command::Host(24872, ""), Command::Join("192.0.2.1:24872".parse().unwrap(), "")] {
+            let owner = Ownership::new();
+            let epoch = match command { Command::Host(..) => 1, Command::Join(..) => 2, Command::Leave => unreachable!() };
+            owner.activate(epoch);
+            assert!(owner.begin(owner.snapshot()));
+            owner.initialized(epoch.into(), true);
+            for import in (0..15).chain(22..27) {
+                assert_eq!(sdk_route(import, owner.snapshot(), true, true), SdkRoute::Active);
+            }
+            owner.retire();
+            for import in (0..15).chain(22..27) {
+                assert_eq!(sdk_route(import, owner.snapshot(), false, true), SdkRoute::Disconnected);
+            }
+            owner.release();
+            assert_eq!(sdk_route(22, owner.snapshot(), false, false), SdkRoute::Native);
+        }
+    }
     #[test]
     fn open_and_transmit_require_the_same_local_wireless_visit() {
         let mode=LocalMode::new();

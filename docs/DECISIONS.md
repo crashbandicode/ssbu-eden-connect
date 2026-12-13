@@ -5,3 +5,5 @@ On successful Local Wireless host admission the room worker sends an RFC 5389 Bi
 The response must come from the queried endpoint and match the random 96-bit transaction. The status shows the observed IPv4 and the chosen listening port. A router can map an outbound packet to a different port without forwarding inbound guests. The user retains control of forwarding. The public endpoint is display-only.
 
 The first line of last-host.txt keeps the last joined IPv4 endpoint. The optional second line stores host_port after successful host admission. Missing or invalid host ports default to 24872.
+
+Both room roles can use either Local Wireless station or access-point calls. They qualify the same main imports and dispatch through the same virtual LDN state. After room loss, opening an access point or creating its network returns the existing connection-failed result. A newly opened form starts disconnected.

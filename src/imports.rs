@@ -120,19 +120,8 @@ pub const COUNT: usize = GUEST.len() + HOST.len() + 1;
 pub fn site(i: usize) -> &'static Import {
     if i == COUNT - 1 { &POLL } else if i < GUEST.len() { &GUEST[i] } else { &HOST[i-GUEST.len()] }
 }
-pub const GUEST_ROLE: u8 = 1;
-pub const HOST_ROLE: u8 = 2;
-pub fn roles(i: usize) -> u8 {
-    match i {
-        11 | 12 => GUEST_ROLE,
-        22..=26 => HOST_ROLE,
-        _ => GUEST_ROLE | HOST_ROLE,
-    }
-}
-pub fn qualified_roles(qualified: &[bool; COUNT]) -> u8 {
-    qualified.iter().enumerate().fold(GUEST_ROLE | HOST_ROLE, |mask,(i,&ok)| {
-        if ok {mask} else {mask & !roles(i)}
-    })
+pub fn all_qualified(qualified: &[bool; COUNT]) -> bool {
+    qualified.iter().all(|&ok| ok)
 }
 // SHA-256 of each 64-byte stock window starting at its BL instruction.
 // The first field binds a caller failure to the same role set as its import.
@@ -184,17 +173,13 @@ pub fn qualify(site: &Import) -> Result<(usize, usize), Rejected> {
 mod tests {
     use super::*;
     #[test]
-    fn refused_host_import_preserves_guest() {
-        for i in GUEST.len()..GUEST.len()+HOST.len() {
-            let mut good=[true;COUNT];good[i]=false;
-            assert_eq!(qualified_roles(&good),GUEST_ROLE);
-        }
-    }
-    #[test]
-    fn refused_guest_only_import_preserves_host() {
-        for i in [11,12] {
-            let mut good=[true;COUNT];good[i]=false;
-            assert_eq!(qualified_roles(&good),HOST_ROLE);
+    fn either_transport_role_requires_every_import() {
+        let mut ready = [true; COUNT];
+        assert!(all_qualified(&ready));
+        for i in 0..COUNT {
+            ready[i] = false;
+            assert!(!all_qualified(&ready));
+            ready[i] = true;
         }
     }
     /// Replay input is extracted from the owned 13.0.5 main and SDK, never

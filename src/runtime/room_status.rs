@@ -60,7 +60,6 @@ fn members(count: usize) -> &'static str {
     if count == 1 { "member" } else { "members" }
 }
 
-pub(super) fn left() -> bool { LINE.try_lock().is_ok_and(|g|g.0==Status::Left) }
 
 pub(super) fn line() -> Option<[u8; 96]> {
     let visit=super::local_scene::MODE.visit()?;

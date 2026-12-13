@@ -9,7 +9,7 @@ use crate::{
 use std::{
     ptr::NonNull,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*},
+        atomic::{AtomicBool, AtomicUsize, Ordering::*},
         Mutex, OnceLock,
     },
 };
@@ -47,13 +47,11 @@ static REFUSED: AtomicBool = AtomicBool::new(false);
 static LOGGED: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static HOST_EPOCH: AtomicU64 = AtomicU64::new(0);
-static ROLES: AtomicUsize = AtomicUsize::new(0);
-pub(super) fn available(role: u8) -> bool { ROLES.load(Acquire) & usize::from(role) != 0 }
+pub(super) fn available() -> bool { ENABLED.load(Acquire) }
 // Nonzero points to the immutable SDK table. Idle entry stubs preserve LR and
 // every game argument and branch directly, without a frame or Rust dispatch.
 static IDLE_TARGETS: AtomicUsize = AtomicUsize::new(0);
-pub(super) fn release_scene() { OWNER.release(); }
+pub(super) fn release_scene() { OWNER.release(); STATE_EVENT.begin(); }
 pub(super) fn activate(epoch: NonZeroU32) {
     if local_scene::active() { STATE_EVENT.begin(); OWNER.activate(epoch.get()); }
 }
@@ -73,7 +71,6 @@ pub(super) fn admit(epoch: NonZeroU32, ip: Ip, notice: Notice) {
         notice,
     }));
 }
-pub(super) fn set_role(epoch:NonZeroU32,host:bool){HOST_EPOCH.store(if host {epoch.get().into()}else{0},Release);}
 pub(super) fn warm(){drop(LIVE.lock().unwrap());}
 pub(super) fn retire() {
     OWNER.retire();
@@ -132,12 +129,10 @@ pub(super) fn service(client: &mut Session,rx:&mut crate::action_queue::Consumer
         l.complete(Instant::now());
         l.observe();
         if CONTROL_FAILED.load(Relaxed){return Err("control_error");}
-        if matches!(client,Session::Host(..)){
-            l.service.worker.control.host_updates(|message|{
-                let mut buf=[0;15+0x480];
-                if let Some(len)=message.write(&mut buf){host_updates.push(buf[..len].to_vec());}
-            });
-        }
+        l.service.worker.control.host_updates(|message|{
+            let mut buf=[0;15+0x480];
+            if let Some(len)=message.write(&mut buf){host_updates.push(buf[..len].to_vec());}
+        });
 
         l.service.take_wire().map(|wire| (u64::from(l.epoch.get()), wire))
     };
@@ -233,14 +228,13 @@ pub(super) fn install() -> Result<(), &'static str> {
         patching::Patch,
     };
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
-    use crate::imports::{self, COUNT, GUEST_ROLE, HOST_ROLE};
+    use crate::imports::{self, COUNT};
     let orig = std::array::from_fn::<_, COUNT, _>(|i| {
         let site=imports::site(i);
         if !imports::callers(i,base){event(&format!("guard caller import={:?}",site.symbol));return None;}
         imports::qualify(site).map_err(|why| event(&format!("guard import={:?} plt={:#x} slot={:#x} main={base:#x} {why:x?}",site.symbol,site.plt,site.slot))).ok()
     });
-    let mut roles=imports::qualified_roles(&orig.map(|v|v.is_some()));
-    if roles==0 { return Err("unavailable: guard"); }
+    if !imports::all_qualified(&orig.map(|v|v.is_some())) { return Err("unavailable: guard"); }
     let funcs: [unsafe extern "C" fn(); COUNT] = [
         init,
         fini,
@@ -268,30 +262,23 @@ pub(super) fn install() -> Result<(), &'static str> {
     ORIGINAL.set(orig.map(|v|v.map_or(0,|v|v.0))).map_err(|_|"duplicate install")?;
     IDLE_TARGETS.store(ORIGINAL.get().unwrap().as_ptr() as usize, Release);
     BASE.store(base, Release);
-    for group in [GUEST_ROLE | HOST_ROLE, GUEST_ROLE, HOST_ROLE] {
-        if roles & group == 0 { continue; }
-        let mut installed=Vec::new();
-        for i in (0..COUNT).filter(|&i|imports::roles(i)==group) {
-            let site=imports::site(i);
-            let previous=orig[i].unwrap().1;
-            let target=(base+site.slot) as *const usize;
-            if imports::callers(i,base) && unsafe {target.read_volatile()} == previous {
-                installed.push(i);
-                if Patch::in_text(site.slot).data(funcs[i] as usize).is_ok()
-                    && unsafe {target.read_volatile()} == funcs[i] as usize {continue}
+    // A transport guest can become an LDN access point between matches.
+    // Install the complete SDK surface as one transaction for either role.
+    for (i, function) in funcs.iter().enumerate() {
+        let site = imports::site(i);
+        let before = orig[i].unwrap().1;
+        let slot = (base + site.slot) as *const usize;
+        if imports::callers(i, base) && unsafe { slot.read_volatile() } == before
+            && Patch::in_text(site.slot).data(*function as usize).is_ok()
+            && unsafe { slot.read_volatile() } == *function as usize { continue; }
+        for j in (0..=i).rev() {
+            let old = imports::site(j).slot;
+            if unsafe { ((base + old) as *const usize).read_volatile() } == funcs[j] as usize {
+                let _ = Patch::in_text(old).data(orig[j].unwrap().1);
             }
-            roles &= !group;
-            for j in installed.into_iter().rev() {
-                let slot=imports::site(j).slot;
-                if unsafe {((base+slot) as *const usize).read_volatile()} == funcs[j] as usize {
-                    let _=Patch::in_text(slot).data(orig[j].unwrap().1);
-                }
-            }
-            break;
         }
+        return Err("unavailable: guard");
     }
-    if roles==0 { return Err("unavailable: guard"); }
-    ROLES.store(roles.into(), Release);
     ENABLED.store(true, Release);
     Ok(())
 }
@@ -317,7 +304,7 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     let epoch = word >> 32;
     let admitted = active && Ownership::admitted(word) && u64::from(ADMISSION.epoch()) == epoch;
     if i == 27 {
-        if active && previous != 0 {
+        if local_scene::MODE.visit().is_some() && previous != 0 {
             if let Some(signaled) = STATE_EVENT.poll(get(0)) {
                 return Outcome { value: usize::from(signaled), native: 0 };
             }
@@ -334,14 +321,14 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
         }, sockets::disconnected) {
         return Outcome { value, native: 0 };
     }
-    if !admitted || previous == 0 && i != 0 {
-        let tail = previous != 0 && local_scene::MODE.visit().is_some();
+    let route = crate::local_mode::sdk_route(i, word, admitted, local_scene::MODE.visit().is_some());
+    if route != crate::local_mode::SdkRoute::Active {
         if (16..=21).contains(&i) && i != 20 && BOOK.held() != 0 {
             if let Some(value) = sockets::retained(i, get(0) as i32) {
                 return Outcome { value, native: 0 };
             }
         }
-        if !tail { return native(); }
+        if route == crate::local_mode::SdkRoute::Native { return native(); }
         if i==0 || i==1 {
             OWNER.finalize(previous);
             THREADS.reset();
@@ -369,7 +356,6 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     if initializing && !OWNER.begin(word) {
         return Outcome { value: CONNECTION_FAILED as usize, native: 0 };
     }
-    if i>=22 && HOST_EPOCH.load(Acquire)!=epoch { return native(); }
     let pc = get(6).wrapping_sub(BASE.load(Acquire));
     if (15..=21).contains(&i) {
         let outcome = unsafe { sockets::call(i, epoch, pc, &get) };

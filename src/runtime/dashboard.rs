@@ -132,7 +132,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     if let Some(status)=find(root,c"eden_form_status"){
         let on_form=matches!(nav.page,Page::Host|Page::Join);
         show(status,on_form);
-        if on_form {paint_text(status,if super::room_status::left() {"Left the room"} else {"Not connected"},false);}
+        if on_form {paint_text(status,"Not connected",false);}
     }
     let labels=editor::labels().unwrap_or_default();
     for (i,&name) in NAMES.iter().enumerate().skip(1) {

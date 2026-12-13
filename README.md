@@ -35,7 +35,7 @@ The keyboard masks passwords and accepts up to **32 characters**. An incorrect e
 <details>
 <summary>Network limits, testing and build</summary>
 
-Both directions reached matching results on a physical Switch and Eden over LAN. WAN play is untested. Guests outside the host’s network need its public IPv4 address and the chosen UDP port forwarded to the host’s LAN address. Carrier-grade NAT can prevent inbound hosting. Only when you start hosting, the plugin asks `stun.cloudflare.com:3478` for your public IPv4, with `stun.l.google.com:19302` as fallback. **Public IP: unavailable** means neither answered in time. Hosting still works. The displayed port is always the one you selected.
+Both directions reached matching results on a physical Switch and Eden over LAN. The operator also hosted and joined over the internet on v0.1.0. Guests outside the host’s network need its public IPv4 address and the chosen UDP port forwarded to the host’s LAN address. Carrier-grade NAT can prevent inbound hosting. Only when you start hosting, the plugin asks `stun.cloudflare.com:3478` for your public IPv4, with `stun.l.google.com:19302` as fallback. **Public IP: unavailable** means neither answered in time. Hosting still works. The displayed port is always the one you selected.
 
 Play with people you trust. A room password controls normal admission. Room traffic does not authenticate every sender. Eden’s own applet debug logs can record keyboard input if enabled. Other plugins reading `nn::ldn` directly see the real radio.
 

@@ -66,12 +66,8 @@ impl Notice {
         STATE_EVENT.signal();
     }
 }
-impl Drop for Notice {
-    fn drop(&mut self) {
-
-        STATE_EVENT.signal();
-    }
-}
+// Admission retirement posts the disconnect wake. Dropping the worker's
+// snapshot later must not create a new wake for a released game event.
 const NONBLOCK: i32 = 0x80; // Horizon MSG_DONTWAIT
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 // Only the single room worker opens and services a transport. A terminal
@@ -309,7 +305,7 @@ fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_hos
         Command::Join(to, pw) => {
             // restriction: LW-SCOPE
             let Some(visit)=local_scene::MODE.visit() else {room_error("unavailable: not in local wireless");return;};
-            if !game::available(crate::imports::GUEST_ROLE){room_error("unavailable: guard");return;}
+            if !game::available(){room_error("unavailable: guard");return;}
             game::actions::terminate();
             game::retire();
             room_status::publish(Status::Connecting(to));
@@ -338,7 +334,7 @@ fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_hos
         Command::Host(port, pw) => {
             // restriction: LW-SCOPE
             let Some(visit)=local_scene::MODE.visit() else {room_error("unavailable: not in local wireless");return;};
-            if !game::available(crate::imports::HOST_ROLE){room_error("unavailable: guard");return;}
+            if !game::available(){room_error("unavailable: guard");return;}
             game::actions::terminate();
             game::retire();
             if let Some(mut old)=session.take(){old.leave();}
@@ -503,7 +499,6 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         if let Some(id) = epoch.checked_add(1).and_then(NonZeroU32::new) {
                             epoch = id.get();
                             counts = [0;2];
-                            game::set_role(id,matches!(c,Session::Host(..)));
                             game::admit(id, ip.octets(), Notice::new(id));
                             if ADMISSION.admit(id, ip.octets()) {
                                 game::activate(id);

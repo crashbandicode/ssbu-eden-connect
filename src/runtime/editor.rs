@@ -214,6 +214,7 @@ impl Editor {
         match request as u8 {
             n if n==Action::HostForm as u8 || n==Action::JoinForm as u8 => {
                 erase(&mut self.password);
+                room_status::publish(room_status::Status::Idle);
                 self.hosting=n==Action::HostForm as u8;
                 let last = last_session().unwrap_or_else(|_| crate::last_session::LastSession::parse(""));
                 self.ip = if self.hosting { room_status::lan_address() } else { last.join.map(|s| *s.ip()) };
@@ -225,6 +226,7 @@ impl Editor {
             n if n==Action::Password as u8 =>self.edit(Field::Password),
             n if n==Action::Submit as u8 => {
                 if !self.hosting && self.ip.is_none() {self.publish("Enter an IPv4 address");return;}
+                room_status::publish(room_status::Status::Pending);
                 self.submitted=true;
                 SUBMITTED.store(visit,Ordering::Release);
             }
