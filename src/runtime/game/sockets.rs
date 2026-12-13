@@ -9,6 +9,11 @@ fn fail(e: i32) -> usize {
     usize::MAX
 }
 pub(super) fn disconnected() -> usize { fail(107) }
+pub(super) unsafe fn native_open(domain: i32, ty: i32, protocol: i32) -> i32 {
+    let open: unsafe extern "C" fn(i32, i32, i32) -> i32 =
+        unsafe { std::mem::transmute(ORIGINAL.get().unwrap()[15]) };
+    BOOK.native_open(|| unsafe { open(domain, ty, protocol) })
+}
 fn close_owned(fd: i32) -> Option<usize> {
     let close: unsafe extern "C" fn(i32) -> i32 =
         unsafe { std::mem::transmute(ORIGINAL.get()?[21]) };
@@ -65,7 +70,7 @@ pub(super) unsafe fn call(
         let original: unsafe extern "C" fn(i32, i32, i32) -> i32 =
             unsafe { std::mem::transmute(ORIGINAL.get()?[15]) };
         let close:unsafe extern "C" fn(i32)->i32=unsafe{std::mem::transmute(ORIGINAL.get()?[21])};
-        return Some(match BOOK.open_with(epoch,||unsafe{original(2,2,17)},|fd|{unsafe{close(fd)};}) {
+        return Some(match BOOK.open_with(epoch,||unsafe{original(2,2,17)},|fd|unsafe{close(fd)}) {
             Ok(tag)=>tag.fd as usize,Err(0)=>usize::MAX,Err(errno)=>fail(errno),
         });
     }

@@ -31,12 +31,14 @@ pub struct Ownership(AtomicU64);
 const LIVE: u64 = 1;
 const INITIALIZING: u64 = 2;
 const OWNED: u64 = 4;
+// Keep dispatch virtual until the initializer returns, even if Finalize won.
+const FINALIZED_CLAIM: u64 = INITIALIZING | OWNED;
 
 impl Ownership {
     pub const fn new() -> Self { Self(AtomicU64::new(0)) }
     pub fn snapshot(&self) -> u64 { self.0.load(Acquire) }
     pub fn admitted(word: u64) -> bool { word & LIVE != 0 }
-    pub fn visit(word: u64) -> u64 { if word & OWNED != 0 { word >> 32 } else { 0 } }
+    pub fn visit(word: u64) -> u64 { if word & (INITIALIZING | OWNED) != 0 { word >> 32 } else { 0 } }
     pub fn activate(&self, epoch: u32) {
         let word = self.snapshot();
         if word & 7 == 0 {
@@ -55,17 +57,43 @@ impl Ownership {
             word, word | INITIALIZING, AcqRel, Acquire
         ).is_ok()
     }
-    fn finish(&self, epoch: u64, from: u64, to: u64) {
+    fn finish(&self, epoch: u64, from: u64, to: u64) -> bool {
         // Only retirement can change this epoch's admission bit mid-call.
         for live in [LIVE, 0] {
             let base = epoch << 32 | live;
-            if self.0.compare_exchange(base | from, base | to, AcqRel, Acquire).is_ok() { break; }
+            if self.0.compare_exchange(base | from, base | to, AcqRel, Acquire).is_ok() { return true; }
         }
+        false
     }
     pub fn initialized(&self, epoch: u64, success: bool) {
-        self.finish(epoch, INITIALIZING, if success { OWNED } else { 0 });
+        if !self.finish(epoch, INITIALIZING, if success { OWNED } else { 0 }) {
+            self.finish(epoch, FINALIZED_CLAIM, 0);
+        }
     }
-    pub fn finalize(&self, epoch: u64) { self.finish(epoch, OWNED, 0); }
+    pub fn finalize(&self, epoch: u64) {
+        if !self.finish(epoch, INITIALIZING, FINALIZED_CLAIM) {
+            self.finish(epoch, OWNED, 0);
+        }
+    }
+
+    /// This decision runs before both the active and disconnected dispatch paths.
+    pub fn claimed_reply(&self, word: u64, index: usize, gameplay_open: impl FnOnce() -> bool,
+        state: impl FnOnce() -> u32, finalize: impl FnOnce() -> u32,
+        disconnected: impl FnOnce() -> usize) -> Option<usize> {
+        if word & INITIALIZING == 0 { return None; }
+        Some(match index {
+            0 => crate::ldn::CONNECTION_FAILED as usize,
+            1 => {
+                let rc = if word & OWNED == 0 { finalize() } else { 0 };
+                self.finalize(word >> 32);
+                rc as usize
+            }
+            2 => state() as usize,
+            15 if gameplay_open() => disconnected(),
+            15..=21 => return None, // Other fds retain their ordinary attribution.
+            _ => crate::ldn::BAD_STATE as usize,
+        })
+    }
 }
 
 /// The virtual SDK remains initialized while its room is disconnected.
@@ -140,11 +168,20 @@ mod tests {
         owner.activate(9);
         assert!(owner.begin(owner.snapshot()));
         owner.retire(); // Action committed, Initialize has not returned yet.
+        for (index, expected) in [(2, 3), (15, usize::MAX), (0, crate::ldn::CONNECTION_FAILED as usize),
+                                  (1, 0), (0, crate::ldn::CONNECTION_FAILED as usize)] {
+            assert_eq!(owner.claimed_reply(owner.snapshot(), index, || true, || 3, || 0,
+                                           || usize::MAX), Some(expected));
+        }
         assert_ne!(owner.snapshot() & 7, 0);
         owner.initialized(9, true);
-        assert_eq!(Ownership::visit(owner.snapshot()), 9);
-        owner.finalize(9);
-        assert_eq!(owner.snapshot() & 7, 0);
+        assert_eq!(owner.snapshot() & 7, 0); // Finalize cannot be undone by the late finish.
+        owner.activate(12);
+        assert!(owner.begin(owner.snapshot()));
+        owner.retire();
+        owner.initialized(12, true);
+        assert_eq!(Ownership::visit(owner.snapshot()), 12);
+        owner.finalize(12);
         owner.activate(10);
         let stale = owner.snapshot();
         owner.retire();

@@ -11,7 +11,7 @@ impl Book {
     pub const fn new()->Self{Self{held:AtomicU32::new(0),descriptors:[const { AtomicU64::new(0) }; 4],current:AtomicU64::new(0),serial:AtomicU32::new(0),options:AtomicU64::new(0),owner:AtomicU64::new(0)}}
     fn idle(session:u64)->u64{(session<<32)|u64::from(u32::MAX)}
     pub fn admit(&self,session:u64){self.current.store(Self::idle(session),SeqCst);}
-    pub fn open_with(&self,session:u64,open:impl FnOnce()->i32,close:impl FnOnce(i32))->Result<Tag,i32>{
+    pub fn open_with(&self,session:u64,open:impl FnOnce()->i32,close:impl FnOnce(i32)->i32)->Result<Tag,i32>{
         if session==0 || session>u64::from(u32::MAX){return Err(107);}
         let last=self.serial.load(SeqCst);
         let gen=last.checked_add(1).ok_or(24)?;
@@ -28,9 +28,9 @@ impl Book {
             return Err(24);
         };
         self.held.fetch_add(1, SeqCst);
-        let fd=open();
+        let fd=self.native_open(open);
         if fd<0{
-            self.release(slot);
+            self.release(slot, reservation);
             let _=self.current.compare_exchange(reservation,Self::idle(session),SeqCst,SeqCst);
             return Err(0); // Preserve native errno.
         }
@@ -39,7 +39,11 @@ impl Book {
         self.owner.fetch_max(prefix|session,SeqCst);
         slot.store(prefix | fd as u64, SeqCst);
         if self.current.compare_exchange(reservation,prefix|fd as u64,SeqCst,SeqCst).is_err(){
-            close(fd);self.release(slot);return Err(107);
+            return match self.close_slot(slot, prefix | fd as u64, close) {
+                Ok(rc) if rc < 0 => Err(0), // Keep both the slot and the SDK errno.
+                Ok(_) => Err(107),
+                Err(errno) => Err(errno),
+            };
         }
         Ok(Tag{fd,generation:gen.into(),session})
     }
@@ -53,9 +57,29 @@ impl Book {
     }
     fn id(t:Tag)->u64{(t.generation<<32)|u64::from(t.fd as u32)}
     pub fn held(&self) -> u32 { self.held.load(SeqCst) }
-    fn release(&self, slot: &AtomicU64) {
-        slot.store(0, SeqCst);
-        self.held.fetch_sub(1, SeqCst);
+    fn release(&self, slot: &AtomicU64, expected: u64) {
+        if slot.compare_exchange(expected, 0, SeqCst, SeqCst).is_ok() {
+            self.held.fetch_sub(1, SeqCst);
+        }
+    }
+    fn release_closed(&self, slot: &AtomicU64, id: u64) {
+        let session = self.owner.load(SeqCst) as u32;
+        let _ = self.current.compare_exchange(id, Self::idle(session.into()), SeqCst, SeqCst);
+        self.release(slot, id | (1 << 31));
+    }
+    /// A returned SDK fd proves its previous descriptor has closed. Detach
+    /// that generation before the new caller can issue its first operation.
+    pub fn native_open(&self, open: impl FnOnce() -> i32) -> i32 {
+        let fd = open();
+        if fd >= 0 {
+            for slot in &self.descriptors {
+                let closing = slot.load(SeqCst);
+                if closing as u32 != u32::MAX-1 && closing as u32 == (fd as u32 | (1 << 31)) {
+                    self.release_closed(slot, closing & !(1 << 31));
+                }
+            }
+        }
+        fd
     }
     fn descriptor(&self, fd: i32) -> Option<(&AtomicU64, u64)> {
         if fd < 0 { return None; }
@@ -69,19 +93,20 @@ impl Book {
     pub fn owns(&self, fd: i32) -> bool { self.descriptor(fd).is_some() }
     pub fn close_with(&self, fd: i32, native: impl FnOnce(i32) -> i32) -> Option<Result<i32, i32>> {
         let (slot, id) = self.descriptor(fd)?;
+        Some(self.close_slot(slot, id, native))
+    }
+    fn close_slot(&self, slot: &AtomicU64, id: u64, native: impl FnOnce(i32) -> i32) -> Result<i32,i32> {
         let closing = id | (1 << 31);
         if id == closing || slot.compare_exchange(id, closing, SeqCst, SeqCst).is_err() {
-            return Some(Err(9));
+            return Err(9);
         }
-        let rc = native(fd);
+        let rc = native(id as i32);
         if rc < 0 {
-            slot.store(id, SeqCst);
+            let _ = slot.compare_exchange(closing, id, SeqCst, SeqCst);
         } else {
-            let session = self.owner.load(SeqCst) as u32;
-            let _ = self.current.compare_exchange(id, Self::idle(session.into()), SeqCst, SeqCst);
-            self.release(slot);
+            self.release_closed(slot, id);
         }
-        Some(Ok(rc))
+        Ok(rc)
     }
     pub fn retire(&self) { self.current.store(0, SeqCst); }
     pub fn options(&self,t:Tag)->Option<u32>{
@@ -121,6 +146,37 @@ mod tests {
         assert_eq!(book.held(), 1);
     }
     #[test]
+    fn native_reuse_releases_only_the_closing_generation() {
+        let book = Book::new();
+        book.admit(1);
+        book.open_with(1, || 7, |_| panic!()).unwrap();
+        assert_eq!(book.close_with(7, |_| {
+            // SDK already freed 7; the old closing hook is still on stack.
+            assert_eq!(book.native_open(|| 7), 7);
+            assert!(!book.owns(7));
+            assert!(book.tag().is_none());
+            book.open_with(1, || 8, |_| panic!()).unwrap();
+            0
+        }), Some(Ok(0)));
+        assert!(book.owns(8));
+        assert_eq!(book.held(), 1);
+    }
+    #[test]
+    fn failed_cancelled_open_close_keeps_attribution() {
+        let book = Book::new();
+        book.admit(1);
+        let result = book.open_with(1, || { book.retire(); 7 }, |fd| {
+            assert!(book.owns(fd));
+            assert_eq!(book.close_with(fd, |_| panic!()), Some(Err(9)));
+            -1
+        });
+        assert_eq!(result, Err(0));
+        assert!(book.owns(7));
+        book.admit(2);
+        assert_eq!(book.close_with(7, |_| 0), Some(Ok(0)));
+        assert_eq!(book.held(), 0);
+    }
+    #[test]
     fn native_open_returning_after_retirement_closes_only_its_fd(){
         let book=Book::new();book.admit(1);
         let mut closed=None;
@@ -128,7 +184,7 @@ mod tests {
             book.retire();book.admit(2);
             book.open_with(2,||8,|_|panic!()).unwrap();
             7
-        },|fd|closed=Some(fd));
+        },|fd|{closed=Some(fd);0});
         assert_eq!(old,Err(107));assert_eq!(closed,Some(7));
         let next=book.tag().unwrap();assert_eq!((next.fd,next.session),(8,2));
         assert!(book.bind(next,12345));

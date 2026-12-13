@@ -195,7 +195,7 @@ macro_rules! entry {($name:ident,$idx:literal)=>{
     #[unsafe(naked)] unsafe extern "C" fn $name(){core::arch::naked_asm!(
         "adrp x16,{owner}", "add x16,x16,:lo12:{owner}", "ldar x16,[x16]",
         "tst x16,#7", "b.ne 3f",
-        ".if {index} >= 16 && {index} <= 21 && {index} != 20",
+        ".if {index} >= 15 && {index} <= 21 && {index} != 20",
         "adrp x16,{fds}", "add x16,x16,:lo12:{fds}", "ldar w16,[x16]", "cbnz w16,3f", ".endif",
         "adrp x16,{idle}", "add x16,x16,:lo12:{idle}", "ldar x16,[x16]", "cbz x16,3f",
         "ldr x16,[x16,#{byte_offset}]", "br x16", "3:",
@@ -302,9 +302,13 @@ pub(super) fn install() -> Result<(), &'static str> {
 unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     // Restrict reads to arguments defined by the particular SDK signature.
     let get = |n: usize| unsafe { args.add(n).read() };
-    let native = || Outcome {
-        value: 0,
-        native: ORIGINAL.get().unwrap()[i],
+    let native = || {
+        if i == 15 && BOOK.held() != 0 {
+            let fd = unsafe { sockets::native_open(get(0) as i32, get(1) as i32, get(2) as i32) };
+            Outcome { value: fd as usize, native: 0 }
+        } else {
+            Outcome { value: 0, native: ORIGINAL.get().unwrap()[i] }
+        }
     };
     if !ENABLED.load(Acquire) {
         return native();
@@ -316,6 +320,16 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     let previous = Ownership::visit(word);
     let epoch = word >> 32;
     let admitted = active && Ownership::admitted(word) && u64::from(ADMISSION.epoch()) == epoch;
+    if let Some(value) = OWNER.claimed_reply(word, i,
+        || get(6).wrapping_sub(BASE.load(Acquire)) == crate::thread_gate::SOCKET_RETURN,
+        || if admitted { actions::state(epoch) } else { DISCONNECTED_STATE.load(Acquire) },
+        || {
+            let rc = if admitted { unsafe { actions::dispatch(1, epoch, 0, &get) }.err().unwrap_or(0) } else { 0 };
+            THREADS.reset();
+            rc
+        }, sockets::disconnected) {
+        return Outcome { value, native: 0 };
+    }
     if !admitted || previous == 0 && i != 0 {
         let tail = previous != 0 && local_scene::MODE.visit().is_some();
         if (16..=21).contains(&i) && i != 20 && BOOK.held() != 0 {
