@@ -2,13 +2,14 @@
 //! resource callback. No pane pointer survives the controller update.
 use super::editor::{self, Action};
 use skyline::hooks::{getRegionAddress, Region};
-use skyline::nn::{hid,ui2d::{Pane,Parts,TextBox,TextBoxFlag}};
+use skyline::nn::{hid,ui2d::{Pane,TextBox,TextBoxFlag}};
 use std::{ffi::CStr,sync::Mutex};
 
 const STATUS_NAME:&CStr=c"eden_status";
 const FRAME:usize=0x1afd490;
 const FIND:usize=0x59970;
 const NAMES:[&CStr;6]=[c"eden_btn",c"eden_title",c"eden_field_1",c"eden_field_2",c"eden_field_3",c"eden_field_4"];
+const LABELS:[&CStr;6]=[c"eden_label0",c"eden_label1",c"eden_label2",c"eden_label3",c"eden_label4",c"eden_label5"];
 const A:u64=1;
 const B:u64=2;
 const LEFT:u64=(1<<12)|(1<<16);
@@ -64,12 +65,6 @@ unsafe fn find(root:*mut Pane,name:&CStr)->Option<*mut Pane>{
 unsafe fn show(p:*mut Pane, visible:bool) {
     (*p).flags=((*p).flags&!1)|u8::from(visible);
 }
-unsafe fn caption(part:*mut Pane, text:&str, focus:bool) {
-    let layout=(*(part as *const Parts)).layout;
-    if layout.is_null() {return;}
-    let Some(p)=find((*layout).root_pane,c"set_txt_title_00") else {return;};
-    paint_text(p,text,focus);
-}
 unsafe fn paint_text(p:*mut Pane,text:&str,focus:bool) {
     let tb=&mut *(p as *mut TextBox);
     let cap=usize::from(tb.text_buf_len);
@@ -100,7 +95,9 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     let Some(button)=find(root,NAMES[0]) else{return false;};
     let form=matches!(nav.page,Page::Join|Page::Host|Page::Menu);
     show(button,!form);
-    if !form {caption(button,"Eden Connect",nav.page==Page::Button);}
+    let Some(label)=find(root,LABELS[0]) else{return false;};
+    show(label,!form);
+    if !form {paint_text(label,"Eden Connect",nav.page==Page::Button);}
     let labels=editor::labels().unwrap_or_default();
     for (i,&name) in NAMES.iter().enumerate().skip(1) {
         let Some(pane)=find(root,name) else{continue;};
@@ -117,7 +114,10 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             (Page::Join,5)=>"Join",(Page::Host,5)=>"Host",_=>"",
         };
         show(pane,!line.is_empty());
-        if !line.is_empty(){caption(pane,line,i==nav.index+2);}
+        if let Some(label)=find(root,LABELS[i]) {
+            show(label,!line.is_empty());
+            if !line.is_empty(){paint_text(label,line,i==nav.index+2);}
+        }
     }
     true
 }
@@ -138,7 +138,7 @@ unsafe fn frame(ctx:usize) {
     let decided=(selector+0x25c) as *mut i32;
     let mut stock=true;
     if nav.page==Page::Native {
-        if selected.read()==3 && edge&LEFT!=0 && find(root,NAMES[0]).is_some(){nav.page=Page::Button;}
+        if selected.read()==3 && edge&LEFT!=0 && find(root,NAMES[0]).is_some(){nav.page=Page::Button;stock=false;decided.write(-1);}
     } else if nav.page==Page::Departing {
         // The native decision was already submitted; wait for the observed scene entry.
     } else if edge&B!=0 || *((selector+0x280) as *const u8)!=0 {
