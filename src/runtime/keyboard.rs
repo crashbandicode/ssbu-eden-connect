@@ -19,7 +19,7 @@ pub(super) enum KeyboardResult{Confirmed(String),Cancelled,Failed(u32)}
 pub(super) enum Field{Address,Port,Password}
 impl Field {
     fn title(self)->&'static str{match self{Self::Address=>"Host IP",Self::Port=>"Port",Self::Password=>"Password"}}
-    fn limit(self)->u32{match self{Self::Address=>15,Self::Port=>5,Self::Password=>500}}
+    fn limit(self)->u32{match self{Self::Address=>15,Self::Port=>5,Self::Password=>32}}
 }
 unsafe extern "C" {
     #[link_name="_ZN2nn5swkbd18MakePresetPasswordEPNS0_14KeyboardConfigE"]

@@ -102,7 +102,7 @@ fn field<'a>(buffer:&'a mut [u8;64],prefix:&str,bytes:&[u8])->&'a str {
 }
 
 unsafe fn hide_controls(root:*mut Pane) {
-    for &name in NAMES.iter().chain(LABELS.iter()).chain([ICON_NAME].iter()) {
+    for &name in NAMES.iter().chain(LABELS.iter()).chain([ICON_NAME,c"eden_form_status"].iter()) {
         if let Some(pane)=find(root,name){show(pane,false);}
     }
 }
@@ -128,6 +128,11 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     let Some(label)=find(root,LABELS[0]) else{return false;};
     show(label,!form);
     if !form {let focused=nav.page==Page::Button;paint_text(label,if focused {"▸ Eden Connect"}else{"Eden Connect"},focused);}
+    if let Some(status)=find(root,c"eden_form_status"){
+        let on_form=matches!(nav.page,Page::Host|Page::Join);
+        show(status,on_form);
+        if on_form {paint_text(status,"Not connected",false);}
+    }
     let labels=editor::labels().unwrap_or_default();
     for (i,&name) in NAMES.iter().enumerate().skip(1) {
         let Some(pane)=find(root,name) else{continue;};

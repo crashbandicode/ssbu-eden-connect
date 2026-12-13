@@ -18,7 +18,7 @@ Two plugin seats also completed a one-stock match on `9a5b7ebc`. Both recorded t
 
 ### Join or host from Smash
 
-Open the dashboard on the Main Menu and highlight Local Wireless. Press Left for Eden Connect, then A. Choose **Join a room** to enter the host’s IPv4 address, UDP port and room password. Choose **Host a room** to set the port and password for a stock Eden guest using Direct Connect. The keyboard masks the password, which starts empty each time you edit it. Eden Connect remembers only the most recent successfully joined address and port.
+Open the dashboard on the Main Menu and highlight Local Wireless. Press Left for Eden Connect, then A. Choose **Join a room** to enter the host’s IPv4 address, UDP port and room password. Choose **Host a room** to set the port and password for a stock Eden guest using Direct Connect. The keyboard masks the password and enforces a 32-character limit. The password field starts empty each time you edit it. The command file supports longer passwords. Eden Connect remembers only the most recent successfully joined address and port.
 
 Submitting the form takes effect when Smash enters Local Wireless. The host creates the in-game lobby and approves the challenger. The room status shows the endpoint and member count. On the Rooms List or in the Waiting Room, click and release the right stick by itself to leave. The shortcut is inactive in matches and on results.
 

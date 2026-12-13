@@ -17,9 +17,10 @@ const LABEL_NAMES: [&[u8]; 6] = [b"eden_label0", b"eden_label1", b"eden_label2",
 const ROW_NAMES: [&[u8];6] = [b"eden_btn",b"eden_title",b"eden_field_1",b"eden_field_2",b"eden_field_3",b"eden_field_4"];
 const BACKGROUND:usize = 2892;
 const BACKGROUND_SIZE:usize = 136;
+const FORM_STATUS_SIZE:usize=LABEL_SIZE;
 const CUSTOM_SIZE: usize = BACKGROUND_SIZE + LABEL_SIZE;
 const REPLACEMENT: usize = ARCHIVE_SIZE.next_multiple_of(16);
-pub const CAPACITY: usize = REPLACEMENT + BFLYT_SIZE + ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len();
+pub const CAPACITY: usize = REPLACEMENT + BFLYT_SIZE + ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE;
 pub const HASH40: u64 = 0x313cbe0d89;
 
 fn signature(bytes: &[u8]) -> u32 {
@@ -50,7 +51,7 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
         return None;
     }
     buffer[actual..REPLACEMENT].fill(0);
-    let added = ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len();
+    let added = ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len() + FORM_STATUS_SIZE;
     buffer.copy_within(LAYOUT..LAYOUT + INSERT, REPLACEMENT);
     buffer.copy_within(LAYOUT + INSERT..LAYOUT + BFLYT_SIZE, REPLACEMENT + INSERT + added);
     for (index, name) in ROW_NAMES.iter().enumerate() {
@@ -95,9 +96,18 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
         label[90..92].copy_from_slice(&0u16.to_le_bytes());
         reserve_text(label);
     }
+    let status=REPLACEMENT+INSERT+added-FORM_STATUS_SIZE;
+    let title=REPLACEMENT+INSERT+CUSTOM_SIZE+ROW_SIZE+BACKGROUND_SIZE;
+    buffer.copy_within(title..title+LABEL_SIZE,status);
+    let pane=&mut buffer[status..status+LABEL_SIZE];
+    pane[12..36].fill(0);
+    pane[12..28].copy_from_slice(b"eden_form_status");
+    pane[48..52].copy_from_slice(&318f32.to_le_bytes());
+    pane[112..116].copy_from_slice(&22f32.to_le_bytes());
+    pane[116..120].copy_from_slice(&31f32.to_le_bytes());
     let layout=&mut buffer[REPLACEMENT..CAPACITY];
     put32(layout,12,BFLYT_SIZE+added);
-    layout[16..18].copy_from_slice(&(44+2*ROW_NAMES.len() as u16).to_le_bytes());
+    layout[16..18].copy_from_slice(&(45+2*ROW_NAMES.len() as u16).to_le_bytes());
     // All other SARC members stay in place with their original alignment.
     put32(buffer, NODE+8, REPLACEMENT - DATA);
     put32(buffer, NODE+12, CAPACITY - DATA);
