@@ -1,5 +1,6 @@
 //! The room worker publishes a coherent, already formatted status line.
 //! The UI copies a fixed-size value and can keep its last frame on contention.
+use crate::proxy::Profile;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Mutex;
 
@@ -8,8 +9,8 @@ pub(super) enum Status {
     Idle,
     Pending,
     Connecting(SocketAddrV4),
-    Connected(SocketAddrV4, u32),
-    Hosting(super::public_address::Address, u16, usize),
+    Connected(SocketAddrV4, u32, Profile),
+    Hosting(super::public_address::Address, u16, usize, Profile),
     Left,
     Failed(&'static str),
 }
@@ -22,13 +23,13 @@ pub(super) fn publish(value: Status) {
     let visit=super::local_scene::MODE.visit().map_or(0, std::num::NonZeroU64::get);
     if guard.0 == value && guard.2==visit { return; }
     let text = match value {
-        Status::Pending => "Eden Connect pending".into(),
+        Status::Pending => "Connection pending".into(),
         Status::Idle => String::new(),
         Status::Connecting(to) => format!("Connecting to {to}…"),
-        Status::Connected(to, n) => format!("Connected to {to} · {n} {}", members(n as usize)),
-        Status::Hosting(super::public_address::Address::Found(ip), port, n) => format!("Tell guests: {ip}:{port} · {n}/8"),
-        Status::Hosting(super::public_address::Address::Pending, port, n) => format!("Hosting on port {port} · {n}/8"),
-        Status::Hosting(super::public_address::Address::Unavailable, port, n) => format!("Public IP: unavailable · Port {port} · {n}/8"),
+        Status::Connected(to, n, p) => format!("{} · Connected to {to} · {n}/8", p.name()),
+        Status::Hosting(super::public_address::Address::Found(ip), port, n, p) => format!("Tell guests: {ip}:{port} · {} {n}/8", p.name()),
+        Status::Hosting(super::public_address::Address::Pending, port, n, p) => format!("Hosting on port {port} · {} {n}/8", p.name()),
+        Status::Hosting(super::public_address::Address::Unavailable, port, n, p) => format!("Public IP: unavailable · {port} · {} {n}/8", p.name()),
         Status::Left => "Left the room".into(),
         Status::Failed(reason) => match reason {
             // restriction: LW-SCOPE
@@ -55,11 +56,6 @@ pub(super) fn publish(value: Status) {
     if text.len() < line.len() { line[..text.len()].copy_from_slice(text.as_bytes()); }
     *guard = (value, line,visit);
 }
-
-fn members(count: usize) -> &'static str {
-    if count == 1 { "member" } else { "members" }
-}
-
 
 pub(super) fn line() -> Option<[u8; 96]> {
     let visit=super::local_scene::MODE.visit()?;

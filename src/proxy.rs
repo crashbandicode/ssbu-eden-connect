@@ -5,6 +5,19 @@ use std::net::SocketAddrV4;
 pub const MAX_UDP: usize = 65535 - 20 - 8;
 const HEADER: usize = 21;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Profile {
+    #[default]
+    Eden = 4,
+    OpenSmash = 3,
+}
+impl Profile {
+    pub fn name(self) -> &'static str {
+        match self { Self::Eden => "Eden", Self::OpenSmash => "OpenSmash" }
+    }
+}
+
 /// Single, sized Zstandard frame sent by Eden. Worker-only: `out` is worker
 /// scratch; nothing may publish it until the size, tail and checksum agree.
 pub fn decode_frame(mut frame: &[u8], out: &mut [u8]) -> Option<usize> {
@@ -55,11 +68,14 @@ pub struct Route {
 
 impl Route {
     pub fn read(wire: &[u8]) -> Option<(Self, &[u8])> {
+        Self::read_for(Profile::Eden, wire)
+    }
+    pub fn read_for(profile: Profile, wire: &[u8]) -> Option<(Self, &[u8])> {
         let frame = wire.get(HEADER..)?;
         if wire[0] != 5
             || wire[1] != 1
             || wire[8] != 1
-            || wire[15] != 4
+            || wire[15] != profile as u8
             || wire[16] > 1
             || u32::from_be_bytes(wire[17..21].try_into().ok()?) as usize != frame.len()
         {
@@ -82,6 +98,9 @@ impl Route {
     }
 
     pub fn encode(self, payload: &[u8], out: &mut [u8]) -> Option<usize> {
+        self.encode_for(Profile::Eden, payload, out)
+    }
+    pub fn encode_for(self, profile: Profile, payload: &[u8], out: &mut [u8]) -> Option<usize> {
         let n = payload.len();
         if n > MAX_UDP {
             return None;
@@ -96,7 +115,7 @@ impl Route {
             packet[i + 1..i + 5].copy_from_slice(&ep.ip().octets());
             packet[i + 5..i + 7].copy_from_slice(&ep.port().to_be_bytes());
         }
-        packet[15] = 4;
+        packet[15] = profile as u8;
         packet[16] = self.broadcast.into();
         packet[17..21].copy_from_slice(&(frame_len as u32).to_be_bytes());
         let f = &mut packet[HEADER..];
@@ -128,6 +147,26 @@ mod tests {
         fn ZSTD_decompress(dst: *mut u8, cap: usize, src: *const u8, len: usize) -> usize;
         fn ZSTD_compress(dst: *mut u8, cap: usize, src: *const u8, len: usize, level: i32)
             -> usize;
+    }
+    #[test]
+    fn private_proxy_dialects() {
+        let route = Route { from: "192.0.2.1:1".parse().unwrap(), to: "192.0.2.2:2".parse().unwrap(), broadcast: false };
+        // Full v0.1.1 envelope and its single-segment Zstd frame for one byte.
+        let eden = [5,1,192,0,2,1,0,1,1,192,0,2,2,0,2,4,0,0,0,0,10,
+                    0x28,0xb5,0x2f,0xfd,0x20,1,9,0,0,42];
+        for (profile, other) in [(Profile::Eden, Profile::OpenSmash), (Profile::OpenSmash, Profile::Eden)] {
+            let mut expected = eden;
+            expected[15] = profile as u8;
+            let mut buf = [0;31];
+            assert_eq!(route.encode_for(profile, &[42], &mut buf), Some(expected.len()));
+            assert_eq!(buf, expected);
+            let (decoded, frame) = Route::read_for(profile, &buf).unwrap();
+            assert_eq!(decoded, route);
+            let mut payload = [0];
+            assert_eq!(decode_frame(frame, &mut payload), Some(1));
+            assert_eq!(payload, [42]);
+            assert!(Route::read_for(other, &buf).is_none());
+        }
     }
     #[test]
     fn malformed_records_never_publish_a_datagram() {

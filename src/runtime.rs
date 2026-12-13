@@ -8,6 +8,7 @@ mod local_scene;
 mod room_status;
 mod public_address;
 use room_status::Status;
+use crate::proxy::Profile;
 mod heap;
 use crate::verbs::{Marks, Verb};
 static MARKS: Marks = Marks::new();
@@ -27,10 +28,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DIR: &str = "sd:/ultimate/eden-connect";
-const CMD: &str = "sd:/ultimate/eden-connect/command.txt";
-const EVENTS: &str = "sd:/ultimate/eden-connect/events.log";
-const LAST: &str = "sd:/ultimate/eden-connect/last-host.txt";
+const DIR: &str = "sd:/ultimate/smash-switch-connect";
+const CMD: &str = "sd:/ultimate/smash-switch-connect/command.txt";
+const EVENTS: &str = "sd:/ultimate/smash-switch-connect/events.log";
+const LAST: &str = "sd:/ultimate/smash-switch-connect/last-host.txt";
 pub(crate) static ADMISSION: crate::session_record::Store = crate::session_record::Store::new();
 static BOOK:crate::socket_book::Book=crate::socket_book::Book::new();
 static OUTBOX:std::sync::OnceLock<crate::outbox::Writer>=std::sync::OnceLock::new();
@@ -300,7 +301,7 @@ fn room_error(reason: &'static str) {
     event(reason);
 }
 
-fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_host: &mut bool) {
+fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool) {
     match cmd {
         Command::Join(to, pw) => {
             // restriction: LW-SCOPE
@@ -309,7 +310,7 @@ fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_hos
             game::actions::terminate();
             game::retire();
             room_status::publish(Status::Connecting(to));
-            event(&format!("join {to}"));
+            event("join");
             if let Some(mut old) = session.take() {
                 old.leave();
             }
@@ -317,7 +318,7 @@ fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_hos
                 .map_err(|_| "socket_open")
                 .and_then(|s| Client::new(s, to, nick, pw))
             {
-                Ok(c) => {local_scene::bind(visit);*session = Some(Session::Guest(c, to));},
+                Ok(mut c) => {c.profile=profile;local_scene::bind(visit);*session = Some(Session::Guest(c, to));},
                 Err(msg) => room_error(msg),
             }
         }
@@ -339,20 +340,24 @@ fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_hos
             game::retire();
             if let Some(mut old)=session.take(){old.leave();}
             match Udp::open(port,visit).map_err(|_|"socket_open").and_then(|s|crate::server::Server::new(s,port,pw,nick)){
-                Ok(server)=>{local_scene::bind(visit);*session=Some(Session::Host(server,port));*new_host=true;}
+                Ok(mut server)=>{server.profile=profile;local_scene::bind(visit);*session=Some(Session::Host(server,port));*new_host=true;}
                 Err(reason)=>room_error(reason),
             }
         }
     }
 }
 
-fn last_session() -> io::Result<crate::last_session::LastSession> {
+fn entry_exists(path: &std::ffi::CStr) -> io::Result<bool> {
     let mut entry = 0;
-    let present = model::entry_present(unsafe {
-        nn::fs::GetEntryType(&mut entry, c"sd:/ultimate/eden-connect/last-host.txt".as_ptr().cast())
-    } as u32)?;
-    let text = if present { fs::read_to_string(LAST)? } else { String::new() };
-    Ok(crate::last_session::LastSession::parse(&text))
+    model::entry_present(unsafe { nn::fs::GetEntryType(&mut entry, path.as_ptr().cast()) } as u32)
+}
+
+fn last_session() -> io::Result<crate::last_session::LastSession> {
+    let new = c"sd:/ultimate/smash-switch-connect/last-host.txt";
+    let old = c"sd:/ultimate/eden-connect/last-host.txt";
+    crate::last_session::load(Path::new(LAST), entry_exists(new)?, || {
+        Ok(entry_exists(old)?.then(|| Path::new(old.to_str().unwrap())))
+    })
 }
 
 fn remember(update: impl FnOnce(&mut crate::last_session::LastSession)) {
@@ -380,7 +385,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     if let Err(reason)=game::install(){event(reason);if reason!="unavailable: guard"{return;}}
     heap::arm();
     let (other, peak)=heap::reading();
-    event(&format!("eden-connect/0.1.1 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
+    event(&format!("smash-switch-connect/0.2.0 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
     let mut new_host=false;
     let mut resolver = public_address::Resolver::default();
     let mut editor = editor::Editor::new();
@@ -398,23 +403,23 @@ extern "C" fn worker(_: *mut libc::c_void) {
     loop {
         if session.is_some() && !local_scene::active() {
             session.take().unwrap().end_visit();
-            dispatch(Command::Leave,&mut session,&nick,&mut new_host);
+            dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host);
         }
-        editor.service(|cmd| dispatch(cmd,&mut session,&nick,&mut new_host));
+        editor.service(|cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host));
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(100);
             let mut entry = 0;
             let present = model::entry_present(unsafe {
                 nn::fs::GetEntryType(
                     &mut entry,
-                    c"sd:/ultimate/eden-connect/command.txt".as_ptr().cast(),
+                    c"sd:/ultimate/smash-switch-connect/command.txt".as_ptr().cast(),
                 )
             } as u32);
             let checked = present.and_then(|found| {
                 if !found {
                     Ok(false)
                 } else {
-                    model::consume(Path::new(CMD), |cmd| editor.file_command(cmd, |intent| dispatch(intent, &mut session, &nick, &mut new_host)))
+                    model::consume(Path::new(CMD), |cmd| editor.file_command(cmd, |intent| dispatch(intent, Profile::Eden, &mut session, &nick, &mut new_host)))
                 }
             });
             if let Some((kind, code)) = poll_errors.update(checked) {
@@ -436,13 +441,14 @@ extern "C" fn worker(_: *mut libc::c_void) {
             let mut failure=None;
             if let Err(e)=game::service(c,&mut actions,&mut native_exit){failure=Some(e);}
             if matches!(prev,State::Joined(_)) && ADMISSION.epoch()==0{failure=Some("control_error");}
+            let profile=match c { Session::Guest(client,_)=>client.profile, Session::Host(server,_)=>server.profile };
             let generation=||BOOK.tag().map_or(0,|t|t.generation);
             let receive=|wire:&[u8], out:&mut [u8]| {
                 if wire[0] == 5 {
                     counts[1] = counts[1].saturating_add(1);
                     let Some(net)=game::network() else{losses[0]+=1;return None;};
                     let Some(tag)=BOOK.tag().filter(|t|t.session==u64::from(epoch)) else{losses[1]+=1;return None;};
-                    let Some((route,frame))=crate::proxy::Route::read(wire) else{losses[1]+=1;return None;};
+                    let Some((route,frame))=crate::proxy::Route::read_for(profile,wire) else{losses[1]+=1;return None;};
                     let options=BOOK.options(tag).unwrap_or(0);
                     if options as u16!=route.to.port() || options as u16==0
                         || (route.broadcast && options&crate::socket_book::BROADCAST==0)
@@ -468,7 +474,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             {
                 let before = counts[0];
                 for _ in 0..32 {
-                    let Some(next) = outbound.next(epoch.into(),generation(), &mut encoded) else { break };
+                    let Some(next) = outbound.next(epoch.into(),generation(),profile, &mut encoded) else { break };
                     let Some(n) = next else {losses[3]+=1;continue};
                     let queued = c.send_room(&encoded[..n]);
                     if queued { counts[0] = counts[0].saturating_add(1); }
@@ -505,12 +511,12 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                 editor::release_native();
                                 match c {
                                     Session::Guest(client,to)=>{
-                                        event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",client.members));
-                                        remember(|last| last.join = Some(*to));
+                                        event(&format!("joined nick={nick} fake_ip={ip} members={}",client.members));
+                                        remember(|last| {last.join = Some(*to);last.join_profile=profile;});
                                     }
                                     Session::Host(server,port)=>{
                                         server.socket_mut().3 = Some(public_address::Probe::new());
-                                        remember(|last| last.host_port = *port);
+                                        remember(|last| {last.host_port = *port;last.host_profile=profile;});
                                         event(&format!("hosting port={port} nick={nick} fake_ip={ip} members=1"));
                                     }
                                 }
@@ -529,13 +535,13 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if !local_scene::active() { continue; }
             if failure.is_none() && matches!(state,State::Joined(_)) {
                 room_status::publish(match c {
-                    Session::Guest(client,to) => Status::Connected(*to,client.members),
+                    Session::Guest(client,to) => Status::Connected(*to,client.members,profile),
                     Session::Host(server,port) => {
                         let members = server.member_count();
                         let socket = server.socket_mut();
                         resolver.service(socket, epoch, members == 1 && !in_network());
                         let address = socket.3.as_ref().map_or(public_address::Address::Unavailable, |p| p.address);
-                        Status::Hosting(address,*port,members)
+                        Status::Hosting(address,*port,members,profile)
                     }
                 });
             }
@@ -549,7 +555,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             }
         }
         if session.is_some() && native_exit.returned(epoch.into(),dashboard::list_tick()) {
-            dispatch(Command::Leave,&mut session,&nick,&mut new_host);
+            dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host);
         }
         MARKS.drain(&mut seen, |epoch, verb, value| {
             let (other, peak) = heap::reading();
@@ -570,7 +576,7 @@ struct Stack(UnsafeCell<[u8; 131072]>);
 unsafe impl Sync for Stack {}
 static STACK: Stack = Stack(UnsafeCell::new([0; 131072]));
 static mut THREAD: MaybeUninit<nn::os::ThreadType> = MaybeUninit::uninit();
-#[skyline::main(name = "ssbu-eden-connect")]
+#[skyline::main(name = "smash-switch-connect")]
 pub fn main() {
     install();
 }
@@ -581,6 +587,12 @@ fn install() {
     if v.name.split(|&ch| ch == 0).next() != Some(model::SUPPORTED_VERSION.as_bytes()) {
         event("result=unsupported_version");
         return;
+    }
+    let old = c"sd:/atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libssbu_eden_connect.nro";
+    match entry_exists(old) {
+        Ok(false) => (),
+        Ok(true) => { event("Remove libssbu_eden_connect.nro before starting Smash Switch Connect"); return; }
+        Err(_) => { event("Legacy NRO check failed"); return; }
     }
     // restriction: NATIVE-GUARD
     if !local_scene::install() { event("local wireless scene guard unavailable"); }
@@ -609,7 +621,7 @@ fn install() {
             event("result=thread_error");
             return;
         }
-        nn::os::SetThreadNamePointer(t, c"eden-connect".as_ptr().cast());
+        nn::os::SetThreadNamePointer(t, c"smash-switch-connect".as_ptr().cast());
         nn::os::StartThread(t);
     }
 }

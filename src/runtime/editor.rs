@@ -1,5 +1,6 @@
 //! The frame posts a button decision. The room worker owns the form and calls
 //! the same dispatch function as the command file. Only the applet thread waits.
+use crate::{account::{Account, erase, valid_email}, proxy::Profile};
 use super::keyboard::{self, Field, KeyboardResult};
 use super::{model::Command, room_status, last_session};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -76,10 +77,13 @@ pub(super) struct Labels {
     pub address: [u8; 16],
     pub port: [u8; 6],
     pub has_password: bool,
+    pub profile: Profile,
+    pub email_set: bool,
+    pub account_password_set: bool,
     pub message: &'static str,
 }
 static LABELS: Mutex<Labels> = Mutex::new(Labels {
-    address:[0;16],port:[0;6],has_password:false,message:"",
+    address:[0;16],port:[0;6],has_password:false,profile:Profile::Eden,email_set:false,account_password_set:false,message:"",
 });
 pub(super) fn prepare_labels() { drop(LABELS.lock().unwrap()); }
 pub(super) fn labels() -> Option<Labels> { LABELS.try_lock().ok().map(|v| *v) }
@@ -88,15 +92,14 @@ pub(super) struct Editor {
     visit: u32,
     submitted: bool,
     hosting: bool,
+    profile: Profile,
+    editing_account: bool,
+    account: Account,
+    account_note: &'static str,
     ip: Option<Ipv4Addr>,
     port: u16,
     password: String,
     pending: Option<(u32, Field, JoinHandle<KeyboardResult>)>,
-}
-fn erase(text: &mut String) {
-    // Writing zero bytes preserves UTF-8 validity.
-    for byte in unsafe { text.as_bytes_mut() } { unsafe { std::ptr::write_volatile(byte,0) }; }
-    text.clear();
 }
 fn label<const N:usize>(value: &str) -> [u8; N] {
     let mut output = [0;N];
@@ -105,19 +108,32 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 }
 impl Editor {
     pub(super) fn new() -> Self {
-        Self {visit:0,submitted:false,hosting:false,ip:None,port:24872,password:String::new(),pending:None}
+        const PATH: &std::ffi::CStr = c"sd:/ultimate/smash-switch-connect/account.txt";
+        let loaded = super::entry_exists(PATH).and_then(|present| {
+            if !present { return Ok(None); }
+            let file = std::fs::File::open(PATH.to_str().unwrap())?;
+            Account::read(file).map(Some)
+        });
+        let (account, account_note) = match loaded {
+            Ok(Some(account)) => (account, "Account file ready"),
+            Ok(None) => (Account::default(), "Enter account details"),
+            Err(_) => (Account::default(), "Check account file"),
+        };
+        Self {visit:0,submitted:false,hosting:false,profile:Profile::Eden,editing_account:false,account,account_note,
+            ip:None,port:24872,password:String::new(),pending:None}
     }
     fn publish(&self, message: &'static str) {
         let ip=self.ip.map(|ip|ip.to_string()).unwrap_or_default();
         *LABELS.lock().unwrap_or_else(|e|e.into_inner()) = Labels {
-            address:label(&ip),port:label(&self.port.to_string()),has_password:!self.password.is_empty(),message,
+            address:label(&ip),port:label(&self.port.to_string()),has_password:!self.password.is_empty(),profile:self.profile,
+            email_set:!self.account.email.is_empty(),account_password_set:!self.account.password.is_empty(),message,
         };
     }
     fn edit(&mut self, field: Field) {
         let initial=match field {
             Field::Address => self.ip.map(|ip| ip.to_string()).unwrap_or_default(),
             Field::Port => self.port.to_string(),
-            Field::Password => String::new(),
+            Field::Password | Field::Email => String::new(),
         };
         let applet=std::thread::Builder::new().name("eden-keyboard".into())
             .spawn(move || keyboard::show_native(field,&initial));
@@ -145,6 +161,20 @@ impl Editor {
                         Ok(port)=>{self.port=port.get();""},
                         Err(_)=>"Enter a port from 1 to 65535",
                     },
+                    Field::Email => {
+                        if valid_email(&value) {
+                            erase(&mut self.account.email);
+                            std::mem::swap(&mut self.account.email, &mut value);
+                            self.account_note = "Local entry";
+                            self.account_note
+                        } else { "Check email address" }
+                    }
+                    Field::Password if self.editing_account => {
+                        erase(&mut self.account.password);
+                        std::mem::swap(&mut self.account.password,&mut value);
+                        self.account_note = "Local entry";
+                        self.account_note
+                    }
                     Field::Password => {
                         erase(&mut self.password);
                         std::mem::swap(&mut self.password,&mut value);
@@ -182,6 +212,9 @@ impl Editor {
             super::room_error("unavailable: not in local wireless");
             return;
         }
+        // Existing command-file callers use the v0.1.1 Eden wire format.
+        self.profile = Profile::Eden;
+        self.editing_account = false;
         self.hosting = host;
         self.ip = ip;
         self.port = port;
@@ -191,14 +224,14 @@ impl Editor {
         room_status::publish(room_status::Status::Pending);
         super::event(if in_list { "pending: re-enter local wireless" } else { "pending: enter local wireless" });
     }
-    pub(super) fn service(&mut self, dispatch: impl FnOnce(Command<'_>)) {
+    pub(super) fn service(&mut self, dispatch: impl FnOnce(Command<'_>,Profile)) {
         let visit=VISIT.load(Ordering::Acquire);
         if self.visit!=visit { erase(&mut self.password); self.visit=visit;self.submitted=false;self.publish(""); }
         if self.submitted {
             if let Some(entered) = std::num::NonZeroU64::new(ENTERED.swap(0, Ordering::AcqRel)) {
                 if super::local_scene::MODE.permits(Some(entered)) && visit == VISIT.load(Ordering::Acquire) {
-                    if self.hosting { dispatch(Command::Host(self.port,&self.password)); }
-                    else if let Some(ip)=self.ip { dispatch(Command::Join(SocketAddrV4::new(ip,self.port),&self.password)); }
+                    if self.hosting { dispatch(Command::Host(self.port,&self.password), self.profile); }
+                    else if let Some(ip)=self.ip { dispatch(Command::Join(SocketAddrV4::new(ip,self.port),&self.password), self.profile); }
                 }
                 erase(&mut self.password);
                 self.submitted=false;
@@ -213,10 +246,23 @@ impl Editor {
             n if n==Action::HostForm as u8 || n==Action::JoinForm as u8 => {
                 erase(&mut self.password);
                 room_status::publish(room_status::Status::Idle);
+                self.editing_account=false;
                 self.hosting=n==Action::HostForm as u8;
                 let last = last_session().unwrap_or_else(|_| crate::last_session::LastSession::parse(""));
+                self.profile = if self.hosting { last.host_profile } else { last.join_profile };
                 self.ip = if self.hosting { room_status::lan_address() } else { last.join.map(|s| *s.ip()) };
                 self.port = if self.hosting { last.host_port } else { last.join.map_or(crate::last_session::DEFAULT_PORT, |s| s.port()) };
+                self.publish("");
+            }
+            n if n==Action::AccountForm as u8 => {
+                erase(&mut self.password);
+                self.editing_account=true;
+                self.publish(self.account_note);
+            }
+            n if n==Action::Email as u8 && self.editing_account => self.edit(Field::Email),
+            n if n==Action::AccountPassword as u8 && self.editing_account => self.edit(Field::Password),
+            n if n==Action::Players as u8 => {
+                self.profile=match self.profile { Profile::Eden=>Profile::OpenSmash,Profile::OpenSmash=>Profile::Eden };
                 self.publish("");
             }
             n if n==Action::Address as u8 && !self.hosting =>self.edit(Field::Address),

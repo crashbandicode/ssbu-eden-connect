@@ -16,10 +16,10 @@ const SDK_SUCCESS:u32=0;
 const SDK_CANCEL:u32=0x29f;
 pub(super) enum KeyboardResult{Confirmed(String),Cancelled,Failed(u32)}
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(super) enum Field{Address,Port,Password}
+pub(super) enum Field{Address,Port,Password,Email}
 impl Field {
-    fn title(self)->&'static str{match self{Self::Address=>"Host IP",Self::Port=>"Port",Self::Password=>"Password"}}
-    fn limit(self)->u32{match self{Self::Address=>15,Self::Port=>5,Self::Password=>32}}
+    fn title(self)->&'static str{match self{Self::Address=>"Host IP",Self::Port=>"Port",Self::Password=>"Password",Self::Email=>"Email"}}
+    fn limit(self)->u32{match self{Self::Address=>15,Self::Port=>5,Self::Password=>32,Self::Email=>254}}
 }
 unsafe extern "C" {
     #[link_name="_ZN2nn5swkbd18MakePresetPasswordEPNS0_14KeyboardConfigE"]
@@ -29,7 +29,7 @@ unsafe extern "C" {
 }
 pub(super) fn show_native(field:Field, initial: &str) -> KeyboardResult {
     let title=field.title();
-    let initial=if field==Field::Password {""} else {initial};
+    let initial=if matches!(field,Field::Password|Field::Email) {""} else {initial};
     let Ok(header) = utf16_z(title) else {
         return KeyboardResult::Failed(PREPARATION_FAILURE);
     };
@@ -58,7 +58,9 @@ pub(super) fn show_native(field:Field, initial: &str) -> KeyboardResult {
             make_preset_password(&mut arg.keyboard_config);
         } else {
             make_preset_default(&mut arg.keyboard_config);
-            arg.keyboard_config[..4].copy_from_slice(&1u32.to_le_bytes()); // Number pad.
+            // QWERTY keeps @ and period enabled. Numeric fields retain their number pad.
+            let mode = if field == Field::Email { 2u32 } else { 1u32 };
+            arg.keyboard_config[..4].copy_from_slice(&mode.to_le_bytes());
             if field == Field::Address {
                 set_left_symbol(&mut arg.keyboard_config, u16::from(b'.'));
             }
@@ -86,7 +88,7 @@ pub(super) fn show_native(field:Field, initial: &str) -> KeyboardResult {
     let result=if descriptor.string_buffer==output.as_ptr().cast(){
         classify(code,&output)
     } else {KeyboardResult::Failed(PREPARATION_FAILURE)};
-    if field==Field::Password {
+    if matches!(field, Field::Email | Field::Password) {
         for unit in &mut output {unsafe{std::ptr::write_volatile(unit,0)}}
         for i in 0..size {unsafe{std::ptr::write_volatile(arg.work_buffer.cast::<u8>().add(i),0)}}
     }

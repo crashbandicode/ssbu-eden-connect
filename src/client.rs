@@ -8,13 +8,13 @@ pub enum State { Connecting, Admitting, Joined(Ipv4Addr), End(&'static str) }
 impl State {
     fn deadline(self) -> Self { match self { Self::Connecting => Self::End("unreachable"), Self::Admitting => Self::End("admission_timeout"), other => other } }
 }
-pub struct Client<S: Socket> { pub budget:crate::reliable::Budget, host: Host<S>, pub state: State, pub members: u32, since: Instant, join: Option<Vec<u8>> }
+pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget, host: Host<S>, pub state: State, pub members: u32, since: Instant, join: Option<Vec<u8>> }
 impl<S: Socket> Client<S> {
     pub fn new(sock: S, addr: S::Address, nick: &str, password: &str) -> Result<Self,&'static str> {
         let since=Instant::now();
         let mut host=Host::new(sock, HostSettings {peer_limit:1,channel_limit:1,time:Box::new(move || since.elapsed()),..Default::default()}).map_err(|_| "transport_init")?;
         host.connect(addr,1,0).map_err(|_| "transport_connect")?;
-        Ok(Self {budget:Default::default(),host,state:State::Connecting,members:0,since,join:Some(model::join_request(nick,password))})
+        Ok(Self {profile:Default::default(),budget:Default::default(),host,state:State::Connecting,members:0,since,join:Some(model::join_request(nick,password))})
     }
     pub fn tick(&mut self) { self.tick_control(|_,_|None); }
     /// The worker consumes payloads only after fake-IP assignment, on reliable room channel 0.

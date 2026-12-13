@@ -57,13 +57,13 @@ impl Writer {
     }
 }
 impl Reader{
-    pub fn next(&mut self,epoch:u64,generation:u64,wire:&mut [u8])->Option<Option<usize>>{
+    pub fn next(&mut self,epoch:u64,generation:u64,profile:crate::proxy::Profile,wire:&mut [u8])->Option<Option<usize>>{
         for pool in self.pools.iter() {
             if let Some(index)=pool.frames.iter().position(|s|s.sequence.load(Ordering::Acquire)==self.next){
                 let slot=&pool.frames[index];
                 let f=unsafe{(*slot.frame.get()).take().unwrap()};
                 let bytes=unsafe{&*pool.buffers[index].get()};
-                let result=if (f.tag.session,f.tag.generation)==(epoch,generation){f.route.encode(&bytes[..f.len],wire)}else{None};
+                let result=if (f.tag.session,f.tag.generation)==(epoch,generation){f.route.encode_for(profile,&bytes[..f.len],wire)}else{None};
                 slot.sequence.store(0,Ordering::Relaxed);pool.release(index);self.next+=1;
                 return Some(result);
             }
@@ -95,7 +95,7 @@ mod tests {
         let mut decoded = vec![0; MAX_UDP];
         for (i, len) in (0..256).map(|i| (i as u8, 80)).chain([(42, 1456)]) {
             let n = reader
-                .next(tag.session, tag.generation, &mut wire)
+                .next(tag.session, tag.generation, crate::proxy::Profile::Eden, &mut wire)
                 .unwrap()
                 .unwrap();
             let (got, frame) = Route::read(&wire[..n]).unwrap();
@@ -107,16 +107,16 @@ mod tests {
         assert!(plane.close(tag));
         let replacement = plane.open(1, 2).unwrap();
         assert_eq!(
-            reader.next(1, replacement.generation, &mut wire),
+            reader.next(1, replacement.generation, crate::proxy::Profile::Eden, &mut wire),
             Some(None)
         );
-        assert_eq!(reader.next(1, replacement.generation, &mut wire), None);
+        assert_eq!(reader.next(1, replacement.generation, crate::proxy::Profile::Eden, &mut wire), None);
         let big = vec![0; MAX_UDP];
         assert!(writer.send(replacement, route, &big));
         assert!(writer.send(replacement, route, &big));
         assert!(!writer.send(replacement, route, &big));
         assert!(reader
-            .next(1, replacement.generation, &mut wire)
+            .next(1, replacement.generation, crate::proxy::Profile::Eden, &mut wire)
             .unwrap()
             .is_some());
         assert!(writer.send(replacement, route, &big));

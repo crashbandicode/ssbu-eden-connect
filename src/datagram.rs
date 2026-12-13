@@ -288,7 +288,7 @@ mod tests {
         let mut scratch = [0; 84];
         let mut wire = [0; 128];
         assert!(writer.send(at, Route { from: a, to: b, broadcast: false }, b"first"));
-        let n = reader.next(5, at.generation, &mut wire).unwrap().unwrap();
+        let n = reader.next(5, at.generation, crate::proxy::Profile::Eden, &mut wire).unwrap().unwrap();
         let stale = Relay {
             plane: &bp,
             epoch: 10,

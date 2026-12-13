@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
-pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit }
+pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword }
+
+pub(crate) const ROOM_FIELDS: [Action; 5] = [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit];
 
 const APPLET: u64 = 1 << 8;
 const RELEASE: u64 = 1 << 9;
@@ -14,7 +16,7 @@ impl FormRequests {
     pub(crate) const fn new() -> Self { Self(AtomicU64::new(0)) }
 
     pub(crate) fn post(&self, visit: u32, action: Action) -> bool {
-        let field = matches!(action, Action::Address | Action::Port | Action::Password);
+        let field = matches!(action, Action::Address | Action::Port | Action::Password | Action::Email | Action::AccountPassword);
         let word = (u64::from(visit) << 32) | if field { APPLET } else { 0 } | action as u64;
         self.0.compare_exchange(0, word, AcqRel, Relaxed).is_ok()
     }
@@ -47,9 +49,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dashboard_actions() {
+        assert!(matches!(ROOM_FIELDS, [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit]));
+        let requests = FormRequests::new();
+        for action in [Action::AccountForm, Action::Players, Action::JoinForm, Action::HostForm] {
+            assert!(requests.post(2,action));
+            assert_eq!(requests.take(),Some((2,action as u8)));
+        }
+    }
+    #[test]
     fn backspacing_and_dismissing_cannot_navigate_the_form_beneath_the_keyboard() {
         let requests = FormRequests::new();
-        for field in [Action::Address, Action::Port, Action::Password] {
+        for field in [Action::Address, Action::Port, Action::Password, Action::Email, Action::AccountPassword] {
             assert!(requests.post(7, field));
             assert!(requests.keyboard_owns_input(1));
             assert_eq!(requests.take(), Some((7, field as u8)));

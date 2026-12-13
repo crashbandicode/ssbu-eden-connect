@@ -12,9 +12,9 @@ const ROW_SIZE: usize = 700;
 const INSERT: usize = 7528;
 const CLOCK_LABEL: usize = 3172;
 const LABEL_SIZE: usize = 168 + 128;
-const LABEL_NAMES: [&[u8]; 6] = [b"eden_label0", b"eden_label1", b"eden_label2", b"eden_label3", b"eden_label4", b"eden_label5"];
-// Six sibling rows, each with room for a worker-formatted address or prompt.
-const ROW_NAMES: [&[u8];6] = [b"eden_btn",b"eden_title",b"eden_field_1",b"eden_field_2",b"eden_field_3",b"eden_field_4"];
+const LABEL_NAMES: [&[u8]; 7] = [b"eden_label0", b"eden_label1", b"eden_label2", b"eden_label3", b"eden_label4", b"eden_label5", b"eden_label6"];
+// Seven sibling rows, each with room for a worker-formatted address or prompt.
+const ROW_NAMES: [&[u8];7] = [b"eden_btn",b"eden_title",b"eden_field_1",b"eden_field_2",b"eden_field_3",b"eden_field_4",b"eden_field_5"];
 const BACKGROUND:usize = 2892;
 const BACKGROUND_SIZE:usize = 136;
 const FORM_STATUS_SIZE:usize=LABEL_SIZE;
@@ -74,7 +74,7 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
         let (prefix, tail)=buffer.split_at_mut(label_start);
         let row=&mut prefix[start..start+BACKGROUND_SIZE];
         let label=&mut tail[..LABEL_SIZE];
-        let y = if index == 0 { 65.5 } else { 365.5 - (index - 1) as f32 * 133.0 };
+        let y = if index == 0 { 65.5 } else { 365.5 - (index - 1) as f32 * 110.0 };
         for (pane, name) in [(&mut *row, *name), (&mut *label, LABEL_NAMES[index])] {
             pane[8] &= !1;
             pane[12..36].fill(0);
@@ -86,7 +86,8 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
         // Stock dashboard title material, untextured with a white endpoint.
         row[100..102].copy_from_slice(&3u16.to_le_bytes());
         row[76..80].copy_from_slice(&400f32.to_le_bytes());
-        row[80..84].copy_from_slice(&143f32.to_le_bytes());
+        let height = if index==0 {143f32} else {108f32};
+        row[80..84].copy_from_slice(&height.to_le_bytes());
         put32(label, 4, LABEL_SIZE);
         let center=if index==0 {-327f32} else {-367f32};
         label[44..48].copy_from_slice(&center.to_le_bytes());

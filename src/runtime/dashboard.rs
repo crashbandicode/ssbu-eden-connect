@@ -9,8 +9,8 @@ const ICON_NAME:&CStr=c"eden_icon";
 const STATUS_NAME:&CStr=c"eden_status";
 const FRAME:usize=0x1afd490;
 const FIND:usize=0x59970;
-const NAMES:[&CStr;6]=[c"eden_btn",c"eden_title",c"eden_field_1",c"eden_field_2",c"eden_field_3",c"eden_field_4"];
-const LABELS:[&CStr;6]=[c"eden_label0",c"eden_label1",c"eden_label2",c"eden_label3",c"eden_label4",c"eden_label5"];
+const NAMES:[&CStr;7]=[c"eden_btn",c"eden_title",c"eden_field_1",c"eden_field_2",c"eden_field_3",c"eden_field_4",c"eden_field_5"];
+const LABELS:[&CStr;7]=[c"eden_label0",c"eden_label1",c"eden_label2",c"eden_label3",c"eden_label4",c"eden_label5",c"eden_label6"];
 const A:u64=1;
 const B:u64=2;
 const LEFT:u64=(1<<12)|(1<<16);
@@ -19,7 +19,7 @@ const RIGHT:u64=(1<<14)|(1<<18);
 const DOWN:u64=(1<<15)|(1<<19);
 
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
-enum Page { #[default] Native, Button, Menu, Join, Host, Returning, Departing }
+enum Page { #[default] Native, Button, Menu, Join, Host, Servers, Account, Returning, Departing }
 #[derive(Clone,Copy,Default)]
 struct Navigation {page:Page,index:usize,held:u64,controller:usize,visible:bool}
 static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,held:0,controller:0,visible:false});
@@ -116,7 +116,7 @@ unsafe fn row_color(pane:*mut Pane,selected:bool) {
 
 unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     let Some(button)=find(root,NAMES[0]) else{return false;};
-    let form=matches!(nav.page,Page::Join|Page::Host|Page::Menu);
+    let form=matches!(nav.page,Page::Join|Page::Host|Page::Menu|Page::Servers|Page::Account);
     show(button,!form);
     row_color(button,nav.page==Page::Button);
     if let Some(icon)=find(root,ICON_NAME){
@@ -128,27 +128,38 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     }
     let Some(label)=find(root,LABELS[0]) else{return false;};
     show(label,!form);
-    if !form {let focused=nav.page==Page::Button;paint_text(label,"Eden Connect",focused);}
+    if !form {let focused=nav.page==Page::Button;paint_text(label,"Smash Switch\nConnect",focused);}
     if let Some(status)=find(root,c"eden_form_status"){
-        let on_form=matches!(nav.page,Page::Host|Page::Join);
+        let on_form=matches!(nav.page,Page::Host|Page::Join|Page::Servers|Page::Account);
         show(status,on_form);
-        if on_form {paint_text(status,"Not connected",false);}
+        if on_form {paint_text(status,match nav.page {
+            Page::Servers => "Relay support pending",
+            Page::Account => "Local only · sign-in pending",
+            _ => "Not connected",
+        },false);}
     }
     let labels=editor::labels().unwrap_or_default();
     for (i,&name) in NAMES.iter().enumerate().skip(1) {
         let Some(pane)=find(root,name) else{continue;};
         let mut scratch=[0;64];
         let line=match (nav.page,i) {
-            (Page::Menu,1)=>"Eden Connect",(Page::Menu,2)=>"Join a room",(Page::Menu,3)=>"Host a room",
+            (Page::Menu,1)=>"Smash Switch\nConnect",(Page::Menu,2)=>"Join Eden room",(Page::Menu,3)=>"Host Eden room",
+            (Page::Menu,4)=>"OpenSmash",(Page::Menu,5)=>"Account",
+            (Page::Servers,1)=>"OpenSmash",(Page::Servers,2)=>"Auto",(Page::Servers,3)=>"EU",
+            (Page::Servers,4)=>"NA East",(Page::Servers,5)=>"South America",
+            (Page::Account,1)=>if labels.message.is_empty() {"Account"} else {labels.message},
+            (Page::Account,2)=>if labels.email_set {"Email · set"} else {"Email"},
+            (Page::Account,3)=>if labels.account_password_set {"Password · set"} else {"Password"},
             (Page::Join|Page::Host,1) if !labels.message.is_empty()=>labels.message,
-            (Page::Join,1)=>"Join a room",(Page::Host,1)=>"Host a room",
+            (Page::Join,1)=>"Join Eden room",(Page::Host,1)=>"Host Eden room",
             (Page::Join,2) if labels.address[0]==0=>"Host IP\nnot set",
             (Page::Join,2)=>field(&mut scratch,"Host IP\n",&labels.address),
             (Page::Host,2)=>field(&mut scratch,"Console IP\n",&labels.address),
             (Page::Join|Page::Host,3)=>field(&mut scratch,"Port  ",&labels.port),
             (Page::Join|Page::Host,4) if labels.has_password=>"Password  ••••",
             (Page::Join|Page::Host,4)=>"Password",
-            (Page::Join,5)=>"Join",(Page::Host,5)=>"Host",_=>"",
+            (Page::Join|Page::Host,5)=>field(&mut scratch,"Players: ",labels.profile.name().as_bytes()),
+            (Page::Join,6)=>"Join",(Page::Host,6)=>"Host",_=>"",
         };
         row_color(pane,i==nav.index+2);
         show(pane,!line.is_empty());
@@ -221,7 +232,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     };
     if nav.controller!=ctx {nav.controller=ctx;nav.held=buttons();nav.index=0;nav.page=Page::Native;}
     let held=buttons(); let edge=held & !nav.held; nav.held=held;
-    if editor::REQUEST.keyboard_owns_input(held) && matches!(nav.page,Page::Join|Page::Host) {
+    if editor::REQUEST.keyboard_owns_input(held) && matches!(nav.page,Page::Join|Page::Host|Page::Account) {
         return;
     }
     let selected=(selector+0x254) as *mut i32;
@@ -244,8 +255,10 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         }
     } else if nav.page==Page::Departing {
         // The native decision was already submitted; wait for the observed scene entry.
-    } else if matches!(nav.page,Page::Host|Page::Join|Page::Menu) && edge&B!=0 {
-        editor::close();nav.page=Page::Button;nav.index=0;stock=false;
+    } else if matches!(nav.page,Page::Host|Page::Join|Page::Menu|Page::Servers|Page::Account) && edge&B!=0 {
+        editor::close();
+        nav.page=if nav.page==Page::Menu {Page::Button} else {Page::Menu};
+        nav.index=0;stock=false;
     } else if edge&B!=0 || *((selector+0x280) as *const u8)!=0 {
         editor::close();
         move_native_cursor(selector,3);CAPTURED_SELECTOR.store(0,Ordering::Release);
@@ -257,21 +270,30 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         stock=false;
         decided.write(-1);
         let first=usize::from(nav.page==Page::Host);
-        let last=if nav.page==Page::Menu{1}else{3};
+        let last=match nav.page {Page::Host|Page::Join=>4,Page::Account=>1,_=>3};
         if edge&UP!=0 {nav.index=nav.index.saturating_sub(1).max(first);}
         if edge&DOWN!=0 {nav.index=(nav.index+1).min(last);}
-        if edge&A!=0 {
+        if matches!(nav.page,Page::Host|Page::Join) && nav.index==3 && edge&(LEFT|RIGHT)!=0 {
+            editor::request(Action::Players);
+        } else if edge&A!=0 {
             match nav.page {
                 Page::Button=>{nav.page=Page::Menu;nav.index=0;}
                 Page::Menu=>{
-                    let host=nav.index!=0;
-                    if editor::request(if host{Action::HostForm}else{Action::JoinForm}) {
-                        nav.page=if host{Page::Host}else{Page::Join};nav.index=usize::from(host);
+                    let (page, action) = match nav.index {
+                        0 => (Page::Join, Some(Action::JoinForm)),
+                        1 => (Page::Host, Some(Action::HostForm)),
+                        2 => (Page::Servers, None),
+                        _ => (Page::Account, Some(Action::AccountForm)),
+                    };
+                    if action.is_none_or(editor::request) {
+                        nav.page=page;nav.index=usize::from(page==Page::Host);
                     }
                 }
                 Page::Host|Page::Join=>{
-                    let action=[Action::Address,Action::Port,Action::Password,Action::Submit][nav.index];
-                    editor::request(action);
+                    editor::request(crate::form_input::ROOM_FIELDS[nav.index]);
+                }
+                Page::Account=>{
+                    editor::request(if nav.index==0 {Action::Email} else {Action::AccountPassword});
                 }
                 _=>(),
             }

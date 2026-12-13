@@ -11,3 +11,7 @@ Both room roles can use either Local Wireless station or access-point calls. The
 ### 2026-12-13 · Private LDN migration
 
 The room protocol carries ordinary LDN networks. After its host leaves, Smash may try to create a private replacement network. Keep all 25 stateful LDN imports on the virtual backend during that visit. Private creation and connection return the game's existing connection-failed result, and private scans report zero networks. Accept-all on an active AP succeeds. Unsupported policies and individual rejection return an error. The two pure address constructors use the SDK.
+
+### 2026-12-13 · Smash Switch Connect phase 1
+
+The existing last-host format carries forward to the renamed settings directory. Keep the protocol-1 room metadata stable for Eden. The dashboard adds OpenSmash and local account entry. The private and official OpenSmash relay transports remain design work.

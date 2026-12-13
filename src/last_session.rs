@@ -1,4 +1,5 @@
 //! last-host.txt originally contained just the last joined IPv4 endpoint.
+use crate::proxy::Profile;
 use std::net::SocketAddrV4;
 use std::num::NonZeroU16;
 
@@ -7,28 +8,79 @@ pub(crate) const DEFAULT_PORT: u16 = 24872;
 pub(crate) struct LastSession {
     pub join: Option<SocketAddrV4>,
     pub host_port: u16,
+    pub host_profile: Profile,
+    pub join_profile: Profile,
 }
 
 impl LastSession {
     pub fn parse(text: &str) -> Self {
         let mut lines = text.lines();
         let join = lines.next().and_then(|line| line.trim().parse().ok());
-        let host_port = lines.find_map(|line| line.strip_prefix("host_port="))
-            .and_then(|value| value.parse::<NonZeroU16>().ok())
-            .map_or(DEFAULT_PORT, NonZeroU16::get);
-        Self { join, host_port }
+        let mut last = Self { join, host_port: DEFAULT_PORT, join_profile: Profile::Eden, host_profile: Profile::Eden };
+        for line in lines {
+            match line.split_once('=') {
+                Some(("host_port", v)) => last.host_port = v.parse::<NonZeroU16>().map_or(DEFAULT_PORT, NonZeroU16::get),
+                Some(("join_players", "OpenSmash")) => last.join_profile = Profile::OpenSmash,
+                Some(("host_players", "OpenSmash")) => last.host_profile = Profile::OpenSmash,
+                _ => (),
+            }
+        }
+        last
     }
 
     pub fn encode(&self) -> String {
         let join = self.join.map(|to| to.to_string()).unwrap_or_default();
-        format!("{join}\nhost_port={}\n", self.host_port)
+        format!("{join}\nhost_port={}\njoin_players={}\nhost_players={}\n", self.host_port, self.join_profile.name(), self.host_profile.name())
     }
+}
+
+/// Read the active settings first. Only a missing destination consults the old file.
+pub(crate) fn load<'a>(
+    new: &std::path::Path, present: bool,
+    legacy: impl FnOnce() -> std::io::Result<Option<&'a std::path::Path>>,
+) -> std::io::Result<LastSession> {
+    if present { return Ok(LastSession::parse(&std::fs::read_to_string(new)?)); }
+    let Some(old) = legacy()? else { return Ok(LastSession::parse("")); };
+    let last = LastSession::parse(&std::fs::read_to_string(old)?);
+    let temp = new.with_extension("tmp");
+    std::fs::write(&temp, last.encode())?;
+    std::fs::rename(temp, new)?;
+    Ok(last)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn carry_over_once() {
+        let dir = std::env::temp_dir().join(format!("smash-switch-migration-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old");
+        let new = dir.join("new");
+        for text in ["192.0.2.3:5000", "192.0.2.3:5000\nhost_port=5001\n"] {
+            std::fs::write(&old, text).unwrap();
+            load(&new, false, || Ok(Some(&old))).unwrap();
+            let reopened = load(&new, true, || panic!("read legacy after migration")).unwrap();
+            assert_eq!(reopened.encode(), LastSession::parse(text).encode());
+            assert_eq!(std::fs::read_to_string(&new).unwrap(), LastSession::parse(text).encode());
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), text);
+            std::fs::remove_file(&new).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn remembered_players_are_separate() {
+        for (join, host) in [(Profile::Eden,Profile::OpenSmash),(Profile::OpenSmash,Profile::Eden)] {
+            let mut saved = LastSession::parse("192.0.2.1:24872\nhost_port=24874\n");
+            assert_eq!((saved.join_profile,saved.host_profile),(Profile::Eden,Profile::Eden));
+            saved.join_profile = join;
+            saved.host_profile = host;
+            let next = LastSession::parse(&saved.encode());
+            assert_eq!((next.join_profile,next.host_profile),(join,host));
+        }
+    }
     #[test]
     fn old_file_preserves_join_and_defaults_host() {
         let last = LastSession::parse("192.0.2.12:34567\n");

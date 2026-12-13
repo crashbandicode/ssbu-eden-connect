@@ -59,7 +59,7 @@ fn string(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(s);
 }
 pub struct Server<S: Socket> {
-    pub budget:crate::reliable::Budget,
+    pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget,
     host: Host<S>,
     members: Vec<Member>,
     port: u16,
@@ -81,6 +81,7 @@ impl<S: Socket> Server<S> {
         )
         .map_err(|_| "transport_init")?;
         Ok(Self {
+            profile:Default::default(),
             budget:Default::default(),
             host,
             pending: Vec::with_capacity(PENDING_LIMIT),
@@ -213,7 +214,7 @@ impl<S: Socket> Server<S> {
     fn route(&mut self, source: Option<PeerID>, wire: &[u8]) -> Option<bool> {
         let (from, to, broadcast) = match wire.first()? {
             5 => {
-                let (r, _) = Route::read(wire)?;
+                let (r, _) = Route::read_for(self.profile,wire)?;
                 (r.from.ip().octets(), r.to.ip().octets(), r.broadcast)
             }
             6 => {
