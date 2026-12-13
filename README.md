@@ -26,6 +26,10 @@ Submitting the form takes effect when Smash enters Local Wireless. The host crea
 
 *Confirming Leave Battle returns the guest to Rooms List with “Left the room”. Yoga, 2026-12-13, release `c8e299cd`.* [Open the clip](docs/media/ui-guest-leave.mp4)
 
+<video src="docs/media/ui-host-leave.mp4" autoplay muted loop playsinline controls></video>
+
+*The host confirms closing the room and returns to Rooms List. The stock guest receives the room closure. Yoga, 2026-12-13, release `705ff552`.* [Open the host exit clip](docs/media/ui-host-leave.mp4)
+
 Guests on another network need the host’s public IPv4 address and chosen UDP port. Forward that UDP port on the router to the console’s displayed LAN address. A carrier-grade NAT can prevent inbound hosting. Switch hardware and WAN play are untested.
 
 ### Automation entry
@@ -36,7 +40,7 @@ On the Main Menu, highlight the native Local Wireless dashboard row, issue Join 
 
 ### Wi-Fi safe
 
-Eden Connect opens a room socket only after a deliberate entry into Local Wireless. Ordinary entry uses the stock radio. For stock visits, the socket and wireless hooks pass calls directly to the SDK. If an Eden Connect room ends while Smash still has its virtual Local Wireless visit open, the game receives disconnected wireless state until it finalizes that visit, leaves the scene, or starts a new native visit. The disconnected visit has no room socket. Online refuses a room command. Leaving Local Wireless revokes game traffic immediately. The worker may send a final room disconnect to existing peers, then closes the socket within one second or immediately on entry to Online. The owned-seat Quickplay comparison for this change is pending.
+Eden Connect opens a room socket only after a deliberate entry into Local Wireless. Ordinary entry uses the stock radio. For stock visits, the socket and wireless hooks pass calls directly to the SDK. If an Eden Connect room ends while Smash still has its virtual Local Wireless visit open, the game receives disconnected wireless state until it finalizes that visit, leaves the scene, or starts a new native visit. The disconnected visit has no room socket. Online refuses a room command. Leaving Local Wireless revokes game traffic immediately. The worker may send a final room disconnect to existing peers, then closes the socket within one second or immediately on entry to Online. In an owned Eden Quickplay match with the plugin installed on one seat, both seats recorded normal end frame 11121 with zero desync detected. All 111 plugin traffic samples across that boot were zero.
 
 ### Security notes
 The Switch software keyboard supports masked password entry. In Eden, enabling applet debug logging can write submitted keyboard text to the emulator’s own log. Other plugins that call nn::ldn directly see the real radio.
