@@ -55,9 +55,9 @@ fn members(count: usize) -> &'static str {
     if count == 1 { "member" } else { "members" }
 }
 
-pub(super) fn line() -> Option<[u8; 96]> {
+pub(super) fn line() -> Option<([u8; 96],bool)> {
     let visit=super::local_scene::MODE.visit()?;
-    LINE.try_lock().ok().filter(|guard|guard.2==visit.get()).map(|guard| guard.1)
+    LINE.try_lock().ok().filter(|guard|guard.2==visit.get()).map(|guard| (guard.1,matches!(guard.0,Status::Hosting(..)|Status::Connected(..))))
 }
 
 unsafe extern "C" {

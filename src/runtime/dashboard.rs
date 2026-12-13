@@ -2,7 +2,7 @@
 //! resource callback. No pane pointer survives the controller update.
 use super::editor::{self, Action};
 use skyline::hooks::{getRegionAddress, Region};
-use skyline::nn::{hid,ui2d::{Pane,Parts,TextBox,TextBoxFlag}};
+use skyline::nn::{hid,ui2d::{Layout,Pane,Parts,TextBox,TextBoxFlag}};
 use std::{ffi::CStr,sync::Mutex};
 
 const ICON_NAME:&CStr=c"eden_icon";
@@ -218,23 +218,68 @@ unsafe fn frame(ctx:usize) {
     if stock {original!()(ctx);}
 }
 
-// The native controller uses this vector to reach the local_top layout at
-// 1bd4568..1bd45a0. Resolve again within this call; no stale pane cache.
-#[skyline::hook(offset=0x1bd7a64,inline)]
-unsafe fn room_frame(context:&skyline::hooks::InlineCtx) {
-    if super::local_scene::MODE.visit().is_none() {return;}
-    let ctx=context.registers[0].x() as usize;
-    let Some(begin)=ptr(ctx,0x10) else{return;};
-    let Some(end)=ptr(ctx,0x18) else{return;};
-    if end<=begin || end-begin>256 {return;}
-    let Some(root)=ptr(begin,0).and_then(|p|ptr(p,0)).and_then(|p|ptr(p,0))
-        .and_then(|p|ptr(p,16)).and_then(|p|ptr(p,8)).and_then(|p|ptr(p,0x18)) else{return;};
-    let Some(pane)=find(root as *mut Pane,STATUS_NAME) else{return;};
-    let line=super::room_status::line().unwrap_or([0;96]);
-    let bytes=line.split(|&b|b==0).next().unwrap_or_default();
-    let text=std::str::from_utf8(bytes).unwrap_or("");
+static LIST_TICK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+static LEAVE:std::sync::OnceLock<Mutex<crate::local_mode::LeaveButton>>=std::sync::OnceLock::new();
+fn tick()->u64 {unsafe{skyline::nn::os::GetSystemTick() as u64}}
+
+// Same phase stack as the native bridge's room_list observer. The rooms list
+// uses phase 2, while Create a Room has phase 3 on this same layout.
+unsafe fn stable_phase(ctx:usize,depth:usize,stack:usize,current:usize,expected:u32)->bool {
+    let n=((ctx+depth) as *const u32).read();
+    n<19 && ((ctx+current) as *const u32).read()==expected
+        && ((ctx+stack+4*n as usize) as *const u32).read()==expected
+}
+#[skyline::hook(offset=0x185936c,inline)]
+unsafe fn list_phase(ctx:&skyline::hooks::InlineCtx) {
+    if !super::local_scene::active(){return;}
+    let owner=ctx.registers[20].x() as usize;
+    let base=getRegionAddress(Region::Text) as usize;
+    let ready=ptr(owner,0)==Some(owner) && ptr(owner,8)==Some(base+0x18557b0)
+        && ((owner+16) as *const usize).read()==0 && stable_phase(owner,0x134,0xe8,0x138,5)
+        && ptr(owner,0x158).and_then(|p|ptr(p,0x80)).is_some_and(|list|
+            ((list+0x1c4) as *const u32).read()==0 && stable_phase(list,0x124,0xd8,0x128,2));
+    LIST_TICK.store(if ready {tick()} else {0},Ordering::Release);
+}
+
+#[skyline::hook(offset=0x377471c,inline)]
+unsafe fn waiting_archive(ctx:&skyline::hooks::InlineCtx) {
+    if !super::local_scene::active(){return;}
+    let size=ctx.registers[23].x() as usize;
+    if !matches!(size,1_284_116|1_836_932){return;}
+    let Some(archive)=ptr(ctx.registers[22].x() as usize,0x168) else{return;};
+    crate::dashboard_layout::add_waiting_status(std::slice::from_raw_parts_mut(archive as *mut u8,size));
+}
+
+#[skyline::hook(offset=0x375efac,inline)]
+unsafe fn status_frame(ctx:&skyline::hooks::InlineCtx) {
+    if super::local_scene::MODE.visit().is_none(){return;}
+    let layout=ctx.registers[0].x() as *const Layout;
+    if layout.is_null() || (*layout).layout_name.is_null(){return;}
+    let name=CStr::from_ptr((*layout).layout_name).to_bytes();
+    let now=tick();
+    let safe=match name {
+        b"local_top"=>now.saturating_sub(LIST_TICK.load(Ordering::Acquire))<960_000,
+        b"info_waiting"=>{
+            let base=getRegionAddress(Region::Text) as usize;
+            ((base+0x53144d8) as *const u8).read()&1!=0 && ((base+0x52c51b0) as *const u8).read()==0x0d
+                && ((base+0x53050f0) as *const u32).read()==0x0201_0000
+        }
+        _=>return,
+    };
+    let Some(pane)=find((*layout).root_pane,STATUS_NAME) else{return;};
+    if name==b"info_waiting" && !safe {show(pane,false);return;}
+    let Some((mut line,connected))=super::room_status::line() else{return;};
+    let mut n=line.iter().position(|b|*b==0).unwrap_or(line.len());
+    if safe && connected {
+        let hint=b"   R Stick Leave";
+        if n+hint.len()<line.len() {line[n..n+hint.len()].copy_from_slice(hint);n+=hint.len();}
+        if let Some(mut button)=LEAVE.get().and_then(|l|l.try_lock().ok()) {
+            if button.sample(pane as usize,now,buttons()) {editor::request(Action::Leave);}
+        }
+    }
+    let text=std::str::from_utf8(&line[..n]).unwrap_or("");
     show(pane,!text.is_empty());
-    if !text.is_empty() {paint_text(pane,text,false);}
+    if !text.is_empty(){paint_text(pane,text,false);}
 }
 
 pub(super) fn install() {
@@ -245,8 +290,10 @@ pub(super) fn install() {
     };
     if guard(FRAME,0x2b118735) && guard(FIND,0x92399d57) && guard(0x3776a6c,0xf7f826ff) {
         skyline::install_hook!(frame);
-        if guard(0x1bd7a24,0x83a0657d) && (unsafe{*((base+0x1bd7a64) as *const u32)})==0xaa0003f3 {
-            skyline::install_hook!(room_frame);
+        if guard(0x377471c,0x54d09443) && guard(0x375efac,0xaceb318c)
+            && guard(0x185936c,0xebe9b5a2) {
+            let _=LEAVE.set(Mutex::default());
+            skyline::install_hooks!(waiting_archive,list_phase,status_frame);
         }
     }
 }

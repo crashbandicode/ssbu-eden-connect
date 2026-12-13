@@ -136,3 +136,48 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
     put32(buffer,8,LOCAL_CAPACITY);
     Some(LOCAL_CAPACITY)
 }
+
+// The game has already copied this SARC, including TrainingRooms' optional
+// waiting HUD. Relocate one intact key-help layout into the padding before
+// the shader. Its old span makes room for one additional native TextBox.
+pub fn add_waiting_status(archive: &mut [u8]) -> bool {
+    const DATA:usize=12288;
+    const LAYOUT_NODE:usize=32+54*16;
+    const HELP_NODE:usize=LAYOUT_NODE+16;
+    let (directory,layout_hash,start,end,help,spare,insert,source) = match archive.len() {
+        1_284_116 => (0x011b059e,0x7390d5c1,93248,109384,109392,25472,14376,8952),
+        1_836_932 => (0x6df1deb6,0xaffb84ba,93160,378892,378896,25344,283972,88064),
+        _=>return false,
+    };
+    if signature(&archive[..DATA])!=directory || signature(&archive[DATA+start..DATA+end])!=layout_hash {
+        return false;
+    }
+    const HELP_SIZE:usize=2432;
+    archive.copy_within(DATA+help..DATA+help+HELP_SIZE,DATA+spare);
+    put32(archive,HELP_NODE+8,spare);
+    put32(archive,HELP_NODE+12,spare+HELP_SIZE);
+    put32(archive,LAYOUT_NODE+12,end+LOCAL_TEXT);
+    let layout=&mut archive[DATA+start..DATA+end+LOCAL_TEXT];
+    let original=end-start;
+    layout.copy_within(insert..original,insert+LOCAL_TEXT);
+    layout.copy_within(source..source+168,insert);
+    put32(layout,12,original+LOCAL_TEXT);
+    let count=u16::from_le_bytes(layout[16..18].try_into().unwrap());
+    layout[16..18].copy_from_slice(&(count+1).to_le_bytes());
+    let pane=&mut layout[insert..insert+LOCAL_TEXT];
+    put32(pane,4,LOCAL_TEXT);
+    pane[8]&=!1;
+    pane[9]=0;
+    pane[12..36].fill(0);
+    pane[12..23].copy_from_slice(b"eden_status");
+    pane[44..48].copy_from_slice(&560f32.to_le_bytes());
+    pane[48..52].copy_from_slice(&425f32.to_le_bytes());
+    pane[68..72].copy_from_slice(&1f32.to_le_bytes());
+    pane[72..76].copy_from_slice(&1f32.to_le_bytes());
+    pane[76..80].copy_from_slice(&745f32.to_le_bytes());
+    pane[80..84].copy_from_slice(&58f32.to_le_bytes());
+    pane[116..120].copy_from_slice(&28f32.to_le_bytes());
+    pane[120..124].copy_from_slice(&34f32.to_le_bytes());
+    reserve_text(pane);
+    true
+}

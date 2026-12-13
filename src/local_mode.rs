@@ -76,3 +76,47 @@ mod tests {
         }
     }
 }
+
+/// One deliberate solo stick click. Opening a layout while the button is held
+/// and using a modified click for TrainingRooms scrollback both remain inert.
+#[derive(Default)]
+pub struct LeaveButton {
+    surface:usize,
+    first:u64,
+    last:u64,
+    down:bool,
+    solo:bool,
+}
+impl LeaveButton {
+    pub fn sample(&mut self,surface:usize,tick:u64,held:u64)->bool {
+        const RIGHT_STICK:u64=1<<5;
+        let down=held&RIGHT_STICK!=0;
+        if surface!=self.surface || tick.saturating_sub(self.last)>4_800_000 {
+            *self=Self{surface,first:tick,last:tick,down,solo:false};
+            return false;
+        }
+        self.last=tick;
+        let leave=self.down && !down && self.solo && held==0;
+        if down && !self.down {self.solo=tick.saturating_sub(self.first)>=9_600_000;}
+        if held & !RIGHT_STICK!=0 || !down {self.solo=false;}
+        self.down=down;
+        leave
+    }
+}
+#[cfg(test)]
+mod leave_tests {
+    use super::LeaveButton;
+    #[test]
+    fn leave_requires_one_unmodified_click_after_the_grace_on_the_same_surface(){
+        let mut key=LeaveButton::default();
+        for i in 0..=8 {assert!(!key.sample(1,i*1_600_000,if i<=6{32}else{0}));}
+        assert!(!key.sample(1,14_400_000,32));
+        assert!(!key.sample(1,16_000_000,32|4096));
+        assert!(!key.sample(1,17_600_000,0));
+        assert!(!key.sample(1,19_200_000,32));
+        assert!(key.sample(1,20_800_000,0));
+        assert!(!key.sample(1,22_400_000,0));
+        assert!(!key.sample(1,24_000_000,32));
+        assert!(!key.sample(2,25_600_000,0));
+    }
+}
