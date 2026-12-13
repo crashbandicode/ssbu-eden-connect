@@ -167,8 +167,25 @@ pub fn normal_service(failure: Option<&str>, publication_failed:bool)->bool {
     failure.is_none() && !publication_failed
 }
 
+/// Check before every ENet service call, including queued events on the host.
+pub fn service_batch(running: impl Fn() -> bool) -> impl Iterator<Item = usize> {
+    (0..32).take_while(move |_| running())
+}
+
 #[cfg(test)]
 mod service_tests {
+    #[test]
+    fn callback_failure_ends_current_batch() {
+        let terminal = std::cell::Cell::new(false);
+        let running = || super::normal_service(None, terminal.get());
+        let mut services = 0;
+        for _ in super::service_batch(running) {
+            services += 1;
+            terminal.set(true); // publication failed inside the receive callback
+        }
+        assert_eq!(services, 1);
+        assert!(!running()); // the ordinary UDP receive gate
+    }
     #[test]
     fn terminal_control_result_skips_normal_service() {
         assert!(super::normal_service(None,false));

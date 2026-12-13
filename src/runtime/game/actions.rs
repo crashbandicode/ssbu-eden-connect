@@ -48,7 +48,7 @@ pub(super) fn net(epoch:u64)->Result<Network,u32>{
     if matches!(v.state,crate::ldn::State::Created|crate::ldn::State::Connected){Ok(v.network)}else{Err(BAD_STATE)}
 }
 fn check(epoch:u64)->Result<(),u32>{
-    if VISIT.load(Acquire)==epoch && ADMISSION.session().is_some_and(|(id,_)|u64::from(id.get())==epoch){Ok(())}else{Err(CONNECTION_FAILED)}
+    if visit()==epoch && ADMISSION.session().is_some_and(|(id,_)|u64::from(id.get())==epoch){Ok(())}else{Err(CONNECTION_FAILED)}
 }
 pub(super) unsafe fn dispatch(index:usize,epoch:u64,pc:usize,get:&impl Fn(usize)->usize)->Result<(),u32>{
     if index==0 {

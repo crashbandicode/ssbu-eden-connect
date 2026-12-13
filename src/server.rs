@@ -252,11 +252,12 @@ impl<S: Socket> Server<S> {
     }
     pub fn tick(
         &mut self,
+        running: impl Fn() -> bool,
         mut receive: impl FnMut(&[u8], &mut [u8]) -> Option<usize>,
         mut lost: impl FnMut(Ip),
     ) -> Result<(), S::Error> {
         self.expire(Instant::now());
-        for _ in 0..32 {
+        for _ in crate::closing::service_batch(&running) {
             match self.host.service()? {
                 None => break,
                 Some(Event::Connect {peer,..}) => {
@@ -273,6 +274,7 @@ impl<S: Socket> Server<S> {
                     self.pending.retain(|(p,_)|*p!=id);
                     if let Some(i) = self.members.iter().position(|m| m.peer == Some(id)) {
                         lost(self.members.remove(i).ip);
+                        if !running() { break; }
                         self.publish_roster(None);
                     }
                 }
@@ -311,6 +313,7 @@ impl<S: Socket> Server<S> {
                                 if let Some(w) =
                                     receive(packet.data(), &mut out).and_then(|n| out.get(..n))
                                 {
+                                    if !running() { break; }
                                     self.send_room(w);
                                 }
                         }

@@ -23,23 +23,49 @@ impl LocalMode {
     }
 }
 
-// Called before reading any game argument, observing an SDK call or handling
-// a socket. Only an admitted Initialize can establish a virtual SDK visit.
-pub fn hook_visit(active_room:bool, admission:u32, initialize:bool, visit:&AtomicU64) -> Option<u64> {
-    if !active_room || admission==0 { return None; }
-    let id=u64::from(admission);
-    let current=visit.load(Acquire);
-    if current==id {return Some(id);}
-    if current!=0 || !initialize { return None; }
-    Some(id)
-}
+/// Read directly by the import stubs. The low three bits select dispatch
+/// and the high word identifies the admission. Retirement clears only LIVE.
+#[derive(Default)]
+#[repr(transparent)]
+pub struct Ownership(AtomicU64);
+const LIVE: u64 = 1;
+const INITIALIZING: u64 = 2;
+const OWNED: u64 = 4;
 
-pub fn finish_visit(visit:&AtomicU64,epoch:u64,index:usize,result:u32) {
-    if index==0 && result==0 {
-        let _=visit.compare_exchange(0,epoch,AcqRel,Acquire);
-    } else if index==1 {
-        let _=visit.compare_exchange(epoch,0,AcqRel,Acquire);
+impl Ownership {
+    pub const fn new() -> Self { Self(AtomicU64::new(0)) }
+    pub fn snapshot(&self) -> u64 { self.0.load(Acquire) }
+    pub fn admitted(word: u64) -> bool { word & LIVE != 0 }
+    pub fn visit(word: u64) -> u64 { if word & OWNED != 0 { word >> 32 } else { 0 } }
+    pub fn activate(&self, epoch: u32) {
+        let word = self.snapshot();
+        if word & 7 == 0 {
+            let _ = self.0.compare_exchange(word, u64::from(epoch) << 32 | LIVE, AcqRel, Acquire);
+        }
     }
+    pub fn release(&self) { self.0.store(0, Release); }
+    pub fn retire(&self) {
+        // A simultaneous Initialize either wins the claim or sees retirement.
+        let _ = self.0.fetch_update(AcqRel, Acquire, |word| {
+            Self::admitted(word).then_some(word & !LIVE)
+        });
+    }
+    pub fn begin(&self, word: u64) -> bool {
+        word & 7 == LIVE && self.0.compare_exchange(
+            word, word | INITIALIZING, AcqRel, Acquire
+        ).is_ok()
+    }
+    fn finish(&self, epoch: u64, from: u64, to: u64) {
+        // Only retirement can change this epoch's admission bit mid-call.
+        for live in [LIVE, 0] {
+            let base = epoch << 32 | live;
+            if self.0.compare_exchange(base | from, base | to, AcqRel, Acquire).is_ok() { break; }
+        }
+    }
+    pub fn initialized(&self, epoch: u64, success: bool) {
+        self.finish(epoch, INITIALIZING, if success { OWNED } else { 0 });
+    }
+    pub fn finalize(&self, epoch: u64) { self.finish(epoch, OWNED, 0); }
 }
 
 /// The virtual SDK remains initialized while its room is disconnected.
@@ -90,51 +116,45 @@ mod tests {
     }
 
     #[test]
-    fn socket_dispatch_leaves_native_arguments_and_observations_alone() {
-        let visit=AtomicU64::new(0);
-        for (active,id) in [(false,0),(false,9),(true,0),(true,9)] {
-            if hook_visit(active,id,false,&visit).is_some() {
-                panic!("a native socket reached argument or telemetry dispatch");
-            }
+    fn native_visit_never_becomes_virtual_without_live_admission() {
+        let owner = Ownership::new();
+        for word in [0, 9 << 32] {
+            assert!(!owner.begin(word));
+            assert_eq!(owner.snapshot(), 0);
         }
     }
-
     #[test]
-    fn virtual_visit_follows_successful_initialize_and_every_finalize() {
-        let visit=AtomicU64::new(0);
-        assert_eq!(hook_visit(true,9,true,&visit),Some(9));
-        finish_visit(&visit,9,0,1);
-        assert_eq!(visit.load(Acquire),0);
-        finish_visit(&visit,9,0,0);
-        assert_eq!(visit.load(Acquire),9);
-        finish_visit(&visit,9,1,1);
-        assert_eq!(visit.load(Acquire),0);
+    fn finalize_relinquishes_only_the_matching_visit() {
+        let owner = Ownership::new();
+        owner.activate(12);
+        assert!(owner.begin(owner.snapshot()));
+        owner.initialized(12, true);
+        owner.finalize(11);
+        assert_eq!(Ownership::visit(owner.snapshot()), 12);
+        owner.finalize(12);
+        assert_eq!(Ownership::visit(owner.snapshot()), 0);
+    }
+    #[test]
+    fn retirement_during_initialize_preserves_dispatch() {
+        let owner = Ownership::new();
+        owner.activate(9);
+        assert!(owner.begin(owner.snapshot()));
+        owner.retire(); // Action committed, Initialize has not returned yet.
+        assert_ne!(owner.snapshot() & 7, 0);
+        owner.initialized(9, true);
+        assert_eq!(Ownership::visit(owner.snapshot()), 9);
+        owner.finalize(9);
+        assert_eq!(owner.snapshot() & 7, 0);
+        owner.activate(10);
+        let stale = owner.snapshot();
+        owner.retire();
+        assert!(!owner.begin(stale));
+        owner.activate(11);
+        assert!(owner.begin(owner.snapshot()));
+        owner.initialized(11, false);
+        assert_eq!(Ownership::visit(owner.snapshot()), 0);
     }
 
-    #[test]
-    fn retirement_after_classification_cannot_forward_an_owned_socket() {
-        let visit=AtomicU64::new(12);
-        let admission=std::sync::atomic::AtomicU32::new(12);
-        let classified=admission.load(Acquire);
-        admission.store(0,Release);
-        assert_eq!(hook_visit(true,classified,false,&visit),Some(12));
-        let book=crate::socket_book::Book::new();book.admit(12);
-        let tag=book.open_with(12,||5,|_|panic!()).unwrap();
-        book.retire();
-        assert!(book.tail_refuses(18,0,tag.fd));
-        assert!(book.tail_refuses(15,crate::thread_gate::SOCKET_RETURN,0));
-    }
-
-    #[test]
-    fn inactive_initialize_performs_no_visit_write() {
-        for previous in [0,77] {
-            let visit=AtomicU64::new(previous);
-            for (active,id) in [(false,0),(false,9),(true,0)] {
-                assert_eq!(hook_visit(active,id,true,&visit),None);
-                assert_eq!(visit.load(Relaxed),previous);
-            }
-        }
-    }
 }
 
 /// An inner room exit finishes at the native Rooms List. Match transitions and

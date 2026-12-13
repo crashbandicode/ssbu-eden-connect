@@ -50,3 +50,4 @@ Anyone who has the room password can send traffic to the other members. A stock 
 Build: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo skyline build --release`. MIT licensed. Developed with the assistance of AI.
 
 ENet uses its default inbound fragment assembly limits before Eden Connect can validate a room packet.
+Scan, Connect and CreateNetwork first initialize a completion cell in an exclusively owned, worker-prepared ticket. This hook path allocates no memory.

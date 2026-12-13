@@ -19,16 +19,16 @@ impl<S: Socket> Client<S> {
     pub fn tick(&mut self) { self.tick_control(|_,_|None); }
     /// The worker consumes payloads only after fake-IP assignment, on reliable room channel 0.
     pub fn tick_control(&mut self, mut on_ldn:impl FnMut(&[u8], &mut [u8])->Option<usize>) {
-        self.tick_room(|w,out| if w[0]==6 {on_ldn(w,out)}else{None});
+        self.tick_room(|| true, |w,out| if w[0]==6 {on_ldn(w,out)}else{None});
     }
     pub fn send_room(&mut self, wire:&[u8]) -> bool {
         if !matches!(self.state,State::Joined(_)) || !matches!(wire.first(),Some(5|6)){return false;}
         let Some(packet)=self.budget.packet(wire) else{return false;};
         self.host.peers_mut().next().is_some_and(|peer|peer.send(0,&packet).is_ok())
     }
-    pub fn tick_room(&mut self, mut on_room:impl FnMut(&[u8], &mut [u8])->Option<usize>) {
+    pub fn tick_room(&mut self, running: impl Fn() -> bool, mut on_room:impl FnMut(&[u8], &mut [u8])->Option<usize>) {
         // A bounded batch leaves command consumption responsive even with busy room traffic.
-        for _ in 0..32 {
+        for _ in crate::closing::service_batch(&running) {
             match self.host.service() {
                 Ok(Some(Event::Connect {peer,..})) if self.state==State::Connecting => {
                     let Some(join)=self.join.take() else {self.state=State::End("protocol_error");break};
@@ -39,6 +39,7 @@ impl<S: Socket> Client<S> {
                 Ok(Some(Event::Receive{channel_id:0,packet,peer})) if matches!(self.state,State::Joined(_)) && matches!(packet.data().first(),Some(5|6)) => {
                     let mut response=[0u8;15+0x480];
                     if let Some(n)=on_room(packet.data(),&mut response) {
+                        if !running() { break; }
                         let Some(bytes)=response.get(..n) else { self.state=State::End("protocol_error");break; };
                         let Some(packet)=self.budget.packet(bytes) else{self.state=State::End("send_budget");break;};
                         if peer.send(0,&packet).is_err(){self.state=State::End("send_failed");break;}

@@ -3,10 +3,12 @@
 use std::sync::atomic::{AtomicU32,AtomicU64,Ordering::SeqCst};
 use crate::datagram::Tag;
 pub const BROADCAST:u32=1<<16;
+// The stubs can bypass all fd inspection when the first word is zero.
+#[repr(C)]
 #[derive(Default)]
-pub struct Book { current:AtomicU64, serial:AtomicU32, options:AtomicU64,owner:AtomicU64 }
+pub struct Book { held: AtomicU32, descriptors: [AtomicU64; 4], current:AtomicU64, serial:AtomicU32, options:AtomicU64,owner:AtomicU64 }
 impl Book {
-    pub const fn new()->Self{Self{current:AtomicU64::new(0),serial:AtomicU32::new(0),options:AtomicU64::new(0),owner:AtomicU64::new(0)}}
+    pub const fn new()->Self{Self{held:AtomicU32::new(0),descriptors:[const { AtomicU64::new(0) }; 4],current:AtomicU64::new(0),serial:AtomicU32::new(0),options:AtomicU64::new(0),owner:AtomicU64::new(0)}}
     fn idle(session:u64)->u64{(session<<32)|u64::from(u32::MAX)}
     pub fn admit(&self,session:u64){self.current.store(Self::idle(session),SeqCst);}
     pub fn open_with(&self,session:u64,open:impl FnOnce()->i32,close:impl FnOnce(i32))->Result<Tag,i32>{
@@ -18,16 +20,26 @@ impl Book {
         let reservation=prefix|u64::from(u32::MAX-1);
         self.current.compare_exchange(Self::idle(session),reservation,SeqCst,SeqCst)
             .map_err(|actual|if actual==0 || actual as u32==u32::MAX {107}else{24})?;
+        // Reserve attribution before calling the SDK; never evict an unclosed fd.
+        let Some(slot) = self.descriptors.iter().find(|slot|
+            slot.compare_exchange(0, reservation, SeqCst, SeqCst).is_ok()
+        ) else {
+            let _ = self.current.compare_exchange(reservation, Self::idle(session), SeqCst, SeqCst);
+            return Err(24);
+        };
+        self.held.fetch_add(1, SeqCst);
         let fd=open();
         if fd<0{
+            self.release(slot);
             let _=self.current.compare_exchange(reservation,Self::idle(session),SeqCst,SeqCst);
             return Err(0); // Preserve native errno.
         }
         // Generation tags keep late stores from replacing a newer opener's data.
         self.options.fetch_max(prefix,SeqCst);
         self.owner.fetch_max(prefix|session,SeqCst);
+        slot.store(prefix | fd as u64, SeqCst);
         if self.current.compare_exchange(reservation,prefix|fd as u64,SeqCst,SeqCst).is_err(){
-            close(fd);return Err(107);
+            close(fd);self.release(slot);return Err(107);
         }
         Ok(Tag{fd,generation:gen.into(),session})
     }
@@ -40,19 +52,38 @@ impl Book {
         (self.current.load(SeqCst)==id).then_some(tag)
     }
     fn id(t:Tag)->u64{(t.generation<<32)|u64::from(t.fd as u32)}
-    pub fn close(&self,t:Tag)->bool{self.current.compare_exchange(Self::id(t),Self::idle(t.session),SeqCst,SeqCst).is_ok()}
-    pub fn retire(&self){
-        // Revoke pending opens, but leave a published SDK fd owned until Close.
-        self.current.fetch_update(SeqCst,SeqCst,|id|
-            (id as u32>i32::MAX as u32).then_some(0)).ok();
+    pub fn held(&self) -> u32 { self.held.load(SeqCst) }
+    fn release(&self, slot: &AtomicU64) {
+        slot.store(0, SeqCst);
+        self.held.fetch_sub(1, SeqCst);
     }
-    pub fn tail_refuses(&self,index:usize,pc:usize,fd:i32)->bool {
-        match index {
-            15=>pc==crate::thread_gate::SOCKET_RETURN,
-            16..=19=>self.tag().is_some_and(|tag|tag.fd==fd),
-            _=>false,
+    fn descriptor(&self, fd: i32) -> Option<(&AtomicU64, u64)> {
+        if fd < 0 { return None; }
+        // During SDK fd reuse the newer generation wins.
+        self.descriptors.iter().filter_map(|slot| {
+            let id = slot.load(SeqCst);
+            (id != 0 && id as u32 != u32::MAX-1 &&
+             (id as u32 & i32::MAX as u32) == fd as u32).then_some((slot, id))
+        }).max_by_key(|(_, id)| id >> 32)
+    }
+    pub fn owns(&self, fd: i32) -> bool { self.descriptor(fd).is_some() }
+    pub fn close_with(&self, fd: i32, native: impl FnOnce(i32) -> i32) -> Option<Result<i32, i32>> {
+        let (slot, id) = self.descriptor(fd)?;
+        let closing = id | (1 << 31);
+        if id == closing || slot.compare_exchange(id, closing, SeqCst, SeqCst).is_err() {
+            return Some(Err(9));
         }
+        let rc = native(fd);
+        if rc < 0 {
+            slot.store(id, SeqCst);
+        } else {
+            let session = self.owner.load(SeqCst) as u32;
+            let _ = self.current.compare_exchange(id, Self::idle(session.into()), SeqCst, SeqCst);
+            self.release(slot);
+        }
+        Some(Ok(rc))
     }
+    pub fn retire(&self) { self.current.store(0, SeqCst); }
     pub fn options(&self,t:Tag)->Option<u32>{
         let bits=self.options.load(SeqCst);
         (bits>>32==t.generation && self.current.load(SeqCst)==Self::id(t)).then_some(bits as u32)
@@ -72,19 +103,22 @@ impl Book {
 mod tests {
     use super::*;
     #[test]
-    fn disconnected_gameplay_fd_and_open_never_forward_to_sdk() {
-        let book=Book::new();
+    fn close_and_readmission_keep_attribution() {
+        let book = Book::new();
         book.admit(3);
-        let tag=book.open_with(3,||7,|_|panic!()).unwrap();
+        book.open_with(3, || 7, |_| panic!()).unwrap();
         book.retire();
-        for i in 16..=19 {
-            assert!(book.tail_refuses(i,0,7));
-            assert!(!book.tail_refuses(i,0,8));
-        }
-        assert!(book.tail_refuses(15,crate::thread_gate::SOCKET_RETURN,0));
-        assert!(!book.tail_refuses(15,0,0));
-        assert!(book.close(tag));
-        assert!(!book.tail_refuses(18,0,7));
+        book.admit(4);
+        book.open_with(4, || 8, |_| panic!()).unwrap();
+        assert!(book.owns(7) && book.owns(8));
+        let rc = book.close_with(7, |fd| {
+            assert!(book.owns(fd)); // concurrent SendTo before SDK Close returns
+            assert_eq!(book.close_with(fd, |_| panic!()), Some(Err(9)));
+            0
+        });
+        assert_eq!(rc, Some(Ok(0)));
+        assert!(!book.owns(7) && book.owns(8));
+        assert_eq!(book.held(), 1);
     }
     #[test]
     fn native_open_returning_after_retirement_closes_only_its_fd(){

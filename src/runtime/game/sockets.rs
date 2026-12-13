@@ -8,16 +8,16 @@ fn fail(e: i32) -> usize {
     unsafe { set_errno(e) };
     usize::MAX
 }
-pub(super) fn tail(i:usize,pc:usize,arg:impl FnOnce()->i32)->Option<usize>{
-    if i==20 {return None;}
-    let fd=if i==15 {0}else{arg()};
-    if BOOK.tail_refuses(i,pc,fd){return Some(fail(107));}
-    if i==21 {
-        if let Some(tag)=BOOK.tag().filter(|tag|tag.fd==fd) {
-            if !BOOK.close(tag){return Some(fail(9));}
-        }
-    }
-    None
+pub(super) fn disconnected() -> usize { fail(107) }
+fn close_owned(fd: i32) -> Option<usize> {
+    let close: unsafe extern "C" fn(i32) -> i32 =
+        unsafe { std::mem::transmute(ORIGINAL.get()?[21]) };
+    BOOK.close_with(fd, |fd| unsafe { close(fd) })
+        .map(|rc| rc.map_or_else(fail, |value| value as usize))
+}
+pub(super) fn retained(i: usize, fd: i32) -> Option<usize> {
+    if i == 21 { close_owned(fd) }
+    else { BOOK.owns(fd).then(disconnected) }
 }
 fn again() -> usize {
     fail(11)
@@ -70,12 +70,8 @@ pub(super) unsafe fn call(
         });
     }
     let fd=get(0) as i32;
-    let t=BOOK.tag().filter(|t|t.fd==fd)?;
-    if i==21{
-        if !BOOK.close(t){return Some(fail(9));}
-        let close:unsafe extern "C" fn(i32)->i32=unsafe{std::mem::transmute(ORIGINAL.get()?[21])};
-        return Some(unsafe{close(fd)} as usize);
-    }
+    if i == 21 { return close_owned(fd); }
+    let Some(t) = BOOK.tag().filter(|t| t.fd == fd) else { return retained(i, fd); };
     if i==18{return Some(unsafe{send(t,epoch,&get)});}
     if t.session != epoch
         || ADMISSION

@@ -30,9 +30,9 @@ impl Live {
     }
 }
 static LIVE: Mutex<Option<Box<Live>>> = Mutex::new(None);
-// Zero until the game initializes an admitted Local Wireless session.
-static VISIT: AtomicU64 = AtomicU64::new(0);
-pub(super) fn visit()->u64{VISIT.load(Acquire)}
+use crate::local_mode::Ownership;
+static OWNER: Ownership = Ownership::new();
+pub(super) fn visit() -> u64 { Ownership::visit(OWNER.snapshot()) }
 static DISCONNECTED_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub(super) fn prepare_disconnect() {
     use crate::ldn::State;
@@ -53,15 +53,9 @@ pub(super) fn available(role: u8) -> bool { ROLES.load(Acquire) & usize::from(ro
 // Nonzero points to the immutable SDK table. Idle entry stubs preserve LR and
 // every game argument and branch directly, without a frame or Rust dispatch.
 static IDLE_TARGETS: AtomicUsize = AtomicUsize::new(0);
-pub(super) fn passthrough() {
-    if let Some(table)=ORIGINAL.get(){IDLE_TARGETS.store(table.as_ptr() as usize,Release);}
-}
-pub(super) fn release_scene() {
-    VISIT.store(0,Release);
-    passthrough();
-}
-pub(super) fn activate() {
-    if local_scene::active() { IDLE_TARGETS.store(0,Release); }
+pub(super) fn release_scene() { OWNER.release(); }
+pub(super) fn activate(epoch: NonZeroU32) {
+    if local_scene::active() { OWNER.activate(epoch.get()); }
 }
 static ORIGINAL: OnceLock<[usize; crate::imports::COUNT]> = OnceLock::new();
 unsafe extern "C" {
@@ -82,7 +76,7 @@ pub(super) fn admit(epoch: NonZeroU32, ip: Ip, notice: Notice) {
 pub(super) fn set_role(epoch:NonZeroU32,host:bool){HOST_EPOCH.store(if host {epoch.get().into()}else{0},Release);}
 pub(super) fn warm(){drop(LIVE.lock().unwrap());}
 pub(super) fn retire() {
-    if visit()==0 || local_scene::MODE.visit().is_none(){passthrough();}
+    OWNER.retire();
     sockets::retire();
     LIVE.lock().unwrap().take();
 }
@@ -199,12 +193,16 @@ struct Outcome {
 }
 macro_rules! entry {($name:ident,$idx:literal)=>{
     #[unsafe(naked)] unsafe extern "C" fn $name(){core::arch::naked_asm!(
+        "adrp x16,{owner}", "add x16,x16,:lo12:{owner}", "ldar x16,[x16]",
+        "tst x16,#7", "b.ne 3f",
+        ".if {index} >= 16 && {index} <= 21 && {index} != 20",
+        "adrp x16,{fds}", "add x16,x16,:lo12:{fds}", "ldar w16,[x16]", "cbnz w16,3f", ".endif",
         "adrp x16,{idle}", "add x16,x16,:lo12:{idle}", "ldar x16,[x16]", "cbz x16,3f",
         "ldr x16,[x16,#{byte_offset}]", "br x16", "3:",
         "sub sp,sp,#64","stp x0,x1,[sp]","stp x2,x3,[sp,#16]","stp x4,x5,[sp,#32]","str x30,[sp,#48]",
         "mov x0,{index}","mov x1,sp","bl {dispatch}","ldr x30,[sp,#48]","cbz x1,2f","mov x16,x1",
         "ldp x0,x1,[sp]","ldp x2,x3,[sp,#16]","ldp x4,x5,[sp,#32]","add sp,sp,#64","br x16","2:","add sp,sp,#64","ret",
-        index=const $idx,byte_offset=const ($idx*8),idle=sym IDLE_TARGETS,dispatch=sym dispatch);}
+        index=const $idx,byte_offset=const ($idx*8),owner=sym OWNER,fds=sym BOOK,idle=sym IDLE_TARGETS,dispatch=sym dispatch);}
 }}
 entry!(init, 0);
 entry!(fini, 1);
@@ -272,7 +270,7 @@ pub(super) fn install() -> Result<(), &'static str> {
         close, open_ap, close_ap, advertise, create, destroy,
     ];
     ORIGINAL.set(orig.map(|v|v.map_or(0,|v|v.0))).map_err(|_|"duplicate install")?;
-    passthrough();
+    IDLE_TARGETS.store(ORIGINAL.get().unwrap().as_ptr() as usize, Release);
     BASE.store(base, Release);
     for group in [GUEST_ROLE | HOST_ROLE, GUEST_ROLE, HOST_ROLE] {
         if roles & group == 0 { continue; }
@@ -314,21 +312,28 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     // Classify this call once. Retirement between two admission reads must
     // never turn a call from an owned visit into an unqualified native call.
     let active=local_scene::active();
-    let admission=ADMISSION.epoch();
-    if !active || admission==0 {
-        let previous=visit();
-        if previous==0 || local_scene::MODE.visit().is_none(){return native();}
-        if i==0 || i==1 {
-            if VISIT.compare_exchange(previous,0,AcqRel,Acquire).is_ok(){
-                THREADS.reset();
-                passthrough();
+    let word = OWNER.snapshot();
+    let previous = Ownership::visit(word);
+    let epoch = word >> 32;
+    let admitted = active && Ownership::admitted(word) && u64::from(ADMISSION.epoch()) == epoch;
+    if !admitted || previous == 0 && i != 0 {
+        let tail = previous != 0 && local_scene::MODE.visit().is_some();
+        if (16..=21).contains(&i) && i != 20 && BOOK.held() != 0 {
+            if let Some(value) = sockets::retained(i, get(0) as i32) {
+                return Outcome { value, native: 0 };
             }
+        }
+        if !tail { return native(); }
+        if i==0 || i==1 {
+            OWNER.finalize(previous);
+            THREADS.reset();
             return if i==0 { native() } else { Outcome{value:0,native:0} };
         }
         if (15..=21).contains(&i) {
-            let pc=get(6).wrapping_sub(BASE.load(Acquire));
-            return sockets::tail(i,pc,||get(0) as i32)
-                .map_or_else(native,|value|Outcome{value,native:0});
+            if i == 15 && get(6).wrapping_sub(BASE.load(Acquire)) == crate::thread_gate::SOCKET_RETURN {
+                return Outcome { value: sockets::disconnected(), native: 0 };
+            }
+            return native();
         }
         let rc=match i {
             4=>{
@@ -342,9 +347,10 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
         };
         return Outcome{value:rc as usize,native:0};
     }
-    let Some(epoch) = crate::local_mode::hook_visit(
-        active, admission, i == 0, &VISIT
-    ) else { return native(); };
+    let initializing = i == 0 && previous == 0;
+    if initializing && !OWNER.begin(word) {
+        return Outcome { value: CONNECTION_FAILED as usize, native: 0 };
+    }
     if i>=22 && HOST_EPOCH.load(Acquire)!=epoch { return native(); }
     let pc = get(6).wrapping_sub(BASE.load(Acquire));
     if (15..=21).contains(&i) {
@@ -385,7 +391,8 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
             let start=Instant::now();
             if i==11{MARKS.mark(epoch,Verb::ConnectEntry);}
             let rc=unsafe{actions::dispatch(i,epoch,pc,&get)}.err().unwrap_or(0);
-            crate::local_mode::finish_visit(&VISIT,epoch,i,rc);
+            if initializing { OWNER.initialized(epoch, rc == 0); }
+            if i == 1 { OWNER.finalize(epoch); }
             if i==1 {THREADS.reset();}
             if i==11{MARKS.value(epoch,Verb::ConnectElapsedMs,start.elapsed().as_millis().min(u128::from(u32::MAX)) as u32);}
             rc
