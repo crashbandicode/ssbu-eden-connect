@@ -2,7 +2,7 @@
 //! resource callback. No pane pointer survives the controller update.
 use super::editor::{self, Action};
 use skyline::hooks::{getRegionAddress, Region};
-use skyline::nn::{hid,ui2d::{Layout,Pane,Parts,TextBox,TextBoxFlag}};
+use skyline::nn::{hid,ui2d::{Layout,Pane,Parts,Picture,TextBox,TextBoxFlag}};
 use std::{ffi::CStr,sync::Mutex};
 
 const ICON_NAME:&CStr=c"eden_icon";
@@ -90,7 +90,7 @@ unsafe fn paint_text(p:*mut Pane,text:&str,focus:bool) {
         set(p,units.as_ptr(),n as i32,0);
         tb.bits|=1<<TextBoxFlag::IsPTDirty as u8;
     }
-    if focus {tb.set_color(0,238,255,255);}else{tb.set_color(255,255,255,255);}
+    if focus {tb.set_color(0,0,0,255);}else{tb.set_color(255,255,255,255);}
 }
 
 fn field<'a>(buffer:&'a mut [u8;64],prefix:&str,bytes:&[u8])->&'a str {
@@ -107,10 +107,17 @@ unsafe fn hide_controls(root:*mut Pane) {
     }
 }
 
+// The stock focus fill measures sRGB 0,222,255. UI vertex colors are linear.
+unsafe fn row_color(pane:*mut Pane,selected:bool) {
+    let color=if selected {[0,186,255,255]} else {[3,3,3,255]};
+    (*(pane as *mut Picture)).vertex_colors=[color;4];
+}
+
 unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     let Some(button)=find(root,NAMES[0]) else{return false;};
     let form=matches!(nav.page,Page::Join|Page::Host|Page::Menu);
     show(button,!form);
+    row_color(button,nav.page==Page::Button);
     if let Some(icon)=find(root,ICON_NAME){
         show(icon,!form);
         let layout=(*(icon as *const Parts)).layout;
@@ -120,7 +127,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     }
     let Some(label)=find(root,LABELS[0]) else{return false;};
     show(label,!form);
-    if !form {paint_text(label,"Eden Connect",nav.page==Page::Button);}
+    if !form {let focused=nav.page==Page::Button;paint_text(label,if focused {"▸ Eden Connect"}else{"Eden Connect"},focused);}
     let labels=editor::labels().unwrap_or_default();
     for (i,&name) in NAMES.iter().enumerate().skip(1) {
         let Some(pane)=find(root,name) else{continue;};
@@ -136,6 +143,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             (Page::Join|Page::Host,4)=>"Password",
             (Page::Join,5)=>"Join",(Page::Host,5)=>"Host",_=>"",
         };
+        row_color(pane,i==nav.index+2);
         show(pane,!line.is_empty());
         if let Some(label)=find(root,LABELS[i]) {
             show(label,!line.is_empty());

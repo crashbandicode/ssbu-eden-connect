@@ -82,8 +82,8 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
             pane[48..52].copy_from_slice(&y.to_le_bytes());
         }
         row[9]=0;
-        // Stock untextured dashboard material (set_txt_clock_00).
-        row[100..102].copy_from_slice(&1u16.to_le_bytes());
+        // Stock dashboard title material, untextured with a white endpoint.
+        row[100..102].copy_from_slice(&3u16.to_le_bytes());
         row[76..80].copy_from_slice(&400f32.to_le_bytes());
         row[80..84].copy_from_slice(&143f32.to_le_bytes());
         put32(label, 4, LABEL_SIZE);
@@ -91,6 +91,8 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
         label[76..80].copy_from_slice(&310f32.to_le_bytes());
         label[112..116].copy_from_slice(&32f32.to_le_bytes());
         label[116..120].copy_from_slice(&38f32.to_le_bytes());
+        label[88..90].copy_from_slice(&3u16.to_le_bytes());
+        label[90..92].copy_from_slice(&0u16.to_le_bytes());
         reserve_text(label);
     }
     let layout=&mut buffer[REPLACEMENT..CAPACITY];
