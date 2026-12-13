@@ -27,3 +27,7 @@ pub mod dashboard_layout;
 pub mod local_mode;
 
 pub mod closing;
+#[cfg(any(test, target_os = "switch"))]
+mod last_session;
+#[cfg(any(test, target_os = "switch"))]
+mod stun;

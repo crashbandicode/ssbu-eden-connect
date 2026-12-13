@@ -1,0 +1,7 @@
+# Host endpoint discovery
+
+On successful Local Wireless host admission the room worker sends an RFC 5389 Binding request on the bound room socket. Cloudflare (stun.cloudflare.com:3478) is the primary and Google (stun.l.google.com:19302) is the fallback. Each gets at most one request within the same two-second budget. The SDK resolver can block, so a single temporary resolver job looks up an IPv4 address off the room worker. Socket service continues during DNS.
+
+The response must come from the queried endpoint and match the random 96-bit transaction. The status shows the observed IPv4 and the chosen listening port. A router can map an outbound packet to a different port without forwarding inbound guests. The user retains control of forwarding. The public endpoint is display-only.
+
+The first line of last-host.txt keeps the last joined IPv4 endpoint. The optional second line stores host_port after successful host admission. Missing or invalid host ports default to 24872.

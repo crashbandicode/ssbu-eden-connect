@@ -6,6 +6,7 @@ mod keyboard;
 mod editor;
 mod local_scene;
 mod room_status;
+mod public_address;
 use room_status::Status;
 mod heap;
 use crate::verbs::{Marks, Verb};
@@ -81,7 +82,7 @@ fn normal_io() -> bool {
 }
 static UDP_SENT:AtomicU64=AtomicU64::new(0);
 static UDP_RECEIVED:AtomicU64=AtomicU64::new(0);
-struct Udp(i32, std::num::NonZeroU64, Option<crate::closing::Closing>);
+struct Udp(i32, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>);
 unsafe extern "C" {
     #[link_name="nnsocketClose"]
     fn close_udp(fd:i32)->i32;
@@ -124,7 +125,7 @@ impl Udp {
             return Err(socket_failure("socket", errno()));
         }
         CONTROL_FAILED.store(false,Relaxed);
-        let sock = Self(fd,visit,None);
+        let sock = Self(fd,visit,None,None);
         let a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
         if unsafe {
             libc::bind(
@@ -209,19 +210,17 @@ impl Socket for Udp {
             return Ok(None);
         }
         if !local_scene::MODE.permits(Some(self.1)) {return Ok(None);}
+        let from = SocketAddrV4::new(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()), u16::from_be(a.sin_port));
+        if self.3.as_mut().is_some_and(|probe| probe.receive(from, &wire[..n.min(wire.len())])) {
+            return Ok(None);
+        }
         let kind = if n > buf.len() {
             PacketReceived::Partial
         } else {
             buf[..n].copy_from_slice(&wire[..n]);
             PacketReceived::Complete(n)
         };
-        Ok(Some((
-            SocketAddrV4::new(
-                Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()),
-                u16::from_be(a.sin_port),
-            ),
-            kind,
-        )))
+        Ok(Some((from, kind)))
     }
 }
 
@@ -351,6 +350,22 @@ fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_hos
     }
 }
 
+fn last_session() -> io::Result<crate::last_session::LastSession> {
+    let mut entry = 0;
+    let present = model::entry_present(unsafe {
+        nn::fs::GetEntryType(&mut entry, c"sd:/ultimate/eden-connect/last-host.txt".as_ptr().cast())
+    } as u32)?;
+    let text = if present { fs::read_to_string(LAST)? } else { String::new() };
+    Ok(crate::last_session::LastSession::parse(&text))
+}
+
+fn remember(update: impl FnOnce(&mut crate::last_session::LastSession)) {
+    if let Ok(mut last) = last_session() {
+        update(&mut last);
+        let _ = fs::write(LAST, last.encode());
+    }
+}
+
 fn in_network()->bool {
     let state=game::actions::state(game::visit());
     state==crate::ldn::State::Connected as u32 || state==crate::ldn::State::Created as u32
@@ -369,9 +384,9 @@ extern "C" fn worker(_: *mut libc::c_void) {
     if let Err(reason)=game::install(){event(reason);if reason!="unavailable: guard"{return;}}
     heap::arm();
     let (other, peak)=heap::reading();
-    event(&format!("eden-connect/0.1.0 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
+    event(&format!("eden-connect/0.1.1 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
     let mut new_host=false;
-    let mut host_lan = None;
+    let mut resolver = public_address::Resolver::default();
     let mut editor = editor::Editor::new();
     let mut epoch = 0u32;
     let mut scratch = vec![0; crate::proxy::MAX_UDP];
@@ -496,10 +511,11 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                 match c {
                                     Session::Guest(client,to)=>{
                                         event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",client.members));
-                                        let _=fs::write(LAST,to.to_string());
+                                        remember(|last| last.join = Some(*to));
                                     }
-                                    Session::Host(_,port)=>{
-                                        host_lan=room_status::lan_address();
+                                    Session::Host(server,port)=>{
+                                        server.socket_mut().3 = Some(public_address::Probe::new());
+                                        remember(|last| last.host_port = *port);
                                         event(&format!("hosting port={port} nick={nick} fake_ip={ip} members=1"));
                                     }
                                 }
@@ -519,7 +535,13 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if failure.is_none() && matches!(state,State::Joined(_)) {
                 room_status::publish(match c {
                     Session::Guest(client,to) => Status::Connected(*to,client.members),
-                    Session::Host(server,port) => Status::Hosting(host_lan,*port,server.member_count()),
+                    Session::Host(server,port) => {
+                        let members = server.member_count();
+                        let socket = server.socket_mut();
+                        resolver.service(socket, epoch, members == 1 && !in_network());
+                        let address = socket.3.as_ref().map_or(public_address::Address::Unavailable, |p| p.address);
+                        Status::Hosting(address,*port,members)
+                    }
                 });
             }
             if let Some(reason)=failure { editor::release_native(); room_status::publish(Status::Failed(reason)); }

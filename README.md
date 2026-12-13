@@ -25,7 +25,7 @@ The keyboard masks passwords and accepts up to **32 characters**. An incorrect e
 ## Host on Switch
 
 1. Open **Eden Connect** the same way. Choose **Host a room**, set a UDP port and password, and select **Host**. In Smash’s Rooms List choose **Create a Room**.
-2. Give the Eden player the address and port shown on the Switch and the room password. In Eden, use **Multiplayer → Direct Connect**, then open Smash’s **Local Wireless** and request entry to the Switch lobby.
+2. For internet guests, share **Tell guests** (public IPv4 and selected port) and the room password. For LAN guests, use the console IP on the Host form. The Host form remembers the last port you hosted on. In Eden, use **Multiplayer → Direct Connect**, then open Smash’s **Local Wireless** and request entry to the Switch lobby.
 3. On the Switch, select **OK** on the challenger prompt. When both fighters are ready, press **L+R**. Use the game’s own back and room-exit controls to leave or close the room.
 
 <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/65140a0bf486c1fb76ca2ddaf13627124c0a10be" autoplay muted loop playsinline controls></video>
@@ -35,7 +35,7 @@ The keyboard masks passwords and accepts up to **32 characters**. An incorrect e
 <details>
 <summary>Network limits, testing and build</summary>
 
-Both directions reached matching results on a physical Switch and Eden over LAN. WAN play is untested. Guests outside the host’s network need its public IPv4 address and the chosen UDP port forwarded to the host’s LAN address. Carrier-grade NAT can prevent inbound hosting.
+Both directions reached matching results on a physical Switch and Eden over LAN. WAN play is untested. Guests outside the host’s network need its public IPv4 address and the chosen UDP port forwarded to the host’s LAN address. Carrier-grade NAT can prevent inbound hosting. Only when you start hosting, the plugin asks `stun.cloudflare.com:3478` for your public IPv4, with `stun.l.google.com:19302` as fallback. **Public IP: unavailable** means neither answered in time. Hosting still works. The displayed port is always the one you selected.
 
 Play with people you trust. A room password controls normal admission. Room traffic does not authenticate every sender. Eden’s own applet debug logs can record keyboard input if enabled. Other plugins reading `nn::ldn` directly see the real radio.
 

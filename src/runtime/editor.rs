@@ -1,7 +1,7 @@
 //! The frame posts a button decision. The room worker owns the form and calls
 //! the same dispatch function as the command file. Only the applet thread waits.
 use super::keyboard::{self, Field, KeyboardResult};
-use super::{model::Command, room_status, LAST};
+use super::{model::Command, room_status, last_session};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -215,9 +215,9 @@ impl Editor {
             n if n==Action::HostForm as u8 || n==Action::JoinForm as u8 => {
                 erase(&mut self.password);
                 self.hosting=n==Action::HostForm as u8;
-                let last=std::fs::read_to_string(LAST).ok().and_then(|s|s.trim().parse::<SocketAddrV4>().ok());
-                self.ip=if self.hosting {room_status::lan_address()} else {last.map(|s|*s.ip())};
-                self.port=if self.hosting {24872} else {last.map_or(24872,|s|s.port())};
+                let last = last_session().unwrap_or_else(|_| crate::last_session::LastSession::parse(""));
+                self.ip = if self.hosting { room_status::lan_address() } else { last.join.map(|s| *s.ip()) };
+                self.port = if self.hosting { last.host_port } else { last.join.map_or(crate::last_session::DEFAULT_PORT, |s| s.port()) };
                 self.publish("");
             }
             n if n==Action::Address as u8 && !self.hosting =>self.edit(Field::Address),

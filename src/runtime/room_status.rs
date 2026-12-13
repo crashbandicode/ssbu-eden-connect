@@ -9,7 +9,7 @@ pub(super) enum Status {
     Pending,
     Connecting(SocketAddrV4),
     Connected(SocketAddrV4, u32),
-    Hosting(Option<Ipv4Addr>, u16, usize),
+    Hosting(super::public_address::Address, u16, usize),
     Left,
     Failed(&'static str),
 }
@@ -26,8 +26,9 @@ pub(super) fn publish(value: Status) {
         Status::Idle => String::new(),
         Status::Connecting(to) => format!("Connecting to {to}…"),
         Status::Connected(to, n) => format!("Connected to {to} · {n} {}", members(n as usize)),
-        Status::Hosting(Some(ip), port, n) => format!("Hosting at {ip}:{port} · {n} {}", members(n)),
-        Status::Hosting(None, port, n) => format!("Hosting on port {port} · LAN IP unavailable · {n} {}", members(n)),
+        Status::Hosting(super::public_address::Address::Found(ip), port, n) => format!("Tell guests: {ip}:{port} · {n}/8"),
+        Status::Hosting(super::public_address::Address::Pending, port, n) => format!("Hosting on port {port} · {n}/8"),
+        Status::Hosting(super::public_address::Address::Unavailable, port, n) => format!("Public IP: unavailable · Port {port} · {n}/8"),
         Status::Left => "Left the room".into(),
         Status::Failed(reason) => match reason {
             // restriction: LW-SCOPE
