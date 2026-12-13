@@ -105,46 +105,38 @@ mod tests {
     }
 }
 
-/// One deliberate solo stick click. Opening a layout while the button is held
-/// and using a modified click for TrainingRooms scrollback both remain inert.
+/// An inner room exit finishes at the native Rooms List. Match transitions and
+/// failed admissions do not qualify. A different room cannot inherit an exit.
 #[derive(Default)]
-pub struct LeaveButton {
-    surface:usize,
-    first:u64,
-    last:u64,
-    down:bool,
-    solo:bool,
-}
-impl LeaveButton {
-    pub fn sample(&mut self,surface:usize,tick:u64,held:u64)->bool {
-        const RIGHT_STICK:u64=1<<5;
-        let down=held&RIGHT_STICK!=0;
-        if surface!=self.surface || tick.saturating_sub(self.last)>4_800_000 {
-            *self=Self{surface,first:tick,last:tick,down,solo:false};
-            return false;
+pub struct NativeExit(Option<(u64,u64)>);
+impl NativeExit {
+    pub fn observe(&mut self, epoch:u64, index:usize, previous:crate::ldn::State, tick:u64) {
+        use crate::ldn::State::{Connected,Created};
+        if matches!((index,previous),(9|12|1,Connected)|(23|26|1,Created)) {
+            self.0=Some((epoch,tick));
         }
-        self.last=tick;
-        let leave=self.down && !down && self.solo && held==0;
-        if down && !self.down {self.solo=tick.saturating_sub(self.first)>=9_600_000;}
-        if held & !RIGHT_STICK!=0 || !down {self.solo=false;}
-        self.down=down;
-        leave
+    }
+    pub fn returned(&mut self,epoch:u64,list_tick:u64)->bool {
+        if self.0.is_some_and(|(id,at)|id==epoch && list_tick>at) {
+            self.0=None;true
+        }else{false}
     }
 }
 #[cfg(test)]
-mod leave_tests {
-    use super::LeaveButton;
+mod native_exit_tests {
+    use super::NativeExit;
+    use crate::ldn::State::*;
     #[test]
-    fn leave_requires_one_unmodified_click_after_the_grace_on_the_same_surface(){
-        let mut key=LeaveButton::default();
-        for i in 0..=8 {assert!(!key.sample(1,i*1_600_000,if i<=6{32}else{0}));}
-        assert!(!key.sample(1,14_400_000,32));
-        assert!(!key.sample(1,16_000_000,32|4096));
-        assert!(!key.sample(1,17_600_000,0));
-        assert!(!key.sample(1,19_200_000,32));
-        assert!(key.sample(1,20_800_000,0));
-        assert!(!key.sample(1,22_400_000,0));
-        assert!(!key.sample(1,24_000_000,32));
-        assert!(!key.sample(2,25_600_000,0));
+    fn only_an_established_native_exit_followed_by_a_new_list_frame_leaves(){
+        for (i,state) in [(12,Connected),(9,Connected),(23,Created),(26,Created),(1,Created)] {
+            let mut exit=NativeExit::default();
+            exit.observe(5,9,Station,2);
+            assert!(!exit.returned(5,3));
+            exit.observe(5,i,state,4);
+            assert!(!exit.returned(5,4));
+            assert!(!exit.returned(6,5));
+            assert!(exit.returned(5,5));
+            assert!(!exit.returned(5,6));
+        }
     }
 }

@@ -124,11 +124,11 @@ pub(super) fn lost(ip: Ip) {
         l.observe();
     }
 }
-pub(super) fn service(client: &mut Session,rx:&mut crate::action_queue::Consumer<actions::Action>) -> Result<(), &'static str> {
+pub(super) fn service(client: &mut Session,rx:&mut crate::action_queue::Consumer<actions::Action>,exit:&mut crate::local_mode::NativeExit) -> Result<(), &'static str> {
     if REFUSED.swap(false, AcqRel) && !LOGGED.swap(true, AcqRel) {
         event("station_wait_refused thread_or_caller");
     }
-    actions::drain(rx,client)?;
+    actions::drain(rx,client,exit)?;
     let mut host_updates=Vec::new();
     let wire = {
         let mut g = LIVE.lock().unwrap();

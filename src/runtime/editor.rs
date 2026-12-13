@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
-pub(super) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Leave }
+pub(super) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit }
 
 static VISIT: AtomicU32 = AtomicU32::new(1);
 static REQUEST: AtomicU64 = AtomicU64::new(0);
@@ -218,7 +218,6 @@ impl Editor {
             n if n==Action::Address as u8 && !self.hosting =>self.edit(Field::Address),
             n if n==Action::Port as u8 =>self.edit(Field::Port),
             n if n==Action::Password as u8 =>self.edit(Field::Password),
-            n if n==Action::Leave as u8 =>dispatch(Command::Leave),
             n if n==Action::Submit as u8 => {
                 if !self.hosting && self.ip.is_none() {self.publish("Enter an IPv4 address");return;}
                 self.submitted=true;

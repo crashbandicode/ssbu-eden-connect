@@ -126,7 +126,7 @@ pub(in crate::runtime) fn discard_idle(rx:&mut Consumer<Action>){
         PURGED.fetch_add(1,Relaxed);
     }
 }
-pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session)->Result<(),&'static str>{
+pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session,exit:&mut crate::local_mode::NativeExit)->Result<(),&'static str>{
     replenish();
     for _ in 0..action_queue::CAPACITY{
         let epoch=u64::from(ADMISSION.epoch());
@@ -140,7 +140,9 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session)->Result<(),&'s
         let Some(l)=guard.as_mut().filter(|l|u64::from(l.epoch.get())==action.epoch)else{
             if let Some((_,_,t))=action.request{t.cancel();}continue;
         };
+        let previous=l.service.worker.control.state();
         if action.index==1{
+            exit.observe(epoch,1,previous,super::super::dashboard::tick());
             l.service.cancel();drop(guard);super::reset(client,action.epoch)?;continue;
         }
         let mut created=None;
@@ -169,6 +171,7 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session)->Result<(),&'s
             }
         };
         if let Err(rc)=rc{event(&format!("control_action_failed import={} rc={rc:#x}",action.index));return Err("control_error");}
+        if matches!(action.index,9|12|23|26){exit.observe(epoch,action.index,previous,super::super::dashboard::tick());}
         // Drain destroys and syncs before a later action can reuse their slots.
         if matches!(client,Session::Host(..)){
             let mut sent=true;

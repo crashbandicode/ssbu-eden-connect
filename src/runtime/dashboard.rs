@@ -132,7 +132,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     if let Some(status)=find(root,c"eden_form_status"){
         let on_form=matches!(nav.page,Page::Host|Page::Join);
         show(status,on_form);
-        if on_form {paint_text(status,"Not connected",false);}
+        if on_form {paint_text(status,if super::room_status::left() {"Left the room"} else {"Not connected"},false);}
     }
     let labels=editor::labels().unwrap_or_default();
     for (i,&name) in NAMES.iter().enumerate().skip(1) {
@@ -256,8 +256,8 @@ unsafe fn frame(ctx:usize) {
 }
 
 static LIST_TICK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-static LEAVE:std::sync::OnceLock<Mutex<crate::local_mode::LeaveButton>>=std::sync::OnceLock::new();
-fn tick()->u64 {unsafe{skyline::nn::os::GetSystemTick() as u64}}
+pub(super) fn list_tick()->u64 { LIST_TICK.load(Ordering::Acquire) }
+pub(super) fn tick()->u64 {unsafe{skyline::nn::os::GetSystemTick() as u64}}
 
 // Same phase stack as the native bridge's room_list observer. The rooms list
 // uses phase 2, while Create a Room has phase 3 on this same layout.
@@ -298,9 +298,8 @@ unsafe fn status_frame(ctx:&skyline::hooks::InlineCtx) {
         return;
     }
     if super::local_scene::MODE.visit().is_none(){return;}
-    let now=tick();
     let safe=match name {
-        b"local_top"=>now.saturating_sub(LIST_TICK.load(Ordering::Acquire))<960_000,
+        b"local_top"=>true,
         b"info_waiting"=>{
             let base=getRegionAddress(Region::Text) as usize;
             ((base+0x53144d8) as *const u8).read()&1!=0 && ((base+0x52c51b0) as *const u8).read()==0x0d
@@ -310,15 +309,8 @@ unsafe fn status_frame(ctx:&skyline::hooks::InlineCtx) {
     };
     let Some(pane)=find((*layout).root_pane,STATUS_NAME) else{return;};
     if name==b"info_waiting" && !safe {show(pane,false);return;}
-    let Some((mut line,connected))=super::room_status::line() else{return;};
-    let mut n=line.iter().position(|b|*b==0).unwrap_or(line.len());
-    if safe && connected {
-        let hint=b"   R Stick Leave";
-        if n+hint.len()<line.len() {line[n..n+hint.len()].copy_from_slice(hint);n+=hint.len();}
-        if let Some(mut button)=LEAVE.get().and_then(|l|l.try_lock().ok()) {
-            if button.sample(pane as usize,now,buttons()) {editor::request(Action::Leave);}
-        }
-    }
+    let Some(line)=super::room_status::line() else{return;};
+    let n=line.iter().position(|b|*b==0).unwrap_or(line.len());
     let text=std::str::from_utf8(&line[..n]).unwrap_or("");
     show(pane,!text.is_empty());
     if !text.is_empty(){paint_text(pane,text,name==b"local_top");}
@@ -334,7 +326,6 @@ pub(super) fn install() {
         skyline::install_hooks!(selector_input,frame);
         if guard(0x377471c,0x54d09443) && guard(0x375efac,0xaceb318c)
             && guard(0x185936c,0xebe9b5a2) {
-            let _=LEAVE.set(Mutex::default());
             skyline::install_hooks!(waiting_archive,list_phase,status_frame);
         }
     }

@@ -365,6 +365,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let (writer, mut outbound) = crate::outbox::channel();
     game::warm();
     let mut actions=game::actions::prepare();
+    let mut native_exit=crate::local_mode::NativeExit::default();
     if OUTBOX.set(writer).is_err() { return; }
     if let Err(reason)=game::install(){event(reason);if reason!="unavailable: guard"{return;}}
     heap::arm();
@@ -423,7 +424,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         if let Some(c) = &mut session {
             let prev = if std::mem::take(&mut new_host) { State::Connecting } else { c.state() };
             let mut failure=None;
-            if let Err(e)=game::service(c,&mut actions){failure=Some(e);}
+            if let Err(e)=game::service(c,&mut actions,&mut native_exit){failure=Some(e);}
             if matches!(prev,State::Joined(_)) && ADMISSION.epoch()==0{failure=Some("control_error");}
             let generation=||BOOK.tag().map_or(0,|t|t.generation);
             let receive=|wire:&[u8], out:&mut [u8]| {
@@ -535,6 +536,9 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 session = None;
                 local_scene::clear();
             }
+        }
+        if session.is_some() && native_exit.returned(epoch.into(),dashboard::list_tick()) {
+            dispatch(Command::Leave,&mut session,&nick,&mut new_host);
         }
         MARKS.drain(&mut seen, |epoch, verb, value| {
             let (other, peak) = heap::reading();
