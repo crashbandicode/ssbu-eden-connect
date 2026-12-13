@@ -5,6 +5,7 @@ use skyline::hooks::{getRegionAddress, Region};
 use skyline::nn::{hid,ui2d::{Pane,Parts,TextBox,TextBoxFlag}};
 use std::{ffi::CStr,sync::Mutex};
 
+const STATUS_NAME:&CStr=c"eden_status";
 const FRAME:usize=0x1afd490;
 const FIND:usize=0x59970;
 const NAMES:[&CStr;6]=[c"eden_btn",c"eden_title",c"eden_field_1",c"eden_field_2",c"eden_field_3",c"eden_field_4"];
@@ -186,7 +187,7 @@ unsafe fn room_frame(context:&skyline::hooks::InlineCtx) {
     if end<=begin || end-begin>256 {return;}
     let Some(root)=ptr(begin,0).and_then(|p|ptr(p,0)).and_then(|p|ptr(p,0))
         .and_then(|p|ptr(p,16)).and_then(|p|ptr(p,8)).and_then(|p|ptr(p,0x18)) else{return;};
-    let Some(pane)=find(root as *mut Pane,c"eden_status") else{return;};
+    let Some(pane)=find(root as *mut Pane,STATUS_NAME) else{return;};
     let line=super::room_status::line().unwrap_or([0;96]);
     let bytes=line.split(|&b|b==0).next().unwrap_or_default();
     let text=std::str::from_utf8(bytes).unwrap_or("");
