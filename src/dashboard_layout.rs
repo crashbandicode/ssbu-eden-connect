@@ -143,9 +143,9 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
     put32(t,4,LOCAL_TEXT);
     t[8] &= !1;
     t[12..36].fill(0);t[12..23].copy_from_slice(b"eden_status");
-    t[44..48].copy_from_slice(&(-465f32).to_le_bytes());t[48..52].copy_from_slice(&398f32.to_le_bytes());
+    t[44..48].copy_from_slice(&(-480f32).to_le_bytes());t[48..52].copy_from_slice(&362f32.to_le_bytes());
     t[76..80].copy_from_slice(&860f32.to_le_bytes());t[80..84].copy_from_slice(&58f32.to_le_bytes());
-    t[112..116].copy_from_slice(&30f32.to_le_bytes());t[116..120].copy_from_slice(&38f32.to_le_bytes());
+    t[112..116].copy_from_slice(&26f32.to_le_bytes());t[116..120].copy_from_slice(&38f32.to_le_bytes());
     reserve_text(t);
     put32(buffer,832+8,LOCAL_NEW-LOCAL_DATA);
     put32(buffer,832+12,LOCAL_CAPACITY-LOCAL_DATA);
