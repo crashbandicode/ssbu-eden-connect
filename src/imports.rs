@@ -115,16 +115,17 @@ pub const HOST: [Import; 5] = [
     import!(0x39c0f80,0x529f6a0,c"_ZN2nn3ldn13CreateNetworkERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_10UserConfigE"),
     import!(0x39c0fc0,0x529f6c0,c"_ZN2nn3ldn14DestroyNetworkEv"),
 ];
-pub const COUNT: usize = GUEST.len() + HOST.len();
+const POLL: Import = import!(0x39c0ec0,0x529f640,c"_ZN2nn2os18TryWaitSystemEventEPNS0_15SystemEventTypeE");
+pub const COUNT: usize = GUEST.len() + HOST.len() + 1;
 pub fn site(i: usize) -> &'static Import {
-    if i < GUEST.len() { &GUEST[i] } else { &HOST[i-GUEST.len()] }
+    if i == COUNT - 1 { &POLL } else if i < GUEST.len() { &GUEST[i] } else { &HOST[i-GUEST.len()] }
 }
 pub const GUEST_ROLE: u8 = 1;
 pub const HOST_ROLE: u8 = 2;
 pub fn roles(i: usize) -> u8 {
     match i {
         11 | 12 => GUEST_ROLE,
-        22.. => HOST_ROLE,
+        22..=26 => HOST_ROLE,
         _ => GUEST_ROLE | HOST_ROLE,
     }
 }
@@ -183,7 +184,7 @@ mod tests {
     use super::*;
     #[test]
     fn refused_host_import_preserves_guest() {
-        for i in GUEST.len()..COUNT {
+        for i in GUEST.len()..GUEST.len()+HOST.len() {
             let mut good=[true;COUNT];good[i]=false;
             assert_eq!(qualified_roles(&good),GUEST_ROLE);
         }

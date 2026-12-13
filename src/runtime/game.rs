@@ -55,7 +55,7 @@ pub(super) fn available(role: u8) -> bool { ROLES.load(Acquire) & usize::from(ro
 static IDLE_TARGETS: AtomicUsize = AtomicUsize::new(0);
 pub(super) fn release_scene() { OWNER.release(); }
 pub(super) fn activate(epoch: NonZeroU32) {
-    if local_scene::active() { OWNER.activate(epoch.get()); }
+    if local_scene::active() { STATE_EVENT.begin(); OWNER.activate(epoch.get()); }
 }
 static ORIGINAL: OnceLock<[usize; crate::imports::COUNT]> = OnceLock::new();
 unsafe extern "C" {
@@ -172,12 +172,7 @@ fn reset(client:&mut Session,reset:u64)->Result<(),&'static str>{
                 let ip = l.service.worker.control.ip();
                 g.take();
                 drop(g);
-                match Notice::new(epoch) {
-                    Ok(n) => admit(epoch, ip, n),
-                    Err(_) => {
-                        return Err("state_event_error");
-                    }
-                }
+                admit(epoch, ip, Notice::new(epoch));
             }
         }
     Ok(())
@@ -231,6 +226,7 @@ entry!(close_ap, 23);
 entry!(advertise, 24);
 entry!(create, 25);
 entry!(destroy, 26);
+entry!(try_wait_event, 27);
 pub(super) fn install() -> Result<(), &'static str> {
     use skyline::{
         hooks::{getRegionAddress, Region},
@@ -267,7 +263,7 @@ pub(super) fn install() -> Result<(), &'static str> {
         send,
         recv,
         errno_import,
-        close, open_ap, close_ap, advertise, create, destroy,
+        close, open_ap, close_ap, advertise, create, destroy, try_wait_event,
     ];
     ORIGINAL.set(orig.map(|v|v.map_or(0,|v|v.0))).map_err(|_|"duplicate install")?;
     IDLE_TARGETS.store(ORIGINAL.get().unwrap().as_ptr() as usize, Release);
@@ -320,6 +316,14 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     let previous = Ownership::visit(word);
     let epoch = word >> 32;
     let admitted = active && Ownership::admitted(word) && u64::from(ADMISSION.epoch()) == epoch;
+    if i == 27 {
+        if active && previous != 0 {
+            if let Some(signaled) = STATE_EVENT.poll(get(0)) {
+                return Outcome { value: usize::from(signaled), native: 0 };
+            }
+        }
+        return native();
+    }
     if let Some(value) = OWNER.claimed_reply(word, i,
         || get(6).wrapping_sub(BASE.load(Acquire)) == crate::thread_gate::SOCKET_RETURN,
         || if admitted { actions::state(epoch) } else { DISCONNECTED_STATE.load(Acquire) },
@@ -352,7 +356,7 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
         let rc=match i {
             4=>{
                 if let Some(out)=NonNull::new(get(0) as *mut nn::os::SystemEventType) {
-                    unsafe {STATE_EVENT.get().unwrap().1.install(out)};
+                    unsafe {STATE_EVENT.attach(out)};
                 }
                 0
             }
@@ -384,9 +388,8 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     let rc = match i {
         2 => actions::state(epoch),
         4 => {
-            // A virtual visit can only latch after STATE_EVENT publication.
             let out=NonNull::new(get(0) as *mut nn::os::SystemEventType).expect("Attach caller storage");
-            unsafe {STATE_EVENT.get().unwrap().1.install(out)};
+            unsafe {STATE_EVENT.attach(out)};
             0
         } ,
         5=>actions::net(epoch).and_then(|net|unsafe{output(get(0),net)}).err().unwrap_or(0),

@@ -16,7 +16,7 @@ pub(in crate::runtime) fn terminate(){
     // Worker only: includes a ticket already removed from SPARE whose action
     // has not yet made it into a FIFO slot. Dispatch rechecks after arming.
     for t in TICKETS.lock().unwrap().iter(){t.cancel();}
-    if let Some((writer,_))=STATE_EVENT.get(){writer.publish(&LDN_STATE,crate::ldn::State::None,true);}
+    STATE_EVENT.signal();
 }
 enum Data{
     Plain, Advert([u8;384],usize), Create([u8;32],[u8;68],[u8;48]),

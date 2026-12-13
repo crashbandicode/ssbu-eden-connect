@@ -34,22 +34,16 @@ pub(crate) static ADMISSION: crate::session_record::Store = crate::session_recor
 static BOOK:crate::socket_book::Book=crate::socket_book::Book::new();
 static OUTBOX:std::sync::OnceLock<crate::outbox::Writer>=std::sync::OnceLock::new();
 static INCOMING:std::sync::OnceLock<crate::incoming::Incoming>=std::sync::OnceLock::new();
-use crate::state_event::{
-    sdk::{Reader, Writer},
-    Published,
-};
 use std::num::NonZeroU32;
-static STATE_EVENT: std::sync::OnceLock<(Writer, Reader)> = std::sync::OnceLock::new();
-static LDN_STATE: Published = Published::empty();
+static STATE_EVENT: crate::state_event::NoticeEvent = crate::state_event::NoticeEvent::new();
 struct Notice {
     epoch:NonZeroU32,
     last:Option<crate::ldn::Network>,
     last_state:crate::ldn::State,
 }
 impl Notice {
-    fn new(epoch:NonZeroU32)->Result<Self,u32>{
-        STATE_EVENT.get().ok_or(crate::ldn::BAD_STATE)?;
-        Ok(Self{epoch,last:None,last_state:crate::ldn::State::None})
+    fn new(epoch:NonZeroU32)->Self{
+        Self{epoch,last:None,last_state:crate::ldn::State::None}
     }
     fn observe(&mut self,c:&crate::ldn::Control){
         let network=c.network().ok();
@@ -68,14 +62,13 @@ impl Notice {
             }
             Ok(())
         }).is_err(){ CONTROL_FAILED.store(true,Relaxed);game::actions::terminate();return; }
-        STATE_EVENT.get().unwrap().0.publish(&LDN_STATE,c.state(),changed);
+        STATE_EVENT.signal();
     }
 }
 impl Drop for Notice {
     fn drop(&mut self) {
 
-        STATE_EVENT.get().unwrap().0
-            .publish(&LDN_STATE, crate::ldn::State::None, true);
+        STATE_EVENT.signal();
     }
 }
 const NONBLOCK: i32 = 0x80; // Horizon MSG_DONTWAIT
@@ -364,10 +357,7 @@ fn in_network()->bool {
 }
 extern "C" fn worker(_: *mut libc::c_void) {
     heap::identify_worker();
-    match Writer::prepare(){
-        Ok(event_pair)=>{if STATE_EVENT.set(event_pair).is_err(){return;}}
-        Err(rc)=>{event(&format!("state_event_error rc={rc:#x}"));return;}
-    }
+
     let nick = format!("Switch{:08x}", unsafe { nn::os::GetSystemTick() } as u32);
     let mut session: Option<Session> = None;
     let incoming=INCOMING.get_or_init(crate::incoming::Incoming::default);
@@ -496,34 +486,26 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 match state {
                     State::Joined(ip) => {
                         if let Some(id) = epoch.checked_add(1).and_then(NonZeroU32::new) {
-                            match Notice::new(id) {
-                                Ok(e) => {
-                                    epoch = id.get();
-                                    counts = [0;2];
-                                    game::set_role(id,matches!(c,Session::Host(..)));
-                                    game::admit(id, ip.octets(), e);
-                                    if ADMISSION.admit(id, ip.octets()) {
-                                        game::activate(id);
-                                        editor::release_native();
-                                        match c {
-                                            Session::Guest(client,to)=>{
-                                                event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",client.members));
-                                                let _=fs::write(LAST,to.to_string());
-                                            }
-                                            Session::Host(_,port)=>{
-                                                host_lan=room_status::lan_address();
-                                                event(&format!("hosting port={port} nick={nick} fake_ip={ip} members=1"));
-                                            }
-                                        }
-                                    } else {
-                                        event("admission_publication_failed");
-                                        failure=Some("admission_publication_failed");
+                            epoch = id.get();
+                            counts = [0;2];
+                            game::set_role(id,matches!(c,Session::Host(..)));
+                            game::admit(id, ip.octets(), Notice::new(id));
+                            if ADMISSION.admit(id, ip.octets()) {
+                                game::activate(id);
+                                editor::release_native();
+                                match c {
+                                    Session::Guest(client,to)=>{
+                                        event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",client.members));
+                                        let _=fs::write(LAST,to.to_string());
+                                    }
+                                    Session::Host(_,port)=>{
+                                        host_lan=room_status::lan_address();
+                                        event(&format!("hosting port={port} nick={nick} fake_ip={ip} members=1"));
                                     }
                                 }
-                                Err(rc) => {
-                                    event(&format!("state_event_error rc={rc:#x}"));
-                                    failure=Some("state_event_error");
-                                }
+                            } else {
+                                event("admission_publication_failed");
+                                failure=Some("admission_publication_failed");
                             }
                         } else {
                             failure=Some("generation_exhausted");

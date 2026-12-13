@@ -234,7 +234,8 @@ mod tests {
     }
     #[test]
     fn connect_waiter_sees_published_sync_before_success() {
-        use crate::{ldn::{State, Body, Message}, state_event::Published};
+        use crate::ldn::{State, Body, Message};
+        use std::sync::atomic::{AtomicU32, Ordering};
         use std::sync::{mpsc, Condvar, Mutex};
         struct Gate(mpsc::SyncSender<()>, Mutex<bool>, Condvar);
         impl Notify for Gate {
@@ -252,9 +253,9 @@ mod tests {
         let mut net = [0;0x480]; net[0x66]=8;net[0x73]=1;net[0x67]=1; net[0x68..0x6c].copy_from_slice(&[1,1,168,192]);
         let t = station.submit(Input::Connect{network:&net,user:&[0;48],version:1},now).unwrap();
         let _wire = station.take_wire().unwrap();
-        let visible = Published::empty();
+        let visible = AtomicU32::new(State::None as u32);
         std::thread::scope(|scope| {
-            let waiter = scope.spawn(|| (t.wait(), visible.load()));
+            let waiter = scope.spawn(|| (t.wait(), visible.load(Ordering::Acquire)));
             rx.recv_timeout(Duration::from_secs(1)).unwrap();
             assert!(!station.complete(now));
             assert_eq!(t.done.get().unwrap().result(),None);
@@ -263,7 +264,7 @@ mod tests {
             Message{source:host,destination:guest,broadcast:false,body:Body::Sync(&net)}.write(&mut buf).unwrap();
             station.receive(Instant::now(), &buf, &mut [], |result| result.unwrap(), |c| {
                 assert_eq!(t.done.get().unwrap().result(),None);
-                assert_eq!(c.network(),Ok(&net)); visible.publish(c.state(),true,||{});
+                assert_eq!(c.network(),Ok(&net)); visible.store(c.state() as u32, Ordering::Release);
             });
             assert_eq!(waiter.join().unwrap(),(0,State::Connected as u32));
         });
