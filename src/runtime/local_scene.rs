@@ -1,5 +1,5 @@
 //! The outer Local Wireless parent is the one authority for room activation.
-//! TrainingRooms' ldn_lifecycle identifies these two 13.0.5 virtual methods.
+//! The native room list owns this parent across its practice child.
 //! Patch the parent's slots so an existing hook on either method still runs.
 use crate::local_mode::LocalMode;
 use skyline::{hooks::{getRegionAddress, Region},patching::Patch};
@@ -19,11 +19,11 @@ pub(super) fn closing_window(visit: NonZeroU64) -> bool {
     crate::closing::window_open(EXITING.load(Acquire),visit.get(),RELEASE_TICK.load(Acquire),now)
 }
 static ROOM: AtomicU64 = AtomicU64::new(0);
-const TABLE: usize = 0x50b8028;
-const INITIALIZE: usize = 0x2336c90;
-const RELEASE: usize = 0x2337330;
+const TABLE: usize = 0x50b7e78;
+const INITIALIZE: usize = 0x23309d0;
+const RELEASE: usize = 0x2330d30;
 const WINDOW: [usize;8] = [
-    0x22defb0,0x22df110,0x37238e0,0x22df170,0x22df180,INITIALIZE,RELEASE,0x23374b0,
+    0x22defb0,0x22df110,0x37238e0,0x22df170,0x22df180,INITIALIZE,RELEASE,0x2330d90,
 ];
 
 pub(super) fn room_visit() -> Option<NonZeroU64> { NonZeroU64::new(ROOM.load(Acquire)) }
@@ -31,16 +31,16 @@ pub(super) fn bind(visit: NonZeroU64) { ROOM.store(visit.get(),Release); }
 pub(super) fn clear() { ROOM.store(0,Release); }
 pub(super) fn active() -> bool { MODE.permits(room_visit()) }
 
-unsafe extern "C" fn enter(scene: usize) {
+unsafe extern "C" fn enter(scene: usize, context: usize) {
     let base=BASE.load(Acquire);
-    let original:unsafe extern "C" fn(usize)=unsafe{std::mem::transmute(base+INITIALIZE)};
+    let original:unsafe extern "C" fn(usize, usize)=unsafe{std::mem::transmute(base+INITIALIZE)};
     if INSTALLED.load(Acquire) && scene!=0 && scene.is_multiple_of(8)
         && unsafe{(scene as *const usize).read()}==base+TABLE {
         OWNER.store(scene,Release);
         MODE.enter();
         if let Some(visit) = MODE.visit() { super::editor::entered_local(visit); }
     }
-    unsafe{original(scene)};
+    unsafe{original(scene, context)}
 }
 unsafe extern "C" fn exit(scene: usize) {
     let base=BASE.load(Acquire);
@@ -57,16 +57,68 @@ unsafe extern "C" fn exit(scene: usize) {
     if owned { EXITING.store(0,Release); }
 }
 
+const MAIN_TABLE: usize = 0x50b8cf8;
+static IN_MAIN: AtomicBool = AtomicBool::new(false);
+pub(super) fn main_menu() -> bool { IN_MAIN.load(Acquire) }
+
+// This is the common parent initializer's dispatch, immediately before loading
+// the vtable. x20 is the parent and x19 is its native scene context.
+#[skyline::hook(offset=0x22def08,inline)]
+unsafe fn parent_entry(ctx:&skyline::hooks::InlineCtx) {
+    if !super::editor::pending_transition() {return;}
+    let scene=ctx.registers[20].x() as usize;
+    let base=BASE.load(Acquire);
+    let table=unsafe{(scene as *const usize).read()};
+    if table!=base+MAIN_TABLE && table!=base+TABLE {
+        super::editor::close();
+    }
+}
+
+#[skyline::hook(offset=0x2363730,inline)]
+unsafe fn main_enter(_: &skyline::hooks::InlineCtx) {
+    IN_MAIN.store(true,Release);
+}
+
+#[skyline::hook(offset=0x2363d50,inline)]
+unsafe fn main_exit(_: &skyline::hooks::InlineCtx) {
+    if super::editor::command_pending(){super::editor::close();}
+    IN_MAIN.store(false,Release);
+    super::dashboard::clear_main_row();
+}
+
+// Native frames keep running. Only this parent's first state-machine step is
+// deferred while its deliberate entry waits for the worker admission result.
+unsafe extern "C" fn frame(scene:usize, context:usize) {
+    if OWNER.load(Acquire)==scene {
+        if let Some(visit)=MODE.visit() {
+            if super::editor::awaiting_admission(visit) {return;}
+        }
+    }
+    let native:unsafe extern "C" fn(usize,usize)=unsafe{std::mem::transmute(BASE.load(Acquire)+WINDOW[7])};
+    unsafe{native(scene,context)};
+}
+
 pub(super) fn install() -> bool {
     let base=unsafe{getRegionAddress(Region::Text)} as usize;
     let table=(base+TABLE+0x28) as *const usize;
     if !WINDOW.iter().enumerate().all(|(i,offset)|unsafe{table.add(i).read()}==base+offset) {return false;}
+    let main=(base+MAIN_TABLE+0x50) as *const usize;
+    if unsafe{main.read()}!=base+0x2363730 || unsafe{main.add(1).read()}!=base+0x2363d50
+        || unsafe{((base+0x22def08) as *const u32).read()}!=0xf9400288
+        || unsafe{((base+0x2363730) as *const u32).read()}!=0xd10143ff
+        || unsafe{((base+0x2363d50) as *const u32).read()}!=0xf81e0ff3 {return false;}
     BASE.store(base,Release);
     if Patch::in_text(TABLE+0x50).data(enter as *const () as usize).is_err(){return false;}
     if Patch::in_text(TABLE+0x58).data(exit as *const () as usize).is_err(){
         let _=Patch::in_text(TABLE+0x50).data(base+INITIALIZE);
         return false;
     }
+    if Patch::in_text(TABLE+0x60).data(frame as *const () as usize).is_err(){
+        let _=Patch::in_text(TABLE+0x50).data(base+INITIALIZE);
+        let _=Patch::in_text(TABLE+0x58).data(base+RELEASE);
+        return false;
+    }
+    skyline::install_hooks!(parent_entry,main_enter,main_exit);
     INSTALLED.store(true,Release);
     true
 }

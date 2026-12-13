@@ -285,6 +285,7 @@ impl Session {
 }
 // UI and command-file entry both dispatch only on the room worker.
 fn room_error(reason: &'static str) {
+    editor::release_native();
     room_status::publish(Status::Failed(reason));
     event(reason);
 }
@@ -386,7 +387,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 if !found {
                     Ok(false)
                 } else {
-                    model::consume(Path::new(CMD), |cmd| dispatch(cmd, &mut session, &nick, &mut new_host))
+                    model::consume(Path::new(CMD), |cmd| editor.file_command(cmd, |intent| dispatch(intent, &mut session, &nick, &mut new_host)))
                 }
             });
             if let Some((kind, code)) = poll_errors.update(checked) {
@@ -465,6 +466,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                     game::admit(id, ip.octets(), e);
                                     if ADMISSION.admit(id, ip.octets()) {
                                         game::activate();
+                                        editor::release_native();
                                         match c {
                                             Session::Guest(client,to)=>{
                                                 event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",client.members));
@@ -500,7 +502,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     Session::Host(server,port) => Status::Hosting(host_lan,*port,server.member_count()),
                 });
             }
-            if let Some(reason)=failure { room_status::publish(Status::Failed(reason)); }
+            if let Some(reason)=failure { editor::release_native(); room_status::publish(Status::Failed(reason)); }
             if failure.is_some() || matches!(state, State::End(_)) {
                 game::actions::terminate();
                 game::retire();

@@ -23,6 +23,14 @@ enum Page { #[default] Native, Button, Menu, Join, Host, Departing }
 struct Navigation {page:Page,index:usize,held:u64,controller:usize}
 static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,held:0,controller:0});
 
+use std::sync::atomic::{AtomicBool,Ordering};
+static MAIN_ROW:AtomicBool=AtomicBool::new(false);
+
+pub(super) fn clear_main_row() { MAIN_ROW.store(false,Ordering::Release); }
+pub(super) fn main_entry_selected() -> bool {
+    super::local_scene::main_menu() && MAIN_ROW.load(Ordering::Acquire)
+}
+
 unsafe fn buttons()->u64 {
     for id in [0u32,0x20] {
         let style=hid::GetNpadStyleSet(&id).flags;
@@ -125,9 +133,16 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
 #[skyline::hook(offset=FRAME)]
 unsafe fn frame(ctx:usize) {
     let base=getRegionAddress(Region::Text) as usize;
+    clear_main_row();
     let Some(selector)=ptr(ctx,0x138) else {return original!()(ctx);};
     let Ok(mut nav)=NAV.try_lock() else{return original!()(ctx);};
     if ptr(selector,0)!=Some(base+0x523d7f8) || *((ctx+0x1f3) as *const u8)!=1 {
+        if super::local_scene::main_menu() && editor::command_pending() {
+            let held=buttons();
+            if nav.controller==ctx && (held & !nav.held) & (A|B)!=0 {editor::close();}
+            nav.controller=ctx;nav.held=held;nav.page=Page::Native;
+            drop(nav);return original!()(ctx);
+        }
         if nav.page!=Page::Departing && nav.page!=Page::Native {editor::close();}
         nav.page=Page::Native;nav.controller=0;drop(nav);return original!()(ctx);
     }
@@ -136,6 +151,12 @@ unsafe fn frame(ctx:usize) {
     let held=buttons(); let edge=held & !nav.held; nav.held=held;
     let selected=(selector+0x254) as *mut i32;
     let decided=(selector+0x25c) as *mut i32;
+    let local_row=selected.read()==3 && super::local_scene::main_menu();
+    MAIN_ROW.store(local_row && nav.page==Page::Native,Ordering::Release);
+    if nav.page==Page::Native && editor::command_pending() {
+        if local_row && (edge&A!=0 || decided.read()==3) {editor::deliberate_stock_entry();}
+        else if edge&(A|B)!=0 || decided.read()>=0 {editor::close();}
+    }
     let mut stock=true;
     if nav.page==Page::Native {
         if selected.read()==3 && edge&LEFT!=0 && find(root,NAMES[0]).is_some(){nav.page=Page::Button;stock=false;decided.write(-1);}

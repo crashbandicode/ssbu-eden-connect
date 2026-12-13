@@ -6,6 +6,7 @@ use std::sync::Mutex;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Status {
     Idle,
+    Pending,
     Connecting(SocketAddrV4),
     Connected(SocketAddrV4, u32),
     Hosting(Option<Ipv4Addr>, u16, usize),
@@ -20,6 +21,7 @@ pub(super) fn publish(value: Status) {
     let visit=super::local_scene::MODE.visit().map_or(0, std::num::NonZeroU64::get);
     if guard.0 == value && guard.2==visit { return; }
     let text = match value {
+        Status::Pending => "Eden Connect pending".into(),
         Status::Idle => String::new(),
         Status::Connecting(to) => format!("Connecting to {to}…"),
         Status::Connected(to, n) => format!("Connected to {to} · {n} {}", members(n as usize)),

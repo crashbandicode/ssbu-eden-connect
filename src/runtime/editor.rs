@@ -17,6 +17,8 @@ static REQUEST: AtomicU64 = AtomicU64::new(0);
 // the frame boundary. A stock dashboard decision never arms this handoff.
 static SUBMITTED: AtomicU32 = AtomicU32::new(0);
 static DEPARTING: AtomicU32 = AtomicU32::new(0);
+static AWAIT_DECISION: AtomicU32 = AtomicU32::new(0);
+static ADMITTING: AtomicU64 = AtomicU64::new(0);
 static ENTERED: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn take_native_entry() -> bool {
@@ -28,15 +30,41 @@ pub(super) fn take_native_entry() -> bool {
     true
 }
 
+pub(super) fn command_pending() -> bool {
+    AWAIT_DECISION.load(Ordering::Acquire) != 0
+}
+
+pub(super) fn pending_transition() -> bool {
+    command_pending() || DEPARTING.load(Ordering::Acquire) != 0
+}
+
+pub(super) fn deliberate_stock_entry() {
+    let generation = VISIT.load(Ordering::Acquire);
+    if AWAIT_DECISION.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        DEPARTING.store(generation, Ordering::Release);
+    }
+}
+
+pub(super) fn awaiting_admission(visit: std::num::NonZeroU64) -> bool {
+    ADMITTING.load(Ordering::Acquire) == visit.get()
+}
+
+pub(super) fn release_native() {
+    ADMITTING.store(0, Ordering::Release);
+}
+
 pub(super) fn entered_local(visit: std::num::NonZeroU64) {
     let generation = DEPARTING.swap(0, Ordering::AcqRel);
     if generation != 0 && generation == VISIT.load(Ordering::Acquire) {
+        ADMITTING.store(visit.get(), Ordering::Release);
         ENTERED.store(visit.get(), Ordering::Release);
     }
 }
 
 pub(super) fn close() {
     VISIT.fetch_add(1, Ordering::AcqRel);
+    AWAIT_DECISION.store(0, Ordering::Release);
+    release_native();
     SUBMITTED.store(0, Ordering::Release);
     DEPARTING.store(0, Ordering::Release);
     ENTERED.store(0, Ordering::Release);
@@ -134,6 +162,32 @@ impl Editor {
                 }
             }
         }
+    }
+    // The command file and dashboard submit share the form, generation, scene
+    // handoff and dispatch. Staging never opens a socket or changes the SDK.
+    pub(super) fn file_command(&mut self, command: Command<'_>, dispatch: impl FnOnce(Command<'_>)) {
+        close();
+        erase(&mut self.password);
+        self.visit = VISIT.load(Ordering::Acquire);
+        self.submitted = false;
+        let (host, ip, port, password) = match command {
+            Command::Leave => { dispatch(Command::Leave); return; }
+            Command::Host(port, password) => (true, None, port, password),
+            Command::Join(to, password) => (false, Some(*to.ip()), to.port(), password),
+        };
+        let in_list = super::local_scene::MODE.visit().is_some();
+        if !in_list && !super::dashboard::main_entry_selected() {
+            super::room_error("unavailable: not in local wireless");
+            return;
+        }
+        self.hosting = host;
+        self.ip = ip;
+        self.port = port;
+        self.password.push_str(password);
+        self.submitted = true;
+        AWAIT_DECISION.store(self.visit, Ordering::Release);
+        room_status::publish(room_status::Status::Pending);
+        super::event(if in_list { "pending: re-enter local wireless" } else { "pending: enter local wireless" });
     }
     pub(super) fn service(&mut self, dispatch: impl FnOnce(Command<'_>)) {
         let visit=VISIT.load(Ordering::Acquire);
