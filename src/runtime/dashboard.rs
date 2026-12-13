@@ -147,10 +147,10 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
 #[skyline::hook(offset=FRAME)]
 unsafe fn frame(ctx:usize) {
     let base=getRegionAddress(Region::Text) as usize;
-    clear_main_row();
-    let Some(selector)=ptr(ctx,0x138) else {return original!()(ctx);};
+    let Some(selector)=ptr(ctx,0x138) else {clear_main_row();return original!()(ctx);};
     let Ok(mut nav)=NAV.try_lock() else{return original!()(ctx);};
     if ptr(selector,0)!=Some(base+0x523d7f8) || *((ctx+0x1f3) as *const u8)!=1 {
+        clear_main_row();
         if nav.controller==ctx {
             if let Some(p)=root(ctx,selector) {
                 hide_controls(p);
@@ -165,13 +165,12 @@ unsafe fn frame(ctx:usize) {
         if nav.page!=Page::Departing && nav.page!=Page::Native {editor::close();}
         nav.page=Page::Native;nav.controller=0;drop(nav);return original!()(ctx);
     }
-    let Some(root)=root(ctx,selector) else {drop(nav);return original!()(ctx);};
+    let Some(root)=root(ctx,selector) else {clear_main_row();drop(nav);return original!()(ctx);};
     if nav.controller!=ctx {nav.controller=ctx;nav.held=buttons();nav.index=0;nav.page=Page::Native;}
     let held=buttons(); let edge=held & !nav.held; nav.held=held;
     let selected=(selector+0x254) as *mut i32;
     let decided=(selector+0x25c) as *mut i32;
     let local_row=selected.read()==3 && super::local_scene::main_menu();
-    MAIN_ROW.store(local_row && nav.page==Page::Native,Ordering::Release);
     if nav.page==Page::Native && editor::command_pending() {
         if local_row && (edge&A!=0 || decided.read()==3) {editor::deliberate_stock_entry();}
         else if edge&(A|B)!=0 || decided.read()>=0 {editor::close();}
@@ -211,6 +210,7 @@ unsafe fn frame(ctx:usize) {
         }
         if editor::take_native_entry() {nav.page=Page::Departing;decided.write(3);stock=true;}
     }
+    MAIN_ROW.store(local_row && nav.page==Page::Native,Ordering::Release);
     if nav.page==Page::Departing || stock && (decided.read()>=0 || edge&(B|(1<<9))!=0 || *((selector+0x280) as *const u8)!=0) {
         hide_controls(root);
     } else { draw(root,&nav); }
