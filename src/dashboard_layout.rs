@@ -37,7 +37,7 @@ fn reserve_text(text:&mut [u8]) {
     text[84..86].copy_from_slice(&bytes.to_le_bytes());
     text[86..88].copy_from_slice(&bytes.to_le_bytes());
     put32(text,128,0);
-    for unit in text[168..].chunks_exact_mut(2) {unit.copy_from_slice(&32u16.to_le_bytes());}
+    for unit in text[168..].as_chunks_mut::<2>().0 {unit.copy_from_slice(&32u16.to_le_bytes());}
     let end=text.len();
     text[end-2..].fill(0);
 }

@@ -5,6 +5,7 @@ use skyline::hooks::{getRegionAddress, Region};
 use skyline::nn::{hid,ui2d::{Pane,Parts,TextBox,TextBoxFlag}};
 use std::{ffi::CStr,sync::Mutex};
 
+const ICON_NAME:&CStr=c"eden_icon";
 const STATUS_NAME:&CStr=c"eden_status";
 const FRAME:usize=0x1afd490;
 const FIND:usize=0x59970;
@@ -99,11 +100,17 @@ fn field<'a>(buffer:&'a mut [u8;64],prefix:&str,bytes:&[u8])->&'a str {
     std::str::from_utf8(&buffer[..n]).unwrap_or("")
 }
 
+unsafe fn hide_controls(root:*mut Pane) {
+    for &name in NAMES.iter().chain(LABELS.iter()).chain([ICON_NAME].iter()) {
+        if let Some(pane)=find(root,name){show(pane,false);}
+    }
+}
+
 unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     let Some(button)=find(root,NAMES[0]) else{return false;};
     let form=matches!(nav.page,Page::Join|Page::Host|Page::Menu);
     show(button,!form);
-    if let Some(icon)=find(root,c"eden_icon"){
+    if let Some(icon)=find(root,ICON_NAME){
         show(icon,!form);
         let layout=(*(icon as *const Parts)).layout;
         if !layout.is_null() {
@@ -146,9 +153,7 @@ unsafe fn frame(ctx:usize) {
     if ptr(selector,0)!=Some(base+0x523d7f8) || *((ctx+0x1f3) as *const u8)!=1 {
         if nav.controller==ctx {
             if let Some(p)=root(ctx,selector) {
-                for &name in NAMES.iter().chain(LABELS.iter()).chain([c"eden_icon"].iter()) {
-                    if let Some(pane)=find(p,name){show(pane,false);}
-                }
+                hide_controls(p);
             }
         }
         if super::local_scene::main_menu() && editor::command_pending() {
@@ -206,7 +211,9 @@ unsafe fn frame(ctx:usize) {
         }
         if editor::take_native_entry() {nav.page=Page::Departing;decided.write(3);stock=true;}
     }
-    draw(root,&nav);
+    if nav.page==Page::Departing || stock && (decided.read()>=0 || edge&(B|(1<<9))!=0 || *((selector+0x280) as *const u8)!=0) {
+        hide_controls(root);
+    } else { draw(root,&nav); }
     drop(nav);
     if stock {original!()(ctx);}
 }
