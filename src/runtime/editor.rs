@@ -7,12 +7,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 
-#[derive(Clone, Copy, PartialEq)]
-#[repr(u8)]
-pub(super) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit }
-
+pub(super) use crate::form_input::Action;
+pub(super) static REQUEST: crate::form_input::FormRequests = crate::form_input::FormRequests::new();
 static VISIT: AtomicU32 = AtomicU32::new(1);
-static REQUEST: AtomicU64 = AtomicU64::new(0);
 // The worker owns the fields and password. Only a form generation crosses
 // the frame boundary. A stock dashboard decision never arms this handoff.
 static SUBMITTED: AtomicU32 = AtomicU32::new(0);
@@ -71,8 +68,7 @@ pub(super) fn close() {
 }
 pub(super) fn request(action: Action) -> bool {
     let visit = VISIT.load(Ordering::Acquire);
-    let word = (u64::from(visit) << 32) | action as u64;
-    REQUEST.compare_exchange(0, word, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    REQUEST.post(visit, action)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -128,12 +124,13 @@ impl Editor {
         match applet {
             Ok(thread)=>self.pending=Some((self.visit,field,thread)),
             // restriction: KEYBOARD
-            Err(_)=>self.publish("Keyboard unavailable"),
+            Err(_)=>{REQUEST.finished(self.visit);self.publish("Keyboard unavailable");}
         }
     }
     fn complete(&mut self) {
         if !self.pending.as_ref().is_some_and(|p|p.2.is_finished()) { return; }
         let (visit,field,thread)=self.pending.take().unwrap();
+        REQUEST.finished(visit);
         // restriction: KEYBOARD
         let Ok(result)=thread.join() else {self.publish("Keyboard unavailable");return};
         match result {
@@ -209,9 +206,10 @@ impl Editor {
             return;
         }
         self.complete();
-        let request=REQUEST.swap(0,Ordering::AcqRel);
-        if request==0 || (request>>32) as u32!=visit || self.pending.is_some() { return; }
-        match request as u8 {
+        if self.pending.is_some() { return; }
+        let Some((generation,action))=REQUEST.take() else {return;};
+        if generation!=visit { REQUEST.finished(generation); return; }
+        match action {
             n if n==Action::HostForm as u8 || n==Action::JoinForm as u8 => {
                 erase(&mut self.password);
                 room_status::publish(room_status::Status::Idle);
@@ -230,7 +228,7 @@ impl Editor {
                 self.submitted=true;
                 SUBMITTED.store(visit,Ordering::Release);
             }
-            _=>(),
+            _=>REQUEST.finished(generation),
         }
     }
 }

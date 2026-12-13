@@ -31,3 +31,5 @@ pub mod closing;
 mod last_session;
 #[cfg(any(test, target_os = "switch"))]
 mod stun;
+#[cfg(any(test, target_os = "switch"))]
+mod form_input;

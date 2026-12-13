@@ -1,0 +1,74 @@
+//! A keyboard field keeps the same form request until the applet returns
+//! and the controller that dismissed it is released.
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
+
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit }
+
+const APPLET: u64 = 1 << 8;
+const RELEASE: u64 = 1 << 9;
+
+pub(crate) struct FormRequests(AtomicU64);
+impl FormRequests {
+    pub(crate) const fn new() -> Self { Self(AtomicU64::new(0)) }
+
+    pub(crate) fn post(&self, visit: u32, action: Action) -> bool {
+        let field = matches!(action, Action::Address | Action::Port | Action::Password);
+        let word = (u64::from(visit) << 32) | if field { APPLET } else { 0 } | action as u64;
+        self.0.compare_exchange(0, word, AcqRel, Relaxed).is_ok()
+    }
+
+    pub(crate) fn take(&self) -> Option<(u32, u8)> {
+        let word = self.0.load(Acquire);
+        let action = word as u8;
+        if action == 0 { return None; }
+        let next = if word & APPLET != 0 { word & !0xff } else { 0 };
+        self.0.compare_exchange(word, next, AcqRel, Relaxed).ok()?;
+        Some(((word >> 32) as u32, action))
+    }
+
+    pub(crate) fn finished(&self, visit: u32) {
+        let generation = u64::from(visit) << 32;
+        let _ = self.0.compare_exchange(generation | APPLET, generation | RELEASE, AcqRel, Relaxed);
+    }
+
+    pub(crate) fn keyboard_owns_input(&self, held: u64) -> bool {
+        let word = self.0.load(Acquire);
+        if word & RELEASE != 0 && held == 0 {
+            let _ = self.0.compare_exchange(word, 0, AcqRel, Relaxed);
+        }
+        word & (APPLET | RELEASE) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backspacing_and_dismissing_cannot_navigate_the_form_beneath_the_keyboard() {
+        let requests = FormRequests::new();
+        for field in [Action::Address, Action::Port, Action::Password] {
+            assert!(requests.post(7, field));
+            assert!(requests.keyboard_owns_input(1));
+            assert_eq!(requests.take(), Some((7, field as u8)));
+            for held in [2, 0, 2, 0, 2, 0, 1] {
+                assert!(requests.keyboard_owns_input(held));
+                assert!(requests.take().is_none());
+            }
+            requests.finished(6);
+            assert!(requests.keyboard_owns_input(0));
+            requests.finished(7);
+            assert!(requests.keyboard_owns_input(2));
+            assert!(!requests.post(7, Action::Submit));
+            assert!(requests.keyboard_owns_input(0));
+            assert!(!requests.keyboard_owns_input(1));
+        }
+        for action in [Action::JoinForm, Action::HostForm, Action::Submit] {
+            assert!(requests.post(7, action));
+            assert!(!requests.keyboard_owns_input(1));
+            assert_eq!(requests.take(), Some((7, action as u8)));
+        }
+    }
+}

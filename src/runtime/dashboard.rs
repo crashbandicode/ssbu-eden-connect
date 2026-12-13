@@ -221,6 +221,9 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     };
     if nav.controller!=ctx {nav.controller=ctx;nav.held=buttons();nav.index=0;nav.page=Page::Native;}
     let held=buttons(); let edge=held & !nav.held; nav.held=held;
+    if editor::REQUEST.keyboard_owns_input(held) && matches!(nav.page,Page::Join|Page::Host) {
+        return;
+    }
     let selected=(selector+0x254) as *mut i32;
     let decided=(selector+0x25c) as *mut i32;
     let local_row=selected.read()==3 && super::local_scene::main_menu();
