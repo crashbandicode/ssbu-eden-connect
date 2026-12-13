@@ -1,11 +1,12 @@
 //! Preallocated packet buffers shared by concurrent senders and one room worker.
 use crate::{datagram::Tag,proxy::{Route,MAX_UDP}};
-use std::{cell::UnsafeCell,sync::{Arc,atomic::{AtomicU64,Ordering},mpsc::{sync_channel,Receiver,SyncSender}}};
+use std::{cell::UnsafeCell,sync::{Arc,atomic::{AtomicU64,Ordering}}};
 const CLASSES:[(usize,usize);3]=[(128,256),(1472,64),(MAX_UDP,2)];
 struct Pool {
     size:usize,
     free:Box<[AtomicU64]>,
     buffers:Box<[UnsafeCell<Box<[u8]>>]>,
+    frames:Box<[Ready]>,
 }
 // Clearing a free bit gives one producer sole access. A sent frame transfers
 // that access to the reader, which releases the bit after encoding.
@@ -13,44 +14,61 @@ unsafe impl Sync for Pool {}
 impl Pool {
     fn new((size,count):(usize,usize))->Self {
         let free=(0..count.div_ceil(64)).map(|i|AtomicU64::new(u64::MAX >> (64-(count-i*64).min(64)))).collect();
-        Self{size,free,buffers:(0..count).map(|_|UnsafeCell::new(vec![0;size].into_boxed_slice())).collect()}
+        Self{size,free,frames:(0..count).map(|_|Ready{sequence:AtomicU64::new(0),frame:UnsafeCell::new(None)}).collect(),buffers:(0..count).map(|_|UnsafeCell::new(vec![0;size].into_boxed_slice())).collect()}
     }
     fn take(&self)->Option<usize>{
         self.free.iter().enumerate().find_map(|(i,word)|{
-            word.fetch_update(Ordering::Acquire,Ordering::Relaxed,|bits|bits.checked_sub(1).map(|n|n&bits)).ok().map(|bits|i*64+bits.trailing_zeros() as usize)
+            let mut bits=word.load(Ordering::Relaxed);
+            while bits!=0{
+                let bit=bits.trailing_zeros();let mask=1u64<<bit;
+                if word.fetch_and(!mask,Ordering::Acquire)&mask!=0{return Some(i*64+bit as usize);}
+                bits&=!mask; // At most 64 candidates, each tested once.
+            }
+            None
         })
     }
     fn release(&self,index:usize){self.free[index/64].fetch_or(1<<(index%64),Ordering::Release);}
 }
-struct Frame{class:usize,index:usize,len:usize,route:Route,tag:Tag}
-pub struct Writer{pools:Arc<[Pool;3]>,ready:SyncSender<Frame>}
-pub struct Reader{pools:Arc<[Pool;3]>,ready:Receiver<Frame>}
+#[derive(Clone,Copy)]
+struct Frame{len:usize,route:Route,tag:Tag}
+struct Ready {sequence:AtomicU64,frame:UnsafeCell<Option<Frame>>}
+pub struct Writer{pools:Arc<[Pool;3]>,sequence:AtomicU64,pub refused:AtomicU64}
+pub struct Reader{pools:Arc<[Pool;3]>,next:u64}
 pub fn channel()->(Writer,Reader){
     let pools=Arc::new(CLASSES.map(Pool::new));
-    let (tx,rx)=sync_channel(CLASSES.iter().map(|(_,n)|n).sum());
-    (Writer{pools:pools.clone(),ready:tx},Reader{pools,ready:rx})
+    (Writer{pools:pools.clone(),sequence:AtomicU64::new(1),refused:AtomicU64::new(0)},Reader{pools,next:1})
 }
 impl Writer {
     pub fn send(&self,tag:Tag,route:Route,data:&[u8])->bool {
-        for (class,pool) in self.pools.iter().enumerate(){
+        for pool in self.pools.iter(){
             if data.len()>pool.size {continue;}
             let Some(index)=pool.take() else {continue;};
-            unsafe {(&mut *pool.buffers[index].get())[..data.len()].copy_from_slice(data);}
-            let sent=self.ready.try_send(Frame{class,index,len:data.len(),route,tag}).is_ok();
-            if !sent {pool.release(index);}
-            return sent;
+            let slot=&pool.frames[index];
+            let seq=self.sequence.fetch_add(1,Ordering::Relaxed);
+            unsafe {
+                (&mut *pool.buffers[index].get())[..data.len()].copy_from_slice(data);
+                *slot.frame.get()=Some(Frame{len:data.len(),route,tag});
+            }
+            slot.sequence.store(seq,Ordering::Release);
+            return true;
         }
+        self.refused.fetch_add(1,Ordering::Relaxed);
         false
     }
 }
 impl Reader{
     pub fn next(&mut self,epoch:u64,generation:u64,wire:&mut [u8])->Option<Option<usize>>{
-        let f=self.ready.try_recv().ok()?;
-        let pool=&self.pools[f.class];
-        let bytes=unsafe{&*pool.buffers[f.index].get()};
-        let result=if (f.tag.session,f.tag.generation)==(epoch,generation){f.route.encode(&bytes[..f.len],wire)}else{None};
-        pool.release(f.index);
-        Some(result)
+        for pool in self.pools.iter() {
+            if let Some(index)=pool.frames.iter().position(|s|s.sequence.load(Ordering::Acquire)==self.next){
+                let slot=&pool.frames[index];
+                let f=unsafe{(*slot.frame.get()).take().unwrap()};
+                let bytes=unsafe{&*pool.buffers[index].get()};
+                let result=if (f.tag.session,f.tag.generation)==(epoch,generation){f.route.encode(&bytes[..f.len],wire)}else{None};
+                slot.sequence.store(0,Ordering::Relaxed);pool.release(index);self.next+=1;
+                return Some(result);
+            }
+        }
+        None
     }
 }
 

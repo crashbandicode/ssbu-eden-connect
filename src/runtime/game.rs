@@ -285,7 +285,7 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     }
     let mut epoch = VISIT.load(Acquire);
     if i == 0 && epoch == 0 {
-        let selected=crate::control_hooks::visit_epoch(ADMISSION.session());
+        let id=ADMISSION.epoch();let selected=if id==0{u64::MAX}else{u64::from(id)};
         epoch = VISIT
             .compare_exchange(0, selected, AcqRel, Acquire)
             .err()

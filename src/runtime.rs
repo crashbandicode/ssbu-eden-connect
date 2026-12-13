@@ -323,7 +323,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             let prev = if std::mem::take(&mut new_host) { State::Connecting } else { c.state() };
             let mut failure=None;
             if let Err(e)=game::service(c,&mut actions){failure=Some(e);}
-            if matches!(prev,State::Joined(_)) && ADMISSION.session().is_none(){failure=Some("control_error");}
+            if matches!(prev,State::Joined(_)) && ADMISSION.epoch()==0{failure=Some("control_error");}
             let generation=||BOOK.tag().map_or(0,|t|t.generation);
             let receive=|wire:&[u8], out:&mut [u8]| {
                 if wire[0] == 5 {
@@ -373,8 +373,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     let d=&server.delivery;
                     event(&format!("host_delivery failures={} partial={} expired={} rejected={}", d.failures,d.partial,d.expired,d.rejected));
                 }
-                let invalid=game::invalid_records();let retired=game::actions::purged();let publication_retries=ADMISSION.exhausted.load(std::sync::atomic::Ordering::Relaxed);
-                event(&format!("metrics epoch={epoch} rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_refusals={refusals} pre_network={} rejected={} ingress_full={} outbound_stale={} ingress_purged={} invalid_ldn={invalid} retired_actions={retired} publication_exhausted={publication_retries}",losses[0],losses[1],losses[2],losses[3],ingress.purged));
+                let invalid=game::invalid_records();let retired=game::actions::purged();let pool_refusals=OUTBOX.get().unwrap().refused.load(std::sync::atomic::Ordering::Relaxed);let publication_retries=ADMISSION.exhausted.load(std::sync::atomic::Ordering::Relaxed);
+                event(&format!("metrics epoch={epoch} rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_refusals={refusals} pre_network={} rejected={} ingress_full={} outbound_stale={} ingress_purged={} invalid_ldn={invalid} outbox_refusals={pool_refusals} retired_actions={retired} publication_exhausted={publication_retries}",losses[0],losses[1],losses[2],losses[3],ingress.purged));
             }
             if failure.is_some() {event(&format!("room_failure reliable_peak_charge={peak} reliable_refusals={refusals}"));}
             let state=failure.map_or_else(||c.state(),State::End);
@@ -388,7 +388,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                     counts = [0;2];
                                     game::set_role(id,matches!(c,Session::Host(..)));
                                     game::admit(id, ip.octets(), e);
-                                    ADMISSION.admit(id, ip.octets());
+                                    if !ADMISSION.admit(id, ip.octets()){failure=Some("admission_publication_failed");}
                                     match c {
                                         Session::Guest(client,to)=>{
                                             event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",client.members));

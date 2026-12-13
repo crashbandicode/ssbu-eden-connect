@@ -41,7 +41,7 @@ fn replenish(){
         SPARE.store(ptr,Release);
     }
 }
-pub(in crate::runtime) fn state(epoch:u64)->u32{ADMISSION.get(epoch).map_or(0,|v|v.state as u32)}
+pub(in crate::runtime) fn state(epoch:u64)->u32{ADMISSION.state(epoch) as u32}
 pub(super) fn net(epoch:u64)->Result<Network,u32>{
     let v=ADMISSION.get(epoch).ok_or(BAD_STATE)?;
     if matches!(v.state,crate::ldn::State::Created|crate::ldn::State::Connected){Ok(v.network)}else{Err(BAD_STATE)}
@@ -128,7 +128,7 @@ pub(in crate::runtime) fn discard_idle(rx:&mut Consumer<Action>){
 pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session)->Result<(),&'static str>{
     replenish();
     for _ in 0..action_queue::CAPACITY{
-        let epoch=ADMISSION.session().map_or(0,|(id,_)|id.get().into());
+        let epoch=u64::from(ADMISSION.epoch());
         let Some((stale,action))=rx.take(epoch) else{break;};
         if stale{
             if let Some((_,_,t))=action.request{t.cancel();}
@@ -154,7 +154,7 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session)->Result<(),&'s
                 let (id,deadline,t)=action.request.unwrap();
                 let mut random=[0;16];
                 if Instant::now()>=deadline{t.cancel();continue;}
-                unsafe{nn::os::GenerateRandomBytes(random.as_mut_ptr(),random.len());}
+                unsafe{nn::os::GenerateRandomBytes(random.as_mut_ptr(),16);}
                 let rc=c.create_from_config(&cfg,&security,&user,random);
                 created=Some((id,t,rc));
                 Ok(())

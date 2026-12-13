@@ -35,11 +35,11 @@ pub struct Store {
 impl Default for Store{fn default()->Self{Self::new()}}
 impl Store {
     pub const fn new()->Self{Self{head:AtomicU64::new(0),active:AtomicU32::new(0),banks:[const{Bank::new()};BANKS],exhausted:AtomicU64::new(0)}}
-    fn read(&self,head:u64)->Option<View>{
+    fn read<R>(&self,head:u64,f:impl FnOnce(&View)->R)->Option<R>{
         let b=&self.banks[head as usize% BANKS];
         let old=b.pins.fetch_add(1,SeqCst);
         let valid=old<WRITER && self.head.load(SeqCst)==head;
-        let v=valid.then(||unsafe{*b.data.get()});
+        let v=valid.then(||f(unsafe{&*b.data.get()}));
         b.pins.fetch_sub(1,SeqCst);
         v
     }
@@ -65,30 +65,37 @@ impl Store {
     }
     pub fn retire(&self){self.active.store(0,SeqCst);}
     /// Single room worker. A new epoch is visible only after its data is complete.
-    pub fn admit(&self,epoch:NonZeroU32,ip:Ip) {
+    pub fn admit(&self,epoch:NonZeroU32,ip:Ip)->bool {
         self.retire();
-        while !self.replace(self.head.load(SeqCst),View{epoch:epoch.get(),ip,..View::EMPTY}) {std::thread::yield_now();}
-        self.active.store(epoch.get(),SeqCst);
+        for _ in 0..ATTEMPTS {
+            if self.replace(self.head.load(SeqCst),View{epoch:epoch.get(),ip,..View::EMPTY}) {
+                self.active.store(epoch.get(),SeqCst);return true;
+            }
+        }
+        self.exhausted.fetch_add(1,SeqCst);false
     }
-    pub fn get(&self,epoch:u64)->Option<View>{
+    fn select<R>(&self,epoch:u64,f:impl Fn(&View)->R)->Option<R>{
         for _ in 0..ATTEMPTS {
             if epoch==0 || u64::from(self.active.load(SeqCst))!=epoch{return None;}
-            if let Some(v)=self.read(self.head.load(SeqCst)){
-                return (u64::from(v.epoch)==epoch && u64::from(self.active.load(SeqCst))==epoch).then_some(v);
+            if let Some((id,result))=self.read(self.head.load(SeqCst),|v|(v.epoch,f(v))){
+                return (u64::from(id)==epoch && u64::from(self.active.load(SeqCst))==epoch).then_some(result);
             }
         }
         self.exhausted.fetch_add(1,SeqCst);None
     }
+    pub fn get(&self,epoch:u64)->Option<View>{self.select(epoch,|v|*v)}
+    pub fn state(&self,epoch:u64)->State{self.select(epoch,|v|v.state).unwrap_or(State::None)}
+    pub fn epoch(&self)->u32{self.active.load(SeqCst)}
     pub fn session(&self)->Option<(NonZeroU32,Ip)>{
         let e=NonZeroU32::new(self.active.load(SeqCst))?;
-        self.get(e.get().into()).map(|v|(e,v.ip))
+        self.select(e.get().into(),|v|(e,v.ip))
     }
     pub fn assigned(&self)->Option<Ip>{self.session().map(|(_,ip)|ip)}
     pub fn change<R>(&self,epoch:u64,mut edit:impl FnMut(&mut View)->Result<R,u32>)->Result<R,u32>{
         for _ in 0..ATTEMPTS {
             let h=self.head.load(SeqCst);
             if epoch==0 || u64::from(self.active.load(SeqCst))!=epoch{return Err(CONNECTION_FAILED);}
-            let Some(mut v)=self.read(h) else{continue};
+            let Some(mut v)=self.read(h,|v|*v) else{continue};
             if u64::from(v.epoch)!=epoch{return Err(CONNECTION_FAILED);}
             let result=edit(&mut v)?;
             if self.replace(h,v){
