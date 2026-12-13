@@ -1,45 +1,52 @@
 # Eden Connect
 
-<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/f55382cea44a245abfd140117c92e7f9ba2af795" autoplay muted loop playsinline controls></video>
-
-*Hosting shows the address and port to share. Eden, December 13, 2026, build `f7710e2f`. Documentation addresses replace the recorded IPv4 addresses.* [Open the hosting clip](docs/media/share-host-endpoint.mp4) · [Watch a Switch join a match](docs/media/switch-joins.mp4)
-
-Eden Connect lets a Nintendo Switch join or host a password room with Eden emulator players through Smash Ultimate’s **Local Wireless** mode. The Eden player can use stock Eden. Ordinary Local Wireless still uses the console’s radio, and the plugin does nothing in online play.
+Play Smash Ultimate with stock Eden players from a Switch through **Local Wireless**. Ordinary Local Wireless and online play keep their native connections.
 
 ## Install
 
-Use **Super Smash Bros. Ultimate 13.0.5**, Skyline and ARCropolis on the Switch. With Smash closed, download [the release NRO](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/download/v0.1.1/libssbu_eden_connect.nro) and copy it to this SD card path. To uninstall, close Smash and remove the same file.
+With Smash **13.0.5**, Skyline and ARCropolis installed, close Smash and copy the [v0.1.1 pre-release NRO](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/download/v0.1.1/libssbu_eden_connect.nro) to this SD path.
 
 ```text
 atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libssbu_eden_connect.nro
 ```
 
-## Join an Eden room from Switch
+## Connect
 
-1. Have the Eden player host a password-protected multiplayer room, then create a lobby in Smash’s Local Wireless mode. Ask for the host’s IPv4 address, UDP port and password.
-2. On the Switch Main Menu, open the dashboard and highlight **Local Wireless**. Press **Left**, then **A** on **Eden Connect**. Choose **Join a room**, enter those three values and select **Join**.
-3. In the Rooms List, look for **Connected to** and the member count. Select the host’s in-game lobby and request entry. Once the host approves, pick a fighter and ready up. The host starts with **L+R**.
+Set up hosting first. Passwords accept up to 32 characters.
 
-The address uses a number pad with a period, and the port uses digits. The full keyboard masks passwords and accepts up to **32 characters**. An incorrect entry shows **Wrong password** in the Rooms List. Press **B** to return to the dashboard and retry. The plugin remembers the last successful address and port.
+| Step | What to do | Watch |
+| --- | --- | --- |
+| **Open Eden Connect** | On Switch, press **ZR** at Main. Highlight **Local Wireless**, press **Left**, then **A**. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/5174ffa9471c7b56c9c185061e35f6531268f6f8" autoplay muted loop playsinline controls></video><br>[Eden capture](docs/media/open-eden-connect.mp4) |
+| **Switch joins** | Choose **Join a room**. Enter the Eden host’s IPv4, UDP port and password. Select **Join**, then request the host’s lobby in the Rooms List. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/c86acf7473a4988b903c89c7a235cd2227584988" autoplay muted loop playsinline controls></video><br>[Eden capture and Switch](docs/media/join-eden-room.mp4) |
+| **Eden hosts** | First choose **Multiplayer → Create Room** and set a password. In Smash, choose **Local Wireless → Create a Room**. Accept the challenger with **OK**. | ![Eden Create Room window](docs/media/create-dialog.png)<br><video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/49c6c55ff0b8f7b14e5faf7f36acc263393ef980" autoplay muted loop playsinline controls></video><br>[Eden host](docs/media/eden-approve.mp4) |
+| **Switch hosts** | Choose **Host a room**. Set the port and password, then select **Host**. Share **Tell guests** and the password. Choose **Create a Room** in Smash. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/8e94cb314a4f8e430fc6f590ca70c05c659b7757" autoplay muted loop playsinline controls></video><br>[Eden capture](docs/media/host-on-switch.mp4) |
+| **Eden joins** | Choose **Multiplayer → Direct Connect to Room**. Enter the host’s exact address, port and password. Open Smash’s **Local Wireless** and request entry. | ![Eden Direct Connect window with example values](docs/media/direct-dialog.png)<br><video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/ebd4f8a4ee07cd7aa78c9385064a514a17e2e3ab" autoplay muted loop playsinline controls></video><br>[Eden guest and Switch](docs/media/eden-request.mp4) |
+| **Wrong password** | Press **B** once. Reopen Join and enter the password again. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/6856ce5e2324554820c4046abb147638a281451b" autoplay muted loop playsinline controls></video><br>[Eden capture](docs/media/wrong-password.mp4) |
+| **Host left** | Choose **Close** on the communication error to return to Main. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/8537c851a79271a2a8c849da06ff9dee00cc3ef1" autoplay muted loop playsinline controls></video><br>[Eden capture](docs/media/host-left-room.mp4) |
+| **Public IP unavailable** | Hosting still works. Share the address yourself. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/4b608b6e3af25cf0ea517a9a3b80896fc7956306" autoplay muted loop playsinline controls></video><br>[Eden capture](docs/media/public-ip-unavailable.mp4) |
 
-## Host on Switch
-
-1. Open **Eden Connect** the same way. Choose **Host a room**, set a UDP port and password, and select **Host**. In Smash’s Rooms List choose **Create a Room**.
-2. For internet guests, share **Tell guests** (public IPv4 and selected port) and the room password. For LAN guests, use the console IP on the Host form. The Host form remembers the last port you hosted on. In Eden, use **Multiplayer → Direct Connect**, then open Smash’s **Local Wireless** and request entry to the Switch lobby.
-3. On the Switch, select **OK** on the challenger prompt. When both fighters are ready, press **L+R**. Use the game’s own back and room-exit controls to leave or close the room.
-
-<video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/65140a0bf486c1fb76ca2ddaf13627124c0a10be" autoplay muted loop playsinline controls></video>
-
-*The Switch host accepts the Eden challenger and P2 joins the waiting room. Nintendo Switch, December 13, 2026, build `2aa57f44`.* [Open the host clip](docs/media/switch-hosts.mp4)
+*December 13, 2026. Eden keyboards and status use v0.1.1 (`f7710e2f`). Switch footage uses v0.1.0 (`2aa57f44`). Addresses are examples.*
 
 <details>
-<summary>Network limits, testing and build</summary>
+<summary>Network limits</summary>
 
-Both directions reached matching results on a physical Switch and Eden over LAN. The operator also hosted and joined over the internet on v0.1.0. Guests outside the host’s network need its public IPv4 address and the chosen UDP port forwarded to the host’s LAN address. Carrier-grade NAT can prevent inbound hosting. Only when you start hosting, the plugin asks `stun.cloudflare.com:3478` for your public IPv4, with `stun.l.google.com:19302` as fallback. **Public IP: unavailable** means neither answered in time. Hosting still works. The displayed port is always the one you selected.
+For internet play, forward the selected **UDP** port to the host’s LAN address. Carrier-grade NAT can prevent inbound hosting. On LAN, use the Host form’s console IP. Hosting asks Cloudflare STUN (`stun.cloudflare.com:3478`) for the public IPv4, with Google (`stun.l.google.com:19302`) as fallback.
 
-Play with people you trust. A room password controls normal admission. Room traffic does not authenticate every sender. Eden’s own applet debug logs can record keyboard input if enabled. Other plugins reading `nn::ldn` directly see the real radio.
+</details>
 
-[Validation](VALIDATION.md) · [Automation and technical limits](docs/OPERATING-NOTES.md)
+<details>
+<summary>Passwords, starting a match and removal</summary>
+
+The keyboard masks passwords. Join remembers the last successful address and port. Host remembers its port separately. Once both fighters are ready, the host starts with **L+R**. Use Smash’s room exit controls to leave. To uninstall, close Smash and delete the NRO.
+
+Play with people you trust. Room passwords control admission. Game packets do not authenticate their sender. Eden applet debug logs can record keyboard input. Other plugins reading `nn::ldn` directly see the real radio.
+
+</details>
+
+<details>
+<summary>Validation, build and license</summary>
+
+[Hardware and Eden results](VALIDATION.md) · [Automation and technical limits](docs/OPERATING-NOTES.md)
 
 Build with `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo skyline build --release`. [MIT license](LICENSE). Developed with the assistance of AI.
 

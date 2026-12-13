@@ -12,6 +12,9 @@ Release build `2aa57f442334b8688beb633d84c46daa4f9bb99c` booted on Switch. With 
 
 The shipped NRO is 311,296 bytes. SHA-256: `201575610d9b8b1f31ca818de9c17dd1514270cd83d6ee1c284ff55db76769b6`. The release tag adds documentation and footage to the hardware-tested source. The build embeds the source revision.
 
+<details>
+<summary>Earlier development runs and investigations</summary>
+
 ## 2026-12-12 · Private room admission
 
 In XPS run `eden-connect-dd079cfa-flight`, stock Eden hosted a private room. Release `dd079cfa` ran on the guest. The guest command file produced `wrong_password` for an incorrect password and `joined` after the correct retry. The host roster showed the guest nickname `Switch381ce468`. A command targeting an unused UDP endpoint produced `unreachable`.
@@ -56,3 +59,5 @@ On `58bd5dbc`, the stock seat reached the Quickplay menu but the plugin seat dis
 Yoga `eden-connect-quickplay-03` ran release `705ff552` on A against the same card lineup on B without Eden Connect. Both entered the same owned LAN Online room and used the recorded Quickplay route. A refused Join at Elite Smash. With the existing CPU Pilot driving both seats, the three-minute match ranked Sephiroth first and Pyra/Mythra second on both. Each detector recorded normal sync_end frame 11121 with desync_seen=0 and fault_code=0. All 111 room-worker samples after installation showed zero traffic. One prior attempt ended on inactivity and a second on excessive self-destructs. Those attempts did not reach results.
 
 The Yoga UI host repeated the entire flow on `705ff552`. The masked Host form opened port 60790. Stock Direct Connect refused an incorrect password and accepted the correct one. Both seats played the one-stock match and recorded normal end frame 2387 with desync_seen=0. Both ranked Donkey Kong first with Sheik out at 0:34 after one self-destruct. From the waiting room the host chose the game's exit and confirmed closing the room. The host returned to Rooms List with “Left the room”. The guest received “The room has been shut down”. Both returned to Main. Host peak Rust heap was 866,972 bytes. The final release NRO is 307,200 bytes with 143,360 bytes of BSS. Neither hardware nor WAN play was tested.
+
+</details>
