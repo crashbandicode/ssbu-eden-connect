@@ -21,8 +21,8 @@ const DOWN:u64=(1<<15)|(1<<19);
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
 enum Page { #[default] Native, Button, Menu, Join, Host, Departing }
 #[derive(Default)]
-struct Navigation {page:Page,index:usize,held:u64,controller:usize}
-static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,held:0,controller:0});
+struct Navigation {page:Page,index:usize,held:u64,controller:usize,visible:bool}
+static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,held:0,controller:0,visible:false});
 
 use std::sync::atomic::{AtomicBool,Ordering};
 static MAIN_ROW:AtomicBool=AtomicBool::new(false);
@@ -76,19 +76,20 @@ unsafe fn show(p:*mut Pane, visible:bool) {
 }
 unsafe fn paint_text(p:*mut Pane,text:&str,focus:bool) {
     let tb=&mut *(p as *mut TextBox);
-    let cap=usize::from(tb.text_buf_len);
-    if tb.text_buf.is_null() || cap==0 || cap>512 {return;}
-    let n=if tb.is_utf8 {text.len()}else{text.encode_utf16().count()};
-    if n+1>cap {return;}
-    if tb.is_utf8 {
-        let dest=std::slice::from_raw_parts_mut(tb.text_buf.cast::<u8>(),cap);
-        dest[..n].copy_from_slice(text.as_bytes());dest[n]=0;
-    } else {
-        let dest=std::slice::from_raw_parts_mut(tb.text_buf.cast::<u16>(),cap);
-        for (slot,unit) in dest.iter_mut().zip(text.encode_utf16()){*slot=unit;} dest[n]=0;
+    // TrainingRooms ui/pane.rs: let the game's UI job own and resize its
+    // TextBox buffer. Only call the native setter when the text has changed.
+    let mut units=[0u16;97];
+    let n=text.encode_utf16().count();
+    if n>=units.len() || tb.is_utf8 {return;}
+    for (slot,unit) in units.iter_mut().zip(text.encode_utf16()){*slot=unit;}
+    let current=tb.text_buf.cast::<u16>();
+    if current.is_null() || usize::from(tb.text_len)!=n || usize::from(tb.text_buf_len)<n
+        || std::slice::from_raw_parts(current,n)!=units[..n] {
+        let base=getRegionAddress(Region::Text) as usize;
+        let set:unsafe extern "C" fn(*mut Pane,*const u16,i32,u32)=std::mem::transmute(base+0x37a2270);
+        set(p,units.as_ptr(),n as i32,0);
+        tb.bits|=1<<TextBoxFlag::IsPTDirty as u8;
     }
-    tb.text_len=n as u16;
-    tb.bits|=1<<TextBoxFlag::IsPTDirty as u8;
     if focus {tb.set_color(0,238,255,255);}else{tb.set_color(255,255,255,255);}
 }
 
@@ -151,6 +152,7 @@ unsafe fn frame(ctx:usize) {
     let Ok(mut nav)=NAV.try_lock() else{return original!()(ctx);};
     if ptr(selector,0)!=Some(base+0x523d7f8) || *((ctx+0x1f3) as *const u8)!=1 {
         clear_main_row();
+        nav.visible=false;
         if nav.controller==ctx {
             if let Some(p)=root(ctx,selector) {
                 hide_controls(p);
@@ -212,8 +214,9 @@ unsafe fn frame(ctx:usize) {
     }
     MAIN_ROW.store(local_row && nav.page==Page::Native,Ordering::Release);
     if nav.page==Page::Departing || stock && (decided.read()>=0 || edge&(B|(1<<9))!=0 || *((selector+0x280) as *const u8)!=0) {
+        nav.visible=false;
         hide_controls(root);
-    } else { draw(root,&nav); }
+    } else { nav.visible=true; }
     drop(nav);
     if stock {original!()(ctx);}
 }
@@ -252,10 +255,15 @@ unsafe fn waiting_archive(ctx:&skyline::hooks::InlineCtx) {
 
 #[skyline::hook(offset=0x375efac,inline)]
 unsafe fn status_frame(ctx:&skyline::hooks::InlineCtx) {
-    if super::local_scene::MODE.visit().is_none(){return;}
+    if !super::local_scene::main_menu() && super::local_scene::MODE.visit().is_none(){return;}
     let layout=ctx.registers[0].x() as *const Layout;
     if layout.is_null() || (*layout).layout_name.is_null(){return;}
     let name=CStr::from_ptr((*layout).layout_name).to_bytes();
+    if name==b"pallet_menu" && super::local_scene::main_menu() {
+        if let Ok(nav)=NAV.try_lock(){if nav.visible {draw((*layout).root_pane,&nav);}}
+        return;
+    }
+    if super::local_scene::MODE.visit().is_none(){return;}
     let now=tick();
     let safe=match name {
         b"local_top"=>now.saturating_sub(LIST_TICK.load(Ordering::Acquire))<960_000,
@@ -288,7 +296,7 @@ pub(super) fn install() {
         let bytes=unsafe{std::slice::from_raw_parts((base+offset) as *const u8,64)};
         bytes.iter().fold(2166136261u32,|a,b|(a^u32::from(*b)).wrapping_mul(16777619))==expected
     };
-    if guard(FRAME,0x2b118735) && guard(FIND,0x92399d57) && guard(0x3776a6c,0xf7f826ff) {
+    if guard(0x37a2270,0xba88e612) && guard(FRAME,0x2b118735) && guard(FIND,0x92399d57) && guard(0x3776a6c,0xf7f826ff) {
         skyline::install_hook!(frame);
         if guard(0x377471c,0x54d09443) && guard(0x375efac,0xaceb318c)
             && guard(0x185936c,0xebe9b5a2) {
