@@ -22,3 +22,6 @@ pub mod incoming;
 pub mod socket_book;
 pub mod action_queue;
 #[cfg(test)] mod contention_tests;
+
+pub mod dashboard_layout;
+pub mod local_mode;

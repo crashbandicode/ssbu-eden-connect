@@ -1,5 +1,11 @@
 //! Switch transport, station worker and guarded main-import adapter.
 mod game;
+mod dashboard_asset;
+mod keyboard;
+mod editor;
+mod local_scene;
+mod room_status;
+use room_status::Status;
 mod heap;
 use crate::verbs::{Marks, Verb};
 static MARKS: Marks = Marks::new();
@@ -72,7 +78,7 @@ impl Drop for Notice {
     }
 }
 const NONBLOCK: i32 = 0x80; // Horizon MSG_DONTWAIT
-struct Udp(i32);
+struct Udp(i32, std::num::NonZeroU64);
 unsafe extern "C" {
     #[link_name="nnsocketClose"]
     fn close_udp(fd:i32)->i32;
@@ -108,12 +114,13 @@ impl Drop for Udp {
     }
 }
 impl Udp {
-    fn open(port:u16) -> io::Result<Self> {
+    fn open(port:u16, visit:std::num::NonZeroU64) -> io::Result<Self> {
+        if !local_scene::MODE.permits(Some(visit)) { return Err(io::ErrorKind::NotConnected.into()); }
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
         if fd < 0 {
             return Err(socket_failure("socket", errno()));
         }
-        let sock = Self(fd);
+        let sock = Self(fd,visit);
         let a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
         if unsafe {
             libc::bind(
@@ -132,6 +139,7 @@ impl Socket for Udp {
     type Address = SocketAddrV4;
     type Error = io::Error;
     fn send(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
+        if !local_scene::MODE.permits(Some(self.1)) { return Err(io::ErrorKind::NotConnected.into()); }
         let a = native(to);
         let n = unsafe {
             libc::sendto(
@@ -158,6 +166,7 @@ impl Socket for Udp {
         &mut self,
         buf: &mut [u8; MTU_MAX],
     ) -> io::Result<Option<(SocketAddrV4, PacketReceived)>> {
+        if !local_scene::MODE.permits(Some(self.1)) { return Err(io::ErrorKind::NotConnected.into()); }
         let mut a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
         let mut len = size_of::<libc::sockaddr_in>() as _;
         let mut wire = [0u8; MTU_MAX + 1];
@@ -226,40 +235,50 @@ impl Session {
     }
 }
 // UI and command-file entry both dispatch only on the room worker.
+fn room_error(reason: &'static str) {
+    room_status::publish(Status::Failed(reason));
+    event(reason);
+}
+
 fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_host: &mut bool) {
     match cmd {
         Command::Join(to, pw) => {
-            if !game::available(crate::imports::GUEST_ROLE){event("unavailable: guard");return;}
+            let Some(visit)=local_scene::MODE.visit() else {room_error("unavailable: not in local wireless");return;};
+            if !game::available(crate::imports::GUEST_ROLE){room_error("unavailable: guard");return;}
             game::actions::terminate();
             game::retire();
+            room_status::publish(Status::Connecting(to));
             event(&format!("join {to}"));
             if let Some(mut old) = session.take() {
                 old.leave();
             }
-            match Udp::open(0)
+            match Udp::open(0,visit)
                 .map_err(|_| "socket_open")
                 .and_then(|s| Client::new(s, to, nick, pw))
             {
-                Ok(c) => *session = Some(Session::Guest(c, to)),
-                Err(msg) => event(msg),
+                Ok(c) => {local_scene::bind(visit);*session = Some(Session::Guest(c, to));},
+                Err(msg) => room_error(msg),
             }
         }
         Command::Leave => {
+            local_scene::clear();
             game::actions::terminate();
             game::retire();
             if let Some(mut c) = session.take() {
                 c.leave();
             }
+            room_status::publish(Status::Left);
             event("leave");
         }
         Command::Host(port, pw) => {
-            if !game::available(crate::imports::HOST_ROLE){event("unavailable: guard");return;}
+            let Some(visit)=local_scene::MODE.visit() else {room_error("unavailable: not in local wireless");return;};
+            if !game::available(crate::imports::HOST_ROLE){room_error("unavailable: guard");return;}
             game::actions::terminate();
             game::retire();
             if let Some(mut old)=session.take(){old.leave();}
-            match Udp::open(port).map_err(|_|"socket_open").and_then(|s|crate::server::Server::new(s,port,pw,nick)){
-                Ok(server)=>{*session=Some(Session::Host(server,port));*new_host=true;}
-                Err(reason)=>event(reason),
+            match Udp::open(port,visit).map_err(|_|"socket_open").and_then(|s|crate::server::Server::new(s,port,pw,nick)){
+                Ok(server)=>{local_scene::bind(visit);*session=Some(Session::Host(server,port));*new_host=true;}
+                Err(reason)=>room_error(reason),
             }
         }
     }
@@ -287,6 +306,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let (other, peak)=heap::reading();
     event(&format!("eden-connect/0.1.0 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
     let mut new_host=false;
+    let mut host_lan = None;
+    let mut editor = editor::Editor::new();
     let mut epoch = 0u32;
     let mut scratch = vec![0; crate::proxy::MAX_UDP];
     let mut encoded = vec![0; crate::proxy::MAX_UDP + 40];
@@ -298,6 +319,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut losses = [0u64;4];
     let mut report_at=Instant::now();
     loop {
+        if session.is_some() && !local_scene::active() {
+            dispatch(Command::Leave,&mut session,&nick,&mut new_host);
+        }
+        editor.service(|cmd| dispatch(cmd,&mut session,&nick,&mut new_host));
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(100);
             let mut entry = 0;
@@ -388,13 +413,21 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                     counts = [0;2];
                                     game::set_role(id,matches!(c,Session::Host(..)));
                                     game::admit(id, ip.octets(), e);
-                                    if !ADMISSION.admit(id, ip.octets()){failure=Some("admission_publication_failed");}
-                                    match c {
-                                        Session::Guest(client,to)=>{
-                                            event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",client.members));
-                                            let _=fs::write(LAST,to.to_string());
+                                    if ADMISSION.admit(id, ip.octets()) {
+                                        game::activate();
+                                        match c {
+                                            Session::Guest(client,to)=>{
+                                                event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",client.members));
+                                                let _=fs::write(LAST,to.to_string());
+                                            }
+                                            Session::Host(_,port)=>{
+                                                host_lan=room_status::lan_address();
+                                                event(&format!("hosting port={port} nick={nick} fake_ip={ip} members=1"));
+                                            }
                                         }
-                                        Session::Host(_,port)=>event(&format!("hosting port={port} nick={nick} fake_ip={ip} members=1")),
+                                    } else {
+                                        event("admission_publication_failed");
+                                        failure=Some("admission_publication_failed");
                                     }
                                 }
                                 Err(rc) => {
@@ -406,15 +439,23 @@ extern "C" fn worker(_: *mut libc::c_void) {
                             failure=Some("generation_exhausted");
                         }
                     }
-                    State::End(reason) => event(reason),
+                    State::End(reason) => room_error(reason),
                     _ => (),
                 }
             }
+            if failure.is_none() && matches!(state,State::Joined(_)) {
+                room_status::publish(match c {
+                    Session::Guest(client,to) => Status::Connected(*to,client.members),
+                    Session::Host(server,port) => Status::Hosting(host_lan,*port,server.member_count()),
+                });
+            }
+            if let Some(reason)=failure { room_status::publish(Status::Failed(reason)); }
             if failure.is_some() || matches!(state, State::End(_)) {
                 game::actions::terminate();
                 game::retire();
                 c.leave();
                 session = None;
+                local_scene::clear();
             }
         }
         MARKS.drain(&mut seen, |epoch, verb, value| {
@@ -448,6 +489,8 @@ fn install() {
         event("result=unsupported_version");
         return;
     }
+    if !local_scene::install() { event("local wireless scene guard unavailable"); }
+    if dashboard_asset::register().is_none() { event("dashboard resource service unavailable"); }
     match fs::remove_file(CMD) {
         Ok(()) => (),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),

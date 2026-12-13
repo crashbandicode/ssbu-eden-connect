@@ -1,0 +1,78 @@
+//! A visit is the lifetime of Smash's outer Local Wireless scene. Menus,
+//! waiting, gameplay and results under that parent belong to the same visit.
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering::*};
+
+#[derive(Default)]
+pub struct LocalMode(AtomicU64);
+
+impl LocalMode {
+    pub const fn new() -> Self { Self(AtomicU64::new(0)) }
+    // Native scene lifecycle callbacks are serialized on the game's scene thread.
+    pub fn enter(&self) {
+        let previous=self.0.load(Relaxed);
+        if let Some(next)=(previous & !1).checked_add(3) { self.0.store(next, Release); }
+    }
+    pub fn exit(&self) { self.0.fetch_and(!1,AcqRel); }
+    pub fn visit(&self) -> Option<NonZeroU64> {
+        let v=self.0.load(Acquire);
+        NonZeroU64::new(v).filter(|_|v&1==1)
+    }
+    pub fn permits(&self, session: Option<NonZeroU64>) -> bool {
+        session.is_some() && self.visit()==session
+    }
+}
+
+// Called before reading any game argument, observing an SDK call or handling
+// a socket. Only an admitted Initialize can establish a virtual SDK visit.
+pub fn hook_visit(active_room:bool, admission:u32, initialize:bool, visit:&AtomicU64) -> Option<u64> {
+    if !active_room || admission==0 { return None; }
+    let id=u64::from(admission);
+    let current=visit.load(Acquire);
+    if current==id {return Some(id);}
+    if current!=0 || !initialize { return None; }
+    match visit.compare_exchange(0,id,AcqRel,Acquire) {
+        Ok(_) => Some(id), Err(other) => (other==id).then_some(id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_and_transmit_require_the_same_local_wireless_visit() {
+        let mode=LocalMode::new();
+        assert!(mode.visit().is_none());
+        assert!(!mode.permits(None));
+        mode.enter();
+        let first=mode.visit();
+        assert!(mode.permits(first));
+        mode.exit();
+        assert!(mode.visit().is_none());
+        assert!(!mode.permits(first));
+        mode.enter();
+        assert!(!mode.permits(first));
+    }
+
+    #[test]
+    fn socket_dispatch_leaves_native_arguments_and_observations_alone() {
+        let visit=AtomicU64::new(0);
+        for (active,id) in [(false,0),(false,9),(true,0),(true,9)] {
+            if hook_visit(active,id,false,&visit).is_some() {
+                panic!("a native socket reached argument or telemetry dispatch");
+            }
+        }
+    }
+
+    #[test]
+    fn inactive_initialize_performs_no_visit_write() {
+        for previous in [0,77] {
+            let visit=AtomicU64::new(previous);
+            for (active,id) in [(false,0),(false,9),(true,0)] {
+                assert_eq!(hook_visit(active,id,true,&visit),None);
+                assert_eq!(visit.load(Relaxed),previous);
+            }
+        }
+    }
+}

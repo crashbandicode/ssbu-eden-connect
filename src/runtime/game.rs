@@ -30,7 +30,7 @@ impl Live {
     }
 }
 static LIVE: Mutex<Option<Box<Live>>> = Mutex::new(None);
-// 0 outside wireless, MAX a native visit. Loss never turns a room visit native.
+// Zero until the game initializes an admitted Local Wireless session.
 static VISIT: AtomicU64 = AtomicU64::new(0);
 pub(super) fn visit()->u64{VISIT.load(Acquire)}
 static REFUSED: AtomicBool = AtomicBool::new(false);
@@ -40,6 +40,15 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static HOST_EPOCH: AtomicU64 = AtomicU64::new(0);
 static ROLES: AtomicUsize = AtomicUsize::new(0);
 pub(super) fn available(role: u8) -> bool { ROLES.load(Acquire) & usize::from(role) != 0 }
+// Nonzero points to the immutable SDK table. Idle entry stubs preserve LR and
+// every game argument and branch directly, without a frame or Rust dispatch.
+static IDLE_TARGETS: AtomicUsize = AtomicUsize::new(0);
+pub(super) fn passthrough() {
+    if let Some(table)=ORIGINAL.get(){IDLE_TARGETS.store(table.as_ptr() as usize,Release);}
+}
+pub(super) fn activate() {
+    if local_scene::active() { IDLE_TARGETS.store(0,Release); }
+}
 static ORIGINAL: OnceLock<[usize; crate::imports::COUNT]> = OnceLock::new();
 unsafe extern "C" {
     #[link_name = "_ZN2nn2os11GetThreadIdEPKNS0_10ThreadTypeE"]
@@ -59,6 +68,8 @@ pub(super) fn admit(epoch: NonZeroU32, ip: Ip, notice: Notice) {
 pub(super) fn set_role(epoch:NonZeroU32,host:bool){HOST_EPOCH.store(if host {epoch.get().into()}else{0},Release);}
 pub(super) fn warm(){drop(LIVE.lock().unwrap());}
 pub(super) fn retire() {
+    passthrough();
+    VISIT.store(0,Release);
     sockets::retire();
     LIVE.lock().unwrap().take();
 }
@@ -174,10 +185,12 @@ struct Outcome {
 }
 macro_rules! entry {($name:ident,$idx:literal)=>{
     #[unsafe(naked)] unsafe extern "C" fn $name(){core::arch::naked_asm!(
+        "adrp x16,{idle}", "add x16,x16,:lo12:{idle}", "ldar x16,[x16]", "cbz x16,3f",
+        "ldr x16,[x16,#{byte_offset}]", "br x16", "3:",
         "sub sp,sp,#64","stp x0,x1,[sp]","stp x2,x3,[sp,#16]","stp x4,x5,[sp,#32]","str x30,[sp,#48]",
         "mov x0,{index}","mov x1,sp","bl {dispatch}","ldr x30,[sp,#48]","cbz x1,2f","mov x16,x1",
         "ldp x0,x1,[sp]","ldp x2,x3,[sp,#16]","ldp x4,x5,[sp,#32]","add sp,sp,#64","br x16","2:","add sp,sp,#64","ret",
-        index=const $idx,dispatch=sym dispatch);}
+        index=const $idx,byte_offset=const ($idx*8),idle=sym IDLE_TARGETS,dispatch=sym dispatch);}
 }}
 entry!(init, 0);
 entry!(fini, 1);
@@ -245,6 +258,7 @@ pub(super) fn install() -> Result<(), &'static str> {
         close, open_ap, close_ap, advertise, create, destroy,
     ];
     ORIGINAL.set(orig.map(|v|v.map_or(0,|v|v.0))).map_err(|_|"duplicate install")?;
+    passthrough();
     BASE.store(base, Release);
     for group in [GUEST_ROLE | HOST_ROLE, GUEST_ROLE, HOST_ROLE] {
         if roles & group == 0 { continue; }
@@ -283,21 +297,15 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     if !ENABLED.load(Acquire) {
         return native();
     }
-    let mut epoch = VISIT.load(Acquire);
-    if i == 0 && epoch == 0 {
-        let id=ADMISSION.epoch();let selected=if id==0{u64::MAX}else{u64::from(id)};
-        epoch = VISIT
-            .compare_exchange(0, selected, AcqRel, Acquire)
-            .err()
-            .unwrap_or(selected);
-    }
-    if i>=22 && (epoch==0 || HOST_EPOCH.load(Acquire)!=epoch){return native();}
+    let Some(epoch) = crate::local_mode::hook_visit(
+        local_scene::active(), ADMISSION.epoch(), i == 0, &VISIT
+    ) else { return native(); };
+    if i>=22 && HOST_EPOCH.load(Acquire)!=epoch { return native(); }
     let pc = get(6).wrapping_sub(BASE.load(Acquire));
     if (15..=21).contains(&i) {
         let outcome = unsafe { sockets::call(i, epoch, pc, &get) };
         match (i, outcome) {
-            (15, v) if pc == crate::thread_gate::SOCKET_RETURN && (get(0),get(1),get(2)) == (2,2,17) =>
-                MARKS.value(epoch, match v { Some(usize::MAX) => Verb::SocketFailed, Some(_) => Verb::SocketTagged, None => Verb::SocketNative }, v.unwrap_or(0) as u32),
+            (15, Some(v)) => MARKS.value(epoch, if v==usize::MAX {Verb::SocketFailed} else {Verb::SocketTagged}, v as u32),
             (16, Some(v)) => MARKS.value(epoch, if v == 0 { Verb::BindOk } else { Verb::BindFailed }, v as u32),
             (18, Some(v)) => MARKS.value(epoch, if v == usize::MAX { Verb::SendFailed } else { Verb::SendQueued }, v as u32),
             (19, Some(v)) => MARKS.value(epoch, if v == usize::MAX { Verb::RecvFailed } else { Verb::RecvOk }, v as u32),
@@ -307,12 +315,6 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
             Some(value) => Outcome { value, native: 0 },
             None => native(),
         };
-    }
-    if epoch == 0 || epoch == u64::MAX {
-        if i == 1 {
-            VISIT.store(0, Release);
-        }
-        return native();
     }
     let rc = match i {
         2 => actions::state(epoch),

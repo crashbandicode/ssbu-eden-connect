@@ -1,0 +1,75 @@
+//! The room worker publishes a coherent, already formatted status line.
+//! The UI copies a fixed-size value and can keep its last frame on contention.
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::Mutex;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Status {
+    Idle,
+    Connecting(SocketAddrV4),
+    Connected(SocketAddrV4, u32),
+    Hosting(Option<Ipv4Addr>, u16, usize),
+    Left,
+    Failed(&'static str),
+}
+
+static LINE: Mutex<(Status, [u8; 96])> = Mutex::new((Status::Idle, [0; 96]));
+
+pub(super) fn publish(value: Status) {
+    let mut guard = LINE.lock().unwrap_or_else(|poison| poison.into_inner());
+    if guard.0 == value { return; }
+    let text = match value {
+        Status::Idle => String::new(),
+        Status::Connecting(to) => format!("Connecting to {to}…"),
+        Status::Connected(to, n) => format!("Connected to {to} · {n} {}", members(n as usize)),
+        Status::Hosting(Some(ip), port, n) => format!("Hosting at {ip}:{port} · {n} {}", members(n)),
+        Status::Hosting(None, port, n) => format!("Hosting on port {port} · LAN IP unavailable · {n} {}", members(n)),
+        Status::Left => "Left the room".into(),
+        Status::Failed(reason) => match reason {
+            "unavailable: not in local wireless" => "Unavailable outside Local Wireless",
+            "wrong_password" => "Wrong password",
+            "unreachable" => "Host unreachable",
+            "admission_timeout" => "Host did not answer the join request",
+            "unavailable: guard" => "Unavailable: guard",
+            "room_closed" => "Room closed",
+            "disconnected" => "Connection lost",
+            "room_full" => "Room full",
+            "name_collision" => "Name already in use",
+            "ip_collision" => "Room address already in use",
+            "version_mismatch" => "Room version mismatch",
+            "kicked" => "Removed from the room",
+            "banned" => "Join refused by the host",
+            "socket_open" => "Could not open the room socket",
+            _ => "Room connection failed",
+        }.into(),
+    };
+    let mut line = [0; 96];
+    if text.len() < line.len() { line[..text.len()].copy_from_slice(text.as_bytes()); }
+    *guard = (value, line);
+}
+
+fn members(count: usize) -> &'static str {
+    if count == 1 { "member" } else { "members" }
+}
+
+pub(super) fn line() -> Option<[u8; 96]> {
+    LINE.try_lock().ok().map(|guard| guard.1)
+}
+
+unsafe extern "C" {
+    #[link_name="_ZN2nn4nifm10InitializeEv"]
+    fn initialize_nifm() -> u32;
+    #[link_name="_ZN2nn4nifm26GetCurrentPrimaryIpAddressEP7in_addr"]
+    fn current_ip(ip: *mut u32) -> u32;
+}
+
+// The 13.0.5 SDK accepts a repeat normal Initialize, and rejects calls to
+// GetCurrentPrimaryIpAddress on an uninitialized service. Worker thread only.
+pub(super) fn lan_address() -> Option<Ipv4Addr> {
+    let mut ip = 0;
+    if unsafe { initialize_nifm() } != 0 || unsafe { current_ip(&mut ip) } != 0 {
+        return None;
+    }
+    let ip = Ipv4Addr::from(ip.to_ne_bytes());
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+}
