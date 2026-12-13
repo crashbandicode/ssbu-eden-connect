@@ -308,6 +308,7 @@ fn room_error(reason: &'static str) {
 fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_host: &mut bool) {
     match cmd {
         Command::Join(to, pw) => {
+            // restriction: LW-SCOPE
             let Some(visit)=local_scene::MODE.visit() else {room_error("unavailable: not in local wireless");return;};
             if !game::available(crate::imports::GUEST_ROLE){room_error("unavailable: guard");return;}
             game::actions::terminate();
@@ -336,6 +337,7 @@ fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_hos
             event("leave");
         }
         Command::Host(port, pw) => {
+            // restriction: LW-SCOPE
             let Some(visit)=local_scene::MODE.visit() else {room_error("unavailable: not in local wireless");return;};
             if !game::available(crate::imports::HOST_ROLE){room_error("unavailable: guard");return;}
             game::actions::terminate();
@@ -571,7 +573,9 @@ fn install() {
         event("result=unsupported_version");
         return;
     }
+    // restriction: NATIVE-GUARD
     if !local_scene::install() { event("local wireless scene guard unavailable"); }
+    // restriction: NATIVE-GUARD
     if dashboard_asset::register().is_some() { dashboard::install(); } else { event("dashboard resource service unavailable"); }
     match fs::remove_file(CMD) {
         Ok(()) => (),

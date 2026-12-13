@@ -29,10 +29,12 @@ pub(super) fn publish(value: Status) {
         Status::Hosting(None, port, n) => format!("Hosting on port {port} · LAN IP unavailable · {n} {}", members(n)),
         Status::Left => "Left the room".into(),
         Status::Failed(reason) => match reason {
+            // restriction: LW-SCOPE
             "unavailable: not in local wireless" => "Unavailable outside Local Wireless",
             "wrong_password" => "Wrong password",
             "unreachable" => "Host unreachable",
             "admission_timeout" => "Host did not answer the join request",
+            // restriction: NATIVE-GUARD
             "unavailable: guard" => "Unavailable: guard",
             "room_closed" => "Room closed",
             "disconnected" => "Connection lost",
@@ -41,6 +43,7 @@ pub(super) fn publish(value: Status) {
             "ip_collision" => "Room address already in use",
             "version_mismatch" => "Room version mismatch",
             "kicked" => "Removed from the room",
+            // restriction: ROOM-ADMISSION
             "banned" => "Join refused by the host",
             "socket_open" => "Could not open the room socket",
             _ => "Room connection failed",

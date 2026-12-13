@@ -126,12 +126,14 @@ impl Editor {
             .spawn(move || keyboard::show_native(field,&initial));
         match applet {
             Ok(thread)=>self.pending=Some((self.visit,field,thread)),
+            // restriction: KEYBOARD
             Err(_)=>self.publish("Keyboard unavailable"),
         }
     }
     fn complete(&mut self) {
         if !self.pending.as_ref().is_some_and(|p|p.2.is_finished()) { return; }
         let (visit,field,thread)=self.pending.take().unwrap();
+        // restriction: KEYBOARD
         let Ok(result)=thread.join() else {self.publish("Keyboard unavailable");return};
         match result {
             KeyboardResult::Confirmed(mut value) => {
@@ -158,6 +160,7 @@ impl Editor {
             KeyboardResult::Failed(code) => {
                 if visit==VISIT.load(Ordering::Acquire) {
                     super::event(&format!("keyboard_error rc={code:#x}"));
+                    // restriction: KEYBOARD
                     self.publish("Keyboard unavailable");
                 }
             }
@@ -177,6 +180,7 @@ impl Editor {
         };
         let in_list = super::local_scene::MODE.visit().is_some();
         if !in_list && !super::dashboard::main_entry_selected() {
+            // restriction: LW-SCOPE
             super::room_error("unavailable: not in local wireless");
             return;
         }
