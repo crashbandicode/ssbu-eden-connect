@@ -32,7 +32,7 @@ On the Main Menu, highlight the native Local Wireless dashboard row, issue Join 
 
 ### Wi-Fi safe
 
-Eden Connect opens a room socket only after a deliberate entry into Local Wireless. Ordinary entry uses the stock radio. Without an active session, the socket and wireless hooks pass calls directly to the SDK. Online refuses a room command. Leaving Local Wireless revokes game traffic immediately. The worker may send a final room disconnect to existing peers, then closes the socket within one second or immediately on entry to Online. The owned-seat Quickplay comparison for this change is pending.
+Eden Connect opens a room socket only after a deliberate entry into Local Wireless. Ordinary entry uses the stock radio. For stock visits, the socket and wireless hooks pass calls directly to the SDK. If an Eden Connect room ends while Smash still has its virtual Local Wireless visit open, the game receives disconnected wireless state until it finalizes that visit, leaves the scene, or starts a new native visit. The disconnected visit has no room socket. Online refuses a room command. Leaving Local Wireless revokes game traffic immediately. The worker may send a final room disconnect to existing peers, then closes the socket within one second or immediately on entry to Online. The owned-seat Quickplay comparison for this change is pending.
 
 ### Security notes
 The Switch software keyboard supports masked password entry. In Eden, enabling applet debug logging can write submitted keyboard text to the emulator’s own log. Other plugins that call nn::ldn directly see the real radio.
