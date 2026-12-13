@@ -295,7 +295,7 @@ unsafe fn stable_phase(ctx:usize,depth:usize,stack:usize,current:usize,expected:
     n<19 && ((ctx+current) as *const u32).read()==expected
         && ((ctx+stack+4*n as usize) as *const u32).read()==expected
 }
-#[skyline::hook(offset=0x185936c,inline)]
+#[skyline::hook(offset=0x185928c,inline)]
 unsafe fn eden_connect_list_phase(ctx:&skyline::hooks::InlineCtx) {
     if !super::local_scene::active(){return;}
     let owner=ctx.registers[20].x() as usize;
@@ -316,10 +316,11 @@ unsafe fn eden_connect_waiting_archive(ctx:&skyline::hooks::InlineCtx) {
     crate::dashboard_layout::add_waiting_status(std::slice::from_raw_parts_mut(archive as *mut u8,size));
 }
 
-#[skyline::hook(offset=0x375efac,inline)]
+#[skyline::hook(offset=0x375ef54,inline)]
 unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     if !super::local_scene::main_menu() && super::local_scene::MODE.visit().is_none(){return;}
-    let layout=ctx.registers[0].x() as *const Layout;
+    // Same layout the stock pass loads from the holder before calculate.
+    let layout=((ctx.registers[23].x() as usize+0x458) as *const *const Layout).read();
     if layout.is_null() || (*layout).layout_name.is_null(){return;}
     let name=CStr::from_ptr((*layout).layout_name).to_bytes();
     if name==b"pallet_menu" && super::local_scene::main_menu() {
@@ -359,8 +360,9 @@ pub(super) fn install() {
     };
     if guard(0x376bce0,0xc61c6866) && guard(0x376d990,0xf9e15f83) && guard(0x37a2270,0xba88e612) && guard(FRAME,0x2b118735) && guard(FIND,0x92399d57) && guard(0x3776a6c,0xf7f826ff) {
         skyline::install_hooks!(eden_connect_selector_input,eden_connect_dashboard_frame);
-        if guard(0x377471c,0x54d09443) && guard(0x375efac,0xaceb318c)
-            && guard(0x185936c,0xebe9b5a2) {
+        // The 64-byte status window ends before the CPU pilot HUD guard.
+        if guard(0x377471c,0x54d09443) && guard(0x375ef44,0x5744339e)
+            && guard(0x185928c,0x430716b9) {
             skyline::install_hooks!(eden_connect_waiting_archive,eden_connect_list_phase,eden_connect_status_frame);
         }
     }
