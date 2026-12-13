@@ -163,7 +163,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
 // The selector job runs independently of the dashboard controller. It consumes
 // the input context and updates focus (+0x254) and decisions (+0x25c).
 #[skyline::hook(offset=0x376bce0)]
-unsafe fn selector_input(selector:usize,input:usize) {
+unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
     if CAPTURED_SELECTOR.load(Ordering::Acquire)!=selector || !super::local_scene::main_menu() {
         original!()(selector,input);
     } else {
@@ -182,7 +182,7 @@ unsafe fn move_native_cursor(selector:usize,index:i32) {
 }
 
 #[skyline::hook(offset=FRAME)]
-unsafe fn frame(ctx:usize) {
+unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     let base=getRegionAddress(Region::Text) as usize;
     let Some(selector)=ptr(ctx,0x138) else {clear_main_row();return original!()(ctx);};
     let Ok(mut nav)=NAV.try_lock() else{return original!()(ctx);};
@@ -281,7 +281,7 @@ unsafe fn stable_phase(ctx:usize,depth:usize,stack:usize,current:usize,expected:
         && ((ctx+stack+4*n as usize) as *const u32).read()==expected
 }
 #[skyline::hook(offset=0x185936c,inline)]
-unsafe fn list_phase(ctx:&skyline::hooks::InlineCtx) {
+unsafe fn eden_connect_list_phase(ctx:&skyline::hooks::InlineCtx) {
     if !super::local_scene::active(){return;}
     let owner=ctx.registers[20].x() as usize;
     let base=getRegionAddress(Region::Text) as usize;
@@ -293,7 +293,7 @@ unsafe fn list_phase(ctx:&skyline::hooks::InlineCtx) {
 }
 
 #[skyline::hook(offset=0x377471c,inline)]
-unsafe fn waiting_archive(ctx:&skyline::hooks::InlineCtx) {
+unsafe fn eden_connect_waiting_archive(ctx:&skyline::hooks::InlineCtx) {
     if !super::local_scene::active(){return;}
     let size=ctx.registers[23].x() as usize;
     if !matches!(size,1_284_116|1_836_932){return;}
@@ -302,7 +302,7 @@ unsafe fn waiting_archive(ctx:&skyline::hooks::InlineCtx) {
 }
 
 #[skyline::hook(offset=0x375efac,inline)]
-unsafe fn status_frame(ctx:&skyline::hooks::InlineCtx) {
+unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     if !super::local_scene::main_menu() && super::local_scene::MODE.visit().is_none(){return;}
     let layout=ctx.registers[0].x() as *const Layout;
     if layout.is_null() || (*layout).layout_name.is_null(){return;}
@@ -337,10 +337,10 @@ pub(super) fn install() {
         bytes.iter().fold(2166136261u32,|a,b|(a^u32::from(*b)).wrapping_mul(16777619))==expected
     };
     if guard(0x376bce0,0xc61c6866) && guard(0x376d990,0xf9e15f83) && guard(0x37a2270,0xba88e612) && guard(FRAME,0x2b118735) && guard(FIND,0x92399d57) && guard(0x3776a6c,0xf7f826ff) {
-        skyline::install_hooks!(selector_input,frame);
+        skyline::install_hooks!(eden_connect_selector_input,eden_connect_dashboard_frame);
         if guard(0x377471c,0x54d09443) && guard(0x375efac,0xaceb318c)
             && guard(0x185936c,0xebe9b5a2) {
-            skyline::install_hooks!(waiting_archive,list_phase,status_frame);
+            skyline::install_hooks!(eden_connect_waiting_archive,eden_connect_list_phase,eden_connect_status_frame);
         }
     }
 }

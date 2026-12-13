@@ -64,7 +64,7 @@ pub(super) fn main_menu() -> bool { IN_MAIN.load(Acquire) }
 // This is the common parent initializer's dispatch, immediately before loading
 // the vtable. x20 is the parent and x19 is its native scene context.
 #[skyline::hook(offset=0x22def08,inline)]
-unsafe fn parent_entry(ctx:&skyline::hooks::InlineCtx) {
+unsafe fn eden_connect_parent_entry(ctx:&skyline::hooks::InlineCtx) {
     if !super::editor::pending_transition() {return;}
     let scene=ctx.registers[20].x() as usize;
     let base=BASE.load(Acquire);
@@ -75,12 +75,12 @@ unsafe fn parent_entry(ctx:&skyline::hooks::InlineCtx) {
 }
 
 #[skyline::hook(offset=0x2363750,inline)]
-unsafe fn main_enter(_: &skyline::hooks::InlineCtx) {
+unsafe fn eden_connect_main_enter(_: &skyline::hooks::InlineCtx) {
     IN_MAIN.store(true,Release);
 }
 
 #[skyline::hook(offset=0x2363d50,inline)]
-unsafe fn main_exit(_: &skyline::hooks::InlineCtx) {
+unsafe fn eden_connect_main_exit(_: &skyline::hooks::InlineCtx) {
     if super::editor::command_pending(){super::editor::close();}
     IN_MAIN.store(false,Release);
     super::dashboard::clear_main_row();
@@ -118,7 +118,7 @@ pub(super) fn install() -> bool {
         let _=Patch::in_text(TABLE+0x58).data(base+RELEASE);
         return false;
     }
-    skyline::install_hooks!(parent_entry,main_enter,main_exit);
+    skyline::install_hooks!(eden_connect_parent_entry,eden_connect_main_enter,eden_connect_main_exit);
     INSTALLED.store(true,Release);
     true
 }
