@@ -84,7 +84,7 @@ unsafe fn paint_text(p:*mut Pane,text:&str,focus:bool) {
     for (slot,unit) in units.iter_mut().zip(text.encode_utf16()){*slot=unit;}
     let current=tb.text_buf.cast::<u16>();
     if current.is_null() || usize::from(tb.text_len)!=n || usize::from(tb.text_buf_len)<n
-        || std::slice::from_raw_parts(current,n)!=units[..n] {
+        || std::slice::from_raw_parts(current,n)!=&units[..n] {
         let base=getRegionAddress(Region::Text) as usize;
         let set:unsafe extern "C" fn(*mut Pane,*const u16,i32,u32)=std::mem::transmute(base+0x37a2270);
         set(p,units.as_ptr(),n as i32,0);
