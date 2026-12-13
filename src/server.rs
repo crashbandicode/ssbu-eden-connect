@@ -322,11 +322,16 @@ impl<S: Socket> Server<S> {
         }
         Ok(())
     }
+    pub fn member_addresses(&self) -> impl Iterator<Item=S::Address> + '_ {
+        self.members.iter().filter_map(|member| self.host.get_peer(member.peer?).and_then(|peer|peer.address()))
+    }
+    pub fn socket_mut(&mut self) -> &mut S { self.host.socket_mut() }
+    pub fn service_disconnect(&mut self) { let _ = self.host.service(); }
     pub fn close(&mut self) {
-        let pkt = self.budget.packet(&[12]);
+        let pkt = rusty_enet::Packet::reliable(&[12u8][..]);
         for id in self.members.iter().filter_map(|m| m.peer) {
             let peer = self.host.peer_mut(id);
-            if let Some(p)=&pkt{let _=peer.send(0,p);}
+            let _=peer.send(0,&pkt);
             peer.disconnect_later(0);
         }
         self.host.flush();

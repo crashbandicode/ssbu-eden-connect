@@ -10,6 +10,14 @@ pub(super) static MODE: LocalMode = LocalMode::new();
 static OWNER: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+static EXITING: AtomicU64 = AtomicU64::new(0);
+static RELEASE_TICK: AtomicU64 = AtomicU64::new(0);
+// A successor cannot own this shutdown window. It ends even if the next
+// destination is offline, when the native parent release returns.
+pub(super) fn closing_window(visit: NonZeroU64) -> bool {
+    let now=unsafe { skyline::nn::os::GetSystemTick() } as u64;
+    crate::closing::window_open(EXITING.load(Acquire),visit.get(),RELEASE_TICK.load(Acquire),now)
+}
 static ROOM: AtomicU64 = AtomicU64::new(0);
 const TABLE: usize = 0x50b8028;
 const INITIALIZE: usize = 0x2336c90;
@@ -30,14 +38,23 @@ unsafe extern "C" fn enter(scene: usize) {
         && unsafe{(scene as *const usize).read()}==base+TABLE {
         OWNER.store(scene,Release);
         MODE.enter();
+        if let Some(visit) = MODE.visit() { super::editor::entered_local(visit); }
     }
     unsafe{original(scene)};
 }
 unsafe extern "C" fn exit(scene: usize) {
     let base=BASE.load(Acquire);
-    if scene!=0 && OWNER.compare_exchange(scene,0,AcqRel,Acquire).is_ok() { MODE.exit(); super::game::passthrough(); }
+    let owned=scene!=0 && OWNER.compare_exchange(scene,0,AcqRel,Acquire).is_ok();
+    if owned {
+        let visit=MODE.visit();
+        RELEASE_TICK.store(unsafe { skyline::nn::os::GetSystemTick() } as u64,Release);
+        EXITING.store(visit.map_or(0,NonZeroU64::get),Release);
+        MODE.exit();
+        super::game::passthrough();
+    }
     let original:unsafe extern "C" fn(usize)=unsafe{std::mem::transmute(base+RELEASE)};
     unsafe{original(scene)};
+    if owned { EXITING.store(0,Release); }
 }
 
 pub(super) fn install() -> bool {

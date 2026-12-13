@@ -56,6 +56,12 @@ impl<S: Socket> Client<S> {
         }
         if self.since.elapsed()>=Duration::from_secs(5) {self.state=self.state.deadline();}
     }
+    pub fn socket_mut(&mut self) -> &mut S { self.host.socket_mut() }
+    pub fn start_disconnect(&mut self) {
+        for peer in self.host.connected_peers_mut() { peer.disconnect(0); }
+        self.host.flush();
+    }
+    pub fn service_disconnect(&mut self) { let _ = self.host.service(); }
     pub fn flush_room(&mut self) { self.host.flush(); }
     pub fn leave(&mut self) { for p in self.host.peers_mut() {p.disconnect_now(0);} self.host.flush(); }
 }

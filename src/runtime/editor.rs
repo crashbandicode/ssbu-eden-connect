@@ -13,9 +13,33 @@ pub(super) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, 
 
 static VISIT: AtomicU32 = AtomicU32::new(1);
 static REQUEST: AtomicU64 = AtomicU64::new(0);
+// The worker owns the fields and password. Only a form generation crosses
+// the frame boundary. A stock dashboard decision never arms this handoff.
+static SUBMITTED: AtomicU32 = AtomicU32::new(0);
+static DEPARTING: AtomicU32 = AtomicU32::new(0);
+static ENTERED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn take_native_entry() -> bool {
+    let generation = VISIT.load(Ordering::Acquire);
+    if generation == 0 || SUBMITTED.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    DEPARTING.store(generation, Ordering::Release);
+    true
+}
+
+pub(super) fn entered_local(visit: std::num::NonZeroU64) {
+    let generation = DEPARTING.swap(0, Ordering::AcqRel);
+    if generation != 0 && generation == VISIT.load(Ordering::Acquire) {
+        ENTERED.store(visit.get(), Ordering::Release);
+    }
+}
 
 pub(super) fn close() {
     VISIT.fetch_add(1, Ordering::AcqRel);
+    SUBMITTED.store(0, Ordering::Release);
+    DEPARTING.store(0, Ordering::Release);
+    ENTERED.store(0, Ordering::Release);
 }
 pub(super) fn request(action: Action) -> bool {
     let visit = VISIT.load(Ordering::Acquire);
@@ -37,6 +61,7 @@ pub(super) fn labels() -> Option<Labels> { LABELS.try_lock().ok().map(|v| *v) }
 
 pub(super) struct Editor {
     visit: u32,
+    submitted: bool,
     hosting: bool,
     ip: Option<Ipv4Addr>,
     port: u16,
@@ -55,7 +80,7 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 }
 impl Editor {
     pub(super) fn new() -> Self {
-        Self {visit:0,hosting:false,ip:None,port:24872,password:String::new(),pending:None}
+        Self {visit:0,submitted:false,hosting:false,ip:None,port:24872,password:String::new(),pending:None}
     }
     fn publish(&self, message: &'static str) {
         let ip=self.ip.map(|ip|ip.to_string()).unwrap_or_default();
@@ -112,7 +137,18 @@ impl Editor {
     }
     pub(super) fn service(&mut self, dispatch: impl FnOnce(Command<'_>)) {
         let visit=VISIT.load(Ordering::Acquire);
-        if self.visit!=visit { erase(&mut self.password); self.visit=visit;self.publish(""); }
+        if self.visit!=visit { erase(&mut self.password); self.visit=visit;self.submitted=false;self.publish(""); }
+        if self.submitted {
+            if let Some(entered) = std::num::NonZeroU64::new(ENTERED.swap(0, Ordering::AcqRel)) {
+                if super::local_scene::MODE.permits(Some(entered)) && visit == VISIT.load(Ordering::Acquire) {
+                    if self.hosting { dispatch(Command::Host(self.port,&self.password)); }
+                    else if let Some(ip)=self.ip { dispatch(Command::Join(SocketAddrV4::new(ip,self.port),&self.password)); }
+                }
+                erase(&mut self.password);
+                self.submitted=false;
+            }
+            return;
+        }
         self.complete();
         let request=REQUEST.swap(0,Ordering::AcqRel);
         if request==0 || (request>>32) as u32!=visit || self.pending.is_some() { return; }
@@ -130,11 +166,9 @@ impl Editor {
             n if n==Action::Password as u8 =>self.edit(Field::Password),
             n if n==Action::Leave as u8 =>dispatch(Command::Leave),
             n if n==Action::Submit as u8 => {
-                if self.hosting { dispatch(Command::Host(self.port,&self.password)); }
-                else if let Some(ip)=self.ip {dispatch(Command::Join(SocketAddrV4::new(ip,self.port),&self.password));}
-                else {self.publish("Enter an IPv4 address");return;}
-                erase(&mut self.password);
-                self.publish("");
+                if !self.hosting && self.ip.is_none() {self.publish("Enter an IPv4 address");return;}
+                self.submitted=true;
+                SUBMITTED.store(visit,Ordering::Release);
             }
             _=>(),
         }

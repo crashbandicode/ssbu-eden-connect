@@ -1,0 +1,135 @@
+//! Only an ENet disconnect or Eden's one-byte IdCloseRoom may cross the
+//! transport during scene retirement. ENet may batch that command with older
+//! work. Walk command lengths without inspecting a game packet's contents.
+use std::net::SocketAddrV4;
+
+// Horizon system counter runs at 19.2 MHz. Allow 50 ms of the one-second
+// limit for scheduler wakeup and the actual BSD close.
+pub const FINISH_TICKS: u64 = 18_240_000;
+pub fn window_open(owner: u64, visit: u64, release_tick: u64, now: u64) -> bool {
+    owner == visit && visit != 0 && now.wrapping_sub(release_tick) < FINISH_TICKS
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role { Guest, Host }
+
+#[derive(Default, Clone, Copy)]
+struct Peer {
+    address: Option<SocketAddrV4>,
+    sent: Option<(u8, u16)>,
+    acknowledged: bool,
+}
+
+pub struct Closing {
+    role: Role,
+    peers: [Peer; 7],
+}
+
+fn header_len(packet: &[u8]) -> Option<usize> {
+    let header = u16::from_be_bytes(packet.get(..2)?.try_into().ok()?);
+    // No compression, checksum or extended protocol is configured on our Host.
+    if header & 0x4000 != 0 { return None; }
+    Some(if header & 0x8000 != 0 { 4 } else { 2 })
+}
+
+fn command_len(bytes: &[u8]) -> Option<usize> {
+    let (fixed, length) = match bytes.first()? & 15 {
+        1|4 => (8,None),
+        2 => (48,None), 3 => (44,None), 5 => (4,None),
+        6 => (6,Some(4)), 7|9 => (8,Some(6)), 8|12 => (24,Some(6)),
+        10 => (12,None), 11 => (16,None), _ => return None,
+    };
+    let payload = match length {
+        Some(i) => usize::from(u16::from_be_bytes(bytes.get(i..i+2)?.try_into().ok()?)),
+        None => 0,
+    };
+    let n = fixed + payload;
+    (n <= bytes.len()).then_some(n)
+}
+
+impl Closing {
+    pub fn new(role: Role, addresses: impl IntoIterator<Item=SocketAddrV4>) -> Self {
+        let mut peers = [Peer::default(); 7];
+        for (peer, address) in peers.iter_mut().zip(addresses) { peer.address = Some(address); }
+        Self { role, peers }
+    }
+
+    // Output has either zero or exactly one command. An ENet retry of the
+    // same reliable sequence is allowed until its acknowledgement arrives.
+    pub fn terminal(&mut self, to: SocketAddrV4, packet: &[u8], output: &mut [u8;12]) -> Option<usize> {
+        let peer = self.peers.iter_mut().find(|p| p.address == Some(to) && !p.acknowledged)?;
+        let header = header_len(packet)?;
+        let mut commands = packet.get(header..)?;
+        while !commands.is_empty() {
+            let (one, rest) = commands.split_at_checked(command_len(commands)?)?;
+            let terminal = match self.role {
+                Role::Guest => one[0] == 0x84 && one[1] == 0xff && one[4..] == [0;4],
+                Role::Host => one[0] == 0x86 && one[1] == 0 && one.len() == 7 && one[6] == 12,
+            };
+            if terminal {
+                let key = (one[1],u16::from_be_bytes([one[2],one[3]]));
+                if peer.sent.is_some_and(|previous| previous != key) { return None; }
+                output[..header].copy_from_slice(&packet[..header]);
+                output[header..header+one.len()].copy_from_slice(one);
+                peer.sent = Some(key);
+                return Some(header + one.len());
+            }
+            commands = rest;
+        }
+        None
+    }
+
+    /// No incoming payload is given to ENet during retirement. Only its
+    /// transport acknowledgement for the exact terminal sequence counts.
+    pub fn observe_ack(&mut self, from: SocketAddrV4, packet: &[u8]) {
+        let Some(peer) = self.peers.iter_mut().find(|p| p.address == Some(from) && p.sent.is_some()) else { return; };
+        let Some(mut commands) = header_len(packet).and_then(|n|packet.get(n..)) else { return; };
+        while !commands.is_empty() {
+            let Some((one,rest)) = command_len(commands).and_then(|n|commands.split_at_checked(n)) else { return; };
+            if one[0] == 1 && peer.sent == Some((one[1],u16::from_be_bytes([one[4],one[5]]))) {
+                peer.acknowledged = true;
+                return;
+            }
+            commands = rest;
+        }
+    }
+    pub fn counts(&self) -> (usize,usize) {
+        (self.peers.iter().filter(|p|p.acknowledged).count(),self.peers.iter().filter(|p|p.address.is_some() && !p.acknowledged).count())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_window_ends_at_the_deadline_or_before_the_next_scene() {
+        let release=9_000;
+        assert!(window_open(7,7,release,release));
+        assert!(!window_open(0,7,release,release+1));
+        assert!(!window_open(9,7,release,release+1));
+        assert!(!window_open(7,7,release,release+FINISH_TICKS));
+        assert!(!window_open(7,7,release,release+19_200_000));
+    }
+
+    #[test]
+    fn shutdown_emits_only_the_terminal_command_to_an_existing_peer() {
+        let peer = SocketAddrV4::from(([127,0,0,1],40000));
+        let foreign = SocketAddrV4::from(([127,0,0,1],40001));
+        // Two queued reliable sends, a proxy packet and an IdCloseRoom.
+        let datagram = [0x80,1,0,9,0x86,0,0,7,0,2,5,42,0x86,0,0,8,0,1,12];
+        let mut closing = Closing::new(Role::Host,[peer]);
+        let mut output = [0;12];
+        assert_eq!(closing.terminal(foreign,&datagram,&mut output),None);
+        assert_eq!(closing.terminal(peer,&datagram,&mut output),Some(11));
+        assert_eq!(&output[..11], &[0x80,1,0,9,0x86,0,0,8,0,1,12]);
+        closing.observe_ack(foreign,&[0,1,1,0,0,8,0,8,0,9]);
+        assert_eq!(closing.counts(),(0,1));
+        closing.observe_ack(peer,&[0,1,1,0,0,8,0,8,0,9]);
+        assert_eq!(closing.counts(),(1,0));
+        assert_eq!(closing.terminal(peer,&datagram,&mut output),None);
+        let mut guest = Closing::new(Role::Guest,[peer]);
+        assert_eq!(guest.terminal(peer,&datagram,&mut output),None);
+        assert_eq!(guest.terminal(peer,&[128,1,0,9,0x84,255,0,2,0,0,0,0],&mut output),Some(12));
+    }
+}

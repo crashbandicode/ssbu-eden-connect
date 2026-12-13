@@ -78,7 +78,7 @@ impl Drop for Notice {
     }
 }
 const NONBLOCK: i32 = 0x80; // Horizon MSG_DONTWAIT
-struct Udp(i32, std::num::NonZeroU64);
+struct Udp(i32, std::num::NonZeroU64, Option<crate::closing::Closing>);
 unsafe extern "C" {
     #[link_name="nnsocketClose"]
     fn close_udp(fd:i32)->i32;
@@ -107,7 +107,7 @@ fn socket_failure(call: &str, e: io::Error) -> io::Error {
 impl Drop for Udp {
     fn drop(&mut self) {
         unsafe {
-            if close_udp(self.0)<0 {
+            if self.0>=0 && close_udp(self.0)<0 {
                 event(&format!("socket_error call=close errno={:?}",errno().raw_os_error()));
             }
         }
@@ -120,7 +120,7 @@ impl Udp {
         if fd < 0 {
             return Err(socket_failure("socket", errno()));
         }
-        let sock = Self(fd,visit);
+        let sock = Self(fd,visit,None);
         let a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
         if unsafe {
             libc::bind(
@@ -139,7 +139,13 @@ impl Socket for Udp {
     type Address = SocketAddrV4;
     type Error = io::Error;
     fn send(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
-        if !local_scene::MODE.permits(Some(self.1)) { return Err(io::ErrorKind::NotConnected.into()); }
+        let mut terminal=[0;12];
+        let bytes=if let Some(closing)=&mut self.2 {
+            if !local_scene::closing_window(self.1) {return Err(io::ErrorKind::NotConnected.into());}
+            let Some(n)=closing.terminal(to,bytes,&mut terminal) else {return Ok(0);};
+            &terminal[..n]
+        } else if local_scene::MODE.permits(Some(self.1)) { bytes }
+        else { return Err(io::ErrorKind::NotConnected.into()); };
         let a = native(to);
         let n = unsafe {
             libc::sendto(
@@ -166,7 +172,7 @@ impl Socket for Udp {
         &mut self,
         buf: &mut [u8; MTU_MAX],
     ) -> io::Result<Option<(SocketAddrV4, PacketReceived)>> {
-        if !local_scene::MODE.permits(Some(self.1)) { return Err(io::ErrorKind::NotConnected.into()); }
+        if !(local_scene::MODE.permits(Some(self.1)) || self.2.is_some() && local_scene::closing_window(self.1)) { return Err(io::ErrorKind::NotConnected.into()); }
         let mut a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
         let mut len = size_of::<libc::sockaddr_in>() as _;
         let mut wire = [0u8; MTU_MAX + 1];
@@ -189,6 +195,14 @@ impl Socket for Udp {
             };
         }
         let n = n as usize;
+        if let Some(closing)=&mut self.2 {
+            if n<=buf.len() && local_scene::closing_window(self.1) {
+                let from=SocketAddrV4::new(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()),u16::from_be(a.sin_port));
+                closing.observe_ack(from,&wire[..n]);
+            }
+            return Ok(None);
+        }
+        if !local_scene::MODE.permits(Some(self.1)) {return Ok(None);}
         let kind = if n > buf.len() {
             PacketReceived::Partial
         } else {
@@ -222,6 +236,37 @@ enum Session {
 impl Session {
     fn state(&self)->State {
         match self { Self::Guest(c,_)=>c.state,Self::Host(..)=>State::Joined(crate::server::HOST_IP.into()) }
+    }
+    fn socket(&mut self) -> &mut Udp {
+        match self {Self::Guest(c,_)=>c.socket_mut(),Self::Host(s,_)=>s.socket_mut()}
+    }
+    fn end_visit(mut self) {
+        use crate::closing::{Closing,Role};
+        match &mut self {
+            Self::Guest(c,to) => {
+                c.socket_mut().2=Some(Closing::new(Role::Guest,[*to]));
+                if local_scene::closing_window(c.socket_mut().1) { c.start_disconnect(); }
+            }
+            Self::Host(s,_) => {
+                let closing=Closing::new(Role::Host,s.member_addresses());
+                s.socket_mut().2=Some(closing);
+                if local_scene::closing_window(s.socket_mut().1) {s.close();}
+            }
+        }
+        loop {
+            let socket=self.socket();
+            let (acknowledged,unacknowledged)=socket.2.as_ref().unwrap().counts();
+            if unacknowledged==0 || !local_scene::closing_window(socket.1) {
+                // Close before dropping ENet's bounded retransmit and packet queues.
+                let fd=std::mem::replace(&mut socket.0,-1);
+                let rc=unsafe {close_udp(fd)};
+                drop(self);
+                event(&format!("room_socket_closed rc={rc} acknowledged={acknowledged} unacknowledged={unacknowledged}"));
+                return;
+            }
+            match &mut self {Self::Guest(c,_)=>c.service_disconnect(),Self::Host(s,_)=>s.service_disconnect()}
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     fn send_room(&mut self, wire:&[u8])->bool {
         match self {Self::Guest(c,_)=>c.send_room(wire),Self::Host(s,_)=>s.send_room(wire)}
@@ -320,6 +365,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut report_at=Instant::now();
     loop {
         if session.is_some() && !local_scene::active() {
+            session.take().unwrap().end_visit();
             dispatch(Command::Leave,&mut session,&nick,&mut new_host);
         }
         editor.service(|cmd| dispatch(cmd,&mut session,&nick,&mut new_host));
@@ -443,6 +489,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     _ => (),
                 }
             }
+            if !local_scene::active() { continue; }
             if failure.is_none() && matches!(state,State::Joined(_)) {
                 room_status::publish(match c {
                     Session::Guest(client,to) => Status::Connected(*to,client.members),

@@ -53,7 +53,7 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
     text[86..88].copy_from_slice(&length.to_le_bytes());
     put32(text, 128, 0); // no localized message ID for this independent textbox
     text[168..].fill(0);
-    for (slot, ch) in text[168..].chunks_exact_mut(2).zip(title.encode_utf16()) {
+    for (slot, ch) in text[168..].as_chunks_mut::<2>().0.iter_mut().zip(title.encode_utf16()) {
         slot.copy_from_slice(&ch.to_le_bytes());
     }
     // All other SARC members stay in place with their original alignment.

@@ -21,7 +21,7 @@ Enter Local Wireless before sending a room command. After the install line in `s
 
 ### Wi-Fi safe
 
-Eden Connect limits its room transport to a player-initiated Local Wireless visit. Outside that mode, Join and Host are refused. Without an active room, the socket and wireless imports call the original SDK functions. Leaving Local Wireless ends the room. The owned-seat Quickplay comparison for this change is pending. Switch hardware and WAN play are untested.
+Eden Connect limits its room transport to a player-initiated Local Wireless visit. Outside that mode, Join and Host are refused. Without an active room, the socket and wireless imports call the original SDK functions. Leaving Local Wireless ends game traffic immediately. During shutdown the room worker may send a final disconnect to existing peers and must close the port within one second, or immediately on entry to Online. The owned-seat Quickplay comparison for this change is pending. Switch hardware and WAN play are untested.
 
 ### Security notes
 The Switch software keyboard supports masked password entry. In Eden, enabling applet debug logging can write submitted keyboard text to the emulator’s own log. Other plugins that call nn::ldn directly see the real radio. Switch hardware and WAN play are untested.

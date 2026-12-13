@@ -25,3 +25,5 @@ pub mod action_queue;
 
 pub mod dashboard_layout;
 pub mod local_mode;
+
+pub mod closing;
