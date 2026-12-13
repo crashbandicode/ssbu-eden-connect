@@ -74,7 +74,7 @@ unsafe fn parent_entry(ctx:&skyline::hooks::InlineCtx) {
     }
 }
 
-#[skyline::hook(offset=0x2363730,inline)]
+#[skyline::hook(offset=0x2363750,inline)]
 unsafe fn main_enter(_: &skyline::hooks::InlineCtx) {
     IN_MAIN.store(true,Release);
 }
@@ -105,7 +105,7 @@ pub(super) fn install() -> bool {
     let main=(base+MAIN_TABLE+0x50) as *const usize;
     if unsafe{main.read()}!=base+0x2363730 || unsafe{main.add(1).read()}!=base+0x2363d50
         || unsafe{((base+0x22def08) as *const u32).read()}!=0xf9400288
-        || unsafe{((base+0x2363730) as *const u32).read()}!=0xd10143ff
+        || unsafe{std::slice::from_raw_parts((base+0x2363750) as *const u8,64)}.iter().fold(2166136261u32, |h,b|(h^u32::from(*b)).wrapping_mul(16777619))!=0xea2d5141
         || unsafe{((base+0x2363d50) as *const u32).read()}!=0xf81e0ff3 {return false;}
     BASE.store(base,Release);
     if Patch::in_text(TABLE+0x50).data(enter as *const () as usize).is_err(){return false;}

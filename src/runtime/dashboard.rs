@@ -2,7 +2,7 @@
 //! resource callback. No pane pointer survives the controller update.
 use super::editor::{self, Action};
 use skyline::hooks::{getRegionAddress, Region};
-use skyline::nn::{hid,ui2d::{Pane,TextBox,TextBoxFlag}};
+use skyline::nn::{hid,ui2d::{Pane,Parts,TextBox,TextBoxFlag}};
 use std::{ffi::CStr,sync::Mutex};
 
 const STATUS_NAME:&CStr=c"eden_status";
@@ -103,6 +103,13 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     let Some(button)=find(root,NAMES[0]) else{return false;};
     let form=matches!(nav.page,Page::Join|Page::Host|Page::Menu);
     show(button,!form);
+    if let Some(icon)=find(root,c"eden_icon"){
+        show(icon,!form);
+        let layout=(*(icon as *const Parts)).layout;
+        if !layout.is_null() {
+            if let Some(caption)=find((*layout).root_pane,c"set_txt_title_00"){show(caption,false);}
+        }
+    }
     let Some(label)=find(root,LABELS[0]) else{return false;};
     show(label,!form);
     if !form {paint_text(label,"Eden Connect",nav.page==Page::Button);}
@@ -137,6 +144,13 @@ unsafe fn frame(ctx:usize) {
     let Some(selector)=ptr(ctx,0x138) else {return original!()(ctx);};
     let Ok(mut nav)=NAV.try_lock() else{return original!()(ctx);};
     if ptr(selector,0)!=Some(base+0x523d7f8) || *((ctx+0x1f3) as *const u8)!=1 {
+        if nav.controller==ctx {
+            if let Some(p)=root(ctx,selector) {
+                for &name in NAMES.iter().chain(LABELS.iter()).chain([c"eden_icon"].iter()) {
+                    if let Some(pane)=find(p,name){show(pane,false);}
+                }
+            }
+        }
         if super::local_scene::main_menu() && editor::command_pending() {
             let held=buttons();
             if nav.controller==ctx && (held & !nav.held) & (A|B)!=0 {editor::close();}

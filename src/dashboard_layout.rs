@@ -15,9 +15,11 @@ const LABEL_SIZE: usize = 168 + 128;
 const LABEL_NAMES: [&[u8]; 6] = [b"eden_label0", b"eden_label1", b"eden_label2", b"eden_label3", b"eden_label4", b"eden_label5"];
 // Six sibling rows, each with room for a worker-formatted address or prompt.
 const ROW_NAMES: [&[u8];6] = [b"eden_btn",b"eden_title",b"eden_field_1",b"eden_field_2",b"eden_field_3",b"eden_field_4"];
-const CUSTOM_SIZE: usize = ROW_SIZE + LABEL_SIZE;
+const BACKGROUND:usize = 2892;
+const BACKGROUND_SIZE:usize = 136;
+const CUSTOM_SIZE: usize = BACKGROUND_SIZE + LABEL_SIZE;
 const REPLACEMENT: usize = ARCHIVE_SIZE.next_multiple_of(16);
-pub const CAPACITY: usize = REPLACEMENT + BFLYT_SIZE + CUSTOM_SIZE * ROW_NAMES.len();
+pub const CAPACITY: usize = REPLACEMENT + BFLYT_SIZE + ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len();
 pub const HASH40: u64 = 0x313cbe0d89;
 
 fn signature(bytes: &[u8]) -> u32 {
@@ -28,6 +30,18 @@ fn put32(bytes: &mut [u8], at: usize, value: usize) {
     bytes[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
 }
 
+// The native loader sizes its runtime TextBox from its initial string. Provide
+// actual UTF-16 units, including a terminator, in the plugin-owned section.
+fn reserve_text(text:&mut [u8]) {
+    let bytes=(text.len()-168) as u16;
+    text[84..86].copy_from_slice(&bytes.to_le_bytes());
+    text[86..88].copy_from_slice(&bytes.to_le_bytes());
+    put32(text,128,0);
+    for unit in text[168..].chunks_exact_mut(2) {unit.copy_from_slice(&32u16.to_le_bytes());}
+    let end=text.len();
+    text[end-2..].fill(0);
+}
+
 /// Returns the new archive length. A different layout remains byte-for-byte intact.
 pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
     if actual != ARCHIVE_SIZE || buffer.len() < CAPACITY
@@ -36,14 +50,29 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
         return None;
     }
     buffer[actual..REPLACEMENT].fill(0);
-    let added = CUSTOM_SIZE * ROW_NAMES.len();
+    let added = ROW_SIZE + CUSTOM_SIZE * ROW_NAMES.len();
     buffer.copy_within(LAYOUT..LAYOUT + INSERT, REPLACEMENT);
     buffer.copy_within(LAYOUT + INSERT..LAYOUT + BFLYT_SIZE, REPLACEMENT + INSERT + added);
     for (index, name) in ROW_NAMES.iter().enumerate() {
-        let start = REPLACEMENT + INSERT + index * CUSTOM_SIZE;
-        buffer.copy_within(LAYOUT + WIRELESS..LAYOUT + WIRELESS + ROW_SIZE, start);
-        buffer.copy_within(LAYOUT + CLOCK_LABEL..LAYOUT + CLOCK_LABEL + 168, start + ROW_SIZE);
-        let (row, label) = buffer[start..start + CUSTOM_SIZE].split_at_mut(ROW_SIZE);
+        let start = REPLACEMENT + INSERT + index * CUSTOM_SIZE + usize::from(index != 0)*ROW_SIZE;
+        buffer.copy_within(LAYOUT + BACKGROUND..LAYOUT + BACKGROUND + BACKGROUND_SIZE, start);
+        let icon_size = if index == 0 { ROW_SIZE } else { 0 };
+        if icon_size != 0 {
+            let at=start+BACKGROUND_SIZE;
+            buffer.copy_within(LAYOUT+WIRELESS..LAYOUT+WIRELESS+ROW_SIZE,at);
+            let icon=&mut buffer[at..at+ROW_SIZE];
+            icon[12..36].fill(0);
+            icon[12..21].copy_from_slice(b"eden_icon");
+            icon[8]&=!1;
+            icon[44..48].copy_from_slice(&(-285f32).to_le_bytes());
+            icon[68..72].copy_from_slice(&0.70f32.to_le_bytes());
+            icon[72..76].copy_from_slice(&0.70f32.to_le_bytes());
+        }
+        let label_start=start+BACKGROUND_SIZE+icon_size;
+        buffer.copy_within(LAYOUT + CLOCK_LABEL..LAYOUT + CLOCK_LABEL + 168, label_start);
+        let (prefix, tail)=buffer.split_at_mut(label_start);
+        let row=&mut prefix[start..start+BACKGROUND_SIZE];
+        let label=&mut tail[..LABEL_SIZE];
         let y = if index == 0 { 65.5 } else { 365.5 - (index - 1) as f32 * 133.0 };
         for (pane, name) in [(&mut *row, *name), (&mut *label, LABEL_NAMES[index])] {
             pane[8] &= !1;
@@ -52,18 +81,17 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
             pane[44..48].copy_from_slice(&(-590f32).to_le_bytes());
             pane[48..52].copy_from_slice(&y.to_le_bytes());
         }
-        row[68..72].copy_from_slice(&0.34f32.to_le_bytes());
+        row[9]=0;
+        row[76..80].copy_from_slice(&400f32.to_le_bytes());
+        row[80..84].copy_from_slice(&143f32.to_le_bytes());
         put32(label, 4, LABEL_SIZE);
         label[44..48].copy_from_slice(&(-550f32).to_le_bytes());
         label[76..80].copy_from_slice(&310f32.to_le_bytes());
-        label[84..86].copy_from_slice(&128u16.to_le_bytes());
-        label[86..88].copy_from_slice(&2u16.to_le_bytes());
-        put32(label, 128, 0);
-        label[168..].fill(0);
+        reserve_text(label);
     }
     let layout=&mut buffer[REPLACEMENT..CAPACITY];
     put32(layout,12,BFLYT_SIZE+added);
-    layout[16..18].copy_from_slice(&(43+2*ROW_NAMES.len() as u16).to_le_bytes());
+    layout[16..18].copy_from_slice(&(44+2*ROW_NAMES.len() as u16).to_le_bytes());
     // All other SARC members stay in place with their original alignment.
     put32(buffer, NODE+8, REPLACEMENT - DATA);
     put32(buffer, NODE+12, CAPACITY - DATA);
@@ -102,7 +130,7 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
     t[76..80].copy_from_slice(&860f32.to_le_bytes());t[80..84].copy_from_slice(&58f32.to_le_bytes());
     t[84..86].copy_from_slice(&192u16.to_le_bytes());t[86..88].copy_from_slice(&2u16.to_le_bytes());
     t[116..120].copy_from_slice(&30f32.to_le_bytes());t[120..124].copy_from_slice(&38f32.to_le_bytes());
-    put32(t,128,0);t[168..].fill(0);
+    reserve_text(t);
     put32(buffer,832+8,LOCAL_NEW-LOCAL_DATA);
     put32(buffer,832+12,LOCAL_CAPACITY-LOCAL_DATA);
     put32(buffer,8,LOCAL_CAPACITY);
