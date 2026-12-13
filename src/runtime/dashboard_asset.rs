@@ -18,12 +18,16 @@ pub(super) fn register() -> Option<()> {
     let register = symbol(c"arcrop_register_callback")?;
     LOAD.set(unsafe { std::mem::transmute::<usize, Load>(load) }).ok()?;
     let register = unsafe { std::mem::transmute::<usize, Register>(register) };
-    unsafe { register(HASH40, CAPACITY, dashboard) };
+    unsafe {
+        register(HASH40, CAPACITY, dashboard);
+        register(dashboard_layout::LOCAL_HASH,dashboard_layout::LOCAL_CAPACITY,dashboard);
+    }
     Some(())
 }
 
 unsafe extern "C" fn dashboard(hash: u64, buffer: *mut u8, len: usize, size: *mut usize) -> bool {
-    if hash != HASH40 || len != CAPACITY || buffer.is_null() || size.is_null() {
+    let expected=match hash { HASH40=>CAPACITY, dashboard_layout::LOCAL_HASH=>dashboard_layout::LOCAL_CAPACITY, _=>return false };
+    if len < expected || buffer.is_null() || size.is_null() {
         return false;
     }
     let Some(load) = LOAD.get() else { return false };
@@ -35,7 +39,8 @@ unsafe extern "C" fn dashboard(hash: u64, buffer: *mut u8, len: usize, size: *mu
     // passing the bounded slice to the layout editor.
     unsafe { buffer.add(original).write_bytes(0, len - original) };
     let bytes = unsafe { std::slice::from_raw_parts_mut(buffer, len) };
-    let actual = dashboard_layout::add_button(bytes, original).unwrap_or(original);
+    let actual = if hash==HASH40 { dashboard_layout::add_button(bytes,original) }
+        else { dashboard_layout::add_status(bytes,original) }.unwrap_or(original);
     unsafe { size.write(actual) };
     true
 }

@@ -67,6 +67,9 @@ unsafe fn caption(part:*mut Pane, text:&str, focus:bool) {
     let layout=(*(part as *const Parts)).layout;
     if layout.is_null() {return;}
     let Some(p)=find((*layout).root_pane,c"set_txt_title_00") else {return;};
+    paint_text(p,text,focus);
+}
+unsafe fn paint_text(p:*mut Pane,text:&str,focus:bool) {
     let tb=&mut *(p as *mut TextBox);
     let cap=usize::from(tb.text_buf_len);
     if tb.text_buf.is_null() || cap==0 || cap>512 {return;}
@@ -172,6 +175,25 @@ unsafe fn frame(ctx:usize) {
     if stock {original!()(ctx);}
 }
 
+// The native controller uses this vector to reach the local_top layout at
+// 1bd4568..1bd45a0. Resolve again within this call; no stale pane cache.
+#[skyline::hook(offset=0x1bd7a64,inline)]
+unsafe fn room_frame(context:&skyline::hooks::InlineCtx) {
+    if super::local_scene::MODE.visit().is_none() {return;}
+    let ctx=context.registers[0].x() as usize;
+    let Some(begin)=ptr(ctx,0x10) else{return;};
+    let Some(end)=ptr(ctx,0x18) else{return;};
+    if end<=begin || end-begin>256 {return;}
+    let Some(root)=ptr(begin,0).and_then(|p|ptr(p,0)).and_then(|p|ptr(p,0))
+        .and_then(|p|ptr(p,16)).and_then(|p|ptr(p,8)).and_then(|p|ptr(p,0x18)) else{return;};
+    let Some(pane)=find(root as *mut Pane,c"eden_status") else{return;};
+    let line=super::room_status::line().unwrap_or([0;96]);
+    let bytes=line.split(|&b|b==0).next().unwrap_or_default();
+    let text=std::str::from_utf8(bytes).unwrap_or("");
+    show(pane,!text.is_empty());
+    if !text.is_empty() {paint_text(pane,text,false);}
+}
+
 pub(super) fn install() {
     let base=unsafe{getRegionAddress(Region::Text)} as usize;
     let guard=|offset, expected| {
@@ -180,5 +202,8 @@ pub(super) fn install() {
     };
     if guard(FRAME,0x2b118735) && guard(FIND,0x92399d57) && guard(0x3776a6c,0xf7f826ff) {
         skyline::install_hook!(frame);
+        if guard(0x1bd7a24,0x83a0657d) && (unsafe{*((base+0x1bd7a64) as *const u32)})==0xaa0003f3 {
+            skyline::install_hook!(room_frame);
+        }
     }
 }

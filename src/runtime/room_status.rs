@@ -13,11 +13,12 @@ pub(super) enum Status {
     Failed(&'static str),
 }
 
-static LINE: Mutex<(Status, [u8; 96])> = Mutex::new((Status::Idle, [0; 96]));
+static LINE: Mutex<(Status, [u8; 96], u64)> = Mutex::new((Status::Idle, [0; 96], 0));
 
 pub(super) fn publish(value: Status) {
     let mut guard = LINE.lock().unwrap_or_else(|poison| poison.into_inner());
-    if guard.0 == value { return; }
+    let visit=super::local_scene::MODE.visit().map_or(0, std::num::NonZeroU64::get);
+    if guard.0 == value && guard.2==visit { return; }
     let text = match value {
         Status::Idle => String::new(),
         Status::Connecting(to) => format!("Connecting to {to}…"),
@@ -45,7 +46,7 @@ pub(super) fn publish(value: Status) {
     };
     let mut line = [0; 96];
     if text.len() < line.len() { line[..text.len()].copy_from_slice(text.as_bytes()); }
-    *guard = (value, line);
+    *guard = (value, line,visit);
 }
 
 fn members(count: usize) -> &'static str {
@@ -53,7 +54,8 @@ fn members(count: usize) -> &'static str {
 }
 
 pub(super) fn line() -> Option<[u8; 96]> {
-    LINE.try_lock().ok().map(|guard| guard.1)
+    let visit=super::local_scene::MODE.visit()?;
+    LINE.try_lock().ok().filter(|guard|guard.2==visit.get()).map(|guard| guard.1)
 }
 
 unsafe extern "C" {

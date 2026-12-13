@@ -66,3 +66,41 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
     put32(buffer, 8, CAPACITY);
     Some(CAPACITY)
 }
+
+// local_top.bflyt, from the stock room-list SARC. Give its RootPane an
+// independent textbox. The Deluxe-native device counter remains in its own tree.
+pub const LOCAL_HASH:u64=0x2db57f2c97;
+const LOCAL_ARCHIVE:usize=1_244_060;
+const LOCAL_DATA:usize=8192;
+const LOCAL_LAYOUT:usize=126624;
+const LOCAL_LEN:usize=22064;
+const LOCAL_NEW:usize=LOCAL_ARCHIVE.next_multiple_of(16);
+const LOCAL_TEXT:usize=168+192;
+pub const LOCAL_CAPACITY:usize=LOCAL_NEW+LOCAL_LEN+LOCAL_TEXT;
+
+pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
+    if actual!=LOCAL_ARCHIVE || buffer.len()<LOCAL_CAPACITY
+        || signature(&buffer[..LOCAL_DATA])!=0xdff77221
+        || signature(&buffer[LOCAL_LAYOUT..LOCAL_LAYOUT+LOCAL_LEN])!=0x2e88b036 {return None;}
+    const INSERT:usize=19644; // last child of RootPane, above the native backgrounds
+    buffer[actual..LOCAL_NEW].fill(0);
+    buffer.copy_within(LOCAL_LAYOUT..LOCAL_LAYOUT+INSERT,LOCAL_NEW);
+    buffer.copy_within(LOCAL_LAYOUT+19452..LOCAL_LAYOUT+19452+168,LOCAL_NEW+INSERT);
+    buffer.copy_within(LOCAL_LAYOUT+INSERT..LOCAL_LAYOUT+LOCAL_LEN,LOCAL_NEW+INSERT+LOCAL_TEXT);
+    let layout=&mut buffer[LOCAL_NEW..LOCAL_CAPACITY];
+    put32(layout,12,LOCAL_LEN+LOCAL_TEXT);
+    layout[16..18].copy_from_slice(&149u16.to_le_bytes());
+    let t=&mut layout[INSERT..INSERT+LOCAL_TEXT];
+    put32(t,4,LOCAL_TEXT);
+    t[8] &= !1;
+    t[12..36].fill(0);t[12..23].copy_from_slice(b"eden_status");
+    t[44..48].copy_from_slice(&(-465f32).to_le_bytes());t[48..52].copy_from_slice(&398f32.to_le_bytes());
+    t[76..80].copy_from_slice(&860f32.to_le_bytes());t[80..84].copy_from_slice(&58f32.to_le_bytes());
+    t[84..86].copy_from_slice(&192u16.to_le_bytes());t[86..88].copy_from_slice(&2u16.to_le_bytes());
+    t[116..120].copy_from_slice(&30f32.to_le_bytes());t[120..124].copy_from_slice(&38f32.to_le_bytes());
+    put32(t,128,0);t[168..].fill(0);
+    put32(buffer,832+8,LOCAL_NEW-LOCAL_DATA);
+    put32(buffer,832+12,LOCAL_CAPACITY-LOCAL_DATA);
+    put32(buffer,8,LOCAL_CAPACITY);
+    Some(LOCAL_CAPACITY)
+}
