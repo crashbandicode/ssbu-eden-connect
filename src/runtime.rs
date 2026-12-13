@@ -253,20 +253,23 @@ impl Session {
                 if local_scene::closing_window(s.socket_mut().1) {s.close();}
             }
         }
-        loop {
-            let socket=self.socket();
-            let (acknowledged,unacknowledged)=socket.2.as_ref().unwrap().counts();
-            if unacknowledged==0 || !local_scene::closing_window(socket.1) {
-                // Close before dropping ENet's bounded retransmit and packet queues.
+        crate::closing::drain(self,
+            |session| {
+                let socket=session.socket();
+                socket.2.as_ref().unwrap().counts().1 != 0 && local_scene::closing_window(socket.1)
+            },
+            |session| {
+                match session {Self::Guest(c,_)=>c.service_disconnect(),Self::Host(s,_)=>s.service_disconnect()}
+                std::thread::sleep(Duration::from_millis(1));
+            },
+            |mut session| {
+                let socket=session.socket();
                 let fd=std::mem::replace(&mut socket.0,-1);
                 let rc=unsafe {close_udp(fd)};
-                drop(self);
+                let (acknowledged,unacknowledged)=socket.2.as_ref().unwrap().counts();
+                drop(session);
                 event(&format!("room_socket_closed rc={rc} acknowledged={acknowledged} unacknowledged={unacknowledged}"));
-                return;
-            }
-            match &mut self {Self::Guest(c,_)=>c.service_disconnect(),Self::Host(s,_)=>s.service_disconnect()}
-            std::thread::sleep(Duration::from_millis(1));
-        }
+            });
     }
     fn send_room(&mut self, wire:&[u8])->bool {
         match self {Self::Guest(c,_)=>c.send_room(wire),Self::Host(s,_)=>s.send_room(wire)}

@@ -98,6 +98,14 @@ impl Closing {
     }
 }
 
+/// The worker owns the socket throughout. Completion takes ownership so that
+/// the close always precedes telemetry, queue destruction and another command.
+pub fn drain<T,R>(mut socket: T, mut should_service: impl FnMut(&mut T)->bool,
+    mut service_once: impl FnMut(&mut T), close: impl FnOnce(T)->R) -> R {
+    while should_service(&mut socket) { service_once(&mut socket); }
+    close(socket)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,9 +121,28 @@ mod tests {
     }
 
     #[test]
+    fn worker_closes_the_bound_port_on_deadline_ack_or_scene_change() {
+        use std::{cell::Cell,net::UdpSocket};
+        for stop in [1,2,3] {
+            let socket=UdpSocket::bind("127.0.0.1:0").unwrap();
+            let address=socket.local_addr().unwrap();
+            let now=Cell::new(0u64);
+            let online=Cell::new(false);
+            let ack=Cell::new(false);
+            drain(socket, |_| !ack.get() && window_open(if online.get(){0}else{7},7,0,now.get()),
+                |_| {
+                    now.set(now.get()+19_200); // a 1 ms worker wake
+                    if stop==2 {online.set(true);}
+                    if stop==3 {ack.set(true);}
+                }, drop);
+            let _reopened=UdpSocket::bind(address).unwrap();
+            assert_eq!(now.get(), if stop==1 {FINISH_TICKS} else {19_200});
+        }
+    }
+    #[test]
     fn shutdown_emits_only_the_terminal_command_to_an_existing_peer() {
-        let peer = SocketAddrV4::from(([127,0,0,1],40000));
-        let foreign = SocketAddrV4::from(([127,0,0,1],40001));
+        let peer = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST,40000);
+        let foreign = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST,40001);
         // Two queued reliable sends, a proxy packet and an IdCloseRoom.
         let datagram = [0x80,1,0,9,0x86,0,0,7,0,2,5,42,0x86,0,0,8,0,1,12];
         let mut closing = Closing::new(Role::Host,[peer]);
