@@ -166,6 +166,12 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
 unsafe fn selector_input(selector:usize,input:usize) {
     if CAPTURED_SELECTOR.load(Ordering::Acquire)!=selector || !super::local_scene::main_menu() {
         original!()(selector,input);
+    } else {
+        // Stock resets the per-frame cancel/close flags before looking at input
+        // (376bd10). Without that reset the dashboard consumes the previous
+        // close at 1afd670 and discards the new Local Wireless decision.
+        ((selector+0x280) as *mut u16).write(0);
+        ((selector+0x25c) as *mut i32).write(-1);
     }
 }
 
@@ -252,7 +258,7 @@ unsafe fn frame(ctx:usize) {
                 _=>(),
             }
         }
-        if editor::take_native_entry() {move_native_cursor(selector,3);CAPTURED_SELECTOR.store(0,Ordering::Release);nav.page=Page::Departing;decided.write(3);stock=true;}
+        if editor::take_native_entry() {move_native_cursor(selector,3);((selector+0x280) as *mut u16).write(0);CAPTURED_SELECTOR.store(0,Ordering::Release);nav.page=Page::Departing;decided.write(3);stock=true;}
     }
     MAIN_ROW.store(local_row && nav.page==Page::Native,Ordering::Release);
     if nav.page==Page::Departing || stock && (decided.read()>=0 || edge&(B|(1<<9))!=0 || *((selector+0x280) as *const u8)!=0) {
