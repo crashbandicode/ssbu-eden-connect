@@ -295,7 +295,7 @@ unsafe fn stable_phase(ctx:usize,depth:usize,stack:usize,current:usize,expected:
     n<19 && ((ctx+current) as *const u32).read()==expected
         && ((ctx+stack+4*n as usize) as *const u32).read()==expected
 }
-#[skyline::hook(offset=0x185928c,inline)]
+#[skyline::hook(offset=0x1859290,inline)]
 unsafe fn eden_connect_list_phase(ctx:&skyline::hooks::InlineCtx) {
     if !super::local_scene::active(){return;}
     let owner=ctx.registers[20].x() as usize;
@@ -316,7 +316,7 @@ unsafe fn eden_connect_waiting_archive(ctx:&skyline::hooks::InlineCtx) {
     crate::dashboard_layout::add_waiting_status(std::slice::from_raw_parts_mut(archive as *mut u8,size));
 }
 
-#[skyline::hook(offset=0x375ef54,inline)]
+#[skyline::hook(offset=0x375ef58,inline)]
 unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     if !super::local_scene::main_menu() && super::local_scene::MODE.visit().is_none(){return;}
     // Same layout the stock pass loads from the holder before calculate.
