@@ -88,7 +88,8 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
         row[76..80].copy_from_slice(&400f32.to_le_bytes());
         row[80..84].copy_from_slice(&143f32.to_le_bytes());
         put32(label, 4, LABEL_SIZE);
-        label[44..48].copy_from_slice(&(-327f32).to_le_bytes());
+        let center=if index==0 {-327f32} else {-367f32};
+        label[44..48].copy_from_slice(&center.to_le_bytes());
         label[76..80].copy_from_slice(&310f32.to_le_bytes());
         label[112..116].copy_from_slice(&32f32.to_le_bytes());
         label[116..120].copy_from_slice(&38f32.to_le_bytes());

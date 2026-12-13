@@ -24,10 +24,11 @@ enum Page { #[default] Native, Button, Menu, Join, Host, Departing }
 struct Navigation {page:Page,index:usize,held:u64,controller:usize,visible:bool}
 static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,held:0,controller:0,visible:false});
 
-use std::sync::atomic::{AtomicBool,Ordering};
+use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
+static CAPTURED_SELECTOR:AtomicUsize=AtomicUsize::new(0);
 static MAIN_ROW:AtomicBool=AtomicBool::new(false);
 
-pub(super) fn clear_main_row() { MAIN_ROW.store(false,Ordering::Release); }
+pub(super) fn clear_main_row() { MAIN_ROW.store(false,Ordering::Release); CAPTURED_SELECTOR.store(0,Ordering::Release); }
 pub(super) fn main_entry_selected() -> bool {
     super::local_scene::main_menu() && MAIN_ROW.load(Ordering::Acquire)
 }
@@ -127,7 +128,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     }
     let Some(label)=find(root,LABELS[0]) else{return false;};
     show(label,!form);
-    if !form {let focused=nav.page==Page::Button;paint_text(label,if focused {"▸ Eden Connect"}else{"Eden Connect"},focused);}
+    if !form {let focused=nav.page==Page::Button;paint_text(label,"Eden Connect",focused);}
     if let Some(status)=find(root,c"eden_form_status"){
         let on_form=matches!(nav.page,Page::Host|Page::Join);
         show(status,on_form);
@@ -141,8 +142,9 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             (Page::Menu,1)=>"Eden Connect",(Page::Menu,2)=>"Join a room",(Page::Menu,3)=>"Host a room",
             (Page::Join|Page::Host,1) if !labels.message.is_empty()=>labels.message,
             (Page::Join,1)=>"Join a room",(Page::Host,1)=>"Host a room",
-            (Page::Join,2)=>field(&mut scratch,"Host IP  ",&labels.address),
-            (Page::Host,2)=>field(&mut scratch,"Console IP  ",&labels.address),
+            (Page::Join,2) if labels.address[0]==0=>"Host IP\nnot set",
+            (Page::Join,2)=>field(&mut scratch,"Host IP\n",&labels.address),
+            (Page::Host,2)=>field(&mut scratch,"Console IP\n",&labels.address),
             (Page::Join|Page::Host,3)=>field(&mut scratch,"Port  ",&labels.port),
             (Page::Join|Page::Host,4) if labels.has_password=>"Password  ••••",
             (Page::Join|Page::Host,4)=>"Password",
@@ -156,6 +158,21 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
         }
     }
     true
+}
+
+// The selector job runs independently of the dashboard controller. It consumes
+// the input context and updates focus (+0x254) and decisions (+0x25c).
+#[skyline::hook(offset=0x376bce0)]
+unsafe fn selector_input(selector:usize,input:usize) {
+    if CAPTURED_SELECTOR.load(Ordering::Acquire)!=selector || !super::local_scene::main_menu() {
+        original!()(selector,input);
+    }
+}
+
+unsafe fn move_native_cursor(selector:usize,index:i32) {
+    let base=getRegionAddress(Region::Text) as usize;
+    let change:unsafe extern "C" fn(usize,i32,u32)=std::mem::transmute(base+0x376d990);
+    change(selector,index,0);
 }
 
 #[skyline::hook(offset=FRAME)]
@@ -192,17 +209,21 @@ unsafe fn frame(ctx:usize) {
     }
     let mut stock=true;
     if nav.page==Page::Native {
-        if selected.read()==3 && edge&LEFT!=0 && find(root,NAMES[0]).is_some(){nav.page=Page::Button;stock=false;decided.write(-1);}
+        if selected.read()==3 && edge&LEFT!=0 && find(root,NAMES[0]).is_some(){CAPTURED_SELECTOR.store(selector,Ordering::Release);move_native_cursor(selector,-1);nav.page=Page::Button;stock=false;decided.write(-1);}
     } else if nav.page==Page::Departing {
         // The native decision was already submitted; wait for the observed scene entry.
+    } else if matches!(nav.page,Page::Host|Page::Join|Page::Menu) && edge&B!=0 {
+        editor::close();nav.page=Page::Button;nav.index=0;stock=false;
     } else if edge&B!=0 || *((selector+0x280) as *const u8)!=0 {
         editor::close();
+        move_native_cursor(selector,3);CAPTURED_SELECTOR.store(0,Ordering::Release);
         nav.page=Page::Native;
     } else if nav.page==Page::Button && edge&RIGHT!=0 {
+        move_native_cursor(selector,3);CAPTURED_SELECTOR.store(0,Ordering::Release);
         nav.page=Page::Native;
     } else {
         stock=false;
-        selected.write(3);decided.write(-1);
+        decided.write(-1);
         let first=usize::from(nav.page==Page::Host);
         let last=if nav.page==Page::Menu{1}else{3};
         if edge&UP!=0 {nav.index=nav.index.saturating_sub(1).max(first);}
@@ -223,7 +244,7 @@ unsafe fn frame(ctx:usize) {
                 _=>(),
             }
         }
-        if editor::take_native_entry() {nav.page=Page::Departing;decided.write(3);stock=true;}
+        if editor::take_native_entry() {move_native_cursor(selector,3);CAPTURED_SELECTOR.store(0,Ordering::Release);nav.page=Page::Departing;decided.write(3);stock=true;}
     }
     MAIN_ROW.store(local_row && nav.page==Page::Native,Ordering::Release);
     if nav.page==Page::Departing || stock && (decided.read()>=0 || edge&(B|(1<<9))!=0 || *((selector+0x280) as *const u8)!=0) {
@@ -300,7 +321,7 @@ unsafe fn status_frame(ctx:&skyline::hooks::InlineCtx) {
     }
     let text=std::str::from_utf8(&line[..n]).unwrap_or("");
     show(pane,!text.is_empty());
-    if !text.is_empty(){paint_text(pane,text,false);}
+    if !text.is_empty(){paint_text(pane,text,name==b"local_top");}
 }
 
 pub(super) fn install() {
@@ -309,8 +330,8 @@ pub(super) fn install() {
         let bytes=unsafe{std::slice::from_raw_parts((base+offset) as *const u8,64)};
         bytes.iter().fold(2166136261u32,|a,b|(a^u32::from(*b)).wrapping_mul(16777619))==expected
     };
-    if guard(0x37a2270,0xba88e612) && guard(FRAME,0x2b118735) && guard(FIND,0x92399d57) && guard(0x3776a6c,0xf7f826ff) {
-        skyline::install_hook!(frame);
+    if guard(0x376bce0,0xc61c6866) && guard(0x376d990,0xf9e15f83) && guard(0x37a2270,0xba88e612) && guard(FRAME,0x2b118735) && guard(FIND,0x92399d57) && guard(0x3776a6c,0xf7f826ff) {
+        skyline::install_hooks!(selector_input,frame);
         if guard(0x377471c,0x54d09443) && guard(0x375efac,0xaceb318c)
             && guard(0x185936c,0xebe9b5a2) {
             let _=LEAVE.set(Mutex::default());
