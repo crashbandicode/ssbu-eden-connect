@@ -79,6 +79,9 @@ impl Drop for Notice {
     }
 }
 const NONBLOCK: i32 = 0x80; // Horizon MSG_DONTWAIT
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+static UDP_SENT:AtomicU64=AtomicU64::new(0);
+static UDP_RECEIVED:AtomicU64=AtomicU64::new(0);
 struct Udp(i32, std::num::NonZeroU64, Option<crate::closing::Closing>);
 unsafe extern "C" {
     #[link_name="nnsocketClose"]
@@ -142,7 +145,7 @@ impl Socket for Udp {
     fn send(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
         let mut terminal=[0;12];
         let bytes=if let Some(closing)=&mut self.2 {
-            if !local_scene::closing_window(self.1) {return Err(io::ErrorKind::NotConnected.into());}
+            if !local_scene::MODE.permits(Some(self.1)) && !local_scene::closing_window(self.1) {return Err(io::ErrorKind::NotConnected.into());}
             let Some(n)=closing.terminal(to,bytes,&mut terminal) else {return Ok(0);};
             &terminal[..n]
         } else if local_scene::MODE.permits(Some(self.1)) { bytes }
@@ -166,6 +169,7 @@ impl Socket for Udp {
                 Err(socket_failure("sendto", e))
             }
         } else {
+            UDP_SENT.fetch_add(1,Relaxed);
             Ok(n as usize)
         }
     }
@@ -195,6 +199,7 @@ impl Socket for Udp {
                 Err(socket_failure("recvfrom", e))
             };
         }
+        UDP_RECEIVED.fetch_add(1,Relaxed);
         let n = n as usize;
         if let Some(closing)=&mut self.2 {
             if n<=buf.len() && local_scene::closing_window(self.1) {
@@ -280,7 +285,17 @@ impl Session {
         match self {Self::Guest(c,_)=>c.flush_room(),Self::Host(s,_)=>s.flush()}
     }
     fn leave(&mut self) {
-        match self {Self::Guest(c,_)=>c.leave(),Self::Host(s,_)=>s.close()}
+        use crate::closing::{Closing,Role};
+        match self {
+            Self::Guest(c,to)=>{
+                c.socket_mut().2=Some(Closing::new(Role::Guest,[*to]));
+                c.start_disconnect();
+            }
+            Self::Host(s,_)=>{
+                s.socket_mut().2=Some(Closing::new(Role::Host,s.member_addresses()));
+                s.close();
+            }
+        }
     }
 }
 // UI and command-file entry both dispatch only on the room worker.
@@ -311,8 +326,8 @@ fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_hos
             }
         }
         Command::Leave => {
-            local_scene::clear();
             game::actions::terminate();
+            local_scene::clear();
             game::retire();
             if let Some(mut c) = session.take() {
                 c.leave();
@@ -368,6 +383,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut counts = [0u64;2];
     let mut losses = [0u64;4];
     let mut report_at=Instant::now();
+    let mut idle_report=None;
     loop {
         if session.is_some() && !local_scene::active() {
             session.take().unwrap().end_visit();
@@ -394,7 +410,16 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 event(&format!("command_error kind={kind:?} code={code:?}"));
             }
         }
-        if session.is_none(){game::actions::discard_idle(&mut actions);}
+        if session.is_none(){
+            game::actions::discard_idle(&mut actions);
+            let visit=game::visit();
+            if idle_report.is_none_or(|(previous,at)|previous!=visit || Instant::now()>=at) {
+                let sent=UDP_SENT.load(Relaxed);
+                let received=UDP_RECEIVED.load(Relaxed);
+                event(&format!("transport_idle virtual_visit={visit} udp_sent_total={sent} udp_received_total={received}"));
+                idle_report=Some((visit,Instant::now()+Duration::from_secs(10)));
+            }
+        } else {idle_report=None;}
         if let Some(c) = &mut session {
             let prev = if std::mem::take(&mut new_host) { State::Connecting } else { c.state() };
             let mut failure=None;

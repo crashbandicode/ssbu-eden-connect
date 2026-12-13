@@ -36,9 +36,37 @@ pub fn hook_visit(active_room:bool, admission:u32, initialize:bool, visit:&Atomi
     }
 }
 
+/// The virtual SDK remains initialized while its room is disconnected.
+pub fn disconnected_reply(import: usize, state: &std::sync::atomic::AtomicU32) -> u32 {
+    use crate::ldn::{State, BAD_STATE, CONNECTION_FAILED};
+    match import {
+        2 => state.load(Acquire),
+        3 | 24 => 0,
+        6 => 2, // nn::ldn::DisconnectReason::DisconnectedBySystem
+        8 | 12 => {state.store(State::Station as u32,Release);0}
+        9 | 23 => {state.store(State::Initialized as u32,Release);0}
+        22 | 26 => {state.store(State::AccessPoint as u32,Release);0}
+        11 | 25 => CONNECTION_FAILED,
+        _ => BAD_STATE,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_room_cannot_create_or_join_and_can_close_both_roles() {
+        use crate::ldn::{State, CONNECTION_FAILED};
+        let state=std::sync::atomic::AtomicU32::new(State::Station as u32);
+        for (open,close,role,connect) in [(8,9,State::Station,11),(22,23,State::AccessPoint,25)] {
+            assert_eq!(disconnected_reply(open,&state),0);
+            assert_eq!(disconnected_reply(2,&state),role as u32);
+            assert_eq!(disconnected_reply(connect,&state),CONNECTION_FAILED);
+            assert_eq!(disconnected_reply(close,&state),0);
+            assert_eq!(disconnected_reply(2,&state),State::Initialized as u32);
+        }
+    }
 
     #[test]
     fn open_and_transmit_require_the_same_local_wireless_visit() {

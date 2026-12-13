@@ -33,6 +33,16 @@ static LIVE: Mutex<Option<Box<Live>>> = Mutex::new(None);
 // Zero until the game initializes an admitted Local Wireless session.
 static VISIT: AtomicU64 = AtomicU64::new(0);
 pub(super) fn visit()->u64{VISIT.load(Acquire)}
+static DISCONNECTED_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(super) fn prepare_disconnect() {
+    use crate::ldn::State;
+    let state=match ADMISSION.state(visit()) {
+        State::Created | State::AccessPoint=>State::AccessPoint,
+        State::Connected | State::Station=>State::Station,
+        _=>State::Initialized,
+    };
+    DISCONNECTED_STATE.store(state as u32,Release);
+}
 static REFUSED: AtomicBool = AtomicBool::new(false);
 static LOGGED: AtomicBool = AtomicBool::new(false);
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -45,6 +55,10 @@ pub(super) fn available(role: u8) -> bool { ROLES.load(Acquire) & usize::from(ro
 static IDLE_TARGETS: AtomicUsize = AtomicUsize::new(0);
 pub(super) fn passthrough() {
     if let Some(table)=ORIGINAL.get(){IDLE_TARGETS.store(table.as_ptr() as usize,Release);}
+}
+pub(super) fn release_scene() {
+    VISIT.store(0,Release);
+    passthrough();
 }
 pub(super) fn activate() {
     if local_scene::active() { IDLE_TARGETS.store(0,Release); }
@@ -68,8 +82,7 @@ pub(super) fn admit(epoch: NonZeroU32, ip: Ip, notice: Notice) {
 pub(super) fn set_role(epoch:NonZeroU32,host:bool){HOST_EPOCH.store(if host {epoch.get().into()}else{0},Release);}
 pub(super) fn warm(){drop(LIVE.lock().unwrap());}
 pub(super) fn retire() {
-    passthrough();
-    VISIT.store(0,Release);
+    if visit()==0 || local_scene::MODE.visit().is_none(){passthrough();}
     sockets::retire();
     LIVE.lock().unwrap().take();
 }
@@ -296,6 +309,29 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     };
     if !ENABLED.load(Acquire) {
         return native();
+    }
+    if !local_scene::active() || ADMISSION.epoch()==0 {
+        let previous=visit();
+        if previous==0 || local_scene::MODE.visit().is_none(){return native();}
+        if i==0 || i==1 {
+            if VISIT.compare_exchange(previous,0,AcqRel,Acquire).is_ok(){
+                THREADS.reset();
+                passthrough();
+            }
+            return if i==0 { native() } else { Outcome{value:0,native:0} };
+        }
+        if (15..=21).contains(&i) {return native();}
+        let rc=match i {
+            4=>{
+                if let Some(out)=NonNull::new(get(0) as *mut nn::os::SystemEventType) {
+                    unsafe {STATE_EVENT.get().unwrap().1.install(out)};
+                }
+                0
+            }
+            10=>unsafe {output(get(1),0i32)}.err().unwrap_or(0),
+            _=>crate::local_mode::disconnected_reply(i,&DISCONNECTED_STATE),
+        };
+        return Outcome{value:rc as usize,native:0};
     }
     let Some(epoch) = crate::local_mode::hook_visit(
         local_scene::active(), ADMISSION.epoch(), i == 0, &VISIT

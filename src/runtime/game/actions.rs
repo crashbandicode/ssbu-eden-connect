@@ -11,6 +11,7 @@ static TICKETS:Mutex<Vec<Arc<Call>>>=Mutex::new(Vec::new());
 pub(in crate::runtime) fn applied()->u64{APPLIED.load(Acquire)}
 pub(in crate::runtime) fn purged()->u64{PURGED.load(Relaxed)}
 pub(in crate::runtime) fn terminate(){
+    prepare_disconnect();
     ADMISSION.retire();
     // Worker only: includes a ticket already removed from SPARE whose action
     // has not yet made it into a FIFO slot. Dispatch rechecks after arming.

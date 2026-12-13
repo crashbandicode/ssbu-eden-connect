@@ -50,7 +50,7 @@ unsafe extern "C" fn exit(scene: usize) {
         RELEASE_TICK.store(unsafe { skyline::nn::os::GetSystemTick() } as u64,Release);
         EXITING.store(visit.map_or(0,NonZeroU64::get),Release);
         MODE.exit();
-        super::game::passthrough();
+        super::game::release_scene();
     }
     let original:unsafe extern "C" fn(usize)=unsafe{std::mem::transmute(base+RELEASE)};
     unsafe{original(scene)};
