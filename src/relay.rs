@@ -2,6 +2,7 @@
 use crate::proxy::Route;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
+pub const MAX_PAYLOAD:usize=65000;
 pub const PORT: u16 = 39420;
 pub const CONTROL: u16 = 65511;
 pub const HOST: Ipv4Addr = Ipv4Addr::new(10, 13, 0, 2);
@@ -182,7 +183,7 @@ pub fn write_roster<'a>(
 }
 pub fn data(route: Route, payload: &[u8], w: &mut [u8]) -> Option<usize> {
     let n = 16 + payload.len();
-    if n > 65507 {
+    if payload.len() > MAX_PAYLOAD {
         return None;
     }
     w.get_mut(16..n)?.copy_from_slice(payload);

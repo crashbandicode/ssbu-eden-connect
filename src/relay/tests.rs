@@ -61,7 +61,7 @@ fn private_data_vectors() {
     assert_eq!(data(route, body, &mut dst), Some(w.len()));
     assert_eq!(&dst, w);
     assert!(read_data(&w[..15]).is_none());
-    assert!(data(route, &vec![0; 65492], &mut vec![0; 65508]).is_none());
+    assert!(data(route, &vec![0; 65001], &mut vec![0; 65508]).is_none());
 }
 #[test]
 fn private_native_vectors() {

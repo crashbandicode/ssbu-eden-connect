@@ -265,6 +265,7 @@ impl Private {
             let Some((from, n)) = self.socket.read(buf).map_err(|_| "socket_error")? else {
                 break;
             };
+            if !normal_io() || !local_scene::MODE.permits(Some(self.socket.1)){return Ok(());}
             let w = &buf[..n];
             if !self.room.receive(now, from, w, &mut |to, w| {
                 self.socket.send(to, w).is_ok_and(|n| n == w.len())

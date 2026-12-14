@@ -52,7 +52,7 @@ mod tests {
     fn dashboard_actions() {
         assert!(matches!(ROOM_FIELDS, [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit]));
         let requests = FormRequests::new();
-        for action in [Action::AccountForm, Action::Players, Action::JoinForm, Action::HostForm] {
+        for action in [Action::AccountForm, Action::Players, Action::JoinForm, Action::HostForm, Action::PrivateJoin, Action::PrivateHost] {
             assert!(requests.post(2,action));
             assert_eq!(requests.take(),Some((2,action as u8)));
         }
