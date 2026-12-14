@@ -236,7 +236,7 @@ fn official_reply_checks_origin_nonce_and_roster() {
     w[24] = 5;
     w[25] = 1;
     assert!(
-        matches!(j.reply(ep,ep,&w),Some(Decision::Welcome {members:1,flags:5,cookie,..}) if cookie.bytes()==[7;8])
+        matches!(j.reply(ep,ep,&w),Some(Decision::Welcome(lobby)) if lobby.members==1 && lobby.flags==5)
     );
     for size in 0..62 {
         assert!(j.reply(ep, ep, &w[..size]).is_none());
@@ -356,4 +356,149 @@ fn official_success_requires_json_and_auth_errors_take_precedence() {
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(s.signed_out());
     }
+}
+
+// Replays the masked manual-0842 shapes. All payload values below are synthetic.
+#[test]
+fn captured_region_probes_choose_na_east() {
+    let mut samples = [[None; 3]; 3];
+    let observed = [[125, 109, 125], [31, 31, 16], [140, 141, 140]];
+    for (region, times) in observed.iter().enumerate() {
+        let endpoint = std::net::SocketAddrV4::new([192, 0, 2, 1 + region as u8].into(), 39421);
+        for (index, rtt) in times.iter().enumerate() {
+            let nonce = [(3 * region + index) as u8; 8];
+            let probe = Region::probe(nonce);
+            assert_eq!(probe.len(), 116);
+            assert_eq!(&probe[..4], b"SN\x02\x01");
+            assert_eq!(&probe[4..12], &nonce);
+            assert_eq!(&probe[12..44], &relay::name("smash"));
+            assert_eq!(&probe[44..76], &relay::name("ping"));
+            assert_eq!(&probe[76..], &[0; 40]);
+            let mut reply = [0; 77];
+            reply[..12].copy_from_slice(&probe[..12]);
+            reply[3] = 3;
+            assert!(Region::probe_reply(endpoint, endpoint, nonce, &reply));
+            assert!(!Region::probe_reply(
+                endpoint,
+                endpoint,
+                nonce,
+                &reply[..76]
+            ));
+            assert!(!Region::probe_reply(endpoint, endpoint, [200; 8], &reply));
+            assert!(!Region::probe_reply(
+                endpoint,
+                std::net::SocketAddrV4::new([192, 0, 2, 9].into(), 39421),
+                nonce,
+                &reply
+            ));
+            samples[region][index] = Some(*rtt);
+        }
+    }
+    assert_eq!(Region::auto(samples, None), Region::NorthAmericaEast);
+}
+
+#[test]
+fn captured_single_seat_admission_heartbeat_and_empty_scan() {
+    use relay::official::Decision;
+    let id = "00000000-0000-0000-0000-000000000000";
+    let raw = format!(
+        "{id}|DemoSeat|1700001800|1700000000|{}.{}",
+        "x".repeat(20),
+        "a".repeat(64)
+    );
+    assert_eq!(raw.len(), 153);
+    let ticket = Ticket::parse(
+        Scratch::concat(&[raw.as_bytes()]),
+        id.as_bytes(),
+        1700000001,
+    )
+    .unwrap();
+    let nonce = [9; 8];
+    let code = "X".repeat(32);
+    let join = ticket
+        .admission(Region::NorthAmericaEast, &code, nonce, 1700000002)
+        .unwrap();
+    let w = join.bytes.bytes();
+    assert_eq!(w.len(), 284);
+    assert_eq!(&w[..4], b"SN\x02\x01");
+    assert_eq!(&w[4..12], &nonce);
+    assert_eq!(&w[12..44], code.as_bytes());
+    assert_eq!(&w[44..76], &relay::name("DemoSeat"));
+    assert_eq!(&w[76..116], &relay::join(nonce, [0; 32])[76..116]);
+    assert_eq!(&w[116..127], b"WS\0\0\0\x01\0TK\0\x99");
+    assert_eq!(&w[127..280], raw.as_bytes());
+    assert_eq!(&w[280..], b"CV\0\x01");
+
+    let endpoint = std::net::SocketAddrV4::new([192, 0, 2, 1].into(), 39421);
+    let foreign = std::net::SocketAddrV4::new([192, 0, 2, 2].into(), 39421);
+    let assigned = [10, 13, 44, 201]; // Not a private host's eight indexed seats.
+    let mut welcome = [0; 26];
+    welcome[..4].copy_from_slice(b"SN\x02\x02");
+    welcome[4..12].copy_from_slice(&nonce);
+    welcome[12..16].copy_from_slice(&assigned);
+    welcome[16..24].fill(7);
+    welcome[24] = 1;
+    for (at, value) in [(4, 8), (12, 192), (24, 0), (25, 1)] {
+        let mut bad = welcome;
+        bad[at] = value;
+        assert!(join.reply(endpoint, endpoint, &bad).is_none());
+    }
+    let mut no_cookie = welcome;
+    no_cookie[16..24].fill(0);
+    assert!(join.reply(endpoint, endpoint, &no_cookie).is_none());
+    let Some(Decision::Welcome(mut lobby)) = join.reply(endpoint, endpoint, &welcome) else {
+        panic!("empty peer roster is admitted");
+    };
+    assert_eq!(lobby.assigned.octets(), assigned);
+    assert_eq!((lobby.flags, lobby.members), (1, 0));
+
+    let local = std::net::SocketAddrV4::new([192, 0, 2, 8].into(), 29999);
+    let ping = lobby.ping(100, local).unwrap();
+    assert_eq!(ping.bytes().len(), 46);
+    assert_eq!(&ping.bytes()[..4], b"SN\x02\x04");
+    assert_eq!(&ping.bytes()[4..12], &nonce);
+    assert_eq!(&ping.bytes()[20..28], &[7; 8]);
+    assert_eq!(ping.bytes()[40], 0);
+    let mut pong = [0x55; 29]; // Extra regional bytes have no assigned meaning here.
+    pong[..4].copy_from_slice(b"SN\x02\x05");
+    pong[4..12].copy_from_slice(&ping.bytes()[12..20]);
+    pong[16] = 1;
+    assert!(!lobby.accept_pong(foreign, &pong, 130));
+    assert!(!lobby.accept_pong(endpoint, &pong[..17], 130));
+    let mut stale = pong;
+    stale[5] ^= 1;
+    assert!(!lobby.accept_pong(endpoint, &stale, 130));
+    assert!(lobby.accept_pong(endpoint, &pong, 131));
+    assert!(!lobby.accept_pong(endpoint, &pong, 132));
+    assert!(lobby.ping(1099, local).is_none());
+    let next = lobby.ping(1131, local).unwrap();
+    assert_eq!(&next.bytes()[28..30], &31u16.to_be_bytes());
+
+    let seq = 0x12345678_u32;
+    let request = lobby.scan(seq);
+    assert_eq!(
+        request.bytes(),
+        b"SN\x02\x09\x07\x07\x07\x07\x07\x07\x07\x07\x12\x34\x56\x78"
+    );
+    let end = b"SN\x02\x0b\x12\x34\x56\x78\0";
+    assert!(!lobby.accept_empty_end(foreign, end));
+    let mut other = *end;
+    other[7] ^= 1;
+    assert!(!lobby.accept_empty_end(endpoint, &other));
+    let mut populated = *end;
+    populated[8] = 1;
+    assert!(!lobby.accept_empty_end(endpoint, &populated));
+    assert!(lobby.accept_empty_end(endpoint, end));
+    assert!(!lobby.accept_empty_end(endpoint, end));
+
+    let descriptor = [0x5a; 0x480];
+    let mut buf = [0; 1172];
+    let frame = relay::native(lobby.assigned, relay::BROADCAST, 1, &descriptor, &mut buf).unwrap();
+    assert_eq!((frame.len(), relay::kind(frame)), (1172, Some(6)));
+    let (route, body) = relay::read_data(frame).unwrap();
+    assert_eq!(route.to.port(), 65511);
+    assert_eq!(
+        relay::operation(route, body),
+        Some((1, descriptor.as_slice()))
+    );
 }
