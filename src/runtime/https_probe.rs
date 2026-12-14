@@ -6,6 +6,7 @@ use crate::{
 };
 use std::ffi::CStr;
 use std::fmt::Write;
+use std::io::{Seek, SeekFrom, Write as _};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 use std::{
@@ -149,6 +150,16 @@ fn run(visit: Visit) -> io::Result<()> {
         ));
         publish(row, pass);
     }
+    // ShowWebPage can abort the title during applet creation or start. Keep
+    // the completed TLS rows on SD before handing control to the SDK.
+    let web_offset = receipt.len() as u64;
+    receipt.push_str("row=W started=1\n");
+    {
+        let mut file = fs::File::create(FILE)?;
+        file.write_all(receipt.as_bytes())?;
+        file.sync_all()?;
+    }
+    receipt.clear();
     let attempt = Attempt::new(visit, 180);
     let web = web::run(&attempt);
     let pass = attempt.check().is_ok() && web.passed();
@@ -164,9 +175,11 @@ fn run(visit: Visit) -> io::Result<()> {
     .unwrap();
     writeln!(receipt,"row=W2 pass={} rc={:08x} exit={} url_len={} state_len={} marker_len={} complete={} target_ok={} state_ok={} marker_ok={}",
         pass as u8,web.rc,web.exit,c.url_len,c.state_len,c.marker_len,c.complete as u8,c.target_ok as u8,c.state_ok as u8,c.marker_ok as u8).unwrap();
-    let tmp = "sd:/ultimate/smash-switch-connect/console-test.tmp";
-    fs::write(tmp, receipt.as_bytes())?;
-    fs::rename(tmp, FILE)?;
+    // The two complete Web rows are longer than the temporary marker.
+    let mut file = fs::OpenOptions::new().write(true).open(FILE)?;
+    file.seek(SeekFrom::Start(web_offset))?;
+    file.write_all(receipt.as_bytes())?;
+    file.sync_all()?;
     publish(3, pass);
     publish(4, pass);
     event(&format!(
