@@ -1,5 +1,5 @@
 //! last-host.txt originally contained just the last joined IPv4 endpoint.
-use crate::proxy::Profile;
+use crate::{model::RoomSeats, proxy::Profile};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -11,6 +11,7 @@ pub(crate) const DEFAULT_PORT: u16 = 24872;
 pub(crate) struct LastSession {
     pub join: Option<SocketAddrV4>,
     pub host_port: u16,
+    pub host_seats: RoomSeats,
     pub private_join: Option<SocketAddrV4>,
     pub private_port: u16,
     pub host_profile: Profile,
@@ -21,11 +22,12 @@ impl LastSession {
     pub fn parse(text: &str) -> Self {
         let mut lines = text.lines();
         let join = lines.next().and_then(|line| line.trim().parse().ok());
-        let mut last = Self { join, private_join:None, private_port:crate::relay::PORT, host_port: DEFAULT_PORT, join_profile: Profile::Eden, host_profile: Profile::Eden };
+        let mut last = Self { join, private_join:None, private_port:crate::relay::PORT, host_port: DEFAULT_PORT, host_seats: RoomSeats::MAX, join_profile: Profile::Eden, host_profile: Profile::Eden };
         for line in lines {
             match line.split_once('=') {
                 Some(("private_join",v)) => last.private_join=v.parse::<SocketAddrV4>().ok().filter(|to|to.port()!=0),
                 Some(("private_port",v)) => last.private_port=v.parse::<NonZeroU16>().map_or(crate::relay::PORT,NonZeroU16::get),
+                Some(("host_seats", v)) => last.host_seats = v.parse().ok().and_then(RoomSeats::new).unwrap_or(RoomSeats::MAX),
                 Some(("host_port", v)) => last.host_port = v.parse::<NonZeroU16>().map_or(DEFAULT_PORT, NonZeroU16::get),
                 Some(("join_players", "OpenSmash")) => last.join_profile = Profile::OpenSmash,
                 Some(("host_players", "OpenSmash")) => last.host_profile = Profile::OpenSmash,
@@ -37,7 +39,7 @@ impl LastSession {
 
     pub fn encode(&self) -> String {
         let join = self.join.map(|to| to.to_string()).unwrap_or_default();
-        format!("{join}\nhost_port={}\njoin_players={}\nhost_players={}\nprivate_join={}\nprivate_port={}\n", self.host_port, self.join_profile.name(), self.host_profile.name(), self.private_join.map(|to|to.to_string()).unwrap_or_default(),self.private_port)
+        format!("{join}\nhost_port={}\njoin_players={}\nhost_players={}\nprivate_join={}\nprivate_port={}\nhost_seats={}\n", self.host_port, self.join_profile.name(), self.host_profile.name(), self.private_join.map(|to|to.to_string()).unwrap_or_default(),self.private_port,self.host_seats.get())
     }
 }
 
@@ -174,6 +176,26 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(std::fs::metadata(&new).unwrap().len(), 4097);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn host_seat_control_and_settings() {
+        let mut saved = LastSession::parse("192.0.2.1:4000\nhost_port=5000\n");
+        assert_eq!(saved.host_seats.get(), 8);
+        assert_eq!(saved.host_seats.step(true).get(), 8);
+        for n in (2..8).rev() {
+            saved.host_seats = saved.host_seats.step(false);
+            assert_eq!(saved.host_seats.get(), n);
+            assert_eq!(LastSession::parse(&saved.encode()).host_seats, saved.host_seats);
+            assert_eq!(saved.host_seats.step(true).get(), n + 1);
+        }
+        assert_eq!(saved.host_seats.step(false).get(), 2);
+        for invalid in ["0", "1", "9", "256", "", "x"] {
+            let loaded = LastSession::parse(&format!("192.0.2.1:4000\nhost_seats={invalid}\nhost_port=5000"));
+            assert_eq!(loaded.host_seats.get(), 8);
+            assert_eq!(loaded.host_port, 5000);
+            assert_eq!(loaded.join.unwrap().port(), 4000);
+        }
     }
 
     #[test]

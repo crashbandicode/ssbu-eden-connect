@@ -1,6 +1,7 @@
 //! The frame posts a button decision. The room worker owns the form and calls
 //! the same dispatch function as the command file. Only the applet thread waits.
 use crate::{account::{Account, erase, valid_email}, proxy::Profile};
+use crate::model::RoomSeats;
 use super::keyboard::{self, Field, KeyboardResult};
 use super::{model::Command, room_status, last_session};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -74,7 +75,7 @@ pub(super) fn request(action: Action) -> bool {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Labels {
-    pub address: [u8; 16],
+    pub address: [u8; 32],
     pub port: [u8; 6],
     pub has_password: bool,
     pub profile: Profile,
@@ -83,7 +84,7 @@ pub(super) struct Labels {
     pub message: &'static str,
 }
 static LABELS: Mutex<Labels> = Mutex::new(Labels {
-    address:[0;16],port:[0;6],has_password:false,profile:Profile::Eden,email_set:false,account_password_set:false,message:"",
+    address:[0;32],port:[0;6],has_password:false,profile:Profile::Eden,email_set:false,account_password_set:false,message:"",
 });
 pub(super) fn prepare_labels() { drop(LABELS.lock().unwrap()); }
 pub(super) fn labels() -> Option<Labels> { LABELS.try_lock().ok().map(|v| *v) }
@@ -101,6 +102,7 @@ pub(super) struct Editor {
     account_note: &'static str,
     ip: Option<Ipv4Addr>,
     port: u16,
+    seats: RoomSeats,
     password: String,
     pending: Option<(u32, Field, JoinHandle<KeyboardResult>)>,
 }
@@ -123,10 +125,15 @@ impl Editor {
             Err(_) => (Account::default(), "Check account file"),
         };
         Self {visit:0,submitted:false,hosting:false,applet:None,private:false,profile:Profile::Eden,editing_account:false,trial:Default::default(),account,account_note,
-            ip:None,port:24872,password:String::new(),pending:None}
+            ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None}
     }
     fn publish(&self, message: &'static str) {
-        let ip=self.ip.map(|ip|ip.to_string()).unwrap_or_default();
+        let mut ip=self.ip.map(|ip|ip.to_string()).unwrap_or_default();
+        if self.hosting && !self.private {
+            use std::fmt::Write;
+            if ip.is_empty() { ip.push_str("LAN IP unknown"); }
+            write!(ip, "\nRoom seats: {}", self.seats.get()).unwrap();
+        }
         *LABELS.lock().unwrap_or_else(|e|e.into_inner()) = Labels {
             address:label(&ip),port:label(&self.port.to_string()),has_password:!self.password.is_empty(),profile:self.profile,
             email_set:!self.account.email.is_empty(),account_password_set:!self.account.password.is_empty(),message,
@@ -211,7 +218,10 @@ impl Editor {
             Command::PrivateHost(port)=>(true,None,port,""),
             Command::ConsoleTest | Command::SignIn => unreachable!("dashboard entry only"),
             Command::Leave => { dispatch(Command::Leave); return; }
-            Command::Host(port, password) => (true, None, port, password),
+            Command::Host(port, password, default) => {
+                self.seats=last_session().map_or(default, |last|last.host_seats);
+                (true, None, port, password)
+            }
             Command::Join(to, password) => (false, Some(*to.ip()), to.port(), password),
         };
         let in_list = super::local_scene::MODE.visit().is_some();
@@ -244,7 +254,7 @@ impl Editor {
                     } else if self.private {
                         if self.hosting {dispatch(Command::PrivateHost(self.port), Profile::OpenSmash);}
                         else if let Some(ip)=self.ip {dispatch(Command::PrivateJoin(SocketAddrV4::new(ip,self.port)),Profile::OpenSmash);}
-                    } else if self.hosting { dispatch(Command::Host(self.port,&self.password), self.profile); }
+                    } else if self.hosting { dispatch(Command::Host(self.port,&self.password,self.seats), self.profile); }
                     else if let Some(ip)=self.ip { dispatch(Command::Join(SocketAddrV4::new(ip,self.port),&self.password), self.profile); }
                 }
                 erase(&mut self.password);
@@ -264,6 +274,7 @@ impl Editor {
                 self.hosting=n==Action::HostForm as u8 || n==Action::PrivateHost as u8;
                 self.private=n==Action::PrivateJoin as u8 || n==Action::PrivateHost as u8;
                 let last = last_session().unwrap_or_else(|_| crate::last_session::LastSession::parse(""));
+                self.seats = last.host_seats;
                 self.profile = if self.private {Profile::OpenSmash} else if self.hosting { last.host_profile } else { last.join_profile };
                 let dest=if self.private{last.private_join}else{last.join};
                 self.ip = if self.hosting {room_status::lan_address()} else {dest.map(|s|*s.ip())};
@@ -289,6 +300,10 @@ impl Editor {
             }
             n if n==Action::Email as u8 && self.editing_account => self.edit(Field::Email),
             n if n==Action::AccountPassword as u8 && self.editing_account => self.edit(Field::AccountPassword),
+            n if n==Action::FewerSeats as u8 || n==Action::MoreSeats as u8 => {
+                self.seats=self.seats.step(n==Action::MoreSeats as u8);
+                self.publish("");
+            }
             n if n==Action::Players as u8 => {
                 self.profile=match self.profile { Profile::Eden=>Profile::OpenSmash,Profile::OpenSmash=>Profile::Eden };
                 self.publish("");

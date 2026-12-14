@@ -24,7 +24,27 @@ impl PollErrors {
         let changed=self.0!=cause; self.0=cause; if changed {cause}else{None}
     }
 }
-pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str), PrivateHost(u16), PrivateJoin(SocketAddrV4), #[cfg(target_os="switch")] ConsoleTest, #[cfg(target_os="switch")] SignIn, Leave }
+/// Maximum consoles admitted to an Eden room, including its host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomSeats(u8);
+impl RoomSeats {
+    pub const MAX: Self = Self(8);
+    pub fn new(n: u8) -> Option<Self> { (2..=Self::MAX.0).contains(&n).then_some(Self(n)) }
+    pub fn get(self) -> u8 { self.0 }
+    pub fn step(self, increase: bool) -> Self {
+        Self(if increase { (self.0 + 1).min(Self::MAX.0) } else { (self.0 - 1).max(2) })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Occupancy { pub members: u32, pub capacity: u32 }
+impl std::fmt::Display for Occupancy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.members, self.capacity)
+    }
+}
+
+pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str, RoomSeats), PrivateHost(u16), PrivateJoin(SocketAddrV4), #[cfg(target_os="switch")] ConsoleTest, #[cfg(target_os="switch")] SignIn, Leave }
 
 pub fn command(text: &str) -> Option<Command<'_>> {
     let text = text.strip_suffix('\n').unwrap_or(text);
@@ -44,7 +64,7 @@ pub fn command(text: &str) -> Option<Command<'_>> {
     };
     let (port, password) = tail.split_once(' ')?;
     let port = port.parse::<std::num::NonZeroU16>().ok()?.get();
-    Some(match ip { Some(ip) => Command::Join(SocketAddrV4::new(ip, port), password), None => Command::Host(port, password) })
+    Some(match ip { Some(ip) => Command::Join(SocketAddrV4::new(ip, port), password), None => Command::Host(port, password, RoomSeats::MAX) })
 }
 
 /// A producer publishes one complete file by rename. Never dispatch on read/unlink failure.
@@ -75,7 +95,7 @@ pub fn game_info() -> Vec<u8> {
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Reply { Roster(u32), Joined(Ipv4Addr), End(&'static str), Other }
+pub enum Reply { Roster(Occupancy), Joined(Ipv4Addr), End(&'static str), Other }
 struct Reader<'a>(&'a [u8]);
 impl Reader<'_> {
     fn take(&mut self, n: usize) -> Option<&[u8]> { let (v, rest) = self.0.split_at_checked(n)?; self.0 = rest; Some(v) }
@@ -93,7 +113,7 @@ pub fn reply(packet: &[u8]) -> Option<Reply> {
             let mut r = Reader(body); r.string()?; r.string()?; let slots = r.num()?; r.take(2)?;
             r.string()?; r.string()?; let n = r.num()?; if n > slots || n > 254 { return None; }
             for _ in 0..n { r.string()?; r.take(4)?; r.string()?; r.take(8)?; for _ in 0..4 { r.string()?; } }
-            if !r.0.is_empty() { return None; } Reply::Roster(n)
+            if !r.0.is_empty() { return None; } Reply::Roster(Occupancy { members: n, capacity: slots })
         }
         8 => Reply::End("name_collision"), 9 => Reply::End("ip_collision"), 10 => Reply::End("version_mismatch"),
         11 => Reply::End("wrong_password"), 12 => Reply::End("room_closed"), 13 => Reply::End("room_full"),
@@ -134,7 +154,7 @@ mod tests {
     }
     #[test] fn admission_reply_order() {
         let mut roster=vec![3]; roster.extend([0;8]); roster.extend(8u32.to_be_bytes()); roster.extend([0;2+8+4]);
-        assert_eq!(reply(&roster),Some(Reply::Roster(0))); assert_eq!(reply(&[2,192,168,1,2]),Some(Reply::Joined(Ipv4Addr::new(192,168,1,2))));
+        assert_eq!(reply(&roster),Some(Reply::Roster(Occupancy { members: 0, capacity: 8 }))); assert_eq!(reply(&[2,192,168,1,2]),Some(Reply::Joined(Ipv4Addr::new(192,168,1,2))));
         roster.pop(); assert_eq!(reply(&roster),None);
     }
 }

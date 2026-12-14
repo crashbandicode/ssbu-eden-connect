@@ -7,7 +7,7 @@ use rusty_enet::{Event, Host, HostSettings, PeerID, Socket};
 use std::time::{Duration, Instant};
 
 pub const HOST_IP: Ip = [192, 168, 1, 1];
-const SLOTS: usize = 8;
+use crate::model::{Occupancy, RoomSeats};
 const PENDING_LIMIT: usize = 2;
 const ADMISSION_TIME: Duration = Duration::from_secs(5);
 const MAX_JOIN_BYTES: usize = 4096;
@@ -63,17 +63,21 @@ pub struct Server<S: Socket> {
     host: Host<S>,
     members: Vec<Member>,
     port: u16,
+    seats: RoomSeats,
     password: Vec<u8>,
     pending: Vec<(PeerID, Instant)>,
     pub delivery: Delivery,
 }
 impl<S: Socket> Server<S> {
     pub fn new(socket: S, port: u16, password: &str, nick: &str) -> Result<Self, &'static str> {
+        Self::with_seats(socket, port, password, nick, RoomSeats::MAX)
+    }
+    pub fn with_seats(socket: S, port: u16, password: &str, nick: &str, seats: RoomSeats) -> Result<Self, &'static str> {
         let start = Instant::now();
         let host = Host::new(
             socket,
             HostSettings {
-                peer_limit: SLOTS - 1 + PENDING_LIMIT,
+                peer_limit: usize::from(seats.get()) - 1 + PENDING_LIMIT,
                 channel_limit: 1,
                 time: Box::new(move || start.elapsed()),
                 ..Default::default()
@@ -86,7 +90,7 @@ impl<S: Socket> Server<S> {
             host,
             pending: Vec::with_capacity(PENDING_LIMIT),
             delivery: Delivery::default(),
-            port,
+            port, seats,
             password: password.as_bytes().to_vec(),
             members: vec![Member {
                 peer: None,
@@ -107,7 +111,7 @@ impl<S: Socket> Server<S> {
         if !f.0.is_empty() {
             return None;
         }
-        if self.members.len() >= SLOTS {
+        if self.members.len() >= usize::from(self.seats.get()) {
             return Some(Err(13));
         }
         if password != self.password {
@@ -147,6 +151,16 @@ impl<S: Socket> Server<S> {
     }
     pub fn member_count(&self)->usize { self.members.len() }
 
+    pub fn seats(&self) -> RoomSeats { self.seats }
+    pub fn occupancy(&self) -> Occupancy {
+        Occupancy { members: self.member_count() as u32, capacity: u32::from(self.seats.get()) }
+    }
+    fn remove_peer(&mut self, id: PeerID) -> Option<Ip> {
+        self.pending.retain(|(p,_)| *p != id);
+        let index = self.members.iter().position(|m| m.peer == Some(id))?;
+        Some(self.members.remove(index).ip)
+    }
+
     fn roster_packet(&self)->Option<rusty_enet::Packet> {
         let fixed = 1 + 4*6 + ROOM_NAME.len() + 2 + GAME_NAME.len() + self.members[0].nick.len();
         let size = fixed + self.members.iter().map(|m| 20+m.nick.len()+m.game.len()).sum::<usize>();
@@ -155,7 +169,7 @@ impl<S: Socket> Server<S> {
         w.push(3);
         string(&mut w,ROOM_NAME);
         string(&mut w,b"");
-        w.extend_from_slice(&(SLOTS as u32).to_be_bytes());
+        w.extend_from_slice(&u32::from(self.seats.get()).to_be_bytes());
         w.extend_from_slice(&self.port.to_be_bytes());
         string(&mut w,GAME_NAME);
         string(&mut w,&self.members[0].nick);
@@ -272,9 +286,8 @@ impl<S: Socket> Server<S> {
                 }
                 Some(Event::Disconnect { peer, .. }) => {
                     let id = peer.id();
-                    self.pending.retain(|(p,_)|*p!=id);
-                    if let Some(i) = self.members.iter().position(|m| m.peer == Some(id)) {
-                        lost(self.members.remove(i).ip);
+                    if let Some(ip) = self.remove_peer(id) {
+                        lost(ip);
                         if !running() { break; }
                         self.publish_roster(None);
                     }
@@ -347,6 +360,34 @@ mod tests {
     use super::*;
     use crate::model::join_request;
     use std::net::UdpSocket;
+
+    #[test]
+    fn selected_capacity_controls_admission_roster_and_denominator() {
+        use crate::model::{reply, Reply};
+        for limit in [2, 4, 8] {
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut server = Server::with_seats(sock, 24872, "pw", "Host", RoomSeats::new(limit).unwrap()).unwrap();
+            let check_roster = |server: &Server<UdpSocket>, count: u8| {
+                let packet = server.roster_packet().unwrap();
+                let Some(Reply::Roster(roster)) = reply(packet.data()) else { panic!("invalid roster") };
+                assert_eq!(roster, server.occupancy());
+                assert_eq!(roster.to_string(), format!("{count}/{limit}"));
+            };
+            check_roster(&server, 1);
+            for index in 0..limit-1 {
+                let request = join_request(&format!("Guest{index}"), "pw");
+                assert!(server.admit(PeerID(usize::from(index)), &request[1..]).unwrap().is_ok());
+            }
+            check_roster(&server, limit);
+            let replacement = join_request("NextGuest", "pw");
+            let peer = PeerID(usize::from(limit-1));
+            assert_eq!(server.admit(peer, &replacement[1..]), Some(Err(13)));
+            assert!(server.remove_peer(PeerID(0)).is_some());
+            check_roster(&server, limit-1);
+            assert!(server.admit(peer, &replacement[1..]).unwrap().is_ok());
+            check_roster(&server, limit);
+        }
+    }
 
     #[test]
     fn failed_success_send_releases_member_and_pending_slot() {

@@ -358,8 +358,8 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
             guest.profile = profile;
             Ok(Session::Guest(guest, to))
         }),
-        Command::Host(port, pw) => open(port, None, session).and_then(|s| {
-            let mut host = crate::server::Server::new(s, port, pw, nick)?;
+        Command::Host(port, pw, seats) => open(port, None, session).and_then(|s| {
+            let mut host = crate::server::Server::with_seats(s, port, pw, nick, seats)?;
             host.profile = profile;
             Ok(Session::Host(host, port))
         }),
@@ -547,12 +547,12 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                         else{remember(|last|last.private_port=p.port);event(&format!("private relay hosting port={}",p.port));}
                                     }
                                     Session::Guest(client,to)=>{
-                                        event(&format!("joined nick={nick} fake_ip={ip} members={}",client.members));
+                                        event(&format!("joined nick={nick} fake_ip={ip} members={}",client.roster.members));
                                         remember(|last| {last.join = Some(*to);last.join_profile=profile;});
                                     }
                                     Session::Host(server,port)=>{
                                         server.socket_mut().3 = Some(public_address::Probe::new());
-                                        remember(|last| {last.host_port = *port;last.host_profile=profile;});
+                                        remember(|last| {last.host_port = *port;last.host_profile=profile;last.host_seats=server.seats();});
                                         event(&format!("hosting port={port} nick={nick} fake_ip={ip} members=1"));
                                     }
                                 }
@@ -574,16 +574,16 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     Session::AccountVisit { sign_in: true } => Status::Account(editor.trial.message()),
                     Session::AccountVisit { sign_in: false } => Status::ConsoleTest(https_probe::bits()),
                     Session::Private(p)=>match p.room.server(){
-                        Some(to)=>Status::Connected(to,p.room.members(),profile),
-                        None=>Status::Hosting(public_address::Address::Pending,p.port,p.room.members() as usize,profile)
+                        Some(to)=>Status::Connected(to,model::Occupancy { members:p.room.members(), capacity:8 },profile),
+                        None=>Status::Hosting(public_address::Address::Pending,p.port,model::Occupancy { members:p.room.members(), capacity:8 },profile)
                     },
-                    Session::Guest(client,to) => Status::Connected(*to,client.members,profile),
+                    Session::Guest(client,to) => Status::Connected(*to,client.roster,profile),
                     Session::Host(server,port) => {
-                        let members = server.member_count();
+                        let occupancy = server.occupancy();
                         let socket = server.socket_mut();
-                        resolver.service(socket, epoch, members == 1 && !in_network());
+                        resolver.service(socket, epoch, occupancy.members == 1 && !in_network());
                         let address = socket.3.as_ref().map_or(public_address::Address::Unavailable, |p| p.address);
-                        Status::Hosting(address,*port,members,profile)
+                        Status::Hosting(address,*port,occupancy,profile)
                     }
                 });
             }

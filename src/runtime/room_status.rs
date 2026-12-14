@@ -1,6 +1,6 @@
 //! The room worker publishes a coherent, already formatted status line.
 //! The UI copies a fixed-size value and can keep its last frame on contention.
-use crate::proxy::Profile;
+use crate::{model::Occupancy, proxy::Profile};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Mutex;
 
@@ -9,8 +9,8 @@ pub(super) enum Status {
     Idle,
     Pending,
     Connecting(SocketAddrV4),
-    Connected(SocketAddrV4, u32, Profile),
-    Hosting(super::public_address::Address, u16, usize, Profile),
+    Connected(SocketAddrV4, Occupancy, Profile),
+    Hosting(super::public_address::Address, u16, Occupancy, Profile),
     Account(&'static str),
     ConsoleTest(u16),
     Left,
@@ -28,10 +28,10 @@ pub(super) fn publish(value: Status) {
         Status::Pending => "Connection pending".into(),
         Status::Idle => String::new(),
         Status::Connecting(to) => format!("Connecting to {to}…"),
-        Status::Connected(to, n, p) => format!("{} · Connected to {to} · {n}/8", p.name()),
-        Status::Hosting(super::public_address::Address::Found(ip), port, n, p) => format!("Tell guests: {ip}:{port} · {} {n}/8", p.name()),
-        Status::Hosting(super::public_address::Address::Pending, port, n, p) => format!("Hosting on port {port} · {} {n}/8", p.name()),
-        Status::Hosting(super::public_address::Address::Unavailable, port, n, p) => format!("Public IP: unavailable · {port} · {} {n}/8", p.name()),
+        Status::Connected(to, n, p) => format!("{} · Connected to {to} · {n}", p.name()),
+        Status::Hosting(super::public_address::Address::Found(ip), port, n, p) => format!("Tell guests: {ip}:{port} · {} {n}", p.name()),
+        Status::Hosting(super::public_address::Address::Pending, port, n, p) => format!("Hosting on port {port} · {} {n}", p.name()),
+        Status::Hosting(super::public_address::Address::Unavailable, port, n, p) => format!("Public IP: unavailable · {port} · {} {n}", p.name()),
         Status::Account(message) => message.into(),
         Status::ConsoleTest(bits) => String::from_utf8(super::https_probe::summary_for(bits).to_vec()).unwrap(),
         Status::Left => "Left the room".into(),

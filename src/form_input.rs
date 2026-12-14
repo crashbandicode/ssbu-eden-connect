@@ -13,7 +13,7 @@ impl Page {
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
-pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, ConsoleTest, SignIn, SignOut }
+pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, ConsoleTest, SignIn, SignOut, FewerSeats, MoreSeats }
 
 pub(crate) const ACCOUNT_ACTIONS: [Action; 4] = [Action::SignIn, Action::SignOut, Action::Email, Action::AccountPassword];
 
@@ -124,7 +124,7 @@ mod tests {
             assert!(requests.keyboard_owns_input(0));
             assert!(!requests.keyboard_owns_input(1));
         }
-        for action in [Action::JoinForm, Action::HostForm, Action::Submit, Action::ConsoleTest] {
+        for action in [Action::JoinForm, Action::HostForm, Action::Submit, Action::ConsoleTest, Action::FewerSeats, Action::MoreSeats] {
             assert!(requests.post(7, action));
             assert!(!requests.keyboard_owns_input(1));
             assert_eq!(requests.take(), Some((7, action as u8)));
