@@ -50,11 +50,12 @@ impl Trial {
         self.message.unwrap_or("Opening sign-in")
     }
     pub(in crate::runtime) fn account_status(&mut self) -> &'static str {
-        match self.saved.lock().unwrap().load(Path::new(STORE)) {
-            Ok(Some(_)) => "Signed in",
-            Ok(None) => "Choose Sign in",
-            // restriction: ACCOUNT-STORAGE
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => "Secure sign-in storage unavailable",
+        let mut store=self.saved.lock().unwrap();
+        match store.load(Path::new(STORE)) {
+            Ok(Some(_)) if store.persistent() => "Signed in",
+            Ok(Some(_)) => "Signed in for this boot",
+            Ok(None) if store.persistent() => "Choose Sign in",
+            Ok(None) => "Sign in for this boot",
             Err(_) => "Account storage error",
         }
     }
@@ -139,9 +140,8 @@ impl Trial {
             let mut store = saved.lock().unwrap();
             match store.load(Path::new(STORE)) {
                 Ok(token) => (token, store.generation()),
-                Err(e) => {
-                    // restriction: ACCOUNT-STORAGE
-                    self.message = Some(if e.kind() == io::ErrorKind::Unsupported { "Secure sign-in storage unavailable" } else { "Account storage error" });
+                Err(_) => {
+                    self.message = Some("Account storage error");
                     BUSY.store(false, Ordering::Release);
                     return;
                 }

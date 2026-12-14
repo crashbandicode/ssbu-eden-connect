@@ -72,3 +72,9 @@ Play with people you trust. Other plugins reading `nn::ldn` directly see the rea
 Build with `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo skyline build --release`. [MIT license](LICENSE). Developed with the assistance of AI.
 
 </details>
+
+<details><summary>Saved OpenSmash sign-in</summary>
+
+Only the renewable OpenSmash credential is saved. Sign out removes it. If the console identifier is unavailable, sign-in lasts for this boot. This protects against a copied SD file being loaded on another console and against tampering; it does not protect against someone who has both the SD and that console's identifier.
+
+</details>
