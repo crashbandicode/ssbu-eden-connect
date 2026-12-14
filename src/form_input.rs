@@ -2,6 +2,15 @@
 //! and the controller that dismissed it is released.
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
 
+#[derive(Clone,Copy,PartialEq,Eq,Default)]
+pub(crate) enum Page { #[default] Native, Button, Menu, Join, Host, Private, PrivateHost, PrivateJoin, Servers, Account, Returning, Departing }
+
+impl Page {
+    pub(crate) fn has_keyboard(self) -> bool {
+        matches!(self, Self::Join | Self::Host | Self::Account | Self::PrivateJoin | Self::PrivateHost)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
 pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost }
@@ -57,6 +66,25 @@ mod tests {
             assert_eq!(requests.take(),Some((2,action as u8)));
         }
     }
+    #[test]
+    fn every_keyboard_form_keeps_the_applet_and_release_edges() {
+        let requests = FormRequests::new();
+        for page in [Page::Join, Page::Host, Page::PrivateJoin, Page::PrivateHost, Page::Account] {
+            let field = if page == Page::Account { Action::AccountPassword } else { Action::Port };
+            assert!(requests.post(4, field));
+            assert_eq!(requests.take(), Some((4, field as u8)));
+            assert!(page.has_keyboard() && requests.keyboard_owns_input(2));
+            requests.finished(4);
+            assert!(page.has_keyboard() && requests.keyboard_owns_input(2));
+            assert!(requests.keyboard_owns_input(0));
+            assert!(!requests.keyboard_owns_input(1));
+        }
+        for page in [Page::Native, Page::Button, Page::Menu, Page::Private, Page::Servers,
+                     Page::Returning, Page::Departing] {
+            assert!(!page.has_keyboard());
+        }
+    }
+
     #[test]
     fn backspacing_and_dismissing_cannot_navigate_the_form_beneath_the_keyboard() {
         let requests = FormRequests::new();

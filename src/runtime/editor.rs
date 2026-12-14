@@ -134,7 +134,7 @@ impl Editor {
         let initial=match field {
             Field::Address => self.ip.map(|ip| ip.to_string()).unwrap_or_default(),
             Field::Port => self.port.to_string(),
-            Field::Password | Field::Email => String::new(),
+            Field::Password | Field::AccountPassword | Field::Email => String::new(),
         };
         let applet=std::thread::Builder::new().name("eden-keyboard".into())
             .spawn(move || keyboard::show_native(field,&initial));
@@ -170,7 +170,7 @@ impl Editor {
                             self.account_note
                         } else { "Check email address" }
                     }
-                    Field::Password if self.editing_account => {
+                    Field::AccountPassword => {
                         erase(&mut self.account.password);
                         std::mem::swap(&mut self.account.password,&mut value);
                         self.account_note = "Local entry";
@@ -270,7 +270,7 @@ impl Editor {
                 self.publish(self.account_note);
             }
             n if n==Action::Email as u8 && self.editing_account => self.edit(Field::Email),
-            n if n==Action::AccountPassword as u8 && self.editing_account => self.edit(Field::Password),
+            n if n==Action::AccountPassword as u8 && self.editing_account => self.edit(Field::AccountPassword),
             n if n==Action::Players as u8 => {
                 self.profile=match self.profile { Profile::Eden=>Profile::OpenSmash,Profile::OpenSmash=>Profile::Eden };
                 self.publish("");

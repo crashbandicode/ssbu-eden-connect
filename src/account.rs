@@ -1,6 +1,8 @@
 //! Local preparation only. Credentials never enter a room command or UI label.
 use std::io::{self, Read};
 
+pub(crate) const MAX_PASSWORD_UNITS: usize = 500;
+
 #[derive(Default)]
 pub(crate) struct Account {
     pub email: String,
@@ -13,6 +15,21 @@ pub(crate) fn erase(text: &mut String) {
         unsafe { std::ptr::write_volatile(byte, 0) };
     }
     text.clear();
+}
+
+// Reserve enough room for every UTF-16 unit before copying typed text. A
+// growing String could leave a partial credential in a released allocation.
+pub(crate) fn keyboard_text(output: &[u16], max_units: usize) -> Option<String> {
+    let end = output.iter().position(|&unit| unit == 0)?;
+    if end > max_units { return None; }
+    let mut text = String::with_capacity(end.checked_mul(3)?);
+    for unit in char::decode_utf16(output[..end].iter().copied()) {
+        match unit {
+            Ok(ch) => text.push(ch),
+            Err(_) => { erase(&mut text); return None; }
+        }
+    }
+    Some(text)
 }
 
 impl Drop for Account {
@@ -29,32 +46,70 @@ pub(crate) fn valid_email(email: &str) -> bool {
 }
 
 impl Account {
-    pub fn read(input: impl Read) -> io::Result<Self> {
-        // 254 email bytes and at most 500 UTF-16 password units, plus labels and line endings.
+    pub fn read(mut input: impl Read) -> io::Result<Self> {
+        // Read directly into one bounded buffer, including the byte that
+        // distinguishes an exact fit from an oversized SD record.
         const LIMIT: usize = 2280;
-        let mut raw = Vec::with_capacity(LIMIT + 1);
-        let read = input.take(LIMIT as u64 + 1).read_to_end(&mut raw);
-        let parsed = read.and_then(|_| {
-            let record = std::str::from_utf8(&raw).ok().and_then(|text| {
+        let mut raw = [0; LIMIT + 1];
+        let result = (|| {
+            let mut used = 0;
+            while used < raw.len() {
+                match input.read(&mut raw[used..]) {
+                    Ok(0) => break,
+                    Ok(n) => used += n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            let record = std::str::from_utf8(&raw[..used]).ok().and_then(|text| {
                 let mut lines = text.lines();
                 let email = lines.next()?.strip_prefix("email=")?;
                 let password = lines.next()?.strip_prefix("password=")?;
-                (raw.len() <= LIMIT && lines.next().is_none() && valid_email(email)
-                    && !password.is_empty() && password.encode_utf16().count() <= 500
+                (used <= LIMIT && lines.next().is_none() && valid_email(email)
+                    && !password.is_empty() && password.encode_utf16().count() <= MAX_PASSWORD_UNITS
                     && !password.contains(['\0', '\r'])).then(|| Self {
                         email: email.to_owned(), password: password.to_owned(),
                     })
             });
             record.ok_or_else(|| io::ErrorKind::InvalidData.into())
-        });
-        for b in &mut raw { unsafe { std::ptr::write_volatile(b, 0) }; }
-        parsed
+        })();
+        for byte in &mut raw { unsafe { std::ptr::write_volatile(byte, 0) }; }
+        result
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn erased_text_has_no_residual_bytes_in_its_live_allocation() {
+        let mut entry = String::from("synthetic 雪");
+        let len = entry.len();
+        erase(&mut entry);
+        assert!(entry.is_empty());
+        assert!(entry.capacity() >= len);
+        // erase initializes each of these bytes before clearing the length.
+        let bytes = unsafe { std::slice::from_raw_parts(entry.as_ptr(), len) };
+        assert_eq!(bytes, vec![0; len]);
+    }
+
+    #[test]
+    fn keyboard_and_file_preserve_full_length_account_passwords() {
+        // Non-ASCII includes surrogate pairs and three-byte UTF-8 scalars.
+        let password = "雪🎮".repeat(166) + "雪雪";
+        let mut units: Vec<_> = password.encode_utf16().collect();
+        assert_eq!(units.len(), MAX_PASSWORD_UNITS);
+        units.push(0);
+        assert_eq!(keyboard_text(&units, MAX_PASSWORD_UNITS).as_deref(), Some(password.as_str()));
+        let record = format!("email=test@example.invalid\npassword={password}");
+        assert_eq!(Account::read(record.as_bytes()).unwrap().password, password);
+        units.insert(0, 65);
+        assert!(keyboard_text(&units, MAX_PASSWORD_UNITS).is_none());
+        assert!(Account::read((record + "x").as_bytes()).is_err());
+        assert!(keyboard_text(&[65, 0xd800, 0], MAX_PASSWORD_UNITS).is_none());
+        assert!(keyboard_text(&[65], MAX_PASSWORD_UNITS).is_none());
+    }
+
     #[test]
     fn account_records() {
         for ending in ["\r\n", "\n"] {

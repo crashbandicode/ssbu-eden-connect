@@ -18,8 +18,7 @@ const UP:u64=(1<<13)|(1<<17);
 const RIGHT:u64=(1<<14)|(1<<18);
 const DOWN:u64=(1<<15)|(1<<19);
 
-#[derive(Clone,Copy,PartialEq,Eq,Default)]
-enum Page { #[default] Native, Button, Menu, Join, Host, Private, PrivateHost, PrivateJoin, Servers, Account, Returning, Departing }
+use crate::form_input::Page;
 #[derive(Clone,Copy,Default)]
 struct Navigation {page:Page,index:usize,held:u64,controller:usize,visible:bool}
 static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,held:0,controller:0,visible:false});
@@ -235,7 +234,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     };
     if nav.controller!=ctx {nav.controller=ctx;nav.held=buttons();nav.index=0;nav.page=Page::Native;}
     let held=buttons(); let edge=held & !nav.held; nav.held=held;
-    if editor::REQUEST.keyboard_owns_input(held) && matches!(nav.page,Page::Join|Page::Host|Page::Account) {
+    if editor::REQUEST.keyboard_owns_input(held) && nav.page.has_keyboard() {
         return;
     }
     let selected=(selector+0x254) as *mut i32;

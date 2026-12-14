@@ -38,14 +38,25 @@ impl LastSession {
     }
 }
 
+// The serialized session is below 200 bytes. Leave room for older releases'
+// ignored optional fields without allocating from an untrusted SD file size.
+fn read_settings(path: &std::path::Path) -> std::io::Result<LastSession> {
+    use std::io::{ErrorKind, Read};
+    const LIMIT: usize = 4096;
+    let mut text = String::new();
+    std::fs::File::open(path)?.take(LIMIT as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > LIMIT { return Err(ErrorKind::InvalidData.into()); }
+    Ok(LastSession::parse(&text))
+}
+
 /// Read the active settings first. Only a missing destination consults the old file.
 pub(crate) fn load<'a>(
     new: &std::path::Path, present: bool,
     legacy: impl FnOnce() -> std::io::Result<Option<&'a std::path::Path>>,
 ) -> std::io::Result<LastSession> {
-    if present { return Ok(LastSession::parse(&std::fs::read_to_string(new)?)); }
+    if present { return read_settings(new); }
     let Some(old) = legacy()? else { return Ok(LastSession::parse("")); };
-    let last = LastSession::parse(&std::fs::read_to_string(old)?);
+    let last = read_settings(old)?;
     let temp = new.with_extension("tmp");
     std::fs::write(&temp, last.encode())?;
     std::fs::rename(temp, new)?;
@@ -71,6 +82,23 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&old).unwrap(), text);
             std::fs::remove_file(&new).unwrap();
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_settings_do_not_migrate_or_override_existing_settings() {
+        let dir = std::env::temp_dir().join(format!("ssc-oversized-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old");
+        let new = dir.join("new");
+        std::fs::write(&old, vec![b'x'; 4097]).unwrap();
+        let error = load(&new, false, || Ok(Some(&old))).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(!new.exists());
+        std::fs::rename(&old, &new).unwrap();
+        let error = load(&new, true, || panic!("consulted legacy for present destination")).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::metadata(&new).unwrap().len(), 4097);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
