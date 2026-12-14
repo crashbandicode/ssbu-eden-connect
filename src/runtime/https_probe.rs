@@ -43,11 +43,12 @@ pub(crate) fn dispatch(command: &[u8]) -> bool {
         _ => return false,
     };
     let Some(visit) = current() else {
+        // restriction: LW-SCOPE
         event("https_probe refused=outside_admitted_visit");
         return true;
     };
     if BUSY.swap(true, Ordering::AcqRel) {
-        event("https_probe refused=busy");
+        event("https_probe stage=dispatch status=busy");
         return true;
     }
     let job = std::thread::Builder::new().name("ssc-https".into()).stack_size(64*1024).spawn(move || {
@@ -72,7 +73,7 @@ pub(crate) fn dispatch(command: &[u8]) -> bool {
     });
     if job.is_err() {
         BUSY.store(false, Ordering::Release);
-        event("https_probe refused=thread");
+        event("https_probe stage=spawn status=failed");
     }
     true
 }

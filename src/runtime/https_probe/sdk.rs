@@ -126,31 +126,25 @@ fn resolve(a: &Attempt, name: &'static CStr) -> io::Result<Ipv4Addr> {
     if RESOLVING.swap(true, Ordering::AcqRel) {
         return Err(io::ErrorKind::WouldBlock.into());
     }
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let visit = a.visit;
     let deadline = a.deadline;
-    if let Err(e) = thread::Builder::new()
+    let job = thread::Builder::new()
         .name("ssc-https-dns".into())
         .stack_size(32 * 1024)
         .spawn(move || {
-            let ip = visit
+            let result = visit
                 .check(super::current(), deadline)
                 .and_then(|_| lookup(name));
             RESOLVING.store(false, Ordering::Release);
-            let _ = tx.send(ip);
+            result
         })
-    {
-        RESOLVING.store(false, Ordering::Release);
-        return Err(e);
-    }
-    loop {
+        .inspect_err(|_| RESOLVING.store(false, Ordering::Release))?;
+    while !job.is_finished() {
         a.check()?;
-        match rx.recv_timeout(SLICE) {
-            Ok(result) => return result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
-            Err(_) => return Err(io::ErrorKind::BrokenPipe.into()),
-        }
+        thread::sleep(SLICE);
     }
+    a.check()?;
+    job.join().map_err(|_| io::ErrorKind::BrokenPipe)?
 }
 
 fn tcp(a: &mut Attempt, ip: Ipv4Addr) -> io::Result<Fd> {
