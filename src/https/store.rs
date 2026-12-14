@@ -62,7 +62,14 @@ fn save(root: &Path, value: &[u8]) -> io::Result<()> {
     let tmp = root.join("session.tmp");
     let live = root.join("session.bin");
     let prev = root.join("session.prev");
-    let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    // Switch std treats create and exclusive-create as independent flags and
+    // a non-appending handle may write only within the file's declared size.
+    let mut file = OpenOptions::new()
+        .create(true)
+        .create_new(true)
+        .write(true)
+        .open(&tmp)?;
+    file.set_len(6 + value.len() as u64)?;
     file.write_all(b"SSC1")?;
     file.write_all(&(value.len() as u16).to_be_bytes())?;
     file.write_all(value)?;
