@@ -154,9 +154,16 @@ mod tests {
         // Full v0.1.1 envelope and its single-segment Zstd frame for one byte.
         let eden = [5,1,192,0,2,1,0,1,1,192,0,2,2,0,2,4,0,0,0,0,10,
                     0x28,0xb5,0x2f,0xfd,0x20,1,9,0,0,42];
-        for (profile, other) in [(Profile::Eden, Profile::OpenSmash), (Profile::OpenSmash, Profile::Eden)] {
-            let mut expected = eden;
-            expected[15] = profile as u8;
+        let mut default = [0; 31];
+        assert_eq!(route.encode(&[42], &mut default), Some(eden.len()));
+        assert_eq!(default, eden);
+        assert_eq!(Profile::default(), Profile::Eden);
+        let mut opensmash = eden;
+        opensmash[15] = 3;
+        for (profile, other, expected) in [
+            (Profile::Eden, Profile::OpenSmash, eden),
+            (Profile::OpenSmash, Profile::Eden, opensmash),
+        ] {
             let mut buf = [0;31];
             assert_eq!(route.encode_for(profile, &[42], &mut buf), Some(expected.len()));
             assert_eq!(buf, expected);
