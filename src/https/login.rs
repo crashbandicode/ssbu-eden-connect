@@ -328,6 +328,7 @@ impl Login {
 
     /// Uses the same grant and clock as entry. Persist a rotated credential
     /// before requesting another ticket for this session.
+    #[cfg(any(target_os = "switch", test))]
     pub(crate) fn refresh_lobby(
         &mut self, elapsed: u64, unix: i64, key: &[u8],
         mut exchange: impl FnMut(bool, &Scratch) -> io::Result<Response>,
@@ -341,6 +342,7 @@ impl Login {
         Ok(())
     }
 
+    #[cfg(any(target_os = "switch", test))]
     pub(crate) fn ticket_for(&self, visit: Visit) -> Option<&super::official::Ticket> {
         self.session.cached_ticket().filter(|_| self.owner == Some(visit))
     }

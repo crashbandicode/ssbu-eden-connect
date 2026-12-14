@@ -367,13 +367,13 @@ impl Connection {
 
     pub fn endpoint(&self) -> SocketAddrV4 { self.endpoint }
 
-    pub(crate) fn renewal_due(&mut self, now: u64) -> bool {
+    pub fn renewal_due(&mut self, now: u64) -> bool {
         if !self.admitted() || now < self.renew_at { return false; }
         self.renew_at = now.saturating_add(60_000);
         true
     }
 
-    pub(crate) fn replace_ticket(&mut self, ticket: &[u8], remaining_ms: u64, now: u64) -> io::Result<()> {
+    pub fn replace_ticket(&mut self, ticket: &[u8], remaining_ms: u64, now: u64) -> io::Result<()> {
         if ticket.is_empty() || ticket.len() > MAX_TICKET || remaining_ms == 0 {
             return Err(io::ErrorKind::InvalidData.into());
         }
