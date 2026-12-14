@@ -82,6 +82,15 @@ mod tests {
         assert!(matches!(store.load(&root), Err(e) if e.kind() == io::ErrorKind::Unsupported));
         assert!(store.rotated(&root, 0, b"synthetic-replacement").is_err());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        let before = store.generation();
+        store.clear(&root).unwrap();
+        assert_ne!(before, store.generation());
+        let staged = root.join("session.tmp");
+        fs::write(&staged, b"unprotected").unwrap();
+        store.refused(&root, before).unwrap();
+        assert!(staged.exists());
+        store.refused(&root, store.generation()).unwrap();
+        assert!(!staged.exists());
         fs::remove_dir(root).unwrap();
     }
 }
