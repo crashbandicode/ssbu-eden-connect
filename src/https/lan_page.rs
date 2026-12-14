@@ -108,7 +108,8 @@ fn retry<T>(
     loop {
         check()?;
         match op() {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            // Skyline std classifies every raw Switch errno as Uncategorized.
+            Err(e) if e.raw_os_error() == Some(11) || e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20))
             }
             other => return other,

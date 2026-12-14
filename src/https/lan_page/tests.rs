@@ -201,3 +201,18 @@ fn short_path_has_eight_unambiguous_letters() {
     assert_eq!(&short_path(&[0x01, 0x23, 0x45, 0x67]), b"/acdefhjk");
     assert_eq!(&short_path(&[0x89, 0xab, 0xcd, 0xef]), b"/mnprtvwx");
 }
+
+#[test]
+fn retry_handles_switch_eagain_and_propagates_other_socket_errors() {
+    let mut calls = 0;
+    let recv = || -> io::Result<()> {
+        calls += 1;
+        match calls {
+            1 => Err(io::Error::from_raw_os_error(11)), // SDK EAGAIN
+            2 => Err(io::Error::from_raw_os_error(9)),  // SDK EBADF
+            _ => panic!("terminal error was retried"),
+        }
+    };
+    assert_eq!(retry(recv, &|| Ok(())).unwrap_err().raw_os_error(), Some(9));
+    assert_eq!(calls, 2);
+}
