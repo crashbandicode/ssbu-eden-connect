@@ -225,6 +225,54 @@ impl Attempt {
         std::str::from_utf8(&self.state).unwrap()
     }
 
+    /// Decode a complete stock loopback return from either handoff.
+    pub(crate) fn discord_return_code(&self, raw: &[u8]) -> io::Result<Scratch> {
+        if self.proof.is_none() || raw.len() > HEAD_LIMIT {
+            return Err(invalid());
+        }
+        let prefix = self.callback_prefix();
+        let (target, query) = raw.split_at_checked(prefix.len()).ok_or_else(invalid)?;
+        // Consume all state bytes before deciding, even for a mismatch at the first byte.
+        let mut difference = 0;
+        for (actual, expected) in target.iter().zip(prefix.bytes()) {
+            difference |= std::hint::black_box(actual ^ expected);
+        }
+        if difference != 0 {
+            return Err(invalid());
+        }
+        let encoded = query
+            .strip_prefix(b"?code=")
+            .filter(|code| {
+                !code.is_empty() && !code.iter().any(|b| matches!(b, b'&' | b'#' | b'?'))
+            })
+            .ok_or_else(invalid)?;
+        token_value(encoded)
+    }
+
+    pub(crate) fn redeem_code(
+        self,
+        code: &Scratch,
+        current: impl Fn() -> Option<(Visit, u64)>,
+        api_key: &[u8],
+        elapsed: u64,
+        https: impl FnOnce(&Scratch) -> io::Result<Response>,
+    ) -> io::Result<Completion> {
+        self.check(current())?;
+        let (verifier, _) = self.proof.as_ref().ok_or_else(invalid)?;
+        let session = Session::redeem(api_key, elapsed, code, verifier, https)?;
+        self.complete(session, current())
+    }
+
+    fn complete(&self, session: Session, scope: Option<(Visit, u64)>) -> io::Result<Completion> {
+        self.check(scope)?;
+        Ok(Completion {
+            generation: self.generation,
+            visit: self.visit,
+            deadline: self.deadline,
+            session,
+        })
+    }
+
     /// Consume exactly one callback. The account owner checks the generation
     /// again before it installs the refreshed session.
     pub fn exchange(
@@ -240,27 +288,11 @@ impl Attempt {
             return Err(invalid());
         }
         let raw = last_url(ret.block, ret.url_offset, ret.url_length).ok_or_else(invalid)?;
-        let session = if let Some((verifier, _)) = &self.proof {
-            let prefix = self.callback_prefix();
-            let (target, query) = raw.split_at_checked(prefix.len()).ok_or_else(invalid)?;
-            // Consume all state bytes before deciding, even for a mismatch at the first byte.
-            let mut difference = 0;
-            for (actual, expected) in target.iter().zip(prefix.bytes()) {
-                difference |= std::hint::black_box(actual ^ expected);
-            }
-            if difference != 0 {
-                return Err(invalid());
-            }
-            let encoded = query
-                .strip_prefix(b"?code=")
-                .filter(|code| {
-                    !code.is_empty() && !code.iter().any(|b| matches!(b, b'&' | b'#' | b'?'))
-                })
-                .ok_or_else(invalid)?;
-            let code = token_value(encoded)?;
-            self.check(current())?;
-            Session::redeem(api_key, elapsed, &code, verifier, https)?
-        } else {
+        if self.proof.is_some() {
+            let code = self.discord_return_code(raw)?;
+            return self.redeem_code(&code, current, api_key, elapsed, https);
+        }
+        let session = {
             let f = callback_fields(raw);
             if !f.complete
                 || f.target != Some(self.callback_prefix().as_bytes())
@@ -274,13 +306,7 @@ impl Attempt {
             session.refresh(api_key, elapsed, https)?;
             session
         };
-        self.check(current())?;
-        Ok(Completion {
-            generation: self.generation,
-            visit: self.visit,
-            deadline: self.deadline,
-            session,
-        })
+        self.complete(session, current())
     }
 }
 

@@ -447,3 +447,26 @@ fn csrng_requires_a_complete_success_reply() {
         assert!(entropy_reply(&bad).is_err());
     }
 }
+
+#[test]
+fn second_device_return_uses_the_reviewed_discord_grant() {
+    let mut login = Login::default();
+    let attempt = discord_attempt(&mut login);
+    let target = attempt.callback_prefix();
+    for bad in [format!("{target}?code=x?y"), format!("{target}0?code=x"),
+                format!("{target}?refresh_token=x")] {
+        assert!(attempt.discord_return_code(bad.as_bytes()).is_err());
+    }
+    let url = format!("{target}?code=Case%2B%252a");
+    let code = attempt.discord_return_code(url.as_bytes()).unwrap();
+    assert_eq!(code.bytes(), b"Case+%2a");
+    let completion = attempt.redeem_code(&code, || login.scope(Some(visit(1))), KEY, 0, |req| {
+        assert!(req.bytes().ends_with(br#"{"auth_code":"Case+%2a","code_verifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"}"#));
+        reply(200, GRANT)
+    }).unwrap();
+    login.install(completion, Some(visit(1))).unwrap();
+    let cancelled = discord_attempt(&mut login);
+    login.sign_out();
+    assert!(cancelled.redeem_code(&code, || login.scope(Some(visit(1))), KEY, 0,
+        |_| panic!("cancelled return reached HTTPS")).is_err());
+}
