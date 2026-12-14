@@ -96,8 +96,8 @@ pub(super) fn run(a: &Attempt) -> Outcome {
         return out;
     }
     let mut random = [0u8; 18];
-    unsafe {
-        skyline::nn::os::GenerateRandomBytes(random.as_mut_ptr().cast(), 18);
+    if crate::entropy::fill(&mut random).is_err() {
+        return out;
     }
     let port = 49152 + (u16::from_le_bytes([random[16], random[17]]) & 0x3fff);
     if !super::sdk::closed_callback_port(port) {

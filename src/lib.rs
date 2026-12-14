@@ -1,3 +1,5 @@
+#[cfg(any(test, target_os = "switch"))]
+mod entropy;
 pub mod https;
 pub mod model;
 pub mod ldn;

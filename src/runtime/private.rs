@@ -44,12 +44,10 @@ pub(super) struct Private {
     keeps: [u64; 8],
 }
 impl Private {
-    pub fn new(socket: Udp, to: Option<SocketAddrV4>, port: u16, nick: &str) -> Self {
+    pub fn new(socket: Udp, to: Option<SocketAddrV4>, port: u16, nick: &str) -> Result<Box<Self>, &'static str> {
         let room = if let Some(server) = to {
             let mut nonce = [0; 8];
-            unsafe {
-                skyline::nn::os::GenerateRandomBytes(nonce.as_mut_ptr(), 8);
-            }
+            crate::entropy::fill(&mut nonce).map_err(|_| "entropy_error")?;
             Room::guest(server, nonce, relay::name(nick))
         } else {
             Room::host(relay::name(nick))
@@ -67,7 +65,7 @@ impl Private {
             super::room_status::lan_address().unwrap_or(Ipv4Addr::UNSPECIFIED),
             u16::from_be(addr.sin_port),
         );
-        Self {
+        Ok(Box::new(Self {
             socket,
             room,
             port,
@@ -79,7 +77,7 @@ impl Private {
             hosting: None,
             next_advert: 0,
             keeps: [0; 8],
-        }
+        }))
     }
     fn now(&self) -> u64 {
         self.clock.elapsed().as_millis() as u64

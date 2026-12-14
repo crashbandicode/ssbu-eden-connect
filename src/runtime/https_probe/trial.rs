@@ -71,19 +71,15 @@ impl Trial {
             return;
         }
         // 24 state bytes, 2 port bytes, and a disjoint 32-byte PKCE verifier seed.
-        let mut random = [0u8; https::login::TRIAL_RANDOM_BYTES];
-        if provider == Provider::Discord {
-            if let Err(error) = sdk::trial_entropy(&mut random) {
-                https::wipe(&mut random);
-                BUSY.store(false, Ordering::Release);
-                let _ = File::create(FILE).and_then(|log| {
-                    row(&log, format_args!("stage=entropy ok=0 rc={}", error.raw_os_error().unwrap_or(0)))
-                });
-                self.message = Some("Sign-in trial ended");
-                return;
-            }
-        } else {
-            unsafe { skyline::nn::os::GenerateRandomBytes(random.as_mut_ptr(), 26) };
+        let mut random = [0u8; 24 + 2 + 32];
+        let size = if provider == Provider::Discord { random.len() } else { 26 };
+        if let Err(error) = crate::entropy::fill(&mut random[..size]) {
+            BUSY.store(false, Ordering::Release);
+            let _ = File::create(FILE).and_then(|log| {
+                row(&log, format_args!("stage=entropy ok=0 rc={}", error.raw_os_error().unwrap_or(0)))
+            });
+            self.message = Some("Sign-in trial ended");
+            return;
         }
         let port = 49152 + (u16::from_le_bytes([random[24], random[25]]) & 0x3fff);
         let mut attempt = self.login.begin(visit, port, *random.first_chunk().unwrap());

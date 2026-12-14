@@ -348,10 +348,10 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
             *session=Some(Session::AccountVisit { sign_in: match cmd { Command::SignIn(p)=>Some(p), _=>None } });
             return;
         }
-        Command::PrivateJoin(to) => open(0, Some(to), session).map(|s|
-            Session::Private(Box::new(private::Private::new(s, Some(to), 0, nick)))),
-        Command::PrivateHost(port) => open(port, None, session).map(|s|
-            Session::Private(Box::new(private::Private::new(s, None, port, nick)))),
+        Command::PrivateJoin(to) => open(0, Some(to), session)
+            .and_then(|s| private::Private::new(s, Some(to), 0, nick)).map(Session::Private),
+        Command::PrivateHost(port) => open(port, None, session)
+            .and_then(|s| private::Private::new(s, None, port, nick)).map(Session::Private),
         Command::Join(to, pw) => open(0, Some(to), session).and_then(|s| {
             event("join");
             let mut guest = Client::new(s, to, nick, pw)?;
@@ -551,7 +551,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                         remember(|last| {last.join = Some(*to);last.join_profile=profile;});
                                     }
                                     Session::Host(server,port)=>{
-                                        server.socket_mut().3 = Some(public_address::Probe::new());
+                                        server.socket_mut().3 = public_address::Probe::new();
                                         remember(|last| {last.host_port = *port;last.host_profile=profile;last.host_seats=server.seats();});
                                         event(&format!("hosting port={port} nick={nick} fake_ip={ip} members=1"));
                                     }
