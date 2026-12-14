@@ -204,14 +204,63 @@ impl<R: Read> Input<R> {
     }
 }
 
+fn token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn after_token(bytes: &[u8]) -> io::Result<&[u8]> {
+    let n = bytes.iter().take_while(|&&b| token_byte(b)).count();
+    if n == 0 {
+        Err(invalid())
+    } else {
+        Ok(&bytes[n..])
+    }
+}
+
+fn chunk_size(line: &[u8]) -> io::Result<usize> {
+    // These are the only control bytes permitted in extension whitespace or quoted text.
+    if line.iter().any(|&b| (b < 32 && b != b'\t') || b == 127) {
+        return Err(invalid());
+    }
+    let digits = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    let (hex, mut rest) = line.split_at(digits);
+    let size = usize::from_str_radix(std::str::from_utf8(hex).map_err(|_| invalid())?, 16)
+        .map_err(|_| invalid())?;
+    while !rest.is_empty() {
+        let name = rest
+            .trim_ascii_start()
+            .strip_prefix(b";")
+            .ok_or_else(invalid)?;
+        rest = after_token(name.trim_ascii_start())?;
+        if let Some(value) = rest.trim_ascii_start().strip_prefix(b"=") {
+            let value = value.trim_ascii_start();
+            if let Some(quoted) = value.strip_prefix(b"\x22") {
+                let mut chars = quoted.iter();
+                loop {
+                    match chars.next() {
+                        Some(b'"') => break,
+                        Some(b'\\') => {
+                            chars.next().ok_or_else(invalid)?;
+                        }
+                        Some(_) => {}
+                        None => return Err(invalid()),
+                    }
+                }
+                rest = chars.as_slice();
+            } else {
+                rest = after_token(value)?;
+            }
+        }
+    }
+    Ok(size)
+}
+
 fn field(line: &[u8]) -> io::Result<(&[u8], &[u8])> {
     let i = line.iter().position(|&b| b == b':').ok_or_else(invalid)?;
     let name = &line[..i];
     let val = &line[i + 1..];
     if name.is_empty()
-        || !name
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+        || !name.iter().all(|&b| token_byte(b))
         || val.iter().any(|&b| b == 127 || (b < 32 && b != 9))
     {
         return Err(invalid());
@@ -300,16 +349,7 @@ pub fn response(reader: impl Read) -> io::Result<Response> {
         input.copy(&mut body, n)?;
     } else if chunked {
         loop {
-            let size = input.line(&mut line, &mut budget)?;
-            let digits = size.split(|&b| b == b';').next().unwrap_or_default();
-            if digits.is_empty()
-                || !digits.iter().all(u8::is_ascii_hexdigit)
-                || size.iter().any(|&b| b < 32 || b == 127)
-            {
-                return Err(invalid());
-            }
-            let n = usize::from_str_radix(std::str::from_utf8(digits).unwrap(), 16)
-                .map_err(|_| invalid())?;
+            let n = chunk_size(input.line(&mut line, &mut budget)?)?;
             if n == 0 {
                 break;
             }

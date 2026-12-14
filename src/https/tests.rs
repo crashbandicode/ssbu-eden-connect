@@ -134,3 +134,35 @@ fn reports_forgejo_see_other_as_the_response() {
     assert_eq!(not_modified.status, 304);
     assert!(not_modified.body.bytes().is_empty());
 }
+
+#[test]
+fn malformed_chunk_extensions_do_not_publish_a_body() {
+    fn wire(extension: &[u8]) -> Vec<u8> {
+        [
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1".as_slice(),
+            extension,
+            b"\r\nx\r\n0\r\n\r\n",
+        ]
+        .concat()
+    }
+    let valid = wire(b" ; flag; key = \"quote:\\\";tab:\t\";other=ok");
+    for result in [response(valid.as_slice()), response(Bytewise(&valid))] {
+        assert_eq!(result.unwrap().body.bytes(), b"x");
+    }
+    for ext in [
+        b";".as_slice(),
+        b";;a",
+        b";=a",
+        b";a=",
+        b";a=b c",
+        b";a=\"open",
+        b";a=\"x\\",
+        b";a=\"x\"y",
+        b";a=\"bad\x7f\"",
+    ] {
+        let invalid = wire(ext);
+        for result in [response(invalid.as_slice()), response(Bytewise(&invalid))] {
+            assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidData));
+        }
+    }
+}
