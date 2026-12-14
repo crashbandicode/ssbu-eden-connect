@@ -58,8 +58,13 @@ pub fn select<S, R: Read>(
     }
     let service = InternalService::parse(config.bytes())?;
     let vector = measured_vector(config.bytes())?;
+    let identity = json::field(config.bytes(), "install_identity")?
+        .map(|field| super::identity::Install::from_config(field.as_bytes(), &nick))
+        .transpose()?;
     if mode() != OnlineMode::Internal(visit) {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    Ok(service.admit(visit, nonce, nick, &vector))
+    let mut relay = service.admit(visit, nonce, nick, &vector);
+    relay.identity = identity;
+    Ok(relay)
 }

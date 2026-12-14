@@ -109,7 +109,7 @@ mod tests {
     fn dashboard_actions() {
         assert!(matches!(ROOM_FIELDS, [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit]));
         let requests = FormRequests::new();
-        for action in [Action::AccountForm, Action::Players, Action::JoinForm, Action::HostForm, Action::PrivateJoin, Action::PrivateHost] {
+        for action in [Action::AccountForm, Action::Players, Action::JoinForm, Action::HostForm, Action::PrivateJoin, Action::PrivateHost, Action::OpenSmashMenu, Action::InternalOnline] {
             assert!(requests.post(2,action));
             assert_eq!(requests.take(),Some((2,action as u8)));
         }
@@ -128,7 +128,7 @@ mod tests {
             assert!(!requests.keyboard_owns_input(1));
         }
         for page in [Page::Native, Page::Button, Page::Menu, Page::Private,
-                     Page::Returning, Page::Departing] {
+                     Page::InternalOnline, Page::Returning, Page::Departing] {
             assert!(!page.has_keyboard());
         }
     }

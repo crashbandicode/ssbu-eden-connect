@@ -96,6 +96,7 @@ impl InternalService {
             visit,
             connection: Some(official::Connection::internal(frame, self.endpoint)),
             streams: Vec::new(),
+            identity: None,
         }
     }
 }
@@ -104,6 +105,7 @@ pub struct NativeRelay<S> {
     visit: Visit,
     connection: Option<official::Connection>,
     streams: Vec<(i32, S)>,
+    identity: Option<identity::Install>,
 }
 
 impl<S> NativeRelay<S> {
@@ -112,6 +114,7 @@ impl<S> NativeRelay<S> {
     }
 
     fn retire(&mut self) {
+        self.identity = None;
         self.streams.clear();
         self.connection = None;
     }
@@ -249,6 +252,7 @@ impl<S: Read + Write> NativeRelay<S> {
 }
 
 mod datagrams;
+mod identity;
 pub mod developer;
 
 #[cfg(test)]

@@ -369,3 +369,59 @@ fn developer_selection_requires_current_visit_and_measured_vector() {
     confirm(&mut relay);
     assert!(relay.confirmed(mode(), 4).unwrap());
 }
+
+#[test]
+fn native_cache_load_is_atomic_and_bound_to_an_admitted_installation() {
+    let current = OnlineMode::Internal(visit(2));
+    let nickname = super::super::name("Seat");
+    let mut contents = [0xab; 160];
+    let mut length = usize::MAX;
+    let install = |id: &str| identity::Install::from_config(id.as_bytes(), &nickname);
+    for bad in [
+        r#""1234567890ABCDE0""#,
+        r#""1234567890abcdef0""#,
+        r#""12""#,
+        "null",
+    ] {
+        assert!(install(bad).is_err());
+    }
+    let mut relay = session::<()>();
+    welcome(&mut relay);
+    confirm(&mut relay);
+    assert!(relay
+        .load_account_cache(current, 4, &mut contents, &mut length)
+        .is_err());
+    let fixture = r#""0123456789abcdef""#;
+    let mut relay = session::<()>();
+    relay.identity = Some(install(fixture).unwrap());
+    welcome(&mut relay);
+    assert!(relay
+        .load_account_cache(current, 2, &mut contents, &mut length)
+        .is_err());
+    confirm(&mut relay);
+    let expected = [
+        b"ssbu-port.1.".as_slice(),
+        &fixture.as_bytes()[1..17],
+        b".Seat",
+    ]
+    .concat();
+    assert!(relay
+        .load_account_cache(current, 4, &mut contents[..expected.len()], &mut length)
+        .is_err());
+    assert!(contents.iter().all(|b| *b == 0xab) && length == usize::MAX);
+    relay
+        .load_account_cache(current, 4, &mut contents, &mut length)
+        .unwrap();
+    assert!(length == expected.len() && contents[..length] == expected);
+    assert!(contents[length] == 0 && contents[length + 1] == 0xab);
+    contents.fill(0xab);
+    assert!(relay
+        .load_account_cache(
+            OnlineMode::OfficialRooms(visit(2)),
+            5,
+            &mut contents,
+            &mut length
+        )
+        .is_err());
+    assert!(relay.identity.is_none() && contents.iter().all(|b| *b == 0xab));
+}
