@@ -200,11 +200,10 @@ fn run(
             web_attempt.check()?;
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let in_list = || {
-            web_attempt.check()?;
-            (list_tick() > armed_at).then_some(()).ok_or_else(|| io::ErrorKind::Interrupted.into())
-        };
-        in_list()?;
+        // The same list drops input readiness during each native rescan.
+        // After entry the visit and attempt own the FD; Create/Connect
+        // cancels the attempt before the game can publish a room.
+        web_attempt.check()?;
         let authorize = launch.bytes().strip_suffix(&[0]).ok_or(io::ErrorKind::InvalidData)?;
         let mut seed = [0; 4];
         crate::entropy::fill(&mut seed)?;
@@ -214,7 +213,7 @@ fn run(
         let returned = sdk::listen(addr).and_then(|listener| {
             https::lan_page::receive(
                 addr, listener, std::str::from_utf8(&path).unwrap(), authorize,
-                in_list, set_line, |raw| a.discord_return_code(raw),
+                || web_attempt.check(), set_line, |raw| a.discord_return_code(raw),
             )
         });
         https::wipe(&mut path);
