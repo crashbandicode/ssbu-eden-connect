@@ -212,12 +212,7 @@ impl Attempt {
         }
         let prefix = self.callback_prefix();
         let (target, query) = raw.split_at_checked(prefix.len()).ok_or_else(invalid)?;
-        // Consume all state bytes before deciding, even for a mismatch at the first byte.
-        let mut difference = 0;
-        for (actual, expected) in target.iter().zip(prefix.bytes()) {
-            difference |= std::hint::black_box(actual ^ expected);
-        }
-        if difference != 0 {
+        if !super::same_target(target, prefix.as_bytes()) {
             return Err(invalid());
         }
         let encoded = query

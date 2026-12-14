@@ -22,6 +22,10 @@ pub(super) fn valid(serial: u64) -> bool {
     serial == SERIAL.load(Ordering::Acquire)
 }
 
+pub(in crate::runtime) fn cancel_attempt() {
+    SERIAL.fetch_add(1, Ordering::AcqRel);
+}
+
 #[derive(Default)]
 pub(in crate::runtime) struct Trial {
     login: Login,
@@ -33,7 +37,7 @@ impl Trial {
         self.message.unwrap_or("Opening sign-in")
     }
     pub(in crate::runtime) fn sign_out(&mut self) {
-        SERIAL.fetch_add(1, Ordering::AcqRel);
+        cancel_attempt();
         self.login.sign_out();
         self.message = Some("Signed out");
     }
@@ -191,11 +195,24 @@ fn run(
         entropy?;
         let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, text);
         web_attempt.check()?;
+        // The outer Local Wireless parent also owns Waiting and gameplay.
+        // Wait for a Rooms List frame from this attempt before opening a socket.
+        use super::super::dashboard::{list_tick, tick};
+        let armed_at = tick();
+        while list_tick() <= armed_at {
+            web_attempt.check()?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let in_list = || {
+            web_attempt.check()?;
+            (list_tick() > armed_at).then_some(()).ok_or_else(|| io::ErrorKind::Interrupted.into())
+        };
+        in_list()?;
         let addr = SocketAddrV4::new(lan, port);
         let returned = https::lan_page::receive(
             addr, sdk::listen(addr)?, std::str::from_utf8(&path).unwrap(),
             launch.bytes().strip_suffix(&[0]).ok_or(io::ErrorKind::InvalidData)?,
-            || web_attempt.check(), set_line, |raw| a.discord_return_code(raw),
+            in_list, set_line, |raw| a.discord_return_code(raw),
         );
         https::wipe(&mut path);
         set_line("Finishing sign-in");

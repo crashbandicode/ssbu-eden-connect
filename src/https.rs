@@ -16,6 +16,19 @@ fn invalid() -> io::Error {
     io::Error::from(io::ErrorKind::InvalidData)
 }
 
+// Both callback endpoints include a secret path. Consume each byte of an
+// equal-length target even when the first character differs.
+fn same_target(actual: &[u8], expected: &[u8]) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    let mut difference = 0;
+    for (&a, &b) in actual.iter().zip(expected) {
+        difference |= std::hint::black_box(a ^ b);
+    }
+    difference == 0
+}
+
 pub(crate) fn wipe(bytes: &mut [u8]) {
     for byte in bytes {
         // Scratch can contain authentication material in a later caller.

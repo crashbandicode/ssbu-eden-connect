@@ -48,7 +48,7 @@ fn request<R: Read>(
         })
         .ok_or_else(invalid)?;
     let post = method == b"POST";
-    if (!post && method != b"GET") || target != path.as_bytes() {
+    if (!post && method != b"GET") || !super::same_target(target, path.as_bytes()) {
         return Err(invalid());
     }
     let (mut host, mut origin, mut plain, mut length) = (false, false, false, None);

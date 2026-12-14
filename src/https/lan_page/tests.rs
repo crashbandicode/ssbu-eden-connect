@@ -19,6 +19,10 @@ fn lan_page_http_contract() {
     for (first, headers, ok) in [
         ("GET /owned", "", true),
         ("GET /wrong", "", false),
+        ("GET /Owned", "", false),
+        ("GET /owneD", "", false),
+        ("GET /owned?x", "", false),
+        ("GET /owned/extra", "", false),
         ("POST /owned", post, true),
         ("POST /owned", "", false),
         (
@@ -81,7 +85,7 @@ fn lan_page_http_contract() {
 
 #[test]
 fn lan_page_socket_lifetime() {
-    for scenario in ["submit", "retry", "limit", "cancel", "partial"] {
+    for scenario in ["submit", "retry", "limit", "cancel", "partial", "slow", "lost-during-post"] {
         let (display, shown) = mpsc::channel();
         let active = Arc::new(AtomicBool::new(true));
         let live = active.clone();
@@ -160,8 +164,16 @@ fn lan_page_socket_lifetime() {
             }
             job.join().unwrap()
         } else {
-            if scenario == "partial" {
+            if matches!(scenario, "partial" | "slow") {
                 peer.write_all(b"GET /owned HTTP/1.1\r\nHo").unwrap();
+            }
+            if scenario == "slow" {
+                // A slow connection loses the socket after its four-second budget.
+                peer.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+                assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+            }
+            if scenario == "lost-during-post" {
+                write!(peer, "POST /owned HTTP/1.1\r\nHost: {authority}\r\nOrigin: http://{authority}\r\nContent-Type: text/plain\r\nContent-Length: 30\r\n\r\nresult=").unwrap();
             }
             active.store(false, Ordering::Release);
             job.join().unwrap()
