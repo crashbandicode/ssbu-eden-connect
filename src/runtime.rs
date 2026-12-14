@@ -123,7 +123,6 @@ impl Udp {
         if fd < 0 {
             return Err(socket_failure("socket", errno()));
         }
-        CONTROL_FAILED.store(false,Relaxed);
         let sock = Self(fd,visit,None,None);
         let a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
         if unsafe {
@@ -326,6 +325,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
         game::retire();
         if let Some(to) = to { room_status::publish(Status::Connecting(to)); }
         if let Some(mut old) = session.take() { old.leave(); }
+        CONTROL_FAILED.store(false,Relaxed);
         Ok(visit)
     };
     let open = |port,to,session: &mut Option<Session>| {
