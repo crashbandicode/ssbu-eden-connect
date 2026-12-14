@@ -97,7 +97,7 @@ pub(super) struct Editor {
     private:bool,
     official: Option<crate::relay::official::Choice>,
     profile: Profile,
-    applet: Option<Action>,
+    signin: Option<bool>,
     editing_account: bool,
     pub(super) trial: super::https_probe::Trial,
     account: Account,
@@ -126,7 +126,7 @@ impl Editor {
             Ok(None) => (Account::default(), "Choose Sign in"),
             Err(_) => (Account::default(), "Check account file"),
         };
-        Self {visit:0,submitted:false,hosting:false,applet:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),account,account_note,
+        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),account,account_note,
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None}
     }
     fn publish(&self, message: &'static str) {
@@ -214,14 +214,14 @@ impl Editor {
         erase(&mut self.password);
         self.visit = VISIT.load(Ordering::Acquire);
         self.submitted = false;
-        self.applet=None;
+        self.signin=None;
         self.official=None;
         self.private=matches!(command,Command::PrivateHost(_)|Command::PrivateJoin(_));
         let (host, ip, port, password) = match command {
             Command::PrivateJoin(to)=>(false,Some(*to.ip()),to.port(),""),
             Command::PrivateHost(port)=>(true,None,port,""),
             Command::OfficialJoin(region,code)=>{self.official=Some(region);(false,None,0,code)}
-            Command::ConsoleTest | Command::SignIn => unreachable!("handled before native entry"),
+            Command::SignIn {file} => { self.signin=Some(file); (false,None,0,"") },
             Command::Leave => { dispatch(Command::Leave); return; }
             Command::Host(port, password, default) => {
                 self.seats=last_session().map_or(default, |last|last.host_seats);
@@ -254,11 +254,8 @@ impl Editor {
         if self.submitted {
             if let Some(entered) = std::num::NonZeroU64::new(ENTERED.swap(0, Ordering::AcqRel)) {
                 if super::local_scene::MODE.permits(Some(entered)) && visit == VISIT.load(Ordering::Acquire) {
-                    if let Some(action) = self.applet.take() {
-                        dispatch(match action {
-                            Action::SignIn => Command::SignIn,
-                            _ => Command::ConsoleTest,
-                        },Profile::Eden);
+                    if let Some(file) = self.signin.take() {
+                        dispatch(Command::SignIn {file},Profile::Eden);
                     } else if let Some(region) = self.official {
                         dispatch(Command::OfficialJoin(region, &self.password), Profile::OpenSmash);
                     } else if self.private {
@@ -309,7 +306,7 @@ impl Editor {
                 self.publish(self.account_note);
             }
             n if self.editing_account && n==Action::SignIn as u8 => {
-                self.applet=Some(Action::SignIn);
+                self.signin=Some(false);
                 self.submitted=true;
                 SUBMITTED.store(visit,Ordering::Release);
             }
@@ -331,12 +328,8 @@ impl Editor {
             n if n==Action::Address as u8 && !self.hosting =>self.edit(Field::Address),
             n if n==Action::Port as u8 =>self.edit(Field::Port),
             n if n==Action::Password as u8 =>self.edit(Field::Password),
-            n if n==Action::ConsoleTest as u8 => {
-                self.applet=Some(Action::ConsoleTest); self.submitted=true;
-                SUBMITTED.store(visit,Ordering::Release);
-            }
             n if n==Action::Submit as u8 => {
-                self.applet=None;
+                self.signin=None;
                 if self.official.is_some() {
                     if self.password.len()!=32 || !self.password.bytes().all(|b|b.is_ascii_hexdigit()) {
                         self.publish("Use a 32-digit private hex code"); return;

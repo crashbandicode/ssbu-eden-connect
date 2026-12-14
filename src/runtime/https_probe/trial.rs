@@ -1,4 +1,4 @@
-//! Operator-only real account trial. The room worker owns the visit and the
+//! OpenSmash account session. The room worker owns the visit and the
 //! authenticated session. The sign-in worker owns the LAN listener and HTTPS calls.
 use super::{current, sdk, Attempt, BUSY};
 use crate::https::{
@@ -22,7 +22,6 @@ use std::{
 pub(in crate::runtime) const LAN_MESSAGE: &str = "Opening LAN sign-in";
 const STORE: &str = "sd:/ultimate/smash-switch-connect/opensmash";
 type Saved = Arc<Mutex<https::store::Store>>;
-const FILE: &str = "sd:/ultimate/smash-switch-connect/login-trial.txt";
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 pub(super) fn serial() -> u64 {
     SERIAL.load(Ordering::Acquire)
@@ -41,7 +40,7 @@ pub(in crate::runtime) fn cancel_and_is_busy() -> bool {
 pub(in crate::runtime) struct Trial {
     login: Login,
     saved: Saved,
-    job: Option<JoinHandle<io::Result<(Completion, File)>>>,
+    job: Option<JoinHandle<io::Result<Completion>>>,
     message: Option<&'static str>,
     region: super::regional::Worker,
 }
@@ -75,7 +74,7 @@ impl Trial {
         -> Result<Option<Box<crate::runtime::private::Private>>, &'static str> {
         match *stage {
             0 => {
-                self.start(true);
+                self.start(true, false);
                 *stage = 1;
             }
             1 if self.job.is_none() => {
@@ -108,27 +107,11 @@ impl Trial {
         }
         if self.job.as_ref().is_some_and(|job| job.is_finished()) {
             let outcome = self.job.take().unwrap().join().ok().and_then(Result::ok);
-            let ok = outcome.is_some_and(|(grant, log)| {
-                let installed = self.login.install(grant, current()).is_ok();
-                if row(
-                    &log,
-                    format_args!("stage=session installed={}", u8::from(installed)),
-                )
-                .is_err()
-                {
-                    self.login.sign_out();
-                    return false;
-                }
-                installed
-            });
-            self.message = Some(if ok {
-                "Signed in · trial complete"
-            } else {
-                "Sign-in trial ended"
-            });
+            let ok=outcome.is_some_and(|grant| self.login.install(grant,current()).is_ok());
+            self.message=Some(if ok { "Signed in" } else { "Sign-in ended" });
         }
     }
-    pub(in crate::runtime) fn start(&mut self, require_saved: bool) {
+    pub(in crate::runtime) fn start(&mut self, require_saved: bool, file: bool) {
         self.leave_region();
         let Some(visit) = current() else { return };
         if self.job.is_some() || BUSY.swap(true, Ordering::AcqRel) {
@@ -155,18 +138,9 @@ impl Trial {
         }
         // 24 state bytes and two independent port bytes.
         let mut random = [0u8; 24 + 2];
-        if let Err(error) = crate::entropy::fill(&mut random) {
+        if crate::entropy::fill(&mut random).is_err() {
             BUSY.store(false, Ordering::Release);
-            let _ = File::create(FILE).and_then(|log| {
-                row(
-                    &log,
-                    format_args!(
-                        "stage=entropy ok=0 rc={}",
-                        error.raw_os_error().unwrap_or(0)
-                    ),
-                )
-            });
-            self.message = Some("Sign-in trial ended");
+            self.message = Some("Random source unavailable");
             return;
         }
         let port = 49152 + (u16::from_le_bytes([random[24], random[25]]) & 0x3fff);
@@ -177,7 +151,7 @@ impl Trial {
         let (_, generation) = self.login.scope(Some(visit)).unwrap();
         let serial = SERIAL.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let job = std::thread::Builder::new()
-            .name("ssc-account-trial".into())
+            .name("ssc-account".into())
             .stack_size(96 * 1024)
             .spawn(move || {
                 let result = attempt.and_then(|a| {
@@ -190,7 +164,7 @@ impl Trial {
                         SavedAttempt {
                             saved,
                             generation: store_generation,
-                            initial,
+                            initial, file,
                         },
                     )
                 });
@@ -212,13 +186,6 @@ impl Trial {
             }
         }
     }
-}
-
-// Only literals and bounded numeric observations reach the trial file. Commit
-// each stage before crossing the service boundary in case Smash exits.
-fn row(mut file: &File, args: std::fmt::Arguments<'_>) -> io::Result<()> {
-    writeln!(file, "{args}")?;
-    file.sync_all()
 }
 
 fn request(
@@ -245,6 +212,7 @@ struct SavedAttempt {
     saved: Saved,
     generation: u64,
     initial: Option<Scratch>,
+    file: bool,
 }
 
 fn run(
@@ -254,9 +222,7 @@ fn run(
     generation: u64,
     serial: u64,
     mut storage: SavedAttempt,
-) -> io::Result<(Completion, File)> {
-    let log = File::create(FILE)?;
-    row(&log, format_args!("stage=visit"))?;
+) -> io::Result<Completion> {
     let mut budget = Attempt::new(visit, 600);
     budget.trial_serial = Some(serial);
     let deadline = Some(a.deadline);
@@ -266,7 +232,6 @@ fn run(
     let started = Instant::now();
     let launch = a.launcher_url();
     let exchange = |stage: &str, q: &Scratch| {
-        row(&log, format_args!("stage={stage}"))?;
         let result = request(visit, serial, q, deadline);
         if stage == "refresh" && result.as_ref().is_ok_and(|r| matches!(r.status, 400 | 401)) {
             storage
@@ -275,20 +240,13 @@ fn run(
                 .unwrap()
                 .refused(Path::new(STORE), storage.generation)?;
         }
-        row(
-            &log,
-            format_args!(
-                "stage={} http={}",
-                stage,
-                result.as_ref().map_or(0, |r| r.status)
-            ),
-        )?;
         result
     };
     let token = if let Some(token) = storage.initial.take() {
         token
+    } else if storage.file {
+        file_handoff(&a, &budget, &launch)?
     } else {
-        row(&log, format_args!("stage=lan"))?;
         let lan = super::super::room_status::lan_address()
             .filter(|ip| ip.is_private() || ip.is_link_local())
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
@@ -325,14 +283,6 @@ fn run(
         });
         https::wipe(&mut path);
         set_line("Finishing sign-in");
-        row(
-            &log,
-            format_args!(
-                "stage=callback valid={} elapsed={}",
-                u8::from(returned.is_ok()),
-                started.elapsed().as_secs()
-            ),
-        )?;
         returned?
     };
     let grant = a.redeem_saving(
@@ -349,16 +299,11 @@ fn run(
                 .rotated(Path::new(STORE), storage.generation, new)
         },
     );
-    row(
-        &log,
-        format_args!("stage=refresh ok={}", u8::from(grant.is_ok())),
-    )?;
     let mut grant = grant?;
     // Switch std::SystemTime::now discards the SDK result and can return the epoch.
     let mut unix = skyline::nn::time::PosixTime::default();
     let rc = skyline::nn::time::StandardUserSystemClock::GetCurrentTime(&mut unix);
     if rc != 0 {
-        row(&log, format_args!("stage=clock rc={rc:08x}"))?;
         return Err(io::Error::from_raw_os_error(rc as i32));
     }
     grant.trial_checks(
@@ -367,8 +312,38 @@ fn run(
         i64::try_from(unix.time).map_err(|_| io::ErrorKind::InvalidData)?,
         scope,
         |step, q| exchange(step.name(), q),
-        |s, ok| row(&log, format_args!("stage={} ok={}", s.name(), u8::from(ok))),
+        |_, _| Ok(()),
     )?;
     budget.check()?;
-    Ok((grant, log))
+    Ok(grant)
+}
+
+// The owned runner provisions a private directory (0700) and empty link file
+// (0600). Only the explicit command-file action enters this handoff. The
+// launcher URL carries the attempt state, never a token. The browser return
+// uses exactly the same single-use validator as the LAN form.
+fn file_handoff(a: &https::login::Attempt, budget:&Attempt, launch:&Scratch) -> io::Result<Scratch> {
+    use std::fs;
+    const LINK:&str = "sd:/ultimate/smash-switch-connect/operator/sign-in-link";
+    const RETURN:&str = "sd:/ultimate/smash-switch-connect/operator/sign-in-return";
+    fn remove(path:&str)->io::Result<()> {
+        match fs::remove_file(path) { Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()), result=>result }
+    }
+    struct Cleanup;
+    impl Drop for Cleanup {fn drop(&mut self){let _=remove(RETURN); let _=remove(LINK);}}
+    remove(RETURN)?;
+    let _cleanup=Cleanup;
+    let mut link=fs::OpenOptions::new().write(true).open(LINK)?;
+    link.set_len(launch.bytes().len() as u64)?;
+    link.write_all(launch.bytes())?; link.sync_all()?; drop(link);
+    loop {
+        budget.check()?;
+        if Path::new(RETURN).try_exists()? {
+            let result=Scratch::read_limited(&mut File::open(RETURN)?,https::HEAD_LIMIT+1);
+            remove(RETURN)?;
+            budget.check()?;
+            return a.launcher_return(result?.bytes());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
 }

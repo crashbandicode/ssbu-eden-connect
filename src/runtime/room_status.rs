@@ -12,7 +12,6 @@ pub(super) enum Status {
     Connected(SocketAddrV4, Occupancy, Profile),
     Hosting(super::public_address::Address, u16, Occupancy, Profile),
     Account(&'static str),
-    ConsoleTest(u16),
     Left,
     Failed(&'static str),
 }
@@ -33,7 +32,6 @@ pub(super) fn publish(value: Status) {
         Status::Hosting(super::public_address::Address::Pending, port, n, p) => format!("Hosting on port {port} · {} {n}", p.name()),
         Status::Hosting(super::public_address::Address::Unavailable, port, n, p) => format!("Public IP: unavailable · {port} · {} {n}", p.name()),
         Status::Account(message) => message.into(),
-        Status::ConsoleTest(bits) => String::from_utf8(super::https_probe::summary_for(bits).to_vec()).unwrap(),
         Status::Left => "Left the room".into(),
         Status::Failed(reason) => match reason {
             // restriction: LW-SCOPE

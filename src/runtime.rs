@@ -247,7 +247,7 @@ fn event(msg: &str) {
 }
 enum Session {
     OfficialEntry { region: crate::relay::official::Choice, code: String, stage: u8 },
-    AccountVisit { sign_in: bool },
+    AccountVisit { file: bool },
     Private(Box<private::Private>),
     Guest(Client<Udp>,SocketAddrV4),
     Host(crate::server::Server<Udp>,u16),
@@ -257,7 +257,7 @@ impl Session {
         match self { Self::OfficialEntry { .. }=>State::Connecting, Self::AccountVisit { .. }=>State::Joined(crate::server::HOST_IP.into()), Self::Private(p)=>p.room.state,Self::Guest(c,_)=>c.state,Self::Host(..)=>State::Joined(crate::server::HOST_IP.into()) }
     }
     fn socket(&mut self) -> &mut Udp {
-        match self {Self::OfficialEntry { .. }|Self::AccountVisit { .. }=>unreachable!("no room socket in console test"),Self::Private(p)=>&mut p.socket,Self::Guest(c,_)=>c.socket_mut(),Self::Host(s,_)=>s.socket_mut()}
+        match self {Self::OfficialEntry { .. }|Self::AccountVisit { .. }=>unreachable!("no room socket during account entry"),Self::Private(p)=>&mut p.socket,Self::Guest(c,_)=>c.socket_mut(),Self::Host(s,_)=>s.socket_mut()}
     }
     fn end_visit(mut self) {
         use crate::closing::{Closing,Role};
@@ -354,11 +354,11 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
             *session = Some(Session::OfficialEntry { region, code:code.to_owned(), stage:0 });
             return;
         }
-        Command::ConsoleTest | Command::SignIn => {
+        Command::SignIn {file} => {
             let visit=match prepare(None,session) {Ok(v)=>v,Err(reason)=>{room_error(reason);return;}};
             local_scene::bind(visit);
             *new_host=true;
-            *session=Some(Session::AccountVisit { sign_in: matches!(cmd, Command::SignIn) });
+            *session=Some(Session::AccountVisit {file});
             return;
         }
         Command::PrivateJoin(to) => open(0, Some(to), session)
@@ -564,8 +564,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                 editor::release_native();
                                 match c {
                                     Session::OfficialEntry { .. }=>unreachable!(),
-                                    Session::AccountVisit { sign_in: true } => editor.trial.start(false),
-                                    Session::AccountVisit { sign_in: false } => https_probe::start(),
+                                    Session::AccountVisit {file} => editor.trial.start(false, *file),
                                     Session::Private(p)=>{
                                         if p.room.region().is_some(){event("official relay admitted");}
                                         else if let Some(to)=p.room.server(){remember(|last|last.private_join=Some(to));event("private relay joined");}
@@ -597,8 +596,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if failure.is_none() && matches!(state,State::Joined(_)) {
                 room_status::publish(match c {
                     Session::OfficialEntry { .. }=>unreachable!(),
-                    Session::AccountVisit { sign_in: true } => Status::Account(editor.trial.message()),
-                    Session::AccountVisit { sign_in: false } => Status::ConsoleTest(https_probe::bits()),
+                    Session::AccountVisit { .. } => Status::Account(editor.trial.message()),
                     Session::Private(p) if p.room.is_official()=>Status::Account("Official private lobby"),
                     Session::Private(p)=>match p.room.server(){
                         Some(to)=>Status::Connected(to,model::Occupancy { members:p.room.members(), capacity:8 },profile),

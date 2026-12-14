@@ -42,8 +42,6 @@ unsafe extern "C" {
     fn verify(c: *mut Connection, flags: u32) -> u32;
     #[link_name = "_ZN2nn3ssl10Connection9SetIoModeENS1_6IoModeE"]
     fn io_mode(c: *mut Connection, mode: u32) -> u32;
-    #[link_name = "_ZN2nn3ssl10Connection18GetVerifyCertErrorEPNS_6ResultE"]
-    fn verify_error(c: *mut Connection, detail: *mut u32) -> u32;
     #[link_name = "_ZN2nn3ssl10Connection11DoHandshakeEv"]
     fn handshake(c: *mut Connection) -> u32;
     #[link_name = "_ZN2nn3ssl10Connection4ReadEPcPij"]
@@ -221,12 +219,11 @@ impl std::io::Write for Fd {
 
 fn tcp(a: &mut Attempt, addr: SocketAddrV4) -> io::Result<Fd> {
     a.check()?;
-    a.stage = "socket";
+
     let owner = nonblocking(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) })?;
     let raw = owner.0;
     let addr = native(addr);
     unsafe {
-        a.stage = "connect";
         a.check()?;
         if libc::connect(
             raw,
@@ -288,14 +285,12 @@ impl Stream<'_> {
         }
     }
     pub(super) fn send(&mut self, mut bytes: &[u8]) -> io::Result<()> {
-        self.attempt.stage = "write";
         while !bytes.is_empty() {
             let mut n = 0;
             self.retry(|c| unsafe { write(c, bytes.as_ptr(), &mut n, bytes.len() as u32) })?;
             if n <= 0 || n as usize > bytes.len() {
                 return Err(io::ErrorKind::WriteZero.into());
             }
-            self.attempt.written += n as usize;
             bytes = &bytes[n as usize..];
         }
         Ok(())
@@ -303,7 +298,6 @@ impl Stream<'_> {
 }
 impl Read for Stream<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.attempt.stage = "read";
         let mut n = 0;
         self.retry(|c| unsafe { read(c, buf.as_mut_ptr(), &mut n, buf.len() as u32) })?;
         if n < 0 || n as usize > buf.len() {
@@ -320,9 +314,9 @@ pub(super) fn exchange<T>(
     body: impl FnOnce(&mut Stream<'_>) -> io::Result<T>,
 ) -> io::Result<T> {
     let fd = tcp(a, target)?;
-    a.connected = true;
+
     a.check()?;
-    a.stage = "initialize";
+
     let rc = unsafe { initialize() };
     // This guard outlives the context and connection, including every early return.
     let _ssl_reference = SslReference;
@@ -338,45 +332,34 @@ pub(super) fn exchange<T>(
     unsafe {
         construct_context(&mut session.ctx);
         construct_connection(&mut session.conn);
-        a.stage = "context";
+
         sdk(create_context(&mut session.ctx, 1 << 5 | 1 << 6))?; // TLS 1.2 and 1.3 only
         session.context_live = true;
-        a.stage = "connection";
+
         sdk(create_connection(&mut session.conn, &mut session.ctx))?;
         session.connection_live = true;
         let c = &mut session.conn;
-        a.stage = "fd_ownership";
+
         sdk(set_option(c, 0, true))?; // DoNotCloseSocket before SetSocketDescriptor
-        a.stage = "bind_fd";
+
         sdk(set_fd(c, fd.0))?;
-        a.stage = "hostname";
         sdk(set_host(
             c,
             name.as_ptr().cast(),
             name.to_bytes_with_nul().len() as u32,
         ))?;
-        a.stage = "verify_options";
         sdk(verify(c, 1 | 2 | 4))?; // trusted chain, DNS identity and certificate dates
-        a.stage = "nonblocking";
+
         sdk(io_mode(c, 2))?;
     }
-    a.stage = "handshake";
+
     let mut stream = Stream {
         conn: &mut session.conn,
         attempt: a,
     };
-    if let Err(error) = stream.retry(|c| unsafe { handshake(c) }) {
-        if error.raw_os_error().is_some() {
-            let mut detail = 0;
-            if unsafe { verify_error(stream.conn, &mut detail) } == 0 {
-                stream.attempt.cert_error = detail;
-            }
-        }
-        return Err(error);
-    }
-    stream.attempt.handshake_ok = true;
+    stream.retry(|c| unsafe { handshake(c) })?;
     stream.attempt.check()?;
-    stream.attempt.stage = "verified";
+
     let result = body(&mut stream)?;
     stream.attempt.check()?;
     Ok(result)

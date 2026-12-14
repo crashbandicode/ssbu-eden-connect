@@ -44,12 +44,13 @@ impl std::fmt::Display for Occupancy {
     }
 }
 
-pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str, RoomSeats), PrivateHost(u16), PrivateJoin(SocketAddrV4), OfficialJoin(crate::relay::official::Choice, &'a str), #[cfg(target_os="switch")] ConsoleTest, #[cfg(target_os="switch")] SignIn, Leave }
+pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str, RoomSeats), PrivateHost(u16), PrivateJoin(SocketAddrV4), OfficialJoin(crate::relay::official::Choice, &'a str), SignIn { file: bool }, Leave }
 
 pub fn command(text: &str) -> Option<Command<'_>> {
     let text = text.strip_suffix('\n').unwrap_or(text);
     let text = text.strip_suffix('\r').unwrap_or(text);
     if text.contains(['\n', '\r', '\0']) { return None; }
+    if text == "signin-file" { return Some(Command::SignIn { file: true }); }
     if text == "leave" { return Some(Command::Leave); }
     let (verb, tail) = text.split_once(' ')?;
     if verb == "official-join" {
@@ -168,5 +169,15 @@ mod tests {
         let mut roster=vec![3]; roster.extend([0;8]); roster.extend(8u32.to_be_bytes()); roster.extend([0;2+8+4]);
         assert_eq!(reply(&roster),Some(Reply::Roster(Occupancy { members: 0, capacity: 8 }))); assert_eq!(reply(&[2,192,168,1,2]),Some(Reply::Joined(Ipv4Addr::new(192,168,1,2))));
         roster.pop(); assert_eq!(reply(&roster),None);
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn file_sign_in_has_no_arguments() {
+    assert!(matches!(command("signin-file\r\n"), Some(Command::SignIn { file: true })));
+    for invalid in ["signin-file ", "signin-file /path", "signin-file\nleave"] {
+        assert!(command(invalid).is_none());
     }
 }

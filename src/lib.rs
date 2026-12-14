@@ -41,6 +41,3 @@ mod stun;
 #[cfg(any(test, target_os = "switch"))]
 mod form_input;
 pub mod relay;
-
-#[cfg(any(test, target_os = "switch"))]
-mod console_fixture;
