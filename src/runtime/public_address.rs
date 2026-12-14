@@ -1,6 +1,6 @@
 //! Only the room worker touches the bound UDP socket. The SDK hostname lookup
 //! can block, so at most one resolver job runs across all host visits.
-use super::{libc, local_scene, nn, Socket, Udp};
+use super::{libc, local_scene, Socket, Udp};
 use crate::stun;
 use std::ffi::CStr;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -21,10 +21,10 @@ pub(super) struct Probe {
 }
 
 impl Probe {
-    pub fn new() -> Self {
+    pub fn new() -> Option<Self> {
         let mut ids = [[0; 12]; 2];
-        unsafe { nn::os::GenerateRandomBytes(ids.as_mut_ptr().cast(), std::mem::size_of_val(&ids) as u64); }
-        Self { started: Instant::now(), attempted: None, targets: [None; 2], ids, address: Address::Pending }
+        crate::entropy::fill(ids.as_flattened_mut()).ok()?;
+        Some(Self { started: Instant::now(), attempted: None, targets: [None; 2], ids, address: Address::Pending })
     }
 
     pub fn receive(&mut self, from: SocketAddrV4, bytes: &[u8]) -> bool {
