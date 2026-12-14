@@ -106,6 +106,10 @@ impl Session {
         let body = refresh_body(old.refresh.bytes());
         let request = request_with_auth(ORIGIN, REFRESH, Some(body.bytes()), Some((key, None)))?;
         let reply = self.checked(exchange(&request)?)?;
+        // A successful exchange can consume the old refresh token even if
+        // the replacement body is malformed. Never replay it after that.
+        let previous = self.tokens.take();
+        let cached_ticket = self.ticket.take();
         let access = json::string(required(reply.bytes(), "access_token")?)?;
         let refresh = json::string(required(reply.bytes(), "refresh_token")?)?;
         token(access.bytes())?;
@@ -114,8 +118,7 @@ impl Session {
         if user_id.bytes().is_empty() || user_id.bytes().len() > 2048 {
             return Err(invalid());
         }
-        if self
-            .tokens
+        if previous
             .as_ref()
             .and_then(|t| t.grant.as_ref())
             .is_some_and(|g| g.user_id.bytes() != user_id.bytes())
@@ -139,6 +142,7 @@ impl Session {
                 refresh_at: now + lifetime.saturating_sub(60),
             }),
         });
+        self.ticket = cached_ticket;
         Ok(())
     }
 
@@ -217,9 +221,13 @@ impl Session {
                 .and_then(|raw| Ticket::parse(raw, id, unix))
             {
                 Ok(ticket) => self.ticket = Some(ticket),
-                Err(error) => {
+                Err(_) => {
+                    // Approved 03:46Z: a partial signed ticket cannot authorize JOIN.
                     *self = Self::default();
-                    return Err(error);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Signed out: invalid lobby ticket",
+                    ));
                 }
             }
         }

@@ -143,6 +143,7 @@ fn malformed_and_oversized() {
     assert!(s
         .refresh(KEY, 0, |_| reply(200, &GRANT.replace("120", "null"), 1))
         .is_err());
+    assert!(s.signed_out());
     assert!(response(b"HTTP/1.1 200 OK\r\nContent-Length: 65537\r\n\r\n".as_slice()).is_err());
     for raw in [
         "".to_owned(),
@@ -151,9 +152,11 @@ fn malformed_and_oversized() {
         RAW.replace("4000", "150"),
     ] {
         let mut s = signed();
-        assert!(s
+        let error = s
             .ticket(KEY, 0, 150, |_| reply(200, &format!("\"{raw}\""), 1))
-            .is_err());
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "Signed out: invalid lobby ticket");
         assert!(s.signed_out());
         assert!(s.ticket(KEY, 0, 151, |_| panic!("signed out")).is_err());
     }
