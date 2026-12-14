@@ -7,3 +7,4 @@
 | KEYBOARD | Entry uses the native software keyboard. If its worker or applet cannot open, the form reports the failure and preserves the field. | Normal keyboard path ruling, 2026-12-12 23:50 UTC |
 | PRIVATE-MIGRATION | Losing the upstream host ends the local match room. Private LDN migration is unavailable in Eden rooms. | Post-match host-loss ruling, 2026-12-13 |
 | ROOM-ADMISSION | Join reports the room host's admission decision, including a ban. | Accepted private room protocol plan and phase 1 admission proof |
+| OFFICIAL-OFFLINE | Account sign-in and official region access are unavailable in the offline review build. | Route C login foundation and review scope, 2026-12-14. A real-account trial requires separate authorization. |

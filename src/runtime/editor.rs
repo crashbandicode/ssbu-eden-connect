@@ -278,6 +278,7 @@ impl Editor {
             }
             n if n==Action::SignIn as u8 && self.editing_account => {
                 // The real account origin and applet launch await the operator's trial.
+                // restriction: OFFICIAL-OFFLINE
                 self.publish(if self.login.signed_in() {"Signed in"} else {"Browser sign-in unavailable"});
             }
             n if n==Action::SignOut as u8 && self.editing_account => {
