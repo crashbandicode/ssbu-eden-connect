@@ -199,7 +199,8 @@ pub fn response(reader: impl Read) -> io::Result<Response> {
         .unwrap()
         .parse()
         .map_err(|_| invalid())?;
-    if !(200..600).contains(&status) || (300..400).contains(&status) {
+    // A redirect is a final response. Only report its status; Location never starts a request.
+    if !(200..600).contains(&status) {
         return Err(invalid());
     }
     let mut length = None;
@@ -218,7 +219,7 @@ pub fn response(reader: impl Read) -> io::Result<Response> {
                 .map_err(|_| invalid())?
                 .parse::<usize>()
                 .map_err(|_| invalid())?;
-            if n > BODY_LIMIT {
+            if n > BODY_LIMIT && status != 304 {
                 return Err(invalid());
             }
             length = Some(n);
@@ -235,6 +236,13 @@ pub fn response(reader: impl Read) -> io::Result<Response> {
     }
     if chunked && length.is_some() {
         return Err(invalid());
+    }
+    if status == 304 {
+        // Content-Length on Not Modified describes the selected representation.
+        return Ok(Response {
+            status,
+            body: Scratch::new(0),
+        });
     }
     if status == 204 {
         if chunked || length.unwrap_or(0) != 0 {

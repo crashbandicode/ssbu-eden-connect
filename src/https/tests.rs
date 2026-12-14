@@ -42,7 +42,6 @@ fn rejects_invalid_ambiguous_or_unbounded_frames() {
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 4\r\n\r\n",
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nXx\r\n0\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n",
-        "HTTP/1.1 302 Found\r\nLocation: /other\r\n\r\n",
     ] {
         assert!(response(invalid.as_bytes()).is_err());
     }
@@ -114,4 +113,24 @@ fn wiped_bytes_and_stale_completion() {
         first.check(Some(first), Instant::now()).unwrap_err().kind(),
         ErrorKind::TimedOut
     );
+}
+
+#[test]
+fn reports_forgejo_see_other_as_the_response() {
+    // First successful SDK read was 284 bytes and began with this status.
+    // The fixture uses local header values; no server cookies or page content.
+    let header = b"HTTP/1.1 303 See Other\r\nCache-Control: no-cache\r\nLocation: /elsewhere\r\nContent-Length: 5\r\nX-Padding: ";
+    let end = b"\r\n\r\nhello";
+    let mut wire = header.to_vec();
+    wire.resize(284 - end.len(), b'a');
+    wire.extend_from_slice(end);
+    for parsed in [response(wire.as_slice()), response(Bytewise(&wire))] {
+        let response = parsed.unwrap();
+        assert_eq!(response.status, 303);
+        assert_eq!(response.body.bytes(), b"hello");
+    }
+    let not_modified =
+        response(&b"HTTP/1.1 304 Not Modified\r\nContent-Length: 99999\r\n\r\n"[..]).unwrap();
+    assert_eq!(not_modified.status, 304);
+    assert!(not_modified.body.bytes().is_empty());
 }
