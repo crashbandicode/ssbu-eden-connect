@@ -12,7 +12,7 @@ use std::{
     net::SocketAddrV4,
     sync::atomic::{AtomicU64, Ordering},
     thread::JoinHandle,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 
 const FILE: &str = "sd:/ultimate/smash-switch-connect/login-trial.txt";
@@ -181,14 +181,17 @@ fn run(
         result
     })?;
     let mut grant = grant?;
-    let unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| io::ErrorKind::InvalidData)?
-        .as_secs();
+    // Switch std::SystemTime::now discards the SDK result and can return the epoch.
+    let mut unix = skyline::nn::time::PosixTime::default();
+    let rc = skyline::nn::time::StandardUserSystemClock::GetCurrentTime(&mut unix);
+    if rc != 0 {
+        row(&log, format_args!("stage=clock rc={rc:08x}"))?;
+        return Err(io::Error::from_raw_os_error(rc as i32));
+    }
     grant.trial_checks(
         official::PUBLIC_CLIENT_KEY,
         started.elapsed().as_secs(),
-        i64::try_from(unix).map_err(|_| io::ErrorKind::InvalidData)?,
+        i64::try_from(unix.time).map_err(|_| io::ErrorKind::InvalidData)?,
         scope,
         exchange,
         |s, ok| row(&log, format_args!("stage={} ok={}", s.name(), u8::from(ok))),
