@@ -20,6 +20,7 @@ struct Pending {
     join: RegionalJoin,
     start: Instant,
     lifetime: Duration,
+    armed_at: u64,
 }
 
 struct Active {
@@ -50,7 +51,7 @@ impl Worker {
         region: Region,
         code: &str,
     ) -> Result<&'static str, &'static str> {
-        if self.dns.is_some() || self.active.is_some() {
+        if self.pending.is_some() || self.dns.is_some() || self.active.is_some() {
             return Err("Official lobby already active");
         }
         let visit = current().ok_or("Sign in first")?;
@@ -62,34 +63,26 @@ impl Worker {
             return Err("Local Wireless ended");
         }
         let mut nonce = [0; 8];
+        // restriction: CODED-RELAY
         crate::entropy::fill(&mut nonce).map_err(|_| "Random source unavailable")?;
         let mut time = skyline::nn::time::PosixTime::default();
         if skyline::nn::time::StandardUserSystemClock::GetCurrentTime(&mut time) != 0 {
+            // restriction: CODED-RELAY
             return Err("Clock unavailable");
         }
+        // restriction: CODED-RELAY
         let unix = i64::try_from(time.time).map_err(|_| "Clock unavailable")?;
         let start = Instant::now();
         let (join, lifetime) = login
             .regional_join(visit, region, code, nonce, unix)
             .map_err(|_| "Valid lobby ticket required")?;
-        let host = CString::new(region.endpoint().0).unwrap();
-        self.dns = Some(
-            std::thread::Builder::new()
-                .name("ssc-regional-dns".into())
-                .stack_size(32 * 1024)
-                .spawn(move || {
-                    owns(visit, serial)
-                        .then(|| public_address::resolve(&host))
-                        .flatten()
-                })
-                .map_err(|_| "Region lookup unavailable")?,
-        );
         self.pending = Some(Pending {
             visit,
             serial,
             join,
             start,
             lifetime,
+            armed_at: crate::runtime::dashboard::tick(),
         });
         Ok("Joining private official lobby")
     }
@@ -118,6 +111,28 @@ impl Worker {
             self.pending = None;
             return Some("Regional lookup ended");
         }
+        if let Some(p) = &self.pending {
+            // As for sign-in, wait for a fresh native Rooms List frame from
+            // this selection. Transient rescans can finish on their own.
+            if self.dns.is_none() && crate::runtime::dashboard::list_tick() > p.armed_at {
+                let host = CString::new(p.join.region.endpoint().0).unwrap();
+                let (visit, serial) = (p.visit, p.serial);
+                match std::thread::Builder::new()
+                    .name("ssc-regional-dns".into())
+                    .stack_size(32 * 1024)
+                    .spawn(move || {
+                        owns(visit, serial)
+                            .then(|| public_address::resolve(&host))
+                            .flatten()
+                    }) {
+                    Ok(job) => self.dns = Some(job),
+                    Err(_) => {
+                        self.pending = None;
+                        return Some("Regional lookup failed");
+                    }
+                }
+            }
+        }
         if self.dns.as_ref().is_some_and(|dns| dns.is_finished()) {
             let ip = self.dns.take()?.join().ok().flatten();
             let p = self.pending.take()?;
@@ -144,6 +159,7 @@ impl Worker {
             };
             match open() {
                 Ok(active) => self.active = Some(active),
+                // restriction: CODED-RELAY
                 Err(_) => return Some("Regional socket unavailable"),
             }
         }
@@ -167,6 +183,7 @@ impl Worker {
                 if let Some(packet) = scratch.get(..n) {
                     a.connection
                         .receive(from, packet, now)
+                        // restriction: CODED-RELAY
                         .map_err(|_| "Official lobby refused admission")?;
                 }
             }
