@@ -134,7 +134,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
         show(status,on_form);
         if on_form {paint_text(status,match nav.page {
             Page::Menu => std::str::from_utf8(&test_line).unwrap(),
-            Page::Account => "Local account",
+            Page::Account => "Switch account",
             _ => "Not connected",
         },false);}
     }

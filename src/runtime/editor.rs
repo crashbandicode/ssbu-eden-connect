@@ -119,7 +119,7 @@ impl Editor {
         });
         let (account, account_note) = match loaded {
             Ok(Some(account)) => (account, "Account file ready"),
-            Ok(None) => (Account::default(), "Enter account details"),
+            Ok(None) => (Account::default(), "Choose Sign in"),
             Err(_) => (Account::default(), "Check account file"),
         };
         Self {visit:0,submitted:false,hosting:false,applet:None,private:false,profile:Profile::Eden,editing_account:false,trial:Default::default(),account,account_note,

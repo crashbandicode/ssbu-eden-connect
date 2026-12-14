@@ -24,7 +24,7 @@ pub(super) fn valid(serial: u64) -> bool {
 #[derive(Default)]
 pub(in crate::runtime) struct Trial {
     login: Login,
-    job: Option<JoinHandle<io::Result<Completion>>>,
+    job: Option<JoinHandle<io::Result<(Completion, File)>>>,
     message: Option<&'static str>,
 }
 impl Trial {
@@ -44,7 +44,14 @@ impl Trial {
         }
         if self.job.as_ref().is_some_and(|job| job.is_finished()) {
             let outcome = self.job.take().unwrap().join().ok().and_then(Result::ok);
-            let ok = outcome.is_some_and(|grant| self.login.install(grant, current()).is_ok());
+            let ok = outcome.is_some_and(|(grant, log)| {
+                let installed = self.login.install(grant, current()).is_ok();
+                if row(&log, format_args!("stage=session installed={}", u8::from(installed))).is_err() {
+                    self.login.sign_out();
+                    return false;
+                }
+                installed
+            });
             self.message = Some(if ok {
                 "Signed in · trial complete"
             } else {
@@ -59,7 +66,7 @@ impl Trial {
             return;
         }
         let mut random = [0u8; 26];
-        unsafe { skyline::nn::os::GenerateRandomBytes(random.as_mut_ptr().cast(), random.len()) };
+        unsafe { skyline::nn::os::GenerateRandomBytes(random.as_mut_ptr().cast(), random.len() as u64) };
         let port = 49152 + (u16::from_le_bytes([random[24], random[25]]) & 0x3fff);
         let attempt = self
             .login
@@ -113,7 +120,7 @@ fn run(
     port: u16,
     generation: u64,
     serial: u64,
-) -> io::Result<Completion> {
+) -> io::Result<(Completion, File)> {
     let log = File::create(FILE)?;
     row(&log, format_args!("stage=visit"))?;
     let mut web_attempt = Attempt::new(visit, 600);
@@ -187,6 +194,5 @@ fn run(
         |s, ok| row(&log, format_args!("stage={} ok={}", s.name(), u8::from(ok))),
     )?;
     web_attempt.check()?;
-    row(&log, format_args!("stage=complete"))?;
-    Ok(grant)
+    Ok((grant, log))
 }
