@@ -6,6 +6,7 @@ mod keyboard;
 mod editor;
 mod local_scene;
 mod room_status;
+pub(crate) mod https_probe;
 mod public_address;
 mod private;
 use room_status::Status;

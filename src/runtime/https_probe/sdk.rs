@@ -1,0 +1,315 @@
+//! 13.0.5 nn::ssl C++ entry points. The SDK owns its SSL service objects.
+//! The caller keeps exclusive ownership of the TCP descriptor throughout.
+use super::super::{close_udp, errno, libc, native};
+use super::Attempt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    ffi::CStr,
+    io::{self, Read},
+    net::{Ipv4Addr, SocketAddrV4},
+    thread,
+    time::Duration,
+};
+
+#[repr(C)]
+struct Context(u64);
+#[repr(C)]
+struct Connection([u64; 5]);
+unsafe extern "C" {
+    #[link_name = "_ZN2nn3ssl10InitializeEv"]
+    fn initialize() -> u32;
+    #[link_name = "_ZN2nn3ssl7ContextC1Ev"]
+    fn construct_context(c: *mut Context);
+    #[link_name = "_ZN2nn3ssl7Context6CreateENS1_10SslVersionE"]
+    fn create_context(c: *mut Context, versions: u32) -> u32;
+    #[link_name = "_ZN2nn3ssl7Context7DestroyEv"]
+    fn destroy_context(c: *mut Context) -> u32;
+    #[link_name = "_ZN2nn3ssl7ContextD1Ev"]
+    fn destruct_context(c: *mut Context);
+    #[link_name = "_ZN2nn3ssl10ConnectionC1Ev"]
+    fn construct_connection(c: *mut Connection);
+    #[link_name = "_ZN2nn3ssl10Connection6CreateEPNS0_7ContextE"]
+    fn create_connection(c: *mut Connection, context: *mut Context) -> u32;
+    #[link_name = "_ZN2nn3ssl10Connection9SetOptionENS1_10OptionTypeEb"]
+    fn set_option(c: *mut Connection, option: u32, on: bool) -> u32;
+    #[link_name = "_ZN2nn3ssl10Connection19SetSocketDescriptorEi"]
+    fn set_fd(c: *mut Connection, fd: i32) -> u32;
+    #[link_name = "_ZN2nn3ssl10Connection11SetHostNameEPKcj"]
+    fn set_host(c: *mut Connection, name: *const i8, size: u32) -> u32;
+    #[link_name = "_ZN2nn3ssl10Connection15SetVerifyOptionENS1_12VerifyOptionE"]
+    fn verify(c: *mut Connection, flags: u32) -> u32;
+    #[link_name = "_ZN2nn3ssl10Connection9SetIoModeENS1_6IoModeE"]
+    fn io_mode(c: *mut Connection, mode: u32) -> u32;
+    #[link_name = "_ZN2nn3ssl10Connection11DoHandshakeEv"]
+    fn handshake(c: *mut Connection) -> u32;
+    #[link_name = "_ZN2nn3ssl10Connection4ReadEPcPij"]
+    fn read(c: *mut Connection, buf: *mut u8, count: *mut i32, len: u32) -> u32;
+    #[link_name = "_ZN2nn3ssl10Connection5WriteEPKcPij"]
+    fn write(c: *mut Connection, buf: *const u8, count: *mut i32, len: u32) -> u32;
+    #[link_name = "_ZN2nn3ssl10Connection7DestroyEv"]
+    fn destroy_connection(c: *mut Connection) -> u32;
+    #[link_name = "_ZN2nn3ssl10ConnectionD1Ev"]
+    fn destruct_connection(c: *mut Connection);
+}
+
+fn sdk(result: u32) -> io::Result<()> {
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(result as i32))
+    }
+}
+
+struct Fd(i32);
+impl Drop for Fd {
+    fn drop(&mut self) {
+        unsafe {
+            close_udp(self.0);
+        }
+    }
+}
+struct Session {
+    ctx: Context,
+    conn: Connection,
+    context_live: bool,
+    connection_live: bool,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        unsafe {
+            if self.connection_live {
+                destroy_connection(&mut self.conn);
+            }
+            destruct_connection(&mut self.conn);
+            if self.context_live {
+                destroy_context(&mut self.ctx);
+            }
+            destruct_context(&mut self.ctx);
+        }
+    }
+}
+
+fn lookup(name: &CStr) -> io::Result<Ipv4Addr> {
+    unsafe {
+        let mut hints: libc::addrinfo = std::mem::zeroed();
+        hints.ai_family = libc::AF_INET;
+        hints.ai_socktype = libc::SOCK_STREAM;
+        let mut res = std::ptr::null_mut();
+        let code = libc::getaddrinfo(name.as_ptr().cast(), std::ptr::null(), &hints, &mut res);
+        if code != 0 || res.is_null() {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
+        let entry = &*res;
+        let ip = if entry.ai_family == libc::AF_INET
+            && !entry.ai_addr.is_null()
+            && entry.ai_addrlen as usize >= size_of::<libc::sockaddr_in>()
+        {
+            Ok(Ipv4Addr::from(
+                (*entry.ai_addr.cast::<libc::sockaddr_in>())
+                    .sin_addr
+                    .s_addr
+                    .to_ne_bytes(),
+            ))
+        } else {
+            Err(io::ErrorKind::AddrNotAvailable.into())
+        };
+        libc::freeaddrinfo(res);
+        ip
+    }
+}
+
+const SLICE: Duration = Duration::from_millis(10);
+fn resolve(a: &Attempt, name: &'static CStr) -> io::Result<Ipv4Addr> {
+    // getaddrinfo is synchronous. An expired lookup may only free its own result.
+    static RESOLVING: AtomicBool = AtomicBool::new(false);
+    a.check()?;
+    if RESOLVING.swap(true, Ordering::AcqRel) {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let visit = a.visit;
+    let deadline = a.deadline;
+    if let Err(e) = thread::Builder::new()
+        .name("ssc-https-dns".into())
+        .stack_size(32 * 1024)
+        .spawn(move || {
+            let ip = visit
+                .check(super::current(), deadline)
+                .and_then(|_| lookup(name));
+            RESOLVING.store(false, Ordering::Release);
+            let _ = tx.send(ip);
+        })
+    {
+        RESOLVING.store(false, Ordering::Release);
+        return Err(e);
+    }
+    loop {
+        a.check()?;
+        match rx.recv_timeout(SLICE) {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (),
+            Err(_) => return Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+}
+
+fn tcp(a: &mut Attempt, ip: Ipv4Addr) -> io::Result<Fd> {
+    a.check()?;
+    a.stage = "socket";
+    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    if raw < 0 {
+        return Err(errno());
+    }
+    let owner = Fd(raw);
+    let addr = native(SocketAddrV4::new(ip, 443));
+    unsafe {
+        let flags = libc::fcntl(raw, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(errno());
+        }
+        a.stage = "connect";
+        a.check()?;
+        if libc::connect(
+            raw,
+            (&addr as *const libc::sockaddr_in).cast(),
+            size_of_val(&addr) as _,
+        ) == 0
+        {
+            return Ok(owner);
+        }
+        let e = errno();
+        if e.raw_os_error() != Some(libc::EINPROGRESS) && e.kind() != io::ErrorKind::WouldBlock {
+            return Err(e);
+        }
+        let mut p = libc::pollfd {
+            fd: raw,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        loop {
+            a.check()?;
+            match libc::poll(&mut p, 1, SLICE.as_millis() as i32) {
+                -1 => return Err(errno()),
+                0 => continue,
+                _ => break,
+            }
+        }
+        let mut code = 0i32;
+        let mut len = size_of_val(&code) as libc::socklen_t;
+        if libc::getsockopt(
+            raw,
+            libc::SOL_SOCKET,
+            libc::SO_ERROR,
+            (&mut code as *mut i32).cast(),
+            &mut len,
+        ) < 0
+        {
+            return Err(errno());
+        }
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code));
+        }
+    }
+    Ok(owner)
+}
+
+pub(super) struct Stream<'a> {
+    conn: &'a mut Connection,
+    attempt: &'a mut Attempt,
+}
+impl Stream<'_> {
+    fn retry(&mut self, mut op: impl FnMut(*mut Connection) -> u32) -> io::Result<()> {
+        loop {
+            self.attempt.check()?;
+            let rc = op(self.conn);
+            if rc != 0x1987b {
+                return sdk(rc);
+            }
+            thread::sleep(SLICE);
+        }
+    }
+    pub(super) fn send(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        self.attempt.stage = "write";
+        while !bytes.is_empty() {
+            let mut n = 0;
+            self.retry(|c| unsafe { write(c, bytes.as_ptr(), &mut n, bytes.len() as u32) })?;
+            if n <= 0 || n as usize > bytes.len() {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            self.attempt.written += n as usize;
+            bytes = &bytes[n as usize..];
+        }
+        Ok(())
+    }
+}
+impl Read for Stream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.attempt.stage = "read";
+        let mut n = 0;
+        self.retry(|c| unsafe { read(c, buf.as_mut_ptr(), &mut n, buf.len() as u32) })?;
+        if n < 0 || n as usize > buf.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(n as usize)
+    }
+}
+
+pub(super) fn exchange<T>(
+    a: &mut Attempt,
+    origin: &'static CStr,
+    name: &CStr,
+    body: impl FnOnce(&mut Stream<'_>) -> io::Result<T>,
+) -> io::Result<T> {
+    a.stage = "dns";
+    let ip = resolve(a, origin)?;
+    let fd = tcp(a, ip)?;
+    a.check()?;
+    a.stage = "initialize";
+    let rc = unsafe { initialize() };
+    // Process-wide, also used by the title. Never decrement another caller's init.
+    if rc != 0x1927b {
+        sdk(rc)?;
+    }
+    let mut session = Session {
+        ctx: Context(0),
+        conn: Connection([0; 5]),
+        context_live: false,
+        connection_live: false,
+    };
+    unsafe {
+        construct_context(&mut session.ctx);
+        construct_connection(&mut session.conn);
+        a.stage = "context";
+        sdk(create_context(&mut session.ctx, 1 << 5 | 1 << 6))?; // TLS 1.2 and 1.3 only
+        session.context_live = true;
+        a.stage = "connection";
+        sdk(create_connection(&mut session.conn, &mut session.ctx))?;
+        session.connection_live = true;
+        let c = &mut session.conn;
+        a.stage = "fd_ownership";
+        sdk(set_option(c, 0, true))?; // DoNotCloseSocket before SetSocketDescriptor
+        a.stage = "bind_fd";
+        sdk(set_fd(c, fd.0))?;
+        a.stage = "hostname";
+        sdk(set_host(
+            c,
+            name.as_ptr().cast(),
+            name.to_bytes_with_nul().len() as u32,
+        ))?;
+        a.stage = "verify_options";
+        sdk(verify(c, 1 | 2 | 4))?; // trusted chain, DNS identity and certificate dates
+        a.stage = "nonblocking";
+        sdk(io_mode(c, 2))?;
+    }
+    a.stage = "handshake";
+    let mut stream = Stream {
+        conn: &mut session.conn,
+        attempt: a,
+    };
+    stream.retry(|c| unsafe { handshake(c) })?;
+    stream.attempt.check()?;
+    stream.attempt.stage = "verified";
+    let result = body(&mut stream)?;
+    stream.attempt.check()?;
+    Ok(result)
+}
