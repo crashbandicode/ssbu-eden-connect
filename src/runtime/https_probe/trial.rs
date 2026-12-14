@@ -53,6 +53,7 @@ impl Trial {
         match self.saved.lock().unwrap().load(Path::new(STORE)) {
             Ok(Some(_)) => "Signed in",
             Ok(None) => "Choose Sign in",
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => "Secure sign-in storage unavailable",
             Err(_) => "Account storage error",
         }
     }
@@ -137,8 +138,8 @@ impl Trial {
             let mut store = saved.lock().unwrap();
             match store.load(Path::new(STORE)) {
                 Ok(token) => (token, store.generation()),
-                Err(_) => {
-                    self.message = Some("Account storage error");
+                Err(e) => {
+                    self.message = Some(if e.kind() == io::ErrorKind::Unsupported { "Secure sign-in storage unavailable" } else { "Account storage error" });
                     BUSY.store(false, Ordering::Release);
                     return;
                 }
