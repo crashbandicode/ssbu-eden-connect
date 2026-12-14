@@ -324,3 +324,67 @@ fn trial_reads_profile_then_ticket_once() {
         assert_eq!(checked.first(), Some(&(TrialStep::Profile, case == 0)));
     }
 }
+
+fn discord_attempt(login: &mut Login) -> Attempt {
+    let mut a = login.begin(visit(1), 53211, [0xa1; 24]).unwrap();
+    a.discord(
+        &[
+            116, 24, 223, 180, 151, 153, 224, 37, 79, 250, 96, 125, 216, 173, 187, 186, 22, 212,
+            37, 77, 105, 214, 191, 240, 91, 88, 5, 88, 83, 132, 141, 121,
+        ],
+        |v| {
+            assert_eq!(v, b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+            [
+                19, 211, 30, 150, 26, 26, 216, 236, 47, 22, 177, 12, 76, 152, 46, 8, 118, 168, 120,
+                173, 109, 241, 68, 86, 110, 225, 137, 74, 203, 112, 249, 195,
+            ]
+        },
+    );
+    a
+}
+
+#[test]
+fn direct_discord_pkce_exchange() {
+    let mut login = Login::default();
+    let a = discord_attempt(&mut login);
+    let prefix = a.callback_prefix();
+    assert_eq!(
+        prefix,
+        format!("http://127.0.0.1:53211/callback/{}", a.state())
+    );
+    assert_eq!(a.launcher_url().bytes(),format!("https://{}/auth/v1/authorize?provider=discord&redirect_to=http%3A%2F%2F127.0.0.1%3A53211%2Fcallback%2F{}&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=s256\0",crate::https::official::ORIGIN,a.state()).as_bytes());
+    let data = block(&format!("{prefix}?code=opaque%2Bvalue"));
+    let c = a.exchange(returned(&data),||login.scope(Some(visit(1))),KEY,0,|q| {
+        assert!(q.bytes().starts_with(b"POST /auth/v1/token?grant_type=pkce HTTP/1.1\r\n"));
+        assert!(q.bytes().ends_with(br#"{"auth_code":"opaque+value","code_verifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"}"#));
+        reply(200,GRANT)
+    }).unwrap();
+    login.install(c, Some(visit(1))).unwrap();
+    assert!(login.signed_in());
+}
+
+#[test]
+fn direct_callback_refusals() {
+    let mut login = Login::default();
+    for suffix in [
+        "?code=",
+        "?code=1&code=2",
+        "?code=x#f",
+        "?code=%00",
+        "?refresh_token=x",
+        "x?code=y",
+        "/next?code=z",
+    ] {
+        let a = discord_attempt(&mut login);
+        let data = block(&format!("{}{suffix}", a.callback_prefix()));
+        assert!(a
+            .exchange(
+                returned(&data),
+                || login.scope(Some(visit(1))),
+                KEY,
+                0,
+                |_| panic!("unexpected exchange")
+            )
+            .is_err());
+    }
+}

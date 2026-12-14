@@ -3,7 +3,7 @@
 use super::{current, sdk, web, Attempt, BUSY};
 use crate::https::{
     self,
-    login::{Completion, Login, TrialStep},
+    login::{Completion, Login, Provider},
     official, Response, Scratch, Visit,
 };
 use std::{
@@ -46,7 +46,12 @@ impl Trial {
             let outcome = self.job.take().unwrap().join().ok().and_then(Result::ok);
             let ok = outcome.is_some_and(|(grant, log)| {
                 let installed = self.login.install(grant, current()).is_ok();
-                if row(&log, format_args!("stage=session installed={}", u8::from(installed))).is_err() {
+                if row(
+                    &log,
+                    format_args!("stage=session installed={}", u8::from(installed)),
+                )
+                .is_err()
+                {
                     self.login.sign_out();
                     return false;
                 }
@@ -59,18 +64,39 @@ impl Trial {
             });
         }
     }
-    pub(in crate::runtime) fn start(&mut self) {
+    pub(in crate::runtime) fn start(&mut self, provider: Provider) {
         let Some(visit) = current() else { return };
         if self.job.is_some() || BUSY.swap(true, Ordering::AcqRel) {
             self.message = Some("Applet already active");
             return;
         }
         let mut random = [0u8; 26];
-        unsafe { skyline::nn::os::GenerateRandomBytes(random.as_mut_ptr().cast(), random.len() as u64) };
+        unsafe {
+            skyline::nn::os::GenerateRandomBytes(random.as_mut_ptr().cast(), random.len() as u64)
+        };
         let port = 49152 + (u16::from_le_bytes([random[24], random[25]]) & 0x3fff);
-        let attempt = self
+        let mut attempt = self
             .login
             .begin(visit, port, *random.first_chunk().unwrap());
+        if provider == Provider::Discord {
+            if let Ok(a) = &mut attempt {
+                let mut entropy = [0; 32];
+                unsafe { skyline::nn::os::GenerateRandomBytes(entropy.as_mut_ptr(), 32) };
+                a.discord(&entropy, |verifier| {
+                    let mut digest = [0; 32];
+                    unsafe {
+                        skyline::nn::crypto::GenerateSha256Hash(
+                            digest.as_mut_ptr(),
+                            32,
+                            verifier.as_ptr(),
+                            verifier.len() as u64,
+                        )
+                    };
+                    digest
+                });
+                https::wipe(&mut entropy);
+            }
+        }
         https::wipe(&mut random);
         let (_, generation) = self.login.scope(Some(visit)).unwrap();
         let serial = SERIAL.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
@@ -78,7 +104,8 @@ impl Trial {
             .name("ssc-account-trial".into())
             .stack_size(96 * 1024)
             .spawn(move || {
-                let result = attempt.and_then(|a| run(a, visit, port, generation, serial));
+                let result =
+                    attempt.and_then(|a| run(a, visit, port, generation, serial, provider));
                 BUSY.store(false, Ordering::Release);
                 result
             });
@@ -120,6 +147,7 @@ fn run(
     port: u16,
     generation: u64,
     serial: u64,
+    provider: Provider,
 ) -> io::Result<(Completion, File)> {
     let log = File::create(FILE)?;
     row(&log, format_args!("stage=visit"))?;
@@ -132,23 +160,32 @@ fn run(
     }
     let scope = || current().filter(|_| valid(serial)).map(|v| (v, generation));
     let started = Instant::now();
+    let direct = provider == Provider::Discord;
+    let grant_stage = if direct { "pkce" } else { "refresh" };
     let launch = a.launcher_url();
     let prefix = format!("{}\0", a.callback_prefix());
     row(
         &log,
-        format_args!("stage=browser origin=account.opensmashultimate.com"),
+        format_args!(
+            "stage=browser origin={}",
+            if direct {
+                official::ORIGIN
+            } else {
+                "account.opensmashultimate.com"
+            }
+        ),
     )?;
-    let exchange = |step: TrialStep, q: &Scratch| {
+    let exchange = |stage: &str, q: &Scratch| {
         row(
             &log,
-            format_args!("stage={} origin={}", step.name(), official::ORIGIN),
+            format_args!("stage={} origin={}", stage, official::ORIGIN),
         )?;
         let result = request(visit, serial, q);
         row(
             &log,
             format_args!(
                 "stage={} http={}",
-                step.name(),
+                stage,
                 result.as_ref().map_or(0, |r| r.status)
             ),
         )?;
@@ -166,7 +203,7 @@ fn run(
             |q| {
                 validated = true;
                 row(&log, format_args!("stage=callback valid=1"))?;
-                exchange(TrialStep::Refresh, q)
+                exchange(grant_stage, q)
             },
         );
         if !validated {
@@ -175,7 +212,7 @@ fn run(
         if validated {
             row(
                 &log,
-                format_args!("stage=refresh ok={}", u8::from(result.is_ok())),
+                format_args!("stage={} ok={}", grant_stage, u8::from(result.is_ok())),
             )?;
         }
         result
@@ -193,7 +230,7 @@ fn run(
         started.elapsed().as_secs(),
         i64::try_from(unix.time).map_err(|_| io::ErrorKind::InvalidData)?,
         scope,
-        exchange,
+        |step, q| exchange(step.name(), q),
         |s, ok| row(&log, format_args!("stage={} ok={}", s.name(), u8::from(ok))),
     )?;
     web_attempt.check()?;

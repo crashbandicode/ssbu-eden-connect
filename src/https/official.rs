@@ -12,7 +12,8 @@ use std::io::Write;
 pub const PUBLIC_CLIENT_KEY: &[u8] = b"sb_publishable_v5DkzLiVBpTnDMy6BdpI7A_rqZSSQWz";
 pub const SDK_ORIGIN: &std::ffi::CStr = c"gnufjvqwynxmudpgrded.supabase.co";
 pub const ORIGIN: &str = match std::str::from_utf8(SDK_ORIGIN.to_bytes()) {
-    Ok(name) => name, Err(_) => panic!("invalid SDK origin"),
+    Ok(name) => name,
+    Err(_) => panic!("invalid SDK origin"),
 };
 const REFRESH: &str = "/auth/v1/token?grant_type=refresh_token";
 const TICKET: &str = "/rest/v1/rpc/lobby_ticket";
@@ -64,14 +65,18 @@ fn token(s: &[u8]) -> io::Result<()> {
 fn refresh_body(s: &[u8]) -> Scratch {
     let mut out = Scratch::new(20 + 2 * s.len());
     out.0.extend_from_slice(br#"{"refresh_token":""#);
+    escaped(&mut out, s);
+    out.0.extend_from_slice(br#""}"#);
+    out
+}
+
+fn escaped(out: &mut Scratch, s: &[u8]) {
     for &b in s {
         if matches!(b, b'\\' | b'"') {
             out.0.push(b'\\');
         }
         out.0.push(b);
     }
-    out.0.extend_from_slice(br#""}"#);
-    out
 }
 
 impl Session {
@@ -122,7 +127,36 @@ impl Session {
     ) -> io::Result<()> {
         let old = self.tokens.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         let body = refresh_body(old.refresh.bytes());
-        let request = request_with_auth(ORIGIN, REFRESH, Some(body.bytes()), Some((key, None)))?;
+        self.exchange_grant(key, now, REFRESH, body, exchange)
+    }
+
+    pub(super) fn redeem(
+        key: &[u8],
+        now: u64,
+        code: &Scratch,
+        verifier: &Scratch,
+        exchange: impl FnOnce(&Scratch) -> io::Result<Response>,
+    ) -> io::Result<Self> {
+        let mut body = Scratch::new(64 + 2 * code.bytes().len() + verifier.bytes().len());
+        body.0.extend_from_slice(br#"{"auth_code":""#);
+        escaped(&mut body, code.bytes());
+        body.0.extend_from_slice(br#"","code_verifier":""#);
+        body.0.extend_from_slice(verifier.bytes());
+        body.0.extend_from_slice(br#""}"#);
+        let mut session = Self::default();
+        session.exchange_grant(key, now, "/auth/v1/token?grant_type=pkce", body, exchange)?;
+        Ok(session)
+    }
+
+    fn exchange_grant(
+        &mut self,
+        key: &[u8],
+        now: u64,
+        path: &str,
+        body: Scratch,
+        exchange: impl FnOnce(&Scratch) -> io::Result<Response>,
+    ) -> io::Result<()> {
+        let request = request_with_auth(ORIGIN, path, Some(body.bytes()), Some((key, None)))?;
         drop(body);
         // A transport error does not tell us whether the issuer rotated the
         // token. Keep it for an explicit retry; a parsed 400/401 signs out.

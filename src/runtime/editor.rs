@@ -216,7 +216,7 @@ impl Editor {
         let (host, ip, port, password) = match command {
             Command::PrivateJoin(to)=>(false,Some(*to.ip()),to.port(),""),
             Command::PrivateHost(port)=>(true,None,port,""),
-            Command::ConsoleTest | Command::SignIn => unreachable!("dashboard entry only"),
+            Command::ConsoleTest | Command::SignIn(_) => unreachable!("dashboard entry only"),
             Command::Leave => { dispatch(Command::Leave); return; }
             Command::Host(port, password, default) => {
                 self.seats=last_session().map_or(default, |last|last.host_seats);
@@ -250,7 +250,12 @@ impl Editor {
             if let Some(entered) = std::num::NonZeroU64::new(ENTERED.swap(0, Ordering::AcqRel)) {
                 if super::local_scene::MODE.permits(Some(entered)) && visit == VISIT.load(Ordering::Acquire) {
                     if let Some(action) = self.applet.take() {
-                        dispatch(if action==Action::SignIn {Command::SignIn} else {Command::ConsoleTest},Profile::Eden);
+                        use crate::https::login::Provider;
+                        dispatch(match action {
+                            Action::Discord => Command::SignIn(Provider::Discord),
+                            Action::SignIn => Command::SignIn(Provider::Launcher),
+                            _ => Command::ConsoleTest,
+                        },Profile::Eden);
                     } else if self.private {
                         if self.hosting {dispatch(Command::PrivateHost(self.port), Profile::OpenSmash);}
                         else if let Some(ip)=self.ip {dispatch(Command::PrivateJoin(SocketAddrV4::new(ip,self.port)),Profile::OpenSmash);}
@@ -287,8 +292,8 @@ impl Editor {
                 self.editing_account=true;
                 self.publish(self.account_note);
             }
-            n if n==Action::SignIn as u8 && self.editing_account => {
-                self.applet=Some(Action::SignIn);
+            n if self.editing_account && (n==Action::SignIn as u8 || n==Action::Discord as u8) => {
+                self.applet=Some(if n==Action::Discord as u8 {Action::Discord} else {Action::SignIn});
                 self.submitted=true;
                 SUBMITTED.store(visit,Ordering::Release);
             }

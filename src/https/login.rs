@@ -114,11 +114,31 @@ impl WebReturn<'_> {
     }
 }
 
+// RFC 7636 uses the URL-safe alphabet without trailing padding.
+fn base64url(input: &[u8; 32]) -> Scratch {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = Scratch::new(43);
+    for chunk in input.chunks(3) {
+        let n = u32::from_be_bytes([0, chunk[0], chunk[1], chunk.get(2).copied().unwrap_or(0)]);
+        for shift in [18, 12, 6, 0].into_iter().take(chunk.len() + 1) {
+            out.0.push(ABC[((n >> shift) & 63) as usize]);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    Launcher,
+    Discord,
+}
+
 pub struct Attempt {
     generation: u64,
     visit: Visit,
     deadline: Instant,
     state: [u8; 48],
+    proof: Option<(Scratch, Scratch)>,
     port: u16,
 }
 impl Drop for Attempt {
@@ -136,10 +156,35 @@ impl Attempt {
         )
     }
     pub fn callback_prefix(&self) -> String {
-        format!("http://127.0.0.1:{}/callback", self.port)
+        let mut prefix = format!("http://127.0.0.1:{}/callback", self.port);
+        if self.proof.is_some() {
+            prefix.push('/');
+            prefix.push_str(self.state());
+        }
+        prefix
     }
+    pub fn discord(&mut self, entropy: &[u8; 32], sha256: impl FnOnce(&[u8]) -> [u8; 32]) {
+        let verifier = base64url(entropy);
+        let challenge = base64url(&sha256(verifier.bytes()));
+        self.proof = Some((verifier, challenge));
+    }
+
     pub fn launcher_url(&self) -> Scratch {
         let port = self.port.to_string();
+        if let Some((_, challenge)) = &self.proof {
+            return Scratch::concat(&[
+                b"https://",
+                super::official::ORIGIN.as_bytes(),
+                b"/auth/v1/authorize?provider=discord&redirect_to=http%3A%2F%2F127.0.0.1%3A",
+                port.as_bytes(),
+                b"%2Fcallback%2F",
+                &self.state,
+                b"&code_challenge=",
+                challenge.bytes(),
+                b"&code_challenge_method=s256",
+                &[0],
+            ]);
+        }
         Scratch::concat(&[
             b"https://account.opensmashultimate.com/launcher?port=",
             port.as_bytes(),
@@ -168,16 +213,31 @@ impl Attempt {
             return Err(invalid());
         }
         let raw = last_url(ret.block, ret.url_offset, ret.url_length).ok_or_else(invalid)?;
-        let f = callback_fields(raw);
-        if !f.complete
-            || f.target != Some(self.callback_prefix().as_bytes())
-            || f.state != Some(&self.state)
-        {
-            return Err(invalid());
-        }
-        let mut session = Session::from_owned_refresh(token_value(f.token.ok_or_else(invalid)?)?)?;
-        self.check(current())?;
-        session.refresh(api_key, elapsed, https)?;
+        let session = if let Some((verifier, _)) = &self.proof {
+            let encoded = raw
+                .strip_prefix(self.callback_prefix().as_bytes())
+                .and_then(|q| q.strip_prefix(b"?code="))
+                .filter(|code| {
+                    !code.is_empty() && !code.iter().any(|b| matches!(b, b'&' | b'#' | b'?'))
+                })
+                .ok_or_else(invalid)?;
+            let code = token_value(encoded)?;
+            self.check(current())?;
+            Session::redeem(api_key, elapsed, &code, verifier, https)?
+        } else {
+            let f = callback_fields(raw);
+            if !f.complete
+                || f.target != Some(self.callback_prefix().as_bytes())
+                || f.state != Some(&self.state)
+            {
+                return Err(invalid());
+            }
+            let mut session =
+                Session::from_owned_refresh(token_value(f.token.ok_or_else(invalid)?)?)?;
+            self.check(current())?;
+            session.refresh(api_key, elapsed, https)?;
+            session
+        };
         self.check(current())?;
         Ok(Completion {
             generation: self.generation,
@@ -299,6 +359,7 @@ impl Login {
             visit,
             deadline: Instant::now() + Duration::from_secs(600),
             state,
+            proof: None,
             port,
         })
     }
