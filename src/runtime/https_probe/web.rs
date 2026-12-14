@@ -1,10 +1,9 @@
-use super::{current, Attempt};
+use super::Attempt;
 use crate::{
     console_fixture::{self, Callback},
     https::wipe,
 };
 use std::fmt::Write;
-use std::time::Instant;
 
 #[repr(C, align(8))]
 struct WebData([u8; 0x2000]);
@@ -86,26 +85,15 @@ pub(super) fn run(a: &Attempt) -> Outcome {
         out.rc = unsafe { show(&mut result, &arg) };
         if out.rc == 0 {
             out.exit = unsafe { reason(&result) };
-            if out.exit == 3 && current() == Some(a.visit) && Instant::now() < a.deadline {
+            if out.exit == 3 && a.check().is_ok() {
                 let ptr = unsafe { url_ptr(&result) };
                 let len = unsafe { url_size(&result) };
-                // Both accessor results are untrusted until the declared span
-                // falls inside the actual return object and ends at a NUL.
-                if let Some(offset) = (ptr as usize).checked_sub(result.0.as_ptr() as usize) {
-                    if let Some(tail) = result.0.get(offset..) {
-                        if let Some(data) = tail.get(..len).filter(|_| len > 0) {
-                            let raw = data
-                                .strip_suffix(&[0])
-                                .or_else(|| (tail.get(len) == Some(&0)).then_some(data));
-                            if let Some(url) = raw.filter(|u| !u.contains(&0)) {
-                                out.checked = console_fixture::check(
-                                    url,
-                                    &prefix.as_bytes()[..prefix.len() - 1],
-                                    &state,
-                                );
-                            }
-                        }
-                    }
+                let url = (ptr as usize)
+                    .checked_sub(result.0.as_ptr() as usize)
+                    .and_then(|offset| console_fixture::last_url(&result.0, offset, len));
+                if let Some(url) = url {
+                    out.checked =
+                        console_fixture::check(url, &prefix.as_bytes()[..prefix.len() - 1], &state);
                 }
             }
         }

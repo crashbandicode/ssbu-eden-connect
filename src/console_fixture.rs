@@ -16,6 +16,16 @@ impl Callback {
     }
 }
 
+/// The SDK returns a pointer to TLV 2's payload and a separate TLV 3 length
+/// which includes the terminating NUL. The preceding eight bytes are its TLV header.
+pub(crate) fn last_url(result: &[u8], offset: usize, reported: usize) -> Option<&[u8]> {
+    let header = result.get(offset.checked_sub(8)?..offset)?;
+    let capacity = usize::from(u16::from_le_bytes([header[2], header[3]]));
+    let field = result.get(offset..)?.get(..capacity)?;
+    let url = field.get(..reported)?.strip_suffix(&[0])?;
+    (!url.contains(&0)).then_some(url)
+}
+
 pub(crate) fn check(url: &[u8], target: &[u8], state: &[u8; 32]) -> Callback {
     let mut result = Callback {
         url_len: url.len(),
@@ -69,6 +79,19 @@ pub(crate) fn cert_rejected(row: usize, handshake_rc: u32, detail: u32) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn last_url_requires_the_nul_inside_both_sdk_bounds() {
+        let result = [2, 0, 4, 0, 0, 0, 0, 0, b'u', b'r', b'l', 0, 0];
+        assert_eq!(last_url(&result, 8, 4), Some(&b"url"[..]));
+        assert_eq!(last_url(&result, 8, 3), None);
+        assert_eq!(last_url(&result, 8, 5), None);
+        assert_eq!(last_url(&result[..11], 8, 4), None);
+        assert_eq!(last_url(&result, 0, 4), None);
+        let mut embedded = result;
+        embedded[9] = 0;
+        assert_eq!(last_url(&embedded, 8, 4), None);
+    }
+
     #[test]
     fn exact_callback_and_marker_only() {
         let state = b"1234567890abcdef1234567890abcdef";
