@@ -190,11 +190,6 @@ fn run(
         let lan = super::super::room_status::lan_address()
             .filter(|ip| ip.is_private() || ip.is_link_local())
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        let mut seed = [0; 4];
-        let entropy = crate::entropy::fill(&mut seed);
-        let mut path = https::lan_page::short_path(&seed);
-        https::wipe(&mut seed);
-        entropy?;
         let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, text);
         web_attempt.check()?;
         // The outer Local Wireless parent also owns Waiting and gameplay.
@@ -210,12 +205,18 @@ fn run(
             (list_tick() > armed_at).then_some(()).ok_or_else(|| io::ErrorKind::Interrupted.into())
         };
         in_list()?;
+        let authorize = launch.bytes().strip_suffix(&[0]).ok_or(io::ErrorKind::InvalidData)?;
+        let mut seed = [0; 4];
+        crate::entropy::fill(&mut seed)?;
+        let mut path = https::lan_page::short_path(&seed);
+        https::wipe(&mut seed);
         let addr = SocketAddrV4::new(lan, port);
-        let returned = https::lan_page::receive(
-            addr, sdk::listen(addr)?, std::str::from_utf8(&path).unwrap(),
-            launch.bytes().strip_suffix(&[0]).ok_or(io::ErrorKind::InvalidData)?,
-            in_list, set_line, |raw| a.discord_return_code(raw),
-        );
+        let returned = sdk::listen(addr).and_then(|listener| {
+            https::lan_page::receive(
+                addr, listener, std::str::from_utf8(&path).unwrap(), authorize,
+                in_list, set_line, |raw| a.discord_return_code(raw),
+            )
+        });
         https::wipe(&mut path);
         set_line("Finishing sign-in");
         returned

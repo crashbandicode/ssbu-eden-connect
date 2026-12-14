@@ -85,7 +85,7 @@ fn lan_page_http_contract() {
 
 #[test]
 fn lan_page_socket_lifetime() {
-    for scenario in ["submit", "retry", "limit", "cancel", "partial", "slow", "lost-during-post"] {
+    for scenario in ["submit", "retry", "limit", "cancel", "partial", "slow", "lost-during-post", "expiry"] {
         let (display, shown) = mpsc::channel();
         let active = Arc::new(AtomicBool::new(true));
         let live = active.clone();
@@ -94,6 +94,11 @@ fn lan_page_socket_lifetime() {
             listener.set_nonblocking(true).unwrap();
             let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
                 unreachable!()
+            };
+            let deadline = Instant::now() + if scenario == "expiry" {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(30)
             };
             receive(
                 addr,
@@ -105,6 +110,9 @@ fn lan_page_socket_lifetime() {
                 "/owned",
                 b"https://example.invalid/start?x=1&y=2",
                 || {
+                    if Instant::now() >= deadline {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
                     if live.load(Ordering::Acquire) {
                         Ok(())
                     } else {
@@ -175,9 +183,14 @@ fn lan_page_socket_lifetime() {
             if scenario == "lost-during-post" {
                 write!(peer, "POST /owned HTTP/1.1\r\nHost: {authority}\r\nOrigin: http://{authority}\r\nContent-Type: text/plain\r\nContent-Length: 30\r\n\r\nresult=").unwrap();
             }
-            active.store(false, Ordering::Release);
+            if scenario != "expiry" {
+                active.store(false, Ordering::Release);
+            }
             job.join().unwrap()
         };
+        if scenario == "expiry" {
+            assert_eq!(result.as_ref().err().unwrap().kind(), io::ErrorKind::TimedOut);
+        }
         assert_eq!(result.is_ok(), matches!(scenario, "submit" | "retry"));
         assert!(TcpStream::connect(authority).is_err());
     }
