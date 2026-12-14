@@ -145,7 +145,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
         let line=match (nav.page,i) {
             (Page::Menu,1)=>"Smash Switch\nConnect",(Page::Menu,2)=>"Join Eden room",(Page::Menu,3)=>"Host Eden room",
             (Page::Menu,4)=>"OpenSmash",(Page::Menu,5)=>"Account",(Page::Menu,6)=>"Console Web/TLS\nTest",
-            (Page::Private,1)=>"OpenSmash",(Page::Private,2)=>"Join private host",(Page::Private,3)=>"Host for OpenSmash",(Page::Private,4)=>"Official regions\nSign-in pending",
+            (Page::Private,1)=>"OpenSmash",(Page::Private,2)=>"Join private host",(Page::Private,3)=>"Host for OpenSmash",(Page::Private,4)=>"Official regions\nSign-in unavailable",
             (Page::PrivateJoin,1)=>if labels.message.is_empty(){"Join private host"}else{labels.message},
             (Page::PrivateHost,1)=>"Host for OpenSmash",(Page::PrivateJoin,4)=>"Join",(Page::PrivateHost,4)=>"Host",
             (Page::Account,1)=>if labels.message.is_empty() {"Account"} else {labels.message},
