@@ -233,6 +233,7 @@ impl Editor {
         super::event(if in_list { "pending: re-enter local wireless" } else { "pending: enter local wireless" });
     }
     pub(super) fn service(&mut self, dispatch: impl FnOnce(Command<'_>,Profile)) {
+        self.login.release_closed_visit(super::local_scene::account_visit);
         let visit=VISIT.load(Ordering::Acquire);
         if self.visit!=visit { erase(&mut self.password); self.visit=visit;self.submitted=false;self.publish(""); }
         if self.submitted {

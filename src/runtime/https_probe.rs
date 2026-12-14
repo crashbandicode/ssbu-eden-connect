@@ -1,5 +1,5 @@
 //! Console-only synthetic test suite. Remove the entire temporary entry before release.
-use super::{event, local_scene, room_status, ADMISSION};
+use super::{event, local_scene::account_visit as current, room_status};
 use crate::{
     console_fixture,
     https::{self, Visit},
@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use std::{
     fs, io,
     net::{Ipv4Addr, SocketAddrV4},
-    num::NonZeroU64,
 };
 
 mod sdk;
@@ -42,16 +41,6 @@ pub(super) fn summary() -> [u8; 24] {
     summary_for(bits())
 }
 
-fn current() -> Option<Visit> {
-    let scene = local_scene::room_visit()?;
-    if !local_scene::MODE.permits(Some(scene)) {
-        return None;
-    }
-    Some(Visit {
-        scene,
-        admission: NonZeroU64::new(ADMISSION.epoch().into())?,
-    })
-}
 struct Attempt {
     visit: Visit,
     deadline: Instant,

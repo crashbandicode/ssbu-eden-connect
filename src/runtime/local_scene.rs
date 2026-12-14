@@ -27,6 +27,16 @@ const WINDOW: [usize;8] = [
 ];
 
 pub(super) fn room_visit() -> Option<NonZeroU64> { NonZeroU64::new(ROOM.load(Acquire)) }
+pub(super) fn account_visit() -> Option<crate::https::Visit> {
+    let scene = room_visit()?;
+    if !MODE.permits(Some(scene)) {
+        return None;
+    }
+    Some(crate::https::Visit {
+        scene,
+        admission: NonZeroU64::new(super::ADMISSION.epoch().into())?,
+    })
+}
 pub(super) fn bind(visit: NonZeroU64) { ROOM.store(visit.get(),Release); }
 pub(super) fn clear() { ROOM.store(0,Release); }
 pub(super) fn active() -> bool { MODE.permits(room_visit()) }

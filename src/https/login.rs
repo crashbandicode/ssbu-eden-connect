@@ -174,6 +174,13 @@ impl Login {
         self.session = Session::default();
         self.owner = None;
     }
+    /// Worker tick. An idle account never examines the game. An authenticated
+    /// account drops its secrets even if no refresh is due when the visit ends.
+    pub fn release_closed_visit(&mut self, current: impl FnOnce() -> Option<Visit>) {
+        if self.owner.is_some() && self.owner != current() {
+            self.sign_out();
+        }
+    }
     pub fn scope(&self, current: Option<Visit>) -> Option<(Visit, u64)> {
         current.map(|v| (v, self.generation))
     }

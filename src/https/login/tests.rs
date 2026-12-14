@@ -213,3 +213,23 @@ fn late_and_cancelled_results_cannot_sign_in() {
     assert!(login.install(c, current).is_err());
     assert!(!login.signed_in());
 }
+
+#[test]
+fn ending_an_admitted_visit_wipes_idle_tokens() {
+    let mut login = Login::default();
+    login.release_closed_visit(|| panic!("idle account read the game"));
+    let owner = visit(1);
+    let readmitted = Visit { admission: NonZeroU64::new(2).unwrap(), ..owner };
+    for next in [None, Some(visit(2)), Some(readmitted)] {
+        let attempt = login.begin(owner, 53211, [17; 16]).unwrap();
+        let bytes = block(&target(&attempt));
+        let completion = attempt.exchange(
+            returned(&bytes), || login.scope(Some(owner)), KEY, 10, |_| reply(200, GRANT),
+        ).unwrap();
+        login.install(completion, Some(owner)).unwrap();
+        login.release_closed_visit(|| Some(owner));
+        assert!(login.signed_in());
+        login.release_closed_visit(|| next);
+        assert!(!login.signed_in());
+    }
+}
