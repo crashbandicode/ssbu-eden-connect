@@ -128,14 +128,13 @@ impl Editor {
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None}
     }
     fn publish(&self, message: &'static str) {
-        let mut ip=self.ip.map(|ip|ip.to_string()).unwrap_or_default();
-        if self.hosting && !self.private {
-            use std::fmt::Write;
-            if ip.is_empty() { ip.push_str("LAN IP unknown"); }
-            write!(ip, "\nRoom seats: {}", self.seats.get()).unwrap();
-        }
+        let address=if self.hosting && !self.private {
+            crate::form_input::host_seat_label(self.ip, self.seats)
+        } else {
+            label(&self.ip.map(|ip|ip.to_string()).unwrap_or_default())
+        };
         *LABELS.lock().unwrap_or_else(|e|e.into_inner()) = Labels {
-            address:label(&ip),port:label(&self.port.to_string()),has_password:!self.password.is_empty(),profile:self.profile,
+            address,port:label(&self.port.to_string()),has_password:!self.password.is_empty(),profile:self.profile,
             email_set:!self.account.email.is_empty(),account_password_set:!self.account.password.is_empty(),message,
         };
     }

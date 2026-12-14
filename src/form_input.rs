@@ -21,6 +21,21 @@ pub(crate) const PRIVATE_ACTIONS: [Action; 2] = [Action::PrivateJoin, Action::Pr
 
 pub(crate) const ROOM_FIELDS: [Action; 5] = [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit];
 
+/// Longest first line is a 15-byte IPv4 address; the second line fits
+/// the same two-line pane for all seven possible seat counts.
+pub(crate) fn host_seat_label(ip: Option<std::net::Ipv4Addr>, seats: crate::model::RoomSeats) -> [u8; 32] {
+    use std::io::Write;
+    let mut label = [0; 32];
+    let mut line = label.as_mut_slice();
+    match ip {
+        Some(ip) => write!(line, "{ip}"),
+        None => line.write_all(b"LAN IP unknown"),
+    }.unwrap();
+    line.write_all(b"\nRoom seats: ").unwrap();
+    line.write_all(&[b'0' + seats.get()]).unwrap();
+    label
+}
+
 const APPLET: u64 = 1 << 8;
 const RELEASE: u64 = 1 << 9;
 
@@ -60,6 +75,18 @@ impl FormRequests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_ip_and_seats_share_one_pane() {
+        for (ip, first) in [(Some(std::net::Ipv4Addr::BROADCAST), "255.255.255.255"), (None, "LAN IP unknown")] {
+            for n in 2..=8 {
+                let label = host_seat_label(ip, crate::model::RoomSeats::new(n).unwrap());
+                let (text, padding) = label.split_at(first.len() + "\nRoom seats: 8".len());
+                assert_eq!(text, format!("{first}\nRoom seats: {n}").as_bytes());
+                assert!(padding.iter().all(|&b| b == 0));
+            }
+        }
+    }
 
     #[test]
     fn account_menu_sign_in_and_out() {
