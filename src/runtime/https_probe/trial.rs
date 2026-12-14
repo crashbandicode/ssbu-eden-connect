@@ -179,7 +179,7 @@ fn run(
         )?;
         result
     };
-    let mut grant = if provider == Provider::SecondDevice {
+    let returned = if provider == Provider::SecondDevice {
         row(&log, format_args!("stage=lan"))?;
         let lan = super::super::room_status::lan_address()
             .filter(|ip| ip.is_private() || ip.is_link_local())
@@ -198,43 +198,26 @@ fn run(
         );
         https::wipe(&mut path);
         set_line("Finishing sign-in");
-        row(&log, format_args!("stage=callback valid={} elapsed={}", u8::from(returned.is_ok()), started.elapsed().as_secs()))?;
-        let code = returned?;
-        let bytes = code.bytes();
-        row(&log, format_args!("stage=code len={} lower={} upper={} digit={} symbol={}", bytes.len(),
-            u8::from(bytes.iter().any(u8::is_ascii_lowercase)), u8::from(bytes.iter().any(u8::is_ascii_uppercase)),
-            u8::from(bytes.iter().any(u8::is_ascii_digit)), u8::from(bytes.iter().any(u8::is_ascii_punctuation))))?;
-        a.redeem_code(&code, scope, official::PUBLIC_CLIENT_KEY, started.elapsed().as_secs(), |q| exchange("pkce", q))?
+        returned
     } else {
         row(&log, format_args!("stage=browser"))?;
         let prefix = format!("{}\0", a.callback_prefix());
         web::page(&web_attempt, launch.bytes(), prefix.as_bytes(), |ret| {
             ret.write_observation(&log)?;
             log.sync_all()?;
-            let mut validated = false;
-            let result = a.exchange(
-                ret,
-                scope,
-                official::PUBLIC_CLIENT_KEY,
-                started.elapsed().as_secs(),
-                |q| {
-                    validated = true;
-                    row(&log, format_args!("stage=callback valid=1"))?;
-                    exchange("pkce", q)
-                },
-            );
-            if !validated {
-                row(&log, format_args!("stage=callback valid=0"))?;
-            }
-            if validated {
-                row(
-                    &log,
-                    format_args!("stage=pkce ok={}", u8::from(result.is_ok())),
-                )?;
-            }
-            result
-        })??
+            a.discord_return_code(ret.callback()?)
+        })?
     };
+    row(&log, format_args!("stage=callback valid={} elapsed={}", u8::from(returned.is_ok()), started.elapsed().as_secs()))?;
+    let code = returned?;
+    let bytes = code.bytes();
+    row(&log, format_args!("stage=code len={} lower={} upper={} digit={} symbol={}", bytes.len(),
+        u8::from(bytes.iter().any(u8::is_ascii_lowercase)), u8::from(bytes.iter().any(u8::is_ascii_uppercase)),
+        u8::from(bytes.iter().any(u8::is_ascii_digit)), u8::from(bytes.iter().any(u8::is_ascii_punctuation))))?;
+    let grant = a.redeem_code(&code, scope, official::PUBLIC_CLIENT_KEY, started.elapsed().as_secs(), |q| exchange("pkce", q));
+    drop(code);
+    row(&log, format_args!("stage=pkce ok={}", u8::from(grant.is_ok())))?;
+    let mut grant = grant?;
     // Switch std::SystemTime::now discards the SDK result and can return the epoch.
     let mut unix = skyline::nn::time::PosixTime::default();
     let rc = skyline::nn::time::StandardUserSystemClock::GetCurrentTime(&mut unix);

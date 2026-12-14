@@ -100,7 +100,14 @@ pub struct WebReturn<'a> {
     pub url_length: usize,
 }
 
-impl WebReturn<'_> {
+impl<'a> WebReturn<'a> {
+    pub(crate) fn callback(&self) -> io::Result<&'a [u8]> {
+        if self.rc != 0 || self.reason != 3 || self.block.len() > 0x2000 {
+            return Err(invalid());
+        }
+        last_url(self.block, self.url_offset, self.url_length).ok_or_else(invalid)
+    }
+
     /// Local receipt metadata only. The SDK block may contain a live credential.
     pub fn write_observation(&self, mut out: impl io::Write) -> io::Result<()> {
         writeln!(
@@ -257,10 +264,7 @@ impl Attempt {
         https: impl FnOnce(&Scratch) -> io::Result<Response>,
     ) -> io::Result<Completion> {
         self.check(current())?;
-        if ret.rc != 0 || ret.reason != 3 || ret.block.len() > 0x2000 {
-            return Err(invalid());
-        }
-        let raw = last_url(ret.block, ret.url_offset, ret.url_length).ok_or_else(invalid)?;
+        let raw = ret.callback()?;
         if self.proof.is_some() {
             let code = self.discord_return_code(raw)?;
             return self.redeem_code(&code, current, api_key, elapsed, https);
