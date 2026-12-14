@@ -6,6 +6,7 @@ use crate::relay::{
     official::{Region, RegionalJoin},
 };
 use std::io;
+use std::io::Write;
 
 pub const ORIGIN: &str = "gnufjvqwynxmudpgrded.supabase.co";
 const REFRESH: &str = "/auth/v1/token?grant_type=refresh_token";
@@ -105,17 +106,23 @@ impl Session {
         let old = self.tokens.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         let body = refresh_body(old.refresh.bytes());
         let request = request_with_auth(ORIGIN, REFRESH, Some(body.bytes()), Some((key, None)))?;
-        let reply = self.checked(exchange(&request)?)?;
+        drop(body);
+        // A transport error does not tell us whether the issuer rotated the
+        // token. Keep it for an explicit retry; a parsed 400/401 signs out.
+        let response = exchange(&request);
+        drop(request);
+        let reply = self.checked(response?)?;
         // A successful exchange can consume the old refresh token even if
         // the replacement body is malformed. Never replay it after that.
         let previous = self.tokens.take();
         let cached_ticket = self.ticket.take();
-        let access = json::string(required(reply.bytes(), "access_token")?)?;
-        let refresh = json::string(required(reply.bytes(), "refresh_token")?)?;
+        let access = json::bounded_string(required(reply.bytes(), "access_token")?, HEAD_LIMIT)?;
+        let refresh = json::bounded_string(required(reply.bytes(), "refresh_token")?, HEAD_LIMIT)?;
         token(access.bytes())?;
         token(refresh.bytes())?;
-        let user_id = json::string(required(required(reply.bytes(), "user")?, "id")?)?;
-        if user_id.bytes().is_empty() || user_id.bytes().len() > 2048 {
+        let user_id =
+            json::bounded_string(required(required(reply.bytes(), "user")?, "id")?, 2048)?;
+        if user_id.bytes().is_empty() {
             return Err(invalid());
         }
         if previous
@@ -161,24 +168,31 @@ impl Session {
         exchange: impl FnOnce(&Scratch) -> io::Result<Response>,
     ) -> io::Result<Profile> {
         let grant = self.grant(now)?;
-        let mut target = String::from("/rest/v1/profiles?select=username,tag&id=eq.");
-        for &b in grant.user_id.bytes() {
-            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-                target.push(b as char);
+        const PREFIX: &[u8] = b"/rest/v1/profiles?select=username,tag&id=eq.";
+        let id = grant.user_id.bytes();
+        let unreserved = |b: u8| b.is_ascii_alphanumeric() || b"-._~".contains(&b);
+        let length = PREFIX.len() + id.len() + 2 * id.iter().filter(|&&b| !unreserved(b)).count();
+        if length > 2048 {
+            return Err(invalid());
+        }
+        // The account identifier also appears in this request target. Keep
+        // its percent-encoded copy in one allocation that is wiped on drop.
+        let mut target = Scratch::new(length);
+        target.0.extend_from_slice(PREFIX);
+        for &b in id {
+            if unreserved(b) {
+                target.0.push(b);
             } else {
-                use std::fmt::Write;
-                write!(target, "%{b:02X}").unwrap();
-            }
-            if target.len() > 2048 {
-                return Err(invalid());
+                write!(target.0, "%{b:02X}")?;
             }
         }
         let req = request_with_auth(
             ORIGIN,
-            &target,
+            std::str::from_utf8(target.bytes()).map_err(|_| invalid())?,
             None,
             Some((key, Some(grant.access.bytes()))),
         )?;
+        drop(target);
         let body = self.checked(exchange(&req)?)?;
         let row = json::first(body.bytes())?;
         let username = json::string(required(row, "username")?)?;

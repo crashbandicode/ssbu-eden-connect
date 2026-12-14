@@ -130,7 +130,8 @@ impl RegionalJoin {
                     members,
                 })
             }
-            3 => Some(Decision::Refused(*packet.get(12)?)),
+            // The base refusal includes the full 64-byte diagnostic after the reason.
+            3 if packet.len() >= 77 => Some(Decision::Refused(packet[12])),
             _ => None,
         }
     }

@@ -241,6 +241,79 @@ fn official_reply_checks_origin_nonce_and_roster() {
     assert!(j
         .reply(ep, "192.0.2.2:39421".parse().unwrap(), &w)
         .is_none());
+    let mut refusal = [0; 77];
+    refusal[..12].copy_from_slice(&w[..12]);
+    refusal[3] = 3;
+    refusal[12] = 6;
+    for size in 0..77 {
+        assert!(j.reply(ep, ep, &refusal[..size]).is_none());
+    }
+    assert!(matches!(
+        j.reply(ep, ep, &refusal),
+        Some(Decision::Refused(6))
+    ));
     w[5] ^= 1;
     assert!(j.reply(ep, ep, &w).is_none());
+}
+
+#[test]
+fn decoded_grant_and_escaped_profile_target_respect_their_limits() {
+    for (needle, oversized) in [
+        ("access1", "a".repeat(HEAD_LIMIT + 1)),
+        ("next1", "r".repeat(HEAD_LIMIT + 1)),
+        ("user+1", "u".repeat(2049)),
+    ] {
+        let mut s = signed();
+        assert!(s
+            .refresh(KEY, 10, |_| reply(
+                200,
+                &GRANT.replace(needle, &oversized),
+                1024
+            ))
+            .is_err());
+        assert!(s.signed_out());
+    }
+    let mut s = Session::from_refresh(b"seed").unwrap();
+    s.refresh(KEY, 10, |_| {
+        reply(200, &GRANT.replace("user+1", &"+".repeat(700)), 1024)
+    })
+    .unwrap();
+    assert!(s
+        .profile(KEY, 11, |_| panic!("oversized target reached exchange"))
+        .is_err());
+}
+
+#[test]
+fn truncated_refresh_retains_token_until_explicit_retry_is_rejected() {
+    let mut s = signed();
+    s.ticket(KEY, 10, 150, |_| reply(200, &format!("\"{RAW}\""), 1))
+        .unwrap();
+    let mut attempts = 0;
+    let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}";
+    let error = s
+        .refresh(KEY, 10, |request| {
+            attempts += 1;
+            assert!(request.bytes().ends_with(br#"{"refresh_token":"next1"}"#));
+            response(truncated.as_slice())
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert_eq!(attempts, 1);
+    assert!(s.ticket.is_some());
+    assert!(!s.signed_out());
+
+    let error = s
+        .refresh(KEY, 11, |request| {
+            attempts += 1;
+            assert!(request.bytes().ends_with(br#"{"refresh_token":"next1"}"#));
+            reply(401, "{}", 1)
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(attempts, 2);
+    assert!(s.signed_out());
+    assert!(s.ticket.is_none());
+    assert!(s
+        .profile(KEY, 12, |_| panic!("signed-out access used"))
+        .is_err());
 }
