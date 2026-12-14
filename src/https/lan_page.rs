@@ -148,7 +148,7 @@ pub(crate) fn receive<S: Read + Write>(
 ) -> io::Result<Scratch> {
     live()?;
     let authority = addr.to_string();
-    show(&format!("Trusted Wi-Fi only · http://{authority}{path}"));
+    show(&format!("Trusted Wi-Fi only. Others can swap the link or account. http://{authority}{path}"));
     let mut rejected = 0;
     loop {
         let socket = retry(&mut accept, &live)?;

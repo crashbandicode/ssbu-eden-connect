@@ -131,10 +131,13 @@ fn lan_page_socket_lifetime() {
         });
         let url = shown.recv_timeout(Duration::from_secs(5)).unwrap();
         let authority = url
-            .strip_prefix("Trusted Wi-Fi only · http://")
+            .strip_prefix("Trusted Wi-Fi only. Others can swap the link or account. http://")
             .unwrap()
             .strip_suffix("/owned")
             .unwrap();
+        // The Switch status line reserves one of its 96 bytes for NUL.
+        assert!(url.len() - authority.len() - "/owned".len()
+            + "192.168.255.255:65535/abcdefgh".len() < 96);
         let mut peer = TcpStream::connect(authority).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let result = if matches!(scenario, "submit" | "retry" | "limit") {
