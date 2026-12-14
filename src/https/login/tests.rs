@@ -381,13 +381,13 @@ fn online_ticket_renewal_publishes_rotation_before_ticket_and_preserves_owner() 
     login.refresh_lobby(61, 220, KEY, |refresh, _| {
         if refresh { return reply(200, GRANT); }
         assert!(durable.get());
-        reply(200, r#""synthetic|User|500|210|signed""#)
+        reply(200, r#""synthetic|User|500|210.signed""#)
     }, |rotated| {
         assert_eq!(rotated, b"replacement");
         durable.set(true);
         Ok(())
     }).unwrap();
     assert!(login.ticket_for(visit(2)).is_none());
-    assert_eq!(login.ticket_for(v).unwrap().wire(), b"synthetic|User|500|210|signed");
+    assert_eq!(login.ticket_for(v).unwrap().wire(), b"synthetic|User|500|210.signed");
     login.refresh_lobby(62, 221, KEY, |_,_| panic!("valid cached grant"), |_| panic!("unneeded rotation")).unwrap();
 }
