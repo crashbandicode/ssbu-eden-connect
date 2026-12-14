@@ -97,9 +97,12 @@ mod tests {
         }
     }
     #[test]
-    fn official_row_is_disabled() {
-        assert_eq!(PRIVATE_ACTIONS.len(), 2);
-        assert!(PRIVATE_ACTIONS.get(2).is_none());
+    fn official_rooms_has_a_separate_region_and_keyboard_entry() {
+        assert!(matches!(PRIVATE_ACTIONS, [Action::PrivateJoin, Action::PrivateHost, Action::OfficialForm]));
+        assert!(Page::Official.has_keyboard());
+        let requests = FormRequests::new();
+        assert!(requests.post(2, Action::Region));
+        assert_eq!(requests.take(), Some((2, Action::Region as u8)));
     }
 
     #[test]
