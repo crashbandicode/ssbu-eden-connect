@@ -326,6 +326,25 @@ impl Login {
         Ok((join, Duration::from_secs((ticket.expires_at() - unix) as u64)))
     }
 
+    /// Uses the same grant and clock as entry. Persist a rotated credential
+    /// before requesting another ticket for this session.
+    pub(crate) fn refresh_lobby(
+        &mut self, elapsed: u64, unix: i64, key: &[u8],
+        mut exchange: impl FnMut(bool, &Scratch) -> io::Result<Response>,
+        mut rotated: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.session.needs_refresh(elapsed) {
+            self.session.refresh(key, elapsed, |q| exchange(true, q))?;
+            rotated(self.session.refresh_credential()?)?;
+        }
+        self.session.ticket(key, elapsed, unix, |q| exchange(false, q))?;
+        Ok(())
+    }
+
+    pub(crate) fn ticket_for(&self, visit: Visit) -> Option<&super::official::Ticket> {
+        self.session.cached_ticket().filter(|_| self.owner == Some(visit))
+    }
+
     pub fn signed_in(&self) -> bool {
         !self.session.signed_out()
     }

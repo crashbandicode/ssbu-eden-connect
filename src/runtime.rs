@@ -517,7 +517,13 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if crate::closing::normal_service(failure,CONTROL_FAILED.load(Relaxed)) {
                 match c {
                 Session::OfficialEntry { .. }|Session::AccountVisit { .. }=>(),
-                Session::Private(p)=>if let Err(e)=p.tick(&mut encoded,|w|{receive(w,&mut []);}){failure=Some(e);},
+                Session::Private(p) => {
+                    let now = p.now();
+                    let renewal = p.room.region().map_or(Ok(()), |c| editor.trial.maintain(c, now));
+                    if let Err(e) = renewal.and_then(|_| p.tick(&mut encoded, |w| {receive(w, &mut []);})){
+                        failure = Some(e);
+                    }
+                }
                 Session::Guest(client,_)=>client.tick_room(normal_io, receive),
                 Session::Host(server,_)=>if server.tick(normal_io, receive,game::lost).is_err(){failure=Some("socket_error")},
             }

@@ -133,12 +133,14 @@ impl Region {
         let bytes = Scratch::concat(&[&base[..123], b"TK", &len, ticket, b"CV\0\x02"]);
         Ok(RegionalJoin {
             region: self,
+            ticket_at: 125,
             bytes,
         })
     }
 }
 
 pub struct RegionalJoin {
+    ticket_at: usize,
     pub region: Region,
     pub bytes: Scratch,
 }
@@ -337,8 +339,13 @@ pub struct Connection {
     listing_received: bool,
     retry_at: u64,
     ticket_until: u64,
+    renew_at: u64,
     last_seen: u64,
     lobby: Option<Lobby>,
+}
+
+fn refresh_delay(remaining_ms: u64) -> u64 {
+    (remaining_ms / 2).clamp(30_000, 3_600_000)
 }
 
 impl Connection {
@@ -350,6 +357,7 @@ impl Connection {
             join,
             endpoint,
             ticket_until,
+            renew_at: refresh_delay(ticket_until),
             last_seen: 0,
             listing_received: false,
             retry_at: 0,
@@ -358,6 +366,23 @@ impl Connection {
     }
 
     pub fn endpoint(&self) -> SocketAddrV4 { self.endpoint }
+
+    pub(crate) fn renewal_due(&mut self, now: u64) -> bool {
+        if !self.admitted() || now < self.renew_at { return false; }
+        self.renew_at = now.saturating_add(60_000);
+        true
+    }
+
+    pub(crate) fn replace_ticket(&mut self, ticket: &[u8], remaining_ms: u64, now: u64) -> io::Result<()> {
+        if ticket.is_empty() || ticket.len() > MAX_TICKET || remaining_ms == 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let prefix = &self.join.bytes.bytes()[..self.join.ticket_at];
+        self.join.bytes = Scratch::concat(&[prefix, &(ticket.len() as u16).to_be_bytes(), ticket, b"CV\0\x02"]);
+        self.ticket_until = now.saturating_add(remaining_ms);
+        self.renew_at = now.saturating_add(refresh_delay(remaining_ms));
+        Ok(())
+    }
 
     pub fn members(&self) -> u32 {
         self.lobby.as_ref().map_or(0, |l| 1 + l.peers.iter().filter(|(ip, _)| *ip != l.assigned).count() as u32)
@@ -484,4 +509,26 @@ mod directory_tests {
         directory.begin(8, 500);
         assert!(!directory.receive(&row, 1000));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ticket_rotation_changes_only_the_credential_and_local_deadlines() {
+    let nonce = [7;8];
+    let endpoint = SocketAddrV4::new(Ipv4Addr::LOCALHOST, PORT);
+    let join = Region::Europe.admission(nonce, super::name("fixture"), "Private", b"old").unwrap();
+    let mut connection = Connection::new(join, endpoint, 180_000).unwrap();
+    let mut first = Vec::new();
+    connection.tick(0, endpoint, |_,p| {first.extend_from_slice(p);Ok(())}).unwrap();
+    connection.replace_ticket(b"replacement", 150_000, 10_000).unwrap();
+    let mut second = Vec::new();
+    connection.tick(10_000, endpoint, |_,p| {second.extend_from_slice(p);Ok(())}).unwrap();
+    assert_eq!(&first[..125], &second[..125]);
+    assert_eq!(&second[125..], b"\x00\x0breplacementCV\x00\x02");
+    assert_eq!(connection.ticket_until, 160_000);
+    assert_eq!(connection.renew_at, 85_000);
+    assert!(!connection.renewal_due(100_000), "no renewal before WELCOME");
+    assert!(connection.replace_ticket(b"", 1, 1).is_err());
+    assert_eq!(refresh_delay(200), 30_000);
+    assert_eq!(refresh_delay(u64::MAX), 3_600_000);
 }

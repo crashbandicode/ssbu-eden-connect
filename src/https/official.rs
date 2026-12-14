@@ -334,6 +334,8 @@ impl Ticket {
             })
     }
 
+    pub(crate) fn wire(&self) -> &[u8] { self.raw.bytes() }
+
     pub(crate) fn expires_at(&self) -> i64 { self.expiry }
 
     pub fn admission(

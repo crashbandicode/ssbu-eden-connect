@@ -129,7 +129,7 @@ impl Worker {
             // this selection. Transient rescans can finish on their own.
             if self.dns.is_none() && (crate::runtime::editor::awaiting_admission(p.visit.scene) || crate::runtime::dashboard::list_tick() > p.armed_at) {
                 let choice = p.choice;
-                let deadline = p.start + Duration::from_secs(10);
+                let deadline = p.start + Duration::from_secs(9);
                 let (visit, serial) = (p.visit, p.serial);
                 match std::thread::Builder::new()
                     .name("ssc-regional-dns".into())

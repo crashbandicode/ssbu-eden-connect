@@ -43,7 +43,22 @@ pub(in crate::runtime) struct Trial {
     job: Option<JoinHandle<io::Result<Completion>>>,
     message: Option<&'static str>,
     region: super::regional::Worker,
+    started: Option<Instant>,
+    maintenance: Option<Renewal>,
 }
+struct Renewal {
+    visit: Visit,
+    serial: u64,
+    job: JoinHandle<(Login, io::Result<()>)>,
+}
+
+fn unix_seconds() -> io::Result<i64> {
+    let mut time = skyline::nn::time::PosixTime::default();
+    let rc = skyline::nn::time::StandardUserSystemClock::GetCurrentTime(&mut time);
+    if rc != 0 { return Err(io::Error::from_raw_os_error(rc as i32)); }
+    i64::try_from(time.time).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
 impl Trial {
     pub(in crate::runtime) fn message(&self) -> &'static str {
         self.message.unwrap_or("Opening sign-in")
@@ -91,6 +106,51 @@ impl Trial {
         Ok(None)
     }
 
+    /// Only the HTTPS job owns the account while a renewal is in flight.
+    /// Heartbeats, native LDN and controller input continue independently.
+    pub(in crate::runtime) fn maintain(&mut self, connection: &mut crate::relay::official::Connection, now: u64)
+        -> Result<(), &'static str> {
+        let visit = current().ok_or("Local Wireless ended")?;
+        let serial = serial();
+        if let Some(job) = &self.maintenance {
+            if !job.job.is_finished() { return Ok(()); }
+            let job = self.maintenance.take().unwrap();
+            let (account, result) = job.job.join().map_err(|_| "Ticket renewal failed")?;
+            if job.visit != visit || job.serial != serial { return Ok(()); }
+            self.login = account;
+            if !self.login.signed_in() { return Err("Sign in again"); }
+            if result.is_ok() {
+                let ticket = self.login.ticket_for(visit).ok_or("Ticket unavailable")?;
+                let unix = unix_seconds().map_err(|_| "Clock unavailable")?;
+                let ms = u64::try_from(ticket.expires_at() - unix).unwrap_or(0).saturating_mul(1000);
+                connection.replace_ticket(ticket.wire(), ms, now).map_err(|_| "Ticket expired")?;
+            }
+            return Ok(());
+        }
+        if !connection.renewal_due(now) { return Ok(()); }
+        let start = self.started.ok_or("Account unavailable")?;
+        let saved = self.saved.clone();
+        let generation = saved.lock().unwrap().generation();
+        let mut login = std::mem::take(&mut self.login);
+        let job = std::thread::Builder::new().name("ssc-ticket".into()).stack_size(96 * 1024)
+            .spawn(move || {
+                let result = unix_seconds().and_then(|unix| login.refresh_lobby(
+                    start.elapsed().as_secs(), unix, official::PUBLIC_CLIENT_KEY,
+                    |refresh, q| {
+                        let r = request(visit, serial, q, None)?;
+                        if refresh && matches!(r.status, 400 | 401) {
+                            saved.lock().unwrap().refused(Path::new(STORE), generation)?;
+                        }
+                        Ok(r)
+                    },
+                    |value| saved.lock().unwrap().rotated(Path::new(STORE), generation, value)
+                ));
+                (login, result)
+            }).map_err(|_| "Ticket renewal unavailable")?;
+        self.maintenance = Some(Renewal {visit, serial, job});
+        Ok(())
+    }
+
     pub(in crate::runtime) fn leave_region(&mut self) {
         self.region.leave();
     }
@@ -100,6 +160,10 @@ impl Trial {
             self.message = Some(message);
         }
 
+        if self.maintenance.as_ref().is_some_and(|r|
+            (current() != Some(r.visit) || !valid(r.serial)) && r.job.is_finished()) {
+            self.maintenance.take();
+        }
         let was = self.login.signed_in();
         self.login.release_closed_visit(current);
         if was && !self.login.signed_in() {
@@ -118,6 +182,8 @@ impl Trial {
             self.message = Some("Applet already active");
             return;
         }
+        let started = Instant::now();
+        self.started = Some(started);
         let saved = self.saved.clone();
         let (initial, store_generation) = {
             let mut store = saved.lock().unwrap();
@@ -164,7 +230,7 @@ impl Trial {
                         SavedAttempt {
                             saved,
                             generation: store_generation,
-                            initial, file,
+                            initial, file, started,
                         },
                     )
                 });
@@ -213,6 +279,7 @@ struct SavedAttempt {
     generation: u64,
     initial: Option<Scratch>,
     file: bool,
+    started: Instant,
 }
 
 fn run(
@@ -229,7 +296,7 @@ fn run(
     budget.deadline = a.deadline;
     budget.check()?;
     let scope = || current().filter(|_| valid(serial)).map(|v| (v, generation));
-    let started = Instant::now();
+    let started = storage.started;
     let launch = a.launcher_url();
     let exchange = |stage: &str, q: &Scratch| {
         let result = request(visit, serial, q, deadline);
@@ -300,16 +367,10 @@ fn run(
         },
     );
     let mut grant = grant?;
-    // Switch std::SystemTime::now discards the SDK result and can return the epoch.
-    let mut unix = skyline::nn::time::PosixTime::default();
-    let rc = skyline::nn::time::StandardUserSystemClock::GetCurrentTime(&mut unix);
-    if rc != 0 {
-        return Err(io::Error::from_raw_os_error(rc as i32));
-    }
     grant.trial_checks(
         official::PUBLIC_CLIENT_KEY,
         started.elapsed().as_secs(),
-        i64::try_from(unix.time).map_err(|_| io::ErrorKind::InvalidData)?,
+        unix_seconds()?,
         scope,
         |step, q| exchange(step.name(), q),
         |_, _| Ok(()),

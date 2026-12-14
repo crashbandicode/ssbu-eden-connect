@@ -367,3 +367,27 @@ fn pasted_email_refuses_wrong_state_port_and_oversize() {
         assert!(a.launcher_return(bad.as_bytes()).is_err());
     }
 }
+
+#[test]
+fn online_ticket_renewal_publishes_rotation_before_ticket_and_preserves_owner() {
+    use std::cell::Cell;
+    let v = visit(1);
+    let mut login = Login::default();
+    let attempt = login.begin(v, 53211, [1;24]).unwrap();
+    let value = attempt.launcher_return(target(&attempt).as_bytes()).unwrap();
+    let grant = attempt.redeem(value, || login.scope(Some(v)), KEY, 0, |_| reply(200, GRANT)).unwrap();
+    login.install(grant, Some(v)).unwrap();
+    let durable = Cell::new(false);
+    login.refresh_lobby(61, 220, KEY, |refresh, _| {
+        if refresh { return reply(200, GRANT); }
+        assert!(durable.get());
+        reply(200, r#""synthetic|User|500|210|signed""#)
+    }, |rotated| {
+        assert_eq!(rotated, b"replacement");
+        durable.set(true);
+        Ok(())
+    }).unwrap();
+    assert!(login.ticket_for(visit(2)).is_none());
+    assert_eq!(login.ticket_for(v).unwrap().wire(), b"synthetic|User|500|210|signed");
+    login.refresh_lobby(62, 221, KEY, |_,_| panic!("valid cached grant"), |_| panic!("unneeded rotation")).unwrap();
+}
