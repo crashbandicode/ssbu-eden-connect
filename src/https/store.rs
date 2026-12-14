@@ -67,6 +67,7 @@ fn save(root: &Path, value: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
         .create_new(true)
+        .truncate(false)
         .write(true)
         .open(&tmp)?;
     file.set_len(6 + value.len() as u64)?;
