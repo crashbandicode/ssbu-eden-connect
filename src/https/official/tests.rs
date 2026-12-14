@@ -228,17 +228,23 @@ fn official_reply_checks_origin_nonce_and_roster() {
     let j = Region::Europe
         .admission(nonce, [0; 32], "local", b"synthetic")
         .unwrap();
-    let mut w = [0; 62];
+    let mut w = [0; 26];
     w[..4].copy_from_slice(b"SN\x02\x02");
     w[4..12].copy_from_slice(&nonce);
     w[12..16].copy_from_slice(&[10, 13, 0, 12]);
     w[16..24].fill(7);
-    w[24] = 5;
-    w[25] = 1;
+    w[24] = 1;
     assert!(
-        matches!(j.reply(ep,ep,&w),Some(Decision::Welcome(lobby)) if lobby.members==1 && lobby.flags==5)
+        matches!(j.reply(ep,ep,&w),Some(Decision::Welcome(lobby)) if lobby.members==0 && lobby.flags==1)
     );
-    for size in 0..62 {
+    let mut populated = [0; 62];
+    populated[..26].copy_from_slice(&w);
+    populated[25] = 1;
+    populated[26..30].copy_from_slice(&[10, 13, 0, 7]);
+    populated[30..34].copy_from_slice(b"Peer");
+    assert!(j.reply(ep, ep, &populated).is_none());
+    assert!(j.reply(ep, ep, &populated[..26]).is_none());
+    for size in 0..w.len() {
         assert!(j.reply(ep, ep, &w[..size]).is_none());
     }
     assert!(j
@@ -424,7 +430,7 @@ fn captured_single_seat_admission_heartbeat_and_empty_scan() {
     assert_eq!(&w[4..12], &nonce);
     assert_eq!(&w[12..44], code.as_bytes());
     assert_eq!(&w[44..76], &relay::name("DemoSeat"));
-    assert_eq!(&w[76..116], &relay::join(nonce, [0; 32])[76..116]);
+    assert_eq!(&w[76..116], b"21450C647B8C5940ED5B68218EA128FD3C5D597D");
     assert_eq!(&w[116..127], b"WS\0\0\0\x01\0TK\0\x99");
     assert_eq!(&w[127..280], raw.as_bytes());
     assert_eq!(&w[280..], b"CV\0\x01");

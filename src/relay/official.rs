@@ -134,8 +134,8 @@ impl RegionalJoin {
         }
         match super::kind(packet)? {
             2 => {
-                let members = *packet.get(25)?;
-                if packet.len() != 26 + usize::from(members) * 36 {
+                // Only the empty official WELCOME has been verified on this relay.
+                if packet.len() != 26 || packet[25] != 0 {
                     return None;
                 }
                 let assigned = super::get::<4>(packet, 12)?;
@@ -149,7 +149,7 @@ impl RegionalJoin {
                     endpoint,
                     nonce: super::get(packet, 4)?,
                     flags: packet[24],
-                    members,
+                    members: 0,
                     last_ping: None,
                     awaiting_pong: false,
                     rtt: u16::MAX,
