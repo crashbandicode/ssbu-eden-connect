@@ -222,7 +222,7 @@ pub(super) fn start() {
     }
 }
 
-pub(in crate::runtime) use trial::{cancel_attempt, LAN_MESSAGE};
+pub(in crate::runtime) use trial::{cancel_and_is_busy, LAN_MESSAGE};
 pub(in crate::runtime) fn trial_live(visit: Visit, serial: u64) -> bool {
     trial::valid(serial) && current() == Some(visit)
 }

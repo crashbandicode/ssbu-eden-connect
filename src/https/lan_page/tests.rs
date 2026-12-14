@@ -123,7 +123,7 @@ fn lan_page_socket_lifetime() {
         });
         let url = shown.recv_timeout(Duration::from_secs(5)).unwrap();
         let authority = url
-            .strip_prefix("http://")
+            .strip_prefix("Trusted Wi-Fi only · http://")
             .unwrap()
             .strip_suffix("/owned")
             .unwrap();

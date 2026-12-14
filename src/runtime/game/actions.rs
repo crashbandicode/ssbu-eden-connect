@@ -149,8 +149,13 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session,exit:&mut crate
         // handoff even if the outer Local Wireless scene is still alive.
         if matches!(client, Session::AccountVisit { sign_in: Some(crate::https::login::Provider::SecondDevice) })
             && matches!(action.data, Data::Create(..) | Data::Connect(..))
+            && crate::runtime::https_probe::cancel_and_is_busy()
         {
-            crate::runtime::https_probe::cancel_attempt();
+            // Never publish a native room while the LAN job still owns its FD.
+            if let Some((id, _, ticket)) = action.request {
+                ticket.fail(action.epoch as u32, id, CONNECTION_FAILED);
+            }
+            continue;
         }
         let mut created=None;
         let c=&mut l.service.worker.control;

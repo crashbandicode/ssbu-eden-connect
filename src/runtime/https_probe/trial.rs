@@ -22,8 +22,10 @@ pub(super) fn valid(serial: u64) -> bool {
     serial == SERIAL.load(Ordering::Acquire)
 }
 
-pub(in crate::runtime) fn cancel_attempt() {
+/// The job clears BUSY only after run() drops its listener and peer.
+pub(in crate::runtime) fn cancel_and_is_busy() -> bool {
     SERIAL.fetch_add(1, Ordering::AcqRel);
+    BUSY.load(Ordering::Acquire)
 }
 
 #[derive(Default)]
@@ -37,7 +39,7 @@ impl Trial {
         self.message.unwrap_or("Opening sign-in")
     }
     pub(in crate::runtime) fn sign_out(&mut self) {
-        cancel_attempt();
+        cancel_and_is_busy();
         self.login.sign_out();
         self.message = Some("Signed out");
     }
