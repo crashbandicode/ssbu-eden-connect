@@ -44,7 +44,7 @@ impl std::fmt::Display for Occupancy {
     }
 }
 
-pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str, RoomSeats), PrivateHost(u16), PrivateJoin(SocketAddrV4), #[cfg(target_os="switch")] ConsoleTest, #[cfg(target_os="switch")] SignIn, Leave }
+pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str, RoomSeats), PrivateHost(u16), PrivateJoin(SocketAddrV4), OfficialJoin(crate::relay::official::Region, &'a str), #[cfg(target_os="switch")] ConsoleTest, #[cfg(target_os="switch")] SignIn, Leave }
 
 pub fn command(text: &str) -> Option<Command<'_>> {
     let text = text.strip_suffix('\n').unwrap_or(text);
@@ -52,6 +52,15 @@ pub fn command(text: &str) -> Option<Command<'_>> {
     if text.contains(['\n', '\r', '\0']) { return None; }
     if text == "leave" { return Some(Command::Leave); }
     let (verb, tail) = text.split_once(' ')?;
+    if verb == "official-join" {
+        use crate::relay::official::Region;
+        let (region, code) = tail.split_once(' ')?;
+        let region = match region { "eu" => Region::Europe, "na" => Region::NorthAmericaEast,
+            "sa" => Region::SouthAmerica, _ => return None };
+        // The paired harness supplies a fresh, hex-encoded 128-bit namespace.
+        if code.len() != 32 || !code.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        return Some(Command::OfficialJoin(region, code));
+    }
     if verb == "private-host" {return Some(Command::PrivateHost(tail.parse::<std::num::NonZeroU16>().ok()?.get()));}
     if verb == "private-join" {
         let (ip,port)=tail.split_once(' ')?;

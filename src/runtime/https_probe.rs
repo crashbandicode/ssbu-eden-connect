@@ -17,6 +17,7 @@ use std::{
 mod sdk;
 mod web;
 mod trial;
+mod regional;
 pub(super) use trial::Trial;
 const ORIGIN: &CStr = c"git.syntaxbyexample.com";
 const FILE: &str = "sd:/ultimate/smash-switch-connect/console-test.txt";

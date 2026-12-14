@@ -1,4 +1,4 @@
-//! Official JOIN uses the private v2 prefix and CV suffix. No socket is opened here.
+//! Official JOIN uses the private v2 prefix and CV suffix. The room worker owns the selected regional socket.
 use super::{join, Name, Nonce};
 use crate::https::Scratch;
 use std::{
@@ -8,7 +8,7 @@ use std::{
 
 // NETPLAY-SPEC, official v2 / masked single-seat capture 08:42 UTC:
 // Probes (three per region)      116 bytes out, 77-byte type 3 back; NA East won.
-// JOIN / WELCOME                 284 bytes (153-byte TK); 26 bytes, lobby flag, no peers.
+// v0.6.0 JOIN / WELCOME          284/269 bytes (153/138-byte TK), CV 2; both rosters empty.
 // Heartbeat                      46 / 29 bytes. No interpretation of the PONG extension.
 // Native discovery / advertise   16-byte scan, 9-byte empty end; existing native op 1 is 1172 bytes.
 // Source-only                    populated roster, coded refusal, expiry and type 8 leave.
@@ -91,7 +91,7 @@ impl Region {
         code: &str,
         ticket: &[u8],
     ) -> io::Result<RegionalJoin> {
-        if code.len() > 32
+        if code.is_empty() || code == "smash" || code.len() > 32
             || code.as_bytes().contains(&0)
             || ticket.is_empty()
             || ticket.len() > MAX_TICKET
@@ -99,12 +99,11 @@ impl Region {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut base = join(nonce, nick);
-        if !code.is_empty() {
-            base[12..44].fill(0);
-            base[12..12 + code.len()].copy_from_slice(code.as_bytes());
-        }
+        base[12..44].fill(0);
+        base[12..12 + code.len()].copy_from_slice(code.as_bytes());
         let len = (ticket.len() as u16).to_be_bytes();
-        let bytes = Scratch::concat(&[&base[..123], b"TK", &len, ticket, &base[123..]]);
+        // CV belongs to the client of this route. Private relay v0.5.9 keeps CV 1.
+        let bytes = Scratch::concat(&[&base[..123], b"TK", &len, ticket, b"CV\0\x02"]);
         Ok(RegionalJoin {
             region: self,
             bytes,
@@ -134,10 +133,7 @@ impl RegionalJoin {
         }
         match super::kind(packet)? {
             2 => {
-                // Only the empty official WELCOME has been verified on this relay.
-                if packet.len() != 26 || packet[25] != 0 {
-                    return None;
-                }
+                let peers = peers(packet.get(25..)?)?;
                 let assigned = super::get::<4>(packet, 12)?;
                 let cookie = &packet[16..24];
                 if assigned[..2] != [10, 13] || cookie == [0; 8] || packet[24] & 1 == 0 {
@@ -149,7 +145,7 @@ impl RegionalJoin {
                     endpoint,
                     nonce: super::get(packet, 4)?,
                     flags: packet[24],
-                    members: 0,
+                    peers,
                     last_ping: None,
                     awaiting_pong: false,
                     rtt: u16::MAX,
@@ -172,7 +168,7 @@ pub enum Decision {
 pub struct Lobby {
     pub assigned: Ipv4Addr,
     pub flags: u8,
-    pub members: u8,
+    pub peers: Vec<(Ipv4Addr, Name)>,
     endpoint: SocketAddrV4,
     cookie: Scratch,
     nonce: Nonce,
@@ -182,7 +178,30 @@ pub struct Lobby {
     scan: Option<u32>,
 }
 
+// Both recorded WELCOMEs were empty. The clean-room v0.6.0 table defines
+// 36-byte entries and a retention limit of eight; validate the whole extent
+// before replacing anything, including when the snapshot becomes empty.
+fn peers(bytes: &[u8]) -> Option<Vec<(Ipv4Addr, Name)>> {
+    let (&count, body) = bytes.split_first()?;
+    if body.len() != usize::from(count) * 36 {
+        return None;
+    }
+    Some(body.chunks_exact(36).take(8).map(|r| {
+        (Ipv4Addr::from(<[u8; 4]>::try_from(&r[..4]).unwrap()), r[4..].try_into().unwrap())
+    }).collect())
+}
+
 impl Lobby {
+    pub fn update_members(&mut self, source: SocketAddrV4, packet: &[u8]) -> bool {
+        if source != self.endpoint || super::kind(packet) != Some(7) {
+            return false;
+        }
+        let Some(snapshot) = peers(&packet[4..]) else { return false };
+        self.peers = snapshot;
+        true
+    }
+
+
     pub fn ping(&mut self, now_ms: u64, local: SocketAddrV4) -> Option<Scratch> {
         if self
             .last_ping
@@ -237,5 +256,74 @@ impl Lobby {
         }
         self.scan = None;
         true
+    }
+}
+
+
+/// One regional UDP endpoint for the lifetime of a coded visit. The worker
+/// supplies monotonic milliseconds and sends only through its visit-owned FD.
+pub struct Connection {
+    join: RegionalJoin,
+    endpoint: SocketAddrV4,
+    retry_at: u64,
+    ticket_until: u64,
+    last_seen: u64,
+    lobby: Option<Lobby>,
+}
+
+impl Connection {
+    pub fn new(join: RegionalJoin, endpoint: SocketAddrV4, ticket_until: u64) -> io::Result<Self> {
+        if endpoint.port() != PORT {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Self { join, endpoint, ticket_until, last_seen: 0, retry_at: 0, lobby: None })
+    }
+
+    pub fn admitted(&self) -> bool { self.lobby.is_some() }
+
+    pub fn tick(&mut self, now: u64, local: SocketAddrV4,
+                mut send: impl FnMut(SocketAddrV4, &[u8]) -> io::Result<()>) -> io::Result<()> {
+        if self.admitted() && now.saturating_sub(self.last_seen) > 10_000 {
+            self.lobby = None;
+        }
+        if let Some(room) = self.lobby.as_mut() {
+            if let Some(ping) = room.ping(now, local) {
+                send(self.endpoint, ping.bytes())?;
+            }
+        } else if now >= self.ticket_until {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        } else if now >= self.retry_at {
+            self.retry_at = now.saturating_add(500);
+            send(self.endpoint, self.join.bytes.bytes())?;
+        }
+        Ok(())
+    }
+
+    /// A hard refusal ends this connection. Foreign, stale and malformed
+    /// frames cannot reset its deadline or publish a different roster.
+    pub fn receive(&mut self, source: SocketAddrV4, packet: &[u8], now: u64) -> Result<(), u8> {
+        if let Some(room) = self.lobby.as_mut() {
+            if room.accept_pong(source, packet, now) {
+                self.last_seen = now;
+            } else if super::kind(packet) == Some(7) {
+                room.update_members(source, packet);
+            }
+        } else if now < self.ticket_until {
+            match self.join.reply(self.endpoint, source, packet) {
+                Some(Decision::Welcome(room)) => { self.lobby = Some(room); self.last_seen = now; }
+                Some(Decision::Refused(reason)) => return Err(reason),
+                None => (),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn leave(self, send: impl FnOnce(SocketAddrV4, &[u8]) -> io::Result<()>) -> io::Result<()> {
+        // A WELCOME can cross a deliberate cancel. Retire our pending nonce
+        // too if a JOIN has been attempted.
+        if self.retry_at != 0 {
+            send(self.endpoint, &super::leave(self.join.bytes.bytes()[4..12].try_into().unwrap()))?;
+        }
+        Ok(())
     }
 }

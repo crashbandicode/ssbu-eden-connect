@@ -169,7 +169,7 @@ fn malformed_and_oversized() {
         .ticket(KEY, 0, 150, |_| reply(200, &format!("\"{max}\""), 1))
         .unwrap();
     assert_eq!(
-        t.admission(Region::Europe, "", [0; 8], 150)
+        t.admission(Region::Europe, "Caps", [0; 8], 150)
             .unwrap()
             .bytes
             .bytes()
@@ -185,11 +185,13 @@ fn official_join_vectors() {
     let raw = b"opaque";
     let normal = relay::join(nonce, nick);
     let out = Region::NorthAmericaEast
-        .admission(nonce, nick, "", raw)
+        .admission(nonce, nick, "Case", raw)
         .unwrap();
     let w = out.bytes.bytes();
-    assert_eq!(&w[..123], &normal[..123]);
-    assert_eq!(&w[123..], b"TK\0\x06opaqueCV\0\x01");
+    assert_eq!(&w[44..123], &normal[44..123]);
+    assert_eq!(&normal[123..], b"CV\0\x01");
+    for public in ["", "smash"] { assert!(Region::Europe.admission(nonce, nick, public, raw).is_err()); }
+    assert_eq!(&w[123..], b"TK\0\x06opaqueCV\0\x02");
     assert_eq!(w.len(), 131 + raw.len());
     assert!(relay::admission(w).is_none());
     let code = "X".repeat(32);
@@ -235,14 +237,19 @@ fn official_reply_checks_origin_nonce_and_roster() {
     w[16..24].fill(7);
     w[24] = 1;
     assert!(
-        matches!(j.reply(ep,ep,&w),Some(Decision::Welcome(lobby)) if lobby.members==0 && lobby.flags==1)
+        matches!(j.reply(ep,ep,&w),Some(Decision::Welcome(lobby)) if lobby.peers.is_empty() && lobby.flags==1)
     );
     let mut populated = [0; 62];
     populated[..26].copy_from_slice(&w);
     populated[25] = 1;
     populated[26..30].copy_from_slice(&[10, 13, 0, 7]);
     populated[30..34].copy_from_slice(b"Peer");
-    assert!(j.reply(ep, ep, &populated).is_none());
+    let Some(Decision::Welcome(mut lobby)) = j.reply(ep, ep, &populated) else { panic!("one populated WELCOME") };
+    assert_eq!(lobby.peers, [(std::net::Ipv4Addr::new(10,13,0,7), relay::name("Peer"))]);
+    assert!(!lobby.update_members(ep, b"SN\x02\x07\x01"));
+    assert_eq!(lobby.peers.len(), 1);
+    assert!(lobby.update_members(ep, b"SN\x02\x07\0"));
+    assert!(lobby.peers.is_empty());
     assert!(j.reply(ep, ep, &populated[..26]).is_none());
     for size in 0..w.len() {
         assert!(j.reply(ep, ep, &w[..size]).is_none());
@@ -433,7 +440,7 @@ fn captured_single_seat_admission_heartbeat_and_empty_scan() {
     assert_eq!(&w[76..116], b"21450C647B8C5940ED5B68218EA128FD3C5D597D");
     assert_eq!(&w[116..127], b"WS\0\0\0\x01\0TK\0\x99");
     assert_eq!(&w[127..280], raw.as_bytes());
-    assert_eq!(&w[280..], b"CV\0\x01");
+    assert_eq!(&w[280..], b"CV\0\x02");
 
     let endpoint = std::net::SocketAddrV4::new([192, 0, 2, 1].into(), 39421);
     let foreign = std::net::SocketAddrV4::new([192, 0, 2, 2].into(), 39421);
@@ -456,7 +463,7 @@ fn captured_single_seat_admission_heartbeat_and_empty_scan() {
         panic!("empty peer roster is admitted");
     };
     assert_eq!(lobby.assigned.octets(), assigned);
-    assert_eq!((lobby.flags, lobby.members), (1, 0));
+    assert_eq!((lobby.flags, lobby.peers.len()), (1, 0));
 
     let local = std::net::SocketAddrV4::new([192, 0, 2, 8].into(), 29999);
     let ping = lobby.ping(100, local).unwrap();
@@ -507,4 +514,81 @@ fn captured_single_seat_admission_heartbeat_and_empty_scan() {
         relay::operation(route, body),
         Some((1, descriptor.as_slice()))
     );
+}
+
+
+#[test]
+fn v060_coded_session_heartbeat_timeout_and_leave() {
+    use relay::official::Connection;
+    let region = Region::NorthAmericaEast;
+    let remote = "192.0.2.1:39421".parse().unwrap();
+    let foreign = "192.0.2.2:39421".parse().unwrap();
+    let local = "192.0.2.3:45001".parse().unwrap();
+    let nonce = [0xab; 8];
+    let code = "0123456789abcdef0123456789abcdef";
+    for (length, extent) in [(153, 284), (138, 269)] {
+        let join = region.admission(nonce, relay::name("Test"), code, &vec![b'x'; length]).unwrap();
+        let mut session = Connection::new(join, remote, 15000).unwrap();
+        let mut sent = Vec::new();
+        let mut tick = |session: &mut Connection, now| {
+            sent.clear();
+            session.tick(now, local, |to, packet| {
+                assert_eq!(to, remote);
+                sent.push(packet.to_vec());
+                Ok(())
+            }).map(|_| sent.first().cloned())
+        };
+        let join = tick(&mut session, 0).unwrap().unwrap();
+        assert_eq!(join.len(), extent);
+        assert_eq!(&join[extent-4..], b"CV\0\x02");
+        assert_eq!(&join[12..44], code.as_bytes());
+        assert_eq!(tick(&mut session, 499).unwrap(), None);
+        assert_eq!(tick(&mut session, 500).unwrap().unwrap(), join);
+        let mut welcome = [0;26];
+        welcome[..4].copy_from_slice(b"SN\x02\x02");
+        welcome[4..12].copy_from_slice(&nonce);
+        welcome[12..16].copy_from_slice(&[10,13,5,9]);
+        welcome[16..24].fill(6);
+        welcome[24] = 1;
+        session.receive(foreign,&welcome,532).unwrap();
+        assert!(!session.admitted());
+        session.receive(remote,&welcome,532).unwrap();
+        assert!(session.admitted());
+        let mut now = 532;
+        for _ in 0..3 {
+            let ping = tick(&mut session, now).unwrap().unwrap();
+            assert_eq!(ping.len(), 46);
+            assert_eq!(&ping[20..28], &[6;8]);
+            let mut pong = [0;29];
+            pong[..4].copy_from_slice(b"SN\x02\x05");
+            pong[4..12].copy_from_slice(&ping[12..20]);
+            pong[16]=1;
+            session.receive(remote,&pong,now+31).unwrap();
+            assert!(tick(&mut session, now+999).unwrap().is_none());
+            now += 1031;
+        }
+        assert_eq!(tick(&mut session, 12626).unwrap().unwrap(), join);
+        assert!(!session.admitted());
+        assert!(tick(&mut session, 15000).is_err());
+        let mut leaves = 0;
+        session.leave(|to, frame| {
+            assert_eq!(to, remote);
+            assert_eq!(frame, relay::leave(nonce));
+            leaves += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(leaves,1);
+    }
+}
+
+#[test]
+fn official_command_requires_region_and_full_private_code() {
+    use crate::model::{command, Command};
+    let code = "0123456789abCDef0123456789abCDef";
+    assert!(matches!(command(&format!("official-join na {code}")),
+        Some(Command::OfficialJoin(Region::NorthAmericaEast, c)) if c == code));
+    for bad in ["official-join eu ", "official-join eu smash", "official-join eu short",
+                "official-join custom 0123456789abcdef0123456789abcdef"] {
+        assert!(command(bad).is_none());
+    }
 }

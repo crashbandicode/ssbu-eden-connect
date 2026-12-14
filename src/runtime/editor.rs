@@ -207,6 +207,11 @@ impl Editor {
     // The command file and dashboard submit share the form, generation, scene
     // handoff and dispatch. Staging never opens a socket or changes the SDK.
     pub(super) fn file_command(&mut self, command: Command<'_>, dispatch: impl FnOnce(Command<'_>)) {
+        if let Command::OfficialJoin(region, code) = command {
+            self.trial.join_region(region, code);
+            return;
+        }
+        self.trial.leave_region();
         close();
         erase(&mut self.password);
         self.visit = VISIT.load(Ordering::Acquire);
@@ -216,7 +221,7 @@ impl Editor {
         let (host, ip, port, password) = match command {
             Command::PrivateJoin(to)=>(false,Some(*to.ip()),to.port(),""),
             Command::PrivateHost(port)=>(true,None,port,""),
-            Command::ConsoleTest | Command::SignIn => unreachable!("dashboard entry only"),
+            Command::OfficialJoin(..) | Command::ConsoleTest | Command::SignIn => unreachable!("handled before native entry"),
             Command::Leave => { dispatch(Command::Leave); return; }
             Command::Host(port, password, default) => {
                 self.seats=last_session().map_or(default, |last|last.host_seats);
@@ -242,8 +247,8 @@ impl Editor {
         room_status::publish(room_status::Status::Pending);
         super::event(if in_list { "pending: re-enter local wireless" } else { "pending: enter local wireless" });
     }
-    pub(super) fn service(&mut self, dispatch: impl FnOnce(Command<'_>,Profile)) {
-        self.trial.service();
+    pub(super) fn service(&mut self, scratch: &mut [u8], dispatch: impl FnOnce(Command<'_>,Profile)) {
+        self.trial.service(scratch);
         let visit=VISIT.load(Ordering::Acquire);
         if self.visit!=visit { erase(&mut self.password); self.visit=visit;self.submitted=false;self.publish(""); }
         if self.submitted {

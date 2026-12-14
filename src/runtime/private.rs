@@ -52,19 +52,7 @@ impl Private {
         } else {
             Room::host(relay::name(nick))
         };
-        let mut addr = super::native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-        let mut size = std::mem::size_of_val(&addr) as _;
-        unsafe {
-            skyline::libc::getsockname(
-                socket.0,
-                (&mut addr as *mut skyline::libc::sockaddr_in).cast(),
-                &mut size,
-            );
-        }
-        let local = SocketAddrV4::new(
-            super::room_status::lan_address().unwrap_or(Ipv4Addr::UNSPECIFIED),
-            u16::from_be(addr.sin_port),
-        );
+        let local = socket.local_endpoint();
         Ok(Box::new(Self {
             socket,
             room,

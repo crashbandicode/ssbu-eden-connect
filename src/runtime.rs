@@ -117,6 +117,12 @@ impl Drop for Udp {
     }
 }
 impl Udp {
+    fn local_endpoint(&self) -> SocketAddrV4 {
+        let mut addr = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+        let mut size = size_of_val(&addr) as _;
+        unsafe { libc::getsockname(self.0, (&mut addr as *mut libc::sockaddr_in).cast(), &mut size); }
+        SocketAddrV4::new(room_status::lan_address().unwrap_or(Ipv4Addr::UNSPECIFIED), u16::from_be(addr.sin_port))
+    }
     fn open(port:u16, visit:std::num::NonZeroU64) -> io::Result<Self> {
         if !local_scene::MODE.permits(Some(visit)) { return Err(io::ErrorKind::NotConnected.into()); }
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
@@ -341,6 +347,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
             event("leave");
             return;
         }
+        Command::OfficialJoin(..) => unreachable!("same-visit account action"),
         Command::ConsoleTest | Command::SignIn => {
             let visit=match prepare(None,session) {Ok(v)=>v,Err(reason)=>{room_error(reason);return;}};
             local_scene::bind(visit);
@@ -432,7 +439,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             session.take().unwrap().end_visit();
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host);
         }
-        editor.service(|cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host));
+        editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host));
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(100);
             let mut entry = 0;

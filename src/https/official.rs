@@ -104,6 +104,8 @@ impl Session {
             .is_none_or(|g| now >= g.refresh_at)
     }
 
+    pub(crate) fn cached_ticket(&self) -> Option<&Ticket> { self.ticket.as_ref() }
+
     pub fn signed_out(&self) -> bool {
         self.tokens.is_none()
     }
@@ -327,6 +329,8 @@ impl Ticket {
                     && now - start < self.expiry - now
             })
     }
+
+    pub(crate) fn expires_at(&self) -> i64 { self.expiry }
 
     pub fn admission(
         &self,

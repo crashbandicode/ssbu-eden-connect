@@ -18,6 +18,7 @@ use std::{
 pub(in crate::runtime) const LAN_MESSAGE: &str = "Opening LAN sign-in";
 const FILE: &str = "sd:/ultimate/smash-switch-connect/login-trial.txt";
 static SERIAL: AtomicU64 = AtomicU64::new(1);
+pub(super) fn serial() -> u64 { SERIAL.load(Ordering::Acquire) }
 pub(super) fn valid(serial: u64) -> bool {
     serial == SERIAL.load(Ordering::Acquire)
 }
@@ -33,17 +34,30 @@ pub(in crate::runtime) struct Trial {
     login: Login,
     job: Option<JoinHandle<io::Result<(Completion, File)>>>,
     message: Option<&'static str>,
+    region: super::regional::Worker,
 }
 impl Trial {
     pub(in crate::runtime) fn message(&self) -> &'static str {
         self.message.unwrap_or("Opening sign-in")
     }
     pub(in crate::runtime) fn sign_out(&mut self) {
+        self.leave_region();
         cancel_and_is_busy();
         self.login.sign_out();
         self.message = Some("Signed out");
     }
-    pub(in crate::runtime) fn service(&mut self) {
+    pub(in crate::runtime) fn join_region(&mut self, region: crate::relay::official::Region, code: &str) {
+        let result = self.region.start(&self.login, region, code);
+        self.message = Some(result.unwrap_or_else(|reason| reason));
+    }
+
+    pub(in crate::runtime) fn leave_region(&mut self) {
+        self.region.leave();
+    }
+
+    pub(in crate::runtime) fn service(&mut self, scratch: &mut [u8]) {
+        if let Some(message) = self.region.service(scratch) { self.message = Some(message); }
+
         let was = self.login.signed_in();
         self.login.release_closed_visit(current);
         if was && !self.login.signed_in() {
@@ -72,6 +86,7 @@ impl Trial {
         }
     }
     pub(in crate::runtime) fn start(&mut self) {
+        self.leave_region();
         let Some(visit) = current() else { return };
         if self.job.is_some() || BUSY.swap(true, Ordering::AcqRel) {
             self.message = Some("Applet already active");
