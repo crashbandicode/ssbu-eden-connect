@@ -15,6 +15,8 @@ impl Drop for WebData {
 unsafe extern "C" {
     #[link_name = "_ZN2nn3web14ShowWebPageArgC1EPKc"]
     fn construct(arg: *mut WebData, url: *const u8);
+    #[link_name = "_ZN2nn3web18WebPageReturnValueC1Ev"]
+    fn construct_result(result: *mut WebData);
     #[link_name = "_ZN2nn3web14ShowWebPageArg14SetCallbackUrlEPKc"]
     fn callback(arg: *mut WebData, prefix: *const u8);
     #[link_name = "_ZN2nn3web11ShowWebPageEPNS0_18WebPageReturnValueERKNS0_14ShowWebPageArgE"]
@@ -82,7 +84,10 @@ pub(super) fn run(a: &Attempt) -> Outcome {
     }
     wipe(&mut launch);
     if a.check().is_ok() {
-        out.rc = unsafe { show(&mut result, &arg) };
+        out.rc = unsafe {
+            construct_result(&mut result);
+            show(&mut result, &arg)
+        };
         if out.rc == 0 {
             out.exit = unsafe { reason(&result) };
             if out.exit == 3 && a.check().is_ok() {
