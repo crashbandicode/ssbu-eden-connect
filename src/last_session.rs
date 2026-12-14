@@ -25,9 +25,35 @@ impl LastSession {
     }
 }
 
+// Leave room for older optional fields without allocating from the SD file size.
+pub(crate) fn read_settings(path: &std::path::Path) -> std::io::Result<LastSession> {
+    use std::io::{ErrorKind, Read};
+    const LIMIT: usize = 4096;
+    let mut text = String::new();
+    std::fs::File::open(path)?.take(LIMIT as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > LIMIT { return Err(ErrorKind::InvalidData.into()); }
+    Ok(LastSession::parse(&text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_read_rejects_oversize_without_changing_the_file() {
+        let path = std::env::temp_dir().join(format!("eden-connect-settings-{}", std::process::id()));
+        let mut record = b"192.0.2.12:34567\nhost_port=54321\n".to_vec();
+        record.resize(4096, b'x');
+        std::fs::write(&path, &record).unwrap();
+        let last = read_settings(&path).unwrap();
+        assert_eq!(last.join.unwrap().port(), 34567);
+        assert_eq!(last.host_port, 54321);
+        record.push(b'x');
+        std::fs::write(&path, &record).unwrap();
+        assert_eq!(read_settings(&path).err().unwrap().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), record);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn old_file_preserves_join_and_defaults_host() {

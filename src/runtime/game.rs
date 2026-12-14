@@ -341,18 +341,20 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
             }
         }
         if route == crate::local_mode::SdkRoute::Native { return native(); }
-        if i==0 || i==1 {
-            OWNER.finalize(previous);
-            THREADS.reset();
-            return if i==0 { native() } else { Outcome{value:0,native:0} };
-        }
         if (15..=21).contains(&i) {
             if i == 15 && get(6).wrapping_sub(BASE.load(Acquire)) == crate::thread_gate::SOCKET_RETURN {
                 return Outcome { value: sockets::disconnected(), native: 0 };
             }
             return native();
         }
+        // An already-owned LDN visit stays virtual through disconnect, including
+        // a duplicate Initialize. Only Finalize or parent release gives it up.
         let rc=match i {
+            1 => {
+                OWNER.finalize(previous);
+                THREADS.reset();
+                0
+            }
             4=>{
                 if let Some(out)=NonNull::new(get(0) as *mut nn::os::SystemEventType) {
                     unsafe {STATE_EVENT.attach(out)};

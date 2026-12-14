@@ -118,7 +118,7 @@ pub fn disconnected_reply(import: usize, state: &std::sync::atomic::AtomicU32) -
         8 | 12 => {state.store(State::Station as u32,Release);0}
         9 | 23 => {state.store(State::Initialized as u32,Release);0}
         26 => {state.store(State::AccessPoint as u32,Release);0}
-        11 | 22 | 25 => CONNECTION_FAILED,
+        0 | 11 | 22 | 25 => CONNECTION_FAILED,
         _ => BAD_STATE,
     }
 }
@@ -173,6 +173,9 @@ mod tests {
                 assert_eq!(sdk_route(import, owner.snapshot(), true, true), SdkRoute::Active);
             }
             owner.retire();
+            let disconnected = std::sync::atomic::AtomicU32::new(crate::ldn::State::Station as u32);
+            assert_eq!(sdk_route(0, owner.snapshot(), false, true), SdkRoute::Disconnected);
+            assert_eq!(disconnected_reply(0, &disconnected), crate::ldn::CONNECTION_FAILED);
             for import in ldn_imports() {
                 assert_eq!(sdk_route(import, owner.snapshot(), false, true), SdkRoute::Disconnected);
             }

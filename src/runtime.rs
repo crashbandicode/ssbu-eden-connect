@@ -351,8 +351,11 @@ fn last_session() -> io::Result<crate::last_session::LastSession> {
     let present = model::entry_present(unsafe {
         nn::fs::GetEntryType(&mut entry, c"sd:/ultimate/eden-connect/last-host.txt".as_ptr().cast())
     } as u32)?;
-    let text = if present { fs::read_to_string(LAST)? } else { String::new() };
-    Ok(crate::last_session::LastSession::parse(&text))
+    if present {
+        crate::last_session::read_settings(Path::new(LAST))
+    } else {
+        Ok(crate::last_session::LastSession::parse(""))
+    }
 }
 
 fn remember(update: impl FnOnce(&mut crate::last_session::LastSession)) {
