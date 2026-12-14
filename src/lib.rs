@@ -27,6 +27,8 @@ pub mod action_queue;
 #[cfg(test)] mod contention_tests;
 
 pub mod dashboard_layout;
+#[cfg(any(target_os = "switch", test))]
+mod lan_qr;
 pub mod local_mode;
 
 pub mod closing;

@@ -74,6 +74,51 @@ unsafe fn find(root:*mut Pane,name:&CStr)->Option<*mut Pane>{
 unsafe fn show(p:*mut Pane, visible:bool) {
     (*p).flags=((*p).flags&!1)|u8::from(visible);
 }
+// The backing Picture immediately follows the status TextBox. Its native
+// children are the black strips, in file order. No game pointer is retained.
+unsafe fn lan_qr(status: *mut Pane, text: &str) {
+    let link = (*status).link.next;
+    if link.is_null() || (*status).parent.is_null()
+        || link == std::ptr::addr_of_mut!((*(*status).parent).children_list) { return; }
+    let backing = link.byte_sub(std::mem::offset_of!(Pane, link)).cast::<Pane>();
+    if CStr::from_ptr((*backing).name.as_ptr().cast()) != c"ssc_qr" { return; }
+    let url = text.split_once(" http://").map(|(warning, _)| &text[warning.len()+1..]);
+    let y = if url.is_some() { -82.0 } else { 362.0 };
+    if (*status).pos_y != y {
+        (*status).pos_y = y;
+        (*status).flags |= 1 << 4; // IsGlobalMatrixDirty
+    }
+    let Some(url) = url else { show(backing, false); return; };
+    // Cache the last attempt on the pane, so an unchanged frame only checks
+    // the displayed URL. A new layout starts with zeroed user data.
+    let stamp = url.bytes().fold(0xcbf29ce484222325u64, |n,b| (n ^ u64::from(b)).wrapping_mul(0x100000001b3));
+    let cache = (*backing).user_data.as_mut_ptr().cast::<u64>();
+    if (*backing).flags & 1 != 0 && cache.read_unaligned() == stamp { return; }
+    let Some(rows) = crate::lan_qr::encode(url.as_bytes()) else { show(backing,false); return; };
+    let end = std::ptr::addr_of_mut!((*backing).children_list);
+    let mut node = (*end).next;
+    for (y, mut row) in rows.into_iter().enumerate() {
+        while row != 0 {
+            if node.is_null() || node == end { show(backing,false); return; }
+            let strip = node.byte_sub(std::mem::offset_of!(Pane, link)).cast::<Pane>();
+            let start = row.trailing_zeros();
+            let width = (row >> start).trailing_ones();
+            (*strip).pos_x = (start as f32 + width as f32 * 0.5 - 14.5) * 8.0;
+            (*strip).pos_y = (14.0 - y as f32) * 8.0;
+            (*strip).size_x = width as f32 * 8.0;
+            (*strip).size_y = 8.0;
+            (*strip).flags |= 1 | (1 << 4);
+            node = (*node).next;
+            row &= !((1 << (start+width))-1);
+        }
+    }
+    while !node.is_null() && node != end {
+        show(node.byte_sub(std::mem::offset_of!(Pane, link)).cast(),false);
+        node = (*node).next;
+    }
+    cache.write_unaligned(stamp);
+    show(backing,true);
+}
 unsafe fn paint_text(p:*mut Pane,text:&str,focus:bool) {
     let tb=&mut *(p as *mut TextBox);
     // TrainingRooms ui/pane.rs: let the game's UI job own and resize its
@@ -387,6 +432,7 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     let Some(line)=super::room_status::line() else{return;};
     let n=line.iter().position(|b|*b==0).unwrap_or(line.len());
     let text=std::str::from_utf8(&line[..n]).unwrap_or("");
+    if name==b"local_top" {lan_qr(pane,text);}
     show(pane,!text.is_empty());
     if !text.is_empty(){paint_text(pane,text,name==b"local_top");}
 }

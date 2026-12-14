@@ -126,7 +126,30 @@ const LOCAL_LAYOUT:usize=126624;
 const LOCAL_LEN:usize=22064;
 const LOCAL_NEW:usize=LOCAL_ARCHIVE.next_multiple_of(16);
 const LOCAL_TEXT:usize=168+192;
-pub const LOCAL_CAPACITY:usize=LOCAL_NEW+LOCAL_LEN+LOCAL_TEXT;
+// A solid Picture can cover one horizontal run. Version 3 has at most
+// fifteen disjoint runs per row. Hidden children belong to one native parent.
+pub(crate) const QR_RUNS: usize = 29 * 15;
+const PICTURE: usize = 104;
+const QR_SIZE: usize = PICTURE * (1 + QR_RUNS) + 16; // parent, pas1, children, pae1
+pub const LOCAL_CAPACITY:usize=LOCAL_NEW+LOCAL_LEN+LOCAL_TEXT+QR_SIZE;
+
+fn qr_picture(dst: &mut [u8], material: u16, backing: bool) {
+    dst.fill(0);
+    dst[..4].copy_from_slice(b"pic1");
+    put32(dst, 4, PICTURE);
+    dst[10] = 255;
+    let name: &[u8] = if backing { b"ssc_qr" } else { b"qr_run" };
+    dst[12..12+name.len()].copy_from_slice(name);
+    for at in [68,72] { dst[at..at+4].copy_from_slice(&1f32.to_le_bytes()); }
+    if backing {
+        dst[48..52].copy_from_slice(&100f32.to_le_bytes());
+        for at in [76,80] { dst[at..at+4].copy_from_slice(&296f32.to_le_bytes()); }
+        dst[84..100].fill(255);
+    } else {
+        for at in [87,91,95,99] { dst[at] = 255; }
+    }
+    dst[100..102].copy_from_slice(&material.to_le_bytes());
+}
 
 pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
     if actual!=LOCAL_ARCHIVE || buffer.len()<LOCAL_CAPACITY
@@ -136,10 +159,10 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
     buffer[actual..LOCAL_NEW].fill(0);
     buffer.copy_within(LOCAL_LAYOUT..LOCAL_LAYOUT+INSERT,LOCAL_NEW);
     buffer.copy_within(LOCAL_LAYOUT+19452..LOCAL_LAYOUT+19452+168,LOCAL_NEW+INSERT);
-    buffer.copy_within(LOCAL_LAYOUT+INSERT..LOCAL_LAYOUT+LOCAL_LEN,LOCAL_NEW+INSERT+LOCAL_TEXT);
+    buffer.copy_within(LOCAL_LAYOUT+INSERT..LOCAL_LAYOUT+LOCAL_LEN,LOCAL_NEW+INSERT+LOCAL_TEXT+QR_SIZE);
     let layout=&mut buffer[LOCAL_NEW..LOCAL_CAPACITY];
-    put32(layout,12,LOCAL_LEN+LOCAL_TEXT);
-    layout[16..18].copy_from_slice(&149u16.to_le_bytes());
+    put32(layout,12,LOCAL_LEN+LOCAL_TEXT+QR_SIZE);
+    layout[16..18].copy_from_slice(&(149u16 + QR_RUNS as u16 + 3).to_le_bytes());
     let t=&mut layout[INSERT..INSERT+LOCAL_TEXT];
     put32(t,4,LOCAL_TEXT);
     t[8] &= !1;
@@ -148,6 +171,15 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
     t[76..80].copy_from_slice(&860f32.to_le_bytes());t[80..84].copy_from_slice(&58f32.to_le_bytes());
     t[112..116].copy_from_slice(&26f32.to_le_bytes());t[116..120].copy_from_slice(&38f32.to_le_bytes());
     reserve_text(t);
+    // The status TextBox's native material already supplies the solid endpoints.
+    let material = u16::from_le_bytes([t[88], t[89]]);
+    let qr = &mut layout[INSERT+LOCAL_TEXT..INSERT+LOCAL_TEXT+QR_SIZE];
+    qr_picture(&mut qr[..PICTURE], material, true);
+    qr[PICTURE..PICTURE+8].copy_from_slice(b"pas1\x08\0\0\0");
+    for strip in qr[PICTURE+8..QR_SIZE-8].chunks_exact_mut(PICTURE) {
+        qr_picture(strip, material, false);
+    }
+    qr[QR_SIZE-8..].copy_from_slice(b"pae1\x08\0\0\0");
     put32(buffer,832+8,LOCAL_NEW-LOCAL_DATA);
     put32(buffer,832+12,LOCAL_CAPACITY-LOCAL_DATA);
     put32(buffer,8,LOCAL_CAPACITY);
