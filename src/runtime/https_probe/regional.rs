@@ -87,6 +87,14 @@ impl Worker {
         Ok("Joining private official lobby")
     }
 
+    pub(super) fn admitted_room(&mut self) -> Option<Box<crate::runtime::private::Private>> {
+        let a = self.active.as_ref()?;
+        if !owns(a.visit, a.serial) || !a.connection.admitted() { return None; }
+        let a = self.active.take()?;
+        let room = crate::relay::room::Room::official(a.connection);
+        Some(crate::runtime::private::Private::with_room(a.socket, room, 39421, a.start))
+    }
+    pub(super) fn busy(&self) -> bool { self.active.is_some() || self.pending.is_some() }
     pub(super) fn leave(&mut self) {
         self.pending = None;
         if let Some(mut active) = self.active.take() {
@@ -114,7 +122,7 @@ impl Worker {
         if let Some(p) = &self.pending {
             // As for sign-in, wait for a fresh native Rooms List frame from
             // this selection. Transient rescans can finish on their own.
-            if self.dns.is_none() && crate::runtime::dashboard::list_tick() > p.armed_at {
+            if self.dns.is_none() && (crate::runtime::editor::awaiting_admission(p.visit.scene) || crate::runtime::dashboard::list_tick() > p.armed_at) {
                 let host = CString::new(p.join.region.endpoint().0).unwrap();
                 let (visit, serial) = (p.visit, p.serial);
                 match std::thread::Builder::new()

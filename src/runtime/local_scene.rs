@@ -18,6 +18,10 @@ pub(super) fn closing_window(visit: NonZeroU64) -> bool {
     let now=unsafe { skyline::nn::os::GetSystemTick() } as u64;
     crate::closing::window_open(EXITING.load(Acquire),visit.get(),RELEASE_TICK.load(Acquire),now)
 }
+// Worker reserves the next epoch only across the confirmed Local Wireless
+// entry, while the parent still holds native Initialize for relay admission.
+static NEXT_ADMISSION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(super) fn reserve_account(id: std::num::NonZeroU32) { NEXT_ADMISSION.store(id.get(), Release); }
 static ROOM: AtomicU64 = AtomicU64::new(0);
 const TABLE: usize = 0x50b7e78;
 const INITIALIZE: usize = 0x23309d0;
@@ -34,10 +38,12 @@ pub(super) fn account_visit() -> Option<crate::https::Visit> {
     }
     Some(crate::https::Visit {
         scene,
-        admission: NonZeroU64::new(super::ADMISSION.epoch().into())?,
+        admission: NonZeroU64::new(u64::from(if super::editor::awaiting_admission(scene) && NEXT_ADMISSION.load(Acquire) != 0 {
+            NEXT_ADMISSION.load(Acquire)
+        } else { super::ADMISSION.epoch() }))?,
     })
 }
-pub(super) fn bind(visit: NonZeroU64) { ROOM.store(visit.get(),Release); }
+pub(super) fn bind(visit: NonZeroU64) { NEXT_ADMISSION.store(0,Release); ROOM.store(visit.get(),Release); }
 pub(super) fn clear() { ROOM.store(0,Release); }
 pub(super) fn active() -> bool { MODE.permits(room_visit()) }
 

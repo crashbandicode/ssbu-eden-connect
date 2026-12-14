@@ -94,6 +94,7 @@ pub(super) struct Editor {
     submitted: bool,
     hosting: bool,
     private:bool,
+    official: Option<crate::relay::official::Region>,
     profile: Profile,
     applet: Option<Action>,
     editing_account: bool,
@@ -124,7 +125,7 @@ impl Editor {
             Ok(None) => (Account::default(), "Choose Sign in"),
             Err(_) => (Account::default(), "Check account file"),
         };
-        Self {visit:0,submitted:false,hosting:false,applet:None,private:false,profile:Profile::Eden,editing_account:false,trial:Default::default(),account,account_note,
+        Self {visit:0,submitted:false,hosting:false,applet:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),account,account_note,
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None}
     }
     fn publish(&self, message: &'static str) {
@@ -207,21 +208,19 @@ impl Editor {
     // The command file and dashboard submit share the form, generation, scene
     // handoff and dispatch. Staging never opens a socket or changes the SDK.
     pub(super) fn file_command(&mut self, command: Command<'_>, dispatch: impl FnOnce(Command<'_>)) {
-        if let Command::OfficialJoin(region, code) = command {
-            self.trial.join_region(region, code);
-            return;
-        }
         self.trial.leave_region();
         close();
         erase(&mut self.password);
         self.visit = VISIT.load(Ordering::Acquire);
         self.submitted = false;
         self.applet=None;
+        self.official=None;
         self.private=matches!(command,Command::PrivateHost(_)|Command::PrivateJoin(_));
         let (host, ip, port, password) = match command {
             Command::PrivateJoin(to)=>(false,Some(*to.ip()),to.port(),""),
             Command::PrivateHost(port)=>(true,None,port,""),
-            Command::OfficialJoin(..) | Command::ConsoleTest | Command::SignIn => unreachable!("handled before native entry"),
+            Command::OfficialJoin(region,code)=>{self.official=Some(region);(false,None,0,code)}
+            Command::ConsoleTest | Command::SignIn => unreachable!("handled before native entry"),
             Command::Leave => { dispatch(Command::Leave); return; }
             Command::Host(port, password, default) => {
                 self.seats=last_session().map_or(default, |last|last.host_seats);
@@ -259,6 +258,8 @@ impl Editor {
                             Action::SignIn => Command::SignIn,
                             _ => Command::ConsoleTest,
                         },Profile::Eden);
+                    } else if let Some(region) = self.official {
+                        dispatch(Command::OfficialJoin(region, &self.password), Profile::OpenSmash);
                     } else if self.private {
                         if self.hosting {dispatch(Command::PrivateHost(self.port), Profile::OpenSmash);}
                         else if let Some(ip)=self.ip {dispatch(Command::PrivateJoin(SocketAddrV4::new(ip,self.port)),Profile::OpenSmash);}
@@ -278,6 +279,7 @@ impl Editor {
             n if n==Action::HostForm as u8 || n==Action::JoinForm as u8 || n==Action::PrivateJoin as u8 || n==Action::PrivateHost as u8 => {
                 erase(&mut self.password);
                 room_status::publish(room_status::Status::Idle);
+                self.official=None;
                 self.editing_account=false;
                 self.hosting=n==Action::HostForm as u8 || n==Action::PrivateHost as u8;
                 self.private=n==Action::PrivateJoin as u8 || n==Action::PrivateHost as u8;

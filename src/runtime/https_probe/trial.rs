@@ -68,13 +68,25 @@ impl Trial {
         self.message = Some(message);
         message
     }
-    pub(in crate::runtime) fn join_region(
-        &mut self,
-        region: crate::relay::official::Region,
-        code: &str,
-    ) {
-        let result = self.region.start(&self.login, region, code);
-        self.message = Some(result.unwrap_or_else(|reason| reason));
+    pub(in crate::runtime) fn prepare_region(&mut self, region: crate::relay::official::Region, code: &str, stage: &mut u8)
+        -> Result<Option<Box<crate::runtime::private::Private>>, &'static str> {
+        match *stage {
+            0 => {
+                self.start(true);
+                *stage = 1;
+            }
+            1 if self.job.is_none() => {
+                if !self.login.signed_in() { return Err(self.message()); }
+                self.region.start(&self.login, region, code)?;
+                *stage = 2;
+            }
+            2 => {
+                if let Some(room) = self.region.admitted_room() { return Ok(Some(room)); }
+                if !self.region.busy() { return Err(self.message()); }
+            }
+            _ => (),
+        }
+        Ok(None)
     }
 
     pub(in crate::runtime) fn leave_region(&mut self) {
@@ -113,7 +125,7 @@ impl Trial {
             });
         }
     }
-    pub(in crate::runtime) fn start(&mut self) {
+    pub(in crate::runtime) fn start(&mut self, require_saved: bool) {
         self.leave_region();
         let Some(visit) = current() else { return };
         if self.job.is_some() || BUSY.swap(true, Ordering::AcqRel) {
@@ -133,6 +145,11 @@ impl Trial {
             }
         };
         let resuming = initial.is_some();
+        if require_saved && !resuming {
+            BUSY.store(false, Ordering::Release);
+            self.message = Some("Sign in from Account first");
+            return;
+        }
         // 24 state bytes and two independent port bytes.
         let mut random = [0u8; 24 + 2];
         if let Err(error) = crate::entropy::fill(&mut random) {

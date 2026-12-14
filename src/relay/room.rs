@@ -38,6 +38,8 @@ impl Room {
         Self { role: Role::Official(Box::new(connection)), state, mask: 0, replaced: 0, next: 0 }
     }
 
+    pub fn is_official(&self) -> bool { matches!(self.role, Role::Official(_)) }
+
     pub fn region(&mut self) -> Option<&mut official::Connection> {
         match &mut self.role { Role::Official(c) => Some(c), _ => None }
     }
