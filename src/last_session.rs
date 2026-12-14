@@ -86,6 +86,14 @@ mod tests {
         }
     }
     #[test]
+    fn private_settings_are_independent() {
+        let mut last=LastSession::parse("192.0.2.1:31000\nhost_port=31001\nprivate_port=0");
+        assert_eq!(last.private_port,crate::relay::PORT);
+        last.private_join=Some("192.0.2.2:41000".parse().unwrap());last.private_port=41001;
+        let read=LastSession::parse(&last.encode());
+        assert_eq!((read.join,read.host_port,read.private_join,read.private_port),(last.join,31001,last.private_join,41001));
+    }
+    #[test]
     fn old_file_preserves_join_and_defaults_host() {
         let last = LastSession::parse("192.0.2.12:34567\n");
         assert_eq!(last.join.unwrap().port(), 34567);

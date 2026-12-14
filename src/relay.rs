@@ -141,7 +141,7 @@ pub fn roster(w: &[u8], welcome: Option<Nonce>) -> Option<(Option<Ipv4Addr>, u8)
         return None;
     }
     let mut mask = 0u8;
-    for member in w[at + 1..].chunks_exact(36) {
+    for member in w[at + 1..].as_chunks::<36>().0 {
         let bit = 1 << index(get::<4>(member, 0)?.into())?;
         if mask & bit != 0 {
             return None;

@@ -21,7 +21,7 @@ enum Role {
     },
     Host {
         nick: Name,
-        peers: [Option<Member>; 7],
+        peers: Box<[Option<Member>; 7]>,
     },
 }
 pub struct Room {
@@ -51,7 +51,7 @@ impl Room {
         Self {
             role: Role::Host {
                 nick,
-                peers: [None; 7],
+                peers: Box::new([None; 7]),
             },
             state: State::Joined(HOST),
             mask: 1,
@@ -147,7 +147,7 @@ impl Room {
             Role::Host { peers, .. } => {
                 self.next = now + 1000;
                 let mut changed = false;
-                for member in peers {
+                for member in peers.iter_mut() {
                     if member.is_some_and(|m| now.saturating_sub(m.last) > 10000) {
                         *member = None;
                         changed = true;
@@ -174,7 +174,7 @@ impl Room {
                 rejoining,
                 ..
             } => {
-                if from != *server {
+                if from != *server || matches!(self.state,State::End(_)) {
                     return Ok(false);
                 }
                 match kind(w) {

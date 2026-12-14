@@ -160,9 +160,9 @@ mod tests {
     #[test]
     fn all_ldn_imports_follow_the_virtual_visit_for_both_transport_roles() {
         use crate::model::Command;
-        for command in [Command::Host(24872, ""), Command::Join("192.0.2.1:24872".parse().unwrap(), "")] {
+        for command in [Command::Host(24872, ""), Command::Join("192.0.2.1:24872".parse().unwrap(), ""),Command::PrivateHost(39420),Command::PrivateJoin("192.0.2.1:39420".parse().unwrap())] {
             let owner = Ownership::new();
-            let epoch = match command { Command::Host(..) => 1, Command::Join(..) => 2, Command::Leave => unreachable!() };
+            let epoch = match command { Command::Host(..)|Command::PrivateHost(_) => 1, Command::Join(..)|Command::PrivateJoin(_) => 2, Command::Leave => unreachable!() };
             owner.activate(epoch);
             assert!(owner.begin(owner.snapshot()));
             owner.initialized(epoch.into(), true);
