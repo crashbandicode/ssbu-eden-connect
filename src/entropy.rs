@@ -43,15 +43,17 @@ pub(crate) fn fill(out: &mut [u8]) -> io::Result<()> {
         core::arch::asm!("mrs {}, tpidrro_el0", out(reg) tls, options(nostack, nomem));
         let request = entropy_request(out.as_mut_ptr() as u64, size);
         tls.copy_from_nonoverlapping(request.as_ptr(), request.len());
+        // A kernel return may clear volatile registers (including x8).
+        // LLVM must preserve the reply pointer and other live values across both SVCs.
         let send_rc: u32;
-        core::arch::asm!("svc 0x21", inlateout("w0") handle => send_rc, options(nostack));
+        core::arch::asm!("svc 0x21", inlateout("w0") handle => send_rc, clobber_abi("C"), options(nostack));
         let reply = if send_rc == 0 {
             entropy_reply(&*tls.cast())
         } else {
             Err(io::Error::from_raw_os_error(send_rc as i32))
         };
         let close_rc: u32;
-        core::arch::asm!("svc 0x16", inlateout("w0") handle => close_rc, options(nostack));
+        core::arch::asm!("svc 0x16", inlateout("w0") handle => close_rc, clobber_abi("C"), options(nostack));
         let result = reply.and_then(|_| match close_rc {
             0 => Ok(()),
             rc => Err(io::Error::from_raw_os_error(rc as i32)),
