@@ -166,3 +166,42 @@ fn malformed_chunk_extensions_do_not_publish_a_body() {
         }
     }
 }
+
+#[test]
+fn json_media_type_requires_one_unambiguous_header() {
+    for (headers, json) in [
+        ("Content-Type: application/json\r\n", true),
+        (
+            "content-type: Application/JSON ; charset=\"utf-8\"\r\n",
+            true,
+        ),
+        ("Content-Type: application/json;foo=\"a;b\"\r\n", true),
+        ("", false),
+        ("Content-Type: text/html\r\n", false),
+        ("Content-Type: application/jsonx\r\n", false),
+        ("Content-Type: application/json,text/html\r\n", false),
+        (
+            "Content-Type: text/html\r\nContent-Type: application/json\r\n",
+            false,
+        ),
+        (
+            "Content-Type: application/json\r\nContent-Type: application/json\r\n",
+            false,
+        ),
+        ("Content-Type: application/json; charset\r\n", false),
+        ("Content-Type: application/json; charset=\"open\r\n", false),
+    ] {
+        let wire = format!("HTTP/1.1 200 OK\r\n{headers}Content-Length: 2\r\n\r\n{{}}");
+        for result in [
+            response(wire.as_bytes()),
+            response(Bytewise(wire.as_bytes())),
+        ] {
+            let parsed = result.unwrap();
+            assert_eq!(parsed.json_content, json);
+            assert_eq!(parsed.body.bytes(), b"{}");
+        }
+    }
+
+    let wire = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\nContent-Type: text/html\r\n\r\n";
+    assert!(!response(wire.as_slice()).unwrap().json_content);
+}

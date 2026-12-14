@@ -141,6 +141,8 @@ fn request_with_auth(
 
 pub struct Response {
     pub status: u16,
+    /// Exactly one unambiguous application/json Content-Type header.
+    pub json_content: bool,
     pub body: Scratch,
 }
 
@@ -217,23 +219,29 @@ fn after_token(bytes: &[u8]) -> io::Result<&[u8]> {
     }
 }
 
-fn chunk_size(line: &[u8]) -> io::Result<usize> {
-    // These are the only control bytes permitted in extension whitespace or quoted text.
-    if line.iter().any(|&b| (b < 32 && b != b'\t') || b == 127) {
+// Chunk extensions allow a bare name and whitespace around the equals sign.
+// Media-type parameters require name=value. Both use the same tokens and quoted strings.
+fn parameters(mut rest: &[u8], bare_allowed: bool) -> io::Result<()> {
+    if rest.iter().any(|&b| (b < 32 && b != b'\t') || b == 127) {
         return Err(invalid());
     }
-    let digits = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
-    let (hex, mut rest) = line.split_at(digits);
-    let size = usize::from_str_radix(std::str::from_utf8(hex).map_err(|_| invalid())?, 16)
-        .map_err(|_| invalid())?;
     while !rest.is_empty() {
         let name = rest
             .trim_ascii_start()
             .strip_prefix(b";")
             .ok_or_else(invalid)?;
         rest = after_token(name.trim_ascii_start())?;
-        if let Some(value) = rest.trim_ascii_start().strip_prefix(b"=") {
-            let value = value.trim_ascii_start();
+        let tail = if bare_allowed {
+            rest.trim_ascii_start()
+        } else {
+            rest
+        };
+        if let Some(value) = tail.strip_prefix(b"=") {
+            let value = if bare_allowed {
+                value.trim_ascii_start()
+            } else {
+                value
+            };
             if let Some(quoted) = value.strip_prefix(b"\x22") {
                 let mut chars = quoted.iter();
                 loop {
@@ -250,9 +258,29 @@ fn chunk_size(line: &[u8]) -> io::Result<usize> {
             } else {
                 rest = after_token(value)?;
             }
+        } else if !bare_allowed {
+            return Err(invalid());
         }
     }
+    Ok(())
+}
+
+fn chunk_size(line: &[u8]) -> io::Result<usize> {
+    let digits = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    let (hex, rest) = line.split_at(digits);
+    let size = usize::from_str_radix(std::str::from_utf8(hex).map_err(|_| invalid())?, 16)
+        .map_err(|_| invalid())?;
+    parameters(rest, true)?;
     Ok(size)
+}
+
+fn is_json_type(value: &[u8]) -> bool {
+    let mime = b"application/json";
+    value
+        .split_at_checked(mime.len())
+        .is_some_and(|(kind, rest)| {
+            kind.eq_ignore_ascii_case(mime) && parameters(rest, false).is_ok()
+        })
 }
 
 fn field(line: &[u8]) -> io::Result<(&[u8], &[u8])> {
@@ -299,13 +327,16 @@ pub fn response(reader: impl Read) -> io::Result<Response> {
     }
     let mut length = None;
     let mut chunked = false;
+    let mut json_content = None;
     loop {
         let bytes = input.line(&mut line, &mut budget)?;
         if bytes.is_empty() {
             break;
         }
         let (key, val) = field(bytes)?;
-        if key.eq_ignore_ascii_case(b"Content-Length") {
+        if key.eq_ignore_ascii_case(b"Content-Type") {
+            json_content = Some(json_content.is_none() && is_json_type(val));
+        } else if key.eq_ignore_ascii_case(b"Content-Length") {
             if length.is_some() || !val.iter().all(u8::is_ascii_digit) {
                 return Err(invalid());
             }
@@ -328,6 +359,7 @@ pub fn response(reader: impl Read) -> io::Result<Response> {
             return Err(invalid());
         }
     }
+    let mut json_content = json_content.unwrap_or(false);
     if chunked && length.is_some() {
         return Err(invalid());
     }
@@ -335,6 +367,7 @@ pub fn response(reader: impl Read) -> io::Result<Response> {
         // Content-Length on Not Modified describes the selected representation.
         return Ok(Response {
             status,
+            json_content,
             body: Scratch::new(0),
         });
     }
@@ -360,6 +393,9 @@ pub fn response(reader: impl Read) -> io::Result<Response> {
         }
         while !input.line(&mut line, &mut budget)?.is_empty() {
             let (name, _) = field(line.0.strip_suffix(b"\r\n").ok_or_else(invalid)?)?;
+            if name.eq_ignore_ascii_case(b"Content-Type") {
+                json_content = false;
+            }
             if [
                 b"Content-Length".as_slice(),
                 b"Transfer-Encoding",
@@ -381,5 +417,9 @@ pub fn response(reader: impl Read) -> io::Result<Response> {
             input.copy(&mut body, n)?;
         }
     }
-    Ok(Response { status, body })
+    Ok(Response {
+        status,
+        json_content,
+        body,
+    })
 }
