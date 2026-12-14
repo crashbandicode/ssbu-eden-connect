@@ -28,6 +28,7 @@ pub struct Room {
     role: Role,
     pub state: State,
     mask: u8,
+    replaced: u8,
     next: u64,
 }
 impl Room {
@@ -44,6 +45,7 @@ impl Room {
             },
             state: State::Connecting,
             mask: 0,
+            replaced: 0,
             next: 0,
         }
     }
@@ -55,6 +57,7 @@ impl Room {
             },
             state: State::Joined(HOST),
             mask: 1,
+            replaced: 0,
             next: 0,
         }
     }
@@ -63,6 +66,10 @@ impl Room {
     }
     pub fn member_mask(&self) -> u8 {
         self.mask
+    }
+    /// A new nonce may take over the same virtual address even when the roster mask is unchanged.
+    pub fn take_departed(&mut self, previous: u8) -> u8 {
+        (previous & !self.mask) | std::mem::take(&mut self.replaced)
     }
     pub fn server(&self) -> Option<SocketAddrV4> {
         match self.role {
@@ -77,7 +84,7 @@ impl Room {
             None
         }
     }
-    fn publish(&mut self, welcome: Option<usize>, send: &mut Send) -> bool {
+    fn publish(&mut self, welcome: Option<usize>, changed: bool, send: &mut Send) -> bool {
         let Role::Host { nick, peers } = &self.role else {
             return false;
         };
@@ -91,10 +98,12 @@ impl Room {
         };
         self.mask = entries().fold(0, |bits, (ip, _)| bits | 1 << index(ip).unwrap());
         let mut buf = [0; 26 + 8 * 36];
-        let len = write_roster(&mut buf, None, entries()).unwrap();
         let mut ok = true;
-        for peer in peers.iter().flatten() {
-            ok &= send(peer.endpoint, &buf[..len]);
+        if changed {
+            let len = write_roster(&mut buf, None, entries()).unwrap();
+            for peer in peers.iter().flatten() {
+                ok &= send(peer.endpoint, &buf[..len]);
+            }
         }
         if let Some(i) = welcome {
             let peer = peers[i].unwrap();
@@ -153,7 +162,7 @@ impl Room {
                         changed = true;
                     }
                 }
-                !changed || self.publish(None, send)
+                !changed || self.publish(None, true, send)
             }
         }
     }
@@ -237,9 +246,11 @@ impl Room {
                         .position(|m| m.is_some_and(|m| m.nonce == nonce));
                     if old != same {
                         if let Some(i) = old {
+                            self.replaced |= 1 << (i + 1);
                             peers[i] = None;
                         }
                     }
+                    let changed = same.is_none() || (old.is_some() && old != same);
                     let Some(i) = same.or_else(|| peers.iter().position(Option::is_none)) else {
                         send(from, &refusal(nonce, 1));
                         return Ok(false);
@@ -247,10 +258,10 @@ impl Room {
                     peers[i] = Some(Member {
                         endpoint: from,
                         nonce,
-                        name: nick,
+                        name: peers[i].map_or(nick, |existing| existing.name),
                         last: now,
                     });
-                    if !self.publish(Some(i), send) {
+                    if !self.publish(Some(i), changed, send) {
                         return Err("send_failed");
                     }
                     return Ok(false);
@@ -271,7 +282,7 @@ impl Room {
                     }
                     Some(8) if w.len() == 12 && w[4..] == member.nonce => {
                         peers[i] = None;
-                        if !self.publish(None, send) {
+                        if !self.publish(None, true, send) {
                             return Err("send_failed");
                         }
                     }

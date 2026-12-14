@@ -195,7 +195,7 @@ pub fn data(route: Route, payload: &[u8], w: &mut [u8]) -> Option<usize> {
     Some(n)
 }
 pub fn read_data(w: &[u8]) -> Option<(Route, &[u8])> {
-    if kind(w) != Some(6) {
+    if kind(w) != Some(6) || w.len() > 16 + MAX_PAYLOAD {
         return None;
     }
     let from = SocketAddrV4::new(get::<4>(w, 4)?.into(), u16::from_be_bytes(get(w, 12)?));

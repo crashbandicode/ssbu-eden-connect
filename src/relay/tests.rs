@@ -61,7 +61,11 @@ fn private_data_vectors() {
     assert_eq!(data(route, body, &mut dst), Some(w.len()));
     assert_eq!(&dst, w);
     assert!(read_data(&w[..15]).is_none());
-    assert!(data(route, &vec![0; 65001], &mut vec![0; 65508]).is_none());
+    let mut wire = vec![0; 16 + MAX_PAYLOAD + 1];
+    wire[..16].copy_from_slice(&w[..16]);
+    assert_eq!(read_data(&wire[..16 + MAX_PAYLOAD]).unwrap().1.len(), MAX_PAYLOAD);
+    assert!(read_data(&wire).is_none());
+    assert!(data(route, &vec![0; MAX_PAYLOAD + 1], &mut wire).is_none());
 }
 #[test]
 fn private_native_vectors() {
@@ -155,4 +159,41 @@ fn private_session_pair() {
     host.receive(3, client, &leave(nonce), &mut |_, _| true)
         .unwrap();
     assert_eq!(host.members(), 1);
+}
+
+#[test]
+fn private_retry_and_slot_reuse() {
+    let a = "192.0.2.11:40001".parse().unwrap();
+    let b = "192.0.2.12:40002".parse().unwrap();
+    let migrated = "192.0.2.11:40003".parse().unwrap();
+    let join_a = join([1; 8], name("first"));
+    let mut host = room::Room::host(name("host"));
+    host.receive(1, a, &join_a, &mut |_, _| true).unwrap();
+    host.receive(2, b, &join([2; 8], name("second")), &mut |_, _| true).unwrap();
+    for endpoint in [a, migrated] {
+        let mut welcomes = 0;
+        host.receive(3, endpoint, &join_a, &mut |to, packet| {
+            assert_eq!(to, endpoint);
+            assert_eq!(roster(packet, Some([1; 8])), Some((Some(virtual_ip(1)), 7)));
+            welcomes += 1;
+            true
+        }).unwrap();
+        assert_eq!(welcomes, 1);
+    }
+    // Stale endpoints cannot use the transferred slot.
+    host.receive(4, a, &leave([1; 8]), &mut |_, _| panic!()).unwrap();
+    let before = host.member_mask();
+    assert_eq!(host.take_departed(before), 0);
+    host.receive(5, migrated, &join([3; 8], name("replacement")), &mut |_, _| true).unwrap();
+    assert_eq!(host.member_mask(), before);
+    assert_eq!(host.take_departed(before), 1 << 1);
+    assert_eq!(host.take_departed(before), 0);
+
+    // A leave and a re-admission in one socket-drain batch still crosses a loss boundary.
+    host.receive(6, migrated, &leave([3; 8]), &mut |_, _| true).unwrap();
+    assert_eq!(host.take_departed(before), 1 << 1);
+    let before = host.member_mask();
+    host.receive(6, a, &join_a, &mut |_, _| true).unwrap();
+    assert_eq!(host.member_mask(), 7);
+    assert_eq!(host.take_departed(before), 0);
 }

@@ -246,6 +246,24 @@ impl Private {
         }
         true
     }
+    fn remove_departed(&mut self, previous: u8) {
+        let lost = self.room.take_departed(previous);
+        if lost == 0 {
+            return;
+        }
+        let Some(ip) = self.room.ip() else { return };
+        for i in 0..8 {
+            if lost & (1 << i) != 0 {
+                let peer = relay::virtual_ip(i);
+                game::lost(peer.octets());
+                self.keeps[i] = 0;
+                self.adverts.retain(|a| owner(&a.net) != peer);
+                if self.station.as_ref().is_some_and(|s| s.host == peer) {
+                    self.forget_station(ip);
+                }
+            }
+        }
+    }
     pub fn tick(
         &mut self,
         buf: &mut [u8],
@@ -258,6 +276,7 @@ impl Private {
         }) {
             return Err("send_failed");
         }
+        self.remove_departed(old);
         for _ in 0..64 {
             if !normal_io() || !local_scene::MODE.permits(Some(self.socket.1)) {
                 break;
@@ -267,9 +286,11 @@ impl Private {
             };
             if !normal_io() || !local_scene::MODE.permits(Some(self.socket.1)){return Ok(());}
             let w = &buf[..n];
+            let old = self.room.member_mask();
             if !self.room.receive(now, from, w, &mut |to, w| {
                 self.socket.send(to, w).is_ok_and(|n| n == w.len())
             })? {
+                self.remove_departed(old);
                 continue;
             }
             let (route, p) = relay::read_data(w).unwrap();
@@ -286,16 +307,6 @@ impl Private {
         let Some(ip) = self.room.ip() else {
             return Ok(());
         };
-        for i in 0..8 {
-            if old & !self.room.member_mask() & (1 << i) != 0 {
-                let peer = relay::virtual_ip(i);
-                game::lost(peer.octets());
-                self.adverts.retain(|a| owner(&a.net) != peer);
-                if self.station.as_ref().is_some_and(|s| s.host == peer) {
-                    self.forget_station(ip);
-                }
-            }
-        }
         self.adverts.retain(|a| now.saturating_sub(a.at) <= 3500);
         if std::mem::take(&mut self.scan) {
             for a in &self.adverts {
