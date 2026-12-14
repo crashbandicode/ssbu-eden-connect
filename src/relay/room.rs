@@ -10,6 +10,7 @@ struct Member {
     last: u64,
 }
 enum Role {
+    Official(Box<official::Connection>),
     Guest {
         server: SocketAddrV4,
         nonce: Nonce,
@@ -32,6 +33,15 @@ pub struct Room {
     next: u64,
 }
 impl Room {
+    pub fn official(connection: official::Connection) -> Self {
+        let state = connection.assigned().map_or(State::Connecting, State::Joined);
+        Self { role: Role::Official(Box::new(connection)), state, mask: 0, replaced: 0, next: 0 }
+    }
+
+    pub fn region(&mut self) -> Option<&mut official::Connection> {
+        match &mut self.role { Role::Official(c) => Some(c), _ => None }
+    }
+
     pub fn guest(server: SocketAddrV4, nonce: Nonce, nick: Name) -> Self {
         Self {
             role: Role::Guest {
@@ -62,6 +72,7 @@ impl Room {
         }
     }
     pub fn members(&self) -> u32 {
+        if let Role::Official(c) = &self.role { return c.members(); }
         self.mask.count_ones()
     }
     pub fn member_mask(&self) -> u8 {
@@ -73,6 +84,7 @@ impl Room {
     }
     pub fn server(&self) -> Option<SocketAddrV4> {
         match self.role {
+            Role::Official(ref c) => Some(c.endpoint()),
             Role::Guest { server, .. } => Some(server),
             _ => None,
         }
@@ -118,6 +130,15 @@ impl Room {
             return true;
         }
         match &mut self.role {
+            Role::Official(connection) => {
+                let ok = connection.tick(now, local, |to, p| {
+                    if send(to, p) { Ok(()) } else { Err(std::io::ErrorKind::BrokenPipe.into()) }
+                }).is_ok();
+                if connection.assigned().is_none() && matches!(self.state, State::Joined(_)) {
+                    self.state = State::End("room_closed");
+                }
+                ok
+            }
             Role::Guest {
                 server,
                 nonce,
@@ -175,6 +196,13 @@ impl Room {
         send: &mut Send,
     ) -> Result<bool, &'static str> {
         match &mut self.role {
+            Role::Official(connection) => {
+                connection.receive(from, w, now).map_err(|_| "join_refused")?;
+                if let Some(ip) = connection.assigned() {
+                    self.state = State::Joined(ip);
+                }
+                return Ok(connection.inbound_data(from, w));
+            }
             Role::Guest {
                 server,
                 nonce,
@@ -315,6 +343,7 @@ impl Room {
     }
     fn transmit(&self, route: Route, w: &[u8], send: &mut Send) -> bool {
         match &self.role {
+            Role::Official(c) => c.admitted() && (route.broadcast || relay_address(*route.to.ip())) && send(c.endpoint(), w),
             Role::Guest { server, .. } => send(*server, w),
             Role::Host { peers, .. } => {
                 let mut ok = true;
@@ -334,7 +363,12 @@ impl Room {
         read_data(w)
             .is_some_and(|(r, _)| Some(*r.from.ip()) == self.ip() && self.transmit(r, w, send))
     }
-    pub fn leave(&self, send: &mut Send) {
+    pub fn leave(&mut self, send: &mut Send) {
+        if let Role::Official(connection) = &mut self.role {
+            let _ = connection.leave(|to, p| {
+                if send(to, p) { Ok(()) } else { Err(std::io::ErrorKind::BrokenPipe.into()) }
+            });
+        }
         if let Role::Guest { server, nonce, .. } = self.role {
             send(server, &leave(nonce));
         }

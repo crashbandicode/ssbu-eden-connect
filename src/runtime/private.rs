@@ -41,7 +41,8 @@ pub(super) struct Private {
     station: Option<Station>,
     hosting: Option<[u8; 16]>,
     next_advert: u64,
-    keeps: [u64; 8],
+    keeps: [(Ipv4Addr, u64); 8],
+    scan_seq: u32,
 }
 impl Private {
     pub fn new(socket: Udp, to: Option<SocketAddrV4>, port: u16, nick: &str) -> Result<Box<Self>, &'static str> {
@@ -52,20 +53,25 @@ impl Private {
         } else {
             Room::host(relay::name(nick))
         };
+        Ok(Self::with_room(socket, room, port, Instant::now()))
+    }
+
+    pub fn with_room(socket: Udp, room: Room, port: u16, clock: Instant) -> Box<Self> {
         let local = socket.local_endpoint();
-        Ok(Box::new(Self {
+        Box::new(Self {
             socket,
             room,
             port,
             local,
-            clock: Instant::now(),
+            clock,
             adverts: Vec::new(),
             scan: false,
             station: None,
             hosting: None,
             next_advert: 0,
-            keeps: [0; 8],
-        }))
+            keeps: [(Ipv4Addr::UNSPECIFIED, 0); 8],
+            scan_seq: 0,
+        })
     }
     fn now(&self) -> u64 {
         self.clock.elapsed().as_millis() as u64
@@ -100,6 +106,12 @@ impl Private {
         match m.body {
             Body::Scan => {
                 self.scan = true;
+                let now = self.now();
+                if let Some(c) = self.room.region() {
+                    self.scan_seq = self.scan_seq.wrapping_add(1);
+                    let Some(q) = c.start_scan(self.scan_seq, now) else { return false };
+                    return self.socket.send(c.endpoint(), q.bytes()).is_ok_and(|n| n == q.bytes().len());
+                }
                 true
             }
             Body::Connect(node) => {
@@ -157,7 +169,7 @@ impl Private {
                     if let Some(a) = self.adverts.iter_mut().find(|a| owner(&a.net) == from) {
                         a.net = *net;
                         a.at = now;
-                    } else {
+                    } else if self.adverts.len() < 24 {
                         self.adverts.push(Advert { net: *net, at: now });
                     }
                     Self::submit(from, ip, Body::ScanResponse(net));
@@ -197,7 +209,6 @@ impl Private {
                 node[11] = 1;
                 node[12..44].copy_from_slice(&p[16..48]);
                 node[46..48].copy_from_slice(&p[48..50]);
-                self.keeps[relay::index(from).unwrap()] = now;
                 Self::submit(from, ip, Body::Connect(&node));
             }
             4 if self
@@ -211,8 +222,8 @@ impl Private {
                 if op == 6 {
                     game::lost(from.octets());
                     self.next_advert = 0;
-                } else {
-                    self.keeps[relay::index(from).unwrap()] = now;
+                } else if let Some((_, last)) = self.keeps.iter_mut().find(|(ip, _)| *ip == from) {
+                    *last = now;
                 }
             }
             7 | 8 => {
@@ -242,7 +253,7 @@ impl Private {
             if lost & (1 << i) != 0 {
                 let peer = relay::virtual_ip(i);
                 game::lost(peer.octets());
-                self.keeps[i] = 0;
+                for slot in &mut self.keeps { if slot.0 == peer { slot.0 = Ipv4Addr::UNSPECIFIED; } }
                 self.adverts.retain(|a| owner(&a.net) != peer);
                 if self.station.as_ref().is_some_and(|s| s.host == peer) {
                     self.forget_station(ip);
@@ -277,6 +288,11 @@ impl Private {
                 self.socket.send(to, w).is_ok_and(|n| n == w.len())
             })? {
                 self.remove_departed(old);
+                if let Some(c) = self.room.region() {
+                    if let (Some(ip), Some(net)) = (c.assigned(), c.new_listing()) {
+                        Self::submit(owner(net), ip, Body::ScanResponse(net));
+                    }
+                }
                 continue;
             }
             let (route, p) = relay::read_data(w).unwrap();
@@ -308,14 +324,13 @@ impl Private {
                 if !self.emit(relay::BROADCAST, 1, &net) {
                     return Err("send_failed");
                 }
-                for (i, last) in self.keeps.iter().enumerate() {
-                    let peer = relay::virtual_ip(i);
-                    if peer != ip
-                        && now.saturating_sub(*last) > 6000
-                        && datagram::active_node(&net, peer)
-                    {
-                        game::lost(peer.octets());
-                    }
+                // Keepalives follow game-assigned node slots. Regional virtual
+                // addresses can be anywhere in 10.13/16, unlike private seats.
+                for (slot, node) in self.keeps.iter_mut().zip(net[0x68..0x268].as_chunks::<64>().0) {
+                    let peer = Ipv4Addr::from(u32::from_le_bytes(node[..4].try_into().unwrap()));
+                    if node[11] == 0 || peer == ip { slot.0 = Ipv4Addr::UNSPECIFIED; }
+                    else if slot.0 != peer { *slot = (peer, now); }
+                    else if now.saturating_sub(slot.1) > 6000 { game::lost(peer.octets()); }
                 }
             }
         } else if let Some(id) = self.hosting.take() {

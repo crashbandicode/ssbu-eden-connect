@@ -170,7 +170,7 @@ unsafe fn send(t: Tag, epoch: u64, get: &impl Fn(usize) -> usize) -> usize {
         return again();
     }
     let n = get(2);
-    if n > crate::proxy::MAX_UDP || (n>crate::relay::MAX_PAYLOAD && crate::relay::index(ip.into()).is_some()) {
+    if n > crate::proxy::MAX_UDP || (n>crate::relay::MAX_PAYLOAD && crate::relay::relay_address(ip.into())) {
         return fail(90);
     }
     if get(3) & !0x80 != 0 || get(1) == 0 && n != 0 {

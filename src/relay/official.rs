@@ -151,7 +151,7 @@ impl RegionalJoin {
                     last_ping: None,
                     awaiting_pong: false,
                     rtt: u16::MAX,
-                    scan: None,
+                    directory: Directory::default(),
                 }))
             }
             // The base refusal includes the full 64-byte diagnostic after the reason.
@@ -177,7 +177,7 @@ pub struct Lobby {
     last_ping: Option<u64>,
     awaiting_pong: bool,
     rtt: u16,
-    scan: Option<u32>,
+    directory: Directory,
 }
 
 // Both recorded WELCOMEs were empty. The clean-room v0.6.0 table defines
@@ -251,24 +251,56 @@ impl Lobby {
         true
     }
 
-    pub fn scan(&mut self, sequence: u32) -> Scratch {
-        self.scan = Some(sequence);
+    pub fn scan(&mut self, sequence: u32, now: u64) -> Scratch {
+        self.directory.begin(sequence, now);
         Scratch::concat(&[b"SN\x02\x09", self.cookie.bytes(), &sequence.to_be_bytes()])
     }
 
-    pub fn accept_empty_end(&mut self, source: SocketAddrV4, packet: &[u8]) -> bool {
-        if source != self.endpoint
-            || packet.len() != 9
-            || super::kind(packet) != Some(11)
-            || packet[8] != 0
-            || !self
-                .scan
-                .is_some_and(|seq| packet[4..8] == seq.to_be_bytes())
-        {
+    pub fn directory_packet(&mut self, source: SocketAddrV4, packet: &[u8], now: u64) -> bool {
+        source == self.endpoint && self.directory.receive(packet, now)
+    }
+}
+
+/// Native LIST entries are an ordered snapshot, independent of relay members.
+/// A timed-out scan retains its eligible replies. A later empty end clears it.
+#[derive(Default)]
+struct Directory {
+    pending: Option<(u32, u64)>,
+    entries: Vec<crate::ldn::Network>,
+}
+
+impl Directory {
+    fn begin(&mut self, sequence: u32, now: u64) {
+        self.pending = Some((sequence, now.saturating_add(500)));
+        self.entries.clear();
+    }
+
+    fn receive(&mut self, packet: &[u8], now: u64) -> bool {
+        let Some((seq, deadline)) = self.pending else { return false };
+        if now >= deadline {
+            self.pending = None;
             return false;
         }
-        self.scan = None;
-        true
+        if packet.get(4..8) != Some(&seq.to_be_bytes()) {
+            return false;
+        }
+        match super::kind(packet) {
+            Some(10) if packet.len() == 1164 && self.entries.len() < 24 => {
+                let net: &crate::ldn::Network = packet[12..].try_into().unwrap();
+                if !crate::ldn::valid_network(net) || packet[8..10] != [10, 13]
+                    || !packet[8..12].iter().rev().eq(&net[0x68..0x6c]) {
+                    return false;
+                }
+                self.entries.push(*net);
+                true
+            }
+            Some(11) if packet.len() == 9 => {
+                if packet[8] == 0 { self.entries.clear(); }
+                self.pending = None;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -277,6 +309,7 @@ impl Lobby {
 pub struct Connection {
     join: RegionalJoin,
     endpoint: SocketAddrV4,
+    listing_received: bool,
     retry_at: u64,
     ticket_until: u64,
     last_seen: u64,
@@ -293,9 +326,36 @@ impl Connection {
             endpoint,
             ticket_until,
             last_seen: 0,
+            listing_received: false,
             retry_at: 0,
             lobby: None,
         })
+    }
+
+    pub fn endpoint(&self) -> SocketAddrV4 { self.endpoint }
+
+    pub fn members(&self) -> u32 {
+        self.lobby.as_ref().map_or(0, |l| 1 + l.peers.iter().filter(|(ip, _)| *ip != l.assigned).count() as u32)
+    }
+
+    pub fn new_listing(&self) -> Option<&crate::ldn::Network> {
+        self.listing_received.then(|| self.lobby.as_ref()?.directory.entries.last()).flatten()
+    }
+
+    pub fn assigned(&self) -> Option<Ipv4Addr> {
+        Some(self.lobby.as_ref()?.assigned)
+    }
+
+    pub fn start_scan(&mut self, sequence: u32, now: u64) -> Option<Scratch> {
+        Some(self.lobby.as_mut()?.scan(sequence, now))
+    }
+
+    pub fn inbound_data(&self, source: SocketAddrV4, bytes: &[u8]) -> bool {
+        if source != self.endpoint { return false; }
+        let Some(ip) = self.assigned() else { return false };
+        let Some((r, _)) = super::read_data(bytes) else { return false };
+        let peer = *r.from.ip();
+        super::relay_address(peer) && peer != ip && (r.broadcast || *r.to.ip() == ip)
     }
 
     pub fn admitted(&self) -> bool {
@@ -327,11 +387,14 @@ impl Connection {
     /// A hard refusal ends this connection. Foreign, stale and malformed
     /// frames cannot reset its deadline or publish a different roster.
     pub fn receive(&mut self, source: SocketAddrV4, packet: &[u8], now: u64) -> Result<(), u8> {
+        self.listing_received = false;
         if let Some(room) = self.lobby.as_mut() {
             if room.accept_pong(source, packet, now) {
                 self.last_seen = now;
             } else if super::kind(packet) == Some(7) {
                 room.update_members(source, packet);
+            } else {
+                self.listing_received = room.directory_packet(source, packet, now) && super::kind(packet) == Some(10);
             }
         } else if self.retry_at != 0 && now < self.ticket_until {
             match self.join.reply(self.endpoint, source, packet) {
@@ -346,15 +409,54 @@ impl Connection {
         Ok(())
     }
 
-    pub fn leave(self, send: impl FnOnce(SocketAddrV4, &[u8]) -> io::Result<()>) -> io::Result<()> {
+    pub fn leave(&mut self, send: impl FnOnce(SocketAddrV4, &[u8]) -> io::Result<()>) -> io::Result<()> {
         // A WELCOME can cross a deliberate cancel. Retire our pending nonce
         // too if a JOIN has been attempted.
-        if self.retry_at != 0 {
+        self.lobby = None;
+        if std::mem::take(&mut self.retry_at) != 0 {
             send(
                 self.endpoint,
                 &super::leave(self.join.bytes.bytes()[4..12].try_into().unwrap()),
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use super::Directory;
+    #[test]
+    fn native_list_correlates_owner_sequence_bounds_and_empty_replacement() {
+        let mut directory = Directory::default();
+        let mut row = [0; 1164];
+        row[..4].copy_from_slice(b"SN\x02\x0a");
+        row[4..8].copy_from_slice(&7u32.to_be_bytes());
+        row[8..12].copy_from_slice(&[10,13,17,200]);
+        let n = &mut row[12..];
+        n[0x66]=2; n[0x67]=1; n[0x73]=1;
+        n[0x68..0x6c].copy_from_slice(&[200,17,13,10]);
+        directory.begin(7, 100);
+        assert!(!directory.receive(&row[..1163], 200));
+        row[8] ^= 1;
+        assert!(!directory.receive(&row, 200));
+        row[8] ^= 1;
+        for i in 0..24 {
+            row[11] = i+1; row[12+0x68] = i+1;
+            assert!(directory.receive(&row, 201));
+        }
+        assert!(!directory.receive(&row, 202));
+        assert_eq!(directory.entries[23][0x68], 24);
+        assert!(!directory.receive(b"SN\x02\x0b\0\0\0\x08\0", 300));
+        assert!(directory.receive(b"SN\x02\x0b\0\0\0\x07\x18", 300));
+        assert_eq!(directory.entries.len(), 24);
+        directory.begin(8, 400);
+        assert!(!directory.receive(&row, 401));
+        row[7] = 8;
+        assert!(directory.receive(&row, 401));
+        assert!(directory.receive(b"SN\x02\x0b\0\0\0\x08\0", 402));
+        assert!(directory.entries.is_empty());
+        directory.begin(8, 500);
+        assert!(!directory.receive(&row, 1000));
     }
 }

@@ -6,7 +6,7 @@ pub fn fake_ip(ip: [u8;4]) -> bool {
     matches!(ip, [192,168,1..=254,1..=254])
 }
 pub fn directed_broadcast(ip:[u8;4], destination:[u8;4]) -> bool {
-    if crate::relay::index(ip.into()).is_some() {crate::relay::is_broadcast(destination.into())} else {destination == [ip[0],ip[1],ip[2],255]}
+    if crate::relay::relay_address(ip.into()) {crate::relay::is_broadcast(destination.into())} else {destination == [ip[0],ip[1],ip[2],255]}
 }
 pub const SUPPORTED_VERSION: &str = "13.0.5";
 /// Eden's guest BSD service translates Network::Errno::AGAIN to 11; physical BSD uses 35.

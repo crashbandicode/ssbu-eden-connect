@@ -116,6 +116,9 @@ pub fn pong(w: &[u8], members: usize) -> Option<[u8; 17]> {
 pub fn virtual_ip(index: usize) -> Ipv4Addr {
     Ipv4Addr::new(10, 13, 0, 2 + index as u8)
 }
+pub fn relay_address(ip: Ipv4Addr) -> bool {
+    ip.octets()[..2] == [10, 13] && ip != BROADCAST && ip != Ipv4Addr::new(10,13,0,0)
+}
 pub fn index(ip: Ipv4Addr) -> Option<usize> {
     match ip.octets() {
         [10, 13, 0, n @ 2..=9] => Some(usize::from(n - 2)),

@@ -488,21 +488,22 @@ fn captured_single_seat_admission_heartbeat_and_empty_scan() {
     assert_eq!(&next.bytes()[28..30], &31u16.to_be_bytes());
 
     let seq = 0x12345678_u32;
-    let request = lobby.scan(seq);
+    let request = lobby.scan(seq, 2000);
     assert_eq!(
         request.bytes(),
         b"SN\x02\x09\x07\x07\x07\x07\x07\x07\x07\x07\x12\x34\x56\x78"
     );
     let end = b"SN\x02\x0b\x12\x34\x56\x78\0";
-    assert!(!lobby.accept_empty_end(foreign, end));
+    assert!(!lobby.directory_packet(foreign, end, 2001));
     let mut other = *end;
     other[7] ^= 1;
-    assert!(!lobby.accept_empty_end(endpoint, &other));
+    assert!(!lobby.directory_packet(endpoint, &other, 2001));
     let mut populated = *end;
     populated[8] = 1;
-    assert!(!lobby.accept_empty_end(endpoint, &populated));
-    assert!(lobby.accept_empty_end(endpoint, end));
-    assert!(!lobby.accept_empty_end(endpoint, end));
+    assert!(lobby.directory_packet(endpoint, &populated, 2001));
+    lobby.scan(seq, 2002);
+    assert!(lobby.directory_packet(endpoint, end, 2003));
+    assert!(!lobby.directory_packet(endpoint, end, 2003));
 
     let descriptor = [0x5a; 0x480];
     let mut buf = [0; 1172];
