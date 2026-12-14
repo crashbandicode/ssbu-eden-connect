@@ -58,12 +58,7 @@ pub(super) fn run(a: &Attempt) -> Outcome {
         wipe(&mut random);
         return out;
     }
-    let mut state = [0u8; 32];
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for (i, b) in random[..16].iter().copied().enumerate() {
-        state[2 * i] = HEX[(b >> 4) as usize];
-        state[2 * i + 1] = HEX[(b & 15) as usize];
-    }
+    let mut state = crate::https::login::hex_state(random.first_chunk().unwrap());
     wipe(&mut random);
     // These heap buffers and the two SDK 0x2000-byte argument/result blocks
     // belong to the one applet job through its synchronous return.

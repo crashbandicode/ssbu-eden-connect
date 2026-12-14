@@ -81,6 +81,16 @@ fn token_value(encoded: &[u8]) -> io::Result<Scratch> {
     Ok(value)
 }
 
+pub(crate) fn hex_state(random: &[u8; 16]) -> [u8; 32] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut state = [0; 32];
+    for (i, b) in random.iter().copied().enumerate() {
+        state[2 * i] = HEX[usize::from(b >> 4)];
+        state[2 * i + 1] = HEX[usize::from(b & 15)];
+    }
+    state
+}
+
 /// An owned worker keeps the SDK return block alive until the receiver has
 /// copied the one accepted credential. No socket listens on the callback port.
 pub struct WebReturn<'a> {
@@ -195,12 +205,7 @@ impl Login {
             super::wipe(&mut random);
             return Err(invalid());
         }
-        let mut state = [0; 32];
-        for (pair, b) in state.chunks_exact_mut(2).zip(random.iter().copied()) {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            pair[0] = HEX[usize::from(b >> 4)];
-            pair[1] = HEX[usize::from(b & 15)];
-        }
+        let state = hex_state(&random);
         super::wipe(&mut random);
         Ok(Attempt {
             generation: self.generation,
