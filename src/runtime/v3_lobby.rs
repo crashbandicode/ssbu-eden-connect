@@ -58,7 +58,7 @@ impl View {
             }) => return "Matched · Create a Room · R3 cancel".into(),
             Some(Matched { open, .. }) => {
                 return if open {
-                    "Matched · Request first room · R3 cancel"
+                    "Matched · Request your host's room · R3 cancel"
                 } else {
                     "Matched · Waiting for host · R3 cancel"
                 }
