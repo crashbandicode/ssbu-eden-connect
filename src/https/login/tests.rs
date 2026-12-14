@@ -429,3 +429,21 @@ fn discord_return_must_belong_to_the_live_attempt() {
             .is_err());
     }
 }
+
+#[test]
+fn csrng_request_encodes_one_complete_trial_seed() {
+    let words = entropy_request(0x5a_1234_5678);
+    assert_eq!(&words[..5], &[0x0100_0004, 8, 58, 0x1234_5678, 0xa000_0014]);
+    assert_eq!(&words[5..], &[0, 0, 0, u32::from_le_bytes(*b"SFCI"), 0, 0, 0, 0]);
+}
+
+#[test]
+fn csrng_requires_a_complete_success_reply() {
+    let success = [0, 8, 0, 0, u32::from_le_bytes(*b"SFCO"), 0, 0, 0];
+    assert!(entropy_reply(&success).is_ok());
+    for (index, value) in [(0, 1 << 24), (1, 5), (1, 63), (1, 1 << 31), (4, 0), (6, 7)] {
+        let mut bad = success;
+        bad[index] = value;
+        assert!(entropy_reply(&bad).is_err());
+    }
+}

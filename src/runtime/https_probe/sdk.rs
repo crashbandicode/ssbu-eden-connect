@@ -102,6 +102,29 @@ impl Drop for Session {
     }
 }
 
+/// The SDK's os RNG uses TinyMT. Its crypto wrapper aborts on a service
+/// error. Use the same csrng service directly so this trial can fail closed.
+pub(super) fn trial_entropy(out: &mut [u8; crate::https::login::TRIAL_RANDOM_BYTES]) -> io::Result<()> {
+    unsafe extern "C" {
+        #[link_name = "_ZN2nn2sm16GetServiceHandleEPNS_3svc6HandleEPKcm"]
+        fn get_service(handle: *mut u32, name: *const u8, length: usize) -> u32;
+    }
+    let mut handle = 0;
+    unsafe {
+        sdk(get_service(&mut handle, b"csrng".as_ptr(), 5))?;
+        let tls: *mut u32;
+        core::arch::asm!("mrs {}, tpidrro_el0", out(reg) tls, options(nostack, nomem));
+        let request = crate::https::login::entropy_request(out.as_mut_ptr() as u64);
+        tls.copy_from_nonoverlapping(request.as_ptr(), request.len());
+        let send_rc: u32;
+        core::arch::asm!("svc 0x21", inlateout("w0") handle => send_rc, options(nostack));
+        let reply = sdk(send_rc).and_then(|_| crate::https::login::entropy_reply(&*tls.cast()));
+        let close_rc: u32;
+        core::arch::asm!("svc 0x16", inlateout("w0") handle => close_rc, options(nostack));
+        reply.and(sdk(close_rc))
+    }
+}
+
 fn lookup(name: &CStr) -> io::Result<Ipv4Addr> {
     unsafe {
         let mut hints: libc::addrinfo = std::mem::zeroed();

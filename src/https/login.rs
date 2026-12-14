@@ -127,6 +127,33 @@ fn base64url(input: &[u8; 32]) -> Scratch {
     out
 }
 
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) const TRIAL_RANDOM_BYTES: usize = 24 + 2 + 32;
+
+// Horizon csrng command 0: one mapped output, no input data or handles.
+// The eight CMIF data words include the alignment padding before SFCI.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn entropy_request(address: u64) -> [u32; 13] {
+    let descriptor = ((address >> 36) as u32) << 2 | ((address >> 32) as u32) << 28;
+    [4 | (1 << 24), 8, TRIAL_RANDOM_BYTES as u32, address as u32, descriptor, 0, 0, 0,
+        u32::from_le_bytes(*b"SFCI"), 0, 0, 0, 0]
+}
+
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn entropy_reply(words: &[u32; 8]) -> io::Result<()> {
+    // No descriptors or handles; the complete SFCO header is at offset 16
+    // inside the 256-byte thread IPC area.
+    if words[0] >> 16 != 0 || !(6..=62).contains(&words[1])
+        || words[4] != u32::from_le_bytes(*b"SFCO")
+    {
+        return Err(invalid());
+    }
+    if words[6] != 0 {
+        return Err(io::Error::from_raw_os_error(words[6] as i32));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
     Launcher,
