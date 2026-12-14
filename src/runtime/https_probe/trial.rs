@@ -129,11 +129,14 @@ fn row(mut file: &File, args: std::fmt::Arguments<'_>) -> io::Result<()> {
     file.sync_all()
 }
 
-fn request(visit: Visit, serial: u64, q: &Scratch) -> io::Result<Response> {
+fn request(visit: Visit, serial: u64, q: &Scratch, deadline: Option<Instant>) -> io::Result<Response> {
     // Same pinned host for DNS, TLS SNI/verification and the HTTP Host header.
     let host = official::SDK_ORIGIN;
     let mut a = Attempt::new(visit, 12);
     a.trial_serial = Some(serial);
+    if let Some(end) = deadline {
+        a.deadline = a.deadline.min(end);
+    }
     let ip = sdk::resolve(&a, host)?;
     sdk::exchange(&mut a, SocketAddrV4::new(ip, 443), host, |stream| {
         stream.send(q.bytes())?;
@@ -153,6 +156,11 @@ fn run(
     row(&log, format_args!("stage=visit"))?;
     let mut web_attempt = Attempt::new(visit, 600);
     web_attempt.trial_serial = Some(serial);
+    let direct = provider == Provider::Discord;
+    let deadline = direct.then_some(a.deadline);
+    if let Some(end) = deadline {
+        web_attempt.deadline = end;
+    }
     web_attempt.check()?;
     if !sdk::closed_callback_port(port) {
         row(&log, format_args!("stage=port closed=0"))?;
@@ -160,27 +168,20 @@ fn run(
     }
     let scope = || current().filter(|_| valid(serial)).map(|v| (v, generation));
     let started = Instant::now();
-    let direct = provider == Provider::Discord;
     let grant_stage = if direct { "pkce" } else { "refresh" };
     let launch = a.launcher_url();
     let prefix = format!("{}\0", a.callback_prefix());
-    row(
-        &log,
-        format_args!(
-            "stage=browser origin={}",
-            if direct {
-                official::ORIGIN
-            } else {
-                "account.opensmashultimate.com"
-            }
-        ),
-    )?;
+    let stage_started = |stage: &str, origin: &str| {
+        if direct {
+            row(&log, format_args!("stage={stage}"))
+        } else {
+            row(&log, format_args!("stage={stage} origin={origin}"))
+        }
+    };
+    stage_started("browser", "account.opensmashultimate.com")?;
     let exchange = |stage: &str, q: &Scratch| {
-        row(
-            &log,
-            format_args!("stage={} origin={}", stage, official::ORIGIN),
-        )?;
-        let result = request(visit, serial, q);
+        stage_started(stage, official::ORIGIN)?;
+        let result = request(visit, serial, q, deadline);
         row(
             &log,
             format_args!(

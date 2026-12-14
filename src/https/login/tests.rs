@@ -388,3 +388,44 @@ fn direct_callback_refusals() {
             .is_err());
     }
 }
+
+#[test]
+fn discord_return_must_belong_to_the_live_attempt() {
+    let mut login = Login::default();
+    let cases = [
+        "first state byte", "last state byte", "scheme", "port", "superseded",
+        "expired", "SDK failure", "user exit", "visit changed",
+    ];
+    for case in cases {
+        let mut attempt = discord_attempt(&mut login);
+        let prefix = attempt.callback_prefix();
+        let state = attempt.state();
+        let target = match case {
+            "first state byte" => prefix.replace(state, &format!("0{}", &state[1..])),
+            "last state byte" => prefix.replace(state, &format!("{}0", &state[..47])),
+            "scheme" => prefix.replace("http:", "https:"),
+            "port" => prefix.replace(":53211/", ":53212/"),
+            _ => prefix,
+        };
+        if case == "superseded" {
+            login.sign_out();
+        }
+        if case == "expired" {
+            attempt.deadline = Instant::now();
+        }
+        let data = block(&format!("{target}?code=synthetic"));
+        let mut ret = returned(&data);
+        if case == "SDK failure" {
+            ret.rc = 1;
+        }
+        if case == "user exit" {
+            ret.reason = 1;
+        }
+        let current = if case == "visit changed" { visit(2) } else { visit(1) };
+        assert!(attempt
+            .exchange(ret, || login.scope(Some(current)), KEY, 0, |_| {
+                panic!("{case} reached HTTPS")
+            })
+            .is_err());
+    }
+}

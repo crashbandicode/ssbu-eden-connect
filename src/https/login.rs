@@ -136,7 +136,7 @@ pub enum Provider {
 pub struct Attempt {
     generation: u64,
     visit: Visit,
-    deadline: Instant,
+    pub(crate) deadline: Instant,
     state: [u8; 48],
     proof: Option<(Scratch, Scratch)>,
     port: u16,
@@ -214,9 +214,18 @@ impl Attempt {
         }
         let raw = last_url(ret.block, ret.url_offset, ret.url_length).ok_or_else(invalid)?;
         let session = if let Some((verifier, _)) = &self.proof {
-            let encoded = raw
-                .strip_prefix(self.callback_prefix().as_bytes())
-                .and_then(|q| q.strip_prefix(b"?code="))
+            let prefix = self.callback_prefix();
+            let (target, query) = raw.split_at_checked(prefix.len()).ok_or_else(invalid)?;
+            // Consume all state bytes before deciding, even for a mismatch at the first byte.
+            let mut difference = 0;
+            for (actual, expected) in target.iter().zip(prefix.bytes()) {
+                difference |= std::hint::black_box(actual ^ expected);
+            }
+            if difference != 0 {
+                return Err(invalid());
+            }
+            let encoded = query
+                .strip_prefix(b"?code=")
                 .filter(|code| {
                     !code.is_empty() && !code.iter().any(|b| matches!(b, b'&' | b'#' | b'?'))
                 })
