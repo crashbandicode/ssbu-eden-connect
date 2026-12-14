@@ -19,7 +19,7 @@ const RIGHT:u64=(1<<14)|(1<<18);
 const DOWN:u64=(1<<15)|(1<<19);
 
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
-enum Page { #[default] Native, Button, Menu, Join, Host, Servers, Account, Returning, Departing }
+enum Page { #[default] Native, Button, Menu, Join, Host, Private, PrivateHost, PrivateJoin, Servers, Account, Returning, Departing }
 #[derive(Clone,Copy,Default)]
 struct Navigation {page:Page,index:usize,held:u64,controller:usize,visible:bool}
 static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,held:0,controller:0,visible:false});
@@ -116,7 +116,7 @@ unsafe fn row_color(pane:*mut Pane,selected:bool) {
 
 unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     let Some(button)=find(root,NAMES[0]) else{return false;};
-    let form=matches!(nav.page,Page::Join|Page::Host|Page::Menu|Page::Servers|Page::Account);
+    let form=matches!(nav.page,Page::Join|Page::Host|Page::Menu|Page::Servers|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Account);
     show(button,!form);
     row_color(button,nav.page==Page::Button);
     if let Some(icon)=find(root,ICON_NAME){
@@ -130,10 +130,10 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     show(label,!form);
     if !form {let focused=nav.page==Page::Button;paint_text(label,"Smash Switch\nConnect",focused);}
     if let Some(status)=find(root,c"eden_form_status"){
-        let on_form=matches!(nav.page,Page::Host|Page::Join|Page::Servers|Page::Account);
+        let on_form=matches!(nav.page,Page::Host|Page::Join|Page::Servers|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Account);
         show(status,on_form);
         if on_form {paint_text(status,match nav.page {
-            Page::Servers => "Relay support pending",
+            Page::Servers => "Official sign-in pending",
             Page::Account => "Local only · sign-in pending",
             _ => "Not connected",
         },false);}
@@ -145,6 +145,9 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
         let line=match (nav.page,i) {
             (Page::Menu,1)=>"Smash Switch\nConnect",(Page::Menu,2)=>"Join Eden room",(Page::Menu,3)=>"Host Eden room",
             (Page::Menu,4)=>"OpenSmash",(Page::Menu,5)=>"Account",
+            (Page::Private,1)=>"OpenSmash",(Page::Private,2)=>"Join private host",(Page::Private,3)=>"Host for OpenSmash",(Page::Private,4)=>"Official regions",
+            (Page::PrivateJoin,1)=>if labels.message.is_empty(){"Join private host"}else{labels.message},
+            (Page::PrivateHost,1)=>"Host for OpenSmash",(Page::PrivateJoin,4)=>"Join",(Page::PrivateHost,4)=>"Host",
             (Page::Servers,1)=>"OpenSmash",(Page::Servers,2)=>"Auto",(Page::Servers,3)=>"EU",
             (Page::Servers,4)=>"NA East",(Page::Servers,5)=>"South America",
             (Page::Account,1)=>if labels.message.is_empty() {"Account"} else {labels.message},
@@ -152,10 +155,10 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             (Page::Account,3)=>if labels.account_password_set {"Password · set"} else {"Password"},
             (Page::Join|Page::Host,1) if !labels.message.is_empty()=>labels.message,
             (Page::Join,1)=>"Join Eden room",(Page::Host,1)=>"Host Eden room",
-            (Page::Join,2) if labels.address[0]==0=>"Host IP\nnot set",
-            (Page::Join,2)=>field(&mut scratch,"Host IP\n",&labels.address),
-            (Page::Host,2)=>field(&mut scratch,"Console IP\n",&labels.address),
-            (Page::Join|Page::Host,3)=>field(&mut scratch,"Port  ",&labels.port),
+            (Page::Join|Page::PrivateJoin,2) if labels.address[0]==0=>"Host IP\nnot set",
+            (Page::Join|Page::PrivateJoin,2)=>field(&mut scratch,"Host IP\n",&labels.address),
+            (Page::Host|Page::PrivateHost,2)=>field(&mut scratch,"Console IP\n",&labels.address),
+            (Page::Join|Page::Host|Page::PrivateJoin|Page::PrivateHost,3)=>field(&mut scratch,"Port  ",&labels.port),
             (Page::Join|Page::Host,4) if labels.has_password=>"Password  ••••",
             (Page::Join|Page::Host,4)=>"Password",
             (Page::Join|Page::Host,5)=>field(&mut scratch,"Players: ",labels.profile.name().as_bytes()),
@@ -255,9 +258,9 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         }
     } else if nav.page==Page::Departing {
         // The native decision was already submitted; wait for the observed scene entry.
-    } else if matches!(nav.page,Page::Host|Page::Join|Page::Menu|Page::Servers|Page::Account) && edge&B!=0 {
+    } else if matches!(nav.page,Page::Host|Page::Join|Page::Menu|Page::Servers|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Account) && edge&B!=0 {
         editor::close();
-        nav.page=if nav.page==Page::Menu {Page::Button} else {Page::Menu};
+        nav.page=match nav.page{Page::Menu=>Page::Button,Page::PrivateJoin|Page::PrivateHost|Page::Servers=>Page::Private,_=>Page::Menu};
         nav.index=0;stock=false;
     } else if edge&B!=0 || *((selector+0x280) as *const u8)!=0 {
         editor::close();
@@ -269,8 +272,8 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     } else {
         stock=false;
         decided.write(-1);
-        let first=usize::from(nav.page==Page::Host);
-        let last=match nav.page {Page::Host|Page::Join=>4,Page::Account=>1,_=>3};
+        let first=usize::from(matches!(nav.page,Page::Host|Page::PrivateHost));
+        let last=match nav.page {Page::Host|Page::Join=>4,Page::Account=>1,Page::Private|Page::PrivateHost|Page::PrivateJoin=>2,_=>3};
         if edge&UP!=0 {nav.index=nav.index.saturating_sub(1).max(first);}
         if edge&DOWN!=0 {nav.index=(nav.index+1).min(last);}
         if matches!(nav.page,Page::Host|Page::Join) && nav.index==3 && edge&(LEFT|RIGHT)!=0 {
@@ -282,12 +285,21 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
                     let (page, action) = match nav.index {
                         0 => (Page::Join, Some(Action::JoinForm)),
                         1 => (Page::Host, Some(Action::HostForm)),
-                        2 => (Page::Servers, None),
+                        2 => (Page::Private, None),
                         _ => (Page::Account, Some(Action::AccountForm)),
                     };
                     if action.is_none_or(editor::request) {
                         nav.page=page;nav.index=usize::from(page==Page::Host);
                     }
+                }
+                Page::Private=>{
+                    let (page,action)=match nav.index{
+                        0=>(Page::PrivateJoin,Some(Action::PrivateJoin)),1=>(Page::PrivateHost,Some(Action::PrivateHost)),_=>(Page::Servers,None)
+                    };
+                    if action.is_none_or(editor::request){nav.page=page;nav.index=usize::from(page==Page::PrivateHost);}
+                }
+                Page::PrivateJoin|Page::PrivateHost=>{
+                    editor::request([Action::Address,Action::Port,Action::Submit][nav.index]);
                 }
                 Page::Host|Page::Join=>{
                     editor::request(crate::form_input::ROOM_FIELDS[nav.index]);

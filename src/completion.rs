@@ -10,6 +10,9 @@ use std::{
 pub const SCAN_BOUND: Duration = Duration::from_secs(2);
 // LANDiscovery::Connect in Eden 3c9c161a4a uses a one-second association window.
 pub const CONNECT_BOUND: Duration = Duration::from_secs(1);
+pub fn connect_bound(ip: Option<[u8;4]>) -> Duration {
+    if ip.is_some_and(|ip|crate::relay::index(ip.into()).is_some()){Duration::from_secs(5)}else{CONNECT_BOUND}
+}
 const PENDING: u32 = u32::MAX;
 
 pub trait Notify {

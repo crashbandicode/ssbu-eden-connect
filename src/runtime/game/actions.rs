@@ -92,7 +92,7 @@ pub(super) unsafe fn dispatch(index:usize,epoch:u64,pc:usize,get:&impl Fn(usize)
     let wait=if matches!(index,10|11|25){
         let ptr=SPARE.swap(std::ptr::null_mut(),AcqRel);if ptr.is_null(){return Err(CONNECTION_FAILED);}
         let t=unsafe{Arc::from_raw(ptr)};let id=NUMBER.fetch_add(1,Relaxed);
-        let deadline=Instant::now()+if index==10{SCAN_BOUND}else{CONNECT_BOUND};
+        let deadline=Instant::now()+if index==10{SCAN_BOUND}else if index==11{crate::completion::connect_bound(ADMISSION.assigned())}else{CONNECT_BOUND};
         t.arm(epoch as u32,id,deadline)?;
         Some((id,deadline,t))
     }else{None};
@@ -165,6 +165,7 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session,exit:&mut crate
             data=>{
                 let (id,deadline,t)=action.request.unwrap();let now=Instant::now();
                 if now>=deadline{t.cancel();continue;}
+                if let (Session::Private(p),Data::Connect(n,_,_))=(&mut *client,&data){p.select(n);}
                 let input=match &data{Data::Scan(f)=>Input::Scan(f),Data::Connect(n,user,v)=>Input::Connect{network:n,user,version:*v},_=>unreachable!()};
                 if let Err(rc)=l.service.accept(input,now,id,t.clone()){t.fail(action.epoch as u32,id,rc);}
                 Ok(())

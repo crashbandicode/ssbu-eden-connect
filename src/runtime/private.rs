@@ -1,0 +1,367 @@
+//! Worker adapter between private relay records and the existing virtual LDN visit.
+use super::{game, local_scene, normal_io, Udp};
+use crate::{
+    datagram,
+    ldn::{self, Body, Message, Network},
+    proxy::Route,
+    relay::{self, room::Room},
+};
+use rusty_enet::Socket;
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    time::Instant,
+};
+
+fn owner(n: &Network) -> Ipv4Addr {
+    Ipv4Addr::from(u32::from_le_bytes(n[0x68..0x6c].try_into().unwrap()))
+}
+fn session(n: &Network) -> [u8; 16] {
+    n[16..32].try_into().unwrap()
+}
+struct Station {
+    host: Ipv4Addr,
+    id: [u8; 16],
+    request: Option<[u8; 52]>,
+    sent: u8,
+    next: u64,
+    last: u64,
+}
+struct Advert {
+    net: Network,
+    at: u64,
+}
+pub(super) struct Private {
+    pub socket: Udp,
+    pub room: Room,
+    pub port: u16,
+    clock: Instant,
+    local: SocketAddrV4,
+    adverts: Vec<Advert>,
+    scan: bool,
+    station: Option<Station>,
+    hosting: Option<[u8; 16]>,
+    next_advert: u64,
+    keeps: [u64; 8],
+}
+impl Private {
+    pub fn new(socket: Udp, to: Option<SocketAddrV4>, port: u16, nick: &str) -> Self {
+        let room = if let Some(server) = to {
+            let mut nonce = [0; 8];
+            unsafe {
+                skyline::nn::os::GenerateRandomBytes(nonce.as_mut_ptr(), 8);
+            }
+            Room::guest(server, nonce, relay::name(nick))
+        } else {
+            Room::host(relay::name(nick))
+        };
+        let mut addr = super::native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+        let mut size = std::mem::size_of_val(&addr) as _;
+        unsafe {
+            skyline::libc::getsockname(
+                socket.0,
+                (&mut addr as *mut skyline::libc::sockaddr_in).cast(),
+                &mut size,
+            );
+        }
+        let local = SocketAddrV4::new(
+            super::room_status::lan_address().unwrap_or(Ipv4Addr::UNSPECIFIED),
+            u16::from_be(addr.sin_port),
+        );
+        Self {
+            socket,
+            room,
+            port,
+            local,
+            clock: Instant::now(),
+            adverts: Vec::new(),
+            scan: false,
+            station: None,
+            hosting: None,
+            next_advert: 0,
+            keeps: [0; 8],
+        }
+    }
+    fn now(&self) -> u64 {
+        self.clock.elapsed().as_millis() as u64
+    }
+    pub fn select(&mut self, n: &Network) {
+        self.station = Some(Station {
+            host: owner(n),
+            id: session(n),
+            request: None,
+            sent: 0,
+            next: 0,
+            last: self.now(),
+        });
+    }
+    fn emit(&mut self, to: Ipv4Addr, op: u8, p: &[u8]) -> bool {
+        let Some(ip) = self.room.ip() else {
+            return false;
+        };
+        let mut buf = [0; 20 + 0x480];
+        relay::native(ip, to, op, p, &mut buf).is_some_and(|w| self.data(w))
+    }
+    pub fn data(&mut self, w: &[u8]) -> bool {
+        self.room.send(w, &mut |to, w| {
+            self.socket.send(to, w).is_ok_and(|n| n == w.len())
+        })
+    }
+    pub fn control(&mut self, w: &[u8]) -> bool {
+        let Some(m) = Message::read(w) else {
+            return false;
+        };
+        let to = m.destination.into();
+        match m.body {
+            Body::Scan => {
+                self.scan = true;
+                true
+            }
+            Body::Connect(node) => {
+                let now = self.now();
+                let Some(s) = self.station.as_mut().filter(|s| s.host == to) else {
+                    return false;
+                };
+                let mut req = [0; 52];
+                req[..16].copy_from_slice(&s.id);
+                req[16..48].copy_from_slice(&node[12..44]);
+                req[48..50].copy_from_slice(&node[46..48]);
+                s.request = Some(req);
+                s.sent = 1;
+                s.next = now + 1000;
+                self.emit(to, 2, &req)
+            }
+            Body::Sync(net) => {
+                self.next_advert = 0;
+                self.emit(to, 3, net)
+            }
+            Body::Disconnect(_) => self
+                .station
+                .take()
+                .is_none_or(|s| self.emit(s.host, 6, &s.id)),
+            Body::Destroy => self.hosting.is_none_or(|id| self.emit(to, 7, &id)),
+            Body::ScanResponse(_) => true,
+        }
+    }
+    fn submit(from: Ipv4Addr, to: Ipv4Addr, body: Body<'_>) {
+        let mut wire = [0; 15 + 0x480];
+        let msg = Message {
+            source: from.octets(),
+            destination: to.octets(),
+            broadcast: false,
+            body,
+        };
+        if let Some(n) = msg.write(&mut wire) {
+            game::receive(&wire[..n], &mut []);
+        }
+    }
+    fn forget_station(&mut self, ip: Ipv4Addr) {
+        if let Some(s) = self.station.take() {
+            Self::submit(s.host, ip, Body::Destroy);
+        }
+    }
+    fn native(&mut self, now: u64, ip: Ipv4Addr, r: Route, op: u8, p: &[u8]) -> bool {
+        let from = *r.from.ip();
+        match op {
+            1 | 3 => {
+                let net: &Network = p.try_into().unwrap();
+                if !ldn::valid_network(net) || owner(net) != from {
+                    return true;
+                }
+                if op == 1 {
+                    if let Some(a) = self.adverts.iter_mut().find(|a| owner(&a.net) == from) {
+                        a.net = *net;
+                        a.at = now;
+                    } else {
+                        self.adverts.push(Advert { net: *net, at: now });
+                    }
+                    Self::submit(from, ip, Body::ScanResponse(net));
+                }
+                if let Some(s) = self
+                    .station
+                    .as_mut()
+                    .filter(|s| s.host == from && s.id == session(net))
+                {
+                    if op == 3 && !r.broadcast || op == 1 && s.request.is_none() {
+                        if datagram::active_node(net, ip) {
+                            s.request = None;
+                            s.last = now;
+                            Self::submit(from, ip, Body::Sync(net));
+                        } else if s.request.is_none() {
+                            self.forget_station(ip);
+                        }
+                    }
+                }
+            }
+            2 => {
+                let Some(net) = game::network().filter(|n| owner(n) == ip && p[..16] == session(n))
+                else {
+                    return true;
+                };
+                if r.broadcast {
+                    return true;
+                }
+                if !datagram::active_node(&net, from) && (net[0x62] == 1 || net[0x67] >= net[0x66])
+                {
+                    return self.emit(from, 4, &[1]);
+                }
+                let mut node = [0; 64];
+                node[..4].copy_from_slice(&u32::from(from).to_le_bytes());
+                node[4] = 2;
+                node[6..10].copy_from_slice(&from.octets());
+                node[11] = 1;
+                node[12..44].copy_from_slice(&p[16..48]);
+                node[46..48].copy_from_slice(&p[48..50]);
+                self.keeps[relay::index(from).unwrap()] = now;
+                Self::submit(from, ip, Body::Connect(&node));
+            }
+            4 if self
+                .station
+                .as_ref()
+                .is_some_and(|s| s.host == from && s.request.is_some()) =>
+            {
+                self.forget_station(ip)
+            }
+            5 | 6 if self.hosting.is_some_and(|id| id == p) && !r.broadcast => {
+                if op == 6 {
+                    game::lost(from.octets());
+                    self.next_advert = 0;
+                } else {
+                    self.keeps[relay::index(from).unwrap()] = now;
+                }
+            }
+            7 | 8 => {
+                if op == 7 {
+                    self.adverts
+                        .retain(|a| owner(&a.net) != from || session(&a.net) != p);
+                }
+                if self
+                    .station
+                    .as_ref()
+                    .is_some_and(|s| s.host == from && s.id == p)
+                {
+                    self.forget_station(ip);
+                }
+            }
+            _ => (),
+        }
+        true
+    }
+    pub fn tick(
+        &mut self,
+        buf: &mut [u8],
+        mut gameplay: impl FnMut(&[u8]),
+    ) -> Result<(), &'static str> {
+        let now = self.now();
+        let old = self.room.member_mask();
+        if !self.room.tick(now, self.local, &mut |to, w| {
+            self.socket.send(to, w).is_ok_and(|n| n == w.len())
+        }) {
+            return Err("send_failed");
+        }
+        for _ in 0..64 {
+            if !normal_io() || !local_scene::MODE.permits(Some(self.socket.1)) {
+                break;
+            }
+            let Some((from, n)) = self.socket.read(buf).map_err(|_| "socket_error")? else {
+                break;
+            };
+            let w = &buf[..n];
+            if !self.room.receive(now, from, w, &mut |to, w| {
+                self.socket.send(to, w).is_ok_and(|n| n == w.len())
+            })? {
+                continue;
+            }
+            let (route, p) = relay::read_data(w).unwrap();
+            if route.to.port() == relay::CONTROL {
+                if let Some((op, p)) = relay::operation(route, p) {
+                    if !self.native(now, self.room.ip().unwrap(), route, op, p) {
+                        return Err("send_failed");
+                    }
+                }
+            } else {
+                gameplay(w);
+            }
+        }
+        let Some(ip) = self.room.ip() else {
+            return Ok(());
+        };
+        for i in 0..8 {
+            if old & !self.room.member_mask() & (1 << i) != 0 {
+                let peer = relay::virtual_ip(i);
+                game::lost(peer.octets());
+                self.adverts.retain(|a| owner(&a.net) != peer);
+                if self.station.as_ref().is_some_and(|s| s.host == peer) {
+                    self.forget_station(ip);
+                }
+            }
+        }
+        self.adverts.retain(|a| now.saturating_sub(a.at) <= 3500);
+        if std::mem::take(&mut self.scan) {
+            for a in &self.adverts {
+                Self::submit(owner(&a.net), ip, Body::ScanResponse(&a.net));
+            }
+        }
+        // Only the game's actual AP owns and advertises node zero.
+        if let Some(net) = game::network().filter(|n| owner(n) == ip) {
+            let id = session(&net);
+            if self.hosting != Some(id) || now >= self.next_advert {
+                self.hosting = Some(id);
+                self.next_advert = now + 1000;
+                if !self.emit(relay::BROADCAST, 1, &net) {
+                    return Err("send_failed");
+                }
+                for (i, last) in self.keeps.iter().enumerate() {
+                    let peer = relay::virtual_ip(i);
+                    if peer != ip
+                        && now.saturating_sub(*last) > 6000
+                        && datagram::active_node(&net, peer)
+                    {
+                        game::lost(peer.octets());
+                    }
+                }
+            }
+        } else if let Some(id) = self.hosting.take() {
+            if !self.emit(relay::BROADCAST, 7, &id) {
+                return Err("send_failed");
+            }
+        }
+        if let Some(s) = &mut self.station {
+            if now.saturating_sub(s.last) > 6000 {
+                self.forget_station(ip);
+            } else if now >= s.next {
+                s.next = now + 1000;
+                let host = s.host;
+                if let Some(req) = s.request {
+                    if s.sent < 5 {
+                        s.sent += 1;
+                        if !self.emit(host, 2, &req) {
+                            return Err("send_failed");
+                        }
+                    }
+                } else {
+                    let id = s.id;
+                    if !self.emit(host, 5, &id) {
+                        return Err("send_failed");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn close(&mut self) {
+        // Only the private protocol's terminal notice may use the closing window.
+        let mut terminal = |to, w: &[u8]| {
+            (local_scene::MODE.permits(Some(self.socket.1))
+                || local_scene::closing_window(self.socket.1))
+                && self.socket.write(to, w).is_ok_and(|n| n == w.len())
+        };
+        if self.room.server().is_some() {
+            self.room.leave(&mut terminal);
+        } else if let Some(id) = self.hosting {
+            let mut buf = [0; 36];
+            if let Some(w) = relay::native(relay::HOST, relay::BROADCAST, 7, &id, &mut buf) {
+                self.room.send(w, &mut terminal);
+            }
+        }
+    }
+}

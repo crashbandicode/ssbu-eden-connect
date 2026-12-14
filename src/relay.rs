@@ -1,0 +1,248 @@
+//! Private OpenSmash UDP relay. Numeric fields outside the native LDN body are big endian.
+use crate::proxy::Route;
+use std::net::{Ipv4Addr, SocketAddrV4};
+
+pub const PORT: u16 = 39420;
+pub const CONTROL: u16 = 65511;
+pub const HOST: Ipv4Addr = Ipv4Addr::new(10, 13, 0, 2);
+pub const BROADCAST: Ipv4Addr = Ipv4Addr::new(10, 13, 255, 255);
+const BUILD: &[u8; 40] = b"21450C647B8C5940ED5B68218EA128FD3C5D597D";
+pub type Nonce = [u8; 8];
+pub type Name = [u8; 32];
+
+fn get<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
+    bytes.get(at..at + N)?.try_into().ok()
+}
+pub fn name(s: &str) -> Name {
+    let mut n = [0; 32];
+    for (dst, src) in n[..31].iter_mut().zip(s.bytes().take_while(u8::is_ascii)) {
+        *dst = src;
+    }
+    n
+}
+pub fn kind(w: &[u8]) -> Option<u8> {
+    (w.get(..3)? == b"SN\x02")
+        .then(|| w.get(3).copied())
+        .flatten()
+}
+pub fn join(nonce: Nonce, nick: Name) -> [u8; 127] {
+    let mut w = [0; 127];
+    w[..4].copy_from_slice(b"SN\x02\x01");
+    w[4..12].copy_from_slice(&nonce);
+    w[12..17].copy_from_slice(b"smash");
+    w[44..76].copy_from_slice(&nick);
+    w[76..116].copy_from_slice(BUILD);
+    w[116..].copy_from_slice(b"WS\0\0\0\x01\0CV\0\x01");
+    w
+}
+pub enum Admission {
+    Join(Nonce, Name),
+    Refuse(Nonce, u8),
+}
+pub fn admission(w: &[u8]) -> Option<Admission> {
+    if w.get(..2)? != b"SN" || *w.get(3)? != 1 || w.len() < 76 {
+        return None;
+    }
+    let nonce = get(w, 4)?;
+    if w[2] != 2 {
+        return Some(Admission::Refuse(nonce, 2));
+    }
+    if w[12..44] != name("smash") {
+        return None;
+    }
+    let nick = get(w, 44)?;
+    if w.get(76..116)? != BUILD {
+        return Some(Admission::Refuse(nonce, 3));
+    }
+    if w.get(116..118)? != b"WS" {
+        return None;
+    }
+    let sim = get::<4>(w, 118)?;
+    let count = *w.get(122)? as usize;
+    if count > 32 {
+        return None;
+    }
+    let mut off = 123;
+    for _ in 0..count {
+        let len = *w.get(off + 4)? as usize;
+        if len > 31 {
+            return None;
+        }
+        w.get(off + 5..off + 5 + len)?;
+        off += 5 + len;
+    }
+    if w.get(off..off + 2)? != b"CV" || w.len() != off + 4 {
+        return None;
+    }
+    if sim != 1u32.to_be_bytes() || count != 0 {
+        return Some(Admission::Refuse(nonce, 6));
+    }
+    Some(Admission::Join(nonce, nick))
+}
+pub fn refusal(nonce: Nonce, reason: u8) -> [u8; 77] {
+    let mut w = [0; 77];
+    w[..4].copy_from_slice(b"SN\x02\x03");
+    w[4..12].copy_from_slice(&nonce);
+    w[12] = reason;
+    w
+}
+pub fn leave(nonce: Nonce) -> [u8; 12] {
+    let mut w = *b"SN\x02\x08\0\0\0\0\0\0\0\0";
+    w[4..].copy_from_slice(&nonce);
+    w
+}
+pub fn ping(nonce: Nonce, stamp: u64, local: SocketAddrV4) -> [u8; 46] {
+    let mut w = [0; 46];
+    w[..4].copy_from_slice(b"SN\x02\x04");
+    w[4..12].copy_from_slice(&nonce);
+    w[12..20].copy_from_slice(&stamp.to_be_bytes());
+    w[28..30].fill(255);
+    w[34..38].copy_from_slice(&local.ip().octets());
+    w[38..40].copy_from_slice(&local.port().to_be_bytes());
+    w[42..44].copy_from_slice(b"NP");
+    w
+}
+pub fn pong(w: &[u8], members: usize) -> Option<[u8; 17]> {
+    if kind(w) != Some(4) {
+        return None;
+    }
+    let mut r = [0; 17];
+    r[..4].copy_from_slice(b"SN\x02\x05");
+    r[4..12].copy_from_slice(w.get(12..20)?);
+    r[12..14].copy_from_slice(&(members as u16).to_be_bytes());
+    Some(r)
+}
+pub fn virtual_ip(index: usize) -> Ipv4Addr {
+    Ipv4Addr::new(10, 13, 0, 2 + index as u8)
+}
+pub fn index(ip: Ipv4Addr) -> Option<usize> {
+    match ip.octets() {
+        [10, 13, 0, n @ 2..=9] => Some(usize::from(n - 2)),
+        _ => None,
+    }
+}
+pub fn is_broadcast(ip: Ipv4Addr) -> bool {
+    ip == BROADCAST || ip == Ipv4Addr::BROADCAST
+}
+pub fn roster(w: &[u8], welcome: Option<Nonce>) -> Option<(Option<Ipv4Addr>, u8)> {
+    let (assigned, at) = if let Some(nonce) = welcome {
+        if kind(w) != Some(2) || get::<8>(w, 4)? != nonce || w.get(16..25)? != [0; 9] {
+            return None;
+        }
+        (Some(Ipv4Addr::from(get::<4>(w, 12)?)), 25)
+    } else {
+        if kind(w) != Some(7) {
+            return None;
+        }
+        (None, 4)
+    };
+    let n = *w.get(at)?;
+    if !(1..=8).contains(&n) || w.len() != at + 1 + 36 * usize::from(n) {
+        return None;
+    }
+    let mut mask = 0u8;
+    for member in w[at + 1..].chunks_exact(36) {
+        let bit = 1 << index(get::<4>(member, 0)?.into())?;
+        if mask & bit != 0 {
+            return None;
+        }
+        mask |= bit;
+    }
+    if let Some(ip) = assigned {
+        if mask & (1 << index(ip)?) == 0 {
+            return None;
+        }
+    }
+    Some((assigned, mask))
+}
+pub fn write_roster<'a>(
+    w: &mut [u8],
+    welcome: Option<(Nonce, Ipv4Addr)>,
+    members: impl Iterator<Item = (Ipv4Addr, &'a Name)>,
+) -> Option<usize> {
+    let at = if let Some((nonce, ip)) = welcome {
+        w.get_mut(..26)?.fill(0);
+        w[..4].copy_from_slice(b"SN\x02\x02");
+        w[4..12].copy_from_slice(&nonce);
+        w[12..16].copy_from_slice(&ip.octets());
+        25
+    } else {
+        w.get_mut(..4)?.copy_from_slice(b"SN\x02\x07");
+        4
+    };
+    let mut pos = at + 1;
+    for (ip, name) in members {
+        let dst = w.get_mut(pos..pos + 36)?;
+        dst[..4].copy_from_slice(&ip.octets());
+        dst[4..].copy_from_slice(name);
+        pos += 36;
+    }
+    w[at] = ((pos - at - 1) / 36) as u8;
+    Some(pos)
+}
+pub fn data(route: Route, payload: &[u8], w: &mut [u8]) -> Option<usize> {
+    let n = 16 + payload.len();
+    if n > 65507 {
+        return None;
+    }
+    w.get_mut(16..n)?.copy_from_slice(payload);
+    w[..4].copy_from_slice(b"SN\x02\x06");
+    w[4..8].copy_from_slice(&route.from.ip().octets());
+    w[8..12].copy_from_slice(&route.to.ip().octets());
+    w[12..14].copy_from_slice(&route.from.port().to_be_bytes());
+    w[14..16].copy_from_slice(&route.to.port().to_be_bytes());
+    Some(n)
+}
+pub fn read_data(w: &[u8]) -> Option<(Route, &[u8])> {
+    if kind(w) != Some(6) {
+        return None;
+    }
+    let from = SocketAddrV4::new(get::<4>(w, 4)?.into(), u16::from_be_bytes(get(w, 12)?));
+    let to = SocketAddrV4::new(get::<4>(w, 8)?.into(), u16::from_be_bytes(get(w, 14)?));
+    Some((
+        Route {
+            from,
+            to,
+            broadcast: is_broadcast(*to.ip()),
+        },
+        &w[16..],
+    ))
+}
+pub fn native<'a>(
+    from: Ipv4Addr,
+    to: Ipv4Addr,
+    op: u8,
+    body: &[u8],
+    out: &'a mut [u8],
+) -> Option<&'a [u8]> {
+    let route = Route {
+        from: SocketAddrV4::new(from, CONTROL),
+        to: SocketAddrV4::new(to, CONTROL),
+        broadcast: is_broadcast(to),
+    };
+    data(route, &[b'L', op, 0, 0], out)?;
+    out.get_mut(20..20 + body.len())?.copy_from_slice(body);
+    Some(&out[..20 + body.len()])
+}
+pub fn operation(r: Route, p: &[u8]) -> Option<(u8, &[u8])> {
+    if r.from.port() != CONTROL
+        || r.to.port() != CONTROL
+        || p.first() != Some(&b'L')
+        || p.get(2..4)? != [0, 0]
+    {
+        return None;
+    }
+    let op = p[1];
+    let body = &p[4..];
+    match op {
+        1 | 3 if body.len() == 0x480 => (),
+        2 if body.len() >= 50 => (),
+        4 if body.len() == 1 => (),
+        5..=8 if body.len() == 16 => (),
+        _ => return None,
+    }
+    Some((op, body))
+}
+pub mod room;
+#[cfg(test)]
+mod tests;

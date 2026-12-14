@@ -6,7 +6,7 @@ pub fn fake_ip(ip: [u8;4]) -> bool {
     matches!(ip, [192,168,1..=254,1..=254])
 }
 pub fn directed_broadcast(ip:[u8;4], destination:[u8;4]) -> bool {
-    destination == [ip[0],ip[1],ip[2],255]
+    if crate::relay::index(ip.into()).is_some() {crate::relay::is_broadcast(destination.into())} else {destination == [ip[0],ip[1],ip[2],255]}
 }
 pub const SUPPORTED_VERSION: &str = "13.0.5";
 /// Eden's guest BSD service translates Network::Errno::AGAIN to 11; physical BSD uses 35.
@@ -24,7 +24,7 @@ impl PollErrors {
         let changed=self.0!=cause; self.0=cause; if changed {cause}else{None}
     }
 }
-pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str), Leave }
+pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str), PrivateHost(u16), PrivateJoin(SocketAddrV4), Leave }
 
 pub fn command(text: &str) -> Option<Command<'_>> {
     let text = text.strip_suffix('\n').unwrap_or(text);
@@ -32,6 +32,11 @@ pub fn command(text: &str) -> Option<Command<'_>> {
     if text.contains(['\n', '\r', '\0']) { return None; }
     if text == "leave" { return Some(Command::Leave); }
     let (verb, tail) = text.split_once(' ')?;
+    if verb == "private-host" {return Some(Command::PrivateHost(tail.parse::<std::num::NonZeroU16>().ok()?.get()));}
+    if verb == "private-join" {
+        let (ip,port)=tail.split_once(' ')?;
+        return Some(Command::PrivateJoin(SocketAddrV4::new(ip.parse().ok()?,port.parse::<std::num::NonZeroU16>().ok()?.get())));
+    }
     let (ip, tail) = match verb {
         "join" => { let (host, tail) = tail.split_once(' ')?; (Some(host.parse::<Ipv4Addr>().ok()?), tail) }
         "host" => (None, tail),

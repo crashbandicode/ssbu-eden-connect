@@ -5,7 +5,7 @@ pub fn visit_epoch(admission:Option<(NonZeroU32,[u8;4])>)->u64 {
     admission.map_or(u64::MAX,|(id,_)|u64::from(id.get()))
 }
 pub fn ipv4_address(ip:[u8;4])->(u32,u32) {
-    (u32::from_be_bytes(ip),crate::model::SUBNET_MASK)
+    (u32::from_be_bytes(ip),if crate::relay::index(ip.into()).is_some(){0xffff0000}else{crate::model::SUBNET_MASK})
 }
 #[cfg(test)]
 mod tests {

@@ -7,6 +7,7 @@ mod editor;
 mod local_scene;
 mod room_status;
 mod public_address;
+mod private;
 use room_status::Status;
 use crate::proxy::Profile;
 mod heap;
@@ -137,17 +138,8 @@ impl Udp {
         Ok(sock)
     }
 }
-impl Socket for Udp {
-    type Address = SocketAddrV4;
-    type Error = io::Error;
-    fn send(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
-        let mut terminal=[0;12];
-        let bytes=if let Some(closing)=&mut self.2 {
-            if !local_scene::MODE.permits(Some(self.1)) && !local_scene::closing_window(self.1) {return Err(io::ErrorKind::NotConnected.into());}
-            let Some(n)=closing.terminal(to,bytes,&mut terminal) else {return Ok(0);};
-            &terminal[..n]
-        } else if normal_io() && local_scene::MODE.permits(Some(self.1)) { bytes }
-        else { return Err(io::ErrorKind::NotConnected.into()); };
+impl Udp {
+    fn write(&mut self,to:SocketAddrV4,bytes:&[u8])->io::Result<usize>{
         let a = native(to);
         let n = unsafe {
             libc::sendto(
@@ -171,14 +163,10 @@ impl Socket for Udp {
             Ok(n as usize)
         }
     }
-    fn receive(
-        &mut self,
-        buf: &mut [u8; MTU_MAX],
-    ) -> io::Result<Option<(SocketAddrV4, PacketReceived)>> {
+    fn read(&mut self,wire:&mut [u8])->io::Result<Option<(SocketAddrV4,usize)>>{
         if !(local_scene::MODE.permits(Some(self.1)) && (self.2.is_some() || normal_io()) || self.2.is_some() && local_scene::closing_window(self.1)) { return Err(io::ErrorKind::NotConnected.into()); }
         let mut a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
         let mut len = size_of::<libc::sockaddr_in>() as _;
-        let mut wire = [0u8; MTU_MAX + 1];
         let n = unsafe {
             libc::recvfrom(
                 self.0,
@@ -199,15 +187,35 @@ impl Socket for Udp {
         }
         UDP_RECEIVED.fetch_add(1,Relaxed);
         let n = n as usize;
+        Ok(Some((SocketAddrV4::new(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()), u16::from_be(a.sin_port)),n)))
+    }
+}
+impl Socket for Udp {
+    type Address = SocketAddrV4;
+    type Error = io::Error;
+    fn send(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
+        let mut terminal=[0;12];
+        let bytes=if let Some(closing)=&mut self.2 {
+            if !local_scene::MODE.permits(Some(self.1)) && !local_scene::closing_window(self.1) {return Err(io::ErrorKind::NotConnected.into());}
+            let Some(n)=closing.terminal(to,bytes,&mut terminal) else {return Ok(0);};
+            &terminal[..n]
+        } else if normal_io() && local_scene::MODE.permits(Some(self.1)) { bytes }
+        else { return Err(io::ErrorKind::NotConnected.into()); };
+        self.write(to,bytes)
+    }
+    fn receive(
+        &mut self,
+        buf: &mut [u8; MTU_MAX],
+    ) -> io::Result<Option<(SocketAddrV4, PacketReceived)>> {
+        let mut wire = [0u8; MTU_MAX + 1];
+        let Some((from,n))=self.read(&mut wire)? else{return Ok(None);};
         if let Some(closing)=&mut self.2 {
             if n<=buf.len() && local_scene::closing_window(self.1) {
-                let from=SocketAddrV4::new(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()),u16::from_be(a.sin_port));
                 closing.observe_ack(from,&wire[..n]);
             }
             return Ok(None);
         }
         if !local_scene::MODE.permits(Some(self.1)) {return Ok(None);}
-        let from = SocketAddrV4::new(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()), u16::from_be(a.sin_port));
         if self.3.as_mut().is_some_and(|probe| probe.receive(from, &wire[..n.min(wire.len())])) {
             return Ok(None);
         }
@@ -232,19 +240,21 @@ fn event(msg: &str) {
     }
 }
 enum Session {
+    Private(Box<private::Private>),
     Guest(Client<Udp>,SocketAddrV4),
     Host(crate::server::Server<Udp>,u16),
 }
 impl Session {
     fn state(&self)->State {
-        match self { Self::Guest(c,_)=>c.state,Self::Host(..)=>State::Joined(crate::server::HOST_IP.into()) }
+        match self { Self::Private(p)=>p.room.state,Self::Guest(c,_)=>c.state,Self::Host(..)=>State::Joined(crate::server::HOST_IP.into()) }
     }
     fn socket(&mut self) -> &mut Udp {
-        match self {Self::Guest(c,_)=>c.socket_mut(),Self::Host(s,_)=>s.socket_mut()}
+        match self {Self::Private(p)=>&mut p.socket,Self::Guest(c,_)=>c.socket_mut(),Self::Host(s,_)=>s.socket_mut()}
     }
     fn end_visit(mut self) {
         use crate::closing::{Closing,Role};
         match &mut self {
+            Self::Private(p)=>{p.close();return;}
             Self::Guest(c,to) => {
                 c.socket_mut().2=Some(Closing::new(Role::Guest,[*to]));
                 if local_scene::closing_window(c.socket_mut().1) { c.start_disconnect(); }
@@ -261,7 +271,7 @@ impl Session {
                 socket.2.as_ref().unwrap().counts().1 != 0 && local_scene::closing_window(socket.1)
             },
             |session| {
-                match session {Self::Guest(c,_)=>c.service_disconnect(),Self::Host(s,_)=>s.service_disconnect()}
+                match session {Self::Private(_)=>unreachable!(),Self::Guest(c,_)=>c.service_disconnect(),Self::Host(s,_)=>s.service_disconnect()}
                 std::thread::sleep(Duration::from_millis(1));
             },
             |mut session| {
@@ -274,15 +284,16 @@ impl Session {
             });
     }
     fn send_room(&mut self, wire:&[u8])->bool {
-        match self {Self::Guest(c,_)=>c.send_room(wire),Self::Host(s,_)=>s.send_room(wire)}
+        match self {Self::Private(p)=>if wire.starts_with(b"SN"){p.data(wire)}else{p.control(wire)},Self::Guest(c,_)=>c.send_room(wire),Self::Host(s,_)=>s.send_room(wire)}
     }
-    fn backlog(&self)->(usize,usize){match self{Self::Guest(c,_)=>c.budget.stats(),Self::Host(s,_)=>s.budget.stats()}}
+    fn backlog(&self)->(usize,usize){match self{Self::Private(_)=>(0,0),Self::Guest(c,_)=>c.budget.stats(),Self::Host(s,_)=>s.budget.stats()}}
     fn flush(&mut self) {
-        match self {Self::Guest(c,_)=>c.flush_room(),Self::Host(s,_)=>s.flush()}
+        match self {Self::Private(_)=>(),Self::Guest(c,_)=>c.flush_room(),Self::Host(s,_)=>s.flush()}
     }
     fn leave(&mut self) {
         use crate::closing::{Closing,Role};
         match self {
+            Self::Private(p)=>p.close(),
             Self::Guest(c,to)=>{
                 c.socket_mut().2=Some(Closing::new(Role::Guest,[*to]));
                 c.start_disconnect();
@@ -303,6 +314,20 @@ fn room_error(reason: &'static str) {
 
 fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool) {
     match cmd {
+        Command::PrivateJoin(_) | Command::PrivateHost(_) => {
+            let Some(visit)=local_scene::MODE.visit() else {room_error("unavailable: not in local wireless");return;};
+            if !game::available(){room_error("unavailable: guard");return;}
+            game::actions::terminate();game::retire();
+            if let Some(mut old)=session.take(){old.leave();}
+            let (to,port)=match cmd{
+                Command::PrivateJoin(to)=>{room_status::publish(Status::Connecting(to));(Some(to),0)},
+                Command::PrivateHost(port)=>(None,port),_=>unreachable!()
+            };
+            match Udp::open(port,visit){
+                Ok(s)=>{local_scene::bind(visit);*session=Some(Session::Private(Box::new(private::Private::new(s,to,port,nick))));*new_host=to.is_none();}
+                Err(_)=>room_error("socket_open"),
+            }
+        }
         Command::Join(to, pw) => {
             // restriction: LW-SCOPE
             let Some(visit)=local_scene::MODE.visit() else {room_error("unavailable: not in local wireless");return;};
@@ -441,21 +466,22 @@ extern "C" fn worker(_: *mut libc::c_void) {
             let mut failure=None;
             if let Err(e)=game::service(c,&mut actions,&mut native_exit){failure=Some(e);}
             if matches!(prev,State::Joined(_)) && ADMISSION.epoch()==0{failure=Some("control_error");}
-            let profile=match c { Session::Guest(client,_)=>client.profile, Session::Host(server,_)=>server.profile };
+            let private=matches!(c,Session::Private(_));
+            let profile=match c { Session::Private(_)=>Profile::OpenSmash,Session::Guest(client,_)=>client.profile, Session::Host(server,_)=>server.profile };
             let generation=||BOOK.tag().map_or(0,|t|t.generation);
-            let receive=|wire:&[u8], out:&mut [u8]| {
-                if wire[0] == 5 {
+            let mut receive=|wire:&[u8], out:&mut [u8]| {
+                if private || wire[0] == 5 {
                     counts[1] = counts[1].saturating_add(1);
                     let Some(net)=game::network() else{losses[0]+=1;return None;};
                     let Some(tag)=BOOK.tag().filter(|t|t.session==u64::from(epoch)) else{losses[1]+=1;return None;};
-                    let Some((route,frame))=crate::proxy::Route::read_for(profile,wire) else{losses[1]+=1;return None;};
+                    let Some((route,frame))=(if private{crate::relay::read_data(wire)}else{crate::proxy::Route::read_for(profile,wire)}) else{losses[1]+=1;return None;};
                     let options=BOOK.options(tag).unwrap_or(0);
                     if options as u16!=route.to.port() || options as u16==0
                         || (route.broadcast && options&crate::socket_book::BROADCAST==0)
                         || (!route.broadcast && ADMISSION.assigned()!=Some(route.to.ip().octets()))
                         || !crate::datagram::active_node(&net,*route.from.ip()){losses[1]+=1;return None;}
-                    let Some(n)=crate::proxy::decode_frame(frame,&mut scratch) else{losses[1]+=1;return None;};
-                    if ingress.deliver(incoming,tag.generation,route.from,&scratch[..n]){
+                    let data=if private{frame}else{let Some(n)=crate::proxy::decode_frame(frame,&mut scratch) else{losses[1]+=1;return None;}; &scratch[..n]};
+                    if ingress.deliver(incoming,tag.generation,route.from,data){
                         MARKS.mark(epoch.into(),Verb::ProxyDelivered);
                     }else{losses[2]+=1;MARKS.mark(epoch.into(),Verb::IngressFull);}
                     None
@@ -465,6 +491,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             };
             if crate::closing::normal_service(failure,CONTROL_FAILED.load(Relaxed)) {
                 match c {
+                Session::Private(p)=>if let Err(e)=p.tick(&mut encoded,|w|{receive(w,&mut []);}){failure=Some(e);},
                 Session::Guest(client,_)=>client.tick_room(normal_io, receive),
                 Session::Host(server,_)=>if server.tick(normal_io, receive,game::lost).is_err(){failure=Some("socket_error")},
             }
@@ -474,7 +501,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             {
                 let before = counts[0];
                 for _ in 0..32 {
-                    let Some(next) = outbound.next(epoch.into(),generation(),profile, &mut encoded) else { break };
+                    let Some(next) = outbound.next_with(epoch.into(),generation(),|r,p|if private{crate::relay::data(r,p,&mut encoded)}else{r.encode_for(profile,p,&mut encoded)}) else { break };
                     let Some(n) = next else {losses[3]+=1;continue};
                     let queued = c.send_room(&encoded[..n]);
                     if queued { counts[0] = counts[0].saturating_add(1); }
@@ -510,6 +537,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                 game::activate(id);
                                 editor::release_native();
                                 match c {
+                                    Session::Private(p)=>{
+                                        if let Some(to)=p.room.server(){remember(|last|last.private_join=Some(to));event("private relay joined");}
+                                        else{remember(|last|last.private_port=p.port);event(&format!("private relay hosting port={}",p.port));}
+                                    }
                                     Session::Guest(client,to)=>{
                                         event(&format!("joined nick={nick} fake_ip={ip} members={}",client.members));
                                         remember(|last| {last.join = Some(*to);last.join_profile=profile;});
@@ -535,6 +566,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if !local_scene::active() { continue; }
             if failure.is_none() && matches!(state,State::Joined(_)) {
                 room_status::publish(match c {
+                    Session::Private(p)=>match p.room.server(){
+                        Some(to)=>Status::Connected(to,p.room.members(),profile),
+                        None=>Status::Hosting(public_address::Address::Pending,p.port,p.room.members() as usize,profile)
+                    },
                     Session::Guest(client,to) => Status::Connected(*to,client.members,profile),
                     Session::Host(server,port) => {
                         let members = server.member_count();

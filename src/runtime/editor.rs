@@ -92,6 +92,7 @@ pub(super) struct Editor {
     visit: u32,
     submitted: bool,
     hosting: bool,
+    private:bool,
     profile: Profile,
     editing_account: bool,
     account: Account,
@@ -119,7 +120,7 @@ impl Editor {
             Ok(None) => (Account::default(), "Enter account details"),
             Err(_) => (Account::default(), "Check account file"),
         };
-        Self {visit:0,submitted:false,hosting:false,profile:Profile::Eden,editing_account:false,account,account_note,
+        Self {visit:0,submitted:false,hosting:false,private:false,profile:Profile::Eden,editing_account:false,account,account_note,
             ip:None,port:24872,password:String::new(),pending:None}
     }
     fn publish(&self, message: &'static str) {
@@ -201,7 +202,10 @@ impl Editor {
         erase(&mut self.password);
         self.visit = VISIT.load(Ordering::Acquire);
         self.submitted = false;
+        self.private=matches!(command,Command::PrivateHost(_)|Command::PrivateJoin(_));
         let (host, ip, port, password) = match command {
+            Command::PrivateJoin(to)=>(false,Some(*to.ip()),to.port(),""),
+            Command::PrivateHost(port)=>(true,None,port,""),
             Command::Leave => { dispatch(Command::Leave); return; }
             Command::Host(port, password) => (true, None, port, password),
             Command::Join(to, password) => (false, Some(*to.ip()), to.port(), password),
@@ -230,7 +234,10 @@ impl Editor {
         if self.submitted {
             if let Some(entered) = std::num::NonZeroU64::new(ENTERED.swap(0, Ordering::AcqRel)) {
                 if super::local_scene::MODE.permits(Some(entered)) && visit == VISIT.load(Ordering::Acquire) {
-                    if self.hosting { dispatch(Command::Host(self.port,&self.password), self.profile); }
+                    if self.private {
+                        if self.hosting {dispatch(Command::PrivateHost(self.port), Profile::OpenSmash);}
+                        else if let Some(ip)=self.ip {dispatch(Command::PrivateJoin(SocketAddrV4::new(ip,self.port)),Profile::OpenSmash);}
+                    } else if self.hosting { dispatch(Command::Host(self.port,&self.password), self.profile); }
                     else if let Some(ip)=self.ip { dispatch(Command::Join(SocketAddrV4::new(ip,self.port),&self.password), self.profile); }
                 }
                 erase(&mut self.password);
@@ -243,15 +250,18 @@ impl Editor {
         let Some((generation,action))=REQUEST.take() else {return;};
         if generation!=visit { REQUEST.finished(generation); return; }
         match action {
-            n if n==Action::HostForm as u8 || n==Action::JoinForm as u8 => {
+            n if n==Action::HostForm as u8 || n==Action::JoinForm as u8 || n==Action::PrivateJoin as u8 || n==Action::PrivateHost as u8 => {
                 erase(&mut self.password);
                 room_status::publish(room_status::Status::Idle);
                 self.editing_account=false;
-                self.hosting=n==Action::HostForm as u8;
+                self.hosting=n==Action::HostForm as u8 || n==Action::PrivateHost as u8;
+                self.private=n==Action::PrivateJoin as u8 || n==Action::PrivateHost as u8;
                 let last = last_session().unwrap_or_else(|_| crate::last_session::LastSession::parse(""));
-                self.profile = if self.hosting { last.host_profile } else { last.join_profile };
-                self.ip = if self.hosting { room_status::lan_address() } else { last.join.map(|s| *s.ip()) };
-                self.port = if self.hosting { last.host_port } else { last.join.map_or(crate::last_session::DEFAULT_PORT, |s| s.port()) };
+                self.profile = if self.private {Profile::OpenSmash} else if self.hosting { last.host_profile } else { last.join_profile };
+                let dest=if self.private{last.private_join}else{last.join};
+                self.ip = if self.hosting {room_status::lan_address()} else {dest.map(|s|*s.ip())};
+                self.port = if self.hosting {if self.private{last.private_port}else{last.host_port}}
+                    else{dest.map_or(if self.private{crate::relay::PORT}else{crate::last_session::DEFAULT_PORT},|s|s.port())};
                 self.publish("");
             }
             n if n==Action::AccountForm as u8 => {

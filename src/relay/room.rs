@@ -1,0 +1,323 @@
+use super::*;
+use crate::client::State;
+
+pub type Send<'a> = dyn FnMut(SocketAddrV4, &[u8]) -> bool + 'a;
+#[derive(Clone, Copy)]
+struct Member {
+    endpoint: SocketAddrV4,
+    nonce: Nonce,
+    name: Name,
+    last: u64,
+}
+enum Role {
+    Guest {
+        server: SocketAddrV4,
+        nonce: Nonce,
+        nick: Name,
+        since: u64,
+        last_pong: u64,
+        ping_stamp: Option<u64>,
+        rejoining: bool,
+    },
+    Host {
+        nick: Name,
+        peers: [Option<Member>; 7],
+    },
+}
+pub struct Room {
+    role: Role,
+    pub state: State,
+    mask: u8,
+    next: u64,
+}
+impl Room {
+    pub fn guest(server: SocketAddrV4, nonce: Nonce, nick: Name) -> Self {
+        Self {
+            role: Role::Guest {
+                server,
+                nonce,
+                nick,
+                since: 0,
+                last_pong: 0,
+                ping_stamp: None,
+                rejoining: false,
+            },
+            state: State::Connecting,
+            mask: 0,
+            next: 0,
+        }
+    }
+    pub fn host(nick: Name) -> Self {
+        Self {
+            role: Role::Host {
+                nick,
+                peers: [None; 7],
+            },
+            state: State::Joined(HOST),
+            mask: 1,
+            next: 0,
+        }
+    }
+    pub fn members(&self) -> u32 {
+        self.mask.count_ones()
+    }
+    pub fn member_mask(&self) -> u8 {
+        self.mask
+    }
+    pub fn server(&self) -> Option<SocketAddrV4> {
+        match self.role {
+            Role::Guest { server, .. } => Some(server),
+            _ => None,
+        }
+    }
+    pub fn ip(&self) -> Option<Ipv4Addr> {
+        if let State::Joined(ip) = self.state {
+            Some(ip)
+        } else {
+            None
+        }
+    }
+    fn publish(&mut self, welcome: Option<usize>, send: &mut Send) -> bool {
+        let Role::Host { nick, peers } = &self.role else {
+            return false;
+        };
+        let entries = || {
+            std::iter::once((HOST, &*nick)).chain(
+                peers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, m)| Some((virtual_ip(i + 1), &m.as_ref()?.name))),
+            )
+        };
+        self.mask = entries().fold(0, |bits, (ip, _)| bits | 1 << index(ip).unwrap());
+        let mut buf = [0; 26 + 8 * 36];
+        let len = write_roster(&mut buf, None, entries()).unwrap();
+        let mut ok = true;
+        for peer in peers.iter().flatten() {
+            ok &= send(peer.endpoint, &buf[..len]);
+        }
+        if let Some(i) = welcome {
+            let peer = peers[i].unwrap();
+            let len =
+                write_roster(&mut buf, Some((peer.nonce, virtual_ip(i + 1))), entries()).unwrap();
+            ok &= send(peer.endpoint, &buf[..len]);
+        }
+        ok
+    }
+    pub fn tick(&mut self, now: u64, local: SocketAddrV4, send: &mut Send) -> bool {
+        if now < self.next {
+            return true;
+        }
+        match &mut self.role {
+            Role::Guest {
+                server,
+                nonce,
+                nick,
+                since,
+                last_pong,
+                ping_stamp,
+                rejoining,
+            } => {
+                if matches!(self.state, State::Joined(_))
+                    && !*rejoining
+                    && now.saturating_sub(*last_pong) > 10000
+                {
+                    *rejoining = true;
+                    *since = now;
+                }
+                if self.state == State::Connecting || *rejoining {
+                    if now.saturating_sub(*since) > 10000 {
+                        self.state = State::End(if *rejoining {
+                            "room_closed"
+                        } else {
+                            "unreachable"
+                        });
+                        return true;
+                    }
+                    self.next = now + 500;
+                    send(*server, &join(*nonce, *nick))
+                } else if matches!(self.state, State::Joined(_)) {
+                    self.next = now + 1000;
+                    *ping_stamp = Some(now);
+                    send(*server, &ping(*nonce, now, local))
+                } else {
+                    true
+                }
+            }
+            Role::Host { peers, .. } => {
+                self.next = now + 1000;
+                let mut changed = false;
+                for member in peers {
+                    if member.is_some_and(|m| now.saturating_sub(m.last) > 10000) {
+                        *member = None;
+                        changed = true;
+                    }
+                }
+                !changed || self.publish(None, send)
+            }
+        }
+    }
+    /// A true delivery result hands this same validated DATA datagram to the local game.
+    pub fn receive(
+        &mut self,
+        now: u64,
+        from: SocketAddrV4,
+        w: &[u8],
+        send: &mut Send,
+    ) -> Result<bool, &'static str> {
+        match &mut self.role {
+            Role::Guest {
+                server,
+                nonce,
+                last_pong,
+                ping_stamp,
+                rejoining,
+                ..
+            } => {
+                if from != *server {
+                    return Ok(false);
+                }
+                match kind(w) {
+                    Some(2) => {
+                        if let Some((Some(ip), mask)) = roster(w, Some(*nonce)) {
+                            if matches!(self.state,State::Joined(old) if old!=ip) {
+                                self.state = State::End("room_closed");
+                            } else {
+                                self.state = State::Joined(ip);
+                                self.mask = mask;
+                                *last_pong = now;
+                                *rejoining = false;
+                                self.next = now;
+                            }
+                        }
+                    }
+                    Some(3) if w.len() >= 77 && w[4..12] == *nonce => {
+                        self.state = State::End(match w[12] {
+                            1 => "room_full",
+                            2 | 3 | 6 => "version_mismatch",
+                            _ => "join_refused",
+                        })
+                    }
+                    Some(7) => {
+                        if let Some((_, mask)) = roster(w, None) {
+                            self.mask = mask;
+                        }
+                    }
+                    Some(5)
+                        if w.len() == 17
+                            && ping_stamp.is_some_and(|stamp| w[4..12] == stamp.to_be_bytes()) =>
+                    {
+                        *last_pong = now
+                    }
+                    Some(6) => {
+                        if let (Some(ip), Some((route, _))) = (self.ip(), read_data(w)) {
+                            return Ok(ip != *route.from.ip()
+                                && index(*route.from.ip())
+                                    .is_some_and(|i| self.mask & (1 << i) != 0)
+                                && (route.broadcast || *route.to.ip() == ip));
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            Role::Host { peers, .. } => {
+                if let Some(admit) = admission(w) {
+                    let (nonce, nick) = match admit {
+                        Admission::Refuse(n, r) => {
+                            send(from, &refusal(n, r));
+                            return Ok(false);
+                        }
+                        Admission::Join(n, nick) => (n, nick),
+                    };
+                    let old = peers
+                        .iter()
+                        .position(|m| m.is_some_and(|m| m.endpoint == from));
+                    let same = peers
+                        .iter()
+                        .position(|m| m.is_some_and(|m| m.nonce == nonce));
+                    if old != same {
+                        if let Some(i) = old {
+                            peers[i] = None;
+                        }
+                    }
+                    let Some(i) = same.or_else(|| peers.iter().position(Option::is_none)) else {
+                        send(from, &refusal(nonce, 1));
+                        return Ok(false);
+                    };
+                    peers[i] = Some(Member {
+                        endpoint: from,
+                        nonce,
+                        name: nick,
+                        last: now,
+                    });
+                    if !self.publish(Some(i), send) {
+                        return Err("send_failed");
+                    }
+                    return Ok(false);
+                }
+                let Some(i) = peers
+                    .iter()
+                    .position(|m| m.is_some_and(|m| m.endpoint == from))
+                else {
+                    return Ok(false);
+                };
+                let member = peers[i].as_mut().unwrap();
+                match kind(w) {
+                    Some(4) if w.len() >= 20 && w[4..12] == member.nonce => {
+                        member.last = now;
+                        if !send(from, &pong(w, self.members() as usize).unwrap()) {
+                            return Err("send_failed");
+                        }
+                    }
+                    Some(8) if w.len() == 12 && w[4..] == member.nonce => {
+                        peers[i] = None;
+                        if !self.publish(None, send) {
+                            return Err("send_failed");
+                        }
+                    }
+                    Some(6) => {
+                        let Some((route, _)) = read_data(w) else {
+                            return Ok(false);
+                        };
+                        if *route.from.ip() != virtual_ip(i + 1) {
+                            return Ok(false);
+                        }
+                        member.last = now;
+                        if !self.transmit(route, w, send) {
+                            return Err("send_failed");
+                        }
+                        return Ok(route.broadcast || *route.to.ip() == HOST);
+                    }
+                    _ => (),
+                }
+            }
+        }
+        Ok(false)
+    }
+    fn transmit(&self, route: Route, w: &[u8], send: &mut Send) -> bool {
+        match &self.role {
+            Role::Guest { server, .. } => send(*server, w),
+            Role::Host { peers, .. } => {
+                let mut ok = true;
+                for (i, m) in peers.iter().enumerate() {
+                    let ip = virtual_ip(i + 1);
+                    if let Some(m) = m {
+                        if ip != *route.from.ip() && (route.broadcast || *route.to.ip() == ip) {
+                            ok &= send(m.endpoint, w);
+                        }
+                    }
+                }
+                ok
+            }
+        }
+    }
+    pub fn send(&self, w: &[u8], send: &mut Send) -> bool {
+        read_data(w)
+            .is_some_and(|(r, _)| Some(*r.from.ip()) == self.ip() && self.transmit(r, w, send))
+    }
+    pub fn leave(&self, send: &mut Send) {
+        if let Role::Guest { server, nonce, .. } = self.role {
+            send(server, &leave(nonce));
+        }
+    }
+}

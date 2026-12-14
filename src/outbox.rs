@@ -58,12 +58,15 @@ impl Writer {
 }
 impl Reader{
     pub fn next(&mut self,epoch:u64,generation:u64,profile:crate::proxy::Profile,wire:&mut [u8])->Option<Option<usize>>{
+        self.next_with(epoch,generation,|r,p|r.encode_for(profile,p,wire))
+    }
+    pub fn next_with(&mut self,epoch:u64,generation:u64,encode:impl FnOnce(Route,&[u8])->Option<usize>)->Option<Option<usize>>{
         for pool in self.pools.iter() {
             if let Some(index)=pool.frames.iter().position(|s|s.sequence.load(Ordering::Acquire)==self.next){
                 let slot=&pool.frames[index];
                 let f=unsafe{(*slot.frame.get()).take().unwrap()};
                 let bytes=unsafe{&*pool.buffers[index].get()};
-                let result=if (f.tag.session,f.tag.generation)==(epoch,generation){f.route.encode_for(profile,&bytes[..f.len],wire)}else{None};
+                let result=if (f.tag.session,f.tag.generation)==(epoch,generation){encode(f.route,&bytes[..f.len])}else{None};
                 slot.sequence.store(0,Ordering::Relaxed);pool.release(index);self.next+=1;
                 return Some(result);
             }

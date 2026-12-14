@@ -8,6 +8,8 @@ pub(crate) const DEFAULT_PORT: u16 = 24872;
 pub(crate) struct LastSession {
     pub join: Option<SocketAddrV4>,
     pub host_port: u16,
+    pub private_join: Option<SocketAddrV4>,
+    pub private_port: u16,
     pub host_profile: Profile,
     pub join_profile: Profile,
 }
@@ -16,9 +18,11 @@ impl LastSession {
     pub fn parse(text: &str) -> Self {
         let mut lines = text.lines();
         let join = lines.next().and_then(|line| line.trim().parse().ok());
-        let mut last = Self { join, host_port: DEFAULT_PORT, join_profile: Profile::Eden, host_profile: Profile::Eden };
+        let mut last = Self { join, private_join:None, private_port:crate::relay::PORT, host_port: DEFAULT_PORT, join_profile: Profile::Eden, host_profile: Profile::Eden };
         for line in lines {
             match line.split_once('=') {
+                Some(("private_join",v)) => last.private_join=v.parse::<SocketAddrV4>().ok().filter(|to|to.port()!=0),
+                Some(("private_port",v)) => last.private_port=v.parse::<NonZeroU16>().map_or(crate::relay::PORT,NonZeroU16::get),
                 Some(("host_port", v)) => last.host_port = v.parse::<NonZeroU16>().map_or(DEFAULT_PORT, NonZeroU16::get),
                 Some(("join_players", "OpenSmash")) => last.join_profile = Profile::OpenSmash,
                 Some(("host_players", "OpenSmash")) => last.host_profile = Profile::OpenSmash,
@@ -30,7 +34,7 @@ impl LastSession {
 
     pub fn encode(&self) -> String {
         let join = self.join.map(|to| to.to_string()).unwrap_or_default();
-        format!("{join}\nhost_port={}\njoin_players={}\nhost_players={}\n", self.host_port, self.join_profile.name(), self.host_profile.name())
+        format!("{join}\nhost_port={}\njoin_players={}\nhost_players={}\nprivate_join={}\nprivate_port={}\n", self.host_port, self.join_profile.name(), self.host_profile.name(), self.private_join.map(|to|to.to_string()).unwrap_or_default(),self.private_port)
     }
 }
 
