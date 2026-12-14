@@ -293,6 +293,7 @@ impl Editor {
             n if n==Action::AccountForm as u8 => {
                 erase(&mut self.password);
                 self.editing_account=true;
+                self.account_note = self.trial.account_status();
                 self.publish(self.account_note);
             }
             n if self.editing_account && n==Action::SignIn as u8 => {
@@ -301,9 +302,8 @@ impl Editor {
                 SUBMITTED.store(visit,Ordering::Release);
             }
             n if n==Action::SignOut as u8 && self.editing_account => {
-                self.trial.sign_out();
+                self.account_note = self.trial.sign_out();
                 erase(&mut self.account.password);
-                self.account_note="Signed out";
                 self.publish(self.account_note);
             }
             n if n==Action::Email as u8 && self.editing_account => self.edit(Field::Email),

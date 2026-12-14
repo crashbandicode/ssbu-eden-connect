@@ -181,9 +181,19 @@ impl Attempt {
         elapsed: u64,
         https: impl FnOnce(&Scratch) -> io::Result<Response>,
     ) -> io::Result<Completion> {
+        self.redeem_saving(token, current, api_key, elapsed, https, |_| Ok(()))
+    }
+
+    pub(crate) fn redeem_saving(
+        self, token: Scratch, current: impl Fn() -> Option<(Visit,u64)>, api_key: &[u8],
+        elapsed: u64, https: impl FnOnce(&Scratch) -> io::Result<Response>,
+        save: impl FnOnce(&[u8]) -> io::Result<()>,
+    ) -> io::Result<Completion> {
         self.check(current())?;
         let mut session = Session::from_owned_refresh(token)?;
         session.refresh(api_key, elapsed, https)?;
+        // Rotation is effective at the issuer even if the game changes scenes next.
+        save(session.refresh_credential()?)?;
         self.complete(session, current())
     }
 

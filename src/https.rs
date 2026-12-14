@@ -6,6 +6,8 @@ pub mod login;
 #[cfg(any(target_os = "switch", test))]
 pub(crate) mod lan_page;
 pub mod official;
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 

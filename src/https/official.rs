@@ -55,7 +55,7 @@ fn json_body(response: Response) -> io::Result<Scratch> {
     }
 }
 
-fn token(s: &[u8]) -> io::Result<()> {
+pub(super) fn token(s: &[u8]) -> io::Result<()> {
     if s.is_empty() || s.len() > HEAD_LIMIT || !s.iter().all(u8::is_ascii_graphic) {
         return Err(invalid());
     }
@@ -95,6 +95,10 @@ impl Session {
             }),
             ticket: None,
         })
+    }
+
+    pub(crate) fn refresh_credential(&self) -> io::Result<&[u8]> {
+        self.tokens.as_ref().map(|t| t.refresh.bytes()).ok_or_else(invalid)
     }
 
     pub fn needs_refresh(&self, now: u64) -> bool {
