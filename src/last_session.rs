@@ -1,5 +1,8 @@
 //! last-host.txt originally contained just the last joined IPv4 endpoint.
 use crate::proxy::Profile;
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
 use std::net::SocketAddrV4;
 use std::num::NonZeroU16;
 
@@ -49,6 +52,58 @@ fn read_settings(path: &std::path::Path) -> std::io::Result<LastSession> {
     Ok(LastSession::parse(&text))
 }
 
+// Skyline's std create_new checks existence before calling CreateFile and
+// discards the latter's result. Reserve the staging name in one checked call.
+#[cfg(target_os = "switch")]
+fn reserve(path: &Path, size: usize) -> io::Result<()> {
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    match unsafe { skyline::nn::fs::CreateFile(path.as_ptr().cast(), size as i64) } as u32 {
+        0 => Ok(()),
+        0x402 => Err(io::ErrorKind::AlreadyExists.into()),
+        other => Err(io::Error::from_raw_os_error(other as i32)),
+    }
+}
+
+#[cfg(not(target_os = "switch"))]
+fn reserve(path: &Path, _size: usize) -> io::Result<()> {
+    fs::File::create_new(path).map(drop)
+}
+
+// Skyline's SD rename calls nn::fs::RenameFile and maps 0x402 to AlreadyExists.
+// A hard link provides the same no-replace publication on the host filesystem.
+#[cfg(target_os = "switch")]
+use fs::rename as publish;
+#[cfg(not(target_os = "switch"))]
+use fs::hard_link as publish;
+
+fn migrate(new: &Path, settings: &str) -> io::Result<bool> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    #[cfg(target_os = "switch")]
+    let stamp = unsafe { skyline::nn::os::GetSystemTick() } as u64;
+    #[cfg(not(target_os = "switch"))]
+    let stamp = u64::from(std::process::id());
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temp = new.with_extension(format!("{stamp:x}-{sequence:x}.tmp"));
+    reserve(&temp, settings.len())?;
+    let result = (|| {
+        let mut file = fs::OpenOptions::new().write(true).open(&temp)?;
+        file.write_all(settings.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        publish(&temp, new)
+    })();
+    // A successful native rename consumed our staging name.
+    let cleanup = if result.is_err() || !cfg!(target_os = "switch") {
+        fs::remove_file(&temp)
+    } else { Ok(()) };
+    match result {
+        Ok(()) => cleanup.map(|()| true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => cleanup.map(|()| false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Read the active settings first. Only a missing destination consults the old file.
 pub(crate) fn load<'a>(
     new: &std::path::Path, present: bool,
@@ -57,10 +112,7 @@ pub(crate) fn load<'a>(
     if present { return read_settings(new); }
     let Some(old) = legacy()? else { return Ok(LastSession::parse("")); };
     let last = read_settings(old)?;
-    let temp = new.with_extension("tmp");
-    std::fs::write(&temp, last.encode())?;
-    std::fs::rename(temp, new)?;
-    Ok(last)
+    if migrate(new, &last.encode())? { Ok(last) } else { read_settings(new) }
 }
 
 #[cfg(test)]
@@ -83,6 +135,28 @@ mod tests {
             std::fs::remove_file(&new).unwrap();
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_created_during_legacy_lookup_win() {
+        let dir = std::env::temp_dir().join(format!("ssc-migration-race-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("legacy");
+        let new = dir.join("active");
+        let foreign_temp = new.with_extension("tmp");
+        fs::write(&old, "192.0.2.1:3000").unwrap();
+        fs::write(&foreign_temp, "unrelated file").unwrap();
+        let newer = "192.0.2.2:4000\nhost_port=4001\n";
+        let loaded = load(&new, false, || {
+            fs::write(&new, newer)?;
+            Ok(Some(&old))
+        }).unwrap();
+        assert_eq!(loaded.encode(), LastSession::parse(newer).encode());
+        assert_eq!(fs::read_to_string(&new).unwrap(), newer);
+        assert_eq!(fs::read_to_string(&old).unwrap(), "192.0.2.1:3000");
+        assert_eq!(fs::read_to_string(&foreign_temp).unwrap(), "unrelated file");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
