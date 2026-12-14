@@ -59,6 +59,14 @@ impl Browser {
         self.status
     }
 
+    pub fn room_count(&self) -> usize {
+        if self.status == BrowserStatus::Ready {
+            self.rows.len()
+        } else {
+            0
+        }
+    }
+
     pub fn page(&self, page: usize) -> &[RoomRow] {
         if self.status != BrowserStatus::Ready {
             return &[];
@@ -88,7 +96,9 @@ impl Browser {
 
     pub fn receive(&mut self, packet: &[u8], now: u64, build: &[u8], sim_mods: &[u8]) {
         self.tick(now);
-        if self.status != BrowserStatus::Loading || get(packet, 4) != Some(self.sequence.to_be_bytes()) {
+        if self.status != BrowserStatus::Loading
+            || get(packet, 4) != Some(self.sequence.to_be_bytes())
+        {
             return;
         }
         match packet.get(..4) {
@@ -114,7 +124,11 @@ pub enum MatchStatus {
     #[default]
     Idle,
     Searching,
-    Matched { role: NativeAction, name: Name, open: bool },
+    Matched {
+        role: NativeAction,
+        name: Name,
+        open: bool,
+    },
     Cancelling,
     TimedOut,
     PeerLeft,
@@ -136,7 +150,13 @@ impl Pairing {
     }
 
     pub fn start(&mut self, id: u32, now: u64) -> bool {
-        if id & 1 == 0 || id == self.id || matches!(self.status, MatchStatus::Searching | MatchStatus::Matched { .. } | MatchStatus::Cancelling) {
+        if id & 1 == 0
+            || id == self.id
+            || matches!(
+                self.status,
+                MatchStatus::Searching | MatchStatus::Matched { .. } | MatchStatus::Cancelling
+            )
+        {
             return false;
         }
         self.id = id;
@@ -147,7 +167,10 @@ impl Pairing {
     }
 
     pub fn cancel(&mut self, now: u64) {
-        if matches!(self.status, MatchStatus::Searching | MatchStatus::Matched { .. }) {
+        if matches!(
+            self.status,
+            MatchStatus::Searching | MatchStatus::Matched { .. }
+        ) {
             self.status = MatchStatus::Cancelling;
             self.due = now;
             self.cancels_sent = 0;
@@ -174,11 +197,19 @@ impl Pairing {
             }
             _ => return None,
         };
-        Some(Scratch::concat(&[b"SN\x03\x14", cookie, &[op], &self.id.to_be_bytes()]))
+        Some(Scratch::concat(&[
+            b"SN\x03\x14",
+            cookie,
+            &[op],
+            &self.id.to_be_bytes(),
+        ]))
     }
 
     pub fn receive(&mut self, packet: &[u8]) {
-        if packet.len() < 53 || packet.get(..4) != Some(b"SN\x03\x15") || get(packet, 4) != Some(self.id.to_be_bytes()) {
+        if packet.len() < 53
+            || packet.get(..4) != Some(b"SN\x03\x15")
+            || get(packet, 4) != Some(self.id.to_be_bytes())
+        {
             return;
         }
         match self.status {
@@ -194,7 +225,11 @@ impl Pairing {
                             2 if relay_address(host) => NativeAction::Prefer(host),
                             _ => return,
                         };
-                        MatchStatus::Matched { role, name: get(packet, 15).unwrap(), open: packet[10] & 1 != 0 }
+                        MatchStatus::Matched {
+                            role,
+                            name: get(packet, 15).unwrap(),
+                            open: packet[10] & 1 != 0,
+                        }
                     }
                     3 => MatchStatus::TimedOut,
                     4 => MatchStatus::PeerLeft,
@@ -233,9 +268,12 @@ mod tests {
     fn browser_pages_and_rejects_stale() {
         let mut b = Browser::default();
         let q = b.refresh(0, &[7; 8]);
-        assert_eq!(q.bytes(), b"SN\x03\x11\x07\x07\x07\x07\x07\x07\x07\x07\0\0\0\x01");
+        assert_eq!(
+            q.bytes(),
+            b"SN\x03\x11\x07\x07\x07\x07\x07\x07\x07\x07\0\0\0\x01"
+        );
         let build = super::super::BUILD;
-        let sim = [0,0,0,1,0];
+        let sim = [0, 0, 0, 1, 0];
         let row = row(1);
         for n in 0..=512 {
             let mut r = row.clone();
@@ -266,14 +304,20 @@ mod tests {
         let build = super::super::BUILD;
         assert!(RoomRow::read(&p[..98], build, &p[87..]).is_none());
         let local = p[87..].to_vec();
-        assert_eq!(RoomRow::read(&p, build, &local).unwrap().preferred_host(), Some(address(6)));
+        assert_eq!(
+            RoomRow::read(&p, build, &local).unwrap().preferred_host(),
+            Some(address(6))
+        );
         for offset in [47, 90, 92] {
             p[offset] ^= 1;
             assert!(!RoomRow::read(&p, build, &local).unwrap().compatible);
             p[offset] ^= 1;
         }
         p[14] |= 2;
-        assert_eq!(RoomRow::read(&p, build, &local).unwrap().preferred_host(), None);
+        assert_eq!(
+            RoomRow::read(&p, build, &local).unwrap().preferred_host(),
+            None
+        );
     }
 
     fn state(id: u32, status: u8, role: u8) -> [u8; 53] {
@@ -291,7 +335,10 @@ mod tests {
         let cookie = [6; 8];
         assert!(!p.start(2, 0));
         assert!(p.start(3, 50));
-        assert_eq!(p.outgoing(50, &cookie).unwrap().bytes(), b"SN\x03\x14\x06\x06\x06\x06\x06\x06\x06\x06\x01\0\0\0\x03");
+        assert_eq!(
+            p.outgoing(50, &cookie).unwrap().bytes(),
+            b"SN\x03\x14\x06\x06\x06\x06\x06\x06\x06\x06\x01\0\0\0\x03"
+        );
         assert!(p.outgoing(2049, &cookie).is_none());
         assert!(p.outgoing(2050, &cookie).is_some());
         p.receive(&state(1, 2, 2));
@@ -299,7 +346,7 @@ mod tests {
         p.cancel(2100);
         for t in [2100, 2400, 2700] {
             assert_eq!(p.outgoing(t, &cookie).unwrap().bytes()[12], 0);
-            assert!(p.outgoing(t+1, &cookie).is_none());
+            assert!(p.outgoing(t + 1, &cookie).is_none());
             p.receive(&state(3, 2, 2));
             assert_eq!(p.status(), MatchStatus::Cancelling);
         }
@@ -316,46 +363,70 @@ mod tests {
 
     #[test]
     fn match_hands_off_native_role() {
-        for (role, action) in [(1,NativeAction::Create), (2,NativeAction::Prefer(address(4)))] {
+        for (role, action) in [
+            (1, NativeAction::Create),
+            (2, NativeAction::Prefer(address(4))),
+        ] {
             let mut p = Pairing::default();
-            p.start(7,0);
-            p.receive(&state(7,2,role));
-            assert_eq!(p.status(), MatchStatus::Matched { role: action, open:true, name:[0;32] });
-            p.receive(&state(7,5,0));
+            p.start(7, 0);
+            p.receive(&state(7, 2, role));
+            assert_eq!(
+                p.status(),
+                MatchStatus::Matched {
+                    role: action,
+                    open: true,
+                    name: [0; 32]
+                }
+            );
+            p.receive(&state(7, 5, 0));
             assert_eq!(p.status(), MatchStatus::Together);
-            assert!(p.outgoing(5000,&[0;8]).is_none());
+            assert!(p.outgoing(5000, &[0; 8]).is_none());
         }
     }
 
     #[test]
     fn v3_join_features_and_version_refusal() {
-        let ep=SocketAddrV4::new(Ipv4Addr::LOCALHOST, PORT);
-        let mut welcome=[0;26];
+        let ep = SocketAddrV4::new(Ipv4Addr::LOCALHOST, PORT);
+        let mut welcome = [0; 26];
         welcome[..4].copy_from_slice(b"SN\x03\x02");
         welcome[4..12].fill(9);
         welcome[12..16].copy_from_slice(&address(8).octets());
         welcome[16..24].fill(7);
-        for caps in [1,5,9,13] {
-            let join=Region::Europe.admission([9;8], [0;32], "fixture", b"synthetic").unwrap();
-            let mut c=Connection::new(join,ep,20_000).unwrap().with_v3();
-            c.tick(0,ep,|_, b|{
+        for caps in [1, 5, 9, 13] {
+            let join = Region::Europe
+                .admission([9; 8], [0; 32], "fixture", b"synthetic")
+                .unwrap();
+            let mut c = Connection::new(join, ep, 20_000).unwrap().with_v3();
+            c.tick(0, ep, |_, b| {
                 assert_eq!(&b[..4], b"SN\x03\x01");
                 assert_eq!(&b[116..], b"\0\0\0\x01\0TK\0\x09syntheticCV\0\x02");
                 Ok(())
-            }).unwrap();
-            welcome[24]=caps;
-            c.receive(ep,&welcome,1).unwrap();
+            })
+            .unwrap();
+            welcome[24] = caps;
+            c.receive(ep, &welcome, 1).unwrap();
             assert!(c.admitted());
-            assert_eq!(c.refresh_browser(1).is_some(),caps & 4 != 0);
-            assert_eq!(c.pairing().is_some(),caps & 8 != 0);
-            c.tick(1,ep,|_,b|{assert_eq!(&b[..4],b"SN\x03\x04");Ok(())}).unwrap();
+            assert_eq!(c.refresh_browser(1).is_some(), caps & 4 != 0);
+            assert_eq!(c.pairing().is_some(), caps & 8 != 0);
+            // Signing in and even v3 admission alone emit no ROOMS or MATCH.
+            c.tick(1, ep, |_, b| {
+                assert_eq!(&b[..4], b"SN\x03\x04");
+                Ok(())
+            })
+            .unwrap();
         }
-        let join=Region::Europe.admission([9;8], [0;32], "fixture", b"synthetic").unwrap();
-        let original=join.bytes.bytes().to_vec();
-        let mut c=Connection::new(join,ep,20_000).unwrap().with_v3();
-        c.tick(0,ep,|_,_|Ok(())).unwrap();
-        c.receive(ep,&super::super::refusal([9;8],2),1).unwrap();
-        c.tick(2,ep,|_,b|{assert_eq!(b,original);Ok(())}).unwrap();
-        assert_eq!(c.receive(ep,&super::super::refusal([9;8],6),3),Err(6));
+        let join = Region::Europe
+            .admission([9; 8], [0; 32], "fixture", b"synthetic")
+            .unwrap();
+        let original = join.bytes.bytes().to_vec();
+        let mut c = Connection::new(join, ep, 20_000).unwrap().with_v3();
+        c.tick(0, ep, |_, _| Ok(())).unwrap();
+        c.receive(ep, &super::super::refusal([9; 8], 2), 1).unwrap();
+        c.tick(2, ep, |_, b| {
+            assert_eq!(b, original);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(c.receive(ep, &super::super::refusal([9; 8], 6), 3), Err(6));
     }
 }

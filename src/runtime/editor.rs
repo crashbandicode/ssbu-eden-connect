@@ -338,7 +338,7 @@ impl Editor {
             n if n==Action::Submit as u8 => {
                 self.applet=None;
                 if self.official.is_some() {
-                    if self.password.len()!=32 || !self.password.bytes().all(|b|b.is_ascii_hexdigit()) {
+                    if !(super::v3_lobby::enabled() && self.password.is_empty()) && (self.password.len()!=32 || !self.password.bytes().all(|b|b.is_ascii_hexdigit())) {
                         self.publish("Use a 32-digit private hex code"); return;
                     }
                 } else if !self.hosting && self.ip.is_none() {self.publish("Enter an IPv4 address");return;}

@@ -19,6 +19,7 @@ struct Pending {
     serial: u64,
     join: RegionalJoin,
     choice: Choice,
+    v3: bool,
     start: Instant,
     lifetime: Duration,
     armed_at: u64,
@@ -77,14 +78,17 @@ impl Worker {
         // The ticket stays on this worker. Region selection receives only a public
         // probe nonce. All three official hosts use the same JOIN body.
         let region = match choice { Choice::Fixed(region) => region, Choice::Auto => Region::Europe };
+        let v3 = crate::runtime::v3_lobby::enabled();
+        let partition = if v3 && code.is_empty() { None } else { Some(code) };
         let (join, lifetime) = login
-            .regional_join(visit, region, code, nonce, unix)
+            .regional_join(visit, region, partition, nonce, unix)
             .map_err(|_| "Valid lobby ticket required")?;
         self.pending = Some(Pending {
             visit,
             serial,
             join,
             choice,
+            v3,
             start,
             lifetime,
             armed_at: crate::runtime::dashboard::tick(),
@@ -165,7 +169,7 @@ impl Worker {
                     start: p.start,
                     socket,
                     local,
-                    connection,
+                    connection: if p.v3 {connection.with_v3()} else {connection},
                 })
             };
             match open() {

@@ -316,13 +316,13 @@ impl Login {
     pub fn scope(&self, current: Option<Visit>) -> Option<(Visit, u64)> {
         current.map(|v| (v, self.generation))
     }
-    pub fn regional_join(&self, visit: Visit, region: crate::relay::official::Region, code: &str,
+    pub fn regional_join<'a>(&self, visit: Visit, region: crate::relay::official::Region, code: impl Into<Option<&'a str>>,
                          nonce: crate::relay::Nonce, unix: i64)
         -> io::Result<(crate::relay::official::RegionalJoin, Duration)>
     {
         let ticket = self.session.cached_ticket().filter(|_| self.owner == Some(visit))
             .ok_or(io::ErrorKind::PermissionDenied)?;
-        let join = ticket.admission(region, code, nonce, unix)?;
+        let join = ticket.admission_in(region, code.into(), nonce, unix)?;
         Ok((join, Duration::from_secs((ticket.expires_at() - unix) as u64)))
     }
 

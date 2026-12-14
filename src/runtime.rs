@@ -9,6 +9,7 @@ mod room_status;
 pub(crate) mod https_probe;
 mod public_address;
 mod private;
+mod v3_lobby;
 use room_status::Status;
 use crate::proxy::Profile;
 mod heap;

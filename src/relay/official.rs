@@ -116,8 +116,14 @@ impl Region {
         code: &str,
         ticket: &[u8],
     ) -> io::Result<RegionalJoin> {
+        if code == "smash" {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.join_namespace(nonce, nick, code, ticket)
+    }
+
+    pub(crate) fn join_namespace(self, nonce: Nonce, nick: Name, code: &str, ticket: &[u8]) -> io::Result<RegionalJoin> {
         if code.is_empty()
-            || code == "smash"
             || code.len() > 32
             || code.as_bytes().contains(&0)
             || ticket.is_empty()
@@ -171,7 +177,7 @@ impl RegionalJoin {
                 if assigned[..2] != [10, 13] || cookie == [0; 8] || packet[24] & 1 == 0 {
                     return None;
                 }
-                Some(Decision::Welcome(Lobby {
+                Some(Decision::Welcome(Box::new(Lobby {
                     assigned: assigned.into(),
                     cookie: Scratch::concat(&[cookie]),
                     endpoint,
@@ -183,9 +189,10 @@ impl RegionalJoin {
                     rtt: u16::MAX,
                     directory: Directory::default(),
                     version,
+                    preference: None,
                     browser: v3::Browser::default(),
                     pairing: v3::Pairing::default(),
-                }))
+                })))
             }
             // The base refusal includes the full 64-byte diagnostic after the reason.
             3 if packet.len() >= 77 => Some(Decision::Refused(packet[12])),
@@ -195,7 +202,7 @@ impl RegionalJoin {
 }
 
 pub enum Decision {
-    Welcome(Lobby),
+    Welcome(Box<Lobby>),
     Refused(u8),
 }
 
@@ -212,6 +219,7 @@ pub struct Lobby {
     rtt: u16,
     directory: Directory,
     version: u8,
+    preference: Option<Ipv4Addr>,
     browser: v3::Browser,
     pairing: v3::Pairing,
 }
@@ -351,7 +359,7 @@ pub struct Connection {
     retry_at: u64,
     ticket_until: u64,
     last_seen: u64,
-    lobby: Option<Lobby>,
+    lobby: Option<Box<Lobby>>,
 }
 
 impl Connection {
@@ -388,6 +396,8 @@ impl Connection {
         self.join.bytes = Scratch::concat(&[b"SN", &[version], &bytes[3..116], extension, &bytes[tail..]]);
     }
 
+    pub fn requested_v3(&self) -> bool { self.prefer_v3 }
+
     pub fn version(&self) -> u8 {
         self.join.bytes.bytes()[2]
     }
@@ -400,6 +410,21 @@ impl Connection {
     pub fn refresh_browser(&mut self, now: u64) -> Option<Scratch> {
         let room = self.lobby.as_mut()?;
         (room.version == 3 && room.flags & 4 != 0).then(|| room.browser.refresh(now, room.cookie.bytes()))
+    }
+
+    pub fn prefer_row(&mut self, page: usize, index: usize) -> Option<Ipv4Addr> {
+        let host = self.browser()?.page(page).get(index)?.preferred_host()?;
+        self.lobby.as_mut()?.preference = Some(host);
+        self.close_browser();
+        Some(host)
+    }
+
+    pub fn preferred_host(&self) -> Option<Ipv4Addr> {
+        let room = self.lobby.as_ref()?;
+        match room.pairing.status() {
+            v3::MatchStatus::Matched { role: v3::NativeAction::Prefer(host), .. } => Some(host),
+            _ => room.preference,
+        }
     }
 
     pub fn close_browser(&mut self) {

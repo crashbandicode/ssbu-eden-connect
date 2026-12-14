@@ -343,10 +343,17 @@ impl Ticket {
         nonce: relay::Nonce,
         unix: i64,
     ) -> io::Result<RegionalJoin> {
+        self.admission_in(region, Some(code), nonce, unix)
+    }
+
+    pub(crate) fn admission_in(&self, region: Region, code: Option<&str>, nonce: relay::Nonce, unix: i64) -> io::Result<RegionalJoin> {
         if unix < self.received || unix >= self.expiry {
             return Err(invalid());
         }
-        region.admission(nonce, self.display, code, self.raw.bytes())
+        match code {
+            Some(code) => region.admission(nonce, self.display, code, self.raw.bytes()),
+            None => region.join_namespace(nonce, self.display, "smash", self.raw.bytes()),
+        }
     }
 }
 #[cfg(test)]

@@ -9,6 +9,7 @@ pub type Filter = [u8; 0x60];
 pub struct Worker<const N: usize> {
     pub control: crate::ldn::Control,
     scan: Option<ScanRound<N>>,
+    pub preferred_host: Option<std::net::Ipv4Addr>,
     pub invalid_records:u64,
 }
 impl<const N: usize> Worker<N> {
@@ -16,6 +17,7 @@ impl<const N: usize> Worker<N> {
         Self {
             control: crate::ldn::Control::new(ip),
             scan: None,
+            preferred_host: None,
             invalid_records:0,
         }
     }
@@ -42,7 +44,14 @@ impl<const N: usize> Worker<N> {
         self.control.answer(&msg)?.write(out)
     }
     pub fn finish_scan(&mut self, now: Instant, out: &mut [Network]) -> Option<usize> {
-        let records = self.scan.as_ref()?.completed(now)?;
+        let scan = self.scan.as_mut()?;
+        scan.completed(now)?;
+        let records = &mut scan.records[..scan.len];
+        if let Some(host) = self.preferred_host {
+            if let Some(i) = records.iter().position(|n| n[0x68..0x6c] == u32::from(host).to_le_bytes()) {
+                records[..=i].rotate_right(1);
+            }
+        }
         let len = out.len().min(records.len());
         out[..len].copy_from_slice(&records[..len]);
         self.scan = None;
@@ -109,6 +118,24 @@ impl<const N: usize> ScanRound<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preferred_native_host_moves_first_without_changing_membership() {
+        let now = Instant::now();
+        let host = std::net::Ipv4Addr::new(10, 13, 1, 8);
+        let mut worker = Worker::<3>::new([10, 13, 1, 4]);
+        let mut scan = ScanRound::begin(now, [10, 13, 1, 4], [0; 0x60]);
+        scan.len = 3;
+        scan.records[0][0] = 1;
+        scan.records[1][0] = 2;
+        scan.records[2][0] = 3;
+        scan.records[2][0x68..0x6c].copy_from_slice(&u32::from(host).to_le_bytes());
+        worker.preferred_host = Some(host);
+        worker.scan = Some(scan);
+        let mut out = [[0; 0x480]; 3];
+        assert_eq!(worker.finish_scan(now + Duration::from_secs(1), &mut out), Some(3));
+        assert_eq!(out.map(|row| row[0]), [3, 1, 2]);
+    }
+
     #[test]
     fn eden_3c9c161a_station_node_and_host_sync_vectors() {
         // lan_discovery.cpp GetNodeInfo, Connect, ReceivePacket(Connect), UpdateNodes;

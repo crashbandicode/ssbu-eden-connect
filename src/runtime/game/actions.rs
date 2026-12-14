@@ -180,6 +180,12 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session,exit:&mut crate
                 let (id,deadline,t)=action.request.unwrap();let now=Instant::now();
                 if now>=deadline{t.cancel();continue;}
                 if let (Session::Private(p),Data::Connect(n,_,_))=(&mut *client,&data){p.select(n);}
+                if matches!(data, Data::Scan(_)) {
+                    l.service.worker.preferred_host = match client {
+                        Session::Private(p) => p.room.region().and_then(|c| c.preferred_host()),
+                        _ => None,
+                    };
+                }
                 let input=match &data{Data::Scan(f)=>Input::Scan(f),Data::Connect(n,user,v)=>Input::Connect{network:n,user,version:*v},_=>unreachable!()};
                 if let Err(rc)=l.service.accept(input,now,id,t.clone()){t.fail(action.epoch as u32,id,rc);}
                 Ok(())
