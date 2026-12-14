@@ -2,6 +2,7 @@
 use std::io::{self, Read, Write};
 
 pub mod json;
+pub mod official;
 #[cfg(test)]
 mod tests;
 
@@ -24,6 +25,14 @@ pub struct Scratch(Vec<u8>);
 impl Scratch {
     fn new(cap: usize) -> Self {
         Self(Vec::with_capacity(cap))
+    }
+
+    pub(crate) fn concat(parts: &[&[u8]]) -> Self {
+        let mut bytes = Self::new(parts.iter().map(|part| part.len()).sum());
+        for part in parts {
+            bytes.0.extend_from_slice(part);
+        }
+        bytes
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -58,6 +67,17 @@ impl Visit {
 /// Builds the entire message within its limits before a byte is sent.
 /// The caller supplies an origin-form target, never an absolute redirect.
 pub fn request(host: &str, target: &str, json_body: Option<&[u8]>) -> io::Result<Scratch> {
+    request_with_auth(host, target, json_body, None)
+}
+
+// Only the fixed-origin account builders supply these headers.
+type AuthHeaders<'a> = (&'a [u8], Option<&'a [u8]>);
+fn request_with_auth(
+    host: &str,
+    target: &str,
+    json_body: Option<&[u8]>,
+    auth: Option<AuthHeaders<'_>>,
+) -> io::Result<Scratch> {
     if host.is_empty()
         || host.len() > 253
         || !host
@@ -77,9 +97,34 @@ pub fn request(host: &str, target: &str, json_body: Option<&[u8]>) -> io::Result
         return Err(invalid());
     }
     // Includes all fixed fields and a decimal length; one allocation, no copies on grow.
-    let mut out = Scratch::new(host.len() + target.len() + 160 + body_len);
+    let mut head_cap = host.len() + target.len() + 160;
+    if let Some((key, bearer)) = auth {
+        for value in [Some(key), bearer].into_iter().flatten() {
+            if value.is_empty()
+                || value.len() > HEAD_LIMIT
+                || !value.iter().all(u8::is_ascii_graphic)
+            {
+                return Err(invalid());
+            }
+            head_cap += value.len() + 32;
+        }
+        if head_cap > HEAD_LIMIT {
+            return Err(invalid());
+        }
+    }
+    let mut out = Scratch::new(head_cap + body_len);
     let method = if json_body.is_some() { "POST" } else { "GET" };
     write!(out.0, "{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept-Encoding: identity\r\n")?;
+    if let Some((key, bearer)) = auth {
+        out.0.extend_from_slice(b"apikey: ");
+        out.0.extend_from_slice(key);
+        out.0.extend_from_slice(b"\r\n");
+        if let Some(token) = bearer {
+            out.0.extend_from_slice(b"Authorization: Bearer ");
+            out.0.extend_from_slice(token);
+            out.0.extend_from_slice(b"\r\n");
+        }
+    }
     if let Some(body) = json_body {
         write!(
             out.0,

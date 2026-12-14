@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
 
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
-pub(crate) enum Page { #[default] Native, Button, Menu, Join, Host, Private, PrivateHost, PrivateJoin, Servers, Account, Returning, Departing }
+pub(crate) enum Page { #[default] Native, Button, Menu, Join, Host, Private, PrivateHost, PrivateJoin, Account, Returning, Departing }
 
 impl Page {
     pub(crate) fn has_keyboard(self) -> bool {
@@ -14,6 +14,8 @@ impl Page {
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
 pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, ConsoleTest }
+
+pub(crate) const PRIVATE_ACTIONS: [Action; 2] = [Action::PrivateJoin, Action::PrivateHost];
 
 pub(crate) const ROOM_FIELDS: [Action; 5] = [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit];
 
@@ -58,6 +60,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn official_row_is_disabled() {
+        assert_eq!(PRIVATE_ACTIONS.len(), 2);
+        assert!(PRIVATE_ACTIONS.get(2).is_none());
+    }
+
+    #[test]
     fn dashboard_actions() {
         assert!(matches!(ROOM_FIELDS, [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit]));
         let requests = FormRequests::new();
@@ -79,7 +87,7 @@ mod tests {
             assert!(requests.keyboard_owns_input(0));
             assert!(!requests.keyboard_owns_input(1));
         }
-        for page in [Page::Native, Page::Button, Page::Menu, Page::Private, Page::Servers,
+        for page in [Page::Native, Page::Button, Page::Menu, Page::Private,
                      Page::Returning, Page::Departing] {
             assert!(!page.has_keyboard());
         }

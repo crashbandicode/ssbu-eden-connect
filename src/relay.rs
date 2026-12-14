@@ -252,6 +252,7 @@ pub fn operation(r: Route, p: &[u8]) -> Option<(u8, &[u8])> {
     }
     Some((op, body))
 }
+pub mod official;
 pub mod room;
 #[cfg(test)]
 mod tests;

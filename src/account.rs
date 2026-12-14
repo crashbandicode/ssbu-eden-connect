@@ -11,9 +11,7 @@ pub(crate) struct Account {
 
 pub(crate) fn erase(text: &mut String) {
     // Zeroing preserves UTF-8 and volatile stores survive optimization.
-    for byte in unsafe { text.as_bytes_mut() } {
-        unsafe { std::ptr::write_volatile(byte, 0) };
-    }
+    crate::https::wipe(unsafe { text.as_bytes_mut() });
     text.clear();
 }
 

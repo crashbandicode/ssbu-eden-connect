@@ -193,9 +193,18 @@ pub fn field<'a>(bytes: &'a [u8], name: &str) -> io::Result<Option<&'a str>> {
 }
 
 pub fn string(bytes: &[u8]) -> io::Result<Scratch> {
+    bounded_string(bytes, BODY_LIMIT)
+}
+
+pub(super) fn bounded_string(bytes: &[u8], limit: usize) -> io::Result<Scratch> {
     let mut cur = input(bytes)?;
-    let mut out = Scratch::new(cur.rest.len());
+    let mut out = Scratch::new(cur.rest.len().min(limit));
+    let mut oversize = false;
     cur.string(|c| {
+        if oversize || c.len_utf8() > limit - out.0.len() {
+            oversize = true;
+            return;
+        }
         let mut encoded = [0; 4];
         out.0
             .extend_from_slice(c.encode_utf8(&mut encoded).as_bytes());
@@ -205,5 +214,34 @@ pub fn string(bytes: &[u8]) -> io::Result<Scratch> {
     if !cur.rest.is_empty() {
         return Err(invalid());
     }
+    if oversize {
+        return Err(invalid());
+    }
     Ok(out)
+}
+
+/// Validate the entire array and borrow the first value, without copying a profile.
+pub fn first(bytes: &[u8]) -> io::Result<&[u8]> {
+    let mut c = input(bytes)?;
+    if !c.eat("[") {
+        return Err(invalid());
+    }
+    c.space();
+    let start = c.rest;
+    c.value(1)?;
+    let first = &start.as_bytes()[..start.len() - c.rest.len()];
+    c.space();
+    while c.eat(",") {
+        c.space();
+        c.value(1)?;
+        c.space();
+    }
+    if !c.eat("]") {
+        return Err(invalid());
+    }
+    c.space();
+    if !c.rest.is_empty() {
+        return Err(invalid());
+    }
+    Ok(first)
 }

@@ -1,0 +1,299 @@
+//! Offline account calls. The caller supplies the authenticated HTTPS exchange;
+//! no dashboard, worker or command file can dispatch one in this phase.
+use super::{invalid, json, request_with_auth, Response, Scratch, HEAD_LIMIT};
+use crate::relay::{
+    self,
+    official::{Region, RegionalJoin},
+};
+use std::io;
+
+pub const ORIGIN: &str = "gnufjvqwynxmudpgrded.supabase.co";
+const REFRESH: &str = "/auth/v1/token?grant_type=refresh_token";
+const TICKET: &str = "/rest/v1/rpc/lobby_ticket";
+
+struct Grant {
+    access: Scratch,
+    user_id: Scratch,
+    refresh_at: u64,
+    expires_at: u64,
+}
+
+struct Tokens {
+    refresh: Scratch,
+    grant: Option<Grant>,
+}
+
+#[derive(Default)]
+pub struct Session {
+    tokens: Option<Tokens>,
+    ticket: Option<Ticket>,
+}
+
+pub struct Profile {
+    pub username: Scratch,
+    pub tag: i32,
+}
+
+fn required<'a>(object: &'a [u8], key: &str) -> io::Result<&'a [u8]> {
+    json::field(object, key)?
+        .map(str::as_bytes)
+        .ok_or_else(invalid)
+}
+
+fn token(s: &[u8]) -> io::Result<()> {
+    if s.is_empty() || s.len() > HEAD_LIMIT || !s.iter().all(u8::is_ascii_graphic) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn refresh_body(s: &[u8]) -> Scratch {
+    let mut out = Scratch::new(20 + 2 * s.len());
+    out.0.extend_from_slice(br#"{"refresh_token":""#);
+    for &b in s {
+        if matches!(b, b'\\' | b'"') {
+            out.0.push(b'\\');
+        }
+        out.0.push(b);
+    }
+    out.0.extend_from_slice(br#""}"#);
+    out
+}
+
+impl Session {
+    /// Seed only from an approved bootstrap. Exclusive access across a call
+    /// serializes rotation and prevents overlapping replies from reinstalling old tokens.
+    pub fn from_refresh(value: &[u8]) -> io::Result<Self> {
+        token(value)?;
+        Ok(Self {
+            tokens: Some(Tokens {
+                refresh: Scratch::concat(&[value]),
+                grant: None,
+            }),
+            ticket: None,
+        })
+    }
+
+    pub fn needs_refresh(&self, now: u64) -> bool {
+        self.tokens
+            .as_ref()
+            .and_then(|t| t.grant.as_ref())
+            .is_none_or(|g| now >= g.refresh_at)
+    }
+
+    pub fn signed_out(&self) -> bool {
+        self.tokens.is_none()
+    }
+
+    fn checked(&mut self, response: Response) -> io::Result<Scratch> {
+        match response.status {
+            200..=299 => Ok(response.body),
+            400 | 401 => {
+                *self = Self::default();
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    pub fn refresh(
+        &mut self,
+        key: &[u8],
+        now: u64,
+        exchange: impl FnOnce(&Scratch) -> io::Result<Response>,
+    ) -> io::Result<()> {
+        let old = self.tokens.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        let body = refresh_body(old.refresh.bytes());
+        let request = request_with_auth(ORIGIN, REFRESH, Some(body.bytes()), Some((key, None)))?;
+        let reply = self.checked(exchange(&request)?)?;
+        let access = json::string(required(reply.bytes(), "access_token")?)?;
+        let refresh = json::string(required(reply.bytes(), "refresh_token")?)?;
+        token(access.bytes())?;
+        token(refresh.bytes())?;
+        let user_id = json::string(required(required(reply.bytes(), "user")?, "id")?)?;
+        if user_id.bytes().is_empty() || user_id.bytes().len() > 2048 {
+            return Err(invalid());
+        }
+        if self
+            .tokens
+            .as_ref()
+            .and_then(|t| t.grant.as_ref())
+            .is_some_and(|g| g.user_id.bytes() != user_id.bytes())
+        {
+            return Err(invalid());
+        }
+        let lifetime: u64 = std::str::from_utf8(required(reply.bytes(), "expires_in")?)
+            .map_err(|_| invalid())?
+            .parse()
+            .map_err(|_| invalid())?;
+        let expires_at = now
+            .checked_add(lifetime)
+            .filter(|_| lifetime > 0)
+            .ok_or_else(invalid)?;
+        self.tokens = Some(Tokens {
+            refresh,
+            grant: Some(Grant {
+                access,
+                user_id,
+                expires_at,
+                refresh_at: now + lifetime.saturating_sub(60),
+            }),
+        });
+        Ok(())
+    }
+
+    fn grant(&self, now: u64) -> io::Result<&Grant> {
+        self.tokens
+            .as_ref()
+            .and_then(|t| t.grant.as_ref())
+            .filter(|g| now < g.expires_at)
+            .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+    }
+
+    pub fn profile(
+        &mut self,
+        key: &[u8],
+        now: u64,
+        exchange: impl FnOnce(&Scratch) -> io::Result<Response>,
+    ) -> io::Result<Profile> {
+        let grant = self.grant(now)?;
+        let mut target = String::from("/rest/v1/profiles?select=username,tag&id=eq.");
+        for &b in grant.user_id.bytes() {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                target.push(b as char);
+            } else {
+                use std::fmt::Write;
+                write!(target, "%{b:02X}").unwrap();
+            }
+            if target.len() > 2048 {
+                return Err(invalid());
+            }
+        }
+        let req = request_with_auth(
+            ORIGIN,
+            &target,
+            None,
+            Some((key, Some(grant.access.bytes()))),
+        )?;
+        let body = self.checked(exchange(&req)?)?;
+        let row = json::first(body.bytes())?;
+        let username = json::string(required(row, "username")?)?;
+        if std::str::from_utf8(username.bytes())
+            .map_err(|_| invalid())?
+            .trim()
+            .is_empty()
+        {
+            return Err(invalid());
+        }
+        let tag = match json::field(row, "tag")? {
+            Some(v) if v.starts_with('-') || v.as_bytes()[0].is_ascii_digit() => {
+                v.parse::<i32>().map_err(|_| invalid())?
+            }
+            _ => 0,
+        };
+        Ok(Profile { username, tag })
+    }
+
+    /// Both clocks are explicit: access lifetime uses elapsed seconds and the
+    /// issuer's ticket timestamps use Unix seconds.
+    pub fn ticket(
+        &mut self,
+        key: &[u8],
+        elapsed: u64,
+        unix: i64,
+        exchange: impl FnOnce(&Scratch) -> io::Result<Response>,
+    ) -> io::Result<&Ticket> {
+        let grant = self.grant(elapsed)?;
+        if self.ticket.as_ref().is_none_or(|t| !t.reusable(unix)) {
+            let req = request_with_auth(
+                ORIGIN,
+                TICKET,
+                Some(b"{}"),
+                Some((key, Some(grant.access.bytes()))),
+            )?;
+            let body = self.checked(exchange(&req)?)?;
+            let id = self.grant(elapsed)?.user_id.bytes();
+            match json::bounded_string(body.bytes(), relay::official::MAX_TICKET)
+                .and_then(|raw| Ticket::parse(raw, id, unix))
+            {
+                Ok(ticket) => self.ticket = Some(ticket),
+                Err(error) => {
+                    *self = Self::default();
+                    return Err(error);
+                }
+            }
+        }
+        Ok(self.ticket.as_ref().unwrap())
+    }
+}
+
+/// Opaque issuer bytes are forwarded unchanged. No signing key is needed.
+/// Timestamps only limit local use; the server authenticates the signature.
+pub struct Ticket {
+    raw: Scratch,
+    issued: Option<i64>,
+    expiry: i64,
+    received: i64,
+    display: relay::Name,
+}
+
+impl Ticket {
+    fn parse(raw: Scratch, id: &[u8], now: i64) -> io::Result<Self> {
+        if now < 0 || raw.bytes().is_empty() || raw.bytes().len() > relay::official::MAX_TICKET {
+            return Err(invalid());
+        }
+        let text = std::str::from_utf8(raw.bytes()).map_err(|_| invalid())?;
+        let (plain, suffix) = text.rsplit_once('.').ok_or_else(invalid)?;
+        let mut fields = plain.split('|');
+        if suffix.is_empty() || fields.next().map(str::as_bytes) != Some(id) {
+            return Err(invalid());
+        }
+        let nick = fields.next().ok_or_else(invalid)?.as_bytes();
+        if nick.is_empty() || nick.len() > 32 || nick.contains(&0) {
+            return Err(invalid());
+        }
+        let mut display = [0; 32];
+        display[..nick.len()].copy_from_slice(nick);
+        let expiry = fields
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|v| *v > now)
+            .ok_or_else(invalid)?;
+        let issued = fields
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|t| *t > 0 && *t <= now);
+        Ok(Self {
+            raw,
+            issued,
+            expiry,
+            received: now,
+            display,
+        })
+    }
+
+    fn reusable(&self, now: i64) -> bool {
+        now >= self.received
+            && self.issued.is_some_and(|start| {
+                now >= start
+                    && now - start < 600
+                    && now < self.expiry
+                    && now - start < self.expiry - now
+            })
+    }
+
+    pub fn admission(
+        &self,
+        region: Region,
+        code: &str,
+        nonce: relay::Nonce,
+        unix: i64,
+    ) -> io::Result<RegionalJoin> {
+        if unix < self.received || unix >= self.expiry {
+            return Err(invalid());
+        }
+        region.admission(nonce, self.display, code, self.raw.bytes())
+    }
+}
+#[cfg(test)]
+mod tests;
