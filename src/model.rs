@@ -24,7 +24,7 @@ impl PollErrors {
         let changed=self.0!=cause; self.0=cause; if changed {cause}else{None}
     }
 }
-pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str), PrivateHost(u16), PrivateJoin(SocketAddrV4), Leave }
+pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str), PrivateHost(u16), PrivateJoin(SocketAddrV4), #[cfg(target_os="switch")] ConsoleTest, Leave }
 
 pub fn command(text: &str) -> Option<Command<'_>> {
     let text = text.strip_suffix('\n').unwrap_or(text);
@@ -58,9 +58,6 @@ pub fn consume(path: &Path, run: impl FnOnce(Command<'_>)) -> io::Result<bool> {
     let read = file.take(2049).read_to_end(&mut bytes);
     fs::remove_file(path)?;
     read?;
-    // Temporary Forgejo-only smoke entry. Remove before release or card installation.
-    #[cfg(target_os = "switch")]
-    if crate::runtime::https_probe::dispatch(&bytes) { return Ok(true); }
     let cmd = (bytes.len() <= 2048).then(|| std::str::from_utf8(&bytes).ok()).flatten().and_then(command)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid command"))?;
     run(cmd);

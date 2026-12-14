@@ -40,6 +40,8 @@ unsafe extern "C" {
     fn verify(c: *mut Connection, flags: u32) -> u32;
     #[link_name = "_ZN2nn3ssl10Connection9SetIoModeENS1_6IoModeE"]
     fn io_mode(c: *mut Connection, mode: u32) -> u32;
+    #[link_name = "_ZN2nn3ssl10Connection18GetVerifyCertErrorEPNS_6ResultE"]
+    fn verify_error(c: *mut Connection, detail: *mut u32) -> u32;
     #[link_name = "_ZN2nn3ssl10Connection11DoHandshakeEv"]
     fn handshake(c: *mut Connection) -> u32;
     #[link_name = "_ZN2nn3ssl10Connection4ReadEPcPij"]
@@ -119,7 +121,7 @@ fn lookup(name: &CStr) -> io::Result<Ipv4Addr> {
 }
 
 const SLICE: Duration = Duration::from_millis(10);
-fn resolve(a: &Attempt, name: &'static CStr) -> io::Result<Ipv4Addr> {
+pub(super) fn resolve(a: &Attempt, name: &'static CStr) -> io::Result<Ipv4Addr> {
     // getaddrinfo is synchronous. An expired lookup may only free its own result.
     static RESOLVING: AtomicBool = AtomicBool::new(false);
     a.check()?;
@@ -147,7 +149,25 @@ fn resolve(a: &Attempt, name: &'static CStr) -> io::Result<Ipv4Addr> {
     job.join().map_err(|_| io::ErrorKind::BrokenPipe)?
 }
 
-fn tcp(a: &mut Attempt, ip: Ipv4Addr) -> io::Result<Fd> {
+// Bind without listening, then close before ShowWebPage. The callback port is
+// unused at launch and no game listener can receive the synthetic redirect.
+pub(super) fn closed_callback_port(port: u16) -> bool {
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return false;
+    }
+    let owner = Fd(fd);
+    let address = native(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+    unsafe {
+        libc::bind(
+            owner.0,
+            (&address as *const libc::sockaddr_in).cast(),
+            size_of_val(&address) as _,
+        ) == 0
+    }
+}
+
+fn tcp(a: &mut Attempt, addr: SocketAddrV4) -> io::Result<Fd> {
     a.check()?;
     a.stage = "socket";
     let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
@@ -155,7 +175,7 @@ fn tcp(a: &mut Attempt, ip: Ipv4Addr) -> io::Result<Fd> {
         return Err(errno());
     }
     let owner = Fd(raw);
-    let addr = native(SocketAddrV4::new(ip, 443));
+    let addr = native(addr);
     unsafe {
         let flags = libc::fcntl(raw, libc::F_GETFL);
         if flags < 0 || libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
@@ -250,13 +270,12 @@ impl Read for Stream<'_> {
 
 pub(super) fn exchange<T>(
     a: &mut Attempt,
-    origin: &'static CStr,
+    target: SocketAddrV4,
     name: &CStr,
     body: impl FnOnce(&mut Stream<'_>) -> io::Result<T>,
 ) -> io::Result<T> {
-    a.stage = "dns";
-    let ip = resolve(a, origin)?;
-    let fd = tcp(a, ip)?;
+    let fd = tcp(a, target)?;
+    a.connected = true;
     a.check()?;
     a.stage = "initialize";
     let rc = unsafe { initialize() };
@@ -300,7 +319,16 @@ pub(super) fn exchange<T>(
         conn: &mut session.conn,
         attempt: a,
     };
-    stream.retry(|c| unsafe { handshake(c) })?;
+    if let Err(error) = stream.retry(|c| unsafe { handshake(c) }) {
+        if error.raw_os_error().is_some() {
+            let mut detail = 0;
+            if unsafe { verify_error(stream.conn, &mut detail) } == 0 {
+                stream.attempt.cert_error = detail;
+            }
+        }
+        return Err(error);
+    }
+    stream.attempt.handshake_ok = true;
     stream.attempt.check()?;
     stream.attempt.stage = "verified";
     let result = body(&mut stream)?;

@@ -94,6 +94,7 @@ pub(super) struct Editor {
     hosting: bool,
     private:bool,
     profile: Profile,
+    console_test: bool,
     editing_account: bool,
     account: Account,
     account_note: &'static str,
@@ -120,7 +121,7 @@ impl Editor {
             Ok(None) => (Account::default(), "Enter account details"),
             Err(_) => (Account::default(), "Check account file"),
         };
-        Self {visit:0,submitted:false,hosting:false,private:false,profile:Profile::Eden,editing_account:false,account,account_note,
+        Self {visit:0,submitted:false,hosting:false,console_test:false,private:false,profile:Profile::Eden,editing_account:false,account,account_note,
             ip:None,port:24872,password:String::new(),pending:None}
     }
     fn publish(&self, message: &'static str) {
@@ -202,10 +203,12 @@ impl Editor {
         erase(&mut self.password);
         self.visit = VISIT.load(Ordering::Acquire);
         self.submitted = false;
+        self.console_test=false;
         self.private=matches!(command,Command::PrivateHost(_)|Command::PrivateJoin(_));
         let (host, ip, port, password) = match command {
             Command::PrivateJoin(to)=>(false,Some(*to.ip()),to.port(),""),
             Command::PrivateHost(port)=>(true,None,port,""),
+            Command::ConsoleTest => unreachable!("dashboard entry only"),
             Command::Leave => { dispatch(Command::Leave); return; }
             Command::Host(port, password) => (true, None, port, password),
             Command::Join(to, password) => (false, Some(*to.ip()), to.port(), password),
@@ -234,7 +237,9 @@ impl Editor {
         if self.submitted {
             if let Some(entered) = std::num::NonZeroU64::new(ENTERED.swap(0, Ordering::AcqRel)) {
                 if super::local_scene::MODE.permits(Some(entered)) && visit == VISIT.load(Ordering::Acquire) {
-                    if self.private {
+                    if self.console_test {
+                        dispatch(Command::ConsoleTest,Profile::Eden);
+                    } else if self.private {
                         if self.hosting {dispatch(Command::PrivateHost(self.port), Profile::OpenSmash);}
                         else if let Some(ip)=self.ip {dispatch(Command::PrivateJoin(SocketAddrV4::new(ip,self.port)),Profile::OpenSmash);}
                     } else if self.hosting { dispatch(Command::Host(self.port,&self.password), self.profile); }
@@ -278,7 +283,12 @@ impl Editor {
             n if n==Action::Address as u8 && !self.hosting =>self.edit(Field::Address),
             n if n==Action::Port as u8 =>self.edit(Field::Port),
             n if n==Action::Password as u8 =>self.edit(Field::Password),
+            n if n==Action::ConsoleTest as u8 => {
+                self.console_test=true; self.submitted=true;
+                SUBMITTED.store(visit,Ordering::Release);
+            }
             n if n==Action::Submit as u8 => {
+                self.console_test=false;
                 if !self.hosting && self.ip.is_none() {self.publish("Enter an IPv4 address");return;}
                 room_status::publish(room_status::Status::Pending);
                 self.submitted=true;

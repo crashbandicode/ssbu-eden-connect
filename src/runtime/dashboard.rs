@@ -129,9 +129,11 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     show(label,!form);
     if !form {let focused=nav.page==Page::Button;paint_text(label,"Smash Switch\nConnect",focused);}
     if let Some(status)=find(root,c"eden_form_status"){
-        let on_form=matches!(nav.page,Page::Host|Page::Join|Page::Servers|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Account);
+        let test_line=super::https_probe::summary();
+        let on_form=(nav.page==Page::Menu && super::https_probe::was_run()) || matches!(nav.page,Page::Host|Page::Join|Page::Servers|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Account);
         show(status,on_form);
         if on_form {paint_text(status,match nav.page {
+            Page::Menu => std::str::from_utf8(&test_line).unwrap(),
             Page::Servers => "Official sign-in pending",
             Page::Account => "Local only · sign-in pending",
             _ => "Not connected",
@@ -143,7 +145,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
         let mut scratch=[0;64];
         let line=match (nav.page,i) {
             (Page::Menu,1)=>"Smash Switch\nConnect",(Page::Menu,2)=>"Join Eden room",(Page::Menu,3)=>"Host Eden room",
-            (Page::Menu,4)=>"OpenSmash",(Page::Menu,5)=>"Account",
+            (Page::Menu,4)=>"OpenSmash",(Page::Menu,5)=>"Account",(Page::Menu,6)=>"Console Web/TLS\nTest",
             (Page::Private,1)=>"OpenSmash",(Page::Private,2)=>"Join private host",(Page::Private,3)=>"Host for OpenSmash",(Page::Private,4)=>"Official regions",
             (Page::PrivateJoin,1)=>if labels.message.is_empty(){"Join private host"}else{labels.message},
             (Page::PrivateHost,1)=>"Host for OpenSmash",(Page::PrivateJoin,4)=>"Join",(Page::PrivateHost,4)=>"Host",
@@ -272,7 +274,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         stock=false;
         decided.write(-1);
         let first=usize::from(matches!(nav.page,Page::Host|Page::PrivateHost));
-        let last=match nav.page {Page::Host|Page::Join=>4,Page::Account=>1,Page::Private|Page::PrivateHost|Page::PrivateJoin=>2,_=>3};
+        let last=match nav.page {Page::Menu|Page::Host|Page::Join=>4,Page::Account=>1,Page::Private|Page::PrivateHost|Page::PrivateJoin=>2,_=>3};
         if edge&UP!=0 {nav.index=nav.index.saturating_sub(1).max(first);}
         if edge&DOWN!=0 {nav.index=(nav.index+1).min(last);}
         if matches!(nav.page,Page::Host|Page::Join) && nav.index==3 && edge&(LEFT|RIGHT)!=0 {
@@ -285,7 +287,8 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
                         0 => (Page::Join, Some(Action::JoinForm)),
                         1 => (Page::Host, Some(Action::HostForm)),
                         2 => (Page::Private, None),
-                        _ => (Page::Account, Some(Action::AccountForm)),
+                        3 => (Page::Account, Some(Action::AccountForm)),
+                        _ => (Page::Menu, Some(Action::ConsoleTest)),
                     };
                     if action.is_none_or(editor::request) {
                         nav.page=page;nav.index=usize::from(page==Page::Host);
