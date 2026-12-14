@@ -1,0 +1,144 @@
+use super::*;
+use std::{
+    net::Ipv4Addr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+};
+
+fn http(first: &str, extra: &str, body: &str) -> Vec<u8> {
+    format!("{first} HTTP/1.1\r\nHost: 127.0.0.1:54321\r\n{extra}\r\n{body}").into_bytes()
+}
+
+#[test]
+fn lan_page_http_contract() {
+    let host = "127.0.0.1:54321";
+    let post =
+        "Origin: http://127.0.0.1:54321\r\nContent-Type: text/plain\r\nContent-Length: 12\r\n";
+    for (first, headers, ok) in [
+        ("GET /owned", "", true),
+        ("GET /wrong", "", false),
+        ("POST /owned", post, true),
+        ("POST /owned", "", false),
+        (
+            "POST /owned",
+            &post.replace("http://127.0.0.1:54321", "http://example.invalid"),
+            false,
+        ),
+        (
+            "POST /owned",
+            &post.replace("text/plain", "application/json"),
+            false,
+        ),
+        ("POST /owned", &post.replace("Length: 12", "Length: 99999"), false),
+        (
+            "POST /owned",
+            &format!("{post}Content-Length: 12\r\n"),
+            false,
+        ),
+        ("GET /owned", "Host: other.invalid\r\n", false),
+        (
+            "POST /owned",
+            &format!("{post}Transfer-Encoding: chunked\r\n"),
+            false,
+        ),
+        (
+            "GET /owned",
+            &format!("X-Fill: {}\r\n", "a".repeat(HEAD_LIMIT)),
+            false,
+        ),
+    ] {
+        let raw = http(first, headers, "");
+        let mut input = Input {
+            source: raw.as_slice(),
+            buf: [0; 1024],
+            pos: 0,
+            end: 0,
+        };
+        assert_eq!(request(&mut input, host, "/owned").is_ok(), ok, "{first}");
+    }
+    assert_eq!(
+        pasted(b"result=http://127.0.0.1:50000/callback/test?code=MiX%2B%25\r\n").unwrap(),
+        b"http://127.0.0.1:50000/callback/test?code=MiX%2B%25"
+    );
+    for invalid in [
+        b"result=\r\n".as_slice(),
+        b"result=x\r\nresult=y\r\n",
+        b"password=x\r\n",
+    ] {
+        assert!(pasted(invalid).is_err());
+    }
+}
+
+#[test]
+fn lan_page_socket_lifetime() {
+    for scenario in ["submit", "invalid", "cancel", "partial"] {
+        let (display, shown) = mpsc::channel();
+        let active = Arc::new(AtomicBool::new(true));
+        let live = active.clone();
+        let job = thread::spawn(move || {
+            receive(
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+                "/owned",
+                b"https://example.invalid/start?x=1&y=2",
+                || {
+                    if live.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(io::ErrorKind::Interrupted.into())
+                    }
+                },
+                |url| display.send(url.to_owned()).unwrap(),
+                |raw| {
+                    if raw == b"synthetic-return" {
+                        Ok(Scratch::concat(&[b"synthetic-code"]))
+                    } else {
+                        Err(invalid())
+                    }
+                },
+            )
+        });
+        let url = shown.recv_timeout(Duration::from_secs(5)).unwrap();
+        let authority = url
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/owned")
+            .unwrap();
+        let mut peer = TcpStream::connect(authority).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let result = if scenario == "submit" || scenario == "invalid" {
+            write!(peer, "GET /owned HTTP/1.1\r\nHost: {authority}\r\n\r\n").unwrap();
+            let mut page = String::new();
+            peer.read_to_string(&mut page).unwrap();
+            assert!(page.contains("https://example.invalid/start?x=1&amp;y=2"));
+            assert!(page.contains("type=password"));
+            let mut submit = TcpStream::connect(authority).unwrap();
+            submit
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let body = if scenario == "submit" {
+                "result=synthetic-return\r\n"
+            } else {
+                "result=wrong-return\r\n"
+            };
+            write!(submit,"POST /owned HTTP/1.1\r\nHost: {authority}\r\nOrigin: http://{authority}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+            let mut response = Vec::new();
+            submit.read_to_end(&mut response).unwrap();
+            if scenario == "submit" {
+                assert_eq!(response, RECEIVED);
+            } else {
+                assert!(response.is_empty());
+            }
+            job.join().unwrap()
+        } else {
+            if scenario == "partial" {
+                peer.write_all(b"GET /owned HTTP/1.1\r\nHo").unwrap();
+            }
+            active.store(false, Ordering::Release);
+            job.join().unwrap()
+        };
+        assert_eq!(result.is_ok(), scenario == "submit");
+        assert!(TcpStream::connect(authority).is_err());
+    }
+}

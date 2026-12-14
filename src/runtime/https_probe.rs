@@ -221,3 +221,8 @@ pub(super) fn start() {
         event("console_test job_started=0");
     }
 }
+
+pub(in crate::runtime) use trial::LAN_MESSAGE;
+pub(in crate::runtime) fn trial_live(visit: Visit, serial: u64) -> bool {
+    trial::valid(serial) && current() == Some(visit)
+}

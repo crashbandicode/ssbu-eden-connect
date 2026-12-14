@@ -129,7 +129,7 @@ fn base64url(input: &[u8; 32]) -> Scratch {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
-    Launcher,
+    SecondDevice,
     Discord,
 }
 

@@ -253,7 +253,7 @@ impl Editor {
                         use crate::https::login::Provider;
                         dispatch(match action {
                             Action::Discord => Command::SignIn(Provider::Discord),
-                            Action::SignIn => Command::SignIn(Provider::Launcher),
+                            Action::SignIn => Command::SignIn(Provider::SecondDevice),
                             _ => Command::ConsoleTest,
                         },Profile::Eden);
                     } else if self.private {

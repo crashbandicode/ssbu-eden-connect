@@ -15,6 +15,7 @@ use std::{
     time::Instant,
 };
 
+pub(in crate::runtime) const LAN_MESSAGE: &str = "Opening LAN sign-in";
 const FILE: &str = "sd:/ultimate/smash-switch-connect/login-trial.txt";
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 pub(super) fn valid(serial: u64) -> bool {
@@ -72,8 +73,7 @@ impl Trial {
         }
         // 24 state bytes, 2 port bytes, and a disjoint 32-byte PKCE verifier seed.
         let mut random = [0u8; 24 + 2 + 32];
-        let size = if provider == Provider::Discord { random.len() } else { 26 };
-        if let Err(error) = crate::entropy::fill(&mut random[..size]) {
+        if let Err(error) = crate::entropy::fill(&mut random) {
             BUSY.store(false, Ordering::Release);
             let _ = File::create(FILE).and_then(|log| {
                 row(&log, format_args!("stage=entropy ok=0 rc={}", error.raw_os_error().unwrap_or(0)))
@@ -83,21 +83,19 @@ impl Trial {
         }
         let port = 49152 + (u16::from_le_bytes([random[24], random[25]]) & 0x3fff);
         let mut attempt = self.login.begin(visit, port, *random.first_chunk().unwrap());
-        if provider == Provider::Discord {
-            if let Ok(a) = &mut attempt {
-                a.discord(random.last_chunk().unwrap(), |verifier| {
-                    let mut digest = [0; 32];
-                    unsafe {
-                        skyline::nn::crypto::GenerateSha256Hash(
-                            digest.as_mut_ptr(),
-                            32,
-                            verifier.as_ptr(),
-                            verifier.len() as u64,
-                        )
-                    };
-                    digest
-                });
-            }
+        if let Ok(a) = &mut attempt {
+            a.discord(random.last_chunk().unwrap(), |verifier| {
+                let mut digest = [0; 32];
+                unsafe {
+                    skyline::nn::crypto::GenerateSha256Hash(
+                        digest.as_mut_ptr(),
+                        32,
+                        verifier.as_ptr(),
+                        verifier.len() as u64,
+                    )
+                };
+                digest
+            });
         }
         https::wipe(&mut random);
         let (_, generation) = self.login.scope(Some(visit)).unwrap();
@@ -114,7 +112,7 @@ impl Trial {
         match job {
             Ok(handle) => {
                 self.job = Some(handle);
-                self.message = Some("Signing in…");
+                self.message = Some(if provider == Provider::SecondDevice { LAN_MESSAGE } else { "Signing in…" });
             }
             Err(_) => {
                 BUSY.store(false, Ordering::Release);
@@ -158,31 +156,18 @@ fn run(
     row(&log, format_args!("stage=visit"))?;
     let mut web_attempt = Attempt::new(visit, 600);
     web_attempt.trial_serial = Some(serial);
-    let direct = provider == Provider::Discord;
-    let deadline = direct.then_some(a.deadline);
-    if let Some(end) = deadline {
-        web_attempt.deadline = end;
-    }
+    let deadline = Some(a.deadline);
+    web_attempt.deadline = a.deadline;
     web_attempt.check()?;
-    if !sdk::closed_callback_port(port) {
+    if provider == Provider::Discord && !sdk::closed_callback_port(port) {
         row(&log, format_args!("stage=port closed=0"))?;
         return Err(io::ErrorKind::AddrInUse.into());
     }
     let scope = || current().filter(|_| valid(serial)).map(|v| (v, generation));
     let started = Instant::now();
-    let grant_stage = if direct { "pkce" } else { "refresh" };
     let launch = a.launcher_url();
-    let prefix = format!("{}\0", a.callback_prefix());
-    let stage_started = |stage: &str, origin: &str| {
-        if direct {
-            row(&log, format_args!("stage={stage}"))
-        } else {
-            row(&log, format_args!("stage={stage} origin={origin}"))
-        }
-    };
-    stage_started("browser", "account.opensmashultimate.com")?;
     let exchange = |stage: &str, q: &Scratch| {
-        stage_started(stage, official::ORIGIN)?;
+        row(&log, format_args!("stage={stage}"))?;
         let result = request(visit, serial, q, deadline);
         row(
             &log,
@@ -194,33 +179,62 @@ fn run(
         )?;
         result
     };
-    let grant = web::page(&web_attempt, launch.bytes(), prefix.as_bytes(), |ret| {
-        ret.write_observation(&log)?;
-        log.sync_all()?;
-        let mut validated = false;
-        let result = a.exchange(
-            ret,
-            scope,
-            official::PUBLIC_CLIENT_KEY,
-            started.elapsed().as_secs(),
-            |q| {
-                validated = true;
-                row(&log, format_args!("stage=callback valid=1"))?;
-                exchange(grant_stage, q)
-            },
+    let mut grant = if provider == Provider::SecondDevice {
+        row(&log, format_args!("stage=lan"))?;
+        let lan = super::super::room_status::lan_address()
+            .filter(|ip| ip.is_private() || ip.is_link_local())
+            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        let mut seed = [0; 12];
+        let entropy = crate::entropy::fill(&mut seed);
+        let mut path = [b'/'; 25];
+        https::login::hex_state(&seed, &mut path[1..]);
+        https::wipe(&mut seed);
+        entropy?;
+        let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, text);
+        let returned = https::lan_page::receive(
+            SocketAddrV4::new(lan, port), std::str::from_utf8(&path).unwrap(),
+            launch.bytes().strip_suffix(&[0]).ok_or(io::ErrorKind::InvalidData)?,
+            || web_attempt.check(), set_line, |raw| a.discord_return_code(raw),
         );
-        if !validated {
-            row(&log, format_args!("stage=callback valid=0"))?;
-        }
-        if validated {
-            row(
-                &log,
-                format_args!("stage={} ok={}", grant_stage, u8::from(result.is_ok())),
-            )?;
-        }
-        result
-    })?;
-    let mut grant = grant?;
+        https::wipe(&mut path);
+        set_line("Finishing sign-in");
+        row(&log, format_args!("stage=callback valid={} elapsed={}", u8::from(returned.is_ok()), started.elapsed().as_secs()))?;
+        let code = returned?;
+        let bytes = code.bytes();
+        row(&log, format_args!("stage=code len={} lower={} upper={} digit={} symbol={}", bytes.len(),
+            u8::from(bytes.iter().any(u8::is_ascii_lowercase)), u8::from(bytes.iter().any(u8::is_ascii_uppercase)),
+            u8::from(bytes.iter().any(u8::is_ascii_digit)), u8::from(bytes.iter().any(u8::is_ascii_punctuation))))?;
+        a.redeem_code(&code, scope, official::PUBLIC_CLIENT_KEY, started.elapsed().as_secs(), |q| exchange("pkce", q))?
+    } else {
+        row(&log, format_args!("stage=browser"))?;
+        let prefix = format!("{}\0", a.callback_prefix());
+        web::page(&web_attempt, launch.bytes(), prefix.as_bytes(), |ret| {
+            ret.write_observation(&log)?;
+            log.sync_all()?;
+            let mut validated = false;
+            let result = a.exchange(
+                ret,
+                scope,
+                official::PUBLIC_CLIENT_KEY,
+                started.elapsed().as_secs(),
+                |q| {
+                    validated = true;
+                    row(&log, format_args!("stage=callback valid=1"))?;
+                    exchange("pkce", q)
+                },
+            );
+            if !validated {
+                row(&log, format_args!("stage=callback valid=0"))?;
+            }
+            if validated {
+                row(
+                    &log,
+                    format_args!("stage=pkce ok={}", u8::from(result.is_ok())),
+                )?;
+            }
+            result
+        })??
+    };
     // Switch std::SystemTime::now discards the SDK result and can return the epoch.
     let mut unix = skyline::nn::time::PosixTime::default();
     let rc = skyline::nn::time::StandardUserSystemClock::GetCurrentTime(&mut unix);

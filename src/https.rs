@@ -3,6 +3,8 @@ use std::io::{self, Read, Write};
 
 pub mod json;
 pub mod login;
+#[cfg(any(target_os = "switch", test))]
+pub(crate) mod lan_page;
 pub mod official;
 #[cfg(test)]
 mod tests;

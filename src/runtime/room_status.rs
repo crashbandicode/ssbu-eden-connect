@@ -61,6 +61,16 @@ pub(super) fn publish(value: Status) {
     *guard = (value, line,visit);
 }
 
+// The worker republishes the same status marker while the trial owns the visit.
+pub(super) fn lan_signin_line(visit: crate::https::Visit, serial: u64, text: &str) {
+    let mut guard = LINE.lock().unwrap_or_else(|poison| poison.into_inner());
+    if !super::https_probe::trial_live(visit, serial) || text.len() >= guard.1.len() { return; }
+    guard.0 = Status::Account(super::https_probe::LAN_MESSAGE);
+    guard.1.fill(0);
+    guard.1[..text.len()].copy_from_slice(text.as_bytes());
+    guard.2 = visit.scene.get();
+}
+
 pub(super) fn line() -> Option<[u8; 96]> {
     let visit=super::local_scene::MODE.visit()?;
     LINE.try_lock().ok().filter(|guard|guard.2==visit.get()).map(|guard| guard.1)
