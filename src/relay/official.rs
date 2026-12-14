@@ -91,7 +91,9 @@ impl Region {
         code: &str,
         ticket: &[u8],
     ) -> io::Result<RegionalJoin> {
-        if code.is_empty() || code == "smash" || code.len() > 32
+        if code.is_empty()
+            || code == "smash"
+            || code.len() > 32
             || code.as_bytes().contains(&0)
             || ticket.is_empty()
             || ticket.len() > MAX_TICKET
@@ -186,9 +188,19 @@ fn peers(bytes: &[u8]) -> Option<Vec<(Ipv4Addr, Name)>> {
     if body.len() != usize::from(count) * 36 {
         return None;
     }
-    Some(body.chunks_exact(36).take(8).map(|r| {
-        (Ipv4Addr::from(<[u8; 4]>::try_from(&r[..4]).unwrap()), r[4..].try_into().unwrap())
-    }).collect())
+    Some(
+        body.as_chunks::<36>()
+            .0
+            .iter()
+            .take(8)
+            .map(|r| {
+                (
+                    Ipv4Addr::from(<[u8; 4]>::try_from(&r[..4]).unwrap()),
+                    r[4..].try_into().unwrap(),
+                )
+            })
+            .collect(),
+    )
 }
 
 impl Lobby {
@@ -196,11 +208,12 @@ impl Lobby {
         if source != self.endpoint || super::kind(packet) != Some(7) {
             return false;
         }
-        let Some(snapshot) = peers(&packet[4..]) else { return false };
+        let Some(snapshot) = peers(&packet[4..]) else {
+            return false;
+        };
         self.peers = snapshot;
         true
     }
-
 
     pub fn ping(&mut self, now_ms: u64, local: SocketAddrV4) -> Option<Scratch> {
         if self
@@ -259,7 +272,6 @@ impl Lobby {
     }
 }
 
-
 /// One regional UDP endpoint for the lifetime of a coded visit. The worker
 /// supplies monotonic milliseconds and sends only through its visit-owned FD.
 pub struct Connection {
@@ -276,13 +288,26 @@ impl Connection {
         if endpoint.port() != PORT {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        Ok(Self { join, endpoint, ticket_until, last_seen: 0, retry_at: 0, lobby: None })
+        Ok(Self {
+            join,
+            endpoint,
+            ticket_until,
+            last_seen: 0,
+            retry_at: 0,
+            lobby: None,
+        })
     }
 
-    pub fn admitted(&self) -> bool { self.lobby.is_some() }
+    pub fn admitted(&self) -> bool {
+        self.lobby.is_some()
+    }
 
-    pub fn tick(&mut self, now: u64, local: SocketAddrV4,
-                mut send: impl FnMut(SocketAddrV4, &[u8]) -> io::Result<()>) -> io::Result<()> {
+    pub fn tick(
+        &mut self,
+        now: u64,
+        local: SocketAddrV4,
+        mut send: impl FnMut(SocketAddrV4, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.admitted() && now.saturating_sub(self.last_seen) > 10_000 {
             self.lobby = None;
         }
@@ -308,9 +333,12 @@ impl Connection {
             } else if super::kind(packet) == Some(7) {
                 room.update_members(source, packet);
             }
-        } else if now < self.ticket_until {
+        } else if self.retry_at != 0 && now < self.ticket_until {
             match self.join.reply(self.endpoint, source, packet) {
-                Some(Decision::Welcome(room)) => { self.lobby = Some(room); self.last_seen = now; }
+                Some(Decision::Welcome(room)) => {
+                    self.lobby = Some(room);
+                    self.last_seen = now;
+                }
                 Some(Decision::Refused(reason)) => return Err(reason),
                 None => (),
             }
@@ -322,7 +350,10 @@ impl Connection {
         // A WELCOME can cross a deliberate cancel. Retire our pending nonce
         // too if a JOIN has been attempted.
         if self.retry_at != 0 {
-            send(self.endpoint, &super::leave(self.join.bytes.bytes()[4..12].try_into().unwrap()))?;
+            send(
+                self.endpoint,
+                &super::leave(self.join.bytes.bytes()[4..12].try_into().unwrap()),
+            )?;
         }
         Ok(())
     }

@@ -51,6 +51,12 @@ impl Scratch {
         bytes
     }
 
+    pub(crate) fn read_limited(input: &mut impl Read, limit: usize) -> io::Result<Self> {
+        let mut scratch = Self::new(limit);
+        input.take(limit as u64).read_to_end(&mut scratch.0)?;
+        Ok(scratch)
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.0
     }

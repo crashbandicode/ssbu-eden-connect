@@ -1,9 +1,18 @@
 //! Official admission runs on the existing room worker. Only DNS can block.
 use super::{current, trial};
-use crate::{https::{login::Login, Visit}, relay::official::{Connection, Region, RegionalJoin}};
 use crate::runtime::{normal_io, public_address, Udp};
+use crate::{
+    https::{login::Login, Visit},
+    relay::official::{Connection, Region, RegionalJoin},
+};
 use rusty_enet::Socket;
-use std::{ffi::CString, io, net::{Ipv4Addr, SocketAddrV4}, thread::JoinHandle, time::{Duration, Instant}};
+use std::{
+    ffi::CString,
+    io,
+    net::{Ipv4Addr, SocketAddrV4},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 
 struct Pending {
     visit: Visit,
@@ -35,14 +44,23 @@ fn owns(visit: Visit, serial: u64) -> bool {
 }
 
 impl Worker {
-    pub(super) fn start(&mut self, login: &Login, region: Region, code: &str)
-        -> Result<&'static str, &'static str>
-    {
-        if self.dns.is_some() || self.active.is_some() { return Err("Official lobby already active"); }
+    pub(super) fn start(
+        &mut self,
+        login: &Login,
+        region: Region,
+        code: &str,
+    ) -> Result<&'static str, &'static str> {
+        if self.dns.is_some() || self.active.is_some() {
+            return Err("Official lobby already active");
+        }
         let visit = current().ok_or("Sign in first")?;
-        if !login.signed_in() { return Err("Sign in first"); }
+        if !login.signed_in() {
+            return Err("Sign in first");
+        }
         let serial = trial::serial();
-        if !owns(visit, serial) { return Err("Local Wireless ended"); }
+        if !owns(visit, serial) {
+            return Err("Local Wireless ended");
+        }
         let mut nonce = [0; 8];
         crate::entropy::fill(&mut nonce).map_err(|_| "Random source unavailable")?;
         let mut time = skyline::nn::time::PosixTime::default();
@@ -51,41 +69,78 @@ impl Worker {
         }
         let unix = i64::try_from(time.time).map_err(|_| "Clock unavailable")?;
         let start = Instant::now();
-        let (join, lifetime) = login.regional_join(visit, region, code, nonce, unix)
+        let (join, lifetime) = login
+            .regional_join(visit, region, code, nonce, unix)
             .map_err(|_| "Valid lobby ticket required")?;
         let host = CString::new(region.endpoint().0).unwrap();
-        self.dns = Some(std::thread::Builder::new().name("ssc-regional-dns".into())
-            .stack_size(32 * 1024).spawn(move || owns(visit, serial).then(|| public_address::resolve(&host)).flatten())
-            .map_err(|_| "Region lookup unavailable")?);
-        self.pending = Some(Pending { visit, serial, join, start, lifetime });
+        self.dns = Some(
+            std::thread::Builder::new()
+                .name("ssc-regional-dns".into())
+                .stack_size(32 * 1024)
+                .spawn(move || {
+                    owns(visit, serial)
+                        .then(|| public_address::resolve(&host))
+                        .flatten()
+                })
+                .map_err(|_| "Region lookup unavailable")?,
+        );
+        self.pending = Some(Pending {
+            visit,
+            serial,
+            join,
+            start,
+            lifetime,
+        });
         Ok("Joining private official lobby")
     }
 
     pub(super) fn leave(&mut self) {
         self.pending = None;
         if let Some(mut active) = self.active.take() {
-            if owns(active.visit, active.serial) {
-                let _ = active.connection.leave(|to, bytes| active.socket.send(to, bytes).map(|_| ()));
-            }
+            let _ = active.connection.leave(|to, bytes| {
+                if owns(active.visit, active.serial) {
+                    active.socket.send(to, bytes)?;
+                } else if crate::runtime::local_scene::closing_window(active.visit.scene) {
+                    // The sole post-release write is the regional type-8 LEAVE
+                    // to this socket's admitted (or still pending) endpoint.
+                    active.socket.write(to, bytes)?;
+                }
+                Ok(())
+            });
             // Scene loss closes the socket even if its WELCOME or LEAVE was lost.
         }
     }
 
     pub(super) fn service(&mut self, scratch: &mut [u8]) -> Option<&'static str> {
-        if self.pending.as_ref().is_some_and(|p| !owns(p.visit,p.serial) || p.start.elapsed() >= Duration::from_secs(10)) {
+        if self.pending.as_ref().is_some_and(|p| {
+            !owns(p.visit, p.serial) || p.start.elapsed() >= Duration::from_secs(10)
+        }) {
             self.pending = None;
             return Some("Regional lookup ended");
         }
         if self.dns.as_ref().is_some_and(|dns| dns.is_finished()) {
             let ip = self.dns.take()?.join().ok().flatten();
             let p = self.pending.take()?;
-            let Some(ip) = ip else { return Some("Regional lookup failed") };
+            let Some(ip) = ip else {
+                return Some("Regional lookup failed");
+            };
             let endpoint = SocketAddrV4::new(ip, p.join.region.endpoint().1);
             let open = || -> io::Result<Active> {
                 let socket = Udp::open(0, p.visit.scene)?;
                 let local = socket.local_endpoint();
-                let connection = Connection::new(p.join, endpoint, p.lifetime.as_millis().min(u128::from(u64::MAX)) as u64)?;
-                Ok(Active { visit: p.visit, serial: p.serial, start: p.start, socket, local, connection })
+                let connection = Connection::new(
+                    p.join,
+                    endpoint,
+                    p.lifetime.as_millis().min(u128::from(u64::MAX)) as u64,
+                )?;
+                Ok(Active {
+                    visit: p.visit,
+                    serial: p.serial,
+                    start: p.start,
+                    socket,
+                    local,
+                    connection,
+                })
             };
             match open() {
                 Ok(active) => self.active = Some(active),
@@ -94,7 +149,7 @@ impl Worker {
         }
         let a = self.active.as_mut()?;
         if !owns(a.visit, a.serial) {
-            self.active = None;
+            self.leave();
             return Some("Left official lobby");
         }
         let now = a.start.elapsed().as_millis() as u64;
@@ -102,21 +157,37 @@ impl Worker {
         let mut io = || -> Result<(), &'static str> {
             // Limit service per tick so the game can retire the visit promptly.
             for _ in 0..16 {
-                let Some((from,n)) = a.socket.read(scratch).map_err(|_| "Regional receive failed")? else { break };
+                let Some((from, n)) = a
+                    .socket
+                    .read(scratch)
+                    .map_err(|_| "Regional receive failed")?
+                else {
+                    break;
+                };
                 if let Some(packet) = scratch.get(..n) {
-                    a.connection.receive(from, packet, now).map_err(|_| "Official lobby refused admission")?;
+                    a.connection
+                        .receive(from, packet, now)
+                        .map_err(|_| "Official lobby refused admission")?;
                 }
             }
-            a.connection.tick(now, a.local, |to,bytes| {
-                if !owns(a.visit, a.serial) { return Err(io::ErrorKind::Interrupted.into()); }
-                a.socket.send(to, bytes).map(|_| ())
-            }).map_err(|_| "Official lobby connection ended")
+            a.connection
+                .tick(now, a.local, |to, bytes| {
+                    if !owns(a.visit, a.serial) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    a.socket.send(to, bytes).map(|_| ())
+                })
+                .map_err(|_| "Official lobby connection ended")
         };
         if let Err(reason) = io() {
             self.active = None;
             return Some(reason);
         }
         let after = a.connection.admitted();
-        (before != after).then_some(if after { "Admitted to private official lobby" } else { "Rejoining private official lobby" })
+        (before != after).then_some(if after {
+            "Admitted to private official lobby"
+        } else {
+            "Rejoining private official lobby"
+        })
     }
 }

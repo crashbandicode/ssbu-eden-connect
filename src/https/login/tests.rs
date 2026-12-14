@@ -323,6 +323,18 @@ fn trial_reads_profile_then_ticket_once() {
             }
         );
         assert_eq!(checked.first(), Some(&(TrialStep::Profile, case == 0)));
+        if case == 0 {
+            use crate::relay::official::Region;
+            login.install(grant, Some(v)).unwrap();
+            let code = "0123456789abcdef0123456789abcdef";
+            let (frame, remaining) = login.regional_join(v, Region::Europe, code, [5;8], 201).unwrap();
+            assert_eq!(&frame.bytes.bytes()[12..44], code.as_bytes());
+            assert_eq!(remaining.as_secs(), 799);
+            assert!(login.regional_join(visit(2), Region::Europe, code, [5;8], 201).is_err());
+            assert!(login.regional_join(v, Region::Europe, code, [5;8], 1000).is_err());
+            login.sign_out();
+            assert!(login.regional_join(v, Region::Europe, code, [5;8], 201).is_err());
+        }
     }
 }
 

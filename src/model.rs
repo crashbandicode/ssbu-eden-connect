@@ -1,5 +1,5 @@
 //! Private Eden room protocol v1. No game-state or platform dependencies.
-use std::{fs, io::{self, Read}, net::{Ipv4Addr, SocketAddrV4}, path::Path};
+use std::{fs, io, net::{Ipv4Addr, SocketAddrV4}, path::Path};
 
 pub const SUBNET_MASK: u32 = 0xffff_ff00;
 pub fn fake_ip(ip: [u8;4]) -> bool {
@@ -78,16 +78,16 @@ pub fn command(text: &str) -> Option<Command<'_>> {
 
 /// A producer publishes one complete file by rename. Never dispatch on read/unlink failure.
 pub fn consume(path: &Path, run: impl FnOnce(Command<'_>)) -> io::Result<bool> {
-    let file = match fs::File::open(path) {
+    let mut file = match fs::File::open(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         other => other?,
     };
     // A command fits an IPv4 endpoint, the keyboard's 500 Unicode scalars, and separators.
-    let mut bytes = Vec::new();
-    let read = file.take(2049).read_to_end(&mut bytes);
+    let read = crate::https::Scratch::read_limited(&mut file, 2049);
     fs::remove_file(path)?;
-    read?;
-    let cmd = (bytes.len() <= 2048).then(|| std::str::from_utf8(&bytes).ok()).flatten().and_then(command)
+    let scratch = read?;
+    let bytes = scratch.bytes();
+    let cmd = (bytes.len() <= 2048).then(|| std::str::from_utf8(bytes).ok()).flatten().and_then(command)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid command"))?;
     run(cmd);
     Ok(true)
