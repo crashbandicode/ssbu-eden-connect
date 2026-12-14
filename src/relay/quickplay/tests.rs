@@ -310,3 +310,62 @@ fn pia_datagrams_preserve_endpoints_and_retire_with_membership() {
         )
         .is_err());
 }
+
+#[test]
+fn developer_selection_requires_current_visit_and_measured_vector() {
+    fn read_config(
+        config: Vec<u8>,
+        mode: impl Fn() -> OnlineMode,
+    ) -> io::Result<NativeRelay<Cursor<Vec<u8>>>> {
+        developer::select(
+            mode,
+            || Ok(Cursor::new(config)),
+            [3; 8],
+            super::super::name("test"),
+        )
+    }
+    let plain = String::from_utf8(config()).unwrap();
+    let injected = |vector: &str| {
+        format!(r#"{},"mod_vector":"{vector}"}}"#, &plain[..plain.len() - 1]).into_bytes()
+    };
+    let mode = || OnlineMode::Internal(visit(2));
+    assert!(read_config(config(), mode).is_err());
+    for malformed in [
+        "",
+        "0",
+        "zz",
+        "01",
+        "0101020304034d6f",
+        "0000",
+        "0101020304020041",
+    ] {
+        assert!(read_config(injected(malformed), mode).is_err());
+    }
+    for wrong in [
+        OnlineMode::Nintendo,
+        OnlineMode::OfficialRooms(visit(2)),
+        OnlineMode::Closed,
+    ] {
+        let result = developer::select::<Cursor<Vec<u8>>, Cursor<Vec<u8>>>(
+            || wrong,
+            || panic!("developer settings read outside selected backend"),
+            [3; 8],
+            [0; 32],
+        );
+        assert!(result.is_err());
+    }
+    let changing = Cell::new(0);
+    assert!(read_config(injected("00"), || {
+        let before = changing.replace(1);
+        if before == 0 {
+            mode()
+        } else {
+            OnlineMode::Closed
+        }
+    })
+    .is_err());
+    let mut relay = read_config(injected("0101020304034d6f64"), mode).unwrap();
+    welcome(&mut relay);
+    confirm(&mut relay);
+    assert!(relay.confirmed(mode(), 4).unwrap());
+}

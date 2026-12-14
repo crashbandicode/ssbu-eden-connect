@@ -74,11 +74,7 @@ impl InternalService {
         if mods.len() > 32 {
             return Err(invalid());
         }
-        let mut base = join(nonce, nick);
-        base[12..44].fill(0);
-        base[12..12 + self.code.bytes().len()].copy_from_slice(self.code.bytes());
-        base[122] = mods.len() as u8;
-        let mut entries = Vec::new();
+        let mut entries = vec![mods.len() as u8];
         for &(hash, label) in mods {
             if label.len() > 31 || label.as_bytes().contains(&0) {
                 return Err(invalid());
@@ -87,13 +83,20 @@ impl InternalService {
             entries.push(label.len() as u8);
             entries.extend_from_slice(label.as_bytes());
         }
-        let frame = Scratch::concat(&[&base[..123], &entries, b"CV\0\x02"]);
+        Ok(self.admit(visit, nonce, nick, &entries))
+    }
+
+    fn admit<S>(self, visit: Visit, nonce: Nonce, nick: Name, vector: &[u8]) -> NativeRelay<S> {
+        let mut base = join(nonce, nick);
+        base[12..44].fill(0);
+        base[12..12 + self.code.bytes().len()].copy_from_slice(self.code.bytes());
+        let frame = Scratch::concat(&[&base[..122], vector, b"CV\0\x02"]);
         crate::https::wipe(&mut base);
-        Ok(NativeRelay {
+        NativeRelay {
             visit,
             connection: Some(official::Connection::internal(frame, self.endpoint)),
             streams: Vec::new(),
-        })
+        }
     }
 }
 
@@ -104,6 +107,10 @@ pub struct NativeRelay<S> {
 }
 
 impl<S> NativeRelay<S> {
+    pub fn confirmed(&mut self, mode: OnlineMode, now_ms: u64) -> io::Result<bool> {
+        Ok(self.active(mode, now_ms)?.confirmed_address().is_some())
+    }
+
     fn retire(&mut self) {
         self.streams.clear();
         self.connection = None;
@@ -242,6 +249,7 @@ impl<S: Read + Write> NativeRelay<S> {
 }
 
 mod datagrams;
+pub mod developer;
 
 #[cfg(test)]
 mod tests;

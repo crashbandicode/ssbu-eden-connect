@@ -11,6 +11,7 @@ pub(crate) mod https_probe;
 mod public_address;
 mod private;
 mod v3_lobby;
+mod quickplay;
 use room_status::Status;
 use crate::proxy::Profile;
 mod heap;
@@ -83,7 +84,8 @@ fn normal_io() -> bool {
 }
 static UDP_SENT:AtomicU64=AtomicU64::new(0);
 static UDP_RECEIVED:AtomicU64=AtomicU64::new(0);
-struct Udp(i32, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>);
+struct BoundUdp(i32);
+struct Udp(BoundUdp, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>);
 unsafe extern "C" {
     #[link_name="nnsocketClose"]
     fn close_udp(fd:i32)->i32;
@@ -109,7 +111,7 @@ fn socket_failure(call: &str, e: io::Error) -> io::Error {
     ));
     e
 }
-impl Drop for Udp {
+impl Drop for BoundUdp {
     fn drop(&mut self) {
         unsafe {
             if self.0>=0 && close_udp(self.0)<0 {
@@ -118,20 +120,19 @@ impl Drop for Udp {
         }
     }
 }
-impl Udp {
+impl BoundUdp {
     fn local_endpoint(&self) -> SocketAddrV4 {
         let mut addr = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
         let mut size = size_of_val(&addr) as _;
         unsafe { libc::getsockname(self.0, (&mut addr as *mut libc::sockaddr_in).cast(), &mut size); }
         SocketAddrV4::new(room_status::lan_address().unwrap_or(Ipv4Addr::UNSPECIFIED), u16::from_be(addr.sin_port))
     }
-    fn open(port:u16, visit:std::num::NonZeroU64) -> io::Result<Self> {
-        if !local_scene::MODE.permits(Some(visit)) { return Err(io::ErrorKind::NotConnected.into()); }
+    fn bind_socket(port: u16) -> io::Result<Self> {
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
         if fd < 0 {
             return Err(socket_failure("socket", errno()));
         }
-        let sock = Self(fd,visit,None,None);
+        let sock = Self(fd);
         let a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
         if unsafe {
             libc::bind(
@@ -146,7 +147,7 @@ impl Udp {
         Ok(sock)
     }
 }
-impl Udp {
+impl BoundUdp {
     fn write(&mut self,to:SocketAddrV4,bytes:&[u8])->io::Result<usize>{
         let a = native(to);
         let n = unsafe {
@@ -172,7 +173,6 @@ impl Udp {
         }
     }
     fn read(&mut self,wire:&mut [u8])->io::Result<Option<(SocketAddrV4,usize)>>{
-        if !(local_scene::MODE.permits(Some(self.1)) && (self.2.is_some() || normal_io()) || self.2.is_some() && local_scene::closing_window(self.1)) { return Err(io::ErrorKind::NotConnected.into()); }
         let mut a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
         let mut len = size_of::<libc::sockaddr_in>() as _;
         let n = unsafe {
@@ -196,6 +196,18 @@ impl Udp {
         UDP_RECEIVED.fetch_add(1,Relaxed);
         let n = n as usize;
         Ok(Some((SocketAddrV4::new(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()), u16::from_be(a.sin_port)),n)))
+    }
+}
+impl Udp {
+    fn open(port:u16, visit:std::num::NonZeroU64) -> io::Result<Self> {
+        if !local_scene::MODE.permits(Some(visit)) { return Err(io::ErrorKind::NotConnected.into()); }
+        Ok(Self(BoundUdp::bind_socket(port)?, visit, None, None))
+    }
+    fn local_endpoint(&self) -> SocketAddrV4 { self.0.local_endpoint() }
+    fn write(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> { self.0.write(to, bytes) }
+    fn read(&mut self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4,usize)>> {
+        if !(local_scene::MODE.permits(Some(self.1)) && (self.2.is_some() || normal_io()) || self.2.is_some() && local_scene::closing_window(self.1)) { return Err(io::ErrorKind::NotConnected.into()); }
+        self.0.read(wire)
     }
 }
 impl Socket for Udp {
@@ -287,7 +299,7 @@ impl Session {
             },
             |mut session| {
                 let socket=session.socket();
-                let fd=std::mem::replace(&mut socket.0,-1);
+                let fd=std::mem::replace(&mut socket.0.0,-1);
                 let rc=unsafe {close_udp(fd)};
                 let (acknowledged,unacknowledged)=socket.2.as_ref().unwrap().counts();
                 drop(session);

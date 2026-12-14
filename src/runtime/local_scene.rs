@@ -97,6 +97,7 @@ unsafe fn eden_connect_main_enter(_: &skyline::hooks::InlineCtx) {
 
 #[skyline::hook(offset=0x2363d50,inline)]
 unsafe fn eden_connect_main_exit(_: &skyline::hooks::InlineCtx) {
+    super::quickplay::revoke();
     if super::editor::command_pending(){super::editor::close();}
     IN_MAIN.store(false,Release);
     super::dashboard::clear_main_row();

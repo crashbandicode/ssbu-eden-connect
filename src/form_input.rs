@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
 
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
-pub(crate) enum Page { #[default] Native, Button, Menu, Join, Host, Private, PrivateHost, PrivateJoin, Official, Account, Returning, Departing }
+pub(crate) enum Page { #[default] Native, Button, Menu, Join, Host, Private, PrivateHost, PrivateJoin, Official, InternalOnline, Account, Returning, Departing }
 
 impl Page {
     pub(crate) fn has_keyboard(self) -> bool {
@@ -13,7 +13,7 @@ impl Page {
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
-pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, SignIn, SignOut, FewerSeats, MoreSeats, OfficialForm, Region }
+pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, SignIn, SignOut, FewerSeats, MoreSeats, OfficialForm, Region, OpenSmashMenu=40, InternalOnline }
 
 pub(crate) const ACCOUNT_ACTIONS: [Action; 4] = [Action::SignIn, Action::SignOut, Action::Email, Action::AccountPassword];
 
