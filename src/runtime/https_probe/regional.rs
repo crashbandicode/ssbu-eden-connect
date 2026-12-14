@@ -3,7 +3,7 @@ use super::{current, trial};
 use crate::runtime::{normal_io, public_address, Udp};
 use crate::{
     https::{login::Login, Visit},
-    relay::official::{Connection, Region, RegionalJoin},
+    relay::official::{Choice, Connection, Region, RegionalJoin},
 };
 use rusty_enet::Socket;
 use std::{
@@ -18,6 +18,7 @@ struct Pending {
     visit: Visit,
     serial: u64,
     join: RegionalJoin,
+    choice: Choice,
     start: Instant,
     lifetime: Duration,
     armed_at: u64,
@@ -35,7 +36,7 @@ struct Active {
 #[derive(Default)]
 pub(super) struct Worker {
     // Keep a cancelled lookup until it finishes. It has no socket, ticket or code.
-    dns: Option<JoinHandle<Option<Ipv4Addr>>>,
+    dns: Option<JoinHandle<Option<(Region, Ipv4Addr)>>>,
     pending: Option<Pending>,
     active: Option<Active>,
 }
@@ -48,7 +49,7 @@ impl Worker {
     pub(super) fn start(
         &mut self,
         login: &Login,
-        region: Region,
+        choice: Choice,
         code: &str,
     ) -> Result<&'static str, &'static str> {
         if self.pending.is_some() || self.dns.is_some() || self.active.is_some() {
@@ -73,6 +74,9 @@ impl Worker {
         // restriction: CODED-RELAY
         let unix = i64::try_from(time.time).map_err(|_| "Clock unavailable")?;
         let start = Instant::now();
+        // The ticket stays on this worker. Region selection receives only a public
+        // probe nonce. All three official hosts use the same JOIN body.
+        let region = match choice { Choice::Fixed(region) => region, Choice::Auto => Region::Europe };
         let (join, lifetime) = login
             .regional_join(visit, region, code, nonce, unix)
             .map_err(|_| "Valid lobby ticket required")?;
@@ -80,6 +84,7 @@ impl Worker {
             visit,
             serial,
             join,
+            choice,
             start,
             lifetime,
             armed_at: crate::runtime::dashboard::tick(),
@@ -123,16 +128,13 @@ impl Worker {
             // As for sign-in, wait for a fresh native Rooms List frame from
             // this selection. Transient rescans can finish on their own.
             if self.dns.is_none() && (crate::runtime::editor::awaiting_admission(p.visit.scene) || crate::runtime::dashboard::list_tick() > p.armed_at) {
-                let host = CString::new(p.join.region.endpoint().0).unwrap();
+                let choice = p.choice;
+                let deadline = p.start + Duration::from_secs(10);
                 let (visit, serial) = (p.visit, p.serial);
                 match std::thread::Builder::new()
                     .name("ssc-regional-dns".into())
                     .stack_size(32 * 1024)
-                    .spawn(move || {
-                        owns(visit, serial)
-                            .then(|| public_address::resolve(&host))
-                            .flatten()
-                    }) {
+                    .spawn(move || select(choice, visit, serial, deadline)) {
                     Ok(job) => self.dns = Some(job),
                     Err(_) => {
                         self.pending = None;
@@ -143,11 +145,12 @@ impl Worker {
         }
         if self.dns.as_ref().is_some_and(|dns| dns.is_finished()) {
             let ip = self.dns.take()?.join().ok().flatten();
-            let p = self.pending.take()?;
-            let Some(ip) = ip else {
+            let mut p = self.pending.take()?;
+            let Some((chosen,ip)) = ip else {
                 return Some("Regional lookup failed");
             };
-            let endpoint = SocketAddrV4::new(ip, p.join.region.endpoint().1);
+            p.join.region = chosen;
+            let endpoint = SocketAddrV4::new(ip, chosen.endpoint().1);
             let open = || -> io::Result<Active> {
                 let socket = Udp::open(0, p.visit.scene)?;
                 let local = socket.local_endpoint();
@@ -215,4 +218,52 @@ impl Worker {
             "Rejoining private official lobby"
         })
     }
+}
+
+fn select(choice: Choice, visit: Visit, serial: u64, deadline: Instant) -> Option<(Region, Ipv4Addr)> {
+    let live = || owns(visit, serial) && Instant::now() < deadline;
+    let resolve = |region: Region| {
+        if !live() { return None; }
+        public_address::resolve(&CString::new(region.endpoint().0).ok()?)
+    };
+    if let Choice::Fixed(region) = choice { return Some((region, resolve(region)?)); }
+    let ips = Region::ALL.map(resolve);
+    let mut samples = [[None; 3]; 3];
+    let mut nonces = [0; 72];
+    crate::entropy::fill(&mut nonces).ok()?;
+    if !live() { return None; }
+    let mut socket = Udp::open(0, visit.scene).ok()?;
+    for round in 0..3 {
+        let mut sent = [None; 3];
+        for (i, addr) in ips.iter().enumerate() {
+            let Some(ip) = addr else { continue };
+            if !live() { return None; }
+            let offset = 8 * (3 * round + i);
+            let nonce = nonces[offset..offset+8].try_into().ok()?;
+            let to = SocketAddrV4::new(*ip, Region::ALL[i].endpoint().1);
+            let start = Instant::now();
+            if socket.send(to, &Region::probe(nonce)).ok() == Some(116) {
+                sent[i] = Some((to, nonce, start));
+            }
+        }
+        let now = Instant::now();
+        let until = now + deadline.saturating_duration_since(now) / (3-round) as u32;
+        while sent.iter().any(Option::is_some) && Instant::now() < until && live() {
+            let mut buf = [0; 78];
+            if let Some((from, len)) = socket.read(&mut buf).ok()? {
+                if let Some(packet) = buf.get(..len) {
+                    for (i, sample) in sent.iter_mut().enumerate() {
+                        if let Some((to, nonce, at)) = *sample {
+                            if Region::probe_reply(to, from, nonce, packet) {
+                                samples[i][round] = Some(at.elapsed().as_millis().min(65535) as u16);
+                                *sample = None;
+                            }
+                        }
+                    }
+                }
+            } else { std::thread::sleep(Duration::from_millis(2)); }
+        }
+    }
+    let region = Region::auto(samples, None);
+    Region::ALL.iter().position(|r| *r == region).and_then(|i| Some((region, ips[i]?)))
 }

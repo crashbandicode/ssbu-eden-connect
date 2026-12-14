@@ -24,6 +24,31 @@ pub enum Region {
     SouthAmerica,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Choice {
+    #[default]
+    Auto,
+    Fixed(Region),
+}
+impl Choice {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Fixed(Region::Europe),
+            Self::Fixed(Region::Europe) => Self::Fixed(Region::NorthAmericaEast),
+            Self::Fixed(Region::NorthAmericaEast) => Self::Fixed(Region::SouthAmerica),
+            Self::Fixed(Region::SouthAmerica) => Self::Auto,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Region: Auto",
+            Self::Fixed(Region::Europe) => "Region: Europe",
+            Self::Fixed(Region::NorthAmericaEast) => "Region: NA East",
+            Self::Fixed(Region::SouthAmerica) => "Region: South America",
+        }
+    }
+}
+
 impl Region {
     pub const ALL: [Self; 3] = [Self::Europe, Self::NorthAmericaEast, Self::SouthAmerica];
     pub fn endpoint(self) -> (&'static str, u16) {

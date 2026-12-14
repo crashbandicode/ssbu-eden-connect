@@ -3,21 +3,21 @@
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
 
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
-pub(crate) enum Page { #[default] Native, Button, Menu, Join, Host, Private, PrivateHost, PrivateJoin, Account, Returning, Departing }
+pub(crate) enum Page { #[default] Native, Button, Menu, Join, Host, Private, PrivateHost, PrivateJoin, Official, Account, Returning, Departing }
 
 impl Page {
     pub(crate) fn has_keyboard(self) -> bool {
-        matches!(self, Self::Join | Self::Host | Self::Account | Self::PrivateJoin | Self::PrivateHost)
+        matches!(self, Self::Join | Self::Host | Self::Account | Self::PrivateJoin | Self::PrivateHost | Self::Official)
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
-pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, ConsoleTest, SignIn, SignOut, FewerSeats, MoreSeats }
+pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, ConsoleTest, SignIn, SignOut, FewerSeats, MoreSeats, OfficialForm, Region }
 
 pub(crate) const ACCOUNT_ACTIONS: [Action; 4] = [Action::SignIn, Action::SignOut, Action::Email, Action::AccountPassword];
 
-pub(crate) const PRIVATE_ACTIONS: [Action; 2] = [Action::PrivateJoin, Action::PrivateHost];
+pub(crate) const PRIVATE_ACTIONS: [Action; 3] = [Action::PrivateJoin, Action::PrivateHost, Action::OfficialForm];
 
 pub(crate) const ROOM_FIELDS: [Action; 5] = [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit];
 

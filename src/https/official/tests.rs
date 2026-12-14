@@ -587,7 +587,7 @@ fn official_command_requires_region_and_full_private_code() {
     use crate::model::{command, Command};
     let code = "0123456789abCDef0123456789abCDef";
     assert!(matches!(command(&format!("official-join na {code}")),
-        Some(Command::OfficialJoin(Region::NorthAmericaEast, c)) if c == code));
+        Some(Command::OfficialJoin(relay::official::Choice::Fixed(Region::NorthAmericaEast), c)) if c == code));
     for bad in ["official-join eu ", "official-join eu smash", "official-join eu short",
                 "official-join custom 0123456789abcdef0123456789abcdef"] {
         assert!(command(bad).is_none());

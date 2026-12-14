@@ -183,7 +183,7 @@ unsafe fn row_color(pane:*mut Pane,selected:bool) {
 
 unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     let Some(button)=find(root,NAMES[0]) else{return false;};
-    let form=matches!(nav.page,Page::Join|Page::Host|Page::Menu|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Account);
+    let form=matches!(nav.page,Page::Join|Page::Host|Page::Menu|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Official|Page::Account);
     show(button,!form);
     row_color(button,nav.page==Page::Button);
     if let Some(icon)=find(root,ICON_NAME){
@@ -198,7 +198,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     if !form {let focused=nav.page==Page::Button;paint_text(label,"Smash Switch\nConnect",focused);}
     if let Some(status)=find(root,c"eden_form_status"){
         let test_line=super::https_probe::summary();
-        let on_form=(nav.page==Page::Menu && super::https_probe::was_run()) || matches!(nav.page,Page::Host|Page::Join|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Account);
+        let on_form=(nav.page==Page::Menu && super::https_probe::was_run()) || matches!(nav.page,Page::Host|Page::Join|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Official|Page::Account);
         show(status,on_form);
         if on_form {paint_text(status,match nav.page {
             Page::Menu => std::str::from_utf8(&test_line).unwrap(),
@@ -213,8 +213,11 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
         let line=match (nav.page,i) {
             (Page::Menu,1)=>"Smash Switch\nConnect",(Page::Menu,2)=>"Join Eden room",(Page::Menu,3)=>"Host Eden room",
             (Page::Menu,4)=>"OpenSmash",(Page::Menu,5)=>"Account",(Page::Menu,6)=>"Console Web/TLS\nTest",
-            // restriction: OFFICIAL-OFFLINE
-            (Page::Private,1)=>"OpenSmash",(Page::Private,2)=>"Join private host",(Page::Private,3)=>"Host for OpenSmash",(Page::Private,4)=>"Official regions\nSign-in unavailable",
+            (Page::Private,1)=>"OpenSmash",(Page::Private,2)=>"Join private host",(Page::Private,3)=>"Host for OpenSmash",(Page::Private,4)=>"Official rooms",
+            (Page::Official,1)=>if labels.message.is_empty() {"Official rooms"} else {labels.message},
+            (Page::Official,2)=>labels.region.label(),
+            (Page::Official,3)=>if labels.has_password {"Private code · set"} else {"Private code"},
+            (Page::Official,4)=>"Enter rooms",
             (Page::PrivateJoin,1)=>if labels.message.is_empty(){"Join private host"}else{labels.message},
             (Page::PrivateHost,1)=>"Host for OpenSmash",(Page::PrivateJoin,4)=>"Join",(Page::PrivateHost,4)=>"Host",
             (Page::Account,1)=>if labels.message.is_empty() {"Account"} else {labels.message},
@@ -327,9 +330,9 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         }
     } else if nav.page==Page::Departing {
         // The native decision was already submitted; wait for the observed scene entry.
-    } else if matches!(nav.page,Page::Host|Page::Join|Page::Menu|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Account) && edge&B!=0 {
+    } else if matches!(nav.page,Page::Host|Page::Join|Page::Menu|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Official|Page::Account) && edge&B!=0 {
         editor::close();
-        nav.page=match nav.page{Page::Menu=>Page::Button,Page::PrivateJoin|Page::PrivateHost=>Page::Private,_=>Page::Menu};
+        nav.page=match nav.page{Page::Menu=>Page::Button,Page::PrivateJoin|Page::PrivateHost|Page::Official=>Page::Private,_=>Page::Menu};
         nav.index=0;stock=false;
     } else if edge&B!=0 || *((selector+0x280) as *const u8)!=0 {
         editor::close();
@@ -342,10 +345,10 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         stock=false;
         decided.write(-1);
         let first=usize::from(nav.page==Page::PrivateHost);
-        let last=match nav.page {Page::Menu|Page::Host|Page::Join=>4,Page::Account=>crate::form_input::ACCOUNT_ACTIONS.len()-1,Page::Private=>crate::form_input::PRIVATE_ACTIONS.len()-1,Page::PrivateHost|Page::PrivateJoin=>2,_=>3};
+        let last=match nav.page {Page::Menu|Page::Host|Page::Join=>4,Page::Account=>crate::form_input::ACCOUNT_ACTIONS.len()-1,Page::Private=>crate::form_input::PRIVATE_ACTIONS.len()-1,Page::PrivateHost|Page::PrivateJoin|Page::Official=>2,_=>3};
         if edge&UP!=0 {nav.index=nav.index.saturating_sub(1).max(first);}
         if edge&DOWN!=0 {nav.index=(nav.index+1).min(last);}
-        if nav.page==Page::Host && nav.index==0 && edge&(LEFT|RIGHT)!=0 {
+        if nav.page==Page::Official && nav.index==0 && edge&(LEFT|RIGHT)!=0 {editor::request(Action::Region);} else if nav.page==Page::Host && nav.index==0 && edge&(LEFT|RIGHT)!=0 {
             editor::request(if edge&RIGHT!=0 {Action::MoreSeats} else {Action::FewerSeats});
         } else if matches!(nav.page,Page::Host|Page::Join) && nav.index==3 && edge&(LEFT|RIGHT)!=0 {
             editor::request(Action::Players);
@@ -367,11 +370,12 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
                 Page::Private=>{
                     if let Some(&action)=crate::form_input::PRIVATE_ACTIONS.get(nav.index) {
                         if editor::request(action) {
-                            nav.page=if action==Action::PrivateHost {Page::PrivateHost} else {Page::PrivateJoin};
+                            nav.page=match action {Action::PrivateHost=>Page::PrivateHost,Action::OfficialForm=>Page::Official,_=>Page::PrivateJoin};
                             nav.index=usize::from(nav.page==Page::PrivateHost);
                         }
                     }
                 }
+                Page::Official=>{editor::request([Action::Region,Action::Password,Action::Submit][nav.index]);}
                 Page::PrivateJoin|Page::PrivateHost=>{
                     editor::request([Action::Address,Action::Port,Action::Submit][nav.index]);
                 }

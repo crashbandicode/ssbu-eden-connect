@@ -68,7 +68,7 @@ impl Trial {
         self.message = Some(message);
         message
     }
-    pub(in crate::runtime) fn prepare_region(&mut self, region: crate::relay::official::Region, code: &str, stage: &mut u8)
+    pub(in crate::runtime) fn prepare_region(&mut self, region: crate::relay::official::Choice, code: &str, stage: &mut u8)
         -> Result<Option<Box<crate::runtime::private::Private>>, &'static str> {
         match *stage {
             0 => {

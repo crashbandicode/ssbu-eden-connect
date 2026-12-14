@@ -81,10 +81,11 @@ pub(super) struct Labels {
     pub profile: Profile,
     pub email_set: bool,
     pub account_password_set: bool,
+    pub region: crate::relay::official::Choice,
     pub message: &'static str,
 }
 static LABELS: Mutex<Labels> = Mutex::new(Labels {
-    address:[0;32],port:[0;6],has_password:false,profile:Profile::Eden,email_set:false,account_password_set:false,message:"",
+    address:[0;32],port:[0;6],has_password:false,profile:Profile::Eden,email_set:false,account_password_set:false,region:crate::relay::official::Choice::Auto,message:"",
 });
 pub(super) fn prepare_labels() { drop(LABELS.lock().unwrap()); }
 pub(super) fn labels() -> Option<Labels> { LABELS.try_lock().ok().map(|v| *v) }
@@ -94,7 +95,7 @@ pub(super) struct Editor {
     submitted: bool,
     hosting: bool,
     private:bool,
-    official: Option<crate::relay::official::Region>,
+    official: Option<crate::relay::official::Choice>,
     profile: Profile,
     applet: Option<Action>,
     editing_account: bool,
@@ -137,7 +138,7 @@ impl Editor {
         };
         *LABELS.lock().unwrap_or_else(|e|e.into_inner()) = Labels {
             address,port:label(&self.port.to_string()),has_password:!self.password.is_empty(),profile:self.profile,
-            email_set:!self.account.email.is_empty(),account_password_set:!self.account.password.is_empty(),message,
+            email_set:!self.account.email.is_empty(),account_password_set:!self.account.password.is_empty(),region:self.official.unwrap_or_default(),message,
         };
     }
     fn edit(&mut self, field: Field) {
@@ -292,7 +293,16 @@ impl Editor {
                     else{dest.map_or(if self.private{crate::relay::PORT}else{crate::last_session::DEFAULT_PORT},|s|s.port())};
                 self.publish("");
             }
+            n if n==Action::OfficialForm as u8 => {
+                erase(&mut self.password);
+                self.editing_account=false; self.private=false; self.hosting=false;
+                self.official=Some(Default::default()); self.publish("");
+            }
+            n if n==Action::Region as u8 => {
+                self.official=self.official.map(|r|r.next()); self.publish("");
+            }
             n if n==Action::AccountForm as u8 => {
+                self.official=None;
                 erase(&mut self.password);
                 self.editing_account=true;
                 self.account_note = self.trial.account_status();
@@ -327,7 +337,11 @@ impl Editor {
             }
             n if n==Action::Submit as u8 => {
                 self.applet=None;
-                if !self.hosting && self.ip.is_none() {self.publish("Enter an IPv4 address");return;}
+                if self.official.is_some() {
+                    if self.password.len()!=32 || !self.password.bytes().all(|b|b.is_ascii_hexdigit()) {
+                        self.publish("Use a 32-digit private hex code"); return;
+                    }
+                } else if !self.hosting && self.ip.is_none() {self.publish("Enter an IPv4 address");return;}
                 room_status::publish(room_status::Status::Pending);
                 self.submitted=true;
                 SUBMITTED.store(visit,Ordering::Release);

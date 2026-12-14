@@ -246,7 +246,7 @@ fn event(msg: &str) {
     }
 }
 enum Session {
-    OfficialEntry { region: crate::relay::official::Region, code: String, stage: u8 },
+    OfficialEntry { region: crate::relay::official::Choice, code: String, stage: u8 },
     AccountVisit { sign_in: bool },
     Private(Box<private::Private>),
     Guest(Client<Udp>,SocketAddrV4),
