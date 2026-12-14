@@ -273,6 +273,7 @@ pub fn operation(r: Route, p: &[u8]) -> Option<(u8, &[u8])> {
 }
 pub mod official;
 pub mod v3;
+pub mod quickplay;
 pub mod room;
 #[cfg(test)]
 mod tests;
