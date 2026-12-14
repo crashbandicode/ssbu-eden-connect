@@ -18,6 +18,8 @@ struct Connection([u64; 5]);
 unsafe extern "C" {
     #[link_name = "_ZN2nn3ssl10InitializeEv"]
     fn initialize() -> u32;
+    #[link_name = "_ZN2nn3ssl8FinalizeEv"]
+    fn finalize() -> u32;
     #[link_name = "_ZN2nn3ssl7ContextC1Ev"]
     fn construct_context(c: *mut Context);
     #[link_name = "_ZN2nn3ssl7Context6CreateENS1_10SslVersionE"]
@@ -59,6 +61,15 @@ fn sdk(result: u32) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::from_raw_os_error(result as i32))
+    }
+}
+
+// The 13.0.5 SDK increments its shared count before reporting either
+// AlreadyInitialized or an error opening its first service session.
+struct SslReference;
+impl Drop for SslReference {
+    fn drop(&mut self) {
+        unsafe { finalize() };
     }
 }
 
@@ -279,7 +290,8 @@ pub(super) fn exchange<T>(
     a.check()?;
     a.stage = "initialize";
     let rc = unsafe { initialize() };
-    // Process-wide, also used by the title. Never decrement another caller's init.
+    // This guard outlives the context and connection, including every early return.
+    let _ssl_reference = SslReference;
     if rc != 0x1927b {
         sdk(rc)?;
     }
