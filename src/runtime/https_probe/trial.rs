@@ -1,9 +1,9 @@
 //! Operator-only real account trial. The room worker owns the visit and the
-//! authenticated session. Only this applet job may block on the browser/TLS.
-use super::{current, sdk, web, Attempt, BUSY};
+//! authenticated session. The sign-in worker owns the LAN listener and HTTPS calls.
+use super::{current, sdk, Attempt, BUSY};
 use crate::https::{
     self,
-    login::{Completion, Credential, Login, Provider},
+    login::{Completion, Login},
     official, Response, Scratch, Visit,
 };
 use std::{
@@ -71,14 +71,14 @@ impl Trial {
             });
         }
     }
-    pub(in crate::runtime) fn start(&mut self, provider: Provider) {
+    pub(in crate::runtime) fn start(&mut self) {
         let Some(visit) = current() else { return };
         if self.job.is_some() || BUSY.swap(true, Ordering::AcqRel) {
             self.message = Some("Applet already active");
             return;
         }
-        // 24 state bytes, 2 port bytes, and a disjoint 32-byte PKCE verifier seed.
-        let mut random = [0u8; 24 + 2 + 32];
+        // 24 state bytes and two independent port bytes.
+        let mut random = [0u8; 24 + 2];
         if let Err(error) = crate::entropy::fill(&mut random) {
             BUSY.store(false, Ordering::Release);
             let _ = File::create(FILE).and_then(|log| {
@@ -88,21 +88,7 @@ impl Trial {
             return;
         }
         let port = 49152 + (u16::from_le_bytes([random[24], random[25]]) & 0x3fff);
-        let mut attempt = self.login.begin(visit, port, *random.first_chunk().unwrap());
-        if let Ok(a) = &mut attempt {
-            a.discord(random.last_chunk().unwrap(), |verifier| {
-                let mut digest = [0; 32];
-                unsafe {
-                    skyline::nn::crypto::GenerateSha256Hash(
-                        digest.as_mut_ptr(),
-                        32,
-                        verifier.as_ptr(),
-                        verifier.len() as u64,
-                    )
-                };
-                digest
-            });
-        }
+        let attempt = self.login.begin(visit, port, *random.first_chunk().unwrap());
         https::wipe(&mut random);
         let (_, generation) = self.login.scope(Some(visit)).unwrap();
         let serial = SERIAL.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
@@ -111,14 +97,14 @@ impl Trial {
             .stack_size(96 * 1024)
             .spawn(move || {
                 let result =
-                    attempt.and_then(|a| run(a, visit, port, generation, serial, provider));
+                    attempt.and_then(|a| run(a, visit, port, generation, serial));
                 BUSY.store(false, Ordering::Release);
                 result
             });
         match job {
             Ok(handle) => {
                 self.job = Some(handle);
-                self.message = Some(if provider == Provider::SecondDevice { LAN_MESSAGE } else { "Signing in…" });
+                self.message = Some(LAN_MESSAGE);
             }
             Err(_) => {
                 BUSY.store(false, Ordering::Release);
@@ -129,7 +115,7 @@ impl Trial {
 }
 
 // Only literals and bounded numeric observations reach the trial file. Commit
-// each stage before crossing the applet/service boundary in case Smash exits.
+// each stage before crossing the service boundary in case Smash exits.
 fn row(mut file: &File, args: std::fmt::Arguments<'_>) -> io::Result<()> {
     writeln!(file, "{args}")?;
     file.sync_all()
@@ -156,19 +142,14 @@ fn run(
     port: u16,
     generation: u64,
     serial: u64,
-    provider: Provider,
 ) -> io::Result<(Completion, File)> {
     let log = File::create(FILE)?;
     row(&log, format_args!("stage=visit"))?;
-    let mut web_attempt = Attempt::new(visit, 600);
-    web_attempt.trial_serial = Some(serial);
+    let mut budget = Attempt::new(visit, 600);
+    budget.trial_serial = Some(serial);
     let deadline = Some(a.deadline);
-    web_attempt.deadline = a.deadline;
-    web_attempt.check()?;
-    if provider == Provider::Discord && !sdk::closed_callback_port(port) {
-        row(&log, format_args!("stage=port closed=0"))?;
-        return Err(io::ErrorKind::AddrInUse.into());
-    }
+    budget.deadline = a.deadline;
+    budget.check()?;
     let scope = || current().filter(|_| valid(serial)).map(|v| (v, generation));
     let started = Instant::now();
     let launch = a.launcher_url();
@@ -185,65 +166,41 @@ fn run(
         )?;
         result
     };
-    let returned = if provider == Provider::SecondDevice {
-        row(&log, format_args!("stage=lan"))?;
-        let lan = super::super::room_status::lan_address()
-            .filter(|ip| ip.is_private() || ip.is_link_local())
-            .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, text);
-        web_attempt.check()?;
-        // The outer Local Wireless parent also owns Waiting and gameplay.
-        // Wait for a Rooms List frame from this attempt before opening a socket.
-        use super::super::dashboard::{list_tick, tick};
-        let armed_at = tick();
-        while list_tick() <= armed_at {
-            web_attempt.check()?;
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        // The same list drops input readiness during each native rescan.
-        // After entry the visit and attempt own the FD; Create/Connect
-        // cancels the attempt before the game can publish a room.
-        web_attempt.check()?;
-        let authorize = launch.bytes().strip_suffix(&[0]).ok_or(io::ErrorKind::InvalidData)?;
-        let email = a.email_url();
-        let email = email.bytes().strip_suffix(&[0]).ok_or(io::ErrorKind::InvalidData)?;
-        let mut seed = [0; 4];
-        crate::entropy::fill(&mut seed)?;
-        let mut path = https::lan_page::short_path(&seed);
-        https::wipe(&mut seed);
-        let addr = SocketAddrV4::new(lan, port);
-        let returned = sdk::listen(addr).and_then(|listener| {
-            https::lan_page::receive(
-                addr, listener, std::str::from_utf8(&path).unwrap(), [authorize, email],
-                || web_attempt.check(), set_line, |raw| a.pasted_return(raw),
-            )
-        });
-        https::wipe(&mut path);
-        set_line("Finishing sign-in");
-        returned
-    } else {
-        row(&log, format_args!("stage=browser"))?;
-        let prefix = format!("{}\0", a.callback_prefix());
-        web::page(&web_attempt, launch.bytes(), prefix.as_bytes(), |ret| {
-            ret.write_observation(&log)?;
-            log.sync_all()?;
-            a.discord_return_code(ret.callback()?).map(Credential::Code)
-        })?
-    };
+    row(&log, format_args!("stage=lan"))?;
+    let lan = super::super::room_status::lan_address()
+        .filter(|ip| ip.is_private() || ip.is_link_local())
+        .ok_or(io::ErrorKind::AddrNotAvailable)?;
+    let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, text);
+    budget.check()?;
+    // The outer Local Wireless parent also owns Waiting and gameplay.
+    // Wait for a Rooms List frame from this attempt before opening a socket.
+    use super::super::dashboard::{list_tick, tick};
+    let armed_at = tick();
+    while list_tick() <= armed_at {
+        budget.check()?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // The same list drops input readiness during each native rescan.
+    // After entry the visit and attempt own the FD; Create/Connect
+    // cancels the attempt before the game can publish a room.
+    budget.check()?;
+    let link = launch.bytes();
+    let mut seed = [0; 4];
+    crate::entropy::fill(&mut seed)?;
+    let mut path = https::lan_page::short_path(&seed);
+    https::wipe(&mut seed);
+    let addr = SocketAddrV4::new(lan, port);
+    let returned = sdk::listen(addr).and_then(|listener| {
+        https::lan_page::receive(
+            addr, listener, std::str::from_utf8(&path).unwrap(), link,
+            || budget.check(), set_line, |raw| a.launcher_return(raw),
+        )
+    });
+    https::wipe(&mut path);
+    set_line("Finishing sign-in");
     row(&log, format_args!("stage=callback valid={} elapsed={}", u8::from(returned.is_ok()), started.elapsed().as_secs()))?;
-    let credential = returned?;
-    let stage = match &credential {
-        Credential::Code(code) => {
-            let bytes = code.bytes();
-            row(&log, format_args!("stage=code len={} lower={} upper={} digit={} symbol={}", bytes.len(),
-                u8::from(bytes.iter().any(u8::is_ascii_lowercase)), u8::from(bytes.iter().any(u8::is_ascii_uppercase)),
-                u8::from(bytes.iter().any(u8::is_ascii_digit)), u8::from(bytes.iter().any(u8::is_ascii_punctuation))))?;
-            "pkce"
-        }
-        Credential::Refresh(_) => "refresh",
-    };
-    let grant = a.redeem(credential, scope, official::PUBLIC_CLIENT_KEY, started.elapsed().as_secs(), |q| exchange(stage, q));
-    row(&log, format_args!("stage={stage} ok={}", u8::from(grant.is_ok())))?;
+    let grant = a.redeem(returned?, scope, official::PUBLIC_CLIENT_KEY, started.elapsed().as_secs(), |q| exchange("refresh", q));
+    row(&log, format_args!("stage=refresh ok={}", u8::from(grant.is_ok())))?;
     let mut grant = grant?;
     // Switch std::SystemTime::now discards the SDK result and can return the epoch.
     let mut unix = skyline::nn::time::PosixTime::default();
@@ -260,6 +217,6 @@ fn run(
         |step, q| exchange(step.name(), q),
         |s, ok| row(&log, format_args!("stage={} ok={}", s.name(), u8::from(ok))),
     )?;
-    web_attempt.check()?;
+    budget.check()?;
     Ok((grant, log))
 }

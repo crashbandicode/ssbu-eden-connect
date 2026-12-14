@@ -108,7 +108,7 @@ fn lan_page_socket_lifetime() {
                     Ok(socket)
                 },
                 "/owned",
-                [b"https://example.invalid/start?x=1&y=2", b"https://example.invalid/launcher?p=3&s=4"],
+                b"https://example.invalid/launcher?p=3&s=4",
                 || {
                     if Instant::now() >= deadline {
                         return Err(io::ErrorKind::TimedOut.into());
@@ -131,7 +131,7 @@ fn lan_page_socket_lifetime() {
         });
         let url = shown.recv_timeout(Duration::from_secs(5)).unwrap();
         let authority = url
-            .strip_prefix("Trusted Wi-Fi only. Others can swap the link or account. http://")
+            .strip_prefix("Trusted Wi-Fi only. Others can swap the link or account.\nhttp://")
             .unwrap()
             .strip_suffix("/owned")
             .unwrap();
@@ -144,9 +144,10 @@ fn lan_page_socket_lifetime() {
             write!(peer, "GET /owned HTTP/1.1\r\nHost: {authority}\r\n\r\n").unwrap();
             let mut page = String::new();
             peer.read_to_string(&mut page).unwrap();
-            assert!(page.contains("https://example.invalid/start?x=1&amp;y=2"));
             assert!(page.contains("https://example.invalid/launcher?p=3&amp;s=4"));
-            assert!(page.contains(">Discord</a>") && page.contains(">Email</a>"));
+            assert_eq!(page.matches("href=").count(), 1);
+            assert!(page.contains(">Sign in</a>"));
+            assert!(page.contains("sign-in token"));
             assert!(page.contains("type=password"));
             let attempts = if scenario == "submit" { 1 } else { 5 };
             for i in 0..attempts {

@@ -82,11 +82,34 @@ unsafe fn lan_qr(status: *mut Pane, text: &str) {
         || link == std::ptr::addr_of_mut!((*(*status).parent).children_list) { return; }
     let backing = link.byte_sub(std::mem::offset_of!(Pane, link)).cast::<Pane>();
     if CStr::from_ptr((*backing).name.as_ptr().cast()) != c"ssc_qr" { return; }
-    let url = text.split_once(" http://").map(|(warning, _)| &text[warning.len()+1..]);
-    let y = if url.is_some() { -82.0 } else { 362.0 };
-    if (*status).pos_y != y {
-        (*status).pos_y = y;
-        (*status).flags |= 1 << 4; // IsGlobalMatrixDirty
+    let url = text.split_once('\n').map(|(_, line)| line).filter(|line| line.starts_with("http://"));
+    let signing_in = url.is_some();
+    // Use the existing status textbox for both lines. Its center and the QR's
+    // center share the root's x=0. Native UI coordinates increase upwards.
+    let tb = &mut *status.cast::<TextBox>();
+    let y = if signing_in { 310.0 } else { 362.0 };
+    if tb.pos_y != y {
+        if signing_in {
+            tb.user_data[0] = tb.base_position as _;
+            tb.user_data[1] = tb.text_position as _;
+            tb.user_data[2] = (tb.bits & 3) as _;
+            tb.base_position = 0;
+            tb.text_position = 0; // ui2d horizontal center, vertical center
+            tb.bits &= !3; // align both lines with the text position
+            tb.pos_x = 0.0;
+            tb.size_x = 1550.0;
+            tb.size_y = 96.0;
+        } else {
+            tb.base_position = tb.user_data[0] as u8;
+            tb.text_position = tb.user_data[1] as u8;
+            tb.bits = (tb.bits & !3) | tb.user_data[2] as u16;
+            tb.pos_x = -480.0;
+            tb.size_x = 860.0;
+            tb.size_y = 58.0;
+        }
+        tb.pos_y = y;
+        tb.flags |= 1 << 4;
+        tb.bits |= 1 << TextBoxFlag::IsPTDirty as u8;
     }
     let Some(url) = url else { show(backing, false); return; };
     // Cache the last attempt on the pane, so an unchanged frame only checks
@@ -195,9 +218,9 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             (Page::PrivateJoin,1)=>if labels.message.is_empty(){"Join private host"}else{labels.message},
             (Page::PrivateHost,1)=>"Host for OpenSmash",(Page::PrivateJoin,4)=>"Join",(Page::PrivateHost,4)=>"Host",
             (Page::Account,1)=>if labels.message.is_empty() {"Account"} else {labels.message},
-            (Page::Account,2)=>"Sign in",(Page::Account,3)=>"Discord (trial)",(Page::Account,4)=>"Sign out",
-            (Page::Account,5)=>if labels.email_set {"Email · set"} else {"Email"},
-            (Page::Account,6)=>if labels.account_password_set {"Password · set"} else {"Password"},
+            (Page::Account,2)=>"Sign in",(Page::Account,3)=>"Sign out",
+            (Page::Account,4)=>if labels.email_set {"Email · set"} else {"Email"},
+            (Page::Account,5)=>if labels.account_password_set {"Password · set"} else {"Password"},
             (Page::Join|Page::Host,1) if !labels.message.is_empty()=>labels.message,
             (Page::Join,1)=>"Join Eden room",(Page::Host,1)=>"Host Eden room",
             (Page::Join|Page::PrivateJoin,2) if labels.address[0]==0=>"Host IP\nnot set",

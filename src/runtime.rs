@@ -240,7 +240,7 @@ fn event(msg: &str) {
     }
 }
 enum Session {
-    AccountVisit { sign_in: Option<crate::https::login::Provider> },
+    AccountVisit { sign_in: bool },
     Private(Box<private::Private>),
     Guest(Client<Udp>,SocketAddrV4),
     Host(crate::server::Server<Udp>,u16),
@@ -341,11 +341,11 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
             event("leave");
             return;
         }
-        Command::ConsoleTest | Command::SignIn(_) => {
+        Command::ConsoleTest | Command::SignIn => {
             let visit=match prepare(None,session) {Ok(v)=>v,Err(reason)=>{room_error(reason);return;}};
             local_scene::bind(visit);
             *new_host=true;
-            *session=Some(Session::AccountVisit { sign_in: match cmd { Command::SignIn(p)=>Some(p), _=>None } });
+            *session=Some(Session::AccountVisit { sign_in: matches!(cmd, Command::SignIn) });
             return;
         }
         Command::PrivateJoin(to) => open(0, Some(to), session)
@@ -540,8 +540,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                 game::activate(id);
                                 editor::release_native();
                                 match c {
-                                    Session::AccountVisit { sign_in: Some(p) } => editor.trial.start(*p),
-                                    Session::AccountVisit { sign_in: None } => https_probe::start(),
+                                    Session::AccountVisit { sign_in: true } => editor.trial.start(),
+                                    Session::AccountVisit { sign_in: false } => https_probe::start(),
                                     Session::Private(p)=>{
                                         if let Some(to)=p.room.server(){remember(|last|last.private_join=Some(to));event("private relay joined");}
                                         else{remember(|last|last.private_port=p.port);event(&format!("private relay hosting port={}",p.port));}
@@ -571,8 +571,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if !local_scene::active() { continue; }
             if failure.is_none() && matches!(state,State::Joined(_)) {
                 room_status::publish(match c {
-                    Session::AccountVisit { sign_in: Some(_) } => Status::Account(editor.trial.message()),
-                    Session::AccountVisit { sign_in: None } => Status::ConsoleTest(https_probe::bits()),
+                    Session::AccountVisit { sign_in: true } => Status::Account(editor.trial.message()),
+                    Session::AccountVisit { sign_in: false } => Status::ConsoleTest(https_probe::bits()),
                     Session::Private(p)=>match p.room.server(){
                         Some(to)=>Status::Connected(to,model::Occupancy { members:p.room.members(), capacity:8 },profile),
                         None=>Status::Hosting(public_address::Address::Pending,p.port,model::Occupancy { members:p.room.members(), capacity:8 },profile)

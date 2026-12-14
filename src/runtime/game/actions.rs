@@ -147,7 +147,7 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session,exit:&mut crate
         }
         // The account visit is synthetic: native room entry ends the LAN
         // handoff even if the outer Local Wireless scene is still alive.
-        if matches!(client, Session::AccountVisit { sign_in: Some(crate::https::login::Provider::SecondDevice) })
+        if matches!(client, Session::AccountVisit { sign_in: true })
             && matches!(action.data, Data::Create(..) | Data::Connect(..))
             && crate::runtime::https_probe::cancel_and_is_busy()
         {

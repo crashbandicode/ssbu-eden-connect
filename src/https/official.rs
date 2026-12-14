@@ -127,36 +127,7 @@ impl Session {
     ) -> io::Result<()> {
         let old = self.tokens.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         let body = refresh_body(old.refresh.bytes());
-        self.exchange_grant(key, now, REFRESH, body, exchange)
-    }
-
-    pub(super) fn redeem(
-        key: &[u8],
-        now: u64,
-        code: &Scratch,
-        verifier: &Scratch,
-        exchange: impl FnOnce(&Scratch) -> io::Result<Response>,
-    ) -> io::Result<Self> {
-        let mut body = Scratch::new(64 + 2 * code.bytes().len() + verifier.bytes().len());
-        body.0.extend_from_slice(br#"{"auth_code":""#);
-        escaped(&mut body, code.bytes());
-        body.0.extend_from_slice(br#"","code_verifier":""#);
-        body.0.extend_from_slice(verifier.bytes());
-        body.0.extend_from_slice(br#""}"#);
-        let mut session = Self::default();
-        session.exchange_grant(key, now, "/auth/v1/token?grant_type=pkce", body, exchange)?;
-        Ok(session)
-    }
-
-    fn exchange_grant(
-        &mut self,
-        key: &[u8],
-        now: u64,
-        path: &str,
-        body: Scratch,
-        exchange: impl FnOnce(&Scratch) -> io::Result<Response>,
-    ) -> io::Result<()> {
-        let request = request_with_auth(ORIGIN, path, Some(body.bytes()), Some((key, None)))?;
+        let request = request_with_auth(ORIGIN, REFRESH, Some(body.bytes()), Some((key, None)))?;
         drop(body);
         // A transport error does not tell us whether the issuer rotated the
         // token. Keep it for an explicit retry; a parsed 400/401 signs out.
