@@ -128,10 +128,11 @@ impl Editor {
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None}
     }
     fn publish(&self, message: &'static str) {
+        let ip=self.ip.map(|ip|ip.to_string()).unwrap_or_default();
         let address=if self.hosting && !self.private {
-            crate::form_input::host_seat_label(self.ip, self.seats)
+            crate::form_input::host_seat_label(&ip, self.seats)
         } else {
-            label(&self.ip.map(|ip|ip.to_string()).unwrap_or_default())
+            label(&ip)
         };
         *LABELS.lock().unwrap_or_else(|e|e.into_inner()) = Labels {
             address,port:label(&self.port.to_string()),has_password:!self.password.is_empty(),profile:self.profile,
