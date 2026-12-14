@@ -40,6 +40,13 @@ impl Room {
 
     pub fn is_official(&self) -> bool { matches!(self.role, Role::Official(_)) }
 
+    pub fn version(&self) -> u8 {
+        match &self.role {
+            Role::Official(c) => c.version(),
+            _ => 2,
+        }
+    }
+
     pub fn region(&mut self) -> Option<&mut official::Connection> {
         match &mut self.role { Role::Official(c) => Some(c), _ => None }
     }
@@ -362,7 +369,7 @@ impl Room {
         }
     }
     pub fn send(&self, w: &[u8], send: &mut Send) -> bool {
-        read_data(w)
+        read_data_for(w, self.version())
             .is_some_and(|(r, _)| Some(*r.from.ip()) == self.ip() && self.transmit(r, w, send))
     }
     pub fn leave(&mut self, send: &mut Send) {

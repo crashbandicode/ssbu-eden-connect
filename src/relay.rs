@@ -14,6 +14,16 @@ pub type Name = [u8; 32];
 fn get<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
     bytes.get(at..at + N)?.try_into().ok()
 }
+/// Return the first byte after the count-prefixed mod records.
+fn mod_vector_end(bytes: &[u8], count_at: usize) -> Option<usize> {
+    let count = *bytes.get(count_at)?;
+    let mut at = count_at + 1;
+    for _ in 0..count {
+        at += 5 + usize::from(*bytes.get(at + 4)?);
+        bytes.get(..at)?;
+    }
+    Some(at)
+}
 pub fn name(s: &str) -> Name {
     let mut n = [0; 32];
     for (dst, src) in n[..31].iter_mut().zip(s.bytes().take_while(u8::is_ascii)) {
@@ -22,7 +32,10 @@ pub fn name(s: &str) -> Name {
     n
 }
 pub fn kind(w: &[u8]) -> Option<u8> {
-    (w.get(..3)? == b"SN\x02")
+    kind_for(w, 2)
+}
+fn kind_for(w: &[u8], version: u8) -> Option<u8> {
+    (w.get(..3)? == [b'S', b'N', version])
         .then(|| w.get(3).copied())
         .flatten()
 }
@@ -206,7 +219,10 @@ pub fn data(route: Route, payload: &[u8], w: &mut [u8]) -> Option<usize> {
     Some(n)
 }
 pub fn read_data(w: &[u8]) -> Option<(Route, &[u8])> {
-    if kind(w) != Some(6) || w.len() > 16 + MAX_PAYLOAD {
+    read_data_for(w, 2)
+}
+fn read_data_for(w: &[u8], version: u8) -> Option<(Route, &[u8])> {
+    if kind_for(w, version) != Some(6) || w.len() > 16 + MAX_PAYLOAD {
         return None;
     }
     let from = SocketAddrV4::new(get::<4>(w, 4)?.into(), u16::from_be_bytes(get(w, 12)?));
@@ -256,6 +272,7 @@ pub fn operation(r: Route, p: &[u8]) -> Option<(u8, &[u8])> {
     Some((op, body))
 }
 pub mod official;
+pub mod v3;
 pub mod room;
 #[cfg(test)]
 mod tests;

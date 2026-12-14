@@ -91,7 +91,9 @@ impl Private {
             return false;
         };
         let mut buf = [0; 20 + 0x480];
-        relay::native(ip, to, op, p, &mut buf).is_some_and(|w| self.data(w))
+        let Some(n) = relay::native(ip, to, op, p, &mut buf).map(<[u8]>::len) else { return false };
+        buf[2] = self.room.version();
+        self.data(&buf[..n])
     }
     pub fn data(&mut self, w: &[u8]) -> bool {
         self.room.send(w, &mut |to, w| {
@@ -295,6 +297,10 @@ impl Private {
                 }
                 continue;
             }
+            // The worker already validated this socket, negotiated version and DATA route.
+            // Hand native control and gameplay to the shared in-process v2 decoder.
+            buf[2] = 2;
+            let w = &buf[..n];
             let (route, p) = relay::read_data(w).unwrap();
             if route.to.port() == relay::CONTROL {
                 if let Some((op, p)) = relay::operation(route, p) {
