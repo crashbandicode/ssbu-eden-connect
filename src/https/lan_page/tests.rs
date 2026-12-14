@@ -60,7 +60,11 @@ fn lan_page_http_contract() {
             pos: 0,
             end: 0,
         };
-        assert_eq!(request(&mut input, host, "/owned").is_ok(), ok, "{first}");
+        assert_eq!(
+            request(&mut input, host, "/owned", &mut false).is_ok(),
+            ok,
+            "{first}"
+        );
     }
     assert_eq!(
         pasted(b"result=http://127.0.0.1:50000/callback/test?code=MiX%2B%25\r\n").unwrap(),
@@ -77,7 +81,7 @@ fn lan_page_http_contract() {
 
 #[test]
 fn lan_page_socket_lifetime() {
-    for scenario in ["submit", "invalid", "cancel", "partial"] {
+    for scenario in ["submit", "retry", "limit", "cancel", "partial"] {
         let (display, shown) = mpsc::channel();
         let active = Arc::new(AtomicBool::new(true));
         let live = active.clone();
@@ -121,28 +125,38 @@ fn lan_page_socket_lifetime() {
             .unwrap();
         let mut peer = TcpStream::connect(authority).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let result = if scenario == "submit" || scenario == "invalid" {
+        let result = if matches!(scenario, "submit" | "retry" | "limit") {
             write!(peer, "GET /owned HTTP/1.1\r\nHost: {authority}\r\n\r\n").unwrap();
             let mut page = String::new();
             peer.read_to_string(&mut page).unwrap();
             assert!(page.contains("https://example.invalid/start?x=1&amp;y=2"));
             assert!(page.contains("type=password"));
-            let mut submit = TcpStream::connect(authority).unwrap();
-            submit
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let body = if scenario == "submit" {
-                "result=synthetic-return\r\n"
-            } else {
-                "result=wrong-return\r\n"
-            };
-            write!(submit,"POST /owned HTTP/1.1\r\nHost: {authority}\r\nOrigin: http://{authority}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
-            let mut response = Vec::new();
-            submit.read_to_end(&mut response).unwrap();
-            if scenario == "submit" {
-                assert_eq!(response, RECEIVED);
-            } else {
-                assert!(response.is_empty());
+            let attempts = if scenario == "submit" { 1 } else { 5 };
+            for i in 0..attempts {
+                let valid = scenario != "limit" && i + 1 == attempts;
+                let mut submit = TcpStream::connect(authority).unwrap();
+                submit
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let body = if valid {
+                    "result=synthetic-return\r\n"
+                } else {
+                    "result=wrong-return\r\n"
+                };
+                let path = if !valid && i == 0 { "/wrong" } else { "/owned" };
+                let origin = if !valid && i == 1 {
+                    "wrong.invalid"
+                } else {
+                    authority
+                };
+                write!(submit,"POST {path} HTTP/1.1\r\nHost: {authority}\r\nOrigin: http://{origin}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+                let mut response = Vec::new();
+                submit.read_to_end(&mut response).unwrap();
+                if valid {
+                    assert_eq!(response, RECEIVED);
+                } else {
+                    assert!(!response.starts_with(b"HTTP/1.1 200"));
+                }
             }
             job.join().unwrap()
         } else {
@@ -152,7 +166,13 @@ fn lan_page_socket_lifetime() {
             active.store(false, Ordering::Release);
             job.join().unwrap()
         };
-        assert_eq!(result.is_ok(), scenario == "submit");
+        assert_eq!(result.is_ok(), matches!(scenario, "submit" | "retry"));
         assert!(TcpStream::connect(authority).is_err());
     }
+}
+
+#[test]
+fn short_path_has_eight_unambiguous_letters() {
+    assert_eq!(&short_path(&[0x01, 0x23, 0x45, 0x67]), b"/acdefhjk");
+    assert_eq!(&short_path(&[0x89, 0xab, 0xcd, 0xef]), b"/mnprtvwx");
 }

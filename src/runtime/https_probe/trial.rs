@@ -184,10 +184,9 @@ fn run(
         let lan = super::super::room_status::lan_address()
             .filter(|ip| ip.is_private() || ip.is_link_local())
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        let mut seed = [0; 12];
+        let mut seed = [0; 4];
         let entropy = crate::entropy::fill(&mut seed);
-        let mut path = [b'/'; 25];
-        https::login::hex_state(&seed, &mut path[1..]);
+        let mut path = https::lan_page::short_path(&seed);
         https::wipe(&mut seed);
         entropy?;
         let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, text);

@@ -11,16 +11,34 @@ const RECEIVED: &[u8] = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: 
 const FORM: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>Switch sign-in</title><h1>Switch sign-in</h1><p>Use your trusted Wi-Fi. <a target=_blank rel='noopener noreferrer' href='";
 const END: &[u8] = b"'>Open Discord sign-in</a> in another tab. When the loopback page fails, copy its complete address. Return here and paste it once.</p><form method=post enctype='text/plain' autocomplete=off><label>Return address <input name=result type=password required autocomplete=off></label> <button>Send to Switch</button></form>";
 
+// Sixteen distinct lowercase letters. Four independent csrng bytes encode
+// eight characters without modulo bias or a transcription-sensitive digit.
+pub(crate) fn short_path(seed: &[u8; 4]) -> [u8; 9] {
+    const LETTERS: &[u8; 16] = b"acdefhjkmnprtvwx";
+    let mut path = [b'/'; 9];
+    for (chars, &byte) in path[1..].as_chunks_mut::<2>().0.iter_mut().zip(seed) {
+        chars[0] = LETTERS[usize::from(byte >> 4)];
+        chars[1] = LETTERS[usize::from(byte & 15)];
+    }
+    path
+}
+
 enum Request {
     Page,
     Submit(usize),
 }
 
 // Reject ambiguous framing before reading or allocating a submitted body.
-fn request<R: Read>(input: &mut Input<R>, authority: &str, path: &str) -> io::Result<Request> {
+fn request<R: Read>(
+    input: &mut Input<R>,
+    authority: &str,
+    path: &str,
+    submitted: &mut bool,
+) -> io::Result<Request> {
     let mut buf = Scratch::new(HEAD_LIMIT);
     let mut budget = HEAD_LIMIT;
     let first = input.line(&mut buf, &mut budget)?;
+    *submitted = first.starts_with(b"POST ");
     let (method, target) = first
         .strip_suffix(b" HTTP/1.1")
         .and_then(|s| {
@@ -125,11 +143,12 @@ pub(crate) fn receive<S: Read + Write>(
     authorize: &[u8],
     live: impl Fn() -> io::Result<()>,
     show: impl FnOnce(&str),
-    decode: impl FnOnce(&[u8]) -> io::Result<Scratch>,
+    decode: impl Fn(&[u8]) -> io::Result<Scratch>,
 ) -> io::Result<Scratch> {
     live()?;
     let authority = addr.to_string();
     show(&format!("http://{authority}{path}"));
+    let mut rejected = 0;
     loop {
         let socket = retry(&mut accept, &live)?;
         let until = Instant::now() + Duration::from_secs(4);
@@ -149,7 +168,8 @@ pub(crate) fn receive<S: Read + Write>(
             pos: 0,
             end: 0,
         };
-        match request(&mut input, &authority, path) {
+        let mut submitted = false;
+        match request(&mut input, &authority, path, &mut submitted) {
             Ok(Request::Page) => {
                 drop(input);
                 // Only the stock builder can supply this href. Escape its fixed
@@ -164,22 +184,29 @@ pub(crate) fn receive<S: Read + Write>(
                     }
                     client.write_all(END)
                 })();
+                continue;
             }
             Ok(Request::Submit(n)) => {
-                // The first same-origin submission consumes this one attempt,
-                // including a malformed callback or a client that hangs up.
-                drop(accept);
                 let mut body = Scratch::new(n);
-                input.copy(&mut body, n)?;
+                let read = input.copy(&mut body, n);
                 drop(input);
                 live()?;
-                let code = decode(pasted(body.bytes())?)?;
-                let _ = client.write_all(RECEIVED);
-                live()?;
-                return Ok(code);
+                if let Ok(code) = read.and_then(|()| decode(pasted(body.bytes())?)) {
+                    drop(accept);
+                    let _ = client.write_all(RECEIVED);
+                    live()?;
+                    return Ok(code);
+                }
             }
-            Err(_) => continue,
+            Err(_) if !submitted => continue,
+            Err(_) => drop(input),
         }
+        rejected += 1;
+        if rejected == 5 {
+            drop(accept);
+            return Err(invalid());
+        }
+        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n");
     }
 }
 
