@@ -41,6 +41,14 @@ fn required<'a>(object: &'a [u8], key: &str) -> io::Result<&'a [u8]> {
         .ok_or_else(invalid)
 }
 
+fn json_body(response: Response) -> io::Result<Scratch> {
+    if response.json_content {
+        Ok(response.body)
+    } else {
+        Err(invalid())
+    }
+}
+
 fn token(s: &[u8]) -> io::Result<()> {
     if s.is_empty() || s.len() > HEAD_LIMIT || !s.iter().all(u8::is_ascii_graphic) {
         return Err(invalid());
@@ -86,9 +94,9 @@ impl Session {
         self.tokens.is_none()
     }
 
-    fn checked(&mut self, response: Response) -> io::Result<Scratch> {
+    fn checked(&mut self, response: Response) -> io::Result<Response> {
         match response.status {
-            200..=299 => Ok(response.body),
+            200..=299 => Ok(response),
             400 | 401 => {
                 *self = Self::default();
                 Err(io::ErrorKind::PermissionDenied.into())
@@ -111,11 +119,12 @@ impl Session {
         // token. Keep it for an explicit retry; a parsed 400/401 signs out.
         let response = exchange(&request);
         drop(request);
-        let reply = self.checked(response?)?;
+        let response = self.checked(response?)?;
         // A successful exchange can consume the old refresh token even if
         // the replacement body is malformed. Never replay it after that.
         let previous = self.tokens.take();
         let cached_ticket = self.ticket.take();
+        let reply = json_body(response)?;
         let access = json::bounded_string(required(reply.bytes(), "access_token")?, HEAD_LIMIT)?;
         let refresh = json::bounded_string(required(reply.bytes(), "refresh_token")?, HEAD_LIMIT)?;
         token(access.bytes())?;
@@ -193,7 +202,7 @@ impl Session {
             Some((key, Some(grant.access.bytes()))),
         )?;
         drop(target);
-        let body = self.checked(exchange(&req)?)?;
+        let body = json_body(self.checked(exchange(&req)?)?)?;
         let row = json::first(body.bytes())?;
         let username = json::string(required(row, "username")?)?;
         if std::str::from_utf8(username.bytes())
@@ -229,9 +238,10 @@ impl Session {
                 Some(b"{}"),
                 Some((key, Some(grant.access.bytes()))),
             )?;
-            let body = self.checked(exchange(&req)?)?;
+            let response = self.checked(exchange(&req)?)?;
             let id = self.grant(elapsed)?.user_id.bytes();
-            match json::bounded_string(body.bytes(), relay::official::MAX_TICKET)
+            match json_body(response)
+                .and_then(|body| json::bounded_string(body.bytes(), relay::official::MAX_TICKET))
                 .and_then(|raw| Ticket::parse(raw, id, unix))
             {
                 Ok(ticket) => self.ticket = Some(ticket),

@@ -14,8 +14,11 @@ impl Read for Fragments<'_> {
     }
 }
 fn reply(code: u16, body: &str, step: usize) -> io::Result<Response> {
+    reply_as(code, body, step, "application/json")
+}
+fn reply_as(code: u16, body: &str, step: usize, media: &str) -> io::Result<Response> {
     let wire = format!(
-        "HTTP/1.1 {code} fixture\r\nContent-Length: {}\r\n\r\n{body}",
+        "HTTP/1.1 {code} fixture\r\nContent-Type: {media}\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     response(Fragments(wire.as_bytes(), step))
@@ -316,4 +319,41 @@ fn truncated_refresh_retains_token_until_explicit_retry_is_rejected() {
     assert!(s
         .profile(KEY, 12, |_| panic!("signed-out access used"))
         .is_err());
+}
+
+#[test]
+fn official_success_requires_json_and_auth_errors_take_precedence() {
+    let mut s = signed();
+    assert!(s
+        .refresh(KEY, 10, |_| reply_as(200, GRANT, 1, "text/plain"))
+        .is_err());
+    assert!(s.signed_out());
+
+    let mut s = signed();
+    assert!(s
+        .profile(KEY, 10, |_| reply_as(
+            200,
+            r#"[{"username":"ok"}]"#,
+            1,
+            "text/plain"
+        ))
+        .is_err());
+    assert!(!s.signed_out());
+    let error = s
+        .ticket(KEY, 10, 150, |_| {
+            reply_as(200, &format!("\"{RAW}\""), 1, "text/plain")
+        })
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), "Signed out: invalid lobby ticket");
+    assert!(s.signed_out());
+
+    for code in [400, 401] {
+        let mut s = signed();
+        let error = s
+            .refresh(KEY, 10, |_| reply_as(code, "denied", 1, "text/plain"))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(s.signed_out());
+    }
 }
