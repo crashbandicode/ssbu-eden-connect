@@ -313,64 +313,50 @@ fn room_error(reason: &'static str) {
 }
 
 fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool) {
-    match cmd {
-        Command::PrivateJoin(_) | Command::PrivateHost(_) => {
-            // restriction: LW-SCOPE
-            let Some(visit)=local_scene::MODE.visit() else {room_error("unavailable: not in local wireless");return;};
-            // restriction: NATIVE-GUARD
-            if !game::available(){room_error("unavailable: guard");return;}
-            game::actions::terminate();game::retire();
-            if let Some(mut old)=session.take(){old.leave();}
-            let (to,port)=match cmd{
-                Command::PrivateJoin(to)=>{room_status::publish(Status::Connecting(to));(Some(to),0)},
-                Command::PrivateHost(port)=>(None,port),_=>unreachable!()
-            };
-            match Udp::open(port,visit){
-                Ok(s)=>{local_scene::bind(visit);*session=Some(Session::Private(Box::new(private::Private::new(s,to,port,nick))));*new_host=to.is_none();}
-                Err(_)=>room_error("socket_open"),
-            }
-        }
-        Command::Join(to, pw) => {
-            // restriction: LW-SCOPE
-            let Some(visit)=local_scene::MODE.visit() else {room_error("unavailable: not in local wireless");return;};
-            if !game::available(){room_error("unavailable: guard");return;}
-            game::actions::terminate();
-            game::retire();
-            room_status::publish(Status::Connecting(to));
-            event("join");
-            if let Some(mut old) = session.take() {
-                old.leave();
-            }
-            match Udp::open(0,visit)
-                .map_err(|_| "socket_open")
-                .and_then(|s| Client::new(s, to, nick, pw))
-            {
-                Ok(mut c) => {c.profile=profile;local_scene::bind(visit);*session = Some(Session::Guest(c, to));},
-                Err(msg) => room_error(msg),
-            }
-        }
+    let open = |port, to: Option<SocketAddrV4>, session: &mut Option<Session>| {
+        // restriction: LW-SCOPE
+        let visit = local_scene::MODE.visit().ok_or("unavailable: not in local wireless")?;
+        // restriction: NATIVE-GUARD
+        if !game::available() { return Err("unavailable: guard"); }
+        game::actions::terminate();
+        game::retire();
+        if let Some(to) = to { room_status::publish(Status::Connecting(to)); }
+        if let Some(mut old) = session.take() { old.leave(); }
+        Udp::open(port, visit).map_err(|_| "socket_open")
+    };
+    let started = match cmd {
         Command::Leave => {
             game::actions::terminate();
             local_scene::clear();
             game::retire();
-            if let Some(mut c) = session.take() {
-                c.leave();
-            }
+            if let Some(mut old) = session.take() { old.leave(); }
             room_status::publish(Status::Left);
             event("leave");
+            return;
         }
-        Command::Host(port, pw) => {
-            // restriction: LW-SCOPE
-            let Some(visit)=local_scene::MODE.visit() else {room_error("unavailable: not in local wireless");return;};
-            if !game::available(){room_error("unavailable: guard");return;}
-            game::actions::terminate();
-            game::retire();
-            if let Some(mut old)=session.take(){old.leave();}
-            match Udp::open(port,visit).map_err(|_|"socket_open").and_then(|s|crate::server::Server::new(s,port,pw,nick)){
-                Ok(mut server)=>{server.profile=profile;local_scene::bind(visit);*session=Some(Session::Host(server,port));*new_host=true;}
-                Err(reason)=>room_error(reason),
-            }
+        Command::PrivateJoin(to) => open(0, Some(to), session).map(|s|
+            Session::Private(Box::new(private::Private::new(s, Some(to), 0, nick)))),
+        Command::PrivateHost(port) => open(port, None, session).map(|s|
+            Session::Private(Box::new(private::Private::new(s, None, port, nick)))),
+        Command::Join(to, pw) => open(0, Some(to), session).and_then(|s| {
+            event("join");
+            let mut guest = Client::new(s, to, nick, pw)?;
+            guest.profile = profile;
+            Ok(Session::Guest(guest, to))
+        }),
+        Command::Host(port, pw) => open(port, None, session).and_then(|s| {
+            let mut host = crate::server::Server::new(s, port, pw, nick)?;
+            host.profile = profile;
+            Ok(Session::Host(host, port))
+        }),
+    };
+    match started {
+        Ok(mut room) => {
+            local_scene::bind(room.socket().1);
+            *new_host = matches!(cmd, Command::Host(..) | Command::PrivateHost(_));
+            *session = Some(room);
         }
+        Err(reason) => room_error(reason),
     }
 }
 
