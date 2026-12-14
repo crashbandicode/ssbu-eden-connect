@@ -176,7 +176,7 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
     let qr = &mut layout[INSERT+LOCAL_TEXT..INSERT+LOCAL_TEXT+QR_SIZE];
     qr_picture(&mut qr[..PICTURE], material, true);
     qr[PICTURE..PICTURE+8].copy_from_slice(b"pas1\x08\0\0\0");
-    for strip in qr[PICTURE+8..QR_SIZE-8].chunks_exact_mut(PICTURE) {
+    for strip in qr[PICTURE+8..QR_SIZE-8].as_chunks_mut::<PICTURE>().0 {
         qr_picture(strip, material, false);
     }
     qr[QR_SIZE-8..].copy_from_slice(b"pae1\x08\0\0\0");

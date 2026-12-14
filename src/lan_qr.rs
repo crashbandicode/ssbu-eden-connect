@@ -94,25 +94,25 @@ pub fn encode(input: &[u8]) -> Option<Rows> {
 mod tests {
     use super::*;
 
-    // Independent Segno 1.6.6 matrices, byte mode, version 3-L, mask 0.
+    // libqrencode 4.1.1. Force QR_MODE_8, version 3-L and mask zero.
     #[test]
     fn byte_vectors_match_the_reference() {
-        assert_eq!(encode(b"http://192.0.2.1:54321/acdefhjk").unwrap(), [
-            0x1fdf327f, 0x105ddc41, 0x1751775d, 0x175cee5d, 0x175c445d,
-            0x104a2241, 0x1fd5557f, 0x77700, 0x462cdf7, 0x12e2cc2f,
-            0x1d262354, 0xae688af, 0x1ac31062, 0x16c3b912, 0x1851d9cd,
-            0xb7b730c, 0x1843cf57, 0x14e2c828, 0x1a212479, 0xafe8886,
-            0x1f3177d, 0x1d12bb00, 0x1b5a5f7f, 0x131a7341, 0xbf3cb5d,
-            0x3394e5d, 0x1725275d, 0xa320941, 0x1a73957f,
+        assert_eq!(encode(b"abc").unwrap(), [
+            0x1fc4447f, 0x10422241, 0x1748895d, 0x1753325d, 0x1753325d,
+            0x105ddc41, 0x1fd5557f, 0x88900, 0x47111f7, 0xd3bbb04,
+            0x105dddd3, 0x151777b6, 0x15cccd43, 0x1a8ccf0a, 0x1fa2237b,
+            0x1ae88f3c, 0x17311576, 0x1d3bbda6, 0x185dda49, 0x517760a,
+            0x15fccced, 0x1b14c900, 0x1f52257f, 0x13188b41, 0x17f1135d,
+            0xc23bc5d, 0x1175df5d, 0xc4f7541, 0x1d0ccf7f,
         ]);
-        assert_eq!(encode(b"ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ").unwrap(), [
-            0x1fc2227f, 0x10488841, 0x175ddd5d, 0x1757765d, 0x1742225d,
-            0x10488841, 0x1fd5557f, 0x22300, 0x46889f7, 0x61ddd07,
-            0x18177746, 0x19e2228d, 0x7e88c47, 0x61dd895, 0x181770fe,
-            0x19e22106, 0x7e888f8, 0x61dd816, 0x181771f1, 0x19e222be,
-            0x7f88869, 0x715df00, 0x1957777f, 0x1122341, 0x1ff08d5d,
-            0x161dda5d, 0x11e7775d, 0x9e22341, 0x1e188f7f,
+        assert_eq!(encode(&[b'X'; 53]).unwrap(), [
+            0x1fc2227f, 0x104aaa41, 0x1755555d, 0x1757765d, 0x1742225d,
+            0x104aaa41, 0x1fd5557f, 0xaab00, 0x46889f7, 0x61ddd2a,
+            0x1d155558, 0x9aaab00, 0x7e88c43, 0x61ddb04, 0x1d1557f4,
+            0x9aaad29, 0x7e88b7e, 0x61dd916, 0x1d155779, 0x9aaa98e,
+            0x7f88f69, 0x715d900, 0x1d55517f, 0x112ab41, 0x1ff08b5d,
+            0x160dda5d, 0x15e5535d, 0x8e2ab41, 0x1e588d7f,
         ]);
-        assert!(encode(&[0;54]).is_none());
+        assert!(encode(&[0; 54]).is_none());
     }
 }
