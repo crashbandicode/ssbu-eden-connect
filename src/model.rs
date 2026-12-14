@@ -24,7 +24,7 @@ impl PollErrors {
         let changed=self.0!=cause; self.0=cause; if changed {cause}else{None}
     }
 }
-pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str), PrivateHost(u16), PrivateJoin(SocketAddrV4), #[cfg(target_os="switch")] ConsoleTest, Leave }
+pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str), PrivateHost(u16), PrivateJoin(SocketAddrV4), #[cfg(target_os="switch")] ConsoleTest, #[cfg(target_os="switch")] SignIn, Leave }
 
 pub fn command(text: &str) -> Option<Command<'_>> {
     let text = text.strip_suffix('\n').unwrap_or(text);

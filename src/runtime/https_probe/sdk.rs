@@ -141,12 +141,13 @@ pub(super) fn resolve(a: &Attempt, name: &'static CStr) -> io::Result<Ipv4Addr> 
     }
     let visit = a.visit;
     let deadline = a.deadline;
+    let serial = a.trial_serial;
     let job = thread::Builder::new()
         .name("ssc-https-dns".into())
         .stack_size(32 * 1024)
         .spawn(move || {
             let result = visit
-                .check(super::current(), deadline)
+                .check(super::current().filter(|_|serial.is_none_or(super::trial::valid)), deadline)
                 .and_then(|_| lookup(name));
             RESOLVING.store(false, Ordering::Release);
             result

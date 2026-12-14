@@ -16,6 +16,8 @@ use std::{
 
 mod sdk;
 mod web;
+mod trial;
+pub(super) use trial::Trial;
 const ORIGIN: &CStr = c"git.syntaxbyexample.com";
 const FILE: &str = "sd:/ultimate/smash-switch-connect/console-test.txt";
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -43,6 +45,7 @@ pub(super) fn summary() -> [u8; 24] {
 
 struct Attempt {
     visit: Visit,
+    trial_serial: Option<u64>,
     deadline: Instant,
     stage: &'static str,
     written: usize,
@@ -54,6 +57,7 @@ impl Attempt {
     fn new(visit: Visit, seconds: u64) -> Self {
         Self {
             visit,
+            trial_serial: None,
             deadline: Instant::now() + Duration::from_secs(seconds),
             stage: "dns",
             written: 0,
@@ -63,6 +67,7 @@ impl Attempt {
         }
     }
     fn check(&self) -> io::Result<()> {
+        if self.trial_serial.is_some_and(|s| !trial::valid(s)) { return Err(io::ErrorKind::Interrupted.into()); }
         self.visit.check(current(), self.deadline)
     }
 }

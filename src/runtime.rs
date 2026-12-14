@@ -240,22 +240,22 @@ fn event(msg: &str) {
     }
 }
 enum Session {
-    ConsoleTest,
+    AccountVisit { sign_in: bool },
     Private(Box<private::Private>),
     Guest(Client<Udp>,SocketAddrV4),
     Host(crate::server::Server<Udp>,u16),
 }
 impl Session {
     fn state(&self)->State {
-        match self { Self::ConsoleTest=>State::Joined(crate::server::HOST_IP.into()), Self::Private(p)=>p.room.state,Self::Guest(c,_)=>c.state,Self::Host(..)=>State::Joined(crate::server::HOST_IP.into()) }
+        match self { Self::AccountVisit { .. }=>State::Joined(crate::server::HOST_IP.into()), Self::Private(p)=>p.room.state,Self::Guest(c,_)=>c.state,Self::Host(..)=>State::Joined(crate::server::HOST_IP.into()) }
     }
     fn socket(&mut self) -> &mut Udp {
-        match self {Self::ConsoleTest=>unreachable!("no room socket in console test"),Self::Private(p)=>&mut p.socket,Self::Guest(c,_)=>c.socket_mut(),Self::Host(s,_)=>s.socket_mut()}
+        match self {Self::AccountVisit { .. }=>unreachable!("no room socket in console test"),Self::Private(p)=>&mut p.socket,Self::Guest(c,_)=>c.socket_mut(),Self::Host(s,_)=>s.socket_mut()}
     }
     fn end_visit(mut self) {
         use crate::closing::{Closing,Role};
         match &mut self {
-            Self::ConsoleTest=>return,
+            Self::AccountVisit { .. }=>return,
             Self::Private(p)=>{p.close();return;}
             Self::Guest(c,to) => {
                 c.socket_mut().2=Some(Closing::new(Role::Guest,[*to]));
@@ -273,7 +273,7 @@ impl Session {
                 socket.2.as_ref().unwrap().counts().1 != 0 && local_scene::closing_window(socket.1)
             },
             |session| {
-                match session {Self::ConsoleTest|Self::Private(_)=>unreachable!(),Self::Guest(c,_)=>c.service_disconnect(),Self::Host(s,_)=>s.service_disconnect()}
+                match session {Self::AccountVisit { .. }|Self::Private(_)=>unreachable!(),Self::Guest(c,_)=>c.service_disconnect(),Self::Host(s,_)=>s.service_disconnect()}
                 std::thread::sleep(Duration::from_millis(1));
             },
             |mut session| {
@@ -286,16 +286,16 @@ impl Session {
             });
     }
     fn send_room(&mut self, wire:&[u8])->bool {
-        match self {Self::ConsoleTest=>true, /* empty virtual room: no recipients */ Self::Private(p)=>if wire.starts_with(b"SN"){p.data(wire)}else{p.control(wire)},Self::Guest(c,_)=>c.send_room(wire),Self::Host(s,_)=>s.send_room(wire)}
+        match self {Self::AccountVisit { .. }=>true, /* empty virtual room: no recipients */ Self::Private(p)=>if wire.starts_with(b"SN"){p.data(wire)}else{p.control(wire)},Self::Guest(c,_)=>c.send_room(wire),Self::Host(s,_)=>s.send_room(wire)}
     }
-    fn backlog(&self)->(usize,usize){match self{Self::ConsoleTest|Self::Private(_)=>(0,0),Self::Guest(c,_)=>c.budget.stats(),Self::Host(s,_)=>s.budget.stats()}}
+    fn backlog(&self)->(usize,usize){match self{Self::AccountVisit { .. }|Self::Private(_)=>(0,0),Self::Guest(c,_)=>c.budget.stats(),Self::Host(s,_)=>s.budget.stats()}}
     fn flush(&mut self) {
-        match self {Self::ConsoleTest|Self::Private(_)=>(),Self::Guest(c,_)=>c.flush_room(),Self::Host(s,_)=>s.flush()}
+        match self {Self::AccountVisit { .. }|Self::Private(_)=>(),Self::Guest(c,_)=>c.flush_room(),Self::Host(s,_)=>s.flush()}
     }
     fn leave(&mut self) {
         use crate::closing::{Closing,Role};
         match self {
-            Self::ConsoleTest=>(),
+            Self::AccountVisit { .. }=>(),
             Self::Private(p)=>p.close(),
             Self::Guest(c,to)=>{
                 c.socket_mut().2=Some(Closing::new(Role::Guest,[*to]));
@@ -341,11 +341,11 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
             event("leave");
             return;
         }
-        Command::ConsoleTest => {
+        Command::ConsoleTest | Command::SignIn => {
             let visit=match prepare(None,session) {Ok(v)=>v,Err(reason)=>{room_error(reason);return;}};
             local_scene::bind(visit);
             *new_host=true;
-            *session=Some(Session::ConsoleTest);
+            *session=Some(Session::AccountVisit { sign_in: matches!(cmd, Command::SignIn) });
             return;
         }
         Command::PrivateJoin(to) => open(0, Some(to), session).map(|s|
@@ -469,7 +469,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if let Err(e)=game::service(c,&mut actions,&mut native_exit){failure=Some(e);}
             if matches!(prev,State::Joined(_)) && ADMISSION.epoch()==0{failure=Some("control_error");}
             let private=matches!(c,Session::Private(_));
-            let profile=match c { Session::ConsoleTest=>Profile::Eden,Session::Private(_)=>Profile::OpenSmash,Session::Guest(client,_)=>client.profile, Session::Host(server,_)=>server.profile };
+            let profile=match c { Session::AccountVisit { .. }=>Profile::Eden,Session::Private(_)=>Profile::OpenSmash,Session::Guest(client,_)=>client.profile, Session::Host(server,_)=>server.profile };
             let generation=||BOOK.tag().map_or(0,|t|t.generation);
             let mut receive=|wire:&[u8], out:&mut [u8]| {
                 if private || wire[0] == 5 {
@@ -493,7 +493,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             };
             if crate::closing::normal_service(failure,CONTROL_FAILED.load(Relaxed)) {
                 match c {
-                Session::ConsoleTest=>(),
+                Session::AccountVisit { .. }=>(),
                 Session::Private(p)=>if let Err(e)=p.tick(&mut encoded,|w|{receive(w,&mut []);}){failure=Some(e);},
                 Session::Guest(client,_)=>client.tick_room(normal_io, receive),
                 Session::Host(server,_)=>if server.tick(normal_io, receive,game::lost).is_err(){failure=Some("socket_error")},
@@ -540,7 +540,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                 game::activate(id);
                                 editor::release_native();
                                 match c {
-                                    Session::ConsoleTest=>https_probe::start(),
+                                    Session::AccountVisit { sign_in: true } => editor.trial.start(),
+                                    Session::AccountVisit { sign_in: false } => https_probe::start(),
                                     Session::Private(p)=>{
                                         if let Some(to)=p.room.server(){remember(|last|last.private_join=Some(to));event("private relay joined");}
                                         else{remember(|last|last.private_port=p.port);event(&format!("private relay hosting port={}",p.port));}
@@ -570,7 +571,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if !local_scene::active() { continue; }
             if failure.is_none() && matches!(state,State::Joined(_)) {
                 room_status::publish(match c {
-                    Session::ConsoleTest=>Status::ConsoleTest(https_probe::bits()),
+                    Session::AccountVisit { sign_in: true } => Status::Account(editor.trial.message()),
+                    Session::AccountVisit { sign_in: false } => Status::ConsoleTest(https_probe::bits()),
                     Session::Private(p)=>match p.room.server(){
                         Some(to)=>Status::Connected(to,p.room.members(),profile),
                         None=>Status::Hosting(public_address::Address::Pending,p.port,p.room.members() as usize,profile)

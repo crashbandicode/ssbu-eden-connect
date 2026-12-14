@@ -43,7 +43,7 @@ fn returned(block: &[u8]) -> WebReturn<'_> {
 fn callback_refresh_rotation_and_sign_out() {
     let mut login = Login::default();
     let current = Some(visit(1));
-    let a = login.begin(visit(1), 53211, [0xa1; 16]).unwrap();
+    let a = login.begin(visit(1), 53211, [0xa1; 24]).unwrap();
     let b = block(&target(&a));
     let completion = a
         .exchange(
@@ -89,7 +89,7 @@ fn callback_refresh_rotation_and_sign_out() {
         )
         .is_err());
     assert!(!login.signed_in());
-    let a = login.begin(visit(1), 53211, [17; 16]).unwrap();
+    let a = login.begin(visit(1), 53211, [17; 24]).unwrap();
     let b = block(&target(&a));
     let c = a
         .exchange(
@@ -111,7 +111,7 @@ fn callback_refresh_rotation_and_sign_out() {
 #[test]
 fn callback_mismatches_never_exchange() {
     let mut login = Login::default();
-    let a = login.begin(visit(1), 53211, [0xa1; 16]).unwrap();
+    let a = login.begin(visit(1), 53211, [0xa1; 24]).unwrap();
     let url = target(&a);
     let cases = [
         url.replace("53211", "53212"),
@@ -131,7 +131,7 @@ fn callback_mismatches_never_exchange() {
         url.replace("refresh_token=", "error="),
     ];
     for bad in cases {
-        let a = login.begin(visit(1), 53211, [0xa1; 16]).unwrap();
+        let a = login.begin(visit(1), 53211, [0xa1; 24]).unwrap();
         assert!(a
             .exchange(
                 returned(&block(&bad)),
@@ -143,7 +143,7 @@ fn callback_mismatches_never_exchange() {
             .is_err());
     }
     for i in 0..6 {
-        let a = login.begin(visit(1), 53211, [0xa1; 16]).unwrap();
+        let a = login.begin(visit(1), 53211, [0xa1; 24]).unwrap();
         let mut b = block(&url);
         if i == 0 {
             b[0] = 3;
@@ -177,13 +177,13 @@ fn late_and_cancelled_results_cannot_sign_in() {
     let mut login = Login::default();
     let current = Some(visit(1));
     for i in 0..4 {
-        let mut a = login.begin(visit(1), 53211, [2; 16]).unwrap();
+        let mut a = login.begin(visit(1), 53211, [2; 24]).unwrap();
         let b = block(&target(&a));
         let mut now = current;
         match i {
             0 => login.sign_out(),
             1 => {
-                login.begin(visit(1), 53212, [3; 16]).unwrap();
+                login.begin(visit(1), 53212, [3; 24]).unwrap();
             }
             2 => a.deadline = Instant::now(),
             _ => now = Some(visit(2)),
@@ -198,7 +198,7 @@ fn late_and_cancelled_results_cannot_sign_in() {
             )
             .is_err());
     }
-    let a = login.begin(visit(1), 53211, [2; 16]).unwrap();
+    let a = login.begin(visit(1), 53211, [2; 24]).unwrap();
     let b = block(&target(&a));
     let c = a
         .exchange(
@@ -219,17 +219,108 @@ fn ending_an_admitted_visit_wipes_idle_tokens() {
     let mut login = Login::default();
     login.release_closed_visit(|| panic!("idle account read the game"));
     let owner = visit(1);
-    let readmitted = Visit { admission: NonZeroU64::new(2).unwrap(), ..owner };
+    let readmitted = Visit {
+        admission: NonZeroU64::new(2).unwrap(),
+        ..owner
+    };
     for next in [None, Some(visit(2)), Some(readmitted)] {
-        let attempt = login.begin(owner, 53211, [17; 16]).unwrap();
+        let attempt = login.begin(owner, 53211, [17; 24]).unwrap();
         let bytes = block(&target(&attempt));
-        let completion = attempt.exchange(
-            returned(&bytes), || login.scope(Some(owner)), KEY, 10, |_| reply(200, GRANT),
-        ).unwrap();
+        let completion = attempt
+            .exchange(
+                returned(&bytes),
+                || login.scope(Some(owner)),
+                KEY,
+                10,
+                |_| reply(200, GRANT),
+            )
+            .unwrap();
         login.install(completion, Some(owner)).unwrap();
         login.release_closed_visit(|| Some(owner));
         assert!(login.signed_in());
         login.release_closed_visit(|| next);
         assert!(!login.signed_in());
+    }
+}
+
+#[test]
+fn stock_trial_url_and_redacted_receipt() {
+    let mut login = Login::default();
+    let a = login.begin(visit(1), 53211, [0xa1; 24]).unwrap();
+    assert_eq!(a.launcher_url().bytes(),
+        b"https://account.opensmashultimate.com/launcher?port=53211&state=a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1&provider=discord\0");
+    let b = block(&target(&a));
+    let ret = returned(&b);
+    let mut receipt = Vec::new();
+    ret.write_observation(&mut receipt).unwrap();
+    assert_eq!(
+        String::from_utf8(receipt).unwrap(),
+        format!(
+            "stage=web_return rc=00000000 exit=3 callback=1 url_len={}\n",
+            ret.url_length
+        )
+    );
+}
+
+#[test]
+fn trial_reads_profile_then_ticket_once() {
+    use std::cell::Cell;
+    for case in 0..3 {
+        let mut login = Login::default();
+        let v = visit(1);
+        let a = login.begin(v, 53211, [9; 24]).unwrap();
+        let b = block(&target(&a));
+        let mut grant = a
+            .exchange(
+                returned(&b),
+                || login.scope(Some(v)),
+                KEY,
+                0,
+                |_| reply(200, GRANT),
+            )
+            .unwrap();
+        let active = Cell::new(Some(v));
+        let mut requests = Vec::new();
+        let mut checked = Vec::new();
+        let result = grant.trial_checks(
+            KEY,
+            1,
+            200,
+            || login.scope(active.get()),
+            |s, q| {
+                requests.push(s);
+                match s {
+                    TrialStep::Profile => {
+                        assert!(q.bytes().starts_with(b"GET /rest/v1/profiles?"));
+                        if case == 1 {
+                            return reply(401, "{}");
+                        }
+                        if case == 2 {
+                            active.set(None);
+                        }
+                        reply(200, r#"[{"username":"test","tag":0}]"#)
+                    }
+                    TrialStep::Ticket => {
+                        assert!(q.bytes().starts_with(b"POST /rest/v1/rpc/lobby_ticket "));
+                        reply(200, r#""synthetic|Test|1000|100.signature""#)
+                    }
+                    _ => panic!("unexpected request"),
+                }
+            },
+            |step, ok| {
+                checked.push((step, ok));
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_ok(), case == 0);
+        assert_eq!(
+            requests,
+            if case == 0 {
+                vec![TrialStep::Profile, TrialStep::Ticket]
+            } else {
+                vec![TrialStep::Profile]
+            }
+        );
+        assert_eq!(checked.first(), Some(&(TrialStep::Profile, case == 0)));
     }
 }

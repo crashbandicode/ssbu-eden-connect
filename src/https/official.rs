@@ -8,7 +8,10 @@ use crate::relay::{
 use std::io;
 use std::io::Write;
 
-pub const ORIGIN: &str = "gnufjvqwynxmudpgrded.supabase.co";
+// OpenSmash v0.5.9 public client identifier from the clean-room Route C constants.
+pub const PUBLIC_CLIENT_KEY: &[u8] = b"sb_publishable_v5DkzLiVBpTnDMy6BdpI7A_rqZSSQWz";
+pub const SDK_ORIGIN: &std::ffi::CStr = c"gnufjvqwynxmudpgrded.supabase.co";
+pub const ORIGIN: &str = std::str::from_utf8(SDK_ORIGIN.to_bytes()).unwrap();
 const REFRESH: &str = "/auth/v1/token?grant_type=refresh_token";
 const TICKET: &str = "/rest/v1/rpc/lobby_ticket";
 

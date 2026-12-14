@@ -81,14 +81,13 @@ fn token_value(encoded: &[u8]) -> io::Result<Scratch> {
     Ok(value)
 }
 
-pub(crate) fn hex_state(random: &[u8; 16]) -> [u8; 32] {
+pub(crate) fn hex_state(random: &[u8], state: &mut [u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut state = [0; 32];
+    assert_eq!(state.len(), random.len() * 2);
     for (i, b) in random.iter().copied().enumerate() {
         state[2 * i] = HEX[usize::from(b >> 4)];
         state[2 * i + 1] = HEX[usize::from(b & 15)];
     }
-    state
 }
 
 /// An owned worker keeps the SDK return block alive until the receiver has
@@ -101,11 +100,25 @@ pub struct WebReturn<'a> {
     pub url_length: usize,
 }
 
+impl WebReturn<'_> {
+    /// Local receipt metadata only. The SDK block may contain a live credential.
+    pub fn write_observation(&self, mut out: impl io::Write) -> io::Result<()> {
+        writeln!(
+            out,
+            "stage=web_return rc={:08x} exit={} callback={} url_len={}",
+            self.rc,
+            self.reason,
+            u8::from(self.rc == 0 && self.reason == 3),
+            self.url_length
+        )
+    }
+}
+
 pub struct Attempt {
     generation: u64,
     visit: Visit,
     deadline: Instant,
-    state: [u8; 32],
+    state: [u8; 48],
     port: u16,
 }
 impl Drop for Attempt {
@@ -124,6 +137,17 @@ impl Attempt {
     }
     pub fn callback_prefix(&self) -> String {
         format!("http://127.0.0.1:{}/callback", self.port)
+    }
+    pub fn launcher_url(&self) -> Scratch {
+        let port = self.port.to_string();
+        Scratch::concat(&[
+            b"https://account.opensmashultimate.com/launcher?port=",
+            port.as_bytes(),
+            b"&state=",
+            &self.state,
+            b"&provider=discord",
+            &[0],
+        ])
     }
     pub fn state(&self) -> &str {
         std::str::from_utf8(&self.state).unwrap()
@@ -172,6 +196,68 @@ pub struct Completion {
     session: Session,
 }
 
+impl Completion {
+    /// The trial stops after reading the two account objects. No lobby transport
+    /// is passed to this path. Recheck admission between requests.
+    pub fn trial_checks(
+        &mut self,
+        key: &[u8],
+        elapsed: u64,
+        unix: i64,
+        current: impl Fn() -> Option<(Visit, u64)>,
+        mut exchange: impl FnMut(TrialStep, &Scratch) -> io::Result<Response>,
+        mut checked: impl FnMut(TrialStep, bool) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for step in [TrialStep::Profile, TrialStep::Ticket] {
+            self.visit.check(
+                current()
+                    .filter(|(_, g)| *g == self.generation)
+                    .map(|s| s.0),
+                self.deadline,
+            )?;
+            let result = match step {
+                TrialStep::Profile => self
+                    .session
+                    .profile(key, elapsed, |q| exchange(step, q))
+                    .map(drop),
+                TrialStep::Ticket => self
+                    .session
+                    .ticket(key, elapsed, unix, |q| exchange(step, q))
+                    .map(|_| ()),
+                TrialStep::Refresh => unreachable!(),
+            };
+            let result = result.and_then(|_| {
+                self.visit.check(
+                    current()
+                        .filter(|(_, g)| *g == self.generation)
+                        .map(|s| s.0),
+                    self.deadline,
+                )
+            });
+            checked(step, result.is_ok())?;
+            result?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrialStep {
+    Refresh,
+    Profile,
+    Ticket,
+}
+
+impl TrialStep {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Refresh => "refresh",
+            Self::Profile => "profile",
+            Self::Ticket => "ticket",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Login {
     generation: u64,
@@ -199,13 +285,14 @@ impl Login {
     }
 
     /// Called with fresh SDK random bytes, after admission and closed-port preflight.
-    pub fn begin(&mut self, visit: Visit, port: u16, mut random: [u8; 16]) -> io::Result<Attempt> {
+    pub fn begin(&mut self, visit: Visit, port: u16, mut random: [u8; 24]) -> io::Result<Attempt> {
         self.sign_out();
         if port < 49152 {
             super::wipe(&mut random);
             return Err(invalid());
         }
-        let state = hex_state(&random);
+        let mut state = [0; 48];
+        hex_state(&random, &mut state);
         super::wipe(&mut random);
         Ok(Attempt {
             generation: self.generation,

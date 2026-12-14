@@ -94,9 +94,9 @@ pub(super) struct Editor {
     hosting: bool,
     private:bool,
     profile: Profile,
-    console_test: bool,
+    applet: Option<Action>,
     editing_account: bool,
-    login: crate::https::login::Login,
+    pub(super) trial: super::https_probe::Trial,
     account: Account,
     account_note: &'static str,
     ip: Option<Ipv4Addr>,
@@ -122,7 +122,7 @@ impl Editor {
             Ok(None) => (Account::default(), "Enter account details"),
             Err(_) => (Account::default(), "Check account file"),
         };
-        Self {visit:0,submitted:false,hosting:false,console_test:false,private:false,profile:Profile::Eden,editing_account:false,login:Default::default(),account,account_note,
+        Self {visit:0,submitted:false,hosting:false,applet:None,private:false,profile:Profile::Eden,editing_account:false,trial:Default::default(),account,account_note,
             ip:None,port:24872,password:String::new(),pending:None}
     }
     fn publish(&self, message: &'static str) {
@@ -204,12 +204,12 @@ impl Editor {
         erase(&mut self.password);
         self.visit = VISIT.load(Ordering::Acquire);
         self.submitted = false;
-        self.console_test=false;
+        self.applet=None;
         self.private=matches!(command,Command::PrivateHost(_)|Command::PrivateJoin(_));
         let (host, ip, port, password) = match command {
             Command::PrivateJoin(to)=>(false,Some(*to.ip()),to.port(),""),
             Command::PrivateHost(port)=>(true,None,port,""),
-            Command::ConsoleTest => unreachable!("dashboard entry only"),
+            Command::ConsoleTest | Command::SignIn => unreachable!("dashboard entry only"),
             Command::Leave => { dispatch(Command::Leave); return; }
             Command::Host(port, password) => (true, None, port, password),
             Command::Join(to, password) => (false, Some(*to.ip()), to.port(), password),
@@ -233,14 +233,14 @@ impl Editor {
         super::event(if in_list { "pending: re-enter local wireless" } else { "pending: enter local wireless" });
     }
     pub(super) fn service(&mut self, dispatch: impl FnOnce(Command<'_>,Profile)) {
-        self.login.release_closed_visit(super::local_scene::account_visit);
+        self.trial.service();
         let visit=VISIT.load(Ordering::Acquire);
         if self.visit!=visit { erase(&mut self.password); self.visit=visit;self.submitted=false;self.publish(""); }
         if self.submitted {
             if let Some(entered) = std::num::NonZeroU64::new(ENTERED.swap(0, Ordering::AcqRel)) {
                 if super::local_scene::MODE.permits(Some(entered)) && visit == VISIT.load(Ordering::Acquire) {
-                    if self.console_test {
-                        dispatch(Command::ConsoleTest,Profile::Eden);
+                    if let Some(action) = self.applet.take() {
+                        dispatch(if action==Action::SignIn {Command::SignIn} else {Command::ConsoleTest},Profile::Eden);
                     } else if self.private {
                         if self.hosting {dispatch(Command::PrivateHost(self.port), Profile::OpenSmash);}
                         else if let Some(ip)=self.ip {dispatch(Command::PrivateJoin(SocketAddrV4::new(ip,self.port)),Profile::OpenSmash);}
@@ -277,12 +277,12 @@ impl Editor {
                 self.publish(self.account_note);
             }
             n if n==Action::SignIn as u8 && self.editing_account => {
-                // The real account origin and applet launch await the operator's trial.
-                // restriction: OFFICIAL-OFFLINE
-                self.publish(if self.login.signed_in() {"Signed in"} else {"Browser sign-in unavailable"});
+                self.applet=Some(Action::SignIn);
+                self.submitted=true;
+                SUBMITTED.store(visit,Ordering::Release);
             }
             n if n==Action::SignOut as u8 && self.editing_account => {
-                self.login.sign_out();
+                self.trial.sign_out();
                 erase(&mut self.account.password);
                 self.account_note="Signed out";
                 self.publish(self.account_note);
@@ -297,11 +297,11 @@ impl Editor {
             n if n==Action::Port as u8 =>self.edit(Field::Port),
             n if n==Action::Password as u8 =>self.edit(Field::Password),
             n if n==Action::ConsoleTest as u8 => {
-                self.console_test=true; self.submitted=true;
+                self.applet=Some(Action::ConsoleTest); self.submitted=true;
                 SUBMITTED.store(visit,Ordering::Release);
             }
             n if n==Action::Submit as u8 => {
-                self.console_test=false;
+                self.applet=None;
                 if !self.hosting && self.ip.is_none() {self.publish("Enter an IPv4 address");return;}
                 room_status::publish(room_status::Status::Pending);
                 self.submitted=true;

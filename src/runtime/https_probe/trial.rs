@@ -1,0 +1,192 @@
+//! Operator-only real account trial. The room worker owns the visit and the
+//! authenticated session. Only this applet job may block on the browser/TLS.
+use super::{current, sdk, web, Attempt, BUSY};
+use crate::https::{
+    self,
+    login::{Completion, Login, TrialStep},
+    official, Response, Scratch, Visit,
+};
+use std::{
+    fs::File,
+    io::{self, Write},
+    net::SocketAddrV4,
+    sync::atomic::{AtomicU64, Ordering},
+    thread::JoinHandle,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+const FILE: &str = "sd:/ultimate/smash-switch-connect/login-trial.txt";
+static SERIAL: AtomicU64 = AtomicU64::new(1);
+pub(super) fn valid(serial: u64) -> bool {
+    serial == SERIAL.load(Ordering::Acquire)
+}
+
+#[derive(Default)]
+pub(in crate::runtime) struct Trial {
+    login: Login,
+    job: Option<JoinHandle<io::Result<Completion>>>,
+    message: Option<&'static str>,
+}
+impl Trial {
+    pub(in crate::runtime) fn message(&self) -> &'static str {
+        self.message.unwrap_or("Opening sign-in")
+    }
+    pub(in crate::runtime) fn sign_out(&mut self) {
+        SERIAL.fetch_add(1, Ordering::AcqRel);
+        self.login.sign_out();
+        self.message = Some("Signed out");
+    }
+    pub(in crate::runtime) fn service(&mut self) {
+        let was = self.login.signed_in();
+        self.login.release_closed_visit(current);
+        if was && !self.login.signed_in() {
+            self.message = Some("Signed out");
+        }
+        if self.job.as_ref().is_some_and(|job| job.is_finished()) {
+            let outcome = self.job.take().unwrap().join().ok().and_then(Result::ok);
+            let ok = outcome.is_some_and(|grant| self.login.install(grant, current()).is_ok());
+            self.message = Some(if ok {
+                "Signed in · trial complete"
+            } else {
+                "Sign-in trial ended"
+            });
+        }
+    }
+    pub(in crate::runtime) fn start(&mut self) {
+        let Some(visit) = current() else { return };
+        if self.job.is_some() || BUSY.swap(true, Ordering::AcqRel) {
+            self.message = Some("Applet already active");
+            return;
+        }
+        let mut random = [0u8; 26];
+        unsafe { skyline::nn::os::GenerateRandomBytes(random.as_mut_ptr().cast(), random.len()) };
+        let port = 49152 + (u16::from_le_bytes([random[24], random[25]]) & 0x3fff);
+        let attempt = self
+            .login
+            .begin(visit, port, *random.first_chunk().unwrap());
+        https::wipe(&mut random);
+        let (_, generation) = self.login.scope(Some(visit)).unwrap();
+        let serial = SERIAL.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let job = std::thread::Builder::new()
+            .name("ssc-account-trial".into())
+            .stack_size(96 * 1024)
+            .spawn(move || {
+                let result = attempt.and_then(|a| run(a, visit, port, generation, serial));
+                BUSY.store(false, Ordering::Release);
+                result
+            });
+        match job {
+            Ok(handle) => {
+                self.job = Some(handle);
+                self.message = Some("Signing in…");
+            }
+            Err(_) => {
+                BUSY.store(false, Ordering::Release);
+                self.message = Some("Sign-in job failed");
+            }
+        }
+    }
+}
+
+// Only literals and bounded numeric observations reach the trial file. Commit
+// each stage before crossing the applet/service boundary in case Smash exits.
+fn row(mut file: &File, args: std::fmt::Arguments<'_>) -> io::Result<()> {
+    writeln!(file, "{args}")?;
+    file.sync_all()
+}
+
+fn request(visit: Visit, serial: u64, q: &Scratch) -> io::Result<Response> {
+    // Same pinned host for DNS, TLS SNI/verification and the HTTP Host header.
+    let host = official::SDK_ORIGIN;
+    let mut a = Attempt::new(visit, 12);
+    a.trial_serial = Some(serial);
+    let ip = sdk::resolve(&a, host)?;
+    sdk::exchange(&mut a, SocketAddrV4::new(ip, 443), host, |stream| {
+        stream.send(q.bytes())?;
+        https::response(stream)
+    })
+}
+
+fn run(
+    a: https::login::Attempt,
+    visit: Visit,
+    port: u16,
+    generation: u64,
+    serial: u64,
+) -> io::Result<Completion> {
+    let log = File::create(FILE)?;
+    row(&log, format_args!("stage=visit"))?;
+    let mut web_attempt = Attempt::new(visit, 600);
+    web_attempt.trial_serial = Some(serial);
+    web_attempt.check()?;
+    if !sdk::closed_callback_port(port) {
+        row(&log, format_args!("stage=port closed=0"))?;
+        return Err(io::ErrorKind::AddrInUse.into());
+    }
+    let scope = || current().filter(|_| valid(serial)).map(|v| (v, generation));
+    let started = Instant::now();
+    let launch = a.launcher_url();
+    let prefix = format!("{}\0", a.callback_prefix());
+    row(
+        &log,
+        format_args!("stage=browser origin=account.opensmashultimate.com"),
+    )?;
+    let exchange = |step: TrialStep, q: &Scratch| {
+        row(
+            &log,
+            format_args!("stage={} origin={}", step.name(), official::ORIGIN),
+        )?;
+        let result = request(visit, serial, q);
+        row(
+            &log,
+            format_args!(
+                "stage={} http={}",
+                step.name(),
+                result.as_ref().map_or(0, |r| r.status)
+            ),
+        )?;
+        result
+    };
+    let grant = web::page(&web_attempt, launch.bytes(), prefix.as_bytes(), |ret| {
+        ret.write_observation(&log)?;
+        log.sync_all()?;
+        let mut validated = false;
+        let result = a.exchange(
+            ret,
+            scope,
+            official::PUBLIC_CLIENT_KEY,
+            started.elapsed().as_secs(),
+            |q| {
+                validated = true;
+                row(&log, format_args!("stage=callback valid=1"))?;
+                exchange(TrialStep::Refresh, q)
+            },
+        );
+        if !validated {
+            row(&log, format_args!("stage=callback valid=0"))?;
+        }
+        if validated {
+            row(
+                &log,
+                format_args!("stage=refresh ok={}", u8::from(result.is_ok())),
+            )?;
+        }
+        result
+    })?;
+    let mut grant = grant?;
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| io::ErrorKind::InvalidData)?
+        .as_secs();
+    grant.trial_checks(
+        official::PUBLIC_CLIENT_KEY,
+        started.elapsed().as_secs(),
+        i64::try_from(unix).map_err(|_| io::ErrorKind::InvalidData)?,
+        scope,
+        exchange,
+        |s, ok| row(&log, format_args!("stage={} ok={}", s.name(), u8::from(ok))),
+    )?;
+    web_attempt.check()?;
+    row(&log, format_args!("stage=complete"))?;
+    Ok(grant)
+}

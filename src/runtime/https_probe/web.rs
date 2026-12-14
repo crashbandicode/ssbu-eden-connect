@@ -40,6 +40,52 @@ impl Outcome {
     }
 }
 
+pub(super) fn page<T>(
+    a: &Attempt,
+    launch: &[u8],
+    prefix: &[u8],
+    receive: impl FnOnce(crate::https::login::WebReturn<'_>) -> T,
+) -> std::io::Result<T> {
+    let c_string = |bytes| {
+        std::ffi::CStr::from_bytes_with_nul(bytes).map_err(|_| std::io::ErrorKind::InvalidInput)
+    };
+    let launch = c_string(launch)?;
+    let prefix = c_string(prefix)?;
+    a.check()?;
+    let mut arg = WebData([0; 0x2000]);
+    let mut result = WebData([0; 0x2000]);
+    unsafe {
+        construct(&mut arg, launch.as_ptr().cast());
+        callback(&mut arg, prefix.as_ptr().cast());
+        construct_result(&mut result);
+    }
+    a.check()?;
+    let rc = unsafe { show(&mut result, &arg) };
+    let exit = if rc == 0 {
+        unsafe { reason(&result) }
+    } else {
+        -1
+    };
+    let (url_offset, url_length) = if exit == 3 {
+        let ptr = unsafe { url_ptr(&result) };
+        (
+            (ptr as usize)
+                .checked_sub(result.0.as_ptr() as usize)
+                .unwrap_or(usize::MAX),
+            unsafe { url_size(&result) },
+        )
+    } else {
+        (usize::MAX, 0)
+    };
+    Ok(receive(crate::https::login::WebReturn {
+        rc,
+        reason: exit,
+        block: &result.0,
+        url_offset,
+        url_length,
+    }))
+}
+
 pub(super) fn run(a: &Attempt) -> Outcome {
     let mut out = Outcome {
         rc: u32::MAX,
@@ -58,7 +104,8 @@ pub(super) fn run(a: &Attempt) -> Outcome {
         wipe(&mut random);
         return out;
     }
-    let mut state = crate::https::login::hex_state(random.first_chunk().unwrap());
+    let mut state = [0; 32];
+    crate::https::login::hex_state(&random[..16], &mut state);
     wipe(&mut random);
     // These heap buffers and the two SDK 0x2000-byte argument/result blocks
     // belong to the one applet job through its synchronous return.
@@ -71,33 +118,18 @@ pub(super) fn run(a: &Attempt) -> Outcome {
     .unwrap();
     let mut launch = launch.into_bytes();
     let prefix = format!("http://127.0.0.1:{port}/callback\0");
-    let mut arg = WebData([0; 0x2000]);
-    let mut result = WebData([0; 0x2000]);
-    unsafe {
-        construct(&mut arg, launch.as_ptr());
-        callback(&mut arg, prefix.as_ptr());
-    }
-    wipe(&mut launch);
-    if a.check().is_ok() {
-        out.rc = unsafe {
-            construct_result(&mut result);
-            show(&mut result, &arg)
-        };
-        if out.rc == 0 {
-            out.exit = unsafe { reason(&result) };
-            if out.exit == 3 && a.check().is_ok() {
-                let ptr = unsafe { url_ptr(&result) };
-                let len = unsafe { url_size(&result) };
-                let url = (ptr as usize)
-                    .checked_sub(result.0.as_ptr() as usize)
-                    .and_then(|offset| console_fixture::last_url(&result.0, offset, len));
-                if let Some(url) = url {
-                    out.checked =
-                        console_fixture::check(url, &prefix.as_bytes()[..prefix.len() - 1], &state);
-                }
+    let _ = page(a, &launch, prefix.as_bytes(), |ret| {
+        out.rc = ret.rc;
+        out.exit = ret.reason;
+        if ret.rc == 0 && ret.reason == 3 && a.check().is_ok() {
+            if let Some(url) = console_fixture::last_url(ret.block, ret.url_offset, ret.url_length)
+            {
+                out.checked =
+                    console_fixture::check(url, &prefix.as_bytes()[..prefix.len() - 1], &state);
             }
         }
-    }
+    });
+    wipe(&mut launch);
     wipe(&mut state);
     out
 }
