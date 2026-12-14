@@ -567,6 +567,11 @@ impl Connection {
         super::relay_address(peer) && peer != ip && (r.broadcast || *r.to.ip() == ip)
     }
 
+    pub(super) fn has_peer(&self, ip: Ipv4Addr) -> bool {
+        super::relay_address(ip) && self.lobby.as_ref().is_some_and(|lobby|
+            ip != lobby.assigned && lobby.peers.iter().any(|(peer, _)| *peer == ip))
+    }
+
     pub fn admitted(&self) -> bool {
         self.lobby.is_some()
     }

@@ -227,3 +227,86 @@ fn retired_admission_cannot_write_or_reopen_a_tunnel() {
         .is_err());
     assert!(relay.streams.is_empty());
 }
+
+#[test]
+fn pia_datagrams_preserve_endpoints_and_retire_with_membership() {
+    use crate::proxy::Route;
+    let mut relay = session::<Cursor<Vec<u8>>>();
+    welcome(&mut relay);
+    confirm(&mut relay);
+    let mode = OnlineMode::Internal(visit(2));
+    let own = SocketAddrV4::new(Ipv4Addr::new(10, 13, 0, 5), 24567);
+    let peer = SocketAddrV4::new(Ipv4Addr::new(10, 13, 0, 6), 24568);
+    let nat = SocketAddrV4::new(GAME_SERVICE, 10025);
+    let mut scratch = [0; 64];
+    let route = |from, to| Route {
+        from,
+        to,
+        broadcast: false,
+    };
+    let mut members = vec![0; 41];
+    members[..5].copy_from_slice(b"SN\x02\x07\x01");
+    members[5..9].copy_from_slice(&peer.ip().octets());
+    let already_sent =
+        |_: SocketAddrV4, _: &[u8]| -> io::Result<()> { panic!("unexpected UDP write") };
+    assert!(relay
+        .send_datagram(
+            mode,
+            4,
+            route(own, peer),
+            b"data",
+            &mut scratch,
+            already_sent
+        )
+        .is_err());
+    relay.receive(mode, 4, endpoint(), &members).unwrap();
+    for target in [nat, peer] {
+        relay
+            .send_datagram(
+                mode,
+                5,
+                route(own, target),
+                b"data",
+                &mut scratch,
+                |physical, wire| {
+                    assert_eq!(physical, endpoint());
+                    assert_eq!(
+                        super::super::read_data(wire),
+                        Some((route(own, target), &b"data"[..]))
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+    assert!(relay
+        .send_datagram(mode, 5, route(peer, nat), b"x", &mut scratch, already_sent)
+        .is_err());
+    let alt_nat = SocketAddrV4::new(Ipv4Addr::new(10, 13, 255, 254), 10125);
+    for from in [peer, alt_nat] {
+        let n = super::super::data(route(from, own), b"reply", &mut scratch).unwrap();
+        assert_eq!(
+            relay.receive_datagram(mode, 6, endpoint(), &scratch[..n]),
+            Some((route(from, own), &b"reply"[..]))
+        );
+        assert!(relay
+            .receive_datagram(mode, 6, peer, &scratch[..n])
+            .is_none());
+    }
+    relay
+        .receive(mode, 7, endpoint(), b"SN\x02\x07\x00")
+        .unwrap();
+    assert!(relay
+        .send_datagram(mode, 8, route(own, peer), b"x", &mut scratch, already_sent)
+        .is_err());
+    assert!(relay
+        .send_datagram(
+            OnlineMode::Nintendo,
+            8,
+            route(own, nat),
+            b"x",
+            &mut scratch,
+            already_sent
+        )
+        .is_err());
+}

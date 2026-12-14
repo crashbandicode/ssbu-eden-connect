@@ -241,5 +241,7 @@ impl<S: Read + Write> NativeRelay<S> {
     }
 }
 
+mod datagrams;
+
 #[cfg(test)]
 mod tests;
