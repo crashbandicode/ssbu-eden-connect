@@ -16,53 +16,27 @@ impl Callback {
     }
 }
 
-/// The SDK returns a pointer to TLV 2's payload and a separate TLV 3 length
-/// which includes the terminating NUL. The preceding eight bytes are its TLV header.
-pub(crate) fn last_url(result: &[u8], offset: usize, reported: usize) -> Option<&[u8]> {
-    let header = result.get(offset.checked_sub(8)?..offset)?;
-    let capacity = usize::from(u16::from_le_bytes([header[2], header[3]]));
-    let field = result.get(offset..)?.get(..capacity)?;
-    let url = field.get(..reported)?.strip_suffix(&[0])?;
-    (!url.contains(&0)).then_some(url)
-}
+pub(crate) use crate::https::login::last_url;
 
 pub(crate) fn check(url: &[u8], target: &[u8], state: &[u8; 32]) -> Callback {
     let mut result = Callback {
         url_len: url.len(),
-        ..Default::default()
+        ..Callback::default()
     };
-    let Some((base, query)) = url
-        .iter()
-        .position(|&c| c == b'?')
-        .map(|i| (&url[..i], &url[i + 1..]))
-    else {
-        return result;
-    };
-    result.target_ok = base == target;
-    let (mut got_state, mut got_marker) = (false, false);
-    for item in query.split(|&c| c == b'&') {
-        if let Some(value) = item.strip_prefix(b"state=") {
-            if got_state {
-                return result;
-            }
-            got_state = true;
-            result.state_len = value.len();
-            result.state_ok = value == state;
-        } else if let Some(value) = item.strip_prefix(b"refresh_token=") {
-            if got_marker {
-                return result;
-            }
-            got_marker = true;
-            result.marker_len = value.len();
-            result.marker_ok = value.strip_prefix(b"fixture-").is_some_and(|marker| {
-                marker.len() == 6 * state.len()
-                    && marker.chunks_exact(state.len()).all(|chunk| chunk == state)
-            });
-        } else {
-            return result;
-        }
+    let fields = crate::https::login::callback_fields(url);
+    result.target_ok = fields.target == Some(target);
+    if let Some(nonce) = fields.state {
+        result.state_len = nonce.len();
+        result.state_ok = nonce == state;
     }
-    result.complete = got_state && got_marker && !url.contains(&b'#') && !url.contains(&0);
+    if let Some(token) = fields.token {
+        result.marker_len = token.len();
+        result.marker_ok = token.strip_prefix(b"fixture-").is_some_and(|marker| {
+            marker.len() == 6 * state.len()
+                && marker.chunks_exact(state.len()).all(|chunk| chunk == state)
+        });
+    }
+    result.complete = fields.complete;
     result
 }
 

@@ -1,0 +1,215 @@
+use super::*;
+use crate::https::response;
+use std::num::NonZeroU64;
+
+fn visit(n: u64) -> Visit {
+    Visit {
+        scene: NonZeroU64::new(n).unwrap(),
+        admission: NonZeroU64::new(1).unwrap(),
+    }
+}
+const KEY: &[u8] = b"synthetic-public";
+const GRANT: &str = r#"{"access_token":"first","refresh_token":"replacement","expires_in":120,"user":{"id":"synthetic"}}"#;
+fn reply(code: u16, body: &str) -> io::Result<Response> {
+    let wire=format!("HTTP/1.1 {code} fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",body.len());
+    response(wire.as_bytes())
+}
+fn target(a: &Attempt) -> String {
+    format!(
+        "{}?state={}&refresh_token=x%2By%3Dz",
+        a.callback_prefix(),
+        a.state()
+    )
+}
+fn block(raw: &str) -> Vec<u8> {
+    let len = raw.len() + 1;
+    let mut out = vec![2, 0, 0, 0, 0, 0, 0, 0];
+    out[2..4].copy_from_slice(&(len as u16).to_le_bytes());
+    out.extend_from_slice(raw.as_bytes());
+    out.push(0);
+    out
+}
+fn returned(block: &[u8]) -> WebReturn<'_> {
+    WebReturn {
+        rc: 0,
+        reason: 3,
+        block,
+        url_offset: 8,
+        url_length: block.len() - 8,
+    }
+}
+
+#[test]
+fn callback_refresh_rotation_and_sign_out() {
+    let mut login = Login::default();
+    let current = Some(visit(1));
+    let a = login.begin(visit(1), 53211, [0xa1; 16]).unwrap();
+    let b = block(&target(&a));
+    let completion = a
+        .exchange(
+            returned(&b),
+            || login.scope(current),
+            KEY,
+            10,
+            |q| {
+                let request = std::str::from_utf8(q.bytes()).unwrap();
+                assert!(request
+                    .starts_with("POST /auth/v1/token?grant_type=refresh_token HTTP/1.1\r\n"));
+                assert!(request.ends_with(r#"{"refresh_token":"x+y=z"}"#));
+                reply(200, GRANT)
+            },
+        )
+        .unwrap();
+    assert!(!login.signed_in());
+    login.install(completion, current).unwrap();
+    assert!(login.signed_in());
+    login
+        .renew(69, || current, KEY, |_| panic!("early renewal"))
+        .unwrap();
+    login
+        .renew(
+            70,
+            || current,
+            KEY,
+            |q| {
+                assert!(q.bytes().ends_with(br#"{"refresh_token":"replacement"}"#));
+                reply(200, &GRANT.replace("replacement", "rotated"))
+            },
+        )
+        .unwrap();
+    assert!(login
+        .renew(
+            130,
+            || current,
+            KEY,
+            |q| {
+                assert!(q.bytes().ends_with(br#"{"refresh_token":"rotated"}"#));
+                reply(401, "{}")
+            }
+        )
+        .is_err());
+    assert!(!login.signed_in());
+    let a = login.begin(visit(1), 53211, [17; 16]).unwrap();
+    let b = block(&target(&a));
+    let c = a
+        .exchange(
+            returned(&b),
+            || login.scope(current),
+            KEY,
+            10,
+            |_| reply(200, GRANT),
+        )
+        .unwrap();
+    login.install(c, current).unwrap();
+    login.sign_out();
+    assert!(!login.signed_in());
+    assert!(login
+        .renew(200, || current, KEY, |_| panic!("signed out"))
+        .is_err());
+}
+
+#[test]
+fn callback_mismatches_never_exchange() {
+    let mut login = Login::default();
+    let a = login.begin(visit(1), 53211, [0xa1; 16]).unwrap();
+    let url = target(&a);
+    let cases = [
+        url.replace("53211", "53212"),
+        url.replace("127.0.0.1", "localhost"),
+        url.replace("127.0.0.1", "127.0.0.1@192.0.2.8"),
+        url.replace("http:", "https:"),
+        url.replace("/callback?", "/callback/?"),
+        url.replace(a.state(), "wrong"),
+        format!("{url}&state={}", a.state()),
+        format!("{url}&refresh_token=x"),
+        format!("{url}#fragment"),
+        format!("{url}&foo=bar"),
+        url.replace("x%2By%3Dz", ""),
+        url.replace("x%2By%3Dz", "%zz"),
+        url.replace("x%2By%3Dz", "%00"),
+        url.replace("x%2By%3Dz", "%"),
+        url.replace("refresh_token=", "error="),
+    ];
+    for bad in cases {
+        let a = login.begin(visit(1), 53211, [0xa1; 16]).unwrap();
+        assert!(a
+            .exchange(
+                returned(&block(&bad)),
+                || login.scope(Some(visit(1))),
+                KEY,
+                0,
+                |_| panic!("invalid callback")
+            )
+            .is_err());
+    }
+    for i in 0..6 {
+        let a = login.begin(visit(1), 53211, [0xa1; 16]).unwrap();
+        let mut b = block(&url);
+        if i == 0 {
+            b[0] = 3;
+        }
+        if i == 1 {
+            *b.last_mut().unwrap() = 1;
+        }
+        let mut ret = returned(&b);
+        match i {
+            2 => ret.rc = 1,
+            3 => ret.reason = 2,
+            4 => ret.url_offset = usize::MAX,
+            5 => ret.url_length -= 1,
+            _ => (),
+        }
+        assert!(a
+            .exchange(
+                ret,
+                || login.scope(Some(visit(1))),
+                KEY,
+                0,
+                |_| panic!("bad SDK return")
+            )
+            .is_err());
+    }
+    assert!(!login.signed_in());
+}
+
+#[test]
+fn late_and_cancelled_results_cannot_sign_in() {
+    let mut login = Login::default();
+    let current = Some(visit(1));
+    for i in 0..4 {
+        let mut a = login.begin(visit(1), 53211, [2; 16]).unwrap();
+        let b = block(&target(&a));
+        let mut now = current;
+        match i {
+            0 => login.sign_out(),
+            1 => {
+                login.begin(visit(1), 53212, [3; 16]).unwrap();
+            }
+            2 => a.deadline = Instant::now(),
+            _ => now = Some(visit(2)),
+        }
+        assert!(a
+            .exchange(
+                returned(&b),
+                || login.scope(now),
+                KEY,
+                0,
+                |_| panic!("expired/revoked")
+            )
+            .is_err());
+    }
+    let a = login.begin(visit(1), 53211, [2; 16]).unwrap();
+    let b = block(&target(&a));
+    let c = a
+        .exchange(
+            returned(&b),
+            || login.scope(current),
+            KEY,
+            0,
+            |_| reply(200, GRANT),
+        )
+        .unwrap();
+    login.sign_out();
+    assert!(login.install(c, current).is_err());
+    assert!(!login.signed_in());
+}

@@ -134,7 +134,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
         show(status,on_form);
         if on_form {paint_text(status,match nav.page {
             Page::Menu => std::str::from_utf8(&test_line).unwrap(),
-            Page::Account => "Local only · sign-in pending",
+            Page::Account => "Local account",
             _ => "Not connected",
         },false);}
     }
@@ -149,8 +149,9 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             (Page::PrivateJoin,1)=>if labels.message.is_empty(){"Join private host"}else{labels.message},
             (Page::PrivateHost,1)=>"Host for OpenSmash",(Page::PrivateJoin,4)=>"Join",(Page::PrivateHost,4)=>"Host",
             (Page::Account,1)=>if labels.message.is_empty() {"Account"} else {labels.message},
-            (Page::Account,2)=>if labels.email_set {"Email · set"} else {"Email"},
-            (Page::Account,3)=>if labels.account_password_set {"Password · set"} else {"Password"},
+            (Page::Account,2)=>"Sign in",(Page::Account,3)=>"Sign out",
+            (Page::Account,4)=>if labels.email_set {"Email · set"} else {"Email"},
+            (Page::Account,5)=>if labels.account_password_set {"Password · set"} else {"Password"},
             (Page::Join|Page::Host,1) if !labels.message.is_empty()=>labels.message,
             (Page::Join,1)=>"Join Eden room",(Page::Host,1)=>"Host Eden room",
             (Page::Join|Page::PrivateJoin,2) if labels.address[0]==0=>"Host IP\nnot set",
@@ -271,7 +272,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         stock=false;
         decided.write(-1);
         let first=usize::from(matches!(nav.page,Page::Host|Page::PrivateHost));
-        let last=match nav.page {Page::Menu|Page::Host|Page::Join=>4,Page::Account=>1,Page::Private=>crate::form_input::PRIVATE_ACTIONS.len()-1,Page::PrivateHost|Page::PrivateJoin=>2,_=>3};
+        let last=match nav.page {Page::Menu|Page::Host|Page::Join=>4,Page::Account=>crate::form_input::ACCOUNT_ACTIONS.len()-1,Page::Private=>crate::form_input::PRIVATE_ACTIONS.len()-1,Page::PrivateHost|Page::PrivateJoin=>2,_=>3};
         if edge&UP!=0 {nav.index=nav.index.saturating_sub(1).max(first);}
         if edge&DOWN!=0 {nav.index=(nav.index+1).min(last);}
         if matches!(nav.page,Page::Host|Page::Join) && nav.index==3 && edge&(LEFT|RIGHT)!=0 {
@@ -306,7 +307,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
                     editor::request(crate::form_input::ROOM_FIELDS[nav.index]);
                 }
                 Page::Account=>{
-                    editor::request(if nav.index==0 {Action::Email} else {Action::AccountPassword});
+                    editor::request(crate::form_input::ACCOUNT_ACTIONS[nav.index]);
                 }
                 _=>(),
             }

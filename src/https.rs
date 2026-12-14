@@ -2,6 +2,7 @@
 use std::io::{self, Read, Write};
 
 pub mod json;
+pub mod login;
 pub mod official;
 #[cfg(test)]
 mod tests;

@@ -74,9 +74,13 @@ impl Session {
     /// serializes rotation and prevents overlapping replies from reinstalling old tokens.
     pub fn from_refresh(value: &[u8]) -> io::Result<Self> {
         token(value)?;
+        Self::from_owned_refresh(Scratch::concat(&[value]))
+    }
+    pub(super) fn from_owned_refresh(refresh: Scratch) -> io::Result<Self> {
+        token(refresh.bytes())?;
         Ok(Self {
             tokens: Some(Tokens {
-                refresh: Scratch::concat(&[value]),
+                refresh,
                 grant: None,
             }),
             ticket: None,

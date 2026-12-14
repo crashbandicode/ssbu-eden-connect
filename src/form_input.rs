@@ -13,7 +13,9 @@ impl Page {
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
-pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, ConsoleTest }
+pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, ConsoleTest, SignIn, SignOut }
+
+pub(crate) const ACCOUNT_ACTIONS: [Action; 4] = [Action::SignIn, Action::SignOut, Action::Email, Action::AccountPassword];
 
 pub(crate) const PRIVATE_ACTIONS: [Action; 2] = [Action::PrivateJoin, Action::PrivateHost];
 
@@ -59,6 +61,16 @@ impl FormRequests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn account_menu_sign_in_and_out() {
+        assert!(matches!(ACCOUNT_ACTIONS, [Action::SignIn,Action::SignOut,Action::Email,Action::AccountPassword]));
+        let requests=FormRequests::new();
+        for action in ACCOUNT_ACTIONS[..2].iter().copied() {
+            assert!(requests.post(1,action));
+            assert_eq!(requests.take(),Some((1,action as u8)));
+            assert!(!requests.keyboard_owns_input(0));
+        }
+    }
     #[test]
     fn official_row_is_disabled() {
         assert_eq!(PRIVATE_ACTIONS.len(), 2);

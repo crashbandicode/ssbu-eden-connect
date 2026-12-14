@@ -96,6 +96,7 @@ pub(super) struct Editor {
     profile: Profile,
     console_test: bool,
     editing_account: bool,
+    login: crate::https::login::Login,
     account: Account,
     account_note: &'static str,
     ip: Option<Ipv4Addr>,
@@ -121,7 +122,7 @@ impl Editor {
             Ok(None) => (Account::default(), "Enter account details"),
             Err(_) => (Account::default(), "Check account file"),
         };
-        Self {visit:0,submitted:false,hosting:false,console_test:false,private:false,profile:Profile::Eden,editing_account:false,account,account_note,
+        Self {visit:0,submitted:false,hosting:false,console_test:false,private:false,profile:Profile::Eden,editing_account:false,login:Default::default(),account,account_note,
             ip:None,port:24872,password:String::new(),pending:None}
     }
     fn publish(&self, message: &'static str) {
@@ -272,6 +273,16 @@ impl Editor {
             n if n==Action::AccountForm as u8 => {
                 erase(&mut self.password);
                 self.editing_account=true;
+                self.publish(self.account_note);
+            }
+            n if n==Action::SignIn as u8 && self.editing_account => {
+                // The real account origin and applet launch await the operator's trial.
+                self.publish(if self.login.signed_in() {"Signed in"} else {"Browser sign-in pending"});
+            }
+            n if n==Action::SignOut as u8 && self.editing_account => {
+                self.login.sign_out();
+                erase(&mut self.account.password);
+                self.account_note="Signed out";
                 self.publish(self.account_note);
             }
             n if n==Action::Email as u8 && self.editing_account => self.edit(Field::Email),
