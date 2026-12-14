@@ -132,7 +132,7 @@ fn run(visit: Visit) -> io::Result<()> {
             } else {
                 rejected && a.written == 0
             };
-        let rc = if a.handshake_ok {
+        let rc = if result.is_ok() {
             0
         } else if a.connected {
             raw.unwrap_or(u32::MAX)
