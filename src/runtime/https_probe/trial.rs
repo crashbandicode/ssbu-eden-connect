@@ -3,7 +3,7 @@
 use super::{current, sdk, web, Attempt, BUSY};
 use crate::https::{
     self,
-    login::{Completion, Login, Provider},
+    login::{Completion, Credential, Login, Provider},
     official, Response, Scratch, Visit,
 };
 use std::{
@@ -205,6 +205,8 @@ fn run(
         // cancels the attempt before the game can publish a room.
         web_attempt.check()?;
         let authorize = launch.bytes().strip_suffix(&[0]).ok_or(io::ErrorKind::InvalidData)?;
+        let email = a.email_url();
+        let email = email.bytes().strip_suffix(&[0]).ok_or(io::ErrorKind::InvalidData)?;
         let mut seed = [0; 4];
         crate::entropy::fill(&mut seed)?;
         let mut path = https::lan_page::short_path(&seed);
@@ -212,8 +214,8 @@ fn run(
         let addr = SocketAddrV4::new(lan, port);
         let returned = sdk::listen(addr).and_then(|listener| {
             https::lan_page::receive(
-                addr, listener, std::str::from_utf8(&path).unwrap(), authorize,
-                || web_attempt.check(), set_line, |raw| a.discord_return_code(raw),
+                addr, listener, std::str::from_utf8(&path).unwrap(), [authorize, email],
+                || web_attempt.check(), set_line, |raw| a.pasted_return(raw),
             )
         });
         https::wipe(&mut path);
@@ -225,18 +227,23 @@ fn run(
         web::page(&web_attempt, launch.bytes(), prefix.as_bytes(), |ret| {
             ret.write_observation(&log)?;
             log.sync_all()?;
-            a.discord_return_code(ret.callback()?)
+            a.discord_return_code(ret.callback()?).map(Credential::Code)
         })?
     };
     row(&log, format_args!("stage=callback valid={} elapsed={}", u8::from(returned.is_ok()), started.elapsed().as_secs()))?;
-    let code = returned?;
-    let bytes = code.bytes();
-    row(&log, format_args!("stage=code len={} lower={} upper={} digit={} symbol={}", bytes.len(),
-        u8::from(bytes.iter().any(u8::is_ascii_lowercase)), u8::from(bytes.iter().any(u8::is_ascii_uppercase)),
-        u8::from(bytes.iter().any(u8::is_ascii_digit)), u8::from(bytes.iter().any(u8::is_ascii_punctuation))))?;
-    let grant = a.redeem_code(&code, scope, official::PUBLIC_CLIENT_KEY, started.elapsed().as_secs(), |q| exchange("pkce", q));
-    drop(code);
-    row(&log, format_args!("stage=pkce ok={}", u8::from(grant.is_ok())))?;
+    let credential = returned?;
+    let stage = match &credential {
+        Credential::Code(code) => {
+            let bytes = code.bytes();
+            row(&log, format_args!("stage=code len={} lower={} upper={} digit={} symbol={}", bytes.len(),
+                u8::from(bytes.iter().any(u8::is_ascii_lowercase)), u8::from(bytes.iter().any(u8::is_ascii_uppercase)),
+                u8::from(bytes.iter().any(u8::is_ascii_digit)), u8::from(bytes.iter().any(u8::is_ascii_punctuation))))?;
+            "pkce"
+        }
+        Credential::Refresh(_) => "refresh",
+    };
+    let grant = a.redeem(credential, scope, official::PUBLIC_CLIENT_KEY, started.elapsed().as_secs(), |q| exchange(stage, q));
+    row(&log, format_args!("stage={stage} ok={}", u8::from(grant.is_ok())))?;
     let mut grant = grant?;
     // Switch std::SystemTime::now discards the SDK result and can return the epoch.
     let mut unix = skyline::nn::time::PosixTime::default();

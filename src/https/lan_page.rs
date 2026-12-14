@@ -1,4 +1,4 @@
-//! One manually submitted Discord return on an owned Local Wireless visit.
+//! One manually submitted sign-in return on an owned Local Wireless visit.
 use super::{field, invalid, Input, Scratch, HEAD_LIMIT};
 use std::{
     io::{self, Read, Write},
@@ -9,7 +9,8 @@ use std::{
 
 const RECEIVED: &[u8] = "HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nReceived — return to the Switch.".as_bytes();
 const FORM: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>Switch sign-in</title><h1>Switch sign-in</h1><p>Use your trusted Wi-Fi. <a target=_blank rel='noopener noreferrer' href='";
-const END: &[u8] = b"'>Open Discord sign-in</a> in another tab. When the loopback page fails, copy its complete address. Return here and paste it once.</p><form method=post enctype='text/plain' autocomplete=off><label>Return address <input name=result type=password required autocomplete=off></label> <button>Send to Switch</button></form>";
+const EMAIL: &[u8] = b"'>Discord</a> or <a target=_blank rel='noopener noreferrer' href='";
+const END: &[u8] = b"'>Email</a>. The Email return address contains a sign-in token. Do not share it. When the loopback page fails, copy its complete address. Return here and paste it once.</p><form method=post enctype='text/plain' autocomplete=off><label>Return address <input name=result type=password required autocomplete=off></label> <button>Send to Switch</button></form>";
 
 // Sixteen distinct lowercase letters. Four independent csrng bytes encode
 // eight characters without modulo bias or a transcription-sensitive digit.
@@ -137,15 +138,15 @@ impl<S: Write, F: Fn() -> io::Result<()>> Write for Client<S, F> {
 
 /// The caller supplies its confirmed LAN interface, a fresh port and the public
 /// start URL already built by the direct path. No DNS, TLS or account API here.
-pub(crate) fn receive<S: Read + Write>(
+pub(crate) fn receive<S: Read + Write, T>(
     addr: SocketAddrV4,
     mut accept: impl FnMut() -> io::Result<S>,
     path: &str,
-    authorize: &[u8],
+    links: [&[u8]; 2],
     live: impl Fn() -> io::Result<()>,
     show: impl FnOnce(&str),
-    decode: impl Fn(&[u8]) -> io::Result<Scratch>,
-) -> io::Result<Scratch> {
+    decode: impl Fn(&[u8]) -> io::Result<T>,
+) -> io::Result<T> {
     live()?;
     let authority = addr.to_string();
     show(&format!("Trusted Wi-Fi only. Others can swap the link or account. http://{authority}{path}"));
@@ -176,12 +177,14 @@ pub(crate) fn receive<S: Read + Write>(
                 // Only the stock builder can supply this href. Escape its fixed
                 // query separators for the single-quoted HTML attribute.
                 let _ = (|| -> io::Result<()> {
-                    client.write_all(FORM)?;
-                    for (i, part) in authorize.split(|b| *b == b'&').enumerate() {
-                        if i != 0 {
-                            client.write_all(b"&amp;")?;
+                    for (before, link) in [FORM, EMAIL].into_iter().zip(links) {
+                        client.write_all(before)?;
+                        for (i, part) in link.split(|b| *b == b'&').enumerate() {
+                            if i != 0 {
+                                client.write_all(b"&amp;")?;
+                            }
+                            client.write_all(part)?;
                         }
-                        client.write_all(part)?;
                     }
                     client.write_all(END)
                 })();

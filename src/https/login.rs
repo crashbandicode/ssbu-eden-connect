@@ -140,6 +140,11 @@ pub enum Provider {
     Discord,
 }
 
+pub(crate) enum Credential {
+    Code(Scratch),
+    Refresh(Scratch),
+}
+
 pub struct Attempt {
     generation: u64,
     visit: Visit,
@@ -163,7 +168,7 @@ impl Attempt {
         )
     }
     pub fn callback_prefix(&self) -> String {
-        let mut prefix = format!("http://127.0.0.1:{}/callback", self.port);
+        let mut prefix = self.launcher_callback();
         if self.proof.is_some() {
             prefix.push('/');
             prefix.push_str(self.state());
@@ -177,8 +182,8 @@ impl Attempt {
     }
 
     pub fn launcher_url(&self) -> Scratch {
-        let port = self.port.to_string();
         if let Some((_, challenge)) = &self.proof {
+            let port = self.port.to_string();
             return Scratch::concat(&[
                 b"https://",
                 super::official::ORIGIN.as_bytes(),
@@ -192,6 +197,15 @@ impl Attempt {
                 &[0],
             ]);
         }
+        self.email_url()
+    }
+
+    fn launcher_callback(&self) -> String {
+        format!("http://127.0.0.1:{}/callback", self.port)
+    }
+
+    pub fn email_url(&self) -> Scratch {
+        let port = self.port.to_string();
         Scratch::concat(&[
             b"https://account.opensmashultimate.com/launcher?port=",
             port.as_bytes(),
@@ -238,6 +252,47 @@ impl Attempt {
         self.complete(session, current())
     }
 
+    fn launcher_return(&self, raw: &[u8]) -> io::Result<Scratch> {
+        if raw.len() > HEAD_LIMIT {
+            return Err(invalid());
+        }
+        let f = callback_fields(raw);
+        if !f.complete || f.target != Some(self.launcher_callback().as_bytes())
+            || !super::same_target(f.state.unwrap_or_default(), &self.state)
+        {
+            return Err(invalid());
+        }
+        token_value(f.token.filter(|value| !value.is_empty()).ok_or_else(invalid)?)
+    }
+
+    #[cfg(any(target_os = "switch", test))]
+    pub(crate) fn pasted_return(&self, raw: &[u8]) -> io::Result<Credential> {
+        if raw.split(|b| *b == b'?').next().unwrap_or_default().ends_with(b"/callback") {
+            self.launcher_return(raw).map(Credential::Refresh)
+        } else {
+            self.discord_return_code(raw).map(Credential::Code)
+        }
+    }
+
+    pub(crate) fn redeem(
+        self,
+        credential: Credential,
+        current: impl Fn() -> Option<(Visit, u64)>,
+        api_key: &[u8],
+        elapsed: u64,
+        https: impl FnOnce(&Scratch) -> io::Result<Response>,
+    ) -> io::Result<Completion> {
+        match credential {
+            Credential::Code(code) => self.redeem_code(&code, current, api_key, elapsed, https),
+            Credential::Refresh(token) => {
+                self.check(current())?;
+                let mut session = Session::from_owned_refresh(token)?;
+                session.refresh(api_key, elapsed, https)?;
+                self.complete(session, current())
+            }
+        }
+    }
+
     fn complete(&self, session: Session, scope: Option<(Visit, u64)>) -> io::Result<Completion> {
         self.check(scope)?;
         Ok(Completion {
@@ -260,25 +315,12 @@ impl Attempt {
     ) -> io::Result<Completion> {
         self.check(current())?;
         let raw = ret.callback()?;
-        if self.proof.is_some() {
-            let code = self.discord_return_code(raw)?;
-            return self.redeem_code(&code, current, api_key, elapsed, https);
-        }
-        let session = {
-            let f = callback_fields(raw);
-            if !f.complete
-                || f.target != Some(self.callback_prefix().as_bytes())
-                || f.state != Some(&self.state)
-            {
-                return Err(invalid());
-            }
-            let mut session =
-                Session::from_owned_refresh(token_value(f.token.ok_or_else(invalid)?)?)?;
-            self.check(current())?;
-            session.refresh(api_key, elapsed, https)?;
-            session
+        let credential = if self.proof.is_some() {
+            Credential::Code(self.discord_return_code(raw)?)
+        } else {
+            Credential::Refresh(self.launcher_return(raw)?)
         };
-        self.complete(session, current())
+        self.redeem(credential, current, api_key, elapsed, https)
     }
 }
 

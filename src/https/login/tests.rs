@@ -452,3 +452,33 @@ fn second_device_return_uses_the_reviewed_discord_grant() {
     assert!(cancelled.redeem_code(&code, || login.scope(Some(visit(1))), KEY, 0,
         |_| panic!("cancelled return reached HTTPS")).is_err());
 }
+
+#[test]
+fn pasted_email_uses_the_launcher_and_refresh_grant_with_pkce_armed() {
+    let mut login = Login::default();
+    let a = discord_attempt(&mut login);
+    assert_eq!(a.email_url().bytes(), format!(
+        "https://account.opensmashultimate.com/launcher?port=53211&state={}&provider=discord\0", a.state()
+    ).as_bytes());
+    let raw = format!("{}?state={}&refresh_token=Email%2B%252B", a.launcher_callback(), a.state());
+    let credential = a.pasted_return(raw.as_bytes()).unwrap();
+    let grant = a.redeem(credential, || login.scope(Some(visit(1))), KEY, 0, |request| {
+        assert!(request.bytes().starts_with(b"POST /auth/v1/token?grant_type=refresh_token "));
+        assert!(request.bytes().ends_with(br#"{"refresh_token":"Email+%2B"}"#));
+        reply(200, GRANT)
+    }).unwrap();
+    login.install(grant, Some(visit(1))).unwrap();
+    let next = login.begin(visit(1), 53211, [0x44; 24]).unwrap();
+    assert!(next.pasted_return(raw.as_bytes()).is_err(), "replay on a new attempt");
+}
+
+#[test]
+fn pasted_email_refuses_wrong_state_port_and_oversize() {
+    let a = discord_attempt(&mut Login::default());
+    let raw = format!("{}?state={}&refresh_token=synthetic", a.launcher_callback(), a.state());
+    for bad in [raw.replace(a.state(), "wrong"), raw.replace(":53211/", ":53212/"),
+                raw.replace("synthetic", ""), raw.replace("synthetic", &"z".repeat(HEAD_LIMIT)),
+                raw.replace("/callback?", &format!("/callback/{}?", a.state()))] {
+        assert!(a.pasted_return(bad.as_bytes()).is_err());
+    }
+}

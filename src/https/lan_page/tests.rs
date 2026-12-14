@@ -108,7 +108,7 @@ fn lan_page_socket_lifetime() {
                     Ok(socket)
                 },
                 "/owned",
-                b"https://example.invalid/start?x=1&y=2",
+                [b"https://example.invalid/start?x=1&y=2", b"https://example.invalid/launcher?p=3&s=4"],
                 || {
                     if Instant::now() >= deadline {
                         return Err(io::ErrorKind::TimedOut.into());
@@ -145,6 +145,8 @@ fn lan_page_socket_lifetime() {
             let mut page = String::new();
             peer.read_to_string(&mut page).unwrap();
             assert!(page.contains("https://example.invalid/start?x=1&amp;y=2"));
+            assert!(page.contains("https://example.invalid/launcher?p=3&amp;s=4"));
+            assert!(page.contains(">Discord</a>") && page.contains(">Email</a>"));
             assert!(page.contains("type=password"));
             let attempts = if scenario == "submit" { 1 } else { 5 };
             for i in 0..attempts {
