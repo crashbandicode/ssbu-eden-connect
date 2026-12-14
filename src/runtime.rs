@@ -512,7 +512,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                         remember(|last| last.join = Some(*to));
                                     }
                                     Session::Host(server,port)=>{
-                                        server.socket_mut().3 = Some(public_address::Probe::new());
+                                        server.socket_mut().3 = public_address::Probe::new();
                                         remember(|last| last.host_port = *port);
                                         event(&format!("hosting port={port} nick={nick} fake_ip={ip} members=1"));
                                     }

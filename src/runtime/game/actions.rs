@@ -157,8 +157,10 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session,exit:&mut crate
                 let (id,deadline,t)=action.request.unwrap();
                 let mut random=[0;16];
                 if Instant::now()>=deadline{t.cancel();continue;}
-                unsafe{nn::os::GenerateRandomBytes(random.as_mut_ptr(),16);}
-                let rc=c.create_from_config(&cfg,&security,&user,random);
+                let filled = crate::entropy::fill(&mut random);
+                if Instant::now() >= deadline { t.cancel(); continue; }
+                let rc = filled.map_err(|_| CONNECTION_FAILED)
+                    .and_then(|_| c.create_from_config(&cfg, &security, &user, random));
                 created=Some((id,t,rc));
                 Ok(())
             },
