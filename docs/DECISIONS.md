@@ -14,4 +14,4 @@ The room protocol carries ordinary LDN networks. After its host leaves, Smash ma
 
 ### 2026-12-13 · Smash Switch Connect phase 1
 
-The existing last-host format carries forward to the renamed settings directory. Keep the protocol-1 room metadata stable for Eden. The dashboard adds OpenSmash and local account entry. The private and official OpenSmash relay transports remain design work.
+The existing last-host format carries forward to the renamed settings directory. Keep the protocol-1 room metadata stable for Eden. The dashboard adds OpenSmash and local account entry. The separate private relay uses UDP 39420 and the default namespace smash. The console operates a single eight-member namespace and forwards delay-based game traffic with its existing worker. Official relay regions remain pending.

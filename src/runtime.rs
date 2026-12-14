@@ -315,7 +315,9 @@ fn room_error(reason: &'static str) {
 fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool) {
     match cmd {
         Command::PrivateJoin(_) | Command::PrivateHost(_) => {
+            // restriction: LW-SCOPE
             let Some(visit)=local_scene::MODE.visit() else {room_error("unavailable: not in local wireless");return;};
+            // restriction: NATIVE-GUARD
             if !game::available(){room_error("unavailable: guard");return;}
             game::actions::terminate();game::retire();
             if let Some(mut old)=session.take(){old.leave();}

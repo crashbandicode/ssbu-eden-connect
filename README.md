@@ -30,7 +30,7 @@ Set up hosting first. On both forms, set **Players** to **Eden** for current Ede
 <details>
 <summary>OpenSmash servers and Account</summary>
 
-The OpenSmash page lists the planned relay regions. Private Eden-compatible rooms use the Join and Host forms. **Account** prepares local credentials from the native keyboards or an optional UTF-8 file at `sd:/ultimate/smash-switch-connect/account.txt`. Use two lines, `email=<address>` then `password=<password>`. The file stores plaintext on the SD card. The dashboard shows only whether each field is set. Service sign-in is pending.
+**OpenSmash → Join private host** takes an IPv4 address and UDP port (default 39420). **Host for OpenSmash** opens the relay. Both players then use Local Wireless to create or request the game. Use the default namespace `smash` on the PC. This route needs no account and supports eight players including the host. For internet hosting, forward the chosen UDP port. Official regions are pending. Eden-compatible rooms still use Join or Host Eden room. **Account** prepares local credentials from the native keyboards or an optional UTF-8 file at `sd:/ultimate/smash-switch-connect/account.txt`. Use two lines, `email=<address>` then `password=<password>`. The file stores plaintext on the SD card. The dashboard shows only whether each field is set. Service sign-in is pending.
 
 </details>
 
