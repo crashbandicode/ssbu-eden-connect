@@ -73,7 +73,7 @@ impl Drop for SslReference {
     }
 }
 
-struct Fd(i32);
+pub(super) struct Fd(i32);
 impl Drop for Fd {
     fn drop(&mut self) {
         unsafe {
@@ -179,20 +179,53 @@ pub(super) fn closed_callback_port(port: u16) -> bool {
     }
 }
 
+fn nonblocking(raw: i32) -> io::Result<Fd> {
+    if raw < 0 { return Err(errno()); }
+    let fd = Fd(raw);
+    unsafe {
+        let flags = libc::fcntl(raw, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 { return Err(errno()); }
+    }
+    Ok(fd)
+}
+
+// Switch std::net::TcpListener::bind submits a shared NIFM request. Use the
+// same direct SDK socket and RAII owner as the existing outbound TLS path.
+pub(super) fn listen(addr: SocketAddrV4) -> io::Result<impl FnMut() -> io::Result<Fd>> {
+    let listener = nonblocking(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) })?;
+    let addr = native(addr);
+    unsafe {
+        if libc::bind(listener.0, (&addr as *const libc::sockaddr_in).cast(), size_of_val(&addr) as _) < 0
+            || libc::listen(listener.0, 1) < 0 { return Err(errno()); }
+    }
+    Ok(move || listener.accept())
+}
+impl Fd {
+    fn accept(&self) -> io::Result<Fd> {
+        nonblocking(unsafe { libc::accept(self.0, std::ptr::null_mut(), std::ptr::null_mut()) })
+    }
+}
+impl Read for Fd {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = unsafe { libc::recv(self.0, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        usize::try_from(n).map_err(|_| errno())
+    }
+}
+impl std::io::Write for Fd {
+    fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+        let n = unsafe { libc::send(self.0, src.as_ptr().cast(), src.len(), 0) };
+        usize::try_from(n).map_err(|_| errno())
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
 fn tcp(a: &mut Attempt, addr: SocketAddrV4) -> io::Result<Fd> {
     a.check()?;
     a.stage = "socket";
-    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
-    if raw < 0 {
-        return Err(errno());
-    }
-    let owner = Fd(raw);
+    let owner = nonblocking(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) })?;
+    let raw = owner.0;
     let addr = native(addr);
     unsafe {
-        let flags = libc::fcntl(raw, libc::F_GETFL);
-        if flags < 0 || libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
-            return Err(errno());
-        }
         a.stage = "connect";
         a.check()?;
         if libc::connect(

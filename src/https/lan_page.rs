@@ -2,7 +2,7 @@
 use super::{field, invalid, Input, Scratch, HEAD_LIMIT};
 use std::{
     io::{self, Read, Write},
-    net::{SocketAddrV4, TcpListener, TcpStream},
+    net::SocketAddrV4,
     thread,
     time::{Duration, Instant},
 };
@@ -98,32 +98,18 @@ fn retry<T>(
     }
 }
 
-struct Client<'a, F> {
-    socket: TcpStream,
-    live: &'a F,
-    until: Instant,
+struct Client<S, F> {
+    socket: S,
+    check: F,
 }
-
-impl<F: Fn() -> io::Result<()>> Client<'_, F> {
-    fn io<T>(&self, op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-        retry(op, &|| {
-            (self.live)()?;
-            if Instant::now() >= self.until {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            Ok(())
-        })
-    }
-}
-
-impl<F: Fn() -> io::Result<()>> Read for Client<'_, F> {
+impl<S: Read, F: Fn() -> io::Result<()>> Read for Client<S, F> {
     fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        self.io(|| (&self.socket).read(dst))
+        retry(|| self.socket.read(dst), &self.check)
     }
 }
-impl<F: Fn() -> io::Result<()>> Write for Client<'_, F> {
+impl<S: Write, F: Fn() -> io::Result<()>> Write for Client<S, F> {
     fn write(&mut self, src: &[u8]) -> io::Result<usize> {
-        self.io(|| (&self.socket).write(src))
+        retry(|| self.socket.write(src), &self.check)
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -132,8 +118,9 @@ impl<F: Fn() -> io::Result<()>> Write for Client<'_, F> {
 
 /// The caller supplies its confirmed LAN interface, a fresh port and the public
 /// start URL already built by the direct path. No DNS, TLS or account API here.
-pub(crate) fn receive(
+pub(crate) fn receive<S: Read + Write>(
     addr: SocketAddrV4,
+    mut accept: impl FnMut() -> io::Result<S>,
     path: &str,
     authorize: &[u8],
     live: impl Fn() -> io::Result<()>,
@@ -141,18 +128,20 @@ pub(crate) fn receive(
     decode: impl FnOnce(&[u8]) -> io::Result<Scratch>,
 ) -> io::Result<Scratch> {
     live()?;
-    let listener = TcpListener::bind(addr)?;
-    listener.set_nonblocking(true)?;
-    let authority = listener.local_addr()?.to_string();
-    live()?;
+    let authority = addr.to_string();
     show(&format!("http://{authority}{path}"));
     loop {
-        let (socket, _) = retry(|| listener.accept(), &live)?;
-        socket.set_nonblocking(true)?;
+        let socket = retry(&mut accept, &live)?;
+        let until = Instant::now() + Duration::from_secs(4);
         let mut client = Client {
             socket,
-            live: &live,
-            until: Instant::now() + Duration::from_secs(4),
+            check: || {
+                live()?;
+                if Instant::now() >= until {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Ok(())
+            },
         };
         let mut input = Input {
             source: &mut client,
@@ -179,7 +168,7 @@ pub(crate) fn receive(
             Ok(Request::Submit(n)) => {
                 // The first same-origin submission consumes this one attempt,
                 // including a malformed callback or a client that hangs up.
-                drop(listener);
+                drop(accept);
                 let mut body = Scratch::new(n);
                 input.copy(&mut body, n)?;
                 drop(input);

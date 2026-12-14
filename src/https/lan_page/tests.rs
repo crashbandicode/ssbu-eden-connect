@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -31,7 +31,11 @@ fn lan_page_http_contract() {
             &post.replace("text/plain", "application/json"),
             false,
         ),
-        ("POST /owned", &post.replace("Length: 12", "Length: 99999"), false),
+        (
+            "POST /owned",
+            &post.replace("Length: 12", "Length: 99999"),
+            false,
+        ),
         (
             "POST /owned",
             &format!("{post}Content-Length: 12\r\n"),
@@ -78,8 +82,18 @@ fn lan_page_socket_lifetime() {
         let active = Arc::new(AtomicBool::new(true));
         let live = active.clone();
         let job = thread::spawn(move || {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+                unreachable!()
+            };
             receive(
-                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+                addr,
+                move || {
+                    let (socket, _) = listener.accept()?;
+                    socket.set_nonblocking(true)?;
+                    Ok(socket)
+                },
                 "/owned",
                 b"https://example.invalid/start?x=1&y=2",
                 || {

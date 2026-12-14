@@ -191,8 +191,10 @@ fn run(
         https::wipe(&mut seed);
         entropy?;
         let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, text);
+        web_attempt.check()?;
+        let addr = SocketAddrV4::new(lan, port);
         let returned = https::lan_page::receive(
-            SocketAddrV4::new(lan, port), std::str::from_utf8(&path).unwrap(),
+            addr, sdk::listen(addr)?, std::str::from_utf8(&path).unwrap(),
             launch.bytes().strip_suffix(&[0]).ok_or(io::ErrorKind::InvalidData)?,
             || web_attempt.check(), set_line, |raw| a.discord_return_code(raw),
         );
