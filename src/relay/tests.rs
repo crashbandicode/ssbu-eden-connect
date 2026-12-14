@@ -197,3 +197,30 @@ fn private_retry_and_slot_reuse() {
     assert_eq!(host.member_mask(), 7);
     assert_eq!(host.take_departed(before), 0);
 }
+
+#[test]
+fn private_host_rejects_unusable_return_endpoints_and_bounds_roster() {
+    let mut host = room::Room::host(name("host"));
+    let newcomer = join([9; 8], name("new"));
+    for addr in ["192.0.2.1:0", "0.0.0.0:1234", "224.0.0.1:1234", "255.255.255.255:1234"] {
+        let from = addr.parse().unwrap();
+        assert!(!host.receive(0, from, &newcomer, &mut |_, _| panic!()).unwrap());
+    }
+    assert_eq!(host.members(), 1);
+    for n in 1..8u8 {
+        let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, u16::from(n));
+        host.receive(1, from, &join([n; 8], name("peer")), &mut |_, _| true).unwrap();
+    }
+    let outsider = "127.0.0.1:9".parse().unwrap();
+    let mut refused = false;
+    host.receive(2, outsider, &newcomer, &mut |endpoint, packet| {
+        assert_eq!(endpoint, outsider);
+        assert_eq!(packet, &refusal([9; 8], 1)[..]);
+        refused = true;
+        true
+    }).unwrap();
+    assert!(refused);
+    // Even knowing a member's nonce does not let an unrelated LEAVE evict it.
+    host.receive(3, outsider, &leave([1; 8]), &mut |_, _| panic!()).unwrap();
+    assert_eq!(host.members(), 8);
+}

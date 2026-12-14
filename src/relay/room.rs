@@ -230,6 +230,14 @@ impl Room {
                 }
             }
             Role::Host { peers, .. } => {
+                // An unreplyable source cannot be a private relay peer.
+                if from.port() == 0
+                    || from.ip().is_unspecified()
+                    || from.ip().is_multicast()
+                    || from.ip().is_broadcast()
+                {
+                    return Ok(false);
+                }
                 if let Some(admit) = admission(w) {
                     let (nonce, nick) = match admit {
                         Admission::Refuse(n, r) => {
