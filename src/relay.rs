@@ -168,17 +168,25 @@ pub fn write_roster<'a>(
         w[12..16].copy_from_slice(&ip.octets());
         25
     } else {
-        w.get_mut(..4)?.copy_from_slice(b"SN\x02\x07");
+        w.get_mut(..5)?[..4].copy_from_slice(b"SN\x02\x07");
         4
     };
     let mut pos = at + 1;
+    let mut count = 0;
     for (ip, name) in members {
+        if count == 8 {
+            return None;
+        }
+        count += 1;
         let dst = w.get_mut(pos..pos + 36)?;
         dst[..4].copy_from_slice(&ip.octets());
         dst[4..].copy_from_slice(name);
         pos += 36;
     }
-    w[at] = ((pos - at - 1) / 36) as u8;
+    if count == 0 {
+        return None;
+    }
+    w[at] = count;
     Some(pos)
 }
 pub fn data(route: Route, payload: &[u8], w: &mut [u8]) -> Option<usize> {

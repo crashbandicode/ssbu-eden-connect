@@ -224,3 +224,20 @@ fn private_host_rejects_unusable_return_endpoints_and_bounds_roster() {
     host.receive(3, outsider, &leave([1; 8]), &mut |_, _| panic!()).unwrap();
     assert_eq!(host.members(), 8);
 }
+
+#[test]
+fn private_roster_writer_requires_space_and_one_to_eight_members() {
+    let nick = name("host");
+    let one = [(HOST, &nick)];
+    let mut short = [0; 4];
+    assert!(write_roster(&mut short, None, std::iter::empty()).is_none());
+    let mut large = [0; 26 + 36 * 9];
+    for welcome in [None, Some(([1; 8], HOST))] {
+        assert!(write_roster(&mut large, welcome, std::iter::empty()).is_none());
+        assert!(write_roster(&mut large, welcome, one.into_iter().cycle().take(9)).is_none());
+        let len = if welcome.is_some() { 62 } else { 41 };
+        assert_eq!(write_roster(&mut large[..len], welcome, one.into_iter()), Some(len));
+        assert_eq!(roster(&large[..len], welcome.map(|v| v.0)), Some((welcome.map(|v| v.1), 1)));
+        assert!(write_roster(&mut large[..len-1], welcome, one.into_iter()).is_none());
+    }
+}
