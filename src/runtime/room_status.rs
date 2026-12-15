@@ -38,6 +38,7 @@ pub(super) fn publish(value: Status) {
         Status::Failed(reason) => match reason {
             // restriction: LW-SCOPE
             "unavailable: not in local wireless" => "Unavailable outside Local Wireless",
+            crate::relay::official::MOD_MISMATCH => reason,
             "wrong_password" => "Wrong password",
             "unreachable" => "Host unreachable",
             "admission_timeout" => "Host did not answer the join request",

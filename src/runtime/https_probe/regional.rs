@@ -220,7 +220,7 @@ impl Worker {
                     a.connection
                         .receive(from, packet, now)
                         // restriction: CODED-RELAY
-                        .map_err(|_| "Official lobby refused admission")?;
+                        .map_err(|reason| crate::relay::official::refusal_message(reason, "Official lobby refused admission"))?;
                 }
             }
             a.connection

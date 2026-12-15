@@ -14,6 +14,11 @@ use std::{
 // Source-only                    populated roster, coded refusal, expiry and type 8 leave.
 // Ticket limit                   stock truncates; approved rule rejects empty or >319 bytes.
 pub const PORT: u16 = 39421;
+pub(crate) const MOD_MISMATCH: &str = "Mods don't match this server";
+
+pub(crate) fn refusal_message(reason: u8, fallback: &'static str) -> &'static str {
+    if reason == 6 { MOD_MISMATCH } else { fallback }
+}
 pub const JOIN_OVERHEAD: usize = 131;
 pub const MAX_TICKET: usize = 319; // released client ticket staging capacity, excluding NUL
 
@@ -593,6 +598,16 @@ impl Connection {
 #[cfg(test)]
 mod directory_tests {
     use super::Directory;
+
+    #[test]
+    fn only_mod_mismatch_changes_the_refusal_message() {
+        for fallback in ["join_refused", "Official lobby refused admission"] {
+            for reason in 0..=u8::MAX {
+                assert_eq!(super::refusal_message(reason, fallback),
+                    if reason == 6 { "Mods don't match this server" } else { fallback });
+            }
+        }
+    }
     #[test]
     fn native_list_correlates_owner_sequence_bounds_and_empty_replacement() {
         let mut directory = Directory::default();
