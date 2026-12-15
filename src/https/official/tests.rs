@@ -472,12 +472,16 @@ fn captured_single_seat_admission_heartbeat_and_empty_scan() {
     assert_eq!(&ping.bytes()[4..12], &nonce);
     assert_eq!(&ping.bytes()[20..28], &[7; 8]);
     assert_eq!(ping.bytes()[40], 0);
-    let mut pong = [0x55; 29]; // Extra regional bytes have no assigned meaning here.
+    // Masked manual-0842-official-wire.json examples/in/5: v2, 29 B,
+    // echo matched, flags 1. Synthetic optional NAT fields per stock v0.6.0.
+    let mut pong = [0; 29];
+    pong[21..23].copy_from_slice(b"NA");
+    pong[23..].copy_from_slice(&[0x40,0,0x40,1,0x40,2]);
     pong[..4].copy_from_slice(b"SN\x02\x05");
     pong[4..12].copy_from_slice(&ping.bytes()[12..20]);
     pong[16] = 1;
     assert!(!lobby.accept_pong(foreign, &pong, 130));
-    assert!(!lobby.accept_pong(endpoint, &pong[..17], 130));
+    assert!(!lobby.accept_pong(endpoint, &pong[..18], 130));
     let mut stale = pong;
     stale[5] ^= 1;
     assert!(!lobby.accept_pong(endpoint, &stale, 130));

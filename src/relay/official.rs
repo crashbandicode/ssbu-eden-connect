@@ -294,7 +294,7 @@ impl Lobby {
 
     pub fn accept_pong(&mut self, source: SocketAddrV4, packet: &[u8], now_ms: u64) -> bool {
         if source != self.endpoint
-            || packet.len() != 29
+            || !matches!(packet.len(), 17 | 21 | 29)
             || kind_for(packet, self.version) != Some(5)
             || packet[16] & 1 == 0
             || !self.awaiting_pong

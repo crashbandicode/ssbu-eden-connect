@@ -17,6 +17,16 @@ fn loader_hash(path: &str) -> u64 {
     ((path.len() as u64) << 32) | u64::from(!crc)
 }
 
+const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv_byte(hash: u64, byte: u8) -> u64 {
+    (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+}
+
+fn wire_name(label: &str) -> Vec<u8> {
+    label.bytes().take(31).map(|b| if b < 0x20 || b == b',' { b' ' } else { b }).collect()
+}
+
 fn fingerprint(root: &Path, dir: &Path, depth: u8) -> io::Result<u64> {
     let mut sum = 0u64;
     for entry in fs::read_dir(dir)? {
@@ -33,9 +43,9 @@ fn fingerprint(root: &Path, dir: &Path, depth: u8) -> io::Result<u64> {
             && ![".dll",".so",".dylib"].iter().any(|ext| name.ends_with(ext)) {
             let relative = path.strip_prefix(root).map_err(|_| invalid())?.to_str().ok_or_else(invalid)?;
             let size = entry.metadata()?.len().to_le_bytes();
-            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            let mut hash = FNV_BASIS;
             for b in relative.bytes().map(|b| b.to_ascii_lowercase()).chain(size) {
-                hash = (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+                hash = fnv_byte(hash,b);
             }
             sum = sum.wrapping_add(hash);
         }
@@ -44,7 +54,7 @@ fn fingerprint(root: &Path, dir: &Path, depth: u8) -> io::Result<u64> {
 }
 
 fn encode(root: &Path, enabled: Option<impl Fn(u64) -> bool>) -> io::Result<Vec<u8>> {
-    let mut rows = vec![(PATCH_LABEL.to_owned(), PATCH_HASH)];
+    let mut rows = vec![(wire_name(PATCH_LABEL), PATCH_HASH)];
     if let Some(enabled) = enabled {
         let entries = match fs::read_dir(root) {
             Ok(entries) => Some(entries),
@@ -59,20 +69,32 @@ fn encode(root: &Path, enabled: Option<impl Fn(u64) -> bool>) -> io::Result<Vec<
             if !enabled(loader_hash(&canonical)) { continue; }
             let path = entry.path();
             let sum = fingerprint(&path, &path, 0)?;
-            rows.push((label, (sum ^ (sum>>32)) as u32));
+            rows.push((wire_name(&label), (sum ^ (sum>>32)) as u32));
         }
     }
-    rows.sort_unstable_by(|(a,_),(b,_)| a.bytes().map(|x|x.to_ascii_lowercase()).cmp(b.bytes().map(|x|x.to_ascii_lowercase())));
-    if rows.len()>32 { return Err(io::ErrorKind::InvalidData.into()); }
-    let mut out = Vec::with_capacity(1+rows.iter().map(|(label,_)|5+label.len().min(31)).sum::<usize>());
+    Ok(pack(rows))
+}
+
+fn pack(mut rows: Vec<(Vec<u8>, u32)>) -> Vec<u8> {
+    rows.sort_by(|(a,_),(b,_)| a.iter().map(u8::to_ascii_lowercase).cmp(b.iter().map(u8::to_ascii_lowercase)));
+    if rows.len() > 32 {
+        let count = rows.len() - 31;
+        let mut hash = FNV_BASIS;
+        for (label, fingerprint) in rows.drain(31..) {
+            for b in label.into_iter().chain([0]).chain(fingerprint.to_be_bytes()) {
+                hash = fnv_byte(hash,b);
+            }
+        }
+        rows.push((format!("and {count} more").into_bytes(), (hash ^ (hash>>32)) as u32));
+    }
+    let mut out = Vec::with_capacity(1+rows.iter().map(|(label,_)|5+label.len()).sum::<usize>());
     out.push(rows.len() as u8);
     for (label,hash) in rows {
-        let len = label.floor_char_boundary(label.len().min(31));
         out.extend_from_slice(&hash.to_be_bytes());
-        out.push(len as u8);
-        out.extend_from_slice(&label.as_bytes()[..len]);
+        out.push(label.len() as u8);
+        out.extend_from_slice(&label);
     }
-    Ok(out)
+    out
 }
 
 /// Count-prefixed stock WS records. Called on an explicit OpenSmash entry
@@ -108,4 +130,16 @@ fn vector_has_only_loader_enabled_folders_and_the_patch_record() {
     assert_eq!(&rows[marker.len()..marker.len()+4], &0xdde44495u32.to_be_bytes());
     assert_eq!(&rows[marker.len()+5..],b"enabled");
     fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn overflow_aggregates_sorted_normalized_names_and_big_endian_fingerprints() {
+    assert_eq!(wire_name("a,b\tZ"),b"a b Z");
+    assert_eq!(wire_name(&"x".repeat(50)).len(),31);
+    let rows = (0..34u32).rev().map(|i| (wire_name(&format!("{i:02}")),i)).collect();
+    let wire = pack(rows);
+    assert_eq!(wire[0],32);
+    assert_eq!(&wire[1+31*7..1+31*7+4],&0xbece1458u32.to_be_bytes());
+    assert!(wire.ends_with(b"\x0aand 3 more"));
 }
