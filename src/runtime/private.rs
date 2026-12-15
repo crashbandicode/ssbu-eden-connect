@@ -43,6 +43,7 @@ pub(super) struct Private {
     next_advert: u64,
     keeps: [(Ipv4Addr, u64); 8],
     scan_seq: u32,
+    lobby_ui: super::v3_lobby::Controls,
 }
 impl Private {
     pub fn new(socket: Udp, to: Option<SocketAddrV4>, port: u16, nick: &str) -> Result<Box<Self>, &'static str> {
@@ -71,6 +72,7 @@ impl Private {
             next_advert: 0,
             keeps: [(Ipv4Addr::UNSPECIFIED, 0); 8],
             scan_seq: 0,
+            lobby_ui: Default::default(),
         })
     }
     pub(super) fn now(&self) -> u64 {
@@ -91,7 +93,9 @@ impl Private {
             return false;
         };
         let mut buf = [0; 20 + 0x480];
-        relay::native(ip, to, op, p, &mut buf).is_some_and(|w| self.data(w))
+        let Some(n) = relay::native(ip, to, op, p, &mut buf).map(<[u8]>::len) else { return false };
+        buf[2] = self.room.version();
+        self.data(&buf[..n])
     }
     pub fn data(&mut self, w: &[u8]) -> bool {
         self.room.send(w, &mut |to, w| {
@@ -267,6 +271,13 @@ impl Private {
         mut gameplay: impl FnMut(&[u8]),
     ) -> Result<(), &'static str> {
         let now = self.now();
+        if let Some(c) = self.room.region() {
+            if c.requested_v3() {
+                if let Some(frame) = self.lobby_ui.service(c, self.socket.1, now) {
+                    self.socket.send(c.endpoint(), frame.bytes()).map_err(|_| "send_failed")?;
+                }
+            }
+        }
         let old = self.room.member_mask();
         if !self.room.tick(now, self.local, &mut |to, w| {
             self.socket.send(to, w).is_ok_and(|n| n == w.len())
@@ -295,6 +306,10 @@ impl Private {
                 }
                 continue;
             }
+            // The worker already validated this socket, negotiated version and DATA route.
+            // Hand native control and gameplay to the shared in-process v2 decoder.
+            buf[2] = 2;
+            let w = &buf[..n];
             let (route, p) = relay::read_data(w).unwrap();
             if route.to.port() == relay::CONTROL {
                 if let Some((op, p)) = relay::operation(route, p) {

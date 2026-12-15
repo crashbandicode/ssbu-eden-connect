@@ -9,6 +9,7 @@ mod room_status;
 pub(crate) mod https_probe;
 mod public_address;
 mod private;
+mod v3_lobby;
 use room_status::Status;
 use crate::proxy::Profile;
 mod heap;
@@ -535,6 +536,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 for _ in 0..32 {
                     let Some(next) = outbound.next_with(epoch.into(),generation(),|r,p|if private{crate::relay::data(r,p,&mut encoded)}else{r.encode_for(profile,p,&mut encoded)}) else { break };
                     let Some(n) = next else {losses[3]+=1;continue};
+                    if let Session::Private(p) = c { encoded[2] = p.room.version(); }
                     let queued = c.send_room(&encoded[..n]);
                     if queued { counts[0] = counts[0].saturating_add(1); }
                     MARKS.mark(epoch.into(), if queued { Verb::ProxyQueued } else { Verb::ProxyQueueFailed });

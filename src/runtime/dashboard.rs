@@ -32,7 +32,7 @@ pub(super) fn main_entry_selected() -> bool {
     super::local_scene::main_menu() && MAIN_ROW.load(Ordering::Acquire)
 }
 
-unsafe fn buttons()->u64 {
+pub(super) unsafe fn buttons()->u64 {
     for id in [0u32,0x20] {
         let style=hid::GetNpadStyleSet(&id).flags;
         if style==0 {continue;}
@@ -214,8 +214,9 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             (Page::Private,1)=>"OpenSmash",(Page::Private,2)=>"Join private host",(Page::Private,3)=>"Host for OpenSmash",(Page::Private,4)=>"Official rooms",
             (Page::Official,1)=>if labels.message.is_empty() {"Official rooms"} else {labels.message},
             (Page::Official,2)=>labels.region.label(),
-            (Page::Official,3)=>if labels.has_password {"Private code · set"} else {"Private code"},
-            (Page::Official,4)=>"Enter rooms",
+            (Page::Official,3)=>if labels.has_password {"Private code · set"} else if super::v3_lobby::enabled() {"Public lobby · add code"} else {"Private code"},
+            (Page::Official,4)=>if super::v3_lobby::enabled() {"Lobby browser: on"} else {"Lobby browser: off"},
+            (Page::Official,5)=>"Enter rooms",
             (Page::PrivateJoin,1)=>if labels.message.is_empty(){"Join private host"}else{labels.message},
             (Page::PrivateHost,1)=>"Host for OpenSmash",(Page::PrivateJoin,4)=>"Join",(Page::PrivateHost,4)=>"Host",
             (Page::Account,1)=>if labels.message.is_empty() {"Account"} else {labels.message},
@@ -343,7 +344,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         stock=false;
         decided.write(-1);
         let first=usize::from(nav.page==Page::PrivateHost);
-        let last=match nav.page {Page::Menu=>3,Page::Host|Page::Join=>4,Page::Account=>crate::form_input::ACCOUNT_ACTIONS.len()-1,Page::Private=>crate::form_input::PRIVATE_ACTIONS.len()-1,Page::PrivateHost|Page::PrivateJoin|Page::Official=>2,_=>3};
+        let last=match nav.page {Page::Menu=>3,Page::Host|Page::Join=>4,Page::Account=>crate::form_input::ACCOUNT_ACTIONS.len()-1,Page::Private=>crate::form_input::PRIVATE_ACTIONS.len()-1,Page::PrivateHost|Page::PrivateJoin=>2,Page::Official=>3,_=>3};
         if edge&UP!=0 {nav.index=nav.index.saturating_sub(1).max(first);}
         if edge&DOWN!=0 {nav.index=(nav.index+1).min(last);}
         if nav.page==Page::Official && nav.index==0 && edge&(LEFT|RIGHT)!=0 {editor::request(Action::Region);} else if nav.page==Page::Host && nav.index==0 && edge&(LEFT|RIGHT)!=0 {
@@ -372,7 +373,14 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
                         }
                     }
                 }
-                Page::Official=>{editor::request([Action::Region,Action::Password,Action::Submit][nav.index]);}
+                Page::Official=>{
+                    match nav.index {
+                        0 => { editor::request(Action::Region); }
+                        1 => { editor::request(Action::Password); }
+                        2 => super::v3_lobby::toggle(),
+                        _ => { editor::request(Action::Submit); }
+                    }
+                }
                 Page::PrivateJoin|Page::PrivateHost=>{
                     editor::request([Action::Address,Action::Port,Action::Submit][nav.index]);
                 }
@@ -453,7 +461,8 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     };
     let Some(pane)=find((*layout).root_pane,STATUS_NAME) else{return;};
     if name==b"info_waiting" && !safe {show(pane,false);return;}
-    let Some(line)=super::room_status::line() else{return;};
+    let overlay = (name==b"local_top" && list_tick()!=0).then(super::v3_lobby::line).flatten();
+    let Some(line)=overlay.or_else(super::room_status::line) else{return;};
     let n=line.iter().position(|b|*b==0).unwrap_or(line.len());
     let text=std::str::from_utf8(&line[..n]).unwrap_or("");
     if name==b"local_top" {lan_qr(pane,text);}
@@ -466,6 +475,7 @@ pub(super) fn install() {
     // Complete initialization for every dashboard reader before publication.
     drop(NAV.lock().unwrap());
     editor::prepare_labels();
+    super::v3_lobby::prepare();
     super::room_status::prepare_line();
     let base=unsafe{getRegionAddress(Region::Text)} as usize;
     let guard=|offset, expected| {

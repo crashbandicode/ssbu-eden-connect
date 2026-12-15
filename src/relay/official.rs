@@ -1,5 +1,5 @@
 //! Official JOIN uses the private v2 prefix and CV suffix. The room worker owns the selected regional socket.
-use super::{join, Name, Nonce};
+use super::{join, kind_for, v3, Name, Nonce};
 use crate::https::Scratch;
 use std::{
     io,
@@ -116,8 +116,14 @@ impl Region {
         code: &str,
         ticket: &[u8],
     ) -> io::Result<RegionalJoin> {
+        if code == "smash" {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.join_namespace(nonce, nick, code, ticket)
+    }
+
+    pub(crate) fn join_namespace(self, nonce: Nonce, nick: Name, code: &str, ticket: &[u8]) -> io::Result<RegionalJoin> {
         if code.is_empty()
-            || code == "smash"
             || code.len() > 32
             || code.as_bytes().contains(&0)
             || ticket.is_empty()
@@ -160,7 +166,12 @@ impl RegionalJoin {
         {
             return None;
         }
-        match super::kind(packet)? {
+        let version = self.bytes.bytes()[2];
+        let kind = kind_for(packet, version).or_else(|| {
+            // A v2-only endpoint can report a wire-version refusal in v2.
+            (version == 3 && super::kind(packet) == Some(3) && packet.get(12) == Some(&2)).then_some(3)
+        })?;
+        match kind {
             2 => {
                 let peers = peers(packet.get(25..)?)?;
                 let assigned = super::get::<4>(packet, 12)?;
@@ -168,7 +179,7 @@ impl RegionalJoin {
                 if assigned[..2] != [10, 13] || cookie == [0; 8] || packet[24] & 1 == 0 {
                     return None;
                 }
-                Some(Decision::Welcome(Lobby {
+                Some(Decision::Welcome(Box::new(Lobby {
                     assigned: assigned.into(),
                     cookie: Scratch::concat(&[cookie]),
                     endpoint,
@@ -179,7 +190,11 @@ impl RegionalJoin {
                     awaiting_pong: false,
                     rtt: u16::MAX,
                     directory: Directory::default(),
-                }))
+                    version,
+                    preference: None,
+                    browser: v3::Browser::default(),
+                    pairing: v3::Pairing::default(),
+                })))
             }
             // The base refusal includes the full 64-byte diagnostic after the reason.
             3 if packet.len() >= 77 => Some(Decision::Refused(packet[12])),
@@ -189,7 +204,7 @@ impl RegionalJoin {
 }
 
 pub enum Decision {
-    Welcome(Lobby),
+    Welcome(Box<Lobby>),
     Refused(u8),
 }
 
@@ -205,6 +220,10 @@ pub struct Lobby {
     awaiting_pong: bool,
     rtt: u16,
     directory: Directory,
+    version: u8,
+    preference: Option<Ipv4Addr>,
+    browser: v3::Browser,
+    pairing: v3::Pairing,
 }
 
 // Both recorded WELCOMEs were empty. The clean-room v0.6.0 table defines
@@ -232,7 +251,7 @@ fn peers(bytes: &[u8]) -> Option<Vec<(Ipv4Addr, Name)>> {
 
 impl Lobby {
     pub fn update_members(&mut self, source: SocketAddrV4, packet: &[u8]) -> bool {
-        if source != self.endpoint || super::kind(packet) != Some(7) {
+        if source != self.endpoint || kind_for(packet, self.version) != Some(7) {
             return false;
         }
         let Some(snapshot) = peers(&packet[4..]) else {
@@ -250,6 +269,7 @@ impl Lobby {
             return None;
         }
         let mut base = super::ping(self.nonce, now_ms, local);
+        base[2] = self.version;
         base[28..30].copy_from_slice(&self.rtt.to_be_bytes());
         self.last_ping = Some(now_ms);
         self.awaiting_pong = true;
@@ -263,7 +283,7 @@ impl Lobby {
     pub fn accept_pong(&mut self, source: SocketAddrV4, packet: &[u8], now_ms: u64) -> bool {
         if source != self.endpoint
             || packet.len() != 29
-            || super::kind(packet) != Some(5)
+            || kind_for(packet, self.version) != Some(5)
             || packet[16] & 1 == 0
             || !self.awaiting_pong
         {
@@ -280,11 +300,11 @@ impl Lobby {
 
     pub fn scan(&mut self, sequence: u32, now: u64) -> Scratch {
         self.directory.begin(sequence, now);
-        Scratch::concat(&[b"SN\x02\x09", self.cookie.bytes(), &sequence.to_be_bytes()])
+        Scratch::concat(&[&[b'S', b'N', self.version, 9], self.cookie.bytes(), &sequence.to_be_bytes()])
     }
 
     pub fn directory_packet(&mut self, source: SocketAddrV4, packet: &[u8], now: u64) -> bool {
-        source == self.endpoint && self.directory.receive(packet, now)
+        source == self.endpoint && kind_for(packet, self.version).is_some() && self.directory.receive(packet, now)
     }
 }
 
@@ -311,7 +331,7 @@ impl Directory {
         if packet.get(4..8) != Some(&seq.to_be_bytes()) {
             return false;
         }
-        match super::kind(packet) {
+        match packet.get(3) {
             Some(10) if packet.len() == 1164 && self.entries.len() < 24 => {
                 let net: &crate::ldn::Network = packet[12..].try_into().unwrap();
                 if !crate::ldn::valid_network(net) || packet[8..10] != [10, 13]
@@ -335,13 +355,14 @@ impl Directory {
 /// supplies monotonic milliseconds and sends only through its visit-owned FD.
 pub struct Connection {
     join: RegionalJoin,
+    prefer_v3: bool,
     endpoint: SocketAddrV4,
     listing_received: bool,
     retry_at: u64,
     ticket_until: u64,
     renew_at: u64,
     last_seen: u64,
-    lobby: Option<Lobby>,
+    lobby: Option<Box<Lobby>>,
 }
 
 fn refresh_delay(remaining_ms: u64) -> u64 {
@@ -355,6 +376,7 @@ impl Connection {
         }
         Ok(Self {
             join,
+            prefer_v3: false,
             endpoint,
             ticket_until,
             renew_at: refresh_delay(ticket_until),
@@ -363,6 +385,65 @@ impl Connection {
             retry_at: 0,
             lobby: None,
         })
+    }
+
+
+    /// Select v3 before sending the first JOIN. Keep the same ticket and partition.
+    pub fn with_v3(mut self) -> Self {
+        self.prefer_v3 = true;
+        self.set_version(3);
+        self
+    }
+
+    fn set_version(&mut self, version: u8) {
+        let bytes = self.join.bytes.bytes();
+        if version == bytes[2] {
+            return;
+        }
+        let (extension, tail) = if version == 3 { (&[][..], 118) } else { (&b"WS"[..], 116) };
+        self.join.bytes = Scratch::concat(&[b"SN", &[version], &bytes[3..116], extension, &bytes[tail..]]);
+    }
+
+    pub fn requested_v3(&self) -> bool { self.prefer_v3 }
+
+    pub fn version(&self) -> u8 {
+        self.join.bytes.bytes()[2]
+    }
+
+    pub fn browser(&self) -> Option<&v3::Browser> {
+        let room = self.lobby.as_ref()?;
+        (room.version == 3 && room.flags & 4 != 0).then_some(&room.browser)
+    }
+
+    pub fn refresh_browser(&mut self, now: u64) -> Option<Scratch> {
+        let room = self.lobby.as_mut()?;
+        (room.version == 3 && room.flags & 4 != 0).then(|| room.browser.refresh(now, room.cookie.bytes()))
+    }
+
+    pub fn prefer_row(&mut self, page: usize, index: usize) -> Option<Ipv4Addr> {
+        let host = self.browser()?.page(page).get(index)?.preferred_host()?;
+        self.lobby.as_mut()?.preference = Some(host);
+        self.close_browser();
+        Some(host)
+    }
+
+    pub fn preferred_host(&self) -> Option<Ipv4Addr> {
+        let room = self.lobby.as_ref()?;
+        match room.pairing.status() {
+            v3::MatchStatus::Matched { role: v3::NativeAction::Prefer(host), .. } => Some(host),
+            _ => room.preference,
+        }
+    }
+
+    pub fn close_browser(&mut self) {
+        if let Some(room) = &mut self.lobby {
+            room.browser.close();
+        }
+    }
+
+    pub fn pairing(&mut self) -> Option<&mut v3::Pairing> {
+        let room = self.lobby.as_mut()?;
+        (room.version == 3 && room.flags & 8 != 0).then_some(&mut room.pairing)
     }
 
     pub fn endpoint(&self) -> SocketAddrV4 { self.endpoint }
@@ -403,7 +484,7 @@ impl Connection {
     pub fn inbound_data(&self, source: SocketAddrV4, bytes: &[u8]) -> bool {
         if source != self.endpoint { return false; }
         let Some(ip) = self.assigned() else { return false };
-        let Some((r, _)) = super::read_data(bytes) else { return false };
+        let Some((r, _)) = super::read_data_for(bytes, self.version()) else { return false };
         let peer = *r.from.ip();
         super::relay_address(peer) && peer != ip && (r.broadcast || *r.to.ip() == ip)
     }
@@ -420,8 +501,13 @@ impl Connection {
     ) -> io::Result<()> {
         if self.admitted() && now.saturating_sub(self.last_seen) > 10_000 {
             self.lobby = None;
+            if self.prefer_v3 { self.set_version(3); }
         }
         if let Some(room) = self.lobby.as_mut() {
+            room.browser.tick(now);
+            if let Some(request) = room.pairing.outgoing(now, room.cookie.bytes()) {
+                send(self.endpoint, request.bytes())?;
+            }
             if let Some(ping) = room.ping(now, local) {
                 send(self.endpoint, ping.bytes())?;
             }
@@ -441,16 +527,27 @@ impl Connection {
         if let Some(room) = self.lobby.as_mut() {
             if room.accept_pong(source, packet, now) {
                 self.last_seen = now;
-            } else if super::kind(packet) == Some(7) {
+            } else if source == self.endpoint && room.version == 3 && matches!(kind_for(packet, 3), Some(18 | 19)) && room.flags & 4 != 0 {
+                let join = self.join.bytes.bytes();
+                // The local admission builder supplies the length-delimited mod vector before TK.
+                let mods_end = super::mod_vector_end(join, 120).expect("valid local JOIN");
+                room.browser.receive(packet, now, &join[76..116], &join[116..mods_end]);
+            } else if source == self.endpoint && room.version == 3 && kind_for(packet, 3) == Some(21) && room.flags & 8 != 0 {
+                room.pairing.receive(packet);
+            } else if kind_for(packet, room.version) == Some(7) {
                 room.update_members(source, packet);
             } else {
-                self.listing_received = room.directory_packet(source, packet, now) && super::kind(packet) == Some(10);
+                self.listing_received = room.directory_packet(source, packet, now) && kind_for(packet, room.version) == Some(10);
             }
         } else if self.retry_at != 0 && now < self.ticket_until {
             match self.join.reply(self.endpoint, source, packet) {
                 Some(Decision::Welcome(room)) => {
                     self.lobby = Some(room);
                     self.last_seen = now;
+                }
+                Some(Decision::Refused(2)) if self.version() == 3 => {
+                    self.set_version(2);
+                    self.retry_at = now.max(1);
                 }
                 Some(Decision::Refused(reason)) => return Err(reason),
                 None => (),
@@ -464,10 +561,9 @@ impl Connection {
         // too if a JOIN has been attempted.
         self.lobby = None;
         if std::mem::take(&mut self.retry_at) != 0 {
-            send(
-                self.endpoint,
-                &super::leave(self.join.bytes.bytes()[4..12].try_into().unwrap()),
-            )?;
+            let mut frame = super::leave(self.join.bytes.bytes()[4..12].try_into().unwrap());
+            frame[2] = self.version();
+            send(self.endpoint, &frame)?;
         }
         Ok(())
     }
