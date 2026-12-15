@@ -5,6 +5,8 @@ For the player controls and connection videos, see the [connection guide](../REA
 <details>
 <summary>Automation entry</summary>
 
+To enable file automation, create an empty `sd:/ultimate/smash-switch-connect/developer-automation` before starting Smash. An isolated developer boot also enables it. The automation marker alone preserves ordinary Nintendo Online. Without either marker, SSC skips command polling and SD event logging. Startup still discards a stale command.
+
 After the install line appears in `sd:/ultimate/smash-switch-connect/events.log`, atomically rename one complete UTF-8 file to `sd:/ultimate/smash-switch-connect/command.txt`. Use `join <IPv4> <port> <password>`, `host <port> <password>`, or `leave`. The remainder of a Join or Host line is the password, including spaces. The worker removes the file before acting. Wait for its outcome before publishing another. Startup discards a stale command.
 
 On the Main Menu, highlight the native Local Wireless dashboard row, issue Join or Host, then press A after `pending: enter local wireless`. From the stock Rooms List, the command reports `pending: re-enter local wireless`. Return to Main and deliberately re-enter through the native Local Wireless row. The pending selection stays in memory. Cancel, a different destination, a new command, or closing the game discards it.

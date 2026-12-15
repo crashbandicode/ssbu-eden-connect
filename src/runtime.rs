@@ -75,7 +75,8 @@ impl Notice {
 // Admission retirement posts the disconnect wake. Dropping the worker's
 // snapshot later must not create a new wake for a released game event.
 const NONBLOCK: i32 = 0x80; // Horizon MSG_DONTWAIT
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+static FILE_AUTOMATION: AtomicBool = AtomicBool::new(false);
 // Only the single room worker opens and services a transport. A terminal
 // control error can also be discovered inside an ENet receive callback.
 static CONTROL_FAILED: std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
@@ -271,6 +272,7 @@ impl Socket for Udp {
 
 fn event(msg: &str) {
     skyline::logging::log(msg);
+    if !FILE_AUTOMATION.load(Relaxed) { return; }
     if let Ok(mut f) = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -469,6 +471,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut epoch = 0u32;
     let mut scratch = vec![0; crate::proxy::MAX_UDP];
     let mut encoded = vec![0; crate::proxy::MAX_UDP + 40];
+    let file_automation = FILE_AUTOMATION.load(Relaxed);
     let mut next = Instant::now();
     let mut poll_errors = model::PollErrors::default();
     let mut seen = MARKS.cursor();
@@ -483,7 +486,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host);
         }
         editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host));
-        if Instant::now() >= next {
+        if file_automation && Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(100);
             let mut entry = 0;
             let present = model::entry_present(unsafe {
@@ -709,6 +712,10 @@ fn supported_install() -> Result<(), &'static str> {
 fn install() {
     let _ = fs::create_dir_all(DIR);
     let boot = quickplay::boot();
+    // Automation may also run on a stock Online boot without arming private hooks.
+    let automation = boot == crate::relay::quickplay::profile::Boot::Isolated
+        || entry_exists(c"sd:/ultimate/smash-switch-connect/developer-automation").unwrap_or(false);
+    FILE_AUTOMATION.store(automation, Relaxed);
     if let Err(message) = supported_install() {
         event(message);
         if boot == crate::relay::quickplay::profile::Boot::Isolated {

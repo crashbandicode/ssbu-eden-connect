@@ -22,6 +22,7 @@ use std::{
 const STACK_SIZE: usize = 32 * 1024;
 const POLL_MS: u64 = 4;
 const BATCH: usize = 16;
+const ADMISSION_MS: u64 = 10_000;
 const PRIORITY: i32 = 7;
 const IDEAL_CORE: i32 = 1;
 const CORE_MASK: u64 = 0x6;
@@ -203,6 +204,9 @@ impl Worker {
         loop {
             let turn = elapsed_ms(self.start);
             let scope = &self.scope;
+            if turn >= ADMISSION_MS && !self.outer.confirmed(scope.current()?, turn)? {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             self.outer
                 .tick(scope.current()?, turn, local, |to, packet| {
                     scope.current()?;
@@ -210,28 +214,29 @@ impl Worker {
                     scope.current()?;
                     sent
                 })?;
-            let deadline = self.receive(&mut wire)?;
-            let wake =
-                self.start + Duration::from_millis(deadline.min(turn.saturating_add(POLL_MS)));
-            if let Some(delay) = wake.checked_duration_since(Instant::now()) {
-                thread::sleep(delay);
-            }
+            let deadline = self.receive(&mut wire, turn.saturating_add(POLL_MS))?;
+            // Even a full or over-budget batch must give the loading threads a turn.
+            let delay = deadline.saturating_sub(elapsed_ms(self.start)).clamp(1, POLL_MS);
+            thread::sleep(Duration::from_millis(delay));
         }
     }
 
-    fn receive(&mut self, wire: &mut [u8]) -> io::Result<u64> {
+    fn receive(&mut self, wire: &mut [u8], batch_end: u64) -> io::Result<u64> {
         let mut deadline = self
             .outer
             .next_control_ms(self.scope.current()?, elapsed_ms(self.start))?;
         for _ in 0..BATCH {
             self.scope.current()?;
-            if elapsed_ms(self.start) >= deadline {
+            if elapsed_ms(self.start) >= deadline.min(batch_end) {
                 break;
             }
             let input = self.socket.read_unlogged(wire);
             let current = self.scope.current()?;
             let Some((source, len)) = input? else { break };
             let at = elapsed_ms(self.start);
+            if at >= ADMISSION_MS && !self.outer.confirmed(current, at)? {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             if let Some((route, payload)) =
                 self.outer
                     .receive_datagram(current, at, source, &wire[..len])

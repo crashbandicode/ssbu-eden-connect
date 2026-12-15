@@ -16,7 +16,7 @@ use std::{
     io,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 static VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -89,7 +89,7 @@ pub(super) fn visible() -> bool {
 }
 pub(super) fn show_if_configured() {
     VISIBLE.store(
-        super::entry_exists(developer::SETTINGS).unwrap_or(false),
+        FIXTURE_BOOT.load(Ordering::Acquire) && super::entry_exists(developer::SETTINGS).unwrap_or(false),
         Ordering::Release,
     );
 }
@@ -139,6 +139,7 @@ pub(super) struct Entry<P: EntryProvider = tcp_boundary::Relay> {
 
 impl<P: EntryProvider> Entry<P> {
     pub(super) fn open(generation: u32, open_provider: impl FnOnce(&dyn Fn() -> OnlineMode) -> io::Result<P>) -> io::Result<Self> {
+        if !FIXTURE_BOOT.load(Ordering::Acquire) { return Err(io::ErrorKind::PermissionDenied.into()); }
         let key = P::PROFILE.key(generation);
         if !matches!(mode(key), OnlineMode::Internal(_)) { return Err(io::ErrorKind::Interrupted.into()); }
         let mut relay = open_provider(&|| mode(key))?;
@@ -172,9 +173,6 @@ impl<P: EntryProvider> Entry<P> {
         let ms = elapsed.as_millis() as u64;
         if !matches!(current(), OnlineMode::Internal(_)) {
             return Err(io::ErrorKind::Interrupted.into());
-        }
-        if !self.admitted && elapsed >= Duration::from_secs(10) {
-            return Err(io::ErrorKind::TimedOut.into());
         }
         self.lease.check()?;
         let confirmed = self.relay.confirmed(current(), ms)?;
