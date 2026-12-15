@@ -1,6 +1,6 @@
 //! Native Pia keeps its SDK descriptors and poll semantics. Only the visit
 //! worker can forward their loopback datagrams to the admitted relay.
-use super::{account::Scope, native_scope, tcp_boundary::Relay};
+use super::{account::Scope, native_scope, tcp_boundary::Relay, BoundUdp};
 use crate::{
     https::Visit,
     imports::{self, Import},
@@ -15,7 +15,7 @@ use skyline::{
 use std::{
     ffi::{c_char, c_void, CStr},
     io,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
+    net::{Ipv4Addr, SocketAddrV4},
     sync::{Mutex, OnceLock},
 };
 
@@ -610,18 +610,18 @@ pub(super) fn install() -> bool {
 }
 
 pub(super) struct Forward {
-    socket: UdpSocket,
+    socket: BoundUdp,
     publication: Publication,
     packet: Box<[u8]>,
 }
 
 impl Forward {
     pub(super) fn bind(visit: Visit, address: Ipv4Addr) -> io::Result<Self> {
-        let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
-        socket.set_nonblocking(true)?;
-        let SocketAddr::V4(loopback) = socket.local_addr()? else {
+        let socket = BoundUdp::bind_address(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
+        let loopback = socket.bound_address()?;
+        if *loopback.ip() != Ipv4Addr::LOCALHOST || loopback.port() == 0 {
             return Err(io::ErrorKind::AddrNotAvailable.into());
-        };
+        }
         let publication = Publication {
             visit,
             address,
@@ -660,7 +660,7 @@ impl Forward {
             return;
         };
         let destination = SocketAddrV4::new(Ipv4Addr::LOCALHOST, owner.port);
-        let _ = self.socket.send_to(&self.packet[..n], destination);
+        let _ = self.socket.write(destination, &self.packet[..n]);
     }
 
     pub(super) fn service(
@@ -675,12 +675,12 @@ impl Forward {
             if !owns(visit) {
                 break;
             }
-            let (len, source) = match self.socket.recv_from(&mut self.packet) {
-                Ok((len, SocketAddr::V4(source))) if source.ip().is_loopback() => (len, source),
-                Ok(_) => continue,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(err) => return Err(err),
+            let Some((source, len)) = self.socket.read(&mut self.packet)? else {
+                break;
             };
+            if *source.ip() != Ipv4Addr::LOCALHOST {
+                continue;
+            }
             let Some((serial, to, payload)) = unpack(&self.packet[..len]) else {
                 continue;
             };

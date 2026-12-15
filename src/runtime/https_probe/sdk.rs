@@ -5,8 +5,8 @@ use super::Attempt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     ffi::CStr,
-    io::{self, Read},
-    net::{Ipv4Addr, SocketAddrV4},
+    io::{self, Read, Write},
+    net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4},
     thread,
     time::Duration,
 };
@@ -71,7 +71,7 @@ impl Drop for SslReference {
     }
 }
 
-pub(super) struct Fd(i32);
+pub(in crate::runtime) struct Fd(i32);
 impl Drop for Fd {
     fn drop(&mut self) {
         unsafe {
@@ -178,53 +178,152 @@ pub(super) fn closed_callback_port(port: u16) -> bool {
 }
 
 fn nonblocking(raw: i32) -> io::Result<Fd> {
-    if raw < 0 { return Err(errno()); }
+    if raw < 0 {
+        return Err(errno());
+    }
     let fd = Fd(raw);
     unsafe {
         let flags = libc::fcntl(raw, libc::F_GETFL);
-        if flags < 0 || libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 { return Err(errno()); }
+        if flags < 0 || libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(errno());
+        }
     }
     Ok(fd)
 }
 
 // Switch std::net::TcpListener::bind submits a shared NIFM request. Use the
 // same direct SDK socket and RAII owner as the existing outbound TLS path.
-pub(super) fn listen(addr: SocketAddrV4) -> io::Result<impl FnMut() -> io::Result<Fd>> {
+pub(in crate::runtime) fn tcp_listener(addr: SocketAddrV4) -> io::Result<Fd> {
     let listener = nonblocking(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) })?;
     let addr = native(addr);
     unsafe {
-        if libc::bind(listener.0, (&addr as *const libc::sockaddr_in).cast(), size_of_val(&addr) as _) < 0
-            || libc::listen(listener.0, 1) < 0 { return Err(errno()); }
+        if libc::bind(
+            listener.0,
+            (&addr as *const libc::sockaddr_in).cast(),
+            size_of_val(&addr) as _,
+        ) < 0
+            || libc::listen(listener.0, 1) < 0
+        {
+            return Err(errno());
+        }
     }
-    Ok(move || listener.accept())
+    Ok(listener)
 }
+
+pub(super) fn listen(addr: SocketAddrV4) -> io::Result<impl FnMut() -> io::Result<Fd>> {
+    let listener = tcp_listener(addr)?;
+    Ok(move || listener.accept_connection())
+}
+
+fn ipv4(addr: libc::sockaddr_in, len: libc::socklen_t) -> io::Result<SocketAddrV4> {
+    if (len as usize) < size_of::<libc::sockaddr_in>() || i32::from(addr.sin_family) != libc::AF_INET
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(SocketAddrV4::new(
+        Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()),
+        u16::from_be(addr.sin_port),
+    ))
+}
+
 impl Fd {
-    fn accept(&self) -> io::Result<Fd> {
+    fn accept_connection(&self) -> io::Result<Fd> {
         nonblocking(unsafe { libc::accept(self.0, std::ptr::null_mut(), std::ptr::null_mut()) })
     }
+
+    pub(in crate::runtime) fn local_addr(&self) -> io::Result<SocketAddrV4> {
+        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut len = size_of_val(&addr) as libc::socklen_t;
+        let result = unsafe {
+            libc::getsockname(self.0, (&mut addr as *mut libc::sockaddr_in).cast(), &mut len)
+        };
+        if result < 0 {
+            return Err(errno());
+        }
+        ipv4(addr, len)
+    }
+
+    pub(in crate::runtime) fn accept(&self) -> io::Result<(Fd, SocketAddr)> {
+        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        let mut len = size_of_val(&addr) as libc::socklen_t;
+        let raw = unsafe {
+            libc::accept(self.0, (&mut addr as *mut libc::sockaddr_in).cast(), &mut len)
+        };
+        let guest = nonblocking(raw)?;
+        Ok((guest, SocketAddr::V4(ipv4(addr, len)?)))
+    }
+
+    pub(in crate::runtime) fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        let how = match how {
+            Shutdown::Read => libc::SHUT_RD,
+            Shutdown::Write => libc::SHUT_WR,
+            Shutdown::Both => libc::SHUT_RDWR,
+        };
+        if unsafe { libc::shutdown(self.0, how) } < 0 {
+            return Err(errno());
+        }
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn poll_writable(&self) -> io::Result<bool> {
+        let mut poll = libc::pollfd {
+            fd: self.0,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let count = unsafe { libc::poll(&mut poll, 1, SLICE.as_millis() as i32) };
+        if count < 0 {
+            return Err(errno());
+        }
+        Ok(count != 0)
+    }
 }
+
 impl Read for Fd {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self).read(buf)
+    }
+}
+
+impl Read for &Fd {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = unsafe { libc::recv(self.0, buf.as_mut_ptr().cast(), buf.len(), 0) };
         usize::try_from(n).map_err(|_| errno())
     }
 }
-impl std::io::Write for Fd {
+
+impl Write for Fd {
+    fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+        (&*self).write(src)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Write for &Fd {
     fn write(&mut self, src: &[u8]) -> io::Result<usize> {
         let n = unsafe { libc::send(self.0, src.as_ptr().cast(), src.len(), 0) };
         usize::try_from(n).map_err(|_| errno())
     }
-    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
-fn tcp(a: &mut Attempt, addr: SocketAddrV4) -> io::Result<Fd> {
-    a.check()?;
+pub(in crate::runtime) fn connect_tcp(
+    addr: SocketAddrV4,
+    mut check: impl FnMut() -> io::Result<()>,
+) -> io::Result<Fd> {
+    check()?;
 
     let owner = nonblocking(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) })?;
     let raw = owner.0;
     let addr = native(addr);
     unsafe {
-        a.check()?;
+        check()?;
         if libc::connect(
             raw,
             (&addr as *const libc::sockaddr_in).cast(),
@@ -234,20 +333,16 @@ fn tcp(a: &mut Attempt, addr: SocketAddrV4) -> io::Result<Fd> {
             return Ok(owner);
         }
         let e = errno();
-        if e.raw_os_error() != Some(libc::EINPROGRESS) && e.kind() != io::ErrorKind::WouldBlock {
+        if e.raw_os_error() != Some(libc::EINPROGRESS)
+            && e.kind() != io::ErrorKind::WouldBlock
+            && !crate::model::would_block(e.raw_os_error())
+        {
             return Err(e);
         }
-        let mut p = libc::pollfd {
-            fd: raw,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
         loop {
-            a.check()?;
-            match libc::poll(&mut p, 1, SLICE.as_millis() as i32) {
-                -1 => return Err(errno()),
-                0 => continue,
-                _ => break,
+            check()?;
+            if owner.poll_writable()? {
+                break;
             }
         }
         let mut code = 0i32;
@@ -313,7 +408,7 @@ pub(super) fn exchange<T>(
     name: &CStr,
     body: impl FnOnce(&mut Stream<'_>) -> io::Result<T>,
 ) -> io::Result<T> {
-    let fd = tcp(a, target)?;
+    let fd = connect_tcp(target, || a.check())?;
 
     a.check()?;
 

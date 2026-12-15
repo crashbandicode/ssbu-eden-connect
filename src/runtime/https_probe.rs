@@ -2,7 +2,7 @@
 use super::local_scene::account_visit as current;
 use crate::https::Visit;
 use std::{io, sync::atomic::AtomicBool, time::{Duration,Instant}};
-mod sdk;
+pub(in crate::runtime) mod sdk;
 mod trial;
 mod regional;
 pub(super) use trial::Trial;

@@ -121,19 +121,28 @@ impl Drop for BoundUdp {
     }
 }
 impl BoundUdp {
-    fn local_endpoint(&self) -> SocketAddrV4 {
+    fn bound_address(&self) -> io::Result<SocketAddrV4> {
         let mut addr = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
         let mut size = size_of_val(&addr) as _;
-        unsafe { libc::getsockname(self.0, (&mut addr as *mut libc::sockaddr_in).cast(), &mut size); }
-        SocketAddrV4::new(room_status::lan_address().unwrap_or(Ipv4Addr::UNSPECIFIED), u16::from_be(addr.sin_port))
+        if unsafe { libc::getsockname(self.0, (&mut addr as *mut libc::sockaddr_in).cast(), &mut size) } < 0 {
+            return Err(errno());
+        }
+        Ok(SocketAddrV4::new(Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()), u16::from_be(addr.sin_port)))
+    }
+    fn local_endpoint(&self) -> SocketAddrV4 {
+        let port = self.bound_address().map_or(0, |a| a.port());
+        SocketAddrV4::new(room_status::lan_address().unwrap_or(Ipv4Addr::UNSPECIFIED), port)
     }
     fn bind_socket(port: u16) -> io::Result<Self> {
+        Self::bind_address(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
+    }
+    fn bind_address(address: SocketAddrV4) -> io::Result<Self> {
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
         if fd < 0 {
             return Err(socket_failure("socket", errno()));
         }
         let sock = Self(fd);
-        let a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
+        let a = native(address);
         if unsafe {
             libc::bind(
                 fd,

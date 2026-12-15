@@ -3,9 +3,16 @@
 //! only caller of the listeners and relay transport.
 
 use crate::relay::quickplay::{NativeRelay, OnlineMode};
+#[cfg(target_os = "switch")]
+use crate::runtime::https_probe::sdk::{self, Fd as TcpListener, Fd as TcpStream};
+#[cfg(not(target_os = "switch"))]
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+#[cfg(target_os = "switch")]
+use std::time::Instant;
 use std::{
     io::{self, Read, Write},
-    net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
+    net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4},
     num::NonZeroU32,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -122,27 +129,48 @@ pub(super) fn cancel(generation: NonZeroU32, service: Service, source_port: u16)
 
 // NativeRelay owns this wrapper so retiring the relay interrupts a pending
 // game stream even if the forwarding channel still has a reference.
-pub(super) struct RelayStream(Arc<TcpStream>);
+pub(super) struct RelayStream {
+    socket: Arc<TcpStream>,
+    #[cfg(target_os = "switch")]
+    preface_deadline: Option<Instant>,
+}
 
 impl Read for RelayStream {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.0.as_ref().read(bytes)
+        self.socket.as_ref().read(bytes)
     }
 }
 
 impl Write for RelayStream {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.as_ref().write(bytes)
+        let result = self.socket.as_ref().write(bytes);
+        #[cfg(target_os = "switch")]
+        if let Some(deadline) = self.preface_deadline {
+            match &result {
+                // NativeRelay writes the unconsumed suffix of its preface.
+                Ok(written) if *written == bytes.len() => self.preface_deadline = None,
+                Err(err) if retryable(err) => {
+                    if Instant::now() >= deadline {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    self.socket.poll_writable()?;
+                    // NativeRelay checks visit admission before each retry.
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                _ => {}
+            }
+        }
+        result
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0.as_ref().flush()
+        self.socket.as_ref().flush()
     }
 }
 
 impl Drop for RelayStream {
     fn drop(&mut self) {
-        let _ = self.0.shutdown(Shutdown::Both);
+        let _ = self.socket.shutdown(Shutdown::Both);
     }
 }
 
@@ -227,7 +255,7 @@ impl TcpForward {
                 continue;
             }
             let destination = SocketAddrV4::new(self.virtual_service, service.port());
-            if guest.set_nonblocking(true).is_ok() {
+            if prepare_for_pump(&guest).is_ok() {
                 if let Ok(upstream) =
                     open_relay(relay, service, source.port(), destination, &current)
                 {
@@ -269,9 +297,57 @@ impl Drop for TcpForward {
 }
 
 fn listen() -> io::Result<TcpListener> {
-    let socket = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
-    socket.set_nonblocking(true)?;
+    let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+    #[cfg(target_os = "switch")]
+    return sdk::tcp_listener(address);
+    #[cfg(not(target_os = "switch"))]
+    {
+        let socket = TcpListener::bind(address)?;
+        socket.set_nonblocking(true)?;
+        Ok(socket)
+    }
+}
+
+#[cfg(target_os = "switch")]
+fn connect(
+    address: SocketAddrV4,
+    timeout: Duration,
+    mode: OnlineMode,
+    current: &impl Fn() -> (OnlineMode, u64),
+) -> io::Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
+    sdk::connect_tcp(address, || {
+        if current().0 != mode {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(not(target_os = "switch"))]
+fn connect(
+    address: SocketAddrV4,
+    timeout: Duration,
+    _mode: OnlineMode,
+    _current: &impl Fn() -> (OnlineMode, u64),
+) -> io::Result<TcpStream> {
+    let socket = TcpStream::connect_timeout(&SocketAddr::V4(address), timeout)?;
+    socket.set_write_timeout(Some(timeout))?;
     Ok(socket)
+}
+
+#[cfg(not(target_os = "switch"))]
+fn prepare_for_pump(socket: &TcpStream) -> io::Result<()> {
+    socket.set_nonblocking(true)
+}
+
+#[cfg(target_os = "switch")]
+fn prepare_for_pump(_socket: &TcpStream) -> io::Result<()> {
+    // SDK connect and accept both return a nonblocking descriptor.
+    Ok(())
 }
 
 fn open_relay(
@@ -282,23 +358,18 @@ fn open_relay(
     current: impl Fn() -> (OnlineMode, u64),
 ) -> io::Result<Arc<TcpStream>> {
     let mut opened = None;
-    relay.open_stream(
-        service as i32,
-        source_port,
-        destination,
-        current,
-        |address, timeout| {
-            let socket = Arc::new(TcpStream::connect_timeout(
-                &SocketAddr::V4(address),
-                timeout,
-            )?);
-            socket.set_write_timeout(Some(timeout))?;
-            opened = Some(Arc::clone(&socket));
-            Ok(RelayStream(socket))
-        },
-    )?;
+    let (mode, _) = current();
+    relay.open_stream(service as i32, source_port, destination, &current, |address, timeout| {
+        let socket = Arc::new(connect(address, timeout, mode, &current)?);
+        opened = Some(Arc::clone(&socket));
+        Ok(RelayStream {
+            socket,
+            #[cfg(target_os = "switch")]
+            preface_deadline: Some(Instant::now() + timeout),
+        })
+    })?;
     let socket = opened.ok_or(io::ErrorKind::NotConnected)?;
-    if let Err(err) = socket.set_nonblocking(true) {
+    if let Err(err) = prepare_for_pump(&socket) {
         relay.close_stream(service as i32);
         return Err(err);
     }
@@ -384,11 +455,15 @@ impl Pipe {
 }
 
 fn retryable(err: &io::Error) -> bool {
+    #[cfg(target_os = "switch")]
+    if crate::model::would_block(err.raw_os_error()) {
+        return true;
+    }
     matches!(
         err.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "switch")))]
 mod tests;
