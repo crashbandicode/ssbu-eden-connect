@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-const GAME_SERVICE: Ipv4Addr = Ipv4Addr::new(10, 13, 0, 1);
+pub(crate) const GAME_SERVICE: Ipv4Addr = Ipv4Addr::new(10, 13, 0, 1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Reported by the scene owner at each native I/O boundary. Scene and admission

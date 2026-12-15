@@ -1,0 +1,235 @@
+//! Static guards and caller adapters for retail 13.0.5 system account work.
+use super::{Provider, Route, Scope, CACHE_CAPACITY};
+use std::{
+    ffi::{c_char, c_void},
+    mem,
+};
+
+const APP_PREFLIGHT: usize = 0x1681180;
+pub(in crate::runtime::quickplay) const APP_PREFLIGHT_STORE: usize = 0x22b887c;
+pub(in crate::runtime::quickplay) const NEX_SCHEDULE: usize = 0x249a20;
+const NEX_WORKER: usize = 0x249cd0;
+pub(in crate::runtime::quickplay) const NEX_WORKER_SLOT: usize = 0x52a7a68;
+const NEX_STRING_ASSIGN: usize = 0x1b3cb0;
+const NEX_RESULT_INIT: usize = 0x1b4200;
+const NEX_COMPLETE: usize = 0x249e20;
+const NEX_RELEASE: usize = 0x1cd870;
+const NEX_LOOKUP: usize = 0x1cd7d0;
+const NEX_USE_THREAD_CONTEXT: usize = 0x52af1d8;
+const NEX_DEFAULT_CONTEXT: usize = 0x52af110;
+
+const NEX_SUCCESS: u32 = 0x0001_0001;
+const NEX_LOCAL_FAILURE: u32 = 0x8001_0004;
+
+// FNV-1a over 64 bytes at each retail text site, as in the Main dashboard.
+const WINDOWS: &[(usize, u32)] = &[
+    (APP_PREFLIGHT, 0x3d1108b0),
+    (0x16811c4, 0x1a1e3fb2),
+    (0x16811d4, 0xb1dabea9),
+    (0x16812bc, 0x05df0aab),
+    (0x16812d4, 0xe77ec4ee),
+    (0x16812e0, 0xba7b12e4),
+    (0x16812ec, 0xac370c52),
+    (0x19762a8, 0x55107d48),
+    (0x22b8818, 0xe77ca334),
+    (APP_PREFLIGHT_STORE, 0xf7c4fd4b),
+    (0x3755f54, 0x425d6afa),
+    (0x3755f74, 0x23eb1198),
+    (0x3756150, 0x518542be),
+    (0x3755b50, 0x535200e6),
+    (0x3755d18, 0x48b7ddd1),
+    (0x3755ddc, 0x847161b2),
+    (0x2490a8, 0x77dd68f7),
+    (0x249a30, 0x2a0a446e),
+    (NEX_WORKER, 0x9e101a37),
+    (0x249d74, 0x3404710c),
+    (0x249ff4, 0x8bb64065),
+    (0x24a024, 0xfd9408b3),
+    (0x24a044, 0x72f6df7a),
+    (0x24a0bc, 0x34db42e7),
+    (NEX_STRING_ASSIGN, 0x4cddeb48),
+    (NEX_RESULT_INIT, 0xc23d1773),
+    (NEX_COMPLETE, 0x54cb051f),
+    (0x249190, 0x9729d5b6),
+    (0x249d10, 0xc44f933b),
+    (0x249d4c, 0xbf6044b2),
+    (NEX_LOOKUP, 0x8ad8b57a),
+    (0x2494a0, 0x51cfd70f),
+    (0x249920, 0x5b881328),
+    (0x3755f34, 0x57cef534),
+    (0x24950c, 0xf8dfb197),
+    (0x249554, 0x09521c78),
+    (0x249c10, 0x2681b8c8),
+    (0x249c28, 0x9a6ba4cd),
+    (0x249c3c, 0x0b989a04),
+    (0x249c50, 0x9c044c44),
+    (NEX_SCHEDULE, 0xcdaa3d31),
+    (0x249f24, 0xb6fe0799),
+    (NEX_RELEASE, 0xf6a8f038),
+];
+
+pub(in crate::runtime::quickplay) struct RetailAccount {
+    base: usize,
+}
+
+impl RetailAccount {
+    /// Qualify all paths before the owner installs the two scoped workers.
+    /// `text` starts at the retail main text base. `slot` is the relocated
+    /// callback currently stored in the producer's worker slot.
+    pub(in crate::runtime::quickplay) fn qualify(
+        version: &str,
+        text: &[u8],
+        slot: usize,
+    ) -> Option<Self> {
+        let base = text.as_ptr() as usize;
+        if version != "13.0.5" || base.checked_add(NEX_WORKER)? != slot {
+            return None;
+        }
+        for &(offset, expected) in WINDOWS {
+            let window = text.get(offset..offset + 64)?;
+            let observed = window.iter().fold(2166136261u32, |hash, byte| {
+                (hash ^ u32::from(*byte)).wrapping_mul(16777619)
+            });
+            if observed != expected {
+                return None;
+            }
+        }
+        Some(Self { base })
+    }
+
+    /// The caller receives this for an explicit ordinary Online route only.
+    pub(in crate::runtime::quickplay) fn original_preflight(
+        &self,
+    ) -> unsafe extern "C" fn(*mut u8) {
+        unsafe { mem::transmute(self.base + APP_PREFLIGHT) }
+    }
+
+    pub(in crate::runtime::quickplay) fn original_worker(&self) -> usize {
+        self.base + NEX_WORKER
+    }
+
+    /// Replace the account task stored from x9 at APP_PREFLIGHT_STORE. The
+    /// caller binds the task to its selected visit for the whole task lifetime.
+    ///
+    /// # Safety
+    /// task is the live retail task pointer that the original callback receives.
+    pub(in crate::runtime::quickplay) unsafe fn preflight(
+        &self,
+        provider: &Provider,
+        scope: Scope,
+        task: *mut u8,
+    ) -> Route<()> {
+        let mut available = false;
+        let route = provider.availability(scope, &mut available);
+        if matches!(route, Route::Stock) {
+            return Route::Stock;
+        }
+        if task.is_null() {
+            return Route::Closed;
+        }
+        let counter = unsafe { task.add(0x214).cast::<i32>() };
+        let current = unsafe { counter.read() };
+        match route {
+            Route::Fixture(()) if available && (1..19).contains(&current) => unsafe {
+                counter.write(current - 1);
+            },
+            Route::Closed if (0..19).contains(&current) => unsafe {
+                task.add(0x1c8 + current as usize * 4)
+                    .cast::<u32>()
+                    .write(1);
+            },
+            _ => {}
+        }
+        route
+    }
+
+    /// Mirrors the default scheduler lookup before Nintendo's async request.
+    /// The alternate per-thread selector can allocate and stays closed here.
+    ///
+    /// # Safety
+    /// worker is the live retail callback object in its native scheduling phase.
+    unsafe fn default_worker_live(
+        &self,
+        worker: *const u8,
+    ) -> bool {
+        if worker.is_null() {
+            return false;
+        }
+        let flag = (self.base + NEX_USE_THREAD_CONTEXT) as *const u8;
+        if unsafe { flag.read_volatile() } != 0 {
+            return false;
+        }
+        let slot = (self.base + NEX_DEFAULT_CONTEXT + 0x28) as *const *const u8;
+        let instance = unsafe { slot.read() };
+        if instance.is_null() {
+            return false;
+        }
+        let state = unsafe { instance.add(0x10).cast::<*const u8>().read() };
+        if state.is_null() {
+            return false;
+        }
+        let scheduler = unsafe { state.add(0x18).cast::<*const c_void>().read() };
+        if scheduler.is_null() {
+            return false;
+        }
+        let lookup: unsafe extern "C" fn(*const c_void, u32) -> *const c_void =
+            unsafe { mem::transmute(self.base + NEX_LOOKUP) };
+        let work_id = unsafe { worker.add(0xa0).cast::<u32>().read() };
+        !unsafe { lookup(scheduler, work_id) }.is_null()
+    }
+
+    /// Complete a private worker through the original scheduler. The successful
+    /// path fills the token and account ID before publishing SDK completion.
+    ///
+    /// # Safety
+    /// worker is the live object passed to the callback by the retail scheduler.
+    pub(in crate::runtime::quickplay) unsafe fn nex_worker(
+        &self,
+        provider: &Provider,
+        scope: Scope,
+        worker: *mut u8,
+    ) {
+        if worker.is_null() {
+            return;
+        }
+        let sdk_result = unsafe { worker.add(0xf8).cast::<*mut u32>().read() };
+        if sdk_result.is_null() {
+            let release: unsafe extern "C" fn(*mut u8) =
+                unsafe { mem::transmute(self.base + NEX_RELEASE) };
+            unsafe { release(worker) };
+            return;
+        }
+
+        let mut result = NEX_LOCAL_FAILURE;
+        if matches!(scope, Scope::Internal(_)) && unsafe { self.default_worker_live(worker) } {
+            let mut cache = [0; CACHE_CAPACITY];
+            let mut length = 0;
+            let string = unsafe { worker.add(0xe8).cast::<*mut c_void>().read() };
+            let id = unsafe { worker.add(0xf0).cast::<*mut u64>().read() };
+            if let Route::Fixture(account_id) = provider.load_outputs(scope, &mut cache, &mut length)
+                && !string.is_null()
+                && !id.is_null()
+            {
+                let assign: unsafe extern "C" fn(*mut c_void, *const c_char) =
+                    unsafe { mem::transmute(self.base + NEX_STRING_ASSIGN) };
+                unsafe {
+                    assign(string, cache.as_ptr().cast::<c_char>());
+                    id.write(account_id);
+                    worker.add(0xa8).cast::<u32>().write(0);
+                }
+                result = NEX_SUCCESS;
+            }
+            crate::https::wipe(&mut cache);
+        }
+
+        let mut descriptor = [0u64; 3];
+        let init: unsafe extern "C" fn(*mut [u64; 3], *const u32) =
+            unsafe { mem::transmute(self.base + NEX_RESULT_INIT) };
+        let complete: unsafe extern "C" fn(*mut u8, *const [u64; 3]) =
+            unsafe { mem::transmute(self.base + NEX_COMPLETE) };
+        unsafe {
+            init(&mut descriptor, &result);
+            complete(worker, &descriptor);
+        }
+    }
+}

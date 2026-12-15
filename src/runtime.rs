@@ -685,6 +685,7 @@ fn install() {
         Err(_) => { event("Legacy NRO check failed"); return; }
     }
     // restriction: NATIVE-GUARD
+    quickplay::install();
     if !local_scene::install() { event("local wireless scene guard unavailable"); }
     // restriction: NATIVE-GUARD
     if dashboard_asset::register().is_some() { dashboard::install(); } else { event("dashboard resource service unavailable"); }

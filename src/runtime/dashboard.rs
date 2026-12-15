@@ -208,7 +208,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
         else if on_form {paint_text(status,match nav.page {
             Page::Account => "Switch account",
             // restriction: INTERNAL-ONLINE
-            Page::InternalOnline => "Native login held",
+            Page::InternalOnline => "Internal service",
             _ => "Not connected",
         },false);}
     }
@@ -221,7 +221,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             (Page::InternalOnline,1) => "OpenSmash Online",
             (Page::InternalOnline,2) => if labels.message.is_empty() { "Checking settings" } else { labels.message },
             // restriction: INTERNAL-ONLINE
-            (Page::InternalOnline,3) => "Identity, sockets and save\nawait qualification",
+            (Page::InternalOnline,3) => if super::quickplay::native_ready() { "Press A, then choose Online\nat the top menu" } else { "" },
             (Page::Menu,1)=>"Smash Switch\nConnect",(Page::Menu,2)=>"Join Eden room",(Page::Menu,3)=>"Host Eden room",
             (Page::Menu,4)=>"OpenSmash",(Page::Menu,5)=>"Account",
             (Page::Private,1)=>"OpenSmash",(Page::Private,2)=>"Join private host",(Page::Private,3)=>"Host for OpenSmash",(Page::Private,4)=>"Official rooms",
@@ -387,6 +387,13 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
                             nav.index=usize::from(nav.page==Page::PrivateHost);
                         }
                     }
+                }
+                Page::InternalOnline if super::quickplay::take_native() => {
+                    move_native_cursor(selector,3);
+                    CAPTURED_SELECTOR.store(0,Ordering::Release);
+                    nav.page=Page::Native;
+                    nav.visible=false;
+                    hide_controls(root);
                 }
                 Page::Official=>{
                     match nav.index {

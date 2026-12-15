@@ -1,23 +1,75 @@
 //! The developer visit is selected from SSC on Main. Ordinary Online never arms it.
+mod account;
+mod retail_tcp;
+mod tcp_boundary;
+
 use super::{editor, local_scene, BoundUdp};
 use crate::{
     https::Visit,
     relay::{
         name,
-        quickplay::{developer, NativeRelay, OnlineMode},
+        quickplay::{developer, OnlineMode, GAME_SERVICE},
     },
 };
 use std::{
     fs::File,
     io,
-    net::{SocketAddrV4, TcpStream},
-    num::NonZeroU64,
+    net::SocketAddrV4,
+    num::{NonZeroU32, NonZeroU64},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 static SELECTED: AtomicU32 = AtomicU32::new(0);
+
+// NATIVE is set only by a second, explicit A on the admitted private seat.
+// Keep its ownership on transport loss until leaving the native Online sequence.
+static NATIVE: AtomicU32 = AtomicU32::new(0);
+static READY: AtomicU32 = AtomicU32::new(0);
+static HOOKS: OnceLock<bool> = OnceLock::new();
+
+fn visit(generation: u32) -> Option<Visit> {
+    let id = NonZeroU64::new(u64::from(generation))?;
+    Some(Visit { scene: id, admission: id })
+}
+
+fn native_scope() -> account::Scope {
+    let generation = NATIVE.load(Ordering::Acquire);
+    let Some(visit) = visit(generation) else { return account::Scope::Stock };
+    if SELECTED.load(Ordering::Acquire) == generation && READY.load(Ordering::Acquire) == generation {
+        account::Scope::Internal(visit)
+    } else {
+        account::Scope::Closed
+    }
+}
+
+pub(super) fn take_native() -> bool {
+    let generation = editor::form_generation();
+    generation != 0 && local_scene::main_menu()
+        && SELECTED.load(Ordering::Acquire) == generation
+        && READY.load(Ordering::Acquire) == generation
+        && NATIVE.compare_exchange(0, generation, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+pub(super) fn native_ready() -> bool {
+    let generation = editor::form_generation();
+    generation != 0 && READY.load(Ordering::Acquire) == generation
+}
+
+pub(super) fn main_transition(sequence: u32) {
+    if NATIVE.load(Ordering::Acquire) == 0 || sequence >> 24 != 7 {
+        NATIVE.store(0, Ordering::Release);
+        revoke();
+    }
+}
+
+pub(super) fn install() {
+    if super::entry_exists(developer::SETTINGS).unwrap_or(false) {
+        HOOKS.get_or_init(|| account::install() && retail_tcp::install());
+    }
+}
 
 pub(super) fn visible() -> bool {
     VISIBLE.load(Ordering::Acquire)
@@ -41,23 +93,21 @@ pub(super) fn select() -> bool {
     false
 }
 pub(super) fn revoke() {
-    SELECTED.store(0, Ordering::Release);
+    if NATIVE.load(Ordering::Acquire) == 0 {
+        SELECTED.store(0, Ordering::Release);
+        READY.store(0, Ordering::Release);
+    }
 }
 
 fn mode(generation: u32) -> OnlineMode {
-    if generation != 0
-        && SELECTED.load(Ordering::Acquire) == generation
-        && editor::form_generation() == generation
-        && local_scene::main_menu()
+    let native = NATIVE.load(Ordering::Acquire);
+    let on_form = editor::form_generation() == generation && local_scene::main_menu();
+    if generation != 0 && SELECTED.load(Ordering::Acquire) == generation
+        && (native == generation || (native == 0 && on_form))
     {
-        let scene = NonZeroU64::new(u64::from(generation)).unwrap();
-        OnlineMode::Internal(Visit {
-            scene,
-            admission: scene,
-        })
-    } else {
-        OnlineMode::Closed
+        return OnlineMode::Internal(visit(generation).unwrap());
     }
+    OnlineMode::Closed
 }
 
 pub(super) struct Entry {
@@ -65,7 +115,8 @@ pub(super) struct Entry {
     start: Instant,
     socket: BoundUdp,
     local: SocketAddrV4,
-    relay: NativeRelay<TcpStream>,
+    forward: Option<tcp_boundary::TcpForward>,
+    relay: tcp_boundary::Relay,
     admitted: bool,
 }
 
@@ -90,12 +141,14 @@ impl Entry {
             socket,
             local,
             relay,
+            forward: None,
             admitted: false,
         })
     }
 
     pub(super) fn service(&mut self, scratch: &mut [u8]) -> io::Result<Option<&'static str>> {
-        let current = || mode(self.generation);
+        let generation = self.generation;
+        let current = || mode(generation);
         let elapsed = self.start.elapsed();
         let ms = elapsed.as_millis() as u64;
         if !matches!(current(), OnlineMode::Internal(_)) {
@@ -125,8 +178,33 @@ impl Entry {
         let confirmed = self.relay.confirmed(current(), ms)?;
         if confirmed && !self.admitted {
             self.admitted = true;
-            return Ok(Some("Internal relay admitted"));
+            // This marker is inside the manufactured title save mounted by the game.
+            // Merely copying the developer pointer to a regular profile cannot arm Online.
+            if !super::entry_exists(c"save:/ssc-internal-fixture")? {
+                return Ok(Some("Internal relay admitted; use fixture save"));
+            }
+            if HOOKS.get() != Some(&true) {
+                return Ok(Some("Internal relay admitted; native hooks unavailable"));
+            }
+            let OnlineMode::Internal(visit) = current() else { return Err(io::ErrorKind::Interrupted.into()) };
+            if account::publish(&mut self.relay, visit, ms).is_err() {
+                return Ok(Some("Internal relay admitted; check fixture identity"));
+            }
+            self.forward = Some(tcp_boundary::TcpForward::bind(NonZeroU32::new(generation).unwrap(), current(), GAME_SERVICE)?);
+            READY.store(generation, Ordering::Release);
+            return Ok(Some("Enter internal Online"));
+        }
+        if let Some(forward) = &mut self.forward {
+            forward.service(&mut self.relay, || (current(), self.start.elapsed().as_millis() as u64))?;
         }
         Ok(None)
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        let _ = READY.compare_exchange(self.generation, 0, Ordering::AcqRel, Ordering::Acquire);
+        let _ = SELECTED.compare_exchange(self.generation, 0, Ordering::AcqRel, Ordering::Acquire);
+        if let Some(visit) = visit(self.generation) { account::withdraw(visit); }
     }
 }

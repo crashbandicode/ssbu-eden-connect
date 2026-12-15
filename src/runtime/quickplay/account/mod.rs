@@ -1,0 +1,243 @@
+//! Account callbacks for the explicitly selected internal visit.
+use crate::{
+    https::Visit,
+    relay::quickplay::{NativeRelay, OnlineMode},
+};
+use std::{ffi::CStr, io, sync::Mutex};
+
+#[derive(Clone, Copy)]
+pub(super) enum Scope {
+    Stock,
+    Internal(Visit),
+    Closed,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Route<T> {
+    Stock,
+    Fixture(T),
+    Closed,
+}
+
+// Maximum fixture string, including the native fixed-width name and final NUL.
+const CACHE_CAPACITY: usize = b"ssbu-port.1.".len() + 16 + 1 + 32 + 1;
+
+struct Fixture {
+    visit: Visit,
+    cache: [u8; CACHE_CAPACITY],
+    length: usize,
+    id: u64,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        crate::https::wipe(&mut self.cache);
+        unsafe { std::ptr::write_volatile(&mut self.id, 0) };
+    }
+}
+
+impl Fixture {
+    fn load<S>(relay: &mut NativeRelay<S>, visit: Visit, now_ms: u64) -> io::Result<Self> {
+        let mode = OnlineMode::Internal(visit);
+        let mut fixture = Self {
+            visit,
+            cache: [0; CACHE_CAPACITY],
+            length: 0,
+            id: 0,
+        };
+        relay.load_account_cache(mode, now_ms, &mut fixture.cache, &mut fixture.length)?;
+        let filled = fixture.cache.get(..=fixture.length).ok_or(io::ErrorKind::InvalidData)?;
+        CStr::from_bytes_with_nul(filled).map_err(|_| io::ErrorKind::InvalidData)?;
+        let mut id = [0; 8];
+        relay.load_account_id(mode, now_ms, &mut id)?;
+        fixture.id = u64::from_le_bytes(id);
+        crate::https::wipe(&mut id);
+        Ok(fixture)
+    }
+}
+
+pub(super) struct Provider {
+    fixture: Mutex<Option<Fixture>>,
+}
+
+impl Provider {
+    pub(super) const fn new() -> Self {
+        Self {
+            fixture: Mutex::new(None),
+        }
+    }
+
+    /// Called by the relay owner after confirmation and on refresh. Leases and
+    /// visit invalidation are owned by the caller, which withdraws on exit.
+    pub(super) fn publish<S>(
+        &self,
+        relay: &mut NativeRelay<S>,
+        visit: Visit,
+        now_ms: u64,
+    ) -> io::Result<()> {
+        let next = Fixture::load(relay, visit, now_ms);
+        let mut current = self
+            .fixture
+            .try_lock()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        match next {
+            Ok(fixture) => {
+                *current = Some(fixture);
+                Ok(())
+            }
+            Err(error) => {
+                if current
+                    .as_ref()
+                    .is_some_and(|fixture| fixture.visit == visit)
+                {
+                    *current = None;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The owner also invalidates its admission before withdrawing. A false
+    /// return means a callback was reading the snapshot and withdrawal can retry.
+    pub(super) fn withdraw(&self, visit: Visit) -> bool {
+        let Ok(mut current) = self.fixture.try_lock() else {
+            return false;
+        };
+        if current
+            .as_ref()
+            .is_some_and(|fixture| fixture.visit == visit)
+        {
+            *current = None;
+        }
+        true
+    }
+
+    fn access<T>(&self, scope: Scope, f: impl FnOnce(&Fixture) -> Route<T>) -> Route<T> {
+        let visit = match scope {
+            Scope::Stock => return Route::Stock,
+            Scope::Internal(visit) => visit,
+            Scope::Closed => return Route::Closed,
+        };
+        let Ok(current) = self.fixture.try_lock() else {
+            return Route::Closed;
+        };
+        match current.as_ref() {
+            Some(fixture) if fixture.visit == visit => f(fixture),
+            _ => Route::Closed,
+        }
+    }
+
+    pub(super) fn availability(&self, scope: Scope, output: &mut bool) -> Route<()> {
+        self.access(scope, |_| {
+            *output = true;
+            Route::Fixture(())
+        })
+    }
+
+    fn load_outputs(&self, scope: Scope, output: &mut [u8], length: &mut usize) -> Route<u64> {
+        self.access(scope, |fixture| {
+            let Some(dest) = output.get_mut(..=fixture.length) else {
+                return Route::Closed;
+            };
+            dest.copy_from_slice(&fixture.cache[..=fixture.length]);
+            *length = fixture.length;
+            Route::Fixture(fixture.id)
+        })
+    }
+}
+
+#[cfg(target_os = "switch")]
+mod hooks;
+#[cfg(target_os = "switch")]
+mod stock;
+#[cfg(target_os = "switch")]
+pub(super) use hooks::{install, publish, withdraw};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    fn visit(generation: u64) -> Visit {
+        let generation = NonZeroU64::new(generation).unwrap();
+        Visit {
+            scene: generation,
+            admission: generation,
+        }
+    }
+
+    #[test]
+    fn routes_only_the_published_visit_and_preserves_failed_outputs() {
+        let provider = Provider::new();
+        let mut token = [0xa5; CACHE_CAPACITY];
+        token[..4].copy_from_slice(b"abc\0");
+        *provider.fixture.lock().unwrap() = Some(Fixture {
+            visit: visit(1),
+            cache: token,
+            length: 3,
+            id: 0xff00_0102_0304_0506,
+        });
+
+        let mut available = false;
+        assert_eq!(
+            provider.availability(Scope::Stock, &mut available),
+            Route::Stock
+        );
+        assert_eq!(
+            provider.availability(Scope::Internal(visit(2)), &mut available),
+            Route::Closed
+        );
+        assert!(!available);
+        assert_eq!(
+            provider.availability(Scope::Internal(visit(1)), &mut available),
+            Route::Fixture(())
+        );
+        assert!(available);
+
+        let admission_only_changed = Visit {
+            admission: NonZeroU64::new(2).unwrap(),
+            ..visit(1)
+        };
+        let mut bytes = [0xa5; 5];
+        let mut length = 7;
+        assert_eq!(
+            provider.load_outputs(
+                Scope::Internal(admission_only_changed),
+                &mut bytes,
+                &mut length
+            ),
+            Route::Closed
+        );
+        assert_eq!(
+            provider.load_outputs(Scope::Closed, &mut bytes, &mut length),
+            Route::Closed
+        );
+        assert_eq!(
+            provider.load_outputs(Scope::Internal(visit(1)), &mut bytes[..3], &mut length),
+            Route::Closed
+        );
+        assert_eq!((bytes, length), ([0xa5; 5], 7));
+        assert_eq!(
+            provider.load_outputs(Scope::Internal(visit(1)), &mut bytes, &mut length),
+            Route::Fixture(0xff00_0102_0304_0506)
+        );
+        assert_eq!((&bytes, length), (b"abc\0\xa5", 3));
+
+        let active_reader = provider.fixture.lock().unwrap();
+        assert_eq!(
+            provider.load_outputs(Scope::Internal(visit(1)), &mut bytes, &mut length),
+            Route::Closed
+        );
+        drop(active_reader);
+        assert!(provider.withdraw(visit(2)));
+        assert_eq!(
+            provider.load_outputs(Scope::Internal(visit(1)), &mut bytes, &mut length),
+            Route::Fixture(0xff00_0102_0304_0506)
+        );
+        assert!(provider.withdraw(visit(1)));
+        assert_eq!(
+            provider.load_outputs(Scope::Internal(visit(1)), &mut bytes, &mut length),
+            Route::Closed
+        );
+    }
+}

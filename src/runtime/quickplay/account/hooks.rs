@@ -1,0 +1,164 @@
+//! The retail scheduler keeps ownership of both native task objects.
+use super::{
+    Provider, Scope,
+    stock::{APP_PREFLIGHT_STORE, NEX_SCHEDULE, NEX_WORKER_SLOT, RetailAccount},
+};
+use crate::{https::Visit, relay::quickplay::NativeRelay};
+use skyline::hooks::{InlineCtx, Region, getRegionAddress};
+use std::{
+    io,
+    num::NonZeroU64,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+};
+
+static RETAIL: OnceLock<RetailAccount> = OnceLock::new();
+static BOUNDARY: OnceLock<bool> = OnceLock::new();
+static PROVIDER: Provider = Provider::new();
+static WORKERS: [Worker; 8] = [const { Worker::new() }; 8];
+
+const FREE: usize = 0;
+const RESERVED: usize = 1;
+
+struct Worker {
+    owner: AtomicUsize,
+    scene: AtomicU64,
+    admission: AtomicU64,
+}
+
+impl Worker {
+    const fn new() -> Self {
+        Self {
+            owner: AtomicUsize::new(FREE),
+            scene: AtomicU64::new(0),
+            admission: AtomicU64::new(0),
+        }
+    }
+
+    fn bind(&self, worker: usize, visit: Visit) -> bool {
+        if worker <= RESERVED
+            || self.owner.compare_exchange(FREE, RESERVED, Ordering::Acquire, Ordering::Relaxed).is_err()
+        {
+            return false;
+        }
+        self.scene.store(visit.scene.get(), Ordering::Relaxed);
+        self.admission.store(visit.admission.get(), Ordering::Relaxed);
+        self.owner.store(worker, Ordering::Release);
+        true
+    }
+
+    fn take(&self, worker: usize) -> Option<Visit> {
+        if worker <= RESERVED
+            || self.owner.compare_exchange(worker, RESERVED, Ordering::Acquire, Ordering::Relaxed).is_err()
+        {
+            return None;
+        }
+        let scene = self.scene.load(Ordering::Relaxed);
+        let admission = self.admission.load(Ordering::Relaxed);
+        self.owner.store(FREE, Ordering::Release);
+        Some(Visit {
+            scene: NonZeroU64::new(scene)?,
+            admission: NonZeroU64::new(admission)?,
+        })
+    }
+}
+
+// The callback table can be built before Main. Substitute only the known
+// member and choose its route each time the application dispatches it.
+#[skyline::hook(offset = APP_PREFLIGHT_STORE, inline)]
+unsafe fn preflight_slot(ctx: &mut InlineCtx) {
+    let Some(retail) = RETAIL.get() else { return };
+    if ctx.registers[9].x() as usize == retail.original_preflight() as usize {
+        ctx.registers[9].set_x(app_preflight as *const () as u64);
+    }
+}
+
+unsafe extern "C" fn app_preflight(task: *mut u8) {
+    let Some(retail) = RETAIL.get() else { return };
+    let scope = super::super::native_scope();
+    if matches!(scope, Scope::Stock) {
+        unsafe { (retail.original_preflight())(task) };
+    } else {
+        unsafe { retail.preflight(&PROVIDER, scope, task) };
+    }
+}
+
+#[skyline::hook(offset = NEX_SCHEDULE, inline)]
+unsafe fn schedule_worker(ctx: &mut InlineCtx) {
+    let Some(retail) = RETAIL.get() else { return };
+    let scope = super::super::native_scope();
+    if matches!(scope, Scope::Stock) {
+        return;
+    }
+    let worker = ctx.registers[19].x() as usize;
+    let expected = ctx.registers[8].x() as usize == retail.original_worker();
+    let callback: unsafe extern "C" fn(*mut u8) = match scope {
+        Scope::Internal(visit) if expected && WORKERS.iter().any(|slot| slot.bind(worker, visit)) => {
+            fixture_worker
+        }
+        _ => reject_worker,
+    };
+    ctx.registers[8].set_x(callback as *const () as u64);
+}
+
+unsafe extern "C" fn fixture_worker(worker: *mut u8) {
+    let Some(retail) = RETAIL.get() else { return };
+    let captured = WORKERS.iter().find_map(|slot| slot.take(worker as usize));
+    let scope = match (captured, super::super::native_scope()) {
+        (Some(visit), Scope::Internal(current)) if visit == current => Scope::Internal(visit),
+        _ => Scope::Closed,
+    };
+    unsafe { retail.nex_worker(&PROVIDER, scope, worker) };
+}
+
+unsafe extern "C" fn reject_worker(worker: *mut u8) {
+    if let Some(retail) = RETAIL.get() {
+        unsafe { retail.nex_worker(&PROVIDER, Scope::Closed, worker) };
+    }
+}
+
+pub(in crate::runtime::quickplay) fn install() -> bool {
+    *BOUNDARY.get_or_init(|| {
+        let mut version = skyline::nn::oe::DisplayVersion { name: [0; 16] };
+        unsafe { skyline::nn::oe::GetDisplayVersion(&mut version) };
+        let observed = version.name.split(|&ch| ch == 0).next().unwrap_or_default();
+        let Ok(version) = std::str::from_utf8(observed) else { return false };
+        if version != crate::model::SUPPORTED_VERSION {
+            return false;
+        }
+
+        let base = unsafe { getRegionAddress(Region::Text) } as usize;
+        let rodata = unsafe { getRegionAddress(Region::Rodata) } as usize;
+        let bss = unsafe { getRegionAddress(Region::Bss) } as usize;
+        let Some(text_len) = rodata.checked_sub(base) else { return false };
+        let Some(slot) = base.checked_add(NEX_WORKER_SLOT) else { return false };
+        if base == 0 || slot < rodata || slot > bss.saturating_sub(std::mem::size_of::<usize>()) {
+            return false;
+        }
+
+        let text = unsafe { std::slice::from_raw_parts(base as *const u8, text_len) };
+        let callback = unsafe { (slot as *const usize).read_volatile() };
+        let Some(retail) = RetailAccount::qualify(version, text, callback) else { return false };
+        if RETAIL.set(retail).is_err() {
+            return false;
+        }
+        skyline::install_hooks!(preflight_slot, schedule_worker);
+        true
+    })
+}
+
+pub(in crate::runtime::quickplay) fn publish<S>(
+    relay: &mut NativeRelay<S>,
+    visit: Visit,
+    now_ms: u64,
+) -> io::Result<()> {
+    PROVIDER.publish(relay, visit, now_ms)
+}
+
+pub(in crate::runtime::quickplay) fn withdraw(visit: Visit) -> bool {
+    // In-flight callbacks keep their original visit until the scheduler calls
+    // them. Revocation changes native_scope before clearing the provider.
+    PROVIDER.withdraw(visit)
+}
