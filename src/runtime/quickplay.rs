@@ -174,7 +174,7 @@ impl<P: EntryProvider> Entry<P> {
             self.admitted = true;
             // This marker is inside the manufactured title save mounted by the game.
             // Merely copying the developer pointer to a regular profile cannot arm Online.
-            if !FIXTURE_BOOT.load(Ordering::Acquire) || !super::entry_exists(P::PROFILE.save_marker())? {
+            if !FIXTURE_BOOT.load(Ordering::Acquire) || !P::PROFILE.owns_mounted_save(super::entry_exists)? {
                 return Ok(Some("Internal relay admitted; use fixture save"));
             }
             if HOOKS.get() != Some(&true) {

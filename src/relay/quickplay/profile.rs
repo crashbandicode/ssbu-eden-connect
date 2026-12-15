@@ -36,6 +36,17 @@ impl NativeProfile {
         })
     }
 
+    pub fn owns_mounted_save(
+        self,
+        mut exists: impl FnMut(&CStr) -> std::io::Result<bool>,
+    ) -> std::io::Result<bool> {
+        let other = match self {
+            Self::OpenSmash => Self::Arena,
+            Self::Arena => Self::OpenSmash,
+        };
+        Ok(exists(self.save_marker())? && !exists(other.save_marker())?)
+    }
+
     pub fn save_marker(self) -> &'static CStr {
         match self {
             Self::OpenSmash => c"save:/ssc-internal-fixture",
@@ -47,6 +58,22 @@ impl NativeProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mounted_save_requires_exactly_one_matching_owner() {
+        for opensmash in [false, true] {
+            for arena in [false, true] {
+                let exists = |name: &CStr| Ok(if name == NativeProfile::OpenSmash.save_marker() {
+                    opensmash
+                } else {
+                    arena
+                });
+                assert_eq!(NativeProfile::OpenSmash.owns_mounted_save(exists).unwrap(), opensmash && !arena);
+                assert_eq!(NativeProfile::Arena.owns_mounted_save(exists).unwrap(), arena && !opensmash);
+            }
+        }
+        assert!(NativeProfile::Arena.owns_mounted_save(|_| Err(std::io::ErrorKind::Other.into())).is_err());
+    }
+
     #[test]
     fn providers_use_distinct_saves_and_admissions_in_the_same_scene() {
         let a = NativeProfile::OpenSmash;
