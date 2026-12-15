@@ -10,6 +10,7 @@ mod room_status;
 pub(crate) mod https_probe;
 mod public_address;
 mod private;
+mod regional_lease;
 mod v3_lobby;
 use room_status::Status;
 use crate::proxy::Profile;
@@ -83,7 +84,8 @@ fn normal_io() -> bool {
 }
 static UDP_SENT:AtomicU64=AtomicU64::new(0);
 static UDP_RECEIVED:AtomicU64=AtomicU64::new(0);
-struct Udp(i32, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>);
+struct BoundUdp(i32);
+struct Udp(std::sync::Arc<BoundUdp>, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>);
 unsafe extern "C" {
     #[link_name="nnsocketClose"]
     fn close_udp(fd:i32)->i32;
@@ -109,30 +111,36 @@ fn socket_failure(call: &str, e: io::Error) -> io::Error {
     ));
     e
 }
-impl Drop for Udp {
+impl Drop for BoundUdp {
     fn drop(&mut self) {
-        unsafe {
-            if self.0>=0 && close_udp(self.0)<0 {
-                event(&format!("socket_error call=close errno={:?}",errno().raw_os_error()));
-            }
+        if self.0 >= 0 && unsafe { close_udp(self.0) } < 0 {
+            socket_failure("close", errno());
         }
     }
 }
-impl Udp {
-    fn local_endpoint(&self) -> SocketAddrV4 {
+impl BoundUdp {
+    fn bound_address(&self) -> io::Result<SocketAddrV4> {
         let mut addr = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
         let mut size = size_of_val(&addr) as _;
-        unsafe { libc::getsockname(self.0, (&mut addr as *mut libc::sockaddr_in).cast(), &mut size); }
-        SocketAddrV4::new(room_status::lan_address().unwrap_or(Ipv4Addr::UNSPECIFIED), u16::from_be(addr.sin_port))
+        if unsafe { libc::getsockname(self.0, (&mut addr as *mut libc::sockaddr_in).cast(), &mut size) } < 0 {
+            return Err(errno());
+        }
+        Ok(SocketAddrV4::new(Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()), u16::from_be(addr.sin_port)))
     }
-    fn open(port:u16, visit:std::num::NonZeroU64) -> io::Result<Self> {
-        if !local_scene::MODE.permits(Some(visit)) { return Err(io::ErrorKind::NotConnected.into()); }
+    fn local_endpoint(&self) -> SocketAddrV4 {
+        let port = self.bound_address().map_or(0, |a| a.port());
+        SocketAddrV4::new(room_status::lan_address().unwrap_or(Ipv4Addr::UNSPECIFIED), port)
+    }
+    fn bind_socket(port: u16) -> io::Result<Self> {
+        Self::bind_address(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
+    }
+    fn bind_address(address: SocketAddrV4) -> io::Result<Self> {
         let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
         if fd < 0 {
             return Err(socket_failure("socket", errno()));
         }
-        let sock = Self(fd,visit,None,None);
-        let a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
+        let sock = Self(fd);
+        let a = native(address);
         if unsafe {
             libc::bind(
                 fd,
@@ -146,8 +154,18 @@ impl Udp {
         Ok(sock)
     }
 }
-impl Udp {
-    fn write(&mut self,to:SocketAddrV4,bytes:&[u8])->io::Result<usize>{
+impl BoundUdp {
+    fn write(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
+        self.write_unlogged(to, bytes).map_err(|error| socket_failure("sendto", error))
+    }
+    fn write_packet(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<()> {
+        match self.write_unlogged(to, bytes)? {
+            0 => Ok(()), // Nonblocking UDP. A later control tick retries.
+            n if n == bytes.len() => Ok(()),
+            _ => Err(io::ErrorKind::WriteZero.into()),
+        }
+    }
+    fn write_unlogged(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
         let a = native(to);
         let n = unsafe {
             libc::sendto(
@@ -164,15 +182,17 @@ impl Udp {
             if model::would_block(e.raw_os_error()) {
                 Ok(0)
             } else {
-                Err(socket_failure("sendto", e))
+                Err(e)
             }
         } else {
             UDP_SENT.fetch_add(1,Relaxed);
             Ok(n as usize)
         }
     }
-    fn read(&mut self,wire:&mut [u8])->io::Result<Option<(SocketAddrV4,usize)>>{
-        if !(local_scene::MODE.permits(Some(self.1)) && (self.2.is_some() || normal_io()) || self.2.is_some() && local_scene::closing_window(self.1)) { return Err(io::ErrorKind::NotConnected.into()); }
+    fn read(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+        self.read_unlogged(wire).map_err(|error| socket_failure("recvfrom", error))
+    }
+    fn read_unlogged(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
         let mut a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
         let mut len = size_of::<libc::sockaddr_in>() as _;
         let n = unsafe {
@@ -190,12 +210,24 @@ impl Udp {
             return if model::would_block(e.raw_os_error()) {
                 Ok(None)
             } else {
-                Err(socket_failure("recvfrom", e))
+                Err(e)
             };
         }
         UDP_RECEIVED.fetch_add(1,Relaxed);
         let n = n as usize;
         Ok(Some((SocketAddrV4::new(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()), u16::from_be(a.sin_port)),n)))
+    }
+}
+impl Udp {
+    fn open(port:u16, visit:std::num::NonZeroU64) -> io::Result<Self> {
+        if !local_scene::MODE.permits(Some(visit)) { return Err(io::ErrorKind::NotConnected.into()); }
+        Ok(Self(std::sync::Arc::new(BoundUdp::bind_socket(port)?), visit, None, None))
+    }
+    fn local_endpoint(&self) -> SocketAddrV4 { self.0.local_endpoint() }
+    fn write(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> { self.0.write(to, bytes) }
+    fn read(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4,usize)>> {
+        if !(local_scene::MODE.permits(Some(self.1)) && (self.2.is_some() || normal_io()) || self.2.is_some() && local_scene::closing_window(self.1)) { return Err(io::ErrorKind::NotConnected.into()); }
+        self.0.read(wire)
     }
 }
 impl Socket for Udp {
@@ -237,8 +269,11 @@ impl Socket for Udp {
     }
 }
 
+static FILE_AUTOMATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn event(msg: &str) {
     skyline::logging::log(msg);
+    if !FILE_AUTOMATION.load(Relaxed) { return; }
     if let Ok(mut f) = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -287,7 +322,7 @@ impl Session {
             },
             |mut session| {
                 let socket=session.socket();
-                let fd=std::mem::replace(&mut socket.0,-1);
+                let fd=std::mem::replace(&mut std::sync::Arc::get_mut(&mut socket.0).expect("exclusive ENet socket").0,-1);
                 let rc=unsafe {close_udp(fd)};
                 let (acknowledged,unacknowledged)=socket.2.as_ref().unwrap().counts();
                 drop(session);
@@ -435,6 +470,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut epoch = 0u32;
     let mut scratch = vec![0; crate::proxy::MAX_UDP];
     let mut encoded = vec![0; crate::proxy::MAX_UDP + 40];
+    let file_automation = FILE_AUTOMATION.load(Relaxed);
     let mut next = Instant::now();
     let mut poll_errors = model::PollErrors::default();
     let mut seen = MARKS.cursor();
@@ -449,7 +485,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host);
         }
         editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host));
-        if Instant::now() >= next {
+        if file_automation && Instant::now() >= next {
             next = Instant::now() + Duration::from_millis(100);
             let mut entry = 0;
             let present = model::entry_present(unsafe {
@@ -662,6 +698,7 @@ fn install() {
     let mut v = nn::oe::DisplayVersion { name: [0; 16] };
     unsafe { nn::oe::GetDisplayVersion(&mut v) };
     let _ = fs::create_dir_all(DIR);
+    FILE_AUTOMATION.store(entry_exists(c"sd:/ultimate/smash-switch-connect/developer-automation").unwrap_or(false), Relaxed);
     if v.name.split(|&ch| ch == 0).next() != Some(model::SUPPORTED_VERSION.as_bytes()) {
         event("result=unsupported_version");
         return;

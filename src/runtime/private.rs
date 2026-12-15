@@ -33,6 +33,7 @@ struct Advert {
 pub(super) struct Private {
     pub socket: Udp,
     pub room: Room,
+    pub(super) lease: Option<super::regional_lease::Lease>,
     pub port: u16,
     clock: Instant,
     local: SocketAddrV4,
@@ -62,6 +63,7 @@ impl Private {
         Box::new(Self {
             socket,
             room,
+            lease: None,
             port,
             local,
             clock,
@@ -98,6 +100,7 @@ impl Private {
         self.data(&buf[..n])
     }
     pub fn data(&mut self, w: &[u8]) -> bool {
+        if self.lease.as_ref().is_some_and(|l| !l.live()) { return false; }
         self.room.send(w, &mut |to, w| {
             self.socket.send(to, w).is_ok_and(|n| n == w.len())
         })
@@ -270,6 +273,7 @@ impl Private {
         buf: &mut [u8],
         mut gameplay: impl FnMut(&[u8]),
     ) -> Result<(), &'static str> {
+        if self.lease.as_ref().is_some_and(|l| !l.live()) { return Err("room_closed"); }
         let now = self.now();
         if let Some(c) = self.room.region() {
             if c.requested_v3() {
@@ -289,7 +293,11 @@ impl Private {
             if !normal_io() || !local_scene::MODE.permits(Some(self.socket.1)) {
                 break;
             }
-            let Some((from, n)) = self.socket.read(buf).map_err(|_| "socket_error")? else {
+            let input = match &mut self.lease {
+                Some(lease) => lease.read(buf)?,
+                None => self.socket.read(buf).map_err(|_| "socket_error")?,
+            };
+            let Some((from, n)) = input else {
                 break;
             };
             if !normal_io() || !local_scene::MODE.permits(Some(self.socket.1)){return Ok(());}
@@ -377,6 +385,7 @@ impl Private {
         Ok(())
     }
     pub fn close(&mut self) {
+        if let Some(lease) = &mut self.lease { lease.stop(); return; }
         // Only the private protocol's terminal notice may use the closing window.
         let mut terminal = |to, w: &[u8]| {
             (local_scene::MODE.permits(Some(self.socket.1))

@@ -35,9 +35,9 @@ struct Active {
     visit: Visit,
     serial: u64,
     socket: Udp,
-    local: SocketAddrV4,
     start: Instant,
-    connection: Connection,
+    lease: crate::runtime::regional_lease::Lease,
+    admitted: Option<Connection>,
 }
 
 #[derive(Default)]
@@ -105,30 +105,20 @@ impl Worker {
 
     pub(super) fn admitted_room(&mut self) -> Option<Box<crate::runtime::private::Private>> {
         let a = self.active.as_ref()?;
-        if !owns(a.visit, a.serial) || !a.connection.admitted() { return None; }
+        if !owns(a.visit, a.serial) || a.admitted.is_none() || !a.lease.live() { return None; }
         let a = self.active.take()?;
-        let room = crate::relay::room::Room::official(a.connection);
-        Some(crate::runtime::private::Private::with_room(a.socket, room, 39421, a.start))
+        let room = crate::relay::room::Room::official(a.admitted?);
+        let mut room = crate::runtime::private::Private::with_room(a.socket, room, 39421, a.start);
+        room.lease = Some(a.lease);
+        Some(room)
     }
     pub(super) fn busy(&self) -> bool { self.active.is_some() || self.pending.is_some() }
     pub(super) fn leave(&mut self) {
         self.pending = None;
-        if let Some(mut active) = self.active.take() {
-            let _ = active.connection.leave(|to, bytes| {
-                if owns(active.visit, active.serial) {
-                    active.socket.send(to, bytes)?;
-                } else if crate::runtime::local_scene::closing_window(active.visit.scene) {
-                    // The sole post-release write is the regional type-8 LEAVE
-                    // to this socket's admitted (or still pending) endpoint.
-                    active.socket.write(to, bytes)?;
-                }
-                Ok(())
-            });
-            // Scene loss closes the socket even if its WELCOME or LEAVE was lost.
-        }
+        self.active.take(); // Lease::drop revokes, sends the terminal notice and joins.
     }
 
-    pub(super) fn service(&mut self, scratch: &mut [u8]) -> Option<&'static str> {
+    pub(super) fn service(&mut self) -> Option<&'static str> {
         if self.pending.as_ref().is_some_and(|p| {
             !owns(p.visit, p.serial) || (!p.inventory.load(std::sync::atomic::Ordering::Acquire) && p.start.elapsed() >= Duration::from_secs(10))
         }) {
@@ -184,14 +174,11 @@ impl Worker {
                     endpoint,
                     p.lifetime.as_millis().min(u128::from(u64::MAX)) as u64,
                 )?;
-                Ok(Active {
-                    visit: p.visit,
-                    serial: p.serial,
-                    start: p.start,
-                    socket,
-                    local,
-                    connection: if p.v3 {connection.with_v3()} else {connection},
-                })
+                let connection = if p.v3 { connection.with_v3() } else { connection };
+                let lease = crate::runtime::regional_lease::Lease::start(p.visit, p.serial,
+                    p.start, socket.0.clone(), local, connection)?;
+                Ok(Active { visit: p.visit, serial: p.serial, start: p.start, socket,
+                    lease, admitted: None })
             };
             match open() {
                 Ok(active) => self.active = Some(active),
@@ -204,44 +191,15 @@ impl Worker {
             self.leave();
             return Some("Left official lobby");
         }
-        let now = a.start.elapsed().as_millis() as u64;
-        let before = a.connection.admitted();
-        let mut io = || -> Result<(), &'static str> {
-            // Limit service per tick so the game can retire the visit promptly.
-            for _ in 0..16 {
-                let Some((from, n)) = a
-                    .socket
-                    .read(scratch)
-                    .map_err(|_| "Regional receive failed")?
-                else {
-                    break;
-                };
-                if let Some(packet) = scratch.get(..n) {
-                    a.connection
-                        .receive(from, packet, now)
-                        // restriction: CODED-RELAY
-                        .map_err(|reason| crate::relay::official::refusal_message(reason, "Official lobby refused admission"))?;
-                }
+        if a.admitted.is_some() { return None; }
+        match a.lease.admission() {
+            Ok(Some(connection)) => {
+                a.admitted = Some(connection);
+                Some("Admitted to private official lobby")
             }
-            a.connection
-                .tick(now, a.local, |to, bytes| {
-                    if !owns(a.visit, a.serial) {
-                        return Err(io::ErrorKind::Interrupted.into());
-                    }
-                    a.socket.send(to, bytes).map(|_| ())
-                })
-                .map_err(|_| "Official lobby connection ended")
-        };
-        if let Err(reason) = io() {
-            self.active = None;
-            return Some(reason);
+            Ok(None) => None,
+            Err(reason) => { self.active = None; Some(reason) }
         }
-        let after = a.connection.admitted();
-        (before != after).then_some(if after {
-            "Admitted to private official lobby"
-        } else {
-            "Rejoining private official lobby"
-        })
     }
 }
 

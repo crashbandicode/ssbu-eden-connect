@@ -602,3 +602,46 @@ fn official_command_requires_region_and_full_private_code() {
         assert!(command(bad).is_none());
     }
 }
+
+#[test]
+fn regional_lease_survives_a_stalled_room_consumer() {
+    use relay::official::Connection;
+    let endpoint = "192.0.2.1:39421".parse().unwrap();
+    let local = "192.0.2.2:41000".parse().unwrap();
+    for version in [2, 3] {
+        let nonce = [7; 8];
+        let join = Region::Europe.admission(nonce, relay::name("Test"), "unit", b"fixture").unwrap();
+        let connection = Connection::new(join, endpoint, 60_000).unwrap();
+        let mut connection = if version == 3 { connection.with_v3() } else { connection };
+        assert_eq!(connection.next_join_ms(), 0);
+        connection.tick(1, local, |_, _| Ok(())).unwrap();
+        let mut welcome = [0; 26];
+        welcome[..4].copy_from_slice(&[b'S', b'N', version, 2]);
+        welcome[4..12].copy_from_slice(&nonce);
+        welcome[12..16].copy_from_slice(&[10, 13, 0, 42]);
+        welcome[16..24].fill(8);
+        welcome[24] = 1;
+        connection.receive(endpoint, &welcome, 5).unwrap();
+        let mut pulse = connection.take_heartbeat().unwrap();
+        assert!(connection.take_heartbeat().is_none());
+        for i in 0..24 {
+            let now = 5 + 1000 * i;
+            assert_eq!(pulse.next_control_ms(now), now);
+            assert!(!pulse.expired(now));
+            let ping = pulse.ping(now, local).unwrap();
+            let mut pong = [0; 29];
+            pong[..4].copy_from_slice(&[b'S', b'N', version, 5]);
+            pong[4..12].copy_from_slice(&ping.bytes()[12..20]);
+            pong[16] = 1;
+            assert!(pulse.accept_pong(endpoint, &pong, now + 5));
+            assert!(!pulse.accept_pong(endpoint, &pong, now + 6));
+        }
+        // The room worker first observes admission after a whole native load.
+        connection.tick(23_011, local, |_, _| panic!("second heartbeat owner")).unwrap();
+        assert!(connection.admitted());
+        assert_eq!(connection.assigned().unwrap().octets(), [10, 13, 0, 42]);
+        assert!(!pulse.expired(33_010));
+        assert!(pulse.expired(33_011));
+        assert_eq!(connection.terminal_packet().unwrap()[2..4], [version, 8]);
+    }
+}

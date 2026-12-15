@@ -200,12 +200,13 @@ impl RegionalJoin {
                     assigned: assigned.into(),
                     cookie: Scratch::concat(&[cookie]),
                     endpoint,
-                    nonce: super::get(packet, 4)?,
+                    heartbeat: Some(Heartbeat {
+                        endpoint, version, cookie: Scratch::concat(&[cookie]),
+                        nonce: super::get(packet, 4)?, last_seen: 0,
+                        last_ping: None, awaiting_pong: false, rtt: u16::MAX,
+                    }),
                     flags: packet[24],
                     peers,
-                    last_ping: None,
-                    awaiting_pong: false,
-                    rtt: u16::MAX,
                     directory: Directory::default(),
                     version,
                     preference: None,
@@ -232,10 +233,7 @@ pub struct Lobby {
     pub peers: Vec<(Ipv4Addr, Name)>,
     endpoint: SocketAddrV4,
     cookie: Scratch,
-    nonce: Nonce,
-    last_ping: Option<u64>,
-    awaiting_pong: bool,
-    rtt: u16,
+    heartbeat: Option<Heartbeat>,
     directory: Directory,
     version: u8,
     preference: Option<Ipv4Addr>,
@@ -266,22 +264,37 @@ fn peers(bytes: &[u8]) -> Option<Vec<(Ipv4Addr, Name)>> {
     )
 }
 
-impl Lobby {
-    pub fn update_members(&mut self, source: SocketAddrV4, packet: &[u8]) -> bool {
-        if source != self.endpoint || kind_for(packet, self.version) != Some(7) {
-            return false;
-        }
-        let Some(snapshot) = peers(&packet[4..]) else {
-            return false;
-        };
-        self.peers = snapshot;
-        true
+/// Moved to the sole socket reader after WELCOME. The room worker keeps
+/// the V3 directory, pairing state and renewable ticket.
+pub(crate) struct Heartbeat {
+    endpoint: SocketAddrV4,
+    version: u8,
+    nonce: Nonce,
+    cookie: Scratch,
+    last_seen: u64,
+    last_ping: Option<u64>,
+    awaiting_pong: bool,
+    rtt: u16,
+}
+
+const PING_INTERVAL_MS: u64 = 1_000;
+const LEASE_MS: u64 = 10_000;
+
+impl Heartbeat {
+    pub(crate) fn expired(&self, now: u64) -> bool {
+        now > self.last_seen.saturating_add(LEASE_MS)
+    }
+
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn next_control_ms(&self, now: u64) -> u64 {
+        let ping = self.last_ping.map_or(now, |sent| sent.saturating_add(PING_INTERVAL_MS));
+        ping.min(self.last_seen.saturating_add(LEASE_MS).saturating_add(1))
     }
 
     pub fn ping(&mut self, now_ms: u64, local: SocketAddrV4) -> Option<Scratch> {
         if self
             .last_ping
-            .is_some_and(|sent| now_ms.saturating_sub(sent) < 1000)
+            .is_some_and(|sent| now_ms.saturating_sub(sent) < PING_INTERVAL_MS)
         {
             return None;
         }
@@ -311,8 +324,31 @@ impl Lobby {
             return false;
         }
         self.rtt = u16::try_from(now_ms - stamp).unwrap_or(u16::MAX);
+        self.last_seen = now_ms;
         self.awaiting_pong = false;
         true
+    }
+
+}
+
+impl Lobby {
+    pub fn update_members(&mut self, source: SocketAddrV4, packet: &[u8]) -> bool {
+        if source != self.endpoint || kind_for(packet, self.version) != Some(7) {
+            return false;
+        }
+        let Some(snapshot) = peers(&packet[4..]) else {
+            return false;
+        };
+        self.peers = snapshot;
+        true
+    }
+
+    pub fn ping(&mut self, now_ms: u64, local: SocketAddrV4) -> Option<Scratch> {
+        self.heartbeat.as_mut()?.ping(now_ms, local)
+    }
+
+    pub fn accept_pong(&mut self, source: SocketAddrV4, packet: &[u8], now_ms: u64) -> bool {
+        self.heartbeat.as_mut().is_some_and(|pulse| pulse.accept_pong(source, packet, now_ms))
     }
 
     pub fn scan(&mut self, sequence: u32, now: u64) -> Scratch {
@@ -378,7 +414,6 @@ pub struct Connection {
     retry_at: u64,
     ticket_until: u64,
     renew_at: u64,
-    last_seen: u64,
     lobby: Option<Box<Lobby>>,
 }
 
@@ -397,7 +432,6 @@ impl Connection {
             endpoint,
             ticket_until,
             renew_at: refresh_delay(ticket_until),
-            last_seen: 0,
             listing_received: false,
             retry_at: 0,
             lobby: None,
@@ -515,6 +549,23 @@ impl Connection {
         super::relay_address(peer) && peer != ip && (r.broadcast || *r.to.ip() == ip)
     }
 
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn take_heartbeat(&mut self) -> Option<Heartbeat> {
+        self.lobby.as_mut()?.heartbeat.take()
+    }
+
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn next_join_ms(&self) -> u64 {
+        self.retry_at.min(self.ticket_until)
+    }
+
+    pub(crate) fn terminal_packet(&self) -> Option<[u8; 12]> {
+        if self.retry_at == 0 { return None; }
+        let mut frame = super::leave(self.join.bytes.bytes()[4..12].try_into().unwrap());
+        frame[2] = self.version();
+        Some(frame)
+    }
+
     pub fn admitted(&self) -> bool {
         self.lobby.is_some()
     }
@@ -525,7 +576,7 @@ impl Connection {
         local: SocketAddrV4,
         mut send: impl FnMut(SocketAddrV4, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        if self.admitted() && now.saturating_sub(self.last_seen) > 10_000 {
+        if self.lobby.as_ref().and_then(|room| room.heartbeat.as_ref()).is_some_and(|pulse| pulse.expired(now)) {
             self.lobby = None;
             if self.prefer_v3 { self.set_version(3); }
         }
@@ -551,9 +602,8 @@ impl Connection {
     pub fn receive(&mut self, source: SocketAddrV4, packet: &[u8], now: u64) -> Result<(), u8> {
         self.listing_received = false;
         if let Some(room) = self.lobby.as_mut() {
-            if room.accept_pong(source, packet, now) {
-                self.last_seen = now;
-            } else if source == self.endpoint && room.version == 3 && matches!(kind_for(packet, 3), Some(18 | 19)) && room.flags & 4 != 0 {
+            if room.accept_pong(source, packet, now) { return Ok(()); }
+            if source == self.endpoint && room.version == 3 && matches!(kind_for(packet, 3), Some(18 | 19)) && room.flags & 4 != 0 {
                 let join = self.join.bytes.bytes();
                 // The local admission builder supplies the length-delimited mod vector before TK.
                 let mods_end = super::mod_vector_end(join, 120).expect("valid local JOIN");
@@ -567,9 +617,9 @@ impl Connection {
             }
         } else if self.retry_at != 0 && now < self.ticket_until {
             match self.join.reply(self.endpoint, source, packet) {
-                Some(Decision::Welcome(room)) => {
+                Some(Decision::Welcome(mut room)) => {
+                    if let Some(pulse) = &mut room.heartbeat { pulse.last_seen = now; }
                     self.lobby = Some(room);
-                    self.last_seen = now;
                 }
                 Some(Decision::Refused(2)) if self.version() == 3 => {
                     self.set_version(2);
@@ -586,9 +636,8 @@ impl Connection {
         // A WELCOME can cross a deliberate cancel. Retire our pending nonce
         // too if a JOIN has been attempted.
         self.lobby = None;
-        if std::mem::take(&mut self.retry_at) != 0 {
-            let mut frame = super::leave(self.join.bytes.bytes()[4..12].try_into().unwrap());
-            frame[2] = self.version();
+        if let Some(frame) = self.terminal_packet() {
+            self.retry_at = 0;
             send(self.endpoint, &frame)?;
         }
         Ok(())

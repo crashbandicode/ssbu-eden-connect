@@ -161,8 +161,8 @@ impl Trial {
         self.region.leave();
     }
 
-    pub(in crate::runtime) fn service(&mut self, scratch: &mut [u8]) {
-        if let Some(message) = self.region.service(scratch) {
+    pub(in crate::runtime) fn service(&mut self, _scratch: &mut [u8]) {
+        if let Some(message) = self.region.service() {
             self.message = Some(message);
         }
 
