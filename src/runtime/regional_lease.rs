@@ -5,7 +5,7 @@ use crate::{datagram::Tag, https::Visit, outbox, proxy::{Route, MAX_UDP}, relay:
 use skyline::nn;
 use std::{
     io, net::SocketAddrV4,
-    sync::{atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, SyncSender, TryRecvError}, Arc},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock},
     thread::{self, JoinHandle}, time::{Duration, Instant},
 };
 
@@ -52,6 +52,9 @@ struct Scope {
     visit: Visit,
     serial: u64,
     stopped: AtomicBool,
+    // Single publication. Only the editor takes the value inside, so that
+    // editor suspension cannot hold a lock needed by the heartbeat owner.
+    admission: OnceLock<Result<Mutex<Option<Connection>>, &'static str>>,
 }
 
 impl Scope {
@@ -65,11 +68,8 @@ impl Scope {
     }
 }
 
-type Admission = Result<Connection, &'static str>;
-
 pub(super) struct Lease {
     scope: Arc<Scope>,
-    admission: Receiver<Admission>,
     incoming: outbox::Reader,
     thread: Option<JoinHandle<()>>,
 }
@@ -77,27 +77,26 @@ pub(super) struct Lease {
 impl Lease {
     pub(super) fn start(visit: Visit, serial: u64, start: Instant, socket: Arc<BoundUdp>,
                         local: SocketAddrV4, connection: Connection) -> io::Result<Self> {
-        let scope = Arc::new(Scope { visit, serial, stopped: AtomicBool::new(false) });
-        let (sender, admission) = mpsc::sync_channel(1);
+        let scope = Arc::new(Scope { visit, serial, stopped: AtomicBool::new(false), admission: OnceLock::new() });
         let (writer, incoming) = outbox::channel();
         let mut owner = Worker { scope: scope.clone(), start, socket, local,
             endpoint: connection.endpoint(), join: Some(connection), pulse: None, terminal: None,
-            incoming: writer, sender };
+            incoming: writer };
         let thread = thread::Builder::new().name("ssc-lease".into()).stack_size(STACK_SIZE)
             .spawn(move || heap::on_lease_worker(move || {
                 if let Err(reason) = owner.run() {
-                    let _ = owner.sender.try_send(Err(reason));
+                    let _ = owner.scope.admission.set(Err(reason));
                 }
             }))?;
-        Ok(Self { scope, admission, incoming, thread: Some(thread) })
+        Ok(Self { scope, incoming, thread: Some(thread) })
     }
 
     pub(super) fn admission(&self) -> Result<Option<Connection>, &'static str> {
-        match self.admission.try_recv() {
-            Ok(Ok(connection)) if self.live() => Ok(Some(connection)),
-            Ok(Err(reason)) => Err(reason),
-            Err(TryRecvError::Empty) if self.live() => Ok(None),
-            _ => Err("Official lobby connection ended"),
+        match self.scope.admission.get() {
+            Some(Err(reason)) => Err(reason),
+            _ if !self.live() => Err("Official lobby connection ended"),
+            Some(Ok(room)) => Ok(room.lock().unwrap().take()),
+            None => Ok(None),
         }
     }
 
@@ -138,7 +137,6 @@ struct Worker {
     pulse: Option<Heartbeat>,
     terminal: Option<[u8; 12]>,
     incoming: outbox::Writer,
-    sender: SyncSender<Admission>,
 }
 
 impl Worker {
@@ -194,7 +192,7 @@ impl Worker {
                 if let Some(pulse) = c.take_heartbeat() {
                     self.pulse = Some(pulse);
                     let admitted = self.join.take().expect("admitted connection");
-                    self.sender.try_send(Ok(admitted)).map_err(|_| "Local Wireless ended")?;
+                    self.scope.admission.set(Ok(Mutex::new(Some(admitted)))).map_err(|_| "Local Wireless ended")?;
                 }
             } else if let Some(pulse) = &mut self.pulse {
                 if pulse.expired(at) { return Err("room_closed"); }
