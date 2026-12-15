@@ -391,6 +391,9 @@ fn native_cache_load_is_atomic_and_bound_to_an_admitted_installation() {
     assert!(relay
         .load_account_cache(current, 4, &mut contents, &mut length)
         .is_err());
+    let mut id = [0; 8];
+    assert!(relay.load_account_id(current, 4, &mut id).is_err());
+    assert!(id == [0; 8]);
     let fixture = r#""0123456789abcdef""#;
     let mut relay = session::<()>();
     relay.identity = Some(install(fixture).unwrap());
@@ -412,6 +415,8 @@ fn native_cache_load_is_atomic_and_bound_to_an_admitted_installation() {
     relay
         .load_account_cache(current, 4, &mut contents, &mut length)
         .unwrap();
+    relay.load_account_id(current, 4, &mut id).unwrap();
+    assert!(u64::from_le_bytes(id) == 0x0123456789abcdef);
     assert!(length == expected.len() && contents[..length] == expected);
     assert!(contents[length] == 0 && contents[length + 1] == 0xab);
     contents.fill(0xab);
