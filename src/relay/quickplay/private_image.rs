@@ -222,6 +222,7 @@ impl Opened {
         Ok(())
     }
 }
+pub(crate) mod resident;
 pub(crate) mod visit;
 
 #[cfg(test)]

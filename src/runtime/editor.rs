@@ -222,6 +222,12 @@ impl Editor {
     // The command file and dashboard submit share the form, generation, scene
     // handoff and dispatch. Staging never opens a socket or changes the SDK.
     pub(super) fn file_command(&mut self, command: Command<'_>, dispatch: impl FnOnce(Command<'_>)) {
+        if matches!(command, Command::PrivateStoreProbe) {
+            if self.online.is_none() && self.pending.is_none() && self.trial.idle_for_private_online() {
+                super::quickplay::save_probe::command();
+            }
+            return;
+        }
         if matches!(command, Command::PrivateTeardown) {
             super::quickplay::teardown::request();
             return;
@@ -242,7 +248,7 @@ impl Editor {
             Command::PrivateHost(port)=>(true,None,port,""),
             Command::OfficialJoin(region,code)=>{self.official=Some(region);(false,None,0,code)}
             Command::SignIn {file} => { self.signin=Some(file); (false,None,0,"") },
-            Command::Leave | Command::PrivateTeardown => { dispatch(command); return; }
+            Command::Leave | Command::PrivateTeardown | Command::PrivateStoreProbe => { dispatch(command); return; }
             Command::Host(port, password, default) => {
                 self.seats=last_session().map_or(default, |last|last.host_seats);
                 (true, None, port, password)

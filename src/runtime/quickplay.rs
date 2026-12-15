@@ -5,6 +5,8 @@ mod teardown_native;
 use teardown::{Phase, STATE as TEARDOWN};
 mod lease;
 mod recovery_lease;
+mod save_native;
+pub(super) mod save_probe;
 mod provider;
 pub(super) use provider::{opensmash, EntryProvider};
 mod retail_tcp;
@@ -114,7 +116,9 @@ pub(super) fn select_for(profile: NativeProfile, action: editor::Action) -> bool
     if TEARDOWN.busy() || generation == 0 || !local_scene::main_menu() || NATIVE.load(Ordering::Acquire) != 0 {
         return false;
     }
-    SELECTED.store(profile.key(generation), Ordering::Release);
+    if SELECTED.fetch_update(Ordering::AcqRel, Ordering::Acquire, |owner| {
+        (owner != save_probe::OFFLINE).then_some(profile.key(generation))
+    }).is_err() { return false; }
     if editor::request(action) {
         return true;
     }
@@ -132,7 +136,10 @@ pub(super) fn rejected(generation: u32) {
 
 pub(super) fn revoke() {
     if NATIVE.load(Ordering::Acquire) == 0 {
-        SELECTED.store(0, Ordering::Release);
+        // An offline store transaction releases its reservation on the editor after restoration.
+        let _ = SELECTED.fetch_update(Ordering::AcqRel, Ordering::Acquire, |owner| {
+            (owner != save_probe::OFFLINE).then_some(0)
+        });
         READY.store(0, Ordering::Release);
     }
 }

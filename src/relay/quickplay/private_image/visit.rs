@@ -59,7 +59,7 @@ impl ReservedVisit<'static> {
 }
 
 impl<'a> ReservedVisit<'a> {
-    fn begin_at(
+    pub(super) fn begin_at(
         binding: Binding,
         intent: &'a Path,
         current: impl Fn() -> Option<Binding>,

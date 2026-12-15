@@ -44,13 +44,14 @@ impl std::fmt::Display for Occupancy {
     }
 }
 
-pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str, RoomSeats), PrivateHost(u16), PrivateJoin(SocketAddrV4), OfficialJoin(crate::relay::official::Choice, &'a str), SignIn { file: bool }, Leave, PrivateTeardown }
+pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str, RoomSeats), PrivateHost(u16), PrivateJoin(SocketAddrV4), OfficialJoin(crate::relay::official::Choice, &'a str), SignIn { file: bool }, Leave, PrivateTeardown, PrivateStoreProbe }
 
 pub fn command(text: &str) -> Option<Command<'_>> {
     let text = text.strip_suffix('\n').unwrap_or(text);
     let text = text.strip_suffix('\r').unwrap_or(text);
     if text.contains(['\n', '\r', '\0']) { return None; }
     if text == "signin-file" { return Some(Command::SignIn { file: true }); }
+    if text == "private-store-probe" { return Some(Command::PrivateStoreProbe); }
     if text == "private-teardown" { return Some(Command::PrivateTeardown); }
     if text == "leave" { return Some(Command::Leave); }
     let (verb, tail) = text.split_once(' ')?;

@@ -378,7 +378,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
         Udp::open(port, prepare(to,session)?).map_err(|_| "socket_open")
     };
     let started = match cmd {
-        Command::PrivateTeardown => return, // Handled by the file command consumer.
+        Command::PrivateTeardown | Command::PrivateStoreProbe => return, // Handled by the file command consumer.
         Command::Leave => {
             game::actions::terminate();
             local_scene::clear();
@@ -500,7 +500,11 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 if !found {
                     Ok(false)
                 } else {
-                    model::consume(Path::new(CMD), |cmd| editor.file_command(cmd, |intent| dispatch(intent, Profile::Eden, &mut session, &nick, &mut new_host)))
+                    model::consume(Path::new(CMD), |cmd| {
+                        if session.is_none() || !matches!(cmd, Command::PrivateStoreProbe) {
+                            editor.file_command(cmd, |intent| dispatch(intent, Profile::Eden, &mut session, &nick, &mut new_host));
+                        }
+                    })
                 }
             });
             if let Some((kind, code)) = poll_errors.update(checked) {
