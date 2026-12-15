@@ -89,11 +89,12 @@ pub(super) fn main_menu() -> bool { IN_MAIN.load(Acquire) }
 #[skyline::hook(offset=0x22def08,inline)]
 unsafe fn eden_connect_parent_entry(ctx:&skyline::hooks::InlineCtx) {
     let pending = super::editor::pending_transition();
-    if !pending && !OFFICIAL_DEPARTURE.tracked() {return;}
+    let departing = OFFICIAL_DEPARTURE.departing();
+    if !pending && !departing {return;}
     let scene=ctx.registers[20].x() as usize;
     let base=BASE.load(Acquire);
     let table=unsafe{(scene as *const usize).read()};
-    if table != base + MAIN_TABLE { OFFICIAL_DEPARTURE.revoke(); }
+    if departing && table != base + MAIN_TABLE { OFFICIAL_DEPARTURE.revoke(); }
     if pending && table!=base+MAIN_TABLE && table!=base+TABLE {
         super::editor::close();
     }

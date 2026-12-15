@@ -19,7 +19,7 @@ impl OfficialDeparture {
     const CONNECTING: u64 = 1;
     const ADMITTED: u64 = 2;
     const DEPARTING: u64 = 3;
-    pub fn tracked(&self) -> bool { self.0.load(std::sync::atomic::Ordering::Acquire) != 0 }
+    pub fn departing(&self) -> bool { self.0.load(std::sync::atomic::Ordering::Acquire) & 3 == Self::DEPARTING }
     pub fn revoke(&self) { self.0.store(0, std::sync::atomic::Ordering::Release); }
     pub fn begin(&self, epoch: u64) {
         self.0.store((epoch << 2) | Self::CONNECTING, std::sync::atomic::Ordering::Release);
@@ -54,8 +54,10 @@ mod official_departure_tests {
         permit.parent_exit(7);
         assert!(!permit.take(7, 100, 101));
         permit.admitted(7);
+        assert!(!permit.departing()); // Native room children share this live parent.
         assert!(!permit.take(7, 100, 101));
         permit.parent_exit(7);
+        assert!(permit.departing());
         assert!(!permit.take(8, 100, 101));
         assert!(permit.take(7, 100, 100 + FINISH_TICKS - 1));
         assert!(!permit.take(7, 100, 101));
@@ -75,10 +77,12 @@ mod official_departure_tests {
             }
             assert!(!permit.take(epoch, 100, 101));
         }
-        assert!(permit.tracked());
+        permit.admitted(7);
+        permit.parent_exit(7);
+        assert!(permit.departing());
         permit.revoke();
         permit.admitted(7);
-        assert!(!permit.tracked());
+        assert!(!permit.departing());
     }
 }
 
