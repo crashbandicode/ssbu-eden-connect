@@ -296,7 +296,7 @@ unsafe fn redirect(
     }
     let Some(service) = tcp_boundary::Service::from_native_port(u16::from_be(dest.sin_port)) else { return fail(13) };
     let Some(source) = guest_source(fd) else { return fail(107) };
-    if super::TEARDOWN.busy() { return fail(107); }
+    if super::TEARDOWN.draining() { return fail(107); }
     let Some(loopback) = tcp_boundary::authorize(visit, service, source) else { return fail(107) };
     if !matches!(native_scope(), Scope::Internal(current) if current == visit) {
         tcp_boundary::cancel(visit, service, source);

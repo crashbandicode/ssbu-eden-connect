@@ -4,6 +4,8 @@ use super::teardown;
 use skyline::hooks::{getRegionAddress, InlineCtx, Region};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 
+// Written by the private Online menu's own set_sequence_online binding.
+const ONLINE: usize = 0x5307788;
 const OWNER_TICK: usize = 0x22d2db8;
 const LOGOUT: usize = 0x1685410;
 const LOGOUT_COMPLETION: usize = 0x16850a0;
@@ -127,6 +129,10 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
         return;
     };
     let base = BASE.load(Acquire);
+    if running.is_none() && unsafe { field::<u8>(base, ONLINE) } != 0 {
+        teardown::reject(generation);
+        return;
+    }
 
     // This is after retail loads the singleton's +0x80 member, before it
     // selects or invokes the next task. Lua Network.connect uses that member.
@@ -235,7 +241,9 @@ unsafe fn observe(base: usize, generation: u32, manager: usize, lower: usize, sy
         {
             // Called on the same native owner tick, with its current stage
             // and queue unchanged. The native no-op gives no acknowledgment.
-            let _ = logout(base, manager);
+            if field::<u8>(base, ONLINE) == 0 {
+                let _ = logout(base, manager);
+            }
         }
 
         if !idle(manager, base) {
@@ -315,6 +323,9 @@ pub(super) fn install() -> bool {
 }
 
 const WINDOWS: &[(usize, u32)] = &[
+    (0x1bef868, 0x8f2c6974), // Native Online byte setter
+    (0x2364038, 0xe7002d12), // Native MainMenuScene return
+    (0x2363a40, 0xd8477ed4), // Initial Main zero
     (0x22d2d94, 0x53fb09c0), // Singleton and owner update
     (OWNER_TICK, 0x1a63ee65),
     (0x22d2e5c, 0xec3f1e83), // Stage callback dispatch

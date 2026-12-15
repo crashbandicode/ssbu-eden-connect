@@ -192,7 +192,7 @@ unsafe fn open_guest(open: Open, domain: i32, kind: i32, protocol: i32) -> i32 {
     let Ok(mut state) = STATE.try_lock() else {
         return fail(11) as i32;
     };
-    if super::TEARDOWN.busy() || state.active(visit).is_none() {
+    if super::TEARDOWN.draining() || state.active(visit).is_none() {
         return fail(107) as i32;
     }
     let Some(slot) = state.slots.iter().position(Option::is_none) else {

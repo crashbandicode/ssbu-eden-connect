@@ -19,6 +19,9 @@ impl Transition {
 
     pub(super) fn busy(&self) -> bool { self.0.load(Acquire) != 0 }
 
+    // A command awaiting the game's UI decision has no effect on existing I/O.
+    pub(super) fn draining(&self) -> bool { self.0.load(Acquire) >> 32 > Phase::Requested as u64 }
+
     pub(super) fn owner(&self, phase: Phase) -> Option<u32> {
         let word = self.0.load(Acquire);
         (word >> 32 == phase as u64).then_some(word as u32)
@@ -69,6 +72,8 @@ mod active {
 
     pub(in crate::runtime) fn requested() -> Option<u32> { STATE.owner(Requested) }
     pub(in crate::runtime) fn running() -> Option<u32> { STATE.owner(Running) }
+
+    pub(in crate::runtime) fn reject(key: u32) { STATE.reset(key, Requested); }
 
     pub(in crate::runtime) fn start(key: u32) -> bool {
         if !old_at_main(key) {
@@ -123,9 +128,14 @@ mod tests {
         assert!(!change.request(7, false));
         assert!(!change.busy());
         assert!(change.request(7, true));
+        assert!(!change.draining());
+        assert!(change.reset(7, Requested)); // A command rejected on native Online is consumed.
+        assert!(!change.advance(7, Requested, Running));
+        assert!(change.request(7, true));
         assert!(!change.request(7, true));
         assert!(change.advance(7, Requested, Running));
         assert!(!change.request(7, true));
+        assert!(change.draining());
         assert_eq!(change.owner(Running), Some(7));
         assert!(!change.advance(7, Requested, Running));
     }
