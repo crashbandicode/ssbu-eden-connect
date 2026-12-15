@@ -2,7 +2,6 @@
 use super::{invalid, profile::NativeProfile, NativeRelay, Nonce, OnlineMode, Visit};
 use crate::https::store::{digest, remove, reserve, sync_directory};
 use std::{
-    fmt::Write as _,
     fs::{self, File},
     io::{self, Read, Write},
     net::SocketAddrV4,
@@ -52,11 +51,9 @@ impl<S> NativeRelay<S> {
 
 impl Binding {
     fn directory(&self, base: &Path) -> PathBuf {
-        let mut name = String::with_capacity(64);
-        for b in self.scope {
-            write!(name, "{b:02x}").unwrap();
-        }
-        base.join(name)
+        let mut name = [0; 64];
+        crate::https::login::hex_state(&self.scope, &mut name);
+        base.join(std::str::from_utf8(&name).expect("hex encoder produces ASCII"))
     }
 
     fn check(&self, current: Option<Self>) -> io::Result<()> {
