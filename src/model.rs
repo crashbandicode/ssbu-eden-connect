@@ -61,8 +61,7 @@ pub fn command(text: &str) -> Option<Command<'_>> {
             "na" => Choice::Fixed(Region::NorthAmericaEast), "sa" => Choice::Fixed(Region::SouthAmerica),
             _ => return None,
         };
-        // The paired harness supplies a fresh, hex-encoded 128-bit namespace.
-        if code.len() != 32 || !code.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        let code = crate::relay::official::partition(code, false).ok()??;
         return Some(Command::OfficialJoin(region, code));
     }
     if verb == "private-host" {return Some(Command::PrivateHost(tail.parse::<std::num::NonZeroU16>().ok()?.get()));}

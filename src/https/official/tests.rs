@@ -592,15 +592,40 @@ fn v060_coded_session_heartbeat_timeout_and_leave() {
 }
 
 #[test]
-fn official_command_requires_region_and_full_private_code() {
+fn official_private_code_preserves_stock_text_and_padding() {
     use crate::model::{command, Command};
-    let code = "0123456789abCDef0123456789abCDef";
-    assert!(matches!(command(&format!("official-join na {code}")),
-        Some(Command::OfficialJoin(relay::official::Choice::Fixed(Region::NorthAmericaEast), c)) if c == code));
-    for bad in ["official-join eu ", "official-join eu smash", "official-join eu short",
-                "official-join custom 0123456789abcdef0123456789abcdef"] {
-        assert!(command(bad).is_none());
+    use relay::official::{partition, Choice};
+
+    for code in ["12345", "Case sensitive!", "  keep spaces  ", "Ab".repeat(16).as_str(), "é".repeat(16).as_str()] {
+        let line = format!("official-join na {code}");
+        let Some(Command::OfficialJoin(Choice::Fixed(region), parsed)) = command(&line) else {
+            panic!("expected private regional command");
+        };
+        assert_eq!(parsed, code);
+        assert_eq!(partition(code, true), Ok(Some(code)));
+        let packet = region.admission([1; 8], relay::name("P"), parsed, b"ticket").unwrap();
+        let field = &packet.bytes.bytes()[12..44];
+        let mut expected = [0u8; 32];
+        expected[..code.len()].copy_from_slice(code.as_bytes());
+        assert_eq!(field, expected);
     }
+    for code in ["", "smash", "a\0b", &"é".repeat(17), &"x".repeat(33)] {
+        assert!(command(&format!("official-join na {code}")).is_none());
+        assert!(partition(code, false).is_err());
+    }
+    assert!(command("official-join custom 12345").is_none());
+}
+
+#[test]
+fn blank_official_code_selects_the_public_namespace_only_in_browser_mode() {
+    use relay::official::partition;
+    let ticket = Ticket::parse(Scratch::concat(&[RAW.as_bytes()]), b"user+1", 201).unwrap();
+    let selected = partition("", true).unwrap();
+    assert_eq!(selected, None);
+    let join = ticket.admission_in(Region::Europe, selected, [1; 8], 202).unwrap();
+    assert_eq!(&join.bytes.bytes()[12..44], &relay::name("smash"));
+    assert!(partition("", false).is_err());
+    assert!(partition("smash", true).is_err());
 }
 
 #[test]

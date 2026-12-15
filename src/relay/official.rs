@@ -54,6 +54,20 @@ impl Choice {
     }
 }
 
+// The stock JOIN carries case-sensitive text in a zero-padded 32-byte slot.
+fn fits_namespace(code: &str) -> bool {
+    !code.is_empty() && code.len() <= 32 && !code.as_bytes().contains(&0)
+}
+
+pub(crate) fn partition(code: &str, public_enabled: bool) -> Result<Option<&str>, &'static str> {
+    match code {
+        "" if public_enabled => Ok(None),
+        "smash" => Err("smash is the public lobby"),
+        _ if fits_namespace(code) => Ok(Some(code)),
+        _ => Err("Use a private code of 1-32 bytes"),
+    }
+}
+
 impl Region {
     pub const ALL: [Self; 3] = [Self::Europe, Self::NorthAmericaEast, Self::SouthAmerica];
     pub fn endpoint(self) -> (&'static str, u16) {
@@ -128,9 +142,7 @@ impl Region {
     }
 
     pub(crate) fn join_namespace(self, nonce: Nonce, nick: Name, code: &str, ticket: &[u8]) -> io::Result<RegionalJoin> {
-        if code.is_empty()
-            || code.len() > 32
-            || code.as_bytes().contains(&0)
+        if !fits_namespace(code)
             || ticket.is_empty()
             || ticket.len() > MAX_TICKET
         {

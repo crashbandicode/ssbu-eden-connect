@@ -85,7 +85,7 @@ impl Worker {
         // probe nonce. All three official hosts use the same JOIN body.
         let region = match choice { Choice::Fixed(region) => region, Choice::Auto => Region::Europe };
         let v3 = crate::runtime::v3_lobby::enabled();
-        let partition = if v3 && code.is_empty() { None } else { Some(code) };
+        let partition = crate::relay::official::partition(code, v3)?;
         let (join, lifetime) = login
             .regional_join(visit, region, partition, nonce, unix)
             .map_err(|_| "Valid lobby ticket required")?;
