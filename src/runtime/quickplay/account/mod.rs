@@ -112,22 +112,19 @@ impl Provider {
         }
     }
 
-    /// The owner also invalidates its admission before withdrawing. A false
-    /// return means a callback was reading the snapshot and withdrawal can retry.
-    pub(super) fn withdraw(&self, visit: Visit) -> bool {
+    /// Only the relay owner withdraws, after invalidating admission. Wait for
+    /// any callback copying the fixture so that close always finishes the wipe.
+    pub(super) fn withdraw(&self, visit: Visit) {
         let Some(store) = self.store(visit) else {
-            return true;
+            return;
         };
-        let Ok(mut current) = store.try_lock() else {
-            return false;
-        };
+        let mut current = store.lock().unwrap_or_else(|error| error.into_inner());
         if current
             .as_ref()
             .is_some_and(|fixture| fixture.visit == visit)
         {
             *current = None;
         }
-        true
     }
 
     fn access<T>(&self, scope: Scope, f: impl FnOnce(&Fixture) -> Route<T>) -> Route<T> {
@@ -260,16 +257,43 @@ mod tests {
             Route::Closed
         );
         drop(active_reader);
-        assert!(provider.withdraw(visit(2)));
+        provider.withdraw(visit(2));
         assert_eq!(
             provider.load_outputs(Scope::Internal(visit(1)), &mut bytes, &mut length),
             Route::Fixture(0xff00_0102_0304_0506)
         );
-        assert!(provider.withdraw(visit(1)));
+        provider.withdraw(visit(1));
         assert_eq!(
             provider.load_outputs(Scope::Internal(visit(1)), &mut bytes, &mut length),
             Route::Closed
         );
+    }
+
+    #[test]
+    fn close_waits_for_an_account_reader_and_clears_the_fixture() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let provider = Provider::new();
+        let visit = visit(1);
+        provider
+            .publish(visit, Some(*b"US\0\0"), |_, _, _| Ok(()))
+            .unwrap();
+        let reader = provider.fixture.lock().unwrap();
+        thread::scope(|scope| {
+            let (started, start) = mpsc::sync_channel(0);
+            let (finished, finish) = mpsc::sync_channel(1);
+            let owner = &provider;
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                owner.withdraw(visit);
+                finished.send(()).unwrap();
+            });
+            start.recv().unwrap();
+            let before_release = finish.recv_timeout(Duration::from_millis(50));
+            drop(reader);
+            assert_eq!(before_release, Err(mpsc::RecvTimeoutError::Timeout));
+        });
+        assert!(provider.fixture.lock().unwrap().is_none());
     }
 
     #[test]
@@ -349,7 +373,7 @@ mod tests {
                 })
                 .is_err()
         );
-        assert!(provider.withdraw(arena));
+        provider.withdraw(arena);
         assert_eq!(
             provider.load_outputs(Scope::Internal(arena), &mut cache, &mut length),
             Route::Closed
@@ -359,7 +383,7 @@ mod tests {
             Route::Fixture(1)
         );
         assert_eq!((&cache, length), (b"room\0\xa5", 4));
-        assert!(provider.withdraw(opensmash));
+        provider.withdraw(opensmash);
         assert_eq!(provider.utility_country(opensmash), Route::Closed);
     }
 }

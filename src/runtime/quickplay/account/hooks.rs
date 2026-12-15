@@ -485,7 +485,7 @@ pub(in crate::runtime::quickplay) fn publish(
     PROVIDER.publish(visit, country, fill)
 }
 
-pub(in crate::runtime::quickplay) fn withdraw(visit: Visit) -> bool {
+pub(in crate::runtime::quickplay) fn withdraw(visit: Visit) {
     // In-flight callbacks keep their original visit until the scheduler calls
     // them. Revocation changes native_scope before clearing the provider.
     PROVIDER.withdraw(visit)
