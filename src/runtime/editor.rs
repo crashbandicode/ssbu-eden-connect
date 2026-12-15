@@ -120,11 +120,14 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 impl Editor {
     pub(super) fn new() -> Self {
         const PATH: &std::ffi::CStr = c"sd:/ultimate/smash-switch-connect/account.txt";
-        let loaded = super::entry_exists(PATH).and_then(|present| {
-            if !present { return Ok(None); }
-            let file = std::fs::File::open(PATH.to_str().unwrap())?;
-            Account::read(file).map(Some)
-        });
+        let loaded = if super::quickplay::FIXTURE_BOOT.load(Ordering::Acquire) {
+            Ok(None)
+        } else {
+            super::entry_exists(PATH).and_then(|present| {
+                if !present { return Ok(None); }
+                Account::read(std::fs::File::open(PATH.to_str().unwrap())?).map(Some)
+            })
+        };
         let (account, account_note) = match loaded {
             Ok(Some(account)) => (account, "Account file ready"),
             Ok(None) => (Account::default(), "Choose Sign in"),

@@ -435,7 +435,9 @@ fn in_network()->bool {
     state==crate::ldn::State::Connected as u32 || state==crate::ldn::State::Created as u32
 }
 extern "C" fn worker(_: *mut libc::c_void) {
-    if https_probe::clear_handoff().is_err() { event("emulator handoff cleanup failed"); }
+    if !quickplay::FIXTURE_BOOT.load(std::sync::atomic::Ordering::Acquire) && https_probe::clear_handoff().is_err() {
+        event("emulator handoff cleanup failed");
+    }
     heap::identify_worker();
 
     let nick = format!("Switch{:08x}", unsafe { nn::os::GetSystemTick() } as u32);
@@ -679,22 +681,33 @@ static mut THREAD: MaybeUninit<nn::os::ThreadType> = MaybeUninit::uninit();
 pub fn main() {
     install();
 }
-fn install() {
+fn supported_install() -> Result<(), &'static str> {
     let mut v = nn::oe::DisplayVersion { name: [0; 16] };
     unsafe { nn::oe::GetDisplayVersion(&mut v) };
-    let _ = fs::create_dir_all(DIR);
     if v.name.split(|&ch| ch == 0).next() != Some(model::SUPPORTED_VERSION.as_bytes()) {
-        event("result=unsupported_version");
-        return;
+        return Err("result=unsupported_version");
     }
     let old = c"sd:/atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libssbu_eden_connect.nro";
     match entry_exists(old) {
-        Ok(false) => (),
-        Ok(true) => { event("Remove libssbu_eden_connect.nro before starting Smash Switch Connect"); return; }
-        Err(_) => { event("Legacy NRO check failed"); return; }
+        Ok(false) => Ok(()),
+        Ok(true) => Err("Remove libssbu_eden_connect.nro before starting Smash Switch Connect"),
+        Err(_) => Err("Legacy NRO check failed"),
+    }
+}
+
+fn install() {
+    let _ = fs::create_dir_all(DIR);
+    let boot = quickplay::boot();
+    if let Err(message) = supported_install() {
+        event(message);
+        if boot == crate::relay::quickplay::profile::Boot::Isolated {
+            // restriction: INTERNAL-ONLINE
+            std::process::exit(1);
+        }
+        return;
     }
     // restriction: NATIVE-GUARD
-    quickplay::install();
+    quickplay::install(boot);
     if !local_scene::install() { event("local wireless scene guard unavailable"); }
     // restriction: NATIVE-GUARD
     if dashboard_asset::register().is_some() { dashboard::install(); } else { event("dashboard resource service unavailable"); }

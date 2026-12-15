@@ -7,12 +7,11 @@ pub(super) mod retail_udp;
 mod tcp_boundary;
 
 use super::{editor, local_scene, BoundUdp};
-use crate::relay::quickplay::profile::NativeProfile;
+use crate::relay::quickplay::profile::{Boot, NativeProfile};
 use crate::{
     relay::quickplay::{developer, OnlineMode},
 };
 use std::{
-    fs::File,
     io,
     net::SocketAddrV4,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -63,19 +62,22 @@ pub(super) fn main_transition(sequence: u32) {
     }
 }
 
-pub(super) fn install() {
-    if !super::entry_exists(developer::SETTINGS).unwrap_or(false) { return; }
-    let exclusive = File::open(developer::SETTINGS.to_str().unwrap()).ok()
-        .and_then(|mut file| crate::https::Scratch::read_limited(&mut file, 4097).ok())
-        .is_some_and(|config| config.bytes().len() <= 4096 &&
-            crate::https::json::field(config.bytes(), "fixture_boot").ok().flatten() == Some("true"));
-    FIXTURE_BOOT.store(exclusive, Ordering::Release);
+pub(super) fn boot() -> Boot {
+    Boot::detect(super::entry_exists).unwrap_or_else(|_| {
+        // restriction: INTERNAL-ONLINE
+        super::event("Unable to establish native Online boot ownership");
+        std::process::exit(1);
+    })
+}
+
+pub(super) fn install(boot: Boot) {
+    if boot.before_selection() == OnlineMode::Nintendo { return; }
+    FIXTURE_BOOT.store(true, Ordering::Release);
     let ready = *HOOKS.get_or_init(|| {
-        account::install() && retail_tcp::install()
-            && (!exclusive || (retail_udp::install() && super::game::install().is_ok()))
+        account::install() && retail_tcp::install() &&
+            retail_udp::install() && super::game::install().is_ok()
     });
-    if exclusive && !ready {
-        // The opted-in isolated profile cannot continue into retail's boot login.
+    if !ready {
         // restriction: INTERNAL-ONLINE
         super::event("Internal fixture startup stopped: account or socket hooks unavailable");
         std::process::exit(1);

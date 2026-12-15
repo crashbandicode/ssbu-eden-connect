@@ -111,7 +111,10 @@ pub(in crate::runtime) fn opensmash(
     crate::entropy::fill(&mut nonce)?;
     developer::select(
         current,
-        || File::open(developer::SETTINGS.to_str().unwrap()),
+        || {
+            NativeProfile::OpenSmash
+                .open_settings(current(), |path| File::open(path.to_str().unwrap()))
+        },
         nonce,
         name("Smash Switch Connect"),
     )

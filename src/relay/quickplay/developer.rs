@@ -5,7 +5,7 @@ use crate::https::{json, Scratch};
 use std::io::{self, Read};
 
 pub const SETTINGS: &std::ffi::CStr =
-    c"sd:/ultimate/smash-switch-connect/opensmash/internal-qp.json";
+    super::profile::NativeProfile::OpenSmash.settings();
 
 fn measured_vector(config: &[u8]) -> io::Result<Vec<u8>> {
     let text = json::field(config, "mod_vector")?.ok_or_else(invalid)?;
