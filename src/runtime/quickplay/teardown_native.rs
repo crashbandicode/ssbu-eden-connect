@@ -1,7 +1,8 @@
 //! Drive a single old generation from the retail NetSystem update, and observe
 //! the same native logout job, worker and mesh until the original owner is idle.
-use super::teardown;
+use super::teardown::{self, field, idle, start_if_idle, CONNECTED, IDLE_HANDLER, INDEX, JOB, QUEUE, STAGE};
 use skyline::hooks::{getRegionAddress, InlineCtx, Region};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 
 // Written by the private Online menu's own set_sequence_online binding.
@@ -9,9 +10,16 @@ const ONLINE: usize = 0x5307788;
 const OWNER_TICK: usize = 0x22d2db8;
 const LOGOUT: usize = 0x1685410;
 const LOGOUT_COMPLETION: usize = 0x16850a0;
+const SECURE_ATTACH: usize = 0x2449b4;
+const PACKET_SUBMIT: usize = 0x1fc788;
+const PACKET_RECEIVE: usize = 0x1fc20c;
+const SOCKET_READ_RETURN: usize = 0x1fca4c;
+const SECURE_ENDPOINT: usize = 0x4f5bb90;
+const PRUDP_ENDPOINT: usize = 0x4f57c68;
+const PACKET_OUT: usize = 0x4f582b0;
+const PACKET_IN: usize = 0x4f58270;
 
 const OWNER_VTABLE: usize = 0x5083000;
-const IDLE_HANDLER: usize = 0x1681080;
 const LOGOUT_HANDLER: usize = 0x16818c0;
 const NET_SYSTEM: usize = 0x533a0a0;
 const THREAD_VTABLE: usize = 0x522f9f0;
@@ -19,17 +27,13 @@ const THREAD_JOIN: usize = 0x37cd060;
 const MESH_GOT: usize = 0x52a4df0;
 const MESH_SLOT: usize = 0x52adfc0;
 
-const QUEUE: usize = 0x1c8;
-const INDEX: usize = 0x214;
-const STAGE: usize = 0x218;
-const JOB: usize = 0x228;
-const CONNECTED: usize = 0x244;
-
-const ACK: u64 = 1 << 0;
+const JOB_SUCCESS: u64 = 1 << 0;
 const ERROR: u64 = 1 << 1;
+const SECURE_ACK: u64 = 1 << 4;
 const DUPLICATE_PENDING: u64 = 1 << 2;
 const DUPLICATE_USED: u64 = 1 << 3;
 
+static SECURE: Mutex<teardown::SecureDisconnect> = Mutex::new(teardown::SecureDisconnect::new());
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static OBSERVATION: AtomicU64 = AtomicU64::new(0);
 static MANAGER: AtomicUsize = AtomicUsize::new(0);
@@ -68,26 +72,6 @@ unsafe fn logout(base: usize, manager: usize) -> u32 {
     unsafe { call(manager) }
 }
 
-// Callers get their object from the qualified native update or callback. No
-// object address recorded by a callback is dereferenced later on its own.
-unsafe fn field<T: Copy>(object: usize, offset: usize) -> T {
-    unsafe { ((object + offset) as *const T).read_volatile() }
-}
-
-unsafe fn idle(manager: usize, base: usize) -> bool {
-    unsafe {
-        field::<u32>(manager, STAGE) == 0
-            && field::<u32>(manager, INDEX) == 0
-            && field::<u32>(manager, QUEUE) == 0
-            && field::<u32>(manager, JOB) == 0
-            && field::<u8>(manager, 0x224) == 0
-            && field::<usize>(manager, 0x18) == base + IDLE_HANDLER
-            && field::<usize>(manager, 0x20) == 0
-            && field::<usize>(manager, 0x28) == 0
-            && field::<usize>(manager, 0x30) == 0
-    }
-}
-
 unsafe fn lower_idle(lower: usize) -> bool {
     unsafe {
         field::<usize>(lower, 0x30) == 0
@@ -116,6 +100,7 @@ const fn already_handled(stage: u32) -> bool {
     matches!(stage, 1 | 6 | 7 | 8 | 9)
 }
 
+#[inline(never)]
 fn finish(generation: u32, success: bool) {
     if update(generation, |_| Some(0)) {
         teardown::complete(generation, success);
@@ -163,7 +148,7 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
             if field::<usize>(owner, 0xa8) == 0 {
                 return;
             }
-            start(base, generation, manager, lower, system);
+            start_if_idle(manager, base, || start(base, generation, manager, lower, system));
         } else {
             observe(base, generation, manager, lower, system);
         }
@@ -172,9 +157,6 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
 
 unsafe fn start(base: usize, generation: u32, manager: usize, lower: usize, system: usize) {
     unsafe {
-        if field::<u8>(manager, CONNECTED) != 1 || !idle(manager, base) {
-            return;
-        }
         let lower_active = field::<u32>(lower, 0x74) == 2;
         if !lower_active && !lower_idle(lower) {
             return;
@@ -199,7 +181,7 @@ unsafe fn start(base: usize, generation: u32, manager: usize, lower: usize, syst
         }
 
         // This consumes the request only while the parent still owns the
-        // healthy old route and the game is at genuine Main.
+        // healthy old route and the private Online activity byte is clear.
         if !teardown::start(generation) {
             return;
         }
@@ -249,7 +231,9 @@ unsafe fn observe(base: usize, generation: u32, manager: usize, lower: usize, sy
         if !idle(manager, base) {
             return;
         }
-        if observation & ACK == 0 || field::<u8>(manager, CONNECTED) != 0 {
+        if !teardown::graceful_logout(observation & JOB_SUCCESS != 0, observation & SECURE_ACK != 0)
+            || field::<u8>(manager, CONNECTED) != 0
+        {
             finish(generation, false);
             return;
         }
@@ -291,11 +275,99 @@ unsafe fn ssc_teardown_logout_completion(ctx: &mut InlineCtx) {
     // The native member thunk preserves the asynchronous job ID in w1. Its
     // completion distinguishes success (w2=1) from error before clearing +228.
     let bit = if ctx.registers[2].x() as u32 == 1 {
-        ACK
+        JOB_SUCCESS
     } else {
         ERROR
     };
     update(generation, |old| Some(old | bit));
+}
+
+// The successful native secure-connect job has just published both sides of
+// the association. Auth and other visits must not provide this endpoint.
+#[skyline::hook(offset = SECURE_ATTACH, inline)]
+unsafe fn ssc_secure_attach(ctx: &mut InlineCtx) {
+    let Ok(mut secure) = SECURE.try_lock() else { return };
+    let super::account::Scope::Internal(visit) = super::native_scope() else { return };
+    let Ok(key) = u32::try_from(visit.admission.get()) else { return };
+    if teardown::STATE.draining() {
+        return;
+    }
+    let base = BASE.load(Acquire);
+    let wrapper = ctx.registers[8].x() as usize;
+    let endpoint = ctx.registers[9].x() as usize;
+    unsafe {
+        if wrapper != 0 && endpoint != 0
+            && field::<usize>(wrapper, 0) == base + SECURE_ENDPOINT
+            && field::<usize>(endpoint, 0) == base + PRUDP_ENDPOINT
+            && field::<usize>(wrapper, 0xc0) == endpoint
+            && field::<usize>(endpoint, 0xb8) == wrapper
+        {
+            secure.bind(key, endpoint);
+        }
+    }
+}
+
+unsafe fn route(transport: usize, socket: usize, packet: usize) -> teardown::SecureRoute {
+    // Both directions carry the native peer InetAddress at packet+0x140.
+    // Preserve its IPv4/port for equality only, for this visit's lifetime.
+    let port = unsafe { field::<u16>(packet, 0x14a) };
+    let address = unsafe { field::<u32>(packet, 0x14c) };
+    teardown::SecureRoute {
+        socket,
+        transport,
+        peer: u64::from(address) << 16 | u64::from(port),
+    }
+}
+
+#[skyline::hook(offset = PACKET_SUBMIT, inline)]
+unsafe fn ssc_secure_disconnect_submit(ctx: &mut InlineCtx) {
+    let Some(key) = teardown::running() else { return };
+    let socket = ctx.registers[0].x() as usize;
+    let packet = ctx.registers[23].x() as usize;
+    let base = BASE.load(Acquire);
+    unsafe {
+        if socket == 0 || packet == 0 || field::<usize>(packet, 0) != base + PACKET_OUT
+            || field::<u8>(packet, 0x149) != 2
+            || field::<u16>(packet, 0x60) & 0x1f != 3
+        {
+            return;
+        }
+        if let Ok(mut secure) = SECURE.try_lock() {
+            secure.submit(key, field(packet, 0x1f8),
+                route(ctx.registers[19].x() as usize, socket, packet), field(packet, 0x70));
+        }
+    }
+}
+
+#[skyline::hook(offset = PACKET_RECEIVE, inline)]
+unsafe fn ssc_secure_disconnect_received(ctx: &mut InlineCtx) {
+    let Some(key) = teardown::running() else { return };
+    let packet = ctx.registers[0].x() as usize;
+    let frame = ctx.registers[29].x() as usize;
+    let base = BASE.load(Acquire);
+    unsafe {
+        // This parser also serves locally injected buffers. Only the native
+        // socket-read caller can attest to a received DISCONNECT/ACK.
+        if packet == 0 || field::<usize>(frame, 8) != base + SOCKET_READ_RETURN
+            || field::<usize>(packet, 0) != base + PACKET_IN
+            || field::<u8>(packet, 0x40) != 0x80
+            || field::<u8>(packet, 0x149) != 2
+            || field::<u16>(packet, 0x60) & 0x1f != 0x13
+        {
+            return;
+        }
+        let source = route(ctx.registers[22].x() as usize, ctx.registers[20].x() as usize, packet);
+        if SECURE.try_lock().is_ok_and(|secure| secure.acknowledge(key, source, field(packet, 0x70))) {
+            update(key, |old| (old & SECURE_ACK == 0).then_some(old | SECURE_ACK));
+        }
+    }
+}
+
+// The existing lease worker owns withdrawal. Game hooks only try_lock once.
+pub(super) fn withdraw(key: u64) {
+    if BASE.load(Acquire) != 0 {
+        SECURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retire(key);
+    }
 }
 
 pub(super) fn install() -> bool {
@@ -319,11 +391,23 @@ pub(super) fn install() -> bool {
         return false;
     }
     BASE.store(base, Release);
-    skyline::install_hooks!(ssc_teardown_owner_tick, ssc_teardown_logout_completion);
+    skyline::install_hooks!(
+        ssc_teardown_owner_tick, ssc_teardown_logout_completion, ssc_secure_attach,
+        ssc_secure_disconnect_submit, ssc_secure_disconnect_received
+    );
     true
 }
 
 const WINDOWS: &[(u32, u32)] = &[
+    (0x244994, 0x5dffb282), // Successful secure-login job and reciprocal endpoint stores
+    (SECURE_ATTACH as u32, 0x8cbb83c2), // Secure attach publication
+    (0x206548, 0x8e9b2b15), // Disconnect packet type and native endpoint
+    (0x203a14, 0x52a07c94), // Outgoing peer InetAddress
+    (PACKET_SUBMIT as u32, 0x760ac2f8), // Worker chose the actual outgoing socket
+    (0x1fc170, 0x4e062b60), // Receive frame pointer and saved caller
+    (0x218600, 0x2e8a67d4), // Received peer address and socket index
+    (PACKET_RECEIVE as u32, 0x9dd5d207), // Full native decode returned a PacketIn
+    (0x1fca28, 0x807ac89b), // Actual socket read and dispatch, excluding injected buffers
     (0x1bef868, 0x8f2c6974), // Native Online byte setter
     (0x2364038, 0xe7002d12), // Native MainMenuScene return
     (0x2363a40, 0xd8477ed4), // Initial Main zero

@@ -2,12 +2,105 @@
 //! Its route remains usable for native logout until the existing forwarder drains.
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel}};
 
+pub(super) const IDLE_HANDLER: usize = 0x1681080;
+pub(super) const QUEUE: usize = 0x1c8;
+pub(super) const INDEX: usize = 0x214;
+pub(super) const STAGE: usize = 0x218;
+pub(super) const JOB: usize = 0x228;
+pub(super) const CONNECTED: usize = 0x244;
+
+// Callers get their object from the qualified native update or callback. No
+// object address recorded by a callback is dereferenced later on its own.
+pub(super) unsafe fn field<T: Copy>(object: usize, offset: usize) -> T {
+    unsafe { ((object + offset) as *const T).read_volatile() }
+}
+
+pub(super) unsafe fn idle(manager: usize, base: usize) -> bool {
+    unsafe {
+        field::<u32>(manager, STAGE) == 0
+            && field::<u32>(manager, INDEX) == 0
+            && field::<u32>(manager, QUEUE) == 0
+            && field::<u32>(manager, JOB) == 0
+            && field::<u8>(manager, 0x224) == 0
+            && field::<usize>(manager, 0x18) == base + IDLE_HANDLER
+            && field::<usize>(manager, 0x20) == 0
+            && field::<usize>(manager, 0x28) == 0
+            && field::<usize>(manager, 0x30) == 0
+    }
+}
+
+// The real native owner tick supplies the logout continuation; unrelated
+// work stays untouched on the title's list until its own dispatcher runs.
+pub(super) unsafe fn start_if_idle(manager: usize, base: usize, dispatch: impl FnOnce()) {
+    if unsafe { field::<u8>(manager, CONNECTED) == 1 && idle(manager, base) } {
+        dispatch();
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum Phase { Requested = 1, Running, Drained, Leave, Left, Failed }
 
 pub(super) fn same_job(old_manager: usize, callback_manager: usize, stage: u32, published: u32, reported: u32) -> bool {
     old_manager != 0 && callback_manager == old_manager && stage == 6 && published != 0 && reported == published
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct SecureRoute {
+    pub(super) transport: usize,
+    pub(super) socket: usize,
+    pub(super) peer: u64,
+}
+
+// Only the endpoint attached by the native secure-login job may start the
+// witness. The endpoint can be unlinked before its ACK is decoded, so receive
+// matches the original socket, transport, peer and outgoing sequence.
+#[derive(Default)]
+pub(super) struct SecureDisconnect {
+    generation: u32,
+    endpoint: usize,
+    sent: Option<(SecureRoute, u16)>,
+}
+
+impl SecureDisconnect {
+    pub(super) const fn new() -> Self {
+        Self { generation: 0, endpoint: 0, sent: None }
+    }
+
+    pub(super) fn bind(&mut self, generation: u32, endpoint: usize) {
+        if generation != 0 && endpoint != 0 {
+            if self.generation != generation {
+                *self = Self { generation, endpoint, sent: None };
+            } else if self.endpoint != endpoint {
+                // Two distinct secure endpoints in one visit cannot attest to
+                // the same old session. Keep that generation unqualified.
+                self.endpoint = 0;
+                self.sent = None;
+            }
+        }
+    }
+
+    pub(super) fn submit(&mut self, generation: u32, endpoint: usize, route: SecureRoute, sequence: u16) {
+        if generation == self.generation && endpoint != 0 && endpoint == self.endpoint
+            && route.transport != 0 && route.socket != 0 && self.sent.is_none()
+        {
+            self.sent = Some((route, sequence));
+        }
+    }
+
+    pub(super) fn acknowledge(&self, generation: u32, route: SecureRoute, sequence: u16) -> bool {
+        generation != 0 && generation == self.generation && self.sent == Some((route, sequence))
+    }
+
+    pub(super) fn retire(&mut self, owner: u64) {
+        if u64::from(self.generation) == owner {
+            *self = Self::new();
+        }
+    }
+}
+
+pub(super) fn graceful_logout(job_success: bool, secure_ack: bool) -> bool {
+    job_success && secure_ack
 }
 
 pub(crate) struct Transition(AtomicU64);
@@ -109,6 +202,81 @@ pub(in crate::runtime) use active::*;
 #[cfg(test)]
 mod tests {
     use super::{same_job, Phase::*, Transition};
+
+    #[test]
+    fn native_work_runs_before_the_requested_teardown() {
+        use super::{start_if_idle, CONNECTED, IDLE_HANDLER, JOB, QUEUE};
+        use std::cell::Cell;
+
+        #[repr(align(8))]
+        struct Owner([u8; 0x248]);
+
+        let mut owner = Owner([0; 0x248]);
+        let base = 0x1000;
+        owner.0[0x18..0x20].copy_from_slice(&(base + IDLE_HANDLER).to_ne_bytes());
+        owner.0[CONNECTED] = 1;
+        owner.0[QUEUE..QUEUE + 4].copy_from_slice(&3u32.to_ne_bytes());
+
+        let change = Transition::new();
+        assert!(change.request(7, true));
+        let submissions = Cell::new(0);
+        let tick = |owner: &Owner| unsafe {
+            start_if_idle(owner.0.as_ptr() as usize, base, || {
+                assert!(change.advance(7, Requested, Running));
+                submissions.set(submissions.get() + 1);
+            });
+        };
+
+        // A queued unrelated operation must survive the actual dispatch gate.
+        let queued = owner.0;
+        tick(&owner);
+        assert_eq!(owner.0, queued);
+        assert_eq!(change.owner(Requested), Some(7));
+        assert_eq!(submissions.get(), 0);
+
+        // The fixture's native consumer takes the original item, then owns a job.
+        assert_eq!(u32::from_ne_bytes(owner.0[QUEUE..QUEUE + 4].try_into().unwrap()), 3);
+        owner.0[QUEUE..QUEUE + 4].fill(0);
+        owner.0[JOB..JOB + 4].copy_from_slice(&17u32.to_ne_bytes());
+        let executing = owner.0;
+        tick(&owner);
+        assert_eq!(owner.0, executing);
+        assert_eq!(change.owner(Requested), Some(7));
+        assert_eq!(submissions.get(), 0);
+
+        owner.0[JOB..JOB + 4].fill(0);
+        tick(&owner);
+        assert_eq!(change.owner(Running), Some(7));
+        assert_eq!(submissions.get(), 1);
+    }
+
+    #[test]
+    fn only_an_ack_to_the_old_secure_disconnect_completes_logout() {
+        use super::{graceful_logout, SecureDisconnect, SecureRoute};
+        let mut close = SecureDisconnect::new();
+        let route = SecureRoute { transport: 20, socket: 21, peer: 22 };
+        close.bind(4, 9);
+        close.submit(4, 8, route, 0); // Other native endpoint.
+        assert!(!close.acknowledge(4, route, 0));
+        close.submit(4, 9, route, 0); // Zero is a valid native sequence.
+        assert!(!graceful_logout(true, false)); // W2=1 and empty forwarding slots.
+        for other in [SecureRoute { transport: 1, ..route }, SecureRoute { socket: 2, ..route },
+                      SecureRoute { peer: 3, ..route }] {
+            assert!(!close.acknowledge(4, other, 0));
+        }
+        assert!(!close.acknowledge(4, route, 1));
+        assert!(!close.acknowledge(3, route, 0));
+        assert!(!graceful_logout(false, close.acknowledge(4, route, 0)));
+        assert!(graceful_logout(true, close.acknowledge(4, route, 0)));
+        close.retire(3);
+        assert!(close.acknowledge(4, route, 0));
+        close.retire(4);
+        close.bind(5, 9);
+        assert!(!close.acknowledge(5, route, 0));
+        close.submit(5, 9, route, u16::MAX);
+        close.bind(5, 10);
+        assert!(!close.acknowledge(5, route, u16::MAX));
+    }
 
     #[test]
     fn untied_logout_callbacks_cannot_acknowledge_the_current_job() {

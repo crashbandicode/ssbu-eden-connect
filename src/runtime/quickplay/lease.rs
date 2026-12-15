@@ -37,6 +37,7 @@ impl Scope {
             let _ =
                 owner.compare_exchange(self.tag.session, 0, Ordering::AcqRel, Ordering::Acquire);
         }
+        super::teardown_native::withdraw(self.tag.session);
         account::withdraw(self.visit);
     }
 }
