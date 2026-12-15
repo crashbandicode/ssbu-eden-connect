@@ -450,9 +450,12 @@ unsafe fn eden_connect_list_phase(ctx:&skyline::hooks::InlineCtx) {
     LIST_TICK.store(if ready {tick()} else {0},Ordering::Release);
 }
 
-#[skyline::hook(offset=0x377471c,inline)]
+// Inside the archive consumer, after saving LR but before using the copied archive.
+#[skyline::hook(offset=0x42234,inline)]
 unsafe fn eden_connect_waiting_archive(ctx:&skyline::hooks::InlineCtx) {
     if !super::local_scene::active(){return;}
+    let base=getRegionAddress(Region::Text) as usize;
+    if ctx.registers[30].x() as usize != base+0x3774740 {return;}
     let size=ctx.registers[23].x() as usize;
     if !matches!(size,1_284_116|1_836_932){return;}
     let Some(archive)=ptr(ctx.registers[22].x() as usize,0x168) else{return;};
@@ -507,7 +510,7 @@ pub(super) fn install() {
     if guard(0x376bce0,0xc61c6866) && guard(0x376d990,0xf9e15f83) && guard(0x37a2270,0xba88e612) && guard(FRAME,0x2b118735) && guard(FIND,0x92399d57) && guard(0x3776a6c,0xf7f826ff) {
         skyline::install_hooks!(eden_connect_selector_input,eden_connect_dashboard_frame);
         // The 64-byte status window ends before the CPU pilot HUD guard.
-        if guard(0x377471c,0x54d09443) && guard(0x375ef44,0x5744339e)
+        if guard(0x42234,0x318c150e) && guard(0x375ef44,0x5744339e)
             && guard(0x185928c,0x430716b9) {
             skyline::install_hooks!(eden_connect_waiting_archive,eden_connect_list_phase,eden_connect_status_frame);
         }
