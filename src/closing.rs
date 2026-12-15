@@ -11,6 +11,7 @@ pub fn window_open(owner: u64, visit: u64, release_tick: u64, now: u64) -> bool 
 }
 
 /// One official admission can transfer its single terminal send to its worker.
+#[derive(Default)]
 pub struct OfficialDeparture(std::sync::atomic::AtomicU64);
 
 impl OfficialDeparture {
@@ -20,23 +21,23 @@ impl OfficialDeparture {
     const DEPARTING: u64 = 3;
     pub fn tracked(&self) -> bool { self.0.load(std::sync::atomic::Ordering::Acquire) != 0 }
     pub fn revoke(&self) { self.0.store(0, std::sync::atomic::Ordering::Release); }
-    pub fn begin(&self, epoch: u32) {
-        self.0.store((u64::from(epoch) << 2) | Self::CONNECTING, std::sync::atomic::Ordering::Release);
+    pub fn begin(&self, epoch: u64) {
+        self.0.store((epoch << 2) | Self::CONNECTING, std::sync::atomic::Ordering::Release);
     }
-    fn advance(&self, epoch: u32, from: u64, to: u64) -> bool {
+    fn advance(&self, epoch: u64, from: u64, to: u64) -> bool {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
-        let key = u64::from(epoch) << 2;
+        let key = epoch << 2;
         epoch != 0 && self.0.compare_exchange(key | from, to, AcqRel, Acquire).is_ok()
     }
-    pub fn admitted(&self, epoch: u32) { self.advance(epoch, Self::CONNECTING, (u64::from(epoch) << 2) | Self::ADMITTED); }
-    pub fn parent_exit(&self, epoch: u32) { self.advance(epoch, Self::ADMITTED, (u64::from(epoch) << 2) | Self::DEPARTING); }
-    pub fn take(&self, epoch: u32, release_tick: u64, now: u64) -> bool {
+    pub fn admitted(&self, epoch: u64) { self.advance(epoch, Self::CONNECTING, (epoch << 2) | Self::ADMITTED); }
+    pub fn parent_exit(&self, epoch: u64) { self.advance(epoch, Self::ADMITTED, (epoch << 2) | Self::DEPARTING); }
+    pub fn take(&self, epoch: u64, release_tick: u64, now: u64) -> bool {
         self.advance(epoch, Self::DEPARTING, 0) && now.wrapping_sub(release_tick) < FINISH_TICKS
     }
-    pub fn forget(&self, epoch: u32) {
+    pub fn forget(&self, epoch: u64) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
         let current = self.0.load(Acquire);
-        if current >> 2 == u64::from(epoch) {
+        if current >> 2 == epoch {
             let _ = self.0.compare_exchange(current, 0, AcqRel, Acquire);
         }
     }

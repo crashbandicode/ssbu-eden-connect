@@ -19,7 +19,7 @@ pub(super) fn closing_window(visit: NonZeroU64) -> bool {
     let now=unsafe { skyline::nn::os::GetSystemTick() } as u64;
     crate::closing::window_open(EXITING.load(Acquire),visit.get(),RELEASE_TICK.load(Acquire),now)
 }
-pub(super) fn take_official_departure(epoch: u32) -> bool {
+pub(super) fn take_official_departure(epoch: u64) -> bool {
     let now = unsafe { skyline::nn::os::GetSystemTick() } as u64;
     OFFICIAL_DEPARTURE.take(epoch, RELEASE_TICK.load(Acquire), now)
 }
@@ -71,7 +71,7 @@ unsafe extern "C" fn exit(scene: usize) {
         let visit=MODE.visit();
         RELEASE_TICK.store(unsafe { skyline::nn::os::GetSystemTick() } as u64,Release);
         EXITING.store(visit.map_or(0,NonZeroU64::get),Release);
-        if visit.is_some() { OFFICIAL_DEPARTURE.parent_exit(super::ADMISSION.epoch()); }
+        if visit.is_some() { OFFICIAL_DEPARTURE.parent_exit(u64::from(super::ADMISSION.epoch())); }
         MODE.exit();
         super::game::release_scene();
     }
