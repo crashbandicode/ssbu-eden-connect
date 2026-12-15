@@ -3,9 +3,10 @@
 use super::teardown::{self, field, idle, lower_idle, owners_cleared, retired_native, start_if_idle, CONNECTED, IDLE_HANDLER, INDEX, JOB, QUEUE, STAGE};
 use skyline::hooks::{getRegionAddress, InlineCtx, Region};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicUsize, Ordering::*};
 
 // Written by the private Online menu's own set_sequence_online binding.
+const SET_SEQUENCE_ONLINE: usize = 0x1bef7c0;
 const ONLINE: usize = 0x5307788;
 const OWNER_TICK: usize = 0x22d2db8;
 const LOGOUT: usize = 0x1685410;
@@ -30,8 +31,7 @@ const MESH_SLOT: usize = 0x52adfc0;
 
 const JOB_SUCCESS: u64 = 1 << 0;
 const ERROR: u64 = 1 << 1;
-const SAMPLE_IDLE: u64 = 1 << 5;
-const OLD_IDLE: u64 = 1 << 6;
+use teardown::{VisitObservation, SAMPLE_IDLE, OLD_IDLE};
 const GENERATION: u64 = 0xffff_ffff_0000_0000;
 const SECURE_ACK: u64 = 1 << 4;
 const DUPLICATE_PENDING: u64 = 1 << 2;
@@ -39,7 +39,7 @@ const DUPLICATE_USED: u64 = 1 << 3;
 
 static SECURE: Mutex<teardown::SecureDisconnect> = Mutex::new(teardown::SecureDisconnect::new());
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static OBSERVATION: AtomicU64 = AtomicU64::new(0);
+static OBSERVATION: VisitObservation = VisitObservation::new();
 static MANAGER: AtomicUsize = AtomicUsize::new(0);
 static LOWER: AtomicUsize = AtomicUsize::new(0);
 static SYSTEM: AtomicUsize = AtomicUsize::new(0);
@@ -50,35 +50,40 @@ pub(super) fn at_main() -> bool {
 }
 
 pub(super) fn old_idle(key: u32) -> bool {
-    let value = OBSERVATION.load(Acquire);
-    observed_generation(value) == key && value & OLD_IDLE != 0
+    OBSERVATION.old_idle(key)
 }
 
 pub(super) fn forget(key: u32) {
-    update(key, |_| Some(0));
+    OBSERVATION.update(key, |_| Some(0));
 }
 
 fn observed_generation(observation: u64) -> u32 {
     (observation >> 32) as u32
 }
 
-// The generation and all event bits travel together. A delayed notification
-// must never update a new generation even if a native object address recurs.
-fn update(generation: u32, change: impl Fn(u64) -> Option<u64>) -> bool {
-    OBSERVATION
-        .fetch_update(AcqRel, Acquire, |old| {
-            if generation != 0 && observed_generation(old) == generation {
-                change(old)
-            } else {
-                None
-            }
-        })
-        .is_ok()
+pub(super) fn owns_secure_session(owner: u64) -> bool {
+    OBSERVATION.owns_secure(owner)
+}
+
+// Retail's Lua binding writes the Online menu activity byte. Run the real
+// setter first so the network manager sees the completed Back transition.
+#[skyline::hook(offset = SET_SEQUENCE_ONLINE)]
+unsafe fn ssc_set_sequence_online(lua: usize) -> i32 {
+    let owner = super::NATIVE.load(Acquire);
+    if !owns_secure_session(owner) {
+        return original!()(lua);
+    }
+    let base = BASE.load(Acquire);
+    let before = unsafe { field::<u8>(base, ONLINE) };
+    let result = original!()(lua);
+    let after = unsafe { field::<u8>(base, ONLINE) };
+    teardown::on_menu_change(owner, before, after);
+    result
 }
 
 pub(super) fn duplicate(generation: u32) {
     if teardown::running() == Some(generation) {
-        update(generation, |old| {
+        OBSERVATION.update(generation, |old| {
             (old & (DUPLICATE_PENDING | DUPLICATE_USED) == 0).then_some(old | DUPLICATE_PENDING)
         });
     }
@@ -111,7 +116,7 @@ const fn already_handled(stage: u32) -> bool {
 
 #[inline(never)]
 fn finish(generation: u32, success: bool) {
-    if update(generation, |old| Some(if success { 0 } else { old & (GENERATION | SAMPLE_IDLE | OLD_IDLE) })) {
+    if OBSERVATION.update(generation, |old| Some(if success { 0 } else { old & (GENERATION | SAMPLE_IDLE | OLD_IDLE) })) {
         teardown::complete(generation, success);
     }
 }
@@ -122,23 +127,21 @@ fn finish(generation: u32, success: bool) {
 // invalidate the result. No timer or recurring recovery check is needed.
 #[skyline::hook(offset = STAGE_PUBLISHED, inline)]
 unsafe fn ssc_retirement_stage_changed(ctx: &mut InlineCtx) {
-    let old = OBSERVATION.load(Acquire);
+    let old = OBSERVATION.word();
     let key = observed_generation(old);
     let manager = ctx.registers[20].x() as usize;
     if key == 0 || manager == 0 || MANAGER.load(Relaxed) != manager {
         return;
     }
-    let sample = if unsafe { field::<u32>(manager, STAGE) } == 0 { SAMPLE_IDLE } else { 0 };
-    update(key, |v| Some(v & !(OLD_IDLE | SAMPLE_IDLE) | sample));
+    OBSERVATION.stage_changed(key, unsafe { field::<u32>(manager, STAGE) } == 0);
 }
 
 #[skyline::hook(offset = OWNER_TICK, inline)]
 unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
     let running = teardown::running();
-    let observation = OBSERVATION.load(Acquire);
+    let observation = OBSERVATION.word();
     let old_key = observed_generation(observation);
-    let sample = observation & SAMPLE_IDLE != 0
-        && update(old_key, |v| (v & SAMPLE_IDLE != 0).then_some(v & !SAMPLE_IDLE));
+    let sample = observation & SAMPLE_IDLE != 0 && OBSERVATION.take_idle_sample(old_key);
     let requested = teardown::requested();
     let Some(generation) = running.or(requested).or_else(|| sample.then_some(old_key)) else { return };
 
@@ -177,7 +180,7 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
             let retired = manager == MANAGER.load(Relaxed) && lower == LOWER.load(Relaxed)
                 && system == SYSTEM.load(Relaxed) && retired_native(manager, base, lower, system, field::<usize>(base, MESH_SLOT));
             if retired {
-                update(generation, |v| Some(v | OLD_IDLE));
+                OBSERVATION.mark_idle(generation);
             }
         }
         if running.is_none() {
@@ -224,7 +227,7 @@ unsafe fn start(base: usize, generation: u32, manager: usize, lower: usize, syst
         MANAGER.store(manager, Relaxed);
         LOWER.store(lower, Relaxed);
         SYSTEM.store(system, Relaxed);
-        OBSERVATION.store(u64::from(generation) << 32, Release);
+        OBSERVATION.begin_logout(generation);
 
         if logout(base, manager) != 0 || !submitted(manager, lower_active) {
             finish(generation, false);
@@ -233,7 +236,7 @@ unsafe fn start(base: usize, generation: u32, manager: usize, lower: usize, syst
 }
 
 unsafe fn observe(base: usize, generation: u32, manager: usize, lower: usize, system: usize) {
-    let observation = OBSERVATION.load(Acquire);
+    let observation = OBSERVATION.word();
     if observed_generation(observation) != generation {
         return;
     }
@@ -251,7 +254,7 @@ unsafe fn observe(base: usize, generation: u32, manager: usize, lower: usize, sy
         if observation & DUPLICATE_PENDING != 0
             && already_handled(stage)
             && (index <= 4 && field::<u32>(manager, QUEUE + 4 * index as usize) == stage)
-            && update(generation, |old| {
+            && OBSERVATION.update(generation, |old| {
                 (old & DUPLICATE_PENDING != 0)
                     .then_some((old & !DUPLICATE_PENDING) | DUPLICATE_USED)
             })
@@ -286,7 +289,7 @@ unsafe fn ssc_teardown_logout_completion(ctx: &mut InlineCtx) {
     let Some(generation) = teardown::running() else {
         return;
     };
-    let observation = OBSERVATION.load(Acquire);
+    let observation = OBSERVATION.word();
     if observed_generation(observation) != generation {
         return;
     }
@@ -311,7 +314,7 @@ unsafe fn ssc_teardown_logout_completion(ctx: &mut InlineCtx) {
     } else {
         ERROR
     };
-    update(generation, |old| Some(old | bit));
+    OBSERVATION.update(generation, |old| Some(old | bit));
 }
 
 // The successful native secure-connect job has just published both sides of
@@ -335,6 +338,9 @@ unsafe fn ssc_secure_attach(ctx: &mut InlineCtx) {
             && field::<usize>(endpoint, 0xb8) == wrapper
         {
             secure.bind(key, endpoint);
+            // The established secure job belongs to this visit even when the
+            // title opens Online Options for first-use Smash Tag setup.
+            OBSERVATION.attach_secure(key);
         }
     }
 }
@@ -390,7 +396,7 @@ unsafe fn ssc_secure_disconnect_received(ctx: &mut InlineCtx) {
         }
         let source = route(ctx.registers[22].x() as usize, ctx.registers[20].x() as usize, packet);
         if SECURE.try_lock().is_ok_and(|secure| secure.acknowledge(key, source, field(packet, 0x70))) {
-            update(key, |old| (old & SECURE_ACK == 0).then_some(old | SECURE_ACK));
+            OBSERVATION.update(key, |old| (old & SECURE_ACK == 0).then_some(old | SECURE_ACK));
         }
     }
 }
@@ -398,7 +404,9 @@ unsafe fn ssc_secure_disconnect_received(ctx: &mut InlineCtx) {
 // The existing lease worker owns withdrawal. Game hooks only try_lock once.
 pub(super) fn withdraw(key: u64) {
     if BASE.load(Acquire) != 0 {
-        SECURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retire(key);
+        let mut secure = SECURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        secure.retire(key);
+        OBSERVATION.withdraw_secure(key);
     }
 }
 
@@ -424,13 +432,16 @@ pub(super) fn install() -> bool {
     }
     BASE.store(base, Release);
     skyline::install_hooks!(
-        ssc_teardown_owner_tick, ssc_retirement_stage_changed, ssc_teardown_logout_completion, ssc_secure_attach,
+        ssc_set_sequence_online, ssc_teardown_owner_tick, ssc_retirement_stage_changed,
+        ssc_teardown_logout_completion, ssc_secure_attach,
         ssc_secure_disconnect_submit, ssc_secure_disconnect_received
     );
     true
 }
 
 const WINDOWS: &[(u32, u32)] = &[
+    (SET_SEQUENCE_ONLINE as u32, 0x3a18eaec), // Lua native activity setter
+
     (0x244994, 0x5dffb282), // Successful secure-login job and reciprocal endpoint stores
     (SECURE_ATTACH as u32, 0x8cbb83c2), // Secure attach publication
     (0x206548, 0x8e9b2b15), // Disconnect packet type and native endpoint

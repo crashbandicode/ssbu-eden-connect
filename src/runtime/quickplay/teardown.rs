@@ -2,6 +2,61 @@
 //! Its route remains usable for native logout until the existing forwarder drains.
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel}};
 
+pub(super) const SAMPLE_IDLE: u64 = 1 << 5;
+pub(super) const OLD_IDLE: u64 = 1 << 6;
+
+// A live secure menu has only a nonzero low-half generation. Once logout
+// begins, the high half holds its generation and the low half holds evidence.
+// Lease withdrawal can no longer match that word, even before its first sample.
+pub(super) struct VisitObservation(AtomicU64);
+
+impl VisitObservation {
+    pub(super) const fn new() -> Self { Self(AtomicU64::new(0)) }
+    pub(super) fn word(&self) -> u64 { self.0.load(Acquire) }
+
+    pub(super) fn attach_secure(&self, key: u32) {
+        let _ = self.0.compare_exchange(0, u64::from(key), AcqRel, Acquire);
+    }
+
+    pub(super) fn owns_secure(&self, owner: u64) -> bool {
+        owner != 0 && u32::try_from(owner).is_ok() && self.word() == owner
+    }
+
+    pub(super) fn withdraw_secure(&self, owner: u64) {
+        if u32::try_from(owner).is_ok() {
+            let _ = self.0.compare_exchange(owner, 0, AcqRel, Acquire);
+        }
+    }
+
+    pub(super) fn begin_logout(&self, key: u32) {
+        self.0.store(u64::from(key) << 32, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn update(&self, key: u32, change: impl Fn(u64) -> Option<u64>) -> bool {
+        self.0.fetch_update(AcqRel, Acquire, |old| {
+            if key != 0 && (old >> 32) as u32 == key { change(old) } else { None }
+        }).is_ok()
+    }
+
+    pub(super) fn stage_changed(&self, key: u32, idle: bool) {
+        let sample = if idle { SAMPLE_IDLE } else { 0 };
+        self.update(key, |v| Some(v & !(OLD_IDLE | SAMPLE_IDLE) | sample));
+    }
+
+    pub(super) fn take_idle_sample(&self, key: u32) -> bool {
+        self.update(key, |v| (v & SAMPLE_IDLE != 0).then_some(v & !SAMPLE_IDLE))
+    }
+
+    pub(super) fn mark_idle(&self, key: u32) {
+        self.update(key, |v| Some(v | OLD_IDLE));
+    }
+
+    pub(super) fn old_idle(&self, key: u32) -> bool {
+        let word = self.word();
+        key != 0 && (word >> 32) as u32 == key && word & OLD_IDLE != 0
+    }
+}
+
 pub(super) const IDLE_HANDLER: usize = 0x1681080;
 pub(super) const QUEUE: usize = 0x1c8;
 pub(super) const INDEX: usize = 0x214;
@@ -171,6 +226,10 @@ impl Transition {
     }
 }
 
+pub(super) fn left_online(before: u8, after: u8) -> bool {
+    before == 1 && after == 0
+}
+
 #[cfg(target_os = "switch")]
 mod active {
     use super::{Phase::*, Transition};
@@ -183,6 +242,12 @@ mod active {
         let owner = u64::from(key);
         local_scene::main_menu() && NATIVE.load(Acquire) == owner && READY.load(Acquire) == owner
             && SELECTED.load(Acquire) == owner
+    }
+
+    pub(in crate::runtime) fn on_menu_change(owner: u64, before: u8, after: u8) {
+        if let Ok(key) = u32::try_from(owner) {
+            STATE.request(key, super::left_online(before, after) && old_at_main(key));
+        }
     }
 
     pub(in crate::runtime) fn request() {
@@ -261,6 +326,69 @@ pub(in crate::runtime) use active::*;
 #[cfg(test)]
 mod tests {
     use super::{same_job, Phase::*, Transition};
+
+    fn failed_visit() -> (Transition, super::VisitObservation) {
+        let change = Transition::new();
+        let observation = super::VisitObservation::new();
+        observation.attach_secure(7);
+        observation.withdraw_secure(8);
+        assert!(observation.owns_secure(7));
+        assert!(change.request(7, true));
+        assert!(change.advance(7, Requested, Running));
+        observation.begin_logout(7);
+        change.fail(7);
+        assert!(!observation.owns_secure(7));
+        assert!(!change.claim_recovery(7, true, observation.old_idle(7), true, true));
+        (change, observation)
+    }
+
+    fn sample_failed_owner(observation: &super::VisitObservation) {
+        observation.stage_changed(7, true);
+        assert!(!observation.take_idle_sample(8));
+        assert!(observation.take_idle_sample(7));
+        observation.mark_idle(7);
+    }
+
+    fn recover_failed_owner(change: &Transition, observation: &super::VisitObservation) {
+        assert!(!observation.old_idle(8));
+        assert!(!observation.owns_secure(7));
+        assert!(change.claim_recovery(7, true, observation.old_idle(7), true, true));
+        assert!(!change.claim_recovery(7, true, observation.old_idle(7), true, true));
+        assert!(observation.update(7, |_| Some(0)));
+        assert!(!observation.old_idle(7));
+        observation.attach_secure(8);
+        observation.withdraw_secure(7);
+        assert!(observation.owns_secure(8));
+        observation.withdraw_secure(8);
+        assert!(!observation.owns_secure(8));
+    }
+
+    #[test]
+    fn withdrawal_before_idle_sample_preserves_failed_owner() {
+        let (change, observation) = failed_visit();
+        observation.withdraw_secure(7);
+        sample_failed_owner(&observation);
+        recover_failed_owner(&change, &observation);
+    }
+
+    #[test]
+    fn withdrawal_after_idle_sample_preserves_failed_owner() {
+        let (change, observation) = failed_visit();
+        sample_failed_owner(&observation);
+        observation.withdraw_secure(7);
+        recover_failed_owner(&change, &observation);
+    }
+
+    #[test]
+    fn only_the_native_online_to_main_edge_requests_logout() {
+        let change = Transition::new();
+        for (before, after) in [(0, 0), (0, 1), (1, 1)] {
+            assert!(!change.request(7, super::left_online(before, after)));
+        }
+        assert!(change.request(7, super::left_online(1, 0)));
+        assert!(!change.advance(8, Requested, Running));
+        assert!(!change.request(7, super::left_online(1, 0)));
+    }
 
     #[test]
     fn native_work_runs_before_the_requested_teardown() {

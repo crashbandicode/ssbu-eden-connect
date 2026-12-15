@@ -63,8 +63,9 @@ pub(super) fn native_ready_for(profile: NativeProfile) -> bool {
 
 pub(super) fn main_transition(sequence: u32) {
     // The native transaction owns its old route across scene notifications.
-    if TEARDOWN.draining() { return; }
-    if NATIVE.load(Ordering::Acquire) == 0 || sequence >> 24 != 7 {
+    let owner = NATIVE.load(Ordering::Acquire);
+    if TEARDOWN.draining() || teardown_native::owns_secure_session(owner) { return; }
+    if owner == 0 || sequence >> 24 != 7 {
         NATIVE.store(0, Ordering::Release);
         revoke();
     }
