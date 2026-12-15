@@ -307,6 +307,7 @@ pub(super) fn install() -> bool {
     }
     let text = unsafe { std::slice::from_raw_parts(base as *const u8, rodata - base) };
     if !WINDOWS.iter().all(|&(offset, expected)| {
+        let offset = offset as usize;
         text.get(offset..offset + 64).is_some_and(|bytes| {
             bytes.iter().fold(2166136261u32, |hash, byte| {
                 (hash ^ u32::from(*byte)).wrapping_mul(16777619)
@@ -322,15 +323,15 @@ pub(super) fn install() -> bool {
     true
 }
 
-const WINDOWS: &[(usize, u32)] = &[
+const WINDOWS: &[(u32, u32)] = &[
     (0x1bef868, 0x8f2c6974), // Native Online byte setter
     (0x2364038, 0xe7002d12), // Native MainMenuScene return
     (0x2363a40, 0xd8477ed4), // Initial Main zero
     (0x22d2d94, 0x53fb09c0), // Singleton and owner update
-    (OWNER_TICK, 0x1a63ee65),
+    (OWNER_TICK as u32, 0x1a63ee65),
     (0x22d2e5c, 0xec3f1e83), // Stage callback dispatch
-    (IDLE_HANDLER, 0xa3b8324e),
-    (LOGOUT, 0xe0ad0b42),
+    (IDLE_HANDLER as u32, 0xa3b8324e),
+    (LOGOUT as u32, 0xe0ad0b42),
     (0x16854b4, 0x6d7d047b), // Teardown queue and lower-worker selection
     (0x1685500, 0xed5683de), // No-op exit
     (0x16818d8, 0xc719e72d), // Job/connected clear
@@ -338,7 +339,7 @@ const WINDOWS: &[(usize, u32)] = &[
     (0x1681c0c, 0x2893dfbe), // Native ID publication
     (0x22de420, 0x592836a0), // Scheduler forwards the same ID and W2
     (0x1685070, 0x31cfd438), // Member completion thunk
-    (LOGOUT_COMPLETION, 0xd851cc83),
+    (LOGOUT_COMPLETION as u32, 0xd851cc83),
     (0x1681c60, 0xab4f44d5), // Lower drain
     (0x1681ca0, 0xf25fdcb7), // Lower shutdown and drain
     (0x1681dc0, 0x3292b216), // Stage-9 queue pop
