@@ -61,7 +61,7 @@ pub(super) fn plan(archive: &[u8]) -> Option<Edit> {
         || archive.get(16..26)? != b"\0\x01\0\0SFAT\x0c\0" { return None; }
     let data = u32le(archive, 12)?;
     let end = 32 + 16 * u16le(archive, 26)?;
-    let nodes = archive.get(32..end)?.chunks_exact(16);
+    let nodes = archive.get(32..end)?.as_chunks::<16>().0.iter();
     if archive.get(end..end + 8)? != b"SFNT\x08\0\0\0" { return None; }
     let names = archive.get(end + 8..data)?;
     let key = u32le(archive, 28)? as u32;
