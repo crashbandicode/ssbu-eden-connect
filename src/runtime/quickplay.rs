@@ -1,6 +1,10 @@
 //! The developer visit is selected from SSC on Main. Ordinary Online never arms it.
 mod account;
+pub(super) mod teardown;
+mod teardown_native;
+use teardown::{Phase, STATE as TEARDOWN};
 mod lease;
+mod recovery_lease;
 mod provider;
 pub(super) use provider::{opensmash, EntryProvider};
 mod retail_tcp;
@@ -29,6 +33,8 @@ static NATIVE: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicU64 = AtomicU64::new(0);
 static HOOKS: OnceLock<bool> = OnceLock::new();
 
+// Every private account and socket adapter consults this same decision.
+#[inline(never)]
 fn native_scope() -> account::Scope {
     let key = NATIVE.load(Ordering::Acquire);
     let Some(visit) = NativeProfile::visit(key) else {
@@ -44,7 +50,7 @@ fn native_scope() -> account::Scope {
 pub(super) fn take_native() -> bool { take_native_for(NativeProfile::OpenSmash) }
 pub(super) fn take_native_for(profile: NativeProfile) -> bool {
     let key = profile.key(editor::form_generation());
-    key != 0 && SELECTED.load(Ordering::Acquire) == key && local_scene::main_menu()
+    !TEARDOWN.busy() && key != 0 && SELECTED.load(Ordering::Acquire) == key && local_scene::main_menu()
         && READY.load(Ordering::Acquire) == key
         && NATIVE.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire).is_ok()
 }
@@ -56,6 +62,8 @@ pub(super) fn native_ready_for(profile: NativeProfile) -> bool {
 }
 
 pub(super) fn main_transition(sequence: u32) {
+    // The native transaction owns its old route across scene notifications.
+    if TEARDOWN.draining() { return; }
     if NATIVE.load(Ordering::Acquire) == 0 || sequence >> 24 != 7 {
         NATIVE.store(0, Ordering::Release);
         revoke();
@@ -76,6 +84,7 @@ pub(super) fn install(boot: Boot) {
     let ready = *HOOKS.get_or_init(|| {
         account::install() && retail_tcp::install() &&
             retail_udp::install() && super::game::install().is_ok()
+            && (!super::FILE_AUTOMATION.load(Ordering::Relaxed) || teardown_native::install())
     });
     if !ready {
         // restriction: INTERNAL-ONLINE
@@ -94,11 +103,14 @@ pub(super) fn show_if_configured() {
     );
 }
 pub(super) fn select() -> bool {
-    visible() && select_for(NativeProfile::OpenSmash, editor::Action::InternalOnline)
+    if !visible() || (TEARDOWN.busy() && !teardown::recover_on_selection()) {
+        return false;
+    }
+    select_for(NativeProfile::OpenSmash, editor::Action::InternalOnline)
 }
 pub(super) fn select_for(profile: NativeProfile, action: editor::Action) -> bool {
     let generation = editor::form_generation();
-    if generation == 0 || !local_scene::main_menu() || NATIVE.load(Ordering::Acquire) != 0 {
+    if TEARDOWN.busy() || generation == 0 || !local_scene::main_menu() || NATIVE.load(Ordering::Acquire) != 0 {
         return false;
     }
     SELECTED.store(profile.key(generation), Ordering::Release);
@@ -162,6 +174,8 @@ impl<P: EntryProvider> Entry<P> {
         })
     }
 
+    pub(super) fn owner(&self) -> u64 { self.key }
+
     pub(super) fn for_generation(&self, generation: u32) -> bool {
         self.key == P::PROFILE.key(generation)
     }
@@ -217,15 +231,24 @@ impl<P: EntryProvider> Entry<P> {
                 })
             })?;
         }
+        if TEARDOWN.owner(Phase::Drained).map(u64::from) == Some(key)
+            && self.forward.as_ref().is_some_and(|f| f.drained())
+            && self.udp.as_ref().is_some_and(|f| f.drained())
+        {
+            if TEARDOWN.advance(key as u32, Phase::Drained, Phase::Leave) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+        }
         Ok(None)
     }
 }
 
 impl<P: EntryProvider> Drop for Entry<P> {
     fn drop(&mut self) {
+        // On deliberate logout the old route still belongs to this lease while it
+        // sends LEAVE. Its worker withdraws the account before the join returns.
+        self.lease.stop();
         let _ = READY.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
         let _ = SELECTED.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
-        // Joining waits for the owner to finish withdrawing the matching account.
-        self.lease.stop();
     }
 }

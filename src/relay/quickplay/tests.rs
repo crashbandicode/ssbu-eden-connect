@@ -82,6 +82,19 @@ fn confirm<S>(relay: &mut NativeRelay<S>) {
 }
 
 #[test]
+fn deliberate_outer_leave_uses_the_old_connection_once() {
+    let current = OnlineMode::Internal(visit(2));
+    let mut editor = session::<()>();
+    let mut outer = editor.split_outer().unwrap();
+    let destination = outer.connection.as_ref().unwrap().endpoint();
+    welcome(&mut outer);
+    confirm(&mut outer);
+    assert_eq!(outer.take_leave(current, 4), Some((destination, crate::relay::leave([3; 8]))));
+    assert!(editor.confirmed(current, 4).is_err());
+    assert!(outer.take_leave(current, 5).is_none());
+}
+
+#[test]
 fn split_outer_mirrors_only_accepted_pong_freshness() {
     let current = OnlineMode::Internal(visit(2));
     let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1234);

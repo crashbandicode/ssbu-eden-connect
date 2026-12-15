@@ -198,6 +198,15 @@ impl<S> NativeRelay<S> {
         })
     }
 
+    /// Take the admitted nonce's final packet before withdrawing the old route.
+    pub fn take_leave(&mut self, mode: OnlineMode, now: u64) -> Option<(SocketAddrV4, [u8; 12])> {
+        let connection = self.active(mode, now).ok()?;
+        connection.confirmed_address()?;
+        let terminal = (connection.endpoint(), connection.terminal_packet()?);
+        self.retire();
+        Some(terminal)
+    }
+
     /// Stop the split visit before retiring its sockets and streams.
     pub fn close_outer(&mut self) {
         self.retire();

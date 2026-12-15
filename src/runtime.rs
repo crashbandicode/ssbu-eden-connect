@@ -378,6 +378,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
         Udp::open(port, prepare(to,session)?).map_err(|_| "socket_open")
     };
     let started = match cmd {
+        Command::PrivateTeardown => return, // Handled by the file command consumer.
         Command::Leave => {
             game::actions::terminate();
             local_scene::clear();

@@ -31,11 +31,13 @@ impl Scope {
     }
 
     fn revoke(&self) {
+        super::TEARDOWN.fail(self.tag.session);
         self.stopped.store(true, Ordering::Release);
         for owner in [&READY, &SELECTED] {
             let _ =
                 owner.compare_exchange(self.tag.session, 0, Ordering::AcqRel, Ordering::Acquire);
         }
+        super::teardown_native::withdraw(self.tag.session);
         account::withdraw(self.visit);
     }
 }
@@ -66,7 +68,7 @@ impl Lease {
             },
             stopped: AtomicBool::new(false),
         });
-        Self::spawn(scope, start, |scope, incoming| Worker { scope, socket, outer, incoming })
+        Self::spawn(scope, start, |scope, incoming| Worker { scope, socket, outer, incoming, start })
     }
 
     pub(super) fn check(&self) -> io::Result<()> {
@@ -99,6 +101,7 @@ impl Lease {
 }
 
 struct Worker {
+    start: Instant,
     scope: Arc<Scope>,
     socket: Arc<BoundUdp>,
     outer: NativeRelay<()>,
@@ -141,6 +144,15 @@ impl Protocol for Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        let key = self.scope.tag.session;
+        if super::TEARDOWN.owner(super::Phase::Leave).map(u64::from) == Some(key) {
+            let now = self.start.elapsed().as_millis() as u64;
+            if let Some((to, bytes)) = self.outer.take_leave(mode(key), now) {
+                if self.socket.write_packet(to, &bytes).is_ok() {
+                    super::TEARDOWN.advance(key as u32, super::Phase::Leave, super::Phase::Left);
+                }
+            }
+        }
         self.outer.close_outer();
         self.scope.revoke();
     }
