@@ -654,8 +654,9 @@ fn ticket_rotation_changes_only_the_credential_and_local_deadlines() {
 fn v3_ticket_rotation_preserves_the_active_declaration_across_fallback() {
     let mut join = Region::Europe.admission([1;8], super::name("fixture"), "Private", b"old").unwrap();
     let mut rows = vec![1];
-    rows.extend_from_slice(&super::name("Fixture patch"));
     rows.extend_from_slice(&0x12345678u32.to_be_bytes());
+    rows.push(b"Fixture patch".len() as u8);
+    rows.extend_from_slice(b"Fixture patch");
     join.set_mod_vector(&rows).unwrap();
     let endpoint = SocketAddrV4::new(Ipv4Addr::LOCALHOST, PORT);
     let mut connection = Connection::new(join, endpoint, 180_000).unwrap().with_v3();
