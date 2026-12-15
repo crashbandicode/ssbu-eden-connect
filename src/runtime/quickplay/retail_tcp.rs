@@ -1,5 +1,7 @@
 //! Retail NEX selects its authentication station before issuing its first TCP connect.
 //! The SDK retains its descriptor, polling, stream framing and ticket handling.
+pub(super) mod recovery_fd;
+
 use super::{account::Scope, native_scope, tcp_boundary};
 use crate::{https::Visit, imports, relay::quickplay::GAME_SERVICE};
 use skyline::{
@@ -22,6 +24,9 @@ const RESOLVER: imports::Import = imports::Import {
 const CURL_CONNECT: imports::Import = imports::Import {
     plt: 0x39c01d0, slot: 0x529efc8, symbol: c"nnsocketConnect",
 };
+const CURL_CLOSE: imports::Import = imports::Import {
+    plt: 0x39c0160, slot: 0x529ef90, symbol: c"nnsocketClose",
+};
 const CURL_RESOLVER: imports::Import = imports::Import {
     plt: 0x39c0590, slot: 0x529f1a8, symbol: c"nnsocketGetHostByNameWithOptions",
 };
@@ -32,6 +37,7 @@ const BLOCKED_HOST: &std::ffi::CStr = c"127.0.0.1";
 const WS_RUN: usize = 0x2246b0;
 
 type Connect = unsafe extern "C" fn(i32, *const libc::sockaddr_in, u32) -> i32;
+type Close = unsafe extern "C" fn(i32) -> i32;
 type Errno = unsafe extern "C" fn() -> i32;
 type Resolve = unsafe extern "C" fn(*const i8, *const i8, *const c_void, *mut *mut c_void) -> i32;
 type CurlResolve = unsafe extern "C" fn(*const i8, *mut c_void, *mut c_void) -> *mut c_void;
@@ -43,6 +49,7 @@ struct Retail {
     curl_connect: Connect,
     curl_resolve: CurlResolve,
     curl_errno: Errno,
+    curl_close: Option<Close>,
     base: usize,
     auth_url: CString,
 }
@@ -202,7 +209,7 @@ fn current_websocket() -> Option<(Visit, usize)> {
 
 #[unsafe(naked)]
 unsafe extern "C" fn curl_connect_entry() {
-    core::arch::naked_asm!("mov x3, x30", "b {dispatch}", dispatch=sym curl_connect);
+    core::arch::naked_asm!("mov x3, x30", "mov x4, x19", "b {dispatch}", dispatch=sym curl_connect);
 }
 
 #[unsafe(naked)]
@@ -263,10 +270,12 @@ unsafe extern "C" fn connect(fd: i32, address: *const libc::sockaddr_in, length:
     if !matches!(caller.checked_sub(retail.base), Some(0x1bdbcc | 0x1bdd08)) {
         return fail(13);
     }
-    unsafe { redirect(retail.connect, get_errno, visit, fd, address, length) }
+    unsafe { redirect(retail.connect, get_errno, visit, fd, address, length, None) }
 }
 
-unsafe extern "C" fn curl_connect(fd: i32, address: *const libc::sockaddr_in, length: u32, caller: usize) -> i32 {
+unsafe extern "C" fn curl_connect(
+    fd: i32, address: *const libc::sockaddr_in, length: u32, caller: usize, connection: usize,
+) -> i32 {
     let Some(retail) = RETAIL.get() else { return fail(107) };
     let owner = current_websocket();
     let scope = native_scope();
@@ -282,12 +291,13 @@ unsafe extern "C" fn curl_connect(fd: i32, address: *const libc::sockaddr_in, le
     if unsafe { ((client + 8) as *const i32).read() } != fd {
         return fail(13);
     }
-    unsafe { redirect(retail.curl_connect, retail.curl_errno, visit, fd, address, length) }
+    let witness = retail.curl_close.is_some().then_some((client, connection));
+    unsafe { redirect(retail.curl_connect, retail.curl_errno, visit, fd, address, length, witness) }
 }
 
 unsafe fn redirect(
     original: Connect, errno: Errno, visit: Visit, fd: i32,
-    address: *const libc::sockaddr_in, length: u32,
+    address: *const libc::sockaddr_in, length: u32, witness: Option<(usize, usize)>,
 ) -> i32 {
     if address.is_null() || length as usize != size_of::<libc::sockaddr_in>() { return fail(13); }
     let dest = unsafe { address.read_unaligned() };
@@ -303,20 +313,31 @@ unsafe fn redirect(
         return fail(107);
     }
     let local = super::super::native(loopback);
+    let recovery = witness.filter(|_| service == tcp_boundary::Service::Secure);
+    let key = visit.admission.get();
+    let tracked = recovery.is_some_and(|(client, connection)| {
+        unsafe { recovery_fd::remember(key, client, connection, fd) }
+    });
     let result = unsafe { original(fd, &local, length) };
     if result < 0 {
         let error = unsafe { errno() };
-        if !matches!(error, 11 | 114 | 115) {
+        let accepted = matches!(error, 11 | 114 | 115);
+        if !accepted {
             tcp_boundary::cancel(visit, service, source);
         }
+        if tracked { recovery_fd::connect_returned(key, accepted); }
         unsafe { set_errno(error); }
+    } else if tracked {
+        recovery_fd::connect_returned(key, result == 0);
     }
     result
 }
 
 pub(super) fn install() -> bool {
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
-    if !WINDOWS.iter().all(|&(offset, expected)| {
+    let recovery = super::super::FILE_AUTOMATION.load(std::sync::atomic::Ordering::Relaxed);
+    let recovery_windows = if recovery { RECOVERY_WINDOWS } else { &[] };
+    if !WINDOWS.iter().chain(recovery_windows).all(|&(offset, expected)| {
         let bytes = unsafe { std::slice::from_raw_parts((base + offset) as *const u8, 64) };
         bytes.iter().fold(2166136261u32, |hash, byte| (hash ^ u32::from(*byte)).wrapping_mul(16777619)) == expected
     }) { return false; }
@@ -325,6 +346,12 @@ pub(super) fn install() -> bool {
     let Ok((curl_sdk, previous_curl)) = imports::qualify(&CURL_CONNECT) else { return false };
     let Ok((curl_resolver, previous_curl_resolver)) = imports::qualify(&CURL_RESOLVER) else { return false };
     let Ok((curl_errno, _)) = imports::qualify(&CURL_ERRNO) else { return false };
+    let close = if recovery {
+        let Ok(qualified) = imports::qualify(&CURL_CLOSE) else { return false };
+        Some(qualified)
+    } else {
+        None
+    };
     let auth_port = tcp_boundary::Service::Auth.port();
     let Ok(fixture_url) = CString::new(format!("http://{GAME_SERVICE}:{auth_port}/")) else { return false };
     let retail = Retail {
@@ -335,6 +362,7 @@ pub(super) fn install() -> bool {
         curl_resolve: unsafe { std::mem::transmute::<usize, CurlResolve>(curl_resolver) },
         curl_connect: unsafe { std::mem::transmute::<usize, Connect>(curl_sdk) },
         curl_errno: unsafe { std::mem::transmute::<usize, Errno>(curl_errno) },
+        curl_close: close.map(|(address, _)| unsafe { std::mem::transmute::<usize, Close>(address) }),
     };
     if RETAIL.set(retail).is_err() { return false; }
 
@@ -343,7 +371,9 @@ pub(super) fn install() -> bool {
         (&RESOLVER, previous_resolver, resolve as *const () as usize),
         (&CURL_CONNECT, previous_curl, curl_connect_entry as *const () as usize),
         (&CURL_RESOLVER, previous_curl_resolver, curl_resolve as *const () as usize),
+        (&CURL_CLOSE, close.map_or(0, |(_, saved)| saved), recovery_fd::close_entry as *const () as usize),
     ];
+    let patches = &patches[..patches.len() - usize::from(!recovery)];
     let slot_target = |slot| unsafe { ((base + slot) as *const usize).read_volatile() };
     for (index, &(site, saved, replacement)) in patches.iter().enumerate() {
         if slot_target(site.slot) == saved && Patch::in_text(site.slot).data(replacement).is_ok() {
@@ -357,6 +387,7 @@ pub(super) fn install() -> bool {
         return false;
     }
     skyline::install_hooks!(use_auth_url, auth_url, station_address, schedule_websocket, websocket_started);
+    if recovery { recovery_fd::install(); }
     true
 }
 
@@ -377,4 +408,10 @@ const WINDOWS: &[(usize, u32)] = &[
     (0x3adc, 0x83b91dad),
     (0x3f14, 0x38104275),
     (0x65a0, 0x6e09874c),
+];
+
+const RECOVERY_WINDOWS: &[(usize, u32)] = &[
+    (0x225c60, 0x61913bf5),
+    (0x3660, 0x61dc7c2f),
+    (0x36a8, 0x3ed7a192),
 ];

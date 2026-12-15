@@ -29,6 +29,29 @@ pub(super) unsafe fn idle(manager: usize, base: usize) -> bool {
     }
 }
 
+pub(super) unsafe fn lower_idle(lower: usize) -> bool {
+    unsafe {
+        field::<usize>(lower, 0x30) == 0
+            && field::<usize>(lower, 0x60) == 0
+            && field::<u32>(lower, 0x70) == 0
+            && field::<u32>(lower, 0x74) == 0
+    }
+}
+
+pub(super) unsafe fn owners_cleared(lower: usize, system: usize, mesh: usize) -> bool {
+    unsafe {
+        mesh == 0 && field::<u8>(system, 1) == 0
+            && field::<usize>(system, 0x30) == 0 && lower_idle(lower)
+    }
+}
+
+pub(super) unsafe fn retired_native(manager: usize, base: usize, lower: usize, system: usize, mesh: usize) -> bool {
+    unsafe {
+        idle(manager, base) && field::<u8>(manager, CONNECTED) == 0
+            && owners_cleared(lower, system, mesh)
+    }
+}
+
 // The real native owner tick supplies the logout continuation; unrelated
 // work stays untouched on the title's list until its own dispatcher runs.
 pub(super) unsafe fn start_if_idle(manager: usize, base: usize, dispatch: impl FnOnce()) {
@@ -39,7 +62,7 @@ pub(super) unsafe fn start_if_idle(manager: usize, base: usize, dispatch: impl F
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub(crate) enum Phase { Requested = 1, Running, Drained, Leave, Left, Failed }
+pub(crate) enum Phase { Requested = 1, Running, Drained, Leave, Left, Failed, Recovering }
 
 pub(super) fn same_job(old_manager: usize, callback_manager: usize, stage: u32, published: u32, reported: u32) -> bool {
     old_manager != 0 && callback_manager == old_manager && stage == 6 && published != 0 && reported == published
@@ -128,6 +151,13 @@ impl Transition {
         self.0.compare_exchange(Self::word(key, from), Self::word(key, to), AcqRel, Acquire).is_ok()
     }
 
+    // One explicit dashboard press may claim this Failed generation. Each
+    // witness belongs to the same key; no late callback may claim it alone.
+    fn claim_recovery(&self, key: u32, main_closed: bool, native_idle: bool, fd_closed: bool, lease_expired: bool) -> bool {
+        key != 0 && main_closed && native_idle && fd_closed && lease_expired
+            && self.advance(key, Phase::Failed, Phase::Recovering)
+    }
+
     fn reset(&self, key: u32, from: Phase) -> bool {
         self.0.compare_exchange(Self::word(key, from), 0, AcqRel, Acquire).is_ok()
     }
@@ -144,7 +174,7 @@ impl Transition {
 #[cfg(target_os = "switch")]
 mod active {
     use super::{Phase::*, Transition};
-    use crate::runtime::{editor, local_scene, quickplay::{teardown_native, NATIVE, READY, SELECTED}};
+    use crate::runtime::{editor, local_scene, quickplay::{recovery_lease, retail_tcp::recovery_fd, teardown_native, NATIVE, READY, SELECTED}};
     use std::sync::atomic::Ordering::{Acquire, AcqRel};
 
     pub(in crate::runtime) static STATE: Transition = Transition::new();
@@ -184,6 +214,32 @@ mod active {
         }
     }
 
+    pub(in crate::runtime) fn recover_on_selection() -> bool {
+        let Some(key) = STATE.owner(Failed) else { return false };
+        let owner = u64::from(key);
+        let main_closed = local_scene::main_menu() && NATIVE.load(Acquire) == owner
+            && READY.load(Acquire) == 0 && SELECTED.load(Acquire) == 0
+            && teardown_native::at_main();
+        let released = recovery_lease::consume(key, || {
+            if !STATE.claim_recovery(key, main_closed, teardown_native::old_idle(key),
+                                     recovery_fd::closed(owner), true) {
+                return false;
+            }
+            if NATIVE.compare_exchange(owner, 0, AcqRel, Acquire).is_err() {
+                STATE.advance(key, Recovering, Failed);
+                return false;
+            }
+            true
+        });
+        if !released { return false; }
+        recovery_fd::forget(owner);
+        teardown_native::forget(key);
+        if editor::form_generation() == key {
+            editor::close();
+        }
+        STATE.reset(key, Recovering)
+    }
+
     // The editor calls this after dropping the entry, closing all forwarders,
     // joining the lease thread and withdrawing the visit's account.
     pub(in crate::runtime) fn retired(owner: u64) {
@@ -191,7 +247,10 @@ mod active {
         if STATE.owner(Left) == Some(key) {
             let _ = NATIVE.compare_exchange(owner, 0, AcqRel, Acquire);
             editor::close();
+            recovery_fd::forget(owner);
             STATE.reset(key, Left);
+        } else if STATE.owner(Failed) == Some(key) && NATIVE.load(Acquire) == owner {
+            recovery_lease::withdrawn(key);
         }
     }
 }
@@ -248,6 +307,38 @@ mod tests {
         tick(&owner);
         assert_eq!(change.owner(Running), Some(7));
         assert_eq!(submissions.get(), 1);
+    }
+
+    #[test]
+    fn retired_native_requires_idle_manager_and_empty_job_worker_and_pia_owners() {
+        use super::{retired_native, CONNECTED, IDLE_HANDLER, INDEX, JOB, QUEUE, STAGE};
+        #[repr(align(8))]
+        struct Object([u8; 0x248]);
+        let base = 0x1000;
+        let mut manager = Object([0; 0x248]);
+        let mut system = Object([0; 0x248]);
+        let mut lower = Object([0; 0x248]);
+        manager.0[0x18..0x20].copy_from_slice(&(base + IDLE_HANDLER).to_ne_bytes());
+        let check = |m: &Object, l: &Object, s: &Object, mesh| unsafe {
+            retired_native(m.0.as_ptr() as usize, base, l.0.as_ptr() as usize, s.0.as_ptr() as usize, mesh)
+        };
+        assert!(check(&manager, &lower, &system, 0));
+        assert!(!check(&manager, &lower, &system, 1));
+        for at in [STAGE, INDEX, JOB, QUEUE, CONNECTED, 0x224, 0x28] {
+            manager.0[at] = 1;
+            assert!(!check(&manager, &lower, &system, 0));
+            manager.0[at] = 0;
+        }
+        for at in [1, 0x30] {
+            system.0[at] = 1;
+            assert!(!check(&manager, &lower, &system, 0));
+            system.0[at] = 0;
+        }
+        for at in [0x30, 0x60, 0x70, 0x74] {
+            lower.0[at] = 1;
+            assert!(!check(&manager, &lower, &system, 0));
+            lower.0[at] = 0;
+        }
     }
 
     #[test]
@@ -320,6 +411,25 @@ mod tests {
         change.fail(8);
         assert!(!change.reset(7, Left));
         assert!(change.reset(8, Left));
+        assert!(change.request(9, true));
+        change.fail(8);
+        assert_eq!(change.owner(Requested), Some(9));
+    }
+
+    #[test]
+    fn recovery_needs_the_same_failed_owner_and_all_retirement_witnesses() {
+        let change = Transition::new();
+        assert!(change.request(8, true));
+        assert!(!change.claim_recovery(8, true, true, true, true));
+        change.fail(8);
+        for mask in 0u8..15 {
+            assert!(!change.claim_recovery(8, mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0));
+            assert_eq!(change.owner(Failed), Some(8));
+        }
+        assert!(!change.claim_recovery(9, true, true, true, true));
+        assert!(change.claim_recovery(8, true, true, true, true));
+        assert!(!change.claim_recovery(8, true, true, true, true));
+        assert!(change.reset(8, Recovering));
         assert!(change.request(9, true));
         change.fail(8);
         assert_eq!(change.owner(Requested), Some(9));

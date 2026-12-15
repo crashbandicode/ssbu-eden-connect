@@ -4,6 +4,7 @@ pub(super) mod teardown;
 mod teardown_native;
 use teardown::{Phase, STATE as TEARDOWN};
 mod lease;
+mod recovery_lease;
 mod provider;
 pub(super) use provider::{opensmash, EntryProvider};
 mod retail_tcp;
@@ -102,7 +103,10 @@ pub(super) fn show_if_configured() {
     );
 }
 pub(super) fn select() -> bool {
-    visible() && select_for(NativeProfile::OpenSmash, editor::Action::InternalOnline)
+    if !visible() || (TEARDOWN.busy() && !teardown::recover_on_selection()) {
+        return false;
+    }
+    select_for(NativeProfile::OpenSmash, editor::Action::InternalOnline)
 }
 pub(super) fn select_for(profile: NativeProfile, action: editor::Action) -> bool {
     let generation = editor::form_generation();

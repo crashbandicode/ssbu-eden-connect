@@ -1,6 +1,6 @@
 //! Drive a single old generation from the retail NetSystem update, and observe
 //! the same native logout job, worker and mesh until the original owner is idle.
-use super::teardown::{self, field, idle, start_if_idle, CONNECTED, IDLE_HANDLER, INDEX, JOB, QUEUE, STAGE};
+use super::teardown::{self, field, idle, lower_idle, owners_cleared, retired_native, start_if_idle, CONNECTED, IDLE_HANDLER, INDEX, JOB, QUEUE, STAGE};
 use skyline::hooks::{getRegionAddress, InlineCtx, Region};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
@@ -10,6 +10,7 @@ const ONLINE: usize = 0x5307788;
 const OWNER_TICK: usize = 0x22d2db8;
 const LOGOUT: usize = 0x1685410;
 const LOGOUT_COMPLETION: usize = 0x16850a0;
+const STAGE_PUBLISHED: usize = 0x22d2e20;
 const SECURE_ATTACH: usize = 0x2449b4;
 const PACKET_SUBMIT: usize = 0x1fc788;
 const PACKET_RECEIVE: usize = 0x1fc20c;
@@ -29,6 +30,9 @@ const MESH_SLOT: usize = 0x52adfc0;
 
 const JOB_SUCCESS: u64 = 1 << 0;
 const ERROR: u64 = 1 << 1;
+const SAMPLE_IDLE: u64 = 1 << 5;
+const OLD_IDLE: u64 = 1 << 6;
+const GENERATION: u64 = 0xffff_ffff_0000_0000;
 const SECURE_ACK: u64 = 1 << 4;
 const DUPLICATE_PENDING: u64 = 1 << 2;
 const DUPLICATE_USED: u64 = 1 << 3;
@@ -39,6 +43,20 @@ static OBSERVATION: AtomicU64 = AtomicU64::new(0);
 static MANAGER: AtomicUsize = AtomicUsize::new(0);
 static LOWER: AtomicUsize = AtomicUsize::new(0);
 static SYSTEM: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn at_main() -> bool {
+    let base = BASE.load(Acquire);
+    base != 0 && unsafe { field::<u8>(base, ONLINE) == 0 }
+}
+
+pub(super) fn old_idle(key: u32) -> bool {
+    let value = OBSERVATION.load(Acquire);
+    observed_generation(value) == key && value & OLD_IDLE != 0
+}
+
+pub(super) fn forget(key: u32) {
+    update(key, |_| Some(0));
+}
 
 fn observed_generation(observation: u64) -> u32 {
     (observation >> 32) as u32
@@ -72,15 +90,6 @@ unsafe fn logout(base: usize, manager: usize) -> u32 {
     unsafe { call(manager) }
 }
 
-unsafe fn lower_idle(lower: usize) -> bool {
-    unsafe {
-        field::<usize>(lower, 0x30) == 0
-            && field::<usize>(lower, 0x60) == 0
-            && field::<u32>(lower, 0x70) == 0
-            && field::<u32>(lower, 0x74) == 0
-    }
-}
-
 unsafe fn submitted(manager: usize, lower_active: bool) -> bool {
     unsafe {
         field::<u32>(manager, STAGE) == u32::MAX
@@ -102,19 +111,39 @@ const fn already_handled(stage: u32) -> bool {
 
 #[inline(never)]
 fn finish(generation: u32, success: bool) {
-    if update(generation, |_| Some(0)) {
+    if update(generation, |old| Some(if success { 0 } else { old & (GENERATION | SAMPLE_IDLE | OLD_IDLE) })) {
         teardown::complete(generation, success);
     }
+}
+
+// The retail branch to this instruction publishes a *changed* dispatch stage.
+// Request one sample on the ensuing old owner tick, after retail finishes
+// callback replacement and clears its pending bit. Subsequent stage changes
+// invalidate the result. No timer or recurring recovery check is needed.
+#[skyline::hook(offset = STAGE_PUBLISHED, inline)]
+unsafe fn ssc_retirement_stage_changed(ctx: &mut InlineCtx) {
+    let old = OBSERVATION.load(Acquire);
+    let key = observed_generation(old);
+    let manager = ctx.registers[20].x() as usize;
+    if key == 0 || manager == 0 || MANAGER.load(Relaxed) != manager {
+        return;
+    }
+    let sample = if unsafe { field::<u32>(manager, STAGE) } == 0 { SAMPLE_IDLE } else { 0 };
+    update(key, |v| Some(v & !(OLD_IDLE | SAMPLE_IDLE) | sample));
 }
 
 #[skyline::hook(offset = OWNER_TICK, inline)]
 unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
     let running = teardown::running();
-    let Some(generation) = running.or_else(teardown::requested) else {
-        return;
-    };
+    let observation = OBSERVATION.load(Acquire);
+    let old_key = observed_generation(observation);
+    let sample = observation & SAMPLE_IDLE != 0
+        && update(old_key, |v| (v & SAMPLE_IDLE != 0).then_some(v & !SAMPLE_IDLE));
+    let requested = teardown::requested();
+    let Some(generation) = running.or(requested).or_else(|| sample.then_some(old_key)) else { return };
+
     let base = BASE.load(Acquire);
-    if running.is_none() && unsafe { field::<u8>(base, ONLINE) } != 0 {
+    if requested.is_some() && unsafe { field::<u8>(base, ONLINE) } != 0 {
         teardown::reject(generation);
         return;
     }
@@ -144,8 +173,15 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
             return;
         }
 
+        if sample && generation == old_key {
+            let retired = manager == MANAGER.load(Relaxed) && lower == LOWER.load(Relaxed)
+                && system == SYSTEM.load(Relaxed) && retired_native(manager, base, lower, system, field::<usize>(base, MESH_SLOT));
+            if retired {
+                update(generation, |v| Some(v | OLD_IDLE));
+            }
+        }
         if running.is_none() {
-            if field::<usize>(owner, 0xa8) == 0 {
+            if requested != Some(generation) || field::<usize>(owner, 0xa8) == 0 {
                 return;
             }
             start_if_idle(manager, base, || start(base, generation, manager, lower, system));
@@ -239,11 +275,7 @@ unsafe fn observe(base: usize, generation: u32, manager: usize, lower: usize, sy
         }
         // The native mesh slot is cleared after release at +190298.
         // +1680fd0/+1680fd4 clear the same NetSystem after the join.
-        if field::<usize>(base, MESH_SLOT) == 0
-            && field::<u8>(system, 1) == 0
-            && field::<usize>(system, 0x30) == 0
-            && lower_idle(lower)
-        {
+        if owners_cleared(lower, system, field::<usize>(base, MESH_SLOT)) {
             finish(generation, true);
         }
     }
@@ -392,7 +424,7 @@ pub(super) fn install() -> bool {
     }
     BASE.store(base, Release);
     skyline::install_hooks!(
-        ssc_teardown_owner_tick, ssc_teardown_logout_completion, ssc_secure_attach,
+        ssc_teardown_owner_tick, ssc_retirement_stage_changed, ssc_teardown_logout_completion, ssc_secure_attach,
         ssc_secure_disconnect_submit, ssc_secure_disconnect_received
     );
     true
@@ -413,6 +445,8 @@ const WINDOWS: &[(u32, u32)] = &[
     (0x2363a40, 0xd8477ed4), // Initial Main zero
     (0x22d2d94, 0x53fb09c0), // Singleton and owner update
     (OWNER_TICK as u32, 0x1a63ee65),
+    (0x22d2de0, 0x97f7ad6f), // Changed native stage and replacement handler
+    (STAGE_PUBLISHED as u32, 0xf17e9daf), // Retail completes the change before the next owner tick
     (0x22d2e5c, 0xec3f1e83), // Stage callback dispatch
     (IDLE_HANDLER as u32, 0xa3b8324e),
     (LOGOUT as u32, 0xe0ad0b42),

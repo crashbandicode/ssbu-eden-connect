@@ -293,7 +293,7 @@ pub(crate) struct Heartbeat {
 }
 
 const PING_INTERVAL_MS: u64 = 1_000;
-const LEASE_MS: u64 = 10_000;
+pub(crate) const LEASE_MS: u64 = 10_000;
 
 impl Heartbeat {
     pub(crate) fn expired(&self, now: u64) -> bool {
