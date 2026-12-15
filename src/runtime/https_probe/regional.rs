@@ -191,7 +191,7 @@ impl Worker {
             self.leave();
             return Some("Left official lobby");
         }
-        if a.admitted.is_some() { return None; }
+        // A staged WELCOME can expire before prepare_region takes the room.
         match a.lease.admission() {
             Ok(Some(connection)) => {
                 a.admitted = Some(connection);
