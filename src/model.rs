@@ -136,6 +136,28 @@ pub fn reply(packet: &[u8]) -> Option<Reply> {
 
 #[cfg(test)]
 mod tests {
+    // The runtime is Switch-only. Check the two actual SD call sites and their
+    // boot opt-in together; host protocol tests do not compile this wiring.
+    #[test]
+    fn unmarked_boot_skips_command_probes_and_sd_event_writes() {
+        let runtime = include_str!("runtime.rs");
+        let install = runtime.split_once("fn install() {").unwrap().1;
+        assert!(install.contains(r#"FILE_AUTOMATION.store(entry_exists(c"sd:/ultimate/smash-switch-connect/developer-automation").unwrap_or(false)"#));
+        let event = runtime.split_once("fn event(msg: &str) {").unwrap().1.split_once("enum Session").unwrap().0;
+        let (ordinary, opted_in) = event.split_once("if !FILE_AUTOMATION.load(Relaxed) { return; }").unwrap();
+        assert!(ordinary.contains("skyline::logging::log(msg)"));
+        assert!(!ordinary.contains("fs::"));
+        assert!(opted_in.contains(".open(EVENTS)"));
+        let worker = runtime.split_once("fn worker(").unwrap().1.split_once("#[repr(align").unwrap().0;
+        let (start, poll) = worker.split_once("if file_automation && Instant::now() >= next {").unwrap();
+        assert!(start.contains("let file_automation = FILE_AUTOMATION.load(Relaxed)"));
+        assert!(!start.contains("GetEntryType"));
+        let (poll, later) = poll.split_once("if session.is_none()").unwrap();
+        assert!(poll.contains("GetEntryType"));
+        assert!(poll.contains("model::consume(Path::new(CMD)"));
+        assert!(!later.contains("GetEntryType"));
+    }
+
     use super::*;
     #[test] fn command_idle_and_distinct_errors() {
         let mut reports=PollErrors::default();

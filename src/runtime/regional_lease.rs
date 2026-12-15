@@ -150,6 +150,7 @@ impl Worker {
     }
 
     fn run(&mut self) -> Result<(), &'static str> {
+        // restriction: CODED-RELAY
         configure_thread().map_err(|_| "Regional socket unavailable")?;
         let admission_end = self.now().saturating_add(ADMISSION_MS);
         let mut wire = vec![0; MAX_UDP];
