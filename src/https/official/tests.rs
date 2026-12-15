@@ -490,6 +490,11 @@ fn captured_single_seat_admission_heartbeat_and_empty_scan() {
     assert!(lobby.ping(1099, local).is_none());
     let next = lobby.ping(1131, local).unwrap();
     assert_eq!(&next.bytes()[28..30], &31u16.to_be_bytes());
+    pong[4..12].copy_from_slice(&next.bytes()[12..20]);
+    assert!(lobby.accept_pong(endpoint, &pong[..17], 1162));
+    let next = lobby.ping(2131, local).unwrap();
+    pong[4..12].copy_from_slice(&next.bytes()[12..20]);
+    assert!(lobby.accept_pong(endpoint, &pong[..21], 2162));
 
     let seq = 0x12345678_u32;
     let request = lobby.scan(seq, 2000);

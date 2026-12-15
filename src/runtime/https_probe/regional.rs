@@ -152,7 +152,7 @@ impl Worker {
                         inventory.store(true,std::sync::atomic::Ordering::Release);
                         let start = Instant::now();
                         let before = crate::runtime::heap::reading().1;
-                        let mods = crate::compatibility::active_mod_vector().map_err(|_| "Mod inventory unavailable")?;
+                        let mods = crate::compatibility::active_mod_vector().map_err(|_| "Mod inventory unavailable")?; // restriction: CODED-RELAY
                         let peak = crate::runtime::heap::reading().1;
                         crate::runtime::event(&format!("mod_inventory rows={} elapsed_ms={} heap_peak_before={} heap_peak_after={}", mods[0],start.elapsed().as_millis(),before,peak));
                         Ok(Selection { region, ip, mods })
@@ -173,7 +173,7 @@ impl Worker {
                 Err(message) => return Some(message),
             };
             if !owns(p.visit,p.serial) {return Some("Local Wireless ended");}
-            if p.join.set_mod_vector(&mods).is_err() {return Some("Mod inventory unavailable");}
+            if p.join.set_mod_vector(&mods).is_err() {return Some("Mod inventory unavailable");} // restriction: CODED-RELAY
             p.join.region = chosen;
             let endpoint = SocketAddrV4::new(ip, chosen.endpoint().1);
             let open = || -> io::Result<Active> {

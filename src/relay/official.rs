@@ -649,3 +649,21 @@ fn ticket_rotation_changes_only_the_credential_and_local_deadlines() {
     assert_eq!(refresh_delay(200), 30_000);
     assert_eq!(refresh_delay(u64::MAX), 3_600_000);
 }
+
+#[test]
+fn v3_ticket_rotation_preserves_the_active_declaration_across_fallback() {
+    let mut join = Region::Europe.admission([1;8], super::name("fixture"), "Private", b"old").unwrap();
+    let mut rows = vec![1];
+    rows.extend_from_slice(&super::name("Fixture patch"));
+    rows.extend_from_slice(&0x12345678u32.to_be_bytes());
+    join.set_mod_vector(&rows).unwrap();
+    let endpoint = SocketAddrV4::new(Ipv4Addr::LOCALHOST, PORT);
+    let mut connection = Connection::new(join, endpoint, 180_000).unwrap().with_v3();
+    connection.replace_ticket(b"rotated", 90_000, 1000).unwrap();
+    for (version, at) in [(3,120), (2,122)] {
+        connection.set_version(version);
+        let bytes = connection.join.bytes.bytes();
+        assert_eq!(&bytes[at..at+rows.len()], rows);
+        assert_eq!(&bytes[at+rows.len()..], b"TK\x00\x07rotatedCV\x00\x02");
+    }
+}
