@@ -255,12 +255,12 @@ impl TcpForward {
                 continue;
             }
             let destination = SocketAddrV4::new(self.virtual_service, service.port());
-            if prepare_for_pump(&guest).is_ok() {
-                if let Ok(upstream) =
-                    open_relay(relay, service, source.port(), destination, &current)
-                {
-                    self.channels[key] = Some(Channel::new(guest, upstream));
-                }
+            #[cfg(not(target_os = "switch"))]
+            if guest.set_nonblocking(true).is_err() {
+                break;
+            }
+            if let Ok(upstream) = open_relay(relay, service, source.port(), destination, &current) {
+                self.channels[key] = Some(Channel::new(guest, upstream));
             }
             break;
         }
@@ -299,7 +299,9 @@ impl Drop for TcpForward {
 fn listen() -> io::Result<TcpListener> {
     let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
     #[cfg(target_os = "switch")]
-    return sdk::tcp_listener(address);
+    {
+        sdk::tcp_listener(address)
+    }
     #[cfg(not(target_os = "switch"))]
     {
         let socket = TcpListener::bind(address)?;
@@ -339,17 +341,6 @@ fn connect(
     Ok(socket)
 }
 
-#[cfg(not(target_os = "switch"))]
-fn prepare_for_pump(socket: &TcpStream) -> io::Result<()> {
-    socket.set_nonblocking(true)
-}
-
-#[cfg(target_os = "switch")]
-fn prepare_for_pump(_socket: &TcpStream) -> io::Result<()> {
-    // SDK connect and accept both return a nonblocking descriptor.
-    Ok(())
-}
-
 fn open_relay(
     relay: &mut Relay,
     service: Service,
@@ -369,7 +360,8 @@ fn open_relay(
         })
     })?;
     let socket = opened.ok_or(io::ErrorKind::NotConnected)?;
-    if let Err(err) = prepare_for_pump(&socket) {
+    #[cfg(not(target_os = "switch"))]
+    if let Err(err) = socket.set_nonblocking(true) {
         relay.close_stream(service as i32);
         return Err(err);
     }

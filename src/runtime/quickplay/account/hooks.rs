@@ -1,8 +1,9 @@
 //! The retail scheduler keeps ownership of both native task objects.
 use super::{
-    Provider, Scope,
+    CACHE_CAPACITY, Provider, Route, Scope,
     stock::{
         APP_PREFLIGHT_STORE, ENSURE_WITH_ACCOUNT, INFO_WITH_ACCOUNT, LOAD_WITH_PENDING_CONTEXT,
+        LOGIN_ACCOUNT, LOGIN_ARGUMENTS, LOGIN_JOB_DELETE, LOGIN_JOB_DROP, LOGIN_JOB_STORE,
         NEX_SCHEDULE, NEX_WORKER_SLOT, REQUEST_WITH_ACCOUNT, REQUEST_WITH_PENDING_CONTEXT,
         RetailAccount, SAVE_PROFILE_CHECK,
     },
@@ -13,7 +14,7 @@ use std::{
     io,
     num::NonZeroU64,
     sync::{
-        OnceLock,
+        Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -186,6 +187,143 @@ unsafe extern "C" fn reject_worker(worker: *mut u8) {
     }
 }
 
+// Retail owns the Login object and can destroy it without ever running its
+// account continuation. Keep the visit until either retail destructor runs.
+#[derive(Clone, Copy)]
+struct LoginBinding {
+    job: usize,
+    scope: Scope,
+    inputs: usize,
+}
+
+struct LoginInputs {
+    id: u64,
+    cache: [u8; CACHE_CAPACITY],
+}
+
+impl Drop for LoginInputs {
+    fn drop(&mut self) {
+        crate::https::wipe(&mut self.cache);
+        unsafe { std::ptr::write_volatile(&mut self.id, 0) };
+    }
+}
+
+static LOGINS: Mutex<Vec<LoginBinding>> = Mutex::new(Vec::new());
+static EMPTY_LOGIN_ID: u64 = 0;
+static EMPTY_LOGIN_CACHE: [u8; 1] = [0];
+
+fn logins() -> MutexGuard<'static, Vec<LoginBinding>> {
+    LOGINS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[skyline::hook(offset = LOGIN_JOB_STORE, inline)]
+unsafe fn login_job_store(ctx: &mut InlineCtx) {
+    let Some(retail) = RETAIL.get() else { return };
+    let scope = super::super::native_scope();
+    if matches!(scope, Scope::Stock) || !retail.is_login_vtable(ctx.registers[8].x() as usize) {
+        return;
+    }
+    let job = ctx.registers[24].x() as usize + 0x10;
+    logins().push(LoginBinding {
+        job,
+        scope,
+        inputs: 0,
+    });
+}
+
+fn forget_login(job: usize) {
+    logins().retain(|entry| entry.job != job);
+}
+
+#[skyline::hook(offset = LOGIN_JOB_DROP, inline)]
+unsafe fn login_job_drop(ctx: &mut InlineCtx) {
+    forget_login(ctx.registers[0].x() as usize);
+}
+
+#[skyline::hook(offset = LOGIN_JOB_DELETE, inline)]
+unsafe fn login_job_delete(ctx: &mut InlineCtx) {
+    forget_login(ctx.registers[0].x() as usize);
+}
+
+fn login_binding(job: usize) -> Option<LoginBinding> {
+    logins().iter().find(|entry| entry.job == job).copied()
+}
+
+#[skyline::hook(offset = LOGIN_ACCOUNT)]
+unsafe fn login_account(job: *mut u8) -> u32 {
+    const LOGIN_FAILED: u32 = 2;
+    let live = super::super::native_scope();
+    let job_key = job as usize;
+    let Some(binding) = login_binding(job_key) else {
+        return if matches!(live, Scope::Stock) {
+            unsafe { original!()(job) }
+        } else {
+            LOGIN_FAILED
+        };
+    };
+    let (Scope::Internal(visit), Scope::Internal(current)) = (binding.scope, live) else {
+        return LOGIN_FAILED;
+    };
+    let Some(retail) = RETAIL.get() else {
+        return LOGIN_FAILED;
+    };
+    if visit != current {
+        return LOGIN_FAILED;
+    }
+
+    let mut inputs = LoginInputs {
+        id: 0,
+        cache: [0; CACHE_CAPACITY],
+    };
+    let mut length = 0;
+    let Route::Fixture(id) = PROVIDER.load_outputs(live, &mut inputs.cache, &mut length) else {
+        return LOGIN_FAILED;
+    };
+    inputs.id = id;
+    {
+        let mut jobs = logins();
+        let Some(entry) = jobs.iter_mut().find(|entry| entry.job == job_key) else {
+            return LOGIN_FAILED;
+        };
+        entry.inputs = (&raw const inputs) as usize;
+    }
+    // The retail successor synchronously copies these arguments into its NEX
+    // job. It then installs its usual native asynchronous result continuation.
+    let disposition = unsafe { (retail.login_nex())(job) };
+    if let Some(entry) = logins().iter_mut().find(|entry| entry.job == job_key) {
+        entry.inputs = 0;
+    }
+    disposition
+}
+
+#[skyline::hook(offset = LOGIN_ARGUMENTS, inline)]
+unsafe fn login_arguments(ctx: &mut InlineCtx) {
+    let live = super::super::native_scope();
+    let binding = login_binding(ctx.registers[19].x() as usize);
+    match (binding, live) {
+        (None, Scope::Stock) => {}
+        (Some(entry), Scope::Internal(current))
+            if entry.inputs != 0
+                && matches!(entry.scope, Scope::Internal(visit) if visit == current) =>
+        {
+            // This BL is inside the synchronous successor invoked above for
+            // this job. The caller's scratch stays live through its return.
+            let inputs = entry.inputs as *const LoginInputs;
+            ctx.registers[4].set_x(unsafe { (&raw const (*inputs).id) as u64 });
+            ctx.registers[5].set_x(unsafe { (&raw const (*inputs).cache) as u64 });
+        }
+        _ => {
+            // The callee reads x4 first, then rejects a null x1 before
+            // allocating or dispatching a NEX job.
+            ctx.registers[4].set_x((&raw const EMPTY_LOGIN_ID) as u64);
+            ctx.registers[5].set_x(EMPTY_LOGIN_CACHE.as_ptr() as u64);
+            ctx.registers[1].set_x(0);
+        }
+    }
+}
+
 pub(in crate::runtime::quickplay) fn install() -> bool {
     *BOUNDARY.get_or_init(|| {
         let mut version = skyline::nn::oe::DisplayVersion { name: [0; 16] };
@@ -227,7 +365,12 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
             load_without_pending_context,
             ensure_without_account,
             info_without_account,
-            schedule_worker
+            schedule_worker,
+            login_job_store,
+            login_job_drop,
+            login_job_delete,
+            login_account,
+            login_arguments
         );
         true
     })

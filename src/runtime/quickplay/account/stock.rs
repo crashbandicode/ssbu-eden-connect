@@ -14,6 +14,13 @@ pub(in crate::runtime::quickplay) const REQUEST_WITH_ACCOUNT: usize = 0x3755ac0;
 pub(in crate::runtime::quickplay) const LOAD_WITH_PENDING_CONTEXT: usize = 0x3755c6c;
 pub(in crate::runtime::quickplay) const ENSURE_WITH_ACCOUNT: usize = 0x3755ebc;
 pub(in crate::runtime::quickplay) const INFO_WITH_ACCOUNT: usize = 0x37560b8;
+pub(super) const LOGIN_JOB_STORE: usize = 0x1681728;
+pub(super) const LOGIN_JOB_DROP: usize = 0x370fa20;
+pub(super) const LOGIN_JOB_DELETE: usize = 0x370fac0;
+pub(super) const LOGIN_ACCOUNT: usize = 0x370ff20;
+pub(super) const LOGIN_ARGUMENTS: usize = 0x37105d4;
+const LOGIN_JOB_VTABLE: usize = 0x523c238;
+const LOGIN_NEX: usize = 0x3710260;
 const NEX_WORKER: usize = 0x249cd0;
 pub(in crate::runtime::quickplay) const NEX_WORKER_SLOT: usize = 0x52a7a68;
 const NEX_STRING_ASSIGN: usize = 0x1b3cb0;
@@ -53,6 +60,15 @@ const WINDOWS: &[(usize, u32)] = &[
     (0x3755ddc, 0x847161b2),
     (0x2490a8, 0x77dd68f7),
     (0x249a30, 0x2a0a446e),
+    (LOGIN_JOB_STORE, 0x32f970ee),
+    (LOGIN_JOB_DROP, 0xc3347c70),
+    (LOGIN_JOB_DELETE, 0xc3347c70),
+    (LOGIN_ACCOUNT, 0x61957c5b),
+    (LOGIN_NEX, 0x76d9a98a),
+    (LOGIN_ARGUMENTS, 0xc9d1b822),
+    (0x247fb0, 0xae6b95d3),
+    (0x2479b4, 0x3fe3c0cc),
+    (0x247e44, 0xca4ce59b),
     (NEX_WORKER, 0x9e101a37),
     (0x249d74, 0x3404710c),
     (0x249ff4, 0x8bb64065),
@@ -118,6 +134,14 @@ impl RetailAccount {
 
     pub(in crate::runtime::quickplay) fn original_worker(&self) -> usize {
         self.base + NEX_WORKER
+    }
+
+    pub(super) fn is_login_vtable(&self, pointer: usize) -> bool {
+        pointer == self.base + LOGIN_JOB_VTABLE
+    }
+
+    pub(super) fn login_nex(&self) -> unsafe extern "C" fn(*mut u8) -> u32 {
+        unsafe { mem::transmute(self.base + LOGIN_NEX) }
     }
 
     /// Replace the account task stored from x9 at APP_PREFLIGHT_STORE. The
