@@ -380,14 +380,14 @@ impl Lobby {
 #[derive(Default)]
 struct Directory {
     pending: Option<(u32, u64)>,
-    ended: bool,
+    announced: Option<u8>,
     entries: Vec<crate::ldn::Network>,
 }
 
 impl Directory {
     fn begin(&mut self, sequence: u32, now: u64) {
         self.pending = Some((sequence, now.saturating_add(500)));
-        self.ended = false;
+        self.announced = None;
         self.entries.clear();
     }
 
@@ -408,11 +408,14 @@ impl Directory {
                     return false;
                 }
                 self.entries.push(*net);
+                if self.announced == Some(self.entries.len() as u8) { self.pending = None; }
                 true
             }
-            Some(11) if packet.len() == 9 && !self.ended => {
-                self.ended = true;
-                if packet[8] == 0 { self.entries.clear(); }
+            Some(11) if packet.len() == 9 && self.announced.is_none() => {
+                let count = packet[8];
+                if count == 0 { self.entries.clear(); }
+                if self.entries.len() >= usize::from(count) { self.pending = None; }
+                self.announced = Some(count);
                 true
             }
             _ => false,
@@ -739,7 +742,8 @@ impl Connection {
 
 #[cfg(test)]
 mod directory_tests {
-    use super::Directory;
+    use super::{Decision, Directory, Region, PORT};
+    use std::net::{Ipv4Addr, SocketAddrV4};
 
     #[test]
     fn only_mod_mismatch_changes_the_refusal_message() {
@@ -780,13 +784,46 @@ mod directory_tests {
         assert!(directory.receive(&row, 401));
         assert!(directory.receive(b"SN\x02\x0b\0\0\0\x08\0", 402));
         assert!(directory.entries.is_empty());
-        // The terminal count is informational. A matching datagram can arrive later.
-        assert!(!directory.receive(b"SN\x02\x0b\0\0\0\x08\0", 403));
-        assert!(directory.receive(&row, 899));
-        assert!(!directory.receive(&row, 900));
-        assert_eq!(directory.entries.len(), 1);
-        directory.begin(8, 500);
-        assert!(!directory.receive(&row, 1000));
+        assert!(!directory.receive(&row, 403));
+        assert!(directory.entries.is_empty());
+    }
+
+    #[test]
+    fn reordered_listing_uses_admitted_sender_sequence_and_original_deadline() {
+        let endpoint = SocketAddrV4::new(Ipv4Addr::LOCALHOST, PORT);
+        let foreign = SocketAddrV4::new(Ipv4Addr::LOCALHOST, PORT - 1);
+        let join = Region::Europe.admission([7;8], crate::relay::name("fixture"), "private", b"ticket").unwrap();
+        let mut welcome = [0; 26];
+        welcome[..4].copy_from_slice(b"SN\x02\x02");
+        welcome[4..12].fill(7);
+        welcome[12..16].copy_from_slice(&[10,13,0,1]);
+        welcome[16..24].fill(9);
+        welcome[24] = 1;
+        let Some(Decision::Welcome(mut room)) = join.reply(endpoint, endpoint, &welcome) else { panic!("fixture WELCOME") };
+        let mut row = [0; 1164];
+        row[..8].copy_from_slice(b"SN\x02\x0a\0\0\0\x08");
+        row[8..12].copy_from_slice(&[10,13,0,1]);
+        row[12+0x66] = 2;
+        row[12+0x67] = 1;
+        row[12+0x73] = 1;
+        row[12+0x68..12+0x6c].copy_from_slice(&[1,0,13,10]);
+        let end = b"SN\x02\x0b\0\0\0\x08\x01";
+        room.scan(8, 400);
+        assert!(room.directory_packet(endpoint, end, 401));
+        assert!(!room.directory_packet(foreign, &row, 402));
+        row[2] = 3;
+        assert!(!room.directory_packet(endpoint, &row, 402));
+        row[2] = 2;
+        row[7] = 9;
+        assert!(!room.directory_packet(endpoint, &row, 402));
+        row[7] = 8;
+        assert!(room.directory_packet(endpoint, &row, 899));
+        assert!(!room.directory_packet(endpoint, &row, 899));
+        assert_eq!(room.directory.entries.len(), 1);
+        room.scan(8, 1000);
+        assert!(room.directory_packet(endpoint, end, 1499));
+        assert!(!room.directory_packet(endpoint, &row, 1500));
+        assert!(room.directory.entries.is_empty());
     }
 }
 
