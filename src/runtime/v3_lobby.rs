@@ -47,7 +47,7 @@ struct View {
 }
 
 impl View {
-    fn label(&self) -> String {
+    fn label(&self, budget: usize) -> String {
         use MatchStatus::*;
         match self.pairing {
             Some(Searching) => return "Finding player · R3 cancel".into(),
@@ -78,11 +78,6 @@ impl View {
                     .iter()
                     .position(|&b| b == 0)
                     .unwrap_or(row.name.len());
-                let name: String = String::from_utf8_lossy(&row.name[..end])
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(15)
-                    .collect();
                 let action = if !row.compatible {
                     "Incompatible"
                 } else if row.flags & 2 != 0 {
@@ -92,13 +87,14 @@ impl View {
                 } else {
                     "ZR select"
                 };
-                return format!(
-                    "{}·{} {name} {}/{} · {action} · L/R",
-                    self.page + 1,
-                    self.index + 1,
-                    row.players,
-                    row.capacity
-                );
+                let mut label = format!("{}·{} ", self.page + 1, self.index + 1);
+                let suffix = format!(" {}/{} · {action} · L/R", row.players, row.capacity);
+                for ch in String::from_utf8_lossy(&row.name[..end]).chars().filter(|c| !c.is_control()).take(15) {
+                    if label.len() + ch.len_utf8() + suffix.len() > budget { break; }
+                    label.push(ch);
+                }
+                label.push_str(&suffix);
+                return label;
             }
             _ => {}
         }
@@ -213,8 +209,16 @@ impl Controls {
         };
         if self.view != Some(view) {
             let mut line = [0; 96];
-            let service = if view.version == 3 { "v3 pairing" } else { "Local Wireless" };
-            let text = format!("{} · {service} · {}", c.server_name(), view.label());
+            let service = if view.pairing.is_some() {
+                "v3 pairing"
+            } else if view.browser.is_some() {
+                "v3 browser"
+            } else {
+                "Local Wireless"
+            };
+            let mut text = format!("{} · {service} · ", c.server_name());
+            let budget = (line.len() - 1).saturating_sub(text.len());
+            text.push_str(&view.label(budget));
             if text.len() < line.len() {
                 line[..text.len()].copy_from_slice(text.as_bytes());
             }
