@@ -68,8 +68,6 @@ static WEBSOCKETS: Mutex<[Option<WebSocket>; 4]> = Mutex::new([None; 4]);
 unsafe extern "C" {
     #[link_name="_ZN2nn6socket4BindEiPK8sockaddrj"]
     fn bind_guest(fd: i32, address: *const libc::sockaddr_in, length: u32) -> i32;
-    #[link_name="_ZN2nn6socket11GetSockNameEiP8sockaddrPj"]
-    fn local_name(fd: i32, address: *mut libc::sockaddr_in, length: *mut u32) -> i32;
     #[link_name="_ZN2nn6socket12GetLastErrnoEv"]
     fn get_errno() -> i32;
     #[link_name="_ZN2nn6socket12SetLastErrnoEi"]
@@ -241,20 +239,15 @@ fn fail(code: i32) -> i32 {
 }
 
 fn guest_source(fd: i32) -> Option<u16> {
-    let mut address = super::super::native(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-    let capacity = size_of_val(&address) as u32;
-    let mut length = capacity;
-    if unsafe { local_name(fd, &mut address, &mut length) } < 0 || length != capacity {
-        return None;
-    }
-    if address.sin_port == 0 {
-        address = super::super::native(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-        if unsafe { bind_guest(fd, &address, capacity) } < 0
-            || unsafe { local_name(fd, &mut address, &mut length) } < 0 || length != capacity {
+    let mut source = crate::runtime::https_probe::sdk::local_addr(fd).ok()?;
+    if source.port() == 0 {
+        let local = super::super::native(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        if unsafe { bind_guest(fd, &local, size_of_val(&local) as u32) } < 0 {
             return None;
         }
+        source = crate::runtime::https_probe::sdk::local_addr(fd).ok()?;
     }
-    std::num::NonZeroU16::new(u16::from_be(address.sin_port)).map(|port| port.get())
+    std::num::NonZeroU16::new(source.port()).map(|port| port.get())
 }
 
 unsafe extern "C" fn connect(fd: i32, address: *const libc::sockaddr_in, length: u32, caller: usize) -> i32 {

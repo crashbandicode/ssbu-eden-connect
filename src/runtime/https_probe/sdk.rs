@@ -226,21 +226,25 @@ fn ipv4(addr: libc::sockaddr_in, len: libc::socklen_t) -> io::Result<SocketAddrV
     ))
 }
 
+pub(in crate::runtime) fn local_addr(fd: i32) -> io::Result<SocketAddrV4> {
+    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut len = size_of_val(&addr) as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockname(fd, (&mut addr as *mut libc::sockaddr_in).cast(), &mut len)
+    };
+    if result < 0 {
+        return Err(errno());
+    }
+    ipv4(addr, len)
+}
+
 impl Fd {
     fn accept_connection(&self) -> io::Result<Fd> {
         nonblocking(unsafe { libc::accept(self.0, std::ptr::null_mut(), std::ptr::null_mut()) })
     }
 
     pub(in crate::runtime) fn local_addr(&self) -> io::Result<SocketAddrV4> {
-        let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        let mut len = size_of_val(&addr) as libc::socklen_t;
-        let result = unsafe {
-            libc::getsockname(self.0, (&mut addr as *mut libc::sockaddr_in).cast(), &mut len)
-        };
-        if result < 0 {
-            return Err(errno());
-        }
-        ipv4(addr, len)
+        local_addr(self.0)
     }
 
     pub(in crate::runtime) fn accept(&self) -> io::Result<(Fd, SocketAddr)> {
