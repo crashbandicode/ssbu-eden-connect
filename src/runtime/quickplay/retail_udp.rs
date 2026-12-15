@@ -192,7 +192,7 @@ unsafe fn open_guest(open: Open, domain: i32, kind: i32, protocol: i32) -> i32 {
     let Ok(mut state) = STATE.try_lock() else {
         return fail(11) as i32;
     };
-    if state.active(visit).is_none() {
+    if super::TEARDOWN.busy() || state.active(visit).is_none() {
         return fail(107) as i32;
     }
     let Some(slot) = state.slots.iter().position(Option::is_none) else {
@@ -640,6 +640,11 @@ impl Forward {
             publication,
             packet: vec![0; BUFFER].into_boxed_slice(),
         })
+    }
+
+    pub(super) fn drained(&self) -> bool {
+        STATE.try_lock().is_ok_and(|state|
+            !state.slots.iter().flatten().any(|fd| fd.visit == self.publication.visit))
     }
 
     pub(super) fn deliver(&mut self, route: Route, payload: &[u8]) {

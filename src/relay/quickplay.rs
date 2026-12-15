@@ -198,6 +198,16 @@ impl<S> NativeRelay<S> {
         })
     }
 
+    /// The current outer owner sends the same versioned LEAVE as the rooms relay.
+    pub fn leave(&mut self, mode: OnlineMode, now: u64,
+        send: impl FnOnce(SocketAddrV4, &[u8]) -> io::Result<()>) -> io::Result<()> {
+        let connection = self.active(mode, now)?;
+        connection.confirmed_address().ok_or(io::ErrorKind::NotConnected)?;
+        let result = connection.leave(send);
+        self.retire();
+        result
+    }
+
     /// Stop the split visit before retiring its sockets and streams.
     pub fn close_outer(&mut self) {
         self.retire();

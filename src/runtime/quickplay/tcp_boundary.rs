@@ -261,6 +261,10 @@ impl<B: NexBackend> TcpForward<B> {
         })
     }
 
+    pub(super) fn drained(&self) -> bool {
+        self.channels.iter().all(Option::is_none)
+    }
+
     // Serve existing streams first, then permit at most one relay connect per
     // worker turn. A stream error tears down only that game's socket.
     pub(super) fn service(

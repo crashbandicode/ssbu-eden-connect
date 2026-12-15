@@ -216,6 +216,10 @@ impl Editor {
     // The command file and dashboard submit share the form, generation, scene
     // handoff and dispatch. Staging never opens a socket or changes the SDK.
     pub(super) fn file_command(&mut self, command: Command<'_>, dispatch: impl FnOnce(Command<'_>)) {
+        if matches!(command, Command::PrivateTeardown) {
+            dispatch(command);
+            return;
+        }
         self.trial.leave_region();
         close();
         erase(&mut self.password);
@@ -229,7 +233,7 @@ impl Editor {
             Command::PrivateHost(port)=>(true,None,port,""),
             Command::OfficialJoin(region,code)=>{self.official=Some(region);(false,None,0,code)}
             Command::SignIn {file} => { self.signin=Some(file); (false,None,0,"") },
-            Command::Leave => { dispatch(Command::Leave); return; }
+            Command::Leave | Command::PrivateTeardown => { dispatch(command); return; }
             Command::Host(port, password, default) => {
                 self.seats=last_session().map_or(default, |last|last.host_seats);
                 (true, None, port, password)
@@ -260,7 +264,12 @@ impl Editor {
             match online.service(scratch) {
                 Ok(Some(status)) => self.publish(status),
                 Ok(None) => (),
-                Err(_) => { self.online = None; self.publish("Internal relay disconnected"); }
+                Err(_) => {
+                    let key = online.owner();
+                    self.online = None;
+                    super::quickplay::teardown::retired(key);
+                    self.publish("Internal relay disconnected");
+                }
             }
         }
         let visit=VISIT.load(Ordering::Acquire);

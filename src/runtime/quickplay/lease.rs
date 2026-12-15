@@ -31,6 +31,7 @@ impl Scope {
     }
 
     fn revoke(&self) {
+        super::TEARDOWN.fail(self.tag.session);
         self.stopped.store(true, Ordering::Release);
         for owner in [&READY, &SELECTED] {
             let _ =
@@ -66,7 +67,7 @@ impl Lease {
             },
             stopped: AtomicBool::new(false),
         });
-        Self::spawn(scope, start, |scope, incoming| Worker { scope, socket, outer, incoming })
+        Self::spawn(scope, start, |scope, incoming| Worker { scope, socket, outer, incoming, start })
     }
 
     pub(super) fn check(&self) -> io::Result<()> {
@@ -99,6 +100,7 @@ impl Lease {
 }
 
 struct Worker {
+    start: Instant,
     scope: Arc<Scope>,
     socket: Arc<BoundUdp>,
     outer: NativeRelay<()>,
@@ -141,6 +143,14 @@ impl Protocol for Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        let key = self.scope.tag.session;
+        if super::TEARDOWN.owner(super::Phase::Leave).map(u64::from) == Some(key) {
+            let now = self.start.elapsed().as_millis() as u64;
+            let sent = self.outer.leave(mode(key), now, |to, bytes| self.socket.write_packet(to, bytes));
+            if sent.is_ok() {
+                super::TEARDOWN.advance(key as u32, super::Phase::Leave, super::Phase::Left);
+            }
+        }
         self.outer.close_outer();
         self.scope.revoke();
     }

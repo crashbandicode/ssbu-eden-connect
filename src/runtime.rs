@@ -378,6 +378,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
         Udp::open(port, prepare(to,session)?).map_err(|_| "socket_open")
     };
     let started = match cmd {
+        Command::PrivateTeardown => { quickplay::teardown::request(); return; }
         Command::Leave => {
             game::actions::terminate();
             local_scene::clear();
