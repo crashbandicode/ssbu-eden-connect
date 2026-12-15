@@ -1,65 +1,59 @@
 //! The developer visit is selected from SSC on Main. Ordinary Online never arms it.
 mod account;
+mod provider;
+pub(super) use provider::{opensmash, EntryProvider};
 mod retail_tcp;
 pub(super) mod retail_udp;
 mod tcp_boundary;
 
 use super::{editor, local_scene, BoundUdp};
+use crate::relay::quickplay::profile::NativeProfile;
 use crate::{
-    https::Visit,
-    relay::{
-        name,
-        quickplay::{developer, OnlineMode, GAME_SERVICE},
-    },
+    relay::quickplay::{developer, OnlineMode},
 };
 use std::{
     fs::File,
     io,
     net::SocketAddrV4,
-    num::{NonZeroU32, NonZeroU64},
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::OnceLock,
     time::{Duration, Instant},
 };
 
 static VISIBLE: AtomicBool = AtomicBool::new(false);
-static SELECTED: AtomicU32 = AtomicU32::new(0);
+static SELECTED: AtomicU64 = AtomicU64::new(0);
 
 // NATIVE is set only by a second, explicit A on the admitted private seat.
 // Keep its ownership on transport loss until leaving the native Online sequence.
 pub(super) static FIXTURE_BOOT: AtomicBool = AtomicBool::new(false);
-static NATIVE: AtomicU32 = AtomicU32::new(0);
-static READY: AtomicU32 = AtomicU32::new(0);
+static NATIVE: AtomicU64 = AtomicU64::new(0);
+static READY: AtomicU64 = AtomicU64::new(0);
 static HOOKS: OnceLock<bool> = OnceLock::new();
 
-fn visit(generation: u32) -> Option<Visit> {
-    let id = NonZeroU64::new(u64::from(generation))?;
-    Some(Visit { scene: id, admission: id })
-}
-
 fn native_scope() -> account::Scope {
-    let generation = NATIVE.load(Ordering::Acquire);
-    let Some(visit) = visit(generation) else {
+    let key = NATIVE.load(Ordering::Acquire);
+    let Some(visit) = NativeProfile::visit(key) else {
         return if FIXTURE_BOOT.load(Ordering::Acquire) { account::Scope::Closed } else { account::Scope::Stock };
     };
-    if SELECTED.load(Ordering::Acquire) == generation && READY.load(Ordering::Acquire) == generation {
+    if SELECTED.load(Ordering::Acquire) == key && READY.load(Ordering::Acquire) == key {
         account::Scope::Internal(visit)
     } else {
         account::Scope::Closed
     }
 }
 
-pub(super) fn take_native() -> bool {
-    let generation = editor::form_generation();
-    generation != 0 && local_scene::main_menu()
-        && SELECTED.load(Ordering::Acquire) == generation
-        && READY.load(Ordering::Acquire) == generation
-        && NATIVE.compare_exchange(0, generation, Ordering::AcqRel, Ordering::Acquire).is_ok()
+pub(super) fn take_native() -> bool { take_native_for(NativeProfile::OpenSmash) }
+pub(super) fn take_native_for(profile: NativeProfile) -> bool {
+    let key = profile.key(editor::form_generation());
+    key != 0 && SELECTED.load(Ordering::Acquire) == key && local_scene::main_menu()
+        && READY.load(Ordering::Acquire) == key
+        && NATIVE.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire).is_ok()
 }
 
-pub(super) fn native_ready() -> bool {
-    let generation = editor::form_generation();
-    generation != 0 && READY.load(Ordering::Acquire) == generation
+pub(super) fn native_ready() -> bool { native_ready_for(NativeProfile::OpenSmash) }
+pub(super) fn native_ready_for(profile: NativeProfile) -> bool {
+    let key = profile.key(editor::form_generation());
+    key != 0 && READY.load(Ordering::Acquire) == key && SELECTED.load(Ordering::Acquire) == key
 }
 
 pub(super) fn main_transition(sequence: u32) {
@@ -98,12 +92,15 @@ pub(super) fn show_if_configured() {
     );
 }
 pub(super) fn select() -> bool {
+    visible() && select_for(NativeProfile::OpenSmash, editor::Action::InternalOnline)
+}
+pub(super) fn select_for(profile: NativeProfile, action: editor::Action) -> bool {
     let generation = editor::form_generation();
-    if generation == 0 || !visible() || !local_scene::main_menu() {
+    if generation == 0 || !local_scene::main_menu() || NATIVE.load(Ordering::Acquire) != 0 {
         return false;
     }
-    SELECTED.store(generation, Ordering::Release);
-    if editor::request(editor::Action::InternalOnline) {
+    SELECTED.store(profile.key(generation), Ordering::Release);
+    if editor::request(action) {
         return true;
     }
     revoke();
@@ -116,48 +113,43 @@ pub(super) fn revoke() {
     }
 }
 
-fn mode(generation: u32) -> OnlineMode {
+fn mode(key: u64) -> OnlineMode {
     let native = NATIVE.load(Ordering::Acquire);
-    let on_form = editor::form_generation() == generation && local_scene::main_menu();
-    if generation != 0 && SELECTED.load(Ordering::Acquire) == generation
-        && (native == generation || (native == 0 && on_form))
+    let on_form = editor::form_generation() == key as u32 && local_scene::main_menu();
+    if key != 0 && SELECTED.load(Ordering::Acquire) == key
+        && (native == key || (native == 0 && on_form))
     {
-        return OnlineMode::Internal(visit(generation).unwrap());
+        return OnlineMode::Internal(NativeProfile::visit(key).unwrap());
     }
     OnlineMode::Closed
 }
 
-pub(super) struct Entry {
-    generation: u32,
+pub(super) struct Entry<P: EntryProvider = tcp_boundary::Relay> {
+    key: u64,
     start: Instant,
     socket: BoundUdp,
     local: SocketAddrV4,
-    forward: Option<tcp_boundary::TcpForward>,
+    forward: Option<tcp_boundary::TcpForward<P>>,
     udp: Option<retail_udp::Forward>,
-    relay: tcp_boundary::Relay,
+    relay: P,
     admitted: bool,
 }
 
-impl Entry {
-    pub(super) fn open(generation: u32) -> io::Result<Self> {
-        let mut nonce = [0; 8];
-        crate::entropy::fill(&mut nonce)?;
-        let relay = developer::select(
-            || mode(generation),
-            || File::open(developer::SETTINGS.to_str().unwrap()),
-            nonce,
-            name("Smash Switch Connect"),
-        )?;
-        if !matches!(mode(generation), OnlineMode::Internal(_)) {
+impl<P: EntryProvider> Entry<P> {
+    pub(super) fn open(generation: u32, open_provider: impl FnOnce(&dyn Fn() -> OnlineMode) -> io::Result<P>) -> io::Result<Self> {
+        let key = P::PROFILE.key(generation);
+        if !matches!(mode(key), OnlineMode::Internal(_)) { return Err(io::ErrorKind::Interrupted.into()); }
+        let relay = open_provider(&|| mode(key))?;
+        if !matches!(mode(key), OnlineMode::Internal(_)) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let socket = BoundUdp::bind_socket(0)?;
         let local = socket.local_endpoint();
         Ok(Self {
-            generation,
+            key,
+            local,
             start: Instant::now(),
             socket,
-            local,
             relay,
             forward: None,
             udp: None,
@@ -166,8 +158,8 @@ impl Entry {
     }
 
     pub(super) fn service(&mut self, scratch: &mut [u8]) -> io::Result<Option<&'static str>> {
-        let generation = self.generation;
-        let current = || mode(generation);
+        let key = self.key;
+        let current = || mode(key);
         let elapsed = self.start.elapsed();
         let ms = elapsed.as_millis() as u64;
         if !matches!(current(), OnlineMode::Internal(_)) {
@@ -176,36 +168,13 @@ impl Entry {
         if !self.admitted && elapsed >= Duration::from_secs(10) {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        for _ in 0..16 {
-            let Some((source, n)) = self.socket.read(scratch)? else {
-                break;
-            };
-            if let Some(packet) = scratch.get(..n) {
-                if let Some(forward) = &mut self.udp {
-                    if let Some((route, bytes)) = self.relay.receive_datagram(current(), ms, source, packet) {
-                        forward.deliver(route, bytes);
-                        continue;
-                    }
-                }
-                self.relay.receive(current(), ms, source, packet)?;
-            }
-        }
-        self.relay.tick(current(), ms, self.local, |to, packet| {
-            if !matches!(current(), OnlineMode::Internal(_)) {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            match self.socket.write(to, packet)? {
-                0 => Ok(()), // Nonblocking UDP; the next normal JOIN or heartbeat retries.
-                n if n == packet.len() => Ok(()),
-                _ => Err(io::ErrorKind::WriteZero.into()),
-            }
-        })?;
+        self.relay.poll(current, ms, &mut self.socket, self.local, self.udp.as_mut(), scratch)?;
         let confirmed = self.relay.confirmed(current(), ms)?;
         if confirmed && !self.admitted {
             self.admitted = true;
             // This marker is inside the manufactured title save mounted by the game.
             // Merely copying the developer pointer to a regular profile cannot arm Online.
-            if !FIXTURE_BOOT.load(Ordering::Acquire) || !super::entry_exists(c"save:/ssc-internal-fixture")? {
+            if !FIXTURE_BOOT.load(Ordering::Acquire) || !super::entry_exists(P::PROFILE.save_marker())? {
                 return Ok(Some("Internal relay admitted; use fixture save"));
             }
             if HOOKS.get() != Some(&true) {
@@ -213,14 +182,13 @@ impl Entry {
                 return Ok(Some("Internal relay admitted; native hooks unavailable"));
             }
             let OnlineMode::Internal(visit) = current() else { return Err(io::ErrorKind::Interrupted.into()) };
-            if account::publish(&mut self.relay, visit, ms).is_err() {
+            if self.relay.publish_identity(visit, ms).is_err() {
                 return Ok(Some("Internal relay admitted; check fixture identity"));
             }
-            self.forward = Some(tcp_boundary::TcpForward::bind(NonZeroU32::new(generation).unwrap(), current(), GAME_SERVICE)?);
-            let address = self.relay.confirmed_address(current(), ms)?
-                .ok_or(io::ErrorKind::NotConnected)?;
+            self.forward = Some(tcp_boundary::TcpForward::bind(current(), self.relay.gateway())?);
+            let address = self.relay.address(current(), ms)?.ok_or(io::ErrorKind::NotConnected)?;
             self.udp = Some(retail_udp::Forward::bind(visit, address)?);
-            READY.store(generation, Ordering::Release);
+            READY.store(key, Ordering::Release);
             return Ok(Some("Enter internal Online"));
         }
         if let Some(forward) = &mut self.forward {
@@ -228,7 +196,7 @@ impl Entry {
         }
         if let Some(forward) = &mut self.udp {
             let now = self.start.elapsed().as_millis() as u64;
-            forward.service(&mut self.relay, now, scratch, |to, packet| {
+            forward.service(|route, payload| self.relay.send(current(), now, route, payload, scratch, |to, packet| {
                 if !matches!(native_scope(), account::Scope::Internal(visit) if current() == OnlineMode::Internal(visit)) {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
@@ -237,16 +205,16 @@ impl Entry {
                     n if n == packet.len() => Ok(()),
                     _ => Err(io::ErrorKind::WriteZero.into()),
                 }
-            })?;
+            }))?;
         }
         Ok(None)
     }
 }
 
-impl Drop for Entry {
+impl<P: EntryProvider> Drop for Entry<P> {
     fn drop(&mut self) {
-        let _ = READY.compare_exchange(self.generation, 0, Ordering::AcqRel, Ordering::Acquire);
-        let _ = SELECTED.compare_exchange(self.generation, 0, Ordering::AcqRel, Ordering::Acquire);
-        if let Some(visit) = visit(self.generation) { account::withdraw(visit); }
+        let _ = READY.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
+        let _ = SELECTED.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
+        if let Some(visit) = NativeProfile::visit(self.key) { account::withdraw(visit); }
     }
 }

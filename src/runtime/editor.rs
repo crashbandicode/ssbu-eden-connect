@@ -290,7 +290,7 @@ impl Editor {
                 self.publish("");
             }
             n if n == Action::InternalOnline as u8 => {
-                self.online = super::quickplay::Entry::open(visit).ok();
+                self.online = super::quickplay::Entry::open(visit, super::quickplay::opensmash).ok();
                 self.publish(if self.online.is_some() { "Joining internal relay" } else { "Check internal settings" });
             }
             n if n==Action::HostForm as u8 || n==Action::JoinForm as u8 || n==Action::PrivateJoin as u8 || n==Action::PrivateHost as u8 => {

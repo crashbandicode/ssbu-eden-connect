@@ -1,11 +1,11 @@
 //! Native Pia keeps its SDK descriptors and poll semantics. Only the visit
 //! worker can forward their loopback datagrams to the admitted relay.
-use super::{account::Scope, native_scope, tcp_boundary::Relay, BoundUdp};
+use super::{account::Scope, native_scope, BoundUdp};
 use crate::{
     https::Visit,
     imports::{self, Import},
     proxy::Route,
-    relay::{quickplay::OnlineMode, MAX_PAYLOAD},
+    relay::MAX_PAYLOAD,
 };
 use skyline::{
     hooks::{getRegionAddress, Region},
@@ -609,7 +609,7 @@ pub(super) fn install() -> bool {
     true
 }
 
-pub(super) struct Forward {
+pub(in crate::runtime) struct Forward {
     socket: BoundUdp,
     publication: Publication,
     packet: Box<[u8]>,
@@ -665,10 +665,7 @@ impl Forward {
 
     pub(super) fn service(
         &mut self,
-        relay: &mut Relay,
-        now_ms: u64,
-        scratch: &mut [u8],
-        mut send: impl FnMut(SocketAddrV4, &[u8]) -> io::Result<()>,
+        mut send: impl FnMut(Route, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
         let visit = self.publication.visit;
         for _ in 0..16 {
@@ -703,14 +700,7 @@ impl Forward {
             if !owns(visit) {
                 break;
             }
-            match relay.send_datagram(
-                OnlineMode::Internal(visit),
-                now_ms,
-                route,
-                payload,
-                scratch,
-                &mut send,
-            ) {
+            match send(route, payload) {
                 Ok(()) => (),
                 Err(err) if err.kind() == io::ErrorKind::InvalidInput => (),
                 Err(err) => return Err(err),

@@ -8,7 +8,7 @@ use super::{
         RetailAccount, SAVE_PROFILE_CHECK,
     },
 };
-use crate::{https::Visit, relay::quickplay::NativeRelay};
+use crate::https::Visit;
 use skyline::hooks::{InlineCtx, Region, getRegionAddress};
 use std::{
     io,
@@ -376,12 +376,11 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
     })
 }
 
-pub(in crate::runtime::quickplay) fn publish<S>(
-    relay: &mut NativeRelay<S>,
+pub(in crate::runtime::quickplay) fn publish(
     visit: Visit,
-    now_ms: u64,
+    fill: impl FnOnce(&mut [u8], &mut usize, &mut [u8; 8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    PROVIDER.publish(relay, visit, now_ms)
+    PROVIDER.publish(visit, fill)
 }
 
 pub(in crate::runtime::quickplay) fn withdraw(visit: Visit) -> bool {

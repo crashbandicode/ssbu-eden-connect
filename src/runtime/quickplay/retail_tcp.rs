@@ -10,7 +10,6 @@ use skyline::{
 use std::{
     ffi::{c_void, CString},
     net::{Ipv4Addr, SocketAddrV4},
-    num::NonZeroU32,
     sync::{Mutex, OnceLock},
 };
 
@@ -300,11 +299,10 @@ unsafe fn redirect(
         return fail(13);
     }
     let Some(service) = tcp_boundary::Service::from_native_port(u16::from_be(dest.sin_port)) else { return fail(13) };
-    let Some(generation) = u32::try_from(visit.admission.get()).ok().and_then(NonZeroU32::new) else { return fail(107) };
     let Some(source) = guest_source(fd) else { return fail(107) };
-    let Some(loopback) = tcp_boundary::authorize(generation, service, source) else { return fail(107) };
+    let Some(loopback) = tcp_boundary::authorize(visit, service, source) else { return fail(107) };
     if !matches!(native_scope(), Scope::Internal(current) if current == visit) {
-        tcp_boundary::cancel(generation, service, source);
+        tcp_boundary::cancel(visit, service, source);
         return fail(107);
     }
     let local = super::super::native(loopback);
@@ -312,7 +310,7 @@ unsafe fn redirect(
     if result < 0 {
         let error = unsafe { errno() };
         if !matches!(error, 11 | 114 | 115) {
-            tcp_boundary::cancel(generation, service, source);
+            tcp_boundary::cancel(visit, service, source);
         }
         unsafe { set_errno(error); }
     }

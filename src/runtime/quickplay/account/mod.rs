@@ -1,8 +1,5 @@
 //! Account callbacks for the explicitly selected internal visit.
-use crate::{
-    https::Visit,
-    relay::quickplay::{NativeRelay, OnlineMode},
-};
+use crate::{https::Visit, relay::quickplay::profile::NativeProfile};
 use std::{ffi::CStr, io, sync::Mutex};
 
 #[derive(Clone, Copy)]
@@ -37,52 +34,60 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    fn load<S>(relay: &mut NativeRelay<S>, visit: Visit, now_ms: u64) -> io::Result<Self> {
-        let mode = OnlineMode::Internal(visit);
+    fn load(
+        visit: Visit,
+        fill: impl FnOnce(&mut [u8], &mut usize, &mut [u8; 8]) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let mut fixture = Self {
             visit,
             cache: [0; CACHE_CAPACITY],
             length: 0,
             id: 0,
         };
-        relay.load_account_cache(mode, now_ms, &mut fixture.cache, &mut fixture.length)?;
+        let mut id = [0; 8];
+        let filled = fill(&mut fixture.cache, &mut fixture.length, &mut id);
+        fixture.id = u64::from_le_bytes(id);
+        crate::https::wipe(&mut id);
+        filled?;
         let filled = fixture
             .cache
             .get(..=fixture.length)
             .ok_or(io::ErrorKind::InvalidData)?;
         CStr::from_bytes_with_nul(filled).map_err(|_| io::ErrorKind::InvalidData)?;
-        let mut id = [0; 8];
-        relay.load_account_id(mode, now_ms, &mut id)?;
-        fixture.id = u64::from_le_bytes(id);
-        crate::https::wipe(&mut id);
         Ok(fixture)
     }
 }
 
 pub(super) struct Provider {
     fixture: Mutex<Option<Fixture>>,
+    arena_fixture: Mutex<Option<Fixture>>,
 }
 
 impl Provider {
     pub(super) const fn new() -> Self {
         Self {
             fixture: Mutex::new(None),
+            arena_fixture: Mutex::new(None),
+        }
+    }
+
+    fn store(&self, visit: Visit) -> Option<&Mutex<Option<Fixture>>> {
+        match NativeProfile::from_key(visit.admission.get())? {
+            NativeProfile::OpenSmash => Some(&self.fixture),
+            NativeProfile::Arena => Some(&self.arena_fixture),
         }
     }
 
     /// Called by the relay owner after confirmation and on refresh. Leases and
     /// visit invalidation are owned by the caller, which withdraws on exit.
-    pub(super) fn publish<S>(
+    pub(super) fn publish(
         &self,
-        relay: &mut NativeRelay<S>,
         visit: Visit,
-        now_ms: u64,
+        fill: impl FnOnce(&mut [u8], &mut usize, &mut [u8; 8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        let next = Fixture::load(relay, visit, now_ms);
-        let mut current = self
-            .fixture
-            .try_lock()
-            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let store = self.store(visit).ok_or(io::ErrorKind::InvalidInput)?;
+        let next = Fixture::load(visit, fill);
+        let mut current = store.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
         match next {
             Ok(fixture) => {
                 *current = Some(fixture);
@@ -103,7 +108,10 @@ impl Provider {
     /// The owner also invalidates its admission before withdrawing. A false
     /// return means a callback was reading the snapshot and withdrawal can retry.
     pub(super) fn withdraw(&self, visit: Visit) -> bool {
-        let Ok(mut current) = self.fixture.try_lock() else {
+        let Some(store) = self.store(visit) else {
+            return true;
+        };
+        let Ok(mut current) = store.try_lock() else {
             return false;
         };
         if current
@@ -121,7 +129,10 @@ impl Provider {
             Scope::Internal(visit) => visit,
             Scope::Closed => return Route::Closed,
         };
-        let Ok(current) = self.fixture.try_lock() else {
+        let Some(store) = self.store(visit) else {
+            return Route::Closed;
+        };
+        let Ok(current) = store.try_lock() else {
             return Route::Closed;
         };
         match current.as_ref() {
@@ -242,5 +253,82 @@ mod tests {
             provider.load_outputs(Scope::Internal(visit(1)), &mut bytes, &mut length),
             Route::Closed
         );
+    }
+
+    #[test]
+    fn provider_domains_keep_identity_and_revocation_independent() {
+        let provider = Provider::new();
+        let opensmash = visit(3);
+        let arena = Visit {
+            admission: NonZeroU64::new((1 << 32) | 3).unwrap(),
+            ..opensmash
+        };
+        let unknown = Visit {
+            admission: NonZeroU64::new((2 << 32) | 3).unwrap(),
+            ..opensmash
+        };
+        for (visit, label, user_id) in [(opensmash, b"room", 1u64), (arena, b"rank", 2u64)] {
+            provider
+                .publish(visit, |cache, length, id| {
+                    cache[..4].copy_from_slice(label);
+                    *length = 4;
+                    *id = user_id.to_le_bytes();
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(
+            provider
+                .publish(unknown, |_, _, _| panic!("foreign domain was loaded"))
+                .is_err()
+        );
+
+        let mut cache = [0xa5; 6];
+        let mut length = 9;
+        let opensmash_reader = provider.fixture.lock().unwrap();
+        assert_eq!(
+            provider.load_outputs(Scope::Internal(arena), &mut cache, &mut length),
+            Route::Fixture(2)
+        );
+        assert_eq!((&cache, length), (b"rank\0\xa5", 4));
+        assert_eq!(
+            provider.load_outputs(Scope::Internal(opensmash), &mut cache, &mut length),
+            Route::Closed
+        );
+        drop(opensmash_reader);
+
+        assert_eq!(
+            provider.load_outputs(Scope::Stock, &mut cache, &mut length),
+            Route::Stock
+        );
+        assert_eq!(
+            provider.load_outputs(Scope::Closed, &mut cache, &mut length),
+            Route::Closed
+        );
+        assert_eq!(
+            provider.load_outputs(Scope::Internal(unknown), &mut cache, &mut length),
+            Route::Closed
+        );
+
+        // An invalid C string revokes this visit only.
+        assert!(
+            provider
+                .publish(arena, |cache, length, _| {
+                    cache[..5].copy_from_slice(b"r\0nk\0");
+                    *length = 4;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(provider.withdraw(arena));
+        assert_eq!(
+            provider.load_outputs(Scope::Internal(arena), &mut cache, &mut length),
+            Route::Closed
+        );
+        assert_eq!(
+            provider.load_outputs(Scope::Internal(opensmash), &mut cache, &mut length),
+            Route::Fixture(1)
+        );
+        assert_eq!((&cache, length), (b"room\0\xa5", 4));
     }
 }

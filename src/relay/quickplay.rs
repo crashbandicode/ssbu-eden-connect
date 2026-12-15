@@ -258,6 +258,7 @@ impl<S: Read + Write> NativeRelay<S> {
 mod datagrams;
 mod identity;
 pub mod developer;
+pub mod profile;
 
 #[cfg(test)]
 mod tests;

@@ -2,7 +2,7 @@
 //! original TCP descriptor and original SDK operation. The worker is the
 //! only caller of the listeners and relay transport.
 
-use crate::relay::quickplay::{NativeRelay, OnlineMode};
+use crate::{https::Visit, relay::quickplay::{profile::NativeProfile, NativeRelay, OnlineMode}};
 #[cfg(target_os = "switch")]
 use crate::runtime::https_probe::sdk::{self, Fd as TcpListener, Fd as TcpStream};
 #[cfg(not(target_os = "switch"))]
@@ -21,7 +21,7 @@ use std::{
 };
 
 #[derive(Clone, Copy)]
-pub(super) enum Service {
+pub(crate) enum Service {
     Auth = 0,
     Secure = 1,
 }
@@ -51,10 +51,19 @@ struct Publication {
     permits: [AtomicU64; 2],
 }
 
-static PUBLICATION: Publication = Publication {
-    listeners: AtomicU64::new(0),
-    permits: [AtomicU64::new(0), AtomicU64::new(0)],
-};
+static PUBLICATIONS: [Publication; 2] = [const {
+    Publication {
+        listeners: AtomicU64::new(0),
+        permits: [AtomicU64::new(0), AtomicU64::new(0)],
+    }
+}; 2];
+
+fn publication_for(visit: Visit) -> Option<(&'static Publication, NonZeroU32)> {
+    let profile = NativeProfile::from_key(visit.admission.get())?;
+    let generation = NonZeroU32::new(u32::try_from(visit.scene.get()).ok()?)?;
+    (profile.key(generation.get()) == visit.admission.get())
+        .then_some((&PUBLICATIONS[profile as usize], generation))
+}
 
 fn listener_word(generation: NonZeroU32, ports: [u16; 2]) -> u64 {
     (u64::from(generation.get()) << 32) | (u64::from(ports[1]) << 16) | u64::from(ports[0])
@@ -116,20 +125,23 @@ impl Publication {
 // and resolved virtual destination against the current admitted generation.
 // A live original socket must own source_port before the permit is published.
 pub(super) fn authorize(
-    generation: NonZeroU32,
+    visit: Visit,
     service: Service,
     source_port: u16,
 ) -> Option<SocketAddrV4> {
-    PUBLICATION.authorize(generation, service, source_port)
+    let (publication, generation) = publication_for(visit)?;
+    publication.authorize(generation, service, source_port)
 }
 
-pub(super) fn cancel(generation: NonZeroU32, service: Service, source_port: u16) {
-    PUBLICATION.cancel(generation, service, source_port);
+pub(super) fn cancel(visit: Visit, service: Service, source_port: u16) {
+    if let Some((publication, generation)) = publication_for(visit) {
+        publication.cancel(generation, service, source_port);
+    }
 }
 
 // NativeRelay owns this wrapper so retiring the relay interrupts a pending
 // game stream even if the forwarding channel still has a reference.
-pub(super) struct RelayStream {
+pub(crate) struct RelayStream {
     socket: Arc<TcpStream>,
     #[cfg(target_os = "switch")]
     preface_deadline: Option<Instant>,
@@ -174,27 +186,58 @@ impl Drop for RelayStream {
     }
 }
 
-pub(super) type Relay = NativeRelay<RelayStream>;
+pub(crate) type Relay = NativeRelay<RelayStream>;
 
-pub(super) struct TcpForward {
+pub(crate) trait NexBackend {
+    fn confirmed(&mut self, mode: OnlineMode, now: u64) -> io::Result<bool>;
+    fn open(
+        &mut self,
+        service: Service,
+        source_port: u16,
+        destination: SocketAddrV4,
+        current: &dyn Fn() -> (OnlineMode, u64),
+    ) -> io::Result<Arc<TcpStream>>;
+    fn close(&mut self, service: Service);
+}
+
+impl NexBackend for Relay {
+    fn confirmed(&mut self, mode: OnlineMode, now: u64) -> io::Result<bool> {
+        NativeRelay::confirmed(self, mode, now)
+    }
+
+    fn open(
+        &mut self,
+        service: Service,
+        source_port: u16,
+        destination: SocketAddrV4,
+        current: &dyn Fn() -> (OnlineMode, u64),
+    ) -> io::Result<Arc<TcpStream>> {
+        open_relay(self, service, source_port, destination, current)
+    }
+
+    fn close(&mut self, service: Service) {
+        self.close_stream(service as i32);
+    }
+}
+
+pub(crate) struct TcpForward<B: NexBackend = Relay> {
+    backend: std::marker::PhantomData<fn(&mut B)>,
     generation: NonZeroU32,
     mode: OnlineMode,
     virtual_service: Ipv4Addr,
     listeners: [TcpListener; 2],
     channels: [Option<Channel>; 2],
+    store: &'static Publication,
     publication: u64,
 }
 
-impl TcpForward {
+impl<B: NexBackend> TcpForward<B> {
     // The owner calls bind after its first confirmed PONG, on the worker.
-    pub(super) fn bind(
-        generation: NonZeroU32,
-        mode: OnlineMode,
-        virtual_service: Ipv4Addr,
-    ) -> io::Result<Self> {
-        if !matches!(mode, OnlineMode::Internal(_)) {
+    pub(super) fn bind(mode: OnlineMode, virtual_service: Ipv4Addr) -> io::Result<Self> {
+        let OnlineMode::Internal(visit) = mode else {
             return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        };
+        let (store, generation) = publication_for(visit).ok_or(io::ErrorKind::PermissionDenied)?;
         let auth = listen()?;
         let secure = listen()?;
         let ports = [auth.local_addr()?.port(), secure.local_addr()?.port()];
@@ -202,16 +245,18 @@ impl TcpForward {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
         let publication = listener_word(generation, ports);
-        PUBLICATION
+        store
             .listeners
             .compare_exchange(0, publication, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| io::ErrorKind::AlreadyExists)?;
         Ok(Self {
+            backend: std::marker::PhantomData,
             generation,
             mode,
             virtual_service,
             listeners: [auth, secure],
             channels: [None, None],
+            store,
             publication,
         })
     }
@@ -220,20 +265,20 @@ impl TcpForward {
     // worker turn. A stream error tears down only that game's socket.
     pub(super) fn service(
         &mut self,
-        relay: &mut Relay,
+        backend: &mut B,
         current: impl Fn() -> (OnlineMode, u64),
     ) -> io::Result<()> {
         let (mode, now) = current();
-        if mode != self.mode || !matches!(relay.confirmed(mode, now), Ok(true)) {
+        if mode != self.mode || !matches!(backend.confirmed(mode, now), Ok(true)) {
             self.withdraw();
-            self.close(relay);
+            self.close(backend);
             return Err(io::ErrorKind::NotConnected.into());
         }
         for service in Service::BOTH {
             let key = service as usize;
             if let Some(channel) = &mut self.channels[key] {
                 if !matches!(channel.pump(), Ok(true)) {
-                    relay.close_stream(service as i32);
+                    backend.close(service);
                     self.channels[key] = None;
                 }
             }
@@ -251,7 +296,7 @@ impl TcpForward {
                 Err(err) if retryable(&err) => continue,
                 Err(err) => return Err(err),
             };
-            if !PUBLICATION.consume(self.generation, service, source.port()) {
+            if !self.store.consume(self.generation, service, source.port()) {
                 continue;
             }
             let destination = SocketAddrV4::new(self.virtual_service, service.port());
@@ -259,7 +304,7 @@ impl TcpForward {
             if guest.set_nonblocking(true).is_err() {
                 break;
             }
-            if let Ok(upstream) = open_relay(relay, service, source.port(), destination, &current) {
+            if let Ok(upstream) = backend.open(service, source.port(), destination, &current) {
                 self.channels[key] = Some(Channel::new(guest, upstream));
             }
             break;
@@ -267,21 +312,21 @@ impl TcpForward {
         Ok(())
     }
 
-    fn close(&mut self, relay: &mut Relay) {
+    fn close(&mut self, backend: &mut B) {
         for service in Service::BOTH {
-            relay.close_stream(service as i32);
+            backend.close(service);
             self.channels[service as usize] = None;
         }
     }
 
     fn withdraw(&self) {
-        let _ = PUBLICATION.listeners.compare_exchange(
+        let _ = self.store.listeners.compare_exchange(
             self.publication,
             0,
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        for permit in &PUBLICATION.permits {
+        for permit in &self.store.permits {
             let old = permit.load(Ordering::Acquire);
             if old >> 32 == u64::from(self.generation.get()) {
                 let _ = permit.compare_exchange(old, 0, Ordering::AcqRel, Ordering::Acquire);
@@ -290,7 +335,7 @@ impl TcpForward {
     }
 }
 
-impl Drop for TcpForward {
+impl<B: NexBackend> Drop for TcpForward<B> {
     fn drop(&mut self) {
         self.withdraw();
     }
@@ -311,12 +356,12 @@ fn listen() -> io::Result<TcpListener> {
 }
 
 #[cfg(target_os = "switch")]
-fn connect(
+pub(super) fn connect_raw(
     address: SocketAddrV4,
     timeout: Duration,
     mode: OnlineMode,
-    current: &impl Fn() -> (OnlineMode, u64),
-) -> io::Result<TcpStream> {
+    current: &dyn Fn() -> (OnlineMode, u64),
+) -> io::Result<Arc<TcpStream>> {
     let deadline = Instant::now() + timeout;
     sdk::connect_tcp(address, || {
         if current().0 != mode {
@@ -327,18 +372,21 @@ fn connect(
         }
         Ok(())
     })
+    .map(Arc::new)
 }
 
+// The host socket stays blocking through any provider preface. The backend
+// switches it to nonblocking before returning it to the channel pump.
 #[cfg(not(target_os = "switch"))]
-fn connect(
+pub(super) fn connect_raw(
     address: SocketAddrV4,
     timeout: Duration,
     _mode: OnlineMode,
-    _current: &impl Fn() -> (OnlineMode, u64),
-) -> io::Result<TcpStream> {
+    _current: &dyn Fn() -> (OnlineMode, u64),
+) -> io::Result<Arc<TcpStream>> {
     let socket = TcpStream::connect_timeout(&SocketAddr::V4(address), timeout)?;
     socket.set_write_timeout(Some(timeout))?;
-    Ok(socket)
+    Ok(Arc::new(socket))
 }
 
 fn open_relay(
@@ -346,12 +394,12 @@ fn open_relay(
     service: Service,
     source_port: u16,
     destination: SocketAddrV4,
-    current: impl Fn() -> (OnlineMode, u64),
+    current: &dyn Fn() -> (OnlineMode, u64),
 ) -> io::Result<Arc<TcpStream>> {
     let mut opened = None;
     let (mode, _) = current();
-    relay.open_stream(service as i32, source_port, destination, &current, |address, timeout| {
-        let socket = Arc::new(connect(address, timeout, mode, &current)?);
+    relay.open_stream(service as i32, source_port, destination, current, |address, timeout| {
+        let socket = connect_raw(address, timeout, mode, current)?;
         opened = Some(Arc::clone(&socket));
         Ok(RelayStream {
             socket,
