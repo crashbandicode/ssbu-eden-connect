@@ -430,6 +430,8 @@ impl<S: Read + Write> NativeRelay<S> {
 
 mod datagrams;
 mod identity;
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) mod private_image;
 pub mod developer;
 pub mod profile;
 

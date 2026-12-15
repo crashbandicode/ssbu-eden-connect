@@ -9,6 +9,12 @@ mod platform;
 #[path="protection_host.rs"]
 mod platform;
 
+pub(crate) fn digest(input: &[u8]) -> [u8; 32] {
+    let mut out = [0; 32];
+    platform::hash(input, &mut out);
+    out
+}
+
 const HEADER: &[u8; 4] = b"SSC\x02";
 const NONCE: usize = 12;
 const TAG: usize = 16;

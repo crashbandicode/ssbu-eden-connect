@@ -554,6 +554,12 @@ impl Connection {
         (room.version == 3 && room.flags & 8 != 0).then_some(&mut room.pairing)
     }
 
+    #[cfg(any(test, target_os = "switch"))]
+    pub(super) fn internal_attempt(&self) -> Option<Nonce> {
+        let AdmissionFrame::Internal(frame) = &self.join else { return None };
+        super::get(frame.bytes(), 4)
+    }
+
     pub fn endpoint(&self) -> SocketAddrV4 { self.endpoint }
 
     pub fn renewal_due(&mut self, now: u64) -> bool {

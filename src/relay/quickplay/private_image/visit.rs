@@ -1,0 +1,306 @@
+//! A visit can span many committed saves. Its outstanding intent survives process death.
+use super::{Binding, Opened, write_record};
+use crate::https::store::sync_directory;
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    path::Path,
+};
+
+mod job;
+pub(crate) use job::{ImageBuffers, NativeWrite};
+
+const PENDING: &str = "sd:/ultimate/smash-switch-connect/online-visit.pending";
+
+// Shared between accounts. An abandoned visit must also close a different account's entry.
+#[cfg(target_os = "switch")]
+pub(crate) fn before_private_selection() -> io::Result<()> {
+    available(Path::new(PENDING))
+}
+
+fn available(path: &Path) -> io::Result<()> {
+    if path.try_exists()? {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        Ok(())
+    }
+}
+
+fn record(binding: Binding) -> [u8; 40] {
+    let mut material = [0u8; 54];
+    material[..32].copy_from_slice(&binding.scope);
+    material[32..40].copy_from_slice(&binding.visit.admission.get().to_le_bytes());
+    material[40..48].copy_from_slice(&binding.attempt);
+    material[48..52].copy_from_slice(&binding.endpoint.ip().octets());
+    material[52..54].copy_from_slice(&binding.endpoint.port().to_be_bytes());
+    let mut entry = [0; 40];
+    entry[..8].copy_from_slice(b"SSCVIS01");
+    entry[8..].copy_from_slice(&super::digest(&material));
+    entry
+}
+
+pub(crate) struct ReservedVisit<'a> {
+    image: Option<Opened>,
+    destination: std::ffi::CString,
+    intent: &'a Path,
+    pending_write: Option<job::QueuedWrite>,
+}
+
+impl ReservedVisit<'static> {
+    pub(crate) fn begin(
+        binding: Binding,
+        staging: &mut [u8],
+        current: impl Fn() -> Option<Binding>,
+    ) -> io::Result<Self> {
+        Self::begin_at(binding, Path::new(PENDING), &current, || {
+            Opened::open(binding, staging, &current)
+        })
+    }
+}
+
+impl<'a> ReservedVisit<'a> {
+    fn begin_at(
+        binding: Binding,
+        intent: &'a Path,
+        current: impl Fn() -> Option<Binding>,
+        open: impl FnOnce() -> io::Result<Opened>,
+    ) -> io::Result<Self> {
+        binding.check(current())?;
+        // Reserve before hydration. Another attempt cannot commit between reading and attaching.
+        let entry = record(binding);
+        write_record(intent, &entry, &[])?;
+        binding.check(current())?;
+        let image = open()?;
+        binding.check(Some(image.binding))?;
+        binding.check(current())?;
+        use std::fmt::Write;
+        let mut path = String::from("sscqp:/");
+        for byte in &entry[8..] {
+            write!(path, "{byte:02x}").unwrap();
+        }
+        let destination = std::ffi::CString::new(path).unwrap();
+        Ok(Self {
+            image: Some(image),
+            destination,
+            intent,
+            pending_write: None,
+        })
+    }
+
+    pub(crate) fn has_image(&self) -> bool {
+        self.image.as_ref().is_some_and(Opened::has_image)
+    }
+
+    /// The title copies this logical leaf into its own queue node. The worker never
+    /// opens it on the SDK. A recycled staging pointer cannot identify a new visit.
+    pub(crate) fn job_destination(&self) -> &std::ffi::CStr {
+        &self.destination
+    }
+
+    fn commit(
+        &mut self,
+        origin: Binding,
+        bytes: &[u8],
+        current: impl Fn() -> Option<Binding>,
+    ) -> io::Result<()> {
+        self.image
+            .as_mut()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .commit(origin, bytes, current)
+    }
+
+    /// Called by the serialized owner after its final job, with the two independent retirements.
+    pub(crate) fn finish(
+        &mut self,
+        retired_view: Binding,
+        retired_transport: Binding,
+    ) -> io::Result<()> {
+        let image = self.image.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        if self.pending_write.is_some() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        image.binding.check(Some(retired_view))?;
+        image.binding.check(Some(retired_transport))?;
+        if image.uncertain {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let mut f = File::open(self.intent)?;
+        let expected = record(image.binding);
+        if f.metadata()?.len() != expected.len() as u64 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut actual = [0; 40];
+        f.read_exact(&mut actual)?;
+        if actual != expected {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        drop(f);
+        // Once both owners have retired this handle can no longer submit a write,
+        // even if clearing or syncing the directory reports an I/O failure.
+        self.image.take();
+        fs::remove_file(self.intent)?;
+        sync_directory(self.intent.parent().ok_or(io::ErrorKind::InvalidInput)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{IMAGE_SIZE, NativeProfile};
+    use super::*;
+    use std::{
+        cell::Cell,
+        net::{Ipv4Addr, SocketAddrV4},
+    };
+
+    #[test]
+    fn neutral_reservation_precedes_reads_and_survives_a_committed_save_until_both_owners_retire() {
+        let temp = std::env::temp_dir().join(format!("ssc-visit-fence-{}", std::process::id()));
+        fs::create_dir(&temp).unwrap();
+        let intent = temp.join("transition");
+        let root = temp.join("private");
+        let a = Binding {
+            scope: [1; 32],
+            endpoint: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234),
+            visit: NativeProfile::visit(7).unwrap(),
+            attempt: [2; 8],
+        };
+        let denied = ReservedVisit::begin(a, &mut [], || None);
+        assert!(matches!(denied, Err(ref e) if e.kind() == io::ErrorKind::PermissionDenied));
+        let next = Binding {
+            attempt: [3; 8],
+            ..a
+        };
+        let different_account = Binding {
+            scope: [9; 32],
+            ..a
+        };
+        let current = Cell::new(Some(a));
+        let mut scratch = vec![0; IMAGE_SIZE];
+        let mut visit = ReservedVisit::begin_at(
+            a,
+            &intent,
+            || current.get(),
+            || {
+                assert!(available(&intent).is_err());
+                Opened::open_at(&root, a, &mut scratch, || current.get())
+            },
+        )
+        .unwrap();
+        assert!(!visit.has_image());
+        for other in [next, different_account] {
+            assert!(
+                ReservedVisit::begin_at(
+                    other,
+                    &intent,
+                    || Some(other),
+                    || panic!("another attempt opened storage")
+                )
+                .is_err()
+            );
+        }
+        scratch[..4].copy_from_slice(&(IMAGE_SIZE as u32).to_le_bytes());
+        scratch[4..8].copy_from_slice(&0x1b_u32.to_le_bytes());
+        let staging = scratch.as_ptr() as usize;
+        let working = staging.checked_sub(0x1000000).unwrap();
+        assert!(ImageBuffers::new(staging, staging + 16).is_err());
+        let buffers = ImageBuffers::new(working, staging).unwrap();
+        let result = working + 0x5b4b18;
+        let path = visit.job_destination().to_owned();
+        let original = NativeWrite {
+            path: &path,
+            buffer: staging + 60,
+            offset: 60,
+            size: 4,
+            result,
+        };
+        for wrong in [
+            NativeWrite {
+                path: c"save:/save_data/system_data.bin",
+                ..original
+            },
+            NativeWrite {
+                offset: usize::MAX,
+                ..original
+            },
+            NativeWrite {
+                result: result + 4,
+                ..original
+            },
+            NativeWrite {
+                buffer: staging,
+                ..original
+            },
+        ] {
+            assert!(visit.submit_write(buffers, wrong).is_err());
+        }
+        visit.submit_write(buffers, original).unwrap();
+        assert!(visit.submit_write(buffers, original).is_err());
+        assert!(visit.finish(a, a).is_err());
+        assert!(!visit.write_retired(result, a, true, true));
+        assert!(
+            visit
+                .write_dispatched(
+                    NativeWrite {
+                        size: 8,
+                        ..original
+                    },
+                    &scratch,
+                    || Some(a)
+                )
+                .is_err()
+        );
+        // The node owns its copy of the destination bytes and borrows the original staging span.
+        let copied = path.clone();
+        let dispatched = NativeWrite {
+            path: &copied,
+            ..original
+        };
+        assert!(
+            visit
+                .write_dispatched(dispatched, &scratch, || Some(next))
+                .is_err()
+        );
+        visit
+            .write_dispatched(dispatched, &scratch, || current.get())
+            .unwrap();
+        assert!(
+            visit
+                .write_dispatched(dispatched, &scratch, || current.get())
+                .is_err()
+        );
+        assert!(!visit.write_retired(result, next, true, true));
+        assert!(!visit.write_retired(result, a, false, true));
+        assert!(!visit.write_retired(result, a, true, false));
+        assert!(visit.finish(a, a).is_err());
+        assert!(visit.write_retired(result, a, true, true));
+        assert!(available(&intent).is_err());
+        assert!(visit.finish(next, a).is_err());
+        assert!(visit.finish(a, next).is_err());
+        assert!(available(&intent).is_err());
+        visit.finish(a, a).unwrap();
+        assert!(available(&intent).is_ok());
+        assert!(visit.commit(a, &scratch, || current.get()).is_err());
+
+        current.set(Some(next));
+        let interrupted = ReservedVisit::begin_at(
+            next,
+            &intent,
+            || current.get(),
+            || Opened::open_at(&root, next, &mut scratch, || current.get()),
+        )
+        .unwrap();
+        assert!(interrupted.has_image());
+        drop(interrupted);
+        assert!(available(&intent).is_err());
+        assert!(
+            ReservedVisit::begin_at(
+                a,
+                &intent,
+                || Some(a),
+                || panic!("restart reopened storage")
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(temp).unwrap();
+    }
+}

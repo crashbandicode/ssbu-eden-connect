@@ -162,9 +162,10 @@ impl<P: EntryProvider> Entry<P> {
     pub(super) fn open(generation: u32, open_provider: impl FnOnce(&dyn Fn() -> OnlineMode) -> io::Result<P>) -> io::Result<Self> {
         if !FIXTURE_BOOT.load(Ordering::Acquire) { return Err(io::ErrorKind::PermissionDenied.into()); }
         let key = P::PROFILE.key(generation);
-        let mut relay = P::PROFILE.prepare_on_mounted_save(
-            mode(key), super::entry_exists, || open_provider(&|| mode(key)),
-        )?;
+        let mut relay = P::PROFILE.prepare_on_mounted_save(mode(key), super::entry_exists, || {
+            crate::relay::quickplay::private_image::visit::before_private_selection()?;
+            open_provider(&|| mode(key))
+        })?;
         if HOOKS.get() != Some(&true) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }

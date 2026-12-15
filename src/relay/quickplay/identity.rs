@@ -32,6 +32,16 @@ impl Install {
     }
 }
 
+#[cfg(any(test, target_os = "switch"))]
+impl Install {
+    pub(super) fn image_scope(&self) -> [u8; 32] {
+        // This number is the installed private account's canonical synthetic ID.
+        // The label and physical listener can change without changing the account.
+        let input = Scratch::concat(&[b"SSC/OpenSmash/title-image/v1", &self.number_le]);
+        crate::https::store::digest(input.bytes())
+    }
+}
+
 impl Drop for Install {
     fn drop(&mut self) {
         crate::https::wipe(&mut self.number_le);

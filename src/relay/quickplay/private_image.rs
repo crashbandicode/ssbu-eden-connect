@@ -1,0 +1,228 @@
+//! Durable private title image on its serialized file worker. No native title mount.
+use super::{invalid, profile::NativeProfile, NativeRelay, Nonce, OnlineMode, Visit};
+use crate::https::store::{digest, remove, reserve, sync_directory};
+use std::{
+    fmt::Write as _,
+    fs::{self, File},
+    io::{self, Read, Write},
+    net::SocketAddrV4,
+    path::{Path, PathBuf},
+};
+
+pub(crate) const IMAGE_SIZE: usize = 0x5b4af8;
+const ROOT: &str = "sd:/ultimate/smash-switch-connect/opensmash/title";
+const MAGIC: &[u8; 8] = b"SSCQPS01";
+type Header = [u8; 72];
+
+/// Only the stable account digest goes to disk. The actual attempt is memory-only.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Binding {
+    scope: [u8; 32],
+    endpoint: SocketAddrV4,
+    visit: Visit,
+    attempt: Nonce,
+}
+
+impl<S> NativeRelay<S> {
+    /// Mint on the prepared OpenSmash relay before transferring its socket to the lease worker.
+    pub(crate) fn private_image_binding(&self, mode: OnlineMode) -> io::Result<Binding> {
+        self.check_installation(mode)?;
+        let key = self.visit.admission.get();
+        if NativeProfile::from_key(key) != Some(NativeProfile::OpenSmash)
+            || NativeProfile::visit(key) != Some(self.visit)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let connection = self
+            .connection
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected)?;
+        Ok(Binding {
+            scope: self
+                .identity
+                .as_ref()
+                .ok_or(io::ErrorKind::NotFound)?
+                .image_scope(),
+            endpoint: connection.endpoint(),
+            visit: self.visit,
+            attempt: connection.internal_attempt().ok_or_else(invalid)?,
+        })
+    }
+}
+
+impl Binding {
+    fn directory(&self, base: &Path) -> PathBuf {
+        let mut name = String::with_capacity(64);
+        for b in self.scope {
+            write!(name, "{b:02x}").unwrap();
+        }
+        base.join(name)
+    }
+
+    fn check(&self, current: Option<Self>) -> io::Result<()> {
+        if current == Some(*self) {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+
+    fn header(&self, image: &[u8]) -> io::Result<Header> {
+        if image.len() != IMAGE_SIZE
+            || image[..4] != (IMAGE_SIZE as u32).to_le_bytes()
+            || image[4..8] != 0x1b_u32.to_le_bytes()
+        {
+            return Err(invalid());
+        }
+        let mut h = [0; 72];
+        h[..8].copy_from_slice(MAGIC);
+        h[8..40].copy_from_slice(&self.scope);
+        h[40..].copy_from_slice(&digest(image));
+        Ok(h)
+    }
+}
+
+fn read_header(live: &Path) -> io::Result<Option<(File, Header)>> {
+    let mut f = match File::open(live) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let mut header = [0; 72];
+    if f.metadata()?.len() != (header.len() + IMAGE_SIZE) as u64 {
+        return Err(invalid());
+    }
+    f.read_exact(&mut header)?;
+    Ok(Some((f, header)))
+}
+
+fn write_record(path: &Path, header: &[u8], bytes: &[u8]) -> io::Result<()> {
+    let mut f = reserve(path, header.len() + bytes.len())?;
+    f.write_all(header)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    sync_directory(path.parent().unwrap())
+}
+
+/// Move this authority to the disk worker. The native staging buffer is supplied by its owner.
+pub(crate) struct Opened {
+    binding: Binding,
+    root: PathBuf,
+    previous: Option<Header>,
+    uncertain: bool,
+}
+
+impl Opened {
+    pub(crate) fn open(
+        binding: Binding,
+        staging: &mut [u8],
+        current: impl Fn() -> Option<Binding>,
+    ) -> io::Result<Self> {
+        Self::open_at(Path::new(ROOT), binding, staging, current)
+    }
+
+    fn open_at(
+        base: &Path,
+        binding: Binding,
+        staging: &mut [u8],
+        current: impl Fn() -> Option<Binding>,
+    ) -> io::Result<Self> {
+        binding.check(current())?;
+        if staging.len() != IMAGE_SIZE {
+            return Err(invalid());
+        }
+        let root = binding.directory(base);
+        let prior = || -> io::Result<Option<Header>> {
+            if root.join("intent").try_exists()? || root.join("image.tmp").try_exists()? {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let Some((mut file, header)) = read_header(&root.join("image.bin"))? else {
+                if root.join("image.prev").try_exists()? {
+                    return Err(invalid());
+                }
+                staging.fill(0);
+                return Ok(None);
+            };
+            if header[..8] != MAGIC[..] || header[8..40] != binding.scope {
+                return Err(invalid());
+            }
+            file.read_exact(staging)?;
+            if header != binding.header(staging)? {
+                return Err(invalid());
+            }
+            Ok(Some(header))
+        }();
+        match prior.and_then(|h| {
+            binding.check(current())?;
+            Ok(h)
+        }) {
+            Ok(previous) => Ok(Self {
+                binding,
+                root,
+                previous,
+                uncertain: false,
+            }),
+            Err(e) => {
+                staging.fill(0);
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn has_image(&self) -> bool {
+        self.previous.is_some()
+    }
+
+    /// Source is the binding captured by the native job; current is sampled on the worker.
+    /// On return, success includes the private file flush and publication. A failed transaction
+    /// cannot be retried from an in-memory token or silently promoted after restart.
+    pub(crate) fn commit(
+        &mut self,
+        source: Binding,
+        image: &[u8],
+        current: impl Fn() -> Option<Binding>,
+    ) -> io::Result<()> {
+        self.binding.check(Some(source))?;
+        self.binding.check(current())?;
+        if self.uncertain {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let expected = self.binding.header(image)?;
+        let live = self.root.join("image.bin");
+        let next = self.root.join("image.tmp");
+        let prev = self.root.join("image.prev");
+        let intent = self.root.join("intent");
+        if intent.try_exists()? || next.try_exists()? {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if read_header(&live)?.map(|(_, h)| h) != self.previous {
+            return Err(invalid());
+        }
+        if self.previous == Some(expected) {
+            return self.binding.check(current());
+        }
+        fs::create_dir_all(&self.root)?;
+        self.uncertain = true;
+        write_record(&intent, &expected, &[])?;
+        write_record(&next, &expected, image)?;
+        self.binding.check(current())?;
+        if self.previous.is_some() {
+            remove(&prev)?;
+            fs::rename(&live, &prev)?;
+            sync_directory(&self.root)?;
+        }
+        self.binding.check(current())?;
+        fs::rename(&next, &live)?;
+        sync_directory(&self.root)?;
+        self.binding.check(current())?;
+        fs::remove_file(intent)?;
+        sync_directory(&self.root)?;
+        self.previous = Some(expected);
+        self.uncertain = false;
+        Ok(())
+    }
+}
+pub(crate) mod visit;
+
+#[cfg(test)]
+mod tests;

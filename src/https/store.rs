@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 
-fn remove(path: &Path) -> io::Result<()> {
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
@@ -15,7 +15,7 @@ fn remove(path: &Path) -> io::Result<()> {
 
 // SDMC flushes the staged file before either rename. nn::fs::Commit is
 // a save-data operation and aborts on this mount (0x327202).
-fn sync_directory(_root: &Path) -> io::Result<()> {
+pub(crate) fn sync_directory(_root: &Path) -> io::Result<()> {
     #[cfg(not(target_os = "switch"))]
     File::open(_root)?.sync_all()?;
     Ok(())
@@ -36,7 +36,15 @@ fn recover(root: &Path) -> io::Result<()> {
 }
 
 mod protection;
+pub(crate) use protection::digest;
 use protection::{Binding, OVERHEAD};
+
+// The Switch SD handle must be exclusive-created and sized before any write.
+pub(crate) fn reserve(path: &Path, length: usize) -> io::Result<File> {
+    let file = OpenOptions::new().create(true).create_new(true).truncate(false).write(true).open(path)?;
+    file.set_len(length as u64)?;
+    Ok(file)
+}
 
 // Only the CCM envelope reaches the filesystem, including intermediate generations.
 fn save(root: &Path, key: &protection::Key, value: &[u8]) -> io::Result<()> {
@@ -47,15 +55,7 @@ fn save(root: &Path, key: &protection::Key, value: &[u8]) -> io::Result<()> {
     let tmp = root.join("session.tmp");
     let live = root.join("session.bin");
     let prev = root.join("session.prev");
-    // Switch std treats create and exclusive-create as independent flags and
-    // a non-appending handle may write only within the file's declared size.
-    let mut file = OpenOptions::new()
-        .create(true)
-        .create_new(true)
-        .truncate(false)
-        .write(true)
-        .open(&tmp)?;
-    file.set_len(record.len() as u64)?;
+    let mut file = reserve(&tmp, record.len())?;
     file.write_all(&record)?;
     file.sync_all()?;
     drop(file);
