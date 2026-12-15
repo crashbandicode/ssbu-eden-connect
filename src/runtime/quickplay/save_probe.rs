@@ -58,7 +58,7 @@ fn release() {
     let _ = SELECTED.compare_exchange(OFFLINE, 0, AcqRel, Acquire);
 }
 
-fn prepare(generation: u32) -> io::Result<Probe> {
+fn prepare(generation: u32) -> io::Result<Box<Probe>> {
     let profile = NativeProfile::OpenSmash;
     let visit = NativeProfile::visit(profile.key(generation)).ok_or(io::ErrorKind::InvalidInput)?;
     let mode = || {
@@ -78,12 +78,12 @@ fn prepare(generation: u32) -> io::Result<Probe> {
     match Resident::prepare(binding, || {
         (mode() == OnlineMode::Internal(visit)).then_some(binding)
     })? {
-        Preparation::Ready(resident) => Ok(Probe {
+        Preparation::Ready(resident) => Ok(Box::new(Probe {
             generation,
             binding,
             resident,
             observed: None,
-        }),
+        })),
         Preparation::Missing(mut reservation) => {
             reservation.finish(binding, binding)?;
             Err(io::ErrorKind::NotFound.into())
@@ -130,7 +130,7 @@ pub(in crate::runtime) fn command() {
     }
     if *HOOK.get_or_init(save_native::install) {
         if let Ok(probe) = prepare(generation) {
-            *work = Some(Box::new(probe));
+            *work = Some(probe);
             PENDING.store(true, Release);
             return;
         }

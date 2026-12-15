@@ -53,7 +53,8 @@ impl Binding {
     fn directory(&self, base: &Path) -> PathBuf {
         let mut name = [0; 64];
         crate::https::login::hex_state(&self.scope, &mut name);
-        base.join(std::str::from_utf8(&name).expect("hex encoder produces ASCII"))
+        // hex_state writes only ASCII digits and lowercase a-f.
+        base.join(unsafe { std::str::from_utf8_unchecked(&name) })
     }
 
     fn check(&self, current: Option<Self>) -> io::Result<()> {

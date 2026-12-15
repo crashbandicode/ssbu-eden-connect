@@ -41,7 +41,7 @@ fn record(binding: Binding) -> [u8; 40] {
 
 pub(crate) struct ReservedVisit<'a> {
     image: Option<Opened>,
-    destination: [u8; 72],
+    destination: std::ffi::CString,
     intent: &'a Path,
     pending_write: Option<job::QueuedWrite>,
 }
@@ -73,9 +73,11 @@ impl<'a> ReservedVisit<'a> {
         let image = open()?;
         binding.check(Some(image.binding))?;
         binding.check(current())?;
-        let mut destination = [0; 72];
+        let mut destination = vec![0; 72];
         destination[..7].copy_from_slice(b"sscqp:/");
         crate::https::login::hex_state(&entry[8..], &mut destination[7..71]);
+        // Fixed non-NUL prefix, 64 ASCII hex digits, and exactly one trailing NUL.
+        let destination = unsafe { std::ffi::CString::from_vec_with_nul_unchecked(destination) };
         Ok(Self {
             image: Some(image),
             destination,
@@ -91,8 +93,7 @@ impl<'a> ReservedVisit<'a> {
     /// The title copies this logical leaf into its own queue node. The worker never
     /// opens it on the SDK. A recycled staging pointer cannot identify a new visit.
     pub(crate) fn job_destination(&self) -> &std::ffi::CStr {
-        // The fixed prefix and ASCII hex contain no NUL. The final byte is initialized once to zero.
-        unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(&self.destination) }
+        &self.destination
     }
 
     fn commit(
