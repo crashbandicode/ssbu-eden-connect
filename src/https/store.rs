@@ -13,22 +13,12 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
-fn commit_directory(root: &Path) -> io::Result<()> {
+// SDMC flushes the staged file before either rename. nn::fs::Commit is
+// a save-data operation and aborts on this mount (0x327202).
+fn sync_directory(_root: &Path) -> io::Result<()> {
     #[cfg(not(target_os = "switch"))]
-    {
-        File::open(root)?.sync_all()
-    }
-    #[cfg(target_os = "switch")]
-    {
-        // The Switch std directory File has no fsync-able file handle.
-        let _ = root;
-        let rc = unsafe { skyline::nn::fs::Commit(c"sd".as_ptr().cast()) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::from_raw_os_error(rc as i32))
-        }
-    }
+    File::open(_root)?.sync_all()?;
+    Ok(())
 }
 
 fn recover(root: &Path) -> io::Result<()> {
@@ -40,7 +30,7 @@ fn recover(root: &Path) -> io::Result<()> {
         } else {
             fs::rename(&previous, &live)?;
         }
-        commit_directory(root)?;
+        sync_directory(root)?;
     }
     remove(&root.join("session.tmp"))
 }
@@ -71,12 +61,12 @@ fn save(root: &Path, key: &protection::Key, value: &[u8]) -> io::Result<()> {
     drop(file);
     if live.try_exists()? {
         fs::rename(&live, &prev)?;
-        commit_directory(root)?;
+        sync_directory(root)?;
     }
     fs::rename(&tmp, &live)?;
-    commit_directory(root)?;
+    sync_directory(root)?;
     remove(&prev)?;
-    commit_directory(root)
+    sync_directory(root)
 }
 
 #[derive(Default)]
@@ -102,7 +92,7 @@ impl Store {
             for name in ["session.prev", "session.tmp", "session.bin"] {
                 remove(&root.join(name))?;
             }
-            commit_directory(root)?;
+            sync_directory(root)?;
         }
         self.erasing = false;
         Ok(())
@@ -152,7 +142,7 @@ impl Store {
         } else if root.try_exists()? {
             // Successful RAM-only sign-in supersedes any prior saved account.
             for name in ["session.prev", "session.tmp", "session.bin"] { remove(&root.join(name))?; }
-            commit_directory(root)?;
+            sync_directory(root)?;
         }
         Ok(())
     }
