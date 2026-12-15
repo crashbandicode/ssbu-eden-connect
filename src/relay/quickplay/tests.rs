@@ -82,6 +82,146 @@ fn confirm<S>(relay: &mut NativeRelay<S>) {
 }
 
 #[test]
+fn split_outer_mirrors_only_accepted_pong_freshness() {
+    let current = OnlineMode::Internal(visit(2));
+    let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1234);
+    let mut editor = session::<()>();
+    let mut outer = editor.split_outer().unwrap();
+    assert!(editor.split_outer().is_err());
+    assert_eq!(outer.next_control_ms(current, 0).unwrap(), 0);
+    welcome(&mut outer);
+    assert!(!editor.confirmed(current, 2).unwrap());
+    confirm(&mut outer);
+    assert_eq!(outer.next_control_ms(current, 3).unwrap(), 1_002);
+
+    outer.tick(current, 1_002, local, |_, _| Ok(())).unwrap();
+    let mut pong = [0; 17];
+    pong[..4].copy_from_slice(b"SN\x02\x05");
+    pong[4..12].copy_from_slice(&1_002u64.to_be_bytes());
+    pong[16] = 1;
+    let endpoint = outer.connection.as_ref().unwrap().endpoint();
+    outer.receive(current, 1_003, endpoint, &pong).unwrap();
+    outer.tick(current, 2_002, local, |_, _| Ok(())).unwrap();
+    pong[4..12].copy_from_slice(&2_002u64.to_be_bytes());
+    let foreign = SocketAddrV4::new(*endpoint.ip(), endpoint.port() + 1);
+    outer.receive(current, 2_003, foreign, &pong).unwrap();
+
+    assert!(editor.confirmed(current, 11_003).unwrap());
+    assert_eq!(editor.confirmed(current, 11_004).unwrap_err().kind(), io::ErrorKind::NotConnected);
+    assert_eq!(outer.next_control_ms(current, 11_004).unwrap_err().kind(), io::ErrorKind::NotConnected);
+}
+
+#[test]
+fn split_outer_rejects_stale_generation_and_cannot_reopen() {
+    let mut editor = session::<()>();
+    let mut outer = editor.split_outer().unwrap();
+    welcome(&mut outer);
+    confirm(&mut outer);
+
+    assert!(editor.confirmed(OnlineMode::Internal(visit(3)), 4).is_err());
+    assert!(outer.confirmed(OnlineMode::Internal(visit(2)), 4).is_err());
+    assert!(outer.split_outer().is_err());
+    assert!(editor.split_outer().is_err());
+}
+
+#[test]
+fn split_outer_authorizes_detached_stream_then_revokes_on_close() {
+    let current = OnlineMode::Internal(visit(2));
+    let destination = SocketAddrV4::new(GAME_SERVICE, 60001);
+    let mut editor = session::<Cursor<Vec<u8>>>();
+    let mut outer = editor.split_outer().unwrap();
+
+    assert!(editor.open_stream(7, 10432, destination, || (current, 0), |_, _| {
+        panic!("connect before a confirmed PONG")
+    }).is_err());
+    welcome(&mut outer);
+    confirm(&mut outer);
+
+    let endpoint = outer.connection.as_ref().unwrap().endpoint();
+    editor.open_stream(7, 10432, destination, || (current, 4), |to, _| {
+        assert_eq!(to, endpoint);
+        Ok(Cursor::new(Vec::new()))
+    }).unwrap();
+    assert_eq!(
+        editor.streams[0].1.get_ref(),
+        b"SSBUNEX1\x0a\x0d\0\x05\x28\xc0\xea\x61",
+    );
+    assert_eq!(editor.write(current, 5, 7, b"native").unwrap(), 6);
+    outer.close_outer();
+    assert_eq!(editor.write(current, 5, 7, b"native").unwrap_err().kind(), io::ErrorKind::NotConnected);
+    assert!(editor.streams.is_empty());
+}
+
+#[test]
+fn split_editor_datagrams_follow_checked_wire_membership() {
+    let current = OnlineMode::Internal(visit(2));
+    let mut editor = session::<()>();
+    let mut outer = editor.split_outer().unwrap();
+    welcome(&mut outer);
+    confirm(&mut outer);
+
+    let endpoint = outer.connection.as_ref().unwrap().endpoint();
+    let stranger = SocketAddrV4::new(*endpoint.ip(), endpoint.port() + 1);
+    let own = Ipv4Addr::new(10, 13, 0, 5);
+    let peer = Ipv4Addr::new(10, 13, 2, 8);
+    let route = crate::proxy::Route {
+        from: SocketAddrV4::new(own, 1234),
+        to: SocketAddrV4::new(peer, 4321),
+        broadcast: false,
+    };
+    let mut members = [0; 41];
+    members[..5].copy_from_slice(b"SN\x02\x07\x01");
+    members[5..9].copy_from_slice(&peer.octets());
+    let empty = b"SN\x02\x07\0";
+    let mut scratch = [0; 128];
+    let reject = |editor: &mut NativeRelay<()>, scratch: &mut [u8], now, route| {
+        editor.send_datagram(current, now, route, b"Pia", scratch, |_, _| panic!("invalid DATA sent"))
+            .unwrap_err().kind()
+    };
+    outer.receive(current, 4, stranger, &members).unwrap();
+    assert_eq!(reject(&mut editor, &mut scratch, 4, route), io::ErrorKind::InvalidInput);
+
+    outer.receive(current, 5, endpoint, &members).unwrap();
+    outer.receive(current, 6, stranger, empty).unwrap();
+    let mut wire = Vec::new();
+    let mut record = |to, packet: &[u8]| {
+        assert_eq!(to, endpoint);
+        wire.push(packet.to_vec());
+        Ok(())
+    };
+    editor.send_datagram(current, 6, route, b"Pia", &mut scratch, &mut record).unwrap();
+    outer.send_datagram(current, 6, route, b"Pia", &mut scratch, &mut record).unwrap();
+    assert_eq!(wire.len(), 2);
+    assert_eq!(wire[0], wire[1]);
+    assert_eq!(super::super::read_data(&wire[0]).unwrap().1, b"Pia");
+
+    let wrong_source = crate::proxy::Route { from: SocketAddrV4::new(peer, 1234), ..route };
+    assert_eq!(reject(&mut editor, &mut scratch, 6, wrong_source), io::ErrorKind::InvalidInput);
+    outer.receive(current, 7, endpoint, empty).unwrap();
+    assert_eq!(reject(&mut editor, &mut scratch, 7, route), io::ErrorKind::InvalidInput);
+
+    let nat = crate::proxy::Route { to: SocketAddrV4::new(GAME_SERVICE, 10025), ..route };
+    editor.send_datagram(current, 7, nat, b"Pia", &mut scratch, |to, _| {
+        assert_eq!(to, endpoint);
+        Ok(())
+    }).unwrap();
+    assert_eq!(reject(&mut editor, &mut scratch, 10_004, nat), io::ErrorKind::NotConnected);
+}
+
+#[test]
+fn split_outer_retires_editor_on_a_control_send_error() {
+    let current = OnlineMode::Internal(visit(2));
+    let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1234);
+    let mut editor = session::<()>();
+    let mut outer = editor.split_outer().unwrap();
+    welcome(&mut outer);
+    confirm(&mut outer);
+
+    assert!(outer.tick(current, 1_002, local, |_, _| Err(io::ErrorKind::BrokenPipe.into())).is_err());
+    assert!(editor.confirmed(current, 1_002).is_err());
+}
+
+#[test]
 fn invalid_config_cannot_construct_an_internal_session() {
     let good = String::from_utf8(config()).unwrap();
     let ip = endpoint().ip().to_string();

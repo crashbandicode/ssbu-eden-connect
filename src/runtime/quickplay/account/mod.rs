@@ -93,9 +93,10 @@ impl Provider {
         fill: impl FnOnce(&mut [u8], &mut usize, &mut [u8; 8]) -> io::Result<()>,
     ) -> io::Result<()> {
         let store = self.store(visit).ok_or(io::ErrorKind::InvalidInput)?;
-        let next = Fixture::load(visit, country, fill);
         let mut current = store.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
-        match next {
+        // Admission can retire on the outer worker while this fixture is being filled.
+        // Keep lease validation and publication under the same lock as withdrawal.
+        match Fixture::load(visit, country, fill) {
             Ok(fixture) => {
                 *current = Some(fixture);
                 Ok(())
@@ -293,6 +294,40 @@ mod tests {
             drop(reader);
             assert_eq!(before_release, Err(mpsc::RecvTimeoutError::Timeout));
             finish.recv().unwrap();
+        });
+        assert!(provider.fixture.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn retirement_serializes_with_fixture_publication() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let provider = Provider::new();
+        let visit = visit(1);
+        let owner = &provider;
+        thread::scope(|scope| {
+            let (filling, began) = mpsc::sync_channel(0);
+            let (resume, released) = mpsc::sync_channel(0);
+            scope.spawn(move || {
+                owner.publish(visit, None, |_, _, _| {
+                    filling.send(()).unwrap();
+                    released.recv().unwrap();
+                    Ok(())
+                }).unwrap();
+            });
+            began.recv().unwrap();
+            let (closing, started) = mpsc::sync_channel(0);
+            let (closed, finished) = mpsc::sync_channel(1);
+            scope.spawn(move || {
+                closing.send(()).unwrap();
+                owner.withdraw(visit);
+                closed.send(()).unwrap();
+            });
+            started.recv().unwrap();
+            let before_release = finished.recv_timeout(Duration::from_millis(50));
+            resume.send(()).unwrap();
+            assert_eq!(before_release, Err(mpsc::RecvTimeoutError::Timeout));
+            finished.recv().unwrap();
         });
         assert!(provider.fixture.lock().unwrap().is_none());
     }

@@ -251,6 +251,8 @@ pub struct Lobby {
 // Both recorded WELCOMEs were empty. The clean-room v0.6.0 table defines
 // 36-byte entries and a retention limit of eight; validate the whole extent
 // before replacing anything, including when the snapshot becomes empty.
+pub(super) const RETAINED_PEERS: usize = 8;
+
 fn peers(bytes: &[u8]) -> Option<Vec<(Ipv4Addr, Name)>> {
     let (&count, body) = bytes.split_first()?;
     if body.len() != usize::from(count) * 36 {
@@ -260,7 +262,7 @@ fn peers(bytes: &[u8]) -> Option<Vec<(Ipv4Addr, Name)>> {
         body.as_chunks::<36>()
             .0
             .iter()
-            .take(8)
+            .take(RETAINED_PEERS)
             .map(|r| {
                 (
                     Ipv4Addr::from(<[u8; 4]>::try_from(&r[..4]).unwrap()),
@@ -270,6 +272,9 @@ fn peers(bytes: &[u8]) -> Option<Vec<(Ipv4Addr, Name)>> {
             .collect(),
     )
 }
+
+const PING_INTERVAL_MS: u64 = 1_000;
+const LEASE_MS: u64 = 10_000;
 
 impl Lobby {
     pub fn update_members(&mut self, source: SocketAddrV4, packet: &[u8]) -> bool {
@@ -286,7 +291,7 @@ impl Lobby {
     pub fn ping(&mut self, now_ms: u64, local: SocketAddrV4) -> Option<Scratch> {
         if self
             .last_ping
-            .is_some_and(|sent| now_ms.saturating_sub(sent) < 1000)
+            .is_some_and(|sent| now_ms.saturating_sub(sent) < PING_INTERVAL_MS)
         {
             return None;
         }
@@ -542,7 +547,21 @@ impl Connection {
     }
 
     pub(super) fn expired(&self, now: u64) -> bool {
-        self.admitted() && now.saturating_sub(self.last_seen) > 10_000
+        self.lease_through_ms().is_some_and(|deadline| now > deadline)
+    }
+
+    pub(super) fn lease_through_ms(&self) -> Option<u64> {
+        self.admitted().then(|| self.last_seen.saturating_add(LEASE_MS))
+    }
+
+    pub(super) fn next_internal_control_ms(&self, now: u64) -> u64 {
+        if let Some(room) = &self.lobby {
+            let ping = room.last_ping.map_or(now, |sent| sent.saturating_add(PING_INTERVAL_MS));
+            let expiry = self.last_seen.saturating_add(LEASE_MS).saturating_add(1);
+            ping.min(expiry)
+        } else {
+            self.retry_at.min(self.ticket_until)
+        }
     }
 
     pub(super) fn confirmed_address(&self) -> Option<Ipv4Addr> {
@@ -566,9 +585,24 @@ impl Connection {
         super::relay_address(peer) && peer != ip && (r.broadcast || *r.to.ip() == ip)
     }
 
+    fn peer_addresses(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
+        self.lobby.iter().flat_map(|lobby| {
+            lobby.peers.iter().map(|&(peer, _)| peer).filter(move |&peer| {
+                peer != lobby.assigned && super::relay_address(peer)
+            })
+        })
+    }
+
     pub(super) fn has_peer(&self, ip: Ipv4Addr) -> bool {
-        super::relay_address(ip) && self.lobby.as_ref().is_some_and(|lobby|
-            ip != lobby.assigned && lobby.peers.iter().any(|(peer, _)| *peer == ip))
+        self.peer_addresses().any(|peer| peer == ip)
+    }
+
+    pub(super) fn peer_snapshot(&self) -> [u32; RETAINED_PEERS] {
+        let mut snapshot = [0; RETAINED_PEERS];
+        for (slot, peer) in snapshot.iter_mut().zip(self.peer_addresses()) {
+            *slot = u32::from(peer);
+        }
+        snapshot
     }
 
     pub fn admitted(&self) -> bool {

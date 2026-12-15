@@ -5,6 +5,10 @@ use crate::https::{json, Scratch, Visit};
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddrV4},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -97,6 +101,7 @@ impl InternalService {
             connection: Some(official::Connection::internal(frame, self.endpoint)),
             streams: Vec::new(),
             identity: None,
+            admission: None,
         }
     }
 }
@@ -106,6 +111,57 @@ pub struct NativeRelay<S> {
     connection: Option<official::Connection>,
     streams: Vec<(i32, S)>,
     identity: Option<identity::Install>,
+    admission: Option<Arc<Admission>>,
+}
+
+// Zero is terminal and one is pending. A confirmed lease always has a
+// deadline of at least LEASE_MS; only the Connection owner can extend it.
+struct Admission {
+    endpoint: SocketAddrV4,
+    assigned: OnceLock<Ipv4Addr>,
+    through_ms: AtomicU64,
+    peers_revision: AtomicU64,
+    peers: [AtomicU32; official::RETAINED_PEERS],
+}
+
+impl Admission {
+    // One writer. A reader overlapping an update rejects the peer datagram
+    // instead of waiting for, or trusting a partial publication.
+    fn publish_peers(&self, snapshot: [u32; official::RETAINED_PEERS]) {
+        use Ordering::SeqCst;
+        if self.peers.iter().zip(snapshot).all(|(slot, ip)| slot.load(SeqCst) == ip) {
+            return;
+        }
+        self.peers_revision.fetch_add(1, SeqCst);
+        for (slot, ip) in self.peers.iter().zip(snapshot) {
+            slot.store(ip, SeqCst);
+        }
+        self.peers_revision.fetch_add(1, SeqCst);
+    }
+
+    fn has_peer(&self, ip: Ipv4Addr) -> bool {
+        use Ordering::SeqCst;
+        let target = u32::from(ip);
+        let revision = self.peers_revision.load(SeqCst);
+        target != 0 && revision & 1 == 0
+            && self.peers.iter().any(|slot| slot.load(SeqCst) == target)
+            && self.peers_revision.load(SeqCst) == revision
+    }
+
+    fn sync_confirmed(&self, connection: &official::Connection) {
+        if let (Some(address), Some(through)) =
+            (connection.confirmed_address(), connection.lease_through_ms())
+        {
+            if self.assigned.get_or_init(|| address) != &address {
+                self.through_ms.store(0, Ordering::Release);
+                return;
+            }
+            self.publish_peers(connection.peer_snapshot());
+            let _ = self.through_ms.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                (old != 0 && through > old).then_some(through)
+            });
+        }
+    }
 }
 
 impl<S> NativeRelay<S> {
@@ -114,13 +170,89 @@ impl<S> NativeRelay<S> {
     }
 
     pub fn confirmed_address(&mut self, mode: OnlineMode, now_ms: u64) -> io::Result<Option<Ipv4Addr>> {
-        Ok(self.active(mode, now_ms)?.confirmed_address())
+        Ok(self.admission_route(mode, now_ms)?.map(|(assigned, _)| assigned))
+    }
+
+    /// Transfer the only wire connection to its worker. Both halves use
+    /// elapsed milliseconds from the same visit clock.
+    pub fn split_outer(&mut self) -> io::Result<NativeRelay<()>> {
+        if self.admission.is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let connection = self.connection.take().ok_or(io::ErrorKind::NotConnected)?;
+        let admission = Arc::new(Admission {
+            endpoint: connection.endpoint(),
+            assigned: OnceLock::new(),
+            through_ms: AtomicU64::new(1),
+            peers_revision: AtomicU64::new(0),
+            peers: [const { AtomicU32::new(0) }; official::RETAINED_PEERS],
+        });
+        admission.sync_confirmed(&connection);
+        self.admission = Some(Arc::clone(&admission));
+        Ok(NativeRelay {
+            visit: self.visit,
+            connection: Some(connection),
+            streams: Vec::new(),
+            identity: None,
+            admission: Some(admission),
+        })
+    }
+
+    /// Stop the split visit before retiring its sockets and streams.
+    pub fn close_outer(&mut self) {
+        self.retire();
+    }
+
+    pub fn next_control_ms(&mut self, current: OnlineMode, now_ms: u64) -> io::Result<u64> {
+        Ok(self.active(current, now_ms)?.next_internal_control_ms(now_ms))
+    }
+
+    fn revoke_admission(&self) {
+        if let Some(admission) = &self.admission {
+            admission.through_ms.store(0, Ordering::Release);
+        }
     }
 
     fn retire(&mut self) {
+        self.revoke_admission();
         self.identity = None;
         self.streams.clear();
         self.connection = None;
+    }
+
+    fn admission_route(
+        &mut self,
+        current: OnlineMode,
+        now_ms: u64,
+    ) -> io::Result<Option<(Ipv4Addr, SocketAddrV4)>> {
+        if self.connection.is_some() {
+            let connection = self.active(current, now_ms)?;
+            return Ok(connection.confirmed_address().map(|address| (address, connection.endpoint())));
+        }
+        if let Some(admission) = self.admission.as_ref()
+            .filter(|_| current == OnlineMode::Internal(self.visit))
+        {
+            loop {
+                let through = admission.through_ms.load(Ordering::Acquire);
+                match through {
+                    0 => break,
+                    1 => return Ok(None),
+                    _ if now_ms <= through => {
+                        return Ok(admission.assigned.get().map(|&address| (address, admission.endpoint)));
+                    }
+                    _ => {
+                        // An accepted PONG may have extended the lease after our read.
+                        if admission.through_ms.compare_exchange(
+                            through, 0, Ordering::AcqRel, Ordering::Acquire,
+                        ).is_ok() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.retire();
+        Err(io::ErrorKind::NotConnected.into())
     }
 
     fn active(
@@ -130,6 +262,7 @@ impl<S> NativeRelay<S> {
     ) -> io::Result<&mut official::Connection> {
         if current != OnlineMode::Internal(self.visit)
             || self.connection.as_ref().is_some_and(|c| c.expired(now_ms))
+            || self.admission.as_ref().is_some_and(|a| a.through_ms.load(Ordering::Acquire) == 0)
         {
             self.retire();
         }
@@ -168,6 +301,9 @@ impl<S> NativeRelay<S> {
             self.retire();
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        if let (Some(admission), Some(connection)) = (&self.admission, &self.connection) {
+            admission.sync_confirmed(connection);
+        }
         Ok(())
     }
 
@@ -175,6 +311,12 @@ impl<S> NativeRelay<S> {
         if let Some(i) = self.streams.iter().position(|(open, _)| *open == fd) {
             self.streams.swap_remove(i);
         }
+    }
+}
+
+impl<S> Drop for NativeRelay<S> {
+    fn drop(&mut self) {
+        self.revoke_admission();
     }
 }
 
@@ -190,11 +332,8 @@ impl<S: Read + Write> NativeRelay<S> {
         connect: impl FnOnce(SocketAddrV4, Duration) -> io::Result<S>,
     ) -> io::Result<()> {
         let (visit, now) = current();
-        let connection = self.active(visit, now)?;
-        let assigned = connection
-            .confirmed_address()
+        let (assigned, endpoint) = self.admission_route(visit, now)?
             .ok_or(io::ErrorKind::NotConnected)?;
-        let endpoint = connection.endpoint();
         if fd < 0
             || source_port == 0
             || *destination.ip() != GAME_SERVICE
@@ -211,7 +350,7 @@ impl<S: Read + Write> NativeRelay<S> {
         let mut remaining = preface.as_slice();
         while !remaining.is_empty() {
             let (visit, now) = current();
-            self.active(visit, now)?;
+            self.admission_route(visit, now)?.ok_or(io::ErrorKind::NotConnected)?;
             match stream.write(remaining) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => remaining = &remaining[n..],
@@ -220,13 +359,13 @@ impl<S: Read + Write> NativeRelay<S> {
             }
         }
         let (visit, now) = current();
-        self.active(visit, now)?;
+        self.admission_route(visit, now)?.ok_or(io::ErrorKind::NotConnected)?;
         self.streams.push((fd, stream));
         Ok(())
     }
 
     fn stream(&mut self, visit: OnlineMode, now: u64, fd: i32) -> io::Result<&mut S> {
-        self.active(visit, now)?;
+        self.admission_route(visit, now)?.ok_or(io::ErrorKind::NotConnected)?;
         self.streams
             .iter_mut()
             .find(|(open, _)| *open == fd)

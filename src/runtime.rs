@@ -113,10 +113,8 @@ fn socket_failure(call: &str, e: io::Error) -> io::Error {
 }
 impl Drop for BoundUdp {
     fn drop(&mut self) {
-        unsafe {
-            if self.0>=0 && close_udp(self.0)<0 {
-                event(&format!("socket_error call=close errno={:?}",errno().raw_os_error()));
-            }
+        if self.0 >= 0 && unsafe { close_udp(self.0) } < 0 {
+            socket_failure("close", errno());
         }
     }
 }
@@ -157,7 +155,17 @@ impl BoundUdp {
     }
 }
 impl BoundUdp {
-    fn write(&mut self,to:SocketAddrV4,bytes:&[u8])->io::Result<usize>{
+    fn write(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
+        self.write_unlogged(to, bytes).map_err(|error| socket_failure("sendto", error))
+    }
+    fn write_packet(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<()> {
+        match self.write_unlogged(to, bytes)? {
+            0 => Ok(()), // Nonblocking UDP. A later control tick retries.
+            n if n == bytes.len() => Ok(()),
+            _ => Err(io::ErrorKind::WriteZero.into()),
+        }
+    }
+    fn write_unlogged(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
         let a = native(to);
         let n = unsafe {
             libc::sendto(
@@ -174,14 +182,17 @@ impl BoundUdp {
             if model::would_block(e.raw_os_error()) {
                 Ok(0)
             } else {
-                Err(socket_failure("sendto", e))
+                Err(e)
             }
         } else {
             UDP_SENT.fetch_add(1,Relaxed);
             Ok(n as usize)
         }
     }
-    fn read(&mut self,wire:&mut [u8])->io::Result<Option<(SocketAddrV4,usize)>>{
+    fn read(&mut self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+        self.read_unlogged(wire).map_err(|error| socket_failure("recvfrom", error))
+    }
+    fn read_unlogged(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
         let mut a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
         let mut len = size_of::<libc::sockaddr_in>() as _;
         let n = unsafe {
@@ -199,7 +210,7 @@ impl BoundUdp {
             return if model::would_block(e.raw_os_error()) {
                 Ok(None)
             } else {
-                Err(socket_failure("recvfrom", e))
+                Err(e)
             };
         }
         UDP_RECEIVED.fetch_add(1,Relaxed);

@@ -1,5 +1,6 @@
 //! The developer visit is selected from SSC on Main. Ordinary Online never arms it.
 mod account;
+mod lease;
 mod provider;
 pub(super) use provider::{opensmash, EntryProvider};
 mod retail_tcp;
@@ -13,9 +14,8 @@ use crate::{
 };
 use std::{
     io,
-    net::SocketAddrV4,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -129,8 +129,8 @@ fn mode(key: u64) -> OnlineMode {
 pub(super) struct Entry<P: EntryProvider = tcp_boundary::Relay> {
     key: u64,
     start: Instant,
-    socket: BoundUdp,
-    local: SocketAddrV4,
+    lease: lease::Lease,
+    socket: Arc<BoundUdp>,
     forward: Option<tcp_boundary::TcpForward<P>>,
     udp: Option<retail_udp::Forward>,
     relay: P,
@@ -141,22 +141,28 @@ impl<P: EntryProvider> Entry<P> {
     pub(super) fn open(generation: u32, open_provider: impl FnOnce(&dyn Fn() -> OnlineMode) -> io::Result<P>) -> io::Result<Self> {
         let key = P::PROFILE.key(generation);
         if !matches!(mode(key), OnlineMode::Internal(_)) { return Err(io::ErrorKind::Interrupted.into()); }
-        let relay = open_provider(&|| mode(key))?;
+        let mut relay = open_provider(&|| mode(key))?;
         if !matches!(mode(key), OnlineMode::Internal(_)) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let socket = BoundUdp::bind_socket(0)?;
-        let local = socket.local_endpoint();
+        let start = Instant::now();
+        // Retain this reference through join so the descriptor closes on the editor.
+        let socket = Arc::new(BoundUdp::bind_socket(0)?);
+        let lease = relay.start_lease(key, start, Arc::clone(&socket))?;
         Ok(Self {
             key,
-            local,
-            start: Instant::now(),
+            start,
+            lease,
             socket,
             relay,
             forward: None,
             udp: None,
             admitted: false,
         })
+    }
+
+    pub(super) fn for_generation(&self, generation: u32) -> bool {
+        self.key == P::PROFILE.key(generation)
     }
 
     pub(super) fn service(&mut self, scratch: &mut [u8]) -> io::Result<Option<&'static str>> {
@@ -170,7 +176,7 @@ impl<P: EntryProvider> Entry<P> {
         if !self.admitted && elapsed >= Duration::from_secs(10) {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        self.relay.poll(current, ms, &mut self.socket, self.local, self.udp.as_mut(), scratch)?;
+        self.lease.check()?;
         let confirmed = self.relay.confirmed(current(), ms)?;
         if confirmed && !self.admitted {
             self.admitted = true;
@@ -190,24 +196,28 @@ impl<P: EntryProvider> Entry<P> {
             self.forward = Some(tcp_boundary::TcpForward::bind(current(), self.relay.gateway())?);
             let address = self.relay.address(current(), ms)?.ok_or(io::ErrorKind::NotConnected)?;
             self.udp = Some(retail_udp::Forward::bind(visit, address)?);
+            self.lease.check()?;
+            if current() != OnlineMode::Internal(visit) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             READY.store(key, Ordering::Release);
+            self.lease.check()?;
             return Ok(Some("Enter internal Online"));
         }
         if let Some(forward) = &mut self.forward {
             forward.service(&mut self.relay, || (current(), self.start.elapsed().as_millis() as u64))?;
         }
         if let Some(forward) = &mut self.udp {
+            self.lease.drain(|route, bytes| forward.deliver(route, bytes));
             let now = self.start.elapsed().as_millis() as u64;
-            forward.service(|route, payload| self.relay.send(current(), now, route, payload, scratch, |to, packet| {
-                if !matches!(native_scope(), account::Scope::Internal(visit) if current() == OnlineMode::Internal(visit)) {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                match self.socket.write(to, packet)? {
-                    0 => Ok(()),
-                    n if n == packet.len() => Ok(()),
-                    _ => Err(io::ErrorKind::WriteZero.into()),
-                }
-            }))?;
+            forward.service(|route, bytes| {
+                self.relay.send(current(), now, route, bytes, scratch, |to, packet| {
+                    if !self.lease.data_ready() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    self.socket.write_packet(to, packet)
+                })
+            })?;
         }
         Ok(None)
     }
@@ -217,6 +227,7 @@ impl<P: EntryProvider> Drop for Entry<P> {
     fn drop(&mut self) {
         let _ = READY.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
         let _ = SELECTED.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
-        if let Some(visit) = NativeProfile::visit(self.key) { account::withdraw(visit); }
+        // Joining waits for the owner to finish withdrawing the matching account.
+        self.lease.stop();
     }
 }

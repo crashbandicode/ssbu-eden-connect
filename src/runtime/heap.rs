@@ -1,5 +1,5 @@
 //! Requested-byte high water for this NRO's Rust allocator. After startup,
-//! the worker and game import callbacks are the module's only entry points.
+//! relay workers are excluded from the game-callback allocation count.
 use skyline::nn;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -10,10 +10,17 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static NONWORKER: AtomicUsize = AtomicUsize::new(0);
 static WORKER: AtomicUsize = AtomicUsize::new(0);
+static LEASE_WORKER: AtomicUsize = AtomicUsize::new(0);
 static ARMED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn identify_worker() {
     WORKER.store(unsafe { nn::os::GetCurrentThread() } as usize, Relaxed);
+}
+/// Visit replacement joins the old lease worker before starting the next.
+pub(super) fn on_lease_worker(run: impl FnOnce()) {
+    LEASE_WORKER.store(unsafe { nn::os::GetCurrentThread() } as usize, Relaxed);
+    run();
+    LEASE_WORKER.store(0, Relaxed);
 }
 pub(super) fn arm() {
     ARMED.store(true, Relaxed);
@@ -30,9 +37,11 @@ fn account(old: usize, new: usize) {
     } else {
         LIVE.fetch_sub(old - new, Relaxed);
     }
-    if ARMED.load(Relaxed) && unsafe { nn::os::GetCurrentThread() } as usize != WORKER.load(Relaxed)
-    {
-        NONWORKER.fetch_add(1, Relaxed);
+    if ARMED.load(Relaxed) {
+        let thread = unsafe { nn::os::GetCurrentThread() } as usize;
+        if thread != WORKER.load(Relaxed) && thread != LEASE_WORKER.load(Relaxed) {
+            NONWORKER.fetch_add(1, Relaxed);
+        }
     }
 }
 

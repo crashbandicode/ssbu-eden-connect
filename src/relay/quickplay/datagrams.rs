@@ -27,20 +27,36 @@ impl<S> NativeRelay<S> {
         scratch: &mut [u8],
         send: impl FnOnce(SocketAddrV4, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        let relay = self.active(visit, now_ms)?;
-        let own = relay
-            .confirmed_address()
+        let (own, endpoint) = self.admission_route(visit, now_ms)?
             .ok_or(io::ErrorKind::NotConnected)?;
+        let peer = *route.to.ip();
+        let known_peer = || {
+            if let Some(relay) = &self.connection {
+                relay.has_peer(peer)
+            } else {
+                self.admission.as_ref().is_some_and(|admission| admission.has_peer(peer))
+            }
+        };
         if *route.from.ip() != own
             || route.from.port() == 0
             || route.to.port() == 0
             || route.broadcast
-            || !(native_service(route.to) || relay.has_peer(*route.to.ip()))
+            || !(native_service(route.to) || known_peer())
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let n = super::super::data(route, payload, scratch).ok_or(io::ErrorKind::InvalidInput)?;
-        send(relay.endpoint(), &scratch[..n])
+        if self.admission.as_ref().is_some_and(|admission| {
+            admission.through_ms.load(std::sync::atomic::Ordering::Acquire) == 0
+        }) {
+            self.retire();
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let result = send(endpoint, &scratch[..n]);
+        if result.is_err() && self.admission.is_some() {
+            self.retire();
+        }
+        result
     }
 
     /// The socket owner uses the original virtual destination port to deliver
