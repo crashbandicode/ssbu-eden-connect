@@ -3,7 +3,7 @@
 use super::{account::Scope, native_scope, tcp_boundary};
 use crate::{imports, relay::quickplay::GAME_SERVICE};
 use skyline::{hooks::{getRegionAddress, InlineCtx, Region}, libc, patching::Patch};
-use std::{net::{Ipv4Addr, SocketAddrV4}, num::NonZeroU32, sync::OnceLock};
+use std::{ffi::CString, net::{Ipv4Addr, SocketAddrV4}, num::NonZeroU32, sync::OnceLock};
 
 const CONNECT: imports::Import = imports::Import {
     plt: 0x39c1270, slot: 0x529f818, symbol: c"_ZN2nn6socket7ConnectEiPK8sockaddrj",
@@ -16,7 +16,7 @@ const AUTH_STATION: &std::ffi::CStr =
     c"prudp:/address=10.13.0.1;port=60000;stream=10;sid=1;type=2";
 type Connect = unsafe extern "C" fn(i32, *const libc::sockaddr_in, u32) -> i32;
 type Resolve = unsafe extern "C" fn(*const i8, *const i8, *const std::ffi::c_void, *mut *mut std::ffi::c_void) -> i32;
-struct Retail { connect: Connect, resolve: Resolve, base: usize }
+struct Retail { connect: Connect, resolve: Resolve, base: usize, auth_host: CString }
 static RETAIL: OnceLock<Retail> = OnceLock::new();
 
 unsafe extern "C" {
@@ -28,6 +28,15 @@ unsafe extern "C" {
     fn get_errno() -> i32;
     #[link_name="_ZN2nn6socket12SetLastErrnoEi"]
     fn set_errno(error: i32);
+}
+
+// The auth job copies this hostname into its resolver before starting the worker.
+#[skyline::hook(offset=0x23d408, inline)]
+unsafe fn auth_host(ctx: &mut InlineCtx) {
+    if !matches!(native_scope(), Scope::Internal(_)) { return; }
+    if let Some(retail) = RETAIL.get() {
+        ctx.registers[1].set_x(retail.auth_host.as_ptr() as u64);
+    }
 }
 
 #[skyline::hook(offset=0x23df3c, inline)]
@@ -145,7 +154,8 @@ pub(super) fn install() -> bool {
     }) { return false; }
     let Ok((sdk, previous)) = imports::qualify(&CONNECT) else { return false };
     let Ok((resolver, previous_resolver)) = imports::qualify(&RESOLVER) else { return false };
-    if RETAIL.set(Retail { resolve: unsafe { std::mem::transmute::<usize, Resolve>(resolver) }, connect: unsafe { std::mem::transmute::<usize, Connect>(sdk) }, base }).is_err() {
+    let Ok(fixture_hostname) = CString::new(GAME_SERVICE.to_string()) else { return false };
+    if RETAIL.set(Retail { auth_host: fixture_hostname, resolve: unsafe { std::mem::transmute::<usize, Resolve>(resolver) }, connect: unsafe { std::mem::transmute::<usize, Connect>(sdk) }, base }).is_err() {
         return false;
     }
     if unsafe { ((base + CONNECT.slot) as *const usize).read_volatile() } != previous
@@ -159,11 +169,12 @@ pub(super) fn install() -> bool {
         }
         return false;
     }
-    skyline::install_hooks!(auth_station, station_address);
+    skyline::install_hooks!(auth_host, auth_station, station_address);
     true
 }
 
 const WINDOWS: &[(usize, u32)] = &[
+    (0x23d408, 0xeaa0fac2),
     (0x23df3c, 0x8a6c49a2),
     (0x1f3450, 0x0f675dfd),
     (0x1bdbc8, 0x7c138006),
