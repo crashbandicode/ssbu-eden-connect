@@ -713,8 +713,7 @@ fn install() {
     let _ = fs::create_dir_all(DIR);
     let boot = quickplay::boot();
     // Automation may also run on a stock Online boot without arming private hooks.
-    let automation = boot == crate::relay::quickplay::profile::Boot::Isolated
-        || entry_exists(c"sd:/ultimate/smash-switch-connect/developer-automation").unwrap_or(false);
+    let automation = entry_exists(c"sd:/ultimate/smash-switch-connect/developer-automation").unwrap_or(false);
     FILE_AUTOMATION.store(automation, Relaxed);
     if let Err(message) = supported_install() {
         event(message);
