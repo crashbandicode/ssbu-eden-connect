@@ -161,6 +161,7 @@ impl Attempt {
     }
 
     pub(crate) fn launcher_return(&self, raw: &[u8]) -> io::Result<Scratch> {
+        let raw = raw.trim_ascii();
         if raw.len() > HEAD_LIMIT {
             return Err(invalid());
         }

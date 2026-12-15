@@ -391,3 +391,12 @@ fn online_ticket_renewal_publishes_rotation_before_ticket_and_preserves_owner() 
     assert_eq!(login.ticket_for(v).unwrap().wire(), b"synthetic|User|500|210.signed");
     login.refresh_lobby(62, 221, KEY, |_,_| panic!("valid cached grant"), |_| panic!("unneeded rotation")).unwrap();
 }
+
+
+#[test]
+fn pasted_callback_trims_outer_whitespace_and_preserves_the_encoded_value() {
+    let a = Login::default().begin(visit(1), 53211, [7;24]).unwrap();
+    let pasted = format!(" \t{}\r\n", target(&a));
+    assert_eq!(a.launcher_return(pasted.as_bytes()).unwrap().bytes(), b"x+y=z");
+    assert!(a.launcher_return(pasted.replace(a.state(), "wrong").as_bytes()).is_err());
+}

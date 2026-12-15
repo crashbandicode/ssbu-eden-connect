@@ -400,7 +400,7 @@ fn file_handoff(a: &https::login::Attempt, budget:&Attempt, launch:&Scratch) -> 
     loop {
         budget.check()?;
         if Path::new(RETURN).try_exists()? {
-            let result=Scratch::read_limited(&mut File::open(RETURN)?,https::HEAD_LIMIT+1);
+            let result=Scratch::read_limited(&mut File::open(RETURN)?,https::HEAD_LIMIT+64);
             remove(RETURN)?;
             budget.check()?;
             return a.launcher_return(result?.bytes());
