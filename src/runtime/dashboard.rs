@@ -457,7 +457,7 @@ unsafe fn eden_connect_waiting_archive(ctx:&skyline::hooks::InlineCtx) {
     let base=getRegionAddress(Region::Text) as usize;
     if ctx.registers[30].x() as usize != base+0x3774740 {return;}
     let size=ctx.registers[23].x() as usize;
-    if !matches!(size,1_284_116|1_836_932){return;}
+    if !matches!(size,1_284_116|1_836_932|1_914_756){return;}
     let Some(archive)=ptr(ctx.registers[22].x() as usize,0x168) else{return;};
     crate::dashboard_layout::add_waiting_status(std::slice::from_raw_parts_mut(archive as *mut u8,size));
 }
