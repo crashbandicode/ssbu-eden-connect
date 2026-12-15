@@ -19,6 +19,9 @@ pub(super) const LOGIN_JOB_DROP: usize = 0x370fa20;
 pub(super) const LOGIN_JOB_DELETE: usize = 0x370fac0;
 pub(super) const LOGIN_ACCOUNT: usize = 0x370ff20;
 pub(super) const LOGIN_ARGUMENTS: usize = 0x37105d4;
+pub(super) const UTILITY_COUNTRY_READY: usize = 0x170ba0c;
+pub(super) const UTILITY_COUNTRY_WORK: usize = 0x17382a0;
+const UTILITY_COUNTRY_REQUEST: usize = 0x1738408;
 const LOGIN_JOB_VTABLE: usize = 0x523c238;
 const LOGIN_NEX: usize = 0x3710260;
 const NEX_WORKER: usize = 0x249cd0;
@@ -66,6 +69,14 @@ const WINDOWS: &[(usize, u32)] = &[
     (LOGIN_ACCOUNT, 0x61957c5b),
     (LOGIN_NEX, 0x76d9a98a),
     (LOGIN_ARGUMENTS, 0xc9d1b822),
+    (0x170b854, 0xe6684645),
+    (UTILITY_COUNTRY_READY, 0x2599196a),
+    (0x17380d0, 0xa6a2dd80),
+    (UTILITY_COUNTRY_WORK, 0xaec493c1),
+    (UTILITY_COUNTRY_REQUEST, 0xad7c5177),
+    (0x173844c, 0xd0c151f3),
+    (0x17384cc, 0x81781cb9),
+    (0x1738540, 0xf878c7b6),
     (0x247fb0, 0xae6b95d3),
     (0x2479b4, 0x3fe3c0cc),
     (0x247e44, 0xca4ce59b),
@@ -142,6 +153,10 @@ impl RetailAccount {
 
     pub(super) fn login_nex(&self) -> unsafe extern "C" fn(*mut u8) -> u32 {
         unsafe { mem::transmute(self.base + LOGIN_NEX) }
+    }
+
+    pub(super) fn utility_country_request(&self) -> usize {
+        self.base + UTILITY_COUNTRY_REQUEST
     }
 
     /// Replace the account task stored from x9 at APP_PREFLIGHT_STORE. The

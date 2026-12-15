@@ -5,7 +5,7 @@ use super::{
         APP_PREFLIGHT_STORE, ENSURE_WITH_ACCOUNT, INFO_WITH_ACCOUNT, LOAD_WITH_PENDING_CONTEXT,
         LOGIN_ACCOUNT, LOGIN_ARGUMENTS, LOGIN_JOB_DELETE, LOGIN_JOB_DROP, LOGIN_JOB_STORE,
         NEX_SCHEDULE, NEX_WORKER_SLOT, REQUEST_WITH_ACCOUNT, REQUEST_WITH_PENDING_CONTEXT,
-        RetailAccount, SAVE_PROFILE_CHECK,
+        RetailAccount, SAVE_PROFILE_CHECK, UTILITY_COUNTRY_READY, UTILITY_COUNTRY_WORK,
     },
 };
 use crate::https::Visit;
@@ -324,6 +324,105 @@ unsafe fn login_arguments(ctx: &mut InlineCtx) {
     }
 }
 
+const UTILITY_FAILED: u32 = 2;
+
+struct UtilityJob {
+    task: usize,
+    serial: u32,
+    visit: Visit,
+}
+
+static UTILITY_JOB: Mutex<Option<UtilityJob>> = Mutex::new(None);
+
+// The variant-0 queue node embeds TaskUtility at +0x10. Bind the worker just
+// before the native mutex-protected runnable store on this connection path.
+#[skyline::hook(offset = UTILITY_COUNTRY_READY, inline)]
+unsafe fn utility_country_ready(ctx: &mut InlineCtx) {
+    let Scope::Internal(visit) = super::super::native_scope() else {
+        return;
+    };
+    let node = ctx.registers[21].x() as *const u8;
+    let task = unsafe { node.add(0x10) };
+    let serial = unsafe { task.add(0x18).cast::<u32>().read() };
+    if let Ok(mut binding) = UTILITY_JOB.try_lock() {
+        *binding = Some(UtilityJob {
+            task: task as usize,
+            serial,
+            visit,
+        });
+    }
+}
+
+fn take_utility_visit(task: *mut u8, serial: u32) -> Option<Visit> {
+    let mut binding = UTILITY_JOB.try_lock().ok()?;
+    if binding
+        .as_ref()
+        .is_some_and(|job| job.task == task as usize && job.serial == serial)
+    {
+        binding.take().map(|job| job.visit)
+    } else {
+        None
+    }
+}
+
+#[skyline::hook(offset = UTILITY_COUNTRY_WORK)]
+unsafe fn utility_country(task: *mut u8, utility: *const u8) -> u32 {
+    let visit = match super::super::native_scope() {
+        Scope::Stock => return unsafe { original!()(task, utility) },
+        Scope::Internal(visit) => visit,
+        Scope::Closed => return UTILITY_FAILED,
+    };
+    let Some(retail) = RETAIL.get() else {
+        return UTILITY_FAILED;
+    };
+    let serial = unsafe { task.add(0x18).cast::<u32>().read() };
+    if take_utility_visit(task, serial) != Some(visit) {
+        return UTILITY_FAILED;
+    }
+    let Route::Fixture(country) = PROVIDER.utility_country(visit) else {
+        return UTILITY_FAILED;
+    };
+    if !matches!(super::super::native_scope(), Scope::Internal(current) if current == visit) {
+        return UTILITY_FAILED;
+    }
+
+    // The retail continuation copies the local country before submitting
+    // Utility method 9 and handles the request result in its own worker.
+    unsafe {
+        utility_with_country(
+            task,
+            utility,
+            country.as_ptr(),
+            retail.utility_country_request(),
+        )
+    }
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn utility_with_country(
+    _task: *mut u8,
+    _utility: *const u8,
+    _country: *const u8,
+    _request: usize,
+) -> u32 {
+    // Reproduce the frame of the qualified variant-0 worker. The request
+    // continuation expects the job in x19, the holder in x20 and country in x0.
+    core::arch::naked_asm!(
+        "sub sp, sp, #0xf0",
+        "str x27, [sp, #0x90]",
+        "stp x26, x25, [sp, #0xa0]",
+        "stp x24, x23, [sp, #0xb0]",
+        "stp x22, x21, [sp, #0xc0]",
+        "stp x20, x19, [sp, #0xd0]",
+        "stp x29, x30, [sp, #0xe0]",
+        "add x29, sp, #0xe0",
+        "mov x19, x0",
+        "mov x20, x1",
+        "mov x0, x2",
+        "br x3",
+    );
+}
+
 pub(in crate::runtime::quickplay) fn install() -> bool {
     *BOUNDARY.get_or_init(|| {
         let mut version = skyline::nn::oe::DisplayVersion { name: [0; 16] };
@@ -370,7 +469,9 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
             login_job_drop,
             login_job_delete,
             login_account,
-            login_arguments
+            login_arguments,
+            utility_country_ready,
+            utility_country
         );
         true
     })
@@ -378,9 +479,10 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
 
 pub(in crate::runtime::quickplay) fn publish(
     visit: Visit,
+    country: Option<[u8; 4]>,
     fill: impl FnOnce(&mut [u8], &mut usize, &mut [u8; 8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    PROVIDER.publish(visit, fill)
+    PROVIDER.publish(visit, country, fill)
 }
 
 pub(in crate::runtime::quickplay) fn withdraw(visit: Visit) -> bool {

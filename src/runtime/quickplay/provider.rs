@@ -85,7 +85,8 @@ impl EntryProvider for tcp_boundary::Relay {
 
     fn publish_identity(&mut self, visit: Visit, ms: u64) -> io::Result<()> {
         let mode = OnlineMode::Internal(visit);
-        account::publish(visit, |cache, length, id| {
+        // This isolated provider models the stock Utility 110/9 input.
+        account::publish(visit, Some(*b"US\0\0"), |cache, length, id| {
             self.load_account_cache(mode, ms, cache, length)?;
             self.load_account_id(mode, ms, id)
         })

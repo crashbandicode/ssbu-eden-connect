@@ -24,11 +24,15 @@ struct Fixture {
     cache: [u8; CACHE_CAPACITY],
     length: usize,
     id: u64,
+    country: Option<[u8; 4]>,
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
         crate::https::wipe(&mut self.cache);
+        if let Some(country) = &mut self.country {
+            crate::https::wipe(country);
+        }
         unsafe { std::ptr::write_volatile(&mut self.id, 0) };
     }
 }
@@ -36,6 +40,7 @@ impl Drop for Fixture {
 impl Fixture {
     fn load(
         visit: Visit,
+        country: Option<[u8; 4]>,
         fill: impl FnOnce(&mut [u8], &mut usize, &mut [u8; 8]) -> io::Result<()>,
     ) -> io::Result<Self> {
         let mut fixture = Self {
@@ -43,6 +48,7 @@ impl Fixture {
             cache: [0; CACHE_CAPACITY],
             length: 0,
             id: 0,
+            country,
         };
         let mut id = [0; 8];
         let filled = fill(&mut fixture.cache, &mut fixture.length, &mut id);
@@ -83,10 +89,11 @@ impl Provider {
     pub(super) fn publish(
         &self,
         visit: Visit,
+        country: Option<[u8; 4]>,
         fill: impl FnOnce(&mut [u8], &mut usize, &mut [u8; 8]) -> io::Result<()>,
     ) -> io::Result<()> {
         let store = self.store(visit).ok_or(io::ErrorKind::InvalidInput)?;
-        let next = Fixture::load(visit, fill);
+        let next = Fixture::load(visit, country, fill);
         let mut current = store.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
         match next {
             Ok(fixture) => {
@@ -148,6 +155,15 @@ impl Provider {
         })
     }
 
+    fn utility_country(&self, visit: Visit) -> Route<[u8; 4]> {
+        if NativeProfile::from_key(visit.admission.get()) != Some(NativeProfile::OpenSmash) {
+            return Route::Closed;
+        }
+        self.access(Scope::Internal(visit), |fixture| {
+            fixture.country.map_or(Route::Closed, Route::Fixture)
+        })
+    }
+
     fn load_outputs(&self, scope: Scope, output: &mut [u8], length: &mut usize) -> Route<u64> {
         self.access(scope, |fixture| {
             let Some(dest) = output.get_mut(..=fixture.length) else {
@@ -190,6 +206,7 @@ mod tests {
             cache: token,
             length: 3,
             id: 0xff00_0102_0304_0506,
+            country: None,
         });
 
         let mut available = false;
@@ -269,19 +286,31 @@ mod tests {
         };
         for (visit, label, user_id) in [(opensmash, b"room", 1u64), (arena, b"rank", 2u64)] {
             provider
-                .publish(visit, |cache, length, id| {
-                    cache[..4].copy_from_slice(label);
-                    *length = 4;
-                    *id = user_id.to_le_bytes();
-                    Ok(())
-                })
+                .publish(
+                    visit,
+                    (visit == opensmash).then_some(*b"US\0\0"),
+                    |cache, length, id| {
+                        cache[..4].copy_from_slice(label);
+                        *length = 4;
+                        *id = user_id.to_le_bytes();
+                        Ok(())
+                    },
+                )
                 .unwrap();
         }
         assert!(
             provider
-                .publish(unknown, |_, _, _| panic!("foreign domain was loaded"))
+                .publish(unknown, None, |_, _, _| panic!("foreign domain was loaded"))
                 .is_err()
         );
+
+        assert_eq!(
+            provider.utility_country(opensmash),
+            Route::Fixture(*b"US\0\0")
+        );
+        assert_eq!(provider.utility_country(visit(4)), Route::Closed);
+        assert_eq!(provider.utility_country(arena), Route::Closed);
+        assert_eq!(provider.utility_country(unknown), Route::Closed);
 
         let mut cache = [0xa5; 6];
         let mut length = 9;
@@ -313,7 +342,7 @@ mod tests {
         // An invalid C string revokes this visit only.
         assert!(
             provider
-                .publish(arena, |cache, length, _| {
+                .publish(arena, None, |cache, length, _| {
                     cache[..5].copy_from_slice(b"r\0nk\0");
                     *length = 4;
                     Ok(())
@@ -330,5 +359,7 @@ mod tests {
             Route::Fixture(1)
         );
         assert_eq!((&cache, length), (b"room\0\xa5", 4));
+        assert!(provider.withdraw(opensmash));
+        assert_eq!(provider.utility_country(opensmash), Route::Closed);
     }
 }
