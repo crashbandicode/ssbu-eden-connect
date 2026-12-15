@@ -1,0 +1,594 @@
+use super::*;
+use std::{
+    cell::Cell,
+    io::Cursor,
+    net::{TcpListener, TcpStream},
+    num::NonZeroU64,
+    thread,
+};
+
+fn config() -> Vec<u8> {
+    let synthetic = Ipv4Addr::new(172, 22, 99, 77);
+    format!(r#"{{"service":"opensmash-internal-v060","host":"{synthetic}","port":39421,"code":"SeatPairCaseSensitive"}}"#).into_bytes()
+}
+
+fn visit(admission: u64) -> Visit {
+    Visit {
+        scene: NonZeroU64::new(1).unwrap(),
+        admission: NonZeroU64::new(admission).unwrap(),
+    }
+}
+
+fn endpoint() -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::new(172, 22, 99, 77), official::PORT)
+}
+
+fn session<S>() -> NativeRelay<S> {
+    InternalService::parse(&config())
+        .unwrap()
+        .begin(
+            OnlineMode::Internal(visit(2)),
+            [3; 8],
+            super::super::name("test"),
+            &[(0x01020304, "Mod")],
+        )
+        .unwrap()
+}
+
+fn welcome<S>(relay: &mut NativeRelay<S>) {
+    let configured = relay.connection.as_ref().unwrap().endpoint();
+    let current = OnlineMode::Internal(visit(2));
+    let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1234);
+    relay
+        .tick(current, 0, local, |to, bytes| {
+            assert_eq!(to, configured);
+            assert_eq!(&bytes[4..12], &[3; 8]);
+            assert_eq!(&bytes[12..33], b"SeatPairCaseSensitive");
+            assert!(bytes[33..44].iter().all(|&b| b == 0));
+            assert_eq!(
+                &bytes[116..],
+                b"WS\0\0\0\x01\x01\x01\x02\x03\x04\x03ModCV\0\x02"
+            );
+            Ok(())
+        })
+        .unwrap();
+    let mut packet = vec![0; 62];
+    packet[..4].copy_from_slice(b"SN\x02\x02");
+    packet[4..12].fill(3);
+    packet[12..16].copy_from_slice(&[10, 13, 0, 5]);
+    packet[16..24].fill(17);
+    packet[24..26].copy_from_slice(&[1, 1]);
+    packet[26..30].copy_from_slice(&[10, 13, 0, 5]);
+    relay.receive(current, 1, configured, &packet).unwrap();
+    relay
+        .tick(current, 2, local, |to, ping| {
+            assert_eq!(to, configured);
+            assert_eq!(&ping[20..28], &[17; 8]);
+            assert_eq!(&ping[12..20], &2u64.to_be_bytes());
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn confirm<S>(relay: &mut NativeRelay<S>) {
+    let configured = relay.connection.as_ref().unwrap().endpoint();
+    let mut pong = [0; 17];
+    pong[..4].copy_from_slice(b"SN\x02\x05");
+    pong[4..12].copy_from_slice(&2u64.to_be_bytes());
+    pong[16] = 1;
+    relay
+        .receive(OnlineMode::Internal(visit(2)), 3, configured, &pong)
+        .unwrap();
+}
+
+#[test]
+fn split_outer_mirrors_only_accepted_pong_freshness() {
+    let current = OnlineMode::Internal(visit(2));
+    let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1234);
+    let mut editor = session::<()>();
+    let mut outer = editor.split_outer().unwrap();
+    assert!(editor.split_outer().is_err());
+    assert_eq!(outer.next_control_ms(current, 0).unwrap(), 0);
+    welcome(&mut outer);
+    assert!(!editor.confirmed(current, 2).unwrap());
+    confirm(&mut outer);
+    assert_eq!(outer.next_control_ms(current, 3).unwrap(), 1_002);
+
+    outer.tick(current, 1_002, local, |_, _| Ok(())).unwrap();
+    let mut pong = [0; 17];
+    pong[..4].copy_from_slice(b"SN\x02\x05");
+    pong[4..12].copy_from_slice(&1_002u64.to_be_bytes());
+    pong[16] = 1;
+    let endpoint = outer.connection.as_ref().unwrap().endpoint();
+    outer.receive(current, 1_003, endpoint, &pong).unwrap();
+    outer.tick(current, 2_002, local, |_, _| Ok(())).unwrap();
+    pong[4..12].copy_from_slice(&2_002u64.to_be_bytes());
+    let foreign = SocketAddrV4::new(*endpoint.ip(), endpoint.port() + 1);
+    outer.receive(current, 2_003, foreign, &pong).unwrap();
+
+    assert!(editor.confirmed(current, 11_003).unwrap());
+    assert_eq!(editor.confirmed(current, 11_004).unwrap_err().kind(), io::ErrorKind::NotConnected);
+    assert_eq!(outer.next_control_ms(current, 11_004).unwrap_err().kind(), io::ErrorKind::NotConnected);
+}
+
+#[test]
+fn split_outer_rejects_stale_generation_and_cannot_reopen() {
+    let mut editor = session::<()>();
+    let mut outer = editor.split_outer().unwrap();
+    welcome(&mut outer);
+    confirm(&mut outer);
+
+    assert!(editor.confirmed(OnlineMode::Internal(visit(3)), 4).is_err());
+    assert!(outer.confirmed(OnlineMode::Internal(visit(2)), 4).is_err());
+    assert!(outer.split_outer().is_err());
+    assert!(editor.split_outer().is_err());
+}
+
+#[test]
+fn split_outer_authorizes_detached_stream_then_revokes_on_close() {
+    let current = OnlineMode::Internal(visit(2));
+    let destination = SocketAddrV4::new(GAME_SERVICE, 60001);
+    let mut editor = session::<Cursor<Vec<u8>>>();
+    let mut outer = editor.split_outer().unwrap();
+
+    assert!(editor.open_stream(7, 10432, destination, || (current, 0), |_, _| {
+        panic!("connect before a confirmed PONG")
+    }).is_err());
+    welcome(&mut outer);
+    confirm(&mut outer);
+
+    let endpoint = outer.connection.as_ref().unwrap().endpoint();
+    editor.open_stream(7, 10432, destination, || (current, 4), |to, _| {
+        assert_eq!(to, endpoint);
+        Ok(Cursor::new(Vec::new()))
+    }).unwrap();
+    assert_eq!(
+        editor.streams[0].1.get_ref(),
+        b"SSBUNEX1\x0a\x0d\0\x05\x28\xc0\xea\x61",
+    );
+    assert_eq!(editor.write(current, 5, 7, b"native").unwrap(), 6);
+    outer.close_outer();
+    assert_eq!(editor.write(current, 5, 7, b"native").unwrap_err().kind(), io::ErrorKind::NotConnected);
+    assert!(editor.streams.is_empty());
+}
+
+#[test]
+fn split_editor_datagrams_follow_checked_wire_membership() {
+    let current = OnlineMode::Internal(visit(2));
+    let mut editor = session::<()>();
+    let mut outer = editor.split_outer().unwrap();
+    welcome(&mut outer);
+    confirm(&mut outer);
+
+    let endpoint = outer.connection.as_ref().unwrap().endpoint();
+    let stranger = SocketAddrV4::new(*endpoint.ip(), endpoint.port() + 1);
+    let own = Ipv4Addr::new(10, 13, 0, 5);
+    let peer = Ipv4Addr::new(10, 13, 2, 8);
+    let route = crate::proxy::Route {
+        from: SocketAddrV4::new(own, 1234),
+        to: SocketAddrV4::new(peer, 4321),
+        broadcast: false,
+    };
+    let mut members = [0; 41];
+    members[..5].copy_from_slice(b"SN\x02\x07\x01");
+    members[5..9].copy_from_slice(&peer.octets());
+    let empty = b"SN\x02\x07\0";
+    let mut scratch = [0; 128];
+    let reject = |editor: &mut NativeRelay<()>, scratch: &mut [u8], now, route| {
+        editor.send_datagram(current, now, route, b"Pia", scratch, |_, _| panic!("invalid DATA sent"))
+            .unwrap_err().kind()
+    };
+    outer.receive(current, 4, stranger, &members).unwrap();
+    assert_eq!(reject(&mut editor, &mut scratch, 4, route), io::ErrorKind::InvalidInput);
+
+    outer.receive(current, 5, endpoint, &members).unwrap();
+    outer.receive(current, 6, stranger, empty).unwrap();
+    let mut wire = Vec::new();
+    let mut record = |to, packet: &[u8]| {
+        assert_eq!(to, endpoint);
+        wire.push(packet.to_vec());
+        Ok(())
+    };
+    editor.send_datagram(current, 6, route, b"Pia", &mut scratch, &mut record).unwrap();
+    outer.send_datagram(current, 6, route, b"Pia", &mut scratch, &mut record).unwrap();
+    assert_eq!(wire.len(), 2);
+    assert_eq!(wire[0], wire[1]);
+    assert_eq!(super::super::read_data(&wire[0]).unwrap().1, b"Pia");
+
+    let wrong_source = crate::proxy::Route { from: SocketAddrV4::new(peer, 1234), ..route };
+    assert_eq!(reject(&mut editor, &mut scratch, 6, wrong_source), io::ErrorKind::InvalidInput);
+    outer.receive(current, 7, endpoint, empty).unwrap();
+    assert_eq!(reject(&mut editor, &mut scratch, 7, route), io::ErrorKind::InvalidInput);
+
+    let nat = crate::proxy::Route { to: SocketAddrV4::new(GAME_SERVICE, 10025), ..route };
+    editor.send_datagram(current, 7, nat, b"Pia", &mut scratch, |to, _| {
+        assert_eq!(to, endpoint);
+        Ok(())
+    }).unwrap();
+    assert_eq!(reject(&mut editor, &mut scratch, 10_004, nat), io::ErrorKind::NotConnected);
+}
+
+#[test]
+fn split_outer_retires_editor_on_a_control_send_error() {
+    let current = OnlineMode::Internal(visit(2));
+    let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1234);
+    let mut editor = session::<()>();
+    let mut outer = editor.split_outer().unwrap();
+    welcome(&mut outer);
+    confirm(&mut outer);
+
+    assert!(outer.tick(current, 1_002, local, |_, _| Err(io::ErrorKind::BrokenPipe.into())).is_err());
+    assert!(editor.confirmed(current, 1_002).is_err());
+}
+
+#[test]
+fn invalid_config_cannot_construct_an_internal_session() {
+    let good = String::from_utf8(config()).unwrap();
+    let ip = endpoint().ip().to_string();
+    for wrong in [
+        String::new(),
+        good.replace("opensmash-internal-v060", "official"),
+        good.replace(&ip, "test.invalid"),
+        good.replace(&ip, &Ipv4Addr::BROADCAST.to_string()),
+        good.replace("39421", "0"),
+        good.replace("39421", "65536"),
+        good.replace("SeatPairCaseSensitive", "smash"),
+        good.replace("SeatPairCaseSensitive", ""),
+        good.replace("\"service\"", "\"service\":\"duplicate\",\"service\""),
+    ] {
+        assert!(InternalService::parse(wrong.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn private_listener_uses_its_configured_port_for_admission_and_heartbeat() {
+    let port = official::PORT + 1;
+    let bytes = String::from_utf8(config()).unwrap().replace("39421", &port.to_string());
+    let mode = OnlineMode::Internal(visit(2));
+    let mut relay = InternalService::parse(bytes.as_bytes()).unwrap()
+        .begin::<()>(mode, [3; 8], super::super::name("test"), &[(0x01020304, "Mod")]).unwrap();
+    assert_eq!(relay.connection.as_ref().unwrap().endpoint().port(), port);
+    welcome(&mut relay);
+    let mut pong = [0; 17];
+    pong[..4].copy_from_slice(b"SN\x02\x05");
+    pong[4..12].copy_from_slice(&2u64.to_be_bytes());
+    pong[16] = 1;
+    relay.receive(mode, 3, endpoint(), &pong).unwrap();
+    assert!(!relay.confirmed(mode, 3).unwrap());
+    confirm(&mut relay);
+    assert!(relay.confirmed(mode, 3).unwrap());
+}
+
+#[test]
+fn internal_bootstrap_binds_udp_and_both_native_streams() {
+    let mut relay = session::<TcpStream>();
+    let current = || (OnlineMode::Internal(visit(2)), 3);
+    let auth = SocketAddrV4::new(GAME_SERVICE, 60000);
+    let refused = |_, _| -> io::Result<TcpStream> { panic!("unauthorized TCP connect") };
+    assert!(relay.open_stream(8, 4321, auth, current, refused).is_err());
+    welcome(&mut relay);
+    assert!(relay.open_stream(8, 4321, auth, current, refused).is_err());
+    confirm(&mut relay);
+    for target in [endpoint(), SocketAddrV4::new(GAME_SERVICE, 80)] {
+        assert!(relay
+            .open_stream(8, 4321, target, current, refused)
+            .is_err());
+    }
+
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let fixture_address = socket.local_addr().unwrap();
+    let peer = thread::spawn(move || {
+        for port in [60000u16, 60001] {
+            let (mut client, _) = socket.accept().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut input = [0; 20];
+            client.read_exact(&mut input).unwrap();
+            assert_eq!(&input[..8], b"SSBUNEX1");
+            assert_eq!(&input[8..12], &[10, 13, 0, 5]);
+            assert_eq!(&input[12..14], &4321u16.to_be_bytes());
+            assert_eq!(&input[14..16], &port.to_be_bytes());
+            assert_eq!(&input[16..], b"game");
+            client.write_all(b"native").unwrap();
+        }
+    });
+    for (fd, port) in [(8, 60000), (9, 60001)] {
+        relay
+            .open_stream(
+                fd,
+                4321,
+                SocketAddrV4::new(GAME_SERVICE, port),
+                current,
+                |to, timeout| {
+                    assert_eq!(to, endpoint());
+                    let stream = TcpStream::connect_timeout(&fixture_address, timeout)?;
+                    stream.set_read_timeout(Some(timeout))?;
+                    Ok(stream)
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            relay
+                .write(OnlineMode::Internal(visit(2)), 4, fd, b"game")
+                .unwrap(),
+            4
+        );
+        let mut response = [0; 6];
+        let mut filled = 0;
+        while filled < response.len() {
+            let n = relay
+                .read(
+                    OnlineMode::Internal(visit(2)),
+                    4,
+                    fd,
+                    &mut response[filled..],
+                )
+                .unwrap();
+            assert_ne!(n, 0);
+            filled += n;
+        }
+        assert_eq!(&response, b"native");
+        relay.close_stream(fd);
+        assert!(relay
+            .write(OnlineMode::Internal(visit(2)), 4, fd, b"x")
+            .is_err());
+    }
+    peer.join().unwrap();
+}
+
+#[test]
+fn retired_admission_cannot_write_or_reopen_a_tunnel() {
+    let target = SocketAddrV4::new(GAME_SERVICE, 60000);
+    for (new_visit, now) in [
+        (OnlineMode::Closed, 4),
+        (OnlineMode::Nintendo, 4),
+        (OnlineMode::OfficialRooms(visit(2)), 4),
+        (OnlineMode::Internal(visit(3)), 4),
+        (OnlineMode::Internal(visit(2)), 10_004),
+    ] {
+        let mut relay = session::<Cursor<Vec<u8>>>();
+        welcome(&mut relay);
+        confirm(&mut relay);
+        relay
+            .open_stream(
+                1,
+                4321,
+                target,
+                || (OnlineMode::Internal(visit(2)), 4),
+                |_, _| Ok(Cursor::new(Vec::new())),
+            )
+            .unwrap();
+        assert!(relay.write(new_visit, now, 1, b"stale").is_err());
+        assert!(relay.streams.is_empty());
+        assert!(relay
+            .open_stream(
+                2,
+                4322,
+                target,
+                || (OnlineMode::Internal(visit(2)), now),
+                |_, _| panic!("retired visit connected")
+            )
+            .is_err());
+    }
+    let mut relay = session::<Cursor<Vec<u8>>>();
+    welcome(&mut relay);
+    confirm(&mut relay);
+    let owner = Cell::new(OnlineMode::Internal(visit(2)));
+    assert!(relay
+        .open_stream(
+            3,
+            4321,
+            target,
+            || (owner.get(), 4),
+            |_, _| {
+                owner.set(OnlineMode::Closed);
+                Ok(Cursor::new(Vec::new()))
+            }
+        )
+        .is_err());
+    assert!(relay.streams.is_empty());
+}
+
+#[test]
+fn pia_datagrams_preserve_endpoints_and_retire_with_membership() {
+    use crate::proxy::Route;
+    let mut relay = session::<Cursor<Vec<u8>>>();
+    welcome(&mut relay);
+    confirm(&mut relay);
+    let mode = OnlineMode::Internal(visit(2));
+    let own = SocketAddrV4::new(Ipv4Addr::new(10, 13, 0, 5), 24567);
+    let peer = SocketAddrV4::new(Ipv4Addr::new(10, 13, 0, 6), 24568);
+    let nat = SocketAddrV4::new(GAME_SERVICE, 10025);
+    let mut scratch = [0; 64];
+    let route = |from, to| Route {
+        from,
+        to,
+        broadcast: false,
+    };
+    let mut members = vec![0; 41];
+    members[..5].copy_from_slice(b"SN\x02\x07\x01");
+    members[5..9].copy_from_slice(&peer.ip().octets());
+    let already_sent =
+        |_: SocketAddrV4, _: &[u8]| -> io::Result<()> { panic!("unexpected UDP write") };
+    assert!(relay
+        .send_datagram(
+            mode,
+            4,
+            route(own, peer),
+            b"data",
+            &mut scratch,
+            already_sent
+        )
+        .is_err());
+    relay.receive(mode, 4, endpoint(), &members).unwrap();
+    for target in [nat, peer] {
+        relay
+            .send_datagram(
+                mode,
+                5,
+                route(own, target),
+                b"data",
+                &mut scratch,
+                |physical, wire| {
+                    assert_eq!(physical, endpoint());
+                    assert_eq!(
+                        super::super::read_data(wire),
+                        Some((route(own, target), &b"data"[..]))
+                    );
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+    assert!(relay
+        .send_datagram(mode, 5, route(peer, nat), b"x", &mut scratch, already_sent)
+        .is_err());
+    let alt_nat = SocketAddrV4::new(Ipv4Addr::new(10, 13, 255, 254), 10125);
+    for from in [peer, alt_nat] {
+        let n = super::super::data(route(from, own), b"reply", &mut scratch).unwrap();
+        assert_eq!(
+            relay.receive_datagram(mode, 6, endpoint(), &scratch[..n]),
+            Some((route(from, own), &b"reply"[..]))
+        );
+        assert!(relay
+            .receive_datagram(mode, 6, peer, &scratch[..n])
+            .is_none());
+    }
+    relay
+        .receive(mode, 7, endpoint(), b"SN\x02\x07\x00")
+        .unwrap();
+    assert!(relay
+        .send_datagram(mode, 8, route(own, peer), b"x", &mut scratch, already_sent)
+        .is_err());
+    assert!(relay
+        .send_datagram(
+            OnlineMode::Nintendo,
+            8,
+            route(own, nat),
+            b"x",
+            &mut scratch,
+            already_sent
+        )
+        .is_err());
+}
+
+#[test]
+fn developer_selection_requires_current_visit_and_measured_vector() {
+    fn read_config(
+        config: Vec<u8>,
+        mode: impl Fn() -> OnlineMode,
+    ) -> io::Result<NativeRelay<Cursor<Vec<u8>>>> {
+        developer::select(
+            mode,
+            || Ok(Cursor::new(config)),
+            [3; 8],
+            super::super::name("test"),
+        )
+    }
+    let plain = String::from_utf8(config()).unwrap();
+    let injected = |vector: &str| {
+        format!(r#"{},"mod_vector":"{vector}"}}"#, &plain[..plain.len() - 1]).into_bytes()
+    };
+    let mode = || OnlineMode::Internal(visit(2));
+    assert!(read_config(config(), mode).is_err());
+    for malformed in [
+        "",
+        "0",
+        "zz",
+        "01",
+        "0101020304034d6f",
+        "0000",
+        "0101020304020041",
+    ] {
+        assert!(read_config(injected(malformed), mode).is_err());
+    }
+    for wrong in [
+        OnlineMode::Nintendo,
+        OnlineMode::OfficialRooms(visit(2)),
+        OnlineMode::Closed,
+    ] {
+        let result = developer::select::<Cursor<Vec<u8>>, Cursor<Vec<u8>>>(
+            || wrong,
+            || panic!("developer settings read outside selected backend"),
+            [3; 8],
+            [0; 32],
+        );
+        assert!(result.is_err());
+    }
+    let changing = Cell::new(0);
+    assert!(read_config(injected("00"), || {
+        let before = changing.replace(1);
+        if before == 0 {
+            mode()
+        } else {
+            OnlineMode::Closed
+        }
+    })
+    .is_err());
+    let mut relay = read_config(injected("0101020304034d6f64"), mode).unwrap();
+    welcome(&mut relay);
+    confirm(&mut relay);
+    assert!(relay.confirmed(mode(), 4).unwrap());
+}
+
+#[test]
+fn native_cache_load_is_atomic_and_bound_to_an_admitted_installation() {
+    let current = OnlineMode::Internal(visit(2));
+    let nickname = super::super::name("Seat");
+    let mut contents = [0xab; 160];
+    let mut length = usize::MAX;
+    let install = |id: &str| identity::Install::from_config(id.as_bytes(), &nickname);
+    for bad in [
+        r#""1234567890ABCDE0""#,
+        r#""1234567890abcdef0""#,
+        r#""12""#,
+        "null",
+    ] {
+        assert!(install(bad).is_err());
+    }
+    let mut relay = session::<()>();
+    welcome(&mut relay);
+    confirm(&mut relay);
+    assert!(relay
+        .load_account_cache(current, 4, &mut contents, &mut length)
+        .is_err());
+    let mut id = [0; 8];
+    assert!(relay.load_account_id(current, 4, &mut id).is_err());
+    assert!(id == [0; 8]);
+    let fixture = r#""0123456789abcdef""#;
+    let mut relay = session::<()>();
+    relay.identity = Some(install(fixture).unwrap());
+    welcome(&mut relay);
+    assert!(relay
+        .load_account_cache(current, 2, &mut contents, &mut length)
+        .is_err());
+    confirm(&mut relay);
+    let expected = [
+        b"ssbu-port.1.".as_slice(),
+        &fixture.as_bytes()[1..17],
+        b".Seat",
+    ]
+    .concat();
+    assert!(relay
+        .load_account_cache(current, 4, &mut contents[..expected.len()], &mut length)
+        .is_err());
+    assert!(contents.iter().all(|b| *b == 0xab) && length == usize::MAX);
+    relay
+        .load_account_cache(current, 4, &mut contents, &mut length)
+        .unwrap();
+    relay.load_account_id(current, 4, &mut id).unwrap();
+    assert!(u64::from_le_bytes(id) == 0x0123456789abcdef);
+    assert!(length == expected.len() && contents[..length] == expected);
+    assert!(contents[length] == 0 && contents[length + 1] == 0xab);
+    contents.fill(0xab);
+    assert!(relay
+        .load_account_cache(
+            OnlineMode::OfficialRooms(visit(2)),
+            5,
+            &mut contents,
+            &mut length
+        )
+        .is_err());
+    assert!(relay.identity.is_none() && contents.iter().all(|b| *b == 0xab));
+}

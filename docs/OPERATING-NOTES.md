@@ -5,7 +5,7 @@ For the player controls and connection videos, see the [connection guide](../REA
 <details>
 <summary>Automation entry</summary>
 
-To enable file automation, create an empty `sd:/ultimate/smash-switch-connect/developer-automation` before starting Smash. Without this marker SSC skips command polling and SD event logging. Startup still discards a stale command.
+To enable file automation, create an empty `sd:/ultimate/smash-switch-connect/developer-automation` before starting Smash. The same opt-in applies on isolated developer boots. The automation marker alone preserves ordinary Nintendo Online. Without the automation marker, SSC skips command polling and SD event logging. Startup still discards a stale command.
 
 After the install line appears in `sd:/ultimate/smash-switch-connect/events.log`, atomically rename one complete UTF-8 file to `sd:/ultimate/smash-switch-connect/command.txt`. Use `join <IPv4> <port> <password>`, `host <port> <password>`, or `leave`. The remainder of a Join or Host line is the password, including spaces. The worker removes the file before acting. Wait for its outcome before publishing another. Startup discards a stale command.
 

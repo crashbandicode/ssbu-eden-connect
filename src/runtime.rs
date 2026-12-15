@@ -12,6 +12,7 @@ mod public_address;
 mod private;
 mod regional_lease;
 mod v3_lobby;
+mod quickplay;
 use room_status::Status;
 use crate::proxy::Profile;
 mod heap;
@@ -75,7 +76,8 @@ impl Notice {
 // Admission retirement posts the disconnect wake. Dropping the worker's
 // snapshot later must not create a new wake for a released game event.
 const NONBLOCK: i32 = 0x80; // Horizon MSG_DONTWAIT
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+static FILE_AUTOMATION: AtomicBool = AtomicBool::new(false);
 // Only the single room worker opens and services a transport. A terminal
 // control error can also be discovered inside an ENet receive callback.
 static CONTROL_FAILED: std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
@@ -269,7 +271,6 @@ impl Socket for Udp {
     }
 }
 
-static FILE_AUTOMATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn event(msg: &str) {
     skyline::logging::log(msg);
@@ -449,7 +450,9 @@ fn in_network()->bool {
     state==crate::ldn::State::Connected as u32 || state==crate::ldn::State::Created as u32
 }
 extern "C" fn worker(_: *mut libc::c_void) {
-    if https_probe::clear_handoff().is_err() { event("emulator handoff cleanup failed"); }
+    if !quickplay::FIXTURE_BOOT.load(std::sync::atomic::Ordering::Acquire) && https_probe::clear_handoff().is_err() {
+        event("emulator handoff cleanup failed");
+    }
     heap::identify_worker();
 
     let nick = format!("Switch{:08x}", unsafe { nn::os::GetSystemTick() } as u32);
@@ -694,22 +697,35 @@ static mut THREAD: MaybeUninit<nn::os::ThreadType> = MaybeUninit::uninit();
 pub fn main() {
     install();
 }
-fn install() {
+fn supported_install() -> Result<(), &'static str> {
     let mut v = nn::oe::DisplayVersion { name: [0; 16] };
     unsafe { nn::oe::GetDisplayVersion(&mut v) };
-    let _ = fs::create_dir_all(DIR);
-    FILE_AUTOMATION.store(entry_exists(c"sd:/ultimate/smash-switch-connect/developer-automation").unwrap_or(false), Relaxed);
     if v.name.split(|&ch| ch == 0).next() != Some(model::SUPPORTED_VERSION.as_bytes()) {
-        event("result=unsupported_version");
-        return;
+        return Err("result=unsupported_version");
     }
     let old = c"sd:/atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libssbu_eden_connect.nro";
     match entry_exists(old) {
-        Ok(false) => (),
-        Ok(true) => { event("Remove libssbu_eden_connect.nro before starting Smash Switch Connect"); return; }
-        Err(_) => { event("Legacy NRO check failed"); return; }
+        Ok(false) => Ok(()),
+        Ok(true) => Err("Remove libssbu_eden_connect.nro before starting Smash Switch Connect"),
+        Err(_) => Err("Legacy NRO check failed"),
+    }
+}
+
+fn install() {
+    let _ = fs::create_dir_all(DIR);
+    let boot = quickplay::boot();
+    // Automation may also run on a stock Online boot without arming private hooks.
+    FILE_AUTOMATION.store(entry_exists(c"sd:/ultimate/smash-switch-connect/developer-automation").unwrap_or(false), Relaxed);
+    if let Err(message) = supported_install() {
+        event(message);
+        if boot == crate::relay::quickplay::profile::Boot::Isolated {
+            // restriction: INTERNAL-ONLINE
+            std::process::exit(1);
+        }
+        return;
     }
     // restriction: NATIVE-GUARD
+    quickplay::install(boot);
     if !local_scene::install() { event("local wireless scene guard unavailable"); }
     // restriction: NATIVE-GUARD
     if dashboard_asset::register().is_some() { dashboard::install(); } else { event("dashboard resource service unavailable"); }

@@ -60,7 +60,10 @@ pub(super) fn entered_local(visit: std::num::NonZeroU64) {
     }
 }
 
+pub(super) fn form_generation() -> u32 { VISIT.load(Ordering::Acquire) }
+
 pub(super) fn close() {
+    super::quickplay::revoke();
     VISIT.fetch_add(1, Ordering::AcqRel);
     AWAIT_DECISION.store(0, Ordering::Release);
     release_native();
@@ -100,6 +103,7 @@ pub(super) struct Editor {
     signin: Option<bool>,
     editing_account: bool,
     pub(super) trial: super::https_probe::Trial,
+    online: Option<super::quickplay::Entry>,
     account: Account,
     account_note: &'static str,
     ip: Option<Ipv4Addr>,
@@ -116,17 +120,20 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 impl Editor {
     pub(super) fn new() -> Self {
         const PATH: &std::ffi::CStr = c"sd:/ultimate/smash-switch-connect/account.txt";
-        let loaded = super::entry_exists(PATH).and_then(|present| {
-            if !present { return Ok(None); }
-            let file = std::fs::File::open(PATH.to_str().unwrap())?;
-            Account::read(file).map(Some)
-        });
+        let loaded = if super::quickplay::FIXTURE_BOOT.load(Ordering::Acquire) {
+            Ok(None)
+        } else {
+            super::entry_exists(PATH).and_then(|present| {
+                if !present { return Ok(None); }
+                Account::read(std::fs::File::open(PATH.to_str().unwrap())?).map(Some)
+            })
+        };
         let (account, account_note) = match loaded {
             Ok(Some(account)) => (account, "Account file ready"),
             Ok(None) => (Account::default(), "Choose Sign in"),
             Err(_) => (Account::default(), "Check account file"),
         };
-        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),account,account_note,
+        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,account,account_note,
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None}
     }
     fn publish(&self, message: &'static str) {
@@ -249,6 +256,13 @@ impl Editor {
     }
     pub(super) fn service(&mut self, scratch: &mut [u8], dispatch: impl FnOnce(Command<'_>,Profile)) {
         self.trial.service(scratch);
+        if let Some(online) = &mut self.online {
+            match online.service(scratch) {
+                Ok(Some(status)) => self.publish(status),
+                Ok(None) => (),
+                Err(_) => { self.online = None; self.publish("Internal relay disconnected"); }
+            }
+        }
         let visit=VISIT.load(Ordering::Acquire);
         if self.visit!=visit { erase(&mut self.password); self.visit=visit;self.submitted=false;self.publish(""); }
         if self.submitted {
@@ -274,6 +288,17 @@ impl Editor {
         let Some((generation,action))=REQUEST.take() else {return;};
         if generation!=visit { REQUEST.finished(generation); return; }
         match action {
+            n if n == Action::OpenSmashMenu as u8 => {
+                super::quickplay::show_if_configured();
+                self.publish("");
+            }
+            n if n == Action::InternalOnline as u8 => {
+                if !self.online.as_ref().is_some_and(|entry| entry.for_generation(visit)) {
+                    self.online = None;
+                    self.online = super::quickplay::Entry::open(visit, super::quickplay::opensmash).ok();
+                }
+                self.publish(if self.online.is_some() { "Joining internal relay" } else { "Check internal settings" });
+            }
             n if n==Action::HostForm as u8 || n==Action::JoinForm as u8 || n==Action::PrivateJoin as u8 || n==Action::PrivateHost as u8 => {
                 erase(&mut self.password);
                 room_status::publish(room_status::Status::Idle);
