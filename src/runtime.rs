@@ -1,6 +1,7 @@
 //! Switch transport, station worker and guarded main-import adapter.
 mod game;
 mod dashboard_asset;
+pub(crate) use dashboard_asset::symbol as loader_symbol;
 mod dashboard;
 mod keyboard;
 mod editor;

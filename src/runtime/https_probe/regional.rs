@@ -14,6 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+struct Selection {
+    region: Region,
+    ip: Ipv4Addr,
+    mods: Vec<u8>,
+}
 struct Pending {
     visit: Visit,
     serial: u64,
@@ -23,6 +28,7 @@ struct Pending {
     start: Instant,
     lifetime: Duration,
     armed_at: u64,
+    inventory: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct Active {
@@ -37,7 +43,7 @@ struct Active {
 #[derive(Default)]
 pub(super) struct Worker {
     // Keep a cancelled lookup until it finishes. It has no socket, ticket or code.
-    dns: Option<JoinHandle<Option<(Region, Ipv4Addr)>>>,
+    dns: Option<JoinHandle<Result<Selection, &'static str>>>,
     pending: Option<Pending>,
     active: Option<Active>,
 }
@@ -92,6 +98,7 @@ impl Worker {
             start,
             lifetime,
             armed_at: crate::runtime::dashboard::tick(),
+            inventory: Default::default(),
         });
         Ok("Joining private official lobby")
     }
@@ -123,7 +130,7 @@ impl Worker {
 
     pub(super) fn service(&mut self, scratch: &mut [u8]) -> Option<&'static str> {
         if self.pending.as_ref().is_some_and(|p| {
-            !owns(p.visit, p.serial) || p.start.elapsed() >= Duration::from_secs(10)
+            !owns(p.visit, p.serial) || (!p.inventory.load(std::sync::atomic::Ordering::Acquire) && p.start.elapsed() >= Duration::from_secs(10))
         }) {
             self.pending = None;
             return Some("Regional lookup ended");
@@ -135,10 +142,21 @@ impl Worker {
                 let choice = p.choice;
                 let deadline = p.start + Duration::from_secs(9);
                 let (visit, serial) = (p.visit, p.serial);
+                let inventory=p.inventory.clone();
                 match std::thread::Builder::new()
                     .name("ssc-regional-dns".into())
                     .stack_size(32 * 1024)
-                    .spawn(move || select(choice, visit, serial, deadline)) {
+                    .spawn(move || {
+                        let (region,ip) = select(choice, visit, serial, deadline).ok_or("Regional lookup failed")?;
+                        if !owns(visit,serial) { return Err("Local Wireless ended"); }
+                        inventory.store(true,std::sync::atomic::Ordering::Release);
+                        let start = Instant::now();
+                        let before = crate::runtime::heap::reading().1;
+                        let mods = crate::compatibility::active_mod_vector().map_err(|_| "Mod inventory unavailable")?;
+                        let peak = crate::runtime::heap::reading().1;
+                        crate::runtime::event(&format!("mod_inventory rows={} elapsed_ms={} heap_peak_before={} heap_peak_after={}", mods[0],start.elapsed().as_millis(),before,peak));
+                        Ok(Selection { region, ip, mods })
+                    }) {
                     Ok(job) => self.dns = Some(job),
                     Err(_) => {
                         self.pending = None;
@@ -148,11 +166,14 @@ impl Worker {
             }
         }
         if self.dns.as_ref().is_some_and(|dns| dns.is_finished()) {
-            let ip = self.dns.take()?.join().ok().flatten();
+            let selected = self.dns.take()?.join().unwrap_or(Err("Regional lookup failed"));
             let mut p = self.pending.take()?;
-            let Some((chosen,ip)) = ip else {
-                return Some("Regional lookup failed");
+            let Selection {region:chosen, ip, mods} = match selected {
+                Ok(value) => value,
+                Err(message) => return Some(message),
             };
+            if !owns(p.visit,p.serial) {return Some("Local Wireless ended");}
+            if p.join.set_mod_vector(&mods).is_err() {return Some("Mod inventory unavailable");}
             p.join.region = chosen;
             let endpoint = SocketAddrV4::new(ip, chosen.endpoint().1);
             let open = || -> io::Result<Active> {

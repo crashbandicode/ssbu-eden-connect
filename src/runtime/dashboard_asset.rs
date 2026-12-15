@@ -7,7 +7,7 @@ type Load = unsafe extern "C" fn(u64, *mut u8, usize, *mut usize) -> bool;
 type Register = unsafe extern "C" fn(u64, usize, Load);
 static LOAD: OnceLock<Load> = OnceLock::new();
 
-fn symbol(name: &CStr) -> Option<usize> {
+pub(crate) fn symbol(name: &CStr) -> Option<usize> {
     let mut address = 0usize;
     let result = unsafe { nn::ro::LookupSymbol(&mut address, name.as_ptr().cast()) };
     (result == 0 && address != 0).then_some(address)

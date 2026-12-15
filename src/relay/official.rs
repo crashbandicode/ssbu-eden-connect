@@ -154,6 +154,18 @@ pub struct RegionalJoin {
 /// The future worker supplies the resolved address for this region and the
 /// observed UDP source. No credential-bearing packet is sent by this codec.
 impl RegionalJoin {
+    pub fn set_mod_vector(&mut self, rows: &[u8]) -> io::Result<()> {
+        if rows.first().is_none_or(|n| *n > 32) || super::mod_vector_end(rows,0) != Some(rows.len()) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // V2 headers carry WS. In V3 the same payload follows the build directly.
+        let count = if self.bytes.bytes()[2] == 2 { 122 } else { 120 };
+        let old = self.bytes.bytes();
+        self.bytes = Scratch::concat(&[&old[..count], rows, &old[self.ticket_at-2..]]);
+        self.ticket_at = count + rows.len() + 2;
+        Ok(())
+    }
+
     pub fn reply(
         &self,
         endpoint: SocketAddrV4,
@@ -402,6 +414,7 @@ impl Connection {
         }
         let (extension, tail) = if version == 3 { (&[][..], 118) } else { (&b"WS"[..], 116) };
         self.join.bytes = Scratch::concat(&[b"SN", &[version], &bytes[3..116], extension, &bytes[tail..]]);
+        if version == 3 { self.join.ticket_at -= 2; } else { self.join.ticket_at += 2; }
     }
 
     pub fn requested_v3(&self) -> bool { self.prefer_v3 }
