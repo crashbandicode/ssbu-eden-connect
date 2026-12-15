@@ -36,11 +36,12 @@ fn session<S>() -> NativeRelay<S> {
 }
 
 fn welcome<S>(relay: &mut NativeRelay<S>) {
+    let configured = relay.connection.as_ref().unwrap().endpoint();
     let current = OnlineMode::Internal(visit(2));
     let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1234);
     relay
         .tick(current, 0, local, |to, bytes| {
-            assert_eq!(to, endpoint());
+            assert_eq!(to, configured);
             assert_eq!(&bytes[4..12], &[3; 8]);
             assert_eq!(&bytes[12..33], b"SeatPairCaseSensitive");
             assert!(bytes[33..44].iter().all(|&b| b == 0));
@@ -58,10 +59,10 @@ fn welcome<S>(relay: &mut NativeRelay<S>) {
     packet[16..24].fill(17);
     packet[24..26].copy_from_slice(&[1, 1]);
     packet[26..30].copy_from_slice(&[10, 13, 0, 5]);
-    relay.receive(current, 1, endpoint(), &packet).unwrap();
+    relay.receive(current, 1, configured, &packet).unwrap();
     relay
         .tick(current, 2, local, |to, ping| {
-            assert_eq!(to, endpoint());
+            assert_eq!(to, configured);
             assert_eq!(&ping[20..28], &[17; 8]);
             assert_eq!(&ping[12..20], &2u64.to_be_bytes());
             Ok(())
@@ -70,12 +71,13 @@ fn welcome<S>(relay: &mut NativeRelay<S>) {
 }
 
 fn confirm<S>(relay: &mut NativeRelay<S>) {
+    let configured = relay.connection.as_ref().unwrap().endpoint();
     let mut pong = [0; 17];
     pong[..4].copy_from_slice(b"SN\x02\x05");
     pong[4..12].copy_from_slice(&2u64.to_be_bytes());
     pong[16] = 1;
     relay
-        .receive(OnlineMode::Internal(visit(2)), 3, endpoint(), &pong)
+        .receive(OnlineMode::Internal(visit(2)), 3, configured, &pong)
         .unwrap();
 }
 
@@ -88,13 +90,33 @@ fn invalid_config_cannot_construct_an_internal_session() {
         good.replace("opensmash-internal-v060", "official"),
         good.replace(&ip, "test.invalid"),
         good.replace(&ip, &Ipv4Addr::BROADCAST.to_string()),
-        good.replace("39421", "39420"),
+        good.replace("39421", "0"),
+        good.replace("39421", "65536"),
         good.replace("SeatPairCaseSensitive", "smash"),
         good.replace("SeatPairCaseSensitive", ""),
         good.replace("\"service\"", "\"service\":\"duplicate\",\"service\""),
     ] {
         assert!(InternalService::parse(wrong.as_bytes()).is_err());
     }
+}
+
+#[test]
+fn private_listener_uses_its_configured_port_for_admission_and_heartbeat() {
+    let port = official::PORT + 1;
+    let bytes = String::from_utf8(config()).unwrap().replace("39421", &port.to_string());
+    let mode = OnlineMode::Internal(visit(2));
+    let mut relay = InternalService::parse(bytes.as_bytes()).unwrap()
+        .begin::<()>(mode, [3; 8], super::super::name("test"), &[(0x01020304, "Mod")]).unwrap();
+    assert_eq!(relay.connection.as_ref().unwrap().endpoint().port(), port);
+    welcome(&mut relay);
+    let mut pong = [0; 17];
+    pong[..4].copy_from_slice(b"SN\x02\x05");
+    pong[4..12].copy_from_slice(&2u64.to_be_bytes());
+    pong[16] = 1;
+    relay.receive(mode, 3, endpoint(), &pong).unwrap();
+    assert!(!relay.confirmed(mode, 3).unwrap());
+    confirm(&mut relay);
+    assert!(relay.confirmed(mode, 3).unwrap());
 }
 
 #[test]

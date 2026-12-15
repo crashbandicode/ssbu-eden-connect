@@ -1,6 +1,7 @@
 //! The developer visit is selected from SSC on Main. Ordinary Online never arms it.
 mod account;
 mod retail_tcp;
+pub(super) mod retail_udp;
 mod tcp_boundary;
 
 use super::{editor, local_scene, BoundUdp};
@@ -26,7 +27,7 @@ static SELECTED: AtomicU32 = AtomicU32::new(0);
 
 // NATIVE is set only by a second, explicit A on the admitted private seat.
 // Keep its ownership on transport loss until leaving the native Online sequence.
-static FIXTURE_BOOT: AtomicBool = AtomicBool::new(false);
+pub(super) static FIXTURE_BOOT: AtomicBool = AtomicBool::new(false);
 static NATIVE: AtomicU32 = AtomicU32::new(0);
 static READY: AtomicU32 = AtomicU32::new(0);
 static HOOKS: OnceLock<bool> = OnceLock::new();
@@ -75,9 +76,13 @@ pub(super) fn install() {
         .is_some_and(|config| config.bytes().len() <= 4096 &&
             crate::https::json::field(config.bytes(), "fixture_boot").ok().flatten() == Some("true"));
     FIXTURE_BOOT.store(exclusive, Ordering::Release);
-    let ready = *HOOKS.get_or_init(|| account::install() && retail_tcp::install());
+    let ready = *HOOKS.get_or_init(|| {
+        account::install() && retail_tcp::install()
+            && (!exclusive || (retail_udp::install() && super::game::install().is_ok()))
+    });
     if exclusive && !ready {
         // The opted-in isolated profile cannot continue into retail's boot login.
+        // restriction: INTERNAL-ONLINE
         super::event("Internal fixture startup stopped: account or socket hooks unavailable");
         std::process::exit(1);
     }
@@ -128,6 +133,7 @@ pub(super) struct Entry {
     socket: BoundUdp,
     local: SocketAddrV4,
     forward: Option<tcp_boundary::TcpForward>,
+    udp: Option<retail_udp::Forward>,
     relay: tcp_boundary::Relay,
     admitted: bool,
 }
@@ -154,6 +160,7 @@ impl Entry {
             local,
             relay,
             forward: None,
+            udp: None,
             admitted: false,
         })
     }
@@ -174,6 +181,12 @@ impl Entry {
                 break;
             };
             if let Some(packet) = scratch.get(..n) {
+                if let Some(forward) = &mut self.udp {
+                    if let Some((route, bytes)) = self.relay.receive_datagram(current(), ms, source, packet) {
+                        forward.deliver(route, bytes);
+                        continue;
+                    }
+                }
                 self.relay.receive(current(), ms, source, packet)?;
             }
         }
@@ -196,6 +209,7 @@ impl Entry {
                 return Ok(Some("Internal relay admitted; use fixture save"));
             }
             if HOOKS.get() != Some(&true) {
+                // restriction: INTERNAL-ONLINE
                 return Ok(Some("Internal relay admitted; native hooks unavailable"));
             }
             let OnlineMode::Internal(visit) = current() else { return Err(io::ErrorKind::Interrupted.into()) };
@@ -203,11 +217,27 @@ impl Entry {
                 return Ok(Some("Internal relay admitted; check fixture identity"));
             }
             self.forward = Some(tcp_boundary::TcpForward::bind(NonZeroU32::new(generation).unwrap(), current(), GAME_SERVICE)?);
+            let address = self.relay.confirmed_address(current(), ms)?
+                .ok_or(io::ErrorKind::NotConnected)?;
+            self.udp = Some(retail_udp::Forward::bind(visit, address)?);
             READY.store(generation, Ordering::Release);
             return Ok(Some("Enter internal Online"));
         }
         if let Some(forward) = &mut self.forward {
             forward.service(&mut self.relay, || (current(), self.start.elapsed().as_millis() as u64))?;
+        }
+        if let Some(forward) = &mut self.udp {
+            let now = self.start.elapsed().as_millis() as u64;
+            forward.service(&mut self.relay, now, scratch, |to, packet| {
+                if !matches!(native_scope(), account::Scope::Internal(visit) if current() == OnlineMode::Internal(visit)) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                match self.socket.write(to, packet)? {
+                    0 => Ok(()),
+                    n if n == packet.len() => Ok(()),
+                    _ => Err(io::ErrorKind::WriteZero.into()),
+                }
+            })?;
         }
         Ok(None)
     }

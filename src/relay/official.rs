@@ -177,14 +177,13 @@ impl RegionalJoin {
         source: SocketAddrV4,
         packet: &[u8],
     ) -> Option<Decision> {
+        if endpoint.port() != PORT { return None; }
         admission_reply(self.bytes.bytes(), endpoint, source, packet)
     }
 }
 
 fn admission_reply(join: &[u8], endpoint: SocketAddrV4, source: SocketAddrV4, packet: &[u8]) -> Option<Decision> {
-    if source != endpoint
-        || endpoint.port() != PORT
-        || packet.get(4..12)? != &join[4..12]
+    if source != endpoint || packet.get(4..12)? != &join[4..12]
     {
         return None;
     }

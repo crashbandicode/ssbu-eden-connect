@@ -46,7 +46,7 @@ impl InternalService {
             .ok_or_else(invalid)?;
         let port = field("port")?.parse::<u16>().map_err(|_| invalid())?;
         let code = json::string(field("code")?.as_bytes())?;
-        if port != official::PORT
+        if port == 0
             || code.bytes().is_empty()
             || code.bytes().len() > 32
             || code.bytes() == b"smash"
@@ -110,7 +110,11 @@ pub struct NativeRelay<S> {
 
 impl<S> NativeRelay<S> {
     pub fn confirmed(&mut self, mode: OnlineMode, now_ms: u64) -> io::Result<bool> {
-        Ok(self.active(mode, now_ms)?.confirmed_address().is_some())
+        Ok(self.confirmed_address(mode, now_ms)?.is_some())
+    }
+
+    pub fn confirmed_address(&mut self, mode: OnlineMode, now_ms: u64) -> io::Result<Option<Ipv4Addr>> {
+        Ok(self.active(mode, now_ms)?.confirmed_address())
     }
 
     fn retire(&mut self) {
