@@ -32,6 +32,8 @@ static NATIVE: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicU64 = AtomicU64::new(0);
 static HOOKS: OnceLock<bool> = OnceLock::new();
 
+// Every private account and socket adapter consults this same decision.
+#[inline(never)]
 fn native_scope() -> account::Scope {
     let key = NATIVE.load(Ordering::Acquire);
     let Some(visit) = NativeProfile::visit(key) else {
