@@ -452,9 +452,6 @@ fn in_network()->bool {
     state==crate::ldn::State::Connected as u32 || state==crate::ldn::State::Created as u32
 }
 extern "C" fn worker(_: *mut libc::c_void) {
-    if !quickplay::FIXTURE_BOOT.load(std::sync::atomic::Ordering::Acquire) && https_probe::clear_handoff().is_err() {
-        event("emulator handoff cleanup failed");
-    }
     heap::identify_worker();
 
     let nick = format!("Switch{:08x}", unsafe { nn::os::GetSystemTick() } as u32);
@@ -732,12 +729,14 @@ fn install() {
     if !local_scene::install() { event("local wireless scene guard unavailable"); }
     // restriction: NATIVE-GUARD
     if dashboard_asset::register().is_some() { dashboard::install(); } else { event("dashboard resource service unavailable"); }
-    match fs::remove_file(CMD) {
-        Ok(()) => (),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(_) => {
-            event("result=stale_command_not_removed");
-            return;
+    if FILE_AUTOMATION.load(Relaxed) {
+        match fs::remove_file(CMD) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(_) => {
+                event("result=stale_command_not_removed");
+                return;
+            }
         }
     }
     unsafe {

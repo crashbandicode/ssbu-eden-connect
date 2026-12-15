@@ -66,6 +66,13 @@ impl Trial {
     pub(in crate::runtime) fn message(&self) -> &'static str {
         self.message.unwrap_or("Opening sign-in")
     }
+    /// The editor owns both entry types. Detached DNS and ticket work keep
+    /// their original account visit until this worker has collected them.
+    pub(in crate::runtime) fn idle_for_private_online(&self) -> bool {
+        current().is_none() && self.region.idle() && self.job.is_none()
+            && self.maintenance.is_none() && !BUSY.load(Ordering::Acquire)
+    }
+
     pub(in crate::runtime) fn account_status(&mut self) -> &'static str {
         let mut store=self.saved.lock().unwrap();
         match store.load(Path::new(STORE)) {

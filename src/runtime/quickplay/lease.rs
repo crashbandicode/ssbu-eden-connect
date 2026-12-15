@@ -14,6 +14,7 @@ pub(in crate::runtime) struct Scope {
     visit: Visit,
     tag: Tag,
     stopped: AtomicBool,
+    endpoint: SocketAddrV4,
 }
 
 impl Scope {
@@ -67,16 +68,17 @@ impl Lease {
                 session: key,
             },
             stopped: AtomicBool::new(false),
+            endpoint: outer.prepared_endpoint().ok_or(io::ErrorKind::NotConnected)?,
         });
         Self::spawn(scope, start, |scope, incoming| Worker { scope, socket, outer, incoming, start })
     }
 
-    pub(super) fn check(&self) -> io::Result<()> {
-        self.scope.current().map(|_| ())
+    pub(super) fn accepts_data(&self, endpoint: SocketAddrV4) -> bool {
+        endpoint == self.scope.endpoint && self.scope.data_ready()
     }
 
-    pub(super) fn data_ready(&self) -> bool {
-        self.scope.data_ready()
+    pub(super) fn check(&self) -> io::Result<()> {
+        self.scope.current().map(|_| ())
     }
 
     pub(super) fn drain(&mut self, mut delivery: impl FnMut(Route, &[u8])) {
@@ -123,6 +125,7 @@ impl Protocol for Worker {
         }
         self.outer.tick(scope.current().map_err(|_| "Visit ended")?, now, local, |to, packet| {
             scope.current()?;
+            if to != scope.endpoint { return Err(io::ErrorKind::PermissionDenied.into()); }
             let sent = self.socket.write_packet(to, packet);
             scope.current()?;
             sent
@@ -148,7 +151,7 @@ impl Drop for Worker {
         if super::TEARDOWN.owner(super::Phase::Leave).map(u64::from) == Some(key) {
             let now = self.start.elapsed().as_millis() as u64;
             if let Some((to, bytes)) = self.outer.take_leave(mode(key), now) {
-                if self.socket.write_packet(to, &bytes).is_ok() {
+                if to == self.scope.endpoint && self.socket.write_packet(to, &bytes).is_ok() {
                     super::TEARDOWN.advance(key as u32, super::Phase::Leave, super::Phase::Left);
                 }
             }

@@ -605,3 +605,28 @@ fn native_cache_load_is_atomic_and_bound_to_an_admitted_installation() {
         .is_err());
     assert!(relay.identity.is_none() && contents.iter().all(|b| *b == 0xab));
 }
+
+#[test]
+fn private_installation_and_live_lease_must_match_the_selected_visit() {
+    let mut relay = session::<()>();
+    let owner = OnlineMode::Internal(visit(2));
+    assert!(relay.check_installation(owner).is_err());
+    relay.identity = Some(identity::Install::from_config(br#""0000000000000001""#, &super::super::name("test")).unwrap());
+    assert!(relay.check_installation(OnlineMode::Closed).is_err());
+    assert!(relay.check_installation(OnlineMode::Internal(visit(3))).is_err());
+    assert!(relay.check_installation(owner).is_ok());
+    let endpoint = relay.prepared_endpoint().unwrap();
+    assert!(relay.confirmed_for_connect().is_none());
+    let mut outer = relay.split_outer().unwrap();
+    assert_eq!(outer.prepared_endpoint(), Some(endpoint));
+    assert_eq!(relay.prepared_endpoint(), Some(endpoint));
+    let confirmed = relay.confirmed_for_connect().unwrap();
+    assert!(!confirmed(owner, 0));
+    welcome(&mut outer);
+    confirm(&mut outer);
+    assert!(confirmed(owner, 4));
+    assert!(!confirmed(OnlineMode::Internal(visit(3)), 4));
+    assert!(!confirmed(owner, u64::MAX));
+    outer.close_outer();
+    assert!(!confirmed(owner, 4));
+}

@@ -42,6 +42,9 @@ mod stun;
 mod form_input;
 pub mod relay;
 #[cfg(all(test, not(target_os = "switch")))]
+#[path = "runtime/quickplay/tcp_boundary.rs"]
+mod tcp_boundary;
+#[cfg(all(test, not(target_os = "switch")))]
 #[path = "runtime/quickplay/teardown.rs"]
 mod teardown;
 #[cfg(all(test, not(target_os = "switch")))]

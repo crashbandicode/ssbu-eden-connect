@@ -120,6 +120,15 @@ pub(super) fn select_for(profile: NativeProfile, action: editor::Action) -> bool
     revoke();
     false
 }
+pub(super) fn private_owner_present() -> bool {
+    SELECTED.load(Ordering::Acquire) != 0 || NATIVE.load(Ordering::Acquire) != 0 || TEARDOWN.busy()
+}
+
+pub(super) fn rejected(generation: u32) {
+    let key = NativeProfile::OpenSmash.key(generation);
+    let _ = SELECTED.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
 pub(super) fn revoke() {
     if NATIVE.load(Ordering::Acquire) == 0 {
         SELECTED.store(0, Ordering::Release);
@@ -153,8 +162,12 @@ impl<P: EntryProvider> Entry<P> {
     pub(super) fn open(generation: u32, open_provider: impl FnOnce(&dyn Fn() -> OnlineMode) -> io::Result<P>) -> io::Result<Self> {
         if !FIXTURE_BOOT.load(Ordering::Acquire) { return Err(io::ErrorKind::PermissionDenied.into()); }
         let key = P::PROFILE.key(generation);
-        if !matches!(mode(key), OnlineMode::Internal(_)) { return Err(io::ErrorKind::Interrupted.into()); }
-        let mut relay = open_provider(&|| mode(key))?;
+        let mut relay = P::PROFILE.prepare_on_mounted_save(
+            mode(key), super::entry_exists, || open_provider(&|| mode(key)),
+        )?;
+        if HOOKS.get() != Some(&true) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         if !matches!(mode(key), OnlineMode::Internal(_)) {
             return Err(io::ErrorKind::Interrupted.into());
         }
@@ -192,15 +205,6 @@ impl<P: EntryProvider> Entry<P> {
         let confirmed = self.relay.confirmed(current(), ms)?;
         if confirmed && !self.admitted {
             self.admitted = true;
-            // This marker is inside the manufactured title save mounted by the game.
-            // Merely copying the developer pointer to a regular profile cannot arm Online.
-            if !FIXTURE_BOOT.load(Ordering::Acquire) || !P::PROFILE.owns_mounted_save(super::entry_exists)? {
-                return Ok(Some("Internal relay admitted; use fixture save"));
-            }
-            if HOOKS.get() != Some(&true) {
-                // restriction: INTERNAL-ONLINE
-                return Ok(Some("Internal relay admitted; native hooks unavailable"));
-            }
             let OnlineMode::Internal(visit) = current() else { return Err(io::ErrorKind::Interrupted.into()) };
             if self.relay.publish_identity(visit, ms).is_err() {
                 return Ok(Some("Internal relay admitted; check fixture identity"));
@@ -224,7 +228,7 @@ impl<P: EntryProvider> Entry<P> {
             let now = self.start.elapsed().as_millis() as u64;
             forward.service(|route, bytes| {
                 self.relay.send(current(), now, route, bytes, scratch, |to, packet| {
-                    if !self.lease.data_ready() {
+                    if !self.lease.accepts_data(to) {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
                     self.socket.write_packet(to, packet)

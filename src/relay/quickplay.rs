@@ -165,6 +165,31 @@ impl Admission {
 }
 
 impl<S> NativeRelay<S> {
+    /// Immutable physical route chosen by this provider, before or after the worker split.
+    pub fn prepared_endpoint(&self) -> Option<SocketAddrV4> {
+        self.connection.as_ref().map(official::Connection::endpoint)
+            .or_else(|| self.admission.as_ref().map(|a| a.endpoint))
+    }
+
+    pub fn check_installation(&self, mode: OnlineMode) -> io::Result<()> {
+        if mode == OnlineMode::Internal(self.visit) && self.identity.is_some() {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+
+    /// The nonblocking SDK connector retains this same split lease across poll and retry.
+    pub fn confirmed_for_connect(&self) -> Option<impl Fn(OnlineMode, u64) -> bool + use<S>> {
+        let admission = Arc::clone(self.admission.as_ref()?);
+        let visit = self.visit;
+        Some(move |mode, now| {
+            let until = admission.through_ms.load(Ordering::Acquire);
+            mode == OnlineMode::Internal(visit) && until > 1 && now <= until
+                && admission.assigned.get().is_some()
+        })
+    }
+
     pub fn confirmed(&mut self, mode: OnlineMode, now_ms: u64) -> io::Result<bool> {
         Ok(self.confirmed_address(mode, now_ms)?.is_some())
     }

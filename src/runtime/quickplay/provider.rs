@@ -34,6 +34,7 @@ impl EntryProvider for tcp_boundary::Relay {
     }
 
     fn start_lease(&mut self, key: u64, start: Instant, socket: Arc<BoundUdp>) -> io::Result<Lease> {
+        self.check_installation(super::mode(key))?;
         Lease::start(key, start, socket, self.split_outer()?)
     }
 

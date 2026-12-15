@@ -113,6 +113,8 @@ impl Worker {
         Some(room)
     }
     pub(super) fn busy(&self) -> bool { self.active.is_some() || self.pending.is_some() }
+
+    pub(super) fn idle(&self) -> bool { !self.busy() && self.dns.is_none() }
     pub(super) fn leave(&mut self) {
         self.pending = None;
         self.active.take(); // Lease::drop revokes, sends the terminal notice and joins.

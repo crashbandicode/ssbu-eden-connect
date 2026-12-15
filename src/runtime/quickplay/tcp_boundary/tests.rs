@@ -98,7 +98,7 @@ fn channel_forwards_both_directions_and_preserves_the_other_half_after_fin() {
 
     guest.write_all(b"auth").unwrap();
     upstream.write_all(b"okay").unwrap();
-    assert!(channel.pump().unwrap());
+    assert!(channel.pump(&mut || Ok(())).unwrap());
     let mut bytes = [0; 4];
     upstream.read_exact(&mut bytes).unwrap();
     assert_eq!(&bytes, b"auth");
@@ -107,12 +107,134 @@ fn channel_forwards_both_directions_and_preserves_the_other_half_after_fin() {
 
     guest.shutdown(Shutdown::Write).unwrap();
     upstream.write_all(b"done").unwrap();
-    assert!(channel.pump().unwrap());
+    assert!(channel.pump(&mut || Ok(())).unwrap());
     assert_eq!(upstream.read(&mut bytes).unwrap(), 0);
     guest.read_exact(&mut bytes).unwrap();
     assert_eq!(&bytes, b"done");
 
     upstream.shutdown(Shutdown::Write).unwrap();
-    assert!(!channel.pump().unwrap());
+    assert!(!channel.pump(&mut || Ok(())).unwrap());
     assert_eq!(guest.read(&mut bytes).unwrap(), 0);
+}
+
+#[test]
+fn revocation_discards_tcp_partial_suffix() {
+    let (_guest, proxy_guest) = tcp_pair();
+    let (proxy_upstream, mut upstream) = tcp_pair();
+    let mut channel = Channel::new(proxy_guest, Arc::new(proxy_upstream));
+    channel.outbound.bytes[..3].copy_from_slice(b"abc");
+    channel.outbound.start = 1;
+    channel.outbound.end = 3;
+
+    let mut checks = 0;
+    let error = channel.pump(&mut || {
+        checks += 1;
+        if checks == 1 { Ok(()) } else { Err(io::ErrorKind::NotConnected.into()) }
+    }).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    assert_eq!(checks, 2);
+    drop(channel);
+
+    let mut leaked = Vec::new();
+    upstream.read_to_end(&mut leaked).unwrap();
+    assert!(leaked.is_empty());
+}
+
+#[test]
+fn revocation_between_pipe_directions_blocks_guest_delivery() {
+    let (mut guest, proxy_guest) = tcp_pair();
+    let (proxy_upstream, mut upstream) = tcp_pair();
+    let mut channel = Channel::new(proxy_guest, Arc::new(proxy_upstream));
+    guest.write_all(b"sent").unwrap();
+    upstream.write_all(b"held").unwrap();
+
+    let mut checks = 0;
+    let error = channel.pump(&mut || {
+        checks += 1;
+        if checks <= 2 { Ok(()) } else { Err(io::ErrorKind::NotConnected.into()) }
+    }).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    assert_eq!(checks, 3);
+    drop(channel);
+
+    let mut received = [0; 4];
+    upstream.read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"sent");
+    assert_eq!(guest.read(&mut received).unwrap(), 0);
+}
+
+#[test]
+fn eof_half_close_rechecks_the_owner() {
+    let (guest, proxy_guest) = tcp_pair();
+    let (proxy_upstream, _upstream) = tcp_pair();
+    let mut channel = Channel::new(proxy_guest, Arc::new(proxy_upstream));
+    guest.shutdown(Shutdown::Write).unwrap();
+
+    let mut checks = 0;
+    let error = channel.pump(&mut || {
+        checks += 1;
+        if checks == 1 { Ok(()) } else { Err(io::ErrorKind::NotConnected.into()) }
+    }).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    assert_eq!(checks, 2);
+    assert!(!channel.outbound.eof);
+}
+
+#[test]
+fn connect_checks_current_owner_before_dial() {
+    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let SocketAddr::V4(address) = listener.local_addr().unwrap() else { unreachable!() };
+    let visit = NativeProfile::visit(NativeProfile::OpenSmash.key(7)).unwrap();
+    let error = connect_raw(
+        address,
+        Duration::from_secs(1),
+        OnlineMode::Internal(visit),
+        &|| (OnlineMode::Closed, 0),
+    ).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn expired_visit_withdraws_listeners_and_closes_old_buffers() {
+    use crate::relay::{name, quickplay::{InternalService, GAME_SERVICE}};
+
+    let visit = NativeProfile::visit(NativeProfile::OpenSmash.key(7)).unwrap();
+    let mode = OnlineMode::Internal(visit);
+    let synthetic = Ipv4Addr::new(172, 22, 99, 77);
+    let config = format!(
+        r#"{{"service":"opensmash-internal-v060","host":"{synthetic}","port":39421,"code":"test"}}"#
+    );
+    let mut relay: Relay = InternalService::parse(config.as_bytes())
+        .unwrap()
+        .begin(mode, [3; 8], name("test"), &[])
+        .unwrap();
+    let mut outer = relay.split_outer().unwrap();
+    let mut forward = TcpForward::bind(mode, GAME_SERVICE).unwrap();
+
+    assert!(forward.drained());
+    assert!(authorize(visit, Service::Secure, 30124).is_some());
+    cancel(visit, Service::Secure, 30124);
+    assert!(!forward.store.consume(forward.generation, Service::Secure, 30124));
+
+    let (_guest, proxy_guest) = tcp_pair();
+    let (proxy_upstream, mut upstream) = tcp_pair();
+    let mut channel = Channel::new(proxy_guest, Arc::new(proxy_upstream));
+    channel.outbound.bytes[0] = b'x';
+    channel.outbound.end = 1;
+    forward.channels[Service::Secure as usize] = Some(channel);
+    outer.close_outer();
+
+    let error = forward.service(&mut relay, || (mode, 42)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    assert!(forward.drained());
+    assert!(authorize(visit, Service::Secure, 30124).is_none());
+    assert_eq!(upstream.read(&mut [0]).unwrap(), 0);
+
+    let next = NativeProfile::visit(NativeProfile::OpenSmash.key(8)).unwrap();
+    let successor = TcpForward::<Relay>::bind(OnlineMode::Internal(next), GAME_SERVICE).unwrap();
+    drop(forward);
+    assert!(successor.drained());
+    assert!(authorize(next, Service::Secure, 30124).is_some());
 }

@@ -102,6 +102,7 @@ pub(super) struct Editor {
     profile: Profile,
     signin: Option<bool>,
     editing_account: bool,
+    account_initialized: bool,
     pub(super) trial: super::https_probe::Trial,
     online: Option<super::quickplay::Entry>,
     account: Account,
@@ -119,22 +120,27 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 }
 impl Editor {
     pub(super) fn new() -> Self {
-        const PATH: &std::ffi::CStr = c"sd:/ultimate/smash-switch-connect/account.txt";
-        let loaded = if super::quickplay::FIXTURE_BOOT.load(Ordering::Acquire) {
-            Ok(None)
-        } else {
-            super::entry_exists(PATH).and_then(|present| {
-                if !present { return Ok(None); }
-                Account::read(std::fs::File::open(PATH.to_str().unwrap())?).map(Some)
-            })
-        };
-        let (account, account_note) = match loaded {
-            Ok(Some(account)) => (account, "Account file ready"),
-            Ok(None) => (Account::default(), "Choose Sign in"),
-            Err(_) => (Account::default(), "Check account file"),
-        };
-        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,account,account_note,
+        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,
+            account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None}
+    }
+
+    fn initialize_account(&mut self) {
+        if self.account_initialized || super::quickplay::FIXTURE_BOOT.load(Ordering::Acquire) {
+            return;
+        }
+        self.account_initialized = true;
+        if super::https_probe::clear_handoff().is_err() {
+            super::event("emulator handoff cleanup failed");
+        }
+        const PATH: &std::ffi::CStr = c"sd:/ultimate/smash-switch-connect/account.txt";
+        let loaded = super::entry_exists(PATH).and_then(|present| {
+            if !present { return Ok(None); }
+            Account::read(std::fs::File::open(PATH.to_str().unwrap())?).map(Some)
+        });
+        if let Ok(Some(account)) = loaded {
+            self.account = account;
+        }
     }
     fn publish(&self, message: &'static str) {
         let ip=self.ip.map(|ip|ip.to_string()).unwrap_or_default();
@@ -145,7 +151,7 @@ impl Editor {
         };
         *LABELS.lock().unwrap_or_else(|e|e.into_inner()) = Labels {
             address,port:label(&self.port.to_string()),has_password:!self.password.is_empty(),profile:self.profile,
-            email_set:!self.account.email.is_empty(),account_password_set:!self.account.password.is_empty(),region:self.official.unwrap_or_default(),message,
+            email_set:self.editing_account && !self.account.email.is_empty(),account_password_set:self.editing_account && !self.account.password.is_empty(),region:self.official.unwrap_or_default(),message,
         };
     }
     fn edit(&mut self, field: Field) {
@@ -218,6 +224,9 @@ impl Editor {
     pub(super) fn file_command(&mut self, command: Command<'_>, dispatch: impl FnOnce(Command<'_>)) {
         if matches!(command, Command::PrivateTeardown) {
             super::quickplay::teardown::request();
+            return;
+        }
+        if super::quickplay::private_owner_present() {
             return;
         }
         self.trial.leave_region();
@@ -296,6 +305,12 @@ impl Editor {
         if self.pending.is_some() { return; }
         let Some((generation,action))=REQUEST.take() else {return;};
         if generation!=visit { REQUEST.finished(generation); return; }
+        if super::quickplay::private_owner_present()
+            && action != Action::OpenSmashMenu as u8 && action != Action::InternalOnline as u8 {
+            // The private visit owns this editor through terminal cleanup.
+            REQUEST.finished(generation);
+            return;
+        }
         match action {
             n if n == Action::OpenSmashMenu as u8 => {
                 super::quickplay::show_if_configured();
@@ -304,7 +319,13 @@ impl Editor {
             n if n == Action::InternalOnline as u8 => {
                 if !self.online.as_ref().is_some_and(|entry| entry.for_generation(visit)) {
                     self.online = None;
-                    self.online = super::quickplay::Entry::open(visit, super::quickplay::opensmash).ok();
+                    self.editing_account = false;
+                    if self.trial.idle_for_private_online() {
+                        self.online = super::quickplay::Entry::open(visit, super::quickplay::opensmash).ok();
+                    }
+                    if self.online.is_none() {
+                        super::quickplay::rejected(visit);
+                    }
                 }
                 self.publish(if self.online.is_some() { "Joining internal relay" } else { "Check internal settings" });
             }
@@ -336,6 +357,7 @@ impl Editor {
                 self.official=None;
                 erase(&mut self.password);
                 self.editing_account=true;
+                self.initialize_account();
                 self.account_note = self.trial.account_status();
                 self.publish(self.account_note);
             }

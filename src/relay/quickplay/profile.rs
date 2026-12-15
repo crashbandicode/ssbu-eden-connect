@@ -85,6 +85,24 @@ impl NativeProfile {
         })
     }
 
+    /// Qualify the mounted fixture before opening its provider settings or constructing a JOIN.
+    pub fn prepare_on_mounted_save<T>(
+        self,
+        selected: OnlineMode,
+        exists: impl FnMut(&CStr) -> std::io::Result<bool>,
+        prepare: impl FnOnce() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let OnlineMode::Internal(visit) = selected else {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        };
+        let key = visit.admission.get();
+        if Self::from_key(key) != Some(self) || Self::visit(key) != Some(visit)
+            || !self.owns_mounted_save(exists)? {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        prepare()
+    }
+
     pub fn owns_mounted_save(
         self,
         mut exists: impl FnMut(&CStr) -> std::io::Result<bool>,
@@ -167,6 +185,28 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn admission_checks_selection_and_exclusive_mount_before_opening_settings() {
+        let profile = NativeProfile::OpenSmash;
+        let selected = OnlineMode::Internal(NativeProfile::visit(profile.key(3)).unwrap());
+        for mode in [OnlineMode::Nintendo, OnlineMode::Closed,
+                     OnlineMode::Internal(NativeProfile::visit(NativeProfile::Arena.key(3)).unwrap())] {
+            assert!(profile.prepare_on_mounted_save::<()>(
+                mode, |_| panic!("wrong provider probed storage"), || panic!("opened provider"),
+            ).is_err());
+        }
+        for (own, other) in [(false, false), (false, true), (true, true), (true, false)] {
+            let mut prepared = false;
+            let result = profile.prepare_on_mounted_save(selected,
+                |path| Ok(if path == profile.save_marker() { own } else { other }),
+                || { prepared = true; Ok(()) });
+            assert_eq!(result.is_ok(), own && !other);
+            assert_eq!(prepared, own && !other);
+        }
+        assert!(profile.prepare_on_mounted_save::<()>(selected,
+            |_| Err(std::io::ErrorKind::InvalidData.into()), || panic!("opened after FS error")).is_err());
     }
 
     #[test]

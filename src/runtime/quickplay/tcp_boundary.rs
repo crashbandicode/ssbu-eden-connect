@@ -265,27 +265,64 @@ impl<B: NexBackend> TcpForward<B> {
         self.channels.iter().all(Option::is_none)
     }
 
-    // Serve existing streams first, then permit at most one relay connect per
-    // worker turn. A stream error tears down only that game's socket.
+    // The editor owns every channel until it closes the old visit. Recheck
+    // ownership before each read, send and half-close. Already accepted kernel
+    // writes can finish on the same pinned peer while the editor retires it.
     pub(super) fn service(
         &mut self,
         backend: &mut B,
         current: impl Fn() -> (OnlineMode, u64),
     ) -> io::Result<()> {
-        let (mode, now) = current();
-        if mode != self.mode || !matches!(backend.confirmed(mode, now), Ok(true)) {
-            self.withdraw();
-            self.close(backend);
-            return Err(io::ErrorKind::NotConnected.into());
+        let expected = self.mode;
+        let store = self.store;
+        let publication = self.publication;
+        let owned_current = || {
+            let (mode, now) = current();
+            if store.listeners.load(Ordering::Acquire) == publication {
+                (mode, now)
+            } else {
+                (OnlineMode::Closed, now)
+            }
+        };
+        let (mode, now) = owned_current();
+        if mode != expected || !matches!(backend.confirmed(mode, now), Ok(true)) {
+            return self.disconnect(backend);
         }
+
         for service in Service::BOTH {
             let key = service as usize;
             if let Some(channel) = &mut self.channels[key] {
-                if !matches!(channel.pump(), Ok(true)) {
+                let mut ended = false;
+                let progress = channel.pump(&mut || {
+                    let (mode, now) = owned_current();
+                    if mode == expected && matches!(backend.confirmed(mode, now), Ok(true)) {
+                        return Ok(());
+                    }
+                    ended = true;
+                    Err(io::ErrorKind::NotConnected.into())
+                });
+                if ended {
+                    // Both pipes belong to this editor's old visit. Dropping
+                    // them discards any userspace bytes still buffered here.
+                    return self.disconnect(backend);
+                }
+                if !matches!(progress, Ok(true)) {
                     backend.close(service);
                     self.channels[key] = None;
                 }
             }
+        }
+
+        let opening_current = || {
+            let (mode, now) = owned_current();
+            #[cfg(target_os = "switch")]
+            if super::TEARDOWN.draining() {
+                return (OnlineMode::Closed, now);
+            }
+            (mode, now)
+        };
+        if opening_current().0 != expected {
+            return Ok(());
         }
         for service in Service::BOTH {
             let key = service as usize;
@@ -308,12 +345,23 @@ impl<B: NexBackend> TcpForward<B> {
             if guest.set_nonblocking(true).is_err() {
                 break;
             }
-            if let Ok(upstream) = backend.open(service, source.port(), destination, &current) {
+            if let Ok(upstream) = backend.open(service, source.port(), destination, &opening_current) {
+                let (mode, now) = opening_current();
+                if mode != expected || !matches!(backend.confirmed(mode, now), Ok(true)) {
+                    backend.close(service);
+                    break;
+                }
                 self.channels[key] = Some(Channel::new(guest, upstream));
             }
             break;
         }
         Ok(())
+    }
+
+    fn disconnect(&mut self, backend: &mut B) -> io::Result<()> {
+        self.withdraw();
+        self.close(backend);
+        Err(io::ErrorKind::NotConnected.into())
     }
 
     fn close(&mut self, backend: &mut B) {
@@ -385,10 +433,16 @@ pub(super) fn connect_raw(
 pub(super) fn connect_raw(
     address: SocketAddrV4,
     timeout: Duration,
-    _mode: OnlineMode,
-    _current: &dyn Fn() -> (OnlineMode, u64),
+    mode: OnlineMode,
+    current: &dyn Fn() -> (OnlineMode, u64),
 ) -> io::Result<Arc<TcpStream>> {
+    if current().0 != mode {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
     let socket = TcpStream::connect_timeout(&SocketAddr::V4(address), timeout)?;
+    if current().0 != mode {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
     socket.set_write_timeout(Some(timeout))?;
     Ok(Arc::new(socket))
 }
@@ -400,10 +454,23 @@ fn open_relay(
     destination: SocketAddrV4,
     current: &dyn Fn() -> (OnlineMode, u64),
 ) -> io::Result<Arc<TcpStream>> {
+    let endpoint = relay.prepared_endpoint().ok_or(io::ErrorKind::NotConnected)?;
+    let confirmed = relay.confirmed_for_connect().ok_or(io::ErrorKind::NotConnected)?;
+    let live = || {
+        let (mode, now) = current();
+        if confirmed(mode, now) {
+            (mode, now)
+        } else {
+            (OnlineMode::Closed, now)
+        }
+    };
     let mut opened = None;
-    let (mode, _) = current();
-    relay.open_stream(service as i32, source_port, destination, current, |address, timeout| {
-        let socket = connect_raw(address, timeout, mode, current)?;
+    let (mode, _) = live();
+    relay.open_stream(service as i32, source_port, destination, live, |address, timeout| {
+        if address != endpoint {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let socket = connect_raw(address, timeout, mode, &live)?;
         opened = Some(Arc::clone(&socket));
         Ok(RelayStream {
             socket,
@@ -437,9 +504,9 @@ impl Channel {
         }
     }
 
-    fn pump(&mut self) -> io::Result<bool> {
-        let outward = self.outbound.pump(&self.guest, &self.upstream)?;
-        let inward = self.inbound.pump(&self.upstream, &self.guest)?;
+    fn pump(&mut self, check: &mut impl FnMut() -> io::Result<()>) -> io::Result<bool> {
+        let outward = self.outbound.pump(&self.guest, &self.upstream, check)?;
+        let inward = self.inbound.pump(&self.upstream, &self.guest, check)?;
         Ok(outward || inward)
     }
 }
@@ -467,15 +534,22 @@ impl Pipe {
         }
     }
 
-    fn pump(&mut self, mut from: &TcpStream, mut to: &TcpStream) -> io::Result<bool> {
+    fn pump(
+        &mut self,
+        mut from: &TcpStream,
+        mut to: &TcpStream,
+        check: &mut impl FnMut() -> io::Result<()>,
+    ) -> io::Result<bool> {
         if self.eof {
             return Ok(false);
         }
+        check()?;
         if self.start == self.end {
             match from.read(&mut self.bytes) {
                 Ok(0) => {
-                    self.eof = true;
+                    check()?;
                     to.shutdown(Shutdown::Write)?;
+                    self.eof = true;
                     return Ok(false);
                 }
                 Ok(count) => {
@@ -486,6 +560,7 @@ impl Pipe {
                 Err(err) => return Err(err),
             }
         }
+        check()?;
         match to.write(&self.bytes[self.start..self.end]) {
             Ok(0) => Err(io::ErrorKind::WriteZero.into()),
             Ok(count) => {
@@ -510,4 +585,5 @@ fn retryable(err: &io::Error) -> bool {
 }
 
 #[cfg(all(test, not(target_os = "switch")))]
+#[path = "tcp_boundary/tests.rs"]
 mod tests;
