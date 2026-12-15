@@ -375,17 +375,19 @@ impl Lobby {
     }
 }
 
-/// Native LIST entries are an ordered snapshot, independent of relay members.
+/// Native LIST replies share a sequence and deadline; UDP can deliver END first.
 /// A timed-out scan retains its eligible replies. A later empty end clears it.
 #[derive(Default)]
 struct Directory {
     pending: Option<(u32, u64)>,
+    ended: bool,
     entries: Vec<crate::ldn::Network>,
 }
 
 impl Directory {
     fn begin(&mut self, sequence: u32, now: u64) {
         self.pending = Some((sequence, now.saturating_add(500)));
+        self.ended = false;
         self.entries.clear();
     }
 
@@ -408,9 +410,9 @@ impl Directory {
                 self.entries.push(*net);
                 true
             }
-            Some(11) if packet.len() == 9 => {
+            Some(11) if packet.len() == 9 && !self.ended => {
+                self.ended = true;
                 if packet[8] == 0 { self.entries.clear(); }
-                self.pending = None;
                 true
             }
             _ => false,
@@ -778,6 +780,11 @@ mod directory_tests {
         assert!(directory.receive(&row, 401));
         assert!(directory.receive(b"SN\x02\x0b\0\0\0\x08\0", 402));
         assert!(directory.entries.is_empty());
+        // The terminal count is informational. A matching datagram can arrive later.
+        assert!(!directory.receive(b"SN\x02\x0b\0\0\0\x08\0", 403));
+        assert!(directory.receive(&row, 899));
+        assert!(!directory.receive(&row, 900));
+        assert_eq!(directory.entries.len(), 1);
         directory.begin(8, 500);
         assert!(!directory.receive(&row, 1000));
     }

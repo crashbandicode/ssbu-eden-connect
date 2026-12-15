@@ -35,6 +35,7 @@ impl Lease {
     pub(super) fn start(visit: Visit, serial: u64, start: Instant, socket: Arc<BoundUdp>,
                         local: SocketAddrV4, connection: Connection) -> io::Result<Self> {
         let scope = Arc::new(Scope { visit, serial, stopped: AtomicBool::new(false), admission: OnceLock::new() });
+        local_scene::OFFICIAL_DEPARTURE.begin(visit.admission.get());
         Self::spawn(scope, start, |scope, incoming| Worker { scope, socket, local,
             endpoint: connection.endpoint(), join: Some(connection), pulse: None, terminal: None,
             admission_end: 0, incoming })
@@ -117,6 +118,7 @@ impl Protocol for Worker {
             c.receive(from, packet, at).map_err(|reason| crate::relay::official::refusal_message(reason, "Official lobby refused admission"))?;
             if let Some(pulse) = c.take_heartbeat() {
                 self.pulse = Some(pulse);
+                local_scene::OFFICIAL_DEPARTURE.admitted(self.scope.visit.admission.get());
                 let admitted = self.join.take().expect("admitted connection");
                 self.scope.admission.set(Ok(Mutex::new(Some(admitted)))).map_err(|_| "Local Wireless ended")?;
             }
@@ -139,9 +141,11 @@ impl Drop for Worker {
         // Only type-8 LEAVE may cross the bounded scene-release window.
         if let Some(frame) = &self.terminal {
             if local_scene::MODE.permits(Some(self.scope.visit.scene))
-                || local_scene::closing_window(self.scope.visit.scene) {
+                || local_scene::closing_window(self.scope.visit.scene)
+                || (self.pulse.is_some() && local_scene::take_official_departure(self.scope.visit.admission.get())) {
                 let _ = self.socket.write_packet(self.endpoint, frame);
             }
         }
+        local_scene::OFFICIAL_DEPARTURE.forget(self.scope.visit.admission.get());
     }
 }
