@@ -186,30 +186,21 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
     Some(LOCAL_CAPACITY)
 }
 
-// The game has already copied this SARC, including TrainingRooms' optional
-// waiting HUD. Relocate one intact key-help layout into the padding before
-// the shader. Its old span makes room for one additional native TextBox.
+mod waiting;
+
+// Commit only after the directory, pane tree and all copy ranges have been validated.
 pub fn add_waiting_status(archive: &mut [u8]) -> bool {
-    const DATA:usize=12288;
-    const LAYOUT_NODE:usize=32+54*16;
-    const HELP_NODE:usize=LAYOUT_NODE+16;
-    let (directory,layout_hash,start,end,help,spare,insert,source) = match archive.len() {
-        1_284_116 => (0x011b059e,0x7390d5c1,93248,109384,109392,25472,14376,8952),
-        1_836_932 => (0x6df1deb6,0xaffb84ba,93160,378892,378896,25344,283972,88064),
-        // TrainingRooms' current info_waiting.tra1 output. Keep both signatures exact.
-        1_914_756 => (0x795e6b4a,0xfa99335c,93160,389860,389864,25344,294940,88176),
-        _=>return false,
-    };
-    if signature(&archive[..DATA])!=directory || signature(&archive[DATA+start..DATA+end])!=layout_hash {
-        return false;
+    let Some(edit) = waiting::plan(archive) else { return false; };
+    let data = edit.data;
+    if let Some((node, old, dest)) = edit.move_help {
+        archive.copy_within(data + old.start..data + old.end, data + dest);
+        put32(archive, node + 8, dest);
+        put32(archive, node + 12, dest + old.len());
     }
-    const HELP_SIZE:usize=2432;
-    archive.copy_within(DATA+help..DATA+help+HELP_SIZE,DATA+spare);
-    put32(archive,HELP_NODE+8,spare);
-    put32(archive,HELP_NODE+12,spare+HELP_SIZE);
-    put32(archive,LAYOUT_NODE+12,end+LOCAL_TEXT);
-    let layout=&mut archive[DATA+start..DATA+end+LOCAL_TEXT];
-    let original=end-start;
+    let original = edit.layout.len();
+    let (insert, source) = (edit.insert, edit.source);
+    put32(archive, edit.node + 12, edit.layout.end + LOCAL_TEXT);
+    let layout = &mut archive[data + edit.layout.start..data + edit.layout.end + LOCAL_TEXT];
     layout.copy_within(insert..original,insert+LOCAL_TEXT);
     layout.copy_within(source..source+168,insert);
     put32(layout,12,original+LOCAL_TEXT);
