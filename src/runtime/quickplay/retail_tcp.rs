@@ -44,8 +44,7 @@ struct Retail {
     curl_resolve: CurlResolve,
     curl_errno: Errno,
     base: usize,
-    auth_host: CString,
-    auth_station: CString,
+    auth_url: CString,
 }
 
 static RETAIL: OnceLock<Retail> = OnceLock::new();
@@ -74,20 +73,24 @@ unsafe extern "C" {
     fn set_errno(error: i32);
 }
 
-// The auth job copies this hostname into its resolver before starting the worker.
-#[skyline::hook(offset=0x23d408, inline)]
-unsafe fn auth_host(ctx: &mut InlineCtx) {
-    if !matches!(native_scope(), Scope::Internal(_)) { return; }
-    if let Some(retail) = RETAIL.get() {
-        ctx.registers[1].set_x(retail.auth_host.as_ptr() as u64);
+// The alternate facade overload passes a host and port with no URL. Use
+// the full URL overload for a selected private visit so retail can derive
+// both WebSocket URIs from the same scheme.
+#[skyline::hook(offset=0x2492c8, inline)]
+unsafe fn use_auth_url(ctx: &mut InlineCtx) {
+    if matches!(native_scope(), Scope::Internal(_)) {
+        ctx.registers[5].set_x(0);
     }
 }
 
-#[skyline::hook(offset=0x23df3c, inline)]
-unsafe fn auth_station(ctx: &mut InlineCtx) {
-    if matches!(native_scope(), Scope::Stock) { return; }
+// The facade copies x4 into the login work object's native URL string at
+// +0x23cda0. Secure setup reuses that scheme with its issued station address
+// and port at +0x23ed98.
+#[skyline::hook(offset=0x249424, inline)]
+unsafe fn auth_url(ctx: &mut InlineCtx) {
+    if !matches!(native_scope(), Scope::Internal(_)) { return; }
     if let Some(retail) = RETAIL.get() {
-        ctx.registers[1].set_x(retail.auth_station.as_ptr() as u64);
+        ctx.registers[4].set_x(retail.auth_url.as_ptr() as u64);
     }
 }
 
@@ -321,16 +324,11 @@ pub(super) fn install() -> bool {
     let Ok((curl_sdk, previous_curl)) = imports::qualify(&CURL_CONNECT) else { return false };
     let Ok((curl_resolver, previous_curl_resolver)) = imports::qualify(&CURL_RESOLVER) else { return false };
     let Ok((curl_errno, _)) = imports::qualify(&CURL_ERRNO) else { return false };
-    let Ok(fixture_hostname) = CString::new(GAME_SERVICE.to_string()) else { return false };
-    // The retail auth StationURL carries a separate URI for its WebSocket transport.
     let auth_port = tcp_boundary::Service::Auth.port();
-    let Ok(fixture_station) = CString::new(format!(
-        "prudp:/address={GAME_SERVICE};port={auth_port};stream=10;sid=1;type=2;Uri=ws://{GAME_SERVICE}:{auth_port}/"
-    )) else { return false };
+    let Ok(fixture_url) = CString::new(format!("http://{GAME_SERVICE}:{auth_port}/")) else { return false };
     let retail = Retail {
         base,
-        auth_host: fixture_hostname,
-        auth_station: fixture_station,
+        auth_url: fixture_url,
         resolve: unsafe { std::mem::transmute::<usize, Resolve>(resolver) },
         connect: unsafe { std::mem::transmute::<usize, Connect>(sdk) },
         curl_resolve: unsafe { std::mem::transmute::<usize, CurlResolve>(curl_resolver) },
@@ -357,13 +355,13 @@ pub(super) fn install() -> bool {
         }
         return false;
     }
-    skyline::install_hooks!(auth_host, auth_station, station_address, schedule_websocket, websocket_started);
+    skyline::install_hooks!(use_auth_url, auth_url, station_address, schedule_websocket, websocket_started);
     true
 }
 
 const WINDOWS: &[(usize, u32)] = &[
-    (0x23d408, 0xeaa0fac2),
-    (0x23df3c, 0x8a6c49a2),
+    (0x2492c8, 0x135567e2),
+    (0x249424, 0xfb5da103),
     (0x1f3450, 0x0f675dfd),
     (0x1bdbc8, 0x7c138006),
     (0x1bdd04, 0xf2bf4bbf),
