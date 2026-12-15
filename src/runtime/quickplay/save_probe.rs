@@ -115,6 +115,7 @@ pub(in crate::runtime) fn command() {
         crate::runtime::event(match observed {
             Some(true) => "Offline private store witnessed; original buffers restored",
             Some(false) => "Offline store restored; fixture buffers not distinguishable",
+            // restriction: INTERNAL-ONLINE
             None => "Offline store probe refused",
         });
         return;
@@ -135,6 +136,7 @@ pub(in crate::runtime) fn command() {
         }
     }
     release();
+    // restriction: INTERNAL-ONLINE
     crate::runtime::event("Offline store preparation refused");
 }
 
