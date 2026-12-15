@@ -12,11 +12,9 @@ const RESOLVER: imports::Import = imports::Import {
     plt: 0x39c1300, slot: 0x529f860, symbol: c"_ZN2nn6socket11GetAddrInfoEPKcS2_PK8addrinfoPPS3_",
 };
 const BLOCKED_HOST: &std::ffi::CStr = c"127.0.0.1";
-const AUTH_STATION: &std::ffi::CStr =
-    c"prudp:/address=10.13.0.1;port=60000;stream=10;sid=1;type=2";
 type Connect = unsafe extern "C" fn(i32, *const libc::sockaddr_in, u32) -> i32;
 type Resolve = unsafe extern "C" fn(*const i8, *const i8, *const std::ffi::c_void, *mut *mut std::ffi::c_void) -> i32;
-struct Retail { connect: Connect, resolve: Resolve, base: usize, auth_host: CString }
+struct Retail { connect: Connect, resolve: Resolve, base: usize, auth_host: CString, auth_station: CString }
 static RETAIL: OnceLock<Retail> = OnceLock::new();
 
 unsafe extern "C" {
@@ -41,8 +39,9 @@ unsafe fn auth_host(ctx: &mut InlineCtx) {
 
 #[skyline::hook(offset=0x23df3c, inline)]
 unsafe fn auth_station(ctx: &mut InlineCtx) {
-    if !matches!(native_scope(), Scope::Stock) {
-        ctx.registers[1].set_x(AUTH_STATION.as_ptr() as u64);
+    if matches!(native_scope(), Scope::Stock) { return; }
+    if let Some(retail) = RETAIL.get() {
+        ctx.registers[1].set_x(retail.auth_station.as_ptr() as u64);
     }
 }
 
@@ -155,7 +154,12 @@ pub(super) fn install() -> bool {
     let Ok((sdk, previous)) = imports::qualify(&CONNECT) else { return false };
     let Ok((resolver, previous_resolver)) = imports::qualify(&RESOLVER) else { return false };
     let Ok(fixture_hostname) = CString::new(GAME_SERVICE.to_string()) else { return false };
-    if RETAIL.set(Retail { auth_host: fixture_hostname, resolve: unsafe { std::mem::transmute::<usize, Resolve>(resolver) }, connect: unsafe { std::mem::transmute::<usize, Connect>(sdk) }, base }).is_err() {
+    // The retail auth StationURL carries a separate URI for its WebSocket transport.
+    let auth_port = tcp_boundary::Service::Auth.port();
+    let Ok(fixture_station) = CString::new(format!(
+        "prudp:/address={GAME_SERVICE};port={auth_port};stream=10;sid=1;type=2;Uri=ws://{GAME_SERVICE}:{auth_port}/"
+    )) else { return false };
+    if RETAIL.set(Retail { auth_host: fixture_hostname, auth_station: fixture_station, resolve: unsafe { std::mem::transmute::<usize, Resolve>(resolver) }, connect: unsafe { std::mem::transmute::<usize, Connect>(sdk) }, base }).is_err() {
         return false;
     }
     if unsafe { ((base + CONNECT.slot) as *const usize).read_volatile() } != previous

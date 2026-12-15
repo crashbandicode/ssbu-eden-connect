@@ -37,7 +37,7 @@ impl Service {
         }
     }
 
-    fn port(self) -> u16 {
+    pub(super) fn port(self) -> u16 {
         match self {
             Self::Auth => 60000,
             Self::Secure => 60001,
