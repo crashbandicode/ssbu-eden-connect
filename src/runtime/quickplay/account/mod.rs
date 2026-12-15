@@ -46,7 +46,10 @@ impl Fixture {
             id: 0,
         };
         relay.load_account_cache(mode, now_ms, &mut fixture.cache, &mut fixture.length)?;
-        let filled = fixture.cache.get(..=fixture.length).ok_or(io::ErrorKind::InvalidData)?;
+        let filled = fixture
+            .cache
+            .get(..=fixture.length)
+            .ok_or(io::ErrorKind::InvalidData)?;
         CStr::from_bytes_with_nul(filled).map_err(|_| io::ErrorKind::InvalidData)?;
         let mut id = [0; 8];
         relay.load_account_id(mode, now_ms, &mut id)?;

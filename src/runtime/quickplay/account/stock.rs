@@ -1,5 +1,5 @@
 //! Static guards and caller adapters for retail 13.0.5 system account work.
-use super::{Provider, Route, Scope, CACHE_CAPACITY};
+use super::{CACHE_CAPACITY, Provider, Route, Scope};
 use std::{
     ffi::{c_char, c_void},
     mem,
@@ -8,6 +8,12 @@ use std::{
 const APP_PREFLIGHT: usize = 0x1681180;
 pub(in crate::runtime::quickplay) const APP_PREFLIGHT_STORE: usize = 0x22b887c;
 pub(in crate::runtime::quickplay) const NEX_SCHEDULE: usize = 0x249a20;
+pub(in crate::runtime::quickplay) const SAVE_PROFILE_CHECK: usize = 0x1976294;
+pub(in crate::runtime::quickplay) const REQUEST_WITH_PENDING_CONTEXT: usize = 0x3755a38;
+pub(in crate::runtime::quickplay) const REQUEST_WITH_ACCOUNT: usize = 0x3755ac0;
+pub(in crate::runtime::quickplay) const LOAD_WITH_PENDING_CONTEXT: usize = 0x3755c6c;
+pub(in crate::runtime::quickplay) const ENSURE_WITH_ACCOUNT: usize = 0x3755ebc;
+pub(in crate::runtime::quickplay) const INFO_WITH_ACCOUNT: usize = 0x37560b8;
 const NEX_WORKER: usize = 0x249cd0;
 pub(in crate::runtime::quickplay) const NEX_WORKER_SLOT: usize = 0x52a7a68;
 const NEX_STRING_ASSIGN: usize = 0x1b3cb0;
@@ -30,9 +36,15 @@ const WINDOWS: &[(usize, u32)] = &[
     (0x16812d4, 0xe77ec4ee),
     (0x16812e0, 0xba7b12e4),
     (0x16812ec, 0xac370c52),
+    (SAVE_PROFILE_CHECK, 0x69dd081e),
     (0x19762a8, 0x55107d48),
     (0x22b8818, 0xe77ca334),
     (APP_PREFLIGHT_STORE, 0xf7c4fd4b),
+    (REQUEST_WITH_PENDING_CONTEXT, 0xfad1570d),
+    (REQUEST_WITH_ACCOUNT, 0xd8baa899),
+    (LOAD_WITH_PENDING_CONTEXT, 0x3ed61c87),
+    (ENSURE_WITH_ACCOUNT, 0xd549a962),
+    (INFO_WITH_ACCOUNT, 0x6536962b),
     (0x3755f54, 0x425d6afa),
     (0x3755f74, 0x23eb1198),
     (0x3756150, 0x518542be),
@@ -148,10 +160,7 @@ impl RetailAccount {
     ///
     /// # Safety
     /// worker is the live retail callback object in its native scheduling phase.
-    unsafe fn default_worker_live(
-        &self,
-        worker: *const u8,
-    ) -> bool {
+    unsafe fn default_worker_live(&self, worker: *const u8) -> bool {
         if worker.is_null() {
             return false;
         }
@@ -206,18 +215,19 @@ impl RetailAccount {
             let mut length = 0;
             let string = unsafe { worker.add(0xe8).cast::<*mut c_void>().read() };
             let id = unsafe { worker.add(0xf0).cast::<*mut u64>().read() };
-            if let Route::Fixture(account_id) = provider.load_outputs(scope, &mut cache, &mut length)
-                && !string.is_null()
-                && !id.is_null()
-            {
-                let assign: unsafe extern "C" fn(*mut c_void, *const c_char) =
-                    unsafe { mem::transmute(self.base + NEX_STRING_ASSIGN) };
-                unsafe {
-                    assign(string, cache.as_ptr().cast::<c_char>());
-                    id.write(account_id);
-                    worker.add(0xa8).cast::<u32>().write(0);
+            if !string.is_null() && !id.is_null() {
+                if let Route::Fixture(account_id) =
+                    provider.load_outputs(scope, &mut cache, &mut length)
+                {
+                    let assign: unsafe extern "C" fn(*mut c_void, *const c_char) =
+                        unsafe { mem::transmute(self.base + NEX_STRING_ASSIGN) };
+                    unsafe {
+                        assign(string, cache.as_ptr().cast::<c_char>());
+                        id.write(account_id);
+                        worker.add(0xa8).cast::<u32>().write(0);
+                    }
+                    result = NEX_SUCCESS;
                 }
-                result = NEX_SUCCESS;
             }
             crate::https::wipe(&mut cache);
         }

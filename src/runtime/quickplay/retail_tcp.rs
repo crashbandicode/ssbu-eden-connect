@@ -8,10 +8,15 @@ use std::{net::{Ipv4Addr, SocketAddrV4}, num::NonZeroU32, sync::OnceLock};
 const CONNECT: imports::Import = imports::Import {
     plt: 0x39c1270, slot: 0x529f818, symbol: c"_ZN2nn6socket7ConnectEiPK8sockaddrj",
 };
+const RESOLVER: imports::Import = imports::Import {
+    plt: 0x39c1300, slot: 0x529f860, symbol: c"_ZN2nn6socket11GetAddrInfoEPKcS2_PK8addrinfoPPS3_",
+};
+const BLOCKED_HOST: &std::ffi::CStr = c"127.0.0.1";
 const AUTH_STATION: &std::ffi::CStr =
     c"prudp:/address=10.13.0.1;port=60000;stream=10;sid=1;type=2";
 type Connect = unsafe extern "C" fn(i32, *const libc::sockaddr_in, u32) -> i32;
-struct Retail { connect: Connect, base: usize }
+type Resolve = unsafe extern "C" fn(*const i8, *const i8, *const std::ffi::c_void, *mut *mut std::ffi::c_void) -> i32;
+struct Retail { connect: Connect, resolve: Resolve, base: usize }
 static RETAIL: OnceLock<Retail> = OnceLock::new();
 
 unsafe extern "C" {
@@ -53,13 +58,26 @@ unsafe fn station_address(ctx: &mut InlineCtx) {
         count += 1;
     };
     if !valid {
-        ctx.registers[1].set_x(c"127.0.0.1".as_ptr() as u64);
+        ctx.registers[1].set_x(BLOCKED_HOST.as_ptr() as u64);
     }
 }
 
 #[unsafe(naked)]
 unsafe extern "C" fn connect_entry() {
     core::arch::naked_asm!("mov x3, x30", "b {dispatch}", dispatch=sym connect);
+}
+
+// The numeric fixture station bypasses DNS. A fallback, including one
+// scheduled by the game at title startup, must not resolve a retail host.
+unsafe extern "C" fn resolve(node: *const i8, service: *const i8, hints: *const std::ffi::c_void,
+    result: *mut *mut std::ffi::c_void) -> i32 {
+    if matches!(native_scope(), Scope::Stock) {
+        if let Some(retail) = RETAIL.get() {
+            return unsafe { (retail.resolve)(node, service, hints, result) };
+        }
+    }
+    if !result.is_null() { unsafe { result.write(std::ptr::null_mut()) }; }
+    8 // EAI_NONAME in the SDK resolver ABI.
 }
 
 fn fail(code: i32) -> i32 {
@@ -126,11 +144,19 @@ pub(super) fn install() -> bool {
         bytes.iter().fold(2166136261u32, |hash, byte| (hash ^ u32::from(*byte)).wrapping_mul(16777619)) == expected
     }) { return false; }
     let Ok((sdk, previous)) = imports::qualify(&CONNECT) else { return false };
-    if RETAIL.set(Retail { connect: unsafe { std::mem::transmute::<usize, Connect>(sdk) }, base }).is_err() {
+    let Ok((resolver, previous_resolver)) = imports::qualify(&RESOLVER) else { return false };
+    if RETAIL.set(Retail { resolve: unsafe { std::mem::transmute::<usize, Resolve>(resolver) }, connect: unsafe { std::mem::transmute::<usize, Connect>(sdk) }, base }).is_err() {
         return false;
     }
     if unsafe { ((base + CONNECT.slot) as *const usize).read_volatile() } != previous
         || Patch::in_text(CONNECT.slot).data(connect_entry as *const () as usize).is_err() {
+        return false;
+    }
+    if unsafe { ((base + RESOLVER.slot) as *const usize).read_volatile() } != previous_resolver
+        || Patch::in_text(RESOLVER.slot).data(resolve as *const () as usize).is_err() {
+        if unsafe { ((base + CONNECT.slot) as *const usize).read_volatile() } == connect_entry as *const () as usize {
+            let _ = Patch::in_text(CONNECT.slot).data(previous);
+        }
         return false;
     }
     skyline::install_hooks!(auth_station, station_address);

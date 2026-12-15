@@ -26,6 +26,7 @@ static SELECTED: AtomicU32 = AtomicU32::new(0);
 
 // NATIVE is set only by a second, explicit A on the admitted private seat.
 // Keep its ownership on transport loss until leaving the native Online sequence.
+static FIXTURE_BOOT: AtomicBool = AtomicBool::new(false);
 static NATIVE: AtomicU32 = AtomicU32::new(0);
 static READY: AtomicU32 = AtomicU32::new(0);
 static HOOKS: OnceLock<bool> = OnceLock::new();
@@ -37,7 +38,9 @@ fn visit(generation: u32) -> Option<Visit> {
 
 fn native_scope() -> account::Scope {
     let generation = NATIVE.load(Ordering::Acquire);
-    let Some(visit) = visit(generation) else { return account::Scope::Stock };
+    let Some(visit) = visit(generation) else {
+        return if FIXTURE_BOOT.load(Ordering::Acquire) { account::Scope::Closed } else { account::Scope::Stock };
+    };
     if SELECTED.load(Ordering::Acquire) == generation && READY.load(Ordering::Acquire) == generation {
         account::Scope::Internal(visit)
     } else {
@@ -66,8 +69,17 @@ pub(super) fn main_transition(sequence: u32) {
 }
 
 pub(super) fn install() {
-    if super::entry_exists(developer::SETTINGS).unwrap_or(false) {
-        HOOKS.get_or_init(|| account::install() && retail_tcp::install());
+    if !super::entry_exists(developer::SETTINGS).unwrap_or(false) { return; }
+    let exclusive = File::open(developer::SETTINGS.to_str().unwrap()).ok()
+        .and_then(|mut file| crate::https::Scratch::read_limited(&mut file, 4097).ok())
+        .is_some_and(|config| config.bytes().len() <= 4096 &&
+            crate::https::json::field(config.bytes(), "fixture_boot").ok().flatten() == Some("true"));
+    FIXTURE_BOOT.store(exclusive, Ordering::Release);
+    let ready = *HOOKS.get_or_init(|| account::install() && retail_tcp::install());
+    if exclusive && !ready {
+        // The opted-in isolated profile cannot continue into retail's boot login.
+        super::event("Internal fixture startup stopped: account or socket hooks unavailable");
+        std::process::exit(1);
     }
 }
 
@@ -180,7 +192,7 @@ impl Entry {
             self.admitted = true;
             // This marker is inside the manufactured title save mounted by the game.
             // Merely copying the developer pointer to a regular profile cannot arm Online.
-            if !super::entry_exists(c"save:/ssc-internal-fixture")? {
+            if !FIXTURE_BOOT.load(Ordering::Acquire) || !super::entry_exists(c"save:/ssc-internal-fixture")? {
                 return Ok(Some("Internal relay admitted; use fixture save"));
             }
             if HOOKS.get() != Some(&true) {

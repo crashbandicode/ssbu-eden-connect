@@ -1,7 +1,11 @@
 //! The retail scheduler keeps ownership of both native task objects.
 use super::{
     Provider, Scope,
-    stock::{APP_PREFLIGHT_STORE, NEX_SCHEDULE, NEX_WORKER_SLOT, RetailAccount},
+    stock::{
+        APP_PREFLIGHT_STORE, ENSURE_WITH_ACCOUNT, INFO_WITH_ACCOUNT, LOAD_WITH_PENDING_CONTEXT,
+        NEX_SCHEDULE, NEX_WORKER_SLOT, REQUEST_WITH_ACCOUNT, REQUEST_WITH_PENDING_CONTEXT,
+        RetailAccount, SAVE_PROFILE_CHECK,
+    },
 };
 use crate::{https::Visit, relay::quickplay::NativeRelay};
 use skyline::hooks::{InlineCtx, Region, getRegionAddress};
@@ -39,19 +43,26 @@ impl Worker {
 
     fn bind(&self, worker: usize, visit: Visit) -> bool {
         if worker <= RESERVED
-            || self.owner.compare_exchange(FREE, RESERVED, Ordering::Acquire, Ordering::Relaxed).is_err()
+            || self
+                .owner
+                .compare_exchange(FREE, RESERVED, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
         {
             return false;
         }
         self.scene.store(visit.scene.get(), Ordering::Relaxed);
-        self.admission.store(visit.admission.get(), Ordering::Relaxed);
+        self.admission
+            .store(visit.admission.get(), Ordering::Relaxed);
         self.owner.store(worker, Ordering::Release);
         true
     }
 
     fn take(&self, worker: usize) -> Option<Visit> {
         if worker <= RESERVED
-            || self.owner.compare_exchange(worker, RESERVED, Ordering::Acquire, Ordering::Relaxed).is_err()
+            || self
+                .owner
+                .compare_exchange(worker, RESERVED, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
         {
             return None;
         }
@@ -85,6 +96,60 @@ unsafe extern "C" fn app_preflight(task: *mut u8) {
     }
 }
 
+// A missing network account already branches around the SDK probe and its
+// account-cache update. Use that continuation for this savedata caller.
+#[skyline::hook(offset = SAVE_PROFILE_CHECK, inline)]
+unsafe fn save_profile_check(ctx: &mut InlineCtx) {
+    if private_account_route() {
+        let end = ctx.registers[9].x();
+        ctx.registers[8].set_x(end);
+    }
+}
+
+fn private_account_route() -> bool {
+    !matches!(super::super::native_scope(), Scope::Stock)
+}
+
+// The separate connection task can run the stock account helpers outside app
+// preflight. Use their native no-context and no-account continuations.
+#[skyline::hook(offset = REQUEST_WITH_PENDING_CONTEXT, inline)]
+unsafe fn request_without_pending_context(ctx: &mut InlineCtx) {
+    if private_account_route() {
+        ctx.registers[8].set_x(0);
+    }
+}
+
+#[skyline::hook(offset = REQUEST_WITH_ACCOUNT, inline)]
+unsafe fn request_without_account(ctx: &mut InlineCtx) {
+    if private_account_route() {
+        let end = ctx.registers[8].x();
+        ctx.registers[23].set_x(end);
+    }
+}
+
+#[skyline::hook(offset = LOAD_WITH_PENDING_CONTEXT, inline)]
+unsafe fn load_without_pending_context(ctx: &mut InlineCtx) {
+    if private_account_route() {
+        ctx.registers[8].set_x(0);
+    }
+}
+
+#[skyline::hook(offset = ENSURE_WITH_ACCOUNT, inline)]
+unsafe fn ensure_without_account(ctx: &mut InlineCtx) {
+    if private_account_route() {
+        let end = ctx.registers[10].x();
+        ctx.registers[21].set_x(end);
+    }
+}
+
+#[skyline::hook(offset = INFO_WITH_ACCOUNT, inline)]
+unsafe fn info_without_account(ctx: &mut InlineCtx) {
+    if private_account_route() {
+        let end = ctx.registers[10].x();
+        ctx.registers[8].set_x(end);
+    }
+}
+
 #[skyline::hook(offset = NEX_SCHEDULE, inline)]
 unsafe fn schedule_worker(ctx: &mut InlineCtx) {
     let Some(retail) = RETAIL.get() else { return };
@@ -95,7 +160,9 @@ unsafe fn schedule_worker(ctx: &mut InlineCtx) {
     let worker = ctx.registers[19].x() as usize;
     let expected = ctx.registers[8].x() as usize == retail.original_worker();
     let callback: unsafe extern "C" fn(*mut u8) = match scope {
-        Scope::Internal(visit) if expected && WORKERS.iter().any(|slot| slot.bind(worker, visit)) => {
+        Scope::Internal(visit)
+            if expected && WORKERS.iter().any(|slot| slot.bind(worker, visit)) =>
+        {
             fixture_worker
         }
         _ => reject_worker,
@@ -124,7 +191,9 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
         let mut version = skyline::nn::oe::DisplayVersion { name: [0; 16] };
         unsafe { skyline::nn::oe::GetDisplayVersion(&mut version) };
         let observed = version.name.split(|&ch| ch == 0).next().unwrap_or_default();
-        let Ok(version) = std::str::from_utf8(observed) else { return false };
+        let Ok(version) = std::str::from_utf8(observed) else {
+            return false;
+        };
         if version != crate::model::SUPPORTED_VERSION {
             return false;
         }
@@ -132,19 +201,34 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
         let base = unsafe { getRegionAddress(Region::Text) } as usize;
         let rodata = unsafe { getRegionAddress(Region::Rodata) } as usize;
         let bss = unsafe { getRegionAddress(Region::Bss) } as usize;
-        let Some(text_len) = rodata.checked_sub(base) else { return false };
-        let Some(slot) = base.checked_add(NEX_WORKER_SLOT) else { return false };
+        let Some(text_len) = rodata.checked_sub(base) else {
+            return false;
+        };
+        let Some(slot) = base.checked_add(NEX_WORKER_SLOT) else {
+            return false;
+        };
         if base == 0 || slot < rodata || slot > bss.saturating_sub(std::mem::size_of::<usize>()) {
             return false;
         }
 
         let text = unsafe { std::slice::from_raw_parts(base as *const u8, text_len) };
         let callback = unsafe { (slot as *const usize).read_volatile() };
-        let Some(retail) = RetailAccount::qualify(version, text, callback) else { return false };
+        let Some(retail) = RetailAccount::qualify(version, text, callback) else {
+            return false;
+        };
         if RETAIL.set(retail).is_err() {
             return false;
         }
-        skyline::install_hooks!(preflight_slot, schedule_worker);
+        skyline::install_hooks!(
+            preflight_slot,
+            save_profile_check,
+            request_without_pending_context,
+            request_without_account,
+            load_without_pending_context,
+            ensure_without_account,
+            info_without_account,
+            schedule_worker
+        );
         true
     })
 }
