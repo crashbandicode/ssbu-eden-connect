@@ -672,7 +672,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 local_scene::clear();
             }
         }
-        if session.is_some() && native_exit.returned(epoch.into(),dashboard::list_tick()) {
+        let official = matches!(&session, Some(Session::Private(p)) if p.room.is_official());
+        if session.is_some() && native_exit.should_leave(epoch.into(),dashboard::list_tick(),official) {
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host);
         }
         MARKS.drain(&mut seen, |epoch, verb, value| {

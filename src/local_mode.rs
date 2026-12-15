@@ -267,8 +267,8 @@ mod tests {
 
 }
 
-/// An inner room exit finishes at the native Rooms List. Match transitions and
-/// failed admissions do not qualify. A different room cannot inherit an exit.
+/// A native room ends at the next Rooms List frame. Official relay admission
+/// belongs to the parent list and survives the end of either inner-room role.
 #[derive(Default)]
 pub struct NativeExit(Option<(u64,u64)>);
 impl NativeExit {
@@ -278,9 +278,9 @@ impl NativeExit {
             self.0=Some((epoch,tick));
         }
     }
-    pub fn returned(&mut self,epoch:u64,list_tick:u64)->bool {
+    pub fn should_leave(&mut self,epoch:u64,list_tick:u64,official:bool)->bool {
         if self.0.is_some_and(|(id,at)|id==epoch && list_tick>at) {
-            self.0=None;true
+            self.0=None;!official
         }else{false}
     }
 }
@@ -289,16 +289,25 @@ mod native_exit_tests {
     use super::NativeExit;
     use crate::ldn::State::*;
     #[test]
+    fn official_host_and_guest_returns_consume_the_marker_and_keep_the_lobby() {
+        for (import, previous) in [(26,Created),(23,Created),(1,Created),(12,Connected),(9,Connected),(1,Connected)] {
+            let mut exit=NativeExit::default();
+            exit.observe(5,import,previous,4);
+            assert!(!exit.should_leave(5,5,true));
+            assert!(!exit.should_leave(5,6,false)); // A later session cannot inherit the consumed exit.
+        }
+    }
+    #[test]
     fn only_an_established_native_exit_followed_by_a_new_list_frame_leaves(){
         for (i,state) in [(12,Connected),(9,Connected),(23,Created),(26,Created),(1,Created)] {
             let mut exit=NativeExit::default();
             exit.observe(5,9,Station,2);
-            assert!(!exit.returned(5,3));
+            assert!(!exit.should_leave(5,3,false));
             exit.observe(5,i,state,4);
-            assert!(!exit.returned(5,4));
-            assert!(!exit.returned(6,5));
-            assert!(exit.returned(5,5));
-            assert!(!exit.returned(5,6));
+            assert!(!exit.should_leave(5,4,false));
+            assert!(!exit.should_leave(6,5,false));
+            assert!(exit.should_leave(5,5,false));
+            assert!(!exit.should_leave(5,6,false));
         }
     }
 }
