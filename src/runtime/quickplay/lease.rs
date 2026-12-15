@@ -4,61 +4,13 @@ use crate::{
     datagram::Tag,
     https::Visit,
     outbox,
-    proxy::{Route, MAX_UDP},
+    proxy::Route,
     relay::quickplay::{profile::NativeProfile, NativeRelay, OnlineMode},
 };
-use skyline::nn;
-use std::{
-    io,
-    net::SocketAddrV4,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
-};
+use crate::runtime::outer_lease::{self, Protocol, VisitScope, ADMISSION_MS, BATCH};
+use std::{io, net::SocketAddrV4, sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Instant};
 
-const STACK_SIZE: usize = 32 * 1024;
-const POLL_MS: u64 = 4;
-const BATCH: usize = 16;
-const ADMISSION_MS: u64 = 10_000;
-const PRIORITY: i32 = 7;
-const IDEAL_CORE: i32 = 1;
-const CORE_MASK: u64 = 0x6;
-
-unsafe extern "C" {
-    #[link_name = "_ZN2nn2os26GetThreadAvailableCoreMaskEv"]
-    fn available_cores() -> u64;
-    #[link_name = "nnosSetThreadCoreMask"]
-    fn set_core_mask(thread: *mut nn::os::ThreadType, ideal: i32, mask: u64);
-    #[link_name = "nnosGetThreadCoreMask"]
-    fn get_core_mask(ideal: *mut i32, mask: *mut u64, thread: *const nn::os::ThreadType);
-    #[link_name = "nnosGetThreadCurrentPriority"]
-    fn current_priority(thread: *const nn::os::ThreadType) -> i32;
-}
-
-fn configure_thread() -> io::Result<()> {
-    let current = unsafe { nn::os::GetCurrentThread() };
-    let allowed = unsafe { available_cores() };
-    if current.is_null() || allowed & CORE_MASK != CORE_MASK {
-        return Err(io::ErrorKind::Unsupported.into());
-    }
-    let mut ideal = -1;
-    let mut mask = 0;
-    unsafe {
-        nn::os::ChangeThreadPriority(current, PRIORITY);
-        set_core_mask(current, IDEAL_CORE, CORE_MASK);
-        get_core_mask(&mut ideal, &mut mask, current);
-    }
-    let priority = unsafe { current_priority(current) };
-    if ideal != IDEAL_CORE || mask != CORE_MASK || priority != PRIORITY {
-        return Err(io::ErrorKind::Unsupported.into());
-    }
-    Ok(())
-}
-
-struct Scope {
+pub(in crate::runtime) struct Scope {
     visit: Visit,
     tag: Tag,
     stopped: AtomicBool,
@@ -88,11 +40,12 @@ impl Scope {
     }
 }
 
-pub(in crate::runtime) struct Lease {
-    scope: Arc<Scope>,
-    incoming: outbox::Reader,
-    worker: Option<JoinHandle<()>>,
+impl VisitScope for Scope {
+    fn stopped(&self) -> &AtomicBool { &self.stopped }
+    fn live(&self) -> bool { self.current().is_ok() }
 }
+
+pub(in crate::runtime) type Lease = outer_lease::Lease<Scope>;
 
 impl Lease {
     pub(super) fn start(
@@ -113,27 +66,7 @@ impl Lease {
             },
             stopped: AtomicBool::new(false),
         });
-        let (inbound, incoming) = outbox::channel();
-        let mut owner = Worker {
-            scope: Arc::clone(&scope),
-            start,
-            socket,
-            outer,
-            incoming: inbound,
-        };
-        let worker = thread::Builder::new()
-            .name("ssc-lease".into())
-            .stack_size(STACK_SIZE)
-            .spawn(move || super::super::heap::on_lease_worker(move || {
-                if let Ok(local) = owner.initialize() {
-                    let _ = owner.run(local);
-                }
-            }))?;
-        Ok(Self {
-            scope,
-            incoming,
-            worker: Some(worker),
-        })
+        Self::spawn(scope, start, |scope, incoming| Worker { scope, socket, outer, incoming })
     }
 
     pub(super) fn check(&self) -> io::Result<()> {
@@ -163,95 +96,46 @@ impl Lease {
         }
     }
 
-    pub(super) fn stop(&mut self) {
-        self.scope.stopped.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.stop();
-    }
 }
 
 struct Worker {
     scope: Arc<Scope>,
-    start: Instant,
     socket: Arc<BoundUdp>,
     outer: NativeRelay<()>,
     incoming: outbox::Writer,
 }
 
-fn elapsed_ms(start: Instant) -> u64 {
-    start.elapsed().as_millis() as u64
-}
-
-impl Worker {
-    fn initialize(&self) -> io::Result<SocketAddrV4> {
-        self.scope.current()?;
-        configure_thread()?;
-        self.scope.current()?;
-        let local = self.socket.local_endpoint();
-        self.scope.current()?;
-        Ok(local)
+impl Protocol for Worker {
+    fn socket(&self) -> &BoundUdp { &self.socket }
+    fn begin(&mut self, _: u64) -> SocketAddrV4 { self.socket.local_endpoint() }
+    fn deadline(&mut self, now: u64) -> Result<u64, &'static str> {
+        self.outer.next_control_ms(self.scope.current().map_err(|_| "Visit ended")?, now)
+            .map_err(|_| "Lease expired")
     }
-
-    fn run(&mut self, local: SocketAddrV4) -> io::Result<()> {
-        let mut wire = vec![0; MAX_UDP];
-        loop {
-            let turn = elapsed_ms(self.start);
-            let scope = &self.scope;
-            if turn >= ADMISSION_MS && !self.outer.confirmed(scope.current()?, turn)? {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            self.outer
-                .tick(scope.current()?, turn, local, |to, packet| {
-                    scope.current()?;
-                    let sent = self.socket.write_packet(to, packet);
-                    scope.current()?;
-                    sent
-                })?;
-            let deadline = self.receive(&mut wire, turn.saturating_add(POLL_MS))?;
-            // Even a full or over-budget batch must give the loading threads a turn.
-            let delay = deadline.saturating_sub(elapsed_ms(self.start)).clamp(1, POLL_MS);
-            thread::sleep(Duration::from_millis(delay));
+    fn tick(&mut self, now: u64, local: SocketAddrV4) -> Result<(), &'static str> {
+        let scope = &self.scope;
+        let current = scope.current().map_err(|_| "Visit ended")?;
+        if now >= ADMISSION_MS && !self.outer.confirmed(current, now).map_err(|_| "Lease expired")? {
+            return Err("Admission timed out");
         }
+        self.outer.tick(scope.current().map_err(|_| "Visit ended")?, now, local, |to, packet| {
+            scope.current()?;
+            let sent = self.socket.write_packet(to, packet);
+            scope.current()?;
+            sent
+        }).map_err(|_| "Lease ended")
     }
-
-    fn receive(&mut self, wire: &mut [u8], batch_end: u64) -> io::Result<u64> {
-        let mut deadline = self
-            .outer
-            .next_control_ms(self.scope.current()?, elapsed_ms(self.start))?;
-        for _ in 0..BATCH {
-            self.scope.current()?;
-            if elapsed_ms(self.start) >= deadline.min(batch_end) {
-                break;
-            }
-            let input = self.socket.read_unlogged(wire);
-            let current = self.scope.current()?;
-            let Some((source, len)) = input? else { break };
-            let at = elapsed_ms(self.start);
-            if at >= ADMISSION_MS && !self.outer.confirmed(current, at)? {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            if let Some((route, payload)) =
-                self.outer
-                    .receive_datagram(current, at, source, &wire[..len])
-            {
-                if self.scope.data_ready() {
-                    let _ = self.incoming.send(self.scope.tag, route, payload);
-                }
-            } else {
-                self.outer.receive(current, at, source, &wire[..len])?;
-            }
-            deadline = self
-                .outer
-                .next_control_ms(self.scope.current()?, elapsed_ms(self.start))?;
+    fn packet(&mut self, at: u64, from: SocketAddrV4, bytes: &[u8]) -> Result<(), &'static str> {
+        let current = self.scope.current().map_err(|_| "Visit ended")?;
+        if at >= ADMISSION_MS && !self.outer.confirmed(current, at).map_err(|_| "Lease expired")? {
+            return Err("Admission timed out");
         }
-        Ok(deadline)
+        if let Some((route, payload)) = self.outer.receive_datagram(current, at, from, bytes) {
+            if self.scope.data_ready() { let _ = self.incoming.send(self.scope.tag, route, payload); }
+        } else {
+            self.outer.receive(current, at, from, bytes).map_err(|_| "Lease ended")?;
+        }
+        Ok(())
     }
 }
 

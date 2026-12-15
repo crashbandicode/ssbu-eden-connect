@@ -10,6 +10,7 @@ mod room_status;
 pub(crate) mod https_probe;
 mod public_address;
 mod private;
+mod outer_lease;
 mod regional_lease;
 mod v3_lobby;
 mod quickplay;
