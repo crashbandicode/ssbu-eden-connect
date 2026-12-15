@@ -19,6 +19,8 @@ pub(crate) fn clear(dir: &Path) -> io::Result<()> {
 
 pub(crate) fn consume(dir: &Path) -> io::Result<Option<Scratch>> {
     let path = dir.join("sign-in-return");
+    // On Switch, metadata classifies a missing path as NotFound. Open returns Other.
+    if !path.try_exists()? { return Ok(None); }
     let mut file = match fs::File::open(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         other => other?,

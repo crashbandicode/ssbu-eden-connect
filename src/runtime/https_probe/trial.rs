@@ -396,7 +396,11 @@ fn file_handoff(a: &https::login::Attempt, budget: &Attempt, launch: &Scratch, s
         let _owner = saved.lock().unwrap();
         budget.check()?;
         clear_handoff()?;
-        let mut link = OpenOptions::new().write(true).create_new(true).open(directory.join("sign-in-link"))?;
+        let mut link = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .create_new(true)
+            .open(directory.join("sign-in-link"))?;
         let result = link.set_len(launch.bytes().len() as u64)
             .and_then(|_| link.write_all(launch.bytes())).and_then(|_| link.sync_all());
         drop(link);
