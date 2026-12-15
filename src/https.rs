@@ -8,6 +8,8 @@ pub(crate) mod lan_page;
 pub mod official;
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) mod store;
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) mod handoff;
 #[cfg(test)]
 mod tests;
 

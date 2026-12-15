@@ -413,6 +413,7 @@ fn in_network()->bool {
     state==crate::ldn::State::Connected as u32 || state==crate::ldn::State::Created as u32
 }
 extern "C" fn worker(_: *mut libc::c_void) {
+    if https_probe::clear_handoff().is_err() { event("emulator handoff cleanup failed"); }
     heap::identify_worker();
 
     let nick = format!("Switch{:08x}", unsafe { nn::os::GetSystemTick() } as u32);

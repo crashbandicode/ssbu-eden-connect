@@ -7,7 +7,6 @@ use crate::https::{
     official, Response, Scratch, Visit,
 };
 use std::{
-    fs::File,
     io::{self, Write},
     net::SocketAddrV4,
     path::Path,
@@ -21,6 +20,10 @@ use std::{
 
 pub(in crate::runtime) const LAN_MESSAGE: &str = "Opening LAN sign-in";
 const STORE: &str = "sd:/ultimate/smash-switch-connect/opensmash";
+const HANDOFF: &str = "sd:/ultimate/smash-switch-connect/operator";
+pub(in crate::runtime) fn clear_handoff() -> io::Result<()> {
+    https::handoff::clear(Path::new(HANDOFF))
+}
 type Saved = Arc<Mutex<https::store::Store>>;
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 pub(super) fn serial() -> u64 {
@@ -77,7 +80,10 @@ impl Trial {
         self.leave_region();
         cancel_and_is_busy();
         self.login.sign_out();
-        let message = if self.saved.lock().unwrap().clear(Path::new(STORE)).is_ok() {
+        let mut saved = self.saved.lock().unwrap();
+        let erased = saved.clear(Path::new(STORE));
+        let files = clear_handoff();
+        let message = if erased.and(files).is_ok() {
             "Signed out"
         } else {
             "Sign-out storage error"
@@ -312,7 +318,7 @@ fn run(
     let token = if let Some(token) = storage.initial.take() {
         token
     } else if storage.file {
-        file_handoff(&a, &budget, &launch)?
+        file_handoff(&a, &budget, &launch, &storage.saved)?
     } else {
         let lan = super::super::room_status::lan_address()
             .filter(|ip| ip.is_private() || ip.is_link_local())
@@ -379,32 +385,31 @@ fn run(
     Ok(grant)
 }
 
-// The owned runner provisions a private directory (0700) and empty link file
-// (0600). Only the explicit command-file action enters this handoff. The
-// launcher URL carries the attempt state, never a token. The browser return
-// uses exactly the same single-use validator as the LAN form.
-fn file_handoff(a: &https::login::Attempt, budget:&Attempt, launch:&Scratch) -> io::Result<Scratch> {
-    use std::fs;
-    const LINK:&str = "sd:/ultimate/smash-switch-connect/operator/sign-in-link";
-    const RETURN:&str = "sd:/ultimate/smash-switch-connect/operator/sign-in-return";
-    fn remove(path:&str)->io::Result<()> {
-        match fs::remove_file(path) { Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()), result=>result }
-    }
-    struct Cleanup;
-    impl Drop for Cleanup {fn drop(&mut self){let _=remove(RETURN); let _=remove(LINK);}}
-    remove(RETURN)?;
-    let _cleanup=Cleanup;
-    let mut link=fs::OpenOptions::new().write(true).open(LINK)?;
-    link.set_len(launch.bytes().len() as u64)?;
-    link.write_all(launch.bytes())?; link.sync_all()?; drop(link);
-    loop {
+// An owner-only emulator directory with a private default ACL is provisioned
+// by the runner. The normal Account menu always uses the LAN page.
+fn file_handoff(a: &https::login::Attempt, budget: &Attempt, launch: &Scratch, saved: &Saved) -> io::Result<Scratch> {
+    use std::fs::OpenOptions;
+    let directory = Path::new(HANDOFF);
+    {
+        // Sign out cancels the serial, then acquires this same lock to wipe
+        // the files. A cancelled worker cannot publish a link after that wipe.
+        let _owner = saved.lock().unwrap();
         budget.check()?;
-        if Path::new(RETURN).try_exists()? {
-            let result=Scratch::read_limited(&mut File::open(RETURN)?,https::HEAD_LIMIT+64);
-            remove(RETURN)?;
+        clear_handoff()?;
+        let mut link = OpenOptions::new().write(true).create_new(true).open(directory.join("sign-in-link"))?;
+        let result = link.set_len(launch.bytes().len() as u64)
+            .and_then(|_| link.write_all(launch.bytes())).and_then(|_| link.sync_all());
+        drop(link);
+        if let Err(error) = result { clear_handoff()?; return Err(error); }
+    }
+    let result = (|| loop {
+        budget.check()?;
+        if let Some(raw) = https::handoff::consume(directory)? {
             budget.check()?;
-            return a.launcher_return(result?.bytes());
+            return a.launcher_return(raw.bytes());
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
-    }
+    })();
+    clear_handoff()?;
+    result
 }
