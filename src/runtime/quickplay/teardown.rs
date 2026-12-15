@@ -6,6 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel}};
 #[repr(u32)]
 pub(crate) enum Phase { Requested = 1, Running, Drained, Leave, Left, Failed }
 
+pub(super) fn same_job(old_manager: usize, callback_manager: usize, stage: u32, published: u32, reported: u32) -> bool {
+    old_manager != 0 && callback_manager == old_manager && stage == 6 && published != 0 && reported == published
+}
+
 pub(crate) struct Transition(AtomicU64);
 
 impl Transition {
@@ -75,7 +79,11 @@ mod active {
     }
 
     pub(in crate::runtime) fn complete(key: u32, success: bool) {
-        STATE.advance(key, Running, if success { Drained } else { Failed });
+        if STATE.advance(key, Running, if success { Drained } else { Failed }) && !success {
+            // The normal account and socket adapters already fail closed when
+            // their selection no longer owns the native generation.
+            let _ = SELECTED.compare_exchange(u64::from(key), 0, AcqRel, Acquire);
+        }
     }
 
     // The editor calls this after dropping the entry, closing all forwarders,
@@ -95,7 +103,18 @@ pub(in crate::runtime) use active::*;
 
 #[cfg(test)]
 mod tests {
-    use super::{Phase::*, Transition};
+    use super::{same_job, Phase::*, Transition};
+
+    #[test]
+    fn untied_logout_callbacks_cannot_acknowledge_the_current_job() {
+        assert!(same_job(10, 10, 6, 12, 12));
+        for (manager, callback, stage, published, reported) in [
+            (0, 0, 6, 12, 12), (10, 8, 6, 12, 12), (10, 10, 6, 12, 11),
+            (10, 10, 6, 0, 0), (10, 10, 9, 12, 12),
+        ] {
+            assert!(!same_job(manager, callback, stage, published, reported));
+        }
+    }
 
     #[test]
     fn open_and_duplicate_requests_do_not_start_work() {

@@ -146,9 +146,10 @@ impl Drop for Worker {
         let key = self.scope.tag.session;
         if super::TEARDOWN.owner(super::Phase::Leave).map(u64::from) == Some(key) {
             let now = self.start.elapsed().as_millis() as u64;
-            let sent = self.outer.leave(mode(key), now, |to, bytes| self.socket.write_packet(to, bytes));
-            if sent.is_ok() {
-                super::TEARDOWN.advance(key as u32, super::Phase::Leave, super::Phase::Left);
+            if let Some((to, bytes)) = self.outer.take_leave(mode(key), now) {
+                if self.socket.write_packet(to, &bytes).is_ok() {
+                    super::TEARDOWN.advance(key as u32, super::Phase::Leave, super::Phase::Left);
+                }
             }
         }
         self.outer.close_outer();

@@ -217,7 +217,7 @@ impl Editor {
     // handoff and dispatch. Staging never opens a socket or changes the SDK.
     pub(super) fn file_command(&mut self, command: Command<'_>, dispatch: impl FnOnce(Command<'_>)) {
         if matches!(command, Command::PrivateTeardown) {
-            dispatch(command);
+            super::quickplay::teardown::request();
             return;
         }
         self.trial.leave_region();

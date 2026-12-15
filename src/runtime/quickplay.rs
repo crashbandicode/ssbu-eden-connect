@@ -37,8 +37,7 @@ fn native_scope() -> account::Scope {
     let Some(visit) = NativeProfile::visit(key) else {
         return if FIXTURE_BOOT.load(Ordering::Acquire) { account::Scope::Closed } else { account::Scope::Stock };
     };
-    if TEARDOWN.owner(Phase::Failed).map(u64::from) != Some(key)
-        && SELECTED.load(Ordering::Acquire) == key && READY.load(Ordering::Acquire) == key {
+    if SELECTED.load(Ordering::Acquire) == key && READY.load(Ordering::Acquire) == key {
         account::Scope::Internal(visit)
     } else {
         account::Scope::Closed
@@ -125,7 +124,7 @@ pub(super) fn revoke() {
 fn mode(key: u64) -> OnlineMode {
     let native = NATIVE.load(Ordering::Acquire);
     let on_form = editor::form_generation() == key as u32 && local_scene::main_menu();
-    if key != 0 && TEARDOWN.owner(Phase::Failed).map(u64::from) != Some(key) && SELECTED.load(Ordering::Acquire) == key
+    if key != 0 && SELECTED.load(Ordering::Acquire) == key
         && (native == key || (native == 0 && on_form))
     {
         return OnlineMode::Internal(NativeProfile::visit(key).unwrap());

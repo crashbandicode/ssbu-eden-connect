@@ -89,16 +89,9 @@ fn deliberate_outer_leave_uses_the_old_connection_once() {
     let destination = outer.connection.as_ref().unwrap().endpoint();
     welcome(&mut outer);
     confirm(&mut outer);
-    let mut sent = false;
-    outer.leave(current, 4, |to, packet| {
-        assert_eq!(to, destination);
-        assert_eq!(packet, crate::relay::leave([3; 8]));
-        sent = true;
-        Ok(())
-    }).unwrap();
-    assert!(sent);
+    assert_eq!(outer.take_leave(current, 4), Some((destination, crate::relay::leave([3; 8]))));
     assert!(editor.confirmed(current, 4).is_err());
-    assert!(outer.leave(current, 5, |_, _| panic!("repeat leave")).is_err());
+    assert!(outer.take_leave(current, 5).is_none());
 }
 
 #[test]

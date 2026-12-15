@@ -2,21 +2,18 @@
 //! the same native logout job, worker and mesh until the original owner is idle.
 use super::teardown;
 use skyline::hooks::{getRegionAddress, InlineCtx, Region};
-use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering::*},
-    OnceLock,
-};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 
 const OWNER_TICK: usize = 0x22d2db8;
 const LOGOUT: usize = 0x1685410;
 const LOGOUT_COMPLETION: usize = 0x16850a0;
-const MESH_CLEAR: usize = 0x190298;
-const WORKER_DONE: usize = 0x370e388;
 
 const OWNER_VTABLE: usize = 0x5083000;
 const IDLE_HANDLER: usize = 0x1681080;
 const LOGOUT_HANDLER: usize = 0x16818c0;
 const NET_SYSTEM: usize = 0x533a0a0;
+const THREAD_VTABLE: usize = 0x522f9f0;
+const THREAD_JOIN: usize = 0x37cd060;
 const MESH_GOT: usize = 0x52a4df0;
 const MESH_SLOT: usize = 0x52adfc0;
 
@@ -28,18 +25,14 @@ const CONNECTED: usize = 0x244;
 
 const ACK: u64 = 1 << 0;
 const ERROR: u64 = 1 << 1;
-const CLEARED_MESH: u64 = 1 << 2;
-const FINISHED_WORKER: u64 = 1 << 3;
-const DUPLICATE_PENDING: u64 = 1 << 4;
-const DUPLICATE_USED: u64 = 1 << 5;
+const DUPLICATE_PENDING: u64 = 1 << 2;
+const DUPLICATE_USED: u64 = 1 << 3;
 
-static RETAIL: OnceLock<Option<Retail>> = OnceLock::new();
+static BASE: AtomicUsize = AtomicUsize::new(0);
 static OBSERVATION: AtomicU64 = AtomicU64::new(0);
 static MANAGER: AtomicUsize = AtomicUsize::new(0);
 static LOWER: AtomicUsize = AtomicUsize::new(0);
 static SYSTEM: AtomicUsize = AtomicUsize::new(0);
-static MESH: AtomicUsize = AtomicUsize::new(0);
-static WORKER: AtomicUsize = AtomicUsize::new(0);
 
 fn observed_generation(observation: u64) -> u32 {
     (observation >> 32) as u32
@@ -67,9 +60,10 @@ pub(super) fn duplicate(generation: u32) {
     }
 }
 
-struct Retail {
-    base: usize,
-    logout: unsafe extern "C" fn(usize) -> u32,
+unsafe fn logout(base: usize, manager: usize) -> u32 {
+    let call =
+        unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(usize) -> u32>(base + LOGOUT) };
+    unsafe { call(manager) }
 }
 
 // Callers get their object from the qualified native update or callback. No
@@ -132,9 +126,7 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
     let Some(generation) = running.or_else(teardown::requested) else {
         return;
     };
-    let Some(retail) = RETAIL.get().and_then(Option::as_ref) else {
-        return;
-    };
+    let base = BASE.load(Acquire);
 
     // This is after retail loads the singleton's +0x80 member, before it
     // selects or invokes the next task. Lua Network.connect uses that member.
@@ -144,9 +136,9 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
         return;
     }
     unsafe {
-        if field::<usize>(manager, 0) != retail.base + OWNER_VTABLE
+        if field::<usize>(manager, 0) != base + OWNER_VTABLE
             || field::<usize>(manager, 0x10) != manager
-            || field::<usize>(manager, 0x98) != retail.base + LOGOUT_HANDLER
+            || field::<usize>(manager, 0x98) != base + LOGOUT_HANDLER
             || field::<usize>(manager, 0xa0) != 0
         {
             return;
@@ -156,7 +148,7 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
             return;
         }
         let lower = field::<usize>(owner, 0x88);
-        let system = field::<usize>(retail.base, NET_SYSTEM);
+        let system = field::<usize>(base, NET_SYSTEM);
         if lower == 0 || system == 0 {
             return;
         }
@@ -165,16 +157,16 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
             if field::<usize>(owner, 0xa8) == 0 {
                 return;
             }
-            start(retail, generation, manager, lower, system);
+            start(base, generation, manager, lower, system);
         } else {
-            observe(retail, generation, manager, lower, system);
+            observe(base, generation, manager, lower, system);
         }
     }
 }
 
-unsafe fn start(retail: &Retail, generation: u32, manager: usize, lower: usize, system: usize) {
+unsafe fn start(base: usize, generation: u32, manager: usize, lower: usize, system: usize) {
     unsafe {
-        if field::<u8>(manager, CONNECTED) != 1 || !idle(manager, retail.base) {
+        if field::<u8>(manager, CONNECTED) != 1 || !idle(manager, base) {
             return;
         }
         let lower_active = field::<u32>(lower, 0x74) == 2;
@@ -183,10 +175,22 @@ unsafe fn start(retail: &Retail, generation: u32, manager: usize, lower: usize, 
         }
         let worker = field::<usize>(system, 0x30);
         let active = field::<u8>(system, 1);
-        if (worker != 0 && active != 1) || (worker == 0 && active != 0) {
-            return;
+        if worker == 0 {
+            if active != 0 {
+                return;
+            }
+        } else {
+            // The wrapper published by +353d5b0 owns the thread. Its active
+            // bit makes +37cd060 take WaitThread and DestroyThread.
+            let thread = field::<usize>(worker, 0x2118);
+            if active != 1
+                || thread == 0
+                || field::<usize>(thread, 0) != base + THREAD_VTABLE
+                || field::<u8>(thread, 0x44) != 1
+            {
+                return;
+            }
         }
-        let mesh = field::<usize>(retail.base, MESH_SLOT);
 
         // This consumes the request only while the parent still owns the
         // healthy old route and the game is at genuine Main.
@@ -196,24 +200,15 @@ unsafe fn start(retail: &Retail, generation: u32, manager: usize, lower: usize, 
         MANAGER.store(manager, Relaxed);
         LOWER.store(lower, Relaxed);
         SYSTEM.store(system, Relaxed);
-        WORKER.store(worker, Relaxed);
-        MESH.store(mesh, Relaxed);
-        let mut initial = u64::from(generation) << 32;
-        if worker == 0 {
-            initial |= FINISHED_WORKER;
-        }
-        if mesh == 0 {
-            initial |= CLEARED_MESH;
-        }
-        OBSERVATION.store(initial, Release);
+        OBSERVATION.store(u64::from(generation) << 32, Release);
 
-        if (retail.logout)(manager) != 0 || !submitted(manager, lower_active) {
+        if logout(base, manager) != 0 || !submitted(manager, lower_active) {
             finish(generation, false);
         }
     }
 }
 
-unsafe fn observe(retail: &Retail, generation: u32, manager: usize, lower: usize, system: usize) {
+unsafe fn observe(base: usize, generation: u32, manager: usize, lower: usize, system: usize) {
     let observation = OBSERVATION.load(Acquire);
     if observed_generation(observation) != generation {
         return;
@@ -240,18 +235,19 @@ unsafe fn observe(retail: &Retail, generation: u32, manager: usize, lower: usize
         {
             // Called on the same native owner tick, with its current stage
             // and queue unchanged. The native no-op gives no acknowledgment.
-            let _ = (retail.logout)(manager);
+            let _ = logout(base, manager);
         }
 
-        if !idle(manager, retail.base) {
+        if !idle(manager, base) {
             return;
         }
         if observation & ACK == 0 || field::<u8>(manager, CONNECTED) != 0 {
             finish(generation, false);
             return;
         }
-        if observation & (CLEARED_MESH | FINISHED_WORKER) == CLEARED_MESH | FINISHED_WORKER
-            && field::<usize>(retail.base, MESH_SLOT) == 0
+        // The native mesh slot is cleared after release at +190298.
+        // +1680fd0/+1680fd4 clear the same NetSystem after the join.
+        if field::<usize>(base, MESH_SLOT) == 0
             && field::<u8>(system, 1) == 0
             && field::<usize>(system, 0x30) == 0
             && lower_idle(lower)
@@ -271,11 +267,16 @@ unsafe fn ssc_teardown_logout_completion(ctx: &mut InlineCtx) {
         return;
     }
     let manager = ctx.registers[19].x() as usize;
-    let job = ctx.registers[1].x() as u32;
-    if manager != MANAGER.load(Relaxed)
-        || job == 0
-        || unsafe { field::<u32>(manager, STAGE) } != 6
-        || unsafe { field::<u32>(manager, JOB) } != job
+    let old_manager = MANAGER.load(Relaxed);
+    if manager == 0
+        || manager != old_manager
+        || !teardown::same_job(
+            old_manager,
+            manager,
+            unsafe { field::<u32>(manager, STAGE) },
+            unsafe { field::<u32>(manager, JOB) },
+            ctx.registers[1].x() as u32,
+        )
     {
         return;
     }
@@ -289,92 +290,34 @@ unsafe fn ssc_teardown_logout_completion(ctx: &mut InlineCtx) {
     update(generation, |old| Some(old | bit));
 }
 
-#[skyline::hook(offset = MESH_CLEAR, inline)]
-unsafe fn ssc_teardown_mesh_clear(ctx: &mut InlineCtx) {
-    let Some(generation) = teardown::running() else {
-        return;
-    };
-    if observed_generation(OBSERVATION.load(Acquire)) != generation {
-        return;
-    }
-    let Some(retail) = RETAIL.get().and_then(Option::as_ref) else {
-        return;
-    };
-    let slot = ctx.registers[19].x() as usize;
-    let old_mesh = MESH.load(Relaxed);
-    if slot == retail.base + MESH_SLOT
-        && old_mesh != 0
-        && unsafe { field::<usize>(slot, 0) } == old_mesh
-    {
-        update(generation, |old| Some(old | CLEARED_MESH));
-    }
-}
-
-#[skyline::hook(offset = WORKER_DONE, inline)]
-unsafe fn ssc_teardown_worker_done(ctx: &mut InlineCtx) {
-    let Some(generation) = teardown::running() else {
-        return;
-    };
-    if observed_generation(OBSERVATION.load(Acquire)) == generation
-        && ctx.registers[28].x() as usize == WORKER.load(Relaxed)
-    {
-        // The native continuation sets its completion byte after cleanup.
-        // Owner polling also requires the worker pointer to be discarded.
-        update(generation, |old| Some(old | FINISHED_WORKER));
-    }
-}
-
 pub(super) fn install() -> bool {
-    RETAIL
-        .get_or_init(|| {
-            let mut version = skyline::nn::oe::DisplayVersion { name: [0; 16] };
-            unsafe { skyline::nn::oe::GetDisplayVersion(&mut version) };
-            let parsed = version.name.split(|&byte| byte == 0).next()?;
-            if parsed != crate::model::SUPPORTED_VERSION.as_bytes() {
-                return None;
-            }
-            let base = unsafe { getRegionAddress(Region::Text) } as usize;
-            let rodata = unsafe { getRegionAddress(Region::Rodata) } as usize;
-            let bss = unsafe { getRegionAddress(Region::Bss) } as usize;
-            if base == 0 || !(rodata..bss).contains(&base.checked_add(MESH_GOT)?) {
-                return None;
-            }
-            let text =
-                unsafe { std::slice::from_raw_parts(base as *const u8, rodata.checked_sub(base)?) };
-            for &(offset, expected) in WINDOWS {
-                let window = text.get(offset..offset + 64)?;
-                let found = window.iter().fold(2166136261u32, |hash, byte| {
-                    (hash ^ u32::from(*byte)).wrapping_mul(16777619)
-                });
-                if found != expected {
-                    super::super::event(&format!("native_teardown guard={offset:#x}"));
-                    return None;
-                }
-            }
-            if unsafe { field::<usize>(base, MESH_GOT) } != base + MESH_SLOT {
-                return None;
-            }
-            let logout = unsafe {
-                std::mem::transmute::<usize, unsafe extern "C" fn(usize) -> u32>(base + LOGOUT)
-            };
-            skyline::install_hooks!(
-                ssc_teardown_owner_tick,
-                ssc_teardown_logout_completion,
-                ssc_teardown_mesh_clear,
-                ssc_teardown_worker_done
-            );
-            Some(Retail { base, logout })
+    let base = unsafe { getRegionAddress(Region::Text) } as usize;
+    let rodata = unsafe { getRegionAddress(Region::Rodata) } as usize;
+    let bss = unsafe { getRegionAddress(Region::Bss) } as usize;
+    if base == 0 || base >= rodata || !(rodata..bss).contains(&(base + MESH_GOT)) {
+        return false;
+    }
+    let text = unsafe { std::slice::from_raw_parts(base as *const u8, rodata - base) };
+    if !WINDOWS.iter().all(|&(offset, expected)| {
+        text.get(offset..offset + 64).is_some_and(|bytes| {
+            bytes.iter().fold(2166136261u32, |hash, byte| {
+                (hash ^ u32::from(*byte)).wrapping_mul(16777619)
+            }) == expected
         })
-        .is_some()
+    }) || unsafe { field::<usize>(base, MESH_GOT) } != base + MESH_SLOT
+        || unsafe { field::<usize>(base, THREAD_VTABLE + 0x18) } != base + THREAD_JOIN
+    {
+        return false;
+    }
+    BASE.store(base, Release);
+    skyline::install_hooks!(ssc_teardown_owner_tick, ssc_teardown_logout_completion);
+    true
 }
 
 const WINDOWS: &[(usize, u32)] = &[
     (0x22d2d94, 0x53fb09c0), // Singleton and owner update
     (OWNER_TICK, 0x1a63ee65),
     (0x22d2e5c, 0xec3f1e83), // Stage callback dispatch
-    (0x22b8748, 0xcd216d69), // Manager owner fields
-    (0x22b8880, 0x5d2edab0), // Stage-6 table publication
-    (0x22b8970, 0x6fa7063d), // Manager singleton publication
     (IDLE_HANDLER, 0xa3b8324e),
     (LOGOUT, 0xe0ad0b42),
     (0x16854b4, 0x6d7d047b), // Teardown queue and lower-worker selection
@@ -382,16 +325,15 @@ const WINDOWS: &[(usize, u32)] = &[
     (0x16818d8, 0xc719e72d), // Job/connected clear
     (0x1681998, 0xc6959b4d), // Completion member binding
     (0x1681c0c, 0x2893dfbe), // Native ID publication
+    (0x22de420, 0x592836a0), // Scheduler forwards the same ID and W2
     (0x1685070, 0x31cfd438), // Member completion thunk
     (LOGOUT_COMPLETION, 0xd851cc83),
-    (0x3710bcc, 0x0903ff24), // NEX accepts logout before scheduling poll
-    (0x3710c80, 0x3dc8f1d9), // Logout result polling
     (0x1681c60, 0xab4f44d5), // Lower drain
     (0x1681ca0, 0xf25fdcb7), // Lower shutdown and drain
     (0x1681dc0, 0x3292b216), // Stage-9 queue pop
-    (0x1680f08, 0x03a2d2cf), // Native system worker owner
+    (0x1680f08, 0x03a2d2cf), // Native system worker owner and join dispatch
+    (0x1680f3c, 0x3c49d1e8),
+    (0x37cd060, 0x83b18000),
     (0x1680fd0, 0x9d878308), // Cleared system worker
     (0x190270, 0x33b15888),
-    (MESH_CLEAR, 0xba236501),
-    (WORKER_DONE, 0x56644655),
 ];
