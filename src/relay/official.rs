@@ -417,6 +417,14 @@ impl Connection {
         if version == 3 { self.join.ticket_at -= 2; } else { self.join.ticket_at += 2; }
     }
 
+    pub fn server_name(&self) -> &'static str {
+        match self.join.region {
+            Region::Europe => "OpenSmash EU",
+            Region::NorthAmericaEast => "OpenSmash NA East",
+            Region::SouthAmerica => "OpenSmash SA",
+        }
+    }
+
     pub fn requested_v3(&self) -> bool { self.prefer_v3 }
 
     pub fn version(&self) -> u8 {

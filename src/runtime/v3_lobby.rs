@@ -213,7 +213,8 @@ impl Controls {
         };
         if self.view != Some(view) {
             let mut line = [0; 96];
-            let text = view.label();
+            let service = if view.version == 3 { "v3 pairing" } else { "Local Wireless" };
+            let text = format!("{} · {service} · {}", c.server_name(), view.label());
             if text.len() < line.len() {
                 line[..text.len()].copy_from_slice(text.as_bytes());
             }

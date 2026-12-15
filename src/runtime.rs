@@ -607,11 +607,12 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 room_status::publish(match c {
                     Session::OfficialEntry { .. }=>unreachable!(),
                     Session::AccountVisit { .. } => Status::Account(editor.trial.message()),
-                    Session::Private(p) if p.room.is_official()=>Status::Account("Official private lobby"),
-                    Session::Private(p)=>match p.room.server(){
+                    Session::Private(p)=>if let Some(connection)=p.room.region() {
+                        Status::Regional(connection.server_name(),connection.members())
+                    } else { match p.room.server(){
                         Some(to)=>Status::Connected(to,model::Occupancy { members:p.room.members(), capacity:8 },profile),
                         None=>Status::Hosting(public_address::Address::Pending,p.port,model::Occupancy { members:p.room.members(), capacity:8 },profile)
-                    },
+                    } },
                     Session::Guest(client,to) => Status::Connected(*to,client.roster,profile),
                     Session::Host(server,port) => {
                         let occupancy = server.occupancy();

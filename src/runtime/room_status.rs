@@ -11,6 +11,7 @@ pub(super) enum Status {
     Connecting(SocketAddrV4),
     Connected(SocketAddrV4, Occupancy, Profile),
     Hosting(super::public_address::Address, u16, Occupancy, Profile),
+    Regional(&'static str, u32),
     Account(&'static str),
     Left,
     Failed(&'static str),
@@ -31,6 +32,7 @@ pub(super) fn publish(value: Status) {
         Status::Hosting(super::public_address::Address::Found(ip), port, n, p) => format!("Tell guests: {ip}:{port} · {} {n}", p.name()),
         Status::Hosting(super::public_address::Address::Pending, port, n, p) => format!("Hosting on port {port} · {} {n}", p.name()),
         Status::Hosting(super::public_address::Address::Unavailable, port, n, p) => format!("Public IP: unavailable · {port} · {} {n}", p.name()),
+        Status::Regional(server, members) => format!("{server} · Local Wireless · {members} online"),
         Status::Account(message) => message.into(),
         Status::Left => "Left the room".into(),
         Status::Failed(reason) => match reason {

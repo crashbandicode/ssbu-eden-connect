@@ -198,11 +198,14 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     if !form {let focused=nav.page==Page::Button;paint_text(label,"Smash Switch\nConnect",focused);}
     if let Some(status)=find(root,c"eden_form_status"){
         let on_form=matches!(nav.page,Page::Host|Page::Join|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Official|Page::Account);
-        show(status,on_form);
-        if on_form {paint_text(status,match nav.page {
-            Page::Account => "Switch account",
-            _ => "Not connected",
-        },false);}
+        let active = super::room_status::line();
+        let message = active.as_ref().and_then(|line| {
+            let end = line.iter().position(|b| *b == 0).unwrap_or(line.len());
+            std::str::from_utf8(&line[..end]).ok().filter(|s| !s.is_empty())
+        });
+        show(status,on_form || message.is_some());
+        if let Some(message) = message { paint_text(status,message,false); }
+        else if on_form {paint_text(status,if nav.page==Page::Account {"Switch account"} else {"Not connected"},false);}
     }
     let labels=editor::labels().unwrap_or_default();
     for (i,&name) in NAMES.iter().enumerate().skip(1) {
