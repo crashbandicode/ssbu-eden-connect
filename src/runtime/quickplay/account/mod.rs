@@ -292,6 +292,7 @@ mod tests {
             let before_release = finish.recv_timeout(Duration::from_millis(50));
             drop(reader);
             assert_eq!(before_release, Err(mpsc::RecvTimeoutError::Timeout));
+            finish.recv().unwrap();
         });
         assert!(provider.fixture.lock().unwrap().is_none());
     }
