@@ -15,18 +15,30 @@ fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.start < b.end && b.start < a.end
 }
 
-fn pane_positions(layout: &[u8]) -> Option<(usize, usize)> {
+fn walk_sections(layout: &[u8], mut visit: impl FnMut(usize, &[u8]) -> Option<()>) -> Option<()> {
     if layout.get(..12)? != b"FLYT\xff\xfe\x14\0\0\0\0\x09" || u32le(layout, 12)? != layout.len() { return None; }
     let sections = u16le(layout, 16)?;
-    if sections == u16::MAX as usize { return None; }
-    let (mut at, mut depth, mut root, mut insert, mut source) = (20, 0usize, None, None, None);
+    let mut at = 20;
     for _ in 0..sections {
         let len = u32le(layout, at + 4)?;
         let section = layout.get(at..at + len)?;
         if len < 8 || !len.is_multiple_of(4) { return None; }
+        visit(at, section)?;
+        at += len;
+    }
+    (at == layout.len()).then_some(())
+}
+
+fn pane_positions(layout: &[u8]) -> Option<(usize, usize)> {
+    if u16le(layout, 16)? == u16::MAX as usize { return None; }
+    let (mut depth, mut root, mut insert, mut source) = (0usize, None, None, None);
+    walk_sections(layout, |at, section| {
+        let len = section.len();
         let tag = &section[..4];
         let name = section.get(12..36).and_then(|field| field.split(|c| *c == 0).next());
-        if name == Some(b"eden_status") { return None; }
+        if name == Some(b"eden_status")
+            || (name == Some(b"RootPane") && tag != b"pan1")
+            || (name == Some(b"set_txt_status") && tag != b"txt1") { return None; }
         if root == Some(at) && tag != b"pas1" { return None; }
         match tag {
             b"pan1" if name == Some(b"RootPane") => {
@@ -40,15 +52,18 @@ fn pane_positions(layout: &[u8]) -> Option<(usize, usize)> {
             }
             b"pas1" | b"pae1" => return None,
             b"txt1" if name == Some(b"set_txt_status") => {
+                let capacity = u16le(section, 84)?;
+                let used = u16le(section, 86)?;
                 if root.is_none() || insert.is_some() || depth == 0 || u32le(section, 100)? != 168
-                    || section.get(168..168 + u16le(section, 84)?)?.len() < 2 { return None; }
+                    || capacity < 2 || used > capacity || (used | capacity) & 1 != 0
+                    || section.get(168..168 + capacity).is_none() { return None; }
                 once(&mut source, at)?;
             }
             _ => {}
         }
-        at += len;
-    }
-    (at == layout.len() && depth == 0).then_some((insert?, source?))
+        Some(())
+    })?;
+    (depth == 0).then_some((insert?, source?))
 }
 
 pub(super) struct Edit {
@@ -66,7 +81,7 @@ pub(super) fn plan(archive: &[u8]) -> Option<Edit> {
     let names = archive.get(end + 8..data)?;
     let key = u32le(archive, 28)? as u32;
     let target_hash = b"blyt/info_waiting.bflyt".iter().fold(0u32, |h, c| h.wrapping_mul(key).wrapping_add(u32::from(*c)));
-    if !nodes.clone().any(|n| n[..4] == target_hash.to_le_bytes()) { return None; }
+    if nodes.clone().filter(|n| n[..4] == target_hash.to_le_bytes()).take(2).count() != 1 { return None; }
     let capacity = archive.get(data..)?.len();
     let range = |n: &[u8]| -> Option<Range<usize>> {
         let r = u32le(n, 8)?..u32le(n, 12)?;
@@ -103,8 +118,8 @@ pub(super) fn plan(archive: &[u8]) -> Option<Edit> {
         if shader.is_some_and(|s| r.end <= s) { before_shader = before_shader.max(r.end); }
         if j != i && overlaps(&enlarged, &r) {
             let (h, hr) = help.as_ref()?;
-            if *h != j || hr.len() < 20 || archive.get(data + hr.start..data + hr.start + 12)? != b"FLYT\xff\xfe\x14\0\0\0\0\x09"
-                || u32le(archive, data + hr.start + 12)? != hr.len() { return None; }
+            if *h != j { return None; }
+            walk_sections(&archive[data + hr.start..data + hr.end], |_, _| Some(()))?;
             once(&mut move_help, (32 + 16 * j, r, 0))?;
         }
     }

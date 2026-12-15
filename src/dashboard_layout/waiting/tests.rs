@@ -92,3 +92,62 @@ fn malformed_names_lengths_anchors_and_space_leave_every_byte_intact() {
         assert_eq!(bad, original);
     }
 }
+
+fn must_decline(original: Vec<u8>) {
+    let mut archive = original.clone();
+    assert!(!add_waiting_status(&mut archive));
+    assert_eq!(archive, original);
+}
+
+#[test]
+fn text_lengths_and_relocated_layout_sections_are_bounded() {
+    let archive = fixture();
+    let e = plan(&archive).unwrap();
+    let text = e.data + e.layout.start + e.source;
+    let (_, help, _) = e.move_help.unwrap();
+    for (at, value) in [(text + 86, 65534u16), (text + 84, 3), (e.data + help.start + 16, 1)] {
+        let mut bad = archive.clone();
+        bad[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        must_decline(bad);
+    }
+}
+
+#[test]
+fn anonymous_target_hash_collision_is_ambiguous() {
+    let mut a = fixture();
+    let e = plan(&a).unwrap();
+    let (help_node, help, _) = e.move_help.unwrap();
+    // Leave enough free space for the edit without relying on a named shader.
+    a.copy_within(e.data + help.start..e.data + help.end, e.data + 2208);
+    set32(&mut a, help_node + 8, 2208);
+    set32(&mut a, help_node + 12, 2208 + help.len());
+    let old_shader = (32..80).step_by(16).find(|at| u32le(&a, at + 8) == Some(736)).unwrap();
+    let hash = u32le(&a, e.node).unwrap();
+    set32(&mut a, old_shader, hash);
+    set32(&mut a, old_shader + 4, 0);
+    let mut nodes: [[u8; 16]; 3] = std::array::from_fn(|i| a[32+i*16..48+i*16].try_into().unwrap());
+    nodes.sort_by_key(|n| u32le(n, 0).unwrap());
+    a[32..80].copy_from_slice(nodes.as_flattened());
+    must_decline(a);
+}
+
+#[test]
+fn template_name_must_be_unique_across_pane_classes() {
+    let mut a = fixture();
+    let e = plan(&a).unwrap();
+    let (help_node, help, _) = e.move_help.unwrap();
+    let base = e.data + e.layout.start;
+    let at = base + e.insert;
+    // Insert a pan1 sibling with the name of the surviving txt1 template.
+    let mut sibling = Vec::new();
+    section(&mut sibling, b"pan1", b"set_txt_status", 84);
+    let n = sibling.len();
+    a.copy_within(at..e.data + help.end, at + n);
+    a[at..at + n].copy_from_slice(&sibling);
+    a[base + 16..base + 18].copy_from_slice(&5u16.to_le_bytes());
+    set32(&mut a, base + 12, e.layout.len() + n);
+    set32(&mut a, e.node + 12, e.layout.end + n);
+    set32(&mut a, help_node + 8, help.start + n);
+    set32(&mut a, help_node + 12, help.end + n);
+    must_decline(a);
+}
