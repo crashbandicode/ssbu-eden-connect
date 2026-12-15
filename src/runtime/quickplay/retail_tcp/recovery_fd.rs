@@ -168,7 +168,7 @@ mod native {
         WITNESS.forget(key);
     }
 
-    pub(in crate::runtime) unsafe fn remember(key: u64, client: usize, connection: usize, fd: i32) -> bool {
+    pub(in crate::runtime) fn remember(key: u64, client: usize, connection: usize, fd: i32) -> bool {
         if NativeProfile::from_key(key) != Some(NativeProfile::OpenSmash) { return false; }
         WITNESS.remember(Descriptor { key, client, connection, fd }, || {
             matches!(super::super::native_scope(),
@@ -194,10 +194,11 @@ mod native {
         }
     }
 
-    #[skyline::hook(offset=0x367c, inline)]
+    #[skyline::hook(offset=0x3698, inline)]
     unsafe fn close_call(ctx: &mut InlineCtx) {
-        // The null-connection branch skips this instruction. Stock has
-        // copied the caller's connection and fd to x20 and w19 here.
+        // Only the direct SDK-close path for a nonnull connection reaches this
+        // instruction. The null path jumps to +0x36a4; a custom closer tail-calls.
+        // Stock has copied the caller's connection and fd to x20 and w19.
         let fd = ctx.registers[19].x() as i32;
         let connection = ctx.registers[20].x() as usize;
         WITNESS.observe(|entry| {

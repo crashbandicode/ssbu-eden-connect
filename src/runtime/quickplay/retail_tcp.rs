@@ -313,10 +313,10 @@ unsafe fn redirect(
         return fail(107);
     }
     let local = super::super::native(loopback);
-    let recovery = witness.filter(|_| service == tcp_boundary::Service::Secure);
+    let recovery = witness.filter(|_| matches!(service, tcp_boundary::Service::Secure));
     let key = visit.admission.get();
     let tracked = recovery.is_some_and(|(client, connection)| {
-        unsafe { recovery_fd::remember(key, client, connection, fd) }
+        recovery_fd::remember(key, client, connection, fd)
     });
     let result = unsafe { original(fd, &local, length) };
     if result < 0 {
