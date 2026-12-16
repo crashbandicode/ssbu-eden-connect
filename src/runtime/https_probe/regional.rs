@@ -77,10 +77,10 @@ impl Worker {
     }
 
     pub(super) fn start_native(
-        &mut self, login: &Login, choice: Choice, game: Visit, identity: RegionalInstall,
+        &mut self, login: &Login, choice: Choice, code: Option<&str>, game: Visit, identity: RegionalInstall,
         access_deadline: Instant,
     ) -> Result<(), &'static str> {
-        self.begin(login, choice, None, false, Some(Native { game, identity, deadline: access_deadline }))
+        self.begin(login, choice, code, false, Some(Native { game, identity, deadline: access_deadline }))
     }
 
     fn begin(

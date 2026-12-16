@@ -40,7 +40,7 @@ fn relay(account: u64, generation: u32, port: u16, nonce: u8, label: &str) -> Na
         endpoint: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
         code: Scratch::concat(&[]),
     };
-    let mut relay = service.admit(visit, [nonce; 8], nick, &[0]);
+    let mut relay = service.admit(visit, [nonce; 8], nick, &[0]).unwrap();
     let quoted = format!("\"{account:016x}\"");
     relay.identity = Some(Install::from_config(quoted.as_bytes(), &nick).unwrap());
     relay

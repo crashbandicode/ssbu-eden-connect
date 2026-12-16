@@ -107,6 +107,7 @@ pub(super) struct Editor {
     online: Option<super::quickplay::Entry>,
     preparing_region: Option<u32>,
     switching: Option<super::quickplay::switch::Change>,
+    solo: Option<crate::relay::quickplay::solo::SoloSelection>,
     account: Account,
     account_note: &'static str,
     ip: Option<Ipv4Addr>,
@@ -122,7 +123,7 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 }
 impl Editor {
     pub(super) fn new() -> Self {
-        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,
+        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,solo:None,
             account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None}
     }
@@ -226,8 +227,18 @@ impl Editor {
         let result = (|| {
             if qp::interrupted_boot() { return Err("Previous private save has not retired"); }
             let bound = qp::preparing_service(u64::from(generation)).ok_or("Online selection closed")?;
+            if first && matches!(bound.service, qp::ServiceId::Internal | qp::ServiceId::OpenSmash) {
+                self.solo = crate::relay::quickplay::solo::SoloSelection::load(bound)
+                    .map_err(|_| "Private save or OpenSmash configuration failed validation")?;
+            }
+            let lobby = self.solo.as_ref().map(|selection| {
+                selection.for_owner(qp::preparing_service(u64::from(generation)))
+            }).transpose()?;
             let open = match bound.service {
-                qp::ServiceId::Internal => qp::Entry::open(generation, qp::opensmash),
+                qp::ServiceId::Internal => qp::Entry::open(generation, |owner, current| {
+                    if owner != bound { return Err(std::io::ErrorKind::Interrupted.into()); }
+                    qp::opensmash(owner, current, lobby.map(|(_, code)| code.unwrap_or("smash")))
+                }),
                 // restriction: INTERNAL-ONLINE
                 qp::ServiceId::EdenNso => return Err("Eden NSO admission unavailable"),
                 qp::ServiceId::Nintendo => return Err("Private service selection closed"),
@@ -237,12 +248,14 @@ impl Editor {
                         crate::relay::quickplay::private_image::visit::before_private_selection()
                             .map_err(|_| "Previous private save has not retired")?;
                     }
-                    let choice = self.official.unwrap_or_default();
-                    let Some(relay) = self.trial.prepare_native_region(game, choice, first)? else {
+                    let (choice, code) = lobby.unwrap_or((self.official.unwrap_or_default(), None));
+                    let Some(relay) = self.trial.prepare_native_region(game, choice, code, first)? else {
                         self.preparing_region = Some(generation);
                         return Ok(None);
                     };
-                    qp::Entry::open(generation, |_, _| Ok(relay))
+                    qp::Entry::open(generation, |owner, _| {
+                        if owner == bound { Ok(relay) } else { Err(std::io::ErrorKind::Interrupted.into()) }
+                    })
                 }
             };
             open.map(Some).map_err(|error| match error.kind() {
@@ -254,6 +267,7 @@ impl Editor {
         match result {
             Ok(Some(entry)) => {
                 self.preparing_region = None;
+                self.solo = None;
                 self.online = Some(entry);
                 self.publish("Opening private save");
             }
@@ -261,6 +275,7 @@ impl Editor {
             Ok(None) => (),
             Err(message) => {
                 self.preparing_region = None;
+                self.solo = None;
                 qp::rejected(generation);
                 qp::switch::reject();
                 self.publish(message);

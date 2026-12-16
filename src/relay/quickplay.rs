@@ -1,6 +1,6 @@
 //! Game-service transport for an explicitly selected OpenSmash Online visit.
 //! The native client owns PRUDP, login, secure tickets, and the bytes sent on each stream.
-use super::{join, official, Name, Nonce};
+use super::{official, Name, Nonce};
 use crate::https::{json, Scratch, Visit};
 use std::{
     io::{self, Read, Write},
@@ -89,23 +89,21 @@ impl InternalService {
             entries.push(label.len() as u8);
             entries.extend_from_slice(label.as_bytes());
         }
-        Ok(self.admit(visit, nonce, nick, &entries))
+        self.admit(visit, nonce, nick, &entries)
     }
 
-    fn admit<S>(self, visit: Visit, nonce: Nonce, nick: Name, vector: &[u8]) -> NativeRelay<S> {
-        let mut base = join(nonce, nick);
-        base[12..44].fill(0);
-        base[12..12 + self.code.bytes().len()].copy_from_slice(self.code.bytes());
+    fn admit<S>(self, visit: Visit, nonce: Nonce, nick: Name, vector: &[u8]) -> io::Result<NativeRelay<S>> {
+        let mut base = official::namespace_join(nonce, nick, self.code.bytes())?;
         let frame = Scratch::concat(&[&base[..122], vector, b"CV\0\x02"]);
         crate::https::wipe(&mut base);
-        NativeRelay {
+        Ok(NativeRelay {
             visit,
             connection: Some(official::Connection::internal(frame, self.endpoint)),
             streams: Vec::new(),
             identity: None,
             admission: None,
             ticket_deadline: None,
-        }
+        })
     }
 }
 
@@ -480,6 +478,8 @@ pub(crate) mod private_image;
 pub mod developer;
 pub mod profile;
 pub mod service;
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) mod solo;
 
 #[cfg(test)]
 mod tests;
