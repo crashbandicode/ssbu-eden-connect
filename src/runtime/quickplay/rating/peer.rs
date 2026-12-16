@@ -138,7 +138,8 @@ impl PeerWitness {
             if self.body != 0 && source == self.body && b6 && self.stage == Stage::New {
                 self.body = 0;
                 self.stage = Stage::Station;
-            } else {
+            } else if self.stage != Stage::Result {
+                // Until publication this station still supplies the selected result.
                 self.close();
             }
         } else if dest == member.pair.current(member.lane) {
@@ -591,6 +592,28 @@ mod tests {
         publish(&mut alternate_result);
         alternate_result.rebuild();
         assert!(!alternate_result.consume(PAIR, 2, 3, MEMBER.words));
+    }
+
+    #[test]
+    fn station_reuse_after_publication_preserves_only_the_published_result() {
+        let published = || {
+            let mut witness = station();
+            copy(&mut witness);
+            publish(&mut witness);
+            witness.writer(PAIR.station(MEMBER.lane), BODY + 8, false, false);
+            witness
+        };
+
+        assert!(published().consume(PAIR, 2, 3, MEMBER.words));
+        assert!(!published().consume(PAIR, 2, 3, [0; 3]));
+
+        let mut overwritten = published();
+        overwritten.writer(PAIR.current(MEMBER.lane), BODY + 8, false, false);
+        assert!(!overwritten.consume(PAIR, 2, 3, MEMBER.words));
+
+        let mut rebuilt = published();
+        rebuilt.rebuild();
+        assert!(!rebuilt.consume(PAIR, 2, 3, MEMBER.words));
     }
 
     #[test]
