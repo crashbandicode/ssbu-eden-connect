@@ -1,4 +1,4 @@
-//! Decisions shared with the main-import dispatcher.
+//! Native hook guards and decisions shared with the main-import dispatcher.
 use std::num::NonZeroU32;
 
 pub fn visit_epoch(admission:Option<(NonZeroU32,[u8;4])>)->u64 {
@@ -7,6 +7,22 @@ pub fn visit_epoch(admission:Option<(NonZeroU32,[u8;4])>)->u64 {
 pub fn ipv4_address(ip:[u8;4])->(u32,u32) {
     (u32::from_be_bytes(ip),if crate::relay::relay_address(ip.into()){0xffff0000}else{crate::model::SUBNET_MASK})
 }
+/// Locate the first invalid Main text window in installation order.
+#[cfg(any(target_os = "switch", test))]
+pub(crate) fn first_window_mismatch(text: &[u8], windows: &[(usize, u32)]) -> Option<usize> {
+    windows.iter().find_map(|&(offset, expected)| {
+        let matches = text
+            .get(offset..)
+            .and_then(|tail| tail.get(..64))
+            .is_some_and(|bytes| {
+                bytes.iter().fold(2166136261u32, |hash, &byte| {
+                    (hash ^ u32::from(byte)).wrapping_mul(16777619)
+                }) == expected
+            });
+        (!matches).then_some(offset)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

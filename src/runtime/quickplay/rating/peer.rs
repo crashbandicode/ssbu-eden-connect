@@ -206,33 +206,38 @@ impl Default for PeerWitness {
     }
 }
 
+#[cfg(any(target_os = "switch", test))]
+// FNV-1a of the guarded 64-byte Main 13.0.5 windows.
+pub(super) const WINDOWS: &[(usize, u32)] = &[
+    (0x16b33b0, 0xfdfc86d5), // receive dispatcher frame
+    (0x16b3554, 0x1c601577), // independent connection table
+    (0x16b3708, 0xe20d444b), // receive callback and return
+    (0x16f0780, 0xf0026c91), // B6 indexed member write and BL
+    (0x16980a0, 0x845d890f), // register the native receive callable
+    (0x1698160, 0x7b296af3), // forward the resolved source to the parser
+    (0x169bb00, 0x9112a86b), // only the ordinary typed thunk
+    (0x1698350, 0x48623d31), // C2 station and active member masks
+    (0x16ae888, 0x5616db8b), // registered station key
+    (0x169bf18, 0x6c63d51a), // first C3
+    (0x169ebec, 0xef2611b7), // selected station to current copy
+    (0x16e3ec0, 0xe021d8b2), // per-member selected copy return PCs
+    (0x16e3f00, 0x014a9705),
+    (0x16a3a70, 0x5a0bc0a7), // normal and alternate in-place writes
+    (0x16e3bb0, 0x5a0bc0a7), // move writes, including native reset
+    (0x169db14, 0x83095ce6), // rebuild publishes active result mask
+    (0x169e684, 0xbf823447), // actual peer result writer
+    (0x16a0200, 0x0f9b5dc9), // native match reset
+    (0x22de3a4, 0x68d77ee4), // first direct receive caller
+    (0x22de0d0, 0x3c2f8631), // second direct receive caller
+    (0x22dd6f8, 0x7a6336ed), // local loopback receive caller
+    (0x169807c, 0xd9dfb020), // initialize the receive callable owner and callback
+];
+
 #[cfg(target_os = "switch")]
 mod retail {
     use super::super::{load, native::with_peer};
     use super::*;
     use skyline::hooks::{InlineCtx, Region, getRegionAddress};
-
-    // FNV-1a of the guarded 64-byte Main 13.0.5 windows.
-    pub(in super::super) const WINDOWS: &[(usize, u32)] = &[
-        (0x16b33b0, 0xfdfc86d5), // receive dispatcher frame
-        (0x16b3554, 0x1c601577), // independent connection table
-        (0x16b3708, 0xe20d444b), // receive callback and return
-        (0x16f0780, 0xf0026c91), // B6 indexed member write and BL
-        (0x16980a0, 0x845d890f), // register the native receive callable
-        (0x1698160, 0x7b296af3), // forward the resolved source to the parser
-        (0x169bb00, 0x9112a86b), // only the ordinary typed thunk
-        (0x1698350, 0x48623d31), // C2 station and active member masks
-        (0x16ae888, 0x5616db8b), // registered station key
-        (0x169bf18, 0x6c63d51a), // first C3
-        (0x169ebec, 0xef2611b7), // selected station to current copy
-        (0x16e3ec0, 0xe021d8b2), // per-member selected copy return PCs
-        (0x16e3f00, 0x014a9705),
-        (0x16a3a70, 0x5a0bc0a7), // normal and alternate in-place writes
-        (0x16e3bb0, 0x5a0bc0a7), // move writes, including native reset
-        (0x169db14, 0x83095ce6), // rebuild publishes active result mask
-        (0x169e684, 0xbf823447), // actual peer result writer
-        (0x16a0200, 0x0f9b5dc9), // native match reset
-    ];
 
     fn base() -> usize {
         unsafe { getRegionAddress(Region::Text) as usize }
@@ -510,7 +515,7 @@ mod retail {
 }
 
 #[cfg(target_os = "switch")]
-pub(super) use retail::{WINDOWS, install, qualified_result};
+pub(super) use retail::{install, qualified_result};
 
 #[cfg(test)]
 mod tests {
@@ -574,6 +579,42 @@ mod tests {
         record[..8].copy_from_slice(&FIGHTER.to_le_bytes());
         record[8..20].copy_from_slice(&words);
         record
+    }
+
+    #[test]
+    fn peer_source_guards_report_the_first_changed_window() {
+        use crate::control_hooks::first_window_mismatch;
+
+        // Zero-filled synthetic windows with suffixes chosen to match the
+        // four production fingerprints. These contain no retail instructions.
+        let fixtures = [
+            (0x22de3a4, [0xd3, 0x30, 0x82, 0xc6, 0x00]),
+            (0x22de0d0, [0xfb, 0x48, 0x1f, 0xa8, 0x00]),
+            (0x22dd6f8, [0x4d, 0xaa, 0x75, 0xb1, 0x01]),
+            (0x169807c, [0xa0, 0xd8, 0x28, 0xb6, 0x01]),
+        ];
+        let windows: Vec<_> = WINDOWS
+            .iter()
+            .copied()
+            .filter(|&(offset, _)| fixtures.iter().any(|&(site, _)| site == offset))
+            .collect();
+        assert_eq!(windows.len(), fixtures.len());
+        let mut text = vec![0; fixtures.iter().map(|&(offset, _)| offset).max().unwrap() + 64];
+        for (offset, suffix) in fixtures {
+            text[offset + 59..offset + 64].copy_from_slice(&suffix);
+        }
+        assert_eq!(first_window_mismatch(&text, &windows), None);
+
+        for &(offset, _) in &windows {
+            text[offset + 63] ^= 1;
+            assert_eq!(first_window_mismatch(&text, &windows), Some(offset));
+            text[offset + 63] ^= 1;
+        }
+        let first = windows[0].0;
+        let second = windows[1].0;
+        text[first] ^= 1;
+        text[second] ^= 1;
+        assert_eq!(first_window_mismatch(&text, &windows), Some(first));
     }
 
     #[test]

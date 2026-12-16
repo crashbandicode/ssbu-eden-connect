@@ -132,19 +132,21 @@ const WINDOWS: [(usize, u32); 9] = [
 ];
 
 pub(super) fn windows_match(windows: &[(usize, u32)]) -> bool {
+    windows_match_or_report(windows, |_| {})
+}
+
+pub(super) fn windows_match_or_report(windows: &[(usize, u32)], on_mismatch: fn(usize)) -> bool {
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
     let rodata = unsafe { getRegionAddress(Region::Rodata) } as usize;
     if base == 0 || base >= rodata {
         return false;
     }
     let text = unsafe { slice::from_raw_parts(base as *const u8, rodata - base) };
-    windows.iter().all(|&(offset, expected)| {
-        text.get(offset..offset + 64).is_some_and(|bytes| {
-            bytes.iter().fold(2166136261u32, |hash, &byte| {
-                (hash ^ u32::from(byte)).wrapping_mul(16777619)
-            }) == expected
-        })
-    })
+    if let Some(offset) = crate::control_hooks::first_window_mismatch(text, windows) {
+        on_mismatch(offset);
+        return false;
+    }
+    true
 }
 
 pub(super) fn install() -> bool {

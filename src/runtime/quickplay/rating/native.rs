@@ -364,11 +364,17 @@ unsafe extern "C" fn ssc_rating_update(
 }
 
 pub(in crate::runtime::quickplay) fn install() -> bool {
+    fn report_guard(offset: usize) {
+        crate::runtime::event(&format!("Private rating guard mismatch at Main+{offset:#x}"));
+    }
+
     static INSTALLED: OnceLock<bool> = OnceLock::new();
     *INSTALLED.get_or_init(|| {
+        use super::super::save_native::windows_match_or_report;
+
         if !super::super::PRIVATE_BOOT.load(Acquire)
-            || !super::super::save_native::windows_match(WINDOWS)
-            || !super::super::save_native::windows_match(peer::WINDOWS)
+            || !windows_match_or_report(WINDOWS, report_guard)
+            || !windows_match_or_report(peer::WINDOWS, report_guard)
         {
             return false;
         }
