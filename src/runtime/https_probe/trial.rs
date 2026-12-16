@@ -174,7 +174,7 @@ impl Trial {
             if !self.login.signed_in() {
                 return Err(self.message());
             }
-            let elapsed = self.started.ok_or("Account unavailable")?.elapsed().as_secs();
+            let elapsed = self.started.ok_or("Account unavailable")?.elapsed().as_secs(); // restriction: REGIONAL-QUICKPLAY
             let unix = unix_seconds().map_err(|_| "Clock unavailable")?;
             let (identity, lifetime) = self.login
                 .native_installation(account, elapsed, unix, |scope| {
@@ -186,7 +186,7 @@ impl Trial {
                 .map_err(|error| match error.kind() {
                     io::ErrorKind::PermissionDenied => "Valid lobby ticket required",
                     io::ErrorKind::Interrupted => "Quickplay selection closed",
-                    _ => "OpenSmash installation unavailable",
+                    _ => "OpenSmash installation unavailable", // restriction: REGIONAL-QUICKPLAY
                 })?;
             self.region.start_native(&self.login, choice, game, identity, Instant::now() + lifetime)?;
             self.native.as_mut().unwrap().resolving = true;
