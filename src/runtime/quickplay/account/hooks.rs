@@ -1,6 +1,6 @@
 //! The retail scheduler keeps ownership of both native task objects.
 use super::{
-    CACHE_CAPACITY, Provider, Route, Scope,
+    AccountScope as Scope, CACHE_CAPACITY, Owner, Provider, Route, Worker, utility_route,
     stock::{
         APP_PREFLIGHT_STORE, ENSURE_WITH_ACCOUNT, INFO_WITH_ACCOUNT, LOAD_WITH_PENDING_CONTEXT,
         LOGIN_ACCOUNT, LOGIN_ARGUMENTS, LOGIN_JOB_DELETE, LOGIN_JOB_DROP, LOGIN_JOB_STORE,
@@ -8,74 +8,23 @@ use super::{
         RetailAccount, SAVE_PROFILE_CHECK, UTILITY_COUNTRY_READY, UTILITY_COUNTRY_WORK,
     },
 };
-use crate::https::Visit;
+#[cfg(test)]
+use crate::relay::quickplay::service::BoundService;
 use skyline::hooks::{InlineCtx, Region, getRegionAddress};
 use std::{
     io,
-    num::NonZeroU64,
     sync::{
         Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
+
+fn account_scope() -> Scope { super::super::service_scope().into() }
 
 static RETAIL: OnceLock<RetailAccount> = OnceLock::new();
 static BOUNDARY: OnceLock<bool> = OnceLock::new();
 static PROVIDER: Provider = Provider::new();
 static WORKERS: [Worker; 8] = [const { Worker::new() }; 8];
-
-const FREE: usize = 0;
-const RESERVED: usize = 1;
-
-struct Worker {
-    owner: AtomicUsize,
-    scene: AtomicU64,
-    admission: AtomicU64,
-}
-
-impl Worker {
-    const fn new() -> Self {
-        Self {
-            owner: AtomicUsize::new(FREE),
-            scene: AtomicU64::new(0),
-            admission: AtomicU64::new(0),
-        }
-    }
-
-    fn bind(&self, worker: usize, visit: Visit) -> bool {
-        if worker <= RESERVED
-            || self
-                .owner
-                .compare_exchange(FREE, RESERVED, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-        {
-            return false;
-        }
-        self.scene.store(visit.scene.get(), Ordering::Relaxed);
-        self.admission
-            .store(visit.admission.get(), Ordering::Relaxed);
-        self.owner.store(worker, Ordering::Release);
-        true
-    }
-
-    fn take(&self, worker: usize) -> Option<Visit> {
-        if worker <= RESERVED
-            || self
-                .owner
-                .compare_exchange(worker, RESERVED, Ordering::Acquire, Ordering::Relaxed)
-                .is_err()
-        {
-            return None;
-        }
-        let scene = self.scene.load(Ordering::Relaxed);
-        let admission = self.admission.load(Ordering::Relaxed);
-        self.owner.store(FREE, Ordering::Release);
-        Some(Visit {
-            scene: NonZeroU64::new(scene)?,
-            admission: NonZeroU64::new(admission)?,
-        })
-    }
-}
 
 // The callback table can be built before Main. Substitute only the known
 // member and choose its route each time the application dispatches it.
@@ -89,7 +38,7 @@ unsafe fn preflight_slot(ctx: &mut InlineCtx) {
 
 unsafe extern "C" fn app_preflight(task: *mut u8) {
     let Some(retail) = RETAIL.get() else { return };
-    let scope = super::super::native_scope();
+    let scope = account_scope();
     if matches!(scope, Scope::Stock) {
         unsafe { (retail.original_preflight())(task) };
     } else {
@@ -108,7 +57,7 @@ unsafe fn save_profile_check(ctx: &mut InlineCtx) {
 }
 
 fn private_account_route() -> bool {
-    !matches!(super::super::native_scope(), Scope::Stock)
+    !matches!(account_scope(), Scope::Stock)
 }
 
 // The separate connection task can run the stock account helpers outside app
@@ -154,7 +103,7 @@ unsafe fn info_without_account(ctx: &mut InlineCtx) {
 #[skyline::hook(offset = NEX_SCHEDULE, inline)]
 unsafe fn schedule_worker(ctx: &mut InlineCtx) {
     let Some(retail) = RETAIL.get() else { return };
-    let scope = super::super::native_scope();
+    let scope = account_scope();
     if matches!(scope, Scope::Stock) {
         return;
     }
@@ -173,11 +122,7 @@ unsafe fn schedule_worker(ctx: &mut InlineCtx) {
 
 unsafe extern "C" fn fixture_worker(worker: *mut u8) {
     let Some(retail) = RETAIL.get() else { return };
-    let captured = WORKERS.iter().find_map(|slot| slot.take(worker as usize));
-    let scope = match (captured, super::super::native_scope()) {
-        (Some(visit), Scope::Internal(current)) if visit == current => Scope::Internal(visit),
-        _ => Scope::Closed,
-    };
+    let scope = WORKERS.iter().find_map(|slot| slot.take(worker as usize, account_scope)).unwrap_or(Scope::Closed);
     unsafe { retail.nex_worker(&PROVIDER, scope, worker) };
 }
 
@@ -221,7 +166,7 @@ fn logins() -> MutexGuard<'static, Vec<LoginBinding>> {
 #[skyline::hook(offset = LOGIN_JOB_STORE, inline)]
 unsafe fn login_job_store(ctx: &mut InlineCtx) {
     let Some(retail) = RETAIL.get() else { return };
-    let scope = super::super::native_scope();
+    let scope = account_scope();
     if matches!(scope, Scope::Stock) || !retail.is_login_vtable(ctx.registers[8].x() as usize) {
         return;
     }
@@ -254,7 +199,7 @@ fn login_binding(job: usize) -> Option<LoginBinding> {
 #[skyline::hook(offset = LOGIN_ACCOUNT)]
 unsafe fn login_account(job: *mut u8) -> u32 {
     const LOGIN_FAILED: u32 = 2;
-    let live = super::super::native_scope();
+    let live = account_scope();
     let job_key = job as usize;
     let Some(binding) = login_binding(job_key) else {
         return if matches!(live, Scope::Stock) {
@@ -300,7 +245,7 @@ unsafe fn login_account(job: *mut u8) -> u32 {
 
 #[skyline::hook(offset = LOGIN_ARGUMENTS, inline)]
 unsafe fn login_arguments(ctx: &mut InlineCtx) {
-    let live = super::super::native_scope();
+    let live = account_scope();
     let binding = login_binding(ctx.registers[19].x() as usize);
     match (binding, live) {
         (None, Scope::Stock) => {}
@@ -329,7 +274,7 @@ const UTILITY_FAILED: u32 = 2;
 struct UtilityJob {
     task: usize,
     serial: u32,
-    visit: Visit,
+    visit: Owner,
 }
 
 static UTILITY_JOB: Mutex<Option<UtilityJob>> = Mutex::new(None);
@@ -339,7 +284,7 @@ static UTILITY_BOUND: AtomicBool = AtomicBool::new(false);
 // before the native mutex-protected runnable store on this connection path.
 #[skyline::hook(offset = UTILITY_COUNTRY_READY, inline)]
 unsafe fn utility_country_ready(ctx: &mut InlineCtx) {
-    let Scope::Internal(visit) = super::super::native_scope() else {
+    let Scope::Internal(visit) = account_scope() else {
         return;
     };
     let node = ctx.registers[21].x() as *const u8;
@@ -355,7 +300,7 @@ unsafe fn utility_country_ready(ctx: &mut InlineCtx) {
     }
 }
 
-fn take_utility_visit(task: usize, serial: u32) -> Result<Option<Visit>, ()> {
+fn take_utility_visit(task: usize, serial: u32) -> Result<Option<Owner>, ()> {
     let mut binding = UTILITY_JOB.try_lock().map_err(|_| ())?;
     if binding
         .as_ref()
@@ -369,19 +314,9 @@ fn take_utility_visit(task: usize, serial: u32) -> Result<Option<Visit>, ()> {
     }
 }
 
-fn utility_route(binding: Result<Option<Visit>, ()>, scope: Scope) -> Route<Visit> {
-    match (binding, scope) {
-        (Ok(None), Scope::Stock) => Route::Stock,
-        (Ok(Some(bound)), Scope::Internal(current)) if bound == current => {
-            Route::Fixture(bound)
-        }
-        _ => Route::Closed,
-    }
-}
-
 #[skyline::hook(offset = UTILITY_COUNTRY_WORK)]
 unsafe fn utility_country(task: *mut u8, utility: *const u8) -> u32 {
-    let scope = super::super::native_scope();
+    let scope = account_scope();
     if matches!(scope, Scope::Stock) && !UTILITY_BOUND.load(Ordering::Acquire) {
         return unsafe { original!()(task, utility) };
     }
@@ -397,7 +332,7 @@ unsafe fn utility_country(task: *mut u8, utility: *const u8) -> u32 {
     let Route::Fixture(country) = PROVIDER.utility_country(visit) else {
         return UTILITY_FAILED;
     };
-    if !matches!(super::super::native_scope(), Scope::Internal(current) if current == visit) {
+    if !matches!(account_scope(), Scope::Internal(current) if current == visit) {
         return UTILITY_FAILED;
     }
 
@@ -493,17 +428,25 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
 }
 
 pub(in crate::runtime::quickplay) fn publish(
-    visit: Visit,
+    owner: impl Into<Owner>,
     country: Option<[u8; 4]>,
     fill: impl FnOnce(&mut [u8], &mut usize, &mut [u8; 8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    PROVIDER.publish(visit, country, fill)
+    let owner = owner.into();
+    let current = || match owner {
+        Owner::Service(bound) => super::super::preparing_service(u64::from(bound.generation.get())) == Some(bound),
+        Owner::Arena(_) => true, // Arena admission is checked by its existing provider.
+    };
+    PROVIDER.publish(owner, country, |cache, length, id| {
+        if !current() { return Err(io::ErrorKind::Interrupted.into()); }
+        fill(cache, length, id)?;
+        if !current() { return Err(io::ErrorKind::Interrupted.into()); }
+        Ok(())
+    })
 }
 
-pub(in crate::runtime::quickplay) fn withdraw(visit: Visit) {
-    // In-flight callbacks keep their original visit until the scheduler calls
-    // them. Revocation changes native_scope before clearing the provider.
-    PROVIDER.withdraw(visit)
+pub(in crate::runtime::quickplay) fn withdraw(owner: impl Into<Owner>) {
+    PROVIDER.withdraw(owner.into())
 }
 
 #[cfg(test)]
@@ -512,10 +455,10 @@ mod utility_tests {
 
     #[test]
     fn utility_uses_its_bound_visit_before_stock_dispatch() {
-        let visit = |generation| Visit {
-            scene: NonZeroU64::new(1).unwrap(),
-            admission: NonZeroU64::new(generation).unwrap(),
-        };
+        let visit = |generation| Owner::Service(BoundService {
+            service: crate::relay::quickplay::service::ServiceId::Internal,
+            generation: std::num::NonZeroU32::new(generation).unwrap(),
+        });
         let first = visit(7);
         assert_eq!(
             utility_route(Ok(Some(first)), Scope::Internal(first)),
@@ -530,10 +473,10 @@ mod utility_tests {
 
     #[test]
     fn utility_serial_prevents_reused_task_from_consuming_private_binding() {
-        let visit = Visit {
-            scene: NonZeroU64::new(1).unwrap(),
-            admission: NonZeroU64::new(7).unwrap(),
-        };
+        let visit = Owner::Service(BoundService {
+            service: crate::relay::quickplay::service::ServiceId::Internal,
+            generation: std::num::NonZeroU32::new(7).unwrap(),
+        });
         *UTILITY_JOB.lock().unwrap() = Some(UtilityJob {
             task: 0x1000,
             serial: 9,

@@ -41,7 +41,11 @@ impl Scope {
                 owner.compare_exchange(self.tag.session, 0, Ordering::AcqRel, Ordering::Acquire);
         }
         super::teardown_native::withdraw(self.tag.session);
-        account::withdraw(self.visit);
+        if NativeProfile::from_key(self.visit.admission.get()) == Some(NativeProfile::Arena) {
+            account::withdraw(self.visit);
+        } else {
+            account::withdraw(self.bound);
+        }
     }
 }
 

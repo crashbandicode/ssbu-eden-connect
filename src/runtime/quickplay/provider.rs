@@ -17,7 +17,12 @@ pub(in crate::runtime) trait EntryProvider: tcp_boundary::NexBackend {
     fn gateway(&self) -> std::net::Ipv4Addr;
     fn start_lease(&mut self, key: u64, start: Instant, socket: Arc<BoundUdp>) -> io::Result<Lease>;
     fn address(&mut self, mode: OnlineMode, ms: u64) -> io::Result<Option<std::net::Ipv4Addr>>;
-    fn publish_identity(&mut self, visit: Visit, ms: u64) -> io::Result<()>;
+    fn publish_identity(&mut self, _visit: Visit, _ms: u64) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn publish_bound_identity(&mut self, _bound: BoundService, visit: Visit, ms: u64) -> io::Result<()> {
+        self.publish_identity(visit, ms)
+    }
     fn send(
         &mut self,
         mode: OnlineMode,
@@ -49,10 +54,10 @@ impl EntryProvider for tcp_boundary::Relay {
         self.confirmed_address(mode, ms)
     }
 
-    fn publish_identity(&mut self, visit: Visit, ms: u64) -> io::Result<()> {
+    fn publish_bound_identity(&mut self, bound: BoundService, visit: Visit, ms: u64) -> io::Result<()> {
         let mode = OnlineMode::Internal(visit);
         // This isolated provider models the stock Utility 110/9 input.
-        account::publish(visit, Some(*b"US\0\0"), |cache, length, id| {
+        account::publish(bound, Some(*b"US\0\0"), |cache, length, id| {
             self.load_account_cache(mode, ms, cache, length)?;
             self.load_account_id(mode, ms, id)
         })

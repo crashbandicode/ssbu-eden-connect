@@ -54,12 +54,8 @@ pub(super) fn needs_frame() -> bool {
     matches!(PHASE.load(Acquire), PREPARED | RETURNING)
 }
 
-fn owner(bound: BoundService) -> u64 {
-    (u64::from(bound.service as u8) << 32) | u64::from(bound.generation.get())
-}
-
 pub(super) fn attached(bound: BoundService) -> io::Result<bool> {
-    if OWNER.load(Acquire) != owner(bound) {
+    if OWNER.load(Acquire) != bound.key() {
         return Err(io::ErrorKind::Interrupted.into());
     }
     match PHASE.load(Acquire) {
@@ -95,7 +91,7 @@ pub(super) fn open(key: u64, binding: Binding) -> io::Result<()> {
         ordinary_preferences: [0; 10],
         ratings_owned: false,
     }));
-    OWNER.store(owner(binding.service()), Release);
+    OWNER.store(binding.service().key(), Release);
     PHASE.store(PREPARED, Release);
     Ok(())
 }
@@ -110,7 +106,7 @@ pub(super) fn frame(
         return;
     };
     let Some(view) = slot.as_mut() else { return };
-    if OWNER.load(Acquire) != owner(view.binding.service()) {
+    if OWNER.load(Acquire) != view.binding.service().key() {
         return;
     }
     let key = view.binding.owner();
@@ -165,7 +161,7 @@ pub(super) fn frame(
 /// Old staging may still belong to a real pending job after the dashboard closes.
 /// Keep the original storage binding through native result publication and unlink.
 pub(super) fn current_binding(binding: Binding) -> Option<Binding> {
-    (owner(binding.service()) == OWNER.load(Acquire) && matches!(PHASE.load(Acquire), ATTACHED | RETURNING))
+    (binding.service().key() == OWNER.load(Acquire) && matches!(PHASE.load(Acquire), ATTACHED | RETURNING))
         .then_some(binding)
 }
 
@@ -189,13 +185,13 @@ pub(super) fn writer_failed() {
 /// The editor invokes this after the old transport has stopped. A selection
 /// held before its first socket has no transport to drain.
 pub(super) fn retired(bound: BoundService) {
-    if OWNER.load(Acquire) != owner(bound) {
+    if OWNER.load(Acquire) != bound.key() {
         return;
     }
     let _view = VIEW
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if OWNER.load(Acquire) != owner(bound) {
+    if OWNER.load(Acquire) != bound.key() {
         return;
     }
     match PHASE.load(Acquire) {

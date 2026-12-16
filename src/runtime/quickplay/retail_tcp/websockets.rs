@@ -7,7 +7,7 @@ pub(super) struct ServiceKey(u64);
 
 impl ServiceKey {
     fn new(bound: BoundService) -> Self {
-        Self(((bound.service as u64) << 32) | u64::from(bound.generation.get()))
+        Self(bound.key())
     }
 
     pub(super) fn matches(self, scope: ServiceScope) -> bool {

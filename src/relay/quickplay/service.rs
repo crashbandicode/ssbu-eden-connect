@@ -16,6 +16,13 @@ pub struct BoundService {
     pub generation: NonZeroU32,
 }
 
+impl BoundService {
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn key(self) -> u64 {
+        ((self.service as u64) << 32) | u64::from(self.generation.get())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceScope {
     Stock,

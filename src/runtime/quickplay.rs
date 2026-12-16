@@ -333,7 +333,7 @@ impl<P: EntryProvider> Entry<P> {
         if confirmed && !self.announced {
             self.announced = true;
             let OnlineMode::Internal(visit) = current() else { return Err(io::ErrorKind::Interrupted.into()) };
-            self.relay.publish_identity(visit, ms)?;
+            self.relay.publish_bound_identity(bound, visit, ms)?;
             self.forward = Some(tcp_boundary::TcpForward::bind(current(), self.relay.gateway())?);
             let address = self.relay.address(current(), ms)?.ok_or(io::ErrorKind::NotConnected)?;
             self.udp = Some(retail_udp::Forward::bind(visit, address)?);

@@ -1,5 +1,5 @@
 //! Static guards and caller adapters for retail 13.0.5 system account work.
-use super::{CACHE_CAPACITY, Provider, Route, Scope};
+use super::{AccountScope as Scope, CACHE_CAPACITY, Provider, Route};
 use std::{
     ffi::{c_char, c_void},
     mem,
