@@ -131,9 +131,22 @@ pub(super) enum Route<T> {
 // Maximum fixture string, including the native fixed-width name and final NUL.
 const CACHE_CAPACITY: usize = b"ssbu-port.1.".len() + 16 + 1 + 32 + 1;
 
+struct Companion {
+    seat: Arc<Seat>,
+    routes: Admitted,
+}
+
+impl Drop for Companion {
+    fn drop(&mut self) {
+        // The title may still own a read reference for a synchronous NEX copy.
+        // Invalidate it before withdrawal returns or the next visit can publish.
+        self.seat.retire();
+    }
+}
+
 enum Cache {
     Relay([u8; CACHE_CAPACITY]),
-    Companion(Arc<Seat>),
+    Companion(Box<Companion>),
 }
 
 struct Fixture {
@@ -237,7 +250,7 @@ impl Provider {
         }
     }
 
-    fn publish_companion(&self, verified: &Admitted, seat: Seat,
+    fn publish_companion(&self, verified: Admitted, seat: Seat,
                          current: impl Fn() -> Option<BoundService>) -> io::Result<()> {
         let bound = verified.owner();
         let owner = Owner::Service(bound);
@@ -245,10 +258,10 @@ impl Provider {
         if current() != Some(bound) || !seat.available(bound, std::time::Instant::now()) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        if active.as_ref().is_some_and(|entry| entry.visit != owner) {
+        if active.is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        *active = Some(Fixture { visit: owner, cache: Cache::Companion(Arc::new(seat)),
+        *active = Some(Fixture { visit: owner, cache: Cache::Companion(Box::new(Companion { seat: Arc::new(seat), routes: verified })),
             country: None, length: 0, id: 0 });
         Ok(())
     }
@@ -259,10 +272,22 @@ impl Provider {
         let Scope::Internal(Owner::Service(bound)) = scope else { return None };
         if bound.service != ServiceId::EdenNso { return None; }
         match self.access(scope, |fixture| match &fixture.cache {
-            Cache::Companion(seat) => Route::Fixture(Arc::clone(seat)),
+            Cache::Companion(visit) => Route::Fixture(Arc::clone(&visit.seat)),
             Cache::Relay(_) => Route::Closed,
         }) {
             Route::Fixture(seat) => Some(seat),
+            _ => None,
+        }
+    }
+
+    fn companion_address(&self, bound: BoundService, role: crate::relay::quickplay::eden_nso::Role,
+                         name: &str) -> Option<std::net::Ipv4Addr> {
+        match self.access(Scope::Internal(Owner::Service(bound)), |fixture| match &fixture.cache {
+            Cache::Companion(companion) => companion.routes.resolve_role(bound, role, name)
+                .map_or(Route::Closed, Route::Fixture),
+            Cache::Relay(_) => Route::Closed,
+        }) {
+            Route::Fixture(address) => Some(address),
             _ => None,
         }
     }
@@ -296,8 +321,8 @@ impl Provider {
         };
         match current.as_ref() {
             Some(fixture) if fixture.visit == visit => {
-                if let (Cache::Companion(seat), Owner::Service(bound)) = (&fixture.cache, visit) {
-                    if !seat.available(bound, std::time::Instant::now()) { return Route::Closed; }
+                if let (Cache::Companion(companion), Owner::Service(bound)) = (&fixture.cache, visit) {
+                    if !companion.seat.available(bound, std::time::Instant::now()) { return Route::Closed; }
                 }
                 f(fixture)
             },
@@ -317,8 +342,8 @@ impl Provider {
             return Route::Closed;
         }
         self.access(Scope::Internal(visit), |fixture| {
-            if let (Cache::Companion(seat), Owner::Service(bound)) = (&fixture.cache, visit) {
-                return seat.country(bound, std::time::Instant::now()).map_or(Route::Closed, Route::Fixture);
+            if let (Cache::Companion(companion), Owner::Service(bound)) = (&fixture.cache, visit) {
+                return companion.seat.country(bound, std::time::Instant::now()).map_or(Route::Closed, Route::Fixture);
             }
             fixture.country.map_or(Route::Closed, Route::Fixture)
         })
@@ -328,9 +353,9 @@ impl Provider {
         self.access(scope, |fixture| {
             let cache = match &fixture.cache {
                 Cache::Relay(cache) => cache,
-                Cache::Companion(seat) => {
+                Cache::Companion(companion) => {
                     let Owner::Service(bound) = fixture.visit else { return Route::Closed };
-                    let Some((len, id)) = seat.read_acquisition(bound, std::time::Instant::now(), output)
+                    let Some((len, id)) = companion.seat.read_acquisition(bound, std::time::Instant::now(), output)
                         else { return Route::Closed };
                     *length = len;
                     return Route::Fixture(id);
@@ -351,7 +376,7 @@ mod hooks;
 #[cfg(target_os = "switch")]
 mod stock;
 #[cfg(target_os = "switch")]
-pub(super) use hooks::{install, publish, publish_companion, withdraw};
+pub(super) use hooks::{companion_address, install, publish, publish_companion, withdraw};
 
 #[cfg(test)]
 mod tests {
@@ -450,14 +475,17 @@ mod tests {
         let now = Instant::now();
         let seat = || Seat::new(bound, NonZeroU32::MIN, *b"CA", &[b'x'; 256],
                                 now + Duration::from_secs(60)).unwrap();
-        let verified = admitted_fixture(bound);
+        use crate::relay::quickplay::eden_nso::Role;
         let provider = Provider::new();
         let scope = Scope::Internal(Owner::Service(bound));
         assert!(provider.publish(Owner::Service(bound), None, |_, _, _| panic!("wrong publisher")).is_err());
-        assert!(provider.publish_companion(&verified, seat(), || Some(other)).is_err());
+        assert!(provider.publish_companion(admitted_fixture(bound), seat(), || Some(other)).is_err());
         assert!(provider.companion_seat(scope).is_none());
-        provider.publish_companion(&verified, seat(), || Some(bound)).unwrap();
+        provider.publish_companion(admitted_fixture(bound), seat(), || Some(bound)).unwrap();
         assert_eq!(provider.utility_country(Owner::Service(bound)), Route::Fixture(*b"CA\0\0"));
+        assert!(provider.companion_address(bound, Role::NatPrimary, "nat1.example").is_some());
+        assert!(provider.companion_address(bound, Role::NatSecondary, "nat1.example").is_none());
+        assert!(provider.publish_companion(admitted_fixture(bound), seat(), || Some(bound)).is_err());
         let borrowed = provider.companion_seat(scope).unwrap();
         assert!(borrowed.native_login(bound, now).is_some_and(|(_, text)| text.to_bytes().len() == 256));
         let mut out = [0; 257];
@@ -467,6 +495,8 @@ mod tests {
         provider.withdraw(Owner::Service(other));
         assert!(provider.companion_seat(scope).is_some());
         provider.withdraw(Owner::Service(bound));
+        assert!(borrowed.native_login(bound, now).is_none());
+        assert!(provider.companion_address(bound, Role::NatPrimary, "nat1.example").is_none());
         assert!(provider.companion_seat(scope).is_none());
         assert!(matches!(provider.load_outputs(scope, &mut out, &mut length), Route::Closed));
     }

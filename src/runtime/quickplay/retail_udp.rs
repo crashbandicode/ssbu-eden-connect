@@ -567,7 +567,9 @@ unsafe extern "C" fn sdk_resolve(
     result: *mut *mut c_void,
 ) -> i32 {
     let Some(retail) = RETAIL.get() else { return 8 };
-    if matches!(native_scope(), Scope::Stock) {
+    use crate::relay::quickplay::{eden_nso::Role, service::{ServiceId, ServiceScope}};
+    let scope = super::service_scope();
+    if matches!(scope, ServiceScope::Stock) {
         return unsafe { (retail.resolve)(node, service, hints, result) };
     }
     if result.is_null() {
@@ -577,15 +579,29 @@ unsafe extern "C" fn sdk_resolve(
     if node.is_null() || hints.is_null() || !service.is_null() {
         return 8;
     }
-    let address = match (node as usize).checked_sub(retail.base) {
-        Some(PRIMARY_NAT_NAME) => Some(crate::relay::quickplay::GAME_SERVICE),
-        Some(ALTERNATE_NAT_NAME) => Some(Ipv4Addr::new(10, 13, 255, 254)),
-        _ => unsafe { CStr::from_ptr(node) }
-            .to_str()
-            .ok()
-            .filter(|host| host.len() <= 15)
-            .and_then(|host| host.parse::<Ipv4Addr>().ok())
-            .filter(|ip| crate::relay::relay_address(*ip)),
+    let origin = (node as usize).checked_sub(retail.base);
+    let address = if let ServiceScope::Private(bound) = scope
+        && bound.service == ServiceId::EdenNso
+    {
+        // Both the qualified title literal and its declared role must match.
+        let role = match origin {
+            Some(PRIMARY_NAT_NAME) => Role::NatPrimary,
+            Some(ALTERNATE_NAT_NAME) => Role::NatSecondary,
+            _ => return 8,
+        };
+        let Ok(name) = unsafe { CStr::from_ptr(node) }.to_str() else { return 8 };
+        super::account::companion_address(bound, role, name)
+    } else {
+        match origin {
+            Some(PRIMARY_NAT_NAME) => Some(crate::relay::quickplay::GAME_SERVICE),
+            Some(ALTERNATE_NAT_NAME) => Some(Ipv4Addr::new(10, 13, 255, 254)),
+            _ => unsafe { CStr::from_ptr(node) }
+                .to_str()
+                .ok()
+                .filter(|host| host.len() <= 15)
+                .and_then(|host| host.parse::<Ipv4Addr>().ok())
+                .filter(|ip| crate::relay::relay_address(*ip)),
+        }
     };
     let Some(address) = address else { return 8 };
     let mut text = [0u8; 16];

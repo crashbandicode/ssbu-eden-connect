@@ -14,6 +14,7 @@ pub struct Seat {
     country: [u8; 2],
     token: Scratch,
     expires: Instant,
+    retired: std::sync::atomic::AtomicBool,
     // Retail has one pending preflight on its account manager. Its private
     // equivalent lives with this seat and is discarded at retirement.
     preflight_task: std::sync::atomic::AtomicUsize,
@@ -41,12 +42,17 @@ impl Seat {
             country,
             token: Scratch::concat(&[token, &[0]]),
             expires,
+            retired: std::sync::atomic::AtomicBool::new(false),
             preflight_task: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn available(&self, owner: BoundService, now: Instant) -> bool {
-        self.owner == owner && now < self.expires
+        self.owner == owner && now < self.expires && !self.retired.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// First invocation starts the task. Later invocations can read the

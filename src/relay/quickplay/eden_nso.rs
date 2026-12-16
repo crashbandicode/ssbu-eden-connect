@@ -223,6 +223,13 @@ impl Admitted {
         self.routes.resolve(current, name)
     }
 
+    pub fn resolve_role(&self, current: BoundService, role: Role, name: &str) -> Option<Ipv4Addr> {
+        if current != self.routes.owner { return None; }
+        self.routes.entries.iter()
+            .find(|entry| entry.role == role && matches_name(name, &entry.name))
+            .map(|entry| *entry.listener.ip())
+    }
+
     pub fn redirect(
         &self,
         current: BoundService,
