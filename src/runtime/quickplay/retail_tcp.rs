@@ -177,7 +177,7 @@ unsafe fn fixed_stream(
     bound: BoundService, object: *mut u8, target: Option<SocketAddrV4>,
 ) -> Option<SocketAddrV4> {
     if !fixed_names::current_station(bound) { return None; }
-    let url = unsafe { object.add(0x20).cast::<*const i8>().read() };
+    let url = unsafe { object.add(0x20).cast::<*const std::ffi::c_char>().read() };
     if url.is_null() { return None; }
     let text = unsafe { std::ffi::CStr::from_ptr(url) }.to_str().ok()?;
     super::account::with_companion(bound, |visit| {

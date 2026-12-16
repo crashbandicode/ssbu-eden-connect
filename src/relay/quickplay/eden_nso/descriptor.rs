@@ -38,7 +38,7 @@ fn destination(input: &[u8]) -> io::Result<Destination> {
     Ok(Destination {
         role, name: string(required(input, "name")?)?.into(),
         guest_port: number(input, "guest_port")?,
-        listener: (address, number(listener, "port")?).into(), tls_name,
+        listener: std::net::SocketAddrV4::new(address, number(listener, "port")?), tls_name,
     })
 }
 
