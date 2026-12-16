@@ -479,6 +479,7 @@ mod identity;
 pub(crate) mod private_image;
 pub mod developer;
 pub mod profile;
+pub mod service;
 
 #[cfg(test)]
 mod tests;
