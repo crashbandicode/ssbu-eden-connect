@@ -2,7 +2,7 @@
 use super::{
     AccountScope as Scope, CACHE_CAPACITY, Owner, Provider, Route, Worker, utility_route,
     stock::{
-        APP_PREFLIGHT_STORE, ENSURE_WITH_ACCOUNT, INFO_WITH_ACCOUNT, LOAD_WITH_PENDING_CONTEXT,
+        APP_PREFLIGHT_STORE, ARENA_DESCRIPTOR_ACCOUNT_ID, ENSURE_WITH_ACCOUNT, INFO_WITH_ACCOUNT, LOAD_WITH_PENDING_CONTEXT,
         LOGIN_ACCOUNT, LOGIN_ARGUMENTS, LOGIN_JOB_DELETE, LOGIN_JOB_DROP, LOGIN_JOB_STORE,
         NEX_SCHEDULE, NEX_WORKER_SLOT, REQUEST_WITH_ACCOUNT, REQUEST_WITH_PENDING_CONTEXT,
         RetailAccount, SAVE_PROFILE_CHECK, UTILITY_COUNTRY_READY, UTILITY_COUNTRY_WORK,
@@ -44,6 +44,13 @@ unsafe extern "C" fn app_preflight(task: *mut u8) {
     } else {
         unsafe { retail.preflight(&PROVIDER, scope, task) };
     }
+}
+
+// The title copies x9 into the local Arena member descriptor at +0x10.
+#[skyline::hook(offset = ARENA_DESCRIPTOR_ACCOUNT_ID, inline)]
+unsafe fn arena_descriptor_account_id(ctx: &mut InlineCtx) {
+    let native_id = ctx.registers[9].x();
+    ctx.registers[9].set_x(PROVIDER.arena_descriptor_id(super::super::service_scope(), native_id));
 }
 
 // A missing network account already branches around the SDK probe and its
@@ -409,6 +416,7 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
         skyline::install_hooks!(
             preflight_slot,
             save_profile_check,
+            arena_descriptor_account_id,
             request_without_pending_context,
             request_without_account,
             load_without_pending_context,
