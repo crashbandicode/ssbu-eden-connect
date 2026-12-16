@@ -1,5 +1,6 @@
 //! Native Online service ownership across Main selection, admission and retirement.
 mod account;
+mod eden_nso;
 pub(super) mod teardown;
 mod teardown_native;
 use teardown::{Phase, STATE as TEARDOWN};

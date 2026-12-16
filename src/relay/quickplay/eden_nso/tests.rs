@@ -1,0 +1,198 @@
+use super::*;
+use std::{net::Ipv4Addr, num::NonZeroU32};
+
+fn bound(id: ServiceId, generation: u32) -> BoundService {
+    BoundService {
+        service: id,
+        generation: NonZeroU32::new(generation).unwrap(),
+    }
+}
+
+fn entries() -> Vec<Destination> {
+    let host = Ipv4Addr::new(192, 168, 88, 54);
+    [
+        (Role::Auth, "auth-lp1.example", 100),
+        (Role::Secure, "secure.example", 101),
+        (Role::NatPrimary, "nat1.example", 102),
+        (Role::NatSecondary, "nat2.example", 103),
+    ]
+    .into_iter()
+    .map(|(role, name, port)| Destination {
+        role,
+        name: name.into(),
+        guest_port: port,
+        tls_name: role.stream().then(|| std::ffi::CString::new(name).unwrap()),
+        listener: SocketAddrV4::new(host, port + 1000),
+    })
+    .collect()
+}
+
+#[test]
+fn only_declared_names_and_role_tuples_resolve() {
+    let owner = bound(ServiceId::EdenNso, 4);
+    let routes = Routes::new(owner, entries().into_boxed_slice(), Box::default()).unwrap();
+    let listener = entries()[0].listener;
+    for name in ["auth-lp1.example", "AUTH-LP1.EXAMPLE.", "auth-%.example"] {
+        assert!(routes.resolve(owner, name) == Some(*listener.ip()));
+    }
+    for name in [
+        "auth",
+        "*.example",
+        "auth-lp1.example..",
+        "auth-%.%.example",
+        "auth-lp1.example.invalid",
+        "",
+    ] {
+        assert!(routes.resolve(owner, name).is_none());
+    }
+    let target = SocketAddrV4::new(*listener.ip(), 100);
+    assert!(routes.redirect(owner, Role::Auth, target) == Some(listener));
+    for role in [Role::Secure, Role::NatPrimary, Role::NatSecondary] {
+        assert!(routes.redirect(owner, role, target).is_none());
+    }
+    assert!(routes
+        .redirect(owner, Role::Auth, SocketAddrV4::new(*listener.ip(), 0))
+        .is_none());
+    for other in [bound(ServiceId::Internal, 4), bound(ServiceId::EdenNso, 5)] {
+        assert!(routes.resolve(other, "auth-lp1.example").is_none());
+        assert!(routes.redirect(other, Role::Auth, target).is_none());
+    }
+}
+
+#[test]
+fn ambiguous_or_incomplete_fixture_does_not_open() {
+    let owner = bound(ServiceId::EdenNso, 1);
+    for edit in 0..5 {
+        let mut table = entries();
+        match edit {
+            0 => {
+                table.pop();
+            }
+            1 => {
+                table[1].name = "*.example".into();
+            }
+            2 => {
+                table[1].guest_port = table[0].guest_port;
+            }
+            3 => {
+                table[1].listener = table[0].listener;
+            }
+            _ => {
+                table[1].listener.set_ip(Ipv4Addr::UNSPECIFIED);
+            }
+        }
+        assert!(Routes::new(owner, table.into_boxed_slice(), Box::default()).is_err());
+    }
+    assert!(Routes::new(
+        bound(ServiceId::Internal, 1),
+        entries().into_boxed_slice(),
+        Box::default()
+    )
+    .is_err());
+}
+
+#[test]
+fn both_consumers_read_only_the_same_live_seat() {
+    use super::seat::Seat;
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let until = now + Duration::from_secs(20);
+    let owner = bound(ServiceId::EdenNso, 2);
+    let value = [b'X'; 0xc00];
+    let seat = Seat::new(owner, NonZeroU32::MIN, *b"US", &value, until).unwrap();
+    let mut preflight = [0; 0xc00];
+    let mut worker = [0xa5; 0xc01];
+    assert_eq!(
+        seat.read_preflight(owner, now, &mut preflight),
+        Some(value.len())
+    );
+    assert!(matches!(
+        seat.read_acquisition(owner, now, &mut worker),
+        Some((0xc00, 1))
+    ));
+    assert!(worker[..value.len()] == preflight && preflight == value && worker[value.len()] == 0);
+    assert!(seat.country(owner, now) == Some(*b"US\0\0"));
+    for (wrong, when) in [
+        (bound(ServiceId::Internal, 2), now),
+        (bound(ServiceId::EdenNso, 3), now),
+        (owner, until),
+    ] {
+        let mut sentinel = [0xa5; 0xc01];
+        assert!(seat.country(wrong, when).is_none());
+        assert!(seat.read_preflight(wrong, when, &mut sentinel).is_none());
+        assert!(seat.read_acquisition(wrong, when, &mut sentinel).is_none());
+        assert!(sentinel.iter().all(|byte| *byte == 0xa5));
+    }
+    let mut short = [0xa5; 0xc00];
+    assert!(seat.read_acquisition(owner, now, &mut short).is_none());
+    assert!(short.iter().all(|byte| *byte == 0xa5));
+}
+
+#[test]
+fn failed_or_stale_handshake_cannot_publish_admission() {
+    use std::cell::Cell;
+    let owner = bound(ServiceId::EdenNso, 6);
+    for fail in [Role::Auth, Role::Secure] {
+        let routes = Routes::new(owner, entries().into_boxed_slice(), Box::default()).unwrap();
+        let mut attempted = Vec::new();
+        let result = routes.verify_roles(
+            || Some(owner),
+            |role| {
+                let role = role.role;
+                attempted.push(role);
+                if role == fail {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(result.is_err() && attempted.last() == Some(&fail));
+    }
+    for revoke in [Role::Auth, Role::Secure] {
+        let routes = Routes::new(owner, entries().into_boxed_slice(), Box::default()).unwrap();
+        let current = Cell::new(Some(owner));
+        assert!(routes
+            .verify_roles(
+                || current.get(),
+                |role| {
+                    if role.role == revoke {
+                        current.set(None);
+                    }
+                    Ok(())
+                }
+            )
+            .is_err());
+    }
+}
+
+#[test]
+fn matched_peer_does_not_outlive_its_session() {
+    use std::num::NonZeroU64;
+    let owner = bound(ServiceId::EdenNso, 6);
+    let peer = entries()[3].listener;
+    let mut visit = Routes::new(owner, entries().into_boxed_slice(), Box::new([*peer.ip()]))
+        .unwrap()
+        .verify_roles(|| Some(owner), |_| Ok(()))
+        .unwrap();
+    let session = NonZeroU64::MIN;
+    let other = NonZeroU64::new(2).unwrap();
+    let stale = bound(ServiceId::EdenNso, 7);
+    assert!(!visit.allows_peer(owner, session, peer));
+    assert!(!visit.matched(
+        owner,
+        session,
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, peer.port())
+    ));
+    assert!(visit.matched(owner, session, peer));
+    assert!(visit.allows_peer(owner, session, peer));
+    assert!(!visit.allows_peer(owner, other, peer));
+    assert!(!visit.allows_peer(stale, session, peer));
+    let mut wrong_port = peer;
+    wrong_port.set_port(peer.port() + 1);
+    assert!(!visit.allows_peer(owner, session, wrong_port));
+    visit.left_match(stale, session);
+    assert!(visit.allows_peer(owner, session, peer));
+    visit.left_match(owner, session);
+    assert!(!visit.allows_peer(owner, session, peer));
+}

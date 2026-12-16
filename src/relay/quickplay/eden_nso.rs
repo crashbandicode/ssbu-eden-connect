@@ -1,0 +1,270 @@
+//! Destination rules for the fixed LAN companion. The editor constructs these from
+//! its private deployment record. The selector's enabled-services file is never a route.
+pub mod seat;
+
+use super::service::{BoundService, ServiceId};
+use std::{
+    ffi::CString,
+    io,
+    net::{Ipv4Addr, SocketAddrV4},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Auth,
+    Secure,
+    NatPrimary,
+    NatSecondary,
+}
+
+impl Role {
+    fn stream(self) -> bool {
+        matches!(self, Self::Auth | Self::Secure)
+    }
+}
+
+pub struct Destination {
+    pub role: Role,
+    /// Exact guest name after NSD substitution.
+    pub name: Box<str>,
+    /// Port requested by the title, before the fixture's port redirect.
+    pub guest_port: u16,
+    pub listener: SocketAddrV4,
+    pub tls_name: Option<CString>,
+}
+
+pub struct Routes {
+    owner: BoundService,
+    entries: Box<[Destination]>,
+    allowed_peers: Box<[Ipv4Addr]>,
+}
+
+fn dns_name(name: &str) -> &str {
+    name.strip_suffix('.').unwrap_or(name)
+}
+
+fn valid_name(name: &str) -> bool {
+    let name = dns_name(name);
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+/// The only NSD substitution in the explicit fixture is one "-%." region
+/// marker. Compare against an exact provisioned name without allocating in a hook.
+fn matches_name(query: &str, configured: &str) -> bool {
+    let query = dns_name(query);
+    let configured = dns_name(configured);
+    if let Some((prefix, suffix)) = query.split_once("-%.") {
+        let Some((before, rest)) = configured.split_at_checked(prefix.len()) else {
+            return false;
+        };
+        let Some((region, after)) = rest.split_at_checked(5) else {
+            return false;
+        };
+        before.eq_ignore_ascii_case(prefix)
+            && region.eq_ignore_ascii_case("-lp1.")
+            && after.eq_ignore_ascii_case(suffix)
+    } else {
+        query.eq_ignore_ascii_case(configured)
+    }
+}
+
+impl Routes {
+    pub fn new(
+        owner: BoundService,
+        entries: Box<[Destination]>,
+        allowed_peers: Box<[Ipv4Addr]>,
+    ) -> io::Result<Self> {
+        if owner.service != ServiceId::EdenNso {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        for (index, entry) in entries.iter().enumerate() {
+            let good_identity = match &entry.tls_name {
+                Some(tls) => entry.role.stream() && tls.to_str().is_ok_and(valid_name),
+                None => !entry.role.stream(),
+            };
+            if !good_identity
+                || !valid_name(&entry.name)
+                || entry.guest_port == 0
+                || entry.listener.port() == 0
+                || !entry.listener.ip().is_private()
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            // Resolver returns an IP without a role. Connect/send must still be able
+            // to distinguish the role and its actual listener from the numeric tuple.
+            for earlier in &entries[..index] {
+                let same_name = dns_name(&earlier.name).eq_ignore_ascii_case(dns_name(&entry.name));
+                if earlier.role == entry.role
+                    && entry.role.stream()
+                    && (entry.listener != earlier.listener || entry.tls_name != earlier.tls_name)
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                if same_name && earlier.listener.ip() != entry.listener.ip() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                if (entry.role.stream() == earlier.role.stream()
+                    && entry.listener.ip() == earlier.listener.ip()
+                    && entry.guest_port == earlier.guest_port
+                    && (entry.role != earlier.role || entry.listener != earlier.listener))
+                    || (entry.role.stream() == earlier.role.stream()
+                        && entry.role != earlier.role
+                        && entry.listener == earlier.listener)
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+        }
+        for role in [
+            Role::Auth,
+            Role::Secure,
+            Role::NatPrimary,
+            Role::NatSecondary,
+        ] {
+            if !entries.iter().any(|entry| entry.role == role) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        Ok(Self {
+            owner,
+            entries,
+            allowed_peers,
+        })
+    }
+
+    fn resolve(&self, current: BoundService, name: &str) -> Option<std::net::Ipv4Addr> {
+        if current != self.owner {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|entry| matches_name(name, &entry.name))
+            .map(|entry| *entry.listener.ip())
+    }
+
+    /// Numeric connect/send authorization is separate from DNS. A successful name
+    /// lookup never authorizes a different port, stream role or service visit.
+    fn redirect(
+        &self,
+        current: BoundService,
+        role: Role,
+        target: SocketAddrV4,
+    ) -> Option<SocketAddrV4> {
+        if current != self.owner {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|entry| {
+                entry.role == role
+                    && entry.listener.ip() == target.ip()
+                    && entry.guest_port == target.port()
+            })
+            .map(|entry| entry.listener)
+    }
+}
+
+/// A prepared routing table exposes no socket. Admission owns the table and
+/// only publishes it after both role handshakes complete in this selection.
+pub struct Admitted {
+    routes: Routes,
+    peer: Option<(std::num::NonZeroU64, SocketAddrV4)>,
+}
+
+impl Routes {
+    #[cfg(target_os = "switch")]
+    pub(crate) fn owner(&self) -> BoundService {
+        self.owner
+    }
+
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn verify_roles(
+        self,
+        current: impl Fn() -> Option<BoundService>,
+        mut handshake: impl FnMut(&Destination) -> io::Result<()>,
+    ) -> io::Result<Admitted> {
+        for role in [Role::Auth, Role::Secure] {
+            if current() != Some(self.owner) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let endpoint = self
+                .entries
+                .iter()
+                .find(|entry| entry.role == role)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            handshake(endpoint)?;
+        }
+        if current() != Some(self.owner) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(Admitted {
+            routes: self,
+            peer: None,
+        })
+    }
+}
+
+impl Admitted {
+    pub fn resolve(&self, current: BoundService, name: &str) -> Option<Ipv4Addr> {
+        self.routes.resolve(current, name)
+    }
+
+    pub fn redirect(
+        &self,
+        current: BoundService,
+        role: Role,
+        target: SocketAddrV4,
+    ) -> Option<SocketAddrV4> {
+        self.routes.redirect(current, role, target)
+    }
+
+    /// Called only by the matched gathering completion. Its exact peer must
+    /// also belong to this visit's provisioned peer list.
+    pub fn matched(
+        &mut self,
+        current: BoundService,
+        session: std::num::NonZeroU64,
+        peer: SocketAddrV4,
+    ) -> bool {
+        if current != self.routes.owner {
+            return false;
+        }
+        self.peer = None;
+        if !peer.ip().is_private()
+            || peer.port() == 0
+            || !self.routes.allowed_peers.contains(peer.ip())
+        {
+            return false;
+        }
+        self.peer = Some((session, peer));
+        true
+    }
+
+    pub fn allows_peer(
+        &self,
+        current: BoundService,
+        session: std::num::NonZeroU64,
+        peer: SocketAddrV4,
+    ) -> bool {
+        current == self.routes.owner && self.peer == Some((session, peer))
+    }
+
+    pub fn left_match(&mut self, current: BoundService, session: std::num::NonZeroU64) {
+        if current == self.routes.owner && self.peer.is_some_and(|(active, _)| active == session) {
+            self.peer = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

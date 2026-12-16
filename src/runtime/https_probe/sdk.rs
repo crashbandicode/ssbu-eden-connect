@@ -24,6 +24,11 @@ unsafe extern "C" {
     fn construct_context(c: *mut Context);
     #[link_name = "_ZN2nn3ssl7Context6CreateENS1_10SslVersionE"]
     fn create_context(c: *mut Context, versions: u32) -> u32;
+    #[link_name = "_ZN2nn3ssl7Context15ImportServerPkiEPmPKcjNS0_17CertificateFormatE"]
+    fn import_server_pki(c: *mut Context, id: *mut u64, certificate: *const u8,
+                         length: u32, format: u32) -> u32;
+    #[link_name = "_ZN2nn3ssl10Connection19SetSessionCacheModeENS1_16SessionCacheModeE"]
+    fn set_session_cache(c: *mut Connection, mode: u32) -> u32;
     #[link_name = "_ZN2nn3ssl7Context7DestroyEv"]
     fn destroy_context(c: *mut Context) -> u32;
     #[link_name = "_ZN2nn3ssl7ContextD1Ev"]
@@ -416,6 +421,22 @@ pub(super) fn exchange<T>(
 
     a.check()?;
 
+    with_connection(&fd, name, None, |connection| {
+        let mut stream = Stream { conn: connection, attempt: a };
+        stream.retry(|c| unsafe { handshake(c) })?;
+        stream.attempt.check()?;
+        let result = body(&mut stream)?;
+        stream.attempt.check()?;
+        Ok(result)
+    })
+}
+
+fn with_connection<T>(
+    fd: &Fd,
+    name: &CStr,
+    companion_ca: Option<&[u8]>,
+    run: impl FnOnce(&mut Connection) -> io::Result<T>,
+) -> io::Result<T> {
     let rc = unsafe { initialize() };
     // This guard outlives the context and connection, including every early return.
     let _ssl_reference = SslReference;
@@ -435,6 +456,13 @@ pub(super) fn exchange<T>(
         sdk(create_context(&mut session.ctx, 1 << 5 | 1 << 6))?; // TLS 1.2 and 1.3 only
         session.context_live = true;
 
+        if let Some(ca) = companion_ca {
+            if ca.is_empty() { return Err(io::ErrorKind::InvalidData.into()); }
+            let length = u32::try_from(ca.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+            let mut id = 0;
+            sdk(import_server_pki(&mut session.ctx, &mut id, ca.as_ptr(), length, 1))?;
+        }
+
         sdk(create_connection(&mut session.conn, &mut session.ctx))?;
         session.connection_live = true;
         let c = &mut session.conn;
@@ -449,17 +477,35 @@ pub(super) fn exchange<T>(
         ))?;
         sdk(verify(c, 1 | 2 | 4))?; // trusted chain, DNS identity and certificate dates
 
+        if companion_ca.is_some() {
+            sdk(set_option(c, 2, false))?; // SkipDefaultVerify off
+            sdk(set_session_cache(c, 0))?; // new handshake on every role and visit
+        }
         sdk(io_mode(c, 2))?;
     }
 
-    let mut stream = Stream {
-        conn: &mut session.conn,
-        attempt: a,
-    };
-    stream.retry(|c| unsafe { handshake(c) })?;
-    stream.attempt.check()?;
+    run(&mut session.conn)
+}
 
-    let result = body(&mut stream)?;
-    stream.attempt.check()?;
-    Ok(result)
+/// Editor-side pre-entry handshake. The numeric target and verification name
+/// are read from the same provisioned role. No resolver or application write.
+pub(in crate::runtime) fn verify_companion(
+    target: SocketAddrV4,
+    name: &CStr,
+    pem_ca: &[u8],
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let fd = connect_tcp(target, &check)?;
+    check()?;
+    with_connection(&fd, name, Some(pem_ca), |connection| {
+        loop {
+            check()?;
+            let result = unsafe { handshake(connection) };
+            if result != 0x1987b {
+                sdk(result)?;
+                return check();
+            }
+            thread::sleep(SLICE);
+        }
+    })
 }
