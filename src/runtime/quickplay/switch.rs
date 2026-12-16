@@ -11,8 +11,8 @@ static STATUS: AtomicU8 = AtomicU8::new(IDLE);
 pub(super) fn pending() -> bool { STATUS.load(Acquire) == PENDING }
 pub(super) fn refused() -> bool { STATUS.load(Acquire) == REFUSED }
 
-/// The automatic LAN companion is below the guest. Until the running title
-/// can attest this specific companion, a copied SD setting cannot admit it.
+/// Admission requires an authenticated fixed LAN companion bound to this
+/// visit. A provisioning file alone cannot admit the pending adapter.
 pub(in crate::runtime) fn eden_nso_available() -> bool { false }
 
 /// The top-level menu owner calls this on the single eligible L3 edge.
@@ -76,6 +76,7 @@ impl Change {
         // Availability can query a provider's provisioning metadata. Do not
         // inspect another service's store until the old binding is settled.
         let target = self.from.next_native(available)
+            // restriction: INTERNAL-ONLINE
             .map_err(|_| "Cannot verify Online service configuration")?;
         if target == self.from {
             admitted();

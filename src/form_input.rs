@@ -106,6 +106,17 @@ mod tests {
     }
 
     #[test]
+    fn one_service_switch_request_stays_with_its_originating_menu_generation() {
+        let requests = FormRequests::new();
+        assert!(requests.post(7, Action::NextService));
+        assert!(!requests.post(7, Action::NextService));
+        assert!(!requests.post(8, Action::NextService));
+        assert_eq!(requests.take(), Some((7, Action::NextService as u8)));
+        assert_eq!(requests.take(), None);
+        assert!(!requests.keyboard_owns_input(0));
+    }
+
+    #[test]
     fn dashboard_actions() {
         assert!(matches!(ROOM_FIELDS, [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit]));
         let requests = FormRequests::new();
