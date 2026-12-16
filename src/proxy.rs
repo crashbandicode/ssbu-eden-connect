@@ -20,20 +20,28 @@ impl Profile {
 
 /// Single, sized Zstandard frame sent by Eden. Worker-only: `out` is worker
 /// scratch; nothing may publish it until the size, tail and checksum agree.
-pub fn decode_frame(mut frame: &[u8], out: &mut [u8]) -> Option<usize> {
+pub fn decode_frame(frame: &[u8], out: &mut [u8]) -> Option<usize> {
+    // Covers ZSTD_compressBound(MAX_UDP) as well as the stock raw encoder.
+    if frame.len() > MAX_UDP + 512 {
+        return None;
+    }
+    let limit = out.len().min(MAX_UDP);
+    decode_into(frame, &mut out[..limit])
+}
+
+/// Decode one complete frame with a declared size, bounded output and a 64 KiB window.
+pub(crate) fn decode_into(mut frame: &[u8], out: &mut [u8]) -> Option<usize> {
     use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
     use std::io::Read;
-    // With neither a single segment nor a content-size field, 0 is unknown,
-    // not an empty datagram. The decoder reports zero for both cases.
-    // Covers ZSTD_compressBound(MAX_UDP) as well as the stock raw encoder.
-    if frame.len() > MAX_UDP + 512 || frame.get(4)? & 0xe0 == 0 {
+    // The decoder reports zero for both an unknown and an empty content size.
+    if frame.get(4)? & 0xe0 == 0 {
         return None;
     }
     let mut decoder = FrameDecoder::new();
     decoder.set_max_window_size(65536);
     decoder.init(&mut frame).ok()?;
     let len = usize::try_from(decoder.content_size()).ok()?;
-    if len > MAX_UDP || len > out.len() {
+    if len > out.len() {
         return None;
     }
     let mut written = 0;
@@ -137,6 +145,27 @@ impl Route {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_asset_decode_does_not_expand_datagram_limits() {
+        let block = 65536u32;
+        let size = 2 * block;
+        // Two RLE blocks in a frame with a 64 KiB window and a declared content size.
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x80, 0x30];
+        frame.extend_from_slice(&size.to_le_bytes());
+        for (last, value) in [(0, 11), (1, 22)] {
+            frame.extend_from_slice(&((block << 3) | 2 | last).to_le_bytes()[..3]);
+            frame.push(value);
+        }
+        let mut out = vec![0; size as usize];
+        assert_eq!(decode_frame(&frame, &mut out), None);
+        assert_eq!(decode_into(&frame, &mut out), Some(size as usize));
+        assert!(out[..block as usize].iter().all(|&b| b == 11));
+        assert!(out[block as usize..].iter().all(|&b| b == 22));
+        frame.push(0);
+        assert_eq!(decode_into(&frame, &mut out), None);
+    }
+
     #[cfg_attr(
         target_os = "linux",
         link(name = "libzstd.so.1", modifiers = "+verbatim")

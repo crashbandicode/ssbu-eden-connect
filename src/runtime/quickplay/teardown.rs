@@ -250,14 +250,6 @@ mod active {
         }
     }
 
-    pub(in crate::runtime) fn request() {
-        let Ok(key) = u32::try_from(NATIVE.load(Acquire)) else { return };
-        if !old_at_main(key) { return; }
-        if !STATE.request(key, true) && running() == Some(key) {
-            teardown_native::duplicate(key);
-        }
-    }
-
     pub(in crate::runtime) fn requested() -> Option<u32> { STATE.owner(Requested) }
     pub(in crate::runtime) fn running() -> Option<u32> { STATE.owner(Running) }
 

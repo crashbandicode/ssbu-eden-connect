@@ -208,7 +208,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
         else if on_form {paint_text(status,match nav.page {
             Page::Account => "Switch account",
             // restriction: INTERNAL-ONLINE
-            Page::InternalOnline => "Internal service",
+            Page::InternalOnline => "OpenSmash Quickplay",
             _ => "Not connected",
         },false);}
     }
@@ -217,8 +217,8 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
         let Some(pane)=find(root,name) else{continue;};
         let mut scratch=[0;64];
         let line=match (nav.page,i) {
-            (Page::Private, row) if row == 2 + crate::form_input::PRIVATE_ACTIONS.len() && super::quickplay::visible() => "Internal Online",
-            (Page::InternalOnline,1) => "OpenSmash Online",
+            (Page::Private, row) if row == 2 + crate::form_input::PRIVATE_ACTIONS.len() && super::quickplay::visible() => "Quickplay",
+            (Page::InternalOnline,1) => "Online",
             (Page::InternalOnline,2) => if labels.message.is_empty() { "Checking settings" } else { labels.message },
             // restriction: INTERNAL-ONLINE
             (Page::InternalOnline,3) => if super::quickplay::native_ready() { "Press A, then choose Online\nat the top menu" } else { "" },
@@ -287,6 +287,8 @@ unsafe fn move_native_cursor(selector:usize,index:i32) {
 unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     let base=getRegionAddress(Region::Text) as usize;
     let captured=CAPTURED_SELECTOR.load(Ordering::Acquire);
+    // Returning control to stock must follow restoration of both title buffers.
+    if captured != 0 && super::quickplay::save_view::returning() { return; }
     let Some(selector)=ptr(ctx,0x138) else {
         if crate::local_mode::native_input_on_miss(captured,None) {clear_main_row();original!()(ctx);}
         return;

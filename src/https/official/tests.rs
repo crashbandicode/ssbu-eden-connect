@@ -30,6 +30,31 @@ fn signed() -> Session {
 }
 
 #[test]
+fn regional_installation_requires_a_live_grant_and_matching_ticket() {
+    let must_not_load = |_: &[u8; 32]| panic!("unauthorized installation lookup");
+    assert!(Session::from_refresh(b"seed")
+        .unwrap()
+        .native_installation(0, 150, must_not_load)
+        .is_err());
+    let mut session = signed();
+    assert!(session.native_installation(0, 150, must_not_load).is_err());
+    let bad_ticket = RAW.replace("user+1", "other");
+    assert!(session
+        .ticket(KEY, 0, 150, |_| reply(200, &format!("\"{bad_ticket}\""), 1))
+        .is_err());
+    assert!(session.native_installation(0, 150, must_not_load).is_err());
+    let mut session = signed();
+    session
+        .ticket(KEY, 0, 150, |_| reply(200, &format!("\"{RAW}\""), 1))
+        .unwrap();
+    let (_, lifetime) = session.native_installation(100, 150, |_| Ok([1, 2])).unwrap();
+    assert_eq!(lifetime.as_secs(), 19);
+    assert!(session.native_installation(119, 150, must_not_load).is_err());
+    assert!(session.native_installation(0, 99, must_not_load).is_err());
+    assert!(session.native_installation(0, 4000, must_not_load).is_err());
+}
+
+#[test]
 fn account_exchange_whole_and_bytewise() {
     for step in [usize::MAX, 1] {
         let mut s = Session::from_refresh(br#"seed"\"#).unwrap();

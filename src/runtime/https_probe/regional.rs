@@ -1,9 +1,13 @@
 //! Official admission runs on the existing room worker. Only DNS can block.
 use super::{current, trial};
-use crate::runtime::{normal_io, public_address, Udp};
+use crate::runtime::{normal_io, public_address, BoundUdp, Udp};
 use crate::{
     https::{login::Login, Visit},
-    relay::official::{Choice, Connection, Region, RegionalJoin},
+    relay::{
+        official::{native_probe_io, Choice, Connection, Region, RegionalJoin},
+        quickplay::RegionalInstall,
+    },
+    runtime::quickplay::tcp_boundary::Relay,
 };
 use rusty_enet::Socket;
 use std::{
@@ -29,6 +33,13 @@ struct Pending {
     lifetime: Duration,
     armed_at: u64,
     inventory: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    native: Option<Native>,
+}
+
+struct Native {
+    game: Visit,
+    identity: RegionalInstall,
+    deadline: Instant,
 }
 
 struct Active {
@@ -46,6 +57,7 @@ pub(super) struct Worker {
     dns: Option<JoinHandle<Result<Selection, &'static str>>>,
     pending: Option<Pending>,
     active: Option<Active>,
+    prepared: Option<Relay>,
 }
 
 fn owns(visit: Visit, serial: u64) -> bool {
@@ -59,7 +71,27 @@ impl Worker {
         choice: Choice,
         code: &str,
     ) -> Result<&'static str, &'static str> {
-        if self.pending.is_some() || self.dns.is_some() || self.active.is_some() {
+        let v3 = crate::runtime::v3_lobby::enabled();
+        self.begin(login, choice, Some(code), v3, None)?;
+        Ok("Joining private official lobby")
+    }
+
+    pub(super) fn start_native(
+        &mut self, login: &Login, choice: Choice, game: Visit, identity: RegionalInstall,
+        access_deadline: Instant,
+    ) -> Result<(), &'static str> {
+        self.begin(login, choice, None, false, Some(Native { game, identity, deadline: access_deadline }))
+    }
+
+    fn begin(
+        &mut self,
+        login: &Login,
+        choice: Choice,
+        room_code: Option<&str>,
+        v3: bool,
+        mut native: Option<Native>,
+    ) -> Result<(), &'static str> {
+        if !self.idle() {
             return Err("Official lobby already active");
         }
         let visit = current().ok_or("Sign in first")?;
@@ -84,11 +116,16 @@ impl Worker {
         // The ticket stays on this worker. Region selection receives only a public
         // probe nonce. All three official hosts use the same JOIN body.
         let region = match choice { Choice::Fixed(region) => region, Choice::Auto => Region::Europe };
-        let v3 = crate::runtime::v3_lobby::enabled();
-        let partition = crate::relay::official::partition(code, v3)?;
+        let partition = match room_code {
+            Some(code) => crate::relay::official::partition(code, v3)?,
+            None => None,
+        };
         let (join, lifetime) = login
             .regional_join(visit, region, partition, nonce, unix)
             .map_err(|_| "Valid lobby ticket required")?;
+        if let Some(native) = &mut native {
+            native.deadline = native.deadline.min(start + lifetime.saturating_sub(Duration::from_secs(1)));
+        }
         self.pending = Some(Pending {
             visit,
             serial,
@@ -99,8 +136,9 @@ impl Worker {
             lifetime,
             armed_at: crate::runtime::dashboard::tick(),
             inventory: Default::default(),
+            native,
         });
-        Ok("Joining private official lobby")
+        Ok(())
     }
 
     pub(super) fn admitted_room(&mut self) -> Option<Box<crate::runtime::private::Private>> {
@@ -112,17 +150,26 @@ impl Worker {
         room.lease = Some(a.lease);
         Some(room)
     }
-    pub(super) fn busy(&self) -> bool { self.active.is_some() || self.pending.is_some() }
+    pub(super) fn take_native(&mut self) -> Option<Relay> {
+        self.prepared.take()
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.active.is_some() || self.pending.is_some() || self.prepared.is_some()
+    }
 
     pub(super) fn idle(&self) -> bool { !self.busy() && self.dns.is_none() }
     pub(super) fn leave(&mut self) {
         self.pending = None;
+        self.prepared = None;
         self.active.take(); // Lease::drop revokes, sends the terminal notice and joins.
     }
 
     pub(super) fn service(&mut self) -> Option<&'static str> {
         if self.pending.as_ref().is_some_and(|p| {
-            !owns(p.visit, p.serial) || (!p.inventory.load(std::sync::atomic::Ordering::Acquire) && p.start.elapsed() >= Duration::from_secs(10))
+            !owns(p.visit, p.serial)
+                || p.native.as_ref().is_some_and(|native| Instant::now() >= native.deadline)
+                || (!p.inventory.load(std::sync::atomic::Ordering::Acquire) && p.start.elapsed() >= Duration::from_secs(10))
         }) {
             self.pending = None;
             return Some("Regional lookup ended");
@@ -130,16 +177,18 @@ impl Worker {
         if let Some(p) = &self.pending {
             // As for sign-in, wait for a fresh native Rooms List frame from
             // this selection. Transient rescans can finish on their own.
-            if self.dns.is_none() && (crate::runtime::editor::awaiting_admission(p.visit.scene) || crate::runtime::dashboard::list_tick() > p.armed_at) {
+            if self.dns.is_none() && (p.native.is_some() || crate::runtime::editor::awaiting_admission(p.visit.scene) || crate::runtime::dashboard::list_tick() > p.armed_at) {
                 let choice = p.choice;
                 let deadline = p.start + Duration::from_secs(9);
+                let deadline = p.native.as_ref().map_or(deadline, |native| deadline.min(native.deadline));
+                let game = p.native.as_ref().map(|native| native.game);
                 let (visit, serial) = (p.visit, p.serial);
                 let inventory=p.inventory.clone();
                 match std::thread::Builder::new()
                     .name("ssc-regional-dns".into())
                     .stack_size(32 * 1024)
                     .spawn(move || {
-                        let (region,ip) = select(choice, visit, serial, deadline).ok_or("Regional lookup failed")?;
+                        let (region,ip) = select(choice, visit, game, serial, deadline).ok_or("Regional lookup failed")?;
                         if !owns(visit,serial) { return Err("Local Wireless ended"); }
                         inventory.store(true,std::sync::atomic::Ordering::Release);
                         let start = Instant::now();
@@ -168,6 +217,15 @@ impl Worker {
             if p.join.set_mod_vector(&mods).is_err() {return Some("Mod inventory unavailable");} // restriction: CODED-RELAY
             p.join.region = chosen;
             let endpoint = SocketAddrV4::new(ip, chosen.endpoint().1);
+            if let Some(native) = p.native {
+                match Relay::regional(native.game, p.join, endpoint, native.deadline, native.identity) {
+                    Ok(relay) => {
+                        self.prepared = Some(relay);
+                        return Some("OpenSmash ready");
+                    }
+                    Err(_) => return Some("Regional preparation failed"),
+                }
+            }
             let open = || -> io::Result<Active> {
                 let socket = Udp::open(0, p.visit.scene)?;
                 let local = socket.local_endpoint();
@@ -205,8 +263,20 @@ impl Worker {
     }
 }
 
-fn select(choice: Choice, visit: Visit, serial: u64, deadline: Instant) -> Option<(Region, Ipv4Addr)> {
-    let live = || owns(visit, serial) && Instant::now() < deadline;
+enum ProbeSocket {
+    Rooms(Udp),
+    Native(BoundUdp),
+}
+
+fn select(choice: Choice, visit: Visit, game: Option<Visit>, serial: u64, deadline: Instant) -> Option<(Region, Ipv4Addr)> {
+    let live = || {
+        owns(visit, serial)
+            && Instant::now() < deadline
+            && game.is_none_or(|game| {
+                crate::runtime::quickplay::regional_game_visit(game.admission.get() as u32) == Some(game)
+            })
+    };
+    let probe_owner = || live().then_some(visit);
     let resolve = |region: Region| {
         if !live() { return None; }
         public_address::resolve(&CString::new(region.endpoint().0).ok()?)
@@ -217,7 +287,11 @@ fn select(choice: Choice, visit: Visit, serial: u64, deadline: Instant) -> Optio
     let mut nonces = [0; 72];
     crate::entropy::fill(&mut nonces).ok()?;
     if !live() { return None; }
-    let mut socket = Udp::open(0, visit.scene).ok()?;
+    let mut socket = if game.is_some() {
+        ProbeSocket::Native(native_probe_io(visit, probe_owner(), || BoundUdp::bind_socket(0)).ok()?)
+    } else {
+        ProbeSocket::Rooms(Udp::open(0, visit.scene).ok()?)
+    };
     for round in 0..3 {
         let mut sent = [None; 3];
         for (i, addr) in ips.iter().enumerate() {
@@ -227,7 +301,12 @@ fn select(choice: Choice, visit: Visit, serial: u64, deadline: Instant) -> Optio
             let nonce = nonces[offset..offset+8].try_into().ok()?;
             let to = SocketAddrV4::new(*ip, Region::ALL[i].endpoint().1);
             let start = Instant::now();
-            if socket.send(to, &Region::probe(nonce)).ok() == Some(116) {
+            let packet = Region::probe(nonce);
+            let sent_bytes = match &mut socket {
+                ProbeSocket::Rooms(sock) => sock.send(to, &packet),
+                ProbeSocket::Native(sock) => native_probe_io(visit, probe_owner(), || sock.write_unlogged(to, &packet)),
+            };
+            if sent_bytes.ok() == Some(116) {
                 sent[i] = Some((to, nonce, start));
             }
         }
@@ -235,7 +314,11 @@ fn select(choice: Choice, visit: Visit, serial: u64, deadline: Instant) -> Optio
         let until = now + deadline.saturating_duration_since(now) / (3-round) as u32;
         while sent.iter().any(Option::is_some) && Instant::now() < until && live() {
             let mut buf = [0; 78];
-            if let Some((from, len)) = socket.read(&mut buf).ok()? {
+            let received = match &mut socket {
+                ProbeSocket::Rooms(sock) => sock.read(&mut buf),
+                ProbeSocket::Native(sock) => native_probe_io(visit, probe_owner(), || sock.read_unlogged(&mut buf)),
+            };
+            if let Some((from, len)) = received.ok()? {
                 if let Some(packet) = buf.get(..len) {
                     for (i, sample) in sent.iter_mut().enumerate() {
                         if let Some((to, nonce, at)) = *sample {

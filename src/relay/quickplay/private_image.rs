@@ -44,12 +44,15 @@ impl<S> NativeRelay<S> {
                 .image_scope(),
             endpoint: connection.endpoint(),
             visit: self.visit,
-            attempt: connection.internal_attempt().ok_or_else(invalid)?,
+            attempt: connection.attempt().ok_or_else(invalid)?,
         })
     }
 }
 
 impl Binding {
+    #[cfg(target_os = "switch")]
+    pub(crate) fn owner(self) -> u64 { self.visit.admission.get() }
+
     fn directory(&self, base: &Path) -> PathBuf {
         let mut name = [0; 64];
         crate::https::login::hex_state(&self.scope, &mut name);
@@ -135,7 +138,9 @@ impl Opened {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             let Some((mut file, header)) = read_header(&root.join("image.bin"))? else {
-                if root.join("image.prev").try_exists()? {
+                // Only commit creates the account's image directory. An existing
+                // directory without its live image is a damaged store, not first use.
+                if root.try_exists()? {
                     return Err(invalid());
                 }
                 staging.fill(0);

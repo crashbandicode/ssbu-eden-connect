@@ -45,6 +45,12 @@ pub mod relay;
 #[path = "runtime/quickplay/tcp_boundary.rs"]
 mod tcp_boundary;
 #[cfg(all(test, not(target_os = "switch")))]
+#[path = "runtime/quickplay/default_image.rs"]
+mod default_image;
+#[cfg(all(test, not(target_os = "switch")))]
+#[path = "runtime/quickplay/save_writer_abi.rs"]
+mod save_writer_abi;
+#[cfg(all(test, not(target_os = "switch")))]
 #[path = "runtime/quickplay/teardown.rs"]
 mod teardown;
 #[cfg(all(test, not(target_os = "switch")))]

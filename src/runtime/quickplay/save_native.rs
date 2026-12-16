@@ -1,4 +1,4 @@
-//! A synchronous, offline-only borrow of retail's system image and staging buffer.
+//! Borrow the working and staging images on an idle native Main frame.
 use crate::relay::quickplay::private_image::visit::ImageBuffers;
 use skyline::hooks::{getRegionAddress, InlineCtx, Region};
 use std::{
@@ -46,15 +46,9 @@ fn aligned(address: usize) -> bool {
     address != 0 && address.is_multiple_of(8)
 }
 
-fn developer_fixture() -> bool {
-    super::FIXTURE_BOOT.load(Acquire) && super::super::FILE_AUTOMATION.load(Acquire)
-}
-
 #[skyline::hook(offset = 0x22d5864, inline)]
 unsafe fn ssc_save_image_tick(ctx: &InlineCtx) {
-    if !super::save_probe::pending() || !developer_fixture()
-        || !super::super::local_scene::main_menu() || !super::save_probe::reserved()
-    {
+    if !super::save_view::needs_frame() || !super::super::local_scene::main_menu() {
         return;
     }
 
@@ -110,17 +104,15 @@ unsafe fn ssc_save_image_tick(ctx: &InlineCtx) {
             || read::<usize>(image + IMAGE_LEN) != STAGING_CAPACITY
             || read::<u32>(image) != IMAGE_LEN as u32
             || read::<u32>(image + 4) != 0x1b
-            || !super::save_probe::reserved()
         {
             return;
         }
 
-        // The round trip restores both byte spans before the game resumes.
-        // It cannot call native producers, perform I/O or retain either slice.
-        super::save_probe::round_trip(
-            slice::from_raw_parts_mut(image as *mut u8, IMAGE_LEN),
-            slice::from_raw_parts_mut(staging as *mut u8, IMAGE_LEN),
-        );
+        let working = slice::from_raw_parts_mut(image as *mut u8, IMAGE_LEN);
+        let stage = slice::from_raw_parts_mut(staging as *mut u8, IMAGE_LEN);
+        super::save_preferences::with_frame(base, working, |working, prefs| {
+            super::save_view::frame(working, stage, prefs);
+        });
     }
 }
 
@@ -139,25 +131,24 @@ const WINDOWS: [(usize, u32); 9] = [
     (0x37223d8, 0xa70efc0f),
 ];
 
-pub(super) fn install() -> bool {
-    if !developer_fixture() {
-        return true;
-    }
+pub(super) fn windows_match(windows: &[(usize, u32)]) -> bool {
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
     let rodata = unsafe { getRegionAddress(Region::Rodata) } as usize;
     if base == 0 || base >= rodata {
         return false;
     }
     let text = unsafe { slice::from_raw_parts(base as *const u8, rodata - base) };
-    if !WINDOWS.iter().all(|&(offset, expected)| {
+    windows.iter().all(|&(offset, expected)| {
         text.get(offset..offset + 64).is_some_and(|bytes| {
             bytes.iter().fold(2166136261u32, |hash, &byte| {
                 (hash ^ u32::from(byte)).wrapping_mul(16777619)
             }) == expected
         })
-    }) {
-        return false;
-    }
+    })
+}
+
+pub(super) fn install() -> bool {
+    if !windows_match(&WINDOWS) { return false; }
     skyline::install_hooks!(ssc_save_image_tick);
     true
 }

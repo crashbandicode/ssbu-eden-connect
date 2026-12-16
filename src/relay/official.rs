@@ -16,6 +16,37 @@ use std::{
 pub const PORT: u16 = 39421;
 pub(crate) const MOD_MISMATCH: &str = "Mods don't match this server";
 
+#[cfg(any(target_os = "switch", test))]
+pub(crate) fn native_probe_io<T>(
+    owner: crate::https::Visit,
+    current: Option<crate::https::Visit>,
+    operation: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    if current != Some(owner) {
+        return Err(io::ErrorKind::NotConnected.into());
+    }
+    operation()
+}
+
+#[cfg(test)]
+#[test]
+fn native_probe_opens_on_its_exact_owner_without_a_room_and_refuses_stale_visits() {
+    use std::num::NonZeroU64;
+    let scene = NonZeroU64::new(7).unwrap();
+    let visit = |admission| crate::https::Visit {
+        scene,
+        admission: NonZeroU64::new(admission).unwrap(),
+    };
+    let native = visit((1_u64 << 63) | 7);
+    let successor = visit((1_u64 << 63) | 8);
+    assert_eq!(native_probe_io(native, Some(native), || Ok("opened")).unwrap(), "opened");
+    for current in [None, Some(visit(7)), Some(successor)] {
+        let refused: io::Result<()> =
+            native_probe_io(native, current, || panic!("stale socket opened"));
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::NotConnected);
+    }
+}
+
 pub(crate) fn refusal_message(reason: u8, fallback: &'static str) -> &'static str {
     if reason == 6 { MOD_MISMATCH } else { fallback }
 }
@@ -555,9 +586,8 @@ impl Connection {
     }
 
     #[cfg(any(test, target_os = "switch"))]
-    pub(super) fn internal_attempt(&self) -> Option<Nonce> {
-        let AdmissionFrame::Internal(frame) = &self.join else { return None };
-        super::get(frame.bytes(), 4)
+    pub(super) fn attempt(&self) -> Option<Nonce> {
+        super::get(self.join.bytes(), 4)
     }
 
     pub fn endpoint(&self) -> SocketAddrV4 { self.endpoint }

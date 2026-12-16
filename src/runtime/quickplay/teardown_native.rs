@@ -34,8 +34,6 @@ const ERROR: u64 = 1 << 1;
 use teardown::{VisitObservation, SAMPLE_IDLE, OLD_IDLE};
 const GENERATION: u64 = 0xffff_ffff_0000_0000;
 const SECURE_ACK: u64 = 1 << 4;
-const DUPLICATE_PENDING: u64 = 1 << 2;
-const DUPLICATE_USED: u64 = 1 << 3;
 
 static SECURE: Mutex<teardown::SecureDisconnect> = Mutex::new(teardown::SecureDisconnect::new());
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -81,14 +79,6 @@ unsafe fn ssc_set_sequence_online(lua: usize) -> i32 {
     result
 }
 
-pub(super) fn duplicate(generation: u32) {
-    if teardown::running() == Some(generation) {
-        OBSERVATION.update(generation, |old| {
-            (old & (DUPLICATE_PENDING | DUPLICATE_USED) == 0).then_some(old | DUPLICATE_PENDING)
-        });
-    }
-}
-
 unsafe fn logout(base: usize, manager: usize) -> u32 {
     let call =
         unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(usize) -> u32>(base + LOGOUT) };
@@ -106,12 +96,6 @@ unsafe fn submitted(manager: usize, lower_active: bool) -> bool {
                 || (field::<u32>(manager, QUEUE + 12) == 8
                     && field::<u32>(manager, QUEUE + 16) == 7))
     }
-}
-
-// Retail +1685438 uses unsigned (stage - 1) < 9 and bit mask 0x1e1.
-// Its handled stages return zero without touching the work list.
-const fn already_handled(stage: u32) -> bool {
-    matches!(stage, 1 | 6 | 7 | 8 | 9)
 }
 
 #[inline(never)]
@@ -249,24 +233,6 @@ unsafe fn observe(base: usize, generation: u32, manager: usize, lower: usize, sy
         return;
     }
     unsafe {
-        let stage = field::<u32>(manager, STAGE);
-        let index = field::<u32>(manager, INDEX);
-        if observation & DUPLICATE_PENDING != 0
-            && already_handled(stage)
-            && (index <= 4 && field::<u32>(manager, QUEUE + 4 * index as usize) == stage)
-            && OBSERVATION.update(generation, |old| {
-                (old & DUPLICATE_PENDING != 0)
-                    .then_some((old & !DUPLICATE_PENDING) | DUPLICATE_USED)
-            })
-            && teardown::running() == Some(generation)
-        {
-            // Called on the same native owner tick, with its current stage
-            // and queue unchanged. The native no-op gives no acknowledgment.
-            if field::<u8>(base, ONLINE) == 0 {
-                let _ = logout(base, manager);
-            }
-        }
-
         if !idle(manager, base) {
             return;
         }

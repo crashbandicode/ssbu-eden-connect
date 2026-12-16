@@ -8,14 +8,14 @@ use std::{
 };
 
 mod job;
-pub(crate) use job::{ImageBuffers, NativeWrite};
+pub(crate) use job::{ImageBuffers, NativeWrite, RESULT_OFFSET};
 
-const PENDING: &str = "sd:/ultimate/smash-switch-connect/online-visit.pending";
+use super::super::profile::PENDING;
 
 // Shared between accounts. An abandoned visit must also close a different account's entry.
 #[cfg(target_os = "switch")]
 pub(crate) fn before_private_selection() -> io::Result<()> {
-    available(Path::new(PENDING))
+    available(Path::new(PENDING.to_str().unwrap()))
 }
 
 fn available(path: &Path) -> io::Result<()> {
@@ -52,7 +52,7 @@ impl ReservedVisit<'static> {
         staging: &mut [u8],
         current: impl Fn() -> Option<Binding>,
     ) -> io::Result<Self> {
-        Self::begin_at(binding, Path::new(PENDING), &current, || {
+        Self::begin_at(binding, Path::new(PENDING.to_str().unwrap()), &current, || {
             Opened::open(binding, staging, &current)
         })
     }
@@ -88,6 +88,26 @@ impl<'a> ReservedVisit<'a> {
 
     pub(crate) fn has_image(&self) -> bool {
         self.image.as_ref().is_some_and(Opened::has_image)
+    }
+
+    /// First use is a new private commit. Reopen the durable result through the
+    /// same envelope validator used on subsequent visits, before publishing RAM.
+    pub(super) fn initialize_missing(
+        &mut self,
+        binding: Binding,
+        staging: &mut [u8],
+        current: impl Fn() -> Option<Binding>,
+    ) -> io::Result<()> {
+        let image = self.image.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        if image.has_image() { return Err(io::ErrorKind::AlreadyExists.into()); }
+        image.commit(binding, staging, &current)?;
+        let base = image.root.parent().ok_or(io::ErrorKind::InvalidData)?;
+        let verified = Opened::open_at(base, binding, staging, current)?;
+        if verified.previous.is_none() || verified.previous != image.previous {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        *image = verified;
+        Ok(())
     }
 
     /// The title copies this logical leaf into its own queue node. The worker never
@@ -206,17 +226,12 @@ mod tests {
         let result = working + 0x5b4b18;
         let path = visit.job_destination().to_owned();
         let original = NativeWrite {
-            path: &path,
             buffer: staging + 60,
             offset: 60,
             size: 4,
             result,
         };
         for wrong in [
-            NativeWrite {
-                path: c"save:/save_data/system_data.bin",
-                ..original
-            },
             NativeWrite {
                 offset: usize::MAX,
                 ..original
@@ -232,13 +247,15 @@ mod tests {
         ] {
             assert!(visit.submit_write(buffers, wrong).is_err());
         }
-        visit.submit_write(buffers, original).unwrap();
+        assert_eq!(visit.submit_write(buffers, original).unwrap(), path.as_c_str());
+        assert!(visit.write_dispatched(c"save:/save_data/system_data.bin", original, &scratch, || Some(a)).is_err());
         assert!(visit.submit_write(buffers, original).is_err());
         assert!(visit.finish(a, a).is_err());
         assert!(!visit.write_retired(result, a, true, true));
         assert!(
             visit
                 .write_dispatched(
+                    &path,
                     NativeWrite {
                         size: 8,
                         ..original
@@ -250,21 +267,17 @@ mod tests {
         );
         // The node owns its copy of the destination bytes and borrows the original staging span.
         let copied = path.clone();
-        let dispatched = NativeWrite {
-            path: &copied,
-            ..original
-        };
         assert!(
             visit
-                .write_dispatched(dispatched, &scratch, || Some(next))
+                .write_dispatched(&copied, original, &scratch, || Some(next))
                 .is_err()
         );
         visit
-            .write_dispatched(dispatched, &scratch, || current.get())
+            .write_dispatched(&copied, original, &scratch, || current.get())
             .unwrap();
         assert!(
             visit
-                .write_dispatched(dispatched, &scratch, || current.get())
+                .write_dispatched(&copied, original, &scratch, || current.get())
                 .is_err()
         );
         assert!(!visit.write_retired(result, next, true, true));

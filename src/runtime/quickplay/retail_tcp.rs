@@ -335,9 +335,7 @@ unsafe fn redirect(
 
 pub(super) fn install() -> bool {
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
-    let recovery = super::super::FILE_AUTOMATION.load(std::sync::atomic::Ordering::Relaxed);
-    let recovery_windows = if recovery { RECOVERY_WINDOWS } else { &[] };
-    if !WINDOWS.iter().chain(recovery_windows).all(|&(offset, expected)| {
+    if !WINDOWS.iter().chain(RECOVERY_WINDOWS).all(|&(offset, expected)| {
         let bytes = unsafe { std::slice::from_raw_parts((base + offset) as *const u8, 64) };
         bytes.iter().fold(2166136261u32, |hash, byte| (hash ^ u32::from(*byte)).wrapping_mul(16777619)) == expected
     }) { return false; }
@@ -346,12 +344,7 @@ pub(super) fn install() -> bool {
     let Ok((curl_sdk, previous_curl)) = imports::qualify(&CURL_CONNECT) else { return false };
     let Ok((curl_resolver, previous_curl_resolver)) = imports::qualify(&CURL_RESOLVER) else { return false };
     let Ok((curl_errno, _)) = imports::qualify(&CURL_ERRNO) else { return false };
-    let close = if recovery {
-        let Ok(qualified) = imports::qualify(&CURL_CLOSE) else { return false };
-        Some(qualified)
-    } else {
-        None
-    };
+    let Ok((close, previous_close)) = imports::qualify(&CURL_CLOSE) else { return false };
     let auth_port = tcp_boundary::Service::Auth.port();
     let Ok(fixture_url) = CString::new(format!("http://{GAME_SERVICE}:{auth_port}/")) else { return false };
     let retail = Retail {
@@ -362,7 +355,7 @@ pub(super) fn install() -> bool {
         curl_resolve: unsafe { std::mem::transmute::<usize, CurlResolve>(curl_resolver) },
         curl_connect: unsafe { std::mem::transmute::<usize, Connect>(curl_sdk) },
         curl_errno: unsafe { std::mem::transmute::<usize, Errno>(curl_errno) },
-        curl_close: close.map(|(address, _)| unsafe { std::mem::transmute::<usize, Close>(address) }),
+        curl_close: Some(unsafe { std::mem::transmute::<usize, Close>(close) }),
     };
     if RETAIL.set(retail).is_err() { return false; }
 
@@ -371,9 +364,8 @@ pub(super) fn install() -> bool {
         (&RESOLVER, previous_resolver, resolve as *const () as usize),
         (&CURL_CONNECT, previous_curl, curl_connect_entry as *const () as usize),
         (&CURL_RESOLVER, previous_curl_resolver, curl_resolve as *const () as usize),
-        (&CURL_CLOSE, close.map_or(0, |(_, saved)| saved), recovery_fd::close_entry as *const () as usize),
+        (&CURL_CLOSE, previous_close, recovery_fd::close_entry as *const () as usize),
     ];
-    let patches = &patches[..patches.len() - usize::from(!recovery)];
     let slot_target = |slot| unsafe { ((base + slot) as *const usize).read_volatile() };
     for (index, &(site, saved, replacement)) in patches.iter().enumerate() {
         if slot_target(site.slot) == saved && Patch::in_text(site.slot).data(replacement).is_ok() {
@@ -387,7 +379,7 @@ pub(super) fn install() -> bool {
         return false;
     }
     skyline::install_hooks!(use_auth_url, auth_url, station_address, schedule_websocket, websocket_started);
-    if recovery { recovery_fd::install(); }
+    recovery_fd::install();
     true
 }
 

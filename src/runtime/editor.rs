@@ -105,6 +105,7 @@ pub(super) struct Editor {
     account_initialized: bool,
     pub(super) trial: super::https_probe::Trial,
     online: Option<super::quickplay::Entry>,
+    preparing_region: Option<u32>,
     account: Account,
     account_note: &'static str,
     ip: Option<Ipv4Addr>,
@@ -120,13 +121,13 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 }
 impl Editor {
     pub(super) fn new() -> Self {
-        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,
+        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,
             account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None}
     }
 
     fn initialize_account(&mut self) {
-        if self.account_initialized || super::quickplay::FIXTURE_BOOT.load(Ordering::Acquire) {
+        if self.account_initialized || super::quickplay::fixture_override() {
             return;
         }
         self.account_initialized = true;
@@ -219,71 +220,62 @@ impl Editor {
             }
         }
     }
-    // The command file and dashboard submit share the form, generation, scene
-    // handoff and dispatch. Staging never opens a socket or changes the SDK.
-    pub(super) fn file_command(&mut self, command: Command<'_>, dispatch: impl FnOnce(Command<'_>)) {
-        if matches!(command, Command::PrivateStoreProbe) {
-            if self.online.is_none() && self.pending.is_none() && self.trial.idle_for_private_online() {
-                super::quickplay::save_probe::command();
+    fn open_quickplay(&mut self, generation: u32, first: bool) {
+        use super::quickplay as qp;
+        let result = (|| {
+            if qp::interrupted_boot() { return Err("Previous private save has not retired"); }
+            let open = if qp::fixture_override() {
+                qp::Entry::open(generation, qp::opensmash)
+            } else {
+                let game = qp::regional_game_visit(generation).ok_or("Quickplay selection closed")?;
+                if first {
+                    crate::relay::quickplay::private_image::visit::before_private_selection()
+                        .map_err(|_| "Previous private save has not retired")?;
+                }
+                let choice = self.official.unwrap_or_default();
+                let Some(relay) = self.trial.prepare_native_region(game, choice, first)? else {
+                    self.preparing_region = Some(generation);
+                    return Ok(None);
+                };
+                qp::Entry::open(generation, |_| Ok(relay))
+            };
+            open.map(Some).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => "Private save or OpenSmash configuration missing",
+                std::io::ErrorKind::InvalidData => "Private save or OpenSmash configuration failed validation",
+                _ => "Unable to open private save and OpenSmash service",
+            })
+        })();
+        match result {
+            Ok(Some(entry)) => {
+                self.preparing_region = None;
+                self.online = Some(entry);
+                self.publish("Opening private save");
             }
-            return;
-        }
-        if matches!(command, Command::PrivateTeardown) {
-            super::quickplay::teardown::request();
-            return;
-        }
-        if super::quickplay::private_owner_present() {
-            return;
-        }
-        self.trial.leave_region();
-        close();
-        erase(&mut self.password);
-        self.visit = VISIT.load(Ordering::Acquire);
-        self.submitted = false;
-        self.signin=None;
-        self.official=None;
-        self.private=matches!(command,Command::PrivateHost(_)|Command::PrivateJoin(_));
-        let (host, ip, port, password) = match command {
-            Command::PrivateJoin(to)=>(false,Some(*to.ip()),to.port(),""),
-            Command::PrivateHost(port)=>(true,None,port,""),
-            Command::OfficialJoin(region,code)=>{self.official=Some(region);(false,None,0,code)}
-            Command::SignIn {file} => { self.signin=Some(file); (false,None,0,"") },
-            Command::Leave | Command::PrivateTeardown | Command::PrivateStoreProbe => { dispatch(command); return; }
-            Command::Host(port, password, default) => {
-                self.seats=last_session().map_or(default, |last|last.host_seats);
-                (true, None, port, password)
+            Ok(None) if first => self.publish("Preparing OpenSmash sign-in"),
+            Ok(None) => (),
+            Err(message) => {
+                self.preparing_region = None;
+                qp::rejected(generation);
+                self.publish(message);
             }
-            Command::Join(to, password) => (false, Some(*to.ip()), to.port(), password),
-        };
-        let in_list = super::local_scene::MODE.visit().is_some();
-        if !in_list && !super::dashboard::main_entry_selected() {
-            // restriction: LW-SCOPE
-            super::room_error("unavailable: not in local wireless");
-            return;
         }
-        // Existing command-file callers use the v0.1.1 Eden wire format.
-        self.profile = Profile::Eden;
-        self.editing_account = false;
-        self.hosting = host;
-        self.ip = ip;
-        self.port = port;
-        self.password.push_str(password);
-        self.submitted = true;
-        AWAIT_DECISION.store(self.visit, Ordering::Release);
-        room_status::publish(room_status::Status::Pending);
-        super::event(if in_list { "pending: re-enter local wireless" } else { "pending: enter local wireless" });
     }
+
     pub(super) fn service(&mut self, scratch: &mut [u8], dispatch: impl FnOnce(Command<'_>,Profile)) {
+        super::quickplay::save_view::settle();
         self.trial.service(scratch);
+        if let Some(generation) = self.preparing_region { self.open_quickplay(generation, false); }
         if let Some(online) = &mut self.online {
             match online.service(scratch) {
                 Ok(Some(status)) => self.publish(status),
                 Ok(None) => (),
-                Err(_) => {
+                Err(error) => {
                     let key = online.owner();
                     self.online = None;
                     super::quickplay::teardown::retired(key);
-                    self.publish("Internal relay disconnected");
+                    self.publish(if error.kind() == std::io::ErrorKind::InvalidData {
+                        "Private online records could not be verified"
+                    } else { "OpenSmash Online closed" });
                 }
             }
         }
@@ -308,7 +300,7 @@ impl Editor {
             return;
         }
         self.complete();
-        if self.pending.is_some() { return; }
+        if self.pending.is_some() || super::quickplay::save_view::returning() { return; }
         let Some((generation,action))=REQUEST.take() else {return;};
         if generation!=visit { REQUEST.finished(generation); return; }
         if super::quickplay::private_owner_present()
@@ -323,17 +315,20 @@ impl Editor {
                 self.publish("");
             }
             n if n == Action::InternalOnline as u8 => {
-                if !self.online.as_ref().is_some_and(|entry| entry.for_generation(visit)) {
+                if super::quickplay::interrupted_boot() {
+                    self.publish("Previous private save has not retired");
+                } else if !self.online.as_ref().is_some_and(|entry| entry.for_generation(visit)) {
                     self.online = None;
                     self.editing_account = false;
-                    if self.trial.idle_for_private_online() {
-                        self.online = super::quickplay::Entry::open(visit, super::quickplay::opensmash).ok();
-                    }
-                    if self.online.is_none() {
+                    let qp = crate::relay::quickplay::profile::NativeProfile::OpenSmash;
+                    if self.trial.idle_for_private_online() &&
+                        (super::quickplay::selected_for(visit) || super::quickplay::reserve_selection(qp, visit)) {
+                        self.open_quickplay(visit, true);
+                    } else {
                         super::quickplay::rejected(visit);
+                        self.publish("Finish the active account or room visit");
                     }
                 }
-                self.publish(if self.online.is_some() { "Joining internal relay" } else { "Check internal settings" });
             }
             n if n==Action::HostForm as u8 || n==Action::JoinForm as u8 || n==Action::PrivateJoin as u8 || n==Action::PrivateHost as u8 => {
                 erase(&mut self.password);

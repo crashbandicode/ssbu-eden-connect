@@ -190,6 +190,31 @@ impl Session {
             .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
     }
 
+    #[cfg(any(target_os = "switch", test))]
+    pub(crate) fn native_installation(
+        &self,
+        elapsed: u64,
+        unix: i64,
+        installation_words: impl FnOnce(&[u8; 32]) -> io::Result<[u64; 2]>,
+    ) -> io::Result<(crate::relay::quickplay::RegionalInstall, std::time::Duration)> {
+        let grant = self.grant(elapsed)?;
+        let ticket = self.cached_ticket().filter(|t| t.live(unix))
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        // Clock readings have whole-second precision. Expire before the
+        // rounded remaining access lifetime can overstate authorization.
+        let lifetime = grant.expires_at.saturating_sub(elapsed).saturating_sub(1);
+        if lifetime == 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let subject = Scratch::concat(&[b"SSC/Regional/account/v1", grant.user_id.bytes()]);
+        let scope = super::store::digest(subject.bytes());
+        let words = installation_words(&scope)?;
+        let installation = crate::relay::quickplay::RegionalInstall::from_signed_account(
+            &scope, words, &ticket.display,
+        )?;
+        Ok((installation, std::time::Duration::from_secs(lifetime)))
+    }
+
     pub fn profile(
         &mut self,
         key: &[u8],
@@ -334,6 +359,10 @@ impl Ticket {
             })
     }
 
+    fn live(&self, unix: i64) -> bool {
+        self.received <= unix && unix < self.expiry
+    }
+
     #[cfg(any(target_os = "switch", test))]
     pub(crate) fn wire(&self) -> &[u8] { self.raw.bytes() }
 
@@ -350,7 +379,7 @@ impl Ticket {
     }
 
     pub(crate) fn admission_in(&self, region: Region, code: Option<&str>, nonce: relay::Nonce, unix: i64) -> io::Result<RegionalJoin> {
-        if unix < self.received || unix >= self.expiry {
+        if !self.live(unix) {
             return Err(invalid());
         }
         match code {

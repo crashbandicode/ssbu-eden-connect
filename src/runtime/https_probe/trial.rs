@@ -7,7 +7,7 @@ use crate::https::{
     official, Response, Scratch, Visit,
 };
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
     net::SocketAddrV4,
     path::Path,
     sync::{
@@ -48,6 +48,12 @@ pub(in crate::runtime) struct Trial {
     region: super::regional::Worker,
     started: Option<Instant>,
     maintenance: Option<Renewal>,
+    native: Option<NativeAttempt>,
+}
+struct NativeAttempt {
+    game: Visit,
+    account: Visit,
+    resolving: bool,
 }
 struct Renewal {
     visit: Visit,
@@ -69,7 +75,8 @@ impl Trial {
     /// The editor owns both entry types. Detached DNS and ticket work keep
     /// their original account visit until this worker has collected them.
     pub(in crate::runtime) fn idle_for_private_online(&self) -> bool {
-        current().is_none() && self.region.idle() && self.job.is_none()
+        super::super::local_scene::account_visit().is_none()
+            && self.native.is_none() && self.region.idle() && self.job.is_none()
             && self.maintenance.is_none() && !BUSY.load(Ordering::Acquire)
     }
 
@@ -115,6 +122,81 @@ impl Trial {
                 if !self.region.busy() { return Err(self.message()); }
             }
             _ => (),
+        }
+        Ok(None)
+    }
+
+    pub(in crate::runtime) fn prepare_native_region(
+        &mut self,
+        game: Visit,
+        choice: crate::relay::official::Choice,
+        first: bool,
+    ) -> Result<Option<crate::runtime::quickplay::tcp_boundary::Relay>, &'static str> {
+        let result = self.poll_native_region(game, choice, first);
+        if result.is_err() && self.native.as_ref().is_some_and(|attempt| attempt.game == game) {
+            self.leave_region();
+        }
+        result
+    }
+
+    fn poll_native_region(
+        &mut self,
+        game: Visit,
+        choice: crate::relay::official::Choice,
+        first: bool,
+    ) -> Result<Option<crate::runtime::quickplay::tcp_boundary::Relay>, &'static str> {
+        use super::super::quickplay;
+        if quickplay::fixture_override()
+            || quickplay::regional_game_visit(game.admission.get() as u32) != Some(game)
+        {
+            return Err("Quickplay selection closed");
+        }
+        let account = quickplay::regional_account_visit()
+            .filter(|v| Some(*v) == current() && *v != game && v.scene == game.scene)
+            .ok_or("Quickplay selection closed")?;
+        if first {
+            if !self.idle_for_private_online() {
+                return Err("Another OpenSmash visit is active");
+            }
+            self.start(true, false);
+            if self.job.is_none() {
+                return Err(self.message());
+            }
+            self.native = Some(NativeAttempt { game, account, resolving: false });
+            return Ok(None);
+        }
+        let attempt = self.native.as_ref().filter(|p| p.game == game && p.account == account)
+            .ok_or("Quickplay selection closed")?;
+        if !attempt.resolving {
+            if self.job.is_some() {
+                return Ok(None);
+            }
+            if !self.login.signed_in() {
+                return Err(self.message());
+            }
+            let elapsed = self.started.ok_or("Account unavailable")?.elapsed().as_secs();
+            let unix = unix_seconds().map_err(|_| "Clock unavailable")?;
+            let (identity, lifetime) = self.login
+                .native_installation(account, elapsed, unix, |scope| {
+                    if current() != Some(account) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    installation_words(scope)
+                })
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::PermissionDenied => "Valid lobby ticket required",
+                    io::ErrorKind::Interrupted => "Quickplay selection closed",
+                    _ => "OpenSmash installation unavailable",
+                })?;
+            self.region.start_native(&self.login, choice, game, identity, Instant::now() + lifetime)?;
+            self.native.as_mut().unwrap().resolving = true;
+        }
+        if let Some(relay) = self.region.take_native() {
+            self.native = None;
+            return Ok(Some(relay));
+        }
+        if !self.region.busy() {
+            return Err(self.message());
         }
         Ok(None)
     }
@@ -165,6 +247,7 @@ impl Trial {
     }
 
     pub(in crate::runtime) fn leave_region(&mut self) {
+        self.native = None;
         self.region.leave();
     }
 
@@ -265,6 +348,47 @@ impl Trial {
             }
         }
     }
+}
+
+fn installation_words(scope: &[u8; 32]) -> io::Result<[u64; 2]> {
+    use std::fs::{self, File};
+    let mut key = [0; 64];
+    https::login::hex_state(scope, &mut key);
+    let root = Path::new(STORE)
+        .join("native-installations")
+        .join(std::str::from_utf8(&key).unwrap());
+    let path = root.join("id.bin");
+    let mut bytes = [0; 16];
+    match File::open(&path) {
+        Ok(mut file) => {
+            if file.metadata()?.len() != bytes.len() as u64 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            file.read_exact(&mut bytes)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            crate::entropy::fill(&mut bytes)?;
+            fs::create_dir_all(&root)?;
+            // The editor is the only writer. A temp left by a process exit
+            // cannot supply the installation identity on the next boot.
+            let temporary = root.join("id.tmp");
+            https::store::remove(&temporary)?;
+            let mut file = https::store::reserve(&temporary, bytes.len())?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, &path)?;
+            https::store::sync_directory(&root)?;
+        }
+        Err(error) => return Err(error),
+    }
+    let (left, right) = bytes.split_at(8);
+    let words = [
+        u64::from_le_bytes(left.try_into().unwrap()),
+        u64::from_le_bytes(right.try_into().unwrap()),
+    ];
+    https::wipe(&mut bytes);
+    Ok(words)
 }
 
 fn request(

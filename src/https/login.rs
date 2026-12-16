@@ -327,6 +327,20 @@ impl Login {
         Ok((join, Duration::from_secs((ticket.expires_at() - unix) as u64)))
     }
 
+    #[cfg(any(target_os = "switch", test))]
+    pub(crate) fn native_installation(
+        &self,
+        visit: Visit,
+        elapsed: u64,
+        unix: i64,
+        installation_words: impl FnOnce(&[u8; 32]) -> io::Result<[u64; 2]>,
+    ) -> io::Result<(crate::relay::quickplay::RegionalInstall, Duration)> {
+        if self.owner != Some(visit) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.session.native_installation(elapsed, unix, installation_words)
+    }
+
     /// Uses the same grant and clock as entry. Persist a rotated credential
     /// before requesting another ticket for this session.
     #[cfg(any(target_os = "switch", test))]

@@ -193,7 +193,7 @@ macro_rules! entry {($name:ident,$idx:literal)=>{
         "sub sp,sp,#64","stp x0,x1,[sp]","stp x2,x3,[sp,#16]","stp x4,x5,[sp,#32]","str x30,[sp,#48]",
         "mov x0,{index}","mov x1,sp","bl {dispatch}","ldr x30,[sp,#48]","cbz x1,2f","mov x16,x1",
         "ldp x0,x1,[sp]","ldp x2,x3,[sp,#16]","ldp x4,x5,[sp,#32]","add sp,sp,#64","br x16","2:","add sp,sp,#64","ret",
-        index=const $idx,byte_offset=const ($idx*8),owner=sym OWNER,fds=sym BOOK,fixture=sym super::quickplay::FIXTURE_BOOT,idle=sym IDLE_TARGETS,dispatch=sym dispatch);}
+        index=const $idx,byte_offset=const ($idx*8),owner=sym OWNER,fds=sym BOOK,fixture=sym super::quickplay::PRIVATE_BOOT,idle=sym IDLE_TARGETS,dispatch=sym dispatch);}
 }}
 entry!(init, 0);
 entry!(fini, 1);
@@ -304,7 +304,7 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     if !ENABLED.load(Acquire) {
         return native();
     }
-    if (15..=21).contains(&i) && super::quickplay::FIXTURE_BOOT.load(Acquire) {
+    if (15..=21).contains(&i) && super::quickplay::PRIVATE_BOOT.load(Acquire) {
         if let Some(value) = unsafe {
             super::quickplay::retail_udp::shared(i, &get, ORIGINAL.get().unwrap()[i])
         } {

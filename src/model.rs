@@ -44,15 +44,13 @@ impl std::fmt::Display for Occupancy {
     }
 }
 
-pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str, RoomSeats), PrivateHost(u16), PrivateJoin(SocketAddrV4), OfficialJoin(crate::relay::official::Choice, &'a str), SignIn { file: bool }, Leave, PrivateTeardown, PrivateStoreProbe }
+pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str, RoomSeats), PrivateHost(u16), PrivateJoin(SocketAddrV4), OfficialJoin(crate::relay::official::Choice, &'a str), SignIn { file: bool }, Leave }
 
 pub fn command(text: &str) -> Option<Command<'_>> {
     let text = text.strip_suffix('\n').unwrap_or(text);
     let text = text.strip_suffix('\r').unwrap_or(text);
     if text.contains(['\n', '\r', '\0']) { return None; }
     if text == "signin-file" { return Some(Command::SignIn { file: true }); }
-    if text == "private-store-probe" { return Some(Command::PrivateStoreProbe); }
-    if text == "private-teardown" { return Some(Command::PrivateTeardown); }
     if text == "leave" { return Some(Command::Leave); }
     let (verb, tail) = text.split_once(' ')?;
     if verb == "official-join" {
@@ -137,26 +135,13 @@ pub fn reply(packet: &[u8]) -> Option<Reply> {
 
 #[cfg(test)]
 mod tests {
-    // The runtime is Switch-only. Check the two actual SD call sites and their
-    // boot opt-in together; host protocol tests do not compile this wiring.
     #[test]
-    fn unmarked_boot_skips_command_probes_and_sd_event_writes() {
+    fn card_runtime_has_no_file_command_or_sd_event_sink() {
         let runtime = include_str!("runtime.rs");
-        let install = runtime.split_once("fn install() {").unwrap().1;
-        assert!(install.contains(r#"FILE_AUTOMATION.store(entry_exists(c"sd:/ultimate/smash-switch-connect/developer-automation").unwrap_or(false)"#));
-        let event = runtime.split_once("fn event(msg: &str) {").unwrap().1.split_once("enum Session").unwrap().0;
-        let (ordinary, opted_in) = event.split_once("if !FILE_AUTOMATION.load(Relaxed) { return; }").unwrap();
-        assert!(ordinary.contains("skyline::logging::log(msg)"));
-        assert!(!ordinary.contains("fs::"));
-        assert!(opted_in.contains(".open(EVENTS)"));
-        let worker = runtime.split_once("fn worker(").unwrap().1.split_once("#[repr(align").unwrap().0;
-        let (start, poll) = worker.split_once("if file_automation && Instant::now() >= next {").unwrap();
-        assert!(start.contains("let file_automation = FILE_AUTOMATION.load(Relaxed)"));
-        assert!(!start.contains("GetEntryType"));
-        let (poll, later) = poll.split_once("if session.is_none()").unwrap();
-        assert!(poll.contains("GetEntryType"));
-        assert!(poll.contains("model::consume(Path::new(CMD)"));
-        assert!(!later.contains("GetEntryType"));
+        for removed in ["command.txt", "events.log", "developer-automation", "model::consume("] {
+            assert!(!runtime.contains(removed), "{removed}");
+        }
+        assert!(runtime.contains("skyline::logging::log(msg)"));
     }
 
     use super::*;

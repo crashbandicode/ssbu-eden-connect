@@ -5,16 +5,20 @@ use std::{ffi::CStr, num::NonZeroU64};
 
 /// Provision this empty marker first, before writing either private provider's settings.
 pub const ISOLATED_BOOT: &CStr = c"sd:/ultimate/smash-switch-connect/isolated-online";
+pub(crate) const PENDING: &CStr = c"sd:/ultimate/smash-switch-connect/online-visit.pending";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Boot {
     Ordinary,
     Isolated,
+    Interrupted,
 }
 
 impl Boot {
-    pub fn detect(exists: impl FnOnce(&CStr) -> std::io::Result<bool>) -> std::io::Result<Self> {
-        Ok(if exists(ISOLATED_BOOT)? {
+    pub fn detect(mut exists: impl FnMut(&CStr) -> std::io::Result<bool>) -> std::io::Result<Self> {
+        Ok(if exists(PENDING)? {
+            Self::Interrupted
+        } else if exists(ISOLATED_BOOT)? {
             Self::Isolated
         } else {
             Self::Ordinary
@@ -24,7 +28,7 @@ impl Boot {
     pub fn before_selection(self) -> OnlineMode {
         match self {
             Self::Ordinary => OnlineMode::Nintendo,
-            Self::Isolated => OnlineMode::Closed,
+            Self::Isolated | Self::Interrupted => OnlineMode::Closed,
         }
     }
 }
@@ -129,6 +133,7 @@ mod tests {
     fn ordinary_and_interrupted_boots_consult_only_the_neutral_marker() {
         for (files, expected) in [
             (vec![], OnlineMode::Nintendo),
+            (vec![PENDING], OnlineMode::Closed),
             (vec![ISOLATED_BOOT], OnlineMode::Closed),
             (
                 vec![ISOLATED_BOOT, NativeProfile::Arena.settings()],
@@ -140,7 +145,7 @@ mod tests {
             ),
         ] {
             let boot = Boot::detect(|path| {
-                assert_eq!(path, ISOLATED_BOOT);
+                assert!(path == ISOLATED_BOOT || path == PENDING);
                 Ok(files.contains(&path))
             })
             .unwrap();
@@ -152,6 +157,10 @@ mod tests {
                     })
                     .is_err());
             }
+        }
+        for selected in [false, true] {
+            assert!(Boot::detect(|p| Ok(p == PENDING || (p == ISOLATED_BOOT && selected)))
+                .is_ok_and(|b| b == Boot::Interrupted));
         }
         assert!(Boot::detect(|_| Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
     }

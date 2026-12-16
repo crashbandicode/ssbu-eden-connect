@@ -3,9 +3,9 @@ use super::super::IMAGE_SIZE;
 use super::{Binding, ReservedVisit};
 use std::{ffi::CStr, io};
 
-const RESULT_OFFSET: usize = 0x5b4b18;
+pub(crate) const RESULT_OFFSET: usize = 0x5b4b18;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ImageBuffers {
     working: usize,
     staging: usize,
@@ -27,8 +27,7 @@ impl ImageBuffers {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct NativeWrite<'a> {
-    pub(crate) path: &'a CStr,
+pub(crate) struct NativeWrite {
     pub(crate) buffer: usize,
     pub(crate) offset: usize,
     pub(crate) size: usize,
@@ -45,9 +44,8 @@ pub(super) struct QueuedWrite {
 }
 
 impl QueuedWrite {
-    fn matches(&self, path: &CStr, request: NativeWrite<'_>) -> bool {
-        request.path == path
-            && request.size == self.size
+    fn matches(&self, request: NativeWrite) -> bool {
+        request.size == self.size
             && request.offset == self.offset
             && self.size != 0
             && self
@@ -60,12 +58,16 @@ impl QueuedWrite {
 }
 
 impl ReservedVisit<'_> {
+    pub(crate) fn write_idle(&self) -> bool {
+        self.pending_write.is_none() && self.image.as_ref().is_some_and(|image| !image.uncertain)
+    }
+
     /// Capture at the original native producer, before its descriptor is copied into the queue.
     pub(crate) fn submit_write(
         &mut self,
         buffers: ImageBuffers,
-        request: NativeWrite<'_>,
-    ) -> io::Result<()> {
+        request: NativeWrite,
+    ) -> io::Result<&CStr> {
         if self.pending_write.is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -81,24 +83,26 @@ impl ReservedVisit<'_> {
             size: request.size,
             published: false,
         };
-        if !job.matches(self.job_destination(), request) {
+        if !job.matches(request) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         self.pending_write = Some(job);
-        Ok(())
+        Ok(self.job_destination())
     }
 
     /// The native worker owns the staging bytes through the operation result. A different
     /// node must never execute or consume the accepted node, even at a reused address.
     pub(crate) fn write_dispatched(
         &mut self,
-        descriptor: NativeWrite<'_>,
+        destination: &CStr,
+        descriptor: NativeWrite,
         staging: &[u8],
         current: impl Fn() -> Option<Binding>,
     ) -> io::Result<()> {
         let job = self.pending_write.ok_or(io::ErrorKind::NotConnected)?;
         if job.published
-            || !job.matches(self.job_destination(), descriptor)
+            || destination != self.job_destination()
+            || !job.matches(descriptor)
             || staging.as_ptr() as usize != job.buffers.staging
             || staging.len() != IMAGE_SIZE
         {

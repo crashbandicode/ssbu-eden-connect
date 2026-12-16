@@ -3,12 +3,32 @@ use super::{invalid, Name, NativeRelay, OnlineMode};
 use crate::https::{json, Scratch};
 use std::io;
 
-pub(super) struct Install {
+pub(crate) struct Install {
     port_string: Scratch,
     number_le: [u8; 8],
+    #[cfg(any(target_os = "switch", test))]
+    signed_image_scope: Option<[u8; 32]>,
 }
 
 impl Install {
+    #[cfg(any(target_os = "switch", test))]
+    pub(crate) fn from_signed_account(
+        account_scope: &[u8; 32],
+        words: [u64; 2],
+        nick: &Name,
+    ) -> io::Result<Self> {
+        let [left, right] = words;
+        let mut install = Self::from_number(left ^ right, nick)?;
+        let image = Scratch::concat(&[
+            b"SSC/Regional/title-image/v1",
+            account_scope,
+            &left.to_le_bytes(),
+            &right.to_le_bytes(),
+        ]);
+        install.signed_image_scope = Some(crate::https::store::digest(image.bytes()));
+        Ok(install)
+    }
+
     /// The rig provisions its own stable installation ID in the private profile.
     /// The transient cache value is never saved or derived from the HOS user.
     pub(super) fn from_config(quoted_id: &[u8], nick: &Name) -> io::Result<Self> {
@@ -19,15 +39,23 @@ impl Install {
         }
         let number = u64::from_str_radix(std::str::from_utf8(id).map_err(|_| invalid())?, 16)
             .map_err(|_| invalid())?;
-        let id = if number == 0 { b"0000000000000001" } else { id };
+        Self::from_number(number, nick)
+    }
+
+    fn from_number(number: u64, nick: &Name) -> io::Result<Self> {
+        let number = number.max(1);
+        let mut id = [0; 16];
+        crate::https::login::hex_state(&number.to_be_bytes(), &mut id);
         let len = nick.iter().position(|b| *b == 0).unwrap_or(nick.len());
         let label = nick
             .get(..len)
             .filter(|s| !s.is_empty())
             .ok_or_else(invalid)?;
         Ok(Self {
-            number_le: number.max(1).to_le_bytes(),
-            port_string: Scratch::concat(&[b"ssbu-port.1.", id, b".", label]),
+            number_le: number.to_le_bytes(),
+            port_string: Scratch::concat(&[b"ssbu-port.1.", &id, b".", label]),
+            #[cfg(any(target_os = "switch", test))]
+            signed_image_scope: None,
         })
     }
 }
@@ -35,6 +63,9 @@ impl Install {
 #[cfg(any(test, target_os = "switch"))]
 impl Install {
     pub(super) fn image_scope(&self) -> [u8; 32] {
+        if let Some(scope) = self.signed_image_scope {
+            return scope;
+        }
         // This number is the installed private account's canonical synthetic ID.
         // The label and physical listener can change without changing the account.
         let input = Scratch::concat(&[b"SSC/OpenSmash/title-image/v1", &self.number_le]);
@@ -46,6 +77,18 @@ impl Drop for Install {
     fn drop(&mut self) {
         crate::https::wipe(&mut self.number_le);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn regional_native_token_uses_xor_and_normalizes_zero() {
+    let name = super::super::name("Native");
+    let ordinary = Install::from_signed_account(&[3; 32], [0x7121, 0x717b], &name).unwrap();
+    assert_eq!(ordinary.number_le, 0x5a_u64.to_le_bytes());
+    assert_eq!(ordinary.port_string.bytes(), b"ssbu-port.1.000000000000005a.Native");
+    let zero = Install::from_signed_account(&[3; 32], [0x1212, 0x1212], &name).unwrap();
+    assert_eq!(zero.number_le, 1_u64.to_le_bytes());
+    assert_eq!(zero.port_string.bytes(), b"ssbu-port.1.0000000000000001.Native");
 }
 
 impl<S> NativeRelay<S> {

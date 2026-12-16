@@ -28,7 +28,7 @@ use skyline::{libc, nn};
 use std::{
     cell::UnsafeCell,
     fs,
-    io::{self, Write},
+    io,
     mem::{size_of, MaybeUninit},
     net::{Ipv4Addr, SocketAddrV4},
     path::Path,
@@ -36,8 +36,6 @@ use std::{
 };
 
 const DIR: &str = "sd:/ultimate/smash-switch-connect";
-const CMD: &str = "sd:/ultimate/smash-switch-connect/command.txt";
-const EVENTS: &str = "sd:/ultimate/smash-switch-connect/events.log";
 const LAST: &str = "sd:/ultimate/smash-switch-connect/last-host.txt";
 pub(crate) static ADMISSION: crate::session_record::Store = crate::session_record::Store::new();
 static BOOK:crate::socket_book::Book=crate::socket_book::Book::new();
@@ -77,8 +75,7 @@ impl Notice {
 // Admission retirement posts the disconnect wake. Dropping the worker's
 // snapshot later must not create a new wake for a released game event.
 const NONBLOCK: i32 = 0x80; // Horizon MSG_DONTWAIT
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-static FILE_AUTOMATION: AtomicBool = AtomicBool::new(false);
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 // Only the single room worker opens and services a transport. A terminal
 // control error can also be discovered inside an ENet receive callback.
 static CONTROL_FAILED: std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
@@ -275,14 +272,6 @@ impl Socket for Udp {
 
 fn event(msg: &str) {
     skyline::logging::log(msg);
-    if !FILE_AUTOMATION.load(Relaxed) { return; }
-    if let Ok(mut f) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(EVENTS)
-    {
-        let _ = writeln!(f, "{msg}");
-    }
 }
 enum Session {
     OfficialEntry { region: crate::relay::official::Choice, code: String, stage: u8 },
@@ -378,7 +367,6 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
         Udp::open(port, prepare(to,session)?).map_err(|_| "socket_open")
     };
     let started = match cmd {
-        Command::PrivateTeardown | Command::PrivateStoreProbe => return, // Handled by the file command consumer.
         Command::Leave => {
             game::actions::terminate();
             local_scene::clear();
@@ -472,9 +460,6 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut epoch = 0u32;
     let mut scratch = vec![0; crate::proxy::MAX_UDP];
     let mut encoded = vec![0; crate::proxy::MAX_UDP + 40];
-    let file_automation = FILE_AUTOMATION.load(Relaxed);
-    let mut next = Instant::now();
-    let mut poll_errors = model::PollErrors::default();
     let mut seen = MARKS.cursor();
     let mut ingress=crate::incoming::Producer::default();
     let mut counts = [0u64;2];
@@ -487,30 +472,6 @@ extern "C" fn worker(_: *mut libc::c_void) {
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host);
         }
         editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host));
-        if file_automation && Instant::now() >= next {
-            next = Instant::now() + Duration::from_millis(100);
-            let mut entry = 0;
-            let present = model::entry_present(unsafe {
-                nn::fs::GetEntryType(
-                    &mut entry,
-                    c"sd:/ultimate/smash-switch-connect/command.txt".as_ptr().cast(),
-                )
-            } as u32);
-            let checked = present.and_then(|found| {
-                if !found {
-                    Ok(false)
-                } else {
-                    model::consume(Path::new(CMD), |cmd| {
-                        if session.is_none() || !matches!(cmd, Command::PrivateStoreProbe) {
-                            editor.file_command(cmd, |intent| dispatch(intent, Profile::Eden, &mut session, &nick, &mut new_host));
-                        }
-                    })
-                }
-            });
-            if let Some((kind, code)) = poll_errors.update(checked) {
-                event(&format!("command_error kind={kind:?} code={code:?}"));
-            }
-        }
         if session.is_none(){
             game::actions::discard_idle(&mut actions);
             let visit=game::visit();
@@ -718,11 +679,9 @@ fn supported_install() -> Result<(), &'static str> {
 fn install() {
     let _ = fs::create_dir_all(DIR);
     let boot = quickplay::boot();
-    // Automation may also run on a stock Online boot without arming private hooks.
-    FILE_AUTOMATION.store(entry_exists(c"sd:/ultimate/smash-switch-connect/developer-automation").unwrap_or(false), Relaxed);
     if let Err(message) = supported_install() {
         event(message);
-        if boot == crate::relay::quickplay::profile::Boot::Isolated {
+        if boot != crate::relay::quickplay::profile::Boot::Ordinary {
             // restriction: INTERNAL-ONLINE
             std::process::exit(1);
         }
@@ -733,16 +692,6 @@ fn install() {
     if !local_scene::install() { event("local wireless scene guard unavailable"); }
     // restriction: NATIVE-GUARD
     if dashboard_asset::register().is_some() { dashboard::install(); } else { event("dashboard resource service unavailable"); }
-    if FILE_AUTOMATION.load(Relaxed) {
-        match fs::remove_file(CMD) {
-            Ok(()) => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(_) => {
-                event("result=stale_command_not_removed");
-                return;
-            }
-        }
-    }
     unsafe {
         let t = (&raw mut THREAD).cast::<nn::os::ThreadType>();
         let p = nn::os::GetThreadPriority(nn::os::GetCurrentThread());

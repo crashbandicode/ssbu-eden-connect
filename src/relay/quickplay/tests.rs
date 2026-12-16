@@ -35,6 +35,98 @@ fn session<S>() -> NativeRelay<S> {
         .unwrap()
 }
 
+#[test]
+fn regional_relay_is_signed_visit_bound_and_expires_without_fallback() {
+    let game = profile::NativeProfile::visit(1).unwrap();
+    let current = OnlineMode::Internal(game);
+    let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1234);
+    let ticket = b"issuer-fixture";
+    let make = |visit, attempt, deadline| {
+        let display = super::super::name("Regional fixture");
+        let signed = official::Region::Europe
+            .join_namespace(attempt, display, "smash", ticket)
+            .unwrap();
+        let identity =
+            RegionalInstall::from_signed_account(&[1; 32], [1, 2], &display).unwrap();
+        NativeRelay::<()>::regional(visit, signed, endpoint(), deadline, identity)
+    };
+    let live = Instant::now() + std::time::Duration::from_secs(30);
+    let mut relay = make(game, [3; 8], live).unwrap();
+    let binding = relay.private_image_binding(current).unwrap();
+    assert!(binding != make(game, [4; 8], live).unwrap().private_image_binding(current).unwrap());
+    assert!(relay.private_image_binding(OnlineMode::Internal(visit(2))).is_err());
+    let crossed = Visit { scene: game.scene, admission: visit(2).admission };
+    assert!(make(crossed, [3; 8], live).is_err());
+    assert!(make(game, [3; 8], Instant::now()).is_err());
+    assert!(!relay.confirmed(current, 0).unwrap());
+    let mut outer = relay.split_outer().unwrap();
+    let mut sent = 0;
+    outer
+        .tick(current, 0, local, |to, bytes| {
+            assert_eq!(to, endpoint());
+            assert_eq!(&bytes[12..17], b"smash");
+            assert_eq!(&bytes[123..127], b"TK\0\x0e");
+            assert_eq!(&bytes[127..127 + ticket.len()], ticket);
+            assert!(bytes.ends_with(b"CV\0\x02"));
+            sent += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(sent, 1);
+
+    let mut welcome = [0; 26];
+    welcome[..4].copy_from_slice(b"SN\x02\x02");
+    welcome[4..12].fill(3);
+    welcome[12..16].copy_from_slice(&[10, 13, 5, 9]);
+    welcome[16..24].fill(6);
+    welcome[24] = 1;
+    outer.receive(current, 1, endpoint(), &welcome).unwrap();
+    assert!(!relay.confirmed(current, 1).unwrap());
+
+    let mut pending = make(game, [3; 8], live).unwrap();
+    pending.tick(current, 0, local, |_, _| Ok(())).unwrap();
+    pending.receive(current, 1, endpoint(), &welcome).unwrap();
+    pending.ticket_deadline = Some(Instant::now());
+    assert!(pending
+        .tick(current, 2, local, |_, _| panic!("expired admission sent a packet"))
+        .is_err());
+
+    let mut pong = [0; 29];
+    outer.tick(current, 2, local, |_, bytes| {
+        assert_eq!(&bytes[..4], b"SN\x02\x04");
+        pong[..4].copy_from_slice(b"SN\x02\x05");
+        pong[4..12].copy_from_slice(&bytes[12..20]);
+        pong[16] = 1;
+        Ok(())
+    }).unwrap();
+    outer.receive(current, 3, endpoint(), &pong).unwrap();
+    outer.ticket_deadline = Some(Instant::now());
+    relay.ticket_deadline = outer.ticket_deadline;
+    assert!(relay.confirmed(current, 3).unwrap());
+    assert!(relay.confirmed_for_connect().unwrap()(current, 3));
+    assert!(!relay.confirmed_for_connect().unwrap()(OnlineMode::Internal(visit(2)), 3));
+    outer.tick(current, 1002, local, |_, bytes| {
+        assert_eq!(&bytes[..4], b"SN\x02\x04");
+        Ok(())
+    }).unwrap();
+    assert!(outer.tick(current, 20_000, local, |_, _| panic!("lost seat rejoined")).is_err());
+    assert!(!relay.confirmed_for_connect().unwrap()(current, 20_000));
+}
+
+#[test]
+fn regional_title_scope_is_per_account_and_installation() {
+    let scope = |account, words, name| {
+        RegionalInstall::from_signed_account(&[account; 32], words, &super::super::name(name))
+            .unwrap()
+            .image_scope()
+    };
+    let original = scope(1, [4, 5], "First");
+    assert_eq!(original, scope(1, [4, 5], "Renamed"));
+    // Recreating the same numeric native ID never aliases the disk store.
+    assert_ne!(original, scope(2, [4, 5], "First"));
+    assert_ne!(original, scope(1, [6, 7], "First"));
+}
+
 fn welcome<S>(relay: &mut NativeRelay<S>) {
     let configured = relay.connection.as_ref().unwrap().endpoint();
     let current = OnlineMode::Internal(visit(2));

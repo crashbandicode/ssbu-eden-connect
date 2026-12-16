@@ -392,6 +392,35 @@ fn online_ticket_renewal_publishes_rotation_before_ticket_and_preserves_owner() 
     login.refresh_lobby(62, 221, KEY, |_,_| panic!("valid cached grant"), |_| panic!("unneeded rotation")).unwrap();
 }
 
+#[test]
+fn regional_installation_cannot_follow_a_replaced_account_visit() {
+    let old = visit(1);
+    let successor = visit(2);
+    let mut login = Login::default();
+    let attempt = login.begin(old, 53211, [1; 24]).unwrap();
+    let value = attempt.launcher_return(target(&attempt).as_bytes()).unwrap();
+    let grant = attempt
+        .redeem(value, || login.scope(Some(old)), KEY, 0, |_| reply(200, GRANT))
+        .unwrap();
+    login.install(grant, Some(old)).unwrap();
+    login.refresh_lobby(
+        1,
+        220,
+        KEY,
+        |refresh, _| {
+            assert!(!refresh);
+            reply(200, r#""synthetic|User|500|210.signed""#)
+        },
+        |_| panic!("unneeded rotation"),
+    )
+    .unwrap();
+    let must_not_load = |_: &[u8; 32]| panic!("obsolete installation lookup");
+    assert!(login.native_installation(old, 1, 220, |_| Ok([7, 8])).is_ok());
+    assert!(login.native_installation(successor, 1, 220, must_not_load).is_err());
+    login.release_closed_visit(|| Some(successor));
+    assert!(login.native_installation(old, 1, 220, must_not_load).is_err());
+}
+
 
 #[test]
 fn pasted_callback_trims_outer_whitespace_and_preserves_the_encoded_value() {

@@ -11,6 +11,9 @@ use std::{fs::File, io, net::SocketAddrV4, sync::Arc, time::Instant};
 
 pub(in crate::runtime) trait EntryProvider: tcp_boundary::NexBackend {
     const PROFILE: NativeProfile;
+    fn image_binding(&self, _mode: OnlineMode) -> io::Result<crate::relay::quickplay::private_image::Binding> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn gateway(&self) -> std::net::Ipv4Addr;
     fn start_lease(&mut self, key: u64, start: Instant, socket: Arc<BoundUdp>) -> io::Result<Lease>;
     fn address(&mut self, mode: OnlineMode, ms: u64) -> io::Result<Option<std::net::Ipv4Addr>>;
@@ -28,6 +31,10 @@ pub(in crate::runtime) trait EntryProvider: tcp_boundary::NexBackend {
 
 impl EntryProvider for tcp_boundary::Relay {
     const PROFILE: NativeProfile = NativeProfile::OpenSmash;
+
+    fn image_binding(&self, mode: OnlineMode) -> io::Result<crate::relay::quickplay::private_image::Binding> {
+        self.private_image_binding(mode)
+    }
 
     fn gateway(&self) -> std::net::Ipv4Addr {
         GAME_SERVICE
@@ -67,6 +74,9 @@ impl EntryProvider for tcp_boundary::Relay {
 pub(in crate::runtime) fn opensmash(
     current: &dyn Fn() -> OnlineMode,
 ) -> io::Result<tcp_boundary::Relay> {
+    if !super::fixture_override() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let mut nonce = [0; 8];
     crate::entropy::fill(&mut nonce)?;
     developer::select(

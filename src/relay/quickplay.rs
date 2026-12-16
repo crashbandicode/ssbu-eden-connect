@@ -1,4 +1,4 @@
-//! Ticketless game-service transport for an explicitly selected internal Online visit.
+//! Game-service transport for an explicitly selected OpenSmash Online visit.
 //! The native client owns PRUDP, login, secure tickets, and the bytes sent on each stream.
 use super::{join, official, Name, Nonce};
 use crate::https::{json, Scratch, Visit};
@@ -9,11 +9,13 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(crate) const GAME_SERVICE: Ipv4Addr = Ipv4Addr::new(10, 13, 0, 1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(any(target_os = "switch", test))]
+pub(crate) use identity::Install as RegionalInstall;
 
 /// Reported by the scene owner at each native I/O boundary. Scene and admission
 /// counters alone can also exist while the regular Online or rooms route owns them.
@@ -102,6 +104,7 @@ impl InternalService {
             streams: Vec::new(),
             identity: None,
             admission: None,
+            ticket_deadline: None,
         }
     }
 }
@@ -112,6 +115,7 @@ pub struct NativeRelay<S> {
     streams: Vec<(i32, S)>,
     identity: Option<identity::Install>,
     admission: Option<Arc<Admission>>,
+    ticket_deadline: Option<Instant>,
 }
 
 // Zero is terminal and one is pending. A confirmed lease always has a
@@ -165,6 +169,38 @@ impl Admission {
 }
 
 impl<S> NativeRelay<S> {
+    #[cfg(any(target_os = "switch", test))]
+    pub(crate) fn regional(
+        visit: Visit, join: official::RegionalJoin, endpoint: SocketAddrV4,
+        ticket_deadline: Instant, identity: RegionalInstall,
+    ) -> io::Result<Self> {
+        if profile::NativeProfile::visit(visit.admission.get()) != Some(visit)
+            || profile::NativeProfile::from_key(visit.admission.get()) != Some(profile::NativeProfile::OpenSmash)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let lifetime = ticket_deadline.checked_duration_since(Instant::now())
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let ms = u64::try_from(lifetime.as_millis()).map_err(|_| invalid())?;
+        if ms == 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Self {
+            visit,
+            connection: Some(official::Connection::new(join, endpoint, ms)?),
+            streams: Vec::new(),
+            identity: Some(identity),
+            admission: None,
+            ticket_deadline: Some(ticket_deadline),
+        })
+    }
+
+    fn admission_authorized(&self) -> bool {
+        self.ticket_deadline.is_none_or(|deadline| Instant::now() < deadline)
+            || self.connection.as_ref().is_some_and(|connection| connection.confirmed_address().is_some())
+            || self.admission.as_ref().is_some_and(|admission| admission.through_ms.load(Ordering::Acquire) > 1)
+    }
+
     /// Immutable physical route chosen by this provider, before or after the worker split.
     pub fn prepared_endpoint(&self) -> Option<SocketAddrV4> {
         self.connection.as_ref().map(official::Connection::endpoint)
@@ -172,7 +208,10 @@ impl<S> NativeRelay<S> {
     }
 
     pub fn check_installation(&self, mode: OnlineMode) -> io::Result<()> {
-        if mode == OnlineMode::Internal(self.visit) && self.identity.is_some() {
+        if mode == OnlineMode::Internal(self.visit)
+            && self.identity.is_some()
+            && self.admission_authorized()
+        {
             Ok(())
         } else {
             Err(io::ErrorKind::PermissionDenied.into())
@@ -220,6 +259,7 @@ impl<S> NativeRelay<S> {
             streams: Vec::new(),
             identity: None,
             admission: Some(admission),
+            ticket_deadline: self.ticket_deadline,
         })
     }
 
@@ -259,6 +299,10 @@ impl<S> NativeRelay<S> {
         current: OnlineMode,
         now_ms: u64,
     ) -> io::Result<Option<(Ipv4Addr, SocketAddrV4)>> {
+        if !self.admission_authorized() {
+            self.retire();
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         if self.connection.is_some() {
             let connection = self.active(current, now_ms)?;
             return Ok(connection.confirmed_address().map(|address| (address, connection.endpoint())));
@@ -295,6 +339,7 @@ impl<S> NativeRelay<S> {
         now_ms: u64,
     ) -> io::Result<&mut official::Connection> {
         if current != OnlineMode::Internal(self.visit)
+            || !self.admission_authorized()
             || self.connection.as_ref().is_some_and(|c| c.expired(now_ms))
             || self.admission.as_ref().is_some_and(|a| a.through_ms.load(Ordering::Acquire) == 0)
         {
