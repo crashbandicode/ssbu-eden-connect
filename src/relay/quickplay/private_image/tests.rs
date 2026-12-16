@@ -29,6 +29,10 @@ impl Drop for Temp {
     }
 }
 
+fn service(id: ServiceId, generation: u32) -> BoundService {
+    BoundService { service: id, generation: std::num::NonZeroU32::new(generation).unwrap() }
+}
+
 fn relay(account: u64, generation: u32, port: u16, nonce: u8, label: &str) -> NativeRelay<()> {
     let visit = NativeProfile::visit(NativeProfile::OpenSmash.key(generation)).unwrap();
     let nick = name(label);
@@ -43,7 +47,7 @@ fn relay(account: u64, generation: u32, port: u16, nonce: u8, label: &str) -> Na
 }
 fn key(account: u64, generation: u32, port: u16, nonce: u8, label: &str) -> Binding {
     let r = relay(account, generation, port, nonce, label);
-    r.private_image_binding(OnlineMode::Internal(r.visit))
+    r.private_image_binding(service(ServiceId::Internal, generation), OnlineMode::Internal(r.visit))
         .unwrap()
 }
 fn fresh(byte: u8) -> Vec<u8> {
@@ -66,15 +70,16 @@ fn denied<T>(r: io::Result<T>, expected: io::ErrorKind) {
 fn binding_comes_from_the_parsed_install_and_real_join_only() {
     let mut r = relay(1, 3, 4, 5, "Alpha");
     let internal = OnlineMode::Internal(r.visit);
+    let owner = service(ServiceId::Internal, 3);
     denied(
-        r.private_image_binding(OnlineMode::Nintendo),
+        r.private_image_binding(owner, OnlineMode::Nintendo),
         io::ErrorKind::PermissionDenied,
     );
     denied(
-        r.private_image_binding(OnlineMode::OfficialRooms(r.visit)),
+        r.private_image_binding(owner, OnlineMode::OfficialRooms(r.visit)),
         io::ErrorKind::PermissionDenied,
     );
-    let b = r.private_image_binding(internal).unwrap();
+    let b = r.private_image_binding(owner, internal).unwrap();
     assert!(b == key(1, 3, 4, 5, "Renamed"));
     assert!(b != key(1, 3, 4, 6, "Alpha"));
     assert!(b != key(1, 3, 7, 5, "Alpha"));
@@ -86,13 +91,13 @@ fn binding_comes_from_the_parsed_install_and_real_join_only() {
     );
     let _outer = r.split_outer().unwrap();
     denied(
-        r.private_image_binding(internal),
+        r.private_image_binding(owner, internal),
         io::ErrorKind::NotConnected,
     );
     let mut r = relay(1, 3, 4, 5, "Alpha");
     r.identity = None;
     denied(
-        r.private_image_binding(internal),
+        r.private_image_binding(owner, internal),
         io::ErrorKind::PermissionDenied,
     );
 }
@@ -343,7 +348,7 @@ fn cold_recovery_converges_at_every_private_publish_cut() {
                 fs::remove_file(&pending).unwrap();
             }
             for _ in 0..2 {
-                recovery::on_boot(&pending, &base).unwrap();
+                recovery::on_boot(&pending, |_| Ok(&base)).unwrap();
                 let image = opened(&base, a, &mut buf).unwrap();
                 if cut >= 8 || (first_use && cut >= 6) {
                     assert!(image.has_image() && buf == next);
@@ -378,7 +383,7 @@ fn legacy_recovery_preserves_the_opaque_record_and_checks_scopes() {
     let original = fs::read(&other).unwrap();
     fs::copy(a.directory(&base).join("image.bin"), &other).unwrap();
     fs::write(&pending, old).unwrap();
-    assert!(recovery::on_boot(&pending, &base).is_err());
+    assert!(recovery::on_boot(&pending, |_| Ok(&base)).is_err());
     assert_eq!(fs::read(&pending).unwrap(), old);
     fs::write(&other, &original).unwrap();
     // This second account has an explainable, unfinished replacement. The opaque
@@ -389,7 +394,7 @@ fn legacy_recovery_preserves_the_opaque_record_and_checks_scopes() {
     write_record(&root_b.join("intent"), &target_b, &[]).unwrap();
     write_record(&root_b.join("image.tmp"), &target_b, &staged_b).unwrap();
     let pending_b = disk(&root_b, "image.tmp");
-    recovery::on_boot(&pending, &base).unwrap();
+    recovery::on_boot(&pending, |_| Ok(&base)).unwrap();
     assert!(!pending.exists() && fs::read(&other).unwrap() == original);
     let mut selected_a = visit::ReservedVisit::begin_at(
         a,
@@ -423,7 +428,7 @@ fn legacy_recovery_preserves_the_opaque_record_and_checks_scopes() {
     assert_eq!(fs::read(archive.path()).unwrap(), old);
     // The identical legacy marker can be recovered again even if the evidence already exists.
     fs::write(&pending, old).unwrap();
-    recovery::on_boot(&pending, &base).unwrap();
+    recovery::on_boot(&pending, |_| Ok(&base)).unwrap();
     assert_eq!(fs::read(archive.path()).unwrap(), old);
 }
 
@@ -443,13 +448,13 @@ fn cold_recovery_refuses_unexplained_and_damaged_state() {
     let mut bad = good;
     bad[40] ^= 1;
     fs::write(&pending, bad).unwrap();
-    assert!(recovery::on_boot(&pending, &base).is_err());
+    assert!(recovery::on_boot(&pending, |_| Ok(&base)).is_err());
     assert_eq!(fs::read(&pending).unwrap(), bad);
     let dir = a.directory(&base);
     let live = dir.join("image.bin");
     fs::write(&pending, good).unwrap();
     fs::write(dir.join("image.tmp"), b"orphan").unwrap();
-    assert!(recovery::on_boot(&pending, &base).is_err());
+    assert!(recovery::on_boot(&pending, |_| Ok(&base)).is_err());
     assert!(dir.join("image.tmp").exists());
     fs::remove_file(dir.join("image.tmp")).unwrap();
     fs::write(
@@ -457,16 +462,16 @@ fn cold_recovery_refuses_unexplained_and_damaged_state() {
         image_header(&b.scope, &fresh(1)).unwrap(),
     )
     .unwrap();
-    assert!(recovery::on_boot(&pending, &base).is_err());
+    assert!(recovery::on_boot(&pending, |_| Ok(&base)).is_err());
     assert!(dir.join("intent").exists());
     fs::remove_file(dir.join("intent")).unwrap();
     fs::remove_file(&live).unwrap();
-    assert!(recovery::on_boot(&pending, &base).is_err());
+    assert!(recovery::on_boot(&pending, |_| Ok(&base)).is_err());
     assert!(pending.exists() && dir.is_dir() && !live.exists());
     fs::remove_file(&pending).unwrap();
     // A missing neutral record cannot probe even a bad private store.
     fs::write(dir.join("image.tmp"), b"still orphaned").unwrap();
-    recovery::on_boot(&pending, &base).unwrap();
+    recovery::on_boot(&pending, |_| Ok(&base)).unwrap();
     assert!(dir.join("image.tmp").exists());
 }
 
@@ -503,7 +508,7 @@ fn interrupted_recovery_resumes_from_the_published_predecessor_or_empty_first_us
             if step == 3 && first_use {
                 fs::remove_dir(&root).unwrap();
             }
-            recovery::on_boot(&pending, &base).unwrap();
+            recovery::on_boot(&pending, |_| Ok(&base)).unwrap();
             let mut bytes = vec![0; IMAGE_SIZE];
             let restored = opened(&base, a, &mut bytes).unwrap();
             assert_eq!(restored.has_image(), !first_use);
@@ -511,4 +516,64 @@ fn interrupted_recovery_resumes_from_the_published_predecessor_or_empty_first_us
             assert!(!pending.exists());
         }
     }
+}
+
+
+#[test]
+fn identical_installations_on_independent_services_cannot_share_image_or_save_job() {
+    let temp = Temp::new();
+    let primary = temp.0.join("primary");
+    let secondary = temp.0.join("secondary");
+    let pending = temp.0.join("online-visit.pending");
+    let a = key(7, 3, 9, 1, "Same");
+    // Persistence-only fixture. No protocol or credential format for EdenNso
+    // is assumed. Even identical account scope bytes must use the other root.
+    let peer = service(ServiceId::EdenNso, 3);
+    let b = Binding { service: peer, ..a };
+    let relay = relay(7, 3, 9, 1, "Same");
+    denied(
+        relay.private_image_binding(peer, OnlineMode::Internal(relay.visit)),
+        io::ErrorKind::PermissionDenied,
+    );
+    assert_ne!(image_root(a.service.service).unwrap(), image_root(b.service.service).unwrap());
+
+    let mut scratch = vec![0; IMAGE_SIZE];
+    let mut first = visit::ReservedVisit::begin_at(a, &pending, &primary, || Some(a), || {
+        opened(&primary, a, &mut scratch)
+    }).unwrap();
+    let first_job = first.job_destination().to_owned();
+    assert!(first.finish(a, b).is_err());
+    assert!(visit::ReservedVisit::begin_at(b, &pending, &secondary, || Some(b), || {
+        panic!("a different service cannot open its image before neutral retirement")
+    }).is_err());
+    first.finish(a, a).unwrap();
+    opened(&primary, a, &mut scratch).unwrap()
+        .commit(a, &fresh(17), || Some(a)).unwrap();
+    let own = opened(&secondary, b, &mut scratch).unwrap();
+    assert!(!own.has_image());
+
+    let second = visit::ReservedVisit::begin_at(b, &pending, &secondary, || Some(b), || {
+        opened(&secondary, b, &mut scratch)
+    }).unwrap();
+    assert_ne!(first_job.as_c_str(), second.job_destination());
+    // Simulate a stopped process without clearing its neutral reservation.
+    drop(second);
+    let reads = Cell::new(0);
+    recovery::on_boot(&pending, |id| {
+        reads.set(reads.get() + 1);
+        assert_eq!(id, ServiceId::EdenNso);
+        Ok(&secondary)
+    }).unwrap();
+    assert_eq!(reads.get(), 1);
+    assert!(opened(&primary, a, &mut scratch).unwrap().has_image());
+    assert_eq!(scratch, fresh(17));
+
+    let mut raw = [0; recovery::MAX_RECORD_SIZE];
+    recovery::bound_record(b.service.service, &b.scope, &[1; 32], true, &mut raw).unwrap();
+    raw[73] = 5;
+    let checksum = digest(&raw[..74]);
+    raw[74..].copy_from_slice(&checksum);
+    fs::write(&pending, raw).unwrap();
+    assert!(recovery::on_boot(&pending, |_| panic!("unknown service inspected a store")).is_err());
+    assert!(pending.exists());
 }

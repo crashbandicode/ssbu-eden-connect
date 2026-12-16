@@ -3,6 +3,7 @@ use super::{
     digest, image_header, invalid, read_header, scope_directory, sync_directory, verified_image,
     write_record, Header, IMAGE_SIZE, MAGIC,
 };
+use super::super::service::ServiceId;
 use std::{
     fs::{self, File},
     io::{self, Read},
@@ -10,16 +11,43 @@ use std::{
 };
 
 pub(super) const RECORD_SIZE: usize = 105;
+pub(super) const MAX_RECORD_SIZE: usize = 106;
 
+#[cfg(test)]
 pub(super) fn record(scope: &[u8; 32], fingerprint: &[u8; 32], fresh: bool) -> [u8; RECORD_SIZE] {
-    let mut bytes = [0; RECORD_SIZE];
-    bytes[..8].copy_from_slice(b"SSCVIS02");
+    let mut buffer = [0; MAX_RECORD_SIZE];
+    bound_record(ServiceId::OpenSmash, scope, fingerprint, fresh, &mut buffer)
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+pub(super) fn bound_record<'a>(
+    service: ServiceId,
+    scope: &[u8; 32],
+    fingerprint: &[u8; 32],
+    fresh: bool,
+    bytes: &'a mut [u8; MAX_RECORD_SIZE],
+) -> io::Result<&'a [u8]> {
+    let payload = match service {
+        ServiceId::OpenSmash => {
+            bytes[..8].copy_from_slice(b"SSCVIS02");
+            73
+        }
+        ServiceId::Internal | ServiceId::EdenNso => {
+            bytes[..8].copy_from_slice(b"SSCVIS03");
+            bytes[73] = if service == ServiceId::Internal { 1 } else { 2 };
+            74
+        }
+        _ => return Err(invalid()),
+    };
     bytes[8..40].copy_from_slice(scope);
     bytes[40..72].copy_from_slice(fingerprint);
     bytes[72] = u8::from(fresh);
-    let checksum = digest(&bytes[..73]);
-    bytes[73..].copy_from_slice(&checksum);
-    bytes
+    let checksum = digest(&bytes[..payload]);
+    let len = payload + checksum.len();
+    bytes[payload..len].copy_from_slice(&checksum);
+    Ok(&bytes[..len])
 }
 
 // The serialized writer can only start image work after the neutral record (or
@@ -175,7 +203,10 @@ fn legacy(base: &Path, scratch: &mut [u8]) -> io::Result<()> {
     }
 }
 
-pub(super) fn on_boot(pending: &Path, base: &Path) -> io::Result<()> {
+pub(super) fn on_boot<'a>(
+    pending: &Path,
+    root: impl FnOnce(ServiceId) -> io::Result<&'a Path>,
+) -> io::Result<()> {
     // A preparing record was never authoritative. It precedes every native copy and private write.
     let preparing = pending.with_extension("preparing");
     if !pending.try_exists()? {
@@ -186,21 +217,35 @@ pub(super) fn on_boot(pending: &Path, base: &Path) -> io::Result<()> {
         return Ok(());
     }
     let mut file = File::open(pending)?;
-    let len = file.metadata()?.len();
-    if len != 40 && len != RECORD_SIZE as u64 {
-        return Err(invalid());
-    }
-    let mut bytes = [0u8; RECORD_SIZE];
-    file.read_exact(&mut bytes[..len as usize])?;
+    let len = match file.metadata()?.len() {
+        40 => 40,
+        len if len == RECORD_SIZE as u64 => RECORD_SIZE,
+        len if len == MAX_RECORD_SIZE as u64 => MAX_RECORD_SIZE,
+        _ => return Err(invalid()),
+    };
+    let mut bytes = [0u8; MAX_RECORD_SIZE];
+    file.read_exact(&mut bytes[..len])?;
     drop(file);
     let old = len == 40;
-    if old {
-        if &bytes[..8] != b"SSCVIS01" || bytes[8..40] == [0; 32] {
-            return Err(invalid());
+    let service = match (&bytes[..8], len) {
+        (b"SSCVIS01", 40) if bytes[8..40] != [0; 32] => ServiceId::OpenSmash,
+        (b"SSCVIS02", RECORD_SIZE)
+            if bytes[72] <= 1 && digest(&bytes[..73]) == bytes[73..RECORD_SIZE] =>
+        {
+            ServiceId::OpenSmash
         }
-    } else if &bytes[..8] != b"SSCVIS02" || bytes[72] > 1 || digest(&bytes[..73]) != bytes[73..] {
-        return Err(invalid());
-    }
+        (b"SSCVIS03", MAX_RECORD_SIZE)
+            if bytes[72] <= 1 && digest(&bytes[..74]) == bytes[74..] =>
+        {
+            match bytes[73] {
+                1 => ServiceId::Internal,
+                2 => ServiceId::EdenNso,
+                _ => return Err(invalid()),
+            }
+        }
+        _ => return Err(invalid()),
+    };
+    let base = root(service)?;
     let mut scratch = Vec::new();
     scratch
         .try_reserve_exact(IMAGE_SIZE)

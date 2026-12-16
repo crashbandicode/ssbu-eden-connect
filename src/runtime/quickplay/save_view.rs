@@ -1,11 +1,12 @@
-//! OpenSmash selection owns the title image until both native storage and transport retire.
-use super::preparation_mode;
+//! The selected private service owns the title image until storage and transport retire.
+use super::{preparation_mode, preparing_service};
 use crate::relay::quickplay::{
     private_image::{
         resident::Resident,
         visit::{ImageBuffers, ReservedVisit},
         Binding,
     },
+    service::BoundService,
     OnlineMode,
 };
 use std::{
@@ -53,25 +54,35 @@ pub(super) fn needs_frame() -> bool {
     matches!(PHASE.load(Acquire), PREPARED | RETURNING)
 }
 
-pub(super) fn attached(key: u64) -> io::Result<bool> {
-    if PHASE.load(Acquire) == REFUSED {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    if OWNER.load(Acquire) != key || PHASE.load(Acquire) == UNCERTAIN {
+fn owner(bound: BoundService) -> u64 {
+    (u64::from(bound.service as u8) << 32) | u64::from(bound.generation.get())
+}
+
+pub(super) fn attached(bound: BoundService) -> io::Result<bool> {
+    if OWNER.load(Acquire) != owner(bound) {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    Ok(PHASE.load(Acquire) == ATTACHED)
+    match PHASE.load(Acquire) {
+        REFUSED => Err(io::ErrorKind::InvalidData.into()),
+        UNCERTAIN => Err(io::ErrorKind::Interrupted.into()),
+        phase => Ok(phase == ATTACHED),
+    }
+}
+
+fn preparing(key: u64, binding: Binding) -> bool {
+    binding.owner() == key
+        && preparing_service(key) == Some(binding.service())
+        && matches!(preparation_mode(key), OnlineMode::Internal(v) if v.admission.get() == key)
 }
 
 pub(super) fn open(key: u64, binding: Binding) -> io::Result<()> {
-    let current = || {
-        matches!(preparation_mode(key), OnlineMode::Internal(v) if v.admission.get() == key)
-            .then_some(binding)
-    };
+    let current = || preparing(key, binding).then_some(binding);
     if busy() || current().is_none() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let resident = Resident::prepare(binding, current, super::default_image::initialize)?;
+    let resident = Resident::prepare(binding, current, |image| {
+        super::default_image::initialize(binding.service().service, image)
+    })?;
     let mut slot = VIEW
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -84,7 +95,7 @@ pub(super) fn open(key: u64, binding: Binding) -> io::Result<()> {
         ordinary_preferences: [0; 10],
         ratings_owned: false,
     }));
-    OWNER.store(key, Release);
+    OWNER.store(owner(binding.service()), Release);
     PHASE.store(PREPARED, Release);
     Ok(())
 }
@@ -99,10 +110,13 @@ pub(super) fn frame(
         return;
     };
     let Some(view) = slot.as_mut() else { return };
-    let key = OWNER.load(Acquire);
+    if OWNER.load(Acquire) != owner(view.binding.service()) {
+        return;
+    }
+    let key = view.binding.owner();
     let binding = Some(view.binding);
     match PHASE.load(Acquire) {
-        PREPARED if matches!(preparation_mode(key), OnlineMode::Internal(v) if v.admission.get() == key) =>
+        PREPARED if preparing(key, view.binding) =>
         {
             // The native queue is locked and empty across both copies.
             match super::rating::claim(key) {
@@ -151,7 +165,7 @@ pub(super) fn frame(
 /// Old staging may still belong to a real pending job after the dashboard closes.
 /// Keep the original storage binding through native result publication and unlink.
 pub(super) fn current_binding(binding: Binding) -> Option<Binding> {
-    (binding.owner() == OWNER.load(Acquire) && matches!(PHASE.load(Acquire), ATTACHED | RETURNING))
+    (owner(binding.service()) == OWNER.load(Acquire) && matches!(PHASE.load(Acquire), ATTACHED | RETURNING))
         .then_some(binding)
 }
 
@@ -174,13 +188,16 @@ pub(super) fn writer_failed() {
 
 /// The editor invokes this after the old transport has stopped. A selection
 /// held before its first socket has no transport to drain.
-pub(super) fn retired(key: u64) {
-    if key == 0 || OWNER.load(Acquire) != key {
+pub(super) fn retired(bound: BoundService) {
+    if OWNER.load(Acquire) != owner(bound) {
         return;
     }
     let _view = VIEW
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if OWNER.load(Acquire) != owner(bound) {
+        return;
+    }
     match PHASE.load(Acquire) {
         PREPARED | REFUSED => PHASE.store(RESTORED, Release),
         ATTACHED => PHASE.store(RETURNING, Release),

@@ -1,4 +1,5 @@
 use super::*;
+use super::service::{BoundService, ServiceId};
 use std::{
     cell::Cell,
     io::Cursor,
@@ -6,6 +7,10 @@ use std::{
     num::NonZeroU64,
     thread,
 };
+
+fn bound(service: ServiceId, generation: u32) -> BoundService {
+    BoundService { service, generation: std::num::NonZeroU32::new(generation).unwrap() }
+}
 
 fn config() -> Vec<u8> {
     let synthetic = Ipv4Addr::new(172, 22, 99, 77);
@@ -52,9 +57,10 @@ fn regional_relay_is_signed_visit_bound_and_expires_without_fallback() {
     };
     let live = Instant::now() + std::time::Duration::from_secs(30);
     let mut relay = make(game, [3; 8], live).unwrap();
-    let binding = relay.private_image_binding(current).unwrap();
-    assert!(binding != make(game, [4; 8], live).unwrap().private_image_binding(current).unwrap());
-    assert!(relay.private_image_binding(OnlineMode::Internal(visit(2))).is_err());
+    let owner = bound(ServiceId::OpenSmash, 1);
+    let binding = relay.private_image_binding(owner, current).unwrap();
+    assert!(binding != make(game, [4; 8], live).unwrap().private_image_binding(owner, current).unwrap());
+    assert!(relay.private_image_binding(owner, OnlineMode::Internal(visit(2))).is_err());
     let crossed = Visit { scene: game.scene, admission: visit(2).admission };
     assert!(make(crossed, [3; 8], live).is_err());
     assert!(make(game, [3; 8], Instant::now()).is_err());
@@ -118,7 +124,8 @@ fn regional_title_scope_is_per_account_and_installation() {
     let scope = |account, words, name| {
         RegionalInstall::from_signed_account(&[account; 32], words, &super::super::name(name))
             .unwrap()
-            .image_scope()
+            .image_scope(ServiceId::OpenSmash)
+            .unwrap()
     };
     let original = scope(1, [4, 5], "First");
     assert_eq!(original, scope(1, [4, 5], "Renamed"));
@@ -721,4 +728,74 @@ fn private_installation_and_live_lease_must_match_the_selected_visit() {
     assert!(!confirmed(owner, u64::MAX));
     outer.close_outer();
     assert!(!confirmed(owner, 4));
+}
+
+
+#[test]
+fn fixture_selection_loads_only_its_bound_settings_and_installation() {
+    let owner = bound(ServiceId::Internal, 8);
+    let eden = bound(ServiceId::EdenNso, 8);
+    let official = bound(ServiceId::OpenSmash, 8);
+    let endpoint = config();
+    let plain = std::str::from_utf8(&endpoint).unwrap().trim_end_matches('}');
+    let payload = format!(r#"{plain},"mod_vector":"00","install_identity":"0000000000000001"}}"#);
+    let missing = format!(r#"{plain},"mod_vector":"00"}}"#);
+    let label = super::super::name("Fixture");
+    let settings = developer::fixture_settings(owner.service).unwrap();
+    for foreign in [eden, official] {
+        assert!(developer::fixture_settings(foreign.service).is_none());
+        assert!(developer::select_fixture::<(), Cursor<&[u8]>>(
+            foreign, || Some(foreign), |_| panic!("foreign service opened fixture credentials"),
+            [3; 8], label,
+        ).is_err());
+        assert!(developer::select_fixture::<(), Cursor<&[u8]>>(
+            owner, || Some(foreign), |_| panic!("wrong selection opened fixture credentials"),
+            [3; 8], label,
+        ).is_err());
+    }
+    let mut attempted = Vec::new();
+    let absent = developer::select_fixture::<(), Cursor<&[u8]>>(
+        owner,
+        || Some(owner),
+        |path| {
+            attempted.push(path.to_owned());
+            Err(io::ErrorKind::NotFound.into())
+        },
+        [3; 8], label,
+    );
+    assert_eq!(attempted, [settings.to_owned()]);
+    assert_eq!(absent.err().unwrap().kind(), io::ErrorKind::NotFound);
+    let open = |path: &std::ffi::CStr| {
+        assert_eq!(path, settings);
+    };
+    let rejected = developer::select_fixture::<(), _>(
+        owner, || Some(owner), |path| {
+            open(path);
+            Ok(Cursor::new(missing.as_bytes()))
+        },
+        [3; 8], label,
+    );
+    assert!(rejected.is_err());
+
+    let current = Cell::new(owner);
+    let interrupted = developer::select_fixture::<(), _>(
+        owner, || Some(current.get()), |path| {
+            open(path);
+            current.set(eden);
+            Ok(Cursor::new(payload.as_bytes()))
+        },
+        [3; 8], label,
+    );
+    assert_eq!(interrupted.err().unwrap().kind(), io::ErrorKind::Interrupted);
+    let relay = developer::select_fixture::<(), _>(
+        owner, || Some(owner), |path| {
+            open(path);
+            Ok(Cursor::new(payload.as_bytes()))
+        },
+        [3; 8], label,
+    ).unwrap();
+    let mode = OnlineMode::Internal(relay.visit);
+    assert!(relay.private_image_binding(owner, mode).is_ok());
+    assert!(relay.private_image_binding(eden, mode).is_err());
+    assert!(relay.private_image_binding(official, mode).is_err());
 }

@@ -22,6 +22,10 @@ impl Fixture {
     }
     fn binding(&self) -> Binding {
         Binding {
+            service: crate::relay::quickplay::service::BoundService {
+                service: crate::relay::quickplay::service::ServiceId::OpenSmash,
+                generation: std::num::NonZeroU32::new(9).unwrap(),
+            },
             scope: [8; 32],
             visit: NativeProfile::visit(9).unwrap(),
             endpoint: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5),

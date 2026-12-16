@@ -4,14 +4,14 @@ use crate::{
     https::Visit,
     relay::{
         name,
-        quickplay::{developer, profile::NativeProfile, OnlineMode, GAME_SERVICE},
+        quickplay::{developer, profile::NativeProfile, service::BoundService, OnlineMode, GAME_SERVICE},
     },
 };
 use std::{fs::File, io, net::SocketAddrV4, sync::Arc, time::Instant};
 
 pub(in crate::runtime) trait EntryProvider: tcp_boundary::NexBackend {
     const PROFILE: NativeProfile;
-    fn image_binding(&self, _mode: OnlineMode) -> io::Result<crate::relay::quickplay::private_image::Binding> {
+    fn image_binding(&self, _bound: BoundService, _mode: OnlineMode) -> io::Result<crate::relay::quickplay::private_image::Binding> {
         Err(io::ErrorKind::Unsupported.into())
     }
     fn gateway(&self) -> std::net::Ipv4Addr;
@@ -32,8 +32,8 @@ pub(in crate::runtime) trait EntryProvider: tcp_boundary::NexBackend {
 impl EntryProvider for tcp_boundary::Relay {
     const PROFILE: NativeProfile = NativeProfile::OpenSmash;
 
-    fn image_binding(&self, mode: OnlineMode) -> io::Result<crate::relay::quickplay::private_image::Binding> {
-        self.private_image_binding(mode)
+    fn image_binding(&self, bound: BoundService, mode: OnlineMode) -> io::Result<crate::relay::quickplay::private_image::Binding> {
+        self.private_image_binding(bound, mode)
     }
 
     fn gateway(&self) -> std::net::Ipv4Addr {
@@ -72,19 +72,18 @@ impl EntryProvider for tcp_boundary::Relay {
 }
 
 pub(in crate::runtime) fn opensmash(
-    current: &dyn Fn() -> OnlineMode,
+    bound: BoundService,
+    current: &dyn Fn() -> Option<BoundService>,
 ) -> io::Result<tcp_boundary::Relay> {
     if !super::fixture_override() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let mut nonce = [0; 8];
     crate::entropy::fill(&mut nonce)?;
-    developer::select(
+    developer::select_fixture(
+        bound,
         current,
-        || {
-            NativeProfile::OpenSmash
-                .open_settings(current(), |path| File::open(path.to_str().unwrap()))
-        },
+        |path| File::open(path.to_str().unwrap()),
         nonce,
         name("Smash Switch Connect"),
     )

@@ -1,5 +1,7 @@
 //! Inputs to the retail account-cache callback for the selected internal seat.
 use super::{invalid, Name, NativeRelay, OnlineMode};
+#[cfg(any(target_os = "switch", test))]
+use super::service::ServiceId;
 use crate::https::{json, Scratch};
 use std::io;
 
@@ -62,14 +64,16 @@ impl Install {
 
 #[cfg(any(test, target_os = "switch"))]
 impl Install {
-    pub(super) fn image_scope(&self) -> [u8; 32] {
-        if let Some(scope) = self.signed_image_scope {
-            return scope;
-        }
-        // This number is the installed private account's canonical synthetic ID.
-        // The label and physical listener can change without changing the account.
-        let input = Scratch::concat(&[b"SSC/OpenSmash/title-image/v1", &self.number_le]);
-        crate::https::store::digest(input.bytes())
+    pub(super) fn image_scope(&self, service: ServiceId) -> io::Result<[u8; 32]> {
+        use ServiceId::*;
+        let domain: &[u8] = match (service, self.signed_image_scope) {
+            (OpenSmash, Some(scope)) => return Ok(scope),
+            (Internal, None) => b"SSC/OpenSmash-Internal/title-image/v1",
+            _ => return Err(io::ErrorKind::PermissionDenied.into()),
+        };
+        // Labels and listeners can change without changing this service's account.
+        let input = Scratch::concat(&[domain, &self.number_le]);
+        Ok(crate::https::store::digest(input.bytes()))
     }
 }
 
@@ -89,6 +93,23 @@ fn regional_native_token_uses_xor_and_normalizes_zero() {
     let zero = Install::from_signed_account(&[3; 32], [0x1212, 0x1212], &name).unwrap();
     assert_eq!(zero.number_le, 1_u64.to_le_bytes());
     assert_eq!(zero.port_string.bytes(), b"ssbu-port.1.0000000000000001.Native");
+}
+
+#[cfg(test)]
+#[test]
+fn equal_signed_and_fixture_installation_numbers_require_their_own_source() {
+    let name = super::super::name("Native");
+    let signed = Install::from_signed_account(&[3; 32], [0, 7], &name).unwrap();
+    let fixture = Install::from_config(br#""0000000000000007""#, &name).unwrap();
+    assert_eq!(signed.number_le, fixture.number_le);
+    assert_ne!(
+        signed.image_scope(ServiceId::OpenSmash).unwrap(),
+        fixture.image_scope(ServiceId::Internal).unwrap(),
+    );
+    assert!(signed.image_scope(ServiceId::Internal).is_err());
+    assert!(fixture.image_scope(ServiceId::OpenSmash).is_err());
+    assert!(signed.image_scope(ServiceId::EdenNso).is_err());
+    assert!(fixture.image_scope(ServiceId::EdenNso).is_err());
 }
 
 impl<S> NativeRelay<S> {

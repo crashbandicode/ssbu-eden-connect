@@ -1,5 +1,5 @@
 //! A visit can span many committed saves. Its outstanding intent survives process death.
-use super::{Binding, Opened, ROOT, recovery};
+use super::{Binding, Opened, image_root, recovery};
 use crate::https::store::sync_directory;
 use std::{
     fs::{self, File},
@@ -20,7 +20,7 @@ pub(crate) fn before_private_selection() -> io::Result<()> {
 
 #[cfg(target_os = "switch")]
 pub(crate) fn recover_cold() -> io::Result<()> {
-    recovery::on_boot(Path::new(PENDING.to_str().unwrap()), Path::new(ROOT))
+    recovery::on_boot(Path::new(PENDING.to_str().unwrap()), image_root)
 }
 
 fn available(path: &Path) -> io::Result<()> {
@@ -32,12 +32,16 @@ fn available(path: &Path) -> io::Result<()> {
 }
 
 fn fingerprint(binding: Binding) -> [u8; 32] {
-    let mut material = [0u8; 54];
+    let mut material = [0u8; 55];
     material[..32].copy_from_slice(&binding.scope);
     material[32..40].copy_from_slice(&binding.visit.admission.get().to_le_bytes());
     material[40..48].copy_from_slice(&binding.attempt);
     material[48..52].copy_from_slice(&binding.endpoint.ip().octets());
     material[52..54].copy_from_slice(&binding.endpoint.port().to_be_bytes());
+    if binding.service.service == super::super::service::ServiceId::OpenSmash {
+        return super::digest(&material[..54]);
+    }
+    material[54] = binding.service.service as u8;
     super::digest(&material)
 }
 
@@ -55,9 +59,13 @@ impl ReservedVisit<'static> {
         staging: &mut [u8],
         current: impl Fn() -> Option<Binding>,
     ) -> io::Result<Self> {
-        Self::begin_at(binding, Path::new(PENDING.to_str().unwrap()), Path::new(ROOT), &current, || {
-            Opened::open(binding, staging, &current)
-        })
+        Self::begin_at(
+            binding,
+            Path::new(PENDING.to_str().unwrap()),
+            image_root(binding.service.service)?,
+            &current,
+            || Opened::open(binding, staging, &current),
+        )
     }
 }
 
@@ -73,8 +81,11 @@ impl<'a> ReservedVisit<'a> {
         // Reserve before hydration. Another attempt cannot commit between reading and attaching.
         let fresh = !binding.directory(base).try_exists()?;
         let fingerprint = fingerprint(binding);
-        let entry = recovery::record(&binding.scope, &fingerprint, fresh);
-        recovery::publish_record(intent, &entry)?;
+        let mut record = [0; recovery::MAX_RECORD_SIZE];
+        let entry = recovery::bound_record(
+            binding.service.service, &binding.scope, &fingerprint, fresh, &mut record,
+        )?;
+        recovery::publish_record(intent, entry)?;
         binding.check(current())?;
         let image = open()?;
         binding.check(Some(image.binding))?;
@@ -151,13 +162,18 @@ impl<'a> ReservedVisit<'a> {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let mut f = File::open(self.intent)?;
-        let expected = recovery::record(&image.binding.scope, &fingerprint(image.binding), self.fresh);
+        let mut record = [0; recovery::MAX_RECORD_SIZE];
+        let expected = recovery::bound_record(
+            image.binding.service.service, &image.binding.scope,
+            &fingerprint(image.binding), self.fresh, &mut record,
+        )?;
         if f.metadata()?.len() != expected.len() as u64 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut actual = [0; recovery::RECORD_SIZE];
-        f.read_exact(&mut actual)?;
-        if actual != expected {
+        let mut actual = [0; recovery::MAX_RECORD_SIZE];
+        let actual = &mut actual[..expected.len()];
+        f.read_exact(actual)?;
+        if &*actual != expected {
             return Err(io::ErrorKind::InvalidData.into());
         }
         drop(f);
@@ -185,6 +201,10 @@ mod tests {
         let intent = temp.join("transition");
         let root = temp.join("private");
         let a = Binding {
+            service: super::super::service::BoundService {
+                service: super::super::service::ServiceId::OpenSmash,
+                generation: std::num::NonZeroU32::new(7).unwrap(),
+            },
             scope: [1; 32],
             endpoint: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234),
             visit: NativeProfile::visit(7).unwrap(),

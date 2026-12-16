@@ -7,9 +7,17 @@ const SAVE_UUID: usize = 0x424070;
 /// Retail 13.0.5 defaults reproduced on two empty private title mounts. The
 /// neutral payload stays outside the plugin and the source repository.
 #[cfg(target_os = "switch")]
-pub(super) fn initialize(image: &mut [u8]) -> io::Result<()> {
+pub(super) fn initialize(
+    service: crate::relay::quickplay::service::ServiceId,
+    image: &mut [u8],
+) -> io::Result<()> {
+    use crate::relay::quickplay::service::ServiceId;
     use std::{fs::File, io::Read};
-    const PATH: &str = "sd:/ultimate/smash-switch-connect/opensmash/default-13.0.5.zst";
+    let path = match service {
+        ServiceId::OpenSmash => "sd:/ultimate/smash-switch-connect/opensmash/default-13.0.5.zst",
+        ServiceId::Internal => "sd:/ultimate/smash-switch-connect/opensmash-internal/default-13.0.5.zst",
+        _ => return Err(io::ErrorKind::PermissionDenied.into()),
+    };
     const PACKED_SIZE: usize = 2070;
     const SHA256: [u8; 32] = [
         0x59, 0xc5, 0x4e, 0x6f, 0x2d, 0x23, 0xcc, 0x1a, 0x2f, 0x56, 0xbc, 0x4c, 0x67, 0xac, 0xd6,
@@ -17,7 +25,7 @@ pub(super) fn initialize(image: &mut [u8]) -> io::Result<()> {
         0x98, 0x11,
     ];
 
-    let mut file = File::open(PATH)?;
+    let mut file = File::open(path)?;
     let mut frame = vec![0; PACKED_SIZE];
     file.read_exact(&mut frame)?;
     if file.read(&mut [0])? != 0 || crate::proxy::decode_into(&frame, image) != Some(IMAGE_SIZE) {

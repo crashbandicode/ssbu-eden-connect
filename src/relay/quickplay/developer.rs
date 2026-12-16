@@ -1,11 +1,40 @@
 //! Temporary internal-profile source for the measured loader vector (primary, 2026-12-14).
 //! At integration the Phase A active-loader provider replaces this file field.
-use super::{invalid, InternalService, Name, NativeRelay, Nonce, OnlineMode};
+use super::{invalid, service::ServiceId, InternalService, Name, NativeRelay, Nonce, OnlineMode};
 use crate::https::{json, Scratch};
 use std::io::{self, Read};
+#[cfg(any(test, target_os = "switch"))]
+use super::service::BoundService;
 
 pub const SETTINGS: &std::ffi::CStr =
     super::profile::NativeProfile::OpenSmash.settings();
+
+pub fn fixture_settings(service: ServiceId) -> Option<&'static std::ffi::CStr> {
+    match service {
+        ServiceId::Internal => Some(SETTINGS),
+        _ => None,
+    }
+}
+
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn select_fixture<S, R: Read>(
+    bound: BoundService,
+    current: impl Fn() -> Option<BoundService>,
+    open: impl FnOnce(&std::ffi::CStr) -> io::Result<R>,
+    nonce: Nonce,
+    nick: Name,
+) -> io::Result<NativeRelay<S>> {
+    let settings = fixture_settings(bound.service).ok_or(io::ErrorKind::PermissionDenied)?;
+    let visit = super::profile::NativeProfile::visit(u64::from(bound.generation.get()))
+        .ok_or(io::ErrorKind::PermissionDenied)?;
+    select_settings(
+        || if current() == Some(bound) { OnlineMode::Internal(visit) } else { OnlineMode::Closed },
+        || open(settings),
+        nonce,
+        nick,
+        true,
+    )
+}
 
 fn measured_vector(config: &[u8]) -> io::Result<Vec<u8>> {
     let text = json::field(config, "mod_vector")?.ok_or_else(invalid)?;
@@ -49,6 +78,16 @@ pub fn select<S, R: Read>(
     nonce: Nonce,
     nick: Name,
 ) -> io::Result<NativeRelay<S>> {
+    select_settings(mode, open, nonce, nick, false)
+}
+
+fn select_settings<S, R: Read>(
+    mode: impl Fn() -> OnlineMode,
+    open: impl FnOnce() -> io::Result<R>,
+    nonce: Nonce,
+    nick: Name,
+    require_identity: bool,
+) -> io::Result<NativeRelay<S>> {
     let OnlineMode::Internal(visit) = mode() else {
         return Err(io::ErrorKind::PermissionDenied.into());
     };
@@ -61,6 +100,9 @@ pub fn select<S, R: Read>(
     let identity = json::field(config.bytes(), "install_identity")?
         .map(|field| super::identity::Install::from_config(field.as_bytes(), &nick))
         .transpose()?;
+    if require_identity && identity.is_none() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     if mode() != OnlineMode::Internal(visit) {
         return Err(io::ErrorKind::Interrupted.into());
     }

@@ -1,5 +1,8 @@
 //! Durable private title image on its serialized file worker. No native title mount.
-use super::{invalid, profile::NativeProfile, NativeRelay, Nonce, OnlineMode, Visit};
+use super::{
+    invalid, profile::NativeProfile, service::{BoundService, ServiceId}, NativeRelay, Nonce,
+    OnlineMode, Visit,
+};
 use crate::https::store::{digest, remove, reserve, sync_directory};
 use std::{
     fs::{self, File},
@@ -9,13 +12,22 @@ use std::{
 };
 
 pub(crate) const IMAGE_SIZE: usize = 0x5b4af8;
-const ROOT: &str = "sd:/ultimate/smash-switch-connect/opensmash/title";
+fn image_root(service: ServiceId) -> io::Result<&'static Path> {
+    let path = match service {
+        ServiceId::OpenSmash => "sd:/ultimate/smash-switch-connect/opensmash/title",
+        ServiceId::Internal => "sd:/ultimate/smash-switch-connect/opensmash-internal/title",
+        ServiceId::EdenNso => "sd:/ultimate/smash-switch-connect/eden-nso/title",
+        _ => return Err(io::ErrorKind::PermissionDenied.into()),
+    };
+    Ok(Path::new(path))
+}
 const MAGIC: &[u8; 8] = b"SSCQPS01";
 type Header = [u8; 72];
 
-/// Only the stable account digest goes to disk. The actual attempt is memory-only.
+/// Disk records retain the scoped digest and journal service. The attempt is memory-only.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Binding {
+    service: BoundService,
     scope: [u8; 32],
     endpoint: SocketAddrV4,
     visit: Visit,
@@ -24,10 +36,14 @@ pub(crate) struct Binding {
 
 impl<S> NativeRelay<S> {
     /// Mint on the prepared OpenSmash relay before transferring its socket to the lease worker.
-    pub(crate) fn private_image_binding(&self, mode: OnlineMode) -> io::Result<Binding> {
+    pub(crate) fn private_image_binding(
+        &self,
+        service: BoundService,
+        mode: OnlineMode,
+    ) -> io::Result<Binding> {
         self.check_installation(mode)?;
         let key = self.visit.admission.get();
-        if NativeProfile::from_key(key) != Some(NativeProfile::OpenSmash)
+        if key != u64::from(service.generation.get())
             || NativeProfile::visit(key) != Some(self.visit)
         {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -37,11 +53,12 @@ impl<S> NativeRelay<S> {
             .as_ref()
             .ok_or(io::ErrorKind::NotConnected)?;
         Ok(Binding {
+            service,
             scope: self
                 .identity
                 .as_ref()
                 .ok_or(io::ErrorKind::NotFound)?
-                .image_scope(),
+                .image_scope(service.service)?,
             endpoint: connection.endpoint(),
             visit: self.visit,
             attempt: connection.attempt().ok_or_else(invalid)?,
@@ -51,7 +68,10 @@ impl<S> NativeRelay<S> {
 
 impl Binding {
     #[cfg(target_os = "switch")]
-    pub(crate) fn owner(self) -> u64 { self.visit.admission.get() }
+    pub(crate) fn owner(self) -> u64 { u64::from(self.service.generation.get()) }
+
+    #[cfg(target_os = "switch")]
+    pub(crate) fn service(self) -> BoundService { self.service }
 
     fn directory(&self, base: &Path) -> PathBuf {
         scope_directory(&self.scope, base)
@@ -136,7 +156,7 @@ impl Opened {
         staging: &mut [u8],
         current: impl Fn() -> Option<Binding>,
     ) -> io::Result<Self> {
-        Self::open_reserved(Path::new(ROOT), binding, staging, current)
+        Self::open_reserved(image_root(binding.service.service)?, binding, staging, current)
     }
 
     // Called after the new visit has exclusively reserved the neutral record.
