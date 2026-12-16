@@ -72,6 +72,42 @@ unsafe fn load(address: usize, offset: usize) -> usize {
     unsafe { ((address + offset) as *const usize).read_volatile() }
 }
 
+// Native result rows start with the station identity, placement and fighter.
+unsafe fn scored_lanes(
+    rows: usize,
+    local: u32,
+    fighter: u64,
+    slot: &[u8; RECORD_SIZE],
+) -> Option<(u8, u8)> {
+    let mut own_lane = None;
+    let mut peer_lane = None;
+    for lane in 0..8u8 {
+        let row = rows + usize::from(lane) * 0xb0;
+        let station = unsafe { (row as *const u8).read_volatile() };
+        let place = unsafe { ((row + 4) as *const i32).read_volatile() };
+        if station == 0xff || place == -1 {
+            continue;
+        }
+        if !(0..4).contains(&place) {
+            return None;
+        }
+        if u32::from(station) == local {
+            if own_lane.replace(lane).is_some() || unsafe { load(row, 8) } as u64 != fighter {
+                return None;
+            }
+            for (n, expected) in slot[8..20].as_chunks::<4>().0.iter().enumerate() {
+                let input = unsafe { ((row + 0x60 + 8 * n) as *const u32).read_volatile() };
+                if input.to_le_bytes() != *expected {
+                    return None;
+                }
+            }
+        } else if peer_lane.replace(lane).is_some() {
+            return None;
+        }
+    }
+    Some((own_lane?, peer_lane?))
+}
+
 // The dispatcher holds the scheduler lock from selection of this head through
 // completion. The closure is the one captured by the private job at creation.
 struct Completion {
@@ -139,6 +175,7 @@ unsafe fn empty_reply_map(entries: usize) -> bool {
 
 #[derive(Default)]
 struct Visit {
+    peer: peer::PeerWitness,
     key: u64,
     closing: bool,
 }
@@ -154,12 +191,14 @@ struct Jobs {
     destination: AtomicUsize,
     callbacks: AtomicUsize,
     fault: AtomicBool,
+    peer_missed: AtomicBool,
 }
 
 impl Jobs {
     const fn new() -> Self {
         Self {
             visit: Mutex::new(Visit {
+                peer: peer::PeerWitness::new(),
                 key: 0,
                 closing: false,
             }),
@@ -168,6 +207,7 @@ impl Jobs {
             destination: AtomicUsize::new(0),
             callbacks: AtomicUsize::new(0),
             fault: AtomicBool::new(false),
+            peer_missed: AtomicBool::new(false),
         }
     }
 
@@ -220,6 +260,29 @@ impl Jobs {
         true
     }
 
+    fn with_peer<R>(
+        &self,
+        key: u64,
+        action: impl FnOnce(&mut peer::PeerWitness) -> R,
+    ) -> Option<R> {
+        let Ok(mut visit) = self.visit.try_lock() else {
+            self.peer_missed.store(true, Release);
+            return None;
+        };
+        if key == 0 || visit.key != key || visit.closing {
+            return None;
+        }
+        if self.peer_missed.swap(false, AcqRel) {
+            visit.peer.clear();
+        }
+        let result = action(&mut visit.peer);
+        if self.peer_missed.load(Acquire) {
+            visit.peer.clear();
+            return None;
+        }
+        Some(result)
+    }
+
     fn register(&self, object: usize, cell: &AtomicUsize) {
         if object == 0
             || !self.producer.load(Acquire)
@@ -268,6 +331,8 @@ impl Jobs {
 
 #[path = "rating/live.rs"]
 mod live;
+#[path = "rating/peer.rs"]
+mod peer;
 #[cfg(target_os = "switch")]
 pub(super) use live::OrdinaryRatings;
 #[cfg(target_os = "switch")]
@@ -465,6 +530,56 @@ mod tests {
         assert!(!valid(node + 0x68, 77, 123, 2, object));
         assert!(!valid(node + 0x60, 77, 123, 1, object));
         std::hint::black_box((head, closure));
+    }
+
+    #[test]
+    fn mirror_fighters_are_disambiguated_by_station_and_private_input_words() {
+        #[repr(align(8))]
+        struct Rows([u8; 0xb0 * 8]);
+        let mut rows = Rows([0xff; 0xb0 * 8]);
+        let mut slot = [0; RECORD_SIZE];
+        slot[8..20].copy_from_slice(b"abcdefghijkl");
+        let fighter = 23_u64;
+        let row = |table: &mut Rows, lane: usize, station: u8, place: i32| {
+            let r = &mut table.0[lane * 0xb0..][..0xb0];
+            r[0] = station;
+            r[4..8].copy_from_slice(&place.to_le_bytes());
+            r[8..16].copy_from_slice(&fighter.to_le_bytes());
+            for (n, word) in slot[8..20].as_chunks::<4>().0.iter().enumerate() {
+                r[0x60 + n * 8..0x64 + n * 8].copy_from_slice(word);
+            }
+        };
+        row(&mut rows, 0, 9, 1);
+        row(&mut rows, 1, 6, 0);
+        let inspect =
+            |table: &Rows, key| unsafe { scored_lanes(table.0.as_ptr() as usize, 6, key, &slot) };
+        assert_eq!(inspect(&rows, fighter), Some((1, 0)));
+        assert!(inspect(&rows, fighter + 1).is_none());
+        rows.0[0xb0 + 0x68] ^= 1;
+        assert!(inspect(&rows, fighter).is_none());
+        row(&mut rows, 1, 6, 0);
+        row(&mut rows, 2, 4, 2);
+        assert!(inspect(&rows, fighter).is_none());
+        rows.0[2 * 0xb0] = 0xff;
+        rows.0[0] = 6;
+        assert!(inspect(&rows, fighter).is_none());
+    }
+
+    #[test]
+    fn missed_peer_event_never_grants_the_old_result() {
+        let jobs = Jobs::new();
+        jobs.claim(8, || Ok(())).unwrap();
+        let result = jobs.with_peer(8, |_| {
+            assert!(jobs.with_peer(8, |_| panic!("nested event")).is_none());
+            true
+        });
+        assert!(result.is_none());
+        assert!(jobs.with_peer(7, |_| panic!("stale generation")).is_none());
+        jobs.retire(8, || Ok(())).unwrap();
+        assert!(jobs.with_peer(8, |_| panic!("retired result")).is_none());
+        assert!(jobs
+            .with_peer(0, |_| panic!("no service selected"))
+            .is_none());
     }
 
     #[test]

@@ -196,6 +196,7 @@ unsafe fn ssc_rating_delete(closure: usize) {
 /// Only the scored placement call supplies these live calculator outputs. Its
 /// predictive sibling and the independent slot-copy caller use the same writer.
 struct ScoredFrame {
+    manager: usize,
     fighter: u64,
     words: [u8; 12],
 }
@@ -224,7 +225,45 @@ unsafe fn scored_frame(
     {
         *out = unsafe { ((frame - offset) as *const u32).read() }.to_le_bytes();
     }
-    Some(ScoredFrame { fighter, words })
+    // Parent X19 was the manager passed at +16ac3c4. Its callee saved X19 at FP-8.
+    let manager = unsafe { load(frame - 8, 0) };
+    if manager == 0 || manager != unsafe { load(load(load(text, 0x52c4c58), 8), 0x88) } {
+        return None;
+    }
+    Some(ScoredFrame {
+        manager,
+        fighter,
+        words,
+    })
+}
+
+// Losing an event under contention invalidates the old observations. Neither a
+// receiver nor a result producer waits for another game thread.
+pub(super) fn with_peer<R>(action: impl FnOnce(&mut peer::PeerWitness) -> R) -> Option<R> {
+    let ServiceScope::Private(bound) = super::super::service_scope() else {
+        return None;
+    };
+    JOBS.with_peer(stamp(bound), action)
+}
+
+// Resolve the calculator's own station through its genuine station-key lookup.
+// The eight output lanes contain the station identity, fighter and three inputs.
+unsafe fn solo_lanes(
+    text: usize,
+    result: &ScoredFrame,
+    slot: &[u8; RECORD_SIZE],
+) -> Option<(u8, u8)> {
+    let local_key = unsafe { load(result.manager, 0x9ff8) };
+    if local_key == 0 {
+        return None;
+    }
+    let lookup: unsafe extern "C" fn(usize, usize) -> u32 =
+        unsafe { std::mem::transmute(text + 0x16f6340) };
+    let local = unsafe { lookup(result.manager + 0xa010, local_key) };
+    if local >= 16 {
+        return None;
+    }
+    unsafe { super::scored_lanes(text + 0x5313f08, local, result.fighter, slot) }
 }
 
 unsafe fn private_record(
@@ -249,9 +288,20 @@ unsafe fn private_record(
         return None;
     }
     let slot = unsafe { &*((owner + 0xc0 + index * RECORD_SIZE) as *const [u8; RECORD_SIZE]) };
-    // The scored stack proves the calculation, but cannot identify who supplied the peer lane.
-    let _scored_output = scored.filter(|out| out.fighter == fighter && out.words == record[8..20]);
-    super::from_private_record(visit, slot, record, None)
+    let calculated = scored.and_then(|out| {
+        if slot[8..20] == record[8..20] || out.fighter != fighter || out.words != record[8..20] {
+            return None;
+        }
+        let (own, other) = unsafe { solo_lanes(base(), &out, slot) }?;
+        with_peer(|witness| peer::qualified_result(witness, out.manager, own, other))?.then_some(
+            CalculatedRating {
+                visit,
+                fighter,
+                words: out.words,
+            },
+        )
+    });
+    super::from_private_record(visit, slot, record, calculated)
 }
 
 #[unsafe(no_mangle)]
@@ -313,6 +363,7 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
     *INSTALLED.get_or_init(|| {
         if !super::super::PRIVATE_BOOT.load(Acquire)
             || !super::super::save_native::windows_match(WINDOWS)
+            || !super::super::save_native::windows_match(peer::WINDOWS)
         {
             return false;
         }
@@ -336,6 +387,7 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
         }
         ORIGINAL_UPDATE.store(original as usize, Release);
         super::live::install();
+        peer::install();
         skyline::install_hooks!(
             ssc_rating_birth,
             ssc_rating_read,
@@ -369,6 +421,11 @@ const WINDOWS: &[(usize, u32)] = &[
     (0x22de438, 0xb8ccc1c4),
     (0x16ff330, 0x04517709),
     (0x16aa370, 0x7d08e758),
+    (0x16aa420, 0x07bc7004),
+    (0x16f6340, 0x4e7119ff),
+    (0x169dcf4, 0x899b7a96),
+    (0x17a567c, 0x75e24e30),
+    (0x17a56c8, 0x805d09ad),
     (0x16aa590, 0xdfd31206),
     (0x16aa5ac, 0x58eccf3f),
     (0x16ac3a8, 0x4b6b68de),
