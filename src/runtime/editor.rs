@@ -228,6 +228,7 @@ impl Editor {
             let bound = qp::preparing_service(u64::from(generation)).ok_or("Online selection closed")?;
             let open = match bound.service {
                 qp::ServiceId::Internal => qp::Entry::open(generation, qp::opensmash),
+                // restriction: INTERNAL-ONLINE
                 qp::ServiceId::EdenNso => return Err("Eden NSO admission unavailable"),
                 qp::ServiceId::Nintendo => return Err("Private service selection closed"),
                 qp::ServiceId::OpenSmash => {

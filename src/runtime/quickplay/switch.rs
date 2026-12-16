@@ -54,6 +54,7 @@ impl Change {
         let from = destination().ok_or("Previous private save has not retired")?;
         let stock_exit = from == ServiceId::Nintendo;
         if stock_exit && (!teardown_native::install() || !teardown::request_stock(generation)) {
+            // restriction: INTERNAL-ONLINE
             return Err("Native Online retirement unavailable");
         }
         Ok(Self { from, generation, stock_exit })
