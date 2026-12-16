@@ -47,6 +47,7 @@ impl Seat {
         })
     }
 
+    #[cfg(any(test, target_os = "switch"))]
     pub(crate) fn retire(&self) {
         self.retired.store(true, std::sync::atomic::Ordering::Release);
     }

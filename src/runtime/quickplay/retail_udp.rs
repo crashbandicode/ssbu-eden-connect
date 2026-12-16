@@ -580,19 +580,18 @@ unsafe extern "C" fn sdk_resolve(
         return 8;
     }
     let origin = (node as usize).checked_sub(retail.base);
-    let address = if let ServiceScope::Private(bound) = scope
-        && bound.service == ServiceId::EdenNso
-    {
-        // Both the qualified title literal and its declared role must match.
-        let role = match origin {
-            Some(PRIMARY_NAT_NAME) => Role::NatPrimary,
-            Some(ALTERNATE_NAT_NAME) => Role::NatSecondary,
-            _ => return 8,
-        };
-        let Ok(name) = unsafe { CStr::from_ptr(node) }.to_str() else { return 8 };
-        super::account::companion_address(bound, role, name)
-    } else {
-        match origin {
+    let address = match scope {
+        ServiceScope::Private(bound) if bound.service == ServiceId::EdenNso => {
+            // Both the qualified title literal and its declared role must match.
+            let role = match origin {
+                Some(PRIMARY_NAT_NAME) => Role::NatPrimary,
+                Some(ALTERNATE_NAT_NAME) => Role::NatSecondary,
+                _ => return 8,
+            };
+            let Ok(name) = unsafe { CStr::from_ptr(node) }.to_str() else { return 8 };
+            super::account::companion_address(bound, role, name)
+        }
+        _ => match origin {
             Some(PRIMARY_NAT_NAME) => Some(crate::relay::quickplay::GAME_SERVICE),
             Some(ALTERNATE_NAT_NAME) => Some(Ipv4Addr::new(10, 13, 255, 254)),
             _ => unsafe { CStr::from_ptr(node) }
@@ -601,7 +600,7 @@ unsafe extern "C" fn sdk_resolve(
                 .filter(|host| host.len() <= 15)
                 .and_then(|host| host.parse::<Ipv4Addr>().ok())
                 .filter(|ip| crate::relay::relay_address(*ip)),
-        }
+        },
     };
     let Some(address) = address else { return 8 };
     let mut text = [0u8; 16];
