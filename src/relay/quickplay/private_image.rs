@@ -84,10 +84,11 @@ impl Binding {
 }
 
 fn read_header(live: &Path) -> io::Result<Option<(File, Header)>> {
-    let mut f = match File::open(live) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        result => result?,
-    };
+    // Switch read-only open reports Other for a missing entry. Metadata distinguishes absence.
+    if !live.try_exists()? {
+        return Ok(None);
+    }
+    let mut f = File::open(live)?;
     let mut header = [0; 72];
     if f.metadata()?.len() != (header.len() + IMAGE_SIZE) as u64 {
         return Err(invalid());
