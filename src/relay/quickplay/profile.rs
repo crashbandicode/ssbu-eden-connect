@@ -153,9 +153,9 @@ mod tests {
     fn cold_recovery_requires_positive_evidence_and_returns_to_stock_only_on_success() {
         assert_eq!(Boot::Ordinary.after_restart(|| panic!("ordinary boot opened private storage")),
                    Boot::Ordinary);
-        assert_eq!(Boot::Interrupted.after_restart(|| Ok(())).before_selection(), OnlineMode::Nintendo);
-        assert_eq!(Boot::Interrupted.after_restart(|| Err(std::io::ErrorKind::InvalidData.into()))
-                   .before_selection(), OnlineMode::Closed);
+        assert!(Boot::Interrupted.after_restart(|| Ok(())).before_selection() == OnlineMode::Nintendo);
+        assert!(Boot::Interrupted.after_restart(|| Err(std::io::ErrorKind::InvalidData.into()))
+                   .before_selection() == OnlineMode::Closed);
     }
 
     #[test]

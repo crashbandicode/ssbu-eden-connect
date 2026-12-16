@@ -290,7 +290,13 @@ impl Editor {
                 let key = self.online.take().unwrap().owner();
                 super::quickplay::teardown::retired(key);
             }
-            match change.advance() {
+            use super::quickplay::{switch, ServiceId};
+            match change.advance(|id| match id {
+                ServiceId::Nintendo => Ok(true),
+                ServiceId::OpenSmash => self.trial.regional_configured(),
+                ServiceId::Internal => super::entry_exists(crate::relay::quickplay::developer::SETTINGS),
+                ServiceId::EdenNso => Ok(switch::eden_nso_available()),
+            }) {
                 Ok(None) => return,
                 Ok(Some(id)) => {
                     self.switching = None;
@@ -349,19 +355,9 @@ impl Editor {
         }
         match action {
             n if n == Action::NextService as u8 => {
-                use super::quickplay::{switch, ServiceId};
-                let result = switch::Change::begin(generation, |id| match id {
-                    ServiceId::Nintendo => Ok(true),
-                    ServiceId::OpenSmash => self.trial.regional_configured(),
-                    ServiceId::Internal => super::entry_exists(crate::relay::quickplay::developer::SETTINGS),
-                    // The LAN fixture's process-scoped route needs positive visit qualification.
-                    ServiceId::EdenNso => Ok(switch::eden_nso_available()),
-                });
-                match result {
-                    Ok(Some(change)) => {
-                        self.switching = Some(change);
-                    }
-                    Ok(None) => (),
+                use super::quickplay::switch;
+                match switch::Change::begin(generation) {
+                    Ok(change) => self.switching = Some(change),
                     Err(reason) => { switch::reject(); self.publish(reason); }
                 }
             }
