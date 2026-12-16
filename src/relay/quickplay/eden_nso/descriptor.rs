@@ -68,7 +68,18 @@ impl Descriptor {
         let country: [u8; 2] = string(required(seat, "country")?)?.as_bytes()
             .try_into().map_err(|_| invalid())?;
         if !country.iter().all(u8::is_ascii_uppercase) { return Err(invalid()); }
-        Ok(Self { routes: Routes::new(owner, destinations.into(), peers.into())?, number, country })
+        let encoded = string(required(input, "leaf_sha256")?)?;
+        if encoded.len() != 64 || !encoded.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+        let mut digest = [0; 32];
+        for (out, pair) in digest.iter_mut().zip(encoded.as_bytes().chunks_exact(2)) {
+            *out = u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| invalid())?, 16)
+                .map_err(|_| invalid())?;
+        }
+        let mut routes = Routes::new(owner, destinations.into(), peers.into())?;
+        routes.leaf_digest = Some(digest);
+        Ok(Self { routes, number, country })
     }
 }
 
@@ -87,12 +98,24 @@ mod tests {
             write!(rows, r#"{{"role":"{role}","name":"{role}.example","guest_port":{},"listener":{{"address":"{}","port":{}}}{tls}}}"#,
                 i+1, Ipv4Addr::new(10, 0, 0, 1), i+8).unwrap();
         }
-        let source = format!(r#"{{"schema_version":1,"service":"eden-nso","trust_anchor":"{PUBLIC_CA}","destinations":[{rows}],"seat":{{"country":"US","number":1,"login_name":"1"}}}}"#);
+        let pin = "ab".repeat(32);
+        let source = format!(r#"{{"schema_version":1,"service":"eden-nso","trust_anchor":"{PUBLIC_CA}","leaf_sha256":"{pin}","destinations":[{rows}],"seat":{{"country":"US","number":1,"login_name":"1"}}}}"#);
         let parsed = Descriptor::parse(owner, source.as_bytes()).unwrap();
         assert_eq!(parsed.number, NonZeroU32::MIN);
         assert_eq!(parsed.country, *b"US");
         assert_eq!(parsed.routes.owner, owner);
+        assert_eq!(parsed.routes.leaf_digest, Some([0xab; 32]));
+        let addr = parsed.routes.entries[0].listener;
+        let admitted = parsed.routes.verify_roles(std::sync::Arc::from(&b"CA"[..]), || Some(owner), |_, _| Ok(())).unwrap();
+        assert_eq!(admitted.leaf_digest(owner, addr), Some([0xab; 32]));
+        let mut fqdn = [0; 256];
+        assert!(admitted.resolve_fqdn(owner, "AUTH.EXAMPLE.", &mut fqdn));
+        assert_eq!(std::ffi::CStr::from_bytes_until_nul(&fqdn).unwrap().to_bytes(), b"Auth.example");
+        assert!(!admitted.resolve_fqdn(owner, "other.example", &mut fqdn));
+        assert!(!admitted.resolve_fqdn(owner, "Auth.example", &mut fqdn[..3]));
         for change in [
+            source.replace(&pin, "ab"),
+            source.replace("leaf_sha256", "absent"),
             source.replace(PUBLIC_CA, "../outside.pem"),
             source.replace(r#""country":"US""#, r#""country":"US","token":false"#),
             source.replace(r#""login_name":"1""#, r#""login_name":"01""#),

@@ -20,6 +20,7 @@ impl Routes {
         if !super::retail_tcp::fixed_names::install() {
             return Err(io::ErrorKind::Unsupported.into());
         }
+        let digest = self.leaf_pin().ok_or(io::ErrorKind::InvalidData)?;
         self.verify_roles(std::sync::Arc::from(ca_pem), current, |endpoint, ca| {
             let server = endpoint
                 .tls_name
@@ -29,6 +30,7 @@ impl Routes {
                 endpoint.listener,
                 server,
                 ca,
+                &digest,
                 check,
             )
         })

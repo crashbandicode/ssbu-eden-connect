@@ -3,6 +3,11 @@
 pub(super) mod recovery_fd;
 pub(super) mod fixed_names;
 mod fixed_tls;
+use fixed_tls::Resource;
+
+pub(super) fn fixed_drained(bound: BoundService) -> bool {
+    WEBSOCKETS.drained(bound) && fixed_tls::drained(bound)
+}
 mod websockets;
 
 use super::{account::Scope, native_scope, service_scope, tcp_boundary, BoundService, ServiceScope};
@@ -75,7 +80,7 @@ unsafe extern "C" {
 // both WebSocket URIs from the same scheme.
 #[skyline::hook(offset=0x2492c8, inline)]
 unsafe fn use_auth_url(ctx: &mut InlineCtx) {
-    if mock_service() {
+    if mock_service() || fixed_names::selected().is_some() {
         ctx.registers[5].set_x(0);
     }
 }
@@ -295,6 +300,7 @@ unsafe extern "C" fn curl_connect(
         let Some(object) = WEBSOCKETS.object(thread) else { return fail(107) };
         let Some(dest) = (unsafe { fixed_stream(bound, object as *mut u8, Some(target)) }) else { return fail(13) };
         if super::TEARDOWN.draining() || service_scope() != ServiceScope::Private(bound) { return fail(107); }
+        if !fixed_tls::track(bound, client, Resource::Socket(fd)) { return fail(107); }
         let native = super::super::native(dest);
         return unsafe { (retail.curl_connect)(fd, &native, length) };
     }

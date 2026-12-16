@@ -35,6 +35,7 @@ pub struct Destination {
 }
 
 pub struct Routes {
+    leaf_digest: Option<[u8; 32]>,
     owner: BoundService,
     entries: Box<[Destination]>,
     allowed_peers: Box<[Ipv4Addr]>,
@@ -137,6 +138,7 @@ impl Routes {
             }
         }
         Ok(Self {
+            leaf_digest: None,
             owner,
             entries,
             allowed_peers,
@@ -186,6 +188,9 @@ pub struct Admitted {
 
 impl Routes {
     #[cfg(target_os = "switch")]
+    pub(crate) fn leaf_pin(&self) -> Option<[u8; 32]> { self.leaf_digest }
+
+    #[cfg(target_os = "switch")]
     pub(crate) fn owner(&self) -> BoundService {
         self.owner
     }
@@ -231,6 +236,12 @@ impl Admitted {
         self.routes.entries.iter().find(|e| e.role == Role::Auth).map(|e| e.listener)
     }
 
+    pub(crate) fn leaf_digest(&self, current: BoundService, peer: SocketAddrV4) -> Option<[u8; 32]> {
+        (self.owner() == current && self.routes.entries.iter()
+            .any(|role| role.role.stream() && role.listener == peer))
+            .then_some(self.routes.leaf_digest).flatten()
+    }
+
     /// Both the pre-entry handshakes and the title callback use these same
     /// public CA bytes. An admitted stream requires the connected peer tuple.
     pub fn stream_anchor(&self, current: BoundService, peer: SocketAddrV4) -> Option<std::sync::Arc<[u8]>> {
@@ -252,6 +263,17 @@ impl Admitted {
 
     pub fn resolve(&self, current: BoundService, name: &str) -> Option<Ipv4Addr> {
         self.routes.resolve(current, name)
+    }
+
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn resolve_fqdn(&self, current: BoundService, query: &str, output: &mut [u8]) -> bool {
+        let Some(entry) = self.routes.entries.iter().find(|e| self.owner() == current && matches_name(query, &e.name))
+            else { return false };
+        let name = dns_name(&entry.name).as_bytes();
+        let Some(out) = output.get_mut(..=name.len()) else { return false };
+        out[..name.len()].copy_from_slice(name);
+        out[name.len()] = 0;
+        true
     }
 
     pub fn resolve_role(&self, current: BoundService, role: Role, name: &str) -> Option<Ipv4Addr> {

@@ -49,6 +49,9 @@ unsafe extern "C" {
     fn io_mode(c: *mut Connection, mode: u32) -> u32;
     #[link_name = "_ZN2nn3ssl10Connection11DoHandshakeEv"]
     fn handshake(c: *mut Connection) -> u32;
+    #[link_name = "_ZN2nn3ssl10Connection11DoHandshakeEPjS2_Pcj"]
+    fn handshake_certificate(c: *mut Connection, size: *mut u32, count: *mut u32,
+        buffer: *mut u8, capacity: u32) -> u32;
     #[link_name = "_ZN2nn3ssl10Connection4ReadEPcPij"]
     fn read(c: *mut Connection, buf: *mut u8, count: *mut i32, len: u32) -> u32;
     #[link_name = "_ZN2nn3ssl10Connection5WriteEPKcPij"]
@@ -507,20 +510,58 @@ fn with_connection<T>(
     run(&mut session.conn)
 }
 
+// The SDK also trusts its process certificate store. A successful mask-7
+// handshake must present the fixed receiver's provisioned public leaf.
+unsafe fn pinned_handshake(connection: *mut Connection, buffer: &mut [u8], pin: &[u8; 32],
+    size: &mut u32, count: &mut u32) -> u32 {
+    *size = 0;
+    *count = 0;
+    let rc = unsafe { handshake_certificate(connection, size, count, buffer.as_mut_ptr(), buffer.len() as u32) };
+    if rc != 0 { return rc; }
+    if *count == 1 && buffer.get(..*size as usize).is_some_and(|der|
+        !der.is_empty() && crate::https::store::digest(der) == *pin) {
+        return 0;
+    }
+    *size = 0;
+    *count = 0;
+    0xbca7b
+}
+
+/// Retail's bound-buffer shim reads the pointer at +24 and capacity at +32.
+/// Preserve its returned certificate when the title supplied a buffer. A title
+/// that requested no certificate retains its empty outputs.
+pub(in crate::runtime) unsafe fn retail_pinned_handshake(conn: *mut std::ffi::c_void,
+    size: *mut u32, count: *mut u32, pin: &[u8; 32]) -> u32 {
+    if conn.is_null() || size.is_null() || count.is_null() { return 0xbca7b; }
+    let storage = conn.cast::<u8>();
+    let pointer = unsafe { storage.add(24).cast::<*mut u8>().read() };
+    let capacity = unsafe { storage.add(32).cast::<u32>().read() };
+    if !pointer.is_null() && capacity != 0 {
+        let buffer = unsafe { std::slice::from_raw_parts_mut(pointer, capacity as usize) };
+        return unsafe { pinned_handshake(conn.cast(), buffer, pin, &mut *size, &mut *count) };
+    }
+    unsafe { *size = 0; *count = 0; }
+    let mut buffer = vec![0; crate::https::BODY_LIMIT];
+    unsafe { pinned_handshake(conn.cast(), &mut buffer, pin, &mut 0, &mut 0) }
+}
+
 /// Editor-side pre-entry handshake. The numeric target and verification name
 /// are read from the same provisioned role. No resolver or application write.
 pub(in crate::runtime) fn verify_companion(
     target: SocketAddrV4,
     name: &CStr,
     pem_ca: &[u8],
+    pin: &[u8; 32],
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     let fd = connect_tcp(target, &check)?;
     check()?;
+    if peer_addr(fd.0)? != target { return Err(io::ErrorKind::PermissionDenied.into()); }
     with_connection(&fd, name, Some(pem_ca), |connection| {
+        let mut buffer = vec![0; crate::https::BODY_LIMIT];
         loop {
             check()?;
-            let result = unsafe { handshake(connection) };
+            let result = unsafe { pinned_handshake(connection, &mut buffer, pin, &mut 0, &mut 0) };
             if result != 0x1987b {
                 sdk(result)?;
                 return check();

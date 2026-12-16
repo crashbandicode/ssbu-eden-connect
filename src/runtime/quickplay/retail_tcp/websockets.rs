@@ -56,6 +56,10 @@ impl WebSockets {
         false
     }
 
+    pub(super) fn drained(&self, bound: BoundService) -> bool {
+        self.0.iter().all(|slot| slot.object.load(Acquire) == 0 || slot.key.load(Acquire) != bound.key())
+    }
+
     pub(super) fn failed_start(&self, object: usize) {
         if object != 0 {
             for slot in &self.0 {
@@ -178,6 +182,7 @@ mod tests {
         let visit = bound(ServiceId::EdenNso, 3);
         assert!(ServiceKey::new(visit).fixed());
         assert!(jobs.schedule(8, visit));
+        assert!(!jobs.drained(visit));
         assert!(jobs.run(8, 10, 80, || ServiceScope::Private(visit), || {
             assert_eq!(jobs.object(10), Some(8));
             jobs.create_connection(10, 32, 40);
@@ -190,6 +195,7 @@ mod tests {
             assert!(!jobs.owns_connection(10, 40) && !jobs.owns_connection(10, 48));
         }));
         assert!(!jobs.owns_connection(10, 40));
+        assert!(jobs.drained(visit));
     }
 
     #[test]

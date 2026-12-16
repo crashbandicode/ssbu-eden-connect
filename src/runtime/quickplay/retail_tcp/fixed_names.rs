@@ -5,6 +5,30 @@ use crate::runtime::quickplay::{account, ServiceId};
 use skyline::hooks::{getRegionAddress, Region};
 use std::{ffi::CStr, net::Ipv4Addr, sync::OnceLock};
 
+const NSD: crate::imports::Import = crate::imports::Import {
+    plt: 0x39c0540, slot: 0x529f180, symbol: c"_ZN2nn3nsd9ResolveExEPNS0_4FqdnERKS1_",
+};
+type ResolveFqdn = unsafe extern "C" fn(*mut u8, *const u8) -> u32;
+static ORIGINAL_NSD: OnceLock<ResolveFqdn> = OnceLock::new();
+
+unsafe extern "C" fn nsd(out: *mut u8, input: *const u8) -> u32 {
+    if super::super::destination() != Some(ServiceId::EdenNso) {
+        return ORIGINAL_NSD.get().map_or(1, |original| unsafe { original(out, input) });
+    }
+    if out.is_null() || input.is_null() { return 1; }
+    // Fqdn is the SDK's 256-byte input/output. Copy through a local array so
+    // the input and output may alias without invalidating the caller's query.
+    let mut mapped = [0u8; 256];
+    let input = unsafe { std::slice::from_raw_parts(input, 256) };
+    let found = CStr::from_bytes_until_nul(input).ok().and_then(|c| c.to_str().ok())
+        .and_then(|query| {
+            let bound = selected()?;
+            account::with_companion(bound, |visit| visit.resolve_fqdn(bound, query, &mut mapped).then_some(()))
+        }).is_some();
+    unsafe { std::ptr::copy_nonoverlapping(mapped.as_ptr(), out, mapped.len()) };
+    u32::from(!found)
+}
+
 pub(super) fn selected() -> Option<BoundService> {
     match service_scope() {
         ServiceScope::Private(bound) if bound.service == ServiceId::EdenNso => Some(bound),
@@ -136,6 +160,11 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
                 return false;
             }
         }
+        let Ok((sdk, previous)) = crate::imports::qualify(&NSD) else { return false };
+        if ORIGINAL_NSD.set(unsafe { std::mem::transmute::<usize, ResolveFqdn>(sdk) }).is_err()
+            || unsafe { ((base + NSD.slot) as *const usize).read_volatile() } != previous
+            || skyline::patching::Patch::in_text(NSD.slot).data(nsd as *const () as usize).is_err()
+        { return false; }
         if !super::fixed_tls::install(base) {
             return false;
         }
