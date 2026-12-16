@@ -37,27 +37,55 @@ pub(super) enum Resource { Socket(i32), Context(usize), Connection(usize) }
 
 // The runnable may return before native curl cleans up its socket and TLS
 // objects. Only success from the original close/destroy removes that object.
-static LIVE: std::sync::Mutex<Vec<(BoundService, usize, Resource)>> = std::sync::Mutex::new(Vec::new());
+// Four native WebSocket runnables each use a socket, context and connection.
+const RESOURCE_SLOTS: usize = 4 * 3;
+const FREE: u8 = 0;
+const LIVE: u8 = 1;
+const CLOSING: u8 = 2;
+use std::sync::atomic::{AtomicU8, Ordering::{Acquire, Release}};
+static STATES: [AtomicU8; RESOURCE_SLOTS] = [const { AtomicU8::new(FREE) }; RESOURCE_SLOTS];
+type ResourceOwner = (BoundService, usize, Resource);
+static OWNERS: std::sync::Mutex<[Option<ResourceOwner>; RESOURCE_SLOTS]> =
+    std::sync::Mutex::new([None; RESOURCE_SLOTS]);
 
 pub(super) fn track(bound: BoundService, client: usize, resource: Resource) -> bool {
-    let Ok(mut live) = LIVE.lock() else { return false };
-    if let Some((old, job, _)) = live.iter().find(|(_, _, r)| *r == resource) {
-        return *old == bound && *job == client;
+    let Ok(mut owners) = OWNERS.try_lock() else { return false };
+    let mut empty = None;
+    for (i, owner) in owners.iter().enumerate() {
+        let state = STATES[i].load(Acquire);
+        if state == FREE {
+            empty.get_or_insert(i);
+        } else if let Some((old, job, id)) = owner {
+            if *id == resource { return state == LIVE && (*old, *job) == (bound, client); }
+        }
     }
-    live.push((bound, client, resource));
+    let Some(i) = empty else { return false };
+    owners[i] = Some((bound, client, resource));
+    STATES[i].store(LIVE, Release);
     true
 }
-pub(super) fn owner(resource: Resource) -> Option<BoundService> {
-    LIVE.lock().unwrap_or_else(|e| e.into_inner()).iter()
-        .find_map(|(owner, _, r)| (*r == resource).then_some(*owner))
-}
-pub(super) fn closed(bound: Option<BoundService>, resource: Resource) {
-    if let Some(owner) = bound {
-        LIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|(b, _, r)| *b != owner || *r != resource);
+
+// Reserve through the SDK call. Completion needs only the stable slot index.
+pub(super) fn begin_close(resource: Resource) -> Result<Option<usize>, ()> {
+    if STATES.iter().all(|state| state.load(Acquire) == FREE) { return Ok(None); }
+    let owners = OWNERS.try_lock().map_err(|_| ())?;
+    for (i, owner) in owners.iter().enumerate() {
+        let state = STATES[i].load(Acquire);
+        if state == FREE || !owner.is_some_and(|(_, _, id)| id == resource) { continue; }
+        if state != LIVE { return Err(()); }
+        STATES[i].store(CLOSING, Release);
+        return Ok(Some(i));
     }
+    Ok(None)
 }
+
+pub(super) fn finish_close(slot: Option<usize>, success: bool) {
+    if let Some(i) = slot { STATES[i].store(if success { FREE } else { LIVE }, Release); }
+}
+
 pub(super) fn drained(bound: BoundService) -> bool {
-    LIVE.try_lock().is_ok_and(|items| items.iter().all(|(owner, _, _)| *owner != bound))
+    OWNERS.try_lock().is_ok_and(|owners| owners.iter().enumerate().all(|(i, owner)|
+        STATES[i].load(Acquire) == FREE || !owner.is_some_and(|(b, _, _)| b == bound)))
 }
 
 type Destroy = unsafe extern "C" fn(*mut c_void) -> u32;
@@ -67,9 +95,9 @@ static ORIGINAL_DESTROY_CONNECTION: OnceLock<Destroy> = OnceLock::new();
 unsafe fn destroy(original: &OnceLock<Destroy>, pointer: *mut c_void, resource: Resource) -> u32 {
     let Some(call) = original.get() else { return SSL_ERROR };
     if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { call(pointer) }; }
-    let ticket = owner(resource);
+    let Ok(ticket) = begin_close(resource) else { return SSL_ERROR };
     let result = unsafe { call(pointer) };
-    if result == 0 { closed(ticket, resource); }
+    finish_close(ticket, result == 0);
     result
 }
 unsafe extern "C" fn destroy_context(ctx: *mut c_void) -> u32 {
@@ -290,6 +318,7 @@ unsafe fn handshake_result(ctx: &mut InlineCtx) {
 }
 
 pub(super) fn install(base: usize) -> bool {
+    if OWNERS.lock().is_err() { return false; }
     for (import, original, hook) in [
         (&DESTROY_CTX, &ORIGINAL_DESTROY_CONTEXT, destroy_context as Destroy),
         (&DESTROY_CONN, &ORIGINAL_DESTROY_CONNECTION, destroy_connection as Destroy),

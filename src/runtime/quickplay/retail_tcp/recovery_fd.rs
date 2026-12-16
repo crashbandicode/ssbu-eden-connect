@@ -236,6 +236,10 @@ mod native {
         let Some(retail) = super::super::RETAIL.get() else { return super::super::fail(107) };
         let Some(original) = retail.curl_close else { return super::super::fail(107) };
         if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { original(fd) }; }
+        let resource = super::super::fixed_tls::Resource::Socket(fd);
+        let Ok(fixed) = super::super::fixed_tls::begin_close(resource) else {
+            return super::super::fail(11);
+        };
         let frame = if caller == retail.base + 0x36ac { frame } else { 0 };
         let ticket = WITNESS.observe(|entry| {
             if entry.old.fd != fd { return None; }
@@ -243,10 +247,8 @@ mod native {
             entry.closing(fd, frame).then_some((entry.old.key, frame))
         }).flatten();
 
-        let resource = super::super::fixed_tls::Resource::Socket(fd);
-        let fixed = super::super::fixed_tls::owner(resource);
         let result = unsafe { original(fd) };
-        if result == 0 { super::super::fixed_tls::closed(fixed, resource); }
+        super::super::fixed_tls::finish_close(fixed, result == 0);
         if let Some((key, frame)) = ticket {
             WITNESS.observe(|entry| {
                 if entry.old.key == key { entry.close_returned(frame, result); }
