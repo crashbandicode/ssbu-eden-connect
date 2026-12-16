@@ -41,7 +41,7 @@ pub(in crate::runtime::quickplay) fn retire(key: u64) -> io::Result<()> {
 }
 
 #[skyline::hook(offset = 0x1703304, inline)]
-unsafe fn rating_birth(ctx: &InlineCtx) {
+unsafe fn ssc_rating_birth(ctx: &InlineCtx) {
     let owner = ctx.registers[20].x() as usize;
     if owner == 0 || BIRTH.compare_exchange(0, owner, AcqRel, Acquire).is_err() {
         JOBS.fault.store(true, Release);
@@ -57,7 +57,7 @@ fn start(owner: usize) -> bool {
 }
 
 #[skyline::hook(offset = 0x1703b70)]
-unsafe fn rating_read(owner: usize) -> u32 {
+unsafe fn ssc_rating_read(owner: usize) -> u32 {
     if !start(owner) {
         return 0;
     }
@@ -71,7 +71,7 @@ unsafe fn rating_read(owner: usize) -> u32 {
 }
 
 #[skyline::hook(offset = 0x1704114, inline)]
-unsafe fn rating_destination(ctx: &InlineCtx) {
+unsafe fn ssc_rating_destination(ctx: &InlineCtx) {
     // STR X9,[X8,#118] publishes this owner's roster to the JobRating state.
     if ctx.registers[9].x() as usize != BIRTH.load(Acquire) + 0xc0 {
         JOBS.fault.store(true, Release);
@@ -80,7 +80,7 @@ unsafe fn rating_destination(ctx: &InlineCtx) {
 }
 
 #[skyline::hook(offset = 0x16ff294, inline)]
-unsafe fn rating_unbind(ctx: &InlineCtx) {
+unsafe fn ssc_rating_unbind(ctx: &InlineCtx) {
     // Native STR XZR,[X8,#118] executes before its callback returns.
     let _ = JOBS
         .destination
@@ -88,7 +88,7 @@ unsafe fn rating_unbind(ctx: &InlineCtx) {
 }
 
 #[skyline::hook(offset = 0x1703454, inline)]
-unsafe fn rating_shutdown_unbind(ctx: &InlineCtx) {
+unsafe fn ssc_rating_shutdown_unbind(ctx: &InlineCtx) {
     // The registry teardown has just cleared this same +118 destination.
     let _ = JOBS
         .destination
@@ -96,17 +96,17 @@ unsafe fn rating_shutdown_unbind(ctx: &InlineCtx) {
 }
 
 #[skyline::hook(offset = 0x17042d8, inline)]
-unsafe fn rating_read_closure(ctx: &InlineCtx) {
+unsafe fn ssc_rating_read_closure(ctx: &InlineCtx) {
     JOBS.register(ctx.registers[21].x() as usize, &JOBS.closure);
 }
 
 #[skyline::hook(offset = 0x170475c, inline)]
-unsafe fn rating_update_closure(ctx: &InlineCtx) {
+unsafe fn ssc_rating_update_closure(ctx: &InlineCtx) {
     JOBS.register(ctx.registers[22].x() as usize, &JOBS.closure);
 }
 
 #[skyline::hook(offset = 0x16ff100)]
-unsafe fn rating_completion(owner: usize, job: u32, status: u32) -> usize {
+unsafe fn ssc_rating_completion(owner: usize, job: u32, status: u32) -> usize {
     // The native callback clears the CURRENT context. Retain the visit across
     // its real return, even if the worker releases the closure concurrently.
     JOBS.callbacks.fetch_add(1, AcqRel);
@@ -116,7 +116,7 @@ unsafe fn rating_completion(owner: usize, job: u32, status: u32) -> usize {
 }
 
 #[skyline::hook(offset = 0x16ff2d0)]
-unsafe fn rating_delete(closure: usize) {
+unsafe fn ssc_rating_delete(closure: usize) {
     let matches = JOBS.begin_delete(closure);
     original!()(closure);
     if matches {
@@ -147,7 +147,7 @@ unsafe fn private_record(owner: usize, record: &[u8; RECORD_SIZE]) -> Option<[u8
 }
 
 #[skyline::hook(offset = 0x1704460)]
-unsafe fn rating_update(owner: usize, record: *const [u8; RECORD_SIZE], apply: u32) -> u32 {
+unsafe fn ssc_rating_update(owner: usize, record: *const [u8; RECORD_SIZE], apply: u32) -> u32 {
     if !start(owner) {
         return 0;
     }
@@ -177,16 +177,16 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
             return false;
         }
         skyline::install_hooks!(
-            rating_birth,
-            rating_read,
-            rating_update,
-            rating_destination,
-            rating_unbind,
-            rating_shutdown_unbind,
-            rating_read_closure,
-            rating_update_closure,
-            rating_completion,
-            rating_delete
+            ssc_rating_birth,
+            ssc_rating_read,
+            ssc_rating_update,
+            ssc_rating_destination,
+            ssc_rating_unbind,
+            ssc_rating_shutdown_unbind,
+            ssc_rating_read_closure,
+            ssc_rating_update_closure,
+            ssc_rating_completion,
+            ssc_rating_delete
         );
         true
     })
