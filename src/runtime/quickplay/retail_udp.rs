@@ -589,7 +589,7 @@ unsafe extern "C" fn sdk_resolve(
                 _ => return 8,
             };
             let Ok(name) = unsafe { CStr::from_ptr(node) }.to_str() else { return 8 };
-            super::account::companion_address(bound, role, name)
+            super::account::with_companion(bound, |visit| visit.resolve_role(bound, role, name))
         }
         _ => match origin {
             Some(PRIMARY_NAT_NAME) => Some(crate::relay::quickplay::GAME_SERVICE),

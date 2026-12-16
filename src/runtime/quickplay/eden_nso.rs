@@ -16,6 +16,10 @@ impl Routes {
             }
             Ok(())
         };
+        check()?;
+        if !super::retail_tcp::fixed_names::install() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         self.verify_roles(current, |endpoint| {
             let server = endpoint
                 .tls_name

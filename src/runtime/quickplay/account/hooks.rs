@@ -472,12 +472,11 @@ pub(in crate::runtime::quickplay) fn publish_companion(verified: Admitted, seat:
     PROVIDER.publish_companion(verified, seat, || super::super::preparing_service(u64::from(bound.generation.get())))
 }
 
-pub(in crate::runtime::quickplay) fn companion_address(
+pub(in crate::runtime::quickplay) fn with_companion<T>(
     bound: crate::relay::quickplay::service::BoundService,
-    role: crate::relay::quickplay::eden_nso::Role,
-    name: &str,
-) -> Option<std::net::Ipv4Addr> {
-    PROVIDER.companion_address(bound, role, name)
+    read: impl FnOnce(&Admitted) -> Option<T>,
+) -> Option<T> {
+    PROVIDER.with_companion(bound, read)
 }
 
 pub(in crate::runtime::quickplay) fn withdraw(owner: impl Into<Owner>) {

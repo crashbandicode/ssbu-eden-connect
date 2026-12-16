@@ -205,6 +205,20 @@ pub(crate) fn admitted_fixture(owner: BoundService) -> Admitted {
 }
 
 #[test]
+fn native_stream_lookup_keeps_tls_names_ports_and_visits_separate() {
+    let owner = bound(ServiceId::EdenNso, 9);
+    let visit = admitted_fixture(owner);
+    let expected = *entries()[0].listener.ip();
+    assert_eq!(visit.stream_address(owner, "AUTH-%.EXAMPLE", None), Some(expected));
+    assert_eq!(visit.stream_address(owner, "secure.example", Some(101)), Some(expected));
+    assert_eq!(visit.stream_address(owner, &expected.to_string(), Some(100)), Some(expected));
+    assert!(visit.stream_address(owner, "secure.example", Some(100)).is_none());
+    assert!(visit.stream_address(owner, "nat1.example", None).is_none());
+    assert!(visit.stream_address(owner, "auth-lp1.example.invalid", Some(100)).is_none());
+    assert!(visit.stream_address(bound(ServiceId::EdenNso, 10), "secure.example", None).is_none());
+}
+
+#[test]
 fn pending_preflight_belongs_to_the_original_task_and_visit() {
     use std::time::{Duration, Instant};
     let current = bound(ServiceId::EdenNso, 8);

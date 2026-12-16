@@ -230,6 +230,17 @@ impl Admitted {
             .map(|entry| *entry.listener.ip())
     }
 
+    /// NEX first parses the station address without a port. curl also supplies
+    /// its requested port. Neither result is a permit to open a socket.
+    pub fn stream_address(&self, current: BoundService, host: &str, port: Option<u16>) -> Option<Ipv4Addr> {
+        if current != self.routes.owner { return None; }
+        let numeric = host.parse::<Ipv4Addr>().ok();
+        self.routes.entries.iter().find(|entry| {
+            entry.role.stream() && port.is_none_or(|port| port == entry.guest_port)
+                && (matches_name(host, &entry.name) || numeric.as_ref() == Some(entry.listener.ip()))
+        }).map(|entry| *entry.listener.ip())
+    }
+
     pub fn redirect(
         &self,
         current: BoundService,

@@ -1,6 +1,7 @@
 //! Retail NEX selects its authentication station before issuing its first TCP connect.
 //! The SDK retains its descriptor, polling, stream framing and ticket handling.
 pub(super) mod recovery_fd;
+pub(super) mod fixed_names;
 mod websockets;
 
 use super::{account::Scope, native_scope, service_scope, tcp_boundary, BoundService, ServiceScope};
@@ -73,7 +74,7 @@ unsafe extern "C" {
 // both WebSocket URIs from the same scheme.
 #[skyline::hook(offset=0x2492c8, inline)]
 unsafe fn use_auth_url(ctx: &mut InlineCtx) {
-    if matches!(native_scope(), Scope::Internal(_)) {
+    if mock_service() {
         ctx.registers[5].set_x(0);
     }
 }
@@ -83,7 +84,7 @@ unsafe fn use_auth_url(ctx: &mut InlineCtx) {
 // and port at +0x23ed98.
 #[skyline::hook(offset=0x249424, inline)]
 unsafe fn auth_url(ctx: &mut InlineCtx) {
-    if !matches!(native_scope(), Scope::Internal(_)) { return; }
+    if !mock_service() { return; }
     if let Some(retail) = RETAIL.get() {
         ctx.registers[4].set_x(retail.auth_url.as_ptr() as u64);
     }
@@ -94,7 +95,7 @@ unsafe fn auth_url(ctx: &mut InlineCtx) {
 // before any OS connection or DNS request.
 #[skyline::hook(offset=0x1f3450, inline)]
 unsafe fn station_address(ctx: &mut InlineCtx) {
-    if matches!(native_scope(), Scope::Stock) { return; }
+    if matches!(service_scope(), ServiceScope::Stock) || fixed_names::selected().is_some() { return; }
     let ptr = ctx.registers[1].x() as *const u8;
     let mut field = [0u8; 15];
     let mut count = 0;
@@ -203,6 +204,11 @@ unsafe extern "C" fn curl_resolve(
     std::ptr::null_mut()
 }
 
+fn mock_service() -> bool {
+    matches!(service_scope(), ServiceScope::Private(bound)
+        if matches!(bound.service, super::ServiceId::Internal | super::ServiceId::OpenSmash))
+}
+
 fn fail(code: i32) -> i32 {
     unsafe { set_errno(code); }
     -1
@@ -261,7 +267,9 @@ unsafe fn redirect(
     original: Connect, errno: Errno, bound: BoundService, fd: i32,
     address: *const libc::sockaddr_in, length: u32, witness: Option<(usize, usize)>,
 ) -> i32 {
-    if address.is_null() || length as usize != size_of::<libc::sockaddr_in>() { return fail(13); }
+    if !matches!(bound.service, super::ServiceId::Internal | super::ServiceId::OpenSmash)
+        || address.is_null() || length as usize != size_of::<libc::sockaddr_in>()
+    { return fail(13); }
     let dest = unsafe { address.read_unaligned() };
     if i32::from(dest.sin_family) != libc::AF_INET || dest.sin_addr.s_addr.to_ne_bytes() != GAME_SERVICE.octets() {
         return fail(13);

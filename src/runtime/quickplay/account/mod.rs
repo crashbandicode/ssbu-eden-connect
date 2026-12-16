@@ -280,10 +280,9 @@ impl Provider {
         }
     }
 
-    fn companion_address(&self, bound: BoundService, role: crate::relay::quickplay::eden_nso::Role,
-                         name: &str) -> Option<std::net::Ipv4Addr> {
+    fn with_companion<T>(&self, bound: BoundService, read: impl FnOnce(&Admitted) -> Option<T>) -> Option<T> {
         match self.access(Scope::Internal(Owner::Service(bound)), |fixture| match &fixture.cache {
-            Cache::Companion(companion) => companion.routes.resolve_role(bound, role, name)
+            Cache::Companion(companion) => read(&companion.routes)
                 .map_or(Route::Closed, Route::Fixture),
             Cache::Relay(_) => Route::Closed,
         }) {
@@ -376,7 +375,7 @@ mod hooks;
 #[cfg(target_os = "switch")]
 mod stock;
 #[cfg(target_os = "switch")]
-pub(super) use hooks::{companion_address, install, publish, publish_companion, withdraw};
+pub(super) use hooks::{with_companion, install, publish, publish_companion, withdraw};
 
 #[cfg(test)]
 mod tests {
@@ -483,8 +482,8 @@ mod tests {
         assert!(provider.companion_seat(scope).is_none());
         provider.publish_companion(admitted_fixture(bound), seat(), || Some(bound)).unwrap();
         assert_eq!(provider.utility_country(Owner::Service(bound)), Route::Fixture(*b"CA\0\0"));
-        assert!(provider.companion_address(bound, Role::NatPrimary, "nat1.example").is_some());
-        assert!(provider.companion_address(bound, Role::NatSecondary, "nat1.example").is_none());
+        assert!(provider.with_companion(bound, |visit| visit.resolve_role(bound, Role::NatPrimary, "nat1.example")).is_some());
+        assert!(provider.with_companion(bound, |visit| visit.resolve_role(bound, Role::NatSecondary, "nat1.example")).is_none());
         assert!(provider.publish_companion(admitted_fixture(bound), seat(), || Some(bound)).is_err());
         let borrowed = provider.companion_seat(scope).unwrap();
         assert!(borrowed.native_login(bound, now).is_some_and(|(_, text)| text.to_bytes().len() == 256));
@@ -496,7 +495,7 @@ mod tests {
         assert!(provider.companion_seat(scope).is_some());
         provider.withdraw(Owner::Service(bound));
         assert!(borrowed.native_login(bound, now).is_none());
-        assert!(provider.companion_address(bound, Role::NatPrimary, "nat1.example").is_none());
+        assert!(provider.with_companion(bound, |visit| visit.resolve_role(bound, Role::NatPrimary, "nat1.example")).is_none());
         assert!(provider.companion_seat(scope).is_none());
         assert!(matches!(provider.load_outputs(scope, &mut out, &mut length), Route::Closed));
     }
