@@ -94,23 +94,16 @@ impl Preferences {
 
     fn load(root: &Path, service: ServiceId) -> io::Result<Option<Self>> {
         let live = root.join(FILE);
-        match File::open(&live) {
-            Ok(f) => return Self::read(f, service).map(Some),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e),
+        if file_exists(&live)? {
+            return Self::read(File::open(live)?, service).map(Some);
         }
         // SDMC renames require an empty destination. Recover the staged selection
         // if the writer was interrupted after removing the old live file.
         let staged = root.join(STAGED);
-        match File::open(&staged) {
-            Ok(f) => {
-                let value = Self::read(f, service)?;
-                fs::rename(staged, live)?;
-                Ok(Some(value))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+        if !file_exists(&staged)? { return Ok(None); }
+        let value = Self::read(File::open(&staged)?, service)?;
+        fs::rename(staged, live)?;
+        Ok(Some(value))
     }
 
     /// Only the editor handles these service-side files, including admission reads.
@@ -147,6 +140,16 @@ impl Drop for Preferences {
         if let Some(code) = &mut self.code { crate::account::erase(code); }
     }
 }
+
+#[cfg(target_os = "switch")]
+fn file_exists(path: &Path) -> io::Result<bool> {
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    crate::runtime::entry_exists(&path)
+}
+
+#[cfg(not(target_os = "switch"))]
+fn file_exists(path: &Path) -> io::Result<bool> { path.try_exists() }
 
 fn service_root(service: ServiceId) -> io::Result<&'static Path> {
     match service {

@@ -415,7 +415,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
     }
 }
 
-fn entry_exists(path: &std::ffi::CStr) -> io::Result<bool> {
+pub(crate) fn entry_exists(path: &std::ffi::CStr) -> io::Result<bool> {
     let mut entry = 0;
     model::entry_present(unsafe { nn::fs::GetEntryType(&mut entry, path.as_ptr().cast()) } as u32)
 }
