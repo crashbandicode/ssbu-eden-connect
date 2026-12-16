@@ -3,8 +3,8 @@
 pub(super) mod recovery_fd;
 mod websockets;
 
-use super::{account::Scope, native_scope, tcp_boundary};
-use crate::{https::Visit, imports, relay::quickplay::GAME_SERVICE};
+use super::{account::Scope, native_scope, service_scope, tcp_boundary, BoundService, ServiceScope};
+use crate::{imports, relay::quickplay::GAME_SERVICE};
 use skyline::{
     hooks::{getRegionAddress, InlineCtx, Region},
     libc, nn,
@@ -118,13 +118,13 @@ unsafe fn station_address(ctx: &mut InlineCtx) {
 // when its scheduler stores the callback, before any thread can consume it.
 #[skyline::hook(offset=0x224430, inline)]
 unsafe fn schedule_websocket(ctx: &mut InlineCtx) {
-    let scope = native_scope();
-    if matches!(scope, Scope::Stock) { return; }
+    let scope = service_scope();
+    if matches!(scope, ServiceScope::Stock) { return; }
 
     ctx.registers[8].set_x(reject_websocket as *const () as u64);
-    let Scope::Internal(visit) = scope else { return };
+    let ServiceScope::Private(bound) = scope else { return };
     let object = ctx.registers[20].x() as usize;
-    if WEBSOCKETS.schedule(object, visit.admission.get()) {
+    if WEBSOCKETS.schedule(object, bound) {
         ctx.registers[8].set_x(run_websocket as *const () as u64);
     }
 }
@@ -154,7 +154,7 @@ unsafe extern "C" fn run_websocket(object: *mut u8) {
     let client = unsafe { object.add(0x58).cast::<usize>().read() };
     let thread = unsafe { nn::os::GetCurrentThread() } as usize;
     let ran = WEBSOCKETS.run(object as usize, thread, client,
-        |key| matches!(native_scope(), Scope::Internal(current) if current.admission.get() == key),
+        service_scope,
         || {
             let original = unsafe { std::mem::transmute::<usize, WsRun>(retail.base + WS_RUN) };
             unsafe { original(object) };
@@ -162,10 +162,9 @@ unsafe extern "C" fn run_websocket(object: *mut u8) {
     if !ran { unsafe { reject_websocket(object) }; }
 }
 
-fn current_websocket() -> Option<(Visit, usize)> {
+fn current_websocket() -> Option<(websockets::ServiceKey, usize)> {
     let thread = unsafe { nn::os::GetCurrentThread() } as usize;
-    let (key, client) = WEBSOCKETS.current(thread)?;
-    Some((super::NativeProfile::visit(key)?, client))
+    WEBSOCKETS.current(thread)
 }
 
 #[unsafe(naked)]
@@ -223,15 +222,17 @@ fn guest_source(fd: i32) -> Option<u16> {
 
 unsafe extern "C" fn connect(fd: i32, address: *const libc::sockaddr_in, length: u32, caller: usize) -> i32 {
     let Some(retail) = RETAIL.get() else { return fail(107) };
-    let scope = native_scope();
-    if matches!(scope, Scope::Stock) && current_websocket().is_none() {
+    let scope = service_scope();
+    let owner = current_websocket();
+    if matches!(scope, ServiceScope::Stock) && owner.is_none() {
         return unsafe { (retail.connect)(fd, address, length) };
     }
-    let Scope::Internal(visit) = scope else { return fail(107) };
-    if !matches!(caller.checked_sub(retail.base), Some(0x1bdbcc | 0x1bdd08)) {
+    let ServiceScope::Private(bound) = scope else { return fail(107) };
+    if owner.is_some_and(|(key, _)| !key.matches(scope))
+        || !matches!(caller.checked_sub(retail.base), Some(0x1bdbcc | 0x1bdd08)) {
         return fail(13);
     }
-    unsafe { redirect(retail.connect, get_errno, visit, fd, address, length, None) }
+    unsafe { redirect(retail.connect, get_errno, bound, fd, address, length, None) }
 }
 
 unsafe extern "C" fn curl_connect(
@@ -239,12 +240,12 @@ unsafe extern "C" fn curl_connect(
 ) -> i32 {
     let Some(retail) = RETAIL.get() else { return fail(107) };
     let owner = current_websocket();
-    let scope = native_scope();
-    if owner.is_none() && matches!(scope, Scope::Stock) {
+    let scope = service_scope();
+    if owner.is_none() && matches!(scope, ServiceScope::Stock) {
         return unsafe { (retail.curl_connect)(fd, address, length) };
     }
-    let (Some((visit, client)), Scope::Internal(current)) = (owner, scope) else { return fail(107) };
-    if current != visit || caller.checked_sub(retail.base) != Some(0x3f18) || fd < 0 {
+    let (Some((key, client)), ServiceScope::Private(bound)) = (owner, scope) else { return fail(107) };
+    if !key.matches(scope) || caller.checked_sub(retail.base) != Some(0x3f18) || fd < 0 {
         return fail(13);
     }
     // The stock per-client SOCKOPTFUNCTION records the real descriptor at
@@ -253,11 +254,11 @@ unsafe extern "C" fn curl_connect(
         return fail(13);
     }
     let witness = retail.curl_close.is_some().then_some((client, connection));
-    unsafe { redirect(retail.curl_connect, retail.curl_errno, visit, fd, address, length, witness) }
+    unsafe { redirect(retail.curl_connect, retail.curl_errno, bound, fd, address, length, witness) }
 }
 
 unsafe fn redirect(
-    original: Connect, errno: Errno, visit: Visit, fd: i32,
+    original: Connect, errno: Errno, bound: BoundService, fd: i32,
     address: *const libc::sockaddr_in, length: u32, witness: Option<(usize, usize)>,
 ) -> i32 {
     if address.is_null() || length as usize != size_of::<libc::sockaddr_in>() { return fail(13); }
@@ -268,8 +269,9 @@ unsafe fn redirect(
     let Some(service) = tcp_boundary::Service::from_native_port(u16::from_be(dest.sin_port)) else { return fail(13) };
     let Some(source) = guest_source(fd) else { return fail(107) };
     if super::TEARDOWN.draining() { return fail(107); }
+    let visit = super::NativeProfile::visit(u64::from(bound.generation.get())).unwrap();
     let Some(loopback) = tcp_boundary::authorize(visit, service, source) else { return fail(107) };
-    if !matches!(native_scope(), Scope::Internal(current) if current == visit) {
+    if service_scope() != ServiceScope::Private(bound) {
         tcp_boundary::cancel(visit, service, source);
         return fail(107);
     }

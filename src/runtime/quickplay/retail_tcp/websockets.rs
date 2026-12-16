@@ -1,5 +1,19 @@
 //! Private WebSocket work from native scheduling through return of its original runnable.
+use crate::relay::quickplay::service::{BoundService, ServiceScope};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, AcqRel, Relaxed, Release}};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ServiceKey(u64);
+
+impl ServiceKey {
+    fn new(bound: BoundService) -> Self {
+        Self(((bound.service as u64) << 32) | u64::from(bound.generation.get()))
+    }
+
+    pub(super) fn matches(self, scope: ServiceScope) -> bool {
+        matches!(scope, ServiceScope::Private(bound) if self == Self::new(bound))
+    }
+}
 
 struct Slot {
     // Zero is free. Retail's naturally aligned object pointer is pending;
@@ -22,13 +36,13 @@ impl WebSockets {
 
     // The native scheduler holds this object's guard across the callback store
     // and start result (+224070..+22444c). Different objects can reserve in parallel.
-    pub(super) fn schedule(&self, object: usize, key: u64) -> bool {
+    pub(super) fn schedule(&self, object: usize, bound: BoundService) -> bool {
         if object == 0 || self.0.iter().any(|s| s.object.load(Acquire) & !1 == object) {
             return false;
         }
         for slot in &self.0 {
             if slot.object.compare_exchange(0, object, AcqRel, Relaxed).is_ok() {
-                slot.key.store(key, Release);
+                slot.key.store(ServiceKey::new(bound).0, Release);
                 return true;
             }
         }
@@ -46,13 +60,13 @@ impl WebSockets {
     }
 
     pub(super) fn run(&self, object: usize, thread: usize, client: usize,
-        admitted: impl FnOnce(u64) -> bool, original: impl FnOnce()) -> bool
+        scope: impl FnOnce() -> ServiceScope, original: impl FnOnce()) -> bool
     {
         if object == 0 { return false; }
         let Some(slot) = self.0.iter().find(|s|
             s.object.compare_exchange(object, object | 1, AcqRel, Relaxed).is_ok()
         ) else { return false };
-        let valid = thread != 0 && client != 0 && admitted(slot.key.load(Acquire));
+        let valid = thread != 0 && client != 0 && ServiceKey(slot.key.load(Acquire)).matches(scope());
         if valid {
             slot.client.store(client, Relaxed);
             slot.thread.store(thread, Release);
@@ -65,10 +79,10 @@ impl WebSockets {
 
     // Only the running title thread looks up its own identity. It cannot finish
     // the original callback (and release the slot) during this synchronous call.
-    pub(super) fn current(&self, thread: usize) -> Option<(u64, usize)> {
+    pub(super) fn current(&self, thread: usize) -> Option<(ServiceKey, usize)> {
         if thread == 0 { return None; }
         let slot = self.0.iter().find(|s| s.thread.load(Acquire) == thread)?;
-        Some((slot.key.load(Relaxed), slot.client.load(Relaxed)))
+        Some((ServiceKey(slot.key.load(Relaxed)), slot.client.load(Relaxed)))
     }
 }
 
@@ -76,45 +90,70 @@ impl WebSockets {
 mod tests {
     use super::*;
 
+    use crate::relay::quickplay::service::ServiceId;
+    use std::num::NonZeroU32;
+
+    fn bound(service: ServiceId, generation: u32) -> BoundService {
+        BoundService { service, generation: NonZeroU32::new(generation).unwrap() }
+    }
+
     #[test]
     fn old_visit_belongs_to_running_thread_until_its_original_returns() {
         let jobs = WebSockets::new();
-        let admitted = AtomicU64::new(7);
-        assert!(jobs.schedule(0x20, 7));
-        assert!(jobs.run(0x20, 10, 80, |key| key == admitted.load(Acquire), || {
+        let old = bound(ServiceId::Internal, 7);
+        let next = bound(ServiceId::Internal, 8);
+        assert!(jobs.schedule(0x20, old));
+        assert!(jobs.run(0x20, 10, 80, || ServiceScope::Private(old), || {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    admitted.store(8, Release);
                     jobs.failed_start(0x20);
-                    assert!(!jobs.schedule(0x20, 8));
+                    assert!(!jobs.schedule(0x20, next));
                     assert_eq!(jobs.current(11), None);
                 });
             });
-            assert_eq!(jobs.current(10), Some((7, 80)));
-            assert_ne!(jobs.current(10).unwrap().0, admitted.load(Acquire));
+            assert_eq!(jobs.current(10), Some((ServiceKey::new(old), 80)));
+            assert!(!jobs.current(10).unwrap().0.matches(ServiceScope::Private(next)));
         }));
         assert_eq!(jobs.current(10), None);
-        assert!(jobs.schedule(0x20, 8));
-        assert!(jobs.run(0x20, 10, 81, |key| key == 8,
-            || assert_eq!(jobs.current(10), Some((8, 81)))));
+        assert!(jobs.schedule(0x20, next));
+        assert!(jobs.run(0x20, 10, 81, || ServiceScope::Private(next),
+            || assert_eq!(jobs.current(10), Some((ServiceKey::new(next), 81)))));
+    }
+
+    #[test]
+    fn same_generation_cannot_start_or_connect_work_for_another_service() {
+        let jobs = WebSockets::new();
+        let old = bound(ServiceId::Internal, 7);
+        let other = ServiceScope::Private(bound(ServiceId::OpenSmash, 7));
+        assert!(jobs.schedule(8, old));
+        assert!(!jobs.run(8, 10, 80, || other, || panic!("stale runnable started")));
+        assert!(jobs.schedule(8, old));
+        assert!(jobs.run(8, 10, 80, || ServiceScope::Private(old), || {
+            let (owner, _) = jobs.current(10).unwrap();
+            assert!(owner.matches(ServiceScope::Private(old)));
+            assert!(!owner.matches(other));
+            assert!(!owner.matches(ServiceScope::Stock));
+        }));
     }
 
     #[test]
     fn four_pending_jobs_reject_overflow_and_only_matching_failed_or_stale_start_retires() {
         let jobs = WebSockets::new();
-        assert!(!jobs.schedule(0, 1));
-        for object in [8, 16, 24, 32] { assert!(jobs.schedule(object, 1)); }
-        assert!(!jobs.schedule(40, 1));
+        let first = bound(ServiceId::Internal, 1);
+        let second = bound(ServiceId::Internal, 2);
+        assert!(!jobs.schedule(0, first));
+        for object in [8, 16, 24, 32] { assert!(jobs.schedule(object, first)); }
+        assert!(!jobs.schedule(40, first));
         jobs.failed_start(16);
-        assert!(!jobs.schedule(24, 2));
-        assert!(jobs.schedule(40, 2));
-        assert!(!jobs.run(16, 10, 80, |_| true, || panic!("failed start ran")));
-        assert!(!jobs.run(8, 10, 80, |key| key == 2, || panic!("stale job ran")));
-        assert!(jobs.schedule(8, 2));
+        assert!(!jobs.schedule(24, second));
+        assert!(jobs.schedule(40, second));
+        assert!(!jobs.run(16, 10, 80, || ServiceScope::Private(first), || panic!("failed start ran")));
+        assert!(!jobs.run(8, 10, 80, || ServiceScope::Private(second), || panic!("stale job ran")));
+        assert!(jobs.schedule(8, second));
         for object in [8, 24, 32, 40] {
-            let expected = if object == 8 || object == 40 { 2 } else { 1 };
-            assert!(jobs.run(object, 10, 80, |key| key == expected,
-                || assert_eq!(jobs.current(10), Some((expected, 80)))));
+            let expected = if object == 8 || object == 40 { second } else { first };
+            assert!(jobs.run(object, 10, 80, || ServiceScope::Private(expected),
+                || assert_eq!(jobs.current(10), Some((ServiceKey::new(expected), 80)))));
         }
     }
 }
