@@ -5,10 +5,9 @@ use std::num::NonZeroU32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceId {
     Nintendo,
-    OpenSmash,
+    EdenNso,
     Internal,
-    InternalSecondary,
-    EdenRooms,
+    OpenSmash,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,26 +29,21 @@ pub struct Descriptor {
     pub solo: bool,
     pub battle_arenas: bool,
     pub rating: bool,
-    pub rooms: bool,
 }
 
 impl Descriptor {
     const fn native(id: ServiceId, banner: &'static str) -> Self {
-        Self { id, banner, solo: true, battle_arenas: true, rating: true, rooms: false }
+        Self { id, banner, solo: true, battle_arenas: true, rating: true }
     }
 }
 
 // Credentials and settings are resolved by the selected service's worker only.
 // This table contains no addresses or account material.
-pub const SERVICES: [Descriptor; 5] = [
+pub const SERVICES: [Descriptor; 4] = [
     Descriptor::native(ServiceId::Nintendo, "Nintendo Online"),
+    Descriptor { id: ServiceId::EdenNso, banner: "Eden NSO", solo: false, battle_arenas: false, rating: false },
+    Descriptor::native(ServiceId::Internal, "Mock OpenSmash Online"),
     Descriptor::native(ServiceId::OpenSmash, "OpenSmash Online"),
-    Descriptor::native(ServiceId::Internal, "OpenSmash Internal"),
-    Descriptor::native(ServiceId::InternalSecondary, "OpenSmash Internal 2"),
-    Descriptor {
-        id: ServiceId::EdenRooms, banner: "Eden Rooms",
-        solo: false, battle_arenas: false, rating: false, rooms: true,
-    },
 ];
 
 impl ServiceId {
@@ -61,7 +55,7 @@ impl ServiceId {
         let index = self as usize;
         for step in 1..SERVICES.len() {
             let entry = &SERVICES[(index + step) % SERVICES.len()];
-            if entry.solo && (entry.id == Self::Nintendo || available(entry.id)) {
+            if entry.id == Self::Nintendo || available(entry.id) {
                 return entry.id;
             }
         }
@@ -76,14 +70,14 @@ mod tests {
     #[test]
     fn selecting_cycles_configured_native_services_only() {
         use ServiceId::*;
-        let configured = |id| matches!(id, Internal | InternalSecondary);
-        for (current, next) in [(Nintendo, Internal), (Internal, InternalSecondary),
-                                (InternalSecondary, Nintendo)] {
+        let configured = |id| matches!(id, EdenNso | Internal);
+        for (current, next) in [(Nintendo, EdenNso), (EdenNso, Internal), (Internal, Nintendo)] {
             assert_eq!(current.next_native(configured), next);
         }
         assert_eq!(Nintendo.next_native(|_| false), Nintendo);
-        assert!(EdenRooms.descriptor().rooms);
-        assert!(!EdenRooms.descriptor().battle_arenas);
+        for pair in [Nintendo, EdenNso, Internal, OpenSmash, Nintendo].windows(2) {
+            assert_eq!(pair[0].next_native(|_| true), pair[1]);
+        }
         for item in &SERVICES { assert_eq!(item.id.descriptor().id, item.id); }
     }
 
@@ -94,7 +88,7 @@ mod tests {
         });
         let old = bind(ServiceId::Internal, 7);
         for stale in [ServiceScope::Stock, ServiceScope::Closed,
-                      bind(ServiceId::InternalSecondary, 7), bind(ServiceId::Internal, 8)] {
+                      bind(ServiceId::EdenNso, 7), bind(ServiceId::Internal, 8)] {
             assert_ne!(old, stale);
         }
     }
