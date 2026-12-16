@@ -340,6 +340,8 @@ mod tests {
         assert!(check(owner_ptr + 8).is_err());
         owner[1] = 0;
         assert!(check(0).is_err());
+        // The retail reader traverses this complete graph through integer addresses.
+        std::hint::black_box((&root, &hub, &owner));
     }
 
     #[test]
@@ -362,6 +364,7 @@ mod tests {
         assert_eq!(check().unwrap_err().kind(), io::ErrorKind::WouldBlock);
         scheduler[0x60 / 8] = 0;
         assert!(check().is_ok());
+        std::hint::black_box((&node, &scheduler));
     }
 
     #[test]

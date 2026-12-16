@@ -15,7 +15,10 @@ impl Pair {
     }
 
     fn station(self, member: u8) -> usize {
-        self.manager + 0xa798 + usize::from(self.peer_station) * 0x1350 + usize::from(member) * 0x1e0
+        self.manager
+            + 0xa798
+            + usize::from(self.peer_station) * 0x1350
+            + usize::from(member) * 0x1e0
     }
 
     fn current(self, member: u8) -> usize {
@@ -80,7 +83,9 @@ impl PeerWitness {
         }
         if self.body != 0
             || matches!(self.stage, Stage::Current | Stage::Result)
-            || self.member.is_some_and(|old| old.pair != member.pair || old.lane != member.lane)
+            || self
+                .member
+                .is_some_and(|old| old.pair != member.pair || old.lane != member.lane)
         {
             self.close();
             return;
@@ -103,14 +108,22 @@ impl PeerWitness {
             self.close();
             return;
         }
-        self.start = Some(Start { pair, lanes, origin, selected: false });
+        self.start = Some(Start {
+            pair,
+            lanes,
+            origin,
+            selected: false,
+        });
     }
 
     fn select(&mut self, pair: Pair, origin: u8, stations: u32, lanes: u32) {
         match &mut self.start {
             Some(start)
-                if start.pair == pair && start.origin == origin && !start.selected
-                    && stations == pair.stations() && lanes == start.lanes =>
+                if start.pair == pair
+                    && start.origin == origin
+                    && !start.selected
+                    && stations == pair.stations()
+                    && lanes == start.lanes =>
             {
                 start.selected = true;
             }
@@ -133,11 +146,13 @@ impl PeerWitness {
                 && selected
                 && source == station
                 && self.start.is_some_and(|start| {
-                    start.selected && start.pair == member.pair && start.lanes & (1 << member.lane) != 0
+                    start.selected
+                        && start.pair == member.pair
+                        && start.lanes & (1 << member.lane) != 0
                 })
             {
                 self.stage = Stage::Current;
-            } else {
+            } else if matches!(self.stage, Stage::Current | Stage::Result) {
                 self.close();
             }
         }
@@ -192,9 +207,9 @@ impl Default for PeerWitness {
 
 #[cfg(target_os = "switch")]
 mod retail {
-    use super::*;
     use super::super::{load, native::with_peer};
-    use skyline::hooks::{getRegionAddress, InlineCtx, Region};
+    use super::*;
+    use skyline::hooks::{InlineCtx, Region, getRegionAddress};
 
     // FNV-1a of the guarded 64-byte Main 13.0.5 windows.
     pub(in super::super) const WINDOWS: &[(usize, u32)] = &[
@@ -269,7 +284,13 @@ mod retail {
             }
         }
         let (peer_station, peer_key) = remote?;
-        Some(Pair { manager, local_key, peer_key, local_station: local_station?, peer_station })
+        Some(Pair {
+            manager,
+            local_key,
+            peer_key,
+            local_station: local_station?,
+            peer_station,
+        })
     }
 
     unsafe fn masks(manager: usize) -> (u32, u32) {
@@ -304,12 +325,19 @@ mod retail {
         }
         with_peer(|witness| unsafe {
             let base = base();
-            let Some(manager) = source_manager(ctx, base) else { return };
+            let Some(manager) = source_manager(ctx, base) else {
+                return;
+            };
             let caller = load(x(ctx, 29), 8);
             let direct = caller == base + 0x22de3c8 || caller == base + 0x22de0f4;
             let loopback = caller == base + 0x22dd71c;
             let descriptor = x(ctx, 3);
-            let Some(pair) = pair(base, manager).filter(|_| descriptor != 0 && fresh(manager)) else {
+            let fresh = fresh(manager);
+            if op == 0xc3 && !fresh {
+                // The guarded native C3 latch skips the selected-record copy.
+                return;
+            }
+            let Some(pair) = pair(base, manager).filter(|_| descriptor != 0 && fresh) else {
                 if op != 0xb6 {
                     witness.close();
                 }
@@ -324,10 +352,19 @@ mod retail {
                 0xb6 if peer && len == 0x1e8 && body != 0 => {
                     let station = read::<u8>(body, 0x1e0);
                     let lane = read::<u8>(body, 0x1e1);
-                    if station == pair.peer_station && lane < 8
-                        && read::<u8>(body, 0) == pair.peer_station && read::<u8>(body, 1) == 0
+                    if station == pair.peer_station
+                        && lane < 8
+                        && read::<u8>(body, 0) == pair.peer_station
+                        && read::<u8>(body, 1) == 0
                     {
-                        witness.arm(Member { pair, lane, words: words(body, [0xc, 0x10, 0x14]) }, body);
+                        witness.arm(
+                            Member {
+                                pair,
+                                lane,
+                                words: words(body, [0xc, 0x10, 0x14]),
+                            },
+                            body,
+                        );
                     }
                 }
                 0xc2 if (peer || local) && len == 0x14 && body != 0 => {
@@ -345,7 +382,7 @@ mod retail {
 
     #[skyline::hook(offset = 0x16b371c, inline)]
     unsafe fn ssc_rating_peer_receive_done(ctx: &InlineCtx) {
-        if matches!(x(ctx, 20), 0xb6 | 0xc2 | 0xc3) {
+        if x(ctx, 20) == 0xb6 {
             with_peer(PeerWitness::finish_dispatch);
         }
     }
@@ -355,7 +392,8 @@ mod retail {
         with_peer(|witness| unsafe {
             let Some(member) = witness.member else { return };
             let dest = x(ctx, 0);
-            if dest != member.pair.station(member.lane) && dest != member.pair.current(member.lane) {
+            if dest != member.pair.station(member.lane) && dest != member.pair.current(member.lane)
+            {
                 return;
             }
             let base = base();
@@ -367,7 +405,8 @@ mod retail {
             }
             let source = x(ctx, 1);
             let b6 = caller == base + 0x16f07a8
-                && source != 0 && source == witness.body
+                && source != 0
+                && source == witness.body
                 && words(source, [0xc, 0x10, 0x14]) == member.words;
             let selected = caller == base + 0x16e3ed8 + usize::from(member.lane) * 0xc
                 && load(x(ctx, 29), 8) == base + 0x169ec10
@@ -384,12 +423,10 @@ mod retail {
     }
 
     #[skyline::hook(offset = 0x169db48, inline)]
-    unsafe fn ssc_rating_peer_rebuild(ctx: &InlineCtx) {
-        with_peer(|witness| unsafe {
-            if witness.member.is_some_and(|member| member.pair.manager == load(x(ctx, 26), 0x88)) {
-                witness.rebuild();
-            }
-        });
+    unsafe fn ssc_rating_peer_rebuild(_ctx: &InlineCtx) {
+        // The result rows are process-wide. A rebuild by another owner also
+        // revokes this row, even if its next write has the same three words.
+        with_peer(PeerWitness::rebuild);
     }
 
     #[skyline::hook(offset = 0x169e694, inline)]
@@ -408,7 +445,12 @@ mod retail {
             {
                 return;
             }
-            witness.publish(member.pair, member.lane, source, words(source, [0xc, 0x10, 0x14]));
+            witness.publish(
+                member.pair,
+                member.lane,
+                source,
+                words(source, [0xc, 0x10, 0x14]),
+            );
         });
     }
 
@@ -429,7 +471,9 @@ mod retail {
     ) -> bool {
         unsafe {
             let base = base();
-            let (Some(member), Some(start)) = (witness.member, witness.start) else { return false };
+            let (Some(member), Some(start)) = (witness.member, witness.start) else {
+                return false;
+            };
             let pair = member.pair;
             if current_manager == 0
                 || current_manager != manager(base)
@@ -465,14 +509,24 @@ mod retail {
 }
 
 #[cfg(target_os = "switch")]
-pub(super) use retail::{install, qualified_result, WINDOWS};
+pub(super) use retail::{WINDOWS, install, qualified_result};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const PAIR: Pair = Pair { manager: 0x1000, local_key: 1, peer_key: 2, local_station: 0, peer_station: 1 };
-    const MEMBER: Member = Member { pair: PAIR, lane: 3, words: [8, 16, 24] };
+    const PAIR: Pair = Pair {
+        manager: 0x1000,
+        local_key: 1,
+        peer_key: 2,
+        local_station: 0,
+        peer_station: 1,
+    };
+    const MEMBER: Member = Member {
+        pair: PAIR,
+        lane: 3,
+        words: [8, 16, 24],
+    };
     const LANES: u32 = (1 << 2) | (1 << 3);
     const BODY: usize = 0xb000;
 
@@ -487,7 +541,12 @@ mod tests {
     }
 
     fn copy(witness: &mut PeerWitness) {
-        witness.writer(PAIR.current(MEMBER.lane), PAIR.station(MEMBER.lane), false, true);
+        witness.writer(
+            PAIR.current(MEMBER.lane),
+            PAIR.station(MEMBER.lane),
+            false,
+            true,
+        );
     }
 
     fn publish(witness: &mut PeerWitness) {
@@ -497,6 +556,8 @@ mod tests {
     #[test]
     fn same_station_and_unique_remote_lane_are_one_use_per_match() {
         let mut witness = station();
+        // An earlier initialization of current is replaced by the qualified copy.
+        witness.writer(PAIR.current(MEMBER.lane), BODY, false, false);
         copy(&mut witness);
         publish(&mut witness);
         assert!(witness.consume(PAIR, 2, 3, MEMBER.words));
@@ -516,7 +577,12 @@ mod tests {
 
         let mut current_overwrite = station();
         copy(&mut current_overwrite);
-        current_overwrite.writer(PAIR.current(MEMBER.lane), PAIR.station(MEMBER.lane), false, false);
+        current_overwrite.writer(
+            PAIR.current(MEMBER.lane),
+            PAIR.station(MEMBER.lane),
+            false,
+            false,
+        );
         publish(&mut current_overwrite);
         assert!(!current_overwrite.consume(PAIR, 2, 3, MEMBER.words));
 
@@ -539,7 +605,15 @@ mod tests {
         let mut wrong_pair = station();
         copy(&mut wrong_pair);
         publish(&mut wrong_pair);
-        assert!(!wrong_pair.consume(Pair { peer_key: 3, ..PAIR }, 2, 3, MEMBER.words));
+        assert!(!wrong_pair.consume(
+            Pair {
+                peer_key: 3,
+                ..PAIR
+            },
+            2,
+            3,
+            MEMBER.words
+        ));
 
         let mut wrong_lane = station();
         copy(&mut wrong_lane);
