@@ -28,6 +28,10 @@ impl ServiceButton {
     // A held button that brought the user into Main must first be released.
     pub(crate) const fn new() -> Self { Self(AtomicBool::new(true)) }
 
+    pub(crate) fn consume(&self, held: u64) {
+        self.0.store(held & L3 != 0, Ordering::Relaxed);
+    }
+
     pub(crate) fn retire(&self) { self.0.store(true, Ordering::Relaxed); }
 
     // Only the owning native input thread calls this, including ineligible top
@@ -76,6 +80,19 @@ mod tests {
             assert!(!button.pressed(L3, || inactive.accepts_switch(|| true)));
             assert!(!button.pressed(L3, || online().accepts_switch(|| true)));
         }
+    }
+
+    #[test]
+    fn held_through_dismissal_requires_a_new_press() {
+        let button = ServiceButton::new();
+        assert!(!button.pressed(0, || true));
+        // The getter never ran while the popup was onscreen.
+        button.consume(L3);
+        assert!(!button.pressed(L3, || true));
+        assert!(!button.pressed(0, || true));
+        assert!(button.pressed(L3, || true));
+        button.consume(0);
+        assert!(button.pressed(L3, || true));
     }
 
     #[test]

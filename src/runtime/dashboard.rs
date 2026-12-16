@@ -268,6 +268,10 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
 // the input context and updates focus (+0x254) and decisions (+0x25c).
 #[skyline::hook(offset=0x376bce0)]
 unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
+    if super::local_scene::main_menu() {
+        let base = getRegionAddress(Region::Text) as usize;
+        if main_owner::takeover(base) { SERVICE_BUTTON.consume(buttons()); }
+    }
     if CAPTURED_SELECTOR.load(Ordering::Acquire)!=selector || !super::local_scene::main_menu() {
         original!()(selector,input);
         // Stock has now built its real decision. Other selectors, buttons and
@@ -569,6 +573,11 @@ pub(super) fn install() {
     };
     if guard(0x376bce0,0xc61c6866) && guard(0x376d990,0xf9e15f83) && guard(0x37a2270,0xba88e612) && guard(FRAME,0x2b118735) && guard(FIND,0x92399d57) && guard(0x3776a6c,0xf7f826ff) {
         skyline::install_hooks!(eden_connect_selector_input,eden_connect_dashboard_frame);
+        // Two branches enter the interior measurement window at 3361f20.
+        // Replace only the registered getter's validated, linear function entry.
+        if guard(0x3361ee0, 0xccbd0ff9) {
+            skyline::install_hooks!(eden_connect_main_decision);
+        }
         // The 64-byte status window ends before the CPU pilot HUD guard.
         if guard(0x42234,0x318c150e) && guard(0x375ef44,0x5744339e)
             && guard(0x185928c,0x430716b9) {

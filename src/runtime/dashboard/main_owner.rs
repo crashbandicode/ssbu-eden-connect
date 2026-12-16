@@ -70,6 +70,13 @@ pub(super) unsafe fn top_selector(base: usize, selector: usize) -> bool {
     name == MAIN_LAYOUT
 }
 
+/// Some popups keep the selector update alive while suspending the Main Lua
+/// getter. Consume button state there so it cannot be replayed on dismissal.
+pub(super) unsafe fn takeover(base: usize) -> bool {
+    (unsafe { dashboard_clear(base, 0) } == Some(false))
+        || POPUPS.into_iter().any(|root| unsafe { popup_idle(base, root) } == Some(false))
+}
+
 /// Read the live top selector supplied to the guarded native selector update.
 /// The caller must supply the Main text base and this update's native receiver.
 pub(super) unsafe fn read(base: usize, selector: usize) -> Option<MainOwner> {
