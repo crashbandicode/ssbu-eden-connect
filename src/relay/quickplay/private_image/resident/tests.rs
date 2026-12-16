@@ -45,6 +45,7 @@ impl Fixture {
                 ReservedVisit::begin_at(
                     b,
                     intent,
+                    &self.0,
                     || Some(b),
                     || Opened::open_at(&self.0, b, seed, || Some(b)),
                 )
@@ -396,6 +397,7 @@ fn first_selection_seals_and_rereads_only_the_independent_default() {
         let mut reservation = ReservedVisit::begin_at(
             b,
             &intent,
+            &f.0,
             || Some(b),
             || Opened::open_at(&f.0, b, &mut bytes, || Some(b)),
         )
@@ -417,6 +419,7 @@ fn first_selection_seals_and_rereads_only_the_independent_default() {
     let mut existing = ReservedVisit::begin_at(
         b,
         &intent,
+        &f.0,
         || Some(b),
         || Opened::open_at(&f.0, b, &mut bytes, || Some(b)),
     )
@@ -443,6 +446,7 @@ fn refused_default_does_not_create_a_private_image_or_leave_clean_reservation_pe
         let mut visit = ReservedVisit::begin_at(
             b,
             &intent,
+            &f.0,
             || Some(b),
             || Opened::open_at(&f.0, b, &mut bytes, || Some(b)),
         )
@@ -481,6 +485,7 @@ fn missing_live_image_in_an_existing_account_is_never_reinitialized() {
             ReservedVisit::begin_at(
                 b,
                 &intent,
+                &fixture.0,
                 || Some(b),
                 || Opened::open_at(&fixture.0, b, seed, || Some(b)),
             )

@@ -7,7 +7,7 @@ use std::{ffi::CStr, num::NonZeroU64};
 pub const ISOLATED_BOOT: &CStr = c"sd:/ultimate/smash-switch-connect/isolated-online";
 pub(crate) const PENDING: &CStr = c"sd:/ultimate/smash-switch-connect/online-visit.pending";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Boot {
     Ordinary,
     Isolated,
@@ -23,6 +23,15 @@ impl Boot {
         } else {
             Self::Ordinary
         })
+    }
+
+    /// Consult the neutral boot markers again only after positive cold reconciliation.
+    /// A storage error never selects Nintendo or enables an admission.
+    #[cfg(any(target_os = "switch", test))]
+    pub(crate) fn after_restart(self, recover: impl FnOnce() -> std::io::Result<()>, exists: impl FnMut(&CStr) -> std::io::Result<bool>) -> Self {
+        if self == Self::Ordinary { return self; }
+        if recover().is_err() { return Self::Interrupted; }
+        if self == Self::Interrupted { Self::detect(exists).unwrap_or(Self::Interrupted) } else { self }
     }
 
     pub fn before_selection(self) -> OnlineMode {
@@ -163,6 +172,19 @@ mod tests {
                 .is_ok_and(|b| b == Boot::Interrupted));
         }
         assert!(Boot::detect(|_| Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+    }
+
+    #[test]
+    fn cold_reconciliation_restores_the_selected_boot_before_private_hooks() {
+        for isolated in [false, true] {
+            let before = Boot::detect(|p| Ok(p == PENDING || (isolated && p == ISOLATED_BOOT))).unwrap();
+            let now = before.after_restart(|| Ok(()), |p| Ok(isolated && p == ISOLATED_BOOT));
+            assert_eq!(now, if isolated {Boot::Isolated} else {Boot::Ordinary});
+            assert_eq!(now.before_selection() == OnlineMode::Nintendo, !isolated);
+        }
+        assert_eq!(Boot::Ordinary.after_restart(|| panic!("ordinary boot opened private storage"), |_| unreachable!()), Boot::Ordinary);
+        assert_eq!(Boot::Interrupted.after_restart(|| Err(std::io::ErrorKind::InvalidData.into()), |_| unreachable!()), Boot::Interrupted);
+        assert_eq!(Boot::Interrupted.after_restart(|| Ok(()), |_| Err(std::io::ErrorKind::Other.into())), Boot::Interrupted);
     }
 
     #[test]

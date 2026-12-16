@@ -104,6 +104,7 @@ pub(super) fn boot() -> Boot {
 }
 
 pub(super) fn install(boot: Boot) {
+    let boot = boot.after_restart(crate::relay::quickplay::private_image::visit::recover_cold, super::entry_exists);
     if boot.before_selection() == OnlineMode::Nintendo { return; }
     // Only an explicitly marked lab boot can read the private test endpoint.
     // A marked boot with a missing or invalid fixture never selects the regional service.

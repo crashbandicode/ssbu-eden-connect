@@ -281,3 +281,234 @@ fn abrupt_worker_exit_leaves_a_visible_intent_and_the_verified_predecessor() {
         denied(opened(&temp.0, a, &mut staging), io::ErrorKind::Interrupted);
     }
 }
+
+#[test]
+fn cold_recovery_converges_at_every_private_publish_cut() {
+    let a = key(1, 1, 2, 3, "P");
+    let first = fresh(11);
+    let next = fresh(22);
+    let target = image_header(&a.scope, &next).unwrap();
+    for first_use in [false, true] {
+        // 0 neutral temp only, 1 reservation, 2 account directory, 3 partially
+        // written job-intent temp, 4 published intent, 5 torn image, 6 flushed
+        // image, 7 predecessor moved, 8 successor published, 9 job settled,
+        // 10 native restore before neutral removal, 11 neutral removal.
+        for cut in 0..=11 {
+            let tmp = Temp::new();
+            let base = tmp.0.join("private");
+            let pending = tmp.0.join("visit.pending");
+            let root = a.directory(&base);
+            let live = root.join("image.bin");
+            let stage = root.join("image.tmp");
+            let intent = root.join("intent");
+            let prev = root.join("image.prev");
+            let mut buf = vec![0; IMAGE_SIZE];
+            if !first_use {
+                opened(&base, a, &mut buf)
+                    .unwrap()
+                    .commit(a, &first, || Some(a))
+                    .unwrap();
+            }
+            let entry = recovery::record(&a.scope, &[9; 32], first_use);
+            if cut == 0 {
+                fs::write(pending.with_extension("preparing"), &entry[..17]).unwrap();
+            } else {
+                recovery::publish_record(&pending, &entry).unwrap();
+            }
+            if cut >= 2 {
+                fs::create_dir_all(&root).unwrap();
+            }
+            if cut == 3 {
+                fs::write(intent.with_extension("preparing"), &target[..12]).unwrap();
+            }
+            if cut >= 4 {
+                recovery::publish_record(&intent, &target).unwrap();
+            }
+            if cut == 5 {
+                fs::write(&stage, &target[..19]).unwrap();
+            }
+            if cut >= 6 {
+                write_record(&stage, &target, &next).unwrap();
+            }
+            if cut >= 7 && !first_use {
+                fs::rename(&live, &prev).unwrap();
+            }
+            if cut >= 8 {
+                fs::rename(&stage, &live).unwrap();
+            }
+            if cut >= 9 {
+                fs::remove_file(&intent).unwrap();
+            }
+            if cut == 11 {
+                fs::remove_file(&pending).unwrap();
+            }
+            for _ in 0..2 {
+                recovery::on_boot(&pending, &base).unwrap();
+                let image = opened(&base, a, &mut buf).unwrap();
+                if cut >= 8 || (first_use && cut >= 6) {
+                    assert!(image.has_image() && buf == next);
+                } else if first_use {
+                    assert!(!image.has_image() && !root.exists());
+                } else {
+                    assert!(image.has_image() && buf == first);
+                }
+                assert!(!pending.exists() && !pending.with_extension("preparing").exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_recovery_preserves_the_opaque_record_and_checks_scopes() {
+    let tmp = Temp::new();
+    let base = tmp.0.join("private");
+    let pending = tmp.0.join("visit.pending");
+    let mut buf = vec![0; IMAGE_SIZE];
+    let a = key(1, 1, 2, 3, "P");
+    let b = key(2, 2, 4, 5, "Q");
+    let mut old = [19u8; 40];
+    old[..8].copy_from_slice(b"SSCVIS01");
+    for (binding, byte) in [(a, 1), (b, 2)] {
+        opened(&base, binding, &mut buf)
+            .unwrap()
+            .commit(binding, &fresh(byte), || Some(binding))
+            .unwrap();
+    }
+    let other = b.directory(&base).join("image.bin");
+    let original = fs::read(&other).unwrap();
+    fs::copy(a.directory(&base).join("image.bin"), &other).unwrap();
+    fs::write(&pending, old).unwrap();
+    assert!(recovery::on_boot(&pending, &base).is_err());
+    assert_eq!(fs::read(&pending).unwrap(), old);
+    fs::write(&other, &original).unwrap();
+    // This second account has an explainable, unfinished replacement. The opaque
+    // neutral marker identifies neither account; cold migration must repair neither.
+    let root_b = b.directory(&base);
+    let staged_b = fresh(77);
+    let target_b = image_header(&b.scope, &staged_b).unwrap();
+    write_record(&root_b.join("intent"), &target_b, &[]).unwrap();
+    write_record(&root_b.join("image.tmp"), &target_b, &staged_b).unwrap();
+    let pending_b = disk(&root_b, "image.tmp");
+    recovery::on_boot(&pending, &base).unwrap();
+    assert!(!pending.exists() && fs::read(&other).unwrap() == original);
+    let mut selected_a = visit::ReservedVisit::begin_at(
+        a,
+        &pending,
+        &base,
+        || Some(a),
+        || Opened::open_reserved(&base, a, &mut buf, || Some(a)),
+    )
+    .unwrap();
+    selected_a.finish(a, a).unwrap();
+    assert_eq!(disk(&root_b, "intent"), target_b);
+    assert!(disk(&root_b, "image.tmp") == pending_b);
+    let mut selected_b = visit::ReservedVisit::begin_at(
+        b,
+        &pending,
+        &base,
+        || Some(b),
+        || Opened::open_reserved(&base, b, &mut buf, || Some(b)),
+    )
+    .unwrap();
+    assert!(!root_b.join("intent").exists() && !root_b.join("image.tmp").exists());
+    assert!(fs::read(&other).unwrap() == original);
+    selected_b.finish(b, b).unwrap();
+    let archive = tmp
+        .0
+        .read_dir()
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|e| e.file_name().to_string_lossy().contains(".recovered-"))
+        .unwrap();
+    assert_eq!(fs::read(archive.path()).unwrap(), old);
+    // The identical legacy marker can be recovered again even if the evidence already exists.
+    fs::write(&pending, old).unwrap();
+    recovery::on_boot(&pending, &base).unwrap();
+    assert_eq!(fs::read(archive.path()).unwrap(), old);
+}
+
+#[test]
+fn cold_recovery_refuses_unexplained_and_damaged_state() {
+    let tmp = Temp::new();
+    let base = tmp.0.join("private");
+    let pending = tmp.0.join("visit.pending");
+    let a = key(1, 1, 2, 3, "P");
+    let b = key(2, 1, 2, 3, "Q");
+    let mut buf = vec![0; IMAGE_SIZE];
+    opened(&base, a, &mut buf)
+        .unwrap()
+        .commit(a, &fresh(1), || Some(a))
+        .unwrap();
+    let good = recovery::record(&a.scope, &[3; 32], false);
+    let mut bad = good;
+    bad[40] ^= 1;
+    fs::write(&pending, bad).unwrap();
+    assert!(recovery::on_boot(&pending, &base).is_err());
+    assert_eq!(fs::read(&pending).unwrap(), bad);
+    let dir = a.directory(&base);
+    let live = dir.join("image.bin");
+    fs::write(&pending, good).unwrap();
+    fs::write(dir.join("image.tmp"), b"orphan").unwrap();
+    assert!(recovery::on_boot(&pending, &base).is_err());
+    assert!(dir.join("image.tmp").exists());
+    fs::remove_file(dir.join("image.tmp")).unwrap();
+    fs::write(
+        dir.join("intent"),
+        image_header(&b.scope, &fresh(1)).unwrap(),
+    )
+    .unwrap();
+    assert!(recovery::on_boot(&pending, &base).is_err());
+    assert!(dir.join("intent").exists());
+    fs::remove_file(dir.join("intent")).unwrap();
+    fs::remove_file(&live).unwrap();
+    assert!(recovery::on_boot(&pending, &base).is_err());
+    assert!(pending.exists() && dir.is_dir() && !live.exists());
+    fs::remove_file(&pending).unwrap();
+    // A missing neutral record cannot probe even a bad private store.
+    fs::write(dir.join("image.tmp"), b"still orphaned").unwrap();
+    recovery::on_boot(&pending, &base).unwrap();
+    assert!(dir.join("image.tmp").exists());
+}
+
+#[test]
+fn interrupted_recovery_resumes_from_the_published_predecessor_or_empty_first_use() {
+    let a = key(1, 1, 2, 3, "P");
+    let dest = fresh(8);
+    let header = image_header(&a.scope, &dest).unwrap();
+    for first_use in [false, true] {
+        for step in 0..=3 {
+            let tmp = Temp::new();
+            let base = tmp.0.join("private");
+            let root = a.directory(&base);
+            let pending = tmp.0.join("visit.pending");
+            recovery::publish_record(&pending, &recovery::record(&a.scope, &[7; 32], first_use))
+                .unwrap();
+            fs::create_dir_all(&root).unwrap();
+            let prior = fresh(1);
+            if !first_use {
+                // Recovery has consumed the rename of image.prev back to live.
+                write_record(
+                    &root.join("image.bin"),
+                    &image_header(&a.scope, &prior).unwrap(),
+                    &prior,
+                )
+                .unwrap();
+            }
+            if step < 2 {
+                recovery::publish_record(&root.join("intent"), &header).unwrap();
+            }
+            if step == 0 {
+                fs::write(root.join("image.tmp"), b"partial").unwrap();
+            }
+            if step == 3 && first_use {
+                fs::remove_dir(&root).unwrap();
+            }
+            recovery::on_boot(&pending, &base).unwrap();
+            let mut bytes = vec![0; IMAGE_SIZE];
+            let restored = opened(&base, a, &mut bytes).unwrap();
+            assert_eq!(restored.has_image(), !first_use);
+            assert!(first_use || bytes == prior);
+            assert!(!pending.exists());
+        }
+    }
+}

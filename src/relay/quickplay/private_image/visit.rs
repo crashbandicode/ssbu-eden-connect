@@ -1,5 +1,5 @@
 //! A visit can span many committed saves. Its outstanding intent survives process death.
-use super::{Binding, Opened, write_record};
+use super::{Binding, Opened, ROOT, recovery};
 use crate::https::store::sync_directory;
 use std::{
     fs::{self, File},
@@ -18,6 +18,11 @@ pub(crate) fn before_private_selection() -> io::Result<()> {
     available(Path::new(PENDING.to_str().unwrap()))
 }
 
+#[cfg(target_os = "switch")]
+pub(crate) fn recover_cold() -> io::Result<()> {
+    recovery::on_boot(Path::new(PENDING.to_str().unwrap()), Path::new(ROOT))
+}
+
 fn available(path: &Path) -> io::Result<()> {
     if path.try_exists()? {
         Err(io::ErrorKind::Interrupted.into())
@@ -26,23 +31,21 @@ fn available(path: &Path) -> io::Result<()> {
     }
 }
 
-fn record(binding: Binding) -> [u8; 40] {
+fn fingerprint(binding: Binding) -> [u8; 32] {
     let mut material = [0u8; 54];
     material[..32].copy_from_slice(&binding.scope);
     material[32..40].copy_from_slice(&binding.visit.admission.get().to_le_bytes());
     material[40..48].copy_from_slice(&binding.attempt);
     material[48..52].copy_from_slice(&binding.endpoint.ip().octets());
     material[52..54].copy_from_slice(&binding.endpoint.port().to_be_bytes());
-    let mut entry = [0; 40];
-    entry[..8].copy_from_slice(b"SSCVIS01");
-    entry[8..].copy_from_slice(&super::digest(&material));
-    entry
+    super::digest(&material)
 }
 
 pub(crate) struct ReservedVisit<'a> {
     image: Option<Opened>,
     destination: std::ffi::CString,
     intent: &'a Path,
+    fresh: bool,
     pending_write: Option<job::QueuedWrite>,
 }
 
@@ -52,7 +55,7 @@ impl ReservedVisit<'static> {
         staging: &mut [u8],
         current: impl Fn() -> Option<Binding>,
     ) -> io::Result<Self> {
-        Self::begin_at(binding, Path::new(PENDING.to_str().unwrap()), &current, || {
+        Self::begin_at(binding, Path::new(PENDING.to_str().unwrap()), Path::new(ROOT), &current, || {
             Opened::open(binding, staging, &current)
         })
     }
@@ -62,26 +65,30 @@ impl<'a> ReservedVisit<'a> {
     pub(super) fn begin_at(
         binding: Binding,
         intent: &'a Path,
+        base: &Path,
         current: impl Fn() -> Option<Binding>,
         open: impl FnOnce() -> io::Result<Opened>,
     ) -> io::Result<Self> {
         binding.check(current())?;
         // Reserve before hydration. Another attempt cannot commit between reading and attaching.
-        let entry = record(binding);
-        write_record(intent, &entry, &[])?;
+        let fresh = !binding.directory(base).try_exists()?;
+        let fingerprint = fingerprint(binding);
+        let entry = recovery::record(&binding.scope, &fingerprint, fresh);
+        recovery::publish_record(intent, &entry)?;
         binding.check(current())?;
         let image = open()?;
         binding.check(Some(image.binding))?;
         binding.check(current())?;
         let mut destination = vec![0; 72];
         destination[..7].copy_from_slice(b"sscqp:/");
-        crate::https::login::hex_state(&entry[8..], &mut destination[7..71]);
+        crate::https::login::hex_state(&fingerprint, &mut destination[7..71]);
         // Fixed non-NUL prefix, 64 ASCII hex digits, and exactly one trailing NUL.
         let destination = unsafe { std::ffi::CString::from_vec_with_nul_unchecked(destination) };
         Ok(Self {
             image: Some(image),
             destination,
             intent,
+            fresh,
             pending_write: None,
         })
     }
@@ -144,11 +151,11 @@ impl<'a> ReservedVisit<'a> {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let mut f = File::open(self.intent)?;
-        let expected = record(image.binding);
+        let expected = recovery::record(&image.binding.scope, &fingerprint(image.binding), self.fresh);
         if f.metadata()?.len() != expected.len() as u64 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut actual = [0; 40];
+        let mut actual = [0; recovery::RECORD_SIZE];
         f.read_exact(&mut actual)?;
         if actual != expected {
             return Err(io::ErrorKind::InvalidData.into());
@@ -198,6 +205,7 @@ mod tests {
         let mut visit = ReservedVisit::begin_at(
             a,
             &intent,
+            &root,
             || current.get(),
             || {
                 assert!(available(&intent).is_err());
@@ -211,6 +219,7 @@ mod tests {
                 ReservedVisit::begin_at(
                     other,
                     &intent,
+                    &root,
                     || Some(other),
                     || panic!("another attempt opened storage")
                 )
@@ -297,6 +306,7 @@ mod tests {
         let interrupted = ReservedVisit::begin_at(
             next,
             &intent,
+            &root,
             || current.get(),
             || Opened::open_at(&root, next, &mut scratch, || current.get()),
         )
@@ -308,6 +318,7 @@ mod tests {
             ReservedVisit::begin_at(
                 a,
                 &intent,
+                &root,
                 || Some(a),
                 || panic!("restart reopened storage")
             )

@@ -54,10 +54,7 @@ impl Binding {
     pub(crate) fn owner(self) -> u64 { self.visit.admission.get() }
 
     fn directory(&self, base: &Path) -> PathBuf {
-        let mut name = [0; 64];
-        crate::https::login::hex_state(&self.scope, &mut name);
-        // hex_state writes only ASCII digits and lowercase a-f.
-        base.join(unsafe { std::str::from_utf8_unchecked(&name) })
+        scope_directory(&self.scope, base)
     }
 
     fn check(&self, current: Option<Self>) -> io::Result<()> {
@@ -67,20 +64,27 @@ impl Binding {
             Err(io::ErrorKind::PermissionDenied.into())
         }
     }
+}
 
-    fn header(&self, image: &[u8]) -> io::Result<Header> {
-        if image.len() != IMAGE_SIZE
-            || image[..4] != (IMAGE_SIZE as u32).to_le_bytes()
-            || image[4..8] != 0x1b_u32.to_le_bytes()
-        {
-            return Err(invalid());
-        }
-        let mut h = [0; 72];
-        h[..8].copy_from_slice(MAGIC);
-        h[8..40].copy_from_slice(&self.scope);
-        h[40..].copy_from_slice(&digest(image));
-        Ok(h)
+fn scope_directory(scope: &[u8; 32], base: &Path) -> PathBuf {
+    let mut name = [0; 64];
+    crate::https::login::hex_state(scope, &mut name);
+    // hex_state writes only ASCII digits and lowercase a-f.
+    base.join(unsafe { std::str::from_utf8_unchecked(&name) })
+}
+
+fn image_header(scope: &[u8; 32], image: &[u8]) -> io::Result<Header> {
+    if image.len() != IMAGE_SIZE
+        || image[..4] != (IMAGE_SIZE as u32).to_le_bytes()
+        || image[4..8] != 0x1b_u32.to_le_bytes()
+    {
+        return Err(invalid());
     }
+    let mut h = [0; 72];
+    h[..8].copy_from_slice(MAGIC);
+    h[8..40].copy_from_slice(scope);
+    h[40..].copy_from_slice(&digest(image));
+    Ok(h)
 }
 
 fn read_header(live: &Path) -> io::Result<Option<(File, Header)>> {
@@ -95,6 +99,18 @@ fn read_header(live: &Path) -> io::Result<Option<(File, Header)>> {
     }
     f.read_exact(&mut header)?;
     Ok(Some((f, header)))
+}
+
+fn verified_image(path: &Path, scope: &[u8; 32], bytes: &mut [u8]) -> io::Result<Option<Header>> {
+    let Some((mut file, header)) = read_header(path)? else { return Ok(None) };
+    if header[..8] != MAGIC[..] || header[8..40] != *scope {
+        return Err(invalid());
+    }
+    file.read_exact(bytes)?;
+    if header != image_header(scope, bytes)? {
+        return Err(invalid());
+    }
+    Ok(Some(header))
 }
 
 fn write_record(path: &Path, header: &[u8], bytes: &[u8]) -> io::Result<()> {
@@ -120,7 +136,22 @@ impl Opened {
         staging: &mut [u8],
         current: impl Fn() -> Option<Binding>,
     ) -> io::Result<Self> {
-        Self::open_at(Path::new(ROOT), binding, staging, current)
+        Self::open_reserved(Path::new(ROOT), binding, staging, current)
+    }
+
+    // Called after the new visit has exclusively reserved the neutral record.
+    // An older scoped job can belong to a V1 reservation that never named its account.
+    fn open_reserved(base: &Path, binding: Binding, staging: &mut [u8], current: impl Fn() -> Option<Binding>) -> io::Result<Self> {
+        binding.check(current())?;
+        if staging.len() != IMAGE_SIZE { return Err(invalid()); }
+        let root = binding.directory(base);
+        if root.join("intent").try_exists()? || root.join("intent.preparing").try_exists()? {
+            if let Err(error) = recovery::reconcile(base, &binding.scope, false, staging) {
+                staging.fill(0);
+                return Err(error);
+            }
+        }
+        Self::open_at(base, binding, staging, current)
     }
 
     fn open_at(
@@ -135,10 +166,10 @@ impl Opened {
         }
         let root = binding.directory(base);
         let prior = || -> io::Result<Option<Header>> {
-            if root.join("intent").try_exists()? || root.join("image.tmp").try_exists()? {
+            if root.join("intent").try_exists()? || root.join("intent.preparing").try_exists()? || root.join("image.tmp").try_exists()? {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let Some((mut file, header)) = read_header(&root.join("image.bin"))? else {
+            let Some(header) = verified_image(&root.join("image.bin"), &binding.scope, staging)? else {
                 // Only commit creates the account's image directory. An existing
                 // directory without its live image is a damaged store, not first use.
                 if root.try_exists()? {
@@ -147,13 +178,6 @@ impl Opened {
                 staging.fill(0);
                 return Ok(None);
             };
-            if header[..8] != MAGIC[..] || header[8..40] != binding.scope {
-                return Err(invalid());
-            }
-            file.read_exact(staging)?;
-            if header != binding.header(staging)? {
-                return Err(invalid());
-            }
             Ok(Some(header))
         }();
         match prior.and_then(|h| {
@@ -191,7 +215,7 @@ impl Opened {
         if self.uncertain {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let expected = self.binding.header(image)?;
+        let expected = image_header(&self.binding.scope, image)?;
         let live = self.root.join("image.bin");
         let next = self.root.join("image.tmp");
         let prev = self.root.join("image.prev");
@@ -207,7 +231,7 @@ impl Opened {
         }
         fs::create_dir_all(&self.root)?;
         self.uncertain = true;
-        write_record(&intent, &expected, &[])?;
+        recovery::publish_record(&intent, &expected)?;
         write_record(&next, &expected, image)?;
         self.binding.check(current())?;
         if self.previous.is_some() {
@@ -226,6 +250,7 @@ impl Opened {
         Ok(())
     }
 }
+mod recovery;
 pub(crate) mod resident;
 pub(crate) mod visit;
 
