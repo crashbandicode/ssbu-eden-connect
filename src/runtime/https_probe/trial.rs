@@ -80,11 +80,6 @@ impl Trial {
             && self.maintenance.is_none() && !BUSY.load(Ordering::Acquire)
     }
 
-    /// Explicit L3 discovery on the editor; never open credentials to render a menu.
-    pub(in crate::runtime) fn regional_configured(&self) -> io::Result<bool> {
-        Ok(self.login.signed_in() || Path::new(STORE).join("session.bin").try_exists()?
-            || Path::new(STORE).join("session.prev").try_exists()?)
-    }
     pub(in crate::runtime) fn account_status(&mut self) -> &'static str {
         let mut store=self.saved.lock().unwrap();
         match store.load(Path::new(STORE)) {

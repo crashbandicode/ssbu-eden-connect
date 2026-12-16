@@ -294,13 +294,7 @@ impl Editor {
                 let key = self.online.take().unwrap().owner();
                 super::quickplay::teardown::retired(key);
             }
-            use super::quickplay::{switch, ServiceId};
-            match change.advance(|id| match id {
-                ServiceId::Nintendo => Ok(true),
-                ServiceId::OpenSmash => self.trial.regional_configured(),
-                ServiceId::Internal => super::entry_exists(crate::relay::quickplay::developer::SETTINGS),
-                ServiceId::EdenNso => Ok(switch::eden_nso_available()),
-            }) {
+            match change.advance() {
                 Ok(None) => return,
                 Ok(Some(id)) => {
                     self.switching = None;
@@ -361,7 +355,7 @@ impl Editor {
             n if n == Action::NextService as u8 => {
                 use super::quickplay::switch;
                 match switch::Change::begin(generation) {
-                    Ok(change) => self.switching = Some(change),
+                    Ok(change) => self.switching = change,
                     Err(reason) => { switch::reject(); self.publish(reason); }
                 }
             }

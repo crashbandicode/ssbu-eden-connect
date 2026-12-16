@@ -11,9 +11,7 @@ static STATUS: AtomicU8 = AtomicU8::new(IDLE);
 pub(in crate::runtime) fn pending() -> bool { STATUS.load(Acquire) == PENDING }
 pub(super) fn refused() -> bool { STATUS.load(Acquire) == REFUSED }
 
-/// Admission requires an authenticated fixed LAN companion bound to this
-/// visit. A provisioning file alone cannot admit the pending adapter.
-pub(in crate::runtime) fn eden_nso_available() -> bool { false }
+const SERVICE_LIST: &str = "sd:/ultimate/smash-switch-connect/online-services.txt";
 
 /// The top-level menu owner calls this on the single eligible L3 edge.
 pub(in crate::runtime) fn request() -> bool {
@@ -35,14 +33,14 @@ pub(in crate::runtime) fn reject() { STATUS.store(REFUSED, Release); }
 pub(super) fn admitted() { STATUS.store(IDLE, Release); }
 
 pub(in crate::runtime) struct Change {
-    from: ServiceId,
+    target: ServiceId,
     generation: u32,
     stock_exit: bool,
 }
 
 impl Change {
     pub(in crate::runtime) fn begin(generation: u32)
-        -> Result<Self, &'static str>
+        -> Result<Option<Self>, &'static str>
     {
         if !pending() || !local_scene::main_menu() || editor::pending_transition()
             || editor::form_generation() != generation {
@@ -52,17 +50,24 @@ impl Change {
             return Err("Previous Online visit has not retired");
         }
         let from = destination().ok_or("Previous private save has not retired")?;
+        // This neutral list is read once, on the editor and only for this L3.
+        let enabled = crate::relay::quickplay::service::EnabledServices::load(SERVICE_LIST.as_ref());
+        let target = enabled.next(from);
+        if target == from {
+            admitted();
+            return Ok(None);
+        }
         let stock_exit = from == ServiceId::Nintendo;
         if stock_exit && (!teardown_native::install() || !teardown::request_stock(generation)) {
             // restriction: INTERNAL-ONLINE
             return Err("Native Online retirement unavailable");
         }
-        Ok(Self { from, generation, stock_exit })
+        Ok(Some(Self { target, generation, stock_exit }))
     }
 
     /// Runs only while a single explicit switch is outstanding. The native
     /// writer/lease owners finish their normal retirement before publication.
-    pub(in crate::runtime) fn advance(&mut self, available: impl FnMut(ServiceId) -> std::io::Result<bool>) -> Result<Option<ServiceId>, &'static str> {
+    pub(in crate::runtime) fn advance(&mut self) -> Result<Option<ServiceId>, &'static str> {
         if self.stock_exit {
             let Some(ok) = teardown::take_stock_result(self.generation) else { return Ok(None) };
             self.stock_exit = false;
@@ -73,15 +78,7 @@ impl Change {
         if !local_scene::main_menu() || editor::pending_transition() {
             return Err("Online menu changed");
         }
-        // Availability can query a provider's provisioning metadata. Do not
-        // inspect another service's store until the old binding is settled.
-        let target = self.from.next_native(available)
-            // restriction: INTERNAL-ONLINE
-            .map_err(|_| "Cannot verify Online service configuration")?;
-        if target == self.from {
-            admitted();
-            return Ok(Some(target));
-        }
+        let target = self.target;
         // Use a new generation even if no title scene changed during the switch.
         editor::close();
         if target != ServiceId::Nintendo { install_adapters(); }
