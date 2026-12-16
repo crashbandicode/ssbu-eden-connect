@@ -236,6 +236,7 @@ impl Admitted {
         self.routes.entries.iter().find(|e| e.role == Role::Auth).map(|e| e.listener)
     }
 
+    #[cfg(any(test, target_os = "switch"))]
     pub(crate) fn leaf_digest(&self, current: BoundService, peer: SocketAddrV4) -> Option<[u8; 32]> {
         (self.owner() == current && self.routes.entries.iter()
             .any(|role| role.role.stream() && role.listener == peer))

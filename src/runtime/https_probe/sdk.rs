@@ -518,7 +518,9 @@ unsafe fn pinned_handshake(connection: *mut Connection, buffer: &mut [u8], pin: 
     *count = 0;
     let rc = unsafe { handshake_certificate(connection, size, count, buffer.as_mut_ptr(), buffer.len() as u32) };
     if rc != 0 { return rc; }
-    if *count == 1 && buffer.get(..*size as usize).is_some_and(|der|
+    // The SSL service can report the total number of certificates even when
+    // the caller requested only the raw leaf. The digest covers that leaf.
+    if *count > 0 && buffer.get(..*size as usize).is_some_and(|der|
         !der.is_empty() && crate::https::store::digest(der) == *pin) {
         return 0;
     }

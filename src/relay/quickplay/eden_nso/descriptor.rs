@@ -73,7 +73,7 @@ impl Descriptor {
             return Err(invalid());
         }
         let mut digest = [0; 32];
-        for (out, pair) in digest.iter_mut().zip(encoded.as_bytes().chunks_exact(2)) {
+        for (out, pair) in digest.iter_mut().zip(encoded.as_bytes().as_chunks::<2>().0.iter()) {
             *out = u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| invalid())?, 16)
                 .map_err(|_| invalid())?;
         }
