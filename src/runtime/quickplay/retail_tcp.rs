@@ -2,6 +2,7 @@
 //! The SDK retains its descriptor, polling, stream framing and ticket handling.
 pub(super) mod recovery_fd;
 pub(super) mod fixed_names;
+mod fixed_tls;
 mod websockets;
 
 use super::{account::Scope, native_scope, service_scope, tcp_boundary, BoundService, ServiceScope};

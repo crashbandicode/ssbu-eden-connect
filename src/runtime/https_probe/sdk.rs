@@ -431,6 +431,29 @@ pub(super) fn exchange<T>(
     })
 }
 
+unsafe fn import_ca(ctx: *mut Context, ca: &[u8]) -> io::Result<()> {
+    if ca.is_empty() { return Err(io::ErrorKind::InvalidData.into()); }
+    let length = u32::try_from(ca.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+    let mut id = 0;
+    sdk(unsafe { import_server_pki(ctx, &mut id, ca.as_ptr(), length, 1) })
+}
+
+/// The caller is the checked retail callback. Only its freshly created
+/// nn::ssl::Context is mutated, and retail retains its normal destructor.
+pub(in crate::runtime) unsafe fn import_retail_ca(ctx: *mut std::ffi::c_void, ca: &[u8]) -> io::Result<()> {
+    if ctx.is_null() { return Err(io::ErrorKind::InvalidInput.into()); }
+    unsafe { import_ca(ctx.cast(), ca) }
+}
+
+pub(in crate::runtime) fn peer_addr(fd: i32) -> io::Result<SocketAddrV4> {
+    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut len = size_of_val(&addr) as libc::socklen_t;
+    if unsafe { libc::getpeername(fd, (&mut addr as *mut libc::sockaddr_in).cast(), &mut len) } < 0 {
+        return Err(errno());
+    }
+    ipv4(addr, len)
+}
+
 fn with_connection<T>(
     fd: &Fd,
     name: &CStr,
@@ -457,10 +480,7 @@ fn with_connection<T>(
         session.context_live = true;
 
         if let Some(ca) = companion_ca {
-            if ca.is_empty() { return Err(io::ErrorKind::InvalidData.into()); }
-            let length = u32::try_from(ca.len()).map_err(|_| io::ErrorKind::InvalidData)?;
-            let mut id = 0;
-            sdk(import_server_pki(&mut session.ctx, &mut id, ca.as_ptr(), length, 1))?;
+            import_ca(&mut session.ctx, ca)?;
         }
 
         sdk(create_connection(&mut session.conn, &mut session.ctx))?;

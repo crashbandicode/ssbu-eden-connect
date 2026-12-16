@@ -178,6 +178,7 @@ impl Routes {
 /// only publishes it after both role handshakes complete in this selection.
 pub struct Admitted {
     routes: Routes,
+    anchor: std::sync::Arc<[u8]>,
     peer: Option<(std::num::NonZeroU64, SocketAddrV4)>,
 }
 
@@ -190,9 +191,11 @@ impl Routes {
     #[cfg(any(test, target_os = "switch"))]
     pub(crate) fn verify_roles(
         self,
+        anchor: std::sync::Arc<[u8]>,
         current: impl Fn() -> Option<BoundService>,
-        mut handshake: impl FnMut(&Destination) -> io::Result<()>,
+        mut handshake: impl FnMut(&Destination, &[u8]) -> io::Result<()>,
     ) -> io::Result<Admitted> {
+        if anchor.is_empty() { return Err(io::ErrorKind::InvalidData.into()); }
         for role in [Role::Auth, Role::Secure] {
             if current() != Some(self.owner) {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -202,13 +205,14 @@ impl Routes {
                 .iter()
                 .find(|entry| entry.role == role)
                 .ok_or(io::ErrorKind::InvalidData)?;
-            handshake(endpoint)?;
+            handshake(endpoint, &anchor)?;
         }
         if current() != Some(self.owner) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         Ok(Admitted {
             routes: self,
+            anchor,
             peer: None,
         })
     }
@@ -217,6 +221,25 @@ impl Routes {
 impl Admitted {
     pub fn owner(&self) -> BoundService {
         self.routes.owner
+    }
+
+    /// Both the pre-entry handshakes and the title callback use these same
+    /// public CA bytes. An admitted stream requires the connected peer tuple.
+    pub fn stream_anchor(&self, current: BoundService, peer: SocketAddrV4) -> Option<std::sync::Arc<[u8]>> {
+        if self.owner() != current { return None; }
+        self.routes.entries.iter().any(|entry| entry.role.stream() && entry.listener == peer)
+            .then(|| std::sync::Arc::clone(&self.anchor))
+    }
+
+    /// curl's URL host may be the mapped guest alias or its numeric form.
+    /// Select the provisioned certificate identity for that same listener only.
+    pub fn verification_name(&self, current: BoundService, peer: SocketAddrV4, host: &str) -> Option<&std::ffi::CStr> {
+        if self.owner() != current { return None; }
+        let numeric = host.parse::<Ipv4Addr>().ok();
+        self.routes.entries.iter().find(|entry| {
+            entry.role.stream() && entry.listener == peer
+                && (matches_name(host, &entry.name) || numeric.as_ref() == Some(peer.ip()))
+        })?.tls_name.as_deref()
     }
 
     pub fn resolve(&self, current: BoundService, name: &str) -> Option<Ipv4Addr> {

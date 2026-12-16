@@ -136,8 +136,9 @@ fn failed_or_stale_handshake_cannot_publish_admission() {
         let routes = Routes::new(owner, entries().into_boxed_slice(), Box::default()).unwrap();
         let mut attempted = Vec::new();
         let result = routes.verify_roles(
+            std::sync::Arc::from(&b"test CA"[..]),
             || Some(owner),
-            |role| {
+            |role, _| {
                 let role = role.role;
                 attempted.push(role);
                 if role == fail {
@@ -154,8 +155,9 @@ fn failed_or_stale_handshake_cannot_publish_admission() {
         let current = Cell::new(Some(owner));
         assert!(routes
             .verify_roles(
+                std::sync::Arc::from(&b"test CA"[..]),
                 || current.get(),
-                |role| {
+                |role, _| {
                     if role.role == revoke {
                         current.set(None);
                     }
@@ -173,7 +175,7 @@ fn matched_peer_does_not_outlive_its_session() {
     let peer = entries()[3].listener;
     let mut visit = Routes::new(owner, entries().into_boxed_slice(), Box::new([*peer.ip()]))
         .unwrap()
-        .verify_roles(|| Some(owner), |_| Ok(()))
+        .verify_roles(std::sync::Arc::from(&b"test CA"[..]), || Some(owner), |_, _| Ok(()))
         .unwrap();
     let session = NonZeroU64::MIN;
     let other = NonZeroU64::new(2).unwrap();
@@ -200,7 +202,7 @@ fn matched_peer_does_not_outlive_its_session() {
 pub(crate) fn admitted_fixture(owner: BoundService) -> Admitted {
     Routes::new(owner, entries().into_boxed_slice(), Box::default())
         .unwrap()
-        .verify_roles(|| Some(owner), |_| Ok(()))
+        .verify_roles(std::sync::Arc::from(&b"test CA"[..]), || Some(owner), |_, _| Ok(()))
         .unwrap()
 }
 
@@ -245,4 +247,23 @@ fn pending_preflight_belongs_to_the_original_task_and_visit() {
         .unwrap();
     assert!(token.to_bytes() == b"fixture");
     assert!(seat.poll_preflight(current, now, 8, false).is_err());
+}
+
+#[test]
+fn title_tls_uses_the_preflight_anchor_and_the_connected_roles_name() {
+    let owner = bound(ServiceId::EdenNso, 1);
+    let routes = Routes::new(owner, entries().into_boxed_slice(), Box::default()).unwrap();
+    let anchor: std::sync::Arc<[u8]> = std::sync::Arc::from(&b"test CA"[..]);
+    let visit = routes.verify_roles(anchor.clone(), || Some(owner), |_, ca| {
+        assert!(std::ptr::eq(ca.as_ptr(), anchor.as_ptr()));
+        Ok(())
+    }).unwrap();
+    let endpoints = entries();
+    let auth = endpoints[0].listener;
+    let secure = endpoints[1].listener;
+    assert!(std::sync::Arc::ptr_eq(&anchor, &visit.stream_anchor(owner, auth).unwrap()));
+    assert!(visit.verification_name(owner, secure, "secure.example") == endpoints[1].tls_name.as_deref());
+    assert!(visit.verification_name(owner, secure, "auth-lp1.example").is_none());
+    assert!(visit.stream_anchor(owner, endpoints[2].listener).is_none());
+    assert!(visit.stream_anchor(bound(ServiceId::EdenNso, 2), secure).is_none());
 }

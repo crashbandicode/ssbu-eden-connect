@@ -20,7 +20,7 @@ impl Routes {
         if !super::retail_tcp::fixed_names::install() {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        self.verify_roles(current, |endpoint| {
+        self.verify_roles(std::sync::Arc::from(ca_pem), current, |endpoint, ca| {
             let server = endpoint
                 .tls_name
                 .as_ref()
@@ -28,7 +28,7 @@ impl Routes {
             super::super::https_probe::sdk::verify_companion(
                 endpoint.listener,
                 server,
-                ca_pem,
+                ca,
                 check,
             )
         })

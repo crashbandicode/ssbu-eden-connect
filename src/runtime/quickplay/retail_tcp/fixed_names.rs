@@ -13,7 +13,9 @@ pub(super) fn selected() -> Option<BoundService> {
 }
 
 unsafe fn mapped(bound: BoundService, host: usize, port: Option<u16>) -> Option<Ipv4Addr> {
-    if host == 0 { return None; }
+    if host == 0 {
+        return None;
+    }
     // Both checked callers have already passed this live native C string to
     // their numeric parser. The lookup never retains its storage.
     let text = unsafe { CStr::from_ptr(host as *const _) }.to_str().ok()?;
@@ -36,10 +38,18 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
 unsafe fn curl_ip(ctx: &mut InlineCtx) {
     let Some(bound) = selected() else { return };
     ctx.registers[0].set_x(0);
-    let Some((owner, _)) = current_websocket() else { return };
-    if !owner.matches(ServiceScope::Private(bound)) { return; }
-    let Ok(port) = u16::try_from(ctx.registers[19].x() as u32) else { return };
-    let Some(ip) = (unsafe { mapped(bound, ctx.registers[20].x() as usize, Some(port)) }) else { return };
+    let Some((owner, _)) = current_websocket() else {
+        return;
+    };
+    if !owner.matches(ServiceScope::Private(bound)) {
+        return;
+    }
+    let Ok(port) = u16::try_from(ctx.registers[19].x() as u32) else {
+        return;
+    };
+    let Some(ip) = (unsafe { mapped(bound, ctx.registers[20].x() as usize, Some(port)) }) else {
+        return;
+    };
     // Main+0x6550 sets fp=sp+0x30. +0x6564 passes sp+8 for the IPv4.
     let target = (ctx.registers[29].x() as *mut u8).wrapping_sub(0x28);
     unsafe { target.cast::<[u8; 4]>().write_unaligned(ip.octets()) };
@@ -51,13 +61,42 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
     *READY.get_or_init(|| {
         let base = unsafe { getRegionAddress(Region::Text) } as usize;
         let end = unsafe { getRegionAddress(Region::Rodata) } as usize;
-        let Some(len) = end.checked_sub(base) else { return false };
-        if base == 0 { return false; }
+        let Some(len) = end.checked_sub(base) else {
+            return false;
+        };
+        if base == 0 {
+            return false;
+        }
         let text = unsafe { std::slice::from_raw_parts(base as *const u8, len) };
-        for (offset, expected) in [(0x1bed38, 0x7d2d6922), (0x6574, 0x6e90acad)] {
-            let Some(bytes) = text.get(offset..offset + 64) else { return false };
-            let hash = bytes.iter().fold(2166136261u32, |h, b| (h ^ u32::from(*b)).wrapping_mul(16777619));
-            if hash != expected { return false; }
+        for (offset, expected) in [
+            (0x1bed38, 0x7d2d6922),
+            (0x6574, 0x6e90acad),
+            (0x224604, 0xc4dbcb54),
+            (0x224614, 0x10fcbb63),
+            (0x225d30, 0xb04e03dc),
+            (0x225d50, 0x9efffb70),
+            (0x225d90, 0xa88459dc),
+            (0x26728, 0x9634f4ad),
+            (0x26774, 0x85b66f93),
+            (0x2679c, 0x434f236e),
+            (0x267bc, 0xbea5db9b),
+            (0x267f8, 0x7c0bc0c6),
+            (0x26814, 0x4c50414d),
+            (0x2666c, 0x1ee2014a),
+            (0x26670, 0x15e968de),
+        ] {
+            let Some(bytes) = text.get(offset..offset + 64) else {
+                return false;
+            };
+            let hash = bytes.iter().fold(2166136261u32, |h, b| {
+                (h ^ u32::from(*b)).wrapping_mul(16777619)
+            });
+            if hash != expected {
+                return false;
+            }
+        }
+        if !super::fixed_tls::install(base) {
+            return false;
         }
         skyline::install_hooks!(station_ip, curl_ip);
         true
