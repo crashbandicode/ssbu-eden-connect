@@ -260,11 +260,9 @@ impl Jobs {
         true
     }
 
-    fn with_peer<R>(
-        &self,
-        key: u64,
-        action: impl FnOnce(&mut peer::PeerWitness) -> R,
-    ) -> Option<R> {
+    // Seven title callbacks share the same nonblocking visit reservation.
+    #[inline(never)]
+    fn peer_visit(&self, key: u64) -> Option<std::sync::MutexGuard<'_, Visit>> {
         let Ok(mut visit) = self.visit.try_lock() else {
             self.peer_missed.store(true, Release);
             return None;
@@ -275,12 +273,22 @@ impl Jobs {
         if self.peer_missed.swap(false, AcqRel) {
             visit.peer.clear();
         }
-        let result = action(&mut visit.peer);
+        Some(visit)
+    }
+
+    #[inline(never)]
+    fn finish_peer(&self, mut visit: std::sync::MutexGuard<'_, Visit>) -> bool {
         if self.peer_missed.load(Acquire) {
             visit.peer.clear();
-            return None;
+            return false;
         }
-        Some(result)
+        true
+    }
+
+    fn with_peer<R>(&self, key: u64, action: impl FnOnce(&mut peer::PeerWitness) -> R) -> Option<R> {
+        let mut visit = self.peer_visit(key)?;
+        let result = action(&mut visit.peer);
+        self.finish_peer(visit).then_some(result)
     }
 
     fn register(&self, object: usize, cell: &AtomicUsize) {

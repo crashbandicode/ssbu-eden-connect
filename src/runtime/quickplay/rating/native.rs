@@ -239,11 +239,16 @@ unsafe fn scored_frame(
 
 // Losing an event under contention invalidates the old observations. Neither a
 // receiver nor a result producer waits for another game thread.
+#[inline(never)]
+fn peer_visit_key() -> Option<u64> {
+    match super::super::service_scope() {
+        ServiceScope::Private(bound) => Some(stamp(bound)),
+        _ => None,
+    }
+}
+
 pub(super) fn with_peer<R>(action: impl FnOnce(&mut peer::PeerWitness) -> R) -> Option<R> {
-    let ServiceScope::Private(bound) = super::super::service_scope() else {
-        return None;
-    };
-    JOBS.with_peer(stamp(bound), action)
+    JOBS.with_peer(peer_visit_key()?, action)
 }
 
 // Resolve the calculator's own station through its genuine station-key lookup.
