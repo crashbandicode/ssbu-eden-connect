@@ -3,41 +3,33 @@ use super::OnlineMode;
 use crate::https::Visit;
 use std::{ffi::CStr, num::NonZeroU64};
 
-/// Provision this empty marker first, before writing either private provider's settings.
-pub const ISOLATED_BOOT: &CStr = c"sd:/ultimate/smash-switch-connect/isolated-online";
+/// A neutral crash journal is the only Quickplay path inspected at startup.
 pub(crate) const PENDING: &CStr = c"sd:/ultimate/smash-switch-connect/online-visit.pending";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Boot {
     Ordinary,
-    Isolated,
     Interrupted,
 }
 
 impl Boot {
-    pub fn detect(mut exists: impl FnMut(&CStr) -> std::io::Result<bool>) -> std::io::Result<Self> {
-        Ok(if exists(PENDING)? {
-            Self::Interrupted
-        } else if exists(ISOLATED_BOOT)? {
-            Self::Isolated
-        } else {
-            Self::Ordinary
-        })
+    pub fn detect(exists: impl FnOnce(&CStr) -> std::io::Result<bool>) -> std::io::Result<Self> {
+        Ok(if exists(PENDING)? { Self::Interrupted } else { Self::Ordinary })
     }
 
-    /// Consult the neutral boot markers again only after positive cold reconciliation.
-    /// A storage error never selects Nintendo or enables an admission.
     #[cfg(any(target_os = "switch", test))]
-    pub(crate) fn after_restart(self, recover: impl FnOnce() -> std::io::Result<()>, exists: impl FnMut(&CStr) -> std::io::Result<bool>) -> Self {
-        if self == Self::Ordinary { return self; }
-        if recover().is_err() { return Self::Interrupted; }
-        if self == Self::Interrupted { Self::detect(exists).unwrap_or(Self::Interrupted) } else { self }
+    pub(crate) fn after_restart(self, recover: impl FnOnce() -> std::io::Result<()>) -> Self {
+        if self == Self::Interrupted && recover().is_err() {
+            Self::Interrupted
+        } else {
+            Self::Ordinary
+        }
     }
 
     pub fn before_selection(self) -> OnlineMode {
         match self {
             Self::Ordinary => OnlineMode::Nintendo,
-            Self::Isolated | Self::Interrupted => OnlineMode::Closed,
+            Self::Interrupted => OnlineMode::Closed,
         }
     }
 }
@@ -139,52 +131,31 @@ impl NativeProfile {
 mod tests {
     use super::*;
     #[test]
-    fn ordinary_and_interrupted_boots_consult_only_the_neutral_marker() {
-        for (files, expected) in [
-            (vec![], OnlineMode::Nintendo),
-            (vec![PENDING], OnlineMode::Closed),
-            (vec![ISOLATED_BOOT], OnlineMode::Closed),
-            (
-                vec![ISOLATED_BOOT, NativeProfile::Arena.settings()],
-                OnlineMode::Closed,
-            ),
-            (
-                vec![ISOLATED_BOOT, NativeProfile::OpenSmash.settings()],
-                OnlineMode::Closed,
-            ),
-        ] {
+    fn unselected_boot_checks_only_the_neutral_journal_once() {
+        for (present, expected) in [(false, Boot::Ordinary), (true, Boot::Interrupted)] {
+            let mut paths = Vec::new();
             let boot = Boot::detect(|path| {
-                assert!(path == ISOLATED_BOOT || path == PENDING);
-                Ok(files.contains(&path))
-            })
-            .unwrap();
-            assert!(boot.before_selection() == expected);
+                paths.push(path.to_owned());
+                Ok(present)
+            }).unwrap();
+            assert_eq!(paths, [PENDING.to_owned()]);
+            assert_eq!(boot, expected);
             for provider in [NativeProfile::OpenSmash, NativeProfile::Arena] {
-                assert!(provider
-                    .open_settings::<()>(boot.before_selection(), |_| {
-                        panic!("opened a provider store before selection")
-                    })
-                    .is_err());
+                assert!(provider.open_settings::<()>(boot.before_selection(), |_| {
+                    panic!("opened provider storage before selection")
+                }).is_err());
             }
-        }
-        for selected in [false, true] {
-            assert!(Boot::detect(|p| Ok(p == PENDING || (p == ISOLATED_BOOT && selected)))
-                .is_ok_and(|b| b == Boot::Interrupted));
         }
         assert!(Boot::detect(|_| Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
     }
 
     #[test]
-    fn cold_reconciliation_restores_the_selected_boot_before_private_hooks() {
-        for isolated in [false, true] {
-            let before = Boot::detect(|p| Ok(p == PENDING || (isolated && p == ISOLATED_BOOT))).unwrap();
-            let now = before.after_restart(|| Ok(()), |p| Ok(isolated && p == ISOLATED_BOOT));
-            assert_eq!(now, if isolated {Boot::Isolated} else {Boot::Ordinary});
-            assert_eq!(now.before_selection() == OnlineMode::Nintendo, !isolated);
-        }
-        assert_eq!(Boot::Ordinary.after_restart(|| panic!("ordinary boot opened private storage"), |_| unreachable!()), Boot::Ordinary);
-        assert_eq!(Boot::Interrupted.after_restart(|| Err(std::io::ErrorKind::InvalidData.into()), |_| unreachable!()), Boot::Interrupted);
-        assert_eq!(Boot::Interrupted.after_restart(|| Ok(()), |_| Err(std::io::ErrorKind::Other.into())), Boot::Interrupted);
+    fn cold_recovery_requires_positive_evidence_and_returns_to_stock_only_on_success() {
+        assert_eq!(Boot::Ordinary.after_restart(|| panic!("ordinary boot opened private storage")),
+                   Boot::Ordinary);
+        assert_eq!(Boot::Interrupted.after_restart(|| Ok(())).before_selection(), OnlineMode::Nintendo);
+        assert_eq!(Boot::Interrupted.after_restart(|| Err(std::io::ErrorKind::InvalidData.into()))
+                   .before_selection(), OnlineMode::Closed);
     }
 
     #[test]

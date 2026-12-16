@@ -202,6 +202,12 @@ impl Transition {
         key != 0 && at_main && self.0.compare_exchange(0, Self::word(key, Phase::Requested), AcqRel, Acquire).is_ok()
     }
 
+    /// An admitted relay with no native Online entry has no retail secure
+    /// session. Hand it to the existing LEAVE sender before replacing it.
+    pub(super) fn leave_unentered(&self, key: u32) -> bool {
+        key != 0 && self.0.compare_exchange(0, Self::word(key, Phase::Leave), AcqRel, Acquire).is_ok()
+    }
+
     pub(super) fn advance(&self, key: u32, from: Phase, to: Phase) -> bool {
         self.0.compare_exchange(Self::word(key, from), Self::word(key, to), AcqRel, Acquire).is_ok()
     }
@@ -238,6 +244,31 @@ mod active {
 
     pub(in crate::runtime) static STATE: Transition = Transition::new();
 
+    // The existing private fence consumes STATE.busy(). Keep stock logout
+    // separate: an old Nintendo request must retain its retail route while
+    // the native dispatcher logs it out.
+    static STOCK_EXIT: Transition = Transition::new();
+
+    pub(in crate::runtime::quickplay) fn request_stock(key: u32) -> bool {
+        !STATE.busy() && STOCK_EXIT.request(key, local_scene::main_menu())
+    }
+
+    pub(in crate::runtime::quickplay) fn stock_requested(key: u32) -> bool {
+        STOCK_EXIT.owner(Requested) == Some(key)
+    }
+
+    /// Only a positively idle native owner can complete without a logout job.
+    pub(in crate::runtime::quickplay) fn already_disconnected(key: u32) {
+        STOCK_EXIT.advance(key, Requested, Drained);
+    }
+
+    pub(in crate::runtime::quickplay) fn take_stock_result(key: u32) -> Option<bool> {
+        if STOCK_EXIT.reset(key, Drained) { Some(true) }
+        else if STOCK_EXIT.reset(key, Failed) { Some(false) }
+        else { None }
+    }
+
+
     fn old_at_main(key: u32) -> bool {
         let owner = u64::from(key);
         local_scene::main_menu() && NATIVE.load(Acquire) == owner && READY.load(Acquire) == owner
@@ -250,12 +281,17 @@ mod active {
         }
     }
 
-    pub(in crate::runtime) fn requested() -> Option<u32> { STATE.owner(Requested) }
-    pub(in crate::runtime) fn running() -> Option<u32> { STATE.owner(Running) }
+    pub(in crate::runtime) fn requested() -> Option<u32> { STATE.owner(Requested).or_else(|| STOCK_EXIT.owner(Requested)) }
+    pub(in crate::runtime) fn running() -> Option<u32> { STATE.owner(Running).or_else(|| STOCK_EXIT.owner(Running)) }
 
-    pub(in crate::runtime) fn reject(key: u32) { STATE.reset(key, Requested); }
+    pub(in crate::runtime) fn reject(key: u32) {
+        if !STOCK_EXIT.advance(key, Requested, Failed) { STATE.reset(key, Requested); }
+    }
 
     pub(in crate::runtime) fn start(key: u32) -> bool {
+        if stock_requested(key) {
+            return local_scene::main_menu() && STOCK_EXIT.advance(key, Requested, Running);
+        }
         if !old_at_main(key) {
             STATE.reset(key, Requested);
             return false;
@@ -264,6 +300,7 @@ mod active {
     }
 
     pub(in crate::runtime) fn complete(key: u32, success: bool) {
+        if STOCK_EXIT.advance(key, Running, if success { Drained } else { Failed }) { return; }
         if STATE.advance(key, Running, if success { Drained } else { Failed }) && !success {
             // The normal account and socket adapters already fail closed when
             // their selection no longer owns the native generation.
@@ -369,6 +406,22 @@ mod tests {
         sample_failed_owner(&observation);
         observation.withdraw_secure(7);
         recover_failed_owner(&change, &observation);
+    }
+
+    #[test]
+    fn leaving_an_unentered_binding_cannot_replace_an_active_logout() {
+        let old = Transition::new();
+        assert!(!old.leave_unentered(0));
+        assert!(old.request(12, true));
+        assert!(!old.leave_unentered(12));
+        assert!(!old.leave_unentered(13));
+        assert!(old.advance(12, Requested, Running));
+        assert!(!old.leave_unentered(13));
+        let prepared = Transition::new();
+        assert!(prepared.leave_unentered(13));
+        assert_eq!(prepared.owner(Leave), Some(13));
+        assert!(!prepared.advance(12, Leave, Left));
+        assert!(prepared.advance(13, Leave, Left));
     }
 
     #[test]

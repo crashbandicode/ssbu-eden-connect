@@ -106,6 +106,7 @@ pub(super) struct Editor {
     pub(super) trial: super::https_probe::Trial,
     online: Option<super::quickplay::Entry>,
     preparing_region: Option<u32>,
+    switching: Option<super::quickplay::switch::Change>,
     account: Account,
     account_note: &'static str,
     ip: Option<Ipv4Addr>,
@@ -121,7 +122,7 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 }
 impl Editor {
     pub(super) fn new() -> Self {
-        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,
+        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,
             account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None}
     }
@@ -224,20 +225,24 @@ impl Editor {
         use super::quickplay as qp;
         let result = (|| {
             if qp::interrupted_boot() { return Err("Previous private save has not retired"); }
-            let open = if qp::fixture_override() {
-                qp::Entry::open(generation, qp::opensmash)
-            } else {
-                let game = qp::regional_game_visit(generation).ok_or("Quickplay selection closed")?;
-                if first {
-                    crate::relay::quickplay::private_image::visit::before_private_selection()
-                        .map_err(|_| "Previous private save has not retired")?;
+            let bound = qp::preparing_service(u64::from(generation)).ok_or("Online selection closed")?;
+            let open = match bound.service {
+                qp::ServiceId::Internal => qp::Entry::open(generation, qp::opensmash),
+                qp::ServiceId::EdenNso => return Err("Eden NSO admission unavailable"),
+                qp::ServiceId::Nintendo => return Err("Private service selection closed"),
+                qp::ServiceId::OpenSmash => {
+                    let game = qp::regional_game_visit(generation).ok_or("Quickplay selection closed")?;
+                    if first {
+                        crate::relay::quickplay::private_image::visit::before_private_selection()
+                            .map_err(|_| "Previous private save has not retired")?;
+                    }
+                    let choice = self.official.unwrap_or_default();
+                    let Some(relay) = self.trial.prepare_native_region(game, choice, first)? else {
+                        self.preparing_region = Some(generation);
+                        return Ok(None);
+                    };
+                    qp::Entry::open(generation, |_, _| Ok(relay))
                 }
-                let choice = self.official.unwrap_or_default();
-                let Some(relay) = self.trial.prepare_native_region(game, choice, first)? else {
-                    self.preparing_region = Some(generation);
-                    return Ok(None);
-                };
-                qp::Entry::open(generation, |_| Ok(relay))
             };
             open.map(Some).map_err(|error| match error.kind() {
                 std::io::ErrorKind::NotFound => "Private save or OpenSmash configuration missing",
@@ -256,6 +261,7 @@ impl Editor {
             Err(message) => {
                 self.preparing_region = None;
                 qp::rejected(generation);
+                qp::switch::reject();
                 self.publish(message);
             }
         }
@@ -278,6 +284,34 @@ impl Editor {
                     } else { "OpenSmash Online closed" });
                 }
             }
+        }
+        if let Some(change) = &mut self.switching {
+            if self.online.as_ref().is_some_and(|old| old.leave_unentered()) {
+                let key = self.online.take().unwrap().owner();
+                super::quickplay::teardown::retired(key);
+            }
+            match change.advance() {
+                Ok(None) => return,
+                Ok(Some(id)) => {
+                    self.switching = None;
+                    if id != super::quickplay::ServiceId::Nintendo {
+                        let generation = form_generation();
+                        let profile = crate::relay::quickplay::profile::NativeProfile::OpenSmash;
+                        if super::quickplay::reserve_selection(profile, generation) {
+                            self.open_quickplay(generation, true);
+                        } else {
+                            super::quickplay::switch::reject();
+                            self.publish("Online selection closed");
+                        }
+                    }
+                }
+                Err(reason) => {
+                    self.switching = None;
+                    super::quickplay::switch::reject();
+                    self.publish(reason);
+                }
+            }
+            return;
         }
         let visit=VISIT.load(Ordering::Acquire);
         if self.visit!=visit { erase(&mut self.password); self.visit=visit;self.submitted=false;self.publish(""); }
@@ -302,16 +336,37 @@ impl Editor {
         self.complete();
         if self.pending.is_some() || super::quickplay::save_view::returning() { return; }
         let Some((generation,action))=REQUEST.take() else {return;};
-        if generation!=visit { REQUEST.finished(generation); return; }
+        if generation!=visit {
+            if action == Action::NextService as u8 { super::quickplay::switch::reject(); }
+            REQUEST.finished(generation); return;
+        }
         if super::quickplay::private_owner_present()
-            && action != Action::OpenSmashMenu as u8 && action != Action::InternalOnline as u8 {
+            && action != Action::OpenSmashMenu as u8 && action != Action::InternalOnline as u8
+            && action != Action::NextService as u8 {
             // The private visit owns this editor through terminal cleanup.
             REQUEST.finished(generation);
             return;
         }
         match action {
+            n if n == Action::NextService as u8 => {
+                use super::quickplay::{switch, ServiceId};
+                let result = switch::Change::begin(generation, |id| match id {
+                    ServiceId::Nintendo => true,
+                    ServiceId::OpenSmash => self.trial.regional_configured(),
+                    ServiceId::Internal => super::entry_exists(crate::relay::quickplay::developer::SETTINGS)
+                        .unwrap_or(false),
+                    // The LAN fixture's process-scoped route needs positive visit qualification.
+                    ServiceId::EdenNso => switch::eden_nso_available(),
+                });
+                match result {
+                    Ok(Some(change)) => {
+                        self.switching = Some(change);
+                    }
+                    Ok(None) => (),
+                    Err(reason) => { switch::reject(); self.publish(reason); }
+                }
+            }
             n if n == Action::OpenSmashMenu as u8 => {
-                super::quickplay::show_if_configured();
                 self.publish("");
             }
             n if n == Action::InternalOnline as u8 => {

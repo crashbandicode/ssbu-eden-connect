@@ -1,5 +1,5 @@
 //! Per-visit owner of the private outer UDP connection.
-use super::{account, mode, native_scope, BoundUdp, READY, SELECTED};
+use super::{account, mode, native_scope, preparing_service, BoundService, BoundUdp, READY, SELECTED};
 use crate::{
     datagram::Tag,
     https::Visit,
@@ -12,6 +12,7 @@ use std::{io, net::SocketAddrV4, sync::{atomic::{AtomicBool, Ordering}, Arc}, ti
 
 pub(in crate::runtime) struct Scope {
     visit: Visit,
+    bound: BoundService,
     tag: Tag,
     stopped: AtomicBool,
     endpoint: SocketAddrV4,
@@ -20,7 +21,8 @@ pub(in crate::runtime) struct Scope {
 impl Scope {
     fn current(&self) -> io::Result<OnlineMode> {
         let current = mode(self.tag.session);
-        if self.stopped.load(Ordering::Acquire) || current != OnlineMode::Internal(self.visit) {
+        if self.stopped.load(Ordering::Acquire) || current != OnlineMode::Internal(self.visit)
+            || preparing_service(self.tag.session) != Some(self.bound) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         Ok(current)
@@ -60,8 +62,10 @@ impl Lease {
         let Some(visit) = NativeProfile::visit(key) else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
+        let bound = preparing_service(key).ok_or(io::ErrorKind::PermissionDenied)?;
         let scope = Arc::new(Scope {
             visit,
+            bound,
             tag: Tag {
                 fd: -1, // Only the visit tags cross the worker boundary.
                 generation: visit.scene.get(),
@@ -148,7 +152,8 @@ impl Protocol for Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         let key = self.scope.tag.session;
-        if super::TEARDOWN.owner(super::Phase::Leave).map(u64::from) == Some(key) {
+        if super::TEARDOWN.owner(super::Phase::Leave).map(u64::from) == Some(key)
+            && preparing_service(key) == Some(self.scope.bound) {
             let now = self.start.elapsed().as_millis() as u64;
             if let Some((to, bytes)) = self.outer.take_leave(mode(key), now) {
                 if to == self.scope.endpoint && self.socket.write_packet(to, &bytes).is_ok() {

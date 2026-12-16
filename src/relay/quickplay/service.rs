@@ -29,11 +29,12 @@ pub struct Descriptor {
     pub solo: bool,
     pub battle_arenas: bool,
     pub rating: bool,
+    pub local_rooms: bool,
 }
 
 impl Descriptor {
     const fn native(id: ServiceId, banner: &'static str) -> Self {
-        Self { id, banner, solo: true, battle_arenas: true, rating: true }
+        Self { id, banner, solo: true, battle_arenas: true, rating: true, local_rooms: false }
     }
 }
 
@@ -41,7 +42,10 @@ impl Descriptor {
 // This table contains no addresses or account material.
 pub const SERVICES: [Descriptor; 4] = [
     Descriptor::native(ServiceId::Nintendo, "Nintendo Online"),
-    Descriptor { id: ServiceId::EdenNso, banner: "Eden NSO", solo: false, battle_arenas: false, rating: false },
+    // Host capabilities are documented. Advertise guest operations once the
+    // current title can positively identify its bound LAN companion.
+    Descriptor { id: ServiceId::EdenNso, banner: "Eden NSO", solo: false,
+                 battle_arenas: false, rating: false, local_rooms: false },
     Descriptor::native(ServiceId::Internal, "Mock OpenSmash Online"),
     Descriptor::native(ServiceId::OpenSmash, "OpenSmash Online"),
 ];

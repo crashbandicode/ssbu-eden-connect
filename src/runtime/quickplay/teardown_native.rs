@@ -168,6 +168,12 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
             }
         }
         if running.is_none() {
+            if teardown::stock_requested(generation)
+                && retired_native(manager, base, lower, system, field(base, MESH_SLOT))
+            {
+                teardown::already_disconnected(generation);
+                return;
+            }
             if requested != Some(generation) || field::<usize>(owner, 0xa8) == 0 {
                 return;
             }
@@ -377,6 +383,11 @@ pub(super) fn withdraw(key: u64) {
 }
 
 pub(super) fn install() -> bool {
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INSTALLED.get_or_init(install_once)
+}
+
+fn install_once() -> bool {
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
     let rodata = unsafe { getRegionAddress(Region::Rodata) } as usize;
     let bss = unsafe { getRegionAddress(Region::Bss) } as usize;

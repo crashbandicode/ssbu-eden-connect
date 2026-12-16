@@ -1,8 +1,9 @@
-//! Native private Online is selected at Main on a privately owned boot.
+//! Native Online service ownership across Main selection, admission and retirement.
 mod account;
 pub(super) mod teardown;
 mod teardown_native;
 use teardown::{Phase, STATE as TEARDOWN};
+pub(in crate::runtime) mod switch;
 mod lease;
 mod recovery_lease;
 mod save_native;
@@ -21,8 +22,10 @@ pub(super) mod tcp_boundary;
 
 use super::{editor, local_scene, BoundUdp};
 use crate::relay::quickplay::profile::{Boot, NativeProfile};
+pub(in crate::runtime) use crate::relay::quickplay::service::{BoundService, ServiceId, ServiceScope};
+use std::num::NonZeroU32;
 use crate::{
-    relay::quickplay::{developer, OnlineMode},
+    relay::quickplay::OnlineMode,
 };
 use std::{
     io,
@@ -31,23 +34,33 @@ use std::{
     time::Instant,
 };
 
-static VISIBLE: AtomicBool = AtomicBool::new(false);
 static SELECTED: AtomicU64 = AtomicU64::new(0);
 
-// NATIVE is set only by a second, explicit A on the admitted private seat.
+// Native A on the eligible Online tile commits an already admitted visit.
 // Keep its ownership on transport loss until leaving the native Online sequence.
 pub(super) static PRIVATE_BOOT: AtomicBool = AtomicBool::new(false);
-const FIXTURE: u8 = 1;
-const INTERRUPTED: u8 = 2;
-static PRIVATE_ROUTE: AtomicU8 = AtomicU8::new(0);
+// Adapter residency outlives a private visit. Destination and generation,
+// rather than residency, determine which account/store may be used.
+const INTERRUPTED: u8 = u8::MAX;
+static PRIVATE_ROUTE: AtomicU8 = AtomicU8::new(ServiceId::Nintendo as u8);
 
-pub(in crate::runtime) fn fixture_override() -> bool { PRIVATE_ROUTE.load(Ordering::Acquire) == FIXTURE }
-pub(super) fn interrupted_boot() -> bool { PRIVATE_ROUTE.load(Ordering::Acquire) == INTERRUPTED }
+fn destination() -> Option<ServiceId> {
+    crate::relay::quickplay::service::SERVICES.get(PRIVATE_ROUTE.load(Ordering::Acquire) as usize)
+        .map(|descriptor| descriptor.id)
+}
+
+pub(in crate::runtime) fn fixture_override() -> bool {
+    matches!(destination(), Some(ServiceId::Internal))
+}
+
+pub(super) fn interrupted_boot() -> bool {
+    PRIVATE_ROUTE.load(Ordering::Acquire) == INTERRUPTED
+}
 
 /// The Phase A account worker requires a visit distinct from every Local Wireless visit.
 /// Local Wireless admission numbers originate as u32; native Quickplay uses the high bit.
 pub(in crate::runtime) fn regional_account_visit() -> Option<crate::https::Visit> {
-    if !PRIVATE_BOOT.load(Ordering::Acquire) || PRIVATE_ROUTE.load(Ordering::Acquire) != 0 { return None; }
+    if !PRIVATE_BOOT.load(Ordering::Acquire) || destination() != Some(ServiceId::OpenSmash) { return None; }
     let key = SELECTED.load(Ordering::Acquire);
     if NativeProfile::from_key(key) != Some(NativeProfile::OpenSmash) { return None; }
     let OnlineMode::Internal(mut visit) = preparation_mode(key) else { return None };
@@ -58,18 +71,54 @@ static NATIVE: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicU64 = AtomicU64::new(0);
 static HOOKS: OnceLock<bool> = OnceLock::new();
 
-// Every private account and socket adapter consults this same decision.
+/// The editor retains this pair before starting a provider operation. A
+/// generation alone is never sufficient to choose a store or destination.
+pub(in crate::runtime) fn preparing_service(key: u64) -> Option<BoundService> {
+    let service = destination()?;
+    if !matches!(service, ServiceId::OpenSmash | ServiceId::Internal | ServiceId::EdenNso)
+        || !matches!(preparation_mode(key), OnlineMode::Internal(_)) {
+        return None;
+    }
+    Some(BoundService { service, generation: NonZeroU32::new(u32::try_from(key).ok()?)? })
+}
+
+pub(in crate::runtime) fn service_scope() -> ServiceScope {
+    let key = NATIVE.load(Ordering::Acquire);
+    if key != 0 && READY.load(Ordering::Acquire) == key && storage_permits(key) {
+        if let Some(bound) = preparing_service(key) {
+            return ServiceScope::Private(bound);
+        }
+    }
+    if destination() == Some(ServiceId::Nintendo) && !private_owner_present() {
+        ServiceScope::Stock
+    } else {
+        ServiceScope::Closed
+    }
+}
+
 #[inline(never)]
 fn native_scope() -> account::Scope {
-    let key = NATIVE.load(Ordering::Acquire);
-    let Some(visit) = NativeProfile::visit(key) else {
-        return if PRIVATE_BOOT.load(Ordering::Acquire) { account::Scope::Closed } else { account::Scope::Stock };
-    };
-    if SELECTED.load(Ordering::Acquire) == key && READY.load(Ordering::Acquire) == key
-        && storage_permits(key) {
-        account::Scope::Internal(visit)
-    } else {
-        account::Scope::Closed
+    match service_scope() {
+        ServiceScope::Stock => account::Scope::Stock,
+        ServiceScope::Closed => account::Scope::Closed,
+        ServiceScope::Private(bound) => {
+            let key = u64::from(bound.generation.get());
+            account::Scope::Internal(NativeProfile::visit(key).unwrap())
+        }
+    }
+}
+
+pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
+    use crate::dashboard_layout::BannerMode;
+    if switch::refused() { return BannerMode::Refused; }
+    if switch::pending() { return BannerMode::Pending; }
+    match destination() {
+        None => BannerMode::Refused,
+        Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => BannerMode::Nintendo,
+        Some(id) if native_ready() || matches!(service_scope(), ServiceScope::Private(_)) => {
+            BannerMode::Private(id.descriptor().banner)
+        }
+        _ => BannerMode::Pending,
     }
 }
 
@@ -106,17 +155,14 @@ pub(super) fn boot() -> Boot {
 }
 
 pub(super) fn install(boot: Boot) {
-    let boot = boot.after_restart(crate::relay::quickplay::private_image::visit::recover_cold, super::entry_exists);
+    let boot = boot.after_restart(crate::relay::quickplay::private_image::visit::recover_cold);
     if boot.before_selection() == OnlineMode::Nintendo { return; }
-    // Only an explicitly marked lab boot can read the private test endpoint.
-    // A marked boot with a missing or invalid fixture never selects the regional service.
-    let route = if boot == Boot::Interrupted {
-        INTERRUPTED
-    } else if super::entry_exists(c"sd:/ultimate/smash-switch-connect/developer-automation")
-        .unwrap_or_else(|_| std::process::exit(1)) {
-        FIXTURE
-    } else { 0 };
-    PRIVATE_ROUTE.store(route, Ordering::Release);
+    // A positively identified but unrecoverable journal closes all routes.
+    PRIVATE_ROUTE.store(INTERRUPTED, Ordering::Release);
+    install_adapters();
+}
+
+fn install_adapters() {
     PRIVATE_BOOT.store(true, Ordering::Release);
     let ready = *HOOKS.get_or_init(|| {
         account::install() && retail_tcp::install() &&
@@ -130,40 +176,10 @@ pub(super) fn install(boot: Boot) {
     }
 }
 
-pub(super) fn visible() -> bool {
-    VISIBLE.load(Ordering::Acquire)
-}
-pub(super) fn show_if_configured() {
-    VISIBLE.store(
-        PRIVATE_BOOT.load(Ordering::Acquire) && (!fixture_override() || super::entry_exists(developer::SETTINGS).unwrap_or(false)),
-        Ordering::Release,
-    );
-}
-pub(super) fn select() -> bool {
-    if !visible() { return false; }
-    if interrupted_boot() { return editor::request(editor::Action::InternalOnline); }
-    if TEARDOWN.busy() {
-        if !teardown::recover_on_selection() { return false; }
-        if save_view::busy() {
-            // The user's request survives the final Main-frame restore. The next
-            // generation stays unselected until its predecessor releases storage.
-            return editor::request(editor::Action::InternalOnline);
-        }
-    }
-    select_for(NativeProfile::OpenSmash, editor::Action::InternalOnline)
-}
-
 pub(super) fn reserve_selection(profile: NativeProfile, generation: u32) -> bool {
     PRIVATE_BOOT.load(Ordering::Acquire) && !interrupted_boot() && !save_view::busy() && !TEARDOWN.busy() && generation != 0 && local_scene::main_menu()
         && NATIVE.load(Ordering::Acquire) == 0 && editor::form_generation() == generation
         && SELECTED.compare_exchange(0, profile.key(generation), Ordering::AcqRel, Ordering::Acquire).is_ok()
-}
-
-pub(super) fn select_for(profile: NativeProfile, action: editor::Action) -> bool {
-    if !reserve_selection(profile, editor::form_generation()) { return false; }
-    if editor::request(action) { return true; }
-    revoke();
-    false
 }
 
 pub(super) fn selected_for(generation: u32) -> bool {
@@ -195,7 +211,8 @@ pub(super) fn revoke() {
 
 fn storage_permits(key: u64) -> bool {
     match NativeProfile::from_key(key) {
-        Some(NativeProfile::OpenSmash) => save_view::attached(key).unwrap_or(false),
+        Some(NativeProfile::OpenSmash) => preparing_service(key)
+            .is_some_and(|bound| save_view::attached(bound).unwrap_or(false)),
         Some(NativeProfile::Arena) => !save_view::busy(),
         None => false,
     }
@@ -218,6 +235,7 @@ fn preparation_mode(key: u64) -> OnlineMode {
 }
 
 pub(super) struct Entry<P: EntryProvider = tcp_boundary::Relay> {
+    bound: BoundService,
     key: u64,
     start: Instant,
     transport: Option<(lease::Lease, Arc<BoundUdp>)>,
@@ -228,12 +246,13 @@ pub(super) struct Entry<P: EntryProvider = tcp_boundary::Relay> {
 }
 
 impl<P: EntryProvider> Entry<P> {
-    pub(super) fn open(generation: u32, open_provider: impl FnOnce(&dyn Fn() -> OnlineMode) -> io::Result<P>) -> io::Result<Self> {
+    pub(super) fn open(generation: u32, open_provider: impl FnOnce(BoundService, &dyn Fn() -> Option<BoundService>) -> io::Result<P>) -> io::Result<Self> {
         if !PRIVATE_BOOT.load(Ordering::Acquire) { return Err(io::ErrorKind::PermissionDenied.into()); }
         let key = P::PROFILE.key(generation);
+        let bound = preparing_service(key).ok_or(io::ErrorKind::PermissionDenied)?;
         let prepare = || {
             crate::relay::quickplay::private_image::visit::before_private_selection()?;
-            open_provider(&|| preparation_mode(key))
+            open_provider(bound, &|| preparing_service(key).filter(|current| *current == bound))
         };
         let mut relay = if P::PROFILE == NativeProfile::OpenSmash && !fixture_override() {
             if !matches!(preparation_mode(key), OnlineMode::Internal(_)) {
@@ -246,13 +265,13 @@ impl<P: EntryProvider> Entry<P> {
         if HOOKS.get() != Some(&true) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        if !matches!(preparation_mode(key), OnlineMode::Internal(_)) {
+        if preparing_service(key) != Some(bound) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let start = Instant::now();
         let transport = if P::PROFILE == NativeProfile::OpenSmash {
             // The gameplay relay opens only after the native frame publishes the complete store view.
-            let binding = relay.image_binding(preparation_mode(key))?;
+            let binding = relay.image_binding(bound, preparation_mode(key))?;
             save_view::open(key, binding)?;
             None
         } else {
@@ -261,6 +280,7 @@ impl<P: EntryProvider> Entry<P> {
             Some((lease, socket))
         };
         Ok(Self {
+            bound,
             key,
             start,
             transport,
@@ -273,17 +293,26 @@ impl<P: EntryProvider> Entry<P> {
 
     pub(super) fn owner(&self) -> u64 { self.key }
 
+    pub(super) fn leave_unentered(&self) -> bool {
+        NATIVE.load(Ordering::Acquire) == 0 && READY.load(Ordering::Acquire) == self.key
+            && preparing_service(self.key) == Some(self.bound)
+            && self.forward.as_ref().is_some_and(|f| f.drained())
+            && self.udp.as_ref().is_some_and(|f| f.drained())
+            && TEARDOWN.leave_unentered(self.bound.generation.get())
+    }
+
     pub(super) fn for_generation(&self, generation: u32) -> bool {
-        self.key == P::PROFILE.key(generation)
+        self.key == P::PROFILE.key(generation) && preparing_service(self.key) == Some(self.bound)
     }
 
     pub(super) fn service(&mut self, scratch: &mut [u8]) -> io::Result<Option<&'static str>> {
         let key = self.key;
+        let bound = self.bound;
         if self.transport.is_none() {
-            if preparation_mode(key) == OnlineMode::Closed {
+            if preparing_service(key) != Some(bound) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            if !save_view::attached(key)? { return Ok(None); }
+            if !save_view::attached(bound)? { return Ok(None); }
             // The view is published only after its stores and writer belong to this visit.
             self.start = Instant::now();
             let socket = Arc::new(BoundUdp::bind_socket(0)?);
@@ -291,7 +320,9 @@ impl<P: EntryProvider> Entry<P> {
             self.transport = Some((lease, socket));
         }
         let (lease, socket) = self.transport.as_mut().ok_or(io::ErrorKind::NotConnected)?;
-        let current = || mode(key);
+        let current = || {
+            if preparing_service(key) == Some(bound) { mode(key) } else { OnlineMode::Closed }
+        };
         let elapsed = self.start.elapsed();
         let ms = elapsed.as_millis() as u64;
         if !matches!(current(), OnlineMode::Internal(_)) {
@@ -312,7 +343,8 @@ impl<P: EntryProvider> Entry<P> {
             }
             READY.store(key, Ordering::Release);
             lease.check()?;
-            return Ok(Some("Ready to enter OpenSmash Online"));
+            switch::admitted();
+            return Ok(Some(bound.service.descriptor().banner));
         }
         if let Some(forward) = &mut self.forward {
             forward.service(&mut self.relay, || (current(), self.start.elapsed().as_millis() as u64))?;
@@ -349,7 +381,7 @@ impl<P: EntryProvider> Drop for Entry<P> {
         self.forward.take();
         self.udp.take();
         self.transport.take();
-        if P::PROFILE == NativeProfile::OpenSmash { save_view::retired(self.key); }
+        if P::PROFILE == NativeProfile::OpenSmash { save_view::retired(self.bound); }
         let _ = READY.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
         let _ = SELECTED.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
     }
