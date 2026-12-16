@@ -1,5 +1,5 @@
 use super::*;
-use crate::relay::quickplay::service::{BoundService, ServiceScope};
+use crate::relay::quickplay::service::{private_writer, BoundService, PrivateWriter, ServiceScope};
 use skyline::hooks::{getRegionAddress, InlineCtx, Region};
 use std::sync::OnceLock;
 
@@ -58,6 +58,7 @@ unsafe fn ssc_rating_birth(ctx: &InlineCtx) {
 enum Producer {
     Stock,
     Private(u64),
+    Companion,
 }
 
 fn start(owner: usize) -> Option<Producer> {
@@ -73,7 +74,11 @@ fn start(owner: usize) -> Option<Producer> {
         }
         ServiceScope::Private(bound) if owner != 0 && owner == BIRTH.load(Acquire) => {
             let visit = stamp(bound);
-            JOBS.start(visit).then_some(Producer::Private(visit))
+            let producer = match private_writer(bound.service)? {
+                PrivateWriter::OpenSmash => Producer::Private(visit),
+                PrivateWriter::Companion => Producer::Companion,
+            };
+            JOBS.start(visit).then_some(producer)
         }
         _ => None,
     }
@@ -82,7 +87,7 @@ fn start(owner: usize) -> Option<Producer> {
 #[skyline::hook(offset = 0x1703b70)]
 unsafe fn ssc_rating_read(owner: usize) -> u32 {
     match start(owner) {
-        Some(Producer::Private(_)) => (),
+        Some(Producer::Private(_) | Producer::Companion) => (),
         Some(Producer::Stock) => {
             let result = original!()(owner);
             JOBS.callbacks.fetch_sub(1, AcqRel);
@@ -244,7 +249,8 @@ unsafe fn scored_frame(
 #[inline(never)]
 fn peer_visit_key() -> Option<u64> {
     match super::super::service_scope() {
-        ServiceScope::Private(bound) => Some(stamp(bound)),
+        ServiceScope::Private(bound)
+            if private_writer(bound.service) == Some(PrivateWriter::OpenSmash) => Some(stamp(bound)),
         _ => None,
     }
 }
@@ -334,6 +340,13 @@ unsafe extern "C" fn ssc_rating_update(
             unsafe { std::mem::transmute(address) };
         let visit = match start(owner) {
             Some(Producer::Private(visit)) => visit,
+            Some(Producer::Companion) => {
+                // The native companion owns the record. Its callback still holds
+                // the private table reservation until the job and closure retire.
+                let result = original(owner, record, apply);
+                JOBS.producer.store(false, Release);
+                return result;
+            },
             Some(Producer::Stock) => {
                 let result = original(owner, record, apply);
                 JOBS.callbacks.fetch_sub(1, AcqRel);

@@ -30,6 +30,22 @@ pub enum ServiceScope {
     Private(BoundService),
 }
 
+#[cfg(any(test, target_os = "switch"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PrivateWriter {
+    OpenSmash,
+    Companion,
+}
+
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn private_writer(service: ServiceId) -> Option<PrivateWriter> {
+    match service {
+        ServiceId::Internal | ServiceId::OpenSmash => Some(PrivateWriter::OpenSmash),
+        ServiceId::EdenNso => Some(PrivateWriter::Companion),
+        ServiceId::Nintendo => None,
+    }
+}
+
 pub struct Descriptor {
     pub id: ServiceId,
     pub banner: &'static str,
@@ -111,6 +127,15 @@ impl EnabledServices {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_writer_and_peer_witness_belong_to_the_selected_service() {
+        assert_eq!(private_writer(ServiceId::Nintendo), None);
+        assert_eq!(private_writer(ServiceId::EdenNso), Some(PrivateWriter::Companion));
+        for service in [ServiceId::Internal, ServiceId::OpenSmash] {
+            assert_eq!(private_writer(service), Some(PrivateWriter::OpenSmash));
+        }
+    }
 
     #[test]
     fn selecting_cycles_configured_native_services_only() {
