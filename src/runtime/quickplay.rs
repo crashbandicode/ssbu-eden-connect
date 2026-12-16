@@ -11,6 +11,7 @@ mod save_preferences;
 mod rating;
 pub(super) mod save_view;
 mod save_writer;
+mod play_report;
 mod provider;
 pub(super) use provider::{opensmash, EntryProvider};
 mod retail_tcp;
@@ -119,7 +120,7 @@ pub(super) fn install(boot: Boot) {
     let ready = *HOOKS.get_or_init(|| {
         account::install() && retail_tcp::install() &&
             retail_udp::install() && super::game::install().is_ok()
-            && teardown_native::install() && rating::install() && save_preferences::supported() && save_native::install() && save_writer::install()
+            && teardown_native::install() && rating::install() && save_preferences::supported() && save_native::install() && save_writer::install() && play_report::install()
     });
     if !ready {
         // restriction: INTERNAL-ONLINE
