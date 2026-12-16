@@ -71,3 +71,34 @@ impl Descriptor {
         Ok(Self { routes: Routes::new(owner, destinations.into(), peers.into())?, number, country })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write;
+
+    #[test]
+    fn descriptor_reads_the_declared_roles_and_refuses_persistent_token_or_other_trust() {
+        let owner = BoundService { service: ServiceId::EdenNso, generation: NonZeroU32::MIN };
+        let mut rows = String::new();
+        for (i, role) in ["Auth", "Secure", "NatPrimary", "NatSecondary"].iter().enumerate() {
+            if i != 0 { rows.push(','); }
+            let tls = if i < 2 { r#","tls_name":"fixture.example""# } else { "" };
+            write!(rows, r#"{{"role":"{role}","name":"{role}.example","guest_port":{},"listener":{{"address":"{}","port":{}}}{tls}}}"#,
+                i+1, Ipv4Addr::new(10, 0, 0, 1), i+8).unwrap();
+        }
+        let source = format!(r#"{{"schema_version":1,"service":"eden-nso","trust_anchor":"{PUBLIC_CA}","destinations":[{rows}],"seat":{{"country":"US","number":1,"login_name":"1"}}}}"#);
+        let parsed = Descriptor::parse(owner, source.as_bytes()).unwrap();
+        assert_eq!(parsed.number, NonZeroU32::MIN);
+        assert_eq!(parsed.country, *b"US");
+        assert_eq!(parsed.routes.owner, owner);
+        for change in [
+            source.replace(PUBLIC_CA, "../outside.pem"),
+            source.replace(r#""country":"US""#, r#""country":"US","token":false"#),
+            source.replace(r#""login_name":"1""#, r#""login_name":"01""#),
+            source.replace("NatPrimary", "Secure"),
+        ] {
+            assert!(Descriptor::parse(owner, change.as_bytes()).is_err());
+        }
+    }
+}

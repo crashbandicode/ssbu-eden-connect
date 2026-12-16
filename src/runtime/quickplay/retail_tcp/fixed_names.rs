@@ -22,6 +22,45 @@ unsafe fn mapped(bound: BoundService, host: usize, port: Option<u16>) -> Option<
     account::with_companion(bound, |visit| visit.stream_address(bound, text, port))
 }
 
+static STATION_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(super) fn current_station(bound: BoundService) -> bool {
+    STATION_GENERATION.load(std::sync::atomic::Ordering::Acquire) == bound.generation.get()
+}
+
+unsafe fn station_handoff(ctx: &InlineCtx, role: crate::relay::quickplay::eden_nso::Role) {
+    let Some(bound) = selected() else { return };
+    // Lock contention or an unqualified handoff must not leave the previous
+    // station available to a later fixed WebSocket.
+    STATION_GENERATION.store(0, std::sync::atomic::Ordering::Release);
+    let station = ctx.registers[2].x() as *const u8;
+    let guest = if station.is_null() { None } else {
+        let addr = unsafe { station.add(8).cast::<*const u8>().read() };
+        if addr.is_null() { None } else {
+            let ip = unsafe { addr.add(12).cast::<[u8; 4]>().read_unaligned() };
+            let port = unsafe { addr.add(10).cast::<[u8; 2]>().read_unaligned() };
+            Some(std::net::SocketAddrV4::new(ip.into(), u16::from_be_bytes(port)))
+        }
+    };
+    account::with_companion(bound, |visit| {
+        visit.station_handoff(bound, role, guest);
+        if guest.is_some_and(|g| visit.station_listener(bound, g).is_some()) {
+            STATION_GENERATION.store(bound.generation.get(), std::sync::atomic::Ordering::Release);
+        }
+        Some(())
+    });
+}
+
+#[skyline::hook(offset = 0x23e088, inline)]
+unsafe fn auth_station(ctx: &mut InlineCtx) {
+    unsafe { station_handoff(ctx, crate::relay::quickplay::eden_nso::Role::Auth) };
+}
+
+#[skyline::hook(offset = 0x23ef04, inline)]
+unsafe fn secure_station(ctx: &mut InlineCtx) {
+    unsafe { station_handoff(ctx, crate::relay::quickplay::eden_nso::Role::Secure) };
+}
+
 #[skyline::hook(offset = 0x1bed38, inline)]
 unsafe fn station_ip(ctx: &mut InlineCtx) {
     let Some(bound) = selected() else { return };
@@ -69,6 +108,8 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
         }
         let text = unsafe { std::slice::from_raw_parts(base as *const u8, len) };
         for (offset, expected) in [
+            (0x23e088, 0x51baa7ef),
+            (0x23ef04, 0x11065f3e),
             (0x1bed38, 0x7d2d6922),
             (0x6574, 0x6e90acad),
             (0x224604, 0xc4dbcb54),
@@ -98,7 +139,7 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
         if !super::fixed_tls::install(base) {
             return false;
         }
-        skyline::install_hooks!(station_ip, curl_ip);
+        skyline::install_hooks!(station_ip, curl_ip, auth_station, secure_station);
         true
     })
 }

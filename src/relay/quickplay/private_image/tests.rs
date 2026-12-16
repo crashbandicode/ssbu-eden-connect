@@ -577,3 +577,16 @@ fn identical_installations_on_independent_services_cannot_share_image_or_save_jo
     assert!(recovery::on_boot(&pending, |_| panic!("unknown service inspected a store")).is_err());
     assert!(pending.exists());
 }
+
+#[test]
+fn verified_companion_scopes_the_existing_journal_by_seat() {
+    use crate::relay::quickplay::eden_nso::tests::admitted_fixture;
+    use std::num::NonZeroU32;
+    let verified = admitted_fixture(service(ServiceId::EdenNso, 3));
+    let a = Binding::companion(&verified, NonZeroU32::MIN, [1; 8]).unwrap();
+    let retry = Binding::companion(&verified, NonZeroU32::MIN, [2; 8]).unwrap();
+    let b = Binding::companion(&verified, NonZeroU32::new(2).unwrap(), [1; 8]).unwrap();
+    assert_eq!(a.scope, retry.scope);
+    assert_ne!(a.scope, b.scope);
+    assert!(a.check(Some(retry)).is_err());
+}

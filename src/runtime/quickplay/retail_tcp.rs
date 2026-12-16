@@ -176,14 +176,14 @@ unsafe extern "C" fn run_websocket(object: *mut u8) {
 unsafe fn fixed_stream(
     bound: BoundService, object: *mut u8, target: Option<SocketAddrV4>,
 ) -> Option<SocketAddrV4> {
-    use crate::relay::quickplay::eden_nso::Role;
+    if !fixed_names::current_station(bound) { return None; }
     let url = unsafe { object.add(0x20).cast::<*const i8>().read() };
     if url.is_null() { return None; }
     let text = unsafe { std::ffi::CStr::from_ptr(url) }.to_str().ok()?;
     super::account::with_companion(bound, |visit| {
         let guest = visit.stream_url(bound, text)?;
         if target.is_some_and(|requested| requested != guest) { return None; }
-        visit.redirect(bound, Role::Auth, guest).or_else(|| visit.redirect(bound, Role::Secure, guest))
+        visit.station_listener(bound, guest)
     })
 }
 

@@ -303,3 +303,22 @@ fn udp_direction_preserves_the_declared_guest_and_listener_ports() {
     }
     assert!(visit.datagram(owner, endpoints[0].listener, true).is_none());
 }
+
+#[test]
+fn secure_handoff_rechecks_the_effective_role_before_even_a_valid_url_can_connect() {
+    let owner = bound(ServiceId::EdenNso, 3);
+    let visit = admitted_fixture(owner);
+    let rows = entries();
+    let auth = SocketAddrV4::new(*rows[0].listener.ip(), rows[0].guest_port);
+    let secure = SocketAddrV4::new(*rows[1].listener.ip(), rows[1].guest_port);
+    assert!(visit.station_listener(owner, auth).is_none());
+    visit.station_handoff(owner, Role::Auth, Some(auth));
+    assert_eq!(visit.station_listener(owner, auth), Some(rows[0].listener));
+    visit.station_handoff(owner, Role::Secure, Some(auth));
+    assert!(visit.station_listener(owner, auth).is_none());
+    visit.station_handoff(owner, Role::Secure, Some(secure));
+    assert_eq!(visit.station_listener(owner, secure), Some(rows[1].listener));
+    assert!(visit.station_listener(owner, auth).is_none());
+    visit.station_handoff(owner, Role::Secure, None);
+    assert!(visit.station_listener(owner, secure).is_none());
+}

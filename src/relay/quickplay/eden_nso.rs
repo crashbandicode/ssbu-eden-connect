@@ -180,6 +180,7 @@ impl Routes {
 pub struct Admitted {
     routes: Routes,
     anchor: std::sync::Arc<[u8]>,
+    station: std::sync::atomic::AtomicU64,
     peer: Option<(std::num::NonZeroU64, SocketAddrV4)>,
 }
 
@@ -214,6 +215,7 @@ impl Routes {
         Ok(Admitted {
             routes: self,
             anchor,
+            station: std::sync::atomic::AtomicU64::new(0),
             peer: None,
         })
     }
@@ -222,6 +224,11 @@ impl Routes {
 impl Admitted {
     pub fn owner(&self) -> BoundService {
         self.routes.owner
+    }
+
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn auth_listener(&self) -> Option<SocketAddrV4> {
+        self.routes.entries.iter().find(|e| e.role == Role::Auth).map(|e| e.listener)
     }
 
     /// Both the pre-entry handshakes and the title callback use these same
@@ -252,6 +259,26 @@ impl Admitted {
         self.routes.entries.iter()
             .find(|entry| entry.role == role && matches_name(name, &entry.name))
             .map(|entry| *entry.listener.ip())
+    }
+
+    fn station_key(role: Role, guest: SocketAddrV4) -> u64 {
+        let kind = match role { Role::Auth => 1, Role::Secure => 2, _ => return 0 };
+        kind << 48 | u64::from(guest.port()) << 32 | u64::from(u32::from(*guest.ip()))
+    }
+
+    /// Both guarded title callers pass the final StationURL just before
+    /// the native connector copies it. A bad handoff revokes the old role.
+    pub fn station_handoff(&self, current: BoundService, role: Role, guest: Option<SocketAddrV4>) {
+        if self.owner() != current { return; }
+        let value = guest.filter(|to| self.redirect(current, role, *to).is_some())
+            .map_or(0, |to| Self::station_key(role, to));
+        self.station.store(value, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn station_listener(&self, current: BoundService, guest: SocketAddrV4) -> Option<SocketAddrV4> {
+        let value = self.station.load(std::sync::atomic::Ordering::Acquire);
+        [Role::Auth, Role::Secure].into_iter().find(|role| Self::station_key(*role, guest) == value)
+            .and_then(|role| self.redirect(current, role, guest))
     }
 
     /// Retail converts WSS to HTTPS before setting CURLOPT_URL. Check that
