@@ -119,6 +119,16 @@ impl Request {
         self.working(id) && clock.commit(now, step)
     }
 
+    pub(crate) fn arm(&self, id: u32, tick: u64, clock: &Deadline,
+        target: super::ServiceId, sticky: &std::sync::atomic::AtomicBool,
+        retirement_ready: impl FnOnce() -> bool) -> Result<(), &'static str> {
+        if !self.commit(id, Step::Arm, tick, clock) { return Err("Online switch closed"); }
+        // restriction: INTERNAL-ONLINE
+        if !retirement_ready() { return Err("Native Online retirement unavailable"); }
+        if target != super::ServiceId::Nintendo { sticky.store(true, Release); }
+        Ok(())
+    }
+
     pub(crate) fn refuse(&mut self, id: u32, clock: &Deadline) -> bool {
         if self.id != id || self.phase == Phase::Idle {
             return false;
@@ -167,6 +177,22 @@ mod tests {
         developer,
         service::{BoundService, ServiceId},
     };
+
+    #[test]
+    fn only_a_qualified_private_switch_activates_the_fence() {
+        use std::sync::atomic::AtomicBool;
+        for (target, retirement_ready) in [(ServiceId::Nintendo, true),
+            (ServiceId::Internal, false), (ServiceId::Internal, true)] {
+            let mut request = Request::new();
+            let clock = Deadline::new();
+            let sticky = AtomicBool::new(false);
+            let id = request.start(7, 100, &clock).unwrap();
+            assert!(request.arm(id, 101, &clock, target, &sticky, || panic!("unclaimed")).is_err());
+            assert!(request.claim(id, 7));
+            assert_eq!(request.arm(id, 102, &clock, target, &sticky, || retirement_ready).is_ok(), retirement_ready);
+            assert_eq!(sticky.load(Acquire), retirement_ready && target != ServiceId::Nintendo);
+        }
+    }
 
     #[test]
     fn unserviced_request_expires_and_late_work_cannot_own_the_retry() {

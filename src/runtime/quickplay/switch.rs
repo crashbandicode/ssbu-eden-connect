@@ -160,19 +160,9 @@ impl Change {
             s.phase = Phase::Idle;
             return Ok(None);
         }
-        if !s.commit(id, Step::Arm, super::super::dashboard::tick(), &CLOCK) {
-            return Err(CLOSED);
-        }
         let stock_exit = from == ServiceId::Nintendo;
-        // A distinct request ID keeps a late native result separate from a retry
-        // even when both L3 presses came from the same Main form generation.
-        // restriction: INTERNAL-ONLINE
-        if stock_exit && !teardown::request_stock(id) {
-            return Err("Native Online retirement unavailable");
-        }
-        if target != ServiceId::Nintendo {
-            PRIVATE_BOOT.store(true, Release);
-        }
+        s.arm(id, super::super::dashboard::tick(), &CLOCK, target, &PRIVATE_BOOT,
+            || !stock_exit || teardown::request_stock(id))?;
         Ok(Some(Self { id, target, stock_exit }))
     }
 

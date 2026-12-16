@@ -194,6 +194,7 @@ pub(crate) enum BannerMode {
     Private(&'static str),
     Pending,
     Refused,
+    RecoveryClosed,
 }
 
 #[cfg(any(test, target_os = "switch"))]
@@ -204,6 +205,7 @@ impl BannerMode {
             Self::Private(label) => label,
             Self::Pending => "Switching...",
             Self::Refused => "Switch failed",
+            Self::RecoveryClosed => "Save recovery failed",
         }
     }
 }

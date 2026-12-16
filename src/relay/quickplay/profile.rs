@@ -34,20 +34,18 @@ impl Boot {
     }
 }
 
-/// The first selection warms private resources on the editor before releasing
-/// the callback gate. A failed startup qualification cannot enable a provider.
 #[cfg(any(test, target_os = "switch"))]
-pub(crate) fn activate_prepared(
-    active: &std::sync::atomic::AtomicBool,
-    prepared: bool,
-    warm: impl FnOnce() -> bool,
-) -> bool {
-    use std::sync::atomic::Ordering::{Acquire, Release};
-    if !prepared { return false; }
-    if active.load(Acquire) { return true; }
-    if !warm() { return false; }
-    active.store(true, Release);
-    true
+impl Boot {
+    // Only the residual Interrupted outcome of after_restart needs this fence.
+    // Continue running the title while keeping the unresolved image off stock routes.
+    pub(crate) fn fence_recovery(self, sticky: &std::sync::atomic::AtomicBool,
+        prepare: impl FnOnce() -> bool) -> bool {
+        if self == Self::Interrupted {
+            if !prepare() { return false; }
+            sticky.store(true, std::sync::atomic::Ordering::Release);
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -147,18 +145,34 @@ impl NativeProfile {
 mod tests {
     use super::*;
     #[test]
-    fn callbacks_remain_inactive_until_a_prepared_private_selection() {
+    fn failed_cold_recovery_activates_the_fence() {
         use std::sync::atomic::{AtomicBool, Ordering::Acquire};
-        let active = AtomicBool::new(false);
-        assert!(!activate_prepared(&active, false, || panic!("unqualified selection")));
-        assert!(!activate_prepared(&active, true, || false));
-        assert!(!active.load(Acquire));
-        assert!(activate_prepared(&active, true, || {
-            assert!(!active.load(Acquire));
-            true
-        }));
-        assert!(active.load(Acquire));
-        assert!(activate_prepared(&active, true, || panic!("warmed twice")));
+        let sticky = AtomicBool::new(false);
+        let boot = Boot::detect(|path| { assert_eq!(path, PENDING); Ok(true) }).unwrap()
+            .after_restart(|| Err(std::io::ErrorKind::InvalidData.into()));
+        assert!(boot.before_selection() == OnlineMode::Closed);
+        assert_eq!(crate::dashboard_layout::BannerMode::RecoveryClosed.label(), "Save recovery failed");
+        assert!(!boot.fence_recovery(&sticky, || false));
+        assert!(!sticky.load(Acquire));
+        assert!(boot.fence_recovery(&sticky, || true));
+        assert!(sticky.load(Acquire));
+    }
+
+    #[test]
+    fn ordinary_and_successfully_recovered_boots_keep_the_fence_cold() {
+        use std::sync::atomic::{AtomicBool, Ordering::Acquire};
+        for present in [false, true] {
+            let sticky = AtomicBool::new(false);
+            let mut recovered = false;
+            let boot = Boot::detect(|_| Ok(present)).unwrap().after_restart(|| {
+                recovered = true;
+                Ok(())
+            });
+            assert_eq!(recovered, present);
+            assert!(boot.before_selection() == OnlineMode::Nintendo);
+            assert!(boot.fence_recovery(&sticky, || panic!("cold boot warmed private hooks")));
+            assert!(!sticky.load(Acquire));
+        }
     }
 
     #[test]

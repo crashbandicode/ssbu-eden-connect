@@ -117,7 +117,7 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     use crate::dashboard_layout::BannerMode;
     if let Some(mode) = switch::banner() { return mode; }
     match destination() {
-        None => BannerMode::Refused,
+        None => BannerMode::RecoveryClosed,
         Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => BannerMode::Nintendo,
         Some(id) if native_ready() || matches!(service_scope(), ServiceScope::Private(_)) => {
             BannerMode::Private(id.descriptor().banner)
@@ -168,9 +168,8 @@ pub(super) fn boot() -> Boot {
 
 pub(super) fn install(boot: Boot) {
     switch::warm();
-    let interrupted = boot.after_restart(crate::relay::quickplay::private_image::visit::recover_cold)
-        .before_selection() != OnlineMode::Nintendo;
-    if interrupted {
+    let recovered = boot.after_restart(crate::relay::quickplay::private_image::visit::recover_cold);
+    if recovered == Boot::Interrupted {
         PRIVATE_ROUTE.store(INTERRUPTED, Ordering::Release);
     }
 
@@ -182,17 +181,11 @@ pub(super) fn install(boot: Boot) {
             && save_preferences::supported() && save_native::install() && save_writer::install()
             && play_report::install() && friends_history::install()
     });
-    if interrupted && (!prepared || !activate_preinstalled()) {
+    if !recovered.fence_recovery(&PRIVATE_BOOT, || prepared && warm_preinstalled()) {
         // restriction: INTERNAL-ONLINE
         super::event("Private Online recovery stopped: required hooks unavailable");
         std::process::exit(1);
     }
-}
-
-/// Only the editor activating a private provider, or an interrupted cold
-/// recovery, can open this gate. Returning to stock leaves all hooks resident.
-fn activate_preinstalled() -> bool {
-    crate::relay::quickplay::profile::activate_prepared(&PRIVATE_BOOT, HOOKS.get() == Some(&true), warm_preinstalled)
 }
 
 fn warm_preinstalled() -> bool {
