@@ -66,6 +66,7 @@ static ORIGINAL_DESTROY_CONNECTION: OnceLock<Destroy> = OnceLock::new();
 
 unsafe fn destroy(original: &OnceLock<Destroy>, pointer: *mut c_void, resource: Resource) -> u32 {
     let Some(call) = original.get() else { return SSL_ERROR };
+    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { call(pointer) }; }
     let ticket = owner(resource);
     let result = unsafe { call(pointer) };
     if result == 0 { closed(ticket, resource); }
@@ -126,6 +127,7 @@ unsafe extern "C" fn reject_context(_: usize, _: *mut c_void, _: usize) -> u32 {
 
 #[skyline::hook(offset = 0x224604, inline)]
 unsafe fn context_option(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if fixed_names::selected().is_none() {
         return;
     }
@@ -179,6 +181,7 @@ unsafe extern "C" fn private_context(easy: usize, ctx: *mut c_void, userdata: us
 
 #[skyline::hook(offset = 0x26728, inline)]
 unsafe fn create_connection(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if fixed_worker() {
         WEBSOCKETS.create_connection(
             thread(),
@@ -190,6 +193,7 @@ unsafe fn create_connection(ctx: &mut InlineCtx) {
 
 #[skyline::hook(offset = 0x26774, inline)]
 unsafe fn bind_socket(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if fixed_worker() && !client().is_some_and(|c| c.fd == ctx.registers[1].x() as i32) {
         WEBSOCKETS.imported_context(thread(), 0);
     }
@@ -199,7 +203,7 @@ unsafe extern "C" fn set_name(conn: *mut c_void, name: *const c_char, len: u32) 
     let Some(original) = ORIGINAL_NAME.get() else {
         return SSL_ERROR;
     };
-    if !fixed_worker() && fixed_names::selected().is_none() {
+    if !crate::runtime::quickplay::private_selected_this_boot() || !fixed_worker() && fixed_names::selected().is_none() {
         return unsafe { original(conn, name, len) };
     }
     let Some(client) = client() else {
@@ -236,6 +240,7 @@ unsafe extern "C" fn set_name(conn: *mut c_void, name: *const c_char, len: u32) 
 
 #[skyline::hook(offset = 0x267bc, inline)]
 unsafe fn default_verify(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if fixed_worker() {
         ctx.registers[2].set_x(0);
     }
@@ -243,6 +248,7 @@ unsafe fn default_verify(ctx: &mut InlineCtx) {
 
 #[skyline::hook(offset = 0x267f8, inline)]
 unsafe fn verify_mask(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if fixed_worker() {
         ctx.registers[1].set_x(7);
     }
@@ -250,13 +256,14 @@ unsafe fn verify_mask(ctx: &mut InlineCtx) {
 
 #[skyline::hook(offset = 0x26814, inline)]
 unsafe fn resumption(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if fixed_worker() {
         ctx.registers[1].set_x(0);
     }
 }
 
 unsafe extern "C" fn handshake(conn: *mut c_void, size: *mut u32, count: *mut u32) -> u32 {
-    if !fixed_worker() && fixed_names::selected().is_none() {
+    if !crate::runtime::quickplay::private_selected_this_boot() || !fixed_worker() && fixed_names::selected().is_none() {
         return ORIGINAL_HANDSHAKE.get().map_or(SSL_ERROR, |original| unsafe { original(conn, size, count) });
     }
     let Some(client) = client() else { return SSL_ERROR };
@@ -268,6 +275,7 @@ unsafe extern "C" fn handshake(conn: *mut c_void, size: *mut u32, count: *mut u3
 
 #[skyline::hook(offset = 0x26670, inline)]
 unsafe fn handshake_result(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if !fixed_worker() || ctx.registers[0].x() as u32 != 0 {
         return;
     }

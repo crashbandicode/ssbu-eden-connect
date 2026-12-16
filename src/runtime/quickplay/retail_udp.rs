@@ -574,6 +574,7 @@ unsafe extern "C" fn sdk_open(domain: i32, kind: i32, protocol: i32) -> i32 {
     let Some(retail) = RETAIL.get() else {
         return fail(107) as i32;
     };
+    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { (retail.open)(domain, kind, protocol) }; }
     unsafe { open_guest(retail.open, domain, kind, protocol) }
 }
 
@@ -581,6 +582,7 @@ unsafe extern "C" fn sdk_bind(fd: i32, address: *const Address, len: u32) -> i32
     let Some(retail) = RETAIL.get() else {
         return fail(107) as i32;
     };
+    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { (retail.bind)(fd, address, len) }; }
     unsafe { bind_guest(retail.bind, fd, address, len) }
 }
 
@@ -595,6 +597,7 @@ unsafe extern "C" fn sdk_send(
     let Some(retail) = RETAIL.get() else {
         return fail(107);
     };
+    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { (retail.send)(fd, data, n, flags, address, len) }; }
     unsafe { send_guest(retail.send, fd, data, n, flags, address, len) }
 }
 
@@ -609,6 +612,7 @@ unsafe extern "C" fn sdk_recv(
     let Some(retail) = RETAIL.get() else {
         return fail(107);
     };
+    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { (retail.recv)(fd, out, n, flags, address, len) }; }
     unsafe { recv_guest(retail.recv, fd, out, n, flags, address, len) }
 }
 
@@ -622,6 +626,7 @@ unsafe extern "C" fn sdk_resolve(
     result: *mut *mut c_void,
 ) -> i32 {
     let Some(retail) = RETAIL.get() else { return 8 };
+    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { (retail.resolve)(node, service, hints, result) }; }
     use crate::relay::quickplay::{eden_nso::Role, service::{ServiceId, ServiceScope}};
     let scope = super::service_scope();
     if matches!(scope, ServiceScope::Stock) {

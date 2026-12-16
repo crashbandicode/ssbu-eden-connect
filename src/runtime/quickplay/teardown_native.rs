@@ -67,6 +67,7 @@ pub(super) fn owns_secure_session(owner: u64) -> bool {
 // setter first so the network manager sees the completed Back transition.
 #[skyline::hook(offset = SET_SEQUENCE_ONLINE)]
 unsafe fn ssc_set_sequence_online(lua: usize) -> i32 {
+    if !super::private_selected_this_boot() { return original!()(lua); }
     let owner = super::NATIVE.load(Acquire);
     if !owns_secure_session(owner) {
         return original!()(lua);
@@ -111,6 +112,7 @@ fn finish(generation: u32, success: bool) {
 // invalidate the result. No timer or recurring recovery check is needed.
 #[skyline::hook(offset = STAGE_PUBLISHED, inline)]
 unsafe fn ssc_retirement_stage_changed(ctx: &mut InlineCtx) {
+    if !super::private_selected_this_boot() { return; }
     let old = OBSERVATION.word();
     let key = observed_generation(old);
     let manager = ctx.registers[20].x() as usize;
@@ -122,6 +124,7 @@ unsafe fn ssc_retirement_stage_changed(ctx: &mut InlineCtx) {
 
 #[skyline::hook(offset = OWNER_TICK, inline)]
 unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
+    if !super::private_selected_this_boot() { return; }
     let running = teardown::running();
     let observation = OBSERVATION.word();
     let old_key = observed_generation(observation);
@@ -258,6 +261,7 @@ unsafe fn observe(base: usize, generation: u32, manager: usize, lower: usize, sy
 
 #[skyline::hook(offset = LOGOUT_COMPLETION, inline)]
 unsafe fn ssc_teardown_logout_completion(ctx: &mut InlineCtx) {
+    if !super::private_selected_this_boot() { return; }
     let Some(generation) = teardown::running() else {
         return;
     };
@@ -293,6 +297,7 @@ unsafe fn ssc_teardown_logout_completion(ctx: &mut InlineCtx) {
 // the association. Auth and other visits must not provide this endpoint.
 #[skyline::hook(offset = SECURE_ATTACH, inline)]
 unsafe fn ssc_secure_attach(ctx: &mut InlineCtx) {
+    if !super::private_selected_this_boot() { return; }
     let Ok(mut secure) = SECURE.try_lock() else { return };
     let super::account::Scope::Internal(visit) = super::native_scope() else { return };
     let Ok(key) = u32::try_from(visit.admission.get()) else { return };
@@ -331,6 +336,7 @@ unsafe fn route(transport: usize, socket: usize, packet: usize) -> teardown::Sec
 
 #[skyline::hook(offset = PACKET_SUBMIT, inline)]
 unsafe fn ssc_secure_disconnect_submit(ctx: &mut InlineCtx) {
+    if !super::private_selected_this_boot() { return; }
     let Some(key) = teardown::running() else { return };
     let socket = ctx.registers[0].x() as usize;
     let packet = ctx.registers[23].x() as usize;
@@ -351,6 +357,7 @@ unsafe fn ssc_secure_disconnect_submit(ctx: &mut InlineCtx) {
 
 #[skyline::hook(offset = PACKET_RECEIVE, inline)]
 unsafe fn ssc_secure_disconnect_received(ctx: &mut InlineCtx) {
+    if !super::private_selected_this_boot() { return; }
     let Some(key) = teardown::running() else { return };
     let packet = ctx.registers[0].x() as usize;
     let frame = ctx.registers[29].x() as usize;

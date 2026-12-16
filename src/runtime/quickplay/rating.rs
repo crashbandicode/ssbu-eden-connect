@@ -346,7 +346,7 @@ pub(super) use live::OrdinaryRatings;
 #[cfg(target_os = "switch")]
 mod native;
 #[cfg(target_os = "switch")]
-pub(super) use native::{claim, install, retire};
+pub(super) use native::{claim, install, retire, warm};
 
 #[cfg(test)]
 mod tests {

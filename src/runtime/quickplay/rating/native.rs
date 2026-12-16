@@ -41,6 +41,7 @@ pub(in crate::runtime::quickplay) fn retire(
 
 #[skyline::hook(offset = 0x1703304, inline)]
 unsafe fn ssc_rating_birth(ctx: &InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     let owner = ctx.registers[20].x() as usize;
     if owner == 0 {
         JOBS.fault.store(true, Release);
@@ -86,6 +87,7 @@ fn start(owner: usize) -> Option<Producer> {
 
 #[skyline::hook(offset = 0x1703b70)]
 unsafe fn ssc_rating_read(owner: usize) -> u32 {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return original!()(owner); }
     match start(owner) {
         Some(Producer::Private(_) | Producer::Companion) => (),
         Some(Producer::Stock) => {
@@ -106,6 +108,7 @@ unsafe fn ssc_rating_read(owner: usize) -> u32 {
 
 #[skyline::hook(offset = 0x1704114, inline)]
 unsafe fn ssc_rating_destination(ctx: &InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     // STR X9,[X8,#118] publishes this owner's roster to the JobRating state.
     if !JOBS.producer.load(Acquire) {
         return;
@@ -118,6 +121,7 @@ unsafe fn ssc_rating_destination(ctx: &InlineCtx) {
 
 #[skyline::hook(offset = 0x16ff294, inline)]
 unsafe fn ssc_rating_unbind(ctx: &InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     // Native STR XZR,[X8,#118] executes before its callback returns.
     let _ = JOBS
         .destination
@@ -126,6 +130,7 @@ unsafe fn ssc_rating_unbind(ctx: &InlineCtx) {
 
 #[skyline::hook(offset = 0x1703454, inline)]
 unsafe fn ssc_rating_shutdown_unbind(ctx: &InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     // The registry teardown has just cleared this same +118 destination.
     let _ = JOBS
         .destination
@@ -148,12 +153,14 @@ fn publish_callback(ctx: &mut InlineCtx, closure: usize) {
 
 #[skyline::hook(offset = 0x17042d8, inline)]
 unsafe fn ssc_rating_read_closure(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     let closure = ctx.registers[21].x() as usize;
     publish_callback(ctx, closure);
 }
 
 #[skyline::hook(offset = 0x170475c, inline)]
 unsafe fn ssc_rating_update_closure(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     let closure = ctx.registers[22].x() as usize;
     publish_callback(ctx, closure);
 }
@@ -193,6 +200,7 @@ unsafe extern "C" fn private_completion(
 
 #[skyline::hook(offset = 0x16ff2d0)]
 unsafe fn ssc_rating_delete(closure: usize) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return original!()(closure); }
     let matches = JOBS.begin_delete(closure);
     original!()(closure);
     if matches {
@@ -338,6 +346,7 @@ unsafe extern "C" fn ssc_rating_update(
         }
         let original: extern "C" fn(usize, *const [u8; RECORD_SIZE], u32) -> u32 =
             unsafe { std::mem::transmute(address) };
+        if !crate::runtime::quickplay::private_selected_this_boot() { return original(owner, record, apply); }
         let visit = match start(owner) {
             Some(Producer::Private(visit)) => visit,
             Some(Producer::Companion) => {
@@ -378,6 +387,10 @@ unsafe extern "C" fn ssc_rating_update(
     core::arch::naked_asm!("mov x3, x30", "mov x4, x29", "mov x5, x20", "b {dispatch}", dispatch=sym dispatch);
 }
 
+pub(in crate::runtime::quickplay) fn warm() {
+    drop(JOBS.visit.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+}
+
 pub(in crate::runtime::quickplay) fn install() -> bool {
     fn report_guard(offset: usize) {
         crate::runtime::event(&format!("Private rating guard mismatch at Main+{offset:#x}"));
@@ -387,18 +400,11 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
     *INSTALLED.get_or_init(|| {
         use super::super::save_native::windows_match_or_report;
 
-        if !super::super::PRIVATE_BOOT.load(Acquire)
-            || !windows_match_or_report(WINDOWS, report_guard)
+        if !windows_match_or_report(WINDOWS, report_guard)
             || !windows_match_or_report(peer::WINDOWS, report_guard)
         {
             return false;
         }
-        // Initialize the Switch mutex handle before a frame or rating hook can use it.
-        drop(
-            JOBS.visit
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
         // This entry must save the caller's LR, FP and X20 before a Rust prologue.
         let mut original = std::ptr::null_mut();
         unsafe {

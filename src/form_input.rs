@@ -55,6 +55,11 @@ impl FormRequests {
         self.0.compare_exchange(0, word, AcqRel, Relaxed).is_ok()
     }
 
+    pub(crate) fn withdraw(&self, visit: u32, action: Action) {
+        let word = (u64::from(visit) << 32) | action as u64;
+        let _ = self.0.compare_exchange(word, 0, AcqRel, Relaxed);
+    }
+
     pub(crate) fn take(&self) -> Option<(u32, u8)> {
         let word = self.0.load(Acquire);
         let action = word as u8;
@@ -81,6 +86,19 @@ impl FormRequests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn withdrawal_only_removes_that_switch_message() {
+        let q = FormRequests::new();
+        assert!(q.post(7, Action::NextService));
+        q.withdraw(6, Action::NextService);
+        assert_eq!(q.take(), Some((7, Action::NextService as u8)));
+        assert!(q.post(8, Action::NextService));
+        q.withdraw(8, Action::NextService);
+        assert!(q.post(9, Action::Submit));
+        q.withdraw(9, Action::NextService);
+        assert_eq!(q.take(), Some((9, Action::Submit as u8)));
+    }
 
     #[test]
     fn host_ip_and_seats_share_one_pane() {

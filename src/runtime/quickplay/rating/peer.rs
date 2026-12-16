@@ -325,6 +325,7 @@ mod retail {
 
     #[skyline::hook(offset = 0x16b3718, inline)]
     unsafe fn ssc_rating_peer_receive(ctx: &InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         let op = x(ctx, 2);
         if !matches!(op, 0xb6 | 0xc2 | 0xc3) {
             return;
@@ -388,6 +389,7 @@ mod retail {
 
     #[skyline::hook(offset = 0x16b371c, inline)]
     unsafe fn ssc_rating_peer_receive_done(ctx: &InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         if x(ctx, 20) == 0xb6 {
             with_peer(PeerWitness::finish_dispatch);
         }
@@ -395,6 +397,7 @@ mod retail {
 
     #[skyline::hook(offset = 0x16a3a70, inline)]
     unsafe fn ssc_rating_peer_copy(ctx: &InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         with_peer(|witness| unsafe {
             let Some(member) = witness.member else { return };
             let dest = x(ctx, 0);
@@ -425,11 +428,13 @@ mod retail {
 
     #[skyline::hook(offset = 0x16e3bb0, inline)]
     unsafe fn ssc_rating_peer_move(ctx: &InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         with_peer(|witness| witness.writer(x(ctx, 0), x(ctx, 1), false, false));
     }
 
     #[skyline::hook(offset = 0x169db48, inline)]
     unsafe fn ssc_rating_peer_rebuild(_ctx: &InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         // The result rows are process-wide. A rebuild by another owner also
         // revokes this row, even if its next write has the same three words.
         with_peer(PeerWitness::rebuild);
@@ -437,6 +442,7 @@ mod retail {
 
     #[skyline::hook(offset = 0x169e694, inline)]
     unsafe fn ssc_rating_peer_result(ctx: &InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         with_peer(|witness| unsafe {
             let Some(member) = witness.member else { return };
             let base = base();
@@ -462,6 +468,7 @@ mod retail {
 
     #[skyline::hook(offset = 0x16a0214, inline)]
     unsafe fn ssc_rating_peer_reset(ctx: &InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         with_peer(|witness| unsafe {
             if x(ctx, 24) == manager(base()) {
                 witness.clear();

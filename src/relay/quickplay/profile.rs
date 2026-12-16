@@ -34,6 +34,22 @@ impl Boot {
     }
 }
 
+/// The first selection warms private resources on the editor before releasing
+/// the callback gate. A failed startup qualification cannot enable a provider.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn activate_prepared(
+    active: &std::sync::atomic::AtomicBool,
+    prepared: bool,
+    warm: impl FnOnce() -> bool,
+) -> bool {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    if !prepared { return false; }
+    if active.load(Acquire) { return true; }
+    if !warm() { return false; }
+    active.store(true, Release);
+    true
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum NativeProfile {
@@ -130,6 +146,21 @@ impl NativeProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn callbacks_remain_inactive_until_a_prepared_private_selection() {
+        use std::sync::atomic::{AtomicBool, Ordering::Acquire};
+        let active = AtomicBool::new(false);
+        assert!(!activate_prepared(&active, false, || panic!("unqualified selection")));
+        assert!(!activate_prepared(&active, true, || false));
+        assert!(!active.load(Acquire));
+        assert!(activate_prepared(&active, true, || {
+            assert!(!active.load(Acquire));
+            true
+        }));
+        assert!(active.load(Acquire));
+        assert!(activate_prepared(&active, true, || panic!("warmed twice")));
+    }
+
     #[test]
     fn unselected_boot_checks_only_the_neutral_journal_once() {
         for (present, expected) in [(false, Boot::Ordinary), (true, Boot::Interrupted)] {

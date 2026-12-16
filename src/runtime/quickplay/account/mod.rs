@@ -383,7 +383,7 @@ mod hooks;
 #[cfg(target_os = "switch")]
 mod stock;
 #[cfg(target_os = "switch")]
-pub(super) use hooks::{with_companion, install, publish, publish_companion, withdraw};
+pub(super) use hooks::{with_companion, install, publish, publish_companion, warm, withdraw};
 
 #[cfg(test)]
 mod tests {
@@ -732,3 +732,6 @@ mod tests {
         assert_eq!(provider.utility_country(opensmash), Route::Closed);
     }
 }
+
+#[cfg(any(target_os = "switch", test))]
+mod login;

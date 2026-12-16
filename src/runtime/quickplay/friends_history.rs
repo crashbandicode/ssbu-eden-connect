@@ -32,6 +32,7 @@ mod hooks {
     // has completed. Neither GetUserExistence, GetNickname nor 10700 runs.
     #[skyline::hook(offset = 0x19388c, inline)]
     unsafe fn ssc_local_history_user(ctx: &mut InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         let operand = source_operand(ctx.registers[8].x(), private_owner_present());
         ctx.registers[8].set_x(operand);
     }
@@ -41,6 +42,7 @@ mod hooks {
     // (Main+0x11c0e0), which empties their inline bytes and length in place.
     #[skyline::hook(offset = 0x19391c, inline)]
     unsafe fn ssc_publish_history_fields(ctx: &InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         type Clear = unsafe extern "C" fn(*mut u8);
         unsafe {
             prepare_station(ctx.registers[1].x() as *mut u8, private_owner_present(), |slot| {
@@ -54,6 +56,7 @@ mod hooks {
     // retains its original ownership and follows the ordinary consumer.
     #[skyline::hook(offset = 0x14abb0, inline)]
     unsafe fn ssc_peer_history_source(ctx: &mut InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         let operand = source_operand(ctx.registers[8].x(), private_owner_present());
         ctx.registers[8].set_x(operand);
     }

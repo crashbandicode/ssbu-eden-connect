@@ -59,7 +59,6 @@ struct Retail {
     curl_errno: Errno,
     curl_close: Option<Close>,
     base: usize,
-    auth_url: CString,
 }
 
 static RETAIL: OnceLock<Retail> = OnceLock::new();
@@ -80,6 +79,7 @@ unsafe extern "C" {
 // both WebSocket URIs from the same scheme.
 #[skyline::hook(offset=0x2492c8, inline)]
 unsafe fn use_auth_url(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if mock_service() || fixed_names::selected().is_some() {
         ctx.registers[5].set_x(0);
     }
@@ -90,10 +90,9 @@ unsafe fn use_auth_url(ctx: &mut InlineCtx) {
 // and port at +0x23ed98.
 #[skyline::hook(offset=0x249424, inline)]
 unsafe fn auth_url(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if !mock_service() { return; }
-    if let Some(retail) = RETAIL.get() {
-        ctx.registers[4].set_x(retail.auth_url.as_ptr() as u64);
-    }
+    if let Some(url) = AUTH_URL.get() { ctx.registers[4].set_x(url.as_ptr() as u64); }
 }
 
 // Peer StationURLs also pass this parser. Keep their assigned virtual addresses.
@@ -101,6 +100,7 @@ unsafe fn auth_url(ctx: &mut InlineCtx) {
 // before any OS connection or DNS request.
 #[skyline::hook(offset=0x1f3450, inline)]
 unsafe fn station_address(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if matches!(service_scope(), ServiceScope::Stock) || fixed_names::selected().is_some() { return; }
     let ptr = ctx.registers[1].x() as *const u8;
     let mut field = [0u8; 15];
@@ -125,6 +125,7 @@ unsafe fn station_address(ctx: &mut InlineCtx) {
 // when its scheduler stores the callback, before any thread can consume it.
 #[skyline::hook(offset=0x224430, inline)]
 unsafe fn schedule_websocket(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     let scope = service_scope();
     if matches!(scope, ServiceScope::Stock) { return; }
 
@@ -139,6 +140,7 @@ unsafe fn schedule_websocket(ctx: &mut InlineCtx) {
 // The stock start result is false if it could not launch the runnable.
 #[skyline::hook(offset=0x22443c, inline)]
 unsafe fn websocket_started(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if ctx.registers[0].x() as u32 == 0 {
         let object = ctx.registers[20].x() as usize;
         WEBSOCKETS.failed_start(object);
@@ -211,7 +213,7 @@ unsafe extern "C" fn connect_entry() {
 // scheduled by the game at title startup, must not resolve a retail host.
 unsafe extern "C" fn resolve(node: *const i8, service: *const i8, hints: *const std::ffi::c_void,
     result: *mut *mut std::ffi::c_void) -> i32 {
-    if matches!(native_scope(), Scope::Stock) && current_websocket().is_none() {
+    if !crate::runtime::quickplay::private_selected_this_boot() || matches!(native_scope(), Scope::Stock) && current_websocket().is_none() {
         if let Some(retail) = RETAIL.get() {
             return unsafe { (retail.resolve)(node, service, hints, result) };
         }
@@ -225,7 +227,7 @@ unsafe extern "C" fn resolve(node: *const i8, service: *const i8, hints: *const 
 unsafe extern "C" fn curl_resolve(
     node: *const i8, options: *mut c_void, result: *mut c_void,
 ) -> *mut c_void {
-    if matches!(native_scope(), Scope::Stock) && current_websocket().is_none() {
+    if !crate::runtime::quickplay::private_selected_this_boot() || matches!(native_scope(), Scope::Stock) && current_websocket().is_none() {
         if let Some(retail) = RETAIL.get() {
             return unsafe { (retail.curl_resolve)(node, options, result) };
         }
@@ -257,6 +259,7 @@ fn guest_source(fd: i32) -> Option<u16> {
 
 unsafe extern "C" fn connect(fd: i32, address: *const libc::sockaddr_in, length: u32, caller: usize) -> i32 {
     let Some(retail) = RETAIL.get() else { return fail(107) };
+    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { (retail.connect)(fd, address, length) }; }
     let scope = service_scope();
     let owner = current_websocket();
     if matches!(scope, ServiceScope::Stock) && owner.is_none() {
@@ -274,6 +277,7 @@ unsafe extern "C" fn curl_connect(
     fd: i32, address: *const libc::sockaddr_in, length: u32, caller: usize, connection: usize,
 ) -> i32 {
     let Some(retail) = RETAIL.get() else { return fail(107) };
+    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { (retail.curl_connect)(fd, address, length) }; }
     let owner = current_websocket();
     let scope = service_scope();
     if owner.is_none() && matches!(scope, ServiceScope::Stock) {
@@ -349,6 +353,15 @@ unsafe fn redirect(
     result
 }
 
+static AUTH_URL: OnceLock<CString> = OnceLock::new();
+
+pub(super) fn warm() -> bool {
+    if AUTH_URL.get().is_some() { return true; }
+    let port = tcp_boundary::Service::Auth.port();
+    let Ok(url) = CString::new(format!("http://{GAME_SERVICE}:{port}/")) else { return false };
+    AUTH_URL.set(url).is_ok() || AUTH_URL.get().is_some()
+}
+
 pub(super) fn install() -> bool {
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
     if !WINDOWS.iter().chain(RECOVERY_WINDOWS).all(|&(offset, expected)| {
@@ -361,11 +374,8 @@ pub(super) fn install() -> bool {
     let Ok((curl_resolver, previous_curl_resolver)) = imports::qualify(&CURL_RESOLVER) else { return false };
     let Ok((curl_errno, _)) = imports::qualify(&CURL_ERRNO) else { return false };
     let Ok((close, previous_close)) = imports::qualify(&CURL_CLOSE) else { return false };
-    let auth_port = tcp_boundary::Service::Auth.port();
-    let Ok(fixture_url) = CString::new(format!("http://{GAME_SERVICE}:{auth_port}/")) else { return false };
     let retail = Retail {
         base,
-        auth_url: fixture_url,
         resolve: unsafe { std::mem::transmute::<usize, Resolve>(resolver) },
         connect: unsafe { std::mem::transmute::<usize, Connect>(sdk) },
         curl_resolve: unsafe { std::mem::transmute::<usize, CurlResolve>(curl_resolver) },
@@ -396,6 +406,9 @@ pub(super) fn install() -> bool {
     }
     skyline::install_hooks!(use_auth_url, auth_url, station_address, schedule_websocket, websocket_started);
     recovery_fd::install();
+    // The companion has its own qualification. Its worker reads readiness
+    // without installing anything, and other private services are independent.
+    let _ = fixed_names::install();
     true
 }
 

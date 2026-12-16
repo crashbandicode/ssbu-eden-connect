@@ -48,6 +48,7 @@ fn aligned(address: usize) -> bool {
 
 #[skyline::hook(offset = 0x22d5864, inline)]
 unsafe fn ssc_save_image_tick(ctx: &InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if !super::save_view::needs_frame() || !super::super::local_scene::main_menu() {
         return;
     }

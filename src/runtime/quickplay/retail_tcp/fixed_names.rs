@@ -12,7 +12,7 @@ type ResolveFqdn = unsafe extern "C" fn(*mut u8, *const u8) -> u32;
 static ORIGINAL_NSD: OnceLock<ResolveFqdn> = OnceLock::new();
 
 unsafe extern "C" fn nsd(out: *mut u8, input: *const u8) -> u32 {
-    if super::super::destination() != Some(ServiceId::EdenNso) {
+    if !crate::runtime::quickplay::private_selected_this_boot() || super::super::destination() != Some(ServiceId::EdenNso) {
         return ORIGINAL_NSD.get().map_or(1, |original| unsafe { original(out, input) });
     }
     if out.is_null() || input.is_null() { return 1; }
@@ -77,16 +77,19 @@ unsafe fn station_handoff(ctx: &InlineCtx, role: crate::relay::quickplay::eden_n
 
 #[skyline::hook(offset = 0x23e088, inline)]
 unsafe fn auth_station(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     unsafe { station_handoff(ctx, crate::relay::quickplay::eden_nso::Role::Auth) };
 }
 
 #[skyline::hook(offset = 0x23ef04, inline)]
 unsafe fn secure_station(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     unsafe { station_handoff(ctx, crate::relay::quickplay::eden_nso::Role::Secure) };
 }
 
 #[skyline::hook(offset = 0x1bed38, inline)]
 unsafe fn station_ip(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     let Some(bound) = selected() else { return };
     // The original stored its conversion result in w8 and tests w0 here.
     // The existing GetAddrInfo fence also rejects an unsuccessful conversion.
@@ -99,6 +102,7 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
 
 #[skyline::hook(offset = 0x6574, inline)]
 unsafe fn curl_ip(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     let Some(bound) = selected() else { return };
     ctx.registers[0].set_x(0);
     let Some((owner, _)) = current_websocket() else {
@@ -119,8 +123,13 @@ unsafe fn curl_ip(ctx: &mut InlineCtx) {
     ctx.registers[0].set_x(1);
 }
 
-pub(in crate::runtime::quickplay) fn install() -> bool {
-    static READY: OnceLock<bool> = OnceLock::new();
+static READY: OnceLock<bool> = OnceLock::new();
+
+pub(in crate::runtime::quickplay) fn available() -> bool {
+    READY.get().copied().unwrap_or(false)
+}
+
+pub(super) fn install() -> bool {
     *READY.get_or_init(|| {
         let base = unsafe { getRegionAddress(Region::Text) } as usize;
         let end = unsafe { getRegionAddress(Region::Rodata) } as usize;

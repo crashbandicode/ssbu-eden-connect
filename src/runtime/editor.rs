@@ -296,8 +296,7 @@ impl Editor {
                 self.solo = None;
                 self.trial.cancel_native_region(generation);
                 qp::rejected(generation);
-                qp::switch::reject();
-                self.publish(message);
+                if qp::switch::failed_open(generation, true) { self.publish(message); }
             }
         }
     }
@@ -314,17 +313,17 @@ impl Editor {
                     let key = online.owner();
                     self.online = None;
                     super::quickplay::teardown::retired(key);
-                    if self.switching.is_none() && super::quickplay::switch::pending() {
-                        super::quickplay::switch::reject();
+                    if self.switching.is_none() && (super::quickplay::switch::failed_open(key as u32, false)
+                        || super::quickplay::switch::banner().is_none()) {
+                        self.publish(if error.kind() == std::io::ErrorKind::InvalidData {
+                            "Private online records could not be verified"
+                        } else { "OpenSmash Online closed" });
                     }
-                    self.publish(if error.kind() == std::io::ErrorKind::InvalidData {
-                        "Private online records could not be verified"
-                    } else { "OpenSmash Online closed" });
                 }
             }
         }
         if let Some(change) = &mut self.switching {
-            if self.online.as_ref().is_some_and(|old| old.leave_unentered()) {
+            if change.working() && self.online.as_ref().is_some_and(|old| old.leave_unentered()) {
                 let key = self.online.take().unwrap().owner();
                 super::quickplay::teardown::retired(key);
             }
@@ -334,19 +333,13 @@ impl Editor {
                     self.switching = None;
                     if id != super::quickplay::ServiceId::Nintendo {
                         let generation = form_generation();
-                        let profile = crate::relay::quickplay::profile::NativeProfile::OpenSmash;
-                        if super::quickplay::reserve_selection(profile, generation) {
-                            self.open_quickplay(generation, true);
-                        } else {
-                            super::quickplay::switch::reject();
-                            self.publish("Online selection closed");
-                        }
+                        self.open_quickplay(generation, true);
                     }
                 }
                 Err(reason) => {
+                    let current = super::quickplay::switch::reject(change.id);
                     self.switching = None;
-                    super::quickplay::switch::reject();
-                    self.publish(reason);
+                    if current { self.publish(reason); }
                 }
             }
             return;
@@ -374,25 +367,26 @@ impl Editor {
         self.complete();
         if self.pending.is_some() || super::quickplay::save_view::returning() { return; }
         let Some((generation,action))=REQUEST.take() else {return;};
+        // NextService carries its request ID. Its captured form generation is
+        // checked separately, so a stale delivery cannot consume a later L3.
+        if action == Action::NextService as u8 {
+            use super::quickplay::switch;
+            match switch::Change::begin(generation) {
+                Ok(change) => self.switching = change,
+                Err(reason) => { if switch::reject(generation) { self.publish(reason); } }
+            }
+            return;
+        }
         if generation!=visit {
-            if action == Action::NextService as u8 { super::quickplay::switch::reject(); }
             REQUEST.finished(generation); return;
         }
         if super::quickplay::private_owner_present()
-            && action != Action::OpenSmashMenu as u8 && action != Action::InternalOnline as u8
-            && action != Action::NextService as u8 {
+            && action != Action::OpenSmashMenu as u8 && action != Action::InternalOnline as u8 {
             // The private visit owns this editor through terminal cleanup.
             REQUEST.finished(generation);
             return;
         }
         match action {
-            n if n == Action::NextService as u8 => {
-                use super::quickplay::switch;
-                match switch::Change::begin(generation) {
-                    Ok(change) => self.switching = change,
-                    Err(reason) => { switch::reject(); self.publish(reason); }
-                }
-            }
             n if n == Action::SoloSettings as u8 || n == Action::SoloService as u8 => {
                 use crate::relay::quickplay::service::ServiceId;
                 let service = if n == Action::SoloService as u8 {

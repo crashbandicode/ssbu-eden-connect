@@ -446,11 +446,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut session: Option<Session> = None;
     let incoming=INCOMING.get_or_init(crate::incoming::Incoming::default);
     let (writer, mut outbound) = crate::outbox::channel();
-    game::warm();
     let mut actions=game::actions::prepare();
     let mut native_exit=crate::local_mode::NativeExit::default();
     if OUTBOX.set(writer).is_err() { return; }
-    if let Err(reason)=game::install(){event(reason);if reason!="unavailable: guard"{return;}}
+    if let Err(reason) = shared_game_hooks() { event(reason); if reason != "unavailable: guard" { return; } }
     heap::arm();
     let (other, peak)=heap::reading();
     event(&format!("smash-switch-connect/0.2.0 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
@@ -676,6 +675,12 @@ fn supported_install() -> Result<(), &'static str> {
     }
 }
 
+static GAME_HOOKS: std::sync::OnceLock<Result<(), &'static str>> = std::sync::OnceLock::new();
+
+fn shared_game_hooks() -> Result<(), &'static str> {
+    GAME_HOOKS.get().copied().unwrap_or(Err("Shared game hooks unavailable"))
+}
+
 fn install() {
     let _ = fs::create_dir_all(DIR);
     let boot = quickplay::boot();
@@ -688,6 +693,8 @@ fn install() {
         return;
     }
     // restriction: NATIVE-GUARD
+    game::warm();
+    let _ = GAME_HOOKS.get_or_init(game::install);
     quickplay::install(boot);
     if !local_scene::install() { event("local wireless scene guard unavailable"); }
     // restriction: NATIVE-GUARD

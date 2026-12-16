@@ -172,6 +172,7 @@ mod game {
 
     #[skyline::hook(offset = 0x170d5ac, inline)]
     unsafe fn ssc_rating_context_published(_ctx: &InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         // Retail publishes a freshly allocated, fully constructed TaskRating holder here.
         let _ = INCARNATION.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
             Some(old.saturating_add(1))

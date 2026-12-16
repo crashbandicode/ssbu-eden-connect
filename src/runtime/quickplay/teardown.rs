@@ -262,6 +262,12 @@ mod active {
         STOCK_EXIT.advance(key, Requested, Drained);
     }
 
+    /// An expired unsubmitted request can no longer start a native logout.
+    /// A running logout must produce its genuine terminal result.
+    pub(in crate::runtime::quickplay) fn abandon_stock(key: u32) {
+        STOCK_EXIT.advance(key, Requested, Failed);
+    }
+
     pub(in crate::runtime::quickplay) fn take_stock_result(key: u32) -> Option<bool> {
         if STOCK_EXIT.reset(key, Drained) { Some(true) }
         else if STOCK_EXIT.reset(key, Failed) { Some(false) }

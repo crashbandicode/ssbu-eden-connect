@@ -17,7 +17,7 @@ impl Routes {
             Ok(())
         };
         check()?;
-        if !super::retail_tcp::fixed_names::install() {
+        if !super::retail_tcp::fixed_names::available() {
             return Err(io::ErrorKind::Unsupported.into());
         }
         let digest = self.leaf_pin().ok_or(io::ErrorKind::InvalidData)?;

@@ -30,6 +30,7 @@ mod hooks {
     // initializes its buffer and count. No later title call sets the ID.
     #[skyline::hook(offset = 0x375abac, inline)]
     unsafe fn ssc_bind_play_report(ctx: &InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         unsafe { fence_event_id(ctx.registers[0].x() as *mut u8, private_owner_present()) };
     }
 
@@ -38,6 +39,7 @@ mod hooks {
     // The real SDK validates and returns its own Result; no UID is inspected.
     #[skyline::hook(offset = 0x39c5fb0, inline)]
     unsafe fn ssc_submit_play_report(ctx: &InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         unsafe { fence_event_id(ctx.registers[0].x() as *mut u8, private_owner_present()) };
     }
 
@@ -45,6 +47,7 @@ mod hooks {
     // skips both RequestImmediateTransmission and the last-flush timestamp store.
     #[skyline::hook(offset = 0x173f6f8, inline)]
     unsafe fn ssc_defer_play_report_flush(ctx: &mut InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         defer_flush(private_owner_present(), |elapsed| ctx.registers[8].set_x(elapsed));
     }
 

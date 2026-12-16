@@ -2,6 +2,7 @@
 use crate::relay::quickplay::eden_nso::{Admitted, seat::Seat};
 use super::{
     AccountScope as Scope, CACHE_CAPACITY, Owner, Provider, Route, Worker, utility_route,
+    login::{CAPACITY, LoginOrigins, Scratch, dispatch},
     stock::{
         APP_PREFLIGHT_STORE, ARENA_DESCRIPTOR_ACCOUNT_ID, ENSURE_WITH_ACCOUNT, INFO_WITH_ACCOUNT, LOAD_WITH_PENDING_CONTEXT,
         LOGIN_ACCOUNT, LOGIN_ARGUMENTS, LOGIN_JOB_DELETE, LOGIN_JOB_DROP, LOGIN_JOB_STORE,
@@ -15,7 +16,7 @@ use skyline::hooks::{InlineCtx, Region, getRegionAddress};
 use std::{
     io,
     sync::{
-        Mutex, MutexGuard, OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -39,17 +40,23 @@ unsafe fn preflight_slot(ctx: &mut InlineCtx) {
 
 unsafe extern "C" fn app_preflight(task: *mut u8) {
     let Some(retail) = RETAIL.get() else { return };
-    let scope = account_scope();
-    if matches!(scope, Scope::Stock) {
-        unsafe { (retail.original_preflight())(task) };
-    } else {
-        unsafe { retail.preflight(&PROVIDER, scope, task) };
-    }
+    dispatch(crate::runtime::quickplay::private_selected_this_boot(),
+        || unsafe { (retail.original_preflight())(task) },
+        || {
+            let scope = account_scope();
+            if matches!(scope, Scope::Stock) {
+                unsafe { (retail.original_preflight())(task) };
+            } else {
+                unsafe { retail.preflight(&PROVIDER, scope, task) };
+            }
+        },
+    );
 }
 
 // The title copies x9 into the local Arena member descriptor at +0x10.
 #[skyline::hook(offset = ARENA_DESCRIPTOR_ACCOUNT_ID, inline)]
 unsafe fn arena_descriptor_account_id(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     let native_id = ctx.registers[9].x();
     ctx.registers[9].set_x(PROVIDER.arena_descriptor_id(super::super::service_scope(), native_id));
 }
@@ -58,6 +65,7 @@ unsafe fn arena_descriptor_account_id(ctx: &mut InlineCtx) {
 // account-cache update. Use that continuation for this savedata caller.
 #[skyline::hook(offset = SAVE_PROFILE_CHECK, inline)]
 unsafe fn save_profile_check(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if private_account_route() {
         let end = ctx.registers[9].x();
         ctx.registers[8].set_x(end);
@@ -72,6 +80,7 @@ fn private_account_route() -> bool {
 // preflight. Use their native no-context and no-account continuations.
 #[skyline::hook(offset = REQUEST_WITH_PENDING_CONTEXT, inline)]
 unsafe fn request_without_pending_context(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if private_account_route() {
         ctx.registers[8].set_x(0);
     }
@@ -79,6 +88,7 @@ unsafe fn request_without_pending_context(ctx: &mut InlineCtx) {
 
 #[skyline::hook(offset = REQUEST_WITH_ACCOUNT, inline)]
 unsafe fn request_without_account(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if private_account_route() {
         let end = ctx.registers[8].x();
         ctx.registers[23].set_x(end);
@@ -87,6 +97,7 @@ unsafe fn request_without_account(ctx: &mut InlineCtx) {
 
 #[skyline::hook(offset = LOAD_WITH_PENDING_CONTEXT, inline)]
 unsafe fn load_without_pending_context(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if private_account_route() {
         ctx.registers[8].set_x(0);
     }
@@ -94,6 +105,7 @@ unsafe fn load_without_pending_context(ctx: &mut InlineCtx) {
 
 #[skyline::hook(offset = ENSURE_WITH_ACCOUNT, inline)]
 unsafe fn ensure_without_account(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if private_account_route() {
         let end = ctx.registers[10].x();
         ctx.registers[21].set_x(end);
@@ -102,6 +114,7 @@ unsafe fn ensure_without_account(ctx: &mut InlineCtx) {
 
 #[skyline::hook(offset = INFO_WITH_ACCOUNT, inline)]
 unsafe fn info_without_account(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if private_account_route() {
         let end = ctx.registers[10].x();
         ctx.registers[8].set_x(end);
@@ -110,6 +123,7 @@ unsafe fn info_without_account(ctx: &mut InlineCtx) {
 
 #[skyline::hook(offset = NEX_SCHEDULE, inline)]
 unsafe fn schedule_worker(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     let Some(retail) = RETAIL.get() else { return };
     let scope = account_scope();
     if matches!(scope, Scope::Stock) {
@@ -140,16 +154,10 @@ unsafe extern "C" fn reject_worker(worker: *mut u8) {
     }
 }
 
-// Retail owns the Login object and can destroy it without ever running its
-// account continuation. Keep the visit until either retail destructor runs.
-#[derive(Clone, Copy)]
-struct LoginBinding {
-    job: usize,
-    scope: Scope,
-    inputs: usize,
-}
-
+// The login arguments remain live until the native synchronous copy returns.
 struct LoginInputs {
+    job: usize,
+    owner: Owner,
     id: u64,
     cache: [u8; CACHE_CAPACITY],
     companion: Option<std::sync::Arc<Seat>>,
@@ -162,62 +170,54 @@ impl Drop for LoginInputs {
     }
 }
 
-static LOGINS: Mutex<Vec<LoginBinding>> = Mutex::new(Vec::new());
+static LOGINS: LoginOrigins = LoginOrigins::new();
 static EMPTY_LOGIN_ID: u64 = 0;
 static EMPTY_LOGIN_CACHE: [u8; 1] = [0];
 
-fn logins() -> MutexGuard<'static, Vec<LoginBinding>> {
-    LOGINS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+// The original successor consumes these values synchronously on its scheduler
+// thread. Each call borrows one already-reserved provenance slot until return.
+static LOGIN_INPUTS: [Scratch<LoginInputs>; CAPACITY] = [const { Scratch::new() }; CAPACITY];
+
+fn current_thread() -> usize {
+    (unsafe { skyline::nn::os::GetCurrentThread() }) as usize
+}
+
+pub(in crate::runtime::quickplay) fn warm() -> bool {
+    LOGINS.warm() && UTILITY_JOB.lock().is_ok()
 }
 
 #[skyline::hook(offset = LOGIN_JOB_STORE, inline)]
 unsafe fn login_job_store(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     let Some(retail) = RETAIL.get() else { return };
-    let scope = account_scope();
-    if matches!(scope, Scope::Stock) || !retail.is_login_vtable(ctx.registers[8].x() as usize) {
-        return;
+    if retail.is_login_vtable(ctx.registers[8].x() as usize) {
+        LOGINS.publish(ctx.registers[24].x() as usize + 0x10, account_scope());
     }
-    let job = ctx.registers[24].x() as usize + 0x10;
-    logins().push(LoginBinding {
-        job,
-        scope,
-        inputs: 0,
-    });
-}
-
-fn forget_login(job: usize) {
-    logins().retain(|entry| entry.job != job);
 }
 
 #[skyline::hook(offset = LOGIN_JOB_DROP, inline)]
 unsafe fn login_job_drop(ctx: &mut InlineCtx) {
-    forget_login(ctx.registers[0].x() as usize);
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
+    LOGINS.forget(ctx.registers[0].x() as usize);
 }
 
 #[skyline::hook(offset = LOGIN_JOB_DELETE, inline)]
 unsafe fn login_job_delete(ctx: &mut InlineCtx) {
-    forget_login(ctx.registers[0].x() as usize);
-}
-
-fn login_binding(job: usize) -> Option<LoginBinding> {
-    logins().iter().find(|entry| entry.job == job).copied()
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
+    LOGINS.forget(ctx.registers[0].x() as usize);
 }
 
 #[skyline::hook(offset = LOGIN_ACCOUNT)]
 unsafe fn login_account(job: *mut u8) -> u32 {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { original!()(job) }; }
     const LOGIN_FAILED: u32 = 2;
     let live = account_scope();
     let job_key = job as usize;
-    let Some(binding) = login_binding(job_key) else {
-        return if matches!(live, Scope::Stock) {
-            unsafe { original!()(job) }
-        } else {
-            LOGIN_FAILED
-        };
-    };
-    let (Scope::Internal(visit), Scope::Internal(current)) = (binding.scope, live) else {
+    let Some((slot, binding)) = LOGINS.find(job_key) else { return LOGIN_FAILED };
+    if matches!((binding, live), (Scope::Stock, Scope::Stock)) {
+        return unsafe { original!()(job) };
+    }
+    let (Scope::Internal(visit), Scope::Internal(current)) = (binding, live) else {
         return LOGIN_FAILED;
     };
     let Some(retail) = RETAIL.get() else {
@@ -228,6 +228,8 @@ unsafe fn login_account(job: *mut u8) -> u32 {
     }
 
     let mut inputs = LoginInputs {
+        job: job_key,
+        owner: current,
         id: 0,
         cache: [0; CACHE_CAPACITY],
         companion: PROVIDER.companion_seat(live),
@@ -244,58 +246,43 @@ unsafe fn login_account(job: *mut u8) -> u32 {
         };
         id
     };
-    {
-        let mut jobs = logins();
-        let Some(entry) = jobs.iter_mut().find(|entry| entry.job == job_key) else {
-            return LOGIN_FAILED;
-        };
-        entry.inputs = (&raw const inputs) as usize;
-    }
-    // The retail successor synchronously copies these arguments into its NEX
-    // job. It then installs its usual native asynchronous result continuation.
-    let disposition = unsafe { (retail.login_nex())(job) };
-    if let Some(entry) = logins().iter_mut().find(|entry| entry.job == job_key) {
-        entry.inputs = 0;
-    }
-    disposition
+    let Some(scratch) = LOGIN_INPUTS.get(slot) else { return LOGIN_FAILED };
+    let Some(_hold) = scratch.hold(current_thread(), &inputs) else { return LOGIN_FAILED };
+    unsafe { (retail.login_nex())(job) }
 }
 
 #[skyline::hook(offset = LOGIN_ARGUMENTS, inline)]
 unsafe fn login_arguments(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     let live = account_scope();
-    let binding = login_binding(ctx.registers[19].x() as usize);
-    match (binding, live) {
-        (None, Scope::Stock) => {}
-        (Some(entry), Scope::Internal(current))
-            if entry.inputs != 0
-                && matches!(entry.scope, Scope::Internal(visit) if visit == current) =>
-        {
-            // This BL is inside the synchronous successor invoked above for
-            // this job. The caller's scratch stays live through its return.
-            let inputs = unsafe { &*(entry.inputs as *const LoginInputs) };
-            let token = match (&inputs.companion, current) {
-                (Some(seat), Owner::Service(bound)) => seat.native_login(bound, std::time::Instant::now())
-                    .map(|(_, token)| token.as_ptr().cast::<u8>()),
-                (None, _) => Some(inputs.cache.as_ptr()),
-                _ => None,
-            };
-            if let Some(token) = token {
-                ctx.registers[4].set_x((&raw const inputs.id) as u64);
-                ctx.registers[5].set_x(token as u64);
-            } else {
-                ctx.registers[4].set_x((&raw const EMPTY_LOGIN_ID) as u64);
-                ctx.registers[5].set_x(EMPTY_LOGIN_CACHE.as_ptr() as u64);
-                ctx.registers[1].set_x(0);
+    let job = ctx.registers[19].x() as usize;
+    match (LOGINS.find(job), live) {
+        (Some((_, Scope::Stock)), Scope::Stock) => return,
+        (Some((slot, Scope::Internal(visit))), Scope::Internal(current)) if visit == current => {
+            let inputs = LOGIN_INPUTS.get(slot)
+                .and_then(|scratch| scratch.pointer(current_thread()))
+                .map(|inputs| unsafe { &*inputs })
+                .filter(|inputs| inputs.job == job && inputs.owner == current);
+            if let Some(inputs) = inputs {
+                let token = match (&inputs.companion, current) {
+                    (Some(seat), Owner::Service(bound)) => seat.native_login(bound, std::time::Instant::now())
+                        .map(|(_, token)| token.as_ptr().cast::<u8>()),
+                    (None, _) => Some(inputs.cache.as_ptr()),
+                    _ => None,
+                };
+                if let Some(token) = token {
+                    ctx.registers[4].set_x((&raw const inputs.id) as u64);
+                    ctx.registers[5].set_x(token as u64);
+                    return;
+                }
             }
         }
-        _ => {
-            // The callee reads x4 first, then rejects a null x1 before
-            // allocating or dispatching a NEX job.
-            ctx.registers[4].set_x((&raw const EMPTY_LOGIN_ID) as u64);
-            ctx.registers[5].set_x(EMPTY_LOGIN_CACHE.as_ptr() as u64);
-            ctx.registers[1].set_x(0);
-        }
+        _ => {}
     }
+    // Retail reads x4 first, then rejects a null x1 before dispatching.
+    ctx.registers[4].set_x((&raw const EMPTY_LOGIN_ID) as u64);
+    ctx.registers[5].set_x(EMPTY_LOGIN_CACHE.as_ptr() as u64);
+    ctx.registers[1].set_x(0);
 }
 
 const UTILITY_FAILED: u32 = 2;
@@ -313,6 +300,7 @@ static UTILITY_BOUND: AtomicBool = AtomicBool::new(false);
 // before the native mutex-protected runnable store on this connection path.
 #[skyline::hook(offset = UTILITY_COUNTRY_READY, inline)]
 unsafe fn utility_country_ready(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     let Scope::Internal(visit) = account_scope() else {
         return;
     };
@@ -345,13 +333,23 @@ fn take_utility_visit(task: usize, serial: u32) -> Result<Option<Owner>, ()> {
 
 #[skyline::hook(offset = UTILITY_COUNTRY_WORK)]
 unsafe fn utility_country(task: *mut u8, utility: *const u8) -> u32 {
+    let original = original!();
+    dispatch(crate::runtime::quickplay::private_selected_this_boot(),
+        || unsafe { original(task, utility) },
+        || unsafe { private_utility_country(task, utility, original) },
+    )
+}
+
+unsafe fn private_utility_country(
+    task: *mut u8, utility: *const u8, original: unsafe extern "C" fn(*mut u8, *const u8) -> u32,
+) -> u32 {
     let scope = account_scope();
     if matches!(scope, Scope::Stock) && !UTILITY_BOUND.load(Ordering::Acquire) {
-        return unsafe { original!()(task, utility) };
+        return unsafe { original(task, utility) };
     }
     let serial = unsafe { task.add(0x18).cast::<u32>().read() };
     let visit = match utility_route(take_utility_visit(task as usize, serial), scope) {
-        Route::Stock => return unsafe { original!()(task, utility) },
+        Route::Stock => return unsafe { original(task, utility) },
         Route::Fixture(visit) => visit,
         Route::Closed => return UTILITY_FAILED,
     };

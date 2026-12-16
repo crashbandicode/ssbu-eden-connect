@@ -20,6 +20,7 @@ fn invalid() -> io::Error {
 
 #[skyline::hook(offset = 0x22d5a04, inline)]
 unsafe fn ssc_bind_image_write(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if !save_view::owns_image() {
         return;
     }
@@ -106,6 +107,7 @@ extern "C" fn ssc_refuse_private_file(_callable: usize, _descriptor: *const Desc
 
 #[skyline::hook(offset = 0x37221d4, inline)]
 unsafe fn ssc_route_native_file(ctx: &mut InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     // +37221cc/d0 loaded the registered target in X8. The original MOV X1,X20
     // and BLR X8 follow this hook, including the usual ABI and link register.
     let desc = unsafe { &*(ctx.registers[20].x() as *const Descriptor) };
@@ -124,6 +126,7 @@ unsafe fn ssc_route_native_file(ctx: &mut InlineCtx) {
 
 #[skyline::hook(offset = 0x22d5b60, inline)]
 unsafe fn ssc_retire_image_write(ctx: &InlineCtx) {
+    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if !save_view::owns_image() {
         return;
     }

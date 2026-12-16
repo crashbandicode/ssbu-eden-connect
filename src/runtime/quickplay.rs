@@ -38,6 +38,11 @@ static SELECTED: AtomicU64 = AtomicU64::new(0);
 // Native A on the eligible Online tile commits an already admitted visit.
 // Keep its ownership on transport loss until leaving the native Online sequence.
 pub(super) static PRIVATE_BOOT: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(in crate::runtime) fn private_selected_this_boot() -> bool {
+    PRIVATE_BOOT.load(Ordering::Acquire)
+}
 // Adapter residency outlives a private visit. Destination and generation,
 // rather than residency, determine which account/store may be used.
 const INTERRUPTED: u8 = u8::MAX;
@@ -109,21 +114,20 @@ fn native_scope() -> account::Scope {
 
 pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     use crate::dashboard_layout::BannerMode;
-    if switch::refused() { return BannerMode::Refused; }
-    if switch::pending() { return BannerMode::Pending; }
+    if let Some(mode) = switch::banner() { return mode; }
     match destination() {
         None => BannerMode::Refused,
         Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => BannerMode::Nintendo,
         Some(id) if native_ready() || matches!(service_scope(), ServiceScope::Private(_)) => {
             BannerMode::Private(id.descriptor().banner)
         }
-        _ => BannerMode::Pending,
+        _ => BannerMode::Refused,
     }
 }
 
 /// Authorize the genuine Online decision before the Main script consumes it.
 pub(super) fn allow_online_decision(owns_input: bool) -> bool {
-    if switch::pending() || switch::refused() { return false; }
+    if switch::banner().is_some() { return false; }
     match destination() {
         Some(ServiceId::Nintendo) => !private_owner_present(),
         Some(_) => owns_input && take_native_for(NativeProfile::OpenSmash),
@@ -162,25 +166,36 @@ pub(super) fn boot() -> Boot {
 }
 
 pub(super) fn install(boot: Boot) {
-    let boot = boot.after_restart(crate::relay::quickplay::private_image::visit::recover_cold);
-    if boot.before_selection() == OnlineMode::Nintendo { return; }
-    // A positively identified but unrecoverable journal closes all routes.
-    PRIVATE_ROUTE.store(INTERRUPTED, Ordering::Release);
-    install_adapters();
-}
+    switch::warm();
+    let interrupted = boot.after_restart(crate::relay::quickplay::private_image::visit::recover_cold)
+        .before_selection() != OnlineMode::Nintendo;
+    if interrupted {
+        PRIVATE_ROUTE.store(INTERRUPTED, Ordering::Release);
+    }
 
-fn install_adapters() {
-    PRIVATE_BOOT.store(true, Ordering::Release);
-    let ready = *HOOKS.get_or_init(|| {
-        account::install() && retail_tcp::install() &&
-            retail_udp::install() && super::game::install().is_ok()
-            && teardown_native::install() && rating::install() && save_preferences::supported() && save_native::install() && save_writer::install() && play_report::install() && friends_history::install()
+    // Install while the plugin starts. Never patch a native task or its import
+    // while the player is switching services. Cold callbacks pass through.
+    let prepared = *HOOKS.get_or_init(|| {
+        teardown_native::install() && account::install() && retail_tcp::install()
+            && retail_udp::install() && super::shared_game_hooks().is_ok() && rating::install()
+            && save_preferences::supported() && save_native::install() && save_writer::install()
+            && play_report::install() && friends_history::install()
     });
-    if !ready {
+    if interrupted && (!prepared || !activate_preinstalled()) {
         // restriction: INTERNAL-ONLINE
-        super::event("Private Online startup stopped: required hooks unavailable");
+        super::event("Private Online recovery stopped: required hooks unavailable");
         std::process::exit(1);
     }
+}
+
+/// Only the editor activating a private provider, or an interrupted cold
+/// recovery, can open this gate. Returning to stock leaves all hooks resident.
+fn activate_preinstalled() -> bool {
+    crate::relay::quickplay::profile::activate_prepared(&PRIVATE_BOOT, HOOKS.get() == Some(&true), || {
+        if !account::warm() || !retail_tcp::warm() { return false; }
+        rating::warm();
+        true
+    })
 }
 
 pub(super) fn reserve_selection(profile: NativeProfile, generation: u32) -> bool {
@@ -361,8 +376,7 @@ impl<P: EntryProvider> Entry<P> {
                     let (routes, seat) = *pending.take().unwrap();
                     routes.publish_fixture_seat(seat)?;
                     if preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
-                    READY.store(key, Ordering::Release);
-                    switch::admitted();
+                    switch::publish_ready(key)?;
                     return Ok(Some(bound.service.descriptor().banner));
                 }
                 self.leave_if_drained()?;
@@ -402,9 +416,8 @@ impl<P: EntryProvider> Entry<P> {
             if current() != OnlineMode::Internal(visit) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            READY.store(key, Ordering::Release);
             lease.check()?;
-            switch::admitted();
+            switch::publish_ready(key)?;
             return Ok(Some(bound.service.descriptor().banner));
         }
         if let Some(forward) = &mut self.forward {

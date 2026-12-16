@@ -183,6 +183,7 @@ mod native {
 
     #[skyline::hook(offset=0x225d20, inline)]
     unsafe fn fd_published(ctx: &mut InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         // The stock SOCKOPTFUNCTION is about to publish w1 into client+8.
         WITNESS.observe(|entry| entry.published(ctx.registers[0].x() as usize, ctx.registers[1].x() as i32));
     }
@@ -196,6 +197,7 @@ mod native {
 
     #[skyline::hook(offset=0x3698, inline)]
     unsafe fn close_call(ctx: &mut InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         // Only the direct SDK-close path for a nonnull connection reaches this
         // instruction. The null path jumps to +0x36a4; a custom closer tail-calls.
         // Stock has copied the caller's connection and fd to x20 and w19.
@@ -210,6 +212,7 @@ mod native {
 
     #[skyline::hook(offset=0x225c8c, inline)]
     unsafe fn cleanup_end(ctx: &mut InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         let Some(retail) = super::super::RETAIL.get() else { return };
         // A return from curl_easy_cleanup leaves LR at +0x225c80 through
         // both stock stores. The branch for a null incoming handle skips them.
@@ -232,6 +235,7 @@ mod native {
     unsafe extern "C" fn close(fd: i32, caller: usize, frame: usize) -> i32 {
         let Some(retail) = super::super::RETAIL.get() else { return super::super::fail(107) };
         let Some(original) = retail.curl_close else { return super::super::fail(107) };
+        if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { original(fd) }; }
         let frame = if caller == retail.base + 0x36ac { frame } else { 0 };
         let ticket = WITNESS.observe(|entry| {
             if entry.old.fd != fd { return None; }
