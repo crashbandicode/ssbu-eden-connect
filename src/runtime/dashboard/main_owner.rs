@@ -167,6 +167,16 @@ unsafe fn table(value: usize) -> Option<usize> {
     unsafe { ptr(value, 0) }
 }
 
+unsafe fn closure_upvalue_table(function: usize, index: usize) -> Option<usize> {
+    if unsafe { tag(function) } != LUA_CLOSURE { return None; }
+    let closure = unsafe { ptr(function, 0)? };
+    if unsafe { object_tag(closure) } != 6 || usize::from(unsafe { read_field::<u8>(closure, 0xa) }) <= index {
+        return None;
+    }
+    let upvalue = unsafe { ptr(closure, 0x20 + 8 * index)? };
+    unsafe { table(ptr(upvalue, 0)?) }
+}
+
 unsafe fn main_environment(lua: usize) -> Option<usize> {
     // The current frame is the native getter; the second previous frame is the
     // measured stock Main Lua closure. Resolve its live _ENV upvalue each time.
@@ -175,11 +185,7 @@ unsafe fn main_environment(lua: usize) -> Option<usize> {
         return None;
     }
     let function = unsafe { ptr(frame, 0)? };
-    if unsafe { tag(function) } != LUA_CLOSURE {
-        return None;
-    }
-    let closure = unsafe { ptr(function, 0)? };
-    let env = unsafe { table(ptr(ptr(closure, 0x20)?, 0)?)? };
+    let env = unsafe { closure_upvalue_table(function, 0)? };
     if !unsafe { integer(table_cell(env, b"STATE_TOP")?, 2) }
         || !unsafe { integer(table_cell(env, b"STATE_ONLINE_IN")?, 16) }
     {
@@ -227,7 +233,10 @@ unsafe fn phase_two_cell(layers: usize) -> Option<usize> {
 // The measured Main owner binds the native receiver through
 // Main.upvalue(1).input_layer[2].selector.
 unsafe fn main_layer_selector(env: usize) -> Option<usize> {
-    let layers = unsafe { table(table_cell(env, b"input_layer")?)? };
+    let main = unsafe { table_cell(env, b"main")? };
+    if unsafe { closure_upvalue_table(main, 0)? } != env { return None; }
+    let menu = unsafe { closure_upvalue_table(main, 1)? };
+    let layers = unsafe { table(table_cell(menu, b"input_layer")?)? };
     let top = unsafe { table(phase_two_cell(layers)?)? };
     unsafe { selector_handle(table_cell(top, b"selector")?) }
 }
