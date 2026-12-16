@@ -1,4 +1,5 @@
 //! The retail scheduler keeps ownership of both native task objects.
+use crate::relay::quickplay::eden_nso::{Admitted, seat::Seat};
 use super::{
     AccountScope as Scope, CACHE_CAPACITY, Owner, Provider, Route, Worker, utility_route,
     stock::{
@@ -144,6 +145,7 @@ struct LoginBinding {
 struct LoginInputs {
     id: u64,
     cache: [u8; CACHE_CAPACITY],
+    companion: Option<std::sync::Arc<Seat>>,
 }
 
 impl Drop for LoginInputs {
@@ -221,12 +223,20 @@ unsafe fn login_account(job: *mut u8) -> u32 {
     let mut inputs = LoginInputs {
         id: 0,
         cache: [0; CACHE_CAPACITY],
+        companion: PROVIDER.companion_seat(live),
     };
     let mut length = 0;
-    let Route::Fixture(id) = PROVIDER.load_outputs(live, &mut inputs.cache, &mut length) else {
-        return LOGIN_FAILED;
+    inputs.id = if let (Some(seat), Owner::Service(bound)) = (&inputs.companion, current) {
+        let Some((id, _)) = seat.native_login(bound, std::time::Instant::now()) else {
+            return LOGIN_FAILED;
+        };
+        id
+    } else {
+        let Route::Fixture(id) = PROVIDER.load_outputs(live, &mut inputs.cache, &mut length) else {
+            return LOGIN_FAILED;
+        };
+        id
     };
-    inputs.id = id;
     {
         let mut jobs = logins();
         let Some(entry) = jobs.iter_mut().find(|entry| entry.job == job_key) else {
@@ -255,9 +265,21 @@ unsafe fn login_arguments(ctx: &mut InlineCtx) {
         {
             // This BL is inside the synchronous successor invoked above for
             // this job. The caller's scratch stays live through its return.
-            let inputs = entry.inputs as *const LoginInputs;
-            ctx.registers[4].set_x(unsafe { (&raw const (*inputs).id) as u64 });
-            ctx.registers[5].set_x(unsafe { (&raw const (*inputs).cache) as u64 });
+            let inputs = unsafe { &*(entry.inputs as *const LoginInputs) };
+            let token = match (&inputs.companion, current) {
+                (Some(seat), Owner::Service(bound)) => seat.native_login(bound, std::time::Instant::now())
+                    .map(|(_, token)| token.as_ptr().cast::<u8>()),
+                (None, _) => Some(inputs.cache.as_ptr()),
+                _ => None,
+            };
+            if let Some(token) = token {
+                ctx.registers[4].set_x((&raw const inputs.id) as u64);
+                ctx.registers[5].set_x(token as u64);
+            } else {
+                ctx.registers[4].set_x((&raw const EMPTY_LOGIN_ID) as u64);
+                ctx.registers[5].set_x(EMPTY_LOGIN_CACHE.as_ptr() as u64);
+                ctx.registers[1].set_x(0);
+            }
         }
         _ => {
             // The callee reads x4 first, then rejects a null x1 before
@@ -443,6 +465,11 @@ pub(in crate::runtime::quickplay) fn publish(
         if !current() { return Err(io::ErrorKind::Interrupted.into()); }
         Ok(())
     })
+}
+
+pub(in crate::runtime::quickplay) fn publish_companion(verified: &Admitted, seat: Seat) -> io::Result<()> {
+    let bound = verified.owner();
+    PROVIDER.publish_companion(verified, seat, || super::super::preparing_service(u64::from(bound.generation.get())))
 }
 
 pub(in crate::runtime::quickplay) fn withdraw(owner: impl Into<Owner>) {

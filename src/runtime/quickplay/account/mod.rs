@@ -1,6 +1,7 @@
 //! Account callbacks for the explicitly selected internal visit.
 use crate::{https::Visit, relay::quickplay::{profile::NativeProfile, service::{BoundService, ServiceId, ServiceScope}}};
-use std::{ffi::CStr, io, sync::{Mutex, atomic::{AtomicU64, AtomicUsize, Ordering}}};
+use crate::relay::quickplay::eden_nso::{Admitted, seat::Seat};
+use std::{ffi::CStr, io, sync::{Arc, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering}}};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Scope<T = Visit> {
@@ -130,9 +131,14 @@ pub(super) enum Route<T> {
 // Maximum fixture string, including the native fixed-width name and final NUL.
 const CACHE_CAPACITY: usize = b"ssbu-port.1.".len() + 16 + 1 + 32 + 1;
 
+enum Cache {
+    Relay([u8; CACHE_CAPACITY]),
+    Companion(Arc<Seat>),
+}
+
 struct Fixture {
     visit: Owner,
-    cache: [u8; CACHE_CAPACITY],
+    cache: Cache,
     length: usize,
     id: u64,
     country: Option<[u8; 4]>,
@@ -140,7 +146,7 @@ struct Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        crate::https::wipe(&mut self.cache);
+        if let Cache::Relay(bytes) = &mut self.cache { crate::https::wipe(bytes); }
         if let Some(country) = &mut self.country {
             crate::https::wipe(country);
         }
@@ -156,18 +162,18 @@ impl Fixture {
     ) -> io::Result<Self> {
         let mut fixture = Self {
             visit,
-            cache: [0; CACHE_CAPACITY],
+            cache: Cache::Relay([0; CACHE_CAPACITY]),
             length: 0,
             id: 0,
             country,
         };
         let mut id = [0; 8];
-        let filled = fill(&mut fixture.cache, &mut fixture.length, &mut id);
+        let Cache::Relay(cache) = &mut fixture.cache else { unreachable!() };
+        let filled = fill(cache, &mut fixture.length, &mut id);
         fixture.id = u64::from_le_bytes(id);
         crate::https::wipe(&mut id);
         filled?;
-        let filled = fixture
-            .cache
+        let filled = cache
             .get(..=fixture.length)
             .ok_or(io::ErrorKind::InvalidData)?;
         CStr::from_bytes_with_nul(filled).map_err(|_| io::ErrorKind::InvalidData)?;
@@ -190,7 +196,7 @@ impl Provider {
 
     fn store(&self, visit: Owner) -> Option<&Mutex<Option<Fixture>>> {
         match visit {
-            Owner::Service(bound) if matches!(bound.service, ServiceId::Internal | ServiceId::OpenSmash) => Some(&self.fixture),
+            Owner::Service(bound) if matches!(bound.service, ServiceId::Internal | ServiceId::OpenSmash | ServiceId::EdenNso) => Some(&self.fixture),
             Owner::Arena(raw) if NativeProfile::from_key(raw.admission.get()) == Some(NativeProfile::Arena) => Some(&self.arena_fixture),
             _ => None,
         }
@@ -204,6 +210,9 @@ impl Provider {
         country: Option<[u8; 4]>,
         fill: impl FnOnce(&mut [u8], &mut usize, &mut [u8; 8]) -> io::Result<()>,
     ) -> io::Result<()> {
+        if matches!(visit, Owner::Service(bound) if bound.service == ServiceId::EdenNso) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let store = self.store(visit).ok_or(io::ErrorKind::InvalidInput)?;
         let mut current = store.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
         if current.as_ref().is_some_and(|fixture| fixture.visit != visit) {
@@ -225,6 +234,36 @@ impl Provider {
                 }
                 Err(error)
             }
+        }
+    }
+
+    fn publish_companion(&self, verified: &Admitted, seat: Seat,
+                         current: impl Fn() -> Option<BoundService>) -> io::Result<()> {
+        let bound = verified.owner();
+        let owner = Owner::Service(bound);
+        let mut active = self.fixture.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+        if current() != Some(bound) || !seat.available(bound, std::time::Instant::now()) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if active.as_ref().is_some_and(|entry| entry.visit != owner) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        *active = Some(Fixture { visit: owner, cache: Cache::Companion(Arc::new(seat)),
+            country: None, length: 0, id: 0 });
+        Ok(())
+    }
+
+    // Borrow a stable view across the title's synchronous native copy, without
+    // holding the publication lock or adding a 3 KiB array to the hook's frame.
+    fn companion_seat(&self, scope: AccountScope) -> Option<Arc<Seat>> {
+        let Scope::Internal(Owner::Service(bound)) = scope else { return None };
+        if bound.service != ServiceId::EdenNso { return None; }
+        match self.access(scope, |fixture| match &fixture.cache {
+            Cache::Companion(seat) => Route::Fixture(Arc::clone(seat)),
+            Cache::Relay(_) => Route::Closed,
+        }) {
+            Route::Fixture(seat) => Some(seat),
+            _ => None,
         }
     }
 
@@ -256,7 +295,12 @@ impl Provider {
             return Route::Closed;
         };
         match current.as_ref() {
-            Some(fixture) if fixture.visit == visit => f(fixture),
+            Some(fixture) if fixture.visit == visit => {
+                if let (Cache::Companion(seat), Owner::Service(bound)) = (&fixture.cache, visit) {
+                    if !seat.available(bound, std::time::Instant::now()) { return Route::Closed; }
+                }
+                f(fixture)
+            },
             _ => Route::Closed,
         }
     }
@@ -273,16 +317,29 @@ impl Provider {
             return Route::Closed;
         }
         self.access(Scope::Internal(visit), |fixture| {
+            if let (Cache::Companion(seat), Owner::Service(bound)) = (&fixture.cache, visit) {
+                return seat.country(bound, std::time::Instant::now()).map_or(Route::Closed, Route::Fixture);
+            }
             fixture.country.map_or(Route::Closed, Route::Fixture)
         })
     }
 
     fn load_outputs(&self, scope: AccountScope, output: &mut [u8], length: &mut usize) -> Route<u64> {
         self.access(scope, |fixture| {
+            let cache = match &fixture.cache {
+                Cache::Relay(cache) => cache,
+                Cache::Companion(seat) => {
+                    let Owner::Service(bound) = fixture.visit else { return Route::Closed };
+                    let Some((len, id)) = seat.read_acquisition(bound, std::time::Instant::now(), output)
+                        else { return Route::Closed };
+                    *length = len;
+                    return Route::Fixture(id);
+                }
+            };
             let Some(dest) = output.get_mut(..=fixture.length) else {
                 return Route::Closed;
             };
-            dest.copy_from_slice(&fixture.cache[..=fixture.length]);
+            dest.copy_from_slice(&cache[..=fixture.length]);
             *length = fixture.length;
             Route::Fixture(fixture.id)
         })
@@ -294,7 +351,7 @@ mod hooks;
 #[cfg(target_os = "switch")]
 mod stock;
 #[cfg(target_os = "switch")]
-pub(super) use hooks::{install, publish, withdraw};
+pub(super) use hooks::{install, publish, publish_companion, withdraw};
 
 #[cfg(test)]
 mod tests {
@@ -315,7 +372,7 @@ mod tests {
         token[..4].copy_from_slice(b"abc\0");
         *provider.fixture.lock().unwrap() = Some(Fixture {
             visit: visit(1),
-            cache: token,
+            cache: Cache::Relay(token),
             length: 3,
             id: 0xff00_0102_0304_0506,
             country: None,
@@ -382,6 +439,36 @@ mod tests {
             provider.load_outputs(Scope::Internal(visit(1)), &mut bytes, &mut length),
             Route::Closed
         );
+    }
+
+    #[test]
+    fn companion_publication_requires_verified_owner_and_retires_with_account() {
+        use crate::relay::quickplay::eden_nso::tests::admitted_fixture;
+        use std::{num::NonZeroU32, time::{Duration, Instant}};
+        let bound = BoundService { service: ServiceId::EdenNso, generation: NonZeroU32::MIN };
+        let other = BoundService { service: ServiceId::Internal, ..bound };
+        let now = Instant::now();
+        let seat = || Seat::new(bound, NonZeroU32::MIN, *b"CA", &[b'x'; 256],
+                                now + Duration::from_secs(60)).unwrap();
+        let verified = admitted_fixture(bound);
+        let provider = Provider::new();
+        let scope = Scope::Internal(Owner::Service(bound));
+        assert!(provider.publish(Owner::Service(bound), None, |_, _, _| panic!("wrong publisher")).is_err());
+        assert!(provider.publish_companion(&verified, seat(), || Some(other)).is_err());
+        assert!(provider.companion_seat(scope).is_none());
+        provider.publish_companion(&verified, seat(), || Some(bound)).unwrap();
+        assert_eq!(provider.utility_country(Owner::Service(bound)), Route::Fixture(*b"CA\0\0"));
+        let borrowed = provider.companion_seat(scope).unwrap();
+        assert!(borrowed.native_login(bound, now).is_some_and(|(_, text)| text.to_bytes().len() == 256));
+        let mut out = [0; 257];
+        let mut length = 0;
+        assert!(matches!(provider.load_outputs(scope, &mut out, &mut length), Route::Fixture(1)));
+        assert!(length == 256 && out[256] == 0);
+        provider.withdraw(Owner::Service(other));
+        assert!(provider.companion_seat(scope).is_some());
+        provider.withdraw(Owner::Service(bound));
+        assert!(provider.companion_seat(scope).is_none());
+        assert!(matches!(provider.load_outputs(scope, &mut out, &mut length), Route::Closed));
     }
 
     #[test]

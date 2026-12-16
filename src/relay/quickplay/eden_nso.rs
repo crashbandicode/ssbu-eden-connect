@@ -215,6 +215,10 @@ impl Routes {
 }
 
 impl Admitted {
+    pub fn owner(&self) -> BoundService {
+        self.routes.owner
+    }
+
     pub fn resolve(&self, current: BoundService, name: &str) -> Option<Ipv4Addr> {
         self.routes.resolve(current, name)
     }
@@ -267,4 +271,4 @@ impl Admitted {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -14,6 +14,9 @@ pub struct Seat {
     country: [u8; 2],
     token: Scratch,
     expires: Instant,
+    // Retail has one pending preflight on its account manager. Its private
+    // equivalent lives with this seat and is discarded at retirement.
+    preflight_task: std::sync::atomic::AtomicUsize,
 }
 
 impl Seat {
@@ -38,11 +41,54 @@ impl Seat {
             country,
             token: Scratch::concat(&[token, &[0]]),
             expires,
+            preflight_task: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
     pub fn available(&self, owner: BoundService, now: Instant) -> bool {
         self.owner == owner && now < self.expires
+    }
+
+    /// First invocation starts the task. Later invocations can read the
+    /// cache only for that same native task and visit. The original dispatch
+    /// increments task+0x21c after the callback returns.
+    pub fn poll_preflight(
+        &self,
+        owner: BoundService,
+        now: Instant,
+        task: usize,
+        first: bool,
+    ) -> io::Result<Option<&std::ffi::CStr>> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        if task == 0 || !self.available(owner, now) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if first {
+            self.preflight_task
+                .compare_exchange(0, task, AcqRel, Acquire)
+                .map_err(|_| io::ErrorKind::AlreadyExists)?;
+            return Ok(None);
+        }
+        self.preflight_task
+            .compare_exchange(task, 0, AcqRel, Acquire)
+            .map_err(|_| io::ErrorKind::Interrupted)?;
+        Ok(Some(
+            std::ffi::CStr::from_bytes_with_nul(self.token.bytes())
+                .map_err(|_| io::ErrorKind::InvalidData)?,
+        ))
+    }
+
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn native_login(
+        &self,
+        owner: BoundService,
+        now: Instant,
+    ) -> Option<(u64, &std::ffi::CStr)> {
+        if !self.available(owner, now) {
+            return None;
+        }
+        let text = std::ffi::CStr::from_bytes_with_nul(self.token.bytes()).ok()?;
+        Some((u64::from(self.number.get()), text))
     }
 
     pub fn country(&self, owner: BoundService, now: Instant) -> Option<[u8; 4]> {

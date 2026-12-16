@@ -30,3 +30,14 @@ impl Routes {
         })
     }
 }
+
+impl Admitted {
+    /// Invoked by the editor after the two verified handshakes and the common
+    /// save-view attachment. The existing account owner withdraws by binding.
+    pub fn publish_fixture_seat(
+        &self,
+        seat: crate::relay::quickplay::eden_nso::seat::Seat,
+    ) -> io::Result<()> {
+        super::account::publish_companion(self, seat)
+    }
+}

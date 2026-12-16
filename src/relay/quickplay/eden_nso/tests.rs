@@ -196,3 +196,39 @@ fn matched_peer_does_not_outlive_its_session() {
     visit.left_match(owner, session);
     assert!(!visit.allows_peer(owner, session, peer));
 }
+
+pub(crate) fn admitted_fixture(owner: BoundService) -> Admitted {
+    Routes::new(owner, entries().into_boxed_slice(), Box::default())
+        .unwrap()
+        .verify_roles(|| Some(owner), |_| Ok(()))
+        .unwrap()
+}
+
+#[test]
+fn pending_preflight_belongs_to_the_original_task_and_visit() {
+    use std::time::{Duration, Instant};
+    let current = bound(ServiceId::EdenNso, 8);
+    let stale = bound(ServiceId::EdenNso, 7);
+    let now = Instant::now();
+    let seat = seat::Seat::new(
+        current,
+        NonZeroU32::MIN,
+        *b"CA",
+        b"fixture",
+        now + Duration::from_secs(30),
+    )
+    .unwrap();
+    assert!(seat.poll_preflight(current, now, 8, false).is_err());
+    assert!(matches!(
+        seat.poll_preflight(current, now, 8, true),
+        Ok(None)
+    ));
+    assert!(seat.poll_preflight(stale, now, 8, false).is_err());
+    assert!(seat.poll_preflight(current, now, 16, false).is_err());
+    let token = seat
+        .poll_preflight(current, now, 8, false)
+        .unwrap()
+        .unwrap();
+    assert!(token.to_bytes() == b"fixture");
+    assert!(seat.poll_preflight(current, now, 8, false).is_err());
+}
