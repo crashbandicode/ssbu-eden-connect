@@ -188,6 +188,26 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
 
 mod waiting;
 
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) enum BannerMode {
+    Nintendo,
+    Private(&'static str),
+    Pending,
+    Refused,
+}
+
+#[cfg(any(test, target_os = "switch"))]
+impl BannerMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Nintendo => "Nintendo Online",
+            Self::Private(label) => label,
+            Self::Pending => "Switching...",
+            Self::Refused => "Switch failed",
+        }
+    }
+}
+
 // Commit only after the directory, pane tree and all copy ranges have been validated.
 pub fn add_waiting_status(archive: &mut [u8]) -> bool {
     let Some(edit) = waiting::plan(archive) else { return false; };

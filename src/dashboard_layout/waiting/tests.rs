@@ -186,3 +186,13 @@ fn main_card_gets_one_hidden_label_without_changing_its_original_caption_or_anim
     assert!(!add_mode_banner(&mut archive));
     assert!(!add_mode_banner(&mut fixture()));
 }
+
+#[test]
+fn online_banner_describes_the_published_mode() {
+    use crate::dashboard_layout::BannerMode::*;
+    assert_eq!(Nintendo.label(), "Nintendo Online");
+    assert_eq!(Private("OpenSmash Online").label(), "OpenSmash Online");
+    assert_eq!(Private("Private fixture").label(), "Private fixture");
+    assert_eq!(Pending.label(), "Switching...");
+    assert_eq!(Refused.label(), "Switch failed");
+}
