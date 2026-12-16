@@ -1,22 +1,30 @@
 //! Only the native owner tick can retire a connected session. The UI can refuse a
 //! timed-out request without the editor, including one still queued behind an applet.
 use super::{
-    activate_preinstalled, destination, editor, local_scene, save_view, teardown, ServiceId, NATIVE,
-    PRIVATE_ROUTE, READY, SELECTED, TEARDOWN,
+    warm_preinstalled, destination, editor, local_scene, save_view, teardown, ServiceId, NATIVE,
+    PRIVATE_BOOT, PRIVATE_ROUTE, READY, SELECTED, TEARDOWN,
 };
 use crate::{
     dashboard_layout::BannerMode,
-    relay::quickplay::service::switching::{Deadline, Phase, Request},
+    relay::quickplay::service::switching::{Deadline, Phase, Request, Step},
 };
 use std::{
     io,
     sync::{
-        atomic::Ordering::{Acquire, Release},
+        atomic::{AtomicU32, Ordering::{Acquire, Release}},
         Mutex, MutexGuard, TryLockError,
     },
 };
 
 static CLOCK: Deadline = Deadline::new();
+// Only the not-yet-admitted replacement consults the switch deadline. An admitted
+// predecessor keeps its route while its native logout finishes.
+static OPENING: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn opening_permitted(generation: u32) -> bool {
+    CLOCK.allows_opening(OPENING.load(Acquire), generation, super::super::dashboard::tick)
+}
+
 static SWITCH: Mutex<Request> = Mutex::new(Request::new());
 const CLOSED: &str = "Online switch closed";
 const SERVICE_LIST: &str = "sd:/ultimate/smash-switch-connect/online-services.txt";
@@ -28,7 +36,10 @@ fn observe(s: &mut Request) {
         match old {
             Phase::Queued => editor::REQUEST.withdraw(id, editor::Action::NextService),
             Phase::Working => teardown::abandon_stock(id),
-            Phase::Opening(generation) => super::rejected(generation),
+            Phase::Opening(generation) => {
+                super::rejected(generation);
+                OPENING.store(0, Release);
+            }
             _ => (),
         }
     }
@@ -86,7 +97,12 @@ pub(in crate::runtime) fn reject(id: u32) -> bool {
     worker().refuse(id, &CLOCK)
 }
 pub(in crate::runtime) fn failed_open(generation: u32, direct: bool) -> bool {
-    worker().failed_open(generation, direct && editor::form_generation() == generation, &CLOCK)
+    let mut state = worker();
+    if !state.failed_open(generation, direct && editor::form_generation() == generation, &CLOCK) {
+        return false;
+    }
+    let _ = OPENING.compare_exchange(generation, 0, std::sync::atomic::Ordering::AcqRel, Acquire);
+    true
 }
 
 pub(super) fn publish_ready(key: u64) -> io::Result<()> {
@@ -95,7 +111,15 @@ pub(super) fn publish_ready(key: u64) -> io::Result<()> {
         return Err(io::ErrorKind::Interrupted.into());
     }
     READY.store(key, Release);
+    OPENING.store(0, Release);
     Ok(())
+}
+
+// Called by the native owner tick. Never wait for the editor; an in-flight
+// logout already owns the native retirement and must finish on its original ID.
+pub(super) fn start_stock(id: u32, start: impl FnOnce() -> bool) -> bool {
+    let Some(state) = ui_state() else { return false };
+    state.commit(id, Step::NativeLogout, super::super::dashboard::tick(), &CLOCK) && start()
 }
 
 pub(in crate::runtime) struct Change {
@@ -121,7 +145,7 @@ impl Change {
         if !worker().working(id) {
             return Err(CLOSED);
         }
-        if target != from && target != ServiceId::Nintendo && !activate_preinstalled() {
+        if target != from && target != ServiceId::Nintendo && !warm_preinstalled() {
             // restriction: INTERNAL-ONLINE
             return Err("Private Online unavailable");
         }
@@ -136,12 +160,18 @@ impl Change {
             s.phase = Phase::Idle;
             return Ok(None);
         }
+        if !s.commit(id, Step::Arm, super::super::dashboard::tick(), &CLOCK) {
+            return Err(CLOSED);
+        }
         let stock_exit = from == ServiceId::Nintendo;
         // A distinct request ID keeps a late native result separate from a retry
         // even when both L3 presses came from the same Main form generation.
         // restriction: INTERNAL-ONLINE
         if stock_exit && !teardown::request_stock(id) {
             return Err("Native Online retirement unavailable");
+        }
+        if target != ServiceId::Nintendo {
+            PRIVATE_BOOT.store(true, Release);
         }
         Ok(Some(Self { id, target, stock_exit }))
     }
@@ -177,21 +207,32 @@ impl Change {
         }
         // No allocation or I/O here. Request ownership and route publication
         // remain one decision with respect to expiry on the UI.
-        if self.target == ServiceId::Nintendo && !CLOCK.finish(super::super::dashboard::tick()) {
-            return Err(CLOSED);
-        }
-        editor::close();
-        PRIVATE_ROUTE.store(self.target as u8, Release);
-        s.phase = if self.target == ServiceId::Nintendo {
-            Phase::Idle
+        if self.target == ServiceId::Nintendo {
+            if !CLOCK.finish(super::super::dashboard::tick()) { return Err(CLOSED); }
+            editor::close();
+            PRIVATE_ROUTE.store(self.target as u8, Release);
+            s.phase = Phase::Idle;
         } else {
+            if !s.commit(self.id, Step::Open, super::super::dashboard::tick(), &CLOCK) {
+                return Err(CLOSED);
+            }
+            editor::close();
             let generation = editor::form_generation();
+            OPENING.store(generation, Release);
+            let previous = PRIVATE_ROUTE.swap(self.target as u8, std::sync::atomic::Ordering::AcqRel);
             if !super::reserve_selection(crate::relay::quickplay::profile::NativeProfile::OpenSmash, generation) {
+                PRIVATE_ROUTE.store(previous, Release);
+                OPENING.store(0, Release);
                 s.refuse(self.id, &CLOCK);
                 return Err(CLOSED);
             }
-            Phase::Opening(generation)
-        };
+            s.phase = Phase::Opening(generation);
+            observe(&mut s);
+            if s.phase != Phase::Opening(generation) {
+                PRIVATE_ROUTE.store(previous, Release);
+                return Err(CLOSED);
+            }
+        }
         Ok(Some(self.target))
     }
 }

@@ -296,7 +296,9 @@ mod active {
 
     pub(in crate::runtime) fn start(key: u32) -> bool {
         if stock_requested(key) {
-            return local_scene::main_menu() && STOCK_EXIT.advance(key, Requested, Running);
+            return local_scene::main_menu() && crate::runtime::quickplay::switch::start_stock(
+                key, || STOCK_EXIT.advance(key, Requested, Running),
+            );
         }
         if !old_at_main(key) {
             STATE.reset(key, Requested);

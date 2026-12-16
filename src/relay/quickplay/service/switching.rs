@@ -13,28 +13,39 @@ const DEADLINE: u64 = 12 * 19_200_000;
 pub(crate) struct Deadline(AtomicU64);
 const ACTIVE: u64 = 1 << 63;
 const REFUSED: u64 = 1;
+const STEP_SHIFT: u32 = 61;
+const TICK_MASK: u64 = (1 << STEP_SHIFT) - 1;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Step {
+    Arm = 1,
+    NativeLogout,
+    Open,
+}
 impl Deadline {
     pub(crate) const fn new() -> Self {
         Self(AtomicU64::new(0))
     }
     pub(crate) fn start(&self, now: u64) {
-        self.0.store(ACTIVE | now, Release);
+        self.0.store(ACTIVE | (now & TICK_MASK), Release);
     }
     pub(crate) fn refuse(&self) {
         self.0.store(REFUSED, Release);
     }
     fn current(&self, now: u64) -> u64 {
-        let word = self.0.load(Acquire);
-        let elapsed = now.wrapping_sub(word) & !ACTIVE;
-        // A later request may start between sampling the clock and loading
-        // the word. That negative interval cannot expire its owner.
-        if word & ACTIVE != 0 && (DEADLINE..ACTIVE / 2).contains(&elapsed) {
-            return match self.0.compare_exchange(word, REFUSED, AcqRel, Acquire) {
-                Ok(_) => REFUSED,
-                Err(latest) => latest,
-            };
+        let mut word = self.0.load(Acquire);
+        loop {
+            let elapsed = now.wrapping_sub(word) & TICK_MASK;
+            // An older clock sample cannot expire a later request.
+            if word & ACTIVE == 0 || !(DEADLINE..(1 << (STEP_SHIFT - 1))).contains(&elapsed) {
+                return word;
+            }
+            match self.0.compare_exchange(word, REFUSED, AcqRel, Acquire) {
+                Ok(_) => return REFUSED,
+                // A racing operation on the same deadline can only advance three steps.
+                Err(latest) => word = latest,
+            }
         }
-        word
     }
     pub(crate) fn banner(&self, now: u64) -> Option<BannerMode> {
         match self.current(now) {
@@ -43,6 +54,18 @@ impl Deadline {
             _ => Some(BannerMode::Pending),
         }
     }
+    pub(crate) fn allows_opening(&self, opening: u32, key: u32, now: impl FnOnce() -> u64) -> bool {
+        opening == 0 || opening != key || !matches!(self.banner(now()), Some(BannerMode::Refused))
+    }
+
+    // An already-refused request cannot issue this operation, even if the editor
+    // sampled the request before the deadline. Subsequent steps keep the original tick.
+    fn commit(&self, now: u64, step: Step) -> bool {
+        let old = self.current(now);
+        let next = ACTIVE | ((step as u64) << STEP_SHIFT) | (old & TICK_MASK);
+        old & ACTIVE != 0 && next > old && self.0.compare_exchange(old, next, AcqRel, Acquire).is_ok()
+    }
+
     pub(crate) fn finish(&self, now: u64) -> bool {
         let word = self.current(now);
         word != REFUSED && self.0.compare_exchange(word, 0, AcqRel, Acquire).is_ok()
@@ -90,6 +113,10 @@ impl Request {
 
     pub(crate) fn working(&self, id: u32) -> bool {
         self.id == id && self.phase == Phase::Working
+    }
+
+    pub(crate) fn commit(&self, id: u32, step: Step, now: u64, clock: &Deadline) -> bool {
+        self.working(id) && clock.commit(now, step)
     }
 
     pub(crate) fn refuse(&mut self, id: u32, clock: &Deadline) -> bool {
@@ -168,6 +195,38 @@ mod tests {
         assert!(!s.admit(9, 2000, &clock));
         assert!(s.admit(10, 2000, &clock));
         assert!(clock.banner(2000).is_none());
+    }
+
+    #[test]
+    fn a_paused_worker_cannot_issue_a_step_after_the_independent_banner_refusal() {
+        for step in [Step::Arm, Step::NativeLogout, Step::Open] {
+            let mut s = Request::new();
+            let clock = Deadline::new();
+            let id = s.start(7, 100, &clock).unwrap();
+            assert!(s.claim(id, 7));
+            assert!(s.working(id));
+            // The UI can expire the clock while the editor still owns the state mutex.
+            assert!(matches!(clock.banner(100 + DEADLINE), Some(BannerMode::Refused)));
+            assert!(!s.commit(id, step, 100, &clock)); // even a stale clock sample
+            assert!(s.expire(100 + DEADLINE, &clock).is_some());
+            let next = s.start(7, 200 + DEADLINE, &clock).unwrap();
+            assert!(s.claim(next, 7));
+            assert!(!s.commit(id, step, 200 + DEADLINE, &clock));
+            assert!(s.commit(next, step, 200 + DEADLINE, &clock));
+        }
+        let mut s = Request::new();
+        let clock = Deadline::new();
+        let id = s.start(8, 100, &clock).unwrap();
+        assert!(s.claim(id, 8));
+        assert!(s.commit(id, Step::Arm, 101, &clock));
+        assert!(!s.commit(id, Step::Arm, 102, &clock));
+        assert!(s.commit(id, Step::NativeLogout, 103, &clock));
+        assert!(s.commit(id, Step::Open, 104, &clock));
+        s.phase = Phase::Opening(8);
+        assert!(!clock.allows_opening(8, 8, || 100 + DEADLINE));
+        assert!(clock.allows_opening(8, 7, || panic!("admitted predecessor")));
+        assert!(clock.allows_opening(0, 8, || panic!("already admitted")));
+        assert!(!s.admit(8, 100 + DEADLINE, &clock));
     }
 
     #[test]

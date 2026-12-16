@@ -78,6 +78,7 @@ static HOOKS: OnceLock<bool> = OnceLock::new();
 /// The editor retains this pair before starting a provider operation. A
 /// generation alone is never sufficient to choose a store or destination.
 pub(in crate::runtime) fn preparing_service(key: u64) -> Option<BoundService> {
+    if !switch::opening_permitted(u32::try_from(key).ok()?) { return None; }
     let service = destination()?;
     if !matches!(service, ServiceId::OpenSmash | ServiceId::Internal | ServiceId::EdenNso)
         || !matches!(preparation_mode(key), OnlineMode::Internal(_)) {
@@ -191,11 +192,15 @@ pub(super) fn install(boot: Boot) {
 /// Only the editor activating a private provider, or an interrupted cold
 /// recovery, can open this gate. Returning to stock leaves all hooks resident.
 fn activate_preinstalled() -> bool {
-    crate::relay::quickplay::profile::activate_prepared(&PRIVATE_BOOT, HOOKS.get() == Some(&true), || {
-        if !account::warm() || !retail_tcp::warm() { return false; }
-        rating::warm();
-        true
-    })
+    crate::relay::quickplay::profile::activate_prepared(&PRIVATE_BOOT, HOOKS.get() == Some(&true), warm_preinstalled)
+}
+
+fn warm_preinstalled() -> bool {
+    if HOOKS.get() != Some(&true) { return false; }
+    if private_selected_this_boot() { return true; }
+    if !account::warm() || !retail_tcp::warm() { return false; }
+    rating::warm();
+    true
 }
 
 pub(super) fn reserve_selection(profile: NativeProfile, generation: u32) -> bool {
