@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 
 static JOBS: Jobs = Jobs::new();
 static BIRTH: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_UPDATE: AtomicUsize = AtomicUsize::new(0);
 
 fn base() -> usize {
     unsafe { getRegionAddress(Region::Text) as usize }
@@ -253,9 +254,13 @@ unsafe fn private_record(
     super::from_private_record(visit, slot, record, None)
 }
 
-#[skyline::hook(offset = 0x1704460)]
+#[unsafe(no_mangle)]
 #[unsafe(naked)]
-unsafe fn ssc_rating_update(owner: usize, record: *const [u8; RECORD_SIZE], apply: u32) -> u32 {
+unsafe extern "C" fn ssc_rating_update(
+    owner: usize,
+    record: *const [u8; RECORD_SIZE],
+    apply: u32,
+) -> u32 {
     unsafe extern "C" fn dispatch(
         owner: usize,
         record: *const [u8; RECORD_SIZE],
@@ -264,10 +269,16 @@ unsafe fn ssc_rating_update(owner: usize, record: *const [u8; RECORD_SIZE], appl
         frame: usize,
         fighter: u64,
     ) -> u32 {
+        let address = ORIGINAL_UPDATE.load(Acquire);
+        if address == 0 {
+            return 0;
+        }
+        let original: extern "C" fn(usize, *const [u8; RECORD_SIZE], u32) -> u32 =
+            unsafe { std::mem::transmute(address) };
         let visit = match start(owner) {
             Some(Producer::Private(visit)) => visit,
             Some(Producer::Stock) => {
-                let result = original!()(owner, record, apply);
+                let result = original(owner, record, apply);
                 JOBS.callbacks.fetch_sub(1, AcqRel);
                 return result;
             }
@@ -287,7 +298,7 @@ unsafe fn ssc_rating_update(owner: usize, record: *const [u8; RECORD_SIZE], appl
                 #[repr(align(8))]
                 struct Aligned([u8; RECORD_SIZE]);
                 let private = Aligned(private);
-                original!()(owner, &private.0, apply)
+                original(owner, &private.0, apply)
             }
             None => 0,
         };
@@ -311,11 +322,23 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
+        // This entry must save the caller's LR, FP and X20 before a Rust prologue.
+        let mut original = std::ptr::null_mut();
+        unsafe {
+            skyline::hooks::A64HookFunction(
+                (base() + 0x1704460) as *const _,
+                ssc_rating_update as *const () as *const _,
+                &mut original,
+            );
+        }
+        if original.is_null() {
+            return false;
+        }
+        ORIGINAL_UPDATE.store(original as usize, Release);
         super::live::install();
         skyline::install_hooks!(
             ssc_rating_birth,
             ssc_rating_read,
-            ssc_rating_update,
             ssc_rating_destination,
             ssc_rating_unbind,
             ssc_rating_shutdown_unbind,

@@ -143,6 +143,10 @@ struct Visit {
     closing: bool,
 }
 
+// The high bit reserves the same native table for a private visit; lower bits
+// count live uses. Native Stock producers never wait for a plugin mutex.
+const PRIVATE_TABLE: usize = 1 << (usize::BITS - 1);
+
 struct Jobs {
     visit: Mutex<Visit>,
     producer: AtomicBool,
@@ -175,10 +179,13 @@ impl Jobs {
         if key == 0 || visit.key != 0 || self.fault.load(Acquire) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        if self.callbacks.load(Acquire) != 0 {
-            return Err(io::ErrorKind::WouldBlock.into());
+        self.callbacks
+            .compare_exchange(0, PRIVATE_TABLE, AcqRel, Acquire)
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        if let Err(error) = attach() {
+            self.callbacks.store(0, Release);
+            return Err(error);
         }
-        attach()?;
         visit.key = key;
         Ok(())
     }
@@ -193,20 +200,23 @@ impl Jobs {
             && !self.fault.load(Acquire)
             && self.closure.load(Acquire) == 0
             && self.destination.load(Acquire) == 0
-            && self.callbacks.load(Acquire) == 0
+            && self.callbacks.load(Acquire) == PRIVATE_TABLE
             && !self.producer.swap(true, AcqRel)
     }
 
     // Keep a new private claim out until the native stock producer has either
     // completed synchronously or published its job to the native scheduler.
     fn start_stock(&self, stock: impl FnOnce() -> bool) -> bool {
-        let Ok(visit) = self.visit.try_lock() else {
-            return false;
-        };
-        if visit.key != 0 || self.fault.load(Acquire) || !stock() {
+        let reserved = self.callbacks.fetch_update(AcqRel, Acquire, |count| {
+            (count < PRIVATE_TABLE - 1).then(|| count + 1)
+        });
+        if reserved.is_err() {
             return false;
         }
-        self.callbacks.fetch_add(1, AcqRel);
+        if self.fault.load(Acquire) || !stock() {
+            self.callbacks.fetch_sub(1, AcqRel);
+            return false;
+        }
         true
     }
 
@@ -245,12 +255,13 @@ impl Jobs {
         if self.producer.load(Acquire)
             || self.closure.load(Acquire) != 0
             || self.destination.load(Acquire) != 0
-            || self.callbacks.load(Acquire) != 0
+            || self.callbacks.load(Acquire) != PRIVATE_TABLE
         {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         restore()?;
         *visit = Visit::default();
+        self.callbacks.store(0, Release);
         Ok(())
     }
 }
