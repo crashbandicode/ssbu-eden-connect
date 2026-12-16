@@ -1,0 +1,73 @@
+//! Provisioning for the fixed Yoga companion. No token or private key on disk.
+use super::{BoundService, Destination, Role, Routes, ServiceId};
+use crate::https::json;
+use std::{ffi::CString, io, net::Ipv4Addr, num::NonZeroU32, str::FromStr};
+
+pub const PUBLIC_CA: &str = "trust/companion-ca.pem";
+pub struct Descriptor {
+    pub routes: Routes,
+    pub number: NonZeroU32,
+    pub country: [u8; 2],
+}
+
+fn invalid() -> io::Error { io::ErrorKind::InvalidData.into() }
+fn required<'a>(object: &'a [u8], field: &str) -> io::Result<&'a [u8]> {
+    json::field(object, field)?.map(str::as_bytes).ok_or_else(invalid)
+}
+fn string(value: &[u8]) -> io::Result<String> {
+    String::from_utf8(json::string(value)?.bytes().to_vec()).map_err(|_| invalid())
+}
+fn number<T: FromStr>(object: &[u8], field: &str) -> io::Result<T> {
+    let text = std::str::from_utf8(required(object, field)?).map_err(|_| invalid())?;
+    text.parse().map_err(|_| invalid())
+}
+
+fn destination(input: &[u8]) -> io::Result<Destination> {
+    let role = match string(required(input, "role")?)?.as_str() {
+        "Auth" => Role::Auth,
+        "Secure" => Role::Secure,
+        "NatPrimary" => Role::NatPrimary,
+        "NatSecondary" => Role::NatSecondary,
+        _ => return Err(invalid()),
+    };
+    let listener = required(input, "listener")?;
+    let address = string(required(listener, "address")?)?.parse::<Ipv4Addr>().map_err(|_| invalid())?;
+    let tls_name = json::field(input, "tls_name")?.map(|value| {
+        CString::new(string(value.as_bytes())?).map_err(|_| invalid())
+    }).transpose()?;
+    Ok(Destination {
+        role, name: string(required(input, "name")?)?.into(),
+        guest_port: number(input, "guest_port")?,
+        listener: (address, number(listener, "port")?).into(), tls_name,
+    })
+}
+
+impl Descriptor {
+    pub fn parse(owner: BoundService, input: &[u8]) -> io::Result<Self> {
+        if owner.service != ServiceId::EdenNso || number::<u32>(input, "schema_version")? != 1
+            || string(required(input, "service")?)? != "eden-nso"
+            || string(required(input, "trust_anchor")?)? != PUBLIC_CA {
+            return Err(invalid());
+        }
+        let destinations = json::elements(required(input, "destinations")?, destination)?;
+        let peers = match json::field(input, "allowed_peers")? {
+            Some(array) => json::elements(array.as_bytes(), |v| {
+                let ip = string(v)?.parse::<Ipv4Addr>().map_err(|_| invalid())?;
+                ip.is_private().then_some(ip).ok_or_else(invalid)
+            })?,
+            None => Vec::new(),
+        };
+        let seat = required(input, "seat")?;
+        let number: NonZeroU32 = number(seat, "number")?;
+        // 13.0.5 Main+249298 constructs its native login with the default
+        // NEX string builder. Main+1b3414 selects the unsigned decimal format.
+        if string(required(seat, "login_name")?)? != number.to_string()
+            || json::field(seat, "token")?.is_some() || json::field(seat, "expires")?.is_some() {
+            return Err(invalid());
+        }
+        let country: [u8; 2] = string(required(seat, "country")?)?.as_bytes()
+            .try_into().map_err(|_| invalid())?;
+        if !country.iter().all(u8::is_ascii_uppercase) { return Err(invalid()); }
+        Ok(Self { routes: Routes::new(owner, destinations.into(), peers.into())?, number, country })
+    }
+}

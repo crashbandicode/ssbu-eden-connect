@@ -267,3 +267,39 @@ fn title_tls_uses_the_preflight_anchor_and_the_connected_roles_name() {
     assert!(visit.stream_anchor(owner, endpoints[2].listener).is_none());
     assert!(visit.stream_anchor(bound(ServiceId::EdenNso, 2), secure).is_none());
 }
+
+#[test]
+fn effective_websocket_url_requires_tls_and_its_exact_visit_authority() {
+    let owner = bound(ServiceId::EdenNso, 1);
+    let visit = admitted_fixture(owner);
+    let ip = *entries()[1].listener.ip();
+    let expected = Some(SocketAddrV4::new(ip, 101));
+    assert_eq!(visit.stream_url(owner, "https://secure.example:101/path"), expected);
+    assert_eq!(visit.stream_url(owner, &format!("https://{ip}:101/")), expected);
+    for uri in [
+        "http://secure.example:101/",
+        "https://secure.example:100/",
+        "https://secure.example/",
+        "https://secure.example:101@foreign.example/",
+        "https://foreign.example:101/secure.example",
+        "https://secure.example:+101/",
+        "https://nat1.example:101/",
+    ] {
+        assert!(visit.stream_url(owner, uri).is_none());
+    }
+    assert!(visit.stream_url(bound(ServiceId::EdenNso, 2), "https://secure.example:101/").is_none());
+}
+
+#[test]
+fn udp_direction_preserves_the_declared_guest_and_listener_ports() {
+    let owner = bound(ServiceId::EdenNso, 1);
+    let visit = admitted_fixture(owner);
+    let endpoints = entries();
+    for e in &endpoints[2..4] {
+        let guest = SocketAddrV4::new(*e.listener.ip(), e.guest_port);
+        assert_eq!(visit.datagram(owner, guest, false), Some(e.listener));
+        assert_eq!(visit.datagram(owner, e.listener, true), Some(guest));
+        assert!(visit.datagram(bound(ServiceId::EdenNso, 2), guest, false).is_none());
+    }
+    assert!(visit.datagram(owner, endpoints[0].listener, true).is_none());
+}

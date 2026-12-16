@@ -220,6 +220,28 @@ pub(super) fn bounded_string(bytes: &[u8], limit: usize) -> io::Result<Scratch> 
     Ok(out)
 }
 
+/// Parse every bounded array element using the same JSON grammar as field().
+pub fn elements<T>(bytes: &[u8], mut parse: impl FnMut(&[u8]) -> io::Result<T>) -> io::Result<Vec<T>> {
+    let mut cur = input(bytes)?;
+    if !cur.eat("[") { return Err(invalid()); }
+    cur.space();
+    let mut out = Vec::new();
+    if !cur.eat("]") {
+        loop {
+            let start = cur.rest;
+            cur.value(1)?;
+            out.push(parse(&start.as_bytes()[..start.len() - cur.rest.len()])?);
+            cur.space();
+            if cur.eat("]") { break; }
+            if !cur.eat(",") { return Err(invalid()); }
+            cur.space();
+        }
+    }
+    cur.space();
+    if !cur.rest.is_empty() { return Err(invalid()); }
+    Ok(out)
+}
+
 /// Validate the entire array and borrow the first value, without copying a profile.
 pub fn first(bytes: &[u8]) -> io::Result<&[u8]> {
     let mut c = input(bytes)?;

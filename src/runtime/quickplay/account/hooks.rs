@@ -469,7 +469,10 @@ pub(in crate::runtime::quickplay) fn publish(
 
 pub(in crate::runtime::quickplay) fn publish_companion(verified: Admitted, seat: Seat) -> io::Result<()> {
     let bound = verified.owner();
-    PROVIDER.publish_companion(verified, seat, || super::super::preparing_service(u64::from(bound.generation.get())))
+    super::super::retail_udp::prepare_fixed(bound)?;
+    let result = PROVIDER.publish_companion(verified, seat, || super::super::preparing_service(u64::from(bound.generation.get())));
+    if result.is_err() { super::super::retail_udp::retire_fixed(bound); }
+    result
 }
 
 pub(in crate::runtime::quickplay) fn with_companion<T>(
@@ -480,7 +483,13 @@ pub(in crate::runtime::quickplay) fn with_companion<T>(
 }
 
 pub(in crate::runtime::quickplay) fn withdraw(owner: impl Into<Owner>) {
-    PROVIDER.withdraw(owner.into())
+    let owner = owner.into();
+    PROVIDER.withdraw(owner);
+    if let Owner::Service(bound) = owner {
+        if bound.service == crate::relay::quickplay::service::ServiceId::EdenNso {
+            super::super::retail_udp::retire_fixed(bound);
+        }
+    }
 }
 
 #[cfg(test)]

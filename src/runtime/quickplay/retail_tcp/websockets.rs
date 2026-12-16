@@ -86,6 +86,13 @@ impl WebSockets {
         valid
     }
 
+    // A running native worker holds its runnable object through WS_RUN's return.
+    pub(super) fn object(&self, thread: usize) -> Option<usize> {
+        let slot = self.0.iter().find(|s| thread != 0 && s.thread.load(Acquire) == thread)?;
+        let value = slot.object.load(Acquire);
+        (value & 1 != 0).then_some(value & !1)
+    }
+
     pub(super) fn imported_context(&self, thread: usize, context: usize) -> bool {
         let Some(slot) = self.0.iter().find(|s| thread != 0 && s.thread.load(Acquire) == thread)
             else { return false };
@@ -172,6 +179,7 @@ mod tests {
         assert!(ServiceKey::new(visit).fixed());
         assert!(jobs.schedule(8, visit));
         assert!(jobs.run(8, 10, 80, || ServiceScope::Private(visit), || {
+            assert_eq!(jobs.object(10), Some(8));
             jobs.create_connection(10, 32, 40);
             assert!(!jobs.owns_connection(10, 40));
             assert!(jobs.imported_context(10, 32));

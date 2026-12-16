@@ -158,10 +158,33 @@ unsafe extern "C" fn run_websocket(object: *mut u8) {
     let ran = WEBSOCKETS.run(object as usize, thread, client,
         service_scope,
         || {
+            if let Some((owner, _)) = current_websocket().filter(|(key, _)| key.fixed()) {
+                let allowed = fixed_names::selected().is_some_and(|bound| {
+                    owner.matches(ServiceScope::Private(bound))
+                        && unsafe { fixed_stream(bound, object, None) }.is_some()
+                });
+                if !allowed { unsafe { reject_websocket(object) }; return; }
+            }
             let original = unsafe { std::mem::transmute::<usize, WsRun>(retail.base + WS_RUN) };
             unsafe { original(object) };
         });
     if !ran { unsafe { reject_websocket(object) }; }
+}
+
+// WS_RUN reads this exact CURLOPT_URL immediately before perform. For the
+// cURL socket callback, require both that authority and its actual guest tuple.
+unsafe fn fixed_stream(
+    bound: BoundService, object: *mut u8, target: Option<SocketAddrV4>,
+) -> Option<SocketAddrV4> {
+    use crate::relay::quickplay::eden_nso::Role;
+    let url = unsafe { object.add(0x20).cast::<*const i8>().read() };
+    if url.is_null() { return None; }
+    let text = unsafe { std::ffi::CStr::from_ptr(url) }.to_str().ok()?;
+    super::account::with_companion(bound, |visit| {
+        let guest = visit.stream_url(bound, text)?;
+        if target.is_some_and(|requested| requested != guest) { return None; }
+        visit.redirect(bound, Role::Auth, guest).or_else(|| visit.redirect(bound, Role::Secure, guest))
+    })
 }
 
 fn current_websocket() -> Option<(websockets::ServiceKey, usize)> {
@@ -259,6 +282,21 @@ unsafe extern "C" fn curl_connect(
     // +0x225d20, synchronously before cURL issues nnsocketConnect at +0x3f14.
     if unsafe { ((client + 8) as *const i32).read() } != fd {
         return fail(13);
+    }
+    if bound.service == super::ServiceId::EdenNso {
+        if address.is_null() || length as usize != size_of::<libc::sockaddr_in>() {
+            return fail(13);
+        }
+        let requested = unsafe { address.read_unaligned() };
+        if i32::from(requested.sin_family) != libc::AF_INET { return fail(13); }
+        let target = SocketAddrV4::new(requested.sin_addr.s_addr.to_ne_bytes().into(),
+            u16::from_be(requested.sin_port));
+        let thread = unsafe { nn::os::GetCurrentThread() } as usize;
+        let Some(object) = WEBSOCKETS.object(thread) else { return fail(107) };
+        let Some(dest) = (unsafe { fixed_stream(bound, object as *mut u8, Some(target)) }) else { return fail(13) };
+        if super::TEARDOWN.draining() || service_scope() != ServiceScope::Private(bound) { return fail(107); }
+        let native = super::super::native(dest);
+        return unsafe { (retail.curl_connect)(fd, &native, length) };
     }
     let witness = retail.curl_close.is_some().then_some((client, connection));
     unsafe { redirect(retail.curl_connect, retail.curl_errno, bound, fd, address, length, witness) }

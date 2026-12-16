@@ -282,9 +282,9 @@ impl Provider {
 
     fn with_companion<T>(&self, bound: BoundService, read: impl FnOnce(&Admitted) -> Option<T>) -> Option<T> {
         match self.access(Scope::Internal(Owner::Service(bound)), |fixture| match &fixture.cache {
-            Cache::Companion(companion) => read(&companion.routes)
+            Cache::Companion(companion) if companion.seat.available(bound, std::time::Instant::now()) => read(&companion.routes)
                 .map_or(Route::Closed, Route::Fixture),
-            Cache::Relay(_) => Route::Closed,
+            _ => Route::Closed,
         }) {
             Route::Fixture(address) => Some(address),
             _ => None,

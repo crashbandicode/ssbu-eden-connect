@@ -1,6 +1,6 @@
 //! Native Pia keeps its SDK descriptors and poll semantics. Only the visit
 //! worker can forward their loopback datagrams to the admitted relay.
-use super::{account::Scope, native_scope, BoundUdp};
+use super::{account::Scope, native_scope, BoundService, BoundUdp, ServiceId, ServiceScope};
 use crate::{
     https::Visit,
     imports::{self, Import},
@@ -85,6 +85,7 @@ static RETAIL: OnceLock<Retail> = OnceLock::new();
 static HAS_DESCRIPTORS: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<State> = Mutex::new(State {
     active: None,
+    fixed: None,
     slots: [None; 16],
     next: 0,
     packet: None,
@@ -111,6 +112,7 @@ struct Descriptor {
 
 struct State {
     active: Option<Publication>,
+    fixed: Option<BoundService>,
     slots: [Option<Descriptor>; 16],
     next: u64,
     packet: Option<Box<[u8]>>,
@@ -123,6 +125,14 @@ impl State {
             .position(|entry| entry.is_some_and(|owner| owner.fd == fd))
     }
 
+    fn fixed_owner(&self, visit: Visit) -> Option<BoundService> {
+        let bound = self.fixed?;
+        if visit.admission.get() != u64::from(bound.generation.get())
+            || super::service_scope() != ServiceScope::Private(bound)
+            || super::TEARDOWN.draining() { return None; }
+        Some(bound)
+    }
+
     fn active(&self, visit: Visit, scope: Scope) -> Option<Publication> {
         self.active.filter(|active| {
             active.visit == visit
@@ -130,6 +140,31 @@ impl State {
                 && owns(visit)
         })
     }
+}
+
+// Allocation belongs to the editor-side visit publication. Native hooks only
+// borrow this scratch under the existing descriptor reservation lock.
+pub(super) fn prepare_fixed(bound: BoundService) -> io::Result<()> {
+    let mut state = STATE.lock().map_err(|_| io::ErrorKind::Other)?;
+    if bound.service != ServiceId::EdenNso || state.fixed.is_some() || state.active.is_some() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    state.packet = Some(vec![0; BUFFER].into_boxed_slice());
+    state.fixed = Some(bound);
+    Ok(())
+}
+
+pub(super) fn retire_fixed(bound: BoundService) {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if state.fixed == Some(bound) {
+        state.fixed = None;
+        state.packet = None;
+    }
+}
+
+pub(super) fn fixed_drained(bound: BoundService) -> bool {
+    STATE.try_lock().is_ok_and(|state| !state.slots.iter().flatten().any(|fd|
+        fd.serial == 0 && fd.visit.admission.get() == u64::from(bound.generation.get())))
 }
 
 unsafe extern "C" {
@@ -208,7 +243,8 @@ unsafe fn open_guest(open: Open, domain: i32, kind: i32, protocol: i32) -> i32 {
     let Ok(mut state) = STATE.try_lock() else {
         return fail(11) as i32;
     };
-    if super::TEARDOWN.draining() || state.active(visit, Scope::Internal(visit)).is_none() {
+    let fixed = state.fixed_owner(visit).is_some();
+    if super::TEARDOWN.draining() || (!fixed && state.active(visit, Scope::Internal(visit)).is_none()) {
         return fail(107) as i32;
     }
     let Some(slot) = state.slots.iter().position(Option::is_none) else {
@@ -222,7 +258,8 @@ unsafe fn open_guest(open: Open, domain: i32, kind: i32, protocol: i32) -> i32 {
         state.next = serial;
         state.slots[slot] = Some(Descriptor {
             visit,
-            serial,
+            // Relay serials start at one. Zero reserves a direct companion fd.
+            serial: if fixed { 0 } else { serial },
             fd,
             port: 0,
         });
@@ -243,6 +280,13 @@ unsafe fn bind_guest(bind: Bind, fd: i32, address: *const Address, len: u32) -> 
         return unsafe { bind(fd, address, len) };
     };
     let mut owner = state.slots[index].unwrap();
+    if owner.serial == 0 {
+        if state.fixed_owner(owner.visit).is_none() { return fail(107) as i32; }
+        if address.is_null() || len as usize != size_of::<Address>()
+            || endpoint(&unsafe { address.read_unaligned() }).is_none() { return fail(22) as i32; }
+        // Preserve native LAN source binding. Every remote datagram is gated separately.
+        return unsafe { bind(fd, address, len) };
+    }
     let Some(active) = state.active(owner.visit, scope) else {
         return fail(107) as i32;
     };
@@ -286,9 +330,6 @@ unsafe fn send_guest(
         return fail(107);
     };
     let mut owner = state.slots[index].unwrap();
-    let Some(active) = state.active(owner.visit, scope) else {
-        return fail(107);
-    };
     if n > MAX_PAYLOAD {
         return fail(90);
     }
@@ -301,6 +342,17 @@ unsafe fn send_guest(
     }
     let Some(to) = endpoint(&unsafe { address.read_unaligned() }) else {
         return fail(22);
+    };
+    if owner.serial == 0 {
+        let Some(bound) = state.fixed_owner(owner.visit) else { return fail(107) };
+        return super::account::with_companion(bound, |v| {
+            let target = v.datagram(bound, to, false)?;
+            let dest = super::super::native(target);
+            Some(unsafe { send(fd, data, n, flags | DONTWAIT, &dest, len) })
+        }).unwrap_or_else(|| fail(13));
+    }
+    let Some(active) = state.active(owner.visit, scope) else {
+        return fail(107);
     };
     if to.port() == 0 || !crate::relay::relay_address(*to.ip()) {
         return fail(13);
@@ -357,12 +409,10 @@ unsafe fn recv_guest(
         }
         return fail(107);
     };
-    let Some(active) = state.active(owner.visit, scope) else {
-        return fail(107);
-    };
-    if owner.port == 0 {
-        return fail(11);
-    }
+    let fixed = state.fixed_owner(owner.visit).filter(|_| owner.serial == 0);
+    let relay = state.active(owner.visit, scope).filter(|_| owner.serial != 0);
+    if fixed.is_none() && relay.is_none() { return fail(107); }
+    if relay.is_some() && owner.port == 0 { return fail(11); }
     if (capacity != 0 && out.is_null())
         || (!address.is_null() && len.is_null())
         || flags & !DONTWAIT != 0
@@ -387,16 +437,21 @@ unsafe fn recv_guest(
     if n < 0 {
         return n;
     }
-    let Some((serial, from, payload)) = packet.get(..n as usize).and_then(unpack) else {
-        return fail(11);
+    if from_len as usize != size_of::<Address>() || !owns(owner.visit) { return fail(11); }
+    let Some(source) = endpoint(&source) else { return fail(11) };
+    let Some(raw) = packet.get(..n as usize) else { return fail(11) };
+    let (from, payload) = if let Some(bound) = fixed {
+        if super::TEARDOWN.draining() { return fail(107); }
+        let Some(from) = super::account::with_companion(bound, |v| v.datagram(bound, source, true))
+            else { return fail(11) };
+        (from, raw)
+    } else {
+        let Some((serial, from, payload)) = unpack(raw) else { return fail(11) };
+        if serial != owner.serial || !relay.is_some_and(|relay| source == relay.loopback) {
+            return fail(11);
+        }
+        (from, payload)
     };
-    if serial != owner.serial
-        || from_len as usize != size_of::<Address>()
-        || endpoint(&source) != Some(active.loopback)
-        || !owns(owner.visit)
-    {
-        return fail(11);
-    }
     let count = capacity.min(payload.len());
     if count != 0 {
         unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), out, count) };
@@ -698,7 +753,7 @@ impl Forward {
             loopback,
         };
         let mut state = STATE.lock().map_err(|_| io::ErrorKind::Other)?;
-        if state.active.is_some() {
+        if state.active.is_some() || state.fixed.is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         state

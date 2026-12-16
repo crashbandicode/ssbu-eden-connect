@@ -1,6 +1,7 @@
 //! Destination rules for the fixed LAN companion. The editor constructs these from
 //! its private deployment record. The selector's enabled-services file is never a route.
 pub mod seat;
+pub mod descriptor;
 
 use super::service::{BoundService, ServiceId};
 use std::{
@@ -253,6 +254,25 @@ impl Admitted {
             .map(|entry| *entry.listener.ip())
     }
 
+    /// Retail converts WSS to HTTPS before setting CURLOPT_URL. Check that
+    /// final authority after the secure StationURL fallback and reparse.
+    pub fn stream_url(&self, current: BoundService, url: &str) -> Option<SocketAddrV4> {
+        let (scheme, rest) = url.split_once("://")?;
+        if !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => {
+                (host, port.parse::<u16>().ok()?)
+            }
+            Some(_) => return None,
+            None => (authority, 443),
+        };
+        self.stream_address(current, host, Some(port))
+            .map(|ip| SocketAddrV4::new(ip, port))
+    }
+
     /// NEX first parses the station address without a port. curl also supplies
     /// its requested port. Neither result is a permit to open a socket.
     pub fn stream_address(&self, current: BoundService, host: &str, port: Option<u16>) -> Option<Ipv4Addr> {
@@ -262,6 +282,23 @@ impl Admitted {
             entry.role.stream() && port.is_none_or(|port| port == entry.guest_port)
                 && (matches_name(host, &entry.name) || numeric.as_ref() == Some(entry.listener.ip()))
         }).map(|entry| *entry.listener.ip())
+    }
+
+    /// Input is a numeric tuple from the game's fd. Reverse translation returns
+    /// the guest tuple corresponding to the actual UDP source.
+    pub fn datagram(&self, current: BoundService, address: SocketAddrV4, inbound: bool) -> Option<SocketAddrV4> {
+        if self.owner() != current { return None; }
+        if self.peer.is_some_and(|(_, peer)| peer == address) { return Some(address); }
+        let mut result = None;
+        for entry in self.routes.entries.iter().filter(|e| !e.role.stream()) {
+            let guest = SocketAddrV4::new(*entry.listener.ip(), entry.guest_port);
+            let (from, to) = if inbound { (entry.listener, guest) } else { (guest, entry.listener) };
+            if from == address {
+                if result.is_some_and(|other| other != to) { return None; }
+                result = Some(to);
+            }
+        }
+        result
     }
 
     pub fn redirect(
