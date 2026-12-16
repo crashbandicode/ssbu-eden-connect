@@ -359,28 +359,26 @@ fn installation_words(scope: &[u8; 32]) -> io::Result<[u64; 2]> {
         .join(std::str::from_utf8(&key).unwrap());
     let path = root.join("id.bin");
     let mut bytes = [0; 16];
-    match File::open(&path) {
-        Ok(mut file) => {
-            if file.metadata()?.len() != bytes.len() as u64 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            file.read_exact(&mut bytes)?;
+    // Switch reports a missing read-only open as Other. Check metadata before first use.
+    if path.try_exists()? {
+        let mut file = File::open(&path)?;
+        if file.metadata()?.len() != bytes.len() as u64 {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            crate::entropy::fill(&mut bytes)?;
-            fs::create_dir_all(&root)?;
-            // The editor is the only writer. A temp left by a process exit
-            // cannot supply the installation identity on the next boot.
-            let temporary = root.join("id.tmp");
-            https::store::remove(&temporary)?;
-            let mut file = https::store::reserve(&temporary, bytes.len())?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temporary, &path)?;
-            https::store::sync_directory(&root)?;
-        }
-        Err(error) => return Err(error),
+        file.read_exact(&mut bytes)?;
+    } else {
+        crate::entropy::fill(&mut bytes)?;
+        fs::create_dir_all(&root)?;
+        // The editor is the only writer. A temp left by a process exit
+        // cannot supply the installation identity on the next boot.
+        let temporary = root.join("id.tmp");
+        https::store::remove(&temporary)?;
+        let mut file = https::store::reserve(&temporary, bytes.len())?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, &path)?;
+        https::store::sync_directory(&root)?;
     }
     let (left, right) = bytes.split_at(8);
     let words = [
