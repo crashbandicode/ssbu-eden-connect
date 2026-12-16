@@ -130,9 +130,10 @@ impl Trial {
         &mut self,
         game: Visit,
         choice: crate::relay::official::Choice,
+        code: Option<&str>,
         first: bool,
     ) -> Result<Option<crate::runtime::quickplay::tcp_boundary::Relay>, &'static str> {
-        let result = self.poll_native_region(game, choice, first);
+        let result = self.poll_native_region(game, choice, code, first);
         if result.is_err() && self.native.as_ref().is_some_and(|attempt| attempt.game == game) {
             self.leave_region();
         }
@@ -143,6 +144,7 @@ impl Trial {
         &mut self,
         game: Visit,
         choice: crate::relay::official::Choice,
+        code: Option<&str>,
         first: bool,
     ) -> Result<Option<crate::runtime::quickplay::tcp_boundary::Relay>, &'static str> {
         use super::super::quickplay;
@@ -188,7 +190,7 @@ impl Trial {
                     io::ErrorKind::Interrupted => "Quickplay selection closed",
                     _ => "OpenSmash installation unavailable", // restriction: REGIONAL-QUICKPLAY
                 })?;
-            self.region.start_native(&self.login, choice, game, identity, Instant::now() + lifetime)?;
+            self.region.start_native(&self.login, choice, code, game, identity, Instant::now() + lifetime)?;
             self.native.as_mut().unwrap().resolving = true;
         }
         if let Some(relay) = self.region.take_native() {
@@ -244,6 +246,12 @@ impl Trial {
             }).map_err(|_| "Ticket renewal unavailable")?;
         self.maintenance = Some(Renewal {visit, serial, job});
         Ok(())
+    }
+
+    pub(in crate::runtime) fn cancel_native_region(&mut self, generation: u32) {
+        if self.native.as_ref().is_some_and(|attempt| attempt.game.admission.get() == u64::from(generation)) {
+            self.leave_region();
+        }
     }
 
     pub(in crate::runtime) fn leave_region(&mut self) {

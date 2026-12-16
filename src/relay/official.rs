@@ -86,15 +86,26 @@ impl Choice {
 }
 
 // The stock JOIN carries case-sensitive text in a zero-padded 32-byte slot.
-fn fits_namespace(code: &str) -> bool {
-    !code.is_empty() && code.len() <= 32 && !code.as_bytes().contains(&0)
+fn fits_namespace(code: &[u8]) -> bool {
+    !code.is_empty() && code.len() <= 32 && !code.contains(&0)
+}
+
+/// Common v2 JOIN prefix for ticketed regional and internal native services.
+pub(super) fn namespace_join(nonce: Nonce, nick: Name, code: &[u8]) -> io::Result<[u8; 127]> {
+    if !fits_namespace(code) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut base = join(nonce, nick);
+    base[12..44].fill(0);
+    base[12..12 + code.len()].copy_from_slice(code);
+    Ok(base)
 }
 
 pub(crate) fn partition(code: &str, public_enabled: bool) -> Result<Option<&str>, &'static str> {
     match code {
         "" if public_enabled => Ok(None),
         "smash" => Err("smash is the public lobby"),
-        _ if fits_namespace(code) => Ok(Some(code)),
+        _ if fits_namespace(code.as_bytes()) => Ok(Some(code)),
         _ => Err("Use a private code of 1-32 bytes"),
     }
 }
@@ -173,18 +184,14 @@ impl Region {
     }
 
     pub(crate) fn join_namespace(self, nonce: Nonce, nick: Name, code: &str, ticket: &[u8]) -> io::Result<RegionalJoin> {
-        if !fits_namespace(code)
-            || ticket.is_empty()
-            || ticket.len() > MAX_TICKET
-        {
+        if ticket.is_empty() || ticket.len() > MAX_TICKET {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut base = join(nonce, nick);
-        base[12..44].fill(0);
-        base[12..12 + code.len()].copy_from_slice(code.as_bytes());
+        let mut base = namespace_join(nonce, nick, code.as_bytes())?;
         let len = (ticket.len() as u16).to_be_bytes();
         // CV belongs to the client of this route. Private relay v0.5.9 keeps CV 1.
         let bytes = Scratch::concat(&[&base[..123], b"TK", &len, ticket, b"CV\0\x02"]);
+        crate::https::wipe(&mut base);
         Ok(RegionalJoin {
             region: self,
             ticket_at: 125,

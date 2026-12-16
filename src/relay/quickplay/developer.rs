@@ -23,6 +23,7 @@ pub(crate) fn select_fixture<S, R: Read>(
     open: impl FnOnce(&std::ffi::CStr) -> io::Result<R>,
     nonce: Nonce,
     nick: Name,
+    namespace: Option<&str>,
 ) -> io::Result<NativeRelay<S>> {
     let settings = fixture_settings(bound.service).ok_or(io::ErrorKind::PermissionDenied)?;
     let visit = super::profile::NativeProfile::visit(u64::from(bound.generation.get()))
@@ -33,6 +34,7 @@ pub(crate) fn select_fixture<S, R: Read>(
         nonce,
         nick,
         true,
+        namespace,
     )
 }
 
@@ -78,7 +80,7 @@ pub fn select<S, R: Read>(
     nonce: Nonce,
     nick: Name,
 ) -> io::Result<NativeRelay<S>> {
-    select_settings(mode, open, nonce, nick, false)
+    select_settings(mode, open, nonce, nick, false, None)
 }
 
 fn select_settings<S, R: Read>(
@@ -87,6 +89,7 @@ fn select_settings<S, R: Read>(
     nonce: Nonce,
     nick: Name,
     require_identity: bool,
+    namespace: Option<&str>,
 ) -> io::Result<NativeRelay<S>> {
     let OnlineMode::Internal(visit) = mode() else {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -95,7 +98,10 @@ fn select_settings<S, R: Read>(
     if config.bytes().len() > 4096 {
         return Err(invalid());
     }
-    let service = InternalService::parse(config.bytes())?;
+    let mut service = InternalService::parse(config.bytes())?;
+    if let Some(namespace) = namespace {
+        service.code = Scratch::concat(&[namespace.as_bytes()]);
+    }
     let vector = measured_vector(config.bytes())?;
     let identity = json::field(config.bytes(), "install_identity")?
         .map(|field| super::identity::Install::from_config(field.as_bytes(), &nick))
@@ -106,7 +112,7 @@ fn select_settings<S, R: Read>(
     if mode() != OnlineMode::Internal(visit) {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    let mut relay = service.admit(visit, nonce, nick, &vector);
+    let mut relay = service.admit(visit, nonce, nick, &vector)?;
     relay.identity = identity;
     Ok(relay)
 }

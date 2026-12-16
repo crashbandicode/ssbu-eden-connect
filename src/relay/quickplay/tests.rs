@@ -746,11 +746,11 @@ fn fixture_selection_loads_only_its_bound_settings_and_installation() {
         assert!(developer::fixture_settings(foreign.service).is_none());
         assert!(developer::select_fixture::<(), Cursor<&[u8]>>(
             foreign, || Some(foreign), |_| panic!("foreign service opened fixture credentials"),
-            [3; 8], label,
+            [3; 8], label, None,
         ).is_err());
         assert!(developer::select_fixture::<(), Cursor<&[u8]>>(
             owner, || Some(foreign), |_| panic!("wrong selection opened fixture credentials"),
-            [3; 8], label,
+            [3; 8], label, None,
         ).is_err());
     }
     let mut attempted = Vec::new();
@@ -761,7 +761,7 @@ fn fixture_selection_loads_only_its_bound_settings_and_installation() {
             attempted.push(path.to_owned());
             Err(io::ErrorKind::NotFound.into())
         },
-        [3; 8], label,
+        [3; 8], label, None,
     );
     assert_eq!(attempted, [settings.to_owned()]);
     assert_eq!(absent.err().unwrap().kind(), io::ErrorKind::NotFound);
@@ -773,7 +773,7 @@ fn fixture_selection_loads_only_its_bound_settings_and_installation() {
             open(path);
             Ok(Cursor::new(missing.as_bytes()))
         },
-        [3; 8], label,
+        [3; 8], label, None,
     );
     assert!(rejected.is_err());
 
@@ -784,7 +784,7 @@ fn fixture_selection_loads_only_its_bound_settings_and_installation() {
             current.set(eden);
             Ok(Cursor::new(payload.as_bytes()))
         },
-        [3; 8], label,
+        [3; 8], label, None,
     );
     assert_eq!(interrupted.err().unwrap().kind(), io::ErrorKind::Interrupted);
     let relay = developer::select_fixture::<(), _>(
@@ -792,10 +792,42 @@ fn fixture_selection_loads_only_its_bound_settings_and_installation() {
             open(path);
             Ok(Cursor::new(payload.as_bytes()))
         },
-        [3; 8], label,
+        [3; 8], label, None,
     ).unwrap();
     let mode = OnlineMode::Internal(relay.visit);
     assert!(relay.private_image_binding(owner, mode).is_ok());
     assert!(relay.private_image_binding(eden, mode).is_err());
     assert!(relay.private_image_binding(official, mode).is_err());
+}
+
+#[test]
+fn explicit_solo_namespaces_share_the_room_join_encoder() {
+    use super::solo::{Destination, Preferences};
+    let mut settings = config();
+    assert!(settings.pop() == Some(b'}'));
+    settings.extend_from_slice(br#","mod_vector":"00","install_identity":"0000000000000001"}"#);
+    let game = profile::NativeProfile::visit(7).unwrap();
+    let mode = OnlineMode::Internal(game);
+    let owner = bound(ServiceId::Internal, 7);
+    let region = official::Region::Europe;
+    let nick = super::super::name("Fixture");
+    let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234);
+    for text in [None, Some(String::from("q")), Some("Ab".repeat(16))] {
+        let choice = Preferences::new(Destination::InternalEndpoint, text).unwrap();
+        let (_, code) = choice.fields();
+        let namespace = code.unwrap_or("smash");
+        let signed = region.join_namespace([1; 8], nick, namespace, b"x").unwrap();
+        let mut mock: NativeRelay<()> = developer::select_fixture(
+            owner, || Some(owner), |_| Ok(Cursor::new(&settings)), [1; 8], nick, Some(namespace),
+        ).unwrap();
+        let mut joins = 0;
+        mock.tick(mode, 0, local, |_, packet| {
+            assert!(packet[..122] == signed.bytes.bytes()[..122]);
+            assert!(packet[12..12 + namespace.len()] == *namespace.as_bytes());
+            assert!(packet[12 + namespace.len()..44].iter().all(|&b| b == 0));
+            joins += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(joins, 1);
+    }
 }

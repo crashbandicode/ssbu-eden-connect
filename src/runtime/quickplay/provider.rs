@@ -79,6 +79,7 @@ impl EntryProvider for tcp_boundary::Relay {
 pub(in crate::runtime) fn opensmash(
     bound: BoundService,
     current: &dyn Fn() -> Option<BoundService>,
+    namespace: Option<&str>,
 ) -> io::Result<tcp_boundary::Relay> {
     if !super::fixture_override() {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -91,5 +92,6 @@ pub(in crate::runtime) fn opensmash(
         |path| File::open(path.to_str().unwrap()),
         nonce,
         name("Smash Switch Connect"),
+        namespace,
     )
 }

@@ -3,21 +3,27 @@
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
 
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
-pub(crate) enum Page { #[default] Native, Button, Menu, Join, Host, Private, PrivateHost, PrivateJoin, Official, Account, Returning, Departing }
+pub(crate) enum Page { #[default] Native, Button, Menu, Join, Host, Private, PrivateHost, PrivateJoin, Official, Account, Returning, Departing, SoloSettings }
 
 impl Page {
     pub(crate) fn has_keyboard(self) -> bool {
-        matches!(self, Self::Join | Self::Host | Self::Account | Self::PrivateJoin | Self::PrivateHost | Self::Official)
+        matches!(self, Self::Join | Self::Host | Self::Account | Self::PrivateJoin | Self::PrivateHost | Self::Official | Self::SoloSettings)
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
-pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, SignIn, SignOut, FewerSeats, MoreSeats, OfficialForm, Region, OpenSmashMenu=40, InternalOnline, NextService }
+pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, SignIn, SignOut, FewerSeats, MoreSeats, OfficialForm, Region, OpenSmashMenu=40, InternalOnline, NextService, SoloSettings=48, SoloService, SoloPrivacy, SoloSave }
+
+pub(crate) const SOLO_ACTIONS: [Action; 5] = [
+    Action::SoloService, Action::Region, Action::SoloPrivacy, Action::Password, Action::SoloSave,
+];
 
 pub(crate) const ACCOUNT_ACTIONS: [Action; 4] = [Action::SignIn, Action::SignOut, Action::Email, Action::AccountPassword];
 
-pub(crate) const PRIVATE_ACTIONS: [Action; 3] = [Action::PrivateJoin, Action::PrivateHost, Action::OfficialForm];
+pub(crate) const PRIVATE_ACTIONS: [Action; 4] = [
+    Action::PrivateJoin, Action::PrivateHost, Action::OfficialForm, Action::SoloSettings,
+];
 
 pub(crate) const ROOM_FIELDS: [Action; 5] = [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit];
 
@@ -98,7 +104,7 @@ mod tests {
     }
     #[test]
     fn official_rooms_has_a_separate_region_and_keyboard_entry() {
-        assert!(matches!(PRIVATE_ACTIONS, [Action::PrivateJoin, Action::PrivateHost, Action::OfficialForm]));
+        assert!(matches!(PRIVATE_ACTIONS, [Action::PrivateJoin, Action::PrivateHost, Action::OfficialForm, Action::SoloSettings]));
         assert!(Page::Official.has_keyboard());
         let requests = FormRequests::new();
         assert!(requests.post(2, Action::Region));
@@ -168,5 +174,26 @@ mod tests {
             assert!(!requests.keyboard_owns_input(1));
             assert_eq!(requests.take(), Some((7, action as u8)));
         }
+    }
+}
+
+#[cfg(test)]
+mod solo_tests {
+    use super::*;
+
+    #[test]
+    fn solo_settings_reuses_the_form_keyboard_and_separate_mode_and_save_actions() {
+        assert!(Page::SoloSettings.has_keyboard());
+        assert!(PRIVATE_ACTIONS == [Action::PrivateJoin, Action::PrivateHost, Action::OfficialForm, Action::SoloSettings]);
+        assert!(SOLO_ACTIONS == [Action::SoloService, Action::Region, Action::SoloPrivacy, Action::Password, Action::SoloSave]);
+        let requests = FormRequests::new();
+        assert!(requests.post(1, Action::SoloSettings));
+        assert!(requests.take() == Some((1, Action::SoloSettings as u8)));
+        assert!(requests.post(1, SOLO_ACTIONS[3]));
+        assert!(requests.keyboard_owns_input(1));
+        assert!(requests.take() == Some((1, Action::Password as u8)));
+        requests.finished(1);
+        assert!(requests.keyboard_owns_input(0));
+        assert!(!requests.keyboard_owns_input(0));
     }
 }
