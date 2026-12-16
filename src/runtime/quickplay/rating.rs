@@ -16,14 +16,14 @@ const TABLE_SIZE: usize = SLOTS + 9; // two summary words and their initialized 
 fn cold(table: &[u8]) -> bool {
     table.len() == TABLE_SIZE
         && table[SLOTS..].iter().all(|&byte| byte == 0)
-        && table[..SLOTS].chunks_exact(RECORD_SIZE).all(|slot| {
+        && table[..SLOTS].as_chunks::<RECORD_SIZE>().0.iter().all(|slot| {
             slot[..8] == EMPTY_FIGHTER.to_le_bytes() && slot[8..].iter().all(|&byte| byte == 0)
         })
 }
 
 fn restore_cold(table: &mut [u8]) {
     table.fill(0);
-    for slot in table[..SLOTS].chunks_exact_mut(RECORD_SIZE) {
+    for slot in table[..SLOTS].as_chunks_mut::<RECORD_SIZE>().0 {
         slot[..8].copy_from_slice(&EMPTY_FIGHTER.to_le_bytes());
     }
 }
