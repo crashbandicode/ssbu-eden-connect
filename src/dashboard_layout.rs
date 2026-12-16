@@ -191,6 +191,24 @@ mod waiting;
 // Commit only after the directory, pane tree and all copy ranges have been validated.
 pub fn add_waiting_status(archive: &mut [u8]) -> bool {
     let Some(edit) = waiting::plan(archive) else { return false; };
+    insert_status(archive, edit, None);
+    true
+}
+
+/// Add a hidden text sibling to the shared Main card. Only the Online instance
+/// is shown by the UI pass; its native focused and unfocused captions stay intact.
+pub fn add_mode_banner(archive: &mut [u8]) -> bool {
+    let Some(edit) = waiting::main_button(archive) else { return false; };
+    let source = edit.data + edit.layout.start + edit.source;
+    let anchor = |at| f32::from_le_bytes(archive[at..at + 4].try_into().unwrap());
+    let (x, y) = (anchor(source + 44), anchor(source + 48));
+    if !x.is_finite() || !y.is_finite() { return false; }
+    // Beside the globe on the same card, above the stock caption and help bar.
+    insert_status(archive, edit, Some((x + 234.0, y + 120.0)));
+    true
+}
+
+fn insert_status(archive: &mut [u8], edit: waiting::Edit, banner: Option<(f32, f32)>) {
     let data = edit.data;
     if let Some((node, old, dest)) = edit.move_help {
         archive.copy_within(data + old.start..data + old.end, data + dest);
@@ -202,6 +220,9 @@ pub fn add_waiting_status(archive: &mut [u8]) -> bool {
     put32(archive, edit.node + 12, edit.layout.end + LOCAL_TEXT);
     let layout = &mut archive[data + edit.layout.start..data + edit.layout.end + LOCAL_TEXT];
     layout.copy_within(insert..original,insert+LOCAL_TEXT);
+    // A banner is inserted before its source, so the same native parent
+    // supplies the caption's transform and clipping bounds.
+    let source = source + usize::from(source >= insert) * LOCAL_TEXT;
     layout.copy_within(source..source+168,insert);
     put32(layout,12,original+LOCAL_TEXT);
     let count=u16::from_le_bytes(layout[16..18].try_into().unwrap());
@@ -210,16 +231,19 @@ pub fn add_waiting_status(archive: &mut [u8]) -> bool {
     put32(pane,4,LOCAL_TEXT);
     pane[8]&=!1;
     pane[9]=0;
+    if banner.is_some() { pane[10] = 255; }
     pane[12..36].fill(0);
     pane[12..23].copy_from_slice(b"eden_status");
-    pane[44..48].copy_from_slice(&560f32.to_le_bytes());
-    pane[48..52].copy_from_slice(&425f32.to_le_bytes());
+    let (x, y) = banner.unwrap_or((560.0, 425.0));
+    pane[44..48].copy_from_slice(&x.to_le_bytes());
+    pane[48..52].copy_from_slice(&y.to_le_bytes());
     pane[68..72].copy_from_slice(&1f32.to_le_bytes());
     pane[72..76].copy_from_slice(&1f32.to_le_bytes());
-    pane[76..80].copy_from_slice(&745f32.to_le_bytes());
-    pane[80..84].copy_from_slice(&58f32.to_le_bytes());
-    pane[112..116].copy_from_slice(&28f32.to_le_bytes());
-    pane[116..120].copy_from_slice(&34f32.to_le_bytes());
+    let (width, height, font_x, font_y): (f32, f32, f32, f32) =
+        if banner.is_some() { (300.0, 42.0, 21.0, 26.0) } else { (745.0, 58.0, 28.0, 34.0) };
+    pane[76..80].copy_from_slice(&width.to_le_bytes());
+    pane[80..84].copy_from_slice(&height.to_le_bytes());
+    pane[112..116].copy_from_slice(&font_x.to_le_bytes());
+    pane[116..120].copy_from_slice(&font_y.to_le_bytes());
     reserve_text(pane);
-    true
 }

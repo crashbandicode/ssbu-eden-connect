@@ -455,7 +455,9 @@ unsafe fn eden_connect_list_phase(ctx:&skyline::hooks::InlineCtx) {
 // Inside the archive consumer, after saving LR but before using the copied archive.
 #[skyline::hook(offset=0x42234,inline)]
 unsafe fn eden_connect_waiting_archive(ctx:&skyline::hooks::InlineCtx) {
-    if !super::local_scene::active(){return;}
+    let private = super::quickplay::PRIVATE_BOOT.load(Ordering::Acquire);
+    let local = super::local_scene::active();
+    if !private && !local { return; }
     let base=getRegionAddress(Region::Text) as usize;
     if ctx.registers[30].x() as usize != base+0x3774740 {return;}
     let size=ctx.registers[23].x() as usize;
@@ -463,7 +465,20 @@ unsafe fn eden_connect_waiting_archive(ctx:&skyline::hooks::InlineCtx) {
     if u32::try_from(size).is_err(){return;}
     let Some(archive)=ptr(ctx.registers[22].x() as usize,0x168) else{return;};
     if archive != ctx.registers[1].x() as usize {return;}
-    crate::dashboard_layout::add_waiting_status(std::slice::from_raw_parts_mut(archive as *mut u8,size));
+    let bytes = std::slice::from_raw_parts_mut(archive as *mut u8, size);
+    if private && crate::dashboard_layout::add_mode_banner(bytes) { return; }
+    if local { crate::dashboard_layout::add_waiting_status(bytes); }
+}
+
+unsafe fn draw_mode_banner(root: *mut Pane) {
+    if !super::quickplay::PRIVATE_BOOT.load(Ordering::Acquire) { return; }
+    let Some(card) = find(root, c"set_parts_btn_online") else { return; };
+    let parts = (*card.cast::<Parts>()).layout;
+    if parts.is_null() { return; }
+    let Some(pane) = find((*parts).root_pane, STATUS_NAME) else { return; };
+    let ready = super::quickplay::native_ready();
+    show(pane, ready);
+    if ready { paint_text(pane, "OpenSmash Quickplay", false); }
 }
 
 #[skyline::hook(offset=0x375ef58,inline)]
@@ -473,6 +488,10 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     let layout=((ctx.registers[23].x() as usize+0x458) as *const *const Layout).read();
     if layout.is_null() || (*layout).layout_name.is_null(){return;}
     let name=CStr::from_ptr((*layout).layout_name).to_bytes();
+    if name == b"main_menu" {
+        draw_mode_banner((*layout).root_pane);
+        return;
+    }
     if name==b"pallet_menu" && super::local_scene::main_menu() {
         let snapshot=NAV.try_lock().ok().map(|nav|*nav);
         if let Some(nav)=snapshot.filter(|nav|nav.visible){draw((*layout).root_pane,&nav);}
