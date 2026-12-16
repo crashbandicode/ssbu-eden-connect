@@ -15,7 +15,7 @@ use std::{
     num::NonZeroU64,
     sync::{
         Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -333,6 +333,7 @@ struct UtilityJob {
 }
 
 static UTILITY_JOB: Mutex<Option<UtilityJob>> = Mutex::new(None);
+static UTILITY_BOUND: AtomicBool = AtomicBool::new(false);
 
 // The variant-0 queue node embeds TaskUtility at +0x10. Bind the worker just
 // before the native mutex-protected runnable store on this connection path.
@@ -350,35 +351,49 @@ unsafe fn utility_country_ready(ctx: &mut InlineCtx) {
             serial,
             visit,
         });
+        UTILITY_BOUND.store(true, Ordering::Release);
     }
 }
 
-fn take_utility_visit(task: *mut u8, serial: u32) -> Option<Visit> {
-    let mut binding = UTILITY_JOB.try_lock().ok()?;
+fn take_utility_visit(task: usize, serial: u32) -> Result<Option<Visit>, ()> {
+    let mut binding = UTILITY_JOB.try_lock().map_err(|_| ())?;
     if binding
         .as_ref()
-        .is_some_and(|job| job.task == task as usize && job.serial == serial)
+        .is_some_and(|job| job.task == task && job.serial == serial)
     {
-        binding.take().map(|job| job.visit)
+        let visit = binding.take().map(|job| job.visit);
+        UTILITY_BOUND.store(false, Ordering::Release);
+        Ok(visit)
     } else {
-        None
+        Ok(None)
+    }
+}
+
+fn utility_route(binding: Result<Option<Visit>, ()>, scope: Scope) -> Route<Visit> {
+    match (binding, scope) {
+        (Ok(None), Scope::Stock) => Route::Stock,
+        (Ok(Some(bound)), Scope::Internal(current)) if bound == current => {
+            Route::Fixture(bound)
+        }
+        _ => Route::Closed,
     }
 }
 
 #[skyline::hook(offset = UTILITY_COUNTRY_WORK)]
 unsafe fn utility_country(task: *mut u8, utility: *const u8) -> u32 {
-    let visit = match super::super::native_scope() {
-        Scope::Stock => return unsafe { original!()(task, utility) },
-        Scope::Internal(visit) => visit,
-        Scope::Closed => return UTILITY_FAILED,
+    let scope = super::super::native_scope();
+    if matches!(scope, Scope::Stock) && !UTILITY_BOUND.load(Ordering::Acquire) {
+        return unsafe { original!()(task, utility) };
+    }
+    let serial = unsafe { task.add(0x18).cast::<u32>().read() };
+    let visit = match utility_route(take_utility_visit(task as usize, serial), scope) {
+        Route::Stock => return unsafe { original!()(task, utility) },
+        Route::Fixture(visit) => visit,
+        Route::Closed => return UTILITY_FAILED,
     };
     let Some(retail) = RETAIL.get() else {
         return UTILITY_FAILED;
     };
-    let serial = unsafe { task.add(0x18).cast::<u32>().read() };
-    if take_utility_visit(task, serial) != Some(visit) {
-        return UTILITY_FAILED;
-    }
     let Route::Fixture(country) = PROVIDER.utility_country(visit) else {
         return UTILITY_FAILED;
     };
@@ -489,4 +504,48 @@ pub(in crate::runtime::quickplay) fn withdraw(visit: Visit) {
     // In-flight callbacks keep their original visit until the scheduler calls
     // them. Revocation changes native_scope before clearing the provider.
     PROVIDER.withdraw(visit)
+}
+
+#[cfg(test)]
+mod utility_tests {
+    use super::*;
+
+    #[test]
+    fn utility_uses_its_bound_visit_before_stock_dispatch() {
+        let visit = |generation| Visit {
+            scene: NonZeroU64::new(1).unwrap(),
+            admission: NonZeroU64::new(generation).unwrap(),
+        };
+        let first = visit(7);
+        assert_eq!(
+            utility_route(Ok(Some(first)), Scope::Internal(first)),
+            Route::Fixture(first)
+        );
+        for scope in [Scope::Stock, Scope::Closed, Scope::Internal(visit(8))] {
+            assert_eq!(utility_route(Ok(Some(first)), scope), Route::Closed);
+        }
+        assert_eq!(utility_route(Err(()), Scope::Stock), Route::Closed);
+        assert_eq!(utility_route(Ok(None), Scope::Stock), Route::Stock);
+    }
+
+    #[test]
+    fn utility_serial_prevents_reused_task_from_consuming_private_binding() {
+        let visit = Visit {
+            scene: NonZeroU64::new(1).unwrap(),
+            admission: NonZeroU64::new(7).unwrap(),
+        };
+        *UTILITY_JOB.lock().unwrap() = Some(UtilityJob {
+            task: 0x1000,
+            serial: 9,
+            visit,
+        });
+        UTILITY_BOUND.store(true, Ordering::Release);
+        assert_eq!(take_utility_visit(0x1000, 10), Ok(None));
+        assert!(UTILITY_BOUND.load(Ordering::Acquire));
+        assert_eq!(
+            utility_route(take_utility_visit(0x1000, 9), Scope::Stock),
+            Route::Closed,
+        );
+        assert!(!UTILITY_BOUND.load(Ordering::Acquire));
+    }
 }

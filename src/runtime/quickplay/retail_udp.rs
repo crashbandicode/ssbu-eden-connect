@@ -16,7 +16,10 @@ use std::{
     ffi::{c_char, c_void, CStr},
     io,
     net::{Ipv4Addr, SocketAddrV4},
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 type Address = libc::sockaddr_in;
@@ -79,6 +82,7 @@ struct Retail {
     base: usize,
 }
 static RETAIL: OnceLock<Retail> = OnceLock::new();
+static HAS_DESCRIPTORS: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<State> = Mutex::new(State {
     active: None,
     slots: [None; 16],
@@ -119,9 +123,12 @@ impl State {
             .position(|entry| entry.is_some_and(|owner| owner.fd == fd))
     }
 
-    fn active(&self, visit: Visit) -> Option<Publication> {
-        self.active
-            .filter(|active| active.visit == visit && owns(visit))
+    fn active(&self, visit: Visit, scope: Scope) -> Option<Publication> {
+        self.active.filter(|active| {
+            active.visit == visit
+                && matches!(scope, Scope::Internal(current) if current == visit)
+                && owns(visit)
+        })
     }
 }
 
@@ -135,6 +142,15 @@ unsafe extern "C" {
 fn fail(code: i32) -> isize {
     unsafe { set_errno(code) };
     -1
+}
+
+// Leave ordinary SDK calls on their existing no-lock path after a complete
+// drain. If any private reservation remains, it takes precedence over Stock.
+fn guest_state(scope: Scope) -> Result<Option<MutexGuard<'static, State>>, isize> {
+    if matches!(scope, Scope::Stock) && !HAS_DESCRIPTORS.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    STATE.try_lock().map(Some).map_err(|_| fail(11))
 }
 
 fn owns(visit: Visit) -> bool {
@@ -192,7 +208,7 @@ unsafe fn open_guest(open: Open, domain: i32, kind: i32, protocol: i32) -> i32 {
     let Ok(mut state) = STATE.try_lock() else {
         return fail(11) as i32;
     };
-    if super::TEARDOWN.draining() || state.active(visit).is_none() {
+    if super::TEARDOWN.draining() || state.active(visit, Scope::Internal(visit)).is_none() {
         return fail(107) as i32;
     }
     let Some(slot) = state.slots.iter().position(Option::is_none) else {
@@ -210,22 +226,24 @@ unsafe fn open_guest(open: Open, domain: i32, kind: i32, protocol: i32) -> i32 {
             fd,
             port: 0,
         });
+        HAS_DESCRIPTORS.store(true, Ordering::Release);
     }
     fd
 }
 
 unsafe fn bind_guest(bind: Bind, fd: i32, address: *const Address, len: u32) -> i32 {
-    if matches!(native_scope(), Scope::Stock) {
-        return unsafe { bind(fd, address, len) };
-    }
-    let Ok(mut state) = STATE.try_lock() else {
-        return fail(11) as i32;
+    let scope = native_scope();
+    let mut state = match guest_state(scope) {
+        Ok(Some(state)) => state,
+        Ok(None) => return unsafe { bind(fd, address, len) },
+        Err(rc) => return rc as i32,
     };
     let Some(index) = state.descriptor(fd) else {
+        drop(state);
         return unsafe { bind(fd, address, len) };
     };
     let mut owner = state.slots[index].unwrap();
-    let Some(active) = state.active(owner.visit) else {
+    let Some(active) = state.active(owner.visit, scope) else {
         return fail(107) as i32;
     };
     if address.is_null() || len as usize != size_of::<Address>() || owner.port != 0 {
@@ -254,17 +272,21 @@ unsafe fn send_guest(
     address: *const Address,
     len: u32,
 ) -> isize {
-    if matches!(native_scope(), Scope::Stock) {
-        return unsafe { send(fd, data, n, flags, address, len) };
-    }
-    let Ok(mut state) = STATE.try_lock() else {
-        return fail(11);
+    let scope = native_scope();
+    let mut state = match guest_state(scope) {
+        Ok(Some(state)) => state,
+        Ok(None) => return unsafe { send(fd, data, n, flags, address, len) },
+        Err(rc) => return rc,
     };
     let Some(index) = state.descriptor(fd) else {
+        if matches!(scope, Scope::Stock) {
+            drop(state);
+            return unsafe { send(fd, data, n, flags, address, len) };
+        }
         return fail(107);
     };
     let mut owner = state.slots[index].unwrap();
-    let Some(active) = state.active(owner.visit) else {
+    let Some(active) = state.active(owner.visit, scope) else {
         return fail(107);
     };
     if n > MAX_PAYLOAD {
@@ -322,16 +344,20 @@ unsafe fn recv_guest(
     address: *mut Address,
     len: *mut u32,
 ) -> isize {
-    if matches!(native_scope(), Scope::Stock) {
-        return unsafe { recv(fd, out, capacity, flags, address, len) };
-    }
-    let Ok(mut state) = STATE.try_lock() else {
-        return fail(11);
+    let scope = native_scope();
+    let mut state = match guest_state(scope) {
+        Ok(Some(state)) => state,
+        Ok(None) => return unsafe { recv(fd, out, capacity, flags, address, len) },
+        Err(rc) => return rc,
     };
     let Some(owner) = state.descriptor(fd).and_then(|index| state.slots[index]) else {
+        if matches!(scope, Scope::Stock) {
+            drop(state);
+            return unsafe { recv(fd, out, capacity, flags, address, len) };
+        }
         return fail(107);
     };
-    let Some(active) = state.active(owner.visit) else {
+    let Some(active) = state.active(owner.visit, scope) else {
         return fail(107);
     };
     if owner.port == 0 {
@@ -398,11 +424,16 @@ unsafe fn close_guest(close: Close, fd: i32) -> Option<usize> {
         return Some(fail(11) as usize);
     };
     let index = state.descriptor(fd)?;
+    Some(unsafe { close_reserved(&mut state, index, close, fd) })
+}
+
+unsafe fn close_reserved(state: &mut State, index: usize, close: Close, fd: i32) -> usize {
     let rc = unsafe { close(fd) };
     if rc == 0 {
         state.slots[index] = None;
+        HAS_DESCRIPTORS.store(state.slots.iter().any(Option::is_some), Ordering::Release);
     }
-    Some(rc as usize)
+    rc as usize
 }
 
 // Main's enum imports already pass through the LDN stubs. A manufactured
@@ -412,10 +443,34 @@ pub(in crate::runtime) unsafe fn shared(
     get: &impl Fn(usize) -> usize,
     original: usize,
 ) -> Option<usize> {
-    if !matches!(i, 15 | 16 | 18 | 19 | 21) || matches!(native_scope(), Scope::Stock) {
+    if !matches!(i, 15 | 16 | 18 | 19 | 21) {
         return None;
     }
     let fd = get(0) as i32;
+    let scope = native_scope();
+    if matches!(scope, Scope::Stock) {
+        if i == 15 {
+            return None;
+        }
+        let mut state = match guest_state(scope) {
+            Ok(Some(state)) => state,
+            Ok(None) => return None,
+            Err(rc) => return Some(rc as usize),
+        };
+        let index = state.descriptor(fd)?;
+        return Some(if i == 21 {
+            unsafe {
+                close_reserved(
+                    &mut state,
+                    index,
+                    std::mem::transmute::<usize, Close>(original),
+                    fd,
+                )
+            }
+        } else {
+            fail(107) as usize
+        });
+    }
     match i {
         15 => Some(unsafe {
             open_guest(
@@ -650,7 +705,7 @@ impl Forward {
     pub(super) fn deliver(&mut self, route: Route, payload: &[u8]) {
         let visit = self.publication.visit;
         let Ok(state) = STATE.try_lock() else { return };
-        if state.active(visit).is_none() || *route.to.ip() != self.publication.address {
+        if state.active(visit, Scope::Internal(visit)).is_none() || *route.to.ip() != self.publication.address {
             return;
         }
         let Some(owner) = state
@@ -689,7 +744,7 @@ impl Forward {
             let Ok(state) = STATE.try_lock() else {
                 continue;
             };
-            if state.active(visit).is_none()
+            if state.active(visit, Scope::Internal(visit)).is_none()
                 || !state.slots.iter().flatten().any(|owner| {
                     owner.visit == visit && owner.serial == serial && owner.port == source.port()
                 })
@@ -726,5 +781,51 @@ impl Drop for Forward {
                 state.packet = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    unsafe extern "C" fn failed_close(_fd: i32) -> i32 {
+        -1
+    }
+
+    unsafe extern "C" fn closed(fd: i32) -> i32 {
+        i32::from(fd != 41)
+    }
+
+    #[test]
+    fn stock_lookup_retains_private_fd_until_original_close_succeeds() {
+        assert!(guest_state(Scope::Stock).unwrap().is_none());
+        let visit = Visit {
+            scene: NonZeroU64::new(1).unwrap(),
+            admission: NonZeroU64::new(8).unwrap(),
+        };
+        let owner = Descriptor {
+            visit,
+            serial: 7,
+            fd: 41,
+            port: 0,
+        };
+        STATE.lock().unwrap().slots[0] = Some(owner);
+        HAS_DESCRIPTORS.store(true, Ordering::Release);
+        let mut state = guest_state(Scope::Stock).unwrap().unwrap();
+        assert!(state.descriptor(42).is_none());
+        let index = state.descriptor(owner.fd).unwrap();
+        assert_eq!(
+            unsafe { close_reserved(&mut state, index, failed_close, owner.fd) } as i32,
+            -1
+        );
+        assert_eq!(state.descriptor(owner.fd), Some(index));
+        assert_eq!(
+            unsafe { close_reserved(&mut state, index, closed, owner.fd) },
+            0
+        );
+        assert!(state.descriptor(owner.fd).is_none());
+        drop(state);
+        assert!(guest_state(Scope::Stock).unwrap().is_none());
     }
 }
