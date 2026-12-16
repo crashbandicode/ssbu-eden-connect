@@ -32,7 +32,8 @@ struct View {
     binding: Binding,
     resident: Resident<'static>,
     ordinary_preferences: [u8; 10],
-    ratings_owned: bool,
+    ordinary_ratings: super::rating::OrdinaryRatings,
+    rating_visit: u64,
 }
 
 pub(super) fn busy() -> bool {
@@ -82,7 +83,8 @@ pub(super) fn open(key: u64, binding: Binding) -> io::Result<()> {
         binding,
         resident,
         ordinary_preferences: [0; 10],
-        ratings_owned: false,
+        ordinary_ratings: super::rating::OrdinaryRatings::new(),
+        rating_visit: 0,
     }));
     OWNER.store(key, Release);
     PHASE.store(PREPARED, Release);
@@ -105,8 +107,8 @@ pub(super) fn frame(
         PREPARED if matches!(preparation_mode(key), OnlineMode::Internal(v) if v.admission.get() == key) =>
         {
             // The native queue is locked and empty across both copies.
-            match super::rating::claim(key) {
-                Ok(()) => view.ratings_owned = true,
+            match super::rating::claim(key, &mut view.ordinary_ratings) {
+                Ok(visit) => view.rating_visit = visit,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
                 Err(_) => {
                     PHASE.store(REFUSED, Release);
@@ -125,9 +127,9 @@ pub(super) fn frame(
             PHASE.store(if result.is_ok() { ATTACHED } else { UNCERTAIN }, Release);
         }
         RETURNING if super::NATIVE.load(Acquire) == 0 && !super::TEARDOWN.busy() => {
-            if view.ratings_owned {
-                match super::rating::retire(key) {
-                    Ok(()) => view.ratings_owned = false,
+            if view.rating_visit != 0 {
+                match super::rating::retire(view.rating_visit, &mut view.ordinary_ratings) {
+                    Ok(()) => view.rating_visit = 0,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
                     Err(_) => {
                         PHASE.store(UNCERTAIN, Release);

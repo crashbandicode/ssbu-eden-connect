@@ -22,7 +22,7 @@ pub(super) mod tcp_boundary;
 use super::{editor, local_scene, BoundUdp};
 use crate::relay::quickplay::profile::{Boot, NativeProfile};
 use crate::{
-    relay::quickplay::{developer, OnlineMode},
+    relay::quickplay::{developer, service::{BoundService, ServiceId, ServiceScope}, OnlineMode},
 };
 use std::{
     io,
@@ -70,6 +70,27 @@ fn native_scope() -> account::Scope {
         account::Scope::Internal(visit)
     } else {
         account::Scope::Closed
+    }
+}
+
+// Boot-selected providers on the card branch. Both use the same native
+// profile; the private fixture and the regional service own distinct records.
+fn selected_service(key: u64) -> Option<BoundService> {
+    if NativeProfile::from_key(key) != Some(NativeProfile::OpenSmash)
+        || key != SELECTED.load(Ordering::Acquire) || interrupted_boot()
+    {
+        return None;
+    }
+    let service = if fixture_override() { ServiceId::Internal } else { ServiceId::OpenSmash };
+    Some(BoundService { service, generation: std::num::NonZeroU32::new(key as u32)? })
+}
+
+pub(super) fn service_scope() -> ServiceScope {
+    match native_scope() {
+        account::Scope::Stock => ServiceScope::Stock,
+        account::Scope::Closed => ServiceScope::Closed,
+        account::Scope::Internal(visit) => selected_service(visit.admission.get())
+            .map_or(ServiceScope::Closed, ServiceScope::Private),
     }
 }
 
