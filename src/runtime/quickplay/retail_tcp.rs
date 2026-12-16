@@ -1,6 +1,7 @@
 //! Retail NEX selects its authentication station before issuing its first TCP connect.
 //! The SDK retains its descriptor, polling, stream framing and ticket handling.
 pub(super) mod recovery_fd;
+mod websockets;
 
 use super::{account::Scope, native_scope, tcp_boundary};
 use crate::{https::Visit, imports, relay::quickplay::GAME_SERVICE};
@@ -12,7 +13,7 @@ use skyline::{
 use std::{
     ffi::{c_void, CString},
     net::{Ipv4Addr, SocketAddrV4},
-    sync::{Mutex, OnceLock},
+    sync::OnceLock,
 };
 
 const CONNECT: imports::Import = imports::Import {
@@ -56,20 +57,7 @@ struct Retail {
 
 static RETAIL: OnceLock<Retail> = OnceLock::new();
 
-#[derive(Clone, Copy)]
-struct Running {
-    thread: usize,
-    client: usize,
-}
-
-#[derive(Clone, Copy)]
-struct WebSocket {
-    object: usize,
-    visit: Visit,
-    running: Option<Running>,
-}
-
-static WEBSOCKETS: Mutex<[Option<WebSocket>; 4]> = Mutex::new([None; 4]);
+static WEBSOCKETS: websockets::WebSockets = websockets::WebSockets::new();
 
 unsafe extern "C" {
     #[link_name="_ZN2nn6socket4BindEiPK8sockaddrj"]
@@ -136,10 +124,7 @@ unsafe fn schedule_websocket(ctx: &mut InlineCtx) {
     ctx.registers[8].set_x(reject_websocket as *const () as u64);
     let Scope::Internal(visit) = scope else { return };
     let object = ctx.registers[20].x() as usize;
-    let mut owners = WEBSOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if object == 0 || owners.iter().flatten().any(|entry| entry.object == object) { return; }
-    if let Some(slot) = owners.iter_mut().find(|entry| entry.is_none()) {
-        *slot = Some(WebSocket { object, visit, running: None });
+    if WEBSOCKETS.schedule(object, visit.admission.get()) {
         ctx.registers[8].set_x(run_websocket as *const () as u64);
     }
 }
@@ -149,12 +134,7 @@ unsafe fn schedule_websocket(ctx: &mut InlineCtx) {
 unsafe fn websocket_started(ctx: &mut InlineCtx) {
     if ctx.registers[0].x() as u32 == 0 {
         let object = ctx.registers[20].x() as usize;
-        let mut owners = WEBSOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(slot) = owners.iter_mut().find(|slot| {
-            slot.is_some_and(|entry| entry.object == object && entry.running.is_none())
-        }) {
-            *slot = None;
-        }
+        WEBSOCKETS.failed_start(object);
     }
 }
 
@@ -173,38 +153,19 @@ unsafe extern "C" fn run_websocket(object: *mut u8) {
     };
     let client = unsafe { object.add(0x58).cast::<usize>().read() };
     let thread = unsafe { nn::os::GetCurrentThread() } as usize;
-    let mut owners = WEBSOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(slot) = owners.iter().position(|slot| {
-        slot.is_some_and(|entry| entry.object == object as usize && entry.running.is_none())
-    }) else {
-        drop(owners);
-        unsafe { reject_websocket(object) };
-        return;
-    };
-    let Some(owner) = owners[slot].as_mut() else { unreachable!() };
-    if thread == 0 || client == 0
-        || !matches!(native_scope(), Scope::Internal(current) if current == owner.visit) {
-        owners[slot] = None;
-        drop(owners);
-        unsafe { reject_websocket(object) };
-        return;
-    }
-    owner.running = Some(Running { thread, client });
-    drop(owners);
-
-    let original = unsafe { std::mem::transmute::<usize, WsRun>(retail.base + WS_RUN) };
-    unsafe { original(object) };
-
-    WEBSOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[slot] = None;
+    let ran = WEBSOCKETS.run(object as usize, thread, client,
+        |key| matches!(native_scope(), Scope::Internal(current) if current.admission.get() == key),
+        || {
+            let original = unsafe { std::mem::transmute::<usize, WsRun>(retail.base + WS_RUN) };
+            unsafe { original(object) };
+        });
+    if !ran { unsafe { reject_websocket(object) }; }
 }
 
 fn current_websocket() -> Option<(Visit, usize)> {
     let thread = unsafe { nn::os::GetCurrentThread() } as usize;
-    let owners = WEBSOCKETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    owners.iter().flatten().find_map(|entry| {
-        entry.running.filter(|running| running.thread == thread)
-            .map(|running| (entry.visit, running.client))
-    })
+    let (key, client) = WEBSOCKETS.current(thread)?;
+    Some((super::NativeProfile::visit(key)?, client))
 }
 
 #[unsafe(naked)]

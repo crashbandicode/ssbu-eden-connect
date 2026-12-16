@@ -59,5 +59,8 @@ mod recovery_lease;
 #[cfg(all(test, not(target_os = "switch")))]
 #[path = "runtime/quickplay/retail_tcp/recovery_fd.rs"]
 mod recovery_fd;
+#[cfg(all(test, not(target_os = "switch")))]
+#[path = "runtime/quickplay/retail_tcp/websockets.rs"]
+mod websocket_owners;
 #[cfg(any(test, target_os = "switch"))]
 pub mod compatibility;
