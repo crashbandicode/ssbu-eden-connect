@@ -41,7 +41,7 @@ pub(in crate::runtime) struct Change {
 }
 
 impl Change {
-    pub(in crate::runtime) fn begin(generation: u32, available: impl FnMut(ServiceId) -> bool)
+    pub(in crate::runtime) fn begin(generation: u32, available: impl FnMut(ServiceId) -> std::io::Result<bool>)
         -> Result<Option<Self>, &'static str>
     {
         if !pending() || !local_scene::main_menu() || editor::pending_transition()
@@ -52,7 +52,7 @@ impl Change {
             return Err("Previous Online visit has not retired");
         }
         let from = destination().ok_or("Previous private save has not retired")?;
-        let target = from.next_native(available);
+        let target = from.next_native(available).map_err(|_| "Cannot verify Online service configuration")?;
         if from == target {
             admitted();
             return Ok(None);

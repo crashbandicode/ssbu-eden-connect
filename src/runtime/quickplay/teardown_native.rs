@@ -407,6 +407,9 @@ fn install_once() -> bool {
     {
         return false;
     }
+    // Switch std initializes this mutex lazily. Initialize on the installing
+    // thread before the first native callback attempts a nonblocking borrow.
+    drop(SECURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     BASE.store(base, Release);
     skyline::install_hooks!(
         ssc_set_sequence_online, ssc_teardown_owner_tick, ssc_retirement_stage_changed,

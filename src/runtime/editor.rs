@@ -351,12 +351,11 @@ impl Editor {
             n if n == Action::NextService as u8 => {
                 use super::quickplay::{switch, ServiceId};
                 let result = switch::Change::begin(generation, |id| match id {
-                    ServiceId::Nintendo => true,
+                    ServiceId::Nintendo => Ok(true),
                     ServiceId::OpenSmash => self.trial.regional_configured(),
-                    ServiceId::Internal => super::entry_exists(crate::relay::quickplay::developer::SETTINGS)
-                        .unwrap_or(false),
+                    ServiceId::Internal => super::entry_exists(crate::relay::quickplay::developer::SETTINGS),
                     // The LAN fixture's process-scoped route needs positive visit qualification.
-                    ServiceId::EdenNso => switch::eden_nso_available(),
+                    ServiceId::EdenNso => Ok(switch::eden_nso_available()),
                 });
                 match result {
                     Ok(Some(change)) => {

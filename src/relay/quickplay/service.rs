@@ -1,5 +1,5 @@
 //! Stable destination and visit identity shared by the native Online adapters.
-use std::num::NonZeroU32;
+use std::{io, num::NonZeroU32};
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,15 +55,15 @@ impl ServiceId {
 
     /// Resolve availability once on the explicit selection. Never retry an
     /// admitted action against the next service if its original one fails.
-    pub fn next_native(self, mut available: impl FnMut(ServiceId) -> bool) -> Self {
+    pub fn next_native(self, mut available: impl FnMut(ServiceId) -> io::Result<bool>) -> io::Result<Self> {
         let index = self as usize;
         for step in 1..SERVICES.len() {
             let entry = &SERVICES[(index + step) % SERVICES.len()];
-            if entry.id == Self::Nintendo || available(entry.id) {
-                return entry.id;
+            if entry.id == Self::Nintendo || available(entry.id)? {
+                return Ok(entry.id);
             }
         }
-        self
+        Ok(self)
     }
 }
 
@@ -74,15 +74,26 @@ mod tests {
     #[test]
     fn selecting_cycles_configured_native_services_only() {
         use ServiceId::*;
-        let configured = |id| matches!(id, EdenNso | Internal);
+        let configured = |id| Ok(matches!(id, EdenNso | Internal));
         for (current, next) in [(Nintendo, EdenNso), (EdenNso, Internal), (Internal, Nintendo)] {
-            assert_eq!(current.next_native(configured), next);
+            assert_eq!(current.next_native(configured).unwrap(), next);
         }
-        assert_eq!(Nintendo.next_native(|_| false), Nintendo);
+        assert_eq!(Nintendo.next_native(|_| Ok(false)).unwrap(), Nintendo);
         for pair in [Nintendo, EdenNso, Internal, OpenSmash, Nintendo].windows(2) {
-            assert_eq!(pair[0].next_native(|_| true), pair[1]);
+            assert_eq!(pair[0].next_native(|_| Ok(true)).unwrap(), pair[1]);
         }
         for item in &SERVICES { assert_eq!(item.id.descriptor().id, item.id); }
+    }
+
+    #[test]
+    fn failed_availability_check_cannot_advance_to_another_account() {
+        let mut inspected = Vec::new();
+        let error = ServiceId::EdenNso.next_native(|id| {
+            inspected.push(id);
+            Err(io::ErrorKind::PermissionDenied.into())
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(inspected, [ServiceId::Internal]);
     }
 
     #[test]
