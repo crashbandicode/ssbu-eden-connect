@@ -176,6 +176,8 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
         {
             return false;
         }
+        // Initialize the Switch mutex handle before a frame or rating hook can use it.
+        drop(JOBS.visit.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         skyline::install_hooks!(
             ssc_rating_birth,
             ssc_rating_read,
