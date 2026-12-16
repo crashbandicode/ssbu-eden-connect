@@ -122,6 +122,7 @@ impl Change {
             return Err(CLOSED);
         }
         if target != from && target != ServiceId::Nintendo && !activate_preinstalled() {
+            // restriction: INTERNAL-ONLINE
             return Err("Private Online unavailable");
         }
         let mut s = worker();

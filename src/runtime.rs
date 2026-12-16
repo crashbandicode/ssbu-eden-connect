@@ -678,6 +678,7 @@ fn supported_install() -> Result<(), &'static str> {
 static GAME_HOOKS: std::sync::OnceLock<Result<(), &'static str>> = std::sync::OnceLock::new();
 
 fn shared_game_hooks() -> Result<(), &'static str> {
+    // restriction: NATIVE-GUARD
     GAME_HOOKS.get().copied().unwrap_or(Err("Shared game hooks unavailable"))
 }
 
