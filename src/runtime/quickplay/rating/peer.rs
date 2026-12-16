@@ -514,6 +514,7 @@ pub(super) use retail::{WINDOWS, install, qualified_result};
 
 #[cfg(test)]
 mod tests {
+    use super::super::{CalculatedRating, Jobs, RECORD_SIZE, from_private_record, scored_lanes};
     use super::*;
 
     const PAIR: Pair = Pair {
@@ -530,6 +531,8 @@ mod tests {
     };
     const LANES: u32 = (1 << 2) | (1 << 3);
     const BODY: usize = 0xb000;
+    const VISIT: u64 = (3 << 32) | 7;
+    const FIGHTER: u64 = 23;
 
     fn station() -> PeerWitness {
         let mut witness = PeerWitness::new();
@@ -552,6 +555,25 @@ mod tests {
 
     fn publish(witness: &mut PeerWitness) {
         witness.publish(PAIR, MEMBER.lane, PAIR.current(MEMBER.lane), MEMBER.words);
+    }
+
+    fn reuse_station(witness: &mut PeerWitness) {
+        witness.writer(PAIR.station(MEMBER.lane), BODY + 8, false, false);
+    }
+
+    fn published_and_reused() -> PeerWitness {
+        let mut witness = station();
+        copy(&mut witness);
+        publish(&mut witness);
+        reuse_station(&mut witness);
+        witness
+    }
+
+    fn record(words: [u8; 12]) -> [u8; RECORD_SIZE] {
+        let mut record = [0; RECORD_SIZE];
+        record[..8].copy_from_slice(&FIGHTER.to_le_bytes());
+        record[8..20].copy_from_slice(&words);
+        record
     }
 
     #[test]
@@ -596,24 +618,120 @@ mod tests {
 
     #[test]
     fn station_reuse_after_publication_preserves_only_the_published_result() {
-        let published = || {
-            let mut witness = station();
-            copy(&mut witness);
-            publish(&mut witness);
-            witness.writer(PAIR.station(MEMBER.lane), BODY + 8, false, false);
-            witness
-        };
+        assert!(published_and_reused().consume(PAIR, 2, 3, MEMBER.words));
+        assert!(!published_and_reused().consume(PAIR, 2, 3, [0; 3]));
 
-        assert!(published().consume(PAIR, 2, 3, MEMBER.words));
-        assert!(!published().consume(PAIR, 2, 3, [0; 3]));
-
-        let mut overwritten = published();
+        let mut overwritten = published_and_reused();
         overwritten.writer(PAIR.current(MEMBER.lane), BODY + 8, false, false);
         assert!(!overwritten.consume(PAIR, 2, 3, MEMBER.words));
 
-        let mut rebuilt = published();
+        let mut rebuilt = published_and_reused();
         rebuilt.rebuild();
         assert!(!rebuilt.consume(PAIR, 2, 3, MEMBER.words));
+    }
+
+    #[test]
+    fn station_reuse_rejects_unqualified_source_with_same_words() {
+        for (source, verified) in [(BODY, false), (BODY + 8, true)] {
+            let mut witness = PeerWitness::new();
+            witness.arm(MEMBER, BODY);
+            witness.begin(PAIR, PAIR.peer_station, PAIR.stations(), LANES);
+            witness.select(PAIR, PAIR.peer_station, PAIR.stations(), LANES);
+            witness.writer(PAIR.station(MEMBER.lane), source, verified, false);
+            witness.finish_dispatch();
+            copy(&mut witness);
+            publish(&mut witness);
+            reuse_station(&mut witness);
+            assert!(!witness.consume(PAIR, 2, 3, MEMBER.words));
+        }
+    }
+
+    #[test]
+    fn station_reuse_rejects_other_owner_or_visit() {
+        for other in [
+            Pair {
+                manager: 0x2000,
+                ..PAIR
+            },
+            Pair {
+                peer_key: 3,
+                ..PAIR
+            },
+        ] {
+            assert!(!published_and_reused().consume(other, 2, 3, MEMBER.words));
+        }
+
+        let jobs = Jobs::new();
+        jobs.claim(VISIT, || Ok(())).unwrap();
+        jobs.with_peer(VISIT, |witness| *witness = published_and_reused())
+            .unwrap();
+        for other in [VISIT + 1, VISIT + (1 << 32)] {
+            assert!(jobs.with_peer(other, |_| panic!("foreign visit")).is_none());
+        }
+        assert_eq!(
+            jobs.with_peer(VISIT, |witness| witness.consume(PAIR, 2, 3, MEMBER.words)),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn station_reuse_rejects_each_mismatched_scored_word() {
+        let slot = record([0; 12]);
+        let computed = CalculatedRating {
+            visit: VISIT,
+            fighter: FIGHTER,
+            words: *b"abcdefghijkl",
+        };
+        let request = record(computed.words);
+        for offset in [8, 12, 16] {
+            let proof = published_and_reused()
+                .consume(PAIR, 2, 3, MEMBER.words)
+                .then_some(computed);
+            assert!(from_private_record(VISIT, &slot, &request, proof).is_some());
+            let mut mismatched = request;
+            mismatched[offset] ^= 1;
+            assert!(from_private_record(VISIT, &slot, &mismatched, proof).is_none());
+        }
+    }
+
+    #[test]
+    fn station_reuse_loopback_controls_cannot_manufacture_peer_origin() {
+        let mut witness = PeerWitness::new();
+        witness.begin(PAIR, PAIR.local_station, PAIR.stations(), LANES);
+        witness.select(PAIR, PAIR.local_station, PAIR.stations(), LANES);
+        assert!(witness.start.is_some_and(|start| start.selected));
+        // Exercise the same paths and words without a direct peer B6 ticket.
+        witness.writer(PAIR.station(MEMBER.lane), BODY, false, false);
+        copy(&mut witness);
+        publish(&mut witness);
+        reuse_station(&mut witness);
+        assert!(!witness.consume(PAIR, 2, 3, MEMBER.words));
+    }
+
+    #[test]
+    fn station_reuse_rejects_absent_result_peer() {
+        let mut rows = [[u64::MAX; 0xb0 / 8]; 8];
+        rows[2][0] = u64::from(PAIR.local_station);
+        rows[2][1] = FIGHTER;
+        rows[2][0x60 / 8..=0x70 / 8].fill(0);
+        rows[3][0] = (1 << 32) | u64::from(PAIR.peer_station);
+        let slot = record([0; 12]);
+        let inspect = |table: &[[u64; 0xb0 / 8]; 8]| unsafe {
+            scored_lanes(
+                table.as_ptr() as usize,
+                u32::from(PAIR.local_station),
+                FIGHTER,
+                &slot,
+            )
+        };
+        assert_eq!(inspect(&rows), Some((2, 3)));
+        let mut witness = published_and_reused();
+        rows[3][0] = u64::MAX;
+        assert_eq!(
+            inspect(&rows).map(|(own, peer)| witness.consume(PAIR, own, peer, MEMBER.words)),
+            None
+        );
+        assert!(witness.consume(PAIR, 2, 3, MEMBER.words));
     }
 
     #[test]
