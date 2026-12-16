@@ -239,7 +239,10 @@ mod native {
             entry.closing(fd, frame).then_some((entry.old.key, frame))
         }).flatten();
 
+        let resource = super::super::fixed_tls::Resource::Socket(fd);
+        let fixed = super::super::fixed_tls::owner(resource);
         let result = unsafe { original(fd) };
+        if result == 0 { super::super::fixed_tls::closed(fixed, resource); }
         if let Some((key, frame)) = ticket {
             WITNESS.observe(|entry| {
                 if entry.old.key == key { entry.close_returned(frame, result); }

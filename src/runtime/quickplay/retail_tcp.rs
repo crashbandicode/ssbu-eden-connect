@@ -1,6 +1,13 @@
 //! Retail NEX selects its authentication station before issuing its first TCP connect.
 //! The SDK retains its descriptor, polling, stream framing and ticket handling.
 pub(super) mod recovery_fd;
+pub(super) mod fixed_names;
+mod fixed_tls;
+use fixed_tls::Resource;
+
+pub(super) fn fixed_drained(bound: BoundService) -> bool {
+    WEBSOCKETS.drained(bound) && fixed_tls::drained(bound)
+}
 mod websockets;
 
 use super::{account::Scope, native_scope, service_scope, tcp_boundary, BoundService, ServiceScope};
@@ -73,7 +80,7 @@ unsafe extern "C" {
 // both WebSocket URIs from the same scheme.
 #[skyline::hook(offset=0x2492c8, inline)]
 unsafe fn use_auth_url(ctx: &mut InlineCtx) {
-    if matches!(native_scope(), Scope::Internal(_)) {
+    if mock_service() || fixed_names::selected().is_some() {
         ctx.registers[5].set_x(0);
     }
 }
@@ -83,7 +90,7 @@ unsafe fn use_auth_url(ctx: &mut InlineCtx) {
 // and port at +0x23ed98.
 #[skyline::hook(offset=0x249424, inline)]
 unsafe fn auth_url(ctx: &mut InlineCtx) {
-    if !matches!(native_scope(), Scope::Internal(_)) { return; }
+    if !mock_service() { return; }
     if let Some(retail) = RETAIL.get() {
         ctx.registers[4].set_x(retail.auth_url.as_ptr() as u64);
     }
@@ -94,7 +101,7 @@ unsafe fn auth_url(ctx: &mut InlineCtx) {
 // before any OS connection or DNS request.
 #[skyline::hook(offset=0x1f3450, inline)]
 unsafe fn station_address(ctx: &mut InlineCtx) {
-    if matches!(native_scope(), Scope::Stock) { return; }
+    if matches!(service_scope(), ServiceScope::Stock) || fixed_names::selected().is_some() { return; }
     let ptr = ctx.registers[1].x() as *const u8;
     let mut field = [0u8; 15];
     let mut count = 0;
@@ -156,10 +163,33 @@ unsafe extern "C" fn run_websocket(object: *mut u8) {
     let ran = WEBSOCKETS.run(object as usize, thread, client,
         service_scope,
         || {
+            if let Some((owner, _)) = current_websocket().filter(|(key, _)| key.fixed()) {
+                let allowed = fixed_names::selected().is_some_and(|bound| {
+                    owner.matches(ServiceScope::Private(bound))
+                        && unsafe { fixed_stream(bound, object, None) }.is_some()
+                });
+                if !allowed { unsafe { reject_websocket(object) }; return; }
+            }
             let original = unsafe { std::mem::transmute::<usize, WsRun>(retail.base + WS_RUN) };
             unsafe { original(object) };
         });
     if !ran { unsafe { reject_websocket(object) }; }
+}
+
+// WS_RUN reads this exact CURLOPT_URL immediately before perform. For the
+// cURL socket callback, require both that authority and its actual guest tuple.
+unsafe fn fixed_stream(
+    bound: BoundService, object: *mut u8, target: Option<SocketAddrV4>,
+) -> Option<SocketAddrV4> {
+    if !fixed_names::current_station(bound) { return None; }
+    let url = unsafe { object.add(0x20).cast::<*const std::ffi::c_char>().read() };
+    if url.is_null() { return None; }
+    let text = unsafe { std::ffi::CStr::from_ptr(url) }.to_str().ok()?;
+    super::account::with_companion(bound, |visit| {
+        let guest = visit.stream_url(bound, text)?;
+        if target.is_some_and(|requested| requested != guest) { return None; }
+        visit.station_listener(bound, guest)
+    })
 }
 
 fn current_websocket() -> Option<(websockets::ServiceKey, usize)> {
@@ -201,6 +231,11 @@ unsafe extern "C" fn curl_resolve(
         }
     }
     std::ptr::null_mut()
+}
+
+fn mock_service() -> bool {
+    matches!(service_scope(), ServiceScope::Private(bound)
+        if matches!(bound.service, super::ServiceId::Internal | super::ServiceId::OpenSmash))
 }
 
 fn fail(code: i32) -> i32 {
@@ -253,6 +288,22 @@ unsafe extern "C" fn curl_connect(
     if unsafe { ((client + 8) as *const i32).read() } != fd {
         return fail(13);
     }
+    if bound.service == super::ServiceId::EdenNso {
+        if address.is_null() || length as usize != size_of::<libc::sockaddr_in>() {
+            return fail(13);
+        }
+        let requested = unsafe { address.read_unaligned() };
+        if i32::from(requested.sin_family) != libc::AF_INET { return fail(13); }
+        let target = SocketAddrV4::new(requested.sin_addr.s_addr.to_ne_bytes().into(),
+            u16::from_be(requested.sin_port));
+        let thread = unsafe { nn::os::GetCurrentThread() } as usize;
+        let Some(object) = WEBSOCKETS.object(thread) else { return fail(107) };
+        let Some(dest) = (unsafe { fixed_stream(bound, object as *mut u8, Some(target)) }) else { return fail(13) };
+        if super::TEARDOWN.draining() || service_scope() != ServiceScope::Private(bound) { return fail(107); }
+        if !fixed_tls::track(bound, client, Resource::Socket(fd)) { return fail(107); }
+        let native = super::super::native(dest);
+        return unsafe { (retail.curl_connect)(fd, &native, length) };
+    }
     let witness = retail.curl_close.is_some().then_some((client, connection));
     unsafe { redirect(retail.curl_connect, retail.curl_errno, bound, fd, address, length, witness) }
 }
@@ -261,7 +312,9 @@ unsafe fn redirect(
     original: Connect, errno: Errno, bound: BoundService, fd: i32,
     address: *const libc::sockaddr_in, length: u32, witness: Option<(usize, usize)>,
 ) -> i32 {
-    if address.is_null() || length as usize != size_of::<libc::sockaddr_in>() { return fail(13); }
+    if !matches!(bound.service, super::ServiceId::Internal | super::ServiceId::OpenSmash)
+        || address.is_null() || length as usize != size_of::<libc::sockaddr_in>()
+    { return fail(13); }
     let dest = unsafe { address.read_unaligned() };
     if i32::from(dest.sin_family) != libc::AF_INET || dest.sin_addr.s_addr.to_ne_bytes() != GAME_SERVICE.octets() {
         return fail(13);

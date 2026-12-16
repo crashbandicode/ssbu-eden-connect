@@ -67,6 +67,21 @@ impl<S> NativeRelay<S> {
 }
 
 impl Binding {
+    /// The fixed provider supplies the same scoped identity, endpoint, visit
+    /// and per-attempt nonce consumed by the existing image store and journal.
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn companion(
+        verified: &super::eden_nso::Admitted, seat: std::num::NonZeroU32, attempt: Nonce,
+    ) -> io::Result<Self> {
+        let service = verified.owner();
+        if service.service != ServiceId::EdenNso { return Err(invalid()); }
+        let visit = NativeProfile::visit(u64::from(service.generation.get())).ok_or_else(invalid)?;
+        let encoded = u64::from(seat.get()).to_le_bytes();
+        let input = crate::https::Scratch::concat(&[b"SSC/Eden-NSO/title-image/v1", &encoded]);
+        Ok(Self { service, scope: digest(input.bytes()), endpoint: verified.auth_listener().ok_or_else(invalid)?,
+            visit, attempt })
+    }
+
     #[cfg(target_os = "switch")]
     pub(crate) fn owner(self) -> u64 { u64::from(self.service.generation.get()) }
 

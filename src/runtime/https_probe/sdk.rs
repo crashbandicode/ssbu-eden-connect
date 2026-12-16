@@ -24,6 +24,11 @@ unsafe extern "C" {
     fn construct_context(c: *mut Context);
     #[link_name = "_ZN2nn3ssl7Context6CreateENS1_10SslVersionE"]
     fn create_context(c: *mut Context, versions: u32) -> u32;
+    #[link_name = "_ZN2nn3ssl7Context15ImportServerPkiEPmPKcjNS0_17CertificateFormatE"]
+    fn import_server_pki(c: *mut Context, id: *mut u64, certificate: *const u8,
+                         length: u32, format: u32) -> u32;
+    #[link_name = "_ZN2nn3ssl10Connection19SetSessionCacheModeENS1_16SessionCacheModeE"]
+    fn set_session_cache(c: *mut Connection, mode: u32) -> u32;
     #[link_name = "_ZN2nn3ssl7Context7DestroyEv"]
     fn destroy_context(c: *mut Context) -> u32;
     #[link_name = "_ZN2nn3ssl7ContextD1Ev"]
@@ -44,6 +49,9 @@ unsafe extern "C" {
     fn io_mode(c: *mut Connection, mode: u32) -> u32;
     #[link_name = "_ZN2nn3ssl10Connection11DoHandshakeEv"]
     fn handshake(c: *mut Connection) -> u32;
+    #[link_name = "_ZN2nn3ssl10Connection11DoHandshakeEPjS2_Pcj"]
+    fn handshake_certificate(c: *mut Connection, size: *mut u32, count: *mut u32,
+        buffer: *mut u8, capacity: u32) -> u32;
     #[link_name = "_ZN2nn3ssl10Connection4ReadEPcPij"]
     fn read(c: *mut Connection, buf: *mut u8, count: *mut i32, len: u32) -> u32;
     #[link_name = "_ZN2nn3ssl10Connection5WriteEPKcPij"]
@@ -416,6 +424,45 @@ pub(super) fn exchange<T>(
 
     a.check()?;
 
+    with_connection(&fd, name, None, |connection| {
+        let mut stream = Stream { conn: connection, attempt: a };
+        stream.retry(|c| unsafe { handshake(c) })?;
+        stream.attempt.check()?;
+        let result = body(&mut stream)?;
+        stream.attempt.check()?;
+        Ok(result)
+    })
+}
+
+unsafe fn import_ca(ctx: *mut Context, ca: &[u8]) -> io::Result<()> {
+    if ca.is_empty() { return Err(io::ErrorKind::InvalidData.into()); }
+    let length = u32::try_from(ca.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+    let mut id = 0;
+    sdk(unsafe { import_server_pki(ctx, &mut id, ca.as_ptr(), length, 1) })
+}
+
+/// The caller is the checked retail callback. Only its freshly created
+/// nn::ssl::Context is mutated, and retail retains its normal destructor.
+pub(in crate::runtime) unsafe fn import_retail_ca(ctx: *mut std::ffi::c_void, ca: &[u8]) -> io::Result<()> {
+    if ctx.is_null() { return Err(io::ErrorKind::InvalidInput.into()); }
+    unsafe { import_ca(ctx.cast(), ca) }
+}
+
+pub(in crate::runtime) fn peer_addr(fd: i32) -> io::Result<SocketAddrV4> {
+    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    let mut len = size_of_val(&addr) as libc::socklen_t;
+    if unsafe { libc::getpeername(fd, (&mut addr as *mut libc::sockaddr_in).cast(), &mut len) } < 0 {
+        return Err(errno());
+    }
+    ipv4(addr, len)
+}
+
+fn with_connection<T>(
+    fd: &Fd,
+    name: &CStr,
+    companion_ca: Option<&[u8]>,
+    run: impl FnOnce(&mut Connection) -> io::Result<T>,
+) -> io::Result<T> {
     let rc = unsafe { initialize() };
     // This guard outlives the context and connection, including every early return.
     let _ssl_reference = SslReference;
@@ -435,6 +482,10 @@ pub(super) fn exchange<T>(
         sdk(create_context(&mut session.ctx, 1 << 5 | 1 << 6))?; // TLS 1.2 and 1.3 only
         session.context_live = true;
 
+        if let Some(ca) = companion_ca {
+            import_ca(&mut session.ctx, ca)?;
+        }
+
         sdk(create_connection(&mut session.conn, &mut session.ctx))?;
         session.connection_live = true;
         let c = &mut session.conn;
@@ -449,17 +500,75 @@ pub(super) fn exchange<T>(
         ))?;
         sdk(verify(c, 1 | 2 | 4))?; // trusted chain, DNS identity and certificate dates
 
+        if companion_ca.is_some() {
+            sdk(set_option(c, 2, false))?; // SkipDefaultVerify off
+            sdk(set_session_cache(c, 0))?; // new handshake on every role and visit
+        }
         sdk(io_mode(c, 2))?;
     }
 
-    let mut stream = Stream {
-        conn: &mut session.conn,
-        attempt: a,
-    };
-    stream.retry(|c| unsafe { handshake(c) })?;
-    stream.attempt.check()?;
+    run(&mut session.conn)
+}
 
-    let result = body(&mut stream)?;
-    stream.attempt.check()?;
-    Ok(result)
+// The SDK also trusts its process certificate store. A successful mask-7
+// handshake must present the fixed receiver's provisioned public leaf.
+unsafe fn pinned_handshake(connection: *mut Connection, buffer: &mut [u8], pin: &[u8; 32],
+    size: &mut u32, count: &mut u32) -> u32 {
+    *size = 0;
+    *count = 0;
+    let rc = unsafe { handshake_certificate(connection, size, count, buffer.as_mut_ptr(), buffer.len() as u32) };
+    if rc != 0 { return rc; }
+    // The SSL service can report the total number of certificates even when
+    // the caller requested only the raw leaf. The digest covers that leaf.
+    if *count > 0 && buffer.get(..*size as usize).is_some_and(|der|
+        !der.is_empty() && crate::https::store::digest(der) == *pin) {
+        return 0;
+    }
+    *size = 0;
+    *count = 0;
+    0xbca7b
+}
+
+/// Retail's bound-buffer shim reads the pointer at +24 and capacity at +32.
+/// Preserve its returned certificate when the title supplied a buffer. A title
+/// that requested no certificate retains its empty outputs.
+pub(in crate::runtime) unsafe fn retail_pinned_handshake(conn: *mut std::ffi::c_void,
+    size: *mut u32, count: *mut u32, pin: &[u8; 32]) -> u32 {
+    if conn.is_null() || size.is_null() || count.is_null() { return 0xbca7b; }
+    let storage = conn.cast::<u8>();
+    let pointer = unsafe { storage.add(24).cast::<*mut u8>().read() };
+    let capacity = unsafe { storage.add(32).cast::<u32>().read() };
+    if !pointer.is_null() && capacity != 0 {
+        let buffer = unsafe { std::slice::from_raw_parts_mut(pointer, capacity as usize) };
+        return unsafe { pinned_handshake(conn.cast(), buffer, pin, &mut *size, &mut *count) };
+    }
+    unsafe { *size = 0; *count = 0; }
+    let mut buffer = vec![0; crate::https::BODY_LIMIT];
+    unsafe { pinned_handshake(conn.cast(), &mut buffer, pin, &mut 0, &mut 0) }
+}
+
+/// Editor-side pre-entry handshake. The numeric target and verification name
+/// are read from the same provisioned role. No resolver or application write.
+pub(in crate::runtime) fn verify_companion(
+    target: SocketAddrV4,
+    name: &CStr,
+    pem_ca: &[u8],
+    pin: &[u8; 32],
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let fd = connect_tcp(target, &check)?;
+    check()?;
+    if peer_addr(fd.0)? != target { return Err(io::ErrorKind::PermissionDenied.into()); }
+    with_connection(&fd, name, Some(pem_ca), |connection| {
+        let mut buffer = vec![0; crate::https::BODY_LIMIT];
+        loop {
+            check()?;
+            let result = unsafe { pinned_handshake(connection, &mut buffer, pin, &mut 0, &mut 0) };
+            if result != 0x1987b {
+                sdk(result)?;
+                return check();
+            }
+            thread::sleep(SLICE);
+        }
+    })
 }

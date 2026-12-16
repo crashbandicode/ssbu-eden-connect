@@ -10,6 +10,10 @@ impl ServiceKey {
         Self(bound.key())
     }
 
+    pub(super) fn fixed(self) -> bool {
+        self.0 >> 32 == crate::relay::quickplay::service::ServiceId::EdenNso as u64
+    }
+
     pub(super) fn matches(self, scope: ServiceScope) -> bool {
         matches!(scope, ServiceScope::Private(bound) if self == Self::new(bound))
     }
@@ -22,6 +26,8 @@ struct Slot {
     key: AtomicU64,
     thread: AtomicUsize,
     client: AtomicUsize,
+    context: AtomicUsize,
+    connection: AtomicUsize,
 }
 
 pub(super) struct WebSockets([Slot; 4]);
@@ -31,6 +37,7 @@ impl WebSockets {
         Self([const { Slot {
             object: AtomicUsize::new(0), key: AtomicU64::new(0),
             thread: AtomicUsize::new(0), client: AtomicUsize::new(0),
+            context: AtomicUsize::new(0), connection: AtomicUsize::new(0),
         } }; 4])
     }
 
@@ -47,6 +54,10 @@ impl WebSockets {
             }
         }
         false
+    }
+
+    pub(super) fn drained(&self, bound: BoundService) -> bool {
+        self.0.iter().all(|slot| slot.object.load(Acquire) == 0 || slot.key.load(Acquire) != bound.key())
     }
 
     pub(super) fn failed_start(&self, object: usize) {
@@ -72,9 +83,38 @@ impl WebSockets {
             slot.thread.store(thread, Release);
             original();
             slot.thread.store(0, Relaxed);
+            slot.connection.store(0, Relaxed);
+            slot.context.store(0, Relaxed);
         }
         slot.object.store(0, Release);
         valid
+    }
+
+    // A running native worker holds its runnable object through WS_RUN's return.
+    pub(super) fn object(&self, thread: usize) -> Option<usize> {
+        let slot = self.0.iter().find(|s| thread != 0 && s.thread.load(Acquire) == thread)?;
+        let value = slot.object.load(Acquire);
+        (value & 1 != 0).then_some(value & !1)
+    }
+
+    pub(super) fn imported_context(&self, thread: usize, context: usize) -> bool {
+        let Some(slot) = self.0.iter().find(|s| thread != 0 && s.thread.load(Acquire) == thread)
+            else { return false };
+        slot.connection.store(0, Relaxed);
+        slot.context.store(context, Release);
+        context != 0
+    }
+
+    pub(super) fn create_connection(&self, thread: usize, context: usize, connection: usize) {
+        if let Some(slot) = self.0.iter().find(|s| thread != 0 && s.thread.load(Acquire) == thread) {
+            let matches = context != 0 && slot.context.load(Acquire) == context;
+            slot.connection.store(if matches { connection } else { 0 }, Release);
+        }
+    }
+
+    pub(super) fn owns_connection(&self, thread: usize, connection: usize) -> bool {
+        thread != 0 && connection != 0 && self.0.iter().any(|s|
+            s.thread.load(Acquire) == thread && s.connection.load(Acquire) == connection)
     }
 
     // Only the running title thread looks up its own identity. It cannot finish
@@ -134,6 +174,28 @@ mod tests {
             assert!(!owner.matches(other));
             assert!(!owner.matches(ServiceScope::Stock));
         }));
+    }
+
+    #[test]
+    fn tls_connection_belongs_to_the_context_and_running_client() {
+        let jobs = WebSockets::new();
+        let visit = bound(ServiceId::EdenNso, 3);
+        assert!(ServiceKey::new(visit).fixed());
+        assert!(jobs.schedule(8, visit));
+        assert!(!jobs.drained(visit));
+        assert!(jobs.run(8, 10, 80, || ServiceScope::Private(visit), || {
+            assert_eq!(jobs.object(10), Some(8));
+            jobs.create_connection(10, 32, 40);
+            assert!(!jobs.owns_connection(10, 40));
+            assert!(jobs.imported_context(10, 32));
+            jobs.create_connection(10, 32, 40);
+            assert!(jobs.owns_connection(10, 40));
+            assert!(!jobs.owns_connection(11, 40));
+            jobs.create_connection(10, 64, 48);
+            assert!(!jobs.owns_connection(10, 40) && !jobs.owns_connection(10, 48));
+        }));
+        assert!(!jobs.owns_connection(10, 40));
+        assert!(jobs.drained(visit));
     }
 
     #[test]

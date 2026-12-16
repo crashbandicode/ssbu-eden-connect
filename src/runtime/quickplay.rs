@@ -1,5 +1,6 @@
 //! Native Online service ownership across Main selection, admission and retirement.
 mod account;
+mod eden_nso;
 pub(super) mod teardown;
 mod teardown_native;
 use teardown::{Phase, STATE as TEARDOWN};
@@ -232,6 +233,12 @@ fn preparation_mode(key: u64) -> OnlineMode {
     OnlineMode::Closed
 }
 
+enum Provider<P> {
+    Relay(P),
+    Companion(Option<Box<(crate::relay::quickplay::eden_nso::Admitted,
+                          crate::relay::quickplay::eden_nso::seat::Seat)>>),
+}
+
 pub(super) struct Entry<P: EntryProvider = tcp_boundary::Relay> {
     bound: BoundService,
     key: u64,
@@ -239,8 +246,25 @@ pub(super) struct Entry<P: EntryProvider = tcp_boundary::Relay> {
     transport: Option<(lease::Lease, Arc<BoundUdp>)>,
     forward: Option<tcp_boundary::TcpForward<P>>,
     udp: Option<retail_udp::Forward>,
-    relay: P,
+    provider: Provider<P>,
     announced: bool,
+}
+
+impl Entry {
+    pub(super) fn open_companion(generation: u32) -> io::Result<Self> {
+        let key = NativeProfile::OpenSmash.key(generation);
+        let bound = preparing_service(key).filter(|b| b.service == ServiceId::EdenNso)
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        if HOOKS.get() != Some(&true) { return Err(io::ErrorKind::Unsupported.into()); }
+        crate::relay::quickplay::private_image::visit::before_private_selection()?;
+        let start = Instant::now();
+        // Use the existing online admission worker's 12-second network budget.
+        let prepared = eden_nso::Prepared::open(bound, start + std::time::Duration::from_secs(12))?;
+        if preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
+        save_view::open(key, prepared.image)?;
+        Ok(Self { bound, key, start, transport: None, forward: None, udp: None,
+            provider: Provider::Companion(Some(Box::new((prepared.routes, prepared.seat)))), announced: false })
+    }
 }
 
 impl<P: EntryProvider> Entry<P> {
@@ -282,7 +306,7 @@ impl<P: EntryProvider> Entry<P> {
             key,
             start,
             transport,
-            relay,
+            provider: Provider::Relay(relay),
             forward: None,
             udp: None,
             announced: false,
@@ -291,11 +315,18 @@ impl<P: EntryProvider> Entry<P> {
 
     pub(super) fn owner(&self) -> u64 { self.key }
 
+    fn drained(&self) -> bool {
+        match self.provider {
+            Provider::Relay(_) => self.forward.as_ref().is_some_and(|f| f.drained())
+                && self.udp.as_ref().is_some_and(|f| f.drained()),
+            Provider::Companion(_) => retail_tcp::fixed_drained(self.bound) && retail_udp::fixed_drained(self.bound),
+        }
+    }
+
     pub(super) fn leave_unentered(&self) -> bool {
         NATIVE.load(Ordering::Acquire) == 0 && READY.load(Ordering::Acquire) == self.key
             && preparing_service(self.key) == Some(self.bound)
-            && self.forward.as_ref().is_some_and(|f| f.drained())
-            && self.udp.as_ref().is_some_and(|f| f.drained())
+            && self.drained()
             && TEARDOWN.leave_unentered(self.bound.generation.get())
     }
 
@@ -303,9 +334,33 @@ impl<P: EntryProvider> Entry<P> {
         self.key == P::PROFILE.key(generation) && preparing_service(self.key) == Some(self.bound)
     }
 
+    fn leave_if_drained(&self) -> io::Result<()> {
+        if TEARDOWN.owner(Phase::Drained) == Some(self.bound.generation.get()) && self.drained()
+            && TEARDOWN.advance(self.bound.generation.get(), Phase::Drained, Phase::Leave) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
+    }
+
     pub(super) fn service(&mut self, scratch: &mut [u8]) -> io::Result<Option<&'static str>> {
         let key = self.key;
         let bound = self.bound;
+        let relay = match &mut self.provider {
+            Provider::Relay(relay) => relay,
+            Provider::Companion(pending) => {
+                if preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
+                if pending.is_some() && save_view::attached(bound)? {
+                    let (routes, seat) = *pending.take().unwrap();
+                    routes.publish_fixture_seat(seat)?;
+                    if preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
+                    READY.store(key, Ordering::Release);
+                    switch::admitted();
+                    return Ok(Some(bound.service.descriptor().banner));
+                }
+                self.leave_if_drained()?;
+                return Ok(None);
+            }
+        };
         if self.transport.is_none() {
             if preparing_service(key) != Some(bound) {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -314,7 +369,7 @@ impl<P: EntryProvider> Entry<P> {
             // The view is published only after its stores and writer belong to this visit.
             self.start = Instant::now();
             let socket = Arc::new(BoundUdp::bind_socket(0)?);
-            let lease = self.relay.start_lease(key, self.start, Arc::clone(&socket))?;
+            let lease = relay.start_lease(key, self.start, Arc::clone(&socket))?;
             self.transport = Some((lease, socket));
         }
         let (lease, socket) = self.transport.as_mut().ok_or(io::ErrorKind::NotConnected)?;
@@ -327,13 +382,13 @@ impl<P: EntryProvider> Entry<P> {
             return Err(io::ErrorKind::Interrupted.into());
         }
         lease.check()?;
-        let confirmed = self.relay.confirmed(current(), ms)?;
+        let confirmed = relay.confirmed(current(), ms)?;
         if confirmed && !self.announced {
             self.announced = true;
             let OnlineMode::Internal(visit) = current() else { return Err(io::ErrorKind::Interrupted.into()) };
-            self.relay.publish_bound_identity(bound, visit, ms)?;
-            self.forward = Some(tcp_boundary::TcpForward::bind(current(), self.relay.gateway())?);
-            let address = self.relay.address(current(), ms)?.ok_or(io::ErrorKind::NotConnected)?;
+            relay.publish_bound_identity(bound, visit, ms)?;
+            self.forward = Some(tcp_boundary::TcpForward::bind(current(), relay.gateway())?);
+            let address = relay.address(current(), ms)?.ok_or(io::ErrorKind::NotConnected)?;
             self.udp = Some(retail_udp::Forward::bind(visit, address)?);
             lease.check()?;
             if current() != OnlineMode::Internal(visit) {
@@ -345,13 +400,13 @@ impl<P: EntryProvider> Entry<P> {
             return Ok(Some(bound.service.descriptor().banner));
         }
         if let Some(forward) = &mut self.forward {
-            forward.service(&mut self.relay, || (current(), self.start.elapsed().as_millis() as u64))?;
+            forward.service(relay, || (current(), self.start.elapsed().as_millis() as u64))?;
         }
         if let Some(forward) = &mut self.udp {
             lease.drain(|route, bytes| forward.deliver(route, bytes));
             let now = self.start.elapsed().as_millis() as u64;
             forward.service(|route, bytes| {
-                self.relay.send(current(), now, route, bytes, scratch, |to, packet| {
+                relay.send(current(), now, route, bytes, scratch, |to, packet| {
                     if !lease.accepts_data(to) {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
@@ -359,14 +414,7 @@ impl<P: EntryProvider> Entry<P> {
                 })
             })?;
         }
-        if TEARDOWN.owner(Phase::Drained).map(u64::from) == Some(key)
-            && self.forward.as_ref().is_some_and(|f| f.drained())
-            && self.udp.as_ref().is_some_and(|f| f.drained())
-        {
-            if TEARDOWN.advance(key as u32, Phase::Drained, Phase::Leave) {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-        }
+        self.leave_if_drained()?;
         Ok(None)
     }
 }
@@ -379,6 +427,7 @@ impl<P: EntryProvider> Drop for Entry<P> {
         self.forward.take();
         self.udp.take();
         self.transport.take();
+        if matches!(self.provider, Provider::Companion(_)) { account::withdraw(self.bound); }
         if P::PROFILE == NativeProfile::OpenSmash { save_view::retired(self.bound); }
         let _ = READY.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
         let _ = SELECTED.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);

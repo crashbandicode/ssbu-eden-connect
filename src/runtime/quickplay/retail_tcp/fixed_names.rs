@@ -1,0 +1,174 @@
+//! Resolve only the fixed visit's names in the native numeric parsers. curl
+//! and NEX keep ownership of their normal result objects and free paths.
+use super::{current_websocket, service_scope, BoundService, InlineCtx, ServiceScope};
+use crate::runtime::quickplay::{account, ServiceId};
+use skyline::hooks::{getRegionAddress, Region};
+use std::{ffi::CStr, net::Ipv4Addr, sync::OnceLock};
+
+const NSD: crate::imports::Import = crate::imports::Import {
+    plt: 0x39c0540, slot: 0x529f180, symbol: c"_ZN2nn3nsd9ResolveExEPNS0_4FqdnERKS1_",
+};
+type ResolveFqdn = unsafe extern "C" fn(*mut u8, *const u8) -> u32;
+static ORIGINAL_NSD: OnceLock<ResolveFqdn> = OnceLock::new();
+
+unsafe extern "C" fn nsd(out: *mut u8, input: *const u8) -> u32 {
+    if super::super::destination() != Some(ServiceId::EdenNso) {
+        return ORIGINAL_NSD.get().map_or(1, |original| unsafe { original(out, input) });
+    }
+    if out.is_null() || input.is_null() { return 1; }
+    // Fqdn is the SDK's 256-byte input/output. Copy through a local array so
+    // the input and output may alias without invalidating the caller's query.
+    let mut mapped = [0u8; 256];
+    let input = unsafe { std::slice::from_raw_parts(input, 256) };
+    let found = CStr::from_bytes_until_nul(input).ok().and_then(|c| c.to_str().ok())
+        .and_then(|query| {
+            let bound = selected()?;
+            account::with_companion(bound, |visit| visit.resolve_fqdn(bound, query, &mut mapped).then_some(()))
+        }).is_some();
+    unsafe { std::ptr::copy_nonoverlapping(mapped.as_ptr(), out, mapped.len()) };
+    u32::from(!found)
+}
+
+pub(super) fn selected() -> Option<BoundService> {
+    match service_scope() {
+        ServiceScope::Private(bound) if bound.service == ServiceId::EdenNso => Some(bound),
+        _ => None,
+    }
+}
+
+unsafe fn mapped(bound: BoundService, host: usize, port: Option<u16>) -> Option<Ipv4Addr> {
+    if host == 0 {
+        return None;
+    }
+    // Both checked callers have already passed this live native C string to
+    // their numeric parser. The lookup never retains its storage.
+    let text = unsafe { CStr::from_ptr(host as *const _) }.to_str().ok()?;
+    account::with_companion(bound, |visit| visit.stream_address(bound, text, port))
+}
+
+static STATION_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub(super) fn current_station(bound: BoundService) -> bool {
+    STATION_GENERATION.load(std::sync::atomic::Ordering::Acquire) == bound.generation.get()
+}
+
+unsafe fn station_handoff(ctx: &InlineCtx, role: crate::relay::quickplay::eden_nso::Role) {
+    let Some(bound) = selected() else { return };
+    // Lock contention or an unqualified handoff must not leave the previous
+    // station available to a later fixed WebSocket.
+    STATION_GENERATION.store(0, std::sync::atomic::Ordering::Release);
+    let station = ctx.registers[2].x() as *const u8;
+    let guest = if station.is_null() { None } else {
+        let addr = unsafe { station.add(8).cast::<*const u8>().read() };
+        if addr.is_null() { None } else {
+            let ip = unsafe { addr.add(12).cast::<[u8; 4]>().read_unaligned() };
+            let port = unsafe { addr.add(10).cast::<[u8; 2]>().read_unaligned() };
+            Some(std::net::SocketAddrV4::new(ip.into(), u16::from_be_bytes(port)))
+        }
+    };
+    account::with_companion(bound, |visit| {
+        visit.station_handoff(bound, role, guest);
+        if guest.is_some_and(|g| visit.station_listener(bound, g).is_some()) {
+            STATION_GENERATION.store(bound.generation.get(), std::sync::atomic::Ordering::Release);
+        }
+        Some(())
+    });
+}
+
+#[skyline::hook(offset = 0x23e088, inline)]
+unsafe fn auth_station(ctx: &mut InlineCtx) {
+    unsafe { station_handoff(ctx, crate::relay::quickplay::eden_nso::Role::Auth) };
+}
+
+#[skyline::hook(offset = 0x23ef04, inline)]
+unsafe fn secure_station(ctx: &mut InlineCtx) {
+    unsafe { station_handoff(ctx, crate::relay::quickplay::eden_nso::Role::Secure) };
+}
+
+#[skyline::hook(offset = 0x1bed38, inline)]
+unsafe fn station_ip(ctx: &mut InlineCtx) {
+    let Some(bound) = selected() else { return };
+    // The original stored its conversion result in w8 and tests w0 here.
+    // The existing GetAddrInfo fence also rejects an unsuccessful conversion.
+    let ip = unsafe { mapped(bound, ctx.registers[20].x() as usize, None) };
+    if let Some(ip) = ip {
+        ctx.registers[8].set_x(u64::from(u32::from_ne_bytes(ip.octets())));
+    }
+    ctx.registers[0].set_x(u64::from(ip.is_some()));
+}
+
+#[skyline::hook(offset = 0x6574, inline)]
+unsafe fn curl_ip(ctx: &mut InlineCtx) {
+    let Some(bound) = selected() else { return };
+    ctx.registers[0].set_x(0);
+    let Some((owner, _)) = current_websocket() else {
+        return;
+    };
+    if !owner.matches(ServiceScope::Private(bound)) {
+        return;
+    }
+    let Ok(port) = u16::try_from(ctx.registers[19].x() as u32) else {
+        return;
+    };
+    let Some(ip) = (unsafe { mapped(bound, ctx.registers[20].x() as usize, Some(port)) }) else {
+        return;
+    };
+    // Main+0x6550 sets fp=sp+0x30. +0x6564 passes sp+8 for the IPv4.
+    let target = (ctx.registers[29].x() as *mut u8).wrapping_sub(0x28);
+    unsafe { target.cast::<[u8; 4]>().write_unaligned(ip.octets()) };
+    ctx.registers[0].set_x(1);
+}
+
+pub(in crate::runtime::quickplay) fn install() -> bool {
+    static READY: OnceLock<bool> = OnceLock::new();
+    *READY.get_or_init(|| {
+        let base = unsafe { getRegionAddress(Region::Text) } as usize;
+        let end = unsafe { getRegionAddress(Region::Rodata) } as usize;
+        let Some(len) = end.checked_sub(base) else {
+            return false;
+        };
+        if base == 0 {
+            return false;
+        }
+        let text = unsafe { std::slice::from_raw_parts(base as *const u8, len) };
+        for (offset, expected) in [
+            (0x23e088, 0x51baa7ef),
+            (0x23ef04, 0x11065f3e),
+            (0x1bed38, 0x7d2d6922),
+            (0x6574, 0x6e90acad),
+            (0x224604, 0xc4dbcb54),
+            (0x224614, 0x10fcbb63),
+            (0x225d30, 0xb04e03dc),
+            (0x225d50, 0x9efffb70),
+            (0x225d90, 0xa88459dc),
+            (0x26728, 0x9634f4ad),
+            (0x26774, 0x85b66f93),
+            (0x2679c, 0x434f236e),
+            (0x267bc, 0xbea5db9b),
+            (0x267f8, 0x7c0bc0c6),
+            (0x26814, 0x4c50414d),
+            (0x2666c, 0x1ee2014a),
+            (0x26670, 0x15e968de),
+        ] {
+            let Some(bytes) = text.get(offset..offset + 64) else {
+                return false;
+            };
+            let hash = bytes.iter().fold(2166136261u32, |h, b| {
+                (h ^ u32::from(*b)).wrapping_mul(16777619)
+            });
+            if hash != expected {
+                return false;
+            }
+        }
+        let Ok((sdk, previous)) = crate::imports::qualify(&NSD) else { return false };
+        if ORIGINAL_NSD.set(unsafe { std::mem::transmute::<usize, ResolveFqdn>(sdk) }).is_err()
+            || unsafe { ((base + NSD.slot) as *const usize).read_volatile() } != previous
+            || skyline::patching::Patch::in_text(NSD.slot).data(nsd as *const () as usize).is_err()
+        { return false; }
+        if !super::fixed_tls::install(base) {
+            return false;
+        }
+        skyline::install_hooks!(station_ip, curl_ip, auth_station, secure_station);
+        true
+    })
+}

@@ -1,5 +1,5 @@
 //! Static guards and caller adapters for retail 13.0.5 system account work.
-use super::{AccountScope as Scope, CACHE_CAPACITY, Provider, Route};
+use super::{AccountScope as Scope, CACHE_CAPACITY, Owner, Provider, Route};
 use std::{
     ffi::{c_char, c_void},
     mem,
@@ -172,16 +172,27 @@ impl RetailAccount {
         scope: Scope,
         task: *mut u8,
     ) -> Route<()> {
-        let mut available = false;
-        let route = provider.availability(scope, &mut available);
-        if matches!(route, Route::Stock) {
-            return Route::Stock;
-        }
-        if task.is_null() {
-            return Route::Closed;
-        }
+        if matches!(scope, Scope::Stock) { return Route::Stock; }
+        if task.is_null() { return Route::Closed; }
         let counter = unsafe { task.add(0x214).cast::<i32>() };
         let current = unsafe { counter.read() };
+        let mut available = false;
+        let route = match scope {
+            Scope::Internal(Owner::Service(bound))
+                if bound.service == crate::relay::quickplay::service::ServiceId::EdenNso => {
+                    let first = unsafe { task.add(0x21c).cast::<u32>().read() } == 0;
+                    match provider.companion_seat(scope).and_then(|seat| {
+                        seat.poll_preflight(bound, std::time::Instant::now(), task as usize, first)
+                            .ok().map(|result| result.is_some())
+                    }) {
+                        // The native dispatcher advances its own tick after Ensure.
+                        Some(false) => return Route::Fixture(()),
+                        Some(true) => { available = true; Route::Fixture(()) }
+                        None => Route::Closed,
+                    }
+                }
+            _ => provider.availability(scope, &mut available),
+        };
         match route {
             Route::Fixture(()) if available && (1..19).contains(&current) => unsafe {
                 counter.write(current - 1);
@@ -257,13 +268,21 @@ impl RetailAccount {
             let string = unsafe { worker.add(0xe8).cast::<*mut c_void>().read() };
             let id = unsafe { worker.add(0xf0).cast::<*mut u64>().read() };
             if !string.is_null() && !id.is_null() {
-                if let Route::Fixture(account_id) =
-                    provider.load_outputs(scope, &mut cache, &mut length)
-                {
+                let shared = provider.companion_seat(scope);
+                let inputs = match (&shared, scope) {
+                    (Some(seat), Scope::Internal(Owner::Service(bound))) => seat
+                        .native_login(bound, std::time::Instant::now())
+                        .map(|(id, text)| (id, text.as_ptr())),
+                    _ => match provider.load_outputs(scope, &mut cache, &mut length) {
+                        Route::Fixture(id) => Some((id, cache.as_ptr().cast::<c_char>())),
+                        _ => None,
+                    },
+                };
+                if let Some((account_id, token)) = inputs {
                     let assign: unsafe extern "C" fn(*mut c_void, *const c_char) =
                         unsafe { mem::transmute(self.base + NEX_STRING_ASSIGN) };
                     unsafe {
-                        assign(string, cache.as_ptr().cast::<c_char>());
+                        assign(string, token);
                         id.write(account_id);
                         worker.add(0xa8).cast::<u32>().write(0);
                     }

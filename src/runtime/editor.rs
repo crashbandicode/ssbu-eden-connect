@@ -229,7 +229,10 @@ impl Editor {
             let open = match bound.service {
                 qp::ServiceId::Internal => qp::Entry::open(generation, qp::opensmash),
                 // restriction: INTERNAL-ONLINE
-                qp::ServiceId::EdenNso => return Err("Eden NSO admission unavailable"),
+                qp::ServiceId::EdenNso => {
+                    return qp::Entry::open_companion(generation).map(Some)
+                        .map_err(|_| "Eden NSO companion or private save unavailable");
+                }
                 qp::ServiceId::Nintendo => return Err("Private service selection closed"),
                 qp::ServiceId::OpenSmash => {
                     let game = qp::regional_game_visit(generation).ok_or("Quickplay selection closed")?;
