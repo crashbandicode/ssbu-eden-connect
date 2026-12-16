@@ -74,11 +74,12 @@ impl Prepared {
         };
         let descriptor = Descriptor::parse(bound, read("companion.json")?.bytes())?;
         let verified = descriptor.routes.verify_switch(read(PUBLIC_CA)?.bytes(), deadline)?;
+        let mut attempt = [0; 8];
+        crate::entropy::fill(&mut attempt)?;
+        let image = crate::relay::quickplay::private_image::Binding::companion(&verified, descriptor.number, attempt)?;
+        // The image binding and the token cache have different lifetimes.
         let mut nonce = [0; 32];
         crate::entropy::fill(&mut nonce)?;
-        let mut attempt = [0; 8];
-        attempt.copy_from_slice(&nonce[..8]);
-        let image = crate::relay::quickplay::private_image::Binding::companion(&verified, descriptor.number, attempt)?;
         let mut token = [0; 64];
         crate::https::login::hex_state(&nonce, &mut token);
         crate::https::wipe(&mut nonce);
