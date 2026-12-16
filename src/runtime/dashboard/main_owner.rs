@@ -73,8 +73,10 @@ pub(super) unsafe fn top_selector(base: usize, selector: usize) -> bool {
 /// Some popups keep the selector update alive while suspending the Main Lua
 /// getter. Consume button state there so it cannot be replayed on dismissal.
 pub(super) unsafe fn takeover(base: usize) -> bool {
-    (unsafe { dashboard_clear(base, 0) } == Some(false))
-        || POPUPS.into_iter().any(|root| unsafe { popup_idle(base, root) } == Some(false))
+    // An unavailable owner also vetoes the getter. Consume its edge until
+    // the selector can positively identify idle dashboard and popup owners.
+    (unsafe { dashboard_clear(base, 0) } != Some(true))
+        || POPUPS.into_iter().any(|root| unsafe { popup_idle(base, root) } != Some(true))
 }
 
 /// Read the live top selector supplied to the guarded native selector update.
