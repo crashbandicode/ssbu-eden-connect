@@ -280,6 +280,9 @@ impl Editor {
                     let key = online.owner();
                     self.online = None;
                     super::quickplay::teardown::retired(key);
+                    if self.switching.is_none() && super::quickplay::switch::pending() {
+                        super::quickplay::switch::reject();
+                    }
                     self.publish(if error.kind() == std::io::ErrorKind::InvalidData {
                         "Private online records could not be verified"
                     } else { "OpenSmash Online closed" });

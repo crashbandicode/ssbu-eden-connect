@@ -8,7 +8,7 @@ const PENDING: u8 = 1;
 const REFUSED: u8 = 2;
 static STATUS: AtomicU8 = AtomicU8::new(IDLE);
 
-pub(super) fn pending() -> bool { STATUS.load(Acquire) == PENDING }
+pub(in crate::runtime) fn pending() -> bool { STATUS.load(Acquire) == PENDING }
 pub(super) fn refused() -> bool { STATUS.load(Acquire) == REFUSED }
 
 /// Admission requires an authenticated fixed LAN companion bound to this
