@@ -1,4 +1,4 @@
-//! The isolated boot lends its initially empty native fighter ratings to one visit.
+//! The native fighter rating table is lent to exactly one provider visit.
 use std::{
     io,
     sync::{
@@ -16,9 +16,13 @@ const TABLE_SIZE: usize = SLOTS + 9; // two summary words and their initialized 
 fn cold(table: &[u8]) -> bool {
     table.len() == TABLE_SIZE
         && table[SLOTS..].iter().all(|&byte| byte == 0)
-        && table[..SLOTS].as_chunks::<RECORD_SIZE>().0.iter().all(|slot| {
-            slot[..8] == EMPTY_FIGHTER.to_le_bytes() && slot[8..].iter().all(|&byte| byte == 0)
-        })
+        && table[..SLOTS]
+            .as_chunks::<RECORD_SIZE>()
+            .0
+            .iter()
+            .all(|slot| {
+                slot[..8] == EMPTY_FIGHTER.to_le_bytes() && slot[8..].iter().all(|&byte| byte == 0)
+            })
 }
 
 fn restore_cold(table: &mut [u8]) {
@@ -28,17 +32,36 @@ fn restore_cold(table: &mut [u8]) {
     }
 }
 
-// Use only the selected private slot as the source of every opaque/numeric
-// field. A changed result needs its own independently qualified match source.
+/// The three native calculator outputs attributed to one private Solo result.
+#[derive(Clone, Copy)]
+struct CalculatedRating {
+    visit: u64,
+    fighter: u64,
+    words: [u8; 12],
+}
+
 fn from_private_record(
+    visit: u64,
     slot: &[u8; RECORD_SIZE],
     requested: &[u8; RECORD_SIZE],
+    calculated: Option<CalculatedRating>,
 ) -> Option<[u8; RECORD_SIZE]> {
-    if slot[8..20] != requested[8..20] {
-        return None;
-    }
     let mut private = *slot;
     private[..8].copy_from_slice(&requested[..8]);
+    if slot[8..20] != requested[8..20] {
+        let result = calculated?;
+        let fighter = u64::from_le_bytes(requested[..8].try_into().ok()?);
+        let slot_fighter = u64::from_le_bytes(slot[..8].try_into().ok()?);
+        if visit == 0
+            || result.visit != visit
+            || result.fighter != fighter
+            || (slot_fighter != fighter && slot_fighter != EMPTY_FIGHTER)
+            || result.words != requested[8..20]
+        {
+            return None;
+        }
+        private[8..20].copy_from_slice(&result.words);
+    }
     Some(private)
 }
 
@@ -49,8 +72,92 @@ unsafe fn load(address: usize, offset: usize) -> usize {
     unsafe { ((address + offset) as *const usize).read_volatile() }
 }
 
+// Native result rows start with the station identity, placement and fighter.
+unsafe fn scored_lanes(
+    rows: usize,
+    local: u32,
+    fighter: u64,
+    slot: &[u8; RECORD_SIZE],
+) -> Option<(u8, u8)> {
+    let mut own_lane = None;
+    let mut peer_lane = None;
+    for lane in 0..8u8 {
+        let row = rows + usize::from(lane) * 0xb0;
+        let station = unsafe { (row as *const u8).read_volatile() };
+        let place = unsafe { ((row + 4) as *const i32).read_volatile() };
+        if station == 0xff || place == -1 {
+            continue;
+        }
+        if !(0..4).contains(&place) {
+            return None;
+        }
+        if u32::from(station) == local {
+            if own_lane.replace(lane).is_some() || unsafe { load(row, 8) } as u64 != fighter {
+                return None;
+            }
+            for (n, expected) in slot[8..20].as_chunks::<4>().0.iter().enumerate() {
+                let input = unsafe { ((row + 0x60 + 8 * n) as *const u32).read_volatile() };
+                if input.to_le_bytes() != *expected {
+                    return None;
+                }
+            }
+        } else if peer_lane.replace(lane).is_some() {
+            return None;
+        }
+    }
+    Some((own_lane?, peer_lane?))
+}
+
+// The dispatcher holds the scheduler lock from selection of this head through
+// completion. The closure is the one captured by the private job at creation.
+struct Completion {
+    output: usize,
+    owner: usize,
+    job: u32,
+    status: u32,
+}
+
+unsafe fn active_private_job(
+    head: usize,
+    event: Completion,
+    closure: usize,
+    claimed_owner: usize,
+    rating_vtable: usize,
+) -> bool {
+    let Completion {
+        output,
+        owner,
+        job,
+        status,
+    } = event;
+    if head == 0
+        || head.checked_add(0x68) != Some(output)
+        || closure <= 1
+        || owner == 0
+        || owner != claimed_owner
+    {
+        return false;
+    }
+    let node = head + 0x10;
+    unsafe {
+        load(node, 0) == rating_vtable
+            && load(node, 0x78) == closure
+            && ((node + 0x18) as *const u32).read() == job
+            && ((node + 0x30) as *const u32).read() == status
+            && load(closure, 0x10) == owner
+    }
+}
+
 // The native named job registry checks exactly eight key/value entries. A fresh
 // method-84 reply must target an empty map with no outstanding roster output.
+unsafe fn cleared_rating_reply(context: usize) -> bool {
+    context != 0
+        && unsafe { load(context, 0xe0) } == context + 0xe8
+        && unsafe { load(context, 0xe8) } == 0
+        && unsafe { load(context, 0xf0) } == 0
+        && unsafe { load(context, 0x118) } == 0
+}
+
 unsafe fn empty_reply_map(entries: usize) -> bool {
     if entries == 0 {
         return false;
@@ -61,20 +168,21 @@ unsafe fn empty_reply_map(entries: usize) -> bool {
             continue;
         }
         let context = unsafe { load(load(entry, 8), 0x10) };
-        return context != 0
-            && unsafe { load(context, 0xe0) } == context + 0xe8
-            && unsafe { load(context, 0xe8) } == 0
-            && unsafe { load(context, 0xf0) } == 0
-            && unsafe { load(context, 0x118) } == 0;
+        return unsafe { cleared_rating_reply(context) };
     }
     false
 }
 
 #[derive(Default)]
 struct Visit {
+    peer: peer::PeerWitness,
     key: u64,
     closing: bool,
 }
+
+// The high bit reserves the same native table for a private visit; lower bits
+// count live uses. Native Stock producers never wait for a plugin mutex.
+const PRIVATE_TABLE: usize = 1 << (usize::BITS - 1);
 
 struct Jobs {
     visit: Mutex<Visit>,
@@ -83,12 +191,14 @@ struct Jobs {
     destination: AtomicUsize,
     callbacks: AtomicUsize,
     fault: AtomicBool,
+    peer_missed: AtomicBool,
 }
 
 impl Jobs {
     const fn new() -> Self {
         Self {
             visit: Mutex::new(Visit {
+                peer: peer::PeerWitness::new(),
                 key: 0,
                 closing: false,
             }),
@@ -97,16 +207,24 @@ impl Jobs {
             destination: AtomicUsize::new(0),
             callbacks: AtomicUsize::new(0),
             fault: AtomicBool::new(false),
+            peer_missed: AtomicBool::new(false),
         }
     }
 
-    fn claim(&self, key: u64, empty: impl FnOnce() -> bool) -> io::Result<()> {
+    fn claim(&self, key: u64, attach: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         let mut visit = self
             .visit
             .try_lock()
             .map_err(|_| io::ErrorKind::WouldBlock)?;
-        if key == 0 || visit.key != 0 || self.fault.load(Acquire) || !empty() {
+        if key == 0 || visit.key != 0 || self.fault.load(Acquire) {
             return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.callbacks
+            .compare_exchange(0, PRIVATE_TABLE, AcqRel, Acquire)
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        if let Err(error) = attach() {
+            self.callbacks.store(0, Release);
+            return Err(error);
         }
         visit.key = key;
         Ok(())
@@ -122,8 +240,55 @@ impl Jobs {
             && !self.fault.load(Acquire)
             && self.closure.load(Acquire) == 0
             && self.destination.load(Acquire) == 0
-            && self.callbacks.load(Acquire) == 0
+            && self.callbacks.load(Acquire) == PRIVATE_TABLE
             && !self.producer.swap(true, AcqRel)
+    }
+
+    // Keep a new private claim out until the native stock producer has either
+    // completed synchronously or published its job to the native scheduler.
+    fn start_stock(&self, stock: impl FnOnce() -> bool) -> bool {
+        let reserved = self.callbacks.fetch_update(AcqRel, Acquire, |count| {
+            (count < PRIVATE_TABLE - 1).then(|| count + 1)
+        });
+        if reserved.is_err() {
+            return false;
+        }
+        if self.fault.load(Acquire) || !stock() {
+            self.callbacks.fetch_sub(1, AcqRel);
+            return false;
+        }
+        true
+    }
+
+    // Seven title callbacks share the same nonblocking visit reservation.
+    #[inline(never)]
+    fn peer_visit(&self, key: u64) -> Option<std::sync::MutexGuard<'_, Visit>> {
+        let Ok(mut visit) = self.visit.try_lock() else {
+            self.peer_missed.store(true, Release);
+            return None;
+        };
+        if key == 0 || visit.key != key || visit.closing {
+            return None;
+        }
+        if self.peer_missed.swap(false, AcqRel) {
+            visit.peer.clear();
+        }
+        Some(visit)
+    }
+
+    #[inline(never)]
+    fn finish_peer(&self, mut visit: std::sync::MutexGuard<'_, Visit>) -> bool {
+        if self.peer_missed.load(Acquire) {
+            visit.peer.clear();
+            return false;
+        }
+        true
+    }
+
+    fn with_peer<R>(&self, key: u64, action: impl FnOnce(&mut peer::PeerWitness) -> R) -> Option<R> {
+        let mut visit = self.peer_visit(key)?;
+        let result = action(&mut visit.peer);
+        self.finish_peer(visit).then_some(result)
     }
 
     fn register(&self, object: usize, cell: &AtomicUsize) {
@@ -161,16 +326,23 @@ impl Jobs {
         if self.producer.load(Acquire)
             || self.closure.load(Acquire) != 0
             || self.destination.load(Acquire) != 0
-            || self.callbacks.load(Acquire) != 0
+            || self.callbacks.load(Acquire) != PRIVATE_TABLE
         {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         restore()?;
         *visit = Visit::default();
+        self.callbacks.store(0, Release);
         Ok(())
     }
 }
 
+#[path = "rating/live.rs"]
+mod live;
+#[path = "rating/peer.rs"]
+mod peer;
+#[cfg(target_os = "switch")]
+pub(super) use live::OrdinaryRatings;
 #[cfg(target_os = "switch")]
 mod native;
 #[cfg(target_os = "switch")]
@@ -218,9 +390,11 @@ mod tests {
     #[test]
     fn closure_and_native_destination_both_outlive_origin_and_logout() {
         let jobs = Jobs::new();
-        assert!(jobs.claim(9, || false).is_err());
+        assert!(jobs
+            .claim(9, || Err(io::ErrorKind::WouldBlock.into()))
+            .is_err());
         assert!(!jobs.start(9));
-        jobs.claim(9, || true).unwrap();
+        jobs.claim(9, || Ok(())).unwrap();
         assert!(!jobs.start(7));
         assert!(jobs.start(9));
         jobs.register(60, &jobs.destination);
@@ -253,7 +427,7 @@ mod tests {
         assert!(!jobs.start(9));
         assert!(jobs.retire(7, || panic!("foreign restore")).is_err());
         jobs.retire(9, || Ok(())).unwrap();
-        jobs.claim(12, || true).unwrap();
+        jobs.claim(12, || Ok(())).unwrap();
         assert!(jobs.start(12));
     }
 
@@ -264,20 +438,162 @@ mod tests {
         let mut request = slot;
         request[..8].fill(7);
         request[20..].fill(9);
-        let outgoing = from_private_record(&slot, &request).unwrap();
+        let outgoing = from_private_record(1, &slot, &request, None).unwrap();
         assert_eq!(&outgoing[..8], &request[..8]);
         assert_eq!(&outgoing[8..], &slot[8..]);
         for at in [8, 12, 16] {
             let mut changed = request;
             changed[at] ^= 1;
-            assert!(from_private_record(&slot, &changed).is_none());
+            assert!(from_private_record(1, &slot, &changed, None).is_none());
         }
+    }
+
+    #[test]
+    fn changed_result_preserves_private_metadata_and_requires_the_exact_output() {
+        let fighter = 27_u64;
+        let mut slot = [0x5a; RECORD_SIZE];
+        slot[..8].copy_from_slice(&EMPTY_FIGHTER.to_le_bytes());
+        let mut request = [0xdb; RECORD_SIZE];
+        request[..8].copy_from_slice(&fighter.to_le_bytes());
+        let result = CalculatedRating {
+            visit: 3,
+            fighter,
+            words: [0xdb; 12],
+        };
+        for slot_key in [EMPTY_FIGHTER, fighter] {
+            slot[..8].copy_from_slice(&slot_key.to_le_bytes());
+            let sent = from_private_record(3, &slot, &request, Some(result)).unwrap();
+            assert_eq!(&sent[..20], &request[..20]);
+            assert_eq!(&sent[20..], &slot[20..]);
+        }
+        assert!(from_private_record(0, &slot, &request, Some(result)).is_none());
+        assert!(from_private_record(4, &slot, &request, Some(result)).is_none());
+        assert!(from_private_record((1 << 32) | 3, &slot, &request, Some(result)).is_none());
+        let foreign = CalculatedRating {
+            fighter: fighter + 1,
+            ..result
+        };
+        assert!(from_private_record(3, &slot, &request, Some(foreign)).is_none());
+        for offset in [8, 12, 16] {
+            let mut different = request;
+            different[offset] ^= 1;
+            assert!(from_private_record(3, &slot, &different, Some(result)).is_none());
+        }
+        slot[..8].copy_from_slice(&(fighter + 1).to_le_bytes());
+        assert!(from_private_record(3, &slot, &request, Some(result)).is_none());
+    }
+
+    #[test]
+    fn stock_producer_finishes_before_claim_and_old_service_stays_retired() {
+        let jobs = Jobs::new();
+        assert!(!jobs.start_stock(|| false));
+        assert!(jobs.start_stock(|| true));
+        assert_eq!(
+            jobs.claim(7, || panic!("active ordinary producer"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        jobs.callbacks.fetch_sub(1, AcqRel);
+        jobs.claim(7, || Ok(())).unwrap();
+        assert!(!jobs.start_stock(|| true));
+        jobs.retire(7, || Ok(())).unwrap();
+        let other_service = (1 << 32) | 7;
+        jobs.claim(other_service, || Ok(())).unwrap();
+        assert!(!jobs.start(7));
+        jobs.retire(other_service, || Ok(())).unwrap();
+        assert!(jobs.start_stock(|| true));
+        jobs.callbacks.fetch_sub(1, AcqRel);
+    }
+
+    #[test]
+    fn private_completion_requires_the_actual_job_even_after_address_reuse() {
+        let mut head = [0usize; 20];
+        let mut closure = [0usize; 5];
+        let node = head.as_ptr() as usize;
+        let object = closure.as_ptr() as usize;
+        closure[2] = 77;
+        head[2] = 10;
+        head[5] = 123;
+        head[8] = 1;
+        head[17] = object;
+        let valid = |out, owner, job, status, registered| unsafe {
+            active_private_job(
+                node,
+                Completion {
+                    output: out,
+                    owner,
+                    job,
+                    status,
+                },
+                registered,
+                77,
+                10,
+            )
+        };
+        assert!(valid(node + 0x68, 77, 123, 1, object));
+        assert!(!valid(node + 0x68, 77, 123, 1, 0)); // retired, including in Stock
+        assert!(!valid(node + 0x68, 77, 122, 1, object)); // new job reused this address
+        assert!(!valid(node + 0x68, 78, 123, 1, object));
+        assert!(!valid(node + 0x68, 77, 123, 2, object));
+        assert!(!valid(node + 0x60, 77, 123, 1, object));
+        std::hint::black_box((head, closure));
+    }
+
+    #[test]
+    fn mirror_fighters_are_disambiguated_by_station_and_private_input_words() {
+        #[repr(align(8))]
+        struct Rows([u8; 0xb0 * 8]);
+        let mut rows = Rows([0xff; 0xb0 * 8]);
+        let mut slot = [0; RECORD_SIZE];
+        slot[8..20].copy_from_slice(b"abcdefghijkl");
+        let fighter = 23_u64;
+        let row = |table: &mut Rows, lane: usize, station: u8, place: i32| {
+            let r = &mut table.0[lane * 0xb0..][..0xb0];
+            r[0] = station;
+            r[4..8].copy_from_slice(&place.to_le_bytes());
+            r[8..16].copy_from_slice(&fighter.to_le_bytes());
+            for (n, word) in slot[8..20].as_chunks::<4>().0.iter().enumerate() {
+                r[0x60 + n * 8..0x64 + n * 8].copy_from_slice(word);
+            }
+        };
+        row(&mut rows, 0, 9, 1);
+        row(&mut rows, 1, 6, 0);
+        let inspect =
+            |table: &Rows, key| unsafe { scored_lanes(table.0.as_ptr() as usize, 6, key, &slot) };
+        assert_eq!(inspect(&rows, fighter), Some((1, 0)));
+        assert!(inspect(&rows, fighter + 1).is_none());
+        rows.0[0xb0 + 0x68] ^= 1;
+        assert!(inspect(&rows, fighter).is_none());
+        row(&mut rows, 1, 6, 0);
+        row(&mut rows, 2, 4, 2);
+        assert!(inspect(&rows, fighter).is_none());
+        rows.0[2 * 0xb0] = 0xff;
+        rows.0[0] = 6;
+        assert!(inspect(&rows, fighter).is_none());
+    }
+
+    #[test]
+    fn missed_peer_event_never_grants_the_old_result() {
+        let jobs = Jobs::new();
+        jobs.claim(8, || Ok(())).unwrap();
+        let result = jobs.with_peer(8, |_| {
+            assert!(jobs.with_peer(8, |_| panic!("nested event")).is_none());
+            true
+        });
+        assert!(result.is_none());
+        assert!(jobs.with_peer(7, |_| panic!("stale generation")).is_none());
+        jobs.retire(8, || Ok(())).unwrap();
+        assert!(jobs.with_peer(8, |_| panic!("retired result")).is_none());
+        assert!(jobs
+            .with_peer(0, |_| panic!("no service selected"))
+            .is_none());
     }
 
     #[test]
     fn unexpected_second_publication_holds_the_visit_closed() {
         let jobs = Jobs::new();
-        jobs.claim(8, || true).unwrap();
+        jobs.claim(8, || Ok(())).unwrap();
         assert!(jobs.start(8));
         jobs.register(2, &jobs.closure);
         jobs.register(3, &jobs.closure);

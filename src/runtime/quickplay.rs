@@ -24,9 +24,7 @@ use super::{editor, local_scene, BoundUdp};
 use crate::relay::quickplay::profile::{Boot, NativeProfile};
 pub(in crate::runtime) use crate::relay::quickplay::service::{BoundService, ServiceId, ServiceScope};
 use std::num::NonZeroU32;
-use crate::{
-    relay::quickplay::OnlineMode,
-};
+use crate::relay::quickplay::OnlineMode;
 use std::{
     io,
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
