@@ -810,7 +810,7 @@ fn explicit_solo_namespaces_share_the_room_join_encoder() {
     let mode = OnlineMode::Internal(game);
     let owner = bound(ServiceId::Internal, 7);
     let region = official::Region::Europe;
-    let nick = super::super::name("");
+    let nick = super::super::name("Fixture");
     let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234);
     for text in [None, Some(String::from("q")), Some("Ab".repeat(16))] {
         let choice = Preferences::new(Destination::InternalEndpoint, text).unwrap();
