@@ -121,7 +121,15 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     }
 }
 
-pub(super) fn take_native() -> bool { take_native_for(NativeProfile::OpenSmash) }
+/// Authorize the genuine Online decision before the Main script consumes it.
+pub(super) fn allow_online_decision(owns_input: bool) -> bool {
+    if switch::pending() || switch::refused() { return false; }
+    match destination() {
+        Some(ServiceId::Nintendo) => !private_owner_present(),
+        Some(_) => owns_input && take_native_for(NativeProfile::OpenSmash),
+        None => false,
+    }
+}
 pub(super) fn take_native_for(profile: NativeProfile) -> bool {
     let key = profile.key(editor::form_generation());
     !TEARDOWN.busy() && key != 0 && SELECTED.load(Ordering::Acquire) == key && local_scene::main_menu()

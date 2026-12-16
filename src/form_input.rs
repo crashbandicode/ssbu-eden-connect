@@ -1,5 +1,7 @@
 //! A keyboard field keeps the same form request until the applet returns
 //! and the controller that dismissed it is released.
+pub(crate) mod main_online;
+
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
 
 #[derive(Clone,Copy,PartialEq,Eq,Default)]

@@ -1,6 +1,8 @@
 //! Native dashboard controller and independently named parts added by our
 //! resource callback. No pane pointer survives the controller update.
+mod main_owner;
 use super::editor::{self, Action};
+use crate::form_input::main_online::{ServiceButton, TopInput, ONLINE_TILE};
 use skyline::hooks::{getRegionAddress, Region};
 use skyline::nn::{hid,ui2d::{Layout,Pane,Parts,Picture,TextBox,TextBoxFlag}};
 use std::{ffi::CStr,sync::Mutex};
@@ -26,6 +28,9 @@ static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,hel
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 static CAPTURED_SELECTOR:AtomicUsize=AtomicUsize::new(0);
 static MAIN_ROW:AtomicBool=AtomicBool::new(false);
+static SERVICE_BUTTON: ServiceButton = ServiceButton::new();
+
+pub(super) fn retire_service_button() { SERVICE_BUTTON.retire(); }
 
 pub(super) fn clear_main_row() { MAIN_ROW.store(false,Ordering::Release); CAPTURED_SELECTOR.store(0,Ordering::Release); }
 pub(super) fn main_entry_selected() -> bool {
@@ -265,6 +270,17 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
 unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
     if CAPTURED_SELECTOR.load(Ordering::Acquire)!=selector || !super::local_scene::main_menu() {
         original!()(selector,input);
+        // Stock has now built its real decision. Other selectors, buttons and
+        // the existing Local Wireless path retain their native behavior.
+        if super::local_scene::main_menu() && *((selector+0x25c) as *const i32) == ONLINE_TILE {
+            let base = getRegionAddress(Region::Text) as usize;
+            if let Some(top) = main_owner::read(base, selector) {
+                let owns = top.focus == ONLINE_TILE && top.focused && top.enabled && top.dashboard_clear && top.popup_idle;
+                if !super::quickplay::allow_online_decision(owns) {
+                    ((selector+0x25c) as *mut i32).write(-1);
+                }
+            }
+        }
     } else {
         // Stock resets the per-frame cancel/close flags before looking at input
         // (376bd10). Without that reset the dashboard consumes the previous
@@ -275,6 +291,31 @@ unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
         let base=getRegionAddress(Region::Text) as usize;
         let vector=*((base+0x52a8a80) as *const *const [u8;16]);
         ((selector+0x260) as *mut [[u8;16];2]).write([*vector;2]);
+    }
+}
+
+// The native getter pops its selector argument. Observe it before the pop and
+// leave the native Lua result and result count to the original function.
+#[skyline::hook(offset=0x3361ee0)]
+unsafe fn eden_connect_main_decision(lua: usize) -> i32 {
+    main_service_button(lua);
+    original!()(lua)
+}
+
+/// Read only the live selector argument. Lua calls this binding for other menus too.
+unsafe fn main_service_button(lua: usize) {
+    if !super::local_scene::main_menu() { return; }
+    let base = getRegionAddress(Region::Text) as usize;
+    let Some(selector) = main_owner::receiver(lua) else { return; };
+    if !main_owner::top_selector(base, selector) { return; }
+    if SERVICE_BUTTON.pressed(buttons(), || {
+        let Some(top) = main_owner::read(base, selector) else { return false; };
+        TopInput {
+            focused: top.focused, enabled: top.enabled, tile: top.focus,
+            dashboard_closed: top.dashboard_clear, popup_idle: top.popup_idle, decision: top.decision,
+        }.accepts_switch(|| main_owner::settled_lua(lua, selector))
+    }) {
+        super::quickplay::switch::request();
     }
 }
 

@@ -114,6 +114,7 @@ unsafe fn eden_connect_main_exit(_: &skyline::hooks::InlineCtx) {
     super::quickplay::main_transition(sequence);
     if super::editor::command_pending(){super::editor::close();}
     IN_MAIN.store(false,Release);
+    super::dashboard::retire_service_button();
     super::dashboard::clear_main_row();
 }
 
