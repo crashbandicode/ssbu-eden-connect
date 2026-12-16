@@ -802,7 +802,7 @@ fn fixture_selection_loads_only_its_bound_settings_and_installation() {
 
 #[test]
 fn explicit_solo_namespaces_share_the_room_join_encoder() {
-    use super::solo::Preferences;
+    use super::solo::{Destination, Preferences};
     let mut settings = config();
     assert!(settings.pop() == Some(b'}'));
     settings.extend_from_slice(br#","mod_vector":"00","install_identity":"0000000000000001"}"#);
@@ -813,7 +813,7 @@ fn explicit_solo_namespaces_share_the_room_join_encoder() {
     let nick = super::super::name("");
     let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234);
     for text in [None, Some(String::from("q")), Some("Ab".repeat(16))] {
-        let choice = Preferences::new(official::Choice::Fixed(region), text).unwrap();
+        let choice = Preferences::new(Destination::InternalEndpoint, text).unwrap();
         let (_, code) = choice.fields();
         let namespace = code.unwrap_or("smash");
         let signed = region.join_namespace([1; 8], nick, namespace, b"x").unwrap();

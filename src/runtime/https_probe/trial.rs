@@ -248,6 +248,12 @@ impl Trial {
         Ok(())
     }
 
+    pub(in crate::runtime) fn cancel_native_region(&mut self, generation: u32) {
+        if self.native.as_ref().is_some_and(|attempt| attempt.game.admission.get() == u64::from(generation)) {
+            self.leave_region();
+        }
+    }
+
     pub(in crate::runtime) fn leave_region(&mut self) {
         self.native = None;
         self.region.leave();

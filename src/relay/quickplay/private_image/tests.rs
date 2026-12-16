@@ -38,7 +38,7 @@ fn relay(account: u64, generation: u32, port: u16, nonce: u8, label: &str) -> Na
     let nick = name(label);
     let service = InternalService {
         endpoint: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
-        code: Scratch::concat(&[]),
+        code: Scratch::concat(&[b"x"]),
     };
     let mut relay = service.admit(visit, [nonce; 8], nick, &[0]).unwrap();
     let quoted = format!("\"{account:016x}\"");

@@ -1,5 +1,6 @@
 //! The frame posts a button decision. The room worker owns the form and calls
 //! the same dispatch function as the command file. Only the applet thread waits.
+mod solo;
 use crate::{account::{Account, erase, valid_email}, proxy::Profile};
 use crate::model::RoomSeats;
 use super::keyboard::{self, Field, KeyboardResult};
@@ -81,6 +82,8 @@ pub(super) struct Labels {
     pub address: [u8; 32],
     pub port: [u8; 6],
     pub has_password: bool,
+    pub solo_private: bool,
+    pub solo_service: Option<crate::relay::quickplay::service::ServiceId>,
     pub profile: Profile,
     pub email_set: bool,
     pub account_password_set: bool,
@@ -88,7 +91,7 @@ pub(super) struct Labels {
     pub message: &'static str,
 }
 static LABELS: Mutex<Labels> = Mutex::new(Labels {
-    address:[0;32],port:[0;6],has_password:false,profile:Profile::Eden,email_set:false,account_password_set:false,region:crate::relay::official::Choice::Auto,message:"",
+    address:[0;32],port:[0;6],has_password:false,solo_private:false,solo_service:None,profile:Profile::Eden,email_set:false,account_password_set:false,region:crate::relay::official::Choice::Auto,message:"",
 });
 pub(super) fn prepare_labels() { drop(LABELS.lock().unwrap()); }
 pub(super) fn labels() -> Option<Labels> { LABELS.try_lock().ok().map(|v| *v) }
@@ -108,6 +111,7 @@ pub(super) struct Editor {
     preparing_region: Option<u32>,
     switching: Option<super::quickplay::switch::Change>,
     solo: Option<crate::relay::quickplay::solo::SoloSelection>,
+    lobby_editor: Option<solo::Draft>,
     account: Account,
     account_note: &'static str,
     ip: Option<Ipv4Addr>,
@@ -123,7 +127,7 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 }
 impl Editor {
     pub(super) fn new() -> Self {
-        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,solo:None,
+        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,solo:None,lobby_editor:None,
             account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None}
     }
@@ -153,8 +157,10 @@ impl Editor {
             label(&ip)
         };
         *LABELS.lock().unwrap_or_else(|e|e.into_inner()) = Labels {
-            address,port:label(&self.port.to_string()),has_password:!self.password.is_empty(),profile:self.profile,
-            email_set:self.editing_account && !self.account.email.is_empty(),account_password_set:self.editing_account && !self.account.password.is_empty(),region:self.official.unwrap_or_default(),message,
+            address,port:label(&self.port.to_string()),has_password:self.lobby_editor.as_ref().map_or(!self.password.is_empty(), solo::Draft::has_code),profile:self.profile,
+            solo_private:self.lobby_editor.as_ref().is_some_and(|draft| draft.private),
+            solo_service:self.lobby_editor.as_ref().map(|draft| draft.service),
+            email_set:self.editing_account && !self.account.email.is_empty(),account_password_set:self.editing_account && !self.account.password.is_empty(),region:self.lobby_editor.as_ref().and_then(|draft| draft.region_choice()).or(self.official).unwrap_or_default(),message,
         };
     }
     fn edit(&mut self, field: Field) {
@@ -204,8 +210,12 @@ impl Editor {
                         self.account_note
                     }
                     Field::Password => {
-                        erase(&mut self.password);
-                        std::mem::swap(&mut self.password,&mut value);
+                        if let Some(draft) = &mut self.lobby_editor {
+                            draft.replace_code(std::mem::take(&mut value));
+                        } else {
+                            erase(&mut self.password);
+                            std::mem::swap(&mut self.password, &mut value);
+                        }
                         ""
                     },
                 };
@@ -248,7 +258,12 @@ impl Editor {
                         crate::relay::quickplay::private_image::visit::before_private_selection()
                             .map_err(|_| "Previous private save has not retired")?;
                     }
-                    let (choice, code) = lobby.unwrap_or((self.official.unwrap_or_default(), None));
+                    use crate::relay::quickplay::solo::Destination;
+                    let (choice, code) = match lobby {
+                        Some((Destination::Regional(choice), code)) => (choice, code),
+                        None => (self.official.unwrap_or_default(), None),
+                        _ => return Err("Quickplay selection closed"),
+                    };
                     let Some(relay) = self.trial.prepare_native_region(game, choice, code, first)? else {
                         self.preparing_region = Some(generation);
                         return Ok(None);
@@ -276,6 +291,7 @@ impl Editor {
             Err(message) => {
                 self.preparing_region = None;
                 self.solo = None;
+                self.trial.cancel_native_region(generation);
                 qp::rejected(generation);
                 qp::switch::reject();
                 self.publish(message);
@@ -333,7 +349,7 @@ impl Editor {
             return;
         }
         let visit=VISIT.load(Ordering::Acquire);
-        if self.visit!=visit { erase(&mut self.password); self.visit=visit;self.submitted=false;self.publish(""); }
+        if self.visit!=visit { self.lobby_editor = None; erase(&mut self.password); self.visit=visit;self.submitted=false;self.publish(""); }
         if self.submitted {
             if let Some(entered) = std::num::NonZeroU64::new(ENTERED.swap(0, Ordering::AcqRel)) {
                 if super::local_scene::MODE.permits(Some(entered)) && visit == VISIT.load(Ordering::Acquire) {
@@ -373,6 +389,45 @@ impl Editor {
                     Ok(change) => self.switching = change,
                     Err(reason) => { switch::reject(); self.publish(reason); }
                 }
+            }
+            n if n == Action::SoloSettings as u8 || n == Action::SoloService as u8 => {
+                use crate::relay::quickplay::service::ServiceId;
+                let service = if n == Action::SoloService as u8 {
+                    match self.lobby_editor.as_ref().map(|draft| draft.service) {
+                        Some(ServiceId::OpenSmash) => ServiceId::Internal,
+                        Some(ServiceId::Internal) => ServiceId::OpenSmash,
+                        _ => return,
+                    }
+                } else if super::quickplay::fixture_override() {
+                    ServiceId::Internal
+                } else {
+                    ServiceId::OpenSmash
+                };
+                match solo::Draft::open(service) {
+                    Ok((draft, status)) => {
+                        self.lobby_editor = Some(draft);
+                        self.publish(status);
+                    }
+                    Err(_) => {
+                        self.lobby_editor = None;
+                        self.publish("Quickplay selection closed");
+                    }
+                }
+            }
+            n if n == Action::SoloPrivacy as u8 => {
+                if let Some(draft) = &mut self.lobby_editor { draft.private = !draft.private; }
+                self.publish("");
+            }
+            n if n == Action::SoloSave as u8 => {
+                if let Some(draft) = &mut self.lobby_editor {
+                    let status = draft.save().map_or_else(|reason| reason, |_| "Solo settings saved");
+                    self.publish(status);
+                }
+            }
+            n if n == Action::Region as u8 && self.lobby_editor.is_some() => {
+                let draft = self.lobby_editor.as_mut().unwrap();
+                draft.next_region();
+                self.publish("");
             }
             n if n == Action::OpenSmashMenu as u8 => {
                 self.publish("");
