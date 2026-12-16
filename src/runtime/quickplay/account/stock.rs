@@ -8,6 +8,7 @@ use std::{
 const APP_PREFLIGHT: usize = 0x1681180;
 pub(in crate::runtime::quickplay) const APP_PREFLIGHT_STORE: usize = 0x22b887c;
 pub(in crate::runtime::quickplay) const NEX_SCHEDULE: usize = 0x249a20;
+pub(super) const ARENA_DESCRIPTOR_ACCOUNT_ID: usize = 0x168c138;
 pub(in crate::runtime::quickplay) const SAVE_PROFILE_CHECK: usize = 0x1976294;
 pub(in crate::runtime::quickplay) const REQUEST_WITH_PENDING_CONTEXT: usize = 0x3755a38;
 pub(in crate::runtime::quickplay) const REQUEST_WITH_ACCOUNT: usize = 0x3755ac0;
@@ -40,6 +41,7 @@ const NEX_LOCAL_FAILURE: u32 = 0x8001_0004;
 // FNV-1a over 64 bytes at each retail text site, as in the Main dashboard.
 const WINDOWS: &[(usize, u32)] = &[
     (APP_PREFLIGHT, 0x3d1108b0),
+    (ARENA_DESCRIPTOR_ACCOUNT_ID, 0x14d0df36),
     (0x16811c4, 0x1a1e3fb2),
     (0x16811d4, 0xb1dabea9),
     (0x16812bc, 0x05df0aab),

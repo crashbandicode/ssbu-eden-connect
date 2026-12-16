@@ -268,6 +268,14 @@ impl Provider {
         })
     }
 
+    fn arena_descriptor_id(&self, scope: ServiceScope, native_id: u64) -> u64 {
+        match self.access(scope.into(), |fixture| Route::Fixture(fixture.id)) {
+            Route::Stock => native_id,
+            Route::Fixture(id) => id,
+            Route::Closed => 0,
+        }
+    }
+
     fn utility_country(&self, visit: Owner) -> Route<[u8; 4]> {
         if !matches!(visit, Owner::Service(_)) {
             return Route::Closed;
@@ -306,6 +314,32 @@ mod tests {
             service: ServiceId::Internal,
             generation: std::num::NonZeroU32::new(generation).unwrap(),
         })
+    }
+
+    #[test]
+    fn arena_descriptor_uses_only_the_admitted_service_and_generation() {
+        let provider = Provider::new();
+        let bound = BoundService {
+            service: ServiceId::OpenSmash,
+            generation: std::num::NonZeroU32::new(1).unwrap(),
+        };
+        provider.publish(bound.into(), None, |_, _, id| {
+            *id = 42u64.to_le_bytes();
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(provider.arena_descriptor_id(ServiceScope::Private(bound), 7), 42);
+        for other in [
+            BoundService { generation: std::num::NonZeroU32::new(2).unwrap(), ..bound },
+            BoundService { service: ServiceId::Internal, ..bound },
+            BoundService { service: ServiceId::EdenNso, ..bound },
+        ] {
+            assert_eq!(provider.arena_descriptor_id(ServiceScope::Private(other), 7), 0);
+        }
+        let _reader = provider.fixture.lock().unwrap();
+        assert_eq!(provider.arena_descriptor_id(ServiceScope::Private(bound), 7), 0);
+        assert_eq!(provider.arena_descriptor_id(ServiceScope::Closed, 7), 0);
+        assert_eq!(provider.arena_descriptor_id(ServiceScope::Stock, 7), 7);
     }
 
     #[test]
