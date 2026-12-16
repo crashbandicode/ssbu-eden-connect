@@ -189,6 +189,7 @@ impl<'a> ReservedVisit<'a> {
 mod tests {
     use super::super::{IMAGE_SIZE, NativeProfile};
     use super::*;
+    use crate::relay::quickplay::service::{BoundService, ServiceId};
     use std::{
         cell::Cell,
         net::{Ipv4Addr, SocketAddrV4},
@@ -201,8 +202,8 @@ mod tests {
         let intent = temp.join("transition");
         let root = temp.join("private");
         let a = Binding {
-            service: super::super::service::BoundService {
-                service: super::super::service::ServiceId::OpenSmash,
+            service: BoundService {
+                service: ServiceId::OpenSmash,
                 generation: std::num::NonZeroU32::new(7).unwrap(),
             },
             scope: [1; 32],
