@@ -142,7 +142,7 @@ pub(super) fn windows_match_or_report(windows: &[(usize, u32)], on_mismatch: fn(
         return false;
     }
     let text = unsafe { slice::from_raw_parts(base as *const u8, rodata - base) };
-    if let Some(offset) = crate::control_hooks::first_window_mismatch(text, windows) {
+    if let Some(offset) = crate::site_guard::first_window_mismatch(text, windows) {
         on_mismatch(offset);
         return false;
     }

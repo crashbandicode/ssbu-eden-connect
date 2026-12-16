@@ -583,7 +583,7 @@ mod tests {
 
     #[test]
     fn peer_source_guards_report_the_first_changed_window() {
-        use crate::control_hooks::first_window_mismatch;
+        use crate::site_guard::first_window_mismatch;
 
         // Zero-filled synthetic windows with suffixes chosen to match the
         // four production fingerprints. These contain no retail instructions.

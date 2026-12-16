@@ -20,6 +20,8 @@ pub mod state_event;
 mod verbs;
 #[cfg(target_os = "switch")]
 mod runtime;
+#[cfg(target_os = "switch")]
+mod site_guard;
 pub mod session_record;
 pub mod incoming;
 pub mod socket_book;
