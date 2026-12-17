@@ -45,6 +45,8 @@ pub(in crate::runtime) struct Trial {
     saved: Saved,
     job: Option<JoinHandle<io::Result<Completion>>>,
     message: Option<&'static str>,
+    // Why the last sign-in job ended without a grant, for the Online banner.
+    ended: Option<crate::relay::quickplay::service::switching::Cause>,
     region: super::regional::Worker,
     started: Option<Instant>,
     maintenance: Option<Renewal>,
@@ -274,12 +276,29 @@ impl Trial {
             self.message = Some("Signed out");
         }
         if self.job.as_ref().is_some_and(|job| job.is_finished()) {
-            let outcome = self.job.take().unwrap().join().ok().and_then(Result::ok);
+            use crate::relay::quickplay::service::switching::Cause;
+            let result = self.job.take().unwrap().join();
+            let ended = match &result {
+                Ok(Ok(_)) => None,
+                Ok(Err(error)) => Some(Cause::of_sign_in(Some(error.kind()))),
+                Err(_) => Some(Cause::of_sign_in(None)),
+            };
+            let outcome = result.ok().and_then(Result::ok);
             let ok=outcome.is_some_and(|grant| self.login.install(grant,current()).is_ok());
+            self.ended = if ok { None } else { ended.or(Some(Cause::LoginFailed)) };
             self.message=Some(if ok { "Signed in" } else { "Sign-in ended" });
         }
     }
+    /// True while a sign-in job is running.
+    pub(in crate::runtime) fn signing_in(&self) -> bool { self.job.is_some() }
+
+    /// Why the last sign-in job ended without a grant; read once.
+    pub(in crate::runtime) fn take_ended(&mut self) -> Option<crate::relay::quickplay::service::switching::Cause> {
+        self.ended.take()
+    }
+
     pub(in crate::runtime) fn start(&mut self, require_saved: bool, file: bool) {
+        self.ended = None;
         self.leave_region();
         let Some(visit) = current() else { return };
         if self.job.is_some() || BUSY.swap(true, Ordering::AcqRel) {

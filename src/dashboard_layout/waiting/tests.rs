@@ -202,4 +202,5 @@ fn online_banner_describes_the_published_mode() {
     assert_eq!(Pending.label(), "Parking and switching...");
     assert_eq!(Refused.label(), "Switch failed");
     assert_eq!(RestartForSwitch.label(), "Restart Smash, then L3");
+    assert_eq!(Cause("Login failed").label(), "Login failed");
 }

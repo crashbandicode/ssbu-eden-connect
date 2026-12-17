@@ -6,12 +6,12 @@ use super::{
 };
 use crate::{
     dashboard_layout::BannerMode,
-    relay::quickplay::service::switching::{Deadline, Phase, Request, Step},
+    relay::quickplay::service::switching::{Cause, Deadline, Phase, Request, Step},
 };
 use std::{
     io,
     sync::{
-        atomic::{AtomicU32, Ordering::{Acquire, Release}},
+        atomic::{AtomicU32, AtomicU8, Ordering::{Acquire, Release}},
         Mutex, MutexGuard, TryLockError,
     },
 };
@@ -26,6 +26,23 @@ pub(super) fn opening_permitted(generation: u32) -> bool {
 }
 
 static SWITCH: Mutex<Request> = Mutex::new(Request::new());
+// Why the last switch or open did not finish, for the banner. 0 is unknown.
+// Cleared by the next L3, an admission, and entering Nintendo Online.
+static CAUSE: AtomicU8 = AtomicU8::new(0);
+
+pub(in crate::runtime) fn cause() -> Option<Cause> {
+    Cause::from_code(CAUSE.load(Acquire))
+}
+pub(in crate::runtime) fn set_cause(cause: Cause) {
+    CAUSE.store(cause as u8, Release);
+}
+pub(in crate::runtime) fn clear_cause() {
+    CAUSE.store(0, Release);
+}
+/// Record the cause behind a status text; an unlisted text changes nothing.
+pub(in crate::runtime) fn note(status: &str) {
+    if let Some(cause) = Cause::of(status) { CAUSE.store(cause as u8, Release); }
+}
 const CLOSED: &str = "Online switch closed";
 pub(super) const SERVICE_LIST: &str = "sd:/ultimate/smash-switch-connect/online-services.txt";
 
@@ -33,6 +50,7 @@ pub(super) const SERVICE_LIST: &str = "sd:/ultimate/smash-switch-connect/online-
 // No worker I/O, native calls, teardown work or potentially blocking waits.
 fn observe(s: &mut Request) {
     if let Some((id, old)) = s.expire(super::super::dashboard::tick(), &CLOCK) {
+        if let Some(cause) = Cause::of_expiry(old) { CAUSE.store(cause as u8, Release); }
         match old {
             Phase::Queued => editor::REQUEST.withdraw(id, editor::Action::NextService),
             Phase::Working => teardown::abandon_park(id),
@@ -90,6 +108,7 @@ pub(in crate::runtime) fn request() -> bool {
         s.refuse(id, &CLOCK);
         return false;
     }
+    clear_cause();
     true
 }
 
@@ -112,6 +131,7 @@ pub(super) fn publish_ready(key: u64) -> io::Result<()> {
     }
     READY.store(key, Release);
     OPENING.store(0, Release);
+    clear_cause();
     Ok(())
 }
 
@@ -165,6 +185,31 @@ impl Change {
         Ok(Some(Self { id, target, old, retired: false }))
     }
 
+    /// The open of `generation` failed after the route moved to a private
+    /// service. Start the return to Nintendo: the same park as an L3 from
+    /// that service, with the target fixed. None leaves the caller on the
+    /// existing failed-open path. Editor thread only.
+    pub(in crate::runtime) fn fall_back(generation: u32, cause: Cause) -> Option<Self> {
+        if !local_scene::main_menu() || editor::pending_transition() || TEARDOWN.busy() {
+            return None;
+        }
+        let from = destination().filter(|service| *service != ServiceId::Nintendo)?;
+        let old = super::park::owner().filter(|old| old.service == from)?;
+        let mut s = worker();
+        let tick = super::super::dashboard::tick();
+        let id = s.fall_back(generation, tick, &CLOCK)?;
+        let _ = OPENING.compare_exchange(generation, 0, std::sync::atomic::Ordering::AcqRel, Acquire);
+        CAUSE.store(cause as u8, Release);
+        if s.arm(id, tick, &CLOCK, ServiceId::Nintendo, &PRIVATE_BOOT, || teardown::request_park(id)).is_err()
+            || !s.commit(id, Step::Park, tick, &CLOCK)
+        {
+            teardown::abandon_park(id);
+            s.refuse(id, &CLOCK);
+            return None;
+        }
+        Some(Self { id, target: ServiceId::Nintendo, old, retired: false })
+    }
+
     pub(in crate::runtime) fn advance(&mut self) -> Result<Option<ServiceId>, &'static str> {
         if !worker().working(self.id) { return Err(CLOSED); }
         // Sealing also revokes the editor's private Entry. Wait for the old
@@ -177,7 +222,7 @@ impl Change {
         if !teardown::park_complete(self.id) { return Ok(None); }
         if self.old.service != ServiceId::Nintendo &&
             !teardown::release_parked_visit(self.old.generation.get()) {
-            return Err(CLOSED);
+            return Err("Previous Online visit is still open");
         }
         let mut s = worker();
         if !s.working(self.id) {

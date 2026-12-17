@@ -301,13 +301,45 @@ impl Editor {
             Ok(None) if first => self.publish("Preparing OpenSmash sign-in"),
             Ok(None) => (),
             Err(message) => {
+                use crate::relay::quickplay::service::switching::Cause;
+                // A sign-in still waiting for its answer when the open ends
+                // means the service did not answer in time.
+                let waiting = self.preparing_region == Some(generation) && self.trial.signing_in();
+                let ended = if message == "Sign-in ended" { self.trial.take_ended() } else { None };
+                let cause = ended.or(Cause::of(message)).or(waiting.then_some(Cause::Unreachable));
                 self.preparing_region = None;
                 self.solo = None;
                 self.trial.cancel_native_region(generation);
                 qp::rejected(generation);
-                if qp::switch::failed_open(generation, true) { self.publish(message); }
+                let _ = self.open_failed(generation, true, cause, message);
             }
         }
+    }
+
+    /// An open after an L3 failed. The switch already moved the route to the
+    /// private service, so return it to Nintendo and leave the cause on the
+    /// banner. An open that was not part of a switch keeps its route.
+    fn open_failed(
+        &mut self, generation: u32, direct: bool,
+        cause: Option<crate::relay::quickplay::service::switching::Cause>, message: &'static str,
+    ) -> bool {
+        use super::quickplay::switch;
+        // Without a known cause the banner could not say why the route came
+        // back, so that open stays where it is, as before.
+        if let (None, Some(known)) = (&self.switching, cause) {
+            if let Some(change) = switch::Change::fall_back(generation, known) {
+                self.switching = Some(change);
+                self.publish(message);
+                return true;
+            }
+        }
+        if !switch::failed_open(generation, direct) { return false; }
+        match cause {
+            Some(cause) => switch::set_cause(cause),
+            None => switch::clear_cause(),
+        }
+        self.publish(message);
+        true
     }
 
     /// True while a native Online visit forwards datagrams on this loop.
@@ -327,11 +359,15 @@ impl Editor {
                     let key = online.owner();
                     self.online = None;
                     super::quickplay::teardown::retired(key);
-                    if self.switching.is_none() && (super::quickplay::switch::failed_open(key as u32, false)
-                        || super::quickplay::switch::banner().is_none()) {
-                        self.publish(if error.kind() == std::io::ErrorKind::InvalidData {
-                            "Private online records could not be verified"
-                        } else { "OpenSmash Online closed" });
+                    let message = if error.kind() == std::io::ErrorKind::InvalidData {
+                        "Private online records could not be verified"
+                    } else { "OpenSmash Online closed" };
+                    let cause = crate::relay::quickplay::service::switching::Cause::of(message);
+                    if self.switching.is_none() && !self.open_failed(key as u32, false, cause, message)
+                        && super::quickplay::switch::banner().is_none() {
+                        // A visit that ended after its admission keeps its route.
+                        super::quickplay::switch::note(message);
+                        self.publish(message);
                     }
                 }
             }
@@ -353,7 +389,7 @@ impl Editor {
                     let current = super::quickplay::switch::reject(change.id);
                     self.unowned = change.stranded();
                     self.switching = None;
-                    if current { self.publish(reason); }
+                    if current { super::quickplay::switch::note(reason); self.publish(reason); }
                 }
             }
             return;
@@ -393,7 +429,7 @@ impl Editor {
             use super::quickplay::switch;
             match switch::Change::begin(generation) {
                 Ok(change) => self.switching = change,
-                Err(reason) => { if switch::reject(generation) { self.publish(reason); } }
+                Err(reason) => { if switch::reject(generation) { switch::note(reason); self.publish(reason); } }
             }
             return;
         }

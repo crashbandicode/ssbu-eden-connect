@@ -194,6 +194,8 @@ pub(crate) enum BannerMode {
     Private(&'static str),
     Pending,
     Refused,
+    /// A switch or open that did not finish, named by its cause.
+    Cause(&'static str),
     RestartForSwitch,
     RecoveryClosed,
 }
@@ -203,7 +205,7 @@ impl BannerMode {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Nintendo => "Nintendo Online",
-            Self::Private(label) => label,
+            Self::Private(label) | Self::Cause(label) => label,
             Self::Pending => "Parking and switching...",
             Self::Refused => "Switch failed",
             Self::RestartForSwitch => "Restart Smash, then L3",

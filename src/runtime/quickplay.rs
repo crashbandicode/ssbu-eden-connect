@@ -139,15 +139,26 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
         {
             return BannerMode::RestartForSwitch;
         }
+        // A refused switch names its cause when one is known.
+        if matches!(mode, BannerMode::Refused) {
+            if let Some(cause) = switch::cause() { return BannerMode::Cause(cause.label()); }
+        }
         return mode;
     }
+    use crate::relay::quickplay::service::switching::Cause;
+    let cause = |unknown| switch::cause().map_or(unknown, |cause| BannerMode::Cause(cause.label()));
     match destination() {
         None => BannerMode::RecoveryClosed,
-        Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => BannerMode::Nintendo,
+        // After an open failed and the route came back, the cause stays up
+        // until the next L3 or until the player enters Online.
+        Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => cause(BannerMode::Nintendo),
         Some(id) if native_ready() || matches!(service_scope(), ServiceScope::Private(_)) => {
             BannerMode::Private(id.banner())
         }
-        _ => BannerMode::Refused,
+        // The old visit still owns native while its save returns: an L3
+        // resumes the park.
+        Some(_) if save_view::returning() && save_view::can_resume_park() => BannerMode::Cause(Cause::Resume.label()),
+        _ => cause(BannerMode::Refused),
     }
 }
 
@@ -157,6 +168,7 @@ pub(super) fn allow_online_decision(owns_input: bool) -> bool {
     match destination() {
         Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => {
             teardown_native::STOCK_HISTORY.opened();
+            switch::clear_cause();
             true
         }
         Some(ServiceId::Nintendo) => false,

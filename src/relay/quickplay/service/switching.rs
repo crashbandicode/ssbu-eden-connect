@@ -89,7 +89,125 @@ pub(crate) fn successor(
         .then_some(super::BoundService { service: retired.service, generation })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Why a switch, or the open after it, did not finish. The banner names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Cause {
+    NoAccount = 1, LoginFailed, Unreachable, SignInBusy, AccountStorage, SignInUnavailable,
+    NoTicket, NotSetUp, SaveMissing, SaveInvalid, OpenFailed, SaveRestoring, EdenNso, Records,
+    ServiceClosed, OnlineClosing, Unavailable, Ownership, Busy, LeftMain, StillOpen,
+    TimedOut, ParkTimedOut, OpenTimedOut, Resume,
+}
+
+impl Cause {
+    pub(crate) const ALL: [Cause; 25] = [
+        Cause::NoAccount, Cause::LoginFailed, Cause::Unreachable, Cause::SignInBusy,
+        Cause::AccountStorage, Cause::SignInUnavailable, Cause::NoTicket, Cause::NotSetUp,
+        Cause::SaveMissing, Cause::SaveInvalid, Cause::OpenFailed, Cause::SaveRestoring,
+        Cause::EdenNso, Cause::Records, Cause::ServiceClosed, Cause::OnlineClosing,
+        Cause::Unavailable, Cause::Ownership, Cause::Busy, Cause::LeftMain, Cause::StillOpen,
+        Cause::TimedOut, Cause::ParkTimedOut, Cause::OpenTimedOut, Cause::Resume,
+    ];
+    /// Longest banner text of a cause, in bytes.
+    #[cfg(test)]
+    pub(crate) const MAX_LABEL: usize = 21;
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Cause::NoAccount => "No OpenSmash account",
+            Cause::LoginFailed => "Login failed",
+            Cause::Unreachable => "OpenSmash unreachable",
+            Cause::SignInBusy => "Sign-in busy, retry",
+            Cause::AccountStorage => "Account read failed",
+            Cause::SignInUnavailable => "Sign-in unavailable", // restriction: REGIONAL-QUICKPLAY
+            Cause::NoTicket => "No lobby ticket",
+            Cause::NotSetUp => "OpenSmash not set up",
+            Cause::SaveMissing => "Private save missing",
+            Cause::SaveInvalid => "Private save invalid",
+            Cause::OpenFailed => "OpenSmash open failed",
+            Cause::SaveRestoring => "Save still restoring",
+            Cause::EdenNso => "Eden NSO unavailable", // restriction: INTERNAL-ONLINE
+            Cause::Records => "Records not verified",
+            Cause::ServiceClosed => "OpenSmash closed",
+            Cause::OnlineClosing => "Online still closing",
+            Cause::Unavailable => "OpenSmash unavailable", // restriction: INTERNAL-ONLINE
+            Cause::Ownership => "Online state unclear",
+            Cause::Busy => "Switch busy, retry",
+            Cause::LeftMain => "Left the main menu",
+            Cause::StillOpen => "Online still open",
+            Cause::TimedOut => "Switch timed out",
+            Cause::ParkTimedOut => "Online did not close",
+            Cause::OpenTimedOut => "OpenSmash timed out",
+            Cause::Resume => "Closing: press L3",
+        }
+    }
+
+    pub(crate) fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.into_iter().find(|cause| *cause as u8 == code)
+    }
+
+    /// The cause behind a status text of the editor. A text that is not
+    /// listed has no known cause and leaves the banner on "Switch failed".
+    pub(crate) fn of(status: &str) -> Option<Self> {
+        STATUS.iter().find(|(text, _)| *text == status).map(|(_, cause)| *cause)
+    }
+
+    /// The sign-in job ended without a grant. A dropped connection or no
+    /// answer is the server; everything else is the login.
+    pub(crate) fn of_sign_in(error: Option<std::io::ErrorKind>) -> Self {
+        use std::io::ErrorKind::*;
+        match error {
+            Some(TimedOut | ConnectionRefused | ConnectionReset | ConnectionAborted | NotConnected
+                | AddrNotAvailable | BrokenPipe | UnexpectedEof | WouldBlock) => Cause::Unreachable,
+            _ => Cause::LoginFailed,
+        }
+    }
+
+    /// The switch limit ran out in this phase.
+    pub(crate) fn of_expiry(phase: Phase) -> Option<Self> {
+        match phase {
+            Phase::Queued => Some(Cause::TimedOut),
+            Phase::Working => Some(Cause::ParkTimedOut),
+            Phase::Opening(_) => Some(Cause::OpenTimedOut),
+            Phase::Idle | Phase::Refused => None,
+        }
+    }
+}
+
+/// Status texts whose cause is known, with the cause the banner shows. A
+/// text that is a refusal under docs/RESTRICTIONS.md cites the same entry as
+/// the place that reports it.
+pub(crate) const STATUS: [(&str, Cause); 27] = [
+    ("Sign in from Account first", Cause::NoAccount),
+    ("Sign in first", Cause::LoginFailed),
+    ("Sign-in ended", Cause::LoginFailed),
+    ("Applet already active", Cause::SignInBusy),
+    ("Another OpenSmash visit is active", Cause::SignInBusy),
+    ("Official lobby already active", Cause::SignInBusy),
+    ("Account storage error", Cause::AccountStorage),
+    ("Random source unavailable", Cause::SignInUnavailable), // restriction: REGIONAL-QUICKPLAY
+    ("Sign-in job failed", Cause::SignInUnavailable),
+    ("Account unavailable", Cause::SignInUnavailable), // restriction: REGIONAL-QUICKPLAY
+    ("Clock unavailable", Cause::SignInUnavailable), // restriction: REGIONAL-QUICKPLAY
+    ("Valid lobby ticket required", Cause::NoTicket),
+    ("OpenSmash installation unavailable", Cause::NotSetUp), // restriction: REGIONAL-QUICKPLAY
+    ("Private save or OpenSmash configuration missing", Cause::SaveMissing),
+    ("Private save or OpenSmash configuration failed validation", Cause::SaveInvalid),
+    ("Unable to open private save and OpenSmash service", Cause::OpenFailed),
+    ("Previous private save has not retired", Cause::SaveRestoring),
+    ("Eden NSO companion or private save unavailable", Cause::EdenNso), // restriction: INTERNAL-ONLINE
+    ("Private online records could not be verified", Cause::Records),
+    ("OpenSmash Online closed", Cause::ServiceClosed),
+    ("Previous Online visit has not retired", Cause::OnlineClosing),
+    ("Private Online unavailable", Cause::Unavailable), // restriction: INTERNAL-ONLINE
+    ("Online transport ownership unknown", Cause::Ownership),
+    ("Online socket ownership unknown", Cause::Ownership),
+    ("Native Online retirement unavailable", Cause::Busy), // restriction: INTERNAL-ONLINE
+    ("Online menu changed", Cause::LeftMain),
+    ("Previous Online visit is still open", Cause::StillOpen),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
     Idle,
     Queued,
@@ -102,11 +220,13 @@ pub(crate) struct Request {
     id: u32,
     form: u32,
     pub(crate) phase: Phase,
+    // The open whose limit ran out last; cleared by the next request.
+    expired_open: u32,
 }
 
 impl Request {
     pub(crate) const fn new() -> Self {
-        Self { id: 0, form: 0, phase: Phase::Idle }
+        Self { id: 0, form: 0, phase: Phase::Idle, expired_open: 0 }
     }
 
     pub(crate) fn start(&mut self, form: u32, tick: u64, clock: &Deadline) -> Option<u32> {
@@ -115,6 +235,7 @@ impl Request {
         }
         self.id = self.id.wrapping_add(1).max(1);
         self.form = form;
+        self.expired_open = 0;
         clock.start(tick);
         self.phase = Phase::Queued;
         Some(self.id)
@@ -164,6 +285,22 @@ impl Request {
         true
     }
 
+    /// The open of `generation` failed after the switch moved the route to a
+    /// private service. Take the request again under a new id, already
+    /// Working, for the return to Nintendo. The open whose limit just ran out
+    /// is accepted too; a later request of the player wins over it.
+    pub(crate) fn fall_back(&mut self, generation: u32, tick: u64, clock: &Deadline) -> Option<u32> {
+        let late = self.phase == Phase::Refused && generation != 0 && self.expired_open == generation;
+        if self.phase != Phase::Opening(generation) && !late {
+            return None;
+        }
+        self.expired_open = 0;
+        self.id = self.id.wrapping_add(1).max(1);
+        clock.start(tick);
+        self.phase = Phase::Working;
+        Some(self.id)
+    }
+
     pub(crate) fn admit(&mut self, generation: u32, tick: u64, clock: &Deadline) -> bool {
         if self.phase != Phase::Opening(generation) && self.phase != Phase::Idle {
             return false;
@@ -182,6 +319,7 @@ impl Request {
             return None;
         }
         let old = self.phase;
+        if let Phase::Opening(generation) = old { self.expired_open = generation; }
         self.phase = Phase::Refused;
         Some((self.id, old))
     }
@@ -209,6 +347,121 @@ mod tests {
             assert_eq!(request.arm(id, 102, &clock, target, &sticky, || retirement_ready).is_ok(), retirement_ready);
             assert_eq!(sticky.load(Acquire), retirement_ready && target != ServiceId::Nintendo);
         }
+    }
+
+    #[test]
+    fn every_cause_has_a_short_banner_text_of_its_own() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (index, cause) in Cause::ALL.into_iter().enumerate() {
+            assert_eq!(cause as usize, index + 1);
+            assert_eq!(Cause::from_code(cause as u8), Some(cause));
+            let label = cause.label();
+            assert!(!label.is_empty() && label.len() <= Cause::MAX_LABEL && label.is_ascii(), "{label}");
+            assert!(label != BannerMode::Refused.label() && seen.insert(label), "{label}");
+        }
+        assert_eq!(Cause::from_code(0), None);
+        assert_eq!(Cause::from_code(Cause::ALL.len() as u8 + 1), None);
+        assert_eq!(Cause::NoAccount.label(), "No OpenSmash account");
+        assert_eq!(Cause::LoginFailed.label(), "Login failed");
+        assert_eq!(Cause::Unreachable.label(), "OpenSmash unreachable");
+    }
+
+    #[test]
+    fn each_listed_status_text_is_one_the_runtime_still_uses() {
+        // The runtime is Switch-only, so pin its texts by reading its sources.
+        let sources = [
+            include_str!("../../../runtime/editor.rs"),
+            include_str!("../../../runtime/quickplay/switch.rs"),
+            include_str!("../../../runtime/quickplay/park.rs"),
+            include_str!("../../../runtime/https_probe/trial.rs"),
+            include_str!("../../../runtime/https_probe/regional.rs"),
+        ];
+        // The one text that comes from this file.
+        let (clock, mut request, sticky) = (Deadline::new(), Request::new(), std::sync::atomic::AtomicBool::new(false));
+        let id = request.start(7, 100, &clock).unwrap();
+        assert!(request.claim(id, 7));
+        let arm = request.arm(id, 101, &clock, ServiceId::Nintendo, &sticky, || false).unwrap_err();
+        assert_eq!(Cause::of(arm), Some(Cause::Busy));
+        for (index, (status, cause)) in STATUS.iter().enumerate() {
+            let quoted = format!("\"{status}\"");
+            assert!(*status == arm || sources.iter().any(|source| source.contains(&quoted)), "{status}");
+            assert_eq!(Cause::of(status), Some(*cause));
+            assert!(STATUS[..index].iter().all(|(earlier, _)| earlier != status), "{status}");
+        }
+        // Unknown, superseded and closed requests keep "Switch failed".
+        for status in ["Online switch closed", "Quickplay selection closed", "Online selection closed", ""] {
+            assert_eq!(Cause::of(status), None);
+        }
+    }
+
+    #[test]
+    fn a_sign_in_that_ends_names_the_login_or_the_server() {
+        use std::io::ErrorKind;
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::InvalidData, ErrorKind::Interrupted, ErrorKind::Other] {
+            assert_eq!(Cause::of_sign_in(Some(kind)), Cause::LoginFailed, "{kind:?}");
+        }
+        assert_eq!(Cause::of_sign_in(None), Cause::LoginFailed);
+        for kind in [ErrorKind::TimedOut, ErrorKind::ConnectionRefused, ErrorKind::ConnectionReset,
+                     ErrorKind::NotConnected, ErrorKind::AddrNotAvailable, ErrorKind::UnexpectedEof] {
+            assert_eq!(Cause::of_sign_in(Some(kind)), Cause::Unreachable, "{kind:?}");
+        }
+        assert_eq!(Cause::of_expiry(Phase::Queued), Some(Cause::TimedOut));
+        assert_eq!(Cause::of_expiry(Phase::Working), Some(Cause::ParkTimedOut));
+        assert_eq!(Cause::of_expiry(Phase::Opening(4)), Some(Cause::OpenTimedOut));
+        assert_eq!(Cause::of_expiry(Phase::Refused), None);
+    }
+
+    #[test]
+    fn a_failed_open_takes_the_request_back_for_the_return_to_nintendo() {
+        let opening = |request: &mut Request, clock: &Deadline, generation| {
+            let id = request.start(7, 100, clock).unwrap();
+            assert!(request.claim(id, 7));
+            assert!(request.commit(id, Step::Arm, 101, clock) && request.commit(id, Step::Park, 102, clock));
+            assert!(request.commit(id, Step::Open, 103, clock));
+            request.phase = Phase::Opening(generation);
+            id
+        };
+        // The open fails while it is still the current request.
+        let (clock, mut request) = (Deadline::new(), Request::new());
+        let id = opening(&mut request, &clock, 9);
+        assert_eq!(request.fall_back(8, 200, &clock), None);
+        let back = request.fall_back(9, 200, &clock).unwrap();
+        assert!(back != id && request.working(back) && !request.working(id));
+        assert!(matches!(clock.banner(201), Some(BannerMode::Pending)));
+        // The return is a park like any other and gets the full limit again.
+        assert!(request.commit(back, Step::Arm, 202, &clock) && request.commit(back, Step::Park, 203, &clock));
+        assert_eq!(request.fall_back(9, 204, &clock), None);
+        assert!(matches!(clock.banner(200 + DEADLINE - 1), Some(BannerMode::Pending)));
+        assert!(clock.finish(205));
+
+        // The limit ran out during the open: the same open may still return.
+        let (clock, mut request) = (Deadline::new(), Request::new());
+        opening(&mut request, &clock, 9);
+        assert_eq!(request.expire(100 + DEADLINE, &clock), Some((1, Phase::Opening(9))));
+        assert_eq!(request.fall_back(8, 100 + DEADLINE, &clock), None);
+        let back = request.fall_back(9, 100 + DEADLINE, &clock).unwrap();
+        assert!(request.working(back));
+        assert_eq!(request.fall_back(9, 101 + DEADLINE, &clock), None);
+
+        // A new L3 after the expiry wins; the old open cannot take it over.
+        let (clock, mut request) = (Deadline::new(), Request::new());
+        opening(&mut request, &clock, 9);
+        assert!(request.expire(100 + DEADLINE, &clock).is_some());
+        let next = request.start(7, 200 + DEADLINE, &clock).unwrap();
+        assert_eq!(request.fall_back(9, 201 + DEADLINE, &clock), None);
+        assert!(request.claim(next, 7));
+
+        // Nothing to return from: idle, queued, working, refused, generation 0.
+        let (clock, mut request) = (Deadline::new(), Request::new());
+        assert_eq!(request.fall_back(9, 1, &clock), None);
+        assert_eq!(request.fall_back(0, 1, &clock), None);
+        let id = request.start(7, 100, &clock).unwrap();
+        assert_eq!(request.fall_back(9, 101, &clock), None);
+        assert!(request.claim(id, 7));
+        assert_eq!(request.fall_back(9, 102, &clock), None);
+        assert!(request.refuse(id, &clock));
+        assert_eq!(request.fall_back(9, 103, &clock), None);
+        assert_eq!(request.fall_back(0, 103, &clock), None);
     }
 
     #[test]
