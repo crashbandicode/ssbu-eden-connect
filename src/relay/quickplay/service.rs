@@ -632,6 +632,35 @@ mod tests {
     }
 
     #[test]
+    fn a_return_to_nintendo_does_not_hide_the_rest_of_the_l3_cycle() {
+        use ServiceId::*;
+        let text = lines(&[row("aa", 1), row("bb", 2), row("cc", 3), row("dd", 4)]);
+        let boot = file_rows(text.as_bytes());
+        let enabled = EnabledServices::read_with(text.as_bytes(), &boot);
+        let mut request = switching::Request::new();
+        // Each failed open returns the real route to Nintendo. Using only
+        // that route as the starting point would repeat OpenSmash forever.
+        for target in [OpenSmash, File1, File2, File3, File4, OpenSmash] {
+            assert_eq!(request.next_service(Nintendo, enabled), target);
+            assert_eq!(request.after_fallback, None);
+            request.after_fallback = Some(target);
+        }
+        // A reload can remove the next row, or the failed row itself.
+        let changed = lines(&[row("aa", 1), row("cc", 3)]);
+        let reduced = EnabledServices::read_with(changed.as_bytes(), &boot);
+        request.after_fallback = Some(File1);
+        assert_eq!(request.next_service(Nintendo, reduced), File3);
+        request.after_fallback = Some(File2);
+        assert_eq!(request.next_service(Nintendo, reduced), OpenSmash);
+        request.after_fallback = Some(OpenSmash);
+        assert_eq!(request.next_service(Nintendo, EnabledServices::default()), OpenSmash);
+        // If the return itself failed, use the actual private route.
+        request.after_fallback = Some(File1);
+        assert_eq!(request.next_service(File4, enabled), Nintendo);
+        assert_eq!(request.next_service(Nintendo, enabled), OpenSmash);
+    }
+
+    #[test]
     fn bare_tokens_and_defining_lines_mix_in_any_order() {
         use ServiceId::*;
         let text = format!("opensmash-mock\n{}\neden-nso\n{}\nnintendo", row("aa", 1), row("bb", 2));

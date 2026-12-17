@@ -267,11 +267,14 @@ pub(crate) struct Request {
     pub(crate) phase: Phase,
     // The open whose limit ran out last; cleared by the next request.
     expired_open: u32,
+    // An automatic return puts Nintendo back in charge, but the next L3
+    // continues past the failed row. Never use this for transport ownership.
+    pub(crate) after_fallback: Option<super::ServiceId>,
 }
 
 impl Request {
     pub(crate) const fn new() -> Self {
-        Self { id: 0, form: 0, phase: Phase::Idle, expired_open: 0 }
+        Self { id: 0, form: 0, phase: Phase::Idle, expired_open: 0, after_fallback: None }
     }
 
     pub(crate) fn start(&mut self, form: u32, tick: u64, clock: &Deadline) -> Option<u32> {
@@ -292,6 +295,17 @@ impl Request {
         }
         self.phase = Phase::Working;
         true
+    }
+
+    /// Consume the previous attempt once. If that row disappeared or was
+    /// last, start again from Nintendo, which is already selected.
+    pub(crate) fn next_service(&mut self, from: super::ServiceId, enabled: super::EnabledServices) -> super::ServiceId {
+        use super::ServiceId::Nintendo;
+        if let Some(failed) = self.after_fallback.take().filter(|_| from == Nintendo) {
+            let next = enabled.next(failed);
+            if next != Nintendo { return next; }
+        }
+        enabled.next(from)
     }
 
     pub(crate) fn working(&self, id: u32) -> bool {

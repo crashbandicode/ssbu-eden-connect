@@ -122,6 +122,8 @@ pub(in crate::runtime) fn request() -> bool {
         s.refuse(id, &CLOCK);
         return false;
     }
+    // Entering Nintendo Online dismisses the fallback and starts a fresh cycle.
+    if cause().is_none() { s.after_fallback = None; }
     clear_cause();
     true
 }
@@ -176,10 +178,12 @@ impl Change {
         }
         let from = destination().ok_or("Previous private save has not retired")?;
         // Neutral list I/O runs outside the state lock, on the editor only.
-        let target = crate::relay::quickplay::service::EnabledServices::load(SERVICE_LIST.as_ref()).next(from);
-        if !worker().working(id) {
-            return Err(CLOSED);
-        }
+        let enabled = crate::relay::quickplay::service::EnabledServices::load(SERVICE_LIST.as_ref());
+        let target = {
+            let mut s = worker();
+            if !s.working(id) { return Err(CLOSED); }
+            s.next_service(from, enabled)
+        };
         if target != from && target != ServiceId::Nintendo && !warm_preinstalled() {
             // The route has not moved yet, so name the service that was asked for.
             CAUSE.store(Cause::row_bits(file_row(Some(target))), Release);
@@ -230,6 +234,7 @@ impl Change {
             if let Err(reason) = armed { note(reason); }
             return Some(Fallback::Refused);
         }
+        s.after_fallback = Some(from);
         Some(Fallback::Started(Self { id, target: ServiceId::Nintendo, old, retired: false }))
     }
 
