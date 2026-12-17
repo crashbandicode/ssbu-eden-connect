@@ -240,9 +240,9 @@ impl Editor {
         let result = (|| {
             if qp::interrupted_boot() { return Err("Previous private save has not retired"); }
             let bound = qp::preparing_service(u64::from(generation)).ok_or("Online selection closed")?;
-            // A file-defined row is selectable, but its private save arrives in a later stage.
-            // Stop before any save or network work so nothing is left half open.
-            if bound.service.is_file_row() { return Err("Private save not set up for this service"); }
+            // A file row keeps no solo preferences, so an earlier service's selection is dropped
+            // rather than left to fail the owner check below.
+            if bound.service.is_file_row() { self.solo = None; }
             if first && bound.service.descriptor().solo_preferences {
                 self.solo = crate::relay::quickplay::solo::SoloSelection::load(bound)
                     .map_err(|_| "Private save or OpenSmash configuration failed validation")?;
@@ -251,7 +251,10 @@ impl Editor {
                 selection.for_owner(qp::preparing_service(u64::from(generation)))
             }).transpose()?;
             let open = match bound.service {
-                qp::ServiceId::Internal => qp::Entry::open(generation, |owner, current| {
+                // A file row opens as the mock does: its own host, port and code come from the boot
+                // table (`ServiceId::endpoint`), so no solo code is passed for it.
+                qp::ServiceId::Internal | qp::ServiceId::File1 | qp::ServiceId::File2
+                    | qp::ServiceId::File3 | qp::ServiceId::File4 => qp::Entry::open(generation, |owner, current| {
                     if owner != bound { return Err(std::io::ErrorKind::Interrupted.into()); }
                     qp::opensmash(owner, current, lobby.map(|(_, code)| code.unwrap_or("smash")))
                 }),
@@ -261,9 +264,6 @@ impl Editor {
                         .map_err(|_| "Eden NSO companion or private save unavailable");
                 }
                 qp::ServiceId::Nintendo => return Err("Private service selection closed"),
-                qp::ServiceId::File1 | qp::ServiceId::File2 | qp::ServiceId::File3 | qp::ServiceId::File4 => {
-                    return Err("Private save not set up for this service");
-                }
                 qp::ServiceId::OpenSmash => {
                     let game = qp::regional_game_visit(generation).ok_or("Quickplay selection closed")?;
                     if first {
