@@ -967,11 +967,7 @@ impl Forward {
             return Offer::Refused(Refusal::Pack);
         };
         let destination = SocketAddrV4::new(Ipv4Addr::LOCALHOST, owner.port);
-        match self.socket.write(destination, &self.packet[..n]) {
-            Ok(_) => Offer::Delivered,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Offer::Retry,
-            Err(_) => Offer::Refused(Refusal::Write),
-        }
+        Offer::from_loopback_write(self.socket.write_unlogged(destination, &self.packet[..n]), n)
     }
 
     pub(super) fn service(

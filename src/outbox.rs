@@ -75,7 +75,7 @@ impl Reader{
     }
     /// Offer the next frame without giving it up on a transient refusal.
     /// The frame is consumed unless `deliver` answers [`Offer::Retry`]; a frame
-    /// from another session or generation is consumed as [`Offer::Stale`].
+    /// from another session or generation is consumed as [`Refusal::Stale`].
     pub fn offer(&mut self,epoch:u64,generation:u64,deliver:impl FnOnce(Route,&[u8])->Offer)->Option<Offer>{
         for pool in self.pools.iter() {
             if let Some(index)=pool.frames.iter().position(|s|s.sequence.load(Ordering::Acquire)==self.next){
@@ -113,13 +113,16 @@ impl Reader{
                 outcome=self.offer(epoch,generation,|r,b|if ready(){deliver(r,b)}else{Offer::Refused(Refusal::NotReady)});
                 if outcome!=Some(Offer::Retry){break;}
                 counts.record(Offer::Retry);
+                if retry.exhausted_after_retry() {
+                    let discarded = self.discard_head();
+                    debug_assert!(discarded);
+                    counts.record(Offer::Refused(Refusal::Expired));
+                    return;
+                }
             }
             match outcome{
                 None=>return,
-                Some(Offer::Retry)=>{
-                    if retry.retry_pass()&&self.discard_head(){counts.record(Offer::Refused(Refusal::Expired));}
-                    return;
-                }
+                Some(Offer::Retry)=>return,
                 Some(done)=>{retry.settled();counts.record(done);}
             }
         }
@@ -166,22 +169,37 @@ pub enum Offer {
     Retry,
 }
 
+impl Offer {
+    /// BoundUdp reports a would-block send as zero. Packed frames are nonempty.
+    pub fn from_loopback_write(result: std::io::Result<usize>, expected: usize) -> Self {
+        match result {
+            Ok(0) => Self::Retry,
+            Ok(n) if n == expected => Self::Delivered,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Self::Retry,
+            _ => Self::Refused(Refusal::Write),
+        }
+    }
+}
+
 /// Bound on how long one head frame may hold the queue on [`Offer::Retry`].
 /// Each drain pass tries the head at most [`HeadRetry::ATTEMPTS`] times,
 /// pausing between tries, and a head that ends [`HeadRetry::PASSES`] passes
 /// on Retry is dropped and counted as [`Refusal::Expired`].
 #[derive(Default)]
-pub struct HeadRetry{passes:u8}
+pub struct HeadRetry{attempts:usize}
 impl HeadRetry{
     pub const ATTEMPTS:usize=8;
     pub const PASSES:u8=2;
-    /// Record a pass that ended on Retry. True when the head must now be dropped.
-    pub fn retry_pass(&mut self)->bool{
-        self.passes+=1;
-        if self.passes>=Self::PASSES{self.passes=0;true}else{false}
+    // Charge each attempt even if readiness interrupts the current pass.
+    fn exhausted_after_retry(&mut self)->bool{
+        self.attempts+=1;
+        if self.attempts == Self::ATTEMPTS * usize::from(Self::PASSES) {
+            self.settled();
+            return true;
+        }
+        false
     }
-    /// The head was consumed; the next frame starts a fresh budget.
-    pub fn settled(&mut self){self.passes=0;}
+    fn settled(&mut self){self.attempts=0;}
 }
 
 /// Delivery counters: delivered, retry attempts, and one per [`Refusal`].
@@ -336,16 +354,27 @@ mod tests {
     }
 
     #[test]
-    fn head_retry_expires_after_the_pass_bound_and_resets_on_settle() {
-        let mut retry = HeadRetry::default();
-        for _ in 1..HeadRetry::PASSES {
-            assert!(!retry.retry_pass());
+    fn partial_passes_cannot_extend_the_head_budget() {
+        use std::cell::Cell;
+        let (writer, mut reader) = channel();
+        let tag = Plane::default().open(1, 2).unwrap();
+        let route = Route { from: "127.0.0.1:1".parse().unwrap(), to: "127.0.0.1:2".parse().unwrap(), broadcast: false };
+        assert!(writer.send(tag, route, b"frame"));
+        let counts = Counts::new();
+        let mut head = HeadRetry::default();
+        let limit = HeadRetry::ATTEMPTS * usize::from(HeadRetry::PASSES);
+        for _ in 0..limit {
+            let ready = Cell::new(true);
+            reader.drain(1, tag.session, tag.generation, &mut head, &counts, || ready.get(), |_, _| {
+                ready.set(false);
+                Offer::from_loopback_write(Ok(0), 5)
+            }, || ());
         }
-        assert!(retry.retry_pass());
-        assert!(!retry.retry_pass() || HeadRetry::PASSES == 1);
-        retry.settled();
-        for _ in 1..HeadRetry::PASSES {
-            assert!(!retry.retry_pass());
-        }
+        assert!(!reader.discard_head());
+        let (delivered, attempts, reasons) = counts.take();
+        assert_eq!((delivered, attempts, reasons[Refusal::Expired as usize]), (0, limit as u64, 1));
+        assert_eq!(Offer::from_loopback_write(Ok(5), 5), Offer::Delivered);
+        assert_eq!(Offer::from_loopback_write(Ok(1), 5), Offer::Refused(Refusal::Write));
+        assert_eq!(Offer::from_loopback_write(Err(std::io::ErrorKind::WouldBlock.into()), 5), Offer::Retry);
     }
 }
