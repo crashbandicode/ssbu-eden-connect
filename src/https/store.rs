@@ -153,6 +153,25 @@ impl Store {
         }
         Ok(())
     }
+
+    /// The answer to a refresh request that has left. Only a 400 or 401 answer
+    /// clears the saved record. A transport error or any other status keeps it.
+    #[cfg(any(target_os = "switch", test))]
+    pub(crate) fn answered(&mut self, root: &Path, generation: u64, answer: &io::Result<super::Response>) -> io::Result<()> {
+        if answer.as_ref().is_ok_and(|r| matches!(r.status, 400 | 401)) {
+            self.refused(root, generation)?;
+        }
+        Ok(())
+    }
+}
+
+/// A sign-in job owns the saved record from the moment it starts until it has
+/// run its answer through `rotated` or `refused`. No second renewal starts
+/// from the same record meanwhile. `ticket_renewal` is the lobby-ticket
+/// renewal job, which rotates the same record.
+#[cfg(any(target_os = "switch", test))]
+pub(crate) fn renewal_blocked(sign_in_job: bool, ticket_renewal: bool) -> bool {
+    sign_in_job || ticket_renewal
 }
 
 #[cfg(test)]

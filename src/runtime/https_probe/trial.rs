@@ -236,11 +236,11 @@ impl Trial {
                 let result = unix_seconds().and_then(|unix| login.refresh_lobby(
                     start.elapsed().as_secs(), unix, official::PUBLIC_CLIENT_KEY,
                     |refresh, q| {
-                        let r = request(visit, serial, q, None)?;
-                        if refresh && matches!(r.status, 400 | 401) {
-                            saved.lock().unwrap().refused(Path::new(STORE), generation)?;
+                        let r = request(visit, serial, q, None, refresh);
+                        if refresh {
+                            saved.lock().unwrap().answered(Path::new(STORE), generation, &r)?;
                         }
-                        Ok(r)
+                        r
                     },
                     |value| saved.lock().unwrap().rotated(Path::new(STORE), generation, value)
                 ));
@@ -301,7 +301,12 @@ impl Trial {
         self.ended = None;
         self.leave_region();
         let Some(visit) = current() else { return };
-        if self.job.is_some() || BUSY.swap(true, Ordering::AcqRel) {
+        // A lobby-ticket renewal in flight rotates the same saved record: no
+        // second renewal starts from the old record until its answer is saved.
+        let ticket_renewal = self.maintenance.as_ref().is_some_and(|r| !r.job.is_finished());
+        if https::store::renewal_blocked(self.job.is_some(), ticket_renewal)
+            || BUSY.swap(true, Ordering::AcqRel)
+        {
             self.message = Some("Applet already active");
             return;
         }
@@ -416,11 +421,15 @@ fn installation_words(scope: &[u8; 32]) -> io::Result<[u64; 2]> {
     Ok(words)
 }
 
+// `renewal` is the refresh request that rotates the saved record. Once it has
+// left, its answer is read within the same 12 s and saved even if the visit or
+// serial is cancelled meanwhile; before it leaves, a cancel sends nothing.
 fn request(
     visit: Visit,
     serial: u64,
     q: &Scratch,
     deadline: Option<Instant>,
+    renewal: bool,
 ) -> io::Result<Response> {
     // Same pinned host for DNS, TLS SNI/verification and the HTTP Host header.
     let host = official::SDK_ORIGIN;
@@ -432,6 +441,9 @@ fn request(
     let ip = sdk::resolve(&a, host)?;
     sdk::exchange(&mut a, SocketAddrV4::new(ip, 443), host, |stream| {
         stream.send(q.bytes())?;
+        if renewal {
+            stream.mark_sent();
+        }
         https::response(stream)
     })
 }
@@ -461,13 +473,14 @@ fn run(
     let started = storage.started;
     let launch = a.launcher_url();
     let exchange = |stage: &str, q: &Scratch| {
-        let result = request(visit, serial, q, deadline);
-        if stage == "refresh" && result.as_ref().is_ok_and(|r| matches!(r.status, 400 | 401)) {
+        let renewal = stage == "refresh";
+        let result = request(visit, serial, q, deadline, renewal);
+        if renewal {
             storage
                 .saved
                 .lock()
                 .unwrap()
-                .refused(Path::new(STORE), storage.generation)?;
+                .answered(Path::new(STORE), storage.generation, &result)?;
         }
         result
     };

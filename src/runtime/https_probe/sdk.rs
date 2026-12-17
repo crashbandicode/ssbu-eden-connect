@@ -428,6 +428,10 @@ impl Stream<'_> {
             thread::sleep(SLICE);
         }
     }
+    /// The request has left. From here only its own deadline ends the read.
+    pub(super) fn mark_sent(&mut self) {
+        self.attempt.sent = true;
+    }
     pub(super) fn send(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
             let mut n = 0;

@@ -429,3 +429,134 @@ fn pasted_callback_trims_outer_whitespace_and_preserves_the_encoded_value() {
     assert_eq!(a.launcher_return(pasted.as_bytes()).unwrap().bytes(), b"x+y=z");
     assert!(a.launcher_return(pasted.replace(a.state(), "wrong").as_bytes()).is_err());
 }
+
+
+// A sent renewal reads its answer and saves before the visit's teardown takes
+// effect. These tests drive the saving path with the cancel arriving at each point.
+mod renewal {
+    use super::*;
+    use crate::https::store::{renewal_blocked, Store};
+    use std::cell::{Cell, RefCell};
+    use std::path::{Path, PathBuf};
+
+    fn seeded(tag: &str) -> (Store, PathBuf) {
+        let root = std::env::temp_dir().join(format!("ssc-renewal-{tag}-{}", std::process::id()));
+        let mut store = Store::default();
+        let generation = store.generation();
+        store.rotated(&root, generation, b"synthetic-old").unwrap();
+        (store, root)
+    }
+
+    /// One renewal as the sign-in job runs it. The visit ends before the
+    /// request is built, or right after it has left.
+    fn renew(
+        store: &mut Store,
+        root: &Path,
+        cancel_before_send: bool,
+        cancel_after_send: bool,
+        answer: impl FnOnce(&Scratch) -> io::Result<Response>,
+    ) -> (Option<io::ErrorKind>, bool) {
+        let v = visit(1);
+        let mut login = Login::default();
+        let attempt = login.begin(v, 53211, [7; 24]).unwrap();
+        let generation = store.generation();
+        let token = store.load(root).unwrap().unwrap();
+        let cancelled = Cell::new(cancel_before_send);
+        let sent = Cell::new(false);
+        let store = RefCell::new(store);
+        let result = attempt.redeem_saving(
+            token,
+            || login.scope(if cancelled.get() { None } else { Some(v) }),
+            KEY,
+            0,
+            |q| {
+                sent.set(true);
+                let reply = answer(q);
+                if cancel_after_send {
+                    cancelled.set(true);
+                }
+                store.borrow_mut().answered(root, generation, &reply)?;
+                reply
+            },
+            |new| store.borrow_mut().rotated(root, generation, new),
+        );
+        (result.err().map(|e| e.kind()), sent.get())
+    }
+
+    fn record(store: &mut Store, root: &Path) -> Option<Vec<u8>> {
+        store.load(root).unwrap().map(|s| s.bytes().to_vec())
+    }
+
+    #[test]
+    fn cancel_before_send_sends_nothing_and_keeps_the_record() {
+        let (mut store, root) = seeded("before");
+        let (error, sent) = renew(&mut store, &root, true, false, |_| panic!("nothing is sent"));
+        assert_eq!(error, Some(io::ErrorKind::Interrupted));
+        assert!(!sent);
+        assert_eq!(record(&mut store, &root).unwrap(), b"synthetic-old");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_after_send_with_an_answer_saves_the_new_record_then_ends() {
+        let (mut store, root) = seeded("answered");
+        let (error, sent) = renew(&mut store, &root, false, true, |q| {
+            assert!(q.bytes().ends_with(br#"{"refresh_token":"synthetic-old"}"#));
+            reply(200, GRANT)
+        });
+        assert!(sent);
+        // The job ends cancelled, so no session leaves it, but the new record is saved.
+        assert_eq!(error, Some(io::ErrorKind::Interrupted));
+        assert_eq!(record(&mut store, &root).unwrap(), b"replacement");
+        // A later renewal starts from the new record, never from the old one.
+        let (error, sent) = renew(&mut store, &root, false, false, |q| {
+            assert!(q.bytes().ends_with(br#"{"refresh_token":"replacement"}"#));
+            reply(200, &GRANT.replace("replacement", "second"))
+        });
+        assert!(sent && error.is_none());
+        assert_eq!(record(&mut store, &root).unwrap(), b"second");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_after_send_with_a_401_answer_clears_the_record() {
+        let (mut store, root) = seeded("unauthorized");
+        let (error, sent) = renew(&mut store, &root, false, true, |_| reply(401, "{}"));
+        assert!(sent && error.is_some());
+        assert!(record(&mut store, &root).is_none());
+        assert!(!root.join("session.bin").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_400_answer_clears_and_other_statuses_keep_the_record() {
+        let (mut store, root) = seeded("statuses");
+        let (_, sent) = renew(&mut store, &root, false, false, |_| reply(503, "{}"));
+        assert!(sent);
+        assert_eq!(record(&mut store, &root).unwrap(), b"synthetic-old");
+        let (_, sent) = renew(&mut store, &root, false, false, |_| reply(400, "{}"));
+        assert!(sent);
+        assert!(record(&mut store, &root).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_after_send_with_a_transport_error_keeps_the_old_record() {
+        let (mut store, root) = seeded("transport");
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::ConnectionReset, io::ErrorKind::Interrupted] {
+            let (error, sent) = renew(&mut store, &root, false, true, |_| Err(kind.into()));
+            assert!(sent);
+            assert_eq!(error, Some(kind));
+            assert_eq!(record(&mut store, &root).unwrap(), b"synthetic-old");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_second_renewal_waits_for_the_pending_one() {
+        assert!(!renewal_blocked(false, false));
+        assert!(renewal_blocked(true, false));
+        assert!(renewal_blocked(false, true));
+        assert!(renewal_blocked(true, true));
+    }
+}

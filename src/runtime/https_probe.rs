@@ -17,6 +17,10 @@ struct Attempt {
     visit: Visit,
     trial_serial: Option<u64>,
     deadline: Instant,
+    // A renewal request has left. Its answer is read to the end of the
+    // request's own deadline even if the visit or serial is cancelled, so the
+    // answer is saved before the sign-in state is dropped.
+    sent: bool,
 }
 impl Attempt {
     fn new(visit: Visit, seconds: u64) -> Self {
@@ -24,9 +28,17 @@ impl Attempt {
             visit,
             trial_serial: None,
             deadline: Instant::now() + Duration::from_secs(seconds),
+            sent: false,
         }
     }
     fn check(&self) -> io::Result<()> {
+        if self.sent {
+            return if Instant::now() >= self.deadline {
+                Err(io::ErrorKind::TimedOut.into())
+            } else {
+                Ok(())
+            };
+        }
         if self.trial_serial.is_some_and(|s| !trial::valid(s)) { return Err(io::ErrorKind::Interrupted.into()); }
         self.visit.check(current(), self.deadline)
     }
