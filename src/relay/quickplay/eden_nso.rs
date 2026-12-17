@@ -41,6 +41,14 @@ pub struct Routes {
     allowed_peers: Box<[Ipv4Addr]>,
 }
 
+/// The Result `nn::nsd::ResolveEx` returns for a name this visit does not
+/// map: NSD module 141 with a non-zero description. The title's wrapper
+/// reports only the description (bits 9..22), and curl restores its input
+/// host only when that is non-zero; a bare `1` (description 0) reads as
+/// success and leaves curl an empty host.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) const NSD_MISS: u32 = 141 | (1 << 9);
+
 fn dns_name(name: &str) -> &str {
     name.strip_suffix('.').unwrap_or(name)
 }

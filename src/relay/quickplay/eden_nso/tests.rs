@@ -353,6 +353,39 @@ fn curl_resolves_only_the_published_tuple_on_the_owner_thread() {
     assert!(visit.curl_owner_ip(owner, false, true, "secure.example", secure.port()).is_none());
 }
 
+/// Retail 13.0.5 Main+0x27468..0x274e0: the NSD wrapper returns 0 on SDK
+/// success, otherwise the Result description; curl (0x1d78c) restores its
+/// input host only on a non-zero status.
+fn retail_nsd_wrapper_status(result: u32) -> u32 {
+    if result == 0 { 0 } else { (result >> 9) & 0x1fff }
+}
+
+#[test]
+fn nsd_miss_keeps_curls_admitted_literal_host() {
+    // The miss is an NSD-module failure the wrapper reports as an error.
+    assert_eq!(NSD_MISS & 0x1ff, 141);
+    assert_ne!(retail_nsd_wrapper_status(NSD_MISS), 0);
+    // A bare 1 (the old miss value) has description 0 and read as success.
+    assert_eq!(retail_nsd_wrapper_status(1), 0);
+    let owner = bound(ServiceId::EdenNso, 5);
+    let visit = admitted_fixture(owner);
+    let rows = entries();
+    let secure = SocketAddrV4::new(*rows[1].listener.ip(), rows[1].guest_port);
+    let literal = secure.ip().to_string();
+    // The Secure URL carries the admitted listener literal: NSD maps no
+    // name for it, so the hook misses and curl keeps the literal.
+    let mut out = [0u8; 256];
+    assert!(!visit.resolve_fqdn(owner, &literal, &mut out));
+    assert_eq!(out, [0u8; 256]);
+    // The kept literal then resolves only on the owner thread of the
+    // published Secure station, by exact listener equality and guest port.
+    visit.station_handoff(owner, Role::Secure, Some(secure));
+    assert_eq!(visit.curl_owner_ip(owner, true, true, &literal, secure.port()), Some(*secure.ip()));
+    assert!(visit.curl_owner_ip(owner, false, true, &literal, secure.port()).is_none());
+    assert!(visit.curl_owner_ip(owner, true, true, &literal, 443).is_none());
+    assert!(visit.curl_owner_ip(owner, true, true, "", secure.port()).is_none());
+}
+
 #[test]
 fn serialized_auth_station_selects_only_the_current_auth_tuple() {
     let owner = bound(ServiceId::EdenNso, 3);
