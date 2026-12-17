@@ -586,7 +586,8 @@ unsafe fn send_device(
     (fd, device): (i32, Device), (send, bind): (SendTo, Bind), data: *const u8,
     n: usize, flags: i32, address: *const Address, len: u32,
 ) -> isize {
-    let Ok((bound, _permit)) = device_io(device) else { return fail(107) };
+    // Keep the errno device_io chose: a busy registry is would-block.
+    let (bound, _permit) = match device_io(device) { Ok(io) => io, Err(result) => return result };
     if bound.service == ServiceId::Nintendo {
         unsafe { send(fd, data, n, flags, address, len) }
     } else if device.udp {
@@ -600,7 +601,8 @@ unsafe fn recv_device(
     (fd, device): (i32, Device), recv: RecvFrom, out: *mut u8, n: usize,
     flags: i32, address: *mut Address, len: *mut u32,
 ) -> isize {
-    let Ok((bound, _permit)) = device_io(device) else { return fail(107) };
+    // Keep the errno device_io chose: a busy registry is would-block.
+    let (bound, _permit) = match device_io(device) { Ok(io) => io, Err(result) => return result };
     if bound.service == ServiceId::Nintendo {
         unsafe { recv(fd, out, n, flags, address, len) }
     } else if device.udp {
