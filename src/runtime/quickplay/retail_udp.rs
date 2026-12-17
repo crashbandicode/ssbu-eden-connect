@@ -314,6 +314,9 @@ unsafe fn open_device(
             visit, serial: if fixed { 0 } else { serial }, fd, port: 0,
         });
     }
+    // Socket can run while the remaining imports are being installed. Its
+    // matching Close must see the ticket before the title receives this fd.
+    NATIVE_CLOSE_READY.store(true, Ordering::Release);
     fd
 }
 
