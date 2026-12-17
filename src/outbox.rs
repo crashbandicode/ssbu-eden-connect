@@ -209,6 +209,13 @@ impl HeadRetry{
     fn settled(&mut self){self.attempts=0;}
 }
 
+/// Sleep between passes of the loop that forwards datagrams. A Local Wireless
+/// room session and a native visit with a UDP forward both need the short
+/// period; the idle loop keeps the long one.
+pub const fn forward_period_ms(room_session:bool,native_forward:bool)->u64{
+    if room_session||native_forward{5}else{100}
+}
+
 /// One datagram already read from a socket, kept while its hand-off is
 /// retried. The socket cannot give it back, so a transient refusal must not
 /// lose it.
@@ -408,6 +415,14 @@ mod tests {
         assert_eq!(refused[Refusal::Pack as usize], 1);
         assert_eq!(refused.iter().sum::<u64>(), 1);
         assert_eq!(Refusal::ALL.iter().enumerate().filter(|(i, r)| **r as usize == *i).count(), REASONS);
+    }
+
+    #[test]
+    fn a_native_udp_forward_runs_at_the_room_session_period() {
+        assert_eq!(forward_period_ms(false, false), 100);
+        assert_eq!(forward_period_ms(true, false), 5);
+        assert_eq!(forward_period_ms(false, true), 5);
+        assert_eq!(forward_period_ms(true, true), 5);
     }
 
     #[test]

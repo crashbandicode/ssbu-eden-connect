@@ -651,11 +651,9 @@ extern "C" fn worker(_: *mut libc::c_void) {
             let (reliable_peak_charge,reliable_refusals)=session.as_ref().map_or((0,0),Session::backlog);
             event(&format!("station reliable_peak_charge={reliable_peak_charge} reliable_refusals={reliable_refusals} epoch={epoch} observed={verb:?} value={value} proxy_tx_queued={} proxy_rx={} heap_allocations={other} rust_heap_peak_bytes={peak}",counts[0],counts[1]));
         });
-        std::thread::sleep(Duration::from_millis(if session.is_some() {
-            5
-        } else {
-            100
-        }));
+        std::thread::sleep(Duration::from_millis(
+            crate::outbox::forward_period_ms(session.is_some(), editor.forwarding()),
+        ));
     }
 }
 

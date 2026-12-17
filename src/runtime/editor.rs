@@ -301,6 +301,11 @@ impl Editor {
         }
     }
 
+    /// True while a native Online visit forwards datagrams on this loop.
+    pub(super) fn forwarding(&self) -> bool {
+        self.online.as_ref().is_some_and(super::quickplay::Entry::forwarding)
+    }
+
     pub(super) fn service(&mut self, scratch: &mut [u8], dispatch: impl FnOnce(Command<'_>,Profile)) {
         super::quickplay::save_view::settle();
         self.trial.service(scratch);

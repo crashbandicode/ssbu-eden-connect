@@ -368,6 +368,9 @@ impl<P: EntryProvider> Entry<P> {
 
     pub(super) fn owner(&self) -> u64 { self.key }
 
+    /// True while this visit forwards native datagrams.
+    pub(super) fn forwarding(&self) -> bool { self.udp.is_some() }
+
     pub(super) fn for_generation(&self, generation: u32) -> bool {
         self.key == P::PROFILE.key(generation) && preparing_service(self.key) == Some(self.bound)
     }
