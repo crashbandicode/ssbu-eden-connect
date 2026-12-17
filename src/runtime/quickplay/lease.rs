@@ -93,23 +93,20 @@ impl Lease {
         self.scope.current().map(|_| ())
     }
 
-    pub(super) fn drain(&mut self, mut delivery: impl FnMut(Route, &[u8])) {
+    /// Frames are consumed only when delivered or refused; a Retry keeps the
+    /// head queued within the [`outbox::HeadRetry`] bound.
+    pub(super) fn drain(&mut self, counts: &outbox::Counts, delivery: impl FnMut(Route, &[u8]) -> outbox::Offer) {
         let scope = &self.scope;
-        for _ in 0..BATCH {
-            if !scope.data_ready()
-                || self
-                    .incoming
-                    .next_with(scope.tag.session, scope.tag.generation, |route, bytes| {
-                        if scope.data_ready() {
-                            delivery(route, bytes);
-                        }
-                        Some(0)
-                    })
-                    .is_none()
-            {
-                break;
-            }
-        }
+        self.incoming.drain(
+            BATCH,
+            scope.tag.session,
+            scope.tag.generation,
+            &mut self.retry,
+            counts,
+            || scope.data_ready(),
+            delivery,
+            std::thread::yield_now,
+        );
     }
 
 }

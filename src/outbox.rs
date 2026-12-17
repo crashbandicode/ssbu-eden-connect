@@ -73,6 +73,142 @@ impl Reader{
         }
         None
     }
+    /// Offer the next frame without giving it up on a transient refusal.
+    /// The frame is consumed unless `deliver` answers [`Offer::Retry`]; a frame
+    /// from another session or generation is consumed as [`Offer::Stale`].
+    pub fn offer(&mut self,epoch:u64,generation:u64,deliver:impl FnOnce(Route,&[u8])->Offer)->Option<Offer>{
+        for pool in self.pools.iter() {
+            if let Some(index)=pool.frames.iter().position(|s|s.sequence.load(Ordering::Acquire)==self.next){
+                let slot=&pool.frames[index];
+                // The reader owns this slot until it releases the free bit.
+                let f=unsafe{(*slot.frame.get()).unwrap()};
+                let bytes=unsafe{&*pool.buffers[index].get()};
+                let result=if (f.tag.session,f.tag.generation)==(epoch,generation){deliver(f.route,&bytes[..f.len])}else{Offer::Refused(Refusal::Stale)};
+                if result!=Offer::Retry{
+                    unsafe{*slot.frame.get()=None};
+                    slot.sequence.store(0,Ordering::Relaxed);pool.release(index);self.next+=1;
+                }
+                return Some(result);
+            }
+        }
+        None
+    }
+    /// Give up the next frame unread. Returns false when the queue is empty.
+    pub fn discard_head(&mut self)->bool{
+        self.next_with(0,0,|_,_|None).is_some()
+    }
+    /// Deliver up to `batch` frames in order. A frame is consumed only when
+    /// delivered or refused. On Retry the batch stops with the frame still at
+    /// the head; [`HeadRetry`] bounds how long it may stay there. `ready` is
+    /// checked before each try: when it fails between tries the frame stays
+    /// queued, and when it fails at delivery the frame is refused as NotReady.
+    #[allow(clippy::too_many_arguments)]
+    pub fn drain(&mut self,batch:usize,epoch:u64,generation:u64,retry:&mut HeadRetry,counts:&Counts,
+        ready:impl Fn()->bool,mut deliver:impl FnMut(Route,&[u8])->Offer,mut pause:impl FnMut()){
+        for _ in 0..batch{
+            let mut outcome=None;
+            for attempt in 0..HeadRetry::ATTEMPTS{
+                if attempt>0{pause();}
+                if !ready(){return;}
+                outcome=self.offer(epoch,generation,|r,b|if ready(){deliver(r,b)}else{Offer::Refused(Refusal::NotReady)});
+                if outcome!=Some(Offer::Retry){break;}
+                counts.record(Offer::Retry);
+            }
+            match outcome{
+                None=>return,
+                Some(Offer::Retry)=>{
+                    if retry.retry_pass()&&self.discard_head(){counts.record(Offer::Refused(Refusal::Expired));}
+                    return;
+                }
+                Some(done)=>{retry.settled();counts.record(done);}
+            }
+        }
+    }
+}
+
+/// Why a queued datagram was given up. Each reason has its own counter.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Refusal {
+    /// The visit stopped accepting data while the frame was offered.
+    NotReady,
+    /// The plugin's socket state is poisoned.
+    Poisoned,
+    /// No active publication for this visit, or the address is not ours.
+    Inactive,
+    /// No native socket of this visit is bound to the destination port.
+    NoSlot,
+    /// The socket has no datagram ticket under the bound service.
+    NoTicket,
+    /// The park registry refused the ticket for a reason other than Busy.
+    Registry,
+    /// The payload does not fit the loopback packet.
+    Pack,
+    /// The loopback write failed with an error other than WouldBlock.
+    Write,
+    /// The frame belongs to an earlier session or generation.
+    Stale,
+    /// The frame stayed on Retry past the [`HeadRetry`] bound.
+    Expired,
+}
+impl Refusal{
+    pub const ALL:[Refusal;10]=[Refusal::NotReady,Refusal::Poisoned,Refusal::Inactive,Refusal::NoSlot,Refusal::NoTicket,
+        Refusal::Registry,Refusal::Pack,Refusal::Write,Refusal::Stale,Refusal::Expired];
+    pub fn name(self)->&'static str{
+        match self{Refusal::NotReady=>"not_ready",Refusal::Poisoned=>"poisoned",Refusal::Inactive=>"inactive",
+            Refusal::NoSlot=>"no_slot",Refusal::NoTicket=>"no_ticket",Refusal::Registry=>"registry",Refusal::Pack=>"pack",
+            Refusal::Write=>"write",Refusal::Stale=>"stale",Refusal::Expired=>"expired"}
+    }
+}
+
+/// Outcome of offering one queued datagram to its local destination.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Offer {
+    /// Written to the destination socket; the frame is consumed.
+    Delivered,
+    /// Permanently undeliverable; the frame is consumed.
+    Refused(Refusal),
+    /// Lock contention or a full socket; the frame stays at the head.
+    Retry,
+}
+
+/// Bound on how long one head frame may hold the queue on [`Offer::Retry`].
+/// Each drain pass tries the head at most [`HeadRetry::ATTEMPTS`] times,
+/// pausing between tries, and a head that ends [`HeadRetry::PASSES`] passes
+/// on Retry is dropped and counted as [`Refusal::Expired`].
+#[derive(Default)]
+pub struct HeadRetry{passes:u8}
+impl HeadRetry{
+    pub const ATTEMPTS:usize=8;
+    pub const PASSES:u8=2;
+    /// Record a pass that ended on Retry. True when the head must now be dropped.
+    pub fn retry_pass(&mut self)->bool{
+        self.passes+=1;
+        if self.passes>=Self::PASSES{self.passes=0;true}else{false}
+    }
+    /// The head was consumed; the next frame starts a fresh budget.
+    pub fn settled(&mut self){self.passes=0;}
+}
+
+/// Delivery counters: delivered, retry attempts, and one per [`Refusal`].
+pub struct Counts{delivered:AtomicU64,retried:AtomicU64,refused:[AtomicU64;10]}
+impl Counts{
+    #[allow(clippy::new_without_default)]
+    pub const fn new()->Self{
+        Self{delivered:AtomicU64::new(0),retried:AtomicU64::new(0),refused:[const{AtomicU64::new(0)};10]}
+    }
+    pub fn record(&self,offer:Offer){
+        let counter=match offer{
+            Offer::Delivered=>&self.delivered,
+            Offer::Retry=>&self.retried,
+            Offer::Refused(reason)=>&self.refused[reason as usize],
+        };
+        counter.fetch_add(1,Ordering::Relaxed);
+    }
+    /// Read and reset: (delivered, retried, refused per [`Refusal::ALL`]).
+    pub fn take(&self)->(u64,u64,[u64;10]){
+        (self.delivered.swap(0,Ordering::Relaxed),self.retried.swap(0,Ordering::Relaxed),
+            std::array::from_fn(|i|self.refused[i].swap(0,Ordering::Relaxed)))
+    }
 }
 
 #[cfg(test)]
@@ -123,5 +259,98 @@ mod tests {
             .unwrap()
             .is_some());
         assert!(writer.send(replacement, route, &big));
+    }
+
+    #[test]
+    fn retry_keeps_the_head_in_order_and_other_outcomes_consume_it() {
+        let (writer, mut reader) = channel();
+        let mut plane = Plane::default();
+        let tag = plane.open(1, 2).unwrap();
+        let route = Route {
+            from: "192.168.1.2:12345".parse().unwrap(),
+            to: "192.168.1.1:12345".parse().unwrap(),
+            broadcast: false,
+        };
+        for i in 0..4u8 {
+            assert!(writer.send(tag, route, &[i; 16]));
+        }
+        let mut seen = Vec::new();
+        assert_eq!(reader.offer(tag.session, tag.generation, |_, b| { seen.push(b[0]); Offer::Retry }), Some(Offer::Retry));
+        assert_eq!(reader.offer(tag.session, tag.generation, |_, b| { seen.push(b[0]); Offer::Delivered }), Some(Offer::Delivered));
+        assert_eq!(
+            reader.offer(tag.session, tag.generation, |_, b| { seen.push(b[0]); Offer::Refused(Refusal::NoSlot) }),
+            Some(Offer::Refused(Refusal::NoSlot))
+        );
+        assert!(reader.discard_head());
+        assert_eq!(
+            reader.offer(tag.session + 1, tag.generation, |_, _| unreachable!()),
+            Some(Offer::Refused(Refusal::Stale))
+        );
+        assert_eq!(seen, [0, 0, 1]);
+        assert_eq!(reader.offer(tag.session, tag.generation, |_, _| unreachable!()), None);
+        assert!(!reader.discard_head());
+        // Every slot came back: the small pool fills again in full.
+        for _ in 0..256 {
+            assert!(writer.send(tag, route, &[7; 16]));
+        }
+    }
+
+    #[test]
+    fn drain_stops_on_retry_keeps_order_and_expires_a_pinned_head() {
+        let (writer, mut reader) = channel();
+        let mut plane = Plane::default();
+        let tag = plane.open(1, 2).unwrap();
+        let route = Route {
+            from: "192.168.1.2:12345".parse().unwrap(),
+            to: "192.168.1.1:12345".parse().unwrap(),
+            broadcast: false,
+        };
+        for i in 0..4u8 {
+            assert!(writer.send(tag, route, &[i; 16]));
+        }
+        let counts = Counts::new();
+        let mut retry = HeadRetry::default();
+        let (s, g) = (tag.session, tag.generation);
+        // Contention clears on the third try of frame 0: no loss, no reorder.
+        let (mut tries, mut pauses, mut got) = (0, 0, Vec::new());
+        reader.drain(2, s, g, &mut retry, &counts, || true, |_, b| {
+            tries += 1;
+            if b[0] == 0 && tries < 3 { Offer::Retry } else { got.push(b[0]); Offer::Delivered }
+        }, || pauses += 1);
+        assert_eq!((got.as_slice(), pauses), (&[0u8, 1][..], 2));
+        let (delivered, retried, refused) = counts.take();
+        assert_eq!((delivered, retried, refused), (2, 2, [0; 10]));
+        // Frame 2 stays on Retry: the first pass keeps it, the PASSES-th drops it.
+        for pass in 1..=HeadRetry::PASSES {
+            let mut offered = 0;
+            reader.drain(16, s, g, &mut retry, &counts, || true, |_, b| { assert_eq!(b[0], 2); offered += 1; Offer::Retry }, || ());
+            assert_eq!(offered, HeadRetry::ATTEMPTS);
+            let (_, retried, refused) = counts.take();
+            assert_eq!(retried, HeadRetry::ATTEMPTS as u64);
+            assert_eq!(refused[Refusal::Expired as usize], u64::from(pass == HeadRetry::PASSES));
+        }
+        // Not ready before the first try: nothing is consumed or counted.
+        reader.drain(16, s, g, &mut retry, &counts, || false, |_, _| unreachable!(), || ());
+        assert_eq!(counts.take(), (0, 0, [0; 10]));
+        // Frame 3 is next, and a refusal is counted under its own reason.
+        reader.drain(16, s, g, &mut retry, &counts, || true, |_, b| { assert_eq!(b[0], 3); Offer::Refused(Refusal::Pack) }, || ());
+        let (_, _, refused) = counts.take();
+        assert_eq!(refused[Refusal::Pack as usize], 1);
+        assert_eq!(refused.iter().sum::<u64>(), 1);
+        assert_eq!(Refusal::ALL.iter().enumerate().filter(|(i, r)| **r as usize == *i).count(), 10);
+    }
+
+    #[test]
+    fn head_retry_expires_after_the_pass_bound_and_resets_on_settle() {
+        let mut retry = HeadRetry::default();
+        for _ in 1..HeadRetry::PASSES {
+            assert!(!retry.retry_pass());
+        }
+        assert!(retry.retry_pass());
+        assert!(!retry.retry_pass() || HeadRetry::PASSES == 1);
+        retry.settled();
+        for _ in 1..HeadRetry::PASSES {
+            assert!(!retry.retry_pass());
+        }
     }
 }

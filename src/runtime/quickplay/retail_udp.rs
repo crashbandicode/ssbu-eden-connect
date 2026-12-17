@@ -4,8 +4,9 @@ use super::{account::Scope, native_scope, BoundService, BoundUdp, ServiceId, Ser
 use crate::{
     https::Visit,
     imports::{self, Import},
+    outbox::{Counts, Offer, Refusal},
     proxy::Route,
-    relay::{park_transport::{Handle, IoPermit, Ticket, REGISTRY}, MAX_PAYLOAD},
+    relay::{park_transport::{Error as RegistryError, Handle, IoPermit, Ticket, REGISTRY}, MAX_PAYLOAD},
 };
 use skyline::{
     hooks::{getRegionAddress, Region},
@@ -17,10 +18,14 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddrV4},
     sync::{
-        Mutex, OnceLock,
+        Mutex, OnceLock, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
 };
+
+/// Relay-to-native delivery counters for the current Forward; reported and
+/// reset when it drops.
+pub(super) static DELIVERY: Counts = Counts::new();
 
 type Address = libc::sockaddr_in;
 type Open = unsafe extern "C" fn(i32, i32, i32) -> i32;
@@ -929,11 +934,19 @@ impl Forward {
         })
     }
 
-    pub(super) fn deliver(&mut self, route: Route, payload: &[u8]) {
+    /// Runs on the editor thread. STATE and then the registry are both only
+    /// try-locked, so this path cannot wait on a game hook in either order
+    /// (the open hook takes the registry before STATE). Contention on either
+    /// is a Retry rather than a loss.
+    pub(super) fn deliver(&mut self, route: Route, payload: &[u8]) -> Offer {
         let visit = self.publication.visit;
-        let Ok(state) = STATE.try_lock() else { return };
+        let state = match STATE.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::WouldBlock) => return Offer::Retry,
+            Err(TryLockError::Poisoned(_)) => return Offer::Refused(Refusal::Poisoned),
+        };
         if state.active(visit, Scope::Internal(visit)).is_none() || *route.to.ip() != self.publication.address {
-            return;
+            return Offer::Refused(Refusal::Inactive);
         }
         let Some(owner) = state
             .slots
@@ -941,16 +954,24 @@ impl Forward {
             .flatten()
             .find(|owner| owner.visit == visit && owner.port == route.to.port())
         else {
-            return;
+            return Offer::Refused(Refusal::NoSlot);
         };
         let Some(ticket) = state.datagram_ticket(owner.fd)
-            .filter(|ticket| ticket.owner() == self.publication.bound) else { return };
-        let Ok(_permit) = REGISTRY.io(ticket) else { return };
+            .filter(|ticket| ticket.owner() == self.publication.bound) else { return Offer::Refused(Refusal::NoTicket) };
+        let _permit = match REGISTRY.io(ticket) {
+            Ok(permit) => permit,
+            Err(RegistryError::Busy) => return Offer::Retry,
+            Err(_) => return Offer::Refused(Refusal::Registry),
+        };
         let Some(n) = pack(&mut self.packet, owner.serial, route.from, payload) else {
-            return;
+            return Offer::Refused(Refusal::Pack);
         };
         let destination = SocketAddrV4::new(Ipv4Addr::LOCALHOST, owner.port);
-        let _ = self.socket.write(destination, &self.packet[..n]);
+        match self.socket.write(destination, &self.packet[..n]) {
+            Ok(_) => Offer::Delivered,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => Offer::Retry,
+            Err(_) => Offer::Refused(Refusal::Write),
+        }
     }
 
     pub(super) fn service(
@@ -1011,5 +1032,11 @@ impl Drop for Forward {
                 state.packet = None;
             }
         }
+        let (delivered, retried, refused) = DELIVERY.take();
+        let mut line = format!("Online UDP delivery: delivered={delivered} retried={retried}");
+        for (reason, count) in Refusal::ALL.iter().zip(refused) {
+            line.push_str(&format!(" {}={count}", reason.name()));
+        }
+        super::super::event(&line);
     }
 }

@@ -61,6 +61,7 @@ pub(super) trait Protocol: Send + 'static {
 pub(super) struct Lease<S: VisitScope> {
     pub(super) scope: Arc<S>,
     pub(super) incoming: outbox::Reader,
+    pub(super) retry: outbox::HeadRetry,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -76,7 +77,7 @@ impl<S: VisitScope> Lease<S> {
                     route.failed(reason);
                 }
             }))?;
-        Ok(Self { scope, incoming, worker: Some(worker) })
+        Ok(Self { scope, incoming, retry: outbox::HeadRetry::default(), worker: Some(worker) })
     }
 
     pub(super) fn stop(&mut self) {

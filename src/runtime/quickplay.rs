@@ -430,7 +430,7 @@ impl<P: EntryProvider> Entry<P> {
             forward.service(relay, || (current(), self.start.elapsed().as_millis() as u64))?;
         }
         if let Some(forward) = &mut self.udp {
-            lease.drain(|route, bytes| forward.deliver(route, bytes));
+            lease.drain(&retail_udp::DELIVERY, |route, bytes| forward.deliver(route, bytes));
             let now = self.start.elapsed().as_millis() as u64;
             forward.service(|route, bytes| {
                 relay.send(current(), now, route, bytes, scratch, |to, packet| {
