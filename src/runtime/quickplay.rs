@@ -430,15 +430,24 @@ impl<P: EntryProvider> Entry<P> {
             forward.service(relay, || (current(), self.start.elapsed().as_millis() as u64))?;
         }
         if let Some(forward) = &mut self.udp {
-            lease.drain(&retail_udp::DELIVERY, |route, bytes| forward.deliver(route, bytes));
+            let delivery = forward.delivery();
+            lease.drain(&delivery, |route, bytes| forward.deliver(route, bytes));
             let now = self.start.elapsed().as_millis() as u64;
             forward.service(|route, bytes| {
+                // The relay retires on a send error, so a full outer socket
+                // is reported beside the result and the datagram is kept.
+                let mut blocked = false;
                 relay.send(current(), now, route, bytes, scratch, |to, packet| {
                     if !lease.accepts_data(to) {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
-                    socket.write_packet(to, packet)
-                })
+                    match socket.write_unlogged(to, packet)? {
+                        0 => { blocked = true; Ok(()) }
+                        n if n == packet.len() => Ok(()),
+                        _ => Err(io::ErrorKind::WriteZero.into()),
+                    }
+                })?;
+                Ok(if blocked { crate::outbox::Offer::Retry } else { crate::outbox::Offer::Delivered })
             })?;
         }
         Ok(None)

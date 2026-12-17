@@ -4,7 +4,7 @@ use super::{account::Scope, native_scope, BoundService, BoundUdp, ServiceId, Ser
 use crate::{
     https::Visit,
     imports::{self, Import},
-    outbox::{Counts, Offer, Refusal},
+    outbox::{Counts, Held, Offer, Refusal},
     proxy::Route,
     relay::{park_transport::{Error as RegistryError, Handle, IoPermit, Ticket, REGISTRY}, MAX_PAYLOAD},
 };
@@ -18,14 +18,10 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddrV4},
     sync::{
-        Mutex, OnceLock, TryLockError,
+        Arc, Mutex, OnceLock, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
 };
-
-/// Relay-to-native delivery counters for the current Forward; reported and
-/// reset when it drops.
-pub(super) static DELIVERY: Counts = Counts::new();
 
 type Address = libc::sockaddr_in;
 type Open = unsafe extern "C" fn(i32, i32, i32) -> i32;
@@ -902,7 +898,14 @@ pub(super) fn install() -> bool {
 pub(in crate::runtime) struct Forward {
     socket: BoundUdp,
     publication: Publication,
+    // Scratch for relay-to-native packing.
     packet: Box<[u8]>,
+    // The native-to-relay datagram last read, kept across passes while held.
+    outgoing: Box<[u8]>,
+    held: Held<SocketAddrV4>,
+    // Per-visit counters, reported when this Forward drops.
+    delivery: Arc<Counts>,
+    forwarding: Counts,
 }
 
 impl Forward {
@@ -931,6 +934,10 @@ impl Forward {
             socket,
             publication,
             packet: vec![0; BUFFER].into_boxed_slice(),
+            outgoing: vec![0; BUFFER].into_boxed_slice(),
+            held: Held::new(),
+            delivery: Arc::new(Counts::new()),
+            forwarding: Counts::new(),
         })
     }
 
@@ -970,51 +977,86 @@ impl Forward {
         Offer::from_loopback_write(self.socket.write_unlogged(destination, &self.packet[..n]), n)
     }
 
+    /// Counters for [`Forward::deliver`]; the caller's drain records into them.
+    pub(super) fn delivery(&self) -> Arc<Counts> {
+        Arc::clone(&self.delivery)
+    }
+
+    /// Native-to-relay direction, on the editor thread. A datagram read from
+    /// the forward socket cannot be put back, so it is kept in `outgoing`
+    /// while STATE, the registry or the outer socket is busy and is sent
+    /// first on the next pass. Every other outcome is counted by reason.
+    /// `send` answers Retry when the outer socket would block and
+    /// InvalidInput when the relay refuses the route.
     pub(super) fn service(
         &mut self,
-        mut send: impl FnMut(Route, &[u8]) -> io::Result<()>,
+        mut send: impl FnMut(Route, &[u8]) -> io::Result<Offer>,
     ) -> io::Result<()> {
         let visit = self.publication.visit;
-        for _ in 0..16 {
-            if !owns(visit) {
-                break;
-            }
-            let Some((source, len)) = self.socket.read(&mut self.packet)? else {
-                break;
-            };
-            if *source.ip() != Ipv4Addr::LOCALHOST {
-                continue;
-            }
-            let Some((serial, to, payload)) = unpack(&self.packet[..len]) else {
-                continue;
-            };
-            let Ok(state) = STATE.try_lock() else {
-                continue;
-            };
-            if state.active(visit, Scope::Internal(visit)).is_none() { continue; }
-            let Some(owner) = state.slots.iter().flatten().find(|owner| {
-                owner.visit == visit && owner.serial == serial && owner.port == source.port()
-            }) else { continue };
-            let Some(ticket) = state.datagram_ticket(owner.fd)
-                .filter(|ticket| ticket.owner() == self.publication.bound) else { continue };
-            let Ok(_permit) = REGISTRY.io(ticket) else { continue };
-            drop(state);
-            let route = Route {
-                from: SocketAddrV4::new(self.publication.address, source.port()),
-                to,
-                broadcast: false,
-            };
-            if !owns(visit) {
-                break;
-            }
-            match send(route, payload) {
-                Ok(()) => (),
-                Err(err) if err.kind() == io::ErrorKind::InvalidInput => (),
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
+        let publication = self.publication;
+        let socket = &self.socket;
+        let outgoing = std::cell::RefCell::new(&mut self.outgoing[..]);
+        self.held.pump(
+            16,
+            &self.forwarding,
+            || {
+                if !owns(visit) { return Ok(None); }
+                socket.read(&mut outgoing.borrow_mut()[..])
+            },
+            |source: SocketAddrV4, len| {
+                let outgoing = outgoing.borrow();
+                if *source.ip() != Ipv4Addr::LOCALHOST {
+                    return Ok(Offer::Refused(Refusal::Foreign));
+                }
+                let Some((serial, to, payload)) = unpack(&outgoing[..len]) else {
+                    return Ok(Offer::Refused(Refusal::Foreign));
+                };
+                let state = match STATE.try_lock() {
+                    Ok(state) => state,
+                    Err(TryLockError::WouldBlock) => return Ok(Offer::Retry),
+                    Err(TryLockError::Poisoned(_)) => return Ok(Offer::Refused(Refusal::Poisoned)),
+                };
+                if state.active(visit, Scope::Internal(visit)).is_none() {
+                    return Ok(Offer::Refused(Refusal::Inactive));
+                }
+                let Some(owner) = state.slots.iter().flatten().find(|owner| {
+                    owner.visit == visit && owner.serial == serial && owner.port == source.port()
+                }) else { return Ok(Offer::Refused(Refusal::NoSlot)) };
+                let Some(ticket) = state.datagram_ticket(owner.fd)
+                    .filter(|ticket| ticket.owner() == publication.bound)
+                    else { return Ok(Offer::Refused(Refusal::NoTicket)) };
+                let _permit = match REGISTRY.io(ticket) {
+                    Ok(permit) => permit,
+                    Err(RegistryError::Busy) => return Ok(Offer::Retry),
+                    Err(_) => return Ok(Offer::Refused(Refusal::Registry)),
+                };
+                drop(state);
+                let route = Route {
+                    from: SocketAddrV4::new(publication.address, source.port()),
+                    to,
+                    broadcast: false,
+                };
+                if !owns(visit) {
+                    return Ok(Offer::Refused(Refusal::NotReady));
+                }
+                match send(route, payload) {
+                    Ok(offer) => Ok(offer),
+                    Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(Offer::Refused(Refusal::Denied)),
+                    Err(err) => Err(err),
+                }
+            },
+            std::thread::yield_now,
+        )
     }
+}
+
+fn report(direction: &str, counts: &Counts) {
+    let (delivered, retried, refused) = counts.take();
+    let mut line = format!("Online UDP {direction}: delivered={delivered} retried={retried}");
+    for (reason, count) in Refusal::ALL.iter().zip(refused) {
+        line.push_str(&format!(" {reason:?}={count}"));
+    }
+    super::super::event(&line);
 }
 
 impl Drop for Forward {
@@ -1028,11 +1070,7 @@ impl Drop for Forward {
                 state.packet = None;
             }
         }
-        let (delivered, retried, refused) = DELIVERY.take();
-        let mut line = format!("Online UDP delivery: delivered={delivered} retried={retried}");
-        for (reason, count) in Refusal::ALL.iter().zip(refused) {
-            line.push_str(&format!(" {reason:?}={count}"));
-        }
-        super::super::event(&line);
+        report("delivery", &self.delivery);
+        report("forward", &self.forwarding);
     }
 }

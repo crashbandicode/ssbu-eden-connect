@@ -152,10 +152,17 @@ pub enum Refusal {
     Stale,
     /// The frame stayed on Retry past the [`HeadRetry`] bound.
     Expired,
+    /// A datagram on the forward socket that no native socket of ours packed.
+    Foreign,
+    /// The relay refused the route: source, port, broadcast, or a
+    /// destination that is neither a native service nor on the roster.
+    Denied,
 }
+/// Number of [`Refusal`] reasons; each has one counter.
+pub const REASONS:usize=12;
 impl Refusal{
-    pub const ALL:[Refusal;10]=[Refusal::NotReady,Refusal::Poisoned,Refusal::Inactive,Refusal::NoSlot,Refusal::NoTicket,
-        Refusal::Registry,Refusal::Pack,Refusal::Write,Refusal::Stale,Refusal::Expired];
+    pub const ALL:[Refusal;REASONS]=[Refusal::NotReady,Refusal::Poisoned,Refusal::Inactive,Refusal::NoSlot,Refusal::NoTicket,
+        Refusal::Registry,Refusal::Pack,Refusal::Write,Refusal::Stale,Refusal::Expired,Refusal::Foreign,Refusal::Denied];
 }
 
 /// Outcome of offering one queued datagram to its local destination.
@@ -202,12 +209,54 @@ impl HeadRetry{
     fn settled(&mut self){self.attempts=0;}
 }
 
+/// One datagram already read from a socket, kept while its hand-off is
+/// retried. The socket cannot give it back, so a transient refusal must not
+/// lose it.
+pub struct Held<A>{frame:Option<(A,usize)>,retry:HeadRetry}
+impl<A:Copy> Held<A>{
+    #[allow(clippy::new_without_default)]
+    pub fn new()->Self{Self{frame:None,retry:HeadRetry::default()}}
+    /// Hand off up to `batch` datagrams in order: the kept one first, then
+    /// what `read` returns. A datagram is given up only when `offer` delivers
+    /// or refuses it. On Retry it is kept and the batch stops, within the
+    /// same [`HeadRetry`] bound as [`Reader::drain`]. An error from `read` or
+    /// `offer` ends the batch and is returned.
+    pub fn pump<E>(&mut self,batch:usize,counts:&Counts,mut read:impl FnMut()->Result<Option<(A,usize)>,E>,
+        mut offer:impl FnMut(A,usize)->Result<Offer,E>,mut pause:impl FnMut())->Result<(),E>{
+        for _ in 0..batch{
+            let frame=match self.frame.take(){
+                Some(frame)=>frame,
+                None=>match read()?{Some(frame)=>frame,None=>return Ok(())},
+            };
+            let mut outcome=Offer::Retry;
+            for attempt in 0..HeadRetry::ATTEMPTS{
+                if attempt>0{pause();}
+                outcome=offer(frame.0,frame.1)?;
+                if outcome!=Offer::Retry{break;}
+                counts.record(Offer::Retry);
+                if self.retry.exhausted_after_retry(){
+                    outcome=Offer::Refused(Refusal::Expired);
+                    break;
+                }
+            }
+            if outcome==Offer::Retry{
+                self.frame=Some(frame);
+                return Ok(());
+            }
+            self.retry.settled();
+            counts.record(outcome);
+        }
+        Ok(())
+    }
+    pub fn holding(&self)->bool{self.frame.is_some()}
+}
+
 /// Delivery counters: delivered, retry attempts, and one per [`Refusal`].
-pub struct Counts{delivered:AtomicU64,retried:AtomicU64,refused:[AtomicU64;10]}
+pub struct Counts{delivered:AtomicU64,retried:AtomicU64,refused:[AtomicU64;REASONS]}
 impl Counts{
     #[allow(clippy::new_without_default)]
     pub const fn new()->Self{
-        Self{delivered:AtomicU64::new(0),retried:AtomicU64::new(0),refused:[const{AtomicU64::new(0)};10]}
+        Self{delivered:AtomicU64::new(0),retried:AtomicU64::new(0),refused:[const{AtomicU64::new(0)};REASONS]}
     }
     pub fn record(&self,offer:Offer){
         let counter=match offer{
@@ -218,7 +267,7 @@ impl Counts{
         counter.fetch_add(1,Ordering::Relaxed);
     }
     /// Read and reset: (delivered, retried, refused per [`Refusal::ALL`]).
-    pub fn take(&self)->(u64,u64,[u64;10]){
+    pub fn take(&self)->(u64,u64,[u64;REASONS]){
         (self.delivered.swap(0,Ordering::Relaxed),self.retried.swap(0,Ordering::Relaxed),
             std::array::from_fn(|i|self.refused[i].swap(0,Ordering::Relaxed)))
     }
@@ -332,7 +381,7 @@ mod tests {
         }, || pauses += 1);
         assert_eq!((got.as_slice(), pauses), (&[0u8, 1][..], 2));
         let (delivered, retried, refused) = counts.take();
-        assert_eq!((delivered, retried, refused), (2, 2, [0; 10]));
+        assert_eq!((delivered, retried, refused), (2, 2, [0; REASONS]));
         // Frame 2 stays on Retry: the first pass keeps it, the PASSES-th drops it.
         for pass in 1..=HeadRetry::PASSES {
             let mut offered = 0;
@@ -344,13 +393,57 @@ mod tests {
         }
         // Not ready before the first try: nothing is consumed or counted.
         reader.drain(16, s, g, &mut retry, &counts, || false, |_, _| unreachable!(), || ());
-        assert_eq!(counts.take(), (0, 0, [0; 10]));
+        assert_eq!(counts.take(), (0, 0, [0; REASONS]));
         // Frame 3 is next, and a refusal is counted under its own reason.
         reader.drain(16, s, g, &mut retry, &counts, || true, |_, b| { assert_eq!(b[0], 3); Offer::Refused(Refusal::Pack) }, || ());
         let (_, _, refused) = counts.take();
         assert_eq!(refused[Refusal::Pack as usize], 1);
         assert_eq!(refused.iter().sum::<u64>(), 1);
-        assert_eq!(Refusal::ALL.iter().enumerate().filter(|(i, r)| **r as usize == *i).count(), 10);
+        assert_eq!(Refusal::ALL.iter().enumerate().filter(|(i, r)| **r as usize == *i).count(), REASONS);
+    }
+
+    #[test]
+    fn a_read_datagram_is_kept_on_retry_and_sent_first_on_the_next_pass() {
+        let counts = Counts::new();
+        let mut held = Held::<u8>::new();
+        let mut source = vec![(3u8, 30usize), (2, 20), (1, 10)];
+        let mut sent = Vec::new();
+        // Contention on datagram 1 lasts the whole first pass: nothing else is read.
+        let mut reads = 0;
+        held.pump(16, &counts, || { reads += 1; Ok::<_, ()>(source.pop()) }, |_, _| Ok(Offer::Retry), || ()).unwrap();
+        assert!(held.holding());
+        assert_eq!((reads, source.len()), (1, 2));
+        // It clears: the kept datagram goes first, then the rest in order.
+        held.pump(16, &counts, || Ok::<_, ()>(source.pop()), |from, len| { sent.push((from, len)); Ok(Offer::Delivered) }, || ()).unwrap();
+        assert_eq!(sent, [(1, 10), (2, 20), (3, 30)]);
+        assert!(!held.holding());
+        let (delivered, retried, refused) = counts.take();
+        assert_eq!((delivered, retried, refused), (3, HeadRetry::ATTEMPTS as u64, [0; REASONS]));
+    }
+
+    #[test]
+    fn a_kept_datagram_expires_at_the_head_bound_and_refusals_are_counted_by_reason() {
+        let counts = Counts::new();
+        let mut held = Held::<u8>::new();
+        let mut source = vec![(2u8, 20usize), (1, 10)];
+        let mut pauses = 0;
+        for pass in 1..=HeadRetry::PASSES {
+            held.pump(1, &counts, || Ok::<_, ()>(source.pop()), |from, _| { assert_eq!(from, 1); Ok(Offer::Retry) }, || pauses += 1).unwrap();
+            assert_eq!(held.holding(), pass != HeadRetry::PASSES);
+        }
+        let (delivered, retried, refused) = counts.take();
+        assert_eq!((delivered, retried), (0, (HeadRetry::ATTEMPTS * usize::from(HeadRetry::PASSES)) as u64));
+        assert_eq!(refused[Refusal::Expired as usize], 1);
+        assert_eq!(pauses, (HeadRetry::ATTEMPTS - 1) * usize::from(HeadRetry::PASSES));
+        // The next datagram starts with a fresh budget and its refusal has its own counter.
+        held.pump(4, &counts, || Ok::<_, ()>(source.pop()), |from, _| { assert_eq!(from, 2); Ok(Offer::Refused(Refusal::Denied)) }, || ()).unwrap();
+        let (_, retried, refused) = counts.take();
+        assert_eq!((retried, refused[Refusal::Denied as usize], refused.iter().sum::<u64>()), (0, 1, 1));
+        // An error ends the batch and is returned to the caller.
+        let mut one = vec![(9u8, 1usize)];
+        assert_eq!(held.pump(4, &counts, || Ok(one.pop()), |_, _| Err("closed"), || ()), Err("closed"));
+        assert_eq!(held.pump(4, &counts, || Err::<Option<(u8, usize)>, _>("read"), |_, _| unreachable!(), || ()), Err("read"));
+        assert_eq!(counts.take(), (0, 0, [0; REASONS]));
     }
 
     #[test]
