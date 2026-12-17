@@ -75,6 +75,7 @@ impl StockHistory {
     pub(super) const fn new() -> Self {
         Self { endpoint: std::sync::Mutex::new(None), phase: std::sync::atomic::AtomicU8::new(Self::COLLECTING) }
     }
+    #[cfg(target_os = "switch")]
     pub(super) fn warm(&self) {
         drop(self.endpoint.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
     }
@@ -587,8 +588,10 @@ mod tests {
     fn boot_publication_is_only_the_settled_main_reference() {
         let history = super::StockHistory::new();
         history.publication(Some(MAIN_ENDPOINT));
+        assert!(history.collecting());
         assert!(!history.unopened());
         history.freeze();
+        assert!(!history.collecting());
         history.publication(Some(MAIN_ENDPOINT));
         assert!(super::transport_retired(Some(&history), false, false));
         assert!(!super::transport_retired(None, true, false));
