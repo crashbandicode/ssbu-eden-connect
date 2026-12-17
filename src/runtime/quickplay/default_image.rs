@@ -11,13 +11,10 @@ pub(super) fn initialize(
     service: crate::relay::quickplay::service::ServiceId,
     image: &mut [u8],
 ) -> io::Result<()> {
-    use crate::relay::quickplay::service::ServiceId;
     use std::{fs::File, io::Read};
-    let path = match service {
-        ServiceId::OpenSmash => "sd:/ultimate/smash-switch-connect/opensmash/default-13.0.5.zst",
-        ServiceId::Internal => "sd:/ultimate/smash-switch-connect/opensmash-internal/default-13.0.5.zst",
-        ServiceId::EdenNso => "sd:/ultimate/smash-switch-connect/eden-nso/default-13.0.5.zst",
-        ServiceId::Nintendo => return Err(io::ErrorKind::PermissionDenied.into()),
+    let path = match &service.descriptor().storage {
+        Some(storage) => storage.default_image,
+        None => return Err(io::ErrorKind::PermissionDenied.into()),
     };
     const PACKED_SIZE: usize = 2070;
     const SHA256: [u8; 32] = [

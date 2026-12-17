@@ -152,9 +152,9 @@ fn file_exists(path: &Path) -> io::Result<bool> {
 fn file_exists(path: &Path) -> io::Result<bool> { path.try_exists() }
 
 fn service_root(service: ServiceId) -> io::Result<&'static Path> {
-    match service {
-        ServiceId::Internal => Ok(Path::new("sd:/ultimate/smash-switch-connect/opensmash-internal")),
-        ServiceId::OpenSmash => Ok(Path::new("sd:/ultimate/smash-switch-connect/opensmash")),
+    let descriptor = service.descriptor();
+    match &descriptor.storage {
+        Some(storage) if descriptor.solo_preferences => Ok(Path::new(storage.folder)),
         _ => Err(io::ErrorKind::PermissionDenied.into()),
     }
 }

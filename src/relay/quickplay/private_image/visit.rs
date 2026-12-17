@@ -38,10 +38,10 @@ fn fingerprint(binding: Binding) -> [u8; 32] {
     material[40..48].copy_from_slice(&binding.attempt);
     material[48..52].copy_from_slice(&binding.endpoint.ip().octets());
     material[52..54].copy_from_slice(&binding.endpoint.port().to_be_bytes());
-    if binding.service.service == super::super::service::ServiceId::OpenSmash {
+    let Some(tag) = binding.service.service.descriptor().fingerprint_tag else {
         return super::digest(&material[..54]);
-    }
-    material[54] = binding.service.service as u8;
+    };
+    material[54] = tag;
     super::digest(&material)
 }
 

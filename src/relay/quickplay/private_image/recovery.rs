@@ -3,7 +3,7 @@ use super::{
     digest, image_header, invalid, read_header, scope_directory, sync_directory, verified_image,
     write_record, Header, IMAGE_SIZE, MAGIC,
 };
-use super::super::service::ServiceId;
+use super::super::service::{Journal, ServiceId};
 use std::{
     fs::{self, File},
     io::{self, Read},
@@ -29,17 +29,17 @@ pub(super) fn bound_record<'a>(
     fresh: bool,
     bytes: &'a mut [u8; MAX_RECORD_SIZE],
 ) -> io::Result<&'a [u8]> {
-    let payload = match service {
-        ServiceId::OpenSmash => {
+    let payload = match service.descriptor().journal {
+        Journal::Legacy => {
             bytes[..8].copy_from_slice(b"SSCVIS02");
             73
         }
-        ServiceId::Internal | ServiceId::EdenNso => {
+        Journal::Tagged(tag) => {
             bytes[..8].copy_from_slice(b"SSCVIS03");
-            bytes[73] = if service == ServiceId::Internal { 1 } else { 2 };
+            bytes[73] = tag;
             74
         }
-        _ => return Err(invalid()),
+        Journal::None => return Err(invalid()),
     };
     bytes[8..40].copy_from_slice(scope);
     bytes[40..72].copy_from_slice(fingerprint);
@@ -228,20 +228,18 @@ pub(super) fn on_boot<'a>(
     drop(file);
     let old = len == 40;
     let service = match (&bytes[..8], len) {
-        (b"SSCVIS01", 40) if bytes[8..40] != [0; 32] => ServiceId::OpenSmash,
+        (b"SSCVIS01", 40) if bytes[8..40] != [0; 32] => {
+            ServiceId::from_legacy_journal().ok_or_else(invalid)?
+        }
         (b"SSCVIS02", RECORD_SIZE)
             if bytes[72] <= 1 && digest(&bytes[..73]) == bytes[73..RECORD_SIZE] =>
         {
-            ServiceId::OpenSmash
+            ServiceId::from_legacy_journal().ok_or_else(invalid)?
         }
         (b"SSCVIS03", MAX_RECORD_SIZE)
             if bytes[72] <= 1 && digest(&bytes[..74]) == bytes[74..] =>
         {
-            match bytes[73] {
-                1 => ServiceId::Internal,
-                2 => ServiceId::EdenNso,
-                _ => return Err(invalid()),
-            }
+            ServiceId::from_journal_tag(bytes[73]).ok_or_else(invalid)?
         }
         _ => return Err(invalid()),
     };

@@ -209,7 +209,7 @@ impl Provider {
 
     fn store(&self, visit: Owner) -> Option<&Mutex<Option<Fixture>>> {
         match visit {
-            Owner::Service(bound) if matches!(bound.service, ServiceId::Internal | ServiceId::OpenSmash | ServiceId::EdenNso) => Some(&self.fixture),
+            Owner::Service(bound) if bound.service.descriptor().private => Some(&self.fixture),
             Owner::Arena(raw) if NativeProfile::from_key(raw.admission.get()) == Some(NativeProfile::Arena) => Some(&self.arena_fixture),
             _ => None,
         }

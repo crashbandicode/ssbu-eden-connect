@@ -65,10 +65,10 @@ impl Install {
 #[cfg(any(test, target_os = "switch"))]
 impl Install {
     pub(super) fn image_scope(&self, service: ServiceId) -> io::Result<[u8; 32]> {
-        use ServiceId::*;
-        let domain: &[u8] = match (service, self.signed_image_scope) {
-            (OpenSmash, Some(scope)) => return Ok(scope),
-            (Internal, None) => b"SSC/OpenSmash-Internal/title-image/v1",
+        use super::service::ImageScope;
+        let domain: &[u8] = match (service.descriptor().image_scope, self.signed_image_scope) {
+            (ImageScope::Signed, Some(scope)) => return Ok(scope),
+            (ImageScope::Fixture(domain), None) => domain,
             _ => return Err(io::ErrorKind::PermissionDenied.into()),
         };
         // Labels and listeners can change without changing this service's account.

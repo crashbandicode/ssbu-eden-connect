@@ -48,6 +48,48 @@ pub(crate) fn private_writer(service: ServiceId) -> Option<PrivateWriter> {
     }
 }
 
+/// Card folders owned by one private service.
+pub struct Storage {
+    /// Service folder; solo preferences live here.
+    pub folder: &'static str,
+    /// Durable private title image root.
+    pub image_root: &'static str,
+    /// Neutral retail default image used for a first image.
+    pub default_image: &'static str,
+}
+
+macro_rules! storage {
+    ($folder:literal) => {
+        Some(Storage {
+            folder: concat!("sd:/ultimate/smash-switch-connect/", $folder),
+            image_root: concat!("sd:/ultimate/smash-switch-connect/", $folder, "/title"),
+            default_image: concat!("sd:/ultimate/smash-switch-connect/", $folder, "/default-13.0.5.zst"),
+        })
+    };
+}
+
+/// How a service appears in the journal record of the private image store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Journal {
+    /// Never journaled.
+    None,
+    /// The original untagged form (`SSCVIS02`, and the 40-byte `SSCVIS01` read on recovery).
+    Legacy,
+    /// The tagged form (`SSCVIS03`) with this service byte.
+    Tagged(u8),
+}
+
+/// Where a service's image scope comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageScope {
+    /// No relay-derived scope.
+    None,
+    /// The scope the signed account supplies.
+    Signed,
+    /// A digest of this domain and the configured installation number.
+    Fixture(&'static [u8]),
+}
+
 pub struct Descriptor {
     pub id: ServiceId,
     pub banner: &'static str,
@@ -56,29 +98,61 @@ pub struct Descriptor {
     pub battle_arenas: bool,
     pub rating: bool,
     pub local_rooms: bool,
+    /// Runs inside the fenced private mode (everything except stock Nintendo).
+    pub private: bool,
+    pub storage: Option<Storage>,
+    /// Keeps remembered Solo preferences under `storage.folder`.
+    pub solo_preferences: bool,
+    pub journal: Journal,
+    /// Service byte appended to the save fingerprint; `None` keeps the untagged form.
+    pub fingerprint_tag: Option<u8>,
+    pub image_scope: ImageScope,
+    /// Takes the measured loader vector from the fixture profile.
+    pub fixture_settings: bool,
 }
 
 impl Descriptor {
     const fn native(id: ServiceId, banner: &'static str, token: &'static str) -> Self {
-        Self { id, banner, token, solo: true, battle_arenas: true, rating: true, local_rooms: false }
+        Self { id, banner, token, solo: true, battle_arenas: true, rating: true, local_rooms: false,
+               private: true, storage: None, solo_preferences: true, journal: Journal::None,
+               fingerprint_tag: None, image_scope: ImageScope::None, fixture_settings: false }
     }
 }
 
 // Credentials and settings are resolved by the selected service's worker only.
 // This table contains no addresses or account material.
 pub const SERVICES: [Descriptor; 4] = [
-    Descriptor::native(ServiceId::Nintendo, "Nintendo Online", "nintendo"),
+    Descriptor { private: false, solo_preferences: false, fingerprint_tag: Some(0),
+                 ..Descriptor::native(ServiceId::Nintendo, "Nintendo Online", "nintendo") },
     // Host capabilities are documented. Advertise guest operations once the
     // service-specific admission and transport are qualified on the release.
     Descriptor { id: ServiceId::EdenNso, banner: "Eden NSO", token: "eden-nso", solo: false,
-                 battle_arenas: false, rating: false, local_rooms: false },
-    Descriptor::native(ServiceId::Internal, "Mock OpenSmash Online", "opensmash-mock"),
-    Descriptor::native(ServiceId::OpenSmash, "OpenSmash Online", "opensmash-official"),
+                 battle_arenas: false, rating: false, local_rooms: false,
+                 private: true, storage: storage!("eden-nso"), solo_preferences: false,
+                 journal: Journal::Tagged(2), fingerprint_tag: Some(1),
+                 image_scope: ImageScope::None, fixture_settings: false },
+    Descriptor { storage: storage!("opensmash-internal"), journal: Journal::Tagged(1),
+                 fingerprint_tag: Some(2),
+                 image_scope: ImageScope::Fixture(b"SSC/OpenSmash-Internal/title-image/v1"),
+                 fixture_settings: true,
+                 ..Descriptor::native(ServiceId::Internal, "Mock OpenSmash Online", "opensmash-mock") },
+    Descriptor { storage: storage!("opensmash"), journal: Journal::Legacy,
+                 image_scope: ImageScope::Signed,
+                 ..Descriptor::native(ServiceId::OpenSmash, "OpenSmash Online", "opensmash-official") },
 ];
 
 impl ServiceId {
     pub fn descriptor(self) -> &'static Descriptor { &SERVICES[self as usize] }
 
+    /// The service whose journal records carry this tagged service byte.
+    pub(crate) fn from_journal_tag(tag: u8) -> Option<Self> {
+        SERVICES.iter().find(|entry| entry.journal == Journal::Tagged(tag)).map(|entry| entry.id)
+    }
+
+    /// The service whose journal records use the original untagged form.
+    pub(crate) fn from_legacy_journal() -> Option<Self> {
+        SERVICES.iter().find(|entry| entry.journal == Journal::Legacy).map(|entry| entry.id)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -140,10 +214,61 @@ mod tests {
     }
 
     #[test]
+    fn builtin_rows_hold_the_values_the_code_used_before_the_table_owned_them() {
+        use ServiceId::*;
+        let base = "sd:/ultimate/smash-switch-connect/";
+        // (id, private, storage folder, solo preferences, journal, fingerprint tag, fixture)
+        let rows = [
+            (Nintendo, false, None, false, Journal::None, Some(0), false),
+            (EdenNso, true, Some("eden-nso"), false, Journal::Tagged(2), Some(1), false),
+            (Internal, true, Some("opensmash-internal"), true, Journal::Tagged(1), Some(2), true),
+            (OpenSmash, true, Some("opensmash"), true, Journal::Legacy, None, false),
+        ];
+        for (id, private, folder, solo, journal, tag, fixture) in rows {
+            let d = id.descriptor();
+            assert_eq!(d.id, id);
+            assert_eq!(d.private, private, "{id:?}");
+            assert_eq!(d.storage.as_ref().map(|s| s.folder.to_owned()), folder.map(|f| format!("{base}{f}")), "{id:?}");
+            assert_eq!(d.storage.as_ref().map(|s| s.image_root.to_owned()), folder.map(|f| format!("{base}{f}/title")), "{id:?}");
+            assert_eq!(d.storage.as_ref().map(|s| s.default_image.to_owned()),
+                       folder.map(|f| format!("{base}{f}/default-13.0.5.zst")), "{id:?}");
+            assert_eq!(d.solo_preferences, solo, "{id:?}");
+            assert_eq!(d.journal, journal, "{id:?}");
+            assert_eq!(d.fingerprint_tag, tag, "{id:?}");
+            assert_eq!(d.fixture_settings, fixture, "{id:?}");
+        }
+        assert_eq!(Nintendo.descriptor().image_scope, ImageScope::None);
+        assert_eq!(EdenNso.descriptor().image_scope, ImageScope::None);
+        assert_eq!(Internal.descriptor().image_scope,
+                   ImageScope::Fixture(b"SSC/OpenSmash-Internal/title-image/v1"));
+        assert_eq!(OpenSmash.descriptor().image_scope, ImageScope::Signed);
+        // The tagged fingerprint byte stays the old enum value; the journal byte is a separate value.
+        for id in [Nintendo, EdenNso, Internal] {
+            assert_eq!(id.descriptor().fingerprint_tag, Some(id as u8));
+        }
+    }
+
+    #[test]
+    fn journal_forms_map_back_to_exactly_one_service() {
+        use ServiceId::*;
+        assert_eq!(ServiceId::from_legacy_journal(), Some(OpenSmash));
+        assert_eq!(ServiceId::from_journal_tag(1), Some(Internal));
+        assert_eq!(ServiceId::from_journal_tag(2), Some(EdenNso));
+        for tag in [0, 3, 4, 255] { assert_eq!(ServiceId::from_journal_tag(tag), None); }
+        for entry in &SERVICES {
+            match entry.journal {
+                Journal::Tagged(tag) => assert_eq!(ServiceId::from_journal_tag(tag), Some(entry.id)),
+                Journal::Legacy => assert_eq!(ServiceId::from_legacy_journal(), Some(entry.id)),
+                Journal::None => assert_eq!(entry.id, Nintendo),
+            }
+        }
+    }
+    #[test]
     fn the_private_service_set_is_the_set_with_a_writer() {
         use ServiceId::*;
         for id in [Nintendo, EdenNso, Internal, OpenSmash] {
             assert_eq!(private_writer(id).is_some(), id != Nintendo, "{id:?}");
+            assert_eq!(id.descriptor().private, private_writer(id).is_some(), "{id:?}");
         }
     }
     #[test]

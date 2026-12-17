@@ -240,7 +240,7 @@ impl Editor {
         let result = (|| {
             if qp::interrupted_boot() { return Err("Previous private save has not retired"); }
             let bound = qp::preparing_service(u64::from(generation)).ok_or("Online selection closed")?;
-            if first && matches!(bound.service, qp::ServiceId::Internal | qp::ServiceId::OpenSmash) {
+            if first && bound.service.descriptor().solo_preferences {
                 self.solo = crate::relay::quickplay::solo::SoloSelection::load(bound)
                     .map_err(|_| "Private save or OpenSmash configuration failed validation")?;
             }

@@ -56,7 +56,7 @@ fn destination() -> Option<ServiceId> {
 }
 
 pub(in crate::runtime) fn fixture_override() -> bool {
-    matches!(destination(), Some(ServiceId::Internal))
+    destination().is_some_and(|service| service.descriptor().fixture_settings)
 }
 
 pub(super) fn interrupted_boot() -> bool {
@@ -83,7 +83,7 @@ static HOOKS: OnceLock<bool> = OnceLock::new();
 pub(in crate::runtime) fn preparing_service(key: u64) -> Option<BoundService> {
     if !switch::opening_permitted(u32::try_from(key).ok()?) { return None; }
     let service = destination()?;
-    if !matches!(service, ServiceId::OpenSmash | ServiceId::Internal | ServiceId::EdenNso)
+    if !service.descriptor().private
         || !matches!(preparation_mode(key), OnlineMode::Internal(_)) {
         return None;
     }

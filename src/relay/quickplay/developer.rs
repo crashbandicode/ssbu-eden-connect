@@ -10,10 +10,7 @@ pub const SETTINGS: &std::ffi::CStr =
     super::profile::NativeProfile::OpenSmash.settings();
 
 pub fn fixture_settings(service: ServiceId) -> Option<&'static std::ffi::CStr> {
-    match service {
-        ServiceId::Internal => Some(SETTINGS),
-        _ => None,
-    }
+    service.descriptor().fixture_settings.then_some(SETTINGS)
 }
 
 #[cfg(any(test, target_os = "switch"))]

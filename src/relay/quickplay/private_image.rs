@@ -13,13 +13,9 @@ use std::{
 
 pub(crate) const IMAGE_SIZE: usize = 0x5b4af8;
 fn image_root(service: ServiceId) -> io::Result<&'static Path> {
-    let path = match service {
-        ServiceId::OpenSmash => "sd:/ultimate/smash-switch-connect/opensmash/title",
-        ServiceId::Internal => "sd:/ultimate/smash-switch-connect/opensmash-internal/title",
-        ServiceId::EdenNso => "sd:/ultimate/smash-switch-connect/eden-nso/title",
-        _ => return Err(io::ErrorKind::PermissionDenied.into()),
-    };
-    Ok(Path::new(path))
+    let storage = service.descriptor().storage.as_ref()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
+    Ok(Path::new(storage.image_root))
 }
 const MAGIC: &[u8; 8] = b"SSCQPS01";
 type Header = [u8; 72];
