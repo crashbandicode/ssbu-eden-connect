@@ -1071,6 +1071,7 @@ impl Drop for Forward {
             }
         }
         report("delivery", &self.delivery);
+        self.held.retire(&self.forwarding);
         report("forward", &self.forwarding);
     }
 }

@@ -132,7 +132,7 @@ impl Reader{
 /// Why a queued datagram was given up. Each reason has its own counter.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Refusal {
-    /// The visit stopped accepting data while the frame was offered.
+    /// The visit stopped accepting data during an offer or before its retry.
     NotReady,
     /// The plugin's socket state is poisoned.
     Poisoned,
@@ -247,6 +247,14 @@ impl<A:Copy> Held<A>{
             counts.record(outcome);
         }
         Ok(())
+    }
+    /// The visit ended before the next pass. Account for the read without
+    /// trying to send on a retired visit.
+    pub fn retire(&mut self, counts: &Counts) {
+        if self.frame.take().is_some() {
+            self.retry.settled();
+            counts.record(Offer::Refused(Refusal::NotReady));
+        }
     }
     pub fn holding(&self)->bool{self.frame.is_some()}
 }
@@ -419,6 +427,29 @@ mod tests {
         assert!(!held.holding());
         let (delivered, retried, refused) = counts.take();
         assert_eq!((delivered, retried, refused), (3, HeadRetry::ATTEMPTS as u64, [0; REASONS]));
+    }
+
+    #[test]
+    fn retiring_a_forward_counts_a_held_datagram_once_without_resending() {
+        let counts = Counts::new();
+        let mut held = Held::new();
+        let mut reads = 0;
+        held.pump(16, &counts, || {
+            reads += 1;
+            Ok::<_, ()>(Some((1u8, 42)))
+        }, |_, _| Ok(Offer::Retry), || ()).unwrap();
+        assert_eq!(reads, 1);
+        assert!(held.holding());
+
+        // The visit was sealed before the next service pass.
+        held.retire(&counts);
+        assert!(!held.holding());
+        let (delivered, retried, refused) = counts.take();
+        assert_eq!((delivered, retried), (0, HeadRetry::ATTEMPTS as u64));
+        assert_eq!(refused[Refusal::NotReady as usize], 1);
+        assert_eq!(refused.iter().sum::<u64>(), 1);
+        held.retire(&counts);
+        assert_eq!(counts.take(), (0, 0, [0; REASONS]));
     }
 
     #[test]
