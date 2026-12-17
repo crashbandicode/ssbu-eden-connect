@@ -22,6 +22,7 @@ mod v3_lobby;
 mod quickplay;
 mod mode_provider;
 pub(crate) use mode_provider::now_ms as relay_clock_ms;
+mod main_image;
 use room_status::Status;
 use crate::proxy::Profile;
 mod heap;
@@ -1448,7 +1449,11 @@ extern "C" fn worker(_: *mut libc::c_void) {
     if let Err(reason) = shared_game_hooks() { event(reason); if reason != "unavailable: guard" { return; } }
     heap::arm();
     let (other, peak)=heap::reading();
-    event(&format!("smash-switch-connect/{} result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("CARGO_PKG_VERSION"),env!("EDEN_CONNECT_REV")));
+    let image = match main_image::main_image() {
+        (text, Some(b)) => format!("main_image=text:{text:#x},bss:{:#x}-{:#x},end:{:#x}", b.bss_start, b.bss_end, b.end),
+        (text, None) => format!("main_image=text:{text:#x},refused"),
+    };
+    event(&format!("smash-switch-connect/{} result=installed rev={} {image} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("CARGO_PKG_VERSION"),env!("EDEN_CONNECT_REV")));
     {
         use crate::thread_cores::{line, placed, WAITER, WORKER};
         event(&line("worker", placed(WORKER)));

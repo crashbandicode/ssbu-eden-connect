@@ -471,7 +471,9 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
 
         let base = unsafe { getRegionAddress(Region::Text) } as usize;
         let rodata = unsafe { getRegionAddress(Region::Rodata) } as usize;
-        let bss = unsafe { getRegionAddress(Region::Bss) } as usize;
+        let Some(bss) = crate::runtime::main_image::image_end() else {
+            return false;
+        };
         let Some(text_len) = rodata.checked_sub(base) else {
             return false;
         };

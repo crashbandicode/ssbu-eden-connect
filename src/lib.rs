@@ -2,6 +2,7 @@
 mod entropy;
 pub mod https;
 pub mod model;
+pub mod main_image;
 pub mod ldn;
 pub mod discovery;
 pub mod control_hooks;
