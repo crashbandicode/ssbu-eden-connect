@@ -71,6 +71,14 @@ mod tests {
         assert_eq!(bounds(0x80, &header(0, 0x5f80, 0x5f80), data).unwrap().end, 0x6000, "an empty BSS");
     }
 
+    /// 13.0.5's own header (main-13.0.5.elf, sha256 0789f0a4…36c2): the word at +4 is 8, `.data` starts at 0x4f17000, and the
+    /// BSS ends where the read-write segment does (0x7447100); the image ends at the next page.
+    #[test]
+    fn the_13_0_5_header_gives_the_read_write_segment_end() {
+        let got = bounds(8, &header(0x529e740, 0x52a9ff8, 0x74470f8), 0x4f17000).unwrap();
+        assert_eq!(got, Bounds { bss_start: 0x52aa000, bss_end: 0x7447100, end: 0x7448000 });
+    }
+
     /// Anything that is not a whole, consistent header before `.data` is refused, never guessed.
     #[test]
     fn a_header_that_does_not_fit_or_disagrees_is_refused() {
