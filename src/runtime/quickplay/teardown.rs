@@ -57,14 +57,49 @@ impl VisitObservation {
     }
 }
 
-/// A stock menu entry or secure association permanently disqualifies the
-/// never-opened proof, including after Back or a failed switch in this boot.
-pub(super) struct StockHistory(std::sync::atomic::AtomicBool);
+/// Pointer values are observed together on a live publication and only compared
+/// by value thereafter. No retained game pointer is ever dereferenced.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct StockEndpoint(pub(super) usize, pub(super) usize, pub(super) u32);
+
+pub(super) struct StockHistory {
+    endpoint: std::sync::Mutex<Option<StockEndpoint>>,
+    phase: std::sync::atomic::AtomicU8,
+}
 
 impl StockHistory {
-    pub(super) const fn new() -> Self { Self(std::sync::atomic::AtomicBool::new(false)) }
-    pub(super) fn opened(&self) { self.0.store(true, std::sync::atomic::Ordering::Release); }
-    pub(super) fn unopened(&self) -> bool { !self.0.load(Acquire) }
+    const COLLECTING: u8 = 0;
+    const FROZEN: u8 = 1;
+    const REFUSED: u8 = 2;
+
+    pub(super) const fn new() -> Self {
+        Self { endpoint: std::sync::Mutex::new(None), phase: std::sync::atomic::AtomicU8::new(Self::COLLECTING) }
+    }
+    pub(super) fn warm(&self) {
+        drop(self.endpoint.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    }
+    pub(super) fn collecting(&self) -> bool { self.phase.load(Acquire) == Self::COLLECTING }
+    pub(super) fn opened(&self) { self.phase.store(Self::REFUSED, std::sync::atomic::Ordering::Release); }
+    pub(super) fn online_activity(&self, activity: u8) {
+        if activity != 0 { self.opened(); }
+    }
+    pub(super) fn unopened(&self) -> bool { self.phase.load(Acquire) == Self::FROZEN }
+
+    pub(super) fn publication(&self, current: Option<StockEndpoint>) {
+        let Some(current) = current else { self.opened(); return };
+        let Ok(mut reference) = self.endpoint.try_lock() else { self.opened(); return };
+        match self.phase.load(Acquire) {
+            Self::COLLECTING => *reference = Some(current),
+            Self::FROZEN if *reference != Some(current) => self.opened(),
+            _ => (),
+        }
+    }
+
+    pub(super) fn freeze(&self) {
+        let Ok(reference) = self.endpoint.try_lock() else { self.opened(); return };
+        let phase = if reference.is_some() { Self::FROZEN } else { Self::REFUSED };
+        let _ = self.phase.compare_exchange(Self::COLLECTING, phase, AcqRel, Acquire);
+    }
 }
 
 pub(super) const IDLE_HANDLER: usize = 0x1681080;
@@ -546,19 +581,71 @@ mod tests {
         }
     }
 
+    const MAIN_ENDPOINT: super::StockEndpoint = super::StockEndpoint(16, 32, 7);
+
     #[test]
-    fn only_unopened_stock_can_retire_without_a_transport_witness() {
-        let fresh = super::StockHistory::new();
-        assert!(super::transport_retired(Some(&fresh), false, false));
+    fn boot_publication_is_only_the_settled_main_reference() {
+        let history = super::StockHistory::new();
+        history.publication(Some(MAIN_ENDPOINT));
+        assert!(!history.unopened());
+        history.freeze();
+        history.publication(Some(MAIN_ENDPOINT));
+        assert!(super::transport_retired(Some(&history), false, false));
         assert!(!super::transport_retired(None, true, false));
         assert!(super::transport_retired(None, true, true));
-        fresh.opened();
-        // Even both bits from a private generation cannot prove stock closed.
-        assert!(!super::transport_retired(Some(&fresh), true, true));
-        // A later visit in the same boot cannot restore the never-opened proof.
-        fresh.opened();
-        assert!(!fresh.unopened());
-        assert!(super::StockHistory::new().unopened());
+    }
+
+    #[test]
+    fn changed_publication_refuses_even_after_back() {
+        for other in [super::StockEndpoint(64, 32, 7), super::StockEndpoint(16, 64, 7),
+                      super::StockEndpoint(16, 32, 8)] {
+            let history = super::StockHistory::new();
+            history.publication(Some(MAIN_ENDPOINT));
+            history.freeze();
+            history.publication(Some(other));
+            history.publication(Some(MAIN_ENDPOINT));
+            history.freeze();
+            assert!(!history.unopened());
+        }
+    }
+
+    #[test]
+    fn accepted_stock_input_refuses_with_unchanged_tuple() {
+        let history = super::StockHistory::new();
+        history.publication(Some(MAIN_ENDPOINT));
+        history.freeze();
+        history.opened();
+        history.publication(Some(MAIN_ENDPOINT));
+        history.freeze();
+        assert!(!super::transport_retired(Some(&history), true, true));
+    }
+
+    #[test]
+    fn native_online_activity_refuses_with_unchanged_tuple() {
+        let history = super::StockHistory::new();
+        history.publication(Some(MAIN_ENDPOINT));
+        history.online_activity(0);
+        history.freeze();
+        assert!(history.unopened());
+        history.online_activity(1);
+        history.online_activity(0);
+        history.publication(Some(MAIN_ENDPOINT));
+        history.freeze();
+        assert!(!history.unopened());
+    }
+
+    #[test]
+    fn missing_or_ambiguous_stock_reference_refuses() {
+        let missing = super::StockHistory::new();
+        missing.freeze();
+        missing.publication(Some(MAIN_ENDPOINT));
+        missing.freeze();
+        assert!(!missing.unopened());
+        let ambiguous = super::StockHistory::new();
+        ambiguous.publication(Some(MAIN_ENDPOINT));
+        ambiguous.publication(None);
+        ambiguous.freeze();
+        assert!(!ambiguous.unopened());
     }
 
     #[test]

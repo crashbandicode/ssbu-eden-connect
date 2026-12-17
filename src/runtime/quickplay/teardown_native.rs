@@ -70,9 +70,7 @@ pub(super) fn owns_secure_session(owner: u64) -> bool {
 unsafe fn ssc_set_sequence_online(lua: usize) -> i32 {
     if super::destination() == Some(super::ServiceId::Nintendo) {
         let result = original!()(lua);
-        if unsafe { field::<u8>(BASE.load(Acquire), ONLINE) } != 0 {
-            STOCK_HISTORY.opened();
-        }
+        STOCK_HISTORY.online_activity(unsafe { field::<u8>(BASE.load(Acquire), ONLINE) });
         return result;
     }
     if !super::private_selected_this_boot() { return original!()(lua); }
@@ -313,33 +311,30 @@ unsafe fn ssc_teardown_logout_completion(ctx: &mut InlineCtx) {
 // the association. Auth and other visits must not provide this endpoint.
 #[skyline::hook(offset = SECURE_ATTACH, inline)]
 unsafe fn ssc_secure_attach(ctx: &mut InlineCtx) {
-    // The native successful Secure association also counts without a menu decision.
+    let wrapper = ctx.registers[8].x() as usize;
+    let endpoint = ctx.registers[9].x() as usize;
+    let typed_pair = || unsafe {
+        let base = BASE.load(Acquire);
+        wrapper != 0 && endpoint != 0
+            && field::<usize>(wrapper, 0) == base + SECURE_ENDPOINT
+            && field::<usize>(endpoint, 0) == base + PRUDP_ENDPOINT
+            && field::<usize>(wrapper, 0xc0) == endpoint
+            && field::<usize>(endpoint, 0xb8) == wrapper
+    };
     if super::destination() == Some(super::ServiceId::Nintendo) {
-        STOCK_HISTORY.opened();
+        let linked = typed_pair() && unsafe { field::<usize>(endpoint, 0x88) } == wrapper;
+        STOCK_HISTORY.publication(linked.then(|| teardown::StockEndpoint(
+            wrapper, endpoint, unsafe { field::<u32>(endpoint, 0x90) },
+        )));
         return;
     }
     if !super::private_selected_this_boot() { return; }
     let Ok(mut secure) = SECURE.try_lock() else { return };
     let super::account::Scope::Internal(visit) = super::native_scope() else { return };
     let Ok(key) = u32::try_from(visit.admission.get()) else { return };
-    if teardown::STATE.draining() {
-        return;
-    }
-    let base = BASE.load(Acquire);
-    let wrapper = ctx.registers[8].x() as usize;
-    let endpoint = ctx.registers[9].x() as usize;
-    unsafe {
-        if wrapper != 0 && endpoint != 0
-            && field::<usize>(wrapper, 0) == base + SECURE_ENDPOINT
-            && field::<usize>(endpoint, 0) == base + PRUDP_ENDPOINT
-            && field::<usize>(wrapper, 0xc0) == endpoint
-            && field::<usize>(endpoint, 0xb8) == wrapper
-        {
-            secure.bind(key, endpoint);
-            // The established secure job belongs to this visit even when the
-            // title opens Online Options for first-use Smash Tag setup.
-            OBSERVATION.attach_secure(key);
-        }
+    if !teardown::STATE.draining() && typed_pair() {
+        secure.bind(key, endpoint);
+        OBSERVATION.attach_secure(key);
     }
 }
 
@@ -438,6 +433,7 @@ fn install_once() -> bool {
     // Switch std initializes this mutex lazily. Initialize on the installing
     // thread before the first native callback attempts a nonblocking borrow.
     drop(SECURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    STOCK_HISTORY.warm();
     BASE.store(base, Release);
     skyline::install_hooks!(
         ssc_set_sequence_online, ssc_teardown_owner_tick, ssc_retirement_stage_changed,

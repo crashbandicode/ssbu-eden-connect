@@ -113,6 +113,14 @@ fn native_scope() -> account::Scope {
     }
 }
 
+pub(in crate::runtime) fn needs_stock_reference() -> bool {
+    teardown_native::STOCK_HISTORY.collecting() && destination() == Some(ServiceId::Nintendo)
+}
+
+pub(in crate::runtime) fn freeze_stock_reference() {
+    teardown_native::STOCK_HISTORY.freeze();
+}
+
 pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     use crate::dashboard_layout::BannerMode;
     if let Some(mode) = switch::banner() {

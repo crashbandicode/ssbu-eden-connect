@@ -312,13 +312,15 @@ unsafe fn main_service_button(lua: usize) {
     let base = getRegionAddress(Region::Text) as usize;
     let Some(selector) = main_owner::receiver(lua) else { return; };
     if !main_owner::top_selector(base, selector) { return; }
-    if SERVICE_BUTTON.pressed(buttons(), || {
-        let Some(top) = main_owner::read(base, selector) else { return false; };
-        TopInput {
-            focused: top.focused, enabled: top.enabled, tile: top.focus,
-            dashboard_closed: top.dashboard_clear, popup_idle: top.popup_idle, decision: top.decision,
-        }.accepts_switch(|| main_owner::settled_lua(lua, selector))
-    }) {
+    let top_input = || main_owner::read(base, selector).map(|top| TopInput {
+        focused: top.focused, enabled: top.enabled, tile: top.focus,
+        dashboard_closed: top.dashboard_clear, popup_idle: top.popup_idle, decision: top.decision,
+    });
+    let settled = || main_owner::settled_lua(lua, selector);
+    if super::quickplay::needs_stock_reference() && top_input().is_some_and(|top| top.settled_main(settled)) {
+        super::quickplay::freeze_stock_reference();
+    }
+    if SERVICE_BUTTON.pressed(buttons(), || top_input().is_some_and(|top| top.accepts_switch(settled))) {
         super::quickplay::switch::request();
     }
 }

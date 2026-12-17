@@ -16,9 +16,12 @@ pub(crate) struct TopInput {
 }
 
 impl TopInput {
+    pub(crate) fn settled_main(self, settled: impl FnOnce() -> bool) -> bool {
+        self.focused && self.enabled && self.dashboard_closed && self.popup_idle && self.decision == -1 && settled()
+    }
+
     pub(crate) fn accepts_switch(self, settled: impl FnOnce() -> bool) -> bool {
-        self.focused && self.enabled && self.tile == ONLINE_TILE
-            && self.dashboard_closed && self.popup_idle && self.decision == -1 && settled()
+        self.tile == ONLINE_TILE && self.settled_main(settled)
     }
 }
 
