@@ -91,10 +91,30 @@ pub enum ImageScope {
     Fixture(&'static [u8]),
 }
 
+/// What code a service runs on. Only recorded for now; nothing branches on it yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceKind {
+    /// The retail service.
+    Stock,
+    OpenSmashCompatible,
+    NsoStyle,
+}
+
+/// Where a row comes from. One field per row decides whether it is always in the L3 cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// Compiled in; always enabled, and the services file cannot remove or change it.
+    BuiltIn,
+    /// A development service; enabled only when an accepted services file names its token.
+    Development,
+}
+
 pub struct Descriptor {
     pub id: ServiceId,
     pub banner: &'static str,
     token: &'static str,
+    pub kind: ServiceKind,
+    pub origin: Origin,
     pub solo: bool,
     pub battle_arenas: bool,
     pub rating: bool,
@@ -114,7 +134,7 @@ pub struct Descriptor {
 
 impl Descriptor {
     const fn native(id: ServiceId, banner: &'static str, token: &'static str) -> Self {
-        Self { id, banner, token, solo: true, battle_arenas: true, rating: true, local_rooms: false,
+        Self { id, banner, token, kind: ServiceKind::OpenSmashCompatible, origin: Origin::BuiltIn, solo: true, battle_arenas: true, rating: true, local_rooms: false,
                private: true, storage: None, solo_preferences: true, journal: Journal::None,
                fingerprint_tag: None, image_scope: ImageScope::None, fixture_settings: false }
     }
@@ -123,11 +143,12 @@ impl Descriptor {
 // Credentials and settings are resolved by the selected service's worker only.
 // This table contains no addresses or account material.
 pub const SERVICES: [Descriptor; 4] = [
-    Descriptor { private: false, solo_preferences: false, fingerprint_tag: Some(0),
+    Descriptor { private: false, solo_preferences: false, fingerprint_tag: Some(0), kind: ServiceKind::Stock,
                  ..Descriptor::native(ServiceId::Nintendo, "Nintendo Online", "nintendo") },
     // Host capabilities are documented. Advertise guest operations once the
     // service-specific admission and transport are qualified on the release.
-    Descriptor { id: ServiceId::EdenNso, banner: "Eden NSO", token: "eden-nso", solo: false,
+    Descriptor { id: ServiceId::EdenNso, banner: "Eden NSO", token: "eden-nso",
+                 kind: ServiceKind::NsoStyle, origin: Origin::Development, solo: false,
                  battle_arenas: false, rating: false, local_rooms: false,
                  private: true, storage: storage!("eden-nso"), solo_preferences: false,
                  journal: Journal::Tagged(2), fingerprint_tag: Some(1),
@@ -135,7 +156,7 @@ pub const SERVICES: [Descriptor; 4] = [
     Descriptor { storage: storage!("opensmash-internal"), journal: Journal::Tagged(1),
                  fingerprint_tag: Some(2),
                  image_scope: ImageScope::Fixture(b"SSC/OpenSmash-Internal/title-image/v1"),
-                 fixture_settings: true,
+                 fixture_settings: true, origin: Origin::Development,
                  ..Descriptor::native(ServiceId::Internal, "Mock OpenSmash Online", "opensmash-mock") },
     Descriptor { storage: storage!("opensmash"), journal: Journal::Legacy,
                  image_scope: ImageScope::Signed,
@@ -248,6 +269,19 @@ mod tests {
         // The tagged fingerprint byte stays the old enum value; the journal byte is a separate value.
         for id in [Nintendo, EdenNso, Internal] {
             assert_eq!(id.descriptor().fingerprint_tag, Some(id as u8));
+        }
+    }
+
+    #[test]
+    fn kind_and_origin_are_pinned_for_the_four_rows() {
+        use {Origin::*, ServiceId::*, ServiceKind::*};
+        for (id, kind, origin) in [
+            (Nintendo, Stock, BuiltIn),
+            (EdenNso, NsoStyle, Development),
+            (Internal, OpenSmashCompatible, Development),
+            (OpenSmash, OpenSmashCompatible, BuiltIn),
+        ] {
+            assert_eq!((id.descriptor().kind, id.descriptor().origin), (kind, origin), "{id:?}");
         }
     }
 
