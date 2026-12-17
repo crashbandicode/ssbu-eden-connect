@@ -158,9 +158,9 @@ pub(super) unsafe fn retired_native(manager: usize, base: usize, lower: usize, s
 }
 
 // The SDK ledger supplies a positive same-generation seal and drain. Only a
-// never-networked stock owner can leave its ordinary Main worker running.
+// generation with positive unopened history can retain its idle Main worker.
 pub(super) unsafe fn parked_native(manager: usize, base: usize, lower: usize, system: usize,
-                                  mesh: usize, sealed_empty: bool, frozen_none: bool) -> bool {
+                                  mesh: usize, sealed_empty: bool, native_unopened: bool) -> bool {
     if !sealed_empty || manager == 0 || lower == 0 || system == 0 || mesh != 0 {
         return false;
     }
@@ -170,7 +170,7 @@ pub(super) unsafe fn parked_native(manager: usize, base: usize, lower: usize, sy
         }
         match (field::<u8>(system, 1), field::<usize>(system, 0x30)) {
             (0, 0) => true,
-            (1, worker) => worker != 0 && frozen_none,
+            (1, worker) => worker != 0 && native_unopened,
             _ => false,
         }
     }
@@ -215,7 +215,7 @@ impl Transition {
     fn claim_park_idle(&self, id: u32, untouched: impl FnOnce() -> bool) -> bool {
         if self.advance(id, Phase::Drained, Phase::Left) { return true; }
         if !self.advance(id, Phase::DrainedWithWorker, Phase::Left) { return false; }
-        // A late stock entry or endpoint publication invalidates the active-worker
+        // A late entry or stock endpoint publication invalidates the active-worker
         // exception even when the native manager never changed dispatch stages.
         if untouched() { return true; }
         self.advance(id, Phase::Left, Phase::TransportEmpty);
@@ -279,7 +279,7 @@ mod active {
         PARK.owner(Drained) == Some(id) || PARK.owner(DrainedWithWorker) == Some(id)
     }
     pub(in crate::runtime::quickplay) fn claim_idle(id: u32) -> bool {
-        PARK.claim_park_idle(id, || teardown_native::STOCK_HISTORY.frozen_none())
+        PARK.claim_park_idle(id, super::super::park::unopened_native)
     }
     pub(in crate::runtime::quickplay) fn resample_idle(id: u32) { PARK.advance(id, Left, TransportEmpty); }
     pub(in crate::runtime::quickplay) fn abandon_park(id: u32) {

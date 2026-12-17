@@ -76,6 +76,23 @@ pub(in crate::runtime) fn seal(old: BoundService) -> Result<bool, &'static str> 
     }
 }
 
+pub(super) fn take_native(key: u64) -> bool {
+    let Some(bound) = owner().filter(|b| b.service != ServiceId::Nintendo
+        && u64::from(b.generation.get()) == key && super::destination() == Some(b.service))
+    else { return false };
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    REGISTRY.enter_native(bound, || super::NATIVE.compare_exchange(0, key, AcqRel, Acquire).is_ok())
+}
+
+pub(super) fn unopened_native() -> bool {
+    let Some(bound) = owner().filter(|b| super::destination() == Some(b.service)) else { return false };
+    if bound.service == ServiceId::Nintendo {
+        super::teardown_native::STOCK_HISTORY.frozen_none()
+    } else {
+        REGISTRY.sealed_without_native_entry(bound)
+    }
+}
+
 pub(super) fn allows(bound: BoundService) -> bool {
     REGISTRY.allows(bound)
 }

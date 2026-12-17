@@ -3,7 +3,7 @@ use super::quickplay::service::{BoundService, SERVICES};
 use std::{
     num::NonZeroU32,
     sync::{
-        atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst},
         Mutex, MutexGuard, TryLockError,
     },
 };
@@ -104,6 +104,7 @@ pub(crate) struct Inventory {
 pub(crate) struct Registry {
     state: Mutex<State>,
     owner: AtomicU64,
+    native_entered: AtomicBool,
     in_flight: AtomicU64,
     managed_sockets: AtomicUsize,
     refs: [AtomicU32; SLOTS],
@@ -249,6 +250,7 @@ impl Registry {
                 entries: [EMPTY; SLOTS],
             }),
             owner: AtomicU64::new(0),
+            native_entered: AtomicBool::new(false),
             in_flight: AtomicU64::new(0),
             managed_sockets: AtomicUsize::new(0),
             refs: [const { AtomicU32::new(0) }; SLOTS],
@@ -341,8 +343,24 @@ impl Registry {
             return Err(Error::Stale);
         }
         *last = owner.generation.get();
+        self.native_entered.store(false, SeqCst);
         self.owner.store(owner.key(), SeqCst);
         Ok(())
+    }
+
+    /// A successful seal waits for this admission permit. Withdrawal of the
+    /// lease or native menu never clears the generation's entry history.
+    pub(crate) fn enter_native(&self, owner: ParkOwner, enter: impl FnOnce() -> bool) -> bool {
+        let Ok(_permit) = self.io_owner(owner) else { return false };
+        if !enter() { return false; }
+        self.native_entered.store(true, SeqCst);
+        true
+    }
+
+    pub(crate) fn sealed_without_native_entry(&self, owner: ParkOwner) -> bool {
+        self.owner.load(SeqCst) == (owner.key() | SEALED)
+            && self.in_flight.load(SeqCst) == 0
+            && !self.native_entered.load(SeqCst)
     }
 
     pub(crate) fn seal(&self, owner: ParkOwner) -> Result<(), Error> {
@@ -899,6 +917,31 @@ mod tests {
         close(&r, second);
         assert!(r.drained(v).unwrap());
         r.retire(v).unwrap();
+    }
+
+    #[test]
+    fn parked_generation_remembers_native_entry_until_a_different_owner_is_activated() {
+        let r = Registry::new();
+        let first = visit(ServiceId::Internal, 2);
+        let next = visit(ServiceId::Internal, 5);
+        assert!(!r.sealed_without_native_entry(first));
+        r.activate(first).unwrap();
+        assert!(!r.enter_native(first, || false));
+        assert!(!r.sealed_without_native_entry(first));
+        r.seal(first).unwrap();
+        assert!(r.sealed_without_native_entry(first));
+        assert!(!r.sealed_without_native_entry(next));
+        assert!(!r.enter_native(first, || panic!("entry after seal")));
+        r.retire(first).unwrap();
+        r.activate(next).unwrap();
+        assert!(r.enter_native(next, || {
+            assert_eq!(r.seal(next), Err(Error::Busy));
+            assert!(!r.sealed_without_native_entry(next));
+            true
+        }));
+        r.seal(next).unwrap();
+        assert!(!r.sealed_without_native_entry(next));
+        assert!(!r.sealed_without_native_entry(first));
     }
 
     #[test]

@@ -162,7 +162,7 @@ pub(super) fn take_native_for(profile: NativeProfile) -> bool {
     let key = profile.key(editor::form_generation());
     !TEARDOWN.busy() && key != 0 && SELECTED.load(Ordering::Acquire) == key && local_scene::main_menu()
         && READY.load(Ordering::Acquire) == key && storage_permits(key)
-        && NATIVE.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        && park::take_native(key)
 }
 
 pub(super) fn native_ready() -> bool { native_ready_for(NativeProfile::OpenSmash) }

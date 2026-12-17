@@ -151,8 +151,7 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
         } else if let Some(id) = pending {
             // The editor advances to this phase only after the captured generation
             // is sealed and positively drained. It rechecks ownership before attach.
-            let untouched = super::destination() == Some(super::ServiceId::Nintendo)
-                && STOCK_HISTORY.frozen_none();
+            let untouched = super::park::unopened_native();
             let sealed_empty = teardown::park_transport_empty() == Some(id);
             if same() && parked_native(manager, base, lower, system, mesh, sealed_empty, untouched) {
                 // Keep the history witness live through the claim whenever the
