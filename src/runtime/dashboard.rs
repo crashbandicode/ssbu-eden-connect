@@ -522,10 +522,11 @@ unsafe fn draw_mode_banner(root: *mut Pane) {
     if parts.is_null() { return; }
     let Some(pane) = find((*parts).root_pane, STATUS_NAME) else { return; };
     let mode = super::quickplay::banner_mode();
+    let shown = crate::mode_state::Shown::from_banner(&mode);
     let painted = paint_text(pane, mode.label(), false);
     show(pane, true);
     if painted {
-        super::mode_provider::PAINTED.record(crate::mode_state::Shown::from_banner(&mode), super::mode_provider::now_ms());
+        super::mode_provider::PAINTED.record(shown, super::mode_provider::now_ms());
     }
 }
 
