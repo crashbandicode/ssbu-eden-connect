@@ -606,8 +606,10 @@ unsafe fn recv_device(
 
 // The two enum SendTo wrappers lose their raw device register before dispatch.
 // Stash the incarnation from that exact device in the native call frame.
-pub(in crate::runtime) fn enum_serial(fd: i32, native: usize) -> u64 {
+pub(in crate::runtime) unsafe fn enum_serial(native: usize) -> u64 {
     let Ok(state) = STATE.try_lock() else { return u64::MAX };
+    // Sample the fd and its enrollment under the same lock as Close and Open.
+    let fd = unsafe { (native as *const i32).read() };
     let handle = Handle::Fd(fd);
     for device in state.devices.iter().flatten() {
         if device.ticket.handle() == handle {

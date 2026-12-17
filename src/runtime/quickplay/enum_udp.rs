@@ -55,8 +55,7 @@ mod native {
         let frame = ctx.registers[29].x() as *mut u8;
         // Both retail methods receive their live device in X0. Neither uses
         // this word again before SendTo. The batch retains it for every item.
-        let fd = unsafe { (device as *const i32).read() };
-        let serial = retail_udp::enum_serial(fd, device);
+        let serial = unsafe { retail_udp::enum_serial(device) };
         unsafe { frame.sub(offset).cast::<u64>().write(serial) };
     }
 
