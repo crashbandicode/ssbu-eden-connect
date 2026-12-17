@@ -661,7 +661,7 @@ mod tests {
     fn healthy_retirement_is_generation_scoped() {
         let change = Transition::new();
         assert!(change.request(8, true));
-        for (from, to) in [(Requested, Running), (Running, Drained), (Drained, Leave), (Leave, Left)] {
+        for (from, to) in [(Requested, Running), (Running, TransportEmpty), (TransportEmpty, Drained), (Drained, Left)] {
             assert!(!change.advance(7, from, to));
             assert!(change.advance(8, from, to));
             assert!(!change.request(9, true));
@@ -695,10 +695,10 @@ mod tests {
 
     #[test]
     fn failure_seals_both_paths_against_late_completion() {
-        for failed_at in [Requested, Running, Drained, Leave] {
+        for failed_at in [Requested, Running, TransportEmpty, Drained] {
             let change = Transition::new();
             assert!(change.request(11, true));
-            for (from, to) in [(Requested, Running), (Running, Drained), (Drained, Leave)] {
+            for (from, to) in [(Requested, Running), (Running, TransportEmpty), (TransportEmpty, Drained)] {
                 if from == failed_at { break; }
                 assert!(change.advance(11, from, to));
             }
