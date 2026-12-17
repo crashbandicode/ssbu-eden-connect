@@ -4,7 +4,8 @@
 //!
 //! Grammar, one entry per line (`\n` or `\r\n`, split exactly like the existing list reader):
 //!   * `token`                                   enables the built-in with that token;
-//!   * `token = kind, banner, host, port, code`  defines an instance.
+//!   * `token = opensmash, banner, host, port, code`  defines an OpenSmash-compatible instance;
+//!   * `token = nso, banner`                           defines an NSO-style stand-in.
 //!
 //! Any other line, including an empty one, is an error. Any error rejects the whole file.
 use super::{ServiceId, SERVICES};
@@ -35,9 +36,13 @@ pub(super) fn max_banner() -> usize {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Kind {
-    /// An OpenSmash-compatible service.
-    OpenSmash,
+pub(super) enum Kind<'a> {
+    /// `token = opensmash, banner, host, port, code`: an OpenSmash-compatible service at a
+    /// private IPv4 endpoint with a namespace code.
+    OpenSmash { host: Ipv4Addr, port: u16, code: &'a str },
+    /// `token = nso, banner`: an NSO-style stand-in; its endpoint comes from its own
+    /// companion data, not from this file.
+    Nso,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +53,8 @@ pub(super) enum Error {
     UnknownToken,
     DuplicateBuiltin,
     TooManyInstances,
-    /// The part after `=` does not hold exactly five comma-separated fields.
+    /// The part after `=` holds the wrong number of comma-separated fields for its kind
+    /// (five for `opensmash`, two for `nso`).
     FieldCount,
     BadToken,
     /// A defined token equals a built-in token.
@@ -64,11 +70,8 @@ pub(super) enum Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Instance<'a> {
     pub token: &'a str,
-    pub kind: Kind,
     pub banner: &'a str,
-    pub host: Ipv4Addr,
-    pub port: u16,
-    pub code: &'a str,
+    pub kind: Kind<'a>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -132,10 +135,23 @@ fn blank(text: &str) -> &str { text.trim_matches(|c| c == ' ' || c == '\t') }
 
 fn instance<'a>(token: &'a str, rest: &'a str) -> Result<Instance<'a>, Error> {
     let mut fields = rest.split(',').map(blank);
-    let (Some(kind), Some(banner), Some(host), Some(port), Some(code), None) =
-        (fields.next(), fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
-    else {
-        return Err(Error::FieldCount);
+    let kind = fields.next().unwrap_or_default();
+    let (banner, tail) = match kind {
+        "opensmash" => {
+            let (Some(banner), Some(host), Some(port), Some(code), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return Err(Error::FieldCount);
+            };
+            (banner, Some((host, port, code)))
+        }
+        "nso" => {
+            let (Some(banner), None) = (fields.next(), fields.next()) else {
+                return Err(Error::FieldCount);
+            };
+            (banner, None)
+        }
+        _ => return Err(Error::UnknownKind),
     };
     let token = blank(token);
     if token.is_empty()
@@ -146,16 +162,15 @@ fn instance<'a>(token: &'a str, rest: &'a str) -> Result<Instance<'a>, Error> {
     {
         return Err(Error::BadToken);
     }
-    let kind = match kind {
-        "opensmash" => Kind::OpenSmash,
-        _ => return Err(Error::UnknownKind),
-    };
     if banner.is_empty()
         || banner.len() > max_banner()
         || !banner.bytes().all(|b| (0x20..=0x7e).contains(&b) && b != b',')
     {
         return Err(Error::BadBanner);
     }
+    let Some((host, port, code)) = tail else {
+        return Ok(Instance { token, banner, kind: Kind::Nso });
+    };
     let host = private_host(host).ok_or(Error::BadHost)?;
     if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) { return Err(Error::BadPort); }
     let port = port.parse::<u16>().ok().filter(|port| *port != 0).ok_or(Error::BadPort)?;
@@ -166,7 +181,7 @@ fn instance<'a>(token: &'a str, rest: &'a str) -> Result<Instance<'a>, Error> {
     {
         return Err(Error::BadCode);
     }
-    Ok(Instance { token, kind, banner, host, port, code })
+    Ok(Instance { token, banner, kind: Kind::OpenSmash { host, port, code } })
 }
 
 /// `InternalService::parse` applies this rule inline (src/relay/quickplay.rs) where it cannot
@@ -193,12 +208,53 @@ mod tests {
         let config = ok(LINE);
         let all: Vec<_> = config.instances().copied().collect();
         assert_eq!(all, [Instance {
-            token: "lab", kind: Kind::OpenSmash, banner: "Lab Online",
-            host: Ipv4Addr::new(10, 0, 0, 7), port: 39421, code: "LabCode",
+            token: "lab", banner: "Lab Online",
+            kind: Kind::OpenSmash { host: Ipv4Addr::new(10, 0, 0, 7), port: 39421, code: "LabCode" },
         }]);
         assert!(config.builtins().is_empty());
-        let one = &all[0];
-        assert_eq!((one.kind, one.host, one.port), (Kind::OpenSmash, Ipv4Addr::new(10, 0, 0, 7), 39421));
+    }
+
+    #[test]
+    fn an_nso_instance_has_a_token_and_a_banner_only() {
+        let config = ok("dev-nso = nso, Dev NSO");
+        let all: Vec<_> = config.instances().copied().collect();
+        assert_eq!(all, [Instance { token: "dev-nso", banner: "Dev NSO", kind: Kind::Nso }]);
+        assert_eq!(ok("dev-nso=nso,Dev NSO\r\n").instances().count(), 1);
+        assert_eq!(ok(" dev-nso \t= nso ,\t Dev NSO ").instances().next().unwrap().banner, "Dev NSO");
+        // Both kinds in one file, in file order, counted together against the limit.
+        let both = ok("a = nso, A\nb = opensmash, B, 10.0.0.7, 1, c\nc = nso, C\nd = nso, D");
+        let kinds: Vec<_> = both.instances().map(|i| matches!(i.kind, Kind::Nso)).collect();
+        assert_eq!(kinds, [true, false, true, true]);
+        assert_eq!(err("a = nso, A\nb = nso, B\nc = nso, C\nd = nso, D\ne = nso, E"), Error::TooManyInstances);
+        assert_eq!(err("a = nso, A\nb = nso, B\nc = nso, C\nd = opensmash, D, 10.0.0.7, 1, c\ne = nso, E"),
+                   Error::TooManyInstances);
+    }
+
+    #[test]
+    fn nso_and_opensmash_lines_need_exactly_their_own_fields() {
+        for text in ["a = nso", "a = nso, A, 10.0.0.7", "a = nso, A, 10.0.0.7, 1, c", "a = nso, A,", "a = nso, , ",
+                     "a = opensmash, A", "a = opensmash, A, 10.0.0.7, 1", "a = opensmash, A, 10.0.0.7, 1, c,"] {
+            assert_eq!(err(text), Error::FieldCount, "{text:?}");
+        }
+        for text in ["a = , A", "a = NSO, A", "a = nso2, A", "a =", "a = eden-nso, A"] {
+            assert_eq!(err(text), Error::UnknownKind, "{text:?}");
+        }
+        // The kind is read first, so a bad token on an nso line still fails on the token.
+        assert_eq!(err("A = nso, A"), Error::BadToken);
+        assert_eq!(err("a = nso, "), Error::BadBanner);
+        let long = "B".repeat(22);
+        assert_eq!(err(&format!("a = nso, {long}")), Error::BadBanner);
+        assert_eq!(err("a = nso, A\u{e9}"), Error::BadBanner);
+    }
+    #[test]
+    fn nso_tokens_cannot_repeat_a_built_in_or_another_definition() {
+        for builtin in ["nintendo", "eden-nso", "opensmash-mock", "opensmash-official"] {
+            assert_eq!(err(&format!("{builtin} = nso, B")), Error::TokenIsBuiltin, "{builtin}");
+            assert_eq!(err(&format!("{builtin}\n{builtin} = nso, B")), Error::TokenIsBuiltin, "{builtin}");
+        }
+        assert_eq!(err("a = nso, A\na = nso, B"), Error::DuplicateToken);
+        assert_eq!(err("a = nso, A\na = opensmash, B, 10.0.0.7, 1, c"), Error::DuplicateToken);
+        assert_eq!(err("a = opensmash, B, 10.0.0.7, 1, c\na = nso, A"), Error::DuplicateToken);
     }
 
     #[test]
@@ -220,7 +276,7 @@ mod tests {
         ] {
             let config = ok(text);
             let one = config.instances().next().unwrap();
-            assert_eq!((one.token, one.banner, one.code), ("lab", "Lab Online", "LabCode"));
+            assert_eq!((one.token, one.banner), ("lab", "Lab Online"));
         }
         // Inside a field a blank stays: two words in a banner keep their space.
         assert_eq!(ok("lab = opensmash, A  B, 10.0.0.7, 1, c").instances().next().unwrap().banner, "A  B");
@@ -257,7 +313,7 @@ mod tests {
         assert_eq!(err("nintendo\nnintendo"), Error::DuplicateBuiltin);
         let four = ["a", "b", "c", "d", "e"].map(|t| format!("{t} = opensmash, B, 10.0.0.7, 1, c\n")).concat();
         assert_eq!(err(&four), Error::TooManyInstances);
-        for text in ["lab = opensmash, B, 10.0.0.7, 1", "lab = opensmash, B, 10.0.0.7, 1, c, d", "lab =",
+        for text in ["lab = opensmash, B, 10.0.0.7, 1", "lab = opensmash, B, 10.0.0.7, 1, c, d",
                      "lab = opensmash, B, C, 10.0.0.7, 1, c"] {
             assert_eq!(err(text), Error::FieldCount, "{text:?}");
         }
@@ -327,7 +383,7 @@ mod tests {
         assert_eq!(parse(&padded), Err(Error::TooLarge));
         // A full file of maximal lines fits the bound.
         let maximal = format!("{}\n", line(&token, &"B".repeat(21), "65535", &"c".repeat(MAX_CODE)));
-        let everything = format!("nintendo\r\neden-nso\r\nopensmash-mock\r\nopensmash-official\r\n{}", maximal.repeat(1)
+        let everything = format!("nintendo\r\neden-nso\r\nopensmash-mock\r\nopensmash-official\r\n{}", maximal.clone()
             + &maximal.replace(&token, &"b".repeat(MAX_TOKEN))
             + &maximal.replace(&token, &"c".repeat(MAX_TOKEN))
             + &maximal.replace(&token, &"d".repeat(MAX_TOKEN)));
@@ -351,7 +407,7 @@ mod tests {
         for port in ["+80", "-1", "8 0", "0x50", "", "1e3", "٣"] {
             assert_eq!(err(&format!("lab = opensmash, B, 10.0.0.7, {port}, c")), Error::BadPort, "{port:?}");
         }
-        assert_eq!(ok("lab = opensmash, B, 10.0.0.7, 0080, c").instances().next().unwrap().port, 80);
+        assert!(matches!(ok("lab = opensmash, B, 10.0.0.7, 0080, c").instances().next().unwrap().kind, Kind::OpenSmash { port: 80, .. }));
         for code in ["smash", "a\u{0}b", "a\u{1}b", "caf\u{e9}"] {
             assert_eq!(err(&format!("lab = opensmash, B, 10.0.0.7, 1, {code}")), Error::BadCode, "{code:?}");
         }
