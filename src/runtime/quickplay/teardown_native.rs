@@ -38,6 +38,7 @@ const SECURE_ACK: u64 = 1 << 4;
 static SECURE: Mutex<teardown::SecureDisconnect> = Mutex::new(teardown::SecureDisconnect::new());
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static OBSERVATION: VisitObservation = VisitObservation::new();
+pub(super) static STOCK_HISTORY: teardown::StockHistory = teardown::StockHistory::new();
 static MANAGER: AtomicUsize = AtomicUsize::new(0);
 static LOWER: AtomicUsize = AtomicUsize::new(0);
 static SYSTEM: AtomicUsize = AtomicUsize::new(0);
@@ -67,6 +68,13 @@ pub(super) fn owns_secure_session(owner: u64) -> bool {
 // setter first so the network manager sees the completed Back transition.
 #[skyline::hook(offset = SET_SEQUENCE_ONLINE)]
 unsafe fn ssc_set_sequence_online(lua: usize) -> i32 {
+    if super::destination() == Some(super::ServiceId::Nintendo) {
+        let result = original!()(lua);
+        if unsafe { field::<u8>(BASE.load(Acquire), ONLINE) } != 0 {
+            STOCK_HISTORY.opened();
+        }
+        return result;
+    }
     if !super::private_selected_this_boot() { return original!()(lua); }
     let owner = super::NATIVE.load(Acquire);
     if !owns_secure_session(owner) {
@@ -171,11 +179,17 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
             }
         }
         if running.is_none() {
-            if teardown::stock_requested(generation)
-                && retired_native(manager, base, lower, system, field(base, MESH_SLOT))
-            {
-                teardown::already_disconnected(generation);
-                return;
+            if teardown::stock_requested(generation) {
+                // This build has no generation-qualified proof for a previously
+                // connected stock endpoint. Even a later idle sample cannot supply it.
+                if !STOCK_HISTORY.unopened() {
+                    teardown::reject(generation);
+                    return;
+                }
+                if retired_native(manager, base, lower, system, field(base, MESH_SLOT)) {
+                    teardown::already_disconnected(generation);
+                    return;
+                }
             }
             if requested != Some(generation) || field::<usize>(owner, 0xa8) == 0 {
                 return;
@@ -233,10 +247,11 @@ unsafe fn observe(base: usize, generation: u32, manager: usize, lower: usize, sy
     if observed_generation(observation) != generation {
         return;
     }
+    let stock = teardown::stock_running(generation);
     if manager != MANAGER.load(Relaxed)
         || lower != LOWER.load(Relaxed)
         || system != SYSTEM.load(Relaxed)
-        || observation & ERROR != 0
+        || (!stock && observation & ERROR != 0)
     {
         finish(generation, false);
         return;
@@ -245,8 +260,9 @@ unsafe fn observe(base: usize, generation: u32, manager: usize, lower: usize, sy
         if !idle(manager, base) {
             return;
         }
-        if !teardown::graceful_logout(observation & JOB_SUCCESS != 0, observation & SECURE_ACK != 0)
-            || field::<u8>(manager, CONNECTED) != 0
+        if field::<u8>(manager, CONNECTED) != 0
+            || !teardown::transport_retired(stock.then_some(&STOCK_HISTORY),
+                observation & JOB_SUCCESS != 0, observation & SECURE_ACK != 0)
         {
             finish(generation, false);
             return;
@@ -297,6 +313,11 @@ unsafe fn ssc_teardown_logout_completion(ctx: &mut InlineCtx) {
 // the association. Auth and other visits must not provide this endpoint.
 #[skyline::hook(offset = SECURE_ATTACH, inline)]
 unsafe fn ssc_secure_attach(ctx: &mut InlineCtx) {
+    // The native successful Secure association also counts without a menu decision.
+    if super::destination() == Some(super::ServiceId::Nintendo) {
+        STOCK_HISTORY.opened();
+        return;
+    }
     if !super::private_selected_this_boot() { return; }
     let Ok(mut secure) = SECURE.try_lock() else { return };
     let super::account::Scope::Internal(visit) = super::native_scope() else { return };

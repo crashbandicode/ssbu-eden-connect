@@ -130,7 +130,11 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
 pub(super) fn allow_online_decision(owns_input: bool) -> bool {
     if switch::banner().is_some() { return false; }
     match destination() {
-        Some(ServiceId::Nintendo) => !private_owner_present(),
+        Some(ServiceId::Nintendo) if !private_owner_present() => {
+            teardown_native::STOCK_HISTORY.opened();
+            true
+        }
+        Some(ServiceId::Nintendo) => false,
         Some(_) => owns_input && take_native_for(NativeProfile::OpenSmash),
         None => false,
     }

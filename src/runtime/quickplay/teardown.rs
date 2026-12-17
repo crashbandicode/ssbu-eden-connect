@@ -57,6 +57,16 @@ impl VisitObservation {
     }
 }
 
+/// A stock menu entry or secure association permanently disqualifies the
+/// never-opened proof, including after Back or a failed switch in this boot.
+pub(super) struct StockHistory(std::sync::atomic::AtomicBool);
+
+impl StockHistory {
+    pub(super) const fn new() -> Self { Self(std::sync::atomic::AtomicBool::new(false)) }
+    pub(super) fn opened(&self) { self.0.store(true, std::sync::atomic::Ordering::Release); }
+    pub(super) fn unopened(&self) -> bool { !self.0.load(Acquire) }
+}
+
 pub(super) const IDLE_HANDLER: usize = 0x1681080;
 pub(super) const QUEUE: usize = 0x1c8;
 pub(super) const INDEX: usize = 0x214;
@@ -181,6 +191,16 @@ pub(super) fn graceful_logout(job_success: bool, secure_ack: bool) -> bool {
     job_success && secure_ack
 }
 
+// Only a stock predecessor that never entered Online may use native idle
+// without a wire witness. The caller separately checks the genuine logout
+// submission, connected clear and the same manager and lower owners.
+pub(super) fn transport_retired(stock: Option<&StockHistory>, job_success: bool, secure_ack: bool) -> bool {
+    match stock {
+        Some(history) => history.unopened(),
+        None => graceful_logout(job_success, secure_ack),
+    }
+}
+
 pub(crate) struct Transition(AtomicU64);
 
 impl Transition {
@@ -255,6 +275,10 @@ mod active {
 
     pub(in crate::runtime::quickplay) fn stock_requested(key: u32) -> bool {
         STOCK_EXIT.owner(Requested) == Some(key)
+    }
+
+    pub(in crate::runtime::quickplay) fn stock_running(key: u32) -> bool {
+        STOCK_EXIT.owner(Running) == Some(key)
     }
 
     /// Only a positively idle native owner can complete without a logout job.
@@ -520,6 +544,21 @@ mod tests {
             assert!(!check(&manager, &lower, &system, 0));
             lower.0[at] = 0;
         }
+    }
+
+    #[test]
+    fn only_unopened_stock_can_retire_without_a_transport_witness() {
+        let fresh = super::StockHistory::new();
+        assert!(super::transport_retired(Some(&fresh), false, false));
+        assert!(!super::transport_retired(None, true, false));
+        assert!(super::transport_retired(None, true, true));
+        fresh.opened();
+        // Even both bits from a private generation cannot prove stock closed.
+        assert!(!super::transport_retired(Some(&fresh), true, true));
+        // A later visit in the same boot cannot restore the never-opened proof.
+        fresh.opened();
+        assert!(!fresh.unopened());
+        assert!(super::StockHistory::new().unopened());
     }
 
     #[test]
