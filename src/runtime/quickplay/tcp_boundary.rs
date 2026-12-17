@@ -222,6 +222,8 @@ impl NexBackend for Relay {
 
 pub(crate) struct TcpForward<B: NexBackend = Relay> {
     backend: std::marker::PhantomData<fn(&mut B)>,
+    #[cfg(target_os = "switch")]
+    owner: super::BoundService,
     generation: NonZeroU32,
     mode: OnlineMode,
     virtual_service: Ipv4Addr,
@@ -238,6 +240,13 @@ impl<B: NexBackend> TcpForward<B> {
             return Err(io::ErrorKind::PermissionDenied.into());
         };
         let (store, generation) = publication_for(visit).ok_or(io::ErrorKind::PermissionDenied)?;
+        #[cfg(target_os = "switch")]
+        let owner = super::preparing_service(visit.admission.get()).ok_or(io::ErrorKind::PermissionDenied)?;
+        #[cfg(target_os = "switch")]
+        let listen = || {
+            let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+            sdk::tcp_listener(address, Some(owner))
+        };
         let auth = listen()?;
         let secure = listen()?;
         let ports = [auth.local_addr()?.port(), secure.local_addr()?.port()];
@@ -251,6 +260,8 @@ impl<B: NexBackend> TcpForward<B> {
             .map_err(|_| io::ErrorKind::AlreadyExists)?;
         Ok(Self {
             backend: std::marker::PhantomData,
+            #[cfg(target_os = "switch")]
+            owner,
             generation,
             mode,
             virtual_service,
@@ -296,6 +307,9 @@ impl<B: NexBackend> TcpForward<B> {
                 let progress = channel.pump(&mut || {
                     let (mode, now) = owned_current();
                     if mode == expected && matches!(backend.confirmed(mode, now), Ok(true)) {
+                        #[cfg(target_os = "switch")]
+                        return super::park::permit(self.owner);
+                        #[cfg(not(target_os = "switch"))]
                         return Ok(());
                     }
                     ended = true;
@@ -345,6 +359,8 @@ impl<B: NexBackend> TcpForward<B> {
             if guest.set_nonblocking(true).is_err() {
                 break;
             }
+            #[cfg(target_os = "switch")]
+            let _opening = super::park::permit(self.owner)?;
             if let Ok(upstream) = backend.open(service, source.port(), destination, &opening_current) {
                 let (mode, now) = opening_current();
                 if mode != expected || !matches!(backend.confirmed(mode, now), Ok(true)) {
@@ -393,18 +409,12 @@ impl<B: NexBackend> Drop for TcpForward<B> {
     }
 }
 
+#[cfg(not(target_os = "switch"))]
 fn listen() -> io::Result<TcpListener> {
     let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
-    #[cfg(target_os = "switch")]
-    {
-        sdk::tcp_listener(address)
-    }
-    #[cfg(not(target_os = "switch"))]
-    {
-        let socket = TcpListener::bind(address)?;
-        socket.set_nonblocking(true)?;
-        Ok(socket)
-    }
+    let socket = TcpListener::bind(address)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
 }
 
 #[cfg(target_os = "switch")]
@@ -415,7 +425,11 @@ pub(super) fn connect_raw(
     current: &dyn Fn() -> (OnlineMode, u64),
 ) -> io::Result<Arc<TcpStream>> {
     let deadline = Instant::now() + timeout;
-    sdk::connect_tcp(address, || {
+    let OnlineMode::Internal(visit) = mode else {
+        return Err(io::ErrorKind::NotConnected.into());
+    };
+    let owner = super::preparing_service(visit.admission.get()).ok_or(io::ErrorKind::NotConnected)?;
+    sdk::connect_tcp(address, Some(owner), || {
         if current().0 != mode {
             return Err(io::ErrorKind::NotConnected.into());
         }
@@ -504,7 +518,7 @@ impl Channel {
         }
     }
 
-    fn pump(&mut self, check: &mut impl FnMut() -> io::Result<()>) -> io::Result<bool> {
+    fn pump<P>(&mut self, check: &mut impl FnMut() -> io::Result<P>) -> io::Result<bool> {
         let outward = self.outbound.pump(&self.guest, &self.upstream, check)?;
         let inward = self.inbound.pump(&self.upstream, &self.guest, check)?;
         Ok(outward || inward)
@@ -534,20 +548,20 @@ impl Pipe {
         }
     }
 
-    fn pump(
+    fn pump<P>(
         &mut self,
         mut from: &TcpStream,
         mut to: &TcpStream,
-        check: &mut impl FnMut() -> io::Result<()>,
+        check: &mut impl FnMut() -> io::Result<P>,
     ) -> io::Result<bool> {
         if self.eof {
             return Ok(false);
         }
-        check()?;
+        let read = check()?;
         if self.start == self.end {
             match from.read(&mut self.bytes) {
                 Ok(0) => {
-                    check()?;
+                    let _half_close = check()?;
                     to.shutdown(Shutdown::Write)?;
                     self.eof = true;
                     return Ok(false);
@@ -560,7 +574,8 @@ impl Pipe {
                 Err(err) => return Err(err),
             }
         }
-        check()?;
+        drop(read);
+        let _write = check()?;
         match to.write(&self.bytes[self.start..self.end]) {
             Ok(0) => Err(io::ErrorKind::WriteZero.into()),
             Ok(count) => {

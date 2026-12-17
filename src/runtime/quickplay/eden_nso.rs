@@ -22,11 +22,13 @@ impl Routes {
         }
         let digest = self.leaf_pin().ok_or(io::ErrorKind::InvalidData)?;
         self.verify_roles(std::sync::Arc::from(ca_pem), current, |endpoint, ca| {
+            let _permit = super::park::permit(bound)?;
             let server = endpoint
                 .tls_name
                 .as_ref()
                 .ok_or(io::ErrorKind::InvalidData)?;
             super::super::https_probe::sdk::verify_companion(
+                bound,
                 endpoint.listener,
                 server,
                 ca,

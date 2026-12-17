@@ -188,12 +188,15 @@ macro_rules! entry {($name:ident,$idx:literal)=>{
         ".if {index} >= 15 && {index} <= 21 && {index} != 20",
         "adrp x16,{fixture}","add x16,x16,:lo12:{fixture}","ldarb w16,[x16]","cbnz w16,3f",
         "adrp x16,{fds}", "add x16,x16,:lo12:{fds}", "ldar w16,[x16]", "cbnz w16,3f", ".endif",
+        ".if {index} == 21",
+        "adrp x16,{retail_close}", "add x16,x16,:lo12:{retail_close}", "ldarb w16,[x16]", "cbnz w16,3f",
+        ".endif",
         "adrp x16,{idle}", "add x16,x16,:lo12:{idle}", "ldar x16,[x16]", "cbz x16,3f",
         "ldr x16,[x16,#{byte_offset}]", "br x16", "3:",
-        "sub sp,sp,#64","stp x0,x1,[sp]","stp x2,x3,[sp,#16]","stp x4,x5,[sp,#32]","str x30,[sp,#48]",
+        "sub sp,sp,#64","stp x0,x1,[sp]","stp x2,x3,[sp,#16]","stp x4,x5,[sp,#32]","str x30,[sp,#48]","str x19,[sp,#56]",
         "mov x0,{index}","mov x1,sp","bl {dispatch}","ldr x30,[sp,#48]","cbz x1,2f","mov x16,x1",
         "ldp x0,x1,[sp]","ldp x2,x3,[sp,#16]","ldp x4,x5,[sp,#32]","add sp,sp,#64","br x16","2:","add sp,sp,#64","ret",
-        index=const $idx,byte_offset=const ($idx*8),owner=sym OWNER,fds=sym BOOK,fixture=sym super::quickplay::PRIVATE_BOOT,idle=sym IDLE_TARGETS,dispatch=sym dispatch);}
+        index=const $idx,byte_offset=const ($idx*8),owner=sym OWNER,fds=sym BOOK,fixture=sym super::quickplay::PRIVATE_BOOT,idle=sym IDLE_TARGETS,retail_close=sym super::quickplay::retail_udp::NATIVE_CLOSE_READY,dispatch=sym dispatch);}
 }}
 entry!(init, 0);
 entry!(fini, 1);
@@ -290,6 +293,10 @@ pub(super) fn install() -> Result<(), &'static str> {
     ENABLED.store(true, Release);
     Ok(())
 }
+pub(super) fn retail_close_original() -> Option<usize> {
+    ENABLED.load(Acquire).then(|| ORIGINAL.get().unwrap()[21])
+}
+
 unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     // Restrict reads to arguments defined by the particular SDK signature.
     let get = |n: usize| unsafe { args.add(n).read() };
@@ -304,9 +311,11 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
     if !ENABLED.load(Acquire) {
         return native();
     }
-    if (15..=21).contains(&i) && super::quickplay::PRIVATE_BOOT.load(Acquire) {
+    if i == 21 {
         if let Some(value) = unsafe {
-            super::quickplay::retail_udp::shared(i, &get, ORIGINAL.get().unwrap()[i])
+            super::quickplay::retail_udp::shared_close(
+                get(0) as i32, ORIGINAL.get().unwrap()[i], get(6), get(7),
+            )
         } {
             return Outcome { value, native: 0 };
         }

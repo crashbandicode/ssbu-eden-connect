@@ -34,7 +34,11 @@ impl Scope {
     }
 
     fn revoke(&self) {
-        super::TEARDOWN.fail(self.tag.session);
+        // An explicit park is a local cut. Ordinary loss still goes through
+        // Failed and retains the existing recovery evidence.
+        if !crate::relay::park_transport::REGISTRY.parking(self.bound) {
+            super::TEARDOWN.fail(self.tag.session);
+        }
         self.stopped.store(true, Ordering::Release);
         for owner in [&READY, &SELECTED] {
             let _ =

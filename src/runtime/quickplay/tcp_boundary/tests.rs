@@ -141,6 +141,34 @@ fn revocation_discards_tcp_partial_suffix() {
 }
 
 #[test]
+fn parking_stock_blocks_a_buffered_write_after_its_read_permit_returns() {
+    use crate::relay::park_transport::Registry;
+    use crate::relay::quickplay::service::{BoundService, ServiceId};
+
+    let registry = Registry::new();
+    let stock = BoundService { service: ServiceId::Nintendo, generation: NonZeroU32::MIN };
+    registry.activate(stock).unwrap();
+    let (_guest, proxy_guest) = tcp_pair();
+    let (proxy_upstream, mut upstream) = tcp_pair();
+    let mut channel = Channel::new(proxy_guest, Arc::new(proxy_upstream));
+    channel.outbound.bytes[..3].copy_from_slice(b"old");
+    channel.outbound.end = 3;
+
+    let mut calls = 0;
+    let result = channel.pump(&mut || {
+        calls += 1;
+        if calls == 2 { registry.seal(stock).unwrap(); }
+        registry.io_owner(stock).map_err(|_| io::ErrorKind::NotConnected.into())
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotConnected);
+    drop(channel);
+    let mut leaked = Vec::new();
+    upstream.read_to_end(&mut leaked).unwrap();
+    assert!(leaked.is_empty());
+    assert_eq!(registry.drained(stock), Ok(true));
+}
+
+#[test]
 fn revocation_between_pipe_directions_blocks_guest_delivery() {
     let (mut guest, proxy_guest) = tcp_pair();
     let (proxy_upstream, mut upstream) = tcp_pair();

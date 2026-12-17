@@ -1,0 +1,1202 @@
+//! Boot-local attribution for park. A ticket names the object incarnation, not just its SDK number.
+use super::quickplay::service::{BoundService, SERVICES};
+use std::{
+    num::NonZeroU32,
+    sync::{
+        atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst},
+        Mutex, MutexGuard, TryLockError,
+    },
+};
+
+pub(crate) type ParkOwner = BoundService;
+#[cfg(target_os = "switch")]
+pub(crate) static REGISTRY: Registry = Registry::new();
+
+// Capacity exhaustion refuses the operation. It never displaces another live object.
+// The bit mask in a permit reserves exactly its transitive native dependencies.
+// The existing fixed TLS adapter budgets 4×3 resources and socket_book four FDs.
+// One u32 covers these alongside authenticated clients and alias descriptors.
+const SLOTS: usize = u32::BITS as usize;
+const FAULT: u64 = 1 << 63;
+const SEALED: u64 = 1 << 62;
+const OPEN: u8 = 0;
+const CLOSING: u8 = 1;
+const CLOSED: u8 = 2;
+const ABORTING: u8 = 3;
+const SHUT_DOWN: u8 = 4;
+const AWAIT_NATIVE_CLOSE: u8 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Handle {
+    Fd(i32),
+    Client(usize),
+    TlsContext(usize),
+    TlsConnection(usize),
+}
+
+impl Handle {
+    fn valid(self) -> bool {
+        match self {
+            Self::Fd(fd) => fd >= 0,
+            Self::Client(p) | Self::TlsContext(p) | Self::TlsConnection(p) => p != 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ticket {
+    owner: ParkOwner,
+    handle: Handle,
+    serial: u32,
+    index: u8,
+}
+
+impl Ticket {
+    pub(crate) fn owner(self) -> ParkOwner {
+        self.owner
+    }
+    pub(crate) fn handle(self) -> Handle {
+        self.handle
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Error {
+    Busy,
+    WrongOwner,
+    Sealed,
+    Stale,
+    Conflict,
+    Full,
+    Uncertain,
+}
+
+enum Relation {
+    Parent(Ticket),
+    Socket(Ticket),
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    handle: Handle,
+    serial: u32,
+    parent: u32,
+    fd: u32,
+    socket: u32,
+}
+
+struct State {
+    last_generation: [u32; SERVICES.len()],
+    serial: u32,
+    entries: [Entry; SLOTS],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Inventory {
+    pub(crate) sockets: usize,
+    pub(crate) tls: usize,
+    pub(crate) clients: usize,
+    pub(crate) sends_sealed: bool,
+}
+
+pub(crate) struct Registry {
+    state: Mutex<State>,
+    owner: AtomicU64,
+    in_flight: AtomicU64,
+    managed_sockets: AtomicUsize,
+    refs: [AtomicU32; SLOTS],
+    status: [AtomicU8; SLOTS],
+}
+
+pub(crate) struct IoPermit<'a> {
+    registry: &'a Registry,
+    owner: ParkOwner,
+    ticket: Option<Ticket>,
+    mask: u32,
+}
+
+// Owned by one SSC socket wrapper, including while its last Arc is on the lease worker.
+#[must_use]
+pub(crate) struct ManagedSocket<'a> {
+    registry: &'a Registry,
+    owner: ParkOwner,
+}
+
+impl ManagedSocket<'_> {
+    pub(crate) fn owner(&self) -> ParkOwner {
+        self.owner
+    }
+
+    pub(crate) fn closed(self, success: bool) {
+        if success {
+            let received = std::mem::ManuallyDrop::new(self);
+            received.registry.managed_sockets.fetch_sub(1, SeqCst);
+        }
+    }
+}
+
+impl Drop for ManagedSocket<'_> {
+    fn drop(&mut self) {
+        // No positive close receipt. Keep the count and fence its generation.
+        self.registry.uncertain(self.owner);
+    }
+}
+
+pub(crate) struct ClosePermit<'a> {
+    registry: &'a Registry,
+    ticket: Ticket,
+    previous: u8,
+    completed: bool,
+}
+
+pub(crate) struct AbortPermit<'a> {
+    registry: &'a Registry,
+    ticket: Ticket,
+    mask: u32,
+}
+
+fn indices(mask: u32) -> impl Iterator<Item = usize> {
+    let mut remaining = mask;
+    std::iter::from_fn(move || {
+        if remaining == 0 {
+            return None;
+        }
+        let i = remaining.trailing_zeros() as usize;
+        remaining &= remaining - 1;
+        Some(i)
+    })
+}
+
+impl Drop for IoPermit<'_> {
+    fn drop(&mut self) {
+        for i in indices(self.mask) {
+            self.registry.refs[i].fetch_sub(1, SeqCst);
+        }
+        self.registry.in_flight.fetch_sub(1, SeqCst);
+    }
+}
+
+impl ClosePermit<'_> {
+    pub(crate) fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+    pub(crate) fn finish(mut self, success: bool) {
+        self.registry.status[self.ticket.index as usize]
+            .store(if success { CLOSED } else { self.previous }, SeqCst);
+        self.completed = true;
+    }
+}
+
+impl Drop for ClosePermit<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.registry.status[self.ticket.index as usize].store(self.previous, SeqCst);
+        }
+    }
+}
+
+impl AbortPermit<'_> {
+    pub(crate) fn ticket(&self) -> Ticket {
+        self.ticket
+    }
+    pub(crate) fn finish(self, success: bool) {
+        if success {
+            self.set_status(SHUT_DOWN);
+        } else {
+            self.await_native_close();
+        }
+    }
+
+    // An unconnected SendTo socket can reject shutdown. Its descriptor and all
+    // aliases remain sealed until their own successful native Close.
+    pub(crate) fn await_native_close(self) {
+        self.set_status(AWAIT_NATIVE_CLOSE);
+    }
+
+    fn set_status(mut self, next: u8) {
+        for i in indices(self.mask) {
+            self.registry.status[i].store(next, SeqCst);
+        }
+        self.mask = 0;
+    }
+}
+
+impl Drop for AbortPermit<'_> {
+    fn drop(&mut self) {
+        for i in indices(self.mask) {
+            self.registry.status[i].store(OPEN, SeqCst);
+        }
+    }
+}
+
+impl Registry {
+    pub(crate) const fn new() -> Self {
+        const EMPTY: Entry = Entry {
+            handle: Handle::Fd(-1),
+            serial: 0,
+            parent: 0,
+            fd: 0,
+            socket: 0,
+        };
+        Self {
+            state: Mutex::new(State {
+                last_generation: [0; SERVICES.len()],
+                serial: 0,
+                entries: [EMPTY; SLOTS],
+            }),
+            owner: AtomicU64::new(0),
+            in_flight: AtomicU64::new(0),
+            managed_sockets: AtomicUsize::new(0),
+            refs: [const { AtomicU32::new(0) }; SLOTS],
+            status: [const { AtomicU8::new(CLOSED) }; SLOTS],
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, State>, Error> {
+        self.state.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => Error::Busy,
+            TryLockError::Poisoned(_) => Error::Uncertain,
+        })
+    }
+
+    pub(crate) fn owner(&self) -> Option<ParkOwner> {
+        let word = self.owner.load(SeqCst) & !(FAULT | SEALED);
+        let service = SERVICES.get((word >> 32) as usize)?.id;
+        Some(BoundService {
+            service,
+            generation: NonZeroU32::new(word as u32)?,
+        })
+    }
+
+    fn current(&self, owner: ParkOwner) -> Result<(), Error> {
+        let actual = self.owner.load(SeqCst);
+        if actual & !(FAULT | SEALED) != owner.key() {
+            Err(Error::WrongOwner)
+        } else if actual & FAULT != 0 {
+            Err(Error::Uncertain)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn uncertain(&self, owner: ParkOwner) {
+        let key = owner.key();
+        if self
+            .owner
+            .compare_exchange(key, key | FAULT, SeqCst, SeqCst)
+            == Err(key | SEALED)
+        {
+            let _ = self
+                .owner
+                .compare_exchange(key | SEALED, key | SEALED | FAULT, SeqCst, SeqCst);
+        }
+    }
+
+    pub(crate) fn activate(&self, owner: ParkOwner) -> Result<(), Error> {
+        let mut s = self.lock()?;
+        let held = self.owner.load(SeqCst);
+        if held != 0 {
+            self.current(owner)?;
+            return if held & SEALED != 0 {
+                Err(Error::Sealed)
+            } else {
+                Ok(())
+            };
+        }
+        let last = &mut s.last_generation[owner.service as usize];
+        if *last >= owner.generation.get() {
+            return Err(Error::Stale);
+        }
+        *last = owner.generation.get();
+        self.owner.store(owner.key(), SeqCst);
+        Ok(())
+    }
+
+    pub(crate) fn seal(&self, owner: ParkOwner) -> Result<(), Error> {
+        let key = owner.key();
+        let sealed = key | SEALED;
+        if let Err(actual) = self.owner.compare_exchange(key, sealed, SeqCst, SeqCst) {
+            if actual != sealed {
+                return Err(Self::denied(actual, key));
+            }
+        }
+        // Ticket admission can have observed the open generation under the state lock.
+        // Acquire that same lock after latching the seal, then account for every permit.
+        let _s = self.lock()?;
+        self.current(owner)?;
+        // A successful seal proves the SDK calls admitted before the cut have all returned.
+        if self.in_flight.load(SeqCst) != 0 {
+            Err(Error::Busy)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn index(&self, s: &State, ticket: Ticket) -> Result<usize, Error> {
+        if self.owner() != Some(ticket.owner) {
+            return Err(Error::WrongOwner);
+        }
+        let i = usize::from(ticket.index);
+        if s.entries[i].serial != ticket.serial
+            || s.entries[i].handle != ticket.handle
+            || self.status[i].load(SeqCst) == CLOSED
+        {
+            return Err(Error::Stale);
+        }
+        Ok(i)
+    }
+
+    fn token(&self, s: &State, owner: ParkOwner, i: usize) -> Ticket {
+        let e = s.entries[i];
+        Ticket {
+            owner,
+            handle: e.handle,
+            serial: e.serial,
+            index: i as u8,
+        }
+    }
+
+    pub(crate) fn lookup(&self, handle: Handle) -> Result<Option<Ticket>, Error> {
+        let s = self.lock()?;
+        let Some(owner) = self.owner() else {
+            return Ok(None);
+        };
+        Ok(s.entries
+            .iter()
+            .enumerate()
+            .position(|(i, e)| e.handle == handle && self.status[i].load(SeqCst) != CLOSED)
+            .map(|i| self.token(&s, owner, i)))
+    }
+
+    fn insert(
+        &self,
+        s: &mut State,
+        owner: ParkOwner,
+        handle: Handle,
+        parent: u32,
+        socket: u32,
+        target: Option<usize>,
+    ) -> Result<Ticket, Error> {
+        self.current(owner)?;
+        if !handle.valid() {
+            return Err(Error::Conflict);
+        }
+        let index = if let Some(i) = target {
+            i
+        } else {
+            if s.entries
+                .iter()
+                .enumerate()
+                .any(|(i, e)| e.handle == handle && self.status[i].load(SeqCst) != CLOSED)
+            {
+                return Err(Error::Conflict);
+            }
+            self.status
+                .iter()
+                .position(|v| v.load(SeqCst) == CLOSED)
+                .ok_or(Error::Full)?
+        };
+        let serial = s.serial.checked_add(1).ok_or(Error::Full)?;
+        s.serial = serial;
+        s.entries[index] = Entry {
+            handle,
+            serial,
+            parent,
+            fd: 0,
+            socket: if matches!(handle, Handle::Fd(_)) && socket == 0 {
+                serial
+            } else {
+                socket
+            },
+        };
+        self.status[index].store(OPEN, SeqCst);
+        Ok(self.token(s, owner, index))
+    }
+
+    pub(crate) fn register(&self, owner: ParkOwner, handle: Handle) -> Result<Ticket, Error> {
+        let mut s = self.lock()?;
+        self.current(owner)?;
+        if self.owner.load(SeqCst) & SEALED != 0 {
+            return Err(Error::Sealed);
+        }
+        self.insert(&mut s, owner, handle, 0, 0, None)
+    }
+
+    pub(crate) fn derive(&self, permit: &IoPermit<'_>, handle: Handle) -> Result<Ticket, Error> {
+        if !std::ptr::eq(permit.registry, self) {
+            return Err(Error::WrongOwner);
+        }
+        let mut s = self.lock()?;
+        self.insert(
+            &mut s,
+            permit.owner,
+            handle,
+            permit.ticket.map_or(0, |t| t.serial),
+            0,
+            None,
+        )
+    }
+
+    fn enter(
+        &self,
+        ticket: Ticket,
+        relation: Option<Relation>,
+        setup: bool,
+    ) -> Result<IoPermit<'_>, Error> {
+        let s = self.lock()?;
+        self.current(ticket.owner)?;
+        if self.owner.load(SeqCst) & SEALED != 0 {
+            return Err(Error::Sealed);
+        }
+        let mut mask = 0u32;
+        {
+            let i = self.index(&s, ticket)?;
+            if let Some(relation) = relation {
+                let (other, id) = match relation {
+                    Relation::Parent(parent) => (parent, s.entries[i].parent),
+                    Relation::Socket(fd)
+                        if matches!(ticket.handle, Handle::TlsConnection(_))
+                            && matches!(fd.handle, Handle::Fd(_)) =>
+                    {
+                        (fd, s.entries[i].fd)
+                    }
+                    Relation::Socket(_) => return Err(Error::Conflict),
+                };
+                self.index(&s, other)?;
+                if id != other.serial {
+                    return Err(Error::Stale);
+                }
+            }
+            if !setup && matches!(ticket.handle, Handle::TlsConnection(_)) && s.entries[i].fd == 0 {
+                return Err(Error::Stale);
+            }
+            let mut todo = 1u32 << i;
+            while todo != 0 {
+                let at = todo.trailing_zeros() as usize;
+                todo &= !(1 << at);
+                if mask & (1 << at) != 0 {
+                    continue;
+                }
+                if self.status[at].load(SeqCst) != OPEN {
+                    return Err(Error::Busy);
+                }
+                let e = s.entries[at];
+                mask |= 1 << at;
+                for id in [e.parent, e.fd].into_iter().filter(|&id| id != 0) {
+                    let pos = s
+                        .entries
+                        .iter()
+                        .position(|x| x.serial == id)
+                        .ok_or(Error::Stale)?;
+                    if self.status[pos].load(SeqCst) == CLOSED {
+                        return Err(Error::Stale);
+                    }
+                    todo |= (1 << pos) & !mask;
+                }
+            }
+        }
+        if indices(mask).any(|i| self.refs[i].load(SeqCst) == u32::MAX) {
+            return Err(Error::Full);
+        }
+        self.in_flight.fetch_add(1, SeqCst);
+        for i in indices(mask) {
+            self.refs[i].fetch_add(1, SeqCst);
+        }
+        Ok(IoPermit {
+            registry: self,
+            owner: ticket.owner,
+            ticket: Some(ticket),
+            mask,
+        })
+    }
+
+    pub(crate) fn allows(&self, owner: ParkOwner) -> bool {
+        self.owner.load(SeqCst) == owner.key()
+    }
+    pub(crate) fn parking(&self, owner: ParkOwner) -> bool {
+        self.owner.load(SeqCst) == (owner.key() | SEALED)
+    }
+
+    fn denied(word: u64, expected: u64) -> Error {
+        if word & !(FAULT | SEALED) != expected {
+            Error::WrongOwner
+        } else if word & FAULT != 0 {
+            Error::Uncertain
+        } else {
+            Error::Sealed
+        }
+    }
+    pub(crate) fn io_owner(&self, owner: ParkOwner) -> Result<IoPermit<'_>, Error> {
+        let expected = owner.key();
+        let before = self.owner.load(SeqCst);
+        if before != expected {
+            return Err(Self::denied(before, expected));
+        }
+        // The counter cannot wrap: each unit holds a distinct live guard on the
+        // call stack, and the supported process address space is smaller than u64.
+        self.in_flight.fetch_add(1, SeqCst);
+        let after = self.owner.load(SeqCst);
+        if after != expected {
+            self.in_flight.fetch_sub(1, SeqCst);
+            return Err(Self::denied(after, expected));
+        }
+        Ok(IoPermit {
+            registry: self,
+            owner,
+            ticket: None,
+            mask: 0,
+        })
+    }
+    pub(crate) fn hold_managed_socket(
+        &self,
+        permit: &IoPermit<'_>,
+    ) -> Result<ManagedSocket<'_>, Error> {
+        if !std::ptr::eq(permit.registry, self) {
+            return Err(Error::WrongOwner);
+        }
+        // An open admitted before seal can complete afterwards. Its permit pins this
+        // generation through publication; each successful native open publishes once.
+        let _state = self.lock()?;
+        self.current(permit.owner)?;
+        self.managed_sockets.fetch_add(1, SeqCst);
+        Ok(ManagedSocket {
+            registry: self,
+            owner: permit.owner,
+        })
+    }
+
+    pub(crate) fn io(&self, ticket: Ticket) -> Result<IoPermit<'_>, Error> {
+        self.enter(ticket, None, false)
+    }
+    pub(crate) fn setup(&self, ticket: Ticket) -> Result<IoPermit<'_>, Error> {
+        self.enter(ticket, None, true)
+    }
+
+    pub(crate) fn bind_tls(
+        &self,
+        connection: &IoPermit<'_>,
+        fd: &IoPermit<'_>,
+    ) -> Result<(), Error> {
+        if !std::ptr::eq(self, connection.registry)
+            || !std::ptr::eq(self, fd.registry)
+            || connection.owner != fd.owner
+        {
+            return Err(Error::WrongOwner);
+        }
+        let c = connection.ticket.ok_or(Error::Conflict)?;
+        let f = fd.ticket.ok_or(Error::Conflict)?;
+        if !matches!(c.handle, Handle::TlsConnection(_)) || !matches!(f.handle, Handle::Fd(_)) {
+            return Err(Error::Conflict);
+        }
+        // Both original native owners are reserved continuously across SetSocketDescriptor.
+        // A seal may race its return. We must still remember a successful bind.
+        let mut s = self.lock()?;
+        self.current(c.owner)?;
+        let i = self.index(&s, c)?;
+        self.index(&s, f)?;
+        if (s.entries[i].fd != 0 && s.entries[i].fd != f.serial) || fd.mask & (1 << i) != 0 {
+            return Err(Error::Conflict);
+        }
+        s.entries[i].fd = f.serial;
+        Ok(())
+    }
+
+    pub(crate) fn io_pair(&self, connection: Ticket, fd: Ticket) -> Result<IoPermit<'_>, Error> {
+        self.enter(connection, Some(Relation::Socket(fd)), false)
+    }
+    pub(crate) fn io_child(&self, child: Ticket, parent: Ticket) -> Result<IoPermit<'_>, Error> {
+        self.enter(child, Some(Relation::Parent(parent)), false)
+    }
+
+    pub(crate) fn alias(&self, source: &IoPermit<'_>, new_fd: i32) -> Result<Ticket, Error> {
+        if !std::ptr::eq(self, source.registry) {
+            return Err(Error::WrongOwner);
+        }
+        let t = source.ticket.ok_or(Error::Conflict)?;
+        let mut s = self.lock()?;
+        let e = s.entries[self.index(&s, t)?];
+        if !matches!(e.handle, Handle::Fd(_)) {
+            return Err(Error::Conflict);
+        }
+        // A dup has an independent descriptor lifetime, sharing the underlying socket.
+        self.insert(
+            &mut s,
+            t.owner,
+            Handle::Fd(new_fd),
+            e.parent,
+            e.socket,
+            None,
+        )
+    }
+
+    pub(crate) fn begin_close(&self, ticket: Ticket) -> Result<ClosePermit<'_>, Error> {
+        self.reserve_close(ticket, None)
+    }
+
+    pub(crate) fn begin_close_child(
+        &self,
+        ticket: Ticket,
+        parent: Ticket,
+    ) -> Result<ClosePermit<'_>, Error> {
+        self.reserve_close(ticket, Some(parent))
+    }
+
+    fn reserve_close(
+        &self,
+        ticket: Ticket,
+        parent: Option<Ticket>,
+    ) -> Result<ClosePermit<'_>, Error> {
+        let s = self.lock()?;
+        let i = self.index(&s, ticket)?;
+        if let Some(parent) = parent {
+            self.index(&s, parent)?;
+            if s.entries[i].parent != parent.serial {
+                return Err(Error::Stale);
+            }
+        }
+        let previous = self.status[i].load(SeqCst);
+        if self.refs[i].load(SeqCst) != 0
+            || !matches!(previous, OPEN | SHUT_DOWN | AWAIT_NATIVE_CLOSE)
+        {
+            return Err(Error::Busy);
+        }
+        self.status[i].store(CLOSING, SeqCst);
+        Ok(ClosePermit {
+            registry: self,
+            ticket,
+            previous,
+            completed: false,
+        })
+    }
+
+    // Called only after a successful native dup2. The previous destination no longer exists,
+    // even if publishing the replacement fails. Quarantine any unresolved new ownership.
+    pub(crate) fn replace(
+        &self,
+        source: &IoPermit<'_>,
+        mut dest: ClosePermit<'_>,
+    ) -> Result<Ticket, Error> {
+        let old = dest.ticket;
+        let result = (|| {
+            if !std::ptr::eq(self, source.registry)
+                || !std::ptr::eq(self, dest.registry)
+                || source.owner != old.owner
+            {
+                return Err(Error::WrongOwner);
+            }
+            let t = source.ticket.ok_or(Error::Conflict)?;
+            if !matches!(t.handle, Handle::Fd(_))
+                || !matches!(old.handle, Handle::Fd(_))
+                || t == old
+            {
+                return Err(Error::Conflict);
+            }
+            let mut s = self.lock()?;
+            let e = s.entries[self.index(&s, t)?];
+            let i = self.index(&s, old)?;
+            self.insert(&mut s, old.owner, old.handle, e.parent, e.socket, Some(i))
+        })();
+        if result.is_ok() {
+            dest.completed = true;
+        } else {
+            dest.registry.uncertain(old.owner);
+            dest.finish(true);
+        }
+        result
+    }
+
+    pub(crate) fn next_abort(&self, owner: ParkOwner) -> Result<Option<AbortPermit<'_>>, Error> {
+        let s = self.lock()?;
+        self.current(owner)?;
+        if self.owner.load(SeqCst) & SEALED == 0 {
+            return Err(Error::Conflict);
+        }
+        if self.in_flight.load(SeqCst) != 0 {
+            return Err(Error::Busy);
+        }
+        for (i, e) in s.entries.iter().enumerate() {
+            if !matches!(e.handle, Handle::Fd(_)) || self.status[i].load(SeqCst) != OPEN {
+                continue;
+            }
+            let mut mask = 0;
+            for (j, a) in s
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.socket == e.socket)
+            {
+                if !matches!(a.handle, Handle::Fd(_)) {
+                    continue;
+                }
+                match self.status[j].load(SeqCst) {
+                    OPEN => mask |= 1 << j,
+                    CLOSED => (),
+                    _ => {
+                        mask = 0;
+                        break;
+                    }
+                }
+            }
+            if mask != 0 {
+                for j in indices(mask) {
+                    self.status[j].store(ABORTING, SeqCst);
+                }
+                return Ok(Some(AbortPermit {
+                    registry: self,
+                    ticket: self.token(&s, owner, i),
+                    mask,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn inventory(&self, owner: BoundService) -> Result<Inventory, Error> {
+        let state = self.lock()?;
+        self.current(owner)?;
+        let mut counts = Inventory {
+            sockets: 0,
+            tls: 0,
+            clients: 0,
+            sends_sealed: false,
+        };
+        // Only a successful native close removes an object from this inventory.
+        for (entry, status) in state.entries.iter().zip(&self.status) {
+            if status.load(SeqCst) != CLOSED {
+                match entry.handle {
+                    Handle::Fd(_) => counts.sockets += 1,
+                    Handle::Client(_) => counts.clients += 1,
+                    Handle::TlsContext(_) | Handle::TlsConnection(_) => counts.tls += 1,
+                }
+            }
+        }
+        // Publications require the same lock, while successful closes may decrement
+        // the count. Check pending allocations after counting every published handle.
+        let word = self.owner.load(SeqCst);
+        let key = owner.key();
+        if word != key && word != (key | SEALED) {
+            return Err(Self::denied(word, key));
+        }
+        counts.sockets += self.managed_sockets.load(SeqCst);
+        if self.in_flight.load(SeqCst) != 0 {
+            return Err(Error::Busy);
+        }
+        self.current(owner)?;
+        counts.sends_sealed = word & SEALED != 0;
+        Ok(counts)
+    }
+
+    fn idle(&self) -> bool {
+        self.in_flight.load(SeqCst) == 0
+            && self.managed_sockets.load(SeqCst) == 0
+            && self.status.iter().all(|v| v.load(SeqCst) == CLOSED)
+    }
+    pub(crate) fn drained(&self, owner: ParkOwner) -> Result<bool, Error> {
+        let _s = self.lock()?;
+        self.current(owner)?;
+        Ok(self.owner.load(SeqCst) & SEALED != 0 && self.idle())
+    }
+    pub(crate) fn retire(&self, owner: ParkOwner) -> Result<(), Error> {
+        let _s = self.lock()?;
+        self.current(owner)?;
+        if self.owner.load(SeqCst) & SEALED == 0 || !self.idle() {
+            return Err(Error::Busy);
+        }
+        self.owner
+            .compare_exchange(owner.key() | SEALED, 0, SeqCst, SeqCst)
+            .map(|_| ())
+            .map_err(|_| Error::Uncertain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::quickplay::service::ServiceId;
+    use super::*;
+
+    fn visit(service: ServiceId, n: u32) -> ParkOwner {
+        ParkOwner {
+            service,
+            generation: NonZeroU32::new(n).unwrap(),
+        }
+    }
+    fn close(r: &Registry, t: Ticket) {
+        r.begin_close(t).unwrap().finish(true);
+    }
+
+    #[test]
+    fn seal_excludes_new_submissions_and_drains_before_shutdown_not_before_native_close() {
+        let r = Registry::new();
+        let v = visit(ServiceId::Nintendo, 1);
+        r.activate(v).unwrap();
+        let no_fd = r.io_owner(v).unwrap();
+        let fd = r.derive(&no_fd, Handle::Fd(7)).unwrap();
+        let io = r.io(fd).unwrap();
+        assert_eq!(r.seal(v), Err(Error::Busy));
+        assert!(!r.allows(v));
+        assert!(r.parking(v));
+        assert_eq!(r.owner(), Some(v));
+        assert!(matches!(r.io(fd), Err(Error::Sealed)));
+        assert!(matches!(r.io_owner(v), Err(Error::Sealed)));
+        assert!(matches!(r.next_abort(v), Err(Error::Busy)));
+        drop(io);
+        let second = r.derive(&no_fd, Handle::Fd(8)).unwrap();
+        drop(no_fd);
+        r.seal(v).unwrap();
+        let abort = r.next_abort(v).unwrap().unwrap();
+        assert_eq!(abort.ticket(), fd);
+        assert!(matches!(r.begin_close(fd), Err(Error::Busy)));
+        drop(abort); // No native shutdown call was made.
+        r.next_abort(v).unwrap().unwrap().finish(true);
+        let next = r.next_abort(v).unwrap().unwrap();
+        assert_eq!(next.ticket(), second);
+        next.finish(true);
+        assert!(r.next_abort(v).unwrap().is_none());
+        assert!(!r.drained(v).unwrap());
+        close(&r, fd);
+        close(&r, second);
+        assert!(r.drained(v).unwrap());
+        r.retire(v).unwrap();
+    }
+
+    #[test]
+    fn rejected_shutdown_waits_for_each_alias_close_and_other_socket_still_aborts() {
+        let r = Registry::new();
+        let v = visit(ServiceId::Nintendo, 1);
+        r.activate(v).unwrap();
+        let udp = r.register(v, Handle::Fd(8)).unwrap();
+        let alias = r.alias(&r.io(udp).unwrap(), 9).unwrap();
+        let other = r.register(v, Handle::Fd(10)).unwrap();
+        r.seal(v).unwrap();
+
+        let rejected = r.next_abort(v).unwrap().unwrap();
+        assert_eq!(rejected.ticket(), udp);
+        rejected.await_native_close();
+        assert_eq!(
+            r.status[usize::from(alias.index)].load(SeqCst),
+            AWAIT_NATIVE_CLOSE
+        );
+        let independent = r.next_abort(v).unwrap().unwrap();
+        assert_eq!(independent.ticket(), other);
+        independent.finish(true);
+        assert_eq!(r.status[usize::from(other.index)].load(SeqCst), SHUT_DOWN);
+        assert!(r.next_abort(v).unwrap().is_none());
+
+        close(&r, other);
+        close(&r, udp);
+        r.begin_close(alias).unwrap().finish(false);
+        assert!(!r.drained(v).unwrap());
+        assert!(r.next_abort(v).unwrap().is_none());
+        close(&r, alias);
+        assert!(r.drained(v).unwrap());
+    }
+
+    #[test]
+    fn dup_replacement_retires_only_old_incarnation_and_shuts_socket_once() {
+        let r = Registry::new();
+        let v = visit(ServiceId::Internal, 9);
+        r.activate(v).unwrap();
+        let src = r.register(v, Handle::Fd(3)).unwrap();
+        let dst = r.register(v, Handle::Fd(4)).unwrap();
+        let source_io = r.io(src).unwrap();
+        let closing = r.begin_close(dst).unwrap();
+        assert_eq!(closing.ticket().owner(), v);
+        assert_eq!(closing.ticket().handle(), Handle::Fd(4));
+        closing.finish(false);
+        assert!(r.io(dst).is_ok());
+        let alias = r.replace(&source_io, r.begin_close(dst).unwrap()).unwrap();
+        assert!(matches!(r.begin_close(dst), Err(Error::Stale)));
+        let alias2 = r.alias(&source_io, 6).unwrap();
+        assert_ne!(src, alias);
+        drop(source_io);
+        close(&r, src);
+        r.io(alias).unwrap();
+        r.seal(v).unwrap();
+        let a = r.next_abort(v).unwrap().unwrap();
+        assert!(matches!(r.begin_close(alias2), Err(Error::Busy)));
+        a.finish(true);
+        assert!(r.next_abort(v).unwrap().is_none());
+        close(&r, alias);
+        close(&r, alias2);
+        r.retire(v).unwrap();
+    }
+
+    #[test]
+    fn tls_io_pins_exact_native_dependencies_and_old_fd_reuse_cannot_rebind_it() {
+        let r = Registry::new();
+        let v = visit(ServiceId::EdenNso, 3);
+        r.activate(v).unwrap();
+        let ctx = r.register(v, Handle::TlsContext(100)).unwrap();
+        let client = r.register(v, Handle::Client(101)).unwrap();
+        let fd = r.derive(&r.io(client).unwrap(), Handle::Fd(5)).unwrap();
+        let conn = r
+            .derive(&r.io(ctx).unwrap(), Handle::TlsConnection(102))
+            .unwrap();
+        // Original native SetSocketDescriptor failure leaves the dependent connection unbound.
+        assert!(matches!(r.io(conn), Err(Error::Stale)));
+        let binding = r.setup(conn).unwrap();
+        let sock = r.io(fd).unwrap();
+        r.bind_tls(&binding, &sock).unwrap();
+        assert!(r.io_child(fd, client).is_ok());
+        assert!(matches!(r.io_child(fd, ctx), Err(Error::Stale)));
+
+        drop(sock);
+        drop(binding);
+        let outgoing = r.io_pair(conn, fd).unwrap();
+        for t in [conn, fd, ctx, client] {
+            assert!(matches!(r.begin_close(t), Err(Error::Busy)));
+        }
+        drop(outgoing);
+        close(&r, fd);
+        let new_fd = r.register(v, Handle::Fd(5)).unwrap();
+        assert!(matches!(r.io(conn), Err(Error::Stale)));
+        assert!(matches!(r.begin_close(fd), Err(Error::Stale)));
+        assert_eq!(r.lookup(Handle::Fd(5)).unwrap(), Some(new_fd));
+        r.seal(v).unwrap();
+        close(&r, new_fd);
+        assert!(!r.drained(v).unwrap());
+        for t in [ctx, conn, client] {
+            close(&r, t);
+        }
+        r.retire(v).unwrap();
+    }
+
+    #[test]
+    fn empty_park_generation_reuse_unknown_and_late_callback() {
+        let r = Registry::new();
+        let a = visit(ServiceId::Nintendo, 1);
+        let b = visit(ServiceId::Internal, 1);
+        r.activate(a).unwrap();
+        assert_eq!(r.lookup(Handle::Fd(3)).unwrap(), None);
+        r.seal(a).unwrap();
+        assert!(r.drained(a).unwrap());
+        r.retire(a).unwrap();
+        r.activate(b).unwrap();
+        assert!(matches!(r.io_owner(a), Err(Error::WrongOwner)));
+        r.uncertain(a);
+        assert!(r.io_owner(b).is_ok());
+        r.seal(b).unwrap();
+        r.retire(b).unwrap();
+        assert_eq!(r.activate(a), Err(Error::Stale));
+        let next = visit(ServiceId::Nintendo, 2);
+        r.activate(next).unwrap();
+        r.seal(next).unwrap();
+        assert!(r.parking(next));
+        r.uncertain(next);
+        assert!(!r.parking(next));
+        assert_eq!(r.owner(), Some(next));
+        assert!(matches!(r.io_owner(next), Err(Error::Uncertain)));
+        assert_eq!(r.retire(next), Err(Error::Uncertain));
+        assert!(matches!(r.activate(b), Err(Error::WrongOwner)));
+    }
+
+    #[test]
+    fn sealed_child_close_requires_its_exact_original_parent() {
+        let r = Registry::new();
+        let v = visit(ServiceId::Nintendo, 1);
+        r.activate(v).unwrap();
+        let old = r.register(v, Handle::Client(42)).unwrap();
+        let stale = r.derive(&r.io(old).unwrap(), Handle::Fd(4)).unwrap();
+        close(&r, old);
+        let current = r.register(v, Handle::Client(42)).unwrap();
+        let fd = r.derive(&r.io(current).unwrap(), Handle::Fd(5)).unwrap();
+        r.seal(v).unwrap();
+        assert!(matches!(
+            r.begin_close_child(stale, current),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(r.begin_close_child(fd, old), Err(Error::Stale)));
+        let destroying = r.begin_close(current).unwrap();
+        r.begin_close_child(fd, current).unwrap().finish(true);
+        destroying.finish(true);
+        assert!(!r.drained(v).unwrap());
+        close(&r, stale);
+        assert!(r.drained(v).unwrap());
+    }
+
+    #[test]
+    fn a_contended_seal_fences_new_io_before_the_state_lock_becomes_available() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        let next = visit(ServiceId::Internal, 2);
+        r.activate(stock).unwrap();
+        let lock = r.lock().unwrap();
+        assert_eq!(r.seal(stock), Err(Error::Busy));
+        assert!(!r.allows(stock));
+        assert!(matches!(r.io_owner(stock), Err(Error::Sealed)));
+        drop(lock);
+        r.seal(stock).unwrap();
+        r.retire(stock).unwrap();
+        r.activate(next).unwrap();
+        assert_eq!(r.seal(stock), Err(Error::WrongOwner));
+        assert!(r.allows(next));
+    }
+
+    #[test]
+    fn managed_sockets_count_through_worker_join_and_only_after_native_close() {
+        let r = Registry::new();
+        let owner = visit(ServiceId::Internal, 2);
+        r.activate(owner).unwrap();
+        let permit = r.io_owner(owner).unwrap();
+        let editor_socket = r.hold_managed_socket(&permit).unwrap();
+        assert_eq!(r.seal(owner), Err(Error::Busy));
+        let worker_socket = std::sync::Arc::new(r.hold_managed_socket(&permit).unwrap());
+        let editor_view = std::sync::Arc::clone(&worker_socket);
+        assert_eq!(editor_view.owner(), owner);
+        drop(editor_view);
+        drop(permit);
+        assert!(r.next_abort(owner).unwrap().is_none());
+        assert_eq!(r.inventory(owner).unwrap().sockets, 2);
+        assert_eq!(r.retire(owner), Err(Error::Busy));
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let socket = std::sync::Arc::into_inner(worker_socket).unwrap();
+                    socket.closed(true);
+                })
+                .join()
+                .unwrap();
+        });
+        assert_eq!(r.inventory(owner).unwrap().sockets, 1);
+        assert!(!r.drained(owner).unwrap());
+        editor_socket.closed(true);
+        assert_eq!(r.inventory(owner).unwrap().sockets, 0);
+        assert!(r.drained(owner).unwrap());
+        r.retire(owner).unwrap();
+    }
+
+    #[test]
+    fn managed_socket_missing_or_failed_close_prevents_a_zero_receipt() {
+        for reported_failure in [false, true] {
+            let r = Registry::new();
+            let owner = visit(ServiceId::EdenNso, 1);
+            r.activate(owner).unwrap();
+            let permit = r.io_owner(owner).unwrap();
+            let socket = r.hold_managed_socket(&permit).unwrap();
+            let other = Registry::new();
+            assert!(matches!(
+                other.hold_managed_socket(&permit),
+                Err(Error::WrongOwner)
+            ));
+            drop(permit);
+            r.seal(owner).unwrap();
+            if reported_failure {
+                socket.closed(false);
+            } else {
+                drop(socket);
+            }
+            assert_eq!(r.inventory(owner), Err(Error::Uncertain));
+            assert_eq!(r.retire(owner), Err(Error::Uncertain));
+        }
+    }
+
+    #[test]
+    fn stock_inventory_requires_proven_quiescent_owner_and_a_separate_send_seal() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        let private = visit(ServiceId::Internal, 1);
+        let empty = Inventory {
+            sockets: 0,
+            tls: 0,
+            clients: 0,
+            sends_sealed: false,
+        };
+        assert_eq!(r.inventory(stock), Err(Error::WrongOwner));
+        r.activate(stock).unwrap();
+        assert_eq!(r.inventory(private), Err(Error::WrongOwner));
+        assert_eq!(r.inventory(stock).unwrap(), empty);
+        let pending = r.io_owner(stock).unwrap();
+        assert_eq!(r.inventory(stock), Err(Error::Busy));
+        assert_eq!(r.seal(stock), Err(Error::Busy));
+        assert_eq!(r.inventory(stock), Err(Error::Busy));
+        drop(pending);
+        assert_eq!(
+            r.inventory(stock).unwrap(),
+            Inventory {
+                sends_sealed: true,
+                ..empty
+            }
+        );
+        let lock = r.lock().unwrap();
+        assert_eq!(r.inventory(stock), Err(Error::Busy));
+        drop(lock);
+        r.uncertain(stock);
+        assert_eq!(r.inventory(stock), Err(Error::Uncertain));
+    }
+
+    #[test]
+    fn inventory_counts_aliases_and_tls_until_their_exact_native_destruction() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let client = r.register(stock, Handle::Client(10)).unwrap();
+        let fd = r.derive(&r.io(client).unwrap(), Handle::Fd(3)).unwrap();
+        let alias = r.alias(&r.io(fd).unwrap(), 4).unwrap();
+        let context = r.register(stock, Handle::TlsContext(11)).unwrap();
+        let conn = r
+            .derive(&r.io(context).unwrap(), Handle::TlsConnection(12))
+            .unwrap();
+        r.bind_tls(&r.setup(conn).unwrap(), &r.io(fd).unwrap())
+            .unwrap();
+        let mut expected = Inventory {
+            sockets: 2,
+            tls: 2,
+            clients: 1,
+            sends_sealed: false,
+        };
+        assert_eq!(r.inventory(stock).unwrap(), expected);
+        r.seal(stock).unwrap();
+        expected.sends_sealed = true;
+        let abort = r.next_abort(stock).unwrap().unwrap();
+        assert_eq!(r.inventory(stock).unwrap(), expected);
+        abort.await_native_close();
+        let close_alias = r.begin_close(alias).unwrap();
+        assert_eq!(r.inventory(stock).unwrap(), expected);
+        close_alias.finish(true);
+        expected.sockets -= 1;
+        assert!(matches!(r.begin_close(alias), Err(Error::Stale)));
+        assert_eq!(r.inventory(stock).unwrap(), expected);
+        for ticket in [fd, conn, context, client] {
+            close(&r, ticket);
+        }
+        assert_eq!(
+            r.inventory(stock).unwrap(),
+            Inventory {
+                sockets: 0,
+                tls: 0,
+                clients: 0,
+                sends_sealed: true
+            }
+        );
+    }
+
+    #[test]
+    fn capacity_refuses_without_eviction_and_exhausted_serial_never_wraps() {
+        let r = Registry::new();
+        let v = visit(ServiceId::Nintendo, 1);
+        r.activate(v).unwrap();
+        let first = r.register(v, Handle::Fd(0)).unwrap();
+        for fd in 1..SLOTS {
+            r.register(v, Handle::Fd(fd as i32)).unwrap();
+        }
+        assert_eq!(r.register(v, Handle::Fd(32)), Err(Error::Full));
+        assert_eq!(r.lookup(Handle::Fd(0)).unwrap(), Some(first));
+        close(&r, first);
+        r.lock().unwrap().serial = u32::MAX;
+        assert_eq!(r.register(v, Handle::Fd(0)), Err(Error::Full));
+        assert!(matches!(r.io(first), Err(Error::Stale)));
+    }
+
+    #[test]
+    fn hook_contention_is_nonblocking_and_cannot_be_read_as_unknown() {
+        let r = Registry::new();
+        let v = visit(ServiceId::OpenSmash, 1);
+        r.activate(v).unwrap();
+        let guard = r.lock().unwrap();
+        assert_eq!(r.lookup(Handle::Fd(3)), Err(Error::Busy));
+        assert!(r.allows(v));
+        assert!(r.io_owner(v).is_ok());
+        drop(guard);
+        assert!(r.io_owner(v).is_ok());
+    }
+}

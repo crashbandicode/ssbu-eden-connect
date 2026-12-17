@@ -171,8 +171,8 @@ mod native {
     pub(in crate::runtime) fn remember(key: u64, client: usize, connection: usize, fd: i32) -> bool {
         if NativeProfile::from_key(key) != Some(NativeProfile::OpenSmash) { return false; }
         WITNESS.remember(Descriptor { key, client, connection, fd }, || {
-            matches!(super::super::native_scope(),
-                super::super::Scope::Internal(visit) if visit.admission.get() == key)
+            matches!(crate::runtime::quickplay::native_scope(),
+                crate::runtime::quickplay::account::Scope::Internal(visit) if visit.admission.get() == key)
         });
         true
     }
@@ -197,27 +197,29 @@ mod native {
 
     #[skyline::hook(offset=0x3698, inline)]
     unsafe fn close_call(ctx: &mut InlineCtx) {
-        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         // Only the direct SDK-close path for a nonnull connection reaches this
         // instruction. The null path jumps to +0x36a4; a custom closer tail-calls.
-        // Stock has copied the caller's connection and fd to x20 and w19.
         let fd = ctx.registers[19].x() as i32;
         let connection = ctx.registers[20].x() as usize;
+        let frame = ctx.registers[29].x() as usize;
+        super::super::park_io::note_close(fd, connection, frame);
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         WITNESS.observe(|entry| {
             if entry.old.fd == fd && entry.old.connection == connection {
-                entry.close_call(fd, connection, context(ctx.registers[29].x() as usize));
+                entry.close_call(fd, connection, context(frame));
             }
         });
     }
 
     #[skyline::hook(offset=0x225c8c, inline)]
     unsafe fn cleanup_end(ctx: &mut InlineCtx) {
-        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         let Some(retail) = super::super::RETAIL.get() else { return };
         // A return from curl_easy_cleanup leaves LR at +0x225c80 through
         // both stock stores. The branch for a null incoming handle skips them.
         if ctx.registers[30].x() as usize != retail.base + 0x225c80 { return; }
         let client = ctx.registers[19].x() as usize;
+        super::super::park_io::finish_easy(client);
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
         WITNESS.observe(|entry| {
             if entry.old.client == client {
                 let easy = unsafe { (client as *const usize).read() };
@@ -235,11 +237,14 @@ mod native {
     unsafe extern "C" fn close(fd: i32, caller: usize, frame: usize) -> i32 {
         let Some(retail) = super::super::RETAIL.get() else { return super::super::fail(107) };
         let Some(original) = retail.curl_close else { return super::super::fail(107) };
-        if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { original(fd) }; }
+        if !crate::runtime::quickplay::private_selected_this_boot() {
+            return super::super::park_io::close_fd(fd, caller, frame, || unsafe { original(fd) });
+        }
         let resource = super::super::fixed_tls::Resource::Socket(fd);
         let Ok(fixed) = super::super::fixed_tls::begin_close(resource) else {
             return super::super::fail(11);
         };
+        let native_frame = frame;
         let frame = if caller == retail.base + 0x36ac { frame } else { 0 };
         let ticket = WITNESS.observe(|entry| {
             if entry.old.fd != fd { return None; }
@@ -247,7 +252,7 @@ mod native {
             entry.closing(fd, frame).then_some((entry.old.key, frame))
         }).flatten();
 
-        let result = unsafe { original(fd) };
+        let result = super::super::park_io::close_fd(fd, caller, native_frame, || unsafe { original(fd) });
         super::super::fixed_tls::finish_close(fixed, result == 0);
         if let Some((key, frame)) = ticket {
             WITNESS.observe(|entry| {

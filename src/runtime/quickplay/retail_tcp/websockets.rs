@@ -1,12 +1,12 @@
-//! Private WebSocket work from native scheduling through return of its original runnable.
-use crate::relay::quickplay::service::{BoundService, ServiceScope};
+//! NEX WebSocket work from native scheduling through return of its original runnable.
+use crate::relay::quickplay::service::{BoundService, ServiceId, ServiceScope};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, AcqRel, Relaxed, Release}};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ServiceKey(u64);
 
 impl ServiceKey {
-    fn new(bound: BoundService) -> Self {
+    pub(super) fn new(bound: BoundService) -> Self {
         Self(bound.key())
     }
 
@@ -16,6 +16,15 @@ impl ServiceKey {
 
     pub(super) fn matches(self, scope: ServiceScope) -> bool {
         matches!(scope, ServiceScope::Private(bound) if self == Self::new(bound))
+    }
+
+    pub(super) fn live(self, scope: ServiceScope, owner: Option<BoundService>) -> bool {
+        let Some(owner) = owner else { return false };
+        self == Self::new(owner) && match scope {
+            ServiceScope::Stock => owner.service == ServiceId::Nintendo,
+            ServiceScope::Private(bound) => owner == bound,
+            ServiceScope::Closed => false,
+        }
     }
 }
 
@@ -60,24 +69,26 @@ impl WebSockets {
         self.0.iter().all(|slot| slot.object.load(Acquire) == 0 || slot.key.load(Acquire) != bound.key())
     }
 
-    pub(super) fn failed_start(&self, object: usize) {
-        if object != 0 {
-            for slot in &self.0 {
-                if slot.object.compare_exchange(object, 0, AcqRel, Relaxed).is_ok() {
-                    break;
-                }
+    pub(super) fn failed_start(&self, object: usize) -> Option<ServiceKey> {
+        if object == 0 { return None; }
+        for slot in &self.0 {
+            if slot.object.compare_exchange(object, object | 1, AcqRel, Relaxed).is_ok() {
+                let key = ServiceKey(slot.key.load(Acquire));
+                slot.object.store(0, Release);
+                return Some(key);
             }
         }
+        None
     }
 
     pub(super) fn run(&self, object: usize, thread: usize, client: usize,
-        scope: impl FnOnce() -> ServiceScope, original: impl FnOnce()) -> bool
+        live: impl FnOnce(ServiceKey) -> bool, original: impl FnOnce()) -> bool
     {
         if object == 0 { return false; }
         let Some(slot) = self.0.iter().find(|s|
             s.object.compare_exchange(object, object | 1, AcqRel, Relaxed).is_ok()
         ) else { return false };
-        let valid = thread != 0 && client != 0 && ServiceKey(slot.key.load(Acquire)).matches(scope());
+        let valid = thread != 0 && client != 0 && live(ServiceKey(slot.key.load(Acquire)));
         if valid {
             slot.client.store(client, Relaxed);
             slot.thread.store(thread, Release);
@@ -130,7 +141,6 @@ impl WebSockets {
 mod tests {
     use super::*;
 
-    use crate::relay::quickplay::service::ServiceId;
     use std::num::NonZeroU32;
 
     fn bound(service: ServiceId, generation: u32) -> BoundService {
@@ -143,10 +153,10 @@ mod tests {
         let old = bound(ServiceId::Internal, 7);
         let next = bound(ServiceId::Internal, 8);
         assert!(jobs.schedule(0x20, old));
-        assert!(jobs.run(0x20, 10, 80, || ServiceScope::Private(old), || {
+        assert!(jobs.run(0x20, 10, 80, |key| key.matches(ServiceScope::Private(old)), || {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    jobs.failed_start(0x20);
+                    assert_eq!(jobs.failed_start(0x20), None);
                     assert!(!jobs.schedule(0x20, next));
                     assert_eq!(jobs.current(11), None);
                 });
@@ -156,7 +166,7 @@ mod tests {
         }));
         assert_eq!(jobs.current(10), None);
         assert!(jobs.schedule(0x20, next));
-        assert!(jobs.run(0x20, 10, 81, || ServiceScope::Private(next),
+        assert!(jobs.run(0x20, 10, 81, |key| key.matches(ServiceScope::Private(next)),
             || assert_eq!(jobs.current(10), Some((ServiceKey::new(next), 81)))));
     }
 
@@ -166,9 +176,9 @@ mod tests {
         let old = bound(ServiceId::Internal, 7);
         let other = ServiceScope::Private(bound(ServiceId::OpenSmash, 7));
         assert!(jobs.schedule(8, old));
-        assert!(!jobs.run(8, 10, 80, || other, || panic!("stale runnable started")));
+        assert!(!jobs.run(8, 10, 80, |key| key.matches(other), || panic!("stale runnable started")));
         assert!(jobs.schedule(8, old));
-        assert!(jobs.run(8, 10, 80, || ServiceScope::Private(old), || {
+        assert!(jobs.run(8, 10, 80, |key| key.matches(ServiceScope::Private(old)), || {
             let (owner, _) = jobs.current(10).unwrap();
             assert!(owner.matches(ServiceScope::Private(old)));
             assert!(!owner.matches(other));
@@ -183,7 +193,7 @@ mod tests {
         assert!(ServiceKey::new(visit).fixed());
         assert!(jobs.schedule(8, visit));
         assert!(!jobs.drained(visit));
-        assert!(jobs.run(8, 10, 80, || ServiceScope::Private(visit), || {
+        assert!(jobs.run(8, 10, 80, |key| key.matches(ServiceScope::Private(visit)), || {
             assert_eq!(jobs.object(10), Some(8));
             jobs.create_connection(10, 32, 40);
             assert!(!jobs.owns_connection(10, 40));
@@ -206,16 +216,51 @@ mod tests {
         assert!(!jobs.schedule(0, first));
         for object in [8, 16, 24, 32] { assert!(jobs.schedule(object, first)); }
         assert!(!jobs.schedule(40, first));
-        jobs.failed_start(16);
+        assert_eq!(jobs.failed_start(16), Some(ServiceKey::new(first)));
         assert!(!jobs.schedule(24, second));
         assert!(jobs.schedule(40, second));
-        assert!(!jobs.run(16, 10, 80, || ServiceScope::Private(first), || panic!("failed start ran")));
-        assert!(!jobs.run(8, 10, 80, || ServiceScope::Private(second), || panic!("stale job ran")));
+        assert!(!jobs.run(16, 10, 80, |key| key.matches(ServiceScope::Private(first)), || panic!("failed start ran")));
+        assert!(!jobs.run(8, 10, 80, |key| key.matches(ServiceScope::Private(second)), || panic!("stale job ran")));
         assert!(jobs.schedule(8, second));
         for object in [8, 24, 32, 40] {
             let expected = if object == 8 || object == 40 { second } else { first };
-            assert!(jobs.run(object, 10, 80, || ServiceScope::Private(expected),
+            assert!(jobs.run(object, 10, 80, |key| key.matches(ServiceScope::Private(expected)),
                 || assert_eq!(jobs.current(10), Some((ServiceKey::new(expected), 80)))));
         }
     }
+
+    #[test]
+    fn stock_websocket_keeps_old_generation_across_a_replacement() {
+        let jobs = WebSockets::new();
+        let old = bound(ServiceId::Nintendo, 1);
+        let new = bound(ServiceId::Nintendo, 2);
+        assert!(jobs.schedule(8, old));
+        assert!(!jobs.drained(old));
+        assert!(!jobs.run(8, 10, 80, |key| key.live(ServiceScope::Stock, Some(new)),
+            || panic!("old stock work ran for a new generation")));
+        assert!(jobs.drained(old));
+        assert!(jobs.schedule(8, new));
+        assert!(jobs.run(8, 10, 80, |key| key.live(ServiceScope::Stock, Some(new)), || {
+            let (key, _) = jobs.current(10).unwrap();
+            assert!(!jobs.drained(new));
+            assert!(!key.live(ServiceScope::Closed, Some(new)));
+            assert!(!key.live(ServiceScope::Stock, Some(old)));
+        }));
+        assert!(jobs.drained(new));
+    }
+    #[test]
+    fn missing_owner_cannot_rebind_a_scheduled_stock_worker() {
+        let jobs = WebSockets::new();
+        let old = bound(ServiceId::Nintendo, 1);
+        let next = bound(ServiceId::Nintendo, 2);
+        assert!(jobs.schedule(8, old));
+        assert!(!jobs.drained(old));
+        assert!(!jobs.run(8, 10, 80, |key| key.live(ServiceScope::Stock, None),
+            || panic!("worker ran while the registry had no owner")));
+        assert!(jobs.drained(old));
+        assert!(jobs.schedule(8, next));
+        assert!(!jobs.run(8, 10, 80, |key| key.live(ServiceScope::Stock, Some(old)),
+            || panic!("worker ran with a stale owner")));
+    }
+
 }

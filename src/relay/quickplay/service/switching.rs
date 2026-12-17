@@ -19,7 +19,7 @@ const TICK_MASK: u64 = (1 << STEP_SHIFT) - 1;
 #[derive(Clone, Copy)]
 pub(crate) enum Step {
     Arm = 1,
-    NativeLogout,
+    Park,
     Open,
 }
 impl Deadline {
@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn a_paused_worker_cannot_issue_a_step_after_the_independent_banner_refusal() {
-        for step in [Step::Arm, Step::NativeLogout, Step::Open] {
+        for step in [Step::Arm, Step::Park, Step::Open] {
             let mut s = Request::new();
             let clock = Deadline::new();
             let id = s.start(7, 100, &clock).unwrap();
@@ -246,7 +246,7 @@ mod tests {
         assert!(s.claim(id, 8));
         assert!(s.commit(id, Step::Arm, 101, &clock));
         assert!(!s.commit(id, Step::Arm, 102, &clock));
-        assert!(s.commit(id, Step::NativeLogout, 103, &clock));
+        assert!(s.commit(id, Step::Park, 103, &clock));
         assert!(s.commit(id, Step::Open, 104, &clock));
         s.phase = Phase::Opening(8);
         assert!(!clock.allows_opening(8, 8, || 100 + DEADLINE));

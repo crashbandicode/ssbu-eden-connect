@@ -6,6 +6,7 @@ mod teardown_native;
 use teardown::{Phase, STATE as TEARDOWN};
 pub(in crate::runtime) mod switch;
 mod lease;
+pub(in crate::runtime) mod park;
 mod recovery_lease;
 mod save_native;
 mod default_image;
@@ -67,6 +68,7 @@ pub(in crate::runtime) fn regional_account_visit() -> Option<crate::https::Visit
     if !PRIVATE_BOOT.load(Ordering::Acquire) || destination() != Some(ServiceId::OpenSmash) { return None; }
     let key = SELECTED.load(Ordering::Acquire);
     if NativeProfile::from_key(key) != Some(NativeProfile::OpenSmash) { return None; }
+    preparing_service(key)?;
     let OnlineMode::Internal(mut visit) = preparation_mode(key) else { return None };
     visit.admission = std::num::NonZeroU64::new((1u64 << 63) | key)?;
     Some(visit)
@@ -84,7 +86,8 @@ pub(in crate::runtime) fn preparing_service(key: u64) -> Option<BoundService> {
         || !matches!(preparation_mode(key), OnlineMode::Internal(_)) {
         return None;
     }
-    Some(BoundService { service, generation: NonZeroU32::new(u32::try_from(key).ok()?)? })
+    let bound = BoundService { service, generation: NonZeroU32::new(u32::try_from(key).ok()?)? };
+    park::allows(bound).then_some(bound)
 }
 
 pub(in crate::runtime) fn service_scope() -> ServiceScope {
@@ -94,7 +97,8 @@ pub(in crate::runtime) fn service_scope() -> ServiceScope {
             return ServiceScope::Private(bound);
         }
     }
-    if destination() == Some(ServiceId::Nintendo) && !private_owner_present() {
+    if destination() == Some(ServiceId::Nintendo) && !private_owner_present()
+        && park::owner().is_some_and(|b| b.service == ServiceId::Nintendo && park::allows(b)) {
         ServiceScope::Stock
     } else {
         ServiceScope::Closed
@@ -145,7 +149,7 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
 pub(super) fn allow_online_decision(owns_input: bool) -> bool {
     if switch::banner().is_some() { return false; }
     match destination() {
-        Some(ServiceId::Nintendo) if !private_owner_present() => {
+        Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => {
             teardown_native::STOCK_HISTORY.opened();
             true
         }
@@ -195,7 +199,7 @@ pub(super) fn install(boot: Boot) {
     // Install while the plugin starts. Never patch a native task or its import
     // while the player is switching services. Cold callbacks pass through.
     let prepared = *HOOKS.get_or_init(|| {
-        teardown_native::install() && account::install() && retail_tcp::install()
+        park::boot() && teardown_native::install() && account::install() && retail_tcp::install()
             && retail_udp::install() && super::shared_game_hooks().is_ok() && rating::install()
             && save_preferences::supported() && save_native::install() && save_writer::install()
             && play_report::install() && friends_history::install()
@@ -216,9 +220,17 @@ fn warm_preinstalled() -> bool {
 }
 
 pub(super) fn reserve_selection(profile: NativeProfile, generation: u32) -> bool {
-    PRIVATE_BOOT.load(Ordering::Acquire) && !interrupted_boot() && !save_view::busy() && !TEARDOWN.busy() && generation != 0 && local_scene::main_menu()
-        && NATIVE.load(Ordering::Acquire) == 0 && editor::form_generation() == generation
-        && SELECTED.compare_exchange(0, profile.key(generation), Ordering::AcqRel, Ordering::Acquire).is_ok()
+    let Some(service) = destination().filter(|s| *s != ServiceId::Nintendo) else { return false };
+    let Some(epoch) = NonZeroU32::new(generation) else { return false };
+    let key = profile.key(generation);
+    if !PRIVATE_BOOT.load(Ordering::Acquire) || interrupted_boot() || save_view::busy() || TEARDOWN.busy()
+        || !local_scene::main_menu() || NATIVE.load(Ordering::Acquire) != 0 || editor::form_generation() != generation
+        || SELECTED.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    if park::activate(BoundService { service, generation: epoch }) { return true; }
+    let _ = SELECTED.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
+    false
 }
 
 pub(super) fn selected_for(generation: u32) -> bool {
@@ -337,7 +349,7 @@ impl<P: EntryProvider> Entry<P> {
             save_view::open(key, binding)?;
             None
         } else {
-            let socket = Arc::new(BoundUdp::bind_socket(0)?);
+            let socket = Arc::new(BoundUdp::bind_private(0, bound)?);
             let lease = relay.start_lease(key, start, Arc::clone(&socket))?;
             Some((lease, socket))
         };
@@ -407,7 +419,7 @@ impl<P: EntryProvider> Entry<P> {
             if !save_view::attached(bound)? { return Ok(None); }
             // The view is published only after its stores and writer belong to this visit.
             self.start = Instant::now();
-            let socket = Arc::new(BoundUdp::bind_socket(0)?);
+            let socket = Arc::new(BoundUdp::bind_private(0, bound)?);
             let lease = relay.start_lease(key, self.start, Arc::clone(&socket))?;
             self.transport = Some((lease, socket));
         }

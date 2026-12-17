@@ -276,9 +276,12 @@ fn select(choice: Choice, visit: Visit, game: Option<Visit>, serial: u64, deadli
                 crate::runtime::quickplay::regional_game_visit(game.admission.get() as u32) == Some(game)
             })
     };
+    let bound = crate::runtime::quickplay::park::account_owner(visit).ok()?;
+    if bound.is_some() != game.is_some() { return None; }
     let probe_owner = || live().then_some(visit);
     let resolve = |region: Region| {
         if !live() { return None; }
+        let _permit = bound.map(crate::runtime::quickplay::park::permit).transpose().ok()?;
         public_address::resolve(&CString::new(region.endpoint().0).ok()?)
     };
     if let Choice::Fixed(region) = choice { return Some((region, resolve(region)?)); }
@@ -287,8 +290,8 @@ fn select(choice: Choice, visit: Visit, game: Option<Visit>, serial: u64, deadli
     let mut nonces = [0; 72];
     crate::entropy::fill(&mut nonces).ok()?;
     if !live() { return None; }
-    let mut socket = if game.is_some() {
-        ProbeSocket::Native(native_probe_io(visit, probe_owner(), || BoundUdp::bind_socket(0)).ok()?)
+    let mut socket = if let Some(owner) = bound {
+        ProbeSocket::Native(native_probe_io(visit, probe_owner(), || BoundUdp::bind_private(0, owner)).ok()?)
     } else {
         ProbeSocket::Rooms(Udp::open(0, visit.scene).ok()?)
     };

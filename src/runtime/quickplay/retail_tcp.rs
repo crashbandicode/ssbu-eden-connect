@@ -3,15 +3,20 @@
 pub(super) mod recovery_fd;
 pub(super) mod fixed_names;
 mod fixed_tls;
+mod park_io;
 use fixed_tls::Resource;
 
 pub(super) fn fixed_drained(bound: BoundService) -> bool {
     WEBSOCKETS.drained(bound) && fixed_tls::drained(bound)
 }
+
+pub(super) fn transport_workers_drained(bound: BoundService) -> bool {
+    WEBSOCKETS.drained(bound) && park_io::native_connects_drained(bound)
+}
 mod websockets;
 
-use super::{account::Scope, native_scope, service_scope, tcp_boundary, BoundService, ServiceScope};
-use crate::{imports, relay::quickplay::GAME_SERVICE};
+use super::{park, retail_udp, service_scope, tcp_boundary, BoundService, ServiceScope};
+use crate::{imports, relay::{park_transport::{Handle, Ticket, REGISTRY}, quickplay::GAME_SERVICE}};
 use skyline::{
     hooks::{getRegionAddress, InlineCtx, Region},
     libc, nn,
@@ -125,25 +130,29 @@ unsafe fn station_address(ctx: &mut InlineCtx) {
 // when its scheduler stores the callback, before any thread can consume it.
 #[skyline::hook(offset=0x224430, inline)]
 unsafe fn schedule_websocket(ctx: &mut InlineCtx) {
-    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-    let scope = service_scope();
-    if matches!(scope, ServiceScope::Stock) { return; }
-
     ctx.registers[8].set_x(reject_websocket as *const () as u64);
-    let ServiceScope::Private(bound) = scope else { return };
+    let Some(bound) = live_owner() else { return };
+    let Ok(_permit) = park::permit(bound) else { return };
     let object = ctx.registers[20].x() as usize;
-    if WEBSOCKETS.schedule(object, bound) {
-        ctx.registers[8].set_x(run_websocket as *const () as u64);
+    if object == 0 { return; }
+    let client = unsafe { ((object + 0x58) as *const usize).read() };
+    let Ok(ticket) = REGISTRY.register(bound, Handle::Client(client)) else { return };
+    if !WEBSOCKETS.schedule(object, bound) {
+        park_io::retire(ticket);
+        return;
     }
+    ctx.registers[8].set_x(run_websocket as *const () as u64);
 }
 
 // The stock start result is false if it could not launch the runnable.
 #[skyline::hook(offset=0x22443c, inline)]
 unsafe fn websocket_started(ctx: &mut InlineCtx) {
-    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if ctx.registers[0].x() as u32 == 0 {
         let object = ctx.registers[20].x() as usize;
-        WEBSOCKETS.failed_start(object);
+        if let Some(key) = WEBSOCKETS.failed_start(object) {
+            let client = unsafe { ((object + 0x58) as *const usize).read() };
+            park_io::finish_unstarted(client, key);
+        }
     }
 }
 
@@ -162,8 +171,15 @@ unsafe extern "C" fn run_websocket(object: *mut u8) {
     };
     let client = unsafe { object.add(0x58).cast::<usize>().read() };
     let thread = unsafe { nn::os::GetCurrentThread() } as usize;
+    let mut claimed = None;
     let ran = WEBSOCKETS.run(object as usize, thread, client,
-        service_scope,
+        |key| {
+            let Ok(Some(ticket)) = REGISTRY.lookup(Handle::Client(client)) else { return false };
+            claimed = (key == websockets::ServiceKey::new(ticket.owner())).then_some(ticket);
+            claimed.is_some() && live_owner().is_some_and(|owner| {
+                key.live(service_scope(), Some(owner)) && REGISTRY.allows(owner)
+            })
+        },
         || {
             if let Some((owner, _)) = current_websocket().filter(|(key, _)| key.fixed()) {
                 let allowed = fixed_names::selected().is_some_and(|bound| {
@@ -175,6 +191,7 @@ unsafe extern "C" fn run_websocket(object: *mut u8) {
             let original = unsafe { std::mem::transmute::<usize, WsRun>(retail.base + WS_RUN) };
             unsafe { original(object) };
         });
+    if let Some(ticket) = claimed { park_io::finish_run(ticket); }
     if !ran { unsafe { reject_websocket(object) }; }
 }
 
@@ -199,6 +216,24 @@ fn current_websocket() -> Option<(websockets::ServiceKey, usize)> {
     WEBSOCKETS.current(thread)
 }
 
+fn live_owner() -> Option<BoundService> {
+    let owner = park::owner()?;
+    websockets::ServiceKey::new(owner).live(service_scope(), Some(owner)).then_some(owner)
+}
+
+fn captured_client() -> Option<Ticket> {
+    let (key, client) = current_websocket()?;
+    let ticket = REGISTRY.lookup(Handle::Client(client)).ok()??;
+    (key == websockets::ServiceKey::new(ticket.owner())).then_some(ticket)
+}
+
+fn websocket_client() -> Result<Option<Ticket>, ()> {
+    if current_websocket().is_none() { return Ok(None); }
+    let ticket = captured_client().ok_or(())?;
+    if live_owner() != Some(ticket.owner()) { return Err(()); }
+    Ok(Some(ticket))
+}
+
 #[unsafe(naked)]
 unsafe extern "C" fn curl_connect_entry() {
     core::arch::naked_asm!("mov x3, x30", "mov x4, x19", "b {dispatch}", dispatch=sym curl_connect);
@@ -206,16 +241,19 @@ unsafe extern "C" fn curl_connect_entry() {
 
 #[unsafe(naked)]
 unsafe extern "C" fn connect_entry() {
-    core::arch::naked_asm!("mov x3, x30", "b {dispatch}", dispatch=sym connect);
+    core::arch::naked_asm!("mov x3, x30", "mov x4, x19", "b {dispatch}", dispatch=sym connect);
 }
 
 // The numeric fixture station bypasses DNS. A fallback, including one
 // scheduled by the game at title startup, must not resolve a retail host.
 unsafe extern "C" fn resolve(node: *const i8, service: *const i8, hints: *const std::ffi::c_void,
     result: *mut *mut std::ffi::c_void) -> i32 {
-    if !crate::runtime::quickplay::private_selected_this_boot() || matches!(native_scope(), Scope::Stock) && current_websocket().is_none() {
+    if matches!(service_scope(), ServiceScope::Stock) {
+        let _permit = live_owner().and_then(|owner| park::permit(owner).ok());
         if let Some(retail) = RETAIL.get() {
-            return unsafe { (retail.resolve)(node, service, hints, result) };
+            if _permit.is_some() {
+                return unsafe { (retail.resolve)(node, service, hints, result) };
+            }
         }
     }
     if !result.is_null() { unsafe { result.write(std::ptr::null_mut()) }; }
@@ -227,9 +265,17 @@ unsafe extern "C" fn resolve(node: *const i8, service: *const i8, hints: *const 
 unsafe extern "C" fn curl_resolve(
     node: *const i8, options: *mut c_void, result: *mut c_void,
 ) -> *mut c_void {
-    if !crate::runtime::quickplay::private_selected_this_boot() || matches!(native_scope(), Scope::Stock) && current_websocket().is_none() {
+    if matches!(service_scope(), ServiceScope::Stock) {
         if let Some(retail) = RETAIL.get() {
-            return unsafe { (retail.curl_resolve)(node, options, result) };
+            match websocket_client() {
+                Ok(None) => return unsafe { (retail.curl_resolve)(node, options, result) },
+                Ok(Some(client)) => {
+                    if let Ok(_permit) = REGISTRY.io(client) {
+                        return unsafe { (retail.curl_resolve)(node, options, result) };
+                    }
+                }
+                Err(()) => {}
+            }
         }
     }
     std::ptr::null_mut()
@@ -257,40 +303,65 @@ fn guest_source(fd: i32) -> Option<u16> {
     std::num::NonZeroU16::new(source.port()).map(|port| port.get())
 }
 
-unsafe extern "C" fn connect(fd: i32, address: *const libc::sockaddr_in, length: u32, caller: usize) -> i32 {
+unsafe extern "C" fn connect(fd: i32, address: *const libc::sockaddr_in, length: u32, caller: usize, device: usize) -> i32 {
     let Some(retail) = RETAIL.get() else { return fail(107) };
-    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { (retail.connect)(fd, address, length) }; }
+    let Some(site) = caller.checked_sub(retail.base) else { return fail(13) };
     let scope = service_scope();
-    let owner = current_websocket();
-    if matches!(scope, ServiceScope::Stock) && owner.is_none() {
-        return unsafe { (retail.connect)(fd, address, length) };
+    let device = match site {
+        0x1bdbcc => device,
+        // Any deferred call must enter through the installed worker carrying
+        // the ticket captured at publication, even if native memory was reused.
+        0x1bdd08 => return fail(107),
+        _ if matches!(scope, ServiceScope::Stock) => {
+            if !matches!(REGISTRY.lookup(Handle::Fd(fd)), Ok(None)) { return fail(107); }
+            return unsafe { (retail.connect)(fd, address, length) };
+        }
+        _ => return fail(13),
+    };
+    let Some(ticket) = retail_udp::device_ticket(fd, device) else { return fail(107) };
+    unsafe { connect_owned(retail, scope, ticket, fd, address, length) }
+}
+
+unsafe fn connect_owned(retail: &Retail, scope: ServiceScope, ticket: Ticket, fd: i32,
+    address: *const libc::sockaddr_in, length: u32) -> i32 {
+    if live_owner() != Some(ticket.owner()) || ticket.handle() != Handle::Fd(fd) {
+        return fail(107);
     }
-    let ServiceScope::Private(bound) = scope else { return fail(107) };
-    if owner.is_some_and(|(key, _)| !key.matches(scope))
-        || !matches!(caller.checked_sub(retail.base), Some(0x1bdbcc | 0x1bdd08)) {
-        return fail(13);
+    let Ok(_permit) = REGISTRY.io(ticket) else { return fail(107) };
+    match scope {
+        ServiceScope::Stock => unsafe { (retail.connect)(fd, address, length) },
+        ServiceScope::Private(bound) => unsafe { redirect(retail.connect, get_errno, bound, fd, address, length, None) },
+        ServiceScope::Closed => fail(107),
     }
-    unsafe { redirect(retail.connect, get_errno, bound, fd, address, length, None) }
 }
 
 unsafe extern "C" fn curl_connect(
     fd: i32, address: *const libc::sockaddr_in, length: u32, caller: usize, connection: usize,
 ) -> i32 {
     let Some(retail) = RETAIL.get() else { return fail(107) };
-    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { (retail.curl_connect)(fd, address, length) }; }
-    let owner = current_websocket();
     let scope = service_scope();
-    if owner.is_none() && matches!(scope, ServiceScope::Stock) {
-        return unsafe { (retail.curl_connect)(fd, address, length) };
-    }
-    let (Some((key, client)), ServiceScope::Private(bound)) = (owner, scope) else { return fail(107) };
-    if !key.matches(scope) || caller.checked_sub(retail.base) != Some(0x3f18) || fd < 0 {
+    let parent = match websocket_client() {
+        Ok(None) if matches!(scope, ServiceScope::Stock) && park_io::unowned_connection(connection, fd) =>
+            return unsafe { (retail.curl_connect)(fd, address, length) },
+        Ok(Some(parent)) => parent,
+        _ => return fail(107),
+    };
+    let Handle::Client(client) = parent.handle() else { return fail(107) };
+    if caller.checked_sub(retail.base) != Some(0x3f18) || fd < 0 {
         return fail(13);
     }
     // The stock per-client SOCKOPTFUNCTION records the real descriptor at
     // +0x225d20, synchronously before cURL issues nnsocketConnect at +0x3f14.
-    if unsafe { ((client + 8) as *const i32).read() } != fd {
+    if connection == 0 || unsafe {
+        ((client + 8) as *const i32).read() != fd
+            || (connection as *const usize).read() != (client as *const usize).read()
+    } {
         return fail(13);
+    }
+    let Ok(_permit) = park_io::connect_fd(parent, connection, fd) else { return fail(107) };
+    let bound = parent.owner();
+    if matches!(scope, ServiceScope::Stock) {
+        return unsafe { (retail.curl_connect)(fd, address, length) };
     }
     if bound.service == super::ServiceId::EdenNso {
         if address.is_null() || length as usize != size_of::<libc::sockaddr_in>() {
@@ -364,7 +435,10 @@ pub(super) fn warm() -> bool {
 
 pub(super) fn install() -> bool {
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
+    let rodata = unsafe { getRegionAddress(Region::Rodata) } as usize;
+    let Some(text_len) = rodata.checked_sub(base) else { return false };
     if !WINDOWS.iter().chain(RECOVERY_WINDOWS).all(|&(offset, expected)| {
+        if !offset.checked_add(64).is_some_and(|end| end <= text_len) { return false; }
         let bytes = unsafe { std::slice::from_raw_parts((base + offset) as *const u8, 64) };
         bytes.iter().fold(2166136261u32, |hash, byte| (hash ^ u32::from(*byte)).wrapping_mul(16777619)) == expected
     }) { return false; }
@@ -404,6 +478,14 @@ pub(super) fn install() -> bool {
         }
         return false;
     }
+    if !park_io::install(base) {
+        for &(site, saved, replacement) in patches.iter().rev() {
+            if slot_target(site.slot) == replacement {
+                let _ = Patch::in_text(site.slot).data(saved);
+            }
+        }
+        return false;
+    }
     skyline::install_hooks!(use_auth_url, auth_url, station_address, schedule_websocket, websocket_started);
     recovery_fd::install();
     // The companion has its own qualification. Its worker reads readiness
@@ -429,6 +511,32 @@ const WINDOWS: &[(usize, u32)] = &[
     (0x3adc, 0x83b91dad),
     (0x3f14, 0x38104275),
     (0x65a0, 0x6e09874c),
+    (0x1be01c, 0x759190af),
+    (0x1bdccc, 0xa463a915),
+    (0x225d30, 0xb04e03dc),
+    (0x2666c, 0x1ee2014a),
+    (0x26700, 0xa5547a44),
+    (0x26728, 0x9634f4ad),
+    (0x26774, 0x85b66f93),
+    (0x26f14, 0x9b555850),
+    (0x26fd4, 0x521a2036),
+    (0x26c54, 0xf6fb179d),
+    (0x26d9c, 0xa6168dba),
+    (0x26cd0, 0xccd62658),
+    (0x26e0c, 0xf3688518),
+    (0x26970, 0xa69e696b),
+    (0x16214, 0xb0cfd443),
+    (0x162d4, 0x8fd39fd1),
+    (0x13744, 0x6b82f150),
+    (0x26748, 0x2994b670),
+    (0x3214, 0xf706b3b5),
+    (0x33b4, 0x50720880),
+    (0x34e4, 0x9ea274fa),
+    (0x3558, 0x8cd38227),
+    (0x3a34, 0xf5ec53e8),
+    (0x3ca0, 0xee70b731),
+    (0x3ef4, 0x75d63ed3),
+    (0x4110, 0x61fa6571),
 ];
 
 const RECOVERY_WINDOWS: &[(usize, u32)] = &[

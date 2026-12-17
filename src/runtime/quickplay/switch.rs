@@ -18,7 +18,7 @@ use std::{
 
 static CLOCK: Deadline = Deadline::new();
 // Only the not-yet-admitted replacement consults the switch deadline. An admitted
-// predecessor keeps its route while its native logout finishes.
+// predecessor is independently sealed at its final submission boundaries.
 static OPENING: AtomicU32 = AtomicU32::new(0);
 
 pub(super) fn opening_permitted(generation: u32) -> bool {
@@ -115,16 +115,18 @@ pub(super) fn publish_ready(key: u64) -> io::Result<()> {
     Ok(())
 }
 
-// Called by the native owner tick. Never wait for the editor; an in-flight
-// logout already owns the native retirement and must finish on its original ID.
-pub(super) fn start_stock(id: u32, start: impl FnOnce() -> bool) -> bool {
-    let Some(state) = ui_state() else { return false };
-    state.commit(id, Step::NativeLogout, super::super::dashboard::tick(), &CLOCK) && start()
+// The parent native observer asks for submission when it cannot certify idle.
+// A switch cannot authorize that native logout. The integrated loss observer
+// completes the same request from local idle on the manager's own context.
+pub(super) fn start_stock(id: u32, _submit_logout: impl FnOnce() -> bool) -> bool {
+    teardown::abandon_stock(id);
+    false
 }
 
 pub(in crate::runtime) struct Change {
     pub(in crate::runtime) id: u32,
     target: ServiceId,
+    old: super::BoundService,
     stock_exit: bool,
 }
 
@@ -160,10 +162,16 @@ impl Change {
             s.phase = Phase::Idle;
             return Ok(None);
         }
+        let old = super::park::owner().filter(|old| old.service == from)
+            .ok_or("Online transport ownership unknown")?;
         let stock_exit = from == ServiceId::Nintendo;
         s.arm(id, super::super::dashboard::tick(), &CLOCK, target, &PRIVATE_BOOT,
-            || !stock_exit || teardown::request_stock(id))?;
-        Ok(Some(Self { id, target, stock_exit }))
+            || super::park::seal(old).is_ok() && (!stock_exit || teardown::request_stock(id)))?;
+        if !s.commit(id, Step::Park, super::super::dashboard::tick(), &CLOCK) {
+            teardown::abandon_stock(id);
+            return Err(CLOSED);
+        }
+        Ok(Some(Self { id, target, old, stock_exit }))
     }
 
     pub(in crate::runtime) fn working(&self) -> bool {
@@ -171,13 +179,14 @@ impl Change {
     }
 
     pub(in crate::runtime) fn advance(&mut self) -> Result<Option<ServiceId>, &'static str> {
+        if !super::park::seal(self.old)? { return Ok(None); }
+        super::park::abort(self.old)?;
         if self.stock_exit {
-            // Even after UI timeout consume the genuine old terminal result.
-            // Without it the old native retirement continues to own this path.
+            // Only the old native owner can certify idle, including after UI timeout.
             let Some(ok) = teardown::take_stock_result(self.id) else { return Ok(None) };
             self.stock_exit = false;
             if !ok {
-                return Err("Native Online logout did not complete");
+                return Err("Native Online service did not park");
             }
         }
         let mut s = worker();
@@ -197,8 +206,13 @@ impl Change {
         }
         // No allocation or I/O here. Request ownership and route publication
         // remain one decision with respect to expiry on the UI.
+        if !super::park::retire(self.old) { return Ok(None); }
         if self.target == ServiceId::Nintendo {
             if !CLOCK.finish(super::super::dashboard::tick()) { return Err(CLOSED); }
+            let generation = self.id.checked_add(1).and_then(std::num::NonZeroU32::new).ok_or(CLOSED)?;
+            if !super::park::activate(super::BoundService { service: self.target, generation }) {
+                return Err(CLOSED);
+            }
             editor::close();
             PRIVATE_ROUTE.store(self.target as u8, Release);
             s.phase = Phase::Idle;

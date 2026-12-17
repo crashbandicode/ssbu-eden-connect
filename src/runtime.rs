@@ -84,7 +84,7 @@ fn normal_io() -> bool {
 }
 static UDP_SENT:AtomicU64=AtomicU64::new(0);
 static UDP_RECEIVED:AtomicU64=AtomicU64::new(0);
-struct BoundUdp(i32);
+struct BoundUdp(i32, Option<crate::relay::park_transport::ManagedSocket<'static>>);
 struct Udp(std::sync::Arc<BoundUdp>, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>);
 unsafe extern "C" {
     #[link_name="nnsocketClose"]
@@ -113,8 +113,10 @@ fn socket_failure(call: &str, e: io::Error) -> io::Error {
 }
 impl Drop for BoundUdp {
     fn drop(&mut self) {
-        if self.0 >= 0 && unsafe { close_udp(self.0) } < 0 {
-            socket_failure("close", errno());
+        if self.0 >= 0 {
+            let success = unsafe { close_udp(self.0) } == 0;
+            if let Some(owner) = self.1.take() { owner.closed(success); }
+            if !success { socket_failure("close", errno()); }
         }
     }
 }
@@ -135,11 +137,16 @@ impl BoundUdp {
         Self::bind_address(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
     }
     fn bind_address(address: SocketAddrV4) -> io::Result<Self> {
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-        if fd < 0 {
-            return Err(socket_failure("socket", errno()));
-        }
-        let sock = Self(fd);
+        Self::bind_scoped(address, None)
+    }
+    fn bind_private(port: u16, bound: quickplay::BoundService) -> io::Result<Self> {
+        Self::bind_scoped(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port), Some(bound))
+    }
+    fn bind_scoped(address: SocketAddrV4, bound: Option<quickplay::BoundService>) -> io::Result<Self> {
+        let (fd, owner) = quickplay::park::open_socket(bound, || unsafe {
+            libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0)
+        }).map_err(|e| socket_failure("socket", e))?;
+        let sock = Self(fd, owner);
         let a = native(address);
         if unsafe {
             libc::bind(
@@ -166,6 +173,7 @@ impl BoundUdp {
         }
     }
     fn write_unlogged(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
+        let _permit = self.1.as_ref().map(|m| quickplay::park::permit(m.owner())).transpose()?;
         let a = native(to);
         let n = unsafe {
             libc::sendto(

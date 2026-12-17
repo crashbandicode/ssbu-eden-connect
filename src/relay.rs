@@ -273,6 +273,8 @@ pub fn operation(r: Route, p: &[u8]) -> Option<(u8, &[u8])> {
 }
 pub mod official;
 pub mod v3;
+#[cfg(any(test, target_os = "switch"))]
+pub mod park_transport;
 pub mod quickplay;
 pub mod room;
 #[cfg(test)]

@@ -2,6 +2,8 @@
 //! The caller keeps exclusive ownership of the TCP descriptor throughout.
 use super::super::{close_udp, errno, libc, native};
 use super::Attempt;
+use crate::relay::park_transport::{ManagedSocket, REGISTRY};
+use crate::runtime::quickplay::{BoundService, park};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     ffi::CStr,
@@ -72,22 +74,30 @@ fn sdk(result: u32) -> io::Result<()> {
 
 // The 13.0.5 SDK increments its shared count before reporting either
 // AlreadyInitialized or an error opening its first service session.
-struct SslReference;
+struct SslReference(Option<BoundService>);
 impl Drop for SslReference {
     fn drop(&mut self) {
-        unsafe { finalize() };
+        record_ssl_release(self.0, unsafe { finalize() });
     }
 }
 
-pub(in crate::runtime) struct Fd(i32);
+fn record_ssl_release(owner: Option<BoundService>, result: u32) {
+    if let (Some(owner), true) = (owner, result != 0) {
+        REGISTRY.uncertain(owner);
+    }
+}
+
+pub(in crate::runtime) struct Fd(i32, Option<ManagedSocket<'static>>);
 impl Drop for Fd {
     fn drop(&mut self) {
-        unsafe {
-            close_udp(self.0);
+        let result = unsafe { close_udp(self.0) };
+        if let Some(socket) = self.1.take() {
+            socket.closed(result == 0);
         }
     }
 }
 struct Session {
+    owner: Option<BoundService>,
     ctx: Context,
     conn: Connection,
     context_live: bool,
@@ -97,11 +107,11 @@ impl Drop for Session {
     fn drop(&mut self) {
         unsafe {
             if self.connection_live {
-                destroy_connection(&mut self.conn);
+                record_ssl_release(self.owner, destroy_connection(&mut self.conn));
             }
             destruct_connection(&mut self.conn);
             if self.context_live {
-                destroy_context(&mut self.ctx);
+                record_ssl_release(self.owner, destroy_context(&mut self.ctx));
             }
             destruct_context(&mut self.ctx);
         }
@@ -154,7 +164,11 @@ pub(super) fn resolve(a: &Attempt, name: &'static CStr) -> io::Result<Ipv4Addr> 
         .spawn(move || {
             let result = visit
                 .check(super::current().filter(|_|serial.is_none_or(super::trial::valid)), deadline)
-                .and_then(|_| lookup(name));
+                .and_then(|_| {
+                    let owner = park::account_owner(visit)?;
+                    let _permit = owner.map(park::permit).transpose()?;
+                    lookup(name)
+                });
             RESOLVING.store(false, Ordering::Release);
             result
         })
@@ -174,7 +188,7 @@ pub(super) fn closed_callback_port(port: u16) -> bool {
     if fd < 0 {
         return false;
     }
-    let owner = Fd(fd);
+    let owner = Fd(fd, None);
     let address = native(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
     unsafe {
         libc::bind(
@@ -185,11 +199,9 @@ pub(super) fn closed_callback_port(port: u16) -> bool {
     }
 }
 
-fn nonblocking(raw: i32) -> io::Result<Fd> {
-    if raw < 0 {
-        return Err(errno());
-    }
-    let fd = Fd(raw);
+fn nonblocking(owner: Option<BoundService>, open: impl FnOnce() -> i32) -> io::Result<Fd> {
+    let (raw, managed) = park::open_socket(owner, open)?;
+    let fd = Fd(raw, managed);
     unsafe {
         let flags = libc::fcntl(raw, libc::F_GETFL);
         if flags < 0 || libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
@@ -201,8 +213,14 @@ fn nonblocking(raw: i32) -> io::Result<Fd> {
 
 // Switch std::net::TcpListener::bind submits a shared NIFM request. Use the
 // same direct SDK socket and RAII owner as the existing outbound TLS path.
-pub(in crate::runtime) fn tcp_listener(addr: SocketAddrV4) -> io::Result<Fd> {
-    let listener = nonblocking(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) })?;
+pub(in crate::runtime) fn tcp_listener(
+    addr: SocketAddrV4,
+    owner: Option<BoundService>,
+) -> io::Result<Fd> {
+    let listener = nonblocking(owner, || unsafe {
+        libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)
+    })?;
+    let _permit = owner.map(park::permit).transpose()?;
     let addr = native(addr);
     unsafe {
         if libc::bind(
@@ -219,7 +237,7 @@ pub(in crate::runtime) fn tcp_listener(addr: SocketAddrV4) -> io::Result<Fd> {
 }
 
 pub(super) fn listen(addr: SocketAddrV4) -> io::Result<impl FnMut() -> io::Result<Fd>> {
-    let listener = tcp_listener(addr)?;
+    let listener = tcp_listener(addr, None)?;
     Ok(move || listener.accept_connection())
 }
 
@@ -247,8 +265,14 @@ pub(in crate::runtime) fn local_addr(fd: i32) -> io::Result<SocketAddrV4> {
 }
 
 impl Fd {
+    fn owner(&self) -> Option<BoundService> {
+        self.1.as_ref().map(ManagedSocket::owner)
+    }
+
     fn accept_connection(&self) -> io::Result<Fd> {
-        nonblocking(unsafe { libc::accept(self.0, std::ptr::null_mut(), std::ptr::null_mut()) })
+        nonblocking(self.owner(), || unsafe {
+            libc::accept(self.0, std::ptr::null_mut(), std::ptr::null_mut())
+        })
     }
 
     pub(in crate::runtime) fn local_addr(&self) -> io::Result<SocketAddrV4> {
@@ -258,10 +282,9 @@ impl Fd {
     pub(in crate::runtime) fn accept(&self) -> io::Result<(Fd, SocketAddr)> {
         let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
         let mut len = size_of_val(&addr) as libc::socklen_t;
-        let raw = unsafe {
+        let guest = nonblocking(self.owner(), || unsafe {
             libc::accept(self.0, (&mut addr as *mut libc::sockaddr_in).cast(), &mut len)
-        };
-        let guest = nonblocking(raw)?;
+        })?;
         Ok((guest, SocketAddr::V4(ipv4(addr, len)?)))
     }
 
@@ -299,6 +322,7 @@ impl Read for Fd {
 
 impl Read for &Fd {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let _permit = self.owner().map(park::permit).transpose()?;
         let n = unsafe { libc::recv(self.0, buf.as_mut_ptr().cast(), buf.len(), 0) };
         usize::try_from(n).map_err(|_| errno())
     }
@@ -316,6 +340,7 @@ impl Write for Fd {
 
 impl Write for &Fd {
     fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+        let _permit = self.owner().map(park::permit).transpose()?;
         let n = unsafe { libc::send(self.0, src.as_ptr().cast(), src.len(), 0) };
         usize::try_from(n).map_err(|_| errno())
     }
@@ -327,24 +352,32 @@ impl Write for &Fd {
 
 pub(in crate::runtime) fn connect_tcp(
     addr: SocketAddrV4,
+    bound: Option<BoundService>,
     mut check: impl FnMut() -> io::Result<()>,
 ) -> io::Result<Fd> {
     check()?;
 
-    let owner = nonblocking(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) })?;
+    let owner = nonblocking(bound, || unsafe {
+        libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0)
+    })?;
     let raw = owner.0;
     let addr = native(addr);
-    unsafe {
-        check()?;
-        if libc::connect(
-            raw,
-            (&addr as *const libc::sockaddr_in).cast(),
-            size_of_val(&addr) as _,
-        ) == 0
+    check()?;
+    let e = {
+        let _permit = bound.map(park::permit).transpose()?;
+        if unsafe {
+            libc::connect(
+                raw,
+                (&addr as *const libc::sockaddr_in).cast(),
+                size_of_val(&addr) as _,
+            )
+        } == 0
         {
             return Ok(owner);
         }
-        let e = errno();
+        errno()
+    };
+    unsafe {
         if e.raw_os_error() != Some(libc::EINPROGRESS)
             && e.kind() != io::ErrorKind::WouldBlock
             && !crate::model::would_block(e.raw_os_error())
@@ -379,12 +412,16 @@ pub(in crate::runtime) fn connect_tcp(
 pub(super) struct Stream<'a> {
     conn: &'a mut Connection,
     attempt: &'a mut Attempt,
+    owner: Option<BoundService>,
 }
 impl Stream<'_> {
     fn retry(&mut self, mut op: impl FnMut(*mut Connection) -> u32) -> io::Result<()> {
         loop {
             self.attempt.check()?;
-            let rc = op(self.conn);
+            let rc = {
+                let _permit = self.owner.map(park::permit).transpose()?;
+                op(self.conn)
+            };
             if rc != 0x1987b {
                 return sdk(rc);
             }
@@ -420,12 +457,17 @@ pub(super) fn exchange<T>(
     name: &CStr,
     body: impl FnOnce(&mut Stream<'_>) -> io::Result<T>,
 ) -> io::Result<T> {
-    let fd = connect_tcp(target, || a.check())?;
+    let owner = park::account_owner(a.visit)?;
+    let fd = connect_tcp(target, owner, || a.check())?;
 
     a.check()?;
 
     with_connection(&fd, name, None, |connection| {
-        let mut stream = Stream { conn: connection, attempt: a };
+        let mut stream = Stream {
+            conn: connection,
+            attempt: a,
+            owner,
+        };
         stream.retry(|c| unsafe { handshake(c) })?;
         stream.attempt.check()?;
         let result = body(&mut stream)?;
@@ -463,13 +505,16 @@ fn with_connection<T>(
     companion_ca: Option<&[u8]>,
     run: impl FnOnce(&mut Connection) -> io::Result<T>,
 ) -> io::Result<T> {
+    let owner = fd.owner();
+    let setup = owner.map(park::permit).transpose()?;
     let rc = unsafe { initialize() };
     // This guard outlives the context and connection, including every early return.
-    let _ssl_reference = SslReference;
+    let _ssl_reference = SslReference(owner);
     if rc != 0x1927b {
         sdk(rc)?;
     }
     let mut session = Session {
+        owner,
         ctx: Context(0),
         conn: Connection([0; 5]),
         context_live: false,
@@ -507,6 +552,7 @@ fn with_connection<T>(
         sdk(io_mode(c, 2))?;
     }
 
+    drop(setup);
     run(&mut session.conn)
 }
 
@@ -550,20 +596,24 @@ pub(in crate::runtime) unsafe fn retail_pinned_handshake(conn: *mut std::ffi::c_
 /// Editor-side pre-entry handshake. The numeric target and verification name
 /// are read from the same provisioned role. No resolver or application write.
 pub(in crate::runtime) fn verify_companion(
+    bound: BoundService,
     target: SocketAddrV4,
     name: &CStr,
     pem_ca: &[u8],
     pin: &[u8; 32],
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
-    let fd = connect_tcp(target, &check)?;
+    let fd = connect_tcp(target, Some(bound), &check)?;
     check()?;
     if peer_addr(fd.0)? != target { return Err(io::ErrorKind::PermissionDenied.into()); }
     with_connection(&fd, name, Some(pem_ca), |connection| {
         let mut buffer = vec![0; crate::https::BODY_LIMIT];
         loop {
             check()?;
-            let result = unsafe { pinned_handshake(connection, &mut buffer, pin, &mut 0, &mut 0) };
+            let result = {
+                let _permit = park::permit(bound)?;
+                unsafe { pinned_handshake(connection, &mut buffer, pin, &mut 0, &mut 0) }
+            };
             if result != 0x1987b {
                 sdk(result)?;
                 return check();

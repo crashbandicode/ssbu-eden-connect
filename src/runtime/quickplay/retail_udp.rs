@@ -5,7 +5,7 @@ use crate::{
     https::Visit,
     imports::{self, Import},
     proxy::Route,
-    relay::MAX_PAYLOAD,
+    relay::{park_transport::{Handle, IoPermit, Ticket, REGISTRY}, MAX_PAYLOAD},
 };
 use skyline::{
     hooks::{getRegionAddress, Region},
@@ -17,7 +17,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddrV4},
     sync::{
-        Mutex, MutexGuard, OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -28,6 +28,8 @@ type Bind = unsafe extern "C" fn(i32, *const Address, u32) -> i32;
 type SendTo = unsafe extern "C" fn(i32, *const u8, usize, i32, *const Address, u32) -> isize;
 type RecvFrom = unsafe extern "C" fn(i32, *mut u8, usize, i32, *mut Address, *mut u32) -> isize;
 type Close = unsafe extern "C" fn(i32) -> i32;
+// FcntlEiiz has two fixed int arguments and optional integer arguments.
+type Fcntl = unsafe extern "C" fn(i32, i32, ...) -> i32;
 type Resolve =
     unsafe extern "C" fn(*const c_char, *const c_char, *const c_void, *mut *mut c_void) -> i32;
 
@@ -35,6 +37,11 @@ const OPEN: Import = Import {
     plt: 0x39c11f0,
     slot: 0x529f7d8,
     symbol: c"_ZN2nn6socket6SocketEiii",
+};
+const FCNTL: Import = Import {
+    plt: 0x39c1200,
+    slot: 0x529f7e0,
+    symbol: c"_ZN2nn6socket5FcntlEiiz",
 };
 const BIND: Import = Import {
     plt: 0x39c1210,
@@ -61,20 +68,32 @@ const ALTERNATE_NAT_NAME: usize = 0x426f256;
 const AI_NUMERICHOST: i32 = 4;
 
 const WINDOWS: &[(usize, u32)] = &[
+    // Caller-side device register setup and native fd loads/stores.
+    (0x1bd638, 0x73cfcf99),
+    (0x1bd708, 0x55717356),
+    (0x1bd724, 0xd9bd3b1a),
+    (0x1bd928, 0x23b5ed01),
+    (0x1bd944, 0xf6e982e4),
+    (0x1bda84, 0x75cd15f0),
+    (0x1bdaa0, 0xd6fddea9),
+    (0x1be0d0, 0x06fdbb35),
+    (0x1be130, 0x4f48fda0),
     (0x1bd670, 0xc08fd8b7),
+    (0x1bd690, 0xdef00ff8),
+    (0x1bd6a0, 0x7e1b4cfc),
+    (0x1be0ec, 0xfae0e2ce),
+    (0x1be144, 0xc3a9e93f),
     (0x1bd740, 0x8cef01fb),
     (0x1bdae0, 0xda58f569),
     (0x1bd988, 0x31497f61),
-    (0xba648, 0x8771f9fa),
-    (0xba7f8, 0xfaea4ac2),
-    (0xba4d0, 0xf1db4536),
-    (0xba898, 0x91eb4f71),
     (0xc4f80, 0xa4c197f8),
     (0xc4fb8, 0x34da2894),
     (0xd1a98, 0xeadfab99),
 ];
 struct Retail {
     open: Open,
+    fcntl: Fcntl,
+    close: Close,
     bind: Bind,
     send: SendTo,
     recv: RecvFrom,
@@ -82,11 +101,13 @@ struct Retail {
     base: usize,
 }
 static RETAIL: OnceLock<Retail> = OnceLock::new();
-static HAS_DESCRIPTORS: AtomicBool = AtomicBool::new(false);
+// Read by the shared Close stub before its Local Wireless idle tail-call.
+pub(in crate::runtime) static NATIVE_CLOSE_READY: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<State> = Mutex::new(State {
     active: None,
     fixed: None,
     slots: [None; 16],
+    devices: [None; 32],
     next: 0,
     packet: None,
 });
@@ -98,6 +119,7 @@ const DONTWAIT: i32 = 0x80;
 #[derive(Clone, Copy)]
 struct Publication {
     visit: Visit,
+    bound: BoundService,
     address: Ipv4Addr,
     loopback: SocketAddrV4,
 }
@@ -110,10 +132,18 @@ struct Descriptor {
     port: u16,
 }
 
+#[derive(Clone, Copy)]
+struct Device {
+    native: usize,
+    udp: bool,
+    ticket: Ticket,
+}
+
 struct State {
     active: Option<Publication>,
     fixed: Option<BoundService>,
     slots: [Option<Descriptor>; 16],
+    devices: [Option<Device>; 32],
     next: u64,
     packet: Option<Box<[u8]>>,
 }
@@ -123,6 +153,16 @@ impl State {
         self.slots
             .iter()
             .position(|entry| entry.is_some_and(|owner| owner.fd == fd))
+    }
+
+    fn device(&self, fd: i32, native: usize) -> Option<usize> {
+        self.devices.iter().position(|entry| entry.is_some_and(|device|
+            device.native == native && device.ticket.handle() == Handle::Fd(fd)))
+    }
+
+    fn datagram_ticket(&self, fd: i32) -> Option<Ticket> {
+        self.devices.iter().flatten().find_map(|device|
+            (device.udp && device.ticket.handle() == Handle::Fd(fd)).then_some(device.ticket))
     }
 
     fn fixed_owner(&self, visit: Visit) -> Option<BoundService> {
@@ -179,15 +219,6 @@ fn fail(code: i32) -> isize {
     -1
 }
 
-// Leave ordinary SDK calls on their existing no-lock path after a complete
-// drain. If any private reservation remains, it takes precedence over Stock.
-fn guest_state(scope: Scope) -> Result<Option<MutexGuard<'static, State>>, isize> {
-    if matches!(scope, Scope::Stock) && !HAS_DESCRIPTORS.load(Ordering::Acquire) {
-        return Ok(None);
-    }
-    STATE.try_lock().map(Some).map_err(|_| fail(11))
-}
-
 fn owns(visit: Visit) -> bool {
     matches!(native_scope(), Scope::Internal(current) if current == visit)
 }
@@ -232,53 +263,89 @@ unsafe fn bind_loopback(bind: Bind, fd: i32, port: u16) -> Option<u16> {
         .map(|source| source.port())
 }
 
-unsafe fn open_guest(open: Open, domain: i32, kind: i32, protocol: i32) -> i32 {
-    let scope = native_scope();
-    if matches!(scope, Scope::Stock) || (domain, kind, protocol) != (2, 2, 17) {
-        return unsafe { open(domain, kind, protocol) };
+// The qualified 13.0.5 constructor is the only direct caller of Socket.
+// X20 is the device that receives the SDK result at +1bd678.
+unsafe fn open_device(
+    retail: &Retail, domain: i32, kind: i32, protocol: i32, native: usize,
+) -> i32 {
+    let udp = (domain, kind, protocol) == (2, 2, 17);
+    if native == 0 || (!udp && (domain, kind, protocol) != (2, 1, 6)) {
+        return fail(22) as i32;
     }
-    let Scope::Internal(visit) = scope else {
-        return fail(107) as i32;
+    let Some(bound) = super::park::owner() else { return fail(107) as i32 };
+    let owner = match super::service_scope() {
+        ServiceScope::Stock if bound.service == ServiceId::Nintendo => None,
+        ServiceScope::Private(current) if current == bound => {
+            super::NativeProfile::visit(u64::from(bound.generation.get()))
+        }
+        _ => return fail(107) as i32,
     };
-    let Ok(mut state) = STATE.try_lock() else {
-        return fail(11) as i32;
-    };
-    let fixed = state.fixed_owner(visit).is_some();
-    if super::TEARDOWN.draining() || (!fixed && state.active(visit, Scope::Internal(visit)).is_none()) {
-        return fail(107) as i32;
-    }
-    let Some(slot) = state.slots.iter().position(Option::is_none) else {
+    let Ok(permit) = REGISTRY.io_owner(bound) else { return fail(107) as i32 };
+    let Ok(mut state) = STATE.try_lock() else { return fail(11) as i32 };
+    let Some(device) = state.devices.iter().position(Option::is_none) else {
         return fail(24) as i32;
     };
-    let Some(serial) = state.next.checked_add(1) else {
+    if state.devices.iter().flatten().any(|record| record.native == native) {
+        return fail(107) as i32;
+    }
+    let route = if let Some(visit) = owner.filter(|_| udp) {
+        let fixed = state.fixed_owner(visit).is_some();
+        if super::TEARDOWN.draining() || (!fixed && state.active(visit, Scope::Internal(visit)).is_none()) {
+            return fail(107) as i32;
+        }
+        let Some(slot) = state.slots.iter().position(Option::is_none) else {
+            return fail(24) as i32;
+        };
+        let Some(serial) = state.next.checked_add(1) else { return fail(24) as i32 };
+        Some((slot, visit, fixed, serial))
+    } else {
+        None
+    };
+    let fd = unsafe { (retail.open)(domain, kind, protocol) };
+    if fd < 0 { return fd; }
+    let Ok(ticket) = REGISTRY.derive(&permit, Handle::Fd(fd)) else {
+        if unsafe { (retail.close)(fd) } != 0 { REGISTRY.uncertain(bound); }
         return fail(24) as i32;
     };
-    let fd = unsafe { open(domain, kind, protocol) };
-    if fd >= 0 {
+    state.devices[device] = Some(Device { native, udp, ticket });
+    if let Some((slot, visit, fixed, serial)) = route {
         state.next = serial;
         state.slots[slot] = Some(Descriptor {
-            visit,
-            // Relay serials start at one. Zero reserves a direct companion fd.
-            serial: if fixed { 0 } else { serial },
-            fd,
-            port: 0,
+            visit, serial: if fixed { 0 } else { serial }, fd, port: 0,
         });
-        HAS_DESCRIPTORS.store(true, Ordering::Release);
     }
     fd
 }
 
+// Main's Connect and UDP calls independently supply the raw device identity.
+// Keep the issued ticket through the real SDK operation.
+pub(super) fn device_ticket(fd: i32, native: usize) -> Option<Ticket> {
+    let state = STATE.try_lock().ok()?;
+    Some(state.devices[state.device(fd, native)?]?.ticket)
+}
+
+fn matched_device(fd: i32, native: usize) -> Result<Device, isize> {
+    let state = STATE.try_lock().map_err(|_| fail(11))?;
+    let index = state.device(fd, native).ok_or_else(|| fail(107))?;
+    state.devices[index].ok_or_else(|| fail(107))
+}
+
+fn device_io(device: Device) -> Result<(BoundService, IoPermit<'static>), isize> {
+    let ticket = device.ticket;
+    let bound = ticket.owner();
+    let matches = match super::service_scope() {
+        ServiceScope::Stock => bound.service == ServiceId::Nintendo,
+        ServiceScope::Private(current) => bound == current,
+        ServiceScope::Closed => false,
+    };
+    if !matches { return Err(fail(107)); }
+    REGISTRY.io(ticket).map(|permit| (bound, permit)).map_err(|_| fail(107))
+}
+
 unsafe fn bind_guest(bind: Bind, fd: i32, address: *const Address, len: u32) -> i32 {
     let scope = native_scope();
-    let mut state = match guest_state(scope) {
-        Ok(Some(state)) => state,
-        Ok(None) => return unsafe { bind(fd, address, len) },
-        Err(rc) => return rc as i32,
-    };
-    let Some(index) = state.descriptor(fd) else {
-        drop(state);
-        return unsafe { bind(fd, address, len) };
-    };
+    let Ok(mut state) = STATE.try_lock() else { return fail(11) as i32 };
+    let Some(index) = state.descriptor(fd) else { return fail(107) as i32 };
     let mut owner = state.slots[index].unwrap();
     if owner.serial == 0 {
         if state.fixed_owner(owner.visit).is_none() { return fail(107) as i32; }
@@ -317,18 +384,8 @@ unsafe fn send_guest(
     len: u32,
 ) -> isize {
     let scope = native_scope();
-    let mut state = match guest_state(scope) {
-        Ok(Some(state)) => state,
-        Ok(None) => return unsafe { send(fd, data, n, flags, address, len) },
-        Err(rc) => return rc,
-    };
-    let Some(index) = state.descriptor(fd) else {
-        if matches!(scope, Scope::Stock) {
-            drop(state);
-            return unsafe { send(fd, data, n, flags, address, len) };
-        }
-        return fail(107);
-    };
+    let Ok(mut state) = STATE.try_lock() else { return fail(11) };
+    let Some(index) = state.descriptor(fd) else { return fail(107) };
     let mut owner = state.slots[index].unwrap();
     if n > MAX_PAYLOAD {
         return fail(90);
@@ -397,16 +454,8 @@ unsafe fn recv_guest(
     len: *mut u32,
 ) -> isize {
     let scope = native_scope();
-    let mut state = match guest_state(scope) {
-        Ok(Some(state)) => state,
-        Ok(None) => return unsafe { recv(fd, out, capacity, flags, address, len) },
-        Err(rc) => return rc,
-    };
+    let Ok(mut state) = STATE.try_lock() else { return fail(11) };
     let Some(owner) = state.descriptor(fd).and_then(|index| state.slots[index]) else {
-        if matches!(scope, Scope::Stock) {
-            drop(state);
-            return unsafe { recv(fd, out, capacity, flags, address, len) };
-        }
         return fail(107);
     };
     let fixed = state.fixed_owner(owner.visit).filter(|_| owner.serial == 0);
@@ -472,148 +521,163 @@ unsafe fn recv_guest(
     count as isize
 }
 
-// Before calling SDK Close, exclude the loopback writer that owns the fd's
-// current binding. The game's original close owns the SDK reservation.
-unsafe fn close_guest(close: Close, fd: i32) -> Option<usize> {
+// The shared enum Close has one separate Local Wireless caller. Online
+// callers pass their raw device in X19 and clear its descriptor after Close.
+pub(in crate::runtime) unsafe fn shared_close(
+    fd: i32, original: usize, caller: usize, native: usize,
+) -> Option<usize> {
+    let retail = RETAIL.get()?;
+    if !NATIVE_CLOSE_READY.load(Ordering::Acquire) { return None; }
+    if !matches!(caller.checked_sub(retail.base), Some(0x1be0f0 | 0x1be148)) {
+        // Local Wireless and other callers retain their close path for
+        // unowned fds. A recycled number owned by Online cannot authorize
+        // close without the exact Online device and its ticket.
+        if fd < 0 { return None; }
+        return match REGISTRY.lookup(Handle::Fd(fd)) {
+            Ok(None) => None,
+            Ok(Some(_)) => Some(fail(107) as usize),
+            Err(_) => Some(fail(11) as usize),
+        };
+    }
+    if fd < 0 {
+        return Some(unsafe { (retail.close)(fd) } as usize);
+    }
+    if original != retail.close as usize {
+        return Some(fail(107) as usize);
+    }
     let Ok(mut state) = STATE.try_lock() else {
+        // The game clears the fd even when Close fails. A retained ticket
+        // keeps the visit unresolved if this close cannot be qualified.
         return Some(fail(11) as usize);
     };
-    let index = state.descriptor(fd)?;
-    Some(unsafe { close_reserved(&mut state, index, close, fd) })
-}
-
-unsafe fn close_reserved(state: &mut State, index: usize, close: Close, fd: i32) -> usize {
-    let rc = unsafe { close(fd) };
-    if rc == 0 {
-        state.slots[index] = None;
-        HAS_DESCRIPTORS.store(state.slots.iter().any(Option::is_some), Ordering::Release);
-    }
-    rc as usize
-}
-
-// Main's enum imports already pass through the LDN stubs. A manufactured
-// fixture uses this same entry, preserving a single owner of those GOT slots.
-pub(in crate::runtime) unsafe fn shared(
-    i: usize,
-    get: &impl Fn(usize) -> usize,
-    original: usize,
-) -> Option<usize> {
-    if !matches!(i, 15 | 16 | 18 | 19 | 21) {
-        return None;
-    }
-    let fd = get(0) as i32;
-    let scope = native_scope();
-    if matches!(scope, Scope::Stock) {
-        if i == 15 {
-            return None;
-        }
-        let mut state = match guest_state(scope) {
-            Ok(Some(state)) => state,
-            Ok(None) => return None,
-            Err(rc) => return Some(rc as usize),
-        };
-        let index = state.descriptor(fd)?;
-        return Some(if i == 21 {
-            unsafe {
-                close_reserved(
-                    &mut state,
-                    index,
-                    std::mem::transmute::<usize, Close>(original),
-                    fd,
-                )
-            }
-        } else {
-            fail(107) as usize
-        });
-    }
-    match i {
-        15 => Some(unsafe {
-            open_guest(
-                std::mem::transmute::<usize, Open>(original),
-                fd,
-                get(1) as i32,
-                get(2) as i32,
-            )
-        } as usize),
-        16 => Some(unsafe {
-            bind_guest(
-                std::mem::transmute::<usize, Bind>(original),
-                fd,
-                get(1) as *const Address,
-                get(2) as u32,
-            )
-        } as usize),
-        18 => Some(unsafe {
-            send_guest(
-                std::mem::transmute::<usize, SendTo>(original),
-                fd,
-                get(1) as *const u8,
-                get(2),
-                get(3) as i32,
-                get(4) as *const Address,
-                get(5) as u32,
-            )
-        } as usize),
-        19 => Some(unsafe {
-            recv_guest(
-                std::mem::transmute::<usize, RecvFrom>(original),
-                fd,
-                get(1) as *mut u8,
-                get(2),
-                get(3) as i32,
-                get(4) as *mut Address,
-                get(5) as *mut u32,
-            )
-        } as usize),
-        21 => unsafe { close_guest(std::mem::transmute::<usize, Close>(original), fd) },
-        _ => None,
-    }
-}
-
-unsafe extern "C" fn sdk_open(domain: i32, kind: i32, protocol: i32) -> i32 {
-    let Some(retail) = RETAIL.get() else {
-        return fail(107) as i32;
+    let Some(index) = state.device(fd, native) else {
+        return Some(fail(107) as usize);
     };
-    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { (retail.open)(domain, kind, protocol) }; }
-    unsafe { open_guest(retail.open, domain, kind, protocol) }
+    let device = state.devices[index].unwrap();
+    let Ok(operation) = REGISTRY.begin_close(device.ticket) else {
+        REGISTRY.uncertain(device.ticket.owner());
+        return Some(fail(11) as usize);
+    };
+    let result = unsafe { (retail.close)(fd) };
+    operation.finish(result == 0);
+    if result == 0 {
+        state.devices[index] = None;
+        if let Some(slot) = state.descriptor(fd) { state.slots[slot] = None; }
+    } else {
+        REGISTRY.uncertain(device.ticket.owner());
+    }
+    Some(result as usize)
 }
 
-unsafe extern "C" fn sdk_bind(fd: i32, address: *const Address, len: u32) -> i32 {
-    let Some(retail) = RETAIL.get() else {
-        return fail(107) as i32;
+#[unsafe(naked)]
+unsafe extern "C" fn sdk_open_entry() {
+    core::arch::naked_asm!("mov x3,x30", "mov x4,x20", "b {dispatch}", dispatch=sym sdk_open);
+}
+
+unsafe extern "C" fn sdk_open(
+    domain: i32, kind: i32, protocol: i32, caller: usize, native: usize,
+) -> i32 {
+    let Some(retail) = RETAIL.get() else { return fail(107) as i32 };
+    if caller.checked_sub(retail.base) != Some(0x1bd674) {
+        return unsafe { (retail.open)(domain, kind, protocol) };
+    }
+    unsafe { open_device(retail, domain, kind, protocol, native) }
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn sdk_fcntl_entry() {
+    core::arch::naked_asm!("mov x3,x30", "mov x4,x20", "b {dispatch}", dispatch=sym sdk_fcntl);
+}
+
+unsafe extern "C" fn sdk_fcntl(
+    fd: i32, command: i32, value: i32, caller: usize, native: usize,
+) -> i32 {
+    let Some(retail) = RETAIL.get() else { return fail(107) as i32 };
+    // Both genuine callers are in the constructor: GETFL and SETFL. The
+    // remaining operations have no verified Main producer or alias close.
+    let qualified = matches!(
+        (caller.checked_sub(retail.base), command),
+        (Some(0x1bd694), 3) | (Some(0x1bd6a4), 4)
+    );
+    if !qualified { return fail(22) as i32; }
+    let device = match matched_device(fd, native) {
+        Ok(device) => device,
+        Err(result) => return result as i32,
     };
-    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { (retail.bind)(fd, address, len) }; }
-    unsafe { bind_guest(retail.bind, fd, address, len) }
+    let Ok((_bound, _permit)) = device_io(device) else { return fail(107) as i32 };
+    unsafe { (retail.fcntl)(fd, command, value) }
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn sdk_bind_entry() {
+    core::arch::naked_asm!("mov x3,x30", "mov x4,x20", "b {dispatch}", dispatch=sym sdk_bind);
+}
+
+unsafe extern "C" fn sdk_bind(
+    fd: i32, address: *const Address, len: u32, caller: usize, native: usize,
+) -> i32 {
+    let Some(retail) = RETAIL.get() else { return fail(107) as i32 };
+    if caller.checked_sub(retail.base) != Some(0x1bd744) { return fail(107) as i32; }
+    let device = match matched_device(fd, native) {
+        Ok(device) => device,
+        Err(result) => return result as i32,
+    };
+    let Ok((bound, _permit)) = device_io(device) else { return fail(107) as i32 };
+    if bound.service == ServiceId::Nintendo || !device.udp {
+        unsafe { (retail.bind)(fd, address, len) }
+    } else {
+        unsafe { bind_guest(retail.bind, fd, address, len) }
+    }
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn sdk_send_entry() {
+    core::arch::naked_asm!("mov x6,x30", "mov x7,x22", "b {dispatch}", dispatch=sym sdk_send);
 }
 
 unsafe extern "C" fn sdk_send(
-    fd: i32,
-    data: *const u8,
-    n: usize,
-    flags: i32,
-    address: *const Address,
-    len: u32,
+    fd: i32, data: *const u8, n: usize, flags: i32, address: *const Address, len: u32,
+    caller: usize, native: usize,
 ) -> isize {
-    let Some(retail) = RETAIL.get() else {
-        return fail(107);
+    let Some(retail) = RETAIL.get() else { return fail(107) };
+    if caller.checked_sub(retail.base) != Some(0x1bdae4) { return fail(107); }
+    let device = match matched_device(fd, native) {
+        Ok(device) => device,
+        Err(result) => return result,
     };
-    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { (retail.send)(fd, data, n, flags, address, len) }; }
-    unsafe { send_guest(retail.send, fd, data, n, flags, address, len) }
+    let Ok((bound, _permit)) = device_io(device) else { return fail(107) };
+    if bound.service == ServiceId::Nintendo {
+        unsafe { (retail.send)(fd, data, n, flags, address, len) }
+    } else if device.udp {
+        unsafe { send_guest(retail.send, fd, data, n, flags, address, len) }
+    } else {
+        fail(107)
+    }
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn sdk_recv_entry() {
+    core::arch::naked_asm!("mov x6,x30", "mov x7,x23", "b {dispatch}", dispatch=sym sdk_recv);
 }
 
 unsafe extern "C" fn sdk_recv(
-    fd: i32,
-    out: *mut u8,
-    n: usize,
-    flags: i32,
-    address: *mut Address,
-    len: *mut u32,
+    fd: i32, out: *mut u8, n: usize, flags: i32, address: *mut Address, len: *mut u32,
+    caller: usize, native: usize,
 ) -> isize {
-    let Some(retail) = RETAIL.get() else {
-        return fail(107);
+    let Some(retail) = RETAIL.get() else { return fail(107) };
+    if caller.checked_sub(retail.base) != Some(0x1bd98c) { return fail(107); }
+    let device = match matched_device(fd, native) {
+        Ok(device) => device,
+        Err(result) => return result,
     };
-    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { (retail.recv)(fd, out, n, flags, address, len) }; }
-    unsafe { recv_guest(retail.recv, fd, out, n, flags, address, len) }
+    let Ok((bound, _permit)) = device_io(device) else { return fail(107) };
+    if bound.service == ServiceId::Nintendo {
+        unsafe { (retail.recv)(fd, out, n, flags, address, len) }
+    } else if device.udp {
+        unsafe { recv_guest(retail.recv, fd, out, n, flags, address, len) }
+    } else {
+        fail(107)
+    }
 }
 
 // The Pia NAT caller supplies two immutable stock names. Other calls can
@@ -685,31 +749,32 @@ unsafe extern "C" fn sdk_resolve(
 
 pub(super) fn install() -> bool {
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
-    if !WINDOWS.iter().all(|&(offset, expected)| {
-        let bytes = unsafe { std::slice::from_raw_parts((base + offset) as *const u8, 64) };
-        bytes.iter().fold(2166136261u32, |h, byte| {
-            (h ^ u32::from(*byte)).wrapping_mul(16777619)
-        }) == expected
+    if !super::save_native::windows_match_or_report(WINDOWS, |offset| {
+        super::super::event(&format!("Online UDP/socket guard mismatch at Main+{offset:#x}"));
     }) {
         return false;
     }
-    let sites = [&OPEN, &BIND, &SEND, &RECV, &RESOLVE];
+    let sites = [&OPEN, &FCNTL, &BIND, &SEND, &RECV, &RESOLVE];
     let hooks = [
-        sdk_open as *const () as usize,
-        sdk_bind as *const () as usize,
-        sdk_send as *const () as usize,
-        sdk_recv as *const () as usize,
+        sdk_open_entry as *const () as usize,
+        sdk_fcntl_entry as *const () as usize,
+        sdk_bind_entry as *const () as usize,
+        sdk_send_entry as *const () as usize,
+        sdk_recv_entry as *const () as usize,
         sdk_resolve as *const () as usize,
     ];
-    let [Ok((open, a)), Ok((bind, b)), Ok((send, c)), Ok((recv, d)), Ok((resolve, e))] =
+    let [Ok((open, a)), Ok((fcntl, b)), Ok((bind, c)), Ok((send, d)), Ok((recv, e)), Ok((resolve, f))] =
         sites.map(imports::qualify)
     else {
         return false;
     };
-    let previous = [a, b, c, d, e];
+    let Some(close) = super::super::game::retail_close_original() else { return false };
+    let previous = [a, b, c, d, e, f];
     if RETAIL
         .set(Retail {
             open: unsafe { std::mem::transmute::<usize, Open>(open) },
+            fcntl: unsafe { std::mem::transmute::<usize, Fcntl>(fcntl) },
+            close: unsafe { std::mem::transmute::<usize, Close>(close) },
             bind: unsafe { std::mem::transmute::<usize, Bind>(bind) },
             send: unsafe { std::mem::transmute::<usize, SendTo>(send) },
             recv: unsafe { std::mem::transmute::<usize, RecvFrom>(recv) },
@@ -736,6 +801,7 @@ pub(super) fn install() -> bool {
         }
         return false;
     }
+    NATIVE_CLOSE_READY.store(true, Ordering::Release);
     true
 }
 
@@ -747,13 +813,15 @@ pub(in crate::runtime) struct Forward {
 
 impl Forward {
     pub(super) fn bind(visit: Visit, address: Ipv4Addr) -> io::Result<Self> {
-        let socket = BoundUdp::bind_address(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
+        let bound = super::preparing_service(visit.admission.get()).ok_or(io::ErrorKind::NotConnected)?;
+        let socket = BoundUdp::bind_scoped(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), Some(bound))?;
         let loopback = socket.bound_address()?;
         if *loopback.ip() != Ipv4Addr::LOCALHOST || loopback.port() == 0 {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
         let publication = Publication {
             visit,
+            bound,
             address,
             loopback,
         };
@@ -791,6 +859,9 @@ impl Forward {
         else {
             return;
         };
+        let Some(ticket) = state.datagram_ticket(owner.fd)
+            .filter(|ticket| ticket.owner() == self.publication.bound) else { return };
+        let Ok(_permit) = REGISTRY.io(ticket) else { return };
         let Some(n) = pack(&mut self.packet, owner.serial, route.from, payload) else {
             return;
         };
@@ -819,13 +890,13 @@ impl Forward {
             let Ok(state) = STATE.try_lock() else {
                 continue;
             };
-            if state.active(visit, Scope::Internal(visit)).is_none()
-                || !state.slots.iter().flatten().any(|owner| {
-                    owner.visit == visit && owner.serial == serial && owner.port == source.port()
-                })
-            {
-                continue;
-            }
+            if state.active(visit, Scope::Internal(visit)).is_none() { continue; }
+            let Some(owner) = state.slots.iter().flatten().find(|owner| {
+                owner.visit == visit && owner.serial == serial && owner.port == source.port()
+            }) else { continue };
+            let Some(ticket) = state.datagram_ticket(owner.fd)
+                .filter(|ticket| ticket.owner() == self.publication.bound) else { continue };
+            let Ok(_permit) = REGISTRY.io(ticket) else { continue };
             drop(state);
             let route = Route {
                 from: SocketAddrV4::new(self.publication.address, source.port()),
@@ -856,51 +927,5 @@ impl Drop for Forward {
                 state.packet = None;
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::num::NonZeroU64;
-
-    unsafe extern "C" fn failed_close(_fd: i32) -> i32 {
-        -1
-    }
-
-    unsafe extern "C" fn closed(fd: i32) -> i32 {
-        i32::from(fd != 41)
-    }
-
-    #[test]
-    fn stock_lookup_retains_private_fd_until_original_close_succeeds() {
-        assert!(guest_state(Scope::Stock).unwrap().is_none());
-        let visit = Visit {
-            scene: NonZeroU64::new(1).unwrap(),
-            admission: NonZeroU64::new(8).unwrap(),
-        };
-        let owner = Descriptor {
-            visit,
-            serial: 7,
-            fd: 41,
-            port: 0,
-        };
-        STATE.lock().unwrap().slots[0] = Some(owner);
-        HAS_DESCRIPTORS.store(true, Ordering::Release);
-        let mut state = guest_state(Scope::Stock).unwrap().unwrap();
-        assert!(state.descriptor(42).is_none());
-        let index = state.descriptor(owner.fd).unwrap();
-        assert_eq!(
-            unsafe { close_reserved(&mut state, index, failed_close, owner.fd) } as i32,
-            -1
-        );
-        assert_eq!(state.descriptor(owner.fd), Some(index));
-        assert_eq!(
-            unsafe { close_reserved(&mut state, index, closed, owner.fd) },
-            0
-        );
-        assert!(state.descriptor(owner.fd).is_none());
-        drop(state);
-        assert!(guest_state(Scope::Stock).unwrap().is_none());
     }
 }

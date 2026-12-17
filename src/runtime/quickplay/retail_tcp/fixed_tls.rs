@@ -20,18 +20,6 @@ const HOST: imports::Import = imports::Import {
     slot: 0x529f108,
     symbol: c"nnsslConnectionSetHostName",
 };
-const HANDSHAKE: imports::Import = imports::Import {
-    plt: 0x39c0400,
-    slot: 0x529f0e0,
-    symbol: c"nnsslConnectionDoHandshakeWithCertBuffer",
-};
-const DESTROY_CTX: imports::Import = imports::Import {
-    plt: 0x39c0480, slot: 0x529f120, symbol: c"nnsslContextDestroy",
-};
-const DESTROY_CONN: imports::Import = imports::Import {
-    plt: 0x39c04b0, slot: 0x529f138, symbol: c"nnsslConnectionDestroy",
-};
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Resource { Socket(i32), Context(usize), Connection(usize) }
 
@@ -89,22 +77,11 @@ pub(super) fn drained(bound: BoundService) -> bool {
 }
 
 type Destroy = unsafe extern "C" fn(*mut c_void) -> u32;
-static ORIGINAL_DESTROY_CONTEXT: OnceLock<Destroy> = OnceLock::new();
-static ORIGINAL_DESTROY_CONNECTION: OnceLock<Destroy> = OnceLock::new();
-
-unsafe fn destroy(original: &OnceLock<Destroy>, pointer: *mut c_void, resource: Resource) -> u32 {
-    let Some(call) = original.get() else { return SSL_ERROR };
-    if !crate::runtime::quickplay::private_selected_this_boot() { return unsafe { call(pointer) }; }
+pub(super) unsafe fn destroy(call: Destroy, pointer: *mut c_void, resource: Resource) -> u32 {
     let Ok(ticket) = begin_close(resource) else { return SSL_ERROR };
     let result = unsafe { call(pointer) };
     finish_close(ticket, result == 0);
     result
-}
-unsafe extern "C" fn destroy_context(ctx: *mut c_void) -> u32 {
-    unsafe { destroy(&ORIGINAL_DESTROY_CONTEXT, ctx, Resource::Context(ctx as usize)) }
-}
-unsafe extern "C" fn destroy_connection(conn: *mut c_void) -> u32 {
-    unsafe { destroy(&ORIGINAL_DESTROY_CONNECTION, conn, Resource::Connection(conn as usize)) }
 }
 
 const STOCK_CONTEXT: usize = 0x225d30;
@@ -114,7 +91,6 @@ const SSL_ERROR: u32 = 0xbca7b;
 type ContextCallback = unsafe extern "C" fn(usize, *mut c_void, usize) -> u32;
 type SetName = unsafe extern "C" fn(*mut c_void, *const c_char, u32) -> u32;
 type Handshake = unsafe extern "C" fn(*mut c_void, *mut u32, *mut u32) -> u32;
-static ORIGINAL_HANDSHAKE: OnceLock<Handshake> = OnceLock::new();
 static ORIGINAL_NAME: OnceLock<SetName> = OnceLock::new();
 
 fn thread() -> usize {
@@ -290,9 +266,9 @@ unsafe fn resumption(ctx: &mut InlineCtx) {
     }
 }
 
-unsafe extern "C" fn handshake(conn: *mut c_void, size: *mut u32, count: *mut u32) -> u32 {
+pub(super) unsafe fn handshake(original: Handshake, conn: *mut c_void, size: *mut u32, count: *mut u32) -> u32 {
     if !crate::runtime::quickplay::private_selected_this_boot() || !fixed_worker() && fixed_names::selected().is_none() {
-        return ORIGINAL_HANDSHAKE.get().map_or(SSL_ERROR, |original| unsafe { original(conn, size, count) });
+        return unsafe { original(conn, size, count) };
     }
     let Some(client) = client() else { return SSL_ERROR };
     if !WEBSOCKETS.owns_connection(thread(), conn as usize) { return SSL_ERROR; }
@@ -319,23 +295,9 @@ unsafe fn handshake_result(ctx: &mut InlineCtx) {
 
 pub(super) fn install(base: usize) -> bool {
     if OWNERS.lock().is_err() { return false; }
-    for (import, original, hook) in [
-        (&DESTROY_CTX, &ORIGINAL_DESTROY_CONTEXT, destroy_context as Destroy),
-        (&DESTROY_CONN, &ORIGINAL_DESTROY_CONNECTION, destroy_connection as Destroy),
-    ] {
-        let Ok((sdk, previous)) = imports::qualify(import) else { return false };
-        if original.set(unsafe { std::mem::transmute::<usize, Destroy>(sdk) }).is_err()
-            || unsafe { ((base + import.slot) as *const usize).read_volatile() } != previous
-            || Patch::in_text(import.slot).data(hook as usize).is_err() { return false; }
-    }
     let Ok((sdk, previous)) = imports::qualify(&HOST) else {
         return false;
     };
-    let Ok((handshake_sdk, previous_handshake)) = imports::qualify(&HANDSHAKE) else { return false };
-    if ORIGINAL_HANDSHAKE.set(unsafe { std::mem::transmute::<usize, Handshake>(handshake_sdk) }).is_err()
-        || unsafe { ((base + HANDSHAKE.slot) as *const usize).read_volatile() } != previous_handshake
-        || Patch::in_text(HANDSHAKE.slot).data(handshake as *const () as usize).is_err()
-    { return false; }
     if ORIGINAL_NAME
         .set(unsafe { std::mem::transmute::<usize, SetName>(sdk) })
         .is_err()
