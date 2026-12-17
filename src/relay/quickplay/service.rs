@@ -1,7 +1,7 @@
 //! Stable destination and visit identity shared by the native Online adapters.
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) mod switching;
-#[cfg(test)] mod config; // stage 1 of services-from-a-file: parser only, stage 2 wires it
+mod config;
 use std::{fs::File, io::Read, num::NonZeroU32, path::Path};
 
 #[repr(u8)]
@@ -182,8 +182,17 @@ impl ServiceId {
 #[derive(Clone, Copy)]
 pub struct EnabledServices(u8);
 
+/// Bit per row, in table order: every built-in row, plus each development row whose bit is in
+/// `named`. The only place that turns `origin` into the enabled set.
+fn enabled_mask(origins: impl Iterator<Item = Origin>, named: u8) -> u8 {
+    origins.enumerate().fold(0, |mask, (index, origin)| {
+        if origin == Origin::BuiltIn || named & (1 << index) != 0 { mask | 1 << index } else { mask }
+    })
+}
+
 impl Default for EnabledServices {
-    fn default() -> Self { Self(1 << ServiceId::Nintendo as u8) }
+    /// No file, or a rejected one: the built-in rows only.
+    fn default() -> Self { Self(enabled_mask(SERVICES.iter().map(|entry| entry.origin), 0)) }
 }
 
 impl EnabledServices {
@@ -192,23 +201,16 @@ impl EnabledServices {
     }
 
     fn read(reader: impl Read) -> Self {
-        // A valid list has at most one ID and CRLF per descriptor.
-        let maximum: usize = SERVICES.iter().map(|entry| entry.token.len() + 2).sum();
-        let mut bytes = String::new();
-        if reader.take(maximum as u64 + 1).read_to_string(&mut bytes).is_err()
-            || bytes.len() > maximum {
+        let maximum = config::max_file_bytes();
+        let mut bytes = Vec::new();
+        if reader.take(maximum as u64 + 1).read_to_end(&mut bytes).is_err() {
             return Self::default();
         }
-        let mut seen = 0;
-        for line in bytes.lines() {
-            let Some(entry) = SERVICES.iter().find(|entry| entry.token == line) else {
-                return Self::default();
-            };
-            let bit = 1 << entry.id as u8;
-            if seen & bit != 0 { return Self::default(); }
-            seen |= bit;
+        // Defining lines are validated with the file but add no row yet; only bare tokens count.
+        match config::parse(&bytes) {
+            Ok(accepted) => Self(enabled_mask(SERVICES.iter().map(|entry| entry.origin), accepted.named_mask())),
+            Err(_) => Self::default(),
         }
-        Self(seen | Self::default().0)
     }
 
     fn includes(self, id: ServiceId) -> bool { self.0 & (1 << id as u8) != 0 }
@@ -309,7 +311,7 @@ mod tests {
         }
     }
     #[test]
-    fn selecting_cycles_configured_native_services_only() {
+    fn selecting_cycles_the_built_ins_and_the_named_development_services() {
         use ServiceId::*;
         let all = EnabledServices::read(&b"opensmash-official\r\nnintendo\r\nopensmash-mock\r\neden-nso"[..]);
         for pair in [Nintendo, EdenNso, Internal, OpenSmash, Nintendo].windows(2) {
@@ -317,9 +319,11 @@ mod tests {
         }
         let private = EnabledServices::read(&b"opensmash-mock\n"[..]);
         assert_eq!(private.next(Nintendo), Internal);
-        assert_eq!(private.next(Internal), Nintendo);
+        assert_eq!(private.next(Internal), OpenSmash); // was Nintendo before OpenSmash became a built-in
+        assert_eq!(private.next(OpenSmash), Nintendo);
         assert_eq!(private.next(EdenNso), Nintendo);
-        assert_eq!(EnabledServices::default().next(Nintendo), Nintendo);
+        assert_eq!(EnabledServices::default().next(Nintendo), OpenSmash); // was Nintendo
+        assert_eq!(EnabledServices::default().next(OpenSmash), Nintendo);
         for entry in &SERVICES { assert_eq!(entry.id.descriptor().id, entry.id); }
     }
 
@@ -333,14 +337,18 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(first.next(ServiceId::Nintendo), ServiceId::Internal);
         assert_eq!(second.next(ServiceId::Nintendo), ServiceId::EdenNso);
-        assert_eq!(EnabledServices::load(&path).next(ServiceId::Nintendo), ServiceId::Nintendo);
+        // No file: the built-ins only (was Nintendo only).
+        assert_eq!(EnabledServices::load(&path).next(ServiceId::Nintendo), ServiceId::OpenSmash);
     }
 
     #[test]
-    fn invalid_service_list_discards_every_private_entry() {
+    fn invalid_service_list_discards_every_development_entry() {
+        // Every one of these used to give Nintendo only and now gives the two built-ins.
         for bytes in [&b"opensmash-mock\nunknown"[..], b"eden-nso\neden-nso",
-                      b"eden-nso\n\nopensmash-mock", b"eden-nso\n\xff", &[b'x'; 256], b""] {
-            assert_eq!(EnabledServices::read(bytes).next(ServiceId::Nintendo), ServiceId::Nintendo);
+                      b"eden-nso\n\nopensmash-mock", b"eden-nso\n\xff", &[b'x'; 256], &[b'n'; 4096]] {
+            let set = EnabledServices::read(bytes);
+            assert_eq!(set.next(ServiceId::Nintendo), ServiceId::OpenSmash, "{bytes:?}");
+            assert_eq!(set.0, EnabledServices::default().0, "{bytes:?}");
         }
         struct InterruptedFile;
         impl Read for InterruptedFile {
@@ -348,9 +356,76 @@ mod tests {
                 Err(std::io::ErrorKind::PermissionDenied.into())
             }
         }
-        assert_eq!(EnabledServices::read(InterruptedFile).next(ServiceId::Nintendo), ServiceId::Nintendo);
+        assert_eq!(EnabledServices::read(InterruptedFile).next(ServiceId::Nintendo), ServiceId::OpenSmash);
     }
 
+    /// The cycle from Nintendo, following `next` until it returns.
+    fn cycle(set: EnabledServices) -> Vec<ServiceId> {
+        let mut order = vec![ServiceId::Nintendo];
+        loop {
+            let next = set.next(*order.last().unwrap());
+            if next == ServiceId::Nintendo { return order; }
+            order.push(next);
+        }
+    }
+
+    #[test]
+    fn the_enabled_set_is_the_built_ins_plus_the_named_development_rows_in_table_order() {
+        use ServiceId::*;
+        // No file, an empty file, a file of only built-in tokens, and defining lines.
+        for bytes in [&b""[..], b"nintendo", b"opensmash-official", b"nintendo\nopensmash-official\n",
+                      b"lab = opensmash, Lab, 10.0.0.7, 39421, LabCode",
+                      b"lab = nso, Lab NSO\nopensmash-official", b"dev = nso, Dev\r\n"] {
+            assert_eq!(cycle(EnabledServices::read(bytes)), [Nintendo, OpenSmash], "{bytes:?}");
+        }
+        assert_eq!(cycle(EnabledServices::default()), [Nintendo, OpenSmash]);
+        // Every subset and order of the two development tokens, with and without a built-in line.
+        let token = |id| if id == EdenNso { "eden-nso" } else { "opensmash-mock" };
+        let named: [&[ServiceId]; 5] = [&[], &[EdenNso], &[Internal], &[EdenNso, Internal], &[Internal, EdenNso]];
+        for ids in named {
+            for built_in in ["", "nintendo\n", "opensmash-official\n"] {
+                let lines: Vec<_> = ids.iter().map(|id| token(*id)).collect();
+                let text = format!("{built_in}{}", lines.join("\n"));
+                let mut want: Vec<_> = ids.to_vec();
+                want.sort_by_key(|id| *id as u8);
+                want.insert(0, Nintendo);
+                want.push(OpenSmash);
+                assert_eq!(cycle(EnabledServices::read(text.as_bytes())), want, "{text:?}");
+            }
+        }        assert_eq!(cycle(EnabledServices::read(&b"opensmash-mock"[..])), [Nintendo, Internal, OpenSmash]);
+        assert_eq!(cycle(EnabledServices::read(&b"eden-nso"[..])), [Nintendo, EdenNso, OpenSmash]);
+        assert_eq!(cycle(EnabledServices::read(&b"opensmash-mock\neden-nso"[..])),
+                   [Nintendo, EdenNso, Internal, OpenSmash]);
+        // A defining line does not add a row and does not stop a bare development token.
+        assert_eq!(cycle(EnabledServices::read(&b"eden-nso\nlab = nso, Lab"[..])), [Nintendo, EdenNso, OpenSmash]);
+    }
+
+    #[test]
+    fn a_service_not_in_the_set_returns_to_nintendo() {
+        let set = EnabledServices::default();
+        assert_eq!(set.next(ServiceId::Internal), ServiceId::Nintendo);
+        assert_eq!(set.next(ServiceId::EdenNso), ServiceId::Nintendo);
+    }
+
+    #[test]
+    fn the_enabled_set_follows_origin_so_one_field_flips_it() {
+        use Origin::*;
+        // Today's rows: Nintendo, Eden NSO, mock OpenSmash, OpenSmash.
+        let today = [BuiltIn, Development, Development, BuiltIn];
+        assert_eq!(enabled_mask(today.into_iter(), 0), 0b1001);
+        assert_eq!(enabled_mask(today.into_iter(), 0b0110), 0b1111);
+        assert_eq!(enabled_mask(SERVICES.iter().map(|entry| entry.origin), 0), EnabledServices::default().0);
+        // OpenSmash no longer built in: with no file only Nintendo is left.
+        assert_eq!(enabled_mask([BuiltIn, Development, Development, Development].into_iter(), 0), 0b0001);
+        assert_eq!(enabled_mask([BuiltIn, Development, Development, Development].into_iter(), 0b1000), 0b1001);
+        // Eden NSO built in: it is always enabled and the file changes nothing for it.
+        assert_eq!(enabled_mask([BuiltIn, BuiltIn, Development, BuiltIn].into_iter(), 0), 0b1011);
+        assert_eq!(enabled_mask([BuiltIn, BuiltIn, Development, BuiltIn].into_iter(), 0b0100), 0b1111);
+        // The table itself: each row is in the default set exactly when its origin is BuiltIn.
+        for entry in &SERVICES {
+            assert_eq!(EnabledServices::default().includes(entry.id), entry.origin == BuiltIn, "{:?}", entry.id);
+        }
+    }
     #[test]
     fn a_private_completion_belongs_to_one_service_and_generation() {
         let bind = |service, key| ServiceScope::Private(BoundService {

@@ -1,6 +1,7 @@
 //! Parser for `online-services.txt`, the card file that enables built-in services and
-//! defines service instances. Pure: bytes in, a borrowed value or one error out. Stage 1
-//! of "services from a config file"; nothing calls it yet, so it exists only in test builds.
+//! defines service instances. Pure: bytes in, a borrowed value or one error out. Stage 2a of
+//! "services from a config file" reads the bare token lines from it; defining lines are
+//! validated and otherwise unused until stage 2b.
 //!
 //! Grammar, one entry per line (`\n` or `\r\n`, split exactly like the existing list reader):
 //!   * `token`                                   enables the built-in with that token;
@@ -90,9 +91,9 @@ impl<'a> Config<'a> {
         self.instances[..self.instance_count].iter().flatten()
     }
 
-    /// The enabled mask the existing reader produces: the named built-ins plus Nintendo.
-    pub(super) fn builtin_mask(&self) -> u8 {
-        self.builtins().iter().fold(1 << ServiceId::Nintendo as u8, |mask, id| mask | 1 << *id as u8)
+    /// One bit per row named by a bare token line (any row, whatever its origin).
+    pub(super) fn named_mask(&self) -> u8 {
+        self.builtins().iter().fold(0, |mask, id| mask | 1 << *id as u8)
     }
 }
 
@@ -201,7 +202,24 @@ mod tests {
 
     fn ok(text: &str) -> Config<'_> { parse(text.as_bytes()).unwrap() }
     fn err(text: &str) -> Error { parse(text.as_bytes()).unwrap_err() }
-    fn old_mask(bytes: &[u8]) -> u8 { EnabledServices::read(bytes).0 }
+    /// Rows 0..4 are Nintendo, Eden NSO, mock OpenSmash, OpenSmash; the built-ins are bits 0 and 3.
+    const BUILT_INS: u8 = 0b1001;
+    fn enabled(bytes: &[u8]) -> u8 { EnabledServices::read(bytes).0 }
+    /// Independent oracle for a file of bare tokens: the built-ins plus each named development row.
+    fn expected(text: &str) -> Option<u8> {
+        let mut mask = BUILT_INS;
+        let mut seen = Vec::new();
+        for line in text.lines() {
+            let bit = match line {
+                "nintendo" => 0b0001, "eden-nso" => 0b0010, "opensmash-mock" => 0b0100,
+                "opensmash-official" => 0b1000, _ => return None,
+            };
+            if seen.contains(&line) { return None; }
+            seen.push(line);
+            mask |= bit & !BUILT_INS;
+        }
+        Some(mask)
+    }
 
     #[test]
     fn a_defined_instance_is_read_with_every_field() {
@@ -265,7 +283,7 @@ mod tests {
         let tokens: Vec<_> = config.instances().map(|i| i.token).collect();
         assert_eq!(tokens, ["lab", "lab-two"]);
         assert!(ok("").builtins().is_empty());
-        assert_eq!(ok("").builtin_mask(), 1);
+        assert_eq!(ok("").named_mask(), 0);
     }
 
     #[test]
@@ -470,7 +488,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_valid_for_the_existing_reader_gives_its_enabled_set() {
+    fn a_file_of_bare_tokens_enables_the_built_ins_plus_the_named_development_rows() {
         let valid: [&[u8]; 14] = [
             b"", b"nintendo", b"nintendo\n", b"eden-nso", b"opensmash-mock\n", b"opensmash-official\r\n",
             b"opensmash-official\r\nnintendo\r\nopensmash-mock\r\neden-nso", b"eden-nso\nopensmash-mock\n",
@@ -480,13 +498,15 @@ mod tests {
         ];
         for bytes in valid {
             let config = parse(bytes).unwrap_or_else(|e| panic!("{bytes:?}: {e:?}"));
-            assert_eq!(config.builtin_mask(), old_mask(bytes), "{bytes:?}");
+            let text = std::str::from_utf8(bytes).unwrap();
+            assert_eq!(enabled(bytes), expected(text).unwrap(), "{bytes:?}");
+            assert!(enabled(bytes) & BUILT_INS == BUILT_INS, "{bytes:?}");
             assert_eq!(config.instances().count(), 0);
         }
     }
 
     #[test]
-    fn a_file_the_existing_reader_refuses_is_refused_here_too() {
+    fn a_refused_file_leaves_the_built_ins_only() {
         let invalid: [&[u8]; 18] = [
             b"opensmash-mock\nunknown", b"eden-nso\neden-nso", b"eden-nso\n\nopensmash-mock", b"eden-nso\n\xff",
             &[b'x'; 256], b"\n", b" nintendo", b"nintendo \n", b"NINTENDO", b"nintendo\nnintendo",
@@ -495,26 +515,30 @@ mod tests {
         ];
         for bytes in invalid {
             assert!(parse(bytes).is_err(), "{bytes:?}");
-            assert_eq!(old_mask(bytes), 1, "{bytes:?}");
+            assert_eq!(enabled(bytes), BUILT_INS, "{bytes:?}");
         }
-        // Every file of only built-in lines: new answer equals the old one, valid or not.
+        // Every file of only bare token lines: accepted exactly when the oracle accepts it.
         let tokens = ["nintendo", "eden-nso", "opensmash-mock", "opensmash-official", "bogus", ""];
         for a in tokens { for b in tokens { for c in tokens {
             for separator in ["\n", "\r\n"] {
                 let text = format!("{a}{separator}{b}{separator}{c}");
-                let old = old_mask(text.as_bytes());
-                match parse(text.as_bytes()) {
-                    Ok(config) => assert_eq!(config.builtin_mask(), old, "{text:?}"),
-                    Err(_) => assert_eq!(old, 1, "{text:?}"),
+                match (parse(text.as_bytes()), expected(&text)) {
+                    (Ok(_), Some(mask)) => assert_eq!(enabled(text.as_bytes()), mask, "{text:?}"),
+                    (Err(_), None) => assert_eq!(enabled(text.as_bytes()), BUILT_INS, "{text:?}"),
+                    (parsed, oracle) => panic!("{text:?}: {parsed:?} vs {oracle:?}"),
                 }
             }
         }}}
     }
 
     #[test]
-    fn nintendo_is_always_enabled_in_the_mask() {
-        assert_eq!(ok("eden-nso").builtin_mask(), old_mask(b"eden-nso"));
-        assert_eq!(ok("eden-nso").builtin_mask() & 1, 1);
-        assert_eq!(ok(LINE).builtin_mask(), 1);
+    fn built_ins_are_always_enabled_and_a_bare_built_in_line_changes_nothing() {
+        assert_eq!(enabled(b"eden-nso"), BUILT_INS | 0b0010);
+        assert_eq!(ok("eden-nso").named_mask(), 0b0010);
+        assert_eq!(ok(LINE).named_mask(), 0);
+        assert_eq!(enabled(LINE.as_bytes()), BUILT_INS);
+        for bare in ["nintendo", "opensmash-official", "nintendo\nopensmash-official"] {
+            assert_eq!(enabled(bare.as_bytes()), BUILT_INS, "{bare:?}");
+        }
     }
 }
