@@ -64,6 +64,9 @@ pub(super) enum Error {
     /// A defined token equals a built-in token.
     TokenIsBuiltin,
     DuplicateToken,
+    /// More than one NSO-style service: two `nso` defining lines, or one together with the bare
+    /// `eden-nso` line. The stand-in's companion, fixed names and TLS code are single-instance.
+    SecondNso,
     UnknownKind,
     BadBanner,
     BadHost,
@@ -131,6 +134,10 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Config<'_>, Error> {
             config.builtin_count += 1;
         }
     }
+    // Checked after the loop so every per-line error keeps its own reason.
+    let nso_lines = config.instances().filter(|one| matches!(one.kind, Kind::Nso)).count();
+    let bare_nso = seen & (1 << ServiceId::EdenNso as u8) != 0;
+    if nso_lines > 1 || (nso_lines == 1 && bare_nso) { return Err(Error::SecondNso); }
     Ok(config)
 }
 
@@ -243,9 +250,9 @@ mod tests {
         assert_eq!(ok("dev-nso=nso,Dev NSO\r\n").instances().count(), 1);
         assert_eq!(ok(" dev-nso \t= nso ,\t Dev NSO ").instances().next().unwrap().banner, "Dev NSO");
         // Both kinds in one file, in file order, counted together against the limit.
-        let both = ok("a = nso, A\nb = opensmash, B, 10.0.0.7, 1, c\nc = nso, C\nd = nso, D");
+        let both = ok("a = nso, A\nb = opensmash, B, 10.0.0.7, 1, c\nc = opensmash, C, 10.0.0.7, 1, c\nd = opensmash, D, 10.0.0.7, 1, c");
         let kinds: Vec<_> = both.instances().map(|i| matches!(i.kind, Kind::Nso)).collect();
-        assert_eq!(kinds, [true, false, true, true]);
+        assert_eq!(kinds, [true, false, false, false]);
         assert_eq!(err("a = nso, A\nb = nso, B\nc = nso, C\nd = nso, D\ne = nso, E"), Error::TooManyInstances);
         assert_eq!(err("a = nso, A\nb = nso, B\nc = nso, C\nd = opensmash, D, 10.0.0.7, 1, c\ne = nso, E"),
                    Error::TooManyInstances);
@@ -276,6 +283,28 @@ mod tests {
         assert_eq!(err("a = nso, A\na = nso, B"), Error::DuplicateToken);
         assert_eq!(err("a = nso, A\na = opensmash, B, 10.0.0.7, 1, c"), Error::DuplicateToken);
         assert_eq!(err("a = opensmash, B, 10.0.0.7, 1, c\na = nso, A"), Error::DuplicateToken);
+    }
+
+    #[test]
+    fn at_most_one_nso_style_service_per_file() {
+        // Two nso lines, in any position among other lines.
+        for text in ["a = nso, A\nb = nso, B", "a = nso, A\nb = opensmash, B, 10.0.0.7, 1, c\nc = nso, C",
+                     "a = nso, A\nnintendo\nb = nso, B"] {
+            assert_eq!(err(text), Error::SecondNso, "{text:?}");
+        }
+        // One nso line together with the bare eden-nso line, either order.
+        for text in ["eden-nso\na = nso, A", "a = nso, A\neden-nso", "a = nso, A\nopensmash-mock\neden-nso"] {
+            assert_eq!(err(text), Error::SecondNso, "{text:?}");
+        }
+        // One nso line alone, or with other bare tokens and opensmash lines, is fine; so is the
+        // bare line alone and many opensmash lines.
+        for text in ["a = nso, A", "a = nso, A\nopensmash-mock\nnintendo", "a = nso, A\nb = opensmash, B, 10.0.0.7, 1, c",
+                     "eden-nso\nb = opensmash, B, 10.0.0.7, 1, c"] {
+            ok(text);
+        }
+        // Per-line errors keep their own reason.
+        assert_eq!(err("a = nso, A\nb = nso, "), Error::BadBanner);
+        assert_eq!(err("a = nso, A\na = nso, B"), Error::DuplicateToken);
     }
 
     #[test]

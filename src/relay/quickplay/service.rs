@@ -233,8 +233,20 @@ impl FileRow {
         }
     }
 
-    /// Only OpenSmash-compatible rows can be enabled in this stage.
-    fn enableable(&self) -> bool { matches!(self.kind, FileKind::OpenSmash { .. }) }
+    /// The enabled-set bit a matching defining line turns on. An OpenSmash-compatible line enables
+    /// its own file row `n`; the one NSO-style line enables built-in row 1 and leaves its own file
+    /// row occupied and unused, so the row numbering stays as the file defines it.
+    fn enabled_bit(&self, n: usize) -> u8 {
+        match self.kind {
+            FileKind::OpenSmash { .. } => 1 << (BUILT_IN_ROWS + n),
+            FileKind::Nso => 1 << ServiceId::EdenNso as u8,
+        }
+    }
+}
+
+/// The boot table's NSO-style line, if it has one (the parser allows at most one).
+fn nso_row(boot: &[FileRow]) -> Option<&FileRow> {
+    boot.iter().take(FILE_ROWS).find(|row| matches!(row.kind, FileKind::Nso))
 }
 
 /// The file's defining lines as read once at boot. Written once, so a row index and its token
@@ -272,8 +284,18 @@ impl ServiceId {
     }
 
     /// The one place a row's banner is read, for built-in and file rows alike.
-    pub fn banner(self) -> &'static str {
-        self.file_row().map_or_else(|| self.descriptor().banner, |row| row.banner.as_str())
+    pub fn banner(self) -> &'static str { self.banner_in(boot_rows()) }
+
+    /// `banner` against a given boot table. Row 1 shows the boot table's NSO-style line banner
+    /// when there is one; its token and every stored value keep the built-in identity.
+    fn banner_in(self, boot: &[FileRow]) -> &str {
+        if self == ServiceId::EdenNso {
+            if let Some(row) = nso_row(boot) { return row.banner.as_str(); }
+        }
+        match (self as usize).checked_sub(BUILT_IN_ROWS).and_then(|n| boot.get(n)) {
+            Some(row) => row.banner.as_str(),
+            None => self.descriptor().banner,
+        }
     }
 
     /// The one place a row's token is read.
@@ -331,13 +353,14 @@ impl EnabledServices {
     /// A bare token enables its development row. A defining line enables the file row the boot
     /// table holds under the same token, and only when every field is the same; one that differs
     /// or is not in the boot table enables nothing (it needs a restart) and the rest still counts.
+    /// The NSO-style defining line enables row 1 (`EdenNso`), as the bare `eden-nso` line does.
     fn read_with(reader: impl Read, boot: &[FileRow]) -> Self {
         let Some(bytes) = read_limited(reader) else { return Self::default() };
         match config::parse(&bytes) {
             Ok(accepted) => {
                 let defined = accepted.instances().fold(0u8, |mask, instance| {
                     match boot.iter().take(FILE_ROWS).position(|row| row.token == instance.token) {
-                        Some(n) if boot[n].enableable() && boot[n].matches(instance) => mask | 1 << (BUILT_IN_ROWS + n),
+                        Some(n) if boot[n].matches(instance) => mask | boot[n].enabled_bit(n),
                         _ => mask,
                     }
                 });
@@ -531,8 +554,8 @@ mod tests {
         assert_eq!(cycle(EnabledServices::read(&b"eden-nso"[..])), [Nintendo, EdenNso, OpenSmash]);
         assert_eq!(cycle(EnabledServices::read(&b"opensmash-mock\neden-nso"[..])),
                    [Nintendo, EdenNso, Internal, OpenSmash]);
-        // A defining line does not add a row and does not stop a bare development token.
-        assert_eq!(cycle(EnabledServices::read(&b"eden-nso\nlab = nso, Lab"[..])), [Nintendo, EdenNso, OpenSmash]);
+        // An nso defining line together with the bare eden-nso line is rejected whole (stage 2c).
+        assert_eq!(cycle(EnabledServices::read(&b"eden-nso\nlab = nso, Lab"[..])), [Nintendo, OpenSmash]);
     }
 
     #[test]
@@ -698,16 +721,86 @@ mod tests {
         }
     }
 
+    // Stage 2c: changed from the 2b test `an_nso_defining_line_is_accepted_but_not_enabled_and_keeps_its_row`.
+    // The nso line now enables row 1 (EdenNso) and still keeps its own file row, unused.
     #[test]
-    fn an_nso_defining_line_is_accepted_but_not_enabled_and_keeps_its_row() {
+    fn an_nso_defining_line_enables_row_one_and_keeps_its_own_row_unused() {
         use ServiceId::*;
         let text = format!("aa = nso, Dev NSO\n{}", row("bb", 2));
         assert_eq!(file_rows(text.as_bytes()).len(), 2);
-        // The nso line holds row 4, so the OpenSmash line after it is row 5.
-        assert_eq!(cycle_of(&text, &text), [Nintendo, OpenSmash, File2]);
+        // The nso line holds row 4, so the OpenSmash line after it is row 5 (as in 2b).
+        assert_eq!(cycle_of(&text, &text), [Nintendo, EdenNso, OpenSmash, File2]);
         let only_nso = "aa = nso, Dev NSO";
-        assert_eq!(cycle_of(only_nso, only_nso), [Nintendo, OpenSmash]);
-        assert_eq!(cycle_of(&text, &format!("eden-nso\n{only_nso}")), [Nintendo, EdenNso, OpenSmash]);
+        assert_eq!(cycle_of(only_nso, only_nso), [Nintendo, EdenNso, OpenSmash]);
+        // Its own file row is never enabled, whatever the file says.
+        assert!(!EnabledServices::read_with(only_nso.as_bytes(), &file_rows(only_nso.as_bytes())).includes(File1));
+        // The bare eden-nso line cannot join it: the file is rejected whole.
+        assert_eq!(cycle_of(&text, &format!("eden-nso\n{only_nso}")), [Nintendo, OpenSmash]);
+    }
+
+    #[test]
+    fn the_nso_line_with_opensmash_lines_keeps_the_2b_numbering() {
+        use ServiceId::*;
+        let text = format!("{}\nab = nso, Dev NSO\n{}\nopensmash-mock", row("aa", 1), row("cc", 3));
+        // Rows: aa = 4, ab (nso) = 5, cc = 6. Row 5 is occupied and unused.
+        assert_eq!(cycle_of(&text, &text), [Nintendo, EdenNso, Internal, OpenSmash, File1, File3]);
+        let rows = file_rows(text.as_bytes());
+        assert_eq!(rows[1].token, "ab");
+        assert!(!EnabledServices::read_with(text.as_bytes(), &rows).includes(File2));
+    }
+
+    #[test]
+    fn two_nso_lines_or_an_nso_line_and_the_bare_line_reject_the_file() {
+        use ServiceId::*;
+        let one = "aa = nso, Dev NSO";
+        for bad in ["aa = nso, A\nbb = nso, B".to_owned(), format!("eden-nso\n{one}"), format!("{one}\neden-nso"),
+                    format!("{one}\n{}\nbb = nso, B", row("cc", 3))] {
+            assert!(file_rows(bad.as_bytes()).is_empty(), "{bad:?}");
+            assert_eq!(cycle_of(one, &bad), [Nintendo, OpenSmash], "{bad:?}");
+            assert_eq!(cycle_of(&bad, one), [Nintendo, OpenSmash], "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_reload_that_differs_from_the_boot_nso_line_enables_nothing_for_it_and_the_rest_counts() {
+        use ServiceId::*;
+        let boot = format!("aa = nso, Dev NSO\n{}", row("bb", 2));
+        let bb = row("bb", 2);
+        // Differing banner, differing token, not in the boot table, kind flipped to opensmash.
+        for text in [format!("aa = nso, Other\n{bb}"), format!("ab = nso, Dev NSO\n{bb}"),
+                     format!("zz = nso, Dev NSO\n{bb}"), format!("aa = opensmash, Dev NSO, 10.0.0.7, 1, c\n{bb}")] {
+            assert_eq!(cycle_of(&boot, &text), [Nintendo, OpenSmash, File2], "{text:?}");
+        }
+        // A boot table without an nso line: a reload's nso line enables nothing.
+        assert_eq!(cycle_of(&bb, &format!("aa = nso, Dev NSO\n{bb}")), [Nintendo, OpenSmash, File1]);
+        // A boot nso line flipped to opensmash on reload, same token: nothing for either.
+        assert_eq!(cycle_of("aa = nso, A", "aa = opensmash, A, 10.0.0.7, 1, c"), [Nintendo, OpenSmash]);
+        // Old files behave as before.
+        assert_eq!(cycle_of(&boot, "eden-nso"), [Nintendo, EdenNso, OpenSmash]);
+        assert_eq!(cycle_of(&boot, "opensmash-mock"), [Nintendo, Internal, OpenSmash]);
+        // Omitting the nso line on reload leaves row 1 off.
+        assert_eq!(cycle_of(&boot, &bb), [Nintendo, OpenSmash, File2]);
+    }
+
+    #[test]
+    fn row_one_shows_the_boot_nso_banner_and_every_other_row_is_unchanged() {
+        use ServiceId::*;
+        let nso = file_rows(b"aa = nso, Dev NSO");
+        assert_eq!(EdenNso.banner_in(&nso), "Dev NSO");
+        // The nso line's own file row shows it too (as in 2b); no other row changes.
+        assert_eq!(File1.banner_in(&nso), "Dev NSO");
+        for id in [Nintendo, Internal, OpenSmash] { assert_eq!(id.banner_in(&nso), id.descriptor().banner); }
+        // Later rows: the nso line may be any row.
+        let mixed = file_rows(format!("{}\nab = nso, Second\n{}", row("aa", 1), row("cc", 3)).as_bytes());
+        assert_eq!(EdenNso.banner_in(&mixed), "Second");
+        assert_eq!((File1.banner_in(&mixed), File2.banner_in(&mixed), File3.banner_in(&mixed)),
+                   ("aa Online", "Second", "cc Online"));
+        // No nso line, no boot table, or a rejected file: the built-in banner.
+        for boot in [file_rows(b""), file_rows(row("aa", 1).as_bytes()), file_rows(b"aa = nso, A\nbb = nso, B")] {
+            assert_eq!(EdenNso.banner_in(&boot), "Eden NSO");
+        }
+        // The token is the built-in's whatever the file says.
+        assert_eq!(EdenNso.descriptor().token, "eden-nso");
     }
 
     #[test]
@@ -769,6 +862,6 @@ mod tests {
         assert_eq!(rows[0], FileRow { token: "aa".into(), banner: "Lab A".into(),
             kind: FileKind::OpenSmash { host: Ipv4Addr::new(192, 168, 1, 2), port: 7, code: "CodeA".into() } });
         assert_eq!(rows[1], FileRow { token: "bb".into(), banner: "Dev NSO".into(), kind: FileKind::Nso });
-        assert!(rows[0].enableable() && !rows[1].enableable());
+        assert_eq!((rows[0].enabled_bit(0), rows[1].enabled_bit(1)), (0b0001_0000, 0b0000_0010));
     }
 }
