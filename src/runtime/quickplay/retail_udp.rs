@@ -303,7 +303,7 @@ unsafe fn open_device(
     };
     let fd = unsafe { (retail.open)(domain, kind, protocol) };
     if fd < 0 { return fd; }
-    let Ok(ticket) = REGISTRY.derive(&permit, Handle::Fd(fd)) else {
+    let Ok(ticket) = REGISTRY.enroll_native_fd(&permit, fd, &NATIVE_CLOSE_READY) else {
         if unsafe { (retail.close)(fd) } != 0 { REGISTRY.uncertain(bound); }
         return fail(24) as i32;
     };
@@ -314,9 +314,6 @@ unsafe fn open_device(
             visit, serial: if fixed { 0 } else { serial }, fd, port: 0,
         });
     }
-    // Socket can run while the remaining imports are being installed. Its
-    // matching Close must see the ticket before the title receives this fd.
-    NATIVE_CLOSE_READY.store(true, Ordering::Release);
     fd
 }
 

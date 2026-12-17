@@ -482,6 +482,16 @@ impl Registry {
         self.insert(&mut s, owner, handle, 0, 0, None)
     }
 
+    // Open holds the native device table until it has stored this ticket and returned the fd.
+    // Even during hook installation, the matching Close must already dispatch to that table.
+    pub(crate) fn enroll_native_fd(
+        &self, permit: &IoPermit<'_>, fd: i32, close_ready: &AtomicBool,
+    ) -> Result<Ticket, Error> {
+        let ticket = self.derive(permit, Handle::Fd(fd))?;
+        close_ready.store(true, std::sync::atomic::Ordering::Release);
+        Ok(ticket)
+    }
+
     pub(crate) fn derive(&self, permit: &IoPermit<'_>, handle: Handle) -> Result<Ticket, Error> {
         if !std::ptr::eq(permit.registry, self) {
             return Err(Error::WrongOwner);
@@ -1064,6 +1074,40 @@ mod tests {
             close(&r, t);
         }
         r.retire(v).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_close_during_install_cannot_leave_a_ticket_for_a_reused_peer_udp_fd() {
+        use std::{net::{Ipv4Addr, UdpSocket}, os::fd::AsRawFd, sync::atomic::Ordering::Acquire};
+        extern "C" { fn dup2(old: i32, new: i32) -> i32; }
+
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        r.activate(stock).unwrap();
+        let close_ready = AtomicBool::new(false); // installer has not reached its final store
+        let original = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let fd = original.as_raw_fd();
+        let old = r.enroll_native_fd(&r.io_owner(stock).unwrap(), fd, &close_ready).unwrap();
+
+        // The native dispatcher falls through directly to SDK Close while the bit is clear.
+        let close = close_ready.load(Acquire).then(|| r.begin_close(old).unwrap());
+        // Both fds belong to this test. Atomically close the original socket and reuse its
+        // number for the peer without leaving an fd-allocation race with parallel tests.
+        assert_eq!(unsafe { dup2(peer.as_raw_fd(), fd) }, fd);
+        if let Some(close) = close { close.finish(true); }
+        assert_eq!(original.local_addr().unwrap(), peer.local_addr().unwrap());
+
+        r.seal(stock).unwrap();
+        assert!(r.next_abort(stock).unwrap().is_none(), "PARK targeted the replacement peer");
+        r.retire(stock).unwrap();
+        let internal = visit(ServiceId::Internal, 2);
+        r.activate(internal).unwrap();
+        let live = r.enroll_native_fd(&r.io_owner(internal).unwrap(), fd, &close_ready).unwrap();
+        assert_ne!(live, old);
+        assert!(r.io(old).is_err());
+        assert!(r.io(live).is_ok());
     }
 
     #[test]
