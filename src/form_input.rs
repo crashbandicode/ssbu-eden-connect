@@ -73,9 +73,9 @@ impl FormRequests {
     /// editor takes nothing, with one exception: when the old visit still
     /// owns native at Main, only another L3 can resume the park that releases
     /// it, so that one request passes. Every other kind stays queued.
-    pub(crate) fn take_next(&self, returning: bool, native_owned: bool, at_main: bool) -> Option<(u32, u8)> {
+    pub(crate) fn take_next(&self, returning: bool, can_resume_park: bool, at_main: bool) -> Option<(u32, u8)> {
         if !returning { return self.take(); }
-        if !native_owned || !at_main { return None; }
+        if !can_resume_park || !at_main { return None; }
         let word = self.0.load(Acquire);
         if word & 0xffff_ffff != Action::NextService as u64 { return None; }
         self.0.compare_exchange(word, 0, AcqRel, Relaxed).ok()?;

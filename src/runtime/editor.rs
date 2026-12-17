@@ -378,7 +378,7 @@ impl Editor {
         // resumes a park whose old visit still owns native at Main.
         let Some((generation,action))=REQUEST.take_next(
             super::quickplay::save_view::returning(),
-            super::quickplay::native_owned(),
+            super::quickplay::save_view::can_resume_park(),
             super::local_scene::main_menu(),
         ) else {return;};
         // NextService carries its request ID. Its captured form generation is

@@ -56,6 +56,9 @@ mod default_image;
 #[path = "runtime/quickplay/save_writer_abi.rs"]
 mod save_writer_abi;
 #[cfg(all(test, not(target_os = "switch")))]
+#[path = "runtime/quickplay/save_view/phase.rs"]
+mod save_phase;
+#[cfg(all(test, not(target_os = "switch")))]
 #[path = "runtime/quickplay/teardown.rs"]
 mod teardown;
 #[cfg(all(test, not(target_os = "switch")))]

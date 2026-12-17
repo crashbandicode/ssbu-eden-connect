@@ -17,13 +17,8 @@ use std::{
     },
 };
 
-const IDLE: u8 = 0;
-const PREPARED: u8 = 1;
-const ATTACHED: u8 = 2;
-const RETURNING: u8 = 3;
-const RESTORED: u8 = 4;
-const UNCERTAIN: u8 = 5;
-const REFUSED: u8 = 6;
+mod phase;
+use phase::*;
 
 static PHASE: AtomicU8 = AtomicU8::new(IDLE);
 static OWNER: AtomicU64 = AtomicU64::new(0);
@@ -45,6 +40,10 @@ pub(in crate::runtime) fn returning() -> bool {
     busy()
         && super::SELECTED.load(Acquire) == 0
         && super::TEARDOWN.owner(super::Phase::Failed).is_none()
+}
+
+pub(in crate::runtime) fn can_resume_park() -> bool {
+    returning_with_native(PHASE.load(Acquire), super::NATIVE.load(Acquire) != 0)
 }
 
 pub(super) fn owns_image() -> bool {
