@@ -201,4 +201,5 @@ fn online_banner_describes_the_published_mode() {
     assert_eq!(Private("Private fixture").label(), "Private fixture");
     assert_eq!(Pending.label(), "Switching...");
     assert_eq!(Refused.label(), "Switch failed");
+    assert_eq!(RestartForSwitch.label(), "Restart Smash, then L3");
 }

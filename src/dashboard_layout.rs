@@ -194,6 +194,7 @@ pub(crate) enum BannerMode {
     Private(&'static str),
     Pending,
     Refused,
+    RestartForSwitch,
     RecoveryClosed,
 }
 
@@ -205,6 +206,7 @@ impl BannerMode {
             Self::Private(label) => label,
             Self::Pending => "Switching...",
             Self::Refused => "Switch failed",
+            Self::RestartForSwitch => "Restart Smash, then L3",
             Self::RecoveryClosed => "Save recovery failed",
         }
     }

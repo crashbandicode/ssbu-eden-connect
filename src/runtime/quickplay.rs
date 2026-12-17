@@ -115,7 +115,14 @@ fn native_scope() -> account::Scope {
 
 pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     use crate::dashboard_layout::BannerMode;
-    if let Some(mode) = switch::banner() { return mode; }
+    if let Some(mode) = switch::banner() {
+        if matches!(mode, BannerMode::Refused) && destination() == Some(ServiceId::Nintendo)
+            && !teardown_native::STOCK_HISTORY.unopened()
+        {
+            return BannerMode::RestartForSwitch;
+        }
+        return mode;
+    }
     match destination() {
         None => BannerMode::RecoveryClosed,
         Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => BannerMode::Nintendo,
