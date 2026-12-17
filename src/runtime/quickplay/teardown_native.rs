@@ -54,8 +54,11 @@ pub(super) fn owns_secure_session(owner: u64) -> bool {
 #[skyline::hook(offset = SET_SEQUENCE_ONLINE)]
 unsafe fn ssc_set_sequence_online(lua: usize) -> i32 {
     if super::destination() == Some(super::ServiceId::Nintendo) {
+        let bound = super::park::owner();
         let result = original!()(lua);
-        STOCK_HISTORY.online_activity(unsafe { field::<u8>(BASE.load(Acquire), ONLINE) });
+        let activity = unsafe { field::<u8>(BASE.load(Acquire), ONLINE) };
+        STOCK_HISTORY.online_activity(activity);
+        crate::relay::park_transport::REGISTRY.stock_activity(bound, activity);
         return result;
     }
     if !super::private_selected_this_boot() { return original!()(lua); }
@@ -161,7 +164,8 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
             // conditions the game calls it with. No logout is submitted. The routine
             // returns at once if the worker is gone; the park check below then reads
             // the fields again.
-            if same() && removable_worker(manager, base, lower, system, mesh, sealed_empty, untouched) {
+            if same() && !untouched && removable_worker(manager, base, lower, system, mesh,
+                                                       sealed_empty, super::park::entered_native()) {
                 let remove: unsafe extern "C" fn(usize) = std::mem::transmute(base + REMOVE_WORKER);
                 remove(owner);
             }

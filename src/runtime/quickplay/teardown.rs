@@ -183,8 +183,8 @@ pub(super) unsafe fn parked_native(manager: usize, base: usize, lower: usize, sy
 // worker, so the same removal can run without a logout. An unopened visit
 // keeps its worker under `parked_native` and is never removable here.
 pub(super) unsafe fn removable_worker(manager: usize, base: usize, lower: usize, system: usize,
-                                      mesh: usize, sealed_empty: bool, native_unopened: bool) -> bool {
-    if !sealed_empty || native_unopened || manager == 0 || lower == 0 || system == 0 || mesh != 0 {
+                                      mesh: usize, sealed_empty: bool, native_entered: bool) -> bool {
+    if !sealed_empty || !native_entered || manager == 0 || lower == 0 || system == 0 || mesh != 0 {
         return false;
     }
     unsafe {
@@ -511,42 +511,42 @@ mod tests {
         system.0[1] = 1;
         system.0[0x30] = 8;
         let args = |m: &Object, l: &Object, s: &Object| (m.0.as_ptr() as usize, l.0.as_ptr() as usize, s.0.as_ptr() as usize);
-        let removable = |m: &Object, l: &Object, s: &Object, mesh, sealed, unopened| unsafe {
+        let removable = |m: &Object, l: &Object, s: &Object, mesh, sealed, entered| unsafe {
             let (m, l, s) = args(m, l, s);
-            removable_worker(m, base, l, s, mesh, sealed, unopened)
+            removable_worker(m, base, l, s, mesh, sealed, entered)
         };
         let parked = |m: &Object, l: &Object, s: &Object, unopened| unsafe {
             let (m, l, s) = args(m, l, s);
             parked_native(m, base, l, s, 0, true, unopened)
         };
         // An entered visit, sealed and drained, everything idle, worker present.
-        assert!(removable(&manager, &lower, &system, 0, true, false));
+        assert!(removable(&manager, &lower, &system, 0, true, true));
         assert!(!parked(&manager, &lower, &system, false));
         // Not before the transport is sealed empty, not with a mesh, not for an unopened visit
         // (that one parks with its worker, as before).
-        assert!(!removable(&manager, &lower, &system, 0, false, false));
-        assert!(!removable(&manager, &lower, &system, 1, true, false));
-        assert!(!removable(&manager, &lower, &system, 0, true, true));
+        assert!(!removable(&manager, &lower, &system, 0, false, true));
+        assert!(!removable(&manager, &lower, &system, 1, true, true));
+        assert!(!removable(&manager, &lower, &system, 0, true, false));
         assert!(parked(&manager, &lower, &system, true));
         // Any manager activity, the connected flag, or a busy lower layer forbids it.
         for at in [STAGE, INDEX, JOB, QUEUE, CONNECTED, 0x224, 0x20, 0x28, 0x30] {
             manager.0[at] = 1;
-            assert!(!removable(&manager, &lower, &system, 0, true, false), "manager {at:#x}");
+            assert!(!removable(&manager, &lower, &system, 0, true, true), "manager {at:#x}");
             manager.0[at] = 0;
         }
         manager.0[0x18] ^= 1;
-        assert!(!removable(&manager, &lower, &system, 0, true, false));
+        assert!(!removable(&manager, &lower, &system, 0, true, true));
         manager.0[0x18] ^= 1;
         for at in [0x30, 0x60, 0x70, 0x74] {
             lower.0[at] = 1;
-            assert!(!removable(&manager, &lower, &system, 0, true, false), "lower {at:#x}");
+            assert!(!removable(&manager, &lower, &system, 0, true, true), "lower {at:#x}");
             lower.0[at] = 0;
         }
         // Worker already gone, not marked ready, or an unknown ready value: nothing to remove.
         for (ready, worker) in [(0u8, 0u8), (0, 8), (1, 0), (2, 8)] {
             system.0[1] = ready;
             system.0[0x30] = worker;
-            assert!(!removable(&manager, &lower, &system, 0, true, false), "{ready} {worker}");
+            assert!(!removable(&manager, &lower, &system, 0, true, true), "{ready} {worker}");
         }
         // After the removal the fields read "no worker" and the unchanged park rule passes.
         system.0[1] = 0;
@@ -555,8 +555,44 @@ mod tests {
         for null in 0..3 {
             let (m, l, s) = args(&manager, &lower, &system);
             let (m, l, s) = (if null == 0 { 0 } else { m }, if null == 1 { 0 } else { l }, if null == 2 { 0 } else { s });
-            assert!(!unsafe { removable_worker(m, base, l, s, 0, true, false) });
+            assert!(!unsafe { removable_worker(m, base, l, s, 0, true, true) });
         }
+    }
+
+    #[test]
+    fn a_stock_boot_endpoint_is_not_an_entered_visit_and_entry_cannot_cross_generations() {
+        use crate::relay::{park_transport::Registry, quickplay::service::{BoundService, ServiceId}};
+        let history = super::StockHistory::new();
+        history.publication(Some(MAIN_ENDPOINT));
+        history.freeze();
+        assert!(history.unopened());
+        assert!(!history.frozen_none()); // the old removal test treated this as entry
+        let r = Registry::new();
+        let stock = |n: u32| BoundService { service: ServiceId::Nintendo, generation: n.try_into().unwrap() };
+        let boot = stock(1);
+        r.activate(boot).unwrap();
+        r.stock_activity(Some(boot), 0);
+        r.seal(boot).unwrap();
+        assert_eq!(r.sealed_native_entry(boot), Some(false));
+        r.retire(boot).unwrap();
+
+        let entered = stock(2);
+        r.activate(entered).unwrap();
+        r.stock_activity(Some(entered), 1);
+        r.stock_activity(Some(entered), 0);
+        assert_eq!(r.sealed_native_entry(entered), None);
+        r.seal(entered).unwrap();
+        assert_eq!(r.sealed_native_entry(entered), Some(true));
+        assert_eq!(r.sealed_native_entry(boot), None);
+        r.retire(entered).unwrap();
+
+        let next = stock(3);
+        r.activate(next).unwrap();
+        r.stock_activity(Some(entered), 1);
+        r.seal(next).unwrap();
+        assert_eq!(r.sealed_native_entry(next), Some(false));
+        r.uncertain(next);
+        assert_eq!(r.sealed_native_entry(next), None);
     }
 
     #[test]

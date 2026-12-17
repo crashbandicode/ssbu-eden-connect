@@ -399,10 +399,26 @@ impl Registry {
         true
     }
 
+    // A boot endpoint can disqualify the unopened exception without entry.
+    // Only record the game's Online state against the owner from before the
+    // setter call. The permit rejects a late result after seal or replacement.
+    pub(crate) fn stock_activity(&self, before: Option<ParkOwner>, activity: u8) {
+        use super::quickplay::service::ServiceId;
+        if activity != 1 { return; }
+        if let Some(owner) = before.filter(|b| b.service == ServiceId::Nintendo) {
+            self.enter_native(owner, || true);
+        }
+    }
+
+    // Neither a failed history check nor an unsealed or uncertain owner
+    // proves that this generation entered Online.
+    pub(crate) fn sealed_native_entry(&self, owner: ParkOwner) -> Option<bool> {
+        (self.owner.load(SeqCst) == (owner.key() | SEALED) && self.in_flight.load(SeqCst) == 0)
+            .then(|| self.native_entered.load(SeqCst))
+    }
+
     pub(crate) fn sealed_without_native_entry(&self, owner: ParkOwner) -> bool {
-        self.owner.load(SeqCst) == (owner.key() | SEALED)
-            && self.in_flight.load(SeqCst) == 0
-            && !self.native_entered.load(SeqCst)
+        self.sealed_native_entry(owner) == Some(false)
     }
 
     pub(crate) fn seal(&self, owner: ParkOwner) -> Result<(), Error> {

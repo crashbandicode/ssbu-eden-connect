@@ -84,6 +84,11 @@ pub(super) fn take_native(key: u64) -> bool {
     REGISTRY.enter_native(bound, || super::NATIVE.compare_exchange(0, key, AcqRel, Acquire).is_ok())
 }
 
+pub(super) fn entered_native() -> bool {
+    let Some(bound) = owner().filter(|b| super::destination() == Some(b.service)) else { return false };
+    REGISTRY.sealed_native_entry(bound) == Some(true)
+}
+
 pub(super) fn unopened_native() -> bool {
     let Some(bound) = owner().filter(|b| super::destination() == Some(b.service)) else { return false };
     if bound.service == ServiceId::Nintendo {
