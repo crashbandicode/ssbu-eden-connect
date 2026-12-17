@@ -116,3 +116,12 @@ fn select_settings<S, R: Read>(
     relay.identity = identity;
     Ok(relay)
 }
+
+#[cfg(test)]
+#[test]
+fn only_the_internal_service_takes_fixture_settings() {
+    for id in [ServiceId::Nintendo, ServiceId::EdenNso, ServiceId::OpenSmash] {
+        assert!(fixture_settings(id).is_none(), "{id:?}");
+    }
+    assert_eq!(fixture_settings(ServiceId::Internal), Some(SETTINGS));
+}

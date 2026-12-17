@@ -186,6 +186,16 @@ mod tests {
     }
 
     #[test]
+    fn solo_preference_roots_are_pinned_for_the_builtin_services() {
+        assert_eq!(service_root(ServiceId::Internal).unwrap(),
+                   Path::new("sd:/ultimate/smash-switch-connect/opensmash-internal"));
+        assert_eq!(service_root(ServiceId::OpenSmash).unwrap(),
+                   Path::new("sd:/ultimate/smash-switch-connect/opensmash"));
+        for id in [ServiceId::Nintendo, ServiceId::EdenNso] {
+            assert_eq!(service_root(id).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+    #[test]
     fn solo_selection_requires_the_originating_service_and_generation() {
         let owner = bound(ServiceId::OpenSmash, 7);
         let preferences = Preferences::new(Destination::Regional(Choice::Fixed(Region::Europe)), Some("x".repeat(32))).unwrap();

@@ -590,3 +590,72 @@ fn verified_companion_scopes_the_existing_journal_by_seat() {
     assert_ne!(a.scope, b.scope);
     assert!(a.check(Some(retry)).is_err());
 }
+
+
+#[test]
+fn builtin_services_keep_their_image_roots_and_journal_forms() {
+    let base = "sd:/ultimate/smash-switch-connect/";
+    for (id, root) in [
+        (ServiceId::OpenSmash, "opensmash/title"),
+        (ServiceId::Internal, "opensmash-internal/title"),
+        (ServiceId::EdenNso, "eden-nso/title"),
+    ] {
+        assert_eq!(image_root(id).unwrap(), Path::new(&format!("{base}{root}")));
+    }
+    denied(image_root(ServiceId::Nintendo), io::ErrorKind::PermissionDenied);
+
+    let mut raw = [0xAA; recovery::MAX_RECORD_SIZE];
+    let (scope, fingerprint) = ([4; 32], [5; 32]);
+    let made = recovery::bound_record(ServiceId::OpenSmash, &scope, &fingerprint, true, &mut raw).unwrap();
+    assert_eq!(made.len(), recovery::RECORD_SIZE);
+    assert_eq!(&made[..8], b"SSCVIS02");
+    assert_eq!(&made[8..40], &scope);
+    assert_eq!(&made[40..72], &fingerprint);
+    assert_eq!(made[72], 1);
+    assert_eq!(&made[73..], &digest(&made[..73]));
+    for (id, byte) in [(ServiceId::Internal, 1), (ServiceId::EdenNso, 2)] {
+        let mut raw = [0xAA; recovery::MAX_RECORD_SIZE];
+        let made = recovery::bound_record(id, &scope, &fingerprint, false, &mut raw).unwrap();
+        assert_eq!(made.len(), recovery::MAX_RECORD_SIZE);
+        assert_eq!(&made[..8], b"SSCVIS03");
+        assert_eq!(&made[8..40], &scope);
+        assert_eq!(&made[40..72], &fingerprint);
+        assert_eq!((made[72], made[73]), (0, byte));
+        assert_eq!(&made[74..], &digest(&made[..74]));
+    }
+    let mut raw = [0; recovery::MAX_RECORD_SIZE];
+    assert!(recovery::bound_record(ServiceId::Nintendo, &scope, &fingerprint, true, &mut raw).is_err());
+}
+
+#[test]
+fn recovery_maps_each_journal_form_back_to_its_service() {
+    let temp = Temp::new();
+    let pending = temp.0.join("online-visit.pending");
+    let (scope, fingerprint) = ([4; 32], [5; 32]);
+    let mut legacy = [0u8; 40];
+    legacy[..8].copy_from_slice(b"SSCVIS01");
+    legacy[8..].copy_from_slice(&scope);
+    for (id, old) in [
+        (ServiceId::OpenSmash, true),
+        (ServiceId::OpenSmash, false),
+        (ServiceId::Internal, false),
+        (ServiceId::EdenNso, false),
+    ] {
+        let mut raw = [0; recovery::MAX_RECORD_SIZE];
+        let bytes: Vec<u8> = if old {
+            legacy.to_vec()
+        } else {
+            recovery::bound_record(id, &scope, &fingerprint, true, &mut raw).unwrap().to_vec()
+        };
+        fs::write(&pending, bytes).unwrap();
+        let seen = Cell::new(None);
+        // The store is empty, so recovery itself may fail after the service is chosen.
+        let _ = recovery::on_boot(&pending, |found| {
+            seen.set(Some(found));
+            Ok(&temp.0)
+        });
+        assert_eq!(seen.get(), Some(id));
+        let _ = fs::remove_file(&pending);
+        let _ = fs::remove_file(pending.with_extension("preparing"));
+    }
+}

@@ -112,6 +112,19 @@ fn equal_signed_and_fixture_installation_numbers_require_their_own_source() {
     assert!(fixture.image_scope(ServiceId::EdenNso).is_err());
 }
 
+#[cfg(test)]
+#[test]
+fn image_scope_sources_are_pinned_for_the_builtin_services() {
+    let name = super::super::name("Native");
+    let signed = Install::from_signed_account(&[3; 32], [0, 7], &name).unwrap();
+    let fixture = Install::from_config(br#""0000000000000007""#, &name).unwrap();
+    assert_eq!(signed.image_scope(ServiceId::OpenSmash).unwrap(), signed.signed_image_scope.unwrap());
+    let input = Scratch::concat(&[b"SSC/OpenSmash-Internal/title-image/v1", &7u64.to_le_bytes()]);
+    assert_eq!(fixture.image_scope(ServiceId::Internal).unwrap(), crate::https::store::digest(input.bytes()));
+    for install in [&signed, &fixture] {
+        assert!(install.image_scope(ServiceId::Nintendo).is_err());
+    }
+}
 impl<S> NativeRelay<S> {
     fn account_install(&mut self, mode: OnlineMode, now_ms: u64) -> io::Result<&Install> {
         if !self.confirmed(mode, now_ms)? {

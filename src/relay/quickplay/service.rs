@@ -140,6 +140,13 @@ mod tests {
     }
 
     #[test]
+    fn the_private_service_set_is_the_set_with_a_writer() {
+        use ServiceId::*;
+        for id in [Nintendo, EdenNso, Internal, OpenSmash] {
+            assert_eq!(private_writer(id).is_some(), id != Nintendo, "{id:?}");
+        }
+    }
+    #[test]
     fn selecting_cycles_configured_native_services_only() {
         use ServiceId::*;
         let all = EnabledServices::read(&b"opensmash-official\r\nnintendo\r\nopensmash-mock\r\neden-nso"[..]);

@@ -196,6 +196,28 @@ mod tests {
     };
 
     #[test]
+    fn the_save_fingerprint_variant_belongs_to_each_builtin_service() {
+        let base = Binding {
+            service: BoundService { service: ServiceId::OpenSmash, generation: std::num::NonZeroU32::new(7).unwrap() },
+            scope: [1; 32],
+            endpoint: SocketAddrV4::new(Ipv4Addr::new(10, 1, 2, 3), 1234),
+            visit: NativeProfile::visit(7).unwrap(),
+            attempt: [2; 8],
+        };
+        let mut material = [0u8; 55];
+        material[..32].copy_from_slice(&base.scope);
+        material[32..40].copy_from_slice(&base.visit.admission.get().to_le_bytes());
+        material[40..48].copy_from_slice(&base.attempt);
+        material[48..52].copy_from_slice(&[10, 1, 2, 3]);
+        material[52..54].copy_from_slice(&1234u16.to_be_bytes());
+        assert_eq!(fingerprint(base), super::super::digest(&material[..54]));
+        for (id, tag) in [(ServiceId::Nintendo, 0), (ServiceId::EdenNso, 1), (ServiceId::Internal, 2)] {
+            material[54] = tag;
+            let other = Binding { service: BoundService { service: id, ..base.service }, ..base };
+            assert_eq!(fingerprint(other), super::super::digest(&material), "{id:?}");
+        }
+    }
+    #[test]
     fn neutral_reservation_precedes_reads_and_survives_a_committed_save_until_both_owners_retire() {
         let temp = std::env::temp_dir().join(format!("ssc-visit-fence-{}", std::process::id()));
         fs::create_dir(&temp).unwrap();
