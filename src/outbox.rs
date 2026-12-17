@@ -153,11 +153,6 @@ pub enum Refusal {
 impl Refusal{
     pub const ALL:[Refusal;10]=[Refusal::NotReady,Refusal::Poisoned,Refusal::Inactive,Refusal::NoSlot,Refusal::NoTicket,
         Refusal::Registry,Refusal::Pack,Refusal::Write,Refusal::Stale,Refusal::Expired];
-    pub fn name(self)->&'static str{
-        match self{Refusal::NotReady=>"not_ready",Refusal::Poisoned=>"poisoned",Refusal::Inactive=>"inactive",
-            Refusal::NoSlot=>"no_slot",Refusal::NoTicket=>"no_ticket",Refusal::Registry=>"registry",Refusal::Pack=>"pack",
-            Refusal::Write=>"write",Refusal::Stale=>"stale",Refusal::Expired=>"expired"}
-    }
 }
 
 /// Outcome of offering one queued datagram to its local destination.

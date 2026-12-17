@@ -1035,7 +1035,7 @@ impl Drop for Forward {
         let (delivered, retried, refused) = DELIVERY.take();
         let mut line = format!("Online UDP delivery: delivered={delivered} retried={retried}");
         for (reason, count) in Refusal::ALL.iter().zip(refused) {
-            line.push_str(&format!(" {}={count}", reason.name()));
+            line.push_str(&format!(" {reason:?}={count}"));
         }
         super::super::event(&line);
     }
