@@ -145,11 +145,13 @@ impl ServiceId {
     pub fn descriptor(self) -> &'static Descriptor { &SERVICES[self as usize] }
 
     /// The service whose journal records carry this tagged service byte.
+    #[cfg(any(test, target_os = "switch"))]
     pub(crate) fn from_journal_tag(tag: u8) -> Option<Self> {
         SERVICES.iter().find(|entry| entry.journal == Journal::Tagged(tag)).map(|entry| entry.id)
     }
 
     /// The service whose journal records use the original untagged form.
+    #[cfg(any(test, target_os = "switch"))]
     pub(crate) fn from_legacy_journal() -> Option<Self> {
         SERVICES.iter().find(|entry| entry.journal == Journal::Legacy).map(|entry| entry.id)
     }
