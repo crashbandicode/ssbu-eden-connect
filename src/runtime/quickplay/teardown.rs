@@ -233,6 +233,18 @@ impl Transition {
         self.0.compare_exchange(Self::word(key, from), 0, AcqRel, Acquire).is_ok()
     }
 
+    // An absent owner, a recorded Back or a Failed lease may switch. The title's
+    // own loss cleanup can return a visit to settled Main without the setter's
+    // Online-to-Main edge; `returned` checks the same Back witnesses from the
+    // settled state and records the same Requested owner for PARK to drain.
+    fn switchable(&self, owner: u64, returned: impl FnOnce(u32) -> bool) -> bool {
+        if owner == 0 { return true; }
+        let Ok(key) = u32::try_from(owner) else { return false };
+        if self.owner(Phase::Failed) == Some(key) { return true; }
+        if !self.busy() { self.request(key, returned(key)); }
+        self.owner(Phase::Requested) == Some(key)
+    }
+
     pub(super) fn fail(&self, key: u64) {
         let Ok(key) = u32::try_from(key) else { return };
         let _ = self.0.fetch_update(AcqRel, Acquire, |old| {
@@ -244,6 +256,18 @@ impl Transition {
 
 pub(super) fn left_online(before: u8, after: u8) -> bool {
     before == 1 && after == 0
+}
+
+// The old visit still owns native, readiness and selection at Main.
+pub(super) fn owner_at_main(key: u32, main_menu: bool, native: u64, ready: u64, selected: u64) -> bool {
+    let owner = u64::from(key);
+    main_menu && native == owner && ready == owner && selected == owner
+}
+
+// A Back without the setter edge: the native Online byte is already clear at
+// Main and the old visit still holds its Secure observation.
+pub(super) fn returned_to_main(online_clear: bool, secure: bool, at_main: bool) -> bool {
+    online_clear && secure && at_main
 }
 
 #[cfg(target_os = "switch")]
@@ -288,9 +312,11 @@ mod active {
 
     pub(in crate::runtime) fn back_owner() -> Option<u32> { STATE.owner(Requested) }
 
+    // Called only from the qualified top-level Main L3 decision.
     pub(in crate::runtime::quickplay) fn switchable_at_main() -> bool {
-        let owner = NATIVE.load(Acquire);
-        owner == 0 || back_owner().map(u64::from) == Some(owner) || STATE.owner(Failed).map(u64::from) == Some(owner)
+        STATE.switchable(NATIVE.load(Acquire), |key| super::returned_to_main(
+            teardown_native::at_main(), teardown_native::owns_secure_session(u64::from(key)),
+            old_at_main(key)))
     }
 
     // Retire only this private visit. A newer admission or a Failed owner
@@ -305,9 +331,8 @@ mod active {
     }
 
     fn old_at_main(key: u32) -> bool {
-        let owner = u64::from(key);
-        local_scene::main_menu() && NATIVE.load(Acquire) == owner && READY.load(Acquire) == owner
-            && SELECTED.load(Acquire) == owner
+        super::owner_at_main(key, local_scene::main_menu(), NATIVE.load(Acquire), READY.load(Acquire),
+                             SELECTED.load(Acquire))
     }
 
     pub(in crate::runtime) fn on_menu_change(owner: u64, before: u8, after: u8) {
@@ -637,6 +662,66 @@ mod tests {
 
 
 
+
+    // 2618-0201: the player's own Back crossed the setter edge first.
+    #[test]
+    fn return_l3_after_recorded_back_switches_without_rederiving() {
+        let change = Transition::new();
+        assert!(change.request(7, super::left_online(1, 0) && super::owner_at_main(7, true, 7, 7, 7)));
+        assert!(change.switchable(7, |_| panic!("a recorded Back needs no settled witness")));
+        assert_eq!(change.owner(Requested), Some(7));
+        // A lease lost after that Back keeps the same owner switchable.
+        change.fail(7);
+        assert!(change.switchable(7, |_| panic!("Failed needs no settled witness")));
+        assert_eq!(change.owner(Failed), Some(7));
+    }
+
+    // 2618-0006: the title's cleanup returned to Main without the setter edge.
+    #[test]
+    fn return_l3_after_title_cleanup_records_the_same_back_owner() {
+        let change = Transition::new();
+        let settled = |key| super::returned_to_main(true, true, super::owner_at_main(key, true, 7, 7, 7));
+        assert!(change.switchable(7, settled));
+        assert_eq!(change.owner(Requested), Some(7));
+        assert!(!change.draining());
+        // PARK drains it exactly as after an ordinary Back.
+        assert!(change.reset(7, Requested));
+        assert!(!change.busy());
+    }
+
+    #[test]
+    fn return_l3_refuses_without_every_back_witness() {
+        for mask in 0u8..7 {
+            let change = Transition::new();
+            let witness = |key| super::returned_to_main(mask & 1 != 0, mask & 2 != 0,
+                                                       super::owner_at_main(key, mask & 4 != 0, 7, 7, 7));
+            assert!(!change.switchable(7, witness));
+            assert!(!change.busy());
+        }
+        for (native, ready, selected) in [(8, 7, 7), (7, 0, 7), (7, 7, 0)] {
+            let change = Transition::new();
+            let witness = |key| super::returned_to_main(true, true,
+                                                       super::owner_at_main(key, true, native, ready, selected));
+            assert!(!change.switchable(7, witness));
+            assert!(!change.busy());
+        }
+    }
+
+    #[test]
+    fn return_l3_never_replaces_another_transition() {
+        for phase in [Running, TransportEmpty, Drained, Left, Recovering] {
+            let change = Transition::new();
+            change.0.store(Transition::word(7, phase), std::sync::atomic::Ordering::Release);
+            assert!(!change.switchable(7, |_| panic!("an existing transition is not re-derived")));
+            assert_eq!(change.owner(phase), Some(7));
+        }
+        let change = Transition::new();
+        assert!(change.request(8, true));
+        assert!(!change.switchable(7, |_| panic!("another owner's Back is not re-derived")));
+        assert_eq!(change.owner(Requested), Some(8));
+        assert!(change.switchable(0, |_| panic!("no owner needs no witness")));
+        assert!(!Transition::new().switchable(u64::from(u32::MAX) + 1, |_| true));
+    }
 
     #[test]
     fn open_and_duplicate_requests_do_not_start_work() {
