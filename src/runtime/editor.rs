@@ -373,8 +373,14 @@ impl Editor {
             return;
         }
         self.complete();
-        if self.pending.is_some() || super::quickplay::save_view::returning() { return; }
-        let Some((generation,action))=REQUEST.take() else {return;};
+        if self.pending.is_some() { return; }
+        // A returning save holds every request back, except the L3 that
+        // resumes a park whose old visit still owns native at Main.
+        let Some((generation,action))=REQUEST.take_next(
+            super::quickplay::save_view::returning(),
+            super::quickplay::native_owned(),
+            super::local_scene::main_menu(),
+        ) else {return;};
         // NextService carries its request ID. Its captured form generation is
         // checked separately, so a stale delivery cannot consume a later L3.
         if action == Action::NextService as u8 {

@@ -249,6 +249,8 @@ pub(super) fn private_owner_present() -> bool {
     interrupted_boot() || SELECTED.load(Ordering::Acquire) != 0 || NATIVE.load(Ordering::Acquire) != 0 || TEARDOWN.busy() || save_view::busy()
 }
 
+pub(super) fn native_owned() -> bool { NATIVE.load(Ordering::Acquire) != 0 }
+
 pub(super) fn rejected(generation: u32) {
     let key = NativeProfile::OpenSmash.key(generation);
     let _ = SELECTED.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);

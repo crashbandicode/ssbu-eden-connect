@@ -69,6 +69,19 @@ impl FormRequests {
         Some(((word >> 32) as u32, action))
     }
 
+    /// The editor's next request. While a private save is returning the
+    /// editor takes nothing, with one exception: when the old visit still
+    /// owns native at Main, only another L3 can resume the park that releases
+    /// it, so that one request passes. Every other kind stays queued.
+    pub(crate) fn take_next(&self, returning: bool, native_owned: bool, at_main: bool) -> Option<(u32, u8)> {
+        if !returning { return self.take(); }
+        if !native_owned || !at_main { return None; }
+        let word = self.0.load(Acquire);
+        if word & 0xffff_ffff != Action::NextService as u64 { return None; }
+        self.0.compare_exchange(word, 0, AcqRel, Relaxed).ok()?;
+        Some(((word >> 32) as u32, Action::NextService as u8))
+    }
+
     pub(crate) fn finished(&self, visit: u32) {
         let generation = u64::from(visit) << 32;
         let _ = self.0.compare_exchange(generation | APPLET, generation | RELEASE, AcqRel, Relaxed);
@@ -98,6 +111,67 @@ mod tests {
         assert!(q.post(9, Action::Submit));
         q.withdraw(9, Action::NextService);
         assert_eq!(q.take(), Some((9, Action::Submit as u8)));
+    }
+
+    const KINDS: [Action; 25] = [
+        Action::JoinForm, Action::HostForm, Action::Address, Action::Port, Action::Password,
+        Action::Submit, Action::Players, Action::AccountForm, Action::Email, Action::AccountPassword,
+        Action::PrivateJoin, Action::PrivateHost, Action::SignIn, Action::SignOut, Action::FewerSeats,
+        Action::MoreSeats, Action::OfficialForm, Action::Region, Action::OpenSmashMenu,
+        Action::InternalOnline, Action::NextService, Action::SoloSettings, Action::SoloService,
+        Action::SoloPrivacy, Action::SoloSave,
+    ];
+
+    #[test]
+    fn a_returning_save_with_native_still_owned_at_main_takes_only_the_next_l3() {
+        // The stuck state: save returning, old visit owns native, at Main.
+        let q = FormRequests::new();
+        assert!(q.post(7, Action::NextService));
+        assert_eq!(q.take_next(true, true, true), Some((7, Action::NextService as u8)));
+        assert_eq!(q.take(), None);
+        // The request a failed switch leaves behind can be claimed again.
+        use crate::relay::quickplay::service::switching::{Deadline, Request};
+        let (clock, mut request) = (Deadline::new(), Request::new());
+        let first = request.start(3, 100, &clock).unwrap();
+        assert!(request.claim(first, 3) && request.refuse(first, &clock));
+        let again = request.start(3, 200, &clock).unwrap();
+        assert!(again != first && request.claim(again, 3) && request.working(again));
+    }
+
+    #[test]
+    fn no_other_request_passes_a_returning_save() {
+        for action in KINDS.into_iter().filter(|a| *a != Action::NextService) {
+            let q = FormRequests::new();
+            assert!(q.post(7, action));
+            assert_eq!(q.take_next(true, true, true), None);
+            // It stays queued for the pass after the restore.
+            assert_eq!(q.take_next(false, true, true), Some((7, action as u8)));
+        }
+        // A keyboard field waiting on its applet or on the button release.
+        let q = FormRequests::new();
+        assert!(q.post(7, Action::Password));
+        assert_eq!(q.take(), Some((7, Action::Password as u8)));
+        assert_eq!(q.take_next(true, true, true), None);
+        q.finished(7);
+        assert_eq!(q.take_next(true, true, true), None);
+    }
+
+    #[test]
+    fn nothing_passes_a_returning_save_without_native_or_away_from_main() {
+        for (native_owned, at_main) in [(false, true), (true, false), (false, false)] {
+            for action in KINDS {
+                let q = FormRequests::new();
+                assert!(q.post(7, action));
+                assert_eq!(q.take_next(true, native_owned, at_main), None);
+                assert_eq!(q.take(), Some((7, action as u8)));
+            }
+        }
+        // Without a returning save the editor takes requests as before.
+        for (native_owned, at_main) in [(false, false), (true, false), (false, true), (true, true)] {
+            let q = FormRequests::new();
+            assert!(q.post(7, Action::Submit));
+            assert_eq!(q.take_next(false, native_owned, at_main), Some((7, Action::Submit as u8)));
+        }
     }
 
     #[test]
