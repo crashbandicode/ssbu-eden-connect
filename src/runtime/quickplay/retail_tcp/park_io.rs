@@ -10,7 +10,7 @@ use crate::{
 use skyline::{hooks::InlineCtx, libc, nn, patching::Patch};
 use std::{
     ffi::c_void,
-    sync::{Mutex, OnceLock, TryLockError},
+    sync::{Mutex, OnceLock},
 };
 
 const SSL_ERROR: u32 = 0xbca7b;
@@ -275,17 +275,8 @@ pub(super) fn connect_fd(
     REGISTRY.io_child(ticket, parent).map_err(|_| ())
 }
 
-/// A contended row lock is transient, like a contended registry; a poisoned
-/// one is not.
-fn rows_busy<T>(refused: TryLockError<T>) -> Error {
-    match refused {
-        TryLockError::WouldBlock => Error::Busy,
-        TryLockError::Poisoned(_) => Error::Uncertain,
-    }
-}
-
 fn curl_connection(connection: usize) -> Result<Option<Curl>, Error> {
-    let curls = CURLS.try_lock().map_err(rows_busy)?;
+    let curls = CURLS.try_lock().map_err(Error::from_lock)?;
     Ok(curls
         .iter()
         .flatten()
@@ -323,7 +314,7 @@ fn curl_io(fd: i32, connection: usize, caller: usize) -> Result<Option<IoPermit<
 }
 
 fn tls_connection(connection: usize) -> Result<Option<Curl>, Error> {
-    let curls = CURLS.try_lock().map_err(rows_busy)?;
+    let curls = CURLS.try_lock().map_err(Error::from_lock)?;
     Ok(curls
         .iter()
         .flatten()
@@ -383,8 +374,9 @@ unsafe extern "C" fn main_send(
         .get()
         .is_some_and(|retail| caller == retail.base + 0x1be034)
     {
-        let Some(ticket) = retail_udp::device_ticket(fd, device) else {
-            return fail(107) as isize;
+        let ticket = match retail_udp::try_device_ticket(fd, device) {
+            Ok(ticket) => ticket,
+            Err(refused) => return fail(refused.native_errno()) as isize,
         };
         let _permit = match REGISTRY.io(ticket) {
             Ok(permit) => permit,

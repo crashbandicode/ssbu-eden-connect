@@ -320,8 +320,12 @@ unsafe fn open_device(
 // Main's Connect and UDP calls independently supply the raw device identity.
 // Keep the issued ticket through the real SDK operation.
 pub(super) fn device_ticket(fd: i32, native: usize) -> Option<Ticket> {
-    let state = STATE.try_lock().ok()?;
-    Some(state.devices[state.device(fd, native)?]?.ticket)
+    try_device_ticket(fd, native).ok()
+}
+
+// Main Send can retry contention. Connect keeps its existing Option contract.
+pub(super) fn try_device_ticket(fd: i32, native: usize) -> Result<Ticket, RegistryError> {
+    Ticket::try_device(&STATE, |state| Some(state.devices[state.device(fd, native)?]?.ticket))
 }
 
 fn matched_device(fd: i32, native: usize) -> Result<Device, isize> {

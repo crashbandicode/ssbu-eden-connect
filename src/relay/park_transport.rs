@@ -54,6 +54,14 @@ pub(crate) struct Ticket {
 }
 
 impl Ticket {
+    /// Look up a device without confusing a busy table with an absent owner.
+    pub(crate) fn try_device<T>(
+        devices: &Mutex<T>, lookup: impl FnOnce(&T) -> Option<Self>,
+    ) -> Result<Self, Error> {
+        let state = devices.try_lock().map_err(Error::from_lock)?;
+        lookup(&state).ok_or(Error::WrongOwner)
+    }
+
     pub(crate) fn serial(self) -> u32 {
         self.serial
     }
@@ -80,6 +88,14 @@ pub(crate) enum Error {
 }
 
 impl Error {
+    /// Preserve contention separately from an untrustworthy table.
+    pub(crate) fn from_lock<T>(error: TryLockError<T>) -> Self {
+        match error {
+            TryLockError::WouldBlock => Self::Busy,
+            TryLockError::Poisoned(_) => Self::Uncertain,
+        }
+    }
+
     /// Errno for a native socket call this registry refused. Only lock
     /// contention or a closing entry is transient: the SDK's would-block
     /// answer lets the title retry on its nonblocking socket. Every other
@@ -290,10 +306,7 @@ impl Registry {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>, Error> {
-        let state = self.state.try_lock().map_err(|e| match e {
-            TryLockError::WouldBlock => Error::Busy,
-            TryLockError::Poisoned(_) => Error::Uncertain,
-        })?;
+        let state = self.state.try_lock().map_err(Error::from_lock)?;
         if self.pending.load(SeqCst) != 0 {
             // The native owner has already finished these objects. Keep a busy
             // incarnation counted until its last previously admitted use returns.
@@ -1427,6 +1440,18 @@ mod tests {
         for refused in [Error::WrongOwner, Error::Sealed, Error::Stale, Error::Conflict, Error::Full, Error::Uncertain] {
             assert_eq!(refused.native_errno(), 107);
         }
+    }
+
+    #[test]
+    fn contended_device_lookup_is_retryable_but_poison_and_missing_devices_are_not() {
+        let devices = Mutex::new(None::<Ticket>);
+        let lookup = || Ticket::try_device(&devices, |row| *row);
+        let held = devices.lock().unwrap();
+        assert_eq!(lookup().unwrap_err().native_errno(), 11);
+        drop(held);
+        assert_eq!(lookup().unwrap_err().native_errno(), 107);
+        let poisoned = TryLockError::Poisoned(std::sync::PoisonError::new(()));
+        assert_eq!(Error::from_lock(poisoned).native_errno(), 107);
     }
 
     #[test]
