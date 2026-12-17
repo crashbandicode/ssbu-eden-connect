@@ -11,6 +11,8 @@ pub(super) fn fixed_drained(bound: BoundService) -> bool {
 }
 
 pub(super) fn reap_clients() { park_io::reap_clients(); }
+/// Print and clear the refused native closes. Editor thread only.
+pub(super) fn report_unclosed() { park_io::report_unclosed(); }
 
 pub(super) fn transport_workers_drained(bound: BoundService) -> bool {
     WEBSOCKETS.drained(bound) && park_io::native_connects_drained(bound)

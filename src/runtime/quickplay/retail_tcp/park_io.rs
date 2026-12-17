@@ -10,7 +10,7 @@ use crate::{
 use skyline::{hooks::InlineCtx, libc, nn, patching::Patch};
 use std::{
     ffi::c_void,
-    sync::{Mutex, OnceLock},
+    sync::{atomic::{AtomicU32, Ordering}, Mutex, OnceLock},
 };
 
 const SSL_ERROR: u32 = 0xbca7b;
@@ -636,19 +636,48 @@ pub(super) fn note_close(fd: i32, connection: usize, frame: usize) {
     }
 }
 
+/// Native closes and TLS destroys this plugin refused without making the
+/// native call, so the object stays open: [close, destroy] x [busy, unowned,
+/// registry]. Hooks only add; the editor thread prints and clears.
+static UNCLOSED: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+const BUSY: usize = 0;
+const UNOWNED: usize = 1;
+const REGISTRY_REFUSED: usize = 2;
+
+fn unclosed(destroy: bool, reason: usize) {
+    UNCLOSED[usize::from(destroy) * 3 + reason].fetch_add(1, Ordering::Relaxed);
+}
+
+fn unclosed_by(destroy: bool, refused: Error) {
+    unclosed(destroy, if refused == Error::Busy { BUSY } else { REGISTRY_REFUSED });
+}
+
+pub(super) fn report_unclosed() {
+    let n = UNCLOSED.each_ref().map(|count| count.swap(0, Ordering::Relaxed));
+    super::super::super::event(&format!(
+        "Online close skipped: close busy {} unowned {} registry {}; destroy busy {} unowned {} registry {}",
+        n[0], n[1], n[2], n[3], n[4], n[5]
+    ));
+}
+
 pub(super) fn close_fd(fd: i32, caller: usize, frame: usize, call: impl FnOnce() -> i32) -> i32 {
     let ticket = match REGISTRY.lookup(Handle::Fd(fd)) {
         Ok(None) => return call(),
         Ok(Some(ticket)) => ticket,
-        Err(_) => return fail(107),
+        Err(refused) => {
+            unclosed_by(false, refused);
+            return fail(107);
+        }
     };
     let parent = match sdk_site(caller) {
         Some(0x36ac) => {
             let Ok(mut curls) = CURLS.try_lock() else {
+                unclosed(false, BUSY);
                 return fail(107);
             };
             let current = Some((ticket, thread(), frame));
             let Some(curl) = curls.iter_mut().flatten().find(|c| c.closing == current) else {
+                unclosed(false, UNOWNED);
                 return fail(107);
             };
             curl.closing = None;
@@ -662,10 +691,15 @@ pub(super) fn close_fd(fd: i32, caller: usize, frame: usize, call: impl FnOnce()
         _ => None,
     };
     let Some(parent) = parent else {
+        unclosed(false, UNOWNED);
         return fail(107);
     };
-    let Ok(close) = REGISTRY.begin_close_child(ticket, parent) else {
-        return fail(107);
+    let close = match REGISTRY.begin_close_child(ticket, parent) {
+        Ok(close) => close,
+        Err(refused) => {
+            unclosed_by(false, refused);
+            return fail(107);
+        }
     };
     let result = call();
     close.finish(result == 0);
@@ -688,8 +722,12 @@ fn destroy(
     let reservation = match REGISTRY.lookup(handle) {
         Ok(None) => None,
         Ok(Some(ticket)) => {
-            let Ok(curl) = tls_connection(ptr as usize) else {
-                return SSL_ERROR;
+            let curl = match tls_connection(ptr as usize) {
+                Ok(curl) => curl,
+                Err(refused) => {
+                    unclosed_by(true, refused);
+                    return SSL_ERROR;
+                }
             };
             let parent = match (handle, sdk_site(caller)) {
                 (Handle::TlsConnection(_), Some(0x26c5c | 0x26da4)) => curl.map(|c| c.client),
@@ -699,14 +737,22 @@ fn destroy(
                 _ => None,
             };
             let Some(parent) = parent else {
+                unclosed(true, UNOWNED);
                 return SSL_ERROR;
             };
-            let Ok(close) = REGISTRY.begin_close_child(ticket, parent) else {
-                return SSL_ERROR;
+            let close = match REGISTRY.begin_close_child(ticket, parent) {
+                Ok(close) => close,
+                Err(refused) => {
+                    unclosed_by(true, refused);
+                    return SSL_ERROR;
+                }
             };
             Some((ticket, close))
         }
-        Err(_) => return SSL_ERROR,
+        Err(refused) => {
+            unclosed_by(true, refused);
+            return SSL_ERROR;
+        }
     };
     let result = unsafe { fixed_tls::destroy(call, ptr, resource) };
     if let Some((ticket, close)) = reservation {

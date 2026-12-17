@@ -265,5 +265,9 @@ pub(in crate::runtime) fn restore_owner(id: u32, old: super::BoundService) -> bo
 }
 
 impl Drop for Change {
-    fn drop(&mut self) { teardown::abandon_park(self.id); }
+    fn drop(&mut self) {
+        teardown::abandon_park(self.id);
+        // The park's own closes come after the visit's forward has reported.
+        super::retail_tcp::report_unclosed();
+    }
 }
