@@ -119,6 +119,7 @@ pub(in crate::runtime) struct Change {
     pub(in crate::runtime) id: u32,
     target: ServiceId,
     old: super::BoundService,
+    retired: bool,
 }
 
 impl Change {
@@ -161,7 +162,7 @@ impl Change {
             teardown::abandon_park(id);
             return Err(CLOSED);
         }
-        Ok(Some(Self { id, target, old }))
+        Ok(Some(Self { id, target, old, retired: false }))
     }
 
     pub(in crate::runtime) fn advance(&mut self) -> Result<Option<ServiceId>, &'static str> {
@@ -200,6 +201,9 @@ impl Change {
             teardown::resample_idle(self.id);
             return Ok(None);
         }
+        // The old owner is gone for good. A failure below leaves the route on
+        // its service; the editor then gives that service a new owner.
+        self.retired = true;
         if self.target == ServiceId::Nintendo {
             if !CLOCK.finish(super::super::dashboard::tick()) { return Err(CLOSED); }
             let generation = self.id.checked_add(1).and_then(std::num::NonZeroU32::new).ok_or(CLOSED)?;
@@ -226,14 +230,39 @@ impl Change {
             s.phase = Phase::Opening(generation);
             observe(&mut s);
             if s.phase != Phase::Opening(generation) {
-                PRIVATE_ROUTE.store(previous, Release);
+                // The reservation activated the target's owner. Keep the route
+                // on it, as an expiry one pass later does.
                 return Err(CLOSED);
             }
         }
         Ok(Some(self.target))
     }
+
+    /// The owner retired by a switch that then failed, with its request id.
+    pub(in crate::runtime) fn stranded(&self) -> Option<(u32, super::BoundService)> {
+        self.retired.then_some((self.id, self.old))
+    }
 }
 
+/// Give the route's service an owner again after a switch failed past the
+/// retirement of `old`. Returns false while the registry is busy; the editor
+/// calls again on its next pass. Editor thread only.
+pub(in crate::runtime) fn restore_owner(id: u32, old: super::BoundService) -> bool {
+    use crate::relay::quickplay::service::switching::successor;
+    // An owner is present when the target was activated before the failure.
+    if super::park::owner().is_some() || super::destination() != Some(old.service) { return true; }
+    if successor(id, editor::form_generation(), old).is_none() {
+        // The successful paths close the old form at this point too.
+        editor::close();
+    }
+    match successor(id, editor::form_generation(), old) {
+        Some(next) => super::park::activate(next),
+        None => {
+            super::super::event("Online transport owner could not be restored");
+            true
+        }
+    }
+}
 
 impl Drop for Change {
     fn drop(&mut self) { teardown::abandon_park(self.id); }

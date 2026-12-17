@@ -72,6 +72,23 @@ impl Deadline {
     }
 }
 
+/// The owner a route needs when a switch fails after its old owner retired.
+/// A retired owner cannot come back, so the service the route still names
+/// gets a newer generation of its own: Nintendo generations follow the
+/// request id, a private service uses the form generation.
+pub(crate) fn successor(
+    request: u32, form: u32, retired: super::BoundService,
+) -> Option<super::BoundService> {
+    let generation = if retired.service == super::ServiceId::Nintendo {
+        request.checked_add(1)?
+    } else {
+        form
+    };
+    let generation = std::num::NonZeroU32::new(generation)?;
+    (generation > retired.generation)
+        .then_some(super::BoundService { service: retired.service, generation })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
     Idle,
@@ -192,6 +209,37 @@ mod tests {
             assert_eq!(request.arm(id, 102, &clock, target, &sticky, || retirement_ready).is_ok(), retirement_ready);
             assert_eq!(sticky.load(Acquire), retirement_ready && target != ServiceId::Nintendo);
         }
+    }
+
+    #[test]
+    fn a_switch_that_fails_after_retirement_leaves_the_route_with_an_owner() {
+        use crate::relay::park_transport::Registry;
+        let bound = |service, n: u32| BoundService { service, generation: n.try_into().unwrap() };
+        for (old, request, form) in [
+            (bound(ServiceId::Nintendo, 1), 1, 9),   // first L3 away from the boot owner
+            (bound(ServiceId::Nintendo, 4), 7, 9),   // a later L3 away from Nintendo
+            (bound(ServiceId::Internal, 5), 7, 6),   // return L3 from a private service
+        ] {
+            let registry = Registry::new();
+            registry.activate(old).unwrap();
+            registry.seal(old).unwrap();
+            registry.retire(old).unwrap();
+            // The failed switch left the route on `old.service` and nobody owning it.
+            assert_eq!(registry.owner(), None);
+            let next = successor(request, form, old).unwrap();
+            assert_eq!(next.service, old.service);
+            registry.activate(next).unwrap();
+            assert_eq!(registry.owner(), Some(next));
+            // The next L3 can park it like any owner that never entered native Online.
+            registry.seal(next).unwrap();
+            assert!(registry.sealed_without_native_entry(next));
+            registry.retire(next).unwrap();
+        }
+        // The retired generation itself, or an older one, is never offered again.
+        assert_eq!(successor(7, 5, bound(ServiceId::Internal, 5)), None);
+        assert_eq!(successor(7, 4, bound(ServiceId::Internal, 5)), None);
+        assert_eq!(successor(u32::MAX, 9, bound(ServiceId::Nintendo, 4)), None);
+        assert_eq!(successor(3, 9, bound(ServiceId::Nintendo, 4)), None);
     }
 
     #[test]

@@ -110,6 +110,9 @@ pub(super) struct Editor {
     online: Option<super::quickplay::Entry>,
     preparing_region: Option<u32>,
     switching: Option<super::quickplay::switch::Change>,
+    // Set when a switch failed after retiring its old owner; cleared once
+    // the route's service owns the transport registry again.
+    unowned: Option<(u32, super::quickplay::BoundService)>,
     solo: Option<crate::relay::quickplay::solo::SoloSelection>,
     lobby_editor: Option<solo::Draft>,
     account: Account,
@@ -127,7 +130,7 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 }
 impl Editor {
     pub(super) fn new() -> Self {
-        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,solo:None,lobby_editor:None,
+        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,unowned:None,solo:None,lobby_editor:None,
             account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None}
     }
@@ -327,6 +330,9 @@ impl Editor {
                 }
             }
         }
+        if let Some((id, old)) = self.unowned {
+            if super::quickplay::switch::restore_owner(id, old) { self.unowned = None; }
+        }
         if let Some(change) = &mut self.switching {
             match change.advance() {
                 Ok(None) => return,
@@ -339,6 +345,7 @@ impl Editor {
                 }
                 Err(reason) => {
                     let current = super::quickplay::switch::reject(change.id);
+                    self.unowned = change.stranded();
                     self.switching = None;
                     if current { self.publish(reason); }
                 }
