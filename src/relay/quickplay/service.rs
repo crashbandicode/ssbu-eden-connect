@@ -95,6 +95,9 @@ pub enum Journal {
     Legacy,
     /// The tagged form (`SSCVIS03`) with this service byte.
     Tagged(u8),
+    /// The token form (`SSCVIS04`): a file row, named in the record by its token and never by its
+    /// table index, so a reordered or edited file cannot move a save to another service.
+    Token,
 }
 
 /// Where a service's image scope comes from.
@@ -157,10 +160,12 @@ impl Descriptor {
                fingerprint_tag: None, image_scope: ImageScope::None, fixture_settings: false }
     }
 
-    /// A file-defined row: the mock's capabilities, no storage, journal, tag or image scope.
-    /// Banner and token come from the boot table, not from here.
+    /// A file-defined row: the mock's capabilities, no solo preferences, storage, tag or image
+    /// scope. Banner and token come from the boot table, not from here; the journal is keyed by
+    /// that token.
     const fn file(id: ServiceId) -> Self {
-        Self { origin: Origin::Development, solo_preferences: false, ..Self::native(id, "", "") }
+        Self { origin: Origin::Development, solo_preferences: false, journal: Journal::Token,
+               ..Self::native(id, "", "") }
     }
 }
 
@@ -198,6 +203,10 @@ pub(crate) struct FileRow {
     banner: String,
     kind: FileKind,
 }
+
+/// Longest token a defining line may carry; the journal's token field holds exactly this many bytes.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) const MAX_TOKEN_BYTES: usize = config::MAX_TOKEN;
 
 #[derive(Debug, PartialEq, Eq)]
 enum FileKind {
@@ -320,11 +329,27 @@ impl ServiceId {
         SERVICES.iter().find(|entry| entry.journal == Journal::Tagged(tag)).map(|entry| entry.id)
     }
 
+    /// The file row the boot table defines under this journal token.
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn from_journal_token(token: &str) -> Option<Self> {
+        file_service_in(boot_rows(), token)
+    }
+
     /// The service whose journal records use the original untagged form.
     #[cfg(any(test, target_os = "switch"))]
     pub(crate) fn from_legacy_journal() -> Option<Self> {
         SERVICES.iter().find(|entry| entry.journal == Journal::Legacy).map(|entry| entry.id)
     }
+}
+
+/// The OpenSmash-compatible file row a boot table holds under `token`, by the token alone. The
+/// NSO-style line's own row has no private save, so it never resolves.
+#[cfg(any(test, target_os = "switch"))]
+fn file_service_in(boot: &[FileRow], token: &str) -> Option<ServiceId> {
+    const FILE: [ServiceId; FILE_ROWS] = [ServiceId::File1, ServiceId::File2, ServiceId::File3, ServiceId::File4];
+    boot.iter().take(FILE_ROWS)
+        .position(|row| row.token == token && matches!(row.kind, FileKind::OpenSmash { .. }))
+        .map(|n| FILE[n])
 }
 
 #[derive(Clone, Copy)]
@@ -456,7 +481,8 @@ mod tests {
             match entry.journal {
                 Journal::Tagged(tag) => assert_eq!(ServiceId::from_journal_tag(tag), Some(entry.id)),
                 Journal::Legacy => assert_eq!(ServiceId::from_legacy_journal(), Some(entry.id)),
-                Journal::None => assert!(entry.id == Nintendo || entry.id.is_file_row(), "{:?}", entry.id),
+                Journal::None => assert!(entry.id == Nintendo, "{:?}", entry.id),
+                Journal::Token => assert!(entry.id.is_file_row(), "{:?}", entry.id),
             }
         }
     }
@@ -628,7 +654,7 @@ mod tests {
             assert_eq!((d.solo, d.battle_arenas, d.rating, d.local_rooms, d.private),
                        (mock.solo, mock.battle_arenas, mock.rating, mock.local_rooms, mock.private), "{id:?}");
             assert!(d.storage.is_none() && !d.solo_preferences && !d.fixture_settings, "{id:?}");
-            assert_eq!((d.journal, d.fingerprint_tag, d.image_scope), (Journal::None, None, ImageScope::None), "{id:?}");
+            assert_eq!((d.journal, d.fingerprint_tag, d.image_scope), (Journal::Token, None, ImageScope::None), "{id:?}");
             assert!(!EnabledServices::default().includes(id), "{id:?}");
         }
         for id in [Nintendo, EdenNso, Internal, OpenSmash] { assert!(!id.is_file_row(), "{id:?}"); }
@@ -853,6 +879,26 @@ mod tests {
         assert_eq!(cycle(EnabledServices::read(&b"zz-other = opensmash, Other, 10.9.9.9, 1, c"[..])), [Nintendo, OpenSmash]);
         for id in [Nintendo, EdenNso, Internal, OpenSmash] { assert!(id.endpoint().is_none(), "{id:?}"); }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_journal_token_resolves_by_token_to_its_opensmash_file_row_in_the_given_table() {
+        use ServiceId::*;
+        let boot = file_rows(format!("{}\nbb = nso, Dev NSO\n{}", row("aa", 1), row("cc", 3)).as_bytes());
+        assert_eq!(file_service_in(&boot, "aa"), Some(File1));
+        assert_eq!(file_service_in(&boot, "cc"), Some(File3));
+        // The nso line's own row, an unknown token, a built-in token and the empty token never resolve.
+        for token in ["bb", "zz", "opensmash-mock", "nintendo", ""] {
+            assert_eq!(file_service_in(&boot, token), None, "{token:?}");
+        }
+        // A reordered file moves the row, and the same token follows it.
+        let swapped = file_rows(format!("{}\n{}", row("cc", 3), row("aa", 1)).as_bytes());
+        assert_eq!((file_service_in(&swapped, "aa"), file_service_in(&swapped, "cc")), (Some(File2), Some(File1)));
+        // The same token with another port still names the same row.
+        let moved = file_rows(row("aa", 99).as_bytes());
+        assert_eq!(file_service_in(&moved, "aa"), Some(File1));
+        assert_eq!(file_service_in(&[], "aa"), None);
+        assert_eq!(MAX_TOKEN_BYTES, 24);
     }
 
     #[test]

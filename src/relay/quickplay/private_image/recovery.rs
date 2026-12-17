@@ -3,7 +3,7 @@ use super::{
     digest, image_header, invalid, read_header, scope_directory, sync_directory, verified_image,
     write_record, Header, IMAGE_SIZE, MAGIC,
 };
-use super::super::service::{Journal, ServiceId};
+use super::super::service::{Journal, ServiceId, MAX_TOKEN_BYTES};
 use std::{
     fs::{self, File},
     io::{self, Read},
@@ -12,6 +12,46 @@ use std::{
 
 pub(super) const RECORD_SIZE: usize = 105;
 pub(super) const MAX_RECORD_SIZE: usize = 106;
+/// `SSCVIS04`: magic 8, scope 32, fingerprint 32, fresh 1, token length 1, token field 24, then
+/// the 32-byte digest of those 98 bytes. A file row's record, named by its token.
+pub(super) const TOKEN_RECORD_SIZE: usize = 130;
+const TOKEN_PAYLOAD: usize = 98;
+const _: () = assert!(74 + MAX_TOKEN_BYTES == TOKEN_PAYLOAD && TOKEN_PAYLOAD + 32 == TOKEN_RECORD_SIZE);
+
+/// The token a record names: 1 to 24 bytes of text, the rest of the field zero.
+fn record_token(bytes: &[u8; TOKEN_RECORD_SIZE]) -> io::Result<&str> {
+    let len = usize::from(bytes[73]);
+    let field = &bytes[74..TOKEN_PAYLOAD];
+    if len == 0 || len > MAX_TOKEN_BYTES || field[len..].iter().any(|byte| *byte != 0) {
+        return Err(invalid());
+    }
+    std::str::from_utf8(&field[..len]).map_err(|_| invalid())
+}
+
+/// Builds a token record. Nothing writes one yet; the visit path switches to it with the open.
+#[cfg(test)]
+pub(super) fn token_record<'a>(
+    token: &str,
+    scope: &[u8; 32],
+    fingerprint: &[u8; 32],
+    fresh: bool,
+    bytes: &'a mut [u8; TOKEN_RECORD_SIZE],
+) -> io::Result<&'a [u8]> {
+    let text = token.as_bytes();
+    if text.is_empty() || text.len() > MAX_TOKEN_BYTES {
+        return Err(invalid());
+    }
+    bytes.fill(0);
+    bytes[..8].copy_from_slice(b"SSCVIS04");
+    bytes[8..40].copy_from_slice(scope);
+    bytes[40..72].copy_from_slice(fingerprint);
+    bytes[72] = u8::from(fresh);
+    bytes[73] = text.len() as u8;
+    bytes[74..74 + text.len()].copy_from_slice(text);
+    let checksum = digest(&bytes[..TOKEN_PAYLOAD]);
+    bytes[TOKEN_PAYLOAD..].copy_from_slice(&checksum);
+    Ok(&bytes[..])
+}
 
 #[cfg(test)]
 pub(super) fn record(scope: &[u8; 32], fingerprint: &[u8; 32], fresh: bool) -> [u8; RECORD_SIZE] {
@@ -39,7 +79,8 @@ pub(super) fn bound_record<'a>(
             bytes[73] = tag;
             74
         }
-        Journal::None => return Err(invalid()),
+        // A token record needs the row's token, which this form does not carry; see `token_record`.
+        Journal::Token | Journal::None => return Err(invalid()),
     };
     bytes[8..40].copy_from_slice(scope);
     bytes[40..72].copy_from_slice(fingerprint);
@@ -207,6 +248,15 @@ pub(super) fn on_boot<'a>(
     pending: &Path,
     root: impl FnOnce(ServiceId) -> io::Result<&'a Path>,
 ) -> io::Result<()> {
+    on_boot_with(pending, root, ServiceId::from_journal_token)
+}
+
+/// `on_boot` with the token lookup given, so a test can use its own boot table.
+pub(super) fn on_boot_with<'a>(
+    pending: &Path,
+    root: impl FnOnce(ServiceId) -> io::Result<&'a Path>,
+    by_token: impl FnOnce(&str) -> Option<ServiceId>,
+) -> io::Result<()> {
     // A preparing record was never authoritative. It precedes every native copy and private write.
     let preparing = pending.with_extension("preparing");
     if !pending.try_exists()? {
@@ -221,9 +271,10 @@ pub(super) fn on_boot<'a>(
         40 => 40,
         len if len == RECORD_SIZE as u64 => RECORD_SIZE,
         len if len == MAX_RECORD_SIZE as u64 => MAX_RECORD_SIZE,
+        len if len == TOKEN_RECORD_SIZE as u64 => TOKEN_RECORD_SIZE,
         _ => return Err(invalid()),
     };
-    let mut bytes = [0u8; MAX_RECORD_SIZE];
+    let mut bytes = [0u8; TOKEN_RECORD_SIZE];
     file.read_exact(&mut bytes[..len])?;
     drop(file);
     let old = len == 40;
@@ -237,9 +288,14 @@ pub(super) fn on_boot<'a>(
             ServiceId::from_legacy_journal().ok_or_else(invalid)?
         }
         (b"SSCVIS03", MAX_RECORD_SIZE)
-            if bytes[72] <= 1 && digest(&bytes[..74]) == bytes[74..] =>
+            if bytes[72] <= 1 && digest(&bytes[..74]) == bytes[74..MAX_RECORD_SIZE] =>
         {
             ServiceId::from_journal_tag(bytes[73]).ok_or_else(invalid)?
+        }
+        (b"SSCVIS04", TOKEN_RECORD_SIZE)
+            if bytes[72] <= 1 && digest(&bytes[..TOKEN_PAYLOAD]) == bytes[TOKEN_PAYLOAD..] =>
+        {
+            by_token(record_token(&bytes)?).ok_or_else(invalid)?
         }
         _ => return Err(invalid()),
     };

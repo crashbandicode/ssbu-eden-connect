@@ -659,3 +659,102 @@ fn recovery_maps_each_journal_form_back_to_its_service() {
         let _ = fs::remove_file(pending.with_extension("preparing"));
     }
 }
+
+#[test]
+fn a_token_record_has_its_own_length_magic_and_layout() {
+    let (scope, fingerprint) = ([4; 32], [5; 32]);
+    let mut raw = [0xAA; recovery::TOKEN_RECORD_SIZE];
+    let made = recovery::token_record("lab-one", &scope, &fingerprint, true, &mut raw).unwrap();
+    assert_eq!(made.len(), 130);
+    // No other form on a card has this length, so length alone separates it.
+    for other in [40, recovery::RECORD_SIZE, recovery::MAX_RECORD_SIZE] { assert_ne!(made.len(), other); }
+    assert_eq!(&made[..8], b"SSCVIS04");
+    assert_eq!(&made[8..40], &scope);
+    assert_eq!(&made[40..72], &fingerprint);
+    assert_eq!((made[72], made[73]), (1, 7));
+    assert_eq!(&made[74..81], b"lab-one");
+    assert!(made[81..98].iter().all(|byte| *byte == 0));
+    assert_eq!(&made[98..], &digest(&made[..98]));
+    // The longest token fills its field; an empty one or one byte too long is not written.
+    let longest = "a".repeat(crate::relay::quickplay::service::MAX_TOKEN_BYTES);
+    assert!(recovery::token_record(&longest, &scope, &fingerprint, false, &mut raw).is_ok());
+    assert!(recovery::token_record("", &scope, &fingerprint, false, &mut raw).is_err());
+    assert!(recovery::token_record(&format!("{longest}a"), &scope, &fingerprint, false, &mut raw).is_err());
+    // A token-journal descriptor never goes through the untokened writer.
+    let mut small = [0; recovery::MAX_RECORD_SIZE];
+    assert!(recovery::bound_record(ServiceId::File1, &scope, &fingerprint, true, &mut small).is_err());
+}
+
+#[test]
+fn recovery_maps_a_token_record_to_the_row_the_boot_table_names_and_closes_otherwise() {
+    let temp = Temp::new();
+    let pending = temp.0.join("online-visit.pending");
+    let (scope, fingerprint) = ([4; 32], [5; 32]);
+    let attempt = |bytes: &[u8], table: &dyn Fn(&str) -> Option<ServiceId>| {
+        fs::write(&pending, bytes).unwrap();
+        let (seen, asked) = (Cell::new(None), Cell::new(false));
+        let result = recovery::on_boot_with(
+            &pending,
+            |found| { seen.set(Some(found)); Ok(&temp.0) },
+            |token| { asked.set(true); table(token) },
+        );
+        let _ = fs::remove_file(&pending);
+        let _ = fs::remove_file(pending.with_extension("preparing"));
+        (seen.get(), asked.get(), result)
+    };
+    let first = |token: &str| (token == "aa").then_some(ServiceId::File1);
+    let swapped = |token: &str| (token == "aa").then_some(ServiceId::File2);
+    let mut raw = [0; recovery::TOKEN_RECORD_SIZE];
+    let good = recovery::token_record("aa", &scope, &fingerprint, true, &mut raw).unwrap().to_vec();
+
+    // Token present at boot: its row's root is used, and the record is cleared.
+    let (seen, _, result) = attempt(&good, &first);
+    assert_eq!(seen, Some(ServiceId::File1));
+    assert!(result.is_ok());
+    // Reordered file: the same token names whichever row holds it now.
+    assert_eq!(attempt(&good, &swapped).0, Some(ServiceId::File2));
+    // Token kept, host changed: the fingerprint differs, the recovery does not.
+    let moved = recovery::token_record("aa", &scope, &[9; 32], true, &mut raw).unwrap().to_vec();
+    assert_eq!(attempt(&moved, &first).0, Some(ServiceId::File1));
+    // Token absent: the record is not cleared, no root is chosen, and recovery reports the damage.
+    fs::write(&pending, &good).unwrap();
+    let absent = recovery::on_boot_with(&pending, |_| panic!("no root"), |_| None);
+    assert_eq!(absent.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert!(pending.exists());
+    fs::remove_file(&pending).unwrap();
+
+    // Damaged records never reach the lookup: digest, padding, length byte, fresh byte, magic.
+    let seal = |mut bytes: Vec<u8>| {
+        let sum = digest(&bytes[..98]);
+        bytes[98..].copy_from_slice(&sum);
+        bytes
+    };
+    let mut flipped = good.clone();
+    flipped[10] ^= 1;
+    let mut padded = good.clone();
+    padded[76] = 1;
+    let mut empty = good.clone();
+    empty[73] = 0;
+    let mut long = good.clone();
+    long[73] = 25;
+    let mut fresh = good.clone();
+    fresh[72] = 2;
+    let mut older = good.clone();
+    older[..8].copy_from_slice(b"SSCVIS03");
+    for (name, bytes) in [
+        ("digest", flipped),
+        ("padding", seal(padded)),
+        ("empty token", seal(empty)),
+        ("long token", seal(long)),
+        ("fresh byte", seal(fresh)),
+        ("magic", seal(older)),
+    ] {
+        let (seen, asked, result) = attempt(&bytes, &first);
+        assert!((seen, asked) == (None, false) && result.is_err(), "{name}");
+    }
+    // A token that is not text is damage too, not a lookup.
+    let mut binary = good.clone();
+    binary[74] = 0xff;
+    let (seen, _, result) = attempt(&seal(binary), &first);
+    assert!(seen.is_none() && result.is_err());
+}
