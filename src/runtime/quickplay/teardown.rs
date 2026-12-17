@@ -90,16 +90,16 @@ impl StockHistory {
         let Some(current) = current else { self.opened(); return };
         let Ok(mut reference) = self.endpoint.try_lock() else { self.opened(); return };
         match self.phase.load(Acquire) {
-            Self::COLLECTING => *reference = Some(current),
-            Self::FROZEN if *reference != Some(current) => self.opened(),
+            Self::COLLECTING if reference.is_none() => *reference = Some(current),
+            Self::COLLECTING | Self::FROZEN if *reference != Some(current) => self.opened(),
             _ => (),
         }
     }
 
     pub(super) fn freeze(&self) {
-        let Ok(reference) = self.endpoint.try_lock() else { self.opened(); return };
-        let phase = if reference.is_some() { Self::FROZEN } else { Self::REFUSED };
-        let _ = self.phase.compare_exchange(Self::COLLECTING, phase, AcqRel, Acquire);
+        // Freeze absence or the single observed tuple in the same order as publication.
+        let Ok(_reference) = self.endpoint.try_lock() else { self.opened(); return };
+        let _ = self.phase.compare_exchange(Self::COLLECTING, Self::FROZEN, AcqRel, Acquire);
     }
 }
 
@@ -638,17 +638,36 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_ambiguous_stock_reference_refuses() {
-        let missing = super::StockHistory::new();
-        missing.freeze();
-        missing.publication(Some(MAIN_ENDPOINT));
-        missing.freeze();
-        assert!(!missing.unopened());
-        let ambiguous = super::StockHistory::new();
-        ambiguous.publication(Some(MAIN_ENDPOINT));
-        ambiguous.publication(None);
-        ambiguous.freeze();
-        assert!(!ambiguous.unopened());
+    fn no_stock_publication_is_an_unopened_reference() {
+        let history = super::StockHistory::new();
+        history.freeze();
+        assert!(super::transport_retired(Some(&history), false, false));
+        history.publication(Some(MAIN_ENDPOINT));
+        history.freeze();
+        assert!(!super::transport_retired(Some(&history), true, true));
+    }
+
+    #[test]
+    fn sticky_markers_refuse_even_with_no_reference_tuple() {
+        for mark in [super::StockHistory::opened, |h| h.online_activity(1)] {
+            let history = super::StockHistory::new();
+            history.freeze();
+            mark(&history);
+            history.freeze();
+            assert!(!history.unopened());
+        }
+    }
+
+    #[test]
+    fn ambiguous_stock_publications_refuse() {
+        for other in [None, Some(super::StockEndpoint(16, 32, 8))] {
+            let history = super::StockHistory::new();
+            history.publication(Some(MAIN_ENDPOINT));
+            history.publication(other);
+            history.publication(Some(MAIN_ENDPOINT));
+            history.freeze();
+            assert!(!history.unopened());
+        }
     }
 
     #[test]
