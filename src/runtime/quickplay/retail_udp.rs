@@ -263,10 +263,9 @@ unsafe fn bind_loopback(bind: Bind, fd: i32, port: u16) -> Option<u16> {
         .map(|source| source.port())
 }
 
-// The qualified 13.0.5 constructor is the only direct caller of Socket.
-// X20 is the device that receives the SDK result at +1bd678.
+// Both qualified constructors supply the native device and their own SDK Socket target.
 unsafe fn open_device(
-    retail: &Retail, domain: i32, kind: i32, protocol: i32, native: usize,
+    open: Open, close: Close, domain: i32, kind: i32, protocol: i32, native: usize,
 ) -> i32 {
     let udp = (domain, kind, protocol) == (2, 2, 17);
     if native == 0 || (!udp && (domain, kind, protocol) != (2, 1, 6)) {
@@ -301,10 +300,10 @@ unsafe fn open_device(
     } else {
         None
     };
-    let fd = unsafe { (retail.open)(domain, kind, protocol) };
+    let fd = unsafe { open(domain, kind, protocol) };
     if fd < 0 { return fd; }
     let Ok(ticket) = REGISTRY.enroll_native_fd(&permit, fd, &NATIVE_CLOSE_READY) else {
-        if unsafe { (retail.close)(fd) } != 0 { REGISTRY.uncertain(bound); }
+        if unsafe { close(fd) } != 0 { REGISTRY.uncertain(bound); }
         return fail(24) as i32;
     };
     state.devices[device] = Some(Device { native, udp, ticket });
@@ -375,7 +374,7 @@ unsafe fn bind_guest(bind: Bind, fd: i32, address: *const Address, len: u32) -> 
 }
 
 unsafe fn send_guest(
-    send: SendTo,
+    (send, bind): (SendTo, Bind),
     fd: i32,
     data: *const u8,
     n: usize,
@@ -415,10 +414,7 @@ unsafe fn send_guest(
         return fail(13);
     }
     if owner.port == 0 {
-        let Some(retail) = RETAIL.get() else {
-            return fail(107);
-        };
-        let Some(port) = (unsafe { bind_loopback(retail.bind, fd, 0) }) else {
+        let Some(port) = (unsafe { bind_loopback(bind, fd, 0) }) else {
             return -1;
         };
         owner.port = port;
@@ -539,26 +535,26 @@ pub(in crate::runtime) unsafe fn shared_close(
             Err(_) => Some(fail(11) as usize),
         };
     }
-    if fd < 0 {
-        return Some(unsafe { (retail.close)(fd) } as usize);
-    }
-    if original != retail.close as usize {
-        return Some(fail(107) as usize);
-    }
+    Some(unsafe { close_device(retail.close, original, fd, native) })
+}
+
+unsafe fn close_device(close: Close, original: usize, fd: i32, native: usize) -> usize {
+    if original != close as usize { return fail(107) as usize; }
+    if fd < 0 { return unsafe { close(fd) } as usize; }
     let Ok(mut state) = STATE.try_lock() else {
         // The game clears the fd even when Close fails. A retained ticket
         // keeps the visit unresolved if this close cannot be qualified.
-        return Some(fail(11) as usize);
+        return fail(11) as usize;
     };
     let Some(index) = state.device(fd, native) else {
-        return Some(fail(107) as usize);
+        return fail(107) as usize;
     };
     let device = state.devices[index].unwrap();
     let Ok(operation) = REGISTRY.begin_close(device.ticket) else {
         REGISTRY.uncertain(device.ticket.owner());
-        return Some(fail(11) as usize);
+        return fail(11) as usize;
     };
-    let result = unsafe { (retail.close)(fd) };
+    let result = unsafe { close(fd) };
     operation.finish(result == 0);
     if result == 0 {
         state.devices[index] = None;
@@ -566,7 +562,115 @@ pub(in crate::runtime) unsafe fn shared_close(
     } else {
         REGISTRY.uncertain(device.ticket.owner());
     }
-    Some(result as usize)
+    result as usize
+}
+
+unsafe fn bind_device(
+    (fd, device): (i32, Device), bind: Bind, address: *const Address, len: u32,
+) -> i32 {
+    let Ok((bound, _permit)) = device_io(device) else { return fail(107) as i32 };
+    if bound.service == ServiceId::Nintendo || !device.udp {
+        unsafe { bind(fd, address, len) }
+    } else {
+        unsafe { bind_guest(bind, fd, address, len) }
+    }
+}
+
+unsafe fn send_device(
+    (fd, device): (i32, Device), (send, bind): (SendTo, Bind), data: *const u8,
+    n: usize, flags: i32, address: *const Address, len: u32,
+) -> isize {
+    let Ok((bound, _permit)) = device_io(device) else { return fail(107) };
+    if bound.service == ServiceId::Nintendo {
+        unsafe { send(fd, data, n, flags, address, len) }
+    } else if device.udp {
+        unsafe { send_guest((send, bind), fd, data, n, flags, address, len) }
+    } else {
+        fail(107)
+    }
+}
+
+unsafe fn recv_device(
+    (fd, device): (i32, Device), recv: RecvFrom, out: *mut u8, n: usize,
+    flags: i32, address: *mut Address, len: *mut u32,
+) -> isize {
+    let Ok((bound, _permit)) = device_io(device) else { return fail(107) };
+    if bound.service == ServiceId::Nintendo {
+        unsafe { recv(fd, out, n, flags, address, len) }
+    } else if device.udp {
+        unsafe { recv_guest(recv, fd, out, n, flags, address, len) }
+    } else {
+        fail(107)
+    }
+}
+
+// The two enum SendTo wrappers lose their raw device register before dispatch.
+// Stash the incarnation from that exact device in the native call frame.
+pub(in crate::runtime) fn enum_serial(fd: i32, native: usize) -> u64 {
+    let Ok(state) = STATE.try_lock() else { return u64::MAX };
+    let handle = Handle::Fd(fd);
+    for device in state.devices.iter().flatten() {
+        if device.ticket.handle() == handle {
+            return if device.native == native { u64::from(device.ticket.serial()) } else { u64::MAX };
+        }
+        if device.native == native { return u64::MAX; }
+    }
+    // Zero explicitly identifies an untracked Local Wireless operation. A
+    // deferred Online call with missing evidence must not inherit a later fd.
+    let local = crate::runtime::BOOK.owns(fd)
+        || crate::runtime::local_scene::MODE.visit().is_some()
+        || crate::runtime::game::visit() != 0;
+    if local && matches!(REGISTRY.lookup(handle), Ok(None)) { 0 } else { u64::MAX }
+}
+
+fn enum_send_device(fd: i32, serial: u32) -> Result<Device, isize> {
+    if serial == 0 { return Err(fail(107)); }
+    let state = STATE.try_lock().map_err(|_| fail(11))?;
+    state.devices.iter().flatten().copied().find(|device| {
+        device.ticket.matches_fd(fd, serial)
+    }).ok_or_else(|| fail(107))
+}
+
+// game::dispatch checks the exact retail caller and Local Wireless ownership.
+// Use that caller's enum import directly, including the implicit UDP bind.
+pub(in crate::runtime) unsafe fn enum_io(
+    index: usize, args: *const usize, original: usize, native: usize, serial: u32, enum_bind: usize,
+) -> usize {
+    let Some(retail) = RETAIL.get() else { return fail(107) as usize };
+    let get = |n: usize| unsafe { args.add(n).read() };
+    let fd = get(0) as i32;
+    if index == 15 {
+        let open = unsafe { std::mem::transmute::<usize, Open>(original) };
+        return unsafe { open_device(open, retail.close, fd, get(1) as i32, get(2) as i32, native) } as usize;
+    }
+    if index == 21 {
+        return unsafe { close_device(retail.close, original, fd, native) };
+    }
+
+    let device = if index == 18 { enum_send_device(fd, serial) } else { matched_device(fd, native) };
+    let device = match device { Ok(device) => device, Err(error) => return error as usize };
+    match index {
+        16 => {
+            let bind = unsafe { std::mem::transmute::<usize, Bind>(original) };
+            unsafe { bind_device((fd, device), bind, get(1) as *const Address, get(2) as u32) as usize }
+        }
+        18 => {
+            let send = unsafe { std::mem::transmute::<usize, SendTo>(original) };
+            let bind = unsafe { std::mem::transmute::<usize, Bind>(enum_bind) };
+            unsafe {
+                send_device((fd, device), (send, bind), get(1) as *const u8, get(2),
+                    get(3) as i32, get(4) as *const Address, get(5) as u32) as usize
+            }
+        }
+        19 => {
+            let recv = unsafe { std::mem::transmute::<usize, RecvFrom>(original) };
+            unsafe {
+                recv_device((fd, device), recv, get(1) as *mut u8, get(2),
+                    get(3) as i32, get(4) as *mut Address, get(5) as *mut u32) as usize
+            }
+        }
+        _ => fail(107) as usize,
+    }
 }
 
 #[unsafe(naked)]
@@ -581,7 +685,7 @@ unsafe extern "C" fn sdk_open(
     if caller.checked_sub(retail.base) != Some(0x1bd674) {
         return unsafe { (retail.open)(domain, kind, protocol) };
     }
-    unsafe { open_device(retail, domain, kind, protocol, native) }
+    unsafe { open_device(retail.open, retail.close, domain, kind, protocol, native) }
 }
 
 #[unsafe(naked)]
@@ -622,12 +726,7 @@ unsafe extern "C" fn sdk_bind(
         Ok(device) => device,
         Err(result) => return result as i32,
     };
-    let Ok((bound, _permit)) = device_io(device) else { return fail(107) as i32 };
-    if bound.service == ServiceId::Nintendo || !device.udp {
-        unsafe { (retail.bind)(fd, address, len) }
-    } else {
-        unsafe { bind_guest(retail.bind, fd, address, len) }
-    }
+    unsafe { bind_device((fd, device), retail.bind, address, len) }
 }
 
 #[unsafe(naked)]
@@ -645,14 +744,7 @@ unsafe extern "C" fn sdk_send(
         Ok(device) => device,
         Err(result) => return result,
     };
-    let Ok((bound, _permit)) = device_io(device) else { return fail(107) };
-    if bound.service == ServiceId::Nintendo {
-        unsafe { (retail.send)(fd, data, n, flags, address, len) }
-    } else if device.udp {
-        unsafe { send_guest(retail.send, fd, data, n, flags, address, len) }
-    } else {
-        fail(107)
-    }
+    unsafe { send_device((fd, device), (retail.send, retail.bind), data, n, flags, address, len) }
 }
 
 #[unsafe(naked)]
@@ -670,14 +762,7 @@ unsafe extern "C" fn sdk_recv(
         Ok(device) => device,
         Err(result) => return result,
     };
-    let Ok((bound, _permit)) = device_io(device) else { return fail(107) };
-    if bound.service == ServiceId::Nintendo {
-        unsafe { (retail.recv)(fd, out, n, flags, address, len) }
-    } else if device.udp {
-        unsafe { recv_guest(retail.recv, fd, out, n, flags, address, len) }
-    } else {
-        fail(107)
-    }
+    unsafe { recv_device((fd, device), retail.recv, out, n, flags, address, len) }
 }
 
 // The Pia NAT caller supplies two immutable stock names. Other calls can
@@ -749,7 +834,7 @@ unsafe extern "C" fn sdk_resolve(
 
 pub(super) fn install() -> bool {
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
-    if !super::save_native::windows_match_or_report(WINDOWS, |offset| {
+    if !super::enum_udp::supported() || !super::save_native::windows_match_or_report(WINDOWS, |offset| {
         super::super::event(&format!("Online UDP/socket guard mismatch at Main+{offset:#x}"));
     }) {
         return false;
@@ -801,6 +886,7 @@ pub(super) fn install() -> bool {
         }
         return false;
     }
+    super::enum_udp::install();
     NATIVE_CLOSE_READY.store(true, Ordering::Release);
     true
 }

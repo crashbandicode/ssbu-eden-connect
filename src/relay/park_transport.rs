@@ -54,6 +54,12 @@ pub(crate) struct Ticket {
 }
 
 impl Ticket {
+    pub(crate) fn serial(self) -> u32 {
+        self.serial
+    }
+    pub(crate) fn matches_fd(self, fd: i32, serial: u32) -> bool {
+        serial != 0 && self.serial == serial && self.handle == Handle::Fd(fd)
+    }
     pub(crate) fn owner(self) -> ParkOwner {
         self.owner
     }
@@ -892,6 +898,29 @@ mod tests {
     }
     fn close(r: &Registry, t: Ticket) {
         r.begin_close(t).unwrap().finish(true);
+    }
+
+    #[test]
+    fn delayed_pia_send_cannot_use_a_recycled_fd_or_a_sealed_owner() {
+        let registry = Registry::new();
+        let old_owner = visit(ServiceId::Nintendo, 1);
+        let next_owner = visit(ServiceId::Internal, 2);
+        registry.activate(old_owner).unwrap();
+        let fd = 11;
+        let old = registry.derive(&registry.io_owner(old_owner).unwrap(), Handle::Fd(fd)).unwrap();
+        let captured = old.serial();
+        assert!(old.matches_fd(fd, captured));
+        assert!(!old.matches_fd(fd + 1, captured));
+        registry.seal(old_owner).unwrap();
+        assert!(matches!(registry.io(old), Err(Error::Sealed)));
+        close(&registry, old);
+        registry.retire(old_owner).unwrap();
+        registry.activate(next_owner).unwrap();
+        let new = registry.derive(&registry.io_owner(next_owner).unwrap(), Handle::Fd(fd)).unwrap();
+        assert!(!new.matches_fd(fd, captured));
+        assert!(!new.matches_fd(fd, 0));
+        assert!(new.matches_fd(fd, new.serial()));
+        assert!(registry.io(new).is_ok());
     }
 
     #[test]

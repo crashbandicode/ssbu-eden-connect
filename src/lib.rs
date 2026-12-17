@@ -44,6 +44,9 @@ mod stun;
 mod form_input;
 pub mod relay;
 #[cfg(all(test, not(target_os = "switch")))]
+#[path = "runtime/quickplay/enum_udp.rs"]
+mod enum_udp;
+#[cfg(all(test, not(target_os = "switch")))]
 #[path = "runtime/quickplay/tcp_boundary.rs"]
 mod tcp_boundary;
 #[cfg(all(test, not(target_os = "switch")))]
