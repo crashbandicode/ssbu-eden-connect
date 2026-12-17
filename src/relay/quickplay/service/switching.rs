@@ -144,13 +144,48 @@ impl Cause {
 
     /// A refused deadline stays latched until the next L3. While a returning
     /// save still needs that L3, show the recovery action over the old cause.
-    pub(crate) fn refused_banner(cause: Option<Self>, resume: bool) -> BannerMode {
+    pub(crate) fn refused_banner(cause: Option<Self>, name: Option<&'static str>, resume: bool) -> BannerMode {
         let reason = if resume { Some(Self::Resume) } else { cause };
-        reason.map_or(BannerMode::Refused, |c| BannerMode::Cause(c.label()))
+        reason.map_or(BannerMode::Refused, |c| c.banner(name))
+    }
+
+    /// The text around "OpenSmash" in the labels that name the service.
+    fn around_name(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Cause::NoAccount => Some(("No ", " account")),
+            Cause::Unreachable => Some(("", " unreachable")),
+            Cause::NotSetUp => Some(("", " not set up")),
+            Cause::OpenFailed => Some(("", " open failed")),
+            Cause::ServiceClosed => Some(("", " closed")),
+            Cause::Unavailable => Some(("", " unavailable")), // restriction: INTERNAL-ONLINE
+            Cause::OpenTimedOut => Some(("", " timed out")),
+            _ => None,
+        }
+    }
+
+    /// The banner for this cause. `name` is the token of the file-defined
+    /// service it happened on; a built-in service keeps the fixed label.
+    pub(crate) fn banner(self, name: Option<&'static str>) -> BannerMode {
+        match (name, self.around_name()) {
+            (Some(name), Some((before, after))) => BannerMode::Named { before, name, after },
+            _ => BannerMode::Cause(self.label()),
+        }
     }
 
     pub(crate) fn from_code(code: u8) -> Option<Self> {
         Self::ALL.into_iter().find(|cause| *cause as u8 == code)
+    }
+
+    /// One byte for the cause and the file row it happened on. The cause is
+    /// the low five bits; the high three are the file row plus one, 0 for none.
+    pub(crate) fn pack(self, file_row: Option<usize>) -> u8 {
+        self as u8 | Self::row_bits(file_row)
+    }
+    pub(crate) fn row_bits(file_row: Option<usize>) -> u8 {
+        file_row.filter(|row| *row < 7).map_or(0, |row| (row as u8 + 1) << 5)
+    }
+    pub(crate) fn unpack(byte: u8) -> (Option<Self>, Option<usize>) {
+        (Self::from_code(byte & 0x1f), (byte >> 5).checked_sub(1).map(usize::from))
     }
 
     /// The cause behind a status text of the editor. A text that is not
@@ -185,7 +220,9 @@ impl Cause {
 /// Status texts whose cause is known, with the cause the banner shows. A
 /// text that is a refusal under docs/RESTRICTIONS.md cites the same entry as
 /// the place that reports it.
-pub(crate) const STATUS: [(&str, Cause); 27] = [
+const _: () = assert!(Cause::ALL.len() < 32);
+pub(crate) const STATUS: [(&str, Cause); 28] = [
+    ("Private save not set up for this service", Cause::NotSetUp),
     ("Sign in from Account first", Cause::NoAccount),
     ("Sign in first", Cause::LoginFailed),
     ("Sign-in ended", Cause::LoginFailed),
@@ -433,9 +470,65 @@ mod tests {
         let (_, old) = request.expire(100 + DEADLINE, &clock).unwrap();
         assert!(matches!(clock.banner(101 + DEADLINE), Some(BannerMode::Refused)));
         let cause = Cause::of_expiry(old);
-        assert_eq!(Cause::refused_banner(cause, true).label(), Cause::Resume.label());
-        assert_eq!(Cause::refused_banner(cause, false).label(), Cause::ParkTimedOut.label());
-        assert_eq!(Cause::refused_banner(None, false).label(), BannerMode::Refused.label());
+        assert_eq!(Cause::refused_banner(cause, None, true).label(), Cause::Resume.label());
+        assert_eq!(Cause::refused_banner(cause, None, false).label(), Cause::ParkTimedOut.label());
+        assert_eq!(Cause::refused_banner(None, None, false).label(), BannerMode::Refused.label());
+        // The prompt and a cause that names no service are the same on a file row.
+        let mut buffer = [0; crate::dashboard_layout::BANNER_BYTES];
+        assert_eq!(Cause::refused_banner(cause, Some("lab"), true).text(&mut buffer), Cause::Resume.label());
+        assert_eq!(Cause::refused_banner(cause, Some("lab"), false).text(&mut buffer), Cause::ParkTimedOut.label());
+        assert_eq!(Cause::refused_banner(None, Some("lab"), false).text(&mut buffer), BannerMode::Refused.label());
+    }
+
+    #[test]
+    fn a_cause_on_a_file_row_names_that_row_when_it_fits_and_the_word_service_when_not() {
+        use crate::dashboard_layout::BANNER_BYTES;
+        let mut buffer = [0; BANNER_BYTES];
+        let mut named = 0;
+        for cause in Cause::ALL {
+            // A built-in row keeps the fixed label, through `text` as through `label`.
+            assert_eq!(cause.banner(None).text(&mut buffer), cause.label());
+            let Some((before, after)) = cause.around_name() else {
+                assert!(!cause.label().contains("OpenSmash"), "{cause:?}");
+                assert_eq!(cause.banner(Some("lab")).text(&mut buffer), cause.label());
+                continue;
+            };
+            named += 1;
+            // The parts are the fixed label with the service name taken out.
+            assert_eq!(format!("{before}OpenSmash{after}"), cause.label());
+            assert_eq!(cause.banner(Some("lab")).text(&mut buffer), format!("{before}lab{after}"));
+            // The longest token (24 bytes) and an undefined row fall back to the word.
+            let word = if before.is_empty() { "Service" } else { "service" };
+            for name in ["abcdefghijklmnopqrstuvwx", ""] {
+                let text = cause.banner(Some(name)).text(&mut buffer).to_owned();
+                assert_eq!(text, format!("{before}{word}{after}"));
+                assert!(text.len() <= BANNER_BYTES);
+            }
+            // Exactly at the limit the name is kept; one byte over it is not.
+            let room = BANNER_BYTES - before.len() - after.len();
+            let fits: &'static str = &"abcdefghijklmnopqrstuvwx"[..room];
+            let over: &'static str = &"abcdefghijklmnopqrstuvwx"[..room + 1];
+            assert_eq!(cause.banner(Some(fits)).text(&mut buffer).len(), BANNER_BYTES);
+            assert_eq!(cause.banner(Some(over)).text(&mut buffer), format!("{before}{word}{after}"));
+        }
+        assert_eq!(named, 7);
+        assert_eq!(Cause::of("Private save not set up for this service"), Some(Cause::NotSetUp));
+        assert_eq!(Cause::NotSetUp.banner(Some("lab")).text(&mut buffer), "lab not set up");
+    }
+
+    #[test]
+    fn the_cause_byte_keeps_the_cause_and_the_file_row_apart() {
+        for cause in Cause::ALL {
+            assert_eq!(cause.pack(None), cause as u8);
+            assert_eq!(Cause::unpack(cause.pack(None)), (Some(cause), None));
+            for row in 0..4 {
+                assert_eq!(Cause::unpack(cause.pack(Some(row))), (Some(cause), Some(row)));
+            }
+            // A row that does not fit the three bits is stored as none.
+            assert_eq!(Cause::unpack(cause.pack(Some(7))), (Some(cause), None));
+        }
+        assert_eq!(Cause::unpack(0), (None, None));
+        assert_eq!(Cause::unpack(Cause::row_bits(Some(2))), (None, Some(2)));
     }
 
     #[test]

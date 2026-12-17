@@ -520,7 +520,8 @@ unsafe fn draw_mode_banner(root: *mut Pane) {
     let parts = (*card.cast::<Parts>()).layout;
     if parts.is_null() { return; }
     let Some(pane) = find((*parts).root_pane, STATUS_NAME) else { return; };
-    paint_text(pane, super::quickplay::banner_mode().label(), false);
+    let mut text = [0; crate::dashboard_layout::BANNER_BYTES];
+    paint_text(pane, super::quickplay::banner_mode().text(&mut text), false);
     show(pane, true);
 }
 

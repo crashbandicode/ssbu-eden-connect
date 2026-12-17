@@ -28,20 +28,34 @@ pub(super) fn opening_permitted(generation: u32) -> bool {
 static SWITCH: Mutex<Request> = Mutex::new(Request::new());
 // Why the last switch or open did not finish, for the banner. 0 is unknown.
 // Cleared by the next L3, an admission, and entering Nintendo Online.
+// The same byte also holds the file-defined row it happened on (`Cause::pack`),
+// so the text can name that service after the route has gone back to Nintendo.
 static CAUSE: AtomicU8 = AtomicU8::new(0);
 
 pub(in crate::runtime) fn cause() -> Option<Cause> {
-    Cause::from_code(CAUSE.load(Acquire))
+    Cause::unpack(CAUSE.load(Acquire)).0
 }
+/// The token of the file-defined service the cause happened on, if any.
+pub(in crate::runtime) fn cause_name() -> Option<&'static str> {
+    use crate::relay::quickplay::service::{BUILT_IN_ROWS, SERVICES};
+    let row = Cause::unpack(CAUSE.load(Acquire)).1?;
+    SERVICES.get(BUILT_IN_ROWS + row).map(|entry| entry.id.token())
+}
+fn file_row(service: Option<ServiceId>) -> Option<usize> {
+    (service? as usize).checked_sub(crate::relay::quickplay::service::BUILT_IN_ROWS)
+}
+/// A row recorded earlier in the same attempt is kept: by then the route may
+/// be back on Nintendo. Otherwise the route names the service that failed.
 pub(in crate::runtime) fn set_cause(cause: Cause) {
-    CAUSE.store(cause as u8, Release);
+    let route = file_row(destination());
+    let _ = CAUSE.fetch_update(Release, Acquire, |old| Some(cause.pack(Cause::unpack(old).1.or(route))));
 }
 pub(in crate::runtime) fn clear_cause() {
     CAUSE.store(0, Release);
 }
 /// Record the cause behind a status text; an unlisted text changes nothing.
 pub(in crate::runtime) fn note(status: &str) {
-    if let Some(cause) = Cause::of(status) { CAUSE.store(cause as u8, Release); }
+    if let Some(cause) = Cause::of(status) { set_cause(cause); }
 }
 const CLOSED: &str = "Online switch closed";
 pub(super) const SERVICE_LIST: &str = "sd:/ultimate/smash-switch-connect/online-services.txt";
@@ -50,7 +64,7 @@ pub(super) const SERVICE_LIST: &str = "sd:/ultimate/smash-switch-connect/online-
 // No worker I/O, native calls, teardown work or potentially blocking waits.
 fn observe(s: &mut Request) {
     if let Some((id, old)) = s.expire(super::super::dashboard::tick(), &CLOCK) {
-        if let Some(cause) = Cause::of_expiry(old) { CAUSE.store(cause as u8, Release); }
+        if let Some(cause) = Cause::of_expiry(old) { set_cause(cause); }
         match old {
             Phase::Queued => editor::REQUEST.withdraw(id, editor::Action::NextService),
             Phase::Working => teardown::abandon_park(id),
@@ -167,6 +181,8 @@ impl Change {
             return Err(CLOSED);
         }
         if target != from && target != ServiceId::Nintendo && !warm_preinstalled() {
+            // The route has not moved yet, so name the service that was asked for.
+            CAUSE.store(Cause::row_bits(file_row(Some(target))), Release);
             // restriction: INTERNAL-ONLINE
             return Err("Private Online unavailable");
         }
@@ -206,7 +222,7 @@ impl Change {
         let tick = super::super::dashboard::tick();
         let id = s.fall_back(generation, cause, tick, &CLOCK)?;
         let _ = OPENING.compare_exchange(generation, 0, std::sync::atomic::Ordering::AcqRel, Acquire);
-        CAUSE.store(cause as u8, Release);
+        set_cause(cause);
         let armed = s.arm(id, tick, &CLOCK, ServiceId::Nintendo, &PRIVATE_BOOT, || teardown::request_park(id));
         if armed.is_err() || !s.commit(id, Step::Park, tick, &CLOCK) {
             teardown::abandon_park(id);

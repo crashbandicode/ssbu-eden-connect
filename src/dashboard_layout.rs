@@ -196,9 +196,15 @@ pub(crate) enum BannerMode {
     Refused,
     /// A switch or open that did not finish, named by its cause.
     Cause(&'static str),
+    /// A cause on a file-defined service: the text around the service's name.
+    Named { before: &'static str, name: &'static str, after: &'static str },
     RestartForSwitch,
     RecoveryClosed,
 }
+
+/// Bytes the banner text may have.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) const BANNER_BYTES: usize = 21;
 
 #[cfg(any(test, target_os = "switch"))]
 impl BannerMode {
@@ -207,10 +213,26 @@ impl BannerMode {
             Self::Nintendo => "Nintendo Online",
             Self::Private(label) | Self::Cause(label) => label,
             Self::Pending => "Parking and switching...",
-            Self::Refused => "Switch failed",
+            // A named cause has no fixed text; `text` builds it.
+            Self::Refused | Self::Named { .. } => "Switch failed",
             Self::RestartForSwitch => "Restart Smash, then L3",
             Self::RecoveryClosed => "Save recovery failed",
         }
+    }
+
+    /// The banner text. A named cause shows the service's own name when the
+    /// whole text fits the banner and the word "service" when it does not.
+    pub(crate) fn text(self, buffer: &mut [u8; BANNER_BYTES]) -> &str {
+        let Self::Named { before, name, after } = self else { return self.label() };
+        let name = if !name.is_empty() && before.len() + name.len() + after.len() <= BANNER_BYTES { name }
+            else if before.is_empty() { "Service" } else { "service" };
+        let mut length = 0;
+        for part in [before, name, after] {
+            let Some(room) = buffer.get_mut(length..length + part.len()) else { return Self::Refused.label() };
+            room.copy_from_slice(part.as_bytes());
+            length += part.len();
+        }
+        std::str::from_utf8(&buffer[..length]).unwrap_or(Self::Refused.label())
     }
 }
 

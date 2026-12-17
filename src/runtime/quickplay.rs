@@ -135,7 +135,7 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     use crate::dashboard_layout::BannerMode;
     use crate::relay::quickplay::service::switching::Cause;
     let refused = || Cause::refused_banner(
-        switch::cause(), save_view::returning() && save_view::can_resume_park(),
+        switch::cause(), switch::cause_name(), save_view::returning() && save_view::can_resume_park(),
     );
     if let Some(mode) = switch::banner() {
         if matches!(mode, BannerMode::Refused) && destination() == Some(ServiceId::Nintendo)
@@ -146,7 +146,7 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
         if matches!(mode, BannerMode::Refused) { return refused(); }
         return mode;
     }
-    let cause = |unknown| switch::cause().map_or(unknown, |cause| BannerMode::Cause(cause.label()));
+    let cause = |unknown| switch::cause().map_or(unknown, |cause| cause.banner(switch::cause_name()));
     match destination() {
         None => BannerMode::RecoveryClosed,
         // After an open failed and the route came back, the cause stays up
