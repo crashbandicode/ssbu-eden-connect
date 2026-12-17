@@ -960,6 +960,42 @@ mod tests {
     }
 
     #[test]
+    fn a_file_row_owner_goes_through_activate_seal_retire_and_a_stale_generation_is_refused() {
+        use ServiceId::*;
+        let r = Registry::new();
+        for (index, id) in [File1, File2, File3, File4].into_iter().enumerate() {
+            assert_eq!(id as usize, 4 + index);
+            let first = visit(id, 3);
+            r.activate(first).unwrap();
+            assert_eq!(r.owner(), Some(first)); // the owner word decodes back to the file row
+            assert!(r.allows(first));
+            // Other rows with the same generation are not this owner.
+            for other in [Nintendo, EdenNso, Internal, OpenSmash, File1, File2, File3, File4] {
+                if other != id { assert!(!r.allows(visit(other, 3)), "{other:?}"); }
+            }
+            r.seal(first).unwrap();
+            assert!(r.sealed_without_native_entry(first));
+            assert!(!r.allows(first));
+            r.retire(first).unwrap();
+            assert_eq!(r.owner(), None);
+            // The generation is per row: the same and an older one are stale, a newer one is not,
+            // and every other row's counter is untouched.
+            for stale in [3, 2, 1] { assert_eq!(r.activate(visit(id, stale)), Err(Error::Stale), "{id:?} {stale}"); }
+            let next = visit(id, 4);
+            r.activate(next).unwrap();
+            assert_eq!(r.owner(), Some(next));
+            r.seal(next).unwrap();
+            r.retire(next).unwrap();
+        }
+        // File rows' counters are separate from the four older rows.
+        r.activate(visit(Internal, 1)).unwrap();
+        r.seal(visit(Internal, 1)).unwrap();
+        r.retire(visit(Internal, 1)).unwrap();
+        r.activate(visit(File4, 5)).unwrap();
+        assert_eq!(r.owner(), Some(visit(File4, 5)));
+    }
+
+    #[test]
     fn seal_excludes_new_submissions_and_drains_before_shutdown_not_before_native_close() {
         let r = Registry::new();
         let v = visit(ServiceId::Nintendo, 1);

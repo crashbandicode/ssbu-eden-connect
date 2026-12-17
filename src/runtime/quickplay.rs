@@ -55,6 +55,11 @@ fn destination() -> Option<ServiceId> {
         .map(|descriptor| descriptor.id)
 }
 
+/// The route names a file-defined row.
+pub(in crate::runtime) fn file_row_selected() -> bool {
+    destination().is_some_and(ServiceId::is_file_row)
+}
+
 pub(in crate::runtime) fn fixture_override() -> bool {
     destination().is_some_and(|service| service.descriptor().fixture_settings)
 }
@@ -140,7 +145,7 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
         None => BannerMode::RecoveryClosed,
         Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => BannerMode::Nintendo,
         Some(id) if native_ready() || matches!(service_scope(), ServiceScope::Private(_)) => {
-            BannerMode::Private(id.descriptor().banner)
+            BannerMode::Private(id.banner())
         }
         _ => BannerMode::Refused,
     }
@@ -191,6 +196,9 @@ pub(super) fn boot() -> Boot {
 }
 
 pub(super) fn install(boot: Boot) {
+    // The file's defining lines are read once, here on the plugin thread, never in a hook.
+    // They fix which row index belongs to which token for the whole boot.
+    crate::relay::quickplay::service::init_boot_table(switch::SERVICE_LIST.as_ref());
     switch::warm();
     let recovered = boot.after_restart(crate::relay::quickplay::private_image::visit::recover_cold);
     if recovered == Boot::Interrupted {
@@ -387,7 +395,7 @@ impl<P: EntryProvider> Entry<P> {
                     routes.publish_fixture_seat(seat)?;
                     if preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
                     switch::publish_ready(key)?;
-                    return Ok(Some(bound.service.descriptor().banner));
+                    return Ok(Some(bound.service.banner()));
                 }
                 return Ok(None);
             }
@@ -427,7 +435,7 @@ impl<P: EntryProvider> Entry<P> {
             }
             lease.check()?;
             switch::publish_ready(key)?;
-            return Ok(Some(bound.service.descriptor().banner));
+            return Ok(Some(bound.service.banner()));
         }
         if let Some(forward) = &mut self.forward {
             forward.service(relay, || (current(), self.start.elapsed().as_millis() as u64))?;

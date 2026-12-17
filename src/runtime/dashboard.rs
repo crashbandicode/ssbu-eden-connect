@@ -225,7 +225,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             (Page::Menu,4)=>"OpenSmash",(Page::Menu,5)=>"Account",
             (Page::Private,1)=>"OpenSmash",(Page::Private,2)=>"Join private host",(Page::Private,3)=>"Host for OpenSmash",(Page::Private,4)=>"Official rooms",
             (Page::SoloSettings,1)=>if labels.message.is_empty() {"Solo lobby settings"} else {labels.message},
-            (Page::SoloSettings,2)=>labels.solo_service.map_or("Select service", |service| service.descriptor().banner),
+            (Page::SoloSettings,2)=>labels.solo_service.map_or("Select service", |service| service.banner()),
             (Page::SoloSettings,3) if labels.solo_service == Some(crate::relay::quickplay::service::ServiceId::Internal) => "Configured internal endpoint",
             (Page::SoloSettings,3)=>labels.region.label(),
             (Page::SoloSettings,4)=>if labels.solo_private {"Solo: Private code"} else {"Solo: Public"},

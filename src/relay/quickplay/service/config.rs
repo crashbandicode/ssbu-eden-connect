@@ -1,7 +1,7 @@
 //! Parser for `online-services.txt`, the card file that enables built-in services and
-//! defines service instances. Pure: bytes in, a borrowed value or one error out. Stage 2a of
-//! "services from a config file" reads the bare token lines from it; defining lines are
-//! validated and otherwise unused until stage 2b.
+//! defines service instances. Pure: bytes in, a borrowed value or one error out. Bare token
+//! lines enable development rows at each L3; defining lines are read once at boot into the
+//! file rows (stage 2b) and matched against that boot table at each L3.
 //!
 //! Grammar, one entry per line (`\n` or `\r\n`, split exactly like the existing list reader):
 //!   * `token`                                   enables the built-in with that token;
@@ -9,8 +9,11 @@
 //!   * `token = nso, banner`                           defines an NSO-style stand-in.
 //!
 //! Any other line, including an empty one, is an error. Any error rejects the whole file.
-use super::{ServiceId, SERVICES};
+use super::{ServiceId, BUILT_IN_ROWS, SERVICES};
 use std::net::Ipv4Addr;
+
+/// The compiled-in rows; the file rows after them have no text of their own.
+fn built_ins() -> &'static [super::Descriptor] { &SERVICES[..BUILT_IN_ROWS] }
 
 /// Defined instances per file.
 pub(super) const MAX_INSTANCES: usize = 4;
@@ -27,13 +30,13 @@ const LINE_BUDGET: usize = 162;
 /// Most bytes a valid file can have: today's bound (every built-in token with CRLF) plus the
 /// line budget for each of the defined instances. Keeps the read bounded like the old reader.
 pub(super) fn max_file_bytes() -> usize {
-    SERVICES.iter().map(|entry| entry.token.len() + 2).sum::<usize>() + MAX_INSTANCES * LINE_BUDGET
+    built_ins().iter().map(|entry| entry.token.len() + 2).sum::<usize>() + MAX_INSTANCES * LINE_BUDGET
 }
 
 /// Longest banner a defined instance may show: the longest built-in banner, never more than
 /// the banner pane holds.
 pub(super) fn max_banner() -> usize {
-    SERVICES.iter().map(|entry| entry.banner.len()).max().unwrap_or(0).min(BANNER_DISPLAY_UNITS)
+    built_ins().iter().map(|entry| entry.banner.len()).max().unwrap_or(0).min(BANNER_DISPLAY_UNITS)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +80,7 @@ pub(super) struct Instance<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Config<'a> {
-    builtins: [ServiceId; SERVICES.len()],
+    builtins: [ServiceId; BUILT_IN_ROWS],
     builtin_count: usize,
     instances: [Option<Instance<'a>>; MAX_INSTANCES],
     instance_count: usize,
@@ -101,7 +104,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Config<'_>, Error> {
     if bytes.len() > max_file_bytes() { return Err(Error::TooLarge); }
     let text = std::str::from_utf8(bytes).map_err(|_| Error::NotUtf8)?;
     let mut config = Config {
-        builtins: [ServiceId::Nintendo; SERVICES.len()],
+        builtins: [ServiceId::Nintendo; BUILT_IN_ROWS],
         builtin_count: 0,
         instances: [None; MAX_INSTANCES],
         instance_count: 0,
@@ -111,7 +114,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Config<'_>, Error> {
         if let Some((token, rest)) = line.split_once('=') {
             if config.instance_count == MAX_INSTANCES { return Err(Error::TooManyInstances); }
             let instance = instance(token, rest)?;
-            if SERVICES.iter().any(|entry| entry.token == instance.token) {
+            if built_ins().iter().any(|entry| entry.token == instance.token) {
                 return Err(Error::TokenIsBuiltin);
             }
             if config.instances().any(|other| other.token == instance.token) {
@@ -120,7 +123,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Config<'_>, Error> {
             config.instances[config.instance_count] = Some(instance);
             config.instance_count += 1;
         } else {
-            let entry = SERVICES.iter().find(|entry| entry.token == line).ok_or(Error::UnknownToken)?;
+            let entry = built_ins().iter().find(|entry| entry.token == line).ok_or(Error::UnknownToken)?;
             let bit = 1 << entry.id as u8;
             if seen & bit != 0 { return Err(Error::DuplicateBuiltin); }
             seen |= bit;
@@ -374,7 +377,7 @@ mod tests {
         ok(&line(&token, "B", "1", "c"));
         assert_eq!(err(&line(&format!("{token}a"), "B", "1", "c")), Error::BadToken);
         // banner: the longest built-in banner is the limit, one past is refused
-        let longest = SERVICES.iter().map(|entry| entry.banner.len()).max().unwrap();
+        let longest = built_ins().iter().map(|entry| entry.banner.len()).max().unwrap();
         assert_eq!((max_banner(), longest), (21, 21));
         ok(&line("t", &"B".repeat(21), "1", "c"));
         assert_eq!(err(&line("t", &"B".repeat(22), "1", "c")), Error::BadBanner);

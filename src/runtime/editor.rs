@@ -240,6 +240,9 @@ impl Editor {
         let result = (|| {
             if qp::interrupted_boot() { return Err("Previous private save has not retired"); }
             let bound = qp::preparing_service(u64::from(generation)).ok_or("Online selection closed")?;
+            // A file-defined row is selectable, but its private save arrives in a later stage.
+            // Stop before any save or network work so nothing is left half open.
+            if bound.service.is_file_row() { return Err("Private save not set up for this service"); }
             if first && bound.service.descriptor().solo_preferences {
                 self.solo = crate::relay::quickplay::solo::SoloSelection::load(bound)
                     .map_err(|_| "Private save or OpenSmash configuration failed validation")?;
@@ -258,6 +261,9 @@ impl Editor {
                         .map_err(|_| "Eden NSO companion or private save unavailable");
                 }
                 qp::ServiceId::Nintendo => return Err("Private service selection closed"),
+                qp::ServiceId::File1 | qp::ServiceId::File2 | qp::ServiceId::File3 | qp::ServiceId::File4 => {
+                    return Err("Private save not set up for this service");
+                }
                 qp::ServiceId::OpenSmash => {
                     let game = qp::regional_game_visit(generation).ok_or("Quickplay selection closed")?;
                     if first {
@@ -409,6 +415,9 @@ impl Editor {
                         Some(ServiceId::Internal) => ServiceId::OpenSmash,
                         _ => return,
                     }
+                } else if super::quickplay::file_row_selected() {
+                    self.publish("Private save not set up for this service");
+                    return;
                 } else if super::quickplay::fixture_override() {
                     ServiceId::Internal
                 } else {

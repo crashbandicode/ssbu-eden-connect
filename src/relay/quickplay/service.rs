@@ -2,8 +2,14 @@
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) mod switching;
 mod config;
-use std::{fs::File, io::Read, num::NonZeroU32, path::Path};
+use std::{fs::File, io::Read, net::Ipv4Addr, num::NonZeroU32, path::Path, sync::OnceLock};
 
+/// The table has eight rows. Rows 0..4 are compiled in and keep their ids, tokens and every
+/// stored value. Rows 4..8 are file-defined: the n-th defining line of `online-services.txt`
+/// read at boot is row 4 + n. A later built-in "arena" row either takes the first file row (the
+/// file then has three) or widens `EnabledServices` to a `u16` mask; everything else addresses
+/// rows through `BUILT_IN_ROWS`, `FILE_ROWS` and the table length, so only those and this id
+/// list change.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceId {
@@ -11,7 +17,17 @@ pub enum ServiceId {
     EdenNso,
     Internal,
     OpenSmash,
+    File1,
+    File2,
+    File3,
+    File4,
 }
+
+/// Compiled-in rows.
+pub(crate) const BUILT_IN_ROWS: usize = 4;
+/// Rows a file can define: the most the parser accepts.
+pub(crate) const FILE_ROWS: usize = SERVICES.len() - BUILT_IN_ROWS;
+const _: () = assert!(FILE_ROWS == config::MAX_INSTANCES);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BoundService {
@@ -43,7 +59,8 @@ pub(crate) enum PrivateWriter {
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) fn private_writer(service: ServiceId) -> Option<PrivateWriter> {
     match service {
-        ServiceId::Internal | ServiceId::OpenSmash => Some(PrivateWriter::OpenSmash),
+        ServiceId::Internal | ServiceId::OpenSmash | ServiceId::File1 | ServiceId::File2
+            | ServiceId::File3 | ServiceId::File4 => Some(PrivateWriter::OpenSmash),
         ServiceId::EdenNso => Some(PrivateWriter::Companion),
         ServiceId::Nintendo => None,
     }
@@ -111,7 +128,8 @@ pub enum Origin {
 
 pub struct Descriptor {
     pub id: ServiceId,
-    pub banner: &'static str,
+    /// Read through `ServiceId::banner`; a file row's text lives in the boot table.
+    banner: &'static str,
     token: &'static str,
     pub kind: ServiceKind,
     pub origin: Origin,
@@ -138,11 +156,17 @@ impl Descriptor {
                private: true, storage: None, solo_preferences: true, journal: Journal::None,
                fingerprint_tag: None, image_scope: ImageScope::None, fixture_settings: false }
     }
+
+    /// A file-defined row: the mock's capabilities, no storage, journal, tag or image scope.
+    /// Banner and token come from the boot table, not from here.
+    const fn file(id: ServiceId) -> Self {
+        Self { origin: Origin::Development, solo_preferences: false, ..Self::native(id, "", "") }
+    }
 }
 
 // Credentials and settings are resolved by the selected service's worker only.
 // This table contains no addresses or account material.
-pub const SERVICES: [Descriptor; 4] = [
+pub const SERVICES: [Descriptor; 8] = [
     Descriptor { private: false, solo_preferences: false, fingerprint_tag: Some(0), kind: ServiceKind::Stock,
                  ..Descriptor::native(ServiceId::Nintendo, "Nintendo Online", "nintendo") },
     // Host capabilities are documented. Advertise guest operations once the
@@ -161,10 +185,112 @@ pub const SERVICES: [Descriptor; 4] = [
     Descriptor { storage: storage!("opensmash"), journal: Journal::Legacy,
                  image_scope: ImageScope::Signed,
                  ..Descriptor::native(ServiceId::OpenSmash, "OpenSmash Online", "opensmash-official") },
+    Descriptor::file(ServiceId::File1),
+    Descriptor::file(ServiceId::File2),
+    Descriptor::file(ServiceId::File3),
+    Descriptor::file(ServiceId::File4),
 ];
+
+/// What a file row's defining line says, kept as owned text in the boot table.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FileRow {
+    token: String,
+    banner: String,
+    kind: FileKind,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FileKind {
+    OpenSmash { host: Ipv4Addr, port: u16, code: String },
+    Nso,
+}
+
+/// Where a file-defined OpenSmash-compatible row is reached; the mock's equivalent of the host,
+/// port and namespace code its settings file holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub host: Ipv4Addr,
+    pub port: u16,
+    pub code: &'static str,
+}
+
+impl FileRow {
+    fn from_instance(instance: &config::Instance<'_>) -> Self {
+        let kind = match instance.kind {
+            config::Kind::OpenSmash { host, port, code } => FileKind::OpenSmash { host, port, code: code.to_owned() },
+            config::Kind::Nso => FileKind::Nso,
+        };
+        Self { token: instance.token.to_owned(), banner: instance.banner.to_owned(), kind }
+    }
+
+    /// Same token and every other field equal, without allocating.
+    fn matches(&self, instance: &config::Instance<'_>) -> bool {
+        self.token == instance.token && self.banner == instance.banner && match (&self.kind, instance.kind) {
+            (FileKind::OpenSmash { host, port, code }, config::Kind::OpenSmash { host: h, port: p, code: c }) =>
+                *host == h && *port == p && code == c,
+            (FileKind::Nso, config::Kind::Nso) => true,
+            _ => false,
+        }
+    }
+
+    /// Only OpenSmash-compatible rows can be enabled in this stage.
+    fn enableable(&self) -> bool { matches!(self.kind, FileKind::OpenSmash { .. }) }
+}
+
+/// The file's defining lines as read once at boot. Written once, so a row index and its token
+/// cannot change under the registry, the route byte or the journal; a changed file needs a restart.
+static BOOT_ROWS: OnceLock<Box<[FileRow]>> = OnceLock::new();
+
+fn boot_rows() -> &'static [FileRow] { BOOT_ROWS.get().map_or(&[], |rows| rows) }
+
+/// The defining lines of a file, in file order. A rejected file defines none.
+fn file_rows(bytes: &[u8]) -> Box<[FileRow]> {
+    config::parse(bytes).map_or_else(
+        |_| Box::default(),
+        |accepted| accepted.instances().map(FileRow::from_instance).collect(),
+    )
+}
+
+/// Reads the file's defining lines once, at boot on the plugin thread. Later calls change nothing.
+pub fn init_boot_table(path: &Path) {
+    let rows = File::open(path).ok().and_then(read_limited).map_or_else(Box::default, |bytes| file_rows(&bytes));
+    let _ = BOOT_ROWS.set(rows);
+}
+
+fn read_limited(reader: impl Read) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(config::max_file_bytes() as u64 + 1).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
 
 impl ServiceId {
     pub fn descriptor(self) -> &'static Descriptor { &SERVICES[self as usize] }
+
+    /// A file row's boot-table entry, if this is a file row the boot file defined.
+    fn file_row(self) -> Option<&'static FileRow> {
+        (self as usize).checked_sub(BUILT_IN_ROWS).and_then(|n| boot_rows().get(n))
+    }
+
+    /// The one place a row's banner is read, for built-in and file rows alike.
+    pub fn banner(self) -> &'static str {
+        self.file_row().map_or_else(|| self.descriptor().banner, |row| row.banner.as_str())
+    }
+
+    /// The one place a row's token is read.
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn token(self) -> &'static str {
+        self.file_row().map_or_else(|| self.descriptor().token, |row| row.token.as_str())
+    }
+
+    pub fn is_file_row(self) -> bool { self as usize >= BUILT_IN_ROWS }
+
+    /// Host, port and namespace code of a file-defined OpenSmash-compatible row.
+    pub fn endpoint(self) -> Option<Endpoint> {
+        match &self.file_row()?.kind {
+            FileKind::OpenSmash { host, port, code } => Some(Endpoint { host: *host, port: *port, code }),
+            FileKind::Nso => None,
+        }
+    }
 
     /// The service whose journal records carry this tagged service byte.
     #[cfg(any(test, target_os = "switch"))]
@@ -200,15 +326,23 @@ impl EnabledServices {
         File::open(path).map(Self::read).unwrap_or_default()
     }
 
-    fn read(reader: impl Read) -> Self {
-        let maximum = config::max_file_bytes();
-        let mut bytes = Vec::new();
-        if reader.take(maximum as u64 + 1).read_to_end(&mut bytes).is_err() {
-            return Self::default();
-        }
-        // Defining lines are validated with the file but add no row yet; only bare tokens count.
+    fn read(reader: impl Read) -> Self { Self::read_with(reader, boot_rows()) }
+
+    /// A bare token enables its development row. A defining line enables the file row the boot
+    /// table holds under the same token, and only when every field is the same; one that differs
+    /// or is not in the boot table enables nothing (it needs a restart) and the rest still counts.
+    fn read_with(reader: impl Read, boot: &[FileRow]) -> Self {
+        let Some(bytes) = read_limited(reader) else { return Self::default() };
         match config::parse(&bytes) {
-            Ok(accepted) => Self(enabled_mask(SERVICES.iter().map(|entry| entry.origin), accepted.named_mask())),
+            Ok(accepted) => {
+                let defined = accepted.instances().fold(0u8, |mask, instance| {
+                    match boot.iter().take(FILE_ROWS).position(|row| row.token == instance.token) {
+                        Some(n) if boot[n].enableable() && boot[n].matches(instance) => mask | 1 << (BUILT_IN_ROWS + n),
+                        _ => mask,
+                    }
+                });
+                Self(enabled_mask(SERVICES.iter().map(|entry| entry.origin), accepted.named_mask() | defined))
+            }
             Err(_) => Self::default(),
         }
     }
@@ -234,7 +368,8 @@ mod tests {
     fn private_writer_and_peer_witness_belong_to_the_selected_service() {
         assert_eq!(private_writer(ServiceId::Nintendo), None);
         assert_eq!(private_writer(ServiceId::EdenNso), Some(PrivateWriter::Companion));
-        for service in [ServiceId::Internal, ServiceId::OpenSmash] {
+        for service in [ServiceId::Internal, ServiceId::OpenSmash, ServiceId::File1, ServiceId::File2,
+                        ServiceId::File3, ServiceId::File4] {
             assert_eq!(private_writer(service), Some(PrivateWriter::OpenSmash));
         }
     }
@@ -298,14 +433,14 @@ mod tests {
             match entry.journal {
                 Journal::Tagged(tag) => assert_eq!(ServiceId::from_journal_tag(tag), Some(entry.id)),
                 Journal::Legacy => assert_eq!(ServiceId::from_legacy_journal(), Some(entry.id)),
-                Journal::None => assert_eq!(entry.id, Nintendo),
+                Journal::None => assert!(entry.id == Nintendo || entry.id.is_file_row(), "{:?}", entry.id),
             }
         }
     }
     #[test]
     fn the_private_service_set_is_the_set_with_a_writer() {
         use ServiceId::*;
-        for id in [Nintendo, EdenNso, Internal, OpenSmash] {
+        for id in [Nintendo, EdenNso, Internal, OpenSmash, File1, File2, File3, File4] {
             assert_eq!(private_writer(id).is_some(), id != Nintendo, "{id:?}");
             assert_eq!(id.descriptor().private, private_writer(id).is_some(), "{id:?}");
         }
@@ -436,5 +571,175 @@ mod tests {
                       bind(ServiceId::EdenNso, 7), bind(ServiceId::Internal, 8)] {
             assert_ne!(old, stale);
         }
+        let file = bind(ServiceId::File2, 7);
+        for other in [ServiceScope::Stock, ServiceScope::Closed, bind(ServiceId::File1, 7),
+                      bind(ServiceId::Internal, 7), bind(ServiceId::File2, 8)] {
+            assert_ne!(file, other);
+        }
+    }
+
+    // ---- file-defined rows (stage 2b) ----
+
+    fn row(token: &str, port: u16) -> String { format!("{token} = opensmash, {token} Online, 10.0.0.7, {port}, Code") }
+    fn lines(rows: &[String]) -> String { rows.join("\n") }
+    /// The cycle for a reload of `text` against the boot table read from `boot`.
+    fn cycle_of(boot: &str, text: &str) -> Vec<ServiceId> {
+        cycle(EnabledServices::read_with(text.as_bytes(), &file_rows(boot.as_bytes())))
+    }
+
+    #[test]
+    fn rows_zero_to_three_are_unchanged_and_four_to_seven_are_file_rows_with_the_mock_capabilities() {
+        use ServiceId::*;
+        assert_eq!(SERVICES.len(), 8);
+        for (index, entry) in SERVICES.iter().enumerate() { assert_eq!(entry.id as usize, index); }
+        assert_eq!([Nintendo, EdenNso, Internal, OpenSmash].map(|id| id as u8), [0, 1, 2, 3]);
+        assert_eq!([Nintendo, EdenNso, Internal, OpenSmash].map(ServiceId::token),
+                   ["nintendo", "eden-nso", "opensmash-mock", "opensmash-official"]);
+        assert_eq!([Nintendo, EdenNso, Internal, OpenSmash].map(ServiceId::banner),
+                   ["Nintendo Online", "Eden NSO", "Mock OpenSmash Online", "OpenSmash Online"]);
+        let mock = Internal.descriptor();
+        for id in [File1, File2, File3, File4] {
+            let d = id.descriptor();
+            assert!(id.is_file_row());
+            assert_eq!((d.kind, d.origin), (ServiceKind::OpenSmashCompatible, Origin::Development), "{id:?}");
+            assert_eq!((d.solo, d.battle_arenas, d.rating, d.local_rooms, d.private),
+                       (mock.solo, mock.battle_arenas, mock.rating, mock.local_rooms, mock.private), "{id:?}");
+            assert!(d.storage.is_none() && !d.solo_preferences && !d.fixture_settings, "{id:?}");
+            assert_eq!((d.journal, d.fingerprint_tag, d.image_scope), (Journal::None, None, ImageScope::None), "{id:?}");
+            assert!(!EnabledServices::default().includes(id), "{id:?}");
+        }
+        for id in [Nintendo, EdenNso, Internal, OpenSmash] { assert!(!id.is_file_row(), "{id:?}"); }
+        assert_eq!(FILE_ROWS, 4);
+    }
+
+    #[test]
+    fn one_to_four_file_rows_follow_the_built_ins_in_table_order() {
+        use ServiceId::*;
+        let names = ["aa", "bb", "cc", "dd"];
+        for count in 1..=4 {
+            let text = lines(&names[..count].iter().enumerate().map(|(i, t)| row(t, 100 + i as u16)).collect::<Vec<_>>());
+            let mut want = vec![Nintendo, OpenSmash];
+            want.extend([File1, File2, File3, File4].into_iter().take(count));
+            assert_eq!(cycle_of(&text, &text), want, "{count} rows");
+        }
+        // The cycle wraps from the last file row back to Nintendo and every row is reachable.
+        let set = EnabledServices::read_with(lines(&[row("aa", 1), row("bb", 2)]).as_bytes(),
+                                             &file_rows(lines(&[row("aa", 1), row("bb", 2)]).as_bytes()));
+        assert_eq!(set.next(OpenSmash), File1);
+        assert_eq!(set.next(File1), File2);
+        assert_eq!(set.next(File2), Nintendo);
+        assert_eq!(set.next(File3), Nintendo); // not enabled: back to Nintendo
+    }
+
+    #[test]
+    fn bare_tokens_and_defining_lines_mix_in_any_order() {
+        use ServiceId::*;
+        let text = format!("opensmash-mock\n{}\neden-nso\n{}\nnintendo", row("aa", 1), row("bb", 2));
+        assert_eq!(cycle_of(&text, &text), [Nintendo, EdenNso, Internal, OpenSmash, File1, File2]);
+        // Order in the file does not move a row: the boot table fixes the index.
+        let reordered = format!("{}\neden-nso\n{}\nopensmash-mock", row("bb", 2), row("aa", 1));
+        assert_eq!(cycle_of(&text, &reordered), [Nintendo, EdenNso, Internal, OpenSmash, File1, File2]);
+        let only_second = row("bb", 2);
+        assert_eq!(cycle_of(&text, &only_second), [Nintendo, OpenSmash, File2]);
+    }
+
+    #[test]
+    fn a_defining_line_that_differs_from_the_boot_table_or_is_not_in_it_enables_nothing_and_the_rest_counts() {
+        use ServiceId::*;
+        let boot = lines(&[row("aa", 1), row("bb", 2), row("cc", 3)]);
+        // Same fields: all three.
+        assert_eq!(cycle_of(&boot, &boot), [Nintendo, OpenSmash, File1, File2, File3]);
+        // bb differs by port, dd is unknown: only aa and cc enable, plus the bare mock token.
+        let text = format!("opensmash-mock\n{}\n{}\n{}\n{}", row("aa", 1), row("bb", 9), row("cc", 3), row("dd", 4));
+        assert_eq!(cycle_of(&boot, &text), [Nintendo, Internal, OpenSmash, File1, File3]);
+        // One field at a time: banner, host, port, code, token, kind.
+        let line = |banner: &str, host: &str, port: &str, code: &str, token: &str, kind: &str| {
+            if kind == "nso" { format!("{token} = nso, {banner}") }
+            else { format!("{token} = {kind}, {banner}, {host}, {port}, {code}") }
+        };
+        let base = ["Lab", "10.0.0.7", "5", "Code", "aa", "opensmash"];
+        let boot = line(base[0], base[1], base[2], base[3], base[4], base[5]);
+        let same = cycle_of(&boot, &boot);
+        assert_eq!(same, [Nintendo, OpenSmash, File1]);
+        for (field, value) in [(0, "Lab2"), (1, "10.0.0.8"), (1, "192.168.0.7"), (2, "6"), (3, "Code2"), (3, "code"), (4, "ab"), (5, "nso")] {
+            let mut f = base;
+            f[field] = value;
+            let text = line(f[0], f[1], f[2], f[3], f[4], f[5]);
+            assert_eq!(cycle_of(&boot, &text), [Nintendo, OpenSmash], "{field} -> {value}");
+        }
+    }
+
+    #[test]
+    fn an_nso_defining_line_is_accepted_but_not_enabled_and_keeps_its_row() {
+        use ServiceId::*;
+        let text = format!("aa = nso, Dev NSO\n{}", row("bb", 2));
+        assert_eq!(file_rows(text.as_bytes()).len(), 2);
+        // The nso line holds row 4, so the OpenSmash line after it is row 5.
+        assert_eq!(cycle_of(&text, &text), [Nintendo, OpenSmash, File2]);
+        let only_nso = "aa = nso, Dev NSO";
+        assert_eq!(cycle_of(only_nso, only_nso), [Nintendo, OpenSmash]);
+        assert_eq!(cycle_of(&text, &format!("eden-nso\n{only_nso}")), [Nintendo, EdenNso, OpenSmash]);
+    }
+
+    #[test]
+    fn a_rejected_file_or_more_than_four_rows_leaves_the_built_ins_only() {
+        use ServiceId::*;
+        let five = lines(&["aa", "bb", "cc", "dd", "ee"].map(|t| row(t, 1)));
+        assert!(file_rows(five.as_bytes()).is_empty());
+        let four = lines(&["aa", "bb", "cc", "dd"].map(|t| row(t, 1)));
+        assert_eq!(file_rows(four.as_bytes()).len(), 4);
+        // A boot file of five defines nothing, so a later valid file enables nothing from it.
+        assert_eq!(cycle_of(&five, &four), [Nintendo, OpenSmash]);
+        // A later file of five is rejected whole, bare tokens and rows alike.
+        assert_eq!(cycle_of(&four, &five), [Nintendo, OpenSmash]);
+        assert_eq!(cycle_of(&four, &format!("eden-nso\n{five}")), [Nintendo, OpenSmash]);
+        // Other rejections: unknown bare token, duplicate token, public host, bad UTF-8, empty line.
+        for bad in [format!("{four}\nunknown"), format!("{four}\n{}", row("aa", 2)),
+                    format!("{four}\nxx = opensmash, X, 8.8.8.8, 1, c"), format!("{four}\n"), format!("\n{four}")] {
+            assert_eq!(cycle_of(&four, &bad), [Nintendo, OpenSmash], "{bad:?}");
+        }
+        assert_eq!(cycle(EnabledServices::read_with(&b"aa = opensmash, A, 10.0.0.7, 1, c\n\xff"[..],
+                   &file_rows(b"aa = opensmash, A, 10.0.0.7, 1, c"))), [Nintendo, OpenSmash]);
+        // No boot rows (no file or a rejected one at boot): defining lines enable nothing.
+        assert_eq!(cycle_of("", &four), [Nintendo, OpenSmash]);
+        assert_eq!(cycle_of("garbage", &four), [Nintendo, OpenSmash]);
+    }
+
+    #[test]
+    fn a_file_row_carries_its_endpoint_text_and_the_boot_table_is_written_once() {
+        use ServiceId::*;
+        let dir = std::env::temp_dir().join(format!("ssc-boot-table-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("one.txt");
+        std::fs::write(&first, "zz-global = opensmash, Global Lab, 10.1.2.3, 4040, ZzCode\neden-nso").unwrap();
+        // No other test initialises the global table, so this is its one write.
+        assert!(boot_rows().is_empty());
+        assert_eq!(File1.banner(), "");
+        init_boot_table(&first);
+        assert_eq!((File1.banner(), File1.token()), ("Global Lab", "zz-global"));
+        let endpoint = File1.endpoint().unwrap();
+        assert_eq!((endpoint.host, endpoint.port, endpoint.code), (Ipv4Addr::new(10, 1, 2, 3), 4040, "ZzCode"));
+        assert!(File2.endpoint().is_none() && File2.banner().is_empty() && File2.token().is_empty());
+        // The reload decides which rows are enabled.
+        let same = std::fs::read(&first).unwrap();
+        assert_eq!(cycle(EnabledServices::read(&same[..])), [Nintendo, EdenNso, OpenSmash, File1]);
+        // A second init, even with another file, changes nothing.
+        let second = dir.join("two.txt");
+        std::fs::write(&second, "zz-other = opensmash, Other, 10.9.9.9, 1, c").unwrap();
+        init_boot_table(&second);
+        assert_eq!((File1.token(), File1.banner()), ("zz-global", "Global Lab"));
+        assert_eq!(cycle(EnabledServices::read(&b"zz-other = opensmash, Other, 10.9.9.9, 1, c"[..])), [Nintendo, OpenSmash]);
+        for id in [Nintendo, EdenNso, Internal, OpenSmash] { assert!(id.endpoint().is_none(), "{id:?}"); }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_boot_table_rows_hold_the_fields_of_their_defining_lines() {
+        let rows = file_rows(b"aa = opensmash, Lab A, 192.168.1.2, 7, CodeA\nbb = nso, Dev NSO");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], FileRow { token: "aa".into(), banner: "Lab A".into(),
+            kind: FileKind::OpenSmash { host: Ipv4Addr::new(192, 168, 1, 2), port: 7, code: "CodeA".into() } });
+        assert_eq!(rows[1], FileRow { token: "bb".into(), banner: "Dev NSO".into(), kind: FileKind::Nso });
+        assert!(rows[0].enableable() && !rows[1].enableable());
     }
 }

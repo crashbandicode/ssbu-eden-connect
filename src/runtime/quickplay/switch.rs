@@ -27,7 +27,7 @@ pub(super) fn opening_permitted(generation: u32) -> bool {
 
 static SWITCH: Mutex<Request> = Mutex::new(Request::new());
 const CLOSED: &str = "Online switch closed";
-const SERVICE_LIST: &str = "sd:/ultimate/smash-switch-connect/online-services.txt";
+pub(super) const SERVICE_LIST: &str = "sd:/ultimate/smash-switch-connect/online-services.txt";
 
 // Only local state and generation-checked atomic operations under this lock.
 // No worker I/O, native calls, teardown work or potentially blocking waits.

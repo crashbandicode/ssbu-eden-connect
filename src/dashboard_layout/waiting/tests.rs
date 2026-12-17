@@ -186,7 +186,7 @@ fn main_card_gets_one_hidden_label_without_changing_its_original_caption_or_anim
     let start = at + edit.insert + 84;
     let text_bytes = usize::from(u16::from_le_bytes(archive[start..start + 2].try_into().unwrap()));
     for service in &crate::relay::quickplay::service::SERVICES {
-        assert!((service.banner.encode_utf16().count() + 1) * 2 <= text_bytes);
+        assert!((service.id.banner().encode_utf16().count() + 1) * 2 <= text_bytes);
     }
     assert_eq!(&archive[at + edit.insert + 12..at + edit.insert + 24], b"eden_status\0");
     assert!(!add_mode_banner(&mut archive));
