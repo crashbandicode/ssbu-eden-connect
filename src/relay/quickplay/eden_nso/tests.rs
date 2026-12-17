@@ -374,8 +374,9 @@ fn nsd_miss_keeps_curls_admitted_literal_host() {
     let literal = secure.ip().to_string();
     // The Secure URL carries the admitted listener literal: NSD maps no
     // name for it, so the hook misses and curl keeps the literal.
-    let mut out = [0u8; 256];
+    let mut out = [0x5au8; 256];
     assert!(!visit.resolve_fqdn(owner, &literal, &mut out));
+    assert_eq!(retail_nsd_wrapper_status(nsd_miss(&mut out)), 1);
     assert_eq!(out, [0u8; 256]);
     // The kept literal then resolves only on the owner thread of the
     // published Secure station, by exact listener equality and guest port.

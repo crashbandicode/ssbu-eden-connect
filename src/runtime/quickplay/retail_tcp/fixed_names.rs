@@ -3,7 +3,7 @@
 use super::{current_websocket, service_scope, BoundService, InlineCtx, ServiceScope};
 use crate::runtime::quickplay::{account, ServiceId};
 use skyline::hooks::{getRegionAddress, Region};
-use crate::relay::quickplay::eden_nso::NSD_MISS;
+use crate::relay::quickplay::eden_nso::{nsd_miss, NSD_MISS};
 use std::{ffi::CStr, net::Ipv4Addr, sync::OnceLock};
 
 const NSD: crate::imports::Import = crate::imports::Import {
@@ -16,7 +16,8 @@ unsafe extern "C" fn nsd(out: *mut u8, input: *const u8) -> u32 {
     if !crate::runtime::quickplay::private_selected_this_boot() || super::super::destination() != Some(ServiceId::EdenNso) {
         return ORIGINAL_NSD.get().map_or(NSD_MISS, |original| unsafe { original(out, input) });
     }
-    if out.is_null() || input.is_null() { return NSD_MISS; }
+    if out.is_null() { return NSD_MISS; }
+    if input.is_null() { return nsd_miss(unsafe { &mut *out.cast::<[u8; 256]>() }); }
     // Fqdn is the SDK's 256-byte input/output. Copy through a local array so
     // the input and output may alias without invalidating the caller's query.
     let mut mapped = [0u8; 256];
@@ -26,9 +27,9 @@ unsafe extern "C" fn nsd(out: *mut u8, input: *const u8) -> u32 {
             let bound = selected()?;
             account::with_companion(bound, |visit| visit.resolve_fqdn(bound, query, &mut mapped).then_some(()))
         }).is_some();
-    // A miss leaves the output alone and fails like the SDK: the title's
-    // wrapper keys on the Result description, so curl keeps its input host.
-    if !found { return NSD_MISS; }
+    // The curl wrapper restores its separate input on a nonzero description.
+    // Other stock callers read this output even on failure.
+    if !found { return nsd_miss(unsafe { &mut *out.cast::<[u8; 256]>() }); }
     unsafe { std::ptr::copy_nonoverlapping(mapped.as_ptr(), out, mapped.len()) };
     0
 }

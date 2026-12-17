@@ -49,6 +49,13 @@ pub struct Routes {
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) const NSD_MISS: u32 = 141 | (1 << 9);
 
+/// Several retail ResolveEx callers consume the output without testing the Result.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn nsd_miss(out: &mut [u8; 256]) -> u32 {
+    out.fill(0);
+    NSD_MISS
+}
+
 fn dns_name(name: &str) -> &str {
     name.strip_suffix('.').unwrap_or(name)
 }
