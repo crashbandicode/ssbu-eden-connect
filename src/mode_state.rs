@@ -83,7 +83,7 @@ impl Shown {
             Self::Nintendo => "nintendo",
             Self::Private(_) => "private",
             Self::Pending => "pending",
-            Self::Refused => "refused",
+            Self::Refused => "switch_failed",
             Self::RestartForSwitch => "restart",
             Self::RecoveryClosed => "recovery_closed",
         }

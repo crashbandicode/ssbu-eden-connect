@@ -48,7 +48,7 @@ impl Provider {
         if self.registered.is_some() {
             super::event("ssc.mode provider=registered schema_id=16 version=1");
         } else {
-            super::event("ssc.mode provider=refused");
+            super::event("ssc.mode provider=not_registered");
         }
         self.registered
     }
