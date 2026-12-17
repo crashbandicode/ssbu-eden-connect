@@ -5,12 +5,12 @@ use super::{
 };
 use crate::{
     imports,
-    relay::park_transport::{workers::{Completion, ConnectWorkers, WORKERS}, Handle, IoPermit, Ticket, REGISTRY},
+    relay::park_transport::{workers::{Completion, ConnectWorkers, WORKERS}, Error, Handle, IoPermit, Ticket, REGISTRY},
 };
 use skyline::{hooks::InlineCtx, libc, nn, patching::Patch};
 use std::{
     ffi::c_void,
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, OnceLock, TryLockError},
 };
 
 const SSL_ERROR: u32 = 0xbca7b;
@@ -275,8 +275,17 @@ pub(super) fn connect_fd(
     REGISTRY.io_child(ticket, parent).map_err(|_| ())
 }
 
-fn curl_connection(connection: usize) -> Result<Option<Curl>, ()> {
-    let curls = CURLS.try_lock().map_err(|_| ())?;
+/// A contended row lock is transient, like a contended registry; a poisoned
+/// one is not.
+fn rows_busy<T>(refused: TryLockError<T>) -> Error {
+    match refused {
+        TryLockError::WouldBlock => Error::Busy,
+        TryLockError::Poisoned(_) => Error::Uncertain,
+    }
+}
+
+fn curl_connection(connection: usize) -> Result<Option<Curl>, Error> {
+    let curls = CURLS.try_lock().map_err(rows_busy)?;
     Ok(curls
         .iter()
         .flatten()
@@ -297,25 +306,24 @@ fn unowned(ticket: Option<Ticket>) -> bool {
     ticket.is_none() && super::current_websocket().is_none()
 }
 
-fn curl_io(fd: i32, connection: usize, caller: usize) -> Result<Option<IoPermit<'static>>, ()> {
-    let ticket = REGISTRY.lookup(Handle::Fd(fd)).map_err(|_| ())?;
+fn curl_io(fd: i32, connection: usize, caller: usize) -> Result<Option<IoPermit<'static>>, Error> {
+    let ticket = REGISTRY.lookup(Handle::Fd(fd))?;
     if matches!(sdk_site(caller), Some(0x16234 | 0x16300)) {
         if let Some(curl) = curl_connection(connection)? {
             return REGISTRY
-                .io_child(ticket.ok_or(())?, curl.client)
-                .map(Some)
-                .map_err(|_| ());
+                .io_child(ticket.ok_or(Error::WrongOwner)?, curl.client)
+                .map(Some);
         }
     }
     if unowned(ticket) {
         Ok(None)
     } else {
-        Err(())
+        Err(Error::WrongOwner)
     }
 }
 
-fn tls_connection(connection: usize) -> Result<Option<Curl>, ()> {
-    let curls = CURLS.try_lock().map_err(|_| ())?;
+fn tls_connection(connection: usize) -> Result<Option<Curl>, Error> {
+    let curls = CURLS.try_lock().map_err(rows_busy)?;
     Ok(curls
         .iter()
         .flatten()
@@ -327,28 +335,23 @@ fn tls_io(
     connection: usize,
     caller: usize,
     sites: &[usize],
-) -> Result<Option<IoPermit<'static>>, ()> {
-    let ticket = REGISTRY
-        .lookup(Handle::TlsConnection(connection))
-        .map_err(|_| ())?;
+) -> Result<Option<IoPermit<'static>>, Error> {
+    let ticket = REGISTRY.lookup(Handle::TlsConnection(connection))?;
     if sdk_site(caller).is_some_and(|site| sites.contains(&site)) {
         if let Some(curl) = tls_connection(connection)? {
-            let tls = ticket.ok_or(())?;
+            let tls = ticket.ok_or(Error::WrongOwner)?;
             if tls.owner() != curl.client.owner() {
-                return Err(());
+                return Err(Error::WrongOwner);
             }
             // io_child pins the exact fd incarnation successfully bound by
             // the SDK, including when that fd was derived by F_DUPFD.
-            return REGISTRY
-                .io_child(tls, curl.client)
-                .map(Some)
-                .map_err(|_| ());
+            return REGISTRY.io_child(tls, curl.client).map(Some);
         }
     }
     if unowned(ticket) {
         Ok(None)
     } else {
-        Err(())
+        Err(Error::WrongOwner)
     }
 }
 
@@ -383,13 +386,15 @@ unsafe extern "C" fn main_send(
         let Some(ticket) = retail_udp::device_ticket(fd, device) else {
             return fail(107) as isize;
         };
-        let Ok(_permit) = REGISTRY.io(ticket) else {
-            return fail(107) as isize;
+        let _permit = match REGISTRY.io(ticket) {
+            Ok(permit) => permit,
+            Err(refused) => return fail(refused.native_errno()) as isize,
         };
         return unsafe { call(fd, buf, len, flags) };
     }
-    let Ok(ticket) = REGISTRY.lookup(Handle::Fd(fd)) else {
-        return fail(107) as isize;
+    let ticket = match REGISTRY.lookup(Handle::Fd(fd)) {
+        Ok(ticket) => ticket,
+        Err(refused) => return fail(refused.native_errno()) as isize,
     };
     if ticket.is_some() {
         return fail(107) as isize;
@@ -411,8 +416,9 @@ unsafe extern "C" fn curl_send(
     caller: usize,
 ) -> isize {
     let call: Send = unsafe { std::mem::transmute(original(Site::CurlSend)) };
-    let Ok(_permit) = curl_io(fd, connection, caller) else {
-        return fail(107) as isize;
+    let _permit = match curl_io(fd, connection, caller) {
+        Ok(permit) => permit,
+        Err(refused) => return fail(refused.native_errno()) as isize,
     };
     unsafe { call(fd, buf, len, flags) }
 }
@@ -583,8 +589,9 @@ unsafe extern "C" fn handshake(
     caller: usize,
 ) -> u32 {
     let call: Handshake = unsafe { std::mem::transmute(original(Site::Handshake)) };
-    let Ok(_permit) = tls_io(conn as usize, caller, &[0x26670]) else {
-        return SSL_ERROR;
+    let _permit = match tls_io(conn as usize, caller, &[0x26670]) {
+        Ok(permit) => permit,
+        Err(refused) => return refused.native_tls_result(),
     };
     unsafe { fixed_tls::handshake(call, conn, size, count) }
 }
@@ -598,8 +605,9 @@ unsafe extern "C" fn ssl_read(
 ) -> u32 {
     let call: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut u32, u32) -> u32 =
         unsafe { std::mem::transmute(original(Site::Read)) };
-    let Ok(_permit) = tls_io(conn as usize, caller, &[0x26f38]) else {
-        return SSL_ERROR;
+    let _permit = match tls_io(conn as usize, caller, &[0x26f38]) {
+        Ok(permit) => permit,
+        Err(refused) => return refused.native_tls_result(),
     };
     unsafe { call(conn, out, count, len) }
 }
@@ -613,8 +621,9 @@ unsafe extern "C" fn ssl_write(
 ) -> u32 {
     let call: unsafe extern "C" fn(*mut c_void, *const c_void, *mut u32, u32) -> u32 =
         unsafe { std::mem::transmute(original(Site::Write)) };
-    let Ok(_permit) = tls_io(conn as usize, caller, &[0x2700c]) else {
-        return SSL_ERROR;
+    let _permit = match tls_io(conn as usize, caller, &[0x2700c]) {
+        Ok(permit) => permit,
+        Err(refused) => return refused.native_tls_result(),
     };
     unsafe { call(conn, data, count, len) }
 }

@@ -90,6 +90,16 @@ impl Error {
             _ => 107,
         }
     }
+
+    /// Result for a native TLS handshake, read or write this registry
+    /// refused. The transient case answers with the SDK's own would-block
+    /// result, which its caller retries; every other refusal stays an error.
+    pub(crate) fn native_tls_result(self) -> u32 {
+        match self {
+            Error::Busy => 0x1987b,
+            _ => 0xbca7b,
+        }
+    }
 }
 
 enum Relation {
@@ -1416,6 +1426,34 @@ mod tests {
         assert_eq!(r.io(fd).err().map(Error::native_errno), Some(107));
         for refused in [Error::WrongOwner, Error::Sealed, Error::Stale, Error::Conflict, Error::Full, Error::Uncertain] {
             assert_eq!(refused.native_errno(), 107);
+        }
+    }
+
+    #[test]
+    fn concurrent_native_tls_io_is_retried_not_failed() {
+        let r = Registry::new();
+        let v = visit(ServiceId::Internal, 1);
+        r.activate(v).unwrap();
+        let client = r.register(v, Handle::Client(9)).unwrap();
+        let fd = r.derive(&r.io(client).unwrap(), Handle::Fd(5)).unwrap();
+        let tls = r.derive(&r.io(client).unwrap(), Handle::TlsConnection(7)).unwrap();
+        {
+            let binding = r.setup(tls).unwrap();
+            let sock = r.io(fd).unwrap();
+            r.bind_tls(&binding, &sock).unwrap();
+        }
+        assert!(r.io_child(tls, client).is_ok());
+        // Another thread holds the table while the title reads or writes.
+        let guard = r.lock().unwrap();
+        assert_eq!(r.lookup(Handle::TlsConnection(7)).err().map(Error::native_tls_result), Some(0x1987b));
+        assert_eq!(r.io_child(tls, client).err().map(Error::native_tls_result), Some(0x1987b));
+        drop(guard);
+        assert!(r.io_child(tls, client).is_ok());
+        // A parked owner and every other refusal still fail the call.
+        r.seal(v).unwrap();
+        assert_eq!(r.io_child(tls, client).err().map(Error::native_tls_result), Some(0xbca7b));
+        for refused in [Error::WrongOwner, Error::Sealed, Error::Stale, Error::Conflict, Error::Full, Error::Uncertain] {
+            assert_eq!(refused.native_tls_result(), 0xbca7b);
         }
     }
 }
