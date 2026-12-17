@@ -142,6 +142,13 @@ pub(in crate::runtime) struct Change {
     retired: bool,
 }
 
+// Once the failed open has been claimed the editor must still publish its
+// status, even if the return itself could not be armed.
+pub(in crate::runtime) enum Fallback {
+    Started(Change),
+    Refused,
+}
+
 impl Change {
     pub(in crate::runtime) fn begin(id: u32) -> Result<Option<Self>, &'static str> {
         if !worker().claim(id, editor::form_generation())
@@ -189,7 +196,7 @@ impl Change {
     /// service. Start the return to Nintendo: the same park as an L3 from
     /// that service, with the target fixed. None leaves the caller on the
     /// existing failed-open path. Editor thread only.
-    pub(in crate::runtime) fn fall_back(generation: u32, cause: Cause) -> Option<Self> {
+    pub(in crate::runtime) fn fall_back(generation: u32, cause: Cause) -> Option<Fallback> {
         if !local_scene::main_menu() || editor::pending_transition() || TEARDOWN.busy() {
             return None;
         }
@@ -197,17 +204,17 @@ impl Change {
         let old = super::park::owner().filter(|old| old.service == from)?;
         let mut s = worker();
         let tick = super::super::dashboard::tick();
-        let id = s.fall_back(generation, tick, &CLOCK)?;
+        let id = s.fall_back(generation, cause, tick, &CLOCK)?;
         let _ = OPENING.compare_exchange(generation, 0, std::sync::atomic::Ordering::AcqRel, Acquire);
         CAUSE.store(cause as u8, Release);
-        if s.arm(id, tick, &CLOCK, ServiceId::Nintendo, &PRIVATE_BOOT, || teardown::request_park(id)).is_err()
-            || !s.commit(id, Step::Park, tick, &CLOCK)
-        {
+        let armed = s.arm(id, tick, &CLOCK, ServiceId::Nintendo, &PRIVATE_BOOT, || teardown::request_park(id));
+        if armed.is_err() || !s.commit(id, Step::Park, tick, &CLOCK) {
             teardown::abandon_park(id);
             s.refuse(id, &CLOCK);
-            return None;
+            if let Err(reason) = armed { note(reason); }
+            return Some(Fallback::Refused);
         }
-        Some(Self { id, target: ServiceId::Nintendo, old, retired: false })
+        Some(Fallback::Started(Self { id, target: ServiceId::Nintendo, old, retired: false }))
     }
 
     pub(in crate::runtime) fn advance(&mut self) -> Result<Option<ServiceId>, &'static str> {

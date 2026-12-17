@@ -133,19 +133,19 @@ pub(in crate::runtime) fn freeze_stock_reference() {
 
 pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     use crate::dashboard_layout::BannerMode;
+    use crate::relay::quickplay::service::switching::Cause;
+    let refused = || Cause::refused_banner(
+        switch::cause(), save_view::returning() && save_view::can_resume_park(),
+    );
     if let Some(mode) = switch::banner() {
         if matches!(mode, BannerMode::Refused) && destination() == Some(ServiceId::Nintendo)
             && !teardown_native::STOCK_HISTORY.unopened()
         {
             return BannerMode::RestartForSwitch;
         }
-        // A refused switch names its cause when one is known.
-        if matches!(mode, BannerMode::Refused) {
-            if let Some(cause) = switch::cause() { return BannerMode::Cause(cause.label()); }
-        }
+        if matches!(mode, BannerMode::Refused) { return refused(); }
         return mode;
     }
-    use crate::relay::quickplay::service::switching::Cause;
     let cause = |unknown| switch::cause().map_or(unknown, |cause| BannerMode::Cause(cause.label()));
     match destination() {
         None => BannerMode::RecoveryClosed,
@@ -155,10 +155,7 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
         Some(id) if native_ready() || matches!(service_scope(), ServiceScope::Private(_)) => {
             BannerMode::Private(id.banner())
         }
-        // The old visit still owns native while its save returns: an L3
-        // resumes the park.
-        Some(_) if save_view::returning() && save_view::can_resume_park() => BannerMode::Cause(Cause::Resume.label()),
-        _ => cause(BannerMode::Refused),
+        _ => refused(),
     }
 }
 

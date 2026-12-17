@@ -327,8 +327,8 @@ impl Editor {
         // Without a known cause the banner could not say why the route came
         // back, so that open stays where it is, as before.
         if let (None, Some(known)) = (&self.switching, cause) {
-            if let Some(change) = switch::Change::fall_back(generation, known) {
-                self.switching = Some(change);
+            if let Some(outcome) = switch::Change::fall_back(generation, known) {
+                if let switch::Fallback::Started(change) = outcome { self.switching = Some(change); }
                 self.publish(message);
                 return true;
             }

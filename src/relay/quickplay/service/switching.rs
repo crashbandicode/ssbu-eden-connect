@@ -142,6 +142,13 @@ impl Cause {
         }
     }
 
+    /// A refused deadline stays latched until the next L3. While a returning
+    /// save still needs that L3, show the recovery action over the old cause.
+    pub(crate) fn refused_banner(cause: Option<Self>, resume: bool) -> BannerMode {
+        let reason = if resume { Some(Self::Resume) } else { cause };
+        reason.map_or(BannerMode::Refused, |c| BannerMode::Cause(c.label()))
+    }
+
     pub(crate) fn from_code(code: u8) -> Option<Self> {
         Self::ALL.into_iter().find(|cause| *cause as u8 == code)
     }
@@ -158,6 +165,7 @@ impl Cause {
         use std::io::ErrorKind::*;
         match error {
             Some(TimedOut | ConnectionRefused | ConnectionReset | ConnectionAborted | NotConnected
+                | NetworkUnreachable | HostUnreachable | NetworkDown
                 | AddrNotAvailable | BrokenPipe | UnexpectedEof | WouldBlock) => Cause::Unreachable,
             _ => Cause::LoginFailed,
         }
@@ -289,8 +297,11 @@ impl Request {
     /// private service. Take the request again under a new id, already
     /// Working, for the return to Nintendo. The open whose limit just ran out
     /// is accepted too; a later request of the player wins over it.
-    pub(crate) fn fall_back(&mut self, generation: u32, tick: u64, clock: &Deadline) -> Option<u32> {
+    pub(crate) fn fall_back(&mut self, generation: u32, cause: Cause, tick: u64, clock: &Deadline) -> Option<u32> {
         let late = self.phase == Phase::Refused && generation != 0 && self.expired_open == generation;
+        // Expiry itself revokes the selection. An Entry still waiting for
+        // its save then reports a generic close. Keep the timeout and route.
+        if late && cause == Cause::ServiceClosed { return None; }
         if self.phase != Phase::Opening(generation) && !late {
             return None;
         }
@@ -402,6 +413,7 @@ mod tests {
         }
         assert_eq!(Cause::of_sign_in(None), Cause::LoginFailed);
         for kind in [ErrorKind::TimedOut, ErrorKind::ConnectionRefused, ErrorKind::ConnectionReset,
+                     ErrorKind::NetworkUnreachable, ErrorKind::HostUnreachable, ErrorKind::NetworkDown,
                      ErrorKind::NotConnected, ErrorKind::AddrNotAvailable, ErrorKind::UnexpectedEof] {
             assert_eq!(Cause::of_sign_in(Some(kind)), Cause::Unreachable, "{kind:?}");
         }
@@ -409,6 +421,42 @@ mod tests {
         assert_eq!(Cause::of_expiry(Phase::Working), Some(Cause::ParkTimedOut));
         assert_eq!(Cause::of_expiry(Phase::Opening(4)), Some(Cause::OpenTimedOut));
         assert_eq!(Cause::of_expiry(Phase::Refused), None);
+    }
+
+    #[test]
+    fn a_park_timeout_shows_the_l3_prompt_only_while_resume_is_possible() {
+        let (clock, mut request) = (Deadline::new(), Request::new());
+        let id = request.start(7, 100, &clock).unwrap();
+        assert!(request.claim(id, 7));
+        assert!(request.commit(id, Step::Arm, 101, &clock));
+        assert!(request.commit(id, Step::Park, 102, &clock));
+        let (_, old) = request.expire(100 + DEADLINE, &clock).unwrap();
+        assert!(matches!(clock.banner(101 + DEADLINE), Some(BannerMode::Refused)));
+        let cause = Cause::of_expiry(old);
+        assert_eq!(Cause::refused_banner(cause, true).label(), Cause::Resume.label());
+        assert_eq!(Cause::refused_banner(cause, false).label(), Cause::ParkTimedOut.label());
+        assert_eq!(Cause::refused_banner(None, false).label(), BannerMode::Refused.label());
+    }
+
+    #[test]
+    fn an_entry_closed_by_open_expiry_preserves_the_timeout_and_route() {
+        for expired in [false, true] {
+            let (clock, mut request) = (Deadline::new(), Request::new());
+            let id = request.start(7, 100, &clock).unwrap();
+            assert!(request.claim(id, 7));
+            request.phase = Phase::Opening(9);
+            let now = if expired { 100 + DEADLINE } else { 200 };
+            let cause = request.expire(now, &clock).and_then(|(_, phase)| Cause::of_expiry(phase));
+            let back = request.fall_back(9, Cause::ServiceClosed, now, &clock);
+            if expired {
+                assert_eq!(cause, Some(Cause::OpenTimedOut));
+                assert_eq!(back, None);
+                assert_eq!(request.phase, Phase::Refused);
+                assert!(matches!(clock.banner(now), Some(BannerMode::Refused)));
+            } else {
+                assert!(request.working(back.unwrap()));
+            }
+        }
     }
 
     #[test]
@@ -424,13 +472,13 @@ mod tests {
         // The open fails while it is still the current request.
         let (clock, mut request) = (Deadline::new(), Request::new());
         let id = opening(&mut request, &clock, 9);
-        assert_eq!(request.fall_back(8, 200, &clock), None);
-        let back = request.fall_back(9, 200, &clock).unwrap();
+        assert_eq!(request.fall_back(8, Cause::Unreachable, 200, &clock), None);
+        let back = request.fall_back(9, Cause::Unreachable, 200, &clock).unwrap();
         assert!(back != id && request.working(back) && !request.working(id));
         assert!(matches!(clock.banner(201), Some(BannerMode::Pending)));
         // The return is a park like any other and gets the full limit again.
         assert!(request.commit(back, Step::Arm, 202, &clock) && request.commit(back, Step::Park, 203, &clock));
-        assert_eq!(request.fall_back(9, 204, &clock), None);
+        assert_eq!(request.fall_back(9, Cause::Unreachable, 204, &clock), None);
         assert!(matches!(clock.banner(200 + DEADLINE - 1), Some(BannerMode::Pending)));
         assert!(clock.finish(205));
 
@@ -438,30 +486,30 @@ mod tests {
         let (clock, mut request) = (Deadline::new(), Request::new());
         opening(&mut request, &clock, 9);
         assert_eq!(request.expire(100 + DEADLINE, &clock), Some((1, Phase::Opening(9))));
-        assert_eq!(request.fall_back(8, 100 + DEADLINE, &clock), None);
-        let back = request.fall_back(9, 100 + DEADLINE, &clock).unwrap();
+        assert_eq!(request.fall_back(8, Cause::Unreachable, 100 + DEADLINE, &clock), None);
+        let back = request.fall_back(9, Cause::Unreachable, 100 + DEADLINE, &clock).unwrap();
         assert!(request.working(back));
-        assert_eq!(request.fall_back(9, 101 + DEADLINE, &clock), None);
+        assert_eq!(request.fall_back(9, Cause::Unreachable, 101 + DEADLINE, &clock), None);
 
         // A new L3 after the expiry wins; the old open cannot take it over.
         let (clock, mut request) = (Deadline::new(), Request::new());
         opening(&mut request, &clock, 9);
         assert!(request.expire(100 + DEADLINE, &clock).is_some());
         let next = request.start(7, 200 + DEADLINE, &clock).unwrap();
-        assert_eq!(request.fall_back(9, 201 + DEADLINE, &clock), None);
+        assert_eq!(request.fall_back(9, Cause::Unreachable, 201 + DEADLINE, &clock), None);
         assert!(request.claim(next, 7));
 
         // Nothing to return from: idle, queued, working, refused, generation 0.
         let (clock, mut request) = (Deadline::new(), Request::new());
-        assert_eq!(request.fall_back(9, 1, &clock), None);
-        assert_eq!(request.fall_back(0, 1, &clock), None);
+        assert_eq!(request.fall_back(9, Cause::Unreachable, 1, &clock), None);
+        assert_eq!(request.fall_back(0, Cause::Unreachable, 1, &clock), None);
         let id = request.start(7, 100, &clock).unwrap();
-        assert_eq!(request.fall_back(9, 101, &clock), None);
+        assert_eq!(request.fall_back(9, Cause::Unreachable, 101, &clock), None);
         assert!(request.claim(id, 7));
-        assert_eq!(request.fall_back(9, 102, &clock), None);
+        assert_eq!(request.fall_back(9, Cause::Unreachable, 102, &clock), None);
         assert!(request.refuse(id, &clock));
-        assert_eq!(request.fall_back(9, 103, &clock), None);
-        assert_eq!(request.fall_back(0, 103, &clock), None);
+        assert_eq!(request.fall_back(9, Cause::Unreachable, 103, &clock), None);
+        assert_eq!(request.fall_back(0, Cause::Unreachable, 103, &clock), None);
     }
 
     #[test]
