@@ -85,15 +85,19 @@ fn a_stale_or_missing_paint_publishes_nothing_as_observed() {
 #[test]
 fn the_recorder_advances_only_when_the_painted_mode_changes() {
     let recorder = Recorder::new();
-    assert_eq!(recorder.read(), None);
+    assert_eq!(recorder.read().unwrap(), None);
     recorder.record(Some(Shown::Nintendo), 10);
     recorder.record(Some(Shown::Nintendo), 26);
-    assert_eq!(recorder.read(), Some(Painted { sequence: 1, at_ms: 26, shown: Shown::Nintendo }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 26, shown: Shown::Nintendo }));
     recorder.record(Some(Shown::Pending), 42);
-    assert_eq!(recorder.read(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending }));
+    // Stop a writer between its timestamp and sequence stores.
+    let saved = recorder.stamped_mode.swap((500 << 8) | 1, Ordering::Release);
+    assert!(recorder.read().is_err());
+    recorder.stamped_mode.store(saved, Ordering::Release);
     // An unrecognised banner leaves the last observation to go stale.
     recorder.record(None, 500);
-    assert_eq!(recorder.read(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending }));
 }
 
 #[test]

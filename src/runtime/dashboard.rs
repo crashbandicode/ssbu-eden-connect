@@ -147,13 +147,13 @@ unsafe fn lan_qr(status: *mut Pane, text: &str) {
     cache.write_unaligned(stamp);
     show(backing,true);
 }
-unsafe fn paint_text(p:*mut Pane,text:&str,focus:bool) {
+unsafe fn paint_text(p:*mut Pane,text:&str,focus:bool) -> bool {
     let tb=&mut *(p as *mut TextBox);
     // TrainingRooms ui/pane.rs: let the game's UI job own and resize its
     // TextBox buffer. Only call the native setter when the text has changed.
     let mut units=[0u16;97];
     let n=text.encode_utf16().count();
-    if n>=units.len() || tb.is_utf8 {return;}
+    if n>=units.len() || tb.is_utf8 {return false;}
     for (slot,unit) in units.iter_mut().zip(text.encode_utf16()){*slot=unit;}
     let current=tb.text_buf.cast::<u16>();
     if current.is_null() || usize::from(tb.text_len)!=n || usize::from(tb.text_buf_len)<n
@@ -164,6 +164,7 @@ unsafe fn paint_text(p:*mut Pane,text:&str,focus:bool) {
         tb.bits|=1<<TextBoxFlag::IsPTDirty as u8;
     }
     if focus {tb.set_color(0,0,0,255);}else{tb.set_color(255,255,255,255);}
+    true
 }
 
 fn field<'a>(buffer:&'a mut [u8;64],prefix:&str,bytes:&[u8])->&'a str {
@@ -521,9 +522,11 @@ unsafe fn draw_mode_banner(root: *mut Pane) {
     if parts.is_null() { return; }
     let Some(pane) = find((*parts).root_pane, STATUS_NAME) else { return; };
     let mode = super::quickplay::banner_mode();
-    super::mode_provider::PAINTED.record(crate::mode_state::Shown::from_banner(&mode), super::mode_provider::now_ms());
-    paint_text(pane, mode.label(), false);
+    let painted = paint_text(pane, mode.label(), false);
     show(pane, true);
+    if painted {
+        super::mode_provider::PAINTED.record(crate::mode_state::Shown::from_banner(&mode), super::mode_provider::now_ms());
+    }
 }
 
 #[skyline::hook(offset=0x375ef58,inline)]

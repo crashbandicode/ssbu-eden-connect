@@ -22,7 +22,7 @@ impl Provider {
     pub(super) fn service(&mut self) {
         let now = now_ms();
         let Some(registered) = self.registered.or_else(|| self.discover(now)) else { return };
-        let painted = PAINTED.read();
+        let Ok(painted) = PAINTED.read() else { return };
         if !self.cadence.due(painted, now) {
             return;
         }
@@ -40,15 +40,24 @@ impl Provider {
             return None;
         }
         let address = super::dashboard_asset::symbol(c"ssbu_hw_bridge_state_api_v1")?;
-        self.discovery.finish();
         // The export is a getter for a table the bridge keeps for the whole boot.
         let getter = unsafe { core::mem::transmute::<usize, extern "C" fn() -> *const Api>(address) };
         let table = getter();
-        self.registered = (!table.is_null()).then(|| Registered::register(unsafe { &*table })).flatten();
+        // Read the ABI prefix before forming a reference to the whole table.
+        // A transient registry refusal retries on the bounded discovery cadence.
+        if table.is_null() { return None; }
+        let prefix = table.cast::<u32>();
+        if unsafe { prefix.read() } != u32::from_le_bytes(*b"BRST")
+            || unsafe { prefix.add(1).read() } != 1
+            || (unsafe { prefix.add(2).read() } as usize) < core::mem::size_of::<Api>()
+        {
+            self.discovery.finish();
+            return None;
+        }
+        self.registered = Registered::register(unsafe { &*table });
         if self.registered.is_some() {
+            self.discovery.finish();
             super::event("ssc.mode provider=registered schema_id=16 version=1");
-        } else {
-            super::event("ssc.mode provider=not_registered");
         }
         self.registered
     }

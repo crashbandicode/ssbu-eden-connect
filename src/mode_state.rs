@@ -116,12 +116,13 @@ pub struct Painted {
 /// the sequence advances only when the painted mode changes.
 pub struct Recorder {
     word: AtomicU64,
-    at_ms: AtomicU64,
+    // Keep the mode alongside its time so a reader can reject a mixed paint.
+    stamped_mode: AtomicU64,
 }
 
 impl Recorder {
     pub const fn new() -> Self {
-        Self { word: AtomicU64::new(0), at_ms: AtomicU64::new(0) }
+        Self { word: AtomicU64::new(0), stamped_mode: AtomicU64::new(0) }
     }
 
     /// A banner whose label is not a known service is not an observation, so it goes stale.
@@ -129,17 +130,22 @@ impl Recorder {
         let Some(shown) = shown else { return };
         let code = u64::from(shown.code());
         let word = self.word.load(Ordering::Relaxed);
-        self.at_ms.store(now_ms, Ordering::Release);
+        self.stamped_mode.store((now_ms << 8) | code, Ordering::Release);
         if word == 0 || word & 0xff != code {
             self.word.store((((word >> 8) + 1) << 8) | code, Ordering::Release);
         }
     }
 
-    pub fn read(&self) -> Option<Painted> {
+    /// A mode change in flight is skipped until the next worker turn.
+    pub fn read(&self) -> Result<Option<Painted>, ()> {
         let word = self.word.load(Ordering::Acquire);
-        let at_ms = self.at_ms.load(Ordering::Acquire);
-        let shown = Shown::from_code((word & 0xff) as u8).filter(|_| word != 0)?;
-        Some(Painted { sequence: word >> 8, at_ms, shown })
+        let stamp = self.stamped_mode.load(Ordering::Acquire);
+        if word & 0xff != stamp & 0xff || self.word.load(Ordering::Acquire) != word {
+            return Err(());
+        }
+        Ok(Shown::from_code(word as u8).map(|shown| Painted {
+            sequence: word >> 8, at_ms: stamp >> 8, shown,
+        }))
     }
 }
 
