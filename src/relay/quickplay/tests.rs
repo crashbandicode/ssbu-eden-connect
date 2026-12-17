@@ -321,6 +321,53 @@ fn split_editor_datagrams_follow_checked_wire_membership() {
 }
 
 #[test]
+fn parked_visit_peer_set_never_authorizes_the_next_relay() {
+    let current = OnlineMode::Internal(visit(2));
+    let peer = Ipv4Addr::new(10, 13, 2, 8);
+    let route = crate::proxy::Route {
+        from: SocketAddrV4::new(Ipv4Addr::new(10, 13, 0, 5), 1234),
+        to: SocketAddrV4::new(peer, 4321),
+        broadcast: false,
+    };
+    let mut members = [0; 41];
+    members[..5].copy_from_slice(b"SN\x02\x07\x01");
+    members[5..9].copy_from_slice(&peer.octets());
+    let mut scratch = [0; 128];
+    let mut sent = 0;
+
+    // The first visit learns its matched peer, then its transport is parked.
+    let mut old_editor = session::<()>();
+    let mut old_outer = old_editor.split_outer().unwrap();
+    welcome(&mut old_outer);
+    confirm(&mut old_outer);
+    let endpoint = old_outer.connection.as_ref().unwrap().endpoint();
+    old_outer.receive(current, 4, endpoint, &members).unwrap();
+    old_editor.send_datagram(current, 4, route, b"Pia", &mut scratch, |_, _| { sent += 1; Ok(()) }).unwrap();
+    old_outer.close_outer();
+    assert_eq!(
+        old_editor.send_datagram(current, 5, route, b"Pia", &mut scratch, |_, _| panic!("parked")).unwrap_err().kind(),
+        io::ErrorKind::NotConnected,
+    );
+
+    // The next relay starts with an empty set and publishes only its own MEMBERS.
+    let mut editor = session::<()>();
+    let mut outer = editor.split_outer().unwrap();
+    welcome(&mut outer);
+    confirm(&mut outer);
+    assert_eq!(
+        editor.send_datagram(current, 4, route, b"Pia", &mut scratch, |_, _| panic!("inherited peer")).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput,
+    );
+    outer.receive(current, 5, endpoint, &members).unwrap();
+    editor.send_datagram(current, 5, route, b"Pia", &mut scratch, |to, _| {
+        assert_eq!(to, endpoint);
+        sent += 1;
+        Ok(())
+    }).unwrap();
+    assert_eq!(sent, 2);
+}
+
+#[test]
 fn split_outer_retires_editor_on_a_control_send_error() {
     let current = OnlineMode::Internal(visit(2));
     let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1234);

@@ -338,7 +338,8 @@ fn device_io(device: Device) -> Result<(BoundService, IoPermit<'static>), isize>
         ServiceScope::Closed => false,
     };
     if !matches { return Err(fail(107)); }
-    REGISTRY.io(ticket).map(|permit| (bound, permit)).map_err(|_| fail(107))
+    // Pia's send and receive threads and the visit worker share this table.
+    REGISTRY.io(ticket).map(|permit| (bound, permit)).map_err(|refused| fail(refused.native_errno()))
 }
 
 unsafe fn bind_guest(bind: Bind, fd: i32, address: *const Address, len: u32) -> i32 {

@@ -79,6 +79,19 @@ pub(crate) enum Error {
     Uncertain,
 }
 
+impl Error {
+    /// Errno for a native socket call this registry refused. Only lock
+    /// contention or a closing entry is transient: the SDK's would-block
+    /// answer lets the title retry on its nonblocking socket. Every other
+    /// refusal ends the call as not connected.
+    pub(crate) fn native_errno(self) -> i32 {
+        match self {
+            Error::Busy => 11,
+            _ => 107,
+        }
+    }
+}
+
 enum Relation {
     Parent(Ticket),
     Socket(Ticket),
@@ -1376,5 +1389,33 @@ mod tests {
         assert!(r.io_owner(v).is_ok());
         drop(guard);
         assert!(r.io_owner(v).is_ok());
+    }
+
+    #[test]
+    fn concurrent_native_socket_io_is_retried_not_disconnected() {
+        let r = Registry::new();
+        let v = visit(ServiceId::Internal, 1);
+        r.activate(v).unwrap();
+        let fd = r.derive(&r.io_owner(v).unwrap(), Handle::Fd(5)).unwrap();
+        // Another thread's send, receive or forward holds the table.
+        let guard = r.lock().unwrap();
+        let busy = r.io(fd).err().unwrap();
+        assert_eq!(busy, Error::Busy);
+        assert_eq!(busy.native_errno(), 11);
+        drop(guard);
+        assert!(r.io(fd).is_ok());
+        // The descriptor's own close in flight is also transient.
+        let closing = r.begin_close(fd).unwrap();
+        assert_eq!(r.io(fd).err().map(Error::native_errno), Some(11));
+        drop(closing);
+        assert!(r.io(fd).is_ok());
+        // Ended, foreign or parked owners still refuse as not connected.
+        r.seal(v).unwrap();
+        assert_eq!(r.io(fd).err().map(Error::native_errno), Some(107));
+        close(&r, fd);
+        assert_eq!(r.io(fd).err().map(Error::native_errno), Some(107));
+        for refused in [Error::WrongOwner, Error::Sealed, Error::Stale, Error::Conflict, Error::Full, Error::Uncertain] {
+            assert_eq!(refused.native_errno(), 107);
+        }
     }
 }
