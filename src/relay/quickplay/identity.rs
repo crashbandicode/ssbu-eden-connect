@@ -64,11 +64,24 @@ impl Install {
 
 #[cfg(any(test, target_os = "switch"))]
 impl Install {
+    /// A file row's scope: its own domain, the row's token and the installation number, so two
+    /// rows never share a scope and neither shares the mock's.
+    fn file_scope(token: &[u8], number_le: &[u8; 8]) -> [u8; 32] {
+        let input = Scratch::concat(&[b"SSC/File/title-image/v1\0", token, number_le]);
+        crate::https::store::digest(input.bytes())
+    }
+
     pub(super) fn image_scope(&self, service: ServiceId) -> io::Result<[u8; 32]> {
         use super::service::ImageScope;
         let domain: &[u8] = match (service.descriptor().image_scope, self.signed_image_scope) {
             (ImageScope::Signed, Some(scope)) => return Ok(scope),
             (ImageScope::Fixture(domain), None) => domain,
+            (ImageScope::FileToken, None) => {
+                // A row the boot file did not define has no token and no scope.
+                let token = service.token().as_bytes();
+                if token.is_empty() { return Err(io::ErrorKind::PermissionDenied.into()); }
+                return Ok(Self::file_scope(token, &self.number_le));
+            }
             _ => return Err(io::ErrorKind::PermissionDenied.into()),
         };
         // Labels and listeners can change without changing this service's account.
@@ -124,6 +137,31 @@ fn image_scope_sources_are_pinned_for_the_builtin_services() {
     for install in [&signed, &fixture] {
         assert!(install.image_scope(ServiceId::Nintendo).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_file_rows_image_scope_is_keyed_by_its_token_and_matches_no_built_in() {
+    let name = super::super::name("Native");
+    let signed = Install::from_signed_account(&[3; 32], [0, 7], &name).unwrap();
+    let fixture = Install::from_config(br#""0000000000000007""#, &name).unwrap();
+    let number = 7u64.to_le_bytes();
+    let one = Install::file_scope(b"aa", &number);
+    assert_eq!(one, Install::file_scope(b"aa", &number));
+    for other in [&b"ab"[..], b"a", b"aa-", b""] {
+        assert_ne!(one, Install::file_scope(other, &number), "{other:?}");
+    }
+    assert_ne!(one, Install::file_scope(b"aa", &8u64.to_le_bytes()));
+    // Not the mock's or the signed scope for the same installation number.
+    assert_ne!(one, fixture.image_scope(ServiceId::Internal).unwrap());
+    assert_ne!(one, signed.image_scope(ServiceId::OpenSmash).unwrap());
+    // A file row never takes the signed source, and a row the file did not define has no scope.
+    for id in [ServiceId::File1, ServiceId::File4] {
+        assert!(signed.image_scope(id).is_err(), "{id:?}");
+    }
+    // The built-in scopes are unchanged by the new arm.
+    let input = Scratch::concat(&[b"SSC/OpenSmash-Internal/title-image/v1", &number]);
+    assert_eq!(fixture.image_scope(ServiceId::Internal).unwrap(), crate::https::store::digest(input.bytes()));
 }
 impl<S> NativeRelay<S> {
     fn account_install(&mut self, mode: OnlineMode, now_ms: u64) -> io::Result<&Install> {

@@ -13,9 +13,9 @@ use std::{
 
 pub(crate) const IMAGE_SIZE: usize = 0x5b4af8;
 fn image_root(service: ServiceId) -> io::Result<&'static Path> {
-    let storage = service.descriptor().storage.as_ref()
+    let root = service.image_root()
         .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
-    Ok(Path::new(storage.image_root))
+    Ok(Path::new(root))
 }
 const MAGIC: &[u8; 8] = b"SSCQPS01";
 type Header = [u8; 72];

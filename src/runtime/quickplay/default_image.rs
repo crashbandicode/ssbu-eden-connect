@@ -12,9 +12,8 @@ pub(super) fn initialize(
     image: &mut [u8],
 ) -> io::Result<()> {
     use std::{fs::File, io::Read};
-    let path = match &service.descriptor().storage {
-        Some(storage) => storage.default_image,
-        None => return Err(io::ErrorKind::PermissionDenied.into()),
+    let Some(path) = service.default_image() else {
+        return Err(io::ErrorKind::PermissionDenied.into());
     };
     const PACKED_SIZE: usize = 2070;
     const SHA256: [u8; 32] = [

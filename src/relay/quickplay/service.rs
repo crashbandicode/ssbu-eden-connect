@@ -109,6 +109,8 @@ pub enum ImageScope {
     Signed,
     /// A digest of this domain and the configured installation number.
     Fixture(&'static [u8]),
+    /// A digest of a file-row domain, the row's token and the configured installation number.
+    FileToken,
 }
 
 /// What code a service runs on. Only recorded for now; nothing branches on it yet.
@@ -160,12 +162,12 @@ impl Descriptor {
                fingerprint_tag: None, image_scope: ImageScope::None, fixture_settings: false }
     }
 
-    /// A file-defined row: the mock's capabilities, no solo preferences, storage, tag or image
-    /// scope. Banner and token come from the boot table, not from here; the journal is keyed by
-    /// that token.
+    /// A file-defined row: the mock's capabilities, no solo preferences, static storage or tag.
+    /// Banner, token and image folder come from the boot table, not from here; the journal and
+    /// the image scope are keyed by that token.
     const fn file(id: ServiceId) -> Self {
         Self { origin: Origin::Development, solo_preferences: false, journal: Journal::Token,
-               ..Self::native(id, "", "") }
+               image_scope: ImageScope::FileToken, ..Self::native(id, "", "") }
     }
 }
 
@@ -202,6 +204,8 @@ pub(crate) struct FileRow {
     token: String,
     banner: String,
     kind: FileKind,
+    /// The row's private title image root, keyed by its token (see `FileRow::new`).
+    image_root: String,
 }
 
 /// Longest token a defining line may carry; the journal's token field holds exactly this many bytes.
@@ -229,7 +233,15 @@ impl FileRow {
             config::Kind::OpenSmash { host, port, code } => FileKind::OpenSmash { host, port, code: code.to_owned() },
             config::Kind::Nso => FileKind::Nso,
         };
-        Self { token: instance.token.to_owned(), banner: instance.banner.to_owned(), kind }
+        Self::new(instance.token, instance.banner, kind)
+    }
+
+    /// The image folder is `file-<token>` under the service folder root. Tokens are lowercase
+    /// letters and dashes (`config.rs`), so the name is path-safe, and no built-in folder starts
+    /// with `file-`, so a token cannot name another service's folder.
+    fn new(token: &str, banner: &str, kind: FileKind) -> Self {
+        let image_root = format!("sd:/ultimate/smash-switch-connect/file-{token}/title");
+        Self { token: token.to_owned(), banner: banner.to_owned(), kind, image_root }
     }
 
     /// Same token and every other field equal, without allocating.
@@ -321,6 +333,30 @@ impl ServiceId {
             FileKind::OpenSmash { host, port, code } => Some(Endpoint { host: *host, port: *port, code }),
             FileKind::Nso => None,
         }
+    }
+
+    /// The private title image root: a built-in's static folder, or a file row's `file-<token>`
+    /// folder from the boot table. `None` for Nintendo and for a file row the file did not define.
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn image_root(self) -> Option<&'static str> { self.image_root_in(boot_rows()) }
+
+    /// `image_root` against a given boot table. The NSO-style line's own row has no private save.
+    #[cfg(any(test, target_os = "switch"))]
+    fn image_root_in(self, boot: &[FileRow]) -> Option<&str> {
+        match (self as usize).checked_sub(BUILT_IN_ROWS) {
+            Some(n) => boot.get(n)
+                .filter(|row| matches!(row.kind, FileKind::OpenSmash { .. }))
+                .map(|row| row.image_root.as_str()),
+            None => self.descriptor().storage.as_ref().map(|storage| storage.image_root),
+        }
+    }
+
+    /// The neutral default image for a first save. A file row uses the mock row's: only the image
+    /// root is per token.
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn default_image(self) -> Option<&'static str> {
+        let owner = if self.is_file_row() { ServiceId::Internal } else { self };
+        owner.descriptor().storage.as_ref().map(|storage| storage.default_image)
     }
 
     /// The service whose journal records carry this tagged service byte.
@@ -654,7 +690,7 @@ mod tests {
             assert_eq!((d.solo, d.battle_arenas, d.rating, d.local_rooms, d.private),
                        (mock.solo, mock.battle_arenas, mock.rating, mock.local_rooms, mock.private), "{id:?}");
             assert!(d.storage.is_none() && !d.solo_preferences && !d.fixture_settings, "{id:?}");
-            assert_eq!((d.journal, d.fingerprint_tag, d.image_scope), (Journal::Token, None, ImageScope::None), "{id:?}");
+            assert_eq!((d.journal, d.fingerprint_tag, d.image_scope), (Journal::Token, None, ImageScope::FileToken), "{id:?}");
             assert!(!EnabledServices::default().includes(id), "{id:?}");
         }
         for id in [Nintendo, EdenNso, Internal, OpenSmash] { assert!(!id.is_file_row(), "{id:?}"); }
@@ -902,12 +938,65 @@ mod tests {
     }
 
     #[test]
+    fn a_file_rows_image_root_is_its_own_token_folder_and_never_another_services() {
+        use ServiceId::*;
+        let base = "sd:/ultimate/smash-switch-connect/";
+        let boot = file_rows(format!("{}\nbb = nso, Dev NSO\n{}", row("aa", 1), row("cc-d", 3)).as_bytes());
+        let root = |id: ServiceId, boot: &[FileRow]| id.image_root_in(boot).map(str::to_owned);
+        assert_eq!(root(File1, &boot), Some(format!("{base}file-aa/title")));
+        assert_eq!(root(File3, &boot), Some(format!("{base}file-cc-d/title")));
+        // The nso line's own row, rows the file did not define, and no table at all have no root.
+        assert_eq!((root(File2, &boot), root(File4, &boot), root(File1, &[])), (None, None, None));
+        // The built-in folders are untouched by any table.
+        for (id, folder) in [(OpenSmash, "opensmash"), (Internal, "opensmash-internal"), (EdenNso, "eden-nso")] {
+            assert_eq!(root(id, &boot), Some(format!("{base}{folder}/title")), "{id:?}");
+            assert_eq!(root(id, &[]), root(id, &boot), "{id:?}");
+        }
+        assert_eq!(root(Nintendo, &boot), None);
+        assert_eq!(OpenSmash.image_root(), Some("sd:/ultimate/smash-switch-connect/opensmash/title"));
+        // Tokens equal to a built-in's folder name still land under the `file-` prefix.
+        let named = |t: &str| format!("{t} = opensmash, Lab, 10.0.0.7, 1, Code");
+        let clash = file_rows(format!("{}\n{}", named("opensmash"), named("opensmash-internal")).as_bytes());
+        assert_eq!(clash.len(), 2);
+        let mut roots: Vec<_> = [File1, File2].iter().chain([OpenSmash, Internal, EdenNso].iter())
+            .map(|id| root(*id, &clash).unwrap()).collect();
+        roots.sort();
+        roots.dedup();
+        assert_eq!(roots.len(), 5);
+        // Every file row folder is `file-` plus a path-safe token.
+        for text in &roots[..] {
+            let folder = text.strip_prefix(base).and_then(|rest| rest.strip_suffix("/title")).unwrap();
+            assert!(folder.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'), "{folder}");
+        }
+        // A reordered file moves the row; the token keeps its folder. A changed port keeps it too.
+        let swapped = file_rows(format!("{}\n{}", row("cc-d", 3), row("aa", 1)).as_bytes());
+        assert_eq!(root(File2, &swapped), root(File1, &boot));
+        let moved = file_rows(row("aa", 99).as_bytes());
+        assert_eq!(root(File1, &moved), root(File1, &boot));
+        // The longest token fits the folder name.
+        let long = "a".repeat(MAX_TOKEN_BYTES);
+        let longest = file_rows(named(&long).as_bytes());
+        assert_eq!(root(File1, &longest), Some(format!("{base}file-{long}/title")));
+    }
+
+    #[test]
+    fn a_file_row_uses_the_mock_rows_default_image_and_built_ins_keep_theirs() {
+        use ServiceId::*;
+        let default = |id: ServiceId| id.default_image();
+        let mock = Some("sd:/ultimate/smash-switch-connect/opensmash-internal/default-13.0.5.zst");
+        for id in [Internal, File1, File2, File3, File4] { assert_eq!(default(id), mock, "{id:?}"); }
+        assert_eq!(default(OpenSmash), Some("sd:/ultimate/smash-switch-connect/opensmash/default-13.0.5.zst"));
+        assert_eq!(default(EdenNso), Some("sd:/ultimate/smash-switch-connect/eden-nso/default-13.0.5.zst"));
+        assert_eq!(default(Nintendo), None);
+    }
+
+    #[test]
     fn the_boot_table_rows_hold_the_fields_of_their_defining_lines() {
         let rows = file_rows(b"aa = opensmash, Lab A, 192.168.1.2, 7, CodeA\nbb = nso, Dev NSO");
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], FileRow { token: "aa".into(), banner: "Lab A".into(),
-            kind: FileKind::OpenSmash { host: Ipv4Addr::new(192, 168, 1, 2), port: 7, code: "CodeA".into() } });
-        assert_eq!(rows[1], FileRow { token: "bb".into(), banner: "Dev NSO".into(), kind: FileKind::Nso });
+        assert_eq!(rows[0], FileRow::new("aa", "Lab A",
+            FileKind::OpenSmash { host: Ipv4Addr::new(192, 168, 1, 2), port: 7, code: "CodeA".into() }));
+        assert_eq!(rows[1], FileRow::new("bb", "Dev NSO", FileKind::Nso));
         assert_eq!((rows[0].enabled_bit(0), rows[1].enabled_bit(1)), (0b0001_0000, 0b0000_0010));
     }
 }

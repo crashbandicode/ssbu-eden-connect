@@ -1,5 +1,6 @@
 //! A visit can span many committed saves. Its outstanding intent survives process death.
 use super::{Binding, Opened, image_root, recovery};
+use crate::relay::quickplay::service::{Journal, MAX_TOKEN_BYTES};
 use crate::https::store::sync_directory;
 use std::{
     fs::{self, File},
@@ -38,11 +39,27 @@ fn fingerprint(binding: Binding) -> [u8; 32] {
     material[40..48].copy_from_slice(&binding.attempt);
     material[48..52].copy_from_slice(&binding.endpoint.ip().octets());
     material[52..54].copy_from_slice(&binding.endpoint.port().to_be_bytes());
-    let Some(tag) = binding.service.service.descriptor().fingerprint_tag else {
+    let service = binding.service.service;
+    if service.descriptor().journal == Journal::Token {
+        return token_fingerprint(&material[..54], service.token().as_bytes());
+    }
+    let Some(tag) = service.descriptor().fingerprint_tag else {
         return super::digest(&material[..54]);
     };
     material[54] = tag;
     super::digest(&material)
+}
+
+/// A file row's variant: marker 0xF0, then the row's token. The marker is no service tag and the
+/// material is longer than the tagged form, so no built-in's fingerprint can equal it, and two
+/// rows with different tokens never share one.
+fn token_fingerprint(base: &[u8], token: &[u8]) -> [u8; 32] {
+    let mut keyed = [0u8; 55 + MAX_TOKEN_BYTES];
+    keyed[..54].copy_from_slice(&base[..54]);
+    keyed[54] = 0xF0;
+    let len = token.len().min(MAX_TOKEN_BYTES);
+    keyed[55..55 + len].copy_from_slice(&token[..len]);
+    super::digest(&keyed[..55 + len])
 }
 
 pub(crate) struct ReservedVisit<'a> {
@@ -216,6 +233,38 @@ mod tests {
             let other = Binding { service: BoundService { service: id, ..base.service }, ..base };
             assert_eq!(fingerprint(other), super::super::digest(&material), "{id:?}");
         }
+    }
+    #[test]
+    fn a_file_rows_fingerprint_is_keyed_by_its_token_and_matches_no_built_in_form() {
+        let digest = super::super::digest;
+        let base = [7u8; 54];
+        let one = token_fingerprint(&base, b"aa");
+        assert_eq!(one, token_fingerprint(&base, b"aa"));
+        for other in [&b"ab"[..], b"aa-", b"a", b""] {
+            assert_ne!(one, token_fingerprint(&base, other), "{other:?}");
+        }
+        assert_ne!(one, token_fingerprint(&[8u8; 54], b"aa"));
+        let longest = [b'z'; MAX_TOKEN_BYTES];
+        assert_ne!(token_fingerprint(&base, &longest), token_fingerprint(&base, &longest[1..]));
+        // Not the untagged form, and not any tagged form.
+        let mut material = [7u8; 55];
+        assert_ne!(one, digest(&material[..54]));
+        for tag in 0..=255u8 {
+            material[54] = tag;
+            assert_ne!(one, digest(&material), "{tag}");
+        }
+        // Through `fingerprint`: a file row differs from every built-in for the same binding.
+        let bound = |service| Binding {
+            service: BoundService { service, generation: std::num::NonZeroU32::new(7).unwrap() },
+            scope: [1; 32],
+            endpoint: SocketAddrV4::new(Ipv4Addr::new(10, 1, 2, 3), 1234),
+            visit: NativeProfile::visit(7).unwrap(),
+            attempt: [2; 8],
+        };
+        for built_in in [ServiceId::Nintendo, ServiceId::EdenNso, ServiceId::Internal, ServiceId::OpenSmash] {
+            assert_ne!(fingerprint(bound(ServiceId::File1)), fingerprint(bound(built_in)), "{built_in:?}");
+        }
+        assert_eq!(fingerprint(bound(ServiceId::File1)), fingerprint(bound(ServiceId::File1)));
     }
     #[test]
     fn neutral_reservation_precedes_reads_and_survives_a_committed_save_until_both_owners_retire() {
