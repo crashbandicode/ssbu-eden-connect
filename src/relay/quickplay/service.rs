@@ -1,6 +1,7 @@
 //! Stable destination and visit identity shared by the native Online adapters.
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) mod switching;
+#[cfg(test)] mod config; // stage 1 of services-from-a-file: parser only, stage 2 wires it
 use std::{fs::File, io::Read, num::NonZeroU32, path::Path};
 
 #[repr(u8)]
