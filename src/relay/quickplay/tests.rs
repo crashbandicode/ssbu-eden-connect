@@ -848,6 +848,47 @@ fn fixture_selection_loads_only_its_bound_settings_and_installation() {
 }
 
 #[test]
+fn a_file_rows_endpoint_wins_over_the_settings_file_and_a_public_address_is_an_error() {
+    use super::service::Endpoint;
+    let mut settings = config();
+    assert!(settings.pop() == Some(b'}'));
+    settings.extend_from_slice(br#","mod_vector":"00","install_identity":"0000000000000001"}"#);
+    let owner = bound(ServiceId::File1, 5);
+    let nick = super::super::name("Fixture");
+    let open = |endpoint: Option<Endpoint>| developer::select_fixture_at::<(), _>(
+        owner, || Some(owner), |_| Ok(Cursor::new(&settings)), [3; 8], nick, None, endpoint,
+    );
+    let row = |host: Ipv4Addr, port: u16, code: &'static str| Some(Endpoint { host, port, code });
+
+    let mut relay = open(row(Ipv4Addr::new(10, 1, 2, 3), 4242, "LabCode")).ok().unwrap();
+    // The destination is the row's host and port, not the settings file's.
+    assert_eq!(relay.connection.as_ref().unwrap().endpoint().ip(), &Ipv4Addr::new(10, 1, 2, 3));
+    assert_eq!(relay.connection.as_ref().unwrap().endpoint().port(), 4242);
+    // The join carries the row's code.
+    let mode = OnlineMode::Internal(relay.visit);
+    let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1234);
+    let mut joins = 0;
+    relay.tick(mode, 0, local, |_, packet| {
+        assert!(packet[12..19] == *b"LabCode");
+        joins += 1;
+        Ok(())
+    }).unwrap();
+    assert_eq!(joins, 1);
+
+    // A public address, port zero, an empty code, or no endpoint at all for a file row is an error.
+    for bad in [row(Ipv4Addr::new(8, 8, 8, 8), 1, "c"), row(Ipv4Addr::new(10, 1, 2, 3), 0, "c"),
+                row(Ipv4Addr::new(10, 1, 2, 3), 1, ""), None] {
+        assert_eq!(open(bad).err().map(|error| error.kind()), Some(io::ErrorKind::PermissionDenied));
+    }
+    // The mock row without an override still reads its destination from the settings file.
+    let mock = bound(ServiceId::Internal, 5);
+    let plain = developer::select_fixture_at::<(), _>(
+        mock, || Some(mock), |_| Ok(Cursor::new(&settings)), [3; 8], nick, None, None,
+    ).ok().unwrap();
+    assert_eq!(plain.connection.as_ref().unwrap().endpoint(), endpoint());
+}
+
+#[test]
 fn explicit_solo_namespaces_share_the_room_join_encoder() {
     use super::solo::{Destination, Preferences};
     let mut settings = config();

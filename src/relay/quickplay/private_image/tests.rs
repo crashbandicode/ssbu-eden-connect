@@ -758,3 +758,65 @@ fn recovery_maps_a_token_record_to_the_row_the_boot_table_names_and_closes_other
     let (seen, _, result) = attempt(&seal(binary), &first);
     assert!(seen.is_none() && result.is_err());
 }
+
+#[test]
+fn the_visit_writer_keeps_built_in_forms_byte_for_byte_and_writes_a_token_record_for_file_rows() {
+    let (scope, fingerprint) = ([4; 32], [5; 32]);
+    for id in [ServiceId::OpenSmash, ServiceId::Internal, ServiceId::EdenNso] {
+        for fresh in [true, false] {
+            let mut old = [0; recovery::MAX_RECORD_SIZE];
+            let want = recovery::bound_record(id, &scope, &fingerprint, fresh, &mut old).unwrap().to_vec();
+            let mut raw = [0; recovery::TOKEN_RECORD_SIZE];
+            let made = recovery::record_for(id, "ignored", &scope, &fingerprint, fresh, &mut raw).unwrap();
+            assert_eq!(made, &want[..], "{id:?} {fresh}");
+        }
+    }
+    let mut raw = [0; recovery::TOKEN_RECORD_SIZE];
+    assert!(recovery::record_for(ServiceId::Nintendo, "aa", &scope, &fingerprint, true, &mut raw).is_err());
+    let made = recovery::record_for(ServiceId::File2, "aa", &scope, &fingerprint, true, &mut raw).unwrap();
+    assert_eq!(made.len(), recovery::TOKEN_RECORD_SIZE);
+    assert_eq!(&made[..8], b"SSCVIS04");
+    // A file row without a token, which the file did not define, writes nothing.
+    let mut raw = [0; recovery::TOKEN_RECORD_SIZE];
+    assert!(recovery::record_for(ServiceId::File2, "", &scope, &fingerprint, true, &mut raw).is_err());
+}
+
+#[test]
+fn a_written_token_record_recovers_its_own_row_and_folder_and_a_crash_before_attach_is_handled() {
+    let temp = Temp::new();
+    let pending = temp.0.join("online-visit.pending");
+    let (base_a, base_b) = (temp.0.join("file-aa-title"), temp.0.join("file-bb-title"));
+    fs::create_dir(&base_a).unwrap();
+    fs::create_dir(&base_b).unwrap();
+    let (scope, fingerprint) = ([4; 32], [5; 32]);
+    let table = |token: &str| match token {
+        "aa" => Some(ServiceId::File1),
+        "bb" => Some(ServiceId::File2),
+        _ => None,
+    };
+    let root = |id: ServiceId| Ok(if id == ServiceId::File1 { base_a.as_path() } else { base_b.as_path() });
+    let write = |id: ServiceId, token: &str, fresh: bool| {
+        let mut raw = [0; recovery::TOKEN_RECORD_SIZE];
+        let bytes = recovery::record_for(id, token, &scope, &fingerprint, fresh, &mut raw).unwrap();
+        fs::write(&pending, bytes).unwrap();
+    };
+    // Two rows, each with an empty first-use folder for the same scope: a record clears only its own.
+    let (dir_a, dir_b) = (scope_directory(&scope, &base_a), scope_directory(&scope, &base_b));
+    fs::create_dir(&dir_a).unwrap();
+    fs::create_dir(&dir_b).unwrap();
+    write(ServiceId::File1, "aa", true);
+    recovery::on_boot_with(&pending, root, table).unwrap();
+    assert!(!pending.exists() && !dir_a.exists() && dir_b.exists());
+    write(ServiceId::File2, "bb", true);
+    recovery::on_boot_with(&pending, root, table).unwrap();
+    assert!(!pending.exists() && !dir_b.exists());
+    // Crash after the journal write and before the attach, with no folder yet: a first visit
+    // recovers and clears the record. A returning visit has lost its folder, so the record stays.
+    write(ServiceId::File1, "aa", true);
+    recovery::on_boot_with(&pending, root, table).unwrap();
+    assert!(!pending.exists());
+    write(ServiceId::File1, "aa", false);
+    let kept = recovery::on_boot_with(&pending, root, table);
+    assert_eq!(kept.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert!(pending.exists());
+}

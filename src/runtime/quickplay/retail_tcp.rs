@@ -282,8 +282,7 @@ unsafe extern "C" fn curl_resolve(
 }
 
 fn mock_service() -> bool {
-    matches!(service_scope(), ServiceScope::Private(bound)
-        if matches!(bound.service, super::ServiceId::Internal | super::ServiceId::OpenSmash))
+    matches!(service_scope(), ServiceScope::Private(bound) if bound.service.opensmash_compatible())
 }
 
 fn fail(code: i32) -> i32 {
@@ -387,7 +386,7 @@ unsafe fn redirect(
     original: Connect, errno: Errno, bound: BoundService, fd: i32,
     address: *const libc::sockaddr_in, length: u32, witness: Option<(usize, usize)>,
 ) -> i32 {
-    if !matches!(bound.service, super::ServiceId::Internal | super::ServiceId::OpenSmash)
+    if !bound.service.opensmash_compatible()
         || address.is_null() || length as usize != size_of::<libc::sockaddr_in>()
     { return fail(13); }
     let dest = unsafe { address.read_unaligned() };

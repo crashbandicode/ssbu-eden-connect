@@ -98,8 +98,8 @@ impl<'a> ReservedVisit<'a> {
         // Reserve before hydration. Another attempt cannot commit between reading and attaching.
         let fresh = !binding.directory(base).try_exists()?;
         let fingerprint = fingerprint(binding);
-        let mut record = [0; recovery::MAX_RECORD_SIZE];
-        let entry = recovery::bound_record(
+        let mut record = [0; recovery::TOKEN_RECORD_SIZE];
+        let entry = recovery::visit_record(
             binding.service.service, &binding.scope, &fingerprint, fresh, &mut record,
         )?;
         recovery::publish_record(intent, entry)?;
@@ -179,15 +179,15 @@ impl<'a> ReservedVisit<'a> {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let mut f = File::open(self.intent)?;
-        let mut record = [0; recovery::MAX_RECORD_SIZE];
-        let expected = recovery::bound_record(
+        let mut record = [0; recovery::TOKEN_RECORD_SIZE];
+        let expected = recovery::visit_record(
             image.binding.service.service, &image.binding.scope,
             &fingerprint(image.binding), self.fresh, &mut record,
         )?;
         if f.metadata()?.len() != expected.len() as u64 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut actual = [0; recovery::MAX_RECORD_SIZE];
+        let mut actual = [0; recovery::TOKEN_RECORD_SIZE];
         let actual = &mut actual[..expected.len()];
         f.read_exact(actual)?;
         if &*actual != expected {

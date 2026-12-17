@@ -1,8 +1,8 @@
 //! Temporary internal-profile source for the measured loader vector (primary, 2026-12-14).
 //! At integration the Phase A active-loader provider replaces this file field.
-use super::{invalid, service::ServiceId, InternalService, Name, NativeRelay, Nonce, OnlineMode};
+use super::{invalid, service::{Endpoint, ServiceId}, InternalService, Name, NativeRelay, Nonce, OnlineMode};
 use crate::https::{json, Scratch};
-use std::io::{self, Read};
+use std::{io::{self, Read}, net::SocketAddrV4};
 #[cfg(any(test, target_os = "switch"))]
 use super::service::BoundService;
 
@@ -22,7 +22,27 @@ pub(crate) fn select_fixture<S, R: Read>(
     nick: Name,
     namespace: Option<&str>,
 ) -> io::Result<NativeRelay<S>> {
+    select_fixture_at(bound, current, open, nonce, nick, namespace, bound.service.endpoint())
+}
+
+/// `select_fixture` with the file row's endpoint given. A file row has no endpoint of its own in
+/// the settings file: its host, port and code come from the boot table, so a file row without
+/// one cannot open. The settings file still supplies the loader vector and the installation
+/// identity.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn select_fixture_at<S, R: Read>(
+    bound: BoundService,
+    current: impl Fn() -> Option<BoundService>,
+    open: impl FnOnce(&std::ffi::CStr) -> io::Result<R>,
+    nonce: Nonce,
+    nick: Name,
+    namespace: Option<&str>,
+    endpoint: Option<Endpoint>,
+) -> io::Result<NativeRelay<S>> {
     let settings = fixture_settings(bound.service).ok_or(io::ErrorKind::PermissionDenied)?;
+    if bound.service.is_file_row() && endpoint.is_none() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     let visit = super::profile::NativeProfile::visit(u64::from(bound.generation.get()))
         .ok_or(io::ErrorKind::PermissionDenied)?;
     select_settings(
@@ -32,6 +52,7 @@ pub(crate) fn select_fixture<S, R: Read>(
         nick,
         true,
         namespace,
+        endpoint,
     )
 }
 
@@ -77,7 +98,7 @@ pub fn select<S, R: Read>(
     nonce: Nonce,
     nick: Name,
 ) -> io::Result<NativeRelay<S>> {
-    select_settings(mode, open, nonce, nick, false, None)
+    select_settings(mode, open, nonce, nick, false, None, None)
 }
 
 fn select_settings<S, R: Read>(
@@ -87,6 +108,7 @@ fn select_settings<S, R: Read>(
     nick: Name,
     require_identity: bool,
     namespace: Option<&str>,
+    endpoint: Option<Endpoint>,
 ) -> io::Result<NativeRelay<S>> {
     let OnlineMode::Internal(visit) = mode() else {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -96,6 +118,15 @@ fn select_settings<S, R: Read>(
         return Err(invalid());
     }
     let mut service = InternalService::parse(config.bytes())?;
+    if let Some(endpoint) = endpoint {
+        // The boot file already passed the private-address rule; checked again here so a public
+        // address can never become the destination, whatever built the row.
+        if !endpoint.host.is_private() || endpoint.port == 0 || endpoint.code.is_empty() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        service.endpoint = SocketAddrV4::new(endpoint.host, endpoint.port);
+        service.code = Scratch::concat(&[endpoint.code.as_bytes()]);
+    }
     if let Some(namespace) = namespace {
         service.code = Scratch::concat(&[namespace.as_bytes()]);
     }

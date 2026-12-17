@@ -28,8 +28,36 @@ fn record_token(bytes: &[u8; TOKEN_RECORD_SIZE]) -> io::Result<&str> {
     std::str::from_utf8(&field[..len]).map_err(|_| invalid())
 }
 
-/// Builds a token record. Nothing writes one yet; the visit path switches to it with the open.
-#[cfg(test)]
+/// The journal record a visit publishes for `service`: a file row's token record, or the
+/// built-in form exactly as `bound_record` writes it. The buffer is zeroed by the caller.
+pub(super) fn visit_record<'a>(
+    service: ServiceId,
+    scope: &[u8; 32],
+    fingerprint: &[u8; 32],
+    fresh: bool,
+    bytes: &'a mut [u8; TOKEN_RECORD_SIZE],
+) -> io::Result<&'a [u8]> {
+    record_for(service, service.token(), scope, fingerprint, fresh, bytes)
+}
+
+/// `visit_record` with the row's token given, so a test needs no boot table.
+pub(super) fn record_for<'a>(
+    service: ServiceId,
+    token: &str,
+    scope: &[u8; 32],
+    fingerprint: &[u8; 32],
+    fresh: bool,
+    bytes: &'a mut [u8; TOKEN_RECORD_SIZE],
+) -> io::Result<&'a [u8]> {
+    if service.descriptor().journal == Journal::Token {
+        return token_record(token, scope, fingerprint, fresh, bytes);
+    }
+    let head: &mut [u8; MAX_RECORD_SIZE] =
+        (&mut bytes[..MAX_RECORD_SIZE]).try_into().map_err(|_| invalid())?;
+    bound_record(service, scope, fingerprint, fresh, head)
+}
+
+/// Builds a token record: a file row, named by its token.
 pub(super) fn token_record<'a>(
     token: &str,
     scope: &[u8; 32],

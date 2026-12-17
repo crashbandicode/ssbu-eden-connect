@@ -167,7 +167,7 @@ impl Descriptor {
     /// the image scope are keyed by that token.
     const fn file(id: ServiceId) -> Self {
         Self { origin: Origin::Development, solo_preferences: false, journal: Journal::Token,
-               image_scope: ImageScope::FileToken, ..Self::native(id, "", "") }
+               image_scope: ImageScope::FileToken, fixture_settings: true, ..Self::native(id, "", "") }
     }
 }
 
@@ -326,6 +326,15 @@ impl ServiceId {
     }
 
     pub fn is_file_row(self) -> bool { self as usize >= BUILT_IN_ROWS }
+
+    /// Speaks the OpenSmash protocol inside the fenced private mode: the OpenSmash-compatible
+    /// kind, private, and with an OpenSmash writer. The TCP redirect admits exactly these rows.
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn opensmash_compatible(self) -> bool {
+        let row = self.descriptor();
+        row.kind == ServiceKind::OpenSmashCompatible && row.private
+            && private_writer(self) == Some(PrivateWriter::OpenSmash)
+    }
 
     /// Host, port and namespace code of a file-defined OpenSmash-compatible row.
     pub fn endpoint(self) -> Option<Endpoint> {
@@ -689,7 +698,8 @@ mod tests {
             assert_eq!((d.kind, d.origin), (ServiceKind::OpenSmashCompatible, Origin::Development), "{id:?}");
             assert_eq!((d.solo, d.battle_arenas, d.rating, d.local_rooms, d.private),
                        (mock.solo, mock.battle_arenas, mock.rating, mock.local_rooms, mock.private), "{id:?}");
-            assert!(d.storage.is_none() && !d.solo_preferences && !d.fixture_settings, "{id:?}");
+            // Like the mock, a file row takes the loader vector and identity from the fixture settings.
+            assert!(d.storage.is_none() && !d.solo_preferences && d.fixture_settings, "{id:?}");
             assert_eq!((d.journal, d.fingerprint_tag, d.image_scope), (Journal::Token, None, ImageScope::FileToken), "{id:?}");
             assert!(!EnabledServices::default().includes(id), "{id:?}");
         }
@@ -977,6 +987,22 @@ mod tests {
         let long = "a".repeat(MAX_TOKEN_BYTES);
         let longest = file_rows(named(&long).as_bytes());
         assert_eq!(root(File1, &longest), Some(format!("{base}file-{long}/title")));
+    }
+
+    #[test]
+    fn the_tcp_redirect_capability_is_opensmash_kind_private_and_has_a_writer() {
+        use ServiceId::*;
+        for (id, passes) in [(Nintendo, false), (EdenNso, false), (Internal, true), (OpenSmash, true),
+                             (File1, true), (File2, true), (File3, true), (File4, true)] {
+            assert_eq!(id.opensmash_compatible(), passes, "{id:?}");
+        }
+        // The same answer as the id list it replaces, for the four rows that list covered.
+        for id in [Nintendo, EdenNso, Internal, OpenSmash] {
+            assert_eq!(id.opensmash_compatible(), matches!(id, Internal | OpenSmash), "{id:?}");
+        }
+        // The settings fixture serves the mock and every file row, and nothing else.
+        let fixture: Vec<_> = SERVICES.iter().filter(|row| row.fixture_settings).map(|row| row.id).collect();
+        assert_eq!(fixture, [Internal, File1, File2, File3, File4]);
     }
 
     #[test]
