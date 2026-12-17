@@ -284,6 +284,23 @@ impl Admitted {
             .map(|entry| *entry.listener.ip())
     }
 
+    /// At the Auth handoff the title has serialized the StationURL, but has
+    /// not populated its numeric cache. The optional Uri is checked at curl.
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn auth_station_guest(&self, current: BoundService, station: &str) -> Option<SocketAddrV4> {
+        let fields = station.strip_prefix("prudp:/address=")?;
+        let (host, rest) = fields.split_once(";port=")?;
+        let (port, tail) = rest.split_once(";stream=10;sid=1;type=2")?;
+        if !tail.is_empty() && !tail.strip_prefix(";Uri=").is_some_and(|uri| !uri.contains(';')) {
+            return None;
+        }
+        if !port.bytes().all(|byte| byte.is_ascii_digit()) { return None; }
+        let port = port.parse::<u16>().ok()?;
+        let ip = self.stream_address(current, host, Some(port))?;
+        let guest = SocketAddrV4::new(ip, port);
+        self.redirect(current, Role::Auth, guest).map(|_| guest)
+    }
+
     fn station_key(role: Role, guest: SocketAddrV4) -> u64 {
         let kind = match role { Role::Auth => 1, Role::Secure => 2, _ => return 0 };
         kind << 48 | u64::from(guest.port()) << 32 | u64::from(u32::from(*guest.ip()))

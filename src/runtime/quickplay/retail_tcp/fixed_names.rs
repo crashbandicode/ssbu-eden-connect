@@ -58,15 +58,22 @@ unsafe fn station_handoff(ctx: &InlineCtx, role: crate::relay::quickplay::eden_n
     // station available to a later fixed WebSocket.
     STATION_GENERATION.store(0, std::sync::atomic::Ordering::Release);
     let station = ctx.registers[2].x() as *const u8;
-    let guest = if station.is_null() { None } else {
-        let addr = unsafe { station.add(8).cast::<*const u8>().read() };
-        if addr.is_null() { None } else {
-            let ip = unsafe { addr.add(12).cast::<[u8; 4]>().read_unaligned() };
-            let port = unsafe { addr.add(10).cast::<[u8; 2]>().read_unaligned() };
-            Some(std::net::SocketAddrV4::new(ip.into(), u16::from_be_bytes(port)))
-        }
-    };
     account::with_companion(bound, |visit| {
+        let guest = if station.is_null() { None } else if role == crate::relay::quickplay::eden_nso::Role::Auth {
+            // Main+23df3c constructs this StationURL with a deep copy of the
+            // title-formatted C string. Its numeric cache is still empty here.
+            let text = unsafe { station.add(0x60).cast::<*const std::ffi::c_char>().read() };
+            if text.is_null() { None } else {
+                unsafe { CStr::from_ptr(text) }.to_str().ok().and_then(|s| visit.auth_station_guest(bound, s))
+            }
+        } else {
+            let addr = unsafe { station.add(8).cast::<*const u8>().read() };
+            if addr.is_null() { None } else {
+                let ip = unsafe { addr.add(12).cast::<[u8; 4]>().read_unaligned() };
+                let port = unsafe { addr.add(10).cast::<[u8; 2]>().read_unaligned() };
+                Some(std::net::SocketAddrV4::new(ip.into(), u16::from_be_bytes(port)))
+            }
+        };
         visit.station_handoff(bound, role, guest);
         if guest.is_some_and(|g| visit.station_listener(bound, g).is_some()) {
             STATION_GENERATION.store(bound.generation.get(), std::sync::atomic::Ordering::Release);
@@ -93,7 +100,16 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
     let Some(bound) = selected() else { return };
     // The original stored its conversion result in w8 and tests w0 here.
     // The existing GetAddrInfo fence also rejects an unsuccessful conversion.
-    let ip = unsafe { mapped(bound, ctx.registers[20].x() as usize, None) };
+    // Main+1f4c78 passes this image literal directly for its internal station
+    // object. Keep the successful native conversion there, outside the route map.
+    let host = ctx.registers[20].x() as usize;
+    let main = unsafe { getRegionAddress(Region::Text) } as usize;
+    if host == main + 0x429114d && ctx.registers[0].x() as u32 == 1
+        && u32::from_be(ctx.registers[8].x() as u32) == 1
+    {
+        return;
+    }
+    let ip = unsafe { mapped(bound, host, None) };
     if let Some(ip) = ip {
         ctx.registers[8].set_x(u64::from(u32::from_ne_bytes(ip.octets())));
     }

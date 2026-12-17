@@ -322,3 +322,28 @@ fn secure_handoff_rechecks_the_effective_role_before_even_a_valid_url_can_connec
     visit.station_handoff(owner, Role::Secure, None);
     assert!(visit.station_listener(owner, secure).is_none());
 }
+
+#[test]
+fn serialized_auth_station_selects_only_the_current_auth_tuple() {
+    let owner = bound(ServiceId::EdenNso, 3);
+    let visit = admitted_fixture(owner);
+    let rows = entries();
+    let guest = SocketAddrV4::new(*rows[0].listener.ip(), rows[0].guest_port);
+    let station = |host: &str, port: u16| format!("prudp:/address={host};port={port};stream=10;sid=1;type=2");
+    let name = station("auth-lp1.example", guest.port());
+    assert_eq!(visit.auth_station_guest(owner, &name), Some(guest));
+    assert_eq!(visit.auth_station_guest(owner, &format!("{name};Uri=/auth")), Some(guest));
+    assert_eq!(visit.auth_station_guest(owner, &station(&guest.ip().to_string(), guest.port())), Some(guest));
+    assert!(visit.auth_station_guest(bound(ServiceId::EdenNso, 4), &name).is_none());
+    assert!(visit.auth_station_guest(owner, &format!("{name};Uri=/auth;port=101")).is_none());
+    for invalid in [station("foreign.example", guest.port()), station("secure.example", rows[1].guest_port),
+                    station("auth-lp1.example", rows[1].guest_port)] {
+        assert!(visit.auth_station_guest(owner, &invalid).is_none());
+    }
+    let marker = Ipv4Addr::from(1);
+    let marker_guest = SocketAddrV4::new(marker, guest.port());
+    assert!(visit.auth_station_guest(owner, &station(&marker.to_string(), guest.port())).is_none());
+    assert!(visit.stream_address(owner, &marker.to_string(), None).is_none());
+    assert!(visit.redirect(owner, Role::Auth, marker_guest).is_none());
+    assert!(visit.datagram(owner, marker_guest, false).is_none());
+}
