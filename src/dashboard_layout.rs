@@ -204,7 +204,7 @@ impl BannerMode {
         match self {
             Self::Nintendo => "Nintendo Online",
             Self::Private(label) => label,
-            Self::Pending => "Switching...",
+            Self::Pending => "Parking and switching...",
             Self::Refused => "Switch failed",
             Self::RestartForSwitch => "Restart Smash, then L3",
             Self::RecoveryClosed => "Save recovery failed",

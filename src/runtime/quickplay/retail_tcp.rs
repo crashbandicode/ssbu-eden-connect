@@ -10,6 +10,8 @@ pub(super) fn fixed_drained(bound: BoundService) -> bool {
     WEBSOCKETS.drained(bound) && fixed_tls::drained(bound)
 }
 
+pub(super) fn reap_clients() { park_io::reap_clients(); }
+
 pub(super) fn transport_workers_drained(bound: BoundService) -> bool {
     WEBSOCKETS.drained(bound) && park_io::native_connects_drained(bound)
 }
@@ -136,9 +138,9 @@ unsafe fn schedule_websocket(ctx: &mut InlineCtx) {
     let object = ctx.registers[20].x() as usize;
     if object == 0 { return; }
     let client = unsafe { ((object + 0x58) as *const usize).read() };
-    let Ok(ticket) = REGISTRY.register(bound, Handle::Client(client)) else { return };
-    if !WEBSOCKETS.schedule(object, bound) {
-        park_io::retire(ticket);
+    if !park_io::prepare_client(client, bound) { return; }
+    if !WEBSOCKETS.schedule(object, bound, client) {
+        park_io::finish_run(client);
         return;
     }
     ctx.registers[8].set_x(run_websocket as *const () as u64);
@@ -149,9 +151,8 @@ unsafe fn schedule_websocket(ctx: &mut InlineCtx) {
 unsafe fn websocket_started(ctx: &mut InlineCtx) {
     if ctx.registers[0].x() as u32 == 0 {
         let object = ctx.registers[20].x() as usize;
-        if let Some(key) = WEBSOCKETS.failed_start(object) {
-            let client = unsafe { ((object + 0x58) as *const usize).read() };
-            park_io::finish_unstarted(client, key);
+        if let Some(client) = WEBSOCKETS.failed_start(object) {
+            park_io::finish_run(client);
         }
     }
 }
@@ -171,12 +172,10 @@ unsafe extern "C" fn run_websocket(object: *mut u8) {
     };
     let client = unsafe { object.add(0x58).cast::<usize>().read() };
     let thread = unsafe { nn::os::GetCurrentThread() } as usize;
-    let mut claimed = None;
-    let ran = WEBSOCKETS.run(object as usize, thread, client,
+    let ran = WEBSOCKETS.run_and_finish(object as usize, thread, client,
         |key| {
             let Ok(Some(ticket)) = REGISTRY.lookup(Handle::Client(client)) else { return false };
-            claimed = (key == websockets::ServiceKey::new(ticket.owner())).then_some(ticket);
-            claimed.is_some() && live_owner().is_some_and(|owner| {
+            key == websockets::ServiceKey::new(ticket.owner()) && live_owner().is_some_and(|owner| {
                 key.live(service_scope(), Some(owner)) && REGISTRY.allows(owner)
             })
         },
@@ -190,8 +189,7 @@ unsafe extern "C" fn run_websocket(object: *mut u8) {
             }
             let original = unsafe { std::mem::transmute::<usize, WsRun>(retail.base + WS_RUN) };
             unsafe { original(object) };
-        });
-    if let Some(ticket) = claimed { park_io::finish_run(ticket); }
+        }, park_io::finish_run);
     if !ran { unsafe { reject_websocket(object) }; }
 }
 

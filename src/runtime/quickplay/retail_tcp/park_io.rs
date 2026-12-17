@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     imports,
-    relay::park_transport::{Handle, IoPermit, Ticket, REGISTRY},
+    relay::park_transport::{workers::{Completion, ConnectWorkers, WORKERS}, Handle, IoPermit, Ticket, REGISTRY},
 };
 use skyline::{hooks::InlineCtx, libc, nn, patching::Patch};
 use std::{
@@ -130,19 +130,10 @@ pub(super) fn install(base: usize) -> bool {
     true
 }
 
-#[derive(Clone, Copy)]
-struct NativeConnect {
-    device: usize,
-    fd: Ticket,
-    running: bool,
-}
-
-static NATIVE_CONNECTS: Mutex<[Option<NativeConnect>; 4]> = Mutex::new([None; 4]);
+static NATIVE_CONNECTS: ConnectWorkers = ConnectWorkers::new();
 
 pub(super) fn native_connects_drained(bound: BoundService) -> bool {
-    NATIVE_CONNECTS
-        .try_lock()
-        .is_ok_and(|jobs| jobs.iter().flatten().all(|job| job.fd.owner() != bound))
+    NATIVE_CONNECTS.drained(bound)
 }
 
 #[skyline::hook(offset = 0x1bdccc, inline)]
@@ -162,21 +153,9 @@ unsafe fn ssc_park_native_connect_schedule(ctx: &mut InlineCtx) {
     let Ok(_permit) = REGISTRY.io(ticket) else {
         return;
     };
-    let Ok(mut jobs) = NATIVE_CONNECTS.try_lock() else {
-        return;
-    };
-    if jobs.iter().flatten().any(|job| job.device == device) {
-        return;
+    if NATIVE_CONNECTS.schedule(device, ticket) {
+        ctx.registers[8].set_x(run_native_connect as *const () as u64);
     }
-    let Some(slot) = jobs.iter_mut().find(|slot| slot.is_none()) else {
-        return;
-    };
-    *slot = Some(NativeConnect {
-        device,
-        fd: ticket,
-        running: false,
-    });
-    ctx.registers[8].set_x(run_native_connect as *const () as u64);
 }
 
 #[skyline::hook(offset = 0x1bdcd8, inline)]
@@ -185,14 +164,7 @@ unsafe fn ssc_park_native_connect_started(ctx: &mut InlineCtx) {
         return;
     }
     let device = ctx.registers[19].x() as usize;
-    if let Ok(mut jobs) = NATIVE_CONNECTS.try_lock() {
-        if let Some(slot) = jobs
-            .iter_mut()
-            .find(|slot| slot.is_some_and(|job| job.device == device && !job.running))
-        {
-            *slot = None;
-        }
-    }
+    NATIVE_CONNECTS.failed_start(device);
 }
 
 unsafe extern "C" fn reject_native_connect(_: usize, _: usize) -> i32 {
@@ -203,21 +175,9 @@ unsafe extern "C" fn run_native_connect(_: usize, device: usize) -> i32 {
     let Some(retail) = RETAIL.get() else {
         return 107;
     };
-    let ticket = {
-        let Ok(mut jobs) = NATIVE_CONNECTS.try_lock() else {
-            return 107;
-        };
-        let Some(job) = jobs
-            .iter_mut()
-            .flatten()
-            .find(|job| job.device == device && !job.running)
-        else {
-            return 107;
-        };
-        job.running = true;
-        job.fd
-    };
-    let result = match ticket.handle() {
+    let Some(job) = NATIVE_CONNECTS.claim(device) else { return 107 };
+    let ticket = job.ticket;
+    match ticket.handle() {
         Handle::Fd(fd) if retail_udp::device_ticket(fd, device) == Some(ticket) => {
             let address = (device + 0x18) as *const libc::sockaddr_in;
             let result = unsafe { connect_owned(retail, service_scope(), ticket, fd, address, 16) };
@@ -228,70 +188,61 @@ unsafe extern "C" fn run_native_connect(_: usize, device: usize) -> i32 {
             }
         }
         _ => 107,
-    };
-    if let Ok(mut jobs) = NATIVE_CONNECTS.try_lock() {
-        if let Some(slot) = jobs.iter_mut().find(|slot| {
-            slot.is_some_and(|job| job.device == device && job.fd == ticket && job.running)
-        }) {
-            *slot = None;
-        }
     }
-    result
 }
 
 fn original(site: Site) -> usize {
     ORIGINALS.get().expect("qualified park imports")[site as usize]
 }
 
-pub(super) fn retire(ticket: Ticket) {
-    if let Ok(close) = REGISTRY.begin_close(ticket) {
-        close.finish(true);
-    }
-}
-
-// A WebSocket may publish a live cURL transport and return before a later
-// native send or destructor. Keep its concrete connectdata and exact tickets
-// until native easy cleanup. The original cURL calls are synchronous.
+// Reserve the client before starting its runnable. Its row outlives the
+// runnable when cURL has a transport, until native easy cleanup also returns.
 #[derive(Clone, Copy)]
 struct Curl {
     client: Ticket,
     connection: usize,
-    fd: Ticket,
+    fd: Option<Ticket>,
     closing: Option<(Ticket, usize, usize)>,
 }
 
-static CURLS: Mutex<[Option<Curl>; 4]> = Mutex::new([None; 4]);
+static CURLS: Mutex<[Option<Curl>; WORKERS]> = Mutex::new([None; WORKERS]);
+static CLIENT_ENDS: [Completion; WORKERS] = [const { Completion::new() }; WORKERS];
 
-pub(super) fn finish_unstarted(client: usize, key: super::websockets::ServiceKey) {
-    if let Ok(Some(ticket)) = REGISTRY.lookup(Handle::Client(client)) {
-        if key == super::websockets::ServiceKey::new(ticket.owner()) {
-            retire(ticket);
+fn reap(curls: &mut [Option<Curl>; WORKERS]) {
+    for (row, end) in curls.iter_mut().zip(&CLIENT_ENDS) {
+        if end.finished_client() {
+            if let Some(curl) = row.take() { REGISTRY.finished(curl.client); }
+            end.clear();
         }
     }
 }
 
-pub(super) fn finish_run(client: Ticket) {
-    if CURLS
-        .try_lock()
-        .is_ok_and(|curls| !curls.iter().flatten().any(|c| c.client == client))
-    {
-        retire(client);
-    }
+pub(super) fn prepare_client(client: usize, owner: BoundService) -> bool {
+    let Ok(mut curls) = CURLS.try_lock() else { return false };
+    reap(&mut curls);
+    if curls.iter().flatten().any(|c| c.client.handle() == Handle::Client(client)) { return false; }
+    let Some(i) = curls.iter().position(Option::is_none) else { return false };
+    if !CLIENT_ENDS[i].reserve(client) { return false; }
+    let Ok(ticket) = REGISTRY.register(owner, Handle::Client(client)) else {
+        CLIENT_ENDS[i].clear();
+        return false;
+    };
+    curls[i] = Some(Curl { client: ticket, connection: 0, fd: None, closing: None });
+    true
+}
+
+pub(super) fn reap_clients() {
+    if let Ok(mut curls) = CURLS.try_lock() { reap(&mut curls); }
+}
+
+pub(super) fn finish_run(client: usize) {
+    for end in &CLIENT_ENDS { if end.returned(client) { break; } }
+    reap_clients();
 }
 
 pub(super) fn finish_easy(client: usize) {
-    let Ok(mut curls) = CURLS.try_lock() else {
-        return;
-    };
-    let Some(index) = curls
-        .iter()
-        .position(|entry| entry.is_some_and(|c| c.client.handle() == Handle::Client(client)))
-    else {
-        return;
-    };
-    if let Some(curl) = curls[index].take() {
-        retire(curl.client);
-    }
+    for end in &CLIENT_ENDS { if end.cleaned(client) { break; } }
+    reap_clients();
 }
 
 pub(super) fn connect_fd(
@@ -302,37 +253,26 @@ pub(super) fn connect_fd(
     if connection == 0 {
         return Err(());
     }
+    let mut curls = CURLS.try_lock().map_err(|_| ())?;
+    if curls.iter().flatten().any(|c| c.client != parent && c.connection == connection) {
+        return Err(());
+    }
+    let (i, curl) = curls.iter_mut().enumerate()
+        .find_map(|(i, row)| row.as_mut().filter(|c| c.client == parent).map(|c| (i, c)))
+        .ok_or(())?;
+    if curl.connection != 0 && curl.connection != connection { return Err(()); }
+    let Handle::Client(client) = parent.handle() else { return Err(()) };
     let parent_permit = REGISTRY.io(parent).map_err(|_| ())?;
     let ticket = match REGISTRY.lookup(Handle::Fd(fd)).map_err(|_| ())? {
         Some(ticket) => ticket,
-        None => REGISTRY
-            .derive(&parent_permit, Handle::Fd(fd))
-            .map_err(|_| ())?,
+        None if curl.fd.is_none() => REGISTRY.derive(&parent_permit, Handle::Fd(fd)).map_err(|_| ())?,
+        None => return Err(()),
     };
-    let permit = REGISTRY.io_child(ticket, parent).map_err(|_| ())?;
-    let mut curls = CURLS.try_lock().map_err(|_| ())?;
-    if !curls
-        .iter()
-        .flatten()
-        .any(|c| c.client == parent && c.connection == connection && c.fd == ticket)
-    {
-        // A native alias cannot borrow a different parent's ticket.
-        if curls
-            .iter()
-            .flatten()
-            .any(|c| c.client == parent || c.connection == connection)
-        {
-            return Err(());
-        }
-        let slot = curls.iter_mut().find(|entry| entry.is_none()).ok_or(())?;
-        *slot = Some(Curl {
-            client: parent,
-            connection,
-            fd: ticket,
-            closing: None,
-        });
-    }
-    Ok(permit)
+    if curl.fd.is_some_and(|old| old != ticket) { return Err(()); }
+    CLIENT_ENDS[i].connected(client);
+    curl.connection = connection;
+    curl.fd = Some(ticket);
+    REGISTRY.io_child(ticket, parent).map_err(|_| ())
 }
 
 fn curl_connection(connection: usize) -> Result<Option<Curl>, ()> {
@@ -341,7 +281,7 @@ fn curl_connection(connection: usize) -> Result<Option<Curl>, ()> {
         .iter()
         .flatten()
         .copied()
-        .find(|c| c.connection == connection))
+        .find(|c| connection != 0 && c.connection == connection))
 }
 
 pub(super) fn unowned_connection(connection: usize, fd: i32) -> bool {
@@ -380,7 +320,7 @@ fn tls_connection(connection: usize) -> Result<Option<Curl>, ()> {
         .iter()
         .flatten()
         .copied()
-        .find(|c| matches!(connection.checked_sub(c.connection), Some(0x2a0 | 0x3c0))))
+        .find(|c| c.connection != 0 && matches!(connection.checked_sub(c.connection), Some(0x2a0 | 0x3c0))))
 }
 
 fn tls_io(
@@ -537,7 +477,7 @@ unsafe extern "C" fn context_create(context: *mut c_void, version: u32) -> u32 {
     if result == 0 {
         WEBSOCKETS.imported_context(thread(), context as usize);
     } else {
-        retire(ticket);
+        REGISTRY.finished(ticket);
     }
     result
 }
@@ -567,7 +507,7 @@ unsafe extern "C" fn connection_create(connection: *mut c_void, context: *mut c_
     if result == 0 {
         WEBSOCKETS.create_connection(thread(), context as usize, connection as usize);
     } else {
-        retire(ticket);
+        REGISTRY.finished(ticket);
     }
     result
 }
@@ -582,7 +522,7 @@ unsafe extern "C" fn connection_bind(connection: *mut c_void, fd: i32) -> u32 {
         return SSL_ERROR;
     };
     let (Some(ticket), Some(parent)) = (ticket, parent) else {
-        if ticket.is_none() && parent.is_none() {
+        if parent.is_none() && REGISTRY.unowned_tls_bind(connection as usize, fd) {
             return unsafe { call(connection, fd) };
         }
         return SSL_ERROR;
@@ -689,7 +629,7 @@ pub(super) fn note_close(fd: i32, connection: usize, frame: usize) {
     if let Some(curl) = curls
         .iter_mut()
         .flatten()
-        .find(|c| c.connection == connection)
+        .find(|c| connection != 0 && c.connection == connection)
     {
         curl.closing = Some((ticket, thread(), frame));
     }
@@ -782,7 +722,7 @@ fn context_cleanup_owner(row: usize) -> Option<Ticket> {
     curls
         .iter()
         .flatten()
-        .find(|c| matches!(row.checked_sub(c.connection), Some(0 | 0x120)))
+        .find(|c| c.connection != 0 && matches!(row.checked_sub(c.connection), Some(0 | 0x120)))
         .map(|c| c.client)
 }
 

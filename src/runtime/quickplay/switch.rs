@@ -161,23 +161,18 @@ impl Change {
             teardown::abandon_park(id);
             return Err(CLOSED);
         }
-        let change = Self { id, target, old };
-        drop(s);
-        super::park::seal(old)?;
-        Ok(Some(change))
+        Ok(Some(Self { id, target, old }))
     }
 
     pub(in crate::runtime) fn advance(&mut self) -> Result<Option<ServiceId>, &'static str> {
         if !worker().working(self.id) { return Err(CLOSED); }
-        if !super::park::seal(self.old)? { return Ok(None); }
-        if teardown::park_captured(self.id) {
+        // Sealing also revokes the editor's private Entry. Wait for the old
+        // manager to be captured before either sealing or aborting its sockets.
+        teardown::cut_captured(self.id, || {
+            if !super::park::seal(self.old)? { return Ok(false); }
             super::park::abort(self.old)?;
-            let empty = super::park::inventory(self.old).is_some_and(|i|
-                i.sends_sealed && i.sockets == 0 && i.tls == 0 && i.clients == 0);
-            if empty && super::park::drained(self.old) {
-                teardown::transport_empty(self.id);
-            }
-        }
+            Ok(super::park::drained(self.old))
+        })?;
         if !teardown::park_complete(self.id) { return Ok(None); }
         if self.old.service != ServiceId::Nintendo &&
             !teardown::release_parked_visit(self.old.generation.get()) {

@@ -367,24 +367,8 @@ impl<P: EntryProvider> Entry<P> {
 
     pub(super) fn owner(&self) -> u64 { self.key }
 
-    fn drained(&self) -> bool {
-        match self.provider {
-            Provider::Relay(_) => self.forward.as_ref().is_some_and(|f| f.drained())
-                && self.udp.as_ref().is_some_and(|f| f.drained()),
-            Provider::Companion(_) => retail_tcp::fixed_drained(self.bound) && retail_udp::fixed_drained(self.bound),
-        }
-    }
-
     pub(super) fn for_generation(&self, generation: u32) -> bool {
         self.key == P::PROFILE.key(generation) && preparing_service(self.key) == Some(self.bound)
-    }
-
-    fn leave_if_drained(&self) -> io::Result<()> {
-        if TEARDOWN.owner(Phase::Drained) == Some(self.bound.generation.get()) && self.drained()
-            && TEARDOWN.advance(self.bound.generation.get(), Phase::Drained, Phase::Leave) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        Ok(())
     }
 
     pub(super) fn service(&mut self, scratch: &mut [u8]) -> io::Result<Option<&'static str>> {
@@ -401,7 +385,6 @@ impl<P: EntryProvider> Entry<P> {
                     switch::publish_ready(key)?;
                     return Ok(Some(bound.service.descriptor().banner));
                 }
-                self.leave_if_drained()?;
                 return Ok(None);
             }
         };
@@ -457,15 +440,13 @@ impl<P: EntryProvider> Entry<P> {
                 })
             })?;
         }
-        self.leave_if_drained()?;
         Ok(None)
     }
 }
 
 impl<P: EntryProvider> Drop for Entry<P> {
     fn drop(&mut self) {
-        // On deliberate logout the old route still belongs to this lease while it
-        // sends LEAVE. Its worker withdraws the account before the join returns.
+        // Join the local lease worker before releasing the socket and save view.
         if let Some((lease, _)) = &mut self.transport { lease.stop(); }
         self.forward.take();
         self.udp.take();

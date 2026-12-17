@@ -272,6 +272,7 @@ impl<B: NexBackend> TcpForward<B> {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn drained(&self) -> bool {
         self.channels.iter().all(Option::is_none)
     }

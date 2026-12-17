@@ -82,7 +82,7 @@ impl Lease {
             stopped: AtomicBool::new(false),
             endpoint: outer.prepared_endpoint().ok_or(io::ErrorKind::NotConnected)?,
         });
-        Self::spawn(scope, start, |scope, incoming| Worker { scope, socket, outer, incoming, start })
+        Self::spawn(scope, start, |scope, incoming| Worker { scope, socket, outer, incoming })
     }
 
     pub(super) fn accepts_data(&self, endpoint: SocketAddrV4) -> bool {
@@ -115,7 +115,6 @@ impl Lease {
 }
 
 struct Worker {
-    start: Instant,
     scope: Arc<Scope>,
     socket: Arc<BoundUdp>,
     outer: NativeRelay<()>,
@@ -159,16 +158,6 @@ impl Protocol for Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        let key = self.scope.tag.session;
-        if super::TEARDOWN.owner(super::Phase::Leave).map(u64::from) == Some(key)
-            && preparing_service(key) == Some(self.scope.bound) {
-            let now = self.start.elapsed().as_millis() as u64;
-            if let Some((to, bytes)) = self.outer.take_leave(mode(key), now) {
-                if to == self.scope.endpoint && self.socket.write_packet(to, &bytes).is_ok() {
-                    super::TEARDOWN.advance(key as u32, super::Phase::Leave, super::Phase::Left);
-                }
-            }
-        }
         self.outer.close_outer();
         self.scope.revoke();
     }

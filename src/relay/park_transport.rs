@@ -8,6 +8,8 @@ use std::{
     },
 };
 
+pub(crate) mod workers;
+
 pub(crate) type ParkOwner = BoundService;
 #[cfg(target_os = "switch")]
 pub(crate) static REGISTRY: Registry = Registry::new();
@@ -105,6 +107,8 @@ pub(crate) struct Registry {
     in_flight: AtomicU64,
     managed_sockets: AtomicUsize,
     refs: [AtomicU32; SLOTS],
+    finished: [AtomicU32; SLOTS],
+    pending: AtomicU32,
     status: [AtomicU8; SLOTS],
 }
 
@@ -248,15 +252,44 @@ impl Registry {
             in_flight: AtomicU64::new(0),
             managed_sockets: AtomicUsize::new(0),
             refs: [const { AtomicU32::new(0) }; SLOTS],
+            finished: [const { AtomicU32::new(0) }; SLOTS],
+            pending: AtomicU32::new(0),
             status: [const { AtomicU8::new(CLOSED) }; SLOTS],
         }
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>, Error> {
-        self.state.try_lock().map_err(|e| match e {
+        let state = self.state.try_lock().map_err(|e| match e {
             TryLockError::WouldBlock => Error::Busy,
             TryLockError::Poisoned(_) => Error::Uncertain,
-        })
+        })?;
+        if self.pending.load(SeqCst) != 0 {
+            // The native owner has already finished these objects. Keep a busy
+            // incarnation counted until its last previously admitted use returns.
+            let mut busy = 0;
+            for i in indices(self.pending.swap(0, SeqCst)) {
+                if state.entries[i].serial == self.finished[i].load(SeqCst)
+                    && self.status[i].load(SeqCst) == OPEN
+                {
+                    if self.refs[i].load(SeqCst) == 0 {
+                        self.status[i].store(CLOSED, SeqCst);
+                    } else {
+                        busy |= 1 << i;
+                    }
+                }
+            }
+            if busy != 0 { self.pending.fetch_or(busy, SeqCst); }
+        }
+        Ok(state)
+    }
+
+    // For software clients and failed native constructors only. SDK close or
+    // destroy of a live native object still requires its successful return.
+    pub(crate) fn finished(&self, ticket: Ticket) {
+        debug_assert!(!matches!(ticket.handle, Handle::Fd(_)));
+        let i = usize::from(ticket.index);
+        self.finished[i].fetch_max(ticket.serial, SeqCst);
+        self.pending.fetch_or(1 << i, SeqCst);
     }
 
     pub(crate) fn owner(&self) -> Option<ParkOwner> {
@@ -366,6 +399,15 @@ impl Registry {
             .enumerate()
             .position(|(i, e)| e.handle == handle && self.status[i].load(SeqCst) != CLOSED)
             .map(|i| self.token(&s, owner, i)))
+    }
+
+    // The SDK can bind an untracked connection only to an untracked fd.
+    // Inspect both handles under one nonblocking registry reservation.
+    pub(crate) fn unowned_tls_bind(&self, connection: usize, fd: i32) -> bool {
+        let Ok(s) = self.lock() else { return false };
+        !s.entries.iter().enumerate().any(|(i, entry)|
+            self.status[i].load(SeqCst) != CLOSED
+                && (entry.handle == Handle::TlsConnection(connection) || entry.handle == Handle::Fd(fd)))
     }
 
     fn insert(
@@ -919,6 +961,26 @@ mod tests {
         close(&r, alias);
         close(&r, alias2);
         r.retire(v).unwrap();
+    }
+
+    #[test]
+    fn untracked_tls_cannot_bind_an_owned_or_parked_socket_alias() {
+        let r = Registry::new();
+        let owner = visit(ServiceId::Nintendo, 1);
+        r.activate(owner).unwrap();
+        let fd = r.register(owner, Handle::Fd(5)).unwrap();
+        let alias = r.alias(&r.io(fd).unwrap(), 6).unwrap();
+        let tls = r.register(owner, Handle::TlsConnection(100)).unwrap();
+        assert!(r.unowned_tls_bind(200, 9));
+        assert!(!r.unowned_tls_bind(100, 9));
+        assert!(!r.unowned_tls_bind(200, 5));
+        assert!(!r.unowned_tls_bind(200, 6));
+        r.seal(owner).unwrap();
+        assert!(!r.unowned_tls_bind(200, 6));
+        close(&r, alias);
+        close(&r, fd);
+        close(&r, tls);
+        assert!(r.unowned_tls_bind(100, 6));
     }
 
     #[test]

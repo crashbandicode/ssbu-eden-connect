@@ -113,6 +113,7 @@ pub(in crate::runtime) fn inventory(
     if super::HOOKS.get() != Some(&true) {
         return None;
     }
+    super::retail_tcp::reap_clients();
     REGISTRY.inventory(old).ok()
 }
 

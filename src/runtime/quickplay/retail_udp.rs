@@ -840,11 +840,6 @@ impl Forward {
         })
     }
 
-    pub(super) fn drained(&self) -> bool {
-        STATE.try_lock().is_ok_and(|state|
-            !state.slots.iter().flatten().any(|fd| fd.visit == self.publication.visit))
-    }
-
     pub(super) fn deliver(&mut self, route: Route, payload: &[u8]) {
         let visit = self.publication.visit;
         let Ok(state) = STATE.try_lock() else { return };

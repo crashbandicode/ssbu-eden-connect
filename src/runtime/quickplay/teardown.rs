@@ -178,7 +178,7 @@ pub(super) unsafe fn parked_native(manager: usize, base: usize, lower: usize, sy
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub(crate) enum Phase { Requested = 1, Running, Drained, Leave, Left, Failed, Recovering, TransportEmpty }
+pub(crate) enum Phase { Requested = 1, Running, Drained, Left = 5, Failed, Recovering, TransportEmpty, DrainedWithWorker }
 
 pub(crate) struct Transition(AtomicU64);
 
@@ -203,6 +203,23 @@ impl Transition {
 
     pub(super) fn advance(&self, key: u32, from: Phase, to: Phase) -> bool {
         self.0.compare_exchange(Self::word(key, from), Self::word(key, to), AcqRel, Acquire).is_ok()
+    }
+
+    fn cut_captured(&self, id: u32, cut: impl FnOnce() -> Result<bool, &'static str>) -> Result<(), &'static str> {
+        if self.owner(Phase::Running) == Some(id) && cut()? {
+            self.advance(id, Phase::Running, Phase::TransportEmpty);
+        }
+        Ok(())
+    }
+
+    fn claim_park_idle(&self, id: u32, untouched: impl FnOnce() -> bool) -> bool {
+        if self.advance(id, Phase::Drained, Phase::Left) { return true; }
+        if !self.advance(id, Phase::DrainedWithWorker, Phase::Left) { return false; }
+        // A late stock entry or endpoint publication invalidates the active-worker
+        // exception even when the native manager never changed dispatch stages.
+        if untouched() { return true; }
+        self.advance(id, Phase::Left, Phase::TransportEmpty);
+        false
     }
 
     // One explicit dashboard press may claim this Failed generation. Each
@@ -246,15 +263,24 @@ mod active {
     }
     pub(in crate::runtime::quickplay) fn park_requested() -> Option<u32> { PARK.owner(Requested) }
     pub(in crate::runtime::quickplay) fn manager_captured(id: u32) { PARK.advance(id, Requested, Running); }
-    pub(in crate::runtime::quickplay) fn park_captured(id: u32) -> bool { PARK.owner(Running) == Some(id) }
-    pub(in crate::runtime::quickplay) fn transport_empty(id: u32) { PARK.advance(id, Running, TransportEmpty); }
+    pub(in crate::runtime::quickplay) fn cut_captured(id: u32, cut: impl FnOnce() -> Result<bool, &'static str>) -> Result<(), &'static str> {
+        PARK.cut_captured(id, cut)
+    }
     pub(in crate::runtime::quickplay) fn park_transport_empty() -> Option<u32> { PARK.owner(TransportEmpty) }
     pub(in crate::runtime::quickplay) fn stage_changed_during_park() {
-        if let Some(id) = PARK.owner(Drained) { PARK.advance(id, Drained, TransportEmpty); }
+        for phase in [Drained, DrainedWithWorker] {
+            if let Some(id) = PARK.owner(phase) { PARK.advance(id, phase, TransportEmpty); }
+        }
     }
-    pub(in crate::runtime::quickplay) fn manager_parked(id: u32) { PARK.advance(id, TransportEmpty, Drained); }
-    pub(in crate::runtime::quickplay) fn park_complete(id: u32) -> bool { PARK.owner(Drained) == Some(id) }
-    pub(in crate::runtime::quickplay) fn claim_idle(id: u32) -> bool { PARK.advance(id, Drained, Left) }
+    pub(in crate::runtime::quickplay) fn manager_parked(id: u32, allowed_worker: bool) {
+        PARK.advance(id, TransportEmpty, if allowed_worker { DrainedWithWorker } else { Drained });
+    }
+    pub(in crate::runtime::quickplay) fn park_complete(id: u32) -> bool {
+        PARK.owner(Drained) == Some(id) || PARK.owner(DrainedWithWorker) == Some(id)
+    }
+    pub(in crate::runtime::quickplay) fn claim_idle(id: u32) -> bool {
+        PARK.claim_park_idle(id, || teardown_native::STOCK_HISTORY.frozen_none())
+    }
     pub(in crate::runtime::quickplay) fn resample_idle(id: u32) { PARK.advance(id, Left, TransportEmpty); }
     pub(in crate::runtime::quickplay) fn abandon_park(id: u32) {
         let _ = PARK.0.fetch_update(AcqRel, Acquire, |w| (w != 0 && w as u32 == id).then_some(0));
@@ -320,12 +346,7 @@ mod active {
     // joining the lease thread and withdrawing the visit's account.
     pub(in crate::runtime) fn retired(owner: u64) {
         let Ok(key) = u32::try_from(owner) else { return };
-        if STATE.owner(Left) == Some(key) {
-            let _ = NATIVE.compare_exchange(owner, 0, AcqRel, Acquire);
-            editor::close();
-            recovery_fd::forget(owner);
-            STATE.reset(key, Left);
-        } else if STATE.owner(Failed) == Some(key) && NATIVE.load(Acquire) == owner {
+        if STATE.owner(Failed) == Some(key) && NATIVE.load(Acquire) == owner {
             recovery_lease::withdrawn(key);
         }
     }
@@ -440,10 +461,14 @@ mod tests {
         let park = Transition::new();
         assert!(park.request(12, true));
         assert!(!park.advance(12, TransportEmpty, Drained));
+        park.cut_captured(12, || panic!("seal before capture")).unwrap();
         assert!(park.advance(12, Requested, Running));
+        park.cut_captured(11, || panic!("seal for stale request")).unwrap();
+        park.cut_captured(12, || Ok(false)).unwrap();
+        assert_eq!(park.owner(Running), Some(12));
         assert!(!park.advance(11, Running, TransportEmpty));
         assert!(!park.advance(12, TransportEmpty, Drained));
-        assert!(park.advance(12, Running, TransportEmpty));
+        park.cut_captured(12, || Ok(true)).unwrap();
         assert!(!park.advance(11, TransportEmpty, Drained));
         assert!(park.advance(12, TransportEmpty, Drained));
         // A retail stage publication invalidates an earlier idle sample.
@@ -454,6 +479,21 @@ mod tests {
         assert!(park.reset(12, Left));
         assert!(park.request(13, true));
         assert!(!park.advance(12, TransportEmpty, Drained));
+    }
+
+    #[test]
+    fn stock_publication_invalidates_a_sample_with_a_surviving_worker() {
+        let history = super::StockHistory::new();
+        history.freeze();
+        assert!(history.frozen_none());
+        let park = Transition::new();
+        assert!(park.request(12, true));
+        assert!(park.advance(12, Requested, Running));
+        park.cut_captured(12, || Ok(true)).unwrap();
+        assert!(park.advance(12, TransportEmpty, DrainedWithWorker));
+        history.publication(Some(super::StockEndpoint(1, 2, 3)));
+        assert!(!park.claim_park_idle(12, || history.frozen_none()));
+        assert_eq!(park.owner(TransportEmpty), Some(12));
     }
 
     #[test]

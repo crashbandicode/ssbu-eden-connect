@@ -52,12 +52,13 @@ impl WebSockets {
 
     // The native scheduler holds this object's guard across the callback store
     // and start result (+224070..+22444c). Different objects can reserve in parallel.
-    pub(super) fn schedule(&self, object: usize, bound: BoundService) -> bool {
-        if object == 0 || self.0.iter().any(|s| s.object.load(Acquire) & !1 == object) {
+    pub(super) fn schedule(&self, object: usize, bound: BoundService, client: usize) -> bool {
+        if object == 0 || client == 0 || self.0.iter().any(|s| s.object.load(Acquire) & !1 == object) {
             return false;
         }
         for slot in &self.0 {
             if slot.object.compare_exchange(0, object, AcqRel, Relaxed).is_ok() {
+                slot.client.store(client, Relaxed);
                 slot.key.store(ServiceKey::new(bound).0, Release);
                 return true;
             }
@@ -69,34 +70,42 @@ impl WebSockets {
         self.0.iter().all(|slot| slot.object.load(Acquire) == 0 || slot.key.load(Acquire) != bound.key())
     }
 
-    pub(super) fn failed_start(&self, object: usize) -> Option<ServiceKey> {
+    pub(super) fn failed_start(&self, object: usize) -> Option<usize> {
         if object == 0 { return None; }
         for slot in &self.0 {
             if slot.object.compare_exchange(object, object | 1, AcqRel, Relaxed).is_ok() {
-                let key = ServiceKey(slot.key.load(Acquire));
+                let client = slot.client.load(Acquire);
                 slot.object.store(0, Release);
-                return Some(key);
+                return Some(client);
             }
         }
         None
     }
 
-    pub(super) fn run(&self, object: usize, thread: usize, client: usize,
+    #[cfg(test)]
+    fn run(&self, object: usize, thread: usize, client: usize,
         live: impl FnOnce(ServiceKey) -> bool, original: impl FnOnce()) -> bool
+    {
+        self.run_and_finish(object, thread, client, live, original, |_| ())
+    }
+
+    pub(super) fn run_and_finish(&self, object: usize, thread: usize, client: usize,
+        live: impl FnOnce(ServiceKey) -> bool, original: impl FnOnce(), finished: impl FnOnce(usize)) -> bool
     {
         if object == 0 { return false; }
         let Some(slot) = self.0.iter().find(|s|
             s.object.compare_exchange(object, object | 1, AcqRel, Relaxed).is_ok()
         ) else { return false };
-        let valid = thread != 0 && client != 0 && live(ServiceKey(slot.key.load(Acquire)));
+        let captured = slot.client.load(Acquire);
+        let valid = thread != 0 && client == captured && live(ServiceKey(slot.key.load(Acquire)));
         if valid {
-            slot.client.store(client, Relaxed);
             slot.thread.store(thread, Release);
             original();
             slot.thread.store(0, Relaxed);
             slot.connection.store(0, Relaxed);
             slot.context.store(0, Relaxed);
         }
+        finished(captured);
         slot.object.store(0, Release);
         valid
     }
@@ -152,12 +161,12 @@ mod tests {
         let jobs = WebSockets::new();
         let old = bound(ServiceId::Internal, 7);
         let next = bound(ServiceId::Internal, 8);
-        assert!(jobs.schedule(0x20, old));
+        assert!(jobs.schedule(0x20, old, 80));
         assert!(jobs.run(0x20, 10, 80, |key| key.matches(ServiceScope::Private(old)), || {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     assert_eq!(jobs.failed_start(0x20), None);
-                    assert!(!jobs.schedule(0x20, next));
+                    assert!(!jobs.schedule(0x20, next, 80));
                     assert_eq!(jobs.current(11), None);
                 });
             });
@@ -165,7 +174,7 @@ mod tests {
             assert!(!jobs.current(10).unwrap().0.matches(ServiceScope::Private(next)));
         }));
         assert_eq!(jobs.current(10), None);
-        assert!(jobs.schedule(0x20, next));
+        assert!(jobs.schedule(0x20, next, 81));
         assert!(jobs.run(0x20, 10, 81, |key| key.matches(ServiceScope::Private(next)),
             || assert_eq!(jobs.current(10), Some((ServiceKey::new(next), 81)))));
     }
@@ -175,9 +184,9 @@ mod tests {
         let jobs = WebSockets::new();
         let old = bound(ServiceId::Internal, 7);
         let other = ServiceScope::Private(bound(ServiceId::OpenSmash, 7));
-        assert!(jobs.schedule(8, old));
+        assert!(jobs.schedule(8, old, 80));
         assert!(!jobs.run(8, 10, 80, |key| key.matches(other), || panic!("stale runnable started")));
-        assert!(jobs.schedule(8, old));
+        assert!(jobs.schedule(8, old, 80));
         assert!(jobs.run(8, 10, 80, |key| key.matches(ServiceScope::Private(old)), || {
             let (owner, _) = jobs.current(10).unwrap();
             assert!(owner.matches(ServiceScope::Private(old)));
@@ -191,7 +200,7 @@ mod tests {
         let jobs = WebSockets::new();
         let visit = bound(ServiceId::EdenNso, 3);
         assert!(ServiceKey::new(visit).fixed());
-        assert!(jobs.schedule(8, visit));
+        assert!(jobs.schedule(8, visit, 80));
         assert!(!jobs.drained(visit));
         assert!(jobs.run(8, 10, 80, |key| key.matches(ServiceScope::Private(visit)), || {
             assert_eq!(jobs.object(10), Some(8));
@@ -213,15 +222,15 @@ mod tests {
         let jobs = WebSockets::new();
         let first = bound(ServiceId::Internal, 1);
         let second = bound(ServiceId::Internal, 2);
-        assert!(!jobs.schedule(0, first));
-        for object in [8, 16, 24, 32] { assert!(jobs.schedule(object, first)); }
-        assert!(!jobs.schedule(40, first));
-        assert_eq!(jobs.failed_start(16), Some(ServiceKey::new(first)));
-        assert!(!jobs.schedule(24, second));
-        assert!(jobs.schedule(40, second));
+        assert!(!jobs.schedule(0, first, 80));
+        for object in [8, 16, 24, 32] { assert!(jobs.schedule(object, first, 80)); }
+        assert!(!jobs.schedule(40, first, 80));
+        assert_eq!(jobs.failed_start(16), Some(80));
+        assert!(!jobs.schedule(24, second, 80));
+        assert!(jobs.schedule(40, second, 80));
         assert!(!jobs.run(16, 10, 80, |key| key.matches(ServiceScope::Private(first)), || panic!("failed start ran")));
         assert!(!jobs.run(8, 10, 80, |key| key.matches(ServiceScope::Private(second)), || panic!("stale job ran")));
-        assert!(jobs.schedule(8, second));
+        assert!(jobs.schedule(8, second, 80));
         for object in [8, 24, 32, 40] {
             let expected = if object == 8 || object == 40 { second } else { first };
             assert!(jobs.run(object, 10, 80, |key| key.matches(ServiceScope::Private(expected)),
@@ -234,12 +243,12 @@ mod tests {
         let jobs = WebSockets::new();
         let old = bound(ServiceId::Nintendo, 1);
         let new = bound(ServiceId::Nintendo, 2);
-        assert!(jobs.schedule(8, old));
+        assert!(jobs.schedule(8, old, 80));
         assert!(!jobs.drained(old));
         assert!(!jobs.run(8, 10, 80, |key| key.live(ServiceScope::Stock, Some(new)),
             || panic!("old stock work ran for a new generation")));
         assert!(jobs.drained(old));
-        assert!(jobs.schedule(8, new));
+        assert!(jobs.schedule(8, new, 80));
         assert!(jobs.run(8, 10, 80, |key| key.live(ServiceScope::Stock, Some(new)), || {
             let (key, _) = jobs.current(10).unwrap();
             assert!(!jobs.drained(new));
@@ -253,12 +262,12 @@ mod tests {
         let jobs = WebSockets::new();
         let old = bound(ServiceId::Nintendo, 1);
         let next = bound(ServiceId::Nintendo, 2);
-        assert!(jobs.schedule(8, old));
+        assert!(jobs.schedule(8, old, 80));
         assert!(!jobs.drained(old));
         assert!(!jobs.run(8, 10, 80, |key| key.live(ServiceScope::Stock, None),
             || panic!("worker ran while the registry had no owner")));
         assert!(jobs.drained(old));
-        assert!(jobs.schedule(8, next));
+        assert!(jobs.schedule(8, next, 80));
         assert!(!jobs.run(8, 10, 80, |key| key.live(ServiceScope::Stock, Some(old)),
             || panic!("worker ran with a stale owner")));
     }

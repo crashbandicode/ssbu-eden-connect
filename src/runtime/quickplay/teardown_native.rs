@@ -155,7 +155,9 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
                 && STOCK_HISTORY.frozen_none();
             let sealed_empty = teardown::park_transport_empty() == Some(id);
             if same() && parked_native(manager, base, lower, system, mesh, sealed_empty, untouched) {
-                teardown::manager_parked(id);
+                // Keep the history witness live through the claim whenever the
+                // sample allowed a worker, including if that worker exited meanwhile.
+                teardown::manager_parked(id, untouched);
             }
         }
     }
