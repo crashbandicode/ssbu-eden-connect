@@ -649,7 +649,8 @@ mod tests {
 
     #[test]
     fn sticky_markers_refuse_even_with_no_reference_tuple() {
-        for mark in [super::StockHistory::opened, |h| h.online_activity(1)] {
+        let markers: [fn(&super::StockHistory); 2] = [super::StockHistory::opened, |h| h.online_activity(1)];
+        for mark in markers {
             let history = super::StockHistory::new();
             history.freeze();
             mark(&history);
