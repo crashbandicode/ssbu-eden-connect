@@ -62,6 +62,9 @@ impl Descriptor {
     const fn native(id: ServiceId, banner: &'static str, token: &'static str) -> Self {
         Self { id, banner, token, solo: true, battle_arenas: true, rating: true, local_rooms: false }
     }
+
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn token(&self) -> &'static str { self.token }
 }
 
 // Credentials and settings are resolved by the selected service's worker only.
