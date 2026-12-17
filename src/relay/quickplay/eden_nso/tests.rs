@@ -324,6 +324,36 @@ fn secure_handoff_rechecks_the_effective_role_before_even_a_valid_url_can_connec
 }
 
 #[test]
+fn curl_resolves_only_the_published_tuple_on_the_owner_thread() {
+    let owner = bound(ServiceId::EdenNso, 5);
+    let visit = admitted_fixture(owner);
+    let rows = entries();
+    let auth = SocketAddrV4::new(*rows[0].listener.ip(), rows[0].guest_port);
+    let secure = SocketAddrV4::new(*rows[1].listener.ip(), rows[1].guest_port);
+    // Nothing published yet: even the owner thread refuses.
+    assert!(visit.curl_owner_ip(owner, true, true, "auth-lp1.example", auth.port()).is_none());
+    visit.station_handoff(owner, Role::Auth, Some(auth));
+    // Owner thread, current generation, exact Auth name and guest port.
+    assert_eq!(visit.curl_owner_ip(owner, true, true, "auth-lp1.example", auth.port()), Some(*auth.ip()));
+    // Worker thread (no owner) refuses the same tuple.
+    assert!(visit.curl_owner_ip(owner, false, true, "auth-lp1.example", auth.port()).is_none());
+    // Stale or unpublished generation, or a different visit, refuses.
+    assert!(visit.curl_owner_ip(owner, true, false, "auth-lp1.example", auth.port()).is_none());
+    assert!(visit.curl_owner_ip(bound(ServiceId::EdenNso, 6), true, true, "auth-lp1.example", auth.port()).is_none());
+    // Mismatched hostname or port refuses.
+    for (host, port) in [("foreign.example", auth.port()), ("auth-lp1.example", secure.port()),
+                         ("auth-lp1.example", 443), ("secure.example", secure.port()),
+                         ("nat1.example", rows[2].guest_port), ("", auth.port())] {
+        assert!(visit.curl_owner_ip(owner, true, true, host, port).is_none(), "{host}:{port}");
+    }
+    // After the Secure handoff only the Secure tuple resolves.
+    visit.station_handoff(owner, Role::Secure, Some(secure));
+    assert_eq!(visit.curl_owner_ip(owner, true, true, "secure.example", secure.port()), Some(*secure.ip()));
+    assert!(visit.curl_owner_ip(owner, true, true, "auth-lp1.example", auth.port()).is_none());
+    assert!(visit.curl_owner_ip(owner, false, true, "secure.example", secure.port()).is_none());
+}
+
+#[test]
 fn serialized_auth_station_selects_only_the_current_auth_tuple() {
     let owner = bound(ServiceId::EdenNso, 3);
     let visit = admitted_fixture(owner);

@@ -351,6 +351,19 @@ impl Admitted {
         }).map(|entry| *entry.listener.ip())
     }
 
+    /// curl's numeric fast path. Only the validated WebSocket thread of this
+    /// visit (`owner`) with its published station generation may resolve, and
+    /// only the exact published Auth or Secure name and guest port. A worker
+    /// thread has no owner and refuses.
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn curl_owner_ip(
+        &self, current: BoundService, owner: bool, published: bool, host: &str, port: u16,
+    ) -> Option<Ipv4Addr> {
+        if !owner || !published { return None; }
+        let ip = self.stream_address(current, host, Some(port))?;
+        self.station_listener(current, SocketAddrV4::new(ip, port)).map(|_| ip)
+    }
+
     /// Input is a numeric tuple from the game's fd. Reverse translation returns
     /// the guest tuple corresponding to the actual UDP source.
     pub fn datagram(&self, current: BoundService, address: SocketAddrV4, inbound: bool) -> Option<SocketAddrV4> {

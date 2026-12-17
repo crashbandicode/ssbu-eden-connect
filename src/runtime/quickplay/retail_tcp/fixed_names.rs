@@ -116,27 +116,43 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
     ctx.registers[0].set_x(u64::from(ip.is_some()));
 }
 
-#[skyline::hook(offset = 0x6574, inline)]
-unsafe fn curl_ip(ctx: &mut InlineCtx) {
+// Both callers of the numeric parser Main+0x6690 hold the host in x20 and the
+// requested port in w19 across the call, and test w0 next. A refusal leaves
+// w0 = 0. Only the validated WebSocket thread resolves, and only the exact
+// published station tuple of its current visit generation.
+unsafe fn curl_owner_ip(ctx: &mut InlineCtx, output_below_fp: usize) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     let Some(bound) = selected() else { return };
     ctx.registers[0].set_x(0);
-    let Some((owner, _)) = current_websocket() else {
-        return;
-    };
-    if !owner.matches(ServiceScope::Private(bound)) {
-        return;
-    }
-    let Ok(port) = u16::try_from(ctx.registers[19].x() as u32) else {
-        return;
-    };
-    let Some(ip) = (unsafe { mapped(bound, ctx.registers[20].x() as usize, Some(port)) }) else {
-        return;
-    };
-    // Main+0x6550 sets fp=sp+0x30. +0x6564 passes sp+8 for the IPv4.
-    let target = (ctx.registers[29].x() as *mut u8).wrapping_sub(0x28);
+    let owner = current_websocket()
+        .is_some_and(|(key, _)| key.fixed() && key.matches(ServiceScope::Private(bound)));
+    if !owner { return; }
+    let Ok(port) = u16::try_from(ctx.registers[19].x() as u32) else { return };
+    let host = ctx.registers[20].x() as usize;
+    if host == 0 { return; }
+    // The caller has already passed this live native C string to the parser.
+    let Some(text) = unsafe { CStr::from_ptr(host as *const _) }.to_str().ok() else { return };
+    let Some(ip) = account::with_companion(bound, |visit| {
+        visit.curl_owner_ip(bound, owner, current_station(bound), text, port)
+    }) else { return };
+    let target = (ctx.registers[29].x() as *mut u8).wrapping_sub(output_below_fp);
     unsafe { target.cast::<[u8; 4]>().write_unaligned(ip.octets()) };
     ctx.registers[0].set_x(1);
+}
+
+// The threaded resolver's parent, on the thread that called curl perform.
+// Main+0x4b98 sets fp=sp+0x50; +0x4ba8 passes sp+8 for the IPv4. Resolving here
+// keeps the request off the unowned worker queued at +0x4bdc.
+#[skyline::hook(offset = 0x4bbc, inline)]
+unsafe fn curl_parent_ip(ctx: &mut InlineCtx) {
+    unsafe { curl_owner_ip(ctx, 0x48) };
+}
+
+// The resolver worker (+0x4e50), or the parent's synchronous fallback (+0x4d8c).
+// Main+0x6550 sets fp=sp+0x30. +0x6564 passes sp+8 for the IPv4.
+#[skyline::hook(offset = 0x6574, inline)]
+unsafe fn curl_ip(ctx: &mut InlineCtx) {
+    unsafe { curl_owner_ip(ctx, 0x28) };
 }
 
 static READY: OnceLock<bool> = OnceLock::new();
@@ -161,6 +177,7 @@ pub(super) fn install() -> bool {
             (0x23ef04, 0x11065f3e),
             (0x1bed38, 0x7d2d6922),
             (0x6574, 0x6e90acad),
+            (0x4bbc, 0x3c68e41c),
             (0x224604, 0xc4dbcb54),
             (0x224614, 0x10fcbb63),
             (0x225d30, 0xb04e03dc),
@@ -193,7 +210,7 @@ pub(super) fn install() -> bool {
         if !super::fixed_tls::install(base) {
             return false;
         }
-        skyline::install_hooks!(station_ip, curl_ip, auth_station, secure_station);
+        skyline::install_hooks!(station_ip, curl_ip, curl_parent_ip, auth_station, secure_station);
         true
     })
 }
