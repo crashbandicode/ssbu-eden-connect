@@ -176,6 +176,23 @@ pub(super) unsafe fn parked_native(manager: usize, base: usize, lower: usize, sy
     }
 }
 
+// A visit that entered Online and came back leaves the game's job worker and
+// its thread alive at Main. The game removes them itself at the end of its
+// logout step, under these conditions: no job, connected clear, lower layer
+// idle. True only when every park check holds and the one thing left is that
+// worker, so the same removal can run without a logout. An unopened visit
+// keeps its worker under `parked_native` and is never removable here.
+pub(super) unsafe fn removable_worker(manager: usize, base: usize, lower: usize, system: usize,
+                                      mesh: usize, sealed_empty: bool, native_unopened: bool) -> bool {
+    if !sealed_empty || native_unopened || manager == 0 || lower == 0 || system == 0 || mesh != 0 {
+        return false;
+    }
+    unsafe {
+        idle(manager, base) && field::<u8>(manager, CONNECTED) == 0 && lower_idle(lower)
+            && field::<u8>(system, 1) == 1 && field::<usize>(system, 0x30) != 0
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum Phase { Requested = 1, Running, Drained, Left = 5, Failed, Recovering, TransportEmpty, DrainedWithWorker }
@@ -478,6 +495,67 @@ mod tests {
             lower.0[at] = 1;
             assert!(!check(&manager, &lower, &system, 0));
             lower.0[at] = 0;
+        }
+    }
+
+    #[test]
+    fn the_worker_is_removable_only_when_it_is_the_one_thing_the_park_still_waits_for() {
+        use super::{parked_native, removable_worker, CONNECTED, IDLE_HANDLER, INDEX, JOB, QUEUE, STAGE};
+        #[repr(align(8))]
+        struct Object([u8; 0x248]);
+        let base = 0x1000;
+        let mut manager = Object([0; 0x248]);
+        let mut system = Object([0; 0x248]);
+        let mut lower = Object([0; 0x248]);
+        manager.0[0x18..0x20].copy_from_slice(&(base + IDLE_HANDLER).to_ne_bytes());
+        system.0[1] = 1;
+        system.0[0x30] = 8;
+        let args = |m: &Object, l: &Object, s: &Object| (m.0.as_ptr() as usize, l.0.as_ptr() as usize, s.0.as_ptr() as usize);
+        let removable = |m: &Object, l: &Object, s: &Object, mesh, sealed, unopened| unsafe {
+            let (m, l, s) = args(m, l, s);
+            removable_worker(m, base, l, s, mesh, sealed, unopened)
+        };
+        let parked = |m: &Object, l: &Object, s: &Object, unopened| unsafe {
+            let (m, l, s) = args(m, l, s);
+            parked_native(m, base, l, s, 0, true, unopened)
+        };
+        // An entered visit, sealed and drained, everything idle, worker present.
+        assert!(removable(&manager, &lower, &system, 0, true, false));
+        assert!(!parked(&manager, &lower, &system, false));
+        // Not before the transport is sealed empty, not with a mesh, not for an unopened visit
+        // (that one parks with its worker, as before).
+        assert!(!removable(&manager, &lower, &system, 0, false, false));
+        assert!(!removable(&manager, &lower, &system, 1, true, false));
+        assert!(!removable(&manager, &lower, &system, 0, true, true));
+        assert!(parked(&manager, &lower, &system, true));
+        // Any manager activity, the connected flag, or a busy lower layer forbids it.
+        for at in [STAGE, INDEX, JOB, QUEUE, CONNECTED, 0x224, 0x20, 0x28, 0x30] {
+            manager.0[at] = 1;
+            assert!(!removable(&manager, &lower, &system, 0, true, false), "manager {at:#x}");
+            manager.0[at] = 0;
+        }
+        manager.0[0x18] ^= 1;
+        assert!(!removable(&manager, &lower, &system, 0, true, false));
+        manager.0[0x18] ^= 1;
+        for at in [0x30, 0x60, 0x70, 0x74] {
+            lower.0[at] = 1;
+            assert!(!removable(&manager, &lower, &system, 0, true, false), "lower {at:#x}");
+            lower.0[at] = 0;
+        }
+        // Worker already gone, not marked ready, or an unknown ready value: nothing to remove.
+        for (ready, worker) in [(0u8, 0u8), (0, 8), (1, 0), (2, 8)] {
+            system.0[1] = ready;
+            system.0[0x30] = worker;
+            assert!(!removable(&manager, &lower, &system, 0, true, false), "{ready} {worker}");
+        }
+        // After the removal the fields read "no worker" and the unchanged park rule passes.
+        system.0[1] = 0;
+        system.0[0x30] = 0;
+        assert!(parked(&manager, &lower, &system, false));
+        for null in 0..3 {
+            let (m, l, s) = args(&manager, &lower, &system);
+            let (m, l, s) = (if null == 0 { 0 } else { m }, if null == 1 { 0 } else { l }, if null == 2 { 0 } else { s });
+            assert!(!unsafe { removable_worker(m, base, l, s, 0, true, false) });
         }
     }
 

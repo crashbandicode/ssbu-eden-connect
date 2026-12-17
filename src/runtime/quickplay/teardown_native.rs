@@ -1,5 +1,5 @@
 //! Observe the retiring native manager on its own tick. Only the editor cuts transports.
-use super::teardown::{self, field, parked_native, retired_native, IDLE_HANDLER, STAGE};
+use super::teardown::{self, field, parked_native, removable_worker, retired_native, IDLE_HANDLER, STAGE};
 use skyline::hooks::{getRegionAddress, InlineCtx, Region};
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 
@@ -14,6 +14,9 @@ const PRUDP_ENDPOINT: usize = 0x4f57c68;
 const OWNER_VTABLE: usize = 0x5083000;
 const LOGOUT_HANDLER: usize = 0x16818c0;
 const NET_SYSTEM: usize = 0x533a0a0;
+// Stops and joins the "NetSystem" thread, frees the worker and clears both
+// NetSystem fields. x0 is the Online owner. Retail calls it from this tick.
+const REMOVE_WORKER: usize = 0x1680ef0;
 const MESH_GOT: usize = 0x52a4df0;
 const MESH_SLOT: usize = 0x52adfc0;
 
@@ -153,6 +156,15 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
             // is sealed and positively drained. It rechecks ownership before attach.
             let untouched = super::park::unopened_native();
             let sealed_empty = teardown::park_transport_empty() == Some(id);
+            // An entered visit leaves the game's job worker behind at Main. Remove it
+            // with the game's own routine, on this same tick thread and under the
+            // conditions the game calls it with. No logout is submitted. The routine
+            // returns at once if the worker is gone; the park check below then reads
+            // the fields again.
+            if same() && removable_worker(manager, base, lower, system, mesh, sealed_empty, untouched) {
+                let remove: unsafe extern "C" fn(usize) = std::mem::transmute(base + REMOVE_WORKER);
+                remove(owner);
+            }
             if same() && parked_native(manager, base, lower, system, mesh, sealed_empty, untouched) {
                 // Keep the history witness live through the claim whenever the
                 // sample allowed a worker, including if that worker exited meanwhile.
@@ -243,6 +255,11 @@ const WINDOWS: &[(u32, u32)] = &[
     (0x22d2e5c, 0xec3f1e83), // Stage callback dispatch
     (IDLE_HANDLER as u32, 0xa3b8324e),
     (0x16818d8, 0xc719e72d), // Native connected clear
+    // The game's worker removal, entry through its two clears.
+    (REMOVE_WORKER as u32, 0x4daa0f07),
+    (0x1680f30, 0xe7c2a0ae),
+    (0x1680f70, 0x26e75b30),
+    (0x1680fb0, 0xa190634a),
     (0x1680fd0, 0x9d878308), // NetSystem worker and active clear
     (0x190270, 0x33b15888),
 ];
