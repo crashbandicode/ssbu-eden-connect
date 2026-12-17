@@ -174,7 +174,7 @@ pub(super) fn native_ready_for(profile: NativeProfile) -> bool {
 pub(super) fn main_transition(sequence: u32) {
     // The native transaction owns its old route across scene notifications.
     let owner = NATIVE.load(Ordering::Acquire);
-    if TEARDOWN.draining() || teardown_native::owns_secure_session(owner) { return; }
+    if TEARDOWN.draining() || teardown::back_owner().map(u64::from) == Some(owner) || teardown_native::owns_secure_session(owner) { return; }
     if owner == 0 || sequence >> 24 != 7 {
         NATIVE.store(0, Ordering::Release);
         revoke();
@@ -373,13 +373,6 @@ impl<P: EntryProvider> Entry<P> {
                 && self.udp.as_ref().is_some_and(|f| f.drained()),
             Provider::Companion(_) => retail_tcp::fixed_drained(self.bound) && retail_udp::fixed_drained(self.bound),
         }
-    }
-
-    pub(super) fn leave_unentered(&self) -> bool {
-        NATIVE.load(Ordering::Acquire) == 0 && READY.load(Ordering::Acquire) == self.key
-            && preparing_service(self.key) == Some(self.bound)
-            && self.drained()
-            && TEARDOWN.leave_unentered(self.bound.generation.get())
     }
 
     pub(super) fn for_generation(&self, generation: u32) -> bool {

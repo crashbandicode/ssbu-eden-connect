@@ -323,10 +323,6 @@ impl Editor {
             }
         }
         if let Some(change) = &mut self.switching {
-            if change.working() && self.online.as_ref().is_some_and(|old| old.leave_unentered()) {
-                let key = self.online.take().unwrap().owner();
-                super::quickplay::teardown::retired(key);
-            }
             match change.advance() {
                 Ok(None) => return,
                 Ok(Some(id)) => {

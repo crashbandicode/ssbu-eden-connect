@@ -35,7 +35,7 @@ fn observe(s: &mut Request) {
     if let Some((id, old)) = s.expire(super::super::dashboard::tick(), &CLOCK) {
         match old {
             Phase::Queued => editor::REQUEST.withdraw(id, editor::Action::NextService),
-            Phase::Working => teardown::abandon_stock(id),
+            Phase::Working => teardown::abandon_park(id),
             Phase::Opening(generation) => {
                 super::rejected(generation);
                 OPENING.store(0, Release);
@@ -77,7 +77,7 @@ pub(in crate::runtime) fn request() -> bool {
     if super::interrupted_boot()
         || !local_scene::main_menu()
         || editor::pending_transition()
-        || NATIVE.load(Acquire) != 0 && TEARDOWN.owner(super::Phase::Failed).is_none()
+        || !teardown::switchable_at_main()
     {
         return false;
     }
@@ -115,19 +115,10 @@ pub(super) fn publish_ready(key: u64) -> io::Result<()> {
     Ok(())
 }
 
-// The parent native observer asks for submission when it cannot certify idle.
-// A switch cannot authorize that native logout. The integrated loss observer
-// completes the same request from local idle on the manager's own context.
-pub(super) fn start_stock(id: u32, _submit_logout: impl FnOnce() -> bool) -> bool {
-    teardown::abandon_stock(id);
-    false
-}
-
 pub(in crate::runtime) struct Change {
     pub(in crate::runtime) id: u32,
     target: ServiceId,
     old: super::BoundService,
-    stock_exit: bool,
 }
 
 impl Change {
@@ -138,7 +129,7 @@ impl Change {
         {
             return Err(CLOSED);
         }
-        if TEARDOWN.busy() && !teardown::recover_on_selection() {
+        if TEARDOWN.busy() && teardown::back_owner().is_none() && !teardown::recover_on_selection() {
             return Err("Previous Online visit has not retired");
         }
         let from = destination().ok_or("Previous private save has not retired")?;
@@ -164,30 +155,33 @@ impl Change {
         }
         let old = super::park::owner().filter(|old| old.service == from)
             .ok_or("Online transport ownership unknown")?;
-        let stock_exit = from == ServiceId::Nintendo;
         s.arm(id, super::super::dashboard::tick(), &CLOCK, target, &PRIVATE_BOOT,
-            || super::park::seal(old).is_ok() && (!stock_exit || teardown::request_stock(id)))?;
+            || teardown::request_park(id))?;
         if !s.commit(id, Step::Park, super::super::dashboard::tick(), &CLOCK) {
-            teardown::abandon_stock(id);
+            teardown::abandon_park(id);
             return Err(CLOSED);
         }
-        Ok(Some(Self { id, target, old, stock_exit }))
-    }
-
-    pub(in crate::runtime) fn working(&self) -> bool {
-        worker().working(self.id)
+        let change = Self { id, target, old };
+        drop(s);
+        super::park::seal(old)?;
+        Ok(Some(change))
     }
 
     pub(in crate::runtime) fn advance(&mut self) -> Result<Option<ServiceId>, &'static str> {
+        if !worker().working(self.id) { return Err(CLOSED); }
         if !super::park::seal(self.old)? { return Ok(None); }
-        super::park::abort(self.old)?;
-        if self.stock_exit {
-            // Only the old native owner can certify idle, including after UI timeout.
-            let Some(ok) = teardown::take_stock_result(self.id) else { return Ok(None) };
-            self.stock_exit = false;
-            if !ok {
-                return Err("Native Online service did not park");
+        if teardown::park_captured(self.id) {
+            super::park::abort(self.old)?;
+            let empty = super::park::inventory(self.old).is_some_and(|i|
+                i.sends_sealed && i.sockets == 0 && i.tls == 0 && i.clients == 0);
+            if empty && super::park::drained(self.old) {
+                teardown::transport_empty(self.id);
             }
+        }
+        if !teardown::park_complete(self.id) { return Ok(None); }
+        if self.old.service != ServiceId::Nintendo &&
+            !teardown::release_parked_visit(self.old.generation.get()) {
+            return Err(CLOSED);
         }
         let mut s = worker();
         if !s.working(self.id) {
@@ -206,7 +200,11 @@ impl Change {
         }
         // No allocation or I/O here. Request ownership and route publication
         // remain one decision with respect to expiry on the UI.
-        if !super::park::retire(self.old) { return Ok(None); }
+        if !teardown::claim_idle(self.id) { return Ok(None); }
+        if !super::park::retire(self.old) {
+            teardown::resample_idle(self.id);
+            return Ok(None);
+        }
         if self.target == ServiceId::Nintendo {
             if !CLOCK.finish(super::super::dashboard::tick()) { return Err(CLOSED); }
             let generation = self.id.checked_add(1).and_then(std::num::NonZeroU32::new).ok_or(CLOSED)?;
@@ -239,4 +237,9 @@ impl Change {
         }
         Ok(Some(self.target))
     }
+}
+
+
+impl Drop for Change {
+    fn drop(&mut self) { teardown::abandon_park(self.id); }
 }
