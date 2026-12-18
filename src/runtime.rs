@@ -509,6 +509,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut ingress=crate::incoming::Producer::default();
     let mut counts = [0u64;2];
     let mut losses = [0u64;4];
+    let mut rating_seen = 0u64;
     let mut report_at=Instant::now();
     let mut idle_report=None;
     let mut mode_provider=mode_provider::Provider::default();
@@ -521,6 +522,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         }
         editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host));
         flush_socket_errors();
+        if let Some(line) = quickplay::rating_write_line(&mut rating_seen) { event(&line); }
         if session.is_none(){
             game::actions::discard_idle(&mut actions);
             let visit=game::visit();
