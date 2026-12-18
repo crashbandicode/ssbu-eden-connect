@@ -68,13 +68,15 @@ pub enum Literals {
     /// link-local (169.254/16) literals. Listeners and matched peers must be
     /// private, so no other literal can be reached through a socket fence.
     Private,
-    /// Keep the game's result for every literal.
+    /// Keep the game's result for every literal, as the stock title does.
     Any,
 }
 
-/// The one switch for the rule above. A conversion is not a connection:
+/// The one switch for the rule above. The operator chose `Any` on 2026-12-18
+/// (docs/DECISIONS.md): refusing literals was the name resolver's default
+/// branch, never a recorded restriction. A conversion is not a connection:
 /// Connect, the curl connect, SendTo and both resolvers decide on their own.
-pub const STATION_LITERALS: Literals = Literals::Private;
+pub const STATION_LITERALS: Literals = Literals::Any;
 
 impl Literals {
     pub fn keeps(self, literal: Ipv4Addr) -> bool {

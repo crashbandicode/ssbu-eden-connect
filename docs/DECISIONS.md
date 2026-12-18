@@ -15,3 +15,7 @@ The room protocol carries ordinary LDN networks. After its host leaves, Smash ma
 ### 2026-12-13 · Smash Switch Connect phase 1
 
 The existing last-host format carries forward to the renamed settings directory. Keep the protocol-1 room metadata stable for Eden. The dashboard adds OpenSmash and local account entry. The separate private relay uses UDP 39420 and the default namespace smash. The console operates a single eight-member namespace and forwards delay-based game traffic with its existing worker. Official relay regions remain pending.
+
+### 2026-12-18 · Eden NSO station-address literals
+
+Under Eden NSO private, the hook at Main+0x1bed38 answers the visit's Auth and Secure names and listener literals, and keeps the game's own conversion for every other IPv4 literal (`STATION_LITERALS = Literals::Any`, operator, 2026-12-18). A name that is not a route stays refused. Before this the hook refused every other string. That was the name resolver's default branch, not a recorded restriction, and it stopped the title's StationURL parser on the seat's own address: a seat on a different machine from its service left with 2618-0201. A conversion opens nothing. Connect, the curl connect, SendTo and both resolvers still decide every connection by address, port and role. `Private` and `Refuse` stay in the code as the narrower rules that were considered.
