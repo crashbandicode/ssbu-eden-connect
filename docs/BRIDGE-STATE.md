@@ -14,10 +14,13 @@ The prefix of every block is the bridge's own: `schema`, `rev`, `boot`, `ack`,
 ## ssc.mode/1 (schema id 16)
 
 The Main Menu Online banner as the UI pass last painted it. Published when
-the painted mode changes, at most every 100 ms, up to 512 bytes.
+the painted mode changes, at most every 100 ms, up to 512 bytes. While
+Nintendo is the service SSC paints no banner: the UI pass hides the banner
+pane, and that pass is the observation.
 
 - `focus`: the mode, or `unknown` when the last paint is older than 300 ms.
-- `observation`: a counter that goes up when the painted mode changes.
+- `observation`: a counter that goes up when the painted mode changes, also
+  to and from Nintendo.
 - `observation.active`: `yes` while the last paint is fresh, else `no`.
 - `mode`: `nintendo`, `private`, `pending`, `switch_failed`, `restart` or
   `recovery_closed` (`unknown` when stale). A failure named by its cause is
@@ -25,12 +28,15 @@ the painted mode changes, at most every 100 ms, up to 512 bytes.
 - `service`: the token of the service shown (`nintendo` for stock), `none` for
   a mode that is no service, `unknown` when stale.
 - `label`: the exact banner text in quotes. A quote, backslash or control
-  character in a file-defined banner is shown as `?`.
+  character in a file-defined banner is shown as `?`. With `mode=nintendo`
+  it is always `label=""`: no text is on screen. Read `mode` and `service`
+  to tell Nintendo (`nintendo`, `nintendo`) from a stale block (`unknown`,
+  `unknown`), whose label is empty too.
 
 After an open fails and SSC returns the route to Nintendo, the cause is
 painted for three seconds from the first paint with Nintendo back in charge
-(`mode=switch_failed`, `service=none`, the cause as `label`). Then the banner
-is Nintendo's own (`mode=nintendo`, `service=nintendo`) and `observation`
+(`mode=switch_failed`, `service=none`, the cause as `label`). Then nothing
+is painted (`mode=nintendo`, `service=nintendo`, `label=""`) and `observation`
 has gone up by one. A reader that polls later finds the failure in
 `ssc.net/1`: `cause` and `cause.gen` keep it until the next cause. A switch
 that was refused before the route moved keeps its text until the next L3.

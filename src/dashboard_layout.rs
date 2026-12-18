@@ -210,7 +210,8 @@ pub(crate) const BANNER_BYTES: usize = 21;
 impl BannerMode {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Nintendo => "Nintendo Online",
+            // Nintendo's own Online has no banner: nothing is painted.
+            Self::Nintendo => "",
             Self::Private(label) | Self::Cause(label) => label,
             Self::Pending => "Parking and switching...",
             // A named cause has no fixed text; `text` builds it.
@@ -233,6 +234,12 @@ impl BannerMode {
             length += part.len();
         }
         std::str::from_utf8(&buffer[..length]).unwrap_or(Self::Refused.label())
+    }
+
+    /// What the UI pass does with the banner pane: paint this text and show
+    /// the pane, or with `None` hide the pane.
+    pub(crate) fn painted(self, buffer: &mut [u8; BANNER_BYTES]) -> Option<&str> {
+        Some(self.text(buffer)).filter(|text| !text.is_empty())
     }
 }
 

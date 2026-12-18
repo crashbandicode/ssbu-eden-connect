@@ -158,9 +158,11 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     match destination() {
         None => BannerMode::RecoveryClosed,
         // After an open failed and the route came back, the cause is shown
-        // for three seconds; then the banner is Nintendo's own again.
+        // for three seconds; then, as at any other time on Nintendo, nothing is painted.
         Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => switch::restored_banner(),
-        Some(id) if native_ready() || matches!(service_scope(), ServiceScope::Private(_)) => {
+        // Only a private service is painted by its name.
+        Some(id) if id != ServiceId::Nintendo
+            && (native_ready() || matches!(service_scope(), ServiceScope::Private(_))) => {
             BannerMode::Private(id.banner())
         }
         _ => refused(),

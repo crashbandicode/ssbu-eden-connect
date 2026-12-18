@@ -196,11 +196,44 @@ fn main_card_gets_one_hidden_label_without_changing_its_original_caption_or_anim
 #[test]
 fn online_banner_describes_the_published_mode() {
     use crate::dashboard_layout::BannerMode::*;
-    assert_eq!(Nintendo.label(), "Nintendo Online");
+    assert_eq!(Nintendo.label(), "");
     assert_eq!(Private("OpenSmash Online").label(), "OpenSmash Online");
     assert_eq!(Private("Private fixture").label(), "Private fixture");
     assert_eq!(Pending.label(), "Parking and switching...");
     assert_eq!(Refused.label(), "Switch failed");
     assert_eq!(RestartForSwitch.label(), "Restart Smash, then L3");
     assert_eq!(Cause("Login failed").label(), "Login failed");
+}
+
+#[test]
+fn nintendo_hides_the_banner_pane_and_every_other_mode_paints_its_text() {
+    use crate::dashboard_layout::{BannerMode::{self, *}, BANNER_BYTES};
+    use crate::relay::quickplay::service::{switching, SERVICES};
+    let mut buffer = [0; BANNER_BYTES];
+    assert_eq!(Nintendo.painted(&mut buffer), None);
+    assert_eq!(Nintendo.text(&mut buffer), "");
+    let shown: [(BannerMode, &str); 6] = [
+        (Private("Mock OpenSmash Online"), "Mock OpenSmash Online"),
+        (Private("Eden NSO"), "Eden NSO"),
+        (Pending, "Parking and switching..."),
+        (Refused, "Switch failed"),
+        (RestartForSwitch, "Restart Smash, then L3"),
+        (RecoveryClosed, "Save recovery failed"),
+    ];
+    for (mode, text) in shown {
+        assert_eq!(mode.painted(&mut buffer), Some(text));
+    }
+    // Every private built-in row is painted by its own banner.
+    for service in SERVICES.iter().filter(|service| service.private && !service.id.is_file_row()) {
+        assert_eq!(Private(service.id.banner()).painted(&mut buffer), Some(service.id.banner()));
+    }
+    // Every cause, on a built-in row and on a file row, is painted.
+    for cause in switching::Cause::ALL {
+        assert_eq!(cause.banner(None).painted(&mut buffer), Some(cause.label()));
+        assert!(cause.banner(Some("lab")).painted(&mut buffer).is_some_and(|text| !text.is_empty()), "{cause:?}");
+    }
+    // A latched refusal keeps its text for as long as it is latched.
+    assert_eq!(switching::Cause::refused_banner(Some(switching::Cause::Busy), None, false).painted(&mut buffer),
+               Some("Switch busy, retry"));
+    assert_eq!(switching::Cause::refused_banner(None, None, false).painted(&mut buffer), Some("Switch failed"));
 }

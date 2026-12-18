@@ -523,9 +523,11 @@ unsafe fn draw_mode_banner(root: *mut Pane) {
     let Some(pane) = find((*parts).root_pane, STATUS_NAME) else { return; };
     let mode = super::quickplay::banner_mode();
     let shown = crate::mode_state::Shown::from_banner(&mode);
-    let mut text = [0; crate::dashboard_layout::BANNER_BYTES];
-    let painted = paint_text(pane, mode.text(&mut text), false);
-    show(pane, true);
+    let mut buffer = [0; crate::dashboard_layout::BANNER_BYTES];
+    // With no text (Nintendo's own Online) the pane is hidden and nothing is drawn.
+    let text = mode.painted(&mut buffer);
+    let painted = text.is_none_or(|text| paint_text(pane, text, false));
+    show(pane, text.is_some());
     if painted {
         super::mode_provider::PAINTED.record(shown, super::mode_provider::now_ms());
     }

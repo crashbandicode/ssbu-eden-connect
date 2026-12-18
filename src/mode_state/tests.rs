@@ -201,7 +201,7 @@ fn a_fresh_private_banner_is_published_with_the_bridge_prefix_first() {
 fn stock_and_transitional_banners_name_their_mode() {
     let stock = text(1, painted(Shown::Nintendo, 0), 0);
     assert!(stock.contains("\nfocus=nintendo\n") && stock.contains("\nservice=nintendo\n"));
-    assert!(stock.ends_with("label=\"Nintendo Online\"\n"));
+    assert!(stock.ends_with("label=\"\"\n"));
     let pending = text(1, painted(Shown::Pending, 0), 0);
     assert!(pending.contains("\nmode=pending\nservice=none\nlabel=\"Parking and switching...\"\n"));
     let restart = text(1, painted(Shown::RestartForSwitch, 0), 0);
@@ -240,7 +240,7 @@ fn a_failed_switch_reads_switch_failed_then_nintendo_once_nintendo_is_back() {
         let (sequence, text) = paint(stock(tick), tick);
         assert_eq!(sequence, failed + 1);
         assert!(text.contains("\nfocus=nintendo\n"), "{text}");
-        assert!(text.ends_with("\nmode=nintendo\nservice=nintendo\nlabel=\"Nintendo Online\"\n"), "{text}");
+        assert!(text.ends_with("\nobservation.active=yes\nmode=nintendo\nservice=nintendo\nlabel=\"\"\n"), "{text}");
     }
     // The next L3 reaches the mock row: a private banner is painted as before.
     let (sequence, text) = paint(BannerMode::Private("Mock OpenSmash Online"), start + 401 * CAUSE_SHOWN);
@@ -250,7 +250,32 @@ fn a_failed_switch_reads_switch_failed_then_nintendo_once_nintendo_is_back() {
     let lab = Restored::new();
     let named = |tick| Cause::restored_banner(Some(Cause::NoAccount), Some("lab"), &lab, tick);
     assert!(paint(named(start), start).1.ends_with("\nmode=switch_failed\nservice=none\nlabel=\"No lab account\"\n"));
-    assert!(paint(named(start + CAUSE_SHOWN), start + CAUSE_SHOWN).1.ends_with("\nlabel=\"Nintendo Online\"\n"));
+    assert!(paint(named(start + CAUSE_SHOWN), start + CAUSE_SHOWN).1.ends_with("\nmode=nintendo\nservice=nintendo\nlabel=\"\"\n"));
+}
+
+#[test]
+fn nintendo_is_published_by_mode_and_service_with_no_banner_text() {
+    let rows = table("lab");
+    // The UI pass hides the pane for Nintendo; that is still a fresh observation.
+    let mut buffer = [0; BANNER_BYTES];
+    assert_eq!(BannerMode::Nintendo.painted(&mut buffer), None);
+    let shown = Shown::from_banner_in(&rows, &BannerMode::Nintendo).unwrap();
+    assert_eq!(text(3, painted(shown, 1000), 1200),
+        "schema=ssc.mode/1\nrev=3\nboot=0\nack=0\nack.result=unsupported\nfocus=nintendo\n\
+         observation=7\nobservation.active=yes\nmode=nintendo\nservice=nintendo\nlabel=\"\"\n");
+    // The name of Nintendo's row is in no block: not for Nintendo, not for any other mode.
+    for shown in (0..=u16::MAX).filter_map(Shown::from_code).filter(|shown| *shown != Shown::Private(0)) {
+        assert!(!encoded(&rows, shown).contains("Nintendo"), "{shown:?}");
+    }
+    // An empty label with `mode=nintendo` is not the stale block, which names no mode.
+    let stale = text(3, painted(shown, 1000), 1001 + MAX_AGE_MS);
+    assert!(stale.ends_with("\nobservation.active=no\nmode=unknown\nservice=unknown\nlabel=\"\"\n"), "{stale}");
+    // Leaving Nintendo and coming back are both changes of the observation.
+    let recorder = Recorder::new();
+    recorder.record(Some(shown), 10);
+    recorder.record(Shown::from_banner_in(&rows, &BannerMode::Private("Mock OpenSmash Online")), 20);
+    recorder.record(Some(shown), 30);
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 3, at_ms: 30, shown: Shown::Nintendo }));
 }
 
 #[test]

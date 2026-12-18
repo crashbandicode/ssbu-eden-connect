@@ -1,6 +1,7 @@
 //! Read-only `ssc.mode/1` state for the optional ssbu-hw-bridge registry: the
-//! Main Menu Online banner exactly as the UI pass last painted it. Nothing
-//! here reads game memory, takes a lock or allocates.
+//! Main Menu Online banner exactly as the UI pass last painted it. On Nintendo
+//! the pass paints nothing and hides the pane: the mode is reported with an
+//! empty label. Nothing here reads game memory, takes a lock or allocates.
 use core::{
     fmt::Write,
     sync::atomic::{AtomicU64, Ordering},

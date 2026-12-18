@@ -178,7 +178,7 @@ impl Cause {
 
     /// Nintendo is in charge again and no switch is pending or latched. The
     /// cause of the failed switch is shown for `CAUSE_SHOWN` from the first
-    /// paint of that state, then the banner is Nintendo's own. The cause
+    /// paint of that state; then, and with no cause, nothing is painted. The cause
     /// itself is kept: the next L3 and `ssc.net/1` still read it.
     pub(crate) fn restored_banner(
         cause: Option<Self>, name: Option<&'static str>, restored: &Restored, now: u64,
