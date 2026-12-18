@@ -54,6 +54,9 @@ mod event_log;
 #[path = "runtime/quickplay/enum_udp.rs"]
 mod enum_udp;
 #[cfg(all(test, not(target_os = "switch")))]
+#[path = "runtime/quickplay/enum_serial.rs"]
+mod enum_serial;
+#[cfg(all(test, not(target_os = "switch")))]
 #[path = "runtime/quickplay/tcp_boundary.rs"]
 mod tcp_boundary;
 #[cfg(all(test, not(target_os = "switch")))]

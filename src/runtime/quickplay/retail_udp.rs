@@ -1,6 +1,10 @@
 //! Native Pia keeps its SDK descriptors and poll semantics. Only the visit
 //! worker can forward their loopback datagrams to the admitted relay.
-use super::{account::Scope, native_scope, BoundService, BoundUdp, ServiceId, ServiceScope};
+use super::{
+    account::Scope,
+    enum_serial::{live as serial_word, DeviceSerials, Lookup, BUSY, LOCAL, MISMATCH},
+    native_scope, BoundService, BoundUdp, ServiceId, ServiceScope,
+};
 use crate::{
     https::Visit,
     imports::{self, Import},
@@ -112,6 +116,10 @@ static STATE: Mutex<State> = Mutex::new(State {
     next: 0,
     packet: None,
 });
+
+// Lock-free mirror of `State::devices` for the game's send hooks. Written only
+// by open_device and close_device while they hold STATE.
+static SERIALS: DeviceSerials = DeviceSerials::new();
 
 const HEADER: usize = 14;
 const BUFFER: usize = HEADER + MAX_PAYLOAD;
@@ -303,11 +311,16 @@ unsafe fn open_device(
     };
     let fd = unsafe { open(domain, kind, protocol) };
     if fd < 0 { return fd; }
-    let Ok(ticket) = REGISTRY.enroll_native_fd(&permit, fd, &NATIVE_CLOSE_READY) else {
-        if unsafe { close(fd) } != 0 { REGISTRY.uncertain(bound); }
-        return fail(24) as i32;
+    let ticket = match REGISTRY.enroll_native_fd(&permit, fd, &NATIVE_CLOSE_READY) {
+        Ok(ticket) => ticket,
+        Err(refused) => {
+            if unsafe { close(fd) } != 0 { REGISTRY.uncertain(bound); }
+            // A busy registry is transient: would-block, not descriptor exhaustion.
+            return fail(if refused == RegistryError::Busy { 11 } else { 24 }) as i32;
+        }
     };
     state.devices[device] = Some(Device { native, udp, ticket });
+    SERIALS.publish(device, native, fd, ticket.serial());
     if let Some((slot, visit, fixed, serial)) = route {
         state.next = serial;
         state.slots[slot] = Some(Descriptor {
@@ -564,6 +577,7 @@ unsafe fn close_device(close: Close, original: usize, fd: i32, native: usize) ->
     operation.finish(result == 0);
     if result == 0 {
         state.devices[index] = None;
+        SERIALS.clear(index);
         if let Some(slot) = state.descriptor(fd) { state.slots[slot] = None; }
     } else {
         REGISTRY.uncertain(device.ticket.owner());
@@ -615,22 +629,31 @@ unsafe fn recv_device(
 // The two enum SendTo wrappers lose their raw device register before dispatch.
 // Stash the incarnation from that exact device in the native call frame.
 pub(in crate::runtime) unsafe fn enum_serial(native: usize) -> u64 {
-    let Ok(state) = STATE.try_lock() else { return u64::MAX };
-    // Sample the fd and its enrollment under the same lock as Close and Open.
+    // Open and Close publish each enrollment through SERIALS while they hold
+    // STATE, so the fd sampled here is judged without waiting on that lock.
     let fd = unsafe { (native as *const i32).read() };
-    let handle = Handle::Fd(fd);
-    for device in state.devices.iter().flatten() {
-        if device.ticket.handle() == handle {
-            return if device.native == native { u64::from(device.ticket.serial()) } else { u64::MAX };
-        }
-        if device.native == native { return u64::MAX; }
+    match SERIALS.lookup(native, fd) {
+        Lookup::Serial(serial) => return serial_word(serial),
+        Lookup::Mismatch => return MISMATCH,
+        Lookup::Busy => return BUSY,
+        Lookup::Absent => {}
     }
     // Zero explicitly identifies an untracked Local Wireless operation. A
     // deferred Online call with missing evidence must not inherit a later fd.
     let local = crate::runtime::BOOK.owns(fd)
         || crate::runtime::local_scene::MODE.visit().is_some()
         || crate::runtime::game::visit() != 0;
-    if local && matches!(REGISTRY.lookup(handle), Ok(None)) { 0 } else { u64::MAX }
+    if !local { return MISMATCH; }
+    match REGISTRY.lookup(Handle::Fd(fd)) {
+        Ok(None) => LOCAL,
+        Err(RegistryError::Busy) => BUSY,
+        _ => MISMATCH,
+    }
+}
+
+// Contention reported to the game as the SDK's would-block, never a hard error.
+pub(in crate::runtime) fn would_block() -> usize {
+    fail(11) as usize
 }
 
 fn enum_send_device(fd: i32, serial: u32) -> Result<Device, isize> {

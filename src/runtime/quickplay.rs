@@ -21,6 +21,7 @@ pub(super) use provider::{opensmash, EntryProvider};
 mod retail_tcp;
 pub(super) mod retail_udp;
 pub(super) mod enum_udp;
+pub(super) mod enum_serial;
 pub(super) mod tcp_boundary;
 
 use super::{editor, local_scene, BoundUdp};

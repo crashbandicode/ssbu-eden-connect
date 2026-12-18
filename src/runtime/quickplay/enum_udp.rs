@@ -17,13 +17,20 @@ fn operand(index: usize, pc: usize) -> Option<Operand> {
     }
 }
 
-fn local_socket(open: bool, local: bool, booked: bool, serial: u64, untracked: impl FnOnce() -> bool) -> bool {
+// `None` means the registry was busy when its answer was needed: the caller
+// reports would-block instead of guessing an owner.
+fn local_socket(
+    open: bool, local: bool, booked: bool, serial: u64, untracked: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
     if open {
-        return local;
+        return Some(local);
     }
     // A send which entered on an Online object can never be handed to LDN,
     // even if it resumes after its fd number was recycled.
-    serial == 0 && (local || booked) && untracked()
+    if serial != 0 || !(local || booked) {
+        return Some(false);
+    }
+    untracked()
 }
 
 #[cfg(target_os = "switch")]
@@ -32,8 +39,8 @@ pub(in crate::runtime) use native::{dispatch, install, supported};
 #[cfg(target_os = "switch")]
 mod native {
     use super::{local_socket, operand, Operand};
-    use super::super::{retail_udp, save_native, HOOKS};
-    use crate::relay::park_transport::{Handle, REGISTRY};
+    use super::super::{enum_serial::{send_route, SendRoute}, retail_udp, save_native, HOOKS};
+    use crate::relay::park_transport::{Error as RegistryError, Handle, REGISTRY};
     use skyline::hooks::InlineCtx;
 
     pub(in crate::runtime) fn supported() -> bool {
@@ -77,18 +84,33 @@ mod native {
         if HOOKS.get() != Some(&true) { return None; }
         let fd = unsafe { args.read() } as i32;
         let saved = unsafe { args.add(8).read() };
-        let (device, serial) = match op {
+        let (device, word) = match op {
             Operand::Device => (saved, 0),
             Operand::SendSerial(offset) => (0, unsafe { ((saved - offset) as *const u64).read() }),
         };
+        let route = send_route(word);
+        // Contention while the hook sampled the serial is transient.
+        if route == SendRoute::WouldBlock {
+            return Some(retail_udp::would_block());
+        }
         let booked = index != 15 && crate::runtime::BOOK.held() != 0 && crate::runtime::BOOK.owns(fd);
-        if local_socket(index == 15, local(), booked, serial, || {
-            matches!(REGISTRY.lookup(Handle::Fd(fd)), Ok(None))
-        }) {
-            return None;
+        let owned = local_socket(index == 15, local(), booked, word, || {
+            match REGISTRY.lookup(Handle::Fd(fd)) {
+                Ok(None) => Some(true),
+                Err(RegistryError::Busy) => None,
+                _ => Some(false),
+            }
+        });
+        match owned {
+            Some(true) => return None,
+            Some(false) => {}
+            None => return Some(retail_udp::would_block()),
         }
         // An indeterminate snapshot has no valid ticket and cannot take the LDN return.
-        let serial = u32::try_from(serial).unwrap_or(0);
+        let serial = match route {
+            SendRoute::Online(serial) => serial,
+            _ => 0,
+        };
         Some(unsafe { retail_udp::enum_io(index, args, originals[index], device, serial, originals[16]) })
     }
 }
@@ -111,13 +133,24 @@ mod tests {
 
     #[test]
     fn local_wireless_and_pending_online_sends_keep_their_owner() {
-        assert!(local_socket(true, true, false, 0, || panic!()));
-        assert!(!local_socket(true, false, true, 0, || panic!()));
-        assert!(local_socket(false, true, false, 0, || true));
-        assert!(local_socket(false, false, true, 0, || true));
-        assert!(!local_socket(false, true, false, 0, || false));
-        assert!(!local_socket(false, true, true, 7, || panic!()));
-        assert!(!local_socket(false, true, true, u64::MAX, || panic!()));
-        assert!(!local_socket(false, false, false, 0, || panic!()));
+        assert_eq!(local_socket(true, true, false, 0, || panic!()), Some(true));
+        assert_eq!(local_socket(true, false, true, 0, || panic!()), Some(false));
+        assert_eq!(local_socket(false, true, false, 0, || Some(true)), Some(true));
+        assert_eq!(local_socket(false, false, true, 0, || Some(true)), Some(true));
+        assert_eq!(local_socket(false, true, false, 0, || Some(false)), Some(false));
+        assert_eq!(local_socket(false, true, true, 7, || panic!()), Some(false));
+        assert_eq!(local_socket(false, true, true, u64::MAX, || panic!()), Some(false));
+        assert_eq!(local_socket(false, false, false, 0, || panic!()), Some(false));
+    }
+
+    #[test]
+    fn a_busy_registry_is_would_block_not_an_online_owner() {
+        // The untracked answer is needed only for an unowned local/booked send.
+        assert_eq!(local_socket(false, true, false, 0, || None), None);
+        assert_eq!(local_socket(false, false, true, 0, || None), None);
+        // Opens and sends that already know their owner never ask.
+        assert_eq!(local_socket(true, true, false, 0, || None), Some(true));
+        assert_eq!(local_socket(false, true, true, 7, || None), Some(false));
+        assert_eq!(local_socket(false, false, false, 0, || None), Some(false));
     }
 }
