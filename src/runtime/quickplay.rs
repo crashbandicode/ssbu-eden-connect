@@ -46,6 +46,11 @@ pub(super) static PRIVATE_BOOT: AtomicBool = AtomicBool::new(false);
 pub(in crate::runtime) fn private_selected_this_boot() -> bool {
     PRIVATE_BOOT.load(Ordering::Acquire)
 }
+
+/// SSC worker only: the events.log line for a rating write outcome not logged yet.
+pub(in crate::runtime) fn rating_write_line(seen: &mut u64) -> Option<String> {
+    rating::write_line(seen)
+}
 // Adapter residency outlives a private visit. Destination and generation,
 // rather than residency, determine which account/store may be used.
 const INTERRUPTED: u8 = u8::MAX;

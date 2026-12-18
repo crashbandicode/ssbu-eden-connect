@@ -230,18 +230,34 @@ impl Jobs {
         Ok(())
     }
 
+    #[cfg(test)]
     fn start(&self, key: u64) -> bool {
+        self.start_checked(key).is_ok()
+    }
+
+    /// `start`, naming the first condition that refused. Same order and effect.
+    fn start_checked(&self, key: u64) -> Result<(), Refusal> {
         let Ok(visit) = self.visit.try_lock() else {
-            return false;
+            return Err(Refusal::Busy);
         };
-        key != 0
-            && visit.key == key
-            && !visit.closing
-            && !self.fault.load(Acquire)
-            && self.closure.load(Acquire) == 0
-            && self.destination.load(Acquire) == 0
-            && self.callbacks.load(Acquire) == PRIVATE_TABLE
-            && !self.producer.swap(true, AcqRel)
+        let refusal = if key == 0 || visit.key != key {
+            Refusal::Visit
+        } else if visit.closing {
+            Refusal::Closing
+        } else if self.fault.load(Acquire) {
+            Refusal::Fault
+        } else if self.closure.load(Acquire) != 0 {
+            Refusal::Closure
+        } else if self.destination.load(Acquire) != 0 {
+            Refusal::Destination
+        } else if self.callbacks.load(Acquire) != PRIVATE_TABLE {
+            Refusal::Callbacks
+        } else if self.producer.swap(true, AcqRel) {
+            Refusal::Producer
+        } else {
+            return Ok(());
+        };
+        Err(refusal)
     }
 
     // Keep a new private claim out until the native stock producer has either
@@ -337,6 +353,126 @@ impl Jobs {
     }
 }
 
+/// Why a rating write did not reach the native writer. `Sent` means it did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+enum Refusal {
+    Sent = 0,
+    Scope,
+    Owner,
+    Writer,
+    Busy,
+    Visit,
+    Closing,
+    Fault,
+    Closure,
+    Destination,
+    Callbacks,
+    Producer,
+    Record,
+    Catalog,
+    Fighter,
+    Frame,
+    Lanes,
+    Peer,
+    Mismatch,
+}
+
+const REFUSALS: [&str; 19] = [
+    "sent", "scope", "owner", "writer", "busy", "visit", "closing", "fault", "closure",
+    "destination", "callbacks", "producer", "record", "catalog", "fighter", "frame", "lanes",
+    "peer", "mismatch",
+];
+
+/// Which writer the hook chose. Nothing about the account or the values.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+enum Writer {
+    None = 0,
+    Stock,
+    Private,
+    Companion,
+}
+
+const WRITERS: [&str; 4] = ["none", "stock", "private", "companion"];
+
+/// Lifecycle hooks that returned early because no private service was selected yet this boot.
+const SKIPPED_BIRTH: u8 = 1;
+const SKIPPED_UNBIND: u8 = 2;
+const SKIPPED_DELETE: u8 = 4;
+
+/// The outcome of the last rating write. The game hook publishes it with one relaxed store
+/// (no lock, no I/O, no allocation); the SSC worker turns a new one into one events.log line.
+/// Word: bits 0..16 sequence (never 0 once written), bit 16 apply, bits 17..19 writer,
+/// bits 24..32 refusal, bit 32 native writer returned non-zero.
+struct WriteOutcome {
+    word: std::sync::atomic::AtomicU64,
+    skipped: std::sync::atomic::AtomicU8,
+}
+
+impl WriteOutcome {
+    const fn new() -> Self {
+        Self {
+            word: std::sync::atomic::AtomicU64::new(0),
+            skipped: std::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    /// Game thread. One load and one store, both relaxed; the hook is the only writer.
+    fn record(&self, apply: bool, writer: Writer, refusal: Refusal, accepted: bool) {
+        let seq = (self.word.load(Relaxed) & 0xffff) % 0xffff + 1;
+        let word = seq
+            | u64::from(apply) << 16
+            | (writer as u64) << 17
+            | (refusal as u64) << 24
+            | u64::from(accepted) << 32;
+        self.word.store(word, Relaxed);
+    }
+
+    /// Game thread: one relaxed fetch_or.
+    fn skip(&self, bit: u8) {
+        self.skipped.fetch_or(bit, Relaxed);
+    }
+
+    /// SSC worker only. A line when the outcome changed since `seen`.
+    fn line(&self, seen: &mut u64) -> Option<String> {
+        let word = self.word.load(Relaxed);
+        if word & 0xffff == 0 || word == *seen {
+            return None;
+        }
+        let last = *seen & 0xffff;
+        *seen = word;
+        let seq = word & 0xffff;
+        let more = if last == 0 { seq } else { (seq + 0xffff - last) % 0xffff }.saturating_sub(1);
+        let writer = WRITERS[((word >> 17) & 3) as usize];
+        let apply = if word >> 16 & 1 == 1 { "yes" } else { "no" };
+        let reason = REFUSALS.get(((word >> 24) & 0xff) as usize).copied().unwrap_or("unknown");
+        let mut line = if reason == "sent" {
+            let native = if word >> 32 & 1 == 1 { "accepted" } else { "declined" };
+            format!("rating_write sent writer={writer} apply={apply} native={native}")
+        } else {
+            format!("rating_write refused reason={reason} writer={writer} apply={apply}")
+        };
+        if more != 0 {
+            line.push_str(&format!(" earlier_unlogged={more}"));
+        }
+        let skipped = self.skipped.load(Relaxed);
+        if skipped != 0 {
+            line.push_str(" skipped_before_private=");
+            let names = [(SKIPPED_BIRTH, "birth"), (SKIPPED_UNBIND, "unbind"), (SKIPPED_DELETE, "delete")];
+            let mut first = true;
+            for (_, name) in names.iter().filter(|(bit, _)| skipped & bit != 0) {
+                if !first {
+                    line.push(',');
+                }
+                line.push_str(name);
+                first = false;
+            }
+        }
+        Some(line)
+    }
+}
+
 #[path = "rating/live.rs"]
 mod live;
 #[path = "rating/peer.rs"]
@@ -346,11 +482,102 @@ pub(super) use live::OrdinaryRatings;
 #[cfg(target_os = "switch")]
 mod native;
 #[cfg(target_os = "switch")]
-pub(super) use native::{claim, install, retire, warm};
+pub(super) use native::{claim, install, retire, warm, write_line};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_names_the_first_refusing_condition_in_order() {
+        let jobs = Jobs::new();
+        assert_eq!(jobs.start_checked(9), Err(Refusal::Visit));
+        jobs.claim(9, || Ok(())).unwrap();
+        assert_eq!(jobs.start_checked(7), Err(Refusal::Visit));
+        jobs.callbacks.fetch_add(1, AcqRel);
+        assert_eq!(jobs.start_checked(9), Err(Refusal::Callbacks));
+        jobs.callbacks.fetch_sub(1, AcqRel);
+        jobs.destination.store(60, Release);
+        assert_eq!(jobs.start_checked(9), Err(Refusal::Destination));
+        jobs.closure.store(80, Release);
+        assert_eq!(jobs.start_checked(9), Err(Refusal::Closure));
+        jobs.fault.store(true, Release);
+        assert_eq!(jobs.start_checked(9), Err(Refusal::Fault));
+        jobs.fault.store(false, Release);
+        jobs.closure.store(0, Release);
+        jobs.destination.store(0, Release);
+        assert_eq!(jobs.start_checked(9), Ok(()));
+        assert_eq!(jobs.start_checked(9), Err(Refusal::Producer));
+        jobs.producer.store(false, Release);
+        let held = jobs.visit.lock().unwrap();
+        assert_eq!(jobs.start_checked(9), Err(Refusal::Busy));
+        drop(held);
+        jobs.visit.lock().unwrap().closing = true;
+        assert_eq!(jobs.start_checked(9), Err(Refusal::Closing));
+        assert!(!jobs.producer.load(Acquire));
+    }
+
+    #[test]
+    fn write_outcome_logs_each_new_outcome_once_without_values() {
+        assert_eq!(REFUSALS.len(), Refusal::Mismatch as usize + 1);
+        assert_eq!(REFUSALS[Refusal::Peer as usize], "peer");
+        let outcome = WriteOutcome::new();
+        let mut seen = 0;
+        assert_eq!(outcome.line(&mut seen), None);
+        outcome.record(true, Writer::Private, Refusal::Owner, false);
+        assert_eq!(outcome.line(&mut seen).as_deref(),
+            Some("rating_write refused reason=owner writer=private apply=yes"));
+        assert_eq!(outcome.line(&mut seen), None);
+        outcome.record(false, Writer::Private, Refusal::Frame, false);
+        outcome.record(true, Writer::Private, Refusal::Sent, true);
+        outcome.skip(SKIPPED_DELETE);
+        outcome.skip(SKIPPED_BIRTH);
+        assert_eq!(outcome.line(&mut seen).as_deref(),
+            Some("rating_write sent writer=private apply=yes native=accepted earlier_unlogged=1 skipped_before_private=birth,delete"));
+        outcome.record(false, Writer::Companion, Refusal::Sent, false);
+        let line = outcome.line(&mut seen).unwrap();
+        assert!(line.starts_with("rating_write sent writer=companion apply=no native=declined"), "{line}");
+        // The same outcome written again is still a new write.
+        outcome.record(false, Writer::Companion, Refusal::Sent, false);
+        assert!(outcome.line(&mut seen).is_some());
+        // Only words, never digits beyond the unlogged count.
+        assert!(!line.contains("0x"));
+    }
+
+    #[test]
+    fn every_refusal_and_writer_has_its_own_word() {
+        use Refusal::*;
+        let all = [Sent, Scope, Owner, Writer, Busy, Visit, Closing, Fault, Closure, Destination,
+                   Callbacks, Producer, Record, Catalog, Fighter, Frame, Lanes, Peer, Mismatch];
+        for (index, refusal) in all.into_iter().enumerate() {
+            assert_eq!(refusal as usize, index);
+            let outcome = WriteOutcome::new();
+            outcome.record(false, super::Writer::None, refusal, false);
+            let line = outcome.line(&mut 0).unwrap();
+            assert!(line.contains(REFUSALS[index]), "{line}");
+        }
+        for (index, writer) in [super::Writer::None, super::Writer::Stock, super::Writer::Private,
+                                super::Writer::Companion].into_iter().enumerate() {
+            let outcome = WriteOutcome::new();
+            outcome.record(true, writer, Mismatch, false);
+            assert!(outcome.line(&mut 0).unwrap().contains(&format!("writer={}", WRITERS[index])));
+        }
+        let outcome = WriteOutcome::new();
+        outcome.skip(SKIPPED_UNBIND);
+        outcome.record(true, super::Writer::Stock, Sent, true);
+        assert!(outcome.line(&mut 0).unwrap().ends_with(" skipped_before_private=unbind"));
+    }
+
+    #[test]
+    fn write_outcome_sequence_wraps_without_reaching_zero() {
+        let outcome = WriteOutcome::new();
+        outcome.word.store(0xffff, Relaxed);
+        let mut seen = 0xffff;
+        outcome.record(true, Writer::Stock, Refusal::Sent, true);
+        assert_eq!(outcome.word.load(Relaxed) & 0xffff, 1);
+        let line = outcome.line(&mut seen).unwrap();
+        assert!(!line.contains("earlier_unlogged"), "{line}");
+    }
 
     #[test]
     fn read_requires_the_named_native_reply_map_to_be_empty_and_unbound() {

@@ -6,6 +6,12 @@ use std::sync::OnceLock;
 static JOBS: Jobs = Jobs::new();
 static BIRTH: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static WRITES: WriteOutcome = WriteOutcome::new();
+
+/// SSC worker only: one events.log line for a rating write outcome not logged yet.
+pub(in crate::runtime::quickplay) fn write_line(seen: &mut u64) -> Option<String> {
+    WRITES.line(seen)
+}
 
 fn base() -> usize {
     unsafe { getRegionAddress(Region::Text) as usize }
@@ -41,7 +47,7 @@ pub(in crate::runtime::quickplay) fn retire(
 
 #[skyline::hook(offset = 0x1703304, inline)]
 unsafe fn ssc_rating_birth(ctx: &InlineCtx) {
-    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
+    if !crate::runtime::quickplay::private_selected_this_boot() { WRITES.skip(SKIPPED_BIRTH); return; }
     let owner = ctx.registers[20].x() as usize;
     if owner == 0 {
         JOBS.fault.store(true, Release);
@@ -62,26 +68,32 @@ enum Producer {
     Companion,
 }
 
-fn start(owner: usize) -> Option<Producer> {
+fn start(owner: usize) -> Result<Producer, (Writer, Refusal)> {
     match super::super::service_scope() {
         ServiceScope::Stock
             if owner != 0
-                && owner == unsafe { load(load(load(base(), 0x52c4c58), 8), 0xa8) }
-                && JOBS.start_stock(|| {
-                    matches!(super::super::service_scope(), ServiceScope::Stock)
-                }) =>
+                && owner == unsafe { load(load(load(base(), 0x52c4c58), 8), 0xa8) } =>
         {
-            Some(Producer::Stock)
+            if JOBS.start_stock(|| matches!(super::super::service_scope(), ServiceScope::Stock)) {
+                Ok(Producer::Stock)
+            } else {
+                Err((Writer::Stock, Refusal::Callbacks))
+            }
         }
-        ServiceScope::Private(bound) if owner != 0 && owner == BIRTH.load(Acquire) => {
+        ServiceScope::Stock => Err((Writer::Stock, Refusal::Owner)),
+        ServiceScope::Private(bound) => {
             let visit = stamp(bound);
-            let producer = match private_writer(bound.service)? {
-                PrivateWriter::OpenSmash => Producer::Private(visit),
-                PrivateWriter::Companion => Producer::Companion,
+            let (writer, producer) = match private_writer(bound.service) {
+                Some(PrivateWriter::OpenSmash) => (Writer::Private, Producer::Private(visit)),
+                Some(PrivateWriter::Companion) => (Writer::Companion, Producer::Companion),
+                None => return Err((Writer::None, Refusal::Writer)),
             };
-            JOBS.start(visit).then_some(producer)
+            if owner == 0 || owner != BIRTH.load(Acquire) {
+                return Err((writer, Refusal::Owner));
+            }
+            JOBS.start_checked(visit).map(|()| producer).map_err(|why| (writer, why))
         }
-        _ => None,
+        ServiceScope::Closed => Err((Writer::None, Refusal::Scope)),
     }
 }
 
@@ -89,13 +101,13 @@ fn start(owner: usize) -> Option<Producer> {
 unsafe fn ssc_rating_read(owner: usize) -> u32 {
     if !crate::runtime::quickplay::private_selected_this_boot() { return original!()(owner); }
     match start(owner) {
-        Some(Producer::Private(_) | Producer::Companion) => (),
-        Some(Producer::Stock) => {
+        Ok(Producer::Private(_) | Producer::Companion) => (),
+        Ok(Producer::Stock) => {
             let result = original!()(owner);
             JOBS.callbacks.fetch_sub(1, AcqRel);
             return result;
         }
-        None => return 0,
+        Err(_) => return 0,
     }
     let result = if unsafe { empty_reply_map(load(base(), 0x533a0b8)) } {
         original!()(owner)
@@ -121,7 +133,7 @@ unsafe fn ssc_rating_destination(ctx: &InlineCtx) {
 
 #[skyline::hook(offset = 0x16ff294, inline)]
 unsafe fn ssc_rating_unbind(ctx: &InlineCtx) {
-    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
+    if !crate::runtime::quickplay::private_selected_this_boot() { WRITES.skip(SKIPPED_UNBIND); return; }
     // Native STR XZR,[X8,#118] executes before its callback returns.
     let _ = JOBS
         .destination
@@ -130,7 +142,7 @@ unsafe fn ssc_rating_unbind(ctx: &InlineCtx) {
 
 #[skyline::hook(offset = 0x1703454, inline)]
 unsafe fn ssc_rating_shutdown_unbind(ctx: &InlineCtx) {
-    if !crate::runtime::quickplay::private_selected_this_boot() { return; }
+    if !crate::runtime::quickplay::private_selected_this_boot() { WRITES.skip(SKIPPED_UNBIND); return; }
     // The registry teardown has just cleared this same +118 destination.
     let _ = JOBS
         .destination
@@ -200,7 +212,10 @@ unsafe extern "C" fn private_completion(
 
 #[skyline::hook(offset = 0x16ff2d0)]
 unsafe fn ssc_rating_delete(closure: usize) {
-    if !crate::runtime::quickplay::private_selected_this_boot() { return original!()(closure); }
+    if !crate::runtime::quickplay::private_selected_this_boot() {
+        WRITES.skip(SKIPPED_DELETE);
+        return original!()(closure);
+    }
     let matches = JOBS.begin_delete(closure);
     original!()(closure);
     if matches {
@@ -292,37 +307,49 @@ unsafe fn private_record(
     owner: usize,
     record: &[u8; RECORD_SIZE],
     scored: Option<ScoredFrame>,
-) -> Option<[u8; RECORD_SIZE]> {
-    let fighter = u64::from_le_bytes(record[..8].try_into().ok()?);
+) -> Result<[u8; RECORD_SIZE], Refusal> {
+    let fighter = u64::from_le_bytes(record[..8].try_into().map_err(|_| Refusal::Record)?);
     let catalog = unsafe { load(load(load(base(), 0x532f730), 8), 0x168) };
     if catalog == 0 {
-        return None;
+        return Err(Refusal::Catalog);
     }
     let index_of: unsafe extern "C" fn(usize, u64) -> i32 =
         unsafe { std::mem::transmute(base() + 0x3264270) };
     let raw = unsafe { index_of(catalog, fighter) };
     if raw < 0 {
-        return None;
+        return Err(Refusal::Fighter);
     }
     let index = usize::from(raw as u8);
     if index >= ROSTER {
-        return None;
+        return Err(Refusal::Fighter);
     }
     let slot = unsafe { &*((owner + 0xc0 + index * RECORD_SIZE) as *const [u8; RECORD_SIZE]) };
-    let calculated = scored.and_then(|out| {
-        if slot[8..20] == record[8..20] || out.fighter != fighter || out.words != record[8..20] {
-            return None;
+    // Evaluated exactly as before (eagerly, once); only the refusal is now named.
+    let calculated = match scored {
+        None => Err(Refusal::Frame),
+        Some(out) => {
+            if slot[8..20] == record[8..20] || out.fighter != fighter || out.words != record[8..20] {
+                Err(Refusal::Frame)
+            } else {
+                match unsafe { solo_lanes(base(), &out, slot) } {
+                    None => Err(Refusal::Lanes),
+                    Some((own, other)) => {
+                        match with_peer(|witness| peer::qualified_result(witness, out.manager, own, other)) {
+                            Some(true) => Ok(CalculatedRating { visit, fighter, words: out.words }),
+                            _ => Err(Refusal::Peer),
+                        }
+                    }
+                }
+            }
         }
-        let (own, other) = unsafe { solo_lanes(base(), &out, slot) }?;
-        with_peer(|witness| peer::qualified_result(witness, out.manager, own, other))?.then_some(
-            CalculatedRating {
-                visit,
-                fighter,
-                words: out.words,
-            },
-        )
-    });
-    super::from_private_record(visit, slot, record, calculated)
+    };
+    super::from_private_record(visit, slot, record, calculated.ok()).ok_or_else(|| {
+        if slot[8..20] != record[8..20] {
+            calculated.err().unwrap_or(Refusal::Mismatch)
+        } else {
+            Refusal::Mismatch
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -347,24 +374,30 @@ unsafe extern "C" fn ssc_rating_update(
         let original: extern "C" fn(usize, *const [u8; RECORD_SIZE], u32) -> u32 =
             unsafe { std::mem::transmute(address) };
         if !crate::runtime::quickplay::private_selected_this_boot() { return original(owner, record, apply); }
+        let scored = apply == 1;
         let visit = match start(owner) {
-            Some(Producer::Private(visit)) => visit,
-            Some(Producer::Companion) => {
+            Ok(Producer::Private(visit)) => visit,
+            Ok(Producer::Companion) => {
                 // The native companion owns the record. Its callback still holds
                 // the private table reservation until the job and closure retire.
                 let result = original(owner, record, apply);
                 JOBS.producer.store(false, Release);
+                WRITES.record(scored, Writer::Companion, Refusal::Sent, result != 0);
                 return result;
             },
-            Some(Producer::Stock) => {
+            Ok(Producer::Stock) => {
                 let result = original(owner, record, apply);
                 JOBS.callbacks.fetch_sub(1, AcqRel);
+                WRITES.record(scored, Writer::Stock, Refusal::Sent, result != 0);
                 return result;
             }
-            None => return 0,
+            Err((writer, why)) => {
+                WRITES.record(scored, writer, why, false);
+                return 0;
+            }
         };
         let result = match unsafe {
-            record.as_ref().and_then(|candidate| {
+            record.as_ref().ok_or(Refusal::Record).and_then(|candidate| {
                 private_record(
                     visit,
                     owner,
@@ -373,13 +406,18 @@ unsafe extern "C" fn ssc_rating_update(
                 )
             })
         } {
-            Some(private) => {
+            Ok(private) => {
                 #[repr(align(8))]
                 struct Aligned([u8; RECORD_SIZE]);
                 let private = Aligned(private);
-                original(owner, &private.0, apply)
+                let result = original(owner, &private.0, apply);
+                WRITES.record(scored, Writer::Private, Refusal::Sent, result != 0);
+                result
             }
-            None => 0,
+            Err(why) => {
+                WRITES.record(scored, Writer::Private, why, false);
+                0
+            }
         };
         JOBS.producer.store(false, Release);
         result
