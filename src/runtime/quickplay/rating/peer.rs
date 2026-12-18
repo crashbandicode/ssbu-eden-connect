@@ -41,6 +41,46 @@ struct Start {
     selected: bool,
 }
 
+/// Why the peer witness did not qualify a result: the step that closed it, or the
+/// check that failed when the result was offered. Category only, never a value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(super) enum PeerDetail {
+    None = 0,
+    Visit,
+    Unarmed,
+    NoStart,
+    ClosedArm,
+    ClosedBegin,
+    ClosedSelect,
+    ClosedStationWrite,
+    ClosedCurrentWrite,
+    ClosedDispatch,
+    ClosedReceive,
+    ClosedOwner,
+    ClosedConsumed,
+    Manager,
+    Pair,
+    Fresh,
+    Masks,
+    Rows,
+    Lane,
+    Current,
+    Station,
+    StageNew,
+    StageStation,
+    StageCurrent,
+    Lanes,
+    Words,
+}
+
+pub(super) const PEER_DETAILS: [&str; 26] = [
+    "none", "visit", "unarmed", "no-start", "closed-arm", "closed-begin", "closed-select",
+    "closed-station-write", "closed-current-write", "closed-dispatch", "closed-receive",
+    "closed-owner", "closed-consumed", "manager", "pair", "fresh", "masks", "rows", "lane",
+    "current", "station", "stage-new", "stage-station", "stage-current", "lanes", "words",
+];
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Stage {
     New,
@@ -56,6 +96,8 @@ pub(super) struct PeerWitness {
     // The descriptor body is used for equality only, within the dispatch call.
     body: usize,
     stage: Stage,
+    // The first step that closed the witness, kept until the next clear.
+    closed: PeerDetail,
 }
 
 impl PeerWitness {
@@ -65,6 +107,7 @@ impl PeerWitness {
             start: None,
             body: 0,
             stage: Stage::New,
+            closed: PeerDetail::None,
         }
     }
 
@@ -72,9 +115,21 @@ impl PeerWitness {
         *self = Self::new();
     }
 
-    fn close(&mut self) {
+    fn close(&mut self, cause: PeerDetail) {
+        let first = if self.stage == Stage::Closed { self.closed } else { cause };
         self.clear();
         self.stage = Stage::Closed;
+        self.closed = first;
+    }
+
+    /// Why a result offered now would not qualify, before any native check.
+    fn unqualified(&self) -> Option<PeerDetail> {
+        match (self.stage, self.member, self.start) {
+            (Stage::Closed, _, _) => Some(self.closed),
+            (_, None, _) => Some(PeerDetail::Unarmed),
+            (_, _, None) => Some(PeerDetail::NoStart),
+            _ => None,
+        }
     }
 
     fn arm(&mut self, member: Member, body: usize) {
@@ -87,7 +142,7 @@ impl PeerWitness {
                 .member
                 .is_some_and(|old| old.pair != member.pair || old.lane != member.lane)
         {
-            self.close();
+            self.close(PeerDetail::ClosedArm);
             return;
         }
         self.member = Some(member);
@@ -105,7 +160,7 @@ impl PeerWitness {
             || self.start.is_some()
             || self.member.is_some_and(|member| member.pair != pair)
         {
-            self.close();
+            self.close(PeerDetail::ClosedBegin);
             return;
         }
         self.start = Some(Start {
@@ -127,7 +182,7 @@ impl PeerWitness {
             {
                 start.selected = true;
             }
-            _ => self.close(),
+            _ => self.close(PeerDetail::ClosedSelect),
         }
     }
 
@@ -140,7 +195,7 @@ impl PeerWitness {
                 self.stage = Stage::Station;
             } else if self.stage != Stage::Result {
                 // Until publication this station still supplies the selected result.
-                self.close();
+                self.close(PeerDetail::ClosedStationWrite);
             }
         } else if dest == member.pair.current(member.lane) {
             if self.stage == Stage::Station
@@ -154,14 +209,14 @@ impl PeerWitness {
             {
                 self.stage = Stage::Current;
             } else if matches!(self.stage, Stage::Current | Stage::Result) {
-                self.close();
+                self.close(PeerDetail::ClosedCurrentWrite);
             }
         }
     }
 
     fn finish_dispatch(&mut self) {
         if self.body != 0 {
-            self.close();
+            self.close(PeerDetail::ClosedDispatch);
         }
     }
 
@@ -184,19 +239,38 @@ impl PeerWitness {
         }
     }
 
+    #[cfg(test)]
     fn consume(&mut self, pair: Pair, own: u8, peer: u8, words: [u32; 3]) -> bool {
-        let accepted = self.stage == Stage::Result
-            && own < 8
-            && peer < 8
-            && own != peer
-            && self.start.is_some_and(|start| {
-                start.pair == pair && start.lanes == ((1 << own) | (1 << peer))
-            })
-            && self.member.is_some_and(|member| {
-                member.pair == pair && member.lane == peer && member.words == words
-            });
-        self.close();
-        accepted
+        self.verdict(pair, own, peer, words).is_ok()
+    }
+
+    /// Consume the witness for one offered result, naming why it does not qualify.
+    fn verdict(&mut self, pair: Pair, own: u8, peer: u8, words: [u32; 3]) -> Result<(), PeerDetail> {
+        let verdict = match self.stage {
+            Stage::Result => Ok(()),
+            Stage::New => Err(PeerDetail::StageNew),
+            Stage::Station => Err(PeerDetail::StageStation),
+            Stage::Current => Err(PeerDetail::StageCurrent),
+            Stage::Closed => Err(self.closed),
+        }
+        .and_then(|()| {
+            (own < 8
+                && peer < 8
+                && own != peer
+                && self.start.is_some_and(|start| {
+                    start.pair == pair && start.lanes == ((1 << own) | (1 << peer))
+                }))
+            .then_some(())
+            .ok_or(PeerDetail::Lanes)
+        })
+        .and_then(|()| {
+            self.member
+                .is_some_and(|member| member.pair == pair && member.lane == peer && member.words == words)
+                .then_some(())
+                .ok_or(PeerDetail::Words)
+        });
+        self.close(PeerDetail::ClosedConsumed);
+        verdict
     }
 }
 
@@ -346,7 +420,7 @@ mod retail {
             }
             let Some(pair) = pair(base, manager).filter(|_| descriptor != 0 && fresh) else {
                 if op != 0xb6 {
-                    witness.close();
+                    witness.close(PeerDetail::ClosedReceive);
                 }
                 return;
             };
@@ -381,7 +455,7 @@ mod retail {
                     let (stations, lanes) = masks(manager);
                     witness.select(pair, source as u8, stations, lanes);
                 }
-                0xc2 | 0xc3 => witness.close(),
+                0xc2 | 0xc3 => witness.close(PeerDetail::ClosedReceive),
                 _ => {}
             }
         });
@@ -409,7 +483,7 @@ mod retail {
             let caller = x(ctx, 30);
             let owner = manager(base);
             if owner != member.pair.manager {
-                witness.close();
+                witness.close(PeerDetail::ClosedOwner);
                 return;
             }
             let source = x(ctx, 1);
@@ -481,30 +555,47 @@ mod retail {
         current_manager: usize,
         own: u8,
         peer: u8,
-    ) -> bool {
+    ) -> Result<(), PeerDetail> {
         unsafe {
             let base = base();
+            if let Some(detail) = witness.unqualified() {
+                return Err(detail);
+            }
             let (Some(member), Some(start)) = (witness.member, witness.start) else {
-                return false;
+                return Err(PeerDetail::Unarmed);
             };
             let pair = member.pair;
-            if current_manager == 0
+            // The same checks in the same order; the first that fails is named.
+            let failed = if current_manager == 0
                 || current_manager != manager(base)
                 || current_manager != pair.manager
-                || self::pair(base, current_manager) != Some(pair)
-                || fresh(current_manager)
-                || masks(current_manager) != (pair.stations(), start.lanes)
-                || read::<u32>(base, 0x531448c) != pair.stations()
-                || read::<u32>(base, 0x5314494) != start.lanes
-                || peer != member.lane
-                || words(pair.current(member.lane), [0xc, 0x10, 0x14]) != member.words
-                || read::<u8>(base, 0x5313f08 + usize::from(peer) * 0xb0) != pair.peer_station
             {
-                witness.close();
-                return false;
+                Some(PeerDetail::Manager)
+            } else if self::pair(base, current_manager) != Some(pair) {
+                Some(PeerDetail::Pair)
+            } else if fresh(current_manager) {
+                Some(PeerDetail::Fresh)
+            } else if masks(current_manager) != (pair.stations(), start.lanes) {
+                Some(PeerDetail::Masks)
+            } else if read::<u32>(base, 0x531448c) != pair.stations()
+                || read::<u32>(base, 0x5314494) != start.lanes
+            {
+                Some(PeerDetail::Rows)
+            } else if peer != member.lane {
+                Some(PeerDetail::Lane)
+            } else if words(pair.current(member.lane), [0xc, 0x10, 0x14]) != member.words {
+                Some(PeerDetail::Current)
+            } else if read::<u8>(base, 0x5313f08 + usize::from(peer) * 0xb0) != pair.peer_station {
+                Some(PeerDetail::Station)
+            } else {
+                None
+            };
+            if let Some(detail) = failed {
+                witness.close(detail);
+                return Err(detail);
             }
             let row = base + 0x5313f68 + usize::from(peer) * 0xb0;
-            witness.consume(pair, own, peer, words(row, [0, 8, 0x10]))
+            witness.verdict(pair, own, peer, words(row, [0, 8, 0x10]))
         }
     }
 
@@ -622,6 +713,79 @@ mod tests {
         text[first] ^= 1;
         text[second] ^= 1;
         assert_eq!(first_window_mismatch(&text, &windows), Some(first));
+    }
+
+    #[test]
+    fn every_peer_detail_has_its_own_word() {
+        use PeerDetail::*;
+        let all = [None, Visit, Unarmed, NoStart, ClosedArm, ClosedBegin, ClosedSelect, ClosedStationWrite,
+                   ClosedCurrentWrite, ClosedDispatch, ClosedReceive, ClosedOwner, ClosedConsumed, Manager,
+                   Pair, Fresh, Masks, Rows, Lane, Current, Station, StageNew, StageStation, StageCurrent,
+                   Lanes, Words];
+        assert_eq!(all.len(), PEER_DETAILS.len());
+        for (index, detail) in all.into_iter().enumerate() {
+            assert_eq!(detail as usize, index);
+            let mut witness = super::PeerWitness::new();
+            witness.close(detail);
+            assert_eq!(witness.unqualified(), Some(detail));
+        }
+        let unique: std::collections::HashSet<_> = PEER_DETAILS.iter().collect();
+        assert_eq!(unique.len(), PEER_DETAILS.len());
+    }
+
+    #[test]
+    fn verdict_names_the_first_closing_step_or_the_unfinished_stage() {
+        assert_eq!(PEER_DETAILS.len(), PeerDetail::Words as usize + 1);
+        assert_eq!(PeerWitness::new().unqualified(), Some(PeerDetail::Unarmed));
+        assert_eq!(PeerWitness::new().verdict(PAIR, 2, 3, MEMBER.words), Err(PeerDetail::StageNew));
+        assert_eq!(published_and_reused().verdict(PAIR, 2, 3, MEMBER.words), Ok(()));
+        assert_eq!(published_and_reused().verdict(PAIR, 2, 3, [0; 3]), Err(PeerDetail::Words));
+        assert_eq!(published_and_reused().verdict(PAIR, 1, 3, MEMBER.words), Err(PeerDetail::Lanes));
+
+        let mut armed = PeerWitness::new();
+        armed.arm(MEMBER, BODY);
+        assert_eq!(armed.unqualified(), Some(PeerDetail::NoStart));
+
+        let mut not_selected = station();
+        assert_eq!(not_selected.unqualified(), None);
+        assert_eq!(not_selected.verdict(PAIR, 2, 3, MEMBER.words), Err(PeerDetail::StageStation));
+
+        let mut rebuilt = station();
+        copy(&mut rebuilt);
+        publish(&mut rebuilt);
+        rebuilt.rebuild();
+        assert_eq!(rebuilt.verdict(PAIR, 2, 3, MEMBER.words), Err(PeerDetail::StageCurrent));
+
+        // The first closing step is kept; later closes do not replace it.
+        let mut moved = station();
+        copy(&mut moved);
+        publish(&mut moved);
+        moved.writer(PAIR.current(MEMBER.lane), BODY + 8, false, false);
+        moved.select(PAIR, PAIR.peer_station, PAIR.stations(), LANES);
+        assert_eq!(moved.unqualified(), Some(PeerDetail::ClosedCurrentWrite));
+        assert_eq!(moved.verdict(PAIR, 2, 3, MEMBER.words), Err(PeerDetail::ClosedCurrentWrite));
+
+        let mut consumed = published_and_reused();
+        assert_eq!(consumed.verdict(PAIR, 2, 3, MEMBER.words), Ok(()));
+        assert_eq!(consumed.unqualified(), Some(PeerDetail::ClosedConsumed));
+        consumed.clear();
+        assert_eq!(consumed.unqualified(), Some(PeerDetail::Unarmed));
+
+        let mut undispatched = PeerWitness::new();
+        undispatched.arm(MEMBER, BODY);
+        undispatched.finish_dispatch();
+        assert_eq!(undispatched.unqualified(), Some(PeerDetail::ClosedDispatch));
+        for (detail, close) in [(PeerDetail::ClosedArm, 0), (PeerDetail::ClosedBegin, 1), (PeerDetail::ClosedSelect, 2),
+                                (PeerDetail::ClosedStationWrite, 3)] {
+            let mut witness = station();
+            match close {
+                0 => witness.arm(Member { lane: 4, ..MEMBER }, BODY),
+                1 => witness.begin(PAIR, PAIR.peer_station, PAIR.stations(), LANES),
+                2 => witness.select(PAIR, PAIR.peer_station, PAIR.stations(), LANES),
+                _ => witness.writer(PAIR.station(MEMBER.lane), BODY, false, false),
+            }
+            assert_eq!(witness.unqualified(), Some(detail));
+        }
     }
 
     #[test]

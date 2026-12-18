@@ -307,36 +307,38 @@ unsafe fn private_record(
     owner: usize,
     record: &[u8; RECORD_SIZE],
     scored: Option<ScoredFrame>,
-) -> Result<[u8; RECORD_SIZE], Refusal> {
-    let fighter = u64::from_le_bytes(record[..8].try_into().map_err(|_| Refusal::Record)?);
+) -> Result<[u8; RECORD_SIZE], (Refusal, peer::PeerDetail)> {
+    let plain = |refusal| (refusal, peer::PeerDetail::None);
+    let fighter = u64::from_le_bytes(record[..8].try_into().map_err(|_| plain(Refusal::Record))?);
     let catalog = unsafe { load(load(load(base(), 0x532f730), 8), 0x168) };
     if catalog == 0 {
-        return Err(Refusal::Catalog);
+        return Err(plain(Refusal::Catalog));
     }
     let index_of: unsafe extern "C" fn(usize, u64) -> i32 =
         unsafe { std::mem::transmute(base() + 0x3264270) };
     let raw = unsafe { index_of(catalog, fighter) };
     if raw < 0 {
-        return Err(Refusal::Fighter);
+        return Err(plain(Refusal::Fighter));
     }
     let index = usize::from(raw as u8);
     if index >= ROSTER {
-        return Err(Refusal::Fighter);
+        return Err(plain(Refusal::Fighter));
     }
     let slot = unsafe { &*((owner + 0xc0 + index * RECORD_SIZE) as *const [u8; RECORD_SIZE]) };
     // Evaluated exactly as before (eagerly, once); only the refusal is now named.
     let calculated = match scored {
-        None => Err(Refusal::Frame),
+        None => Err(plain(Refusal::Frame)),
         Some(out) => {
             if slot[8..20] == record[8..20] || out.fighter != fighter || out.words != record[8..20] {
-                Err(Refusal::Frame)
+                Err(plain(Refusal::Frame))
             } else {
                 match unsafe { solo_lanes(base(), &out, slot) } {
-                    None => Err(Refusal::Lanes),
+                    None => Err(plain(Refusal::Lanes)),
                     Some((own, other)) => {
                         match with_peer(|witness| peer::qualified_result(witness, out.manager, own, other)) {
-                            Some(true) => Ok(CalculatedRating { visit, fighter, words: out.words }),
-                            _ => Err(Refusal::Peer),
+                            Some(Ok(())) => Ok(CalculatedRating { visit, fighter, words: out.words }),
+                            Some(Err(detail)) => Err((Refusal::Peer, detail)),
+                            None => Err((Refusal::Peer, peer::PeerDetail::Visit)),
                         }
                     }
                 }
@@ -345,9 +347,9 @@ unsafe fn private_record(
     };
     super::from_private_record(visit, slot, record, calculated.ok()).ok_or_else(|| {
         if slot[8..20] != record[8..20] {
-            calculated.err().unwrap_or(Refusal::Mismatch)
+            calculated.err().unwrap_or(plain(Refusal::Mismatch))
         } else {
-            Refusal::Mismatch
+            plain(Refusal::Mismatch)
         }
     })
 }
@@ -382,22 +384,22 @@ unsafe extern "C" fn ssc_rating_update(
                 // the private table reservation until the job and closure retire.
                 let result = original(owner, record, apply);
                 JOBS.producer.store(false, Release);
-                WRITES.record(scored, Writer::Companion, Refusal::Sent, result != 0);
+                WRITES.record(scored, Writer::Companion, Refusal::Sent, result != 0, peer::PeerDetail::None);
                 return result;
             },
             Ok(Producer::Stock) => {
                 let result = original(owner, record, apply);
                 JOBS.callbacks.fetch_sub(1, AcqRel);
-                WRITES.record(scored, Writer::Stock, Refusal::Sent, result != 0);
+                WRITES.record(scored, Writer::Stock, Refusal::Sent, result != 0, peer::PeerDetail::None);
                 return result;
             }
             Err((writer, why)) => {
-                WRITES.record(scored, writer, why, false);
+                WRITES.record(scored, writer, why, false, peer::PeerDetail::None);
                 return 0;
             }
         };
         let result = match unsafe {
-            record.as_ref().ok_or(Refusal::Record).and_then(|candidate| {
+            record.as_ref().ok_or((Refusal::Record, peer::PeerDetail::None)).and_then(|candidate| {
                 private_record(
                     visit,
                     owner,
@@ -411,11 +413,11 @@ unsafe extern "C" fn ssc_rating_update(
                 struct Aligned([u8; RECORD_SIZE]);
                 let private = Aligned(private);
                 let result = original(owner, &private.0, apply);
-                WRITES.record(scored, Writer::Private, Refusal::Sent, result != 0);
+                WRITES.record(scored, Writer::Private, Refusal::Sent, result != 0, peer::PeerDetail::None);
                 result
             }
-            Err(why) => {
-                WRITES.record(scored, Writer::Private, why, false);
+            Err((why, detail)) => {
+                WRITES.record(scored, Writer::Private, why, false, detail);
                 0
             }
         };

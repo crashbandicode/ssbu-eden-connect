@@ -404,7 +404,7 @@ const SKIPPED_DELETE: u8 = 4;
 /// The outcome of the last rating write. The game hook publishes it with one relaxed store
 /// (no lock, no I/O, no allocation); the SSC worker turns a new one into one events.log line.
 /// Word: bits 0..16 sequence (never 0 once written), bit 16 apply, bits 17..19 writer,
-/// bits 24..32 refusal, bit 32 native writer returned non-zero.
+/// bits 24..32 refusal, bit 32 native writer returned non-zero, bits 40..48 peer detail.
 struct WriteOutcome {
     word: std::sync::atomic::AtomicU64,
     skipped: std::sync::atomic::AtomicU8,
@@ -419,13 +419,14 @@ impl WriteOutcome {
     }
 
     /// Game thread. One load and one store, both relaxed; the hook is the only writer.
-    fn record(&self, apply: bool, writer: Writer, refusal: Refusal, accepted: bool) {
+    fn record(&self, apply: bool, writer: Writer, refusal: Refusal, accepted: bool, detail: peer::PeerDetail) {
         let seq = (self.word.load(Relaxed) & 0xffff) % 0xffff + 1;
         let word = seq
             | u64::from(apply) << 16
             | (writer as u64) << 17
             | (refusal as u64) << 24
-            | u64::from(accepted) << 32;
+            | u64::from(accepted) << 32
+            | (detail as u64) << 40;
         self.word.store(word, Relaxed);
     }
 
@@ -453,6 +454,11 @@ impl WriteOutcome {
         } else {
             format!("rating_write refused reason={reason} writer={writer} apply={apply}")
         };
+        let detail = ((word >> 40) & 0xff) as usize;
+        if detail != 0 {
+            line.push_str(" detail=");
+            line.push_str(peer::PEER_DETAILS.get(detail).copied().unwrap_or("unknown"));
+        }
         if more != 0 {
             line.push_str(&format!(" earlier_unlogged={more}"));
         }
@@ -524,21 +530,21 @@ mod tests {
         let outcome = WriteOutcome::new();
         let mut seen = 0;
         assert_eq!(outcome.line(&mut seen), None);
-        outcome.record(true, Writer::Private, Refusal::Owner, false);
+        outcome.record(true, Writer::Private, Refusal::Owner, false, peer::PeerDetail::None);
         assert_eq!(outcome.line(&mut seen).as_deref(),
             Some("rating_write refused reason=owner writer=private apply=yes"));
         assert_eq!(outcome.line(&mut seen), None);
-        outcome.record(false, Writer::Private, Refusal::Frame, false);
-        outcome.record(true, Writer::Private, Refusal::Sent, true);
+        outcome.record(false, Writer::Private, Refusal::Frame, false, peer::PeerDetail::None);
+        outcome.record(true, Writer::Private, Refusal::Sent, true, peer::PeerDetail::None);
         outcome.skip(SKIPPED_DELETE);
         outcome.skip(SKIPPED_BIRTH);
         assert_eq!(outcome.line(&mut seen).as_deref(),
             Some("rating_write sent writer=private apply=yes native=accepted earlier_unlogged=1 skipped_before_private=birth,delete"));
-        outcome.record(false, Writer::Companion, Refusal::Sent, false);
+        outcome.record(false, Writer::Companion, Refusal::Sent, false, peer::PeerDetail::None);
         let line = outcome.line(&mut seen).unwrap();
         assert!(line.starts_with("rating_write sent writer=companion apply=no native=declined"), "{line}");
         // The same outcome written again is still a new write.
-        outcome.record(false, Writer::Companion, Refusal::Sent, false);
+        outcome.record(false, Writer::Companion, Refusal::Sent, false, peer::PeerDetail::None);
         assert!(outcome.line(&mut seen).is_some());
         // Only words, never digits beyond the unlogged count.
         assert!(!line.contains("0x"));
@@ -552,20 +558,24 @@ mod tests {
         for (index, refusal) in all.into_iter().enumerate() {
             assert_eq!(refusal as usize, index);
             let outcome = WriteOutcome::new();
-            outcome.record(false, super::Writer::None, refusal, false);
+            outcome.record(false, super::Writer::None, refusal, false, peer::PeerDetail::None);
             let line = outcome.line(&mut 0).unwrap();
             assert!(line.contains(REFUSALS[index]), "{line}");
         }
         for (index, writer) in [super::Writer::None, super::Writer::Stock, super::Writer::Private,
                                 super::Writer::Companion].into_iter().enumerate() {
             let outcome = WriteOutcome::new();
-            outcome.record(true, writer, Mismatch, false);
+            outcome.record(true, writer, Mismatch, false, peer::PeerDetail::None);
             assert!(outcome.line(&mut 0).unwrap().contains(&format!("writer={}", WRITERS[index])));
         }
         let outcome = WriteOutcome::new();
         outcome.skip(SKIPPED_UNBIND);
-        outcome.record(true, super::Writer::Stock, Sent, true);
+        outcome.record(true, super::Writer::Stock, Sent, true, peer::PeerDetail::None);
         assert!(outcome.line(&mut 0).unwrap().ends_with(" skipped_before_private=unbind"));
+        let outcome = WriteOutcome::new();
+        outcome.record(true, super::Writer::Private, Peer, false, peer::PeerDetail::ClosedCurrentWrite);
+        assert_eq!(outcome.line(&mut 0).as_deref(),
+            Some("rating_write refused reason=peer writer=private apply=yes detail=closed-current-write"));
     }
 
     #[test]
@@ -573,7 +583,7 @@ mod tests {
         let outcome = WriteOutcome::new();
         outcome.word.store(0xffff, Relaxed);
         let mut seen = 0xffff;
-        outcome.record(true, Writer::Stock, Refusal::Sent, true);
+        outcome.record(true, Writer::Stock, Refusal::Sent, true, peer::PeerDetail::None);
         assert_eq!(outcome.word.load(Relaxed) & 0xffff, 1);
         let line = outcome.line(&mut seen).unwrap();
         assert!(!line.contains("earlier_unlogged"), "{line}");
