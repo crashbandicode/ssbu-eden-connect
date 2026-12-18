@@ -197,6 +197,22 @@ pub(super) unsafe fn removable_worker(manager: usize, base: usize, lower: usize,
 #[repr(u32)]
 pub(crate) enum Phase { Requested = 1, Running, Drained, Left = 5, Failed, Recovering, TransportEmpty, DrainedWithWorker }
 
+impl Phase {
+    /// The phase as `ssc.net/1` reports the park. The transport being empty is a
+    /// park still running; a drained manager that keeps its worker is drained.
+    pub(crate) fn park(self) -> crate::net_state::Park {
+        use crate::net_state::Park;
+        match self {
+            Phase::Requested => Park::Requested,
+            Phase::Running | Phase::TransportEmpty => Park::Running,
+            Phase::Drained | Phase::DrainedWithWorker => Park::Drained,
+            Phase::Left => Park::Left,
+            Phase::Failed => Park::Failed,
+            Phase::Recovering => Park::Recovering,
+        }
+    }
+}
+
 pub(crate) struct Transition(AtomicU64);
 
 impl Transition {
@@ -205,6 +221,21 @@ impl Transition {
     fn word(key: u32, phase: Phase) -> u64 { (phase as u64) << 32 | u64::from(key) }
 
     pub(super) fn busy(&self) -> bool { self.0.load(Acquire) != 0 }
+
+    /// The phase now held, if any.
+    pub(super) fn phase(&self) -> Option<Phase> {
+        Some(match self.0.load(Acquire) >> 32 {
+            1 => Phase::Requested,
+            2 => Phase::Running,
+            3 => Phase::Drained,
+            5 => Phase::Left,
+            6 => Phase::Failed,
+            7 => Phase::Recovering,
+            8 => Phase::TransportEmpty,
+            9 => Phase::DrainedWithWorker,
+            _ => return None,
+        })
+    }
 
     // A command awaiting the game's UI decision has no effect on existing I/O.
     pub(super) fn draining(&self) -> bool { self.0.load(Acquire) >> 32 > Phase::Requested as u64 }
@@ -314,7 +345,13 @@ mod active {
         }
     }
     pub(in crate::runtime::quickplay) fn manager_parked(id: u32, allowed_worker: bool) {
-        PARK.advance(id, TransportEmpty, if allowed_worker { DrainedWithWorker } else { Drained });
+        if PARK.advance(id, TransportEmpty, if allowed_worker { DrainedWithWorker } else { Drained }) {
+            crate::net_state::TAPS.visit(crate::net_state::Visit::Parked);
+        }
+    }
+    /// The park phase now, else the visit retirement phase (failed, recovering).
+    pub(in crate::runtime) fn park_state() -> crate::net_state::Park {
+        PARK.phase().or_else(|| STATE.phase()).map_or(crate::net_state::Park::None, super::Phase::park)
     }
     pub(in crate::runtime::quickplay) fn park_complete(id: u32) -> bool {
         PARK.owner(Drained) == Some(id) || PARK.owner(DrainedWithWorker) == Some(id)
@@ -906,6 +943,22 @@ mod tests {
             assert!(!change.request(12, true));
             assert!(!change.advance(11, Running, Drained));
             assert!(!change.reset(11, Left));
+        }
+    }
+
+    #[test]
+    fn every_phase_is_read_back_and_maps_to_a_park_name() {
+        use crate::net_state::Park;
+        assert!(Transition::new().phase().is_none());
+        let all = [
+            (Requested, Park::Requested), (Running, Park::Running), (Drained, Park::Drained),
+            (Left, Park::Left), (Failed, Park::Failed), (Recovering, Park::Recovering),
+            (TransportEmpty, Park::Running), (DrainedWithWorker, Park::Drained),
+        ];
+        for (phase, park) in all {
+            let held = Transition(std::sync::atomic::AtomicU64::new(Transition::word(7, phase)));
+            assert!(held.phase() == Some(phase));
+            assert_eq!(phase.park(), park);
         }
     }
 }

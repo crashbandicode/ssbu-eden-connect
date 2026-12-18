@@ -131,6 +131,8 @@ impl Admission {
     // instead of waiting for, or trusting a partial publication.
     fn publish_peers(&self, snapshot: [u32; official::RETAINED_PEERS]) {
         use Ordering::SeqCst;
+        #[cfg(any(test, target_os = "switch"))]
+        crate::net_state::TAPS.peers(snapshot.iter().filter(|ip| **ip != 0).count());
         if self.peers.iter().zip(snapshot).all(|(slot, ip)| slot.load(SeqCst) == ip) {
             return;
         }

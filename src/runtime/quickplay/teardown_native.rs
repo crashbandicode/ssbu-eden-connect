@@ -168,6 +168,7 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
                                                        sealed_empty, super::park::entered_native()) {
                 let remove: unsafe extern "C" fn(usize) = std::mem::transmute(base + REMOVE_WORKER);
                 remove(owner);
+                crate::net_state::TAPS.worker_removed();
             }
             if same() && parked_native(manager, base, lower, system, mesh, sealed_empty, untouched) {
                 // Keep the history witness live through the claim whenever the

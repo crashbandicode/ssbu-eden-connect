@@ -315,7 +315,7 @@ fn header() -> Header {
 #[test]
 fn registration_requires_the_exact_bridge_contract() {
     let api = Api { header: header(), register: Some(register), publish: Some(publish), event: Some(publish) };
-    let registered = Registered::register(&api).unwrap();
+    let registered = Registered::register(&api, NAME, SCHEMA_ID, VERSION).unwrap();
     assert_eq!(REGISTERED.load(Ordering::Relaxed), 1);
     assert!(registered.send(b"x"));
     PUBLISH_RESULT.store(1, Ordering::Relaxed);
@@ -332,9 +332,9 @@ fn registration_requires_the_exact_bridge_contract() {
     ];
     for header in refused {
         let api = Api { header, register: Some(register), publish: Some(publish), event: Some(publish) };
-        assert!(Registered::register(&api).is_none());
+        assert!(Registered::register(&api, NAME, SCHEMA_ID, VERSION).is_none());
     }
     let api = Api { header: header(), register: Some(register), publish: Some(publish), event: None };
-    assert!(Registered::register(&api).is_none());
+    assert!(Registered::register(&api, NAME, SCHEMA_ID, VERSION).is_none());
     assert_eq!(REGISTERED.load(Ordering::Relaxed), 1);
 }

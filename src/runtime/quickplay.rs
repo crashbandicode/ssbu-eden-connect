@@ -50,6 +50,9 @@ pub(in crate::runtime) fn private_selected_this_boot() -> bool {
 const INTERRUPTED: u8 = u8::MAX;
 static PRIVATE_ROUTE: AtomicU8 = AtomicU8::new(ServiceId::Nintendo as u8);
 
+/// The service the route names, for `ssc.net/1`.
+pub(in crate::runtime) fn route_service() -> Option<ServiceId> { destination() }
+
 fn destination() -> Option<ServiceId> {
     crate::relay::quickplay::service::SERVICES.get(PRIVATE_ROUTE.load(Ordering::Acquire) as usize)
         .map(|descriptor| descriptor.id)
@@ -165,6 +168,7 @@ pub(super) fn allow_online_decision(owns_input: bool) -> bool {
     match destination() {
         Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => {
             teardown_native::STOCK_HISTORY.opened();
+            crate::net_state::TAPS.visit(crate::net_state::Visit::Entered);
             switch::clear_cause();
             true
         }
@@ -485,5 +489,7 @@ impl<P: EntryProvider> Drop for Entry<P> {
         if P::PROFILE == NativeProfile::OpenSmash { save_view::retired(self.bound); }
         let _ = READY.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
         let _ = SELECTED.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
+        crate::net_state::TAPS.peers(0);
+        crate::net_state::TAPS.visit(crate::net_state::Visit::Closed);
     }
 }

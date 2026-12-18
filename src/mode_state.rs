@@ -239,16 +239,28 @@ pub fn active(painted: Option<Painted>, now_ms: u64) -> bool {
     painted.is_some_and(|p| now_ms.checked_sub(p.at_ms).is_some_and(|age| age <= MAX_AGE_MS))
 }
 
-struct Buf<'a> {
-    out: &'a mut [u8; MAX_PAYLOAD],
+/// A fixed output slice; a write that does not fit cuts it and every later write fails.
+pub(crate) struct Buf<'a> {
+    out: &'a mut [u8],
     len: usize,
     cut: bool,
+}
+
+impl<'a> Buf<'a> {
+    pub(crate) fn new(out: &'a mut [u8]) -> Self {
+        Self { out, len: 0, cut: false }
+    }
+
+    /// The bytes written, or None once anything was cut.
+    pub(crate) fn finish(&self) -> Option<usize> {
+        (!self.cut).then_some(self.len)
+    }
 }
 
 impl Write for Buf<'_> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         let end = self.len + s.len();
-        if end > MAX_PAYLOAD {
+        if end > self.out.len() {
             self.cut = true;
             return Err(core::fmt::Error);
         }
@@ -267,7 +279,7 @@ pub fn encode(out: &mut [u8; MAX_PAYLOAD], rev: u64, painted: Option<Painted>, n
 fn encode_in(rows: &[Row], out: &mut [u8; MAX_PAYLOAD], rev: u64, painted: Option<Painted>, now_ms: u64) -> Option<usize> {
     let live = active(painted, now_ms);
     let shown = painted.filter(|_| live).map(|p| p.shown);
-    let mut buf = Buf { out, len: 0, cut: false };
+    let mut buf = Buf::new(out);
     let focus = shown.map_or("unknown", Shown::mode);
     let _ = writeln!(buf, "schema=ssc.mode/1\nrev={rev}\nboot=0\nack=0\nack.result=unsupported\nfocus={focus}");
     let _ = writeln!(buf, "observation={}\nobservation.active={}",
@@ -279,7 +291,7 @@ fn encode_in(rows: &[Row], out: &mut [u8; MAX_PAYLOAD], rev: u64, painted: Optio
         None => ("unknown", ""),
     };
     let _ = writeln!(buf, "mode={focus}\nservice={service}\nlabel=\"{}\"", Quoted(label));
-    (!buf.cut).then_some(buf.len)
+    buf.finish()
 }
 
 /// Publish when the observation or its freshness changed, at most every `INTERVAL_MS`.
@@ -374,12 +386,12 @@ pub struct Registered {
 pub const PUBLISHED: i32 = 0;
 
 impl Registered {
-    pub fn register(api: &Api) -> Option<Self> {
+    pub fn register(api: &Api, name: &[u8], schema_id: u32, version: u32) -> Option<Self> {
         if !api.header.compatible() || api.event.is_none() {
             return None;
         }
         let publish = api.publish?;
-        let handle = api.register?(NAME.as_ptr(), NAME.len() as u32, SCHEMA_ID, VERSION);
+        let handle = api.register?(name.as_ptr(), name.len() as u32, schema_id, version);
         (handle >= 0).then_some(Self { handle, publish })
     }
 

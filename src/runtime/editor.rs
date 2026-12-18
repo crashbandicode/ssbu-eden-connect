@@ -338,7 +338,11 @@ impl Editor {
         if !switch::failed_open(generation, direct) { return false; }
         match cause {
             Some(cause) => switch::set_cause(cause),
-            None => switch::clear_cause(),
+            None => {
+                // No known cause: the banner says "Switch failed".
+                crate::net_state::TAPS.cause(None);
+                switch::clear_cause();
+            }
         }
         self.publish(message);
         true
@@ -359,6 +363,7 @@ impl Editor {
                 Ok(None) => (),
                 Err(error) => {
                     super::event(&super::event_log::visit_closed(error.kind(), error.raw_os_error()));
+                    crate::net_state::TAPS.closed(error.kind());
                     let key = online.owner();
                     self.online = None;
                     super::quickplay::teardown::retired(key);

@@ -49,13 +49,18 @@ fn file_row(service: Option<ServiceId>) -> Option<usize> {
 pub(in crate::runtime) fn set_cause(cause: Cause) {
     let route = file_row(destination());
     let _ = CAUSE.fetch_update(Release, Acquire, |old| Some(cause.pack(Cause::unpack(old).1.or(route))));
+    crate::net_state::TAPS.cause(Some(cause));
 }
 pub(in crate::runtime) fn clear_cause() {
     CAUSE.store(0, Release);
 }
 /// Record the cause behind a status text; an unlisted text changes nothing.
 pub(in crate::runtime) fn note(status: &str) {
-    if let Some(cause) = Cause::of(status) { set_cause(cause); }
+    match Cause::of(status) {
+        Some(cause) => set_cause(cause),
+        // A failure whose status text has no listed cause: the banner says "Switch failed".
+        None => crate::net_state::TAPS.cause(None),
+    }
 }
 const CLOSED: &str = "Online switch closed";
 pub(super) const SERVICE_LIST: &str = "sd:/ultimate/smash-switch-connect/online-services.txt";
@@ -122,6 +127,7 @@ pub(in crate::runtime) fn request() -> bool {
         s.refuse(id, &CLOCK);
         return false;
     }
+    crate::net_state::TAPS.visit(crate::net_state::Visit::Requested);
     // Entering Nintendo Online dismisses the fallback and starts a fresh cycle.
     if cause().is_none() { s.after_fallback = None; }
     clear_cause();
@@ -146,6 +152,7 @@ pub(super) fn publish_ready(key: u64) -> io::Result<()> {
         return Err(io::ErrorKind::Interrupted.into());
     }
     READY.store(key, Release);
+    crate::net_state::TAPS.visit(crate::net_state::Visit::Admitted);
     OPENING.store(0, Release);
     clear_cause();
     Ok(())

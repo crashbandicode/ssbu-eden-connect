@@ -267,11 +267,16 @@ impl<A:Copy> Held<A>{
 }
 
 /// Delivery counters: delivered, retry attempts, and one per [`Refusal`].
-pub struct Counts{delivered:AtomicU64,retried:AtomicU64,refused:[AtomicU64;REASONS]}
+pub struct Counts{delivered:AtomicU64,retried:AtomicU64,refused:[AtomicU64;REASONS],mirror:Option<fn(Offer)>}
 impl Counts{
     #[allow(clippy::new_without_default)]
     pub const fn new()->Self{
-        Self{delivered:AtomicU64::new(0),retried:AtomicU64::new(0),refused:[const{AtomicU64::new(0)};REASONS]}
+        Self{delivered:AtomicU64::new(0),retried:AtomicU64::new(0),refused:[const{AtomicU64::new(0)};REASONS],mirror:None}
+    }
+    /// Counts like [`Counts::new`] and also hands every recorded outcome to `mirror`,
+    /// which must only do atomic work (it runs wherever `record` runs).
+    pub const fn mirrored(mirror:fn(Offer))->Self{
+        Self{delivered:AtomicU64::new(0),retried:AtomicU64::new(0),refused:[const{AtomicU64::new(0)};REASONS],mirror:Some(mirror)}
     }
     pub fn record(&self,offer:Offer){
         let counter=match offer{
@@ -280,6 +285,7 @@ impl Counts{
             Offer::Refused(reason)=>&self.refused[reason as usize],
         };
         counter.fetch_add(1,Ordering::Relaxed);
+        if let Some(mirror)=self.mirror{mirror(offer);}
     }
     /// Read and reset: (delivered, retried, refused per [`Refusal::ALL`]).
     pub fn take(&self)->(u64,u64,[u64;REASONS]){

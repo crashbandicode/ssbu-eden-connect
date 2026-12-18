@@ -943,7 +943,7 @@ impl Forward {
             outgoing: vec![0; BUFFER].into_boxed_slice(),
             held: Held::new(),
             delivery: Arc::new(Counts::new()),
-            forwarding: Counts::new(),
+            forwarding: Counts::mirrored(crate::net_state::forwarded),
         })
     }
 
@@ -1048,7 +1048,10 @@ impl Forward {
                 match send(route, payload) {
                     Ok(offer) => Ok(offer),
                     Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(Offer::Refused(Refusal::Denied)),
-                    Err(err) => Err(err),
+                    Err(err) => {
+                        crate::net_state::TAPS.send_error(err.kind());
+                        Err(err)
+                    }
                 }
             },
             std::thread::yield_now,
