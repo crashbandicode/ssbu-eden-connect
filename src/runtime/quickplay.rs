@@ -357,14 +357,9 @@ impl<P: EntryProvider> Entry<P> {
             crate::relay::quickplay::private_image::visit::before_private_selection()?;
             open_provider(bound, &|| preparing_service(key).filter(|current| *current == bound))
         };
-        let mut relay = if P::PROFILE == NativeProfile::OpenSmash && !fixture_override() {
-            if !matches!(preparation_mode(key), OnlineMode::Internal(_)) {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            prepare()?
-        } else {
-            P::PROFILE.prepare_on_mounted_save(preparation_mode(key), super::entry_exists, prepare)?
-        };
+        // The mounted save is probed for its marker only for a profile that plays on it. Every
+        // OpenSmash-profile service, fixture or signed, plays on its private image (below).
+        let mut relay = P::PROFILE.prepare_visit(preparation_mode(key), super::entry_exists, prepare)?;
         if HOOKS.get() != Some(&true) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }

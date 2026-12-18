@@ -104,8 +104,20 @@ impl NativeProfile {
         })
     }
 
-    /// Qualify the mounted fixture before opening its provider settings or constructing a JOIN.
-    pub fn prepare_on_mounted_save<T>(
+    /// True for a profile whose visit plays on the save the title has mounted. An OpenSmash
+    /// visit attaches its service's private image before any transport opens and the mounted
+    /// system image is refused while it is attached, so it never plays on the mounted save.
+    pub const fn plays_on_mounted_save(self) -> bool {
+        match self {
+            Self::OpenSmash => false,
+            Self::Arena => true,
+        }
+    }
+
+    /// Check the selection before opening provider settings or constructing a JOIN. Only a
+    /// profile that plays on the mounted save must also own it by its marker; the save of a
+    /// private-image profile is not probed (docs/DECISIONS.md, 2026-12-18, mounted-save marker).
+    pub fn prepare_visit<T>(
         self,
         selected: OnlineMode,
         exists: impl FnMut(&CStr) -> std::io::Result<bool>,
@@ -116,7 +128,7 @@ impl NativeProfile {
         };
         let key = visit.admission.get();
         if Self::from_key(key) != Some(self) || Self::visit(key) != Some(visit)
-            || !self.owns_mounted_save(exists)? {
+            || (self.plays_on_mounted_save() && !self.owns_mounted_save(exists)?) {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         prepare()
@@ -236,24 +248,46 @@ mod tests {
 
     #[test]
     fn admission_checks_selection_and_exclusive_mount_before_opening_settings() {
-        let profile = NativeProfile::OpenSmash;
+        let profile = NativeProfile::Arena;
+        assert!(profile.plays_on_mounted_save());
         let selected = OnlineMode::Internal(NativeProfile::visit(profile.key(3)).unwrap());
         for mode in [OnlineMode::Nintendo, OnlineMode::Closed,
-                     OnlineMode::Internal(NativeProfile::visit(NativeProfile::Arena.key(3)).unwrap())] {
-            assert!(profile.prepare_on_mounted_save::<()>(
+                     OnlineMode::Internal(NativeProfile::visit(NativeProfile::OpenSmash.key(3)).unwrap())] {
+            assert!(profile.prepare_visit::<()>(
                 mode, |_| panic!("wrong provider probed storage"), || panic!("opened provider"),
             ).is_err());
         }
         for (own, other) in [(false, false), (false, true), (true, true), (true, false)] {
             let mut prepared = false;
-            let result = profile.prepare_on_mounted_save(selected,
+            let result = profile.prepare_visit(selected,
                 |path| Ok(if path == profile.save_marker() { own } else { other }),
                 || { prepared = true; Ok(()) });
             assert_eq!(result.is_ok(), own && !other);
             assert_eq!(prepared, own && !other);
         }
-        assert!(profile.prepare_on_mounted_save::<()>(selected,
+        assert!(profile.prepare_visit::<()>(selected,
             |_| Err(std::io::ErrorKind::InvalidData.into()), || panic!("opened after FS error")).is_err());
+    }
+
+    #[test]
+    fn a_private_image_profile_checks_its_selection_and_never_probes_the_mounted_save() {
+        let profile = NativeProfile::OpenSmash;
+        assert!(!profile.plays_on_mounted_save());
+        let selected = OnlineMode::Internal(NativeProfile::visit(profile.key(3)).unwrap());
+        for mode in [OnlineMode::Nintendo, OnlineMode::Closed,
+                     OnlineMode::Internal(NativeProfile::visit(NativeProfile::Arena.key(3)).unwrap())] {
+            assert!(profile.prepare_visit::<()>(
+                mode, |_| panic!("probed the mounted save"), || panic!("opened provider"),
+            ).is_err());
+        }
+        // Neither marker, either marker, or an unreadable save: the outcome is the provider's own.
+        let mut prepared = 0;
+        assert!(profile.prepare_visit(selected, |_| panic!("probed the mounted save"),
+            || { prepared += 1; Ok(()) }).is_ok());
+        let refused = profile.prepare_visit::<()>(selected, |_| panic!("probed the mounted save"),
+            || { prepared += 1; Err(std::io::ErrorKind::NotFound.into()) });
+        assert_eq!(refused.err().unwrap().kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(prepared, 2);
     }
 
     #[test]

@@ -103,6 +103,43 @@ fn binding_comes_from_the_parsed_install_and_real_join_only() {
 }
 
 #[test]
+fn a_fixture_service_without_the_save_marker_opens_its_private_image_and_arena_is_still_refused() {
+    let temp = Temp::new();
+    assert!(ServiceId::Internal.descriptor().fixture_settings);
+    let b = key(1, 3, 4, 5, "Mock");
+    let selected = OnlineMode::Internal(NativeProfile::visit(NativeProfile::OpenSmash.key(3)).unwrap());
+    let mut buffer = vec![0x40; IMAGE_SIZE];
+    // The mounted save carries no marker, and the visit does not look for one.
+    let mut file = NativeProfile::OpenSmash
+        .prepare_visit(selected, |_| panic!("probed the mounted save"), || opened(&temp.0, b, &mut buffer))
+        .unwrap();
+    assert!(!file.has_image());
+    file.commit(b, &fresh(9), || Some(b)).unwrap();
+    assert!(disk(&b.directory(&temp.0), "image.bin")[72..] == fresh(9)[..]);
+    let reopened = NativeProfile::OpenSmash
+        .prepare_visit(selected, |_| panic!("probed the mounted save"), || opened(&temp.0, b, &mut buffer))
+        .unwrap();
+    assert!(reopened.has_image());
+    assert!(buffer == fresh(9));
+
+    // A profile that plays on the mounted save still needs its own marker, and only its own.
+    let arena = OnlineMode::Internal(NativeProfile::visit(NativeProfile::Arena.key(3)).unwrap());
+    for (own, other) in [(false, false), (false, true), (true, true)] {
+        denied(
+            NativeProfile::Arena.prepare_visit::<()>(
+                arena,
+                |path| Ok(if path == NativeProfile::Arena.save_marker() { own } else { other }),
+                || panic!("opened on a save that is not the Arena fixture's"),
+            ),
+            io::ErrorKind::PermissionDenied,
+        );
+    }
+    assert!(NativeProfile::Arena
+        .prepare_visit(arena, |path| Ok(path == NativeProfile::Arena.save_marker()), || Ok(()))
+        .is_ok());
+}
+
+#[test]
 fn account_namespace_survives_listener_change_but_never_loads_another_accounts_image() {
     let temp = Temp::new();
     let a = key(1, 1, 2, 3, "P");
