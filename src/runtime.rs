@@ -107,10 +107,21 @@ fn errno() -> io::Error {
     unsafe { io::Error::from_raw_os_error(*libc::errno_loc() as i32) }
 }
 fn socket_failure(call: &str, e: io::Error) -> io::Error {
-    let line = format!("socket_error call={call} errno={:?}", e.raw_os_error());
-    // Send, receive and close errors can repeat per packet, and a close can run on any thread.
-    if matches!(call, "socket" | "bind") { event(&line); } else { log_only(&line); }
+    // Every occurrence stays in the Skyline log. This can run per packet and on any thread, so
+    // it only counts here; the worker writes events.log (see `flush_socket_errors`).
+    log_only(&format!("socket_error call={call} errno={:?}", e.raw_os_error()));
+    SOCKET_ERRORS.record(call, e.raw_os_error());
     e
+}
+static SOCKET_ERRORS: event_log::SocketErrors = event_log::SocketErrors::new();
+// Worker only: one line for the first error of each (call, code) pair of this visit.
+fn flush_socket_errors() {
+    SOCKET_ERRORS.first_lines(event);
+}
+// Worker only, when a visit ends: the count of every pair, then the table starts over.
+fn socket_error_summary() {
+    flush_socket_errors();
+    if let Some(line) = SOCKET_ERRORS.summary() { event(&line); }
 }
 impl Drop for BoundUdp {
     fn drop(&mut self) {
@@ -493,9 +504,11 @@ extern "C" fn worker(_: *mut libc::c_void) {
         mode_provider.service();
         if session.is_some() && !local_scene::active() {
             session.take().unwrap().end_visit();
+            socket_error_summary();
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host);
         }
         editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host));
+        flush_socket_errors();
         if session.is_none(){
             game::actions::discard_idle(&mut actions);
             let visit=game::visit();

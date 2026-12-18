@@ -136,9 +136,11 @@ pub fn reply(packet: &[u8]) -> Option<Reply> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn card_runtime_has_no_file_command_or_sd_event_sink() {
+    // The SD event sink came back by operator Ruling 167 (runtime/event_log.rs): event lines
+    // only, written by SSC's own threads. No file is ever read as a command.
+    fn card_runtime_has_no_file_command() {
         let runtime = include_str!("runtime.rs");
-        for removed in ["command.txt", "events.log", "developer-automation", "model::consume("] {
+        for removed in ["command.txt", "developer-automation", "model::consume("] {
             assert!(!runtime.contains(removed), "{removed}");
         }
         assert!(runtime.contains("skyline::logging::log(msg)"));

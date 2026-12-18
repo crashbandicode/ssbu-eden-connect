@@ -76,6 +76,87 @@ pub(super) fn status_changed(text: &str) -> bool {
     changed(&LAST_STATUS, text)
 }
 
+/// The socket calls whose errors are counted.
+const CALLS: [&str; 5] = ["socket", "bind", "sendto", "recvfrom", "close"];
+/// Distinct (call, code) pairs kept per visit; errors past that are counted together.
+const PAIRS: usize = 8;
+
+/// Socket errors since the last summary. The first of each (call, code) pair becomes one line,
+/// later ones are only counted, and `summary` gives the counts when a visit ends. `record` is
+/// a few atomic steps, so any thread may call it; the other two are for the worker.
+pub(super) struct SocketErrors {
+    // 0 is empty; else bit 40 set, the call index in bits 32..40 and the code in the low 32.
+    keys: [AtomicU64; PAIRS],
+    counts: [AtomicU64; PAIRS],
+    // One bit for each slot whose first line was written.
+    written: AtomicU64,
+    more: AtomicU64,
+}
+
+impl SocketErrors {
+    pub(super) const fn new() -> Self {
+        Self {
+            keys: [const { AtomicU64::new(0) }; PAIRS],
+            counts: [const { AtomicU64::new(0) }; PAIRS],
+            written: AtomicU64::new(0),
+            more: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn record(&self, call: &str, code: Option<i32>) {
+        let Some(call) = CALLS.iter().position(|known| *known == call) else { return };
+        let key = 1 << 40 | (call as u64) << 32 | u64::from(code.unwrap_or(0) as u32);
+        for (slot, count) in self.keys.iter().zip(&self.counts) {
+            let held = match slot.compare_exchange(0, key, Relaxed, Relaxed) {
+                Ok(_) => key,
+                Err(held) => held,
+            };
+            if held == key {
+                count.fetch_add(1, Relaxed);
+                return;
+            }
+        }
+        self.more.fetch_add(1, Relaxed);
+    }
+
+    fn name(key: u64) -> (&'static str, i32) {
+        (CALLS.get((key >> 32 & 0xff) as usize).copied().unwrap_or("?"), key as u32 as i32)
+    }
+
+    /// Calls `line` once for each pair that has no line yet.
+    pub(super) fn first_lines(&self, mut line: impl FnMut(&str)) {
+        for (index, slot) in self.keys.iter().enumerate() {
+            let key = slot.load(Relaxed);
+            let bit = 1 << index;
+            if key != 0 && self.written.fetch_or(bit, Relaxed) & bit == 0 {
+                let (call, code) = Self::name(key);
+                line(&format!("socket_error call={call} errno={code}"));
+            }
+        }
+    }
+
+    /// `socket_errors call/code=count ...` for this visit, or `None` when there were none.
+    /// The table is empty afterwards. An error recorded during this call may be counted in
+    /// the next summary instead.
+    pub(super) fn summary(&self) -> Option<String> {
+        let mut text = String::new();
+        for (slot, count) in self.keys.iter().zip(&self.counts) {
+            let key = slot.swap(0, Relaxed);
+            let n = count.swap(0, Relaxed);
+            if key != 0 {
+                let (call, code) = Self::name(key);
+                text.push_str(&format!(" {call}/{code}={n}"));
+            }
+        }
+        let more = self.more.swap(0, Relaxed);
+        if more != 0 {
+            text.push_str(&format!(" more={more}"));
+        }
+        self.written.store(0, Relaxed);
+        (!text.is_empty()).then(|| format!("socket_errors{text}"))
+    }
+}
+
 #[cfg(target_os = "switch")]
 pub(super) use card::append;
 
@@ -218,6 +299,41 @@ mod tests {
         // The shared state behaves the same way.
         assert!(status_changed("Left the room"));
         assert!(!status_changed("Left the room"));
+    }
+
+    #[test]
+    fn socket_errors_log_the_first_of_each_pair_and_sum_up_at_visit_end() {
+        let errors = SocketErrors::new();
+        let lines = |errors: &SocketErrors| {
+            let mut lines = Vec::new();
+            errors.first_lines(|line| lines.push(line.to_owned()));
+            lines
+        };
+        assert!(lines(&errors).is_empty());
+        assert_eq!(errors.summary(), None);
+        for _ in 0..37 {
+            errors.record("sendto", Some(11));
+        }
+        errors.record("recvfrom", Some(104));
+        errors.record("not a call", Some(1));
+        assert_eq!(lines(&errors), ["socket_error call=sendto errno=11", "socket_error call=recvfrom errno=104"]);
+        // Nothing more for a pair that already has its line.
+        errors.record("sendto", Some(11));
+        assert!(lines(&errors).is_empty());
+        errors.record("close", None);
+        assert_eq!(lines(&errors), ["socket_error call=close errno=0"]);
+        assert_eq!(errors.summary().unwrap(), "socket_errors sendto/11=38 recvfrom/104=1 close/0=1");
+        // The next visit starts empty and logs a first line again.
+        assert_eq!(errors.summary(), None);
+        errors.record("sendto", Some(11));
+        assert_eq!(lines(&errors), ["socket_error call=sendto errno=11"]);
+        // Past eight distinct pairs the rest is one count.
+        for code in 0..10 {
+            errors.record("bind", Some(code));
+        }
+        let summary = errors.summary().unwrap();
+        assert!(summary.starts_with("socket_errors sendto/11=1 bind/0=1 "), "{summary}");
+        assert!(summary.ends_with(" bind/6=1 more=3"), "{summary}");
     }
 
     #[test]
