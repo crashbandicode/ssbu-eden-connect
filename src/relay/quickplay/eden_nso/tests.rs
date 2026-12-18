@@ -168,7 +168,7 @@ fn failed_or_stale_handshake_cannot_publish_admission() {
     }
 }
 
-fn peer_visit(owner: BoundService, peers: &[Ipv4Addr]) -> Admitted {
+pub(crate) fn peer_visit(owner: BoundService, peers: &[Ipv4Addr]) -> Admitted {
     Routes::new(owner, entries().into_boxed_slice(), peers.into())
         .unwrap()
         .verify_roles(std::sync::Arc::from(&b"test CA"[..]), || Some(owner), |_, _| Ok(()))

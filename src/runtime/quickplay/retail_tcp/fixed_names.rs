@@ -3,7 +3,7 @@
 use super::{current_websocket, service_scope, BoundService, InlineCtx, ServiceScope};
 use crate::runtime::quickplay::{account, ServiceId};
 use skyline::hooks::{getRegionAddress, Region};
-use crate::relay::quickplay::eden_nso::{kept_literal, nsd_miss, station_conversion, Conversion, NSD_MISS, STATION_LITERALS};
+use crate::relay::quickplay::eden_nso::{nsd_miss, Conversion, NSD_MISS};
 use std::{ffi::CStr, net::Ipv4Addr, sync::OnceLock};
 
 const NSD: crate::imports::Import = crate::imports::Import {
@@ -115,12 +115,7 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
     // routes. Refusing them stops the title's StationURL parser. A peer's
     // station reaches this visit only here, so the same read of the visit
     // records a kept literal that is one of its provisioned peers.
-    let conversion = text.and_then(|text| account::with_companion(bound, |visit| {
-        let conversion = station_conversion(STATION_LITERALS, visit.stream_address(bound, text, None), native);
-        if let Some(literal) = kept_literal(conversion, native) { visit.matched(bound, literal); }
-        Some(conversion)
-    })).unwrap_or_else(|| station_conversion(STATION_LITERALS, None, native));
-    match conversion {
+    match account::convert_station(bound, text, native) {
         Conversion::Route(ip) => {
             ctx.registers[8].set_x(u64::from(u32::from_ne_bytes(ip.octets())));
             ctx.registers[0].set_x(1);

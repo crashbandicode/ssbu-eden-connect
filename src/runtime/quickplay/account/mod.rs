@@ -146,7 +146,7 @@ impl Drop for Companion {
 
 enum Cache {
     Relay([u8; CACHE_CAPACITY]),
-    Companion(Box<Companion>),
+    Companion(Arc<Companion>),
 }
 
 struct Fixture {
@@ -197,6 +197,10 @@ impl Fixture {
 pub(super) struct Provider {
     fixture: Mutex<Option<Fixture>>,
     arena_fixture: Mutex<Option<Fixture>>,
+    // Only station_ip reads this view. A concurrent native send holds
+    // fixture, sometimes across the peer's only station conversion.
+    // Publication and withdrawal always take fixture before station.
+    station: Mutex<Option<Arc<Companion>>>,
 }
 
 impl Provider {
@@ -204,6 +208,7 @@ impl Provider {
         Self {
             fixture: Mutex::new(None),
             arena_fixture: Mutex::new(None),
+            station: Mutex::new(None),
         }
     }
 
@@ -261,9 +266,31 @@ impl Provider {
         if active.is_some() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        *active = Some(Fixture { visit: owner, cache: Cache::Companion(Box::new(Companion { seat: Arc::new(seat), routes: verified })),
+        let mut station = self.station.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+        let visit = Arc::new(Companion { seat: Arc::new(seat), routes: verified });
+        *station = Some(Arc::clone(&visit));
+        *active = Some(Fixture { visit: owner, cache: Cache::Companion(visit),
             country: None, length: 0, id: 0 });
         Ok(())
+    }
+
+    // The hook borrows the same routes and flags as datagram(), with one
+    // try-lock. No reference count operations or network I/O under this guard.
+    fn convert_station(&self, bound: BoundService, text: Option<&str>, native: Option<std::net::Ipv4Addr>)
+        -> crate::relay::quickplay::eden_nso::Conversion
+    {
+        use crate::relay::quickplay::eden_nso::{kept_literal, station_conversion, STATION_LITERALS};
+        text.and_then(|text| {
+            let station = self.station.try_lock().ok()?;
+            let visit = station.as_ref()?;
+            if visit.routes.owner() != bound || !visit.seat.available(bound, std::time::Instant::now()) {
+                return None;
+            }
+            let route = visit.routes.stream_address(bound, text, None);
+            let conversion = station_conversion(STATION_LITERALS, route, native);
+            if let Some(ip) = kept_literal(conversion, native) { visit.routes.matched(bound, ip); }
+            Some(conversion)
+        }).unwrap_or_else(|| station_conversion(STATION_LITERALS, None, native))
     }
 
     // Borrow a stable view across the title's synchronous native copy, without
@@ -302,6 +329,9 @@ impl Provider {
             .as_ref()
             .is_some_and(|fixture| fixture.visit == visit)
         {
+            if matches!(visit, Owner::Service(bound) if bound.service == ServiceId::EdenNso) {
+                *self.station.lock().unwrap_or_else(|error| error.into_inner()) = None;
+            }
             *current = None;
         }
     }
@@ -383,7 +413,7 @@ mod hooks;
 #[cfg(target_os = "switch")]
 mod stock;
 #[cfg(target_os = "switch")]
-pub(super) use hooks::{with_companion, install, publish, publish_companion, warm, withdraw};
+pub(super) use hooks::{convert_station, with_companion, install, publish, publish_companion, warm, withdraw};
 
 #[cfg(test)]
 mod tests {
@@ -497,6 +527,47 @@ mod tests {
             provider.load_outputs(Scope::Internal(visit(1)), &mut bytes, &mut length),
             Route::Closed
         );
+    }
+
+    #[test]
+    fn a_station_literal_seen_once_during_a_nat_send_opens_only_that_visits_peer() {
+        use crate::relay::quickplay::eden_nso::{tests::peer_visit, Conversion, Role};
+        use std::{net::{Ipv4Addr, SocketAddrV4}, num::NonZeroU32, time::{Duration, Instant}};
+
+        let provider = Provider::new();
+        let bound = BoundService { service: ServiceId::EdenNso, generation: NonZeroU32::MIN };
+        let peer = Ipv4Addr::new(192, 168, 88, 60);
+        let target = SocketAddrV4::new(peer, 50000);
+        let publish = |owner| {
+            let seat = Seat::new(owner, NonZeroU32::MIN, *b"CA", &[b'x'; 256],
+                                 Instant::now() + Duration::from_secs(60)).unwrap();
+            provider.publish_companion(peer_visit(owner, &[peer]), seat, || Some(owner)).unwrap();
+        };
+        let open = |owner| [false, true].map(|inbound| {
+            provider.with_companion(owner, |v| v.datagram(owner, target, inbound)) == Some(target)
+        });
+        publish(bound);
+        assert_eq!(open(bound), [false; 2]);
+
+        // send_guest keeps its read through the native send. Run the one
+        // station conversion on a second thread entirely inside that window.
+        let text = peer.to_string();
+        let kept = provider.with_companion(bound, |v| {
+            let ip = v.resolve_role(bound, Role::NatPrimary, "nat1.example")?;
+            v.datagram(bound, SocketAddrV4::new(ip, 102), false)?;
+            Some(std::thread::scope(|s| {
+                s.spawn(|| provider.convert_station(bound, Some(&text), Some(peer))).join().unwrap()
+            }))
+        });
+        assert!(matches!(kept, Some(Conversion::Native)));
+        assert_eq!(open(bound), [true; 2]);
+        provider.withdraw(bound.into());
+        assert_eq!(open(bound), [false; 2]);
+        let next = BoundService { generation: NonZeroU32::new(2).unwrap(), ..bound };
+        assert!(provider.station.lock().unwrap().is_none());
+        publish(next);
+        provider.convert_station(bound, Some(&text), Some(peer));
+        assert_eq!(open(next), [false; 2]);
     }
 
     #[test]

@@ -481,6 +481,14 @@ pub(in crate::runtime::quickplay) fn publish_companion(verified: Admitted, seat:
     result
 }
 
+pub(in crate::runtime::quickplay) fn convert_station(
+    bound: crate::relay::quickplay::service::BoundService,
+    text: Option<&str>,
+    native: Option<std::net::Ipv4Addr>,
+) -> crate::relay::quickplay::eden_nso::Conversion {
+    PROVIDER.convert_station(bound, text, native)
+}
+
 pub(in crate::runtime::quickplay) fn with_companion<T>(
     bound: crate::relay::quickplay::service::BoundService,
     read: impl FnOnce(&Admitted) -> Option<T>,
