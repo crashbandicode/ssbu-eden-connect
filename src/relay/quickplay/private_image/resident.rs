@@ -13,13 +13,25 @@ enum State {
     Restored,
 }
 
+/// The first image of a key is seeded in three steps: the default is staged at prepare, the
+/// ordinary working image is copied on an idle Main frame, and the commit follows on the editor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seeding {
+    Done,
+    Awaiting,
+    Taken { from_ordinary: bool },
+}
+
 pub(crate) struct Resident<'a> {
     reservation: ReservedVisit<'a>,
     binding: Binding,
     private_then_original_staging: Vec<u8>,
     original_working: Vec<u8>,
     state: State,
+    seeding: Seeding,
 }
+
+const SAVE_UUID: usize = 0x424070;
 
 fn buffer() -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
@@ -34,6 +46,20 @@ fn native_header(image: &[u8]) -> bool {
         && image[..4] == (IMAGE_SIZE as u32).to_le_bytes()
         && image[4..8] == 0x1b_u32.to_le_bytes()
         && image[8..12] == 0xd005_u32.to_le_bytes()
+}
+
+/// Copy the ordinary image into the seed when it is a native image. Otherwise the seed keeps the default.
+fn seed_from_ordinary(seed: &mut [u8], ordinary: &[u8]) -> bool {
+    if seed.len() != IMAGE_SIZE || !native_header(ordinary) {
+        return false;
+    }
+    seed.copy_from_slice(ordinary);
+    true
+}
+
+/// The private image gets its own save UUID, never the ordinary one. Kept apart so a ruling can drop it.
+fn apply_fresh_uuid(seed: &mut [u8], uuid: [u8; 16]) {
+    seed[SAVE_UUID..SAVE_UUID + 16].copy_from_slice(&uuid);
 }
 
 impl Resident<'static> {
@@ -53,15 +79,16 @@ impl Resident<'static> {
 }
 
 impl<'a> Resident<'a> {
-    fn first_use(
+    /// Stage the validated default for a key without an image; true when staged.
+    /// Nothing is committed here. An existing image is never staged or seeded.
+    fn stage_default(
         reservation: &mut ReservedVisit<'_>,
         binding: Binding,
         image: &mut [u8],
-        current: impl Fn() -> Option<Binding>,
         initialize: impl FnOnce(&mut [u8]) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         if reservation.has_image() {
-            return Ok(());
+            return Ok(false);
         }
         let generated = initialize(image).and_then(|()| {
             if native_header(image) {
@@ -75,7 +102,7 @@ impl<'a> Resident<'a> {
             reservation.finish(binding, binding)?;
             return Err(error);
         }
-        reservation.initialize_missing(binding, image, current)
+        Ok(true)
     }
 
     fn prepare_with(
@@ -89,7 +116,7 @@ impl<'a> Resident<'a> {
         let original_working = buffer()?;
         let mut reservation = reserve(&mut seed)?;
         binding.check(current())?;
-        Self::first_use(&mut reservation, binding, &mut seed, &current, initialize)?;
+        let staged = Self::stage_default(&mut reservation, binding, &mut seed, initialize)?;
         if !native_header(&seed) {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -99,7 +126,47 @@ impl<'a> Resident<'a> {
             private_then_original_staging: seed,
             original_working,
             state: State::Prepared,
+            seeding: if staged { Seeding::Awaiting } else { Seeding::Done },
         })
+    }
+
+    /// True until the first image of this key has been committed.
+    pub(crate) fn awaiting_seed(&self) -> bool {
+        self.seeding != Seeding::Done
+    }
+
+    /// On an idle settled Main frame under the native queue lock. One copy of the ordinary working
+    /// image into the seed; the working and staging images are never written. Returns whether the
+    /// ordinary image was usable. Otherwise the staged default stays.
+    pub(crate) fn take_seed(&mut self, working: &[u8]) -> io::Result<bool> {
+        if self.seeding != Seeding::Awaiting {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let from_ordinary = seed_from_ordinary(&mut self.private_then_original_staging, working);
+        self.seeding = Seeding::Taken { from_ordinary };
+        Ok(from_ordinary)
+    }
+
+    /// On the editor after `take_seed`. Give a seeded image its own UUID, then commit and verify it.
+    /// A fallback keeps the default's own UUID. Returns whether the image was seeded.
+    pub(crate) fn commit_seed(
+        &mut self,
+        uuid: impl FnOnce() -> [u8; 16],
+        current: impl Fn() -> Option<Binding>,
+    ) -> io::Result<bool> {
+        let Seeding::Taken { from_ordinary } = self.seeding else {
+            return Err(io::ErrorKind::WouldBlock.into());
+        };
+        let image = &mut self.private_then_original_staging;
+        if from_ordinary {
+            apply_fresh_uuid(image, uuid());
+        }
+        if !native_header(image) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.reservation.initialize_missing(self.binding, image, current)?;
+        self.seeding = Seeding::Done;
+        Ok(from_ordinary)
     }
 
     /// The callback owns the native views exclusively and has checked that the
@@ -112,7 +179,7 @@ impl<'a> Resident<'a> {
         staging: &mut [u8],
     ) -> io::Result<()> {
         self.binding.check(current)?;
-        if self.state != State::Prepared || !native_idle {
+        if self.state != State::Prepared || !native_idle || self.seeding != Seeding::Done {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         if !native_header(working) || !native_header(staging) {

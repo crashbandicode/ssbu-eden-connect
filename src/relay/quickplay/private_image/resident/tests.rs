@@ -57,6 +57,27 @@ impl Fixture {
             |_| Err(io::ErrorKind::NotFound.into()),
         )
     }
+    /// A key without an image, whose default is `default`.
+    fn prepare_default<'a>(&self, intent: &'a Path, default: &[u8]) -> io::Result<Resident<'a>> {
+        let b = self.binding();
+        Resident::prepare_with(
+            b,
+            || Some(b),
+            |seed| {
+                ReservedVisit::begin_at(
+                    b,
+                    intent,
+                    &self.0,
+                    || Some(b),
+                    || Opened::open_at(&self.0, b, seed, || Some(b)),
+                )
+            },
+            |out| {
+                out.copy_from_slice(default);
+                Ok(())
+            },
+        )
+    }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -406,18 +427,20 @@ fn first_selection_seals_and_rereads_only_the_independent_default() {
             || Opened::open_at(&f.0, b, &mut bytes, || Some(b)),
         )
         .unwrap();
-        Resident::first_use(
-            &mut reservation,
-            b,
-            &mut bytes,
-            || Some(b),
-            |out| {
-                out.copy_from_slice(&initial);
-                Ok(())
-            },
-        )
+        let staged = Resident::stage_default(&mut reservation, b, &mut bytes, |out| {
+            out.copy_from_slice(&initial);
+            Ok(())
+        })
         .unwrap();
+        assert!(staged);
         assert!(bytes == initial);
+        // Staging commits nothing.
+        assert!(!reservation.has_image());
+        assert!(!b.directory(&f.0).join("image.bin").exists());
+        reservation
+            .initialize_missing(b, &mut bytes, || Some(b))
+            .unwrap();
+        assert!(reservation.has_image());
         reservation.finish(b, b).unwrap();
     }
     let mut existing = ReservedVisit::begin_at(
@@ -428,14 +451,11 @@ fn first_selection_seals_and_rereads_only_the_independent_default() {
         || Opened::open_at(&f.0, b, &mut bytes, || Some(b)),
     )
     .unwrap();
-    Resident::first_use(
-        &mut existing,
-        b,
-        &mut bytes,
-        || Some(b),
-        |_| panic!("returning account was reseeded"),
-    )
+    let staged = Resident::stage_default(&mut existing, b, &mut bytes, |_| {
+        panic!("returning account was reseeded")
+    })
     .unwrap();
+    assert!(!staged);
     assert!(bytes == initial);
     existing.finish(b, b).unwrap();
 }
@@ -455,19 +475,13 @@ fn refused_default_does_not_create_a_private_image_or_leave_clean_reservation_pe
             || Opened::open_at(&f.0, b, &mut bytes, || Some(b)),
         )
         .unwrap();
-        let refused = Resident::first_use(
-            &mut visit,
-            b,
-            &mut bytes,
-            || Some(b),
-            |_| {
-                if missing {
-                    Err(io::ErrorKind::NotFound.into())
-                } else {
-                    Ok(())
-                }
-            },
-        );
+        let refused = Resident::stage_default(&mut visit, b, &mut bytes, |_| {
+            if missing {
+                Err(io::ErrorKind::NotFound.into())
+            } else {
+                Ok(())
+            }
+        });
         assert!(refused.is_err());
         assert!(!intent.exists());
         assert!(!b.directory(&f.0).join("image.bin").exists());
@@ -499,4 +513,137 @@ fn missing_live_image_in_an_existing_account_is_never_reinitialized() {
     assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
     assert!(intent.exists());
     assert!(!live.exists());
+}
+
+/// A native image with distinctive, position-dependent contents.
+fn ordinary() -> Vec<u8> {
+    let mut bytes = image(0, 0);
+    for (i, byte) in bytes[12..].iter_mut().enumerate() {
+        *byte = (i % 251) as u8 ^ 0x5a;
+    }
+    bytes
+}
+
+#[test]
+fn the_seed_is_the_ordinary_image_except_for_the_fresh_uuid_and_still_a_native_image() {
+    let ordinary = ordinary();
+    let uuid = [0xc3; 16];
+    assert!(ordinary[SAVE_UUID..SAVE_UUID + 16] != uuid);
+    let mut seed = image(0x11, 0);
+    assert!(seed_from_ordinary(&mut seed, &ordinary));
+    assert!(seed == ordinary);
+    apply_fresh_uuid(&mut seed, uuid);
+    assert!(native_header(&seed));
+    assert_eq!(&seed[SAVE_UUID..SAVE_UUID + 16], &uuid);
+    assert!(seed[..SAVE_UUID] == ordinary[..SAVE_UUID]);
+    assert!(seed[SAVE_UUID + 16..] == ordinary[SAVE_UUID + 16..]);
+}
+
+#[test]
+fn an_unreadable_ordinary_image_leaves_the_default_seed_untouched() {
+    let good = ordinary();
+    let default = image(0x11, 0);
+    for reason in 0..4 {
+        let mut bad = good.clone();
+        match reason {
+            0 => bad[0] ^= 1,
+            1 => bad[4] ^= 1,
+            2 => bad[8] ^= 1,
+            _ => bad.truncate(IMAGE_SIZE - 1),
+        }
+        let mut seed = default.clone();
+        assert!(!seed_from_ordinary(&mut seed, &bad));
+        assert!(seed == default);
+    }
+}
+
+#[test]
+fn a_new_key_commits_nothing_until_the_seed_step_and_then_reopens_as_the_seeded_bytes() {
+    let f = Fixture::new();
+    let b = f.binding();
+    let intent = f.0.join("pending");
+    let default = image(0x11, 0);
+    let ordinary = ordinary();
+    let uuid = [0x42; 16];
+    let mut resident = f.prepare_default(&intent, &default).unwrap();
+    assert!(resident.awaiting_seed());
+    let file = b.directory(&f.0).join("image.bin");
+    assert!(!file.exists());
+
+    // Neither a commit nor an attach may precede the Main frame copy.
+    assert!(resident.commit_seed(|| uuid, || Some(b)).is_err());
+    let mut work = image(22, 0);
+    let mut stage = image(33, 0);
+    assert!(resident.attach(Some(b), true, &mut work, &mut stage).is_err());
+    assert!(work == image(22, 0) && stage == image(33, 0));
+
+    assert!(resident.take_seed(&ordinary).unwrap());
+    assert!(resident.take_seed(&ordinary).is_err());
+    assert!(!file.exists());
+    assert!(resident.attach(Some(b), true, &mut work, &mut stage).is_err());
+    assert!(resident.commit_seed(|| uuid, || Some(b)).unwrap());
+    assert!(!resident.awaiting_seed());
+    assert!(file.exists());
+
+    let mut expected = ordinary.clone();
+    apply_fresh_uuid(&mut expected, uuid);
+    resident.attach(Some(b), true, &mut work, &mut stage).unwrap();
+    assert!(work == expected);
+    resident.restore(Some(b), true, &mut work, &mut stage).unwrap();
+    assert!(work == image(22, 0) && stage == image(33, 0));
+    resident.retire(b).unwrap();
+    let mut loaded = vec![0; IMAGE_SIZE];
+    assert!(Opened::open_at(&f.0, b, &mut loaded, || Some(b)).unwrap().has_image());
+    assert!(loaded == expected);
+}
+
+#[test]
+fn an_unreadable_ordinary_image_commits_the_default_with_its_own_uuid() {
+    let f = Fixture::new();
+    let b = f.binding();
+    let intent = f.0.join("pending");
+    let mut default = image(0x11, 0);
+    default[SAVE_UUID..SAVE_UUID + 16].copy_from_slice(&[0x77; 16]);
+    let mut broken = ordinary();
+    broken[4] ^= 1;
+    let mut resident = f.prepare_default(&intent, &default).unwrap();
+    assert!(!resident.take_seed(&broken).unwrap());
+    assert!(!resident
+        .commit_seed(|| panic!("the default keeps its own UUID"), || Some(b))
+        .unwrap());
+    resident.retire(b).unwrap();
+    let mut loaded = vec![0; IMAGE_SIZE];
+    assert!(Opened::open_at(&f.0, b, &mut loaded, || Some(b)).unwrap().has_image());
+    assert!(loaded == default);
+}
+
+#[test]
+fn an_existing_image_is_never_seeded() {
+    let f = Fixture::new();
+    let b = f.binding();
+    let intent = f.0.join("pending");
+    let existing = image(11, 0);
+    f.put_seed(&existing);
+    let mut resident = Resident::prepare_with(
+        b,
+        || Some(b),
+        |seed| {
+            ReservedVisit::begin_at(
+                b,
+                &intent,
+                &f.0,
+                || Some(b),
+                || Opened::open_at(&f.0, b, seed, || Some(b)),
+            )
+        },
+        |_| panic!("an existing image was reinitialized"),
+    )
+    .unwrap();
+    assert!(!resident.awaiting_seed());
+    assert!(resident.take_seed(&ordinary()).is_err());
+    assert!(resident.commit_seed(|| [1; 16], || Some(b)).is_err());
+    let mut work = image(22, 0);
+    let mut stage = image(33, 0);
+    resident.attach(Some(b), true, &mut work, &mut stage).unwrap();
+    assert!(work == existing);
 }
