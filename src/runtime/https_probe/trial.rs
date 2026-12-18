@@ -286,7 +286,10 @@ impl Trial {
             let outcome = result.ok().and_then(Result::ok);
             let ok=outcome.is_some_and(|grant| self.login.install(grant,current()).is_ok());
             self.ended = if ok { None } else { ended.or(Some(Cause::LoginFailed)) };
-            self.message=Some(if ok { "Signed in" } else { "Sign-in ended" });
+            // Without a readable device key the record lives in memory only:
+            // say so here as the Account status line already does.
+            let kept = ok && self.saved.lock().unwrap().persistent();
+            self.message=Some(if kept { "Signed in" } else if ok { "Signed in for this boot" } else { "Sign-in ended" });
         }
     }
     /// True while a sign-in job is running.
