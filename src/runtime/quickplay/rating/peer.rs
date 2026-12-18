@@ -41,6 +41,19 @@ struct Start {
     selected: bool,
 }
 
+/// Whose record a receive is, as `(peer, local)`, from the native receive class
+/// and the connection index the game's dispatcher resolved.
+///
+/// The peer is heard only by direct receive on its own index; B6 needs that.
+/// C2/C3 control may also be local: the local index by the loopback caller, or
+/// by direct receive, which is how a gathering host gets its own control pair.
+fn origins(pair: Pair, direct: bool, loopback: bool, source: usize) -> (bool, bool) {
+    (
+        direct && source == usize::from(pair.peer_station),
+        (loopback || direct) && source == usize::from(pair.local_station),
+    )
+}
+
 /// Why the peer witness did not qualify a result: the step that closed it, or the
 /// check that failed when the result was offered. Category only, never a value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -425,8 +438,7 @@ mod retail {
                 return;
             };
             let source = x(ctx, 1);
-            let peer = direct && source == usize::from(pair.peer_station);
-            let local = loopback && source == usize::from(pair.local_station);
+            let (peer, local) = origins(pair, direct, loopback, source);
             let len = read::<u32>(descriptor, 0);
             let body = load(descriptor, 8);
             match op {
@@ -988,6 +1000,125 @@ mod tests {
         };
         assert!(from_local(PAIR.local_station));
         assert!(!from_local(PAIR.peer_station));
+    }
+
+    // R159 match 2: the peer is index 0 and the local seat index 1.
+    const SWAPPED: Pair = Pair {
+        local_station: 1,
+        peer_station: 0,
+        ..PAIR
+    };
+    const DIRECT: (bool, bool) = (true, false);
+    const LOOPBACK: (bool, bool) = (false, true);
+    const OTHER: (bool, bool) = (false, false);
+
+    // The receive hook's B6 arm: only a peer record arms, then its body is written.
+    fn b6(witness: &mut PeerWitness, pair: Pair, (direct, loopback): (bool, bool), source: u8) {
+        if origins(pair, direct, loopback, usize::from(source)).0 {
+            let member = Member { pair, ..MEMBER };
+            witness.arm(member, BODY);
+            witness.writer(pair.station(member.lane), BODY, true, false);
+            witness.finish_dispatch();
+        }
+    }
+
+    // The receive hook's C2/C3 arms: an admitted origin speaks, any other closes.
+    fn control(
+        witness: &mut PeerWitness,
+        pair: Pair,
+        (direct, loopback): (bool, bool),
+        c3: bool,
+        source: u8,
+    ) {
+        let (peer, local) = origins(pair, direct, loopback, usize::from(source));
+        match (peer || local, c3) {
+            (true, false) => witness.begin(pair, source, pair.stations(), LANES),
+            (true, true) => witness.select(pair, source, pair.stations(), LANES),
+            (false, _) => witness.close(PeerDetail::ClosedReceive),
+        }
+    }
+
+    fn result(witness: &mut PeerWitness, pair: Pair) -> Result<(), PeerDetail> {
+        let lane = MEMBER.lane;
+        witness.writer(pair.current(lane), pair.station(lane), false, true);
+        witness.publish(pair, lane, pair.current(lane), MEMBER.words);
+        witness.verdict(pair, 2, 3, MEMBER.words)
+    }
+
+    fn played(pair: Pair, c2: ((bool, bool), u8), c3: ((bool, bool), u8)) -> Result<(), PeerDetail> {
+        let mut witness = PeerWitness::new();
+        b6(&mut witness, pair, DIRECT, pair.peer_station);
+        control(&mut witness, pair, c2.0, false, c2.1);
+        control(&mut witness, pair, c3.0, true, c3.1);
+        result(&mut witness, pair)
+    }
+
+    #[test]
+    fn host_control_on_the_local_index_by_direct_receive_is_accepted_on_either_index() {
+        // R158: B6 on index 1, C2/C3 on index 0. R159 match 2: B6 on 0, C2/C3 on 1.
+        for pair in [PAIR, SWAPPED] {
+            let local = (DIRECT, pair.local_station);
+            assert_eq!(played(pair, local, local), Ok(()));
+            // One use, as on every other route.
+            let mut witness = PeerWitness::new();
+            b6(&mut witness, pair, DIRECT, pair.peer_station);
+            control(&mut witness, pair, DIRECT, false, pair.local_station);
+            control(&mut witness, pair, DIRECT, true, pair.local_station);
+            assert_eq!(result(&mut witness, pair), Ok(()));
+            assert_eq!(result(&mut witness, pair), Err(PeerDetail::ClosedConsumed));
+        }
+    }
+
+    #[test]
+    fn guest_and_loopback_control_routes_are_unchanged() {
+        for pair in [PAIR, SWAPPED] {
+            let peer = (DIRECT, pair.peer_station);
+            let loopback = (LOOPBACK, pair.local_station);
+            assert_eq!(played(pair, peer, peer), Ok(()));
+            assert_eq!(played(pair, loopback, loopback), Ok(()));
+            // The peer is still heard only by direct receive on its own index.
+            assert_eq!(origins(pair, true, false, usize::from(pair.peer_station)), (true, false));
+            assert_eq!(origins(pair, false, true, usize::from(pair.peer_station)), (false, false));
+            assert_eq!(origins(pair, true, false, usize::from(pair.local_station)), (false, true));
+            // A B6 on the local index, or by loopback, never arms.
+            for (caller, source) in [(DIRECT, pair.local_station), (LOOPBACK, pair.peer_station),
+                                     (LOOPBACK, pair.local_station), (OTHER, pair.peer_station)] {
+                let mut witness = PeerWitness::new();
+                b6(&mut witness, pair, caller, source);
+                assert_eq!(witness.unqualified(), Some(PeerDetail::Unarmed));
+            }
+        }
+    }
+
+    #[test]
+    fn control_pair_from_two_origins_is_refused() {
+        for pair in [PAIR, SWAPPED] {
+            let local = (DIRECT, pair.local_station);
+            let peer = (DIRECT, pair.peer_station);
+            assert_eq!(played(pair, local, peer), Err(PeerDetail::ClosedSelect));
+            assert_eq!(played(pair, peer, local), Err(PeerDetail::ClosedSelect));
+        }
+    }
+
+    #[test]
+    fn control_on_another_index_or_from_another_caller_is_refused() {
+        for pair in [PAIR, SWAPPED] {
+            let local = (DIRECT, pair.local_station);
+            let refused = [
+                (DIRECT, 2),
+                (DIRECT, 15),
+                (LOOPBACK, 2),
+                (LOOPBACK, pair.peer_station),
+                (OTHER, pair.local_station),
+                (OTHER, pair.peer_station),
+            ];
+            for origin in refused {
+                assert_eq!(played(pair, origin, local), Err(PeerDetail::ClosedReceive));
+                assert_eq!(played(pair, local, origin), Err(PeerDetail::ClosedReceive));
+            }
+            // An index beyond a byte is no station either.
+            assert_eq!(origins(pair, true, true, 0x100 + usize::from(pair.local_station)), (false, false));
+        }
     }
 
     #[test]
