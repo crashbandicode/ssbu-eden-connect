@@ -572,28 +572,60 @@ fn a_new_key_commits_nothing_until_the_seed_step_and_then_reopens_as_the_seeded_
 
     // Neither a commit nor an attach may precede the Main frame copy.
     assert!(resident.commit_seed(|| uuid, || Some(b)).is_err());
-    let mut work = image(22, 0);
-    let mut stage = image(33, 0);
-    assert!(resident.attach(Some(b), true, &mut work, &mut stage).is_err());
-    assert!(work == image(22, 0) && stage == image(33, 0));
+    // The native working object spans 0x5b4df8 bytes; ImageBuffers refuses an overlapping staging.
+    let mut work = image(22, 0x300);
+    let mut stage = image(33, 0x5c0000 - IMAGE_SIZE);
+    let (original_work, original_stage) = (work.clone(), stage.clone());
+    assert!(resident
+        .attach(
+            Some(b),
+            true,
+            &mut work[..IMAGE_SIZE],
+            &mut stage[..IMAGE_SIZE]
+        )
+        .is_err());
+    assert!(work == original_work && stage == original_stage);
 
     assert!(resident.take_seed(&ordinary).unwrap());
     assert!(resident.take_seed(&ordinary).is_err());
     assert!(!file.exists());
-    assert!(resident.attach(Some(b), true, &mut work, &mut stage).is_err());
+    assert!(resident
+        .attach(
+            Some(b),
+            true,
+            &mut work[..IMAGE_SIZE],
+            &mut stage[..IMAGE_SIZE]
+        )
+        .is_err());
     assert!(resident.commit_seed(|| uuid, || Some(b)).unwrap());
     assert!(!resident.awaiting_seed());
     assert!(file.exists());
 
     let mut expected = ordinary.clone();
     apply_fresh_uuid(&mut expected, uuid);
-    resident.attach(Some(b), true, &mut work, &mut stage).unwrap();
-    assert!(work == expected);
-    resident.restore(Some(b), true, &mut work, &mut stage).unwrap();
-    assert!(work == image(22, 0) && stage == image(33, 0));
+    resident
+        .attach(
+            Some(b),
+            true,
+            &mut work[..IMAGE_SIZE],
+            &mut stage[..IMAGE_SIZE],
+        )
+        .unwrap();
+    assert!(work[..IMAGE_SIZE] == expected[..]);
+    resident
+        .restore(
+            Some(b),
+            true,
+            &mut work[..IMAGE_SIZE],
+            &mut stage[..IMAGE_SIZE],
+        )
+        .unwrap();
+    assert!(work == original_work && stage == original_stage);
     resident.retire(b).unwrap();
     let mut loaded = vec![0; IMAGE_SIZE];
-    assert!(Opened::open_at(&f.0, b, &mut loaded, || Some(b)).unwrap().has_image());
+    assert!(Opened::open_at(&f.0, b, &mut loaded, || Some(b))
+        .unwrap()
+        .has_image());
     assert!(loaded == expected);
 }
 
@@ -613,7 +645,9 @@ fn an_unreadable_ordinary_image_commits_the_default_with_its_own_uuid() {
         .unwrap());
     resident.retire(b).unwrap();
     let mut loaded = vec![0; IMAGE_SIZE];
-    assert!(Opened::open_at(&f.0, b, &mut loaded, || Some(b)).unwrap().has_image());
+    assert!(Opened::open_at(&f.0, b, &mut loaded, || Some(b))
+        .unwrap()
+        .has_image());
     assert!(loaded == default);
 }
 
@@ -642,8 +676,15 @@ fn an_existing_image_is_never_seeded() {
     assert!(!resident.awaiting_seed());
     assert!(resident.take_seed(&ordinary()).is_err());
     assert!(resident.commit_seed(|| [1; 16], || Some(b)).is_err());
-    let mut work = image(22, 0);
-    let mut stage = image(33, 0);
-    resident.attach(Some(b), true, &mut work, &mut stage).unwrap();
-    assert!(work == existing);
+    let mut work = image(22, 0x300);
+    let mut stage = image(33, 0x5c0000 - IMAGE_SIZE);
+    resident
+        .attach(
+            Some(b),
+            true,
+            &mut work[..IMAGE_SIZE],
+            &mut stage[..IMAGE_SIZE],
+        )
+        .unwrap();
+    assert!(work[..IMAGE_SIZE] == existing[..]);
 }
