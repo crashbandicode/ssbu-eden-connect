@@ -381,6 +381,12 @@ impl Admitted {
 
     /// Input is a numeric tuple from the game's fd. Reverse translation returns
     /// the guest tuple corresponding to the actual UDP source.
+    ///
+    /// A provisioned NAT row's (guest, listener) pair is translated. Any other
+    /// non-zero port on a provisioned NAT listener address passes unchanged in
+    /// both directions (operator Ruling 176, as on the gateway path): the
+    /// title's NAT keepalive goes to that address on port 33334/33335. The
+    /// address is the fence; no other address becomes reachable.
     pub fn datagram(&self, current: BoundService, address: SocketAddrV4, inbound: bool) -> Option<SocketAddrV4> {
         if self.owner() != current { return None; }
         if self.peer.is_some_and(|(_, peer)| peer == address) { return Some(address); }
@@ -393,7 +399,12 @@ impl Admitted {
                 result = Some(to);
             }
         }
-        result
+        result.or_else(|| {
+            (address.port() != 0
+                && self.routes.entries.iter()
+                    .any(|e| !e.role.stream() && e.listener.ip() == address.ip()))
+            .then_some(address)
+        })
     }
 
     pub fn redirect(

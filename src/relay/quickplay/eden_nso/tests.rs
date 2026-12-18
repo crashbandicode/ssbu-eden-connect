@@ -301,7 +301,49 @@ fn udp_direction_preserves_the_declared_guest_and_listener_ports() {
         assert_eq!(visit.datagram(owner, e.listener, true), Some(guest));
         assert!(visit.datagram(bound(ServiceId::EdenNso, 2), guest, false).is_none());
     }
-    assert!(visit.datagram(owner, endpoints[0].listener, true).is_none());
+}
+
+/// Ruling 176 on the Eden NSO path: the title's first NAT datagram goes to the
+/// NatPrimary listener address on port 33334, which no row provisions.
+#[test]
+fn nat_listener_address_passes_on_any_nonzero_port_and_nothing_else_opens() {
+    let owner = bound(ServiceId::EdenNso, 1);
+    let visit = admitted_fixture(owner);
+    let nat = *entries()[2].listener.ip();
+    for port in [33334, 33335, 1, u16::MAX] {
+        let to = SocketAddrV4::new(nat, port);
+        assert_eq!(visit.datagram(owner, to, false), Some(to), "out {port}");
+        assert_eq!(visit.datagram(owner, to, true), Some(to), "in {port}");
+        assert!(visit.datagram(bound(ServiceId::EdenNso, 2), to, false).is_none());
+        assert!(visit.datagram(bound(ServiceId::Internal, 1), to, true).is_none());
+    }
+    // Provisioned rows keep their translation ahead of the pass-through.
+    let row = &entries()[2];
+    assert_eq!(visit.datagram(owner, SocketAddrV4::new(nat, row.guest_port), false), Some(row.listener));
+    // Port zero, a foreign private address, broadcast and the unspecified address stay refused.
+    for to in [SocketAddrV4::new(nat, 0), SocketAddrV4::new(Ipv4Addr::new(192, 168, 88, 55), 33334),
+               SocketAddrV4::new(Ipv4Addr::BROADCAST, 33334), SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 33334)] {
+        assert!(visit.datagram(owner, to, false).is_none(), "{to}");
+        assert!(visit.datagram(owner, to, true).is_none(), "{to}");
+    }
+}
+
+/// A stream-only listener address is not made reachable for datagrams.
+#[test]
+fn stream_only_listener_address_stays_closed_to_datagrams() {
+    let owner = bound(ServiceId::EdenNso, 1);
+    let stream_host = Ipv4Addr::new(192, 168, 88, 60);
+    let mut table = entries();
+    for e in table.iter_mut().filter(|e| e.role.stream()) {
+        e.listener = SocketAddrV4::new(stream_host, e.listener.port());
+    }
+    let routes = Routes::new(owner, table.into_boxed_slice(), Box::default()).unwrap();
+    let visit = routes.verify_roles(std::sync::Arc::from(&b"ca"[..]), || Some(owner), |_, _| Ok(())).unwrap();
+    for port in [33334, 1100, 100] {
+        let to = SocketAddrV4::new(stream_host, port);
+        assert!(visit.datagram(owner, to, false).is_none(), "out {port}");
+        assert!(visit.datagram(owner, to, true).is_none(), "in {port}");
+    }
 }
 
 #[test]
