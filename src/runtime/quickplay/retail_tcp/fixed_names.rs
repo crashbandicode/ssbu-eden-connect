@@ -3,7 +3,7 @@
 use super::{current_websocket, service_scope, BoundService, InlineCtx, ServiceScope};
 use crate::runtime::quickplay::{account, ServiceId};
 use skyline::hooks::{getRegionAddress, Region};
-use crate::relay::quickplay::eden_nso::{nsd_miss, NSD_MISS};
+use crate::relay::quickplay::eden_nso::{nsd_miss, station_conversion, Conversion, NSD_MISS, STATION_LITERALS};
 use std::{ffi::CStr, net::Ipv4Addr, sync::OnceLock};
 
 const NSD: crate::imports::Import = crate::imports::Import {
@@ -114,11 +114,21 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
     {
         return;
     }
-    let ip = unsafe { mapped(bound, host, None) };
-    if let Some(ip) = ip {
-        ctx.registers[8].set_x(u64::from(u32::from_ne_bytes(ip.octets())));
+    let route = unsafe { mapped(bound, host, None) };
+    // Main+1bed34 loads the native output into w8. It is the converted
+    // address only when the native conversion returned 1.
+    let native = (ctx.registers[0].x() as u32 == 1)
+        .then(|| Ipv4Addr::from((ctx.registers[8].x() as u32).to_ne_bytes()));
+    // StationURLs of this seat and of its peers carry literals that are not
+    // routes. Refusing them stops the title's StationURL parser.
+    match station_conversion(STATION_LITERALS, route, native) {
+        Conversion::Route(ip) => {
+            ctx.registers[8].set_x(u64::from(u32::from_ne_bytes(ip.octets())));
+            ctx.registers[0].set_x(1);
+        }
+        Conversion::Native => {}
+        Conversion::Refused => ctx.registers[0].set_x(0),
     }
-    ctx.registers[0].set_x(u64::from(ip.is_some()));
 }
 
 // Both callers of the numeric parser Main+0x6690 hold the host in x20 and the

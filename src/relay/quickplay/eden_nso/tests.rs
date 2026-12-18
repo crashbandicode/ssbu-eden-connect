@@ -221,6 +221,46 @@ fn native_stream_lookup_keeps_tls_names_ports_and_visits_separate() {
 }
 
 #[test]
+fn station_conversion_keeps_routes_and_only_the_literals_its_rule_names() {
+    use Conversion::{Native, Refused, Route};
+    let owner = bound(ServiceId::EdenNso, 9);
+    let visit = admitted_fixture(owner);
+    let listener = *entries()[0].listener.ip();
+    let stale = bound(ServiceId::EdenNso, 10);
+    // (string the title converts, the visit asked) -> Refuse, Private, Any.
+    // The game's own conversion succeeds exactly when the string is a literal.
+    let table: [(&str, BoundService, [Conversion; 3]); 14] = [
+        ("auth-%.example", owner, [Route(listener); 3]),
+        ("secure.example", owner, [Route(listener); 3]),
+        ("192.168.88.54", owner, [Route(listener); 3]),
+        // A stale visit has no route. The listener is then an ordinary private literal.
+        ("192.168.88.54", stale, [Refused, Native, Native]),
+        ("secure.example", stale, [Refused; 3]),
+        // This seat's or a peer's station address.
+        ("192.168.88.77", owner, [Refused, Native, Native]),
+        ("10.0.0.9", owner, [Refused, Native, Native]),
+        ("172.16.0.1", owner, [Refused, Native, Native]),
+        ("172.31.255.254", owner, [Refused, Native, Native]),
+        ("169.254.7.7", owner, [Refused, Native, Native]),
+        // Outside the private ranges, including their near neighbours.
+        ("172.32.0.1", owner, [Refused, Refused, Native]),
+        ("203.0.113.7", owner, [Refused, Refused, Native]),
+        ("127.0.0.1", owner, [Refused, Refused, Native]),
+        // Names that are not stream routes never convert natively.
+        ("nat1.example", owner, [Refused; 3]),
+    ];
+    for (text, asked, expected) in table {
+        let route = visit.stream_address(asked, text, None);
+        let native = text.parse::<Ipv4Addr>().ok();
+        for (policy, expected) in [Literals::Refuse, Literals::Private, Literals::Any].into_iter().zip(expected) {
+            assert_eq!(station_conversion(policy, route, native), expected, "{text}");
+        }
+    }
+    // A failed native conversion carries no address, whatever w8 held.
+    assert_eq!(station_conversion(Literals::Any, None, None), Refused);
+}
+
+#[test]
 fn pending_preflight_belongs_to_the_original_task_and_visit() {
     use std::time::{Duration, Instant};
     let current = bound(ServiceId::EdenNso, 8);

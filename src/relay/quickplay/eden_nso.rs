@@ -56,6 +56,56 @@ pub(crate) fn nsd_miss(out: &mut [u8; 256]) -> u32 {
     NSD_MISS
 }
 
+/// What the hooked station-address conversion (Main+0x1bed38) does with a
+/// string that is not one of this visit's stream routes. The game's own
+/// conversion succeeds only for an IPv4 literal, so a name never reaches this
+/// choice: it stays refused and falls to the GetAddrInfo fence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Literals {
+    /// Refuse every literal. This was the only rule up to e564f79b.
+    Refuse,
+    /// Keep the game's result for private (10/8, 172.16/12, 192.168/16) and
+    /// link-local (169.254/16) literals. Listeners and matched peers must be
+    /// private, so no other literal can be reached through a socket fence.
+    Private,
+    /// Keep the game's result for every literal.
+    Any,
+}
+
+/// The one switch for the rule above. A conversion is not a connection:
+/// Connect, the curl connect, SendTo and both resolvers decide on their own.
+pub const STATION_LITERALS: Literals = Literals::Private;
+
+impl Literals {
+    pub fn keeps(self, literal: Ipv4Addr) -> bool {
+        match self {
+            Self::Refuse => false,
+            Self::Private => literal.is_private() || literal.is_link_local(),
+            Self::Any => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub enum Conversion {
+    /// A stream route's name or listener literal: report its listener.
+    Route(Ipv4Addr),
+    /// A literal the rule keeps: leave the game's own result untouched.
+    Native,
+    Refused,
+}
+
+/// `route` is the visit's answer for the string (`Admitted::stream_address`).
+/// `native` is the game's own result, present only when its conversion succeeded.
+pub fn station_conversion(policy: Literals, route: Option<Ipv4Addr>, native: Option<Ipv4Addr>) -> Conversion {
+    match (route, native) {
+        (Some(listener), _) => Conversion::Route(listener),
+        (None, Some(literal)) if policy.keeps(literal) => Conversion::Native,
+        _ => Conversion::Refused,
+    }
+}
+
 fn dns_name(name: &str) -> &str {
     name.strip_suffix('.').unwrap_or(name)
 }
