@@ -845,7 +845,7 @@ unsafe extern "C" fn sdk_resolve(
 pub(super) fn install() -> bool {
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
     if !super::enum_udp::supported() || !super::save_native::windows_match_or_report(WINDOWS, |offset| {
-        super::super::log_only(&format!("Online UDP/socket guard mismatch at Main+{offset:#x}"));
+        super::super::event(&format!("Online UDP/socket guard mismatch at Main+{offset:#x}"));
     }) {
         return false;
     }
