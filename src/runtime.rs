@@ -1,5 +1,6 @@
 //! Switch transport, station worker and guarded main-import adapter.
 mod game;
+mod event_log;
 mod dashboard_asset;
 pub(crate) use dashboard_asset::symbol as loader_symbol;
 mod dashboard;
@@ -106,10 +107,9 @@ fn errno() -> io::Error {
     unsafe { io::Error::from_raw_os_error(*libc::errno_loc() as i32) }
 }
 fn socket_failure(call: &str, e: io::Error) -> io::Error {
-    event(&format!(
-        "socket_error call={call} errno={:?}",
-        e.raw_os_error()
-    ));
+    let line = format!("socket_error call={call} errno={:?}", e.raw_os_error());
+    // Send, receive and close errors can repeat per packet, and a close can run on any thread.
+    if matches!(call, "socket" | "bind") { event(&line); } else { log_only(&line); }
     e
 }
 impl Drop for BoundUdp {
@@ -279,8 +279,22 @@ impl Socket for Udp {
 }
 
 
+// `event` writes the Skyline log and appends the line to events.log on the card. Call it only
+// from the install entry or SSC's own threads, never from a game hook or game thread, and only
+// for lines with no name, address, peer port or code that fire about once a second at most.
+// Anything else uses `log_only`.
 fn event(msg: &str) {
     skyline::logging::log(msg);
+    event_log::append(msg);
+}
+fn log_only(msg: &str) {
+    skyline::logging::log(msg);
+}
+// One line for each change of status text. Room worker only. Pass the fixed part of the text.
+fn log_status(text: &str) {
+    if event_log::status_changed(text) {
+        event(&format!("status \"{text}\""));
+    }
 }
 enum Session {
     OfficialEntry { region: crate::relay::official::Choice, code: String, stage: u8 },
@@ -488,7 +502,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if idle_report.is_none_or(|(previous,at)|previous!=visit || Instant::now()>=at) {
                 let sent=UDP_SENT.load(Relaxed);
                 let received=UDP_RECEIVED.load(Relaxed);
-                event(&format!("transport_idle virtual_visit={visit} udp_sent_total={sent} udp_received_total={received}"));
+                log_only(&format!("transport_idle virtual_visit={visit} udp_sent_total={sent} udp_received_total={received}"));
                 idle_report=Some((visit,Instant::now()+Duration::from_secs(10)));
             }
         } else {idle_report=None;}
@@ -568,10 +582,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 let (allocations,heap_peak)=heap::reading();
                 if let Session::Host(server,_) = c {
                     let d=&server.delivery;
-                    event(&format!("host_delivery failures={} partial={} expired={} rejected={}", d.failures,d.partial,d.expired,d.rejected));
+                    log_only(&format!("host_delivery failures={} partial={} expired={} rejected={}", d.failures,d.partial,d.expired,d.rejected));
                 }
                 let invalid=game::invalid_records();let retired=game::actions::purged();let pool_refusals=OUTBOX.get().unwrap().refused.load(std::sync::atomic::Ordering::Relaxed);let publication_retries=ADMISSION.exhausted.load(std::sync::atomic::Ordering::Relaxed);
-                event(&format!("metrics epoch={epoch} rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_refusals={refusals} pre_network={} rejected={} ingress_full={} outbound_stale={} ingress_purged={} invalid_ldn={invalid} outbox_refusals={pool_refusals} retired_actions={retired} publication_exhausted={publication_retries}",losses[0],losses[1],losses[2],losses[3],ingress.purged));
+                log_only(&format!("metrics epoch={epoch} rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_refusals={refusals} pre_network={} rejected={} ingress_full={} outbound_stale={} ingress_purged={} invalid_ldn={invalid} outbox_refusals={pool_refusals} retired_actions={retired} publication_exhausted={publication_retries}",losses[0],losses[1],losses[2],losses[3],ingress.purged));
             }
             if failure.is_some() {event(&format!("room_failure reliable_peak_charge={peak} reliable_refusals={refusals}"));}
             let state=failure.map_or_else(||c.state(),State::End);
@@ -591,16 +605,16 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                     Session::Private(p)=>{
                                         if p.room.region().is_some(){event("official relay admitted");}
                                         else if let Some(to)=p.room.server(){remember(|last|last.private_join=Some(to));event("private relay joined");}
-                                        else{remember(|last|last.private_port=p.port);event(&format!("private relay hosting port={}",p.port));}
+                                        else{remember(|last|last.private_port=p.port);log_only(&format!("private relay hosting port={}",p.port));}
                                     }
                                     Session::Guest(client,to)=>{
-                                        event(&format!("joined nick={nick} fake_ip={ip} members={}",client.roster.members));
+                                        log_only(&format!("joined nick={nick} fake_ip={ip} members={}",client.roster.members));
                                         remember(|last| {last.join = Some(*to);last.join_profile=profile;});
                                     }
                                     Session::Host(server,port)=>{
                                         server.socket_mut().3 = public_address::Probe::new();
                                         remember(|last| {last.host_port = *port;last.host_profile=profile;last.host_seats=server.seats();});
-                                        event(&format!("hosting port={port} nick={nick} fake_ip={ip} members=1"));
+                                        log_only(&format!("hosting port={port} nick={nick} fake_ip={ip} members=1"));
                                     }
                                 }
                             } else {
@@ -652,7 +666,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         MARKS.drain(&mut seen, |epoch, verb, value| {
             let (other, peak) = heap::reading();
             let (reliable_peak_charge,reliable_refusals)=session.as_ref().map_or((0,0),Session::backlog);
-            event(&format!("station reliable_peak_charge={reliable_peak_charge} reliable_refusals={reliable_refusals} epoch={epoch} observed={verb:?} value={value} proxy_tx_queued={} proxy_rx={} heap_allocations={other} rust_heap_peak_bytes={peak}",counts[0],counts[1]));
+            log_only(&format!("station reliable_peak_charge={reliable_peak_charge} reliable_refusals={reliable_refusals} epoch={epoch} observed={verb:?} value={value} proxy_tx_queued={} proxy_rx={} heap_allocations={other} rust_heap_peak_bytes={peak}",counts[0],counts[1]));
         });
         std::thread::sleep(Duration::from_millis(
             crate::outbox::forward_period_ms(session.is_some(), editor.forwarding()),

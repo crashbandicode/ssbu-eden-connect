@@ -57,9 +57,27 @@ pub(super) fn publish(value: Status) {
             _ => "Room connection failed",
         }.into(),
     };
+    let fixed = fixed_part(value, &text);
     let mut line = [0; 96];
     if text.len() < line.len() { line[..text.len()].copy_from_slice(text.as_bytes()); }
     *guard = (value, line,visit);
+    // The card write must not hold the lock the frame reads with try_lock.
+    drop(guard);
+    super::log_status(&fixed);
+}
+
+// The part of a status text that is a fixed program string. The rest of a text can carry an
+// address, port or member count, and none of it reaches events.log.
+fn fixed_part(value: Status, text: &str) -> String {
+    match value {
+        Status::Connecting(_) => "Connecting to".into(),
+        Status::Connected(..) => "Connected to".into(),
+        Status::Hosting(super::public_address::Address::Found(_), ..) => "Tell guests".into(),
+        Status::Hosting(super::public_address::Address::Pending, ..) => "Hosting on port".into(),
+        Status::Hosting(..) => "Public IP".into(),
+        Status::Regional(server, _) => format!("{server} · Local Wireless"),
+        Status::Idle | Status::Pending | Status::Account(_) | Status::Left | Status::Failed(_) => text.to_owned(),
+    }
 }
 
 // The worker republishes the same status marker while the trial owns the visit.

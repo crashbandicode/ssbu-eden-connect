@@ -153,6 +153,8 @@ impl Editor {
         }
     }
     fn publish(&self, message: &'static str) {
+        // Every message is a fixed program string, so the whole text is logged.
+        super::log_status(message);
         let ip=self.ip.map(|ip|ip.to_string()).unwrap_or_default();
         let address=if self.hosting && !self.private {
             crate::form_input::host_seat_label(&ip, self.seats)
@@ -356,6 +358,7 @@ impl Editor {
                 Ok(Some(status)) => self.publish(status),
                 Ok(None) => (),
                 Err(error) => {
+                    super::event(&super::event_log::visit_closed(error.kind(), error.raw_os_error()));
                     let key = online.owner();
                     self.online = None;
                     super::quickplay::teardown::retired(key);

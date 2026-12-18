@@ -1,0 +1,235 @@
+//! Appends SSC event lines to `sd:/ultimate/smash-switch-connect/events.log`, so a run leaves a
+//! record that Eden does not keep. Only the install entry and SSC's own threads may call
+//! `append`: it opens a file, so it never runs inside a game hook or on a game thread.
+use std::{
+    fs::OpenOptions,
+    io::{self, Write},
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
+
+/// The file starts over when it is at or past this size before an append.
+pub(super) const CAP: u64 = 256 * 1024;
+
+/// The file is at or past its cap, so the next line replaces the whole file.
+pub(super) fn start_over(len: u64) -> bool {
+    len >= CAP
+}
+
+/// Writes `[ms since boot] text\n` into `buf`, cutting the text to fit and turning line breaks
+/// into spaces. Returns the byte count, or 0 when not even the stamp fits.
+pub(super) fn format_line(buf: &mut [u8], ms: u64, msg: &str) -> usize {
+    let mut cursor = io::Cursor::new(&mut *buf);
+    if write!(cursor, "[{ms:>8}] ").is_err() {
+        return 0;
+    }
+    let head = cursor.position() as usize;
+    if head >= buf.len() {
+        return 0;
+    }
+    let mut n = msg.len().min(buf.len() - head - 1);
+    while !msg.is_char_boundary(n) {
+        n -= 1;
+    }
+    buf[head..head + n].copy_from_slice(&msg.as_bytes()[..n]);
+    for byte in &mut buf[head..head + n] {
+        if matches!(*byte, b'\n' | b'\r') {
+            *byte = b' ';
+        }
+    }
+    buf[head + n] = b'\n';
+    head + n + 1
+}
+
+/// One write call for the whole line. A file at its cap is cut to nothing first.
+/// The Switch handle grows only when opened with write (the std there adds append).
+pub(super) fn append_to(path: &Path, line: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    if start_over(file.metadata()?.len()) {
+        drop(file);
+        file = OpenOptions::new().create(true).write(true).truncate(true).open(path)?;
+    }
+    file.write_all(line)
+}
+
+/// `visit_closed kind=<ErrorKind>` plus ` os=<code>` for an OS error. No message text.
+pub(super) fn visit_closed(kind: io::ErrorKind, os: Option<i32>) -> String {
+    match os {
+        Some(code) => format!("visit_closed kind={kind:?} os={code}"),
+        None => format!("visit_closed kind={kind:?}"),
+    }
+}
+
+// The last status text that was logged, as an FNV-1a hash (0 until the first one).
+static LAST_STATUS: AtomicU64 = AtomicU64::new(0);
+
+fn changed(last: &AtomicU64, text: &str) -> bool {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in text.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    last.swap(hash, Relaxed) != hash
+}
+
+/// True when `text` differs from the status text logged last.
+pub(super) fn status_changed(text: &str) -> bool {
+    changed(&LAST_STATUS, text)
+}
+
+#[cfg(target_os = "switch")]
+pub(super) use card::append;
+
+#[cfg(target_os = "switch")]
+mod card {
+    use std::{sync::atomic::{AtomicBool, Ordering::{Acquire, Relaxed, Release}}, time::Duration};
+
+    const PATH: &str = "sd:/ultimate/smash-switch-connect/events.log";
+    const LINE_MAX: usize = 512;
+
+    // Appends from different plugin threads must not interleave or race the cap.
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    struct Turn;
+    impl Turn {
+        fn take() -> Self {
+            // Sleep, not spin: the holder is in an SD write and may share this core.
+            while BUSY.compare_exchange(false, true, Acquire, Relaxed).is_err() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Turn
+        }
+    }
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            BUSY.store(false, Release);
+        }
+    }
+
+    /// Milliseconds since the console booted (system tick at 19.2 MHz).
+    fn now_ms() -> u64 {
+        (unsafe { skyline::nn::os::GetSystemTick() } as u64) / 19_200
+    }
+
+    /// Plugin threads only. A failed open or write is dropped without a trace.
+    pub(in crate::runtime) fn append(msg: &str) {
+        let mut line = [0u8; LINE_MAX];
+        let n = super::format_line(&mut line, now_ms(), msg);
+        if n == 0 {
+            return;
+        }
+        let _turn = Turn::take();
+        let _ = super::append_to(std::path::Path::new(PATH), &line[..n]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ssc-events-log-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        let _ = fs::remove_file(&path);
+        path
+    }
+
+    fn line(ms: u64, msg: &str) -> Vec<u8> {
+        let mut buf = [0u8; 512];
+        let n = format_line(&mut buf, ms, msg);
+        buf[..n].to_vec()
+    }
+
+    #[test]
+    fn line_has_a_stamp_the_text_and_one_newline() {
+        assert_eq!(line(123_456, "leave"), b"[  123456] leave\n");
+        assert_eq!(line(7, "join"), b"[       7] join\n");
+        assert_eq!(line(123_456_789, "x"), b"[123456789] x\n");
+    }
+
+    #[test]
+    fn line_is_cut_to_the_buffer_and_keeps_one_line() {
+        let mut small = [0u8; 16];
+        let n = format_line(&mut small, 1, "abcdefghijklmnop");
+        assert_eq!(&small[..n], b"[       1] abcd\n");
+        assert_eq!(n, 16);
+        // A multi-byte character is never cut in half.
+        let n = format_line(&mut small, 1, "abc\u{e9}\u{e9}");
+        assert_eq!(&small[..n], "[       1] abc\n".as_bytes());
+        // Line breaks inside the text become spaces.
+        assert_eq!(line(1, "a\r\nb"), b"[       1] a  b\n");
+        // No room even for the stamp.
+        let mut tiny = [0u8; 5];
+        assert_eq!(format_line(&mut tiny, 1, "x"), 0);
+        let mut stamp_only = [0u8; 11];
+        assert_eq!(format_line(&mut stamp_only, 1, "x"), 0);
+    }
+
+    #[test]
+    fn cap_decision_at_the_boundary() {
+        assert_eq!(CAP, 262_144);
+        assert!(!start_over(0));
+        assert!(!start_over(262_143));
+        assert!(start_over(262_144));
+        assert!(start_over(262_145));
+        assert!(start_over(u64::MAX));
+    }
+
+    #[test]
+    fn append_adds_below_the_cap() {
+        let path = temp("below.log");
+        fs::write(&path, vec![b'a'; 262_143]).unwrap();
+        append_to(&path, b"new\n").unwrap();
+        let text = fs::read(&path).unwrap();
+        assert_eq!(text.len(), 262_143 + 4);
+        assert_eq!(&text[262_143..], b"new\n");
+    }
+
+    #[test]
+    fn append_at_the_cap_starts_over_with_exactly_the_new_line() {
+        for size in [262_144_usize, 262_145, 1_000_000] {
+            let path = temp("over.log");
+            fs::write(&path, vec![b'a'; size]).unwrap();
+            append_to(&path, b"only\n").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"only\n");
+            append_to(&path, b"second\n").unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"only\nsecond\n");
+        }
+    }
+
+    #[test]
+    fn append_creates_the_file_and_a_missing_folder_is_only_an_error() {
+        let path = temp("new.log");
+        append_to(&path, b"one\n").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"one\n");
+        let missing = path.parent().unwrap().join("no-such-folder").join("x.log");
+        assert!(append_to(&missing, b"lost\n").is_err());
+    }
+
+    #[test]
+    fn status_logs_only_when_it_differs_from_the_last_one() {
+        let last = AtomicU64::new(0);
+        assert!(changed(&last, "Connection pending"));
+        assert!(!changed(&last, "Connection pending"));
+        assert!(changed(&last, "Room closed"));
+        assert!(changed(&last, ""));
+        assert!(!changed(&last, ""));
+        assert!(changed(&last, "Connection pending"));
+        // The shared state behaves the same way.
+        assert!(status_changed("Left the room"));
+        assert!(!status_changed("Left the room"));
+    }
+
+    #[test]
+    fn visit_closed_names_the_kind_and_an_os_code_only() {
+        assert_eq!(visit_closed(io::ErrorKind::InvalidData, None), "visit_closed kind=InvalidData");
+        assert_eq!(visit_closed(io::ErrorKind::Other, Some(5)), "visit_closed kind=Other os=5");
+        let error = io::Error::new(io::ErrorKind::TimedOut, "message text stays out");
+        assert_eq!(visit_closed(error.kind(), error.raw_os_error()), "visit_closed kind=TimedOut");
+        let os = io::Error::from_raw_os_error(2);
+        assert_eq!(
+            visit_closed(os.kind(), os.raw_os_error()),
+            format!("visit_closed kind={:?} os=2", os.kind())
+        );
+    }
+}

@@ -46,6 +46,9 @@ mod stun;
 mod form_input;
 pub mod relay;
 #[cfg(all(test, not(target_os = "switch")))]
+#[path = "runtime/event_log.rs"]
+mod event_log;
+#[cfg(all(test, not(target_os = "switch")))]
 #[path = "runtime/quickplay/enum_udp.rs"]
 mod enum_udp;
 #[cfg(all(test, not(target_os = "switch")))]
