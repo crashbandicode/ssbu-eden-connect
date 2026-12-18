@@ -155,12 +155,11 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
         if matches!(mode, BannerMode::Refused) { return refused(); }
         return mode;
     }
-    let cause = |unknown| switch::cause().map_or(unknown, |cause| cause.banner(switch::cause_name()));
     match destination() {
         None => BannerMode::RecoveryClosed,
-        // After an open failed and the route came back, the cause stays up
-        // until the next L3 or until the player enters Online.
-        Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => cause(BannerMode::Nintendo),
+        // After an open failed and the route came back, the cause is shown
+        // for three seconds; then the banner is Nintendo's own again.
+        Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => switch::restored_banner(),
         Some(id) if native_ready() || matches!(service_scope(), ServiceScope::Private(_)) => {
             BannerMode::Private(id.banner())
         }

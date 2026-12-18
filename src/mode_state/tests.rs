@@ -211,6 +211,49 @@ fn stock_and_transitional_banners_name_their_mode() {
 }
 
 #[test]
+fn a_failed_switch_reads_switch_failed_then_nintendo_once_nintendo_is_back() {
+    use crate::relay::quickplay::service::switching::{Restored, CAUSE_SHOWN};
+    let rows = table("lab");
+    let (recorder, restored) = (Recorder::new(), Restored::new());
+    // The UI pass at 60 Hz, in ticks; the recorder in milliseconds.
+    let paint = |mode: BannerMode, tick: u64| {
+        recorder.record(Shown::from_banner_in(&rows, &mode), tick / 19_200);
+        let read = recorder.read().unwrap().unwrap();
+        (read.sequence, encoded(&rows, read.shown))
+    };
+    let stock = |tick| Cause::restored_banner(Some(Cause::NoAccount), None, &restored, tick);
+    // The return to Nintendo is under way, then Nintendo is restored.
+    let (pending, _) = paint(BannerMode::Pending, 1_000_000);
+    let start = 2_000_000;
+    let (failed, text) = paint(stock(start), start);
+    assert_eq!(failed, pending + 1);
+    assert!(text.ends_with("\nmode=switch_failed\nservice=none\nlabel=\"No OpenSmash account\"\n"), "{text}");
+    let mut tick = start;
+    while tick + 320_000 < start + CAUSE_SHOWN {
+        tick += 320_000;
+        let (sequence, text) = paint(stock(tick), tick);
+        assert_eq!(sequence, failed);
+        assert!(text.contains("\nfocus=switch_failed\n"), "{text}");
+    }
+    // Three seconds after the first paint the text is gone for good.
+    for tick in [start + CAUSE_SHOWN, start + 2 * CAUSE_SHOWN, start + 400 * CAUSE_SHOWN] {
+        let (sequence, text) = paint(stock(tick), tick);
+        assert_eq!(sequence, failed + 1);
+        assert!(text.contains("\nfocus=nintendo\n"), "{text}");
+        assert!(text.ends_with("\nmode=nintendo\nservice=nintendo\nlabel=\"Nintendo Online\"\n"), "{text}");
+    }
+    // The next L3 reaches the mock row: a private banner is painted as before.
+    let (sequence, text) = paint(BannerMode::Private("Mock OpenSmash Online"), start + 401 * CAUSE_SHOWN);
+    assert_eq!(sequence, failed + 2);
+    assert!(text.ends_with("\nmode=private\nservice=opensmash-mock\nlabel=\"Mock OpenSmash Online\"\n"), "{text}");
+    // A cause on a file row: its own text, then the same Nintendo block.
+    let lab = Restored::new();
+    let named = |tick| Cause::restored_banner(Some(Cause::NoAccount), Some("lab"), &lab, tick);
+    assert!(paint(named(start), start).1.ends_with("\nmode=switch_failed\nservice=none\nlabel=\"No lab account\"\n"));
+    assert!(paint(named(start + CAUSE_SHOWN), start + CAUSE_SHOWN).1.ends_with("\nlabel=\"Nintendo Online\"\n"));
+}
+
+#[test]
 fn a_stale_or_missing_paint_publishes_nothing_as_observed() {
     let stale = text(4, painted(Shown::Nintendo, 1000), 1000 + MAX_AGE_MS + 1);
     assert!(stale.contains("\nfocus=unknown\nobservation=7\nobservation.active=no\nmode=unknown\nservice=unknown\nlabel=\"\"\n"));

@@ -72,6 +72,33 @@ impl Deadline {
     }
 }
 
+/// How long a cause stays on the banner once Nintendo is back in charge: three
+/// seconds on the 19.2 MHz clock, enough to read the longest 21-byte text.
+pub(crate) const CAUSE_SHOWN: u64 = 3 * 19_200_000;
+
+/// When the UI pass first painted the current cause with Nintendo back in
+/// charge. 0 is not yet. The UI pass sets it once; a new cause clears it.
+pub(crate) struct Restored(AtomicU64);
+
+impl Restored {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// A cause was set or cleared: the next return to Nintendo shows it afresh.
+    pub(crate) fn reset(&self) {
+        self.0.store(0, Release);
+    }
+
+    /// UI pass, Nintendo in charge: the cause is still to be shown. One
+    /// exchange that is never repeated; an older clock sample expires nothing.
+    fn showing(&self, now: u64) -> bool {
+        let now = now.max(1);
+        let since = self.0.compare_exchange(0, now, AcqRel, Acquire).err().unwrap_or(now);
+        now.saturating_sub(since) < CAUSE_SHOWN
+    }
+}
+
 /// The owner a route needs when a switch fails after its old owner retired.
 /// A retired owner cannot come back, so the service the route still names
 /// gets a newer generation of its own: Nintendo generations follow the
@@ -147,6 +174,19 @@ impl Cause {
     pub(crate) fn refused_banner(cause: Option<Self>, name: Option<&'static str>, resume: bool) -> BannerMode {
         let reason = if resume { Some(Self::Resume) } else { cause };
         reason.map_or(BannerMode::Refused, |c| c.banner(name))
+    }
+
+    /// Nintendo is in charge again and no switch is pending or latched. The
+    /// cause of the failed switch is shown for `CAUSE_SHOWN` from the first
+    /// paint of that state, then the banner is Nintendo's own. The cause
+    /// itself is kept: the next L3 and `ssc.net/1` still read it.
+    pub(crate) fn restored_banner(
+        cause: Option<Self>, name: Option<&'static str>, restored: &Restored, now: u64,
+    ) -> BannerMode {
+        match cause {
+            Some(cause) if restored.showing(now) => cause.banner(name),
+            _ => BannerMode::Nintendo,
+        }
     }
 
     /// The text around "OpenSmash" in the labels that name the service.
@@ -492,6 +532,95 @@ mod tests {
         assert_eq!(Cause::refused_banner(cause, Some("lab"), true).text(&mut buffer), Cause::Resume.label());
         assert_eq!(Cause::refused_banner(cause, Some("lab"), false).text(&mut buffer), Cause::ParkTimedOut.label());
         assert_eq!(Cause::refused_banner(None, Some("lab"), false).text(&mut buffer), BannerMode::Refused.label());
+    }
+
+    #[test]
+    fn a_cause_is_shown_for_three_seconds_once_nintendo_is_back_then_the_banner_is_nintendos() {
+        let mut buffer = [0; crate::dashboard_layout::BANNER_BYTES];
+        assert_eq!(CAUSE_SHOWN, 3 * 19_200_000);
+        // The first paint with Nintendo restored may come long after the cause was set.
+        let first = 5_000_000_000;
+        for cause in Cause::ALL {
+            for name in [None, Some("lab")] {
+                let restored = Restored::new();
+                let expected = cause.banner(name).text(&mut buffer).to_owned();
+                for now in [first, first + 1, first + CAUSE_SHOWN - 1] {
+                    let shown = Cause::restored_banner(Some(cause), name, &restored, now);
+                    assert!(!matches!(shown, BannerMode::Nintendo), "{cause:?} {now}");
+                    assert_eq!(shown.text(&mut buffer), expected, "{cause:?} {now}");
+                }
+                // From three seconds on, and for good: Nintendo's own banner, no cause text.
+                for now in [first + CAUSE_SHOWN, first + CAUSE_SHOWN + 1, first + 400 * CAUSE_SHOWN] {
+                    let shown = Cause::restored_banner(Some(cause), name, &restored, now);
+                    assert!(matches!(shown, BannerMode::Nintendo), "{cause:?} {now}");
+                }
+            }
+        }
+        assert_eq!(Cause::restored_banner(Some(Cause::NoAccount), None, &Restored::new(), 9).text(&mut buffer),
+            "No OpenSmash account");
+    }
+
+    #[test]
+    fn the_display_time_starts_at_the_first_paint_and_again_for_the_next_cause() {
+        let restored = Restored::new();
+        let shows = |now| !matches!(
+            Cause::restored_banner(Some(Cause::NoAccount), None, &restored, now), BannerMode::Nintendo);
+        // No cause paints Nintendo and does not start the time.
+        assert!(matches!(Cause::restored_banner(None, None, &restored, 100), BannerMode::Nintendo));
+        assert!(shows(50 * CAUSE_SHOWN));
+        // A second UI thread with an older clock sample expires nothing.
+        assert!(shows(100));
+        assert!(shows(51 * CAUSE_SHOWN - 1));
+        assert!(!shows(51 * CAUSE_SHOWN));
+        // Later paints do not restart it.
+        assert!(!shows(80 * CAUSE_SHOWN));
+        // The next L3, an admission or an Online entry clears the cause; a new
+        // cause is then shown for its own three seconds.
+        restored.reset();
+        assert!(matches!(Cause::restored_banner(None, None, &restored, 81 * CAUSE_SHOWN), BannerMode::Nintendo));
+        assert!(shows(90 * CAUSE_SHOWN));
+        assert!(!shows(91 * CAUSE_SHOWN));
+        // Tick zero is a valid first paint.
+        let boot = Restored::new();
+        assert!(!matches!(Cause::restored_banner(Some(Cause::Busy), None, &boot, 0), BannerMode::Nintendo));
+        assert!(matches!(Cause::restored_banner(Some(Cause::Busy), None, &boot, CAUSE_SHOWN + 1), BannerMode::Nintendo));
+    }
+
+    #[test]
+    fn the_display_time_changes_no_latched_refusal_and_no_cycle_order() {
+        use ServiceId::{Internal, Nintendo, OpenSmash};
+        let mut buffer = [0; crate::dashboard_layout::BANNER_BYTES];
+        // The open on the mock row failed and the request came back for the return.
+        let (clock, mut request) = (Deadline::new(), Request::new());
+        let id = request.start(7, 100, &clock).unwrap();
+        assert!(request.claim(id, 7));
+        assert!(request.commit(id, Step::Arm, 101, &clock));
+        assert!(request.commit(id, Step::Park, 102, &clock));
+        assert!(request.commit(id, Step::Open, 103, &clock));
+        request.phase = Phase::Opening(7);
+        let back = request.fall_back(7, Cause::NoAccount, 200, &clock).unwrap();
+        assert!(matches!(clock.banner(201), Some(BannerMode::Pending)));
+        request.after_fallback = Some(Internal);
+        assert!(request.working(back) && clock.finish(300));
+        request.phase = Phase::Idle;
+        assert!(clock.banner(301).is_none());
+        // Nintendo restored: text, then Nintendo's banner.
+        let restored = Restored::new();
+        let cause = Some(Cause::NoAccount);
+        assert_eq!(Cause::restored_banner(cause, None, &restored, 400).text(&mut buffer), "No OpenSmash account");
+        assert!(matches!(Cause::restored_banner(cause, None, &restored, 400 + CAUSE_SHOWN), BannerMode::Nintendo));
+        // The expiry took nothing from the request: the next L3 still goes past the failed row.
+        assert_eq!(request.after_fallback, Some(Internal));
+        let enabled = crate::relay::quickplay::service::EnabledServices::read(&b"opensmash-mock\n"[..]);
+        assert_eq!(request.next_service(Nintendo, enabled), OpenSmash);
+        // A latched refusal is not timed: it names its cause until the next L3.
+        let (clock, mut request) = (Deadline::new(), Request::new());
+        let id = request.start(7, 100, &clock).unwrap();
+        assert!(request.refuse(id, &clock));
+        for now in [101, 101 + CAUSE_SHOWN, 101 + 400 * CAUSE_SHOWN] {
+            assert!(matches!(clock.banner(now), Some(BannerMode::Refused)));
+            assert_eq!(Cause::refused_banner(Some(Cause::Busy), None, false).text(&mut buffer), Cause::Busy.label());
+        }
     }
 
     #[test]

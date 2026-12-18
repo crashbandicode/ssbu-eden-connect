@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     dashboard_layout::BannerMode,
-    relay::quickplay::service::switching::{Cause, Deadline, Phase, Request, Step},
+    relay::quickplay::service::switching::{Cause, Deadline, Phase, Request, Restored, Step},
 };
 use std::{
     io,
@@ -31,6 +31,14 @@ static SWITCH: Mutex<Request> = Mutex::new(Request::new());
 // The same byte also holds the file-defined row it happened on (`Cause::pack`),
 // so the text can name that service after the route has gone back to Nintendo.
 static CAUSE: AtomicU8 = AtomicU8::new(0);
+// Once Nintendo is back in charge the banner shows that cause for three
+// seconds only. The byte itself stays, for the next L3 and for `ssc.net/1`.
+static RESTORED: Restored = Restored::new();
+
+/// UI pass: the banner while Nintendo is in charge and no switch is pending or latched.
+pub(in crate::runtime) fn restored_banner() -> BannerMode {
+    Cause::restored_banner(cause(), cause_name(), &RESTORED, super::super::dashboard::tick())
+}
 
 pub(in crate::runtime) fn cause() -> Option<Cause> {
     Cause::unpack(CAUSE.load(Acquire)).0
@@ -48,10 +56,12 @@ fn file_row(service: Option<ServiceId>) -> Option<usize> {
 /// be back on Nintendo. Otherwise the route names the service that failed.
 pub(in crate::runtime) fn set_cause(cause: Cause) {
     let route = file_row(destination());
+    RESTORED.reset();
     let _ = CAUSE.fetch_update(Release, Acquire, |old| Some(cause.pack(Cause::unpack(old).1.or(route))));
     crate::net_state::TAPS.cause(Some(cause));
 }
 pub(in crate::runtime) fn clear_cause() {
+    RESTORED.reset();
     CAUSE.store(0, Release);
 }
 /// Record the cause behind a status text; an unlisted text changes nothing.

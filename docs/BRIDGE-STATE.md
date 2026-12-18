@@ -27,6 +27,14 @@ the painted mode changes, at most every 100 ms, up to 512 bytes.
 - `label`: the exact banner text in quotes. A quote, backslash or control
   character in a file-defined banner is shown as `?`.
 
+After an open fails and SSC returns the route to Nintendo, the cause is
+painted for three seconds from the first paint with Nintendo back in charge
+(`mode=switch_failed`, `service=none`, the cause as `label`). Then the banner
+is Nintendo's own (`mode=nintendo`, `service=nintendo`) and `observation`
+has gone up by one. A reader that polls later finds the failure in
+`ssc.net/1`: `cause` and `cause.gen` keep it until the next cause. A switch
+that was refused before the route moved keeps its text until the next L3.
+
 ## ssc.net/1 (schema id 17)
 
 What SSC decided about the network path (Operator Ruling 168). Published
