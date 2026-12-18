@@ -474,7 +474,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn private_writer_and_peer_witness_belong_to_the_selected_service() {
+    fn private_writer_belongs_to_the_selected_service() {
         assert_eq!(private_writer(ServiceId::Nintendo), None);
         assert_eq!(private_writer(ServiceId::EdenNso), Some(PrivateWriter::Companion));
         for service in [ServiceId::Internal, ServiceId::OpenSmash, ServiceId::File1, ServiceId::File2,

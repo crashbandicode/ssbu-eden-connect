@@ -62,46 +62,33 @@ unsafe fn ssc_rating_birth(ctx: &InlineCtx) {
     }
 }
 
-enum Producer {
-    Stock,
-    Private(u64),
-    Companion,
-}
-
 fn start(owner: usize) -> Result<Producer, (Writer, Refusal)> {
-    match super::super::service_scope() {
-        ServiceScope::Stock
-            if owner != 0
-                && owner == unsafe { load(load(load(base(), 0x52c4c58), 8), 0xa8) } =>
-        {
-            if JOBS.start_stock(|| matches!(super::super::service_scope(), ServiceScope::Stock)) {
-                Ok(Producer::Stock)
-            } else {
-                Err((Writer::Stock, Refusal::Callbacks))
-            }
-        }
-        ServiceScope::Stock => Err((Writer::Stock, Refusal::Owner)),
-        ServiceScope::Private(bound) => {
-            let visit = stamp(bound);
-            let (writer, producer) = match private_writer(bound.service) {
-                Some(PrivateWriter::OpenSmash) => (Writer::Private, Producer::Private(visit)),
-                Some(PrivateWriter::Companion) => (Writer::Companion, Producer::Companion),
-                None => return Err((Writer::None, Refusal::Writer)),
-            };
-            if owner == 0 || owner != BIRTH.load(Acquire) {
-                return Err((writer, Refusal::Owner));
-            }
-            JOBS.start_checked(visit).map(|()| producer).map_err(|why| (writer, why))
-        }
-        ServiceScope::Closed => Err((Writer::None, Refusal::Scope)),
-    }
+    let scope = match super::super::service_scope() {
+        ServiceScope::Stock => Scope::Stock,
+        ServiceScope::Private(bound) => Scope::Private {
+            visit: stamp(bound),
+            writer: match private_writer(bound.service) {
+                Some(PrivateWriter::OpenSmash) => Writer::Private,
+                Some(PrivateWriter::Companion) => Writer::Companion,
+                None => Writer::None,
+            },
+        },
+        ServiceScope::Closed => Scope::Closed,
+    };
+    JOBS.route(
+        scope,
+        owner,
+        BIRTH.load(Acquire),
+        || unsafe { load(load(load(base(), 0x52c4c58), 8), 0xa8) },
+        || matches!(super::super::service_scope(), ServiceScope::Stock),
+    )
 }
 
 #[skyline::hook(offset = 0x1703b70)]
 unsafe fn ssc_rating_read(owner: usize) -> u32 {
     if !crate::runtime::quickplay::private_selected_this_boot() { return original!()(owner); }
     match start(owner) {
-        Ok(Producer::Private(_) | Producer::Companion) => (),
+        Ok(Producer::Private | Producer::Companion) => (),
         Ok(Producer::Stock) => {
             let result = original!()(owner);
             JOBS.callbacks.fetch_sub(1, AcqRel);
@@ -223,208 +210,42 @@ unsafe fn ssc_rating_delete(closure: usize) {
     }
 }
 
-/// Only the scored placement call supplies these live calculator outputs. Its
-/// predictive sibling and the independent slot-copy caller use the same writer.
-struct ScoredFrame {
-    manager: usize,
-    fighter: u64,
-    words: [u8; 12],
-}
-
-unsafe fn scored_frame(
-    text: usize,
-    candidate: *const [u8; RECORD_SIZE],
-    apply: u32,
-    caller: usize,
-    frame: usize,
-    fighter: u64,
-) -> Option<ScoredFrame> {
-    if apply != 1
-        || caller != text + 0x16aa5d0
-        || (candidate as usize).checked_add(0xb0) != Some(frame)
-        || unsafe { load(frame, 8) } != text + 0x16ac3d4
-    {
-        return None;
-    }
-    let mut words = [0; 12];
-    for (out, offset) in words
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip([0x44, 0x48, 0x54])
-    {
-        *out = unsafe { ((frame - offset) as *const u32).read() }.to_le_bytes();
-    }
-    // Parent X19 was the manager passed at +16ac3c4. Its callee saved X19 at FP-8.
-    let manager = unsafe { load(frame - 8, 0) };
-    if manager == 0 || manager != unsafe { load(load(load(text, 0x52c4c58), 8), 0x88) } {
-        return None;
-    }
-    Some(ScoredFrame {
-        manager,
-        fighter,
-        words,
-    })
-}
-
-// Losing an event under contention invalidates the old observations. Neither a
-// receiver nor a result producer waits for another game thread.
-#[inline(never)]
-fn peer_visit_key() -> Option<u64> {
-    match super::super::service_scope() {
-        ServiceScope::Private(bound)
-            if private_writer(bound.service) == Some(PrivateWriter::OpenSmash) => Some(stamp(bound)),
-        _ => None,
-    }
-}
-
-pub(super) fn with_peer<R>(action: impl FnOnce(&mut peer::PeerWitness) -> R) -> Option<R> {
-    JOBS.with_peer(peer_visit_key()?, action)
-}
-
-// Resolve the calculator's own station through its genuine station-key lookup.
-// The eight output lanes contain the station identity, fighter and three inputs.
-unsafe fn solo_lanes(
-    text: usize,
-    result: &ScoredFrame,
-    slot: &[u8; RECORD_SIZE],
-) -> Option<(u8, u8)> {
-    let local_key = unsafe { load(result.manager, 0x9ff8) };
-    if local_key == 0 {
-        return None;
-    }
-    let lookup: unsafe extern "C" fn(usize, usize) -> u32 =
-        unsafe { std::mem::transmute(text + 0x16f6340) };
-    let local = unsafe { lookup(result.manager + 0xa010, local_key) };
-    if local >= 16 {
-        return None;
-    }
-    unsafe { super::scored_lanes(text + 0x5313f08, local, result.fighter, slot) }
-}
-
-unsafe fn private_record(
-    visit: u64,
-    owner: usize,
-    record: &[u8; RECORD_SIZE],
-    scored: Option<ScoredFrame>,
-) -> Result<[u8; RECORD_SIZE], (Refusal, peer::PeerDetail)> {
-    let plain = |refusal| (refusal, peer::PeerDetail::None);
-    let fighter = u64::from_le_bytes(record[..8].try_into().map_err(|_| plain(Refusal::Record))?);
-    let catalog = unsafe { load(load(load(base(), 0x532f730), 8), 0x168) };
-    if catalog == 0 {
-        return Err(plain(Refusal::Catalog));
-    }
-    let index_of: unsafe extern "C" fn(usize, u64) -> i32 =
-        unsafe { std::mem::transmute(base() + 0x3264270) };
-    let raw = unsafe { index_of(catalog, fighter) };
-    if raw < 0 {
-        return Err(plain(Refusal::Fighter));
-    }
-    let index = usize::from(raw as u8);
-    if index >= ROSTER {
-        return Err(plain(Refusal::Fighter));
-    }
-    let slot = unsafe { &*((owner + 0xc0 + index * RECORD_SIZE) as *const [u8; RECORD_SIZE]) };
-    // Evaluated exactly as before (eagerly, once); only the refusal is now named.
-    let calculated = match scored {
-        None => Err(plain(Refusal::Frame)),
-        Some(out) => {
-            if slot[8..20] == record[8..20] || out.fighter != fighter || out.words != record[8..20] {
-                Err(plain(Refusal::Frame))
-            } else {
-                match unsafe { solo_lanes(base(), &out, slot) } {
-                    None => Err(plain(Refusal::Lanes)),
-                    Some((own, other)) => {
-                        match with_peer(|witness| peer::qualified_result(witness, out.manager, own, other)) {
-                            Some(Ok(())) => Ok(CalculatedRating { visit, fighter, words: out.words }),
-                            Some(Err(detail)) => Err((Refusal::Peer, detail)),
-                            None => Err((Refusal::Peer, peer::PeerDetail::Visit)),
-                        }
-                    }
-                }
-            }
-        }
-    };
-    super::from_private_record(visit, slot, record, calculated.ok()).ok_or_else(|| {
-        if slot[8..20] != record[8..20] {
-            calculated.err().unwrap_or(plain(Refusal::Mismatch))
-        } else {
-            plain(Refusal::Mismatch)
-        }
-    })
-}
-
-#[unsafe(no_mangle)]
-#[unsafe(naked)]
+// The record is the game's own on every route. On a private visit the claim,
+// the lent table and the private completion keep the write on that visit's
+// service; nothing here judges the numbers or where they came from.
 unsafe extern "C" fn ssc_rating_update(
     owner: usize,
     record: *const [u8; RECORD_SIZE],
     apply: u32,
 ) -> u32 {
-    unsafe extern "C" fn dispatch(
-        owner: usize,
-        record: *const [u8; RECORD_SIZE],
-        apply: u32,
-        caller: usize,
-        frame: usize,
-        fighter: u64,
-    ) -> u32 {
-        let address = ORIGINAL_UPDATE.load(Acquire);
-        if address == 0 {
+    let address = ORIGINAL_UPDATE.load(Acquire);
+    if address == 0 {
+        return 0;
+    }
+    let original: extern "C" fn(usize, *const [u8; RECORD_SIZE], u32) -> u32 =
+        unsafe { std::mem::transmute(address) };
+    if !crate::runtime::quickplay::private_selected_this_boot() { return original(owner, record, apply); }
+    let scored = apply == 1;
+    let writer = match start(owner) {
+        Ok(Producer::Private) => Writer::Private,
+        Ok(Producer::Companion) => Writer::Companion,
+        Ok(Producer::Stock) => {
+            let result = original(owner, record, apply);
+            JOBS.callbacks.fetch_sub(1, AcqRel);
+            WRITES.record(scored, Writer::Stock, Refusal::Sent, result != 0);
+            return result;
+        }
+        Err((writer, why)) => {
+            WRITES.record(scored, writer, why, false);
             return 0;
         }
-        let original: extern "C" fn(usize, *const [u8; RECORD_SIZE], u32) -> u32 =
-            unsafe { std::mem::transmute(address) };
-        if !crate::runtime::quickplay::private_selected_this_boot() { return original(owner, record, apply); }
-        let scored = apply == 1;
-        let visit = match start(owner) {
-            Ok(Producer::Private(visit)) => visit,
-            Ok(Producer::Companion) => {
-                // The native companion owns the record. Its callback still holds
-                // the private table reservation until the job and closure retire.
-                let result = original(owner, record, apply);
-                JOBS.producer.store(false, Release);
-                WRITES.record(scored, Writer::Companion, Refusal::Sent, result != 0, peer::PeerDetail::None);
-                return result;
-            },
-            Ok(Producer::Stock) => {
-                let result = original(owner, record, apply);
-                JOBS.callbacks.fetch_sub(1, AcqRel);
-                WRITES.record(scored, Writer::Stock, Refusal::Sent, result != 0, peer::PeerDetail::None);
-                return result;
-            }
-            Err((writer, why)) => {
-                WRITES.record(scored, writer, why, false, peer::PeerDetail::None);
-                return 0;
-            }
-        };
-        let result = match unsafe {
-            record.as_ref().ok_or((Refusal::Record, peer::PeerDetail::None)).and_then(|candidate| {
-                private_record(
-                    visit,
-                    owner,
-                    candidate,
-                    scored_frame(base(), record, apply, caller, frame, fighter),
-                )
-            })
-        } {
-            Ok(private) => {
-                #[repr(align(8))]
-                struct Aligned([u8; RECORD_SIZE]);
-                let private = Aligned(private);
-                let result = original(owner, &private.0, apply);
-                WRITES.record(scored, Writer::Private, Refusal::Sent, result != 0, peer::PeerDetail::None);
-                result
-            }
-            Err((why, detail)) => {
-                WRITES.record(scored, Writer::Private, why, false, detail);
-                0
-            }
-        };
-        JOBS.producer.store(false, Release);
-        result
-    }
-    core::arch::naked_asm!("mov x3, x30", "mov x4, x29", "mov x5, x20", "b {dispatch}", dispatch=sym dispatch);
+    };
+    // The native callback still holds the private table reservation until the
+    // job and closure retire.
+    let result = original(owner, record, apply);
+    JOBS.producer.store(false, Release);
+    WRITES.record(scored, writer, Refusal::Sent, result != 0);
+    result
 }
 
 pub(in crate::runtime::quickplay) fn warm() {
@@ -440,12 +261,9 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
     *INSTALLED.get_or_init(|| {
         use super::super::save_native::windows_match_or_report;
 
-        if !windows_match_or_report(WINDOWS, report_guard)
-            || !windows_match_or_report(peer::WINDOWS, report_guard)
-        {
+        if !windows_match_or_report(WINDOWS, report_guard) {
             return false;
         }
-        // This entry must save the caller's LR, FP and X20 before a Rust prologue.
         let mut original = std::ptr::null_mut();
         unsafe {
             skyline::hooks::A64HookFunction(
@@ -459,7 +277,6 @@ pub(in crate::runtime::quickplay) fn install() -> bool {
         }
         ORIGINAL_UPDATE.store(original as usize, Release);
         super::live::install();
-        peer::install();
         skyline::install_hooks!(
             ssc_rating_birth,
             ssc_rating_read,
