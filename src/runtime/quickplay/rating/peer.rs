@@ -149,8 +149,19 @@ impl PeerWitness {
         if self.stage == Stage::Closed {
             return;
         }
+        let copied = matches!(self.stage, Stage::Current | Stage::Result);
+        if copied
+            && self.body == 0
+            && self
+                .member
+                .is_some_and(|old| old.pair == member.pair && old.lane == member.lane)
+        {
+            // A late B6 of the armed station and lane, after the selected copy:
+            // ignored. The first armed words and the stage stand.
+            return;
+        }
         if self.body != 0
-            || matches!(self.stage, Stage::Current | Stage::Result)
+            || copied
             || self
                 .member
                 .is_some_and(|old| old.pair != member.pair || old.lane != member.lane)
@@ -206,8 +217,9 @@ impl PeerWitness {
             if self.body != 0 && source == self.body && b6 && self.stage == Stage::New {
                 self.body = 0;
                 self.stage = Stage::Station;
-            } else if self.stage != Stage::Result {
-                // Until publication this station still supplies the selected result.
+            } else if !matches!(self.stage, Stage::Current | Stage::Result) {
+                // Until the selected copy this station still supplies the result.
+                // After it the current row does, and a late B6 rewrites only this one.
                 self.close(PeerDetail::ClosedStationWrite);
             }
         } else if dest == member.pair.current(member.lane) {
@@ -1119,6 +1131,111 @@ mod tests {
             // An index beyond a byte is no station either.
             assert_eq!(origins(pair, true, true, 0x100 + usize::from(pair.local_station)), (false, false));
         }
+    }
+
+    const LATE: usize = BODY + 8;
+    const OTHER_WORDS: [u32; 3] = [9, 17, 25];
+
+    // A B6 dispatch after the selected copy. `armed` is false when the receive
+    // hook returns before `arm` (the C3 latch is no longer fresh, as in R160).
+    fn late_b6(witness: &mut PeerWitness, member: Member, armed: bool) {
+        if armed {
+            witness.arm(member, LATE);
+        }
+        let ticket = witness.body == LATE;
+        witness.writer(member.pair.station(member.lane), LATE, ticket, false);
+        witness.finish_dispatch();
+    }
+
+    #[test]
+    fn late_b6_of_the_armed_station_and_lane_after_the_selected_copy_is_ignored() {
+        for armed in [false, true] {
+            for published in [false, true] {
+                let mut witness = station();
+                copy(&mut witness);
+                if published {
+                    publish(&mut witness);
+                }
+                late_b6(&mut witness, MEMBER, armed);
+                late_b6(&mut witness, MEMBER, armed);
+                if !published {
+                    publish(&mut witness);
+                }
+                assert_eq!(witness.verdict(PAIR, 2, 3, MEMBER.words), Ok(()));
+                assert_eq!(witness.verdict(PAIR, 2, 3, MEMBER.words), Err(PeerDetail::ClosedConsumed));
+            }
+        }
+    }
+
+    #[test]
+    fn late_b6_with_other_words_is_not_trusted() {
+        let late = Member { words: OTHER_WORDS, ..MEMBER };
+        for armed in [false, true] {
+            // The first armed words stand, so a result built from the late ones is refused.
+            let mut offered = station();
+            copy(&mut offered);
+            late_b6(&mut offered, late, armed);
+            assert!(offered.member.is_some_and(|member| member.words == MEMBER.words));
+            publish(&mut offered);
+            assert_eq!(offered.verdict(PAIR, 2, 3, OTHER_WORDS), Err(PeerDetail::Words));
+
+            // The late words reaching the result writer are not published.
+            let mut written = station();
+            copy(&mut written);
+            late_b6(&mut written, late, armed);
+            written.publish(PAIR, MEMBER.lane, PAIR.current(MEMBER.lane), OTHER_WORDS);
+            assert_eq!(written.verdict(PAIR, 2, 3, OTHER_WORDS), Err(PeerDetail::StageCurrent));
+        }
+    }
+
+    #[test]
+    fn late_b6_from_another_station_or_lane_still_closes() {
+        let other_station = Pair { peer_station: 2, ..PAIR };
+        for late in [Member { lane: 4, ..MEMBER }, Member { pair: other_station, ..MEMBER }] {
+            for published in [false, true] {
+                let mut witness = station();
+                copy(&mut witness);
+                if published {
+                    publish(&mut witness);
+                }
+                late_b6(&mut witness, late, true);
+                publish(&mut witness);
+                assert_eq!(witness.verdict(PAIR, 2, 3, MEMBER.words), Err(PeerDetail::ClosedArm));
+            }
+        }
+    }
+
+    #[test]
+    fn current_row_rewrite_after_the_selected_copy_still_closes() {
+        for armed in [false, true] {
+            let mut witness = station();
+            copy(&mut witness);
+            late_b6(&mut witness, MEMBER, armed);
+            witness.writer(PAIR.current(MEMBER.lane), LATE, false, false);
+            publish(&mut witness);
+            assert_eq!(witness.verdict(PAIR, 2, 3, MEMBER.words), Err(PeerDetail::ClosedCurrentWrite));
+        }
+        // A second selected copy is a rewrite too.
+        let mut copied_twice = station();
+        copy(&mut copied_twice);
+        late_b6(&mut copied_twice, MEMBER, false);
+        copy(&mut copied_twice);
+        assert_eq!(copied_twice.unqualified(), Some(PeerDetail::ClosedCurrentWrite));
+    }
+
+    #[test]
+    fn second_b6_before_the_selected_copy_re_arms_and_an_unticketed_write_closes() {
+        let second = Member { words: OTHER_WORDS, ..MEMBER };
+        let mut witness = station();
+        late_b6(&mut witness, second, true);
+        copy(&mut witness);
+        witness.publish(PAIR, MEMBER.lane, PAIR.current(MEMBER.lane), OTHER_WORDS);
+        assert_eq!(witness.verdict(PAIR, 2, 3, OTHER_WORDS), Ok(()));
+
+        // Before the selected copy the station row still supplies the result.
+        let mut unticketed = station();
+        late_b6(&mut unticketed, MEMBER, false);
+        assert_eq!(unticketed.unqualified(), Some(PeerDetail::ClosedStationWrite));
     }
 
     #[test]
