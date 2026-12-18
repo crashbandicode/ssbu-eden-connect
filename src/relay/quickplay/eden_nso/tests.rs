@@ -168,35 +168,96 @@ fn failed_or_stale_handshake_cannot_publish_admission() {
     }
 }
 
-#[test]
-fn matched_peer_does_not_outlive_its_session() {
-    use std::num::NonZeroU64;
-    let owner = bound(ServiceId::EdenNso, 6);
-    let peer = entries()[3].listener;
-    let mut visit = Routes::new(owner, entries().into_boxed_slice(), Box::new([*peer.ip()]))
+fn peer_visit(owner: BoundService, peers: &[Ipv4Addr]) -> Admitted {
+    Routes::new(owner, entries().into_boxed_slice(), peers.into())
         .unwrap()
         .verify_roles(std::sync::Arc::from(&b"test CA"[..]), || Some(owner), |_, _| Ok(()))
-        .unwrap();
-    let session = NonZeroU64::MIN;
-    let other = NonZeroU64::new(2).unwrap();
-    let stale = bound(ServiceId::EdenNso, 7);
-    assert!(!visit.allows_peer(owner, session, peer));
-    assert!(!visit.matched(
-        owner,
-        session,
-        SocketAddrV4::new(Ipv4Addr::LOCALHOST, peer.port())
-    ));
-    assert!(visit.matched(owner, session, peer));
-    assert!(visit.allows_peer(owner, session, peer));
-    assert!(!visit.allows_peer(owner, other, peer));
-    assert!(!visit.allows_peer(stale, session, peer));
-    let mut wrong_port = peer;
-    wrong_port.set_port(peer.port() + 1);
-    assert!(!visit.allows_peer(owner, session, wrong_port));
-    visit.left_match(stale, session);
-    assert!(visit.allows_peer(owner, session, peer));
-    visit.left_match(owner, session);
-    assert!(!visit.allows_peer(owner, session, peer));
+        .unwrap()
+}
+
+#[test]
+fn matched_peer_is_a_listed_private_literal_of_this_visit_only() {
+    let owner = bound(ServiceId::EdenNso, 6);
+    let peer = Ipv4Addr::new(192, 168, 88, 60);
+    let unconverted = Ipv4Addr::new(192, 168, 88, 61);
+    let unlisted = Ipv4Addr::new(192, 168, 88, 62);
+    let public = Ipv4Addr::new(203, 0, 113, 7);
+    let visit = peer_visit(owner, &[peer, unconverted, public]);
+    let at = SocketAddrV4::new;
+    let others = [bound(ServiceId::EdenNso, 7), bound(ServiceId::Internal, 6)];
+
+    // A listed peer is closed until the title converts its station literal.
+    for inbound in [false, true] {
+        assert!(visit.datagram(owner, at(peer, 50000), inbound).is_none());
+    }
+    // Nothing but a private address on this visit's list is recorded.
+    for literal in [unlisted, public, Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST] {
+        assert!(!visit.matched(owner, literal), "{literal}");
+    }
+    for other in others {
+        assert!(!visit.matched(other, peer));
+    }
+    assert!(!visit.allows_peer(owner, at(peer, 50000)));
+
+    assert!(visit.matched(owner, peer));
+    for inbound in [false, true] {
+        for port in [1, 50000, u16::MAX] {
+            assert_eq!(visit.datagram(owner, at(peer, port), inbound), Some(at(peer, port)), "{port}");
+        }
+        assert!(visit.datagram(owner, at(peer, 0), inbound).is_none());
+        for closed in [unconverted, unlisted, public, Ipv4Addr::LOCALHOST] {
+            assert!(visit.datagram(owner, at(closed, 50000), inbound).is_none(), "{closed}");
+        }
+        for other in others {
+            assert!(visit.datagram(other, at(peer, 50000), inbound).is_none());
+        }
+    }
+    // Each listed peer is recorded on its own.
+    assert!(visit.matched(owner, unconverted));
+    assert!(visit.allows_peer(owner, at(unconverted, 50000)));
+
+    // The next visit starts with nobody matched.
+    let next = bound(ServiceId::EdenNso, 7);
+    let later = peer_visit(next, &[peer]);
+    assert!(later.datagram(next, at(peer, 50000), false).is_none());
+    assert!(!later.matched(owner, peer));
+}
+
+#[test]
+fn nat_rows_still_translate_when_the_peer_seat_shares_the_listener_address() {
+    let owner = bound(ServiceId::EdenNso, 6);
+    let row = &entries()[2];
+    let host = *row.listener.ip();
+    let visit = peer_visit(owner, &[host]);
+    let guest = SocketAddrV4::new(host, row.guest_port);
+    assert!(visit.matched(owner, host));
+    assert_eq!(visit.datagram(owner, guest, false), Some(row.listener));
+    assert_eq!(visit.datagram(owner, row.listener, true), Some(guest));
+    let pia = SocketAddrV4::new(host, 50000);
+    assert_eq!(visit.datagram(owner, pia, false), Some(pia));
+    assert_eq!(visit.datagram(owner, pia, true), Some(pia));
+}
+
+#[test]
+fn only_a_literal_the_title_keeps_can_name_a_peer() {
+    let literal = Ipv4Addr::new(192, 168, 88, 60);
+    let listener = Ipv4Addr::new(192, 168, 88, 54);
+    for (conversion, native, kept) in [
+        (Conversion::Native, Some(literal), Some(literal)),
+        // A peer seat on the listeners' machine: the route answer is its literal.
+        (Conversion::Route(listener), Some(listener), Some(listener)),
+        // A route name has no literal. A route answer never renames a literal.
+        (Conversion::Route(listener), None, None),
+        (Conversion::Route(listener), Some(literal), None),
+        (Conversion::Refused, Some(literal), None),
+        (Conversion::Refused, None, None),
+    ] {
+        assert_eq!(kept_literal(conversion, native), kept, "{conversion:?} {native:?}");
+    }
+    // The shipped rule keeps a peer's literal; the refusing rule names nobody.
+    for (policy, kept) in [(STATION_LITERALS, Some(literal)), (Literals::Refuse, None)] {
+        assert_eq!(kept_literal(station_conversion(policy, None, Some(literal)), Some(literal)), kept);
+    }
 }
 
 pub(crate) fn admitted_fixture(owner: BoundService) -> Admitted {

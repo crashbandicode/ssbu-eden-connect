@@ -108,6 +108,17 @@ pub fn station_conversion(policy: Literals, route: Option<Ipv4Addr>, native: Opt
     }
 }
 
+/// The IPv4 literal the title holds after `conversion`: its own result, or a
+/// route answer equal to it (a peer seat on the listeners' machine). A name
+/// has no native result and so no literal.
+pub fn kept_literal(conversion: Conversion, native: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    match conversion {
+        Conversion::Native => native,
+        Conversion::Route(listener) => native.filter(|literal| *literal == listener),
+        Conversion::Refused => None,
+    }
+}
+
 fn dns_name(name: &str) -> &str {
     name.strip_suffix('.').unwrap_or(name)
 }
@@ -250,7 +261,9 @@ pub struct Admitted {
     routes: Routes,
     anchor: std::sync::Arc<[u8]>,
     station: std::sync::atomic::AtomicU64,
-    peer: Option<(std::num::NonZeroU64, SocketAddrV4)>,
+    /// One flag per `routes.allowed_peers` entry, set by `matched`. Allocated
+    /// with the visit, so the title's hook only stores into it.
+    matched: Box<[std::sync::atomic::AtomicBool]>,
 }
 
 impl Routes {
@@ -284,11 +297,13 @@ impl Routes {
         if current() != Some(self.owner) {
             return Err(io::ErrorKind::Interrupted.into());
         }
+        let matched = self.allowed_peers.iter()
+            .map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         Ok(Admitted {
             routes: self,
             anchor,
             station: std::sync::atomic::AtomicU64::new(0),
-            peer: None,
+            matched,
         })
     }
 }
@@ -439,9 +454,12 @@ impl Admitted {
     /// both directions (operator Ruling 176, as on the gateway path): the
     /// title's NAT keepalive goes to that address on port 33334/33335. The
     /// address is the fence; no other address becomes reachable.
+    ///
+    /// Last, any non-zero port on a matched peer (`matched`) passes unchanged
+    /// in both directions (operator Ruling 215). The NAT rules come first: a
+    /// peer seat may run on the machine that hosts the NAT listeners.
     pub fn datagram(&self, current: BoundService, address: SocketAddrV4, inbound: bool) -> Option<SocketAddrV4> {
         if self.owner() != current { return None; }
-        if self.peer.is_some_and(|(_, peer)| peer == address) { return Some(address); }
         let mut result = None;
         for entry in self.routes.entries.iter().filter(|e| !e.role.stream()) {
             let guest = SocketAddrV4::new(*entry.listener.ip(), entry.guest_port);
@@ -456,7 +474,7 @@ impl Admitted {
                 && self.routes.entries.iter()
                     .any(|e| !e.role.stream() && e.listener.ip() == address.ip()))
             .then_some(address)
-        })
+        }).or_else(|| self.allows_peer(current, address).then_some(address))
     }
 
     pub fn redirect(
@@ -468,41 +486,29 @@ impl Admitted {
         self.routes.redirect(current, role, target)
     }
 
-    /// Called only by the matched gathering completion. Its exact peer must
-    /// also belong to this visit's provisioned peer list.
-    pub fn matched(
-        &mut self,
-        current: BoundService,
-        session: std::num::NonZeroU64,
-        peer: SocketAddrV4,
-    ) -> bool {
-        if current != self.routes.owner {
-            return false;
-        }
-        self.peer = None;
-        if !peer.ip().is_private()
-            || peer.port() == 0
-            || !self.routes.allowed_peers.contains(peer.ip())
-        {
-            return false;
-        }
-        self.peer = Some((session, peer));
+    fn peer_flag(&self, current: BoundService, peer: Ipv4Addr) -> Option<&std::sync::atomic::AtomicBool> {
+        if current != self.routes.owner || !peer.is_private() { return None; }
+        let index = self.routes.allowed_peers.iter().position(|allowed| *allowed == peer)?;
+        self.matched.get(index)
+    }
+
+    /// The service names a seat's matched peer only as StationURL text on the
+    /// Secure stream (the session's stations for a joiner, the probe request
+    /// for a host), which this plugin carries and does not parse. The title's
+    /// station-address conversion (Main+0x1bed38) is where that address
+    /// reaches this visit, so its hook calls this for each IPv4 literal the
+    /// title keeps. Only a private address on the provisioned peer list is
+    /// recorded, with one relaxed store, and it stays for this visit: no port
+    /// and no session end are visible at that point.
+    pub fn matched(&self, current: BoundService, peer: Ipv4Addr) -> bool {
+        let Some(flag) = self.peer_flag(current, peer) else { return false };
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
         true
     }
 
-    pub fn allows_peer(
-        &self,
-        current: BoundService,
-        session: std::num::NonZeroU64,
-        peer: SocketAddrV4,
-    ) -> bool {
-        current == self.routes.owner && self.peer == Some((session, peer))
-    }
-
-    pub fn left_match(&mut self, current: BoundService, session: std::num::NonZeroU64) {
-        if current == self.routes.owner && self.peer.is_some_and(|(active, _)| active == session) {
-            self.peer = None;
-        }
+    pub fn allows_peer(&self, current: BoundService, peer: SocketAddrV4) -> bool {
+        peer.port() != 0 && self.peer_flag(current, *peer.ip())
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 
