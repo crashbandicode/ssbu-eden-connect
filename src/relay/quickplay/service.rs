@@ -327,6 +327,12 @@ impl ServiceId {
 
     pub fn is_file_row(self) -> bool { self as usize >= BUILT_IN_ROWS }
 
+    /// A file row defined as NSO-style stays occupied but is never selected: row 1 shows its banner.
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn is_nso_file_row(self) -> bool {
+        self.file_row().is_some_and(|row| matches!(row.kind, FileKind::Nso))
+    }
+
     /// Speaks the OpenSmash protocol inside the fenced private mode: the OpenSmash-compatible
     /// kind, private, and with an OpenSmash writer. The TCP redirect admits exactly these rows.
     #[cfg(any(test, target_os = "switch"))]

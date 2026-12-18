@@ -150,7 +150,7 @@ impl Cause {
     }
 
     /// The text around "OpenSmash" in the labels that name the service.
-    fn around_name(self) -> Option<(&'static str, &'static str)> {
+    pub(crate) fn around_name(self) -> Option<(&'static str, &'static str)> {
         match self {
             Cause::NoAccount => Some(("No ", " account")),
             Cause::Unreachable => Some(("", " unreachable")),

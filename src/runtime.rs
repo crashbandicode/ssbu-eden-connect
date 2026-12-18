@@ -14,6 +14,7 @@ mod outer_lease;
 mod regional_lease;
 mod v3_lobby;
 mod quickplay;
+mod mode_provider;
 use room_status::Status;
 use crate::proxy::Profile;
 mod heap;
@@ -473,7 +474,9 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut losses = [0u64;4];
     let mut report_at=Instant::now();
     let mut idle_report=None;
+    let mut mode_provider=mode_provider::Provider::default();
     loop {
+        mode_provider.service();
         if session.is_some() && !local_scene::active() {
             session.take().unwrap().end_visit();
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host);

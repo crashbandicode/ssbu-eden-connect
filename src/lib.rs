@@ -30,6 +30,8 @@ pub mod action_queue;
 
 pub mod dashboard_layout;
 #[cfg(any(target_os = "switch", test))]
+mod mode_state;
+#[cfg(any(target_os = "switch", test))]
 mod lan_qr;
 pub mod local_mode;
 
