@@ -153,8 +153,10 @@ impl Editor {
         }
     }
     fn publish(&self, message: &'static str) {
-        // Every message is a fixed program string, so the whole text is logged.
         super::log_status(message);
+        self.set_labels(message);
+    }
+    fn set_labels(&self, message: &'static str) {
         let ip=self.ip.map(|ip|ip.to_string()).unwrap_or_default();
         let address=if self.hosting && !self.private {
             crate::form_input::host_seat_label(&ip, self.seats)
@@ -314,6 +316,7 @@ impl Editor {
                 self.trial.cancel_native_region(generation);
                 qp::rejected(generation);
                 let _ = self.open_failed(generation, true, cause, message);
+                super::socket_error_summary();
             }
         }
     }
@@ -359,7 +362,10 @@ impl Editor {
         if let Some(generation) = self.preparing_region { self.open_quickplay(generation, false); }
         if let Some(online) = &mut self.online {
             match online.service(scratch) {
-                Ok(Some(status)) => self.publish(status),
+                Ok(Some(service)) => {
+                    super::log_status(service.log_banner());
+                    self.set_labels(service.banner());
+                }
                 Ok(None) => (),
                 Err(error) => {
                     super::event(&super::event_log::visit_closed(error.kind(), error.raw_os_error()));

@@ -319,6 +319,16 @@ impl ServiceId {
         }
     }
 
+    /// The file may supply arbitrary display text, even for the built-in NSO row.
+    /// Only the compiled label may reach the event log.
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn log_banner(self) -> &'static str {
+        match self.descriptor().banner {
+            "" => "Private service ready",
+            fixed => fixed,
+        }
+    }
+
     /// The one place a row's token is read.
     #[cfg(any(test, target_os = "switch"))]
     pub(crate) fn token(self) -> &'static str {
@@ -865,6 +875,7 @@ mod tests {
         use ServiceId::*;
         let nso = file_rows(b"aa = nso, Dev NSO");
         assert_eq!(EdenNso.banner_in(&nso), "Dev NSO");
+        assert_eq!(EdenNso.log_banner(), "Eden NSO");
         // The nso line's own file row shows it too (as in 2b); no other row changes.
         assert_eq!(File1.banner_in(&nso), "Dev NSO");
         for id in [Nintendo, Internal, OpenSmash] { assert_eq!(id.banner_in(&nso), id.descriptor().banner); }
@@ -917,6 +928,8 @@ mod tests {
         assert_eq!(File1.banner(), "");
         init_boot_table(&first);
         assert_eq!((File1.banner(), File1.token()), ("Global Lab", "zz-global"));
+        assert_eq!(File1.log_banner(), "Private service ready");
+        assert_eq!(OpenSmash.log_banner(), OpenSmash.banner());
         let endpoint = File1.endpoint().unwrap();
         assert_eq!((endpoint.host, endpoint.port, endpoint.code), (Ipv4Addr::new(10, 1, 2, 3), 4040, "ZzCode"));
         assert!(File2.endpoint().is_none() && File2.banner().is_empty() && File2.token().is_empty());

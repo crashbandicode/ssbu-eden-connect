@@ -8,12 +8,12 @@ use std::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
-/// The file starts over when it is at or past this size before an append.
+/// Maximum file length, including the next line.
 pub(super) const CAP: u64 = 256 * 1024;
 
-/// The file is at or past its cap, so the next line replaces the whole file.
-pub(super) fn start_over(len: u64) -> bool {
-    len >= CAP
+/// A line that fits exactly stays in the file.
+pub(super) fn start_over(len: u64, incoming: u64) -> bool {
+    len.saturating_add(incoming) > CAP
 }
 
 /// Writes `[ms since boot] text\n` into `buf`, cutting the text to fit and turning line breaks
@@ -41,11 +41,15 @@ pub(super) fn format_line(buf: &mut [u8], ms: u64, msg: &str) -> usize {
     head + n + 1
 }
 
-/// One write call for the whole line. A file at its cap is cut to nothing first.
+/// Start over before writing a line that would cross the cap.
 /// The Switch handle grows only when opened with write (the std there adds append).
 pub(super) fn append_to(path: &Path, line: &[u8]) -> io::Result<()> {
+    let incoming = line.len() as u64;
+    if incoming > CAP {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    if start_over(file.metadata()?.len()) {
+    if start_over(file.metadata()?.len(), incoming) {
         drop(file);
         file = OpenOptions::new().create(true).write(true).truncate(true).open(path)?;
     }
@@ -249,26 +253,35 @@ mod tests {
     #[test]
     fn cap_decision_at_the_boundary() {
         assert_eq!(CAP, 262_144);
-        assert!(!start_over(0));
-        assert!(!start_over(262_143));
-        assert!(start_over(262_144));
-        assert!(start_over(262_145));
-        assert!(start_over(u64::MAX));
+        assert!(!start_over(0, CAP));
+        assert!(!start_over(CAP - 1, 1));
+        assert!(start_over(CAP - 1, 2));
+        assert!(start_over(CAP, 1));
+        assert!(start_over(u64::MAX, 1));
     }
 
     #[test]
     fn append_adds_below_the_cap() {
         let path = temp("below.log");
-        fs::write(&path, vec![b'a'; 262_143]).unwrap();
+        fs::write(&path, vec![b'a'; 262_140]).unwrap();
         append_to(&path, b"new\n").unwrap();
         let text = fs::read(&path).unwrap();
-        assert_eq!(text.len(), 262_143 + 4);
-        assert_eq!(&text[262_143..], b"new\n");
+        assert_eq!(text.len(), CAP as usize);
+        assert_eq!(&text[262_140..], b"new\n");
     }
 
     #[test]
-    fn append_at_the_cap_starts_over_with_exactly_the_new_line() {
-        for size in [262_144_usize, 262_145, 1_000_000] {
+    fn an_oversize_line_is_rejected_without_replacing_the_file() {
+        let path = temp("oversize.log");
+        fs::write(&path, b"kept\n").unwrap();
+        let result = append_to(&path, &vec![b'a'; CAP as usize + 1]);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&path).unwrap(), b"kept\n");
+    }
+
+    #[test]
+    fn append_across_the_cap_starts_over_with_exactly_the_new_line() {
+        for size in [262_140_usize, 262_143, 262_144, 262_145, 1_000_000] {
             let path = temp("over.log");
             fs::write(&path, vec![b'a'; size]).unwrap();
             append_to(&path, b"only\n").unwrap();

@@ -248,7 +248,7 @@ pub(super) fn install() -> Result<(), &'static str> {
     let orig = std::array::from_fn::<_, COUNT, _>(|i| {
         let site=imports::site(i);
         if !imports::callers(i,base){event(&format!("guard caller import={:?}",site.symbol));return None;}
-        imports::qualify(site).map_err(|why| event(&format!("guard import={:?} plt={:#x} slot={:#x} main={base:#x} {why:x?}",site.symbol,site.plt,site.slot))).ok()
+        imports::qualify(site).map_err(|why| super::log_only(&format!("guard import={:?} plt={:#x} slot={:#x} main={base:#x} {why:x?}",site.symbol,site.plt,site.slot))).ok()
     });
     if !imports::all_qualified(&orig.map(|v|v.is_some())) { return Err("unavailable: guard"); }
     let funcs: [unsafe extern "C" fn(); COUNT] = [

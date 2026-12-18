@@ -396,7 +396,7 @@ impl<P: EntryProvider> Entry<P> {
         self.key == P::PROFILE.key(generation) && preparing_service(self.key) == Some(self.bound)
     }
 
-    pub(super) fn service(&mut self, scratch: &mut [u8]) -> io::Result<Option<&'static str>> {
+    pub(super) fn service(&mut self, scratch: &mut [u8]) -> io::Result<Option<ServiceId>> {
         let key = self.key;
         let bound = self.bound;
         let relay = match &mut self.provider {
@@ -408,7 +408,7 @@ impl<P: EntryProvider> Entry<P> {
                     routes.publish_fixture_seat(seat)?;
                     if preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
                     switch::publish_ready(key)?;
-                    return Ok(Some(bound.service.banner()));
+                    return Ok(Some(bound.service));
                 }
                 return Ok(None);
             }
@@ -448,7 +448,7 @@ impl<P: EntryProvider> Entry<P> {
             }
             lease.check()?;
             switch::publish_ready(key)?;
-            return Ok(Some(bound.service.banner()));
+            return Ok(Some(bound.service));
         }
         if let Some(forward) = &mut self.forward {
             forward.service(relay, || (current(), self.start.elapsed().as_millis() as u64))?;
@@ -491,5 +491,7 @@ impl<P: EntryProvider> Drop for Entry<P> {
         let _ = SELECTED.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
         crate::net_state::TAPS.peers(0);
         crate::net_state::TAPS.visit(crate::net_state::Visit::Closed);
+        // Both UDP sockets have now closed, even if setup failed before forwarding.
+        super::socket_error_summary();
     }
 }

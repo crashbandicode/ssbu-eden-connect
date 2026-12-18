@@ -393,7 +393,7 @@ pub(in crate::runtime::quickplay) fn warm() {
 
 pub(in crate::runtime::quickplay) fn install() -> bool {
     fn report_guard(offset: usize) {
-        crate::runtime::event(&format!("Private rating guard mismatch at Main+{offset:#x}"));
+        crate::runtime::log_only(&format!("Private rating guard mismatch at Main+{offset:#x}"));
     }
 
     static INSTALLED: OnceLock<bool> = OnceLock::new();

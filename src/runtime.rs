@@ -377,6 +377,15 @@ impl Session {
         }
     }
 }
+// End a room before summarizing its errors, including any failure during close.
+fn leave_room(session: &mut Option<Session>) {
+    if let Some(mut old) = session.take() {
+        old.leave();
+        drop(old);
+        socket_error_summary();
+    }
+}
+
 // UI and command-file entry both dispatch only on the room worker.
 fn room_error(reason: &'static str) {
     editor::release_native();
@@ -393,7 +402,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
         game::actions::terminate();
         game::retire();
         if let Some(to) = to { room_status::publish(Status::Connecting(to)); }
-        if let Some(mut old) = session.take() { old.leave(); }
+        leave_room(session);
         CONTROL_FAILED.store(false,Relaxed);
         Ok(visit)
     };
@@ -405,7 +414,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
             game::actions::terminate();
             local_scene::clear();
             game::retire();
-            if let Some(mut old) = session.take() { old.leave(); }
+            leave_room(session);
             room_status::publish(Status::Left);
             event("leave");
             return;
@@ -445,7 +454,10 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
             *new_host = matches!(cmd, Command::Host(..) | Command::PrivateHost(_));
             *session = Some(room);
         }
-        Err(reason) => room_error(reason),
+        Err(reason) => {
+            room_error(reason);
+            if session.is_none() { socket_error_summary(); }
+        }
     }
 }
 
@@ -525,7 +537,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 match editor.trial.prepare_region(*region, code, stage) {
                     Ok(Some(room)) => { session = Some(Session::Private(room)); new_host = true; }
                     Ok(None) => { std::thread::sleep(Duration::from_millis(5)); continue; }
-                    Err(reason) => { editor.trial.leave_region(); room_error(reason); local_scene::clear(); session=None; }
+                    Err(reason) => { editor.trial.leave_region(); room_error(reason); local_scene::clear(); session=None; socket_error_summary(); }
                 }
             } else { room_error("generation_exhausted"); local_scene::clear(); session=None; }
         }
@@ -670,6 +682,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 c.leave();
                 session = None;
                 local_scene::clear();
+                socket_error_summary();
             }
         }
         let official = matches!(&session, Some(Session::Private(p)) if p.room.is_official());

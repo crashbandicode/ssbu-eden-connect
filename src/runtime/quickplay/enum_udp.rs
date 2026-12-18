@@ -43,7 +43,7 @@ mod native {
             (0xba144, 0x4f066fa4), (0xba45c, 0x78e7ad48), (0xba4a0, 0x62911d91),
             (0xba5c0, 0x67037e79), (0xba600, 0x4d9d4da2), (0xba630, 0x6cfa28c8),
             (0xba740, 0x430775c8), (0xba7c8, 0xfb92a53c),
-        ], |pc| crate::runtime::event(&format!("Pia enum socket guard mismatch at Main+{pc:#x}")))
+        ], |pc| crate::runtime::log_only(&format!("Pia enum socket guard mismatch at Main+{pc:#x}")))
     }
 
     pub(in crate::runtime) fn install() {
