@@ -52,7 +52,7 @@ fn personalize(
 }
 
 #[cfg(target_os = "switch")]
-fn new_uuid() -> [u8; 16] {
+pub(super) fn new_uuid() -> [u8; 16] {
     #[repr(C)]
     struct NativeUuid {
         low: u64,

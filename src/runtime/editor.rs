@@ -358,6 +358,7 @@ impl Editor {
 
     pub(super) fn service(&mut self, scratch: &mut [u8], dispatch: impl FnOnce(Command<'_>,Profile)) {
         super::quickplay::save_view::settle();
+        super::quickplay::save_view::seed();
         self.trial.service(scratch);
         if let Some(generation) = self.preparing_region { self.open_quickplay(generation, false); }
         if let Some(online) = &mut self.online {

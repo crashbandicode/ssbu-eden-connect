@@ -47,11 +47,11 @@ pub(in crate::runtime) fn can_resume_park() -> bool {
 }
 
 pub(super) fn owns_image() -> bool {
-    matches!(PHASE.load(Acquire), ATTACHED | RETURNING | UNCERTAIN)
+    owns_image_in(PHASE.load(Acquire))
 }
 
 pub(super) fn needs_frame() -> bool {
-    matches!(PHASE.load(Acquire), PREPARED | RETURNING)
+    needs_frame_in(PHASE.load(Acquire))
 }
 
 pub(super) fn attached(bound: BoundService) -> io::Result<bool> {
@@ -79,6 +79,7 @@ pub(super) fn open(key: u64, binding: Binding) -> io::Result<()> {
     let resident = Resident::prepare(binding, current, |image| {
         super::default_image::initialize(binding.service().service, image)
     })?;
+    let phase = if resident.awaiting_seed() { SEEDING } else { PREPARED };
     let mut slot = VIEW
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -93,7 +94,7 @@ pub(super) fn open(key: u64, binding: Binding) -> io::Result<()> {
         rating_visit: 0,
     }));
     OWNER.store(binding.service().key(), Release);
-    PHASE.store(PREPARED, Release);
+    PHASE.store(phase, Release);
     Ok(())
 }
 
@@ -134,6 +135,11 @@ pub(super) fn frame(
                     Ok(())
                 });
             PHASE.store(if result.is_ok() { ATTACHED } else { UNCERTAIN }, Release);
+        }
+        // One copy of the ordinary working image; neither working nor staging is written.
+        SEEDING if preparing(key, view.binding) => {
+            let taken = view.resident.take_seed(working).is_ok();
+            PHASE.store(if taken { SEED_TAKEN } else { REFUSED }, Release);
         }
         RETURNING if super::NATIVE.load(Acquire) == 0 && !super::TEARDOWN.busy() => {
             if view.rating_visit != 0 {
@@ -196,9 +202,38 @@ pub(super) fn retired(bound: BoundService) {
         return;
     }
     match PHASE.load(Acquire) {
-        PREPARED | REFUSED => PHASE.store(RESTORED, Release),
+        PREPARED | SEEDING | SEED_TAKEN | REFUSED => PHASE.store(RESTORED, Release),
         ATTACHED => PHASE.store(RETURNING, Release),
         _ => (),
+    }
+}
+
+/// The editor commits the first image after the frame took its copy. The file is durable and reopened
+/// before the next idle frame attaches it, and no hook ever touches the file.
+pub(in crate::runtime) fn seed() {
+    if PHASE.load(Acquire) != SEED_TAKEN {
+        return;
+    }
+    let mut slot = VIEW
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(view) = slot.as_mut() else { return };
+    if OWNER.load(Acquire) != view.binding.service().key() || PHASE.load(Acquire) != SEED_TAKEN {
+        return;
+    }
+    let key = view.binding.owner();
+    let binding = view.binding;
+    let current = || preparing(key, binding).then_some(binding);
+    match view.resident.commit_seed(super::default_image::new_uuid, current) {
+        Ok(seeded) => {
+            crate::runtime::event(if seeded {
+                "Private save started from your save"
+            } else {
+                "Private save started from the default: ordinary save unreadable"
+            });
+            PHASE.store(PREPARED, Release);
+        }
+        Err(_) => PHASE.store(REFUSED, Release),
     }
 }
 
