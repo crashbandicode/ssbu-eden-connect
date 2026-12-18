@@ -62,7 +62,7 @@ impl Prepared {
     pub(in crate::runtime) fn open(bound: super::BoundService, deadline: Instant) -> io::Result<Self> {
         use crate::https::{Scratch, BODY_LIMIT};
         use crate::relay::quickplay::eden_nso::{descriptor::{Descriptor, PUBLIC_CA}, seat::Seat};
-        use std::{fs::File, path::Path, time::Duration};
+        use std::{fs::File, path::Path};
         if super::preparing_service(u64::from(bound.generation.get())) != Some(bound)
             || bound.service != super::ServiceId::EdenNso {
             return Err(io::ErrorKind::PermissionDenied.into());
@@ -85,10 +85,10 @@ impl Prepared {
         let mut token = [0; 64];
         crate::https::login::hex_state(&nonce, &mut token);
         crate::https::wipe(&mut nonce);
-        // The LAN fixture documents a twenty-minute native cache lifetime.
-        // Its receiver uses the seat's registered login and skips token verification.
-        let seat = Seat::new(bound, descriptor.number, descriptor.country, &token,
-            Instant::now() + Duration::from_secs(20 * 60));
+        // The receiver uses the seat's registered login and skips token
+        // verification, so this value stands for the whole visit. The seat
+        // closes when the visit is withdrawn, not on a clock.
+        let seat = Seat::new(bound, descriptor.number, descriptor.country, &token);
         crate::https::wipe(&mut token);
         Ok(Self { routes: verified, seat: seat?, image })
     }

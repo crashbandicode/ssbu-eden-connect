@@ -94,38 +94,71 @@ fn ambiguous_or_incomplete_fixture_does_not_open() {
 #[test]
 fn both_consumers_read_only_the_same_live_seat() {
     use super::seat::Seat;
-    use std::time::{Duration, Instant};
-    let now = Instant::now();
-    let until = now + Duration::from_secs(20);
     let owner = bound(ServiceId::EdenNso, 2);
     let value = [b'X'; 0xc00];
-    let seat = Seat::new(owner, NonZeroU32::MIN, *b"US", &value, until).unwrap();
+    let seat = Seat::new(owner, NonZeroU32::MIN, *b"US", &value).unwrap();
     let mut preflight = [0; 0xc00];
     let mut worker = [0xa5; 0xc01];
     assert_eq!(
-        seat.read_preflight(owner, now, &mut preflight),
+        seat.read_preflight(owner, &mut preflight),
         Some(value.len())
     );
     assert!(matches!(
-        seat.read_acquisition(owner, now, &mut worker),
+        seat.read_acquisition(owner, &mut worker),
         Some((0xc00, 1))
     ));
     assert!(worker[..value.len()] == preflight && preflight == value && worker[value.len()] == 0);
-    assert!(seat.country(owner, now) == Some(*b"US\0\0"));
-    for (wrong, when) in [
-        (bound(ServiceId::Internal, 2), now),
-        (bound(ServiceId::EdenNso, 3), now),
-        (owner, until),
-    ] {
+    assert!(seat.country(owner) == Some(*b"US\0\0"));
+    let closed = |seat: &Seat, wrong: BoundService| {
         let mut sentinel = [0xa5; 0xc01];
-        assert!(seat.country(wrong, when).is_none());
-        assert!(seat.read_preflight(wrong, when, &mut sentinel).is_none());
-        assert!(seat.read_acquisition(wrong, when, &mut sentinel).is_none());
+        assert!(seat.country(wrong).is_none());
+        assert!(seat.read_preflight(wrong, &mut sentinel).is_none());
+        assert!(seat.read_acquisition(wrong, &mut sentinel).is_none());
+        assert!(seat.native_login(wrong).is_none());
+        assert!(seat.poll_preflight(wrong, 8, true).is_err());
         assert!(sentinel.iter().all(|byte| *byte == 0xa5));
+    };
+    for wrong in [bound(ServiceId::Internal, 2), bound(ServiceId::EdenNso, 3)] {
+        closed(&seat, wrong);
     }
     let mut short = [0xa5; 0xc00];
-    assert!(seat.read_acquisition(owner, now, &mut short).is_none());
+    assert!(seat.read_acquisition(owner, &mut short).is_none());
     assert!(short.iter().all(|byte| *byte == 0xa5));
+}
+
+#[test]
+fn seat_token_stays_the_visits_token_until_the_visit_is_retired() {
+    use super::seat::Seat;
+    let owner = bound(ServiceId::EdenNso, 2);
+    let seat = Seat::new(owner, NonZeroU32::MIN, *b"US", b"visit-token").unwrap();
+    // The title re-asks through a new account-cache task whenever it signs in
+    // again. Every such round in the visit reads the same token; no clock is
+    // an input to any read.
+    for task in [8, 16, 24] {
+        assert!(matches!(seat.poll_preflight(owner, task, true), Ok(None)));
+        let ensured = seat.poll_preflight(owner, task, false).unwrap().unwrap();
+        assert_eq!(ensured.to_bytes(), b"visit-token");
+        let (number, login) = seat.native_login(owner).unwrap();
+        assert_eq!((number, login.to_bytes()), (1, &b"visit-token"[..]));
+        let mut preflight = [0; 16];
+        assert_eq!(seat.read_preflight(owner, &mut preflight), Some(11));
+        let mut worker = [0; 16];
+        assert_eq!(seat.read_acquisition(owner, &mut worker), Some((11, 1)));
+        assert_eq!(&preflight[..12], b"visit-token\0");
+        assert_eq!(&worker[..12], b"visit-token\0");
+        assert_eq!(seat.country(owner), Some(*b"US\0\0"));
+        assert!(seat.available(owner));
+    }
+    // Withdrawal is the only end, and it ends every read at once.
+    seat.retire();
+    assert!(!seat.available(owner));
+    assert!(seat.country(owner).is_none());
+    assert!(seat.native_login(owner).is_none());
+    assert!(seat.poll_preflight(owner, 32, true).is_err());
+    let mut sentinel = [0xa5; 16];
+    assert!(seat.read_preflight(owner, &mut sentinel).is_none());
+    assert!(seat.read_acquisition(owner, &mut sentinel).is_none());
+    assert!(sentinel.iter().all(|byte| *byte == 0xa5));
 }
 
 #[test]
@@ -323,31 +356,22 @@ fn station_conversion_keeps_routes_and_only_the_literals_its_rule_names() {
 
 #[test]
 fn pending_preflight_belongs_to_the_original_task_and_visit() {
-    use std::time::{Duration, Instant};
     let current = bound(ServiceId::EdenNso, 8);
     let stale = bound(ServiceId::EdenNso, 7);
-    let now = Instant::now();
-    let seat = seat::Seat::new(
-        current,
-        NonZeroU32::MIN,
-        *b"CA",
-        b"fixture",
-        now + Duration::from_secs(30),
-    )
-    .unwrap();
-    assert!(seat.poll_preflight(current, now, 8, false).is_err());
+    let seat = seat::Seat::new(current, NonZeroU32::MIN, *b"CA", b"fixture").unwrap();
+    assert!(seat.poll_preflight(current, 8, false).is_err());
     assert!(matches!(
-        seat.poll_preflight(current, now, 8, true),
+        seat.poll_preflight(current, 8, true),
         Ok(None)
     ));
-    assert!(seat.poll_preflight(stale, now, 8, false).is_err());
-    assert!(seat.poll_preflight(current, now, 16, false).is_err());
+    assert!(seat.poll_preflight(stale, 8, false).is_err());
+    assert!(seat.poll_preflight(current, 16, false).is_err());
     let token = seat
-        .poll_preflight(current, now, 8, false)
+        .poll_preflight(current, 8, false)
         .unwrap()
         .unwrap();
     assert!(token.to_bytes() == b"fixture");
-    assert!(seat.poll_preflight(current, now, 8, false).is_err());
+    assert!(seat.poll_preflight(current, 8, false).is_err());
 }
 
 #[test]

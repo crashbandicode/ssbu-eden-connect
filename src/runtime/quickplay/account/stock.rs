@@ -182,7 +182,7 @@ impl RetailAccount {
                 if bound.service == crate::relay::quickplay::service::ServiceId::EdenNso => {
                     let first = unsafe { task.add(0x21c).cast::<u32>().read() } == 0;
                     match provider.companion_seat(scope).and_then(|seat| {
-                        seat.poll_preflight(bound, std::time::Instant::now(), task as usize, first)
+                        seat.poll_preflight(bound, task as usize, first)
                             .ok().map(|result| result.is_some())
                     }) {
                         // The native dispatcher advances its own tick after Ensure.
@@ -271,7 +271,7 @@ impl RetailAccount {
                 let shared = provider.companion_seat(scope);
                 let inputs = match (&shared, scope) {
                     (Some(seat), Scope::Internal(Owner::Service(bound))) => seat
-                        .native_login(bound, std::time::Instant::now())
+                        .native_login(bound)
                         .map(|(id, text)| (id, text.as_ptr())),
                     _ => match provider.load_outputs(scope, &mut cache, &mut length) {
                         Route::Fixture(id) => Some((id, cache.as_ptr().cast::<c_char>())),

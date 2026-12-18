@@ -236,7 +236,7 @@ unsafe fn login_account(job: *mut u8) -> u32 {
     };
     let mut length = 0;
     inputs.id = if let (Some(seat), Owner::Service(bound)) = (&inputs.companion, current) {
-        let Some((id, _)) = seat.native_login(bound, std::time::Instant::now()) else {
+        let Some((id, _)) = seat.native_login(bound) else {
             return LOGIN_FAILED;
         };
         id
@@ -265,7 +265,7 @@ unsafe fn login_arguments(ctx: &mut InlineCtx) {
                 .filter(|inputs| inputs.job == job && inputs.owner == current);
             if let Some(inputs) = inputs {
                 let token = match (&inputs.companion, current) {
-                    (Some(seat), Owner::Service(bound)) => seat.native_login(bound, std::time::Instant::now())
+                    (Some(seat), Owner::Service(bound)) => seat.native_login(bound)
                         .map(|(_, token)| token.as_ptr().cast::<u8>()),
                     (None, _) => Some(inputs.cache.as_ptr()),
                     _ => None,

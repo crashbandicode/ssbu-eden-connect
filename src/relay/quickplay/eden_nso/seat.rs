@@ -1,8 +1,14 @@
 //! What each of the two retail account-cache consumers can read for this visit.
 //! The input is the fixture's memory-only token. No title, console or file cache is consulted.
+//!
+//! A seat is open for exactly its visit: from publication until the visit is
+//! withdrawn (`retire`). It has no clock. The visit's routes are read through
+//! the same seat, so a time limit here would close an established visit, and
+//! the token is a random value the receiver does not check, which a later
+//! value would not improve on (docs/DECISIONS.md, 2026-12-18, seat lifetime).
 use super::super::service::{BoundService, ServiceId};
 use crate::https::Scratch;
-use std::{io, num::NonZeroU32, time::Instant};
+use std::{io, num::NonZeroU32};
 
 // Main+0x3755dd8 supplies 0xc00 for preflight and +0x24a0ac supplies
 // 0xc01 for the worker that consumes a NUL-terminated string.
@@ -13,7 +19,6 @@ pub struct Seat {
     number: NonZeroU32,
     country: [u8; 2],
     token: Scratch,
-    expires: Instant,
     retired: std::sync::atomic::AtomicBool,
     // Retail has one pending preflight on its account manager. Its private
     // equivalent lives with this seat and is discarded at retirement.
@@ -26,7 +31,6 @@ impl Seat {
         number: NonZeroU32,
         country: [u8; 2],
         token: &[u8],
-        expires: Instant,
     ) -> io::Result<Self> {
         if owner.service != ServiceId::EdenNso
             || !country.iter().all(u8::is_ascii_uppercase)
@@ -41,7 +45,6 @@ impl Seat {
             number,
             country,
             token: Scratch::concat(&[token, &[0]]),
-            expires,
             retired: std::sync::atomic::AtomicBool::new(false),
             preflight_task: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -52,8 +55,8 @@ impl Seat {
         self.retired.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    pub fn available(&self, owner: BoundService, now: Instant) -> bool {
-        self.owner == owner && now < self.expires && !self.retired.load(std::sync::atomic::Ordering::Acquire)
+    pub fn available(&self, owner: BoundService) -> bool {
+        self.owner == owner && !self.retired.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// First invocation starts the task. Later invocations can read the
@@ -62,12 +65,11 @@ impl Seat {
     pub fn poll_preflight(
         &self,
         owner: BoundService,
-        now: Instant,
         task: usize,
         first: bool,
     ) -> io::Result<Option<&std::ffi::CStr>> {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
-        if task == 0 || !self.available(owner, now) {
+        if task == 0 || !self.available(owner) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         if first {
@@ -89,17 +91,16 @@ impl Seat {
     pub(crate) fn native_login(
         &self,
         owner: BoundService,
-        now: Instant,
     ) -> Option<(u64, &std::ffi::CStr)> {
-        if !self.available(owner, now) {
+        if !self.available(owner) {
             return None;
         }
         let text = std::ffi::CStr::from_bytes_with_nul(self.token.bytes()).ok()?;
         Some((u64::from(self.number.get()), text))
     }
 
-    pub fn country(&self, owner: BoundService, now: Instant) -> Option<[u8; 4]> {
-        self.available(owner, now)
+    pub fn country(&self, owner: BoundService) -> Option<[u8; 4]> {
+        self.available(owner)
             .then_some([self.country[0], self.country[1], 0, 0])
     }
 
@@ -107,10 +108,9 @@ impl Seat {
     pub fn read_preflight(
         &self,
         owner: BoundService,
-        now: Instant,
         out: &mut [u8],
     ) -> Option<usize> {
-        if !self.available(owner, now) {
+        if !self.available(owner) {
             return None;
         }
         let data = self.token.bytes();
@@ -127,10 +127,9 @@ impl Seat {
     pub fn read_acquisition(
         &self,
         owner: BoundService,
-        now: Instant,
         out: &mut [u8],
     ) -> Option<(usize, u64)> {
-        if !self.available(owner, now) {
+        if !self.available(owner) {
             return None;
         }
         let data = self.token.bytes();
