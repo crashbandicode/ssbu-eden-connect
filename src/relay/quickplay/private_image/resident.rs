@@ -169,6 +169,12 @@ impl<'a> Resident<'a> {
         Ok(from_ordinary)
     }
 
+    /// Check both ordinary headers before lending the rating table. A fallback can have a
+    /// valid private file while the ordinary source is still unsuitable for a swap.
+    pub(crate) fn native_pair_valid(working: &[u8], staging: &[u8]) -> bool {
+        native_header(working) && native_header(staging)
+    }
+
     /// The callback owns the native views exclusively and has checked that the
     /// save queue, outstanding work, and dirty state are idle.
     pub(crate) fn attach(
@@ -182,7 +188,7 @@ impl<'a> Resident<'a> {
         if self.state != State::Prepared || !native_idle || self.seeding != Seeding::Done {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        if !native_header(working) || !native_header(staging) {
+        if !Self::native_pair_valid(working, staging) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let buffers = ImageBuffers::new(working.as_ptr() as usize, staging.as_ptr() as usize)?;

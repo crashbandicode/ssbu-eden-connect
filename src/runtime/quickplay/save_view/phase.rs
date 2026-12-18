@@ -18,6 +18,13 @@ pub(super) fn needs_frame_in(phase: u8) -> bool {
     matches!(phase, PREPARED | SEEDING | RETURNING)
 }
 
+// A failed seed has never owned native memory or submitted a private job. A pending
+// journal still prevents private re-entry until cold recovery. Keep the existing
+// fail-closed phase for a settlement error after an image could have been attached.
+pub(super) fn settlement_phase(awaiting_seed: bool, settled: bool) -> u8 {
+    if settled || awaiting_seed { IDLE } else { UNCERTAIN }
+}
+
 // A writer failure keeps input held but cannot authorize another PARK.
 pub(super) fn returning_with_native(phase: u8, native_owned: bool) -> bool {
     phase == RETURNING && native_owned
@@ -40,6 +47,14 @@ mod tests {
         }
         assert!(!returning_with_native(RETURNING, false));
         assert!(returning_with_native(RETURNING, true));
+    }
+
+    #[test]
+    fn only_an_uncommitted_seed_can_release_the_view_after_settlement_failure() {
+        assert_eq!(settlement_phase(true, false), IDLE);
+        assert_eq!(settlement_phase(false, false), UNCERTAIN);
+        assert!(owns_image_in(settlement_phase(false, false)));
+        assert_eq!(settlement_phase(false, true), IDLE);
     }
 
     #[test]

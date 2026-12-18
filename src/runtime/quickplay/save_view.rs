@@ -116,6 +116,11 @@ pub(super) fn frame(
     match PHASE.load(Acquire) {
         PREPARED if preparing(key, view.binding) =>
         {
+            // Do not lend ratings or claim a private writer for an invalid ordinary pair.
+            if !Resident::native_pair_valid(working, staging) {
+                PHASE.store(REFUSED, Release);
+                return;
+            }
             // The native queue is locked and empty across both copies.
             match super::rating::claim(view.binding.service(), &mut view.ordinary_ratings) {
                 Ok(visit) => view.rating_visit = visit,
@@ -247,9 +252,14 @@ pub(in crate::runtime) fn settle() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(view) = slot.take() else { return };
-    if view.resident.retire(view.binding).is_err() {
+    let awaiting_seed = view.resident.awaiting_seed();
+    let settled = view.resident.retire(view.binding).is_ok();
+    if settlement_phase(awaiting_seed, settled) == UNCERTAIN {
         PHASE.store(UNCERTAIN, Release);
         return;
+    }
+    if !settled {
+        crate::runtime::event("Private save setup failed before attach. Recovery pending.");
     }
     OWNER.store(0, Release);
     PHASE.store(IDLE, Release);

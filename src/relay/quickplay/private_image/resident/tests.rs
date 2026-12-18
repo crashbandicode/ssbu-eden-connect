@@ -651,6 +651,52 @@ fn an_unreadable_ordinary_image_commits_the_default_with_its_own_uuid() {
     assert!(loaded == default);
 }
 
+#[cfg(not(target_os = "switch"))]
+#[test]
+fn an_interrupted_first_commit_preserves_the_journal_and_ordinary_writer() {
+    use crate::{save_phase, save_writer_abi};
+    let f = Fixture::new();
+    let b = f.binding();
+    let intent = f.0.join("pending");
+    let root = b.directory(&f.0);
+    let work = ordinary();
+    let before = work.clone();
+    let mut resident = f.prepare_default(&intent, &image(11, 0)).unwrap();
+    assert!(resident.take_seed(&work).unwrap());
+    // Withdraw ownership after the private write, before publication.
+    let result = resident.commit_seed(|| [42; 16], || (!root.join("image.tmp").exists()).then_some(b));
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert!(root.join("image.tmp").exists() && !root.join("image.bin").exists());
+    let awaiting = resident.awaiting_seed();
+    assert!(awaiting);
+    let retired = resident.retire(b);
+    assert_eq!(retired.as_ref().unwrap_err().kind(), io::ErrorKind::Interrupted);
+    assert!(intent.exists() && root.join("intent").exists());
+    assert!(work == before);
+    let phase = save_phase::settlement_phase(awaiting, retired.is_ok());
+    assert_eq!(phase, save_phase::IDLE);
+    let system = c"save:/save_data/system_data.bin".to_bytes_with_nul();
+    assert!(save_writer_abi::route(8, system, save_phase::owns_image_in(phase), false)
+        == save_writer_abi::Route::Ordinary);
+}
+
+#[test]
+fn a_committed_fallback_cannot_claim_an_invalid_ordinary_pair() {
+    let f = Fixture::new();
+    let b = f.binding();
+    let intent = f.0.join("pending");
+    let mut resident = f.prepare_default(&intent, &image(11, 0)).unwrap();
+    let mut work = ordinary();
+    let stage = ordinary();
+    work[8] ^= 1; // The native frame has checked size and type, but not this word.
+    assert!(!resident.take_seed(&work).unwrap());
+    assert!(!resident.commit_seed(|| panic!("fallback UUID"), || Some(b)).unwrap());
+    assert!(!Resident::native_pair_valid(&work, &stage));
+    work[8] ^= 1;
+    assert!(Resident::native_pair_valid(&work, &stage));
+    resident.retire(b).unwrap();
+}
+
 #[test]
 fn an_existing_image_is_never_seeded() {
     let f = Fixture::new();
