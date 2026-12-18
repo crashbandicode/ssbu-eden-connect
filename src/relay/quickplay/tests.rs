@@ -321,6 +321,85 @@ fn split_editor_datagrams_follow_checked_wire_membership() {
 }
 
 #[test]
+fn any_port_reaches_the_two_service_addresses_and_nothing_else_does() {
+    let current = OnlineMode::Internal(visit(2));
+    let mut editor = session::<()>();
+    let mut outer = editor.split_outer().unwrap();
+    welcome(&mut outer);
+    confirm(&mut outer);
+    let endpoint = outer.connection.as_ref().unwrap().endpoint();
+    let own = Ipv4Addr::new(10, 13, 0, 5);
+    let second_nat = Ipv4Addr::new(10, 13, 255, 254);
+    let peer = Ipv4Addr::new(10, 13, 2, 8);
+    let stranger = Ipv4Addr::new(10, 13, 2, 9);
+    let route = |to: Ipv4Addr, port: u16| crate::proxy::Route {
+        from: SocketAddrV4::new(own, 1234),
+        to: SocketAddrV4::new(to, port),
+        broadcast: false,
+    };
+    let mut members = [0; 41];
+    members[..5].copy_from_slice(b"SN\x02\x07\x01");
+    members[5..9].copy_from_slice(&peer.octets());
+    outer.receive(current, 4, endpoint, &members).unwrap();
+    let mut scratch = [0; 128];
+    let refused = |editor: &mut NativeRelay<()>, scratch: &mut [u8], route| {
+        editor.send_datagram(current, 4, route, b"Pia", scratch, |_, _| panic!("refused DATA sent"))
+            .unwrap_err().kind() == io::ErrorKind::InvalidInput
+    };
+
+    // Any port toward either service address goes out, and only to the admitted listener.
+    let mut sent = 0u32;
+    for port in 1..=u16::MAX {
+        for service in [GAME_SERVICE, second_nat] {
+            editor.send_datagram(current, 4, route(service, port), b"Pia", &mut scratch, |to, _| {
+                assert_eq!(to, endpoint);
+                sent += 1;
+                Ok(())
+            }).unwrap();
+        }
+    }
+    assert_eq!(sent, 2 * u32::from(u16::MAX));
+
+    // Stays refused: an address that is neither a service address nor a current lobby member,
+    // on ports the service addresses accept.
+    for port in [10025, 10125, 33334, 33335, 60000] {
+        assert!(refused(&mut editor, &mut scratch, route(stranger, port)), "{port}");
+    }
+    // Stays refused: port zero, even toward a service address.
+    assert!(refused(&mut editor, &mut scratch, route(GAME_SERVICE, 0)));
+    // Stays refused: broadcast.
+    assert!(refused(&mut editor, &mut scratch, crate::proxy::Route { broadcast: true, ..route(GAME_SERVICE, 33334) }));
+    // Stays refused: a source that is not the seat's own address.
+    let foreign = crate::proxy::Route { from: SocketAddrV4::new(peer, 1234), ..route(GAME_SERVICE, 33334) };
+    assert!(refused(&mut editor, &mut scratch, foreign));
+    // A current lobby member is still reached, as before.
+    editor.send_datagram(current, 4, route(peer, 4321), b"Pia", &mut scratch, |to, _| {
+        assert_eq!(to, endpoint);
+        Ok(())
+    }).unwrap();
+
+    // Inbound uses the same test: either service address on any port, a stranger on none,
+    // and nothing that did not come from the admitted listener.
+    let mut inbound = |source: SocketAddrV4, from: Ipv4Addr, port: u16| {
+        let reply = crate::proxy::Route {
+            from: SocketAddrV4::new(from, port),
+            to: SocketAddrV4::new(own, 1234),
+            broadcast: false,
+        };
+        let mut packet = [0; 128];
+        let n = super::super::data(reply, b"Pia", &mut packet).unwrap();
+        outer.receive_datagram(current, 4, source, &packet[..n]).is_some()
+    };
+    for port in [1, 10025, 33334, 33335, 60000, u16::MAX] {
+        assert!(inbound(endpoint, GAME_SERVICE, port), "{port}");
+        assert!(inbound(endpoint, second_nat, port), "{port}");
+        assert!(!inbound(endpoint, stranger, port), "{port}");
+    }
+    assert!(inbound(endpoint, peer, 4321));
+    let elsewhere = SocketAddrV4::new(*endpoint.ip(), endpoint.port() + 1);
+    assert!(!inbound(elsewhere, GAME_SERVICE, 33334));
+}
+#[test]
 fn parked_visit_peer_set_never_authorizes_the_next_relay() {
     let current = OnlineMode::Internal(visit(2));
     let peer = Ipv4Addr::new(10, 13, 2, 8);

@@ -7,12 +7,10 @@ use std::{
 
 const ALTERNATE_NAT: Ipv4Addr = Ipv4Addr::new(10, 13, 255, 254);
 
+// The service's own two virtual addresses, on any port (operator Ruling 176). The address is
+// the fence: a port the title chooses toward its service is the service's to answer or drop.
 fn native_service(address: SocketAddrV4) -> bool {
-    match address.port() {
-        10025 | 10125 => matches!(*address.ip(), GAME_SERVICE | ALTERNATE_NAT),
-        33335 => *address.ip() == GAME_SERVICE,
-        _ => false,
-    }
+    matches!(*address.ip(), GAME_SERVICE | ALTERNATE_NAT)
 }
 
 impl<S> NativeRelay<S> {
