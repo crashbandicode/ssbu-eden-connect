@@ -7,7 +7,7 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -122,36 +122,9 @@ struct Admission {
     endpoint: SocketAddrV4,
     assigned: OnceLock<Ipv4Addr>,
     through_ms: AtomicU64,
-    peers_revision: AtomicU64,
-    peers: [AtomicU32; official::RETAINED_PEERS],
 }
 
 impl Admission {
-    // One writer. A reader overlapping an update rejects the peer datagram
-    // instead of waiting for, or trusting a partial publication.
-    fn publish_peers(&self, snapshot: [u32; official::RETAINED_PEERS]) {
-        use Ordering::SeqCst;
-        #[cfg(any(test, target_os = "switch"))]
-        crate::net_state::TAPS.peers(snapshot.iter().filter(|ip| **ip != 0).count());
-        if self.peers.iter().zip(snapshot).all(|(slot, ip)| slot.load(SeqCst) == ip) {
-            return;
-        }
-        self.peers_revision.fetch_add(1, SeqCst);
-        for (slot, ip) in self.peers.iter().zip(snapshot) {
-            slot.store(ip, SeqCst);
-        }
-        self.peers_revision.fetch_add(1, SeqCst);
-    }
-
-    fn has_peer(&self, ip: Ipv4Addr) -> bool {
-        use Ordering::SeqCst;
-        let target = u32::from(ip);
-        let revision = self.peers_revision.load(SeqCst);
-        target != 0 && revision & 1 == 0
-            && self.peers.iter().any(|slot| slot.load(SeqCst) == target)
-            && self.peers_revision.load(SeqCst) == revision
-    }
-
     fn sync_confirmed(&self, connection: &official::Connection) {
         if let (Some(address), Some(through)) =
             (connection.confirmed_address(), connection.lease_through_ms())
@@ -160,7 +133,8 @@ impl Admission {
                 self.through_ms.store(0, Ordering::Release);
                 return;
             }
-            self.publish_peers(connection.peer_snapshot());
+            #[cfg(any(test, target_os = "switch"))]
+            crate::net_state::TAPS.peers(connection.peer_count());
             let _ = self.through_ms.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
                 (old != 0 && through > old).then_some(through)
             });
@@ -248,8 +222,6 @@ impl<S> NativeRelay<S> {
             endpoint: connection.endpoint(),
             assigned: OnceLock::new(),
             through_ms: AtomicU64::new(1),
-            peers_revision: AtomicU64::new(0),
-            peers: [const { AtomicU32::new(0) }; official::RETAINED_PEERS],
         });
         admission.sync_confirmed(&connection);
         self.admission = Some(Arc::clone(&admission));

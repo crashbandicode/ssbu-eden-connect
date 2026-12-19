@@ -285,7 +285,7 @@ fn split_outer_authorizes_detached_stream_then_revokes_on_close() {
 }
 
 #[test]
-fn split_editor_datagrams_follow_checked_wire_membership() {
+fn split_editor_datagrams_reach_net_peers_with_or_without_a_roster() {
     let current = OnlineMode::Internal(visit(2));
     let mut editor = session::<()>();
     let mut outer = editor.split_outer().unwrap();
@@ -310,9 +310,17 @@ fn split_editor_datagrams_follow_checked_wire_membership() {
         editor.send_datagram(current, now, route, b"Pia", scratch, |_, _| panic!("invalid DATA sent"))
             .unwrap_err().kind()
     };
+    // No roster (the official relay sends none): a unicast address of the relay's net is
+    // reached, and only through the admitted listener (operator Ruling 275).
     outer.receive(current, 4, stranger, &members).unwrap();
-    assert_eq!(reject(&mut editor, &mut scratch, 4, route), io::ErrorKind::InvalidInput);
+    editor.send_datagram(current, 4, route, b"Pia", &mut scratch, |to, _| {
+        assert_eq!(to, endpoint);
+        Ok(())
+    }).unwrap();
+    let outside = crate::proxy::Route { to: SocketAddrV4::new(Ipv4Addr::new(10, 14, 2, 8), 4321), ..route };
+    assert_eq!(reject(&mut editor, &mut scratch, 4, outside), io::ErrorKind::InvalidInput);
 
+    // With a roster (the mock sends one) the same peer is reached the same way.
     outer.receive(current, 5, endpoint, &members).unwrap();
     outer.receive(current, 6, stranger, empty).unwrap();
     let mut wire = Vec::new();
@@ -329,8 +337,13 @@ fn split_editor_datagrams_follow_checked_wire_membership() {
 
     let wrong_source = crate::proxy::Route { from: SocketAddrV4::new(peer, 1234), ..route };
     assert_eq!(reject(&mut editor, &mut scratch, 6, wrong_source), io::ErrorKind::InvalidInput);
+    // A roster that empties again changes nothing either way.
     outer.receive(current, 7, endpoint, empty).unwrap();
-    assert_eq!(reject(&mut editor, &mut scratch, 7, route), io::ErrorKind::InvalidInput);
+    editor.send_datagram(current, 7, route, b"Pia", &mut scratch, |to, _| {
+        assert_eq!(to, endpoint);
+        Ok(())
+    }).unwrap();
+    assert_eq!(reject(&mut editor, &mut scratch, 7, outside), io::ErrorKind::InvalidInput);
 
     let nat = crate::proxy::Route { to: SocketAddrV4::new(GAME_SERVICE, 10025), ..route };
     editor.send_datagram(current, 7, nat, b"Pia", &mut scratch, |to, _| {
@@ -341,7 +354,7 @@ fn split_editor_datagrams_follow_checked_wire_membership() {
 }
 
 #[test]
-fn any_port_reaches_the_two_service_addresses_and_nothing_else_does() {
+fn service_addresses_and_net_peers_are_reached_and_nothing_outside_the_net_is() {
     let current = OnlineMode::Internal(visit(2));
     let mut editor = session::<()>();
     let mut outer = editor.split_outer().unwrap();
@@ -380,11 +393,23 @@ fn any_port_reaches_the_two_service_addresses_and_nothing_else_does() {
     }
     assert_eq!(sent, 2 * u32::from(u16::MAX));
 
-    // Stays refused: an address that is neither a service address nor a current lobby member,
-    // on ports the service addresses accept.
+    // Stays refused: anything outside the relay's net, its network and broadcast addresses,
+    // and the seat's own address, on ports the service addresses accept.
+    let outside = [
+        Ipv4Addr::new(10, 14, 2, 9), Ipv4Addr::new(10, 12, 255, 255), Ipv4Addr::new(192, 168, 1, 9),
+        Ipv4Addr::new(10, 13, 0, 0), Ipv4Addr::new(10, 13, 255, 255), Ipv4Addr::BROADCAST,
+        Ipv4Addr::UNSPECIFIED, own,
+    ];
     for port in [10025, 10125, 33334, 33335, 60000] {
-        assert!(refused(&mut editor, &mut scratch, route(stranger, port)), "{port}");
+        for address in outside {
+            assert!(refused(&mut editor, &mut scratch, route(address, port)), "{address}:{port}");
+        }
     }
+    // Reached: a unicast address of the net that no roster names (operator Ruling 275).
+    editor.send_datagram(current, 4, route(stranger, 4321), b"Pia", &mut scratch, |to, _| {
+        assert_eq!(to, endpoint);
+        Ok(())
+    }).unwrap();
     // Stays refused: port zero, even toward a service address.
     assert!(refused(&mut editor, &mut scratch, route(GAME_SERVICE, 0)));
     // Stays refused: broadcast.
@@ -398,8 +423,9 @@ fn any_port_reaches_the_two_service_addresses_and_nothing_else_does() {
         Ok(())
     }).unwrap();
 
-    // Inbound uses the same test: either service address on any port, a stranger on none,
-    // and nothing that did not come from the admitted listener.
+    // Inbound uses the same test: either service address and any net peer on any port,
+    // nothing from outside the net, and nothing that did not come from the admitted listener.
+    let elsewhere = SocketAddrV4::new(*endpoint.ip(), endpoint.port() + 1);
     let mut inbound = |source: SocketAddrV4, from: Ipv4Addr, port: u16| {
         let reply = crate::proxy::Route {
             from: SocketAddrV4::new(from, port),
@@ -413,14 +439,17 @@ fn any_port_reaches_the_two_service_addresses_and_nothing_else_does() {
     for port in [1, 10025, 33334, 33335, 60000, u16::MAX] {
         assert!(inbound(endpoint, GAME_SERVICE, port), "{port}");
         assert!(inbound(endpoint, second_nat, port), "{port}");
-        assert!(!inbound(endpoint, stranger, port), "{port}");
+        assert!(inbound(endpoint, stranger, port), "{port}");
+        for address in outside {
+            assert!(!inbound(endpoint, address, port), "{address}:{port}");
+        }
     }
+    assert!(!inbound(elsewhere, stranger, 4321));
     assert!(inbound(endpoint, peer, 4321));
-    let elsewhere = SocketAddrV4::new(*endpoint.ip(), endpoint.port() + 1);
     assert!(!inbound(elsewhere, GAME_SERVICE, 33334));
 }
 #[test]
-fn parked_visit_peer_set_never_authorizes_the_next_relay() {
+fn a_parked_visit_sends_nothing_and_the_next_relay_sends_through_its_own_listener() {
     let current = OnlineMode::Internal(visit(2));
     let peer = Ipv4Addr::new(10, 13, 2, 8);
     let route = crate::proxy::Route {
@@ -434,7 +463,7 @@ fn parked_visit_peer_set_never_authorizes_the_next_relay() {
     let mut scratch = [0; 128];
     let mut sent = 0;
 
-    // The first visit learns its matched peer, then its transport is parked.
+    // The first visit reaches its peer, then its transport is parked.
     let mut old_editor = session::<()>();
     let mut old_outer = old_editor.split_outer().unwrap();
     welcome(&mut old_outer);
@@ -448,16 +477,15 @@ fn parked_visit_peer_set_never_authorizes_the_next_relay() {
         io::ErrorKind::NotConnected,
     );
 
-    // The next relay starts with an empty set and publishes only its own MEMBERS.
+    // The parked editor stays closed; the next relay sends for itself, roster or not.
     let mut editor = session::<()>();
     let mut outer = editor.split_outer().unwrap();
     welcome(&mut outer);
     confirm(&mut outer);
     assert_eq!(
-        editor.send_datagram(current, 4, route, b"Pia", &mut scratch, |_, _| panic!("inherited peer")).unwrap_err().kind(),
-        io::ErrorKind::InvalidInput,
+        old_editor.send_datagram(current, 5, route, b"Pia", &mut scratch, |_, _| panic!("parked")).unwrap_err().kind(),
+        io::ErrorKind::NotConnected,
     );
-    outer.receive(current, 5, endpoint, &members).unwrap();
     editor.send_datagram(current, 5, route, b"Pia", &mut scratch, |to, _| {
         assert_eq!(to, endpoint);
         sent += 1;
@@ -649,7 +677,7 @@ fn retired_admission_cannot_write_or_reopen_a_tunnel() {
 }
 
 #[test]
-fn pia_datagrams_preserve_endpoints_and_retire_with_membership() {
+fn pia_datagrams_preserve_endpoints_with_or_without_a_roster() {
     use crate::proxy::Route;
     let mut relay = session::<Cursor<Vec<u8>>>();
     welcome(&mut relay);
@@ -673,12 +701,18 @@ fn pia_datagrams_preserve_endpoints_and_retire_with_membership() {
         .send_datagram(
             mode,
             4,
-            route(own, peer),
+            route(own, SocketAddrV4::new(Ipv4Addr::new(10, 14, 0, 6), 24568)),
             b"data",
             &mut scratch,
             already_sent
         )
         .is_err());
+    relay
+        .send_datagram(mode, 4, route(own, peer), b"data", &mut scratch, |physical, _| {
+            assert_eq!(physical, endpoint());
+            Ok(())
+        })
+        .unwrap();
     relay.receive(mode, 4, endpoint(), &members).unwrap();
     for target in [nat, peer] {
         relay
@@ -716,9 +750,12 @@ fn pia_datagrams_preserve_endpoints_and_retire_with_membership() {
     relay
         .receive(mode, 7, endpoint(), b"SN\x02\x07\x00")
         .unwrap();
-    assert!(relay
-        .send_datagram(mode, 8, route(own, peer), b"x", &mut scratch, already_sent)
-        .is_err());
+    relay
+        .send_datagram(mode, 8, route(own, peer), b"x", &mut scratch, |physical, _| {
+            assert_eq!(physical, endpoint());
+            Ok(())
+        })
+        .unwrap();
     assert!(relay
         .send_datagram(
             OnlineMode::Nintendo,

@@ -62,3 +62,9 @@ The official service refused its first open on a card without `opensmash/default
 ### 2026-12-19 · A refused admission says why
 
 A server reply that refuses the admission ended the visit as "OpenSmash Online closed". The lease now publishes the reply's reason byte before it closes the shared admission. Reason 6 reads "Mods don't match this server" in the status and "Mods don't match" on the banner (operator, 2026-12-19, Ruling 271), shown like any other open failure. Other reasons keep the old text and log `visit_refused reason=<n>`.
+
+### 2026-12-19 · A private visit reaches any peer in the relay's virtual net
+
+Operator, 2026-12-19 (Ruling 275): "allow any peer in the relay's virtual net".
+
+Seen on the console: the official service matched it with an opponent, the connection failed (2618-0513) and the forwarder refused 46 datagrams. A peer address was sendable only when the relay's member list named it, and the official relay sends no member list. A private visit may now send game datagrams to, and accept them from, any unicast address in 10.13.0.0/16 other than its own (`relay::relay_address`, the test the room path already used). Not changed: every datagram still goes only to the one relay that admitted the visit; the net's network and broadcast addresses and anything outside the net stay refused; the two service addresses as before; the service fence. The member list is still read, for the Bridge `peers` value only. SSC no longer checks lobby membership itself; the relay delivers inside the visit's lobby.

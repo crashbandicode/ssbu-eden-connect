@@ -13,6 +13,13 @@ fn native_service(address: SocketAddrV4) -> bool {
     matches!(*address.ip(), GAME_SERVICE | ALTERNATE_NAT)
 }
 
+// Another seat of the relay's virtual net (operator Ruling 275): any unicast address in it
+// except the seat's own. The official relay publishes no roster, so a roster cannot be the
+// test; the relay that admitted the visit delivers only inside the visit's own lobby.
+fn net_peer(address: SocketAddrV4, own: Ipv4Addr) -> bool {
+    crate::relay::relay_address(*address.ip()) && *address.ip() != own
+}
+
 impl<S> NativeRelay<S> {
     /// Keep the game’s source port and datagram boundary. The outer destination
     /// is always the listener that supplied this visit’s admission.
@@ -27,19 +34,11 @@ impl<S> NativeRelay<S> {
     ) -> io::Result<()> {
         let (own, endpoint) = self.admission_route(visit, now_ms)?
             .ok_or(io::ErrorKind::NotConnected)?;
-        let peer = *route.to.ip();
-        let known_peer = || {
-            if let Some(relay) = &self.connection {
-                relay.has_peer(peer)
-            } else {
-                self.admission.as_ref().is_some_and(|admission| admission.has_peer(peer))
-            }
-        };
         if *route.from.ip() != own
             || route.from.port() == 0
             || route.to.port() == 0
             || route.broadcast
-            || !(native_service(route.to) || known_peer())
+            || !(native_service(route.to) || net_peer(route.to, own))
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -71,10 +70,11 @@ impl<S> NativeRelay<S> {
             return None;
         }
         let (route, bytes) = super::super::read_data(packet)?;
-        if *route.to.ip() != relay.confirmed_address()?
+        let own = relay.confirmed_address()?;
+        if *route.to.ip() != own
             || route.to.port() == 0
             || route.from.port() == 0
-            || !(native_service(route.from) || relay.has_peer(*route.from.ip()))
+            || !(native_service(route.from) || net_peer(route.from, own))
         {
             return None;
         }

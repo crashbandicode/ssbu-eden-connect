@@ -661,6 +661,7 @@ impl Connection {
         super::relay_address(peer) && peer != ip && (r.broadcast || *r.to.ip() == ip)
     }
 
+    #[cfg(any(test, target_os = "switch"))]
     fn peer_addresses(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
         self.lobby.iter().flat_map(|lobby| {
             lobby.peers.iter().map(|&(peer, _)| peer).filter(move |&peer| {
@@ -669,16 +670,10 @@ impl Connection {
         })
     }
 
-    pub(super) fn has_peer(&self, ip: Ipv4Addr) -> bool {
-        self.peer_addresses().any(|peer| peer == ip)
-    }
-
-    pub(super) fn peer_snapshot(&self) -> [u32; RETAINED_PEERS] {
-        let mut snapshot = [0; RETAINED_PEERS];
-        for (slot, peer) in snapshot.iter_mut().zip(self.peer_addresses()) {
-            *slot = u32::from(peer);
-        }
-        snapshot
+    // The roster the relay announced, for the Bridge readout only; it decides no send.
+    #[cfg(any(test, target_os = "switch"))]
+    pub(super) fn peer_count(&self) -> usize {
+        self.peer_addresses().count()
     }
 
     #[cfg(any(test, target_os = "switch"))]
