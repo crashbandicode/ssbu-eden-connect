@@ -340,6 +340,11 @@ pub(super) struct Entry<P: EntryProvider = tcp_boundary::Relay> {
 }
 
 impl Entry {
+    /// Before the park seals old: free this visit's seat on its relay.
+    pub(super) fn depart(&self, old: BoundService) {
+        if let Some((lease, socket)) = &self.transport { lease.depart(old, socket); }
+    }
+
     pub(super) fn open_companion(generation: u32) -> io::Result<Self> {
         let key = NativeProfile::OpenSmash.key(generation);
         let bound = preparing_service(key).filter(|b| b.service == ServiceId::EdenNso)

@@ -400,7 +400,8 @@ impl Editor {
             if super::quickplay::switch::restore_owner(id, old) { self.unowned = None; }
         }
         if let Some(change) = &mut self.switching {
-            match change.advance() {
+            let online = &self.online;
+            match change.advance(|old| if let Some(entry) = online { entry.depart(old) }) {
                 Ok(None) => return,
                 Ok(Some(id)) => {
                     self.switching = None;

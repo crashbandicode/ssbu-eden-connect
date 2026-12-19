@@ -118,6 +118,28 @@ pub struct NativeRelay<S> {
 
 // Zero is terminal and one is pending. A confirmed lease always has a
 // deadline of at least LEASE_MS; only the Connection owner can extend it.
+/// A visit's LEAVE datagram for the relay that admitted it, handed out once. The relay
+/// frees the seat on it; without it the seat is held until the relay's idle limit.
+/// Sending it is one write: nothing is read back and nothing waits on the relay.
+#[derive(Default)]
+pub struct Departure {
+    frame: OnceLock<[u8; 12]>,
+    taken: std::sync::atomic::AtomicBool,
+}
+
+impl Departure {
+    pub fn offer(&self, frame: impl FnOnce() -> Option<[u8; 12]>) {
+        if self.frame.get().is_none() {
+            if let Some(frame) = frame() { let _ = self.frame.set(frame); }
+        }
+    }
+
+    pub fn take(&self) -> Option<[u8; 12]> {
+        let frame = *self.frame.get()?;
+        (!self.taken.swap(true, Ordering::AcqRel)).then_some(frame)
+    }
+}
+
 struct Admission {
     endpoint: SocketAddrV4,
     assigned: OnceLock<Ipv4Addr>,
@@ -242,6 +264,14 @@ impl<S> NativeRelay<S> {
         let terminal = (connection.endpoint(), connection.terminal_packet()?);
         self.retire();
         Some(terminal)
+    }
+
+    /// The admitted visit's LEAVE for its relay, without ending the visit. The worker
+    /// publishes it once admitted, so whoever closes the visit can send it.
+    pub fn leave_frame(&mut self, mode: OnlineMode, now: u64) -> Option<[u8; 12]> {
+        let connection = self.active(mode, now).ok()?;
+        connection.confirmed_address()?;
+        connection.terminal_packet()
     }
 
     /// Stop the split visit before retiring its sockets and streams.

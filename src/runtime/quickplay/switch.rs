@@ -261,11 +261,14 @@ impl Change {
         Some(Fallback::Started(Self { id, target: ServiceId::Nintendo, old, retired: false }))
     }
 
-    pub(in crate::runtime) fn advance(&mut self) -> Result<Option<ServiceId>, &'static str> {
+    /// `depart` runs once the old manager is captured and before its sockets are
+    /// sealed: the last moment the old visit can still write to its relay.
+    pub(in crate::runtime) fn advance(&mut self, depart: impl FnOnce(super::BoundService)) -> Result<Option<ServiceId>, &'static str> {
         if !worker().working(self.id) { return Err(CLOSED); }
         // Sealing also revokes the editor's private Entry. Wait for the old
         // manager to be captured before either sealing or aborting its sockets.
         teardown::cut_captured(self.id, || {
+            depart(self.old);
             if !super::park::seal(self.old)? { return Ok(false); }
             super::park::abort(self.old)?;
             Ok(super::park::drained(self.old))

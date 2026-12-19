@@ -213,6 +213,32 @@ fn deliberate_outer_leave_uses_the_old_connection_once() {
     assert!(outer.take_leave(current, 5).is_none());
 }
 
+// A park frees the visit's seat on its relay: the LEAVE exists once the visit is
+// admitted, taking it does not end the visit, and it is handed out a single time.
+#[test]
+fn an_admitted_visit_offers_its_relay_leave_once_and_stays_open() {
+    let current = OnlineMode::Internal(visit(2));
+    let mut editor = session::<()>();
+    let mut outer = editor.split_outer().unwrap();
+    let departure = super::Departure::default();
+    // Not admitted: nothing to send, and nothing is latched.
+    departure.offer(|| outer.leave_frame(current, 1));
+    assert_eq!(departure.take(), None);
+    welcome(&mut outer);
+    confirm(&mut outer);
+    departure.offer(|| outer.leave_frame(current, 4));
+    // The frame is fixed once offered.
+    departure.offer(|| panic!("offered twice"));
+    // The visit is still admitted on both halves.
+    assert!(editor.confirmed(current, 4).unwrap());
+    assert!(outer.leave_frame(current, 4).is_some());
+    let frame = departure.take().unwrap();
+    assert_eq!(frame, crate::relay::leave([3; 8]));
+    assert_eq!(&frame[..4], b"SN\x02\x08");
+    // The park and the worker's end both ask; only the first gets it.
+    assert_eq!(departure.take(), None);
+}
+
 #[test]
 fn split_outer_mirrors_only_accepted_pong_freshness() {
     let current = OnlineMode::Internal(visit(2));
