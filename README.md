@@ -4,7 +4,7 @@
 
 | Online tile | |
 | --- | --- |
-| At Main, highlight **Online** and press **L3** to move to the next service. Every service other than Nintendo shows its name on the Online card; Nintendo shows nothing. While OpenSmash reports them, the card alternates the name with the players and open rooms on that server (**12 online, 3 rooms**). Quickplay then uses that service and its own save. Development rows (Eden NSO, Mock OpenSmash Online, your own instances) are enabled by `sd:/ultimate/smash-switch-connect/online-services.txt`. | |
+| At Main, highlight **Online** and press **L3** to move to the next service. Every service other than Nintendo shows its name on the Online card; Nintendo shows nothing. While OpenSmash reports them, the card alternates the name with the players and open rooms in your lobby on that service (with a private code set: only players using that code), for example **12 online, 3 rooms**. Quickplay then uses that service and its own save. Development rows (Eden NSO, Mock OpenSmash Online, your own instances) are enabled by `sd:/ultimate/smash-switch-connect/online-services.txt`. | |
 | **Private code** — While the service is Nintendo, open the Smash Switch Connect menu (**Start here** below), choose **OpenSmash → Quickplay settings**, select the service, set **Solo: Private code**, choose **Enter private code**, then **Save Solo settings**. Players with the same code are matched with each other. | |
 | **Mods** — OpenSmash pairs only players whose mod lists match. Otherwise the service refuses and the card shows **Mods don't match**. | |
 
@@ -50,7 +50,7 @@ Both routes use Smash’s normal request and approval. When both fighters are re
 **Unsupported in v0.2.1**
 
 - Battle Arenas on the private services: joining through the arena list is validated on the mock and on official OpenSmash, with a match to Results. Joining by Arena ID is not validated.
-- A PC opponent on OpenSmash must be played with real controller or keyboard input; an idle PC seat is disconnected for inactivity.
+- Idle seats: the game disconnects a seat that sends no input for inactivity. CPU Pilot v0.2.8 can drive a PC (OpenSmash) seat as well as the Switch.
 - Rollback. Matches use delay-based play.
 - Current Eden and OpenSmash players in the same room.
 - Private namespaces other than `smash`.

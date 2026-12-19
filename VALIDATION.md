@@ -2,11 +2,13 @@
 
 ## December 19, 2026 · v0.2.1
 
-0.2.1 adds the relay's player and room counts to the Online card, the OpenSmash menu pages and the Bridge (`online.*` in `ssc.net/1`), and sends the relay a LEAVE when a visit parks. The counts are fields of the heartbeat answer SSC already receives; no request was added. Not yet run on this build: the two-seat Eden visit on the mock that reads the counts, and the look on the Switch. Results are added here when they exist.
+0.2.1 adds the relay's player and room counts to the Online card, the OpenSmash menu pages and the Bridge (`online.*` in `ssc.net/1`), and sends the relay a LEAVE when a visit parks. The counts are fields of the heartbeat answer SSC already receives; no request was added.
 
 - **Battle Arenas through the list** (0.2.0 `c5b4dd40`, unchanged code path): two SSC seats in Eden on the mock joined through the arena list and played (`artifacts/phase23/ssc-hw-opponent/receipts/a1-c5b4dd40/`). On the Switch against a PC on an official OpenSmash private lobby, the Switch joined the PC's arena through the list and the match ran to the same Results on both seats; the Nintendo figures read 0.0 ppm afterwards and the denial, miss and queue-full counters stayed 0 (`artifacts/phase23/ssc-console-hw/R298-A2-RESULT.md`).
 - **Not validated:** joining an arena by Arena ID.
-
+- **Counts on the Switch** (candidate `c6937f34`, 716,800 bytes, SHA-256 `600a4867…5dec`, `artifacts/phase23/ssc-console-hw/R311-RESULT.md`): on Nintendo the Online tile showed no banner and `online.*` read unknown. After an official OpenSmash admission the tile alternated "OpenSmash Online" with "1 online, 0 rooms", and the SSC OpenSmash page showed the same line. L3 back to Nintendo withdrew the counts and parked the visit. A re-open 2.8 seconds later was admitted and showed the counts again. A Nintendo rating look afterwards found no `rating_write` on that boot.
+- **The count is the lobby's count:** with a private code set, the Switch read 1 player alone and 2 with the PC in the same private lobby (R325), while the PC launcher's header showed its region total (26 players, 3 rooms) in the R311 minutes. That is why the two numbers differ.
+- **Official private-lobby Quickplay to Results** (`c6937f34`, R325 row Q): the Switch against the PC on our private lobby code, with CPU Pilot driving both seats (0.2.8 on the PC). The Switch finished first. At the return to the character select, forwarded/delivered were 14,222/10,794, and denials and frame/scope misses were 0.
 ## December 19, 2026 · v0.2.0 on Nintendo Switch and in Eden
 
 The hardware rows ran on the operator's Switch (SSBU 13.0.5) with release builds `edf0649b` (708,608 bytes, SHA-256 `c3eaa30f…1ca2c`) and `d79d0d5b` (712,704 bytes, SHA-256 `c73d0b4f…a840`). `d79d0d5b` adds delivery counters to `ssc.net` and changes no behaviour. The opponent was a PC running stock OpenSmash 0.6.3 on the same private lobby code. Receipts are kept in the evidence store under `artifacts/phase23/ssc-console-hw/` (`R273-RESULT.md`, `R283-RESULT.md`, `R287-RESULT.md`, `R288-RESULT.md`) and `artifacts/phase23/ssc-hw-opponent/receipts/` (`r274-edf0649b`, `r281-d79d0d5b`).
