@@ -5,7 +5,7 @@ use crate::{
     https::Visit,
     outbox,
     proxy::Route,
-    relay::quickplay::{profile::NativeProfile, Departure, NativeRelay, OnlineMode},
+    relay::quickplay::{profile::NativeProfile, NativeRelay, OnlineMode},
 };
 use crate::runtime::outer_lease::{self, Protocol, VisitScope, ADMISSION_MS, BATCH};
 use std::{io, net::SocketAddrV4, sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Instant};
@@ -18,17 +18,14 @@ pub(in crate::runtime) struct Scope {
     endpoint: SocketAddrV4,
     // 0x100 | reason once the server refused this visit's admission; 0 otherwise.
     refused: std::sync::atomic::AtomicU16,
-    departure: Departure,
 }
 
 impl Scope {
     // Tell the relay this visit is leaving, at most once: one write to the relay that
     // admitted it, on the visit's own socket. No reply is read. After the park's seal
     // the socket refuses the write, so the park sends this before it seals.
-    fn depart(&self, socket: &BoundUdp) {
-        if let Some(frame) = self.departure.take() {
-            let _ = socket.write_packet(self.endpoint, &frame);
-        }
+    fn depart<S>(&self, socket: &BoundUdp, relay: &NativeRelay<S>) {
+        let _ = socket.write_if(self.endpoint, || relay.take_departure());
     }
 
     fn current(&self) -> io::Result<OnlineMode> {
@@ -94,7 +91,6 @@ impl Lease {
             stopped: AtomicBool::new(false),
             endpoint: outer.prepared_endpoint().ok_or(io::ErrorKind::NotConnected)?,
             refused: std::sync::atomic::AtomicU16::new(0),
-            departure: Departure::default(),
         });
         Self::spawn(scope, start, |scope, incoming| Worker { scope, socket, outer, incoming })
     }
@@ -110,8 +106,8 @@ impl Lease {
     }
 
     /// The park is about to seal this visit's sockets.
-    pub(super) fn depart(&self, bound: BoundService, socket: &BoundUdp) {
-        if self.scope.bound == bound { self.scope.depart(socket); }
+    pub(super) fn depart<S>(&self, bound: BoundService, socket: &BoundUdp, relay: &NativeRelay<S>) {
+        if self.scope.bound == bound { self.scope.depart(socket, relay); }
     }
 
     pub(super) fn check(&self) -> io::Result<()> {
@@ -162,9 +158,7 @@ impl Protocol for Worker {
             let sent = self.socket.write_packet(to, packet);
             scope.current()?;
             sent
-        }).map_err(|_| "Lease ended")?;
-        scope.departure.offer(|| self.outer.leave_frame(current, now));
-        Ok(())
+        }).map_err(|_| "Lease ended")
     }
     fn packet(&mut self, at: u64, from: SocketAddrV4, bytes: &[u8]) -> Result<(), &'static str> {
         let current = self.scope.current().map_err(|_| "Visit ended")?;
@@ -192,7 +186,7 @@ impl Protocol for Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         // A visit that ends any other way than a park leaves here.
-        self.scope.depart(&self.socket);
+        self.scope.depart(&self.socket, &self.outer);
         self.outer.close_outer();
         self.scope.revoke();
     }

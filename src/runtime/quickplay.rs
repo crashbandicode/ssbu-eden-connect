@@ -342,7 +342,9 @@ pub(super) struct Entry<P: EntryProvider = tcp_boundary::Relay> {
 impl Entry {
     /// Before the park seals old: free this visit's seat on its relay.
     pub(super) fn depart(&self, old: BoundService) {
-        if let Some((lease, socket)) = &self.transport { lease.depart(old, socket); }
+        if let (Some((lease, socket)), Provider::Relay(relay)) = (&self.transport, &self.provider) {
+            lease.depart(old, socket, relay);
+        }
     }
 
     pub(super) fn open_companion(generation: u32) -> io::Result<Self> {

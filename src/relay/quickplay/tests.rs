@@ -220,23 +220,32 @@ fn an_admitted_visit_offers_its_relay_leave_once_and_stays_open() {
     let current = OnlineMode::Internal(visit(2));
     let mut editor = session::<()>();
     let mut outer = editor.split_outer().unwrap();
-    let departure = super::Departure::default();
-    // Not admitted: nothing to send, and nothing is latched.
-    departure.offer(|| outer.leave_frame(current, 1));
-    assert_eq!(departure.take(), None);
+    assert_eq!(editor.take_departure(), None);
     welcome(&mut outer);
+    // WELCOME alone is not a confirmed admission.
+    assert_eq!(outer.take_departure(), None);
     confirm(&mut outer);
-    departure.offer(|| outer.leave_frame(current, 4));
-    // The frame is fixed once offered.
-    departure.offer(|| panic!("offered twice"));
-    // The visit is still admitted on both halves.
-    assert!(editor.confirmed(current, 4).unwrap());
-    assert!(outer.leave_frame(current, 4).is_some());
-    let frame = departure.take().unwrap();
+    assert!(editor.confirmed(current, 3).unwrap());
+    let frame = editor.take_departure().unwrap();
     assert_eq!(frame, crate::relay::leave([3; 8]));
     assert_eq!(&frame[..4], b"SN\x02\x08");
-    // The park and the worker's end both ask; only the first gets it.
-    assert_eq!(departure.take(), None);
+    // Taking the frame neither retires the lease nor lets the worker take it again.
+    assert!(editor.confirmed(current, 4).unwrap());
+    assert!(outer.confirmed(current, 4).unwrap());
+    assert_eq!(outer.take_departure(), None);
+}
+
+#[test]
+fn an_immediate_stop_after_confirmation_keeps_one_leave_without_a_tick() {
+    let current = OnlineMode::Internal(visit(2));
+    let mut editor = session::<()>();
+    let mut outer = editor.split_outer().unwrap();
+    welcome(&mut outer);
+    confirm(&mut outer);
+    // The editor can fail its local setup and stop the worker before its next tick.
+    assert!(editor.confirmed(current, 3).unwrap());
+    assert_eq!(outer.take_departure(), Some(crate::relay::leave([3; 8])));
+    assert_eq!(editor.take_departure(), None);
 }
 
 #[test]

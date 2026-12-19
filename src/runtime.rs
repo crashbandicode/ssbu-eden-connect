@@ -185,7 +185,14 @@ impl BoundUdp {
         }
     }
     fn write_unlogged(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
+        self.write_if(to, || Some(bytes))
+    }
+
+    // A concurrent seal must account for the sender before it claims a one-shot packet.
+    fn write_if<B: AsRef<[u8]>>(&self, to: SocketAddrV4, packet: impl FnOnce() -> Option<B>) -> io::Result<usize> {
         let _permit = self.1.as_ref().map(|m| quickplay::park::permit(m.owner())).transpose()?;
+        let Some(packet) = packet() else { return Ok(0) };
+        let bytes = packet.as_ref();
         let a = native(to);
         let n = unsafe {
             libc::sendto(
