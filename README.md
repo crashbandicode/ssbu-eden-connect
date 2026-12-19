@@ -1,10 +1,10 @@
 # Smash Switch Connect
 
-**v0.2.0.** Choose where Smash Ultimate goes online: press **L3** with **Online** highlighted to switch between Nintendo and OpenSmash Online. Each private service keeps its own save and rating; your Nintendo save is not written. Local Wireless still hosts and joins Eden and OpenSmash v0.5.9 rooms. The captures below are from Eden; the Online tile has no clip yet. [Hardware and Eden results](VALIDATION.md).
+**v0.2.1.** Choose where Smash Ultimate goes online: press **L3** with **Online** highlighted to switch between Nintendo and OpenSmash Online. Each private service keeps its own save and rating; your Nintendo save is not written. Local Wireless still hosts and joins Eden and OpenSmash v0.5.9 rooms. The captures below are from Eden; the Online tile has no clip yet. [Hardware and Eden results](VALIDATION.md).
 
 | Online tile | |
 | --- | --- |
-| At Main, highlight **Online** and press **L3** to move to the next service. Every service other than Nintendo shows its name on the Online card; Nintendo shows nothing. Quickplay then uses that service and its own save. Development rows (Eden NSO, Mock OpenSmash Online, your own instances) are enabled by `sd:/ultimate/smash-switch-connect/online-services.txt`. | |
+| At Main, highlight **Online** and press **L3** to move to the next service. Every service other than Nintendo shows its name on the Online card; Nintendo shows nothing. While OpenSmash reports them, the card alternates the name with the players and open rooms on that server (**12 online, 3 rooms**). Quickplay then uses that service and its own save. Development rows (Eden NSO, Mock OpenSmash Online, your own instances) are enabled by `sd:/ultimate/smash-switch-connect/online-services.txt`. | |
 | **Private code** — While the service is Nintendo, open the Smash Switch Connect menu (**Start here** below), choose **OpenSmash → Quickplay settings**, select the service, set **Solo: Private code**, choose **Enter private code**, then **Save Solo settings**. Players with the same code are matched with each other. | |
 | **Mods** — OpenSmash pairs only players whose mod lists match. Otherwise the service refuses and the card shows **Mods don't match**. | |
 
@@ -47,9 +47,9 @@ For an **Eden-compatible room** on OpenSmash for Windows, open **Settings → Ad
 
 Both routes use Smash’s normal request and approval. When both fighters are ready, the host presses **L+R**. Use the game’s room exit to leave. Ordinary Local Wireless and Nintendo online play keep their native connections.
 
-**Unsupported in v0.2.0**
+**Unsupported in v0.2.1**
 
-- Battle Arenas on the private services: not validated in this release.
+- Battle Arenas on the private services: joining through the arena list is validated on the mock and on official OpenSmash, with a match to Results. Joining by Arena ID is not validated.
 - A PC opponent on OpenSmash must be played with real controller or keyboard input; an idle PC seat is disconnected for inactivity.
 - Rollback. Matches use delay-based play.
 - Current Eden and OpenSmash players in the same room.
