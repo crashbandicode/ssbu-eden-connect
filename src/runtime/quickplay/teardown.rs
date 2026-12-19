@@ -32,6 +32,12 @@ impl VisitObservation {
         self.0.store(u64::from(key) << 32, std::sync::atomic::Ordering::Release);
     }
 
+    /// The visit whose retirement was being observed enters Online again: it holds
+    /// its secure association as before its Back. Another key's word is untouched.
+    pub(super) fn resume_secure(&self, key: u32) {
+        self.update(key, |_| Some(u64::from(key)));
+    }
+
     pub(super) fn update(&self, key: u32, change: impl Fn(u64) -> Option<u64>) -> bool {
         self.0.fetch_update(AcqRel, Acquire, |old| {
             if key != 0 && (old >> 32) as u32 == key { change(old) } else { None }
@@ -458,9 +464,10 @@ mod active {
         if PARK.busy() || !teardown_native::at_main() || !old_at_main(key) || !STATE.readmit(key) {
             return false;
         }
-        // A recorded Back began the retirement observation. The next secure login of
-        // this visit attaches again, as after its first entry.
-        teardown_native::forget(key);
+        // A recorded Back began the retirement observation. Give the visit its secure
+        // observation back: the next Back is then recorded as the first one was, and an
+        // entry the title drops again still leaves a visit that L3 can park.
+        teardown_native::resume_secure(key);
         true
     }
 
@@ -1019,6 +1026,22 @@ mod tests {
         // A second Back is recorded as the first was.
         assert!(change.request(7, super::left_online(1, 0)));
         assert_eq!(change.owner(Requested), Some(7));
+        // The observation returns from retirement to the attached form, for its own key only.
+        let observation = super::VisitObservation::new();
+        observation.attach_secure(7);
+        observation.begin_retirement(7);
+        observation.mark_idle(7);
+        assert!(!observation.owns_secure(7));
+        observation.resume_secure(8);
+        assert!(!observation.owns_secure(7) && observation.old_idle(7));
+        observation.resume_secure(7);
+        assert!(observation.owns_secure(7) && !observation.old_idle(7));
+        // An attached or empty word is left as it is.
+        observation.resume_secure(7);
+        assert!(observation.owns_secure(7));
+        let empty = super::VisitObservation::new();
+        empty.resume_secure(7);
+        assert_eq!(empty.word(), 0);
         for phase in [Running, TransportEmpty, Drained, DrainedWithWorker, Left, Failed, Recovering] {
             let change = Transition::new();
             change.0.store(Transition::word(7, phase), std::sync::atomic::Ordering::Release);

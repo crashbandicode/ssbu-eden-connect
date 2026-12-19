@@ -48,6 +48,10 @@ pub(super) fn forget(key: u32) {
     OBSERVATION.update(key, |_| Some(0));
 }
 
+pub(super) fn resume_secure(key: u32) {
+    OBSERVATION.resume_secure(key);
+}
+
 fn observed_generation(observation: u64) -> u32 {
     (observation >> 32) as u32
 }
