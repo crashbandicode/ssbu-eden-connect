@@ -18,8 +18,20 @@ enum State {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Seeding {
     Done,
-    Awaiting,
+    /// `fallback` is false when the service has no default file: the ordinary image is the only seed.
+    Awaiting { fallback: bool },
     Taken { from_ordinary: bool },
+}
+
+/// What `stage_default` found for a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Staged {
+    /// The key has an image. Nothing is staged or seeded.
+    Existing,
+    /// The validated default is in the seed buffer.
+    Default,
+    /// The service has no default file. The seed buffer is zeroed.
+    Absent,
 }
 
 pub(crate) struct Resident<'a> {
@@ -79,16 +91,18 @@ impl Resident<'static> {
 }
 
 impl<'a> Resident<'a> {
-    /// Stage the validated default for a key without an image; true when staged.
+    /// Stage the validated default for a key without an image.
     /// Nothing is committed here. An existing image is never staged or seeded.
+    /// The default is only the fallback for an unusable ordinary image, so a service
+    /// without the file (`NotFound`) still prepares; a damaged file refuses.
     fn stage_default(
         reservation: &mut ReservedVisit<'_>,
         binding: Binding,
         image: &mut [u8],
         initialize: impl FnOnce(&mut [u8]) -> io::Result<()>,
-    ) -> io::Result<bool> {
+    ) -> io::Result<Staged> {
         if reservation.has_image() {
-            return Ok(false);
+            return Ok(Staged::Existing);
         }
         let generated = initialize(image).and_then(|()| {
             if native_header(image) {
@@ -97,12 +111,19 @@ impl<'a> Resident<'a> {
                 Err(io::ErrorKind::InvalidData.into())
             }
         });
-        if let Err(error) = generated {
-            // No transport, native bytes or private image file have been touched.
-            reservation.finish(binding, binding)?;
-            return Err(error);
+        match generated {
+            Ok(()) => Ok(Staged::Default),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Never a native image: only the ordinary copy can make this seed committable.
+                image.fill(0);
+                Ok(Staged::Absent)
+            }
+            Err(error) => {
+                // No transport, native bytes or private image file have been touched.
+                reservation.finish(binding, binding)?;
+                Err(error)
+            }
         }
-        Ok(true)
     }
 
     fn prepare_with(
@@ -117,7 +138,7 @@ impl<'a> Resident<'a> {
         let mut reservation = reserve(&mut seed)?;
         binding.check(current())?;
         let staged = Self::stage_default(&mut reservation, binding, &mut seed, initialize)?;
-        if !native_header(&seed) {
+        if staged != Staged::Absent && !native_header(&seed) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(Self {
@@ -126,7 +147,11 @@ impl<'a> Resident<'a> {
             private_then_original_staging: seed,
             original_working,
             state: State::Prepared,
-            seeding: if staged { Seeding::Awaiting } else { Seeding::Done },
+            seeding: match staged {
+                Staged::Existing => Seeding::Done,
+                Staged::Default => Seeding::Awaiting { fallback: true },
+                Staged::Absent => Seeding::Awaiting { fallback: false },
+            },
         })
     }
 
@@ -137,12 +162,16 @@ impl<'a> Resident<'a> {
 
     /// On an idle settled Main frame under the native queue lock. One copy of the ordinary working
     /// image into the seed; the working and staging images are never written. Returns whether the
-    /// ordinary image was usable. Otherwise the staged default stays.
+    /// ordinary image was usable. Otherwise the staged default stays. With no default
+    /// staged there is nothing to fall back to: the seed is refused and nothing is committed.
     pub(crate) fn take_seed(&mut self, working: &[u8]) -> io::Result<bool> {
-        if self.seeding != Seeding::Awaiting {
+        let Seeding::Awaiting { fallback } = self.seeding else {
             return Err(io::ErrorKind::WouldBlock.into());
-        }
+        };
         let from_ordinary = seed_from_ordinary(&mut self.private_then_original_staging, working);
+        if !from_ordinary && !fallback {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         self.seeding = Seeding::Taken { from_ordinary };
         Ok(from_ordinary)
     }

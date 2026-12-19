@@ -289,10 +289,14 @@ impl Editor {
                     })
                 }
             };
-            open.map(Some).map_err(|error| match error.kind() {
+            open.map(Some).map_err(|error| {
+                // The status text groups several kinds; the log keeps the one that happened.
+                super::event(&super::event_log::open_failed(error.kind(), error.raw_os_error()));
+                match error.kind() {
                 std::io::ErrorKind::NotFound => "Private save or OpenSmash configuration missing",
                 std::io::ErrorKind::InvalidData => "Private save or OpenSmash configuration failed validation",
                 _ => "Unable to open private save and OpenSmash service",
+                }
             })
         })();
         match result {
@@ -372,10 +376,15 @@ impl Editor {
                     super::event(&super::event_log::visit_closed(error.kind(), error.raw_os_error()));
                     crate::net_state::TAPS.closed(error.kind());
                     let key = online.owner();
+                    let refusal = online.refusal();
                     self.online = None;
                     super::quickplay::teardown::retired(key);
                     let message = if error.kind() == std::io::ErrorKind::InvalidData {
                         "Private online records could not be verified"
+                    } else if let Some(reason) = refusal {
+                        // The server answered the admission with a refusal: say which.
+                        super::event(&format!("visit_refused reason={reason}"));
+                        crate::relay::official::refusal_message(reason, "OpenSmash Online closed")
                     } else { "OpenSmash Online closed" };
                     let cause = crate::relay::quickplay::service::switching::Cause::of(message);
                     if self.switching.is_none() && !self.open_failed(key as u32, false, cause, message)
@@ -402,6 +411,7 @@ impl Editor {
                 }
                 Err(reason) => {
                     let current = super::quickplay::switch::reject(change.id);
+                    if let Some(line) = change.park_timeout_line() { super::event(&line); }
                     self.unowned = change.stranded();
                     self.switching = None;
                     if current { super::quickplay::switch::note(reason); self.publish(reason); }

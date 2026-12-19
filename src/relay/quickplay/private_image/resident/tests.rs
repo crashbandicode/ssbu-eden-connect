@@ -54,6 +54,24 @@ impl Fixture {
                     || Opened::open_at(&self.0, b, seed, || Some(b)),
                 )
             },
+            |_| Err(io::ErrorKind::InvalidData.into()),
+        )
+    }
+    /// A key without an image on a service that has no default file.
+    fn prepare_absent<'a>(&self, intent: &'a Path) -> io::Result<Resident<'a>> {
+        let b = self.binding();
+        Resident::prepare_with(
+            b,
+            || Some(b),
+            |seed| {
+                ReservedVisit::begin_at(
+                    b,
+                    intent,
+                    &self.0,
+                    || Some(b),
+                    || Opened::open_at(&self.0, b, seed, || Some(b)),
+                )
+            },
             |_| Err(io::ErrorKind::NotFound.into()),
         )
     }
@@ -149,7 +167,8 @@ fn every_prewrite_refusal_preserves_both_inputs_and_reservation() {
     let b = f.binding();
     let intent = f.0.join("pending");
     assert!(Resident::prepare(b, || None, |_| panic!("unowned initialization")).is_err());
-    assert!(matches!(f.prepare(&intent), Err(ref e) if e.kind() == io::ErrorKind::NotFound));
+    // A damaged default refuses before anything is reserved for good.
+    assert!(matches!(f.prepare(&intent), Err(ref e) if e.kind() == io::ErrorKind::InvalidData));
     assert!(!intent.exists());
     f.put_seed(&image(1, 0));
     let mut resident = f.prepare(&intent).unwrap();
@@ -432,7 +451,7 @@ fn first_selection_seals_and_rereads_only_the_independent_default() {
             Ok(())
         })
         .unwrap();
-        assert!(staged);
+        assert_eq!(staged, Staged::Default);
         assert!(bytes == initial);
         // Staging commits nothing.
         assert!(!reservation.has_image());
@@ -455,7 +474,7 @@ fn first_selection_seals_and_rereads_only_the_independent_default() {
         panic!("returning account was reseeded")
     })
     .unwrap();
-    assert!(!staged);
+    assert_eq!(staged, Staged::Existing);
     assert!(bytes == initial);
     existing.finish(b, b).unwrap();
 }
@@ -466,7 +485,8 @@ fn refused_default_does_not_create_a_private_image_or_leave_clean_reservation_pe
     let b = f.binding();
     let intent = f.0.join("visit");
     let mut bytes = vec![0; IMAGE_SIZE];
-    for missing in [true, false] {
+    // A damaged or unreadable default, then one that decodes to something else.
+    for failed in [Some(io::ErrorKind::InvalidData), Some(io::ErrorKind::Other), None] {
         let mut visit = ReservedVisit::begin_at(
             b,
             &intent,
@@ -475,17 +495,74 @@ fn refused_default_does_not_create_a_private_image_or_leave_clean_reservation_pe
             || Opened::open_at(&f.0, b, &mut bytes, || Some(b)),
         )
         .unwrap();
-        let refused = Resident::stage_default(&mut visit, b, &mut bytes, |_| {
-            if missing {
-                Err(io::ErrorKind::NotFound.into())
-            } else {
-                Ok(())
-            }
+        let refused = Resident::stage_default(&mut visit, b, &mut bytes, |_| match failed {
+            Some(kind) => Err(kind.into()),
+            None => Ok(()),
         });
         assert!(refused.is_err());
         assert!(!intent.exists());
         assert!(!b.directory(&f.0).join("image.bin").exists());
     }
+}
+
+#[test]
+fn a_service_without_a_default_file_starts_its_first_image_from_the_ordinary_one() {
+    let f = Fixture::new();
+    let b = f.binding();
+    let intent = f.0.join("pending");
+    let ordinary = ordinary();
+    let before = ordinary.clone();
+    let uuid = [0x42; 16];
+    let mut resident = f.prepare_absent(&intent).unwrap();
+    assert!(resident.awaiting_seed());
+    let file = b.directory(&f.0).join("image.bin");
+    // Nothing is committed, and nothing can attach or commit, before the Main frame copy.
+    assert!(!file.exists());
+    assert!(resident.commit_seed(|| uuid, || Some(b)).is_err());
+    let mut work = image(22, 0x300);
+    let mut stage = image(33, 0x5c0000 - IMAGE_SIZE);
+    let (original_work, original_stage) = (work.clone(), stage.clone());
+    assert!(resident
+        .attach(Some(b), true, &mut work[..IMAGE_SIZE], &mut stage[..IMAGE_SIZE])
+        .is_err());
+    assert!(work == original_work && stage == original_stage);
+
+    assert!(resident.take_seed(&ordinary).unwrap());
+    // The ordinary image is only read.
+    assert!(ordinary == before);
+    assert!(resident.commit_seed(|| uuid, || Some(b)).unwrap());
+    assert!(!resident.awaiting_seed());
+    resident.retire(b).unwrap();
+    let mut expected = ordinary.clone();
+    apply_fresh_uuid(&mut expected, uuid);
+    let mut loaded = vec![0; IMAGE_SIZE];
+    assert!(Opened::open_at(&f.0, b, &mut loaded, || Some(b))
+        .unwrap()
+        .has_image());
+    assert!(loaded == expected);
+}
+
+#[test]
+fn without_a_default_file_an_unusable_ordinary_image_refuses_and_commits_nothing() {
+    let f = Fixture::new();
+    let b = f.binding();
+    let intent = f.0.join("pending");
+    let mut broken = ordinary();
+    broken[4] ^= 1;
+    let mut resident = f.prepare_absent(&intent).unwrap();
+    let refused = resident.take_seed(&broken);
+    assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::NotFound);
+    // Still awaiting: neither a commit nor an attach can follow.
+    assert!(resident.awaiting_seed());
+    assert!(resident.commit_seed(|| panic!("no seed to name"), || Some(b)).is_err());
+    let mut work = image(22, 0x300);
+    let mut stage = image(33, 0x5c0000 - IMAGE_SIZE);
+    assert!(resident
+        .attach(Some(b), true, &mut work[..IMAGE_SIZE], &mut stage[..IMAGE_SIZE])
+        .is_err());
+    resident.retire(b).unwrap();
+    assert!(!intent.exists());
+    assert!(!b.directory(&f.0).join("image.bin").exists());
 }
 
 #[test]

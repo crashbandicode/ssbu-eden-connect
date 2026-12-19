@@ -123,17 +123,18 @@ pub(crate) enum Cause {
     NoAccount = 1, LoginFailed, Unreachable, SignInBusy, AccountStorage, SignInUnavailable,
     NoTicket, NotSetUp, SaveMissing, SaveInvalid, OpenFailed, SaveRestoring, EdenNso, Records,
     ServiceClosed, OnlineClosing, Unavailable, Ownership, Busy, LeftMain, StillOpen,
-    TimedOut, ParkTimedOut, OpenTimedOut, Resume,
+    TimedOut, ParkTimedOut, OpenTimedOut, Resume, ModsDiffer,
 }
 
 impl Cause {
-    pub(crate) const ALL: [Cause; 25] = [
+    pub(crate) const ALL: [Cause; 26] = [
         Cause::NoAccount, Cause::LoginFailed, Cause::Unreachable, Cause::SignInBusy,
         Cause::AccountStorage, Cause::SignInUnavailable, Cause::NoTicket, Cause::NotSetUp,
         Cause::SaveMissing, Cause::SaveInvalid, Cause::OpenFailed, Cause::SaveRestoring,
         Cause::EdenNso, Cause::Records, Cause::ServiceClosed, Cause::OnlineClosing,
         Cause::Unavailable, Cause::Ownership, Cause::Busy, Cause::LeftMain, Cause::StillOpen,
         Cause::TimedOut, Cause::ParkTimedOut, Cause::OpenTimedOut, Cause::Resume,
+        Cause::ModsDiffer,
     ];
     /// Longest banner text of a cause, in bytes.
     #[cfg(test)]
@@ -166,6 +167,8 @@ impl Cause {
             Cause::ParkTimedOut => "Online did not close",
             Cause::OpenTimedOut => "OpenSmash timed out",
             Cause::Resume => "Closing: press L3",
+            // The server's own reason for refusing the admission (reply reason 6).
+            Cause::ModsDiffer => "Mods don't match",
         }
     }
 
@@ -261,7 +264,7 @@ impl Cause {
 /// text that is a refusal under docs/RESTRICTIONS.md cites the same entry as
 /// the place that reports it.
 const _: () = assert!(Cause::ALL.len() < 32);
-pub(crate) const STATUS: [(&str, Cause); 28] = [
+pub(crate) const STATUS: [(&str, Cause); 29] = [
     ("Private save not set up for this service", Cause::NotSetUp),
     ("Sign in from Account first", Cause::NoAccount),
     ("Sign in first", Cause::LoginFailed),
@@ -290,6 +293,7 @@ pub(crate) const STATUS: [(&str, Cause); 28] = [
     ("Native Online retirement unavailable", Cause::Busy), // restriction: INTERNAL-ONLINE
     ("Online menu changed", Cause::LeftMain),
     ("Previous Online visit is still open", Cause::StillOpen),
+    (crate::relay::official::MOD_MISMATCH, Cause::ModsDiffer),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -58,9 +58,34 @@ pub(super) fn append_to(path: &Path, line: &[u8]) -> io::Result<()> {
 
 /// `visit_closed kind=<ErrorKind>` plus ` os=<code>` for an OS error. No message text.
 pub(super) fn visit_closed(kind: io::ErrorKind, os: Option<i32>) -> String {
+    io_line("visit_closed", kind, os)
+}
+
+/// `open_failed kind=<ErrorKind>` plus ` os=<code>`: the error behind a private open's status text.
+pub(super) fn open_failed(kind: io::ErrorKind, os: Option<i32>) -> String {
+    io_line("open_failed", kind, os)
+}
+
+/// What a park still waited for when the switch limit ran out. `phase` is the park
+/// phase number, `inventory` the old owner's census (sends sealed, sockets, TLS
+/// objects, clients), `native` the owner tick's witness bits (0: the tick took no sample).
+pub(super) fn park_timeout(
+    phase: u32, inventory: Option<(bool, usize, usize, usize)>, workers_drained: bool, native: u32,
+) -> String {
+    let workers = u8::from(workers_drained);
+    match inventory {
+        Some((sealed, sockets, tls, clients)) => format!(
+            "park_timeout phase={phase} sealed={} sockets={sockets} tls={tls} clients={clients} workers={workers} native={native:#x}",
+            u8::from(sealed)
+        ),
+        None => format!("park_timeout phase={phase} inventory=unknown workers={workers} native={native:#x}"),
+    }
+}
+
+fn io_line(event: &str, kind: io::ErrorKind, os: Option<i32>) -> String {
     match os {
-        Some(code) => format!("visit_closed kind={kind:?} os={code}"),
-        None => format!("visit_closed kind={kind:?}"),
+        Some(code) => format!("{event} kind={kind:?} os={code}"),
+        None => format!("{event} kind={kind:?}"),
     }
 }
 
@@ -350,9 +375,24 @@ mod tests {
     }
 
     #[test]
+    fn park_timeout_names_the_phase_the_census_and_the_native_witnesses() {
+        assert_eq!(
+            park_timeout(1, Some((false, 3, 1, 2)), false, 0x8000_0080),
+            "park_timeout phase=1 sealed=0 sockets=3 tls=1 clients=2 workers=0 native=0x80000080"
+        );
+        assert_eq!(
+            park_timeout(8, Some((true, 0, 0, 0)), true, 0),
+            "park_timeout phase=8 sealed=1 sockets=0 tls=0 clients=0 workers=1 native=0x0"
+        );
+        assert_eq!(park_timeout(2, None, true, 1), "park_timeout phase=2 inventory=unknown workers=1 native=0x1");
+    }
+
+    #[test]
     fn visit_closed_names_the_kind_and_an_os_code_only() {
         assert_eq!(visit_closed(io::ErrorKind::InvalidData, None), "visit_closed kind=InvalidData");
         assert_eq!(visit_closed(io::ErrorKind::Other, Some(5)), "visit_closed kind=Other os=5");
+        assert_eq!(open_failed(io::ErrorKind::NotFound, None), "open_failed kind=NotFound");
+        assert_eq!(open_failed(io::ErrorKind::Other, Some(2)), "open_failed kind=Other os=2");
         let error = io::Error::new(io::ErrorKind::TimedOut, "message text stays out");
         assert_eq!(visit_closed(error.kind(), error.raw_os_error()), "visit_closed kind=TimedOut");
         let os = io::Error::from_raw_os_error(2);

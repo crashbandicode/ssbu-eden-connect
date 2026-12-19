@@ -22,13 +22,28 @@ pub(super) fn initialize(
         0x98, 0x11,
     ];
 
+    // A read-only open of a missing entry reports `Other` here. Name the absence, so
+    // the caller can start the image from the player's own save instead.
+    if !std::path::Path::new(path).try_exists()? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     let mut file = File::open(path)?;
     let mut frame = vec![0; PACKED_SIZE];
-    file.read_exact(&mut frame)?;
+    file.read_exact(&mut frame).map_err(short_is_invalid)?;
     if file.read(&mut [0])? != 0 || crate::proxy::decode_into(&frame, image) != Some(IMAGE_SIZE) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     personalize(image, &SHA256, new_uuid)
+}
+
+/// A default shorter than its fixed size is a damaged file, not an I/O fault.
+#[cfg(any(test, target_os = "switch"))]
+fn short_is_invalid(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        io::ErrorKind::InvalidData.into()
+    } else {
+        error
+    }
 }
 
 fn personalize(
@@ -73,6 +88,15 @@ pub(super) fn new_uuid() -> [u8; 16] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_default_reads_as_invalid_and_other_faults_keep_their_kind() {
+        let short = short_is_invalid(io::ErrorKind::UnexpectedEof.into());
+        assert_eq!(short.kind(), io::ErrorKind::InvalidData);
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::Other, io::ErrorKind::PermissionDenied] {
+            assert_eq!(short_is_invalid(kind.into()).kind(), kind);
+        }
+    }
 
     #[test]
     fn validate_before_assigning_a_new_save_uuid() {

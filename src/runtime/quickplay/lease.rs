@@ -16,6 +16,8 @@ pub(in crate::runtime) struct Scope {
     tag: Tag,
     stopped: AtomicBool,
     endpoint: SocketAddrV4,
+    // 0x100 | reason once the server refused this visit's admission; 0 otherwise.
+    refused: std::sync::atomic::AtomicU16,
 }
 
 impl Scope {
@@ -81,12 +83,19 @@ impl Lease {
             },
             stopped: AtomicBool::new(false),
             endpoint: outer.prepared_endpoint().ok_or(io::ErrorKind::NotConnected)?,
+            refused: std::sync::atomic::AtomicU16::new(0),
         });
         Self::spawn(scope, start, |scope, incoming| Worker { scope, socket, outer, incoming })
     }
 
     pub(super) fn accepts_data(&self, endpoint: SocketAddrV4) -> bool {
         endpoint == self.scope.endpoint && self.scope.data_ready()
+    }
+
+    /// The reason byte of the server's refusal, if that is what ended this lease.
+    pub(super) fn refusal(&self) -> Option<u8> {
+        let word = self.scope.refused.load(Ordering::Acquire);
+        (word & 0x100 != 0).then_some(word as u8)
     }
 
     pub(super) fn check(&self) -> io::Result<()> {
@@ -147,7 +156,13 @@ impl Protocol for Worker {
         if let Some((route, payload)) = self.outer.receive_datagram(current, at, from, bytes) {
             if self.scope.data_ready() { let _ = self.incoming.send(self.scope.tag, route, payload); }
         } else {
-            self.outer.receive(current, at, from, bytes).map_err(|_| "Lease ended")?;
+            self.outer.receive_refusable(current, at, from, bytes).map_err(|(_, refused)| {
+                // Keep the server's reason for the editor; the worker ends either way.
+                if let Some(reason) = refused {
+                    self.scope.refused.store(0x100 | u16::from(reason), Ordering::Release);
+                }
+                "Lease ended"
+            })?;
         }
         Ok(())
     }

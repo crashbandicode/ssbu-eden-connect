@@ -157,6 +157,59 @@ pub(super) unsafe fn retired_native(manager: usize, base: usize, lower: usize, s
     }
 }
 
+/// One bit per park witness that does not hold, as the owner tick last read them.
+/// `park_timeout` in events.log prints the word, so a park that ran out of time
+/// names what it was waiting for.
+pub(super) mod witness {
+    pub(in super::super) const STAGE: u32 = 1 << 0;
+    pub(in super::super) const INDEX: u32 = 1 << 1;
+    pub(in super::super) const QUEUE: u32 = 1 << 2;
+    pub(in super::super) const JOB: u32 = 1 << 3;
+    pub(in super::super) const PENDING: u32 = 1 << 4;
+    pub(in super::super) const HANDLER: u32 = 1 << 5;
+    pub(in super::super) const CALLBACK: u32 = 1 << 6;
+    pub(in super::super) const CONNECTED: u32 = 1 << 7;
+    pub(in super::super) const LOWER: u32 = 1 << 8;
+    pub(in super::super) const MESH: u32 = 1 << 9;
+    /// Not failures by themselves: the NetSystem ready byte and worker pointer.
+    pub(in super::super) const WORKER_READY: u32 = 1 << 10;
+    pub(in super::super) const WORKER: u32 = 1 << 11;
+    /// The tick saw another manager, lower layer or NetSystem than the captured one.
+    pub(in super::super) const OTHER_OBJECTS: u32 = 1 << 12;
+    /// A park sample was taken at all.
+    pub(in super::super) const SAMPLED: u32 = 1 << 31;
+    /// Everything the game must have finished by itself. The cut cannot make any of
+    /// these hold: the game's own retirement needs the far side the cut removes.
+    pub(in super::super) const QUIET: u32 =
+        STAGE | INDEX | QUEUE | JOB | PENDING | HANDLER | CALLBACK | CONNECTED | LOWER | MESH;
+}
+
+pub(super) unsafe fn witness_bits(manager: usize, base: usize, lower: usize, system: usize, mesh: usize) -> u32 {
+    use witness as w;
+    let bit = |set: bool, bit: u32| if set { bit } else { 0 };
+    unsafe {
+        w::SAMPLED
+            | bit(field::<u32>(manager, STAGE) != 0, w::STAGE)
+            | bit(field::<u32>(manager, INDEX) != 0, w::INDEX)
+            | bit(field::<u32>(manager, QUEUE) != 0, w::QUEUE)
+            | bit(field::<u32>(manager, JOB) != 0, w::JOB)
+            | bit(field::<u8>(manager, 0x224) != 0, w::PENDING)
+            | bit(field::<usize>(manager, 0x18) != base + IDLE_HANDLER, w::HANDLER)
+            | bit(field::<usize>(manager, 0x20) != 0 || field::<usize>(manager, 0x28) != 0
+                || field::<usize>(manager, 0x30) != 0, w::CALLBACK)
+            | bit(field::<u8>(manager, CONNECTED) != 0, w::CONNECTED)
+            | bit(!lower_idle(lower), w::LOWER)
+            | bit(mesh != 0, w::MESH)
+            | bit(field::<u8>(system, 1) != 0, w::WORKER_READY)
+            | bit(field::<usize>(system, 0x30) != 0, w::WORKER)
+    }
+}
+
+/// The part of the park check that does not depend on the transport cut.
+pub(super) fn quiet_before_cut(bits: u32) -> bool {
+    bits & witness::SAMPLED != 0 && bits & witness::QUIET == 0
+}
+
 // The SDK ledger supplies a positive same-generation seal and drain. Only a
 // generation with positive unopened history can retain its idle Main worker.
 pub(super) unsafe fn parked_native(manager: usize, base: usize, lower: usize, system: usize,
@@ -293,6 +346,12 @@ impl Transition {
         self.owner(Phase::Requested) == Some(key)
     }
 
+    // The same visit opens Online again from Main. Its own Back record is the only
+    // thing consumed; every later phase is a retirement that must finish first.
+    fn readmit(&self, key: u32) -> bool {
+        key != 0 && (!self.busy() || self.reset(key, Phase::Requested))
+    }
+
     pub(super) fn fail(&self, key: u64) {
         let Ok(key) = u32::try_from(key) else { return };
         let _ = self.0.fetch_update(AcqRel, Acquire, |old| {
@@ -360,6 +419,8 @@ mod active {
         PARK.claim_park_idle(id, super::super::park::unopened_native)
     }
     pub(in crate::runtime::quickplay) fn resample_idle(id: u32) { PARK.advance(id, Left, TransportEmpty); }
+    /// The park phase number now (0: none), for the `park_timeout` line.
+    pub(in crate::runtime::quickplay) fn park_phase_number() -> u32 { (PARK.0.load(Acquire) >> 32) as u32 }
     pub(in crate::runtime::quickplay) fn abandon_park(id: u32) {
         let _ = PARK.0.fetch_update(AcqRel, Acquire, |w| (w != 0 && w as u32 == id).then_some(0));
     }
@@ -387,6 +448,20 @@ mod active {
     fn old_at_main(key: u32) -> bool {
         super::owner_at_main(key, local_scene::main_menu(), NATIVE.load(Acquire), READY.load(Acquire),
                              SELECTED.load(Acquire))
+    }
+
+    // Native admission was one-shot: after a Back, or after the title's own return to
+    // Main, the visit still owned native and the Online decision was refused without a
+    // word until a park. The visit is whole at that point (lease, save, selection), so
+    // the same key may enter again. Called only from the qualified Online decision.
+    pub(in crate::runtime::quickplay) fn readmit_at_main(key: u32) -> bool {
+        if PARK.busy() || !teardown_native::at_main() || !old_at_main(key) || !STATE.readmit(key) {
+            return false;
+        }
+        // A recorded Back began the retirement observation. The next secure login of
+        // this visit attaches again, as after its first entry.
+        teardown_native::forget(key);
+        true
     }
 
     pub(in crate::runtime) fn on_menu_change(owner: u64, before: u8, after: u8) {
@@ -594,6 +669,60 @@ mod tests {
             let (m, l, s) = (if null == 0 { 0 } else { m }, if null == 1 { 0 } else { l }, if null == 2 { 0 } else { s });
             assert!(!unsafe { removable_worker(m, base, l, s, 0, true, true) });
         }
+    }
+
+    #[test]
+    fn the_quiet_check_before_the_cut_is_the_park_check_without_its_transport_and_worker_parts() {
+        use super::{parked_native, quiet_before_cut, removable_worker, witness, witness_bits, IDLE_HANDLER};
+        #[repr(align(8))]
+        struct Object([u8; 0x248]);
+        let base = 0x1000;
+        let mut manager = Object([0; 0x248]);
+        let mut system = Object([0; 0x248]);
+        let mut lower = Object([0; 0x248]);
+        manager.0[0x18..0x20].copy_from_slice(&(base + IDLE_HANDLER).to_ne_bytes());
+        let bits = |m: &Object, l: &Object, s: &Object, mesh| unsafe {
+            witness_bits(m.0.as_ptr() as usize, base, l.0.as_ptr() as usize, s.0.as_ptr() as usize, mesh)
+        };
+        let parks = |m: &Object, l: &Object, s: &Object, mesh| unsafe {
+            let (m, l, s) = (m.0.as_ptr() as usize, l.0.as_ptr() as usize, s.0.as_ptr() as usize);
+            parked_native(m, base, l, s, mesh, true, true) || removable_worker(m, base, l, s, mesh, true, true)
+        };
+        // Quiet with and without the worker an entered visit leaves at Main.
+        assert_eq!(bits(&manager, &lower, &system, 0), witness::SAMPLED);
+        assert!(quiet_before_cut(bits(&manager, &lower, &system, 0)) && parks(&manager, &lower, &system, 0));
+        system.0[1] = 1;
+        system.0[0x30] = 8;
+        let worker = witness::SAMPLED | witness::WORKER_READY | witness::WORKER;
+        assert_eq!(bits(&manager, &lower, &system, 0), worker);
+        assert!(quiet_before_cut(worker) && parks(&manager, &lower, &system, 0));
+        // Each field the park later needs refuses before the cut too, under its own bit.
+        let manager_fields = [
+            (super::STAGE, witness::STAGE), (super::INDEX, witness::INDEX), (super::QUEUE, witness::QUEUE),
+            (super::JOB, witness::JOB), (0x224, witness::PENDING), (0x18, witness::HANDLER),
+            (0x20, witness::CALLBACK), (0x28, witness::CALLBACK), (0x30, witness::CALLBACK),
+            (super::CONNECTED, witness::CONNECTED),
+        ];
+        for (at, bit) in manager_fields {
+            manager.0[at] ^= 1;
+            let read = bits(&manager, &lower, &system, 0);
+            assert_eq!(read, worker | bit, "manager {at:#x}");
+            assert!(!quiet_before_cut(read) && !parks(&manager, &lower, &system, 0));
+            manager.0[at] ^= 1;
+        }
+        for at in [0x30, 0x60, 0x70, 0x74] {
+            lower.0[at] = 1;
+            let read = bits(&manager, &lower, &system, 0);
+            assert_eq!(read, worker | witness::LOWER, "lower {at:#x}");
+            assert!(!quiet_before_cut(read) && !parks(&manager, &lower, &system, 0));
+            lower.0[at] = 0;
+        }
+        let read = bits(&manager, &lower, &system, 1);
+        assert_eq!(read, worker | witness::MESH);
+        assert!(!quiet_before_cut(read) && !parks(&manager, &lower, &system, 1));
+        // No sample is never quiet.
+        assert!(!quiet_before_cut(0));
+        assert!(!quiet_before_cut(witness::SAMPLED | witness::OTHER_OBJECTS | witness::STAGE));
     }
 
     #[test]
@@ -872,6 +1001,30 @@ mod tests {
         assert_eq!(change.owner(Requested), Some(8));
         assert!(change.switchable(0, |_| panic!("no owner needs no witness")));
         assert!(!Transition::new().switchable(u64::from(u32::MAX) + 1, |_| true));
+    }
+
+    #[test]
+    fn the_same_visit_reenters_online_after_its_back_but_never_during_a_retirement() {
+        // No record: the title returned to Main by itself.
+        let change = Transition::new();
+        assert!(change.readmit(7));
+        assert!(!change.busy());
+        assert!(!change.readmit(0));
+        // The visit's own Back record is consumed; another visit's is not.
+        assert!(change.request(7, super::left_online(1, 0)));
+        assert!(!change.readmit(8));
+        assert_eq!(change.owner(Requested), Some(7));
+        assert!(change.readmit(7));
+        assert!(!change.busy());
+        // A second Back is recorded as the first was.
+        assert!(change.request(7, super::left_online(1, 0)));
+        assert_eq!(change.owner(Requested), Some(7));
+        for phase in [Running, TransportEmpty, Drained, DrainedWithWorker, Left, Failed, Recovering] {
+            let change = Transition::new();
+            change.0.store(Transition::word(7, phase), std::sync::atomic::Ordering::Release);
+            assert!(!change.readmit(7));
+            assert_eq!(change.owner(phase), Some(7));
+        }
     }
 
     #[test]

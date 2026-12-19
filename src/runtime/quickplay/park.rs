@@ -81,7 +81,13 @@ pub(super) fn take_native(key: u64) -> bool {
         && u64::from(b.generation.get()) == key && super::destination() == Some(b.service))
     else { return false };
     use std::sync::atomic::Ordering::{AcqRel, Acquire};
-    let entered = REGISTRY.enter_native(bound, || super::NATIVE.compare_exchange(0, key, AcqRel, Acquire).is_ok());
+    let entered = REGISTRY.enter_native(bound, || {
+        if super::NATIVE.load(Acquire) == key {
+            // This visit already entered once and is back at Main.
+            return u32::try_from(key).is_ok_and(super::teardown::readmit_at_main);
+        }
+        !super::TEARDOWN.busy() && super::NATIVE.compare_exchange(0, key, AcqRel, Acquire).is_ok()
+    });
     if entered { crate::net_state::TAPS.visit(crate::net_state::Visit::Entered); }
     entered
 }

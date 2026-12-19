@@ -20,6 +20,8 @@ static CLOCK: Deadline = Deadline::new();
 // Only the not-yet-admitted replacement consults the switch deadline. An admitted
 // predecessor is independently sealed at its final submission boundaries.
 static OPENING: AtomicU32 = AtomicU32::new(0);
+// The park phase the switch limit found, kept for the editor's `park_timeout` line.
+static EXPIRED_PARK: AtomicU32 = AtomicU32::new(0);
 
 pub(super) fn opening_permitted(generation: u32) -> bool {
     CLOCK.allows_opening(OPENING.load(Acquire), generation, super::super::dashboard::tick)
@@ -69,7 +71,8 @@ pub(in crate::runtime) fn note(status: &str) {
     match Cause::of(status) {
         Some(cause) => set_cause(cause),
         // A failure whose status text has no listed cause: the banner says "Switch failed".
-        None => crate::net_state::TAPS.cause(None),
+        // A cause the switch limit already recorded for this attempt stays reported.
+        None => if cause().is_none() { crate::net_state::TAPS.cause(None) },
     }
 }
 const CLOSED: &str = "Online switch closed";
@@ -82,7 +85,10 @@ fn observe(s: &mut Request) {
         if let Some(cause) = Cause::of_expiry(old) { set_cause(cause); }
         match old {
             Phase::Queued => editor::REQUEST.withdraw(id, editor::Action::NextService),
-            Phase::Working => teardown::abandon_park(id),
+            Phase::Working => {
+                EXPIRED_PARK.store(teardown::park_phase_number(), Release);
+                teardown::abandon_park(id);
+            }
             Phase::Opening(generation) => {
                 super::rejected(generation);
                 OPENING.store(0, Release);
@@ -326,6 +332,19 @@ impl Change {
             }
         }
         Ok(Some(self.target))
+    }
+
+    /// After this change was rejected: the events.log line saying what its park
+    /// still waited for, when the switch limit is what ended it. Editor thread only.
+    pub(in crate::runtime) fn park_timeout_line(&self) -> Option<String> {
+        if cause() != Some(Cause::ParkTimedOut) { return None; }
+        let census = super::park::inventory(self.old)
+            .map(|i| (i.sends_sealed, i.sockets, i.tls, i.clients));
+        Some(super::super::event_log::park_timeout(
+            EXPIRED_PARK.swap(0, std::sync::atomic::Ordering::AcqRel), census,
+            super::retail_tcp::transport_workers_drained(self.old),
+            super::teardown_native::take_park_sample(),
+        ))
     }
 
     /// The owner retired by a switch that then failed, with its request id.

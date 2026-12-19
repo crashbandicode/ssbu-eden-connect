@@ -171,7 +171,14 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
 
 /// Authorize the genuine Online decision before the Main script consumes it.
 pub(super) fn allow_online_decision(owns_input: bool) -> bool {
-    if switch::banner().is_some() { return false; }
+    match switch::banner() {
+        None => (),
+        // A switch that was refused before it cut anything leaves the private visit
+        // whole. Its Online entry stays open; the refusal stays latched for the next L3.
+        Some(crate::dashboard_layout::BannerMode::Refused)
+            if destination().is_some_and(|id| id != ServiceId::Nintendo) && native_ready() => (),
+        Some(_) => return false,
+    }
     match destination() {
         Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => {
             teardown_native::STOCK_HISTORY.opened();
@@ -186,7 +193,8 @@ pub(super) fn allow_online_decision(owns_input: bool) -> bool {
 }
 pub(super) fn take_native_for(profile: NativeProfile) -> bool {
     let key = profile.key(editor::form_generation());
-    !TEARDOWN.busy() && key != 0 && SELECTED.load(Ordering::Acquire) == key && local_scene::main_menu()
+    // `take_native` refuses a first entry during a retirement and re-admits only this visit.
+    key != 0 && SELECTED.load(Ordering::Acquire) == key && local_scene::main_menu()
         && READY.load(Ordering::Acquire) == key && storage_permits(key)
         && park::take_native(key)
 }
@@ -391,6 +399,11 @@ impl<P: EntryProvider> Entry<P> {
     }
 
     pub(super) fn owner(&self) -> u64 { self.key }
+
+    /// The reason byte of the server's refusal, if that is what ended this visit.
+    pub(super) fn refusal(&self) -> Option<u8> {
+        self.transport.as_ref().and_then(|(lease, _)| lease.refusal())
+    }
 
     /// True while this visit forwards native datagrams.
     pub(super) fn forwarding(&self) -> bool { self.udp.is_some() }
