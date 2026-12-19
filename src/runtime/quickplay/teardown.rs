@@ -208,10 +208,14 @@ pub(super) mod witness {
     pub(in super::super) const OTHER_OBJECTS: u32 = 1 << 12;
     /// A park sample was taken at all.
     pub(in super::super) const SAMPLED: u32 = 1 << 31;
-    /// Everything the game must have finished by itself. The cut cannot make any of
-    /// these hold: the game's own retirement needs the far side the cut removes.
+    /// What the game must have finished by itself: a manager that is mid-request, a
+    /// busy lower layer, a mesh. The cut cannot make these hold; a request cut off
+    /// half-way never completes. The connected flag is not among them. After Back from
+    /// the Online menu the game keeps its session, so the flag stays set for as long as
+    /// the transport lives; the cut is what makes the game notice and clear it itself,
+    /// and the park's finish check still requires it clear.
     pub(in super::super) const QUIET: u32 =
-        STAGE | INDEX | QUEUE | JOB | PENDING | HANDLER | CALLBACK | CONNECTED | LOWER | MESH;
+        STAGE | INDEX | QUEUE | JOB | PENDING | HANDLER | CALLBACK | LOWER | MESH;
 }
 
 pub(super) unsafe fn witness_bits(manager: usize, base: usize, lower: usize, system: usize, mesh: usize) -> u32 {
@@ -735,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn the_quiet_check_before_the_cut_is_the_park_check_without_its_transport_and_worker_parts() {
+    fn the_cut_waits_for_a_busy_manager_and_not_for_an_idle_one_that_is_still_connected() {
         use super::{parked_native, quiet_before_cut, removable_worker, witness, witness_bits, IDLE_HANDLER};
         #[repr(align(8))]
         struct Object([u8; 0x248]);
@@ -764,8 +768,20 @@ mod tests {
             (super::STAGE, witness::STAGE), (super::INDEX, witness::INDEX), (super::QUEUE, witness::QUEUE),
             (super::JOB, witness::JOB), (0x224, witness::PENDING), (0x18, witness::HANDLER),
             (0x20, witness::CALLBACK), (0x28, witness::CALLBACK), (0x30, witness::CALLBACK),
-            (super::CONNECTED, witness::CONNECTED),
         ];
+        // An idle manager that still holds its session (Eden row ssc-r274-yg-01, bits
+        // 0x80000c80): nothing clears the flag while the transport lives, so the cut
+        // goes ahead; the park itself still waits for the game to clear it.
+        manager.0[super::CONNECTED] = 1;
+        let held = bits(&manager, &lower, &system, 0);
+        assert_eq!(held, 0x8000_0c80);
+        assert_eq!(held, worker | witness::CONNECTED);
+        assert!(quiet_before_cut(held) && !parks(&manager, &lower, &system, 0));
+        // A busy manager waits whether or not it is connected.
+        manager.0[super::JOB] = 1;
+        assert!(!quiet_before_cut(bits(&manager, &lower, &system, 0)));
+        manager.0[super::JOB] = 0;
+        manager.0[super::CONNECTED] = 0;
         for (at, bit) in manager_fields {
             manager.0[at] ^= 1;
             let read = bits(&manager, &lower, &system, 0);
