@@ -481,6 +481,8 @@ mod tests {
             include_str!("../../../runtime/quickplay/park.rs"),
             include_str!("../../../runtime/https_probe/trial.rs"),
             include_str!("../../../runtime/https_probe/regional.rs"),
+            // The server's refusal text is defined beside its reason byte.
+            include_str!("../../official.rs"),
         ];
         // The one text that comes from this file.
         let (clock, mut request, sticky) = (Deadline::new(), Request::new(), std::sync::atomic::AtomicBool::new(false));

@@ -107,6 +107,6 @@ visit: none requested admitted entered parked closed
 route: none native relay
 park: none requested running drained left failed recovering
 worker: present removed
-cause: none unknown no_account login_failed unreachable sign_in_busy account_storage sign_in_unavailable no_ticket not_set_up save_missing save_invalid open_failed save_restoring eden_nso records service_closed online_closing unavailable ownership busy left_main still_open timed_out park_timed_out open_timed_out resume
+cause: none unknown no_account login_failed unreachable sign_in_busy account_storage sign_in_unavailable no_ticket not_set_up save_missing save_invalid open_failed save_restoring eden_nso records service_closed online_closing unavailable ownership busy left_main still_open timed_out park_timed_out open_timed_out resume mods_differ
 kind: none other interrupted invalid_input invalid_data timed_out would_block write_zero connection_reset connection_aborted not_connected broken_pipe unexpected_eof permission_denied not_found connection_refused addr_not_available already_exists unsupported
 ```

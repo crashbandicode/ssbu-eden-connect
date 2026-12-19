@@ -91,7 +91,7 @@ fn a_label_with_a_quote_or_backslash_is_shown_with_question_marks() {
 fn unknown_private_labels_and_codes_are_not_observations() {
     assert_eq!(Shown::from_banner(&BannerMode::Private("Somewhere Else")), None);
     let (cause, row) = (Cause::Busy as u16, 5u16 << 5);
-    for code in [0u16, 6, 0x0f, 0x10 | SERVICES.len() as u16, 0x20, 0xff, 0x100, 0x100 | 0x1f, 0x100 | 26,
+    for code in [0u16, 6, 0x0f, 0x10 | SERVICES.len() as u16, 0x20, 0xff, 0x100, 0x100 | 0x1f, 0x100 | 27,
                  0x100 | row | cause, 0x100 | (1 << 5), 0x200, 0xffff] {
         assert_eq!(Shown::from_code(code), None, "code {code:#x}");
     }
