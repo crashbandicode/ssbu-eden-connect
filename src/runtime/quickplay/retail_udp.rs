@@ -401,36 +401,41 @@ unsafe fn send_guest(
     address: *const Address,
     len: u32,
 ) -> isize {
+    // Each refusal this hook answers with is counted for the Bridge: one relaxed add.
+    let refuse = |code: i32| {
+        crate::net_state::TAPS.hook_refused(code);
+        fail(code)
+    };
     let scope = native_scope();
-    let Ok(mut state) = STATE.try_lock() else { return fail(11) };
-    let Some(index) = state.descriptor(fd) else { return fail(107) };
+    let Ok(mut state) = STATE.try_lock() else { return refuse(11) };
+    let Some(index) = state.descriptor(fd) else { return refuse(107) };
     let mut owner = state.slots[index].unwrap();
     if n > MAX_PAYLOAD {
-        return fail(90);
+        return refuse(90);
     }
     if address.is_null()
         || len as usize != size_of::<Address>()
         || (n != 0 && data.is_null())
         || flags & !DONTWAIT != 0
     {
-        return fail(22);
+        return refuse(22);
     }
     let Some(to) = endpoint(&unsafe { address.read_unaligned() }) else {
-        return fail(22);
+        return refuse(22);
     };
     if owner.serial == 0 {
-        let Some(bound) = state.fixed_owner(owner.visit) else { return fail(107) };
+        let Some(bound) = state.fixed_owner(owner.visit) else { return refuse(107) };
         return super::account::with_companion(bound, |v| {
             let target = v.datagram(bound, to, false)?;
             let dest = super::super::native(target);
             Some(unsafe { send(fd, data, n, flags | DONTWAIT, &dest, len) })
-        }).unwrap_or_else(|| fail(13));
+        }).unwrap_or_else(|| refuse(13));
     }
     let Some(active) = state.active(owner.visit, scope) else {
-        return fail(107);
+        return refuse(107);
     };
     if to.port() == 0 || !crate::relay::relay_address(*to.ip()) {
-        return fail(13);
+        return refuse(13);
     }
     if owner.port == 0 {
         let Some(port) = (unsafe { bind_loopback(bind, fd, 0) }) else {
@@ -445,17 +450,17 @@ unsafe fn send_guest(
         unsafe { std::slice::from_raw_parts(data, n) }
     };
     let Some(packet) = &mut state.packet else {
-        return fail(107);
+        return refuse(107);
     };
     let Some(length) = pack(packet, owner.serial, to, data) else {
-        return fail(90);
+        return refuse(90);
     };
     let bridge = super::super::native(active.loopback);
     let count = unsafe { send(fd, packet.as_ptr(), length, flags | DONTWAIT, &bridge, len) };
     match count {
         -1 => -1,
         count if count == length as isize => n as isize,
-        _ => fail(5),
+        _ => refuse(5),
     }
 }
 
@@ -965,7 +970,7 @@ impl Forward {
             packet: vec![0; BUFFER].into_boxed_slice(),
             outgoing: vec![0; BUFFER].into_boxed_slice(),
             held: Held::new(),
-            delivery: Arc::new(Counts::new()),
+            delivery: Arc::new(Counts::mirrored(crate::net_state::delivered)),
             forwarding: Counts::mirrored(crate::net_state::forwarded),
         })
     }

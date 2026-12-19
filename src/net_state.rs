@@ -13,7 +13,7 @@ use std::io::ErrorKind;
 
 use crate::{
     mode_state::Buf,
-    outbox::{Offer, Refusal},
+    outbox::{Offer, Refusal, REASONS},
     relay::quickplay::service::switching::Cause,
 };
 
@@ -22,9 +22,9 @@ pub const SCHEMA_ID: u32 = 17;
 pub const VERSION: u32 = 1;
 /// A changed block is published at most this often.
 pub const INTERVAL_MS: u64 = 250;
-/// The longest block (every counter at `u64::MAX`, the longest names) is 839
+/// The longest block (every counter at `u64::MAX`, the longest names) is 1722
 /// bytes, so the 512 bytes of `ssc.mode/1` do not hold it. The bridge accepts 2048.
-pub const MAX_PAYLOAD: usize = 848;
+pub const MAX_PAYLOAD: usize = 1728;
 
 macro_rules! names {
     ($(#[$meta:meta])* $kind:ident { $($variant:ident = $name:literal),+ $(,)? }) => {
@@ -127,6 +127,26 @@ fn drop_slot(reason: Refusal) -> Option<usize> {
     })
 }
 
+/// Relay to game: every reason has a key, in `Refusal::ALL` order.
+const DELIVERY_NAMES: [&str; REASONS] = [
+    "not_ready", "poisoned", "inactive", "no_slot", "no_ticket", "registry", "pack", "write",
+    "stale", "expired", "foreign", "denied",
+];
+/// The queue from the lease worker to the editor, by `outbox::class`.
+const CLASS_NAMES: [&str; 3] = ["small", "medium", "large"];
+/// The errno values the game's send hook answers with itself; anything else is `other`.
+const ERRNO_NAMES: [&str; 5] = ["11", "13", "90", "107", "other"];
+
+fn errno_slot(code: i32) -> usize {
+    match code {
+        11 => 0,
+        13 => 1,
+        90 => 2,
+        107 => 3,
+        _ => 4,
+    }
+}
+
 /// Counts are since boot and never reset. Every field is written by a relaxed
 /// store or add and read by the room worker.
 pub struct Taps {
@@ -143,6 +163,13 @@ pub struct Taps {
     drops: [AtomicU64; DROPS],
     send_errors: AtomicU64,
     worker_removed: AtomicU64,
+    dlv_delivered: AtomicU64,
+    dlv_retried: AtomicU64,
+    dlv_drops: [AtomicU64; REASONS],
+    miss_frame: AtomicU64,
+    miss_scope: AtomicU64,
+    queue_full: [AtomicU64; 3],
+    hook_errno: [AtomicU64; 5],
 }
 
 pub static TAPS: Taps = Taps::new();
@@ -150,6 +177,11 @@ pub static TAPS: Taps = Taps::new();
 /// The forwarder's outcome counter (`Counts::mirrored`).
 pub(crate) fn forwarded(offer: Offer) {
     TAPS.forwarded(offer);
+}
+
+/// The relay to game delivery counter (`Counts::mirrored`).
+pub(crate) fn delivered(offer: Offer) {
+    TAPS.delivery(offer);
 }
 
 impl Taps {
@@ -168,7 +200,44 @@ impl Taps {
             drops: [const { AtomicU64::new(0) }; DROPS],
             send_errors: AtomicU64::new(0),
             worker_removed: AtomicU64::new(0),
+            dlv_delivered: AtomicU64::new(0),
+            dlv_retried: AtomicU64::new(0),
+            dlv_drops: [const { AtomicU64::new(0) }; REASONS],
+            miss_frame: AtomicU64::new(0),
+            miss_scope: AtomicU64::new(0),
+            queue_full: [const { AtomicU64::new(0) }; 3],
+            hook_errno: [const { AtomicU64::new(0) }; 5],
         }
+    }
+
+    /// One outcome of handing a relay datagram to the game's socket.
+    pub fn delivery(&self, offer: Offer) {
+        let counter = match offer {
+            Offer::Delivered => &self.dlv_delivered,
+            Offer::Retry => &self.dlv_retried,
+            Offer::Refused(reason) => &self.dlv_drops[reason as usize],
+        };
+        counter.fetch_add(1, Relaxed);
+    }
+
+    /// The lease worker read a relay DATA frame that the visit's check did not accept.
+    pub fn missed_frame(&self) {
+        self.miss_frame.fetch_add(1, Relaxed);
+    }
+
+    /// An accepted relay datagram arrived while the native scope was not this visit.
+    pub fn missed_scope(&self) {
+        self.miss_scope.fetch_add(1, Relaxed);
+    }
+
+    /// An accepted relay datagram found its size class of the queue full.
+    pub fn queue_full(&self, class: usize) {
+        self.queue_full[class.min(2)].fetch_add(1, Relaxed);
+    }
+
+    /// The game's send hook answered the game with this errno. Runs in the hook.
+    pub fn hook_refused(&self, errno: i32) {
+        self.hook_errno[errno_slot(errno)].fetch_add(1, Relaxed);
     }
 
     /// A decision about the visit. The generation counts changes of the value.
@@ -239,6 +308,13 @@ impl Taps {
             worker_removed: self.worker_removed.load(Relaxed),
             // No existing observation sees the worker come back.
             worker_rebuilt: 0,
+            dlv_delivered: self.dlv_delivered.load(Relaxed),
+            dlv_retried: self.dlv_retried.load(Relaxed),
+            dlv_drops: core::array::from_fn(|slot| self.dlv_drops[slot].load(Relaxed)),
+            miss_frame: self.miss_frame.load(Relaxed),
+            miss_scope: self.miss_scope.load(Relaxed),
+            queue_full: core::array::from_fn(|slot| self.queue_full[slot].load(Relaxed)),
+            hook_errno: core::array::from_fn(|slot| self.hook_errno[slot].load(Relaxed)),
         }
     }
 }
@@ -271,6 +347,13 @@ pub struct Snapshot {
     worker: Worker,
     worker_removed: u64,
     worker_rebuilt: u64,
+    dlv_delivered: u64,
+    dlv_retried: u64,
+    dlv_drops: [u64; REASONS],
+    miss_frame: u64,
+    miss_scope: u64,
+    queue_full: [u64; 3],
+    hook_errno: [u64; 5],
 }
 
 /// `Debug` name of a variant in snake_case, written straight to the output.
@@ -345,6 +428,17 @@ pub fn encode(out: &mut [u8], rev: u64, s: &Snapshot) -> Option<usize> {
     let _ = writeln!(buf, "fwd.send_error={}\nfwd.send_error.kind={}", s.send_error, KindName(s.send_error_kind));
     let _ = writeln!(buf, "peers={}\npark={}\nworker={}\nworker.removed={}\nworker.rebuilt={}",
                      s.peers, s.park.name(), s.worker.name(), s.worker_removed, s.worker_rebuilt);
+    let _ = writeln!(buf, "dlv.delivered={}\ndlv.retried={}", s.dlv_delivered, s.dlv_retried);
+    for (name, count) in DELIVERY_NAMES.iter().zip(s.dlv_drops) {
+        let _ = writeln!(buf, "dlv.drop.{name}={count}");
+    }
+    let _ = writeln!(buf, "dlv.miss.frame={}\ndlv.miss.scope={}", s.miss_frame, s.miss_scope);
+    for (name, count) in CLASS_NAMES.iter().zip(s.queue_full) {
+        let _ = writeln!(buf, "dlv.full.{name}={count}");
+    }
+    for (name, count) in ERRNO_NAMES.iter().zip(s.hook_errno) {
+        let _ = writeln!(buf, "hook.errno.{name}={count}");
+    }
     buf.finish()
 }
 

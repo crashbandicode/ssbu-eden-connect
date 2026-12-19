@@ -153,9 +153,16 @@ impl Protocol for Worker {
         if at >= ADMISSION_MS && !self.outer.confirmed(current, at).map_err(|_| "Lease expired")? {
             return Err("Admission timed out");
         }
+        // The three ways a datagram ends here are counted for the Bridge; nothing else changes.
+        let taps = &crate::net_state::TAPS;
         if let Some((route, payload)) = self.outer.receive_datagram(current, at, from, bytes) {
-            if self.scope.data_ready() { let _ = self.incoming.send(self.scope.tag, route, payload); }
+            if !self.scope.data_ready() {
+                taps.missed_scope();
+            } else if !self.incoming.send(self.scope.tag, route, payload) {
+                taps.queue_full(outbox::class(payload.len()));
+            }
         } else {
+            if crate::relay::data_header(bytes) { taps.missed_frame(); }
             self.outer.receive_reporting(current, at, from, bytes, |reason| {
                 self.scope.refused.store(0x100 | u16::from(reason), Ordering::Release);
             }).map_err(|_| "Lease ended")?;

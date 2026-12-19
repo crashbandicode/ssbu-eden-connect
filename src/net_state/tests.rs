@@ -49,7 +49,13 @@ fn the_block_at_its_defaults_is_the_fixed_prefix_then_each_key_once() {
         "fwd.drop.not_ready=0", "fwd.drop.inactive=0", "fwd.drop.no_slot=0", "fwd.drop.no_ticket=0",
         "fwd.drop.registry=0", "fwd.drop.foreign=0", "fwd.drop.denied=0", "fwd.drop.expired=0",
         "fwd.send_error=0", "fwd.send_error.kind=none", "peers=0", "park=none", "worker=present",
-        "worker.removed=0", "worker.rebuilt=0",
+        "worker.removed=0", "worker.rebuilt=0", "dlv.delivered=0", "dlv.retried=0",
+        "dlv.drop.not_ready=0", "dlv.drop.poisoned=0", "dlv.drop.inactive=0", "dlv.drop.no_slot=0",
+        "dlv.drop.no_ticket=0", "dlv.drop.registry=0", "dlv.drop.pack=0", "dlv.drop.write=0",
+        "dlv.drop.stale=0", "dlv.drop.expired=0", "dlv.drop.foreign=0", "dlv.drop.denied=0",
+        "dlv.miss.frame=0", "dlv.miss.scope=0", "dlv.full.small=0", "dlv.full.medium=0",
+        "dlv.full.large=0", "hook.errno.11=0", "hook.errno.13=0", "hook.errno.90=0",
+        "hook.errno.107=0", "hook.errno.other=0",
     ];
     assert_eq!(block(&snapshot), expected.join("\n") + "\n");
     // No service: the token is none and the route is none.
@@ -60,7 +66,7 @@ fn the_block_at_its_defaults_is_the_fixed_prefix_then_each_key_once() {
 #[test]
 fn each_key_changes_independently() {
     type Case = (&'static str, fn(&Taps), &'static [&'static str]);
-    let cases: [Case; 11] = [
+    let cases: [Case; 18] = [
         ("visit", |t| t.visit(Visit::Requested), &["focus", "visit", "visit.gen"]),
         ("cause", |t| t.cause(Some(Cause::Busy)), &["cause", "cause.gen"]),
         ("unknown cause", |t| t.cause(None), &["cause", "cause.gen"]),
@@ -72,6 +78,13 @@ fn each_key_changes_independently() {
         ("retried", |t| t.forwarded(Offer::Retry), &["fwd.retried"]),
         ("a drop", |t| t.forwarded(Offer::Refused(Refusal::Expired)), &["fwd.drop.expired"]),
         ("no key", |t| t.forwarded(Offer::Refused(Refusal::Poisoned)), &[]),
+        ("handed to the game", |t| t.delivery(Offer::Delivered), &["dlv.delivered"]),
+        ("delivery retried", |t| t.delivery(Offer::Retry), &["dlv.retried"]),
+        ("frame not accepted", |t| t.missed_frame(), &["dlv.miss.frame"]),
+        ("not this visit", |t| t.missed_scope(), &["dlv.miss.scope"]),
+        ("queue class full", |t| t.queue_full(1), &["dlv.full.medium"]),
+        ("hook refusal", |t| t.hook_refused(13), &["hook.errno.13"]),
+        ("hook refusal, unlisted errno", |t| t.hook_refused(22), &["hook.errno.other"]),
     ];
     for (label, tap, keys) in cases {
         let taps = Taps::new();
@@ -90,6 +103,34 @@ fn each_key_changes_independently() {
         let before = taps.snapshot(live());
         taps.forwarded(Offer::Refused(reason));
         assert_eq!(changed(&before, &taps.snapshot(live())), [format!("fwd.drop.{name}")]);
+    }
+    // Relay to game: every reason has its key, named as the reason is.
+    for (reason, name) in Refusal::ALL.iter().zip(DELIVERY_NAMES) {
+        assert_eq!(Snake(reason).to_string(), name);
+        let taps = Taps::new();
+        let before = taps.snapshot(live());
+        taps.delivery(Offer::Refused(*reason));
+        assert_eq!(changed(&before, &taps.snapshot(live())), [format!("dlv.drop.{name}")]);
+    }
+    // The queue classes are the outbox's, and a size picks the smallest that holds it.
+    for (len, name) in [(0, "small"), (128, "small"), (129, "medium"), (1472, "medium"), (1473, "large"),
+                        (usize::MAX, "large")] {
+        let taps = Taps::new();
+        let before = taps.snapshot(live());
+        taps.queue_full(crate::outbox::class(len));
+        assert_eq!(changed(&before, &taps.snapshot(live())), [format!("dlv.full.{name}")], "{len}");
+    }
+    // The hook's own errno values, and one key for the rest.
+    for (errno, name) in [(11, "11"), (13, "13"), (90, "90"), (107, "107"), (5, "other"), (-1, "other")] {
+        let taps = Taps::new();
+        let before = taps.snapshot(live());
+        taps.hook_refused(errno);
+        assert_eq!(changed(&before, &taps.snapshot(live())), [format!("hook.errno.{name}")]);
+    }
+    // A relay DATA frame is known by its header, whatever its version.
+    assert!(crate::relay::data_header(b"SN\x02\x06") && crate::relay::data_header(b"SN\x03\x06rest"));
+    for other in [&b"SN\x02\x05"[..], b"SN\x02", b"XN\x02\x06", b""] {
+        assert!(!crate::relay::data_header(other));
     }
     // The four reasons with no key change nothing.
     let hidden = Refusal::ALL.iter().filter(|reason| drop_slot(**reason).is_none()).count();
@@ -167,6 +208,8 @@ fn the_counts_mirror_hands_every_outcome_to_the_taps_without_changing_the_counts
     assert_eq!(value(&text, "fwd.delivered"), "1");
     assert_eq!(value(&text, "fwd.retried"), "2");
     assert_eq!(value(&text, "fwd.drop.foreign"), "1");
+    // The relay to game counts have their own mirror and their own keys.
+    let _: fn(Offer) = delivered;
     let (delivered, retried, refused) = counts.take();
     assert_eq!((delivered, retried, refused[Refusal::Foreign as usize], refused[Refusal::Pack as usize]), (1, 2, 1, 1));
 }
@@ -235,6 +278,8 @@ fn the_longest_block_fits_the_cap_exactly_as_far_as_needed() {
         cause: 0, cause_gen: u64::MAX, close_kind: 0, delivered: u64::MAX, retried: u64::MAX,
         drops: [u64::MAX; DROPS], send_error: u64::MAX, send_error_kind: 0, peers: u8::MAX,
         park: Park::None, worker: Worker::Present, worker_removed: u64::MAX, worker_rebuilt: u64::MAX,
+        dlv_delivered: u64::MAX, dlv_retried: u64::MAX, dlv_drops: [u64::MAX; REASONS],
+        miss_frame: u64::MAX, miss_scope: u64::MAX, queue_full: [u64::MAX; 3], hook_errno: [u64::MAX; 5],
     };
     // Every field's length adds, so the longest choice of each gives the longest block.
     for cause in 0..=UNKNOWN_CAUSE {
@@ -257,7 +302,7 @@ fn the_longest_block_fits_the_cap_exactly_as_far_as_needed() {
         if length(&Snapshot { worker: *state, ..worst }) > length(&worst) { worst = Snapshot { worker: *state, ..worst }; }
     }
     let longest = length(&worst);
-    assert_eq!(longest, 839);
+    assert_eq!(longest, 1722);
     assert!(longest <= MAX_PAYLOAD && MAX_PAYLOAD - longest < 16);
     // ssc.mode/1 keeps 512; the bridge takes up to 2048.
     const { assert!(MAX_PAYLOAD > 512 && MAX_PAYLOAD < 2048) };

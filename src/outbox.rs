@@ -2,6 +2,8 @@
 use crate::{datagram::Tag,proxy::{Route,MAX_UDP}};
 use std::{cell::UnsafeCell,sync::{Arc,atomic::{AtomicU64,Ordering}}};
 const CLASSES:[(usize,usize);3]=[(128,256),(1472,64),(MAX_UDP,2)];
+/// The smallest size class a datagram of `len` bytes fits: 0, 1 or 2.
+pub fn class(len:usize)->usize{CLASSES.iter().position(|(size,_)|len<=*size).unwrap_or(CLASSES.len()-1)}
 struct Pool {
     size:usize,
     free:Box<[AtomicU64]>,

@@ -138,6 +138,10 @@ pub fn index(ip: Ipv4Addr) -> Option<usize> {
         _ => None,
     }
 }
+/// A relay DATA frame by its header alone, whatever its version or route.
+pub fn data_header(w: &[u8]) -> bool {
+    w.len() >= 4 && w[..2] == *b"SN" && w[3] == 6
+}
 pub fn is_broadcast(ip: Ipv4Addr) -> bool {
     ip == BROADCAST || ip == Ipv4Addr::BROADCAST
 }

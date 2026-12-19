@@ -45,8 +45,8 @@ that was refused before the route moved keeps its text until the next L3.
 
 What SSC decided about the network path (Operator Ruling 168). Published
 when any value differs from the last published block, at most every 250 ms.
-The longest possible block is 839 bytes (every counter at the largest u64, the
-longest names), so this block has its own cap of 848 bytes; `ssc.mode/1` keeps
+The longest possible block is 1722 bytes (every counter at the largest u64, the
+longest names), so this block has its own cap of 1728 bytes; `ssc.mode/1` keeps
 512. A block that would not fit is not published (never cut); the room worker
 counts it and logs the first one.
 
@@ -86,6 +86,27 @@ token. No account data, address, port, code, id or name is ever published.
   returned, `present` at boot and again at the next native Online entry.
   `worker.removed` counts SSC's removal calls. `worker.rebuilt` is always 0:
   no existing observation sees the worker come back.
+- `dlv.delivered`, `dlv.retried`: datagrams from the relay handed to the
+  game's socket, and retry attempts, relay to native (added 2026-12-19).
+- `dlv.drop.not_ready`, `dlv.drop.poisoned`, `dlv.drop.inactive`,
+  `dlv.drop.no_slot`, `dlv.drop.no_ticket`, `dlv.drop.registry`,
+  `dlv.drop.pack`, `dlv.drop.write`, `dlv.drop.stale`, `dlv.drop.expired`,
+  `dlv.drop.foreign`, `dlv.drop.denied`: relay datagrams that were not handed
+  over, by reason. `inactive` is a datagram not addressed to the visit's
+  published address, `no_slot` one for a port no socket of the visit is bound
+  on, `stale` one of an earlier visit.
+- `dlv.miss.frame`: relay DATA frames the visit's check did not accept (not
+  from the admitting relay, another wire version, not addressed to this seat,
+  or a source outside the relay's net). `dlv.miss.scope`: accepted datagrams
+  that arrived while the native scope was not this visit.
+- `dlv.full.small`, `dlv.full.medium`, `dlv.full.large`: accepted datagrams
+  dropped because the queue to the editor thread had no free slot, by the
+  size class of the datagram (up to 128 bytes, up to 1472, larger).
+- `hook.errno.11`, `hook.errno.13`, `hook.errno.90`, `hook.errno.107`,
+  `hook.errno.other`: sends the game's send hook refused itself, by the errno
+  it gave the game: 11 SSC's state was busy, 13 a destination outside the
+  relay's net or port 0, 90 a datagram too large, 107 the visit not active.
+  An error of the underlying send is not counted here.
 
 Visits: `requested` is an L3 switch request taken, `admitted` is the service
 admitting the visit (it publishes ready), `entered` is the native Online entry
