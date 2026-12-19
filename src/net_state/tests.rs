@@ -1,0 +1,369 @@
+use super::*;
+use crate::mode_state::{Api, Header, Registered};
+use std::collections::BTreeSet;
+
+const DOC: &str = include_str!("../../docs/BRIDGE-STATE.md");
+
+fn live() -> Live {
+    Live { service: "nintendo", route: Route::Native, park: Park::None }
+}
+
+fn block(snapshot: &Snapshot) -> String {
+    let mut out = [0u8; MAX_PAYLOAD];
+    let len = encode(&mut out, 1, snapshot).unwrap();
+    String::from_utf8(out[..len].to_vec()).unwrap()
+}
+
+fn pairs(text: &str) -> Vec<(&str, &str)> {
+    text.lines().filter_map(|line| line.split_once('=')).collect()
+}
+
+fn value(text: &str, key: &str) -> String {
+    pairs(text).into_iter().find(|(name, _)| *name == key).unwrap().1.to_owned()
+}
+
+/// The keys whose lines differ between two snapshots.
+fn changed(before: &Snapshot, after: &Snapshot) -> Vec<String> {
+    let (a, b) = (block(before), block(after));
+    pairs(&a).into_iter().zip(pairs(&b))
+        .filter(|(x, y)| x != y).map(|(x, _)| x.0.to_owned()).collect()
+}
+
+/// One list of the documented fixed values: a `name: a b c` line of the doc.
+fn listed(name: &str) -> BTreeSet<String> {
+    let rest = DOC.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(": ")).unwrap();
+    rest.split_whitespace().map(str::to_owned).collect()
+}
+
+fn variants(snapshot: impl Fn(u8) -> Snapshot, key: &str, count: usize) -> BTreeSet<String> {
+    (0..count as u8).map(|code| value(&block(&snapshot(code)), key)).collect()
+}
+
+#[test]
+fn the_block_at_its_defaults_is_the_fixed_prefix_then_each_key_once() {
+    let snapshot = Taps::new().snapshot(live());
+    let expected = [
+        "schema=ssc.net/1", "rev=1", "boot=0", "ack=0", "ack.result=unsupported", "focus=none",
+        "service=nintendo", "route=native", "visit=none", "visit.gen=0", "cause=none", "cause.gen=0",
+        "close.kind=none", "fwd.delivered=0", "fwd.retried=0",
+        "fwd.drop.not_ready=0", "fwd.drop.inactive=0", "fwd.drop.no_slot=0", "fwd.drop.no_ticket=0",
+        "fwd.drop.registry=0", "fwd.drop.foreign=0", "fwd.drop.denied=0", "fwd.drop.expired=0",
+        "fwd.send_error=0", "fwd.send_error.kind=none", "peers=0", "park=none", "worker=present",
+        "worker.removed=0", "worker.rebuilt=0", "dlv.delivered=0", "dlv.retried=0",
+        "dlv.drop.not_ready=0", "dlv.drop.poisoned=0", "dlv.drop.inactive=0", "dlv.drop.no_slot=0",
+        "dlv.drop.no_ticket=0", "dlv.drop.registry=0", "dlv.drop.pack=0", "dlv.drop.write=0",
+        "dlv.drop.stale=0", "dlv.drop.expired=0", "dlv.drop.foreign=0", "dlv.drop.denied=0",
+        "dlv.miss.frame=0", "dlv.miss.scope=0", "dlv.full.small=0", "dlv.full.medium=0",
+        "dlv.full.large=0", "hook.errno.11=0", "hook.errno.13=0", "hook.errno.90=0",
+        "hook.errno.107=0", "hook.errno.other=0",
+    ];
+    assert_eq!(block(&snapshot), expected.join("\n") + "\n");
+    // No service: the token is none and the route is none.
+    let none = Taps::new().snapshot(Live { service: "", route: Route::None, park: Park::None });
+    assert!(block(&none).contains("\nservice=none\nroute=none\n"));
+}
+
+#[test]
+fn each_key_changes_independently() {
+    type Case = (&'static str, fn(&Taps), &'static [&'static str]);
+    let cases: [Case; 18] = [
+        ("visit", |t| t.visit(Visit::Requested), &["focus", "visit", "visit.gen"]),
+        ("cause", |t| t.cause(Some(Cause::Busy)), &["cause", "cause.gen"]),
+        ("unknown cause", |t| t.cause(None), &["cause", "cause.gen"]),
+        ("close", |t| t.closed(ErrorKind::TimedOut), &["close.kind"]),
+        ("send error", |t| t.send_error(ErrorKind::WriteZero), &["fwd.send_error", "fwd.send_error.kind"]),
+        ("peers", |t| t.peers(3), &["peers"]),
+        ("worker", |t| t.worker_removed(), &["worker", "worker.removed"]),
+        ("delivered", |t| t.forwarded(Offer::Delivered), &["fwd.delivered"]),
+        ("retried", |t| t.forwarded(Offer::Retry), &["fwd.retried"]),
+        ("a drop", |t| t.forwarded(Offer::Refused(Refusal::Expired)), &["fwd.drop.expired"]),
+        ("no key", |t| t.forwarded(Offer::Refused(Refusal::Poisoned)), &[]),
+        ("handed to the game", |t| t.delivery(Offer::Delivered), &["dlv.delivered"]),
+        ("delivery retried", |t| t.delivery(Offer::Retry), &["dlv.retried"]),
+        ("frame not accepted", |t| t.missed_frame(), &["dlv.miss.frame"]),
+        ("not this visit", |t| t.missed_scope(), &["dlv.miss.scope"]),
+        ("queue class full", |t| t.queue_full(1), &["dlv.full.medium"]),
+        ("hook refusal", |t| t.hook_refused(13), &["hook.errno.13"]),
+        ("hook refusal, unlisted errno", |t| t.hook_refused(22), &["hook.errno.other"]),
+    ];
+    for (label, tap, keys) in cases {
+        let taps = Taps::new();
+        let before = taps.snapshot(live());
+        tap(&taps);
+        let after = taps.snapshot(live());
+        assert_eq!(changed(&before, &after), keys, "{label}");
+    }
+    // The drop keys follow the reasons they are named for.
+    for (reason, name) in [
+        (Refusal::NotReady, "not_ready"), (Refusal::Inactive, "inactive"), (Refusal::NoSlot, "no_slot"),
+        (Refusal::NoTicket, "no_ticket"), (Refusal::Registry, "registry"), (Refusal::Foreign, "foreign"),
+        (Refusal::Denied, "denied"), (Refusal::Expired, "expired"),
+    ] {
+        let taps = Taps::new();
+        let before = taps.snapshot(live());
+        taps.forwarded(Offer::Refused(reason));
+        assert_eq!(changed(&before, &taps.snapshot(live())), [format!("fwd.drop.{name}")]);
+    }
+    // Relay to game: every reason has its key, named as the reason is.
+    for (reason, name) in Refusal::ALL.iter().zip(DELIVERY_NAMES) {
+        assert_eq!(Snake(reason).to_string(), name);
+        let taps = Taps::new();
+        let before = taps.snapshot(live());
+        taps.delivery(Offer::Refused(*reason));
+        assert_eq!(changed(&before, &taps.snapshot(live())), [format!("dlv.drop.{name}")]);
+    }
+    // The queue classes are the outbox's, and a size picks the smallest that holds it.
+    for (len, name) in [(0, "small"), (128, "small"), (129, "medium"), (1472, "medium"), (1473, "large"),
+                        (usize::MAX, "large")] {
+        let taps = Taps::new();
+        let before = taps.snapshot(live());
+        taps.queue_full(crate::outbox::class(len));
+        assert_eq!(changed(&before, &taps.snapshot(live())), [format!("dlv.full.{name}")], "{len}");
+    }
+    // The hook's own errno values, and one key for the rest.
+    for (errno, name) in [(11, "11"), (13, "13"), (90, "90"), (107, "107"), (5, "other"), (-1, "other")] {
+        let taps = Taps::new();
+        let before = taps.snapshot(live());
+        taps.hook_refused(errno);
+        assert_eq!(changed(&before, &taps.snapshot(live())), [format!("hook.errno.{name}")]);
+    }
+    // A relay DATA frame is known by its header, whatever its version.
+    assert!(crate::relay::data_header(b"SN\x02\x06") && crate::relay::data_header(b"SN\x03\x06rest"));
+    for other in [&b"SN\x02\x05"[..], b"SN\x02", b"XN\x02\x06", b""] {
+        assert!(!crate::relay::data_header(other));
+    }
+    // The four reasons with no key change nothing.
+    let hidden = Refusal::ALL.iter().filter(|reason| drop_slot(**reason).is_none()).count();
+    assert_eq!(hidden, 4);
+    // What the worker reads itself.
+    let taps = Taps::new();
+    let before = taps.snapshot(live());
+    let relay = taps.snapshot(Live { service: "opensmash-mock", route: Route::Relay, park: Park::Running });
+    assert_eq!(changed(&before, &relay), ["service", "route", "park"]);
+    taps.peers(1000);
+    assert_eq!(value(&block(&taps.snapshot(live())), "peers"), "255");
+}
+
+#[test]
+fn the_visit_generation_counts_changes_of_the_value_and_an_entry_restores_the_worker() {
+    let taps = Taps::new();
+    for (next, generation) in [
+        (Visit::Requested, 1), (Visit::Requested, 1), (Visit::Admitted, 2), (Visit::Entered, 3),
+        (Visit::Entered, 3), (Visit::Parked, 4), (Visit::Closed, 5), (Visit::Requested, 6),
+    ] {
+        taps.visit(next);
+        let text = block(&taps.snapshot(live()));
+        assert_eq!((value(&text, "visit"), value(&text, "visit.gen")), (next.name().to_owned(), generation.to_string()));
+        assert_eq!(value(&text, "focus"), next.name());
+    }
+    taps.worker_removed();
+    taps.worker_removed();
+    let text = block(&taps.snapshot(live()));
+    assert_eq!((value(&text, "worker").as_str(), value(&text, "worker.removed").as_str()), ("removed", "2"));
+    taps.visit(Visit::Entered);
+    let text = block(&taps.snapshot(live()));
+    assert_eq!((value(&text, "worker").as_str(), value(&text, "worker.removed").as_str()), ("present", "2"));
+    // The title's worker coming back is not observed anywhere.
+    assert_eq!(value(&text, "worker.rebuilt"), "0");
+}
+
+#[test]
+fn a_cause_is_kept_until_the_next_one_and_counted_each_time() {
+    let taps = Taps::new();
+    taps.cause(Some(Cause::NoAccount));
+    taps.cause(Some(Cause::NoAccount));
+    let text = block(&taps.snapshot(live()));
+    assert_eq!((value(&text, "cause").as_str(), value(&text, "cause.gen").as_str()), ("no_account", "2"));
+    taps.cause(None);
+    let text = block(&taps.snapshot(live()));
+    assert_eq!((value(&text, "cause").as_str(), value(&text, "cause.gen").as_str()), ("unknown", "3"));
+}
+
+#[test]
+fn an_unlisted_error_kind_is_other() {
+    let taps = Taps::new();
+    taps.closed(ErrorKind::OutOfMemory);
+    taps.send_error(ErrorKind::AddrInUse);
+    let text = block(&taps.snapshot(live()));
+    assert_eq!(value(&text, "close.kind"), "other");
+    assert_eq!(value(&text, "fwd.send_error.kind"), "other");
+    assert_eq!(value(&text, "fwd.send_error"), "1");
+    taps.closed(ErrorKind::BrokenPipe);
+    assert_eq!(value(&block(&taps.snapshot(live())), "close.kind"), "broken_pipe");
+}
+
+#[test]
+fn the_counts_mirror_hands_every_outcome_to_the_taps_without_changing_the_counts() {
+    static MIRRORED: Taps = Taps::new();
+    fn mirror(offer: Offer) {
+        MIRRORED.forwarded(offer);
+    }
+    let _: fn(Offer) = forwarded;
+    let counts = crate::outbox::Counts::mirrored(mirror);
+    for offer in [Offer::Delivered, Offer::Retry, Offer::Retry, Offer::Refused(Refusal::Foreign),
+                  Offer::Refused(Refusal::Pack)] {
+        counts.record(offer);
+    }
+    let text = block(&MIRRORED.snapshot(live()));
+    assert_eq!(value(&text, "fwd.delivered"), "1");
+    assert_eq!(value(&text, "fwd.retried"), "2");
+    assert_eq!(value(&text, "fwd.drop.foreign"), "1");
+    // The relay to game counts have their own mirror and their own keys.
+    let _: fn(Offer) = delivered;
+    let (delivered, retried, refused) = counts.take();
+    assert_eq!((delivered, retried, refused[Refusal::Foreign as usize], refused[Refusal::Pack as usize]), (1, 2, 1, 1));
+}
+
+fn publish(publisher: &mut Publisher, taps: &Taps, now: u64, sent: bool) -> Option<String> {
+    let mut out = [0u8; MAX_PAYLOAD];
+    let mut attempted = None;
+    let counted = publisher.service(taps.snapshot(live()), now, &mut out, |bytes| {
+        attempted = Some(String::from_utf8(bytes.to_vec()).unwrap());
+        sent
+    });
+    assert_eq!(counted, None);
+    attempted
+}
+
+#[test]
+fn a_changed_block_is_published_at_most_every_interval_and_a_dropped_one_retries() {
+    let (mut publisher, taps) = (Publisher::default(), Taps::new());
+    let rev = |text: &Option<String>| value(text.as_deref().unwrap(), "rev");
+    // The first block goes out at once, as revision 1.
+    assert_eq!(rev(&publish(&mut publisher, &taps, 0, true)), "1");
+    // Unchanged values publish nothing; a change waits for the interval.
+    assert_eq!(publish(&mut publisher, &taps, 100, true), None);
+    taps.visit(Visit::Requested);
+    assert_eq!(publish(&mut publisher, &taps, 100, true), None);
+    assert_eq!(publish(&mut publisher, &taps, INTERVAL_MS - 1, true), None);
+    assert_eq!(rev(&publish(&mut publisher, &taps, INTERVAL_MS, true)), "2");
+    assert_eq!(publish(&mut publisher, &taps, 5 * INTERVAL_MS, true), None);
+    // A publish the bridge drops is not settled: the same revision retries on the next interval.
+    taps.peers(2);
+    let dropped = publish(&mut publisher, &taps, 6 * INTERVAL_MS, false);
+    assert_eq!(rev(&dropped), "3");
+    assert_eq!(publish(&mut publisher, &taps, 6 * INTERVAL_MS + 100, true), None);
+    let retried = publish(&mut publisher, &taps, 7 * INTERVAL_MS, true);
+    assert_eq!(retried, dropped);
+    assert_eq!(publish(&mut publisher, &taps, 9 * INTERVAL_MS, true), None);
+    // A change back to an earlier value is still a change from the last block.
+    taps.peers(0);
+    assert_eq!(rev(&publish(&mut publisher, &taps, 10 * INTERVAL_MS, true)), "4");
+}
+
+#[test]
+fn a_block_that_does_not_fit_publishes_nothing_and_is_counted() {
+    let (mut publisher, taps) = (Publisher::default(), Taps::new());
+    let snapshot = taps.snapshot(live());
+    let mut small = [0u8; 100];
+    assert_eq!(publisher.service(snapshot, 0, &mut small, |_| panic!("sent a cut block")), Some(1));
+    // Not before the interval, and the same block is tried again after it.
+    assert_eq!(publisher.service(snapshot, INTERVAL_MS - 1, &mut small, |_| panic!("sent a cut block")), None);
+    assert_eq!(publisher.service(snapshot, INTERVAL_MS, &mut small, |_| panic!("sent a cut block")), Some(2));
+    // Nothing was cut into a smaller block: the buffer never holds a partial line either.
+    assert_eq!(encode(&mut small, 1, &snapshot), None);
+    // With room, the first revision still goes out.
+    let rev = publish(&mut publisher, &taps, 3 * INTERVAL_MS, true).unwrap();
+    assert_eq!(value(&rev, "rev"), "1");
+}
+
+#[test]
+fn the_longest_block_fits_the_cap_exactly_as_far_as_needed() {
+    let length = |snapshot: &Snapshot| {
+        let mut out = [0u8; MAX_PAYLOAD];
+        encode(&mut out, u64::MAX, snapshot).unwrap()
+    };
+    let mut worst = Snapshot {
+        service: "abcdefghijklmnopqrstuvwx", route: Route::None, visit: Visit::None, visit_gen: u64::MAX,
+        cause: 0, cause_gen: u64::MAX, close_kind: 0, delivered: u64::MAX, retried: u64::MAX,
+        drops: [u64::MAX; DROPS], send_error: u64::MAX, send_error_kind: 0, peers: u8::MAX,
+        park: Park::None, worker: Worker::Present, worker_removed: u64::MAX, worker_rebuilt: u64::MAX,
+        dlv_delivered: u64::MAX, dlv_retried: u64::MAX, dlv_drops: [u64::MAX; REASONS],
+        miss_frame: u64::MAX, miss_scope: u64::MAX, queue_full: [u64::MAX; 3], hook_errno: [u64::MAX; 5],
+    };
+    // Every field's length adds, so the longest choice of each gives the longest block.
+    for cause in 0..=UNKNOWN_CAUSE {
+        if length(&Snapshot { cause, ..worst }) > length(&worst) { worst = Snapshot { cause, ..worst }; }
+    }
+    for kind in 0..=KINDS.len() as u8 {
+        if length(&Snapshot { close_kind: kind, ..worst }) > length(&worst) { worst = Snapshot { close_kind: kind, ..worst }; }
+        if length(&Snapshot { send_error_kind: kind, ..worst }) > length(&worst) { worst = Snapshot { send_error_kind: kind, ..worst }; }
+    }
+    for route in Route::ALL {
+        if length(&Snapshot { route: *route, ..worst }) > length(&worst) { worst = Snapshot { route: *route, ..worst }; }
+    }
+    for visit in Visit::ALL {
+        if length(&Snapshot { visit: *visit, ..worst }) > length(&worst) { worst = Snapshot { visit: *visit, ..worst }; }
+    }
+    for park in Park::ALL {
+        if length(&Snapshot { park: *park, ..worst }) > length(&worst) { worst = Snapshot { park: *park, ..worst }; }
+    }
+    for state in Worker::ALL {
+        if length(&Snapshot { worker: *state, ..worst }) > length(&worst) { worst = Snapshot { worker: *state, ..worst }; }
+    }
+    let longest = length(&worst);
+    assert_eq!(longest, 1722);
+    assert!(longest <= MAX_PAYLOAD && MAX_PAYLOAD - longest < 16);
+    // ssc.mode/1 keeps 512; the bridge takes up to 2048.
+    const { assert!(MAX_PAYLOAD > 512 && MAX_PAYLOAD < 2048) };
+}
+
+#[test]
+fn the_names_in_the_code_are_exactly_the_names_in_the_doc() {
+    let text = |snapshot: Snapshot| block(&snapshot);
+    let base = Taps::new().snapshot(live());
+    assert_eq!(variants(|code| Snapshot { visit: Visit::from_code(code), ..base }, "visit", Visit::ALL.len()),
+               listed("visit"));
+    assert_eq!(Visit::ALL.iter().map(|visit| visit.name().to_owned()).collect::<BTreeSet<_>>(), listed("visit"));
+    assert_eq!(Park::ALL.iter().map(|park| park.name().to_owned()).collect::<BTreeSet<_>>(), listed("park"));
+    assert_eq!(Route::ALL.iter().map(|route| route.name().to_owned()).collect::<BTreeSet<_>>(), listed("route"));
+    assert_eq!(Worker::ALL.iter().map(|state| state.name().to_owned()).collect::<BTreeSet<_>>(), listed("worker"));
+    // `from_code` reads back every visit and worker value in order.
+    for (code, visit) in Visit::ALL.iter().enumerate() {
+        assert_eq!(Visit::from_code(code as u8), *visit);
+    }
+    for (code, state) in Worker::ALL.iter().enumerate() {
+        assert_eq!(Worker::from_code(code as u8), *state);
+    }
+    // Causes: none, the variant names in snake_case, and unknown.
+    let causes = variants(|code| Snapshot { cause: code, ..base }, "cause", usize::from(UNKNOWN_CAUSE) + 1);
+    assert_eq!(causes, listed("cause"));
+    assert_eq!(causes.len(), Cause::ALL.len() + 2);
+    for name in &causes {
+        assert!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'), "{name}");
+        assert!(!name.starts_with('_') && !name.ends_with('_') && !name.contains("__"), "{name}");
+    }
+    // Error kinds: none and the fixed list, for the close and for the send error.
+    let closes = variants(|code| Snapshot { close_kind: code, ..base }, "close.kind", KINDS.len() + 1);
+    let sends = variants(|code| Snapshot { send_error_kind: code, ..base }, "fwd.send_error.kind", KINDS.len() + 1);
+    assert_eq!(closes, listed("kind"));
+    assert_eq!(sends, listed("kind"));
+    assert_eq!(closes.len(), KINDS.len() + 1);
+    // Every key the block can emit is described in the doc.
+    for (key, _) in pairs(&text(base)) {
+        assert!(DOC.contains(&format!("`{key}`")), "{key}");
+    }
+}
+
+extern "C" fn register(name: *const u8, len: u32, schema: u32, version: u32) -> i32 {
+    let name = unsafe { std::slice::from_raw_parts(name, len as usize) };
+    assert_eq!((name, schema, version), (NAME, 17, 1));
+    9
+}
+
+extern "C" fn publish_block(handle: i32, _: *const u8, _: u32) -> i32 {
+    assert_eq!(handle, 9);
+    0
+}
+
+#[test]
+fn the_block_registers_under_its_own_name_and_schema() {
+    assert_eq!((NAME, SCHEMA_ID, VERSION), (&b"ssc.net"[..], 17, 1));
+    let header = Header {
+        magic: u32::from_le_bytes(*b"BRST"), abi: 1, size: core::mem::size_of::<Api>() as u32,
+        readers: 1, max_payload: 2048, max_providers: 8,
+    };
+    let api = Api { header, register: Some(register), publish: Some(publish_block), event: Some(publish_block) };
+    let registered = Registered::register(&api, NAME, SCHEMA_ID, VERSION).unwrap();
+    assert!(registered.send(b"x"));
+}

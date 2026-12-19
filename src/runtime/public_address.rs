@@ -38,7 +38,7 @@ impl Probe {
     }
 }
 
-fn resolve(name: &'static CStr) -> Option<Ipv4Addr> {
+pub(super) fn resolve(name: &CStr) -> Option<Ipv4Addr> {
     unsafe {
         let mut hints: libc::addrinfo = std::mem::zeroed();
         hints.ai_family = libc::AF_INET;

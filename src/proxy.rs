@@ -5,22 +5,43 @@ use std::net::SocketAddrV4;
 pub const MAX_UDP: usize = 65535 - 20 - 8;
 const HEADER: usize = 21;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Profile {
+    #[default]
+    Eden = 4,
+    OpenSmash = 3,
+}
+impl Profile {
+    pub fn name(self) -> &'static str {
+        match self { Self::Eden => "Eden", Self::OpenSmash => "OpenSmash" }
+    }
+}
+
 /// Single, sized Zstandard frame sent by Eden. Worker-only: `out` is worker
 /// scratch; nothing may publish it until the size, tail and checksum agree.
-pub fn decode_frame(mut frame: &[u8], out: &mut [u8]) -> Option<usize> {
+pub fn decode_frame(frame: &[u8], out: &mut [u8]) -> Option<usize> {
+    // Covers ZSTD_compressBound(MAX_UDP) as well as the stock raw encoder.
+    if frame.len() > MAX_UDP + 512 {
+        return None;
+    }
+    let limit = out.len().min(MAX_UDP);
+    decode_into(frame, &mut out[..limit])
+}
+
+/// Decode one complete frame with a declared size, bounded output and a 64 KiB window.
+pub(crate) fn decode_into(mut frame: &[u8], out: &mut [u8]) -> Option<usize> {
     use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
     use std::io::Read;
-    // With neither a single segment nor a content-size field, 0 is unknown,
-    // not an empty datagram. The decoder reports zero for both cases.
-    // Covers ZSTD_compressBound(MAX_UDP) as well as the stock raw encoder.
-    if frame.len() > MAX_UDP + 512 || frame.get(4)? & 0xe0 == 0 {
+    // The decoder reports zero for both an unknown and an empty content size.
+    if frame.get(4)? & 0xe0 == 0 {
         return None;
     }
     let mut decoder = FrameDecoder::new();
     decoder.set_max_window_size(65536);
     decoder.init(&mut frame).ok()?;
     let len = usize::try_from(decoder.content_size()).ok()?;
-    if len > MAX_UDP || len > out.len() {
+    if len > out.len() {
         return None;
     }
     let mut written = 0;
@@ -55,11 +76,14 @@ pub struct Route {
 
 impl Route {
     pub fn read(wire: &[u8]) -> Option<(Self, &[u8])> {
+        Self::read_for(Profile::Eden, wire)
+    }
+    pub fn read_for(profile: Profile, wire: &[u8]) -> Option<(Self, &[u8])> {
         let frame = wire.get(HEADER..)?;
         if wire[0] != 5
             || wire[1] != 1
             || wire[8] != 1
-            || wire[15] != 4
+            || wire[15] != profile as u8
             || wire[16] > 1
             || u32::from_be_bytes(wire[17..21].try_into().ok()?) as usize != frame.len()
         {
@@ -82,6 +106,9 @@ impl Route {
     }
 
     pub fn encode(self, payload: &[u8], out: &mut [u8]) -> Option<usize> {
+        self.encode_for(Profile::Eden, payload, out)
+    }
+    pub fn encode_for(self, profile: Profile, payload: &[u8], out: &mut [u8]) -> Option<usize> {
         let n = payload.len();
         if n > MAX_UDP {
             return None;
@@ -96,7 +123,7 @@ impl Route {
             packet[i + 1..i + 5].copy_from_slice(&ep.ip().octets());
             packet[i + 5..i + 7].copy_from_slice(&ep.port().to_be_bytes());
         }
-        packet[15] = 4;
+        packet[15] = profile as u8;
         packet[16] = self.broadcast.into();
         packet[17..21].copy_from_slice(&(frame_len as u32).to_be_bytes());
         let f = &mut packet[HEADER..];
@@ -118,6 +145,27 @@ impl Route {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_asset_decode_does_not_expand_datagram_limits() {
+        let block = 65536u32;
+        let size = 2 * block;
+        // Two RLE blocks in a frame with a 64 KiB window and a declared content size.
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x80, 0x30];
+        frame.extend_from_slice(&size.to_le_bytes());
+        for (last, value) in [(0, 11), (1, 22)] {
+            frame.extend_from_slice(&((block << 3) | 2 | last).to_le_bytes()[..3]);
+            frame.push(value);
+        }
+        let mut out = vec![0; size as usize];
+        assert_eq!(decode_frame(&frame, &mut out), None);
+        assert_eq!(decode_into(&frame, &mut out), Some(size as usize));
+        assert!(out[..block as usize].iter().all(|&b| b == 11));
+        assert!(out[block as usize..].iter().all(|&b| b == 22));
+        frame.push(0);
+        assert_eq!(decode_into(&frame, &mut out), None);
+    }
+
     #[cfg_attr(
         target_os = "linux",
         link(name = "libzstd.so.1", modifiers = "+verbatim")
@@ -128,6 +176,33 @@ mod tests {
         fn ZSTD_decompress(dst: *mut u8, cap: usize, src: *const u8, len: usize) -> usize;
         fn ZSTD_compress(dst: *mut u8, cap: usize, src: *const u8, len: usize, level: i32)
             -> usize;
+    }
+    #[test]
+    fn private_proxy_dialects() {
+        let route = Route { from: "192.0.2.1:1".parse().unwrap(), to: "192.0.2.2:2".parse().unwrap(), broadcast: false };
+        // Full v0.1.1 envelope and its single-segment Zstd frame for one byte.
+        let eden = [5,1,192,0,2,1,0,1,1,192,0,2,2,0,2,4,0,0,0,0,10,
+                    0x28,0xb5,0x2f,0xfd,0x20,1,9,0,0,42];
+        let mut default = [0; 31];
+        assert_eq!(route.encode(&[42], &mut default), Some(eden.len()));
+        assert_eq!(default, eden);
+        assert_eq!(Profile::default(), Profile::Eden);
+        let mut opensmash = eden;
+        opensmash[15] = 3;
+        for (profile, other, expected) in [
+            (Profile::Eden, Profile::OpenSmash, eden),
+            (Profile::OpenSmash, Profile::Eden, opensmash),
+        ] {
+            let mut buf = [0;31];
+            assert_eq!(route.encode_for(profile, &[42], &mut buf), Some(expected.len()));
+            assert_eq!(buf, expected);
+            let (decoded, frame) = Route::read_for(profile, &buf).unwrap();
+            assert_eq!(decoded, route);
+            let mut payload = [0];
+            assert_eq!(decode_frame(frame, &mut payload), Some(1));
+            assert_eq!(payload, [42]);
+            assert!(Route::read_for(other, &buf).is_none());
+        }
     }
     #[test]
     fn malformed_records_never_publish_a_datagram() {

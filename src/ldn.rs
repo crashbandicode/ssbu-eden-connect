@@ -25,7 +25,7 @@ pub struct Message<'a> {
 fn valid_node(n:&Node)->bool {
     n[10]<8 && n[11]<=1 && n[12..45].contains(&0)
 }
-fn valid_network(n:&Network)->bool {
+pub(crate) fn valid_network(n:&Network)->bool {
     let ssid=usize::from(n[0x26]);
     let cap=n[0x66];let count=n[0x67];
     if ssid>32 || n[0x27+ssid]!=0 || u16::from_le_bytes([n[0x26a],n[0x26b]])>384
@@ -432,7 +432,7 @@ impl Control {
             host: [a, b, c, d],
             identity: network[..38].try_into().unwrap(),
             node,
-            until: now + std::time::Duration::from_secs(1),
+            until: now + crate::completion::connect_bound(Some(self.ip)),
         });
         Ok(Message {
             source: self.ip,

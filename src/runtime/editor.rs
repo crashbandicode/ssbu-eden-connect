@@ -1,5 +1,8 @@
 //! The frame posts a button decision. The room worker owns the form and calls
 //! the same dispatch function as the command file. Only the applet thread waits.
+mod solo;
+use crate::{account::{Account, erase, valid_email}, proxy::Profile};
+use crate::model::RoomSeats;
 use super::keyboard::{self, Field, KeyboardResult};
 use super::{model::Command, room_status, last_session};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -58,7 +61,10 @@ pub(super) fn entered_local(visit: std::num::NonZeroU64) {
     }
 }
 
+pub(super) fn form_generation() -> u32 { VISIT.load(Ordering::Acquire) }
+
 pub(super) fn close() {
+    super::quickplay::revoke();
     VISIT.fetch_add(1, Ordering::AcqRel);
     AWAIT_DECISION.store(0, Ordering::Release);
     release_native();
@@ -73,13 +79,19 @@ pub(super) fn request(action: Action) -> bool {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Labels {
-    pub address: [u8; 16],
+    pub address: [u8; 32],
     pub port: [u8; 6],
     pub has_password: bool,
+    pub solo_private: bool,
+    pub solo_service: Option<crate::relay::quickplay::service::ServiceId>,
+    pub profile: Profile,
+    pub email_set: bool,
+    pub account_password_set: bool,
+    pub region: crate::relay::official::Choice,
     pub message: &'static str,
 }
 static LABELS: Mutex<Labels> = Mutex::new(Labels {
-    address:[0;16],port:[0;6],has_password:false,message:"",
+    address:[0;32],port:[0;6],has_password:false,solo_private:false,solo_service:None,profile:Profile::Eden,email_set:false,account_password_set:false,region:crate::relay::official::Choice::Auto,message:"",
 });
 pub(super) fn prepare_labels() { drop(LABELS.lock().unwrap()); }
 pub(super) fn labels() -> Option<Labels> { LABELS.try_lock().ok().map(|v| *v) }
@@ -88,15 +100,28 @@ pub(super) struct Editor {
     visit: u32,
     submitted: bool,
     hosting: bool,
+    private:bool,
+    official: Option<crate::relay::official::Choice>,
+    profile: Profile,
+    signin: Option<bool>,
+    editing_account: bool,
+    account_initialized: bool,
+    pub(super) trial: super::https_probe::Trial,
+    online: Option<super::quickplay::Entry>,
+    preparing_region: Option<u32>,
+    switching: Option<super::quickplay::switch::Change>,
+    // Set when a switch failed after retiring its old owner; cleared once
+    // the route's service owns the transport registry again.
+    unowned: Option<(u32, super::quickplay::BoundService)>,
+    solo: Option<crate::relay::quickplay::solo::SoloSelection>,
+    lobby_editor: Option<solo::Draft>,
+    account: Account,
+    account_note: &'static str,
     ip: Option<Ipv4Addr>,
     port: u16,
+    seats: RoomSeats,
     password: String,
     pending: Option<(u32, Field, JoinHandle<KeyboardResult>)>,
-}
-fn erase(text: &mut String) {
-    // Writing zero bytes preserves UTF-8 validity.
-    for byte in unsafe { text.as_bytes_mut() } { unsafe { std::ptr::write_volatile(byte,0) }; }
-    text.clear();
 }
 fn label<const N:usize>(value: &str) -> [u8; N] {
     let mut output = [0;N];
@@ -105,19 +130,51 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 }
 impl Editor {
     pub(super) fn new() -> Self {
-        Self {visit:0,submitted:false,hosting:false,ip:None,port:24872,password:String::new(),pending:None}
+        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,unowned:None,solo:None,lobby_editor:None,
+            account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
+            ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None}
+    }
+
+    fn initialize_account(&mut self) {
+        if self.account_initialized || super::quickplay::fixture_override() {
+            return;
+        }
+        self.account_initialized = true;
+        if super::https_probe::clear_handoff().is_err() {
+            super::event("emulator handoff cleanup failed");
+        }
+        const PATH: &std::ffi::CStr = c"sd:/ultimate/smash-switch-connect/account.txt";
+        let loaded = super::entry_exists(PATH).and_then(|present| {
+            if !present { return Ok(None); }
+            Account::read(std::fs::File::open(PATH.to_str().unwrap())?).map(Some)
+        });
+        if let Ok(Some(account)) = loaded {
+            self.account = account;
+        }
     }
     fn publish(&self, message: &'static str) {
+        super::log_status(message);
+        self.set_labels(message);
+    }
+    fn set_labels(&self, message: &'static str) {
         let ip=self.ip.map(|ip|ip.to_string()).unwrap_or_default();
+        let address=if self.hosting && !self.private {
+            crate::form_input::host_seat_label(&ip, self.seats)
+        } else {
+            label(&ip)
+        };
         *LABELS.lock().unwrap_or_else(|e|e.into_inner()) = Labels {
-            address:label(&ip),port:label(&self.port.to_string()),has_password:!self.password.is_empty(),message,
+            address,port:label(&self.port.to_string()),has_password:self.lobby_editor.as_ref().map_or(!self.password.is_empty(), solo::Draft::has_code),profile:self.profile,
+            solo_private:self.lobby_editor.as_ref().is_some_and(|draft| draft.private),
+            solo_service:self.lobby_editor.as_ref().map(|draft| draft.service),
+            email_set:self.editing_account && !self.account.email.is_empty(),account_password_set:self.editing_account && !self.account.password.is_empty(),region:self.lobby_editor.as_ref().and_then(|draft| draft.region_choice()).or(self.official).unwrap_or_default(),message,
         };
     }
     fn edit(&mut self, field: Field) {
         let initial=match field {
             Field::Address => self.ip.map(|ip| ip.to_string()).unwrap_or_default(),
             Field::Port => self.port.to_string(),
-            Field::Password => String::new(),
+            Field::Password | Field::AccountPassword | Field::Email => String::new(),
         };
         let applet=std::thread::Builder::new().name("eden-keyboard".into())
             .spawn(move || keyboard::show_native(field,&initial));
@@ -145,9 +202,27 @@ impl Editor {
                         Ok(port)=>{self.port=port.get();""},
                         Err(_)=>"Enter a port from 1 to 65535",
                     },
+                    Field::Email => {
+                        if valid_email(&value) {
+                            erase(&mut self.account.email);
+                            std::mem::swap(&mut self.account.email, &mut value);
+                            self.account_note = "Local entry";
+                            self.account_note
+                        } else { "Check email address" }
+                    }
+                    Field::AccountPassword => {
+                        erase(&mut self.account.password);
+                        std::mem::swap(&mut self.account.password,&mut value);
+                        self.account_note = "Local entry";
+                        self.account_note
+                    }
                     Field::Password => {
-                        erase(&mut self.password);
-                        std::mem::swap(&mut self.password,&mut value);
+                        if let Some(draft) = &mut self.lobby_editor {
+                            draft.replace_code(std::mem::take(&mut value));
+                        } else {
+                            erase(&mut self.password);
+                            std::mem::swap(&mut self.password, &mut value);
+                        }
                         ""
                     },
                 };
@@ -164,41 +239,200 @@ impl Editor {
             }
         }
     }
-    // The command file and dashboard submit share the form, generation, scene
-    // handoff and dispatch. Staging never opens a socket or changes the SDK.
-    pub(super) fn file_command(&mut self, command: Command<'_>, dispatch: impl FnOnce(Command<'_>)) {
-        close();
-        erase(&mut self.password);
-        self.visit = VISIT.load(Ordering::Acquire);
-        self.submitted = false;
-        let (host, ip, port, password) = match command {
-            Command::Leave => { dispatch(Command::Leave); return; }
-            Command::Host(port, password) => (true, None, port, password),
-            Command::Join(to, password) => (false, Some(*to.ip()), to.port(), password),
-        };
-        let in_list = super::local_scene::MODE.visit().is_some();
-        if !in_list && !super::dashboard::main_entry_selected() {
-            // restriction: LW-SCOPE
-            super::room_error("unavailable: not in local wireless");
+    fn open_quickplay(&mut self, generation: u32, first: bool) {
+        use super::quickplay as qp;
+        let result = (|| {
+            if qp::interrupted_boot() { return Err("Previous private save has not retired"); }
+            let bound = qp::preparing_service(u64::from(generation)).ok_or("Online selection closed")?;
+            // A file row keeps no solo preferences, so an earlier service's selection is dropped
+            // rather than left to fail the owner check below.
+            if bound.service.is_file_row() { self.solo = None; }
+            if first && bound.service.descriptor().solo_preferences {
+                self.solo = crate::relay::quickplay::solo::SoloSelection::load(bound)
+                    .map_err(|_| "Private save or OpenSmash configuration failed validation")?;
+            }
+            let lobby = self.solo.as_ref().map(|selection| {
+                selection.for_owner(qp::preparing_service(u64::from(generation)))
+            }).transpose()?;
+            // Both Entry constructors can fail while preparing the private image.
+            let log_open = |error: &std::io::Error| {
+                super::event(&super::event_log::open_failed(error.kind(), error.raw_os_error()));
+            };
+            let open = match bound.service {
+                // A file row opens as the mock does: its own host, port and code come from the boot
+                // table (`ServiceId::endpoint`), so no solo code is passed for it.
+                qp::ServiceId::Internal | qp::ServiceId::File1 | qp::ServiceId::File2
+                    | qp::ServiceId::File3 | qp::ServiceId::File4 => qp::Entry::open(generation, |owner, current| {
+                    if owner != bound { return Err(std::io::ErrorKind::Interrupted.into()); }
+                    qp::opensmash(owner, current, lobby.map(|(_, code)| code.unwrap_or("smash")))
+                }),
+                // restriction: INTERNAL-ONLINE
+                qp::ServiceId::EdenNso => {
+                    return qp::Entry::open_companion(generation).inspect_err(log_open).map(Some)
+                        .map_err(|_| "Eden NSO companion or private save unavailable");
+                }
+                qp::ServiceId::Nintendo => return Err("Private service selection closed"),
+                qp::ServiceId::OpenSmash => {
+                    let game = qp::regional_game_visit(generation).ok_or("Quickplay selection closed")?;
+                    if first {
+                        crate::relay::quickplay::private_image::visit::before_private_selection()
+                            .map_err(|_| "Previous private save has not retired")?;
+                    }
+                    use crate::relay::quickplay::solo::Destination;
+                    let (choice, code) = match lobby {
+                        Some((Destination::Regional(choice), code)) => (choice, code),
+                        None => (self.official.unwrap_or_default(), None),
+                        _ => return Err("Quickplay selection closed"),
+                    };
+                    let Some(relay) = self.trial.prepare_native_region(game, choice, code, first)? else {
+                        self.preparing_region = Some(generation);
+                        return Ok(None);
+                    };
+                    qp::Entry::open(generation, |owner, _| {
+                        if owner == bound { Ok(relay) } else { Err(std::io::ErrorKind::Interrupted.into()) }
+                    })
+                }
+            };
+            open.inspect_err(log_open).map(Some).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => "Private save or OpenSmash configuration missing",
+                std::io::ErrorKind::InvalidData => "Private save or OpenSmash configuration failed validation",
+                _ => "Unable to open private save and OpenSmash service",
+            })
+        })();
+        match result {
+            Ok(Some(entry)) => {
+                self.preparing_region = None;
+                self.solo = None;
+                self.online = Some(entry);
+                self.publish("Opening private save");
+            }
+            Ok(None) if first => self.publish("Preparing OpenSmash sign-in"),
+            Ok(None) => (),
+            Err(message) => {
+                use crate::relay::quickplay::service::switching::Cause;
+                // A sign-in still waiting for its answer when the open ends
+                // means the service did not answer in time.
+                let waiting = self.preparing_region == Some(generation) && self.trial.signing_in();
+                let ended = if message == "Sign-in ended" { self.trial.take_ended() } else { None };
+                let cause = ended.or(Cause::of(message)).or(waiting.then_some(Cause::Unreachable));
+                self.preparing_region = None;
+                self.solo = None;
+                self.trial.cancel_native_region(generation);
+                qp::rejected(generation);
+                let _ = self.open_failed(generation, true, cause, message);
+                super::socket_error_summary();
+            }
+        }
+    }
+
+    /// An open after an L3 failed. The switch already moved the route to the
+    /// private service, so return it to Nintendo and leave the cause on the
+    /// banner. An open that was not part of a switch keeps its route.
+    fn open_failed(
+        &mut self, generation: u32, direct: bool,
+        cause: Option<crate::relay::quickplay::service::switching::Cause>, message: &'static str,
+    ) -> bool {
+        use super::quickplay::switch;
+        // Without a known cause the banner could not say why the route came
+        // back, so that open stays where it is, as before.
+        if let (None, Some(known)) = (&self.switching, cause) {
+            if let Some(outcome) = switch::Change::fall_back(generation, known) {
+                if let switch::Fallback::Started(change) = outcome { self.switching = Some(change); }
+                self.publish(message);
+                return true;
+            }
+        }
+        if !switch::failed_open(generation, direct) { return false; }
+        match cause {
+            Some(cause) => switch::set_cause(cause),
+            None => {
+                // No known cause: the banner says "Switch failed".
+                crate::net_state::TAPS.cause(None);
+                switch::clear_cause();
+            }
+        }
+        self.publish(message);
+        true
+    }
+
+    /// True while a native Online visit forwards datagrams on this loop.
+    pub(super) fn forwarding(&self) -> bool {
+        self.online.as_ref().is_some_and(super::quickplay::Entry::forwarding)
+    }
+
+    pub(super) fn service(&mut self, scratch: &mut [u8], dispatch: impl FnOnce(Command<'_>,Profile)) {
+        super::quickplay::save_view::settle();
+        super::quickplay::save_view::seed();
+        self.trial.service(scratch);
+        if let Some(generation) = self.preparing_region { self.open_quickplay(generation, false); }
+        if let Some(online) = &mut self.online {
+            match online.service(scratch) {
+                Ok(Some(service)) => {
+                    super::log_status(service.log_banner());
+                    self.set_labels(service.banner());
+                }
+                Ok(None) => (),
+                Err(error) => {
+                    super::event(&super::event_log::visit_closed(error.kind(), error.raw_os_error()));
+                    crate::net_state::TAPS.closed(error.kind());
+                    let key = online.owner();
+                    let refusal = online.refusal();
+                    self.online = None;
+                    super::quickplay::teardown::retired(key);
+                    let message = if error.kind() == std::io::ErrorKind::InvalidData {
+                        "Private online records could not be verified"
+                    } else if let Some(reason) = refusal {
+                        // The server answered the admission with a refusal: say which.
+                        super::event(&format!("visit_refused reason={reason}"));
+                        crate::relay::official::refusal_message(reason, "OpenSmash Online closed")
+                    } else { "OpenSmash Online closed" };
+                    let cause = crate::relay::quickplay::service::switching::Cause::of(message);
+                    if self.switching.is_none() && !self.open_failed(key as u32, false, cause, message)
+                        && super::quickplay::switch::banner().is_none() {
+                        // A visit that ended after its admission keeps its route.
+                        super::quickplay::switch::note(message);
+                        self.publish(message);
+                    }
+                }
+            }
+        }
+        if let Some((id, old)) = self.unowned {
+            if super::quickplay::switch::restore_owner(id, old) { self.unowned = None; }
+        }
+        if let Some(change) = &mut self.switching {
+            match change.advance() {
+                Ok(None) => return,
+                Ok(Some(id)) => {
+                    self.switching = None;
+                    if id != super::quickplay::ServiceId::Nintendo {
+                        let generation = form_generation();
+                        self.open_quickplay(generation, true);
+                    }
+                }
+                Err(reason) => {
+                    let current = super::quickplay::switch::reject(change.id);
+                    if let Some(line) = change.park_timeout_line() { super::event(&line); }
+                    self.unowned = change.stranded();
+                    self.switching = None;
+                    if current { super::quickplay::switch::note(reason); self.publish(reason); }
+                }
+            }
             return;
         }
-        self.hosting = host;
-        self.ip = ip;
-        self.port = port;
-        self.password.push_str(password);
-        self.submitted = true;
-        AWAIT_DECISION.store(self.visit, Ordering::Release);
-        room_status::publish(room_status::Status::Pending);
-        super::event(if in_list { "pending: re-enter local wireless" } else { "pending: enter local wireless" });
-    }
-    pub(super) fn service(&mut self, dispatch: impl FnOnce(Command<'_>)) {
         let visit=VISIT.load(Ordering::Acquire);
-        if self.visit!=visit { erase(&mut self.password); self.visit=visit;self.submitted=false;self.publish(""); }
+        if self.visit!=visit { self.lobby_editor = None; erase(&mut self.password); self.visit=visit;self.submitted=false;self.publish(""); }
         if self.submitted {
             if let Some(entered) = std::num::NonZeroU64::new(ENTERED.swap(0, Ordering::AcqRel)) {
                 if super::local_scene::MODE.permits(Some(entered)) && visit == VISIT.load(Ordering::Acquire) {
-                    if self.hosting { dispatch(Command::Host(self.port,&self.password)); }
-                    else if let Some(ip)=self.ip { dispatch(Command::Join(SocketAddrV4::new(ip,self.port),&self.password)); }
+                    if let Some(file) = self.signin.take() {
+                        dispatch(Command::SignIn {file},Profile::Eden);
+                    } else if let Some(region) = self.official {
+                        dispatch(Command::OfficialJoin(region, &self.password), Profile::OpenSmash);
+                    } else if self.private {
+                        if self.hosting {dispatch(Command::PrivateHost(self.port), Profile::OpenSmash);}
+                        else if let Some(ip)=self.ip {dispatch(Command::PrivateJoin(SocketAddrV4::new(ip,self.port)),Profile::OpenSmash);}
+                    } else if self.hosting { dispatch(Command::Host(self.port,&self.password,self.seats), self.profile); }
+                    else if let Some(ip)=self.ip { dispatch(Command::Join(SocketAddrV4::new(ip,self.port),&self.password), self.profile); }
                 }
                 erase(&mut self.password);
                 self.submitted=false;
@@ -207,23 +441,156 @@ impl Editor {
         }
         self.complete();
         if self.pending.is_some() { return; }
-        let Some((generation,action))=REQUEST.take() else {return;};
-        if generation!=visit { REQUEST.finished(generation); return; }
+        // A returning save holds every request back, except the L3 that
+        // resumes a park whose old visit still owns native at Main.
+        let Some((generation,action))=REQUEST.take_next(
+            super::quickplay::save_view::returning(),
+            super::quickplay::save_view::can_resume_park(),
+            super::local_scene::main_menu(),
+        ) else {return;};
+        // NextService carries its request ID. Its captured form generation is
+        // checked separately, so a stale delivery cannot consume a later L3.
+        if action == Action::NextService as u8 {
+            use super::quickplay::switch;
+            match switch::Change::begin(generation) {
+                Ok(change) => self.switching = change,
+                Err(reason) => { if switch::reject(generation) { switch::note(reason); self.publish(reason); } }
+            }
+            return;
+        }
+        if generation!=visit {
+            REQUEST.finished(generation); return;
+        }
+        if super::quickplay::private_owner_present()
+            && action != Action::OpenSmashMenu as u8 && action != Action::InternalOnline as u8 {
+            // The private visit owns this editor through terminal cleanup.
+            REQUEST.finished(generation);
+            return;
+        }
         match action {
-            n if n==Action::HostForm as u8 || n==Action::JoinForm as u8 => {
+            n if n == Action::SoloSettings as u8 || n == Action::SoloService as u8 => {
+                use crate::relay::quickplay::service::ServiceId;
+                let service = if n == Action::SoloService as u8 {
+                    match self.lobby_editor.as_ref().map(|draft| draft.service) {
+                        Some(ServiceId::OpenSmash) => ServiceId::Internal,
+                        Some(ServiceId::Internal) => ServiceId::OpenSmash,
+                        _ => return,
+                    }
+                } else if super::quickplay::file_row_selected() {
+                    self.publish("Private save not set up for this service");
+                    return;
+                } else if super::quickplay::fixture_override() {
+                    ServiceId::Internal
+                } else {
+                    ServiceId::OpenSmash
+                };
+                match solo::Draft::open(service) {
+                    Ok((draft, status)) => {
+                        self.lobby_editor = Some(draft);
+                        self.publish(status);
+                    }
+                    Err(_) => {
+                        self.lobby_editor = None;
+                        self.publish("Quickplay selection closed");
+                    }
+                }
+            }
+            n if n == Action::SoloPrivacy as u8 => {
+                if let Some(draft) = &mut self.lobby_editor { draft.private = !draft.private; }
+                self.publish("");
+            }
+            n if n == Action::SoloSave as u8 => {
+                if let Some(draft) = &mut self.lobby_editor {
+                    let status = draft.save().map_or_else(|reason| reason, |_| "Solo settings saved");
+                    self.publish(status);
+                }
+            }
+            n if n == Action::Region as u8 && self.lobby_editor.is_some() => {
+                let draft = self.lobby_editor.as_mut().unwrap();
+                draft.next_region();
+                self.publish("");
+            }
+            n if n == Action::OpenSmashMenu as u8 => {
+                self.publish("");
+            }
+            n if n == Action::InternalOnline as u8 => {
+                if super::quickplay::interrupted_boot() {
+                    self.publish("Previous private save has not retired");
+                } else if !self.online.as_ref().is_some_and(|entry| entry.for_generation(visit)) {
+                    self.online = None;
+                    self.editing_account = false;
+                    let qp = crate::relay::quickplay::profile::NativeProfile::OpenSmash;
+                    if self.trial.idle_for_private_online() &&
+                        (super::quickplay::selected_for(visit) || super::quickplay::reserve_selection(qp, visit)) {
+                        self.open_quickplay(visit, true);
+                    } else {
+                        super::quickplay::rejected(visit);
+                        self.publish("Finish the active account or room visit");
+                    }
+                }
+            }
+            n if n==Action::HostForm as u8 || n==Action::JoinForm as u8 || n==Action::PrivateJoin as u8 || n==Action::PrivateHost as u8 => {
                 erase(&mut self.password);
                 room_status::publish(room_status::Status::Idle);
-                self.hosting=n==Action::HostForm as u8;
+                self.official=None;
+                self.editing_account=false;
+                self.hosting=n==Action::HostForm as u8 || n==Action::PrivateHost as u8;
+                self.private=n==Action::PrivateJoin as u8 || n==Action::PrivateHost as u8;
                 let last = last_session().unwrap_or_else(|_| crate::last_session::LastSession::parse(""));
-                self.ip = if self.hosting { room_status::lan_address() } else { last.join.map(|s| *s.ip()) };
-                self.port = if self.hosting { last.host_port } else { last.join.map_or(crate::last_session::DEFAULT_PORT, |s| s.port()) };
+                self.seats = last.host_seats;
+                self.profile = if self.private {Profile::OpenSmash} else if self.hosting { last.host_profile } else { last.join_profile };
+                let dest=if self.private{last.private_join}else{last.join};
+                self.ip = if self.hosting {room_status::lan_address()} else {dest.map(|s|*s.ip())};
+                self.port = if self.hosting {if self.private{last.private_port}else{last.host_port}}
+                    else{dest.map_or(if self.private{crate::relay::PORT}else{crate::last_session::DEFAULT_PORT},|s|s.port())};
+                self.publish("");
+            }
+            n if n==Action::OfficialForm as u8 => {
+                erase(&mut self.password);
+                self.editing_account=false; self.private=false; self.hosting=false;
+                self.official=Some(Default::default()); self.publish("");
+            }
+            n if n==Action::Region as u8 => {
+                self.official=self.official.map(|r|r.next()); self.publish("");
+            }
+            n if n==Action::AccountForm as u8 => {
+                self.official=None;
+                erase(&mut self.password);
+                self.editing_account=true;
+                self.initialize_account();
+                self.account_note = self.trial.account_status();
+                self.publish(self.account_note);
+            }
+            n if self.editing_account && n==Action::SignIn as u8 => {
+                self.signin=Some(false);
+                self.submitted=true;
+                SUBMITTED.store(visit,Ordering::Release);
+            }
+            n if n==Action::SignOut as u8 && self.editing_account => {
+                self.account_note = self.trial.sign_out();
+                erase(&mut self.account.password);
+                self.publish(self.account_note);
+            }
+            n if n==Action::Email as u8 && self.editing_account => self.edit(Field::Email),
+            n if n==Action::AccountPassword as u8 && self.editing_account => self.edit(Field::AccountPassword),
+            n if n==Action::FewerSeats as u8 || n==Action::MoreSeats as u8 => {
+                self.seats=self.seats.step(n==Action::MoreSeats as u8);
+                self.publish("");
+            }
+            n if n==Action::Players as u8 => {
+                self.profile=match self.profile { Profile::Eden=>Profile::OpenSmash,Profile::OpenSmash=>Profile::Eden };
                 self.publish("");
             }
             n if n==Action::Address as u8 && !self.hosting =>self.edit(Field::Address),
             n if n==Action::Port as u8 =>self.edit(Field::Port),
             n if n==Action::Password as u8 =>self.edit(Field::Password),
             n if n==Action::Submit as u8 => {
-                if !self.hosting && self.ip.is_none() {self.publish("Enter an IPv4 address");return;}
+                self.signin=None;
+                if self.official.is_some() {
+                    if let Err(message) = crate::relay::official::partition(&self.password, super::v3_lobby::enabled()) {
+                        self.publish(message); return;
+                    }
+                } else if !self.hosting && self.ip.is_none() {self.publish("Enter an IPv4 address");return;}
                 room_status::publish(room_status::Status::Pending);
                 self.submitted=true;
                 SUBMITTED.store(visit,Ordering::Release);

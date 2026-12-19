@@ -1,0 +1,513 @@
+//! Native Online service ownership across Main selection, admission and retirement.
+mod account;
+mod eden_nso;
+pub(super) mod teardown;
+mod teardown_native;
+use teardown::{Phase, STATE as TEARDOWN};
+pub(in crate::runtime) mod switch;
+mod lease;
+pub(in crate::runtime) mod park;
+mod recovery_lease;
+mod save_native;
+mod default_image;
+mod save_preferences;
+mod rating;
+pub(super) mod save_view;
+mod save_writer;
+mod play_report;
+mod friends_history;
+mod provider;
+pub(super) use provider::{opensmash, EntryProvider};
+mod retail_tcp;
+pub(super) mod retail_udp;
+pub(super) mod enum_udp;
+pub(super) mod enum_serial;
+pub(super) mod tcp_boundary;
+
+use super::{editor, local_scene, BoundUdp};
+use crate::relay::quickplay::profile::{Boot, NativeProfile};
+pub(in crate::runtime) use crate::relay::quickplay::service::{BoundService, ServiceId, ServiceScope};
+use std::num::NonZeroU32;
+use crate::relay::quickplay::OnlineMode;
+use std::{
+    io,
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
+
+static SELECTED: AtomicU64 = AtomicU64::new(0);
+
+// Native A on the eligible Online tile commits an already admitted visit.
+// Keep its ownership on transport loss until leaving the native Online sequence.
+pub(super) static PRIVATE_BOOT: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(in crate::runtime) fn private_selected_this_boot() -> bool {
+    PRIVATE_BOOT.load(Ordering::Acquire)
+}
+
+/// SSC worker only: the events.log line for a rating write outcome not logged yet.
+pub(in crate::runtime) fn rating_write_line(seen: &mut u64) -> Option<String> {
+    rating::write_line(seen)
+}
+// Adapter residency outlives a private visit. Destination and generation,
+// rather than residency, determine which account/store may be used.
+const INTERRUPTED: u8 = u8::MAX;
+static PRIVATE_ROUTE: AtomicU8 = AtomicU8::new(ServiceId::Nintendo as u8);
+
+/// The service the route names, for `ssc.net/1`.
+pub(in crate::runtime) fn route_service() -> Option<ServiceId> { destination() }
+
+fn destination() -> Option<ServiceId> {
+    crate::relay::quickplay::service::SERVICES.get(PRIVATE_ROUTE.load(Ordering::Acquire) as usize)
+        .map(|descriptor| descriptor.id)
+}
+
+/// The route names a file-defined row.
+pub(in crate::runtime) fn file_row_selected() -> bool {
+    destination().is_some_and(ServiceId::is_file_row)
+}
+
+pub(in crate::runtime) fn fixture_override() -> bool {
+    destination().is_some_and(|service| service.descriptor().fixture_settings)
+}
+
+pub(super) fn interrupted_boot() -> bool {
+    PRIVATE_ROUTE.load(Ordering::Acquire) == INTERRUPTED
+}
+
+/// The Phase A account worker requires a visit distinct from every Local Wireless visit.
+/// Local Wireless admission numbers originate as u32; native Quickplay uses the high bit.
+pub(in crate::runtime) fn regional_account_visit() -> Option<crate::https::Visit> {
+    if !PRIVATE_BOOT.load(Ordering::Acquire) || destination() != Some(ServiceId::OpenSmash) { return None; }
+    let key = SELECTED.load(Ordering::Acquire);
+    if NativeProfile::from_key(key) != Some(NativeProfile::OpenSmash) { return None; }
+    preparing_service(key)?;
+    let OnlineMode::Internal(mut visit) = preparation_mode(key) else { return None };
+    visit.admission = std::num::NonZeroU64::new((1u64 << 63) | key)?;
+    Some(visit)
+}
+static NATIVE: AtomicU64 = AtomicU64::new(0);
+static READY: AtomicU64 = AtomicU64::new(0);
+static HOOKS: OnceLock<bool> = OnceLock::new();
+
+/// The editor retains this pair before starting a provider operation. A
+/// generation alone is never sufficient to choose a store or destination.
+pub(in crate::runtime) fn preparing_service(key: u64) -> Option<BoundService> {
+    if !switch::opening_permitted(u32::try_from(key).ok()?) { return None; }
+    let service = destination()?;
+    if !service.descriptor().private
+        || !matches!(preparation_mode(key), OnlineMode::Internal(_)) {
+        return None;
+    }
+    let bound = BoundService { service, generation: NonZeroU32::new(u32::try_from(key).ok()?)? };
+    park::allows(bound).then_some(bound)
+}
+
+pub(in crate::runtime) fn service_scope() -> ServiceScope {
+    let key = NATIVE.load(Ordering::Acquire);
+    if key != 0 && READY.load(Ordering::Acquire) == key && storage_permits(key) {
+        if let Some(bound) = preparing_service(key) {
+            return ServiceScope::Private(bound);
+        }
+    }
+    if destination() == Some(ServiceId::Nintendo) && !private_owner_present()
+        && park::owner().is_some_and(|b| b.service == ServiceId::Nintendo && park::allows(b)) {
+        ServiceScope::Stock
+    } else {
+        ServiceScope::Closed
+    }
+}
+
+#[inline(never)]
+fn native_scope() -> account::Scope {
+    match service_scope() {
+        ServiceScope::Stock => account::Scope::Stock,
+        ServiceScope::Closed => account::Scope::Closed,
+        ServiceScope::Private(bound) => {
+            let key = u64::from(bound.generation.get());
+            account::Scope::Internal(NativeProfile::visit(key).unwrap())
+        }
+    }
+}
+
+pub(in crate::runtime) fn needs_stock_reference() -> bool {
+    teardown_native::STOCK_HISTORY.collecting() && destination() == Some(ServiceId::Nintendo)
+}
+
+pub(in crate::runtime) fn freeze_stock_reference() {
+    teardown_native::STOCK_HISTORY.freeze();
+}
+
+pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
+    use crate::dashboard_layout::BannerMode;
+    use crate::relay::quickplay::service::switching::Cause;
+    let refused = || Cause::refused_banner(
+        switch::cause(), switch::cause_name(), save_view::returning() && save_view::can_resume_park(),
+    );
+    if let Some(mode) = switch::banner() {
+        if matches!(mode, BannerMode::Refused) && destination() == Some(ServiceId::Nintendo)
+            && !teardown_native::STOCK_HISTORY.unopened()
+        {
+            return BannerMode::RestartForSwitch;
+        }
+        if matches!(mode, BannerMode::Refused) { return refused(); }
+        return mode;
+    }
+    match destination() {
+        None => BannerMode::RecoveryClosed,
+        // After an open failed and the route came back, the cause is shown
+        // for three seconds; then, as at any other time on Nintendo, nothing is painted.
+        Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => switch::restored_banner(),
+        // Only a private service is painted by its name.
+        Some(id) if id != ServiceId::Nintendo
+            && (native_ready() || matches!(service_scope(), ServiceScope::Private(_))) => {
+            BannerMode::Private(id.banner())
+        }
+        _ => refused(),
+    }
+}
+
+/// Authorize the genuine Online decision before the Main script consumes it.
+pub(super) fn allow_online_decision(owns_input: bool) -> bool {
+    match switch::banner() {
+        None => (),
+        // A switch that was refused before it cut anything leaves the private visit
+        // whole. Its Online entry stays open; the refusal stays latched for the next L3.
+        Some(crate::dashboard_layout::BannerMode::Refused)
+            if destination().is_some_and(|id| id != ServiceId::Nintendo) && native_ready() => (),
+        Some(_) => return false,
+    }
+    match destination() {
+        Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => {
+            teardown_native::STOCK_HISTORY.opened();
+            crate::net_state::TAPS.visit(crate::net_state::Visit::Entered);
+            switch::clear_cause();
+            true
+        }
+        Some(ServiceId::Nintendo) => false,
+        Some(_) => owns_input && take_native_for(NativeProfile::OpenSmash),
+        None => false,
+    }
+}
+pub(super) fn take_native_for(profile: NativeProfile) -> bool {
+    let key = profile.key(editor::form_generation());
+    // `take_native` refuses a first entry during a retirement and re-admits only this visit.
+    key != 0 && SELECTED.load(Ordering::Acquire) == key && local_scene::main_menu()
+        && READY.load(Ordering::Acquire) == key && storage_permits(key)
+        && park::take_native(key)
+}
+
+pub(super) fn native_ready() -> bool { native_ready_for(NativeProfile::OpenSmash) }
+pub(super) fn native_ready_for(profile: NativeProfile) -> bool {
+    let key = profile.key(editor::form_generation());
+    key != 0 && READY.load(Ordering::Acquire) == key && SELECTED.load(Ordering::Acquire) == key && storage_permits(key)
+}
+
+pub(super) fn main_transition(sequence: u32) {
+    // The native transaction owns its old route across scene notifications.
+    let owner = NATIVE.load(Ordering::Acquire);
+    if TEARDOWN.draining() || teardown::back_owner().map(u64::from) == Some(owner) || teardown_native::owns_secure_session(owner) { return; }
+    if owner == 0 || sequence >> 24 != 7 {
+        NATIVE.store(0, Ordering::Release);
+        revoke();
+    }
+}
+
+pub(super) fn boot() -> Boot {
+    Boot::detect(super::entry_exists).unwrap_or_else(|_| {
+        // restriction: INTERNAL-ONLINE
+        super::event("Unable to establish native Online boot ownership");
+        std::process::exit(1);
+    })
+}
+
+pub(super) fn install(boot: Boot) {
+    // The file's defining lines are read once, here on the plugin thread, never in a hook.
+    // They fix which row index belongs to which token for the whole boot.
+    crate::relay::quickplay::service::init_boot_table(switch::SERVICE_LIST.as_ref());
+    switch::warm();
+    let recovered = boot.after_restart(crate::relay::quickplay::private_image::visit::recover_cold);
+    if recovered == Boot::Interrupted {
+        PRIVATE_ROUTE.store(INTERRUPTED, Ordering::Release);
+    }
+
+    // Install while the plugin starts. Never patch a native task or its import
+    // while the player is switching services. Cold callbacks pass through.
+    let prepared = *HOOKS.get_or_init(|| {
+        park::boot() && teardown_native::install() && account::install() && retail_tcp::install()
+            && retail_udp::install() && super::shared_game_hooks().is_ok() && rating::install()
+            && save_preferences::supported() && save_native::install() && save_writer::install()
+            && play_report::install() && friends_history::install()
+    });
+    if !recovered.fence_recovery(&PRIVATE_BOOT, || prepared && warm_preinstalled()) {
+        // restriction: INTERNAL-ONLINE
+        super::event("Private Online recovery stopped: required hooks unavailable");
+        std::process::exit(1);
+    }
+}
+
+fn warm_preinstalled() -> bool {
+    if HOOKS.get() != Some(&true) { return false; }
+    if private_selected_this_boot() { return true; }
+    if !account::warm() || !retail_tcp::warm() { return false; }
+    rating::warm();
+    true
+}
+
+pub(super) fn reserve_selection(profile: NativeProfile, generation: u32) -> bool {
+    let Some(service) = destination().filter(|s| *s != ServiceId::Nintendo) else { return false };
+    let Some(epoch) = NonZeroU32::new(generation) else { return false };
+    let key = profile.key(generation);
+    if !PRIVATE_BOOT.load(Ordering::Acquire) || interrupted_boot() || save_view::busy() || TEARDOWN.busy()
+        || !local_scene::main_menu() || NATIVE.load(Ordering::Acquire) != 0 || editor::form_generation() != generation
+        || SELECTED.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return false;
+    }
+    if park::activate(BoundService { service, generation: epoch }) { return true; }
+    let _ = SELECTED.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
+    false
+}
+
+pub(super) fn selected_for(generation: u32) -> bool {
+    SELECTED.load(Ordering::Acquire) == NativeProfile::OpenSmash.key(generation) && generation != 0
+}
+
+pub(super) fn regional_game_visit(generation: u32) -> Option<crate::https::Visit> {
+    let key = NativeProfile::OpenSmash.key(generation);
+    let account = regional_account_visit()?;
+    let visit = NativeProfile::visit(key)?;
+    (account.scene == visit.scene).then_some(visit)
+}
+
+pub(super) fn private_owner_present() -> bool {
+    interrupted_boot() || SELECTED.load(Ordering::Acquire) != 0 || NATIVE.load(Ordering::Acquire) != 0 || TEARDOWN.busy() || save_view::busy()
+}
+
+pub(super) fn rejected(generation: u32) {
+    let key = NativeProfile::OpenSmash.key(generation);
+    let _ = SELECTED.compare_exchange(key, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+pub(super) fn revoke() {
+    if NATIVE.load(Ordering::Acquire) == 0 {
+        SELECTED.store(0, Ordering::Release);
+        READY.store(0, Ordering::Release);
+    }
+}
+
+fn storage_permits(key: u64) -> bool {
+    match NativeProfile::from_key(key) {
+        Some(NativeProfile::OpenSmash) => preparing_service(key)
+            .is_some_and(|bound| save_view::attached(bound).unwrap_or(false)),
+        Some(NativeProfile::Arena) => !save_view::busy(),
+        None => false,
+    }
+}
+
+fn mode(key: u64) -> OnlineMode {
+    if !storage_permits(key) { return OnlineMode::Closed; }
+    preparation_mode(key)
+}
+
+fn preparation_mode(key: u64) -> OnlineMode {
+    let native = NATIVE.load(Ordering::Acquire);
+    let on_form = editor::form_generation() == key as u32 && local_scene::main_menu();
+    if key != 0 && SELECTED.load(Ordering::Acquire) == key
+        && (native == key || (native == 0 && on_form))
+    {
+        return OnlineMode::Internal(NativeProfile::visit(key).unwrap());
+    }
+    OnlineMode::Closed
+}
+
+enum Provider<P> {
+    Relay(P),
+    Companion(Option<Box<(crate::relay::quickplay::eden_nso::Admitted,
+                          crate::relay::quickplay::eden_nso::seat::Seat)>>),
+}
+
+pub(super) struct Entry<P: EntryProvider = tcp_boundary::Relay> {
+    bound: BoundService,
+    key: u64,
+    start: Instant,
+    transport: Option<(lease::Lease, Arc<BoundUdp>)>,
+    forward: Option<tcp_boundary::TcpForward<P>>,
+    udp: Option<retail_udp::Forward>,
+    provider: Provider<P>,
+    announced: bool,
+}
+
+impl Entry {
+    pub(super) fn open_companion(generation: u32) -> io::Result<Self> {
+        let key = NativeProfile::OpenSmash.key(generation);
+        let bound = preparing_service(key).filter(|b| b.service == ServiceId::EdenNso)
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        if HOOKS.get() != Some(&true) { return Err(io::ErrorKind::Unsupported.into()); }
+        crate::relay::quickplay::private_image::visit::before_private_selection()?;
+        let start = Instant::now();
+        // Use the existing online admission worker's 12-second network budget.
+        let prepared = eden_nso::Prepared::open(bound, start + std::time::Duration::from_secs(12))?;
+        if preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
+        save_view::open(key, prepared.image)?;
+        Ok(Self { bound, key, start, transport: None, forward: None, udp: None,
+            provider: Provider::Companion(Some(Box::new((prepared.routes, prepared.seat)))), announced: false })
+    }
+}
+
+impl<P: EntryProvider> Entry<P> {
+    pub(super) fn open(generation: u32, open_provider: impl FnOnce(BoundService, &dyn Fn() -> Option<BoundService>) -> io::Result<P>) -> io::Result<Self> {
+        if !PRIVATE_BOOT.load(Ordering::Acquire) { return Err(io::ErrorKind::PermissionDenied.into()); }
+        let key = P::PROFILE.key(generation);
+        let bound = preparing_service(key).ok_or(io::ErrorKind::PermissionDenied)?;
+        let prepare = || {
+            crate::relay::quickplay::private_image::visit::before_private_selection()?;
+            open_provider(bound, &|| preparing_service(key).filter(|current| *current == bound))
+        };
+        // The captured row decides the fixture exclusion, even if selection changes during I/O.
+        let mut relay = P::PROFILE.prepare_visit(
+            preparation_mode(key), bound.service.descriptor().fixture_settings, super::entry_exists, prepare,
+        )?;
+        if HOOKS.get() != Some(&true) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if preparing_service(key) != Some(bound) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let start = Instant::now();
+        let transport = if P::PROFILE == NativeProfile::OpenSmash {
+            // The gameplay relay opens only after the native frame publishes the complete store view.
+            let binding = relay.image_binding(bound, preparation_mode(key))?;
+            save_view::open(key, binding)?;
+            None
+        } else {
+            let socket = Arc::new(BoundUdp::bind_private(0, bound)?);
+            let lease = relay.start_lease(key, start, Arc::clone(&socket))?;
+            Some((lease, socket))
+        };
+        Ok(Self {
+            bound,
+            key,
+            start,
+            transport,
+            provider: Provider::Relay(relay),
+            forward: None,
+            udp: None,
+            announced: false,
+        })
+    }
+
+    pub(super) fn owner(&self) -> u64 { self.key }
+
+    /// The reason byte of the server's refusal, if that is what ended this visit.
+    pub(super) fn refusal(&self) -> Option<u8> {
+        self.transport.as_ref().and_then(|(lease, _)| lease.refusal())
+    }
+
+    /// True while this visit forwards native datagrams.
+    pub(super) fn forwarding(&self) -> bool { self.udp.is_some() }
+
+    pub(super) fn for_generation(&self, generation: u32) -> bool {
+        self.key == P::PROFILE.key(generation) && preparing_service(self.key) == Some(self.bound)
+    }
+
+    pub(super) fn service(&mut self, scratch: &mut [u8]) -> io::Result<Option<ServiceId>> {
+        let key = self.key;
+        let bound = self.bound;
+        let relay = match &mut self.provider {
+            Provider::Relay(relay) => relay,
+            Provider::Companion(pending) => {
+                if preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
+                if pending.is_some() && save_view::attached(bound)? {
+                    let (routes, seat) = *pending.take().unwrap();
+                    routes.publish_fixture_seat(seat)?;
+                    if preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
+                    switch::publish_ready(key)?;
+                    return Ok(Some(bound.service));
+                }
+                return Ok(None);
+            }
+        };
+        if self.transport.is_none() {
+            if preparing_service(key) != Some(bound) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if !save_view::attached(bound)? { return Ok(None); }
+            // The view is published only after its stores and writer belong to this visit.
+            self.start = Instant::now();
+            let socket = Arc::new(BoundUdp::bind_private(0, bound)?);
+            let lease = relay.start_lease(key, self.start, Arc::clone(&socket))?;
+            self.transport = Some((lease, socket));
+        }
+        let (lease, socket) = self.transport.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        let current = || {
+            if preparing_service(key) == Some(bound) { mode(key) } else { OnlineMode::Closed }
+        };
+        let elapsed = self.start.elapsed();
+        let ms = elapsed.as_millis() as u64;
+        if !matches!(current(), OnlineMode::Internal(_)) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        lease.check()?;
+        let confirmed = relay.confirmed(current(), ms)?;
+        if confirmed && !self.announced {
+            self.announced = true;
+            let OnlineMode::Internal(visit) = current() else { return Err(io::ErrorKind::Interrupted.into()) };
+            relay.publish_bound_identity(bound, visit, ms)?;
+            self.forward = Some(tcp_boundary::TcpForward::bind(current(), relay.gateway())?);
+            let address = relay.address(current(), ms)?.ok_or(io::ErrorKind::NotConnected)?;
+            self.udp = Some(retail_udp::Forward::bind(visit, address)?);
+            lease.check()?;
+            if current() != OnlineMode::Internal(visit) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            lease.check()?;
+            switch::publish_ready(key)?;
+            return Ok(Some(bound.service));
+        }
+        if let Some(forward) = &mut self.forward {
+            forward.service(relay, || (current(), self.start.elapsed().as_millis() as u64))?;
+        }
+        if let Some(forward) = &mut self.udp {
+            let delivery = forward.delivery();
+            lease.drain(&delivery, |route, bytes| forward.deliver(route, bytes));
+            let now = self.start.elapsed().as_millis() as u64;
+            forward.service(|route, bytes| {
+                // The relay retires on a send error, so a full outer socket
+                // is reported beside the result and the datagram is kept.
+                let mut blocked = false;
+                relay.send(current(), now, route, bytes, scratch, |to, packet| {
+                    if !lease.accepts_data(to) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    match socket.write_unlogged(to, packet)? {
+                        0 => { blocked = true; Ok(()) }
+                        n if n == packet.len() => Ok(()),
+                        _ => Err(io::ErrorKind::WriteZero.into()),
+                    }
+                })?;
+                Ok(if blocked { crate::outbox::Offer::Retry } else { crate::outbox::Offer::Delivered })
+            })?;
+        }
+        Ok(None)
+    }
+}
+
+impl<P: EntryProvider> Drop for Entry<P> {
+    fn drop(&mut self) {
+        // Join the local lease worker before releasing the socket and save view.
+        if let Some((lease, _)) = &mut self.transport { lease.stop(); }
+        self.forward.take();
+        self.udp.take();
+        self.transport.take();
+        if matches!(self.provider, Provider::Companion(_)) { account::withdraw(self.bound); }
+        if P::PROFILE == NativeProfile::OpenSmash { save_view::retired(self.bound); }
+        let _ = READY.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
+        let _ = SELECTED.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
+        crate::net_state::TAPS.peers(0);
+        crate::net_state::TAPS.visit(crate::net_state::Visit::Closed);
+        // Both UDP sockets have now closed, even if setup failed before forwarding.
+        super::socket_error_summary();
+    }
+}

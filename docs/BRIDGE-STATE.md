@@ -1,0 +1,133 @@
+# Bridge state blocks
+
+SSC publishes two read-only blocks on the optional ssbu-hw-bridge provider
+registry. Without the bridge nothing is published and nothing changes. Both
+are registered from one lookup of the bridge's table in the first 30 seconds
+of the worker. A block is plain text: `key=value` lines. Keys, order and the
+fixed value lists below do not change inside a schema version; a reader must
+treat a value outside its list as an error.
+
+The prefix of every block is the bridge's own: `schema`, `rev`, `boot`, `ack`,
+`ack.result` and `focus`. `rev` goes up by one on each published block;
+`boot=0`, `ack=0` and `ack.result=unsupported` are the bridge's placeholders.
+
+## ssc.mode/1 (schema id 16)
+
+The Main Menu Online banner as the UI pass last painted it. Published when
+the painted mode changes, at most every 100 ms, up to 512 bytes. While
+Nintendo is the service SSC paints no banner: the UI pass hides the banner
+pane, and that pass is the observation.
+
+- `focus`: the mode, or `unknown` when the last paint is older than 300 ms.
+- `observation`: a counter that goes up when the painted mode changes, also
+  to and from Nintendo.
+- `observation.active`: `yes` while the last paint is fresh, else `no`.
+- `mode`: `nintendo`, `private`, `pending`, `switch_failed`, `restart` or
+  `recovery_closed` (`unknown` when stale). A failure named by its cause is
+  `switch_failed`.
+- `service`: the token of the service shown (`nintendo` for stock), `none` for
+  a mode that is no service, `unknown` when stale.
+- `label`: the exact banner text in quotes. A quote, backslash or control
+  character in a file-defined banner is shown as `?`. With `mode=nintendo`
+  it is always `label=""`: no text is on screen. Read `mode` and `service`
+  to tell Nintendo (`nintendo`, `nintendo`) from a stale block (`unknown`,
+  `unknown`), whose label is empty too.
+
+After an open fails and SSC returns the route to Nintendo, the cause is
+painted for three seconds from the first paint with Nintendo back in charge
+(`mode=switch_failed`, `service=none`, the cause as `label`). Then nothing
+is painted (`mode=nintendo`, `service=nintendo`, `label=""`) and `observation`
+has gone up by one. A reader that polls later finds the failure in
+`ssc.net/1`: `cause` and `cause.gen` keep it until the next cause. A switch
+that was refused before the route moved keeps its text until the next L3.
+
+## ssc.net/1 (schema id 17)
+
+What SSC decided about the network path (Operator Ruling 168). Published
+when any value differs from the last published block, at most every 250 ms.
+The longest possible block is 1722 bytes (every counter at the largest u64, the
+longest names), so this block has its own cap of 1728 bytes; `ssc.mode/1` keeps
+512. A block that would not fit is not published (never cut); the room worker
+counts it and logs the first one.
+
+Counters are decimal u64 counts since boot and are never reset. Values are
+read one by one, so a block may show a visit change one publish before its
+generation or the other way round. The only variable text is the service
+token. No account data, address, port, code, id or name is ever published.
+
+- `focus`: the same as `visit`.
+- `service`: the token of the service the route names (`ServiceId::token`,
+  built-in or file row), or `none`.
+- `route`: how that service's traffic leaves: `native` is the title's own
+  stack (Nintendo), `relay` is SSC's relay and forwarder, `none` when no
+  service holds the route.
+- `visit`: the newest decision about a visit, see the list below.
+- `visit.gen`: goes up by one on every change of `visit`.
+- `cause`: the last close or refusal cause (the `Cause` variant in snake_case);
+  `none` before any, `unknown` for a failure with no known cause (the banner
+  says "Switch failed"). It stays until the next cause.
+- `cause.gen`: goes up by one each time a cause is set, also to the same one.
+- `close.kind`: the `io::ErrorKind` of the last visit close, from the fixed
+  list; anything else is `other`; `none` before the first close.
+- `fwd.delivered`, `fwd.retried`: datagrams the forwarder handed to the relay,
+  and retry attempts, native to relay.
+- `fwd.drop.not_ready`, `fwd.drop.inactive`, `fwd.drop.no_slot`,
+  `fwd.drop.no_ticket`, `fwd.drop.registry`, `fwd.drop.foreign`,
+  `fwd.drop.denied`, `fwd.drop.expired`: datagrams the forwarder gave up, by
+  reason (`expired` is a datagram dropped after 16 retries). The reason
+  `Poisoned` of the same forwarder has no key.
+- `fwd.send_error`: hard errors from the relay send, the path that ends the
+  visit. `fwd.send_error.kind`: the kind of the last one, same list as
+  `close.kind`, `none` before the first.
+- `peers`: the size of the peer set the relay last published (0 when the
+  visit ends; at most 255).
+- `park`: the park of the previous service, see the list below.
+- `worker`: the title's network worker: `removed` after SSC's own removal call
+  returned, `present` at boot and again at the next native Online entry.
+  `worker.removed` counts SSC's removal calls. `worker.rebuilt` is always 0:
+  no existing observation sees the worker come back.
+- `dlv.delivered`, `dlv.retried`: datagrams from the relay handed to the
+  game's socket, and retry attempts, relay to native (added 2026-12-19).
+- `dlv.drop.not_ready`, `dlv.drop.poisoned`, `dlv.drop.inactive`,
+  `dlv.drop.no_slot`, `dlv.drop.no_ticket`, `dlv.drop.registry`,
+  `dlv.drop.pack`, `dlv.drop.write`, `dlv.drop.stale`, `dlv.drop.expired`,
+  `dlv.drop.foreign`, `dlv.drop.denied`: relay datagrams that were not handed
+  over, by reason. `inactive` is a datagram not addressed to the visit's
+  published address, `no_slot` one for a port no socket of the visit is bound
+  on, `stale` one of an earlier visit.
+- `dlv.miss.frame`: relay DATA frames the visit's check did not accept (not
+  from the admitting relay, another wire version, not addressed to this seat,
+  or a source outside the relay's net). `dlv.miss.scope`: accepted datagrams
+  that arrived while the native scope was not this visit.
+- `dlv.full.small`, `dlv.full.medium`, `dlv.full.large`: accepted datagrams
+  dropped because the queue to the editor thread had no free slot, by the
+  size class of the datagram (up to 128 bytes, up to 1472, larger).
+- `hook.errno.11`, `hook.errno.13`, `hook.errno.90`, `hook.errno.107`,
+  `hook.errno.other`: sends the game's send hook refused itself, by the errno
+  it gave the game: 11 SSC's state was busy, 13 a destination outside the
+  relay's net or port 0, 90 a datagram too large, 107 the visit not active.
+  An error of the underlying send is not counted here.
+
+Visits: `requested` is an L3 switch request taken, `admitted` is the service
+admitting the visit (it publishes ready), `entered` is the native Online entry
+(for stock Nintendo, the Online decision), `parked` is the park of the
+visit completing, `closed` is the visit's entry ended.
+
+Park: `requested` (park asked for), `running` (manager captured, or transport
+cut and empty), `drained` (parked, with or without the worker left),
+`left` (idle claimed), `failed` and `recovering` (a retirement failed and is
+being recovered), `none`.
+
+## Fixed values
+
+Each line is one list the encoder can emit; a host test keeps these lines and
+the encoder equal.
+
+```
+visit: none requested admitted entered parked closed
+route: none native relay
+park: none requested running drained left failed recovering
+worker: present removed
+cause: none unknown no_account login_failed unreachable sign_in_busy account_storage sign_in_unavailable no_ticket not_set_up save_missing save_invalid open_failed save_restoring eden_nso records service_closed online_closing unavailable ownership busy left_main still_open timed_out park_timed_out open_timed_out resume mods_differ
+kind: none other interrupted invalid_input invalid_data timed_out would_block write_zero connection_reset connection_aborted not_connected broken_pipe unexpected_eof permission_denied not_found connection_refused addr_not_available already_exists unsupported
+```

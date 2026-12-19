@@ -11,6 +11,7 @@ static OWNER: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static EXITING: AtomicU64 = AtomicU64::new(0);
+pub(super) static OFFICIAL_DEPARTURE: crate::closing::OfficialDeparture = crate::closing::OfficialDeparture::new();
 static RELEASE_TICK: AtomicU64 = AtomicU64::new(0);
 // A successor cannot own this shutdown window. It ends even if the next
 // destination is offline, when the native parent release returns.
@@ -18,6 +19,14 @@ pub(super) fn closing_window(visit: NonZeroU64) -> bool {
     let now=unsafe { skyline::nn::os::GetSystemTick() } as u64;
     crate::closing::window_open(EXITING.load(Acquire),visit.get(),RELEASE_TICK.load(Acquire),now)
 }
+pub(super) fn take_official_departure(epoch: u64) -> bool {
+    let now = unsafe { skyline::nn::os::GetSystemTick() } as u64;
+    OFFICIAL_DEPARTURE.take(epoch, RELEASE_TICK.load(Acquire), now)
+}
+// Worker reserves the next epoch only across the confirmed Local Wireless
+// entry, while the parent still holds native Initialize for relay admission.
+static NEXT_ADMISSION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(super) fn reserve_account(id: std::num::NonZeroU32) { NEXT_ADMISSION.store(id.get(), Release); }
 static ROOM: AtomicU64 = AtomicU64::new(0);
 const TABLE: usize = 0x50b7e78;
 const INITIALIZE: usize = 0x23309d0;
@@ -27,7 +36,19 @@ const WINDOW: [usize;8] = [
 ];
 
 pub(super) fn room_visit() -> Option<NonZeroU64> { NonZeroU64::new(ROOM.load(Acquire)) }
-pub(super) fn bind(visit: NonZeroU64) { ROOM.store(visit.get(),Release); }
+pub(super) fn account_visit() -> Option<crate::https::Visit> {
+    let scene = room_visit()?;
+    if !MODE.permits(Some(scene)) {
+        return None;
+    }
+    Some(crate::https::Visit {
+        scene,
+        admission: NonZeroU64::new(u64::from(if super::editor::awaiting_admission(scene) && NEXT_ADMISSION.load(Acquire) != 0 {
+            NEXT_ADMISSION.load(Acquire)
+        } else { super::ADMISSION.epoch() }))?,
+    })
+}
+pub(super) fn bind(visit: NonZeroU64) { NEXT_ADMISSION.store(0,Release); ROOM.store(visit.get(),Release); }
 pub(super) fn clear() { ROOM.store(0,Release); }
 pub(super) fn active() -> bool { MODE.permits(room_visit()) }
 
@@ -36,6 +57,7 @@ unsafe extern "C" fn enter(scene: usize, context: usize) {
     let original:unsafe extern "C" fn(usize, usize)=unsafe{std::mem::transmute(base+INITIALIZE)};
     if INSTALLED.load(Acquire) && scene!=0 && scene.is_multiple_of(8)
         && unsafe{(scene as *const usize).read()}==base+TABLE {
+        OFFICIAL_DEPARTURE.revoke();
         OWNER.store(scene,Release);
         MODE.enter();
         if let Some(visit) = MODE.visit() { super::editor::entered_local(visit); }
@@ -49,6 +71,7 @@ unsafe extern "C" fn exit(scene: usize) {
         let visit=MODE.visit();
         RELEASE_TICK.store(unsafe { skyline::nn::os::GetSystemTick() } as u64,Release);
         EXITING.store(visit.map_or(0,NonZeroU64::get),Release);
+        if visit.is_some() { OFFICIAL_DEPARTURE.parent_exit(u64::from(super::ADMISSION.epoch())); }
         MODE.exit();
         super::game::release_scene();
     }
@@ -65,24 +88,33 @@ pub(super) fn main_menu() -> bool { IN_MAIN.load(Acquire) }
 // the vtable. x20 is the parent and x19 is its native scene context.
 #[skyline::hook(offset=0x22def08,inline)]
 unsafe fn eden_connect_parent_entry(ctx:&skyline::hooks::InlineCtx) {
-    if !super::editor::pending_transition() {return;}
+    let pending = super::editor::pending_transition();
+    let departing = OFFICIAL_DEPARTURE.departing();
+    if !pending && !departing {return;}
     let scene=ctx.registers[20].x() as usize;
     let base=BASE.load(Acquire);
     let table=unsafe{(scene as *const usize).read()};
-    if table!=base+MAIN_TABLE && table!=base+TABLE {
+    if departing && table != base + MAIN_TABLE { OFFICIAL_DEPARTURE.revoke(); }
+    if pending && table!=base+MAIN_TABLE && table!=base+TABLE {
         super::editor::close();
     }
 }
 
 #[skyline::hook(offset=0x2363750,inline)]
 unsafe fn eden_connect_main_enter(_: &skyline::hooks::InlineCtx) {
+    let sequence = unsafe { ((BASE.load(Acquire) + 0x53050f0) as *const u32).read_volatile() };
+    super::quickplay::main_transition(sequence);
     IN_MAIN.store(true,Release);
 }
 
 #[skyline::hook(offset=0x2363d50,inline)]
 unsafe fn eden_connect_main_exit(_: &skyline::hooks::InlineCtx) {
+    OFFICIAL_DEPARTURE.revoke();
+    let sequence = unsafe { ((BASE.load(Acquire) + 0x53050f0) as *const u32).read_volatile() };
+    super::quickplay::main_transition(sequence);
     if super::editor::command_pending(){super::editor::close();}
     IN_MAIN.store(false,Release);
+    super::dashboard::retire_service_button();
     super::dashboard::clear_main_row();
 }
 

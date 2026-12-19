@@ -1,10 +1,46 @@
 //! A keyboard field keeps the same form request until the applet returns
 //! and the controller that dismissed it is released.
+pub(crate) mod main_online;
+
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
+
+#[derive(Clone,Copy,PartialEq,Eq,Default)]
+pub(crate) enum Page { #[default] Native, Button, Menu, Join, Host, Private, PrivateHost, PrivateJoin, Official, Account, Returning, Departing, SoloSettings }
+
+impl Page {
+    pub(crate) fn has_keyboard(self) -> bool {
+        matches!(self, Self::Join | Self::Host | Self::Account | Self::PrivateJoin | Self::PrivateHost | Self::Official | Self::SoloSettings)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
-pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit }
+pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, SignIn, SignOut, FewerSeats, MoreSeats, OfficialForm, Region, OpenSmashMenu=40, InternalOnline, NextService, SoloSettings=48, SoloService, SoloPrivacy, SoloSave }
+
+pub(crate) const SOLO_ACTIONS: [Action; 5] = [
+    Action::SoloService, Action::Region, Action::SoloPrivacy, Action::Password, Action::SoloSave,
+];
+
+pub(crate) const ACCOUNT_ACTIONS: [Action; 4] = [Action::SignIn, Action::SignOut, Action::Email, Action::AccountPassword];
+
+pub(crate) const PRIVATE_ACTIONS: [Action; 4] = [
+    Action::PrivateJoin, Action::PrivateHost, Action::OfficialForm, Action::SoloSettings,
+];
+
+pub(crate) const ROOM_FIELDS: [Action; 5] = [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit];
+
+/// Longest first line is a 15-byte IPv4 address; the second line fits
+/// the same two-line pane for all seven possible seat counts.
+pub(crate) fn host_seat_label(ip: &str, seats: crate::model::RoomSeats) -> [u8; 32] {
+    let mut label = [0; 32];
+    let address = if ip.is_empty() { "LAN IP unknown" } else { ip };
+    let (first, second) = label.split_at_mut(address.len());
+    first.copy_from_slice(address.as_bytes());
+    let mut suffix = *b"\nRoom seats: 0";
+    *suffix.last_mut().unwrap() = b'0' + seats.get();
+    second[..suffix.len()].copy_from_slice(&suffix);
+    label
+}
 
 const APPLET: u64 = 1 << 8;
 const RELEASE: u64 = 1 << 9;
@@ -14,9 +50,14 @@ impl FormRequests {
     pub(crate) const fn new() -> Self { Self(AtomicU64::new(0)) }
 
     pub(crate) fn post(&self, visit: u32, action: Action) -> bool {
-        let field = matches!(action, Action::Address | Action::Port | Action::Password);
+        let field = matches!(action, Action::Address | Action::Port | Action::Password | Action::Email | Action::AccountPassword);
         let word = (u64::from(visit) << 32) | if field { APPLET } else { 0 } | action as u64;
         self.0.compare_exchange(0, word, AcqRel, Relaxed).is_ok()
+    }
+
+    pub(crate) fn withdraw(&self, visit: u32, action: Action) {
+        let word = (u64::from(visit) << 32) | action as u64;
+        let _ = self.0.compare_exchange(word, 0, AcqRel, Relaxed);
     }
 
     pub(crate) fn take(&self) -> Option<(u32, u8)> {
@@ -26,6 +67,19 @@ impl FormRequests {
         let next = if word & APPLET != 0 { word & !0xff } else { 0 };
         self.0.compare_exchange(word, next, AcqRel, Relaxed).ok()?;
         Some(((word >> 32) as u32, action))
+    }
+
+    /// The editor's next request. While a private save is returning the
+    /// editor takes nothing, with one exception: when the old visit still
+    /// owns native at Main, only another L3 can resume the park that releases
+    /// it, so that one request passes. Every other kind stays queued.
+    pub(crate) fn take_next(&self, returning: bool, can_resume_park: bool, at_main: bool) -> Option<(u32, u8)> {
+        if !returning { return self.take(); }
+        if !can_resume_park || !at_main { return None; }
+        let word = self.0.load(Acquire);
+        if word & 0xffff_ffff != Action::NextService as u64 { return None; }
+        self.0.compare_exchange(word, 0, AcqRel, Relaxed).ok()?;
+        Some(((word >> 32) as u32, Action::NextService as u8))
     }
 
     pub(crate) fn finished(&self, visit: u32) {
@@ -47,9 +101,153 @@ mod tests {
     use super::*;
 
     #[test]
+    fn withdrawal_only_removes_that_switch_message() {
+        let q = FormRequests::new();
+        assert!(q.post(7, Action::NextService));
+        q.withdraw(6, Action::NextService);
+        assert_eq!(q.take(), Some((7, Action::NextService as u8)));
+        assert!(q.post(8, Action::NextService));
+        q.withdraw(8, Action::NextService);
+        assert!(q.post(9, Action::Submit));
+        q.withdraw(9, Action::NextService);
+        assert_eq!(q.take(), Some((9, Action::Submit as u8)));
+    }
+
+    const KINDS: [Action; 25] = [
+        Action::JoinForm, Action::HostForm, Action::Address, Action::Port, Action::Password,
+        Action::Submit, Action::Players, Action::AccountForm, Action::Email, Action::AccountPassword,
+        Action::PrivateJoin, Action::PrivateHost, Action::SignIn, Action::SignOut, Action::FewerSeats,
+        Action::MoreSeats, Action::OfficialForm, Action::Region, Action::OpenSmashMenu,
+        Action::InternalOnline, Action::NextService, Action::SoloSettings, Action::SoloService,
+        Action::SoloPrivacy, Action::SoloSave,
+    ];
+
+    #[test]
+    fn a_returning_save_with_native_still_owned_at_main_takes_only_the_next_l3() {
+        // The stuck state: save returning, old visit owns native, at Main.
+        let q = FormRequests::new();
+        assert!(q.post(7, Action::NextService));
+        assert_eq!(q.take_next(true, true, true), Some((7, Action::NextService as u8)));
+        assert_eq!(q.take(), None);
+        // The request a failed switch leaves behind can be claimed again.
+        use crate::relay::quickplay::service::switching::{Deadline, Request};
+        let (clock, mut request) = (Deadline::new(), Request::new());
+        let first = request.start(3, 100, &clock).unwrap();
+        assert!(request.claim(first, 3) && request.refuse(first, &clock));
+        let again = request.start(3, 200, &clock).unwrap();
+        assert!(again != first && request.claim(again, 3) && request.working(again));
+    }
+
+    #[test]
+    fn no_other_request_passes_a_returning_save() {
+        for action in KINDS.into_iter().filter(|a| *a != Action::NextService) {
+            let q = FormRequests::new();
+            assert!(q.post(7, action));
+            assert_eq!(q.take_next(true, true, true), None);
+            // It stays queued for the pass after the restore.
+            assert_eq!(q.take_next(false, true, true), Some((7, action as u8)));
+        }
+        // A keyboard field waiting on its applet or on the button release.
+        let q = FormRequests::new();
+        assert!(q.post(7, Action::Password));
+        assert_eq!(q.take(), Some((7, Action::Password as u8)));
+        assert_eq!(q.take_next(true, true, true), None);
+        q.finished(7);
+        assert_eq!(q.take_next(true, true, true), None);
+    }
+
+    #[test]
+    fn nothing_passes_a_returning_save_without_native_or_away_from_main() {
+        for (native_owned, at_main) in [(false, true), (true, false), (false, false)] {
+            for action in KINDS {
+                let q = FormRequests::new();
+                assert!(q.post(7, action));
+                assert_eq!(q.take_next(true, native_owned, at_main), None);
+                assert_eq!(q.take(), Some((7, action as u8)));
+            }
+        }
+        // Without a returning save the editor takes requests as before.
+        for (native_owned, at_main) in [(false, false), (true, false), (false, true), (true, true)] {
+            let q = FormRequests::new();
+            assert!(q.post(7, Action::Submit));
+            assert_eq!(q.take_next(false, native_owned, at_main), Some((7, Action::Submit as u8)));
+        }
+    }
+
+    #[test]
+    fn host_ip_and_seats_share_one_pane() {
+        for (ip, first) in [("255.255.255.255", "255.255.255.255"), ("", "LAN IP unknown")] {
+            for n in 2..=8 {
+                let label = host_seat_label(ip, crate::model::RoomSeats::new(n).unwrap());
+                let (text, padding) = label.split_at(first.len() + "\nRoom seats: 8".len());
+                assert_eq!(text, format!("{first}\nRoom seats: {n}").as_bytes());
+                assert!(padding.iter().all(|&b| b == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn account_menu_sign_in_and_out() {
+        assert!(matches!(ACCOUNT_ACTIONS, [Action::SignIn,Action::SignOut,Action::Email,Action::AccountPassword]));
+        let requests=FormRequests::new();
+        for action in ACCOUNT_ACTIONS[..2].iter().copied() {
+            assert!(requests.post(1,action));
+            assert_eq!(requests.take(),Some((1,action as u8)));
+            assert!(!requests.keyboard_owns_input(0));
+        }
+    }
+    #[test]
+    fn official_rooms_has_a_separate_region_and_keyboard_entry() {
+        assert!(matches!(PRIVATE_ACTIONS, [Action::PrivateJoin, Action::PrivateHost, Action::OfficialForm, Action::SoloSettings]));
+        assert!(Page::Official.has_keyboard());
+        let requests = FormRequests::new();
+        assert!(requests.post(2, Action::Region));
+        assert_eq!(requests.take(), Some((2, Action::Region as u8)));
+    }
+
+    #[test]
+    fn one_service_switch_request_stays_with_its_originating_menu_generation() {
+        let requests = FormRequests::new();
+        assert!(requests.post(7, Action::NextService));
+        assert!(!requests.post(7, Action::NextService));
+        assert!(!requests.post(8, Action::NextService));
+        assert_eq!(requests.take(), Some((7, Action::NextService as u8)));
+        assert_eq!(requests.take(), None);
+        assert!(!requests.keyboard_owns_input(0));
+    }
+
+    #[test]
+    fn dashboard_actions() {
+        assert!(matches!(ROOM_FIELDS, [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit]));
+        let requests = FormRequests::new();
+        for action in [Action::AccountForm, Action::Players, Action::JoinForm, Action::HostForm, Action::PrivateJoin, Action::PrivateHost, Action::OpenSmashMenu, Action::InternalOnline] {
+            assert!(requests.post(2,action));
+            assert_eq!(requests.take(),Some((2,action as u8)));
+        }
+    }
+    #[test]
+    fn every_keyboard_form_keeps_the_applet_and_release_edges() {
+        let requests = FormRequests::new();
+        for page in [Page::Join, Page::Host, Page::PrivateJoin, Page::PrivateHost, Page::Account] {
+            let field = if page == Page::Account { Action::AccountPassword } else { Action::Port };
+            assert!(requests.post(4, field));
+            assert_eq!(requests.take(), Some((4, field as u8)));
+            assert!(page.has_keyboard() && requests.keyboard_owns_input(2));
+            requests.finished(4);
+            assert!(page.has_keyboard() && requests.keyboard_owns_input(2));
+            assert!(requests.keyboard_owns_input(0));
+            assert!(!requests.keyboard_owns_input(1));
+        }
+        for page in [Page::Native, Page::Button, Page::Menu, Page::Private,
+                     Page::Returning, Page::Departing] {
+            assert!(!page.has_keyboard());
+        }
+    }
+
+    #[test]
     fn backspacing_and_dismissing_cannot_navigate_the_form_beneath_the_keyboard() {
         let requests = FormRequests::new();
-        for field in [Action::Address, Action::Port, Action::Password] {
+        for field in [Action::Address, Action::Port, Action::Password, Action::Email, Action::AccountPassword] {
             assert!(requests.post(7, field));
             assert!(requests.keyboard_owns_input(1));
             assert_eq!(requests.take(), Some((7, field as u8)));
@@ -65,10 +263,31 @@ mod tests {
             assert!(requests.keyboard_owns_input(0));
             assert!(!requests.keyboard_owns_input(1));
         }
-        for action in [Action::JoinForm, Action::HostForm, Action::Submit] {
+        for action in [Action::JoinForm, Action::HostForm, Action::Submit, Action::SignIn, Action::FewerSeats, Action::MoreSeats] {
             assert!(requests.post(7, action));
             assert!(!requests.keyboard_owns_input(1));
             assert_eq!(requests.take(), Some((7, action as u8)));
         }
+    }
+}
+
+#[cfg(test)]
+mod solo_tests {
+    use super::*;
+
+    #[test]
+    fn solo_settings_reuses_the_form_keyboard_and_separate_mode_and_save_actions() {
+        assert!(Page::SoloSettings.has_keyboard());
+        assert!(PRIVATE_ACTIONS == [Action::PrivateJoin, Action::PrivateHost, Action::OfficialForm, Action::SoloSettings]);
+        assert!(SOLO_ACTIONS == [Action::SoloService, Action::Region, Action::SoloPrivacy, Action::Password, Action::SoloSave]);
+        let requests = FormRequests::new();
+        assert!(requests.post(1, Action::SoloSettings));
+        assert!(requests.take() == Some((1, Action::SoloSettings as u8)));
+        assert!(requests.post(1, SOLO_ACTIONS[3]));
+        assert!(requests.keyboard_owns_input(1));
+        assert!(requests.take() == Some((1, Action::Password as u8)));
+        requests.finished(1);
+        assert!(requests.keyboard_owns_input(0));
+        assert!(!requests.keyboard_owns_input(0));
     }
 }

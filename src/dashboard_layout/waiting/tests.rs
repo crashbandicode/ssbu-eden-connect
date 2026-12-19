@@ -15,14 +15,20 @@ fn section(bytes: &mut Vec<u8>, tag: &[u8; 4], name: &[u8], len: usize) -> usize
 }
 
 // Synthetic little-endian FLYT/SARC, with the layout beyond the shader and an adjacent help layout.
-fn fixture() -> Vec<u8> {
+fn fixture() -> Vec<u8> { fixture_for(false) }
+
+fn fixture_for(main: bool) -> Vec<u8> {
     let mut l = b"FLYT\xff\xfe\x14\0\0\0\0\x09\0\0\0\0\x04\0\0\0".to_vec();
     section(&mut l, b"pan1", b"RootPane", 84);
     section(&mut l, b"pas1", b"", 8);
-    let text = section(&mut l, b"txt1", b"set_txt_status", 176);
+    let text = section(&mut l, b"txt1", if main { b"txt_off" } else { b"set_txt_status" }, 176);
     set32(&mut l, text + 100, 168);
     l[text + 84] = 2;
     l[text + 86] = 2;
+    if main {
+        l[text + 44..text + 48].copy_from_slice(&15.0f32.to_le_bytes());
+        l[text + 48..text + 52].copy_from_slice(&(-50.0f32).to_le_bytes());
+    }
     section(&mut l, b"pae1", b"", 8);
     let len = l.len();
     set32(&mut l, 12, len);
@@ -33,9 +39,9 @@ fn fixture() -> Vec<u8> {
     let mut string = 88;
     // Hash-directory order is independent of data order.
     let mut members = [
-        ("blyt/info_waiting.bflyt", 832, 832 + len),
+        (if main { "blyt/main_menu_btn3_00.bflyt" } else { "blyt/info_waiting.bflyt" }, 832, 832 + len),
         ("bgsh/__ArchiveShader.bnsh", 736, 800),
-        ("blyt/com_btn_keyhelp_00.bflyt", 832 + len, 832 + len + 20),
+        (if main { "anim/p2_online_top_btn3_06_BlinkOff.bflan" } else { "blyt/com_btn_keyhelp_00.bflyt" }, 832 + len, 832 + len + 20),
     ];
     let hash = |s: &str| s.bytes().fold(0u32, |a, b| a.wrapping_mul(101).wrapping_add(b.into()));
     members.sort_by_key(|(n, _, _)| hash(n));
@@ -51,6 +57,7 @@ fn fixture() -> Vec<u8> {
     a[512 + 832..512 + 832 + len].copy_from_slice(&l);
     let help = 512 + 832 + len;
     a[help..help + 20].copy_from_slice(b"FLYT\xff\xfe\x14\0\0\0\0\x09\x14\0\0\0\0\0\0\0");
+    if main { a[help..help + 4].copy_from_slice(b"FLAN"); }
     a
 }
 
@@ -150,4 +157,83 @@ fn template_name_must_be_unique_across_pane_classes() {
     set32(&mut a, help_node + 8, help.start + n);
     set32(&mut a, help_node + 12, help.end + n);
     must_decline(a);
+}
+
+#[test]
+fn main_card_gets_one_hidden_label_without_changing_its_original_caption_or_animation() {
+    use super::super::add_mode_banner;
+    let mut archive = fixture_for(true);
+    let edit = super::main_button(&archive).unwrap();
+    let at = edit.data + edit.layout.start;
+    let caption = archive[at + edit.source..at + edit.source + 176].to_vec();
+    let (node, old, dest) = edit.move_help.unwrap();
+    let animation = archive[edit.data + old.start..edit.data + old.end].to_vec();
+    assert!(add_mode_banner(&mut archive));
+    assert_eq!(edit.source, edit.insert);
+    let caption_start = at + edit.source + super::LOCAL_TEXT;
+    assert_eq!(&archive[caption_start..caption_start + caption.len()], caption);
+    assert_eq!(&archive[edit.data + dest..edit.data + dest + animation.len()], animation);
+    assert_eq!(u32le(&archive, node + 8), Some(dest));
+    assert_eq!(archive[at + edit.insert + 8] & 1, 0);
+    assert_eq!(archive[at + edit.insert + 10], 255);
+    let property = |relative| {
+        let start = at + edit.insert + relative;
+        f32::from_le_bytes(archive[start..start + 4].try_into().unwrap())
+    };
+    assert_eq!((property(44), property(48)), (249.0, 70.0));
+    assert_eq!((property(76), property(80)), (300.0, 42.0));
+    assert_eq!((property(112), property(116)), (21.0, 26.0));
+    let start = at + edit.insert + 84;
+    let text_bytes = usize::from(u16::from_le_bytes(archive[start..start + 2].try_into().unwrap()));
+    for service in &crate::relay::quickplay::service::SERVICES {
+        assert!((service.id.banner().encode_utf16().count() + 1) * 2 <= text_bytes);
+    }
+    assert_eq!(&archive[at + edit.insert + 12..at + edit.insert + 24], b"eden_status\0");
+    assert!(!add_mode_banner(&mut archive));
+    assert!(!add_mode_banner(&mut fixture()));
+}
+
+#[test]
+fn online_banner_describes_the_published_mode() {
+    use crate::dashboard_layout::BannerMode::*;
+    assert_eq!(Nintendo.label(), "");
+    assert_eq!(Private("OpenSmash Online").label(), "OpenSmash Online");
+    assert_eq!(Private("Private fixture").label(), "Private fixture");
+    assert_eq!(Pending.label(), "Parking and switching...");
+    assert_eq!(Refused.label(), "Switch failed");
+    assert_eq!(RestartForSwitch.label(), "Restart Smash, then L3");
+    assert_eq!(Cause("Login failed").label(), "Login failed");
+}
+
+#[test]
+fn nintendo_hides_the_banner_pane_and_every_other_mode_paints_its_text() {
+    use crate::dashboard_layout::{BannerMode::{self, *}, BANNER_BYTES};
+    use crate::relay::quickplay::service::{switching, SERVICES};
+    let mut buffer = [0; BANNER_BYTES];
+    assert_eq!(Nintendo.painted(&mut buffer), None);
+    assert_eq!(Nintendo.text(&mut buffer), "");
+    let shown: [(BannerMode, &str); 6] = [
+        (Private("Mock OpenSmash Online"), "Mock OpenSmash Online"),
+        (Private("Eden NSO"), "Eden NSO"),
+        (Pending, "Parking and switching..."),
+        (Refused, "Switch failed"),
+        (RestartForSwitch, "Restart Smash, then L3"),
+        (RecoveryClosed, "Save recovery failed"),
+    ];
+    for (mode, text) in shown {
+        assert_eq!(mode.painted(&mut buffer), Some(text));
+    }
+    // Every private built-in row is painted by its own banner.
+    for service in SERVICES.iter().filter(|service| service.private && !service.id.is_file_row()) {
+        assert_eq!(Private(service.id.banner()).painted(&mut buffer), Some(service.id.banner()));
+    }
+    // Every cause, on a built-in row and on a file row, is painted.
+    for cause in switching::Cause::ALL {
+        assert_eq!(cause.banner(None).painted(&mut buffer), Some(cause.label()));
+        assert!(cause.banner(Some("lab")).painted(&mut buffer).is_some_and(|text| !text.is_empty()), "{cause:?}");
+    }
+    // A latched refusal keeps its text for as long as it is latched.
+    assert_eq!(switching::Cause::refused_banner(Some(switching::Cause::Busy), None, false).painted(&mut buffer),
+               Some("Switch busy, retry"));
+    assert_eq!(switching::Cause::refused_banner(None, None, false).painted(&mut buffer), Some("Switch failed"));
 }

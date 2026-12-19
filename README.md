@@ -1,53 +1,80 @@
-# Eden Connect
+# Smash Switch Connect
 
-Play Smash Ultimate with stock Eden players from a Switch through **Local Wireless**. Ordinary Local Wireless and online play keep their native connections.
+**v0.2.0 pre-release.** Play Smash Ultimate through Local Wireless with Eden or OpenSmash v0.5.9. These plugin captures are from Eden. Switch hardware verification is pending.
 
-## Install
+| Start here | Eden capture |
+| --- | --- |
+| At Main, press **ZR**, highlight **Local Wireless**, press **Left**, then **A**. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/6a098b8fb873a5f1e03ef12eb8ebb36756f413e0" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v020-dashboard.mp4) |
 
-With Smash **13.0.5**, Skyline and ARCropolis installed, close Smash and copy the [v0.1.1 pre-release NRO](https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/releases/download/v0.1.1/libssbu_eden_connect.nro) to this SD path.
-
-```text
-atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libssbu_eden_connect.nro
-```
+**Upgrading from Eden Connect?** Close Smash, delete `libssbu_eden_connect.nro`, then install `libsmash_switch_connect.nro`. Your last join address, join port and host port carry over.
 
 ## Connect
 
-Set up hosting first. Passwords accept up to 32 characters.
+| Choose a connection | Eden capture |
+| --- | --- |
+| **Join Eden room / Host Eden room** — Set **Players** to **Eden** for current Eden, or **OpenSmash** for the v0.5.9 Eden-compatible room client. Everyone must use the same profile. [Eden walkthrough](docs/EDEN-ROOMS.md) | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/fa481ad6cdb8a1895226b2e9b05679aceca6dfba" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v020-profiles.mp4) |
+| **OpenSmash → Join private host** — On PC, choose **Host**, then create a Local Wireless room. Enter the PC’s IPv4 and port (default **39420**) on the plugin. Request the room in Smash. The PC host approves. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/20e6b9445e4fd02acd777842f6c7059ffedd0ed5" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v020-private-join.mp4)<br><details><summary>OpenSmash PC host result</summary><img src="docs/media/opensmash-pc-host-result.jpg" alt="Mario first, Meta Knight second"></details> |
+| **OpenSmash → Host for OpenSmash** — Choose a port and create a Local Wireless room. On PC, choose **Join**, enter the host address and port, then request the room in Smash. Approve the challenger. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/20bda896522eb1afe3609760528ee64f91ce75ce" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v020-private-host.mp4)<br><details><summary>OpenSmash PC guest result</summary><img src="docs/media/opensmash-pc-guest-result.jpg" alt="Simon first, Link second"></details> |
+| **Account** — Enter an email and masked password with the native keyboards or supply the file below. v0.2.0 does not sign in to anything. Private rooms need no account. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/c4c19d241a2c0963f6732cf2df2a55e8ded73be0" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v020-account.mp4) |
 
-| Step | What to do | Watch |
-| --- | --- | --- |
-| **Open Eden Connect** | On Switch, press **ZR** at Main. Highlight **Local Wireless**, press **Left**, then **A**. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/5174ffa9471c7b56c9c185061e35f6531268f6f8" autoplay muted loop playsinline controls></video><br>[Eden capture](docs/media/open-eden-connect.mp4) |
-| **Switch joins** | Choose **Join a room**. Enter the Eden host’s IPv4, UDP port and password. Select **Join**, then request the host’s lobby in the Rooms List. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/c86acf7473a4988b903c89c7a235cd2227584988" autoplay muted loop playsinline controls></video><br>[Eden capture and Switch](docs/media/join-eden-room.mp4) |
-| **Eden hosts** | First choose **Multiplayer → Create Room** and set a password. In Smash, choose **Local Wireless → Create a Room**. Accept the challenger with **OK**. | ![Eden Create Room window](docs/media/create-dialog.png)<br><video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/49c6c55ff0b8f7b14e5faf7f36acc263393ef980" autoplay muted loop playsinline controls></video><br>[Eden host](docs/media/eden-approve.mp4) |
-| **Switch hosts** | Choose **Host a room**. Set the port and password, then select **Host**. Share **Tell guests** and the password. Choose **Create a Room** in Smash. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/8e94cb314a4f8e430fc6f590ca70c05c659b7757" autoplay muted loop playsinline controls></video><br>[Eden capture](docs/media/host-on-switch.mp4) |
-| **Eden joins** | Choose **Multiplayer → Direct Connect to Room**. Enter the host’s exact address, port and password. Open Smash’s **Local Wireless** and request entry. | ![Eden Direct Connect window with example values](docs/media/direct-dialog.png)<br><video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/ebd4f8a4ee07cd7aa78c9385064a514a17e2e3ab" autoplay muted loop playsinline controls></video><br>[Eden guest and Switch](docs/media/eden-request.mp4) |
-| **Wrong password** | Press **B** once. Reopen Join and enter the password again. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/6856ce5e2324554820c4046abb147638a281451b" autoplay muted loop playsinline controls></video><br>[Eden capture](docs/media/wrong-password.mp4) |
-| **Host left** | Choose **Close** on the communication error to return to Main. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/8537c851a79271a2a8c849da06ff9dee00cc3ef1" autoplay muted loop playsinline controls></video><br>[Eden capture](docs/media/host-left-room.mp4) |
-| **Public IP unavailable** | Hosting still works. Share the address yourself. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/4b608b6e3af25cf0ea517a9a3b80896fc7956306" autoplay muted loop playsinline controls></video><br>[Eden capture](docs/media/public-ip-unavailable.mp4) |
-
-*December 13, 2026. Eden keyboards and status use v0.1.1 (`f7710e2f`). Switch footage uses v0.1.0 (`2aa57f44`). Addresses are examples.*
+*Eden captures from `17dd7147`, December 14, 2026. PC result stills are from OpenSmash v0.5.9.*
 
 <details>
-<summary>Network limits</summary>
+<summary>Install, upgrade or remove</summary>
 
-For internet play, forward the selected **UDP** port to the host’s LAN address. Carrier-grade NAT can prevent inbound hosting. On LAN, use the Host form’s console IP. Hosting asks Cloudflare STUN (`stun.cloudflare.com:3478`) for the public IPv4, with Google (`stun.l.google.com:19302`) as fallback.
+Use Smash Ultimate **13.0.5**, Skyline and ARCropolis. With the game closed, install the new NRO at this path.
+
+```text
+atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libsmash_switch_connect.nro
+```
+
+If the old canonical NRO is still installed, the old plugin remains active. Delete it and restart. Keep the original settings folder for a downgrade. To uninstall, close Smash and delete the new NRO.
 
 </details>
 
 <details>
-<summary>Passwords, starting a match and removal</summary>
+<summary>Private rooms, ports and supported players</summary>
 
-The keyboard masks passwords. Join remembers the last successful address and port. Host remembers its port separately. Once both fighters are ready, the host starts with **L+R**. Use Smash’s room exit controls to leave. To uninstall, close Smash and delete the NRO.
+Use the default PC namespace `smash`. A private host has eight places including the host. Use the host’s LAN address on the same network. For internet play, share a reachable IPv4 and forward the chosen UDP port. Carrier-grade NAT can prevent inbound hosting. Private OpenSmash hosting has no address lookup. Eden-room hosting asks Cloudflare STUN, with Google as fallback, for the public address.
 
-Play with people you trust. Room passwords control admission. Game packets do not authenticate their sender. Eden applet debug logs can record keyboard input. Other plugins reading `nn::ldn` directly see the real radio.
+For an **Eden-compatible room** on OpenSmash for Windows, open **Settings → Advanced → YUZU ROOM**, enter the server, port, nickname and optional password, select **Eden / compatible**, then **Connect & play**. Set **Players** to **OpenSmash** on the plugin. Eden-room keyboard passwords allow up to 32 characters.
+
+Both routes use Smash’s normal request and approval. When both fighters are ready, the host presses **L+R**. Use the game’s room exit to leave. Ordinary Local Wireless and Nintendo online play keep their native connections.
+
+**Unsupported in v0.2.0**
+
+- Official OpenSmash lobbies and account sign-in.
+- Rollback. Matches use delay-based play.
+- Current Eden and OpenSmash players in the same room.
+- Private namespaces other than `smash`.
 
 </details>
 
 <details>
-<summary>Validation, build and license</summary>
+<summary>Optional local account file</summary>
 
-[Hardware and Eden results](VALIDATION.md) · [Automation and technical limits](docs/OPERATING-NOTES.md)
+Create a UTF-8 file at `sd:/ultimate/smash-switch-connect/account.txt` with the two lines below. Replace the placeholders before use.
+
+```text
+email=<your email>
+password=<your password>
+```
+
+The file stores plain text on the SD card. To keep credentials off the card, use the Account screen instead. The dashboard shows only whether the fields are set. Eden’s applet debug logging can record keyboard input.
+
+</details>
+
+<details>
+<summary>Build and license</summary>
+
+Play with people you trust. Other plugins reading `nn::ldn` directly see the real radio. [Earlier hardware and Eden validation](VALIDATION.md) · [Operating notes](docs/OPERATING-NOTES.md).
 
 Build with `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo skyline build --release`. [MIT license](LICENSE). Developed with the assistance of AI.
+
+</details>
+
+<details><summary>Saved OpenSmash sign-in</summary>
+
+Only the renewable OpenSmash credential is saved. Sign out removes it. If the console identifier is unavailable, sign-in lasts for this boot. This protects against a copied SD file being loaded on another console and against tampering; it does not protect against someone who has both the SD and that console's identifier.
 
 </details>

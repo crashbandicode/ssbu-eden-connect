@@ -1,6 +1,8 @@
 //! Native dashboard controller and independently named parts added by our
 //! resource callback. No pane pointer survives the controller update.
+mod main_owner;
 use super::editor::{self, Action};
+use crate::form_input::main_online::{ServiceButton, TopInput, ONLINE_TILE};
 use skyline::hooks::{getRegionAddress, Region};
 use skyline::nn::{hid,ui2d::{Layout,Pane,Parts,Picture,TextBox,TextBoxFlag}};
 use std::{ffi::CStr,sync::Mutex};
@@ -9,8 +11,8 @@ const ICON_NAME:&CStr=c"eden_icon";
 const STATUS_NAME:&CStr=c"eden_status";
 const FRAME:usize=0x1afd490;
 const FIND:usize=0x59970;
-const NAMES:[&CStr;6]=[c"eden_btn",c"eden_title",c"eden_field_1",c"eden_field_2",c"eden_field_3",c"eden_field_4"];
-const LABELS:[&CStr;6]=[c"eden_label0",c"eden_label1",c"eden_label2",c"eden_label3",c"eden_label4",c"eden_label5"];
+const NAMES:[&CStr;7]=[c"eden_btn",c"eden_title",c"eden_field_1",c"eden_field_2",c"eden_field_3",c"eden_field_4",c"eden_field_5"];
+const LABELS:[&CStr;7]=[c"eden_label0",c"eden_label1",c"eden_label2",c"eden_label3",c"eden_label4",c"eden_label5",c"eden_label6"];
 const A:u64=1;
 const B:u64=2;
 const LEFT:u64=(1<<12)|(1<<16);
@@ -18,8 +20,7 @@ const UP:u64=(1<<13)|(1<<17);
 const RIGHT:u64=(1<<14)|(1<<18);
 const DOWN:u64=(1<<15)|(1<<19);
 
-#[derive(Clone,Copy,PartialEq,Eq,Default)]
-enum Page { #[default] Native, Button, Menu, Join, Host, Returning, Departing }
+use crate::form_input::Page;
 #[derive(Clone,Copy,Default)]
 struct Navigation {page:Page,index:usize,held:u64,controller:usize,visible:bool}
 static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,held:0,controller:0,visible:false});
@@ -27,13 +28,16 @@ static NAV:Mutex<Navigation>=Mutex::new(Navigation{page:Page::Native,index:0,hel
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 static CAPTURED_SELECTOR:AtomicUsize=AtomicUsize::new(0);
 static MAIN_ROW:AtomicBool=AtomicBool::new(false);
+static SERVICE_BUTTON: ServiceButton = ServiceButton::new();
+
+pub(super) fn retire_service_button() { SERVICE_BUTTON.retire(); }
 
 pub(super) fn clear_main_row() { MAIN_ROW.store(false,Ordering::Release); CAPTURED_SELECTOR.store(0,Ordering::Release); }
 pub(super) fn main_entry_selected() -> bool {
     super::local_scene::main_menu() && MAIN_ROW.load(Ordering::Acquire)
 }
 
-unsafe fn buttons()->u64 {
+pub(super) unsafe fn buttons()->u64 {
     for id in [0u32,0x20] {
         let style=hid::GetNpadStyleSet(&id).flags;
         if style==0 {continue;}
@@ -75,13 +79,81 @@ unsafe fn find(root:*mut Pane,name:&CStr)->Option<*mut Pane>{
 unsafe fn show(p:*mut Pane, visible:bool) {
     (*p).flags=((*p).flags&!1)|u8::from(visible);
 }
-unsafe fn paint_text(p:*mut Pane,text:&str,focus:bool) {
+// The backing Picture immediately follows the status TextBox. Its native
+// children are the black strips, in file order. No game pointer is retained.
+unsafe fn lan_qr(status: *mut Pane, text: &str) {
+    let link = (*status).link.next;
+    if link.is_null() || (*status).parent.is_null()
+        || link == std::ptr::addr_of_mut!((*(*status).parent).children_list) { return; }
+    let backing = link.byte_sub(std::mem::offset_of!(Pane, link)).cast::<Pane>();
+    if CStr::from_ptr((*backing).name.as_ptr().cast()) != c"ssc_qr" { return; }
+    let url = text.split_once('\n').map(|(_, line)| line).filter(|line| line.starts_with("http://"));
+    let signing_in = url.is_some();
+    // Use the existing status textbox for both lines. Its center and the QR's
+    // center share the root's x=0. Native UI coordinates increase upwards.
+    let tb = &mut *status.cast::<TextBox>();
+    let y = if signing_in { 310.0 } else { 362.0 };
+    if tb.pos_y != y {
+        if signing_in {
+            tb.user_data[0] = tb.base_position as _;
+            tb.user_data[1] = tb.text_position as _;
+            tb.user_data[2] = (tb.bits & 3) as _;
+            tb.base_position = 0;
+            tb.text_position = 0; // ui2d horizontal center, vertical center
+            tb.bits &= !3; // align both lines with the text position
+            tb.pos_x = 0.0;
+            tb.size_x = 1550.0;
+            tb.size_y = 96.0;
+        } else {
+            tb.base_position = tb.user_data[0] as u8;
+            tb.text_position = tb.user_data[1] as u8;
+            tb.bits = (tb.bits & !3) | tb.user_data[2] as u16;
+            tb.pos_x = -480.0;
+            tb.size_x = 860.0;
+            tb.size_y = 58.0;
+        }
+        tb.pos_y = y;
+        tb.flags |= 1 << 4;
+        tb.bits |= 1 << TextBoxFlag::IsPTDirty as u8;
+    }
+    let Some(url) = url else { show(backing, false); return; };
+    // Cache the last attempt on the pane, so an unchanged frame only checks
+    // the displayed URL. A new layout starts with zeroed user data.
+    let stamp = url.bytes().fold(0xcbf29ce484222325u64, |n,b| (n ^ u64::from(b)).wrapping_mul(0x100000001b3));
+    let cache = (*backing).user_data.as_mut_ptr().cast::<u64>();
+    if (*backing).flags & 1 != 0 && cache.read_unaligned() == stamp { return; }
+    let Some(rows) = crate::lan_qr::encode(url.as_bytes()) else { show(backing,false); return; };
+    let end = std::ptr::addr_of_mut!((*backing).children_list);
+    let mut node = (*end).next;
+    for (y, mut row) in rows.into_iter().enumerate() {
+        while row != 0 {
+            if node.is_null() || node == end { show(backing,false); return; }
+            let strip = node.byte_sub(std::mem::offset_of!(Pane, link)).cast::<Pane>();
+            let start = row.trailing_zeros();
+            let width = (row >> start).trailing_ones();
+            (*strip).pos_x = (start as f32 + width as f32 * 0.5 - 14.5) * 8.0;
+            (*strip).pos_y = (14.0 - y as f32) * 8.0;
+            (*strip).size_x = width as f32 * 8.0;
+            (*strip).size_y = 8.0;
+            (*strip).flags |= 1 | (1 << 4);
+            node = (*node).next;
+            row &= !((1 << (start+width))-1);
+        }
+    }
+    while !node.is_null() && node != end {
+        show(node.byte_sub(std::mem::offset_of!(Pane, link)).cast(),false);
+        node = (*node).next;
+    }
+    cache.write_unaligned(stamp);
+    show(backing,true);
+}
+unsafe fn paint_text(p:*mut Pane,text:&str,focus:bool) -> bool {
     let tb=&mut *(p as *mut TextBox);
     // TrainingRooms ui/pane.rs: let the game's UI job own and resize its
     // TextBox buffer. Only call the native setter when the text has changed.
     let mut units=[0u16;97];
     let n=text.encode_utf16().count();
-    if n>=units.len() || tb.is_utf8 {return;}
+    if n>=units.len() || tb.is_utf8 {return false;}
     for (slot,unit) in units.iter_mut().zip(text.encode_utf16()){*slot=unit;}
     let current=tb.text_buf.cast::<u16>();
     if current.is_null() || usize::from(tb.text_len)!=n || usize::from(tb.text_buf_len)<n
@@ -92,6 +164,7 @@ unsafe fn paint_text(p:*mut Pane,text:&str,focus:bool) {
         tb.bits|=1<<TextBoxFlag::IsPTDirty as u8;
     }
     if focus {tb.set_color(0,0,0,255);}else{tb.set_color(255,255,255,255);}
+    true
 }
 
 fn field<'a>(buffer:&'a mut [u8;64],prefix:&str,bytes:&[u8])->&'a str {
@@ -116,7 +189,7 @@ unsafe fn row_color(pane:*mut Pane,selected:bool) {
 
 unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     let Some(button)=find(root,NAMES[0]) else{return false;};
-    let form=matches!(nav.page,Page::Join|Page::Host|Page::Menu);
+    let form=matches!(nav.page,Page::Join|Page::Host|Page::Menu|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Official|Page::SoloSettings|Page::Account);
     show(button,!form);
     row_color(button,nav.page==Page::Button);
     if let Some(icon)=find(root,ICON_NAME){
@@ -128,27 +201,59 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
     }
     let Some(label)=find(root,LABELS[0]) else{return false;};
     show(label,!form);
-    if !form {let focused=nav.page==Page::Button;paint_text(label,"Eden Connect",focused);}
+    if !form {let focused=nav.page==Page::Button;paint_text(label,"Smash Switch\nConnect",focused);}
     if let Some(status)=find(root,c"eden_form_status"){
-        let on_form=matches!(nav.page,Page::Host|Page::Join);
-        show(status,on_form);
-        if on_form {paint_text(status,"Not connected",false);}
+        let on_form=matches!(nav.page,Page::Host|Page::Join|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Official|Page::SoloSettings|Page::Account);
+        let active = super::room_status::line();
+        let message = active.as_ref().and_then(|line| {
+            let end = line.iter().position(|b| *b == 0).unwrap_or(line.len());
+            std::str::from_utf8(&line[..end]).ok().filter(|s| !s.is_empty())
+        });
+        show(status,on_form || message.is_some());
+        if let Some(message) = message { paint_text(status,message,false); }
+        else if on_form {paint_text(status,match nav.page {
+            Page::Account => "Switch account",
+            _ => "Not connected",
+        },false);}
     }
     let labels=editor::labels().unwrap_or_default();
     for (i,&name) in NAMES.iter().enumerate().skip(1) {
         let Some(pane)=find(root,name) else{continue;};
         let mut scratch=[0;64];
         let line=match (nav.page,i) {
-            (Page::Menu,1)=>"Eden Connect",(Page::Menu,2)=>"Join a room",(Page::Menu,3)=>"Host a room",
+            (Page::Private,5) => "Quickplay settings",
+            (Page::Menu,1)=>"Smash Switch\nConnect",(Page::Menu,2)=>"Join Eden room",(Page::Menu,3)=>"Host Eden room",
+            (Page::Menu,4)=>"OpenSmash",(Page::Menu,5)=>"Account",
+            (Page::Private,1)=>"OpenSmash",(Page::Private,2)=>"Join private host",(Page::Private,3)=>"Host for OpenSmash",(Page::Private,4)=>"Official rooms",
+            (Page::SoloSettings,1)=>if labels.message.is_empty() {"Solo lobby settings"} else {labels.message},
+            (Page::SoloSettings,2)=>labels.solo_service.map_or("Select service", |service| service.banner()),
+            (Page::SoloSettings,3) if labels.solo_service == Some(crate::relay::quickplay::service::ServiceId::Internal) => "Configured internal endpoint",
+            (Page::SoloSettings,3)=>labels.region.label(),
+            (Page::SoloSettings,4)=>if labels.solo_private {"Solo: Private code"} else {"Solo: Public"},
+            (Page::SoloSettings,5)=>if labels.has_password {"Private code · set"} else {"Enter private code"},
+            (Page::SoloSettings,6)=>"Save Solo settings",
+            (Page::Official,1)=>if labels.message.is_empty() {"Official rooms"} else {labels.message},
+            (Page::Official,2)=>labels.region.label(),
+            (Page::Official,3)=>if labels.has_password {"Private code · set"} else if super::v3_lobby::enabled() {"Public lobby · add code"} else {"Private code"},
+            (Page::Official,4)=>if super::v3_lobby::enabled() {"Lobby browser: on"} else {"Lobby browser: off"},
+            (Page::Official,5)=>"Enter rooms",
+            (Page::PrivateJoin,1)=>if labels.message.is_empty(){"Join private host"}else{labels.message},
+            (Page::PrivateHost,1)=>"Host for OpenSmash",(Page::PrivateJoin,4)=>"Join",(Page::PrivateHost,4)=>"Host",
+            (Page::Account,1)=>if labels.message.is_empty() {"Account"} else {labels.message},
+            (Page::Account,2)=>"Sign in",(Page::Account,3)=>"Sign out",
+            (Page::Account,4)=>if labels.email_set {"Email · set"} else {"Email"},
+            (Page::Account,5)=>if labels.account_password_set {"Password · set"} else {"Password"},
             (Page::Join|Page::Host,1) if !labels.message.is_empty()=>labels.message,
-            (Page::Join,1)=>"Join a room",(Page::Host,1)=>"Host a room",
-            (Page::Join,2) if labels.address[0]==0=>"Host IP\nnot set",
-            (Page::Join,2)=>field(&mut scratch,"Host IP\n",&labels.address),
-            (Page::Host,2)=>field(&mut scratch,"Console IP\n",&labels.address),
-            (Page::Join|Page::Host,3)=>field(&mut scratch,"Port  ",&labels.port),
+            (Page::Join,1)=>"Join Eden room",(Page::Host,1)=>"Host Eden room",
+            (Page::Join|Page::PrivateJoin,2) if labels.address[0]==0=>"Host IP\nnot set",
+            (Page::Join|Page::PrivateJoin,2)=>field(&mut scratch,"Host IP\n",&labels.address),
+            (Page::Host,2)=>field(&mut scratch,"",&labels.address),
+            (Page::PrivateHost,2)=>field(&mut scratch,"Console IP\n",&labels.address),
+            (Page::Join|Page::Host|Page::PrivateJoin|Page::PrivateHost,3)=>field(&mut scratch,"Port  ",&labels.port),
             (Page::Join|Page::Host,4) if labels.has_password=>"Password  ••••",
             (Page::Join|Page::Host,4)=>"Password",
-            (Page::Join,5)=>"Join",(Page::Host,5)=>"Host",_=>"",
+            (Page::Join|Page::Host,5)=>field(&mut scratch,"Players: ",labels.profile.name().as_bytes()),
+            (Page::Join,6)=>"Join",(Page::Host,6)=>"Host",_=>"",
         };
         row_color(pane,i==nav.index+2);
         show(pane,!line.is_empty());
@@ -164,8 +269,23 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
 // the input context and updates focus (+0x254) and decisions (+0x25c).
 #[skyline::hook(offset=0x376bce0)]
 unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
+    if super::local_scene::main_menu() {
+        let base = getRegionAddress(Region::Text) as usize;
+        if main_owner::takeover(base) { SERVICE_BUTTON.consume(buttons()); }
+    }
     if CAPTURED_SELECTOR.load(Ordering::Acquire)!=selector || !super::local_scene::main_menu() {
         original!()(selector,input);
+        // Stock has now built its real decision. Other selectors, buttons and
+        // the existing Local Wireless path retain their native behavior.
+        if super::local_scene::main_menu() && *((selector+0x25c) as *const i32) == ONLINE_TILE {
+            let base = getRegionAddress(Region::Text) as usize;
+            if let Some(top) = main_owner::read(base, selector) {
+                let owns = top.focus == ONLINE_TILE && top.focused && top.enabled && top.dashboard_clear && top.popup_idle;
+                if !super::quickplay::allow_online_decision(owns) {
+                    ((selector+0x25c) as *mut i32).write(-1);
+                }
+            }
+        }
     } else {
         // Stock resets the per-frame cancel/close flags before looking at input
         // (376bd10). Without that reset the dashboard consumes the previous
@@ -179,6 +299,33 @@ unsafe fn eden_connect_selector_input(selector:usize,input:usize) {
     }
 }
 
+// The native getter pops its selector argument. Observe it before the pop and
+// leave the native Lua result and result count to the original function.
+#[skyline::hook(offset=0x3361ee0)]
+unsafe fn eden_connect_main_decision(lua: usize) -> i32 {
+    main_service_button(lua);
+    original!()(lua)
+}
+
+/// Read only the live selector argument. Lua calls this binding for other menus too.
+unsafe fn main_service_button(lua: usize) {
+    if !super::local_scene::main_menu() { return; }
+    let base = getRegionAddress(Region::Text) as usize;
+    let Some(selector) = main_owner::receiver(lua) else { return; };
+    if !main_owner::top_selector(base, selector) { return; }
+    let top_input = || main_owner::read(base, selector).map(|top| TopInput {
+        focused: top.focused, enabled: top.enabled, tile: top.focus,
+        dashboard_closed: top.dashboard_clear, popup_idle: top.popup_idle, decision: top.decision,
+    });
+    let settled = || main_owner::settled_lua(lua, selector);
+    if super::quickplay::needs_stock_reference() && top_input().is_some_and(|top| top.settled_main(settled)) {
+        super::quickplay::freeze_stock_reference();
+    }
+    if SERVICE_BUTTON.pressed(buttons(), || top_input().is_some_and(|top| top.accepts_switch(settled))) {
+        super::quickplay::switch::request();
+    }
+}
+
 unsafe fn move_native_cursor(selector:usize,index:i32) {
     let base=getRegionAddress(Region::Text) as usize;
     let change:unsafe extern "C" fn(usize,i32,u32)=std::mem::transmute(base+0x376d990);
@@ -189,6 +336,8 @@ unsafe fn move_native_cursor(selector:usize,index:i32) {
 unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     let base=getRegionAddress(Region::Text) as usize;
     let captured=CAPTURED_SELECTOR.load(Ordering::Acquire);
+    // Returning control to stock must follow restoration of both title buffers.
+    if captured != 0 && super::quickplay::save_view::returning() { return; }
     let Some(selector)=ptr(ctx,0x138) else {
         if crate::local_mode::native_input_on_miss(captured,None) {clear_main_row();original!()(ctx);}
         return;
@@ -221,7 +370,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     };
     if nav.controller!=ctx {nav.controller=ctx;nav.held=buttons();nav.index=0;nav.page=Page::Native;}
     let held=buttons(); let edge=held & !nav.held; nav.held=held;
-    if editor::REQUEST.keyboard_owns_input(held) && matches!(nav.page,Page::Join|Page::Host) {
+    if editor::REQUEST.keyboard_owns_input(held) && nav.page.has_keyboard() {
         return;
     }
     let selected=(selector+0x254) as *mut i32;
@@ -244,8 +393,10 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         }
     } else if nav.page==Page::Departing {
         // The native decision was already submitted; wait for the observed scene entry.
-    } else if matches!(nav.page,Page::Host|Page::Join|Page::Menu) && edge&B!=0 {
-        editor::close();nav.page=Page::Button;nav.index=0;stock=false;
+    } else if matches!(nav.page,Page::Host|Page::Join|Page::Menu|Page::Private|Page::PrivateHost|Page::PrivateJoin|Page::Official|Page::SoloSettings|Page::Account) && edge&B!=0 {
+        editor::close();
+        nav.page=match nav.page{Page::Menu=>Page::Button,Page::PrivateJoin|Page::PrivateHost|Page::Official|Page::SoloSettings=>Page::Private,_=>Page::Menu};
+        nav.index=0;stock=false;
     } else if edge&B!=0 || *((selector+0x280) as *const u8)!=0 {
         editor::close();
         move_native_cursor(selector,3);CAPTURED_SELECTOR.store(0,Ordering::Release);
@@ -256,22 +407,62 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     } else {
         stock=false;
         decided.write(-1);
-        let first=usize::from(nav.page==Page::Host);
-        let last=if nav.page==Page::Menu{1}else{3};
+        let first=usize::from(nav.page==Page::PrivateHost);
+        let last=match nav.page {Page::Menu=>3,Page::Host|Page::Join=>4,Page::Account=>crate::form_input::ACCOUNT_ACTIONS.len()-1,Page::SoloSettings=>crate::form_input::SOLO_ACTIONS.len()-1,Page::Private=>crate::form_input::PRIVATE_ACTIONS.len()-1,Page::PrivateHost|Page::PrivateJoin=>2,Page::Official=>3,_=>3};
         if edge&UP!=0 {nav.index=nav.index.saturating_sub(1).max(first);}
         if edge&DOWN!=0 {nav.index=(nav.index+1).min(last);}
-        if edge&A!=0 {
+        if nav.page==Page::Official && nav.index==0 && edge&(LEFT|RIGHT)!=0 {editor::request(Action::Region);} else if nav.page==Page::Host && nav.index==0 && edge&(LEFT|RIGHT)!=0 {
+            editor::request(if edge&RIGHT!=0 {Action::MoreSeats} else {Action::FewerSeats});
+        } else if matches!(nav.page,Page::Host|Page::Join) && nav.index==3 && edge&(LEFT|RIGHT)!=0 {
+            editor::request(Action::Players);
+        } else if edge&A!=0 {
             match nav.page {
                 Page::Button=>{nav.page=Page::Menu;nav.index=0;}
                 Page::Menu=>{
-                    let host=nav.index!=0;
-                    if editor::request(if host{Action::HostForm}else{Action::JoinForm}) {
-                        nav.page=if host{Page::Host}else{Page::Join};nav.index=usize::from(host);
+                    let (page, action) = match nav.index {
+                        0 => (Page::Join, Some(Action::JoinForm)),
+                        1 => (Page::Host, Some(Action::HostForm)),
+                        2 => (Page::Private, Some(Action::OpenSmashMenu)),
+                        _ => (Page::Account, Some(Action::AccountForm)),
+                    };
+                    if action.is_none_or(editor::request) {
+                        nav.page=page;nav.index=0;
                     }
                 }
+                Page::Private=>{
+                    match crate::form_input::PRIVATE_ACTIONS.get(nav.index).copied() {
+                        Some(action) if editor::request(action) => {
+                            nav.page = match action {
+                                Action::PrivateHost => Page::PrivateHost,
+                                Action::OfficialForm => Page::Official,
+                                Action::SoloSettings => Page::SoloSettings,
+                                _ => Page::PrivateJoin,
+                            };
+                            nav.index = usize::from(nav.page == Page::PrivateHost);
+                        }
+                        _ => (),
+                    }
+                }
+                Page::SoloSettings => {
+                    editor::request(crate::form_input::SOLO_ACTIONS[nav.index]);
+                }
+                Page::Official=>{
+                    match nav.index {
+                        0 => { editor::request(Action::Region); }
+                        1 => { editor::request(Action::Password); }
+                        2 => super::v3_lobby::toggle(),
+                        _ => { editor::request(Action::Submit); }
+                    }
+                }
+                Page::PrivateJoin|Page::PrivateHost=>{
+                    editor::request([Action::Address,Action::Port,Action::Submit][nav.index]);
+                }
+                Page::Host if nav.index==0=>(),
                 Page::Host|Page::Join=>{
-                    let action=[Action::Address,Action::Port,Action::Password,Action::Submit][nav.index];
-                    editor::request(action);
+                    editor::request(crate::form_input::ROOM_FIELDS[nav.index]);
+                }
+                Page::Account=>{
+                    editor::request(crate::form_input::ACCOUNT_ACTIONS[nav.index]);
                 }
                 _=>(),
             }
@@ -313,7 +504,6 @@ unsafe fn eden_connect_list_phase(ctx:&skyline::hooks::InlineCtx) {
 // Inside the archive consumer, after saving LR but before using the copied archive.
 #[skyline::hook(offset=0x42234,inline)]
 unsafe fn eden_connect_waiting_archive(ctx:&skyline::hooks::InlineCtx) {
-    if !super::local_scene::active(){return;}
     let base=getRegionAddress(Region::Text) as usize;
     if ctx.registers[30].x() as usize != base+0x3774740 {return;}
     let size=ctx.registers[23].x() as usize;
@@ -321,7 +511,26 @@ unsafe fn eden_connect_waiting_archive(ctx:&skyline::hooks::InlineCtx) {
     if u32::try_from(size).is_err(){return;}
     let Some(archive)=ptr(ctx.registers[22].x() as usize,0x168) else{return;};
     if archive != ctx.registers[1].x() as usize {return;}
-    crate::dashboard_layout::add_waiting_status(std::slice::from_raw_parts_mut(archive as *mut u8,size));
+    let bytes = std::slice::from_raw_parts_mut(archive as *mut u8, size);
+    if crate::dashboard_layout::add_mode_banner(bytes) { return; }
+    if super::local_scene::active() { crate::dashboard_layout::add_waiting_status(bytes); }
+}
+
+unsafe fn draw_mode_banner(root: *mut Pane) {
+    let Some(card) = find(root, c"set_parts_btn_online") else { return; };
+    let parts = (*card.cast::<Parts>()).layout;
+    if parts.is_null() { return; }
+    let Some(pane) = find((*parts).root_pane, STATUS_NAME) else { return; };
+    let mode = super::quickplay::banner_mode();
+    let shown = crate::mode_state::Shown::from_banner(&mode);
+    let mut buffer = [0; crate::dashboard_layout::BANNER_BYTES];
+    // With no text (Nintendo's own Online) the pane is hidden and nothing is drawn.
+    let text = mode.painted(&mut buffer);
+    let painted = text.is_none_or(|text| paint_text(pane, text, false));
+    show(pane, text.is_some());
+    if painted {
+        super::mode_provider::PAINTED.record(shown, super::mode_provider::now_ms());
+    }
 }
 
 #[skyline::hook(offset=0x375ef58,inline)]
@@ -331,6 +540,10 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     let layout=((ctx.registers[23].x() as usize+0x458) as *const *const Layout).read();
     if layout.is_null() || (*layout).layout_name.is_null(){return;}
     let name=CStr::from_ptr((*layout).layout_name).to_bytes();
+    if name == b"main_menu" {
+        draw_mode_banner((*layout).root_pane);
+        return;
+    }
     if name==b"pallet_menu" && super::local_scene::main_menu() {
         let snapshot=NAV.try_lock().ok().map(|nav|*nav);
         if let Some(nav)=snapshot.filter(|nav|nav.visible){draw((*layout).root_pane,&nav);}
@@ -348,9 +561,11 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     };
     let Some(pane)=find((*layout).root_pane,STATUS_NAME) else{return;};
     if name==b"info_waiting" && !safe {show(pane,false);return;}
-    let Some(line)=super::room_status::line() else{return;};
+    let overlay = (name==b"local_top" && list_tick()!=0).then(super::v3_lobby::line).flatten();
+    let Some(line)=overlay.or_else(super::room_status::line) else{return;};
     let n=line.iter().position(|b|*b==0).unwrap_or(line.len());
     let text=std::str::from_utf8(&line[..n]).unwrap_or("");
+    if name==b"local_top" {lan_qr(pane,text);}
     show(pane,!text.is_empty());
     if !text.is_empty(){paint_text(pane,text,name==b"local_top");}
 }
@@ -360,6 +575,7 @@ pub(super) fn install() {
     // Complete initialization for every dashboard reader before publication.
     drop(NAV.lock().unwrap());
     editor::prepare_labels();
+    super::v3_lobby::prepare();
     super::room_status::prepare_line();
     let base=unsafe{getRegionAddress(Region::Text)} as usize;
     let guard=|offset, expected| {
@@ -368,6 +584,11 @@ pub(super) fn install() {
     };
     if guard(0x376bce0,0xc61c6866) && guard(0x376d990,0xf9e15f83) && guard(0x37a2270,0xba88e612) && guard(FRAME,0x2b118735) && guard(FIND,0x92399d57) && guard(0x3776a6c,0xf7f826ff) {
         skyline::install_hooks!(eden_connect_selector_input,eden_connect_dashboard_frame);
+        // Two branches enter the interior measurement window at 3361f20.
+        // Replace only the registered getter's validated, linear function entry.
+        if guard(0x3361ee0, 0xccbd0ff9) {
+            skyline::install_hooks!(eden_connect_main_decision);
+        }
         // The 64-byte status window ends before the CPU pilot HUD guard.
         if guard(0x42234,0x318c150e) && guard(0x375ef44,0x5744339e)
             && guard(0x185928c,0x430716b9) {

@@ -1,0 +1,591 @@
+//! OpenSmash account session. The room worker owns the visit and the
+//! authenticated session. The sign-in worker owns the LAN listener and HTTPS calls.
+use super::{current, sdk, Attempt, BUSY};
+use crate::https::{
+    self,
+    login::{Completion, Login},
+    official, Response, Scratch, Visit,
+};
+use std::{
+    io::{self, Read, Write},
+    net::SocketAddrV4,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    thread::JoinHandle,
+    time::Instant,
+};
+
+pub(in crate::runtime) const LAN_MESSAGE: &str = "Opening LAN sign-in";
+const STORE: &str = "sd:/ultimate/smash-switch-connect/opensmash";
+const HANDOFF: &str = "sd:/ultimate/smash-switch-connect/operator";
+pub(in crate::runtime) fn clear_handoff() -> io::Result<()> {
+    https::handoff::clear(Path::new(HANDOFF))
+}
+type Saved = Arc<Mutex<https::store::Store>>;
+static SERIAL: AtomicU64 = AtomicU64::new(1);
+pub(super) fn serial() -> u64 {
+    SERIAL.load(Ordering::Acquire)
+}
+pub(super) fn valid(serial: u64) -> bool {
+    serial == SERIAL.load(Ordering::Acquire)
+}
+
+/// The job clears BUSY only after run() drops its listener and peer.
+pub(in crate::runtime) fn cancel_and_is_busy() -> bool {
+    SERIAL.fetch_add(1, Ordering::AcqRel);
+    BUSY.load(Ordering::Acquire)
+}
+
+#[derive(Default)]
+pub(in crate::runtime) struct Trial {
+    login: Login,
+    saved: Saved,
+    job: Option<JoinHandle<io::Result<Completion>>>,
+    message: Option<&'static str>,
+    // Why the last sign-in job ended without a grant, for the Online banner.
+    ended: Option<crate::relay::quickplay::service::switching::Cause>,
+    region: super::regional::Worker,
+    started: Option<Instant>,
+    maintenance: Option<Renewal>,
+    native: Option<NativeAttempt>,
+}
+struct NativeAttempt {
+    game: Visit,
+    account: Visit,
+    resolving: bool,
+}
+struct Renewal {
+    visit: Visit,
+    serial: u64,
+    job: JoinHandle<(Login, io::Result<()>)>,
+}
+
+fn unix_seconds() -> io::Result<i64> {
+    let mut time = skyline::nn::time::PosixTime::default();
+    let rc = skyline::nn::time::StandardUserSystemClock::GetCurrentTime(&mut time);
+    if rc != 0 { return Err(io::Error::from_raw_os_error(rc as i32)); }
+    i64::try_from(time.time).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+
+impl Trial {
+    pub(in crate::runtime) fn message(&self) -> &'static str {
+        self.message.unwrap_or("Opening sign-in")
+    }
+    /// The editor owns both entry types. Detached DNS and ticket work keep
+    /// their original account visit until this worker has collected them.
+    pub(in crate::runtime) fn idle_for_private_online(&self) -> bool {
+        super::super::local_scene::account_visit().is_none()
+            && self.native.is_none() && self.region.idle() && self.job.is_none()
+            && self.maintenance.is_none() && !BUSY.load(Ordering::Acquire)
+    }
+
+    pub(in crate::runtime) fn account_status(&mut self) -> &'static str {
+        let mut store=self.saved.lock().unwrap();
+        match store.load(Path::new(STORE)) {
+            Ok(Some(_)) if store.persistent() => "Signed in",
+            Ok(Some(_)) => "Signed in for this boot",
+            Ok(None) if store.persistent() => "Choose Sign in",
+            Ok(None) => "Sign in for this boot",
+            Err(_) => "Account storage error",
+        }
+    }
+    pub(in crate::runtime) fn sign_out(&mut self) -> &'static str {
+        self.leave_region();
+        cancel_and_is_busy();
+        self.login.sign_out();
+        let mut saved = self.saved.lock().unwrap();
+        let erased = saved.clear(Path::new(STORE));
+        let files = clear_handoff();
+        let message = if erased.and(files).is_ok() {
+            "Signed out"
+        } else {
+            "Sign-out storage error"
+        };
+        self.message = Some(message);
+        message
+    }
+    pub(in crate::runtime) fn prepare_region(&mut self, region: crate::relay::official::Choice, code: &str, stage: &mut u8)
+        -> Result<Option<Box<crate::runtime::private::Private>>, &'static str> {
+        match *stage {
+            0 => {
+                self.start(true, false);
+                *stage = 1;
+            }
+            1 if self.job.is_none() => {
+                if !self.login.signed_in() { return Err(self.message()); }
+                self.region.start(&self.login, region, code)?;
+                *stage = 2;
+            }
+            2 => {
+                if let Some(room) = self.region.admitted_room() { return Ok(Some(room)); }
+                if !self.region.busy() { return Err(self.message()); }
+            }
+            _ => (),
+        }
+        Ok(None)
+    }
+
+    pub(in crate::runtime) fn prepare_native_region(
+        &mut self,
+        game: Visit,
+        choice: crate::relay::official::Choice,
+        code: Option<&str>,
+        first: bool,
+    ) -> Result<Option<crate::runtime::quickplay::tcp_boundary::Relay>, &'static str> {
+        let result = self.poll_native_region(game, choice, code, first);
+        if result.is_err() && self.native.as_ref().is_some_and(|attempt| attempt.game == game) {
+            self.leave_region();
+        }
+        result
+    }
+
+    fn poll_native_region(
+        &mut self,
+        game: Visit,
+        choice: crate::relay::official::Choice,
+        code: Option<&str>,
+        first: bool,
+    ) -> Result<Option<crate::runtime::quickplay::tcp_boundary::Relay>, &'static str> {
+        use super::super::quickplay;
+        if quickplay::fixture_override()
+            || quickplay::regional_game_visit(game.admission.get() as u32) != Some(game)
+        {
+            return Err("Quickplay selection closed");
+        }
+        let account = quickplay::regional_account_visit()
+            .filter(|v| Some(*v) == current() && *v != game && v.scene == game.scene)
+            .ok_or("Quickplay selection closed")?;
+        if first {
+            if !self.idle_for_private_online() {
+                return Err("Another OpenSmash visit is active");
+            }
+            self.start(true, false);
+            if self.job.is_none() {
+                return Err(self.message());
+            }
+            self.native = Some(NativeAttempt { game, account, resolving: false });
+            return Ok(None);
+        }
+        let attempt = self.native.as_ref().filter(|p| p.game == game && p.account == account)
+            .ok_or("Quickplay selection closed")?;
+        if !attempt.resolving {
+            if self.job.is_some() {
+                return Ok(None);
+            }
+            if !self.login.signed_in() {
+                return Err(self.message());
+            }
+            let elapsed = self.started.ok_or("Account unavailable")?.elapsed().as_secs(); // restriction: REGIONAL-QUICKPLAY
+            let unix = unix_seconds().map_err(|_| "Clock unavailable")?;
+            let (identity, lifetime) = self.login
+                .native_installation(account, elapsed, unix, |scope| {
+                    if current() != Some(account) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    installation_words(scope)
+                })
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::PermissionDenied => "Valid lobby ticket required",
+                    io::ErrorKind::Interrupted => "Quickplay selection closed",
+                    _ => "OpenSmash installation unavailable", // restriction: REGIONAL-QUICKPLAY
+                })?;
+            self.region.start_native(&self.login, choice, code, game, identity, Instant::now() + lifetime)?;
+            self.native.as_mut().unwrap().resolving = true;
+        }
+        if let Some(relay) = self.region.take_native() {
+            self.native = None;
+            return Ok(Some(relay));
+        }
+        if !self.region.busy() {
+            return Err(self.message());
+        }
+        Ok(None)
+    }
+
+    /// Only the HTTPS job owns the account while a renewal is in flight.
+    /// Heartbeats, native LDN and controller input continue independently.
+    pub(in crate::runtime) fn maintain(&mut self, connection: &mut crate::relay::official::Connection, now: u64)
+        -> Result<(), &'static str> {
+        let visit = current().ok_or("Local Wireless ended")?;
+        let serial = serial();
+        if let Some(job) = &self.maintenance {
+            if !job.job.is_finished() { return Ok(()); }
+            let job = self.maintenance.take().unwrap();
+            let (account, result) = job.job.join().map_err(|_| "Ticket renewal failed")?;
+            if job.visit != visit || job.serial != serial { return Ok(()); }
+            self.login = account;
+            if !self.login.signed_in() { return Err("Sign in again"); }
+            if result.is_ok() {
+                let ticket = self.login.ticket_for(visit).ok_or("Ticket unavailable")?;
+                let unix = unix_seconds().map_err(|_| "Clock unavailable")?;
+                let ms = u64::try_from(ticket.expires_at() - unix).unwrap_or(0).saturating_mul(1000);
+                connection.replace_ticket(ticket.wire(), ms, now).map_err(|_| "Ticket expired")?;
+            }
+            return Ok(());
+        }
+        if !connection.renewal_due(now) { return Ok(()); }
+        let start = self.started.ok_or("Account unavailable")?;
+        let saved = self.saved.clone();
+        let generation = saved.lock().unwrap().generation();
+        let mut login = std::mem::take(&mut self.login);
+        let job = std::thread::Builder::new().name("ssc-ticket".into()).stack_size(96 * 1024)
+            .spawn(move || {
+                let result = unix_seconds().and_then(|unix| login.refresh_lobby(
+                    start.elapsed().as_secs(), unix, official::PUBLIC_CLIENT_KEY,
+                    |refresh, q| {
+                        let r = request(visit, serial, q, None, refresh);
+                        if refresh {
+                            saved.lock().unwrap().answered(Path::new(STORE), generation, &r)?;
+                        }
+                        r
+                    },
+                    |value| saved.lock().unwrap().rotated(Path::new(STORE), generation, value)
+                ));
+                (login, result)
+            }).map_err(|_| "Ticket renewal unavailable")?;
+        self.maintenance = Some(Renewal {visit, serial, job});
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn cancel_native_region(&mut self, generation: u32) {
+        if self.native.as_ref().is_some_and(|attempt| attempt.game.admission.get() == u64::from(generation)) {
+            self.leave_region();
+        }
+    }
+
+    pub(in crate::runtime) fn leave_region(&mut self) {
+        self.native = None;
+        self.region.leave();
+    }
+
+    pub(in crate::runtime) fn service(&mut self, _scratch: &mut [u8]) {
+        if let Some(message) = self.region.service() {
+            self.message = Some(message);
+        }
+
+        if self.maintenance.as_ref().is_some_and(|r|
+            (current() != Some(r.visit) || !valid(r.serial)) && r.job.is_finished()) {
+            self.maintenance.take();
+        }
+        let was = self.login.signed_in();
+        self.login.release_closed_visit(current);
+        if was && !self.login.signed_in() {
+            self.message = Some("Signed out");
+        }
+        if self.job.as_ref().is_some_and(|job| job.is_finished()) {
+            use crate::relay::quickplay::service::switching::Cause;
+            let result = self.job.take().unwrap().join();
+            let ended = match &result {
+                Ok(Ok(_)) => None,
+                Ok(Err(error)) => Some(Cause::of_sign_in(Some(error.kind()))),
+                Err(_) => Some(Cause::of_sign_in(None)),
+            };
+            let outcome = result.ok().and_then(Result::ok);
+            let ok=outcome.is_some_and(|grant| self.login.install(grant,current()).is_ok());
+            self.ended = if ok { None } else { ended.or(Some(Cause::LoginFailed)) };
+            // Without a readable device key the record lives in memory only:
+            // say so here as the Account status line already does.
+            let kept = ok && self.saved.lock().unwrap().persistent();
+            self.message=Some(if kept { "Signed in" } else if ok { "Signed in for this boot" } else { "Sign-in ended" });
+        }
+    }
+    /// True while a sign-in job is running.
+    pub(in crate::runtime) fn signing_in(&self) -> bool { self.job.is_some() }
+
+    /// Why the last sign-in job ended without a grant; read once.
+    pub(in crate::runtime) fn take_ended(&mut self) -> Option<crate::relay::quickplay::service::switching::Cause> {
+        self.ended.take()
+    }
+
+    pub(in crate::runtime) fn start(&mut self, require_saved: bool, file: bool) {
+        self.ended = None;
+        self.leave_region();
+        let Some(visit) = current() else { return };
+        // A lobby-ticket renewal in flight rotates the same saved record: no
+        // second renewal starts from the old record until its answer is saved.
+        let ticket_renewal = self.maintenance.as_ref().is_some_and(|r| !r.job.is_finished());
+        if https::store::renewal_blocked(self.job.is_some(), ticket_renewal)
+            || BUSY.swap(true, Ordering::AcqRel)
+        {
+            self.message = Some("Applet already active");
+            return;
+        }
+        let started = Instant::now();
+        self.started = Some(started);
+        let saved = self.saved.clone();
+        let (initial, store_generation) = {
+            let mut store = saved.lock().unwrap();
+            match store.load(Path::new(STORE)) {
+                Ok(token) => (token, store.generation()),
+                Err(_) => {
+                    self.message = Some("Account storage error");
+                    BUSY.store(false, Ordering::Release);
+                    return;
+                }
+            }
+        };
+        let resuming = initial.is_some();
+        if require_saved && !resuming {
+            BUSY.store(false, Ordering::Release);
+            self.message = Some("Sign in from Account first");
+            return;
+        }
+        // 24 state bytes and two independent port bytes.
+        let mut random = [0u8; 24 + 2];
+        if crate::entropy::fill(&mut random).is_err() {
+            BUSY.store(false, Ordering::Release);
+            self.message = Some("Random source unavailable");
+            return;
+        }
+        let port = 49152 + (u16::from_le_bytes([random[24], random[25]]) & 0x3fff);
+        let attempt = self
+            .login
+            .begin(visit, port, *random.first_chunk().unwrap());
+        https::wipe(&mut random);
+        let (_, generation) = self.login.scope(Some(visit)).unwrap();
+        let serial = SERIAL.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let job = std::thread::Builder::new()
+            .name("ssc-account".into())
+            .stack_size(96 * 1024)
+            .spawn(move || {
+                let result = attempt.and_then(|a| {
+                    run(
+                        a,
+                        visit,
+                        port,
+                        generation,
+                        serial,
+                        SavedAttempt {
+                            saved,
+                            generation: store_generation,
+                            initial, file, started,
+                        },
+                    )
+                });
+                BUSY.store(false, Ordering::Release);
+                result
+            });
+        match job {
+            Ok(handle) => {
+                self.job = Some(handle);
+                self.message = Some(if resuming {
+                    "Resuming sign-in"
+                } else {
+                    LAN_MESSAGE
+                });
+            }
+            Err(_) => {
+                BUSY.store(false, Ordering::Release);
+                self.message = Some("Sign-in job failed");
+            }
+        }
+    }
+}
+
+fn installation_words(scope: &[u8; 32]) -> io::Result<[u64; 2]> {
+    use std::fs::{self, File};
+    let mut key = [0; 64];
+    https::login::hex_state(scope, &mut key);
+    let root = Path::new(STORE)
+        .join("native-installations")
+        .join(std::str::from_utf8(&key).unwrap());
+    let path = root.join("id.bin");
+    let mut bytes = [0; 16];
+    // Switch reports a missing read-only open as Other. Check metadata before first use.
+    if path.try_exists()? {
+        let mut file = File::open(&path)?;
+        if file.metadata()?.len() != bytes.len() as u64 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        file.read_exact(&mut bytes)?;
+    } else {
+        crate::entropy::fill(&mut bytes)?;
+        fs::create_dir_all(&root)?;
+        // The editor is the only writer. A temp left by a process exit
+        // cannot supply the installation identity on the next boot.
+        let temporary = root.join("id.tmp");
+        https::store::remove(&temporary)?;
+        let mut file = https::store::reserve(&temporary, bytes.len())?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, &path)?;
+        https::store::sync_directory(&root)?;
+    }
+    let (left, right) = bytes.split_at(8);
+    let words = [
+        u64::from_le_bytes(left.try_into().unwrap()),
+        u64::from_le_bytes(right.try_into().unwrap()),
+    ];
+    https::wipe(&mut bytes);
+    Ok(words)
+}
+
+// `renewal` is the refresh request that rotates the saved record. Once it has
+// left, its answer is read within the same 12 s and saved even if the visit or
+// serial is cancelled meanwhile; before it leaves, a cancel sends nothing.
+fn request(
+    visit: Visit,
+    serial: u64,
+    q: &Scratch,
+    deadline: Option<Instant>,
+    renewal: bool,
+) -> io::Result<Response> {
+    // Same pinned host for DNS, TLS SNI/verification and the HTTP Host header.
+    let host = official::SDK_ORIGIN;
+    let mut a = Attempt::new(visit, 12);
+    a.trial_serial = Some(serial);
+    if let Some(end) = deadline {
+        a.deadline = a.deadline.min(end);
+    }
+    let ip = sdk::resolve(&a, host)?;
+    sdk::exchange(&mut a, SocketAddrV4::new(ip, 443), host, |stream| {
+        stream.send(q.bytes())?;
+        if renewal {
+            stream.mark_sent();
+        }
+        https::response(stream)
+    })
+}
+
+struct SavedAttempt {
+    saved: Saved,
+    generation: u64,
+    initial: Option<Scratch>,
+    file: bool,
+    started: Instant,
+}
+
+fn run(
+    a: https::login::Attempt,
+    visit: Visit,
+    port: u16,
+    generation: u64,
+    serial: u64,
+    mut storage: SavedAttempt,
+) -> io::Result<Completion> {
+    let mut budget = Attempt::new(visit, 600);
+    budget.trial_serial = Some(serial);
+    let deadline = Some(a.deadline);
+    budget.deadline = a.deadline;
+    budget.check()?;
+    let scope = || current().filter(|_| valid(serial)).map(|v| (v, generation));
+    let started = storage.started;
+    let launch = a.launcher_url();
+    let exchange = |stage: &str, q: &Scratch| {
+        let renewal = stage == "refresh";
+        let result = request(visit, serial, q, deadline, renewal);
+        if renewal {
+            storage
+                .saved
+                .lock()
+                .unwrap()
+                .answered(Path::new(STORE), storage.generation, &result)?;
+        }
+        result
+    };
+    let token = if let Some(token) = storage.initial.take() {
+        token
+    } else if storage.file {
+        file_handoff(&a, &budget, &launch, &storage.saved)?
+    } else {
+        let lan = super::super::room_status::lan_address()
+            .filter(|ip| ip.is_private() || ip.is_link_local())
+            .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, text);
+        budget.check()?;
+        // The outer Local Wireless parent also owns Waiting and gameplay.
+        // Wait for a Rooms List frame from this attempt before opening a socket.
+        use super::super::dashboard::{list_tick, tick};
+        let armed_at = tick();
+        while list_tick() <= armed_at {
+            budget.check()?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // The same list drops input readiness during each native rescan.
+        // After entry the visit and attempt own the FD; Create/Connect
+        // cancels the attempt before the game can publish a room.
+        budget.check()?;
+        let link = launch.bytes();
+        let mut seed = [0; 4];
+        crate::entropy::fill(&mut seed)?;
+        let mut path = https::lan_page::short_path(&seed);
+        https::wipe(&mut seed);
+        let addr = SocketAddrV4::new(lan, port);
+        let returned = sdk::listen(addr).and_then(|listener| {
+            https::lan_page::receive(
+                addr,
+                listener,
+                std::str::from_utf8(&path).unwrap(),
+                link,
+                || budget.check(),
+                set_line,
+                |raw| a.launcher_return(raw),
+            )
+        });
+        https::wipe(&mut path);
+        set_line("Finishing sign-in");
+        returned?
+    };
+    let grant = a.redeem_saving(
+        token,
+        scope,
+        official::PUBLIC_CLIENT_KEY,
+        started.elapsed().as_secs(),
+        |q| exchange("refresh", q),
+        |new| {
+            storage
+                .saved
+                .lock()
+                .unwrap()
+                .rotated(Path::new(STORE), storage.generation, new)
+        },
+    );
+    let mut grant = grant?;
+    grant.trial_checks(
+        official::PUBLIC_CLIENT_KEY,
+        started.elapsed().as_secs(),
+        unix_seconds()?,
+        scope,
+        |step, q| exchange(step.name(), q),
+        |_, _| Ok(()),
+    )?;
+    budget.check()?;
+    Ok(grant)
+}
+
+// An owner-only emulator directory with a private default ACL is provisioned
+// by the runner. The normal Account menu always uses the LAN page.
+fn file_handoff(a: &https::login::Attempt, budget: &Attempt, launch: &Scratch, saved: &Saved) -> io::Result<Scratch> {
+    use std::fs::OpenOptions;
+    let directory = Path::new(HANDOFF);
+    {
+        // Sign out cancels the serial, then acquires this same lock to wipe
+        // the files. A cancelled worker cannot publish a link after that wipe.
+        let _owner = saved.lock().unwrap();
+        budget.check()?;
+        clear_handoff()?;
+        let mut link = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .create_new(true)
+            .open(directory.join("sign-in-link"))?;
+        let result = link.set_len(launch.bytes().len() as u64)
+            .and_then(|_| link.write_all(launch.bytes())).and_then(|_| link.sync_all());
+        drop(link);
+        if let Err(error) = result { clear_handoff()?; return Err(error); }
+    }
+    let result = (|| loop {
+        budget.check()?;
+        if let Some(raw) = https::handoff::consume(directory)? {
+            budget.check()?;
+            return a.launcher_return(raw.bytes());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    })();
+    clear_handoff()?;
+    result
+}

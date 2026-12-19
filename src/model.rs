@@ -1,12 +1,12 @@
 //! Private Eden room protocol v1. No game-state or platform dependencies.
-use std::{fs, io::{self, Read}, net::{Ipv4Addr, SocketAddrV4}, path::Path};
+use std::{fs, io, net::{Ipv4Addr, SocketAddrV4}, path::Path};
 
 pub const SUBNET_MASK: u32 = 0xffff_ff00;
 pub fn fake_ip(ip: [u8;4]) -> bool {
     matches!(ip, [192,168,1..=254,1..=254])
 }
 pub fn directed_broadcast(ip:[u8;4], destination:[u8;4]) -> bool {
-    destination == [ip[0],ip[1],ip[2],255]
+    if crate::relay::relay_address(ip.into()) {crate::relay::is_broadcast(destination.into())} else {destination == [ip[0],ip[1],ip[2],255]}
 }
 pub const SUPPORTED_VERSION: &str = "13.0.5";
 /// Eden's guest BSD service translates Network::Errno::AGAIN to 11; physical BSD uses 35.
@@ -24,14 +24,51 @@ impl PollErrors {
         let changed=self.0!=cause; self.0=cause; if changed {cause}else{None}
     }
 }
-pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str), Leave }
+/// Maximum consoles admitted to an Eden room, including its host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomSeats(u8);
+impl RoomSeats {
+    pub const MAX: Self = Self(8);
+    pub fn new(n: u8) -> Option<Self> { (2..=Self::MAX.0).contains(&n).then_some(Self(n)) }
+    pub fn get(self) -> u8 { self.0 }
+    pub fn step(self, increase: bool) -> Self {
+        Self(if increase { (self.0 + 1).min(Self::MAX.0) } else { (self.0 - 1).max(2) })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Occupancy { pub members: u32, pub capacity: u32 }
+impl std::fmt::Display for Occupancy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.members, self.capacity)
+    }
+}
+
+pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str, RoomSeats), PrivateHost(u16), PrivateJoin(SocketAddrV4), OfficialJoin(crate::relay::official::Choice, &'a str), SignIn { file: bool }, Leave }
 
 pub fn command(text: &str) -> Option<Command<'_>> {
     let text = text.strip_suffix('\n').unwrap_or(text);
     let text = text.strip_suffix('\r').unwrap_or(text);
     if text.contains(['\n', '\r', '\0']) { return None; }
+    if text == "signin-file" { return Some(Command::SignIn { file: true }); }
     if text == "leave" { return Some(Command::Leave); }
     let (verb, tail) = text.split_once(' ')?;
+    if verb == "official-join" {
+        use crate::relay::official::{Choice, Region};
+        let (region, code) = tail.split_once(' ')?;
+        let region = match region {
+            "auto" => Choice::Auto, "eu" => Choice::Fixed(Region::Europe),
+            "na" => Choice::Fixed(Region::NorthAmericaEast), "sa" => Choice::Fixed(Region::SouthAmerica),
+            _ => return None,
+        };
+        let code = crate::relay::official::partition(code, false).ok()??;
+        return Some(Command::OfficialJoin(region, code));
+    }
+    if verb == "private-host" {return Some(Command::PrivateHost(tail.parse::<std::num::NonZeroU16>().ok()?.get()));}
+    if verb == "private-join" {
+        let (ip,port)=tail.split_once(' ')?;
+        return Some(Command::PrivateJoin(SocketAddrV4::new(ip.parse().ok()?,port.parse::<std::num::NonZeroU16>().ok()?.get())));
+    }
     let (ip, tail) = match verb {
         "join" => { let (host, tail) = tail.split_once(' ')?; (Some(host.parse::<Ipv4Addr>().ok()?), tail) }
         "host" => (None, tail),
@@ -39,21 +76,21 @@ pub fn command(text: &str) -> Option<Command<'_>> {
     };
     let (port, password) = tail.split_once(' ')?;
     let port = port.parse::<std::num::NonZeroU16>().ok()?.get();
-    Some(match ip { Some(ip) => Command::Join(SocketAddrV4::new(ip, port), password), None => Command::Host(port, password) })
+    Some(match ip { Some(ip) => Command::Join(SocketAddrV4::new(ip, port), password), None => Command::Host(port, password, RoomSeats::MAX) })
 }
 
 /// A producer publishes one complete file by rename. Never dispatch on read/unlink failure.
 pub fn consume(path: &Path, run: impl FnOnce(Command<'_>)) -> io::Result<bool> {
-    let file = match fs::File::open(path) {
+    let mut file = match fs::File::open(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         other => other?,
     };
     // A command fits an IPv4 endpoint, the keyboard's 500 Unicode scalars, and separators.
-    let mut bytes = Vec::new();
-    let read = file.take(2049).read_to_end(&mut bytes);
+    let read = crate::https::Scratch::read_limited(&mut file, 2049);
     fs::remove_file(path)?;
-    read?;
-    let cmd = (bytes.len() <= 2048).then(|| std::str::from_utf8(&bytes).ok()).flatten().and_then(command)
+    let scratch = read?;
+    let bytes = scratch.bytes();
+    let cmd = (bytes.len() <= 2048).then(|| std::str::from_utf8(bytes).ok()).flatten().and_then(command)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid command"))?;
     run(cmd);
     Ok(true)
@@ -70,7 +107,7 @@ pub fn game_info() -> Vec<u8> {
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub enum Reply { Roster(u32), Joined(Ipv4Addr), End(&'static str), Other }
+pub enum Reply { Roster(Occupancy), Joined(Ipv4Addr), End(&'static str), Other }
 struct Reader<'a>(&'a [u8]);
 impl Reader<'_> {
     fn take(&mut self, n: usize) -> Option<&[u8]> { let (v, rest) = self.0.split_at_checked(n)?; self.0 = rest; Some(v) }
@@ -88,7 +125,7 @@ pub fn reply(packet: &[u8]) -> Option<Reply> {
             let mut r = Reader(body); r.string()?; r.string()?; let slots = r.num()?; r.take(2)?;
             r.string()?; r.string()?; let n = r.num()?; if n > slots || n > 254 { return None; }
             for _ in 0..n { r.string()?; r.take(4)?; r.string()?; r.take(8)?; for _ in 0..4 { r.string()?; } }
-            if !r.0.is_empty() { return None; } Reply::Roster(n)
+            if !r.0.is_empty() { return None; } Reply::Roster(Occupancy { members: n, capacity: slots })
         }
         8 => Reply::End("name_collision"), 9 => Reply::End("ip_collision"), 10 => Reply::End("version_mismatch"),
         11 => Reply::End("wrong_password"), 12 => Reply::End("room_closed"), 13 => Reply::End("room_full"),
@@ -98,6 +135,17 @@ pub fn reply(packet: &[u8]) -> Option<Reply> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    // The SD event sink came back by operator Ruling 167 (runtime/event_log.rs): event lines
+    // only, written by SSC's own threads. No file is ever read as a command.
+    fn card_runtime_has_no_file_command() {
+        let runtime = include_str!("runtime.rs");
+        for removed in ["command.txt", "developer-automation", "model::consume("] {
+            assert!(!runtime.contains(removed), "{removed}");
+        }
+        assert!(runtime.contains("skyline::logging::log(msg)"));
+    }
+
     use super::*;
     #[test] fn command_idle_and_distinct_errors() {
         let mut reports=PollErrors::default();
@@ -129,7 +177,17 @@ mod tests {
     }
     #[test] fn admission_reply_order() {
         let mut roster=vec![3]; roster.extend([0;8]); roster.extend(8u32.to_be_bytes()); roster.extend([0;2+8+4]);
-        assert_eq!(reply(&roster),Some(Reply::Roster(0))); assert_eq!(reply(&[2,192,168,1,2]),Some(Reply::Joined(Ipv4Addr::new(192,168,1,2))));
+        assert_eq!(reply(&roster),Some(Reply::Roster(Occupancy { members: 0, capacity: 8 }))); assert_eq!(reply(&[2,192,168,1,2]),Some(Reply::Joined(Ipv4Addr::new(192,168,1,2))));
         roster.pop(); assert_eq!(reply(&roster),None);
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn file_sign_in_has_no_arguments() {
+    assert!(matches!(command("signin-file\r\n"), Some(Command::SignIn { file: true })));
+    for invalid in ["signin-file ", "signin-file /path", "signin-file\nleave"] {
+        assert!(command(invalid).is_none());
     }
 }

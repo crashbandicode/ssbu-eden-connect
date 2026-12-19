@@ -1,5 +1,6 @@
 //! The room worker publishes a coherent, already formatted status line.
 //! The UI copies a fixed-size value and can keep its last frame on contention.
+use crate::{model::Occupancy, proxy::Profile};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Mutex;
 
@@ -8,8 +9,10 @@ pub(super) enum Status {
     Idle,
     Pending,
     Connecting(SocketAddrV4),
-    Connected(SocketAddrV4, u32),
-    Hosting(super::public_address::Address, u16, usize),
+    Connected(SocketAddrV4, Occupancy, Profile),
+    Hosting(super::public_address::Address, u16, Occupancy, Profile),
+    Regional(&'static str, u32),
+    Account(&'static str),
     Left,
     Failed(&'static str),
 }
@@ -22,17 +25,20 @@ pub(super) fn publish(value: Status) {
     let visit=super::local_scene::MODE.visit().map_or(0, std::num::NonZeroU64::get);
     if guard.0 == value && guard.2==visit { return; }
     let text = match value {
-        Status::Pending => "Eden Connect pending".into(),
+        Status::Pending => "Connection pending".into(),
         Status::Idle => String::new(),
         Status::Connecting(to) => format!("Connecting to {to}…"),
-        Status::Connected(to, n) => format!("Connected to {to} · {n} {}", members(n as usize)),
-        Status::Hosting(super::public_address::Address::Found(ip), port, n) => format!("Tell guests: {ip}:{port} · {n}/8"),
-        Status::Hosting(super::public_address::Address::Pending, port, n) => format!("Hosting on port {port} · {n}/8"),
-        Status::Hosting(super::public_address::Address::Unavailable, port, n) => format!("Public IP: unavailable · Port {port} · {n}/8"),
+        Status::Connected(to, n, p) => format!("{} · Connected to {to} · {n}", p.name()),
+        Status::Hosting(super::public_address::Address::Found(ip), port, n, p) => format!("Tell guests: {ip}:{port} · {} {n}", p.name()),
+        Status::Hosting(super::public_address::Address::Pending, port, n, p) => format!("Hosting on port {port} · {} {n}", p.name()),
+        Status::Hosting(super::public_address::Address::Unavailable, port, n, p) => format!("Public IP: unavailable · {port} · {} {n}", p.name()),
+        Status::Regional(server, members) => format!("{server} · Local Wireless · {members} online"),
+        Status::Account(message) => message.into(),
         Status::Left => "Left the room".into(),
         Status::Failed(reason) => match reason {
             // restriction: LW-SCOPE
             "unavailable: not in local wireless" => "Unavailable outside Local Wireless",
+            crate::relay::official::MOD_MISMATCH => reason,
             "wrong_password" => "Wrong password",
             "unreachable" => "Host unreachable",
             "admission_timeout" => "Host did not answer the join request",
@@ -51,15 +57,38 @@ pub(super) fn publish(value: Status) {
             _ => "Room connection failed",
         }.into(),
     };
+    let fixed = fixed_part(value, &text);
     let mut line = [0; 96];
     if text.len() < line.len() { line[..text.len()].copy_from_slice(text.as_bytes()); }
     *guard = (value, line,visit);
+    // The card write must not hold the lock the frame reads with try_lock.
+    drop(guard);
+    super::log_status(&fixed);
 }
 
-fn members(count: usize) -> &'static str {
-    if count == 1 { "member" } else { "members" }
+// The part of a status text that is a fixed program string. The rest of a text can carry an
+// address, port or member count, and none of it reaches events.log.
+fn fixed_part(value: Status, text: &str) -> String {
+    match value {
+        Status::Connecting(_) => "Connecting to".into(),
+        Status::Connected(..) => "Connected to".into(),
+        Status::Hosting(super::public_address::Address::Found(_), ..) => "Tell guests".into(),
+        Status::Hosting(super::public_address::Address::Pending, ..) => "Hosting on port".into(),
+        Status::Hosting(..) => "Public IP".into(),
+        Status::Regional(server, _) => format!("{server} · Local Wireless"),
+        Status::Idle | Status::Pending | Status::Account(_) | Status::Left | Status::Failed(_) => text.to_owned(),
+    }
 }
 
+// The worker republishes the same status marker while the trial owns the visit.
+pub(super) fn lan_signin_line(visit: crate::https::Visit, serial: u64, text: &str) {
+    let mut guard = LINE.lock().unwrap_or_else(|poison| poison.into_inner());
+    if !super::https_probe::trial_live(visit, serial) || text.len() >= guard.1.len() { return; }
+    guard.0 = Status::Account(super::https_probe::LAN_MESSAGE);
+    guard.1.fill(0);
+    guard.1[..text.len()].copy_from_slice(text.as_bytes());
+    guard.2 = visit.scene.get();
+}
 
 pub(super) fn line() -> Option<[u8; 96]> {
     let visit=super::local_scene::MODE.visit()?;

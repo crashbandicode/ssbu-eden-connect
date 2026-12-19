@@ -1,0 +1,437 @@
+use super::{load, restore_cold, TABLE_SIZE};
+use std::{io, mem::MaybeUninit, ptr};
+
+/// Scratch owned by the worker-allocated save view, for exactly one private visit.
+pub(crate) struct OrdinaryRatings {
+    generation: u64,
+    owner: usize,
+    table: [u8; TABLE_SIZE],
+    // The native constructor initializes the version, but leaves the body unspecified
+    // before a successful read. Preserve its representation without interpreting it.
+    reply: [MaybeUninit<u8>; 20],
+    version: u8,
+    context: usize,
+    incarnation: usize,
+}
+
+impl OrdinaryRatings {
+    pub(crate) const fn new() -> Self {
+        Self {
+            generation: 0,
+            owner: 0,
+            table: [0; TABLE_SIZE],
+            reply: [MaybeUninit::uninit(); 20],
+            version: 0,
+            context: 0,
+            incarnation: 0,
+        }
+    }
+
+    unsafe fn take_reply(&mut self, ctx: usize, epoch: usize) {
+        if ctx != 0 {
+            self.version = unsafe { ((ctx + 0x100) as *const u8).read() };
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    (ctx + 0x104) as *const MaybeUninit<u8>,
+                    self.reply.as_mut_ptr(),
+                    self.reply.len(),
+                );
+                reset_reply(ctx);
+            }
+        }
+        self.context = ctx;
+        self.incarnation = epoch;
+    }
+
+    unsafe fn return_reply(&mut self, ctx: usize, disposition: ReplyReturn) {
+        match disposition {
+            ReplyReturn::Restore => unsafe {
+                ((ctx + 0x100) as *mut u8).write(self.version);
+                ptr::copy_nonoverlapping(
+                    self.reply.as_ptr(),
+                    (ctx + 0x104) as *mut MaybeUninit<u8>,
+                    self.reply.len(),
+                );
+            },
+            ReplyReturn::Reset => unsafe { reset_reply(ctx) },
+            ReplyReturn::None => {}
+        }
+        self.reply.fill(MaybeUninit::new(0));
+        self.version = 0;
+        self.context = 0;
+        self.incarnation = 0;
+    }
+
+    fn take(&mut self, key: u64, owner: usize, table: &mut [u8; TABLE_SIZE]) -> io::Result<()> {
+        if key == 0 || owner == 0 || self.generation != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        self.table.copy_from_slice(table);
+        restore_cold(table);
+        self.owner = owner;
+        self.generation = key;
+        Ok(())
+    }
+
+    fn give_back(
+        &mut self,
+        key: u64,
+        owner: usize,
+        table: &mut [u8; TABLE_SIZE],
+    ) -> io::Result<()> {
+        if key == 0 || self.generation != key || self.owner != owner {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        table.copy_from_slice(&self.table);
+        self.table.fill(0);
+        self.owner = 0;
+        self.generation = 0;
+        Ok(())
+    }
+}
+
+unsafe fn reset_reply(ctx: usize) {
+    // Reset the constructor's version byte. The v0 three u32/u64 response body
+    // is output-only; clear it independently, without publishing a response or
+    // setting the owner's initialized flag. Native 115/84 still has to succeed.
+    unsafe {
+        ((ctx + 0x100) as *mut u8).write(0);
+        ptr::write_bytes((ctx + 0x104) as *mut u8, 0, 20);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReplyReturn {
+    None,
+    Restore,
+    Reset,
+}
+
+fn reply_return(saved: usize, now: usize, before: usize, after: usize) -> io::Result<ReplyReturn> {
+    if before == usize::MAX || after == usize::MAX {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    match (saved, now) {
+        (0, 0) => Ok(ReplyReturn::None), // unmaterialized, or genuinely retired
+        (0, _) if before.checked_add(1) == Some(after) => Ok(ReplyReturn::Reset),
+        (_, _) if saved == now && before == after => Ok(ReplyReturn::Restore),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+// Called at settled Main. The sole ctor +22b8d6c publishes all three links
+// before publishing root at +22b9200; no recorded birth is needed for first L3.
+unsafe fn owned_rating_manager(base: usize, root: usize, expected: usize) -> io::Result<usize> {
+    let hub = unsafe { load(root, 8) };
+    let owner = unsafe { load(hub, 0xa8) };
+    if owner == 0
+        || (expected != 0 && expected != owner)
+        || unsafe { load(hub, 0xa0) } != base + 0x509cbb8
+        || unsafe { load(owner, 8) } != root
+        || unsafe { load(owner, 0x30) } != base + 0x509cd58
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(owner)
+}
+
+// Only read the two native job collections while their own locks are held.
+unsafe fn check_rating_jobs(base: usize, scheduler: usize) -> io::Result<()> {
+    let mut node = unsafe { load(scheduler, 0x30) };
+    let start = unsafe { load(scheduler, 0x10) };
+    let end = unsafe { load(scheduler, 0x18) };
+    let mut remaining = end.saturating_sub(start) / 0x18;
+    while node != 0 {
+        if remaining == 0 || node & 7 != 0 || node < start || node > end.saturating_sub(0x18) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if unsafe { load(node, 0x10) } == base + 0x509e018 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        remaining -= 1;
+        node = unsafe { load(node, 8) };
+    }
+    for index in 0..16 {
+        let slot = scheduler + 0x60 + index * 0x208;
+        if unsafe { (slot as *const u8).read_volatile() } != 0
+            && unsafe { load(slot, 8) } == base + 0x509e018
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "switch")]
+mod game {
+    use super::*;
+    use skyline::hooks::InlineCtx;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static INCARNATION: AtomicUsize = AtomicUsize::new(0);
+
+    #[skyline::hook(offset = 0x170d5ac, inline)]
+    unsafe fn ssc_rating_context_published(_ctx: &InlineCtx) {
+        if !crate::runtime::quickplay::private_selected_this_boot() { return; }
+        // Retail publishes a freshly allocated, fully constructed TaskRating holder here.
+        let _ = INCARNATION.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            Some(old.saturating_add(1))
+        });
+    }
+
+    pub(in super::super) fn install() {
+        skyline::install_hooks!(ssc_rating_context_published);
+    }
+
+    unsafe extern "C" {
+        #[link_name = "_ZNSt3__115recursive_mutex8try_lockEv"]
+        fn try_recursive(lock: usize) -> bool;
+        #[link_name = "_ZNSt3__115recursive_mutex6unlockEv"]
+        fn unlock_recursive(lock: usize);
+    }
+
+    struct Held(usize);
+
+    impl Held {
+        unsafe fn acquire(lock: usize) -> io::Result<Self> {
+            if unsafe { try_recursive(lock) } {
+                Ok(Self(lock))
+            } else {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            unsafe { unlock_recursive(self.0) };
+        }
+    }
+
+    unsafe fn idle_scheduler(base: usize, system: usize) -> io::Result<Option<(Held, Held)>> {
+        let scheduler = unsafe { load(system, 0x30) };
+        if scheduler == 0 {
+            // +22b8ee8 starts it null. A rating job cannot enqueue without it.
+            return Ok(None);
+        }
+        // The game's list lock spans the actual callback, destructor and unlink
+        // (+22de3fc..+22de4b4). Its separate fixed slots have their own mutex.
+        let list = unsafe { Held::acquire(scheduler + 0x40) }?;
+        let fixed = unsafe { Held::acquire(scheduler + 0x20e0) }?;
+        unsafe { check_rating_jobs(base, scheduler) }?;
+        Ok(Some((list, fixed)))
+    }
+
+    unsafe fn rating_context(base: usize, owner: usize) -> io::Result<usize> {
+        let entries = unsafe { load(base, 0x533a0b8) };
+        if entries != 0 {
+            for i in 0..8 {
+                let entry = entries + i * 0x18;
+                if unsafe { load(entry, 0) } & 0xff_ffff_ffff != 0x0006_d889_2622 {
+                    continue;
+                }
+                let holder = unsafe { load(entry, 8) };
+                if unsafe { load(entry, 0x10) } != owner + 0x30
+                    || holder != unsafe { load(owner, 0x38) }
+                {
+                    break;
+                }
+                if holder == 0 {
+                    return Ok(0);
+                }
+                if unsafe { load(holder, 0) } != base + 0x509cd00 {
+                    break;
+                }
+                let ctx = unsafe { load(holder, 0x10) };
+                if ctx == 0 || unsafe { load(ctx, 0xf8) } != base + 0x509cd38 {
+                    break;
+                }
+                if !unsafe { super::super::cleared_rating_reply(ctx) } {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                return Ok(ctx);
+            }
+        }
+        Err(io::ErrorKind::InvalidData.into())
+    }
+
+    unsafe fn with_idle_owner<T>(
+        base: usize,
+        expected: usize,
+        f: impl FnOnce(usize, usize, usize) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let root = unsafe { load(base, 0x52c4c58) };
+        let owner = unsafe { owned_rating_manager(base, root, expected) }?;
+        let system = unsafe { load(base, 0x533a0a0) };
+        if system == 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let _guards = unsafe { idle_scheduler(base, system) }?;
+        if unsafe { ((owner + 0x10) as *const u32).read_volatile() } != 0 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let ctx = unsafe { rating_context(base, owner) }?;
+        let epoch = INCARNATION.load(Ordering::Acquire);
+        if epoch == usize::MAX {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        f(owner, ctx, epoch)
+    }
+
+    impl OrdinaryRatings {
+        pub(in super::super) unsafe fn claim(
+            &mut self,
+            base: usize,
+            key: u64,
+            observed_birth: usize,
+        ) -> io::Result<usize> {
+            unsafe {
+                with_idle_owner(base, observed_birth, |owner, ctx, epoch| {
+                    if ctx != 0 && load(ctx, 0) != 0 {
+                        // A still-connected previous DataStore client has not retired.
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    self.take(key, owner, &mut *((owner + 0xc0) as *mut [u8; TABLE_SIZE]))?;
+                    self.take_reply(ctx, epoch);
+                    Ok(owner)
+                })
+            }
+        }
+
+        pub(in super::super) unsafe fn retire(&mut self, base: usize, key: u64) -> io::Result<()> {
+            unsafe {
+                with_idle_owner(base, self.owner, |owner, ctx, epoch| {
+                    let disposition = reply_return(self.context, ctx, self.incarnation, epoch)?;
+                    if ctx != 0 && load(ctx, 0) != 0 {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    self.give_back(key, owner, &mut *((owner + 0xc0) as *mut [u8; TABLE_SIZE]))?;
+                    self.return_reply(ctx, disposition);
+                    Ok(())
+                })
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "switch")]
+pub(super) use game::install;
+
+#[cfg(test)]
+mod tests {
+    use super::super::{cold, SLOTS};
+    use super::*;
+
+    #[test]
+    fn missing_birth_requires_the_same_retail_owner_graph() {
+        let base = 0x1000;
+        let mut root = [0usize; 2];
+        let mut hub = [0usize; 22];
+        let mut owner = [0usize; 7];
+        let owner_ptr = owner.as_mut_ptr() as usize;
+        let root_ptr = root.as_mut_ptr() as usize;
+        root[1] = hub.as_mut_ptr() as usize;
+        hub[0xa0 / 8] = base + 0x509cbb8;
+        hub[0xa8 / 8] = owner_ptr;
+        owner[1] = root_ptr;
+        owner[0x30 / 8] = base + 0x509cd58;
+        let check = |previous| unsafe { owned_rating_manager(base, root_ptr, previous) };
+        assert_eq!(check(0).unwrap(), owner_ptr);
+        assert_eq!(check(owner_ptr).unwrap(), owner_ptr);
+        assert!(check(owner_ptr + 8).is_err());
+        owner[1] = 0;
+        assert!(check(0).is_err());
+        // The retail reader traverses this complete graph through integer addresses.
+        std::hint::black_box((&root, &hub, &owner));
+    }
+
+    #[test]
+    fn private_or_stock_rating_node_excludes_claim_even_after_callback_clears_pending() {
+        let base = 0x1000;
+        let mut scheduler = vec![0usize; 0x20e8 / 8];
+        let mut node = [0usize; 4];
+        let ptr = node.as_mut_ptr() as usize;
+        scheduler[0x10 / 8] = ptr;
+        scheduler[0x18 / 8] = ptr + std::mem::size_of_val(&node);
+        scheduler[0x30 / 8] = ptr;
+        let scheduler_ptr = scheduler.as_ptr() as usize;
+        let check = || unsafe { check_rating_jobs(base, scheduler_ptr) };
+        node[2] = base + 0x509e018;
+        assert_eq!(check().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        node[2] = base + 0x509cd00;
+        assert!(check().is_ok());
+        scheduler[0x60 / 8] = 1;
+        scheduler[0x68 / 8] = base + 0x509e018;
+        assert_eq!(check().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        scheduler[0x60 / 8] = 0;
+        assert!(check().is_ok());
+        std::hint::black_box((&node, &scheduler));
+    }
+
+    #[test]
+    fn reply_scratch_requires_the_original_incarnation_or_a_private_birth() {
+        assert_eq!(reply_return(0, 0, 0, 0).unwrap(), ReplyReturn::None);
+        assert_eq!(reply_return(0, 0, 0, 1).unwrap(), ReplyReturn::None);
+        assert_eq!(reply_return(0, 16, 0, 1).unwrap(), ReplyReturn::Reset);
+        assert_eq!(reply_return(16, 16, 4, 4).unwrap(), ReplyReturn::Restore);
+        assert!(reply_return(16, 16, 4, 5).is_err()); // allocator reused the same address
+        assert!(reply_return(16, 32, 4, 5).is_err());
+        assert!(reply_return(16, 0, 4, 4).is_err());
+        assert!(reply_return(0, 16, 4, 4).is_err());
+        assert!(reply_return(0, 16, 4, 6).is_err());
+    }
+
+    #[test]
+    fn scratch_preserves_the_opaque_ordinary_representation_and_neighbour_bytes() {
+        let mut ordinary = OrdinaryRatings::new();
+        let original: [u8; 0x120] = std::array::from_fn(|i| (i % 251) as u8);
+        let mut ctx = original;
+        let address = ctx.as_mut_ptr() as usize;
+        unsafe { ordinary.take_reply(address, 2) };
+        assert_eq!(ctx[0x100], 0);
+        assert_eq!(ctx[0x104..0x118], [0; 20]);
+        assert_eq!(ctx[0x101..0x104], original[0x101..0x104]);
+        ctx[0x104..0x118].fill(0xd1);
+        let disposition = reply_return(ordinary.context, address, ordinary.incarnation, 2).unwrap();
+        unsafe { ordinary.return_reply(address, disposition) };
+        assert_eq!(ctx, original);
+        unsafe { ordinary.take_reply(0, 2) };
+        let disposition = reply_return(ordinary.context, address, ordinary.incarnation, 3).unwrap();
+        unsafe { ordinary.return_reply(address, disposition) };
+        assert_eq!(ctx[0x104..0x118], [0; 20]);
+        assert_eq!(ctx[..0x100], original[..0x100]);
+        assert_eq!(ctx[0x118..], original[0x118..]);
+    }
+
+    #[test]
+    fn ordinary_roster_and_summary_survive_private_write() {
+        let mut saved = OrdinaryRatings::new();
+        let original = std::array::from_fn(|i| (i % 251 + 1) as u8);
+        let mut native = original;
+        saved.take(7, 16, &mut native).unwrap();
+        assert!(cold(&native));
+        native[8..20].fill(0xb1);
+        native[SLOTS..].fill(0xa5);
+        saved.give_back(7, 16, &mut native).unwrap();
+        assert_eq!(native, original);
+        assert!(saved.table.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn stale_claim_and_mismatched_return_preserve_both_views() {
+        let mut saved = OrdinaryRatings::new();
+        let mut native = [0x6d; TABLE_SIZE];
+        assert!(saved.take(0, 16, &mut native).is_err());
+        assert_eq!(native, [0x6d; TABLE_SIZE]);
+        saved.take(7, 16, &mut native).unwrap();
+        let changed = [0xee; TABLE_SIZE];
+        native = changed;
+        assert!(saved.take(8, 16, &mut native).is_err());
+        assert!(saved.give_back(7, 32, &mut native).is_err());
+        assert!(saved.give_back(8, 16, &mut native).is_err());
+        assert_eq!(native, changed);
+        saved.give_back(7, 16, &mut native).unwrap();
+        assert_eq!(native, [0x6d; TABLE_SIZE]);
+        assert!(saved.give_back(7, 16, &mut native).is_err());
+    }
+}

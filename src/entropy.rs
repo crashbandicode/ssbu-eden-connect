@@ -36,7 +36,7 @@ pub(crate) fn fill(out: &mut [u8]) -> io::Result<()> {
     unsafe {
         let open_rc = get_service(&mut handle, b"csrng".as_ptr(), 5);
         if open_rc != 0 {
-            out.fill(0);
+            crate::https::wipe(out);
             return Err(io::Error::from_raw_os_error(open_rc as i32));
         }
         let tls: *mut u32;
@@ -59,7 +59,7 @@ pub(crate) fn fill(out: &mut [u8]) -> io::Result<()> {
             rc => Err(io::Error::from_raw_os_error(rc as i32)),
         });
         if result.is_err() {
-            out.fill(0);
+            crate::https::wipe(out);
         }
         result
     }
@@ -71,7 +71,7 @@ mod tests {
 
     #[test]
     fn csrng_maps_the_exact_output_length() {
-        for size in [16, 24] {
+        for size in [8, 16, 18, 24, 26, 58] {
             let words = entropy_request(0x5a_1234_5678, size);
             assert_eq!(&words[..5], &[0x0100_0004, 8, size, 0x1234_5678, 0xa000_0014]);
             assert_eq!(&words[5..], &[0, 0, 0, u32::from_le_bytes(*b"SFCI"), 0, 0, 0, 0]);

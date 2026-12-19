@@ -12,9 +12,9 @@ const ROW_SIZE: usize = 700;
 const INSERT: usize = 7528;
 const CLOCK_LABEL: usize = 3172;
 const LABEL_SIZE: usize = 168 + 128;
-const LABEL_NAMES: [&[u8]; 6] = [b"eden_label0", b"eden_label1", b"eden_label2", b"eden_label3", b"eden_label4", b"eden_label5"];
-// Six sibling rows, each with room for a worker-formatted address or prompt.
-const ROW_NAMES: [&[u8];6] = [b"eden_btn",b"eden_title",b"eden_field_1",b"eden_field_2",b"eden_field_3",b"eden_field_4"];
+const LABEL_NAMES: [&[u8]; 7] = [b"eden_label0", b"eden_label1", b"eden_label2", b"eden_label3", b"eden_label4", b"eden_label5", b"eden_label6"];
+// Seven sibling rows, each with room for a worker-formatted address or prompt.
+const ROW_NAMES: [&[u8];7] = [b"eden_btn",b"eden_title",b"eden_field_1",b"eden_field_2",b"eden_field_3",b"eden_field_4",b"eden_field_5"];
 const BACKGROUND:usize = 2892;
 const BACKGROUND_SIZE:usize = 136;
 const FORM_STATUS_SIZE:usize=LABEL_SIZE;
@@ -74,7 +74,7 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
         let (prefix, tail)=buffer.split_at_mut(label_start);
         let row=&mut prefix[start..start+BACKGROUND_SIZE];
         let label=&mut tail[..LABEL_SIZE];
-        let y = if index == 0 { 65.5 } else { 365.5 - (index - 1) as f32 * 133.0 };
+        let y = if index == 0 { 65.5 } else { 365.5 - (index - 1) as f32 * 110.0 };
         for (pane, name) in [(&mut *row, *name), (&mut *label, LABEL_NAMES[index])] {
             pane[8] &= !1;
             pane[12..36].fill(0);
@@ -86,7 +86,8 @@ pub fn add_button(buffer: &mut [u8], actual: usize) -> Option<usize> {
         // Stock dashboard title material, untextured with a white endpoint.
         row[100..102].copy_from_slice(&3u16.to_le_bytes());
         row[76..80].copy_from_slice(&400f32.to_le_bytes());
-        row[80..84].copy_from_slice(&143f32.to_le_bytes());
+        let height = if index==0 {143f32} else {108f32};
+        row[80..84].copy_from_slice(&height.to_le_bytes());
         put32(label, 4, LABEL_SIZE);
         let center=if index==0 {-327f32} else {-367f32};
         label[44..48].copy_from_slice(&center.to_le_bytes());
@@ -125,7 +126,30 @@ const LOCAL_LAYOUT:usize=126624;
 const LOCAL_LEN:usize=22064;
 const LOCAL_NEW:usize=LOCAL_ARCHIVE.next_multiple_of(16);
 const LOCAL_TEXT:usize=168+192;
-pub const LOCAL_CAPACITY:usize=LOCAL_NEW+LOCAL_LEN+LOCAL_TEXT;
+// A solid Picture can cover one horizontal run. Version 3 has at most
+// fifteen disjoint runs per row. Hidden children belong to one native parent.
+pub(crate) const QR_RUNS: usize = 29 * 15;
+const PICTURE: usize = 104;
+const QR_SIZE: usize = PICTURE * (1 + QR_RUNS) + 16; // parent, pas1, children, pae1
+pub const LOCAL_CAPACITY:usize=LOCAL_NEW+LOCAL_LEN+LOCAL_TEXT+QR_SIZE;
+
+fn qr_picture(dst: &mut [u8], material: u16, backing: bool) {
+    dst.fill(0);
+    dst[..4].copy_from_slice(b"pic1");
+    put32(dst, 4, PICTURE);
+    dst[10] = 255;
+    let name: &[u8] = if backing { b"ssc_qr" } else { b"qr_run" };
+    dst[12..12+name.len()].copy_from_slice(name);
+    for at in [68,72] { dst[at..at+4].copy_from_slice(&1f32.to_le_bytes()); }
+    if backing {
+        dst[48..52].copy_from_slice(&100f32.to_le_bytes());
+        for at in [76,80] { dst[at..at+4].copy_from_slice(&296f32.to_le_bytes()); }
+        dst[84..100].fill(255);
+    } else {
+        for at in [87,91,95,99] { dst[at] = 255; }
+    }
+    dst[100..102].copy_from_slice(&material.to_le_bytes());
+}
 
 pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
     if actual!=LOCAL_ARCHIVE || buffer.len()<LOCAL_CAPACITY
@@ -135,10 +159,10 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
     buffer[actual..LOCAL_NEW].fill(0);
     buffer.copy_within(LOCAL_LAYOUT..LOCAL_LAYOUT+INSERT,LOCAL_NEW);
     buffer.copy_within(LOCAL_LAYOUT+19452..LOCAL_LAYOUT+19452+168,LOCAL_NEW+INSERT);
-    buffer.copy_within(LOCAL_LAYOUT+INSERT..LOCAL_LAYOUT+LOCAL_LEN,LOCAL_NEW+INSERT+LOCAL_TEXT);
+    buffer.copy_within(LOCAL_LAYOUT+INSERT..LOCAL_LAYOUT+LOCAL_LEN,LOCAL_NEW+INSERT+LOCAL_TEXT+QR_SIZE);
     let layout=&mut buffer[LOCAL_NEW..LOCAL_CAPACITY];
-    put32(layout,12,LOCAL_LEN+LOCAL_TEXT);
-    layout[16..18].copy_from_slice(&149u16.to_le_bytes());
+    put32(layout,12,LOCAL_LEN+LOCAL_TEXT+QR_SIZE);
+    layout[16..18].copy_from_slice(&(149u16 + QR_RUNS as u16 + 3).to_le_bytes());
     let t=&mut layout[INSERT..INSERT+LOCAL_TEXT];
     put32(t,4,LOCAL_TEXT);
     t[8] &= !1;
@@ -147,6 +171,15 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
     t[76..80].copy_from_slice(&860f32.to_le_bytes());t[80..84].copy_from_slice(&58f32.to_le_bytes());
     t[112..116].copy_from_slice(&26f32.to_le_bytes());t[116..120].copy_from_slice(&38f32.to_le_bytes());
     reserve_text(t);
+    // The status TextBox's native material already supplies the solid endpoints.
+    let material = u16::from_le_bytes([t[88], t[89]]);
+    let qr = &mut layout[INSERT+LOCAL_TEXT..INSERT+LOCAL_TEXT+QR_SIZE];
+    qr_picture(&mut qr[..PICTURE], material, true);
+    qr[PICTURE..PICTURE+8].copy_from_slice(b"pas1\x08\0\0\0");
+    for strip in qr[PICTURE+8..QR_SIZE-8].as_chunks_mut::<PICTURE>().0 {
+        qr_picture(strip, material, false);
+    }
+    qr[QR_SIZE-8..].copy_from_slice(b"pae1\x08\0\0\0");
     put32(buffer,832+8,LOCAL_NEW-LOCAL_DATA);
     put32(buffer,832+12,LOCAL_CAPACITY-LOCAL_DATA);
     put32(buffer,8,LOCAL_CAPACITY);
@@ -155,9 +188,82 @@ pub fn add_status(buffer:&mut [u8],actual:usize)->Option<usize> {
 
 mod waiting;
 
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) enum BannerMode {
+    Nintendo,
+    Private(&'static str),
+    Pending,
+    Refused,
+    /// A switch or open that did not finish, named by its cause.
+    Cause(&'static str),
+    /// A cause on a file-defined service: the text around the service's name.
+    Named { before: &'static str, name: &'static str, after: &'static str },
+    RestartForSwitch,
+    RecoveryClosed,
+}
+
+/// Bytes the banner text may have.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) const BANNER_BYTES: usize = 21;
+
+#[cfg(any(test, target_os = "switch"))]
+impl BannerMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            // Nintendo's own Online has no banner: nothing is painted.
+            Self::Nintendo => "",
+            Self::Private(label) | Self::Cause(label) => label,
+            Self::Pending => "Parking and switching...",
+            // A named cause has no fixed text; `text` builds it.
+            Self::Refused | Self::Named { .. } => "Switch failed",
+            Self::RestartForSwitch => "Restart Smash, then L3",
+            Self::RecoveryClosed => "Save recovery failed",
+        }
+    }
+
+    /// The banner text. A named cause shows the service's own name when the
+    /// whole text fits the banner and the word "service" when it does not.
+    pub(crate) fn text(self, buffer: &mut [u8; BANNER_BYTES]) -> &str {
+        let Self::Named { before, name, after } = self else { return self.label() };
+        let name = if !name.is_empty() && before.len() + name.len() + after.len() <= BANNER_BYTES { name }
+            else if before.is_empty() { "Service" } else { "service" };
+        let mut length = 0;
+        for part in [before, name, after] {
+            let Some(room) = buffer.get_mut(length..length + part.len()) else { return Self::Refused.label() };
+            room.copy_from_slice(part.as_bytes());
+            length += part.len();
+        }
+        std::str::from_utf8(&buffer[..length]).unwrap_or(Self::Refused.label())
+    }
+
+    /// What the UI pass does with the banner pane: paint this text and show
+    /// the pane, or with `None` hide the pane.
+    pub(crate) fn painted(self, buffer: &mut [u8; BANNER_BYTES]) -> Option<&str> {
+        Some(self.text(buffer)).filter(|text| !text.is_empty())
+    }
+}
+
 // Commit only after the directory, pane tree and all copy ranges have been validated.
 pub fn add_waiting_status(archive: &mut [u8]) -> bool {
     let Some(edit) = waiting::plan(archive) else { return false; };
+    insert_status(archive, edit, None);
+    true
+}
+
+/// Add a hidden text sibling to the shared Main card. Only the Online instance
+/// is shown by the UI pass; its native focused and unfocused captions stay intact.
+pub fn add_mode_banner(archive: &mut [u8]) -> bool {
+    let Some(edit) = waiting::main_button(archive) else { return false; };
+    let source = edit.data + edit.layout.start + edit.source;
+    let anchor = |at| f32::from_le_bytes(archive[at..at + 4].try_into().unwrap());
+    let (x, y) = (anchor(source + 44), anchor(source + 48));
+    if !x.is_finite() || !y.is_finite() { return false; }
+    // Beside the globe on the same card, above the stock caption and help bar.
+    insert_status(archive, edit, Some((x + 234.0, y + 120.0)));
+    true
+}
+
+fn insert_status(archive: &mut [u8], edit: waiting::Edit, banner: Option<(f32, f32)>) {
     let data = edit.data;
     if let Some((node, old, dest)) = edit.move_help {
         archive.copy_within(data + old.start..data + old.end, data + dest);
@@ -169,6 +275,9 @@ pub fn add_waiting_status(archive: &mut [u8]) -> bool {
     put32(archive, edit.node + 12, edit.layout.end + LOCAL_TEXT);
     let layout = &mut archive[data + edit.layout.start..data + edit.layout.end + LOCAL_TEXT];
     layout.copy_within(insert..original,insert+LOCAL_TEXT);
+    // A banner is inserted before its source, so the same native parent
+    // supplies the caption's transform and clipping bounds.
+    let source = source + usize::from(source >= insert) * LOCAL_TEXT;
     layout.copy_within(source..source+168,insert);
     put32(layout,12,original+LOCAL_TEXT);
     let count=u16::from_le_bytes(layout[16..18].try_into().unwrap());
@@ -177,16 +286,19 @@ pub fn add_waiting_status(archive: &mut [u8]) -> bool {
     put32(pane,4,LOCAL_TEXT);
     pane[8]&=!1;
     pane[9]=0;
+    if banner.is_some() { pane[10] = 255; }
     pane[12..36].fill(0);
     pane[12..23].copy_from_slice(b"eden_status");
-    pane[44..48].copy_from_slice(&560f32.to_le_bytes());
-    pane[48..52].copy_from_slice(&425f32.to_le_bytes());
+    let (x, y) = banner.unwrap_or((560.0, 425.0));
+    pane[44..48].copy_from_slice(&x.to_le_bytes());
+    pane[48..52].copy_from_slice(&y.to_le_bytes());
     pane[68..72].copy_from_slice(&1f32.to_le_bytes());
     pane[72..76].copy_from_slice(&1f32.to_le_bytes());
-    pane[76..80].copy_from_slice(&745f32.to_le_bytes());
-    pane[80..84].copy_from_slice(&58f32.to_le_bytes());
-    pane[112..116].copy_from_slice(&28f32.to_le_bytes());
-    pane[116..120].copy_from_slice(&34f32.to_le_bytes());
+    let (width, height, font_x, font_y): (f32, f32, f32, f32) =
+        if banner.is_some() { (300.0, 42.0, 21.0, 26.0) } else { (745.0, 58.0, 28.0, 34.0) };
+    pane[76..80].copy_from_slice(&width.to_le_bytes());
+    pane[80..84].copy_from_slice(&height.to_le_bytes());
+    pane[112..116].copy_from_slice(&font_x.to_le_bytes());
+    pane[116..120].copy_from_slice(&font_y.to_le_bytes());
     reserve_text(pane);
-    true
 }

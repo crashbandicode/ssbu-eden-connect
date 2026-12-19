@@ -1,13 +1,23 @@
 //! Switch transport, station worker and guarded main-import adapter.
 mod game;
+mod event_log;
 mod dashboard_asset;
+pub(crate) use dashboard_asset::symbol as loader_symbol;
 mod dashboard;
 mod keyboard;
 mod editor;
 mod local_scene;
 mod room_status;
+pub(crate) mod https_probe;
 mod public_address;
+mod private;
+mod outer_lease;
+mod regional_lease;
+mod v3_lobby;
+mod quickplay;
+mod mode_provider;
 use room_status::Status;
+use crate::proxy::Profile;
 mod heap;
 use crate::verbs::{Marks, Verb};
 static MARKS: Marks = Marks::new();
@@ -20,17 +30,15 @@ use skyline::{libc, nn};
 use std::{
     cell::UnsafeCell,
     fs,
-    io::{self, Write},
+    io,
     mem::{size_of, MaybeUninit},
     net::{Ipv4Addr, SocketAddrV4},
     path::Path,
     time::{Duration, Instant},
 };
 
-const DIR: &str = "sd:/ultimate/eden-connect";
-const CMD: &str = "sd:/ultimate/eden-connect/command.txt";
-const EVENTS: &str = "sd:/ultimate/eden-connect/events.log";
-const LAST: &str = "sd:/ultimate/eden-connect/last-host.txt";
+const DIR: &str = "sd:/ultimate/smash-switch-connect";
+const LAST: &str = "sd:/ultimate/smash-switch-connect/last-host.txt";
 pub(crate) static ADMISSION: crate::session_record::Store = crate::session_record::Store::new();
 static BOOK:crate::socket_book::Book=crate::socket_book::Book::new();
 static OUTBOX:std::sync::OnceLock<crate::outbox::Writer>=std::sync::OnceLock::new();
@@ -78,7 +86,8 @@ fn normal_io() -> bool {
 }
 static UDP_SENT:AtomicU64=AtomicU64::new(0);
 static UDP_RECEIVED:AtomicU64=AtomicU64::new(0);
-struct Udp(i32, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>);
+struct BoundUdp(i32, Option<crate::relay::park_transport::ManagedSocket<'static>>);
+struct Udp(std::sync::Arc<BoundUdp>, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>);
 unsafe extern "C" {
     #[link_name="nnsocketClose"]
     fn close_udp(fd:i32)->i32;
@@ -98,31 +107,59 @@ fn errno() -> io::Error {
     unsafe { io::Error::from_raw_os_error(*libc::errno_loc() as i32) }
 }
 fn socket_failure(call: &str, e: io::Error) -> io::Error {
-    event(&format!(
-        "socket_error call={call} errno={:?}",
-        e.raw_os_error()
-    ));
+    // Every occurrence stays in the Skyline log. This can run per packet and on any thread, so
+    // it only counts here; the worker writes events.log (see `flush_socket_errors`).
+    log_only(&format!("socket_error call={call} errno={:?}", e.raw_os_error()));
+    SOCKET_ERRORS.record(call, e.raw_os_error());
     e
 }
-impl Drop for Udp {
+static SOCKET_ERRORS: event_log::SocketErrors = event_log::SocketErrors::new();
+// Worker only: one line for the first error of each (call, code) pair of this visit.
+fn flush_socket_errors() {
+    SOCKET_ERRORS.first_lines(event);
+}
+// Worker only, when a visit ends: the count of every pair, then the table starts over.
+fn socket_error_summary() {
+    flush_socket_errors();
+    if let Some(line) = SOCKET_ERRORS.summary() { event(&line); }
+}
+impl Drop for BoundUdp {
     fn drop(&mut self) {
-        unsafe {
-            if self.0>=0 && close_udp(self.0)<0 {
-                event(&format!("socket_error call=close errno={:?}",errno().raw_os_error()));
-            }
+        if self.0 >= 0 {
+            let success = unsafe { close_udp(self.0) } == 0;
+            if let Some(owner) = self.1.take() { owner.closed(success); }
+            if !success { socket_failure("close", errno()); }
         }
     }
 }
-impl Udp {
-    fn open(port:u16, visit:std::num::NonZeroU64) -> io::Result<Self> {
-        if !local_scene::MODE.permits(Some(visit)) { return Err(io::ErrorKind::NotConnected.into()); }
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-        if fd < 0 {
-            return Err(socket_failure("socket", errno()));
+impl BoundUdp {
+    fn bound_address(&self) -> io::Result<SocketAddrV4> {
+        let mut addr = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+        let mut size = size_of_val(&addr) as _;
+        if unsafe { libc::getsockname(self.0, (&mut addr as *mut libc::sockaddr_in).cast(), &mut size) } < 0 {
+            return Err(errno());
         }
-        CONTROL_FAILED.store(false,Relaxed);
-        let sock = Self(fd,visit,None,None);
-        let a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port));
+        Ok(SocketAddrV4::new(Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()), u16::from_be(addr.sin_port)))
+    }
+    fn local_endpoint(&self) -> SocketAddrV4 {
+        let port = self.bound_address().map_or(0, |a| a.port());
+        SocketAddrV4::new(room_status::lan_address().unwrap_or(Ipv4Addr::UNSPECIFIED), port)
+    }
+    fn bind_socket(port: u16) -> io::Result<Self> {
+        Self::bind_address(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
+    }
+    fn bind_address(address: SocketAddrV4) -> io::Result<Self> {
+        Self::bind_scoped(address, None)
+    }
+    fn bind_private(port: u16, bound: quickplay::BoundService) -> io::Result<Self> {
+        Self::bind_scoped(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port), Some(bound))
+    }
+    fn bind_scoped(address: SocketAddrV4, bound: Option<quickplay::BoundService>) -> io::Result<Self> {
+        let (fd, owner) = quickplay::park::open_socket(bound, || unsafe {
+            libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0)
+        }).map_err(|e| socket_failure("socket", e))?;
+        let sock = Self(fd, owner);
+        let a = native(address);
         if unsafe {
             libc::bind(
                 fd,
@@ -136,17 +173,19 @@ impl Udp {
         Ok(sock)
     }
 }
-impl Socket for Udp {
-    type Address = SocketAddrV4;
-    type Error = io::Error;
-    fn send(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
-        let mut terminal=[0;12];
-        let bytes=if let Some(closing)=&mut self.2 {
-            if !local_scene::MODE.permits(Some(self.1)) && !local_scene::closing_window(self.1) {return Err(io::ErrorKind::NotConnected.into());}
-            let Some(n)=closing.terminal(to,bytes,&mut terminal) else {return Ok(0);};
-            &terminal[..n]
-        } else if normal_io() && local_scene::MODE.permits(Some(self.1)) { bytes }
-        else { return Err(io::ErrorKind::NotConnected.into()); };
+impl BoundUdp {
+    fn write(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
+        self.write_unlogged(to, bytes).map_err(|error| socket_failure("sendto", error))
+    }
+    fn write_packet(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<()> {
+        match self.write_unlogged(to, bytes)? {
+            0 => Ok(()), // Nonblocking UDP. A later control tick retries.
+            n if n == bytes.len() => Ok(()),
+            _ => Err(io::ErrorKind::WriteZero.into()),
+        }
+    }
+    fn write_unlogged(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
+        let _permit = self.1.as_ref().map(|m| quickplay::park::permit(m.owner())).transpose()?;
         let a = native(to);
         let n = unsafe {
             libc::sendto(
@@ -163,21 +202,19 @@ impl Socket for Udp {
             if model::would_block(e.raw_os_error()) {
                 Ok(0)
             } else {
-                Err(socket_failure("sendto", e))
+                Err(e)
             }
         } else {
             UDP_SENT.fetch_add(1,Relaxed);
             Ok(n as usize)
         }
     }
-    fn receive(
-        &mut self,
-        buf: &mut [u8; MTU_MAX],
-    ) -> io::Result<Option<(SocketAddrV4, PacketReceived)>> {
-        if !(local_scene::MODE.permits(Some(self.1)) && (self.2.is_some() || normal_io()) || self.2.is_some() && local_scene::closing_window(self.1)) { return Err(io::ErrorKind::NotConnected.into()); }
+    fn read(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+        self.read_unlogged(wire).map_err(|error| socket_failure("recvfrom", error))
+    }
+    fn read_unlogged(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
         let mut a = native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
         let mut len = size_of::<libc::sockaddr_in>() as _;
-        let mut wire = [0u8; MTU_MAX + 1];
         let n = unsafe {
             libc::recvfrom(
                 self.0,
@@ -193,20 +230,52 @@ impl Socket for Udp {
             return if model::would_block(e.raw_os_error()) {
                 Ok(None)
             } else {
-                Err(socket_failure("recvfrom", e))
+                Err(e)
             };
         }
         UDP_RECEIVED.fetch_add(1,Relaxed);
         let n = n as usize;
+        Ok(Some((SocketAddrV4::new(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()), u16::from_be(a.sin_port)),n)))
+    }
+}
+impl Udp {
+    fn open(port:u16, visit:std::num::NonZeroU64) -> io::Result<Self> {
+        if !local_scene::MODE.permits(Some(visit)) { return Err(io::ErrorKind::NotConnected.into()); }
+        Ok(Self(std::sync::Arc::new(BoundUdp::bind_socket(port)?), visit, None, None))
+    }
+    fn local_endpoint(&self) -> SocketAddrV4 { self.0.local_endpoint() }
+    fn write(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> { self.0.write(to, bytes) }
+    fn read(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4,usize)>> {
+        if !(local_scene::MODE.permits(Some(self.1)) && (self.2.is_some() || normal_io()) || self.2.is_some() && local_scene::closing_window(self.1)) { return Err(io::ErrorKind::NotConnected.into()); }
+        self.0.read(wire)
+    }
+}
+impl Socket for Udp {
+    type Address = SocketAddrV4;
+    type Error = io::Error;
+    fn send(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
+        let mut terminal=[0;12];
+        let bytes=if let Some(closing)=&mut self.2 {
+            if !local_scene::MODE.permits(Some(self.1)) && !local_scene::closing_window(self.1) {return Err(io::ErrorKind::NotConnected.into());}
+            let Some(n)=closing.terminal(to,bytes,&mut terminal) else {return Ok(0);};
+            &terminal[..n]
+        } else if normal_io() && local_scene::MODE.permits(Some(self.1)) { bytes }
+        else { return Err(io::ErrorKind::NotConnected.into()); };
+        self.write(to,bytes)
+    }
+    fn receive(
+        &mut self,
+        buf: &mut [u8; MTU_MAX],
+    ) -> io::Result<Option<(SocketAddrV4, PacketReceived)>> {
+        let mut wire = [0u8; MTU_MAX + 1];
+        let Some((from,n))=self.read(&mut wire)? else{return Ok(None);};
         if let Some(closing)=&mut self.2 {
             if n<=buf.len() && local_scene::closing_window(self.1) {
-                let from=SocketAddrV4::new(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()),u16::from_be(a.sin_port));
                 closing.observe_ack(from,&wire[..n]);
             }
             return Ok(None);
         }
         if !local_scene::MODE.permits(Some(self.1)) {return Ok(None);}
-        let from = SocketAddrV4::new(Ipv4Addr::from(a.sin_addr.s_addr.to_ne_bytes()), u16::from_be(a.sin_port));
         if self.3.as_mut().is_some_and(|probe| probe.receive(from, &wire[..n.min(wire.len())])) {
             return Ok(None);
         }
@@ -220,30 +289,43 @@ impl Socket for Udp {
     }
 }
 
+
+// `event` writes the Skyline log and appends the line to events.log on the card. Call it only
+// from the install entry or SSC's own threads, never from a game hook or game thread, and only
+// for lines with no name, address, peer port or code that fire about once a second at most.
+// Anything else uses `log_only`.
 fn event(msg: &str) {
     skyline::logging::log(msg);
-    if let Ok(mut f) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(EVENTS)
-    {
-        let _ = writeln!(f, "{msg}");
+    event_log::append(msg);
+}
+fn log_only(msg: &str) {
+    skyline::logging::log(msg);
+}
+// One line for each change of status text. Room worker only. Pass the fixed part of the text.
+fn log_status(text: &str) {
+    if event_log::status_changed(text) {
+        event(&format!("status \"{text}\""));
     }
 }
 enum Session {
+    OfficialEntry { region: crate::relay::official::Choice, code: String, stage: u8 },
+    AccountVisit { file: bool },
+    Private(Box<private::Private>),
     Guest(Client<Udp>,SocketAddrV4),
     Host(crate::server::Server<Udp>,u16),
 }
 impl Session {
     fn state(&self)->State {
-        match self { Self::Guest(c,_)=>c.state,Self::Host(..)=>State::Joined(crate::server::HOST_IP.into()) }
+        match self { Self::OfficialEntry { .. }=>State::Connecting, Self::AccountVisit { .. }=>State::Joined(crate::server::HOST_IP.into()), Self::Private(p)=>p.room.state,Self::Guest(c,_)=>c.state,Self::Host(..)=>State::Joined(crate::server::HOST_IP.into()) }
     }
     fn socket(&mut self) -> &mut Udp {
-        match self {Self::Guest(c,_)=>c.socket_mut(),Self::Host(s,_)=>s.socket_mut()}
+        match self {Self::OfficialEntry { .. }|Self::AccountVisit { .. }=>unreachable!("no room socket during account entry"),Self::Private(p)=>&mut p.socket,Self::Guest(c,_)=>c.socket_mut(),Self::Host(s,_)=>s.socket_mut()}
     }
     fn end_visit(mut self) {
         use crate::closing::{Closing,Role};
         match &mut self {
+            Self::OfficialEntry { .. }|Self::AccountVisit { .. }=>return,
+            Self::Private(p)=>{p.close();return;}
             Self::Guest(c,to) => {
                 c.socket_mut().2=Some(Closing::new(Role::Guest,[*to]));
                 if local_scene::closing_window(c.socket_mut().1) { c.start_disconnect(); }
@@ -260,12 +342,12 @@ impl Session {
                 socket.2.as_ref().unwrap().counts().1 != 0 && local_scene::closing_window(socket.1)
             },
             |session| {
-                match session {Self::Guest(c,_)=>c.service_disconnect(),Self::Host(s,_)=>s.service_disconnect()}
+                match session {Self::OfficialEntry { .. }|Self::AccountVisit { .. }|Self::Private(_)=>unreachable!(),Self::Guest(c,_)=>c.service_disconnect(),Self::Host(s,_)=>s.service_disconnect()}
                 std::thread::sleep(Duration::from_millis(1));
             },
             |mut session| {
                 let socket=session.socket();
-                let fd=std::mem::replace(&mut socket.0,-1);
+                let fd=std::mem::replace(&mut std::sync::Arc::get_mut(&mut socket.0).expect("exclusive ENet socket").0,-1);
                 let rc=unsafe {close_udp(fd)};
                 let (acknowledged,unacknowledged)=socket.2.as_ref().unwrap().counts();
                 drop(session);
@@ -273,15 +355,17 @@ impl Session {
             });
     }
     fn send_room(&mut self, wire:&[u8])->bool {
-        match self {Self::Guest(c,_)=>c.send_room(wire),Self::Host(s,_)=>s.send_room(wire)}
+        match self {Self::OfficialEntry { .. }|Self::AccountVisit { .. }=>true, /* empty virtual room: no recipients */ Self::Private(p)=>if wire.starts_with(b"SN"){p.data(wire)}else{p.control(wire)},Self::Guest(c,_)=>c.send_room(wire),Self::Host(s,_)=>s.send_room(wire)}
     }
-    fn backlog(&self)->(usize,usize){match self{Self::Guest(c,_)=>c.budget.stats(),Self::Host(s,_)=>s.budget.stats()}}
+    fn backlog(&self)->(usize,usize){match self{Self::OfficialEntry { .. }|Self::AccountVisit { .. }|Self::Private(_)=>(0,0),Self::Guest(c,_)=>c.budget.stats(),Self::Host(s,_)=>s.budget.stats()}}
     fn flush(&mut self) {
-        match self {Self::Guest(c,_)=>c.flush_room(),Self::Host(s,_)=>s.flush()}
+        match self {Self::OfficialEntry { .. }|Self::AccountVisit { .. }|Self::Private(_)=>(),Self::Guest(c,_)=>c.flush_room(),Self::Host(s,_)=>s.flush()}
     }
     fn leave(&mut self) {
         use crate::closing::{Closing,Role};
         match self {
+            Self::OfficialEntry { .. }|Self::AccountVisit { .. }=>(),
+            Self::Private(p)=>p.close(),
             Self::Guest(c,to)=>{
                 c.socket_mut().2=Some(Closing::new(Role::Guest,[*to]));
                 c.start_disconnect();
@@ -293,6 +377,15 @@ impl Session {
         }
     }
 }
+// End a room before summarizing its errors, including any failure during close.
+fn leave_room(session: &mut Option<Session>) {
+    if let Some(mut old) = session.take() {
+        old.leave();
+        drop(old);
+        socket_error_summary();
+    }
+}
+
 // UI and command-file entry both dispatch only on the room worker.
 fn room_error(reason: &'static str) {
     editor::release_native();
@@ -300,62 +393,85 @@ fn room_error(reason: &'static str) {
     event(reason);
 }
 
-fn dispatch(cmd: Command<'_>, session: &mut Option<Session>, nick: &str, new_host: &mut bool) {
-    match cmd {
-        Command::Join(to, pw) => {
-            // restriction: LW-SCOPE
-            let Some(visit)=local_scene::MODE.visit() else {room_error("unavailable: not in local wireless");return;};
-            if !game::available(){room_error("unavailable: guard");return;}
-            game::actions::terminate();
-            game::retire();
-            room_status::publish(Status::Connecting(to));
-            event(&format!("join {to}"));
-            if let Some(mut old) = session.take() {
-                old.leave();
-            }
-            match Udp::open(0,visit)
-                .map_err(|_| "socket_open")
-                .and_then(|s| Client::new(s, to, nick, pw))
-            {
-                Ok(c) => {local_scene::bind(visit);*session = Some(Session::Guest(c, to));},
-                Err(msg) => room_error(msg),
-            }
-        }
+fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool) {
+    let prepare = |to: Option<SocketAddrV4>, session: &mut Option<Session>| {
+        // restriction: LW-SCOPE
+        let visit = local_scene::MODE.visit().ok_or("unavailable: not in local wireless")?;
+        // restriction: NATIVE-GUARD
+        if !game::available() { return Err("unavailable: guard"); }
+        game::actions::terminate();
+        game::retire();
+        if let Some(to) = to { room_status::publish(Status::Connecting(to)); }
+        leave_room(session);
+        CONTROL_FAILED.store(false,Relaxed);
+        Ok(visit)
+    };
+    let open = |port,to,session: &mut Option<Session>| {
+        Udp::open(port, prepare(to,session)?).map_err(|_| "socket_open")
+    };
+    let started = match cmd {
         Command::Leave => {
             game::actions::terminate();
             local_scene::clear();
             game::retire();
-            if let Some(mut c) = session.take() {
-                c.leave();
-            }
+            leave_room(session);
             room_status::publish(Status::Left);
             event("leave");
+            return;
         }
-        Command::Host(port, pw) => {
-            // restriction: LW-SCOPE
-            let Some(visit)=local_scene::MODE.visit() else {room_error("unavailable: not in local wireless");return;};
-            if !game::available(){room_error("unavailable: guard");return;}
-            game::actions::terminate();
-            game::retire();
-            if let Some(mut old)=session.take(){old.leave();}
-            match Udp::open(port,visit).map_err(|_|"socket_open").and_then(|s|crate::server::Server::new(s,port,pw,nick)){
-                Ok(server)=>{local_scene::bind(visit);*session=Some(Session::Host(server,port));*new_host=true;}
-                Err(reason)=>room_error(reason),
-            }
+        Command::OfficialJoin(region, code) => {
+            let visit=match prepare(None,session) { Ok(v)=>v, Err(e)=>{room_error(e);return;} };
+            local_scene::bind(visit);
+            *session = Some(Session::OfficialEntry { region, code:code.to_owned(), stage:0 });
+            return;
+        }
+        Command::SignIn {file} => {
+            let visit=match prepare(None,session) {Ok(v)=>v,Err(reason)=>{room_error(reason);return;}};
+            local_scene::bind(visit);
+            *new_host=true;
+            *session=Some(Session::AccountVisit {file});
+            return;
+        }
+        Command::PrivateJoin(to) => open(0, Some(to), session)
+            .and_then(|s| private::Private::new(s, Some(to), 0, nick)).map(Session::Private),
+        Command::PrivateHost(port) => open(port, None, session)
+            .and_then(|s| private::Private::new(s, None, port, nick)).map(Session::Private),
+        Command::Join(to, pw) => open(0, Some(to), session).and_then(|s| {
+            event("join");
+            let mut guest = Client::new(s, to, nick, pw)?;
+            guest.profile = profile;
+            Ok(Session::Guest(guest, to))
+        }),
+        Command::Host(port, pw, seats) => open(port, None, session).and_then(|s| {
+            let mut host = crate::server::Server::with_seats(s, port, pw, nick, seats)?;
+            host.profile = profile;
+            Ok(Session::Host(host, port))
+        }),
+    };
+    match started {
+        Ok(mut room) => {
+            local_scene::bind(room.socket().1);
+            *new_host = matches!(cmd, Command::Host(..) | Command::PrivateHost(_));
+            *session = Some(room);
+        }
+        Err(reason) => {
+            room_error(reason);
+            if session.is_none() { socket_error_summary(); }
         }
     }
 }
 
-fn last_session() -> io::Result<crate::last_session::LastSession> {
+pub(crate) fn entry_exists(path: &std::ffi::CStr) -> io::Result<bool> {
     let mut entry = 0;
-    let present = model::entry_present(unsafe {
-        nn::fs::GetEntryType(&mut entry, c"sd:/ultimate/eden-connect/last-host.txt".as_ptr().cast())
-    } as u32)?;
-    if present {
-        crate::last_session::read_settings(Path::new(LAST))
-    } else {
-        Ok(crate::last_session::LastSession::parse(""))
-    }
+    model::entry_present(unsafe { nn::fs::GetEntryType(&mut entry, path.as_ptr().cast()) } as u32)
+}
+
+fn last_session() -> io::Result<crate::last_session::LastSession> {
+    let new = c"sd:/ultimate/smash-switch-connect/last-host.txt";
+    let old = c"sd:/ultimate/eden-connect/last-host.txt";
+    crate::last_session::load(Path::new(LAST), entry_exists(new)?, || {
+        Ok(entry_exists(old)?.then(|| Path::new(old.to_str().unwrap())))
+    })
 }
 
 fn remember(update: impl FnOnce(&mut crate::last_session::LastSession)) {
@@ -376,83 +492,78 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut session: Option<Session> = None;
     let incoming=INCOMING.get_or_init(crate::incoming::Incoming::default);
     let (writer, mut outbound) = crate::outbox::channel();
-    game::warm();
     let mut actions=game::actions::prepare();
     let mut native_exit=crate::local_mode::NativeExit::default();
     if OUTBOX.set(writer).is_err() { return; }
-    if let Err(reason)=game::install(){event(reason);if reason!="unavailable: guard"{return;}}
+    if let Err(reason) = shared_game_hooks() { event(reason); if reason != "unavailable: guard" { return; } }
     heap::arm();
     let (other, peak)=heap::reading();
-    event(&format!("eden-connect/0.1.1 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
+    event(&format!("smash-switch-connect/0.2.0 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
     let mut new_host=false;
     let mut resolver = public_address::Resolver::default();
     let mut editor = editor::Editor::new();
     let mut epoch = 0u32;
     let mut scratch = vec![0; crate::proxy::MAX_UDP];
     let mut encoded = vec![0; crate::proxy::MAX_UDP + 40];
-    let mut next = Instant::now();
-    let mut poll_errors = model::PollErrors::default();
     let mut seen = MARKS.cursor();
     let mut ingress=crate::incoming::Producer::default();
     let mut counts = [0u64;2];
     let mut losses = [0u64;4];
+    let mut rating_seen = 0u64;
     let mut report_at=Instant::now();
     let mut idle_report=None;
+    let mut mode_provider=mode_provider::Provider::default();
     loop {
+        mode_provider.service();
         if session.is_some() && !local_scene::active() {
             session.take().unwrap().end_visit();
-            dispatch(Command::Leave,&mut session,&nick,&mut new_host);
+            socket_error_summary();
+            dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host);
         }
-        editor.service(|cmd| dispatch(cmd,&mut session,&nick,&mut new_host));
-        if Instant::now() >= next {
-            next = Instant::now() + Duration::from_millis(100);
-            let mut entry = 0;
-            let present = model::entry_present(unsafe {
-                nn::fs::GetEntryType(
-                    &mut entry,
-                    c"sd:/ultimate/eden-connect/command.txt".as_ptr().cast(),
-                )
-            } as u32);
-            let checked = present.and_then(|found| {
-                if !found {
-                    Ok(false)
-                } else {
-                    model::consume(Path::new(CMD), |cmd| editor.file_command(cmd, |intent| dispatch(intent, &mut session, &nick, &mut new_host)))
-                }
-            });
-            if let Some((kind, code)) = poll_errors.update(checked) {
-                event(&format!("command_error kind={kind:?} code={code:?}"));
-            }
-        }
+        editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host));
+        flush_socket_errors();
+        if let Some(line) = quickplay::rating_write_line(&mut rating_seen) { event(&line); }
         if session.is_none(){
             game::actions::discard_idle(&mut actions);
             let visit=game::visit();
             if idle_report.is_none_or(|(previous,at)|previous!=visit || Instant::now()>=at) {
                 let sent=UDP_SENT.load(Relaxed);
                 let received=UDP_RECEIVED.load(Relaxed);
-                event(&format!("transport_idle virtual_visit={visit} udp_sent_total={sent} udp_received_total={received}"));
+                log_only(&format!("transport_idle virtual_visit={visit} udp_sent_total={sent} udp_received_total={received}"));
                 idle_report=Some((visit,Instant::now()+Duration::from_secs(10)));
             }
         } else {idle_report=None;}
+        if let Some(Session::OfficialEntry {region, code, stage}) = session.as_mut() {
+            if let Some(next_id) = epoch.checked_add(1).and_then(NonZeroU32::new) {
+                local_scene::reserve_account(next_id);
+                match editor.trial.prepare_region(*region, code, stage) {
+                    Ok(Some(room)) => { session = Some(Session::Private(room)); new_host = true; }
+                    Ok(None) => { std::thread::sleep(Duration::from_millis(5)); continue; }
+                    Err(reason) => { editor.trial.leave_region(); room_error(reason); local_scene::clear(); session=None; socket_error_summary(); }
+                }
+            } else { room_error("generation_exhausted"); local_scene::clear(); session=None; }
+        }
         if let Some(c) = &mut session {
             let prev = if std::mem::take(&mut new_host) { State::Connecting } else { c.state() };
             let mut failure=None;
             if let Err(e)=game::service(c,&mut actions,&mut native_exit){failure=Some(e);}
             if matches!(prev,State::Joined(_)) && ADMISSION.epoch()==0{failure=Some("control_error");}
+            let private=matches!(c,Session::Private(_));
+            let profile=match c { Session::OfficialEntry { .. }=>unreachable!(),Session::AccountVisit { .. }=>Profile::Eden,Session::Private(_)=>Profile::OpenSmash,Session::Guest(client,_)=>client.profile, Session::Host(server,_)=>server.profile };
             let generation=||BOOK.tag().map_or(0,|t|t.generation);
-            let receive=|wire:&[u8], out:&mut [u8]| {
-                if wire[0] == 5 {
+            let mut receive=|wire:&[u8], out:&mut [u8]| {
+                if private || wire[0] == 5 {
                     counts[1] = counts[1].saturating_add(1);
                     let Some(net)=game::network() else{losses[0]+=1;return None;};
                     let Some(tag)=BOOK.tag().filter(|t|t.session==u64::from(epoch)) else{losses[1]+=1;return None;};
-                    let Some((route,frame))=crate::proxy::Route::read(wire) else{losses[1]+=1;return None;};
+                    let Some((route,frame))=(if private{crate::relay::read_data(wire)}else{crate::proxy::Route::read_for(profile,wire)}) else{losses[1]+=1;return None;};
                     let options=BOOK.options(tag).unwrap_or(0);
                     if options as u16!=route.to.port() || options as u16==0
                         || (route.broadcast && options&crate::socket_book::BROADCAST==0)
                         || (!route.broadcast && ADMISSION.assigned()!=Some(route.to.ip().octets()))
                         || !crate::datagram::active_node(&net,*route.from.ip()){losses[1]+=1;return None;}
-                    let Some(n)=crate::proxy::decode_frame(frame,&mut scratch) else{losses[1]+=1;return None;};
-                    if ingress.deliver(incoming,tag.generation,route.from,&scratch[..n]){
+                    let data=if private{frame}else{let Some(n)=crate::proxy::decode_frame(frame,&mut scratch) else{losses[1]+=1;return None;}; &scratch[..n]};
+                    if ingress.deliver(incoming,tag.generation,route.from,data){
                         MARKS.mark(epoch.into(),Verb::ProxyDelivered);
                     }else{losses[2]+=1;MARKS.mark(epoch.into(),Verb::IngressFull);}
                     None
@@ -462,6 +573,14 @@ extern "C" fn worker(_: *mut libc::c_void) {
             };
             if crate::closing::normal_service(failure,CONTROL_FAILED.load(Relaxed)) {
                 match c {
+                Session::OfficialEntry { .. }|Session::AccountVisit { .. }=>(),
+                Session::Private(p) => {
+                    let now = p.now();
+                    let renewal = p.room.region().map_or(Ok(()), |c| editor.trial.maintain(c, now));
+                    if let Err(e) = renewal.and_then(|_| p.tick(&mut encoded, |w| {receive(w, &mut []);})){
+                        failure = Some(e);
+                    }
+                }
                 Session::Guest(client,_)=>client.tick_room(normal_io, receive),
                 Session::Host(server,_)=>if server.tick(normal_io, receive,game::lost).is_err(){failure=Some("socket_error")},
             }
@@ -471,8 +590,9 @@ extern "C" fn worker(_: *mut libc::c_void) {
             {
                 let before = counts[0];
                 for _ in 0..32 {
-                    let Some(next) = outbound.next(epoch.into(),generation(), &mut encoded) else { break };
+                    let Some(next) = outbound.next_with(epoch.into(),generation(),|r,p|if private{crate::relay::data(r,p,&mut encoded)}else{r.encode_for(profile,p,&mut encoded)}) else { break };
                     let Some(n) = next else {losses[3]+=1;continue};
+                    if let Session::Private(p) = c { encoded[2] = p.room.version(); }
                     let queued = c.send_room(&encoded[..n]);
                     if queued { counts[0] = counts[0].saturating_add(1); }
                     MARKS.mark(epoch.into(), if queued { Verb::ProxyQueued } else { Verb::ProxyQueueFailed });
@@ -489,10 +609,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 let (allocations,heap_peak)=heap::reading();
                 if let Session::Host(server,_) = c {
                     let d=&server.delivery;
-                    event(&format!("host_delivery failures={} partial={} expired={} rejected={}", d.failures,d.partial,d.expired,d.rejected));
+                    log_only(&format!("host_delivery failures={} partial={} expired={} rejected={}", d.failures,d.partial,d.expired,d.rejected));
                 }
                 let invalid=game::invalid_records();let retired=game::actions::purged();let pool_refusals=OUTBOX.get().unwrap().refused.load(std::sync::atomic::Ordering::Relaxed);let publication_retries=ADMISSION.exhausted.load(std::sync::atomic::Ordering::Relaxed);
-                event(&format!("metrics epoch={epoch} rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_refusals={refusals} pre_network={} rejected={} ingress_full={} outbound_stale={} ingress_purged={} invalid_ldn={invalid} outbox_refusals={pool_refusals} retired_actions={retired} publication_exhausted={publication_retries}",losses[0],losses[1],losses[2],losses[3],ingress.purged));
+                log_only(&format!("metrics epoch={epoch} rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_refusals={refusals} pre_network={} rejected={} ingress_full={} outbound_stale={} ingress_purged={} invalid_ldn={invalid} outbox_refusals={pool_refusals} retired_actions={retired} publication_exhausted={publication_retries}",losses[0],losses[1],losses[2],losses[3],ingress.purged));
             }
             if failure.is_some() {event(&format!("room_failure reliable_peak_charge={peak} reliable_refusals={refusals}"));}
             let state=failure.map_or_else(||c.state(),State::End);
@@ -507,14 +627,21 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                 game::activate(id);
                                 editor::release_native();
                                 match c {
+                                    Session::OfficialEntry { .. }=>unreachable!(),
+                                    Session::AccountVisit {file} => editor.trial.start(false, *file),
+                                    Session::Private(p)=>{
+                                        if p.room.region().is_some(){event("official relay admitted");}
+                                        else if let Some(to)=p.room.server(){remember(|last|last.private_join=Some(to));event("private relay joined");}
+                                        else{remember(|last|last.private_port=p.port);log_only(&format!("private relay hosting port={}",p.port));}
+                                    }
                                     Session::Guest(client,to)=>{
-                                        event(&format!("joined host={to} nick={nick} fake_ip={ip} members={}",client.members));
-                                        remember(|last| last.join = Some(*to));
+                                        log_only(&format!("joined nick={nick} fake_ip={ip} members={}",client.roster.members));
+                                        remember(|last| {last.join = Some(*to);last.join_profile=profile;});
                                     }
                                     Session::Host(server,port)=>{
                                         server.socket_mut().3 = public_address::Probe::new();
-                                        remember(|last| last.host_port = *port);
-                                        event(&format!("hosting port={port} nick={nick} fake_ip={ip} members=1"));
+                                        remember(|last| {last.host_port = *port;last.host_profile=profile;last.host_seats=server.seats();});
+                                        log_only(&format!("hosting port={port} nick={nick} fake_ip={ip} members=1"));
                                     }
                                 }
                             } else {
@@ -532,13 +659,21 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if !local_scene::active() { continue; }
             if failure.is_none() && matches!(state,State::Joined(_)) {
                 room_status::publish(match c {
-                    Session::Guest(client,to) => Status::Connected(*to,client.members),
+                    Session::OfficialEntry { .. }=>unreachable!(),
+                    Session::AccountVisit { .. } => Status::Account(editor.trial.message()),
+                    Session::Private(p)=>if let Some(connection)=p.room.region() {
+                        Status::Regional(connection.server_name(),connection.members())
+                    } else { match p.room.server(){
+                        Some(to)=>Status::Connected(to,model::Occupancy { members:p.room.members(), capacity:8 },profile),
+                        None=>Status::Hosting(public_address::Address::Pending,p.port,model::Occupancy { members:p.room.members(), capacity:8 },profile)
+                    } },
+                    Session::Guest(client,to) => Status::Connected(*to,client.roster,profile),
                     Session::Host(server,port) => {
-                        let members = server.member_count();
+                        let occupancy = server.occupancy();
                         let socket = server.socket_mut();
-                        resolver.service(socket, epoch, members == 1 && !in_network());
+                        resolver.service(socket, epoch, occupancy.members == 1 && !in_network());
                         let address = socket.3.as_ref().map_or(public_address::Address::Unavailable, |p| p.address);
-                        Status::Hosting(address,*port,members)
+                        Status::Hosting(address,*port,occupancy,profile)
                     }
                 });
             }
@@ -549,21 +684,21 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 c.leave();
                 session = None;
                 local_scene::clear();
+                socket_error_summary();
             }
         }
-        if session.is_some() && native_exit.returned(epoch.into(),dashboard::list_tick()) {
-            dispatch(Command::Leave,&mut session,&nick,&mut new_host);
+        let official = matches!(&session, Some(Session::Private(p)) if p.room.is_official());
+        if session.is_some() && native_exit.should_leave(epoch.into(),dashboard::list_tick(),official) {
+            dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host);
         }
         MARKS.drain(&mut seen, |epoch, verb, value| {
             let (other, peak) = heap::reading();
             let (reliable_peak_charge,reliable_refusals)=session.as_ref().map_or((0,0),Session::backlog);
-            event(&format!("station reliable_peak_charge={reliable_peak_charge} reliable_refusals={reliable_refusals} epoch={epoch} observed={verb:?} value={value} proxy_tx_queued={} proxy_rx={} heap_allocations={other} rust_heap_peak_bytes={peak}",counts[0],counts[1]));
+            log_only(&format!("station reliable_peak_charge={reliable_peak_charge} reliable_refusals={reliable_refusals} epoch={epoch} observed={verb:?} value={value} proxy_tx_queued={} proxy_rx={} heap_allocations={other} rust_heap_peak_bytes={peak}",counts[0],counts[1]));
         });
-        std::thread::sleep(Duration::from_millis(if session.is_some() {
-            5
-        } else {
-            100
-        }));
+        std::thread::sleep(Duration::from_millis(
+            crate::outbox::forward_period_ms(session.is_some(), editor.forwarding()),
+        ));
     }
 }
 
@@ -573,30 +708,49 @@ struct Stack(UnsafeCell<[u8; 131072]>);
 unsafe impl Sync for Stack {}
 static STACK: Stack = Stack(UnsafeCell::new([0; 131072]));
 static mut THREAD: MaybeUninit<nn::os::ThreadType> = MaybeUninit::uninit();
-#[skyline::main(name = "ssbu-eden-connect")]
+#[skyline::main(name = "smash-switch-connect")]
 pub fn main() {
     install();
 }
-fn install() {
+fn supported_install() -> Result<(), &'static str> {
     let mut v = nn::oe::DisplayVersion { name: [0; 16] };
     unsafe { nn::oe::GetDisplayVersion(&mut v) };
-    let _ = fs::create_dir_all(DIR);
     if v.name.split(|&ch| ch == 0).next() != Some(model::SUPPORTED_VERSION.as_bytes()) {
-        event("result=unsupported_version");
+        return Err("result=unsupported_version");
+    }
+    let old = c"sd:/atmosphere/contents/01006A800016E000/romfs/skyline/plugins/libssbu_eden_connect.nro";
+    match entry_exists(old) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err("Remove libssbu_eden_connect.nro before starting Smash Switch Connect"),
+        Err(_) => Err("Legacy NRO check failed"),
+    }
+}
+
+static GAME_HOOKS: std::sync::OnceLock<Result<(), &'static str>> = std::sync::OnceLock::new();
+
+fn shared_game_hooks() -> Result<(), &'static str> {
+    // restriction: NATIVE-GUARD
+    GAME_HOOKS.get().copied().unwrap_or(Err("Shared game hooks unavailable"))
+}
+
+fn install() {
+    let _ = fs::create_dir_all(DIR);
+    let boot = quickplay::boot();
+    if let Err(message) = supported_install() {
+        event(message);
+        if boot != crate::relay::quickplay::profile::Boot::Ordinary {
+            // restriction: INTERNAL-ONLINE
+            std::process::exit(1);
+        }
         return;
     }
     // restriction: NATIVE-GUARD
+    game::warm();
+    let _ = GAME_HOOKS.get_or_init(game::install);
+    quickplay::install(boot);
     if !local_scene::install() { event("local wireless scene guard unavailable"); }
     // restriction: NATIVE-GUARD
     if dashboard_asset::register().is_some() { dashboard::install(); } else { event("dashboard resource service unavailable"); }
-    match fs::remove_file(CMD) {
-        Ok(()) => (),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(_) => {
-            event("result=stale_command_not_removed");
-            return;
-        }
-    }
     unsafe {
         let t = (&raw mut THREAD).cast::<nn::os::ThreadType>();
         let p = nn::os::GetThreadPriority(nn::os::GetCurrentThread());
@@ -612,7 +766,7 @@ fn install() {
             event("result=thread_error");
             return;
         }
-        nn::os::SetThreadNamePointer(t, c"eden-connect".as_ptr().cast());
+        nn::os::SetThreadNamePointer(t, c"smash-switch-connect".as_ptr().cast());
         nn::os::StartThread(t);
     }
 }

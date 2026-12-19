@@ -16,11 +16,29 @@ const SDK_SUCCESS:u32=0;
 const SDK_CANCEL:u32=0x29f;
 pub(super) enum KeyboardResult{Confirmed(String),Cancelled,Failed(u32)}
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(super) enum Field{Address,Port,Password}
+pub(super) enum Field { Address, Port, Password, Email, AccountPassword }
+
 impl Field {
-    fn title(self)->&'static str{match self{Self::Address=>"Host IP",Self::Port=>"Port",Self::Password=>"Password"}}
-    fn limit(self)->u32{match self{Self::Address=>15,Self::Port=>5,Self::Password=>32}}
+    fn title(self) -> &'static str {
+        match self {
+            Self::Address => "Host IP",
+            Self::Port => "Port",
+            Self::Email => "Email",
+            Self::Password | Self::AccountPassword => "Password",
+        }
+    }
+
+    fn limit(self) -> u32 {
+        match self {
+            Self::Address => 15,
+            Self::Port => 5,
+            Self::Password => 32,
+            Self::Email => 254,
+            Self::AccountPassword => crate::account::MAX_PASSWORD_UNITS as u32,
+        }
+    }
 }
+
 unsafe extern "C" {
     #[link_name="_ZN2nn5swkbd18MakePresetPasswordEPNS0_14KeyboardConfigE"]
     fn make_preset_password(config:*mut [u8;0x4d0]);
@@ -29,7 +47,9 @@ unsafe extern "C" {
 }
 pub(super) fn show_native(field:Field, initial: &str) -> KeyboardResult {
     let title=field.title();
-    let initial=if field==Field::Password {""} else {initial};
+    let password = matches!(field, Field::Password | Field::AccountPassword);
+    let sensitive = password || field == Field::Email;
+    let initial = if sensitive { "" } else { initial };
     let Ok(header) = utf16_z(title) else {
         return KeyboardResult::Failed(PREPARATION_FAILURE);
     };
@@ -54,11 +74,13 @@ pub(super) fn show_native(field:Field, initial: &str) -> KeyboardResult {
     }
 
     unsafe {
-        if field==Field::Password {
+        if password {
             make_preset_password(&mut arg.keyboard_config);
         } else {
             make_preset_default(&mut arg.keyboard_config);
-            arg.keyboard_config[..4].copy_from_slice(&1u32.to_le_bytes()); // Number pad.
+            // QWERTY keeps @ and period enabled. Numeric fields retain their number pad.
+            let mode = if field == Field::Email { 2u32 } else { 1u32 };
+            arg.keyboard_config[..4].copy_from_slice(&mode.to_le_bytes());
             if field == Field::Address {
                 set_left_symbol(&mut arg.keyboard_config, u16::from(b'.'));
             }
@@ -71,7 +93,7 @@ pub(super) fn show_native(field:Field, initial: &str) -> KeyboardResult {
     // Preset and the text setters run first so a default max cannot remain in
     // the high bytes of the u32 at 0x3ac.
     arg.keyboard_config[0x3ac..0x3b0].copy_from_slice(&field.limit().to_le_bytes());
-    arg.keyboard_config[0x3b0..0x3b4].copy_from_slice(&u32::from(field!=Field::Password).to_le_bytes());
+    arg.keyboard_config[0x3b0..0x3b4].copy_from_slice(&u32::from(!password).to_le_bytes());
     // The stock password preset sets password_mode=1 and prediction=0.
     // No custom dictionary, initial password or user dictionary is provided.
     arg.keyboard_config[0x1a]=0;
@@ -84,9 +106,9 @@ pub(super) fn show_native(field:Field, initial: &str) -> KeyboardResult {
     };
     let code = unsafe { show_keyboard(&mut descriptor, &arg) };
     let result=if descriptor.string_buffer==output.as_ptr().cast(){
-        classify(code,&output)
+        classify(code,&output,field.limit() as usize)
     } else {KeyboardResult::Failed(PREPARATION_FAILURE)};
-    if field==Field::Password {
+    if sensitive {
         for unit in &mut output {unsafe{std::ptr::write_volatile(unit,0)}}
         for i in 0..size {unsafe{std::ptr::write_volatile(arg.work_buffer.cast::<u8>().add(i),0)}}
     }
@@ -116,17 +138,13 @@ fn allocate_work_buffer(size: usize) -> Result<*mut skyline::libc::c_void, ()> {
     Ok(raw)
 }
 
-fn classify(code: u32, output: &[u16]) -> KeyboardResult {
+fn classify(code: u32, output: &[u16], max_units: usize) -> KeyboardResult {
     match code {
-        SDK_SUCCESS => KeyboardResult::Confirmed(decode_output(output)),
+        SDK_SUCCESS => crate::account::keyboard_text(output, max_units)
+            .map_or(KeyboardResult::Failed(PREPARATION_FAILURE), KeyboardResult::Confirmed),
         SDK_CANCEL => KeyboardResult::Cancelled,
         other => KeyboardResult::Failed(other),
     }
-}
-
-fn decode_output(output: &[u16]) -> String {
-    let end = output.iter().position(|unit| *unit == 0).unwrap_or(output.len());
-    String::from_utf16_lossy(&output[..end])
 }
 
 extern "C" {

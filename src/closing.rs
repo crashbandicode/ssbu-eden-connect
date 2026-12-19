@@ -10,6 +10,82 @@ pub fn window_open(owner: u64, visit: u64, release_tick: u64, now: u64) -> bool 
     owner == visit && visit != 0 && now.wrapping_sub(release_tick) < FINISH_TICKS
 }
 
+/// One official admission can transfer its single terminal send to its worker.
+#[derive(Default)]
+pub struct OfficialDeparture(std::sync::atomic::AtomicU64);
+
+impl OfficialDeparture {
+    pub const fn new() -> Self { Self(std::sync::atomic::AtomicU64::new(0)) }
+    const CONNECTING: u64 = 1;
+    const ADMITTED: u64 = 2;
+    const DEPARTING: u64 = 3;
+    pub fn departing(&self) -> bool { self.0.load(std::sync::atomic::Ordering::Acquire) & 3 == Self::DEPARTING }
+    pub fn revoke(&self) { self.0.store(0, std::sync::atomic::Ordering::Release); }
+    pub fn begin(&self, epoch: u64) {
+        self.0.store((epoch << 2) | Self::CONNECTING, std::sync::atomic::Ordering::Release);
+    }
+    fn advance(&self, epoch: u64, from: u64, to: u64) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let key = epoch << 2;
+        epoch != 0 && self.0.compare_exchange(key | from, to, AcqRel, Acquire).is_ok()
+    }
+    pub fn admitted(&self, epoch: u64) { self.advance(epoch, Self::CONNECTING, (epoch << 2) | Self::ADMITTED); }
+    pub fn parent_exit(&self, epoch: u64) { self.advance(epoch, Self::ADMITTED, (epoch << 2) | Self::DEPARTING); }
+    pub fn take(&self, epoch: u64, release_tick: u64, now: u64) -> bool {
+        self.advance(epoch, Self::DEPARTING, 0) && now.wrapping_sub(release_tick) < FINISH_TICKS
+    }
+    pub fn forget(&self, epoch: u64) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let current = self.0.load(Acquire);
+        if current >> 2 == epoch {
+            let _ = self.0.compare_exchange(current, 0, AcqRel, Acquire);
+        }
+    }
+}
+
+#[cfg(test)]
+mod official_departure_tests {
+    use super::{OfficialDeparture, FINISH_TICKS};
+
+    #[test]
+    fn only_one_admitted_parent_exit_can_spend_its_terminal_send() {
+        let permit = OfficialDeparture::new();
+        permit.begin(7);
+        permit.parent_exit(7);
+        assert!(!permit.take(7, 100, 101));
+        permit.admitted(7);
+        assert!(!permit.departing()); // Native room children share this live parent.
+        assert!(!permit.take(7, 100, 101));
+        permit.parent_exit(7);
+        assert!(permit.departing());
+        assert!(!permit.take(8, 100, 101));
+        assert!(permit.take(7, 100, 100 + FINISH_TICKS - 1));
+        assert!(!permit.take(7, 100, 101));
+    }
+
+    #[test]
+    fn destination_change_expiry_and_successor_revoke_the_departure() {
+        let permit = OfficialDeparture::new();
+        for epoch in [4, 5, 6] {
+            permit.begin(epoch);
+            permit.admitted(epoch);
+            permit.parent_exit(epoch);
+            match epoch {
+                4 => permit.revoke(),
+                5 => { assert!(!permit.take(epoch, 100, 100 + FINISH_TICKS)); }
+                _ => { permit.begin(7); permit.forget(epoch); }
+            }
+            assert!(!permit.take(epoch, 100, 101));
+        }
+        permit.admitted(7);
+        permit.parent_exit(7);
+        assert!(permit.departing());
+        permit.revoke();
+        permit.admitted(7);
+        assert!(!permit.departing());
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role { Guest, Host }
 
