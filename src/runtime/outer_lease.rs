@@ -76,6 +76,9 @@ impl<S: VisitScope> Lease<S> {
                 if let Err(reason) = run(active.as_ref(), &mut route, start) {
                     route.failed(reason);
                 }
+                // Both readers end here. A Local Wireless room does not produce
+                // Quickplay's Closed event. Lease::stop joins before replacement.
+                crate::net_state::TAPS.withdraw_online();
             }))?;
         Ok(Self { scope, incoming, retry: outbox::HeadRetry::default(), worker: Some(worker) })
     }

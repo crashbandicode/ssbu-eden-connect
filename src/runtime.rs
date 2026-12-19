@@ -16,6 +16,7 @@ mod regional_lease;
 mod v3_lobby;
 mod quickplay;
 mod mode_provider;
+pub(crate) use mode_provider::now_ms as relay_clock_ms;
 use room_status::Status;
 use crate::proxy::Profile;
 mod heap;

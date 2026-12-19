@@ -371,6 +371,23 @@ fn a_relay_banner_alternates_with_the_counts_and_the_label_is_the_painted_text()
 }
 
 #[test]
+fn a_count_must_belong_to_the_same_paint_as_the_mode() {
+    let recorder = Recorder::new();
+    recorder.record_text(Some(Shown::Private(3)), 10, Some(Online { seats: 2, rooms: 0 }));
+    let first = recorder.count.load(Ordering::Acquire);
+    recorder.record_text(Some(Shown::Private(3)), 20, Some(Online { seats: 9, rooms: 1 }));
+    // The worker loaded the preceding count beside a new timestamp.
+    let second = recorder.count.swap(first, Ordering::Release);
+    assert!(recorder.read().is_err());
+    recorder.count.store(second, Ordering::Release);
+    assert_eq!(recorder.read().unwrap().unwrap().count, Some(Online { seats: 9, rooms: 1 }));
+    // The next service can be painted in the same millisecond.
+    recorder.record_text(Some(Shown::Private(2)), 20, None);
+    recorder.count.store(second, Ordering::Release);
+    assert!(recorder.read().is_err());
+}
+
+#[test]
 fn discovery_looks_once_a_second_for_thirty_seconds() {
     let mut discovery = Discovery::default();
     let start = 5_000;

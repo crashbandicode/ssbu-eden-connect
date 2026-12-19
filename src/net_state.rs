@@ -7,7 +7,7 @@
 //! documented in docs/BRIDGE-STATE.md and a host test keeps the two equal.
 use core::{
     fmt::{self, Debug, Write},
-    sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed},
+    sync::atomic::{AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, Release}},
 };
 use std::io::ErrorKind;
 
@@ -174,16 +174,22 @@ pub struct Taps {
     miss_scope: AtomicU64,
     queue_full: [AtomicU64; 3],
     hook_errno: [AtomicU64; 5],
-    /// PONG number (high 31 bits), then `KNOWN`, seats and rooms.
+    /// Receipt time (low 31 bits of system milliseconds), known bit, seats and rooms.
     online: AtomicU64,
-    /// `KNOWN`, searching and partition.
+    /// The same receipt time, known bit, searching and partition.
     online_v3: AtomicU64,
 }
 
 /// Set in a count word that holds counts; without it the counts are unknown.
 const KNOWN: u64 = 1 << 32;
-/// The PONG number survives a withdrawal, so the next PONG is always a new word.
-const NUMBER: u64 = !(KNOWN | 0xffff_ffff);
+// The lease expires after 10 seconds and its reader clears the word on exit.
+// Modular subtraction also covers a live lease crossing the 31-bit boundary.
+const TIME_MASK: u64 = u64::MAX >> 33;
+
+fn age_ms(word: u64, now_ms: u64) -> Option<u64> {
+    let age = now_ms.wrapping_sub(word >> 33) & TIME_MASK;
+    (word & KNOWN != 0 && age <= ONLINE_MAX_AGE_MS).then_some(age)
+}
 
 fn pair(word: u64) -> Option<(u16, u16)> {
     (word & KNOWN != 0).then_some(((word >> 16) as u16, word as u16))
@@ -199,36 +205,6 @@ pub struct Online {
 /// The counts the banner paints at `now_ms`: every other period, and only while known.
 pub fn banner_count(online: Option<Online>, now_ms: u64) -> Option<Online> {
     online.filter(|_| now_ms / ONLINE_BANNER_MS % 2 == 1)
-}
-
-/// Kept by the room worker: how old the newest PONG's counts are, by its own clock.
-#[derive(Default)]
-pub struct OnlineAge {
-    word: u64,
-    since_ms: u64,
-}
-
-impl OnlineAge {
-    /// Whole seconds since the counts last arrived; None with no counts. Counts
-    /// older than `ONLINE_MAX_AGE_MS` are withdrawn, for the banner as well.
-    pub fn service(&mut self, taps: &Taps, now_ms: u64) -> Option<u8> {
-        let word = taps.online.load(Relaxed);
-        if word != self.word {
-            (self.word, self.since_ms) = (word, now_ms);
-        }
-        if word & KNOWN == 0 {
-            return None;
-        }
-        let age = now_ms.saturating_sub(self.since_ms);
-        if age > ONLINE_MAX_AGE_MS {
-            // A PONG that arrived meanwhile keeps its counts.
-            if taps.online.compare_exchange(word, word & NUMBER, Relaxed, Relaxed).is_ok() {
-                taps.online_v3.store(0, Relaxed);
-            }
-            return None;
-        }
-        Some((age / 1000) as u8)
-    }
 }
 
 pub static TAPS: Taps = Taps::new();
@@ -273,17 +249,27 @@ impl Taps {
 
     /// The count fields of one accepted relay PONG; `regional` is searching and
     /// partition, which only the v3 form carries. Runs on the relay socket's reader.
-    pub fn online(&self, seats: u16, rooms: u16, regional: Option<(u16, u16)>) {
-        let number = (self.online.load(Relaxed) >> 33).wrapping_add(1) & 0x7fff_ffff;
-        self.online_v3.store(regional.map_or(0, |(searching, partition)| {
+    pub fn online(&self, seats: u16, rooms: u16, regional: Option<(u16, u16)>, at_ms: u64) {
+        // Each accepted PONG answers a distinct, one-second-spaced ping.
+        let stamp = at_ms << 33;
+        let extra = regional.map_or(0, |(searching, partition)| {
             KNOWN | u64::from(searching) << 16 | u64::from(partition)
-        }), Relaxed);
-        self.online.store(number << 33 | KNOWN | u64::from(seats) << 16 | u64::from(rooms), Relaxed);
+        });
+        self.online_v3.store(stamp | extra, Relaxed);
+        self.online.store(stamp | KNOWN | u64::from(seats) << 16 | u64::from(rooms), Release);
+    }
+
+    /// Clearing the primary word invalidates both pairs without a second store
+    /// that could erase a newer PONG's extension.
+    pub fn withdraw_online(&self) {
+        self.online.store(0, Relaxed);
     }
 
     /// Seats and rooms for the banner: one relaxed load, safe in the UI pass.
-    pub fn online_shown(&self) -> Option<Online> {
-        pair(self.online.load(Relaxed)).map(|(seats, rooms)| Online { seats, rooms })
+    pub fn online_shown(&self, now_ms: u64) -> Option<Online> {
+        let word = self.online.load(Relaxed);
+        age_ms(word, now_ms)?;
+        Some(Online { seats: (word >> 16) as u16, rooms: word as u16 })
     }
 
     /// One outcome of handing a relay datagram to the game's socket.
@@ -327,8 +313,7 @@ impl Taps {
         }
         // Counts belong to the relay of one visit: a new request and the end of a visit drop them.
         if matches!(next, Visit::Requested | Visit::Parked | Visit::Closed) {
-            self.online.fetch_and(NUMBER, Relaxed);
-            self.online_v3.store(0, Relaxed);
+            self.withdraw_online();
         }
     }
 
@@ -370,6 +355,10 @@ impl Taps {
     }
 
     pub fn snapshot(&self, live: Live) -> Snapshot {
+        let word = self.online.load(Acquire);
+        let extra = self.online_v3.load(Relaxed);
+        let age = age_ms(word, live.now_ms)
+            .filter(|_| word >> 33 == extra >> 33 && self.online.load(Acquire) == word);
         Snapshot {
             service: live.service,
             route: live.route,
@@ -396,9 +385,9 @@ impl Taps {
             miss_scope: self.miss_scope.load(Relaxed),
             queue_full: core::array::from_fn(|slot| self.queue_full[slot].load(Relaxed)),
             hook_errno: core::array::from_fn(|slot| self.hook_errno[slot].load(Relaxed)),
-            online: pair(self.online.load(Relaxed)).filter(|_| live.online_age_s.is_some()),
-            online_v3: pair(self.online_v3.load(Relaxed)).filter(|_| live.online_age_s.is_some()),
-            online_age_s: live.online_age_s,
+            online: age.and_then(|_| pair(word)),
+            online_v3: age.and_then(|_| pair(extra)),
+            online_age_s: age.map(|ms| (ms / 1_000) as u8),
         }
     }
 }
@@ -409,8 +398,7 @@ pub struct Live {
     pub service: &'static str,
     pub route: Route,
     pub park: Park,
-    /// From `OnlineAge::service`.
-    pub online_age_s: Option<u8>,
+    pub now_ms: u64,
 }
 
 /// Every value of one block.

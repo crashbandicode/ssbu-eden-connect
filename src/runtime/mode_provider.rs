@@ -3,13 +3,13 @@
 //! discovery window. One lookup of the bridge's table serves both blocks.
 use crate::{
     mode_state::{self, encode, Api, Cadence, Discovery, Recorder, Registered, MAX_PAYLOAD},
-    net_state::{self, Live, OnlineAge, Publisher, Route, MAX_PAYLOAD as NET_PAYLOAD, TAPS},
+    net_state::{self, Live, Publisher, Route, MAX_PAYLOAD as NET_PAYLOAD, TAPS},
 };
 
 pub(super) static PAINTED: Recorder = Recorder::new();
 
 /// The system tick runs at 19.2 MHz.
-pub(super) fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     super::dashboard::tick() / 19_200
 }
 
@@ -21,11 +21,10 @@ pub(super) struct Provider {
     rev: u64,
     net: Option<Registered>,
     net_publisher: Publisher,
-    online_age: OnlineAge,
 }
 
 /// What the worker reads itself for `ssc.net/1`: the route's service and the park.
-fn live(online_age_s: Option<u8>) -> Live {
+fn live(now_ms: u64) -> Live {
     use super::quickplay::{route_service, teardown::park_state, ServiceId};
     let service = route_service();
     Live {
@@ -36,7 +35,7 @@ fn live(online_age_s: Option<u8>) -> Live {
             Some(_) => Route::Relay,
         },
         park: park_state(),
-        online_age_s,
+        now_ms,
     }
 }
 
@@ -44,8 +43,6 @@ impl Provider {
     /// Called from the worker loop; never blocks and never allocates.
     pub(super) fn service(&mut self) {
         let now = now_ms();
-        // Also without the bridge: this withdraws stale counts from the banner.
-        let online_age_s = self.online_age.service(&TAPS, now);
         if self.registered.is_none() || self.net.is_none() {
             self.discover(now);
         }
@@ -53,7 +50,7 @@ impl Provider {
             self.publish_mode(registered, now);
         }
         if let Some(registered) = self.net {
-            self.publish_net(registered, now, online_age_s);
+            self.publish_net(registered, now);
         }
     }
 
@@ -71,8 +68,8 @@ impl Provider {
         }
     }
 
-    fn publish_net(&mut self, registered: Registered, now: u64, online_age_s: Option<u8>) {
-        let snapshot = TAPS.snapshot(live(online_age_s));
+    fn publish_net(&mut self, registered: Registered, now: u64) {
+        let snapshot = TAPS.snapshot(live(now));
         let mut payload = [0u8; NET_PAYLOAD];
         let counted = self.net_publisher.service(snapshot, now, &mut payload, |bytes| registered.send(bytes));
         // The first block that did not fit is logged once; every one is counted.

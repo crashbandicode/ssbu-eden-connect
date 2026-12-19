@@ -381,7 +381,12 @@ impl Heartbeat {
         #[cfg(any(target_os = "switch", test))]
         {
             let (seats, rooms, regional) = pong_counts(packet, self.version);
-            crate::net_state::TAPS.online(seats, rooms, regional);
+            // Lease clocks start at each join. Use the UI clock for the age of a receipt.
+            #[cfg(target_os = "switch")]
+            let at_ms = crate::runtime::relay_clock_ms();
+            #[cfg(not(target_os = "switch"))]
+            let at_ms = now_ms;
+            crate::net_state::TAPS.online(seats, rooms, regional, at_ms);
         }
         true
     }
@@ -807,6 +812,26 @@ mod directory_tests {
             }
         }
     }
+    #[test]
+    fn counts_only_follow_an_accepted_pong_of_an_exact_length() {
+        let endpoint = SocketAddrV4::new(Ipv4Addr::LOCALHOST, PORT);
+        for version in [2, 3] {
+            let mut pulse = super::Heartbeat {
+                endpoint, version, nonce: [0; 8], cookie: super::Scratch::concat(&[&[1; 8]]),
+                last_seen: 0, last_ping: Some(7), awaiting_pong: true, rtt: 0,
+            };
+            let mut reply = [0u8; 32];
+            reply[..4].copy_from_slice(&[b'S', b'N', version, 5]);
+            reply[4..12].copy_from_slice(&7u64.to_be_bytes());
+            reply[16] = 1;
+            for len in 0..=reply.len() {
+                pulse.awaiting_pong = true;
+                assert_eq!(pulse.accept_pong(endpoint, &reply[..len], 9), matches!(len, 17 | 21 | 29));
+                assert!(!pulse.accept_pong(endpoint, &reply[..len], 9));
+            }
+        }
+    }
+
     #[test]
     fn a_pong_gives_seats_and_rooms_and_only_the_v3_form_the_second_pair() {
         // 17 bytes: header, stamp, seats, rooms, flag.

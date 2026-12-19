@@ -205,7 +205,7 @@ pub struct Recorder {
     word: AtomicU64,
     // Keep the mode alongside its time so a reader can reject a mixed paint.
     stamped_mode: AtomicU64,
-    // Bit 32 set, seats and rooms, while the counts are the painted text; else 0.
+    // Low 31 bits of stamped_mode, presence bit, seats and rooms.
     count: AtomicU64,
 }
 
@@ -223,10 +223,12 @@ impl Recorder {
     /// `count` is given when the counts were painted in place of the service's banner.
     pub fn record_text(&self, shown: Option<Shown>, now_ms: u64, count: Option<Online>) {
         let Some(shown) = shown else { return };
-        self.count.store(count.map_or(0, |c| 1 << 32 | u64::from(c.seats) << 16 | u64::from(c.rooms)), Ordering::Release);
         let code = u64::from(shown.code());
         let word = self.word.load(Ordering::Relaxed);
-        self.stamped_mode.store((now_ms << CODE_BITS) | code, Ordering::Release);
+        let stamp = (now_ms << CODE_BITS) | code;
+        let text = count.map_or(0, |c| 1 << 32 | u64::from(c.seats) << 16 | u64::from(c.rooms));
+        self.count.store((stamp << 33) | text, Ordering::Release);
+        self.stamped_mode.store(stamp, Ordering::Release);
         if word == 0 || word & CODE_MASK != code {
             self.word.store((((word >> CODE_BITS) + 1) << CODE_BITS) | code, Ordering::Release);
         }
@@ -236,14 +238,15 @@ impl Recorder {
     pub fn read(&self) -> Result<Option<Painted>, ()> {
         let word = self.word.load(Ordering::Acquire);
         let stamp = self.stamped_mode.load(Ordering::Acquire);
-        if word & CODE_MASK != stamp & CODE_MASK || self.word.load(Ordering::Acquire) != word {
+        let count = self.count.load(Ordering::Acquire);
+        if word & CODE_MASK != stamp & CODE_MASK || count >> 33 != stamp & (u64::MAX >> 33)
+            || self.word.load(Ordering::Acquire) != word {
             return Err(());
         }
-        let count = self.count.load(Ordering::Acquire);
         Ok(Shown::from_code((word & CODE_MASK) as u16).map(|shown| Painted {
             sequence: word >> CODE_BITS, at_ms: stamp >> CODE_BITS, shown,
             // Only a service's own banner alternates with the counts.
-            count: (count != 0 && matches!(shown, Shown::Private(_)))
+            count: (count & (1 << 32) != 0 && matches!(shown, Shown::Private(_)))
                 .then_some(Online { seats: (count >> 16) as u16, rooms: count as u16 }),
         }))
     }

@@ -214,7 +214,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
         else if on_form {
             // On the OpenSmash pages the relay's counts stand in for the idle line while they are known.
             let mut count = [0; crate::dashboard_layout::BANNER_BYTES];
-            let online = crate::net_state::TAPS.online_shown()
+            let online = crate::net_state::TAPS.online_shown(super::mode_provider::now_ms())
                 .filter(|_| matches!(nav.page, Page::Private | Page::Official));
             paint_text(status,match (nav.page, online) {
                 (Page::Account, _) => "Switch account",
@@ -534,7 +534,7 @@ unsafe fn draw_mode_banner(root: *mut Pane) {
     // Only a relay service's own banner gives way to the relay's counts, every
     // other three seconds: one relaxed load, never on Nintendo or over a cause.
     let count = if matches!(mode, crate::dashboard_layout::BannerMode::Private(_)) {
-        crate::net_state::banner_count(crate::net_state::TAPS.online_shown(), now)
+        crate::net_state::banner_count(crate::net_state::TAPS.online_shown(now), now)
     } else { None };
     let mut buffer = [0; crate::dashboard_layout::BANNER_BYTES];
     // With no text (Nintendo's own Online) the pane is hidden and nothing is drawn.

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 const DOC: &str = include_str!("../../docs/BRIDGE-STATE.md");
 
 fn live() -> Live {
-    Live { service: "nintendo", route: Route::Native, park: Park::None, online_age_s: None }
+    Live { service: "nintendo", route: Route::Native, park: Park::None, now_ms: 0 }
 }
 
 fn block(snapshot: &Snapshot) -> String {
@@ -60,7 +60,7 @@ fn the_block_at_its_defaults_is_the_fixed_prefix_then_each_key_once() {
     ];
     assert_eq!(block(&snapshot), expected.join("\n") + "\n");
     // No service: the token is none and the route is none.
-    let none = Taps::new().snapshot(Live { service: "", route: Route::None, park: Park::None, online_age_s: None });
+    let none = Taps::new().snapshot(Live { service: "", route: Route::None, park: Park::None, now_ms: 0 });
     assert!(block(&none).contains("\nservice=none\nroute=none\n"));
 }
 
@@ -139,7 +139,7 @@ fn each_key_changes_independently() {
     // What the worker reads itself.
     let taps = Taps::new();
     let before = taps.snapshot(live());
-    let relay = taps.snapshot(Live { service: "opensmash-mock", route: Route::Relay, park: Park::Running, online_age_s: None });
+    let relay = taps.snapshot(Live { service: "opensmash-mock", route: Route::Relay, park: Park::Running, now_ms: 0 });
     assert_eq!(changed(&before, &relay), ["service", "route", "park"]);
     taps.peers(1000);
     assert_eq!(value(&block(&taps.snapshot(live())), "peers"), "255");
@@ -268,39 +268,39 @@ fn a_block_that_does_not_fit_publishes_nothing_and_is_counted() {
     assert_eq!(value(&rev, "rev"), "1");
 }
 
-fn online(taps: &Taps, age: &mut OnlineAge, now: u64) -> [String; 5] {
-    let text = block(&taps.snapshot(Live { online_age_s: age.service(taps, now), ..live() }));
+fn online(taps: &Taps, now: u64) -> [String; 5] {
+    let text = block(&taps.snapshot(Live { now_ms: now, ..live() }));
     ["seats", "rooms", "searching", "partition", "age_s"].map(|key| value(&text, &format!("online.{key}")))
 }
 
 #[test]
 fn the_relay_counts_are_the_newest_pong_and_unknown_without_one() {
-    let (taps, mut age) = (Taps::new(), OnlineAge::default());
+    let taps = Taps::new();
     let unknown = ["unknown", "unknown", "unknown", "unknown", "none"];
-    assert_eq!(online(&taps, &mut age, 0), unknown);
-    assert_eq!(taps.online_shown(), None);
+    assert_eq!(online(&taps, 0), unknown);
+    assert_eq!(taps.online_shown(0), None);
     // The short PONG has no second pair: it stays unknown, zero is a count.
-    taps.online(2, 0, None);
-    assert_eq!(online(&taps, &mut age, 1_000), ["2", "0", "unknown", "unknown", "0"]);
-    assert_eq!(taps.online_shown(), Some(Online { seats: 2, rooms: 0 }));
-    taps.online(u16::MAX, 7, Some((1, 2)));
-    assert_eq!(online(&taps, &mut age, 1_500), ["65535", "7", "1", "2", "0"]);
-    // The age counts whole seconds from the worker's first sight of a PONG;
+    taps.online(2, 0, None, 1_000);
+    assert_eq!(online(&taps, 1_000), ["2", "0", "unknown", "unknown", "0"]);
+    assert_eq!(taps.online_shown(1_000), Some(Online { seats: 2, rooms: 0 }));
+    taps.online(u16::MAX, 7, Some((1, 2)), 1_500);
+    assert_eq!(online(&taps, 1_500), ["65535", "7", "1", "2", "0"]);
+    // The age counts whole seconds from acceptance of a PONG;
     // the same counts in a new PONG start it again.
-    assert_eq!(online(&taps, &mut age, 4_499)[4], "2");
-    taps.online(u16::MAX, 7, Some((1, 2)));
-    assert_eq!(online(&taps, &mut age, 4_600)[4], "0");
+    assert_eq!(online(&taps, 4_499)[4], "2");
+    taps.online(u16::MAX, 7, Some((1, 2)), 4_600);
+    assert_eq!(online(&taps, 4_600)[4], "0");
     // At the relay's lease the counts are still shown; past it they are withdrawn, for the banner too.
-    assert_eq!(online(&taps, &mut age, 4_600 + ONLINE_MAX_AGE_MS)[4], "10");
-    assert_eq!(online(&taps, &mut age, 4_601 + ONLINE_MAX_AGE_MS), unknown);
-    assert_eq!(taps.online_shown(), None);
+    assert_eq!(online(&taps, 4_600 + ONLINE_MAX_AGE_MS)[4], "10");
+    assert_eq!(online(&taps, 4_601 + ONLINE_MAX_AGE_MS), unknown);
+    assert_eq!(taps.online_shown(4_601 + ONLINE_MAX_AGE_MS), None);
     // A new request and the end of a visit drop the counts; an admission and an entry keep them.
     for (visit, kept) in [(Visit::Admitted, true), (Visit::Entered, true), (Visit::Requested, false),
                           (Visit::Parked, false), (Visit::Closed, false)] {
-        taps.online(3, 1, Some((0, 3)));
+        taps.online(3, 1, Some((0, 3)), 50_000);
         taps.visit(visit);
-        assert_eq!(taps.online_shown().is_some(), kept, "{visit:?}");
-        let shown = online(&taps, &mut age, 50_000);
+        assert_eq!(taps.online_shown(50_000).is_some(), kept, "{visit:?}");
+        let shown = online(&taps, 50_000);
         assert_eq!(shown != unknown, kept, "{visit:?}");
     }
     // The banner shows the counts every other period, and never without them.
@@ -310,6 +310,32 @@ fn the_relay_counts_are_the_newest_pong_and_unknown_without_one() {
         assert_eq!(banner_count(count, now), count.filter(|_| shown), "{now}");
         assert_eq!(banner_count(None, now), None);
     }
+}
+
+#[test]
+fn a_delayed_poll_cannot_restart_the_pong_clock_or_mix_two_replies() {
+    let taps = Taps::new();
+    let unknown = ["unknown", "unknown", "unknown", "unknown", "none"];
+    let start = (1 << 31) - 500;
+    taps.online(5, 0, Some((1, 4)), start);
+    assert_eq!(online(&taps, start + 1_000), ["5", "0", "1", "4", "1"]);
+    assert_eq!(taps.online_shown(start + 10_001), None);
+    assert_eq!(online(&taps, start + 10_001), unknown);
+
+    taps.online(6, 1, Some((2, 3)), start + 12_000);
+    let first = taps.online.load(Relaxed);
+    taps.online(9, 2, Some((3, 7)), start + 13_000);
+    // Stop a publication between the two stores. No fields from different PONGs.
+    let second = taps.online.swap(first, Relaxed);
+    assert_eq!(online(&taps, start + 13_000), unknown);
+    taps.online.store(second, Relaxed);
+    assert_eq!(online(&taps, start + 13_000), ["9", "2", "3", "7", "0"]);
+    // An official room lease ends without a Quickplay Visit::Closed.
+    taps.withdraw_online();
+    assert_eq!(online(&taps, start + 13_001), unknown);
+    assert_eq!(taps.online_shown(start + 13_001), None);
+    taps.online(1, 0, None, start + 13_002);
+    assert_eq!(online(&taps, start + 13_002), ["1", "0", "unknown", "unknown", "0"]);
 }
 
 #[test]

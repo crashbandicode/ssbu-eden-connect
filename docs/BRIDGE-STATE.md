@@ -121,8 +121,8 @@ token. No account data, address, port, code, id or name is ever published.
   they are `unknown` on a protocol 2 lease (the mock's Online visit). SSC
   sends no request for any of these: they are fields of the answer to the
   heartbeat it already sends (added 2026-12-19).
-- `online.age_s`: whole seconds since the room worker first saw the newest
-  PONG's counts, 0 to 10; `none` without counts. Counts older than ten
+- `online.age_s`: whole seconds since the lease worker accepted the newest
+  PONG, 0 to 10; `none` without counts. Counts older than ten
   seconds, and the counts of a visit that was parked, closed or replaced by a
   new request, are withdrawn: all five keys read `unknown` / `none` again.
 
