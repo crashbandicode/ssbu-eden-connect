@@ -211,10 +211,17 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
         });
         show(status,on_form || message.is_some());
         if let Some(message) = message { paint_text(status,message,false); }
-        else if on_form {paint_text(status,match nav.page {
-            Page::Account => "Switch account",
-            _ => "Not connected",
-        },false);}
+        else if on_form {
+            // On the OpenSmash pages the relay's counts stand in for the idle line while they are known.
+            let mut count = [0; crate::dashboard_layout::BANNER_BYTES];
+            let online = crate::net_state::TAPS.online_shown()
+                .filter(|_| matches!(nav.page, Page::Private | Page::Official));
+            paint_text(status,match (nav.page, online) {
+                (Page::Account, _) => "Switch account",
+                (_, Some(online)) => crate::dashboard_layout::count_text(online, &mut count),
+                _ => "Not connected",
+            },false);
+        }
     }
     let labels=editor::labels().unwrap_or_default();
     for (i,&name) in NAMES.iter().enumerate().skip(1) {
@@ -523,13 +530,22 @@ unsafe fn draw_mode_banner(root: *mut Pane) {
     let Some(pane) = find((*parts).root_pane, STATUS_NAME) else { return; };
     let mode = super::quickplay::banner_mode();
     let shown = crate::mode_state::Shown::from_banner(&mode);
+    let now = super::mode_provider::now_ms();
+    // Only a relay service's own banner gives way to the relay's counts, every
+    // other three seconds: one relaxed load, never on Nintendo or over a cause.
+    let count = if matches!(mode, crate::dashboard_layout::BannerMode::Private(_)) {
+        crate::net_state::banner_count(crate::net_state::TAPS.online_shown(), now)
+    } else { None };
     let mut buffer = [0; crate::dashboard_layout::BANNER_BYTES];
     // With no text (Nintendo's own Online) the pane is hidden and nothing is drawn.
-    let text = mode.painted(&mut buffer);
+    let text = match count {
+        Some(count) => Some(crate::dashboard_layout::count_text(count, &mut buffer)),
+        None => mode.painted(&mut buffer),
+    };
     let painted = text.is_none_or(|text| paint_text(pane, text, false));
     show(pane, text.is_some());
     if painted {
-        super::mode_provider::PAINTED.record(shown, super::mode_provider::now_ms());
+        super::mode_provider::PAINTED.record_text(shown, now, count);
     }
 }
 

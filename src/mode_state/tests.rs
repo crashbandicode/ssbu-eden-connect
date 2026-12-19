@@ -8,7 +8,7 @@ fn text(rev: u64, painted: Option<Painted>, now: u64) -> String {
 }
 
 fn painted(shown: Shown, at_ms: u64) -> Option<Painted> {
-    Some(Painted { sequence: 7, at_ms, shown })
+    Some(Painted { sequence: 7, at_ms, shown, count: None })
 }
 
 /// A table with file rows of every shape, so no test reads the process-wide boot table.
@@ -35,7 +35,7 @@ fn painter_text(mode: BannerMode) -> String {
 
 fn encoded(rows: &[Row], shown: Shown) -> String {
     let mut out = [0u8; MAX_PAYLOAD];
-    let at = Some(Painted { sequence: 7, at_ms: 0, shown });
+    let at = Some(Painted { sequence: 7, at_ms: 0, shown, count: None });
     let len = encode_in(rows, &mut out, 3, at, 0).unwrap();
     String::from_utf8(out[..len].to_vec()).unwrap()
 }
@@ -185,7 +185,7 @@ fn a_banner_that_cannot_be_traced_records_nothing() {
     assert_eq!(recorder.read().unwrap(), None);
     recorder.record(Some(Shown::Pending), 12);
     recorder.record(Shown::from_banner_in(&rows, &BannerMode::Private("Somewhere Else")), 99);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 12, shown: Shown::Pending }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 12, shown: Shown::Pending, count: None }));
 }
 
 #[test]
@@ -275,7 +275,7 @@ fn nintendo_is_published_by_mode_and_service_with_no_banner_text() {
     recorder.record(Some(shown), 10);
     recorder.record(Shown::from_banner_in(&rows, &BannerMode::Private("Mock OpenSmash Online")), 20);
     recorder.record(Some(shown), 30);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 3, at_ms: 30, shown: Shown::Nintendo }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 3, at_ms: 30, shown: Shown::Nintendo, count: None }));
 }
 
 #[test]
@@ -296,16 +296,16 @@ fn the_recorder_advances_only_when_the_painted_mode_changes() {
     assert_eq!(recorder.read().unwrap(), None);
     recorder.record(Some(Shown::Nintendo), 10);
     recorder.record(Some(Shown::Nintendo), 26);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 26, shown: Shown::Nintendo }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 26, shown: Shown::Nintendo, count: None }));
     recorder.record(Some(Shown::Pending), 42);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending, count: None }));
     // Stop a writer between its timestamp and sequence stores.
     let saved = recorder.stamped_mode.swap((500 << CODE_BITS) | 1, Ordering::Release);
     assert!(recorder.read().is_err());
     recorder.stamped_mode.store(saved, Ordering::Release);
     // An unrecognised banner leaves the last observation to go stale.
     recorder.record(None, 500);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending, count: None }));
 }
 
 #[test]
@@ -321,8 +321,53 @@ fn the_cadence_publishes_on_change_and_retries_a_dropped_publish() {
     // Going stale is a change, and so is a new observation.
     assert!(cadence.due(first, 4 * INTERVAL_MS));
     cadence.published(first, 4 * INTERVAL_MS);
-    let next = Some(Painted { sequence: 8, at_ms: 5 * INTERVAL_MS, shown: Shown::Refused });
+    let next = Some(Painted { sequence: 8, at_ms: 5 * INTERVAL_MS, shown: Shown::Refused, count: None });
     assert!(cadence.due(next, 5 * INTERVAL_MS));
+}
+
+#[test]
+fn a_relay_banner_alternates_with_the_counts_and_the_label_is_the_painted_text() {
+    let rows = table("lab");
+    let count = |seats, rooms| Online { seats, rooms };
+    let mut buffer = [0; BANNER_BYTES];
+    // Both counts when they fit the banner, the players alone when they do not.
+    for (online, shown) in [
+        (count(12, 3), "12 online, 3 rooms"), (count(0, 0), "0 online, 0 rooms"), (count(2, 1), "2 online, 1 room"),
+        (count(999, 999), "999 online, 999 rooms"), (count(1000, 999), "1000 online"),
+        (count(u16::MAX, u16::MAX), "65535 online"), (count(u16::MAX, 1), "65535 online, 1 room"),
+    ] {
+        assert_eq!(count_text(online, &mut buffer), shown);
+        assert!(shown.len() <= BANNER_BYTES);
+        // The block carries that text under the service's own mode and token.
+        let at = Some(Painted { sequence: 7, at_ms: 0, shown: Shown::Private(3), count: Some(online) });
+        let mut out = [0u8; MAX_PAYLOAD];
+        let len = encode_in(&rows, &mut out, 3, at, 0).unwrap();
+        let text = String::from_utf8(out[..len].to_vec()).unwrap();
+        assert!(text.ends_with(&format!("\nmode=private\nservice=opensmash-official\nlabel=\"{shown}\"\n")), "{text}");
+    }
+    // The recorder keeps the counts only beside a service's banner, and the mode's
+    // observation number does not move with them.
+    let recorder = Recorder::new();
+    recorder.record_text(Some(Shown::Private(3)), 10, None);
+    recorder.record_text(Some(Shown::Private(3)), 20, Some(count(12, 3)));
+    assert_eq!(recorder.read().unwrap(),
+               Some(Painted { sequence: 1, at_ms: 20, shown: Shown::Private(3), count: Some(count(12, 3)) }));
+    recorder.record_text(Some(Shown::Private(3)), 30, None);
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 30, shown: Shown::Private(3), count: None }));
+    recorder.record_text(Some(Shown::Nintendo), 40, Some(count(12, 3)));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 40, shown: Shown::Nintendo, count: None }));
+    // A change of the painted counts is published like a change of the mode.
+    let mut cadence = Cadence::default();
+    let base = Painted { sequence: 1, at_ms: 0, shown: Shown::Private(3), count: None };
+    let plain = Some(base);
+    let counted = Some(Painted { count: Some(count(12, 3)), ..base });
+    assert!(cadence.due(plain, 0));
+    cadence.published(plain, 0);
+    assert!(!cadence.due(plain, INTERVAL_MS));
+    assert!(cadence.due(counted, INTERVAL_MS));
+    cadence.published(counted, INTERVAL_MS);
+    assert!(!cadence.due(counted, 2 * INTERVAL_MS));
+    assert!(cadence.due(Some(Painted { count: Some(count(13, 3)), ..base }), 2 * INTERVAL_MS));
 }
 
 #[test]
@@ -342,14 +387,14 @@ fn every_payload_fits_its_buffer() {
     let longest = SERVICES.len() as u8;
     let long_name = table("abcdefghijklmnopqrstuvwx");
     for code in 0..=u16::MAX {
-        let painted = Shown::from_code(code).map(|shown| Painted { sequence: u64::MAX >> CODE_BITS, at_ms: 0, shown });
+        let painted = Shown::from_code(code).map(|shown| Painted { sequence: u64::MAX >> CODE_BITS, at_ms: 0, shown, count: None });
         let mut out = [0u8; MAX_PAYLOAD];
         assert!(encode(&mut out, u64::MAX, painted, 0).is_some(), "code {code:#x} ({longest})");
         // The longest labels: every cause on the longest token, and a 21-byte banner.
         assert!(encode_in(&long_name, &mut out, u64::MAX, painted, 0).is_some(), "code {code:#x}");
     }
     let mut out = [0u8; MAX_PAYLOAD];
-    let widest = Some(Painted { sequence: u64::MAX >> CODE_BITS, at_ms: 0, shown: Shown::RestartForSwitch });
+    let widest = Some(Painted { sequence: u64::MAX >> CODE_BITS, at_ms: 0, shown: Shown::RestartForSwitch, count: None });
     let len = encode(&mut out, u64::MAX, widest, 0).unwrap();
     assert!(len <= MAX_PAYLOAD);
 }

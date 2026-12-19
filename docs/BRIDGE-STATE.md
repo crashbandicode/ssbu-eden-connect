@@ -14,7 +14,8 @@ The prefix of every block is the bridge's own: `schema`, `rev`, `boot`, `ack`,
 ## ssc.mode/1 (schema id 16)
 
 The Main Menu Online banner as the UI pass last painted it. Published when
-the painted mode changes, at most every 100 ms, up to 512 bytes. While
+the painted mode or the painted count text changes, at most every 100 ms, up
+to 512 bytes. While
 Nintendo is the service SSC paints no banner: the UI pass hides the banner
 pane, and that pass is the observation.
 
@@ -27,7 +28,12 @@ pane, and that pass is the observation.
   `switch_failed`.
 - `service`: the token of the service shown (`nintendo` for stock), `none` for
   a mode that is no service, `unknown` when stale.
-- `label`: the exact banner text in quotes. A quote, backslash or control
+- `label`: the exact banner text in quotes. On a relay service whose counts
+  are known (`online.seats` in `ssc.net/1`) the banner alternates every three
+  seconds between the service's banner and the counts (`12 online, 3 rooms`;
+  the players alone, `1000 online`, when both do not fit 21 bytes); `label`
+  is whichever is on screen, `mode` and `service` stay the service's, and
+  `observation` does not move (added 2026-12-19). A quote, backslash or control
   character in a file-defined banner is shown as `?`. With `mode=nintendo`
   it is always `label=""`: no text is on screen. Read `mode` and `service`
   to tell Nintendo (`nintendo`, `nintendo`) from a stale block (`unknown`,
@@ -45,8 +51,8 @@ that was refused before the route moved keeps its text until the next L3.
 
 What SSC decided about the network path (Operator Ruling 168). Published
 when any value differs from the last published block, at most every 250 ms.
-The longest possible block is 1722 bytes (every counter at the largest u64, the
-longest names), so this block has its own cap of 1728 bytes; `ssc.mode/1` keeps
+The longest possible block is 1832 bytes (every counter at the largest u64, the
+longest names), so this block has its own cap of 1840 bytes; `ssc.mode/1` keeps
 512. A block that would not fit is not published (never cut); the room worker
 counts it and logs the first one.
 
@@ -107,6 +113,18 @@ token. No account data, address, port, code, id or name is ever published.
   it gave the game: 11 SSC's state was busy, 13 a destination outside the
   relay's net or port 0, 90 a datagram too large, 107 the visit not active.
   An error of the underlying send is not counted here.
+- `online.seats`, `online.rooms`: players on the relay SSC holds a lease on
+  (an Online visit, or Local Wireless official rooms) and rooms it advertised
+  in the last four seconds, from the newest relay PONG; `unknown` without
+  one. `online.searching`, `online.partition`: players searching and
+  players in this seat's partition; only a protocol 3 PONG carries them, so
+  they are `unknown` on a protocol 2 lease (the mock's Online visit). SSC
+  sends no request for any of these: they are fields of the answer to the
+  heartbeat it already sends (added 2026-12-19).
+- `online.age_s`: whole seconds since the room worker first saw the newest
+  PONG's counts, 0 to 10; `none` without counts. Counts older than ten
+  seconds, and the counts of a visit that was parked, closed or replaced by a
+  new request, are withdrawn: all five keys read `unknown` / `none` again.
 
 Visits: `requested` is an L3 switch request taken, `admitted` is the service
 admitting the visit (it publishes ready), `entered` is the native Online entry

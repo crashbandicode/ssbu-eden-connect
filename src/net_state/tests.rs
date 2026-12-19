@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 const DOC: &str = include_str!("../../docs/BRIDGE-STATE.md");
 
 fn live() -> Live {
-    Live { service: "nintendo", route: Route::Native, park: Park::None }
+    Live { service: "nintendo", route: Route::Native, park: Park::None, online_age_s: None }
 }
 
 fn block(snapshot: &Snapshot) -> String {
@@ -55,11 +55,12 @@ fn the_block_at_its_defaults_is_the_fixed_prefix_then_each_key_once() {
         "dlv.drop.stale=0", "dlv.drop.expired=0", "dlv.drop.foreign=0", "dlv.drop.denied=0",
         "dlv.miss.frame=0", "dlv.miss.scope=0", "dlv.full.small=0", "dlv.full.medium=0",
         "dlv.full.large=0", "hook.errno.11=0", "hook.errno.13=0", "hook.errno.90=0",
-        "hook.errno.107=0", "hook.errno.other=0",
+        "hook.errno.107=0", "hook.errno.other=0", "online.seats=unknown", "online.rooms=unknown",
+        "online.searching=unknown", "online.partition=unknown", "online.age_s=none",
     ];
     assert_eq!(block(&snapshot), expected.join("\n") + "\n");
     // No service: the token is none and the route is none.
-    let none = Taps::new().snapshot(Live { service: "", route: Route::None, park: Park::None });
+    let none = Taps::new().snapshot(Live { service: "", route: Route::None, park: Park::None, online_age_s: None });
     assert!(block(&none).contains("\nservice=none\nroute=none\n"));
 }
 
@@ -138,7 +139,7 @@ fn each_key_changes_independently() {
     // What the worker reads itself.
     let taps = Taps::new();
     let before = taps.snapshot(live());
-    let relay = taps.snapshot(Live { service: "opensmash-mock", route: Route::Relay, park: Park::Running });
+    let relay = taps.snapshot(Live { service: "opensmash-mock", route: Route::Relay, park: Park::Running, online_age_s: None });
     assert_eq!(changed(&before, &relay), ["service", "route", "park"]);
     taps.peers(1000);
     assert_eq!(value(&block(&taps.snapshot(live())), "peers"), "255");
@@ -267,6 +268,50 @@ fn a_block_that_does_not_fit_publishes_nothing_and_is_counted() {
     assert_eq!(value(&rev, "rev"), "1");
 }
 
+fn online(taps: &Taps, age: &mut OnlineAge, now: u64) -> [String; 5] {
+    let text = block(&taps.snapshot(Live { online_age_s: age.service(taps, now), ..live() }));
+    ["seats", "rooms", "searching", "partition", "age_s"].map(|key| value(&text, &format!("online.{key}")))
+}
+
+#[test]
+fn the_relay_counts_are_the_newest_pong_and_unknown_without_one() {
+    let (taps, mut age) = (Taps::new(), OnlineAge::default());
+    let unknown = ["unknown", "unknown", "unknown", "unknown", "none"];
+    assert_eq!(online(&taps, &mut age, 0), unknown);
+    assert_eq!(taps.online_shown(), None);
+    // The short PONG has no second pair: it stays unknown, zero is a count.
+    taps.online(2, 0, None);
+    assert_eq!(online(&taps, &mut age, 1_000), ["2", "0", "unknown", "unknown", "0"]);
+    assert_eq!(taps.online_shown(), Some(Online { seats: 2, rooms: 0 }));
+    taps.online(u16::MAX, 7, Some((1, 2)));
+    assert_eq!(online(&taps, &mut age, 1_500), ["65535", "7", "1", "2", "0"]);
+    // The age counts whole seconds from the worker's first sight of a PONG;
+    // the same counts in a new PONG start it again.
+    assert_eq!(online(&taps, &mut age, 4_499)[4], "2");
+    taps.online(u16::MAX, 7, Some((1, 2)));
+    assert_eq!(online(&taps, &mut age, 4_600)[4], "0");
+    // At the relay's lease the counts are still shown; past it they are withdrawn, for the banner too.
+    assert_eq!(online(&taps, &mut age, 4_600 + ONLINE_MAX_AGE_MS)[4], "10");
+    assert_eq!(online(&taps, &mut age, 4_601 + ONLINE_MAX_AGE_MS), unknown);
+    assert_eq!(taps.online_shown(), None);
+    // A new request and the end of a visit drop the counts; an admission and an entry keep them.
+    for (visit, kept) in [(Visit::Admitted, true), (Visit::Entered, true), (Visit::Requested, false),
+                          (Visit::Parked, false), (Visit::Closed, false)] {
+        taps.online(3, 1, Some((0, 3)));
+        taps.visit(visit);
+        assert_eq!(taps.online_shown().is_some(), kept, "{visit:?}");
+        let shown = online(&taps, &mut age, 50_000);
+        assert_eq!(shown != unknown, kept, "{visit:?}");
+    }
+    // The banner shows the counts every other period, and never without them.
+    let count = Some(Online { seats: 12, rooms: 3 });
+    for (now, shown) in [(0, false), (ONLINE_BANNER_MS - 1, false), (ONLINE_BANNER_MS, true),
+                         (2 * ONLINE_BANNER_MS - 1, true), (2 * ONLINE_BANNER_MS, false)] {
+        assert_eq!(banner_count(count, now), count.filter(|_| shown), "{now}");
+        assert_eq!(banner_count(None, now), None);
+    }
+}
+
 #[test]
 fn the_longest_block_fits_the_cap_exactly_as_far_as_needed() {
     let length = |snapshot: &Snapshot| {
@@ -280,7 +325,14 @@ fn the_longest_block_fits_the_cap_exactly_as_far_as_needed() {
         park: Park::None, worker: Worker::Present, worker_removed: u64::MAX, worker_rebuilt: u64::MAX,
         dlv_delivered: u64::MAX, dlv_retried: u64::MAX, dlv_drops: [u64::MAX; REASONS],
         miss_frame: u64::MAX, miss_scope: u64::MAX, queue_full: [u64::MAX; 3], hook_errno: [u64::MAX; 5],
+        online: None, online_v3: None, online_age_s: None,
     };
+    // The words for a missing count are longer than any count.
+    for known in [Snapshot { online: Some((u16::MAX, u16::MAX)), ..worst },
+                  Snapshot { online_v3: Some((u16::MAX, u16::MAX)), ..worst },
+                  Snapshot { online_age_s: Some(u8::MAX), ..worst }] {
+        assert!(length(&known) < length(&worst));
+    }
     // Every field's length adds, so the longest choice of each gives the longest block.
     for cause in 0..=UNKNOWN_CAUSE {
         if length(&Snapshot { cause, ..worst }) > length(&worst) { worst = Snapshot { cause, ..worst }; }
@@ -302,7 +354,7 @@ fn the_longest_block_fits_the_cap_exactly_as_far_as_needed() {
         if length(&Snapshot { worker: *state, ..worst }) > length(&worst) { worst = Snapshot { worker: *state, ..worst }; }
     }
     let longest = length(&worst);
-    assert_eq!(longest, 1722);
+    assert_eq!(longest, 1832);
     assert!(longest <= MAX_PAYLOAD && MAX_PAYLOAD - longest < 16);
     // ssc.mode/1 keeps 512; the bridge takes up to 2048.
     const { assert!(MAX_PAYLOAD > 512 && MAX_PAYLOAD < 2048) };

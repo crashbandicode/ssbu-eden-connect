@@ -1,14 +1,17 @@
 //! Read-only `ssc.mode/1` state for the optional ssbu-hw-bridge registry: the
 //! Main Menu Online banner exactly as the UI pass last painted it. On Nintendo
 //! the pass paints nothing and hides the pane: the mode is reported with an
-//! empty label. Nothing here reads game memory, takes a lock or allocates.
+//! empty label. A relay service's banner alternates with the relay's counts;
+//! the label is whichever text is on screen. Nothing here reads game memory,
+//! takes a lock or allocates.
 use core::{
     fmt::Write,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::{
-    dashboard_layout::{BannerMode, BANNER_BYTES},
+    dashboard_layout::{count_text, BannerMode, BANNER_BYTES},
+    net_state::Online,
     relay::quickplay::service::{
         switching::Cause,
         BUILT_IN_ROWS, FILE_ROWS, SERVICES,
@@ -191,25 +194,36 @@ pub struct Painted {
     pub sequence: u64,
     pub at_ms: u64,
     pub shown: Shown,
+    /// The relay's counts, when they were the text painted in place of the service's banner.
+    pub count: Option<Online>,
 }
 
-/// Written by the UI pass, read by the worker: two atomics, no lock.
+/// Written by the UI pass, read by the worker: three atomics, no lock.
 /// `word` is the observation sequence (high 48 bits) and the mode code (low 16);
 /// the sequence advances only when the painted mode changes.
 pub struct Recorder {
     word: AtomicU64,
     // Keep the mode alongside its time so a reader can reject a mixed paint.
     stamped_mode: AtomicU64,
+    // Bit 32 set, seats and rooms, while the counts are the painted text; else 0.
+    count: AtomicU64,
 }
 
 impl Recorder {
     pub const fn new() -> Self {
-        Self { word: AtomicU64::new(0), stamped_mode: AtomicU64::new(0) }
+        Self { word: AtomicU64::new(0), stamped_mode: AtomicU64::new(0), count: AtomicU64::new(0) }
     }
 
     /// A banner whose label is not a known service is not an observation, so it goes stale.
+    #[cfg(test)]
     pub fn record(&self, shown: Option<Shown>, now_ms: u64) {
+        self.record_text(shown, now_ms, None);
+    }
+
+    /// `count` is given when the counts were painted in place of the service's banner.
+    pub fn record_text(&self, shown: Option<Shown>, now_ms: u64, count: Option<Online>) {
         let Some(shown) = shown else { return };
+        self.count.store(count.map_or(0, |c| 1 << 32 | u64::from(c.seats) << 16 | u64::from(c.rooms)), Ordering::Release);
         let code = u64::from(shown.code());
         let word = self.word.load(Ordering::Relaxed);
         self.stamped_mode.store((now_ms << CODE_BITS) | code, Ordering::Release);
@@ -225,8 +239,12 @@ impl Recorder {
         if word & CODE_MASK != stamp & CODE_MASK || self.word.load(Ordering::Acquire) != word {
             return Err(());
         }
+        let count = self.count.load(Ordering::Acquire);
         Ok(Shown::from_code((word & CODE_MASK) as u16).map(|shown| Painted {
             sequence: word >> CODE_BITS, at_ms: stamp >> CODE_BITS, shown,
+            // Only a service's own banner alternates with the counts.
+            count: (count != 0 && matches!(shown, Shown::Private(_)))
+                .then_some(Online { seats: (count >> 16) as u16, rooms: count as u16 }),
         }))
     }
 }
@@ -287,24 +305,26 @@ fn encode_in(rows: &[Row], out: &mut [u8; MAX_PAYLOAD], rev: u64, painted: Optio
                      painted.map_or(0, |p| p.sequence), if live { "yes" } else { "no" });
     // The label is exactly the text the UI pass painted; `Quoted` keeps it inside its quotes.
     let mut text = [0; BANNER_BYTES];
-    let (service, label) = match shown {
-        Some(shown) => (shown.service(rows), shown.text(rows, &mut text)),
-        None => ("unknown", ""),
+    let (service, label) = match (shown, painted.and_then(|p| p.count)) {
+        (Some(shown), Some(count)) => (shown.service(rows), count_text(count, &mut text)),
+        (Some(shown), None) => (shown.service(rows), shown.text(rows, &mut text)),
+        (None, _) => ("unknown", ""),
     };
     let _ = writeln!(buf, "mode={focus}\nservice={service}\nlabel=\"{}\"", Quoted(label));
     buf.finish()
 }
 
-/// Publish when the observation or its freshness changed, at most every `INTERVAL_MS`.
+/// Publish when the observation, its freshness or the painted counts changed,
+/// at most every `INTERVAL_MS`.
 #[derive(Default)]
 pub struct Cadence {
-    last: Option<(u64, bool)>,
+    last: Option<(u64, bool, Option<Online>)>,
     next_ms: u64,
 }
 
 impl Cadence {
     pub fn due(&mut self, painted: Option<Painted>, now_ms: u64) -> bool {
-        let state = (painted.map_or(0, |p| p.sequence), active(painted, now_ms));
+        let state = Self::state(painted, now_ms);
         if now_ms < self.next_ms || self.last == Some(state) {
             return false;
         }
@@ -314,7 +334,11 @@ impl Cadence {
 
     /// Only a successful publish settles the state; a dropped one retries next time.
     pub fn published(&mut self, painted: Option<Painted>, now_ms: u64) {
-        self.last = Some((painted.map_or(0, |p| p.sequence), active(painted, now_ms)));
+        self.last = Some(Self::state(painted, now_ms));
+    }
+
+    fn state(painted: Option<Painted>, now_ms: u64) -> (u64, bool, Option<Online>) {
+        (painted.map_or(0, |p| p.sequence), active(painted, now_ms), painted.and_then(|p| p.count))
     }
 }
 

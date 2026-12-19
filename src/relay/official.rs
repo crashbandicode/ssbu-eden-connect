@@ -9,7 +9,7 @@ use std::{
 // NETPLAY-SPEC, official v2 / masked single-seat capture 08:42 UTC:
 // Probes (three per region)      116 bytes out, 77-byte type 3 back; NA East won.
 // v0.6.0 JOIN / WELCOME          284/269 bytes (153/138-byte TK), CV 2; both rosters empty.
-// Heartbeat                      46 / 29 bytes. No interpretation of the PONG extension.
+// Heartbeat                      46 / 29 bytes. The PONG's counts are read (`pong_counts`); its `NA` tail is not.
 // Native discovery / advertise   16-byte scan, 9-byte empty end; existing native op 1 is 1172 bytes.
 // Source-only                    populated roster, coded refusal, expiry and type 8 leave.
 // Ticket limit                   stock truncates; approved rule rejects empty or >319 bytes.
@@ -378,9 +378,24 @@ impl Heartbeat {
         self.rtt = u16::try_from(now_ms - stamp).unwrap_or(u16::MAX);
         self.last_seen = now_ms;
         self.awaiting_pong = false;
+        #[cfg(any(target_os = "switch", test))]
+        {
+            let (seats, rooms, regional) = pong_counts(packet, self.version);
+            crate::net_state::TAPS.online(seats, rooms, regional);
+        }
         true
     }
 
+}
+
+/// The count fields of an accepted PONG (17, 21 or 29 bytes): seats on the relay
+/// and rooms advertised, then for protocol 3 only the players searching and the
+/// players in the partition. Any other form leaves the second pair unknown.
+#[cfg(any(target_os = "switch", test))]
+fn pong_counts(packet: &[u8], version: u8) -> (u16, u16, Option<(u16, u16)>) {
+    let be16 = |at: usize| u16::from_be_bytes([packet[at], packet[at + 1]]);
+    let regional = (version == 3 && packet.len() >= 21).then(|| (be16(17), be16(19)));
+    (be16(12), be16(14), regional)
 }
 
 impl Lobby {
@@ -792,6 +807,22 @@ mod directory_tests {
             }
         }
     }
+    #[test]
+    fn a_pong_gives_seats_and_rooms_and_only_the_v3_form_the_second_pair() {
+        // 17 bytes: header, stamp, seats, rooms, flag.
+        let mut pong = [0u8; 29];
+        pong[12..17].copy_from_slice(&[0x01, 0x02, 0x00, 0x03, 1]);
+        pong[17..21].copy_from_slice(&[0x00, 0x05, 0xff, 0xff]);
+        for version in [2, 3] {
+            assert_eq!(super::pong_counts(&pong[..17], version), (258, 3, None));
+        }
+        // The same four bytes mean searching and partition for protocol 3 alone.
+        for len in [21, 29] {
+            assert_eq!(super::pong_counts(&pong[..len], 3), (258, 3, Some((5, 65535))));
+            assert_eq!(super::pong_counts(&pong[..len], 2), (258, 3, None));
+        }
+    }
+
     #[test]
     fn native_list_correlates_owner_sequence_bounds_and_empty_replacement() {
         let mut directory = Directory::default();

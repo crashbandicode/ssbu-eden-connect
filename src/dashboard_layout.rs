@@ -243,6 +243,23 @@ impl BannerMode {
     }
 }
 
+/// The count text a relay service's banner alternates with: "12 online, 3 rooms",
+/// or the players alone when both do not fit the banner.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn count_text(online: crate::net_state::Online, buffer: &mut [u8; BANNER_BYTES]) -> &str {
+    use std::io::Write;
+    let rooms = if online.rooms == 1 { "room" } else { "rooms" };
+    let mut length = 0;
+    for both in [true, false] {
+        let mut room = &mut buffer[..];
+        let written = if both { write!(room, "{} online, {} {rooms}", online.seats, online.rooms) }
+            else { write!(room, "{} online", online.seats) };
+        length = BANNER_BYTES - room.len();
+        if written.is_ok() { break; }
+    }
+    std::str::from_utf8(&buffer[..length]).unwrap_or("")
+}
+
 // Commit only after the directory, pane tree and all copy ranges have been validated.
 pub fn add_waiting_status(archive: &mut [u8]) -> bool {
     let Some(edit) = waiting::plan(archive) else { return false; };

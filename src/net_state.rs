@@ -22,9 +22,13 @@ pub const SCHEMA_ID: u32 = 17;
 pub const VERSION: u32 = 1;
 /// A changed block is published at most this often.
 pub const INTERVAL_MS: u64 = 250;
-/// The longest block (every counter at `u64::MAX`, the longest names) is 1722
+/// The longest block (every counter at `u64::MAX`, the longest names) is 1832
 /// bytes, so the 512 bytes of `ssc.mode/1` do not hold it. The bridge accepts 2048.
-pub const MAX_PAYLOAD: usize = 1728;
+pub const MAX_PAYLOAD: usize = 1840;
+/// Counts of a relay PONG older than this are no longer shown: the relay's own lease.
+pub const ONLINE_MAX_AGE_MS: u64 = 10_000;
+/// The Online banner gives way to the counts every other period of this length.
+pub const ONLINE_BANNER_MS: u64 = 3_000;
 
 macro_rules! names {
     ($(#[$meta:meta])* $kind:ident { $($variant:ident = $name:literal),+ $(,)? }) => {
@@ -170,6 +174,61 @@ pub struct Taps {
     miss_scope: AtomicU64,
     queue_full: [AtomicU64; 3],
     hook_errno: [AtomicU64; 5],
+    /// PONG number (high 31 bits), then `KNOWN`, seats and rooms.
+    online: AtomicU64,
+    /// `KNOWN`, searching and partition.
+    online_v3: AtomicU64,
+}
+
+/// Set in a count word that holds counts; without it the counts are unknown.
+const KNOWN: u64 = 1 << 32;
+/// The PONG number survives a withdrawal, so the next PONG is always a new word.
+const NUMBER: u64 = !(KNOWN | 0xffff_ffff);
+
+fn pair(word: u64) -> Option<(u16, u16)> {
+    (word & KNOWN != 0).then_some(((word >> 16) as u16, word as u16))
+}
+
+/// Players and advertised rooms on the relay, from its newest PONG.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Online {
+    pub seats: u16,
+    pub rooms: u16,
+}
+
+/// The counts the banner paints at `now_ms`: every other period, and only while known.
+pub fn banner_count(online: Option<Online>, now_ms: u64) -> Option<Online> {
+    online.filter(|_| now_ms / ONLINE_BANNER_MS % 2 == 1)
+}
+
+/// Kept by the room worker: how old the newest PONG's counts are, by its own clock.
+#[derive(Default)]
+pub struct OnlineAge {
+    word: u64,
+    since_ms: u64,
+}
+
+impl OnlineAge {
+    /// Whole seconds since the counts last arrived; None with no counts. Counts
+    /// older than `ONLINE_MAX_AGE_MS` are withdrawn, for the banner as well.
+    pub fn service(&mut self, taps: &Taps, now_ms: u64) -> Option<u8> {
+        let word = taps.online.load(Relaxed);
+        if word != self.word {
+            (self.word, self.since_ms) = (word, now_ms);
+        }
+        if word & KNOWN == 0 {
+            return None;
+        }
+        let age = now_ms.saturating_sub(self.since_ms);
+        if age > ONLINE_MAX_AGE_MS {
+            // A PONG that arrived meanwhile keeps its counts.
+            if taps.online.compare_exchange(word, word & NUMBER, Relaxed, Relaxed).is_ok() {
+                taps.online_v3.store(0, Relaxed);
+            }
+            return None;
+        }
+        Some((age / 1000) as u8)
+    }
 }
 
 pub static TAPS: Taps = Taps::new();
@@ -207,7 +266,24 @@ impl Taps {
             miss_scope: AtomicU64::new(0),
             queue_full: [const { AtomicU64::new(0) }; 3],
             hook_errno: [const { AtomicU64::new(0) }; 5],
+            online: AtomicU64::new(0),
+            online_v3: AtomicU64::new(0),
         }
+    }
+
+    /// The count fields of one accepted relay PONG; `regional` is searching and
+    /// partition, which only the v3 form carries. Runs on the relay socket's reader.
+    pub fn online(&self, seats: u16, rooms: u16, regional: Option<(u16, u16)>) {
+        let number = (self.online.load(Relaxed) >> 33).wrapping_add(1) & 0x7fff_ffff;
+        self.online_v3.store(regional.map_or(0, |(searching, partition)| {
+            KNOWN | u64::from(searching) << 16 | u64::from(partition)
+        }), Relaxed);
+        self.online.store(number << 33 | KNOWN | u64::from(seats) << 16 | u64::from(rooms), Relaxed);
+    }
+
+    /// Seats and rooms for the banner: one relaxed load, safe in the UI pass.
+    pub fn online_shown(&self) -> Option<Online> {
+        pair(self.online.load(Relaxed)).map(|(seats, rooms)| Online { seats, rooms })
     }
 
     /// One outcome of handing a relay datagram to the game's socket.
@@ -248,6 +324,11 @@ impl Taps {
         }
         if next == Visit::Entered {
             self.worker.store(Worker::Present as u8, Relaxed);
+        }
+        // Counts belong to the relay of one visit: a new request and the end of a visit drop them.
+        if matches!(next, Visit::Requested | Visit::Parked | Visit::Closed) {
+            self.online.fetch_and(NUMBER, Relaxed);
+            self.online_v3.store(0, Relaxed);
         }
     }
 
@@ -315,6 +396,9 @@ impl Taps {
             miss_scope: self.miss_scope.load(Relaxed),
             queue_full: core::array::from_fn(|slot| self.queue_full[slot].load(Relaxed)),
             hook_errno: core::array::from_fn(|slot| self.hook_errno[slot].load(Relaxed)),
+            online: pair(self.online.load(Relaxed)).filter(|_| live.online_age_s.is_some()),
+            online_v3: pair(self.online_v3.load(Relaxed)).filter(|_| live.online_age_s.is_some()),
+            online_age_s: live.online_age_s,
         }
     }
 }
@@ -325,6 +409,8 @@ pub struct Live {
     pub service: &'static str,
     pub route: Route,
     pub park: Park,
+    /// From `OnlineAge::service`.
+    pub online_age_s: Option<u8>,
 }
 
 /// Every value of one block.
@@ -354,6 +440,21 @@ pub struct Snapshot {
     miss_scope: u64,
     queue_full: [u64; 3],
     hook_errno: [u64; 5],
+    online: Option<(u16, u16)>,
+    online_v3: Option<(u16, u16)>,
+    online_age_s: Option<u8>,
+}
+
+/// A count, or the word for one that did not arrive.
+struct Count<T>(Option<T>, &'static str);
+
+impl<T: fmt::Display> fmt::Display for Count<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(count) => fmt::Display::fmt(count, f),
+            None => f.write_str(self.1),
+        }
+    }
 }
 
 /// `Debug` name of a variant in snake_case, written straight to the output.
@@ -439,6 +540,11 @@ pub fn encode(out: &mut [u8], rev: u64, s: &Snapshot) -> Option<usize> {
     for (name, count) in ERRNO_NAMES.iter().zip(s.hook_errno) {
         let _ = writeln!(buf, "hook.errno.{name}={count}");
     }
+    let (ab, v3) = (s.online, s.online_v3);
+    let _ = writeln!(buf, "online.seats={}\nonline.rooms={}\nonline.searching={}\nonline.partition={}\nonline.age_s={}",
+                     Count(ab.map(|c| c.0), "unknown"), Count(ab.map(|c| c.1), "unknown"),
+                     Count(v3.map(|c| c.0), "unknown"), Count(v3.map(|c| c.1), "unknown"),
+                     Count(s.online_age_s, "none"));
     buf.finish()
 }
 
