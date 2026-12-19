@@ -383,6 +383,15 @@ pub(super) fn returned_to_main(online_clear: bool, secure: bool, at_main: bool) 
     online_clear && secure && at_main
 }
 
+// The visit's entry ended by itself while it held native (its lease was lost inside
+// Online and the title came back to Main on its own error). No Back was recorded and
+// the secure observation went with the lease, so neither earlier witness can hold;
+// what is left is native ownership with nothing selected and a save waiting to return.
+pub(super) fn ended_at_main(key: u32, online_clear: bool, main_menu: bool, native: u64, ready: u64,
+                            selected: u64, save_waits: bool) -> bool {
+    online_clear && main_menu && native == u64::from(key) && ready == 0 && selected == 0 && save_waits
+}
+
 #[cfg(target_os = "switch")]
 mod active {
     use super::{Phase::*, Transition};
@@ -435,9 +444,15 @@ mod active {
 
     // Called only from the qualified top-level Main L3 decision.
     pub(in crate::runtime::quickplay) fn switchable_at_main() -> bool {
+        use crate::runtime::quickplay::save_view;
         STATE.switchable(NATIVE.load(Acquire), |key| super::returned_to_main(
             teardown_native::at_main(), teardown_native::owns_secure_session(u64::from(key)),
-            old_at_main(key)))
+            old_at_main(key))
+            // The banner then reads "Closing: press L3". Record the same owner, so that
+            // L3 starts the park it names; the park keeps every one of its own witnesses.
+            || super::ended_at_main(key, teardown_native::at_main(), local_scene::main_menu(),
+                NATIVE.load(Acquire), READY.load(Acquire), SELECTED.load(Acquire),
+                save_view::returning() && save_view::can_resume_park()))
     }
 
     // Retire only this private visit. A newer admission or a Failed owner
@@ -990,6 +1005,28 @@ mod tests {
             let witness = |key| super::returned_to_main(true, true,
                                                        super::owner_at_main(key, true, native, ready, selected));
             assert!(!change.switchable(7, witness));
+            assert!(!change.busy());
+        }
+    }
+
+    // The lease was lost inside Online: no Back record, no secure observation, no entry.
+    #[test]
+    fn return_l3_after_the_visit_ended_by_itself_records_the_owner_for_the_park() {
+        let ended = |key| super::ended_at_main(key, true, true, 7, 0, 0, true);
+        let change = Transition::new();
+        assert!(change.switchable(7, |key| super::returned_to_main(true, false, false) || ended(key)));
+        assert_eq!(change.owner(Requested), Some(7));
+        assert!(!change.draining());
+        // Each witness is needed, and a live entry or another owner is not this case.
+        let cases = [
+            (false, true, 7, 0, 0, true), (true, false, 7, 0, 0, true), (true, true, 8, 0, 0, true),
+            (true, true, 0, 0, 0, true), (true, true, 7, 7, 0, true), (true, true, 7, 0, 7, true),
+            (true, true, 7, 0, 0, false),
+        ];
+        for (online_clear, main_menu, native, ready, selected, save_waits) in cases {
+            let change = Transition::new();
+            assert!(!change.switchable(7, |key| super::ended_at_main(
+                key, online_clear, main_menu, native, ready, selected, save_waits)));
             assert!(!change.busy());
         }
     }
