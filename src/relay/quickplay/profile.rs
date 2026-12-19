@@ -114,21 +114,28 @@ impl NativeProfile {
         }
     }
 
-    /// Check the selection before opening provider settings or constructing a JOIN. Only a
-    /// profile that plays on the mounted save must also own it by its marker; the save of a
-    /// private-image profile is not probed (docs/DECISIONS.md, 2026-12-18, mounted-save marker).
+    /// Check the selection before opening settings or constructing a JOIN. Arena requires
+    /// exclusive ownership. Private-image fixtures still refuse a save marked for Arena.
     pub fn prepare_visit<T>(
         self,
         selected: OnlineMode,
-        exists: impl FnMut(&CStr) -> std::io::Result<bool>,
+        fixture_settings: bool,
+        mut exists: impl FnMut(&CStr) -> std::io::Result<bool>,
         prepare: impl FnOnce() -> std::io::Result<T>,
     ) -> std::io::Result<T> {
         let OnlineMode::Internal(visit) = selected else {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         };
         let key = visit.admission.get();
-        if Self::from_key(key) != Some(self) || Self::visit(key) != Some(visit)
-            || (self.plays_on_mounted_save() && !self.owns_mounted_save(exists)?) {
+        if Self::from_key(key) != Some(self) || Self::visit(key) != Some(visit) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let allowed = if self.plays_on_mounted_save() {
+            self.owns_mounted_save(exists)?
+        } else {
+            !fixture_settings || !exists(Self::Arena.save_marker())?
+        };
+        if !allowed {
             return Err(std::io::ErrorKind::PermissionDenied.into());
         }
         prepare()
@@ -254,40 +261,70 @@ mod tests {
         for mode in [OnlineMode::Nintendo, OnlineMode::Closed,
                      OnlineMode::Internal(NativeProfile::visit(NativeProfile::OpenSmash.key(3)).unwrap())] {
             assert!(profile.prepare_visit::<()>(
-                mode, |_| panic!("wrong provider probed storage"), || panic!("opened provider"),
+                mode, false, |_| panic!("wrong provider probed storage"), || panic!("opened provider"),
             ).is_err());
         }
         for (own, other) in [(false, false), (false, true), (true, true), (true, false)] {
             let mut prepared = false;
-            let result = profile.prepare_visit(selected,
+            let result = profile.prepare_visit(selected, false,
                 |path| Ok(if path == profile.save_marker() { own } else { other }),
                 || { prepared = true; Ok(()) });
             assert_eq!(result.is_ok(), own && !other);
             assert_eq!(prepared, own && !other);
         }
-        assert!(profile.prepare_visit::<()>(selected,
+        assert!(profile.prepare_visit::<()>(selected, false,
             |_| Err(std::io::ErrorKind::InvalidData.into()), || panic!("opened after FS error")).is_err());
     }
 
     #[test]
-    fn a_private_image_profile_checks_its_selection_and_never_probes_the_mounted_save() {
+    fn signed_opensmash_checks_its_selection_and_never_probes_the_mounted_save() {
+        let fixture = crate::relay::quickplay::service::ServiceId::OpenSmash.descriptor().fixture_settings;
         let profile = NativeProfile::OpenSmash;
         assert!(!profile.plays_on_mounted_save());
         let selected = OnlineMode::Internal(NativeProfile::visit(profile.key(3)).unwrap());
         for mode in [OnlineMode::Nintendo, OnlineMode::Closed,
                      OnlineMode::Internal(NativeProfile::visit(NativeProfile::Arena.key(3)).unwrap())] {
-            assert!(profile.prepare_visit::<()>(
-                mode, |_| panic!("probed the mounted save"), || panic!("opened provider"),
-            ).is_err());
+            for is_fixture in [false, true] {
+                assert!(profile.prepare_visit::<()>(
+                    mode, is_fixture, |_| panic!("probed the mounted save"), || panic!("opened provider"),
+                ).is_err());
+            }
         }
         // Neither marker, either marker, or an unreadable save: the outcome is the provider's own.
         let mut prepared = 0;
-        assert!(profile.prepare_visit(selected, |_| panic!("probed the mounted save"),
+        assert!(profile.prepare_visit(selected, fixture, |_| panic!("probed the mounted save"),
             || { prepared += 1; Ok(()) }).is_ok());
-        let refused = profile.prepare_visit::<()>(selected, |_| panic!("probed the mounted save"),
+        let refused = profile.prepare_visit::<()>(selected, fixture, |_| panic!("probed the mounted save"),
             || { prepared += 1; Err(std::io::ErrorKind::NotFound.into()) });
         assert_eq!(refused.err().unwrap().kind(), std::io::ErrorKind::NotFound);
         assert_eq!(prepared, 2);
+    }
+
+    #[test]
+    fn fixture_rows_refuse_an_arena_save_before_opening_settings() {
+        use crate::relay::quickplay::service::ServiceId;
+        let profile = NativeProfile::OpenSmash;
+        let selected = OnlineMode::Internal(NativeProfile::visit(profile.key(3)).unwrap());
+        for row in [ServiceId::Internal, ServiceId::File1, ServiceId::File2,
+                    ServiceId::File3, ServiceId::File4] {
+            let fixture = row.descriptor().fixture_settings;
+            assert!(fixture);
+            for arena in [false, true] {
+                let mut probes = 0;
+                let mut prepared = false;
+                let result = profile.prepare_visit(selected, fixture, |path| {
+                    assert_eq!(path, NativeProfile::Arena.save_marker());
+                    probes += 1;
+                    Ok(arena)
+                }, || { prepared = true; Ok(()) });
+                assert_eq!(probes, 1);
+                assert_eq!(prepared, !arena);
+                assert_eq!(result.err().map(|e| e.kind()), arena.then_some(std::io::ErrorKind::PermissionDenied));
+            }
+            let failed = profile.prepare_visit::<()>(selected, fixture,
+                |_| Err(std::io::ErrorKind::InvalidData.into()), || panic!("opened after FS error"));
+            assert_eq!(failed.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        }
     }
 
     #[test]

@@ -109,15 +109,19 @@ fn a_fixture_service_without_the_save_marker_opens_its_private_image_and_arena_i
     let b = key(1, 3, 4, 5, "Mock");
     let selected = OnlineMode::Internal(NativeProfile::visit(NativeProfile::OpenSmash.key(3)).unwrap());
     let mut buffer = vec![0x40; IMAGE_SIZE];
-    // The mounted save carries no marker, and the visit does not look for one.
+    let fixture = ServiceId::Internal.descriptor().fixture_settings;
+    let unmarked = |path: &std::ffi::CStr| {
+        assert_eq!(path, NativeProfile::Arena.save_marker());
+        Ok(false)
+    };
     let mut file = NativeProfile::OpenSmash
-        .prepare_visit(selected, |_| panic!("probed the mounted save"), || opened(&temp.0, b, &mut buffer))
+        .prepare_visit(selected, fixture, unmarked, || opened(&temp.0, b, &mut buffer))
         .unwrap();
     assert!(!file.has_image());
     file.commit(b, &fresh(9), || Some(b)).unwrap();
     assert!(disk(&b.directory(&temp.0), "image.bin")[72..] == fresh(9)[..]);
     let reopened = NativeProfile::OpenSmash
-        .prepare_visit(selected, |_| panic!("probed the mounted save"), || opened(&temp.0, b, &mut buffer))
+        .prepare_visit(selected, fixture, unmarked, || opened(&temp.0, b, &mut buffer))
         .unwrap();
     assert!(reopened.has_image());
     assert!(buffer == fresh(9));
@@ -127,7 +131,7 @@ fn a_fixture_service_without_the_save_marker_opens_its_private_image_and_arena_i
     for (own, other) in [(false, false), (false, true), (true, true)] {
         denied(
             NativeProfile::Arena.prepare_visit::<()>(
-                arena,
+                arena, false,
                 |path| Ok(if path == NativeProfile::Arena.save_marker() { own } else { other }),
                 || panic!("opened on a save that is not the Arena fixture's"),
             ),
@@ -135,7 +139,7 @@ fn a_fixture_service_without_the_save_marker_opens_its_private_image_and_arena_i
         );
     }
     assert!(NativeProfile::Arena
-        .prepare_visit(arena, |path| Ok(path == NativeProfile::Arena.save_marker()), || Ok(()))
+        .prepare_visit(arena, false, |path| Ok(path == NativeProfile::Arena.save_marker()), || Ok(()))
         .is_ok());
 }
 
