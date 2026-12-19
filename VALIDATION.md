@@ -1,5 +1,21 @@
 # Hardware and Eden validation
 
+## December 19, 2026 · v0.2.0 on Nintendo Switch and in Eden
+
+The hardware rows ran on the operator's Switch (SSBU 13.0.5) with release builds `edf0649b` (708,608 bytes, SHA-256 `c3eaa30f…1ca2c`) and `d79d0d5b` (712,704 bytes, SHA-256 `c73d0b4f…a840`). `d79d0d5b` adds delivery counters to `ssc.net` and changes no behaviour. The opponent was a PC running stock OpenSmash 0.6.3 on the same private lobby code. Receipts are kept in the evidence store under `artifacts/phase23/ssc-console-hw/` (`R273-RESULT.md`, `R283-RESULT.md`, `R287-RESULT.md`, `R288-RESULT.md`) and `artifacts/phase23/ssc-hw-opponent/receipts/` (`r274-edf0649b`, `r281-d79d0d5b`).
+
+- **Nintendo stays untouched** (`edf0649b`, `d79d0d5b`): the Online card shows no banner on Nintendo. After official OpenSmash visits, an L3 back, a close and reopen, and a final look, the same Nintendo figures read +0.0 ppm at every look on `d79d0d5b`. The completed-match boot logged two rating writes, both `writer=private`, and no stock-writer record.
+- **Official OpenSmash private-lobby Quickplay played to Results** (`d79d0d5b`, R287): Switch Bowser beat the PC's Kirby. Bridge counters showed 3,692 forwarded and 3,175 delivered datagrams, with no denied forwards, send errors, queue-full or frame/scope misses. After a reopen, the OpenSmash figure read the same twice (+0.0 ppm).
+- **Re-entry and park** (`edf0649b`, R273): Online reopened after Back in the same visit; L3 returned to Nintendo, parked and drained, also after an abandoned search.
+- **Earlier stops came from an idle PC seat** (R283): with the PC seat not receiving real input, both earlier matches stopped about 30 seconds in for inactivity. SSC's counters showed no loss of its own. With real host input on the PC (R287) the match finished.
+- **Eden, mock OpenSmash Quickplay, two seats** (`r274-edf0649b` rows 1–3, `r281-d79d0d5b`): matches played with the Pilot on both seats, each seat logged a private `apply=no` then `apply=yes` rating write, L3 parked both seats, and no `park_timeout` or refusal was logged. On `d79d0d5b`, each seat delivered all but 65–68 of the other's roughly 8,000 forwarded datagrams.
+
+Not established in this release:
+
+- **Battle Arenas** on the private services were not validated in 0.2.0.
+- **OpenSmash displayed figure.** It moved down across visits: about 19.5 % across the visit with the won match, and lower on a reopened visit with no new match (R273 S7). The figure comes from the server, and the cause is not established.
+- **One long Nintendo interval** on `edf0649b` was inconclusive: over about 55 minutes the fighter figure moved +275 ppm against +12 ppm on the control (R273 S5). Every shorter interval, and every look on `d79d0d5b`, read +0.0 ppm.
+
 ## December 13, 2026 · v0.1.1 pre-release in Eden
 
 Two Eden seats ran the release build `f7710e2f` with the 22-plugin lineup. The host’s displayed public IPv4 matched an independent check. Blocking both discovery attempts showed **Public IP: unavailable**. The same password room still admitted its guest. The Host form remembered port 25137. The address keyboard showed digits and a period, and the port keyboard showed digits.

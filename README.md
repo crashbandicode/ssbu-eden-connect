@@ -1,6 +1,12 @@
 # Smash Switch Connect
 
-**v0.2.0 pre-release.** Play Smash Ultimate through Local Wireless with Eden or OpenSmash v0.5.9. These plugin captures are from Eden. Switch hardware verification is pending.
+**v0.2.0.** Choose where Smash Ultimate goes online: press **L3** with **Online** highlighted to switch between Nintendo and OpenSmash Online. Each private service keeps its own save and rating; your Nintendo save is not written. Local Wireless still hosts and joins Eden and OpenSmash v0.5.9 rooms. The captures below are from Eden; the Online tile has no clip yet. [Hardware and Eden results](VALIDATION.md).
+
+| Online tile | |
+| --- | --- |
+| At Main, highlight **Online** and press **L3** to move to the next service. Every service other than Nintendo shows its name on the Online card; Nintendo shows nothing. Quickplay then uses that service and its own save. Development rows (Eden NSO, Mock OpenSmash Online, your own instances) are enabled by `sd:/ultimate/smash-switch-connect/online-services.txt`. | |
+| **Private code** — While the service is Nintendo, open the Smash Switch Connect menu (**Start here** below), choose **OpenSmash → Quickplay settings**, select the service, set **Solo: Private code**, choose **Enter private code**, then **Save Solo settings**. Players with the same code are matched with each other. | |
+| **Mods** — OpenSmash pairs only players whose mod lists match. Otherwise the service refuses and the card shows **Mods don't match**. | |
 
 | Start here | Eden capture |
 | --- | --- |
@@ -15,7 +21,7 @@
 | **Join Eden room / Host Eden room** — Set **Players** to **Eden** for current Eden, or **OpenSmash** for the v0.5.9 Eden-compatible room client. Everyone must use the same profile. [Eden walkthrough](docs/EDEN-ROOMS.md) | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/fa481ad6cdb8a1895226b2e9b05679aceca6dfba" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v020-profiles.mp4) |
 | **OpenSmash → Join private host** — On PC, choose **Host**, then create a Local Wireless room. Enter the PC’s IPv4 and port (default **39420**) on the plugin. Request the room in Smash. The PC host approves. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/20e6b9445e4fd02acd777842f6c7059ffedd0ed5" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v020-private-join.mp4)<br><details><summary>OpenSmash PC host result</summary><img src="docs/media/opensmash-pc-host-result.jpg" alt="Mario first, Meta Knight second"></details> |
 | **OpenSmash → Host for OpenSmash** — Choose a port and create a Local Wireless room. On PC, choose **Join**, enter the host address and port, then request the room in Smash. Approve the challenger. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/20bda896522eb1afe3609760528ee64f91ce75ce" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v020-private-host.mp4)<br><details><summary>OpenSmash PC guest result</summary><img src="docs/media/opensmash-pc-guest-result.jpg" alt="Simon first, Link second"></details> |
-| **Account** — Enter an email and masked password with the native keyboards or supply the file below. v0.2.0 does not sign in to anything. Private rooms need no account. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/c4c19d241a2c0963f6732cf2df2a55e8ded73be0" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v020-account.mp4) |
+| **Account** — Enter an email and masked password with the native keyboards or supply the file below. Private rooms need no account. | <video src="https://git.syntaxbyexample.com/intpa/ssbu-eden-connect/media/blob/c4c19d241a2c0963f6732cf2df2a55e8ded73be0" autoplay muted loop playsinline controls></video><br>[Open clip](docs/media/v020-account.mp4) |
 
 *Eden captures from `17dd7147`, December 14, 2026. PC result stills are from OpenSmash v0.5.9.*
 
@@ -43,7 +49,8 @@ Both routes use Smash’s normal request and approval. When both fighters are re
 
 **Unsupported in v0.2.0**
 
-- Official OpenSmash lobbies and account sign-in.
+- Battle Arenas on the private services: not validated in this release.
+- A PC opponent on OpenSmash must be played with real controller or keyboard input; an idle PC seat is disconnected for inactivity.
 - Rollback. Matches use delay-based play.
 - Current Eden and OpenSmash players in the same room.
 - Private namespaces other than `smash`.
