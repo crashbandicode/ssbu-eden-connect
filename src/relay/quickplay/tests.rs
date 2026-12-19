@@ -98,17 +98,24 @@ fn regional_relay_is_signed_visit_bound_and_expires_without_fallback() {
         .is_err());
 
     // A server refusal ends the visit and hands its reason byte to the caller once.
-    let mut turned_away = make(game, [3; 8], live).unwrap();
+    let mut editor = make(game, [3; 8], live).unwrap();
+    let mut turned_away = editor.split_outer().unwrap();
     turned_away.tick(current, 0, local, |_, _| Ok(())).unwrap();
     let mut refuse = [0; 77];
     refuse[..4].copy_from_slice(b"SN\x02\x03");
     refuse[4..12].fill(3);
     refuse[12] = 6;
-    let (error, reason) = turned_away.receive_refusable(current, 1, endpoint(), &refuse).unwrap_err();
+    let mut reason = None;
+    let error = turned_away.receive_reporting(current, 1, endpoint(), &refuse, |byte| {
+        // At the publication point the editor must still see a pending admission.
+        assert!(!editor.confirmed(current, 1).unwrap());
+        reason = Some(byte);
+    }).unwrap_err();
+    assert!(editor.confirmed(current, 1).is_err());
     assert_eq!((error.kind(), reason), (io::ErrorKind::PermissionDenied, Some(6)));
     assert_eq!(crate::relay::official::refusal_message(6, "OpenSmash Online closed"), "Mods don't match this server");
-    let (_, reason) = turned_away.receive_refusable(current, 2, endpoint(), &refuse).unwrap_err();
-    assert_eq!(reason, None);
+    assert!(turned_away.receive_reporting(current, 2, endpoint(), &refuse,
+        |_| panic!("a retired admission cannot publish another refusal")).is_err());
 
     let mut pong = [0; 29];
     outer.tick(current, 2, local, |_, bytes| {

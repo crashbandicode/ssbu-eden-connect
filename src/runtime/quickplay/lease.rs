@@ -156,13 +156,9 @@ impl Protocol for Worker {
         if let Some((route, payload)) = self.outer.receive_datagram(current, at, from, bytes) {
             if self.scope.data_ready() { let _ = self.incoming.send(self.scope.tag, route, payload); }
         } else {
-            self.outer.receive_refusable(current, at, from, bytes).map_err(|(_, refused)| {
-                // Keep the server's reason for the editor; the worker ends either way.
-                if let Some(reason) = refused {
-                    self.scope.refused.store(0x100 | u16::from(reason), Ordering::Release);
-                }
-                "Lease ended"
-            })?;
+            self.outer.receive_reporting(current, at, from, bytes, |reason| {
+                self.scope.refused.store(0x100 | u16::from(reason), Ordering::Release);
+            }).map_err(|_| "Lease ended")?;
         }
         Ok(())
     }

@@ -254,6 +254,10 @@ impl Editor {
             let lobby = self.solo.as_ref().map(|selection| {
                 selection.for_owner(qp::preparing_service(u64::from(generation)))
             }).transpose()?;
+            // Both Entry constructors can fail while preparing the private image.
+            let log_open = |error: &std::io::Error| {
+                super::event(&super::event_log::open_failed(error.kind(), error.raw_os_error()));
+            };
             let open = match bound.service {
                 // A file row opens as the mock does: its own host, port and code come from the boot
                 // table (`ServiceId::endpoint`), so no solo code is passed for it.
@@ -264,7 +268,7 @@ impl Editor {
                 }),
                 // restriction: INTERNAL-ONLINE
                 qp::ServiceId::EdenNso => {
-                    return qp::Entry::open_companion(generation).map(Some)
+                    return qp::Entry::open_companion(generation).inspect_err(log_open).map(Some)
                         .map_err(|_| "Eden NSO companion or private save unavailable");
                 }
                 qp::ServiceId::Nintendo => return Err("Private service selection closed"),
@@ -289,14 +293,10 @@ impl Editor {
                     })
                 }
             };
-            open.map(Some).map_err(|error| {
-                // The status text groups several kinds; the log keeps the one that happened.
-                super::event(&super::event_log::open_failed(error.kind(), error.raw_os_error()));
-                match error.kind() {
+            open.inspect_err(log_open).map(Some).map_err(|error| match error.kind() {
                 std::io::ErrorKind::NotFound => "Private save or OpenSmash configuration missing",
                 std::io::ErrorKind::InvalidData => "Private save or OpenSmash configuration failed validation",
                 _ => "Unable to open private save and OpenSmash service",
-                }
             })
         })();
         match result {

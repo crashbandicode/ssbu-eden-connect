@@ -372,22 +372,24 @@ impl<S> NativeRelay<S> {
         from: SocketAddrV4,
         packet: &[u8],
     ) -> io::Result<()> {
-        self.receive_refusable(current, now_ms, from, packet).map_err(|(error, _)| error)
+        self.receive_reporting(current, now_ms, from, packet, |_| {})
     }
 
-    /// As `receive`. When the server refused the admission, the error carries the
-    /// reason byte of its reply, so the visit can say why it ended.
-    pub fn receive_refusable(
+    /// Publish the server's reason before retiring the shared admission. The editor
+    /// can see the zero deadline immediately, even before the worker returns.
+    pub(crate) fn receive_reporting(
         &mut self,
         current: OnlineMode,
         now_ms: u64,
         from: SocketAddrV4,
         packet: &[u8],
-    ) -> Result<(), (io::Error, Option<u8>)> {
-        let connection = self.active(current, now_ms).map_err(|error| (error, None))?;
+        refused: impl FnOnce(u8),
+    ) -> io::Result<()> {
+        let connection = self.active(current, now_ms)?;
         if let Err(reason) = connection.receive(from, packet, now_ms) {
+            refused(reason);
             self.retire();
-            return Err((io::ErrorKind::PermissionDenied.into(), Some(reason)));
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
         if let (Some(admission), Some(connection)) = (&self.admission, &self.connection) {
             admission.sync_confirmed(connection);

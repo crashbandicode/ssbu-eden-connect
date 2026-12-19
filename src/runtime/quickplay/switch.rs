@@ -21,7 +21,7 @@ static CLOCK: Deadline = Deadline::new();
 // predecessor is independently sealed at its final submission boundaries.
 static OPENING: AtomicU32 = AtomicU32::new(0);
 // The park phase the switch limit found, kept for the editor's `park_timeout` line.
-static EXPIRED_PARK: AtomicU32 = AtomicU32::new(0);
+static EXPIRED_PARK: teardown::ParkSample = teardown::ParkSample::new();
 
 pub(super) fn opening_permitted(generation: u32) -> bool {
     CLOCK.allows_opening(OPENING.load(Acquire), generation, super::super::dashboard::tick)
@@ -86,7 +86,7 @@ fn observe(s: &mut Request) {
         match old {
             Phase::Queued => editor::REQUEST.withdraw(id, editor::Action::NextService),
             Phase::Working => {
-                EXPIRED_PARK.store(teardown::park_phase_number(), Release);
+                EXPIRED_PARK.record(id, teardown::park_phase_number());
                 teardown::abandon_park(id);
             }
             Phase::Opening(generation) => {
@@ -337,13 +337,14 @@ impl Change {
     /// After this change was rejected: the events.log line saying what its park
     /// still waited for, when the switch limit is what ended it. Editor thread only.
     pub(in crate::runtime) fn park_timeout_line(&self) -> Option<String> {
-        if cause() != Some(Cause::ParkTimedOut) { return None; }
+        // The next L3 may already have cleared the banner cause.
+        let phase = EXPIRED_PARK.get(self.id)?;
         let census = super::park::inventory(self.old)
             .map(|i| (i.sends_sealed, i.sockets, i.tls, i.clients));
         Some(super::super::event_log::park_timeout(
-            EXPIRED_PARK.swap(0, std::sync::atomic::Ordering::AcqRel), census,
+            phase, census,
             super::retail_tcp::transport_workers_drained(self.old),
-            super::teardown_native::take_park_sample(),
+            super::teardown_native::park_sample(self.id),
         ))
     }
 

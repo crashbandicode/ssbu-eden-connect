@@ -28,11 +28,10 @@ static MANAGER: AtomicUsize = AtomicUsize::new(0);
 static LOWER: AtomicUsize = AtomicUsize::new(0);
 static SYSTEM: AtomicUsize = AtomicUsize::new(0);
 // `teardown::witness` bits of the last park sample; 0 when the tick took none.
-static PARK_SAMPLE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PARK_SAMPLE: teardown::ParkSample = teardown::ParkSample::new();
 
-/// The witnesses the owner tick last read for a park, and a fresh start for the next one.
-pub(super) fn take_park_sample() -> u32 {
-    PARK_SAMPLE.swap(0, Relaxed)
+pub(super) fn park_sample(id: u32) -> u32 {
+    PARK_SAMPLE.get(id).unwrap_or(0)
 }
 
 pub(super) fn at_main() -> bool {
@@ -161,16 +160,14 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
         }
         if let Some(id) = requested {
             if back.is_some_and(|key| observed_generation(OBSERVATION.word()) != key || !same()) {
-                PARK_SAMPLE.store(teardown::witness::SAMPLED | teardown::witness::OTHER_OBJECTS, Relaxed);
+                PARK_SAMPLE.record(id, teardown::witness::SAMPLED | teardown::witness::OTHER_OBJECTS);
                 return;
             }
             let bits = teardown::witness_bits(manager, base, lower, system, mesh);
-            PARK_SAMPLE.store(bits, Relaxed);
-            // A visit that entered Online is captured only once the game has finished
-            // with it. Capture lets the editor cut the transport, and a session the game
-            // still runs needs that transport to end: cut first, it never becomes quiet
-            // and the visit is left half-closed. Until then nothing of the visit changes.
-            if super::NATIVE.load(Acquire) != 0 && !teardown::quiet_before_cut(bits) { return; }
+            PARK_SAMPLE.record(id, bits);
+            // NATIVE only tracks private entry. A stock session can also need its
+            // transports to finish. Require the same quiet sample before either cut.
+            if !teardown::quiet_before_cut(bits) { return; }
             MANAGER.store(manager, Relaxed);
             LOWER.store(lower, Relaxed);
             SYSTEM.store(system, Relaxed);
@@ -180,8 +177,8 @@ unsafe fn ssc_teardown_owner_tick(ctx: &mut InlineCtx) {
             // is sealed and positively drained. It rechecks ownership before attach.
             let untouched = super::park::unopened_native();
             let sealed_empty = teardown::park_transport_empty() == Some(id);
-            PARK_SAMPLE.store(teardown::witness_bits(manager, base, lower, system, mesh)
-                | if same() { 0 } else { teardown::witness::OTHER_OBJECTS }, Relaxed);
+            PARK_SAMPLE.record(id, teardown::witness_bits(manager, base, lower, system, mesh)
+                | if same() { 0 } else { teardown::witness::OTHER_OBJECTS });
             // An entered visit leaves the game's job worker behind at Main. Remove it
             // with the game's own routine, on this same tick thread and under the
             // conditions the game calls it with. No logout is submitted. The routine

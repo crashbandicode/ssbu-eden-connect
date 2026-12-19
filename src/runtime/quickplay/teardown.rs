@@ -35,7 +35,14 @@ impl VisitObservation {
     /// The visit whose retirement was being observed enters Online again: it holds
     /// its secure association as before its Back. Another key's word is untouched.
     pub(super) fn resume_secure(&self, key: u32) {
-        self.update(key, |_| Some(u64::from(key)));
+        use std::sync::atomic::Ordering::Relaxed;
+        // REGISTRY.enter_native pins the owner through the decision. After the
+        // single CAS in STATE.readmit, only this key's retired sample bits can
+        // change. Re-entry discards them all. No other data is published here.
+        // Withdrawal matches only the attached form.
+        if key != 0 && (self.0.load(Relaxed) >> 32) as u32 == key {
+            self.0.store(u64::from(key), Relaxed);
+        }
     }
 
     pub(super) fn update(&self, key: u32, change: impl Fn(u64) -> Option<u64>) -> bool {
@@ -160,6 +167,23 @@ pub(super) unsafe fn retired_native(manager: usize, base: usize, lower: usize, s
     unsafe {
         idle(manager, base) && field::<u8>(manager, CONNECTED) == 0
             && owners_cleared(lower, system, mesh)
+    }
+}
+
+/// Each sample belongs to one L3 request. A successful park may leave a sample,
+/// and the next request can time out before a qualified owner tick runs.
+pub(super) struct ParkSample(AtomicU64);
+
+impl ParkSample {
+    pub(super) const fn new() -> Self { Self(AtomicU64::new(0)) }
+
+    pub(super) fn record(&self, id: u32, value: u32) {
+        self.0.store((u64::from(id) << 32) | u64::from(value), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn get(&self, id: u32) -> Option<u32> {
+        let word = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        (id != 0 && (word >> 32) as u32 == id).then_some(word as u32)
     }
 }
 
@@ -694,6 +718,23 @@ mod tests {
     }
 
     #[test]
+    fn park_timeout_ignores_samples_from_another_request() {
+        use super::{ParkSample, witness};
+        let sample = ParkSample::new();
+        assert_eq!(sample.get(3), None);
+        sample.record(3, witness::SAMPLED | witness::WORKER_READY);
+        assert_eq!(sample.get(3), Some(witness::SAMPLED | witness::WORKER_READY));
+        // The first park succeeded. The next one never got a qualified owner tick.
+        assert_eq!(sample.get(4), None);
+        sample.record(4, witness::SAMPLED | witness::CONNECTED);
+        assert_eq!(sample.get(4), Some(witness::SAMPLED | witness::CONNECTED));
+        assert_eq!(sample.get(3), None);
+        // Zero is also a valid phase captured at expiry, distinct from no expiry.
+        sample.record(4, 0);
+        assert_eq!(sample.get(4), Some(0));
+    }
+
+    #[test]
     fn the_quiet_check_before_the_cut_is_the_park_check_without_its_transport_and_worker_parts() {
         use super::{parked_native, quiet_before_cut, removable_worker, witness, witness_bits, IDLE_HANDLER};
         #[repr(align(8))]
@@ -1073,6 +1114,10 @@ mod tests {
         assert!(!observation.owns_secure(7) && observation.old_idle(7));
         observation.resume_secure(7);
         assert!(observation.owns_secure(7) && !observation.old_idle(7));
+        // A late stage update for the old Back cannot set a bit on the re-entered key.
+        observation.stage_changed(7, true);
+        observation.mark_idle(7);
+        assert!(observation.owns_secure(7));
         // An attached or empty word is left as it is.
         observation.resume_secure(7);
         assert!(observation.owns_secure(7));
