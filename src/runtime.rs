@@ -566,6 +566,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if let Err(e)=game::service(c,&mut actions,&mut native_exit){failure=Some(e);}
             if matches!(prev,State::Joined(_)) && ADMISSION.epoch()==0{failure=Some("control_error");}
             let private=matches!(c,Session::Private(_));
+            let hosting=matches!(c,Session::Host(..));
             let profile=match c { Session::OfficialEntry { .. }=>unreachable!(),Session::AccountVisit { .. }=>Profile::Eden,Session::Private(_)=>Profile::OpenSmash,Session::Guest(client,_)=>client.profile, Session::Host(server,_)=>server.profile };
             let generation=||BOOK.tag().map_or(0,|t|t.generation);
             let mut receive=|wire:&[u8], out:&mut [u8]| {
@@ -576,8 +577,12 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     let Some((route,frame))=(if private{crate::relay::read_data(wire)}else{crate::proxy::Route::read_for(profile,wire)}) else{losses[1]+=1;rejects[1]+=1;return None;};
                     let options=BOOK.options(tag).unwrap_or(0);
                     if options as u16!=route.to.port() || options as u16==0{losses[1]+=1;rejects[2]+=1;return None;}
+                    // A hosted room hands its own game only what its routing chose for it, and a
+                    // broadcast address reaches a seat without the flag too (coordinator Ruling 508).
+                    let (mine,to)=(ADMISSION.assigned(),route.to.ip().octets());
+                    let named=mine==Some(to) || hosting || to==[255;4] || mine.is_some_and(|ip|model::directed_broadcast(ip,to));
                     if (route.broadcast && options&crate::socket_book::BROADCAST==0)
-                        || (!route.broadcast && ADMISSION.assigned()!=Some(route.to.ip().octets())){losses[1]+=1;rejects[3]+=1;return None;}
+                        || (!route.broadcast && !named){losses[1]+=1;rejects[3]+=1;return None;}
                     // A sender the game's network record does not list is admitted and counted, not
                     // dropped: the room or relay delivered it (operator order 2026-12-20, Ruling 502).
                     if !crate::datagram::active_node(&net,*route.from.ip()){crate::net_state::widened(crate::net_state::Wide::Node);}
@@ -684,15 +689,17 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     loss:[losses[0],rejects[0],rejects[1],rejects[2],rejects[3],rejects[4],losses[2],losses[3]],
                     ..Default::default()
                 };
-                match &*c {
+                match &mut *c {
                     Session::OfficialEntry { .. }|Session::AccountVisit { .. }=>room.role="account",
                     Session::Private(p)=>room.members=p.room.members(),
                     Session::Guest(client,_)=>{room.role="guest";room.members=client.roster.members;room.end_code=client.end_code;}
                     Session::Host(server,_)=>{
-                        let d=&server.delivery;
                         room.role="host";room.members=server.member_count() as u32;
-                        room.host=[d.failures,d.partial,d.expired,d.rejected];
+                        let d=&mut server.delivery;
+                        room.host=[d.failures,d.partial,d.expired,d.rejected,d.subnet_broadcast,d.limited_broadcast,d.unknown_dst,d.spoofed];
                         room.left=d.left;room.left_code=d.left_code;room.refused=d.refused;room.refusal=d.refusal;
+                        // The first datagrams of this room that were not plainly routed, one line each.
+                        for note in d.notes.drain(..) { event(&note.line()); }
                     }
                 }
                 room_log.service(&room,mode_provider::now_ms(),event);

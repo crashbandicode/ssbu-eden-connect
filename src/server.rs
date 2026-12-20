@@ -36,6 +36,57 @@ pub struct Delivery {
     /// Join requests answered with a refusal, and the newest reply code.
     pub refused: u64,
     pub refusal: u8,
+    /// Datagrams sent to the room subnet's broadcast address or to 255.255.255.255 without
+    /// the broadcast flag: delivered as a broadcast.
+    pub subnet_broadcast: u64,
+    pub limited_broadcast: u64,
+    /// Datagrams for an address no member holds: a guest's goes to the host's game only, the
+    /// host's own goes nowhere; neither ends the room.
+    pub unknown_dst: u64,
+    /// Datagrams whose sender address is not the sending member's.
+    pub spoofed: u64,
+    /// The first `NOTES` datagrams of this room that were not plainly routed, for the log.
+    pub notes: Vec<RouteNote>,
+    noted: usize,
+}
+
+/// How many unusual datagrams of one room are described one by one.
+pub const NOTES: usize = 8;
+
+/// Where a room datagram was addressed, as a class.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Destination { Flagged, Host, Member, SubnetBroadcast, LimitedBroadcast, Other }
+
+/// One datagram that was not plainly routed. Classes and sizes only: no address or name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RouteNote {
+    /// 0 is the host's own game, n the nth guest seat; `None` is a peer with no seat.
+    pub source: Option<u8>,
+    pub destination: Destination,
+    pub broadcast: bool,
+    pub kind: u8,
+    pub size: usize,
+    pub result: &'static str,
+}
+
+impl RouteNote {
+    pub fn line(&self) -> String {
+        let source = match self.source {
+            None => "unseated".to_owned(),
+            Some(0) => "host".to_owned(),
+            Some(seat) => format!("guest{seat}"),
+        };
+        let destination = match self.destination {
+            Destination::Flagged => "flagged",
+            Destination::Host => "host",
+            Destination::Member => "member",
+            Destination::SubnetBroadcast => "subnet_broadcast",
+            Destination::LimitedBroadcast => "limited_broadcast",
+            Destination::Other => "other",
+        };
+        format!("room route src={source} dst={destination} bcast={} kind={} size={} result={}",
+                u8::from(self.broadcast), self.kind, self.size, self.result)
+    }
 }
 
 
@@ -243,27 +294,67 @@ impl<S: Socket> Server<S> {
             }
             _ => return None,
         };
+        let seat = self.members.iter().position(|m| m.peer == source).map(|seat| seat as u8);
+        let destination = if broadcast {
+            Destination::Flagged
+        } else if let Some(member) = self.members.iter().find(|m| m.ip == to) {
+            if member.peer.is_none() { Destination::Host } else { Destination::Member }
+        } else if to == [255; 4] {
+            Destination::LimitedBroadcast
+        } else if crate::model::directed_broadcast(from, to) {
+            Destination::SubnetBroadcast
+        } else {
+            Destination::Other
+        };
+        let mut note = RouteNote { source: seat, destination, broadcast, kind: wire[0], size: wire.len(), result: "sent" };
         if !self
             .members
             .iter()
             .any(|m| m.peer == source && m.ip == from)
         {
+            self.delivery.spoofed += 1;
+            note.result = "spoofed";
+            self.note(note);
             return None;
         }
-        let mut local=false;
+        // A sender without the broadcast option still reaches every member when it names a
+        // broadcast address: Eden flags a broadcast only for such a socket, a console's
+        // radio delivers it either way (coordinator Ruling 508).
+        let all = match destination {
+            Destination::Flagged => true,
+            Destination::SubnetBroadcast => { self.delivery.subnet_broadcast += 1; true }
+            Destination::LimitedBroadcast => { self.delivery.limited_broadcast += 1; true }
+            _ => false,
+        };
+        // An address no member holds: a guest's datagram goes to the host's game only, so
+        // no other guest gets a copy it was not sent; the host's own goes nowhere. Counted
+        // and logged, never a failure (operator order 2026-12-20: admit and log).
+        let unknown = destination == Destination::Other;
+        let mut local = unknown && source.is_some();
+        if unknown { self.delivery.unknown_dst += 1; }
         let mut sent=0;
         let mut failed=0;
         let pkt=self.budget.packet(wire);
-        for m in self.members.iter().filter(|m|m.peer!=source && (broadcast || m.ip==to)) {
+        for m in self.members.iter().filter(|m|m.peer!=source && (all || m.ip==to)) {
             if let Some(id)=m.peer {
                 if pkt.as_ref().is_some_and(|p|self.host.peer_mut(id).send(0,p).is_ok()) {sent+=1;} else {failed+=1;}
             } else {local=true;}
         }
-        if !broadcast && !local && sent==0 && failed==0 {failed=1;}
+        if !all && !unknown && !local && sent==0 && failed==0 {failed=1;}
         self.delivery.failures+=failed;
         self.delivery.partial+=u64::from(failed>0 && (sent>0 || local));
+        if failed > 0 || (all && !broadcast) || unknown {
+            note.result = if failed > 0 { "send_failed" } else if !unknown { "sent" } else if local { "host_only" } else { "not_sent" };
+            self.note(note);
+        }
         // Deliver the host's own copy even if another destination refused.
         if failed>0 && !local {None} else {Some(local)}
+    }
+    fn note(&mut self, note: RouteNote) {
+        if self.delivery.noted < NOTES {
+            self.delivery.noted += 1;
+            self.delivery.notes.push(note);
+        }
     }
     pub fn send_room(&mut self, w: &[u8]) -> bool {
         self.route(None, w).is_some()
@@ -445,5 +536,63 @@ mod tests {
         assert_eq!(server.route(Some(peer), &scan), Some(true));
         scan[5] = 1;
         assert_eq!(server.route(Some(peer), &scan), None);
+        assert_eq!(server.delivery.spoofed, 2);
+    }
+
+    fn message(source: Ip, destination: Ip, broadcast: bool) -> [u8; 15] {
+        let mut wire = [0u8; 15];
+        wire[0] = 6;
+        wire[2..6].copy_from_slice(&source);
+        wire[6..10].copy_from_slice(&destination);
+        wire[10] = u8::from(broadcast);
+        wire
+    }
+
+    #[test]
+    fn a_datagram_for_a_broadcast_address_or_for_no_member_is_delivered_and_counted_by_class() {
+        let mut server = Server::new(UdpSocket::bind("127.0.0.1:0").unwrap(), 24872, "pw", "Host").unwrap();
+        let guest = PeerID(0);
+        let own = [192, 168, 1, 2];
+        assert_eq!(server.admit(guest, &join_request("Guest", "pw")[1..]), Some(Ok(own)));
+        // To the host, and flagged broadcast: routed as before, nothing noted.
+        assert_eq!(server.route(Some(guest), &message(own, HOST_IP, false)), Some(true));
+        assert_eq!(server.route(Some(guest), &message(own, [0; 4], true)), Some(true));
+        assert!(server.delivery.notes.is_empty());
+        // The subnet's broadcast address and 255.255.255.255 without the flag reach the host too.
+        assert_eq!(server.route(Some(guest), &message(own, [192, 168, 1, 255], false)), Some(true));
+        assert_eq!(server.route(Some(guest), &message(own, [255; 4], false)), Some(true));
+        assert_eq!((server.delivery.subnet_broadcast, server.delivery.limited_broadcast), (1, 1));
+        // An address no member holds: the host's game gets the guest's datagram.
+        assert_eq!(server.route(Some(guest), &message(own, [192, 168, 1, 9], false)), Some(true));
+        assert_eq!(server.route(Some(guest), &message(own, [10, 0, 0, 7], false)), Some(true));
+        assert_eq!(server.delivery.unknown_dst, 2);
+        // The host's own datagram for no member is not a failed send: the room stays.
+        assert!(server.send_room(&message(HOST_IP, [192, 168, 1, 9], false)));
+        assert_eq!((server.delivery.unknown_dst, server.delivery.failures), (3, 0));
+        // A sender address that is not the member's own is still refused.
+        assert_eq!(server.route(Some(guest), &message(HOST_IP, HOST_IP, false)), None);
+        assert_eq!(server.route(Some(PeerID(1)), &message(own, HOST_IP, false)), None);
+        assert_eq!(server.delivery.spoofed, 2);
+        // A real transport failure is still one: this guest has no connected peer.
+        assert!(!server.send_room(&message(HOST_IP, own, false)));
+        assert_eq!(server.delivery.failures, 1);
+        let lines: Vec<String> = server.delivery.notes.iter().map(RouteNote::line).collect();
+        assert_eq!(lines, [
+            "room route src=guest1 dst=subnet_broadcast bcast=0 kind=6 size=15 result=sent",
+            "room route src=guest1 dst=limited_broadcast bcast=0 kind=6 size=15 result=sent",
+            "room route src=guest1 dst=other bcast=0 kind=6 size=15 result=host_only",
+            "room route src=guest1 dst=other bcast=0 kind=6 size=15 result=host_only",
+            "room route src=host dst=other bcast=0 kind=6 size=15 result=not_sent",
+            "room route src=guest1 dst=host bcast=0 kind=6 size=15 result=spoofed",
+            "room route src=unseated dst=host bcast=0 kind=6 size=15 result=spoofed",
+            "room route src=host dst=member bcast=0 kind=6 size=15 result=send_failed",
+        ]);
+        // Only the first eight of a room are described; the counts go on.
+        assert!(server.send_room(&message(HOST_IP, [192, 168, 1, 9], false)));
+        assert_eq!((server.delivery.notes.len(), server.delivery.unknown_dst), (NOTES, 4));
+        // The host alone: its unflagged broadcast has no recipient and is no failure.
+        let mut alone = Server::new(UdpSocket::bind("127.0.0.1:0").unwrap(), 24873, "pw", "Host").unwrap();
+        assert!(alone.send_room(&message(HOST_IP, [192, 168, 1, 255], false)));
+        assert_eq!((alone.delivery.subnet_broadcast, alone.delivery.failures), (1, 0));
     }
 }

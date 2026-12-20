@@ -195,7 +195,10 @@ const LOSS_NAMES: [&str; 8] = [
     "pre_network", "no_socket", "unreadable", "port", "not_mine", "decode", "ingress_full",
     "outbound_stale",
 ];
-const HOST_NAMES: [&str; 4] = ["failures", "partial", "expired", "rejected"];
+const HOST_NAMES: [&str; 8] = [
+    "failures", "partial", "expired", "rejected", "subnet_broadcast", "limited_broadcast",
+    "unknown_dst", "spoofed",
+];
 
 /// What the room worker counted for one joined room (Eden room as host or guest, or a relay
 /// room). Counts and codes only: no address, port, name or id (coordinator Ruling 501).
@@ -209,7 +212,7 @@ pub(super) struct RoomCounts {
     /// In `LOSS_NAMES` order.
     pub loss: [u64; 8],
     /// The host's delivery counts, in `HOST_NAMES` order.
-    pub host: [u64; 4],
+    pub host: [u64; 8],
     /// Members that left a hosted room, and the transport's code of the newest one.
     pub left: u64,
     pub left_code: u32,
@@ -518,7 +521,7 @@ mod tests {
     fn a_room_logs_its_start_member_changes_first_datagrams_counters_and_end() {
         let mut log = RoomLog::default();
         // Counts carried in from before this room are its base, not its own.
-        let mut counts = RoomCounts { role: "host", epoch: 3, members: 1, loss: [9; 8], host: [4; 4], ..Default::default() };
+        let mut counts = RoomCounts { role: "host", epoch: 3, members: 1, loss: [9; 8], host: [4; 8], ..Default::default() };
         assert_eq!(room_lines(&mut log, &counts, 1_000), ["room open role=host members=1"]);
         assert!(room_lines(&mut log, &counts, 1_010).is_empty());
         counts.members = 2;
