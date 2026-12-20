@@ -1,5 +1,12 @@
 # Hardware and Eden validation
 
+## December 20, 2026 · v0.2.3
+
+0.2.3 writes each networking decision to `events.log` on the SD card and to the Skyline log (classes and counts only: no address, port, code, id or name), removes the address, range and slot rules on services that are not Nintendo's (the fence toward Nintendo is unchanged), and fixes routing in a hosted Eden room: a datagram for a broadcast address without the broadcast flag reaches every member, and one for an address no member holds no longer counts against the room.
+
+- **Hardware tested: Switch-hosted Eden room, WAN, to Results** (candidate `d77e2cc6`, 741,376 bytes, SHA-256 `f3f5051b…7684`; the release differs by the version and the embedded revision). An Android guest (S21) played a full match to matching Results twice (R511, R516); a Linux guest did the same through the router's public address (R513) and through a port forward (R515). The match-start abort seen on 0.2.2 did not recur. The operator then tried a second Android phone on cellular data, the case that had aborted twice on 0.2.2, and reported that it works (`artifacts/phase23/ssc-console-hw/R511-RESULT.md`, `R513-RESULT.md`, `R515-RESULT.md`, `R516-RESULT.md`).
+- **Networking record on the card:** one hosted room left 113 `room link live` lines and its closing line in `events.log`, read back from the card (R514).
+- **Not validated on hardware:** public Quickplay and Battle Arenas with the removed address rules.
 ## December 20, 2026 · v0.2.2
 
 0.2.2 publishes the Eden-room join and host form to the Bridge (`ssc.form/1`: lengths, validity and keyboard state, never the values) and restricts the Host IP keyboard to digits and periods (at most 15) and the Port keyboard to digits (at most 5).
