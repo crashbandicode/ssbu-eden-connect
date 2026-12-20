@@ -186,6 +186,140 @@ impl SocketErrors {
     }
 }
 
+/// A counters line is written this often while a room's counts move, and once when it ends.
+pub(super) const ROOM_COUNTERS_MS: u64 = 5_000;
+/// Datagrams by direction and room kind: 5 is game UDP, 6 is the Local Wireless message.
+const KIND_NAMES: [&str; 4] = ["out kind=5", "in kind=5", "out kind=6", "in kind=6"];
+/// Why a received game datagram was not handed to the game, or a sent one not queued.
+const LOSS_NAMES: [&str; 8] = [
+    "pre_network", "no_socket", "unreadable", "port", "not_mine", "decode", "ingress_full",
+    "outbound_stale",
+];
+const HOST_NAMES: [&str; 4] = ["failures", "partial", "expired", "rejected"];
+
+/// What the room worker counted for one joined room (Eden room as host or guest, or a relay
+/// room). Counts and codes only: no address, port, name or id (coordinator Ruling 501).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct RoomCounts {
+    pub role: &'static str,
+    pub epoch: u32,
+    pub members: u32,
+    /// In `KIND_NAMES` order.
+    pub kinds: [u64; 4],
+    /// In `LOSS_NAMES` order.
+    pub loss: [u64; 8],
+    /// The host's delivery counts, in `HOST_NAMES` order.
+    pub host: [u64; 4],
+    /// Members that left a hosted room, and the transport's code of the newest one.
+    pub left: u64,
+    pub left_code: u32,
+    /// Join requests a hosted room answered with a refusal, and the newest reply code.
+    pub refused: u64,
+    pub refusal: u8,
+    /// The transport's code when the host disconnected this guest.
+    pub end_code: u32,
+}
+
+struct OpenRoom {
+    since_ms: u64,
+    next_ms: u64,
+    base: RoomCounts,
+    last: RoomCounts,
+    shown: RoomCounts,
+}
+
+/// `events.log` lines for a room: its start, each member change, the first datagram of each
+/// kind each way, counters while they move and at the end. Room worker only.
+#[derive(Default)]
+pub(super) struct RoomLog {
+    open: Option<OpenRoom>,
+}
+
+fn bracket(text: &mut String, name: &str, names: &[&str], now: &[u64], then: &[u64]) {
+    let mut open = false;
+    for ((key, now), then) in names.iter().zip(now).zip(then) {
+        let delta = now.wrapping_sub(*then);
+        if delta != 0 {
+            if open {
+                text.push(',');
+            } else {
+                text.push(' ');
+                text.push_str(name);
+                text.push('[');
+            }
+            text.push_str(&format!("{key}={delta}"));
+            open = true;
+        }
+    }
+    if open {
+        text.push(']');
+    }
+}
+
+fn room_counters(word: &str, now: &RoomCounts, base: &RoomCounts, age_ms: u64) -> String {
+    let kind = |slot: usize| now.kinds[slot].wrapping_sub(base.kinds[slot]);
+    let mut text = format!(
+        "room link {word} s={} out5={} in5={} out6={} in6={}",
+        age_ms / 1_000, kind(0), kind(1), kind(2), kind(3)
+    );
+    bracket(&mut text, "loss", &LOSS_NAMES, &now.loss, &base.loss);
+    bracket(&mut text, "host", &HOST_NAMES, &now.host, &base.host);
+    text
+}
+
+impl RoomLog {
+    /// The counts of this pass for the joined room.
+    pub(super) fn service(&mut self, now: &RoomCounts, now_ms: u64, mut line: impl FnMut(&str)) {
+        if self.open.as_ref().is_some_and(|open| open.base.epoch != now.epoch) {
+            self.close(now_ms, &mut line);
+        }
+        if self.open.is_none() {
+            line(&format!("room open role={} members={}", now.role, now.members));
+            self.open = Some(OpenRoom {
+                since_ms: now_ms,
+                next_ms: now_ms + ROOM_COUNTERS_MS,
+                base: *now,
+                last: *now,
+                shown: *now,
+            });
+            return;
+        }
+        let Some(open) = &mut self.open else { return };
+        let then = core::mem::replace(&mut open.last, *now);
+        let age_ms = now_ms.saturating_sub(open.since_ms);
+        if now.members != then.members {
+            line(&format!("room members={}", now.members));
+        }
+        if now.left != then.left {
+            line(&format!("room member left n={} code={}", now.left.wrapping_sub(then.left), now.left_code));
+        }
+        if now.refused != then.refused {
+            line(&format!("room join refused n={} code={}", now.refused.wrapping_sub(then.refused), now.refusal));
+        }
+        for (slot, name) in KIND_NAMES.iter().enumerate() {
+            if then.kinds[slot] == open.base.kinds[slot] && now.kinds[slot] != open.base.kinds[slot] {
+                line(&format!("room first {name} after_ms={age_ms}"));
+            }
+        }
+        // A quiet room writes nothing between its start and its end.
+        let moved = (now.kinds, now.loss, now.host) != (open.shown.kinds, open.shown.loss, open.shown.host);
+        if moved && now_ms >= open.next_ms {
+            open.next_ms = now_ms + ROOM_COUNTERS_MS;
+            open.shown = *now;
+            line(&room_counters("live", now, &open.base, age_ms));
+        }
+    }
+
+    /// The room is over: one line with its whole counts. Nothing when no room was open.
+    pub(super) fn close(&mut self, now_ms: u64, mut line: impl FnMut(&str)) {
+        if let Some(open) = self.open.take() {
+            let age_ms = now_ms.saturating_sub(open.since_ms);
+            let text = room_counters("end", &open.last, &open.base, age_ms);
+            line(&format!("{text} members={} code={}", open.last.members, open.last.end_code));
+        }
+    }
+}
+
 #[cfg(target_os = "switch")]
 pub(super) use card::append;
 
@@ -372,6 +506,72 @@ mod tests {
         let summary = errors.summary().unwrap();
         assert!(summary.starts_with("socket_errors sendto/11=1 bind/0=1 "), "{summary}");
         assert!(summary.ends_with(" bind/6=1 more=3"), "{summary}");
+    }
+
+    fn room_lines(log: &mut RoomLog, counts: &RoomCounts, now_ms: u64) -> Vec<String> {
+        let mut lines = Vec::new();
+        log.service(counts, now_ms, |line| lines.push(line.to_owned()));
+        lines
+    }
+
+    #[test]
+    fn a_room_logs_its_start_member_changes_first_datagrams_counters_and_end() {
+        let mut log = RoomLog::default();
+        // Counts carried in from before this room are its base, not its own.
+        let mut counts = RoomCounts { role: "host", epoch: 3, members: 1, loss: [9; 8], host: [4; 4], ..Default::default() };
+        assert_eq!(room_lines(&mut log, &counts, 1_000), ["room open role=host members=1"]);
+        assert!(room_lines(&mut log, &counts, 1_010).is_empty());
+        counts.members = 2;
+        assert_eq!(room_lines(&mut log, &counts, 2_000), ["room members=2"]);
+        // The first datagram of each kind each way is one line; later ones are only counted.
+        counts.kinds = [0, 0, 1, 2];
+        assert_eq!(room_lines(&mut log, &counts, 2_500),
+                   ["room first out kind=6 after_ms=1500", "room first in kind=6 after_ms=1500"]);
+        counts.kinds = [7, 5, 3, 2];
+        counts.loss[4] += 2;
+        counts.loss[6] += 1;
+        counts.host[0] += 1;
+        assert_eq!(room_lines(&mut log, &counts, 3_000),
+                   ["room first out kind=5 after_ms=2000", "room first in kind=5 after_ms=2000"]);
+        assert!(room_lines(&mut log, &counts, 1_000 + ROOM_COUNTERS_MS - 1).is_empty());
+        assert_eq!(room_lines(&mut log, &counts, 1_000 + ROOM_COUNTERS_MS), [
+            "room link live s=5 out5=7 in5=5 out6=3 in6=2 loss[not_mine=2,ingress_full=1] host[failures=1]",
+        ]);
+        // Nothing while the counts stand still, however long.
+        assert!(room_lines(&mut log, &counts, 60_000).is_empty());
+        counts.refused = 1;
+        counts.refusal = 11;
+        assert_eq!(room_lines(&mut log, &counts, 61_000), ["room join refused n=1 code=11"]);
+        counts.members = 1;
+        counts.left = 1;
+        counts.left_code = 0;
+        assert_eq!(room_lines(&mut log, &counts, 62_000), ["room members=1", "room member left n=1 code=0"]);
+        let mut lines = Vec::new();
+        log.close(63_000, |line| lines.push(line.to_owned()));
+        assert_eq!(lines, [
+            "room link end s=62 out5=7 in5=5 out6=3 in6=2 loss[not_mine=2,ingress_full=1] host[failures=1] members=1 code=0",
+        ]);
+        // Closed once; a second close and a close with no room write nothing.
+        log.close(64_000, |_| panic!("a second end line"));
+        RoomLog::default().close(0, |_| panic!("an end line with no room"));
+    }
+
+    #[test]
+    fn a_new_room_epoch_ends_the_old_room_first_and_a_guest_end_carries_the_transport_code() {
+        let mut log = RoomLog::default();
+        let first = RoomCounts { role: "guest", epoch: 1, members: 2, ..Default::default() };
+        assert_eq!(room_lines(&mut log, &first, 0), ["room open role=guest members=2"]);
+        let ended = RoomCounts { end_code: 7, kinds: [1, 0, 0, 0], ..first };
+        assert_eq!(room_lines(&mut log, &ended, 500), ["room first out kind=5 after_ms=500"]);
+        let next = RoomCounts { role: "relay", epoch: 2, members: 1, kinds: [1, 0, 0, 0], ..Default::default() };
+        assert_eq!(room_lines(&mut log, &next, 2_000), [
+            "room link end s=2 out5=1 in5=0 out6=0 in6=0 members=2 code=7",
+            "room open role=relay members=1",
+        ]);
+        // No line holds an address: only words, counts and codes.
+        for line in room_lines(&mut log, &RoomCounts { members: 4, ..next }, 3_000) {
+            assert!(!line.split([' ', '=']).any(|word| word.parse::<std::net::Ipv4Addr>().is_ok()), "{line}");
+        }
     }
 
     #[test]

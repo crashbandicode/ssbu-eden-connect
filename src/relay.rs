@@ -132,6 +132,12 @@ pub fn virtual_ip(index: usize) -> Ipv4Addr {
 pub fn relay_address(ip: Ipv4Addr) -> bool {
     ip.octets()[..2] == [10, 13] && ip != BROADCAST && ip != Ipv4Addr::new(10,13,0,0)
 }
+/// An address a datagram or stream can be sent to. Since the operator order of 2026-12-20
+/// (coordinator Ruling 502) this is the only test a typed or provisioned non-Nintendo host
+/// passes: any range, private or public, is allowed.
+pub fn unicast(ip: Ipv4Addr) -> bool {
+    !(ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast())
+}
 pub fn index(ip: Ipv4Addr) -> Option<usize> {
     match ip.octets() {
         [10, 13, 0, n @ 2..=9] => Some(usize::from(n - 2)),
@@ -162,17 +168,26 @@ pub fn roster(w: &[u8], welcome: Option<Nonce>) -> Option<(Option<Ipv4Addr>, u8)
         return None;
     }
     let mut mask = 0u8;
+    let mut listed = assigned.is_none();
     for member in w[at + 1..].as_chunks::<36>().0 {
-        let bit = 1 << index(get::<4>(member, 0)?.into())?;
+        let ip = Ipv4Addr::from(get::<4>(member, 0)?);
+        listed |= Some(ip) == assigned;
+        // A member outside the eight slots has no bit; it is skipped, not a reason to drop the
+        // roster (operator order 2026-12-20, coordinator Ruling 502).
+        let Some(slot) = index(ip) else {
+            #[cfg(any(test, target_os = "switch"))]
+            crate::net_state::widened(crate::net_state::Wide::Seat);
+            continue;
+        };
+        let bit = 1 << slot;
         if mask & bit != 0 {
             return None;
         }
         mask |= bit;
     }
-    if let Some(ip) = assigned {
-        if mask & (1 << index(ip)?) == 0 {
-            return None;
-        }
+    // The welcome must list the address it assigns.
+    if !listed {
+        return None;
     }
     Some((assigned, mask))
 }

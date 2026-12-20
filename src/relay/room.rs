@@ -257,10 +257,17 @@ impl Room {
                     }
                     Some(6) => {
                         if let (Some(ip), Some((route, _))) = (self.ip(), read_data(w)) {
-                            return Ok(ip != *route.from.ip()
-                                && index(*route.from.ip())
-                                    .is_some_and(|i| self.mask & (1 << i) != 0)
-                                && (route.broadcast || *route.to.ip() == ip));
+                            if ip == *route.from.ip() || !(route.broadcast || *route.to.ip() == ip) {
+                                return Ok(false);
+                            }
+                            // The host relays for anyone it seats, so a sender outside the slot
+                            // table or the last roster is admitted (operator order 2026-12-20,
+                            // coordinator Ruling 502). The datagram came from our own server.
+                            #[cfg(any(test, target_os = "switch"))]
+                            if !index(*route.from.ip()).is_some_and(|i| self.mask & (1 << i) != 0) {
+                                crate::net_state::widened(crate::net_state::Wide::Seat);
+                            }
+                            return Ok(true);
                         }
                     }
                     _ => (),
@@ -352,7 +359,16 @@ impl Room {
     }
     fn transmit(&self, route: Route, w: &[u8], send: &mut Send) -> bool {
         match &self.role {
-            Role::Official(c) => c.admitted() && (route.broadcast || relay_address(*route.to.ip())) && send(c.endpoint(), w),
+            // Any destination the relay may hand on, inside its net or not (operator order
+            // 2026-12-20, coordinator Ruling 502); the frame still goes only to the relay.
+            Role::Official(c) => {
+                if !c.admitted() { return false; }
+                #[cfg(any(test, target_os = "switch"))]
+                if !route.broadcast && !relay_address(*route.to.ip()) {
+                    crate::net_state::widened(crate::net_state::Wide::RoomOut);
+                }
+                send(c.endpoint(), w)
+            }
             Role::Guest { server, .. } => send(*server, w),
             Role::Host { peers, .. } => {
                 let mut ok = true;

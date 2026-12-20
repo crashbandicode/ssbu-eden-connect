@@ -64,11 +64,8 @@ pub(crate) fn nsd_miss(out: &mut [u8; 256]) -> u32 {
 pub enum Literals {
     /// Refuse every literal. This was the only rule up to e564f79b.
     Refuse,
-    /// Keep the game's result for private (10/8, 172.16/12, 192.168/16) and
-    /// link-local (169.254/16) literals. Listeners and matched peers must be
-    /// private, so no other literal can be reached through a socket fence.
-    Private,
-    /// Keep the game's result for every literal, as the stock title does.
+    /// Keep the game's result for every literal, as the stock title does. A
+    /// private-range variant was removed with Ruling 502 (2026-12-20).
     Any,
 }
 
@@ -79,12 +76,9 @@ pub enum Literals {
 pub const STATION_LITERALS: Literals = Literals::Any;
 
 impl Literals {
-    pub fn keeps(self, literal: Ipv4Addr) -> bool {
-        match self {
-            Self::Refuse => false,
-            Self::Private => literal.is_private() || literal.is_link_local(),
-            Self::Any => true,
-        }
+    /// Whether the game's own literal is kept; no rule looks at the address any more.
+    pub fn keeps(self) -> bool {
+        self == Self::Any
     }
 }
 
@@ -103,7 +97,7 @@ pub enum Conversion {
 pub fn station_conversion(policy: Literals, route: Option<Ipv4Addr>, native: Option<Ipv4Addr>) -> Conversion {
     match (route, native) {
         (Some(listener), _) => Conversion::Route(listener),
-        (None, Some(literal)) if policy.keeps(literal) => Conversion::Native,
+        (None, Some(_)) if policy.keeps() => Conversion::Native,
         _ => Conversion::Refused,
     }
 }
@@ -176,7 +170,8 @@ impl Routes {
                 || !valid_name(&entry.name)
                 || entry.guest_port == 0
                 || entry.listener.port() == 0
-                || !entry.listener.ip().is_private()
+                // Any unicast listener, private range or not (Ruling 502).
+                || !crate::relay::unicast(*entry.listener.ip())
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -486,8 +481,10 @@ impl Admitted {
         self.routes.redirect(current, role, target)
     }
 
+    // Any address on this visit's peer list, private range or not (operator order 2026-12-20,
+    // coordinator Ruling 502): the list and the StationURL match are the session check.
     fn peer_flag(&self, current: BoundService, peer: Ipv4Addr) -> Option<&std::sync::atomic::AtomicBool> {
-        if current != self.routes.owner || !peer.is_private() { return None; }
+        if current != self.routes.owner { return None; }
         let index = self.routes.allowed_peers.iter().position(|allowed| *allowed == peer)?;
         self.matched.get(index)
     }
@@ -497,7 +494,7 @@ impl Admitted {
     /// for a host), which this plugin carries and does not parse. The title's
     /// station-address conversion (Main+0x1bed38) is where that address
     /// reaches this visit, so its hook calls this for each IPv4 literal the
-    /// title keeps. Only a private address on the provisioned peer list is
+    /// title keeps. Only an address on the provisioned peer list is
     /// recorded, with one relaxed store, and it stays for this visit: no port
     /// and no session end are visible at that point.
     pub fn matched(&self, current: BoundService, peer: Ipv4Addr) -> bool {
@@ -507,8 +504,13 @@ impl Admitted {
     }
 
     pub fn allows_peer(&self, current: BoundService, peer: SocketAddrV4) -> bool {
-        peer.port() != 0 && self.peer_flag(current, *peer.ip())
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        let allowed = peer.port() != 0 && self.peer_flag(current, *peer.ip())
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+        #[cfg(any(test, target_os = "switch"))]
+        if allowed && !peer.ip().is_private() {
+            crate::net_state::widened(crate::net_state::Wide::Nso);
+        }
+        allowed
     }
 }
 

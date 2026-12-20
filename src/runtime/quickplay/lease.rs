@@ -181,6 +181,10 @@ impl Protocol for Worker {
         }
         Ok(())
     }
+    // An atomic store only; the room worker writes the line (coordinator Ruling 501).
+    fn failed(&self, reason: &'static str) {
+        crate::net_state::TAPS.lease_ended(reason);
+    }
 }
 
 impl Drop for Worker {

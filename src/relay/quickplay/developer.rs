@@ -119,9 +119,9 @@ fn select_settings<S, R: Read>(
     }
     let mut service = InternalService::parse(config.bytes())?;
     if let Some(endpoint) = endpoint {
-        // The boot file already passed the private-address rule; checked again here so a public
-        // address can never become the destination, whatever built the row.
-        if !endpoint.host.is_private() || endpoint.port == 0 || endpoint.code.is_empty() {
+        // The boot file already passed the host rule; checked again here, whatever built the row.
+        // Any unicast range is a host (operator order 2026-12-20, coordinator Ruling 502).
+        if !crate::relay::unicast(endpoint.host) || endpoint.port == 0 || endpoint.code.is_empty() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         service.endpoint = SocketAddrV4::new(endpoint.host, endpoint.port);

@@ -226,6 +226,47 @@ fn private_host_rejects_unusable_return_endpoints_and_bounds_roster() {
 }
 
 #[test]
+fn a_roster_member_or_sender_outside_the_slot_table_is_admitted() {
+    let nonce = [5; 8];
+    let (host, seat, other) = (name("Host"), name("Guest"), name("Far"));
+    let far = Ipv4Addr::new(203, 0, 113, 7);
+    let mut welcome = [0; 26 + 36 * 3];
+    // The outside member is skipped, not a reason to drop the roster (Ruling 502).
+    let len = write_roster(&mut welcome, Some((nonce, virtual_ip(1))),
+        [(HOST, &host), (virtual_ip(1), &seat), (far, &other)].into_iter()).unwrap();
+    assert_eq!(roster(&welcome[..len], Some(nonce)), Some((Some(virtual_ip(1)), 3)));
+    // A welcome still has to list the address it assigns, in the table or not.
+    let len = write_roster(&mut welcome, Some((nonce, far)), [(HOST, &host)].into_iter()).unwrap();
+    assert!(roster(&welcome[..len], Some(nonce)).is_none());
+    let len = write_roster(&mut welcome, Some((nonce, far)), [(HOST, &host), (far, &other)].into_iter()).unwrap();
+    assert_eq!(roster(&welcome[..len], Some(nonce)), Some((Some(far), 1)));
+
+    // A guest takes DATA from any sender its own server relays, but not its own address
+    // and not a datagram for another seat.
+    let server: SocketAddrV4 = "192.0.2.10:39420".parse().unwrap();
+    let stranger: SocketAddrV4 = "192.0.2.99:39420".parse().unwrap();
+    let mut guest = room::Room::guest(server, nonce, seat);
+    let len = write_roster(&mut welcome, Some((nonce, virtual_ip(1))),
+        [(HOST, &host), (virtual_ip(1), &seat)].into_iter()).unwrap();
+    guest.receive(0, server, &welcome[..len], &mut |_, _| panic!()).unwrap();
+    assert_eq!(guest.state, State::Joined(virtual_ip(1)));
+    let mut buf = [0; 64];
+    for (from, to, admitted) in [
+        (far, virtual_ip(1), true),
+        // A slot address that the roster does not list.
+        (virtual_ip(5), virtual_ip(1), true),
+        (far, BROADCAST, true),
+        (virtual_ip(1), HOST, false),
+        (far, virtual_ip(2), false),
+    ] {
+        let route = Route { from: SocketAddrV4::new(from, 5), to: SocketAddrV4::new(to, 6), broadcast: is_broadcast(to) };
+        let n = data(route, b"x", &mut buf).unwrap();
+        assert_eq!(guest.receive(1, server, &buf[..n], &mut |_, _| panic!()).unwrap(), admitted, "{from} {to}");
+        assert!(!guest.receive(1, stranger, &buf[..n], &mut |_, _| panic!()).unwrap());
+    }
+}
+
+#[test]
 fn private_roster_writer_requires_space_and_one_to_eight_members() {
     let nick = name("host");
     let one = [(HOST, &nick)];

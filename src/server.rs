@@ -30,6 +30,12 @@ pub struct Delivery {
     pub partial: u64,
     pub expired: u64,
     pub rejected: u64,
+    /// Members that left, and the transport's disconnect code of the newest one.
+    pub left: u64,
+    pub left_code: u32,
+    /// Join requests answered with a refusal, and the newest reply code.
+    pub refused: u64,
+    pub refusal: u8,
 }
 
 
@@ -284,9 +290,11 @@ impl<S: Socket> Server<S> {
                         peer.disconnect_now(0);
                     }
                 }
-                Some(Event::Disconnect { peer, .. }) => {
+                Some(Event::Disconnect { peer, data }) => {
                     let id = peer.id();
                     if let Some(ip) = self.remove_peer(id) {
+                        self.delivery.left += 1;
+                        self.delivery.left_code = data;
                         lost(ip);
                         if !running() { break; }
                         self.publish_roster(None);
@@ -306,6 +314,8 @@ impl<S: Socket> Server<S> {
                             match self.admit(id,body) {
                                 Some(Ok(ip))=>{self.joined(id,ip);}
                                 Some(Err(rc))=>{
+                                    self.delivery.refused+=1;
+                                    self.delivery.refusal=rc;
                                     let status=[rc,0,0,0,1];
                                     let len=if rc==10 {5} else {1};
                                     if self.budget.packet(&status[..len]).is_some_and(|p|self.host.peer_mut(id).send(0,&p).is_ok()) {

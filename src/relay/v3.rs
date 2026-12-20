@@ -1,5 +1,5 @@
 //! Optional controls on an admitted regional socket (NETPLAY-SPEC, v0.6.0).
-use super::{get, relay_address, Name};
+use super::{get, Name};
 use crate::https::Scratch;
 use std::net::Ipv4Addr;
 
@@ -25,9 +25,9 @@ impl RoomRow {
         if super::mod_vector_end(packet, 91)? != packet.len() {
             return None;
         }
-        let host = Ipv4Addr::from(get::<4>(packet, 8)?);
-        relay_address(host).then(|| Self {
-            host,
+        // A room's host may sit in any range (operator order 2026-12-20, coordinator Ruling 502).
+        Some(Self {
+            host: Ipv4Addr::from(get::<4>(packet, 8)?),
             name: packet[15..47].try_into().unwrap(),
             players: packet[12],
             capacity: packet[13],
@@ -222,7 +222,8 @@ impl Pairing {
                         let host = Ipv4Addr::from(get::<4>(packet, 11).unwrap());
                         let role = match packet[9] {
                             1 => NativeAction::Create,
-                            2 if relay_address(host) => NativeAction::Prefer(host),
+                            // The matched host in any range (Ruling 502).
+                            2 => NativeAction::Prefer(host),
                             _ => return,
                         };
                         MatchStatus::Matched {

@@ -8,13 +8,13 @@ pub enum State { Connecting, Admitting, Joined(Ipv4Addr), End(&'static str) }
 impl State {
     fn deadline(self) -> Self { match self { Self::Connecting => Self::End("unreachable"), Self::Admitting => Self::End("admission_timeout"), other => other } }
 }
-pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget, host: Host<S>, pub state: State, pub roster: model::Occupancy, since: Instant, join: Option<Vec<u8>> }
+pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget, host: Host<S>, pub state: State, pub roster: model::Occupancy, /** The transport's code when the host disconnected this guest. */ pub end_code: u32, since: Instant, join: Option<Vec<u8>> }
 impl<S: Socket> Client<S> {
     pub fn new(sock: S, addr: S::Address, nick: &str, password: &str) -> Result<Self,&'static str> {
         let since=Instant::now();
         let mut host=Host::new(sock, HostSettings {peer_limit:1,channel_limit:1,time:Box::new(move || since.elapsed()),..Default::default()}).map_err(|_| "transport_init")?;
         host.connect(addr,1,0).map_err(|_| "transport_connect")?;
-        Ok(Self {profile:Default::default(),budget:Default::default(),host,state:State::Connecting,roster:model::Occupancy { members:0, capacity:u32::from(model::RoomSeats::MAX.get()) },since,join:Some(model::join_request(nick,password))})
+        Ok(Self {profile:Default::default(),budget:Default::default(),host,state:State::Connecting,roster:model::Occupancy { members:0, capacity:u32::from(model::RoomSeats::MAX.get()) },end_code:0,since,join:Some(model::join_request(nick,password))})
     }
     pub fn tick(&mut self) { self.tick_control(|_,_|None); }
     /// The worker consumes payloads only after fake-IP assignment, on reliable room channel 0.
@@ -51,7 +51,7 @@ impl<S: Socket> Client<S> {
                     Some(Reply::End(msg))=>{self.state=State::End(msg);break},
                     Some(Reply::Other)=>(), _=>{self.state=State::End("protocol_error");break},
                 },
-                Ok(Some(Event::Disconnect{..}))=>{self.state=State::End(if self.state==State::Connecting {"unreachable"}else{"disconnected"});break},
+                Ok(Some(Event::Disconnect{data,..}))=>{self.end_code=data;self.state=State::End(if self.state==State::Connecting {"unreachable"}else{"disconnected"});break},
                 Err(_)=>{self.state=State::End("socket_error");break}, Ok(None)=>break, Ok(Some(_))=>(),
             }
         }

@@ -104,9 +104,10 @@ unsafe fn auth_url(ctx: &mut InlineCtx) {
     if let Some(url) = AUTH_URL.get() { ctx.registers[4].set_x(url.as_ptr() as u64); }
 }
 
-// Peer StationURLs also pass this parser. Keep their assigned virtual addresses.
-// Route nonnumeric/foreign input to a numeric local address which Connect rejects
-// before any OS connection or DNS request.
+// Peer StationURLs also pass this parser. Keep every dotted IPv4 literal, any range: the
+// private relay may hand over a peer outside its virtual net (operator order 2026-12-20,
+// coordinator Ruling 502). A host name is the Nintendo fence: it goes to a numeric local
+// address which Connect rejects before any OS connection or DNS request.
 #[skyline::hook(offset=0x1f3450, inline)]
 unsafe fn station_address(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
@@ -114,19 +115,22 @@ unsafe fn station_address(ctx: &mut InlineCtx) {
     let ptr = ctx.registers[1].x() as *const u8;
     let mut field = [0u8; 15];
     let mut count = 0;
-    let valid = !ptr.is_null() && loop {
+    let host = if ptr.is_null() { None } else { loop {
         let byte = unsafe { *ptr.add(count) };
         if byte == 0 {
             break std::str::from_utf8(&field[..count]).ok()
-                .and_then(|text| text.parse::<Ipv4Addr>().ok())
-                .is_some_and(crate::relay::relay_address);
+                .and_then(|text| text.parse::<Ipv4Addr>().ok());
         }
-        if count == field.len() || !(byte.is_ascii_digit() || byte == b'.') { break false; }
+        if count == field.len() || !(byte.is_ascii_digit() || byte == b'.') { break None; }
         field[count] = byte;
         count += 1;
-    };
-    if !valid {
-        ctx.registers[1].set_x(BLOCKED_HOST.as_ptr() as u64);
+    } };
+    match host {
+        None => { ctx.registers[1].set_x(BLOCKED_HOST.as_ptr() as u64); }
+        Some(ip) if !crate::relay::relay_address(ip) => {
+            crate::net_state::widened(crate::net_state::Wide::Station);
+        }
+        Some(_) => {}
     }
 }
 

@@ -461,7 +461,8 @@ impl Directory {
         match packet.get(3) {
             Some(10) if packet.len() == 1164 && self.entries.len() < 24 => {
                 let net: &crate::ldn::Network = packet[12..].try_into().unwrap();
-                if !crate::ldn::valid_network(net) || packet[8..10] != [10, 13]
+                // The listed host may sit in any range (operator order 2026-12-20, Ruling 502).
+                if !crate::ldn::valid_network(net)
                     || !packet[8..12].iter().rev().eq(&net[0x68..0x6c]) {
                     return false;
                 }
@@ -678,15 +679,21 @@ impl Connection {
         let Some(ip) = self.assigned() else { return false };
         let Some((r, _)) = super::read_data_for(bytes, self.version()) else { return false };
         let peer = *r.from.ip();
-        super::relay_address(peer) && peer != ip && (r.broadcast || *r.to.ip() == ip)
+        if peer == ip || !(r.broadcast || *r.to.ip() == ip) { return false; }
+        // A sender the relay hands over from outside its virtual net is admitted (operator
+        // order 2026-12-20, coordinator Ruling 502); only the relay endpoint is checked above.
+        #[cfg(any(test, target_os = "switch"))]
+        if !super::relay_address(peer) {
+            crate::net_state::widened(crate::net_state::Wide::RoomIn);
+        }
+        true
     }
 
+    // Every announced peer but the seat itself, whatever its address (Ruling 502).
     #[cfg(any(test, target_os = "switch"))]
     fn peer_addresses(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
         self.lobby.iter().flat_map(|lobby| {
-            lobby.peers.iter().map(|&(peer, _)| peer).filter(move |&peer| {
-                peer != lobby.assigned && super::relay_address(peer)
-            })
+            lobby.peers.iter().map(|&(peer, _)| peer).filter(move |&peer| peer != lobby.assigned)
         })
     }
 

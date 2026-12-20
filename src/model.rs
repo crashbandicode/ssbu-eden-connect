@@ -5,6 +5,12 @@ pub const SUBNET_MASK: u32 = 0xffff_ff00;
 pub fn fake_ip(ip: [u8;4]) -> bool {
     matches!(ip, [192,168,1..=254,1..=254])
 }
+/// An Eden room may assign any address (operator order 2026-12-20, coordinator Ruling 502).
+/// The console's LAN sits on the address's /24 (`SUBNET_MASK`, `directed_broadcast`), so only
+/// that /24's network and broadcast octets, 0.0.0.0/8, loopback and multicast cannot be a host.
+fn usable_assignment(ip: [u8;4]) -> bool {
+    matches!(ip, [1..=126 | 128..=223, _, _, 1..=254])
+}
 pub fn directed_broadcast(ip:[u8;4], destination:[u8;4]) -> bool {
     if crate::relay::relay_address(ip.into()) {crate::relay::is_broadcast(destination.into())} else {destination == [ip[0],ip[1],ip[2],255]}
 }
@@ -119,7 +125,10 @@ pub fn reply(packet: &[u8]) -> Option<Reply> {
     Some(match id {
         2 | 24 => {
             let ip = <[u8;4]>::try_from(body).ok()?;
-            if fake_ip(ip) { Reply::Joined(ip.into()) } else { Reply::End("invalid_assignment") }
+            if !usable_assignment(ip) { return Some(Reply::End("invalid_assignment")); }
+            #[cfg(any(test, target_os = "switch"))]
+            if !fake_ip(ip) { crate::net_state::widened(crate::net_state::Wide::Assign); }
+            Reply::Joined(ip.into())
         },
         3 => {
             let mut r = Reader(body); r.string()?; r.string()?; let slots = r.num()?; r.take(2)?;
@@ -168,10 +177,16 @@ mod tests {
         let p=std::env::temp_dir().join(format!("eden-connect-{}-cmd",std::process::id())); fs::write(&p,"leave").unwrap();
         assert!(consume(&p, |_| assert!(!p.exists())).unwrap()); assert!(!consume(&p, |_| panic!()).unwrap());
     }
-    #[test] fn stock_subnet_and_assignment() {
-        for ip in [[10,0,1,1],[192,168,0,1],[192,168,255,1],[192,168,1,0],[192,168,1,255]] {
+    #[test] fn any_host_address_is_assigned_on_its_own_subnet() {
+        // Ruling 502: an Eden room may assign outside 192.168/16.
+        for ip in [[10,0,1,1],[192,168,0,1],[192,168,255,1],[203,0,113,7],[10,13,0,5]] {
+            let mut p=vec![2];p.extend(ip);assert_eq!(reply(&p),Some(Reply::Joined(ip.into())));
+        }
+        // Not a host on its /24: network, broadcast, 0/8, loopback, multicast.
+        for ip in [[192,168,1,0],[192,168,1,255],[0,1,2,3],[127,0,0,1],[224,0,0,5],[255,255,255,255]] {
             let mut p=vec![2];p.extend(ip);assert_eq!(reply(&p),Some(Reply::End("invalid_assignment")));
         }
+        assert!(directed_broadcast([10,0,1,1],[10,0,1,255]));
         assert!(directed_broadcast([192,168,1,2],[192,168,1,255]));
         assert!(!directed_broadcast([192,168,1,2],[192,168,255,255]));
     }

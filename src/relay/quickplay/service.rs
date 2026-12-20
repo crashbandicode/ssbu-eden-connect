@@ -904,9 +904,9 @@ mod tests {
         // A later file of five is rejected whole, bare tokens and rows alike.
         assert_eq!(cycle_of(&four, &five), [Nintendo, OpenSmash]);
         assert_eq!(cycle_of(&four, &format!("eden-nso\n{five}")), [Nintendo, OpenSmash]);
-        // Other rejections: unknown bare token, duplicate token, public host, bad UTF-8, empty line.
+        // Other rejections: unknown bare token, duplicate token, a host name, bad UTF-8, empty line.
         for bad in [format!("{four}\nunknown"), format!("{four}\n{}", row("aa", 2)),
-                    format!("{four}\nxx = opensmash, X, 8.8.8.8, 1, c"), format!("{four}\n\n"), format!("\n{four}")] {
+                    format!("{four}\nxx = opensmash, X, lab.example, 1, c"), format!("{four}\n\n"), format!("\n{four}")] {
             assert_eq!(cycle_of(&four, &bad), [Nintendo, OpenSmash], "{bad:?}");
         }
         assert_eq!(cycle(EnabledServices::read_with(&b"aa = opensmash, A, 10.0.0.7, 1, c\n\xff"[..],

@@ -209,7 +209,7 @@ pub(crate) fn peer_visit(owner: BoundService, peers: &[Ipv4Addr]) -> Admitted {
 }
 
 #[test]
-fn matched_peer_is_a_listed_private_literal_of_this_visit_only() {
+fn matched_peer_is_a_listed_literal_of_this_visit_only_in_any_range() {
     let owner = bound(ServiceId::EdenNso, 6);
     let peer = Ipv4Addr::new(192, 168, 88, 60);
     let unconverted = Ipv4Addr::new(192, 168, 88, 61);
@@ -223,8 +223,8 @@ fn matched_peer_is_a_listed_private_literal_of_this_visit_only() {
     for inbound in [false, true] {
         assert!(visit.datagram(owner, at(peer, 50000), inbound).is_none());
     }
-    // Nothing but a private address on this visit's list is recorded.
-    for literal in [unlisted, public, Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST] {
+    // Nothing but an address on this visit's list is recorded.
+    for literal in [unlisted, Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST] {
         assert!(!visit.matched(owner, literal), "{literal}");
     }
     for other in others {
@@ -248,6 +248,13 @@ fn matched_peer_is_a_listed_private_literal_of_this_visit_only() {
     // Each listed peer is recorded on its own.
     assert!(visit.matched(owner, unconverted));
     assert!(visit.allows_peer(owner, at(unconverted, 50000)));
+    // A listed peer outside the private ranges is admitted the same way (Ruling 502).
+    assert!(visit.datagram(owner, at(public, 50000), false).is_none());
+    assert!(visit.matched(owner, public));
+    for inbound in [false, true] {
+        assert_eq!(visit.datagram(owner, at(public, 50000), inbound), Some(at(public, 50000)));
+        assert!(visit.datagram(owner, at(public, 0), inbound).is_none());
+    }
 
     // The next visit starts with nobody matched.
     let next = bound(ServiceId::EdenNso, 7);
@@ -321,32 +328,31 @@ fn station_conversion_keeps_routes_and_only_the_literals_its_rule_names() {
     let visit = admitted_fixture(owner);
     let listener = *entries()[0].listener.ip();
     let stale = bound(ServiceId::EdenNso, 10);
-    // (string the title converts, the visit asked) -> Refuse, Private, Any.
+    // (string the title converts, the visit asked) -> Refuse, Any.
     // The game's own conversion succeeds exactly when the string is a literal.
-    let table: [(&str, BoundService, [Conversion; 3]); 14] = [
-        ("auth-%.example", owner, [Route(listener); 3]),
-        ("secure.example", owner, [Route(listener); 3]),
-        ("192.168.88.54", owner, [Route(listener); 3]),
-        // A stale visit has no route. The listener is then an ordinary private literal.
-        ("192.168.88.54", stale, [Refused, Native, Native]),
-        ("secure.example", stale, [Refused; 3]),
-        // This seat's or a peer's station address.
-        ("192.168.88.77", owner, [Refused, Native, Native]),
-        ("10.0.0.9", owner, [Refused, Native, Native]),
-        ("172.16.0.1", owner, [Refused, Native, Native]),
-        ("172.31.255.254", owner, [Refused, Native, Native]),
-        ("169.254.7.7", owner, [Refused, Native, Native]),
-        // Outside the private ranges, including their near neighbours.
-        ("172.32.0.1", owner, [Refused, Refused, Native]),
-        ("203.0.113.7", owner, [Refused, Refused, Native]),
-        ("127.0.0.1", owner, [Refused, Refused, Native]),
+    let table: [(&str, BoundService, [Conversion; 2]); 14] = [
+        ("auth-%.example", owner, [Route(listener); 2]),
+        ("secure.example", owner, [Route(listener); 2]),
+        ("192.168.88.54", owner, [Route(listener); 2]),
+        // A stale visit has no route. The listener is then an ordinary literal.
+        ("192.168.88.54", stale, [Refused, Native]),
+        ("secure.example", stale, [Refused; 2]),
+        // This seat's or a peer's station address, in any range (Ruling 502).
+        ("192.168.88.77", owner, [Refused, Native]),
+        ("10.0.0.9", owner, [Refused, Native]),
+        ("172.16.0.1", owner, [Refused, Native]),
+        ("172.31.255.254", owner, [Refused, Native]),
+        ("169.254.7.7", owner, [Refused, Native]),
+        ("172.32.0.1", owner, [Refused, Native]),
+        ("203.0.113.7", owner, [Refused, Native]),
+        ("127.0.0.1", owner, [Refused, Native]),
         // Names that are not stream routes never convert natively.
-        ("nat1.example", owner, [Refused; 3]),
+        ("nat1.example", owner, [Refused; 2]),
     ];
     for (text, asked, expected) in table {
         let route = visit.stream_address(asked, text, None);
         let native = text.parse::<Ipv4Addr>().ok();
-        for (policy, expected) in [Literals::Refuse, Literals::Private, Literals::Any].into_iter().zip(expected) {
+        for (policy, expected) in [Literals::Refuse, Literals::Any].into_iter().zip(expected) {
             assert_eq!(station_conversion(policy, route, native), expected, "{text}");
         }
     }

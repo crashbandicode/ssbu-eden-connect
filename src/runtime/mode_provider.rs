@@ -22,6 +22,7 @@ pub(super) struct Provider {
     rev: u64,
     net: Option<Registered>,
     net_publisher: Publisher,
+    journal: net_state::Journal,
     form: Option<Registered>,
     form_publisher: FormPublisher,
     form_over_cap: bool,
@@ -44,7 +45,8 @@ fn live(now_ms: u64) -> Live {
 }
 
 impl Provider {
-    /// Called from the worker loop; never blocks and never allocates.
+    /// Called from the worker loop; never allocates. A changed networking decision is one
+    /// `events.log` line, with or without the bridge (coordinator Ruling 501).
     pub(super) fn service(&mut self) {
         let now = now_ms();
         if self.registered.is_none() || self.net.is_none() || self.form.is_none() {
@@ -53,8 +55,10 @@ impl Provider {
         if let Some(registered) = self.registered {
             self.publish_mode(registered, now);
         }
+        let snapshot = TAPS.snapshot(live(now));
+        self.journal.service(&snapshot, now, super::event);
         if let Some(registered) = self.net {
-            self.publish_net(registered, now);
+            self.publish_net(registered, snapshot, now);
         }
         if let Some(registered) = self.form {
             self.publish_form(registered, now);
@@ -84,8 +88,7 @@ impl Provider {
         }
     }
 
-    fn publish_net(&mut self, registered: Registered, now: u64) {
-        let snapshot = TAPS.snapshot(live(now));
+    fn publish_net(&mut self, registered: Registered, snapshot: net_state::Snapshot, now: u64) {
         let mut payload = [0u8; NET_PAYLOAD];
         let counted = self.net_publisher.service(snapshot, now, &mut payload, |bytes| registered.send(bytes));
         // The first block that did not fit is logged once; every one is counted.

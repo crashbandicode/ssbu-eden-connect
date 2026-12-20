@@ -352,8 +352,12 @@ fn split_editor_datagrams_reach_net_peers_with_or_without_a_roster() {
         assert_eq!(to, endpoint);
         Ok(())
     }).unwrap();
+    // A peer outside the net goes the same way (operator order 2026-12-20, Ruling 502).
     let outside = crate::proxy::Route { to: SocketAddrV4::new(Ipv4Addr::new(10, 14, 2, 8), 4321), ..route };
-    assert_eq!(reject(&mut editor, &mut scratch, 4, outside), io::ErrorKind::InvalidInput);
+    editor.send_datagram(current, 4, outside, b"Pia", &mut scratch, |to, _| {
+        assert_eq!(to, endpoint);
+        Ok(())
+    }).unwrap();
 
     // With a roster (the mock sends one) the same peer is reached the same way.
     outer.receive(current, 5, endpoint, &members).unwrap();
@@ -378,7 +382,10 @@ fn split_editor_datagrams_reach_net_peers_with_or_without_a_roster() {
         assert_eq!(to, endpoint);
         Ok(())
     }).unwrap();
-    assert_eq!(reject(&mut editor, &mut scratch, 7, outside), io::ErrorKind::InvalidInput);
+    editor.send_datagram(current, 7, outside, b"Pia", &mut scratch, |to, _| {
+        assert_eq!(to, endpoint);
+        Ok(())
+    }).unwrap();
 
     let nat = crate::proxy::Route { to: SocketAddrV4::new(GAME_SERVICE, 10025), ..route };
     editor.send_datagram(current, 7, nat, b"Pia", &mut scratch, |to, _| {
@@ -389,7 +396,7 @@ fn split_editor_datagrams_reach_net_peers_with_or_without_a_roster() {
 }
 
 #[test]
-fn service_addresses_and_net_peers_are_reached_and_nothing_outside_the_net_is() {
+fn service_addresses_and_any_peer_are_reached_only_through_the_admitted_listener() {
     let current = OnlineMode::Internal(visit(2));
     let mut editor = session::<()>();
     let mut outer = editor.split_outer().unwrap();
@@ -428,17 +435,23 @@ fn service_addresses_and_net_peers_are_reached_and_nothing_outside_the_net_is() 
     }
     assert_eq!(sent, 2 * u32::from(u16::MAX));
 
-    // Stays refused: anything outside the relay's net, its network and broadcast addresses,
-    // and the seat's own address, on ports the service addresses accept.
+    // Reached, and still only through the admitted listener: any address outside the relay's
+    // net, its network and broadcast addresses (operator order 2026-12-20, Ruling 502).
     let outside = [
         Ipv4Addr::new(10, 14, 2, 9), Ipv4Addr::new(10, 12, 255, 255), Ipv4Addr::new(192, 168, 1, 9),
-        Ipv4Addr::new(10, 13, 0, 0), Ipv4Addr::new(10, 13, 255, 255), Ipv4Addr::BROADCAST,
-        Ipv4Addr::UNSPECIFIED, own,
+        Ipv4Addr::new(203, 0, 113, 7), Ipv4Addr::new(10, 13, 0, 0), Ipv4Addr::new(10, 13, 255, 255),
+        Ipv4Addr::BROADCAST, Ipv4Addr::UNSPECIFIED,
     ];
     for port in [10025, 10125, 33334, 33335, 60000] {
         for address in outside {
-            assert!(refused(&mut editor, &mut scratch, route(address, port)), "{address}:{port}");
+            editor.send_datagram(current, 4, route(address, port), b"Pia", &mut scratch, |to, wire| {
+                assert_eq!(to, endpoint);
+                assert_eq!(*super::super::read_data(wire).unwrap().0.to.ip(), address);
+                Ok(())
+            }).unwrap();
         }
+        // Stays refused: the seat's own address.
+        assert!(refused(&mut editor, &mut scratch, route(own, port)), "{port}");
     }
     // Reached: a unicast address of the net that no roster names (operator Ruling 275).
     editor.send_datagram(current, 4, route(stranger, 4321), b"Pia", &mut scratch, |to, _| {
@@ -447,8 +460,12 @@ fn service_addresses_and_net_peers_are_reached_and_nothing_outside_the_net_is() 
     }).unwrap();
     // Stays refused: port zero, even toward a service address.
     assert!(refused(&mut editor, &mut scratch, route(GAME_SERVICE, 0)));
-    // Stays refused: broadcast.
-    assert!(refused(&mut editor, &mut scratch, crate::proxy::Route { broadcast: true, ..route(GAME_SERVICE, 33334) }));
+    // Reached: broadcast, which DATA carries as its plain destination address.
+    let broadcast = crate::proxy::Route { broadcast: true, ..route(Ipv4Addr::new(10, 13, 255, 255), 33334) };
+    editor.send_datagram(current, 4, broadcast, b"Pia", &mut scratch, |to, _| {
+        assert_eq!(to, endpoint);
+        Ok(())
+    }).unwrap();
     // Stays refused: a source that is not the seat's own address.
     let foreign = crate::proxy::Route { from: SocketAddrV4::new(peer, 1234), ..route(GAME_SERVICE, 33334) };
     assert!(refused(&mut editor, &mut scratch, foreign));
@@ -458,8 +475,8 @@ fn service_addresses_and_net_peers_are_reached_and_nothing_outside_the_net_is() 
         Ok(())
     }).unwrap();
 
-    // Inbound uses the same test: either service address and any net peer on any port,
-    // nothing from outside the net, and nothing that did not come from the admitted listener.
+    // Inbound: any sender on any port, but only from the admitted listener and never one
+    // that claims the seat's own address.
     let elsewhere = SocketAddrV4::new(*endpoint.ip(), endpoint.port() + 1);
     let mut inbound = |source: SocketAddrV4, from: Ipv4Addr, port: u16| {
         let reply = crate::proxy::Route {
@@ -476,8 +493,10 @@ fn service_addresses_and_net_peers_are_reached_and_nothing_outside_the_net_is() 
         assert!(inbound(endpoint, second_nat, port), "{port}");
         assert!(inbound(endpoint, stranger, port), "{port}");
         for address in outside {
-            assert!(!inbound(endpoint, address, port), "{address}:{port}");
+            assert!(inbound(endpoint, address, port), "{address}:{port}");
+            assert!(!inbound(elsewhere, address, port), "{address}:{port}");
         }
+        assert!(!inbound(endpoint, own, port), "{port}");
     }
     assert!(!inbound(elsewhere, stranger, 4321));
     assert!(inbound(endpoint, peer, 4321));
@@ -732,16 +751,20 @@ fn pia_datagrams_preserve_endpoints_with_or_without_a_roster() {
     members[5..9].copy_from_slice(&peer.ip().octets());
     let already_sent =
         |_: SocketAddrV4, _: &[u8]| -> io::Result<()> { panic!("unexpected UDP write") };
-    assert!(relay
+    // A peer outside the relay's net still goes to the admitted listener (Ruling 502).
+    relay
         .send_datagram(
             mode,
             4,
             route(own, SocketAddrV4::new(Ipv4Addr::new(10, 14, 0, 6), 24568)),
             b"data",
             &mut scratch,
-            already_sent
+            |physical, _| {
+                assert_eq!(physical, endpoint());
+                Ok(())
+            },
         )
-        .is_err());
+        .unwrap();
     relay
         .send_datagram(mode, 4, route(own, peer), b"data", &mut scratch, |physical, _| {
             assert_eq!(physical, endpoint());
@@ -1019,7 +1042,7 @@ fn fixture_selection_loads_only_its_bound_settings_and_installation() {
 }
 
 #[test]
-fn a_file_rows_endpoint_wins_over_the_settings_file_and_a_public_address_is_an_error() {
+fn a_file_rows_endpoint_wins_over_the_settings_file_in_any_address_range() {
     use super::service::Endpoint;
     let mut settings = config();
     assert!(settings.pop() == Some(b'}'));
@@ -1046,8 +1069,11 @@ fn a_file_rows_endpoint_wins_over_the_settings_file_and_a_public_address_is_an_e
     }).unwrap();
     assert_eq!(joins, 1);
 
-    // A public address, port zero, an empty code, or no endpoint at all for a file row is an error.
-    for bad in [row(Ipv4Addr::new(8, 8, 8, 8), 1, "c"), row(Ipv4Addr::new(10, 1, 2, 3), 0, "c"),
+    // A public address is a destination like any other (operator order 2026-12-20, Ruling 502).
+    let public = open(row(Ipv4Addr::new(203, 0, 113, 7), 4242, "LabCode")).ok().unwrap();
+    assert_eq!(public.connection.as_ref().unwrap().endpoint(), SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 4242));
+    // An unspecified address, port zero, an empty code, or no endpoint at all for a file row is an error.
+    for bad in [row(Ipv4Addr::UNSPECIFIED, 1, "c"), row(Ipv4Addr::new(10, 1, 2, 3), 0, "c"),
                 row(Ipv4Addr::new(10, 1, 2, 3), 1, ""), None] {
         assert_eq!(open(bad).err().map(|error| error.kind()), Some(io::ErrorKind::PermissionDenied));
     }

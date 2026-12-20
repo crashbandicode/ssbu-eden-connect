@@ -434,8 +434,14 @@ unsafe fn send_guest(
     let Some(active) = state.active(owner.visit, scope) else {
         return refuse(107);
     };
-    if to.port() == 0 || !crate::relay::relay_address(*to.ip()) {
+    if to.port() == 0 {
         return refuse(13);
+    }
+    // Any peer the private relay hands over is reached (operator order 2026-12-20, coordinator
+    // Ruling 502): the datagram only goes to the loopback forwarder, which sends it to the
+    // relay endpoint that admitted this visit and never anywhere else.
+    if !crate::relay::relay_address(*to.ip()) {
+        crate::net_state::widened(crate::net_state::Wide::Send);
     }
     if owner.port == 0 {
         let Some(port) = (unsafe { bind_loopback(bind, fd, 0) }) else {
@@ -804,7 +810,9 @@ unsafe extern "C" fn sdk_recv(
 }
 
 // The Pia NAT caller supplies two immutable stock names. Other calls can
-// resolve only numeric addresses in the relay subnet. Preserve SDK ownership
+// resolve only numeric IPv4 literals, any range (operator order 2026-12-20,
+// coordinator Ruling 502); a name is never looked up, which keeps Nintendo's
+// names away from a private visit. Preserve SDK ownership
 // of the allocated AddrInfo list so the original FreeAddrInfo can consume it.
 unsafe extern "C" fn sdk_resolve(
     node: *const c_char,
@@ -846,7 +854,9 @@ unsafe extern "C" fn sdk_resolve(
                 .ok()
                 .filter(|host| host.len() <= 15)
                 .and_then(|host| host.parse::<Ipv4Addr>().ok())
-                .filter(|ip| crate::relay::relay_address(*ip)),
+                .inspect(|ip| if !crate::relay::relay_address(*ip) {
+                    crate::net_state::widened(crate::net_state::Wide::Resolve);
+                }),
         },
     };
     let Some(address) = address else { return 8 };

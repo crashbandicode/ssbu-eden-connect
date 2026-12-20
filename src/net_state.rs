@@ -17,6 +17,9 @@ use crate::{
     relay::quickplay::service::switching::Cause,
 };
 
+mod journal;
+pub use journal::Journal;
+
 pub const NAME: &[u8] = b"ssc.net";
 pub const SCHEMA_ID: u32 = 17;
 pub const VERSION: u32 = 1;
@@ -71,6 +74,45 @@ names! {
 names! {
     /// The title's network worker, as far as SSC's own removal call shows.
     Worker { Present = "present", Removed = "removed" }
+}
+
+names! {
+    /// A peer or host that an address, range or slot rule used to refuse on a service that is
+    /// not Nintendo's and that is now admitted and counted (operator order of 2026-12-20,
+    /// coordinator Ruling 502). The fence toward Nintendo is the service, not the address.
+    Wide {
+        Send = "send", Receive = "receive", Station = "station", Resolve = "resolve",
+        RoomIn = "room_in", RoomOut = "room_out", Seat = "seat", Node = "node",
+        Assign = "assign", Nso = "nso", Host = "host",
+    }
+}
+
+/// `Wide` in key order.
+const WIDE_NAMES: [&str; WIDE] = [
+    "send", "receive", "station", "resolve", "room_in", "room_out", "seat", "node", "assign",
+    "nso", "host",
+];
+const WIDE: usize = Wide::Host as usize + 1;
+
+/// Why a relay lease's reader ended by itself, in code order from 1; 0 is "none yet". The
+/// reader's own words are fixed text, so the last name stands for one this list lacks.
+const LEASE_ENDS: [(&str, &str); 7] = [
+    ("Visit ended", "visit_ended"), ("Lease expired", "lease_expired"),
+    ("Admission timed out", "admission_timed_out"), ("Lease ended", "lease_ended"),
+    ("Regional socket unavailable", "socket_unavailable"),
+    ("Regional receive failed", "receive_failed"), ("", "other"),
+];
+
+fn lease_end_name(code: u8) -> &'static str {
+    match usize::from(code).checked_sub(1) {
+        None => "none",
+        Some(index) => LEASE_ENDS[index.min(LEASE_ENDS.len() - 1)].1,
+    }
+}
+
+/// One admission that an address rule would have refused. Atomic add only: safe in a hook.
+pub fn widened(kind: Wide) {
+    TAPS.widened(kind);
 }
 
 impl Visit {
@@ -174,6 +216,10 @@ pub struct Taps {
     miss_scope: AtomicU64,
     queue_full: [AtomicU64; 3],
     hook_errno: [AtomicU64; 5],
+    /// Not in the `ssc.net/1` block, which has no room for them: `events.log` only.
+    wide: [AtomicU64; WIDE],
+    lease_end: AtomicU8,
+    lease_end_gen: AtomicU64,
     /// Receipt time (low 31 bits of system milliseconds), known bit, seats and rooms.
     online: AtomicU64,
     /// The same receipt time, known bit, searching and partition.
@@ -242,6 +288,9 @@ impl Taps {
             miss_scope: AtomicU64::new(0),
             queue_full: [const { AtomicU64::new(0) }; 3],
             hook_errno: [const { AtomicU64::new(0) }; 5],
+            wide: [const { AtomicU64::new(0) }; WIDE],
+            lease_end: AtomicU8::new(0),
+            lease_end_gen: AtomicU64::new(0),
             online: AtomicU64::new(0),
             online_v3: AtomicU64::new(0),
         }
@@ -300,6 +349,19 @@ impl Taps {
     /// The game's send hook answered the game with this errno. Runs in the hook.
     pub fn hook_refused(&self, errno: i32) {
         self.hook_errno[errno_slot(errno)].fetch_add(1, Relaxed);
+    }
+
+    /// A relay lease's reader ended by itself with this fixed reason. Runs on that reader.
+    pub fn lease_ended(&self, reason: &str) {
+        let last = LEASE_ENDS.len() - 1;
+        let index = LEASE_ENDS.iter().position(|(text, _)| *text == reason).unwrap_or(last);
+        self.lease_end.store(index as u8 + 1, Relaxed);
+        self.lease_end_gen.fetch_add(1, Relaxed);
+    }
+
+    /// An address rule that no longer refuses admitted this one.
+    pub fn widened(&self, kind: Wide) {
+        self.wide[kind as usize].fetch_add(1, Relaxed);
     }
 
     /// A decision about the visit. The generation counts changes of the value.
@@ -385,6 +447,9 @@ impl Taps {
             miss_scope: self.miss_scope.load(Relaxed),
             queue_full: core::array::from_fn(|slot| self.queue_full[slot].load(Relaxed)),
             hook_errno: core::array::from_fn(|slot| self.hook_errno[slot].load(Relaxed)),
+            wide: core::array::from_fn(|slot| self.wide[slot].load(Relaxed)),
+            lease_end: self.lease_end.load(Relaxed),
+            lease_end_gen: self.lease_end_gen.load(Relaxed),
             online: age.and_then(|_| pair(word)),
             online_v3: age.and_then(|_| pair(extra)),
             online_age_s: age.map(|ms| (ms / 1_000) as u8),
@@ -428,6 +493,9 @@ pub struct Snapshot {
     miss_scope: u64,
     queue_full: [u64; 3],
     hook_errno: [u64; 5],
+    wide: [u64; WIDE],
+    lease_end: u8,
+    lease_end_gen: u64,
     online: Option<(u16, u16)>,
     online_v3: Option<(u16, u16)>,
     online_age_s: Option<u8>,

@@ -52,8 +52,9 @@ impl Descriptor {
         let destinations = json::elements(required(input, "destinations")?, destination)?;
         let peers = match json::field(input, "allowed_peers")? {
             Some(array) => json::elements(array.as_bytes(), |v| {
+                // Any unicast peer, private range or not (operator order 2026-12-20, Ruling 502).
                 let ip = string(v)?.parse::<Ipv4Addr>().map_err(|_| invalid())?;
-                ip.is_private().then_some(ip).ok_or_else(invalid)
+                crate::relay::unicast(ip).then_some(ip).ok_or_else(invalid)
             })?,
             None => Vec::new(),
         };

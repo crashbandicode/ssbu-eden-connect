@@ -33,3 +33,23 @@ ENet uses its default inbound fragment assembly limits before Smash Switch Conne
 Scan, Connect and CreateNetwork first initialize a completion cell in an exclusively owned, worker-prepared ticket. This hook path allocates no memory.
 
 </details>
+
+## Networking record in `events.log`
+
+A session played by hand leaves SSC's networking decisions in `sd:/ultimate/smash-switch-connect/events.log`. The room worker writes them; no game hook does. Lines hold classes, counts, kinds, codes and milliseconds only: no address, port, code, id, name, token or rating. The file is capped at 256 KiB and starts over when the next line would cross that; a line is at most 512 bytes.
+
+| Line | Meaning |
+|---|---|
+| `net visit=… service=… route=…` | The visit decision, the selected service and its route changed. |
+| `net cause=…`, `net closed kind=…`, `net lease end reason=…` | Why a visit failed, the error kind that closed it, and why the relay lease reader ended. |
+| `net park=…`, `net worker=… removed=…`, `net peers=…` | Park of the previous service, the title's network worker, the relay's announced peers. |
+| `net first out after_ms=…`, `net first in after_ms=…` | First game datagram forwarded to the relay and first one handed to the game on this link. |
+| `net link live …` / `net link end …` | Every 5 s while counts move, and once at the end: `out`, `in`, retries, `out.drop[…]`, `in.drop[…]`, `in.miss[frame,scope]`, `in.full[…]` and `hook.errno[…]` since the link began. |
+| `net admitted outside[…]` | Peers or hosts admitted that an address rule refused before 2026-12-20, by rule. At most one line in 5 s. |
+| `room open role=… members=…`, `room members=…` | An Eden room (host or guest) or relay room was joined; its member count changed. |
+| `room member left n=… code=…`, `room join refused n=… code=…` | Host only: the transport's disconnect code, and the reply code of a refused join. |
+| `room first out kind=5 after_ms=…` (also `in`, and `kind=6`) | First game datagram (5) and first Local Wireless message (6) each way. A relay room counts its data as kind 5. |
+| `room link live …` / `room link end … members=… code=…` | Every 5 s while counts move, and at the end: `out5 in5 out6 in6`, `loss[…]`, `host[…]`; `code` is the transport's code when the host disconnected a guest. |
+| `ldn first <call> epoch=… value=…` | First of each Local Wireless call or transfer in a room, with its result code or count. |
+
+Not recorded, because SSC does not parse them: the Quickplay pairing verdict (it is inside the game's own stream to the service), the game's own disconnect or result code for Online, and any comparison of mods between two players (the service compares; a refusal shows as `visit_refused reason=6`). The transport does not tell a peer timeout from a peer's own disconnect; both give `code`.

@@ -41,8 +41,8 @@ pub(super) fn max_banner() -> usize {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind<'a> {
-    /// `token = opensmash, banner, host, port, code`: an OpenSmash-compatible service at a
-    /// private IPv4 endpoint with a namespace code.
+    /// `token = opensmash, banner, host, port, code`: an OpenSmash-compatible service at an
+    /// IPv4 endpoint in any range with a namespace code.
     OpenSmash { host: Ipv4Addr, port: u16, code: &'a str },
     /// `token = nso, banner`: an NSO-style stand-in; its endpoint comes from its own
     /// companion data, not from this file.
@@ -182,7 +182,7 @@ fn instance<'a>(token: &'a str, rest: &'a str) -> Result<Instance<'a>, Error> {
     let Some((host, port, code)) = tail else {
         return Ok(Instance { token, banner, kind: Kind::Nso });
     };
-    let host = private_host(host).ok_or(Error::BadHost)?;
+    let host = service_host(host).ok_or(Error::BadHost)?;
     if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) { return Err(Error::BadPort); }
     let port = port.parse::<u16>().ok().filter(|port| *port != 0).ok_or(Error::BadPort)?;
     if code.is_empty()
@@ -195,11 +195,11 @@ fn instance<'a>(token: &'a str, rest: &'a str) -> Result<Instance<'a>, Error> {
     Ok(Instance { token, banner, kind: Kind::OpenSmash { host, port, code } })
 }
 
-/// `InternalService::parse` applies this rule inline (src/relay/quickplay.rs) where it cannot
-/// be reused without editing that file: a dotted IPv4 address in a private range. A test pins
-/// both to the same answers.
-fn private_host(text: &str) -> Option<Ipv4Addr> {
-    text.parse::<Ipv4Addr>().ok().filter(Ipv4Addr::is_private)
+/// The same rule as `InternalService::parse` (src/relay/quickplay.rs): a dotted IPv4 unicast
+/// address in any range (operator order 2026-12-20, coordinator Ruling 502). A name never
+/// parses, so no Nintendo name can become a relay host. A test pins both to the same answers.
+fn service_host(text: &str) -> Option<Ipv4Addr> {
+    text.parse::<Ipv4Addr>().ok().filter(|ip| crate::relay::unicast(*ip))
 }
 
 #[cfg(test)]
@@ -377,7 +377,7 @@ mod tests {
             assert_eq!(err(&format!("lab = {kind}, B, 10.0.0.7, 1, c")), Error::UnknownKind, "{kind:?}");
         }
         assert_eq!(err("lab = opensmash, , 10.0.0.7, 1, c"), Error::BadBanner);
-        assert_eq!(err("lab = opensmash, B, 8.8.8.8, 1, c"), Error::BadHost);
+        assert_eq!(err("lab = opensmash, B, lab.example, 1, c"), Error::BadHost);
         assert_eq!(err("lab = opensmash, B, 10.0.0.7, 0, c"), Error::BadPort);
         assert_eq!(err("lab = opensmash, B, 10.0.0.7, 1, "), Error::BadCode);
     }
@@ -474,9 +474,10 @@ mod tests {
     #[test]
     fn the_host_rule_gives_the_same_answers_as_internal_service() {
         let hosts = [
-            // private IPv4: accepted by both
+            // private IPv4
             "10.0.0.1", "10.255.255.254", "172.16.0.1", "172.31.255.255", "192.168.0.1", "192.168.255.255",
-            // just outside the private ranges, public, special and reserved IPv4
+            // public, special and reserved IPv4: accepted by both too since Ruling 502, except
+            // the unspecified, broadcast and multicast addresses nothing can be sent to
             "9.255.255.255", "11.0.0.1", "172.15.255.255", "172.32.0.1", "192.167.255.255", "192.169.0.1",
             "8.8.8.8", "1.1.1.1", "127.0.0.1", "169.254.1.1", "0.0.0.0", "255.255.255.255", "100.64.0.1",
             "224.0.0.1", "192.0.2.1", "198.51.100.1", "203.0.113.1",
@@ -488,15 +489,20 @@ mod tests {
             "::ffff:10.0.0.1", "::ffff:192.168.1.1", "[::1]", "2001:db8::1",
         ];
         for host in hosts {
-            let mine = private_host(host).is_some();
+            let mine = service_host(host).is_some();
             assert_eq!(mine, internal_accepts(host, "1", "c"), "{host:?}");
             // And the same answer through the whole line.
             let trimmed = host.trim_matches(|c| c == ' ' || c == '\t');
             let whole = parse(format!("lab = opensmash, B, {host}, 1, c").as_bytes()).is_ok();
-            assert_eq!(whole,private_host(trimmed).is_some() && !host.contains(','), "{host:?}");
+            assert_eq!(whole,service_host(trimmed).is_some() && !host.contains(','), "{host:?}");
         }
-        // Reject classes, named: none of them is a private IPv4 address.
-        for host in ["8.8.8.8", "localhost", "::1", "127.0.0.1", "169.254.1.1", "0.0.0.0", "::ffff:10.0.0.1"] {
+        // Any range is a host (operator order 2026-12-20, Ruling 502).
+        for host in ["8.8.8.8", "203.0.113.1", "127.0.0.1", "169.254.1.1", "100.64.0.1"] {
+            assert!(service_host(host).is_some(), "{host}");
+        }
+        // Reject classes, named: not a dotted IPv4 literal, or nothing can be sent to it.
+        for host in ["localhost", "lab.example", "::1", "::ffff:10.0.0.1", "10.0.0.256", "0.0.0.0",
+                     "255.255.255.255", "224.0.0.1"] {
             assert_eq!(err(&format!("lab = opensmash, B, {host}, 1, c")), Error::BadHost, "{host}");
         }
     }

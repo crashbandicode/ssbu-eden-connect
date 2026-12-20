@@ -492,9 +492,14 @@ fn run(
     } else if storage.file {
         file_handoff(&a, &budget, &launch, &storage.saved)?
     } else {
+        // The console's own address in any range serves the sign-in page (operator order
+        // 2026-12-20, coordinator Ruling 502); only one nothing can reach is refused.
         let lan = super::super::room_status::lan_address()
-            .filter(|ip| ip.is_private() || ip.is_link_local())
+            .filter(|ip| crate::relay::unicast(*ip))
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        if !(lan.is_private() || lan.is_link_local()) {
+            crate::net_state::widened(crate::net_state::Wide::Host);
+        }
         let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, text);
         budget.check()?;
         // The outer Local Wireless parent also owns Waiting and gameplay.

@@ -351,7 +351,7 @@ fn the_longest_block_fits_the_cap_exactly_as_far_as_needed() {
         park: Park::None, worker: Worker::Present, worker_removed: u64::MAX, worker_rebuilt: u64::MAX,
         dlv_delivered: u64::MAX, dlv_retried: u64::MAX, dlv_drops: [u64::MAX; REASONS],
         miss_frame: u64::MAX, miss_scope: u64::MAX, queue_full: [u64::MAX; 3], hook_errno: [u64::MAX; 5],
-        online: None, online_v3: None, online_age_s: None,
+        wide: [u64::MAX; WIDE], lease_end: 0, lease_end_gen: 0, online: None, online_v3: None, online_age_s: None,
     };
     // The words for a missing count are longer than any count.
     for known in [Snapshot { online: Some((u16::MAX, u16::MAX)), ..worst },
@@ -420,6 +420,149 @@ fn the_names_in_the_code_are_exactly_the_names_in_the_doc() {
     // Every key the block can emit is described in the doc.
     for (key, _) in pairs(&text(base)) {
         assert!(DOC.contains(&format!("`{key}`")), "{key}");
+    }
+}
+
+fn relay(now_ms: u64) -> Live {
+    Live { service: "opensmash", route: Route::Relay, park: Park::None, now_ms }
+}
+
+fn journal_lines(journal: &mut Journal, taps: &Taps, live: Live) -> Vec<String> {
+    let mut lines = Vec::new();
+    journal.service(&taps.snapshot(live), live.now_ms, |line| lines.push(line.to_owned()));
+    lines
+}
+
+#[test]
+fn the_journal_writes_each_changed_decision_once_and_nothing_for_an_unchanged_turn() {
+    let (mut journal, taps) = (Journal::default(), Taps::new());
+    // The first snapshot is the baseline: the boot state is not a decision.
+    assert!(journal_lines(&mut journal, &taps, relay(0)).is_empty());
+    assert!(journal_lines(&mut journal, &taps, relay(10)).is_empty());
+    taps.visit(Visit::Requested);
+    assert_eq!(journal_lines(&mut journal, &taps, relay(20)), ["net visit=requested service=opensmash route=relay"]);
+    taps.cause(Some(Cause::Busy));
+    assert_eq!(journal_lines(&mut journal, &taps, relay(30)), ["net cause=busy"]);
+    taps.closed(ErrorKind::TimedOut);
+    assert_eq!(journal_lines(&mut journal, &taps, relay(40)), ["net closed kind=timed_out"]);
+    taps.worker_removed();
+    assert_eq!(journal_lines(&mut journal, &taps, relay(50)), ["net worker=removed removed=1"]);
+    // The reader's own fixed words become a class; the same reason twice is two lines.
+    for (reason, name) in [
+        ("Visit ended", "visit_ended"), ("Lease expired", "lease_expired"),
+        ("Admission timed out", "admission_timed_out"), ("Admission timed out", "admission_timed_out"),
+        ("Lease ended", "lease_ended"), ("Regional socket unavailable", "socket_unavailable"),
+        ("Regional receive failed", "receive_failed"), ("anything else", "other"),
+    ] {
+        taps.lease_ended(reason);
+        assert_eq!(journal_lines(&mut journal, &taps, relay(55)), [format!("net lease end reason={name}")]);
+    }
+    // A peer count before the admission is a line, not a link.
+    taps.peers(2);
+    assert_eq!(journal_lines(&mut journal, &taps, relay(60)), ["net peers=2"]);
+    let parked = Live { park: Park::Running, ..relay(70) };
+    assert_eq!(journal_lines(&mut journal, &taps, parked), ["net park=running"]);
+    assert!(journal_lines(&mut journal, &taps, parked).is_empty());
+    // The route's service is part of the visit line; no service is the word none.
+    let none = Live { service: "", route: Route::None, park: Park::Running, now_ms: 80 };
+    assert_eq!(journal_lines(&mut journal, &taps, none), ["net visit=requested service=none route=none"]);
+}
+
+#[test]
+fn a_peer_link_writes_its_first_datagram_each_way_then_counters_every_period_and_at_its_end() {
+    let (mut journal, taps) = (Journal::default(), Taps::new());
+    assert!(journal_lines(&mut journal, &taps, relay(0)).is_empty());
+    taps.visit(Visit::Admitted);
+    assert_eq!(journal_lines(&mut journal, &taps, relay(500)), ["net visit=admitted service=opensmash route=relay"]);
+    // The official relay announces no roster: the first datagram starts the link.
+    taps.forwarded(Offer::Delivered);
+    assert_eq!(journal_lines(&mut journal, &taps, relay(1_000)), ["net first out after_ms=0"]);
+    taps.delivery(Offer::Delivered);
+    assert_eq!(journal_lines(&mut journal, &taps, relay(1_500)), ["net first in after_ms=500"]);
+    taps.forwarded(Offer::Refused(Refusal::Denied));
+    taps.hook_refused(13);
+    taps.missed_frame();
+    taps.delivery(Offer::Refused(Refusal::Inactive));
+    taps.queue_full(2);
+    taps.send_error(ErrorKind::WouldBlock);
+    assert!(journal_lines(&mut journal, &taps, relay(1_000 + journal::COUNTERS_MS - 1)).is_empty());
+    assert_eq!(journal_lines(&mut journal, &taps, relay(1_000 + journal::COUNTERS_MS)), [
+        "net link live s=5 out=1 out.retry=0 in=1 in.retry=0 send_error=1 kind=would_block \
+         out.drop[denied=1] in.drop[inactive=1] in.miss[frame=1] in.full[large=1] hook.errno[13=1]",
+    ]);
+    // A quiet link writes nothing until it ends; the end line has the whole link's counts.
+    assert!(journal_lines(&mut journal, &taps, relay(1_000 + 2 * journal::COUNTERS_MS)).is_empty());
+    taps.visit(Visit::Closed);
+    assert_eq!(journal_lines(&mut journal, &taps, relay(12_000)), [
+        "net visit=closed service=opensmash route=relay",
+        "net link end s=11 out=1 out.retry=0 in=1 in.retry=0 send_error=1 kind=would_block \
+         out.drop[denied=1] in.drop[inactive=1] in.miss[frame=1] in.full[large=1] hook.errno[13=1]",
+    ]);
+    // The next visit's link counts from its own start, and a peer count starts one too.
+    taps.visit(Visit::Entered);
+    taps.peers(1);
+    assert_eq!(journal_lines(&mut journal, &taps, relay(20_000)),
+               ["net visit=entered service=opensmash route=relay", "net peers=1"]);
+    // A visit on the title's own stack has no link.
+    taps.forwarded(Offer::Retry);
+    let native = Live { now_ms: 21_000, ..live() };
+    assert_eq!(journal_lines(&mut journal, &taps, native), [
+        "net visit=entered service=nintendo route=native",
+        "net link end s=1 out=0 out.retry=1 in=0 in.retry=0",
+    ]);
+    taps.forwarded(Offer::Delivered);
+    assert!(journal_lines(&mut journal, &taps, Live { now_ms: 40_000, ..live() }).is_empty());
+}
+
+#[test]
+fn an_admission_past_a_removed_address_rule_is_one_line_per_period() {
+    assert_eq!(Wide::ALL.iter().map(|kind| kind.name()).collect::<Vec<_>>(), WIDE_NAMES);
+    for (slot, kind) in Wide::ALL.iter().enumerate() {
+        assert_eq!(*kind as usize, slot);
+    }
+    let _: fn(Wide) = widened;
+    let (mut journal, taps) = (Journal::default(), Taps::new());
+    taps.widened(Wide::Host);
+    // Counts from before the first snapshot are not reported.
+    assert!(journal_lines(&mut journal, &taps, relay(0)).is_empty());
+    for _ in 0..3 {
+        taps.widened(Wide::Send);
+    }
+    assert_eq!(journal_lines(&mut journal, &taps, relay(100)), ["net admitted outside[send=3]"]);
+    taps.widened(Wide::Send);
+    taps.widened(Wide::Station);
+    assert!(journal_lines(&mut journal, &taps, relay(100 + journal::COUNTERS_MS - 1)).is_empty());
+    assert_eq!(journal_lines(&mut journal, &taps, relay(100 + journal::COUNTERS_MS)),
+               ["net admitted outside[send=1,station=1]"]);
+    // The block of the bridge does not carry these counts.
+    assert_eq!(changed(&Taps::new().snapshot(live()), &taps.snapshot(live())), Vec::<String>::new());
+}
+
+#[test]
+fn a_journal_line_is_cut_at_its_cap_and_holds_no_address_or_name() {
+    let mut journal = Journal::default();
+    let zero = Taps::new().snapshot(relay(0));
+    journal.service(&zero, 0, |_| panic!("a line for the baseline"));
+    let worst = Snapshot {
+        visit: Visit::Admitted, visit_gen: 1, cause: UNKNOWN_CAUSE, cause_gen: 1, close_kind: 1,
+        delivered: u64::MAX, retried: u64::MAX, drops: [u64::MAX; DROPS], send_error: u64::MAX,
+        send_error_kind: 1, peers: u8::MAX, worker: Worker::Removed, worker_removed: u64::MAX,
+        dlv_delivered: u64::MAX, dlv_retried: u64::MAX, dlv_drops: [u64::MAX; REASONS],
+        miss_frame: u64::MAX, miss_scope: u64::MAX, queue_full: [u64::MAX; 3], hook_errno: [u64::MAX; 5],
+        wide: [u64::MAX; WIDE], ..zero
+    };
+    let mut lines = Vec::new();
+    journal.service(&worst, journal::COUNTERS_MS, |line| lines.push(line.to_owned()));
+    journal.service(&Snapshot { visit: Visit::Closed, visit_gen: 2, ..worst }, 2 * journal::COUNTERS_MS,
+                    |line| lines.push(line.to_owned()));
+    assert!(lines.iter().any(|line| line.starts_with("net link end ")));
+    assert!(lines.iter().any(|line| line.len() == journal::LINE_MAX));
+    for line in &lines {
+        assert!(line.starts_with("net ") && line.len() <= journal::LINE_MAX, "{line}");
+        // events.log cuts at 512 bytes with its stamp.
+        assert!(line.len() + 64 <= 512);
+        assert!(line.bytes().all(|b| b.is_ascii_graphic() || b == b' '), "{line}");
+        assert!(!line.split(' ').any(|word| word.parse::<std::net::Ipv4Addr>().is_ok()), "{line}");
     }
 }
 

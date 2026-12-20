@@ -47,8 +47,9 @@ impl InternalService {
         let host = json::string(field("host")?.as_bytes())?;
         let ip: Ipv4Addr = std::str::from_utf8(host.bytes())
             .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(Ipv4Addr::is_private)
+            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+            // Any range (operator order 2026-12-20, coordinator Ruling 502); a name never parses.
+            .filter(|ip| super::unicast(*ip))
             .ok_or_else(invalid)?;
         let port = field("port")?.parse::<u16>().map_err(|_| invalid())?;
         let code = json::string(field("code")?.as_bytes())?;

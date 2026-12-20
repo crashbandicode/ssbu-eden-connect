@@ -103,15 +103,15 @@ token. No account data, address, port, code, id or name is ever published.
   on, `stale` one of an earlier visit.
 - `dlv.miss.frame`: relay DATA frames the visit's check did not accept (not
   from the admitting relay, another wire version, not addressed to this seat,
-  or a source outside the relay's net). `dlv.miss.scope`: accepted datagrams
+  a zero port, or a source claiming the seat's own address). `dlv.miss.scope`: accepted datagrams
   that arrived while the native scope was not this visit.
 - `dlv.full.small`, `dlv.full.medium`, `dlv.full.large`: accepted datagrams
   dropped because the queue to the editor thread had no free slot, by the
   size class of the datagram (up to 128 bytes, up to 1472, larger).
 - `hook.errno.11`, `hook.errno.13`, `hook.errno.90`, `hook.errno.107`,
   `hook.errno.other`: sends the game's send hook refused itself, by the errno
-  it gave the game: 11 SSC's state was busy, 13 a destination outside the
-  relay's net or port 0, 90 a datagram too large, 107 the visit not active.
+  it gave the game: 11 SSC's state was busy, 13 port 0 or (Eden NSO) a
+  destination the visit has not opened, 90 a datagram too large, 107 the visit not active.
   An error of the underlying send is not counted here.
 - `online.seats`, `online.rooms`: players on the relay SSC holds a lease on
   (an Online visit, or Local Wireless official rooms) and rooms it advertised
