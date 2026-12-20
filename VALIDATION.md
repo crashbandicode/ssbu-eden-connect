@@ -1,5 +1,12 @@
 # Hardware and Eden validation
 
+## December 20, 2026 · v0.2.2
+
+0.2.2 publishes the Eden-room join and host form to the Bridge (`ssc.form/1`: lengths, validity and keyboard state, never the values) and restricts the Host IP keyboard to digits and periods (at most 15) and the Port keyboard to digits (at most 5).
+
+- **Eden, two seats, full join to an Eden room** (`0f55a6ea`, 720,896 bytes, SHA-256 `5515df21…fa59`, R418): each typed field's published length matched what was typed and read valid; while a keyboard was open the block named that field with no result yet; the join went idle → connecting → joined, the room held the two seats, and the password facts cleared after the join. The Host IP keyboard opened as the number pad with a period key (`artifacts/phase23/ssc-hw-opponent/receipts/r418/`).
+- **Not validated on hardware:** the form keys and keyboards on the Switch.
+
 ## December 19, 2026 · v0.2.1
 
 0.2.1 adds the relay's player and room counts to the Online card, the OpenSmash menu pages and the Bridge (`online.*` in `ssc.net/1`), and sends the relay a LEAVE when a visit parks. The counts are fields of the heartbeat answer SSC already receives; no request was added.
