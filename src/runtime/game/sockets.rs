@@ -155,7 +155,7 @@ pub(super) unsafe fn call(
 /// cannot refuse an otherwise admissible game send by holding a mutex.
 unsafe fn send(t: Tag, epoch: u64, get: &impl Fn(usize) -> usize) -> usize {
     let generation = t.generation;
-    let Some((id, ip)) = ADMISSION.session() else {
+    let Some((id, ip, relay)) = ADMISSION.transport() else {
         return fail(107);
     };
     if generation == 0
@@ -170,7 +170,7 @@ unsafe fn send(t: Tag, epoch: u64, get: &impl Fn(usize) -> usize) -> usize {
         return again();
     }
     let n = get(2);
-    if n > crate::proxy::MAX_UDP || (n>crate::relay::MAX_PAYLOAD && crate::relay::relay_address(ip.into())) {
+    if n > crate::proxy::MAX_UDP || (n>crate::relay::MAX_PAYLOAD && relay) {
         return fail(90);
     }
     if get(3) & !0x80 != 0 || get(1) == 0 && n != 0 {
@@ -190,7 +190,7 @@ unsafe fn send(t: Tag, epoch: u64, get: &impl Fn(usize) -> usize) -> usize {
     let route = crate::proxy::Route {
         from: SocketAddrV4::new(ip.into(), bound as u16),
         to,
-        broadcast: bound & BROADCAST != 0 && crate::model::directed_broadcast(ip,to.ip().octets()),
+        broadcast: bound & BROADCAST != 0 && crate::model::directed_broadcast(ip,to.ip().octets(),relay),
     };
     if outbox.send(t, route, data) {
         n

@@ -169,25 +169,25 @@ pub fn roster(w: &[u8], welcome: Option<Nonce>) -> Option<(Option<Ipv4Addr>, u8)
     }
     let mut mask = 0u8;
     let mut listed = assigned.is_none();
-    for member in w[at + 1..].as_chunks::<36>().0 {
-        let ip = Ipv4Addr::from(get::<4>(member, 0)?);
-        listed |= Some(ip) == assigned;
-        // A member outside the eight slots has no bit; it is skipped, not a reason to drop the
-        // roster (operator order 2026-12-20, coordinator Ruling 502).
-        let Some(slot) = index(ip) else {
-            #[cfg(any(test, target_os = "switch"))]
-            crate::net_state::widened(crate::net_state::Wide::Seat);
-            continue;
-        };
-        let bit = 1 << slot;
-        if mask & bit != 0 {
+    let entries = w[at + 1..].as_chunks::<36>().0;
+    for (i, member) in entries.iter().enumerate() {
+        // The eight-bit mask cannot detect duplicates outside its slots.
+        if entries[..i].iter().any(|prior| prior[..4] == member[..4]) {
             return None;
         }
-        mask |= bit;
+        let ip = Ipv4Addr::from(get::<4>(member, 0)?);
+        listed |= Some(ip) == assigned;
+        if let Some(slot) = index(ip) {
+            mask |= 1 << slot;
+        }
     }
     // The welcome must list the address it assigns.
     if !listed {
         return None;
+    }
+    #[cfg(any(test, target_os = "switch"))]
+    for _ in mask.count_ones()..u32::from(n) {
+        crate::net_state::widened(crate::net_state::Wide::Seat);
     }
     Some((assigned, mask))
 }

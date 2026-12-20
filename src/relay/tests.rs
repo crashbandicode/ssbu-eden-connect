@@ -240,6 +240,9 @@ fn a_roster_member_or_sender_outside_the_slot_table_is_admitted() {
     assert!(roster(&welcome[..len], Some(nonce)).is_none());
     let len = write_roster(&mut welcome, Some((nonce, far)), [(HOST, &host), (far, &other)].into_iter()).unwrap();
     assert_eq!(roster(&welcome[..len], Some(nonce)), Some((Some(far), 1)));
+    // A wide roster still has to identify each member uniquely.
+    let len = write_roster(&mut welcome, Some((nonce, far)), [(far, &host), (far, &other)].into_iter()).unwrap();
+    assert!(roster(&welcome[..len], Some(nonce)).is_none());
 
     // A guest takes DATA from any sender its own server relays, but not its own address
     // and not a datagram for another seat.

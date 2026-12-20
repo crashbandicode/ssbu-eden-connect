@@ -36,21 +36,21 @@ Scan, Connect and CreateNetwork first initialize a completion cell in an exclusi
 
 ## Networking record in `events.log`
 
-A session played by hand leaves SSC's networking decisions in `sd:/ultimate/smash-switch-connect/events.log`. The room worker writes them; no game hook does. Lines hold classes, counts, kinds, codes and milliseconds only: no address, port, code, id, name, token or rating. The file is capped at 256 KiB and starts over when the next line would cross that; a line is at most 512 bytes.
+A session played by hand leaves SSC's networking decisions in `sd:/ultimate/smash-switch-connect/events.log`. The room worker writes them; no game hook does. The worker records classes, counts, kinds and durations only. It records no address, port, code, id, name, token or rating. The file is capped at 256 KiB and starts over when the next line would cross that; a line is at most 512 bytes.
 
 | Line | Meaning |
 |---|---|
-| `net visit=… service=… route=…` | The visit decision, the selected service and its route changed. |
+| `net visit=… service=… route=…` | The visit decision, selected service or route changed. File-defined rows appear as `file`. |
 | `net cause=…`, `net closed kind=…`, `net lease end reason=…` | Why a visit failed, the error kind that closed it, and why the relay lease reader ended. |
 | `net park=…`, `net worker=… removed=…`, `net peers=…` | Park of the previous service, the title's network worker, the relay's announced peers. |
 | `net first out after_ms=…`, `net first in after_ms=…` | First game datagram forwarded to the relay and first one handed to the game on this link. |
 | `net link live …` / `net link end …` | Every 5 s while counts move, and once at the end: `out`, `in`, retries, `out.drop[…]`, `in.drop[…]`, `in.miss[frame,scope]`, `in.full[…]` and `hook.errno[…]` since the link began. |
 | `net admitted outside[…]` | Peers or hosts admitted that an address rule refused before 2026-12-20, by rule. At most one line in 5 s. |
 | `room open role=… members=…`, `room members=…` | An Eden room (host or guest) or relay room was joined; its member count changed. |
-| `room member left n=… code=…`, `room join declined n=… code=…` | Host only: the transport's disconnect code, and the reply code of a refused join. |
+| `room member left n=… disconnect=…`, `room join declined n=… reason=…` | The host records a disconnect class and a fixed refusal reason. |
 | `room first out kind=5 after_ms=…` (also `in`, and `kind=6`) | First game datagram (5) and first Local Wireless message (6) each way. A relay room counts its data as kind 5. |
-| `room link live …` / `room link end … members=… code=…` | Every 5 s while counts move, and at the end: `out5 in5 out6 in6`, `loss[…]`, `host[…]`; `code` is the transport's code when the host disconnected a guest. |
-| `room route src=… dst=… bcast=… kind=… size=… result=…` | Host only, the first eight of a room: a datagram for a broadcast address without the flag, for an address no member holds, with a sender address that is not the member's, or whose send failed. `src` is `host`, `guestN` or `unseated`; `dst` is `host`, `member`, `subnet_broadcast`, `limited_broadcast`, `other` or `flagged`. The counters lines carry the totals in `host[…]`. |
-| `ldn first <call> epoch=… value=…` | First of each Local Wireless call or transfer in a room, with its result code or count. |
+| `room link live …` / `room link end … members=… disconnect=…` | Every 5 s while counts move and at the end. The counters cover `out5 in5 out6 in6`, `loss[…]` and `host[…]`. The disconnect class is `none`, `zero` or `nonzero`. |
+| `room route src=… dst=… bcast=… kind=… size=… result=…` | Host only, the first eight of a room: a datagram for a broadcast address without the flag, for an address no member holds, with a sender address that is not the member's, or whose send failed. `src` is `host`, `guest` or `unseated`; `dst` is `host`, `member`, `subnet_broadcast`, `limited_broadcast`, `other` or `flagged`. The counters lines carry the totals in `host[…]`. |
+| `ldn first <call>` | First occurrence in a room. Only byte counts, elapsed milliseconds and invalid-record counts have numeric details. |
 
-Not recorded, because SSC does not parse them: the Quickplay pairing verdict (it is inside the game's own stream to the service), the game's own disconnect or result code for Online, and any comparison of mods between two players (the service compares; a refusal shows as `visit_refused reason=6`). The transport does not tell a peer timeout from a peer's own disconnect; both give `code`.
+Not recorded, because SSC does not parse them: the Quickplay pairing verdict (it is inside the game's own stream to the service), the game's own disconnect or result code for Online, and any comparison of mods between two players (the service compares; a refusal shows as `visit_refused reason=6`). The transport does not tell a peer timeout from a peer's own disconnect. SSC records only the class of the transport word.

@@ -39,17 +39,17 @@ impl<S> NativeRelay<S> {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let n = super::super::data(route, payload, scratch).ok_or(io::ErrorKind::InvalidInput)?;
-        // DATA carries the inner destination as four plain bytes, so a broadcast is carried
-        // like any other address and the relay fans it out.
-        #[cfg(any(test, target_os = "switch"))]
-        if route.broadcast || !in_net(*route.to.ip()) {
-            crate::net_state::widened(crate::net_state::Wide::Send);
-        }
         if self.admission.as_ref().is_some_and(|admission| {
             admission.through_ms.load(std::sync::atomic::Ordering::Acquire) == 0
         }) {
             self.retire();
             return Err(io::ErrorKind::NotConnected.into());
+        }
+        // DATA carries the inner destination as four plain bytes, so a broadcast is carried
+        // like any other address and the relay fans it out.
+        #[cfg(any(test, target_os = "switch"))]
+        if route.broadcast || !in_net(*route.to.ip()) {
+            crate::net_state::widened(crate::net_state::Wide::Send);
         }
         let result = send(endpoint, &scratch[..n]);
         if result.is_err() && self.admission.is_some() {

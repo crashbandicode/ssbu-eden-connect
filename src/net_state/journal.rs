@@ -102,7 +102,12 @@ impl Journal {
         if (now.visit, now.visit_gen, now.route) != (then.visit, then.visit_gen, then.route)
             || now.service != then.service
         {
-            let service = if now.service.is_empty() { "none" } else { now.service };
+            // The Bridge names configured rows. Never copy their user-supplied text to either log.
+            let service = match now.service {
+                "" | "none" => "none",
+                name @ ("nintendo" | "eden-nso" | "opensmash-mock" | "opensmash-official") => name,
+                _ => "file",
+            };
             let _ = write!(out, "net visit={} service={service} route={}", now.visit.name(), now.route.name());
             line(out.text());
             out = Line::new();

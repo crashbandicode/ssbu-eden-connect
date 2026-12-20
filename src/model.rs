@@ -11,8 +11,8 @@ pub fn fake_ip(ip: [u8;4]) -> bool {
 fn usable_assignment(ip: [u8;4]) -> bool {
     matches!(ip, [1..=126 | 128..=223, _, _, 1..=254])
 }
-pub fn directed_broadcast(ip:[u8;4], destination:[u8;4]) -> bool {
-    if crate::relay::relay_address(ip.into()) {crate::relay::is_broadcast(destination.into())} else {destination == [ip[0],ip[1],ip[2],255]}
+pub fn directed_broadcast(ip:[u8;4], destination:[u8;4], relay:bool) -> bool {
+    if relay {crate::relay::is_broadcast(destination.into())} else {destination == [ip[0],ip[1],ip[2],255]}
 }
 pub const SUPPORTED_VERSION: &str = "13.0.5";
 /// Eden's guest BSD service translates Network::Errno::AGAIN to 11; physical BSD uses 35.
@@ -186,9 +186,9 @@ mod tests {
         for ip in [[192,168,1,0],[192,168,1,255],[0,1,2,3],[127,0,0,1],[224,0,0,5],[255,255,255,255]] {
             let mut p=vec![2];p.extend(ip);assert_eq!(reply(&p),Some(Reply::End("invalid_assignment")));
         }
-        assert!(directed_broadcast([10,0,1,1],[10,0,1,255]));
-        assert!(directed_broadcast([192,168,1,2],[192,168,1,255]));
-        assert!(!directed_broadcast([192,168,1,2],[192,168,255,255]));
+        assert!(directed_broadcast([10,0,1,1],[10,0,1,255],false));
+        assert!(directed_broadcast([192,168,1,2],[192,168,1,255],false));
+        assert!(!directed_broadcast([192,168,1,2],[192,168,255,255],false));
     }
     #[test] fn admission_reply_order() {
         let mut roster=vec![3]; roster.extend([0;8]); roster.extend(8u32.to_be_bytes()); roster.extend([0;2+8+4]);

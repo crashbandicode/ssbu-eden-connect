@@ -440,9 +440,7 @@ unsafe fn send_guest(
     // Any peer the private relay hands over is reached (operator order 2026-12-20, coordinator
     // Ruling 502): the datagram only goes to the loopback forwarder, which sends it to the
     // relay endpoint that admitted this visit and never anywhere else.
-    if !crate::relay::relay_address(*to.ip()) {
-        crate::net_state::widened(crate::net_state::Wide::Send);
-    }
+    // Only the forwarder counts an admission, after validating the route.
     if owner.port == 0 {
         let Some(port) = (unsafe { bind_loopback(bind, fd, 0) }) else {
             return -1;

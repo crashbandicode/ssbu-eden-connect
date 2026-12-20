@@ -248,7 +248,7 @@ pub(super) fn install() -> Result<(), &'static str> {
     let orig = std::array::from_fn::<_, COUNT, _>(|i| {
         let site=imports::site(i);
         if !imports::callers(i,base){event(&format!("guard caller import={:?}",site.symbol));return None;}
-        imports::qualify(site).map_err(|why| super::log_only(&format!("guard import={:?} plt={:#x} slot={:#x} main={base:#x} {why:x?}",site.symbol,site.plt,site.slot))).ok()
+        imports::qualify(site).map_err(|_| super::log_only(&format!("guard import={:?} mismatch",site.symbol))).ok()
     });
     if !imports::all_qualified(&orig.map(|v|v.is_some())) { return Err("unavailable: guard"); }
     let funcs: [unsafe extern "C" fn(); COUNT] = [
@@ -428,10 +428,10 @@ unsafe extern "C" fn dispatch(i: usize, args: *const usize) -> Outcome {
         } ,
         5=>actions::net(epoch).and_then(|net|unsafe{output(get(0),net)}).err().unwrap_or(0),
         7 => {
-            let assigned=ADMISSION.session().filter(|(id,_)|u64::from(id.get())==epoch);
+            let assigned=ADMISSION.transport().filter(|(id,_,_)|u64::from(id.get())==epoch);
             match assigned {
-                Some((_,ip)) if get(0)!=0 && get(1)!=0=>{
-                    let (addr,mask)=crate::control_hooks::ipv4_address(ip);
+                Some((_,ip,relay)) if get(0)!=0 && get(1)!=0=>{
+                    let (addr,mask)=crate::control_hooks::ipv4_address(ip,relay);
                     unsafe {output(get(0),addr).and_then(|_|output(get(1),mask))}.err().unwrap_or(0)
                 }
                 _=>BAD_STATE

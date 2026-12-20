@@ -466,6 +466,10 @@ impl Directory {
                     || !packet[8..12].iter().rev().eq(&net[0x68..0x6c]) {
                     return false;
                 }
+                #[cfg(any(test, target_os = "switch"))]
+                if packet[8..10] != [10, 13] {
+                    crate::net_state::widened(crate::net_state::Wide::Host);
+                }
                 self.entries.push(*net);
                 if self.announced == Some(self.entries.len() as u8) { self.pending = None; }
                 true

@@ -26,8 +26,13 @@ impl RoomRow {
             return None;
         }
         // A room's host may sit in any range (operator order 2026-12-20, coordinator Ruling 502).
+        let host = Ipv4Addr::from(get::<4>(packet, 8)?);
+        #[cfg(any(test, target_os = "switch"))]
+        if !super::relay_address(host) {
+            crate::net_state::widened(crate::net_state::Wide::Host);
+        }
         Some(Self {
-            host: Ipv4Addr::from(get::<4>(packet, 8)?),
+            host,
             name: packet[15..47].try_into().unwrap(),
             players: packet[12],
             capacity: packet[13],
@@ -223,7 +228,13 @@ impl Pairing {
                         let role = match packet[9] {
                             1 => NativeAction::Create,
                             // The matched host in any range (Ruling 502).
-                            2 => NativeAction::Prefer(host),
+                            2 => {
+                                #[cfg(any(test, target_os = "switch"))]
+                                if !super::relay_address(host) {
+                                    crate::net_state::widened(crate::net_state::Wide::Host);
+                                }
+                                NativeAction::Prefer(host)
+                            }
                             _ => return,
                         };
                         MatchStatus::Matched {

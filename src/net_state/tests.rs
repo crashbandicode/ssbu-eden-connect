@@ -424,7 +424,7 @@ fn the_names_in_the_code_are_exactly_the_names_in_the_doc() {
 }
 
 fn relay(now_ms: u64) -> Live {
-    Live { service: "opensmash", route: Route::Relay, park: Park::None, now_ms }
+    Live { service: "opensmash-official", route: Route::Relay, park: Park::None, now_ms }
 }
 
 fn journal_lines(journal: &mut Journal, taps: &Taps, live: Live) -> Vec<String> {
@@ -440,7 +440,7 @@ fn the_journal_writes_each_changed_decision_once_and_nothing_for_an_unchanged_tu
     assert!(journal_lines(&mut journal, &taps, relay(0)).is_empty());
     assert!(journal_lines(&mut journal, &taps, relay(10)).is_empty());
     taps.visit(Visit::Requested);
-    assert_eq!(journal_lines(&mut journal, &taps, relay(20)), ["net visit=requested service=opensmash route=relay"]);
+    assert_eq!(journal_lines(&mut journal, &taps, relay(20)), ["net visit=requested service=opensmash-official route=relay"]);
     taps.cause(Some(Cause::Busy));
     assert_eq!(journal_lines(&mut journal, &taps, relay(30)), ["net cause=busy"]);
     taps.closed(ErrorKind::TimedOut);
@@ -473,7 +473,7 @@ fn a_peer_link_writes_its_first_datagram_each_way_then_counters_every_period_and
     let (mut journal, taps) = (Journal::default(), Taps::new());
     assert!(journal_lines(&mut journal, &taps, relay(0)).is_empty());
     taps.visit(Visit::Admitted);
-    assert_eq!(journal_lines(&mut journal, &taps, relay(500)), ["net visit=admitted service=opensmash route=relay"]);
+    assert_eq!(journal_lines(&mut journal, &taps, relay(500)), ["net visit=admitted service=opensmash-official route=relay"]);
     // The official relay announces no roster: the first datagram starts the link.
     taps.forwarded(Offer::Delivered);
     assert_eq!(journal_lines(&mut journal, &taps, relay(1_000)), ["net first out after_ms=0"]);
@@ -494,7 +494,7 @@ fn a_peer_link_writes_its_first_datagram_each_way_then_counters_every_period_and
     assert!(journal_lines(&mut journal, &taps, relay(1_000 + 2 * journal::COUNTERS_MS)).is_empty());
     taps.visit(Visit::Closed);
     assert_eq!(journal_lines(&mut journal, &taps, relay(12_000)), [
-        "net visit=closed service=opensmash route=relay",
+        "net visit=closed service=opensmash-official route=relay",
         "net link end s=11 out=1 out.retry=0 in=1 in.retry=0 send_error=1 kind=would_block \
          out.drop[denied=1] in.drop[inactive=1] in.miss[frame=1] in.full[large=1] hook.errno[13=1]",
     ]);
@@ -502,7 +502,7 @@ fn a_peer_link_writes_its_first_datagram_each_way_then_counters_every_period_and
     taps.visit(Visit::Entered);
     taps.peers(1);
     assert_eq!(journal_lines(&mut journal, &taps, relay(20_000)),
-               ["net visit=entered service=opensmash route=relay", "net peers=1"]);
+               ["net visit=entered service=opensmash-official route=relay", "net peers=1"]);
     // A visit on the title's own stack has no link.
     taps.forwarded(Offer::Retry);
     let native = Live { now_ms: 21_000, ..live() };
@@ -587,4 +587,13 @@ fn the_block_registers_under_its_own_name_and_schema() {
     let api = Api { header, register: Some(register), publish: Some(publish_block), event: Some(publish_block) };
     let registered = Registered::register(&api, NAME, SCHEMA_ID, VERSION).unwrap();
     assert!(registered.send(b"x"));
+}
+
+#[test]
+fn file_service_token_never_goes_to_the_journal() {
+    let (mut journal, taps) = (Journal::default(), Taps::new());
+    assert!(journal_lines(&mut journal, &taps, live()).is_empty());
+    taps.visit(Visit::Requested);
+    let file = Live { service: "fixture-alias", ..relay(10) };
+    assert_eq!(journal_lines(&mut journal, &taps, file), ["net visit=requested service=file route=relay"]);
 }

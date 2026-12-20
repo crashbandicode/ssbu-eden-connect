@@ -88,6 +88,10 @@ fn normal_io() -> bool {
 static UDP_SENT:AtomicU64=AtomicU64::new(0);
 // Local Wireless messages (room kind 6) queued to the room, for the room's events.log counters.
 static LDN_SENT:AtomicU64=AtomicU64::new(0);
+// Called by the worker for both ordinary sends and immediate ENet replies.
+pub(crate) fn room_queued(wire: &[u8]) {
+    if wire.first() == Some(&6) { LDN_SENT.fetch_add(1,Relaxed); }
+}
 static UDP_RECEIVED:AtomicU64=AtomicU64::new(0);
 struct BoundUdp(i32, Option<crate::relay::park_transport::ManagedSocket<'static>>);
 struct Udp(std::sync::Arc<BoundUdp>, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>);
@@ -302,8 +306,8 @@ impl Socket for Udp {
 
 // `event` writes the Skyline log and appends the line to events.log on the card. Call it only
 // from the install entry or SSC's own threads, never from a game hook or game thread, and only
-// for lines with no name, address, peer port or code that fire about once a second at most.
-// Anything else uses `log_only`.
+// for fixed classes and counts. A transition can emit several lines in one worker turn.
+// High-rate observations use counters. The same privacy rules apply to `log_only`.
 fn event(msg: &str) {
     skyline::logging::log(msg);
     event_log::append(msg);
@@ -361,12 +365,12 @@ impl Session {
                 let rc=unsafe {close_udp(fd)};
                 let (acknowledged,unacknowledged)=socket.2.as_ref().unwrap().counts();
                 drop(session);
-                event(&format!("room_socket_closed rc={rc} acknowledged={acknowledged} unacknowledged={unacknowledged}"));
+                event(&format!("room_socket_closed ok={} acknowledged={acknowledged} unacknowledged={unacknowledged}",rc==0));
             });
     }
     fn send_room(&mut self, wire:&[u8])->bool {
         let queued=match self {Self::OfficialEntry { .. }|Self::AccountVisit { .. }=>true, /* empty virtual room: no recipients */ Self::Private(p)=>if wire.starts_with(b"SN"){p.data(wire)}else{p.control(wire)},Self::Guest(c,_)=>c.send_room(wire),Self::Host(s,_)=>s.send_room(wire)};
-        if queued && wire.first()==Some(&6) { LDN_SENT.fetch_add(1,Relaxed); }
+        if queued { room_queued(wire); }
         queued
     }
     fn backlog(&self)->(usize,usize){match self{Self::OfficialEntry { .. }|Self::AccountVisit { .. }|Self::Private(_)=>(0,0),Self::Guest(c,_)=>c.budget.stats(),Self::Host(s,_)=>s.budget.stats()}}
@@ -546,7 +550,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if idle_report.is_none_or(|(previous,at)|previous!=visit || Instant::now()>=at) {
                 let sent=UDP_SENT.load(Relaxed);
                 let received=UDP_RECEIVED.load(Relaxed);
-                log_only(&format!("transport_idle virtual_visit={visit} udp_sent_total={sent} udp_received_total={received}"));
+                log_only(&format!("transport_idle virtual_visit={} udp_sent_total={sent} udp_received_total={received}",visit!=0));
                 idle_report=Some((visit,Instant::now()+Duration::from_secs(10)));
             }
         } else {idle_report=None;}
@@ -562,6 +566,11 @@ extern "C" fn worker(_: *mut libc::c_void) {
         }
         if let Some(c) = &mut session {
             let prev = if std::mem::take(&mut new_host) { State::Connecting } else { c.state() };
+            if !matches!(prev, State::Joined(_)) {
+                counts = [0;2];
+                LDN_SENT.store(0, Relaxed);
+                ldn_received = 0;
+            }
             let mut failure=None;
             if let Err(e)=game::service(c,&mut actions,&mut native_exit){failure=Some(e);}
             if matches!(prev,State::Joined(_)) && ADMISSION.epoch()==0{failure=Some("control_error");}
@@ -580,7 +589,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     // A hosted room hands its own game only what its routing chose for it, and a
                     // broadcast address reaches a seat without the flag too (coordinator Ruling 508).
                     let (mine,to)=(ADMISSION.assigned(),route.to.ip().octets());
-                    let named=mine==Some(to) || hosting || to==[255;4] || mine.is_some_and(|ip|model::directed_broadcast(ip,to));
+                    let named=mine==Some(to) || hosting || to==[255;4] || mine.is_some_and(|ip|model::directed_broadcast(ip,to,private));
                     if (route.broadcast && options&crate::socket_book::BROADCAST==0)
                         || (!route.broadcast && !named){losses[1]+=1;rejects[3]+=1;return None;}
                     // A sender the game's network record does not list is admitted and counted, not
@@ -628,7 +637,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 }
                 if failure.is_none() && counts[0] != before { c.flush(); }
             }
-            let (peak,refusals)=c.backlog();
+            let (peak,reliable_refusals)=c.backlog();
             if Instant::now()>=report_at || failure.is_some(){
                 report_at=Instant::now()+Duration::from_secs(10);
                 let (allocations,heap_peak)=heap::reading();
@@ -637,18 +646,17 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     log_only(&format!("host_delivery failures={} partial={} expired={} rejected={}", d.failures,d.partial,d.expired,d.rejected));
                 }
                 let invalid=game::invalid_records();let retired=game::actions::purged();let pool_refusals=OUTBOX.get().unwrap().refused.load(std::sync::atomic::Ordering::Relaxed);let publication_retries=ADMISSION.exhausted.load(std::sync::atomic::Ordering::Relaxed);
-                log_only(&format!("metrics epoch={epoch} rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_refusals={refusals} pre_network={} rejected={} ingress_full={} outbound_stale={} ingress_purged={} invalid_ldn={invalid} outbox_refusals={pool_refusals} retired_actions={retired} publication_exhausted={publication_retries}",losses[0],losses[1],losses[2],losses[3],ingress.purged));
+                log_only(&format!("metrics rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_refusals={reliable_refusals} pre_network={} rejected={} ingress_full={} outbound_stale={} ingress_purged={} invalid_ldn={invalid} outbox_refusals={pool_refusals} retired_actions={retired} publication_exhausted={publication_retries}",losses[0],losses[1],losses[2],losses[3],ingress.purged));
             }
-            if failure.is_some() {event(&format!("room_failure reliable_peak_charge={peak} reliable_refusals={refusals}"));}
+            if failure.is_some() {event(&format!("room_failure reliable_peak_charge={peak} reliable_refusals={reliable_refusals}"));}
             let state=failure.map_or_else(||c.state(),State::End);
             if state != prev {
                 match state {
                     State::Joined(ip) => {
                         if let Some(id) = epoch.checked_add(1).and_then(NonZeroU32::new) {
                             epoch = id.get();
-                            counts = [0;2];
                             game::admit(id, ip.octets(), Notice::new(id));
-                            if ADMISSION.admit(id, ip.octets()) {
+                            if ADMISSION.admit(id, ip.octets(), private) {
                                 game::activate(id);
                                 editor::release_native();
                                 match c {
@@ -657,16 +665,16 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                     Session::Private(p)=>{
                                         if p.room.region().is_some(){event("official relay admitted");}
                                         else if let Some(to)=p.room.server(){remember(|last|last.private_join=Some(to));event("private relay joined");}
-                                        else{remember(|last|last.private_port=p.port);log_only(&format!("private relay hosting port={}",p.port));}
+                                        else{remember(|last|last.private_port=p.port);log_only("private relay hosting");}
                                     }
                                     Session::Guest(client,to)=>{
-                                        log_only(&format!("joined nick={nick} fake_ip={ip} members={}",client.roster.members));
+                                        log_only(&format!("joined members={}",client.roster.members));
                                         remember(|last| {last.join = Some(*to);last.join_profile=profile;});
                                     }
                                     Session::Host(server,port)=>{
                                         server.socket_mut().3 = public_address::Probe::new();
                                         remember(|last| {last.host_port = *port;last.host_profile=profile;last.host_seats=server.seats();});
-                                        log_only(&format!("hosting port={port} nick={nick} fake_ip={ip} members=1"));
+                                        log_only("hosting members=1");
                                     }
                                 }
                             } else {
@@ -681,7 +689,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     _ => (),
                 }
             }
-            // The room's record on the card (coordinator Ruling 501): counts and codes only.
+            // The room's record on the card (coordinator Ruling 501): counts and classes only.
             if matches!(prev,State::Joined(_)) || matches!(state,State::Joined(_)) {
                 let mut room=event_log::RoomCounts {
                     role:"relay", epoch,
@@ -739,13 +747,12 @@ extern "C" fn worker(_: *mut libc::c_void) {
         if session.is_some() && native_exit.should_leave(epoch.into(),dashboard::list_tick(),official) {
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host);
         }
-        MARKS.drain(&mut seen, |epoch, verb, value| {
+        MARKS.drain(&mut seen, |_, verb, value| {
+            let observed = verb.observation(value);
             let (other, peak) = heap::reading();
             let (reliable_peak_charge,reliable_refusals)=session.as_ref().map_or((0,0),Session::backlog);
-            log_only(&format!("station reliable_peak_charge={reliable_peak_charge} reliable_refusals={reliable_refusals} epoch={epoch} observed={verb:?} value={value} proxy_tx_queued={} proxy_rx={} heap_allocations={other} rust_heap_peak_bytes={peak}",counts[0],counts[1]));
-            // The first of each Local Wireless call and transfer of a room, with its result code
-            // or count: at most one line for each verb in a room (coordinator Ruling 501).
-            event_log::append(&format!("ldn first {verb:?} epoch={epoch} value={value}"));
+            log_only(&format!("station reliable_peak_charge={reliable_peak_charge} reliable_refusals={reliable_refusals} observed={observed} proxy_tx_queued={} proxy_rx={} heap_allocations={other} rust_heap_peak_bytes={peak}",counts[0],counts[1]));
+            event_log::append(&format!("ldn first {observed}"));
         });
         std::thread::sleep(Duration::from_millis(
             crate::outbox::forward_period_ms(session.is_some(), editor.forwarding()),

@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 #[test]
 fn terminal_room_with_queued_work_never_reappears() {
     let views=Store::new();
-    views.admit(NonZeroU32::MIN,[192,168,1,1]);
+    views.admit(NonZeroU32::MIN,[192,168,1,1],false);
     let (queue,mut worker)=action_queue::channel();
     let slot=queue.reserve(22).unwrap();
     let seq=views.change(1,|v|{
@@ -13,7 +13,7 @@ fn terminal_room_with_queued_work_never_reappears() {
         Ok(v.issued)
     }).unwrap();
     // The worker lost its transport while the producer was preempted.
-    views.retire();views.admit(NonZeroU32::new(2).unwrap(),[192,168,1,2]);
+    views.retire();views.admit(NonZeroU32::new(2).unwrap(),[192,168,1,2],false);
     slot.publish(1,seq,22);
     assert_eq!(worker.take(2),Some((true,22)));
     assert!(views.get(1).is_none());
@@ -23,7 +23,7 @@ fn terminal_room_with_queued_work_never_reappears() {
 
 #[test]
 fn failed_apply_ends_session_independently_of_newer_actions() {
-    let views=Store::new();views.admit(NonZeroU32::MIN,[192,168,1,1]);
+    let views=Store::new();views.admit(NonZeroU32::MIN,[192,168,1,1],false);
     let (queue,mut worker)=action_queue::channel();
     for (seq,index) in [(1,0),(2,22)]{
         let slot=queue.reserve(index).unwrap();
@@ -51,7 +51,7 @@ fn closes_and_finalize_remain_admissible_after_fifo_fills() {
 
 #[test]
 fn network_and_epoch_share_the_state_commit(){
-    let views=Store::new();views.admit(NonZeroU32::MIN,[192,168,1,1]);
+    let views=Store::new();views.admit(NonZeroU32::MIN,[192,168,1,1],false);
     std::thread::scope(|scope|{
         scope.spawn(||{for n in 1..200u8{
             views.change(1,|v|{v.state=State::Created;v.network.fill(n);Ok(())}).unwrap();

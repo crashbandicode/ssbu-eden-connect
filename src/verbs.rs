@@ -17,6 +17,19 @@ verbs!(InvalidRecord, ConnectQueued, ConnectQueueFailed, SyncAccepted, SyncRejec
        GetState, Restrict, AttachEvent, GetNetworkInfo, GetDisconnectReason,
        GetIpv4Address, OpenStation, CloseStation, Scan, GetNetworkConfig, GetSecurityParameter);
 
+impl Verb {
+    /// Worker only. Keep size, count and timing measurements. Other values can be
+    /// native handles, result words or internal diagnostic codes.
+    pub fn observation(self, value: u32) -> String {
+        match self {
+            Self::SendQueued | Self::RecvOk => format!("{self:?} bytes={value}"),
+            Self::InvalidRecord => format!("{self:?} count={value}"),
+            Self::ConnectElapsedMs => format!("{self:?} elapsed_ms={value}"),
+            _ => format!("{self:?}"),
+        }
+    }
+}
+
 pub struct Marks([AtomicU64; ALL.len()]);
 impl Marks {
     pub const fn new() -> Self { Self([const { AtomicU64::new(0) }; ALL.len()]) }
@@ -47,6 +60,12 @@ impl Marks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn station_values_are_allowlisted() {
+        assert_eq!(Verb::SocketTagged.observation(42), "SocketTagged");
+        assert_eq!(Verb::ConnectFailed.observation(42), "ConnectFailed");
+        assert_eq!(Verb::SendQueued.observation(42), "SendQueued bytes=42");
+    }
     #[test]
     fn stale_epochs_and_repeated_outcomes_do_not_relog() {
         let marks = Marks::new(); let mut seen = marks.cursor();

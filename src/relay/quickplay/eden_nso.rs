@@ -210,6 +210,12 @@ impl Routes {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         }
+        #[cfg(any(test, target_os = "switch"))]
+        for entry in &entries {
+            if !entry.listener.ip().is_private() {
+                crate::net_state::widened(crate::net_state::Wide::Host);
+            }
+        }
         Ok(Self {
             leaf_digest: None,
             owner,

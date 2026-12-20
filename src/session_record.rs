@@ -12,6 +12,9 @@ pub const ATTEMPTS:usize=8;
 pub struct View {
     pub epoch:u32,
     pub ip:Ip,
+    // Direct rooms can assign addresses inside the relay prefix. Publish the
+    // actual transport with the address under the same generation.
+    pub relay:bool,
     pub state:State,
     pub network:Network,
     pub issued:u64,
@@ -19,7 +22,7 @@ pub struct View {
     pub advert_at:u64,
 }
 impl View {
-    const EMPTY:Self=Self{epoch:0,ip:[0;4],state:State::None,network:[0;0x480],issued:0,state_at:0,advert_at:0};
+    const EMPTY:Self=Self{epoch:0,ip:[0;4],relay:false,state:State::None,network:[0;0x480],issued:0,state_at:0,advert_at:0};
 }
 struct Bank {pins:AtomicU32, data:UnsafeCell<View>}
 // A writer owns WRITER exclusively. A reader pins and validates the version
@@ -65,10 +68,10 @@ impl Store {
     }
     pub fn retire(&self){self.active.store(0,SeqCst);}
     /// Single room worker. A new epoch is visible only after its data is complete.
-    pub fn admit(&self,epoch:NonZeroU32,ip:Ip)->bool {
+    pub fn admit(&self,epoch:NonZeroU32,ip:Ip,relay:bool)->bool {
         self.retire();
         for _ in 0..ATTEMPTS {
-            if self.replace(self.head.load(SeqCst),View{epoch:epoch.get(),ip,..View::EMPTY}) {
+            if self.replace(self.head.load(SeqCst),View{epoch:epoch.get(),ip,relay,..View::EMPTY}) {
                 self.active.store(epoch.get(),SeqCst);return true;
             }
         }
@@ -86,9 +89,12 @@ impl Store {
     pub fn get(&self,epoch:u64)->Option<View>{self.select(epoch,|v|*v)}
     pub fn state(&self,epoch:u64)->State{self.select(epoch,|v|v.state).unwrap_or(State::None)}
     pub fn epoch(&self)->u32{self.active.load(SeqCst)}
-    pub fn session(&self)->Option<(NonZeroU32,Ip)>{
+    pub fn transport(&self)->Option<(NonZeroU32,Ip,bool)>{
         let e=NonZeroU32::new(self.active.load(SeqCst))?;
-        self.select(e.get().into(),|v|(e,v.ip))
+        self.select(e.get().into(),|v|(e,v.ip,v.relay))
+    }
+    pub fn session(&self)->Option<(NonZeroU32,Ip)>{
+        self.transport().map(|(id,ip,_)|(id,ip))
     }
     pub fn assigned(&self)->Option<Ip>{self.session().map(|(_,ip)|ip)}
     pub fn change<R>(&self,epoch:u64,mut edit:impl FnMut(&mut View)->Result<R,u32>)->Result<R,u32>{

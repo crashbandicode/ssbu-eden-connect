@@ -140,7 +140,13 @@ fn select_settings<S, R: Read>(
     if mode() != OnlineMode::Internal(visit) {
         return Err(io::ErrorKind::Interrupted.into());
     }
+    #[cfg(any(test, target_os = "switch"))]
+    let outside = !service.endpoint.ip().is_private();
     let mut relay = service.admit(visit, nonce, nick, &vector)?;
+    #[cfg(any(test, target_os = "switch"))]
+    if outside {
+        crate::net_state::widened(crate::net_state::Wide::Host);
+    }
     relay.identity = identity;
     Ok(relay)
 }

@@ -72,9 +72,9 @@ pub struct RouteNote {
 impl RouteNote {
     pub fn line(&self) -> String {
         let source = match self.source {
-            None => "unseated".to_owned(),
-            Some(0) => "host".to_owned(),
-            Some(seat) => format!("guest{seat}"),
+            None => "unseated",
+            Some(0) => "host",
+            Some(_) => "guest",
         };
         let destination = match self.destination {
             Destination::Flagged => "flagged",
@@ -301,7 +301,7 @@ impl<S: Socket> Server<S> {
             if member.peer.is_none() { Destination::Host } else { Destination::Member }
         } else if to == [255; 4] {
             Destination::LimitedBroadcast
-        } else if crate::model::directed_broadcast(from, to) {
+        } else if crate::model::directed_broadcast(from, to, false) {
             Destination::SubnetBroadcast
         } else {
             Destination::Other
@@ -429,7 +429,9 @@ impl<S: Socket> Server<S> {
                                     receive(packet.data(), &mut out).and_then(|n| out.get(..n))
                                 {
                                     if !running() { break; }
-                                    self.send_room(w);
+                                    let _queued = self.send_room(w);
+                                    #[cfg(target_os = "switch")]
+                                    if _queued { crate::runtime::room_queued(w); }
                                 }
                         }
                         _ => (),
@@ -578,12 +580,12 @@ mod tests {
         assert_eq!(server.delivery.failures, 1);
         let lines: Vec<String> = server.delivery.notes.iter().map(RouteNote::line).collect();
         assert_eq!(lines, [
-            "room route src=guest1 dst=subnet_broadcast bcast=0 kind=6 size=15 result=sent",
-            "room route src=guest1 dst=limited_broadcast bcast=0 kind=6 size=15 result=sent",
-            "room route src=guest1 dst=other bcast=0 kind=6 size=15 result=host_only",
-            "room route src=guest1 dst=other bcast=0 kind=6 size=15 result=host_only",
+            "room route src=guest dst=subnet_broadcast bcast=0 kind=6 size=15 result=sent",
+            "room route src=guest dst=limited_broadcast bcast=0 kind=6 size=15 result=sent",
+            "room route src=guest dst=other bcast=0 kind=6 size=15 result=host_only",
+            "room route src=guest dst=other bcast=0 kind=6 size=15 result=host_only",
             "room route src=host dst=other bcast=0 kind=6 size=15 result=not_sent",
-            "room route src=guest1 dst=host bcast=0 kind=6 size=15 result=spoofed",
+            "room route src=guest dst=host bcast=0 kind=6 size=15 result=spoofed",
             "room route src=unseated dst=host bcast=0 kind=6 size=15 result=spoofed",
             "room route src=host dst=member bcast=0 kind=6 size=15 result=send_failed",
         ]);
