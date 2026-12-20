@@ -205,8 +205,16 @@ impl Taps {
         self.password.store(password.pack(), Relaxed);
     }
 
+    /// Editor: the room secret was erased after dispatch.
+    pub fn password_cleared(&self) {
+        self.password.store(Facts::default().pack(), Relaxed);
+    }
+
     /// Editor: a keyboard opened.
-    pub fn keyboard_shown(&self) {
+    pub fn keyboard_shown(&self, typed: Typed) {
+        // The worker publishes between opening the applet and receiving its
+        // result. Do not pair the new count with a previous confirmation.
+        self.kbd.store(typed.code() << 8, Relaxed);
         self.kbd_count.fetch_add(1, Relaxed);
     }
 

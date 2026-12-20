@@ -33,7 +33,7 @@ fn a_full_join_form_fits_and_reports_no_value() {
     t.nav(Page::Join, 2, true);
     let ip = Ipv4Addr::new(203, 0, 113, 254);
     t.fields(Facts::host(Some(ip)), Facts::port(24872), Facts::password(4));
-    t.keyboard_shown();
+    t.keyboard_shown(Typed::Password);
     t.keyboard(Typed::Password, Outcome::Ok);
     t.status(State::Joined, Class::None, Some((2, 4)));
     let text = block(&t.snapshot());
@@ -49,6 +49,12 @@ fn a_full_join_form_fits_and_reports_no_value() {
         assert_eq!(value(&text, key), want, "{key}");
     }
     // No digit group of the address or port appears anywhere.
+    t.password_cleared();
+    let after = block(&t.snapshot());
+    for key in ["form.password.set", "form.password.len", "form.password.valid"] {
+        assert_eq!(value(&after, key), "0");
+    }
+    assert_eq!(value(&after, "form.state"), "joined");
     for secret in ["203", "113", "254", "24872"] {
         assert!(!text.contains(secret), "{secret} leaked");
     }
@@ -175,11 +181,25 @@ fn the_longest_block_fits_its_cap() {
     t.nav(Page::PrivateJoin, 255, true);
     let wide = Facts { set: true, len: 63, valid: true };
     t.fields(wide, wide, wide);
-    for _ in 0..3 { t.keyboard_shown(); }
+    for _ in 0..3 { t.keyboard_shown(Typed::AccountPassword); }
     t.keyboard(Typed::AccountPassword, Outcome::Rejected);
     t.status(State::Connecting, Class::Unreachable, Some((254, 127)));
     let mut s = t.snapshot();
     s.state_gen = u32::MAX;
     s.kbd_count = u32::MAX;
     assert!(block(&s).len() < 600);
+}
+#[test]
+fn opening_another_keyboard_cannot_replay_the_last_success() {
+    let t = Taps::new();
+    t.keyboard_shown(Typed::Host);
+    t.keyboard(Typed::Host, Outcome::Ok);
+    t.keyboard_shown(Typed::Port);
+    let text = block(&t.snapshot());
+    assert_eq!(value(&text, "form.kbd.count"), "2");
+    assert_eq!(value(&text, "form.kbd.field"), "port");
+    assert_eq!(value(&text, "form.kbd.last"), "none");
+    t.keyboard(Typed::Port, Outcome::Rejected);
+    let text = block(&t.snapshot());
+    assert_eq!(value(&text, "form.kbd.last"), "rejected");
 }

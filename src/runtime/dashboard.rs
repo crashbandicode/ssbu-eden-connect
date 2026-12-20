@@ -356,6 +356,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     if ptr(selector,0)!=Some(base+0x523d7f8) || *((ctx+0x1f3) as *const u8)!=1 {
         clear_main_row();
         nav.visible=false;
+        crate::form_state::FORM.nav(Page::Native,0,false);
         if nav.controller==ctx {
             if let Some(p)=root(ctx,selector) {
                 hide_controls(p);
@@ -368,7 +369,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
             drop(nav);return original!()(ctx);
         }
         if nav.page!=Page::Departing && nav.page!=Page::Native {editor::close();}
-        nav.page=Page::Native;nav.controller=0;crate::form_state::FORM.nav(Page::Native,0,false);drop(nav);return original!()(ctx);
+        nav.page=Page::Native;nav.controller=0;drop(nav);return original!()(ctx);
     }
     let Some(root)=root(ctx,selector) else {
         drop(nav);

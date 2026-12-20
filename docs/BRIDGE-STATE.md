@@ -1,9 +1,9 @@
 # Bridge state blocks
 
 SSC publishes three read-only blocks on the optional ssbu-hw-bridge provider
-registry. Without the bridge nothing is published and nothing changes. Both
+registry. Without the bridge nothing is published and nothing changes. All three
 are registered from one lookup of the bridge's table in the first 30 seconds
-of the worker (ssc.form/1 registers in the same lookup). A block is plain text: `key=value` lines. Keys, order and the
+of the worker. A block is plain text: `key=value` lines. Keys, order and the
 fixed value lists below do not change inside a schema version; a reader must
 treat a value outside its list as an error.
 
@@ -168,22 +168,25 @@ Keys:
     port is 1–65535, and when the password is 1–32 bytes.
   - All three are `unknown` until the editor first publishes.
   - On the Host page `host` is SSC's own LAN address, filled in by SSC.
+  - Dispatch clears the room password facts when the editor erases it.
   - On the Solo page `password` is the solo code: `set` only, `len=0`.
 - `form.state`: the room connection, from the worker's status line (list
   below). `refused` means the host or room answered no; `failed` means there
   was no usable answer.
-- `form.state.gen`: goes up by one on every change of the state line,
-  including a member count change.
+- `form.state.gen`: goes up by one on every change of state, refusal class
+  or member count. Changes to private text alone do not advance it.
 - `form.refused.class`: why the last connection ended (list below); `none`
   otherwise.
 - `form.room.members`: `n/capacity` while joined or hosting, else `unknown`.
-- `form.kbd.count`: keyboards opened since boot.
-- `form.kbd.field`: the field the last keyboard was opened for.
+- `form.kbd.count` counts keyboard workers started since boot, including an
+  applet that later fails to open.
+- `form.kbd.field`: the field of the latest keyboard request, including a failed launch.
 - `form.kbd.last`: what it returned.
   - `ok`: the text was stored.
   - `rejected`: the text was refused, for example a host with a character
     other than a digit or period.
-  - `cancel`: the keyboard was closed without text.
+  - `none`: no keyboard yet, or this keyboard has no result yet.
+  - `cancel`: the keyboard closed without text or the visit ended before the result could be stored.
   - `fail`: the keyboard could not be shown.
 
 The Host IP keyboard is the number pad with `.` as its extra key, at most 15

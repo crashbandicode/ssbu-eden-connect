@@ -184,7 +184,7 @@ impl Editor {
         let applet=std::thread::Builder::new().name("eden-keyboard".into())
             .spawn(move || keyboard::show_native(field,&initial));
         match applet {
-            Ok(thread)=>{crate::form_state::FORM.keyboard_shown();self.pending=Some((self.visit,field,thread))},
+            Ok(thread)=>{crate::form_state::FORM.keyboard_shown(field.typed());self.pending=Some((self.visit,field,thread))},
             // restriction: KEYBOARD
             Err(_)=>{crate::form_state::FORM.keyboard(field.typed(),Outcome::Fail);REQUEST.finished(self.visit);self.publish("Keyboard unavailable");}
         }
@@ -193,11 +193,19 @@ impl Editor {
         if !self.pending.as_ref().is_some_and(|p|p.2.is_finished()) { return; }
         let (visit,field,thread)=self.pending.take().unwrap();
         REQUEST.finished(visit);
-        // restriction: KEYBOARD
-        let Ok(result)=thread.join() else {self.publish("Keyboard unavailable");return};
+        let Ok(result)=thread.join() else {
+            crate::form_state::FORM.keyboard(field.typed(), Outcome::Fail);
+            // restriction: KEYBOARD
+            self.publish("Keyboard unavailable");
+            return;
+        };
         match result {
             KeyboardResult::Confirmed(mut value) => {
-                if visit != VISIT.load(Ordering::Acquire) {erase(&mut value);return;}
+                if visit != VISIT.load(Ordering::Acquire) {
+                    erase(&mut value);
+                    crate::form_state::FORM.keyboard(field.typed(), Outcome::Cancel);
+                    return;
+                }
                 let message=match field {
                     // restriction: ENTRY-CHARSET
                     Field::Address if !field.typed().accepts(&value) => "Use digits and periods",
@@ -448,6 +456,7 @@ impl Editor {
                     else if let Some(ip)=self.ip { dispatch(Command::Join(SocketAddrV4::new(ip,self.port),&self.password), self.profile); }
                 }
                 erase(&mut self.password);
+                crate::form_state::FORM.password_cleared();
                 self.submitted=false;
             }
             return;
