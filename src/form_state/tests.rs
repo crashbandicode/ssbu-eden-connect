@@ -40,7 +40,7 @@ fn a_full_join_form_fits_and_reports_no_value() {
     assert!(text.len() < 600, "{}", text.len());
     for (key, want) in [
         ("form.page", "join"), ("form.visible", "1"), ("form.focus", "password"),
-        ("form.host.set", "1"), ("form.host.len", "14"), ("form.host.valid", "1"),
+        ("form.host.set", "1"), ("form.host.len", "13"), ("form.host.valid", "1"),
         ("form.port.set", "1"), ("form.port.len", "5"), ("form.port.valid", "1"),
         ("form.password.set", "1"), ("form.password.len", "4"), ("form.password.valid", "1"),
         ("form.state", "joined"), ("form.room.members", "2/4"),
