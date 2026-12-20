@@ -199,11 +199,13 @@ impl Editor {
             KeyboardResult::Confirmed(mut value) => {
                 if visit != VISIT.load(Ordering::Acquire) {erase(&mut value);return;}
                 let message=match field {
+                    // restriction: ENTRY-CHARSET
                     Field::Address if !field.typed().accepts(&value) => "Use digits and periods",
                     Field::Address => match value.parse() {
                         Ok(ip)=>{self.ip=Some(ip);""},
                         Err(_)=>"Enter an IPv4 address",
                     },
+                    // restriction: ENTRY-CHARSET
                     Field::Port if !field.typed().accepts(&value) => "Use digits",
                     Field::Port => match value.parse::<std::num::NonZeroU16>() {
                         Ok(port)=>{self.port=port.get();""},
