@@ -47,7 +47,7 @@ A session played by hand leaves SSC's networking decisions in `sd:/ultimate/smas
 | `net link live …` / `net link end …` | Every 5 s while counts move, and once at the end: `out`, `in`, retries, `out.drop[…]`, `in.drop[…]`, `in.miss[frame,scope]`, `in.full[…]` and `hook.errno[…]` since the link began. |
 | `net admitted outside[…]` | Peers or hosts admitted that an address rule refused before 2026-12-20, by rule. At most one line in 5 s. |
 | `room open role=… members=…`, `room members=…` | An Eden room (host or guest) or relay room was joined; its member count changed. |
-| `room member left n=… code=…`, `room join refused n=… code=…` | Host only: the transport's disconnect code, and the reply code of a refused join. |
+| `room member left n=… code=…`, `room join declined n=… code=…` | Host only: the transport's disconnect code, and the reply code of a refused join. |
 | `room first out kind=5 after_ms=…` (also `in`, and `kind=6`) | First game datagram (5) and first Local Wireless message (6) each way. A relay room counts its data as kind 5. |
 | `room link live …` / `room link end … members=… code=…` | Every 5 s while counts move, and at the end: `out5 in5 out6 in6`, `loss[…]`, `host[…]`; `code` is the transport's code when the host disconnected a guest. |
 | `ldn first <call> epoch=… value=…` | First of each Local Wireless call or transfer in a room, with its result code or count. |

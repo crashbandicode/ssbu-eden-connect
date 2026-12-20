@@ -95,11 +95,12 @@ const WIDE_NAMES: [&str; WIDE] = [
 const WIDE: usize = Wide::Host as usize + 1;
 
 /// Why a relay lease's reader ended by itself, in code order from 1; 0 is "none yet". The
-/// reader's own words are fixed text, so the last name stands for one this list lacks.
+/// reader's own words are fixed text and known by how they begin; the last name stands for one
+/// this list lacks.
 const LEASE_ENDS: [(&str, &str); 7] = [
     ("Visit ended", "visit_ended"), ("Lease expired", "lease_expired"),
     ("Admission timed out", "admission_timed_out"), ("Lease ended", "lease_ended"),
-    ("Regional socket unavailable", "socket_unavailable"),
+    ("Regional socket", "no_socket"),
     ("Regional receive failed", "receive_failed"), ("", "other"),
 ];
 
@@ -354,7 +355,7 @@ impl Taps {
     /// A relay lease's reader ended by itself with this fixed reason. Runs on that reader.
     pub fn lease_ended(&self, reason: &str) {
         let last = LEASE_ENDS.len() - 1;
-        let index = LEASE_ENDS.iter().position(|(text, _)| *text == reason).unwrap_or(last);
+        let index = LEASE_ENDS[..last].iter().position(|(text, _)| reason.starts_with(*text)).unwrap_or(last);
         self.lease_end.store(index as u8 + 1, Relaxed);
         self.lease_end_gen.fetch_add(1, Relaxed);
     }

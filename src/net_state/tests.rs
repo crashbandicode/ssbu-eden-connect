@@ -451,7 +451,7 @@ fn the_journal_writes_each_changed_decision_once_and_nothing_for_an_unchanged_tu
     for (reason, name) in [
         ("Visit ended", "visit_ended"), ("Lease expired", "lease_expired"),
         ("Admission timed out", "admission_timed_out"), ("Admission timed out", "admission_timed_out"),
-        ("Lease ended", "lease_ended"), ("Regional socket unavailable", "socket_unavailable"),
+        ("Lease ended", "lease_ended"), ("Regional socket unavailable", "no_socket"),
         ("Regional receive failed", "receive_failed"), ("anything else", "other"),
     ] {
         taps.lease_ended(reason);

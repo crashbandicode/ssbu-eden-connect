@@ -294,7 +294,7 @@ impl RoomLog {
             line(&format!("room member left n={} code={}", now.left.wrapping_sub(then.left), now.left_code));
         }
         if now.refused != then.refused {
-            line(&format!("room join refused n={} code={}", now.refused.wrapping_sub(then.refused), now.refusal));
+            line(&format!("room join declined n={} code={}", now.refused.wrapping_sub(then.refused), now.refusal));
         }
         for (slot, name) in KIND_NAMES.iter().enumerate() {
             if then.kinds[slot] == open.base.kinds[slot] && now.kinds[slot] != open.base.kinds[slot] {
@@ -541,7 +541,7 @@ mod tests {
         assert!(room_lines(&mut log, &counts, 60_000).is_empty());
         counts.refused = 1;
         counts.refusal = 11;
-        assert_eq!(room_lines(&mut log, &counts, 61_000), ["room join refused n=1 code=11"]);
+        assert_eq!(room_lines(&mut log, &counts, 61_000), ["room join declined n=1 code=11"]);
         counts.members = 1;
         counts.left = 1;
         counts.left_code = 0;
