@@ -37,7 +37,7 @@ fn a_full_join_form_fits_and_reports_no_value() {
     t.keyboard(Typed::Password, Outcome::Ok);
     t.status(State::Joined, Class::None, Some((2, 4)));
     let text = block(&t.snapshot());
-    assert!(text.len() < MAX_PAYLOAD / 2, "{}", text.len());
+    assert!(text.len() < 600, "{}", text.len());
     for (key, want) in [
         ("form.page", "join"), ("form.visible", "1"), ("form.focus", "password"),
         ("form.host.set", "1"), ("form.host.len", "14"), ("form.host.valid", "1"),
@@ -145,4 +145,41 @@ fn the_documented_values_are_the_encoded_ones() {
         let generic = ["host", "port", "password"].iter().fold(key.to_owned(), |k, f| k.replace(&format!(".{f}."), ".<field>."));
         assert!(DOC.contains(&format!("`{generic}`")), "{key} undocumented");
     }
+}
+
+#[test]
+fn every_variant_has_its_listed_name_and_the_registration_is_fixed() {
+    assert_eq!((NAME, SCHEMA_ID, VERSION), (&b"ssc.form"[..], 18, 1));
+    let states = [State::Idle, State::Pending, State::Connecting, State::Joined, State::Hosting,
+                  State::Online, State::Account, State::Left, State::Refused, State::Failed];
+    for (i, state) in states.into_iter().enumerate() {
+        FORM.status(state, Class::None, None);
+        assert_eq!(value(&block(&FORM.snapshot()), "form.state"), STATE_NAMES[i]);
+    }
+    let typed = [Typed::Host, Typed::Port, Typed::Password, Typed::Email, Typed::AccountPassword];
+    let outcomes = [Outcome::Ok, Outcome::Rejected, Outcome::Cancel, Outcome::Fail];
+    for (i, t) in typed.into_iter().enumerate() {
+        for (j, o) in outcomes.into_iter().enumerate() {
+            FORM.keyboard(t, o);
+            let text = block(&FORM.snapshot());
+            assert_eq!((value(&text, "form.kbd.field"), value(&text, "form.kbd.last")),
+                       (TYPED_NAMES[i + 1].to_owned(), OUTCOME_NAMES[j + 1].to_owned()));
+        }
+    }
+    assert_eq!(Typed::AccountPassword.layout(64).limit, 64);
+}
+
+#[test]
+fn the_longest_block_fits_its_cap() {
+    let t = Taps::new();
+    t.nav(Page::PrivateJoin, 255, true);
+    let wide = Facts { set: true, len: 63, valid: true };
+    t.fields(wide, wide, wide);
+    for _ in 0..3 { t.keyboard_shown(); }
+    t.keyboard(Typed::AccountPassword, Outcome::Rejected);
+    t.status(State::Connecting, Class::Unreachable, Some((254, 127)));
+    let mut s = t.snapshot();
+    s.state_gen = u32::MAX;
+    s.kbd_count = u32::MAX;
+    assert!(block(&s).len() < 600);
 }
