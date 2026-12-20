@@ -4,6 +4,7 @@ mod solo;
 use crate::{account::{Account, erase, valid_email}, proxy::Profile};
 use crate::model::RoomSeats;
 use super::keyboard::{self, Field, KeyboardResult};
+use crate::form_state::Outcome;
 use super::{model::Command, room_status, last_session};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -163,6 +164,10 @@ impl Editor {
         } else {
             label(&ip)
         };
+        let password = self.lobby_editor.as_ref().map_or_else(
+            || crate::form_state::Facts::password(self.password.len()),
+            |draft| crate::form_state::Facts { set: draft.has_code(), len: 0, valid: draft.has_code() });
+        crate::form_state::FORM.fields(crate::form_state::Facts::host(self.ip), crate::form_state::Facts::port(self.port), password);
         *LABELS.lock().unwrap_or_else(|e|e.into_inner()) = Labels {
             address,port:label(&self.port.to_string()),has_password:self.lobby_editor.as_ref().map_or(!self.password.is_empty(), solo::Draft::has_code),profile:self.profile,
             solo_private:self.lobby_editor.as_ref().is_some_and(|draft| draft.private),
@@ -179,25 +184,37 @@ impl Editor {
         let applet=std::thread::Builder::new().name("eden-keyboard".into())
             .spawn(move || keyboard::show_native(field,&initial));
         match applet {
-            Ok(thread)=>self.pending=Some((self.visit,field,thread)),
+            Ok(thread)=>{crate::form_state::FORM.keyboard_shown(field.typed());self.pending=Some((self.visit,field,thread))},
             // restriction: KEYBOARD
-            Err(_)=>{REQUEST.finished(self.visit);self.publish("Keyboard unavailable");}
+            Err(_)=>{crate::form_state::FORM.keyboard(field.typed(),Outcome::Fail);REQUEST.finished(self.visit);self.publish("Keyboard unavailable");}
         }
     }
     fn complete(&mut self) {
         if !self.pending.as_ref().is_some_and(|p|p.2.is_finished()) { return; }
         let (visit,field,thread)=self.pending.take().unwrap();
         REQUEST.finished(visit);
-        // restriction: KEYBOARD
-        let Ok(result)=thread.join() else {self.publish("Keyboard unavailable");return};
+        let Ok(result)=thread.join() else {
+            crate::form_state::FORM.keyboard(field.typed(), Outcome::Fail);
+            // restriction: KEYBOARD
+            self.publish("Keyboard unavailable");
+            return;
+        };
         match result {
             KeyboardResult::Confirmed(mut value) => {
-                if visit != VISIT.load(Ordering::Acquire) {erase(&mut value);return;}
+                if visit != VISIT.load(Ordering::Acquire) {
+                    erase(&mut value);
+                    crate::form_state::FORM.keyboard(field.typed(), Outcome::Cancel);
+                    return;
+                }
                 let message=match field {
+                    // restriction: ENTRY-CHARSET
+                    Field::Address if !field.typed().accepts(&value) => "Use digits and periods",
                     Field::Address => match value.parse() {
                         Ok(ip)=>{self.ip=Some(ip);""},
                         Err(_)=>"Enter an IPv4 address",
                     },
+                    // restriction: ENTRY-CHARSET
+                    Field::Port if !field.typed().accepts(&value) => "Use digits",
                     Field::Port => match value.parse::<std::num::NonZeroU16>() {
                         Ok(port)=>{self.port=port.get();""},
                         Err(_)=>"Enter a port from 1 to 65535",
@@ -227,10 +244,13 @@ impl Editor {
                     },
                 };
                 erase(&mut value);
+                let stored = message.is_empty() || message == "Local entry";
+                crate::form_state::FORM.keyboard(field.typed(), if stored {Outcome::Ok} else {Outcome::Rejected});
                 self.publish(message);
             }
-            KeyboardResult::Cancelled => (),
+            KeyboardResult::Cancelled => crate::form_state::FORM.keyboard(field.typed(), Outcome::Cancel),
             KeyboardResult::Failed(code) => {
+                crate::form_state::FORM.keyboard(field.typed(), Outcome::Fail);
                 if visit==VISIT.load(Ordering::Acquire) {
                     super::event(&format!("keyboard_error rc={code:#x}"));
                     // restriction: KEYBOARD
@@ -436,6 +456,7 @@ impl Editor {
                     else if let Some(ip)=self.ip { dispatch(Command::Join(SocketAddrV4::new(ip,self.port),&self.password), self.profile); }
                 }
                 erase(&mut self.password);
+                crate::form_state::FORM.password_cleared();
                 self.submitted=false;
             }
             return;

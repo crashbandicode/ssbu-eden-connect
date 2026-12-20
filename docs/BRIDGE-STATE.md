@@ -1,7 +1,7 @@
 # Bridge state blocks
 
-SSC publishes two read-only blocks on the optional ssbu-hw-bridge provider
-registry. Without the bridge nothing is published and nothing changes. Both
+SSC publishes three read-only blocks on the optional ssbu-hw-bridge provider
+registry. Without the bridge nothing is published and nothing changes. All three
 are registered from one lookup of the bridge's table in the first 30 seconds
 of the worker. A block is plain text: `key=value` lines. Keys, order and the
 fixed value lists below do not change inside a schema version; a reader must
@@ -136,6 +136,62 @@ cut and empty), `drained` (parked, with or without the worker left),
 `left` (idle claimed), `failed` and `recovering` (a retirement failed and is
 being recovered), `none`.
 
+## ssc.form/1 (schema id 18)
+
+The Eden-room and OpenSmash forms on the dashboard, and the room connection
+they start (Ruling 418). It is published when any value differs from the last
+published block, at most every 250 ms, with its own cap of 640 bytes. A full
+block is under 600 bytes.
+
+**No value is ever published: no address, port, password, code, name, and no
+hash of one.** A short value's hash would be reversible. To confirm a typed
+value without reading it, a lane:
+
+1. Types it through the emulator's keyboard response from its own owner-only
+   file.
+2. Compares `form.<field>.len` with that file's length and expects `valid=1`.
+3. Takes `form.state=joined` (or `hosting`) as proof that the room accepted
+   the values.
+
+Keys:
+
+- `focus` and `form.page`: the dashboard page (list below). `unknown` before
+  the first dashboard frame; `none` while the stock menu owns input.
+- `form.visible`: `1` while SSC's dashboard panel is drawn.
+- `form.focus`: the focused row of that page (list below). `other` is a row
+  this list does not name.
+- Per field `host`, `port` and `password`, three keys each:
+  - `form.<field>.set`: `1` when the editor holds a value.
+  - `form.<field>.len`: its length in bytes. The host's is the length of its
+    dotted text.
+  - `form.<field>.valid`: `1` when the host parses as dotted IPv4, when the
+    port is 1–65535, and when the password is 1–32 bytes.
+  - All three are `unknown` until the editor first publishes.
+  - On the Host page `host` is SSC's own LAN address, filled in by SSC.
+  - Dispatch clears the room password facts when the editor erases it.
+  - On the Solo page `password` is the solo code: `set` only, `len=0`.
+- `form.state`: the room connection, from the worker's status line (list
+  below). `refused` means the host or room answered no; `failed` means there
+  was no usable answer.
+- `form.state.gen`: goes up by one on every change of state, refusal class
+  or member count. Changes to private text alone do not advance it.
+- `form.refused.class`: why the last connection ended (list below); `none`
+  otherwise.
+- `form.room.members`: `n/capacity` while joined or hosting, else `unknown`.
+- `form.kbd.count` counts keyboard workers started since boot, including an
+  applet that later fails to open.
+- `form.kbd.field`: the field of the latest keyboard request, including a failed launch.
+- `form.kbd.last`: what it returned.
+  - `ok`: the text was stored.
+  - `rejected`: the text was refused, for example a host with a character
+    other than a digit or period.
+  - `none`: no keyboard yet, or this keyboard has no result yet.
+  - `cancel`: the keyboard closed without text or the visit ended before the result could be stored.
+  - `fail`: the keyboard could not be shown.
+
+The Host IP keyboard is the number pad with `.` as its extra key, at most 15
+characters. The Port keyboard is the number pad, at most 5 digits. The
+Password keyboard is unchanged.
 ## Fixed values
 
 Each line is one list the encoder can emit; a host test keeps these lines and
@@ -148,4 +204,10 @@ park: none requested running drained left failed recovering
 worker: present removed
 cause: none unknown no_account login_failed unreachable sign_in_busy account_storage sign_in_unavailable no_ticket not_set_up save_missing save_invalid open_failed save_restoring eden_nso records service_closed online_closing unavailable ownership busy left_main still_open timed_out park_timed_out open_timed_out resume mods_differ
 kind: none other interrupted invalid_input invalid_data timed_out would_block write_zero connection_reset connection_aborted not_connected broken_pipe unexpected_eof permission_denied not_found connection_refused addr_not_available already_exists unsupported
+form.page: unknown none button menu join host private private_host private_join official account returning departing solo
+form.focus: none other button join_room host_room opensmash account host seats port password players submit private_join private_host official solo region browser
+form.state: idle pending connecting joined hosting online account left refused failed
+form.refused.class: none auth full version host name unreachable timeout closed scope other
+form.kbd.field: none host port password email account_password
+form.kbd.last: none ok rejected cancel fail
 ```

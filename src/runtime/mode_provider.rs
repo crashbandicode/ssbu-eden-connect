@@ -1,7 +1,8 @@
-//! Optional `ssc.mode/1` and `ssc.net/1` providers on the ssbu-hw-bridge
+//! Optional `ssc.mode/1`, `ssc.net/1` and `ssc.form/1` providers on the ssbu-hw-bridge
 //! registry. Without the bridge this does nothing after its 30-second
-//! discovery window. One lookup of the bridge's table serves both blocks.
+//! discovery window. One lookup of the bridge's table serves every block.
 use crate::{
+    form_state::{self, Publisher as FormPublisher, FORM, MAX_PAYLOAD as FORM_PAYLOAD},
     mode_state::{self, encode, Api, Cadence, Discovery, Recorder, Registered, MAX_PAYLOAD},
     net_state::{self, Live, Publisher, Route, MAX_PAYLOAD as NET_PAYLOAD, TAPS},
 };
@@ -21,6 +22,9 @@ pub(super) struct Provider {
     rev: u64,
     net: Option<Registered>,
     net_publisher: Publisher,
+    form: Option<Registered>,
+    form_publisher: FormPublisher,
+    form_over_cap: bool,
 }
 
 /// What the worker reads itself for `ssc.net/1`: the route's service and the park.
@@ -43,7 +47,7 @@ impl Provider {
     /// Called from the worker loop; never blocks and never allocates.
     pub(super) fn service(&mut self) {
         let now = now_ms();
-        if self.registered.is_none() || self.net.is_none() {
+        if self.registered.is_none() || self.net.is_none() || self.form.is_none() {
             self.discover(now);
         }
         if let Some(registered) = self.registered {
@@ -51,6 +55,18 @@ impl Provider {
         }
         if let Some(registered) = self.net {
             self.publish_net(registered, now);
+        }
+        if let Some(registered) = self.form {
+            self.publish_form(registered, now);
+        }
+    }
+
+    fn publish_form(&mut self, registered: Registered, now: u64) {
+        let mut payload = [0u8; FORM_PAYLOAD];
+        let fits = self.form_publisher.service(FORM.snapshot(), now, &mut payload, |bytes| registered.send(bytes));
+        if !fits && !self.form_over_cap {
+            self.form_over_cap = true;
+            super::event("ssc.form block exceeds its cap; not published");
         }
     }
 
@@ -110,7 +126,13 @@ impl Provider {
                 super::event("ssc.net provider=registered schema_id=17 version=1");
             }
         }
-        if self.registered.is_some() && self.net.is_some() {
+        if self.form.is_none() {
+            self.form = Registered::register(api, form_state::NAME, form_state::SCHEMA_ID, form_state::VERSION);
+            if self.form.is_some() {
+                super::event("ssc.form provider=registered schema_id=18 version=1");
+            }
+        }
+        if self.registered.is_some() && self.net.is_some() && self.form.is_some() {
             self.discovery.finish();
         }
     }
