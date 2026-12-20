@@ -1,6 +1,7 @@
 //! Adapted from TrainingRooms runtime/mii/native_keyboard.rs (MIT, copyright 2026 intpa).
 //! Normal system applet. Only the editor thread may call this blocking function.
 use std::ffi::CString;
+use crate::form_state::Typed;
 use std::mem::MaybeUninit;
 use skyline::nn::swkbd::{
     get_required_work_buffer_size, make_preset_default, set_header_text, set_initial_text_utf8,
@@ -28,14 +29,22 @@ impl Field {
         }
     }
 
-    fn limit(self) -> u32 {
+    pub(super) fn typed(self) -> Typed {
         match self {
-            Self::Address => 15,
-            Self::Port => 5,
-            Self::Password => 32,
-            Self::Email => 254,
-            Self::AccountPassword => crate::account::MAX_PASSWORD_UNITS as u32,
+            Self::Address => Typed::Host,
+            Self::Port => Typed::Port,
+            Self::Password => Typed::Password,
+            Self::Email => Typed::Email,
+            Self::AccountPassword => Typed::AccountPassword,
         }
+    }
+
+    fn layout(self) -> crate::form_state::Layout {
+        self.typed().layout(crate::account::MAX_PASSWORD_UNITS as u32)
+    }
+
+    fn limit(self) -> u32 {
+        self.layout().limit
     }
 }
 
@@ -78,11 +87,12 @@ pub(super) fn show_native(field:Field, initial: &str) -> KeyboardResult {
             make_preset_password(&mut arg.keyboard_config);
         } else {
             make_preset_default(&mut arg.keyboard_config);
-            // QWERTY keeps @ and period enabled. Numeric fields retain their number pad.
-            let mode = if field == Field::Email { 2u32 } else { 1u32 };
-            arg.keyboard_config[..4].copy_from_slice(&mode.to_le_bytes());
-            if field == Field::Address {
-                set_left_symbol(&mut arg.keyboard_config, u16::from(b'.'));
+            // Host IP and Port are number pads (Host adds '.'); Email is ASCII,
+            // which keeps @ and period. form_state::Typed::layout pins these.
+            let layout = field.layout();
+            arg.keyboard_config[..4].copy_from_slice(&layout.mode.to_le_bytes());
+            if let Some(symbol) = layout.left_symbol {
+                set_left_symbol(&mut arg.keyboard_config, symbol);
             }
         }
         // Keep `header` and `initial` alive until ShowKeyboard returns. The

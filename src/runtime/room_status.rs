@@ -21,6 +21,7 @@ static LINE: Mutex<(Status, [u8; 96], u64)> = Mutex::new((Status::Idle, [0; 96],
 
 pub(super) fn prepare_line() { drop(LINE.lock().unwrap()); }
 pub(super) fn publish(value: Status) {
+    form_status(value);
     let mut guard = LINE.lock().unwrap_or_else(|poison| poison.into_inner());
     let visit=super::local_scene::MODE.visit().map_or(0, std::num::NonZeroU64::get);
     if guard.0 == value && guard.2==visit { return; }
@@ -66,6 +67,23 @@ pub(super) fn publish(value: Status) {
     super::log_status(&fixed);
 }
 
+/// The `ssc.form/1` state of a status line: relaxed stores only, before the lock.
+fn form_status(value: Status) {
+    use crate::form_state::{Class, State, FORM};
+    let room = |n: Occupancy| Some((n.members, n.capacity));
+    let (state, class, members) = match value {
+        Status::Idle => (State::Idle, Class::None, None),
+        Status::Pending => (State::Pending, Class::None, None),
+        Status::Connecting(_) => (State::Connecting, Class::None, None),
+        Status::Connected(_, n, _) => (State::Joined, Class::None, room(n)),
+        Status::Hosting(_, _, n, _) => (State::Hosting, Class::None, room(n)),
+        Status::Regional(..) => (State::Online, Class::None, None),
+        Status::Account(_) => (State::Account, Class::None, None),
+        Status::Left => (State::Left, Class::None, None),
+        Status::Failed(reason) => { let class = Class::of(reason); (class.state(), class, None) }
+    };
+    FORM.status(state, class, members);
+}
 // The part of a status text that is a fixed program string. The rest of a text can carry an
 // address, port or member count, and none of it reaches events.log.
 fn fixed_part(value: Status, text: &str) -> String {

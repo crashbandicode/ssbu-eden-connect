@@ -368,7 +368,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
             drop(nav);return original!()(ctx);
         }
         if nav.page!=Page::Departing && nav.page!=Page::Native {editor::close();}
-        nav.page=Page::Native;nav.controller=0;drop(nav);return original!()(ctx);
+        nav.page=Page::Native;nav.controller=0;crate::form_state::FORM.nav(Page::Native,0,false);drop(nav);return original!()(ctx);
     }
     let Some(root)=root(ctx,selector) else {
         drop(nav);
@@ -481,6 +481,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         nav.visible=false;
         hide_controls(root);
     } else { nav.visible=true; }
+    crate::form_state::FORM.nav(nav.page,nav.index,nav.visible);
     drop(nav);
     if stock {original!()(ctx);}
 }
