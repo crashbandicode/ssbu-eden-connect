@@ -277,6 +277,7 @@ static BOOT_ROWS: OnceLock<Box<[FileRow]>> = OnceLock::new();
 fn boot_rows() -> &'static [FileRow] { BOOT_ROWS.get().map_or(&[], |rows| rows) }
 
 /// The defining lines of a file, in file order. A rejected file defines none.
+#[cfg(test)]
 fn file_rows(bytes: &[u8]) -> Box<[FileRow]> { boot_file(bytes).0 }
 
 /// The defining lines and whether the trigger hold is on. A rejected file defines none and
