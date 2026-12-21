@@ -159,7 +159,7 @@ impl Arrivals {
         self.first_n.store(0, Relaxed);
     }
 
-    /// One game datagram the forwarder gave the relay for 	o. Runs on the editor thread.
+    /// One game datagram the forwarder gave the relay for that peer. Runs on the editor thread.
     pub fn sent(&self, to: Ipv4Addr) {
         self.out[self.peer(u32::from(to))].fetch_add(1, Relaxed);
     }
