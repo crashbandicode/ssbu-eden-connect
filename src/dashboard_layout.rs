@@ -216,8 +216,8 @@ impl BannerMode {
             Self::Pending => "Parking and switching...",
             // A named cause has no fixed text; `text` builds it.
             Self::Refused | Self::Named { .. } => "Switch failed",
-            // "GC L+R" is the GameCube controller's trigger hold; named only while it is on.
-            Self::RestartForSwitch => if crate::relay::quickplay::service::trigger_switch() { "Restart: L3 / GC L+R" }
+            // "GC X+Y" is the hold for a GameCube controller; named only while it is on.
+            Self::RestartForSwitch => if crate::relay::quickplay::service::gc_switch() { "Restart: L3 / GC X+Y" }
                 else { "Restart Smash, then L3" },
             Self::RecoveryClosed => "Save recovery failed",
         }

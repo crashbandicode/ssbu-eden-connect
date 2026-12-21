@@ -7,7 +7,7 @@
 //!   * `token`                                   enables the built-in with that token;
 //!   * `token = opensmash, banner, host, port, code`  defines an OpenSmash-compatible instance;
 //!   * `token = nso, banner`                           defines an NSO-style stand-in;
-//!   * `trigger-switch-off`                      switches the trigger hold off (read at boot).
+//!   * `gc-switch-off`                      switches the X and Y hold off (read at boot).
 //!
 //! Any other line, including an empty one, is an error. Any error rejects the whole file.
 use super::{ServiceId, BUILT_IN_ROWS, SERVICES};
@@ -27,14 +27,14 @@ pub(super) const MAX_CODE: usize = 32;
 /// The most any one defined line can need is 117 bytes plus its line end; this is a round
 /// per-line budget that also leaves room for blanks around the separators.
 const LINE_BUDGET: usize = 162;
-/// The bare line that switches off the GameCube-reachable service switch (hold both triggers).
+/// The bare line that switches off the GameCube-reachable service switch (hold X and Y).
 /// Without it, and without a file, the hold is on (coordinator Order R589).
-pub(super) const TRIGGER_SWITCH_OFF: &str = "trigger-switch-off";
+pub(super) const GC_SWITCH_OFF: &str = "gc-switch-off";
 
 /// Most bytes a valid file can have: today's bound (every built-in token with CRLF) plus the
 /// line budget for each of the defined instances. Keeps the read bounded like the old reader.
 pub(super) fn max_file_bytes() -> usize {
-    built_ins().iter().map(|entry| entry.token.len() + 2).sum::<usize>() + TRIGGER_SWITCH_OFF.len() + 2
+    built_ins().iter().map(|entry| entry.token.len() + 2).sum::<usize>() + GC_SWITCH_OFF.len() + 2
         + MAX_INSTANCES * LINE_BUDGET
 }
 
@@ -61,7 +61,7 @@ pub(super) enum Error {
     /// A line without `=` that is not a built-in token (includes an empty line).
     UnknownToken,
     DuplicateBuiltin,
-    /// The `trigger-switch-off` line twice.
+    /// The `gc-switch-off` line twice.
     DuplicateSetting,
     TooManyInstances,
     /// The part after `=` holds the wrong number of comma-separated fields for its kind
@@ -94,12 +94,12 @@ pub(super) struct Config<'a> {
     builtin_count: usize,
     instances: [Option<Instance<'a>>; MAX_INSTANCES],
     instance_count: usize,
-    trigger_switch_off: bool,
+    gc_switch_off: bool,
 }
 
 impl<'a> Config<'a> {
-    /// The file carries the `trigger-switch-off` line.
-    pub(super) fn trigger_switch_off(&self) -> bool { self.trigger_switch_off }
+    /// The file carries the `gc-switch-off` line.
+    pub(super) fn gc_switch_off(&self) -> bool { self.gc_switch_off }
 
     /// Built-in services named in the file, in file order. Nintendo is not added here.
     pub(super) fn builtins(&self) -> &[ServiceId] { &self.builtins[..self.builtin_count] }
@@ -122,14 +122,14 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Config<'_>, Error> {
         builtin_count: 0,
         instances: [None; MAX_INSTANCES],
         instance_count: 0,
-        trigger_switch_off: false,
+        gc_switch_off: false,
     };
     let mut seen = 0u8;
     for line in text.lines() {
         if let Some((token, rest)) = line.split_once('=') {
             if config.instance_count == MAX_INSTANCES { return Err(Error::TooManyInstances); }
             let instance = instance(token, rest)?;
-            if instance.token == TRIGGER_SWITCH_OFF || built_ins().iter().any(|entry| entry.token == instance.token) {
+            if instance.token == GC_SWITCH_OFF || built_ins().iter().any(|entry| entry.token == instance.token) {
                 return Err(Error::TokenIsBuiltin);
             }
             if config.instances().any(|other| other.token == instance.token) {
@@ -137,9 +137,9 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Config<'_>, Error> {
             }
             config.instances[config.instance_count] = Some(instance);
             config.instance_count += 1;
-        } else if line == TRIGGER_SWITCH_OFF {
-            if config.trigger_switch_off { return Err(Error::DuplicateSetting); }
-            config.trigger_switch_off = true;
+        } else if line == GC_SWITCH_OFF {
+            if config.gc_switch_off { return Err(Error::DuplicateSetting); }
+            config.gc_switch_off = true;
         } else {
             let entry = built_ins().iter().find(|entry| entry.token == line).ok_or(Error::UnknownToken)?;
             let bit = 1 << entry.id as u8;
@@ -440,7 +440,7 @@ mod tests {
         assert_eq!(err(&n(MAX_INSTANCES + 1)), Error::TooManyInstances);
         // file size: the exact bound is accepted, one byte more is not
         let bound = max_file_bytes();
-        assert_eq!(bound, 56 + 20 + 4 * 162);
+        assert_eq!(bound, 56 + 15 + 4 * 162);
         let mut padded = b"nintendo\n".to_vec();
         padded.resize(bound, b' ');
         assert_eq!(parse(&padded), Err(Error::UnknownToken)); // read in full, refused for its content
@@ -448,38 +448,38 @@ mod tests {
         assert_eq!(parse(&padded), Err(Error::TooLarge));
         // A full file of maximal lines fits the bound.
         let maximal = format!("{}\n", line(&token, &"B".repeat(21), "65535", &"c".repeat(MAX_CODE)));
-        let everything = format!("nintendo\r\neden-nso\r\nopensmash-mock\r\nopensmash-official\r\ntrigger-switch-off\r\n{}", maximal.clone()
+        let everything = format!("nintendo\r\neden-nso\r\nopensmash-mock\r\nopensmash-official\r\ngc-switch-off\r\n{}", maximal.clone()
             + &maximal.replace(&token, &"b".repeat(MAX_TOKEN))
             + &maximal.replace(&token, &"c".repeat(MAX_TOKEN))
             + &maximal.replace(&token, &"d".repeat(MAX_TOKEN)));
         assert!(everything.len() <= bound);
         let config = ok(&everything);
         assert_eq!((config.builtins().len(), config.instances().count()), (4, 4));
-        assert!(config.trigger_switch_off());
+        assert!(config.gc_switch_off());
     }
 
     #[test]
-    fn the_trigger_switch_line_is_a_setting_and_enables_no_service() {
+    fn the_gc_switch_line_is_a_setting_and_enables_no_service() {
         // Absent: the hold stays on. Present once, anywhere, with either line end: off.
         for text in ["", "nintendo", "eden-nso\nopensmash-mock", LINE] {
-            assert!(!ok(text).trigger_switch_off(), "{text:?}");
+            assert!(!ok(text).gc_switch_off(), "{text:?}");
         }
-        for text in ["trigger-switch-off", "trigger-switch-off\r\n", "eden-nso\ntrigger-switch-off\n",
-                     "trigger-switch-off\neden-nso", "lab = nso, Lab\ntrigger-switch-off"] {
-            assert!(ok(text).trigger_switch_off(), "{text:?}");
+        for text in ["gc-switch-off", "gc-switch-off\r\n", "eden-nso\ngc-switch-off\n",
+                     "gc-switch-off\neden-nso", "lab = nso, Lab\ngc-switch-off"] {
+            assert!(ok(text).gc_switch_off(), "{text:?}");
         }
         // It names no row and changes no row a file enables.
-        assert_eq!(ok("trigger-switch-off").named_mask(), 0);
-        assert!(ok("trigger-switch-off").builtins().is_empty());
-        assert_eq!(enabled(b"trigger-switch-off"), BUILT_INS);
-        assert_eq!(enabled(b"eden-nso\ntrigger-switch-off"), enabled(b"eden-nso"));
+        assert_eq!(ok("gc-switch-off").named_mask(), 0);
+        assert!(ok("gc-switch-off").builtins().is_empty());
+        assert_eq!(enabled(b"gc-switch-off"), BUILT_INS);
+        assert_eq!(enabled(b"eden-nso\ngc-switch-off"), enabled(b"eden-nso"));
         // Exact text only, once, and never a token for a defined instance's kind.
-        assert_eq!(err("trigger-switch-off\ntrigger-switch-off"), Error::DuplicateSetting);
-        for text in ["trigger-switch-on", " trigger-switch-off", "trigger-switch-off ", "Trigger-Switch-Off"] {
+        assert_eq!(err("gc-switch-off\ngc-switch-off"), Error::DuplicateSetting);
+        for text in ["gc-switch-on", " gc-switch-off", "gc-switch-off ", "Gc-Switch-Off"] {
             assert_eq!(err(text), Error::UnknownToken, "{text:?}");
         }
-        assert_eq!(err("lab = trigger-switch-off, A"), Error::UnknownKind);
-        assert_eq!(err("trigger-switch-off = nso, A"), Error::TokenIsBuiltin);
+        assert_eq!(err("lab = gc-switch-off, A"), Error::UnknownKind);
+        assert_eq!(err("gc-switch-off = nso, A"), Error::TokenIsBuiltin);
     }
 
     #[test]
