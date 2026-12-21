@@ -138,3 +138,7 @@ On the console the Online relay path gave up about one datagram in a hundred eac
 - `net drops` counts datagrams given up by direction, reason and payload length, excluding the local header.
 
 The three buffers hold the largest relay datagram each (about 190 KiB together) and stay allocated after the first relay visit; the per-visit table buffer of the relay path is gone.
+
+### 2026-12-21 · The log says how a pairing ended
+
+Coordinator Order R555. Two public pairings failed before GO with no datagram given up by SSC (hardware log R553): in one the console's game left during the other side's set-up wait, in the other the opening exchange of large datagrams stopped early. `net end` says which side went quiet first, to a quarter second, and how long before that the matchmaking stream last moved. `net sizes` splits lengths above 256 B and counts datagrams that pass 1400 B with the relay header on, and relay sends that came back short or too long. The editor stamps its own clock once a pass; the close hook copies that stamp with two relaxed stores. Nothing here decides a send or a delivery.

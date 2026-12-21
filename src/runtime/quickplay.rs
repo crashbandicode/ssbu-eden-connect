@@ -29,6 +29,8 @@ use super::{editor, local_scene, BoundUdp};
 use crate::relay::quickplay::profile::{Boot, NativeProfile};
 pub(in crate::runtime) use crate::relay::quickplay::service::{BoundService, ServiceId, ServiceScope};
 use std::num::NonZeroU32;
+/// The socket layer's errno for a datagram too long to send.
+const MESSAGE_SIZE: i32 = 90;
 use crate::relay::quickplay::OnlineMode;
 use std::{
     io,
@@ -474,6 +476,8 @@ impl<P: EntryProvider> Entry<P> {
             switch::publish_ready(key)?;
             return Ok(Some(bound.service));
         }
+        // The log stamps this pass's sends, deliveries and stream reads (coordinator Order R555).
+        crate::net_state::ARRIVALS.tick(super::mode_provider::now_ms());
         if let Some(forward) = &mut self.forward {
             forward.service(relay, || (current(), self.start.elapsed().as_millis() as u64))?;
         }
@@ -493,10 +497,16 @@ impl<P: EntryProvider> Entry<P> {
                     if !lease.accepts_data(to) {
                         return Err(io::ErrorKind::Interrupted.into());
                     }
-                    match socket.write_unlogged(to, packet)? {
-                        0 => { blocked = true; Ok(()) }
-                        n if n == packet.len() => Ok(()),
-                        _ => Err(io::ErrorKind::WriteZero.into()),
+                    // A short count or a size error is counted for events.log; the result is unchanged.
+                    let faults = &crate::net_state::ARRIVALS;
+                    match socket.write_unlogged(to, packet) {
+                        Ok(0) => { blocked = true; Ok(()) }
+                        Ok(n) if n == packet.len() => Ok(()),
+                        Ok(_) => { faults.send_fault(*route.to.ip(), false); Err(io::ErrorKind::WriteZero.into()) }
+                        Err(error) => {
+                            if error.raw_os_error() == Some(MESSAGE_SIZE) { faults.send_fault(*route.to.ip(), true); }
+                            Err(error)
+                        }
                     }
                 })?;
                 Ok(if blocked { crate::outbox::Offer::Retry } else { crate::outbox::Offer::Delivered })

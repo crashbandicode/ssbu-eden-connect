@@ -68,6 +68,49 @@ const DROP_NAMES: [[&str; DROP_KINDS]; 2] = [
 /// Keep one extra sender so a full set can report a lower bound.
 const RECENT: usize = PEERS + 1;
 
+/// Datagram payload lengths on `net sizes`: finer above 256 B, where the opening exchange of
+/// a pairing lives (coordinator Order R555).
+const DATAGRAM_NAMES: [&str; 9] = ["32", "64", "128", "256", "512", "1024", "1280", "1472", "more"];
+
+fn datagram_class(len: usize) -> usize {
+    match len {
+        0..=32 => 0,
+        33..=64 => 1,
+        65..=128 => 2,
+        129..=256 => 3,
+        257..=512 => 4,
+        513..=1024 => 5,
+        1025..=1280 => 6,
+        1281..=1472 => 7,
+        _ => 8,
+    }
+}
+
+/// The first `DATAGRAM_NAMES` class above 256 B.
+const LARGE: usize = 4;
+/// The relay's DATA header in front of every game datagram.
+const RELAY_HEADER: usize = 16;
+/// The console's default link size: a datagram longer than this with the relay header on.
+const LINK_BYTES: usize = 1400;
+const OVER_NAMES: [&str; 2] = ["out", "in"];
+/// A relay send that wrote only part of a datagram, or that the socket refused for its size.
+const FAULT_NAMES: [&str; 2] = ["short", "size"];
+/// A peer with nothing either way for this long gets its `net end` line.
+pub(super) const END_QUIET_MS: u64 = 5_000;
+/// How long before the end something last happened, as an upper bound in milliseconds.
+const AGO_NAMES: [&str; 6] = ["250", "1000", "2000", "5000", "more", "never"];
+
+fn ago(end_ms: u64, stamp_ms: u64) -> &'static str {
+    AGO_NAMES[match (stamp_ms, end_ms.saturating_sub(stamp_ms)) {
+        (0, _) => 5,
+        (_, 0..=250) => 0,
+        (_, 251..=1000) => 1,
+        (_, 1001..=2000) => 2,
+        (_, 2001..=5000) => 3,
+        _ => 4,
+    }]
+}
+
 fn length_class(len: usize) -> usize {
     match len {
         0..=32 => 0,
@@ -139,9 +182,22 @@ pub struct Arrivals {
     refused: [AtomicU64; 4],
     /// Arrivals at a bound port, sampled by the reader before queuing.
     slot_in: [AtomicU64; SLOTS],
-    /// Per peer, by `LENGTH_NAMES`: datagrams sent, and received for a bound socket.
-    out_len: [[AtomicU64; 5]; PEERS + 1],
-    in_len: [[AtomicU64; 5]; PEERS + 1],
+    /// Per peer, by `DATAGRAM_NAMES`: datagrams sent, and received for a bound socket.
+    out_len: [[AtomicU64; 9]; PEERS + 1],
+    in_len: [[AtomicU64; 9]; PEERS + 1],
+    /// Per peer, `OVER_NAMES` order: those longer than the link size with the relay header on.
+    over: [[AtomicU64; 2]; PEERS + 1],
+    /// Per peer, `FAULT_NAMES` order.
+    fault: [[AtomicU64; 2]; PEERS + 1],
+    /// The editor's clock at its last pass; zero before the first.
+    now: AtomicU64,
+    /// Per peer: when a datagram was last sent to it and last delivered from it; zero is never.
+    last: [[AtomicU64; 2]; PEERS + 1],
+    /// `TAP_NAMES` order: when a stream read was last forwarded.
+    stream_at: [AtomicU64; 4],
+    /// Closes of a bound socket since boot, and the editor's clock at the newest.
+    ends: AtomicU64,
+    end_at: AtomicU64,
     /// Per peer, `PIA_NAMES` order: those of them in the game's own peer protocol.
     pia: [[AtomicU64; 2]; PEERS + 1],
     /// Senders whose peer-protocol datagrams reached the game since the last totals line.
@@ -179,8 +235,15 @@ impl Arrivals {
             sockets: [const { AtomicU64::new(0) }; 5],
             refused: [const { AtomicU64::new(0) }; 4],
             slot_in: [const { AtomicU64::new(0) }; SLOTS],
-            out_len: [const { [const { AtomicU64::new(0) }; 5] }; PEERS + 1],
-            in_len: [const { [const { AtomicU64::new(0) }; 5] }; PEERS + 1],
+            out_len: [const { [const { AtomicU64::new(0) }; 9] }; PEERS + 1],
+            in_len: [const { [const { AtomicU64::new(0) }; 9] }; PEERS + 1],
+            over: [const { [const { AtomicU64::new(0) }; 2] }; PEERS + 1],
+            fault: [const { [const { AtomicU64::new(0) }; 2] }; PEERS + 1],
+            now: AtomicU64::new(0),
+            last: [const { [const { AtomicU64::new(0) }; 2] }; PEERS + 1],
+            stream_at: [const { AtomicU64::new(0) }; 4],
+            ends: AtomicU64::new(0),
+            end_at: AtomicU64::new(0),
             pia: [const { [const { AtomicU64::new(0) }; 2] }; PEERS + 1],
             recent: [const { AtomicU64::new(0) }; RECENT],
             stream: [const { [const { AtomicU64::new(0) }; 2] }; 4],
@@ -207,6 +270,7 @@ impl Arrivals {
     /// read and its original length once, when the last byte is forwarded.
     pub fn stream(&self, tap: usize, bytes: usize, completed: Option<usize>) {
         if let (Some(counts), Some(lengths)) = (self.stream.get(tap), self.stream_len.get(tap)) {
+            self.stream_at[tap].store(self.now.load(Relaxed), Relaxed);
             counts[1].fetch_add(bytes as u64, Relaxed);
             if let Some(len) = completed {
                 counts[0].fetch_add(1, Relaxed);
@@ -254,6 +318,9 @@ impl Arrivals {
             live.store(0, Relaxed);
             if port != 0 {
                 self.closes[port_class(port)].fetch_add(1, Relaxed);
+                // For `net end`: two relaxed stores, no clock read in the hook.
+                self.end_at.store(self.now.load(Relaxed), Relaxed);
+                self.ends.fetch_add(1, Relaxed);
             }
             self.sockets[4].fetch_add(1, Relaxed);
         }
@@ -279,6 +346,7 @@ impl Arrivals {
             }
             for count in self.seen.iter().chain(&self.out).chain(&self.unbound).chain(&self.port).chain(&self.was).chain(&self.kind)
                 .chain(self.out_len.iter().flatten()).chain(self.in_len.iter().flatten()).chain(self.pia.iter().flatten())
+                .chain(self.over.iter().flatten()).chain(self.fault.iter().flatten()).chain(self.last.iter().flatten())
             {
                 count.store(0, Relaxed);
             }
@@ -287,11 +355,27 @@ impl Arrivals {
         });
     }
 
+    /// The editor's clock for this pass, in the room worker's milliseconds. Sends, deliveries,
+    /// stream reads and socket closes are stamped with it.
+    pub fn tick(&self, now_ms: u64) {
+        self.now.store(now_ms.max(1), Relaxed);
+    }
+
+    /// A relay send for that peer wrote a short count (`size` false) or was refused for
+    /// its size. Runs on the editor thread.
+    pub fn send_fault(&self, to: Ipv4Addr, size: bool) {
+        self.fault[self.peer(u32::from(to))][usize::from(size)].fetch_add(1, Relaxed);
+    }
+
     /// One game datagram the forwarder gave the relay for that peer. Runs on the editor thread.
     pub fn sent(&self, to: Ipv4Addr, payload: &[u8]) {
         let peer = self.peer(u32::from(to));
         self.out[peer].fetch_add(1, Relaxed);
-        self.out_len[peer][length_class(payload.len())].fetch_add(1, Relaxed);
+        self.out_len[peer][datagram_class(payload.len())].fetch_add(1, Relaxed);
+        self.last[peer][0].store(self.now.load(Relaxed), Relaxed);
+        if payload.len() + RELAY_HEADER > LINK_BYTES {
+            self.over[peer][0].fetch_add(1, Relaxed);
+        }
         if payload.starts_with(&PIA_MAGIC) {
             self.pia[peer][0].fetch_add(1, Relaxed);
         }
@@ -304,7 +388,11 @@ impl Arrivals {
             return;
         }
         let peer = self.peer(u32::from(from));
-        self.in_len[peer][length_class(payload.len())].fetch_add(1, Relaxed);
+        self.in_len[peer][datagram_class(payload.len())].fetch_add(1, Relaxed);
+        self.last[peer][1].store(self.now.load(Relaxed), Relaxed);
+        if payload.len() + RELAY_HEADER > LINK_BYTES {
+            self.over[peer][1].fetch_add(1, Relaxed);
+        }
         if payload.starts_with(&PIA_MAGIC) {
             self.pia[peer][1].fetch_add(1, Relaxed);
             let address = u64::from(u32::from(from)) + 1;
@@ -370,8 +458,16 @@ impl Arrivals {
         PEERS
     }
 
-    /// Called from the room worker; `line` gets each new line.
+    /// Called from the room worker; `line` gets each new line. The two halves keep their
+    /// snapshots in their own frames, off the worker's.
     pub fn report(&self, shown: &mut Shown, now_ms: u64, mut line: impl FnMut(&str)) {
+        self.report_boot(shown, now_ms, &mut line);
+        self.report_visit(shown, now_ms, &mut line);
+    }
+
+    /// Sockets, streams and drops: counts since boot.
+    #[inline(never)]
+    fn report_boot(&self, shown: &mut Shown, now_ms: u64, line: &mut dyn FnMut(&str)) {
         let sockets = snapshot(&self.sockets);
         let refused = snapshot(&self.refused);
         let bindings = snapshot(&self.live);
@@ -448,6 +544,11 @@ impl Arrivals {
             shown.drops = drops;
             shown.drops_next_ms = now_ms + PERIOD_MS;
         }
+    }
+
+    /// One relay visit's peers, sizes and pairing ends.
+    #[inline(never)]
+    fn report_visit(&self, shown: &mut Shown, now_ms: u64, line: &mut dyn FnMut(&str)) {
         // Copy before the first visit line. SD writes can straddle an entire
         // reset. The next worker pass takes a fresh sample on any overlap.
         let seq = self.seq.load(Acquire);
@@ -464,27 +565,60 @@ impl Arrivals {
         let was = snapshot(&self.was);
         let kind = snapshot(&self.kind);
         let version = self.here_version.load(Relaxed);
-        let lengths: [[[u64; 5]; 2]; PEERS + 1] =
+        let lengths: [[[u64; 9]; 2]; PEERS + 1] =
             core::array::from_fn(|peer| [snapshot(&self.out_len[peer]), snapshot(&self.in_len[peer])]);
         let pia: [[u64; 2]; PEERS + 1] = core::array::from_fn(|peer| snapshot(&self.pia[peer]));
+        let extras: [[[u64; 2]; 2]; PEERS + 1] =
+            core::array::from_fn(|peer| [snapshot(&self.over[peer]), snapshot(&self.fault[peer])]);
+        let last: [[u64; 2]; PEERS + 1] = core::array::from_fn(|peer| snapshot(&self.last[peer]));
+        let (ends, end_at) = (self.ends.load(Relaxed), self.end_at.load(Relaxed));
+        let stream_at = snapshot(&self.stream_at);
         fence(Acquire);
         if seq != self.seq.load(Relaxed) {
             return;
         }
         if epoch != shown.epoch {
-            *shown = Shown {
-                epoch,
-                sockets: shown.sockets,
-                sockets_next_ms: shown.sockets_next_ms,
-                refused: shown.refused,
-                held: shown.held,
-                stream: shown.stream,
-                stream_ends: shown.stream_ends,
-                stream_next_ms: shown.stream_next_ms,
-                drops: shown.drops,
-                drops_next_ms: shown.drops_next_ms,
-                ..Shown::default()
+            // A new visit counts from nothing; what is counted since boot stays. Field by
+            // field: a whole default value would be a second copy on this frame.
+            shown.epoch = epoch;
+            shown.firsts = 0;
+            shown.next_ms = 0;
+            shown.totals = [[0; PEERS + 1]; 3];
+            shown.lengths = [[[0; 9]; 2]; PEERS + 1];
+            shown.extras = [[[0; 2]; 2]; PEERS + 1];
+            shown.ended = [Ended::default(); PEERS + 1];
+        }
+        // How a pairing ended: which side went quiet first and what the stream did last. One
+        // line for each peer whose peer-protocol datagrams reached the game since its last
+        // such line, when a bound socket closes or after `END_QUIET_MS` of nothing either way.
+        let closed = ends != shown.ends;
+        shown.ends = ends;
+        for (peer, name) in PEER_NAMES.iter().enumerate() {
+            let [sent, got] = last[peer];
+            let base = &mut shown.ended[peer];
+            if got == 0 || pia[peer][1] <= base.pia {
+                continue;
+            }
+            let (why, end_ms) = if closed {
+                ("close", end_at)
+            } else if now_ms.saturating_sub(sent.max(got)) >= END_QUIET_MS {
+                ("quiet", now_ms)
+            } else {
+                continue;
             };
+            let large = [0, 1].map(|way| lengths[peer][way][LARGE..].iter().sum::<u64>());
+            let mut out = Line::new();
+            let _ = write!(
+                out,
+                "net end peer={name} why={why} in.quiet_ms={} out.quiet_ms={} stream.out_ms={} stream.in_ms={}",
+                ago(end_ms, got),
+                ago(end_ms, sent),
+                ago(end_ms, stream_at[2]),
+                ago(end_ms, stream_at[3]),
+            );
+            moved(&mut out, "large", &OVER_NAMES, &large, &base.large);
+            line(out.text());
+            *base = Ended { pia: pia[peer][1], large };
         }
         while shown.firsts < first_n {
             let record = firsts[shown.firsts] as usize;
@@ -507,7 +641,7 @@ impl Arrivals {
         }
         let totals = [seen, out_to, unbound];
         // Delivery can succeed on a later pass without another arrival.
-        if now_ms < shown.next_ms || (totals == shown.totals && lengths == shown.lengths) {
+        if now_ms < shown.next_ms || (totals == shown.totals && lengths == shown.lengths && extras == shown.extras) {
             return;
         }
         shown.totals = totals;
@@ -535,16 +669,21 @@ impl Arrivals {
         }
         line(out.text());
         // Sizes give evidence about traffic during a stall. They do not decode frame data.
-        for (((name, now), was), pia) in PEER_NAMES.iter().zip(&lengths).zip(&mut shown.lengths).zip(&pia) {
-            if now == was {
+        for (peer, name) in PEER_NAMES.iter().enumerate() {
+            let (now, extra) = (&lengths[peer], &extras[peer]);
+            if *now == shown.lengths[peer] && *extra == shown.extras[peer] {
                 continue;
             }
-            *was = *now;
+            shown.lengths[peer] = *now;
+            shown.extras[peer] = *extra;
             let mut out = Line::new();
             let _ = write!(out, "net sizes peer={name}");
-            moved(&mut out, "out", &LENGTH_NAMES, &now[0], &zero);
-            moved(&mut out, "in", &LENGTH_NAMES, &now[1], &zero);
-            moved(&mut out, "pia", &PIA_NAMES, pia, &zero[..2]);
+            moved(&mut out, "out", &DATAGRAM_NAMES, &now[0], &zero);
+            moved(&mut out, "in", &DATAGRAM_NAMES, &now[1], &zero);
+            moved(&mut out, "pia", &PIA_NAMES, &pia[peer], &zero[..2]);
+            // Longer than the link size with the relay header on, and relay sends that failed.
+            moved(&mut out, "over", &OVER_NAMES, &extra[0], &zero[..2]);
+            moved(&mut out, "send", &FAULT_NAMES, &extra[1], &zero[..2]);
             line(out.text());
         }
     }
@@ -565,12 +704,22 @@ pub struct Shown {
     sockets_next_ms: u64,
     refused: [u64; 4],
     held: [Held; SLOTS],
-    lengths: [[[u64; 5]; 2]; PEERS + 1],
+    lengths: [[[u64; 9]; 2]; PEERS + 1],
+    extras: [[[u64; 2]; 2]; PEERS + 1],
+    ends: u64,
+    ended: [Ended; PEERS + 1],
     stream: [[u64; 2]; 4],
     stream_ends: [[u64; 2]; 2],
     stream_next_ms: u64,
     drops: [[[u64; 5]; DROP_KINDS]; 2],
     drops_next_ms: u64,
+}
+
+/// What a peer's last `net end` line covered.
+#[derive(Clone, Copy, Default)]
+struct Ended {
+    pia: u64,
+    large: [u64; 2],
 }
 
 #[derive(Clone, Copy, Default)]

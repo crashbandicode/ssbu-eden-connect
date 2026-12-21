@@ -634,7 +634,7 @@ fn sent_and_delivered_datagrams_are_counted_by_length_per_peer_and_a_quiet_socke
     assert_eq!(lines, [
         "net sock open=1 native=0 bound=1 implicit=0 closed=0 live=1 bind_port[other=1] close.kept[registry=1]",
         "net arrivals peers=1 out[p1=2] in[p1=3] match=1",
-        "net sizes peer=p1 out[64=1,256=1] in[32=1,256=1,more=1] pia[out=2,in=2]",
+        "net sizes peer=p1 out[64=1,256=1] in[32=1,256=1,512=1] pia[out=2,in=2]",
     ]);
     for line in &lines {
         for secret in ["10.13", "40123", "41"] {
@@ -650,7 +650,7 @@ fn sent_and_delivered_datagrams_are_counted_by_length_per_peer_and_a_quiet_socke
     a.delivery(peer, &frame, crate::outbox::Offer::Delivered);
     assert_eq!(all_arrival_lines(&a, &mut shown, 100_000), [
         "net arrivals peers=1 out[p1=2] in[p1=4] match=1",
-        "net sizes peer=p1 out[64=1,256=1] in[32=1,256=2,more=1] pia[out=2,in=3]",
+        "net sizes peer=p1 out[64=1,256=1] in[32=1,256=2,512=1] pia[out=2,in=3]",
     ]);
     assert_eq!(all_arrival_lines(&a, &mut shown, 100_000 + arrivals::QUIET_MS), ["net sock quiet port=other quiet_s=30 live=1"]);
     a.closed(3, 40_123);
@@ -1007,4 +1007,69 @@ fn a_datagram_given_up_is_counted_by_direction_reason_and_length() {
     // The mirrors of both directions feed it with the length the queue reports.
     let _: fn(Offer, usize) = delivered;
     let _: fn(Offer, usize) = forwarded;
+}
+
+#[test]
+fn a_pairing_end_names_which_side_went_quiet_first_and_large_datagrams_are_sized_against_the_link() {
+    let a = arrivals::Arrivals::new();
+    let mut shown = arrivals::Shown::default();
+    let peer = |n| std::net::Ipv4Addr::new(10, 13, 0, n);
+    let pia = |len: usize| {
+        let mut bytes = vec![0x32, 0xAB, 0x98, 0x64];
+        bytes.resize(len, 7);
+        bytes
+    };
+    let delivered = Offer::Delivered;
+    a.begin();
+    a.bound(2, 40_123, false);
+    // The opening exchange: lengths above 256 B have their own classes, and the ones that
+    // pass the link size with the relay header on (1385 B and up) are counted apart.
+    a.tick(10_000);
+    for len in [300, 600, 1100, 1384, 1385, 1472, 1473] {
+        a.sent(peer(1), &pia(len));
+    }
+    a.delivery(peer(1), &pia(1385), delivered);
+    a.delivery(peer(1), &pia(40), delivered);
+    a.send_fault(peer(1), false);
+    a.send_fault(peer(1), true);
+    a.send_fault(peer(1), true);
+    let lines = all_arrival_lines(&a, &mut shown, 10_001);
+    assert_eq!(lines[1..], [
+        "net arrivals peers=1 out[p1=7] match=1",
+        "net sizes peer=p1 out[512=1,1024=1,1280=1,1472=3,more=1] in[64=1,1472=1] pia[out=7,in=2] \
+         over[out=3,in=1] send[short=1,size=2]",
+    ]);
+    // Our last stream read went out 600 ms before the end; the peer was heard 100 ms before
+    // it and our last datagram left 1.5 s before it. The socket's close ends the pairing.
+    a.tick(12_000);
+    a.sent(peer(1), &pia(40));
+    a.tick(12_900);
+    a.stream(2, 38, Some(38));
+    a.tick(13_400);
+    a.delivery(peer(1), &pia(40), delivered);
+    a.tick(13_500);
+    a.closed(2, 40_123);
+    let lines = all_arrival_lines(&a, &mut shown, 13_600);
+    assert!(lines.contains(&"net end peer=p1 why=close in.quiet_ms=250 out.quiet_ms=2000 stream.out_ms=1000 \
+                             stream.in_ms=never large[out=7,in=1]".to_owned()), "{lines:?}");
+    // One line per ending: nothing more for that peer until it is heard again.
+    assert!(!all_arrival_lines(&a, &mut shown, 30_000).iter().any(|line| line.starts_with("net end")));
+    // A peer that goes silent with the socket still open: one line after the wait, with
+    // only what is new since its last one. A server ordinal that sends no peer-protocol
+    // datagram gets none.
+    a.tick(40_000);
+    a.delivery(peer(1), &pia(300), delivered);
+    a.delivery(peer(2), &[1; 20], delivered);
+    a.tick(40_200);
+    a.sent(peer(1), &pia(40));
+    assert!(!all_arrival_lines(&a, &mut shown, 40_200 + arrivals::END_QUIET_MS - 1).iter().any(|line| line.starts_with("net end")));
+    let ends: Vec<String> = all_arrival_lines(&a, &mut shown, 40_200 + arrivals::END_QUIET_MS)
+        .into_iter().filter(|line| line.starts_with("net end")).collect();
+    assert_eq!(ends, ["net end peer=p1 why=quiet in.quiet_ms=more out.quiet_ms=5000 stream.out_ms=more \
+                       stream.in_ms=never large[in=1]"]);
+    for line in &ends {
+        for secret in ["10.13", "40123"] {
+            assert!(!line.contains(secret), "{line}");
+        }
+    }
 }
