@@ -620,6 +620,10 @@ fn two_peers_sending_to_a_port_no_socket_holds_are_told_apart_by_ordinal_and_por
     arrivals.arrival(second, 7701, b"\x09HERE\x0e");
     arrivals.arrival(second, 51_000, &pia);
     arrivals.arrival(second, 7701, &[2, 0, 0]);
+    // What the game sent: to the first peer, and to one that has not been heard from.
+    arrivals.sent(first);
+    arrivals.sent(first);
+    arrivals.sent(std::net::Ipv4Addr::new(10, 13, 200, 5));
     let lines = arrival_lines(&arrivals, &mut shown, 1_000);
     assert_eq!(lines, [
         "net sock open=1 native=1 bound=1 implicit=0 closed=0 live=1",
@@ -627,11 +631,11 @@ fn two_peers_sending_to_a_port_no_socket_holds_are_told_apart_by_ordinal_and_por
         "net unbound n=2 peer=p2 port=rollback was=never kind=here size=16 version=14",
         "net unbound n=3 peer=p2 port=other was=never kind=pia size=128",
         "net unbound n=4 peer=p2 port=rollback was=never kind=rollback size=16",
-        "net arrivals peers=2 all[p1=2,p2=3] unbound[p1=1,p2=3] port[rollback=3,other=1] was[never=4] kind[here=2,rollback=1,pia=1] here.version=14",
+        "net arrivals peers=3 out[p1=2,p3=1] in[p1=2,p2=3] unbound[p1=1,p2=3] port[rollback=3,other=1] was[never=4] kind[here=2,rollback=1,pia=1] here.version=14",
     ]);
     // No address and no port number reaches a line.
     for line in &lines {
-        for secret in ["10.13", "7701", "40123", "51000", "41", "77"] {
+        for secret in ["10.13", "7701", "40123", "51000", "41", "77", "200"] {
             assert!(!line.contains(secret), "{line}");
         }
     }
@@ -642,7 +646,7 @@ fn two_peers_sending_to_a_port_no_socket_holds_are_told_apart_by_ordinal_and_por
         "net unbound n=5 peer=p1 port=rollback was=never kind=here size=16 version=14",
     ]);
     assert_eq!(arrival_lines(&arrivals, &mut shown, 1_000 + arrivals::PERIOD_MS), [
-        "net arrivals peers=2 all[p1=3,p2=3] unbound[p1=2,p2=3] port[rollback=4,other=1] was[never=5] kind[here=3,rollback=1,pia=1] here.version=14",
+        "net arrivals peers=3 out[p1=2,p3=1] in[p1=3,p2=3] unbound[p1=2,p2=3] port[rollback=4,other=1] was[never=5] kind[here=3,rollback=1,pia=1] here.version=14",
     ]);
 }
 
@@ -671,12 +675,15 @@ fn a_closed_port_is_named_and_only_the_first_arrivals_of_a_visit_get_a_line_each
     assert_eq!(lines[5], "net unbound n=5 peer=more port=other was=closed kind=other size=more");
     assert_eq!(
         lines[17],
-        "net arrivals peers=5 all[p1=5,p2=4,p3=4,p4=4,more=8] unbound[p1=5,p2=4,p3=4,p4=4,more=8] port[nex=1,other=24] was[closed=24,never=1] kind[empty=1,other=24]",
+        "net arrivals peers=5 in[p1=5,p2=4,p3=4,p4=4,more=8] unbound[p1=5,p2=4,p3=4,p4=4,more=8] port[nex=1,other=24] was[closed=24,never=1] kind[empty=1,other=24]",
     );
     // The same port bound again is live: its arrivals are delivered, not listed.
     arrivals.bound(49_200, false);
     arrivals.arrival(peers[0], 49_200, &[1]);
-    assert_eq!(arrival_lines(&arrivals, &mut shown, 20_000), ["net sock open=2 native=0 bound=1 implicit=1 closed=2 live=1"]);
+    assert_eq!(arrival_lines(&arrivals, &mut shown, 20_000), [
+        "net sock open=2 native=0 bound=1 implicit=1 closed=2 live=1",
+        "net arrivals peers=5 in[p1=6,p2=4,p3=4,p4=4,more=8] unbound[p1=5,p2=4,p3=4,p4=4,more=8] port[nex=1,other=24] was[closed=24,never=1] kind[empty=1,other=24]",
+    ]);
     // The next visit counts from nothing and lists its own first arrivals; the port stays known.
     arrivals.begin();
     arrivals.closed(49_200);
@@ -684,6 +691,6 @@ fn a_closed_port_is_named_and_only_the_first_arrivals_of_a_visit_get_a_line_each
     assert_eq!(arrival_lines(&arrivals, &mut shown, 40_000), [
         "net sock open=2 native=0 bound=1 implicit=1 closed=3 live=0",
         "net unbound n=1 peer=p1 port=other was=closed kind=other size=16",
-        "net arrivals peers=1 all[p1=1] unbound[p1=1] port[other=1] was[closed=1] kind[other=1]",
+        "net arrivals peers=1 in[p1=1] unbound[p1=1] port[other=1] was[closed=1] kind[other=1]",
     ]);
 }

@@ -73,6 +73,8 @@ pub struct Arrivals {
     epoch: AtomicU32,
     peers: [AtomicU32; PEERS],
     seen: [AtomicU64; PEERS + 1],
+    /// Game datagrams handed to the relay for each peer.
+    out: [AtomicU64; PEERS + 1],
     unbound: [AtomicU64; PEERS + 1],
     port: [AtomicU64; 4],
     was: [AtomicU64; 2],
@@ -94,6 +96,7 @@ impl Arrivals {
             epoch: AtomicU32::new(0),
             peers: [const { AtomicU32::new(0) }; PEERS],
             seen: [const { AtomicU64::new(0) }; PEERS + 1],
+            out: [const { AtomicU64::new(0) }; PEERS + 1],
             unbound: [const { AtomicU64::new(0) }; PEERS + 1],
             port: [const { AtomicU64::new(0) }; 4],
             was: [const { AtomicU64::new(0) }; 2],
@@ -149,11 +152,16 @@ impl Arrivals {
         for word in &self.peers {
             word.store(0, Relaxed);
         }
-        for count in self.seen.iter().chain(&self.unbound).chain(&self.port).chain(&self.was).chain(&self.kind) {
+        for count in self.seen.iter().chain(&self.out).chain(&self.unbound).chain(&self.port).chain(&self.was).chain(&self.kind) {
             count.store(0, Relaxed);
         }
         self.here_version.store(0, Relaxed);
         self.first_n.store(0, Relaxed);
+    }
+
+    /// One game datagram the forwarder gave the relay for 	o. Runs on the editor thread.
+    pub fn sent(&self, to: Ipv4Addr) {
+        self.out[self.peer(u32::from(to))].fetch_add(1, Relaxed);
     }
 
     /// One datagram the relay handed over for this seat. Runs on the visit's reader only.
@@ -189,10 +197,12 @@ impl Arrivals {
         for (index, word) in self.peers.iter().enumerate() {
             match word.load(Relaxed) {
                 known if known == address => return index,
-                0 => {
-                    word.store(address, Relaxed);
-                    return index;
-                }
+                // The reader and the editor thread can both meet a new peer.
+                0 => match word.compare_exchange(0, address, Relaxed, Relaxed) {
+                    Ok(_) => return index,
+                    Err(other) if other == address => return index,
+                    Err(_) => (),
+                },
                 _ => (),
             }
         }
@@ -239,16 +249,20 @@ impl Arrivals {
             line(out.text());
         }
         let seen: [u64; PEERS + 1] = core::array::from_fn(|slot| self.seen[slot].load(Relaxed));
+        let out_to: [u64; PEERS + 1] = core::array::from_fn(|slot| self.out[slot].load(Relaxed));
         let unbound: [u64; PEERS + 1] = core::array::from_fn(|slot| self.unbound[slot].load(Relaxed));
-        if unbound == shown.unbound || now_ms < shown.next_ms {
+        let totals = [seen, out_to, unbound];
+        if totals == shown.totals || now_ms < shown.next_ms {
             return;
         }
-        shown.unbound = unbound;
+        shown.totals = totals;
         shown.next_ms = now_ms + PERIOD_MS;
         let zero = [0; PEERS + 1];
         let mut out = Line::new();
-        let _ = write!(out, "net arrivals peers={}", seen.iter().filter(|count| **count != 0).count());
-        moved(&mut out, "all", &PEER_NAMES, &seen, &zero);
+        let peers = seen.iter().zip(&out_to).filter(|(seen, out)| **seen != 0 || **out != 0).count();
+        let _ = write!(out, "net arrivals peers={peers}");
+        moved(&mut out, "out", &PEER_NAMES, &out_to, &zero);
+        moved(&mut out, "in", &PEER_NAMES, &seen, &zero);
         moved(&mut out, "unbound", &PEER_NAMES, &unbound, &zero);
         let port: [u64; 4] = core::array::from_fn(|slot| self.port[slot].load(Relaxed));
         moved(&mut out, "port", &PORT_NAMES, &port, &zero[..4]);
@@ -268,7 +282,7 @@ impl Arrivals {
 pub struct Shown {
     epoch: u32,
     firsts: usize,
-    unbound: [u64; PEERS + 1],
+    totals: [[u64; PEERS + 1]; 3],
     next_ms: u64,
     sockets: [u64; 5],
     sockets_next_ms: u64,

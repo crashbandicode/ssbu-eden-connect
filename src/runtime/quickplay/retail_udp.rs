@@ -1091,7 +1091,11 @@ impl Forward {
                     return Ok(Offer::Refused(Refusal::NotReady));
                 }
                 match send(route, payload) {
-                    Ok(offer) => Ok(offer),
+                    Ok(offer) => {
+                        // Counted for events.log only (coordinator Ruling 531).
+                        if offer == Offer::Delivered { crate::net_state::ARRIVALS.sent(*route.to.ip()); }
+                        Ok(offer)
+                    }
                     Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(Offer::Refused(Refusal::Denied)),
                     Err(err) => {
                         crate::net_state::TAPS.send_error(err.kind());
