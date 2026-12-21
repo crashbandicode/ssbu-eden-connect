@@ -910,11 +910,12 @@ fn stream_reads_are_counted_by_service_and_length_and_match_peers_are_counted_pe
     let a = arrivals::Arrivals::new();
     let mut shown = arrivals::Shown::default();
     a.stream_end(1, false);
-    a.stream(2, 40);
-    a.stream(2, 300);
-    a.stream(3, 1_000);
+    a.stream(2, 40, Some(40));
+    a.stream(2, 100, None);
+    a.stream(2, 200, Some(300));
+    a.stream(3, 1_000, Some(1_000));
     // A stream that is not counted adds nothing.
-    a.stream(usize::MAX, 5);
+    a.stream(usize::MAX, 5, Some(5));
     assert_eq!(all_arrival_lines(&a, &mut shown, 1_000), [
         "net stream secure[open=1] secure.out[seg=2,bytes=340] secure.in[seg=1,bytes=1000] secure.out.len[64=1,more=1] secure.in.len[more=1]",
     ]);
@@ -941,4 +942,34 @@ fn stream_reads_are_counted_by_service_and_length_and_match_peers_are_counted_pe
     for line in &lines {
         assert!(!line.contains("10.13") && !line.contains("40123"), "{line}");
     }
+}
+
+#[test]
+fn match_senders_do_not_cross_visits_or_silently_saturate() {
+    let a = arrivals::Arrivals::new();
+    let mut shown = arrivals::Shown::default();
+    let peer = |n| std::net::Ipv4Addr::new(10, 13, 0, n);
+    let pia = [0x32, 0xAB, 0x98, 0x64];
+    let delivered = crate::outbox::Offer::from_loopback_write(Ok(4), 4);
+    a.begin();
+    a.sent(peer(1), &pia);
+    let _ = all_arrival_lines(&a, &mut shown, 100);
+    a.delivery(peer(1), &pia, delivered);
+    assert!(all_arrival_lines(&a, &mut shown, 101).is_empty());
+    // The reader was replaced before its next totals line.
+    a.begin();
+    a.sent(peer(2), &pia);
+    let lines = all_arrival_lines(&a, &mut shown, 200);
+    assert_eq!(lines[0], "net arrivals peers=1 out[p1=1]");
+    for n in 1..=10 {
+        a.delivery(peer(n), &pia, delivered);
+    }
+    let lines = all_arrival_lines(&a, &mut shown, 200 + arrivals::PERIOD_MS);
+    assert!(lines[0].ends_with(" match=9+"), "{lines:?}");
+    // Two senders beyond p8 must still be distinct in the next interval.
+    for n in [9, 10, 9] {
+        a.delivery(peer(n), &pia, delivered);
+    }
+    let lines = all_arrival_lines(&a, &mut shown, 200 + arrivals::PERIOD_MS * 2);
+    assert!(lines[0].ends_with(" match=2"), "{lines:?}");
 }

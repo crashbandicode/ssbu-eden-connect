@@ -588,7 +588,6 @@ impl Pipe {
                 Ok(count) => {
                     self.start = 0;
                     self.end = count;
-                    crate::net_state::ARRIVALS.stream(self.tap, count);
                 }
                 Err(err) if retryable(&err) => return Ok(true),
                 Err(err) => return Err(err),
@@ -600,6 +599,7 @@ impl Pipe {
             Ok(0) => Err(io::ErrorKind::WriteZero.into()),
             Ok(count) => {
                 self.start += count;
+                crate::net_state::ARRIVALS.stream(self.tap, count, (self.start == self.end).then_some(self.end));
                 Ok(true)
             }
             Err(err) if retryable(&err) => Ok(true),

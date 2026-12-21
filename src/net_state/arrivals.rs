@@ -47,8 +47,8 @@ const TAP_LENGTH_NAMES: [&str; 4] = ["auth.out.len", "auth.in.len", "secure.out.
 const SERVICE_NAMES: [&str; 2] = ["auth", "secure"];
 const COUNT_NAMES: [&str; 2] = ["seg", "bytes"];
 const END_NAMES: [&str; 2] = ["open", "closed"];
-/// Distinct senders of the game's peer protocol told apart between two totals lines.
-const RECENT: usize = 8;
+/// Keep one extra sender so a full set can report a lower bound.
+const RECENT: usize = PEERS + 1;
 
 fn length_class(len: usize) -> usize {
     match len {
@@ -169,13 +169,15 @@ impl Arrivals {
         }
     }
 
-    /// The matchmaking proxy forwarded one read of `bytes` (`TAP_NAMES` order). Counted
-    /// only: nothing of the stream is read here. Runs on the editor thread.
-    pub fn stream(&self, tap: usize, bytes: usize) {
+    /// A proxy write succeeded. A short write advances bytes only. Count the
+    /// read and its original length once, when the last byte is forwarded.
+    pub fn stream(&self, tap: usize, bytes: usize, completed: Option<usize>) {
         if let (Some(counts), Some(lengths)) = (self.stream.get(tap), self.stream_len.get(tap)) {
-            counts[0].fetch_add(1, Relaxed);
             counts[1].fetch_add(bytes as u64, Relaxed);
-            lengths[length_class(bytes)].fetch_add(1, Relaxed);
+            if let Some(len) = completed {
+                counts[0].fetch_add(1, Relaxed);
+                lengths[length_class(len)].fetch_add(1, Relaxed);
+            }
         }
     }
 
@@ -238,7 +240,7 @@ impl Arrivals {
     pub fn begin(&self) {
         self.update(|| {
             self.epoch.fetch_add(1, Relaxed);
-            for word in &self.peers {
+            for word in self.peers.iter().chain(&self.recent) {
                 word.store(0, Relaxed);
             }
             for count in self.seen.iter().chain(&self.out).chain(&self.unbound).chain(&self.port).chain(&self.was).chain(&self.kind)
@@ -470,7 +472,8 @@ impl Arrivals {
         // totals line: the match peers of this search, whatever their ordinals.
         let matched = self.recent.iter().filter(|word| word.swap(0, Relaxed) != 0).count();
         if matched != 0 {
-            let _ = write!(out, " match={matched}");
+            let suffix = if matched == RECENT { "+" } else { "" };
+            let _ = write!(out, " match={matched}{suffix}");
         }
         line(out.text());
         // Sizes give evidence about traffic during a stall. They do not decode frame data.

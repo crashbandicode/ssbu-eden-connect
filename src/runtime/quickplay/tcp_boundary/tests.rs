@@ -266,3 +266,24 @@ fn expired_visit_withdraws_listeners_and_closes_old_buffers() {
     assert!(successor.drained());
     assert!(authorize(next, Service::Secure, 30124).is_some());
 }
+
+#[test]
+fn revoked_stream_read_is_not_counted_as_forwarded() {
+    let (mut guest, from) = tcp_pair();
+    let (to, mut upstream) = tcp_pair();
+    let mut pipe = Pipe::new();
+    pipe.tap = 0;
+    guest.write_all(b"test").unwrap();
+    let mut checks = 0;
+    let result = pipe.pump(&from, &to, &mut || {
+        checks += 1;
+        if checks == 1 { Ok(()) } else { Err(io::ErrorKind::NotConnected.into()) }
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotConnected);
+    assert!(pipe.end > 0);
+    drop(to);
+    assert_eq!(upstream.read(&mut [0; 4]).unwrap(), 0);
+    crate::net_state::ARRIVALS.report(&mut Default::default(), 10_000, |line| {
+        assert!(!line.contains("auth.out["), "{line}");
+    });
+}
