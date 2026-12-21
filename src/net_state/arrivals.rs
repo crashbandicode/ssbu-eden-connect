@@ -33,6 +33,24 @@ const WAS_NAMES: [&str; 2] = ["closed", "never"];
 const KIND_NAMES: [&str; 5] = ["here", "rollback", "pia", "empty", "other"];
 const SIZE_NAMES: [&str; 4] = ["16", "128", "512", "more"];
 const SOCKET_NAMES: [&str; 5] = ["open", "native", "bound", "implicit", "closed"];
+/// Payload length buckets of a datagram that went to or came from a bound game socket.
+const LENGTH_NAMES: [&str; 5] = ["32", "64", "128", "256", "more"];
+const PIA_NAMES: [&str; 2] = ["out", "in"];
+/// Why a close the game asked for did not close: the socket table was busy, the socket
+/// was not known, the registry was busy, the system's close failed.
+const KEPT_NAMES: [&str; 4] = ["busy", "unknown", "registry", "native"];
+/// A bound socket with no arrival for this long gets one line.
+pub const QUIET_MS: u64 = 30_000;
+
+fn length_class(len: usize) -> usize {
+    match len {
+        0..=32 => 0,
+        33..=64 => 1,
+        65..=128 => 2,
+        129..=256 => 3,
+        _ => 4,
+    }
+}
 
 const ROLLBACK_PORT: u16 = 7701;
 const PIA_MAGIC: [u8; 4] = [0x32, 0xAB, 0x98, 0x64];
@@ -90,6 +108,16 @@ pub struct Arrivals {
     closes: [AtomicU64; 4],
     /// `SOCKET_NAMES` order, since boot.
     sockets: [AtomicU64; 5],
+    /// `KEPT_NAMES` order, since boot.
+    refused: [AtomicU64; 4],
+    /// Per slot: the bind count when it got its port (zero: no port) and arrivals for it.
+    stamp: [AtomicU32; SLOTS],
+    slot_in: [AtomicU64; SLOTS],
+    /// Per peer, by `LENGTH_NAMES`: datagrams sent, and received for a bound socket.
+    out_len: [[AtomicU64; 5]; PEERS + 1],
+    in_len: [[AtomicU64; 5]; PEERS + 1],
+    /// Per peer, `PIA_NAMES` order: those of them in the game's own peer protocol.
+    pia: [[AtomicU64; 2]; PEERS + 1],
 }
 
 pub static ARRIVALS: Arrivals = Arrivals::new();
@@ -114,6 +142,20 @@ impl Arrivals {
             binds: [const { AtomicU64::new(0) }; 4],
             closes: [const { AtomicU64::new(0) }; 4],
             sockets: [const { AtomicU64::new(0) }; 5],
+            refused: [const { AtomicU64::new(0) }; 4],
+            stamp: [const { AtomicU32::new(0) }; SLOTS],
+            slot_in: [const { AtomicU64::new(0) }; SLOTS],
+            out_len: [const { [const { AtomicU64::new(0) }; 5] }; PEERS + 1],
+            in_len: [const { [const { AtomicU64::new(0) }; 5] }; PEERS + 1],
+            pia: [const { [const { AtomicU64::new(0) }; 2] }; PEERS + 1],
+        }
+    }
+
+    /// The game asked to close a socket and it stayed open (`KEPT_NAMES` order). Runs
+    /// in the game's hook.
+    pub fn close_kept(&self, why: usize) {
+        if let Some(count) = self.refused.get(why) {
+            count.fetch_add(1, Relaxed);
         }
     }
 
@@ -131,6 +173,8 @@ impl Arrivals {
             self.history[usize::from(port) / 64].fetch_or(1 << (port % 64), Relaxed);
             self.binds[port_class(port)].fetch_add(1, Relaxed);
             self.sockets[2 + usize::from(implicit)].fetch_add(1, Relaxed);
+            let binds = self.sockets[2].load(Relaxed) + self.sockets[3].load(Relaxed);
+            self.stamp[slot].store((binds as u32).max(1), Relaxed);
         }
     }
 
@@ -138,6 +182,7 @@ impl Arrivals {
     pub fn closed(&self, slot: usize, port: u16) {
         if let Some(live) = self.live.get(slot) {
             live.store(0, Relaxed);
+            self.stamp[slot].store(0, Relaxed);
             if port != 0 {
                 self.closes[port_class(port)].fetch_add(1, Relaxed);
             }
@@ -163,7 +208,9 @@ impl Arrivals {
             for word in &self.peers {
                 word.store(0, Relaxed);
             }
-            for count in self.seen.iter().chain(&self.out).chain(&self.unbound).chain(&self.port).chain(&self.was).chain(&self.kind) {
+            for count in self.seen.iter().chain(&self.out).chain(&self.unbound).chain(&self.port).chain(&self.was).chain(&self.kind)
+                .chain(self.out_len.iter().flatten()).chain(self.in_len.iter().flatten()).chain(self.pia.iter().flatten())
+            {
                 count.store(0, Relaxed);
             }
             self.here_version.store(0, Relaxed);
@@ -172,8 +219,13 @@ impl Arrivals {
     }
 
     /// One game datagram the forwarder gave the relay for that peer. Runs on the editor thread.
-    pub fn sent(&self, to: Ipv4Addr) {
-        self.out[self.peer(u32::from(to))].fetch_add(1, Relaxed);
+    pub fn sent(&self, to: Ipv4Addr, payload: &[u8]) {
+        let peer = self.peer(u32::from(to));
+        self.out[peer].fetch_add(1, Relaxed);
+        self.out_len[peer][length_class(payload.len())].fetch_add(1, Relaxed);
+        if payload.starts_with(&PIA_MAGIC) {
+            self.pia[peer][0].fetch_add(1, Relaxed);
+        }
     }
 
     /// One datagram the relay handed over for this seat. Runs on the visit's reader only.
@@ -184,7 +236,12 @@ impl Arrivals {
     fn record(&self, from: Ipv4Addr, port: u16, payload: &[u8]) {
         let peer = self.peer(u32::from(from));
         self.seen[peer].fetch_add(1, Relaxed);
-        if port != 0 && self.live.iter().any(|entry| entry.load(Relaxed) == port) {
+        if let Some(slot) = self.live.iter().position(|entry| entry.load(Relaxed) == port).filter(|_| port != 0) {
+            self.slot_in[slot].fetch_add(1, Relaxed);
+            self.in_len[peer][length_class(payload.len())].fetch_add(1, Relaxed);
+            if payload.starts_with(&PIA_MAGIC) {
+                self.pia[peer][1].fetch_add(1, Relaxed);
+            }
             return;
         }
         let bit = 1 << (port % 64);
@@ -227,8 +284,23 @@ impl Arrivals {
     /// Called from the room worker; `line` gets each new line.
     pub fn report(&self, shown: &mut Shown, now_ms: u64, mut line: impl FnMut(&str)) {
         let sockets = snapshot(&self.sockets);
-        if sockets != shown.sockets && now_ms >= shown.sockets_next_ms {
-            let live = self.live.iter().filter(|entry| entry.load(Relaxed) != 0).count();
+        let refused = snapshot(&self.refused);
+        let live = self.live.iter().filter(|entry| entry.load(Relaxed) != 0).count();
+        // A bound socket nothing arrives for: the game kept it past its match, or a close
+        // was refused. One line per bind.
+        for (slot, held) in shown.held.iter_mut().enumerate() {
+            let (stamp, count) = (self.stamp[slot].load(Relaxed), self.slot_in[slot].load(Relaxed));
+            if stamp == 0 || (stamp, count) != (held.stamp, held.count) {
+                *held = Held { stamp, count, since_ms: now_ms, said: false };
+            } else if !held.said && now_ms.saturating_sub(held.since_ms) >= QUIET_MS {
+                held.said = true;
+                let mut out = Line::new();
+                let port = PORT_NAMES[port_class(self.live[slot].load(Relaxed))];
+                let _ = write!(out, "net sock quiet port={port} quiet_s={} live={live}", QUIET_MS / 1000);
+                line(out.text());
+            }
+        }
+        if (sockets != shown.sockets || refused != shown.refused) && now_ms >= shown.sockets_next_ms {
             let mut out = Line::new();
             let _ = out.write_str("net sock");
             for (name, count) in SOCKET_NAMES.iter().zip(sockets) {
@@ -239,8 +311,10 @@ impl Arrivals {
                 let totals = snapshot(counts);
                 moved(&mut out, name, &PORT_NAMES, &totals, &[0; 4]);
             }
+            moved(&mut out, "close.kept", &KEPT_NAMES, &refused, &[0; 4]);
             line(out.text());
             shown.sockets = sockets;
+            shown.refused = refused;
             shown.sockets_next_ms = now_ms + PERIOD_MS;
         }
         // Copy before the first visit line. SD writes can straddle an entire
@@ -259,12 +333,22 @@ impl Arrivals {
         let was = snapshot(&self.was);
         let kind = snapshot(&self.kind);
         let version = self.here_version.load(Relaxed);
+        let lengths: [[[u64; 5]; 2]; PEERS + 1] =
+            core::array::from_fn(|peer| [snapshot(&self.out_len[peer]), snapshot(&self.in_len[peer])]);
+        let pia: [[u64; 2]; PEERS + 1] = core::array::from_fn(|peer| snapshot(&self.pia[peer]));
         fence(Acquire);
         if seq != self.seq.load(Relaxed) {
             return;
         }
         if epoch != shown.epoch {
-            *shown = Shown { epoch, sockets: shown.sockets, sockets_next_ms: shown.sockets_next_ms, ..Shown::default() };
+            *shown = Shown {
+                epoch,
+                sockets: shown.sockets,
+                sockets_next_ms: shown.sockets_next_ms,
+                refused: shown.refused,
+                held: shown.held,
+                ..Shown::default()
+            };
         }
         while shown.firsts < first_n {
             let record = firsts[shown.firsts] as usize;
@@ -306,6 +390,20 @@ impl Arrivals {
             let _ = write!(out, " here.version={version}");
         }
         line(out.text());
+        // What was sent to and delivered from each peer, by length: a stall shows whether
+        // the far side still sent frames or only kept the link alive.
+        for (((name, now), was), pia) in PEER_NAMES.iter().zip(&lengths).zip(&mut shown.lengths).zip(&pia) {
+            if now == was {
+                continue;
+            }
+            *was = *now;
+            let mut out = Line::new();
+            let _ = write!(out, "net sizes peer={name}");
+            moved(&mut out, "out", &LENGTH_NAMES, &now[0], &zero);
+            moved(&mut out, "in", &LENGTH_NAMES, &now[1], &zero);
+            moved(&mut out, "pia", &PIA_NAMES, pia, &zero[..2]);
+            line(out.text());
+        }
     }
 }
 
@@ -322,4 +420,15 @@ pub struct Shown {
     next_ms: u64,
     sockets: [u64; 5],
     sockets_next_ms: u64,
+    refused: [u64; 4],
+    held: [Held; SLOTS],
+    lengths: [[[u64; 5]; 2]; PEERS + 1],
+}
+
+#[derive(Clone, Copy, Default)]
+struct Held {
+    stamp: u32,
+    count: u64,
+    since_ms: u64,
+    said: bool,
 }

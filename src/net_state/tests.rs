@@ -598,10 +598,61 @@ fn file_service_token_never_goes_to_the_journal() {
     assert_eq!(journal_lines(&mut journal, &taps, file), ["net visit=requested service=file route=relay"]);
 }
 
-fn arrival_lines(arrivals: &arrivals::Arrivals, shown: &mut arrivals::Shown, now_ms: u64) -> Vec<String> {
+fn all_arrival_lines(arrivals: &arrivals::Arrivals, shown: &mut arrivals::Shown, now_ms: u64) -> Vec<String> {
     let mut lines = Vec::new();
     arrivals.report(shown, now_ms, |line| lines.push(line.to_owned()));
     lines
+}
+
+/// Without the per-peer length lines and the quiet-socket line, which have their own test.
+fn arrival_lines(arrivals: &arrivals::Arrivals, shown: &mut arrivals::Shown, now_ms: u64) -> Vec<String> {
+    let mut lines = all_arrival_lines(arrivals, shown, now_ms);
+    lines.retain(|line| !line.starts_with("net sizes") && !line.starts_with("net sock quiet"));
+    lines
+}
+
+#[test]
+fn sent_and_delivered_datagrams_are_counted_by_length_per_peer_and_a_quiet_socket_or_kept_close_is_named() {
+    let a = arrivals::Arrivals::new();
+    let mut shown = arrivals::Shown::default();
+    let peer = std::net::Ipv4Addr::new(10, 13, 7, 41);
+    let mut frame = vec![0x32, 0xAB, 0x98, 0x64];
+    frame.resize(200, 7);
+    a.begin();
+    a.opened(true);
+    a.bound(3, 40_123, false);
+    a.arrival(peer, 40_123, &frame[..20]);
+    a.arrival(peer, 40_123, &frame);
+    a.arrival(peer, 40_123, &[1; 300]);
+    a.sent(peer, &frame[..60]);
+    a.sent(peer, &frame);
+    a.close_kept(2);
+    let lines = all_arrival_lines(&a, &mut shown, 1_000);
+    assert_eq!(lines, [
+        "net sock open=1 native=0 bound=1 implicit=0 closed=0 live=1 bind_port[other=1] close.kept[registry=1]",
+        "net arrivals peers=1 out[p1=2] in[p1=3]",
+        "net sizes peer=p1 out[64=1,256=1] in[32=1,256=1,more=1] pia[out=2,in=2]",
+    ]);
+    for line in &lines {
+        for secret in ["10.13", "40123", "41"] {
+            assert!(!line.contains(secret), "{line}");
+        }
+    }
+    // Nothing arrives for the bound socket: one line once the wait is over, and no second.
+    assert!(all_arrival_lines(&a, &mut shown, 1_000 + arrivals::QUIET_MS - 1).is_empty());
+    assert_eq!(all_arrival_lines(&a, &mut shown, 1_000 + arrivals::QUIET_MS), ["net sock quiet port=other quiet_s=30 live=1"]);
+    assert!(all_arrival_lines(&a, &mut shown, 1_000 + 2 * arrivals::QUIET_MS).is_empty());
+    // An arrival starts the wait again.
+    a.arrival(peer, 40_123, &frame);
+    assert_eq!(all_arrival_lines(&a, &mut shown, 100_000), [
+        "net arrivals peers=1 out[p1=2] in[p1=4]",
+        "net sizes peer=p1 out[64=1,256=1] in[32=1,256=2,more=1] pia[out=2,in=3]",
+    ]);
+    assert_eq!(all_arrival_lines(&a, &mut shown, 100_000 + arrivals::QUIET_MS), ["net sock quiet port=other quiet_s=30 live=1"]);
+    a.closed(3, 40_123);
+    assert_eq!(all_arrival_lines(&a, &mut shown, 200_000), [
+        "net sock open=1 native=0 bound=1 implicit=0 closed=1 live=0 bind_port[other=1] close_port[other=1] close.kept[registry=1]",
+    ]);
 }
 
 #[test]
@@ -621,9 +672,9 @@ fn two_peers_sending_to_a_port_no_socket_holds_are_told_apart_by_ordinal_and_por
     arrivals.arrival(second, 51_000, &pia);
     arrivals.arrival(second, 7701, &[2, 0, 0]);
     // What the game sent: to the first peer, and to one that has not been heard from.
-    arrivals.sent(first);
-    arrivals.sent(first);
-    arrivals.sent(std::net::Ipv4Addr::new(10, 13, 200, 5));
+    arrivals.sent(first, &[0; 40]);
+    arrivals.sent(first, &[0; 40]);
+    arrivals.sent(std::net::Ipv4Addr::new(10, 13, 200, 5), &[0; 40]);
     let lines = arrival_lines(&arrivals, &mut shown, 1_000);
     assert_eq!(lines, [
         "net sock open=1 native=1 bound=1 implicit=0 closed=0 live=1 bind_port[other=1]",
@@ -721,7 +772,7 @@ fn a_new_lease_during_a_log_write_cannot_replace_the_previous_visits_lines() {
     a.begin();
     a.arrival(peer, 7701, &[1]);
     a.arrival(peer, 7701, &[1]);
-    a.sent(peer);
+    a.sent(peer, &[0; 40]);
     let mut lines = Vec::new();
     a.report(&mut shown, 100, |line| {
         lines.push(line.to_owned());
@@ -730,10 +781,12 @@ fn a_new_lease_during_a_log_write_cannot_replace_the_previous_visits_lines() {
             a.begin();
             a.arrival(peer, 60_000, &[]);
             a.arrival(peer, 60_000, &[]);
-            a.sent(peer);
-            a.sent(peer);
+            a.sent(peer, &[0; 40]);
+            a.sent(peer, &[0; 40]);
         }
     });
+    // The per-peer length line has its own test.
+    lines.retain(|line| !line.starts_with("net sizes"));
     assert_eq!(lines.len(), 3);
     assert!(lines[1].contains("port=rollback"));
     assert!(lines[2].contains("port[rollback=2]"));
@@ -777,19 +830,19 @@ fn both_directions_share_an_ordinal_and_an_outbound_only_change_gets_a_total() {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             start.wait();
-            a.sent(peer);
+            a.sent(peer, &[0; 40]);
         });
         start.wait();
         a.arrival(peer, 40_000, &[]);
     });
     assert_eq!(arrival_lines(&a, &mut shown, 0)[1], "net arrivals peers=1 out[p1=1] in[p1=1]");
-    a.sent(peer);
+    a.sent(peer, &[0; 40]);
     assert!(arrival_lines(&a, &mut shown, arrivals::PERIOD_MS - 1).is_empty());
     assert_eq!(arrival_lines(&a, &mut shown, arrivals::PERIOD_MS), [
         "net arrivals peers=1 out[p1=2] in[p1=1]",
     ]);
     a.begin();
-    a.sent(std::net::Ipv4Addr::BROADCAST);
+    a.sent(std::net::Ipv4Addr::BROADCAST, &[0; 40]);
     assert_eq!(arrival_lines(&a, &mut shown, arrivals::PERIOD_MS + 1), [
         "net arrivals peers=1 out[p1=1]",
     ]);

@@ -576,14 +576,17 @@ unsafe fn close_device(close: Close, original: usize, fd: i32, native: usize) ->
     let Ok(mut state) = STATE.try_lock() else {
         // The game clears the fd even when Close fails. A retained ticket
         // keeps the visit unresolved if this close cannot be qualified.
+        crate::net_state::ARRIVALS.close_kept(0);
         return fail(11) as usize;
     };
     let Some(index) = state.device(fd, native) else {
+        crate::net_state::ARRIVALS.close_kept(1);
         return fail(107) as usize;
     };
     let device = state.devices[index].unwrap();
     let Ok(operation) = REGISTRY.begin_close(device.ticket) else {
         REGISTRY.uncertain(device.ticket.owner());
+        crate::net_state::ARRIVALS.close_kept(2);
         return fail(11) as usize;
     };
     let result = unsafe { close(fd) };
@@ -599,6 +602,7 @@ unsafe fn close_device(close: Close, original: usize, fd: i32, native: usize) ->
         }
     } else {
         REGISTRY.uncertain(device.ticket.owner());
+        crate::net_state::ARRIVALS.close_kept(3);
     }
     result as usize
 }
@@ -1093,7 +1097,7 @@ impl Forward {
                 match send(route, payload) {
                     Ok(offer) => {
                         // Counted for events.log only (coordinator Ruling 531).
-                        if offer == Offer::Delivered { crate::net_state::ARRIVALS.sent(*route.to.ip()); }
+                        if offer == Offer::Delivered { crate::net_state::ARRIVALS.sent(*route.to.ip(), payload); }
                         Ok(offer)
                     }
                     Err(err) if err.kind() == io::ErrorKind::InvalidInput => Ok(Offer::Refused(Refusal::Denied)),
