@@ -1424,9 +1424,10 @@ fn peer_ordinals_start_afresh_at_each_pairing_and_the_room_is_named_once_with_st
         b.delivery(peer(3), &pia, Offer::Delivered);
         b.closed(0, 40_000);
         let lines = room_lines(&b, &mut other, 1_000);
+        let end = lines.iter().find(|line| line.starts_with("net end")).expect("an end line");
         match salt {
-            Some(_) => assert!(tag_of(&lines[1]) != tags[1], "{lines:?}"),
-            None => assert!(lines[1].starts_with("net end peer=p1 why=close "), "{lines:?}"),
+            Some(_) => assert!(tag_of(end) != tags[1], "{lines:?}"),
+            None => assert!(end.starts_with("net end peer=p1 why=close "), "{lines:?}"),
         }
         let last = room_lines(&b, &mut other, 1_000 + arrivals::END_QUIET_MS);
         assert_eq!(last.iter().any(|line| line.starts_with("net room")), salt.is_some(), "{last:?}");
