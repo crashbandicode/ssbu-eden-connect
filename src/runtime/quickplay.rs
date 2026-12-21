@@ -479,8 +479,8 @@ impl<P: EntryProvider> Entry<P> {
         }
         if let Some(forward) = &mut self.udp {
             let delivery = forward.delivery();
-            lease.drain(ms, &delivery, |route, bytes| {
-                let outcome = forward.deliver(route, bytes);
+            lease.drain(ms, &delivery, |serial, route, bytes| {
+                let outcome = forward.deliver(serial, route, bytes);
                 crate::net_state::ARRIVALS.delivery(*route.from.ip(), bytes, outcome);
                 outcome
             });

@@ -4,7 +4,7 @@ use super::{
     account::Scope,
     enum_serial::{live as serial_word, DeviceSerials, Lookup, BUSY, LOCAL, MISMATCH},
     native_scope, BoundService, BoundUdp, ServiceId, ServiceScope,
-    udp_gate::{try_few, Ports, Scratch},
+    udp_gate::{try_table, Direction, Ports, Scratch},
 };
 use crate::{
     https::Visit,
@@ -124,9 +124,9 @@ pub(super) static PORTS: Ports = Ports::new();
 /// Packing buffers for the relay path of the send and receive hooks.
 static SCRATCH: Scratch = Scratch::new(BUFFER);
 
-/// The socket table for a hook: a few immediate tries, never a wait.
+/// The socket table for a hook: one immediate attempt, never a wait.
 fn table() -> Option<MutexGuard<'static, State>> {
-    try_few(&STATE)
+    try_table(&STATE)
 }
 
 // Lock-free mirror of `State::devices` for the game's send hooks. Written only
@@ -374,7 +374,7 @@ fn device_io(device: Device) -> Result<(BoundService, IoPermit<'static>), isize>
     REGISTRY.io(ticket).map(|permit| (bound, permit)).map_err(|refused| fail(refused.native_errno()))
 }
 
-unsafe fn bind_guest(bind: Bind, fd: i32, address: *const Address, len: u32) -> i32 {
+unsafe fn bind_guest(bind: Bind, (fd, ticket): (i32, Ticket), address: *const Address, len: u32) -> i32 {
     let scope = native_scope();
     let Ok(mut state) = STATE.try_lock() else { return fail(11) as i32 };
     let Some(index) = state.descriptor(fd) else { return fail(107) as i32 };
@@ -403,14 +403,14 @@ unsafe fn bind_guest(bind: Bind, fd: i32, address: *const Address, len: u32) -> 
     };
     owner.port = port;
     state.slots[index] = Some(owner);
-    PORTS.set(index, port);
+    PORTS.set(index, port, ticket.serial());
     crate::net_state::ARRIVALS.bound(index, port, false);
     0
 }
 
 unsafe fn send_guest(
     (send, bind): (SendTo, Bind),
-    fd: i32,
+    (fd, ticket): (i32, Ticket),
     data: *const u8,
     n: usize,
     flags: i32,
@@ -463,19 +463,19 @@ unsafe fn send_guest(
         };
         owner.port = port;
         state.slots[index] = Some(owner);
-        PORTS.set(index, port);
+        PORTS.set(index, port, ticket.serial());
         crate::net_state::ARRIVALS.bound(index, port, true);
     }
     // The table is released before the native call: the forwarder and Pia's other
     // thread need it meanwhile. The caller's registry permit keeps the descriptor,
     // and the forwarder checks the serial packed here against the table again.
+    let Some(mut scratch) = SCRATCH.claim(index, Direction::Send) else { return refuse(11) };
     drop(state);
     let data = if n == 0 {
         &[]
     } else {
         unsafe { std::slice::from_raw_parts(data, n) }
     };
-    let Some(mut scratch) = SCRATCH.claim() else { return refuse(11) };
     let packet = scratch.bytes();
     let Some(length) = pack(packet, owner.serial, to, data) else {
         return refuse(90);
@@ -503,9 +503,8 @@ unsafe fn recv_guest(
 ) -> isize {
     let scope = native_scope();
     let Some(mut state) = table() else { return fail(11) };
-    let Some(owner) = state.descriptor(fd).and_then(|index| state.slots[index]) else {
-        return fail(107);
-    };
+    let Some(index) = state.descriptor(fd) else { return fail(107) };
+    let Some(owner) = state.slots[index] else { return fail(107) };
     let fixed = state.fixed_owner(owner.visit).filter(|_| owner.serial == 0);
     let relay = state.active(owner.visit, scope).filter(|_| owner.serial != 0);
     if fixed.is_none() && relay.is_none() { return fail(107); }
@@ -525,8 +524,8 @@ unsafe fn recv_guest(
         };
         &mut packet[..]
     } else {
+        let Some(claim) = SCRATCH.claim(index, Direction::Receive) else { return fail(11) };
         drop(state);
-        let Some(claim) = SCRATCH.claim() else { return fail(11) };
         scratch.insert(claim).bytes()
     };
     let mut source = super::super::native(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
@@ -629,7 +628,7 @@ unsafe fn close_device(close: Close, original: usize, fd: i32, native: usize) ->
                 crate::net_state::ARRIVALS.closed(slot, owner.port);
             }
             state.slots[slot] = None;
-            PORTS.set(slot, 0);
+            PORTS.set(slot, 0, 0);
         }
     } else {
         REGISTRY.uncertain(device.ticket.owner());
@@ -645,7 +644,7 @@ unsafe fn bind_device(
     if bound.service == ServiceId::Nintendo || !device.udp {
         unsafe { bind(fd, address, len) }
     } else {
-        unsafe { bind_guest(bind, fd, address, len) }
+        unsafe { bind_guest(bind, (fd, device.ticket), address, len) }
     }
 }
 
@@ -658,7 +657,7 @@ unsafe fn send_device(
     if bound.service == ServiceId::Nintendo {
         unsafe { send(fd, data, n, flags, address, len) }
     } else if device.udp {
-        unsafe { send_guest((send, bind), fd, data, n, flags, address, len) }
+        unsafe { send_guest((send, bind), (fd, device.ticket), data, n, flags, address, len) }
     } else {
         fail(107)
     }
@@ -1021,7 +1020,8 @@ impl Forward {
             outgoing: vec![0; BUFFER].into_boxed_slice(),
             held: Held::new(),
             delivery: Arc::new(Counts::mirrored(crate::net_state::delivered)),
-            forwarding: Counts::mirrored(crate::net_state::forwarded),
+            // Held includes the local envelope. The log counts the game's bytes.
+            forwarding: Counts::mirrored(|offer, len| crate::net_state::forwarded(offer, len.saturating_sub(HEADER))),
         })
     }
 
@@ -1029,7 +1029,7 @@ impl Forward {
     /// try-locked, so this path cannot wait on a game hook in either order
     /// (the open hook takes the registry before STATE). Contention on either
     /// is Busy: the datagram stays queued. STATE is released before the write.
-    pub(super) fn deliver(&mut self, route: Route, payload: &[u8]) -> Offer {
+    pub(super) fn deliver(&mut self, serial: u32, route: Route, payload: &[u8]) -> Offer {
         let visit = self.publication.visit;
         let state = match STATE.try_lock() {
             Ok(state) => state,
@@ -1050,6 +1050,8 @@ impl Forward {
         };
         let Some(ticket) = state.datagram_ticket(owner.fd)
             .filter(|ticket| ticket.owner() == self.publication.bound) else { return Offer::Refused(Refusal::NoTicket) };
+        // A delayed frame cannot follow a port across Close, even if the fd number is reused.
+        if !ticket.matches_fd(owner.fd, serial) { return Offer::Refused(Refusal::Stale); }
         let _permit = match REGISTRY.io(ticket) {
             Ok(permit) => permit,
             Err(RegistryError::Busy) => return Offer::Busy,
@@ -1060,6 +1062,7 @@ impl Forward {
         let Some(n) = pack(&mut self.packet, owner.serial, route.from, payload) else {
             return Offer::Refused(Refusal::Pack);
         };
+        if !owns(visit) { return Offer::Refused(Refusal::NotReady); }
         let destination = SocketAddrV4::new(Ipv4Addr::LOCALHOST, owner.port);
         Offer::from_loopback_write(self.socket.write_unlogged(destination, &self.packet[..n]), n)
     }

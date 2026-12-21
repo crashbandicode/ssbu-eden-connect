@@ -85,7 +85,7 @@ impl Lease {
             visit,
             bound,
             tag: Tag {
-                fd: -1, // Only the visit tags cross the worker boundary.
+                fd: -1, // The lease reader adds the destination ticket at enqueue.
                 generation: visit.scene.get(),
                 session: key,
             },
@@ -117,7 +117,7 @@ impl Lease {
 
     /// Frames are consumed only when delivered or refused; a Retry or Busy keeps
     /// the head queued within the [`outbox::HeadRetry`] bounds, aged on `now_ms`.
-    pub(super) fn drain(&mut self, now_ms: u64, counts: &outbox::Counts, delivery: impl FnMut(Route, &[u8]) -> outbox::Offer) {
+    pub(super) fn drain(&mut self, now_ms: u64, counts: &outbox::Counts, mut delivery: impl FnMut(u32, Route, &[u8]) -> outbox::Offer) {
         self.retry.at(now_ms);
         let scope = &self.scope;
         self.incoming.drain(
@@ -127,7 +127,7 @@ impl Lease {
             &mut self.retry,
             counts,
             || scope.data_ready(),
-            delivery,
+            |tag, route, payload| delivery(tag.fd as u32, route, payload),
             std::thread::yield_now,
         );
     }
@@ -174,8 +174,8 @@ impl Protocol for Worker {
         let taps = &crate::net_state::TAPS;
         if let Some((route, payload)) = self.outer.receive_datagram(current, at, from, bytes) {
             crate::net_state::ARRIVALS.arrival(*route.from.ip(), route.to.port(), payload);
-            let held = PORTS.holds(route.to.port());
-            match admit(self.scope.data_ready(), held, || self.incoming.send(self.scope.tag, route, payload)) {
+            let destination = PORTS.destination(route.to.port(), self.scope.tag);
+            match admit(self.scope.data_ready(), destination, |tag| self.incoming.send(tag, route, payload)) {
                 Arrival::Queued => (),
                 Arrival::Missed => taps.missed_scope(),
                 Arrival::Unbound => {

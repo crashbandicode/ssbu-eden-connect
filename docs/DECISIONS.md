@@ -132,9 +132,9 @@ Coordinator Order R545. A pairing stalled before the fight was armed and a searc
 
 On the console the Online relay path gave up about one datagram in a hundred each way (hardware logs R536, R541, R547; coordinator Order R551). The game's send and receive hooks held the socket table across the native socket call, and the forwarder dropped a datagram after two passes that met that lock. Now:
 
-- The hooks copy what they need, release the table and then call the SDK, packing in one of three kept buffers they claim with one atomic swap. A hook still never waits on a lock: a few immediate tries, then would-block. The private Eden NSO path is unchanged.
+- The relay hooks try the table once, claim one of three buffers and release the table before the native send or receive. Overlapping sends on the same socket return would-block, as do overlapping receives. A send and a receive can run together. The private Eden NSO path is unchanged.
 - The forwarder releases the table before its own socket write. A busy table or registry keeps the datagram queued in order and costs it no try. It is given up only after 2 s of that (`contended`), or as the oldest of a full queue (`evicted`). A destination socket that would block keeps the old two-pass bound (`expired`).
-- A relay datagram for a port no game socket holds is counted and discarded by the lease reader. It takes no queue slot and no forwarder pass.
-- `net drops` counts every datagram given up by direction, reason and length.
+- A relay datagram for a port no game socket holds is counted and discarded by the lease reader. It takes no queue slot and no forwarder pass. A queued datagram stays with the socket that held the port on arrival, even if a replacement binds the same port.
+- `net drops` counts datagrams given up by direction, reason and payload length, excluding the local header.
 
 The three buffers hold the largest relay datagram each (about 190 KiB together) and stay allocated after the first relay visit; the per-visit table buffer of the relay path is gone.

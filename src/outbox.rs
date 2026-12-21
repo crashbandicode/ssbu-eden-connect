@@ -83,18 +83,21 @@ impl Reader{
     /// The frame is consumed unless `deliver` answers [`Offer::Retry`] or [`Offer::Busy`]; a frame
     /// from another session or generation is consumed as [`Refusal::Stale`].
     pub fn offer(&mut self,epoch:u64,generation:u64,deliver:impl FnOnce(Route,&[u8])->Offer)->Option<Offer>{
+        self.offer_tagged(epoch,generation,|_,route,bytes|deliver(route,bytes)).map(|(outcome,_)|outcome)
+    }
+    fn offer_tagged(&mut self,epoch:u64,generation:u64,deliver:impl FnOnce(Tag,Route,&[u8])->Offer)->Option<(Offer,usize)>{
         for pool in self.pools.iter() {
             if let Some(index)=pool.frames.iter().position(|s|s.sequence.load(Ordering::Acquire)==self.next){
                 let slot=&pool.frames[index];
                 // The reader owns this slot until it releases the free bit.
                 let f=unsafe{(*slot.frame.get()).unwrap()};
                 let bytes=unsafe{&*pool.buffers[index].get()};
-                let result=if (f.tag.session,f.tag.generation)==(epoch,generation){deliver(f.route,&bytes[..f.len])}else{Offer::Refused(Refusal::Stale)};
+                let result=if (f.tag.session,f.tag.generation)==(epoch,generation){deliver(f.tag,f.route,&bytes[..f.len])}else{Offer::Refused(Refusal::Stale)};
                 if !matches!(result,Offer::Retry|Offer::Busy){
                     unsafe{*slot.frame.get()=None};
                     slot.sequence.store(0,Ordering::Relaxed);pool.release(index);self.next+=1;
                 }
-                return Some(result);
+                return Some((result,f.len));
             }
         }
         None
@@ -112,20 +115,26 @@ impl Reader{
     /// queued, and when it fails at delivery the frame is refused as NotReady.
     #[allow(clippy::too_many_arguments)]
     pub fn drain(&mut self,batch:usize,epoch:u64,generation:u64,retry:&mut HeadRetry,counts:&Counts,
-        ready:impl Fn()->bool,mut deliver:impl FnMut(Route,&[u8])->Offer,mut pause:impl FnMut()){
+        ready:impl Fn()->bool,mut deliver:impl FnMut(Tag,Route,&[u8])->Offer,mut pause:impl FnMut()){
         for _ in 0..batch{
             let mut outcome=None;
             let mut len=0;
             for attempt in 0..HeadRetry::ATTEMPTS{
                 if attempt>0{pause();}
                 if !ready(){return;}
-                outcome=self.offer(epoch,generation,|r,b|{len=b.len();if ready(){deliver(r,b)}else{Offer::Refused(Refusal::NotReady)}});
+                let Some((result,size))=self.offer_tagged(epoch,generation,|tag,r,b|{
+                    if retry.timed_out(){Offer::Refused(Refusal::Contended)}
+                    else if ready(){deliver(tag,r,b)}else{Offer::Refused(Refusal::NotReady)}
+                }) else {return};
+                len=size;
+                outcome=Some(result);
                 let given_up=match outcome{
                     Some(Offer::Retry)=>{counts.record(Offer::Retry);retry.exhausted_after_retry().then_some(Refusal::Expired)}
-                    Some(Offer::Busy)=>{counts.record(Offer::Busy);retry.aged_out().then_some(Refusal::Contended)}
+                    Some(Offer::Busy)=>{counts.record(Offer::Busy);retry.busy();None}
                     _=>break,
                 };
                 if let Some(reason)=given_up{
+                    self.crowded.store(false,Ordering::Relaxed);
                     let discarded = self.discard_head();
                     debug_assert!(discarded);
                     counts.record_len(Offer::Refused(reason),len);
@@ -135,7 +144,9 @@ impl Reader{
             match outcome{
                 None=>return,
                 Some(Offer::Retry|Offer::Busy)=>{
-                    if self.crowded.swap(false,Ordering::Relaxed){
+                    // A miss in just the large-packet pool does not mean the queue is full.
+                    if self.crowded.swap(false,Ordering::Relaxed)
+                        && self.pools.iter().all(|pool|pool.free.iter().all(|bits|bits.load(Ordering::Relaxed)==0)){
                         let discarded = self.discard_head();
                         debug_assert!(discarded);
                         retry.settled();
@@ -233,10 +244,10 @@ impl HeadRetry{
     pub const BUSY_MS:u64=2_000;
     /// The caller's clock for this pass.
     pub fn at(&mut self,now_ms:u64){self.now_ms=now_ms;}
-    fn aged_out(&mut self)->bool{
-        let since=*self.busy_since.get_or_insert(self.now_ms);
-        if self.now_ms.saturating_sub(since)>=Self::BUSY_MS{self.settled();return true;}
-        false
+    fn busy(&mut self){self.busy_since.get_or_insert(self.now_ms);}
+    // Check before the next offer, including a pass where the lock finally clears.
+    fn timed_out(&self)->bool{
+        self.busy_since.is_some_and(|since|self.now_ms.saturating_sub(since)>=Self::BUSY_MS)
     }
     // Charge each attempt even if readiness interrupts the current pass.
     fn exhausted_after_retry(&mut self)->bool{
@@ -280,10 +291,11 @@ impl<A:Copy> Held<A>{
             let mut outcome=Offer::Retry;
             for attempt in 0..HeadRetry::ATTEMPTS{
                 if attempt>0{pause();}
+                if self.retry.timed_out(){outcome=Offer::Refused(Refusal::Contended);break;}
                 outcome=offer(frame.0,frame.1)?;
                 let given_up=match outcome{
                     Offer::Retry=>{counts.record(Offer::Retry);self.retry.exhausted_after_retry().then_some(Refusal::Expired)}
-                    Offer::Busy=>{counts.record(Offer::Busy);self.retry.aged_out().then_some(Refusal::Contended)}
+                    Offer::Busy=>{counts.record(Offer::Busy);self.retry.busy();None}
                     _=>break,
                 };
                 if let Some(reason)=given_up{
@@ -446,7 +458,7 @@ mod tests {
         let (s, g) = (tag.session, tag.generation);
         // Contention clears on the third try of frame 0: no loss, no reorder.
         let (mut tries, mut pauses, mut got) = (0, 0, Vec::new());
-        reader.drain(2, s, g, &mut retry, &counts, || true, |_, b| {
+        reader.drain(2, s, g, &mut retry, &counts, || true, |_, _, b| {
             tries += 1;
             if b[0] == 0 && tries < 3 { Offer::Retry } else { got.push(b[0]); Offer::Delivered }
         }, || pauses += 1);
@@ -456,17 +468,17 @@ mod tests {
         // Frame 2 stays on Retry: the first pass keeps it, the PASSES-th drops it.
         for pass in 1..=HeadRetry::PASSES {
             let mut offered = 0;
-            reader.drain(16, s, g, &mut retry, &counts, || true, |_, b| { assert_eq!(b[0], 2); offered += 1; Offer::Retry }, || ());
+            reader.drain(16, s, g, &mut retry, &counts, || true, |_, _, b| { assert_eq!(b[0], 2); offered += 1; Offer::Retry }, || ());
             assert_eq!(offered, HeadRetry::ATTEMPTS);
             let (_, retried, refused) = counts.take();
             assert_eq!(retried, HeadRetry::ATTEMPTS as u64);
             assert_eq!(refused[Refusal::Expired as usize], u64::from(pass == HeadRetry::PASSES));
         }
         // Not ready before the first try: nothing is consumed or counted.
-        reader.drain(16, s, g, &mut retry, &counts, || false, |_, _| unreachable!(), || ());
+        reader.drain(16, s, g, &mut retry, &counts, || false, |_, _, _| unreachable!(), || ());
         assert_eq!(counts.take(), (0, 0, [0; REASONS]));
         // Frame 3 is next, and a refusal is counted under its own reason.
-        reader.drain(16, s, g, &mut retry, &counts, || true, |_, b| { assert_eq!(b[0], 3); Offer::Refused(Refusal::Pack) }, || ());
+        reader.drain(16, s, g, &mut retry, &counts, || true, |_, _, b| { assert_eq!(b[0], 3); Offer::Refused(Refusal::Pack) }, || ());
         let (_, _, refused) = counts.take();
         assert_eq!(refused[Refusal::Pack as usize], 1);
         assert_eq!(refused.iter().sum::<u64>(), 1);
@@ -560,7 +572,7 @@ mod tests {
         let limit = HeadRetry::ATTEMPTS * usize::from(HeadRetry::PASSES);
         for _ in 0..limit {
             let ready = Cell::new(true);
-            reader.drain(1, tag.session, tag.generation, &mut head, &counts, || ready.get(), |_, _| {
+            reader.drain(1, tag.session, tag.generation, &mut head, &counts, || ready.get(), |_, _, _| {
                 ready.set(false);
                 Offer::from_loopback_write(Ok(0), 5)
             }, || ());
@@ -597,20 +609,20 @@ mod tests {
         let passes = 100u64;
         for pass in 0..passes {
             retry.at(pass * 5);
-            reader.drain(16, s, g, &mut retry, &counts, || true, |_, b| { assert_eq!(b[0], 0); Offer::Busy }, || ());
+            reader.drain(16, s, g, &mut retry, &counts, || true, |_, _, b| { assert_eq!(b[0], 0); Offer::Busy }, || ());
         }
         let (delivered, retried, refused) = counts.take();
         assert_eq!((delivered, retried, refused), (0, passes * HeadRetry::ATTEMPTS as u64, [0; REASONS]));
         // The lock clears: everything goes, in order, and the next head starts a new age.
         let mut got = Vec::new();
         retry.at(passes * 5);
-        reader.drain(2, s, g, &mut retry, &counts, || true, |_, b| { got.push(b[0]); Offer::Delivered }, || ());
+        reader.drain(2, s, g, &mut retry, &counts, || true, |_, _, b| { got.push(b[0]); Offer::Delivered }, || ());
         assert_eq!(got, [0, 1]);
         // A lock that never clears: the head is given up at the age bound, once, with its length.
         let start = 10_000;
         for (at, gone) in [(start, false), (start + HeadRetry::BUSY_MS - 1, false), (start + HeadRetry::BUSY_MS, true)] {
             retry.at(at);
-            reader.drain(16, s, g, &mut retry, &counts, || true, |_, b| { assert_eq!(b[0], 2); Offer::Busy }, || ());
+            reader.drain(16, s, g, &mut retry, &counts, || true, |_, _, b| { assert_eq!(b[0], 2); Offer::Busy }, || ());
             assert_eq!(counts.take().2[Refusal::Contended as usize], u64::from(gone));
         }
         assert_eq!(SIZES.load(Ordering::Relaxed), 40);
@@ -624,7 +636,7 @@ mod tests {
         let mut retry = HeadRetry::default();
         let mut tries = 0;
         for _ in 0..HeadRetry::PASSES {
-            reader.drain(1, tag.session, tag.generation, &mut retry, &counts, || true, |_, _| {
+            reader.drain(1, tag.session, tag.generation, &mut retry, &counts, || true, |_, _, _| {
                 tries += 1;
                 if tries % 2 == 0 { Offer::Busy } else { Offer::Retry }
             }, || ());
@@ -632,9 +644,39 @@ mod tests {
         // Busy tries cost nothing: the frame is still there after the old bound of tries.
         assert_eq!(counts.take().2, [0; REASONS]);
         for _ in 0..HeadRetry::PASSES {
-            reader.drain(1, tag.session, tag.generation, &mut retry, &counts, || true, |_, _| Offer::Retry, || ());
+            reader.drain(1, tag.session, tag.generation, &mut retry, &counts, || true, |_, _, _| Offer::Retry, || ());
         }
         assert_eq!(counts.take().2[Refusal::Expired as usize], 1);
+    }
+
+    #[test]
+    fn a_full_large_pool_does_not_evict_a_small_head() {
+        let (writer, mut reader, tag) = filled(1, 4);
+        let route = Route { from: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+            to: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 2), broadcast: false };
+        for fit in [true, true, false] { assert_eq!(writer.send(tag, route, &[1; 1500]), fit); }
+        let (counts, mut retry) = (Counts::new(), HeadRetry::default());
+        reader.drain(1, tag.session, tag.generation, &mut retry, &counts, || true, |_, _, _| Offer::Busy, || ());
+        assert_eq!(counts.take().2[Refusal::Evicted as usize], 0);
+        reader.drain(1, tag.session, tag.generation, &mut retry, &counts, || true, |_, _, b| {
+            assert_eq!(b.len(), 4);
+            Offer::Delivered
+        }, || ());
+    }
+
+    #[test]
+    fn a_head_past_the_busy_bound_cannot_be_sent_when_the_lock_clears() {
+        let (_, mut reader, tag) = filled(1, 40);
+        let (counts, mut retry) = (Counts::new(), HeadRetry::default());
+        reader.drain(1, tag.session, tag.generation, &mut retry, &counts, || true, |_, _, _| Offer::Busy, || ());
+        retry.at(HeadRetry::BUSY_MS);
+        reader.drain(1, tag.session, tag.generation, &mut retry, &counts, || true, |_, _, _| Offer::Delivered, || ());
+        let mut held = Held::new();
+        held.pump(1, &counts, || Ok::<_, ()>(Some(((), 40))), |_, _| Ok(Offer::Busy), || ()).unwrap();
+        held.at(HeadRetry::BUSY_MS);
+        held.pump(1, &counts, || Ok::<_, ()>(None), |_, _| Ok(Offer::Delivered), || ()).unwrap();
+        let (sent, _, drops) = counts.take();
+        assert_eq!((sent, drops[Refusal::Contended as usize]), (0, 2));
     }
 
     #[test]
@@ -649,18 +691,18 @@ mod tests {
         let mut retry = HeadRetry::default();
         let head = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap());
         // The oldest cannot go and a newer datagram was turned away: the oldest is given up.
-        reader.drain(16, s, g, &mut retry, &counts, || true, |_, b| { assert_eq!(head(b), 0); Offer::Busy }, || ());
+        reader.drain(16, s, g, &mut retry, &counts, || true, |_, _, b| { assert_eq!(head(b), 0); Offer::Busy }, || ());
         let refused = counts.take().2;
         assert_eq!((refused[Refusal::Evicted as usize], refused.iter().sum::<u64>()), (1, 1));
         // One per full queue: the next stuck head stays until its own bound.
-        reader.drain(16, s, g, &mut retry, &counts, || true, |_, b| { assert_eq!(head(b), 1); Offer::Busy }, || ());
+        reader.drain(16, s, g, &mut retry, &counts, || true, |_, _, b| { assert_eq!(head(b), 1); Offer::Busy }, || ());
         assert_eq!(counts.take().2, [0; REASONS]);
         // A queue that drains is not evicted from, whatever filled it before.
         assert!(writer.send(tag, route, &queued.to_be_bytes()));
         assert!(!writer.send(tag, route, &[0; 4]));
         let mut got = Vec::new();
-        reader.drain(4, s, g, &mut retry, &counts, || true, |_, b| { got.push(head(b)); Offer::Delivered }, || ());
-        reader.drain(4, s, g, &mut retry, &counts, || true, |_, _| Offer::Busy, || ());
+        reader.drain(4, s, g, &mut retry, &counts, || true, |_, _, b| { got.push(head(b)); Offer::Delivered }, || ());
+        reader.drain(4, s, g, &mut retry, &counts, || true, |_, _, _| Offer::Busy, || ());
         assert_eq!(got, [1, 2, 3, 4]);
         let (delivered, _, refused) = counts.take();
         assert_eq!((delivered, refused), (4, [0; REASONS]));
@@ -677,7 +719,7 @@ mod tests {
         let (mut passes, mut real) = (0, false);
         while !real {
             passes += 1;
-            reader.drain(16, tag.session, tag.generation, &mut retry, &counts, || true, |to, _| {
+            reader.drain(16, tag.session, tag.generation, &mut retry, &counts, || true, |_, to, _| {
                 if to.to.port() == 9 { real = true; Offer::Delivered } else { Offer::Refused(Refusal::NoSlot) }
             }, || ());
         }
