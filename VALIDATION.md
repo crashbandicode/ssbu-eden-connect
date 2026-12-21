@@ -1,5 +1,15 @@
 # Hardware and Eden validation
 
+## December 21, 2026 · v0.2.4
+
+0.2.4 stops losing Quickplay datagrams on a relay service, gives the game one address on a relay as a PC client's game has, shows the region that Auto chose (Online card, Region row, Bridge), and writes more of the network's behaviour to `events.log` (classes and counts only: no address, port, id or name).
+
+- **Hardware tested: public OpenSmash Quickplay on a Nintendo Switch** (candidate `78e06776`, 765,952 bytes, SHA-256 `a644b6e9…3c65`; the release differs by the version and the embedded revision). 13 pairings in one session: 12 were played to Results (9 with one opponent, 3 with two). The 13th, the first four-player room, ended mid-match with the game's communication notice after another player stopped responding (R574, R575).
+- **Auto region on the Switch:** Auto chose NA East. The Online card rotated through the service's name, "Auto: NA East" and the counts; the Region row read "Region: Auto (NA East)" (R574).
+- **Eden:** one boot on the mock through L3 to OpenSmash and back to Nintendo (R566, on `eb1eea0f`).
+- **Size:** +24,576 bytes of file and +12,288 bytes of BSS against 0.2.3.
+- **Not validated on hardware:** a player leaving a room of three or four mid-match; "Auto: Europe" and "Auto: South America" on screen.
+
 ## December 20, 2026 · v0.2.3
 
 0.2.3 writes each networking decision to `events.log` on the SD card and to the Skyline log (classes and counts only: no address, port, code, id or name), removes the address, range and slot rules on services that are not Nintendo's (the fence toward Nintendo is unchanged), and fixes routing in a hosted Eden room: a datagram for a broadcast address without the broadcast flag reaches every member, and one for an address no member holds no longer counts against the room.

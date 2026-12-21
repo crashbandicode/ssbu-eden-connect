@@ -158,3 +158,7 @@ Coordinator Order R568, operator: "it would be nice if in auto it said which reg
 The card shows the region only on OpenSmash and only while the lobby's counts are known, so only while that lobby is answering. Nothing is painted on Nintendo (Ruling 237) or on another relay service. A region picked by hand clears the choice: its own row already names it. When no lobby answers a ping, Auto falls back to Europe as before; the log says `answered=0` and the card and row still name Europe, because that is the lobby used. The settings row remembers the newest choice after the visit ends. The Bridge key shows it only on OpenSmash. Picking a region by hand clears it even if the lookup fails.
 
 `ssc.net/1` has 8 bytes left under its cap, so the key is on `ssc.mode/1`. No packet, request or hook is added.
+
+## 2026-12-21 · 0.2.4: Quickplay datagrams, one address on a relay, Auto's region, network record
+
+Operator order, 2026-12-21, after the Switch run R574 and its analysis R575: "no we can just call it a pass release as hardware tested." Cut the entries of 2026-12-21 above as 0.2.4 from the reviewed commit 78e06776, a stable release. That build ran on the operator's Switch in public OpenSmash Quickplay: 12 of 13 pairings to Results; the 13th, a four-player room, ended mid-match after another player stopped responding. No SSC transport fault was found in its log.
