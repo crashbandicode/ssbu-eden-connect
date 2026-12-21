@@ -476,7 +476,7 @@ mod active {
         STATE.switchable(NATIVE.load(Acquire), |key| super::returned_to_main(
             teardown_native::at_main(), teardown_native::owns_secure_session(u64::from(key)),
             old_at_main(key))
-            // The banner then reads "Closing: press L3". Record the same owner, so that
+            // The banner then names the switch keys ("Closing: L3 / GC L+R"). Record the same owner, so that
             // L3 starts the park it names; the park keeps every one of its own witnesses.
             || super::ended_at_main(key, teardown_native::at_main(), local_scene::main_menu(),
                 NATIVE.load(Acquire), READY.load(Acquire), SELECTED.load(Acquire),

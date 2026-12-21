@@ -172,7 +172,7 @@ impl Cause {
             Cause::TimedOut => "Switch timed out",
             Cause::ParkTimedOut => "Online did not close",
             Cause::OpenTimedOut => "OpenSmash timed out",
-            Cause::Resume => "Closing: press L3",
+            Cause::Resume => if super::trigger_switch() { "Closing: L3 / GC L+R" } else { "Closing: press L3" },
             // The server's own reason for refusing the admission (reply reason 6).
             Cause::ModsDiffer => "Mods don't match",
         }
@@ -539,6 +539,9 @@ mod tests {
         assert_eq!(Cause::refused_banner(cause, None, true).label(), Cause::Resume.label());
         assert_eq!(Cause::refused_banner(cause, None, false).label(), Cause::ParkTimedOut.label());
         assert_eq!(Cause::refused_banner(None, None, false).label(), BannerMode::Refused.label());
+        // The prompt names both ways to switch (L3; a GameCube controller's L + R) and fits.
+        assert_eq!(Cause::Resume.label(), "Closing: L3 / GC L+R");
+        assert!(Cause::Resume.label().len() <= crate::dashboard_layout::BANNER_BYTES);
         // The prompt and a cause that names no service are the same on a file row.
         let mut buffer = [0; crate::dashboard_layout::BANNER_BYTES];
         assert_eq!(Cause::refused_banner(cause, Some("lab"), true).text(&mut buffer), Cause::Resume.label());

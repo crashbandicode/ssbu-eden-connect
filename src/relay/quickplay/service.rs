@@ -2,7 +2,7 @@
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) mod switching;
 mod config;
-use std::{fs::File, io::Read, net::Ipv4Addr, num::NonZeroU32, path::Path, sync::OnceLock};
+use std::{fs::File, io::Read, net::Ipv4Addr, num::NonZeroU32, path::Path, sync::{atomic::{AtomicBool, Ordering}, OnceLock}};
 
 /// The table has eight rows. Rows 0..4 are compiled in and keep their ids, tokens and every
 /// stored value. Rows 4..8 are file-defined: the n-th defining line of `online-services.txt`
@@ -277,17 +277,30 @@ static BOOT_ROWS: OnceLock<Box<[FileRow]>> = OnceLock::new();
 fn boot_rows() -> &'static [FileRow] { BOOT_ROWS.get().map_or(&[], |rows| rows) }
 
 /// The defining lines of a file, in file order. A rejected file defines none.
-fn file_rows(bytes: &[u8]) -> Box<[FileRow]> {
+fn file_rows(bytes: &[u8]) -> Box<[FileRow]> { boot_file(bytes).0 }
+
+/// The defining lines and whether the trigger hold is on. A rejected file defines none and
+/// leaves the hold on, as no file does.
+fn boot_file(bytes: &[u8]) -> (Box<[FileRow]>, bool) {
     config::parse(bytes).map_or_else(
-        |_| Box::default(),
-        |accepted| accepted.instances().map(FileRow::from_instance).collect(),
+        |_| (Box::default(), true),
+        |accepted| (accepted.instances().map(FileRow::from_instance).collect(), !accepted.trigger_switch_off()),
     )
 }
 
-/// Reads the file's defining lines once, at boot on the plugin thread. Later calls change nothing.
+/// Holding both triggers alone at Main switches the service like L3 (a GameCube controller has
+/// no stick click). On unless the boot file carries `trigger-switch-off`.
+static TRIGGER_SWITCH: AtomicBool = AtomicBool::new(true);
+
+/// Read by the native input thread at each top-menu sample.
+pub fn trigger_switch() -> bool { TRIGGER_SWITCH.load(Ordering::Relaxed) }
+
+/// Reads the file's defining lines and the trigger setting once, at boot on the plugin thread.
+/// Later calls change nothing.
 pub fn init_boot_table(path: &Path) {
-    let rows = File::open(path).ok().and_then(read_limited).map_or_else(Box::default, |bytes| file_rows(&bytes));
-    let _ = BOOT_ROWS.set(rows);
+    let (rows, triggers) = File::open(path).ok().and_then(read_limited)
+        .map_or_else(|| (Box::default(), true), |bytes| boot_file(&bytes));
+    if BOOT_ROWS.set(rows).is_ok() { TRIGGER_SWITCH.store(triggers, Ordering::Relaxed); }
 }
 
 fn read_limited(reader: impl Read) -> Option<Vec<u8>> {
@@ -939,8 +952,19 @@ mod tests {
         // A second init, even with another file, changes nothing.
         let second = dir.join("two.txt");
         std::fs::write(&second, "zz-other = opensmash, Other, 10.9.9.9, 1, c").unwrap();
+        assert!(trigger_switch(), "on before boot and with a file that does not name it");
+        std::fs::write(&second, "zz-other = opensmash, Other, 10.9.9.9, 1, c\ntrigger-switch-off").unwrap();
         init_boot_table(&second);
+        assert!(trigger_switch(), "a later file changes nothing");
         assert_eq!((File1.token(), File1.banner()), ("zz-global", "Global Lab"));
+        // What the one boot read decides: off only by its own line in an accepted file.
+        assert!(!boot_file(b"trigger-switch-off").1);
+        assert!(!boot_file(b"eden-nso\r\ntrigger-switch-off\r\n").1);
+        for on in [&b""[..], b"eden-nso", b"trigger-switch-off\nunknown", b"trigger-switch-off\ntrigger-switch-off",
+                   b"trigger-switch-off\n\xff"] {
+            assert!(boot_file(on).1, "{on:?}");
+        }
+        assert!(boot_file(b"trigger-switch-off").0.is_empty());
         assert_eq!(cycle(EnabledServices::read(&b"zz-other = opensmash, Other, 10.9.9.9, 1, c"[..])), [Nintendo, OpenSmash]);
         for id in [Nintendo, EdenNso, Internal, OpenSmash] { assert!(id.endpoint().is_none(), "{id:?}"); }
         std::fs::remove_dir_all(&dir).unwrap();

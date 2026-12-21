@@ -201,7 +201,8 @@ fn online_banner_describes_the_published_mode() {
     assert_eq!(Private("Private fixture").label(), "Private fixture");
     assert_eq!(Pending.label(), "Parking and switching...");
     assert_eq!(Refused.label(), "Switch failed");
-    assert_eq!(RestartForSwitch.label(), "Restart Smash, then L3");
+    assert_eq!(RestartForSwitch.label(), "Restart: L3 / GC L+R");
+    assert!(RestartForSwitch.label().len() <= crate::dashboard_layout::BANNER_BYTES);
     assert_eq!(Cause("Login failed").label(), "Login failed");
 }
 
@@ -217,7 +218,7 @@ fn nintendo_hides_the_banner_pane_and_every_other_mode_paints_its_text() {
         (Private("Eden NSO"), "Eden NSO"),
         (Pending, "Parking and switching..."),
         (Refused, "Switch failed"),
-        (RestartForSwitch, "Restart Smash, then L3"),
+        (RestartForSwitch, "Restart: L3 / GC L+R"),
         (RecoveryClosed, "Save recovery failed"),
     ];
     for (mode, text) in shown {

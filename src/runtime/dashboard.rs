@@ -328,7 +328,7 @@ unsafe fn main_service_button(lua: usize) {
     if super::quickplay::needs_stock_reference() && top_input().is_some_and(|top| top.settled_main(settled)) {
         super::quickplay::freeze_stock_reference();
     }
-    if SERVICE_BUTTON.pressed(buttons(), || top_input().is_some_and(|top| top.accepts_switch(settled))) {
+    if SERVICE_BUTTON.pressed(buttons(), crate::relay::quickplay::service::trigger_switch(), || top_input().is_some_and(|top| top.accepts_switch(settled))) {
         super::quickplay::switch::request();
     }
 }

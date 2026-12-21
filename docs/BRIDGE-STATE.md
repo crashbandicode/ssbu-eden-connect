@@ -51,7 +51,8 @@ painted for three seconds from the first paint with Nintendo back in charge
 is painted (`mode=nintendo`, `service=nintendo`, `label=""`) and `observation`
 has gone up by one. A reader that polls later finds the failure in
 `ssc.net/1`: `cause` and `cause.gen` keep it until the next cause. A switch
-that was refused before the route moved keeps its text until the next L3.
+that was refused before the route moved keeps its text until the next switch
+request (L3, or both triggers held: see below).
 
 ## ssc.net/1 (schema id 17)
 
@@ -132,7 +133,9 @@ token. No account data, address, port, code, id or name is ever published.
   seconds, and the counts of a visit that was parked, closed or replaced by a
   new request, are withdrawn: all five keys read `unknown` / `none` again.
 
-Visits: `requested` is an L3 switch request taken, `admitted` is the service
+Visits: `requested` is a switch request taken (L3, or ZL + ZR held alone for
+30 input samples at Main with Online highlighted: the GameCube controller's
+way; a driver holds both for 40 frames and reads the same counter), `admitted` is the service
 admitting the visit (it publishes ready), `entered` is the native Online entry
 (for stock Nintendo, the Online decision), `parked` is the park of the
 visit completing, `closed` is the visit's entry ended.

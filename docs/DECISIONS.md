@@ -175,3 +175,14 @@ Coordinator Order R577, after the Switch run R574: in a four-player room two pee
 Switch boot R581 and Eden report R523-D, present since 0.2.3: after entering a private service, going back to Main, and opening and closing SSC's settings page, the Online tile did nothing until an L3 round trip. Closing the form starts a new form generation, and the Online decision built its key from that generation, so it no longer found the visit that still owned the game's Online session.
 
 A visit that owns native now names the decision's key itself (`NativeProfile::decision_key`); without one the open form's generation names it as before. Every later check is unchanged and runs on that key: selection, readiness, the attached save, the transport's owner, the destination, and the re-admission that R583 showed working on a Switch when the form was not opened. Nothing on Nintendo, in a switch or in the fence is touched. The card names the service again in that state for the same reason.
+### 2026-12-21 · The service switch from a GameCube controller
+
+Operator, 2026-12-21: "ssc needs a toggle option for gc controllers". A GameCube controller has no stick click, so L3 cannot be pressed on it.
+
+- At Main with **Online** highlighted, holding both triggers (GameCube L + R, which arrive as ZL + ZR) with nothing else down for 30 input samples in a row (half a second) makes one switch request. It is the same request L3 makes, checked by the same eligibility test on every one of the 30 samples; nothing after the request changed.
+- It fires once per hold. Any other button or direction, a sample where L3 would not be taken, or triggers already down when Main takes input back, spoil the hold until both triggers are released.
+- ZL + ZR was chosen because no card plugin uses it alone: TrainingRooms' chords are a trigger plus a D-pad direction and work in practice only, and CPU Pilot's are L + R + a button.
+- The line `trigger-switch-off` in `online-services.txt` turns the hold off. It is read once at start. Without the file, or with a file SSC rejects, the hold is on. L3 is unaffected.
+- The two banner texts that name the key read **Closing: L3 / GC L+R** and **Restart: L3 / GC L+R** (20 bytes; the old L3-only texts are shown when the hold is off).
+- Lobby browser on the Rooms List: one right-stick direction (the C-stick) alone stands for each single-press key: left = L3 (refresh, browse), right = R3 (find, cancel), up = L, down = R. A diagonal is taken as no key. Page step and select stay ZL and ZR, the GameCube triggers. The line shows them as `RS-L`, `RS-R` and `RS`.
+- Not seen on a device yet: that a GameCube adapter on a Switch reports its triggers as ZL/ZR and its C-stick as right-stick directions (SDK layout only). That is for the operator's hardware test.

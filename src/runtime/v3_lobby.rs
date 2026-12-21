@@ -1,6 +1,7 @@
 //! The existing Rooms List renders one worker-owned line. Controls only sample
 //! the pad on a fresh, qualified list frame for this official visit.
 use super::dashboard;
+use crate::form_input::lobby_keys::{self, DOWN, FIND, PAGE, REFRESH, SELECT, UP};
 use crate::https::Scratch;
 use crate::relay::{
     official::Connection,
@@ -50,17 +51,17 @@ impl View {
     fn label(&self, budget: usize) -> String {
         use MatchStatus::*;
         match self.pairing {
-            Some(Searching) => return "Finding player · R3 cancel".into(),
+            Some(Searching) => return "Finding player · R3/RS-R cancel".into(),
             Some(Cancelling) => return "Cancelling search".into(),
             Some(Matched {
                 role: NativeAction::Create,
                 ..
-            }) => return "Matched · Create a Room · R3 cancel".into(),
+            }) => return "Matched · Create a Room · R3/RS-R cancel".into(),
             Some(Matched { open, .. }) => {
                 return if open {
-                    "Matched · Request your host's room · R3 cancel"
+                    "Matched · Request your host's room · R3/RS-R cancel"
                 } else {
-                    "Matched · Waiting for host · R3 cancel"
+                    "Matched · Waiting for host · R3/RS-R cancel"
                 }
                 .into()
             }
@@ -68,10 +69,10 @@ impl View {
         }
         match self.browser {
             Some(BrowserStatus::Loading) => return "Loading lobby rooms…".into(),
-            Some(BrowserStatus::Unanswered) => return "Lobby did not answer · L3 refresh".into(),
+            Some(BrowserStatus::Unanswered) => return "Lobby did not answer · L3/RS-L refresh".into(),
             Some(BrowserStatus::Ready) => {
                 let Some(row) = self.row else {
-                    return "No lobby rooms · L3 refresh".into();
+                    return "No lobby rooms · L3/RS-L refresh".into();
                 };
                 let end = row
                     .name
@@ -88,7 +89,7 @@ impl View {
                     "ZR select"
                 };
                 let mut label = format!("{}·{} ", self.page + 1, self.index + 1);
-                let suffix = format!(" {}/{} · {action} · L/R", row.players, row.capacity);
+                let suffix = format!(" {}/{} · {action} · L/R/RS", row.players, row.capacity);
                 for ch in String::from_utf8_lossy(&row.name[..end]).chars().filter(|c| !c.is_control()).take(15) {
                     if label.len() + ch.len_utf8() + suffix.len() > budget { break; }
                     label.push(ch);
@@ -105,16 +106,16 @@ impl View {
             return "Regional lobby uses v2 · Native Rooms List".into();
         }
         let browse = if self.browser.is_some() {
-            "L3 browse"
+            "L3/RS-L browse"
         } else {
             ""
         };
         let find = match self.pairing {
-            Some(TimedOut) => "Timed out · R3 find",
-            Some(PeerLeft) => "Player left · R3 find",
-            Some(Expired) => "Match expired · R3 find",
+            Some(TimedOut) => "Timed out · R3/RS-R find",
+            Some(PeerLeft) => "Player left · R3/RS-R find",
+            Some(Expired) => "Match expired · R3/RS-R find",
             Some(Together) => "Paired room",
-            Some(_) => "R3 find",
+            Some(_) => "R3/RS-R find",
             None => "",
         };
         match (browse.is_empty(), find.is_empty()) {
@@ -155,17 +156,17 @@ impl Controls {
             return None;
         }
         self.frame = frame;
-        let held = unsafe { dashboard::buttons() };
+        let held = lobby_keys::keys(unsafe { dashboard::buttons() });
         let edge = self
             .held
             .replace(held)
             .map_or(0, |previous| held & !previous);
         let mut request = None;
-        if edge & (1 << 4) != 0 {
+        if edge & REFRESH != 0 {
             self.index = 0;
             self.pinned = false;
             request = c.refresh_browser(now);
-        } else if edge & (1 << 5) != 0 {
+        } else if edge & FIND != 0 {
             if let Some(p) = c.pairing() {
                 if matches!(
                     p.status(),
@@ -182,14 +183,14 @@ impl Controls {
                 c.close_browser();
             }
         } else if let Some(b) = c.browser() {
-            let step = if held & (1 << 8) != 0 { PAGE_SIZE } else { 1 };
-            if edge & (1 << 6) != 0 {
+            let step = if held & PAGE != 0 { PAGE_SIZE } else { 1 };
+            if edge & UP != 0 {
                 self.index = self.index.saturating_sub(step);
             }
-            if edge & (1 << 7) != 0 && b.room_count() > 0 {
+            if edge & DOWN != 0 && b.room_count() > 0 {
                 self.index = (self.index + step).min(b.room_count() - 1);
             }
-            if edge & (1 << 9) != 0
+            if edge & SELECT != 0
                 && c.prefer_row(self.index / PAGE_SIZE, self.index % PAGE_SIZE)
                     .is_some()
             {
