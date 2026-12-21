@@ -665,6 +665,7 @@ impl Arrivals {
         }
         for (peer, name) in PEER_NAMES.iter().enumerate() {
             let [sent, got] = last[peer];
+            let tag = addresses.get(peer).and_then(|address| shown.tag(*address));
             let base = &mut shown.ended[peer];
             if got == 0 || pia[peer][1] <= base.pia {
                 continue;
@@ -684,7 +685,7 @@ impl Arrivals {
             let large = [0, 1].map(|way| lengths[peer][way][LARGE..].iter().sum::<u64>());
             let mut out = Line::new();
             let _ = write!(out, "net end peer={name}");
-            if let Some(tag) = addresses.get(peer).and_then(|address| shown.tag(*address)) {
+            if let Some(tag) = tag {
                 let _ = write!(out, " tag={tag:05x}");
             }
             let _ = write!(
