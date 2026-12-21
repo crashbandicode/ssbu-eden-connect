@@ -1,12 +1,22 @@
 # Hardware and Eden validation
 
+## December 21, 2026 · v0.2.5
+
+0.2.5 lets a GameCube controller, which has no L3, switch the service: at Main with Online highlighted, hold X and Y alone for half a second. The bare line `gc-switch-off` in `online-services.txt` turns that off. In the lobby browser a right-stick direction stands for L3, R3, L and R. The Online tile works again after SSC's settings page is closed (the 0.2.4 known issue). `events.log` numbers peers per pairing, names each room once with anonymous tags, and notes when the game sets its sync-mismatch flag (classes and counts only).
+
+- **Hardware:** not tested when this commit was made. The Switch run of this exact file with a GameCube-mode controller is recorded here afterwards; the release is published only if it passes.
+- **Eden, X and Y hold** (R589-eden): X or Y alone does nothing. X and Y held about 50 frames made exactly one switch request and the switch completed, also pressed 4 frames apart in either order. No request on another tile, with the game's side menu or SSC's page open, with a third button or direction, or held 18 frames. L3 made one request per press. These rows ran on `6fba5f3e`; the hold and one L3 round trip were repeated on the code of this release (`08150039`, SHA-256 `0945965b…c10a`).
+- **Eden, off line** (R589-eden, `08150039`): with `gc-switch-off` in the file, X and Y held 50 and 95 frames made no request; L3 still switched; the file's service row still worked.
+- **Eden, Online tile and room lines** (R586, `7ab35a25`): after entering a private service, returning to Main and closing SSC's page, A opened Online both times tried. Two pairings were played to Results; each peer kept its tag across them; no sync line was written.
+- **Not seen on Eden or hardware yet:** the lobby browser's right-stick keys (they run only during a signed-in official OpenSmash visit), the right stick on a Rooms List that has rooms, a GameCube controller type, and the two prompts that name the keys (`Closing: L3 / GC X+Y`, `Restart: L3 / GC X+Y`).
+- **Size:** +4,096 bytes of file against 0.2.4; BSS unchanged.
 ## December 21, 2026 · v0.2.4
 
 0.2.4 stops losing Quickplay datagrams on a relay service, gives the game one address on a relay as a PC client's game has, shows the region that Auto chose (Online card, Region row, Bridge), and writes more of the network's behaviour to `events.log` (classes and counts only: no address, port, id or name).
 
 - **Hardware tested: public OpenSmash Quickplay on a Nintendo Switch** (candidate `78e06776`, 765,952 bytes, SHA-256 `a644b6e9…3c65`; the release differs by the version and the embedded revision, and its code is laid out differently). 13 pairings in one session: 12 were played to Results (9 with one opponent, 3 with two). The 13th, the first four-player room, ended mid-match with the game's communication notice after another player stopped responding (R574, R575). These 13 pairings were not repeated on the released file.
 - **The released file on the Switch** (`fb3314e3`, 765,952 bytes, SHA-256 `d016419a…f0c4`): one boot went from the first OpenSmash entry straight into Quickplay, was paired once with one opponent and played to Results; Auto chose NA East; after the match, one A on Main opened Online again (R583). An earlier boot entered OpenSmash and showed the Auto region, then met the known issue below before any search (R581).
-- **Known issue, present since 0.2.3:** after entering OpenSmash, going back to the main menu, and opening and closing SSC's settings page, the Online tile does not respond. Restart the game. L3 to Nintendo and L3 again should also start afresh; that was not tried from this state on a Switch.
+- **Known issue, present since 0.2.3:** after entering OpenSmash, going back to the main menu, and opening and closing SSC's settings page, the Online tile does not respond. Restart the game. L3 to Nintendo and L3 again should also start afresh; that was not tried from this state on a Switch. Fixed in 0.2.5.
 - **Auto region on the Switch:** Auto chose NA East. The Online card rotated through the service's name, "Auto: NA East" and the counts; the Region row read "Region: Auto (NA East)" (R574).
 - **Eden:** one boot on the mock through L3 to OpenSmash and back to Nintendo (R566, on `eb1eea0f`).
 - **Size:** +24,576 bytes of file and +12,288 bytes of BSS against 0.2.3.
