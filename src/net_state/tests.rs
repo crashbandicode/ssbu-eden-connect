@@ -1334,3 +1334,158 @@ fn alternating_error_sources_do_not_defeat_the_five_second_limit() {
     }
     assert_eq!(lines.len(), 2);
 }
+
+/// The visit lines R577 is about; socket and size lines have their own tests.
+fn room_lines(arrivals: &arrivals::Arrivals, shown: &mut arrivals::Shown, now_ms: u64) -> Vec<String> {
+    let mut lines = all_arrival_lines(arrivals, shown, now_ms);
+    lines.retain(|line| ["net arrivals", "net end", "net room"].iter().any(|start| line.starts_with(start)));
+    lines
+}
+
+fn tag_of(line: &str) -> &str {
+    let at = line.find(" tag=").expect(line) + 5;
+    &line[at..at + 5]
+}
+
+#[test]
+fn peer_ordinals_start_afresh_at_each_pairing_and_the_room_is_named_once_with_stable_tags() {
+    use crate::outbox::Offer;
+    let a = arrivals::Arrivals::new();
+    let mut shown = arrivals::Shown::default();
+    shown.salt(7);
+    let pia = [0x32, 0xab, 0x98, 0x64, 0, 0];
+    let peer = |n: u8| std::net::Ipv4Addr::new(10, 13, 0, n);
+    let meet = |n: u8, port: u16| {
+        a.arrival(peer(n), port, &pia);
+        a.delivery(peer(n), &pia, Offer::Delivered);
+        a.sent(peer(n), &pia);
+    };
+    a.begin();
+    a.bound(0, 40_000, false);
+    a.tick(1_000);
+    for n in [2, 3, 4] {
+        meet(n, 40_000);
+    }
+    assert_eq!(room_lines(&a, &mut shown, 1_000), ["net arrivals peers=3 out[p1=1,p2=1,p3=1] in[p1=1,p2=1,p3=1] match=3"]);
+    // Nothing asked for a new table: the reader's check changes nothing mid-pairing.
+    a.pairing();
+    a.tick(2_000);
+    a.sent(peer(2), &pia);
+    a.closed(0, 40_000);
+    let ends = room_lines(&a, &mut shown, 2_000);
+    assert_eq!(ends.len(), 3, "{ends:?}");
+    let tags: Vec<String> = ends.iter().map(|line| tag_of(line).to_owned()).collect();
+    for (line, name) in ends.iter().zip(["p1", "p2", "p3"]) {
+        assert!(line.starts_with(&format!("net end peer={name} tag={} why=close ", tag_of(line))), "{line}");
+        assert!(tag_of(line).bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+    assert!(tags[0] != tags[1] && tags[1] != tags[2] && tags[0] != tags[2], "{tags:?}");
+    // The room waits for every socket to have stayed closed, then is written once, after
+    // the pairing's last totals, whatever the period.
+    assert!(room_lines(&a, &mut shown, 2_000 + arrivals::END_QUIET_MS - 1).is_empty());
+    assert_eq!(room_lines(&a, &mut shown, 2_000 + arrivals::END_QUIET_MS), [
+        "net arrivals peers=3 out[p1=2,p2=1,p3=1] in[p1=1,p2=1,p3=1]".to_owned(),
+        format!("net room n=3 peers=[{}]", tags.join(",")),
+    ]);
+    assert!(room_lines(&a, &mut shown, 2_000 + 3 * arrivals::END_QUIET_MS).is_empty());
+    // The reader starts the next table. A new peer is p1; one met before has its tag again.
+    a.pairing();
+    a.bound(0, 40_001, false);
+    a.tick(30_000);
+    meet(9, 40_001);
+    meet(3, 40_001);
+    assert_eq!(room_lines(&a, &mut shown, 30_000), ["net arrivals peers=2 out[p1=1,p2=1] in[p1=1,p2=1] match=2"]);
+    a.tick(31_000);
+    a.closed(0, 40_001);
+    let again = room_lines(&a, &mut shown, 31_000);
+    assert_eq!(again.len(), 2, "{again:?}");
+    assert!(again[1].starts_with(&format!("net end peer=p2 tag={} why=close ", tags[1])), "{again:?}");
+    assert!(!tags.iter().any(|tag| tag == tag_of(&again[0])), "{again:?}");
+    assert_eq!(room_lines(&a, &mut shown, 31_000 + arrivals::END_QUIET_MS),
+               [format!("net room n=2 peers=[{},{}]", tag_of(&again[0]), tags[1])]);
+    // Another boot's salt gives the same address another tag; with no salt nothing is tagged.
+    for salt in [Some(8), None] {
+        let b = arrivals::Arrivals::new();
+        let mut other = arrivals::Shown::default();
+        if let Some(salt) = salt {
+            other.salt(salt);
+        }
+        b.begin();
+        b.bound(0, 40_000, false);
+        b.tick(1_000);
+        b.arrival(peer(3), 40_000, &pia);
+        b.delivery(peer(3), &pia, Offer::Delivered);
+        b.closed(0, 40_000);
+        let lines = room_lines(&b, &mut other, 1_000);
+        match salt {
+            Some(_) => assert!(tag_of(&lines[1]) != tags[1], "{lines:?}"),
+            None => assert!(lines[1].starts_with("net end peer=p1 why=close "), "{lines:?}"),
+        }
+        let last = room_lines(&b, &mut other, 1_000 + arrivals::END_QUIET_MS);
+        assert_eq!(last.iter().any(|line| line.starts_with("net room")), salt.is_some(), "{last:?}");
+    }
+}
+
+#[test]
+fn in_a_room_of_more_than_two_a_peer_that_goes_quiet_gets_its_own_line_while_the_others_go_on() {
+    use crate::outbox::Offer;
+    let a = arrivals::Arrivals::new();
+    let mut shown = arrivals::Shown::default();
+    shown.salt(7);
+    let pia = [0x32, 0xab, 0x98, 0x64, 0, 0];
+    let peer = |n: u8| std::net::Ipv4Addr::new(10, 13, 0, n);
+    a.begin();
+    a.bound(0, 40_000, false);
+    for second in 1..=8u64 {
+        a.tick(second * 1_000);
+        // The second of three opponents is heard and answered once, the others every second.
+        for n in [2, 3, 4] {
+            if n != 3 || second == 1 {
+                a.arrival(peer(n), 40_000, &pia);
+                a.delivery(peer(n), &pia, Offer::Delivered);
+                a.sent(peer(n), &pia);
+            }
+        }
+        let mut lines = room_lines(&a, &mut shown, second * 1_000);
+        lines.retain(|line| line.starts_with("net end"));
+        if second * 1_000 == 1_000 + arrivals::END_QUIET_MS {
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert_eq!(lines[0], format!(
+                "net end peer=p2 tag={} why=quiet in.quiet_ms=5000 out.quiet_ms=5000 stream.out_ms=never stream.in_ms=never",
+                tag_of(&lines[0])));
+        } else {
+            assert!(lines.is_empty(), "{second}: {lines:?}");
+        }
+    }
+    // The socket is still open: no room line and no new table yet.
+    a.pairing();
+    a.tick(9_000);
+    a.sent(peer(2), &pia);
+    assert!(room_lines(&a, &mut shown, 9_000 + arrivals::PERIOD_MS)[0].starts_with("net arrivals peers=3 out[p1=9,"));
+}
+
+#[test]
+fn the_first_sync_mismatch_of_a_fight_is_written_once_before_the_error_it_leads_to() {
+    let leaves = game_view::Leaves::new();
+    let mut shown = game_view::Shown::default();
+    let mut lines = |now_ms: u64| {
+        let mut lines = Vec::new();
+        leaves.report(&mut shown, now_ms, "paired", &mut |line| lines.push(line.to_owned()));
+        lines
+    };
+    // Outside a relay visit nothing is kept.
+    leaves.mismatch(2, 4_321);
+    assert!(lines(0).is_empty());
+    leaves.arm(true);
+    leaves.mismatch(2, 4_321);
+    leaves.mismatch(3, 4_322);
+    leaves.note(game_view::Source::Queue, (-990i32) as u32, 0, 0x16cd4b0);
+    assert_eq!(lines(10), [
+        "net sync slot=2 frame=4321 words=different phase=paired",
+        "net leave why=queue code=-990 type=0 from=0x16cd4b0 phase=paired",
+    ]);
+    assert!(lines(20).is_empty());
+    // A slot beyond the game's sixteen is held to the last; the frame is its 16 bits.
+    leaves.mismatch(200, u16::MAX);
+    assert_eq!(lines(30), ["net sync slot=15 frame=65535 words=different phase=paired"]);
+}

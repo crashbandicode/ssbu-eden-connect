@@ -23,6 +23,8 @@ pub(super) struct Provider {
     net: Option<Registered>,
     net_publisher: Publisher,
     journal: net_state::Journal,
+    /// When the salt for peer tags is next asked for, until it is had.
+    salt_next_ms: u64,
     form: Option<Registered>,
     form_publisher: FormPublisher,
     form_over_cap: bool,
@@ -44,6 +46,9 @@ fn live(now_ms: u64) -> Live {
     }
 }
 
+/// The random source is asked again this long after it failed.
+const SALT_RETRY_MS: u64 = 5_000;
+
 impl Provider {
     /// Called from the worker loop; never allocates. A changed networking decision is one
     /// `events.log` line, with or without the bridge (coordinator Ruling 501).
@@ -55,7 +60,16 @@ impl Provider {
         if let Some(registered) = self.registered {
             self.publish_mode(registered, now);
         }
-        let snapshot = TAPS.snapshot(live(now));
+        let live = live(now);
+        // Peer tags need eight random bytes once a boot; without them no tag is written.
+        if live.route == Route::Relay && !self.journal.salted() && now >= self.salt_next_ms {
+            self.salt_next_ms = now + SALT_RETRY_MS;
+            let mut salt = [0; 8];
+            if crate::entropy::fill(&mut salt).is_ok() {
+                self.journal.salt(u64::from_ne_bytes(salt));
+            }
+        }
+        let snapshot = TAPS.snapshot(live);
         self.journal.service(&snapshot, now, super::event);
         if let Some(registered) = self.net {
             self.publish_net(registered, snapshot, now);

@@ -8,10 +8,15 @@
 //! visit sample. The editor counts sends and the room worker writes the lines.
 //! Addresses and port numbers stay in memory. The log uses peer ordinals, port
 //! classes, counts and the rollback message version.
+//!
+//! Ordinals belong to one pairing (coordinator Order R577). When every relay game socket
+//! has closed and stayed closed, the room worker names the room and asks for a fresh peer
+//! table; the lease reader, the table's one resetter, starts it. A peer's tag is a salted
+//! hash of the address the relay gave it: equal for the same address in one boot.
 use super::journal::{moved, Line};
 use core::{
     fmt::Write,
-    sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, Release}},
+    sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, Release}},
 };
 use std::net::Ipv4Addr;
 
@@ -160,6 +165,10 @@ pub struct Arrivals {
     seq: AtomicU64,
     /// Counts one relay visit; `begin` starts the next.
     epoch: AtomicU32,
+    /// Counts the pairings of a visit: each has its own peer table.
+    pairing: AtomicU32,
+    /// The room worker asks the reader for the next pairing's table.
+    restart: AtomicBool,
     peers: [AtomicU64; PEERS],
     seen: [AtomicU64; PEERS + 1],
     /// Game datagrams handed to the relay for each peer.
@@ -219,6 +228,8 @@ impl Arrivals {
         Self {
             seq: AtomicU64::new(0),
             epoch: AtomicU32::new(0),
+            pairing: AtomicU32::new(0),
+            restart: AtomicBool::new(false),
             peers: [const { AtomicU64::new(0) }; PEERS],
             seen: [const { AtomicU64::new(0) }; PEERS + 1],
             out: [const { AtomicU64::new(0) }; PEERS + 1],
@@ -340,23 +351,43 @@ impl Arrivals {
     pub fn begin(&self) {
         self.update(|| {
             self.epoch.fetch_add(1, Relaxed);
+            self.restart.store(false, Relaxed);
             self.now.store(0, Relaxed);
             self.end_at.store(0, Relaxed);
             for stamp in &self.stream_at {
                 stamp.store(0, Relaxed);
             }
-            for word in self.peers.iter().chain(&self.recent) {
-                word.store(0, Relaxed);
-            }
-            for count in self.seen.iter().chain(&self.out).chain(&self.unbound).chain(&self.port).chain(&self.was).chain(&self.kind)
-                .chain(self.out_len.iter().flatten()).chain(self.in_len.iter().flatten()).chain(self.pia.iter().flatten())
-                .chain(self.over.iter().flatten()).chain(self.fault.iter().flatten()).chain(self.last.iter().flatten())
-            {
+            self.clear_peers();
+            for count in self.port.iter().chain(&self.was).chain(&self.kind) {
                 count.store(0, Relaxed);
             }
             self.here_version.store(0, Relaxed);
             self.first_n.store(0, Relaxed);
         });
+    }
+
+    /// The peer table and everything counted per peer.
+    fn clear_peers(&self) {
+        for word in self.peers.iter().chain(&self.recent) {
+            word.store(0, Relaxed);
+        }
+        for count in self.seen.iter().chain(&self.out).chain(&self.unbound)
+            .chain(self.out_len.iter().flatten()).chain(self.in_len.iter().flatten()).chain(self.pia.iter().flatten())
+            .chain(self.over.iter().flatten()).chain(self.fault.iter().flatten()).chain(self.last.iter().flatten())
+        {
+            count.store(0, Relaxed);
+        }
+    }
+
+    /// The visit's reader, on every relay packet: when the room worker has closed a
+    /// pairing, the next one's peers count from `p1` again. One load otherwise.
+    pub fn pairing(&self) {
+        if self.restart.load(Relaxed) && self.restart.swap(false, Relaxed) {
+            self.update(|| {
+                self.pairing.fetch_add(1, Relaxed);
+                self.clear_peers();
+            });
+        }
     }
 
     /// The editor's clock for this pass, in the room worker's milliseconds. Sends, deliveries,
@@ -578,6 +609,8 @@ impl Arrivals {
             return;
         }
         let epoch = self.epoch.load(Relaxed);
+        let pairing = self.pairing.load(Relaxed);
+        let addresses = snapshot(&self.peers);
         let first_n = (self.first_n.load(Relaxed) as usize).min(FIRSTS);
         let firsts: [u32; FIRSTS] = core::array::from_fn(|i| self.firsts[i].load(Relaxed));
         let seen = snapshot(&self.seen);
@@ -610,12 +643,26 @@ impl Arrivals {
             shown.extras = [[[0; 2]; 2]; PEERS + 1];
             shown.ended = [Ended::default(); PEERS + 1];
             shown.end_at = 0;
+            shown.pairing = pairing;
+            shown.closed_ms = None;
+        }
+        if pairing != shown.pairing {
+            // The reader started the next pairing's table: its peers count from nothing.
+            shown.pairing = pairing;
+            shown.next_ms = 0;
+            shown.totals = [[0; PEERS + 1]; 3];
+            shown.lengths = [[[0; 9]; 2]; PEERS + 1];
+            shown.extras = [[[0; 2]; 2]; PEERS + 1];
+            shown.ended = [Ended::default(); PEERS + 1];
         }
         // How a pairing ended: which side went quiet first and what the stream did last. One
         // line for each peer whose peer-protocol datagrams reached the game since its last
         // such line, when a bound socket closes or after `END_QUIET_MS` of nothing either way.
         let closed = end_at != shown.end_at;
         shown.end_at = end_at;
+        if closed {
+            shown.closed_ms = Some(now_ms);
+        }
         for (peer, name) in PEER_NAMES.iter().enumerate() {
             let [sent, got] = last[peer];
             let base = &mut shown.ended[peer];
@@ -636,9 +683,13 @@ impl Arrivals {
             };
             let large = [0, 1].map(|way| lengths[peer][way][LARGE..].iter().sum::<u64>());
             let mut out = Line::new();
+            let _ = write!(out, "net end peer={name}");
+            if let Some(tag) = addresses.get(peer).and_then(|address| shown.tag(*address)) {
+                let _ = write!(out, " tag={tag:05x}");
+            }
             let _ = write!(
                 out,
-                "net end peer={name} why={why} in.quiet_ms={} out.quiet_ms={} stream.out_ms={} stream.in_ms={}",
+                " why={why} in.quiet_ms={} out.quiet_ms={} stream.out_ms={} stream.in_ms={}",
                 ago(end_ms, got),
                 ago(end_ms, sent),
                 ago(end_ms, stream_at[2]),
@@ -667,11 +718,51 @@ impl Arrivals {
             }
             line(out.text());
         }
+        // A pairing is over when no relay game socket is left and none has closed for
+        // `END_QUIET_MS`: its last totals are written whatever the period, then its room.
+        let over = shown.closed_ms.is_some_and(|at| now_ms >= at.saturating_add(END_QUIET_MS))
+            && self.live.iter().all(|entry| entry.load(Relaxed) == 0);
+        if over {
+            shown.closed_ms = None;
+        }
         let totals = [seen, out_to, unbound];
         // Delivery can succeed on a later pass without another arrival.
-        if now_ms < shown.next_ms || (totals == shown.totals && lengths == shown.lengths && extras == shown.extras) {
+        let same = totals == shown.totals && lengths == shown.lengths && extras == shown.extras;
+        if !same && (over || now_ms >= shown.next_ms) {
+            self.totals(shown, now_ms, totals, &lengths, &extras, &pia, [&port[..], &was[..], &kind[..]], version, line);
+        }
+        if over {
+            self.room(shown, &addresses, &pia, line);
+            self.restart.store(true, Relaxed);
+        }
+    }
+
+    /// One line a pairing, at its end: how many peers' game datagrams reached the game
+    /// and their tags, in ordinal order. No line without a salt or without such a peer.
+    fn room(&self, shown: &Shown, addresses: &[u64; PEERS], pia: &[[u64; 2]; PEERS + 1], line: &mut dyn FnMut(&str)) {
+        let tags = || addresses.iter().zip(pia).filter(|(_, pia)| pia[1] != 0).filter_map(|(address, _)| shown.tag(*address));
+        let n = tags().count();
+        if n == 0 {
             return;
         }
+        let mut out = Line::new();
+        let _ = write!(out, "net room n={n} peers=[");
+        for (index, tag) in tags().enumerate() {
+            let _ = write!(out, "{}{tag:05x}", if index == 0 { "" } else { "," });
+        }
+        let _ = out.write_str("]");
+        line(out.text());
+    }
+
+    /// The totals line and each moved peer's sizes line.
+    #[allow(clippy::too_many_arguments)]
+    fn totals(
+        &self, shown: &mut Shown, now_ms: u64, totals: [[u64; PEERS + 1]; 3], lengths: &[[[u64; 9]; 2]; PEERS + 1],
+        extras: &[[[u64; 2]; 2]; PEERS + 1], pia: &[[u64; 2]; PEERS + 1], classes: [&[u64]; 3], version: u8,
+        line: &mut dyn FnMut(&str),
+    ) {
+        let [seen, out_to, unbound] = totals;
+        let [port, was, kind] = classes;
         shown.totals = totals;
         shown.next_ms = now_ms + PERIOD_MS;
         let zero = [0; PEERS + 1];
@@ -682,9 +773,9 @@ impl Arrivals {
         moved(&mut out, "out", &PEER_NAMES, &out_to, &zero);
         moved(&mut out, "in", &PEER_NAMES, &seen, &zero);
         moved(&mut out, "unbound", &PEER_NAMES, &unbound, &zero);
-        moved(&mut out, "port", &PORT_NAMES, &port, &zero[..4]);
-        moved(&mut out, "was", &WAS_NAMES, &was, &zero[..2]);
-        moved(&mut out, "kind", &KIND_NAMES, &kind, &zero);
+        moved(&mut out, "port", &PORT_NAMES, port, &zero[..4]);
+        moved(&mut out, "was", &WAS_NAMES, was, &zero[..2]);
+        moved(&mut out, "kind", &KIND_NAMES, kind, &zero);
         if kind[0] != 0 {
             let _ = write!(out, " here.version={version}");
         }
@@ -741,6 +832,30 @@ pub struct Shown {
     stream_next_ms: u64,
     drops: [[[u64; 5]; DROP_KINDS]; 2],
     drops_next_ms: u64,
+    pairing: u32,
+    /// When a relay game socket last closed in this pairing.
+    closed_ms: Option<u64>,
+    /// Made once a boot from the system's random source; never stored or written.
+    salt: Option<u64>,
+}
+
+impl Shown {
+    pub fn salted(&self) -> bool {
+        self.salt.is_some()
+    }
+
+    pub fn salt(&mut self, salt: u64) {
+        self.salt = Some(salt);
+    }
+
+    /// Twenty bits of a salted mix of a peer-table word: the same for one relay address in
+    /// one boot, and nothing of the address without the salt.
+    fn tag(&self, address: u64) -> Option<u32> {
+        let mut word = self.salt?.wrapping_add(address.checked_sub(1)?.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        word = (word ^ word >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        word = (word ^ word >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+        Some(((word ^ word >> 31) >> 44) as u32)
+    }
 }
 
 /// What a peer's last `net end` line covered.

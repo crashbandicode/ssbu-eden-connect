@@ -170,6 +170,8 @@ impl Protocol for Worker {
         if at >= ADMISSION_MS && !self.outer.confirmed(current, at).map_err(|_| "Lease expired")? {
             return Err("Admission timed out");
         }
+        // After a pairing's last line the next one's peers are counted from the first again.
+        crate::net_state::ARRIVALS.pairing();
         // The three ways a datagram ends here are counted for the Bridge; nothing else changes.
         let taps = &crate::net_state::TAPS;
         if let Some((route, payload)) = self.outer.receive_datagram(current, at, from, bytes) {

@@ -7,7 +7,8 @@
 //! station behind a router. `OWN` holds the relay-given address for the two hooks that now
 //! answer as the PC layer does.
 //!
-//! `LEAVES` keeps what the game's own error paths said, for one `net leave` line each.
+//! `LEAVES` keeps what the game's own error paths said, for one `net leave` line each,
+//! and the fight's first sync mismatch for one `net sync` line (coordinator Order R577).
 //! The hooks only store a word; the room worker formats. A line carries the game's error
 //! number, the place in the game that raised it and a pairing phase: no address, port,
 //! name, id or rating.
@@ -147,7 +148,11 @@ pub struct Leaves {
     armed: AtomicBool,
     next: AtomicU32,
     slots: [AtomicU64; SLOTS],
+    /// The first sync mismatch not yet written: a set bit, the player slot, the record's frame.
+    sync: AtomicU64,
 }
+
+const SYNC_HELD: u64 = 1 << 32;
 
 /// One word a record: source (2 bits), type (6), the caller's text offset in
 /// instructions (24), the code (32). A source is never zero, so a record never is.
@@ -161,6 +166,17 @@ impl Leaves {
             armed: AtomicBool::new(false),
             next: AtomicU32::new(0),
             slots: [const { AtomicU64::new(0) }; SLOTS],
+            sync: AtomicU64::new(0),
+        }
+    }
+
+    /// Game hook, where the fight's sync check finds a peer's record for a frame differing
+    /// from this console's and first sets its flag: one load, and during a relay visit one
+    /// compare and store. The first unwritten one is kept.
+    pub fn mismatch(&self, slot: u8, frame: u16) {
+        if self.armed.load(Ordering::Relaxed) {
+            let word = SYNC_HELD | u64::from(slot.min(15)) << 16 | u64::from(frame);
+            let _ = self.sync.compare_exchange(0, word, Ordering::Relaxed, Ordering::Relaxed);
         }
     }
 
@@ -182,6 +198,14 @@ impl Leaves {
     /// Room worker. Oldest first; `phase` is the pairing phase at this pass.
     #[inline(never)]
     pub fn report(&self, shown: &mut Shown, now_ms: u64, phase: &str, line: &mut dyn FnMut(&str)) {
+        // The mismatch comes before the error it leads to. The hook is reached only when
+        // the two words differ; neither word is read.
+        let sync = self.sync.swap(0, Ordering::Relaxed);
+        if sync != 0 {
+            let mut out = Line::new();
+            let _ = write!(out, "net sync slot={} frame={} words=different phase={phase}", (sync >> 16) & 15, sync as u16);
+            line(out.text());
+        }
         let start = self.next.load(Ordering::Relaxed) as usize;
         for step in 0..SLOTS {
             let word = self.slots[(start + step) % SLOTS].swap(0, Ordering::Relaxed);

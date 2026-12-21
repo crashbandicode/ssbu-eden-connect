@@ -13,7 +13,8 @@
 //!
 //! Leaving. The title's network error queue (Main+0x167ebf0: w1 the code, w3 its type)
 //! and the two error applet imports are observed, never changed: each stores one word
-//! for the room worker and then runs as before.
+//! for the room worker and then runs as before. So is the fight's sync check where it
+//! first finds a peer's frame record differing from this console's (Order R577).
 use super::{save_native, service_scope, switch::CLOCK, ServiceScope, TEARDOWN};
 use crate::relay::park_transport::REGISTRY;
 use crate::{
@@ -58,6 +59,7 @@ const WINDOWS: &[(usize, u32)] = &[
     (0x37055d0, 0x3d5e7445), // the title's network check: the config import, result kept
     (0x1bd770, 0xe5b90af7),  // GetSockName after Bind: the port alone is read
     (0x167ebf0, 0x5017e184), // the network error queue's entry: w1 code, w3 type
+    (0x16cf2d0, 0xbfcf6673), // the fight's sync check: the two words compared, the flag set
 ];
 
 struct Retail {
@@ -152,6 +154,21 @@ unsafe fn ssc_leave_queue(ctx: &InlineCtx) {
     );
 }
 
+// The fight's sync check (Main+0x16cf1d0: x0 the fight's net object, x1 the player slot,
+// x2 the peer's record, its 16-bit frame first) reaches Main+0x16cf304 only when its
+// 32-bit word and this console's for that frame are both set and differ; it then sets
+// bit 0 of the object's byte +0x5f, which raises -990. Observed before that store, on
+// the first mismatch only: the flag stays set afterwards.
+#[skyline::hook(offset = 0x16cf304, inline)]
+unsafe fn ssc_sync_mismatch(ctx: &InlineCtx) {
+    let object = ctx.registers[0].x() as *const u8;
+    let record = ctx.registers[2].x() as *const u16;
+    if object.is_null() || record.is_null() || unsafe { object.add(0x5f).read() } & 1 != 0 {
+        return;
+    }
+    LEAVES.mismatch(ctx.registers[1].x() as u8, unsafe { record.read_unaligned() });
+}
+
 pub(super) fn install() -> bool {
     let base = unsafe { getRegionAddress(Region::Text) } as usize;
     let rodata = unsafe { getRegionAddress(Region::Rodata) } as usize;
@@ -200,6 +217,6 @@ pub(super) fn install() -> bool {
         }
         return false;
     }
-    skyline::install_hooks!(ssc_leave_queue);
+    skyline::install_hooks!(ssc_leave_queue, ssc_sync_mismatch);
     true
 }

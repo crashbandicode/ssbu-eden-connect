@@ -94,6 +94,16 @@ pub struct Journal {
 }
 
 impl Journal {
+    /// Whether peer tags have their salt for this boot.
+    pub fn salted(&self) -> bool {
+        self.arrivals.salted()
+    }
+
+    /// Room worker, once a boot, with eight bytes from the system's random source.
+    pub fn salt(&mut self, salt: u64) {
+        self.arrivals.salt(salt);
+    }
+
     /// Called from the room worker with the newest snapshot. `line` gets each new line.
     pub fn service(&mut self, now: &Snapshot, now_ms: u64, mut line: impl FnMut(&str)) {
         let Some(then) = self.last.replace(*now) else {
