@@ -201,7 +201,7 @@ pub(super) fn allow_online_decision(owns_input: bool) -> bool {
     }
 }
 pub(super) fn take_native_for(profile: NativeProfile) -> bool {
-    let key = profile.key(editor::form_generation());
+    let key = profile.decision_key(NATIVE.load(Ordering::Acquire), editor::form_generation());
     // `take_native` refuses a first entry during a retirement and re-admits only this visit.
     key != 0 && SELECTED.load(Ordering::Acquire) == key && local_scene::main_menu()
         && READY.load(Ordering::Acquire) == key && storage_permits(key)
@@ -210,7 +210,7 @@ pub(super) fn take_native_for(profile: NativeProfile) -> bool {
 
 pub(super) fn native_ready() -> bool { native_ready_for(NativeProfile::OpenSmash) }
 pub(super) fn native_ready_for(profile: NativeProfile) -> bool {
-    let key = profile.key(editor::form_generation());
+    let key = profile.decision_key(NATIVE.load(Ordering::Acquire), editor::form_generation());
     key != 0 && READY.load(Ordering::Acquire) == key && SELECTED.load(Ordering::Acquire) == key && storage_permits(key)
 }
 

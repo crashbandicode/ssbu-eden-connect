@@ -85,6 +85,14 @@ impl NativeProfile {
         ((self as u64) << 32) | u64::from(generation)
     }
 
+    /// The key the Online decision is taken for. A visit that owns native keeps its own
+    /// key: closing the settings form starts a new form generation, and with the form's
+    /// key the decision would find nothing selected. Without such a visit the open form's
+    /// generation names the selection, as before. No other profile's visit is ever named.
+    pub fn decision_key(self, native: u64, form_generation: u32) -> u64 {
+        if Self::from_key(native) == Some(self) { native } else { self.key(form_generation) }
+    }
+
     pub fn from_key(key: u64) -> Option<Self> {
         if key as u32 == 0 {
             return None;
@@ -163,6 +171,24 @@ impl NativeProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_visit_that_owns_native_keeps_its_key_after_the_settings_form_is_closed() {
+        let profile = NativeProfile::OpenSmash;
+        let owner = profile.key(7);
+        // Closing the form adds one to the generation. The form's key then names no visit:
+        // this is the key the Online decision used, and why the tile stopped answering.
+        assert_ne!(profile.key(8), owner);
+        assert_eq!(profile.decision_key(owner, 8), owner);
+        assert_eq!(profile.decision_key(owner, 7), owner);
+        // Without a visit that owns native, only the open form's selection is named.
+        assert_eq!(profile.decision_key(0, 8), profile.key(8));
+        assert_eq!(profile.decision_key(0, 0), 0);
+        // Another profile's visit is never taken for this one.
+        let arena = NativeProfile::Arena.key(7);
+        assert_eq!(profile.decision_key(arena, 8), profile.key(8));
+        assert_eq!(NativeProfile::Arena.decision_key(owner, 8), NativeProfile::Arena.key(8));
+    }
+
     #[test]
     fn failed_cold_recovery_activates_the_fence() {
         use std::sync::atomic::{AtomicBool, Ordering::Acquire};
