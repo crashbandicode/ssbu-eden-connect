@@ -54,6 +54,12 @@ impl Deadline {
             _ => Some(BannerMode::Pending),
         }
     }
+    /// Passive snapshot for address reads. A queued L3 already counts, even
+    /// before the editor claims it or seals the old owner's transports.
+    pub(crate) fn switching(&self) -> bool {
+        self.0.load(Acquire) & ACTIVE != 0
+    }
+
     pub(crate) fn allows_opening(&self, opening: u32, key: u32, now: impl FnOnce() -> u64) -> bool {
         opening == 0 || opening != key || !matches!(self.banner(now()), Some(BannerMode::Refused))
     }

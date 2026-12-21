@@ -1203,3 +1203,82 @@ fn the_pairing_phase_follows_the_peer_traffic() {
     assert_eq!(a.phase(7_999), "paired");
     assert_eq!(a.phase(8_000), "quiet");
 }
+
+#[test]
+fn a_pending_switch_cannot_answer_for_the_unsealed_predecessor() {
+    use crate::relay::{park_transport::Registry, quickplay::service::{switching::Deadline, BoundService, ServiceId, ServiceScope}};
+    let clock = Deadline::new();
+    let own = game_view::Own::new();
+    let registry = Registry::new();
+    let bound = BoundService { service: ServiceId::OpenSmash, generation: 7.try_into().unwrap() };
+    let scope = || ServiceScope::Private(bound);
+    registry.activate(bound).unwrap();
+    own.publish(bound.key(), std::net::Ipv4Addr::LOCALHOST);
+    clock.start(10);
+    // Old traffic is allowed to finish. A new address read must still use NIFM.
+    assert!(clock.allows_opening(0, 7, || 11));
+    let mut calls = 0;
+    assert_eq!(own.answer(&clock, &registry, scope, || { calls += 1; 0 }, |_| unreachable!()), 0);
+    assert_eq!(calls, 1);
+    clock.refuse();
+    // A refused request before the cut leaves the existing private visit whole.
+    let mut answered = false;
+    own.answer(&clock, &registry, scope, || { calls += 1; 0 }, |_| {
+        answered = true;
+        // PARK cannot finish as the answer is being committed.
+        assert!(registry.seal(bound).is_err());
+    });
+    assert!(answered);
+    own.answer(&clock, &registry, scope, || { calls += 1; 0 }, |_| unreachable!());
+    assert_eq!(calls, 3);
+}
+
+#[test]
+fn a_native_address_call_spanning_a_switch_never_leaks_a_relay_answer() {
+    use crate::relay::{park_transport::Registry, quickplay::service::{switching::Deadline, BoundService, ServiceId, ServiceScope}};
+    let own = game_view::Own::new();
+    let clock = Deadline::new();
+    let registry = Registry::new();
+    let old = BoundService { service: ServiceId::Internal, generation: 7.try_into().unwrap() };
+    let stock = BoundService { service: ServiceId::Nintendo, generation: 8.try_into().unwrap() };
+    let direct = BoundService { service: ServiceId::EdenNso, ..old };
+    let relay = std::net::Ipv4Addr::LOCALHOST;
+    let private = || ServiceScope::Private(old);
+    registry.activate(old).unwrap();
+    own.publish(old.key(), relay);
+    let mut calls = 0;
+    for scope in [ServiceScope::Stock, ServiceScope::Closed, ServiceScope::Private(direct)] {
+        own.answer(&clock, &registry, || scope, || { calls += 1; 0 }, |_| unreachable!());
+    }
+    // Native failure is preserved even with a live private owner.
+    assert_eq!(own.answer(&clock, &registry, private, || { calls += 1; 55 }, |_| unreachable!()), 55);
+    own.answer(&clock, &registry, private, || {
+        calls += 1;
+        clock.start(10);
+        0
+    }, |_| unreachable!());
+    assert!(clock.finish(11));
+    // The original can run across an entire park. A stale scope cannot grant a permit.
+    own.answer(&clock, &registry, private, || {
+        calls += 1;
+        registry.seal(old).unwrap();
+        registry.retire(old).unwrap();
+        registry.activate(stock).unwrap();
+        0
+    }, |_| unreachable!());
+    assert_eq!(calls, 6);
+}
+
+#[test]
+fn alternating_error_sources_do_not_defeat_the_five_second_limit() {
+    let leaves = game_view::Leaves::new();
+    let mut shown = game_view::Shown::default();
+    leaves.arm(true);
+    let mut lines = Vec::new();
+    for at in [10, 11, 20, 30, 40] {
+        leaves.note(LeaveSource::Queue, -989i32 as u32, 2, 0x16cfc0c);
+        leaves.note(LeaveSource::Applet, 2618 << 16 | 201, 0, 0x16bb6a8);
+        leaves.report(&mut shown, at, "search", &mut |line| lines.push(line.to_owned()));
+    }
+    assert_eq!(lines.len(), 2);
+}

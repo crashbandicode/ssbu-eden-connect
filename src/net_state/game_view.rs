@@ -12,6 +12,10 @@
 //! number, the place in the game that raised it and a pairing phase: no address, port,
 //! name, id or rating.
 use super::journal::Line;
+use crate::relay::{
+    park_transport::Registry,
+    quickplay::service::{private_writer, switching::Deadline, BoundService, PrivateWriter, ServiceScope},
+};
 use core::{
     fmt::Write,
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -52,8 +56,7 @@ impl Own {
         }
     }
 
-    /// A hook's question: two loads. `visit` is the private visit the caller is in now;
-    /// on Nintendo's service, parked or closed there is none and the caller passes `None`.
+    /// Match the publication to the full service and generation key.
     pub fn get(&self, visit: Option<u64>) -> Option<Ipv4Addr> {
         let address = self.address.load(Ordering::Acquire);
         if address & HELD == 0 || Some(self.visit.load(Ordering::Acquire)) != visit {
@@ -66,6 +69,44 @@ impl Own {
 }
 
 impl Own {
+    /// Run NIFM once without holding a permit. Only replace a successful answer
+    /// if the same live relay owns both sides of that call. Pin the final copy
+    /// against PARK using the registry's atomic owner permit.
+    pub(crate) fn answer(
+        &self,
+        clock: &Deadline,
+        registry: &Registry,
+        scope: impl Fn() -> ServiceScope,
+        original: impl FnOnce() -> u32,
+        replace: impl FnOnce(Ipv4Addr),
+    ) -> u32 {
+        let current = || -> Option<(BoundService, Ipv4Addr)> {
+            if self.address.load(Ordering::Acquire) == 0 || clock.switching() {
+                return None;
+            }
+            let ServiceScope::Private(bound) = scope() else { return None };
+            if private_writer(bound.service) != Some(PrivateWriter::OpenSmash) {
+                return None;
+            }
+            Some((bound, self.get(Some(bound.key()))?))
+        };
+        let before = current();
+        let rc = original();
+        if rc == 0 {
+            if let Some((bound, address)) = before {
+                if let Ok(_permit) = registry.io_owner(bound) {
+                    if current() == before && !clock.switching() {
+                        replace(address);
+                        self.told(true);
+                        return rc;
+                    }
+                }
+            }
+        }
+        self.told(false);
+        rc
+    }
+
     /// A hook answered an own-address question: one relaxed add.
     pub fn told(&self, relay: bool) {
         self.told[usize::from(!relay)].fetch_add(1, Ordering::Relaxed);
@@ -144,11 +185,12 @@ impl Leaves {
         let start = self.next.load(Ordering::Relaxed) as usize;
         for step in 0..SLOTS {
             let word = self.slots[(start + step) % SLOTS].swap(0, Ordering::Relaxed);
-            if word == 0 || (word == shown.word && now_ms < shown.until_ms) {
+            if word == 0 || shown.recent.iter().any(|&(key, until)| word == key && now_ms < until) {
                 continue;
             }
-            shown.word = word;
-            shown.until_ms = now_ms + REPEAT_MS;
+            // A queue error and its applet may alternate every frame.
+            shown.recent[shown.next] = (word, now_ms + REPEAT_MS);
+            shown.next = (shown.next + 1) % SLOTS;
             let code = word as u32;
             let from = ((word >> 32) & 0xff_ffff) << 2;
             let mut out = Line::new();
@@ -166,10 +208,10 @@ impl Leaves {
 
 pub static LEAVES: Leaves = Leaves::new();
 
-/// The reason last written and until when its repeats are left out.
+/// Suppress repeats of the last eight distinct reasons on the room worker.
 #[derive(Default)]
 pub struct Shown {
-    word: u64,
-    until_ms: u64,
+    recent: [(u64, u64); SLOTS],
+    next: usize,
     told: [u32; 2],
 }

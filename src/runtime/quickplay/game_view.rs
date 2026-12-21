@@ -5,7 +5,7 @@
 //! `GetCurrentPrimaryIpAddress` at Main+0x1cb7d4 (the peer library's local address,
 //! its only caller Main+0x1bf3ac) and `GetCurrentIpConfigInfo` at Main+0x3705604 (the
 //! title's network check, which keeps the result only). During a visit to a relay
-//! service both answer what the OpenSmash client's layer answers its game: the relay's
+//! service both run NIFM and replace successful answers while that visit remains live: the relay's
 //! virtual address, mask and gateway. On Nintendo's service, parked, closed, and on a
 //! service that plays over the LAN itself, the system's own answer passes through.
 //! The third place, `GetSockName` at Main+0x1bd788, reads the bound port alone
@@ -14,7 +14,8 @@
 //! Leaving. The title's network error queue (Main+0x167ebf0: w1 the code, w3 its type)
 //! and the two error applet imports are observed, never changed: each stores one word
 //! for the room worker and then runs as before.
-use super::{account::Scope, native_scope, save_native};
+use super::{save_native, service_scope, switch::CLOCK, ServiceScope, TEARDOWN};
+use crate::relay::park_transport::REGISTRY;
 use crate::{
     imports::{self, Import},
     net_state::{LeaveSource, GATEWAY, LEAVES, MASK, OWN},
@@ -73,13 +74,9 @@ static RETAIL: OnceLock<Retail> = OnceLock::new();
 // reachable if an import ran before its original was recorded, which install prevents.
 const UNAVAILABLE: u32 = (300 << 9) | 124;
 
-/// The relay's address for the private visit this caller is in, else none. Atomics only.
-fn own() -> Option<Ipv4Addr> {
-    let visit = match native_scope() {
-        Scope::Internal(visit) => Some(visit.admission.get()),
-        _ => None,
-    };
-    OWN.get(visit)
+/// Do not use the old route during teardown, including the pre-seal wait.
+fn caller_scope() -> ServiceScope {
+    if TEARDOWN.busy() { ServiceScope::Closed } else { service_scope() }
 }
 
 unsafe fn put(out: *mut u32, address: Ipv4Addr) {
@@ -91,36 +88,29 @@ unsafe fn put(out: *mut u32, address: Ipv4Addr) {
 
 unsafe extern "C" fn primary(out: *mut u32) -> u32 {
     let Some(retail) = RETAIL.get() else { return UNAVAILABLE };
-    match own() {
-        Some(address) if !out.is_null() => {
-            unsafe { put(out, address) };
-            OWN.told(true);
-            0
-        }
-        _ => {
-            OWN.told(false);
-            unsafe { (retail.primary)(out) }
-        }
-    }
+    OWN.answer(
+        &CLOCK, &REGISTRY,
+        || if out.is_null() { ServiceScope::Closed } else { caller_scope() },
+        || unsafe { (retail.primary)(out) },
+        |address| unsafe { put(out, address) },
+    )
 }
 
 unsafe extern "C" fn config(
     address: *mut u32, mask: *mut u32, gateway: *mut u32, first: *mut u32, second: *mut u32,
 ) -> u32 {
     let Some(retail) = RETAIL.get() else { return UNAVAILABLE };
-    let Some(own) = own() else {
-        OWN.told(false);
-        return unsafe { (retail.config)(address, mask, gateway, first, second) };
-    };
-    unsafe {
-        put(address, own);
-        put(mask, MASK);
-        put(gateway, GATEWAY);
-        put(first, GATEWAY);
-        put(second, Ipv4Addr::UNSPECIFIED);
-    }
-    OWN.told(true);
-    0
+    OWN.answer(
+        &CLOCK, &REGISTRY, caller_scope,
+        || unsafe { (retail.config)(address, mask, gateway, first, second) },
+        |own| unsafe {
+            put(address, own);
+            put(mask, MASK);
+            put(gateway, GATEWAY);
+            put(first, GATEWAY);
+            put(second, Ipv4Addr::UNSPECIFIED);
+        },
+    )
 }
 
 fn offset(retail: &Retail, caller: usize) -> usize {

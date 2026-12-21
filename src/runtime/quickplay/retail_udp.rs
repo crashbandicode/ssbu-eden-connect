@@ -1015,7 +1015,7 @@ impl Forward {
         state.active = Some(publication);
         // From here the game's own-address questions get the relay's answer and its
         // error paths are recorded (coordinator Order R562); both end in Drop.
-        crate::net_state::OWN.publish(visit.admission.get(), address);
+        crate::net_state::OWN.publish(bound.key(), address);
         crate::net_state::LEAVES.arm(true);
         Ok(Self {
             socket,
@@ -1171,7 +1171,7 @@ impl Drop for Forward {
             {
                 state.active = None;
                 state.packet = None;
-                crate::net_state::OWN.retire(self.publication.visit.admission.get());
+                crate::net_state::OWN.retire(self.publication.bound.key());
                 crate::net_state::LEAVES.arm(false);
             }
         }

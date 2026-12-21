@@ -16,7 +16,7 @@ use std::{
     },
 };
 
-static CLOCK: Deadline = Deadline::new();
+pub(super) static CLOCK: Deadline = Deadline::new();
 // Only the not-yet-admitted replacement consults the switch deadline. An admitted
 // predecessor is independently sealed at its final submission boundaries.
 static OPENING: AtomicU32 = AtomicU32::new(0);
