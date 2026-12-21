@@ -10,7 +10,7 @@
 use super::journal::{moved, Line};
 use core::{
     fmt::Write,
-    sync::atomic::{fence, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, Release}},
+    sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, Release}},
 };
 use std::net::Ipv4Addr;
 
@@ -100,9 +100,10 @@ pub struct Arrivals {
     here_version: AtomicU8,
     firsts: [AtomicU32; FIRSTS],
     first_n: AtomicU32,
-    /// The hooks publish the port of each live relay descriptor and one bit per
-    /// port ever bound. Reusing a descriptor cannot evict a closed port's history.
-    live: [AtomicU16; SLOTS],
+    /// Zero or a bind sequence with its port in the low 16 bits. Keep them in
+    /// one word so a quiet report cannot pair an old timer with a new port.
+    live: [AtomicU64; SLOTS],
+    /// One bit per port ever bound, independent of slot reuse.
     history: [AtomicU64; HISTORY_WORDS],
     binds: [AtomicU64; 4],
     closes: [AtomicU64; 4],
@@ -110,8 +111,7 @@ pub struct Arrivals {
     sockets: [AtomicU64; 5],
     /// `KEPT_NAMES` order, since boot.
     refused: [AtomicU64; 4],
-    /// Per slot: the bind count when it got its port (zero: no port) and arrivals for it.
-    stamp: [AtomicU32; SLOTS],
+    /// Arrivals at a bound port, sampled by the reader before queuing.
     slot_in: [AtomicU64; SLOTS],
     /// Per peer, by `LENGTH_NAMES`: datagrams sent, and received for a bound socket.
     out_len: [[AtomicU64; 5]; PEERS + 1],
@@ -137,13 +137,12 @@ impl Arrivals {
             here_version: AtomicU8::new(0),
             firsts: [const { AtomicU32::new(0) }; FIRSTS],
             first_n: AtomicU32::new(0),
-            live: [const { AtomicU16::new(0) }; SLOTS],
+            live: [const { AtomicU64::new(0) }; SLOTS],
             history: [const { AtomicU64::new(0) }; HISTORY_WORDS],
             binds: [const { AtomicU64::new(0) }; 4],
             closes: [const { AtomicU64::new(0) }; 4],
             sockets: [const { AtomicU64::new(0) }; 5],
             refused: [const { AtomicU64::new(0) }; 4],
-            stamp: [const { AtomicU32::new(0) }; SLOTS],
             slot_in: [const { AtomicU64::new(0) }; SLOTS],
             out_len: [const { [const { AtomicU64::new(0) }; 5] }; PEERS + 1],
             in_len: [const { [const { AtomicU64::new(0) }; 5] }; PEERS + 1],
@@ -151,8 +150,8 @@ impl Arrivals {
         }
     }
 
-    /// The game asked to close a socket and it stayed open (`KEPT_NAMES` order). Runs
-    /// in the game's hook.
+    /// A device close was refused or reported failure (`KEPT_NAMES` order).
+    /// Some failures precede device lookup. Runs in the game's hook.
     pub fn close_kept(&self, why: usize) {
         if let Some(count) = self.refused.get(why) {
             count.fetch_add(1, Relaxed);
@@ -169,12 +168,11 @@ impl Arrivals {
     /// game's hook, under the socket table's lock.
     pub fn bound(&self, slot: usize, port: u16, implicit: bool) {
         if let Some(live) = self.live.get(slot) {
-            live.store(port, Relaxed);
             self.history[usize::from(port) / 64].fetch_or(1 << (port % 64), Relaxed);
             self.binds[port_class(port)].fetch_add(1, Relaxed);
             self.sockets[2 + usize::from(implicit)].fetch_add(1, Relaxed);
-            let binds = self.sockets[2].load(Relaxed) + self.sockets[3].load(Relaxed);
-            self.stamp[slot].store((binds as u32).max(1), Relaxed);
+            let binds = self.sockets[2].load(Relaxed).wrapping_add(self.sockets[3].load(Relaxed));
+            live.store((binds << 16) | u64::from(port), Relaxed);
         }
     }
 
@@ -182,7 +180,6 @@ impl Arrivals {
     pub fn closed(&self, slot: usize, port: u16) {
         if let Some(live) = self.live.get(slot) {
             live.store(0, Relaxed);
-            self.stamp[slot].store(0, Relaxed);
             if port != 0 {
                 self.closes[port_class(port)].fetch_add(1, Relaxed);
             }
@@ -191,8 +188,8 @@ impl Arrivals {
     }
 
     /// Only the lease reader resets the visit and records inbound datagrams.
-    /// The editor increments out after admission and stops before the next
-    /// lease. It never writes seq. A report overlapping a reset can skip a pass.
+    /// The editor records sends and deliveries after admission and stops before
+    /// the next lease. It also runs report, so those updates cannot split a report.
     fn update(&self, write: impl FnOnce()) {
         let seq = self.seq.load(Relaxed);
         self.seq.store(seq.wrapping_add(1), Relaxed);
@@ -228,6 +225,19 @@ impl Arrivals {
         }
     }
 
+    /// The editor has offered a datagram to the game's loopback socket. A retry
+    /// leaves the head queued. Only a complete write counts, once.
+    pub fn delivery(&self, from: Ipv4Addr, payload: &[u8], outcome: crate::outbox::Offer) {
+        if outcome != crate::outbox::Offer::Delivered {
+            return;
+        }
+        let peer = self.peer(u32::from(from));
+        self.in_len[peer][length_class(payload.len())].fetch_add(1, Relaxed);
+        if payload.starts_with(&PIA_MAGIC) {
+            self.pia[peer][1].fetch_add(1, Relaxed);
+        }
+    }
+
     /// One datagram the relay handed over for this seat. Runs on the visit's reader only.
     pub fn arrival(&self, from: Ipv4Addr, port: u16, payload: &[u8]) {
         self.update(|| self.record(from, port, payload));
@@ -236,12 +246,8 @@ impl Arrivals {
     fn record(&self, from: Ipv4Addr, port: u16, payload: &[u8]) {
         let peer = self.peer(u32::from(from));
         self.seen[peer].fetch_add(1, Relaxed);
-        if let Some(slot) = self.live.iter().position(|entry| entry.load(Relaxed) == port).filter(|_| port != 0) {
+        if let Some(slot) = self.live.iter().position(|entry| entry.load(Relaxed) as u16 == port).filter(|_| port != 0) {
             self.slot_in[slot].fetch_add(1, Relaxed);
-            self.in_len[peer][length_class(payload.len())].fetch_add(1, Relaxed);
-            if payload.starts_with(&PIA_MAGIC) {
-                self.pia[peer][1].fetch_add(1, Relaxed);
-            }
             return;
         }
         let bit = 1 << (port % 64);
@@ -285,17 +291,18 @@ impl Arrivals {
     pub fn report(&self, shown: &mut Shown, now_ms: u64, mut line: impl FnMut(&str)) {
         let sockets = snapshot(&self.sockets);
         let refused = snapshot(&self.refused);
-        let live = self.live.iter().filter(|entry| entry.load(Relaxed) != 0).count();
+        let bindings = snapshot(&self.live);
+        let live = bindings.iter().filter(|&&binding| binding != 0).count();
         // A bound socket nothing arrives for: the game kept it past its match, or a close
-        // was refused. One line per bind.
+        // was refused. One line per quiet spell.
         for (slot, held) in shown.held.iter_mut().enumerate() {
-            let (stamp, count) = (self.stamp[slot].load(Relaxed), self.slot_in[slot].load(Relaxed));
+            let (stamp, count) = (bindings[slot], self.slot_in[slot].load(Relaxed));
             if stamp == 0 || (stamp, count) != (held.stamp, held.count) {
                 *held = Held { stamp, count, since_ms: now_ms, said: false };
             } else if !held.said && now_ms.saturating_sub(held.since_ms) >= QUIET_MS {
                 held.said = true;
                 let mut out = Line::new();
-                let port = PORT_NAMES[port_class(self.live[slot].load(Relaxed))];
+                let port = PORT_NAMES[port_class(stamp as u16)];
                 let _ = write!(out, "net sock quiet port={port} quiet_s={} live={live}", QUIET_MS / 1000);
                 line(out.text());
             }
@@ -370,7 +377,8 @@ impl Arrivals {
             line(out.text());
         }
         let totals = [seen, out_to, unbound];
-        if totals == shown.totals || now_ms < shown.next_ms {
+        // Delivery can succeed on a later pass without another arrival.
+        if now_ms < shown.next_ms || (totals == shown.totals && lengths == shown.lengths) {
             return;
         }
         shown.totals = totals;
@@ -390,8 +398,7 @@ impl Arrivals {
             let _ = write!(out, " here.version={version}");
         }
         line(out.text());
-        // What was sent to and delivered from each peer, by length: a stall shows whether
-        // the far side still sent frames or only kept the link alive.
+        // Sizes give evidence about traffic during a stall. They do not decode frame data.
         for (((name, now), was), pia) in PEER_NAMES.iter().zip(&lengths).zip(&mut shown.lengths).zip(&pia) {
             if now == was {
                 continue;
@@ -427,7 +434,7 @@ pub struct Shown {
 
 #[derive(Clone, Copy, Default)]
 struct Held {
-    stamp: u32,
+    stamp: u64,
     count: u64,
     since_ms: u64,
     said: bool,

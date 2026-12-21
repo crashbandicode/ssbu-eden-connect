@@ -624,6 +624,9 @@ fn sent_and_delivered_datagrams_are_counted_by_length_per_peer_and_a_quiet_socke
     a.arrival(peer, 40_123, &frame[..20]);
     a.arrival(peer, 40_123, &frame);
     a.arrival(peer, 40_123, &[1; 300]);
+    a.delivery(peer, &frame[..20], crate::outbox::Offer::Delivered);
+    a.delivery(peer, &frame, crate::outbox::Offer::Delivered);
+    a.delivery(peer, &[1; 300], crate::outbox::Offer::Delivered);
     a.sent(peer, &frame[..60]);
     a.sent(peer, &frame);
     a.close_kept(2);
@@ -644,6 +647,7 @@ fn sent_and_delivered_datagrams_are_counted_by_length_per_peer_and_a_quiet_socke
     assert!(all_arrival_lines(&a, &mut shown, 1_000 + 2 * arrivals::QUIET_MS).is_empty());
     // An arrival starts the wait again.
     a.arrival(peer, 40_123, &frame);
+    a.delivery(peer, &frame, crate::outbox::Offer::Delivered);
     assert_eq!(all_arrival_lines(&a, &mut shown, 100_000), [
         "net arrivals peers=1 out[p1=2] in[p1=4]",
         "net sizes peer=p1 out[64=1,256=1] in[32=1,256=2,more=1] pia[out=2,in=3]",
@@ -845,5 +849,57 @@ fn both_directions_share_an_ordinal_and_an_outbound_only_change_gets_a_total() {
     a.sent(std::net::Ipv4Addr::BROADCAST, &[0; 40]);
     assert_eq!(arrival_lines(&a, &mut shown, arrivals::PERIOD_MS + 1), [
         "net arrivals peers=1 out[p1=1]",
+    ]);
+}
+
+#[test]
+fn only_successful_loopback_delivery_adds_inbound_sizes() {
+    let a = arrivals::Arrivals::new();
+    let mut shown = arrivals::Shown::default();
+    let peer = std::net::Ipv4Addr::LOCALHOST;
+    let bytes = [0x32, 0xab, 0x98, 0x64];
+    a.begin();
+    a.bound(0, 40_123, false);
+    // The lease reader saw the bound socket. Nothing reached the game yet.
+    a.arrival(peer, 40_123, &bytes);
+    let first = all_arrival_lines(&a, &mut shown, 100);
+    assert!(first.iter().any(|s| s == "net arrivals peers=1 in[p1=1]"));
+    assert!(!first.iter().any(|s| s.starts_with("net sizes")), "{first:?}");
+    use crate::outbox::{Offer, Refusal};
+    let next = 100 + arrivals::PERIOD_MS;
+    for outcome in [Offer::Refused(Refusal::NoTicket), Offer::Refused(Refusal::Expired),
+                    Offer::from_loopback_write(Ok(0), 10), Offer::from_loopback_write(Ok(1), 10)] {
+        a.delivery(peer, &bytes, outcome);
+    }
+    assert!(all_arrival_lines(&a, &mut shown, next).is_empty());
+    a.delivery(peer, &bytes, Offer::from_loopback_write(Ok(10), 10));
+    assert_eq!(all_arrival_lines(&a, &mut shown, next + 1), [
+        "net arrivals peers=1 in[p1=1]",
+        "net sizes peer=p1 in[32=1] pia[in=1]",
+    ]);
+    assert!(all_arrival_lines(&a, &mut shown, next + 1 + arrivals::PERIOD_MS).is_empty());
+    a.begin();
+    a.sent(peer, &[0; 33]);
+    assert_eq!(all_arrival_lines(&a, &mut shown, next + 2 + arrivals::PERIOD_MS), [
+        "net arrivals peers=1 out[p1=1]",
+        "net sizes peer=p1 out[64=1]",
+    ]);
+}
+
+#[test]
+fn quiet_timer_belongs_to_the_bind_even_when_slot_and_port_are_reused() {
+    let a = arrivals::Arrivals::new();
+    let mut shown = arrivals::Shown::default();
+    a.begin();
+    a.bound(2, 40_123, false);
+    all_arrival_lines(&a, &mut shown, 0);
+    for (turn, port) in [(1, 40_123), (2, 7701)] {
+        a.closed(2, 40_123);
+        a.bound(2, port, true);
+        let lines = all_arrival_lines(&a, &mut shown, turn * arrivals::QUIET_MS);
+        assert!(!lines.iter().any(|s| s.starts_with("net sock quiet")));
+    }
+    assert_eq!(all_arrival_lines(&a, &mut shown, 3 * arrivals::QUIET_MS), [
+        "net sock quiet port=rollback quiet_s=30 live=1",
     ]);
 }

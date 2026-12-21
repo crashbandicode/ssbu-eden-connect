@@ -478,7 +478,11 @@ impl<P: EntryProvider> Entry<P> {
         }
         if let Some(forward) = &mut self.udp {
             let delivery = forward.delivery();
-            lease.drain(&delivery, |route, bytes| forward.deliver(route, bytes));
+            lease.drain(&delivery, |route, bytes| {
+                let outcome = forward.deliver(route, bytes);
+                crate::net_state::ARRIVALS.delivery(*route.from.ip(), bytes, outcome);
+                outcome
+            });
             let now = self.start.elapsed().as_millis() as u64;
             forward.service(|route, bytes| {
                 // The relay retires on a send error, so a full outer socket
