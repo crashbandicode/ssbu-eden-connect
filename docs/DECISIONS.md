@@ -191,3 +191,9 @@ Operator, 2026-12-21: "ssc needs a toggle option for gc controllers". A GameCube
 ## 2026-12-21 · 0.2.5: GameCube service switch, the Online tile after the settings page, room diagnostics
 
 Operator order, 2026-12-21: "test on switch with the esp in gc mode per the documented notes. Once it passes hardware release". Cut the three entries of 2026-12-21 above (rooms in the log, the Online tile after the settings form, the service switch from a GameCube controller) as 0.2.5 from the reviewed commit 08150039. The file built from this commit is the file put on the Switch; it is published only after that run passes, and nothing but documentation may follow it.
+
+### 2026-12-21 · 0.2.5 on the Switch: the GameCube pad as the console reports it
+
+Switch run R590-hw on the released file passed and 0.2.5 was published. Measured there with a GameCube-mode pad: L → L, R → R, Z → ZR, C-stick → right stick. The earlier assumption from the SDK layout (L → ZL, R → ZR, Z → R) was wrong; the entry above that calls page step and select "the GameCube triggers" is corrected by this one. The X and Y hold is unaffected.
+
+What follows for the lobby browser, unchanged in 0.2.5: a GameCube pad has no ZL, so it cannot press page step; its Z is ZR, the select key, which also opens the game's side menu on the Rooms List (on every pad, older than this release). With the C-stick, refresh and Find were seen on the console; Cancel and up/down were not verified.
