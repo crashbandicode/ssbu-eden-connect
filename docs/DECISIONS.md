@@ -142,3 +142,11 @@ The three buffers hold the largest relay datagram each (about 190 KiB together) 
 ### 2026-12-21 · The log says how a pairing ended
 
 Coordinator Order R555. Two public pairings failed before GO with no datagram given up by SSC (hardware log R553): in one the console's game left during the other side's set-up wait, in the other the opening exchange of large datagrams stopped early. `net end` groups the last activity in each direction by age at a bound socket close or the five-second silence threshold. Different age groups can show which side went quiet first. The secure matchmaking stream can still move after that point. `net sizes` splits lengths above 256 B and counts datagrams that pass 1400 B with the relay header on, and relay sends that came back short or too long. The editor samples the clock once per pass. The close hook copies that stamp with one relaxed load and one relaxed store. Nothing here decides a send or a delivery.
+
+### 2026-12-21 · The game has one address on a relay, and says why it left
+
+Coordinator Order R562, operator order. On a relay service the console's game asked the system for its own address and got its LAN address, while the relay's address check told it the virtual one: two addresses, the shape of a station behind a router. A PC's game on the OpenSmash client has one, because that client answers `nn::nifm` with the virtual address, mask `255.255.0.0` and the relay as gateway. SSC now gives the same three answers at the game's two own-address imports while a relay visit's forwarder exists. On Nintendo's service, parked, closed and on the LAN-direct service the system's answer passes through unchanged. The socket name read after a bind uses the port alone and is not changed.
+
+The game's network error queue and the two error screen imports are observed during a relay visit and written as `net leave`. They run as before; nothing is held or dropped. The hooks store one word; the room worker writes the line.
+
+The PC's 15 s rollback wait stays (operator, same day). OpenSmash 0.6.3 has no message that ends it early: its set-up loop leaves only on a completed handshake or its timer.

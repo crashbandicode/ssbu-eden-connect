@@ -1123,3 +1123,83 @@ fn a_new_visit_cannot_inherit_a_previous_stream_stamp() {
     let lines = all_arrival_lines(&a, &mut shown, 9_510);
     assert!(lines.iter().any(|line| line.contains("stream.out_ms=never stream.in_ms=never")));
 }
+
+#[test]
+fn the_game_is_told_the_relay_address_only_inside_that_relay_visit() {
+    let own = game_view::Own::new();
+    let relay = std::net::Ipv4Addr::new(10, 13, 0, 7);
+    // Nintendo's service, parked and closed have no private visit: the system answers.
+    assert_eq!(own.get(None), None);
+    assert_eq!(own.get(Some(7)), None);
+    own.publish(7, relay);
+    assert_eq!(own.get(Some(7)), Some(relay));
+    assert_eq!(own.get(None), None);
+    assert_eq!(own.get(Some(8)), None);
+    // Another visit's end leaves this one's answer; its own end takes it away.
+    own.retire(8);
+    assert_eq!(own.get(Some(7)), Some(relay));
+    own.retire(7);
+    assert_eq!(own.get(Some(7)), None);
+    // The mask and gateway are the ones the PC client's layer reports.
+    assert_eq!(MASK, std::net::Ipv4Addr::new(255, 255, 0, 0));
+    assert_eq!(GATEWAY, std::net::Ipv4Addr::new(10, 13, 0, 1));
+    let mut shown = game_view::Shown::default();
+    let mut lines = Vec::new();
+    own.report(&mut shown, &mut |line| lines.push(line.to_owned()));
+    own.told(true);
+    own.told(false);
+    own.told(true);
+    own.report(&mut shown, &mut |line| lines.push(line.to_owned()));
+    own.report(&mut shown, &mut |line| lines.push(line.to_owned()));
+    assert_eq!(lines, ["net own relay=2 system=1"]);
+}
+
+#[test]
+fn a_leave_reason_is_written_once_with_its_code_place_and_phase() {
+    let leaves = game_view::Leaves::new();
+    let mut shown = game_view::Shown::default();
+    let report = |leaves: &game_view::Leaves, shown: &mut game_view::Shown, now_ms, phase| {
+        let mut lines = Vec::new();
+        leaves.report(shown, now_ms, phase, &mut |line| lines.push(line.to_owned()));
+        lines
+    };
+    // Outside a relay visit nothing is kept.
+    leaves.note(LeaveSource::Queue, -989i32 as u32, 2, 0x16cfc0c);
+    assert!(report(&leaves, &mut shown, 1_000, "search").is_empty());
+    leaves.arm(true);
+    leaves.note(LeaveSource::Queue, -989i32 as u32, 2, 0x16cfc0c);
+    assert_eq!(report(&leaves, &mut shown, 2_000, "paired"), ["net leave why=queue code=-989 type=2 from=0x16cfc0c phase=paired"]);
+    // The game can raise the same reason every frame: once in five seconds.
+    leaves.note(LeaveSource::Queue, -989i32 as u32, 2, 0x16cfc0c);
+    assert!(report(&leaves, &mut shown, 2_100, "paired").is_empty());
+    leaves.note(LeaveSource::Queue, -989i32 as u32, 2, 0x16cfc0c);
+    assert_eq!(report(&leaves, &mut shown, 2_000 + game_view::REPEAT_MS, "quiet").len(), 1);
+    // The error applet's two forms, oldest first.
+    leaves.note(LeaveSource::Applet, 2618 << 16 | 201, 0, 0x16bb6a8);
+    leaves.note(LeaveSource::AppletResult, (300 << 9) | 124, 0, 0);
+    assert_eq!(
+        report(&leaves, &mut shown, 20_000, "search"),
+        [
+            "net leave why=applet code=2618-0201 from=0x16bb6a8 phase=search",
+            "net leave why=applet code=2124-0300 from=0x0 phase=search",
+        ]
+    );
+    leaves.arm(false);
+    leaves.note(LeaveSource::Applet, 2618 << 16 | 201, 0, 0);
+    assert!(report(&leaves, &mut shown, 30_000, "search").is_empty());
+}
+
+#[test]
+fn the_pairing_phase_follows_the_peer_traffic() {
+    let a = arrivals::Arrivals::new();
+    let pia = [0x32, 0xab, 0x98, 0x64];
+    a.begin();
+    a.tick(1_000);
+    assert_eq!(a.phase(1_000), "search");
+    a.delivery(std::net::Ipv4Addr::LOCALHOST, &pia, Offer::Delivered);
+    assert_eq!(a.phase(1_500), "paired");
+    a.tick(3_000);
+    a.sent(std::net::Ipv4Addr::LOCALHOST, &pia);
+    assert_eq!(a.phase(7_999), "paired");
+    assert_eq!(a.phase(8_000), "quiet");
+}

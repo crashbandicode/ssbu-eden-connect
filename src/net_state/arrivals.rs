@@ -365,6 +365,24 @@ impl Arrivals {
         self.now.store(now_ms.max(1), Relaxed);
     }
 
+    /// Room worker, for a `net leave` line: `search` before any peer's game datagram
+    /// reached the game in this visit, `paired` while one moved either way within
+    /// `END_QUIET_MS`, `quiet` after that.
+    pub fn phase(&self, now_ms: u64) -> &'static str {
+        let mut newest = None;
+        for (pia, last) in self.pia.iter().zip(&self.last) {
+            if pia[1].load(Relaxed) != 0 {
+                let stamp = last[0].load(Relaxed).max(last[1].load(Relaxed));
+                newest = Some(newest.map_or(stamp, |seen: u64| seen.max(stamp)));
+            }
+        }
+        match newest {
+            None => "search",
+            Some(stamp) if now_ms.saturating_sub(stamp) < END_QUIET_MS => "paired",
+            Some(_) => "quiet",
+        }
+    }
+
     /// A relay send for that peer wrote a short count (`size` false) or was refused for
     /// its size. Runs on the editor thread.
     pub fn send_fault(&self, to: Ipv4Addr, size: bool) {

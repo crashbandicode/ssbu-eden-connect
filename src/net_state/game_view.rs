@@ -1,0 +1,175 @@
+//! What the game is told about its own address during a relay visit, and why the game
+//! ended a pairing or raised a communication error in one (coordinator Order R562).
+//!
+//! The OpenSmash client answers the game's own-address questions with the relay's virtual
+//! address, mask and gateway, so a PC's game has one address, local and public alike. The
+//! console's game asked the system and got its LAN address: to its peer it looked like a
+//! station behind a router. `OWN` holds the relay-given address for the two hooks that now
+//! answer as the PC layer does.
+//!
+//! `LEAVES` keeps what the game's own error paths said, for one `net leave` line each.
+//! The hooks only store a word; the room worker formats. A line carries the game's error
+//! number, the place in the game that raised it and a pairing phase: no address, port,
+//! name, id or rating.
+use super::journal::Line;
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+};
+use std::net::Ipv4Addr;
+
+/// The relay's virtual network as the OpenSmash client reports it to its game
+/// (`hle_net.c`, `nn::nifm`): mask, gateway, first name server; the second is unset.
+pub const MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 0, 0);
+pub const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 13, 0, 1);
+
+/// The address a relay gave this seat, for the visit that holds it.
+pub struct Own {
+    visit: AtomicU64,
+    address: AtomicU64,
+    /// Own-address questions answered with the relay's address, and left to the system.
+    told: [AtomicU32; 2],
+}
+
+const HELD: u64 = 1 << 32;
+
+impl Own {
+    pub const fn new() -> Self {
+        Self { visit: AtomicU64::new(0), address: AtomicU64::new(0), told: [const { AtomicU32::new(0) }; 2] }
+    }
+
+    /// Editor thread, when the relay visit's forwarder exists.
+    pub fn publish(&self, visit: u64, address: Ipv4Addr) {
+        self.address.store(0, Ordering::Release);
+        self.visit.store(visit, Ordering::Release);
+        self.address.store(HELD | u64::from(u32::from(address)), Ordering::Release);
+    }
+
+    /// Editor thread, when that forwarder goes. Another visit's address stays.
+    pub fn retire(&self, visit: u64) {
+        if self.visit.load(Ordering::Acquire) == visit {
+            self.address.store(0, Ordering::Release);
+        }
+    }
+
+    /// A hook's question: two loads. `visit` is the private visit the caller is in now;
+    /// on Nintendo's service, parked or closed there is none and the caller passes `None`.
+    pub fn get(&self, visit: Option<u64>) -> Option<Ipv4Addr> {
+        let address = self.address.load(Ordering::Acquire);
+        if address & HELD == 0 || Some(self.visit.load(Ordering::Acquire)) != visit {
+            return None;
+        }
+        // A retire and publish between the two loads would pair a new visit with an old
+        // address: the address is read again and must not have moved.
+        (self.address.load(Ordering::Acquire) == address).then(|| Ipv4Addr::from(address as u32))
+    }
+}
+
+impl Own {
+    /// A hook answered an own-address question: one relaxed add.
+    pub fn told(&self, relay: bool) {
+        self.told[usize::from(!relay)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Room worker: one line when either count moved.
+    #[inline(never)]
+    pub fn report(&self, shown: &mut Shown, line: &mut dyn FnMut(&str)) {
+        let told = [self.told[0].load(Ordering::Relaxed), self.told[1].load(Ordering::Relaxed)];
+        if told != shown.told {
+            shown.told = told;
+            let mut out = Line::new();
+            let _ = write!(out, "net own relay={} system={}", told[0], told[1]);
+            line(out.text());
+        }
+    }
+}
+
+pub static OWN: Own = Own::new();
+
+/// Where a leave reason came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    /// The game's network error queue: its own negative code and type.
+    Queue = 1,
+    /// The error applet, asked with a category and number.
+    Applet = 2,
+    /// The error applet, asked with a system result.
+    AppletResult = 3,
+}
+
+const SLOTS: usize = 8;
+/// The same reason from the same place is written once in this long.
+pub const REPEAT_MS: u64 = 5_000;
+
+/// What the game's error paths said during a relay visit, newest eight.
+pub struct Leaves {
+    armed: AtomicBool,
+    next: AtomicU32,
+    slots: [AtomicU64; SLOTS],
+}
+
+/// One word a record: source (2 bits), type (6), the caller's text offset in
+/// instructions (24), the code (32). A source is never zero, so a record never is.
+fn pack(source: Source, code: u32, kind: u8, from: usize) -> u64 {
+    (source as u64) << 62 | u64::from(kind.min(63)) << 56 | ((from as u64 >> 2) & 0xff_ffff) << 32 | u64::from(code)
+}
+
+impl Leaves {
+    pub const fn new() -> Self {
+        Self {
+            armed: AtomicBool::new(false),
+            next: AtomicU32::new(0),
+            slots: [const { AtomicU64::new(0) }; SLOTS],
+        }
+    }
+
+    /// Editor thread: a relay visit's forwarder exists, or has gone.
+    pub fn arm(&self, on: bool) {
+        self.armed.store(on, Ordering::Release);
+    }
+
+    /// Game hooks: one load, and during a relay visit one add and one store.
+    /// `from` is the caller's offset in the game's text, 0 when not known.
+    pub fn note(&self, source: Source, code: u32, kind: u8, from: usize) {
+        if !self.armed.load(Ordering::Relaxed) {
+            return;
+        }
+        let slot = self.next.fetch_add(1, Ordering::Relaxed) as usize % SLOTS;
+        self.slots[slot].store(pack(source, code, kind, from), Ordering::Relaxed);
+    }
+
+    /// Room worker. Oldest first; `phase` is the pairing phase at this pass.
+    #[inline(never)]
+    pub fn report(&self, shown: &mut Shown, now_ms: u64, phase: &str, line: &mut dyn FnMut(&str)) {
+        let start = self.next.load(Ordering::Relaxed) as usize;
+        for step in 0..SLOTS {
+            let word = self.slots[(start + step) % SLOTS].swap(0, Ordering::Relaxed);
+            if word == 0 || (word == shown.word && now_ms < shown.until_ms) {
+                continue;
+            }
+            shown.word = word;
+            shown.until_ms = now_ms + REPEAT_MS;
+            let code = word as u32;
+            let from = ((word >> 32) & 0xff_ffff) << 2;
+            let mut out = Line::new();
+            let _ = match word >> 62 {
+                1 => write!(out, "net leave why=queue code={} type={}", code as i32, (word >> 56) & 63),
+                2 => write!(out, "net leave why=applet code={:04}-{:04}", code >> 16, code & 0xffff),
+                // The number the system shows for a result: 2000 + module, then the description.
+                _ => write!(out, "net leave why=applet code={:04}-{:04}", 2000 + (code & 0x1ff), (code >> 9) & 0x1fff),
+            };
+            let _ = write!(out, " from={from:#x} phase={phase}");
+            line(out.text());
+        }
+    }
+}
+
+pub static LEAVES: Leaves = Leaves::new();
+
+/// The reason last written and until when its repeats are left out.
+#[derive(Default)]
+pub struct Shown {
+    word: u64,
+    until_ms: u64,
+    told: [u32; 2],
+}

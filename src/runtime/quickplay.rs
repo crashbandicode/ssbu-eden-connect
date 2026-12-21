@@ -20,6 +20,7 @@ mod provider;
 pub(super) use provider::{opensmash, EntryProvider};
 mod retail_tcp;
 pub(super) mod retail_udp;
+mod game_view;
 mod udp_gate;
 pub(super) mod enum_udp;
 pub(super) mod enum_serial;
@@ -240,7 +241,7 @@ pub(super) fn install(boot: Boot) {
     // while the player is switching services. Cold callbacks pass through.
     let prepared = *HOOKS.get_or_init(|| {
         park::boot() && teardown_native::install() && account::install() && retail_tcp::install()
-            && retail_udp::install() && super::shared_game_hooks().is_ok() && rating::install()
+            && retail_udp::install() && game_view::install() && super::shared_game_hooks().is_ok() && rating::install()
             && save_preferences::supported() && save_native::install() && save_writer::install()
             && play_report::install() && friends_history::install()
     });

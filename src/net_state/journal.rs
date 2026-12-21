@@ -90,6 +90,7 @@ pub struct Journal {
     wide_shown: [u64; WIDE],
     wide_next_ms: u64,
     arrivals: super::arrivals::Shown,
+    leaves: super::game_view::Shown,
 }
 
 impl Journal {
@@ -154,6 +155,9 @@ impl Journal {
         self.peer_link(now, &then, now_ms, &mut line);
         // Who sends to this seat and where it lands (coordinator Ruling 531).
         super::ARRIVALS.report(&mut self.arrivals, now_ms, &mut line);
+        // What the game's own error paths said (coordinator Order R562).
+        super::OWN.report(&mut self.leaves, &mut line);
+        super::LEAVES.report(&mut self.leaves, now_ms, super::ARRIVALS.phase(now_ms), &mut line);
     }
 
     fn peer_link(&mut self, now: &Snapshot, then: &Snapshot, now_ms: u64, line: &mut impl FnMut(&str)) {

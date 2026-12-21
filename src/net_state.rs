@@ -18,8 +18,10 @@ use crate::{
 };
 
 mod arrivals;
+mod game_view;
 mod journal;
 pub use arrivals::ARRIVALS;
+pub use game_view::{Source as LeaveSource, GATEWAY, LEAVES, MASK, OWN};
 pub use journal::Journal;
 
 pub const NAME: &[u8] = b"ssc.net";
