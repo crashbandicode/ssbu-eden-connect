@@ -3,28 +3,26 @@
 //! datagrams kept arriving for a port no game socket of the visit held. Lines for
 //! `events.log` only; nothing here decides a send or a delivery.
 //!
-//! The game's socket hooks and the lease reader do relaxed atomic stores and adds; the room
-//! worker writes the lines. A peer's address and a port number are kept in memory to tell
-//! one from another and are never written: a line holds a peer's ordinal, a port class,
-//! counts and the rollback message version only.
+//! The game's socket hooks only update relaxed atomics. The lease reader publishes a
+//! visit sample. The editor counts sends and the room worker writes the lines.
+//! Addresses and port numbers stay in memory. The log uses peer ordinals, port
+//! classes, counts and the rollback message version.
 use super::journal::{moved, Line};
 use core::{
     fmt::Write,
-    sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed},
+    sync::atomic::{fence, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, Release}},
 };
 use std::net::Ipv4Addr;
 
 /// Peers told apart; any further one is counted together as `more`.
 const PEERS: usize = 4;
-/// Game datagram ports remembered since boot.
-const PORTS: usize = 16;
+/// Mirror the 16 slots in retail_udp::State. A port outlives a slot in the boot history.
+const SLOTS: usize = 16;
+const HISTORY_WORDS: usize = (1 << 16) / 64;
 /// Arrivals for an unbound port written one by one per visit.
 pub const FIRSTS: usize = 16;
 /// The totals line is written at most this often.
 pub const PERIOD_MS: u64 = 5_000;
-
-const LIVE: u32 = 1 << 16;
-const CLOSED: u32 = 1 << 17;
 
 const PEER_NAMES: [&str; PEERS + 1] = ["p1", "p2", "p3", "p4", "more"];
 /// The OpenSmash client's rollback port, the lobby's game server ports, its NAT check ports.
@@ -69,9 +67,11 @@ fn size_class(len: usize) -> usize {
 }
 
 pub struct Arrivals {
+    /// One writer (the lease reader), odd while resetting or recording an arrival.
+    seq: AtomicU64,
     /// Counts one relay visit; `begin` starts the next.
     epoch: AtomicU32,
-    peers: [AtomicU32; PEERS],
+    peers: [AtomicU64; PEERS],
     seen: [AtomicU64; PEERS + 1],
     /// Game datagrams handed to the relay for each peer.
     out: [AtomicU64; PEERS + 1],
@@ -82,8 +82,12 @@ pub struct Arrivals {
     here_version: AtomicU8,
     firsts: [AtomicU32; FIRSTS],
     first_n: AtomicU32,
-    /// Port, `LIVE` or `CLOSED`; zero is a free entry. Since boot.
-    ports: [AtomicU32; PORTS],
+    /// The hooks publish the port of each live relay descriptor and one bit per
+    /// port ever bound. Reusing a descriptor cannot evict a closed port's history.
+    live: [AtomicU16; SLOTS],
+    history: [AtomicU64; HISTORY_WORDS],
+    binds: [AtomicU64; 4],
+    closes: [AtomicU64; 4],
     /// `SOCKET_NAMES` order, since boot.
     sockets: [AtomicU64; 5],
 }
@@ -93,8 +97,9 @@ pub static ARRIVALS: Arrivals = Arrivals::new();
 impl Arrivals {
     pub const fn new() -> Self {
         Self {
+            seq: AtomicU64::new(0),
             epoch: AtomicU32::new(0),
-            peers: [const { AtomicU32::new(0) }; PEERS],
+            peers: [const { AtomicU64::new(0) }; PEERS],
             seen: [const { AtomicU64::new(0) }; PEERS + 1],
             out: [const { AtomicU64::new(0) }; PEERS + 1],
             unbound: [const { AtomicU64::new(0) }; PEERS + 1],
@@ -104,7 +109,10 @@ impl Arrivals {
             here_version: AtomicU8::new(0),
             firsts: [const { AtomicU32::new(0) }; FIRSTS],
             first_n: AtomicU32::new(0),
-            ports: [const { AtomicU32::new(0) }; PORTS],
+            live: [const { AtomicU16::new(0) }; SLOTS],
+            history: [const { AtomicU64::new(0) }; HISTORY_WORDS],
+            binds: [const { AtomicU64::new(0) }; 4],
+            closes: [const { AtomicU64::new(0) }; 4],
             sockets: [const { AtomicU64::new(0) }; 5],
         }
     }
@@ -117,46 +125,50 @@ impl Arrivals {
 
     /// A tagged socket got its port, by the game's bind or by its first send. Runs in the
     /// game's hook, under the socket table's lock.
-    pub fn bound(&self, port: u16, implicit: bool) {
-        self.sockets[2 + usize::from(implicit)].fetch_add(1, Relaxed);
-        let value = u32::from(port) | LIVE;
-        let slot = self.entry(port).or_else(|| self.ports.iter().position(|entry| entry.load(Relaxed) == 0))
-            .or_else(|| self.ports.iter().position(|entry| entry.load(Relaxed) & CLOSED != 0));
-        if let Some(slot) = slot {
-            self.ports[slot].store(value, Relaxed);
+    pub fn bound(&self, slot: usize, port: u16, implicit: bool) {
+        if let Some(live) = self.live.get(slot) {
+            live.store(port, Relaxed);
+            self.history[usize::from(port) / 64].fetch_or(1 << (port % 64), Relaxed);
+            self.binds[port_class(port)].fetch_add(1, Relaxed);
+            self.sockets[2 + usize::from(implicit)].fetch_add(1, Relaxed);
         }
     }
 
-    /// The game closed a tagged socket that held `port` (zero: it never got one). Runs in
-    /// the game's hook, under the socket table's lock.
-    pub fn closed(&self, port: u16) {
-        self.sockets[4].fetch_add(1, Relaxed);
-        if let Some(slot) = self.entry(port) {
-            self.ports[slot].store(u32::from(port) | CLOSED, Relaxed);
+    /// Successful close only. A socket never bound to a relay port has port zero.
+    pub fn closed(&self, slot: usize, port: u16) {
+        if let Some(live) = self.live.get(slot) {
+            live.store(0, Relaxed);
+            if port != 0 {
+                self.closes[port_class(port)].fetch_add(1, Relaxed);
+            }
+            self.sockets[4].fetch_add(1, Relaxed);
         }
     }
 
-    fn entry(&self, port: u16) -> Option<usize> {
-        if port == 0 {
-            return None;
-        }
-        self.ports.iter().position(|entry| {
-            let value = entry.load(Relaxed);
-            value != 0 && value as u16 == port
-        })
+    /// Only the lease reader resets the visit and records inbound datagrams.
+    /// The editor increments out after admission and stops before the next
+    /// lease. It never writes seq. A report overlapping a reset can skip a pass.
+    fn update(&self, write: impl FnOnce()) {
+        let seq = self.seq.load(Relaxed);
+        self.seq.store(seq.wrapping_add(1), Relaxed);
+        fence(Release);
+        write();
+        self.seq.store(seq.wrapping_add(2), Release);
     }
 
     /// A relay visit's reader starts: its peers and counts are its own.
     pub fn begin(&self) {
-        self.epoch.fetch_add(1, Relaxed);
-        for word in &self.peers {
-            word.store(0, Relaxed);
-        }
-        for count in self.seen.iter().chain(&self.out).chain(&self.unbound).chain(&self.port).chain(&self.was).chain(&self.kind) {
-            count.store(0, Relaxed);
-        }
-        self.here_version.store(0, Relaxed);
-        self.first_n.store(0, Relaxed);
+        self.update(|| {
+            self.epoch.fetch_add(1, Relaxed);
+            for word in &self.peers {
+                word.store(0, Relaxed);
+            }
+            for count in self.seen.iter().chain(&self.out).chain(&self.unbound).chain(&self.port).chain(&self.was).chain(&self.kind) {
+                count.store(0, Relaxed);
+            }
+            self.here_version.store(0, Relaxed);
+            self.first_n.store(0, Relaxed);
+        });
     }
 
     /// One game datagram the forwarder gave the relay for that peer. Runs on the editor thread.
@@ -166,13 +178,17 @@ impl Arrivals {
 
     /// One datagram the relay handed over for this seat. Runs on the visit's reader only.
     pub fn arrival(&self, from: Ipv4Addr, port: u16, payload: &[u8]) {
+        self.update(|| self.record(from, port, payload));
+    }
+
+    fn record(&self, from: Ipv4Addr, port: u16, payload: &[u8]) {
         let peer = self.peer(u32::from(from));
         self.seen[peer].fetch_add(1, Relaxed);
-        let was = match self.entry(port).map(|slot| self.ports[slot].load(Relaxed)) {
-            Some(value) if value & LIVE != 0 => return,
-            Some(_) => 0,
-            None => 1,
-        };
+        if port != 0 && self.live.iter().any(|entry| entry.load(Relaxed) == port) {
+            return;
+        }
+        let bit = 1 << (port % 64);
+        let was = usize::from(self.history[usize::from(port) / 64].load(Relaxed) & bit == 0);
         let (kind, version) = kind(port, payload);
         if kind == 0 {
             self.here_version.store(version, Relaxed);
@@ -191,9 +207,8 @@ impl Arrivals {
     }
 
     fn peer(&self, address: u32) -> usize {
-        if address == 0 {
-            return PEERS;
-        }
+        // Reserve zero for an empty slot without treating a sender as overflow.
+        let address = u64::from(address) + 1;
         for (index, word) in self.peers.iter().enumerate() {
             match word.load(Relaxed) {
                 known if known == address => return index,
@@ -211,26 +226,48 @@ impl Arrivals {
 
     /// Called from the room worker; `line` gets each new line.
     pub fn report(&self, shown: &mut Shown, now_ms: u64, mut line: impl FnMut(&str)) {
-        let sockets: [u64; 5] = core::array::from_fn(|slot| self.sockets[slot].load(Relaxed));
+        let sockets = snapshot(&self.sockets);
         if sockets != shown.sockets && now_ms >= shown.sockets_next_ms {
-            let live = self.ports.iter().filter(|entry| entry.load(Relaxed) & LIVE != 0).count();
+            let live = self.live.iter().filter(|entry| entry.load(Relaxed) != 0).count();
             let mut out = Line::new();
             let _ = out.write_str("net sock");
             for (name, count) in SOCKET_NAMES.iter().zip(sockets) {
                 let _ = write!(out, " {name}={count}");
             }
             let _ = write!(out, " live={live}");
+            for (name, counts) in [("bind_port", &self.binds), ("close_port", &self.closes)] {
+                let totals = snapshot(counts);
+                moved(&mut out, name, &PORT_NAMES, &totals, &[0; 4]);
+            }
             line(out.text());
             shown.sockets = sockets;
             shown.sockets_next_ms = now_ms + PERIOD_MS;
         }
+        // Copy before the first visit line. SD writes can straddle an entire
+        // reset. The next worker pass takes a fresh sample on any overlap.
+        let seq = self.seq.load(Acquire);
+        if seq & 1 != 0 {
+            return;
+        }
         let epoch = self.epoch.load(Relaxed);
+        let first_n = (self.first_n.load(Relaxed) as usize).min(FIRSTS);
+        let firsts: [u32; FIRSTS] = core::array::from_fn(|i| self.firsts[i].load(Relaxed));
+        let seen = snapshot(&self.seen);
+        let out_to = snapshot(&self.out);
+        let unbound = snapshot(&self.unbound);
+        let port = snapshot(&self.port);
+        let was = snapshot(&self.was);
+        let kind = snapshot(&self.kind);
+        let version = self.here_version.load(Relaxed);
+        fence(Acquire);
+        if seq != self.seq.load(Relaxed) {
+            return;
+        }
         if epoch != shown.epoch {
             *shown = Shown { epoch, sockets: shown.sockets, sockets_next_ms: shown.sockets_next_ms, ..Shown::default() };
         }
-        let first_n = (self.first_n.load(Relaxed) as usize).min(FIRSTS);
         while shown.firsts < first_n {
-            let record = self.firsts[shown.firsts].load(Relaxed) as usize;
+            let record = firsts[shown.firsts] as usize;
             shown.firsts += 1;
             let mut out = Line::new();
             let _ = write!(
@@ -248,9 +285,6 @@ impl Arrivals {
             }
             line(out.text());
         }
-        let seen: [u64; PEERS + 1] = core::array::from_fn(|slot| self.seen[slot].load(Relaxed));
-        let out_to: [u64; PEERS + 1] = core::array::from_fn(|slot| self.out[slot].load(Relaxed));
-        let unbound: [u64; PEERS + 1] = core::array::from_fn(|slot| self.unbound[slot].load(Relaxed));
         let totals = [seen, out_to, unbound];
         if totals == shown.totals || now_ms < shown.next_ms {
             return;
@@ -260,21 +294,23 @@ impl Arrivals {
         let zero = [0; PEERS + 1];
         let mut out = Line::new();
         let peers = seen.iter().zip(&out_to).filter(|(seen, out)| **seen != 0 || **out != 0).count();
-        let _ = write!(out, "net arrivals peers={peers}");
+        let suffix = if seen[PEERS] != 0 || out_to[PEERS] != 0 { "+" } else { "" };
+        let _ = write!(out, "net arrivals peers={peers}{suffix}");
         moved(&mut out, "out", &PEER_NAMES, &out_to, &zero);
         moved(&mut out, "in", &PEER_NAMES, &seen, &zero);
         moved(&mut out, "unbound", &PEER_NAMES, &unbound, &zero);
-        let port: [u64; 4] = core::array::from_fn(|slot| self.port[slot].load(Relaxed));
         moved(&mut out, "port", &PORT_NAMES, &port, &zero[..4]);
-        let was: [u64; 2] = core::array::from_fn(|slot| self.was[slot].load(Relaxed));
         moved(&mut out, "was", &WAS_NAMES, &was, &zero[..2]);
-        let kind: [u64; 5] = core::array::from_fn(|slot| self.kind[slot].load(Relaxed));
         moved(&mut out, "kind", &KIND_NAMES, &kind, &zero);
         if kind[0] != 0 {
-            let _ = write!(out, " here.version={}", self.here_version.load(Relaxed));
+            let _ = write!(out, " here.version={version}");
         }
         line(out.text());
     }
+}
+
+fn snapshot<const N: usize>(counts: &[AtomicU64; N]) -> [u64; N] {
+    core::array::from_fn(|i| counts[i].load(Relaxed))
 }
 
 /// What the room worker has written so far.

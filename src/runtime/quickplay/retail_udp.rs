@@ -391,7 +391,7 @@ unsafe fn bind_guest(bind: Bind, fd: i32, address: *const Address, len: u32) -> 
     };
     owner.port = port;
     state.slots[index] = Some(owner);
-    crate::net_state::ARRIVALS.bound(port, false);
+    crate::net_state::ARRIVALS.bound(index, port, false);
     0
 }
 
@@ -450,7 +450,7 @@ unsafe fn send_guest(
         };
         owner.port = port;
         state.slots[index] = Some(owner);
-        crate::net_state::ARRIVALS.bound(port, true);
+        crate::net_state::ARRIVALS.bound(index, port, true);
     }
     let data = if n == 0 {
         &[]
@@ -592,8 +592,8 @@ unsafe fn close_device(close: Close, original: usize, fd: i32, native: usize) ->
         state.devices[index] = None;
         SERIALS.clear(index);
         if let Some(slot) = state.descriptor(fd) {
-            if let Some(owner) = state.slots[slot].filter(|owner| owner.serial != 0) {
-                crate::net_state::ARRIVALS.closed(owner.port);
+            if let Some(owner) = state.slots[slot] {
+                crate::net_state::ARRIVALS.closed(slot, owner.port);
             }
             state.slots[slot] = None;
         }
