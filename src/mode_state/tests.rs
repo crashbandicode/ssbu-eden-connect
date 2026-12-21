@@ -432,6 +432,15 @@ fn the_block_names_autos_region_and_the_label_is_the_painted_region() {
         assert!(block(Painted { auto: region, ..base }, region)
             .ends_with(&format!("\nmode=private\nservice=opensmash-official\nlabel=\"{banner}\"\nregion.auto={class}\n")));
     }
+    // A visit can leave a previous pick in memory for settings. It is not Nintendo's.
+    let old = AutoRegion::new(2);
+    let native = Painted { shown: Shown::Nintendo, ..base };
+    assert!(block(native, old).ends_with("\nmode=nintendo\nservice=nintendo\nlabel=\"\"\nregion.auto=none\n"));
+    let other = Painted { shown: Shown::Private(1), ..base };
+    assert!(block(other, old).ends_with("\nregion.auto=none\n"));
+    let mut hidden = Cadence::default();
+    hidden.published(Some(native), 0, old);
+    assert!(!hidden.due(Some(native), INTERVAL_MS, None));
     // The recorder keeps the region only beside a service's banner, as it does the counts.
     let recorder = Recorder::new();
     let region = AutoRegion::new(2).unwrap();

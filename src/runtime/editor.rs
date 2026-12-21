@@ -530,6 +530,9 @@ impl Editor {
             n if n == Action::Region as u8 && self.lobby_editor.is_some() => {
                 let draft = self.lobby_editor.as_mut().unwrap();
                 draft.next_region();
+                if let Some(choice) = draft.region_choice() {
+                    crate::net_state::TAPS.region_setting(choice);
+                }
                 self.publish("");
             }
             n if n == Action::OpenSmashMenu as u8 => {
@@ -573,7 +576,11 @@ impl Editor {
                 self.official=Some(Default::default()); self.publish("");
             }
             n if n==Action::Region as u8 => {
-                self.official=self.official.map(|r|r.next()); self.publish("");
+                self.official = self.official.map(|r| r.next());
+                if let Some(choice) = self.official {
+                    crate::net_state::TAPS.region_setting(choice);
+                }
+                self.publish("");
             }
             n if n==Action::AccountForm as u8 => {
                 self.official=None;

@@ -351,8 +351,17 @@ fn the_tap_holds_autos_newest_region_and_a_region_picked_by_hand_clears_it() {
         taps.auto_region(AutoRegion::new(index));
         assert_eq!(taps.auto_shown(), AutoRegion::new(index));
     }
-    taps.auto_region(None);
-    assert_eq!(taps.auto_shown(), None);
+    use crate::relay::official::Choice;
+    taps.region_setting(Choice::Auto);
+    assert_eq!(taps.auto_shown(), AutoRegion::new(2));
+    // Cycle back to Auto without connecting. No successful lookup is needed to clear it.
+    let mut setting = Choice::Auto;
+    for _ in 0..4 {
+        setting = setting.next();
+        taps.region_setting(setting);
+        assert_eq!(taps.auto_shown(), None);
+    }
+    assert!(setting == Choice::Auto);
 }
 
 #[test]

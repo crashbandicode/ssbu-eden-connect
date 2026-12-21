@@ -40,9 +40,10 @@ pane, and that pass is the observation.
   it is always `label=""`: no text is on screen. Read `mode` and `service`
   to tell Nintendo (`nintendo`, `nintendo`) from a stale block (`unknown`,
   `unknown`), whose label is empty too.
-- `region.auto`: `eu`, `na-east` or `sa`, the newest region the Auto setting
-  chose this boot, whatever is painted; `none` before the first choice and after
-  a region picked by hand was used (added 2026-12-21, the block's last line).
+- `region.auto` ends the block (added 2026-12-21). On OpenSmash, `eu`, `na-east`
+  or `sa` names the last Auto choice on every banner turn. It reads `none` on
+  Nintendo and other services, before the first choice and as soon as a player
+  picks a region by hand.
 
 After an open fails and SSC returns the route to Nintendo, the cause is
 painted for three seconds from the first paint with Nintendo back in charge

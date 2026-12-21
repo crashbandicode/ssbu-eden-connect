@@ -301,9 +301,20 @@ impl Write for Buf<'_> {
     }
 }
 
+/// A fresh observation from another service can straddle a route change.
+/// With no fresh observation the publisher's current route alone decides.
+fn visible_pick(shown: Option<Shown>, pick: Option<AutoRegion>) -> Option<AutoRegion> {
+    use crate::relay::quickplay::service::ServiceId;
+    match shown {
+        None => pick,
+        Some(Shown::Private(index)) if SERVICES.get(usize::from(index)).is_some_and(|row| row.id == ServiceId::OpenSmash) => pick,
+        _ => None,
+    }
+}
+
 /// The bridge's fixed prefix (`schema`, `rev`, `boot`, `ack`, `ack.result`,
 /// `focus`) and then the banner fields. `boot` is the bridge's placeholder.
-/// `pick` is the newest region Auto chose this boot, painted or not.
+/// The publisher supplies a pick only on the OpenSmash route.
 pub fn encode(out: &mut [u8; MAX_PAYLOAD], rev: u64, painted: Option<Painted>, now_ms: u64, pick: Option<AutoRegion>) -> Option<usize> {
     encode_in(&live_rows(), out, rev, painted, now_ms, pick)
 }
@@ -325,7 +336,7 @@ fn encode_in(rows: &[Row], out: &mut [u8; MAX_PAYLOAD], rev: u64, painted: Optio
         (None, ..) => ("unknown", ""),
     };
     let _ = writeln!(buf, "mode={focus}\nservice={service}\nlabel=\"{}\"\nregion.auto={}", Quoted(label),
-                     pick.map_or("none", AutoRegion::class));
+                     visible_pick(shown, pick).map_or("none", AutoRegion::class));
     buf.finish()
 }
 
@@ -356,8 +367,10 @@ impl Cadence {
     }
 
     fn state(painted: Option<Painted>, now_ms: u64, pick: Option<AutoRegion>) -> Published {
-        (painted.map_or(0, |p| p.sequence), active(painted, now_ms), painted.and_then(|p| p.count),
-         [painted.and_then(|p| p.auto), pick])
+        let live = active(painted, now_ms);
+        let shown = painted.filter(|_| live).map(|p| p.shown);
+        (painted.map_or(0, |p| p.sequence), live, painted.and_then(|p| p.count),
+         [painted.and_then(|p| p.auto), visible_pick(shown, pick)])
     }
 }
 

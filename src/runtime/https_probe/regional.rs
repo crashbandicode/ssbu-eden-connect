@@ -105,6 +105,7 @@ impl Worker {
         if !owns(visit, serial) {
             return Err("Local Wireless ended");
         }
+        crate::net_state::TAPS.region_setting(choice);
         let mut nonce = [0; 8];
         // restriction: CODED-RELAY
         crate::entropy::fill(&mut nonce).map_err(|_| "Random source unavailable")?;

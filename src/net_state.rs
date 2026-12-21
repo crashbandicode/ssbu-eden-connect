@@ -353,6 +353,13 @@ impl Taps {
         }
     }
 
+    /// Both settings pages and a saved selection pass here before any lookup can fail.
+    pub fn region_setting(&self, choice: crate::relay::official::Choice) {
+        if matches!(choice, crate::relay::official::Choice::Fixed(_)) {
+            self.auto_region(None);
+        }
+    }
+
     /// The region selection finished: with Auto its choice, with a region picked by hand nothing.
     pub fn auto_region(&self, pick: Option<AutoRegion>) {
         self.auto.store(pick.map_or(0, AutoRegion::code), Relaxed);

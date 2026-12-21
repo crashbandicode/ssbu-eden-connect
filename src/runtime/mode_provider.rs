@@ -76,7 +76,7 @@ impl Provider {
 
     fn publish_mode(&mut self, registered: Registered, now: u64) {
         let Ok(painted) = PAINTED.read() else { return };
-        let pick = TAPS.auto_shown();
+        let pick = TAPS.auto_shown().filter(|_| super::quickplay::on_opensmash());
         if !self.cadence.due(painted, now, pick) {
             return;
         }
