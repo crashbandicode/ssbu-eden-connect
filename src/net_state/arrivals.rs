@@ -1,7 +1,8 @@
 //! Who sends to this seat on a relay visit and whether a game socket is bound where it
 //! arrives (coordinator Ruling 531): a public Quickplay pairing stayed at Ready while
 //! datagrams kept arriving for a port no game socket of the visit held. Lines for
-//! `events.log` only; nothing here decides a send or a delivery.
+//! `events.log` only; nothing here decides a send or a delivery. It also counts every
+//! datagram SSC gives up, by reason and length (coordinator Order R551).
 //!
 //! The game's socket hooks only update relaxed atomics. The lease reader publishes a
 //! visit sample. The editor counts sends and the room worker writes the lines.
@@ -47,6 +48,23 @@ const TAP_LENGTH_NAMES: [&str; 4] = ["auth.out.len", "auth.in.len", "secure.out.
 const SERVICE_NAMES: [&str; 2] = ["auth", "secure"];
 const COUNT_NAMES: [&str; 2] = ["seg", "bytes"];
 const END_NAMES: [&str; 2] = ["open", "closed"];
+/// Every reason a datagram is given up for (`outbox::Refusal::ALL` order), then a full queue.
+const DROP_KINDS: usize = crate::outbox::REASONS + 1;
+const FULL: usize = crate::outbox::REASONS;
+const NO_SLOT: usize = crate::outbox::Refusal::NoSlot as usize;
+/// Game to relay, then relay to game.
+const DROP_NAMES: [[&str; DROP_KINDS]; 2] = [
+    [
+        "out.drop.not_ready", "out.drop.poisoned", "out.drop.inactive", "out.drop.no_slot", "out.drop.no_ticket",
+        "out.drop.registry", "out.drop.pack", "out.drop.write", "out.drop.stale", "out.drop.expired",
+        "out.drop.foreign", "out.drop.denied", "out.drop.contended", "out.drop.evicted", "out.drop.full",
+    ],
+    [
+        "in.drop.not_ready", "in.drop.poisoned", "in.drop.inactive", "in.drop.no_slot", "in.drop.no_ticket",
+        "in.drop.registry", "in.drop.pack", "in.drop.write", "in.drop.stale", "in.drop.expired",
+        "in.drop.foreign", "in.drop.denied", "in.drop.contended", "in.drop.evicted", "in.drop.full",
+    ],
+];
 /// Keep one extra sender so a full set can report a lower bound.
 const RECENT: usize = PEERS + 1;
 
@@ -133,6 +151,8 @@ pub struct Arrivals {
     stream_len: [[AtomicU64; 5]; 4],
     /// Per service: streams opened and ended, since boot.
     stream_ends: [[AtomicU64; 2]; 2],
+    /// Datagrams given up since boot, by direction, reason and `LENGTH_NAMES`.
+    drops: [[[AtomicU64; 5]; DROP_KINDS]; 2],
 }
 
 pub static ARRIVALS: Arrivals = Arrivals::new();
@@ -166,7 +186,21 @@ impl Arrivals {
             stream: [const { [const { AtomicU64::new(0) }; 2] }; 4],
             stream_len: [const { [const { AtomicU64::new(0) }; 5] }; 4],
             stream_ends: [const { [const { AtomicU64::new(0) }; 2] }; 2],
+            drops: [const { [const { [const { AtomicU64::new(0) }; 5] }; DROP_KINDS] }; 2],
         }
+    }
+
+    /// A datagram was given up: `outward` for game to relay, `reason` in
+    /// `outbox::Refusal::ALL` order. One relaxed add, from the reader or the editor.
+    pub fn dropped(&self, outward: bool, reason: usize, len: usize) {
+        if let Some(counts) = self.drops[usize::from(!outward)].get(reason) {
+            counts[length_class(len)].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// A relay datagram found its size class of the queue full.
+    pub fn dropped_full(&self, len: usize) {
+        self.dropped(false, FULL, len);
     }
 
     /// A proxy write succeeded. A short write advances bytes only. Count the
@@ -392,6 +426,28 @@ impl Arrivals {
             shown.stream_ends = ends;
             shown.stream_next_ms = now_ms + PERIOD_MS;
         }
+        let drops: [[[u64; 5]; DROP_KINDS]; 2] =
+            core::array::from_fn(|way| core::array::from_fn(|kind| snapshot(&self.drops[way][kind])));
+        // An unbound port alone writes no line: the totals line already counts those, and
+        // a peer's presence messages would add a line every period.
+        let lost = |all: &[[[u64; 5]; DROP_KINDS]; 2]| {
+            let mut all = *all;
+            all[1][NO_SLOT] = [0; 5];
+            all
+        };
+        if lost(&drops) != lost(&shown.drops) && now_ms >= shown.drops_next_ms {
+            // What was lost, by reason and length: totals since boot.
+            let mut out = Line::new();
+            let _ = out.write_str("net drops");
+            for (names, counts) in DROP_NAMES.iter().zip(&drops) {
+                for (name, counts) in names.iter().zip(counts) {
+                    moved(&mut out, name, &LENGTH_NAMES, counts, &[0; 5]);
+                }
+            }
+            line(out.text());
+            shown.drops = drops;
+            shown.drops_next_ms = now_ms + PERIOD_MS;
+        }
         // Copy before the first visit line. SD writes can straddle an entire
         // reset. The next worker pass takes a fresh sample on any overlap.
         let seq = self.seq.load(Acquire);
@@ -425,6 +481,8 @@ impl Arrivals {
                 stream: shown.stream,
                 stream_ends: shown.stream_ends,
                 stream_next_ms: shown.stream_next_ms,
+                drops: shown.drops,
+                drops_next_ms: shown.drops_next_ms,
                 ..Shown::default()
             };
         }
@@ -511,6 +569,8 @@ pub struct Shown {
     stream: [[u64; 2]; 4],
     stream_ends: [[u64; 2]; 2],
     stream_next_ms: u64,
+    drops: [[[u64; 5]; DROP_KINDS]; 2],
+    drops_next_ms: u64,
 }
 
 #[derive(Clone, Copy, Default)]

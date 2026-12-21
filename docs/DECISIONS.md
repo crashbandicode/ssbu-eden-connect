@@ -127,3 +127,14 @@ Coordinator Order R539. In a public Quickplay match the Switch sent at full rate
 ## 2026-12-21 · The log counts the matchmaking streams and the match peers of a search
 
 Coordinator Order R545. A pairing stalled before the fight was armed and a search with three other players never started; the datagram counters looked normal in both. `events.log` now has `net stream` (reads and bytes each way on the two matchmaking streams, by length, and their opens and ends), eight peer ordinals instead of four, and `match=N` on the totals line. Counts only. Not included: method and result classes of the matchmaking calls, and kinds of the game's peer-protocol packets. The calls travel in masked WebSocket frames, so reading a method id needs a frame tracker that keeps state across reads, and it could not be checked against a capture. The peer protocol's message types sit in its encrypted part.
+
+### 2026-12-21 · A busy lock no longer loses a datagram
+
+On the console the Online relay path gave up about one datagram in a hundred each way (hardware logs R536, R541, R547; coordinator Order R551). The game's send and receive hooks held the socket table across the native socket call, and the forwarder dropped a datagram after two passes that met that lock. Now:
+
+- The hooks copy what they need, release the table and then call the SDK, packing in one of three kept buffers they claim with one atomic swap. A hook still never waits on a lock: a few immediate tries, then would-block. The private Eden NSO path is unchanged.
+- The forwarder releases the table before its own socket write. A busy table or registry keeps the datagram queued in order and costs it no try. It is given up only after 2 s of that (`contended`), or as the oldest of a full queue (`evicted`). A destination socket that would block keeps the old two-pass bound (`expired`).
+- A relay datagram for a port no game socket holds is counted and discarded by the lease reader. It takes no queue slot and no forwarder pass.
+- `net drops` counts every datagram given up by direction, reason and length.
+
+The three buffers hold the largest relay datagram each (about 190 KiB together) and stay allocated after the first relay visit; the per-visit table buffer of the relay path is gone.

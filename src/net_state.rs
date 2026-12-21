@@ -172,12 +172,14 @@ fn drop_slot(reason: Refusal) -> Option<usize> {
         Refusal::Foreign => 5,
         Refusal::Denied => 6,
         Refusal::Expired => 7,
-        Refusal::Poisoned | Refusal::Pack | Refusal::Write | Refusal::Stale => return None,
+        // The last two are newer than the block's layout: `events.log` names them.
+        Refusal::Poisoned | Refusal::Pack | Refusal::Write | Refusal::Stale | Refusal::Contended | Refusal::Evicted => return None,
     })
 }
 
-/// Relay to game: every reason has a key, in `Refusal::ALL` order.
-const DELIVERY_NAMES: [&str; REASONS] = [
+/// Relay to game: the reasons the `ssc.net/1` block and the link line name, in
+/// `Refusal::ALL` order. The two newer ones are on the `net drops` line only.
+const DELIVERY_NAMES: [&str; 12] = [
     "not_ready", "poisoned", "inactive", "no_slot", "no_ticket", "registry", "pack", "write",
     "stale", "expired", "foreign", "denied",
 ];
@@ -258,14 +260,21 @@ pub fn banner_count(online: Option<Online>, now_ms: u64) -> Option<Online> {
 
 pub static TAPS: Taps = Taps::new();
 
-/// The forwarder's outcome counter (`Counts::mirrored`).
-pub(crate) fn forwarded(offer: Offer) {
+/// The forwarder's outcome counter (`Counts::mirrored`). A datagram given up is also
+/// counted by reason and length for `events.log`.
+pub(crate) fn forwarded(offer: Offer, len: usize) {
     TAPS.forwarded(offer);
+    if let Offer::Refused(reason) = offer {
+        ARRIVALS.dropped(true, reason as usize, len);
+    }
 }
 
-/// The relay to game delivery counter (`Counts::mirrored`).
-pub(crate) fn delivered(offer: Offer) {
+/// The relay to game delivery counter (`Counts::mirrored`), counted like `forwarded`.
+pub(crate) fn delivered(offer: Offer, len: usize) {
     TAPS.delivery(offer);
+    if let Offer::Refused(reason) = offer {
+        ARRIVALS.dropped(false, reason as usize, len);
+    }
 }
 
 impl Taps {
@@ -328,7 +337,7 @@ impl Taps {
     pub fn delivery(&self, offer: Offer) {
         let counter = match offer {
             Offer::Delivered => &self.dlv_delivered,
-            Offer::Retry => &self.dlv_retried,
+            Offer::Retry | Offer::Busy => &self.dlv_retried,
             Offer::Refused(reason) => &self.dlv_drops[reason as usize],
         };
         counter.fetch_add(1, Relaxed);
@@ -410,7 +419,7 @@ impl Taps {
     pub fn forwarded(&self, offer: Offer) {
         let counter = match offer {
             Offer::Delivered => &self.delivered,
-            Offer::Retry => &self.retried,
+            Offer::Retry | Offer::Busy => &self.retried,
             Offer::Refused(reason) => match drop_slot(reason) {
                 Some(slot) => &self.drops[slot],
                 None => return,

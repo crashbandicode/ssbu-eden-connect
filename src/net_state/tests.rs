@@ -105,7 +105,7 @@ fn each_key_changes_independently() {
         taps.forwarded(Offer::Refused(reason));
         assert_eq!(changed(&before, &taps.snapshot(live())), [format!("fwd.drop.{name}")]);
     }
-    // Relay to game: every reason has its key, named as the reason is.
+    // Relay to game: every reason of the block has its key, named as the reason is.
     for (reason, name) in Refusal::ALL.iter().zip(DELIVERY_NAMES) {
         assert_eq!(Snake(reason).to_string(), name);
         let taps = Taps::new();
@@ -133,9 +133,9 @@ fn each_key_changes_independently() {
     for other in [&b"SN\x02\x05"[..], b"SN\x02", b"XN\x02\x06", b""] {
         assert!(!crate::relay::data_header(other));
     }
-    // The four reasons with no key change nothing.
+    // The six reasons with no key change nothing.
     let hidden = Refusal::ALL.iter().filter(|reason| drop_slot(**reason).is_none()).count();
-    assert_eq!(hidden, 4);
+    assert_eq!(hidden, 6);
     // What the worker reads itself.
     let taps = Taps::new();
     let before = taps.snapshot(live());
@@ -196,10 +196,10 @@ fn an_unlisted_error_kind_is_other() {
 #[test]
 fn the_counts_mirror_hands_every_outcome_to_the_taps_without_changing_the_counts() {
     static MIRRORED: Taps = Taps::new();
-    fn mirror(offer: Offer) {
+    fn mirror(offer: Offer, _: usize) {
         MIRRORED.forwarded(offer);
     }
-    let _: fn(Offer) = forwarded;
+    let _: fn(Offer, usize) = forwarded;
     let counts = crate::outbox::Counts::mirrored(mirror);
     for offer in [Offer::Delivered, Offer::Retry, Offer::Retry, Offer::Refused(Refusal::Foreign),
                   Offer::Refused(Refusal::Pack)] {
@@ -210,7 +210,7 @@ fn the_counts_mirror_hands_every_outcome_to_the_taps_without_changing_the_counts
     assert_eq!(value(&text, "fwd.retried"), "2");
     assert_eq!(value(&text, "fwd.drop.foreign"), "1");
     // The relay to game counts have their own mirror and their own keys.
-    let _: fn(Offer) = delivered;
+    let _: fn(Offer, usize) = delivered;
     let (delivered, retried, refused) = counts.take();
     assert_eq!((delivered, retried, refused[Refusal::Foreign as usize], refused[Refusal::Pack as usize]), (1, 2, 1, 1));
 }
@@ -972,4 +972,39 @@ fn match_senders_do_not_cross_visits_or_silently_saturate() {
     }
     let lines = all_arrival_lines(&a, &mut shown, 200 + arrivals::PERIOD_MS * 2);
     assert!(lines[0].ends_with(" match=2"), "{lines:?}");
+}
+
+#[test]
+fn a_datagram_given_up_is_counted_by_direction_reason_and_length() {
+    let a = arrivals::Arrivals::new();
+    let mut shown = arrivals::Shown::default();
+    assert!(all_arrival_lines(&a, &mut shown, 0).is_empty());
+    a.dropped(false, Refusal::Expired as usize, 100);
+    a.dropped(false, Refusal::NoSlot as usize, 40);
+    a.dropped(false, Refusal::NoSlot as usize, 6);
+    a.dropped(true, Refusal::Contended as usize, 300);
+    a.dropped(true, Refusal::Evicted as usize, 0);
+    a.dropped_full(1400);
+    a.dropped(true, usize::MAX, 1);
+    assert_eq!(all_arrival_lines(&a, &mut shown, 10), [
+        "net drops out.drop.contended[more=1] out.drop.evicted[32=1] in.drop.no_slot[32=1,64=1] \
+         in.drop.expired[128=1] in.drop.full[more=1]"
+    ]);
+    // Totals since boot, one line per period, and only when something was given up.
+    a.dropped(true, Refusal::Expired as usize, 64);
+    assert!(all_arrival_lines(&a, &mut shown, 11).is_empty());
+    assert_eq!(all_arrival_lines(&a, &mut shown, 10 + arrivals::PERIOD_MS), [
+        "net drops out.drop.expired[64=1] out.drop.contended[more=1] out.drop.evicted[32=1] \
+         in.drop.no_slot[32=1,64=1] in.drop.expired[128=1] in.drop.full[more=1]"
+    ]);
+    assert!(all_arrival_lines(&a, &mut shown, 10 + arrivals::PERIOD_MS * 2).is_empty());
+    // Datagrams for an unbound port are on the line but do not write one by themselves.
+    a.dropped(false, Refusal::NoSlot as usize, 6);
+    assert!(all_arrival_lines(&a, &mut shown, 10 + arrivals::PERIOD_MS * 3).is_empty());
+    a.dropped(false, Refusal::Evicted as usize, 200);
+    let lines = all_arrival_lines(&a, &mut shown, 10 + arrivals::PERIOD_MS * 3);
+    assert!(lines[0].contains(" in.drop.no_slot[32=2,64=1] ") && lines[0].ends_with(" in.drop.evicted[256=1] in.drop.full[more=1]"), "{lines:?}");
+    // The mirrors of both directions feed it with the length the queue reports.
+    let _: fn(Offer, usize) = delivered;
+    let _: fn(Offer, usize) = forwarded;
 }

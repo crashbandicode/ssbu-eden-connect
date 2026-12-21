@@ -1,5 +1,6 @@
 //! Per-visit owner of the private outer UDP connection.
 use super::{account, mode, native_scope, preparing_service, BoundService, BoundUdp, READY, SELECTED};
+use super::{retail_udp::PORTS, udp_gate::{admit, Arrival}};
 use crate::{
     datagram::Tag,
     https::Visit,
@@ -114,9 +115,10 @@ impl Lease {
         self.scope.current().map(|_| ())
     }
 
-    /// Frames are consumed only when delivered or refused; a Retry keeps the
-    /// head queued within the [`outbox::HeadRetry`] bound.
-    pub(super) fn drain(&mut self, counts: &outbox::Counts, delivery: impl FnMut(Route, &[u8]) -> outbox::Offer) {
+    /// Frames are consumed only when delivered or refused; a Retry or Busy keeps
+    /// the head queued within the [`outbox::HeadRetry`] bounds, aged on `now_ms`.
+    pub(super) fn drain(&mut self, now_ms: u64, counts: &outbox::Counts, delivery: impl FnMut(Route, &[u8]) -> outbox::Offer) {
+        self.retry.at(now_ms);
         let scope = &self.scope;
         self.incoming.drain(
             BATCH,
@@ -172,10 +174,17 @@ impl Protocol for Worker {
         let taps = &crate::net_state::TAPS;
         if let Some((route, payload)) = self.outer.receive_datagram(current, at, from, bytes) {
             crate::net_state::ARRIVALS.arrival(*route.from.ip(), route.to.port(), payload);
-            if !self.scope.data_ready() {
-                taps.missed_scope();
-            } else if !self.incoming.send(self.scope.tag, route, payload) {
-                taps.queue_full(outbox::class(payload.len()));
+            let held = PORTS.holds(route.to.port());
+            match admit(self.scope.data_ready(), held, || self.incoming.send(self.scope.tag, route, payload)) {
+                Arrival::Queued => (),
+                Arrival::Missed => taps.missed_scope(),
+                Arrival::Unbound => {
+                    crate::net_state::delivered(outbox::Offer::Refused(outbox::Refusal::NoSlot), payload.len());
+                }
+                Arrival::Full => {
+                    taps.queue_full(outbox::class(payload.len()));
+                    crate::net_state::ARRIVALS.dropped_full(payload.len());
+                }
             }
         } else {
             if crate::relay::data_header(bytes) { taps.missed_frame(); }

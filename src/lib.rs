@@ -62,6 +62,9 @@ mod enum_serial;
 #[path = "runtime/quickplay/tcp_boundary.rs"]
 mod tcp_boundary;
 #[cfg(all(test, not(target_os = "switch")))]
+#[path = "runtime/quickplay/udp_gate.rs"]
+mod udp_gate;
+#[cfg(all(test, not(target_os = "switch")))]
 #[path = "runtime/quickplay/default_image.rs"]
 mod default_image;
 #[cfg(all(test, not(target_os = "switch")))]

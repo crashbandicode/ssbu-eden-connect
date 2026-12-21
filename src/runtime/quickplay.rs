@@ -20,6 +20,7 @@ mod provider;
 pub(super) use provider::{opensmash, EntryProvider};
 mod retail_tcp;
 pub(super) mod retail_udp;
+mod udp_gate;
 pub(super) mod enum_udp;
 pub(super) mod enum_serial;
 pub(super) mod tcp_boundary;
@@ -478,13 +479,13 @@ impl<P: EntryProvider> Entry<P> {
         }
         if let Some(forward) = &mut self.udp {
             let delivery = forward.delivery();
-            lease.drain(&delivery, |route, bytes| {
+            lease.drain(ms, &delivery, |route, bytes| {
                 let outcome = forward.deliver(route, bytes);
                 crate::net_state::ARRIVALS.delivery(*route.from.ip(), bytes, outcome);
                 outcome
             });
             let now = self.start.elapsed().as_millis() as u64;
-            forward.service(|route, bytes| {
+            forward.service(now, |route, bytes| {
                 // The relay retires on a send error, so a full outer socket
                 // is reported beside the result and the datagram is kept.
                 let mut blocked = false;
