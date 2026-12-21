@@ -156,11 +156,8 @@ impl Controls {
             return None;
         }
         self.frame = frame;
-        let held = lobby_keys::keys(unsafe { dashboard::buttons() });
-        let edge = self
-            .held
-            .replace(held)
-            .map_or(0, |previous| held & !previous);
+        let held = unsafe { dashboard::buttons() };
+        let edge = lobby_keys::edges(&mut self.held, held);
         let mut request = None;
         if edge & REFRESH != 0 {
             self.index = 0;

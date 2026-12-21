@@ -31,11 +31,13 @@ const LINE_BUDGET: usize = 162;
 /// Without it, and without a file, the hold is on (coordinator Order R589).
 pub(super) const GC_SWITCH_OFF: &str = "gc-switch-off";
 
-/// Most bytes a valid file can have: today's bound (every built-in token with CRLF) plus the
-/// line budget for each of the defined instances. Keeps the read bounded like the old reader.
+/// Keep the old limit on service rows. The extra bytes are only for the setting.
+fn max_row_bytes() -> usize {
+    built_ins().iter().map(|entry| entry.token.len() + 2).sum::<usize>() + MAX_INSTANCES * LINE_BUDGET
+}
+
 pub(super) fn max_file_bytes() -> usize {
-    built_ins().iter().map(|entry| entry.token.len() + 2).sum::<usize>() + GC_SWITCH_OFF.len() + 2
-        + MAX_INSTANCES * LINE_BUDGET
+    max_row_bytes() + GC_SWITCH_OFF.len() + 2
 }
 
 /// Longest banner a defined instance may show: the longest built-in banner, never more than
@@ -125,11 +127,13 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Config<'_>, Error> {
         gc_switch_off: false,
     };
     let mut seen = 0u8;
-    for line in text.lines() {
+    let mut row_bytes = bytes.len();
+    for raw in text.split_inclusive('\n') {
+        let line = raw.lines().next().unwrap_or_default();
         if let Some((token, rest)) = line.split_once('=') {
             if config.instance_count == MAX_INSTANCES { return Err(Error::TooManyInstances); }
             let instance = instance(token, rest)?;
-            if instance.token == GC_SWITCH_OFF || built_ins().iter().any(|entry| entry.token == instance.token) {
+            if built_ins().iter().any(|entry| entry.token == instance.token) {
                 return Err(Error::TokenIsBuiltin);
             }
             if config.instances().any(|other| other.token == instance.token) {
@@ -140,6 +144,12 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Config<'_>, Error> {
         } else if line == GC_SWITCH_OFF {
             if config.gc_switch_off { return Err(Error::DuplicateSetting); }
             config.gc_switch_off = true;
+            row_bytes -= raw.len();
+            // An appended final setting without a newline owns the separator before it.
+            if !raw.ends_with('\n') {
+                let before = &text[..row_bytes];
+                row_bytes -= if before.ends_with("\r\n") { 2 } else { usize::from(!before.is_empty()) };
+            }
         } else {
             let entry = built_ins().iter().find(|entry| entry.token == line).ok_or(Error::UnknownToken)?;
             let bit = 1 << entry.id as u8;
@@ -149,6 +159,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Config<'_>, Error> {
             config.builtin_count += 1;
         }
     }
+    if row_bytes > max_row_bytes() { return Err(Error::TooLarge); }
     // Checked after the loop so every per-line error keeps its own reason.
     let nso_lines = config.instances().filter(|one| matches!(one.kind, Kind::Nso)).count();
     let bare_nso = seen & (1 << ServiceId::EdenNso as u8) != 0;
@@ -479,7 +490,33 @@ mod tests {
             assert_eq!(err(text), Error::UnknownToken, "{text:?}");
         }
         assert_eq!(err("lab = gc-switch-off, A"), Error::UnknownKind);
-        assert_eq!(err("gc-switch-off = nso, A"), Error::TokenIsBuiltin);
+    }
+
+    #[test]
+    fn a_preexisting_instance_named_like_the_setting_is_still_a_service() {
+        let row = "gc-switch-off = nso, A";
+        let old = ok(row);
+        assert!(!old.gc_switch_off());
+        assert_eq!(old.instances().next().unwrap().token, "gc-switch-off");
+        let both = format!("{row}\ngc-switch-off");
+        let accepted = ok(&both);
+        assert!(accepted.gc_switch_off());
+        assert!(accepted.instances().eq(old.instances()));
+    }
+
+    #[test]
+    fn the_setting_does_not_let_a_previously_oversize_file_enable_a_service() {
+        let old_limit = 56 + 4 * 162;
+        let mut text = format!("eden-nso\n{LINE}");
+        text.push_str(&" ".repeat(old_limit - text.len()));
+        assert!(parse(text.as_bytes()).is_ok());
+        for separator in ["\n", "\r\n"] {
+            assert!(ok(&format!("{text}{separator}gc-switch-off")).gc_switch_off());
+            assert!(ok(&format!("gc-switch-off{separator}{text}")).gc_switch_off());
+        }
+        text.push(' ');
+        assert_eq!(enabled(text.as_bytes()), BUILT_INS);
+        assert_eq!(enabled(format!("gc-switch-off\n{text}").as_bytes()), BUILT_INS);
     }
 
     #[test]

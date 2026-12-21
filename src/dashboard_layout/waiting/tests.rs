@@ -202,7 +202,11 @@ fn online_banner_describes_the_published_mode() {
     assert_eq!(Pending.label(), "Parking and switching...");
     assert_eq!(Refused.label(), "Switch failed");
     assert_eq!(RestartForSwitch.label(), "Restart: L3 / GC X+Y");
-    assert!(RestartForSwitch.label().len() <= crate::dashboard_layout::BANNER_BYTES);
+    for (enabled, expected) in [(true, "Restart: L3 / GC X+Y"), (false, "Restart Smash then L3")] {
+        let label = crate::dashboard_layout::BannerMode::restart_prompt(enabled);
+        assert_eq!(label, expected);
+        assert!(label.len() <= crate::dashboard_layout::BANNER_BYTES);
+    }
     assert_eq!(Cause("Login failed").label(), "Login failed");
 }
 

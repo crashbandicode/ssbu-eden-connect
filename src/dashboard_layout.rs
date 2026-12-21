@@ -208,6 +208,10 @@ pub(crate) const BANNER_BYTES: usize = 21;
 
 #[cfg(any(test, target_os = "switch"))]
 impl BannerMode {
+    fn restart_prompt(enabled: bool) -> &'static str {
+        if enabled { "Restart: L3 / GC X+Y" } else { "Restart Smash then L3" }
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             // Nintendo's own Online has no banner: nothing is painted.
@@ -217,8 +221,7 @@ impl BannerMode {
             // A named cause has no fixed text; `text` builds it.
             Self::Refused | Self::Named { .. } => "Switch failed",
             // "GC X+Y" is the hold for a GameCube controller; named only while it is on.
-            Self::RestartForSwitch => if crate::relay::quickplay::service::gc_switch() { "Restart: L3 / GC X+Y" }
-                else { "Restart Smash, then L3" },
+            Self::RestartForSwitch => Self::restart_prompt(crate::relay::quickplay::service::gc_switch()),
             Self::RecoveryClosed => "Save recovery failed",
         }
     }

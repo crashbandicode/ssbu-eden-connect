@@ -7,6 +7,7 @@ pub(crate) const UP: u64 = 1 << 6; // L
 pub(crate) const DOWN: u64 = 1 << 7; // R; Z on a GameCube controller
 pub(crate) const PAGE: u64 = 1 << 8; // ZL
 pub(crate) const SELECT: u64 = 1 << 9; // ZR
+const DIRECTIONS: u64 = 0xf << 20;
 const STICK: [(u64, u64); 4] = [(1 << 20, REFRESH), (1 << 21, UP), (1 << 22, FIND), (1 << 23, DOWN)];
 
 /// The browser's keys in one pad sample. A right-stick direction counts as its key only while
@@ -18,6 +19,15 @@ pub(crate) fn keys(held: u64) -> u64 {
         (Some((_, key)), None) => own | key,
         _ => own,
     }
+}
+
+/// Use the SDK's digital directions. A deflection is one press until neutral.
+/// Passing through a diagonal must not cancel the search it just started.
+pub(crate) fn edges(previous: &mut Option<u64>, held: u64) -> u64 {
+    let Some(old) = previous.replace(held) else { return 0 };
+    let native = held & (REFRESH | FIND | UP | DOWN | PAGE | SELECT) & !old;
+    if old & DIRECTIONS != 0 { return native; }
+    keys(held) & !old
 }
 
 #[cfg(test)]
@@ -35,6 +45,30 @@ mod tests {
         // A direction beside the triggers keeps both: page step and select are GameCube L and R.
         assert_eq!(keys(up | PAGE), UP | PAGE);
         assert_eq!(keys(down | SELECT), DOWN | SELECT);
+    }
+
+    #[test]
+    fn one_right_stick_deflection_cannot_start_and_then_cancel_find() {
+        let (up, right) = (1 << 21, 1 << 22);
+        let mut previous = None;
+        let mut press = |held| edges(&mut previous, held);
+        assert_eq!(press(0), 0);
+        assert_eq!(press(right), FIND);
+        assert_eq!(press(right), 0);
+        assert_eq!(press(right | up), 0);
+        assert_eq!(press(right), 0);
+        assert_eq!(press(0), 0);
+        assert_eq!(press(right), FIND);
+        assert_eq!(press(right | SELECT), SELECT);
+        assert_eq!(press(0), 0);
+        assert_eq!(press(up | right), 0);
+        assert_eq!(press(up), 0);
+        assert_eq!(press(0), 0);
+        assert_eq!(press(up | PAGE), UP | PAGE);
+        // The first sample on a new list only records what was already held.
+        let mut fresh = None;
+        assert_eq!(edges(&mut fresh, right), 0);
+        assert_eq!(edges(&mut fresh, right), 0);
     }
 
     #[test]
