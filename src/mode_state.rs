@@ -11,7 +11,7 @@ use core::{
 
 use crate::{
     dashboard_layout::{count_text, BannerMode, BANNER_BYTES},
-    net_state::Online,
+    net_state::{AutoRegion, Online, Turn},
     relay::quickplay::service::{
         switching::Cause,
         BUILT_IN_ROWS, FILE_ROWS, SERVICES,
@@ -196,6 +196,8 @@ pub struct Painted {
     pub shown: Shown,
     /// The relay's counts, when they were the text painted in place of the service's banner.
     pub count: Option<Online>,
+    /// The region Auto chose, when it was the text painted.
+    pub auto: Option<AutoRegion>,
 }
 
 /// Written by the UI pass, read by the worker: three atomics, no lock.
@@ -205,7 +207,8 @@ pub struct Recorder {
     word: AtomicU64,
     // Keep the mode alongside its time so a reader can reject a mixed paint.
     stamped_mode: AtomicU64,
-    // Low 31 bits of stamped_mode, presence bit, seats and rooms.
+    // Low 31 bits of stamped_mode, presence bit, seats and rooms; without the
+    // presence bit the low byte is the painted region's code.
     count: AtomicU64,
 }
 
@@ -217,16 +220,20 @@ impl Recorder {
     /// A banner whose label is not a known service is not an observation, so it goes stale.
     #[cfg(test)]
     pub fn record(&self, shown: Option<Shown>, now_ms: u64) {
-        self.record_text(shown, now_ms, None);
+        self.record_text(shown, now_ms, Turn::Label);
     }
 
-    /// `count` is given when the counts were painted in place of the service's banner.
-    pub fn record_text(&self, shown: Option<Shown>, now_ms: u64, count: Option<Online>) {
+    /// `turn` tells what was painted in place of the service's banner, if anything.
+    pub fn record_text(&self, shown: Option<Shown>, now_ms: u64, turn: Turn) {
         let Some(shown) = shown else { return };
         let code = u64::from(shown.code());
         let word = self.word.load(Ordering::Relaxed);
         let stamp = (now_ms << CODE_BITS) | code;
-        let text = count.map_or(0, |c| 1 << 32 | u64::from(c.seats) << 16 | u64::from(c.rooms));
+        let text = match turn {
+            Turn::Label => 0,
+            Turn::Region(region) => u64::from(region.code()),
+            Turn::Count(c) => 1 << 32 | u64::from(c.seats) << 16 | u64::from(c.rooms),
+        };
         self.count.store((stamp << 33) | text, Ordering::Release);
         self.stamped_mode.store(stamp, Ordering::Release);
         if word == 0 || word & CODE_MASK != code {
@@ -243,11 +250,13 @@ impl Recorder {
             || self.word.load(Ordering::Acquire) != word {
             return Err(());
         }
+        let counted = count & (1 << 32) != 0;
         Ok(Shown::from_code((word & CODE_MASK) as u16).map(|shown| Painted {
             sequence: word >> CODE_BITS, at_ms: stamp >> CODE_BITS, shown,
-            // Only a service's own banner alternates with the counts.
-            count: (count & (1 << 32) != 0 && matches!(shown, Shown::Private(_)))
+            // Only a service's own banner alternates with the counts and the region.
+            count: (counted && matches!(shown, Shown::Private(_)))
                 .then_some(Online { seats: (count >> 16) as u16, rooms: count as u16 }),
+            auto: AutoRegion::from_code(count as u8).filter(|_| !counted && matches!(shown, Shown::Private(_))),
         }))
     }
 }
@@ -294,11 +303,12 @@ impl Write for Buf<'_> {
 
 /// The bridge's fixed prefix (`schema`, `rev`, `boot`, `ack`, `ack.result`,
 /// `focus`) and then the banner fields. `boot` is the bridge's placeholder.
-pub fn encode(out: &mut [u8; MAX_PAYLOAD], rev: u64, painted: Option<Painted>, now_ms: u64) -> Option<usize> {
-    encode_in(&live_rows(), out, rev, painted, now_ms)
+/// `pick` is the newest region Auto chose this boot, painted or not.
+pub fn encode(out: &mut [u8; MAX_PAYLOAD], rev: u64, painted: Option<Painted>, now_ms: u64, pick: Option<AutoRegion>) -> Option<usize> {
+    encode_in(&live_rows(), out, rev, painted, now_ms, pick)
 }
 
-fn encode_in(rows: &[Row], out: &mut [u8; MAX_PAYLOAD], rev: u64, painted: Option<Painted>, now_ms: u64) -> Option<usize> {
+fn encode_in(rows: &[Row], out: &mut [u8; MAX_PAYLOAD], rev: u64, painted: Option<Painted>, now_ms: u64, pick: Option<AutoRegion>) -> Option<usize> {
     let live = active(painted, now_ms);
     let shown = painted.filter(|_| live).map(|p| p.shown);
     let mut buf = Buf::new(out);
@@ -308,26 +318,31 @@ fn encode_in(rows: &[Row], out: &mut [u8; MAX_PAYLOAD], rev: u64, painted: Optio
                      painted.map_or(0, |p| p.sequence), if live { "yes" } else { "no" });
     // The label is exactly the text the UI pass painted; `Quoted` keeps it inside its quotes.
     let mut text = [0; BANNER_BYTES];
-    let (service, label) = match (shown, painted.and_then(|p| p.count)) {
-        (Some(shown), Some(count)) => (shown.service(rows), count_text(count, &mut text)),
-        (Some(shown), None) => (shown.service(rows), shown.text(rows, &mut text)),
-        (None, _) => ("unknown", ""),
+    let (service, label) = match (shown, painted.and_then(|p| p.count), painted.and_then(|p| p.auto)) {
+        (Some(shown), Some(count), _) => (shown.service(rows), count_text(count, &mut text)),
+        (Some(shown), None, Some(region)) => (shown.service(rows), region.banner()),
+        (Some(shown), None, None) => (shown.service(rows), shown.text(rows, &mut text)),
+        (None, ..) => ("unknown", ""),
     };
-    let _ = writeln!(buf, "mode={focus}\nservice={service}\nlabel=\"{}\"", Quoted(label));
+    let _ = writeln!(buf, "mode={focus}\nservice={service}\nlabel=\"{}\"\nregion.auto={}", Quoted(label),
+                     pick.map_or("none", AutoRegion::class));
     buf.finish()
 }
 
-/// Publish when the observation, its freshness or the painted counts changed,
+/// Observation, freshness, painted counts, then the painted region and Auto's newest region.
+type Published = (u64, bool, Option<Online>, [Option<AutoRegion>; 2]);
+
+/// Publish when the observation, its freshness, the painted turn or Auto's region changed,
 /// at most every `INTERVAL_MS`.
 #[derive(Default)]
 pub struct Cadence {
-    last: Option<(u64, bool, Option<Online>)>,
+    last: Option<Published>,
     next_ms: u64,
 }
 
 impl Cadence {
-    pub fn due(&mut self, painted: Option<Painted>, now_ms: u64) -> bool {
-        let state = Self::state(painted, now_ms);
+    pub fn due(&mut self, painted: Option<Painted>, now_ms: u64, pick: Option<AutoRegion>) -> bool {
+        let state = Self::state(painted, now_ms, pick);
         if now_ms < self.next_ms || self.last == Some(state) {
             return false;
         }
@@ -336,12 +351,13 @@ impl Cadence {
     }
 
     /// Only a successful publish settles the state; a dropped one retries next time.
-    pub fn published(&mut self, painted: Option<Painted>, now_ms: u64) {
-        self.last = Some(Self::state(painted, now_ms));
+    pub fn published(&mut self, painted: Option<Painted>, now_ms: u64, pick: Option<AutoRegion>) {
+        self.last = Some(Self::state(painted, now_ms, pick));
     }
 
-    fn state(painted: Option<Painted>, now_ms: u64) -> (u64, bool, Option<Online>) {
-        (painted.map_or(0, |p| p.sequence), active(painted, now_ms), painted.and_then(|p| p.count))
+    fn state(painted: Option<Painted>, now_ms: u64, pick: Option<AutoRegion>) -> Published {
+        (painted.map_or(0, |p| p.sequence), active(painted, now_ms), painted.and_then(|p| p.count),
+         [painted.and_then(|p| p.auto), pick])
     }
 }
 

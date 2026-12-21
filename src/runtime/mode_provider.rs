@@ -76,15 +76,16 @@ impl Provider {
 
     fn publish_mode(&mut self, registered: Registered, now: u64) {
         let Ok(painted) = PAINTED.read() else { return };
-        if !self.cadence.due(painted, now) {
+        let pick = TAPS.auto_shown();
+        if !self.cadence.due(painted, now, pick) {
             return;
         }
         let mut payload = [0u8; MAX_PAYLOAD];
         let rev = self.rev + 1;
-        let Some(len) = encode(&mut payload, rev, painted, now) else { return };
+        let Some(len) = encode(&mut payload, rev, painted, now, pick) else { return };
         if registered.send(&payload[..len]) {
             self.rev = rev;
-            self.cadence.published(painted, now);
+            self.cadence.published(painted, now, pick);
         }
     }
 

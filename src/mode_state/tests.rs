@@ -3,12 +3,12 @@ use std::sync::atomic::{AtomicI32, AtomicU32};
 
 fn text(rev: u64, painted: Option<Painted>, now: u64) -> String {
     let mut out = [0u8; MAX_PAYLOAD];
-    let len = encode(&mut out, rev, painted, now).unwrap();
+    let len = encode(&mut out, rev, painted, now, None).unwrap();
     String::from_utf8(out[..len].to_vec()).unwrap()
 }
 
 fn painted(shown: Shown, at_ms: u64) -> Option<Painted> {
-    Some(Painted { sequence: 7, at_ms, shown, count: None })
+    Some(Painted { sequence: 7, at_ms, shown, count: None, auto: None })
 }
 
 /// A table with file rows of every shape, so no test reads the process-wide boot table.
@@ -35,8 +35,8 @@ fn painter_text(mode: BannerMode) -> String {
 
 fn encoded(rows: &[Row], shown: Shown) -> String {
     let mut out = [0u8; MAX_PAYLOAD];
-    let at = Some(Painted { sequence: 7, at_ms: 0, shown, count: None });
-    let len = encode_in(rows, &mut out, 3, at, 0).unwrap();
+    let at = Some(Painted { sequence: 7, at_ms: 0, shown, count: None, auto: None });
+    let len = encode_in(rows, &mut out, 3, at, 0, None).unwrap();
     String::from_utf8(out[..len].to_vec()).unwrap()
 }
 
@@ -114,12 +114,12 @@ fn a_cause_banner_is_recorded_and_published_as_a_failed_switch_with_its_painted_
         assert_eq!((read.shown, read.sequence, read.at_ms), (shown, index as u64 + 1, 10 + index as u64));
         let text = encoded(&rows, read.shown);
         assert!(text.contains("\nfocus=switch_failed\n"), "{text}");
-        assert!(text.ends_with(&format!("\nmode=switch_failed\nservice=none\nlabel=\"{}\"\n", cause.label())), "{text}");
+        assert!(text.ends_with(&format!("\nmode=switch_failed\nservice=none\nlabel=\"{}\"\nregion.auto=none\n", cause.label())), "{text}");
         assert_eq!(read.shown.text(&rows, &mut [0; BANNER_BYTES]), painter_text(cause.banner(None)));
     }
     // The plain refusal keeps its own code and the same mode.
     let refused = encoded(&rows, Shown::Refused);
-    assert!(refused.ends_with("\nmode=switch_failed\nservice=none\nlabel=\"Switch failed\"\n"));
+    assert!(refused.ends_with("\nmode=switch_failed\nservice=none\nlabel=\"Switch failed\"\nregion.auto=none\n"));
 }
 
 #[test]
@@ -142,7 +142,7 @@ fn a_cause_on_a_file_row_is_recorded_with_the_text_the_painter_builds_around_its
             assert_eq!(read, shown);
             let text = encoded(&rows, read);
             let expected = painter_text(cause.banner(Some(token)));
-            assert!(text.ends_with(&format!("\nmode=switch_failed\nservice=none\nlabel=\"{expected}\"\n")), "{text}");
+            assert!(text.ends_with(&format!("\nmode=switch_failed\nservice=none\nlabel=\"{expected}\"\nregion.auto=none\n")), "{text}");
             assert!(expected.len() <= BANNER_BYTES);
         }
         // A token that does not leave room is painted as the word "service"; the same text is published.
@@ -154,7 +154,7 @@ fn a_cause_on_a_file_row_is_recorded_with_the_text_the_painter_builds_around_its
     }
     assert_eq!(named, 7);
     let lab = Shown::from_banner_in(&rows, &Cause::NotSetUp.banner(Some("lab"))).unwrap();
-    assert!(encoded(&rows, lab).ends_with("\nmode=switch_failed\nservice=none\nlabel=\"lab not set up\"\n"));
+    assert!(encoded(&rows, lab).ends_with("\nmode=switch_failed\nservice=none\nlabel=\"lab not set up\"\nregion.auto=none\n"));
 }
 
 #[test]
@@ -185,7 +185,7 @@ fn a_banner_that_cannot_be_traced_records_nothing() {
     assert_eq!(recorder.read().unwrap(), None);
     recorder.record(Some(Shown::Pending), 12);
     recorder.record(Shown::from_banner_in(&rows, &BannerMode::Private("Somewhere Else")), 99);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 12, shown: Shown::Pending, count: None }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 12, shown: Shown::Pending, count: None, auto: None }));
 }
 
 #[test]
@@ -194,14 +194,14 @@ fn a_fresh_private_banner_is_published_with_the_bridge_prefix_first() {
     assert_eq!(text(3, painted(opensmash, 1000), 1200),
         "schema=ssc.mode/1\nrev=3\nboot=0\nack=0\nack.result=unsupported\nfocus=private\n\
          observation=7\nobservation.active=yes\nmode=private\nservice=opensmash-official\n\
-         label=\"OpenSmash Online\"\n");
+         label=\"OpenSmash Online\"\nregion.auto=none\n");
 }
 
 #[test]
 fn stock_and_transitional_banners_name_their_mode() {
     let stock = text(1, painted(Shown::Nintendo, 0), 0);
     assert!(stock.contains("\nfocus=nintendo\n") && stock.contains("\nservice=nintendo\n"));
-    assert!(stock.ends_with("label=\"\"\n"));
+    assert!(stock.ends_with("label=\"\"\nregion.auto=none\n"));
     let pending = text(1, painted(Shown::Pending, 0), 0);
     assert!(pending.contains("\nmode=pending\nservice=none\nlabel=\"Parking and switching...\"\n"));
     let restart = text(1, painted(Shown::RestartForSwitch, 0), 0);
@@ -227,7 +227,7 @@ fn a_failed_switch_reads_switch_failed_then_nintendo_once_nintendo_is_back() {
     let start = 2_000_000;
     let (failed, text) = paint(stock(start), start);
     assert_eq!(failed, pending + 1);
-    assert!(text.ends_with("\nmode=switch_failed\nservice=none\nlabel=\"No OpenSmash account\"\n"), "{text}");
+    assert!(text.ends_with("\nmode=switch_failed\nservice=none\nlabel=\"No OpenSmash account\"\nregion.auto=none\n"), "{text}");
     let mut tick = start;
     while tick + 320_000 < start + CAUSE_SHOWN {
         tick += 320_000;
@@ -240,17 +240,17 @@ fn a_failed_switch_reads_switch_failed_then_nintendo_once_nintendo_is_back() {
         let (sequence, text) = paint(stock(tick), tick);
         assert_eq!(sequence, failed + 1);
         assert!(text.contains("\nfocus=nintendo\n"), "{text}");
-        assert!(text.ends_with("\nobservation.active=yes\nmode=nintendo\nservice=nintendo\nlabel=\"\"\n"), "{text}");
+        assert!(text.ends_with("\nobservation.active=yes\nmode=nintendo\nservice=nintendo\nlabel=\"\"\nregion.auto=none\n"), "{text}");
     }
     // The next L3 reaches the mock row: a private banner is painted as before.
     let (sequence, text) = paint(BannerMode::Private("Mock OpenSmash Online"), start + 401 * CAUSE_SHOWN);
     assert_eq!(sequence, failed + 2);
-    assert!(text.ends_with("\nmode=private\nservice=opensmash-mock\nlabel=\"Mock OpenSmash Online\"\n"), "{text}");
+    assert!(text.ends_with("\nmode=private\nservice=opensmash-mock\nlabel=\"Mock OpenSmash Online\"\nregion.auto=none\n"), "{text}");
     // A cause on a file row: its own text, then the same Nintendo block.
     let lab = Restored::new();
     let named = |tick| Cause::restored_banner(Some(Cause::NoAccount), Some("lab"), &lab, tick);
-    assert!(paint(named(start), start).1.ends_with("\nmode=switch_failed\nservice=none\nlabel=\"No lab account\"\n"));
-    assert!(paint(named(start + CAUSE_SHOWN), start + CAUSE_SHOWN).1.ends_with("\nmode=nintendo\nservice=nintendo\nlabel=\"\"\n"));
+    assert!(paint(named(start), start).1.ends_with("\nmode=switch_failed\nservice=none\nlabel=\"No lab account\"\nregion.auto=none\n"));
+    assert!(paint(named(start + CAUSE_SHOWN), start + CAUSE_SHOWN).1.ends_with("\nmode=nintendo\nservice=nintendo\nlabel=\"\"\nregion.auto=none\n"));
 }
 
 #[test]
@@ -262,20 +262,20 @@ fn nintendo_is_published_by_mode_and_service_with_no_banner_text() {
     let shown = Shown::from_banner_in(&rows, &BannerMode::Nintendo).unwrap();
     assert_eq!(text(3, painted(shown, 1000), 1200),
         "schema=ssc.mode/1\nrev=3\nboot=0\nack=0\nack.result=unsupported\nfocus=nintendo\n\
-         observation=7\nobservation.active=yes\nmode=nintendo\nservice=nintendo\nlabel=\"\"\n");
+         observation=7\nobservation.active=yes\nmode=nintendo\nservice=nintendo\nlabel=\"\"\nregion.auto=none\n");
     // The name of Nintendo's row is in no block: not for Nintendo, not for any other mode.
     for shown in (0..=u16::MAX).filter_map(Shown::from_code).filter(|shown| *shown != Shown::Private(0)) {
         assert!(!encoded(&rows, shown).contains("Nintendo"), "{shown:?}");
     }
     // An empty label with `mode=nintendo` is not the stale block, which names no mode.
     let stale = text(3, painted(shown, 1000), 1001 + MAX_AGE_MS);
-    assert!(stale.ends_with("\nobservation.active=no\nmode=unknown\nservice=unknown\nlabel=\"\"\n"), "{stale}");
+    assert!(stale.ends_with("\nobservation.active=no\nmode=unknown\nservice=unknown\nlabel=\"\"\nregion.auto=none\n"), "{stale}");
     // Leaving Nintendo and coming back are both changes of the observation.
     let recorder = Recorder::new();
     recorder.record(Some(shown), 10);
     recorder.record(Shown::from_banner_in(&rows, &BannerMode::Private("Mock OpenSmash Online")), 20);
     recorder.record(Some(shown), 30);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 3, at_ms: 30, shown: Shown::Nintendo, count: None }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 3, at_ms: 30, shown: Shown::Nintendo, count: None, auto: None }));
 }
 
 #[test]
@@ -296,33 +296,33 @@ fn the_recorder_advances_only_when_the_painted_mode_changes() {
     assert_eq!(recorder.read().unwrap(), None);
     recorder.record(Some(Shown::Nintendo), 10);
     recorder.record(Some(Shown::Nintendo), 26);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 26, shown: Shown::Nintendo, count: None }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 26, shown: Shown::Nintendo, count: None, auto: None }));
     recorder.record(Some(Shown::Pending), 42);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending, count: None }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending, count: None, auto: None }));
     // Stop a writer between its timestamp and sequence stores.
     let saved = recorder.stamped_mode.swap((500 << CODE_BITS) | 1, Ordering::Release);
     assert!(recorder.read().is_err());
     recorder.stamped_mode.store(saved, Ordering::Release);
     // An unrecognised banner leaves the last observation to go stale.
     recorder.record(None, 500);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending, count: None }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending, count: None, auto: None }));
 }
 
 #[test]
 fn the_cadence_publishes_on_change_and_retries_a_dropped_publish() {
     let mut cadence = Cadence::default();
     let first = painted(Shown::Nintendo, 0);
-    assert!(cadence.due(first, 0));
+    assert!(cadence.due(first, 0, None));
     // Dropped: nothing settled; the next interval retries.
-    assert!(!cadence.due(first, INTERVAL_MS - 1));
-    assert!(cadence.due(first, INTERVAL_MS));
-    cadence.published(first, INTERVAL_MS);
-    assert!(!cadence.due(first, 2 * INTERVAL_MS));
+    assert!(!cadence.due(first, INTERVAL_MS - 1, None));
+    assert!(cadence.due(first, INTERVAL_MS, None));
+    cadence.published(first, INTERVAL_MS, None);
+    assert!(!cadence.due(first, 2 * INTERVAL_MS, None));
     // Going stale is a change, and so is a new observation.
-    assert!(cadence.due(first, 4 * INTERVAL_MS));
-    cadence.published(first, 4 * INTERVAL_MS);
-    let next = Some(Painted { sequence: 8, at_ms: 5 * INTERVAL_MS, shown: Shown::Refused, count: None });
-    assert!(cadence.due(next, 5 * INTERVAL_MS));
+    assert!(cadence.due(first, 4 * INTERVAL_MS, None));
+    cadence.published(first, 4 * INTERVAL_MS, None);
+    let next = Some(Painted { sequence: 8, at_ms: 5 * INTERVAL_MS, shown: Shown::Refused, count: None, auto: None });
+    assert!(cadence.due(next, 5 * INTERVAL_MS, None));
 }
 
 #[test]
@@ -339,50 +339,50 @@ fn a_relay_banner_alternates_with_the_counts_and_the_label_is_the_painted_text()
         assert_eq!(count_text(online, &mut buffer), shown);
         assert!(shown.len() <= BANNER_BYTES);
         // The block carries that text under the service's own mode and token.
-        let at = Some(Painted { sequence: 7, at_ms: 0, shown: Shown::Private(3), count: Some(online) });
+        let at = Some(Painted { sequence: 7, at_ms: 0, shown: Shown::Private(3), count: Some(online), auto: None });
         let mut out = [0u8; MAX_PAYLOAD];
-        let len = encode_in(&rows, &mut out, 3, at, 0).unwrap();
+        let len = encode_in(&rows, &mut out, 3, at, 0, None).unwrap();
         let text = String::from_utf8(out[..len].to_vec()).unwrap();
-        assert!(text.ends_with(&format!("\nmode=private\nservice=opensmash-official\nlabel=\"{shown}\"\n")), "{text}");
+        assert!(text.ends_with(&format!("\nmode=private\nservice=opensmash-official\nlabel=\"{shown}\"\nregion.auto=none\n")), "{text}");
     }
     // The recorder keeps the counts only beside a service's banner, and the mode's
     // observation number does not move with them.
     let recorder = Recorder::new();
-    recorder.record_text(Some(Shown::Private(3)), 10, None);
-    recorder.record_text(Some(Shown::Private(3)), 20, Some(count(12, 3)));
+    recorder.record_text(Some(Shown::Private(3)), 10, Turn::Label);
+    recorder.record_text(Some(Shown::Private(3)), 20, Turn::Count(count(12, 3)));
     assert_eq!(recorder.read().unwrap(),
-               Some(Painted { sequence: 1, at_ms: 20, shown: Shown::Private(3), count: Some(count(12, 3)) }));
-    recorder.record_text(Some(Shown::Private(3)), 30, None);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 30, shown: Shown::Private(3), count: None }));
-    recorder.record_text(Some(Shown::Nintendo), 40, Some(count(12, 3)));
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 40, shown: Shown::Nintendo, count: None }));
+               Some(Painted { sequence: 1, at_ms: 20, shown: Shown::Private(3), count: Some(count(12, 3)), auto: None }));
+    recorder.record_text(Some(Shown::Private(3)), 30, Turn::Label);
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 30, shown: Shown::Private(3), count: None, auto: None }));
+    recorder.record_text(Some(Shown::Nintendo), 40, Turn::Count(count(12, 3)));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 40, shown: Shown::Nintendo, count: None, auto: None }));
     // A change of the painted counts is published like a change of the mode.
     let mut cadence = Cadence::default();
-    let base = Painted { sequence: 1, at_ms: 0, shown: Shown::Private(3), count: None };
+    let base = Painted { sequence: 1, at_ms: 0, shown: Shown::Private(3), count: None, auto: None };
     let plain = Some(base);
     let counted = Some(Painted { count: Some(count(12, 3)), ..base });
-    assert!(cadence.due(plain, 0));
-    cadence.published(plain, 0);
-    assert!(!cadence.due(plain, INTERVAL_MS));
-    assert!(cadence.due(counted, INTERVAL_MS));
-    cadence.published(counted, INTERVAL_MS);
-    assert!(!cadence.due(counted, 2 * INTERVAL_MS));
-    assert!(cadence.due(Some(Painted { count: Some(count(13, 3)), ..base }), 2 * INTERVAL_MS));
+    assert!(cadence.due(plain, 0, None));
+    cadence.published(plain, 0, None);
+    assert!(!cadence.due(plain, INTERVAL_MS, None));
+    assert!(cadence.due(counted, INTERVAL_MS, None));
+    cadence.published(counted, INTERVAL_MS, None);
+    assert!(!cadence.due(counted, 2 * INTERVAL_MS, None));
+    assert!(cadence.due(Some(Painted { count: Some(count(13, 3)), ..base }), 2 * INTERVAL_MS, None));
 }
 
 #[test]
 fn a_count_must_belong_to_the_same_paint_as_the_mode() {
     let recorder = Recorder::new();
-    recorder.record_text(Some(Shown::Private(3)), 10, Some(Online { seats: 2, rooms: 0 }));
+    recorder.record_text(Some(Shown::Private(3)), 10, Turn::Count(Online { seats: 2, rooms: 0 }));
     let first = recorder.count.load(Ordering::Acquire);
-    recorder.record_text(Some(Shown::Private(3)), 20, Some(Online { seats: 9, rooms: 1 }));
+    recorder.record_text(Some(Shown::Private(3)), 20, Turn::Count(Online { seats: 9, rooms: 1 }));
     // The worker loaded the preceding count beside a new timestamp.
     let second = recorder.count.swap(first, Ordering::Release);
     assert!(recorder.read().is_err());
     recorder.count.store(second, Ordering::Release);
     assert_eq!(recorder.read().unwrap().unwrap().count, Some(Online { seats: 9, rooms: 1 }));
     // The next service can be painted in the same millisecond.
-    recorder.record_text(Some(Shown::Private(2)), 20, None);
+    recorder.record_text(Some(Shown::Private(2)), 20, Turn::Label);
     recorder.count.store(second, Ordering::Release);
     assert!(recorder.read().is_err());
 }
@@ -404,18 +404,53 @@ fn every_payload_fits_its_buffer() {
     let longest = SERVICES.len() as u8;
     let long_name = table("abcdefghijklmnopqrstuvwx");
     for code in 0..=u16::MAX {
-        let painted = Shown::from_code(code).map(|shown| Painted { sequence: u64::MAX >> CODE_BITS, at_ms: 0, shown, count: None });
+        let painted = Shown::from_code(code).map(|shown| Painted { sequence: u64::MAX >> CODE_BITS, at_ms: 0, shown, count: None, auto: None });
         let mut out = [0u8; MAX_PAYLOAD];
-        assert!(encode(&mut out, u64::MAX, painted, 0).is_some(), "code {code:#x} ({longest})");
+        assert!(encode(&mut out, u64::MAX, painted, 0, AutoRegion::new(1)).is_some(), "code {code:#x} ({longest})");
         // The longest labels: every cause on the longest token, and a 21-byte banner.
-        assert!(encode_in(&long_name, &mut out, u64::MAX, painted, 0).is_some(), "code {code:#x}");
+        assert!(encode_in(&long_name, &mut out, u64::MAX, painted, 0, AutoRegion::new(1)).is_some(), "code {code:#x}");
     }
     let mut out = [0u8; MAX_PAYLOAD];
-    let widest = Some(Painted { sequence: u64::MAX >> CODE_BITS, at_ms: 0, shown: Shown::RestartForSwitch, count: None });
-    let len = encode(&mut out, u64::MAX, widest, 0).unwrap();
+    let widest = Some(Painted { sequence: u64::MAX >> CODE_BITS, at_ms: 0, shown: Shown::RestartForSwitch, count: None, auto: None });
+    let len = encode(&mut out, u64::MAX, widest, 0, AutoRegion::new(1)).unwrap();
     assert!(len <= MAX_PAYLOAD);
 }
 
+#[test]
+fn the_block_names_autos_region_and_the_label_is_the_painted_region() {
+    let rows = table("lab");
+    let block = |painted, pick| {
+        let mut out = [0u8; MAX_PAYLOAD];
+        let len = encode_in(&rows, &mut out, 3, Some(painted), 0, pick).unwrap();
+        String::from_utf8(out[..len].to_vec()).unwrap()
+    };
+    let base = Painted { sequence: 7, at_ms: 0, shown: Shown::Private(3), count: None, auto: None };
+    for (index, class, banner) in [(0, "eu", "Auto: Europe"), (1, "na-east", "Auto: NA East"), (2, "sa", "Auto: South America")] {
+        let region = AutoRegion::new(index);
+        // The key holds the pick on every turn; the label is the region only on its own turn.
+        assert!(block(base, region).ends_with(&format!("\nlabel=\"OpenSmash Online\"\nregion.auto={class}\n")));
+        assert!(block(Painted { auto: region, ..base }, region)
+            .ends_with(&format!("\nmode=private\nservice=opensmash-official\nlabel=\"{banner}\"\nregion.auto={class}\n")));
+    }
+    // The recorder keeps the region only beside a service's banner, as it does the counts.
+    let recorder = Recorder::new();
+    let region = AutoRegion::new(2).unwrap();
+    recorder.record_text(Some(Shown::Private(3)), 10, Turn::Region(region));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { at_ms: 10, sequence: 1, auto: Some(region), ..base }));
+    recorder.record_text(Some(Shown::Private(3)), 20, Turn::Count(Online { seats: 3, rooms: 1 }));
+    assert_eq!(recorder.read().unwrap().unwrap().auto, None);
+    recorder.record_text(Some(Shown::Nintendo), 30, Turn::Region(region));
+    assert_eq!(recorder.read().unwrap().unwrap().auto, None);
+    // The region's turn and a new pick are each published like a change of the mode.
+    let mut cadence = Cadence::default();
+    assert!(cadence.due(Some(base), 0, None));
+    cadence.published(Some(base), 0, None);
+    assert!(!cadence.due(Some(base), INTERVAL_MS, None));
+    assert!(cadence.due(Some(base), INTERVAL_MS, Some(region)));
+    cadence.published(Some(base), INTERVAL_MS, Some(region));
+    assert!(!cadence.due(Some(base), 2 * INTERVAL_MS, Some(region)));
+    assert!(cadence.due(Some(Painted { auto: Some(region), ..base }), 2 * INTERVAL_MS, Some(region)));
+}
 static REGISTERED: AtomicU32 = AtomicU32::new(0);
 static PUBLISH_RESULT: AtomicI32 = AtomicI32::new(PUBLISHED);
 

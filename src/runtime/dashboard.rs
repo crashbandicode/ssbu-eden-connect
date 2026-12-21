@@ -235,12 +235,12 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             (Page::SoloSettings,1)=>if labels.message.is_empty() {"Solo lobby settings"} else {labels.message},
             (Page::SoloSettings,2)=>labels.solo_service.map_or("Select service", |service| service.banner()),
             (Page::SoloSettings,3) if labels.solo_service == Some(crate::relay::quickplay::service::ServiceId::Internal) => "Configured internal endpoint",
-            (Page::SoloSettings,3)=>labels.region.label(),
+            (Page::SoloSettings,3)=>region_row(labels.region),
             (Page::SoloSettings,4)=>if labels.solo_private {"Solo: Private code"} else {"Solo: Public"},
             (Page::SoloSettings,5)=>if labels.has_password {"Private code · set"} else {"Enter private code"},
             (Page::SoloSettings,6)=>"Save Solo settings",
             (Page::Official,1)=>if labels.message.is_empty() {"Official rooms"} else {labels.message},
-            (Page::Official,2)=>labels.region.label(),
+            (Page::Official,2)=>region_row(labels.region),
             (Page::Official,3)=>if labels.has_password {"Private code · set"} else if super::v3_lobby::enabled() {"Public lobby · add code"} else {"Private code"},
             (Page::Official,4)=>if super::v3_lobby::enabled() {"Lobby browser: on"} else {"Lobby browser: off"},
             (Page::Official,5)=>"Enter rooms",
@@ -525,6 +525,14 @@ unsafe fn eden_connect_waiting_archive(ctx:&skyline::hooks::InlineCtx) {
     if super::local_scene::active() { crate::dashboard_layout::add_waiting_status(bytes); }
 }
 
+/// The region row; with Auto it also names the newest region Auto chose this boot.
+fn region_row(choice: crate::relay::official::Choice) -> &'static str {
+    match (choice, crate::net_state::TAPS.auto_shown()) {
+        (crate::relay::official::Choice::Auto, Some(pick)) => pick.row(),
+        _ => choice.label(),
+    }
+}
+
 unsafe fn draw_mode_banner(root: *mut Pane) {
     let Some(card) = find(root, c"set_parts_btn_online") else { return; };
     let parts = (*card.cast::<Parts>()).layout;
@@ -533,21 +541,25 @@ unsafe fn draw_mode_banner(root: *mut Pane) {
     let mode = super::quickplay::banner_mode();
     let shown = crate::mode_state::Shown::from_banner(&mode);
     let now = super::mode_provider::now_ms();
-    // Only a relay service's own banner gives way to the relay's counts, every
-    // other three seconds: one relaxed load, never on Nintendo or over a cause.
-    let count = if matches!(mode, crate::dashboard_layout::BannerMode::Private(_)) {
-        crate::net_state::banner_count(crate::net_state::TAPS.online_shown(now), now)
-    } else { None };
+    // Only a relay service's own banner gives way to the relay's counts, and on
+    // OpenSmash to the region Auto chose, three seconds each: relaxed loads,
+    // never on Nintendo or over a cause.
+    use crate::net_state::{Turn, TAPS};
+    let turn = if matches!(mode, crate::dashboard_layout::BannerMode::Private(_)) {
+        let auto = TAPS.auto_shown().filter(|_| super::quickplay::on_opensmash());
+        crate::net_state::banner_turn(auto, TAPS.online_shown(now), now)
+    } else { Turn::Label };
     let mut buffer = [0; crate::dashboard_layout::BANNER_BYTES];
     // With no text (Nintendo's own Online) the pane is hidden and nothing is drawn.
-    let text = match count {
-        Some(count) => Some(crate::dashboard_layout::count_text(count, &mut buffer)),
-        None => mode.painted(&mut buffer),
+    let text = match turn {
+        Turn::Count(count) => Some(crate::dashboard_layout::count_text(count, &mut buffer)),
+        Turn::Region(region) => Some(region.banner()),
+        Turn::Label => mode.painted(&mut buffer),
     };
     let painted = text.is_none_or(|text| paint_text(pane, text, false));
     show(pane, text.is_some());
     if painted {
-        super::mode_provider::PAINTED.record_text(shown, now, count);
+        super::mode_provider::PAINTED.record_text(shown, now, turn);
     }
 }
 

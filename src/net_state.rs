@@ -231,6 +231,8 @@ pub struct Taps {
     online: AtomicU64,
     /// The same receipt time, known bit, searching and partition.
     online_v3: AtomicU64,
+    /// The newest region the Auto setting chose this boot: its code, or 0.
+    auto: AtomicU8,
 }
 
 /// Set in a count word that holds counts; without it the counts are unknown.
@@ -255,9 +257,49 @@ pub struct Online {
     pub rooms: u16,
 }
 
-/// The counts the banner paints at `now_ms`: every other period, and only while known.
-pub fn banner_count(online: Option<Online>, now_ms: u64) -> Option<Online> {
-    online.filter(|_| now_ms / ONLINE_BANNER_MS % 2 == 1)
+/// The region the Auto setting chose, by its place in `Region::ALL`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AutoRegion(u8);
+
+impl AutoRegion {
+    const NAMES: [[&'static str; 4]; 3] = [
+        ["eu", "Europe", "Auto: Europe", "Region: Auto (Europe)"],
+        ["na-east", "NA East", "Auto: NA East", "Region: Auto (NA East)"],
+        ["sa", "South America", "Auto: South America", "Region: Auto (South America)"],
+    ];
+    pub fn new(index: usize) -> Option<Self> {
+        (index < Self::NAMES.len()).then_some(Self(index as u8))
+    }
+    /// The word in `events.log` and on the Bridge.
+    pub fn class(self) -> &'static str { Self::NAMES[usize::from(self.0)][0] }
+    pub fn name(self) -> &'static str { Self::NAMES[usize::from(self.0)][1] }
+    /// The banner's turn between the service's name and the counts.
+    pub fn banner(self) -> &'static str { Self::NAMES[usize::from(self.0)][2] }
+    /// The settings row in place of "Region: Auto".
+    pub fn row(self) -> &'static str { Self::NAMES[usize::from(self.0)][3] }
+    pub(crate) fn code(self) -> u8 { self.0 + 1 }
+    pub(crate) fn from_code(code: u8) -> Option<Self> { Self::new(usize::from(code).checked_sub(1)?) }
+}
+
+/// What the banner of a relay service paints in one period.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Turn {
+    Label,
+    Region(AutoRegion),
+    Count(Online),
+}
+
+/// The banner's text at `now_ms`. Without counts the lobby is not answering and
+/// only the name is shown; with them the name and the counts take turns, and
+/// the region Auto chose stands between the two.
+pub fn banner_turn(auto: Option<AutoRegion>, online: Option<Online>, now_ms: u64) -> Turn {
+    let Some(online) = online else { return Turn::Label };
+    let period = now_ms / ONLINE_BANNER_MS;
+    match (auto, period % 3, period % 2) {
+        (Some(region), 1, _) => Turn::Region(region),
+        (Some(_), 2, _) | (None, _, 1) => Turn::Count(online),
+        _ => Turn::Label,
+    }
 }
 
 pub static TAPS: Taps = Taps::new();
@@ -307,7 +349,18 @@ impl Taps {
             lease_end_gen: AtomicU64::new(0),
             online: AtomicU64::new(0),
             online_v3: AtomicU64::new(0),
+            auto: AtomicU8::new(0),
         }
+    }
+
+    /// The region selection finished: with Auto its choice, with a region picked by hand nothing.
+    pub fn auto_region(&self, pick: Option<AutoRegion>) {
+        self.auto.store(pick.map_or(0, AutoRegion::code), Relaxed);
+    }
+
+    /// One relaxed load, safe in the UI pass.
+    pub fn auto_shown(&self) -> Option<AutoRegion> {
+        AutoRegion::from_code(self.auto.load(Relaxed))
     }
 
     /// The count fields of one accepted relay PONG; `regional` is searching and

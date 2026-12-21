@@ -3,6 +3,7 @@ use super::{current, trial};
 use crate::runtime::{normal_io, public_address, BoundUdp, Udp};
 use crate::{
     https::{login::Login, Visit},
+    net_state::AutoRegion,
     relay::{
         official::{native_probe_io, Choice, Connection, Region, RegionalJoin},
         quickplay::RegionalInstall,
@@ -21,6 +22,8 @@ use std::{
 struct Selection {
     region: Region,
     ip: Ipv4Addr,
+    /// With Auto, the region's place in `Region::ALL`.
+    auto: Option<AutoRegion>,
     mods: Vec<u8>,
 }
 struct Pending {
@@ -188,15 +191,19 @@ impl Worker {
                     .name("ssc-regional-dns".into())
                     .stack_size(32 * 1024)
                     .spawn(move || {
-                        let (region,ip) = select(choice, visit, game, serial, deadline).ok_or("Regional lookup failed")?;
+                        let (region,ip,answered) = select(choice, visit, game, serial, deadline).ok_or("Regional lookup failed")?;
                         if !owns(visit,serial) { return Err("Local Wireless ended"); }
+                        let auto = answered.and(Region::ALL.iter().position(|r| *r == region)).and_then(AutoRegion::new);
+                        if let (Some(auto), Some(answered)) = (auto, answered) {
+                            crate::runtime::event(&format!("net region auto={} answered={answered}", auto.class()));
+                        }
                         inventory.store(true,std::sync::atomic::Ordering::Release);
                         let start = Instant::now();
                         let before = crate::runtime::heap::reading().1;
                         let mods = crate::compatibility::active_mod_vector().map_err(|_| "Mod inventory unavailable")?; // restriction: CODED-RELAY
                         let peak = crate::runtime::heap::reading().1;
                         crate::runtime::event(&format!("mod_inventory rows={} elapsed_ms={} heap_peak_before={} heap_peak_after={}", mods[0],start.elapsed().as_millis(),before,peak));
-                        Ok(Selection { region, ip, mods })
+                        Ok(Selection { region, ip, auto, mods })
                     }) {
                     Ok(job) => self.dns = Some(job),
                     Err(_) => {
@@ -209,13 +216,15 @@ impl Worker {
         if self.dns.as_ref().is_some_and(|dns| dns.is_finished()) {
             let selected = self.dns.take()?.join().unwrap_or(Err("Regional lookup failed"));
             let mut p = self.pending.take()?;
-            let Selection {region:chosen, ip, mods} = match selected {
+            let Selection {region:chosen, ip, auto, mods} = match selected {
                 Ok(value) => value,
                 Err(message) => return Some(message),
             };
             if !owns(p.visit,p.serial) {return Some("Local Wireless ended");}
             if p.join.set_mod_vector(&mods).is_err() {return Some("Mod inventory unavailable");} // restriction: CODED-RELAY
             p.join.region = chosen;
+            // A region picked by hand has no choice to show.
+            crate::net_state::TAPS.auto_region(auto);
             let endpoint = SocketAddrV4::new(ip, chosen.endpoint().1);
             if let Some(native) = p.native {
                 match Relay::regional(native.game, p.join, endpoint, native.deadline, native.identity) {
@@ -268,7 +277,8 @@ enum ProbeSocket {
     Native(BoundUdp),
 }
 
-fn select(choice: Choice, visit: Visit, game: Option<Visit>, serial: u64, deadline: Instant) -> Option<(Region, Ipv4Addr)> {
+/// The region, its address and, with Auto, how many of the lobbies answered a ping.
+fn select(choice: Choice, visit: Visit, game: Option<Visit>, serial: u64, deadline: Instant) -> Option<(Region, Ipv4Addr, Option<usize>)> {
     let live = || {
         owns(visit, serial)
             && Instant::now() < deadline
@@ -284,7 +294,7 @@ fn select(choice: Choice, visit: Visit, game: Option<Visit>, serial: u64, deadli
         let _permit = bound.map(crate::runtime::quickplay::park::permit).transpose().ok()?;
         public_address::resolve(&CString::new(region.endpoint().0).ok()?)
     };
-    if let Choice::Fixed(region) = choice { return Some((region, resolve(region)?)); }
+    if let Choice::Fixed(region) = choice { return Some((region, resolve(region)?, None)); }
     let ips = Region::ALL.map(resolve);
     let mut samples = [[None; 3]; 3];
     let mut nonces = [0; 72];
@@ -336,5 +346,6 @@ fn select(choice: Choice, visit: Visit, game: Option<Visit>, serial: u64, deadli
         }
     }
     let region = Region::auto(samples, None);
-    Region::ALL.iter().position(|r| *r == region).and_then(|i| Some((region, ips[i]?)))
+    let answered = samples.iter().filter(|row| row.iter().any(Option::is_some)).count();
+    Region::ALL.iter().position(|r| *r == region).and_then(|i| Some((region, ips[i]?, Some(answered))))
 }

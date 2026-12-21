@@ -14,7 +14,7 @@ The prefix of every block is the bridge's own: `schema`, `rev`, `boot`, `ack`,
 ## ssc.mode/1 (schema id 16)
 
 The Main Menu Online banner as the UI pass last painted it. Published when
-the painted mode or the painted count text changes, at most every 100 ms, up
+the painted mode, the painted count or region text or `region.auto` changes, at most every 100 ms, up
 to 512 bytes. While
 Nintendo is the service SSC paints no banner: the UI pass hides the banner
 pane, and that pass is the observation.
@@ -33,11 +33,16 @@ pane, and that pass is the observation.
   seconds between the service's banner and the counts (`12 online, 3 rooms`;
   the players alone, `1000 online`, when both do not fit 21 bytes); `label`
   is whichever is on screen, `mode` and `service` stay the service's, and
-  `observation` does not move (added 2026-12-19). A quote, backslash or control
+  `observation` does not move (added 2026-12-19). On OpenSmash with a region
+  chosen by Auto the turns are three: banner, `Auto: NA East` (`Auto: Europe`,
+  `Auto: South America`), counts (added 2026-12-21). A quote, backslash or control
   character in a file-defined banner is shown as `?`. With `mode=nintendo`
   it is always `label=""`: no text is on screen. Read `mode` and `service`
   to tell Nintendo (`nintendo`, `nintendo`) from a stale block (`unknown`,
   `unknown`), whose label is empty too.
+- `region.auto`: `eu`, `na-east` or `sa`, the newest region the Auto setting
+  chose this boot, whatever is painted; `none` before the first choice and after
+  a region picked by hand was used (added 2026-12-21, the block's last line).
 
 After an open fails and SSC returns the route to Nintendo, the cause is
 painted for three seconds from the first paint with Nintendo back in charge

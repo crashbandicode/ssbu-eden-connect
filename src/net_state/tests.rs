@@ -304,12 +304,55 @@ fn the_relay_counts_are_the_newest_pong_and_unknown_without_one() {
         assert_eq!(shown != unknown, kept, "{visit:?}");
     }
     // The banner shows the counts every other period, and never without them.
-    let count = Some(Online { seats: 12, rooms: 3 });
+    let count = Online { seats: 12, rooms: 3 };
     for (now, shown) in [(0, false), (ONLINE_BANNER_MS - 1, false), (ONLINE_BANNER_MS, true),
                          (2 * ONLINE_BANNER_MS - 1, true), (2 * ONLINE_BANNER_MS, false)] {
-        assert_eq!(banner_count(count, now), count.filter(|_| shown), "{now}");
-        assert_eq!(banner_count(None, now), None);
+        assert_eq!(banner_turn(None, Some(count), now), if shown { Turn::Count(count) } else { Turn::Label }, "{now}");
+        assert_eq!(banner_turn(None, None, now), Turn::Label);
     }
+}
+
+#[test]
+fn autos_region_takes_the_middle_turn_and_only_while_the_counts_are_known() {
+    let count = Online { seats: 12, rooms: 3 };
+    let region = AutoRegion::new(1).unwrap();
+    // Name, region, counts: three seconds each, then again.
+    for (period, turn) in [(0, Turn::Label), (1, Turn::Region(region)), (2, Turn::Count(count)),
+                           (3, Turn::Label), (4, Turn::Region(region)), (5, Turn::Count(count))] {
+        for now in [period * ONLINE_BANNER_MS, (period + 1) * ONLINE_BANNER_MS - 1] {
+            assert_eq!(banner_turn(Some(region), Some(count), now), turn, "{now}");
+            // A lobby that is not answering shows its name alone.
+            assert_eq!(banner_turn(Some(region), None, now), Turn::Label, "{now}");
+        }
+    }
+}
+
+#[test]
+fn autos_region_words_follow_the_region_rows_and_fit_the_banner() {
+    use crate::relay::official::{Choice, Region};
+    for (index, region) in Region::ALL.into_iter().enumerate() {
+        let auto = AutoRegion::new(index).unwrap();
+        assert_eq!(Choice::Fixed(region).label(), format!("Region: {}", auto.name()));
+        assert_eq!(auto.banner(), format!("Auto: {}", auto.name()));
+        assert!(auto.banner().len() <= crate::dashboard_layout::BANNER_BYTES);
+        assert_eq!(auto.row(), format!("{} ({})", Choice::Auto.label(), auto.name()));
+        // The log word is the lobby's own prefix.
+        assert!(region.endpoint().0.starts_with(&format!("{}.", auto.class().split('-').next().unwrap())));
+        assert_eq!(AutoRegion::from_code(auto.code()), Some(auto));
+    }
+    assert_eq!((AutoRegion::new(3), AutoRegion::from_code(0), AutoRegion::from_code(4)), (None, None, None));
+}
+
+#[test]
+fn the_tap_holds_autos_newest_region_and_a_region_picked_by_hand_clears_it() {
+    let taps = Taps::new();
+    assert_eq!(taps.auto_shown(), None);
+    for index in [1, 0, 2] {
+        taps.auto_region(AutoRegion::new(index));
+        assert_eq!(taps.auto_shown(), AutoRegion::new(index));
+    }
+    taps.auto_region(None);
+    assert_eq!(taps.auto_shown(), None);
 }
 
 #[test]

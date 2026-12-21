@@ -144,6 +144,11 @@ pub(in crate::runtime) fn freeze_stock_reference() {
     teardown_native::STOCK_HISTORY.freeze();
 }
 
+/// Only OpenSmash's own lobbies have regions.
+pub(in crate::runtime) fn on_opensmash() -> bool {
+    destination() == Some(ServiceId::OpenSmash)
+}
+
 pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     use crate::dashboard_layout::BannerMode;
     use crate::relay::quickplay::service::switching::Cause;

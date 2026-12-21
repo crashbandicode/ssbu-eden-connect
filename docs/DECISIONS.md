@@ -150,3 +150,11 @@ Coordinator Order R562, operator order. On a relay service the console's game as
 The game's network error queue and the two error screen imports are observed during a relay visit and written as `net leave`. They run as before; nothing is held or dropped. The hooks store one word; the room worker writes the line.
 
 The PC's 15 s rollback wait stays (operator, same day). OpenSmash 0.6.3 has no message that ends it early: its set-up loop leaves only on a completed handshake or its timer.
+
+### 2026-12-21 · Auto says which region it chose
+
+Coordinator Order R568, operator: "it would be nice if in auto it said which region it selected". SSC chooses the region itself: it pings the three OpenSmash lobbies and takes the fastest median. No server tells it; the PC client also pings and chooses for itself. The choice is now kept for the boot and shown in four places: the Online card (a third three-second turn, `Auto: NA East`, between the service's name and the counts), the Region row (`Region: Auto (NA East)`), `region.auto` on `ssc.mode/1`, and `net region auto=… answered=N` in `events.log`.
+
+The card shows the region only on OpenSmash and only while the lobby's counts are known, so only while that lobby is answering. Nothing is painted on Nintendo (Ruling 237) or on another relay service. A region picked by hand clears the choice: its own row already names it. When no lobby answers a ping, Auto falls back to Europe as before; the log says `answered=0` and the card and row still name Europe, because that is the lobby used. The row and the Bridge key keep the newest choice after the visit ends; the next entry pings again and replaces it.
+
+`ssc.net/1` has 8 bytes left under its cap, so the key is on `ssc.mode/1`. No packet, request or hook is added.
