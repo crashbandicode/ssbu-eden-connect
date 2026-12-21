@@ -1351,11 +1351,16 @@ fn tag_of(line: &str) -> &str {
 fn peer_ordinals_start_afresh_at_each_pairing_and_the_room_is_named_once_with_stable_tags() {
     use crate::outbox::Offer;
     let a = arrivals::Arrivals::new();
+    // The room worker asks for the salt until the journal has it.
+    let mut journal = Journal::default();
+    assert!(!journal.salted());
+    journal.salt(7);
+    assert!(journal.salted());
     let mut shown = arrivals::Shown::default();
     shown.salt(7);
     let pia = [0x32, 0xab, 0x98, 0x64, 0, 0];
     let peer = |n: u8| std::net::Ipv4Addr::new(10, 13, 0, n);
-    let meet = |n: u8, port: u16| {
+    let meet =|n: u8, port: u16| {
         a.arrival(peer(n), port, &pia);
         a.delivery(peer(n), &pia, Offer::Delivered);
         a.sent(peer(n), &pia);
@@ -1382,9 +1387,11 @@ fn peer_ordinals_start_afresh_at_each_pairing_and_the_room_is_named_once_with_st
     assert!(tags[0] != tags[1] && tags[1] != tags[2] && tags[0] != tags[2], "{tags:?}");
     // The room waits for every socket to have stayed closed, then is written once, after
     // the pairing's last totals, whatever the period.
-    assert!(room_lines(&a, &mut shown, 2_000 + arrivals::END_QUIET_MS - 1).is_empty());
+    assert_eq!(room_lines(&a, &mut shown, 2_000 + arrivals::END_QUIET_MS - 1),
+               ["net arrivals peers=3 out[p1=2,p2=1,p3=1] in[p1=1,p2=1,p3=1]"]);
+    a.sent(peer(2), &pia);
     assert_eq!(room_lines(&a, &mut shown, 2_000 + arrivals::END_QUIET_MS), [
-        "net arrivals peers=3 out[p1=2,p2=1,p3=1] in[p1=1,p2=1,p3=1]".to_owned(),
+        "net arrivals peers=3 out[p1=3,p2=1,p3=1] in[p1=1,p2=1,p3=1]".to_owned(),
         format!("net room n=3 peers=[{}]", tags.join(",")),
     ]);
     assert!(room_lines(&a, &mut shown, 2_000 + 3 * arrivals::END_QUIET_MS).is_empty());
@@ -1461,7 +1468,9 @@ fn in_a_room_of_more_than_two_a_peer_that_goes_quiet_gets_its_own_line_while_the
     a.pairing();
     a.tick(9_000);
     a.sent(peer(2), &pia);
-    assert!(room_lines(&a, &mut shown, 9_000 + arrivals::PERIOD_MS)[0].starts_with("net arrivals peers=3 out[p1=9,"));
+    let lines = room_lines(&a, &mut shown, 9_000 + arrivals::PERIOD_MS);
+    assert!(lines.iter().any(|line| line.starts_with("net arrivals peers=3 out[p1=9,")), "{lines:?}");
+    assert!(!lines.iter().any(|line| line.starts_with("net room")), "{lines:?}");
 }
 
 #[test]

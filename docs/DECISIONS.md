@@ -162,3 +162,16 @@ The card shows the region only on OpenSmash and only while the lobby's counts ar
 ## 2026-12-21 · 0.2.4: Quickplay datagrams, one address on a relay, Auto's region, network record
 
 Operator order, 2026-12-21, after the Switch run R574 and its analysis R575: "no we can just call it a pass release as hardware tested." Cut the entries of 2026-12-21 above as 0.2.4 from the reviewed commit 78e06776, a stable release. That build ran on the operator's Switch in public OpenSmash Quickplay: 12 of 13 pairings to Results; the 13th, a four-player room, ended mid-match after another player stopped responding. No SSC transport fault was found in its log.
+### 2026-12-21 · Rooms in the log: ordinals per pairing, peer tags, the game's sync mismatch
+
+Coordinator Order R577, after the Switch run R574: in a four-player room two peers shared the `more` ordinal, so the log could not say which of them went quiet. Log only; nothing the game sees changes.
+
+- **Ordinals per pairing.** A pairing is over when a relay game socket has closed, none is left and five seconds have passed. The worker then writes the pairing's last totals and the reader starts the next pairing's table on its next packet, so the peers are `p1`… again and `more` is kept for rooms beyond eight.
+- **Tags.** Ordinals no longer say that two pairings met the same peer. A tag does: five hex digits from a mix of a number made at boot and the word the relay already gives SSC for the peer. The number comes from the system's random source, stays in memory and is never stored or written, so a tag says nothing outside its boot. `net room n=… peers=[…]` names the room once a pairing; `net end` carries the peer's tag. Without the number no tag is written.
+- **Sync mismatch.** The game's error -990 follows a flag that one function sets when its two check words for a player slot and frame differ. An inline hook at that instruction keeps the slot and frame of the first one in one atomic word (a compare-exchange, no lock, no allocation, no logging); the worker writes `net sync … words=different`. The words are never read.
+
+### 2026-12-21 · The Online tile after the settings form is closed
+
+Switch boot R581 and Eden report R523-D, present since 0.2.3: after entering a private service, going back to Main, and opening and closing SSC's settings page, the Online tile did nothing until an L3 round trip. Closing the form starts a new form generation, and the Online decision built its key from that generation, so it no longer found the visit that still owned the game's Online session.
+
+A visit that owns native now names the decision's key itself (`NativeProfile::decision_key`); without one the open form's generation names it as before. Every later check is unchanged and runs on that key: selection, readiness, the attached save, the transport's owner, the destination, and the re-admission that R583 showed working on a Switch when the form was not opened. Nothing on Nintendo, in a switch or in the fence is touched. The card names the service again in that state for the same reason.
