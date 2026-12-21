@@ -15,7 +15,7 @@ use core::{
 use std::net::Ipv4Addr;
 
 /// Peers told apart; any further one is counted together as `more`.
-const PEERS: usize = 4;
+const PEERS: usize = 8;
 /// Mirror the 16 slots in retail_udp::State. A port outlives a slot in the boot history.
 const SLOTS: usize = 16;
 const HISTORY_WORDS: usize = (1 << 16) / 64;
@@ -24,7 +24,7 @@ pub const FIRSTS: usize = 16;
 /// The totals line is written at most this often.
 pub const PERIOD_MS: u64 = 5_000;
 
-const PEER_NAMES: [&str; PEERS + 1] = ["p1", "p2", "p3", "p4", "more"];
+const PEER_NAMES: [&str; PEERS + 1] = ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "more"];
 /// The OpenSmash client's rollback port, the lobby's game server ports, its NAT check ports.
 const PORT_NAMES: [&str; 4] = ["rollback", "nex", "nat", "other"];
 const WAS_NAMES: [&str; 2] = ["closed", "never"];
@@ -41,6 +41,14 @@ const PIA_NAMES: [&str; 2] = ["out", "in"];
 const KEPT_NAMES: [&str; 4] = ["busy", "unknown", "registry", "native"];
 /// A bound socket with no arrival for this long gets one line.
 pub const QUIET_MS: u64 = 30_000;
+/// The game's two streams to the matchmaking service, each way: `TAP_NAMES[service * 2 + inward]`.
+const TAP_NAMES: [&str; 4] = ["auth.out", "auth.in", "secure.out", "secure.in"];
+const TAP_LENGTH_NAMES: [&str; 4] = ["auth.out.len", "auth.in.len", "secure.out.len", "secure.in.len"];
+const SERVICE_NAMES: [&str; 2] = ["auth", "secure"];
+const COUNT_NAMES: [&str; 2] = ["seg", "bytes"];
+const END_NAMES: [&str; 2] = ["open", "closed"];
+/// Distinct senders of the game's peer protocol told apart between two totals lines.
+const RECENT: usize = 8;
 
 fn length_class(len: usize) -> usize {
     match len {
@@ -118,6 +126,13 @@ pub struct Arrivals {
     in_len: [[AtomicU64; 5]; PEERS + 1],
     /// Per peer, `PIA_NAMES` order: those of them in the game's own peer protocol.
     pia: [[AtomicU64; 2]; PEERS + 1],
+    /// Senders whose peer-protocol datagrams reached the game since the last totals line.
+    recent: [AtomicU64; RECENT],
+    /// `TAP_NAMES` order, since boot: reads forwarded and their bytes, and reads by length.
+    stream: [[AtomicU64; 2]; 4],
+    stream_len: [[AtomicU64; 5]; 4],
+    /// Per service: streams opened and ended, since boot.
+    stream_ends: [[AtomicU64; 2]; 2],
 }
 
 pub static ARRIVALS: Arrivals = Arrivals::new();
@@ -147,6 +162,27 @@ impl Arrivals {
             out_len: [const { [const { AtomicU64::new(0) }; 5] }; PEERS + 1],
             in_len: [const { [const { AtomicU64::new(0) }; 5] }; PEERS + 1],
             pia: [const { [const { AtomicU64::new(0) }; 2] }; PEERS + 1],
+            recent: [const { AtomicU64::new(0) }; RECENT],
+            stream: [const { [const { AtomicU64::new(0) }; 2] }; 4],
+            stream_len: [const { [const { AtomicU64::new(0) }; 5] }; 4],
+            stream_ends: [const { [const { AtomicU64::new(0) }; 2] }; 2],
+        }
+    }
+
+    /// The matchmaking proxy forwarded one read of `bytes` (`TAP_NAMES` order). Counted
+    /// only: nothing of the stream is read here. Runs on the editor thread.
+    pub fn stream(&self, tap: usize, bytes: usize) {
+        if let (Some(counts), Some(lengths)) = (self.stream.get(tap), self.stream_len.get(tap)) {
+            counts[0].fetch_add(1, Relaxed);
+            counts[1].fetch_add(bytes as u64, Relaxed);
+            lengths[length_class(bytes)].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// One of the game's matchmaking streams was opened (`ended` false) or ended.
+    pub fn stream_end(&self, service: usize, ended: bool) {
+        if let Some(counts) = self.stream_ends.get(service) {
+            counts[usize::from(ended)].fetch_add(1, Relaxed);
         }
     }
 
@@ -235,6 +271,17 @@ impl Arrivals {
         self.in_len[peer][length_class(payload.len())].fetch_add(1, Relaxed);
         if payload.starts_with(&PIA_MAGIC) {
             self.pia[peer][1].fetch_add(1, Relaxed);
+            let address = u64::from(u32::from(from)) + 1;
+            for word in &self.recent {
+                match word.load(Relaxed) {
+                    known if known == address => break,
+                    0 => {
+                        word.store(address, Relaxed);
+                        break;
+                    }
+                    _ => (),
+                }
+            }
         }
     }
 
@@ -262,8 +309,8 @@ impl Arrivals {
         self.kind[kind].fetch_add(1, Relaxed);
         let n = self.first_n.load(Relaxed) as usize;
         if n < FIRSTS {
-            let record = peer | port_class(port) << 3 | was << 5 | kind << 6 | size_class(payload.len()) << 9
-                | usize::from(version) << 11;
+            let record = peer | port_class(port) << 4 | was << 6 | kind << 7 | size_class(payload.len()) << 10
+                | usize::from(version) << 12;
             self.firsts[n].store(record as u32, Relaxed);
             self.first_n.store(n as u32 + 1, Relaxed);
         }
@@ -324,6 +371,25 @@ impl Arrivals {
             shown.refused = refused;
             shown.sockets_next_ms = now_ms + PERIOD_MS;
         }
+        let stream: [[u64; 2]; 4] = core::array::from_fn(|tap| snapshot(&self.stream[tap]));
+        let ends: [[u64; 2]; 2] = core::array::from_fn(|service| snapshot(&self.stream_ends[service]));
+        if (stream != shown.stream || ends != shown.stream_ends) && now_ms >= shown.stream_next_ms {
+            let mut out = Line::new();
+            let _ = out.write_str("net stream");
+            for (name, counts) in SERVICE_NAMES.iter().zip(&ends) {
+                moved(&mut out, name, &END_NAMES, counts, &[0; 2]);
+            }
+            for (name, counts) in TAP_NAMES.iter().zip(&stream) {
+                moved(&mut out, name, &COUNT_NAMES, counts, &[0; 2]);
+            }
+            for (name, counts) in TAP_LENGTH_NAMES.iter().zip(&self.stream_len) {
+                moved(&mut out, name, &LENGTH_NAMES, &snapshot(counts), &[0; 5]);
+            }
+            line(out.text());
+            shown.stream = stream;
+            shown.stream_ends = ends;
+            shown.stream_next_ms = now_ms + PERIOD_MS;
+        }
         // Copy before the first visit line. SD writes can straddle an entire
         // reset. The next worker pass takes a fresh sample on any overlap.
         let seq = self.seq.load(Acquire);
@@ -354,6 +420,9 @@ impl Arrivals {
                 sockets_next_ms: shown.sockets_next_ms,
                 refused: shown.refused,
                 held: shown.held,
+                stream: shown.stream,
+                stream_ends: shown.stream_ends,
+                stream_next_ms: shown.stream_next_ms,
                 ..Shown::default()
             };
         }
@@ -365,14 +434,14 @@ impl Arrivals {
                 out,
                 "net unbound n={} peer={} port={} was={} kind={} size={}",
                 shown.firsts,
-                PEER_NAMES[(record & 7).min(PEERS)],
-                PORT_NAMES[record >> 3 & 3],
-                WAS_NAMES[record >> 5 & 1],
-                KIND_NAMES[(record >> 6 & 7).min(4)],
-                SIZE_NAMES[record >> 9 & 3],
+                PEER_NAMES[(record & 15).min(PEERS)],
+                PORT_NAMES[record >> 4 & 3],
+                WAS_NAMES[record >> 6 & 1],
+                KIND_NAMES[(record >> 7 & 7).min(4)],
+                SIZE_NAMES[record >> 10 & 3],
             );
-            if record >> 6 & 7 == 0 {
-                let _ = write!(out, " version={}", record >> 11 & 255);
+            if record >> 7 & 7 == 0 {
+                let _ = write!(out, " version={}", record >> 12 & 255);
             }
             line(out.text());
         }
@@ -396,6 +465,12 @@ impl Arrivals {
         moved(&mut out, "kind", &KIND_NAMES, &kind, &zero);
         if kind[0] != 0 {
             let _ = write!(out, " here.version={version}");
+        }
+        // How many senders' peer-protocol datagrams reached the game since the last
+        // totals line: the match peers of this search, whatever their ordinals.
+        let matched = self.recent.iter().filter(|word| word.swap(0, Relaxed) != 0).count();
+        if matched != 0 {
+            let _ = write!(out, " match={matched}");
         }
         line(out.text());
         // Sizes give evidence about traffic during a stall. They do not decode frame data.
@@ -430,6 +505,9 @@ pub struct Shown {
     refused: [u64; 4],
     held: [Held; SLOTS],
     lengths: [[[u64; 5]; 2]; PEERS + 1],
+    stream: [[u64; 2]; 4],
+    stream_ends: [[u64; 2]; 2],
+    stream_next_ms: u64,
 }
 
 #[derive(Clone, Copy, Default)]

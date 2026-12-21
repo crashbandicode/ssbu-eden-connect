@@ -633,7 +633,7 @@ fn sent_and_delivered_datagrams_are_counted_by_length_per_peer_and_a_quiet_socke
     let lines = all_arrival_lines(&a, &mut shown, 1_000);
     assert_eq!(lines, [
         "net sock open=1 native=0 bound=1 implicit=0 closed=0 live=1 bind_port[other=1] close.kept[registry=1]",
-        "net arrivals peers=1 out[p1=2] in[p1=3]",
+        "net arrivals peers=1 out[p1=2] in[p1=3] match=1",
         "net sizes peer=p1 out[64=1,256=1] in[32=1,256=1,more=1] pia[out=2,in=2]",
     ]);
     for line in &lines {
@@ -649,7 +649,7 @@ fn sent_and_delivered_datagrams_are_counted_by_length_per_peer_and_a_quiet_socke
     a.arrival(peer, 40_123, &frame);
     a.delivery(peer, &frame, crate::outbox::Offer::Delivered);
     assert_eq!(all_arrival_lines(&a, &mut shown, 100_000), [
-        "net arrivals peers=1 out[p1=2] in[p1=4]",
+        "net arrivals peers=1 out[p1=2] in[p1=4] match=1",
         "net sizes peer=p1 out[64=1,256=1] in[32=1,256=2,more=1] pia[out=2,in=3]",
     ]);
     assert_eq!(all_arrival_lines(&a, &mut shown, 100_000 + arrivals::QUIET_MS), ["net sock quiet port=other quiet_s=30 live=1"]);
@@ -709,7 +709,7 @@ fn two_peers_sending_to_a_port_no_socket_holds_are_told_apart_by_ordinal_and_por
 fn a_closed_port_is_named_and_only_the_first_arrivals_of_a_visit_get_a_line_each() {
     let arrivals = arrivals::Arrivals::new();
     let mut shown = arrivals::Shown::default();
-    let peers: Vec<_> = (1..=6).map(|last| std::net::Ipv4Addr::new(10, 13, 0, last)).collect();
+    let peers: Vec<_> = (1..=10).map(|last| std::net::Ipv4Addr::new(10, 13, 0, last)).collect();
     arrivals.begin();
     arrivals.opened(true);
     arrivals.bound(0, 49_200, true);
@@ -727,17 +727,17 @@ fn a_closed_port_is_named_and_only_the_first_arrivals_of_a_visit_get_a_line_each
     assert_eq!(lines.len(), 1 + arrivals::FIRSTS + 1);
     assert_eq!(lines[0], "net sock open=2 native=0 bound=0 implicit=1 closed=2 live=0 bind_port[other=1] close_port[other=1]");
     assert_eq!(lines[1], "net unbound n=1 peer=p1 port=other was=closed kind=other size=more");
-    assert_eq!(lines[5], "net unbound n=5 peer=more port=other was=closed kind=other size=more");
+    assert_eq!(lines[9], "net unbound n=9 peer=more port=other was=closed kind=other size=more");
     assert_eq!(
         lines[17],
-        "net arrivals peers=5+ in[p1=5,p2=4,p3=4,p4=4,more=8] unbound[p1=5,p2=4,p3=4,p4=4,more=8] port[nex=1,other=24] was[closed=24,never=1] kind[empty=1,other=24]",
+        "net arrivals peers=9+ in[p1=5,p2=4,p3=4,p4=4,p5=4,p6=4,p7=4,p8=4,more=8] unbound[p1=5,p2=4,p3=4,p4=4,p5=4,p6=4,p7=4,p8=4,more=8] port[nex=1,other=40] was[closed=40,never=1] kind[empty=1,other=40]",
     );
     // The same port bound again is live: its arrivals are delivered, not listed.
     arrivals.bound(0, 49_200, false);
     arrivals.arrival(peers[0], 49_200, &[1]);
     assert_eq!(arrival_lines(&arrivals, &mut shown, 20_000), [
         "net sock open=2 native=0 bound=1 implicit=1 closed=2 live=1 bind_port[other=2] close_port[other=1]",
-        "net arrivals peers=5+ in[p1=6,p2=4,p3=4,p4=4,more=8] unbound[p1=5,p2=4,p3=4,p4=4,more=8] port[nex=1,other=24] was[closed=24,never=1] kind[empty=1,other=24]",
+        "net arrivals peers=9+ in[p1=6,p2=4,p3=4,p4=4,p5=4,p6=4,p7=4,p8=4,more=8] unbound[p1=5,p2=4,p3=4,p4=4,p5=4,p6=4,p7=4,p8=4,more=8] port[nex=1,other=40] was[closed=40,never=1] kind[empty=1,other=40]",
     ]);
     // The next visit counts from nothing and lists its own first arrivals; the port stays known.
     arrivals.begin();
@@ -874,7 +874,7 @@ fn only_successful_loopback_delivery_adds_inbound_sizes() {
     assert!(all_arrival_lines(&a, &mut shown, next).is_empty());
     a.delivery(peer, &bytes, Offer::from_loopback_write(Ok(10), 10));
     assert_eq!(all_arrival_lines(&a, &mut shown, next + 1), [
-        "net arrivals peers=1 in[p1=1]",
+        "net arrivals peers=1 in[p1=1] match=1",
         "net sizes peer=p1 in[32=1] pia[in=1]",
     ]);
     assert!(all_arrival_lines(&a, &mut shown, next + 1 + arrivals::PERIOD_MS).is_empty());
@@ -902,4 +902,43 @@ fn quiet_timer_belongs_to_the_bind_even_when_slot_and_port_are_reused() {
     assert_eq!(all_arrival_lines(&a, &mut shown, 3 * arrivals::QUIET_MS), [
         "net sock quiet port=rollback quiet_s=30 live=1",
     ]);
+}
+
+#[test]
+fn stream_reads_are_counted_by_service_and_length_and_match_peers_are_counted_per_totals_line() {
+    use crate::outbox::Offer;
+    let a = arrivals::Arrivals::new();
+    let mut shown = arrivals::Shown::default();
+    a.stream_end(1, false);
+    a.stream(2, 40);
+    a.stream(2, 300);
+    a.stream(3, 1_000);
+    // A stream that is not counted adds nothing.
+    a.stream(usize::MAX, 5);
+    assert_eq!(all_arrival_lines(&a, &mut shown, 1_000), [
+        "net stream secure[open=1] secure.out[seg=2,bytes=340] secure.in[seg=1,bytes=1000] secure.out.len[64=1,more=1] secure.in.len[more=1]",
+    ]);
+    a.stream_end(1, true);
+    assert!(all_arrival_lines(&a, &mut shown, 2_000).is_empty());
+    assert_eq!(all_arrival_lines(&a, &mut shown, 1_000 + arrivals::PERIOD_MS), [
+        "net stream secure[open=1,closed=1] secure.out[seg=2,bytes=340] secure.in[seg=1,bytes=1000] secure.out.len[64=1,more=1] secure.in.len[more=1]",
+    ]);
+    // Three peers' datagrams reach the game, then only one of them: the line says how many.
+    let pia = [0x32, 0xAB, 0x98, 0x64, 0, 0];
+    a.begin();
+    a.bound(0, 40_123, false);
+    let peers: Vec<_> = (1..=3).map(|last| std::net::Ipv4Addr::new(10, 13, 0, last)).collect();
+    for peer in &peers {
+        a.arrival(*peer, 40_123, &pia);
+        a.delivery(*peer, &pia, Offer::from_loopback_write(Ok(6), 6));
+        a.delivery(*peer, &pia, Offer::from_loopback_write(Ok(6), 6));
+    }
+    let lines = all_arrival_lines(&a, &mut shown, 20_000);
+    assert!(lines.iter().any(|line| line == "net arrivals peers=3 in[p1=1,p2=1,p3=1] match=3"), "{lines:?}");
+    a.delivery(peers[1], &pia, Offer::from_loopback_write(Ok(6), 6));
+    let lines = all_arrival_lines(&a, &mut shown, 30_000);
+    assert_eq!(lines[0], "net arrivals peers=3 in[p1=1,p2=1,p3=1] match=1");
+    for line in &lines {
+        assert!(!line.contains("10.13") && !line.contains("40123"), "{line}");
+    }
 }

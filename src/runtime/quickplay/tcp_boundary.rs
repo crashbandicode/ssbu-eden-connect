@@ -368,7 +368,7 @@ impl<B: NexBackend> TcpForward<B> {
                     backend.close(service);
                     break;
                 }
-                self.channels[key] = Some(Channel::new(guest, upstream));
+                self.channels[key] = Some(Channel::new(guest, upstream).counted(key));
             }
             break;
         }
@@ -507,6 +507,8 @@ struct Channel {
     upstream: Arc<TcpStream>,
     outbound: Pipe,
     inbound: Pipe,
+    /// The service whose reads are counted for events.log (coordinator Order R545).
+    counted: Option<usize>,
 }
 
 impl Channel {
@@ -516,7 +518,17 @@ impl Channel {
             upstream,
             outbound: Pipe::new(),
             inbound: Pipe::new(),
+            counted: None,
         }
+    }
+
+    /// Count this stream's forwarded reads by size and its end. Nothing of it is read.
+    fn counted(mut self, service: usize) -> Self {
+        self.counted = Some(service);
+        self.outbound.tap = service * 2;
+        self.inbound.tap = service * 2 + 1;
+        crate::net_state::ARRIVALS.stream_end(service, false);
+        self
     }
 
     fn pump<P>(&mut self, check: &mut impl FnMut() -> io::Result<P>) -> io::Result<bool> {
@@ -528,6 +540,9 @@ impl Channel {
 
 impl Drop for Channel {
     fn drop(&mut self) {
+        if let Some(service) = self.counted {
+            crate::net_state::ARRIVALS.stream_end(service, true);
+        }
         let _ = self.upstream.shutdown(Shutdown::Both);
     }
 }
@@ -537,6 +552,8 @@ struct Pipe {
     start: usize,
     end: usize,
     eof: bool,
+    /// Which counter this direction adds to; `usize::MAX`: none.
+    tap: usize,
 }
 
 impl Pipe {
@@ -546,6 +563,7 @@ impl Pipe {
             start: 0,
             end: 0,
             eof: false,
+            tap: usize::MAX,
         }
     }
 
@@ -570,6 +588,7 @@ impl Pipe {
                 Ok(count) => {
                     self.start = 0;
                     self.end = count;
+                    crate::net_state::ARRIVALS.stream(self.tap, count);
                 }
                 Err(err) if retryable(&err) => return Ok(true),
                 Err(err) => return Err(err),
