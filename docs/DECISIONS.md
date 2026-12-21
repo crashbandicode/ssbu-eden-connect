@@ -115,3 +115,7 @@ Coordinator Ruling 508, after a Switch-hosted Eden room with an Android Eden gue
 ## 2026-12-20 · 0.2.3: networking record, no address rules off Nintendo, Eden-room host routing
 
 Operator order, 2026-12-20 (relayed as Ruling 522, "Please cut the releases if we haven't already"): cut the three entries above (Rulings 501, 502 and 508) as 0.2.3 from the reviewed commit d77e2cc6. That build ran on the operator's Switch as host of an Eden room to Results against Android and Linux guests over WAN, and from the operator's phone on cellular data. Released as a pre-release; the fence toward Nintendo is unchanged.
+
+## 2026-12-21 · The log tells senders and unbound ports apart
+
+Coordinator Ruling 531 (operator's standing order to root-cause the Quickplay failures). A public Quickplay pairing stayed at Ready while `in.drop[no_slot]` rose about 8 a second; a private-code match that worked showed 4 a second and then a burst. The counters could not say how many peers sent or for which port. `events.log` now has `net sock`, `net unbound` (the first 16 per visit) and `net arrivals` (see OPERATING-NOTES). A peer appears as an ordinal and a port as a class; the address and the port number stay in memory only. The game's socket hooks and the lease reader add to atomics; the room worker writes the lines. No send, delivery or refusal changes. Not included: whether the Switch is the session's host or joiner, which only the NEX stream says and SSC does not parse.
