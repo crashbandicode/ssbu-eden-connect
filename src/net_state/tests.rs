@@ -1372,8 +1372,7 @@ fn peer_ordinals_start_afresh_at_each_pairing_and_the_room_is_named_once_with_st
         meet(n, 40_000);
     }
     assert_eq!(room_lines(&a, &mut shown, 1_000), ["net arrivals peers=3 out[p1=1,p2=1,p3=1] in[p1=1,p2=1,p3=1] match=3"]);
-    // Nothing asked for a new table: the reader's check changes nothing mid-pairing.
-    a.pairing();
+    // The same table stays active mid-pairing.
     a.tick(2_000);
     a.sent(peer(2), &pia);
     a.closed(0, 40_000);
@@ -1395,8 +1394,7 @@ fn peer_ordinals_start_afresh_at_each_pairing_and_the_room_is_named_once_with_st
         format!("net room n=3 peers=[{}]", tags.join(",")),
     ]);
     assert!(room_lines(&a, &mut shown, 2_000 + 3 * arrivals::END_QUIET_MS).is_empty());
-    // The reader starts the next table. A new peer is p1; one met before has its tag again.
-    a.pairing();
+    // The worker already switched tables. A new peer is p1; one met before has its tag again.
     a.bound(0, 40_001, false);
     a.tick(30_000);
     meet(9, 40_001);
@@ -1435,6 +1433,45 @@ fn peer_ordinals_start_afresh_at_each_pairing_and_the_room_is_named_once_with_st
 }
 
 #[test]
+fn the_first_outbound_packet_survives_a_room_report_and_the_next_relay_read() {
+    let a = arrivals::Arrivals::new();
+    let mut shown = arrivals::Shown::default();
+    shown.salt(7);
+    let pia = [0x32, 0xab, 0x98, 0x64, 0, 0];
+    let old = std::net::Ipv4Addr::LOCALHOST;
+    let next = std::net::Ipv4Addr::from(2u32);
+    a.begin();
+    a.bound(0, 40_000, false);
+    a.tick(1_000);
+    a.arrival(old, 40_000, &pia);
+    a.delivery(old, &pia, crate::outbox::Offer::Delivered);
+    a.closed(0, 40_000);
+    room_lines(&a, &mut shown, 1_000);
+    // On the room worker the report returns, then the editor can send
+    // before the lease thread sees any reply. That first send must survive.
+    assert!(room_lines(&a, &mut shown, 1_000 + arrivals::END_QUIET_MS)
+        .iter().any(|line| line.starts_with("net room ")));
+    a.bound(0, 40_001, false);
+    a.tick(7_000);
+    a.sent(next, &pia);
+    a.arrival(next, 40_001, &pia);
+    assert_eq!(room_lines(&a, &mut shown, 20_000), ["net arrivals peers=1 out[p1=1] in[p1=1]"]);
+    // The opposite order: the lease reader can run inside an SD append.
+    // Its new arrival must survive the rest of the old report.
+    a.tick(21_000);
+    a.delivery(next, &pia, crate::outbox::Offer::Delivered);
+    a.closed(0, 40_001);
+    room_lines(&a, &mut shown, 21_000);
+    a.report(&mut shown, 21_000 + arrivals::END_QUIET_MS, |line| {
+        if line.starts_with("net room ") {
+            a.bound(0, 40_002, false);
+            a.arrival(old, 40_002, &pia);
+        }
+    });
+    assert_eq!(room_lines(&a, &mut shown, 30_000), ["net arrivals peers=1 in[p1=1]"]);
+}
+
+#[test]
 fn in_a_room_of_more_than_two_a_peer_that_goes_quiet_gets_its_own_line_while_the_others_go_on() {
     use crate::outbox::Offer;
     let a = arrivals::Arrivals::new();
@@ -1466,7 +1503,6 @@ fn in_a_room_of_more_than_two_a_peer_that_goes_quiet_gets_its_own_line_while_the
         }
     }
     // The socket is still open: no room line and no new table yet.
-    a.pairing();
     a.tick(9_000);
     a.sent(peer(2), &pia);
     let lines = room_lines(&a, &mut shown, 9_000 + arrivals::PERIOD_MS);

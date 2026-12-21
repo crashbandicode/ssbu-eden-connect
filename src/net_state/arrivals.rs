@@ -10,13 +10,13 @@
 //! classes, counts and the rollback message version.
 //!
 //! Ordinals belong to one pairing (coordinator Order R577). When every relay game socket
-//! has closed and stayed closed, the room worker names the room and asks for a fresh peer
-//! table; the lease reader, the table's one resetter, starts it. A peer's tag is a salted
+//! has closed and stayed closed, the room worker switches tables before writing the old
+//! room. The next sender or receiver gets the first ordinal. A peer's tag is a salted
 //! hash of the address the relay gave it: equal for the same address in one boot.
 use super::journal::{moved, Line};
 use core::{
     fmt::Write,
-    sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::{Acquire, Relaxed, Release}},
+    sync::atomic::{fence, AtomicU32, AtomicU64, AtomicU8, Ordering::{AcqRel, Acquire, Relaxed, Release}},
 };
 use std::net::Ipv4Addr;
 
@@ -160,24 +160,71 @@ fn size_class(len: usize) -> usize {
     }
 }
 
-pub struct Arrivals {
-    /// One writer (the lease reader), odd while resetting or recording an arrival.
-    seq: AtomicU64,
-    /// Counts one relay visit; `begin` starts the next.
-    epoch: AtomicU32,
-    /// Counts the pairings of a visit: each has its own peer table.
-    pairing: AtomicU32,
-    /// The room worker asks the reader for the next pairing's table.
-    restart: AtomicBool,
+// Only the small table shared with the lease reader is doubled. The editor
+// and the log run on the same room worker, so its own totals need no spare.
+struct PeerTable {
     peers: [AtomicU64; PEERS],
     seen: [AtomicU64; PEERS + 1],
-    /// Game datagrams handed to the relay for each peer.
-    out: [AtomicU64; PEERS + 1],
     unbound: [AtomicU64; PEERS + 1],
     port: [AtomicU64; 4],
     was: [AtomicU64; 2],
     kind: [AtomicU64; 5],
     here_version: AtomicU8,
+}
+
+impl PeerTable {
+    const fn new() -> Self {
+        Self {
+            peers: [const { AtomicU64::new(0) }; PEERS],
+            seen: [const { AtomicU64::new(0) }; PEERS + 1],
+            unbound: [const { AtomicU64::new(0) }; PEERS + 1],
+            port: [const { AtomicU64::new(0) }; 4],
+            was: [const { AtomicU64::new(0) }; 2],
+            kind: [const { AtomicU64::new(0) }; 5],
+            here_version: AtomicU8::new(0),
+        }
+    }
+
+    fn clear(&self) {
+        for word in self.peers.iter().chain(&self.seen).chain(&self.unbound)
+            .chain(&self.port).chain(&self.was).chain(&self.kind)
+        {
+            word.store(0, Relaxed);
+        }
+        self.here_version.store(0, Relaxed);
+    }
+
+    fn peer(&self, address: u32) -> usize {
+        // Reserve zero for an empty slot without treating a sender as overflow.
+        let address = u64::from(address) + 1;
+        for (index, word) in self.peers.iter().enumerate() {
+            match word.load(Relaxed) {
+                known if known == address => return index,
+                // The reader and the editor thread can both meet a new peer.
+                0 => match word.compare_exchange(0, address, Relaxed, Relaxed) {
+                    Ok(_) => return index,
+                    Err(other) if other == address => return index,
+                    Err(_) => (),
+                },
+                _ => (),
+            }
+        }
+        PEERS
+    }
+}
+
+// Bit 0 selects the table. Bit 1 is set for the duration of a lease update.
+// Every completed update advances the sequence by four.
+const TABLE: u64 = 1;
+const UPDATING: u64 = 2;
+
+pub struct Arrivals {
+    tables: [PeerTable; 2],
+    seq: AtomicU64,
+    /// Counts one relay visit; `begin` starts the next.
+    epoch: AtomicU32,
+    /// Game datagrams handed to the relay for each peer.
+    out: [AtomicU64; PEERS + 1],
     firsts: [AtomicU32; FIRSTS],
     first_n: AtomicU32,
     /// Zero or a bind sequence with its port in the low 16 bits. Keep them in
@@ -228,16 +275,8 @@ impl Arrivals {
         Self {
             seq: AtomicU64::new(0),
             epoch: AtomicU32::new(0),
-            pairing: AtomicU32::new(0),
-            restart: AtomicBool::new(false),
-            peers: [const { AtomicU64::new(0) }; PEERS],
-            seen: [const { AtomicU64::new(0) }; PEERS + 1],
+            tables: [const { PeerTable::new() }; 2],
             out: [const { AtomicU64::new(0) }; PEERS + 1],
-            unbound: [const { AtomicU64::new(0) }; PEERS + 1],
-            port: [const { AtomicU64::new(0) }; 4],
-            was: [const { AtomicU64::new(0) }; 2],
-            kind: [const { AtomicU64::new(0) }; 5],
-            here_version: AtomicU8::new(0),
             firsts: [const { AtomicU32::new(0) }; FIRSTS],
             first_n: AtomicU32::new(0),
             live: [const { AtomicU64::new(0) }; SLOTS],
@@ -339,54 +378,33 @@ impl Arrivals {
     /// Only the lease reader resets the visit and records inbound datagrams.
     /// The editor records sends and deliveries after admission and stops before
     /// the next lease. The room worker rejects a sample that spans a visit reset.
-    fn update(&self, write: impl FnOnce()) {
-        let seq = self.seq.load(Relaxed);
-        self.seq.store(seq.wrapping_add(1), Relaxed);
-        fence(Release);
-        write();
-        self.seq.store(seq.wrapping_add(2), Release);
+    fn update(&self, write: impl FnOnce(&PeerTable)) {
+        let seq = self.seq.fetch_add(UPDATING, AcqRel);
+        write(&self.tables[(seq & TABLE) as usize]);
+        self.seq.fetch_add(UPDATING, Release);
     }
 
     /// A relay visit's reader starts: its peers and counts are its own.
     pub fn begin(&self) {
-        self.update(|| {
+        self.update(|table| {
             self.epoch.fetch_add(1, Relaxed);
-            self.restart.store(false, Relaxed);
             self.now.store(0, Relaxed);
             self.end_at.store(0, Relaxed);
             for stamp in &self.stream_at {
                 stamp.store(0, Relaxed);
             }
-            self.clear_peers();
-            for count in self.port.iter().chain(&self.was).chain(&self.kind) {
-                count.store(0, Relaxed);
-            }
-            self.here_version.store(0, Relaxed);
+            table.clear();
+            self.clear_editor_counts();
             self.first_n.store(0, Relaxed);
         });
     }
 
-    /// The peer table and everything counted per peer.
-    fn clear_peers(&self) {
-        for word in self.peers.iter().chain(&self.recent) {
-            word.store(0, Relaxed);
-        }
-        for count in self.seen.iter().chain(&self.out).chain(&self.unbound)
+    fn clear_editor_counts(&self) {
+        for count in self.recent.iter().chain(&self.out)
             .chain(self.out_len.iter().flatten()).chain(self.in_len.iter().flatten()).chain(self.pia.iter().flatten())
             .chain(self.over.iter().flatten()).chain(self.fault.iter().flatten()).chain(self.last.iter().flatten())
         {
             count.store(0, Relaxed);
-        }
-    }
-
-    /// The visit's reader, on every relay packet: when the room worker has closed a
-    /// pairing, the next one's peers count from `p1` again. One load otherwise.
-    pub fn pairing(&self) {
-        if self.restart.load(Relaxed) && self.restart.swap(false, Relaxed) {
-            self.update(|| {
-                self.pairing.fetch_add(1, Relaxed);
-                self.clear_peers();
-            });
         }
     }
 
@@ -464,12 +482,12 @@ impl Arrivals {
 
     /// One datagram the relay handed over for this seat. Runs on the visit's reader only.
     pub fn arrival(&self, from: Ipv4Addr, port: u16, payload: &[u8]) {
-        self.update(|| self.record(from, port, payload));
+        self.update(|table| self.record(table, from, port, payload));
     }
 
-    fn record(&self, from: Ipv4Addr, port: u16, payload: &[u8]) {
-        let peer = self.peer(u32::from(from));
-        self.seen[peer].fetch_add(1, Relaxed);
+    fn record(&self, table: &PeerTable, from: Ipv4Addr, port: u16, payload: &[u8]) {
+        let peer = table.peer(u32::from(from));
+        table.seen[peer].fetch_add(1, Relaxed);
         if let Some(slot) = self.live.iter().position(|entry| entry.load(Relaxed) as u16 == port).filter(|_| port != 0) {
             self.slot_in[slot].fetch_add(1, Relaxed);
             return;
@@ -478,12 +496,12 @@ impl Arrivals {
         let was = usize::from(self.history[usize::from(port) / 64].load(Relaxed) & bit == 0);
         let (kind, version) = kind(port, payload);
         if kind == 0 {
-            self.here_version.store(version, Relaxed);
+            table.here_version.store(version, Relaxed);
         }
-        self.unbound[peer].fetch_add(1, Relaxed);
-        self.port[port_class(port)].fetch_add(1, Relaxed);
-        self.was[was].fetch_add(1, Relaxed);
-        self.kind[kind].fetch_add(1, Relaxed);
+        table.unbound[peer].fetch_add(1, Relaxed);
+        table.port[port_class(port)].fetch_add(1, Relaxed);
+        table.was[was].fetch_add(1, Relaxed);
+        table.kind[kind].fetch_add(1, Relaxed);
         let n = self.first_n.load(Relaxed) as usize;
         if n < FIRSTS {
             let record = peer | port_class(port) << 4 | was << 6 | kind << 7 | size_class(payload.len()) << 10
@@ -494,21 +512,7 @@ impl Arrivals {
     }
 
     fn peer(&self, address: u32) -> usize {
-        // Reserve zero for an empty slot without treating a sender as overflow.
-        let address = u64::from(address) + 1;
-        for (index, word) in self.peers.iter().enumerate() {
-            match word.load(Relaxed) {
-                known if known == address => return index,
-                // The reader and the editor thread can both meet a new peer.
-                0 => match word.compare_exchange(0, address, Relaxed, Relaxed) {
-                    Ok(_) => return index,
-                    Err(other) if other == address => return index,
-                    Err(_) => (),
-                },
-                _ => (),
-            }
-        }
-        PEERS
+        self.tables[(self.seq.load(Acquire) & TABLE) as usize].peer(address)
     }
 
     /// Called from the room worker; `line` gets each new line. The two halves keep their
@@ -605,21 +609,21 @@ impl Arrivals {
         // Copy before the first visit line. SD writes can straddle an entire
         // reset. The next worker pass takes a fresh sample on any overlap.
         let seq = self.seq.load(Acquire);
-        if seq & 1 != 0 {
+        if seq & UPDATING != 0 {
             return;
         }
         let epoch = self.epoch.load(Relaxed);
-        let pairing = self.pairing.load(Relaxed);
-        let addresses = snapshot(&self.peers);
+        let table = &self.tables[(seq & TABLE) as usize];
+        let addresses = snapshot(&table.peers);
         let first_n = (self.first_n.load(Relaxed) as usize).min(FIRSTS);
         let firsts: [u32; FIRSTS] = core::array::from_fn(|i| self.firsts[i].load(Relaxed));
-        let seen = snapshot(&self.seen);
+        let seen = snapshot(&table.seen);
         let out_to = snapshot(&self.out);
-        let unbound = snapshot(&self.unbound);
-        let port = snapshot(&self.port);
-        let was = snapshot(&self.was);
-        let kind = snapshot(&self.kind);
-        let version = self.here_version.load(Relaxed);
+        let unbound = snapshot(&table.unbound);
+        let port = snapshot(&table.port);
+        let was = snapshot(&table.was);
+        let kind = snapshot(&table.kind);
+        let version = table.here_version.load(Relaxed);
         let lengths: [[[u64; 9]; 2]; PEERS + 1] =
             core::array::from_fn(|peer| [snapshot(&self.out_len[peer]), snapshot(&self.in_len[peer])]);
         let pia: [[u64; 2]; PEERS + 1] = core::array::from_fn(|peer| snapshot(&self.pia[peer]));
@@ -637,23 +641,24 @@ impl Arrivals {
             // field: a whole default value would be a second copy on this frame.
             shown.epoch = epoch;
             shown.firsts = 0;
-            shown.next_ms = 0;
-            shown.totals = [[0; PEERS + 1]; 3];
-            shown.lengths = [[[0; 9]; 2]; PEERS + 1];
-            shown.extras = [[[0; 2]; 2]; PEERS + 1];
-            shown.ended = [Ended::default(); PEERS + 1];
+            shown.reset_pairing();
             shown.end_at = 0;
-            shown.pairing = pairing;
             shown.closed_ms = None;
         }
-        if pairing != shown.pairing {
-            // The reader started the next pairing's table: its peers count from nothing.
-            shown.pairing = pairing;
-            shown.next_ms = 0;
-            shown.totals = [[0; PEERS + 1]; 3];
-            shown.lengths = [[[0; 9]; 2]; PEERS + 1];
-            shown.extras = [[[0; 2]; 2]; PEERS + 1];
-            shown.ended = [Ended::default(); PEERS + 1];
+        // Switch before writing any lines. An overlapping lease update (even
+        // one that already finished) or a visit change defers this to a later
+        // pass. Neither thread waits. A PONG never resets the editor's sends.
+        let over = end_at == shown.end_at
+            && shown.closed_ms.is_some_and(|at| now_ms >= at.saturating_add(END_QUIET_MS))
+            && self.live.iter().all(|entry| entry.load(Relaxed) == 0);
+        if over {
+            self.tables[((seq ^ TABLE) & TABLE) as usize].clear();
+            if self.end_at.load(Relaxed) != end_at || self.live.iter().any(|entry| entry.load(Relaxed) != 0)
+                || self.seq.compare_exchange(seq, seq ^ TABLE, AcqRel, Relaxed).is_err()
+            {
+                return;
+            }
+            shown.closed_ms = None;
         }
         // How a pairing ended: which side went quiet first and what the stream did last. One
         // line for each peer whose peer-protocol datagrams reached the game since its last
@@ -719,13 +724,6 @@ impl Arrivals {
             }
             line(out.text());
         }
-        // A pairing is over when no relay game socket is left and none has closed for
-        // `END_QUIET_MS`: its last totals are written whatever the period, then its room.
-        let over = shown.closed_ms.is_some_and(|at| now_ms >= at.saturating_add(END_QUIET_MS))
-            && self.live.iter().all(|entry| entry.load(Relaxed) == 0);
-        if over {
-            shown.closed_ms = None;
-        }
         let totals = [seen, out_to, unbound];
         // Delivery can succeed on a later pass without another arrival.
         let same = totals == shown.totals && lengths == shown.lengths && extras == shown.extras;
@@ -734,7 +732,8 @@ impl Arrivals {
         }
         if over {
             self.room(shown, &addresses, &pia, line);
-            self.restart.store(true, Relaxed);
+            self.clear_editor_counts();
+            shown.reset_pairing();
         }
     }
 
@@ -833,7 +832,6 @@ pub struct Shown {
     stream_next_ms: u64,
     drops: [[[u64; 5]; DROP_KINDS]; 2],
     drops_next_ms: u64,
-    pairing: u32,
     /// When a relay game socket last closed in this pairing.
     closed_ms: Option<u64>,
     /// Made once a boot from the system's random source; never stored or written.
@@ -841,6 +839,14 @@ pub struct Shown {
 }
 
 impl Shown {
+    fn reset_pairing(&mut self) {
+        self.next_ms = 0;
+        self.totals = [[0; PEERS + 1]; 3];
+        self.lengths = [[[0; 9]; 2]; PEERS + 1];
+        self.extras = [[[0; 2]; 2]; PEERS + 1];
+        self.ended = [Ended::default(); PEERS + 1];
+    }
+
     pub fn salted(&self) -> bool {
         self.salt.is_some()
     }
@@ -872,4 +878,28 @@ struct Held {
     count: u64,
     since_ms: u64,
     said: bool,
+}
+
+#[test]
+fn a_lease_update_in_progress_defers_the_room_rotation() {
+    let a = Arrivals::new();
+    let mut shown = Shown::default();
+    shown.salt(7);
+    let peer = Ipv4Addr::LOCALHOST;
+    a.begin();
+    a.tick(1_000);
+    a.bound(0, 40_000, false);
+    a.arrival(peer, 40_000, &PIA_MAGIC);
+    a.delivery(peer, &PIA_MAGIC, crate::outbox::Offer::Delivered);
+    a.closed(0, 40_000);
+    a.report(&mut shown, 1_000, |_| {});
+    let end = 1_000 + END_QUIET_MS;
+    a.update(|table| {
+        a.report(&mut shown, end, |line| assert!(!line.starts_with("net room ")));
+        a.record(table, peer, 40_000, &PIA_MAGIC);
+    });
+    let mut lines = Vec::new();
+    a.report(&mut shown, end + 1, |line| lines.push(line.to_owned()));
+    assert!(lines.iter().any(|line| line.starts_with("net arrivals peers=1 in[p1=2]")));
+    assert_eq!(lines.iter().filter(|line| line.starts_with("net room n=1 ")).count(), 1);
 }
