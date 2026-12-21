@@ -101,7 +101,9 @@ pub(super) const END_QUIET_MS: u64 = 5_000;
 const AGO_NAMES: [&str; 6] = ["250", "1000", "2000", "5000", "more", "never"];
 
 fn ago(end_ms: u64, stamp_ms: u64) -> &'static str {
-    AGO_NAMES[match (stamp_ms, end_ms.saturating_sub(stamp_ms)) {
+    // A stream can still move between a peer going quiet and the worker reporting it.
+    if stamp_ms > end_ms { return "after"; }
+    AGO_NAMES[match (stamp_ms, end_ms - stamp_ms) {
         (0, _) => 5,
         (_, 0..=250) => 0,
         (_, 251..=1000) => 1,
@@ -195,8 +197,7 @@ pub struct Arrivals {
     last: [[AtomicU64; 2]; PEERS + 1],
     /// `TAP_NAMES` order: when a stream read was last forwarded.
     stream_at: [AtomicU64; 4],
-    /// Closes of a bound socket since boot, and the editor's clock at the newest.
-    ends: AtomicU64,
+    /// Latest bound close in this visit, sampled at editor-pass resolution.
     end_at: AtomicU64,
     /// Per peer, `PIA_NAMES` order: those of them in the game's own peer protocol.
     pia: [[AtomicU64; 2]; PEERS + 1],
@@ -242,7 +243,6 @@ impl Arrivals {
             now: AtomicU64::new(0),
             last: [const { [const { AtomicU64::new(0) }; 2] }; PEERS + 1],
             stream_at: [const { AtomicU64::new(0) }; 4],
-            ends: AtomicU64::new(0),
             end_at: AtomicU64::new(0),
             pia: [const { [const { AtomicU64::new(0) }; 2] }; PEERS + 1],
             recent: [const { AtomicU64::new(0) }; RECENT],
@@ -318,9 +318,8 @@ impl Arrivals {
             live.store(0, Relaxed);
             if port != 0 {
                 self.closes[port_class(port)].fetch_add(1, Relaxed);
-                // For `net end`: two relaxed stores, no clock read in the hook.
+                // Publish one stamp, so the worker cannot pair a new close with an old time.
                 self.end_at.store(self.now.load(Relaxed), Relaxed);
-                self.ends.fetch_add(1, Relaxed);
             }
             self.sockets[4].fetch_add(1, Relaxed);
         }
@@ -328,7 +327,7 @@ impl Arrivals {
 
     /// Only the lease reader resets the visit and records inbound datagrams.
     /// The editor records sends and deliveries after admission and stops before
-    /// the next lease. It also runs report, so those updates cannot split a report.
+    /// the next lease. The room worker rejects a sample that spans a visit reset.
     fn update(&self, write: impl FnOnce()) {
         let seq = self.seq.load(Relaxed);
         self.seq.store(seq.wrapping_add(1), Relaxed);
@@ -341,6 +340,11 @@ impl Arrivals {
     pub fn begin(&self) {
         self.update(|| {
             self.epoch.fetch_add(1, Relaxed);
+            self.now.store(0, Relaxed);
+            self.end_at.store(0, Relaxed);
+            for stamp in &self.stream_at {
+                stamp.store(0, Relaxed);
+            }
             for word in self.peers.iter().chain(&self.recent) {
                 word.store(0, Relaxed);
             }
@@ -571,7 +575,7 @@ impl Arrivals {
         let extras: [[[u64; 2]; 2]; PEERS + 1] =
             core::array::from_fn(|peer| [snapshot(&self.over[peer]), snapshot(&self.fault[peer])]);
         let last: [[u64; 2]; PEERS + 1] = core::array::from_fn(|peer| snapshot(&self.last[peer]));
-        let (ends, end_at) = (self.ends.load(Relaxed), self.end_at.load(Relaxed));
+        let end_at = self.end_at.load(Relaxed);
         let stream_at = snapshot(&self.stream_at);
         fence(Acquire);
         if seq != self.seq.load(Relaxed) {
@@ -587,22 +591,28 @@ impl Arrivals {
             shown.lengths = [[[0; 9]; 2]; PEERS + 1];
             shown.extras = [[[0; 2]; 2]; PEERS + 1];
             shown.ended = [Ended::default(); PEERS + 1];
+            shown.end_at = 0;
         }
         // How a pairing ended: which side went quiet first and what the stream did last. One
         // line for each peer whose peer-protocol datagrams reached the game since its last
         // such line, when a bound socket closes or after `END_QUIET_MS` of nothing either way.
-        let closed = ends != shown.ends;
-        shown.ends = ends;
+        let closed = end_at != shown.end_at;
+        shown.end_at = end_at;
         for (peer, name) in PEER_NAMES.iter().enumerate() {
             let [sent, got] = last[peer];
             let base = &mut shown.ended[peer];
             if got == 0 || pia[peer][1] <= base.pia {
                 continue;
             }
-            let (why, end_ms) = if closed {
+            // The game can close a socket before a peer starts or resumes. Report
+            // only an end at or after its last activity. A late poll must not push
+            // both directions into the "more" bucket after five seconds of silence.
+            let latest = sent.max(got);
+            let quiet_at = latest.saturating_add(END_QUIET_MS);
+            let (why, end_ms) = if closed && (latest..=quiet_at).contains(&end_at) {
                 ("close", end_at)
-            } else if now_ms.saturating_sub(sent.max(got)) >= END_QUIET_MS {
-                ("quiet", now_ms)
+            } else if now_ms >= quiet_at {
+                ("quiet", quiet_at)
             } else {
                 continue;
             };
@@ -706,7 +716,7 @@ pub struct Shown {
     held: [Held; SLOTS],
     lengths: [[[u64; 9]; 2]; PEERS + 1],
     extras: [[[u64; 2]; 2]; PEERS + 1],
-    ends: u64,
+    end_at: u64,
     ended: [Ended; PEERS + 1],
     stream: [[u64; 2]; 4],
     stream_ends: [[u64; 2]; 2],

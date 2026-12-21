@@ -1073,3 +1073,53 @@ fn a_pairing_end_names_which_side_went_quiet_first_and_large_datagrams_are_sized
         }
     }
 }
+
+#[test]
+fn a_late_poll_preserves_the_pairing_quiet_boundary() {
+    let a = arrivals::Arrivals::new();
+    let mut shown = arrivals::Shown::default();
+    let peer = std::net::Ipv4Addr::LOCALHOST;
+    let pia = [0x32, 0xab, 0x98, 0x64];
+    a.begin();
+    a.tick(1_000);
+    a.delivery(peer, &pia, Offer::Delivered);
+    a.tick(1_600);
+    a.sent(peer, &pia);
+    // A room-worker pass need not hit the exact millisecond of the threshold.
+    a.tick(6_601);
+    a.stream(3, 8, Some(8));
+    let lines = all_arrival_lines(&a, &mut shown, 6_601);
+    assert!(lines.iter().any(|line| line.contains("why=quiet in.quiet_ms=more out.quiet_ms=5000 stream.out_ms=never stream.in_ms=after")));
+}
+
+#[test]
+fn a_close_before_first_delivery_cannot_end_the_new_pairing() {
+    let a = arrivals::Arrivals::new();
+    let mut shown = arrivals::Shown::default();
+    a.begin();
+    a.tick(500);
+    a.bound(0, 40_123, false);
+    a.closed(0, 40_123);
+    a.tick(600);
+    a.delivery(std::net::Ipv4Addr::LOCALHOST, &[0x32, 0xab, 0x98, 0x64], Offer::Delivered);
+    assert!(!all_arrival_lines(&a, &mut shown, 610).iter().any(|line| line.starts_with("net end")));
+    let lines = all_arrival_lines(&a, &mut shown, 5_601);
+    assert!(lines.iter().any(|line| line.contains("why=quiet")));
+}
+
+#[test]
+fn a_new_visit_cannot_inherit_a_previous_stream_stamp() {
+    let a = arrivals::Arrivals::new();
+    let mut shown = arrivals::Shown::default();
+    a.begin();
+    a.tick(500);
+    a.stream(2, 8, Some(8));
+    a.begin();
+    a.tick(9_000);
+    a.bound(0, 40_123, false);
+    a.delivery(std::net::Ipv4Addr::LOCALHOST, &[0x32, 0xab, 0x98, 0x64], Offer::Delivered);
+    a.tick(9_500);
+    a.closed(0, 40_123);
+    let lines = all_arrival_lines(&a, &mut shown, 9_510);
+    assert!(lines.iter().any(|line| line.contains("stream.out_ms=never stream.in_ms=never")));
+}
