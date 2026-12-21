@@ -327,6 +327,8 @@ unsafe fn open_device(
             visit, serial: if fixed { 0 } else { serial }, fd, port: 0,
         });
     }
+    // Counted for events.log only (coordinator Ruling 531): one relaxed add.
+    if udp { crate::net_state::ARRIVALS.opened(route.is_some()); }
     fd
 }
 
@@ -389,6 +391,7 @@ unsafe fn bind_guest(bind: Bind, fd: i32, address: *const Address, len: u32) -> 
     };
     owner.port = port;
     state.slots[index] = Some(owner);
+    crate::net_state::ARRIVALS.bound(port, false);
     0
 }
 
@@ -447,6 +450,7 @@ unsafe fn send_guest(
         };
         owner.port = port;
         state.slots[index] = Some(owner);
+        crate::net_state::ARRIVALS.bound(port, true);
     }
     let data = if n == 0 {
         &[]
@@ -587,7 +591,12 @@ unsafe fn close_device(close: Close, original: usize, fd: i32, native: usize) ->
     if result == 0 {
         state.devices[index] = None;
         SERIALS.clear(index);
-        if let Some(slot) = state.descriptor(fd) { state.slots[slot] = None; }
+        if let Some(slot) = state.descriptor(fd) {
+            if let Some(owner) = state.slots[slot].filter(|owner| owner.serial != 0) {
+                crate::net_state::ARRIVALS.closed(owner.port);
+            }
+            state.slots[slot] = None;
+        }
     } else {
         REGISTRY.uncertain(device.ticket.owner());
     }

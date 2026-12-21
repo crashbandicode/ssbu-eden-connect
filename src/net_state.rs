@@ -17,7 +17,9 @@ use crate::{
     relay::quickplay::service::switching::Cause,
 };
 
+mod arrivals;
 mod journal;
+pub use arrivals::ARRIVALS;
 pub use journal::Journal;
 
 pub const NAME: &[u8] = b"ssc.net";

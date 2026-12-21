@@ -15,17 +15,17 @@ pub const COUNTERS_MS: u64 = 5_000;
 pub const LINE_MAX: usize = 448;
 
 /// A line of at most `LINE_MAX` bytes. Text that does not fit is cut at a character boundary.
-struct Line {
+pub(super) struct Line {
     bytes: [u8; LINE_MAX],
     len: usize,
 }
 
 impl Line {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self { bytes: [0; LINE_MAX], len: 0 }
     }
 
-    fn text(&self) -> &str {
+    pub(super) fn text(&self) -> &str {
         // Only whole `str` pieces are copied in.
         core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
     }
@@ -45,7 +45,7 @@ impl Write for Line {
 }
 
 /// ` name[a=1,b=2]` with only the counts that moved; nothing when none did.
-fn moved(line: &mut Line, name: &str, names: &[&str], now: &[u64], then: &[u64]) {
+pub(super) fn moved(line: &mut Line, name: &str, names: &[&str], now: &[u64], then: &[u64]) {
     let mut open = false;
     for ((key, now), then) in names.iter().zip(now).zip(then) {
         let delta = now.wrapping_sub(*then);
@@ -89,6 +89,7 @@ pub struct Journal {
     link: Option<Link>,
     wide_shown: [u64; WIDE],
     wide_next_ms: u64,
+    arrivals: super::arrivals::Shown,
 }
 
 impl Journal {
@@ -151,6 +152,8 @@ impl Journal {
             self.wide_next_ms = now_ms + COUNTERS_MS;
         }
         self.peer_link(now, &then, now_ms, &mut line);
+        // Who sends to this seat and where it lands (coordinator Ruling 531).
+        super::ARRIVALS.report(&mut self.arrivals, now_ms, &mut line);
     }
 
     fn peer_link(&mut self, now: &Snapshot, then: &Snapshot, now_ms: u64, line: &mut impl FnMut(&str)) {

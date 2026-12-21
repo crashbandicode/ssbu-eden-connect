@@ -141,7 +141,10 @@ struct Worker {
 
 impl Protocol for Worker {
     fn socket(&self) -> &BoundUdp { &self.socket }
-    fn begin(&mut self, _: u64) -> SocketAddrV4 { self.socket.local_endpoint() }
+    fn begin(&mut self, _: u64) -> SocketAddrV4 {
+        crate::net_state::ARRIVALS.begin();
+        self.socket.local_endpoint()
+    }
     fn deadline(&mut self, now: u64) -> Result<u64, &'static str> {
         self.outer.next_control_ms(self.scope.current().map_err(|_| "Visit ended")?, now)
             .map_err(|_| "Lease expired")
@@ -168,6 +171,7 @@ impl Protocol for Worker {
         // The three ways a datagram ends here are counted for the Bridge; nothing else changes.
         let taps = &crate::net_state::TAPS;
         if let Some((route, payload)) = self.outer.receive_datagram(current, at, from, bytes) {
+            crate::net_state::ARRIVALS.arrival(*route.from.ip(), route.to.port(), payload);
             if !self.scope.data_ready() {
                 taps.missed_scope();
             } else if !self.incoming.send(self.scope.tag, route, payload) {
