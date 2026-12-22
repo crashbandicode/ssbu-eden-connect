@@ -123,7 +123,12 @@ unsafe fn eden_connect_main_exit(_: &skyline::hooks::InlineCtx) {
 unsafe extern "C" fn frame(scene:usize, context:usize) {
     if OWNER.load(Acquire)==scene {
         if let Some(visit)=MODE.visit() {
-            if super::editor::awaiting_admission(visit) {return;}
+            if super::editor::awaiting_admission(visit) {
+                // A guest that looks for a room by code: B ends the search. Atomics only.
+                let cancel = &crate::p2p::cancel::CANCEL;
+                if cancel.armed(visit.get()) { cancel.sample(visit.get(), super::dashboard::b_down()); }
+                return;
+            }
         }
     }
     let native:unsafe extern "C" fn(usize,usize)=unsafe{std::mem::transmute(BASE.load(Acquire)+WINDOW[7])};

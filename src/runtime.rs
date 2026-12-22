@@ -444,6 +444,12 @@ fn end_attempt(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
 #[inline(never)]
 fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>, nick: &str, bootstrap: &mut p2p::Resolver) -> Option<&'static str> {
     let search = attempt.as_mut()?;
+    // B on the held Local Wireless screen ends a guest's search: before any lookup or tick.
+    if session.is_none() && crate::p2p::cancel::CANCEL.requested() {
+        end_attempt(attempt, session);
+        room_error("p2p_cancelled"); local_scene::clear(); socket_error_summary();
+        return None;
+    }
     match search.service(bootstrap) {
         p2p::Outcome::Running => None,
         p2p::Outcome::Failed(end) => {
@@ -522,7 +528,11 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
         Command::CodeJoin(text) => {
             let started = crate::p2p::code::normalise(text).ok_or("p2p_no_room")
                 .and_then(|code| Ok((code, prepare(None, session)?)))
-                .and_then(|(code, visit)| p2p::Attempt::start(crate::p2p::code::Role::Guest, Some(code), visit).map_err(|end| end.token()));
+                .and_then(|(code, visit)| {
+                    // Armed before the keys are derived: a tap during that second counts.
+                    crate::p2p::cancel::CANCEL.arm(visit.get());
+                    p2p::Attempt::start(crate::p2p::code::Role::Guest, Some(code), visit).map_err(|end| end.token())
+                });
             match started {
                 Ok(search) => {
                     // No room yet: the native parent stays held until the search ends.
@@ -691,6 +701,13 @@ extern "C" fn worker(_: *mut libc::c_void) {
             }
             let by_code=c.by_code();
             let mut failure=p2p_failure;
+            // The peer is verified and the room has not admitted this guest yet: B still ends it.
+            let cancelled=by_code && !matches!(prev,State::Joined(_)) && matches!(c,Session::Guest(..)) && crate::p2p::cancel::CANCEL.requested();
+            if cancelled {
+                crate::p2p::state::P2P.ended(crate::p2p::state::End::Cancelled);
+                event("p2p ended cause=p2p_cancelled");
+                failure=Some("p2p_cancelled");
+            }
             if let Err(e)=game::service(c,&mut actions,&mut native_exit){failure=Some(e);}
             if matches!(prev,State::Joined(_)) && ADMISSION.epoch()==0{failure=Some("control_error");}
             let private=matches!(c,Session::Private(_));
@@ -867,7 +884,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 game::actions::terminate();
                 game::retire();
                 c.leave();
-                if p2p_failure.is_none() { end_attempt(&mut attempt, &mut session); }
+                if p2p_failure.is_none() && !cancelled { end_attempt(&mut attempt, &mut session); }
                 session = None;
                 local_scene::clear();
                 socket_error_summary();

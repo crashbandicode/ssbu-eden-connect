@@ -4,6 +4,7 @@
 pub(crate) mod argon2id;
 pub(crate) mod auth;
 pub(crate) mod blake2b;
+pub(crate) mod cancel;
 pub(crate) mod code;
 pub(crate) mod nat;
 pub(crate) mod session;

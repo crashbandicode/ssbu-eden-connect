@@ -51,6 +51,8 @@ pub(super) fn awaiting_admission(visit: std::num::NonZeroU64) -> bool {
 }
 
 pub(super) fn release_native() {
+    // The held parent goes on: a search by code can no longer be cancelled from it.
+    crate::p2p::cancel::CANCEL.disarm();
     ADMITTING.store(0, Ordering::Release);
 }
 

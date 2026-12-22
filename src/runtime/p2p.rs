@@ -164,7 +164,7 @@ impl Attempt {
         let code = code.or_else(|| code::generate(word)).ok_or_else(|| fail(End::Socket))?;
         let keys = Keys::try_derive(&code, code::PRODUCTION).ok_or_else(|| fail(End::Memory))?;
         let derive_ms = now_ms().saturating_sub(started);
-        if !normal_io() || !local_scene::MODE.permits(Some(visit)) { return Err(fail(End::Cancelled)); }
+        if !normal_io() || !local_scene::MODE.permits(Some(visit)) || crate::p2p::cancel::CANCEL.requested() { return Err(fail(End::Cancelled)); }
         let mut nonce = [0; 16];
         crate::entropy::fill(&mut nonce).map_err(|_| fail(End::Socket))?;
         // The role's LAN port lets the peer's broadcast find us; any port serves the rest.

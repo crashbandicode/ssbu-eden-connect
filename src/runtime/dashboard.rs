@@ -37,6 +37,9 @@ pub(super) fn main_entry_selected() -> bool {
     super::local_scene::main_menu() && MAIN_ROW.load(Ordering::Acquire)
 }
 
+/// B on the first connected pad. Called from the game frame; reads the pad state only.
+pub(super) fn b_down()->bool { unsafe { buttons() } & B != 0 }
+
 pub(super) unsafe fn buttons()->u64 {
     for id in [0u32,0x20] {
         let style=hid::GetNpadStyleSet(&id).flags;
