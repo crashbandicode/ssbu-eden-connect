@@ -1,10 +1,11 @@
-//! The lobby browser's keys on the Rooms List. Three of them (L3, R3 and L) do not exist on a
+//! The lobby browser's keys on the Rooms List. Three of them (L3, R3 and ZL) do not exist on a
 //! GameCube controller, so one right-stick direction (its C-stick) stands for each of the
-//! four single-press keys (coordinator Order R589). Page and select are its L and R triggers.
+//! four single-press keys (coordinator Order R589). Measured on the console: its L is L, its
+//! R is R and its Z is ZR, so Z selects and it has no key for Page.
 pub(crate) const REFRESH: u64 = 1 << 4; // L3
 pub(crate) const FIND: u64 = 1 << 5; // R3
 pub(crate) const UP: u64 = 1 << 6; // L
-pub(crate) const DOWN: u64 = 1 << 7; // R; Z on a GameCube controller
+pub(crate) const DOWN: u64 = 1 << 7; // R
 pub(crate) const PAGE: u64 = 1 << 8; // ZL
 pub(crate) const SELECT: u64 = 1 << 9; // ZR
 const DIRECTIONS: u64 = 0xf << 20;
