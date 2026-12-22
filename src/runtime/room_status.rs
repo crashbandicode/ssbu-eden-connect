@@ -1,6 +1,6 @@
 //! The room worker publishes a coherent, already formatted status line.
 //! The UI copies a fixed-size value and can keep its last frame on contention.
-use crate::{model::Occupancy, proxy::Profile};
+use crate::{model::Occupancy, p2p::state::Shown, proxy::Profile};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Mutex;
 
@@ -21,7 +21,7 @@ pub(super) enum Status {
     /// only in this line: never in a log, a Bridge key or a file.
     /// With the code goes whether a DHT node has acknowledged the room's record yet: until
     /// then a guest on another network cannot find it. The flag is true on the host.
-    ByCode(Option<([u8; 8], bool)>, Occupancy, bool),
+    ByCode(Option<Shown>, Occupancy, bool),
 }
 
 static LINE: Mutex<(Status, [u8; 96], u64)> = Mutex::new((Status::Idle, [0; 96], 0));
@@ -32,7 +32,18 @@ pub(super) fn publish(value: Status) {
     let mut guard = LINE.lock().unwrap_or_else(|poison| poison.into_inner());
     let visit=super::local_scene::MODE.visit().map_or(0, std::num::NonZeroU64::get);
     if guard.0 == value && guard.2==visit { return; }
-    let text = match value {
+    let text = text(value);
+    let fixed = fixed_part(value, &text);
+    let mut line = [0; 96];
+    if text.len() < line.len() { line[..text.len()].copy_from_slice(text.as_bytes()); }
+    *guard = (value, line,visit);
+    // The card write must not hold the lock the frame reads with try_lock.
+    drop(guard);
+    super::log_status(&fixed);
+}
+
+fn text(value: Status) -> String {
+    match value {
         Status::Pending => "Connection pending".into(),
         Status::Idle => String::new(),
         Status::Connecting(to) => format!("Connecting to {to}…"),
@@ -44,11 +55,7 @@ pub(super) fn publish(value: Status) {
         Status::Account(message) => message.into(),
         Status::Left => "Left the room".into(),
         Status::Finding => "Finding the room…".into(),
-        Status::ByCode(Some((code, published)), ..) => {
-            let digits = core::str::from_utf8(&code).unwrap_or_default();
-            format!("Room code: {} {} · {}", &digits[..digits.len().min(4)], &digits[digits.len().min(4)..],
-                if published { "waiting for the other player" } else { "publishing…" })
-        }
+        Status::ByCode(Some(shown), ..) => shown.line(),
         Status::ByCode(None, n, _) => format!("Room by code · connected · {n}"),
         Status::Failed(reason) => match reason {
             // restriction: LW-SCOPE
@@ -77,14 +84,7 @@ pub(super) fn publish(value: Status) {
             "p2p_memory" => "Not enough memory for a room by code",
             _ => "Room connection failed",
         }.into(),
-    };
-    let fixed = fixed_part(value, &text);
-    let mut line = [0; 96];
-    if text.len() < line.len() { line[..text.len()].copy_from_slice(text.as_bytes()); }
-    *guard = (value, line,visit);
-    // The card write must not hold the lock the frame reads with try_lock.
-    drop(guard);
-    super::log_status(&fixed);
+    }
 }
 
 /// The `ssc.form/1` state of a status line: relaxed stores only, before the lock.
@@ -116,8 +116,7 @@ fn fixed_part(value: Status, text: &str) -> String {
         Status::Hosting(super::public_address::Address::Pending, ..) => "Hosting on port".into(),
         Status::Hosting(..) => "Public IP".into(),
         Status::Regional(server, _) => format!("{server} · Local Wireless"),
-        Status::ByCode(Some((_, false)), ..) => "Room code, publishing".into(),
-        Status::ByCode(Some((_, true)), ..) => "Room code".into(),
+        Status::ByCode(Some(shown), ..) => shown.fixed().into(),
         Status::ByCode(None, ..) => "Room by code".into(),
         Status::Idle | Status::Pending | Status::Account(_) | Status::Left | Status::Failed(_) | Status::Finding => text.to_owned(),
     }

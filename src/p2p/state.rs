@@ -207,9 +207,61 @@ impl Publisher {
     }
 }
 
+/// What a host shows for its code. The digits go to the status line only: never to a log, a
+/// Bridge key or a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// The digits, whether a DHT node has acknowledged their record, and the whole seconds
+    /// left before the code changes (none for a code that does not change).
+    Code([u8; 8], bool, Option<u8>),
+    /// The next code is not acknowledged yet: there are no digits to pass on. Built once
+    /// the code rotates (coordinator Ruling 635).
+    #[allow(dead_code)]
+    Refreshing,
+}
+
+impl Shown {
+    /// The status line.
+    pub fn line(&self) -> String {
+        match *self {
+            Shown::Code(code, published, seconds) => {
+                let digits = core::str::from_utf8(&code).unwrap_or_default();
+                let left = seconds.map(|seconds| format!("{seconds} s · ")).unwrap_or_default();
+                format!("Room code: {} {} · {left}{}", &digits[..digits.len().min(4)], &digits[digits.len().min(4)..],
+                    if published { "waiting for the other player" } else { "publishing…" })
+            }
+            Shown::Refreshing => "Refreshing code…".into(),
+        }
+    }
+
+    /// The part of the line that may reach `events.log`: no digit, no seconds.
+    pub fn fixed(&self) -> &'static str {
+        match self {
+            Shown::Code(_, false, _) => "Room code, publishing",
+            Shown::Code(_, true, _) => "Room code",
+            Shown::Refreshing => "Refreshing code",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_host_line_shows_the_code_its_seconds_left_and_the_refreshing_state_and_logs_no_digit() {
+        let code = *b"12345678";
+        assert_eq!(Shown::Code(code, false, None).line(), "Room code: 1234 5678 · publishing…");
+        assert_eq!(Shown::Code(code, true, None).line(), "Room code: 1234 5678 · waiting for the other player");
+        assert_eq!(Shown::Code(code, true, Some(30)).line(), "Room code: 1234 5678 · 30 s · waiting for the other player");
+        assert_eq!(Shown::Code(code, false, Some(1)).line(), "Room code: 1234 5678 · 1 s · publishing…");
+        assert_eq!(Shown::Refreshing.line(), "Refreshing code…");
+        // The longest line fits the 96-byte value the frame copies.
+        assert!(Shown::Code(code, true, Some(255)).line().len() < 96);
+        for shown in [Shown::Code(code, false, Some(7)), Shown::Code(code, true, Some(7)), Shown::Refreshing] {
+            assert!(!shown.fixed().bytes().any(|byte| byte.is_ascii_digit()), "{}", shown.fixed());
+        }
+    }
 
     fn text(taps: &Taps, rev: u64) -> String {
         let mut out = [0u8; MAX_PAYLOAD];

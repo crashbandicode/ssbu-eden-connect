@@ -885,7 +885,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     Session::Host(server,_) if by_code => {
                         // The second member is in: nothing answers a PROBE any more.
                         if server.member_count() > 1 { server.socket_mut().4.retire(); }
-                        Status::ByCode(attempt.as_ref().map(|search| (search.code(), search.published())),server.occupancy(),true)
+                        Status::ByCode(attempt.as_ref().map(|search| search.on_screen()),server.occupancy(),true)
                     }
                     Session::Host(server,port) => {
                         let occupancy = server.occupancy();

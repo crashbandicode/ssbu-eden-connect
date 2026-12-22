@@ -204,10 +204,12 @@ impl Attempt {
     pub(super) fn visit(&self) -> NonZeroU64 { self.visit }
     /// The room socket, to hand to the room transport.
     pub(super) fn socket(&self) -> Arc<BoundUdp> { self.socket.clone() }
-    /// For the host's screen only.
-    pub(super) fn code(&self) -> Code { self.code }
-    /// A DHT node has acknowledged an announce of our own id: a guest can find this room.
-    pub(super) fn published(&self) -> bool { self.watch.published() }
+    /// For the host's screen only: the code, and whether a DHT node has acknowledged an
+    /// announce of our own id, so that a guest can find this room. This code does not change,
+    /// so it has no seconds left.
+    pub(super) fn on_screen(&self) -> crate::p2p::state::Shown {
+        crate::p2p::state::Shown::Code(self.code, self.watch.published(), None)
+    }
 
     /// The counts now. Publication and held-back sends are the adapter's own figures for
     /// our ordinary and second id; nothing here is an address.
