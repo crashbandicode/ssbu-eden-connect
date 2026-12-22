@@ -248,6 +248,13 @@ impl Attempt {
     /// left, or the refreshing state.
     pub(super) fn on_screen(&self) -> Shown { self.screen }
 
+    /// Right after the worker stored the status line the game's frame draws from
+    /// `on_screen()`: SSC's `p2p code_shown` mark when that line carries a new code.
+    pub(super) fn line_stored(&mut self) {
+        if !self.host { return; }
+        if let Some(line) = self.marks.shown(self.screen, now_ms().saturating_sub(self.accepted)) { event(&line); }
+    }
+
     /// The worker's first pass: derive the keys in the adapter's 4 MiB workspace (it stays
     /// until the room retires), start the DHT node on the room socket, open the room.
     #[inline(never)]
@@ -263,7 +270,7 @@ impl Attempt {
         let mut fill = entropy;
         self.room = Some(SecureRendezvous::new(dht, side, code, self.lan, utc, now, &mut fill).map_err(|error| end_of(&error))?);
         // The adapter's marks count from `now`; SSC's count from accepting Create or Join.
-        self.marks = Marks::new(now.saturating_sub(self.accepted));
+        self.marks = Marks::since(self.accepted, now);
         Ok(())
     }
 
@@ -383,7 +390,6 @@ impl Attempt {
         if self.host {
             self.screen = Shown::of(self.view.display);
             P2P.shown(self.screen);
-            if let Some(line) = self.marks.shown(self.screen, elapsed) { event(&line); }
         }
         if let Some(handoff) = handoff {
             let peer = handoff.authenticated.peer;

@@ -149,7 +149,10 @@ pub struct Marks {
 }
 
 impl Marks {
-    pub fn new(offset: u64) -> Self { Self { offset, ..Self::default() } }
+    /// `accepted` is when SSC accepted Create or Join; `origin` the `now_ms` handed into the
+    /// adapter's `new()`, sampled before the keys are derived. The adapter counts from
+    /// `origin`, so the derivation is counted once, by the adapter.
+    pub fn since(accepted: u64, origin: u64) -> Self { Self { offset: origin.saturating_sub(accepted), ..Self::default() } }
 
     /// The line for one drained record. An overflow is one line without a time, once per
     /// attempt: the attempt's timing row is incomplete.
@@ -163,7 +166,7 @@ impl Marks {
     }
 
     /// SSC's mark: a code that was not on the host's screen is now, at `elapsed` since SSC
-    /// accepted Create or Join (the same pass that puts it there).
+    /// accepted Create or Join, sampled when the status line the frame draws was stored.
     pub fn shown(&mut self, shown: Shown, elapsed: u64) -> Option<String> {
         let code = match shown { Shown::Code(code, _, _) => Some(code), Shown::Refreshing => None };
         let new = code.is_some() && code != self.code;
@@ -433,8 +436,9 @@ mod tests {
     #[test]
     fn adapter_marks_are_logged_by_name_in_time_since_acceptance_and_an_overflow_once_without_a_time() {
         use Step::*;
-        // The adapter's room was built 40 ms after SSC accepted Create or Join.
-        let mut marks = Marks::new(40);
+        // SSC accepted at 1 000 ms and handed `now` = 1 040 ms into the adapter's `new()`. The
+        // derivation inside `new()` is in the adapter's own times only: not added again.
+        let mut marks = Marks::since(1_000, 1_040);
         let all = [Derive, Published, Ready, PeerSeen, PunchSent, PunchReceived, Confirmed, NextPrepared, NextAck, NextReady, Refreshing, Other];
         let lines: Vec<_> = all.iter().zip(0u32..).map(|(step, i)| marks.line(*step, 1_000 * i).unwrap()).collect();
         assert_eq!(lines, ["p2p derive ms=40", "p2p published ms=1040", "p2p ready ms=2040", "p2p peer_seen ms=3040",
@@ -443,7 +447,10 @@ mod tests {
         assert_eq!(marks.line(Overflow, 12_345).as_deref(), Some("p2p marks_overflow"), "no time from that row");
         assert_eq!(marks.line(Overflow, 13_000), None, "once per attempt");
         assert_eq!(marks.line(Published, u32::MAX).as_deref(), Some("p2p published ms=4294967335"), "widened, not wrapped");
-        assert_eq!(Marks::new(0).line(Overflow, 0).as_deref(), Some("p2p marks_overflow"), "a new attempt starts clean");
+        assert_eq!(Marks::since(0, 0).line(Overflow, 0).as_deref(), Some("p2p marks_overflow"), "a new attempt starts clean");
+        // A derivation of 600 ms that ended at 1 640 ms reads 640, not 1 240.
+        assert_eq!(Marks::since(1_000, 1_040).line(Derive, 600).as_deref(), Some("p2p derive ms=640"));
+        assert_eq!(Marks::since(5_000, 4_000).line(Derive, 7).as_deref(), Some("p2p derive ms=7"), "never before acceptance");
         for step in all.into_iter().chain([Overflow]) {
             let name = step.name();
             assert!(!name.contains("refus") && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'), "{name}");
@@ -452,7 +459,7 @@ mod tests {
 
     #[test]
     fn a_code_is_marked_shown_when_a_new_one_or_the_same_one_again_reaches_the_screen() {
-        let mut marks = Marks::new(0);
+        let mut marks = Marks::since(0, 0);
         let (first, second) = (*b"11112222", *b"33334444");
         let mut out = Vec::new();
         let mut at = |marks: &mut Marks, shown: Shown, ms: u64| if let Some(line) = marks.shown(shown, ms) { out.push(line) };

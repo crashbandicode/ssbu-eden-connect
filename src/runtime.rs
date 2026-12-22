@@ -898,6 +898,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         Status::Hosting(address,*port,occupancy,profile)
                     }
                 });
+                if by_code && hosting { if let Some(search) = attempt.as_mut() { search.line_stored(); } }
             }
             if let Some(reason)=failure { editor::release_native(); room_status::publish(Status::Failed(reason)); }
             if failure.is_some() || matches!(state, State::End(_)) {
