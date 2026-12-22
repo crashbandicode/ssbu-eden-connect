@@ -28,10 +28,16 @@ static LINE: Mutex<(Status, [u8; 96], u64)> = Mutex::new((Status::Idle, [0; 96],
 
 pub(super) fn prepare_line() { drop(LINE.lock().unwrap()); }
 pub(super) fn publish(value: Status) {
+    if let Some(fixed) = store(value) { super::log_status(&fixed); }
+}
+
+/// Return the fixed text of a changed line separately so its caller can stamp the
+/// publication before either the Skyline log or the SD append can hold up the worker.
+pub(super) fn store(value: Status) -> Option<String> {
     form_status(value);
     let mut guard = LINE.lock().unwrap_or_else(|poison| poison.into_inner());
     let visit=super::local_scene::MODE.visit().map_or(0, std::num::NonZeroU64::get);
-    if guard.0 == value && guard.2==visit { return; }
+    if guard.0 == value && guard.2==visit { return None; }
     let text = text(value);
     let fixed = fixed_part(value, &text);
     let mut line = [0; 96];
@@ -39,7 +45,7 @@ pub(super) fn publish(value: Status) {
     *guard = (value, line,visit);
     // The card write must not hold the lock the frame reads with try_lock.
     drop(guard);
-    super::log_status(&fixed);
+    Some(fixed)
 }
 
 fn text(value: Status) -> String {

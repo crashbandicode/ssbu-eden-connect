@@ -154,6 +154,9 @@ impl Marks {
     /// `origin`, so the derivation is counted once, by the adapter.
     pub fn since(accepted: u64, origin: u64) -> Self { Self { offset: origin.saturating_sub(accepted), ..Self::default() } }
 
+    /// Both the progress snapshot and the queue start at the same pre-derivation origin.
+    pub fn at(&self, elapsed_ms: u64) -> u64 { self.offset.saturating_add(elapsed_ms) }
+
     /// The line for one drained record. An overflow is one line without a time, once per
     /// attempt: the attempt's timing row is incomplete.
     pub fn line(&mut self, step: Step, elapsed_ms: u32) -> Option<String> {
@@ -162,7 +165,7 @@ impl Marks {
             self.overflowed = true;
             return Some("p2p marks_overflow".into());
         }
-        Some(format!("p2p {} ms={}", step.name(), self.offset + u64::from(elapsed_ms)))
+        Some(format!("p2p {} ms={}", step.name(), self.at(u64::from(elapsed_ms))))
     }
 
     /// SSC's mark: a code that was not on the host's screen is now, at `elapsed` since SSC
@@ -450,6 +453,8 @@ mod tests {
         assert_eq!(Marks::since(0, 0).line(Overflow, 0).as_deref(), Some("p2p marks_overflow"), "a new attempt starts clean");
         // A derivation of 600 ms that ended at 1 640 ms reads 640, not 1 240.
         assert_eq!(Marks::since(1_000, 1_040).line(Derive, 600).as_deref(), Some("p2p derive ms=640"));
+        assert_eq!(marks.at(750), 790, "the first ACK follows derivation on the same clock");
+        assert_eq!(marks.line(Published, 750).as_deref(), Some("p2p published ms=790"));
         assert_eq!(Marks::since(5_000, 4_000).line(Derive, 7).as_deref(), Some("p2p derive ms=7"), "never before acceptance");
         for step in all.into_iter().chain([Overflow]) {
             let name = step.name();

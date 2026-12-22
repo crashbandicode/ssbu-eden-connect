@@ -437,8 +437,8 @@ fn cancelled_line() {
 // A room by code admitted its second member (Ruling 636): once per attempt, in milliseconds
 // since SSC accepted Create or Join. Worker only.
 #[inline(never)]
-fn admitted_line() {
-    if let Some(ms) = crate::p2p::state::P2P.admitted(mode_provider::now_ms()) { event(&format!("p2p admitted ms={ms}")); }
+fn admitted_line(at: u64) {
+    if let Some(ms) = crate::p2p::state::P2P.admitted(at) { event(&format!("p2p admitted ms={ms}")); }
 }
 
 // A room by code ends: a search that still runs lets go of the socket before the room does.
@@ -765,6 +765,9 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 Session::Host(server,_)=>if server.tick(normal_io, receive,game::lost).is_err(){failure=Some("socket_error")},
             }
             }
+            // Stamp the completed room turn before the later metrics and SD log. Emit on the
+            // existing success paths, after cancellation and native admission checks.
+            let room_at = if by_code { mode_provider::now_ms() } else { 0 };
             if CONTROL_FAILED.load(Relaxed){failure=Some("control_error");}
             // A B edge can arrive *inside* the tick that receives admission. Consume it
             // before any joined-state action, or close sampling and let admission proceed.
@@ -826,7 +829,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                     Session::Guest(client,to)=>{
                                         log_only(&format!("joined members={}",client.roster.members));
                                         // The peer of a room by code is never written to the card.
-                                        if by_code { client.socket_mut().4.retire(); admitted_line(); }
+                                        if by_code { client.socket_mut().4.retire(); admitted_line(room_at); }
                                         else { remember(|last| {last.join = Some(*to);last.join_profile=profile;}); }
                                     }
                                     Session::Host(server,port)=>{
@@ -874,7 +877,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             }
             if !local_scene::active() { continue; }
             if failure.is_none() && matches!(state,State::Joined(_)) {
-                room_status::publish(match c {
+                if let Some(fixed) = room_status::store(match c {
                     Session::OfficialEntry { .. }=>unreachable!(),
                     Session::AccountVisit { .. } => Status::Account(editor.trial.message()),
                     Session::Private(p)=>if let Some(connection)=p.room.region() {
@@ -887,7 +890,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     Session::Guest(client,to) => Status::Connected(*to,client.roster,profile),
                     Session::Host(server,_) if by_code => {
                         // The second member is in: nothing answers a PROBE any more.
-                        if server.member_count() > 1 { server.socket_mut().4.retire(); admitted_line(); }
+                        if server.member_count() > 1 { server.socket_mut().4.retire(); admitted_line(room_at); }
                         Status::ByCode(attempt.as_ref().map(|search| search.on_screen()),server.occupancy(),true)
                     }
                     Session::Host(server,port) => {
@@ -897,8 +900,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         let address = socket.3.as_ref().map_or(public_address::Address::Unavailable, |p| p.address);
                         Status::Hosting(address,*port,occupancy,profile)
                     }
-                });
-                if by_code && hosting { if let Some(search) = attempt.as_mut() { search.line_stored(); } }
+                }) {
+                    if by_code && hosting { if let Some(search) = attempt.as_mut() { search.line_stored(); } }
+                    log_status(&fixed);
+                }
             }
             if let Some(reason)=failure { editor::release_native(); room_status::publish(Status::Failed(reason)); }
             if failure.is_some() || matches!(state, State::End(_)) {

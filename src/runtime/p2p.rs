@@ -195,7 +195,6 @@ pub(super) struct Attempt {
     /// Built on the first worker pass, never in `start`: the keys and the 4 MiB workspace.
     room: Option<Box<SecureRendezvous>>,
     accepted: u64,
-    opened: u64,
     utc: Utc,
     next_seed: usize,
     seeded: bool,
@@ -236,7 +235,7 @@ impl Attempt {
         } == 0;
         Ok(Box::new(Self {
             visit, socket: Arc::new(socket), host, typed: code, lan: subnet().filter(|_| broadcast), port, room: None,
-            accepted, opened: accepted, utc: Utc::default(), next_seed: 0, seeded: false, unreachable: false,
+            accepted, utc: Utc::default(), next_seed: 0, seeded: false, unreachable: false,
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(),
         }))
     }
@@ -268,9 +267,10 @@ impl Attempt {
         }).map_err(|error| end_of(&error))?;
         let side = if self.host { Side::Host } else { Side::Guest };
         let mut fill = entropy;
-        self.room = Some(SecureRendezvous::new(dht, side, code, self.lan, utc, now, &mut fill).map_err(|error| end_of(&error))?);
-        // The adapter's marks count from `now`; SSC's count from accepting Create or Join.
-        self.marks = Marks::since(self.accepted, now);
+        // Sample after setup, immediately before the adapter starts its own clock.
+        let origin = now_ms();
+        self.room = Some(SecureRendezvous::new(dht, side, code, self.lan, utc, origin, &mut fill).map_err(|error| end_of(&error))?);
+        self.marks = Marks::since(self.accepted, origin);
         Ok(())
     }
 
@@ -313,10 +313,10 @@ impl Attempt {
         let now = now_ms();
         if self.room.is_none() {
             if let Err(end) = self.open(now) { return self.failed(end, now_ms()); }
-            self.opened = now_ms();
+            let opened = now_ms();
             self.view.opened = true;
             event(&format!("p2p start role={} lan={} port={} derive_ms={}", if self.host { "host" } else { "guest" },
-                if self.lan.is_some() { "on" } else { "off" }, self.port, self.opened.saturating_sub(now)));
+                if self.lan.is_some() { "on" } else { "off" }, self.port, opened.saturating_sub(now)));
             if let Some(room) = self.room.as_mut() { Self::marks(room, &mut self.marks); }
             return Outcome::Running;
         }
@@ -325,7 +325,7 @@ impl Attempt {
         match self.tick(utc, now) {
             Ok(Some(done)) => Outcome::Connected(done),
             Ok(None) => Outcome::Running,
-            Err(end) => self.failed(end, now),
+            Err(end) => self.failed(end, now_ms()),
         }
     }
 
@@ -360,16 +360,17 @@ impl Attempt {
         let room = self.room.as_mut().ok_or(End::Stopped)?;
         let mut fill = entropy;
         let ticked = room.tick(utc, now, &mut fill);
+        // Confirmation may occur inside this tick. Observe its outcome before
+        // draining marks to the card, never at the tick's earlier input time.
+        let elapsed = now_ms().saturating_sub(self.accepted);
         Self::marks(room, &mut self.marks);
         ticked.map_err(|error| end_of(&error))?;
-        let elapsed = now.saturating_sub(self.accepted);
         let progress = room.progress();
-        let offset = self.opened.saturating_sub(self.accepted);
         let handoff = room.take_handoff();
         self.view = View {
             opened: true,
-            first_ack_ms: progress.first_ack_ms.map(|ms| offset + ms),
-            first_close_ack_ms: progress.first_close_ack_ms.map(|ms| offset + ms),
+            first_ack_ms: progress.first_ack_ms.map(|ms| self.marks.at(ms)),
+            first_close_ack_ms: progress.first_close_ack_ms.map(|ms| self.marks.at(ms)),
             peer_seen: progress.peer_record_seen,
             display: match room.code_display() {
                 CodeDisplay::Inactive => state::Display::Inactive,
