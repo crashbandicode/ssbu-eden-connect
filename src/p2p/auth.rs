@@ -80,13 +80,24 @@ impl Handshake {
     pub(crate) fn complete(&self) -> bool { self.peer.is_some() && self.bound }
     pub(crate) fn probe(&self, keys: &Keys, nat: u8) -> Wire { probe(keys, self.role, nat, &self.nonce) }
 
+    /// The sender calls this only after the full datagram was accepted by the socket.
+    /// Merely producing a reply (including one dropped by the reply budget) is not a send.
+    pub(crate) fn ack_sent(&mut self, to: SocketAddrV4, wire: &Wire) {
+        let Some(peer) = self.peer else { return };
+        if to == peer.endpoint && wire.len == ACK_LEN && wire.bytes[5] == 2
+            && wire.bytes[6] == self.role as u8 && wire.bytes[8..24] == self.nonce
+            && wire.bytes[24..40] == peer.nonce
+        {
+            self.bound = true;
+        }
+    }
+
     /// What to send back to `from` for an authentic message, if anything.
     pub(crate) fn receive(&mut self, keys: &Keys, nat: u8, from: SocketAddrV4, message: Message) -> Option<Wire> {
         match (message, self.peer) {
             // After verification only the verified tuple with its own nonce gets a recovery ACK.
             (Message::Probe { nonce, .. }, Some(peer)) => {
                 if nonce != peer.nonce || from != peer.endpoint { return None; }
-                self.bound = true;
                 Some(ack(keys, self.role, nat, &self.nonce, &nonce))
             }
             // An unverified guest answers with its own PROBE: the host keeps punching and the
@@ -98,7 +109,6 @@ impl Handshake {
             (Message::Ack { .. }, Some(_)) => None,
             (Message::Ack { nat: peer_nat, nonce, .. }, None) => {
                 self.peer = Some(Peer { nonce, nat: peer_nat, endpoint: from });
-                self.bound = true;
                 Some(ack(keys, self.role, nat, &self.nonce, &nonce))
             }
         }
@@ -162,7 +172,32 @@ mod tests {
     /// Deliver `wire` from `from` and return the reply.
     fn deliver(side: &mut Handshake, keys: &Keys, own: Role, from: SocketAddrV4, wire: Option<Wire>) -> Option<Wire> {
         let message = parse(keys, own, wire?.as_slice())?;
-        side.receive(keys, 1, from, message)
+        let reply = side.receive(keys, 1, from, message)?;
+        side.ack_sent(from, &reply);
+        Some(reply)
+    }
+
+    #[test]
+    fn a_prepared_ack_does_not_complete_a_handshake() {
+        let (host_nonce, guest_nonce) = nonces();
+        let keys = Keys::derive(CODE, TEST_COST);
+        let host = at(1, 5000);
+        let mut guest = Handshake::new(Role::Guest, guest_nonce);
+        let first = Message::Ack { nat: 1, nonce: host_nonce, echoed: guest_nonce };
+        let reply = guest.receive(&keys, 1, host, first).unwrap();
+        assert_eq!(reply.len, ACK_LEN);
+        // Would-block or a rejected send leaves the route selected but not complete.
+        assert_eq!(guest.peer().unwrap().endpoint, host);
+        assert!(!guest.complete());
+        let probe = Message::Probe { nat: 1, nonce: host_nonce };
+        assert_eq!(guest.receive(&keys, 1, host, probe), Some(reply));
+        assert!(!guest.complete());
+        guest.ack_sent(at(1, 5001), &reply);
+        guest.ack_sent(host, &guest.probe(&keys, 1));
+        guest.ack_sent(host, &ack(&keys, Role::Guest, 1, &guest_nonce, &[9; 16]));
+        assert!(!guest.complete());
+        guest.ack_sent(host, &reply);
+        assert!(guest.complete());
     }
 
     #[test]

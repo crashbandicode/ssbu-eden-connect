@@ -40,8 +40,8 @@ impl State {
 
     fn compress(&mut self, last: bool) {
         let mut m = [0u64; 16];
-        for (word, bytes) in m.iter_mut().zip(self.block.chunks_exact(8)) {
-            *word = u64::from_le_bytes(bytes.try_into().unwrap());
+        for (word, bytes) in m.iter_mut().zip(self.block.as_chunks::<8>().0) {
+            *word = u64::from_le_bytes(*bytes);
         }
         let mut v = [0u64; 16];
         v[..8].copy_from_slice(&self.h);
@@ -92,7 +92,7 @@ impl State {
         self.block[self.filled..].fill(0);
         self.compress(true);
         let mut bytes = [0u8; 64];
-        for (chunk, word) in bytes.chunks_exact_mut(8).zip(self.h) { chunk.copy_from_slice(&word.to_le_bytes()); }
+        for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.h) { chunk.copy_from_slice(&word.to_le_bytes()); }
         out.copy_from_slice(&bytes[..out.len()]);
     }
 }

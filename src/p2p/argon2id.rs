@@ -8,14 +8,17 @@ type Block = [u64; WORDS];
 /// H' of RFC 9106 section 3.3 for a 1024-byte or a 32-byte output.
 fn long_hash(out: &mut [u8], input: &[&[u8]]) {
     let length = (out.len() as u32).to_le_bytes();
-    let mut parts: Vec<&[u8]> = vec![&length[..]];
-    parts.extend_from_slice(input);
+    // The initial blocks take three slices and the final block one. Avoid an
+    // infallible second allocation while the 4 MiB workspace is live.
+    let mut buffers: [&[u8]; 4] = [&length; 4];
+    buffers[1..=input.len()].copy_from_slice(input);
+    let parts = &buffers[..=input.len()];
     if out.len() <= 64 {
-        blake2b(out, &[], &parts);
+        blake2b(out, &[], parts);
         return;
     }
     let mut v = [0u8; 64];
-    blake2b(&mut v, &[], &parts);
+    blake2b(&mut v, &[], parts);
     let mut at = 0;
     while out.len() - at > 64 {
         out[at..at + 32].copy_from_slice(&v[..32]);
@@ -80,7 +83,7 @@ fn compress(x: &Block, y: &Block) -> Block {
 }
 
 /// The 32-byte tag. `memory_kib` below 8 counts as 8 and `passes` of 0 as 1, as in Eden.
-pub(crate) fn argon2id(password: &[u8], salt: &[u8], memory_kib: u32, passes: u32) -> [u8; 32] {
+pub(crate) fn argon2id(password: &[u8], salt: &[u8], memory_kib: u32, passes: u32) -> Option<[u8; 32]> {
     let (memory_kib, passes) = (memory_kib.max(8), passes.max(1));
     let blocks = (memory_kib / 4 * 4) as usize;
     let segment = blocks / 4;
@@ -90,12 +93,12 @@ pub(crate) fn argon2id(password: &[u8], salt: &[u8], memory_kib: u32, passes: u3
         &le(1), &le(32), &le(memory_kib), &le(passes), &le(0x13), &le(2),
         &le(password.len() as u32), password, &le(salt.len() as u32), salt, &le(0), &le(0),
     ]);
-    let mut memory = vec![[0u64; WORDS]; blocks];
+    let mut memory = workspace(blocks)?;
     for first in 0..2u32 {
         let mut bytes = [0u8; 1024];
         long_hash(&mut bytes, &[&h0, &le(first), &le(0)]);
-        for (word, chunk) in memory[first as usize].iter_mut().zip(bytes.chunks_exact(8)) {
-            *word = u64::from_le_bytes(chunk.try_into().unwrap());
+        for (word, chunk) in memory[first as usize].iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *word = u64::from_le_bytes(*chunk);
         }
     }
     let zero = [0u64; WORDS];
@@ -129,12 +132,22 @@ pub(crate) fn argon2id(password: &[u8], salt: &[u8], memory_kib: u32, passes: u3
         }
     }
     let mut last = [0u8; 1024];
-    for (chunk, word) in last.chunks_exact_mut(8).zip(memory[blocks - 1]) { chunk.copy_from_slice(&word.to_le_bytes()); }
+    for (chunk, word) in last.as_chunks_mut::<8>().0.iter_mut().zip(memory[blocks - 1]) { chunk.copy_from_slice(&word.to_le_bytes()); }
     // Do not leave the work area's content behind in freed memory.
-    for block in &mut memory { *block = zero; }
+    for word in memory.iter_mut().flatten() {
+        // SAFETY: word is an exclusively borrowed, aligned u64 in the live allocation.
+        unsafe { core::ptr::write_volatile(word, 0) };
+    }
     let mut tag = [0u8; 32];
     long_hash(&mut tag, &[&last]);
-    tag
+    Some(tag)
+}
+
+fn workspace(blocks: usize) -> Option<Vec<Block>> {
+    let mut memory = Vec::new();
+    memory.try_reserve_exact(blocks).ok()?;
+    memory.resize(blocks, [0; WORDS]);
+    Some(memory)
 }
 
 #[cfg(test)]
@@ -143,12 +156,17 @@ mod tests {
     use crate::p2p::blake2b::hex;
 
     #[test]
+    fn an_unavailable_workspace_refuses_derivation_without_panicking() {
+        assert!(workspace(usize::MAX).is_none());
+    }
+
+    #[test]
     fn argon2id_gives_the_reference_secrets_for_the_test_and_production_cost() {
         // tmp-p23/r582/ref/vectors-4m8.txt: an independent Python Argon2id that was checked
         // against the RFC 9106 vector; PROTOCOL.md section 9.
-        assert_eq!(hex(&argon2id(b"12345678", b"eden-p2p-room-v1", 64, 1)),
+        assert_eq!(hex(&argon2id(b"12345678", b"eden-p2p-room-v1", 64, 1).unwrap()),
                    "fd294285bf9bf201a31749bebe7d8b5fcaedb2c5ec75db68f199bcb191ad19f6");
-        assert_eq!(hex(&argon2id(b"12345678", b"eden-p2p-room-v1", 4096, 8)),
+        assert_eq!(hex(&argon2id(b"12345678", b"eden-p2p-room-v1", 4096, 8).unwrap()),
                    "809acb70ae266ebc5a0c19489065ab6504d317af3234726db47bf6d4de0685f3");
         // The clamps Eden applies.
         assert_eq!(argon2id(b"12345678", b"eden-p2p-room-v1", 0, 0), argon2id(b"12345678", b"eden-p2p-room-v1", 8, 1));

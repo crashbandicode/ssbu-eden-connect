@@ -58,8 +58,13 @@ impl Drop for Keys {
 
 impl Keys {
     /// About 4 MiB of work area for the production cost, allocated and freed inside.
-    pub(crate) fn derive(code: &Code, (memory_kib, passes): (u32, u32)) -> Self {
-        Self { secret: argon2id(code, SALT, memory_kib, passes) }
+    pub(crate) fn try_derive(code: &Code, (memory_kib, passes): (u32, u32)) -> Option<Self> {
+        Some(Self { secret: argon2id(code, SALT, memory_kib, passes)? })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn derive(code: &Code, cost: (u32, u32)) -> Self {
+        Self::try_derive(code, cost).expect("test workspace")
     }
 
     /// KH(label, data, n) with n = `out.len()`.
@@ -103,7 +108,7 @@ impl Keys {
         let mut raw = [0; 16];
         self.kh("room password", &nonces, &mut raw);
         let mut text = [0; 32];
-        for (pair, byte) in text.chunks_exact_mut(2).zip(raw) {
+        for (pair, byte) in text.as_chunks_mut::<2>().0.iter_mut().zip(raw) {
             pair[0] = b"0123456789abcdef"[usize::from(byte >> 4)];
             pair[1] = b"0123456789abcdef"[usize::from(byte & 15)];
         }
