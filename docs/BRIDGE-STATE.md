@@ -203,46 +203,51 @@ The Host IP keyboard is the number pad with `.` as its extra key, at most 15
 characters. The Port keyboard is the number pad, at most 5 digits. The
 Password keyboard is unchanged.
 
-## ssc.p2p/2 (schema id 19)
+## ssc.p2p/3 (schema id 19)
 
 Where a room by code stands (R592). Published when a value differs from the
 last published block, with at least 250 ms between attempts and a cap of
-448 bytes. Version 2 (2026-12-22) adds the five counts below. The room worker also publishes the block, so brief states such
-as key derivation can pass between samples.
+448 bytes. Version 3 (2026-12-22, R635) follows the adapter's secure room:
+`p2p.code_s` is added; `p2p.nat`, `p2p.nodes`, `p2p.candidates`,
+`p2p.peer_values` and `p2p.peer_sym` are gone; `p2p.peer_seen`,
+`p2p.peer_sym_seen` and `p2p.legacy_frames` are new. The room worker also
+publishes the block, so brief states such as key derivation can pass
+between samples.
 
-**The code, addresses, ports, node ids, the info-hash, nonces and the room
-password are never published, and no hash of one.** Read the host's
-code on the status line and enter it through the Room code keyboard
-(`form.kbd.field=code`, eight digits). Keep the digits out of saved stills,
-request logs and receipts.
+**The code, addresses, ports, node ids, the info-hash, nonces, the session
+key and the room password are never published, and no hash of one.** Read
+the host's code on the status line and enter it through the Room code
+keyboard (`form.kbd.field=code`, eight digits). Keep the digits out of saved
+stills, request logs and receipts.
 
 Keys:
 
-- `focus` and `p2p.state`: `idle`, `deriving` (keys from the code), `dht`
-  (joining the DHT), `waiting` (a node answered and no candidate remains
-  queued or active), `punching`,
-  `connected` (peer verified, socket handed to the room), `failed`.
-  Publication can still be pending in `waiting`.
+- `focus` and `p2p.state`: `idle`, `deriving` (keys from the code, on the
+  room worker), `dht` (publishing), `waiting` (a guest: a node acknowledged
+  its record; a host: a close node acknowledged its first code), `punching`
+  (a record of the other side arrived), `connected` (mutual confirmation,
+  socket handed to the room), `failed`.
 - `p2p.gen`: counts attempts in this boot.
 - `p2p.role`: `none`, `host`, `guest`.
-- `p2p.code`: `present` while an attempt holds a code, else `absent`.
-- `p2p.nat`: `unknown`, `independent`, `dependent`, `inconsistent`.
-- `p2p.nodes`: DHT nodes that reported our address. `p2p.candidates`: peer
-  endpoints waiting, active or heard.
-- `p2p.acks`: announces of our own ordinary and second id that a DHT node
-  acknowledged in this attempt, refreshes included. `p2p.published`: nodes
-  holding a fresh acknowledgement (under 30 s; the adapter keeps eight per
-  id). Both are the adapter's own figures. `p2p.held`: traversal sends
-  the adapter's rate limiter held back and retried, cumulative; a load
-  figure, not a failure. Zero in `acks` and `published` means no guest on
-  another network can find this side yet; the host's status line then ends
-  `publishing…`. `p2p.peer_values`, `p2p.peer_sym`: answers that carried
-  an entry under the other side's ordinary id and its second id (the second
-  is never probed). Counts only; they stay readable after the attempt ends.
-- `p2p.cause`: `none`, `code_expired`, `no_room`, `no_direct_path`,
-  `dht_unreachable`, `socket`, `memory`, `cancelled`.
-- `p2p.connect_ms`: milliseconds from the start of discovery after key
-  derivation to peer verification, or `unknown`.
+- `p2p.code`: a host: `present` while its eight digits are on screen, else
+  `absent` (refreshing, ended, connected). A guest: `present` while it holds
+  its typed code.
+- `p2p.code_s`: a host's whole seconds left before its code changes (30 to
+  1), or `none` when no code is on screen. A count only.
+- `p2p.acks`, `p2p.published`: the adapter's own figures for the current
+  code's main record: acknowledged announces (refreshes included) and nodes
+  holding a fresh acknowledgement. `p2p.held`: traversal sends the adapter's
+  rate limiter held back and retried, cumulative; a load figure, not a
+  failure.
+- `p2p.peer_seen`, `p2p.peer_sym_seen`: `1` once an eligible record of the
+  other side (any, or its symmetric-NAT record) arrived, else `0`.
+- `p2p.legacy_frames`: frames of an older protocol revision set aside.
+- `p2p.cause`: `none`, `code_expired` (a host's room aged out), `no_room`
+  (a guest found no record under its code: invalid or expired),
+  `no_direct_path`, `dht_unreachable`, `socket`, `memory`, `cancelled`,
+  `stopped` (the adapter ended the attempt with an error).
+- `p2p.connect_ms`: milliseconds from accepting Create or Join to mutual
+  confirmation, or `unknown`.
 
 The room itself is then read from `ssc.form/1` (`form.state=hosting` or
 `joined`, members out of 2).
