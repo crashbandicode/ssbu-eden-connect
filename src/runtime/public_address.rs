@@ -69,7 +69,7 @@ fn lookup((name, visit, started, attempt): Job) -> Option<Ipv4Addr> {
 pub(super) struct Resolver(Option<(u32, usize)>, Helper<Job, Option<Ipv4Addr>>);
 
 impl Default for Resolver {
-    fn default() -> Self { Self(None, Helper::new("eden-dns", None, lookup)) }
+    fn default() -> Self { Self(None, Helper::new("eden-dns", Some(32 * 1024), lookup)) }
 }
 
 impl Resolver {
