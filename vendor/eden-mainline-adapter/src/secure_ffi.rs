@@ -327,8 +327,12 @@ pub unsafe extern "C" fn eden_room_v3_next_mark(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn eden_room_v3_take(handle: *mut c_void, out: *mut SecureHandoff) -> u32 {
-    if out.is_null() {
+pub unsafe extern "C" fn eden_room_v3_take_socket(
+    handle: *mut c_void,
+    out: *mut SecureHandoff,
+    out_socket: *mut usize,
+) -> u32 {
+    if out.is_null() || out_socket.is_null() {
         return INVALID;
     }
     call(handle, |handle| {
@@ -340,17 +344,25 @@ pub unsafe extern "C" fn eden_room_v3_take(handle: *mut c_void, out: *mut Secure
         };
         let binding = room.bound().into();
         let peer = handoff.authenticated.peer.into();
+        handle.replay = handoff.final_reply;
+        handle.retired_marks = std::mem::take(&mut room.marks);
+        let socket = handle.room.take()
+            .expect("live room just supplied its handoff")
+            .into_native_socket()
+            .expect("the C ABI creates only native sockets");
+        #[cfg(unix)]
+        let native = std::os::fd::IntoRawFd::into_raw_fd(socket) as usize;
+        #[cfg(windows)]
+        let native = std::os::windows::io::IntoRawSocket::into_raw_socket(socket) as usize;
         unsafe {
             out.write(SecureHandoff {
                 binding,
                 peer,
                 key: *handoff.authenticated.session_key(),
-                can_replay: u32::from(handoff.final_reply.is_some()),
-            })
-        };
-        handle.replay = handoff.final_reply;
-        handle.retired_marks = std::mem::take(&mut room.marks);
-        handle.room = None;
+                can_replay: u32::from(handle.replay.is_some()),
+            });
+            out_socket.write(native);
+        }
         OK
     })
 }

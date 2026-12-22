@@ -20,6 +20,7 @@ struct Attempt {
     guest_share: [u8; 65],
     response: Packet,
     duplicate_replies: u8,
+    alternate_confirmation_checked: bool,
     output: Spake2Output,
     deadline: u64,
 }
@@ -313,6 +314,7 @@ impl Host {
             guest_share: guest_share.try_into().expect("fixed share length"),
             response,
             duplicate_replies: 5,
+            alternate_confirmation_checked: false,
             output,
             deadline: now.saturating_add(CONFIRM_MS).min(invite.until),
         });
@@ -327,16 +329,27 @@ impl Host {
         now: u64,
         clock: impl FnOnce() -> u64,
     ) -> Result<Option<Packet>, HandshakeError> {
-        let Some(index) = self.pending.iter().position(|row| row.id == id) else {
+        let Some(index) = self.pending.iter().position(|row| {
+            row.id.context == id.context && row.id.source.ip() == id.source.ip()
+        }) else {
             return Ok(None);
         };
-        let pending = self.pending.swap_remove(index);
+        let pending = &mut self.pending[index];
         let Some(invite) = invites.into_iter().flatten().find(|invite| invite.serial == pending.serial)
         else { return Ok(None); };
+        let alternate = id.source != pending.id.source;
+        if alternate && std::mem::replace(&mut pending.alternate_confirmation_checked, true) {
+            return Ok(None);
+        }
+        let key = confirm(&pending.output, confirmation, invite.keys, id.context);
+        if alternate && key.is_err() {
+            return Err(HandshakeError::InvalidProof);
+        }
+        let pending = self.pending.swap_remove(index);
+        let key = key?;
         let response = id
             .context
             .packet(Message::HostConfirm, &pending.output.confirmation_mac);
-        let key = confirm(pending.output, confirmation, invite.keys, id.context)?;
         // Recheck the selected invite and room after confirmation work.
         self.tick(now.max(clock()));
         let now = self.monotonic_ms;

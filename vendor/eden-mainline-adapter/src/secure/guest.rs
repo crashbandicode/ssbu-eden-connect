@@ -34,6 +34,7 @@ pub struct Guest {
     sends: u8,
     sent_any: bool,
     confirmation_sent: bool,
+    alternate_confirmation_checked: bool,
 }
 
 impl Guest {
@@ -67,7 +68,48 @@ impl Guest {
             sends: 0,
             sent_any: false,
             confirmation_sent: false,
+            alternate_confirmation_checked: false,
         })
+    }
+
+    pub(super) fn matches_hello(&self, context: Context) -> bool {
+        context.epoch == self.context.epoch
+            && context.guest == self.context.guest
+            && context.slot == self.context.slot
+            && context.guest_offer == self.context.guest_offer
+    }
+
+    /// Follow one correlated Challenge without authenticating its source.
+    /// This keeps the original Hello and its recovery state intact.
+    pub(super) fn follow_challenge(
+        &self,
+        peer: SocketAddrV4,
+        frame: &Frame<'_>,
+        keys: &EpochSecret,
+        now: u64,
+        entropy: &mut impl Entropy,
+    ) -> Result<Option<Self>, HandshakeError> {
+        if !self.sent_any || self.expired(now) || !self.waiting_for_challenge()
+            || peer.ip() != self.peer.ip() || peer.port() == self.peer.port()
+            || frame.kind != Message::Challenge || !self.matches_hello(frame.context)
+            || keys.epoch() != frame.context.epoch
+        {
+            return Ok(None);
+        }
+        let (share, state) = start_guest(keys, frame.context, entropy)?;
+        Ok(Some(Self {
+            peer,
+            context: frame.context,
+            outbound: frame.context.packet(Message::GuestShare, &share),
+            step: Step::HostShare(Box::new(state)),
+            admitted: None,
+            until: self.until,
+            next_send: now,
+            sends: 0,
+            sent_any: false,
+            confirmation_sent: false,
+            alternate_confirmation_checked: false,
+        }))
     }
 
     pub fn peer(&self) -> SocketAddrV4 {
@@ -157,17 +199,14 @@ impl Guest {
         if now_ms >= self.until {
             self.step = Step::Closed;
         }
-        if peer != self.peer || keys.epoch() != self.context.epoch {
+        if peer.ip() != self.peer.ip() || keys.epoch() != self.context.epoch {
             return Ok(());
         }
         let Some(frame) = Frame::parse(bytes) else {
             return Ok(());
         };
-        if frame.context.epoch != self.context.epoch
-            || frame.context.guest != self.context.guest
-            || frame.context.slot != self.context.slot
-            || frame.context.guest_offer != self.context.guest_offer
-        {
+        let alternate = peer != self.peer;
+        if !self.matches_hello(frame.context) || (alternate && frame.kind != Message::HostConfirm) {
             return Ok(());
         }
         if matches!(self.step, Step::Challenge) && frame.kind == Message::Challenge {
@@ -199,15 +238,18 @@ impl Guest {
             self.outbound = outbound;
             self.next_send = now_ms;
             self.sends = 0;
-        } else if matches!(self.step, Step::HostConfirm(_))
-            && self.confirmation_sent
-            && frame.kind == Message::HostConfirm
-        {
-            let Step::HostConfirm(output) = std::mem::replace(&mut self.step, Step::Closed) else {
-                unreachable!("step checked above")
-            };
-            let key = confirm(*output, frame.body, keys, self.context)?;
-            self.admitted = Some(Authenticated { peer, key });
+        } else if let Step::HostConfirm(output) = &self.step {
+            if !self.confirmation_sent || frame.kind != Message::HostConfirm {
+                return Ok(());
+            }
+            if alternate && std::mem::replace(&mut self.alternate_confirmation_checked, true) {
+                return Ok(());
+            }
+            let key = confirm(output, frame.body, keys, self.context);
+            if !alternate || key.is_ok() {
+                self.step = Step::Closed;
+            }
+            self.admitted = Some(Authenticated { peer, key: key? });
         }
         Ok(())
     }

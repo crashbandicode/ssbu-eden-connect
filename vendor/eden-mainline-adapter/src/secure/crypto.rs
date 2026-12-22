@@ -88,9 +88,9 @@ pub(super) fn start_host(
     Ok((host_share, output))
 }
 
-/// Consume the SPAKE2 output and return the application key only after verification.
+/// Derive the application key only after peer confirmation succeeds.
 pub(super) fn confirm(
-    output: Spake2Output,
+    output: &Spake2Output,
     peer_mac: &[u8],
     keys: &EpochSecret,
     context: Context,
@@ -98,9 +98,8 @@ pub(super) fn confirm(
     output
         .verify_peer_confirmation(peer_mac)
         .map_err(|_| HandshakeError::InvalidProof)?;
-    let secret = output.into_session_key();
     let mut key = Zeroizing::new([0; 32]);
-    Hkdf::<Sha256>::new(None, secret.as_bytes())
+    Hkdf::<Sha256>::new(None, output.session_key.as_bytes())
         .expand_multi_info(
             &[
                 b"EDP3 game transport",

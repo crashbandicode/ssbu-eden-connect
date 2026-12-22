@@ -97,9 +97,13 @@ uint32_t eden_room_v3_tick(eden_room_v3_handle*, uint64_t utc_seconds,
     uint64_t now_ms, eden_room_v3_poll*);
 /* 0 registers trusted local activity; 1 marks full; 2 closes. */
 uint32_t eden_room_v3_local_state(eden_room_v3_handle*, uint32_t action, uint64_t now_ms);
-/* Success stops DHT reads and frees the native socket. Bind gameplay to binding before reading.
+/* Success stops DHT reads and transfers ownership of the original bound nonblocking UDP
+   socket to the caller. The handle retains marks and confirmation replay but cannot close
+   the transferred socket. Adopt it for gameplay or close it once using close (POSIX) or
+   closesocket (Windows). The socket output is a POSIX fd or Winsock SOCKET as uintptr_t.
+   Zero can be valid. On failure both outputs remain unchanged. A room hands off once.
    Gate gameplay packets on peer and key. Wipe the key once installed. */
-uint32_t eden_room_v3_take(eden_room_v3_handle*, eden_room_v3_handoff*);
+uint32_t eden_room_v3_take_socket(eden_room_v3_handle*, eden_room_v3_handoff*, uintptr_t* out_socket);
 /* Successful handoff only. Writes 32 lowercase ASCII hex bytes, without NUL.
  * Wipe the handoff key and password buffer after use. */
 uint32_t eden_room_v3_room_password(const eden_room_v3_handoff*, uint8_t out[32]);

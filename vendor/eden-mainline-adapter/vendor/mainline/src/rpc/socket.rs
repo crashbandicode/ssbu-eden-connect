@@ -185,6 +185,14 @@ impl KrpcSocket {
         })
     }
 
+    #[cfg(all(feature = "eden", not(target_os = "switch")))]
+    pub(super) fn into_native(self) -> Option<UdpSocket> {
+        match self.socket {
+            Transport::Native(socket) => Some(socket),
+            Transport::Caller(_) => None,
+        }
+    }
+
     // === Getters ===
 
     /// Returns the address the server is listening to.

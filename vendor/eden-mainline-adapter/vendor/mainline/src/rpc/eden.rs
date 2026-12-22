@@ -195,6 +195,12 @@ impl EdenRpc {
         self.rpc.local_addr()
     }
 
+    /// Stop DHT I/O and return the original bound native socket, if owned.
+    #[cfg(not(target_os = "switch"))]
+    pub fn into_native_socket(self) -> Option<std::net::UdpSocket> {
+        self.rpc.socket.into_native()
+    }
+
     /// Return the aggregate observation maintained by Mainline.
     pub fn public_address(&self) -> Option<SocketAddrV4> {
         self.rpc.public_address()
@@ -228,6 +234,16 @@ impl EdenRpc {
     /// visit learned from a real reply can overtake once per destination window.
     /// Everything else uses first-round priority and FIFO within each class.
     pub fn advance_traversals(&mut self, main: Option<Id>, paused: &[Id]) {
+        self.dispatch_visits(main, paused, false);
+    }
+
+    /// Dispatch only the preview's preferred visit per destination IP,
+    /// sharing the main traversal's rolling overtake and wire limits.
+    pub fn advance_preview(&mut self, target: Id) {
+        self.dispatch_visits(Some(target), &[], true);
+    }
+
+    fn dispatch_visits(&mut self, main: Option<Id>, paused: &[Id], preview: bool) {
         let socket = &mut self.rpc.socket;
         let queries = &mut self.rpc.iterative_queries;
         let now = Instant::now();
@@ -238,12 +254,12 @@ impl EdenRpc {
         let mut waiting = Vec::new();
         let mut priority = HashMap::new();
         for (&target, query) in queries.iter_mut() {
-            if paused.contains(&target) { continue; }
+            if paused.contains(&target) || (preview && Some(target) != main) { continue; }
             query.queue_closest(socket, false);
             for &visit in query.eden_waiting() {
-                if Some(target) == main && !visit.first_round
+                if Some(target) == main && (preview || !visit.first_round)
                     && !self.last_priority.contains_key(visit.address.ip())
-                    && query.eden_is_ranked(visit.address)
+                    && (preview || query.eden_is_ranked(visit.address))
                 {
                     priority.entry(*visit.address.ip()).or_insert(visit.order);
                 }
@@ -256,6 +272,7 @@ impl EdenRpc {
         waiting.sort_unstable_by_key(|(_, visit)| (!preferred(visit), !visit.first_round, visit.order));
         let mut blocked = HashSet::new();
         for (target, visit) in waiting {
+            if preview && !preferred(&visit) { continue; }
             let ip = *visit.address.ip();
             if blocked.contains(&ip) || self.rate_ready.contains_key(&ip) {
                 continue;

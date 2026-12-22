@@ -104,6 +104,7 @@ struct Publication {
     traversal_completed: bool,
     rank_ready: bool,
     close_ack: bool,
+    spent: u32,
     early_spent: u8,
     acks: u32,
 }
@@ -118,6 +119,7 @@ impl Publication {
             traversal_completed: false,
             rank_ready: false,
             close_ack: false,
+            spent: 0,
             early_spent: 0,
             acks: 0,
         }
@@ -183,6 +185,8 @@ pub struct Room {
     rpc: EdenRpc,
     targets: Vec<Target>,
     main: Option<(Id, u64)>,
+    preview: Option<(Id, u64)>,
+    preview_reserve: Duration,
     pending: HashMap<u32, Pending>,
     pub events: VecDeque<Event>,
     pub deferred: u32,
@@ -220,6 +224,7 @@ impl Room {
         let created = Instant::now();
         Self {
             rpc, targets: Vec::new(), main: None, pending: HashMap::new(), events: VecDeque::new(),
+            preview: None, preview_reserve: Duration::ZERO,
             deferred: 0, created, last_credit: created,
             fast_pending: HashMap::new(),
             fast_window: VecDeque::new(), ordinary_window: VecDeque::new(),
@@ -232,6 +237,11 @@ impl Room {
     }
 
     pub fn bound(&self) -> SocketAddrV4 { self.rpc.local_addr() }
+
+    #[cfg(not(target_os = "switch"))]
+    pub(crate) fn into_native_socket(self) -> Option<std::net::UdpSocket> {
+        self.rpc.into_native_socket()
+    }
 
     pub fn bootstrap(&mut self, seeds: &[SocketAddrV4]) {
         let seeds: Vec<_> = seeds.iter().copied().filter(|address| allowed_seed(*address, self.lan)).collect();
@@ -248,6 +258,20 @@ impl Room {
 
     pub(crate) fn stage_publication(&mut self, id: Id, generation: u64) -> bool {
         self.register(id, generation, Some(None), false)
+    }
+
+    // The host supplies the remaining interval from its display clock. Bank
+    // only what cannot refill before preparation. Never mint credit or change
+    // the active main, peer lookups, or the eligibility of an ACK.
+    pub(crate) fn plan_preview(&mut self, due_in: Option<Duration>, preview: Option<(Id, u64)>) {
+        self.preview = preview;
+        self.preview_reserve = due_in.map_or(Duration::ZERO, |left| CAPACITY.saturating_sub(left));
+    }
+
+    fn waiting_preview(&self) -> Option<usize> {
+        let (id, generation) = self.preview?;
+        self.targets.iter().position(|target| target.id == id && target.generation == generation
+            && target.publish.as_ref().is_some_and(|p| !p.close_ack))
     }
 
     pub(crate) fn promote_publication(&mut self, id: Id, generation: u64) {
@@ -540,9 +564,14 @@ impl Room {
             }
             if !received { break; }
         }
-        let publishing_first_record = self.waiting_for_close_ack().is_some();
-        if publishing_first_record {
-            self.publish();
+        // A completed traversal can already be due for recovery. Observe
+        // completion and ACK rank before start_traversals replaces it, even
+        // when peer rechecks are scheduled ahead of auxiliary sends.
+        self.update_publications();
+        let preview = self.waiting_preview().map(|index| self.targets[index].id);
+        let urgent = self.waiting_for_close_ack().is_some() || preview.is_some();
+        if urgent {
+            self.dispatch_publications();
         }
         let waiting = self.waiting_for_close_ack();
         let paused = waiting.map_or_else(Vec::new, |index| self.optional_targets(index));
@@ -551,14 +580,19 @@ impl Room {
             .is_some_and(|publication| !publication.traversal_completed)).map(|index| self.targets[index].id);
         let now = Instant::now();
         self.start_traversals(now, &paused, main_first_pass);
+        // A cached preview can sit behind dozens of older first visits to
+        // one IP. Give it the existing single overtake before rechecks.
+        if let Some(id) = preview.filter(|_| waiting.is_none()) {
+            self.rpc.advance_preview(id);
+        }
         self.lookup_more(now, &paused, main_first_pass.is_some());
         if main_first_pass.is_none() {
             self.maintain_peer_lookups(now, &paused);
         }
         // After the close publication ACK, let due foreground rechecks use
         // their available wire slot before auxiliary announcements and visits.
-        if !publishing_first_record {
-            self.publish();
+        if !urgent {
+            self.dispatch_publications();
         }
         self.rpc.advance_traversals(main, &paused);
     }
@@ -856,11 +890,14 @@ impl Room {
         }
     }
 
+    #[cfg(test)]
     fn publish(&mut self) {
+        self.update_publications();
+        self.dispatch_publications();
+    }
+
+    fn update_publications(&mut self) {
         let now = Instant::now();
-        self.credit = (self.credit + now.duration_since(self.last_credit)).min(CAPACITY);
-        self.last_credit = now;
-        self.pending.retain(|_, p| p.expires > now);
         for target in self.targets.iter_mut().filter(|target| target.publish.is_some()) {
             let rank_ready = target.ranked(now).filter(|(_, candidate)| candidate.has_token(now))
                 .nth(REPLICAS - 1).is_some_and(|(_, candidate)| {
@@ -877,12 +914,34 @@ impl Room {
                 publication.close_ack |= close_ack;
             }
         }
+    }
+
+    fn dispatch_publications(&mut self) {
+        let now = Instant::now();
+        self.credit = (self.credit + now.duration_since(self.last_credit)).min(CAPACITY);
+        self.last_credit = now;
+        self.pending.retain(|_, p| p.expires > now);
         let main = self.main_index();
+        // Once the displayed main is acknowledged, the next invite has a
+        // deadline. Don't spend its reserve on LAN words, the neighbouring
+        // hour or extra replicas of the already published invite.
+        let preview = self.waiting_preview();
+        let first = self.waiting_for_close_ack();
+        let reserve = if first.is_some() {
+            Duration::ZERO
+        } else if preview.is_some() {
+            CAPACITY
+        } else {
+            self.preview_reserve
+        };
         let mut paced = Vec::new();
         while self.pending.len() < MAX_INFLIGHT && self.credit >= CREDIT {
             let mut best = None;
             for (target_index, target) in self.targets.iter().enumerate() {
                 let Some(publication) = &target.publish else { continue; };
+                if preview != Some(target_index) && self.credit < reserve + CREDIT {
+                    continue;
+                }
                 if let Some(main_index) = main.filter(|index| *index != target_index) {
                     let main_target = &self.targets[main_index];
                     if main_target.publish.as_ref().is_some_and(|main| !main.close_ack) {
@@ -896,7 +955,7 @@ impl Room {
                                     && request.address == candidate.address
                             })
                     }).count();
-                    if self.credit < CREDIT * (owed as u32 + 1) {
+                    if preview != Some(target_index) && self.credit < CREDIT * (owed as u32 + 1) {
                         continue;
                     }
                 }
@@ -915,7 +974,11 @@ impl Room {
                     if pending || (c.ack.is_some() && !due) { continue; }
                     let priority = if c.attempts != 0 { 2 } else if due { 0 } else { 1 };
                     if priority == 2 && self.credit < RETRY_RESERVE + CREDIT { continue; }
-                    let priority = (main.is_some_and(|main_index| main_index != target_index), priority);
+                    // A complete LAN hint needs all three words. Share equal-
+                    // priority sends among auxiliaries before repeating any one
+                    // of them. Pending sends count too, even before their ACKs.
+                    let priority = (main.is_some_and(|main_index| main_index != target_index),
+                        priority, publication.spent);
                     if best.is_none_or(|(old, _, _, _, _)| priority < old) {
                         best = Some((priority, target_index, index, rank + 1, refresh));
                     }
@@ -939,6 +1002,7 @@ impl Room {
                 self.deferred = self.deferred.saturating_add(1);
                 continue;
             }
+            publication.spent = publication.spent.saturating_add(1);
             self.credit -= CREDIT;
             if !publication.settled() {
                 publication.early_spent += 1;
@@ -1422,6 +1486,33 @@ mod tests {
     }
 
     #[test]
+    fn queued_preview_has_one_first_visit_then_yields_to_older_queries() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let seeds = [SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 3)];
+        let sent = DatagramQueue::default();
+        let blocked = Arc::new(AtomicBool::new(true));
+        let mut room = Room::with_datagram(ContendedSocket {
+            receive: DatagramQueue::default(), sent: sent.clone(),
+            blocked: blocked.clone(), busy_ip: Ipv4Addr::LOCALHOST,
+        }, &seeds, true).unwrap();
+        let old = Id::from([1; 20]);
+        let next = Id::from([2; 20]);
+        assert!(room.start(old, 1, None));
+        room.tick();
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(room.stage_publication(next, 2));
+        room.plan_preview(None, Some((next, 2)));
+        blocked.store(false, Ordering::Relaxed);
+        room.tick();
+        let packets = sent.lock().unwrap();
+        assert_eq!(packets.len(), 4);
+        for ((_, packet), expected) in packets.iter().zip([next, old, old, next]) {
+            assert!(sent_get(packet, expected));
+        }
+    }
+
+    #[test]
     fn main_learned_visit_gets_one_turn_before_older_work_on_the_same_ip() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1508,6 +1599,116 @@ mod tests {
         assert!(room.rpc.has_traversal(lan_publish));
         assert!(room.rpc.has_traversal(lan_lookup));
         assert_eq!(room.publication_stats(main, 1).acks, 2);
+    }
+
+    #[test]
+    fn overdue_preview_latches_completion_before_same_tick_recovery() {
+        let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
+        let mut room = Room::with_datagram(BufferedSocket(DatagramQueue::default()), &[seed], true).unwrap();
+        let id = Id::from([1; 20]);
+        assert!(room.stage_publication(id, 2));
+        room.plan_preview(None, Some((id, 2)));
+        // State immediately after poll retired a long traversal. There is
+        // no current main after display expiry. An issuer has a fresh token,
+        // but no ACK and all four speculative sends have been spent.
+        let now = Instant::now();
+        let target = &mut room.targets[0];
+        target.traversed = true;
+        target.queried = now - LOOKUP_RECOVERY;
+        target.publish.as_mut().unwrap().early_spent = EARLY_PUBLISH_CREDITS;
+        target.record(seed, Id::from([2; 20]), Some(vec![1]), now, true);
+        assert!(!room.rpc.has_traversal(id));
+        room.tick();
+        assert!(room.rpc.has_traversal(id), "recovery was due on the same tick");
+        assert!(room.targets[0].publish.as_ref().unwrap().traversal_completed);
+        assert_eq!(room.pending.len(), 1, "settled replica can spend the reserve");
+        assert!(!room.publication_close_acked(id, 2), "still requires a real ACK");
+    }
+
+    #[test]
+    fn preview_banks_real_refill_and_wins_over_settled_auxiliary_work() {
+        let (mut room, _) = buffered_room();
+        let main = Id::from([1; 20]);
+        let lan = Id::from([2; 20]);
+        let preview = Id::from([3; 20]);
+        let now = Instant::now();
+        let add = |target: &mut Target, n| {
+            let address = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, n), 2);
+            target.record(address, Id::from([n; 20]), Some(vec![1]), now, true);
+        };
+        assert!(room.start(main, 1, Some(None)));
+        assert!(room.start(lan, 1, Some(Some(4))));
+        room.fixture_ack(main, 1);
+        room.targets[1].publish.as_mut().unwrap().traversal_completed = true;
+        for n in 1..=8 { add(&mut room.targets[1], n); }
+        room.plan_preview(Some(CREDIT * 2), None);
+        room.publish();
+        assert_eq!(room.pending.len(), 2);
+        assert_eq!(room.credit, CAPACITY - CREDIT * 2);
+        room.pending.clear();
+        room.plan_preview(Some(Duration::ZERO), None);
+        room.publish();
+        assert!(room.pending.is_empty(), "credit is banked while preparation waits");
+        assert!(room.credit < CAPACITY, "planning cannot fabricate credits");
+        room.last_credit = Instant::now() - CREDIT * 2;
+        assert!(room.stage_publication(preview, 2));
+        room.plan_preview(None, Some((preview, 2)));
+        for n in 9..=14 { add(&mut room.targets[2], n); }
+        room.publish();
+        assert_eq!(room.pending.len(), usize::from(EARLY_PUBLISH_CREDITS));
+        assert!(room.pending.values().all(|p| p.target == preview));
+        assert_eq!(room.credit, SETTLED_PUBLISH_RESERVE);
+        assert_eq!(room.main, Some((main, 1)));
+        assert!(!room.publication_close_acked(preview, 2));
+        room.fixture_ack(preview, 2);
+        room.publish();
+        assert!(room.pending.values().any(|p| p.target == lan), "release on close ACK");
+    }
+
+    #[test]
+    fn limited_preparation_credit_reaches_every_lan_word_and_the_edge() {
+        let (mut room, _) = buffered_room();
+        let main = Id::from([1; 20]);
+        assert!(room.start(main, 1, Some(None)));
+        room.fixture_ack(main, 1);
+        for i in 2u8..=5 {
+            let port = (i < 5).then_some(u16::from(i));
+            assert!(room.register(Id::from([i; 20]), u64::from(i), Some(port), false));
+            let target = room.targets.last_mut().unwrap();
+            target.publish.as_mut().unwrap().traversal_completed = true;
+            for j in 1..=4 {
+                let address = SocketAddrV4::new(Ipv4Addr::new(127, 0, i, j), 2);
+                target.record(address, Id::from([j; 20]), Some(vec![1]), Instant::now(), true);
+            }
+        }
+        room.plan_preview(Some(CREDIT * 4), None);
+        room.publish();
+        assert_eq!(room.pending.len(), 4);
+        for target in &room.targets[1..] {
+            assert!(room.pending.values().any(|p| p.target == target.id));
+        }
+        assert_eq!(room.credit, CAPACITY - CREDIT * 4);
+    }
+
+    #[test]
+    fn preview_cannot_preempt_an_unacknowledged_main_or_reuse_a_generation() {
+        let (mut room, _) = buffered_room();
+        let main = Id::from([1; 20]);
+        let preview = Id::from([2; 20]);
+        assert!(room.start(main, 1, Some(None)));
+        assert!(room.stage_publication(preview, 2));
+        room.plan_preview(None, Some((preview, 2)));
+        for (i, target) in room.targets.iter_mut().enumerate() {
+            let n = i as u8 + 1;
+            target.record(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, n), 2),
+                Id::from([n; 20]), Some(vec![1]), Instant::now(), true);
+        }
+        room.publish();
+        assert_eq!(room.pending.len(), 1);
+        assert!(room.pending.values().all(|p| p.target == main));
+        room.cancel(2);
+        assert!(room.stage_publication(preview, 3));
+        assert!(room.waiting_preview().is_none());
     }
 
     #[test]
