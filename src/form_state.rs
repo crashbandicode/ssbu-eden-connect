@@ -27,6 +27,8 @@ pub const MAX_PAYLOAD: usize = 640;
 pub const HOST_MAX: usize = 15;
 pub const PORT_MAX: usize = 5;
 pub const PASSWORD_MAX: usize = 32;
+/// A room code is exactly eight digits.
+pub const CODE_MAX: usize = 8;
 
 /// The keyboard a form field opens. Host and port use the number pad.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +41,7 @@ pub struct Layout {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Typed { Host, Port, Password, Email, AccountPassword }
+pub enum Typed { Host, Port, Password, Email, AccountPassword, Code }
 
 impl Typed {
     pub const fn layout(self, account_password_max: u32) -> Layout {
@@ -49,6 +51,7 @@ impl Typed {
             Self::Password => Layout { mode: 0, left_symbol: None, limit: PASSWORD_MAX as u32 },
             Self::Email => Layout { mode: 2, left_symbol: None, limit: 254 },
             Self::AccountPassword => Layout { mode: 0, left_symbol: None, limit: account_password_max },
+            Self::Code => Layout { mode: 1, left_symbol: None, limit: CODE_MAX as u32 },
         }
     }
 
@@ -58,6 +61,7 @@ impl Typed {
         match self {
             Self::Host => !text.is_empty() && text.len() <= HOST_MAX && text.bytes().all(|b| b.is_ascii_digit() || b == b'.'),
             Self::Port => !text.is_empty() && text.len() <= PORT_MAX && text.bytes().all(|b| b.is_ascii_digit()),
+            Self::Code => text.len() == CODE_MAX && text.bytes().all(|b| b.is_ascii_digit()),
             Self::Password | Self::Email | Self::AccountPassword => true,
         }
     }
@@ -69,11 +73,12 @@ impl Typed {
             Self::Password => 3,
             Self::Email => 4,
             Self::AccountPassword => 5,
+            Self::Code => 6,
         }
     }
 }
 
-const TYPED_NAMES: [&str; 6] = ["none", "host", "port", "password", "email", "account_password"];
+const TYPED_NAMES: [&str; 7] = ["none", "host", "port", "password", "email", "account_password", "code"];
 
 /// What one field holds, without its value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -139,8 +144,8 @@ impl Class {
             _ if reason == crate::relay::official::MOD_MISMATCH => Self::Version,
             "banned" | "kicked" => Self::Host,
             "name_collision" | "ip_collision" => Self::Name,
-            "unreachable" | "socket_open" => Self::Unreachable,
-            "admission_timeout" => Self::Timeout,
+            "unreachable" | "socket_open" | "p2p_no_room" | "p2p_no_direct_path" | "p2p_dht_unreachable" => Self::Unreachable,
+            "admission_timeout" | "p2p_code_expired" => Self::Timeout,
             "room_closed" | "disconnected" => Self::Closed,
             r if r.starts_with("unavailable") => Self::Scope,
             _ => Self::Other,
@@ -261,9 +266,9 @@ impl Default for Taps {
     fn default() -> Self { Self::new() }
 }
 
-const PAGE_NAMES: [&str; 14] = [
+const PAGE_NAMES: [&str; 15] = [
     "unknown", "none", "button", "menu", "join", "host", "private", "private_host", "private_join",
-    "official", "account", "returning", "departing", "solo",
+    "official", "account", "returning", "departing", "solo", "code",
 ];
 
 const fn page_code(page: Page) -> u32 {
@@ -281,6 +286,7 @@ const fn page_code(page: Page) -> u32 {
         Page::Returning => 11,
         Page::Departing => 12,
         Page::SoloSettings => 13,
+        Page::Code => 14,
     }
 }
 
@@ -289,7 +295,8 @@ fn focus(page: u8, index: u8) -> &'static str {
     const ROOM: [&str; 5] = ["host", "port", "password", "players", "submit"];
     const HOST_ROOM: [&str; 5] = ["seats", "port", "password", "players", "submit"];
     const PRIVATE_ROOM: [&str; 3] = ["host", "port", "submit"];
-    const MENU: [&str; 4] = ["join_room", "host_room", "opensmash", "account"];
+    const MENU: [&str; 5] = ["join_room", "host_room", "opensmash", "account", "room_by_code"];
+    const CODE: [&str; 3] = ["create", "code", "submit"];
     const PRIVATE: [&str; 4] = ["private_join", "private_host", "official", "solo"];
     const OFFICIAL: [&str; 4] = ["region", "password", "browser", "submit"];
     let rows: &[&str] = match page {
@@ -300,6 +307,7 @@ fn focus(page: u8, index: u8) -> &'static str {
         6 => &PRIVATE,
         7 | 8 => &PRIVATE_ROOM,
         9 => &OFFICIAL,
+        14 => &CODE,
         _ => &[],
     };
     rows.get(usize::from(index)).copied().unwrap_or(if page <= 1 { "none" } else { "other" })

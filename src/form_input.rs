@@ -6,17 +6,17 @@ pub(crate) mod lobby_keys;
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, AcqRel, Relaxed}};
 
 #[derive(Clone,Copy,PartialEq,Eq,Default)]
-pub(crate) enum Page { #[default] Native, Button, Menu, Join, Host, Private, PrivateHost, PrivateJoin, Official, Account, Returning, Departing, SoloSettings }
+pub(crate) enum Page { #[default] Native, Button, Menu, Join, Host, Private, PrivateHost, PrivateJoin, Official, Account, Returning, Departing, SoloSettings, Code }
 
 impl Page {
     pub(crate) fn has_keyboard(self) -> bool {
-        matches!(self, Self::Join | Self::Host | Self::Account | Self::PrivateJoin | Self::PrivateHost | Self::Official | Self::SoloSettings)
+        matches!(self, Self::Join | Self::Host | Self::Account | Self::PrivateJoin | Self::PrivateHost | Self::Official | Self::SoloSettings | Self::Code)
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
-pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, SignIn, SignOut, FewerSeats, MoreSeats, OfficialForm, Region, OpenSmashMenu=40, InternalOnline, NextService, SoloSettings=48, SoloService, SoloPrivacy, SoloSave }
+pub(crate) enum Action { JoinForm=1, HostForm, Address, Port, Password, Submit, Players, AccountForm, Email, AccountPassword, PrivateJoin, PrivateHost, SignIn, SignOut, FewerSeats, MoreSeats, OfficialForm, Region, CodeForm, CodeCreate, Code, OpenSmashMenu=40, InternalOnline, NextService, SoloSettings=48, SoloService, SoloPrivacy, SoloSave }
 
 pub(crate) const SOLO_ACTIONS: [Action; 5] = [
     Action::SoloService, Action::Region, Action::SoloPrivacy, Action::Password, Action::SoloSave,
@@ -27,6 +27,9 @@ pub(crate) const ACCOUNT_ACTIONS: [Action; 4] = [Action::SignIn, Action::SignOut
 pub(crate) const PRIVATE_ACTIONS: [Action; 4] = [
     Action::PrivateJoin, Action::PrivateHost, Action::OfficialForm, Action::SoloSettings,
 ];
+
+/// The Room by code page: create a room, type a code, join with it.
+pub(crate) const CODE_ACTIONS: [Action; 3] = [Action::CodeCreate, Action::Code, Action::Submit];
 
 pub(crate) const ROOM_FIELDS: [Action; 5] = [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit];
 
@@ -51,7 +54,7 @@ impl FormRequests {
     pub(crate) const fn new() -> Self { Self(AtomicU64::new(0)) }
 
     pub(crate) fn post(&self, visit: u32, action: Action) -> bool {
-        let field = matches!(action, Action::Address | Action::Port | Action::Password | Action::Email | Action::AccountPassword);
+        let field = matches!(action, Action::Address | Action::Port | Action::Password | Action::Email | Action::AccountPassword | Action::Code);
         let word = (u64::from(visit) << 32) | if field { APPLET } else { 0 } | action as u64;
         self.0.compare_exchange(0, word, AcqRel, Relaxed).is_ok()
     }

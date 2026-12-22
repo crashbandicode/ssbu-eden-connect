@@ -15,6 +15,11 @@ pub(super) enum Status {
     Account(&'static str),
     Left,
     Failed(&'static str),
+    /// A guest looks for the room of its code.
+    Finding,
+    /// A room by code. The code is on screen only until the other player is verified, and
+    /// only in this line: never in a log, a Bridge key or a file.
+    ByCode(Option<[u8; 8]>, Occupancy),
 }
 
 static LINE: Mutex<(Status, [u8; 96], u64)> = Mutex::new((Status::Idle, [0; 96], 0));
@@ -36,6 +41,12 @@ pub(super) fn publish(value: Status) {
         Status::Regional(server, members) => format!("{server} · Local Wireless · {members} online"),
         Status::Account(message) => message.into(),
         Status::Left => "Left the room".into(),
+        Status::Finding => "Finding the room…".into(),
+        Status::ByCode(Some(code), _) => {
+            let digits = core::str::from_utf8(&code).unwrap_or_default();
+            format!("Room code: {} {} · waiting for the other player", &digits[..digits.len().min(4)], &digits[digits.len().min(4)..])
+        }
+        Status::ByCode(None, n) => format!("Room by code · connected · {n}"),
         Status::Failed(reason) => match reason {
             // restriction: LW-SCOPE
             "unavailable: not in local wireless" => "Unavailable outside Local Wireless",
@@ -55,6 +66,12 @@ pub(super) fn publish(value: Status) {
             // restriction: ROOM-ADMISSION
             "banned" => "Join refused by the host",
             "socket_open" => "Could not open the room socket",
+            "p2p_no_room" => "No room with this code",
+            "p2p_code_expired" => "Code expired",
+            "p2p_no_direct_path" => "No direct path to the other player",
+            "p2p_dht_unreachable" => "Could not reach the DHT",
+            "p2p_cancelled" => "Cancelled",
+            "p2p_memory" => "Not enough memory for a room by code",
             _ => "Room connection failed",
         }.into(),
     };
@@ -80,6 +97,9 @@ fn form_status(value: Status) {
         Status::Regional(..) => (State::Online, Class::None, None),
         Status::Account(_) => (State::Account, Class::None, None),
         Status::Left => (State::Left, Class::None, None),
+        Status::Finding => (State::Connecting, Class::None, None),
+        Status::ByCode(Some(_), n) => (State::Hosting, Class::None, room(n)),
+        Status::ByCode(None, n) => (if n.members > 1 { State::Joined } else { State::Hosting }, Class::None, room(n)),
         Status::Failed(reason) => { let class = Class::of(reason); (class.state(), class, None) }
     };
     FORM.status(state, class, members);
@@ -94,7 +114,9 @@ fn fixed_part(value: Status, text: &str) -> String {
         Status::Hosting(super::public_address::Address::Pending, ..) => "Hosting on port".into(),
         Status::Hosting(..) => "Public IP".into(),
         Status::Regional(server, _) => format!("{server} · Local Wireless"),
-        Status::Idle | Status::Pending | Status::Account(_) | Status::Left | Status::Failed(_) => text.to_owned(),
+        Status::ByCode(Some(_), _) => "Room code".into(),
+        Status::ByCode(None, _) => "Room by code".into(),
+        Status::Idle | Status::Pending | Status::Account(_) | Status::Left | Status::Failed(_) | Status::Finding => text.to_owned(),
     }
 }
 

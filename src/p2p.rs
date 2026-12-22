@@ -7,3 +7,4 @@ pub(crate) mod blake2b;
 pub(crate) mod code;
 pub(crate) mod nat;
 pub(crate) mod session;
+pub(crate) mod state;

@@ -111,6 +111,9 @@ fn host_and_port_keyboards_are_number_pads_and_accept_only_their_characters() {
     for ok in ["1", "65535", "00080"] { assert!(Typed::Port.accepts(ok), "{ok}"); }
     for bad in ["", "-1", "1.0", "123456", "8o"] { assert!(!Typed::Port.accepts(bad), "{bad}"); }
     assert!(Typed::Password.accepts("any text: 1.2"));
+    assert_eq!(Typed::Code.layout(0), Layout { mode: 1, left_symbol: None, limit: 8 });
+    assert!(Typed::Code.accepts("00012345"));
+    for bad in ["", "1234567", "123456789", "1234 567", "1234-567", "1234567a"] { assert!(!Typed::Code.accepts(bad), "{bad}"); }
 }
 
 #[test]
@@ -143,7 +146,7 @@ fn the_documented_values_are_the_encoded_ones() {
     assert_eq!(listed("form.kbd.field"), set(&TYPED_NAMES));
     assert_eq!(listed("form.kbd.last"), set(&OUTCOME_NAMES));
     let mut foci = BTreeSet::new();
-    for page in 0..=13u8 {
+    for page in 0..=14u8 {
         for index in 0..=6u8 { foci.insert(focus(page, index).to_owned()); }
     }
     assert_eq!(listed("form.focus"), foci);
@@ -162,7 +165,7 @@ fn every_variant_has_its_listed_name_and_the_registration_is_fixed() {
         FORM.status(state, Class::None, None);
         assert_eq!(value(&block(&FORM.snapshot()), "form.state"), STATE_NAMES[i]);
     }
-    let typed = [Typed::Host, Typed::Port, Typed::Password, Typed::Email, Typed::AccountPassword];
+    let typed = [Typed::Host, Typed::Port, Typed::Password, Typed::Email, Typed::AccountPassword, Typed::Code];
     let outcomes = [Outcome::Ok, Outcome::Rejected, Outcome::Cancel, Outcome::Fail];
     for (i, t) in typed.into_iter().enumerate() {
         for (j, o) in outcomes.into_iter().enumerate() {

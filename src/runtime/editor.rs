@@ -102,6 +102,8 @@ pub(super) struct Editor {
     submitted: bool,
     hosting: bool,
     private:bool,
+    /// The Room by code page: `Some(true)` creates a room, `Some(false)` joins with `password`.
+    code: Option<bool>,
     official: Option<crate::relay::official::Choice>,
     profile: Profile,
     signin: Option<bool>,
@@ -131,7 +133,7 @@ fn label<const N:usize>(value: &str) -> [u8; N] {
 }
 impl Editor {
     pub(super) fn new() -> Self {
-        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,unowned:None,solo:None,lobby_editor:None,
+        Self {visit:0,submitted:false,hosting:false,signin:None,private:false,code:None,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,unowned:None,solo:None,lobby_editor:None,
             account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
             ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None}
     }
@@ -179,7 +181,7 @@ impl Editor {
         let initial=match field {
             Field::Address => self.ip.map(|ip| ip.to_string()).unwrap_or_default(),
             Field::Port => self.port.to_string(),
-            Field::Password | Field::AccountPassword | Field::Email => String::new(),
+            Field::Password | Field::AccountPassword | Field::Email | Field::Code => String::new(),
         };
         let applet=std::thread::Builder::new().name("eden-keyboard".into())
             .spawn(move || keyboard::show_native(field,&initial));
@@ -219,6 +221,13 @@ impl Editor {
                         Ok(port)=>{self.port=port.get();""},
                         Err(_)=>"Enter a port from 1 to 65535",
                     },
+                    // restriction: ENTRY-CHARSET
+                    Field::Code if !field.typed().accepts(&value) => "Enter the eight digits",
+                    Field::Code => {
+                        erase(&mut self.password);
+                        std::mem::swap(&mut self.password, &mut value);
+                        ""
+                    }
                     Field::Email => {
                         if valid_email(&value) {
                             erase(&mut self.account.email);
@@ -447,6 +456,8 @@ impl Editor {
                 if super::local_scene::MODE.permits(Some(entered)) && visit == VISIT.load(Ordering::Acquire) {
                     if let Some(file) = self.signin.take() {
                         dispatch(Command::SignIn {file},Profile::Eden);
+                    } else if let Some(create) = self.code {
+                        dispatch(if create { Command::CodeHost } else { Command::CodeJoin(&self.password) }, Profile::Eden);
                     } else if let Some(region) = self.official {
                         dispatch(Command::OfficialJoin(region, &self.password), Profile::OpenSmash);
                     } else if self.private {
@@ -558,6 +569,7 @@ impl Editor {
                 erase(&mut self.password);
                 room_status::publish(room_status::Status::Idle);
                 self.official=None;
+                self.code=None;
                 self.editing_account=false;
                 self.hosting=n==Action::HostForm as u8 || n==Action::PrivateHost as u8;
                 self.private=n==Action::PrivateJoin as u8 || n==Action::PrivateHost as u8;
@@ -572,7 +584,7 @@ impl Editor {
             }
             n if n==Action::OfficialForm as u8 => {
                 erase(&mut self.password);
-                self.editing_account=false; self.private=false; self.hosting=false;
+                self.editing_account=false; self.private=false; self.hosting=false; self.code=None;
                 self.official=Some(Default::default()); self.publish("");
             }
             n if n==Action::Region as u8 => {
@@ -582,8 +594,24 @@ impl Editor {
                 }
                 self.publish("");
             }
+            n if n==Action::CodeForm as u8 => {
+                erase(&mut self.password);
+                room_status::publish(room_status::Status::Idle);
+                self.official=None; self.editing_account=false; self.private=false; self.hosting=false;
+                self.profile=Profile::Eden;
+                self.code=Some(false);
+                self.publish("");
+            }
+            n if n==Action::Code as u8 && self.code.is_some() => self.edit(Field::Code),
+            n if n==Action::CodeCreate as u8 && self.code.is_some() => {
+                self.signin=None;
+                self.code=Some(true);
+                room_status::publish(room_status::Status::Pending);
+                self.submitted=true;
+                SUBMITTED.store(visit,Ordering::Release);
+            }
             n if n==Action::AccountForm as u8 => {
-                self.official=None;
+                self.official=None; self.code=None;
                 erase(&mut self.password);
                 self.editing_account=true;
                 self.initialize_account();
@@ -615,7 +643,10 @@ impl Editor {
             n if n==Action::Password as u8 =>self.edit(Field::Password),
             n if n==Action::Submit as u8 => {
                 self.signin=None;
-                if self.official.is_some() {
+                if self.code.is_some() {
+                    if crate::p2p::code::normalise(&self.password).is_none() {self.publish("Enter the room code");return;}
+                    self.code=Some(false);
+                } else if self.official.is_some() {
                     if let Err(message) = crate::relay::official::partition(&self.password, super::v3_lobby::enabled()) {
                         self.publish(message); return;
                     }

@@ -17,7 +17,7 @@ const SDK_SUCCESS:u32=0;
 const SDK_CANCEL:u32=0x29f;
 pub(super) enum KeyboardResult{Confirmed(String),Cancelled,Failed(u32)}
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(super) enum Field { Address, Port, Password, Email, AccountPassword }
+pub(super) enum Field { Address, Port, Password, Email, AccountPassword, Code }
 
 impl Field {
     fn title(self) -> &'static str {
@@ -25,6 +25,7 @@ impl Field {
             Self::Address => "Host IP",
             Self::Port => "Port",
             Self::Email => "Email",
+            Self::Code => "Room code",
             Self::Password | Self::AccountPassword => "Password",
         }
     }
@@ -36,6 +37,7 @@ impl Field {
             Self::Password => Typed::Password,
             Self::Email => Typed::Email,
             Self::AccountPassword => Typed::AccountPassword,
+            Self::Code => Typed::Code,
         }
     }
 
@@ -57,7 +59,7 @@ unsafe extern "C" {
 pub(super) fn show_native(field:Field, initial: &str) -> KeyboardResult {
     let title=field.title();
     let password = matches!(field, Field::Password | Field::AccountPassword);
-    let sensitive = password || field == Field::Email;
+    let sensitive = password || matches!(field, Field::Email | Field::Code);
     let initial = if sensitive { "" } else { initial };
     let Ok(header) = utf16_z(title) else {
         return KeyboardResult::Failed(PREPARATION_FAILURE);

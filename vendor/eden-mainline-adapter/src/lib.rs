@@ -1,0 +1,117 @@
+//! Single-threaded IPv4 peer rendezvous using a caller-provided UDP socket.
+
+#[cfg(not(target_os = "switch"))]
+mod ffi;
+mod room;
+
+#[cfg(not(target_os = "switch"))]
+pub use ffi::*;
+pub use mainline::DatagramSocket;
+pub use room::Event as RendezvousEvent;
+
+use std::io;
+use std::net::SocketAddrV4;
+
+use room::{Room, MAX_CONTACTS};
+
+/// Event tags carried by a RendezvousEvent.
+pub mod event_kind {
+    pub use crate::room::{ANNOUNCE_ACK, ANNOUNCE_ERROR, ANNOUNCE_SENT, OBSERVED, PEERS, RAW, TOKEN};
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RendezvousStats {
+    pub dropped_events: u32,
+    pub dropped_raw: u32,
+    pub send_deferrals: u32,
+}
+
+/// Owns rendezvous state. Drive from one caller thread outside game hooks.
+/// Polling drains this socket, so hand reception back to the caller after
+/// rendezvous before starting any other protocol reader on the descriptor.
+pub struct Rendezvous(Room);
+
+impl Rendezvous {
+    /// Start with an already bound nonblocking IPv4 transport and up to 64
+    /// numeric seed endpoints. The caller retains network admission control.
+    pub fn new(socket: impl DatagramSocket + 'static, seeds: &[SocketAddrV4]) -> io::Result<Self> {
+        Self::open(socket, seeds, false)
+    }
+
+    /// Enable bundle 05's LAN EDP2 mode. The caller must separately enforce
+    /// local interface, subnet and visit policy and configure UDP broadcast if used.
+    /// KRPC still uses public unicast destinations.
+    pub fn with_lan(
+        socket: impl DatagramSocket + 'static,
+        seeds: &[SocketAddrV4],
+    ) -> io::Result<Self> {
+        Self::open(socket, seeds, true)
+    }
+
+    fn open(
+        socket: impl DatagramSocket + 'static,
+        seeds: &[SocketAddrV4],
+        lan: bool,
+    ) -> io::Result<Self> {
+        Self::check_contacts(seeds)?;
+        Ok(Self(Room::with_datagram(socket, seeds, lan)?))
+    }
+
+    pub fn local_addr(&self) -> SocketAddrV4 {
+        self.0.bound()
+    }
+
+    /// Add numeric bootstrap contacts or restore exported contacts.
+    pub fn seed(&mut self, contacts: &[SocketAddrV4]) -> io::Result<()> {
+        Self::check_contacts(contacts)?;
+        self.0.bootstrap(contacts);
+        Ok(())
+    }
+
+    pub fn contacts(&self) -> Vec<SocketAddrV4> {
+        self.0.contacts()
+    }
+
+    /// Start or update a lookup. False indicates all target slots are occupied.
+    pub fn lookup(&mut self, key: [u8; 20], generation: u64) -> bool {
+        self.0.start(key.into(), generation, None)
+    }
+
+    /// Start or update publication. None uses the socket's implied port.
+    /// False indicates an invalid port or all target slots are occupied.
+    pub fn announce(&mut self, key: [u8; 20], generation: u64, port: Option<u16>) -> bool {
+        port != Some(0) && self.0.start(key.into(), generation, Some(port))
+    }
+
+    pub fn cancel(&mut self, generation: u64) {
+        self.0.cancel(generation);
+    }
+
+    pub fn tick(&mut self) {
+        self.0.tick();
+    }
+
+    pub fn next_event(&mut self) -> Option<RendezvousEvent> {
+        self.0.events.pop_front()
+    }
+
+    /// Send a supported EDP2 frame through the rendezvous socket.
+    pub fn send_raw(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<()> {
+        self.0.send_raw(to, bytes)
+    }
+
+    pub fn stats(&self) -> RendezvousStats {
+        RendezvousStats {
+            dropped_events: self.0.dropped,
+            dropped_raw: self.0.dropped_raw,
+            send_deferrals: self.0.deferred,
+        }
+    }
+
+    fn check_contacts(contacts: &[SocketAddrV4]) -> io::Result<()> {
+        if contacts.len() > MAX_CONTACTS {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+}

@@ -214,10 +214,10 @@ park: none requested running drained left failed recovering
 worker: present removed
 cause: none unknown no_account login_failed unreachable sign_in_busy account_storage sign_in_unavailable no_ticket not_set_up save_missing save_invalid open_failed save_restoring eden_nso records service_closed online_closing unavailable ownership busy left_main still_open timed_out park_timed_out open_timed_out resume mods_differ
 kind: none other interrupted invalid_input invalid_data timed_out would_block write_zero connection_reset connection_aborted not_connected broken_pipe unexpected_eof permission_denied not_found connection_refused addr_not_available already_exists unsupported
-form.page: unknown none button menu join host private private_host private_join official account returning departing solo
-form.focus: none other button join_room host_room opensmash account host seats port password players submit private_join private_host official solo region browser
+form.page: unknown none button menu join host private private_host private_join official account returning departing solo code
+form.focus: none other button join_room host_room opensmash account room_by_code host seats port password players submit private_join private_host official solo region browser create code
 form.state: idle pending connecting joined hosting online account left refused failed
 form.refused.class: none auth full version host name unreachable timeout closed scope other
-form.kbd.field: none host port password email account_password
+form.kbd.field: none host port password email account_password code
 form.kbd.last: none ok rejected cancel fail
 ```

@@ -1,0 +1,18 @@
+[package]
+name = "eden-mainline-adapter"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+mainline = { version = "=8.0.1", path = "vendor/mainline", default-features = false, features = ["eden"] }
+
+[profile.release]
+panic = "unwind"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("switch"))'] }

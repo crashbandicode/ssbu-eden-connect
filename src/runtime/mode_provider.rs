@@ -1,10 +1,11 @@
-//! Optional `ssc.mode/1`, `ssc.net/1` and `ssc.form/1` providers on the ssbu-hw-bridge
+//! Optional `ssc.mode/1`, `ssc.net/1`, `ssc.form/1` and `ssc.p2p/1` providers on the ssbu-hw-bridge
 //! registry. Without the bridge this does nothing after its 30-second
 //! discovery window. One lookup of the bridge's table serves every block.
 use crate::{
     form_state::{self, Publisher as FormPublisher, FORM, MAX_PAYLOAD as FORM_PAYLOAD},
     mode_state::{self, encode, Api, Cadence, Discovery, Recorder, Registered, MAX_PAYLOAD},
     net_state::{self, Live, Publisher, Route, MAX_PAYLOAD as NET_PAYLOAD, TAPS},
+    p2p::state::{self as p2p_state, Publisher as P2pPublisher, MAX_PAYLOAD as P2P_PAYLOAD, P2P},
 };
 
 pub(super) static PAINTED: Recorder = Recorder::new();
@@ -28,6 +29,8 @@ pub(super) struct Provider {
     form: Option<Registered>,
     form_publisher: FormPublisher,
     form_over_cap: bool,
+    p2p: Option<Registered>,
+    p2p_publisher: P2pPublisher,
 }
 
 /// What the worker reads itself for `ssc.net/1`: the route's service and the park.
@@ -54,7 +57,7 @@ impl Provider {
     /// `events.log` line, with or without the bridge (coordinator Ruling 501).
     pub(super) fn service(&mut self) {
         let now = now_ms();
-        if self.registered.is_none() || self.net.is_none() || self.form.is_none() {
+        if self.registered.is_none() || self.net.is_none() || self.form.is_none() || self.p2p.is_none() {
             self.discover(now);
         }
         if let Some(registered) = self.registered {
@@ -76,6 +79,10 @@ impl Provider {
         }
         if let Some(registered) = self.form {
             self.publish_form(registered, now);
+        }
+        if let Some(registered) = self.p2p {
+            let mut payload = [0u8; P2P_PAYLOAD];
+            self.p2p_publisher.service(P2P.snapshot(), now, &mut payload, |bytes| registered.send(bytes));
         }
     }
 
@@ -150,7 +157,13 @@ impl Provider {
                 super::event("ssc.form provider=registered schema_id=18 version=1");
             }
         }
-        if self.registered.is_some() && self.net.is_some() && self.form.is_some() {
+        if self.p2p.is_none() {
+            self.p2p = Registered::register(api, p2p_state::NAME, p2p_state::SCHEMA_ID, p2p_state::VERSION);
+            if self.p2p.is_some() {
+                super::event("ssc.p2p provider=registered schema_id=19 version=1");
+            }
+        }
+        if self.registered.is_some() && self.net.is_some() && self.form.is_some() && self.p2p.is_some() {
             self.discovery.finish();
         }
     }

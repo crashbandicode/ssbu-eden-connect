@@ -10,6 +10,7 @@ mod local_scene;
 mod room_status;
 pub(crate) mod https_probe;
 mod public_address;
+mod p2p;
 mod private;
 mod outer_lease;
 mod regional_lease;
@@ -94,7 +95,7 @@ pub(crate) fn room_queued(wire: &[u8]) {
 }
 static UDP_RECEIVED:AtomicU64=AtomicU64::new(0);
 struct BoundUdp(i32, Option<crate::relay::park_transport::ManagedSocket<'static>>);
-struct Udp(std::sync::Arc<BoundUdp>, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>);
+struct Udp(std::sync::Arc<BoundUdp>, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>, p2p::Gate);
 unsafe extern "C" {
     #[link_name="nnsocketClose"]
     fn close_udp(fd:i32)->i32;
@@ -255,7 +256,7 @@ impl BoundUdp {
 impl Udp {
     fn open(port:u16, visit:std::num::NonZeroU64) -> io::Result<Self> {
         if !local_scene::MODE.permits(Some(visit)) { return Err(io::ErrorKind::NotConnected.into()); }
-        Ok(Self(std::sync::Arc::new(BoundUdp::bind_socket(port)?), visit, None, None))
+        Ok(Self(std::sync::Arc::new(BoundUdp::bind_socket(port)?), visit, None, None, p2p::Gate::Open))
     }
     fn local_endpoint(&self) -> SocketAddrV4 { self.0.local_endpoint() }
     fn write(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> { self.0.write(to, bytes) }
@@ -281,6 +282,8 @@ impl Socket for Udp {
         &mut self,
         buf: &mut [u8; MTU_MAX],
     ) -> io::Result<Option<(SocketAddrV4, PacketReceived)>> {
+        // A room by code: while the DHT node owns the socket the room transport reads nothing.
+        if self.2.is_none() && matches!(self.4, p2p::Gate::Rendezvous) { return Ok(None); }
         let mut wire = [0u8; MTU_MAX + 1];
         let Some((from,n))=self.read(&mut wire)? else{return Ok(None);};
         if let Some(closing)=&mut self.2 {
@@ -290,6 +293,18 @@ impl Socket for Udp {
             return Ok(None);
         }
         if !local_scene::MODE.permits(Some(self.1)) {return Ok(None);}
+        // Afterwards only the verified peer reaches the transport, its first CONNECT included.
+        if let p2p::Gate::Peer(peer, responder) = &mut self.4 {
+            if from != *peer { return Ok(None); }
+            if wire[..n.min(wire.len())].starts_with(b"EDP2") {
+                let now = mode_provider::now_ms();
+                if let Some(ack) = responder.as_mut().and_then(|r| r.answer(now, from, &wire[..n.min(wire.len())])) {
+                    let _ = self.0.write_unlogged(from, ack.as_slice());
+                }
+                if responder.as_ref().is_some_and(|r| r.expired(now)) { *responder = None; }
+                return Ok(None);
+            }
+        }
         if self.3.as_mut().is_some_and(|probe| probe.receive(from, &wire[..n.min(wire.len())])) {
             return Ok(None);
         }
@@ -331,6 +346,14 @@ enum Session {
 impl Session {
     fn state(&self)->State {
         match self { Self::OfficialEntry { .. }=>State::Connecting, Self::AccountVisit { .. }=>State::Joined(crate::server::HOST_IP.into()), Self::Private(p)=>p.room.state,Self::Guest(c,_)=>c.state,Self::Host(..)=>State::Joined(crate::server::HOST_IP.into()) }
+    }
+    /// A room by code: its addresses stay out of the status line and the last-session file.
+    fn by_code(&mut self) -> bool {
+        match self {
+            Self::Guest(c,_)=>!matches!(c.socket_mut().4,p2p::Gate::Open),
+            Self::Host(s,_)=>!matches!(s.socket_mut().4,p2p::Gate::Open),
+            _=>false,
+        }
     }
     fn socket(&mut self) -> &mut Udp {
         match self {Self::OfficialEntry { .. }|Self::AccountVisit { .. }=>unreachable!("no room socket during account entry"),Self::Private(p)=>&mut p.socket,Self::Guest(c,_)=>c.socket_mut(),Self::Host(s,_)=>s.socket_mut()}
@@ -409,7 +432,15 @@ fn room_error(reason: &'static str) {
     event(reason);
 }
 
-fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool) {
+// A room by code ends: a search that still runs lets go of the socket before the room does.
+fn end_attempt(attempt: &mut Option<p2p::Attempt>, session: &mut Option<Session>) {
+    use crate::p2p::state::{End, P2P};
+    if attempt.take().is_some() { P2P.ended(End::Cancelled); event("p2p ended cause=p2p_cancelled"); }
+    else if session.as_mut().is_some_and(Session::by_code) { P2P.ended(End::None); }
+}
+
+fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool, attempt: &mut Option<p2p::Attempt>) {
+    end_attempt(attempt, session);
     let prepare = |to: Option<SocketAddrV4>, session: &mut Option<Session>| {
         // restriction: LW-SCOPE
         let visit = local_scene::MODE.visit().ok_or("unavailable: not in local wireless")?;
@@ -448,6 +479,43 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
             *session=Some(Session::AccountVisit {file});
             return;
         }
+        Command::CodeJoin(text) => {
+            let started = crate::p2p::code::normalise(text).ok_or("p2p_no_room")
+                .and_then(|code| Ok((code, prepare(None, session)?)))
+                .and_then(|(code, visit)| p2p::Attempt::start(crate::p2p::code::Role::Guest, Some(code), visit).map_err(|end| end.token()));
+            match started {
+                Ok(search) => {
+                    // No room yet: the native parent stays held until the search ends.
+                    local_scene::bind(search.visit());
+                    room_status::publish(Status::Finding);
+                    *attempt = Some(search);
+                }
+                Err(reason) => { room_error(reason); socket_error_summary(); }
+            }
+            return;
+        }
+        Command::CodeHost => prepare(None, session)
+            .and_then(|visit| p2p::Attempt::start(crate::p2p::code::Role::Host, None, visit).map_err(|end| end.token()))
+            .and_then(|search| {
+                // The host sits in its room at once, as with Host Eden room. Until the guest
+                // is verified nobody can reach the room: the gate reads nothing, and the
+                // password is 16 random bytes that are replaced at the hand-off.
+                let room: Result<_, &'static str> = (|| {
+                    let socket = Udp(search.socket(), search.visit(), None, None, p2p::Gate::Rendezvous);
+                    let port = socket.0.bound_address().map_or(0, |bound| bound.port());
+                    let mut random = [0u8; 16];
+                    crate::entropy::fill(&mut random).map_err(|_| "socket_open")?;
+                    let placeholder: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+                    let seats = crate::model::RoomSeats::new(2).ok_or("socket_open")?;
+                    let mut host = crate::server::Server::with_seats(socket, port, &placeholder, nick, seats)?;
+                    host.profile = Profile::Eden;
+                    Ok(Session::Host(host, port))
+                })();
+                match room {
+                    Ok(room) => { *attempt = Some(search); Ok(room) }
+                    Err(reason) => { crate::p2p::state::P2P.ended(crate::p2p::state::End::Socket); Err(reason) }
+                }
+            }),
         Command::PrivateJoin(to) => open(0, Some(to), session)
             .and_then(|s| private::Private::new(s, Some(to), 0, nick)).map(Session::Private),
         Command::PrivateHost(port) => open(port, None, session)
@@ -467,7 +535,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
     match started {
         Ok(mut room) => {
             local_scene::bind(room.socket().1);
-            *new_host = matches!(cmd, Command::Host(..) | Command::PrivateHost(_));
+            *new_host = matches!(cmd, Command::Host(..) | Command::PrivateHost(_) | Command::CodeHost);
             *session = Some(room);
         }
         Err(reason) => {
@@ -514,8 +582,9 @@ extern "C" fn worker(_: *mut libc::c_void) {
     if let Err(reason) = shared_game_hooks() { event(reason); if reason != "unavailable: guard" { return; } }
     heap::arm();
     let (other, peak)=heap::reading();
-    event(&format!("smash-switch-connect/0.2.5 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
+    event(&format!("smash-switch-connect/0.2.6 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
     let mut new_host=false;
+    let mut attempt: Option<p2p::Attempt> = None;
     let mut resolver = public_address::Resolver::default();
     let mut editor = editor::Editor::new();
     let mut epoch = 0u32;
@@ -536,11 +605,52 @@ extern "C" fn worker(_: *mut libc::c_void) {
     loop {
         mode_provider.service();
         if session.is_some() && !local_scene::active() {
+            end_attempt(&mut attempt, &mut session);
             session.take().unwrap().end_visit();
             socket_error_summary();
-            dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host);
+            dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt);
         }
-        editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host));
+        // A guest's search has no room yet: it ends with its visit.
+        if session.is_none() && attempt.as_ref().is_some_and(|search| !local_scene::MODE.permits(Some(search.visit()))) {
+            editor::release_native();
+            dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt);
+        }
+        editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host,&mut attempt));
+        // A room by code: the search runs on this worker until it ends or hands the socket on.
+        let mut p2p_failure = None;
+        if let Some(search) = attempt.as_mut() {
+            match search.service() {
+                p2p::Outcome::Running => (),
+                p2p::Outcome::Failed(end) => {
+                    attempt = None;
+                    if session.is_some() { p2p_failure = Some(end.token()); }
+                    else { room_error(end.token()); local_scene::clear(); socket_error_summary(); }
+                }
+                p2p::Outcome::Connected(done) => {
+                    // The DHT node goes first: from here the room transport is the only reader,
+                    // and it hears the verified peer alone.
+                    let (socket, visit) = (search.socket(), search.visit());
+                    attempt = None;
+                    let done = *done;
+                    let password = core::str::from_utf8(&done.password).unwrap_or_default();
+                    let gate = p2p::Gate::Peer(done.peer, Some(done.responder));
+                    match &mut session {
+                        Some(Session::Host(server, _)) => {
+                            server.set_password(password);
+                            server.socket_mut().4 = gate;
+                        }
+                        Some(_) => (),
+                        None => match Client::new(Udp(socket, visit, None, None, gate), done.peer, &nick, password) {
+                            Ok(mut guest) => { guest.profile = Profile::Eden; session = Some(Session::Guest(guest, done.peer)); }
+                            Err(reason) => {
+                                crate::p2p::state::P2P.ended(crate::p2p::state::End::Socket);
+                                room_error(reason); local_scene::clear(); socket_error_summary();
+                            }
+                        },
+                    }
+                }
+            }
+        }
         flush_socket_errors();
         if let Some(line) = quickplay::rating_write_line(&mut rating_seen) { event(&line); }
         if session.is_none(){
@@ -571,7 +681,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 LDN_SENT.store(0, Relaxed);
                 ldn_received = 0;
             }
-            let mut failure=None;
+            let by_code=c.by_code();
+            let mut failure=p2p_failure;
             if let Err(e)=game::service(c,&mut actions,&mut native_exit){failure=Some(e);}
             if matches!(prev,State::Joined(_)) && ADMISSION.epoch()==0{failure=Some("control_error");}
             let private=matches!(c,Session::Private(_));
@@ -669,11 +780,15 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                     }
                                     Session::Guest(client,to)=>{
                                         log_only(&format!("joined members={}",client.roster.members));
-                                        remember(|last| {last.join = Some(*to);last.join_profile=profile;});
+                                        // The peer of a room by code is never written to the card.
+                                        if by_code { client.socket_mut().4.retire(); }
+                                        else { remember(|last| {last.join = Some(*to);last.join_profile=profile;}); }
                                     }
                                     Session::Host(server,port)=>{
-                                        server.socket_mut().3 = public_address::Probe::new();
-                                        remember(|last| {last.host_port = *port;last.host_profile=profile;last.host_seats=server.seats();});
+                                        if !by_code {
+                                            server.socket_mut().3 = public_address::Probe::new();
+                                            remember(|last| {last.host_port = *port;last.host_profile=profile;last.host_seats=server.seats();});
+                                        }
                                         log_only("hosting members=1");
                                     }
                                 }
@@ -723,7 +838,13 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         Some(to)=>Status::Connected(to,model::Occupancy { members:p.room.members(), capacity:8 },profile),
                         None=>Status::Hosting(public_address::Address::Pending,p.port,model::Occupancy { members:p.room.members(), capacity:8 },profile)
                     } },
+                    Session::Guest(client,_) if by_code => Status::ByCode(None,client.roster),
                     Session::Guest(client,to) => Status::Connected(*to,client.roster,profile),
+                    Session::Host(server,_) if by_code => {
+                        // The second member is in: nothing answers a PROBE any more.
+                        if server.member_count() > 1 { server.socket_mut().4.retire(); }
+                        Status::ByCode(attempt.as_ref().map(p2p::Attempt::code),server.occupancy())
+                    }
                     Session::Host(server,port) => {
                         let occupancy = server.occupancy();
                         let socket = server.socket_mut();
@@ -738,6 +859,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 game::actions::terminate();
                 game::retire();
                 c.leave();
+                if p2p_failure.is_none() { end_attempt(&mut attempt, &mut session); }
                 session = None;
                 local_scene::clear();
                 socket_error_summary();
@@ -745,7 +867,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         }
         let official = matches!(&session, Some(Session::Private(p)) if p.room.is_official());
         if session.is_some() && native_exit.should_leave(epoch.into(),dashboard::list_tick(),official) {
-            dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host);
+            dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt);
         }
         MARKS.drain(&mut seen, |_, verb, value| {
             let observed = verb.observation(value);

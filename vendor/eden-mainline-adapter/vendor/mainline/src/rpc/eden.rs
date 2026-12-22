@@ -1,0 +1,261 @@
+use crate::common::{
+    AnnouncePeerRequestArguments, GetPeersRequestArguments, Message, MessageType, PutRequest,
+    PutRequestSpecific, RequestSpecific, RequestTypeSpecific, ResponseSpecific,
+};
+use crate::{Id, Node};
+use std::io;
+use std::net::SocketAddrV4;
+use std::time::Instant;
+
+use super::{config::Config, GetRequestSpecific, Rpc};
+
+/// Transport owned by the caller's room loop.
+pub struct EdenRpc {
+    rpc: Rpc,
+}
+
+/// One accepted datagram from the directly owned socket.
+pub enum EdenPacket {
+    /// An EDP2-shaped datagram. The caller authenticates its contents.
+    Raw(SocketAddrV4, Vec<u8>),
+    /// A response that matched a live KRPC transaction and destination.
+    Reply(EdenReply),
+}
+
+impl std::fmt::Debug for EdenPacket {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self { Self::Raw(..) => "EDP2", Self::Reply(_) => "KRPC reply" })
+    }
+}
+
+/// Match metadata and bounded peer values for an accepted response.
+pub struct EdenReply {
+    /// The issuer endpoint matched against the outgoing destination.
+    pub from: SocketAddrV4,
+    /// The issuer node identity carried by the reply.
+    pub author: Option<Id>,
+    /// The local public endpoint as reported by this issuer.
+    pub observed: Option<SocketAddrV4>,
+    /// The matched native KRPC transaction.
+    pub transaction: u32,
+    /// The originating get_peers target, when applicable.
+    pub target: Option<Id>,
+    /// True for a successful peer response, including an empty reply.
+    pub peer_response: bool,
+    /// True when the request was sent by the iterative peer traversal.
+    pub traversal: bool,
+    /// The monotonic send time of the original request.
+    pub sent_at: Instant,
+    /// A write token received via the matched get_peers request.
+    pub token: Option<Vec<u8>>,
+    /// Bounded peer endpoint values carried by a matched get_peers reply.
+    pub values: Vec<SocketAddrV4>,
+    /// True for the response shape used by an announce success.
+    pub acknowledgement: bool,
+    /// True for a matched KRPC error.
+    pub error: bool,
+}
+
+impl EdenReply {
+    pub(super) fn new(
+        from: SocketAddrV4,
+        message: &Message,
+        target: Option<Id>,
+        sent_at: Instant,
+    ) -> Self {
+        let eligible = target.is_some() && !message.read_only && matches!(
+            &message.message_type,
+            MessageType::Response(ResponseSpecific::GetPeers(_) | ResponseSpecific::NoValues(_))
+        );
+        let token = if eligible {
+            message.get_token().and_then(|(_, token)|
+                (!token.is_empty() && token.len() < 40).then(|| token.to_vec()))
+        } else {
+            None
+        };
+        let mut values = Vec::new();
+        if eligible {
+            if let MessageType::Response(ResponseSpecific::GetPeers(response)) = &message.message_type {
+                values.extend(response.values.iter().copied().take(64));
+            }
+        }
+        Self {
+            from,
+            author: message.get_author_id(),
+            observed: if message.read_only { None } else { message.requester_ip },
+            transaction: message.transaction_id,
+            target,
+            peer_response: eligible,
+            traversal: false,
+            sent_at,
+            token,
+            values,
+            acknowledgement: !message.read_only &&
+                matches!(&message.message_type, MessageType::Response(ResponseSpecific::Ping(_))),
+            error: matches!(&message.message_type, MessageType::Error(_)),
+        }
+    }
+}
+
+pub(super) fn edp2_shape(bytes: &[u8]) -> bool {
+    matches!(bytes, [b'E', b'D', b'P', b'2', 1, 1, ..] if bytes.len() == 40)
+        || matches!(bytes, [b'E', b'D', b'P', b'2', 1, 2, ..] if bytes.len() == 56)
+}
+
+/// The caller owns and configures the IPv4 UDP socket. All I/O must be
+/// nonblocking and use the same bound endpoint throughout a rendezvous.
+/// A transport retains all of the caller's network and visit admission checks.
+pub trait DatagramSocket: std::fmt::Debug + Send {
+    /// Return the actual socket binding, including its assigned port.
+    fn local_addr(&self) -> io::Result<SocketAddrV4>;
+
+    /// Send a complete datagram. Return WouldBlock if no bytes were sent.
+    fn send_to(&mut self, bytes: &[u8], to: SocketAddrV4) -> io::Result<()>;
+
+    /// Read one datagram into the supplied buffer or return None if empty.
+    fn recv_from(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>>;
+}
+
+impl EdenRpc {
+    /// Use an already bound IPv4 socket and numeric bootstrap contacts.
+    pub fn with_datagram(
+        socket: Box<dyn DatagramSocket>,
+        bootstrap: Vec<SocketAddrV4>,
+        lan: bool,
+    ) -> io::Result<Self> {
+        let config = Config::default();
+        let socket = super::KrpcSocket::with_datagram(&config, socket)?;
+        let mut rpc = Rpc::with_socket(config, socket, bootstrap);
+        rpc.socket.enable_eden(lan)?;
+        Ok(Self { rpc })
+    }
+
+    /// Bootstrap addresses are supplied by the caller after DNS resolution.
+    pub fn new(bind: SocketAddrV4, bootstrap: Vec<SocketAddrV4>, lan: bool) -> io::Result<Self> {
+        let mut rpc = Rpc::new(Config {
+            bind_address: Some(*bind.ip()),
+            port: Some(bind.port()),
+            bootstrap: Some(bootstrap),
+            ..Default::default()
+        })?;
+        rpc.socket.enable_eden(lan)?;
+        Ok(Self { rpc })
+    }
+
+    /// Return the actual local UDP binding.
+    pub fn local_addr(&self) -> SocketAddrV4 {
+        self.rpc.local_addr()
+    }
+
+    /// Return the aggregate observation maintained by Mainline.
+    pub fn public_address(&self) -> Option<SocketAddrV4> {
+        self.rpc.public_address()
+    }
+
+    /// Start a traversal unless one is already collecting this target.
+    pub fn get_peers(&mut self, target: Id) -> bool {
+        if self.rpc.iterative_queries.contains_key(&target)
+            || (self.rpc.bootstrap.is_empty() && self.rpc.routing_table().size() == 0)
+        {
+            return false;
+        }
+        self.rpc.get(GetRequestSpecific::GetPeers(GetPeersRequestArguments { info_hash: target }), None);
+        true
+    }
+
+    /// Whether a GetPeers traversal for this target is still running.
+    pub fn has_traversal(&self, target: Id) -> bool {
+        self.rpc.iterative_queries.contains_key(&target)
+    }
+
+    /// Retire a traversal for the given target.
+    pub fn cancel(&mut self, target: Id) {
+        if self.rpc.iterative_queries.get(&target).is_some_and(|query|
+            matches!(query.request.request_type, RequestTypeSpecific::GetPeers(_)))
+        {
+            self.rpc.iterative_queries.remove(&target);
+        }
+    }
+
+    /// Seed existing traversals as well as future ones.
+    pub fn add_bootstrap(&mut self, contacts: &[SocketAddrV4]) {
+        let mut seeds = self.rpc.bootstrap.to_vec();
+        for contact in contacts {
+            if seeds.len() >= 64 { break; }
+            if !seeds.contains(contact) {
+                seeds.push(*contact);
+                for query in self.rpc.iterative_queries.values_mut() {
+                    query.visit_seed(&mut self.rpc.socket, *contact);
+                }
+            }
+        }
+        self.rpc.bootstrap = seeds.into_boxed_slice();
+    }
+
+    /// Send a get_peers request to a single issuer.
+    pub fn direct_get_peers(&mut self, address: SocketAddrV4, target: Id) -> io::Result<u32> {
+        let (transaction, result) = self.rpc.socket.try_request(address, RequestSpecific {
+            requester_id: *self.rpc.id(),
+            request_type: RequestTypeSpecific::GetPeers(GetPeersRequestArguments { info_hash: target }),
+        });
+        result.map(|()| transaction)
+    }
+
+    /// Send an accelerated get_peers if no other request to the endpoint is outstanding.
+    pub fn fast_get_peers(&mut self, address: SocketAddrV4, target: Id) -> io::Result<u32> {
+        let (transaction, result) = self.rpc.socket.try_fast_get_peers(address, RequestSpecific {
+            requester_id: *self.rpc.id(),
+            request_type: RequestTypeSpecific::GetPeers(GetPeersRequestArguments { info_hash: target }),
+        });
+        result.map(|()| transaction)
+    }
+
+    /// Send a standard BEP 5 publication to the issuer of the supplied token.
+    pub fn announce(
+        &mut self,
+        address: SocketAddrV4,
+        target: Id,
+        port: Option<u16>,
+        token: Box<[u8]>,
+    ) -> io::Result<u32> {
+        let (transaction, result) = self.rpc.socket.try_request(address, RequestSpecific {
+            requester_id: *self.rpc.id(),
+            request_type: RequestTypeSpecific::Put(PutRequest {
+                token,
+                put_request_type: PutRequestSpecific::AnnouncePeer(AnnouncePeerRequestArguments {
+                    info_hash: target,
+                    port: port.unwrap_or(0),
+                    implied_port: port.is_none().then_some(true),
+                }),
+            }),
+        });
+        result.map(|()| transaction)
+    }
+
+    /// Transmit one EDP2 datagram through the selected binding.
+    pub fn send_raw(&mut self, address: SocketAddrV4, data: &[u8]) -> io::Result<()> {
+        self.rpc.socket.send_edp2(address, data)
+    }
+
+    /// Run one nonblocking RPC tick and return whether a datagram was read.
+    pub fn poll(&mut self) -> (bool, Option<EdenPacket>) {
+        self.rpc.tick();
+        let (received, mut packet) = self.rpc.socket.take_eden_packet();
+        if let Some(EdenPacket::Reply(reply)) = &mut packet {
+            reply.traversal = reply.target
+                .and_then(|target| self.rpc.iterative_queries.get(&target))
+                .is_some_and(|query| query.is_inflight_query_request(reply.transaction));
+        }
+        (received, packet)
+    }
+
+    /// Iterate over nonstale routing contacts.
+    pub fn contacts(&self) -> impl Iterator<Item = SocketAddrV4> + '_ {
+        self.rpc.routing_table().nodes().filter(|node| !node.is_stale()).map(|node| node.address())
+    }
+
+    /// Apply Mainline's existing node identity validation.
+    pub fn eligible_issuer(id: Id, from: SocketAddrV4) -> bool {
+        Node::new(id, from).is_secure()
+    }
+}

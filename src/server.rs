@@ -206,6 +206,8 @@ impl<S: Socket> Server<S> {
         });
         Some(Ok(ip))
     }
+    /// A room by code learns its password when its guest is verified.
+    pub fn set_password(&mut self, password: &str) { self.password = password.as_bytes().to_vec(); }
     pub fn member_count(&self)->usize { self.members.len() }
 
     pub fn seats(&self) -> RoomSeats { self.seats }
