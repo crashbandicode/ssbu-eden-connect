@@ -1,0 +1,436 @@
+use std::{
+    ffi::c_void,
+    io,
+    net::Ipv4Addr,
+    panic::{catch_unwind, AssertUnwindSafe},
+    ptr, slice,
+};
+
+use zeroize::Zeroize;
+
+use crate::{
+    ffi::Endpoint,
+    room::{Room, MAX_CONTACTS},
+    secure::{
+        Availability, CodeDisplay, ConfirmationReplay, LanConfig, RoomCode, SecureRendezvous, Side, PACKET_LEN,
+    },
+    Rendezvous,
+};
+
+const OK: u32 = 0;
+const INVALID: u32 = 1;
+const IO_ERROR: u32 = 2;
+const PANIC: u32 = 5;
+const NO_RESULT: u32 = 6;
+const VERSION: u32 = 3;
+type RandomFill = unsafe extern "C" fn(*mut c_void, *mut u8, usize) -> u32;
+
+#[repr(C)]
+pub struct SecureConfig {
+    pub version: u32,
+    pub size: u32,
+    pub bind: Endpoint,
+    pub host: u32,
+    pub use_lan: u32,
+    pub lan_ipv4: [u8; 4],
+    pub lan_mask: [u8; 4],
+    pub entropy: Option<RandomFill>,
+    pub entropy_context: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct SecurePoll {
+    pub availability: u32,
+    pub acks: u32,
+    pub published: u32,
+    pub traversal_refusals: u32,
+    pub incompatible_frames: u32,
+    pub progress_flags: u32,
+    pub first_ack_ms: u64,
+    pub first_close_ack_ms: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct SecureDisplay {
+    pub state: u32,
+    pub remaining_seconds: u32,
+    pub code: [u8; 8],
+}
+
+#[repr(C)]
+pub struct SecureHandoff {
+    pub binding: Endpoint,
+    pub peer: Endpoint,
+    pub key: [u8; 32],
+    pub can_replay: u32,
+}
+
+struct Handle {
+    room: Option<Box<SecureRendezvous>>,
+    replay: Option<ConfirmationReplay>,
+    entropy: RandomFill,
+    entropy_context: *mut c_void,
+    poisoned: bool,
+}
+
+fn random(callback: RandomFill, context: *mut c_void) -> impl FnMut(&mut [u8]) -> io::Result<()> {
+    move |out| {
+        if unsafe { callback(context, out.as_mut_ptr(), out.len()) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other("OS entropy provider failed"))
+        }
+    }
+}
+
+fn call(pointer: *mut c_void, f: impl FnOnce(&mut Handle) -> u32) -> u32 {
+    let Some(handle) = (unsafe { pointer.cast::<Handle>().as_mut() }) else {
+        return INVALID;
+    };
+    if handle.poisoned {
+        return PANIC;
+    }
+    match catch_unwind(AssertUnwindSafe(|| f(handle))) {
+        Ok(result) => result,
+        Err(_) => {
+            handle.poisoned = true;
+            PANIC
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_open(
+    config: *const SecureConfig,
+    seeds: *const Endpoint,
+    seed_count: u32,
+    code_in: *const [u8; 8],
+    code_out: *mut [u8; 8],
+    utc_seconds: u64,
+    now_ms: u64,
+    out: *mut *mut c_void,
+) -> u32 {
+    if out.is_null()
+        || config.is_null()
+        || seed_count as usize > MAX_CONTACTS
+        || (seed_count != 0 && seeds.is_null())
+    {
+        return INVALID;
+    }
+    unsafe { out.write(ptr::null_mut()) };
+    if !code_out.is_null() {
+        unsafe { code_out.write([0; 8]) };
+    }
+    let config = unsafe { &*config };
+    let Some(entropy) = config.entropy else {
+        return INVALID;
+    };
+    if config.version != VERSION
+        || config.size as usize != std::mem::size_of::<SecureConfig>()
+        || config.host > 1
+        || config.use_lan > 1
+    {
+        return INVALID;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut random_fill = random(entropy, config.entropy_context);
+        let side = if config.host == 1 {
+            Side::Host
+        } else {
+            Side::Guest
+        };
+        let code = match side {
+            Side::Host if code_in.is_null() => match RoomCode::generate(&mut random_fill) {
+                Ok(code) => code,
+                Err(_) => return IO_ERROR,
+            },
+            Side::Guest if !code_in.is_null() => match RoomCode::parse(unsafe { code_in.read() }) {
+                Ok(code) => code,
+                Err(_) => return INVALID,
+            },
+            _ => return INVALID,
+        };
+        let lan = if config.use_lan == 1 {
+            let Some(lan) = LanConfig::new(
+                Ipv4Addr::from(config.lan_ipv4),
+                Ipv4Addr::from(config.lan_mask),
+            ) else {
+                return INVALID;
+            };
+            Some(lan)
+        } else {
+            None
+        };
+        let seed_list: Vec<_> = if seed_count == 0 {
+            Vec::new()
+        } else {
+            unsafe { slice::from_raw_parts(seeds, seed_count as usize) }
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect()
+        };
+        let Ok(dht) = Room::new(config.bind.into(), &seed_list, lan.is_some()) else {
+            return IO_ERROR;
+        };
+        let Ok(room) = SecureRendezvous::new(
+            Rendezvous(dht),
+            side,
+            code,
+            lan,
+            utc_seconds,
+            now_ms,
+            &mut random_fill,
+        ) else {
+            return IO_ERROR;
+        };
+        let handle = Box::new(Handle {
+            room: Some(room),
+            replay: None,
+            entropy,
+            entropy_context: config.entropy_context,
+            poisoned: false,
+        });
+        unsafe { out.write(Box::into_raw(handle).cast()) };
+        OK
+    }))
+    .unwrap_or(PANIC)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_display(
+    pointer: *mut c_void,
+    out: *mut SecureDisplay,
+) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    call(pointer, |handle| {
+        let mut snapshot = SecureDisplay::default();
+        match handle.room.as_ref().map(|room| room.code_display()) {
+            None | Some(CodeDisplay::Inactive) => {}
+            Some(CodeDisplay::Refreshing) => snapshot.state = 1,
+            Some(CodeDisplay::Current { code, remaining_seconds }) => {
+                snapshot.state = 2;
+                snapshot.code = *code;
+                snapshot.remaining_seconds = remaining_seconds;
+            }
+        }
+        unsafe { ptr::copy_nonoverlapping(&snapshot, out, 1) };
+        snapshot.code.zeroize();
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_tick(
+    handle: *mut c_void,
+    utc_seconds: u64,
+    now_ms: u64,
+    out: *mut SecurePoll,
+) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        let Some(room) = handle.room.as_mut() else {
+            return NO_RESULT;
+        };
+        if room
+            .tick(
+                utc_seconds,
+                now_ms,
+                &mut random(handle.entropy, handle.entropy_context),
+            )
+            .is_err()
+        {
+            room.close();
+            return IO_ERROR;
+        }
+        let publication = room.publications();
+        let progress = room.progress();
+        let progress_flags = [
+            progress.peer_record_seen,
+            progress.symmetric_peer_seen,
+            progress.handoff_ready,
+            progress.final_send_pending,
+            progress.first_ack_ms.is_some(),
+            progress.first_close_ack_ms.is_some(),
+        ]
+        .into_iter()
+        .enumerate()
+        .fold(0, |flags, (bit, set)| flags | u32::from(set) << bit);
+        let availability = match room.availability(now_ms) {
+            Availability::Open => 0,
+            Availability::Full => 1,
+            Availability::Expired => 2,
+            Availability::Closed => 3,
+        };
+        unsafe {
+            out.write(SecurePoll {
+                availability,
+                acks: publication.acks,
+                published: publication.published,
+                traversal_refusals: room.stats().traversal_refusals,
+                incompatible_frames: room.incompatible_frames(),
+                progress_flags,
+                first_ack_ms: progress.first_ack_ms.unwrap_or_default(),
+                first_close_ack_ms: progress.first_close_ack_ms.unwrap_or_default(),
+            })
+        };
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_local_state(
+    handle: *mut c_void,
+    action: u32,
+    now_ms: u64,
+) -> u32 {
+    call(handle, |handle| {
+        let Some(room) = handle.room.as_mut() else {
+            return NO_RESULT;
+        };
+        match action {
+            0 => room.activity(now_ms),
+            1 => room.mark_full(now_ms),
+            2 => room.close(),
+            _ => return INVALID,
+        }
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_take(handle: *mut c_void, out: *mut SecureHandoff) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        let Some(room) = handle.room.as_mut() else {
+            return NO_RESULT;
+        };
+        let Some(handoff) = room.take_handoff() else {
+            return NO_RESULT;
+        };
+        let binding = room.bound().into();
+        let peer = handoff.authenticated.peer.into();
+        unsafe {
+            out.write(SecureHandoff {
+                binding,
+                peer,
+                key: *handoff.authenticated.session_key(),
+                can_replay: u32::from(handoff.final_reply.is_some()),
+            })
+        };
+        handle.replay = handoff.final_reply;
+        handle.room = None;
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_replay(
+    handle: *mut c_void,
+    peer: Endpoint,
+    data: *const [u8; PACKET_LEN],
+    now_ms: u64,
+    out: *mut [u8; PACKET_LEN],
+) -> u32 {
+    if data.is_null() || out.is_null() {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        let Some(replay) = handle.replay.as_mut() else {
+            return NO_RESULT;
+        };
+        let Some(reply) = replay.reply(peer.into(), unsafe { &*data }, now_ms) else {
+            return NO_RESULT;
+        };
+        unsafe { out.write(*reply) };
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_stop(handle: *mut *mut c_void) -> u32 {
+    if handle.is_null() {
+        return INVALID;
+    }
+    let pointer = unsafe { handle.replace(ptr::null_mut()) };
+    if pointer.is_null() {
+        return OK;
+    }
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        drop(Box::from_raw(pointer.cast::<Handle>()))
+    }))
+    .map_or(PANIC, |_| OK)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_seed(
+    handle: *mut c_void,
+    seeds: *const Endpoint,
+    count: u32,
+) -> u32 {
+    if count as usize > MAX_CONTACTS || (count != 0 && seeds.is_null()) {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        let Some(room) = handle.room.as_mut() else {
+            return NO_RESULT;
+        };
+        if count == 0 {
+            return OK;
+        }
+        let contacts: Vec<_> = unsafe { slice::from_raw_parts(seeds, count as usize) }
+            .iter()
+            .copied()
+            .map(Into::into)
+            .collect();
+        room.seed(&contacts).map_or(IO_ERROR, |_| OK)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_contacts(
+    handle: *mut c_void,
+    out: *mut Endpoint,
+    capacity: u32,
+    count: *mut u32,
+) -> u32 {
+    if count.is_null() || (capacity != 0 && out.is_null()) {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        let Some(room) = handle.room.as_mut() else {
+            return NO_RESULT;
+        };
+        let contacts = room.contacts();
+        unsafe { count.write(contacts.len() as u32) };
+        if (capacity as usize) < contacts.len() {
+            return 4;
+        }
+        for (index, endpoint) in contacts.into_iter().enumerate() {
+            unsafe { out.add(index).write(endpoint.into()) };
+        }
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_bound(handle: *mut c_void, out: *mut Endpoint) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        let Some(room) = handle.room.as_ref() else {
+            return NO_RESULT;
+        };
+        unsafe { out.write(room.bound().into()) };
+        OK
+    })
+}

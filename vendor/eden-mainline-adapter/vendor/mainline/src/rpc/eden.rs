@@ -106,6 +106,46 @@ pub(super) fn edp2_shape(bytes: &[u8]) -> bool {
         || matches!(bytes, [b'E', b'D', b'P', b'2', 1, 2, ..] if bytes.len() == 56)
 }
 
+/// Length of a version 3 room handshake datagram.
+pub const EDEN_V3_PACKET_LEN: usize = 136;
+
+pub(super) fn outbound_room_shape(bytes: &[u8]) -> bool {
+    edp2_shape(bytes)
+        || matches!(bytes, [b'E', b'D', b'P', b'3', 3, 1..=7, ..]
+            if bytes.len() == EDEN_V3_PACKET_LEN)
+}
+
+pub(super) fn room_packet_shape(bytes: &[u8]) -> bool {
+    outbound_room_shape(bytes)
+        || matches!(bytes, [b'E', b'D', b'P', b'3', 1, 1..=7, ..] if bytes.len() == 128)
+        || matches!(bytes, [b'E', b'D', b'P', b'3', 2, 1..=7, ..]
+            if bytes.len() == EDEN_V3_PACKET_LEN)
+}
+
+pub(super) fn discovery_shape(bytes: &[u8]) -> bool {
+    edp2_shape(bytes)
+        || (outbound_room_shape(bytes) && matches!(bytes[5], 1 | 7))
+}
+
+#[cfg(test)]
+#[test]
+fn r635_wire_and_discovery() {
+    let mut data = [0u8; EDEN_V3_PACKET_LEN];
+    data[..5].copy_from_slice(b"EDP3\x03");
+    for kind in 1..=7 {
+        data[5] = kind;
+        assert!(room_packet_shape(&data) && outbound_room_shape(&data));
+        assert_eq!(discovery_shape(&data), matches!(kind, 1 | 7));
+    }
+    assert!(!room_packet_shape(&data[..128]));
+    for (rev, len) in [(1, 128), (2, EDEN_V3_PACKET_LEN)] {
+        data[4] = rev;
+        assert!(room_packet_shape(&data[..len]));
+        assert!(!outbound_room_shape(&data[..len]));
+        assert!(!discovery_shape(&data[..len]));
+    }
+}
+
 /// The caller owns and configures the IPv4 UDP socket. All I/O must be
 /// nonblocking and use the same bound endpoint throughout a rendezvous.
 /// A transport retains all of the caller's network and visit admission checks.
@@ -315,7 +355,7 @@ impl EdenRpc {
 
     /// Transmit one EDP2 datagram through the selected binding.
     pub fn send_raw(&mut self, address: SocketAddrV4, data: &[u8]) -> io::Result<()> {
-        self.rpc.socket.send_edp2(address, data)
+        self.rpc.socket.send_room_packet(address, data)
     }
 
     /// Run one nonblocking RPC tick and return whether a datagram was read.

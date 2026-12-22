@@ -95,3 +95,32 @@ The implied-port publication selected by the most recent announce is the main pu
 The first learned main visit at a destination can advance once per rolling one-second window. First-round/FIFO ordering serves the rest. An address with a full destination window is eligible again on the first caller tick on or after its earliest accepted send expires. A real traversal completion or eight eligible ranked responders with no unresolved improving visit releases the announce reserve. There is no quiet-period hold. The two-second period starts a recovery traversal only while no value or current publication is known. The wire and announce budgets are unchanged.
 
 The room, Rust and C caller interfaces are the same as bundle 06 and Switch 03. Publication and refusal counters keep their existing meanings. Reservation of a rate-blocked visit avoids counting duplicate attempts before the same budget slot opens.
+
+
+## Combined R635 room flow
+
+Run `SecureRendezvous::new`, `tick` and any Argon2 or PAKE work on the existing
+networking worker. The caller supplies numeric bootstrap contacts, OS entropy,
+UTC seconds and a monotonic millisecond clock. The game hook and the SSC
+`Attempt::start` only initialize or dispatch worker state. The worker keeps a
+single fallible 4 MiB workspace until the attempt ends.
+
+The host UI reads `code_display()` in Rust or `eden_room_v3_display` in C.
+Expose the eight digits only in the Current state and use the countdown and
+copy value from the same snapshot. A freshly opened room can be Refreshing
+until its initial close ACK. A rotation can also be Refreshing when the
+prepared record has not received a close ACK. The previous invitation's grace
+ends 15 seconds after its original deadline. Host C callers pass NULL in both
+code positions at open. Guest callers pass the entered eight digits as
+`code_in` and NULL as `code_out`. On handoff, preserve the exact host repair
+reply and give gameplay the sole UDP reader.
+
+Both peers need EDP3 revision 3. The boundary uses `PACKET_LEN` (136) for each
+secure datagram. The two foreground IDs keep asking close responders after the
+fast period until a usable route or cancellation. Basic DHT callers can set
+a verified usable route with `set_lookup_usable`; clear it when the path
+becomes unusable. A parsed DHT value alone is insufficient. The secure driver
+retires its whole rendezvous after mutual confirmation or a terminal local
+state.
+
+[Wire, rotation and hour seam](../R633-ROTATING-CODE-DESIGN.md)

@@ -12,7 +12,7 @@ mod common;
 mod dht;
 mod rpc;
 #[cfg(feature = "eden")]
-pub use rpc::eden::{EdenPacket, EdenReply, EdenRpc};
+pub use rpc::eden::{EdenPacket, EdenReply, EdenRpc, EDEN_V3_PACKET_LEN};
 
 // Public modules
 #[cfg(feature = "async")]

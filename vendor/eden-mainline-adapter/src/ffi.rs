@@ -181,6 +181,19 @@ pub unsafe extern "C" fn eden_dht_lookup(handle: *mut c_void, key: *const u8, ge
 /// # Safety
 /// Handle is live and owned by this thread. Key points to 20 readable bytes.
 #[no_mangle]
+pub unsafe extern "C" fn eden_dht_set_lookup_usable(
+    handle: *mut c_void, key: *const u8, generation: u64, usable: u32,
+) -> u32 {
+    if usable > 1 { return INVALID; }
+    status(handle, |room| {
+        let Some(key) = target(key) else { return INVALID; };
+        if room.set_usable_route(key, generation, usable == 1) { OK } else { INVALID }
+    })
+}
+
+/// # Safety
+/// Handle is live and owned by this thread. Key points to 20 readable bytes.
+#[no_mangle]
 pub unsafe extern "C" fn eden_dht_announce(
     handle: *mut c_void, key: *const u8, generation: u64, port: u16, implied: u32,
 ) -> u32 {

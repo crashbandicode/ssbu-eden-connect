@@ -13,7 +13,7 @@ use tracing::{debug, trace, warn};
 
 use super::config::Config;
 #[cfg(feature = "eden")]
-use super::eden::{edp2_shape, DatagramSocket, EdenPacket, EdenReply};
+use super::eden::{discovery_shape, outbound_room_shape, room_packet_shape, DatagramSocket, EdenPacket, EdenReply};
 
 const VERSION: [u8; 4] = [82, 83, 0, 5]; // "RS" version 05
 const MTU: usize = 2048;
@@ -318,11 +318,11 @@ impl KrpcSocket {
     }
 
     #[cfg(feature = "eden")]
-    pub(super) fn send_edp2(&mut self, to: SocketAddrV4, bytes: &[u8]) -> std::io::Result<()> {
+    pub(super) fn send_room_packet(&mut self, to: SocketAddrV4, bytes: &[u8]) -> std::io::Result<()> {
         let offline = self.local_addr.ip().is_loopback();
-        // The explicit LAN discovery broadcast is EDP2 only.
-        let limited_broadcast = self.eden_lan && !offline && to.ip().is_broadcast() && to.port() != 0;
-        if !edp2_shape(bytes) || !(limited_broadcast || eden_destination(to, offline, self.eden_lan)) {
+        let discovery = discovery_shape(bytes);
+        let limited_broadcast = discovery && self.eden_lan && !offline && to.ip().is_broadcast() && to.port() != 0;
+        if !outbound_room_shape(bytes) || !(limited_broadcast || eden_destination(to, offline, self.eden_lan)) {
             return Err(std::io::Error::from(ErrorKind::InvalidInput));
         }
         self.socket.send_to(bytes, to)
@@ -372,7 +372,7 @@ impl KrpcSocket {
                 #[cfg(feature = "eden")]
                 {
                     self.received_datagram = true;
-                    if self.eden && edp2_shape(bytes) {
+                    if self.eden && room_packet_shape(bytes) {
                         if from.port() != 0 {
                             self.eden_packet = Some(EdenPacket::Raw(from, bytes.to_vec()));
                         }

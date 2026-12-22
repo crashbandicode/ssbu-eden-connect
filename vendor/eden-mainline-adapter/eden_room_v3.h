@@ -1,0 +1,88 @@
+#ifndef EDEN_ROOM_V3_H
+#define EDEN_ROOM_V3_H
+#include "eden_dht.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define EDEN_ROOM_V3 UINT32_C(3)
+#define EDEN_ROOM_V3_PACKET_LEN 136
+#define EDEN_ROOM_V3_NO_RESULT UINT32_C(6)
+#define EDEN_ROOM_V3_PEER_RECORD_SEEN (UINT32_C(1) << 0)
+#define EDEN_ROOM_V3_SYMMETRIC_PEER_SEEN (UINT32_C(1) << 1)
+#define EDEN_ROOM_V3_HANDOFF_READY (UINT32_C(1) << 2)
+#define EDEN_ROOM_V3_FINAL_SEND_PENDING (UINT32_C(1) << 3)
+#define EDEN_ROOM_V3_FIRST_ACK_VALID (UINT32_C(1) << 4)
+#define EDEN_ROOM_V3_FIRST_CLOSE_ACK_VALID (UINT32_C(1) << 5)
+
+typedef struct eden_room_v3_handle eden_room_v3_handle;
+typedef uint32_t (*eden_room_v3_entropy)(void*, uint8_t*, size_t);
+
+typedef struct {
+    uint32_t version, size;
+    eden_dht_endpoint bind;
+    uint32_t host, use_lan;
+    uint8_t lan_ipv4[4], lan_mask[4];
+    eden_room_v3_entropy entropy;
+    void* entropy_context;
+} eden_room_v3_config;
+
+typedef struct {
+    uint32_t availability, acks, published, traversal_refusals, incompatible_frames;
+    uint32_t progress_flags;
+    uint64_t first_ack_ms, first_close_ack_ms;
+} eden_room_v3_poll;
+
+typedef struct {
+    uint32_t state, remaining_seconds;
+    uint8_t code[8];
+} eden_room_v3_display_state;
+
+#define EDEN_ROOM_V3_CODE_INACTIVE UINT32_C(0)
+#define EDEN_ROOM_V3_CODE_REFRESHING UINT32_C(1)
+#define EDEN_ROOM_V3_CODE_CURRENT UINT32_C(2)
+
+typedef struct {
+    eden_dht_endpoint binding, peer;
+    uint8_t key[32];
+    uint32_t can_replay;
+} eden_room_v3_handoff;
+
+/* One worker per handle. Entropy writes the requested bytes and returns zero on success.
+   Host passes NULL for code_in. Guest provides eight ASCII digits without a NUL terminator.
+   Pass NULL for the reserved code_out argument and read a host code through eden_room_v3_display.
+   Wall time is UTC Unix seconds. Monotonic milliseconds must share one origin. */
+uint32_t eden_room_v3_open(const eden_room_v3_config*, const eden_dht_endpoint*, uint32_t,
+    const uint8_t (*code_in)[8], uint8_t (*code_out)[8], uint64_t utc_seconds,
+    uint64_t now_ms, eden_room_v3_handle**);
+/* Read a local snapshot after tick. Only CURRENT carries a code and countdown. */
+uint32_t eden_room_v3_display(eden_room_v3_handle*, eden_room_v3_display_state*);
+/* Read the port after binding, or exchange current numeric routing contacts. */
+uint32_t eden_room_v3_bound(eden_room_v3_handle*, eden_dht_endpoint*);
+uint32_t eden_room_v3_seed(eden_room_v3_handle*, const eden_dht_endpoint*, uint32_t);
+uint32_t eden_room_v3_contacts(eden_room_v3_handle*, eden_dht_endpoint*, uint32_t, uint32_t*);
+/* Read HANDOFF_READY and call take before handling Full or Closed.
+   Keep ticking a Full room with FINAL_SEND_PENDING until the bounded repair ends.
+   ACK times remain set across retired generations and use the attempt's monotonic origin. */
+uint32_t eden_room_v3_tick(eden_room_v3_handle*, uint64_t utc_seconds,
+    uint64_t now_ms, eden_room_v3_poll*);
+/* 0 registers trusted local activity; 1 marks full; 2 closes. */
+uint32_t eden_room_v3_local_state(eden_room_v3_handle*, uint32_t action, uint64_t now_ms);
+/* Success stops DHT reads and frees the native socket. Bind gameplay to binding before reading.
+   Gate gameplay packets on peer and key. Wipe the key once installed. */
+uint32_t eden_room_v3_take(eden_room_v3_handle*, eden_room_v3_handoff*);
+/* Feed matching-size pre-ENet host datagrams after a successful handoff.
+   On success, send the returned exact reply to peer. NO_RESULT leaves other traffic to gameplay. */
+uint32_t eden_room_v3_replay(eden_room_v3_handle*, eden_dht_endpoint,
+    const uint8_t (*packet)[EDEN_ROOM_V3_PACKET_LEN], uint64_t now_ms,
+    uint8_t (*reply)[EDEN_ROOM_V3_PACKET_LEN]);
+uint32_t eden_room_v3_stop(eden_room_v3_handle**);
+
+#ifdef __cplusplus
+}
+static_assert(sizeof(eden_room_v3_display_state) == 16);
+static_assert(sizeof(eden_room_v3_poll) == 40);
+static_assert(sizeof(eden_room_v3_handoff) == 52);
+#endif
+#endif

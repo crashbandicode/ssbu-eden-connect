@@ -3,6 +3,9 @@
 #[cfg(not(target_os = "switch"))]
 mod ffi;
 mod room;
+pub mod secure;
+#[cfg(not(target_os = "switch"))]
+mod secure_ffi;
 
 #[cfg(not(target_os = "switch"))]
 pub use ffi::*;
@@ -79,6 +82,12 @@ impl Rendezvous {
     /// Start or update a lookup. False indicates all target slots are occupied.
     pub fn lookup(&mut self, key: [u8; 20], generation: u64) -> bool {
         self.0.start(key.into(), generation, None)
+    }
+
+    /// Report a usable route selected by the caller. Cached DHT values alone
+    /// leave the foreground lookup active. Clear this when the route is lost.
+    pub fn set_lookup_usable(&mut self, key: [u8; 20], generation: u64, usable: bool) -> bool {
+        self.0.set_usable_route(key.into(), generation, usable)
     }
 
     /// Start or update publication. None uses the socket's implied port.

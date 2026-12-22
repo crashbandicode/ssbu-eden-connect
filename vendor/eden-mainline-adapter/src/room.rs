@@ -18,6 +18,7 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 const TOKEN_AGE: Duration = Duration::from_secs(30);
 const LOOKUP_RECOVERY: Duration = Duration::from_secs(2);
 const PEER_LOOKUP_COUNT: usize = 2;
+const ORDINARY_QUERIES_PER_SECOND: usize = 8;
 const FAST_LOOKUP_START: Duration = Duration::from_millis(500);
 const FAST_LOOKUP_BACKOFF_MAX: Duration = Duration::from_secs(2);
 const FAST_LOOKUP_WINDOW: Duration = Duration::from_secs(6);
@@ -76,6 +77,7 @@ struct Candidate {
     attempts: u8,
     reacquired: bool,
     cooldown: Option<Instant>,
+    lookup_misses: u8,
 }
 
 struct Target {
@@ -84,7 +86,10 @@ struct Target {
     since: Instant,
     queried: Instant,
     fast: Option<FastLookup>,
+    ordinary: Option<OrdinaryLookup>,
+    sustain_lookup: bool,
     has_value: bool,
+    usable_route: bool,
     requested: bool,
     traversed: bool,
     publish: Option<Publication>,
@@ -122,7 +127,6 @@ struct FastLookup {
     next_round: Instant,
     interval: Duration,
     rounds: u8,
-    misses: HashMap<SocketAddrV4, u8>,
 }
 
 impl FastLookup {
@@ -132,7 +136,6 @@ impl FastLookup {
             next_round: now + FAST_LOOKUP_START,
             interval: FAST_LOOKUP_START,
             rounds: 0,
-            misses: HashMap::new(),
         }
     }
 
@@ -145,6 +148,12 @@ impl FastLookup {
         self.interval = (self.interval * 2).min(FAST_LOOKUP_BACKOFF_MAX);
         self.next_round = now + self.interval;
     }
+}
+
+struct OrdinaryLookup {
+    foreground: bool,
+    next_round: Instant,
+    waiting: VecDeque<(SocketAddrV4, Id)>,
 }
 
 struct FastPending {
@@ -175,6 +184,10 @@ pub struct Room {
     last_credit: Instant,
     fast_pending: HashMap<u32, FastPending>,
     fast_window: VecDeque<Instant>,
+    ordinary_window: VecDeque<Instant>,
+    last_ordinary_round: Option<Instant>,
+    last_auxiliary_send: Option<Instant>,
+    auxiliary_cursor: usize,
     fast_remaining: usize,
     credit: Duration,
     sequence: u64,
@@ -203,7 +216,10 @@ impl Room {
             rpc, targets: Vec::new(), main: None, pending: HashMap::new(), events: VecDeque::new(),
             deferred: 0, created, last_credit: created,
             fast_pending: HashMap::new(),
-            fast_window: VecDeque::new(),
+            fast_window: VecDeque::new(), ordinary_window: VecDeque::new(),
+            last_ordinary_round: None,
+            last_auxiliary_send: None,
+            auxiliary_cursor: 0,
             fast_remaining: FAST_QUERIES_PER_SESSION,
             credit: CAPACITY, sequence: 0, lan,
         }
@@ -221,6 +237,57 @@ impl Room {
     }
 
     pub fn start(&mut self, id: Id, generation: u64, publish: Option<Option<u16>>) -> bool {
+        self.register(id, generation, publish, true)
+    }
+
+    pub(crate) fn stage_publication(&mut self, id: Id, generation: u64) -> bool {
+        self.register(id, generation, Some(None), false)
+    }
+
+    pub(crate) fn promote_publication(&mut self, id: Id, generation: u64) {
+        debug_assert!(self.targets.iter().any(|target| {
+            target.id == id && target.generation == generation && target.publish.is_some()
+        }));
+        self.main = Some((id, generation));
+    }
+
+    pub(crate) fn sustain_lookup(&mut self, id: Id, generation: u64) {
+        if let Some(target) = self.targets.iter_mut().find(|target| {
+            target.id == id && target.generation == generation && target.publish.is_none()
+        }) {
+            target.sustain_lookup = true;
+        }
+    }
+
+    pub(crate) fn prioritize_lookups(&mut self, keys: [[u8; 20]; 2], generation: u64) {
+        // Keep the previous and adjacent groups available as auxiliary targets.
+        for key in keys.into_iter().rev() {
+            if let Some(index) = self.targets.iter().position(|target| {
+                target.id == key.into() && target.generation == generation && target.publish.is_none()
+            }) {
+                let target = self.targets.remove(index);
+                self.targets.insert(0, target);
+            }
+        }
+    }
+
+    pub(crate) fn stop_target(&mut self, id: Id, generation: u64) {
+        let Some(index) = self.targets.iter().position(|target| {
+            target.id == id && target.generation == generation
+        }) else { return; };
+        self.targets.remove(index);
+        self.rpc.cancel(id);
+        self.events.retain(|event| event.target != Some(id) || event.generation != generation);
+        self.pending.retain(|_, pending| pending.target != id || pending.generation != generation);
+        self.fast_pending.retain(|_, pending| pending.target != id || pending.generation != generation);
+        if self.main == Some((id, generation)) {
+            self.main = None;
+        }
+    }
+
+    fn register(
+        &mut self, id: Id, generation: u64, publish: Option<Option<u16>>, foreground: bool,
+    ) -> bool {
         if let Some(target) = self.targets.iter_mut().find(|t| t.id == id) {
             if target.generation != generation {
                 self.pending.retain(|_, pending| pending.target != id);
@@ -234,7 +301,10 @@ impl Room {
                 target.since = Instant::now();
                 target.queried = target.since;
                 target.fast = None;
+                target.ordinary = None;
+                target.sustain_lookup = false;
                 target.has_value = false;
+                target.usable_route = false;
                 target.traversed = false;
                 target.candidates.clear();
                 target.publish = target.publish.take().map(|state| Publication::new(state.port));
@@ -251,6 +321,8 @@ impl Room {
                     target.publish = None;
                 }
                 target.fast = None;
+                target.ordinary = None;
+                target.usable_route = false;
                 if target.publish.is_none() {
                     target.publish = Some(Publication::new(port));
                 }
@@ -266,12 +338,13 @@ impl Room {
             let now = Instant::now();
             self.targets.push(Target {
                 id, generation, since: now, queried: now,
-                fast: publish.is_none().then(|| FastLookup::new(now)), has_value: false,
+                fast: publish.is_none().then(|| FastLookup::new(now)), ordinary: None,
+                sustain_lookup: false, has_value: false, usable_route: false,
                 requested: true, traversed: false, publish: publish.map(Publication::new),
                 candidates: Vec::new(),
             });
         }
-        if publish == Some(None) {
+        if foreground && publish == Some(None) {
             self.main = Some((id, generation));
         }
         true
@@ -301,8 +374,24 @@ impl Room {
     }
 
     fn start_traversals(&mut self, now: Instant, paused: &[Id], main_first_pass: Option<Id>) {
+        let mut peer_index = 0;
         for target in &mut self.targets {
-            if paused.contains(&target.id) {
+            if target.publish.is_none() {
+                let index = peer_index;
+                peer_index += 1;
+                let foreground = index < PEER_LOOKUP_COUNT;
+                if foreground || target.sustain_lookup {
+                    let ordinary = target.ordinary.get_or_insert_with(|| OrdinaryLookup {
+                        foreground,
+                        next_round: now + LOOKUP_RECOVERY + Duration::from_secs(index.min(1) as u64),
+                        waiting: VecDeque::new(),
+                    });
+                    ordinary.foreground = foreground;
+                } else {
+                    target.ordinary = None;
+                }
+            }
+            if paused.contains(&target.id) || target.usable_route {
                 continue;
             }
             let initial = !target.traversed;
@@ -311,6 +400,8 @@ impl Room {
                     candidate.ack.is_some_and(|ack| now.duration_since(ack) < TOKEN_AGE));
                 // A repeated implied publication can also be a caller's search on the same ID.
                 !published || (publication.port.is_none() && target.requested && !target.has_value)
+            } else if target.ordinary.is_some() {
+                !target.usable_route && !target.candidates.iter().any(|node| node.lookup_ready(now))
             } else {
                 !target.has_value
             };
@@ -318,7 +409,8 @@ impl Room {
                 && main_first_pass.is_none_or(|id| id == target.id);
             let refresh_publication = !missing && target.publish.is_some()
                 && now.duration_since(target.queried) >= TOKEN_AGE - TIMEOUT;
-            let requested_lookup = target.requested && target.publish.is_none() && target.has_value;
+            let requested_lookup = target.requested && target.publish.is_none()
+                && target.ordinary.is_none() && target.has_value;
             if (initial || recovery || refresh_publication || requested_lookup)
                 && self.rpc.get_peers(target.id)
             {
@@ -330,6 +422,20 @@ impl Room {
                 }
             }
         }
+    }
+
+    pub fn set_usable_route(&mut self, id: Id, generation: u64, usable: bool) -> bool {
+        let Some(target) = self.targets.iter_mut().find(|target| {
+            target.id == id && target.generation == generation && target.publish.is_none()
+        }) else { return false; };
+        target.usable_route = usable;
+        if usable {
+            self.rpc.cancel(id);
+            if let Some(ordinary) = &mut target.ordinary {
+                ordinary.waiting.clear();
+            }
+        }
+        true
     }
 
     pub fn cancel(&mut self, generation: u64) {
@@ -347,6 +453,11 @@ impl Room {
         self.fast_pending.retain(|_, pending| pending.generation != generation);
     }
 
+    pub fn lookup_finished(&self, id: Id, generation: u64) -> bool {
+        self.targets.iter().any(|target| target.id == id && target.generation == generation
+            && target.traversed && !self.rpc.has_traversal(id))
+    }
+
     pub fn traversal_refusals(&self) -> u32 {
         self.rpc.traversal_refusals()
     }
@@ -361,6 +472,23 @@ impl Room {
                 .filter(|candidate| candidate.ack.is_some_and(|ack| ack.elapsed() < TOKEN_AGE))
                 .count() as u32,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_ack(&mut self, id: Id, generation: u64) {
+        let target = self.targets.iter_mut().find(|target| target.id == id && target.generation == generation)
+            .expect("registered fixture publication");
+        let publication = target.publish.as_mut().expect("fixture publication");
+        publication.acks = 1;
+        publication.close_ack = true;
+    }
+
+    pub fn publication_close_acked(&self, id: Id, generation: u64) -> bool {
+        self.targets.iter().any(|target| {
+            target.id == id
+                && target.generation == generation
+                && target.publish.as_ref().is_some_and(|publication| publication.close_ack)
+        })
     }
 
     pub fn send_raw(&mut self, to: SocketAddrV4, data: &[u8]) -> io::Result<()> {
@@ -408,8 +536,11 @@ impl Room {
             .is_some_and(|publication| !publication.traversal_completed)).map(|index| self.targets[index].id);
         let now = Instant::now();
         self.start_traversals(now, &paused, main_first_pass);
-        self.rpc.advance_traversals(main, &paused);
         self.lookup_more(now, &paused, main_first_pass.is_some());
+        if main_first_pass.is_none() {
+            self.maintain_peer_lookups(now, &paused);
+        }
+        self.rpc.advance_traversals(main, &paused);
     }
 
     fn lookup_more(&mut self, now: Instant, paused: &[Id], main_first_pass: bool) -> usize {
@@ -419,12 +550,11 @@ impl Room {
         let targets = &mut self.targets;
         self.fast_pending.retain(|_, pending| {
             if pending.expires > now { return true; }
-            if let Some(fast) = targets.iter_mut()
+            if let Some(node) = targets.iter_mut()
                 .find(|target| target.id == pending.target && target.generation == pending.generation)
-                .and_then(|target| target.fast.as_mut())
+                .and_then(|target| target.lookup_node(pending.address, pending.issuer))
             {
-                let misses = fast.misses.entry(pending.address).or_default();
-                *misses = misses.saturating_add(1);
+                node.lookup_misses = node.lookup_misses.saturating_add(1);
             }
             false
         });
@@ -436,14 +566,14 @@ impl Room {
         let mut sent = 0;
         for target in &mut self.targets {
             if paused.contains(&target.id) { continue; }
+            let satisfied = target.usable_route || (target.ordinary.is_none() && target.has_value);
             if let Some(fast) = &mut target.fast {
-                let accelerated = !target.has_value && fast_slots > 0 && self.fast_remaining > 0 && fast.active(now);
+                let accelerated = !satisfied && fast_slots > 0 && self.fast_remaining > 0 && fast.active(now);
                 if accelerated {
                     fast_slots -= 1;
                     if now >= fast.next_round {
                         let closest = target.candidates.iter()
-                            .filter(|candidate| candidate.recent(now) &&
-                                fast.misses.get(&candidate.address).copied().unwrap_or(0) < FAST_LOOKUP_MISSES)
+                            .filter(|candidate| candidate.lookup_ready(now))
                             .take(REPLICAS)
                             .map(|candidate| (candidate.address, candidate.id))
                             .collect::<Vec<_>>();
@@ -465,7 +595,11 @@ impl Room {
                                     }
                                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                                     Err(_) => {
-                                        fast.misses.insert(address, FAST_LOOKUP_MISSES);
+                                        if let Some(candidate) = target.candidates.iter_mut()
+                                            .find(|candidate| candidate.address == address && candidate.id == issuer)
+                                        {
+                                            candidate.lookup_misses = FAST_LOOKUP_MISSES;
+                                        }
                                         self.deferred = self.deferred.saturating_add(1);
                                     }
                                 }
@@ -475,7 +609,98 @@ impl Room {
                     }
                 }
             }
+        }
+        sent
+    }
 
+    fn maintain_peer_lookups(&mut self, now: Instant, paused: &[Id]) -> usize {
+        let second = Duration::from_secs(1);
+        while self.ordinary_window.front().is_some_and(|sent| now.duration_since(*sent) >= second) {
+            self.ordinary_window.pop_front();
+        }
+        let mut sent = 0;
+        // A live grace or adjacent epoch can keep one ranked responder moving.
+        // It shares one slot in the existing aggregate window.
+        if self.last_auxiliary_send.is_none_or(|last| now.duration_since(last) >= second) {
+            let count = self.targets.len();
+            for offset in 0..count {
+                let index = (self.auxiliary_cursor + offset) % count;
+                let target = &self.targets[index];
+                if target.usable_route || paused.contains(&target.id)
+                    || target.ordinary.as_ref().is_none_or(|ordinary| ordinary.foreground)
+                {
+                    continue;
+                }
+                if self.send_ordinary(index, now, 1) != 0 {
+                    self.auxiliary_cursor = (index + 1) % count;
+                    self.last_auxiliary_send = Some(now);
+                    sent += 1;
+                    break;
+                }
+            }
+        }
+        for index in 0..self.targets.len() {
+            let target = &self.targets[index];
+            if target.usable_route || paused.contains(&target.id)
+                || target.ordinary.as_ref().is_none_or(|ordinary| !ordinary.foreground)
+            {
+                continue;
+            }
+            sent += self.send_ordinary(index, now, REPLICAS);
+        }
+        sent
+    }
+
+    fn send_ordinary(&mut self, index: usize, now: Instant, limit: usize) -> usize {
+        if self.ordinary_window.len() >= ORDINARY_QUERIES_PER_SECOND {
+            return 0;
+        }
+        let target = &mut self.targets[index];
+        let Some(ordinary) = &mut target.ordinary else { return 0; };
+        let round_due = now >= ordinary.next_round
+            && (!ordinary.foreground || self.last_ordinary_round.is_none_or(
+                |last| now.duration_since(last) >= Duration::from_secs(1)
+            ))
+            && !(self.fast_remaining > 0 && target.fast.as_ref().is_some_and(|fast| fast.active(now)));
+        if round_due {
+            let queued = ordinary.waiting.len();
+            merge_due_responders(&mut ordinary.waiting, target.candidates.iter()
+                .filter(|node| node.lookup_ready(now))
+                .map(|node| (node.address, node.id)));
+            if ordinary.waiting.len() > queued {
+                if ordinary.foreground {
+                    self.last_ordinary_round = Some(now);
+                }
+                ordinary.next_round = now + LOOKUP_RECOVERY;
+            }
+        }
+        let mut sent = 0;
+        for _ in 0..ordinary.waiting.len() {
+            if sent >= limit || self.ordinary_window.len() >= ORDINARY_QUERIES_PER_SECOND {
+                break;
+            }
+            let (address, issuer) = ordinary.waiting.pop_front().expect("one entry per iteration");
+            let Some(node) = target.candidates.iter_mut()
+                .find(|node| node.address == address && node.id == issuer && node.lookup_ready(now))
+            else { continue; };
+            match self.rpc.fast_get_peers(address, target.id) {
+                Ok(transaction) => {
+                    let sent_at = Instant::now();
+                    self.ordinary_window.push_back(sent_at);
+                    self.fast_pending.insert(transaction, FastPending {
+                        target: target.id, generation: target.generation, address, issuer,
+                        expires: sent_at + TIMEOUT,
+                    });
+                    sent += 1;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    ordinary.waiting.push_back((address, issuer));
+                }
+                Err(_) => {
+                    node.lookup_misses = FAST_LOOKUP_MISSES;
+                    self.deferred = self.deferred.saturating_add(1);
+                }
+            }
         }
         sent
     }
@@ -483,16 +708,17 @@ impl Room {
     fn reply(&mut self, reply: EdenReply) {
         let now = Instant::now();
         if let Some(pending) = self.fast_pending.remove(&reply.transaction) {
-            let Some(fast) = self.targets.iter_mut()
+            let Some(node) = self.targets.iter_mut()
                 .find(|target| target.id == pending.target && target.generation == pending.generation)
-                .and_then(|target| target.fast.as_mut()) else { return; };
+                .and_then(|target| target.lookup_node(pending.address, pending.issuer)) else { return; };
             if reply.from != pending.address || reply.target != Some(pending.target) ||
                 reply.author != Some(pending.issuer) || reply.error || !reply.peer_response
             {
-                fast.misses.insert(pending.address, FAST_LOOKUP_MISSES);
+                node.lookup_misses = FAST_LOOKUP_MISSES;
                 return;
             }
-            fast.misses.remove(&pending.address);
+            node.lookup_misses = 0;
+            node.responded_at = now;
         }
         if let Some(issuer) = reply.author {
             if let Some(observed) = reply.observed.filter(|address| public(*address)) {
@@ -672,7 +898,25 @@ impl Room {
     }
 }
 
+fn merge_due_responders<T: Copy + Eq>(
+    waiting: &mut VecDeque<T>,
+    due: impl Iterator<Item = T>,
+) {
+    for pair in due.take(REPLICAS) {
+        if waiting.len() == REPLICAS {
+            break;
+        }
+        if !waiting.contains(&pair) {
+            waiting.push_back(pair);
+        }
+    }
+}
+
 impl Candidate {
+    fn lookup_ready(&self, now: Instant) -> bool {
+        self.recent(now) && self.lookup_misses < FAST_LOOKUP_MISSES
+    }
+
     fn recent(&self, now: Instant) -> bool {
         now.duration_since(self.responded_at) < TOKEN_AGE
     }
@@ -683,6 +927,10 @@ impl Candidate {
 }
 
 impl Target {
+    fn lookup_node(&mut self, address: SocketAddrV4, issuer: Id) -> Option<&mut Candidate> {
+        self.candidates.iter_mut().find(|node| node.address == address && node.id == issuer)
+    }
+
     fn ranked(&self, now: Instant) -> impl Iterator<Item = (usize, &Candidate)> {
         self.candidates.iter().enumerate()
             .filter(move |(_, candidate)| candidate.recent(now))
@@ -693,7 +941,10 @@ impl Target {
               now: Instant, traversal: bool) -> bool {
         if let Some(node) = self.candidates.iter_mut().find(|node| node.address == address) {
             if node.id != id { return false; }
-            if traversal { node.responded_at = now; }
+            if traversal {
+                node.responded_at = now;
+                node.lookup_misses = 0;
+            }
             let Some(token) = token else { return false; };
             node.token = token;
             node.token_at = Some(now);
@@ -718,7 +969,7 @@ impl Target {
         let token_at = token.as_ref().map(|_| now);
         self.candidates.insert(position, Candidate {
             address, id, token: token.unwrap_or_default(), token_at, responded_at: now,
-            ack: None, attempts: 0, reacquired: false, cooldown: None,
+            ack: None, attempts: 0, reacquired: false, cooldown: None, lookup_misses: 0,
         });
         token_at.is_some()
     }
@@ -732,7 +983,7 @@ fn allowed_seed(address: SocketAddrV4, lan: bool) -> bool {
     public(address) || (lan && address.port() != 0 && address.ip().is_loopback())
 }
 
-fn public(address: SocketAddrV4) -> bool {
+pub(crate) fn public(address: SocketAddrV4) -> bool {
     let ip = address.ip();
     let [first, second, _, _] = ip.octets();
     address.port() != 0 && first != 0 && first < 224 &&
@@ -847,7 +1098,7 @@ mod tests {
         assert!(events.windows(2).all(|pair| pair[0].sequence < pair[1].sequence));
 
         let (replies, tail) = events.split_at(transactions.len() * 3);
-        for (batch, (from, issuer, value, transaction)) in replies.chunks_exact(3).zip(transactions) {
+        for (batch, (from, issuer, value, transaction)) in replies.as_chunks::<3>().0.iter().zip(transactions) {
             assert_eq!([batch[0].kind, batch[1].kind, batch[2].kind], [OBSERVED, PEERS, TOKEN]);
             assert!(batch.iter().all(|event| {
                 event.address == Some(from) && event.issuer == Some(issuer) && event.transaction == transaction
@@ -1218,7 +1469,7 @@ mod tests {
             state.since = now - FAST_LOOKUP_START;
             state.queried = now - FAST_LOOKUP_START;
             state.fast = Some(FastLookup::new(now - FAST_LOOKUP_START));
-            for (index, listener) in listeners.chunks_exact(9).nth(target as usize).unwrap().iter().enumerate() {
+            for (index, listener) in listeners.as_chunks::<9>().0[target as usize].iter().enumerate() {
                 state.record(loopback_address(listener), Id::from([index as u8 + 16; 20]), None, now, true);
             }
         }
@@ -1250,6 +1501,71 @@ mod tests {
     }
 
     #[test]
+    fn deferred_responder_does_not_hold_healthy_rounds() {
+        let mut queue = VecDeque::from([0usize]);
+        for _ in 0..3 {
+            merge_due_responders(&mut queue, 0..REPLICAS + 2);
+            assert_eq!(queue.len(), REPLICAS);
+            assert_eq!(queue.pop_front(), Some(0));
+            assert!(queue.drain(..).eq(1..REPLICAS));
+            queue.push_back(0);
+        }
+    }
+
+    #[test]
+    fn aged_lookup_repolls_despite_raw_value_and_honors_verified_route() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let receive = DatagramQueue::default();
+        let sent = DatagramQueue::default();
+        let blocked = Arc::new(AtomicBool::new(true));
+        let busy = Ipv4Addr::new(127, 0, 0, 1);
+        let mut room = Room::with_datagram(ContendedSocket {
+            receive, sent: sent.clone(), blocked: blocked.clone(), busy_ip: busy,
+        }, &[], true).expect("fixture transport");
+        let keys = [Id::from([101; 20]), Id::from([102; 20])];
+        for key in keys {
+            assert!(room.start(key, 1, None));
+        }
+        let start = Instant::now() - Duration::from_secs(20);
+        room.start_traversals(start, &[], None);
+        room.fast_remaining = 0;
+        for (index, target) in room.targets.iter_mut().enumerate() {
+            target.has_value = true; // Value decoded successfully, but still no verified route.
+            for node in 1..=REPLICAS {
+                let ip = Ipv4Addr::new(127, 0, index as u8, node as u8);
+                target.record(SocketAddrV4::new(ip, 2), Id::from([node as u8; 20]), None, start, true);
+            }
+            room.rpc.cancel(target.id);
+        }
+        let due = start + Duration::from_secs(20);
+        room.start_traversals(due, &[], None);
+        assert!(keys.iter().all(|key| !room.rpc.has_traversal(*key)));
+        assert_eq!(room.maintain_peer_lookups(due, &[]), 7);
+        assert_eq!(room.maintain_peer_lookups(due, &[]), 0);
+        blocked.store(false, Ordering::Relaxed);
+        assert_eq!(room.maintain_peer_lookups(due, &[]), 1, "carry the refused responder");
+        assert_eq!(room.ordinary_window.len(), ORDINARY_QUERIES_PER_SECOND);
+        let datagrams = sent.lock().unwrap();
+        assert!(datagrams.iter().all(|(_, query)| sent_get(query, keys[0])));
+        drop(datagrams);
+        assert!(room.set_usable_route(keys[0], 1, true));
+        assert!(!room.set_usable_route(keys[0], 2, false));
+        room.ordinary_window.clear();
+        assert_eq!(room.maintain_peer_lookups(due + Duration::from_secs(1), &[]), 8);
+        assert!(room.set_usable_route(keys[0], 1, false));
+        room.ordinary_window.clear();
+        // The depleted responder set recovers only once no eligible issuer is left.
+        for candidate in &mut room.targets[0].candidates {
+            candidate.lookup_misses = FAST_LOOKUP_MISSES;
+        }
+        let recovery_seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 3);
+        room.bootstrap(&[recovery_seed]);
+        room.start_traversals(due + Duration::from_secs(2), &[], None);
+        assert!(room.rpc.has_traversal(keys[0]));
+    }
+
+    #[test]
     fn fast_lookup_backoff_and_absolute_window() {
         let start = Instant::now();
         let mut fast = FastLookup::new(start);
@@ -1271,25 +1587,28 @@ mod tests {
         let target = Id::from([0; 20]);
         assert!(room.start(target, 1, None));
         let issuer = Id::from([1; 20]);
+        let error_issuer = Id::from([2; 20]);
         let no_reply = loopback_address(&private_fixture_receiver(1));
         let error_reply = loopback_address(&private_fixture_receiver(2));
         let now = Instant::now();
+        room.targets[0].record(no_reply, issuer, None, now, true);
+        room.targets[0].record(error_reply, error_issuer, None, now, true);
         for expected in 1..=2 {
             room.fast_pending.insert(1, FastPending {
                 address: no_reply, target, generation: 1, issuer, expires: now,
             });
             room.lookup_more(now, &[], false);
-            assert_eq!(room.targets[0].fast.as_ref().unwrap().misses[&no_reply], expected);
+            assert_eq!(room.targets[0].lookup_node(no_reply, issuer).unwrap().lookup_misses, expected);
         }
         room.fast_pending.insert(2, FastPending {
-            address: error_reply, target, generation: 1, issuer, expires: now + TIMEOUT,
+            address: error_reply, target, generation: 1, issuer: error_issuer, expires: now + TIMEOUT,
         });
         room.reply(EdenReply {
             from: error_reply, author: None, observed: None, transaction: 2, target: Some(target),
             peer_response: false, traversal: false, sent_at: now, token: None, values: Vec::new(),
             acknowledgement: false, error: true,
         });
-        assert_eq!(room.targets[0].fast.as_ref().unwrap().misses[&error_reply], FAST_LOOKUP_MISSES);
+        assert_eq!(room.targets[0].lookup_node(error_reply, error_issuer).unwrap().lookup_misses, FAST_LOOKUP_MISSES);
         assert!(!room.targets[0].has_value);
         assert!(room.fast_pending.is_empty());
     }
@@ -1392,7 +1711,7 @@ mod tests {
                 address, id: issuer, token: if index < 8 { vec![] } else { vec![1] },
                 token_at: Some(if index < 8 { stale } else { Instant::now() }),
                 responded_at: if index < 8 { stale } else { Instant::now() },
-                ack: None, attempts: 0, reacquired: index < 8, cooldown: None,
+                ack: None, attempts: 0, reacquired: index < 8, cooldown: None, lookup_misses: 0,
             };
             room.targets[0].candidates.push(candidate);
         }
