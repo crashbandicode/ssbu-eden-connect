@@ -21,7 +21,9 @@ pub mod event_kind {
 
 #[derive(Clone, Copy, Debug)]
 pub struct RendezvousStats {
+    /// Retained for compatibility. The adapter uses receive backpressure.
     pub dropped_events: u32,
+    /// Retained for compatibility. The adapter uses receive backpressure.
     pub dropped_raw: u32,
     pub send_deferrals: u32,
 }
@@ -87,10 +89,14 @@ impl Rendezvous {
         self.0.cancel(generation);
     }
 
+    /// Service the transport without blocking. Drain events after each call so
+    /// the next tick can receive more datagrams.
     pub fn tick(&mut self) {
         self.0.tick();
     }
 
+    /// Return the next event in order. Pending ANNOUNCE_SENT and ANNOUNCE_ERROR
+    /// diagnostics are coalesced independently to their latest respective events.
     pub fn next_event(&mut self) -> Option<RendezvousEvent> {
         self.0.events.pop_front()
     }
@@ -102,8 +108,8 @@ impl Rendezvous {
 
     pub fn stats(&self) -> RendezvousStats {
         RendezvousStats {
-            dropped_events: self.0.dropped,
-            dropped_raw: self.0.dropped_raw,
+            dropped_events: 0,
+            dropped_raw: 0,
             send_deferrals: self.0.deferred,
         }
     }

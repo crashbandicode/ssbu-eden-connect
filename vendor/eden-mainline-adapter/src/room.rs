@@ -9,6 +9,9 @@ const MAX_TARGETS: usize = 16;
 const MAX_CANDIDATES: usize = 64;
 const MAX_EVENTS: usize = 64;
 const MAX_RAW_EVENTS: usize = 8;
+const ADVISORY_SLOTS: usize = 2;
+// One GetPeers reply can produce OBSERVED, PEERS and TOKEN.
+const EVENTS_PER_DATAGRAM: usize = 3;
 const MAX_INFLIGHT: usize = 8;
 const REPLICAS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -167,8 +170,6 @@ pub struct Room {
     targets: Vec<Target>,
     pending: HashMap<u32, Pending>,
     pub events: VecDeque<Event>,
-    pub dropped: u32,
-    pub dropped_raw: u32,
     pub deferred: u32,
     created: Instant,
     last_credit: Instant,
@@ -200,7 +201,7 @@ impl Room {
         let created = Instant::now();
         Self {
             rpc, targets: Vec::new(), pending: HashMap::new(), events: VecDeque::new(),
-            dropped: 0, dropped_raw: 0, deferred: 0, created, last_credit: created,
+            deferred: 0, created, last_credit: created,
             fast_pending: HashMap::new(),
             fast_window: VecDeque::new(),
             fast_remaining: FAST_QUERIES_PER_SESSION,
@@ -284,26 +285,28 @@ impl Room {
         self.rpc.send_raw(to, data)
     }
 
-    fn event(&mut self, mut event: Event) -> bool {
-        let raw = event.kind == RAW;
-        let raw_count = self.events.iter().filter(|entry| entry.kind == RAW).count();
-        if raw && raw_count == MAX_RAW_EVENTS {
-            self.dropped_raw = self.dropped_raw.saturating_add(1);
-            return false;
+    fn event(&mut self, mut event: Event) {
+        if matches!(event.kind, ANNOUNCE_SENT | ANNOUNCE_ERROR) {
+            // Keep the most recent advisory event of each kind.
+            if let Some(old) = self.events.iter().position(|entry| entry.kind == event.kind) {
+                self.events.remove(old);
+            }
         }
-        if !raw && self.events.len() - raw_count >= MAX_EVENTS - MAX_RAW_EVENTS {
-            self.dropped = self.dropped.saturating_add(1);
-            return false;
-        }
+        debug_assert!(self.events.len() < MAX_EVENTS);
         event.time_ms = self.created.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         self.sequence = self.sequence.saturating_add(1);
         event.sequence = self.sequence;
         self.events.push_back(event);
-        true
     }
 
     pub fn tick(&mut self) {
+        let raw_full = self.events.iter().filter(|entry| entry.kind == RAW).count() >= MAX_RAW_EVENTS;
         for _ in 0..32 {
+            // Reserve room before reading: a consumed reply may not be repeated.
+            // Publication also needs space for up to two coalesced advisory events.
+            if raw_full || self.events.len() > MAX_EVENTS - ADVISORY_SLOTS - EVENTS_PER_DATAGRAM {
+                break;
+            }
             let (received, packet) = self.rpc.poll();
             match packet {
                 Some(EdenPacket::Raw(address, bytes)) => {
@@ -445,10 +448,10 @@ impl Room {
         let generation = target.generation;
         let new_token = EdenRpc::eligible_issuer(issuer, reply.from)
             && target.record(reply.from, issuer, reply.token, now, reply.traversal);
-        if !reply.values.is_empty() && self.event(Event { kind: PEERS, generation, target: Some(id),
-            issuer: Some(issuer), address: Some(reply.from), transaction: reply.transaction,
-            values: reply.values, ..Event::default() })
-        {
+        if !reply.values.is_empty() {
+            self.event(Event { kind: PEERS, generation, target: Some(id),
+                issuer: Some(issuer), address: Some(reply.from), transaction: reply.transaction,
+                values: reply.values, ..Event::default() });
             self.targets[index].has_value = true;
         }
         if new_token {
@@ -627,6 +630,157 @@ fn public(address: SocketAddrV4) -> bool {
 mod tests {
     use super::*;
     use std::net::UdpSocket;
+    use std::sync::{Arc, Mutex};
+
+    type DatagramQueue = Arc<Mutex<VecDeque<(SocketAddrV4, Vec<u8>)>>>;
+
+    #[derive(Debug)]
+    struct BufferedSocket(DatagramQueue);
+
+    impl mainline::DatagramSocket for BufferedSocket {
+        fn local_addr(&self) -> io::Result<SocketAddrV4> {
+            Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1))
+        }
+
+        fn send_to(&mut self, _: &[u8], _: SocketAddrV4) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn recv_from(&mut self, buffer: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+            Ok(self.0.lock().unwrap().pop_front().map(|(from, bytes)| {
+                buffer[..bytes.len()].copy_from_slice(&bytes);
+                (from, bytes.len())
+            }))
+        }
+    }
+
+    fn buffered_room() -> (Room, DatagramQueue) {
+        let datagrams = DatagramQueue::default();
+        let room = Room::with_datagram(BufferedSocket(datagrams.clone()), &[], true)
+            .expect("fixture transport");
+        (room, datagrams)
+    }
+
+    fn compact(address: SocketAddrV4) -> [u8; 6] {
+        let [a, b, c, d] = address.ip().octets();
+        let [e, f] = address.port().to_be_bytes();
+        [a, b, c, d, e, f]
+    }
+
+    fn response(transaction: u32, issuer: Id, observed: SocketAddrV4, value: Option<SocketAddrV4>) -> Vec<u8> {
+        let mut bytes = b"d2:ip6:".to_vec();
+        bytes.extend(compact(observed));
+        bytes.extend(b"1:rd2:id20:");
+        bytes.extend(issuer.as_bytes());
+        if let Some(value) = value {
+            bytes.extend(b"5:token1:x6:valuesl6:");
+            bytes.extend(compact(value));
+            bytes.push(b'e');
+        }
+        bytes.extend(b"e1:t4:");
+        bytes.extend(transaction.to_be_bytes());
+        bytes.extend(b"1:y1:re");
+        bytes
+    }
+
+    fn raw_frame(label: u8) -> Vec<u8> {
+        let mut bytes = vec![0; 40];
+        bytes[..6].copy_from_slice(b"EDP2\x01\x01");
+        bytes[6] = label;
+        bytes
+    }
+
+    #[test]
+    fn reply_burst_keeps_matched_values_tokens_observations_ack_and_raw() {
+        let (mut room, inbox) = buffered_room();
+        let target = Id::from([0; 20]);
+        assert!(room.start(target, 1, None));
+        let observed = SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, 1), 1);
+        let now = Instant::now();
+        let mut transactions = Vec::new();
+        for label in 1..=24 {
+            let issuer = Id::from([label; 20]);
+            let from = SocketAddrV4::new(Ipv4Addr::new(127, 1, 0, label), 1);
+            let value = SocketAddrV4::new(*observed.ip(), u16::from(label) + 1);
+            room.targets[0].record(from, issuer, None, now, true);
+            let transaction = room.rpc.direct_get_peers(from, target).expect("fixture query");
+            inbox.lock().unwrap().push_back((from, response(transaction, issuer, observed, Some(value))));
+            transactions.push((from, issuer, value, transaction));
+        }
+        let (from, issuer, _, _) = transactions[0];
+        let ack = room.rpc.announce(from, target, None, vec![1].into()).expect("fixture announce");
+        room.pending.insert(ack, Pending {
+            address: from, target, generation: 1, issuer, expires: now + TIMEOUT, refresh: false,
+        });
+        inbox.lock().unwrap().extend([
+            (from, response(ack, issuer, observed, None)),
+            (from, raw_frame(1)),
+        ]);
+
+        room.event(Event { kind: ANNOUNCE_SENT, ..Event::default() });
+        room.event(Event { kind: ANNOUNCE_ERROR, ..Event::default() });
+        room.tick();
+        assert_eq!(room.events.len(), 62);
+        assert_eq!(inbox.lock().unwrap().len(), 6);
+        assert_eq!(room.events.pop_front().unwrap().kind, ANNOUNCE_SENT);
+        assert_eq!(room.events.pop_front().unwrap().kind, ANNOUNCE_ERROR);
+        let mut events: Vec<_> = room.events.drain(..).collect();
+        room.tick();
+        assert!(inbox.lock().unwrap().is_empty());
+        events.extend(room.events.drain(..));
+        assert!(events.windows(2).all(|pair| pair[0].sequence < pair[1].sequence));
+
+        let (replies, tail) = events.split_at(transactions.len() * 3);
+        for (batch, (from, issuer, value, transaction)) in replies.chunks_exact(3).zip(transactions) {
+            assert_eq!([batch[0].kind, batch[1].kind, batch[2].kind], [OBSERVED, PEERS, TOKEN]);
+            assert!(batch.iter().all(|event| {
+                event.address == Some(from) && event.issuer == Some(issuer) && event.transaction == transaction
+            }));
+            assert_eq!(batch[0].observed, Some(observed));
+            assert_eq!(batch[1].target, Some(target));
+            assert_eq!(batch[1].values, [value]);
+        }
+        assert_eq!(tail.iter().map(|event| event.kind).collect::<Vec<_>>(), [OBSERVED, ANNOUNCE_ACK, RAW]);
+        assert_eq!(tail[1].transaction, ack);
+        assert_eq!(tail[2].bytes, raw_frame(1));
+        assert!(room.targets[0].has_value);
+    }
+
+    #[test]
+    fn raw_capacity_waits_for_drain_and_keeps_datagram_order() {
+        let (mut room, inbox) = buffered_room();
+        let from = room.bound();
+        let final_label = MAX_RAW_EVENTS as u8;
+        inbox.lock().unwrap().extend((0..=final_label).map(|label| (from, raw_frame(label))));
+        for _ in 0..=MAX_RAW_EVENTS {
+            room.tick();
+        }
+        assert_eq!(room.events.len(), MAX_RAW_EVENTS);
+        assert_eq!(inbox.lock().unwrap().len(), 1);
+        assert_eq!(room.events.pop_front().unwrap().bytes, raw_frame(0));
+        room.tick();
+        assert!(inbox.lock().unwrap().is_empty());
+        for (event, label) in room.events.drain(..).zip(1..=final_label) {
+            assert_eq!(event.kind, RAW);
+            assert_eq!(event.bytes, raw_frame(label));
+        }
+    }
+
+    #[test]
+    fn advisory_updates_keep_latest_details_without_evicting_a_peer_event() {
+        let (mut room, _) = buffered_room();
+        room.event(Event { kind: ANNOUNCE_ERROR, ..Event::default() });
+        room.event(Event { kind: PEERS, ..Event::default() });
+        for detail in 1..=100 {
+            room.event(Event { kind: ANNOUNCE_SENT, detail, ..Event::default() });
+            room.event(Event { kind: ANNOUNCE_ERROR, detail, ..Event::default() });
+        }
+        let events: Vec<_> = room.events.drain(..).collect();
+        assert_eq!(events.iter().map(|event| event.kind).collect::<Vec<_>>(), [PEERS, ANNOUNCE_SENT, ANNOUNCE_ERROR]);
+        assert_eq!(events[1].detail, 100);
+        assert_eq!(events[2].detail, 100);
+        assert!(events.windows(2).all(|pair| pair[0].sequence < pair[1].sequence));
+    }
 
     fn loopback_address(socket: &UdpSocket) -> SocketAddrV4 {
         let std::net::SocketAddr::V4(address) = socket.local_addr().expect("fixture address")

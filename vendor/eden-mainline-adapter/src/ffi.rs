@@ -208,8 +208,6 @@ pub unsafe extern "C" fn eden_dht_poll(
     status(handle, |room| {
         let mut counts = Poll::default();
         room.tick();
-        counts.dropped_events = room.dropped;
-        counts.dropped_raw = room.dropped_raw;
         counts.send_failures = room.deferred;
         while counts.event_count < event_cap {
             let Some(front) = room.events.front() else { break; };
