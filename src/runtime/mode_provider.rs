@@ -81,9 +81,14 @@ impl Provider {
             self.publish_form(registered, now);
         }
         if let Some(registered) = self.p2p {
-            let mut payload = [0u8; P2P_PAYLOAD];
-            self.p2p_publisher.service(P2P.snapshot(), now, &mut payload, |bytes| registered.send(bytes));
+            self.publish_p2p(registered, now);
         }
+    }
+
+    #[inline(never)]
+    fn publish_p2p(&mut self, registered: Registered, now: u64) {
+        let mut payload = [0u8; P2P_PAYLOAD];
+        self.p2p_publisher.service(P2P.snapshot(), now, &mut payload, |bytes| registered.send(bytes));
     }
 
     fn publish_form(&mut self, registered: Registered, now: u64) {

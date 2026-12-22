@@ -439,6 +439,46 @@ fn end_attempt(attempt: &mut Option<p2p::Attempt>, session: &mut Option<Session>
     else if session.as_mut().is_some_and(Session::by_code) { P2P.ended(End::None); }
 }
 
+// One worker pass of a room by code, in its own frame. A host's failed search is returned so
+// that its waiting room ends with that reason; a guest's is published here.
+#[inline(never)]
+fn search_room(attempt: &mut Option<p2p::Attempt>, session: &mut Option<Session>, nick: &str) -> Option<&'static str> {
+    let search = attempt.as_mut()?;
+    match search.service() {
+        p2p::Outcome::Running => None,
+        p2p::Outcome::Failed(end) => {
+            *attempt = None;
+            if session.is_some() { return Some(end.token()); }
+            room_error(end.token()); local_scene::clear(); socket_error_summary();
+            None
+        }
+        p2p::Outcome::Connected(done) => {
+            // The DHT node goes first: from here the room transport is the only reader, and
+            // it hears the verified peer alone.
+            let (socket, visit) = (search.socket(), search.visit());
+            *attempt = None;
+            let done = *done;
+            let password = core::str::from_utf8(&done.password).unwrap_or_default();
+            let gate = p2p::Gate::Peer(done.peer, Some(done.responder));
+            match session {
+                Some(Session::Host(server, _)) => {
+                    server.set_password(password);
+                    server.socket_mut().4 = gate;
+                }
+                Some(_) => (),
+                None => match Client::new(Udp(socket, visit, None, None, gate), done.peer, nick, password) {
+                    Ok(mut guest) => { guest.profile = Profile::Eden; *session = Some(Session::Guest(guest, done.peer)); }
+                    Err(reason) => {
+                        crate::p2p::state::P2P.ended(crate::p2p::state::End::Socket);
+                        room_error(reason); local_scene::clear(); socket_error_summary();
+                    }
+                },
+            }
+            None
+        }
+    }
+}
+
 fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool, attempt: &mut Option<p2p::Attempt>) {
     end_attempt(attempt, session);
     let prepare = |to: Option<SocketAddrV4>, session: &mut Option<Session>| {
@@ -617,40 +657,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         }
         editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host,&mut attempt));
         // A room by code: the search runs on this worker until it ends or hands the socket on.
-        let mut p2p_failure = None;
-        if let Some(search) = attempt.as_mut() {
-            match search.service() {
-                p2p::Outcome::Running => (),
-                p2p::Outcome::Failed(end) => {
-                    attempt = None;
-                    if session.is_some() { p2p_failure = Some(end.token()); }
-                    else { room_error(end.token()); local_scene::clear(); socket_error_summary(); }
-                }
-                p2p::Outcome::Connected(done) => {
-                    // The DHT node goes first: from here the room transport is the only reader,
-                    // and it hears the verified peer alone.
-                    let (socket, visit) = (search.socket(), search.visit());
-                    attempt = None;
-                    let done = *done;
-                    let password = core::str::from_utf8(&done.password).unwrap_or_default();
-                    let gate = p2p::Gate::Peer(done.peer, Some(done.responder));
-                    match &mut session {
-                        Some(Session::Host(server, _)) => {
-                            server.set_password(password);
-                            server.socket_mut().4 = gate;
-                        }
-                        Some(_) => (),
-                        None => match Client::new(Udp(socket, visit, None, None, gate), done.peer, &nick, password) {
-                            Ok(mut guest) => { guest.profile = Profile::Eden; session = Some(Session::Guest(guest, done.peer)); }
-                            Err(reason) => {
-                                crate::p2p::state::P2P.ended(crate::p2p::state::End::Socket);
-                                room_error(reason); local_scene::clear(); socket_error_summary();
-                            }
-                        },
-                    }
-                }
-            }
-        }
+        let p2p_failure = search_room(&mut attempt, &mut session, &nick);
         flush_socket_errors();
         if let Some(line) = quickplay::rating_write_line(&mut rating_seen) { event(&line); }
         if session.is_none(){
