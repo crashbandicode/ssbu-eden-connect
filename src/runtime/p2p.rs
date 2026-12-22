@@ -155,7 +155,7 @@ pub(super) struct Tail(pub(super) Tally);
 
 impl std::fmt::Display for Tail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "acks={} published={} refusals={} peer_values={} peer_sym={}", self.0.acks, self.0.published, self.0.refusals, self.0.peer_values, self.0.peer_sym)
+        write!(f, "acks={} published={} held={} peer_values={} peer_sym={}", self.0.acks, self.0.published, self.0.held, self.0.peer_values, self.0.peer_sym)
     }
 }
 

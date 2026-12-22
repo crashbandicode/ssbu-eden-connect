@@ -232,7 +232,7 @@ Keys:
 - `p2p.acks`: announces of our own ordinary and second id that a DHT node
   acknowledged in this attempt, refreshes included. `p2p.published`: nodes
   holding a fresh acknowledgement (under 30 s; the adapter keeps eight per
-  id). Both are the adapter's own figures. `p2p.refusals`: traversal sends
+  id). Both are the adapter's own figures. `p2p.held`: traversal sends
   the adapter's rate limiter held back and retried, cumulative; a load
   figure, not a failure. Zero in `acks` and `published` means no guest on
   another network can find this side yet; the host's status line then ends

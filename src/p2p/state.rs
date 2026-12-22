@@ -60,13 +60,13 @@ impl End {
 }
 
 /// One instance, `P2P`.
-/// What the DHT has shown of this attempt, counts only. `acks`, `published` and `refusals`
+/// What the DHT has shown of this attempt, counts only. `acks`, `published` and `held`
 /// are the adapter's own figures: acknowledged announces of our ordinary and second id
 /// (refreshes included), nodes holding a fresh acknowledgement of them, and traversal sends
 /// its limiter held back. `peer_values` and `peer_sym` are answers that carried an entry
 /// under the peer's ordinary and its second id.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Tally { pub acks: u16, pub published: u16, pub peer_values: u16, pub peer_sym: u16, pub refusals: u32 }
+pub struct Tally { pub acks: u16, pub published: u16, pub peer_values: u16, pub peer_sym: u16, pub held: u32 }
 
 /// Keeps one attempt's counts. No addresses, no allocation.
 pub struct Watch { own: usize, tally: Tally }
@@ -88,12 +88,12 @@ impl Watch {
 
     /// The adapter's figures for our own two ids, summed by the caller. True once: when the
     /// first announce of our own id has been acknowledged.
-    pub fn publication(&mut self, acks: u32, published: u32, refusals: u32) -> bool {
+    pub fn publication(&mut self, acks: u32, published: u32, held: u32) -> bool {
         let first = self.tally.acks == 0 && acks != 0;
         // The total never steps back if the adapter re-registers an id.
         self.tally.acks = self.tally.acks.max(acks.min(0xffff) as u16);
         self.tally.published = published.min(0xffff) as u16;
-        self.tally.refusals = refusals;
+        self.tally.held = held;
         first
     }
 
@@ -130,12 +130,12 @@ impl Taps {
     pub fn tally(&self, tally: Tally) {
         self.tally[0].store(u32::from(tally.acks) | u32::from(tally.published) << 16, Relaxed);
         self.tally[1].store(u32::from(tally.peer_values) | u32::from(tally.peer_sym) << 16, Relaxed);
-        self.tally[2].store(tally.refusals, Relaxed);
+        self.tally[2].store(tally.held, Relaxed);
     }
 
     pub fn tallied(&self) -> Tally {
         let (own, peer) = (self.tally[0].load(Relaxed), self.tally[1].load(Relaxed));
-        Tally { acks: own as u16, published: (own >> 16) as u16, peer_values: peer as u16, peer_sym: (peer >> 16) as u16, refusals: self.tally[2].load(Relaxed) }
+        Tally { acks: own as u16, published: (own >> 16) as u16, peer_values: peer as u16, peer_sym: (peer >> 16) as u16, held: self.tally[2].load(Relaxed) }
     }
 
     /// Verified and handed to the room transport. The code is no longer shown.
@@ -182,7 +182,7 @@ pub fn encode(out: &mut [u8], rev: u64, s: &Snapshot) -> Option<usize> {
     let _ = writeln!(buf, "p2p.state={state}\np2p.gen={}\np2p.role={}\np2p.code={}\np2p.nat={}\np2p.nodes={}\np2p.candidates={}\np2p.cause={}",
                      s.generation, name(&ROLE_NAMES, s.role), if s.code { "present" } else { "absent" },
                      name(&NAT_NAMES, s.nat), s.nodes, s.candidates, name(&END_NAMES, s.end));
-    let _ = writeln!(buf, "p2p.acks={}\np2p.published={}\np2p.peer_values={}\np2p.peer_sym={}\np2p.refusals={}", s.tally.acks, s.tally.published, s.tally.peer_values, s.tally.peer_sym, s.tally.refusals);
+    let _ = writeln!(buf, "p2p.acks={}\np2p.published={}\np2p.peer_values={}\np2p.peer_sym={}\np2p.held={}", s.tally.acks, s.tally.published, s.tally.peer_values, s.tally.peer_sym, s.tally.held);
     let _ = match s.connect_ms {
         0 => writeln!(buf, "p2p.connect_ms=unknown"),
         ms => writeln!(buf, "p2p.connect_ms={}", ms - 1),
@@ -222,13 +222,13 @@ mod tests {
         let taps = Taps::new();
         assert_eq!(text(&P2P, 1), text(&taps, 1));
         assert_eq!(text(&taps, 1), "schema=ssc.p2p/2\nrev=1\nboot=0\nack=0\nack.result=unsupported\nfocus=idle\n\
-            p2p.state=idle\np2p.gen=0\np2p.role=none\np2p.code=absent\np2p.nat=unknown\np2p.nodes=0\np2p.candidates=0\np2p.cause=none\np2p.acks=0\np2p.published=0\np2p.peer_values=0\np2p.peer_sym=0\np2p.refusals=0\np2p.connect_ms=unknown\n");
+            p2p.state=idle\np2p.gen=0\np2p.role=none\np2p.code=absent\np2p.nat=unknown\np2p.nodes=0\np2p.candidates=0\np2p.cause=none\np2p.acks=0\np2p.published=0\np2p.peer_values=0\np2p.peer_sym=0\np2p.held=0\np2p.connect_ms=unknown\n");
         taps.begin(true);
         assert!(text(&taps, 2).contains("p2p.state=deriving\np2p.gen=1\np2p.role=host\np2p.code=present\n"));
         taps.progress(Phase::Punching.into(), 2, 41, 3);
         assert!(text(&taps, 3).contains("focus=punching\np2p.state=punching\np2p.gen=1\np2p.role=host\np2p.code=present\np2p.nat=dependent\np2p.nodes=41\np2p.candidates=3\np2p.cause=none\n"));
-        taps.tally(Tally { acks: 9, published: 8, peer_values: 2, peer_sym: 1, refusals: 70_000 });
-        assert!(text(&taps, 3).contains("p2p.cause=none\np2p.acks=9\np2p.published=8\np2p.peer_values=2\np2p.peer_sym=1\np2p.refusals=70000\n"));
+        taps.tally(Tally { acks: 9, published: 8, peer_values: 2, peer_sym: 1, held: 70_000 });
+        assert!(text(&taps, 3).contains("p2p.cause=none\np2p.acks=9\np2p.published=8\np2p.peer_values=2\np2p.peer_sym=1\np2p.held=70000\n"));
         taps.connected(1_874);
         let done = text(&taps, 4);
         assert!(done.contains("p2p.state=connected\n") && done.contains("p2p.code=absent\n") && done.ends_with("p2p.connect_ms=1874\n"), "{done}");
@@ -248,7 +248,7 @@ mod tests {
         // The largest block fits.
         taps.begin(false);
         taps.progress(State::Punching, 3, usize::MAX, usize::MAX);
-        taps.tally(Tally { acks: u16::MAX, published: u16::MAX, peer_values: u16::MAX, peer_sym: u16::MAX, refusals: u32::MAX });
+        taps.tally(Tally { acks: u16::MAX, published: u16::MAX, peer_values: u16::MAX, peer_sym: u16::MAX, held: u32::MAX });
         taps.connected(u64::MAX);
         taps.ended(End::DhtUnreachable);
         assert!(text(&taps, u64::MAX).len() <= MAX_PAYLOAD);
@@ -259,11 +259,11 @@ mod tests {
         let mut host = Watch::new(true);
         assert!(!host.published() && host.own() == [0, 1]);
         assert!(!host.publication(0, 0, 12), "sends held back are not publication");
-        assert_eq!(host.tallied(), Tally { refusals: 12, ..Tally::default() });
+        assert_eq!(host.tallied(), Tally { held: 12, ..Tally::default() });
         assert!(host.publication(1, 1, 40), "the first acknowledgement is reported once");
         assert!(!host.publication(9, 8, 300));
         assert!(host.published());
-        assert_eq!(host.tallied(), Tally { acks: 9, published: 8, peer_values: 0, peer_sym: 0, refusals: 300 });
+        assert_eq!(host.tallied(), Tally { acks: 9, published: 8, peer_values: 0, peer_sym: 0, held: 300 });
         // Nodes whose acknowledgement went stale leave `published`; the total stays.
         assert!(!host.publication(9, 0, 300));
         assert_eq!((host.tallied().acks, host.tallied().published), (9, 0));
@@ -271,13 +271,13 @@ mod tests {
         assert_eq!(host.tallied().acks, 9);
         // The guest's ordinary and second id; our own entries coming back are not the peer's.
         for id in [5, 5, 6, 0, 7] { host.values(id); }
-        assert_eq!(host.tallied(), Tally { acks: 9, published: 0, peer_values: 2, peer_sym: 1, refusals: 300 });
+        assert_eq!(host.tallied(), Tally { acks: 9, published: 0, peer_values: 2, peer_sym: 1, held: 300 });
         // A guest: its ids are the second five, the host's are the peer's.
         let mut guest = Watch::new(false);
         assert_eq!(guest.own(), [5, 6]);
         assert!(guest.publication(u32::MAX, u32::MAX, u32::MAX), "large figures are capped, not wrapped");
         for id in [0, 1] { guest.values(id); }
-        assert_eq!(guest.tallied(), Tally { acks: u16::MAX, published: u16::MAX, peer_values: 1, peer_sym: 1, refusals: u32::MAX });
+        assert_eq!(guest.tallied(), Tally { acks: u16::MAX, published: u16::MAX, peer_values: 1, peer_sym: 1, held: u32::MAX });
     }
     #[test]
     fn a_block_is_published_on_change_and_at_most_every_250_ms() {
