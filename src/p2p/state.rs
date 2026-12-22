@@ -81,13 +81,11 @@ pub struct View {
     pub first_close_ack_ms: Option<u64>,
     pub peer_seen: bool,
     pub display: Display,
-    /// The handshake's mutual confirmation is done: the hand-off is in the worker's hands.
-    pub confirmed: bool,
 }
 
 impl View {
     pub const fn new() -> Self {
-        Self { opened: false, first_ack_ms: None, first_close_ack_ms: None, peer_seen: false, display: Display::Inactive, confirmed: false }
+        Self { opened: false, first_ack_ms: None, first_close_ack_ms: None, peer_seen: false, display: Display::Inactive }
     }
 }
 
@@ -106,35 +104,71 @@ impl State {
     }
 }
 
-/// Ruling 636: each step once per attempt, rotation steps once per code, as milliseconds since
-/// SSC accepted Create or Join. Only the step name and the time leave this.
+/// One step of the adapter's mark queue (R636 `secure::mark`), in SSC's terms: the worker maps
+/// the adapter's own constants onto these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Overflow, Derive, Published, Ready, PeerSeen, PunchSent, PunchReceived, Confirmed,
+    NextPrepared, NextAck, NextReady, Refreshing,
+    /// A step this build does not know.
+    Other,
+}
+
+impl Step {
+    /// The name in `p2p <name> ms=`. Names the harness already reads stay as they were.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Overflow => "marks_overflow",
+            Self::Derive => "derive",
+            Self::Published => "published",
+            Self::Ready => "ready",
+            Self::PeerSeen => "peer_seen",
+            Self::PunchSent => "punch_sent",
+            Self::PunchReceived => "punch_received",
+            Self::Confirmed => "confirmed",
+            Self::NextPrepared => "next_prepared",
+            Self::NextAck => "next_ack",
+            Self::NextReady => "next_ready",
+            Self::Refreshing => "code_refreshing",
+            Self::Other => "mark_other",
+        }
+    }
+}
+
+/// Ruling 636 for one attempt: the adapter's marks as milliseconds since SSC accepted Create or
+/// Join, and SSC's own mark of a code reaching the host's screen. Only a step name and a time
+/// leave this.
 #[derive(Default)]
-pub struct Marks { published: bool, code: Option<[u8; 8]>, refreshing: bool, confirmed: bool }
+pub struct Marks {
+    /// Milliseconds from SSC accepting Create or Join to the time the adapter's room was built
+    /// with; the adapter counts from there.
+    offset: u64,
+    overflowed: bool,
+    /// The code on the screen, while one is.
+    code: Option<[u8; 8]>,
+}
 
 impl Marks {
-    /// `elapsed` is the worker's time of this observation. "published" uses the adapter's own
-    /// stamp; the others are when the worker first saw them after a tick.
-    pub fn observe(&mut self, view: &View, elapsed: u64, mut mark: impl FnMut(&'static str, u64)) {
-        if let (false, Some(ms)) = (self.published, view.first_ack_ms) {
-            self.published = true;
-            mark("published", ms);
+    pub fn new(offset: u64) -> Self { Self { offset, ..Self::default() } }
+
+    /// The line for one drained record. An overflow is one line without a time, once per
+    /// attempt: the attempt's timing row is incomplete.
+    pub fn line(&mut self, step: Step, elapsed_ms: u32) -> Option<String> {
+        if step == Step::Overflow {
+            if self.overflowed { return None; }
+            self.overflowed = true;
+            return Some("p2p marks_overflow".into());
         }
-        match view.display {
-            Display::Current(code, _) if self.refreshing || self.code != Some(code) => {
-                self.code = Some(code);
-                self.refreshing = false;
-                mark("code_shown", elapsed);
-            }
-            Display::Refreshing if self.code.is_some() && !self.refreshing => {
-                self.refreshing = true;
-                mark("code_refreshing", elapsed);
-            }
-            _ => (),
-        }
-        if view.confirmed && !self.confirmed {
-            self.confirmed = true;
-            mark("confirmed", elapsed);
-        }
+        Some(format!("p2p {} ms={}", step.name(), self.offset + u64::from(elapsed_ms)))
+    }
+
+    /// SSC's mark: a code that was not on the host's screen is now, at `elapsed` since SSC
+    /// accepted Create or Join (the same pass that puts it there).
+    pub fn shown(&mut self, shown: Shown, elapsed: u64) -> Option<String> {
+        let code = match shown { Shown::Code(code, _, _) => Some(code), Shown::Refreshing => None };
+        let new = code.is_some() && code != self.code;
+        self.code = code;
+        new.then(|| format!("p2p code_shown ms={elapsed}"))
     }
 }
 
@@ -397,38 +431,41 @@ mod tests {
     }
 
     #[test]
-    fn each_mark_is_written_once_and_each_new_code_once() {
-        let (mut marks, mut out) = (Marks::default(), Vec::new());
-        let mut view = View { opened: true, ..View::new() };
-        let mut seen = |marks: &mut Marks, view: &View, at: u64| marks.observe(view, at, |step, ms| out.push((step, ms)));
-        seen(&mut marks, &view, 100);
-        view.display = Display::Refreshing;
-        seen(&mut marks, &view, 200);
-        view.first_ack_ms = Some(1_250);
-        seen(&mut marks, &view, 1_300);
-        view.first_close_ack_ms = Some(1_600);
-        view.display = Display::Current(*b"11112222", 30);
-        seen(&mut marks, &view, 1_600);
-        for (at, left) in [(2_600, 29), (3_600, 28)] {
-            view.display = Display::Current(*b"11112222", left);
-            seen(&mut marks, &view, at);
+    fn adapter_marks_are_logged_by_name_in_time_since_acceptance_and_an_overflow_once_without_a_time() {
+        use Step::*;
+        // The adapter's room was built 40 ms after SSC accepted Create or Join.
+        let mut marks = Marks::new(40);
+        let all = [Derive, Published, Ready, PeerSeen, PunchSent, PunchReceived, Confirmed, NextPrepared, NextAck, NextReady, Refreshing, Other];
+        let lines: Vec<_> = all.iter().zip(0u32..).map(|(step, i)| marks.line(*step, 1_000 * i).unwrap()).collect();
+        assert_eq!(lines, ["p2p derive ms=40", "p2p published ms=1040", "p2p ready ms=2040", "p2p peer_seen ms=3040",
+            "p2p punch_sent ms=4040", "p2p punch_received ms=5040", "p2p confirmed ms=6040", "p2p next_prepared ms=7040",
+            "p2p next_ack ms=8040", "p2p next_ready ms=9040", "p2p code_refreshing ms=10040", "p2p mark_other ms=11040"]);
+        assert_eq!(marks.line(Overflow, 12_345).as_deref(), Some("p2p marks_overflow"), "no time from that row");
+        assert_eq!(marks.line(Overflow, 13_000), None, "once per attempt");
+        assert_eq!(marks.line(Published, u32::MAX).as_deref(), Some("p2p published ms=4294967335"), "widened, not wrapped");
+        assert_eq!(Marks::new(0).line(Overflow, 0).as_deref(), Some("p2p marks_overflow"), "a new attempt starts clean");
+        for step in all.into_iter().chain([Overflow]) {
+            let name = step.name();
+            assert!(!name.contains("refus") && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'), "{name}");
         }
-        view.display = Display::Refreshing;
-        seen(&mut marks, &view, 31_600);
-        seen(&mut marks, &view, 31_700);
-        view.display = Display::Current(*b"33334444", 30);
-        seen(&mut marks, &view, 32_100);
+    }
+
+    #[test]
+    fn a_code_is_marked_shown_when_a_new_one_or_the_same_one_again_reaches_the_screen() {
+        let mut marks = Marks::new(0);
+        let (first, second) = (*b"11112222", *b"33334444");
+        let mut out = Vec::new();
+        let mut at = |marks: &mut Marks, shown: Shown, ms: u64| if let Some(line) = marks.shown(shown, ms) { out.push(line) };
+        at(&mut marks, Shown::Refreshing, 100);
+        at(&mut marks, Shown::Code(first, true, Some(30)), 1_600);
+        // The countdown changes the line, not the code on the screen.
+        at(&mut marks, Shown::Code(first, true, Some(29)), 2_600);
+        at(&mut marks, Shown::Code(second, true, Some(30)), 31_600);
         // A lost acknowledgement takes the same code off the screen and back.
-        view.display = Display::Refreshing;
-        seen(&mut marks, &view, 40_000);
-        view.display = Display::Current(*b"33334444", 21);
-        seen(&mut marks, &view, 41_000);
-        view.confirmed = true;
-        seen(&mut marks, &view, 45_000);
-        seen(&mut marks, &view, 45_010);
-        assert_eq!(out, [("published", 1_250), ("code_shown", 1_600), ("code_refreshing", 31_600), ("code_shown", 32_100),
-                         ("code_refreshing", 40_000), ("code_shown", 41_000), ("confirmed", 45_000)]);
-        for (step, _) in out { assert!(!step.contains("refus") && !step.bytes().any(|b| b.is_ascii_digit())); }
+        at(&mut marks, Shown::Refreshing, 40_000);
+        at(&mut marks, Shown::Refreshing, 40_100);
+        at(&mut marks, Shown::Code(second, true, Some(21)), 41_000);
+        assert_eq!(out, ["p2p code_shown ms=1600", "p2p code_shown ms=31600", "p2p code_shown ms=41000"]);
     }
 
     #[test]

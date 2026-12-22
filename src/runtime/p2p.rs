@@ -1,17 +1,17 @@
-//! A room by code on the room worker: the adapter's SecureRendezvous (R635: DHT discovery, EDP3
-//! revision 3, SPAKE2 with mutual confirmation, the rotating 30 s code) on the room socket it
-//! shares with the room transport afterwards. This file is SSC's only contact with the
-//! adapter's API. Reached only inside a Local Wireless visit in Eden mode; every datagram in or
-//! out passes the same visit check as the room transport. No game hook calls in here. Log lines
-//! carry classes, counts and times only: never the code, an address, a port, an id, a nonce or
-//! a key.
+//! A room by code on the room worker: the adapter's SecureRendezvous (R636: DHT discovery, EDP3
+//! revision 3, SPAKE2 with mutual confirmation, the rotating 30 s code, its mark queue and room
+//! password exporter) on the room socket it shares with the room transport afterwards. This
+//! file is SSC's only contact with the adapter's API. Reached only inside a Local Wireless visit
+//! in Eden mode; every datagram in or out passes the same visit check as the room transport. No
+//! game hook calls in here. Log lines carry classes, counts and times only: never the code, an
+//! address, a port, an id, a nonce, a key or the password.
 use super::{event, local_scene, mode_provider::now_ms, normal_io, room_status, BoundUdp};
 use crate::p2p::{
-    code::{self, Code},
-    state::{self, End, Marks, Shown, State, Tally, View, P2P},
+    code::Code,
+    state::{self, End, Marks, Shown, State, Step, Tally, View, P2P},
 };
 use eden_mainline_adapter::{
-    secure::{preferred_lan_port, Availability, CodeDisplay, ConfirmationReplay, LanConfig, Packet, RoomCode, SecureRendezvous, Side, PACKET_LEN},
+    secure::{mark, preferred_lan_port, Availability, CodeDisplay, ConfirmationReplay, LanConfig, Packet, RoomCode, SecureRendezvous, Side, PACKET_LEN},
     DatagramSocket, Rendezvous,
 };
 use skyline::libc;
@@ -262,6 +262,8 @@ impl Attempt {
         let side = if self.host { Side::Host } else { Side::Guest };
         let mut fill = entropy;
         self.room = Some(SecureRendezvous::new(dht, side, code, self.lan, utc, now, &mut fill).map_err(|error| end_of(&error))?);
+        // The adapter's marks count from `now`; SSC's count from accepting Create or Join.
+        self.marks = Marks::new(now.saturating_sub(self.accepted));
         Ok(())
     }
 
@@ -288,7 +290,10 @@ impl Attempt {
     }
 
     fn failed(&mut self, end: End, now: u64) -> Outcome {
-        if let Some(room) = self.room.as_mut() { room.close(); }
+        if let Some(room) = self.room.as_mut() {
+            room.close();
+            Self::marks(room, &mut self.marks);
+        }
         P2P.ended(end);
         event(&format!("p2p ended cause={} ms={} {} rust_heap_peak_bytes={}", end.token(), now.saturating_sub(self.accepted), Tail(P2P.tallied()), super::heap::reading().1));
         Outcome::Failed(end)
@@ -305,6 +310,7 @@ impl Attempt {
             self.view.opened = true;
             event(&format!("p2p start role={} lan={} port={} derive_ms={}", if self.host { "host" } else { "guest" },
                 if self.lan.is_some() { "on" } else { "off" }, self.port, self.opened.saturating_sub(now)));
+            if let Some(room) = self.room.as_mut() { Self::marks(room, &mut self.marks); }
             return Outcome::Running;
         }
         if self.unreachable { return self.failed(End::DhtUnreachable, now); }
@@ -316,11 +322,29 @@ impl Attempt {
         }
     }
 
-    /// The one place adapter progress becomes `p2p <step> ms=` lines (Ruling 636): milliseconds
-    /// since SSC accepted Create or Join and the step name only. Today it reads the pinned
-    /// adapter's snapshot after a tick; a later adapter's own mark queue replaces only this.
-    fn marks(&mut self, elapsed: u64) {
-        self.marks.observe(&self.view, elapsed, |step, ms| event(&format!("p2p {step} ms={ms}")));
+    /// The one place adapter progress becomes `p2p <step> ms=` lines (Ruling 636): the
+    /// adapter's mark queue drained to empty, as milliseconds since SSC accepted Create or Join
+    /// and the step name only. Called after the room is built and after every tick, the
+    /// terminal one included, before the room is dropped.
+    fn marks(room: &mut SecureRendezvous, marks: &mut Marks) {
+        while let Some(record) = room.next_mark() {
+            let step = match record.step {
+                mark::OVERFLOW => Step::Overflow,
+                mark::DERIVE => Step::Derive,
+                mark::PUBLISHED => Step::Published,
+                mark::READY => Step::Ready,
+                mark::PEER_SEEN => Step::PeerSeen,
+                mark::PUNCH_SENT => Step::PunchSent,
+                mark::PUNCH_RECEIVED => Step::PunchReceived,
+                mark::CONFIRMED => Step::Confirmed,
+                mark::NEXT_PREPARED => Step::NextPrepared,
+                mark::NEXT_ACK => Step::NextAck,
+                mark::NEXT_READY => Step::NextReady,
+                mark::REFRESHING => Step::Refreshing,
+                _ => Step::Other,
+            };
+            if let Some(line) = marks.line(step, record.elapsed_ms) { event(&line); }
+        }
     }
 
     /// One adapter tick in its own frame, then the snapshot SSC shows, counts and marks.
@@ -328,7 +352,9 @@ impl Attempt {
     fn tick(&mut self, utc: u64, now: u64) -> Result<Option<Box<Connected>>, End> {
         let room = self.room.as_mut().ok_or(End::Stopped)?;
         let mut fill = entropy;
-        room.tick(utc, now, &mut fill).map_err(|error| end_of(&error))?;
+        let ticked = room.tick(utc, now, &mut fill);
+        Self::marks(room, &mut self.marks);
+        ticked.map_err(|error| end_of(&error))?;
         let elapsed = now.saturating_sub(self.accepted);
         let progress = room.progress();
         let offset = self.opened.saturating_sub(self.accepted);
@@ -343,7 +369,6 @@ impl Attempt {
                 CodeDisplay::Refreshing => state::Display::Refreshing,
                 CodeDisplay::Current { code, remaining_seconds } => state::Display::Current(*code, remaining_seconds),
             },
-            confirmed: handoff.is_some(),
         };
         let stats = room.publications();
         let (held, deferrals) = (room.stats().traversal_refusals, room.stats().send_deferrals);
@@ -358,8 +383,8 @@ impl Attempt {
         if self.host {
             self.screen = Shown::of(self.view.display);
             P2P.shown(self.screen);
+            if let Some(line) = self.marks.shown(self.screen, elapsed) { event(&line); }
         }
-        self.marks(elapsed);
         if let Some(handoff) = handoff {
             let peer = handoff.authenticated.peer;
             // The adapter has retired its DHT work; dropping it here leaves the socket to the
@@ -369,7 +394,7 @@ impl Attempt {
             event(&format!("p2p connected ms={elapsed} route={} send_deferrals={deferrals} {} rust_heap_peak_bytes={}",
                 if peer.ip().is_private() { "lan" } else { "public" }, Tail(tally), super::heap::reading().1));
             return Ok(Some(Box::new(Connected {
-                peer, password: code::password(handoff.authenticated.session_key()), connect_ms: elapsed,
+                peer, password: *handoff.authenticated.room_password(), connect_ms: elapsed,
                 replay: handoff.final_reply.map(Box::new),
             })));
         }
