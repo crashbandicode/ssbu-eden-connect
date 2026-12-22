@@ -432,10 +432,16 @@ fn room_error(reason: &'static str) {
     event(reason);
 }
 
+// Kept out of the worker's frame: the line carries the heap figure like the other end lines.
+#[inline(never)]
+fn cancelled_line() {
+    event(&format!("p2p ended cause=p2p_cancelled rust_heap_peak_bytes={}", heap::reading().1));
+}
+
 // A room by code ends: a search that still runs lets go of the socket before the room does.
 fn end_attempt(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>) {
     use crate::p2p::state::{End, P2P};
-    if attempt.take().is_some() { P2P.ended(End::Cancelled); event("p2p ended cause=p2p_cancelled"); }
+    if attempt.take().is_some() { P2P.ended(End::Cancelled); cancelled_line(); }
     else if session.as_mut().is_some_and(Session::by_code) { P2P.ended(End::None); }
 }
 
@@ -763,7 +769,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 cancelled |= crate::p2p::cancel::CANCEL.finish();
                 if cancelled {
                     crate::p2p::state::P2P.ended(crate::p2p::state::End::Cancelled);
-                    event("p2p ended cause=p2p_cancelled");
+                    cancelled_line();
                     failure = Some("p2p_cancelled");
                 }
             }

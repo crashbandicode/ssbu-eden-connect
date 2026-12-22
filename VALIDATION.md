@@ -1,5 +1,15 @@
 # Hardware and Eden validation
 
+## December 22, 2026 · v0.2.6
+
+0.2.6 adds Eden rooms by code: **Room by code → Create room** shows eight digits, **Join** takes them. The players find each other on the public BitTorrent DHT or on the same network, open a direct UDP path and verify each other with Eden's handshake; the Eden room then runs on that path with two places.
+
+- **Not yet run on a Nintendo Switch.** The rows below are Eden only.
+- **Eden pair, same network** (R592, `7b22ab9d`, against Eden `a045a0e9f8` with SSC 0.2.5 on the other seat, which used Eden's own rooms by code): the plugin hosted by code and Eden joined, and Eden hosted and the plugin joined, both to 2/2. Host by code, leave, then join by code worked in both orders tried. With the code room up, a native Local Wireless room was created, requested and accepted in both hosting directions, two members on each seat. No match was played in these rows.
+- **Cancel:** B during **Finding the room…** ended the search in about 0.13 s and the Rooms List was back about 2.2 s after the press with **Cancelled** and no error box, the same end state as an ordinary join to an unreachable host.
+- **Figures:** the plugin's heap peak was 4.9 MB with a code room connected (0.6 MB at start). The log held no code, address, port or id.
+- **Known, older than this release:** one of seven returns from the Rooms List to Main ended in the game's Main-entry fault at `main+0x23639cc`, with ARCropolis' wrapper as the only plugin frame. The same fault was seen with Eden Connect 0.1.x.
+
 ## December 21, 2026 · v0.2.5
 
 0.2.5 lets a GameCube controller, which has no L3, switch the service: at Main with Online highlighted, hold X and Y alone for half a second. The bare line `gc-switch-off` in `online-services.txt` turns that off. In the lobby browser a right-stick direction stands for L3, R3, L and R. The Online tile works again after SSC's settings page is closed (the 0.2.4 known issue). `events.log` numbers peers per pairing, names each room once with anonymous tags, and notes when the game sets its sync-mismatch flag (classes and counts only).
