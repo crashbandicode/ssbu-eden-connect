@@ -433,7 +433,7 @@ fn room_error(reason: &'static str) {
 }
 
 // A room by code ends: a search that still runs lets go of the socket before the room does.
-fn end_attempt(attempt: &mut Option<p2p::Attempt>, session: &mut Option<Session>) {
+fn end_attempt(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>) {
     use crate::p2p::state::{End, P2P};
     if attempt.take().is_some() { P2P.ended(End::Cancelled); event("p2p ended cause=p2p_cancelled"); }
     else if session.as_mut().is_some_and(Session::by_code) { P2P.ended(End::None); }
@@ -442,7 +442,7 @@ fn end_attempt(attempt: &mut Option<p2p::Attempt>, session: &mut Option<Session>
 // One worker pass of a room by code, in its own frame. A host's failed search is returned so
 // that its waiting room ends with that reason; a guest's is published here.
 #[inline(never)]
-fn search_room(attempt: &mut Option<p2p::Attempt>, session: &mut Option<Session>, nick: &str) -> Option<&'static str> {
+fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>, nick: &str) -> Option<&'static str> {
     let search = attempt.as_mut()?;
     match search.service() {
         p2p::Outcome::Running => None,
@@ -457,17 +457,17 @@ fn search_room(attempt: &mut Option<p2p::Attempt>, session: &mut Option<Session>
             // it hears the verified peer alone.
             let (socket, visit) = (search.socket(), search.visit());
             *attempt = None;
-            let done = *done;
-            let password = core::str::from_utf8(&done.password).unwrap_or_default();
-            let gate = p2p::Gate::Peer(done.peer, Some(done.responder));
+            let (peer, text) = (done.peer, done.password);
+            let password = core::str::from_utf8(&text).unwrap_or_default();
+            let gate = p2p::Gate::Peer(peer, Some(Box::new(done.responder)));
             match session {
                 Some(Session::Host(server, _)) => {
                     server.set_password(password);
                     server.socket_mut().4 = gate;
                 }
                 Some(_) => (),
-                None => match Client::new(Udp(socket, visit, None, None, gate), done.peer, nick, password) {
-                    Ok(mut guest) => { guest.profile = Profile::Eden; *session = Some(Session::Guest(guest, done.peer)); }
+                None => match Client::new(Udp(socket, visit, None, None, gate), peer, nick, password) {
+                    Ok(mut guest) => { guest.profile = Profile::Eden; *session = Some(Session::Guest(guest, peer)); }
                     Err(reason) => {
                         crate::p2p::state::P2P.ended(crate::p2p::state::End::Socket);
                         room_error(reason); local_scene::clear(); socket_error_summary();
@@ -479,7 +479,7 @@ fn search_room(attempt: &mut Option<p2p::Attempt>, session: &mut Option<Session>
     }
 }
 
-fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool, attempt: &mut Option<p2p::Attempt>) {
+fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool, attempt: &mut Option<Box<p2p::Attempt>>) {
     end_attempt(attempt, session);
     let prepare = |to: Option<SocketAddrV4>, session: &mut Option<Session>| {
         // restriction: LW-SCOPE
@@ -624,7 +624,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let (other, peak)=heap::reading();
     event(&format!("smash-switch-connect/0.2.6 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
     let mut new_host=false;
-    let mut attempt: Option<p2p::Attempt> = None;
+    let mut attempt: Option<Box<p2p::Attempt>> = None;
     let mut resolver = public_address::Resolver::default();
     let mut editor = editor::Editor::new();
     let mut epoch = 0u32;
@@ -850,7 +850,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     Session::Host(server,_) if by_code => {
                         // The second member is in: nothing answers a PROBE any more.
                         if server.member_count() > 1 { server.socket_mut().4.retire(); }
-                        Status::ByCode(attempt.as_ref().map(p2p::Attempt::code),server.occupancy())
+                        Status::ByCode(attempt.as_ref().map(|search| search.code()),server.occupancy())
                     }
                     Session::Host(server,port) => {
                         let occupancy = server.occupancy();

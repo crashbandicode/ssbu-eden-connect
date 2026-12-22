@@ -210,6 +210,21 @@ mod tests {
     }
 
     #[test]
+    fn the_room_by_code_page_has_create_code_and_join_and_only_the_code_opens_a_keyboard() {
+        assert!(CODE_ACTIONS == [Action::CodeCreate, Action::Code, Action::Submit]);
+        assert!(Page::Code.has_keyboard());
+        let requests = FormRequests::new();
+        for action in [Action::CodeForm, Action::CodeCreate, Action::Submit] {
+            assert!(requests.post(3, action));
+            assert_eq!(requests.take(), Some((3, action as u8)));
+            assert!(!requests.keyboard_owns_input(0));
+        }
+        assert!(requests.post(3, Action::Code));
+        assert_eq!(requests.take(), Some((3, Action::Code as u8)));
+        assert!(requests.keyboard_owns_input(2));
+    }
+
+    #[test]
     fn one_service_switch_request_stays_with_its_originating_menu_generation() {
         let requests = FormRequests::new();
         assert!(requests.post(7, Action::NextService));

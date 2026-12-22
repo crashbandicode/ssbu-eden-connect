@@ -28,7 +28,7 @@ pub(super) enum Gate {
     Rendezvous,
     /// Only the verified peer reaches the room transport. Its EDP2 PROBE is answered here
     /// while the responder lives, and never reaches the transport.
-    Peer(SocketAddrV4, Option<crate::p2p::session::Responder>),
+    Peer(SocketAddrV4, Option<Box<crate::p2p::session::Responder>>),
 }
 
 impl Gate {
@@ -138,7 +138,7 @@ pub(super) struct Attempt {
 impl Attempt {
     /// Derive the keys (about 4 MiB for well under a second, on this worker), bind the room
     /// socket and start the DHT node. `code` is the typed code of a guest; a host draws one.
-    pub(super) fn start(role: Role, code: Option<Code>, visit: NonZeroU64) -> Result<Self, End> {
+    pub(super) fn start(role: Role, code: Option<Code>, visit: NonZeroU64) -> Result<Box<Self>, End> {
         let host = role == Role::Host;
         P2P.begin(host);
         let started = now_ms();
@@ -180,7 +180,7 @@ impl Attempt {
         event(&format!("p2p start role={} lan={} port={port} derive_ms={derive_ms} dns={}",
             if host { "host" } else { "guest" }, if lan.is_some() { "on" } else { "off" }, if dns.is_some() { "started" } else { "unavailable" }));
         let session = Session::new(role, keys, nonce, lan.map(|lan| (lan, bound)), now_ms());
-        Ok(Self { visit, socket, rendezvous, session, ids, dns, code, started, shown: None })
+        Ok(Box::new(Self { visit, socket, rendezvous, session, ids, dns, code, started, shown: None }))
     }
 
     pub(super) fn visit(&self) -> NonZeroU64 { self.visit }

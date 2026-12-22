@@ -156,6 +156,16 @@ impl Publisher {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_one_instance_starts_idle_with_no_role_and_no_code() {
+        let mut out = [0u8; MAX_PAYLOAD];
+        let len = encode(&mut out, 1, &P2P.snapshot()).expect("fits");
+        let block = core::str::from_utf8(&out[..len]).unwrap();
+        for line in ["p2p.state=idle", "p2p.role=none", "p2p.code=absent", "p2p.cause=none", "p2p.connect_ms=unknown"] {
+            assert!(block.lines().any(|found| found == line), "{line}");
+        }
+    }
+
     fn text(taps: &Taps, rev: u64) -> String {
         let mut out = [0u8; MAX_PAYLOAD];
         let len = encode(&mut out, rev, &taps.snapshot()).expect("fits");
