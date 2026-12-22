@@ -93,10 +93,11 @@ impl Watch {
             Seen::Ack if id == self.own || id == self.own + 1 => {
                 let first = self.tally.acks == 0;
                 self.tally.acks = self.tally.acks.saturating_add(1);
-                match self.replicas.iter_mut().find(|(known, _)| *known == node) {
-                    Some(replica) => replica.1 = now,
-                    None if self.replicas.len() < REPLICAS => self.replicas.push((node, now)),
-                    None => if let Some(oldest) = self.replicas.iter_mut().min_by_key(|(_, at)| *at) { *oldest = (node, now); },
+                let known = self.replicas.iter().position(|(known, _)| *known == node);
+                let oldest = || self.replicas.iter().enumerate().min_by_key(|(_, (_, at))| *at).map(|(at, _)| at);
+                match known.or_else(|| if self.replicas.len() < REPLICAS { None } else { oldest() }) {
+                    Some(at) => self.replicas[at] = (node, now),
+                    None => self.replicas.push((node, now)),
                 }
                 first
             }

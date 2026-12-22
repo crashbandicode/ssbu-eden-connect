@@ -9,7 +9,7 @@
 - **Eden pair, public path** (`140bc5b6`): with same-network discovery turned off on the Eden seat, the plugin hosted by code and Eden joined over the public route (`route=public`, 64 DHT nodes, both networks keeping one public port, Eden's punch 3.9 s), 2/2. Both seats were behind the same router, so this covers the DHT and public-address path, not two separate networks.
 - **Cancel:** B during **Finding the room…** ended the search in about 0.13 s and the Rooms List was back about 2.2 s after the press with **Cancelled** and no error box, the same end state as an ordinary join to an unreachable host.
 - **Figures:** the plugin's heap peak was 4.9 MB with a code room connected (0.6 MB at start). The log held no code, address, port or id.
-- **Known, older than this release:** two of nine returns from the Rooms List to Main ended in the game's Main-entry fault at `main+0x23639cc`, with ARCropolis' wrapper as the only plugin frame. The same fault was seen with Eden Connect 0.1.x.
+- **Open, cause not known:** on Eden, after a guest left a room joined by code, 2 of the first 32 returns from the Rooms List to Main ended in the game's Main-entry fault at `main+0x23639cc`, with ARCropolis' wrapper as the only plugin frame. 20 returns after ordinary joins on v0.2.5 showed none. The same fault was seen with Eden Connect 0.1.x.
 
 ## December 21, 2026 · v0.2.5
 
