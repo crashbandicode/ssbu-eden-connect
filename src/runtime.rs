@@ -26,6 +26,7 @@ static MARKS: Marks = Marks::new();
 use crate::{
     client::{Client, State},
     model::{self, Command},
+    p2p::routing_cache::Routing,
 };
 use rusty_enet::{PacketReceived, Socket, MTU_MAX};
 use skyline::{libc, nn};
@@ -441,24 +442,32 @@ fn admitted_line(at: u64) {
     if let Some(ms) = crate::p2p::state::P2P.admitted(at) { event(&format!("p2p admitted ms={ms}")); }
 }
 
-// A room by code ends: a search that still runs lets go of the socket before the room does.
-fn end_attempt(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>) {
+// A room by code ends: a search that still runs lets go of the socket before the room does,
+// and takes its routing snapshot (R645) before that.
+fn end_attempt(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>, routing: &mut Routing) {
     use crate::p2p::state::{End, P2P};
-    if attempt.take().is_some() { P2P.ended(End::Cancelled); cancelled_line(); }
+    if let Some(mut search) = attempt.take() { search.release(routing); P2P.ended(End::Cancelled); cancelled_line(); }
     else if session.as_mut().is_some_and(Session::by_code) { P2P.ended(End::None); }
+}
+
+// R645: when no search and no room runs any more, a waiting routing snapshot is written, at
+// most once a minute for the process. Worker only; its own frame.
+#[inline(never)]
+fn routing_end(routing: &mut Routing, busy: bool) {
+    if let Some(line) = routing.service(busy, Path::new(crate::p2p::routing_cache::ROOT), mode_provider::now_ms()) { event(&line.to_string()); }
 }
 
 // One worker pass of a room by code, in its own frame. A host's failed search is returned so
 // that its waiting room ends with that reason; a guest's is published here.
 #[inline(never)]
-fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>, nick: &str, bootstrap: &mut p2p::Resolver) -> Option<&'static str> {
+fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>, nick: &str, bootstrap: &mut p2p::Resolver, routing: &mut Routing) -> Option<&'static str> {
     let search = attempt.as_mut()?;
     // Sample before the search turn and again before handing its socket to ENet.
     let guest = session.is_none();
     let cancelled = || guest && crate::p2p::cancel::CANCEL.requested();
-    let turn = (!cancelled()).then(|| search.service(bootstrap));
+    let turn = (!cancelled()).then(|| search.service(bootstrap, routing));
     let Some(outcome) = turn.filter(|_| !cancelled()) else {
-        end_attempt(attempt, session);
+        end_attempt(attempt, session, routing);
         room_error("p2p_cancelled"); local_scene::clear(); socket_error_summary();
         return None;
     };
@@ -497,8 +506,8 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
     }
 }
 
-fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool, attempt: &mut Option<Box<p2p::Attempt>>) {
-    end_attempt(attempt, session);
+fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool, attempt: &mut Option<Box<p2p::Attempt>>, routing: &mut Routing) {
+    end_attempt(attempt, session, routing);
     let prepare = |to: Option<SocketAddrV4>, session: &mut Option<Session>| {
         // restriction: LW-SCOPE
         let visit = local_scene::MODE.visit().ok_or("unavailable: not in local wireless")?;
@@ -649,6 +658,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut attempt: Option<Box<p2p::Attempt>> = None;
     let mut resolver = public_address::Resolver::default();
     let mut bootstrap = p2p::Resolver::default();
+    let mut routing = Routing::default();
     let mut editor = editor::Editor::new();
     let mut epoch = 0u32;
     let mut scratch = vec![0; crate::proxy::MAX_UDP];
@@ -667,21 +677,23 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut mode_provider=mode_provider::Provider::default();
     loop {
         mode_provider.service();
+        // As the last pass left them: a room that ended there writes its routing snapshot now.
+        routing_end(&mut routing, session.is_some() || attempt.is_some());
         if session.is_some() && !local_scene::active() {
             crate::p2p::cancel::CANCEL.disarm();
-            end_attempt(&mut attempt, &mut session);
+            end_attempt(&mut attempt, &mut session, &mut routing);
             session.take().unwrap().end_visit();
             socket_error_summary();
-            dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt);
+            dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt,&mut routing);
         }
         // A guest's search has no room yet: it ends with its visit.
         if session.is_none() && attempt.as_ref().is_some_and(|search| !local_scene::MODE.permits(Some(search.visit()))) {
             editor::release_native();
-            dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt);
+            dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt,&mut routing);
         }
-        editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host,&mut attempt));
+        editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host,&mut attempt,&mut routing));
         // A room by code: the search runs on this worker until it ends or hands the socket on.
-        let p2p_failure = search_room(&mut attempt, &mut session, &nick, &mut bootstrap);
+        let p2p_failure = search_room(&mut attempt, &mut session, &nick, &mut bootstrap, &mut routing);
         flush_socket_errors();
         if let Some(line) = quickplay::rating_write_line(&mut rating_seen) { event(&line); }
         if session.is_none(){
@@ -910,7 +922,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 game::actions::terminate();
                 game::retire();
                 c.leave();
-                if p2p_failure.is_none() && !cancelled { end_attempt(&mut attempt, &mut session); }
+                if p2p_failure.is_none() && !cancelled { end_attempt(&mut attempt, &mut session, &mut routing); }
                 session = None;
                 local_scene::clear();
                 socket_error_summary();
@@ -918,7 +930,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         }
         let official = matches!(&session, Some(Session::Private(p)) if p.room.is_official());
         if session.is_some() && native_exit.should_leave(epoch.into(),dashboard::list_tick(),official) {
-            dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt);
+            dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt,&mut routing);
         }
         MARKS.drain(&mut seen, |_, verb, value| {
             let observed = verb.observation(value);

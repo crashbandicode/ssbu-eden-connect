@@ -8,6 +8,7 @@
 use super::{event, local_scene, mode_provider::now_ms, normal_io, room_status, BoundUdp};
 use crate::p2p::{
     code::Code,
+    routing_cache::{Cache, Routing, RoutingAdapter, RoutingStart, ROOT},
     state::{self, End, Marks, Shown, State, Step, Tally, View, P2P},
 };
 use eden_mainline_adapter::{
@@ -20,6 +21,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddrV4},
     num::NonZeroU64,
+    path::Path,
     sync::Arc,
 };
 use crate::helper::{Helper, Poll};
@@ -168,6 +170,22 @@ impl Utc {
 
 fn entropy(out: &mut [u8]) -> io::Result<()> { crate::entropy::fill(out) }
 
+// R645 seam, NO-OP: the vendored adapter (14af04a) has no `routing_start` / `routing_export`
+// yet. REPLACE this impl with the adapter's own methods (and `routing_cache`'s stand-in types
+// with the adapter's) when the frozen pin lands. Until then a room starts as it does today and
+// exports nothing, so nothing is ever written.
+impl RoutingAdapter for SecureRendezvous {
+    fn routing_start(&mut self, _: RoutingStart, _: &[u8], _: u64) -> io::Result<()> { Ok(()) }
+    fn routing_export(&mut self, _: &mut [u8], _: u64) -> io::Result<Option<usize>> { Ok(None) }
+}
+
+/// R645: the attempt's one routing snapshot, just before the adapter lets go of its table.
+/// Worker only; the log line carries a class and a length.
+#[inline(never)]
+fn snapshot(routing: &mut Routing, cache: &mut Cache, room: &mut SecureRendezvous, utc: Option<u64>) {
+    if let Some(line) = routing.release(cache, room, utc) { event(&line.to_string()); }
+}
+
 fn end_of(error: &io::Error) -> End {
     if error.kind() == io::ErrorKind::OutOfMemory { End::Memory } else { End::Stopped }
 }
@@ -203,6 +221,8 @@ pub(super) struct Attempt {
     screen: Shown,
     phase: Option<State>,
     marks: Marks,
+    /// R645: this attempt's use of the routing cache, decided after the room opens.
+    cache: Cache,
 }
 
 /// The counts as the tail of a log line.
@@ -236,7 +256,7 @@ impl Attempt {
         Ok(Box::new(Self {
             visit, socket: Arc::new(socket), host, typed: code, lan: subnet().filter(|_| broadcast), port, room: None,
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, unreachable: false,
-            view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(),
+            view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(), cache: Cache::Off,
         }))
     }
 
@@ -296,8 +316,29 @@ impl Attempt {
         self.next_seed += 1;
     }
 
-    fn failed(&mut self, end: End, now: u64) -> Outcome {
+    /// R645: once, after the room is open and before its first tick, on this worker: the flags,
+    /// with the opt-in the stored contacts, handed to the adapter. Never waits on a name
+    /// lookup: the resolver's answers are only polled in `bootstrap`, and this reads a local
+    /// file of at most 2 KiB and makes one call that borrows the bytes.
+    #[inline(never)]
+    fn start_routing(&mut self, routing: &mut Routing, now: u64) {
+        let (Some(room), Some(utc)) = (self.room.as_mut(), self.utc.at(now)) else { return };
+        let (cache, line) = routing.start(Path::new(ROOT), &mut **room, utc);
+        self.cache = cache;
+        if let Some(line) = line { event(&line.to_string()); }
+    }
+
+    /// R645: a search that ends from outside (cancel, Leave, the visit ending) takes its routing
+    /// snapshot before the room is dropped.
+    #[inline(never)]
+    pub(super) fn release(&mut self, routing: &mut Routing) {
+        let Some(room) = self.room.as_mut() else { return };
+        snapshot(routing, &mut self.cache, room, self.utc.at(now_ms()));
+    }
+
+    fn failed(&mut self, end: End, now: u64, routing: &mut Routing) -> Outcome {
         if let Some(room) = self.room.as_mut() {
+            snapshot(routing, &mut self.cache, room, self.utc.at(now));
             room.close();
             Self::marks(room, &mut self.marks);
         }
@@ -307,25 +348,26 @@ impl Attempt {
     }
 
     /// One worker pass: open the room on the first, then one adapter tick and what it shows.
-    pub(super) fn service(&mut self, resolver: &mut Resolver) -> Outcome {
+    pub(super) fn service(&mut self, resolver: &mut Resolver, routing: &mut Routing) -> Outcome {
         // The first lookup runs while the keys are derived.
         self.bootstrap(resolver);
         let now = now_ms();
         if self.room.is_none() {
-            if let Err(end) = self.open(now) { return self.failed(end, now_ms()); }
+            if let Err(end) = self.open(now) { return self.failed(end, now_ms(), routing); }
             let opened = now_ms();
             self.view.opened = true;
             event(&format!("p2p start role={} lan={} port={} derive_ms={}", if self.host { "host" } else { "guest" },
                 if self.lan.is_some() { "on" } else { "off" }, self.port, opened.saturating_sub(now)));
             if let Some(room) = self.room.as_mut() { Self::marks(room, &mut self.marks); }
+            self.start_routing(routing, opened);
             return Outcome::Running;
         }
-        if self.unreachable { return self.failed(End::DhtUnreachable, now); }
-        let Some(utc) = self.utc.at(now) else { return self.failed(End::Stopped, now) };
-        match self.tick(utc, now) {
+        if self.unreachable { return self.failed(End::DhtUnreachable, now, routing); }
+        let Some(utc) = self.utc.at(now) else { return self.failed(End::Stopped, now, routing) };
+        match self.tick(utc, now, routing) {
             Ok(Some(done)) => Outcome::Connected(done),
             Ok(None) => Outcome::Running,
-            Err(end) => self.failed(end, now_ms()),
+            Err(end) => self.failed(end, now_ms(), routing),
         }
     }
 
@@ -370,7 +412,7 @@ impl Attempt {
 
     /// One adapter tick in its own frame, then the snapshot SSC shows, counts and marks.
     #[inline(never)]
-    fn tick(&mut self, utc: u64, now: u64) -> Result<Option<Box<Connected>>, End> {
+    fn tick(&mut self, utc: u64, now: u64, routing: &mut Routing) -> Result<Option<Box<Connected>>, End> {
         let room = self.room.as_mut().ok_or(End::Stopped)?;
         let mut fill = entropy;
         let ticked = room.tick(utc, now, &mut fill);
@@ -380,7 +422,9 @@ impl Attempt {
         Self::marks(room, &mut self.marks);
         let progress = room.progress();
         // R641: a handoff that became ready on a tick that also ended the room wins over the
-        // end, so it is taken before the tick's own status is looked at.
+        // end, so it is taken before the tick's own status is looked at. R645: the routing
+        // snapshot comes first, while the adapter still owns its table.
+        if progress.handoff_ready { snapshot(routing, &mut self.cache, room, Some(utc)); }
         let handoff = room.take_handoff();
         if handoff.is_none() { ticked.map_err(|error| end_of(&error))?; }
         self.view = View {
