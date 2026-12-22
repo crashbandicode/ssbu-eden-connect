@@ -874,12 +874,12 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         Some(to)=>Status::Connected(to,model::Occupancy { members:p.room.members(), capacity:8 },profile),
                         None=>Status::Hosting(public_address::Address::Pending,p.port,model::Occupancy { members:p.room.members(), capacity:8 },profile)
                     } },
-                    Session::Guest(client,_) if by_code => Status::ByCode(None,client.roster),
+                    Session::Guest(client,_) if by_code => Status::ByCode(None,client.roster,false),
                     Session::Guest(client,to) => Status::Connected(*to,client.roster,profile),
                     Session::Host(server,_) if by_code => {
                         // The second member is in: nothing answers a PROBE any more.
                         if server.member_count() > 1 { server.socket_mut().4.retire(); }
-                        Status::ByCode(attempt.as_ref().map(|search| search.code()),server.occupancy())
+                        Status::ByCode(attempt.as_ref().map(|search| search.code()),server.occupancy(),true)
                     }
                     Session::Host(server,port) => {
                         let occupancy = server.occupancy();

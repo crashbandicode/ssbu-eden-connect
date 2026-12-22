@@ -19,7 +19,8 @@ pub(super) enum Status {
     Finding,
     /// A room by code. The code is on screen only until the other player is verified, and
     /// only in this line: never in a log, a Bridge key or a file.
-    ByCode(Option<[u8; 8]>, Occupancy),
+    /// The flag is true on the host.
+    ByCode(Option<[u8; 8]>, Occupancy, bool),
 }
 
 static LINE: Mutex<(Status, [u8; 96], u64)> = Mutex::new((Status::Idle, [0; 96], 0));
@@ -42,11 +43,11 @@ pub(super) fn publish(value: Status) {
         Status::Account(message) => message.into(),
         Status::Left => "Left the room".into(),
         Status::Finding => "Finding the room…".into(),
-        Status::ByCode(Some(code), _) => {
+        Status::ByCode(Some(code), ..) => {
             let digits = core::str::from_utf8(&code).unwrap_or_default();
             format!("Room code: {} {} · waiting for the other player", &digits[..digits.len().min(4)], &digits[digits.len().min(4)..])
         }
-        Status::ByCode(None, n) => format!("Room by code · connected · {n}"),
+        Status::ByCode(None, n, _) => format!("Room by code · connected · {n}"),
         Status::Failed(reason) => match reason {
             // restriction: LW-SCOPE
             "unavailable: not in local wireless" => "Unavailable outside Local Wireless",
@@ -98,8 +99,7 @@ fn form_status(value: Status) {
         Status::Account(_) => (State::Account, Class::None, None),
         Status::Left => (State::Left, Class::None, None),
         Status::Finding => (State::Connecting, Class::None, None),
-        Status::ByCode(Some(_), n) => (State::Hosting, Class::None, room(n)),
-        Status::ByCode(None, n) => (if n.members > 1 { State::Joined } else { State::Hosting }, Class::None, room(n)),
+        Status::ByCode(_, n, host) => (if host { State::Hosting } else { State::Joined }, Class::None, room(n)),
         Status::Failed(reason) => { let class = Class::of(reason); (class.state(), class, None) }
     };
     FORM.status(state, class, members);
@@ -114,8 +114,8 @@ fn fixed_part(value: Status, text: &str) -> String {
         Status::Hosting(super::public_address::Address::Pending, ..) => "Hosting on port".into(),
         Status::Hosting(..) => "Public IP".into(),
         Status::Regional(server, _) => format!("{server} · Local Wireless"),
-        Status::ByCode(Some(_), _) => "Room code".into(),
-        Status::ByCode(None, _) => "Room by code".into(),
+        Status::ByCode(Some(_), ..) => "Room code".into(),
+        Status::ByCode(None, ..) => "Room by code".into(),
         Status::Idle | Status::Pending | Status::Account(_) | Status::Left | Status::Failed(_) | Status::Finding => text.to_owned(),
     }
 }

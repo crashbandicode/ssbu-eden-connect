@@ -258,15 +258,15 @@ impl Attempt {
             Step::Connected(done) => {
                 P2P.connected(done.connect_ms);
                 let stats = self.rendezvous.stats();
-                event(&format!("p2p connected ms={} route={} nat={} nodes={} dropped_events={} dropped_raw={} send_deferrals={}",
+                event(&format!("p2p connected ms={} route={} nat={} nodes={} dropped_events={} dropped_raw={} send_deferrals={} rust_heap_peak_bytes={}",
                     done.connect_ms, if done.peer.ip().is_private() { "lan" } else { "public" }, self.session.nat_class(), counts.nodes,
-                    stats.dropped_events, stats.dropped_raw, stats.send_deferrals));
+                    stats.dropped_events, stats.dropped_raw, stats.send_deferrals, super::heap::reading().1));
                 Outcome::Connected(done)
             }
             Step::Failed(cause) => {
                 let end = End::from(cause);
                 P2P.ended(end);
-                event(&format!("p2p ended cause={} ms={elapsed} nat={} nodes={} heard={}", end.token(), self.session.nat_class(), counts.nodes, counts.heard));
+                event(&format!("p2p ended cause={} ms={elapsed} nat={} nodes={} heard={} rust_heap_peak_bytes={}", end.token(), self.session.nat_class(), counts.nodes, counts.heard, super::heap::reading().1));
                 Outcome::Failed(end)
             }
         }
