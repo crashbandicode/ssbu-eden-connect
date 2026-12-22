@@ -117,13 +117,13 @@ mod tests {
         assert_eq!(q.take(), Some((9, Action::Submit as u8)));
     }
 
-    const KINDS: [Action; 25] = [
+    const KINDS: [Action; 28] = [
         Action::JoinForm, Action::HostForm, Action::Address, Action::Port, Action::Password,
         Action::Submit, Action::Players, Action::AccountForm, Action::Email, Action::AccountPassword,
         Action::PrivateJoin, Action::PrivateHost, Action::SignIn, Action::SignOut, Action::FewerSeats,
         Action::MoreSeats, Action::OfficialForm, Action::Region, Action::OpenSmashMenu,
         Action::InternalOnline, Action::NextService, Action::SoloSettings, Action::SoloService,
-        Action::SoloPrivacy, Action::SoloSave,
+        Action::SoloPrivacy, Action::SoloSave, Action::CodeForm, Action::CodeCreate, Action::Code,
     ];
 
     #[test]
@@ -140,6 +140,25 @@ mod tests {
         assert!(request.claim(first, 3) && request.refuse(first, &clock));
         let again = request.start(3, 200, &clock).unwrap();
         assert!(again != first && request.claim(again, 3) && request.working(again));
+    }
+
+    #[test]
+    fn room_code_input_keeps_ownership_until_the_keyboard_button_is_released() {
+        assert!(Page::Code.has_keyboard());
+        assert!(CODE_ACTIONS == [Action::CodeCreate, Action::Code, Action::Submit]);
+        let q = FormRequests::new();
+        for action in CODE_ACTIONS {
+            assert!(q.post(7, action));
+            assert_eq!(q.take(), Some((7, action as u8)));
+            assert_eq!(q.keyboard_owns_input(1), action == Action::Code);
+            if action == Action::Code {
+                q.finished(7);
+                assert!(q.keyboard_owns_input(1));
+                assert!(!q.post(7, Action::Submit));
+                assert!(q.keyboard_owns_input(0));
+                assert!(!q.keyboard_owns_input(0));
+            }
+        }
     }
 
     #[test]
@@ -207,21 +226,6 @@ mod tests {
         let requests = FormRequests::new();
         assert!(requests.post(2, Action::Region));
         assert_eq!(requests.take(), Some((2, Action::Region as u8)));
-    }
-
-    #[test]
-    fn the_room_by_code_page_has_create_code_and_join_and_only_the_code_opens_a_keyboard() {
-        assert!(CODE_ACTIONS == [Action::CodeCreate, Action::Code, Action::Submit]);
-        assert!(Page::Code.has_keyboard());
-        let requests = FormRequests::new();
-        for action in [Action::CodeForm, Action::CodeCreate, Action::Submit] {
-            assert!(requests.post(3, action));
-            assert_eq!(requests.take(), Some((3, action as u8)));
-            assert!(!requests.keyboard_owns_input(0));
-        }
-        assert!(requests.post(3, Action::Code));
-        assert_eq!(requests.take(), Some((3, Action::Code as u8)));
-        assert!(requests.keyboard_owns_input(2));
     }
 
     #[test]

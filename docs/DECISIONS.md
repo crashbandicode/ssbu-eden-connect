@@ -197,3 +197,13 @@ Operator order, 2026-12-21: "test on switch with the esp in gc mode per the docu
 Switch run R590-hw on the released file passed and 0.2.5 was published. Measured there with a GameCube-mode pad: L → L, R → R, Z → ZR, C-stick → right stick. The earlier assumption from the SDK layout (L → ZL, R → ZR, Z → R) was wrong; the entry above that calls page step and select "the GameCube triggers" is corrected by this one. The X and Y hold is unaffected.
 
 What follows for the lobby browser, unchanged in 0.2.5: a GameCube pad has no ZL, so it cannot press page step; its Z is ZR, the select key, which also opens the game's side menu on the Rooms List (on every pad, older than this release). With the C-stick, refresh and Find were seen on the console; Cancel and up/down were not verified.
+## 2026-12-22 · 0.2.6: rooms by code
+
+Operator order R592, 2026-12-22: port Eden's hole-punched rooms to SSC's Eden mode. A Switch can create a room and show an eight-digit code, or join by typing one; the two sides find each other on the public BitTorrent DHT (or on the same network by broadcast), punch a UDP path and verify each other with the EDP2 handshake of Eden `a045a0e9f8`. The existing Eden room code then carries the game on the same socket, with two seats and a password derived in the handshake.
+
+- The wire protocol is Eden's, unchanged: Argon2id (4096 KiB, 8 passes), keyed BLAKE2b, the derived ids, masks and ports. BLAKE2b and Argon2id are our own code, tested against the RFC vectors and Eden's reference vectors.
+- The DHT node is the `eden-mainline-adapter` crate (MIT, ours, on `mainline` 8.0.1), vendored by path copy and built for the Switch only.
+- Reached only inside a Local Wireless visit in Eden mode. No game hook is added. After the handshake only the verified peer's datagrams reach the room.
+- The code, addresses, ports, node ids and the password are not written to `events.log` or a Bridge key. `ssc.p2p/1` (schema id 19) publishes state, role, NAT class, counts, cause and connect time.
+- Limits stated: a guest's search lasts at most 90 s and holds the Local Wireless screen as a join does; a host's code lasts 15 minutes; two NATs that both change the port per destination end with "No direct path to the other player".
+- Size: the file grows by about 330 KiB, nearly all of it the DHT node. No BSS growth.

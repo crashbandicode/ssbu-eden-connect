@@ -202,21 +202,27 @@ Keys:
 The Host IP keyboard is the number pad with `.` as its extra key, at most 15
 characters. The Port keyboard is the number pad, at most 5 digits. The
 Password keyboard is unchanged.
+
 ## ssc.p2p/1 (schema id 19)
 
 Where a room by code stands (R592). Published when a value differs from the
-last published block, at most every 250 ms, cap 320 bytes.
+last published block, with at least 250 ms between attempts and a cap of
+320 bytes. The room worker also publishes the block, so brief states such
+as key derivation can pass between samples.
 
 **The code, addresses, ports, node ids, the info-hash, nonces and the room
-password are never published, and no hash of one.** A lane reads the host's
-code from a still of the status line and types it through the Room code
-keyboard (`form.kbd.field=code`, eight digits).
+password are never published, and no hash of one.** Read the host's
+code on the status line and enter it through the Room code keyboard
+(`form.kbd.field=code`, eight digits). Keep the digits out of saved stills,
+request logs and receipts.
 
 Keys:
 
 - `focus` and `p2p.state`: `idle`, `deriving` (keys from the code), `dht`
-  (joining the DHT), `waiting` (published, no peer candidate yet), `punching`,
+  (joining the DHT), `waiting` (a node answered and no candidate remains
+  queued or active), `punching`,
   `connected` (peer verified, socket handed to the room), `failed`.
+  Publication can still be pending in `waiting`.
 - `p2p.gen`: counts attempts in this boot.
 - `p2p.role`: `none`, `host`, `guest`.
 - `p2p.code`: `present` while an attempt holds a code, else `absent`.
@@ -225,10 +231,12 @@ Keys:
   endpoints waiting, active or heard.
 - `p2p.cause`: `none`, `code_expired`, `no_room`, `no_direct_path`,
   `dht_unreachable`, `socket`, `memory`, `cancelled`.
-- `p2p.connect_ms`: start to verified peer, or `unknown`.
+- `p2p.connect_ms`: milliseconds from the start of discovery after key
+  derivation to peer verification, or `unknown`.
 
 The room itself is then read from `ssc.form/1` (`form.state=hosting` or
 `joined`, members out of 2).
+
 ## Fixed values
 
 Each line is one list the encoder can emit; a host test keeps these lines and

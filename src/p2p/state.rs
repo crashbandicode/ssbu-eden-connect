@@ -156,16 +156,6 @@ impl Publisher {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_one_instance_starts_idle_with_no_role_and_no_code() {
-        let mut out = [0u8; MAX_PAYLOAD];
-        let len = encode(&mut out, 1, &P2P.snapshot()).expect("fits");
-        let block = core::str::from_utf8(&out[..len]).unwrap();
-        for line in ["p2p.state=idle", "p2p.role=none", "p2p.code=absent", "p2p.cause=none", "p2p.connect_ms=unknown"] {
-            assert!(block.lines().any(|found| found == line), "{line}");
-        }
-    }
-
     fn text(taps: &Taps, rev: u64) -> String {
         let mut out = [0u8; MAX_PAYLOAD];
         let len = encode(&mut out, rev, &taps.snapshot()).expect("fits");
@@ -175,6 +165,7 @@ mod tests {
     #[test]
     fn the_p2p_block_carries_classes_counts_and_times_and_never_a_code() {
         let taps = Taps::new();
+        assert_eq!(text(&P2P, 1), text(&taps, 1));
         assert_eq!(text(&taps, 1), "schema=ssc.p2p/1\nrev=1\nboot=0\nack=0\nack.result=unsupported\nfocus=idle\n\
             p2p.state=idle\np2p.gen=0\np2p.role=none\np2p.code=absent\np2p.nat=unknown\np2p.nodes=0\np2p.candidates=0\np2p.cause=none\np2p.connect_ms=unknown\n");
         taps.begin(true);

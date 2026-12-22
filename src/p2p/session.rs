@@ -265,9 +265,11 @@ impl Session {
         if let (Some(word), Some(lan)) = (self.peer_word_ids.iter().position(|known| known == id), self.lan) {
             // A LAN word counts only from a node entry with our own public address: the peer
             // is then behind the same NAT. Shared egress alone never makes us probe inside.
-            for entry in endpoints {
-                if entry.port() != 0 && self.samples.seen_at(*entry.ip()) { self.peer_words[word] = Some(entry.port()); }
-            }
+            // An empty or unrelated report must not promote the previous three words.
+            let Some(entry) = endpoints.iter().rev().find(|entry| {
+                entry.port() != 0 && scope(*entry.ip()) == Scope::Public && self.samples.seen_at(*entry.ip())
+            }) else { return };
+            self.peer_words[word] = Some(entry.port());
             let [Some(high), Some(low), Some(port)] = self.peer_words else { return };
             let [high, low, port] = [high ^ self.peer_masks[0], low ^ self.peer_masks[1], port ^ self.peer_masks[2]];
             let ip = Ipv4Addr::from(u32::from(high) << 16 | u32::from(low));
@@ -817,6 +819,10 @@ mod tests {
         let (mut guest, mut dht) = (fresh(), Fake::default());
         offer(&mut guest, egress, words);
         assert_eq!(guest.counts().pending, 1);
+        let second = *node(9).ip();
+        assert!(!guest.pending[0].corroborated);
+        guest.values(10, second, &keys.lan_id(Role::Host, 0), &[public(77, 1)]);
+        assert!(!guest.pending[0].corroborated, "other egress cannot confirm a cached LAN hint");
         guest.tick(&mut dht, 10);
         assert!(destinations(&mut dht).contains(&host_at));
         // Two of three words are nothing yet; words under another public address never count.
