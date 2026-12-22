@@ -125,8 +125,7 @@ unsafe extern "C" fn frame(scene:usize, context:usize) {
         if let Some(visit)=MODE.visit() {
             if super::editor::awaiting_admission(visit) {
                 // A guest that looks for a room by code: B ends the search. Atomics only.
-                let cancel = &crate::p2p::cancel::CANCEL;
-                if cancel.armed(visit.get()) { cancel.sample(visit.get(), super::dashboard::b_down()); }
+                crate::p2p::cancel::CANCEL.poll(visit.get(), super::dashboard::b_down);
                 return;
             }
         }

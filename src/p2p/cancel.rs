@@ -30,10 +30,12 @@ impl Cancel {
     pub fn armed(&self, visit: u64) -> bool { visit != 0 && self.visit.load(Acquire) == visit }
 
     /// Game frame, once a frame while that parent is held: B up, then B down, is one request.
-    pub fn sample(&self, visit: u64, down: bool) {
-        if !self.armed(visit) { return; }
+    pub fn poll(&self, visit: u64, read_b: impl FnOnce() -> bool) {
+        // Snapshot before checking the visit and reading the pad. A re-arm in either
+        // interval invalidates this exact sample even if the visit number repeats.
         let word = self.word.load(Acquire);
-        let next = match (word & 3, down) {
+        if !matches!(word & 3, HELD | READY) || !self.armed(visit) { return; }
+        let next = match (word & 3, read_b()) {
             (HELD, false) => READY,
             (READY, true) => SENT,
             _ => return,
@@ -41,14 +43,21 @@ impl Cancel {
         let _ = self.word.compare_exchange(word, word & !3 | next, AcqRel, Acquire);
     }
 
+    #[cfg(test)]
+    fn sample(&self, visit: u64, down: bool) { self.poll(visit, || down); }
+
     /// Worker: the armed search was asked to stop.
     pub fn requested(&self) -> bool { self.visit.load(Acquire) != 0 && self.word.load(Acquire) & 3 == SENT }
 
-    /// Worker or the form's close: the search ended, whichever way.
-    pub fn disarm(&self) {
+    /// Worker: close the input window before publishing admission. The same atomic
+    /// operation consumes a request that beat it and rejects a later frame's CAS.
+    pub fn finish(&self) -> bool {
         self.visit.store(0, Release);
-        let _ = self.word.fetch_and(!3, AcqRel);
+        self.word.fetch_and(!3, AcqRel) & 3 == SENT
     }
+
+    /// A form close only needs to stop sampling. The next arm replaces the whole word.
+    pub fn disarm(&self) { self.visit.store(0, Release); }
 }
 
 impl Default for Cancel {
@@ -129,6 +138,36 @@ mod tests {
         // Another arming starts clean as well.
         cancel.arm(9);
         assert!(!cancel.requested());
+    }
+
+    #[test]
+    fn a_tap_during_the_admitting_tick_wins_before_the_room_is_published() {
+        let c = Cancel::new();
+        c.arm(7);
+        c.poll(7, || false);
+        assert!(!c.requested()); // Last worker check before client.tick_room.
+        c.poll(7, || true);
+        assert!(c.finish()); // Joined returned, but the request already won.
+        assert!(!c.requested());
+        c.arm(8);
+        c.poll(8, || false);
+        assert!(!c.finish()); // Admission won.
+        c.poll(8, || panic!("the admitted guest no longer reads B"));
+        assert!(!c.requested());
+    }
+
+    #[test]
+    fn rearming_during_the_pad_read_cannot_cancel_the_next_search() {
+        let c = Cancel::new();
+        c.arm(7);
+        c.poll(7, || false);
+        c.poll(7, || {
+            assert!(!c.finish());
+            c.arm(7);
+            c.sample(7, false);
+            true
+        });
+        assert!(!c.requested());
     }
 
     #[test]
