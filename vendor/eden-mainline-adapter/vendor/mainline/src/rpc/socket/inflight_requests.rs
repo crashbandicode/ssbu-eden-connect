@@ -79,10 +79,11 @@ impl InflightRequests {
 
     /// Check if a transaction_id is still inflight and not expired O(log n)
     pub fn contains(&self, transaction_id: u32) -> bool {
-        if let Some(request) = self.requests.get(&transaction_id) {
-            return request.sent_at.elapsed() < self.timeout;
-        }
-        false
+        self.live(transaction_id).is_some()
+    }
+
+    pub(super) fn live(&self, transaction_id: u32) -> Option<&InflightRequest> {
+        self.requests.get(&transaction_id).filter(|request| request.sent_at.elapsed() < self.timeout)
     }
 
     /// Remove inflight request by transaction_id if it exists and matches the address

@@ -56,3 +56,34 @@ same binding. Move receive ownership to that path after dropping or stopping
 the adapter reader. Switch uses Skyline's SDK tick and `nnsdk` entropy.
 Switch `tracing` is compiled with `max_level_off`; the event API is available
 for the caller's existing redacted diagnostics.
+
+
+## R608 traversal backpressure and publication counters
+
+Drive one worker tick followed by a complete event drain. A traversal visit
+deferred by `WouldBlock` stays pending, including its first-round seed visits.
+For any destination IP, first-round visits precede continued work and visits of
+the same class run in arrival order. This uses Mainline's existing rolling
+256/s aggregate, 4/s per destination IP and 256 in-flight limits. No timer
+interval or request timeout needs to change at the caller.
+
+The main rendezvous id uses an implied port. Give explicit ports to LAN-word
+records. The adapter reserves the initial announce credit for the main id while
+its replica set is unsettled. If NAT classification changes, the latest new
+implied-port target takes priority. Session code can defer starting LAN searches
+until the main publication has its first acknowledged close replica.
+
+`Rendezvous::stats().traversal_refusals` counts traversal send attempts that
+returned `WouldBlock`. It is separate from the existing send-deferral count.
+`Rendezvous::publication_stats(target, generation)` returns `acks` (cumulative
+matched successful announces including refreshes) and `published` (tracked
+issuers with a fresh ACK). An absent target or generation returns zero counts.
+The C ABI provides the same fields through `eden_dht_poll_v2` and
+`eden_dht_publication_stats`. The original poll entry point and result layout
+are still available. Publish only the counts in application logs.
+
+The nine-target fixture runs with caller-owned synthetic UDP and a 35 ms
+scheduled reply delay. The close replicas share destination IPs with the seeds.
+Run it with `cargo run --locked --offline --example r608_nine_targets`. Its
+stdout contains only timings, event counts and refusal counts.
+

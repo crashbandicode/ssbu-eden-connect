@@ -7,7 +7,7 @@ mod room;
 #[cfg(not(target_os = "switch"))]
 pub use ffi::*;
 pub use mainline::DatagramSocket;
-pub use room::Event as RendezvousEvent;
+pub use room::{Event as RendezvousEvent, PublicationStats};
 
 use std::io;
 use std::net::SocketAddrV4;
@@ -26,6 +26,8 @@ pub struct RendezvousStats {
     /// Retained for compatibility. The adapter uses receive backpressure.
     pub dropped_raw: u32,
     pub send_deferrals: u32,
+    /// Cumulative traversal dispatch attempts deferred by the send path.
+    pub traversal_refusals: u32,
 }
 
 /// Owns rendezvous state. Drive from one caller thread outside game hooks.
@@ -106,11 +108,17 @@ impl Rendezvous {
         self.0.send_raw(to, bytes)
     }
 
+    /// Return counts for the currently registered publication and generation.
+    pub fn publication_stats(&self, key: [u8; 20], generation: u64) -> PublicationStats {
+        self.0.publication_stats(key.into(), generation)
+    }
+
     pub fn stats(&self) -> RendezvousStats {
         RendezvousStats {
             dropped_events: 0,
             dropped_raw: 0,
             send_deferrals: self.0.deferred,
+            traversal_refusals: self.0.traversal_refusals(),
         }
     }
 

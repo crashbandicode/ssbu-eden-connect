@@ -3,6 +3,20 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::net::SocketAddrV4;
+#[cfg(feature = "eden")]
+use std::io::ErrorKind;
+
+#[cfg(feature = "eden")]
+const EDEN_SEED_LIMIT: usize = 64;
+
+#[cfg(feature = "eden")]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EdenVisit {
+    pub address: SocketAddrV4,
+    pub first_round: bool,
+    pub order: u64,
+    seed: bool,
+}
 
 use tracing::{debug, trace};
 
@@ -89,6 +103,8 @@ pub(crate) struct IterativeQuery {
     inflight_requests: Vec<u32>,
     query_requests: Vec<u32>,
     visited: HashSet<SocketAddrV4>,
+    #[cfg(feature = "eden")]
+    waiting: Vec<EdenVisit>,
     responses: Vec<Response>,
     mutable_outcome: GetMutableOutcome,
     public_address_votes: HashMap<SocketAddrV4, u16>,
@@ -133,6 +149,8 @@ impl IterativeQuery {
             inflight_requests: Vec::new(),
             query_requests: Vec::new(),
             visited: HashSet::new(),
+            #[cfg(feature = "eden")]
+            waiting: Vec::new(),
 
             responses: Vec::new(),
             mutable_outcome: GetMutableOutcome::default(),
@@ -185,6 +203,11 @@ impl IterativeQuery {
 
     /// Force start query traversal by visiting closest nodes.
     pub fn start(&mut self, socket: &mut KrpcSocket) {
+        #[cfg(feature = "eden")]
+        if socket.eden_enabled() {
+            self.queue_closest(socket, true);
+            return;
+        }
         self.visit_closest(socket);
     }
 
@@ -205,16 +228,14 @@ impl IterativeQuery {
     /// Visit explicitly given addresses, and add them to the visited set.
     /// only used from the Rpc when calling bootstrapping nodes.
     pub fn visit(&mut self, socket: &mut KrpcSocket, address: SocketAddrV4) {
+        #[cfg(feature = "eden")]
+        if socket.eden_enabled() {
+            self.queue_eden_visit(socket, address, true, true);
+            return;
+        }
         let tid = socket.request(address, self.request.clone());
         self.inflight_requests.push(tid);
         self.query_requests.push(tid);
-
-        #[cfg(feature = "eden")]
-        if socket.eden_enabled() {
-            // An accepted primary reply already proves reachability in the caller-owned path.
-            self.visited.insert(address);
-            return;
-        }
 
         let tid = socket.request(
             address,
@@ -230,9 +251,70 @@ impl IterativeQuery {
 
     #[cfg(feature = "eden")]
     pub(super) fn visit_seed(&mut self, socket: &mut KrpcSocket, address: SocketAddrV4) {
-        if !self.visited.contains(&address) {
-            self.visit(socket, address);
+        self.queue_eden_visit(socket, address, true, true);
+    }
+
+    #[cfg(feature = "eden")]
+    fn queue_eden_visit(
+        &mut self, socket: &mut KrpcSocket, address: SocketAddrV4, first_round: bool, seed: bool,
+    ) {
+        let limit = if seed { EDEN_SEED_LIMIT } else { MAX_BUCKET_SIZE_K };
+        if self.visited.contains(&address)
+            || self.waiting.iter().any(|item| item.address == address)
+            || self.waiting.iter().filter(|item| item.seed == seed).count() == limit
+        {
+            return;
         }
+        self.waiting.push(EdenVisit { address, first_round, order: socket.next_eden_visit(), seed });
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn queue_closest(&mut self, socket: &mut KrpcSocket, first_round: bool) {
+        let candidates = self.closest_candidates().filter(|address| !self.visited.contains(address))
+            .collect::<Vec<_>>();
+        for address in candidates {
+            self.queue_eden_visit(socket, address, first_round, false);
+        }
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn eden_waiting(&self) -> &[EdenVisit] {
+        &self.waiting
+    }
+
+    #[cfg(feature = "eden")]
+    fn eden_has_pending(&self) -> bool {
+        !self.waiting.is_empty() || self.closest_candidates().any(|address| !self.visited.contains(&address))
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn eden_settle_blocked(&self, socket: &KrpcSocket, farthest: Id) -> bool {
+        let cutoff = farthest.xor(&self.target());
+        self.eden_has_pending() || self.inflight_requests.iter().any(|tid| {
+            socket.eden_inflight_destination(*tid).is_some_and(|address| {
+                // A seed with an unknown ID can still supply a closer reply.
+                self.closest.nodes().iter().find(|node| node.address() == address)
+                    .is_none_or(|node| node.id().xor(&self.target()) <= cutoff)
+            })
+        })
+    }
+
+    // True when the request was refused temporarily. The queue and visited set
+    // are unchanged until it sends or fails permanently.
+    #[cfg(feature = "eden")]
+    pub(super) fn send_eden_visit(&mut self, socket: &mut KrpcSocket, visit: EdenVisit) -> bool {
+        let (tid, result) = socket.try_request(visit.address, self.request.clone());
+        if result.as_ref().is_err_and(|error| error.kind() == ErrorKind::WouldBlock) {
+            return true;
+        }
+
+        self.waiting.retain(|queued| queued.order != visit.order);
+        self.visited.insert(visit.address);
+        if result.is_ok() {
+            self.inflight_requests.push(tid);
+            self.query_requests.push(tid);
+        }
+        false
     }
 
     /// Return true if a response (by transaction_id) is expected by this query.
@@ -287,11 +369,17 @@ impl IterativeQuery {
     ///
     /// Returns true if it is done.
     pub fn tick(&mut self, socket: &mut KrpcSocket) -> bool {
-        // Visit closest nodes
+        #[cfg(feature = "eden")]
+        if socket.eden_enabled() {
+            if self.eden_has_pending() {
+                return false;
+            }
+        } else {
+            self.visit_closest(socket);
+        }
+        #[cfg(not(feature = "eden"))]
         self.visit_closest(socket);
 
-        // If no more inflight_requests are inflight in the socket (not timed out),
-        // then the query is done.
         let done = !self
             .inflight_requests
             .iter()
@@ -306,15 +394,13 @@ impl IterativeQuery {
 
     // === Private Methods ===
 
+    fn closest_candidates(&self) -> impl Iterator<Item = SocketAddrV4> + '_ {
+        self.closest.nodes().iter().take(MAX_BUCKET_SIZE_K).map(Node::address)
+    }
+
     /// Visit the closest candidates and remove them as candidates
     fn visit_closest(&mut self, socket: &mut KrpcSocket) {
-        let to_visit = self
-            .closest
-            .nodes()
-            .iter()
-            .take(MAX_BUCKET_SIZE_K)
-            .filter(|node| !self.visited.contains(&node.address()))
-            .map(|node| node.address())
+        let to_visit = self.closest_candidates().filter(|address| !self.visited.contains(address))
             .collect::<Vec<_>>();
 
         for address in to_visit {

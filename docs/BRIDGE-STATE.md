@@ -207,7 +207,7 @@ Password keyboard is unchanged.
 
 Where a room by code stands (R592). Published when a value differs from the
 last published block, with at least 250 ms between attempts and a cap of
-416 bytes. Version 2 (2026-12-22) adds the four publication counts below. The room worker also publishes the block, so brief states such
+448 bytes. Version 2 (2026-12-22) adds the five counts below. The room worker also publishes the block, so brief states such
 as key derivation can pass between samples.
 
 **The code, addresses, ports, node ids, the info-hash, nonces and the room
@@ -229,9 +229,12 @@ Keys:
 - `p2p.nat`: `unknown`, `independent`, `dependent`, `inconsistent`.
 - `p2p.nodes`: DHT nodes that reported our address. `p2p.candidates`: peer
   endpoints waiting, active or heard.
-- `p2p.acks`: announces of our own id that a DHT node acknowledged in this
-  attempt. `p2p.published`: nodes whose last acknowledgement is under a
-  minute old (the adapter keeps eight). Zero in both means no guest on
+- `p2p.acks`: announces of our own ordinary and second id that a DHT node
+  acknowledged in this attempt, refreshes included. `p2p.published`: nodes
+  holding a fresh acknowledgement (under 30 s; the adapter keeps eight per
+  id). Both are the adapter's own figures. `p2p.refusals`: traversal sends
+  the adapter's rate limiter held back and retried, cumulative; a load
+  figure, not a failure. Zero in `acks` and `published` means no guest on
   another network can find this side yet; the host's status line then ends
   `publishing…`. `p2p.peer_values`, `p2p.peer_sym`: answers that carried
   an entry under the other side's ordinary id and its second id (the second

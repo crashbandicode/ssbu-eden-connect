@@ -76,6 +76,22 @@ pub struct Poll {
     pub send_failures: u32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+pub struct PollV2 {
+    pub base: Poll,
+    pub traversal_refusals: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct PublicationCounts {
+    pub acks: u32,
+    pub published: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<PollV2>() == 36);
+const _: () = assert!(std::mem::size_of::<PublicationCounts>() == 8);
 const _: () = assert!(std::mem::size_of::<Endpoint>() == 8);
 const _: () = assert!(std::mem::size_of::<Config>() == 24);
 const _: () = assert!(std::mem::size_of::<Event>() == 120);
@@ -203,8 +219,46 @@ pub unsafe extern "C" fn eden_dht_poll(
     handle: *mut c_void, events: *mut Event, event_cap: u32, values: *mut Endpoint, value_cap: u32,
     raw: *mut u8, raw_cap: u32, result: *mut Poll,
 ) -> u32 {
-    if result.is_null() || (event_cap != 0 && events.is_null()) ||
-        (value_cap != 0 && values.is_null()) || (raw_cap != 0 && raw.is_null()) { return INVALID; }
+    if result.is_null() { return INVALID; }
+    unsafe { poll_with_outputs(handle, events, event_cap, values, value_cap, raw, raw_cap,
+        |counts, _| result.write(counts)) }
+}
+
+/// # Safety
+/// Handle is live and owned by this thread. Nonempty output arrays and result are valid,
+/// aligned, writable for their stated lengths, and do not overlap.
+#[no_mangle]
+pub unsafe extern "C" fn eden_dht_poll_v2(
+    handle: *mut c_void, events: *mut Event, event_cap: u32, values: *mut Endpoint, value_cap: u32,
+    raw: *mut u8, raw_cap: u32, result: *mut PollV2,
+) -> u32 {
+    if result.is_null() { return INVALID; }
+    unsafe { poll_with_outputs(handle, events, event_cap, values, value_cap, raw, raw_cap,
+        |base, traversal_refusals| result.write(PollV2 { base, traversal_refusals })) }
+}
+
+/// # Safety
+/// Handle is live and owned by this thread. Key and result are valid for reads and writes.
+#[no_mangle]
+pub unsafe extern "C" fn eden_dht_publication_stats(
+    handle: *mut c_void, key: *const u8, generation: u64, result: *mut PublicationCounts,
+) -> u32 {
+    if result.is_null() { return INVALID; }
+    status(handle, |room| {
+        let Some(key) = target(key) else { return INVALID; };
+        let counts = room.publication_stats(key, generation);
+        unsafe { result.write(PublicationCounts { acks: counts.acks, published: counts.published }); }
+        OK
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn poll_with_outputs(
+    handle: *mut c_void, events: *mut Event, event_cap: u32, values: *mut Endpoint, value_cap: u32,
+    raw: *mut u8, raw_cap: u32, finish: impl FnOnce(Poll, u32),
+) -> u32 {
+    if (event_cap != 0 && events.is_null())
+        || (value_cap != 0 && values.is_null()) || (raw_cap != 0 && raw.is_null()) { return INVALID; }
     status(handle, |room| {
         let mut counts = Poll::default();
         room.tick();
@@ -243,9 +297,9 @@ pub unsafe extern "C" fn eden_dht_poll(
             }
             counts.event_count += 1;
         }
-        let status = if counts.need_values != 0 || counts.need_raw != 0 { SHORT } else { OK };
-        unsafe { result.write(counts); }
-        status
+        let short = counts.need_values != 0 || counts.need_raw != 0;
+        finish(counts, room.traversal_refusals());
+        if short { SHORT } else { OK }
     })
 }
 

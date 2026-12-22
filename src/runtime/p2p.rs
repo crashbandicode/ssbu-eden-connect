@@ -7,7 +7,7 @@ use super::{event, local_scene, mode_provider::now_ms, normal_io, room_status, B
 use crate::p2p::{
     code::{self, Code, Keys, Role},
     session::{scope, Connected, Dht, Lan, Publish, Scope, Session, Step},
-    state::{End, Seen, State, Tally, Watch, P2P},
+    state::{End, State, Tally, Watch, P2P},
 };
 use eden_mainline_adapter::{event_kind, DatagramSocket, Rendezvous};
 use skyline::libc;
@@ -155,7 +155,7 @@ pub(super) struct Tail(pub(super) Tally);
 
 impl std::fmt::Display for Tail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "acks={} published={} peer_values={} peer_sym={}", self.0.acks, self.0.published, self.0.peer_values, self.0.peer_sym)
+        write!(f, "acks={} published={} refusals={} peer_values={} peer_sym={}", self.0.acks, self.0.published, self.0.refusals, self.0.peer_values, self.0.peer_sym)
     }
 }
 
@@ -209,20 +209,21 @@ impl Attempt {
     /// A DHT node has acknowledged an announce of our own id: a guest can find this room.
     pub(super) fn published(&self) -> bool { self.watch.published() }
 
-    /// One event's part in the counts. Addresses stay in memory and are never written.
-    fn count(&mut self, now: u64, kind: u32, target: Option<&[u8; 20]>, node: SocketAddrV4, values: bool) {
-        let seen = match kind {
-            event_kind::ANNOUNCE_ACK => Seen::Ack,
-            event_kind::PEERS if values => Seen::Values,
-            _ => return,
-        };
-        // `ids` holds the host's five ids, then the guest's five.
-        let Some(at) = target.and_then(|id| self.ids.iter().position(|known| known == id)) else { return };
-        if self.watch.count(now, seen, at, node) {
+    /// The counts now. Publication and held-back sends are the adapter's own figures for
+    /// our ordinary and second id; nothing here is an address.
+    fn tally(&mut self, now: u64) -> Tail {
+        let (mut acks, mut published) = (0u32, 0u32);
+        for at in self.watch.own() {
+            // The generation is the one `Wire::search` gave this id.
+            let stats = self.rendezvous.publication_stats(self.ids[at], at as u64 + 1);
+            acks = acks.saturating_add(stats.acks);
+            published = published.saturating_add(stats.published);
+        }
+        if self.watch.publication(acks, published, self.rendezvous.stats().traversal_refusals) {
             event(&format!("p2p published ms={}", now.saturating_sub(self.started)));
         }
+        Tail(self.watch.tallied())
     }
-
     /// Feed each result into the live traversals before resolving the next name. No stale
     /// result can cross an attempt: index zero means this attempt never started a lookup.
     fn bootstrap(&mut self, resolver: &mut Resolver) {
@@ -255,8 +256,8 @@ impl Attempt {
         self.rendezvous.tick();
         for _ in 0..64 {
             let Some(found) = self.rendezvous.next_event() else { break };
-            if let Some(node) = found.address {
-                self.count(now, found.kind, found.target.as_ref().map(|id| id.as_bytes()), node, !found.values.is_empty());
+            if found.kind == event_kind::PEERS && !found.values.is_empty() {
+                if let Some(at) = found.target.and_then(|id| self.ids.iter().position(|known| known == id.as_bytes())) { self.watch.values(at); }
             }
             match (found.kind, found.address) {
                 (event_kind::TOKEN | event_kind::ANNOUNCE_ACK, Some(_)) => self.session.node_answered(now),
@@ -273,7 +274,7 @@ impl Attempt {
         let step = self.session.tick(&mut Wire(&mut self.rendezvous, &self.ids), now);
         let counts = self.session.counts();
         let elapsed = now.saturating_sub(self.started);
-        let tail = Tail(self.watch.tallied(now));
+        let tail = self.tally(now);
         P2P.tally(tail.0);
         match step {
             Step::Running(phase) => {

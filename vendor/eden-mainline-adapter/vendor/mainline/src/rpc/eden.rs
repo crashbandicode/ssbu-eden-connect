@@ -3,6 +3,7 @@ use crate::common::{
     PutRequestSpecific, RequestSpecific, RequestTypeSpecific, ResponseSpecific,
 };
 use crate::{Id, Node};
+use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddrV4;
 use std::time::Instant;
@@ -12,6 +13,7 @@ use super::{config::Config, GetRequestSpecific, Rpc};
 /// Transport owned by the caller's room loop.
 pub struct EdenRpc {
     rpc: Rpc,
+    traversal_refusals: u32,
 }
 
 /// One accepted datagram from the directly owned socket.
@@ -127,7 +129,7 @@ impl EdenRpc {
         let socket = super::KrpcSocket::with_datagram(&config, socket)?;
         let mut rpc = Rpc::with_socket(config, socket, bootstrap);
         rpc.socket.enable_eden(lan)?;
-        Ok(Self { rpc })
+        Ok(Self { rpc, traversal_refusals: 0 })
     }
 
     /// Bootstrap addresses are supplied by the caller after DNS resolution.
@@ -139,7 +141,7 @@ impl EdenRpc {
             ..Default::default()
         })?;
         rpc.socket.enable_eden(lan)?;
-        Ok(Self { rpc })
+        Ok(Self { rpc, traversal_refusals: 0 })
     }
 
     /// Return the actual local UDP binding.
@@ -166,6 +168,46 @@ impl EdenRpc {
     /// Whether a GetPeers traversal for this target is still running.
     pub fn has_traversal(&self, target: Id) -> bool {
         self.rpc.iterative_queries.contains_key(&target)
+    }
+
+    /// Advance pending traversal sends once per caller tick, after draining replies.
+    ///
+    /// For each destination IP first-round visits get priority, and visits of
+    /// the same class are FIFO. A refused head stays queued and blocks later
+    /// visits to that IP until the next tick. Other IPs can still make progress.
+    pub fn advance_traversals(&mut self) {
+        let socket = &mut self.rpc.socket;
+        let queries = &mut self.rpc.iterative_queries;
+        let mut waiting = Vec::new();
+        for (&target, query) in queries.iter_mut() {
+            query.queue_closest(socket, false);
+            waiting.extend(query.eden_waiting().iter().copied().map(|visit| (target, visit)));
+        }
+        waiting.sort_unstable_by_key(|(_, visit)| (!visit.first_round, visit.order));
+        let mut blocked = HashSet::new();
+        for (target, visit) in waiting {
+            if blocked.contains(visit.address.ip()) {
+                continue;
+            }
+            if queries.get_mut(&target).is_some_and(|query| query.send_eden_visit(socket, visit)) {
+                self.traversal_refusals = self.traversal_refusals.saturating_add(1);
+                if socket.eden_global_limit() {
+                    break;
+                }
+                blocked.insert(*visit.address.ip());
+            }
+        }
+    }
+
+    /// Cumulative traversal dispatch attempts that returned WouldBlock.
+    pub fn traversal_refusals(&self) -> u32 {
+        self.traversal_refusals
+    }
+
+    /// Whether a pending or unanswered visit may still improve the current replicas.
+    pub fn traversal_settle_blocked(&self, target: Id, farthest: Id) -> bool {
+        self.rpc.iterative_queries.get(&target)
+            .is_some_and(|query| query.eden_settle_blocked(&self.rpc.socket, farthest))
     }
 
     /// Retire a traversal for the given target.

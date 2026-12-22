@@ -782,6 +782,22 @@ mod tests {
     }
 
     #[test]
+    fn the_main_id_is_registered_before_the_same_network_ids() {
+        // The adapter serves publications in the order they were registered, one a second.
+        let keys = keys();
+        let (host_lan, ..) = home();
+        let (mut host, mut dht) = (session(Role::Host, Some(host_lan)), Fake::default());
+        for now in [0, 30_000, 60_000] {
+            dht.searches.clear();
+            host.tick(&mut dht, now);
+            assert_eq!(dht.searches[0], (keys.id(Role::Host, false), Publish::Implied), "at {now}");
+            let words = dht.searches.iter().position(|(_, publish)| matches!(publish, Publish::Port(_)));
+            assert_eq!(words, Some(1), "the implied-port id first, then the words, at {now}");
+            assert_eq!(dht.searches.iter().filter(|(_, publish)| matches!(publish, Publish::Port(_))).count(), 3);
+        }
+    }
+
+    #[test]
     fn lan_words_are_published_masked_and_a_peer_endpoint_counts_only_from_our_egress_and_on_our_subnet() {
         let keys = keys();
         let (host_lan, guest_lan, host_at, _) = home();

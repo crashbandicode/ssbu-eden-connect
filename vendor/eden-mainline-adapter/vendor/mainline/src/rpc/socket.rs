@@ -46,6 +46,8 @@ pub struct KrpcSocket {
     eden_krpc_window: VecDeque<(Instant, std::net::Ipv4Addr)>,
     #[cfg(feature = "eden")]
     received_datagram: bool,
+    #[cfg(feature = "eden")]
+    eden_visit_order: u64,
 }
 
 // Keep DHT referrals on public unicast even when LAN discovery is enabled.
@@ -161,6 +163,8 @@ impl KrpcSocket {
             eden_krpc_window: VecDeque::new(),
             #[cfg(feature = "eden")]
             received_datagram: false,
+            #[cfg(feature = "eden")]
+            eden_visit_order: 0,
         }
     }
 
@@ -267,6 +271,25 @@ impl KrpcSocket {
         self.eden_lan = lan;
         self.eden = true;
         Ok(())
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn next_eden_visit(&mut self) -> u64 {
+        let order = self.eden_visit_order;
+        self.eden_visit_order += 1;
+        order
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn eden_inflight_destination(&self, tid: u32) -> Option<SocketAddrV4> {
+        self.inflight_requests.live(tid).map(|request| request.to)
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn eden_global_limit(&self) -> bool {
+        self.inflight_requests.len() >= 256
+            || (self.eden_krpc_window.len() >= EDEN_KRPC_PER_SECOND
+                && self.eden_krpc_window.front().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(1)))
     }
 
     #[cfg(feature = "eden")]
