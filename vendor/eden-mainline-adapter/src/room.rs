@@ -16,7 +16,8 @@ const MAX_INFLIGHT: usize = 8;
 const REPLICAS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(2);
 const TOKEN_AGE: Duration = Duration::from_secs(30);
-const LOOKUP_PERIOD: Duration = Duration::from_secs(2);
+const LOOKUP_RECOVERY: Duration = Duration::from_secs(2);
+const PEER_LOOKUP_COUNT: usize = 2;
 const FAST_LOOKUP_START: Duration = Duration::from_millis(500);
 const FAST_LOOKUP_BACKOFF_MAX: Duration = Duration::from_secs(2);
 const FAST_LOOKUP_WINDOW: Duration = Duration::from_secs(6);
@@ -30,7 +31,6 @@ const CREDIT: Duration = Duration::from_secs(1);
 const CAPACITY: Duration = Duration::from_secs(12);
 const EARLY_PUBLISH_CREDITS: u8 = 4;
 const SETTLED_PUBLISH_RESERVE: Duration = Duration::from_secs(8);
-const PUBLISH_SETTLE: Duration = Duration::from_millis(200);
 const RETRY_RESERVE: Duration = Duration::from_secs(4);
 
 pub const OBSERVED: u32 = 1;
@@ -85,6 +85,7 @@ struct Target {
     queried: Instant,
     fast: Option<FastLookup>,
     has_value: bool,
+    requested: bool,
     traversed: bool,
     publish: Option<Publication>,
     candidates: Vec<Candidate>,
@@ -92,40 +93,27 @@ struct Target {
 
 struct Publication {
     port: Option<u16>,
-    closest: [Option<SocketAddrV4>; REPLICAS],
-    rank_changed_at: Instant,
     traversal_completed: bool,
-    rank_blocked: bool,
+    rank_ready: bool,
+    close_ack: bool,
     early_spent: u8,
     acks: u32,
 }
 
 impl Publication {
-    fn new(port: Option<u16>, now: Instant) -> Self {
+    fn new(port: Option<u16>) -> Self {
         Self {
             port,
-            closest: [None; REPLICAS],
-            rank_changed_at: now,
             traversal_completed: false,
-            rank_blocked: false,
+            rank_ready: false,
+            close_ack: false,
             early_spent: 0,
             acks: 0,
         }
     }
 
-    fn update(&mut self, closest: [Option<SocketAddrV4>; REPLICAS], completed: bool, blocked: bool, now: Instant) {
-        if self.closest != closest || self.rank_blocked != blocked {
-            self.closest = closest;
-            self.rank_changed_at = now;
-        }
-        self.traversal_completed |= completed;
-        self.rank_blocked = blocked;
-    }
-
-    fn settled(&self, now: Instant) -> bool {
-        self.traversal_completed
-            || (!self.rank_blocked && self.closest[REPLICAS - 1].is_some()
-                && now.duration_since(self.rank_changed_at) >= PUBLISH_SETTLE)
+    fn settled(&self) -> bool {
+        self.traversal_completed || self.rank_ready
     }
 }
 
@@ -179,6 +167,7 @@ struct Pending {
 pub struct Room {
     rpc: EdenRpc,
     targets: Vec<Target>,
+    main: Option<(Id, u64)>,
     pending: HashMap<u32, Pending>,
     pub events: VecDeque<Event>,
     pub deferred: u32,
@@ -211,7 +200,7 @@ impl Room {
     fn from_rpc(rpc: EdenRpc, lan: bool) -> Self {
         let created = Instant::now();
         Self {
-            rpc, targets: Vec::new(), pending: HashMap::new(), events: VecDeque::new(),
+            rpc, targets: Vec::new(), main: None, pending: HashMap::new(), events: VecDeque::new(),
             deferred: 0, created, last_credit: created,
             fast_pending: HashMap::new(),
             fast_window: VecDeque::new(),
@@ -225,12 +214,6 @@ impl Room {
     pub fn bootstrap(&mut self, seeds: &[SocketAddrV4]) {
         let seeds: Vec<_> = seeds.iter().copied().filter(|address| allowed_seed(*address, self.lan)).collect();
         self.rpc.add_bootstrap(&seeds);
-        for target in &mut self.targets {
-            if self.rpc.get_peers(target.id) {
-                target.queried = Instant::now();
-                target.traversed = true;
-            }
-        }
     }
 
     pub fn contacts(&self) -> Vec<SocketAddrV4> {
@@ -242,45 +225,117 @@ impl Room {
             if target.generation != generation {
                 self.pending.retain(|_, pending| pending.target != id);
                 self.events.retain(|event| event.target != Some(id));
-                target.generation = generation;
-                target.since = Instant::now();
-                target.fast = None;
-                target.has_value = false;
-                target.candidates.clear();
                 self.fast_pending.retain(|_, pending| pending.target != id);
                 self.rpc.cancel(id);
-                target.traversed = self.rpc.get_peers(id);
+                if self.main == Some((id, target.generation)) {
+                    self.main = None;
+                }
+                target.generation = generation;
+                target.since = Instant::now();
                 target.queried = target.since;
-                target.publish = target.publish.take().map(|state| Publication::new(state.port, target.since));
-            }
-            if publish.is_none() && target.fast.is_none() {
-                target.fast = Some(FastLookup::new(Instant::now()));
+                target.fast = None;
+                target.has_value = false;
+                target.traversed = false;
+                target.candidates.clear();
+                target.publish = target.publish.take().map(|state| Publication::new(state.port));
             }
             if let Some(port) = publish {
-                match &mut target.publish {
-                    Some(state) if state.port != port => {
-                        *state = Publication::new(port, Instant::now());
-                        target.candidates.clear();
-                        self.pending.retain(|_, pending| pending.target != id);
+                if target.publish.as_ref().is_some_and(|state| state.port != port) {
+                    target.candidates.clear();
+                    self.pending.retain(|_, pending| pending.target != id);
+                    target.traversed = false;
+                    self.rpc.cancel(id);
+                    if port.is_some() && self.main == Some((id, generation)) {
+                        self.main = None;
                     }
-                    Some(_) => {}
-                    None => target.publish = Some(Publication::new(port, Instant::now())),
+                    target.publish = None;
+                }
+                target.fast = None;
+                if target.publish.is_none() {
+                    target.publish = Some(Publication::new(port));
                 }
             }
-            return true;
+            if target.publish.is_none() && target.fast.is_none() {
+                target.fast = Some(FastLookup::new(Instant::now()));
+            }
+            target.requested = true;
+        } else {
+            if self.targets.len() == MAX_TARGETS {
+                return false;
+            }
+            let now = Instant::now();
+            self.targets.push(Target {
+                id, generation, since: now, queried: now,
+                fast: publish.is_none().then(|| FastLookup::new(now)), has_value: false,
+                requested: true, traversed: false, publish: publish.map(Publication::new),
+                candidates: Vec::new(),
+            });
         }
-        if self.targets.len() == MAX_TARGETS { return false; }
-        let now = Instant::now();
-        let traversed = self.rpc.get_peers(id);
-        self.targets.push(Target {
-            id, generation, since: now, queried: now, fast: publish.is_none().then(|| FastLookup::new(now)),
-            has_value: false, traversed, publish: publish.map(|port| Publication::new(port, now)),
-            candidates: Vec::new(),
-        });
+        if publish == Some(None) {
+            self.main = Some((id, generation));
+        }
         true
     }
 
+    fn main_index(&self) -> Option<usize> {
+        self.main.and_then(|(id, generation)| self.targets.iter()
+            .position(|target| target.id == id && target.generation == generation))
+    }
+
+    fn waiting_for_close_ack(&self) -> Option<usize> {
+        self.main_index().filter(|&index| {
+            self.targets[index].publish.as_ref().is_some_and(|publication| !publication.close_ack)
+        })
+    }
+
+    fn optional_targets(&self, main_index: usize) -> Vec<Id> {
+        // The callers register the peer's normal and symmetric IDs first.
+        // Additional lookup-only IDs and all other publications are auxiliary.
+        let mut peer_lookups = 0;
+        self.targets.iter().enumerate().filter_map(|(index, target)| {
+            if index == main_index { return None; }
+            if target.publish.is_some() { return Some(target.id); }
+            peer_lookups += 1;
+            (peer_lookups > PEER_LOOKUP_COUNT).then_some(target.id)
+        }).collect()
+    }
+
+    fn start_traversals(&mut self, now: Instant, paused: &[Id], main_first_pass: Option<Id>) {
+        for target in &mut self.targets {
+            if paused.contains(&target.id) {
+                continue;
+            }
+            let initial = !target.traversed;
+            let missing = if let Some(publication) = &target.publish {
+                let published = target.candidates.iter().any(|candidate|
+                    candidate.ack.is_some_and(|ack| now.duration_since(ack) < TOKEN_AGE));
+                // A repeated implied publication can also be a caller's search on the same ID.
+                !published || (publication.port.is_none() && target.requested && !target.has_value)
+            } else {
+                !target.has_value
+            };
+            let recovery = missing && now.duration_since(target.queried) >= LOOKUP_RECOVERY
+                && main_first_pass.is_none_or(|id| id == target.id);
+            let refresh_publication = !missing && target.publish.is_some()
+                && now.duration_since(target.queried) >= TOKEN_AGE - TIMEOUT;
+            let requested_lookup = target.requested && target.publish.is_none() && target.has_value;
+            if (initial || recovery || refresh_publication || requested_lookup)
+                && self.rpc.get_peers(target.id)
+            {
+                target.requested = false;
+                target.queried = now;
+                target.traversed = true;
+                if initial && target.publish.is_none() {
+                    target.fast = Some(FastLookup::new(now));
+                }
+            }
+        }
+    }
+
     pub fn cancel(&mut self, generation: u64) {
+        if self.main.is_some_and(|(_, main_generation)| main_generation == generation) {
+            self.main = None;
+        }
         self.targets.retain(|target| {
             if target.generation == generation {
                 self.rpc.cancel(target.id);
@@ -346,11 +401,18 @@ impl Room {
             if !received { break; }
         }
         self.publish();
-        self.rpc.advance_traversals();
-        self.lookup_more(Instant::now());
+        let waiting = self.waiting_for_close_ack();
+        let paused = waiting.map_or_else(Vec::new, |index| self.optional_targets(index));
+        let main = waiting.map(|index| self.targets[index].id);
+        let main_first_pass = waiting.filter(|&index| self.targets[index].publish.as_ref()
+            .is_some_and(|publication| !publication.traversal_completed)).map(|index| self.targets[index].id);
+        let now = Instant::now();
+        self.start_traversals(now, &paused, main_first_pass);
+        self.rpc.advance_traversals(main, &paused);
+        self.lookup_more(now, &paused, main_first_pass.is_some());
     }
 
-    fn lookup_more(&mut self, now: Instant) -> usize {
+    fn lookup_more(&mut self, now: Instant, paused: &[Id], main_first_pass: bool) -> usize {
         while self.fast_window.front().is_some_and(|sent_at| now.duration_since(*sent_at) >= Duration::from_secs(1)) {
             self.fast_window.pop_front();
         }
@@ -367,9 +429,13 @@ impl Room {
             false
         });
 
+        if main_first_pass {
+            return 0;
+        }
         let mut fast_slots = MAX_FAST_LOOKUPS;
         let mut sent = 0;
         for target in &mut self.targets {
+            if paused.contains(&target.id) { continue; }
             if let Some(fast) = &mut target.fast {
                 let accelerated = !target.has_value && fast_slots > 0 && self.fast_remaining > 0 && fast.active(now);
                 if accelerated {
@@ -410,11 +476,6 @@ impl Room {
                 }
             }
 
-            if now.duration_since(target.queried) >= LOOKUP_PERIOD && self.rpc.get_peers(target.id)
-            {
-                target.queried = now;
-                target.traversed = true;
-            }
         }
         sent
     }
@@ -500,26 +561,22 @@ impl Room {
         self.last_credit = now;
         self.pending.retain(|_, p| p.expires > now);
         for target in self.targets.iter_mut().filter(|target| target.publish.is_some()) {
-            let (closest, farthest) = {
-                let mut ranked = target.ranked(now);
-                let mut farthest = target.id;
-                let closest = std::array::from_fn(|_| ranked.next().map(|(_, candidate)| {
-                    farthest = candidate.id;
-                    candidate.address
-                }));
-                (closest, farthest)
-            };
+            let rank_ready = target.ranked(now).filter(|(_, candidate)| candidate.has_token(now))
+                .nth(REPLICAS - 1).is_some_and(|(_, candidate)| {
+                    !self.rpc.traversal_settle_blocked(target.id, candidate.id)
+                });
+            let close_ack = target.ranked(now).any(|(_, candidate)| {
+                candidate.ack.is_some_and(|ack| now.duration_since(ack) < TOKEN_AGE)
+                    && self.rpc.traversal_knows_close(target.id, candidate.id, REPLICAS)
+            });
+            let complete = target.traversed && !self.rpc.has_traversal(target.id);
             if let Some(publication) = &mut target.publish {
-                let complete = target.traversed && !self.rpc.has_traversal(target.id);
-                let blocked = self.rpc.traversal_settle_blocked(target.id, farthest);
-                publication.update(closest, complete, blocked, now);
+                publication.traversal_completed |= complete;
+                publication.rank_ready = rank_ready;
+                publication.close_ack |= close_ack;
             }
         }
-        // The rendezvous endpoint uses implied-port; explicit ports carry LAN words.
-        // The newest implied publication takes over if NAT classification changes.
-        let main = self.targets.iter().rposition(|target| {
-            target.publish.as_ref().is_some_and(|publication| publication.port.is_none())
-        });
+        let main = self.main_index();
         let mut paced = Vec::new();
         while self.pending.len() < MAX_INFLIGHT && self.credit >= CREDIT {
             let mut best = None;
@@ -527,7 +584,7 @@ impl Room {
                 let Some(publication) = &target.publish else { continue; };
                 if let Some(main_index) = main.filter(|index| *index != target_index) {
                     let main_target = &self.targets[main_index];
-                    if main_target.publish.as_ref().is_some_and(|main| !main.settled(now)) {
+                    if main_target.publish.as_ref().is_some_and(|main| !main.close_ack) {
                         continue;
                     }
                     // Keep credit for ranked main replicas whose send is still queued.
@@ -542,7 +599,7 @@ impl Room {
                         continue;
                     }
                 }
-                if !publication.settled(now) && (publication.early_spent >= EARLY_PUBLISH_CREDITS
+                if !publication.settled() && (publication.early_spent >= EARLY_PUBLISH_CREDITS
                     || self.credit < SETTLED_PUBLISH_RESERVE + CREDIT)
                 {
                     continue;
@@ -582,7 +639,7 @@ impl Room {
                 continue;
             }
             self.credit -= CREDIT;
-            if !publication.settled(now) {
+            if !publication.settled() {
                 publication.early_spent += 1;
             }
             if refresh {
@@ -618,6 +675,10 @@ impl Room {
 impl Candidate {
     fn recent(&self, now: Instant) -> bool {
         now.duration_since(self.responded_at) < TOKEN_AGE
+    }
+
+    fn has_token(&self, now: Instant) -> bool {
+        !self.token.is_empty() && self.token_at.is_some_and(|at| now.duration_since(at) < TOKEN_AGE)
     }
 }
 
@@ -932,6 +993,121 @@ mod tests {
         }
     }
 
+    fn query_transaction(packet: &[u8]) -> u32 {
+        let marker = b"1:t4:";
+        let offset = packet.windows(marker.len()).position(|bytes| bytes == marker)
+            .expect("transaction marker") + marker.len();
+        u32::from_be_bytes(packet[offset..offset + 4].try_into().expect("transaction bytes"))
+    }
+
+    fn referrals(packet: &[u8], issuer: Id, nodes: &[(Id, SocketAddrV4)]) -> Vec<u8> {
+        let mut bytes = b"d1:rd2:id20:".to_vec();
+        bytes.extend(issuer.as_bytes());
+        bytes.extend(format!("5:nodes{}:", nodes.len() * 26).as_bytes());
+        for (id, address) in nodes {
+            bytes.extend(id.as_bytes());
+            bytes.extend(compact(*address));
+        }
+        bytes.extend(b"5:token1:xe1:t4:");
+        bytes.extend(query_transaction(packet).to_be_bytes());
+        bytes.extend(b"1:y1:re");
+        bytes
+    }
+
+    fn sent_get(packet: &[u8], target: Id) -> bool {
+        packet.windows(b"1:q9:get_peers".len()).any(|bytes| bytes == b"1:q9:get_peers")
+            && packet.windows(20).any(|bytes| bytes == target.as_bytes())
+    }
+
+    #[test]
+    fn main_learned_visit_gets_one_turn_before_older_work_on_the_same_ip() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
+        let shared = Ipv4Addr::new(127, 1, 0, 2);
+        let old_node = SocketAddrV4::new(shared, 2);
+        let close_nodes = [
+            (Id::from([1; 20]), SocketAddrV4::new(shared, 3)),
+            (Id::from([2; 20]), SocketAddrV4::new(shared, 4)),
+        ];
+        let blocked = Arc::new(AtomicBool::new(true));
+        let receive = DatagramQueue::default();
+        let sent = DatagramQueue::default();
+        let mut room = Room::with_datagram(ContendedSocket {
+            receive: receive.clone(), sent: sent.clone(), blocked: blocked.clone(), busy_ip: shared,
+        }, &[seed], true).expect("fixture transport");
+        let main = Id::from([0; 20]);
+        let peer = Id::from([3; 20]);
+        assert!(room.start(peer, 1, None));
+        assert!(room.start(main, 1, Some(None)));
+        room.tick();
+        let initial: Vec<_> = sent.lock().unwrap().drain(..).collect();
+        let peer_get = initial.iter().find(|(_, packet)| sent_get(packet, peer)).expect("peer seed query");
+        let main_get = initial.iter().find(|(_, packet)| sent_get(packet, main)).expect("main seed query");
+        receive.lock().unwrap().push_back((seed, referrals(&peer_get.1, Id::from([6; 20]),
+            &[(Id::from([5; 20]), old_node)])));
+        room.tick();
+        assert!(sent.lock().unwrap().is_empty());
+        receive.lock().unwrap().push_back((seed, referrals(&main_get.1, Id::from([6; 20]), &close_nodes)));
+
+        blocked.store(false, Ordering::Relaxed);
+        room.tick();
+        let ranked_sends: Vec<_> = sent.lock().unwrap().iter().filter(|(address, _)| *address.ip() == shared)
+            .map(|(address, _)| *address).collect();
+        assert_eq!(ranked_sends, [close_nodes[0].1, old_node, close_nodes[1].1]);
+    }
+
+    #[test]
+    fn optional_lan_work_starts_in_the_poll_that_matches_the_first_close_ack() {
+        let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
+        let receive = DatagramQueue::default();
+        let sent = DatagramQueue::default();
+        let mut room = Room::with_datagram(ContendedSocket {
+            receive: receive.clone(), sent: sent.clone(),
+            blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)), busy_ip: *seed.ip(),
+        }, &[seed], true).expect("fixture transport");
+        let [main, lan_publish, peer_a, peer_b, lan_lookup] = [0, 40, 41, 42, 43].map(|label| Id::from([label; 20]));
+        assert!(room.start(main, 1, Some(None)));
+        assert!(room.start(lan_publish, 1, Some(Some(5))));
+        for id in [peer_a, peer_b, lan_lookup] {
+            assert!(room.start(id, 1, None));
+        }
+        room.tick();
+        let initial: Vec<_> = sent.lock().unwrap().drain(..).collect();
+        let initial_keys = [main, peer_a, peer_b].map(|id|
+            initial.iter().find(|(_, packet)| sent_get(packet, id)).expect("initial foreground query"));
+        assert_eq!(initial.len(), initial_keys.len(), "no optional queries before the main token");
+
+        let closer: Vec<_> = (1..=8).map(|label|
+            (Id::from([label; 20]), SocketAddrV4::new(Ipv4Addr::new(127, 1, 0, label), 2))).collect();
+        let far_issuer = Id::from([25; 20]);
+        receive.lock().unwrap().push_back((seed, referrals(&initial_keys[0].1, far_issuer, &closer)));
+        room.tick();
+        let requests: Vec<_> = sent.lock().unwrap().drain(..).collect();
+        let far_announce = requests.iter().find(|(address, _)| *address == seed).expect("far announce");
+        let (close_issuer, close_address) = closer[0];
+        let close_get = requests.iter().find(|(address, packet)| *address == close_address && sent_get(packet, main))
+            .expect("first ranked traversal query");
+        receive.lock().unwrap().push_back((seed, response(query_transaction(&far_announce.1), far_issuer, seed, None)));
+        room.tick();
+        assert!(!room.rpc.has_traversal(lan_publish));
+        assert!(!room.rpc.has_traversal(lan_lookup));
+        assert_eq!(room.publication_stats(main, 1).acks, 1, "far ACK still counts as a publication");
+
+        receive.lock().unwrap().push_back((close_address, referrals(&close_get.1, close_issuer, &[])));
+        room.tick();
+        let close_announce = sent.lock().unwrap().drain(..).find(|(address, packet)| {
+            *address == close_address && !sent_get(packet, main)
+        }).expect("close announce before admitting optional work");
+        assert!(!room.rpc.has_traversal(lan_publish));
+        receive.lock().unwrap().push_back((close_address, response(
+            query_transaction(&close_announce.1), close_issuer, seed, None)));
+        room.tick();
+        assert!(room.rpc.has_traversal(lan_publish));
+        assert!(room.rpc.has_traversal(lan_lookup));
+        assert_eq!(room.publication_stats(main, 1).acks, 2);
+    }
+
     #[test]
     fn main_publication_uses_early_credit_before_a_ready_lan_word_and_counts_acks() {
         let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
@@ -1006,6 +1182,30 @@ mod tests {
     }
 
     #[test]
+    fn repeated_implied_publish_still_recovers_a_missing_value() {
+        let seed = private_fixture_receiver(1);
+        let address = loopback_address(&seed);
+        let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        let mut room = Room::new(bind, &[address], true).expect("loopback transport");
+        let id = Id::from([0; 20]);
+        assert!(room.start(id, 1, Some(None)));
+        let now = Instant::now();
+        let target = &mut room.targets[0];
+        target.traversed = true;
+        target.queried = now - LOOKUP_RECOVERY;
+        target.requested = false;
+        target.record(address, Id::from([1; 20]), Some(vec![1]), now, true);
+        target.candidates[0].ack = Some(now);
+        target.publish.as_mut().unwrap().close_ack = true;
+
+        room.start_traversals(now, &[], None);
+        assert!(!room.rpc.has_traversal(id), "no periodic retry of a current publication");
+        assert!(room.start(id, 1, Some(None)));
+        room.start_traversals(Instant::now(), &[], None);
+        assert!(room.rpc.has_traversal(id), "an explicit repeat still looks for a missing value");
+    }
+
+    #[test]
     fn directed_lookup_caps_rounds_targets_and_session_and_stops_after_value() {
         let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
         let mut room = Room::new(bind, &[], true).expect("loopback transport");
@@ -1022,9 +1222,9 @@ mod tests {
                 state.record(loopback_address(listener), Id::from([index as u8 + 16; 20]), None, now, true);
             }
         }
-        assert_eq!(room.lookup_more(now), 24);
+        assert_eq!(room.lookup_more(now, &[], false), 24);
         assert_eq!(room.fast_remaining, FAST_QUERIES_PER_SESSION - 24);
-        assert_eq!(room.lookup_more(Instant::now()), 0);
+        assert_eq!(room.lookup_more(Instant::now(), &[], false), 0);
         let (transaction, pending) = room.fast_pending.iter()
             .find(|(_, pending)| pending.target == Id::from([0; 20])).expect("fast request");
         let address = pending.address;
@@ -1035,14 +1235,14 @@ mod tests {
         });
         assert!(room.targets[0].has_value);
         assert_eq!(room.events.back().map(|event| event.kind), Some(PEERS));
-        assert_eq!(room.lookup_more(Instant::now()), 0, "a replacement target cannot exceed the rolling cap");
+        assert_eq!(room.lookup_more(Instant::now(), &[], false), 0, "a replacement target cannot exceed the rolling cap");
 
         room.fast_window.clear();
         room.fast_remaining = 1;
         room.cancel(1);
         room.cancel(2);
         room.targets[1].fast = Some(FastLookup::new(Instant::now() - FAST_LOOKUP_START));
-        assert_eq!(room.lookup_more(Instant::now()), 1);
+        assert_eq!(room.lookup_more(Instant::now(), &[], false), 1);
         assert_eq!(room.fast_remaining, 0);
         room.cancel(3);
         assert!(room.start(Id::from([7; 20]), 4, None));
@@ -1078,7 +1278,7 @@ mod tests {
             room.fast_pending.insert(1, FastPending {
                 address: no_reply, target, generation: 1, issuer, expires: now,
             });
-            room.lookup_more(now);
+            room.lookup_more(now, &[], false);
             assert_eq!(room.targets[0].fast.as_ref().unwrap().misses[&no_reply], expected);
         }
         room.fast_pending.insert(2, FastPending {
@@ -1101,7 +1301,7 @@ mod tests {
         let id = Id::from([0; 20]);
         assert!(room.start(id, 1, Some(None)));
         let listeners: Vec<_> = (1..=17).map(private_fixture_receiver).collect();
-        for (index, listener) in listeners.iter().enumerate().skip(8) {
+        for (index, listener) in listeners.iter().enumerate().skip(8).take(REPLICAS - 1) {
             room.targets[0].record(loopback_address(listener), Id::from([index as u8 + 1; 20]),
                 Some(vec![1]), Instant::now(), true);
         }
@@ -1117,23 +1317,19 @@ mod tests {
             room.targets[0].record(loopback_address(listener), Id::from([index as u8 + 1; 20]),
                 Some(vec![1]), Instant::now(), true);
         }
-        room.targets[0].publish.as_mut().unwrap().rank_changed_at = Instant::now() - PUBLISH_SETTLE;
         room.publish();
-        assert!(room.pending.is_empty(), "closer arrivals restart the settle window");
-        room.targets[0].publish.as_mut().unwrap().rank_changed_at = Instant::now() - PUBLISH_SETTLE;
-        room.publish();
+        assert!(room.targets[0].publish.as_ref().unwrap().rank_ready,
+            "eight eligible ranked replies release the reserve on this pass");
         assert_eq!(room.pending.len(), 8);
         assert!(room.pending.values().all(|pending| pending.issuer.as_bytes()[0] <= 8));
     }
 
     #[test]
     fn traversal_completion_unblocks_unsettled_publication() {
-        let now = Instant::now();
-        let mut publication = Publication::new(None, now);
-        publication.update([None; REPLICAS], false, false, now);
-        assert!(!publication.settled(now + PUBLISH_SETTLE));
-        publication.update([None; REPLICAS], true, false, now);
-        assert!(publication.settled(now));
+        let mut publication = Publication::new(None);
+        assert!(!publication.settled());
+        publication.traversal_completed = true;
+        assert!(publication.settled());
     }
 
     #[test]
@@ -1143,6 +1339,7 @@ mod tests {
         let mut room = Room::new(bind, &[loopback_address(&silent)], true).expect("loopback transport");
         let id = Id::from([0; 20]);
         assert!(room.start(id, 1, Some(None)));
+        room.start_traversals(Instant::now(), &[], Some(id));
         let listeners: Vec<_> = (1..=8).map(private_fixture_receiver).collect();
         for (index, listener) in listeners.iter().enumerate() {
             room.targets[0].record(loopback_address(listener), Id::from([index as u8 + 1; 20]),
@@ -1150,8 +1347,7 @@ mod tests {
         }
         room.publish();
         let state = room.targets[0].publish.as_mut().unwrap();
-        state.rank_changed_at = Instant::now() - PUBLISH_SETTLE;
-        assert!(!state.settled(Instant::now()));
+        assert!(!state.settled());
         room.publish();
         assert!(room.rpc.has_traversal(id));
         assert_eq!(room.pending.len(), 4);

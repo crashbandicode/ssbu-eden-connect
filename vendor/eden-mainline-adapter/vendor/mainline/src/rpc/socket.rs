@@ -286,6 +286,21 @@ impl KrpcSocket {
     }
 
     #[cfg(feature = "eden")]
+    pub(super) fn eden_rate_ready_at(&self, address: SocketAddrV4, now: Instant) -> Option<Instant> {
+        let window = Duration::from_secs(1);
+        let mut live = self.eden_krpc_window.iter()
+            .skip_while(|(sent, _)| now.duration_since(*sent) >= window);
+        if live.clone().count() >= EDEN_KRPC_PER_SECOND {
+            live.next().map(|(sent, _)| *sent + window)
+        } else {
+            let mut destination = live.filter(|(_, ip)| *ip == *address.ip());
+            destination.next().and_then(|(sent, _)| {
+                (destination.count() + 1 >= EDEN_KRPC_PER_IP_SECOND).then_some(*sent + window)
+            })
+        }
+    }
+
+    #[cfg(feature = "eden")]
     pub(super) fn eden_global_limit(&self) -> bool {
         self.inflight_requests.len() >= 256
             || (self.eden_krpc_window.len() >= EDEN_KRPC_PER_SECOND

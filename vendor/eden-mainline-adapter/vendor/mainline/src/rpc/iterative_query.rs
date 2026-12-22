@@ -18,6 +18,13 @@ pub(super) struct EdenVisit {
     seed: bool,
 }
 
+#[cfg(feature = "eden")]
+pub(super) enum EdenDispatch {
+    Deferred,
+    Sent,
+    Rejected,
+}
+
 use tracing::{debug, trace};
 
 use super::{socket::KrpcSocket, ClosestNodes};
@@ -283,6 +290,11 @@ impl IterativeQuery {
     }
 
     #[cfg(feature = "eden")]
+    pub(super) fn eden_is_ranked(&self, address: SocketAddrV4) -> bool {
+        self.closest_candidates().any(|candidate| candidate == address)
+    }
+
+    #[cfg(feature = "eden")]
     fn eden_has_pending(&self) -> bool {
         !self.waiting.is_empty() || self.closest_candidates().any(|address| !self.visited.contains(&address))
     }
@@ -290,22 +302,24 @@ impl IterativeQuery {
     #[cfg(feature = "eden")]
     pub(super) fn eden_settle_blocked(&self, socket: &KrpcSocket, farthest: Id) -> bool {
         let cutoff = farthest.xor(&self.target());
-        self.eden_has_pending() || self.inflight_requests.iter().any(|tid| {
-            socket.eden_inflight_destination(*tid).is_some_and(|address| {
-                // A seed with an unknown ID can still supply a closer reply.
-                self.closest.nodes().iter().find(|node| node.address() == address)
-                    .is_none_or(|node| node.id().xor(&self.target()) <= cutoff)
+        let could_improve = |address| {
+            // An unknown seed can still return an improving responder.
+            self.closest.nodes().iter().find(|node| node.address() == address)
+                .is_none_or(|node| node.id().xor(&self.target()) <= cutoff)
+        };
+        self.waiting.iter().any(|visit| could_improve(visit.address))
+            || self.closest_candidates().any(|address| !self.visited.contains(&address) && could_improve(address))
+            || self.inflight_requests.iter().any(|tid| {
+                socket.eden_inflight_destination(*tid).is_some_and(could_improve)
             })
-        })
     }
 
-    // True when the request was refused temporarily. The queue and visited set
-    // are unchanged until it sends or fails permanently.
+    // The queue and visited set are unchanged until a send succeeds or fails permanently.
     #[cfg(feature = "eden")]
-    pub(super) fn send_eden_visit(&mut self, socket: &mut KrpcSocket, visit: EdenVisit) -> bool {
+    pub(super) fn send_eden_visit(&mut self, socket: &mut KrpcSocket, visit: EdenVisit) -> EdenDispatch {
         let (tid, result) = socket.try_request(visit.address, self.request.clone());
         if result.as_ref().is_err_and(|error| error.kind() == ErrorKind::WouldBlock) {
-            return true;
+            return EdenDispatch::Deferred;
         }
 
         self.waiting.retain(|queued| queued.order != visit.order);
@@ -313,8 +327,10 @@ impl IterativeQuery {
         if result.is_ok() {
             self.inflight_requests.push(tid);
             self.query_requests.push(tid);
+            EdenDispatch::Sent
+        } else {
+            EdenDispatch::Rejected
         }
-        false
     }
 
     /// Return true if a response (by transaction_id) is expected by this query.

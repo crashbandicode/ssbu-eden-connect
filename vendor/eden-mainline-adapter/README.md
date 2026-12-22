@@ -87,3 +87,11 @@ scheduled reply delay. The close replicas share destination IPs with the seeds.
 Run it with `cargo run --locked --offline --example r608_nine_targets`. Its
 stdout contains only timings, event counts and refusal counts.
 
+
+## R611 startup scheduling
+
+The implied-port publication selected by the most recent announce is the main publication. Register the peer’s two ordinary lookup ids before any LAN-word lookup ids. This is the existing ordering in Eden and SSC. Additional lookups and other publications wait for a matched ACK from a close main issuer. Lookup-only sessions can start without a main publication. The initial foreground lookup can proceed before the main ACK. Its no-value recovery traffic waits until the main's first traversal completes or its close ACK arrives.
+
+The first learned main visit at a destination can advance once per rolling one-second window. First-round/FIFO ordering serves the rest. An address with a full destination window is eligible again on the first caller tick on or after its earliest accepted send expires. A real traversal completion or eight eligible ranked responders with no unresolved improving visit releases the announce reserve. There is no quiet-period hold. The two-second period starts a recovery traversal only while no value or current publication is known. The wire and announce budgets are unchanged.
+
+The room, Rust and C caller interfaces are the same as bundle 06 and Switch 03. Publication and refusal counters keep their existing meanings. Reservation of a rate-blocked visit avoids counting duplicate attempts before the same budget slot opens.

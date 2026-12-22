@@ -3,10 +3,10 @@ use crate::common::{
     PutRequestSpecific, RequestSpecific, RequestTypeSpecific, ResponseSpecific,
 };
 use crate::{Id, Node};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::SocketAddrV4;
-use std::time::Instant;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::time::{Duration, Instant};
 
 use super::{config::Config, GetRequestSpecific, Rpc};
 
@@ -14,6 +14,8 @@ use super::{config::Config, GetRequestSpecific, Rpc};
 pub struct EdenRpc {
     rpc: Rpc,
     traversal_refusals: u32,
+    rate_ready: HashMap<Ipv4Addr, Instant>,
+    last_priority: HashMap<Ipv4Addr, Instant>,
 }
 
 /// One accepted datagram from the directly owned socket.
@@ -129,7 +131,9 @@ impl EdenRpc {
         let socket = super::KrpcSocket::with_datagram(&config, socket)?;
         let mut rpc = Rpc::with_socket(config, socket, bootstrap);
         rpc.socket.enable_eden(lan)?;
-        Ok(Self { rpc, traversal_refusals: 0 })
+        Ok(Self {
+            rpc, traversal_refusals: 0, rate_ready: HashMap::new(), last_priority: HashMap::new(),
+        })
     }
 
     /// Bootstrap addresses are supplied by the caller after DNS resolution.
@@ -141,7 +145,9 @@ impl EdenRpc {
             ..Default::default()
         })?;
         rpc.socket.enable_eden(lan)?;
-        Ok(Self { rpc, traversal_refusals: 0 })
+        Ok(Self {
+            rpc, traversal_refusals: 0, rate_ready: HashMap::new(), last_priority: HashMap::new(),
+        })
     }
 
     /// Return the actual local UDP binding.
@@ -170,31 +176,56 @@ impl EdenRpc {
         self.rpc.iterative_queries.contains_key(&target)
     }
 
-    /// Advance pending traversal sends once per caller tick, after draining replies.
-    ///
-    /// For each destination IP first-round visits get priority, and visits of
-    /// the same class are FIFO. A refused head stays queued and blocks later
-    /// visits to that IP until the next tick. Other IPs can still make progress.
-    pub fn advance_traversals(&mut self) {
+    /// Advance eligible traversal work after draining replies. A startup main
+    /// visit learned from a real reply can overtake once per destination window.
+    /// Everything else uses first-round priority and FIFO within each class.
+    pub fn advance_traversals(&mut self, main: Option<Id>, paused: &[Id]) {
         let socket = &mut self.rpc.socket;
         let queries = &mut self.rpc.iterative_queries;
+        let now = Instant::now();
+        let window = Duration::from_secs(1);
+        self.rate_ready.retain(|_, ready| *ready > now);
+        self.last_priority.retain(|_, sent| now.duration_since(*sent) < window);
+
         let mut waiting = Vec::new();
+        let mut priority = HashMap::new();
         for (&target, query) in queries.iter_mut() {
+            if paused.contains(&target) { continue; }
             query.queue_closest(socket, false);
-            waiting.extend(query.eden_waiting().iter().copied().map(|visit| (target, visit)));
+            for &visit in query.eden_waiting() {
+                if Some(target) == main && !visit.first_round
+                    && !self.last_priority.contains_key(visit.address.ip())
+                    && query.eden_is_ranked(visit.address)
+                {
+                    priority.entry(*visit.address.ip()).or_insert(visit.order);
+                }
+                waiting.push((target, visit));
+            }
         }
-        waiting.sort_unstable_by_key(|(_, visit)| (!visit.first_round, visit.order));
+        let preferred = |visit: &super::iterative_query::EdenVisit| {
+            priority.get(visit.address.ip()) == Some(&visit.order)
+        };
+        waiting.sort_unstable_by_key(|(_, visit)| (!preferred(visit), !visit.first_round, visit.order));
         let mut blocked = HashSet::new();
         for (target, visit) in waiting {
-            if blocked.contains(visit.address.ip()) {
+            let ip = *visit.address.ip();
+            if blocked.contains(&ip) || self.rate_ready.contains_key(&ip) {
                 continue;
             }
-            if queries.get_mut(&target).is_some_and(|query| query.send_eden_visit(socket, visit)) {
-                self.traversal_refusals = self.traversal_refusals.saturating_add(1);
-                if socket.eden_global_limit() {
-                    break;
+            let Some(query) = queries.get_mut(&target) else { continue; };
+            match query.send_eden_visit(socket, visit) {
+                super::iterative_query::EdenDispatch::Deferred => {
+                    self.traversal_refusals = self.traversal_refusals.saturating_add(1);
+                    if socket.eden_global_limit() { break; }
+                    if let Some(ready) = socket.eden_rate_ready_at(visit.address, Instant::now()) {
+                        self.rate_ready.insert(ip, ready);
+                    }
+                    blocked.insert(ip);
                 }
-                blocked.insert(*visit.address.ip());
+                super::iterative_query::EdenDispatch::Sent if preferred(&visit) => {
+                    self.last_priority.insert(ip, Instant::now());
+                }
+                _ => {}
             }
         }
     }
@@ -208,6 +239,14 @@ impl EdenRpc {
     pub fn traversal_settle_blocked(&self, target: Id, farthest: Id) -> bool {
         self.rpc.iterative_queries.get(&target)
             .is_some_and(|query| query.eden_settle_blocked(&self.rpc.socket, farthest))
+    }
+
+    /// A live traversal can recognize an acknowledged issuer from the rank of
+    /// its known referrals. After completion the room ranks actual responders.
+    pub fn traversal_knows_close(&self, target: Id, issuer: Id, replicas: usize) -> bool {
+        self.rpc.iterative_queries.get(&target).is_none_or(|query| {
+            query.closest().nodes().iter().take(replicas).any(|node| *node.id() == issuer)
+        })
     }
 
     /// Retire a traversal for the given target.
