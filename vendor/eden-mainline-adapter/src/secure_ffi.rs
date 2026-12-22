@@ -68,6 +68,7 @@ pub struct SecureHandoff {
 }
 
 struct Handle {
+    retired_marks: crate::secure::Marks,
     room: Option<Box<SecureRendezvous>>,
     replay: Option<ConfirmationReplay>,
     entropy: RandomFill,
@@ -135,6 +136,7 @@ pub unsafe extern "C" fn eden_room_v3_open(
         return INVALID;
     }
     catch_unwind(AssertUnwindSafe(|| {
+        let clock = crate::secure::clock::WorkerClock::new(now_ms);
         let mut random_fill = random(entropy, config.entropy_context);
         let side = if config.host == 1 {
             Side::Host
@@ -175,18 +177,19 @@ pub unsafe extern "C" fn eden_room_v3_open(
         let Ok(dht) = Room::new(config.bind.into(), &seed_list, lan.is_some()) else {
             return IO_ERROR;
         };
-        let Ok(room) = SecureRendezvous::new(
+        let Ok(room) = SecureRendezvous::new_timed(
             Rendezvous(dht),
             side,
             code,
             lan,
             utc_seconds,
-            now_ms,
+            clock,
             &mut random_fill,
         ) else {
             return IO_ERROR;
         };
         let handle = Box::new(Handle {
+            retired_marks: crate::secure::Marks::default(),
             room: Some(room),
             replay: None,
             entropy,
@@ -305,6 +308,25 @@ pub unsafe extern "C" fn eden_room_v3_local_state(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_next_mark(
+    handle: *mut c_void,
+    out: *mut crate::secure::StepMark,
+) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        let mark = match handle.room.as_mut() {
+            Some(room) => room.next_mark(),
+            None => handle.retired_marks.pop(),
+        };
+        let Some(mark) = mark else { return NO_RESULT; };
+        unsafe { out.write(mark) };
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_v3_take(handle: *mut c_void, out: *mut SecureHandoff) -> u32 {
     if out.is_null() {
         return INVALID;
@@ -327,9 +349,28 @@ pub unsafe extern "C" fn eden_room_v3_take(handle: *mut c_void, out: *mut Secure
             })
         };
         handle.replay = handoff.final_reply;
+        handle.retired_marks = std::mem::take(&mut room.marks);
         handle.room = None;
         OK
     })
+}
+
+/// Write the application password from a successful handoff.
+///
+/// # Safety
+/// Non-null arguments must point to a readable handoff and a writable 32-byte
+/// output buffer. The caller owns and must wipe both secret buffers after use.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_room_password(
+    handoff: *const SecureHandoff,
+    out: *mut [u8; 32],
+) -> u32 {
+    if handoff.is_null() || out.is_null() {
+        return INVALID;
+    }
+    let password = crate::secure::room_password(unsafe { &(*handoff).key });
+    unsafe { out.write(*password) };
+    OK
 }
 
 #[unsafe(no_mangle)]

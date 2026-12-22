@@ -124,3 +124,9 @@ retires its whole rendezvous after mutual confirmation or a terminal local
 state.
 
 [Wire, rotation and hour seam](../R633-ROTATING-CODE-DESIGN.md)
+
+### Product-clock marks
+
+Drain Rust `next_mark()` or C `eden_room_v3_next_mark` on the network worker after construction and each tick, including the terminal tick. Each record carries a step and elapsed milliseconds from `open` or `new`. If product acceptance precedes worker startup, add that local offset once. An overflow record invalidates the timing row. The caller measures actual presentation, room admission and the first gameplay frame on its own monotonic clock. The regular C poll result retains its existing layout.
+
+After a successful handoff, both callers use the adapter exporter for the room transport password. Rust uses `Authenticated::room_password()`. C uses `eden_room_v3_room_password` with the handoff and a 32-byte output buffer. Both return 32 lowercase ASCII hex bytes without a terminator. The key is the confirmed 32-byte session key. Keyed BLAKE2b with output size 16 hashes the one-byte label length 13 followed by the ASCII bytes of `room password`. Keep the inputs and result private and clear secret buffers after use.

@@ -25,6 +25,7 @@ pub struct Guest {
     until: u64,
     next_send: u64,
     sends: u8,
+    sent_any: bool,
     confirmation_sent: bool,
 }
 
@@ -57,12 +58,25 @@ impl Guest {
             until: now_ms.saturating_add(CONFIRM_MS),
             next_send: now_ms,
             sends: 0,
+            sent_any: false,
             confirmation_sent: false,
         })
     }
 
     pub fn peer(&self) -> SocketAddrV4 {
         self.peer
+    }
+
+    pub(super) fn sent_any(&self) -> bool {
+        self.sent_any
+    }
+
+    pub(super) fn sent_confirmation(&self) -> bool {
+        self.confirmation_sent
+    }
+
+    pub(super) fn waiting_for_challenge(&self) -> bool {
+        matches!(self.step, Step::Challenge)
     }
 
     pub fn awaiting_confirmation(&self) -> bool {
@@ -83,6 +97,7 @@ impl Guest {
     }
 
     pub fn note_sent(&mut self) {
+        self.sent_any = true;
         if self.awaiting_confirmation() {
             self.confirmation_sent = true;
         }

@@ -53,6 +53,11 @@ impl Authenticated {
     pub fn session_key(&self) -> &[u8; 32] {
         &self.key
     }
+
+    /// Shared Eden and SSC application password, as 32 lowercase ASCII bytes.
+    pub fn room_password(&self) -> Zeroizing<[u8; 32]> {
+        super::keys::room_password(&self.key)
+    }
 }
 
 /// Bounded recovery after the host socket has been handed to gameplay.
@@ -195,9 +200,22 @@ impl Host {
         &mut self,
         source: SocketAddrV4,
         bytes: &[u8],
+        invites: [Option<Invite<'_>>; 2],
+        now_ms: u64,
+        entropy: &mut impl Entropy,
+    ) -> Result<Option<Packet>, HandshakeError> {
+        self.receive_timed(source, bytes, invites, now_ms, entropy, || now_ms)
+    }
+
+    #[inline(never)]
+    pub(super) fn receive_timed(
+        &mut self,
+        source: SocketAddrV4,
+        bytes: &[u8],
         mut invites: [Option<Invite<'_>>; 2],
         now_ms: u64,
         entropy: &mut impl Entropy,
+        clock: impl FnOnce() -> u64,
     ) -> Result<Option<Packet>, HandshakeError> {
         let phase = self.tick(now_ms);
         let now = self.monotonic_ms;
@@ -241,7 +259,7 @@ impl Host {
                 Ok(Some(context.packet(Message::Challenge, &[])))
             }
             Message::GuestShare => self.share(id, frame.body, invites, now, entropy),
-            Message::GuestConfirm => self.finish(id, frame.body, invites, now),
+            Message::GuestConfirm => self.finish(id, frame.body, invites, now, clock),
             _ => Ok(None),
         }
     }
@@ -307,6 +325,7 @@ impl Host {
         confirmation: &[u8],
         invites: [Option<Invite<'_>>; 2],
         now: u64,
+        clock: impl FnOnce() -> u64,
     ) -> Result<Option<Packet>, HandshakeError> {
         let Some(index) = self.pending.iter().position(|row| row.id == id) else {
             return Ok(None);
@@ -318,7 +337,10 @@ impl Host {
             .context
             .packet(Message::HostConfirm, &pending.output.confirmation_mac);
         let key = confirm(pending.output, confirmation, invite.keys, id.context)?;
-        if !self.admission.fill(now) {
+        // Recheck the selected invite and room after confirmation work.
+        self.tick(now.max(clock()));
+        let now = self.monotonic_ms;
+        if now >= pending.deadline || now >= invite.until || !self.admission.fill(now) {
             return Ok(None);
         }
         self.pending.clear();

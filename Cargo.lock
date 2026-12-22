@@ -230,6 +230,7 @@ name = "eden-mainline-adapter"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "blake2",
  "hkdf",
  "hmac",
  "mainline",

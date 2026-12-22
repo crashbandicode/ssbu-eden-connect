@@ -5,6 +5,8 @@ use std::{
 };
 
 use super::{
+    clock::WorkerClock,
+    marks::{mark, Marks, StepMark},
     host::Invite,
     wire::{Context, Frame, Message, MAGIC, PREVIOUS},
     Authenticated, Availability, ConfirmationReplay, Entropy, EpochSecret, EpochWindow, Guest,
@@ -117,6 +119,7 @@ struct RegisteredEpoch {
 
 struct Prepared {
     code: RoomCode,
+    ack_marked: bool,
     serial: u64,
     epoch: RegisteredEpoch,
 }
@@ -134,6 +137,7 @@ struct Rotation {
     next_serial: u64,
     generation: u64,
     display_until: Option<u64>,
+    refresh_marked: bool,
     preview_wait_until: Option<u64>,
     depublished: bool,
     lan_words: bool,
@@ -193,13 +197,17 @@ pub struct SecureRendezvous {
     candidates: Vec<Candidate>,
     queued: VecDeque<(Route, u64)>,
     selected: Option<Route>,
+    pub(crate) marks: Marks,
     progress: Progress,
     handoff: Option<Handoff>,
     next_ready: u64,
+    clock: WorkerClock,
     started: u64,
     anchor_epoch: u64,
     tried_adjacent: bool,
-    tried_previous_slot: bool,
+    // One previous-slot fallback per route. Silent probes cannot spend the
+    // reserved opportunity for an exchange that actually sent confirmation.
+    previous_trials: [Option<Route>; CANDIDATES + 1],
     discovered: bool,
     monotonic: u64,
     incompatible_frames: u32,
@@ -216,12 +224,28 @@ impl SecureRendezvous {
         now_ms: u64,
         entropy: &mut impl Entropy,
     ) -> io::Result<Box<Self>> {
+        Self::new_timed(dht, side, code, lan, utc_seconds, WorkerClock::new(now_ms), entropy)
+    }
+
+    #[inline(never)]
+    pub(crate) fn new_timed(
+        dht: Rendezvous,
+        side: Side,
+        code: RoomCode,
+        lan: Option<LanConfig>,
+        utc_seconds: u64,
+        clock: WorkerClock,
+        entropy: &mut impl Entropy,
+    ) -> io::Result<Box<Self>> {
+        let now_ms = clock.base_ms();
         if utc_seconds == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let epoch = EpochWindow::at(utc_seconds).current;
         let mut workspace = Workspace::allocate()?;
+        let mut marks = Marks::new(now_ms)?;
         let current = workspace.derive(&code, epoch)?;
+        marks.push(mark::DERIVE, clock.now());
         let routes = Routes::new(&current, side, false);
         let host = match side {
             Side::Host => Some(Host::new(now_ms, entropy)?),
@@ -240,6 +264,7 @@ impl SecureRendezvous {
             next_serial: 1,
             generation: 1,
             display_until: None,
+            refresh_marked: false,
             preview_wait_until: None,
             depublished: false,
             lan_words: false,
@@ -269,13 +294,15 @@ impl SecureRendezvous {
             candidates,
             queued,
             selected: None,
+            marks,
             progress: Progress::default(),
             handoff: None,
             next_ready: now_ms,
+            clock,
             started: now_ms,
             anchor_epoch: epoch,
             tried_adjacent: false,
-            tried_previous_slot: false,
+            previous_trials: [None; CANDIDATES + 1],
             discovered: false,
             monotonic: now_ms,
             incompatible_frames: 0,
@@ -284,15 +311,27 @@ impl SecureRendezvous {
         Ok(visit)
     }
 
+    fn sample(&mut self) -> u64 {
+        self.monotonic = self.monotonic.max(self.clock.now());
+        self.monotonic
+    }
+
+    /// Drain on the worker after construction and each tick, including termination.
+    /// An OVERFLOW record means this attempt has incomplete evidence.
+    pub fn next_mark(&mut self) -> Option<StepMark> {
+        self.marks.pop()
+    }
+
     pub fn code_display(&self) -> CodeDisplay<'_> {
         let Some(rotation) = &self.rotation else { return CodeDisplay::Inactive; };
+        let now = self.monotonic.max(self.clock.now());
         if let (Some(deadline), Some(code)) = (rotation.display_until, &self.code) {
-            if self.monotonic < deadline && self.dht.0.publication_close_acked(
+            if now < deadline && self.dht.0.publication_close_acked(
                 self.routes.main.into(), self.generation,
             ) {
                 return CodeDisplay::Current {
                     code: code.digits(),
-                    remaining_seconds: (deadline - self.monotonic).div_ceil(1_000) as u32,
+                    remaining_seconds: (deadline - now).div_ceil(1_000) as u32,
                 };
             }
         }
@@ -383,7 +422,7 @@ impl SecureRendezvous {
             self.close();
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let now = self.monotonic.max(now_ms);
+        let now = self.monotonic.max(self.clock.observe(now_ms));
         self.monotonic = now;
         if self.availability(now) != Availability::Open
             || (self.host.is_none() && now.saturating_sub(self.started) >= JOIN_WINDOW_MS)
@@ -397,7 +436,21 @@ impl SecureRendezvous {
             // Retire an out-of-window guest publication before the next DHT tick.
             self.advance_epoch(epoch, now)?;
         }
+        // KDF work may have crossed the display deadline. Stop old writes
+        // before advancing the socket, even when the entry sample was valid.
+        let now = self.sample();
+        if self.rotation.as_ref().is_some_and(|r| {
+            !r.depublished && r.display_until.is_some_and(|deadline| now >= deadline)
+        }) {
+            self.prepare_host_rotation(epoch, utc_seconds, now, entropy)?;
+        }
+        if self.availability(now) != Availability::Open
+            || (self.host.is_none() && now.saturating_sub(self.started) >= JOIN_WINDOW_MS)
+        {
+            self.retire();
+        }
         self.dht.tick();
+        let now = self.sample();
         if self.advertised {
             let elapsed = now - self.started;
             if self.progress.first_ack_ms.is_none() && self.publications().acks > 0 {
@@ -410,12 +463,19 @@ impl SecureRendezvous {
                     .publication_close_acked(self.routes.main.into(), self.generation)
             {
                 self.progress.first_close_ack_ms = Some(elapsed);
+                self.marks.push(mark::PUBLISHED, now);
             }
         }
         while let Some(event) = self.dht.next_event() {
+            let now = self.sample();
             match event.kind {
                 OBSERVED if self.advertised => self.observe(&event)?,
-                PEERS if self.advertised => self.offer_values(event, now),
+                PEERS if self.advertised => {
+                    self.offer_values(event, now);
+                    if self.progress.peer_record_seen {
+                        self.marks.push(mark::PEER_SEEN, now);
+                    }
+                }
                 RAW => {
                     if let Some(source) = event.address {
                         self.incoming(source, &event.bytes, epoch, now, entropy)?;
@@ -427,11 +487,13 @@ impl SecureRendezvous {
         if !self.advertised {
             return Ok(());
         }
+        let now = self.sample();
         if self.host.is_none() {
             self.advance_epoch(epoch, now)?;
         } else {
             self.promote_ready(epoch, now)?;
         }
+        let now = self.sample();
         self.send_probes(epoch, now, entropy)?;
         Ok(())
     }
@@ -654,23 +716,36 @@ impl SecureRendezvous {
         let keys = self.workspace.as_mut().expect("host workspace").derive(&code, promote_hour)?;
         rotation.next_serial = rotation.next_serial.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
         let epoch = self.stage_epoch(rotation, keys, false)?;
-        rotation.prepared = Some(Prepared { code, serial: rotation.next_serial, epoch });
+        rotation.prepared = Some(Prepared { code, serial: rotation.next_serial, epoch, ack_marked: false });
+        self.marks.push(mark::NEXT_PREPARED, self.clock.now());
         Ok(())
     }
 
     fn promote_ready(&mut self, window: EpochWindow, now: u64) -> io::Result<()> {
         let mut rotation = self.rotation.take().expect("registered host");
+        let now = self.sample().max(now);
         let result = self.promote_rotation(&mut rotation, window, now);
         self.rotation = Some(rotation);
         result
     }
 
     fn promote_rotation(&mut self, rotation: &mut Rotation, window: EpochWindow, now: u64) -> io::Result<()> {
+        if let Some(next) = rotation.prepared.as_mut() {
+            if !next.ack_marked && window.accepts(next.epoch.keys.epoch())
+                && self.dht.0.publication_close_acked(
+                    next.epoch.routes.main.into(), next.epoch.generation,
+                )
+            {
+                self.marks.push(mark::NEXT_ACK, now);
+                next.ack_marked = true;
+            }
+        }
         if !rotation.depublished {
             if rotation.display_until.is_none() && window.accepts(self.current.epoch())
                 && self.dht.0.publication_close_acked(self.routes.main.into(), self.generation)
             {
                 rotation.display_until = Some(now.saturating_add(DISPLAY_MS));
+                self.marks.push(mark::READY, now);
             }
             return Ok(());
         }
@@ -680,6 +755,10 @@ impl SecureRendezvous {
             )
         });
         if !ready {
+            if !rotation.refresh_marked {
+                self.marks.push(mark::REFRESHING, now);
+                rotation.refresh_marked = true;
+            }
             return Ok(());
         }
         let prepared = rotation.prepared.take().expect("acknowledged preview");
@@ -704,6 +783,8 @@ impl SecureRendezvous {
         }
         rotation.serial = prepared.serial;
         rotation.display_until = Some(now.saturating_add(DISPLAY_MS));
+        rotation.refresh_marked = false;
+        self.marks.push(mark::NEXT_READY, now);
         rotation.preview_wait_until = None;
         rotation.depublished = false;
         Ok(())
@@ -854,6 +935,7 @@ impl SecureRendezvous {
                 }
             }
             if let Some(prepared) = &mut rotation.prepared {
+                prepared.ack_marked = false;
                 let epoch = &mut prepared.epoch;
                 Self::reset_main_route(&mut self.dht, &epoch.keys, &mut epoch.routes,
                     epoch.generation, self.symmetric, false)?;
@@ -1005,12 +1087,19 @@ impl SecureRendezvous {
         };
         if let Some(host) = &mut self.host {
             let invites = Self::host_invites(self.rotation.as_deref(), &self.current, frame.context.epoch, window, now);
-            match host.receive_invites(source, bytes, invites, now, entropy) {
+            let clock = &self.clock;
+            match host.receive_timed(source, bytes, invites, now, entropy, || clock.now()) {
                 Ok(Some(reply)) => {
+                    if frame.kind == Message::Hello {
+                        self.marks.push(mark::PUNCH_RECEIVED, now);
+                    }
                     if self.dht.send_raw(source, &reply).is_ok() {
+                        let now = now.max(self.clock.now());
+                        self.marks.push(mark::PUNCH_SENT, now);
                         if let Some((authenticated, final_reply)) =
                             host.confirm_sent(source, &reply, now)
                         {
+                            self.marks.push(mark::CONFIRMED, now);
                             self.handoff = Some(Handoff {
                                 authenticated,
                                 final_reply: Some(final_reply),
@@ -1050,13 +1139,20 @@ impl SecureRendezvous {
         else {
             return Ok(());
         };
+        let awaiting = guest.waiting_for_challenge();
         match guest.receive(source, bytes, keys, now, entropy) {
             Ok(()) => {}
             Err(HandshakeError::InvalidProof) => return Ok(()),
             Err(error) => return Err(entropy_error(error)),
         }
+        if awaiting && !guest.waiting_for_challenge() && !guest.finished() {
+            self.marks.push(mark::PUNCH_RECEIVED, now);
+        }
         if let Some(authenticated) = guest.take_admitted() {
-            if self.selected == Some(route) {
+            if self.selected == Some(route)
+                && self.sample().saturating_sub(self.started) < JOIN_WINDOW_MS
+            {
+                self.marks.push(mark::CONFIRMED, self.monotonic);
                 self.handoff = Some(Handoff {
                     authenticated,
                     final_reply: None,
@@ -1094,18 +1190,33 @@ impl SecureRendezvous {
                 window.accepts(route.epoch) && (route.epoch == current || Some(route.epoch) == previous)
             }
         };
-        if self.host.is_none() && !self.tried_previous_slot {
-            let retry = self.candidates.iter_mut().find(|candidate| {
-                self.selected.is_none_or(|selected| selected == candidate.route)
-                    && accepts(candidate.route)
-                    && candidate.guest.as_ref().is_some_and(|guest| guest.expired(now))
-            });
-            if let Some(candidate) = retry {
-                self.tried_previous_slot = true;
-                self.selected = None;
-                candidate.guest = Some(Guest::for_slot(
-                    candidate.route.endpoint, candidate.route.epoch, PREVIOUS, now, entropy,
-                ).map_err(entropy_error)?);
+        if self.host.is_none() && now.saturating_sub(self.started) < JOIN_WINDOW_MS {
+            // Prefer the selected exchange when its confirmation timed out.
+            // While the host refreshes, even the real current-slot Hello can
+            // be silent. Probe the previous slot fairly for those routes too.
+            for candidate in &mut self.candidates {
+                let Some(guest) = candidate.guest.as_ref() else { continue; };
+                let route = candidate.route;
+                if !guest.expired(now) || !accepts(route)
+                    || self.previous_trials.contains(&Some(route))
+                {
+                    continue;
+                }
+                let selected = self.selected == Some(route) && guest.sent_confirmation();
+                let index = if selected && self.previous_trials[0].is_none() {
+                    0
+                } else {
+                    let Some(free) = self.previous_trials[1..].iter().position(Option::is_none)
+                    else { continue; };
+                    free + 1
+                };
+                let retry = Guest::for_slot(route.endpoint, route.epoch, PREVIOUS, now, entropy)
+                    .map_err(entropy_error)?;
+                self.previous_trials[index] = Some(route);
+                if self.selected == Some(route) {
+                    self.selected = None;
+                }
+                candidate.guest = Some(retry);
             }
         }
         self.candidates.retain(|candidate| {
@@ -1123,6 +1234,29 @@ impl SecureRendezvous {
                 .any(|candidate| candidate.route == selected)
         }) {
             self.selected = None;
+        }
+        // A silent retry yields immediately to fresh queued work, never
+        // evicting a responsive exchange or the reserved confirmation retry.
+        self.queued.retain(|(route, expiry)| now < *expiry && accepts(*route));
+        let mut demand = self.queued.len().min(CANDIDATES)
+            .saturating_sub(CANDIDATES - self.candidates.len());
+        if demand > 0 {
+            self.candidates.retain(|c| {
+                let Some(guest) = c.guest.as_ref() else { return true; };
+                if demand == 0 || !guest.waiting_for_challenge() {
+                    return true;
+                }
+                let Some(reservation) = self.previous_trials[1..].iter_mut()
+                    .find(|entry| **entry == Some(c.route))
+                else { return true; };
+                // Release only unsent work. A successful send always spends
+                // the route allowance even if its answer has not arrived.
+                if !guest.sent_any() {
+                    *reservation = None;
+                }
+                demand -= 1;
+                false
+            });
         }
         while self.candidates.len() < CANDIDATES {
             let Some((route, expiry)) = self.queued.pop_front() else {
@@ -1149,7 +1283,9 @@ impl SecureRendezvous {
                 for candidate in &mut self.candidates {
                     let hint =
                         Context::fresh(candidate.route.epoch, [0; 16]).packet(Message::Ready, &[]);
-                    let _ = self.dht.send_raw(candidate.route.endpoint, &hint);
+                    if self.dht.send_raw(candidate.route.endpoint, &hint).is_ok() {
+                        self.marks.push(mark::PUNCH_SENT, self.clock.now());
+                    }
                     candidate.sent += 1;
                 }
                 if self.lan.is_some() && window.accepts(current) {
@@ -1182,6 +1318,7 @@ impl SecureRendezvous {
                 }
                 if let Some(packet) = guest.outbound(now) {
                     if self.dht.send_raw(candidate.route.endpoint, packet).is_ok() {
+                        self.marks.push(mark::PUNCH_SENT, self.clock.now());
                         guest.note_sent();
                     }
                 }
@@ -1212,7 +1349,9 @@ mod tests {
         let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
         let dht = Rendezvous(crate::room::Room::new(bind, &[], false).unwrap());
         let code = RoomCode::parse([b'1'; 8]).unwrap();
-        SecureRendezvous::new(dht, side, code, None, seconds, 0, &mut random).unwrap()
+        let mut clock = WorkerClock::new(0);
+        clock.fixed = Some(0);
+        SecureRendezvous::new_timed(dht, side, code, None, seconds, clock, &mut random).unwrap()
     }
 
     fn socket_addr(socket: &UdpSocket) -> SocketAddrV4 {
@@ -1244,9 +1383,69 @@ mod tests {
                 break;
             }
         }
+        for room in [&mut host, &mut guest] {
+            let marks: Vec<_> = std::iter::from_fn(|| room.next_mark()).collect();
+            assert!(marks.windows(2).all(|m| m[0].elapsed_ms <= m[1].elapsed_ms));
+            for step in [mark::DERIVE, mark::PUNCH_SENT, mark::PUNCH_RECEIVED, mark::CONFIRMED] {
+                assert_eq!(marks.iter().filter(|m| m.step == step).count(), 1);
+            }
+            assert!(room.next_mark().is_none());
+        }
         let guest = guest.take_handoff().expect("guest verified host through UDP");
         let host = host.take_handoff().expect("host verified guest through UDP");
         assert!(guest.authenticated.session_key() == host.authenticated.session_key());
+        assert!(guest.authenticated.room_password()[..] == host.authenticated.room_password()[..]);
+    }
+
+    #[test]
+    fn stale_hints_cannot_spend_the_live_grace_exchange() {
+        let time = 36_500;
+        let epoch = EpochWindow::at(time).current;
+        for (promote, count) in [(true, 3), (false, 3), (true, 4), (false, 4)] {
+            let mut host = setup(Side::Host, time);
+            host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+            host.tick(time, 0, &mut random).unwrap();
+            host.tick(time + 22, 22_000, &mut random).unwrap();
+            if promote {
+                let preview = host.rotation.as_ref().unwrap().prepared.as_ref().unwrap();
+                host.dht.0.fixture_ack(preview.epoch.routes.main.into(), preview.epoch.generation);
+            }
+            host.tick(time + 30, 30_000, &mut random).unwrap();
+            let mut guest = setup(Side::Guest, time + 30);
+            let silent: Vec<_> = (0..count).map(|_| {
+                UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
+            }).collect();
+            for socket in &silent {
+                guest.offer(socket_addr(socket), epoch, 0);
+            }
+            guest.tick(time + 30, 0, &mut random).unwrap();
+            let live = host.bound();
+            guest.offer(live, epoch, 4_900);
+            assert!(guest.queued.iter().any(|(r, _)| r.endpoint == live));
+            guest.tick(time + 34, 4_900, &mut random).unwrap();
+            // The stale probes expire before the live challenge arrives.
+            guest.tick(time + 35, 5_001, &mut random).unwrap();
+            assert!(guest.candidates.iter().any(|c| c.route.endpoint == live));
+            assert_eq!(guest.previous_trials[1..].iter().flatten().count(), 3);
+            assert!(guest.previous_trials[0].is_none());
+            for now in (5_002..11_950).step_by(50) {
+                let wall = time + 30 + now / 1_000;
+                host.tick(wall, 30_000 + now, &mut random).unwrap();
+                guest.tick(wall, now, &mut random).unwrap();
+                if guest.progress().handoff_ready {
+                    break;
+                }
+            }
+            let tried: Vec<_> = guest.previous_trials.iter().flatten().collect();
+            assert_eq!(tried.iter().filter(|r| r.endpoint == live).count(), 1);
+            if promote {
+                assert!(guest.previous_trials[0].is_some_and(|r| r.endpoint == live));
+            }
+            let g = guest.take_handoff().expect("old code admitted within grace");
+            let h = host.take_handoff().expect("one admission");
+            assert!(g.authenticated.session_key() == h.authenticated.session_key());
+            assert!(host.take_handoff().is_none());
+        }
     }
 
     #[test]
@@ -1276,6 +1475,18 @@ mod tests {
     }
 
     #[test]
+    fn display_samples_clock_without_another_poll() {
+        let mut room = setup(Side::Host, 36_500);
+        room.dht.0.fixture_ack(room.routes.main.into(), room.generation);
+        room.clock.fixed = Some(400);
+        room.tick(36_500, 0, &mut random).unwrap();
+        room.clock.fixed = Some(30_399);
+        assert!(matches!(room.code_display(), CodeDisplay::Current { remaining_seconds: 1, .. }));
+        room.clock.fixed = Some(30_400);
+        assert!(matches!(room.code_display(), CodeDisplay::Refreshing));
+    }
+
+    #[test]
     fn delayed_preview_ack_keeps_absolute_grace_and_restarts_display() {
         let time = 36_500;
         let window = EpochWindow::at(time);
@@ -1297,6 +1508,13 @@ mod tests {
         host.dht.0.fixture_ack(key.into(), generation);
         host.tick(time + 34, 34_000, &mut random).unwrap();
         assert!(matches!(host.code_display(), CodeDisplay::Current { remaining_seconds: 30, .. }));
+        let marks: Vec<_> = std::iter::from_fn(|| host.next_mark())
+            .map(|m| (m.step, m.elapsed_ms)).collect();
+        assert!(marks.contains(&(mark::READY, 0)));
+        assert!(marks.contains(&(mark::NEXT_PREPARED, 22_000)));
+        assert!(marks.contains(&(mark::REFRESHING, 30_000)));
+        assert!(marks.contains(&(mark::NEXT_ACK, 34_000)));
+        assert!(marks.contains(&(mark::NEXT_READY, 34_000)));
         assert_eq!(host.generation, generation);
         assert_eq!(host.rotation.as_ref().unwrap().grace.as_ref().unwrap().until, 45_000);
         for (now, good) in [(44_999, true), (45_000, false)] {
@@ -1312,7 +1530,11 @@ mod tests {
     fn before_rollover_cookie_survives_promotion_but_final_obeys_grace() {
         let time = 36_500;
         let window = EpochWindow::at(time);
-        for (final_at, allowed) in [(44_999, true), (45_000, false)] {
+        for (final_at, verified_at, allowed) in [
+            (44_999, 44_999, true),
+            (44_999, 45_000, false), // entered in grace, clock crossed during proof
+            (45_000, 45_000, false),
+        ] {
             let mut entropy = |out: &mut [u8]| {
                 // Different from the locally injected initial digits. Fixture only.
                 out.fill(0x54);
@@ -1377,7 +1599,9 @@ mod tests {
             let invites = SecureRendezvous::host_invites(
                 room.rotation.as_deref(), &room.current, window.current, window, final_at,
             );
-            let reply = host.receive_invites(guest_addr, &confirmation, invites, final_at, &mut entropy).unwrap();
+            let reply = host.receive_timed(
+                guest_addr, &confirmation, invites, final_at, &mut entropy, || verified_at,
+            ).unwrap();
             assert_eq!(reply.is_some(), allowed);
             if let Some(reply) = reply {
                 guest.receive(guest_addr, &reply, old_keys, final_at, &mut entropy).unwrap();

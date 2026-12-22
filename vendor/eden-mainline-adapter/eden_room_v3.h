@@ -16,6 +16,22 @@ extern "C" {
 #define EDEN_ROOM_V3_FIRST_ACK_VALID (UINT32_C(1) << 4)
 #define EDEN_ROOM_V3_FIRST_CLOSE_ACK_VALID (UINT32_C(1) << 5)
 
+/* Elapsed ms from open's now_ms. Drain after every tick through termination.
+   NO_RESULT means empty. OVERFLOW invalidates the timing row. */
+typedef struct { uint32_t step, elapsed_ms; } eden_room_v3_mark;
+#define EDEN_ROOM_V3_MARK_OVERFLOW UINT32_C(0)
+#define EDEN_ROOM_V3_MARK_DERIVE UINT32_C(1)
+#define EDEN_ROOM_V3_MARK_PUBLISHED UINT32_C(2)
+#define EDEN_ROOM_V3_MARK_READY UINT32_C(3)
+#define EDEN_ROOM_V3_MARK_PEER_SEEN UINT32_C(4)
+#define EDEN_ROOM_V3_MARK_PUNCH_SENT UINT32_C(5)
+#define EDEN_ROOM_V3_MARK_PUNCH_RECEIVED UINT32_C(6)
+#define EDEN_ROOM_V3_MARK_CONFIRMED UINT32_C(7)
+#define EDEN_ROOM_V3_MARK_NEXT_PREPARED UINT32_C(8)
+#define EDEN_ROOM_V3_MARK_NEXT_ACK UINT32_C(9)
+#define EDEN_ROOM_V3_MARK_NEXT_READY UINT32_C(10)
+#define EDEN_ROOM_V3_MARK_REFRESHING UINT32_C(11)
+
 typedef struct eden_room_v3_handle eden_room_v3_handle;
 typedef uint32_t (*eden_room_v3_entropy)(void*, uint8_t*, size_t);
 
@@ -56,6 +72,7 @@ typedef struct {
 uint32_t eden_room_v3_open(const eden_room_v3_config*, const eden_dht_endpoint*, uint32_t,
     const uint8_t (*code_in)[8], uint8_t (*code_out)[8], uint64_t utc_seconds,
     uint64_t now_ms, eden_room_v3_handle**);
+uint32_t eden_room_v3_next_mark(eden_room_v3_handle*, eden_room_v3_mark*);
 /* Read a local snapshot after tick. Only CURRENT carries a code and countdown. */
 uint32_t eden_room_v3_display(eden_room_v3_handle*, eden_room_v3_display_state*);
 /* Read the port after binding, or exchange current numeric routing contacts. */
@@ -72,6 +89,9 @@ uint32_t eden_room_v3_local_state(eden_room_v3_handle*, uint32_t action, uint64_
 /* Success stops DHT reads and frees the native socket. Bind gameplay to binding before reading.
    Gate gameplay packets on peer and key. Wipe the key once installed. */
 uint32_t eden_room_v3_take(eden_room_v3_handle*, eden_room_v3_handoff*);
+/* Successful handoff only. Writes 32 lowercase ASCII hex bytes, without NUL.
+ * Wipe the handoff key and password buffer after use. */
+uint32_t eden_room_v3_room_password(const eden_room_v3_handoff*, uint8_t out[32]);
 /* Feed matching-size pre-ENet host datagrams after a successful handoff.
    On success, send the returned exact reply to peer. NO_RESULT leaves other traffic to gameplay. */
 uint32_t eden_room_v3_replay(eden_room_v3_handle*, eden_dht_endpoint,

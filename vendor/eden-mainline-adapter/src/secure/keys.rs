@@ -1,4 +1,8 @@
 use argon2::{Algorithm, Argon2, Block, Params, Version};
+use blake2::{
+    digest::{common::KeyInit, consts::U16, FixedOutput, Update},
+    Blake2bMac,
+};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use std::io;
@@ -68,12 +72,28 @@ impl RoomCode {
             number.zeroize();
             return Ok(Self(digits));
         }
-        Err(io::Error::other("room code entropy source refused"))
+        Err(io::Error::other("random draw limit reached"))
     }
 
     pub fn digits(&self) -> &[u8; 8] {
         &self.0
     }
+}
+
+pub(crate) fn room_password(key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hash = Blake2bMac::<U16>::new_from_slice(key)
+        .expect("32 bytes is a valid BLAKE2b key");
+    hash.update(b"\x0droom password");
+    let mut digest = hash.finalize_fixed();
+    let mut password = Zeroizing::new([0; 32]);
+    let (pairs, _) = password.as_chunks_mut::<2>();
+    for (byte, pair) in digest.iter().zip(pairs) {
+        pair[0] = HEX[usize::from(byte >> 4)];
+        pair[1] = HEX[usize::from(byte & 0x0f)];
+    }
+    digest[..].zeroize();
+    password
 }
 
 /// One full arena can be reused serially for current and edge derivations.

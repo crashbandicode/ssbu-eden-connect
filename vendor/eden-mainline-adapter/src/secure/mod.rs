@@ -1,9 +1,11 @@
 //! Shared room-code, bounded discovery epoch and direct authentication.
 mod admission;
+pub(crate) mod clock;
 mod crypto;
 mod driver;
 mod guest;
 mod host;
+mod marks;
 mod keys;
 mod wire;
 
@@ -15,4 +17,9 @@ pub use host::{Authenticated, ConfirmationReplay, Host};
 pub use keys::{
     EpochSecret, EpochWindow, RoomCode, Side, Workspace, EPOCH_SECONDS, EPOCH_SKEW_SECONDS,
 };
+#[cfg(not(target_os = "switch"))]
+pub(crate) use keys::room_password;
+pub use marks::{mark, StepMark};
+#[cfg(not(target_os = "switch"))]
+pub(crate) use marks::Marks;
 pub use wire::{Packet, PACKET_LEN};
