@@ -38,7 +38,7 @@ pub(super) fn main_entry_selected() -> bool {
 }
 
 /// B on the first connected pad. Called from the game frame; reads the pad state only.
-pub(super) fn b_down()->bool { unsafe { buttons() } & B != 0 }
+pub(super) fn b_down()->bool { (unsafe { buttons() }) & B != 0 }
 
 pub(super) unsafe fn buttons()->u64 {
     for id in [0u32,0x20] {

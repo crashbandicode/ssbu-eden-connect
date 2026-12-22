@@ -3,7 +3,7 @@
 //! reads it and does the cleanup. Atomics only: no wait, no lock, nothing to free.
 use core::sync::atomic::{AtomicU64, Ordering::{AcqRel, Acquire, Release}};
 
-const OFF: u64 = 0;
+// State 0: off.
 /// B has not been seen up yet: a B held since the form is not a request.
 const HELD: u64 = 1;
 const READY: u64 = 2;
