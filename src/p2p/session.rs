@@ -44,6 +44,8 @@ const RETRY_PER_S: u64 = 1;
 const RETRY_1_MS: u64 = 1_000;
 const RETRY_2_MS: u64 = 3_000;
 const HINT_LIFE_MS: u64 = 5_000;
+/// A dropped endpoint that the DHT still reports is probed again after this rest.
+const REST_MS: u64 = 5_000;
 const WINDOW_MS: u64 = 10_000;
 const WINDOWS: usize = 4;
 const SEEN: usize = 256;
@@ -141,7 +143,7 @@ impl Bucket {
 }
 
 #[derive(Clone, Copy)]
-struct Hint { to: SocketAddrV4, issuer: Ipv4Addr, corroborated: bool, seq: u32, probed: bool, first: u64, retries: u8 }
+struct Hint { to: SocketAddrV4, issuer: Ipv4Addr, corroborated: bool, again: bool, seq: u32, probed: bool, first: u64, retries: u8 }
 
 pub(crate) struct Session {
     role: Role,
@@ -168,7 +170,8 @@ pub(crate) struct Session {
     next_probe: u64,
     pending: Vec<Hint>,
     active: Vec<Hint>,
-    tried: Vec<SocketAddrV4>,
+    /// Endpoints whose probes ended, with the time they ended.
+    tried: Vec<(SocketAddrV4, u64)>,
     next_seq: u32,
     first_bucket: Bucket,
     retry_bucket: Bucket,
@@ -246,10 +249,10 @@ impl Session {
         self.samples.add(node, observed);
     }
 
-    fn remember_tried(&mut self, endpoint: SocketAddrV4) {
-        if self.tried.contains(&endpoint) { return; }
+    fn remember_tried(&mut self, endpoint: SocketAddrV4, now: u64) {
+        self.tried.retain(|(tried, _)| *tried != endpoint);
         if self.tried.len() >= TRIED { self.tried.remove(0); }
-        self.tried.push(endpoint);
+        self.tried.push((endpoint, now));
     }
 
     /// Values a node at `issuer` returned for `id`. Each is an unverified hint: it is probed
@@ -273,18 +276,25 @@ impl Session {
             let [Some(high), Some(low), Some(port)] = self.peer_words else { return };
             let [high, low, port] = [high ^ self.peer_masks[0], low ^ self.peer_masks[1], port ^ self.peer_masks[2]];
             let ip = Ipv4Addr::from(u32::from(high) << 16 | u32::from(low));
-            if port != 0 && scope(ip) == Scope::Private && lan.holds(ip) { self.offer(SocketAddrV4::new(ip, port), issuer); }
+            if port != 0 && scope(ip) == Scope::Private && lan.holds(ip) { self.offer(SocketAddrV4::new(ip, port), issuer, now); }
             return;
         }
         if *id != self.peer_ids[0] { return; }
         for &to in endpoints {
-            if scope(*to.ip()) == Scope::Public && to.port() != 0 { self.offer(to, issuer); }
+            if scope(*to.ip()) == Scope::Public && to.port() != 0 { self.offer(to, issuer, now); }
         }
     }
 
-    /// Queue an in-scope hint, or note a second issuer of a queued one.
-    fn offer(&mut self, to: SocketAddrV4, issuer: Ipv4Addr) {
-        if self.tried.contains(&to) || self.windows.iter().any(|(source, _)| *source == to) { return; }
+    /// Queue an in-scope hint, or note a second issuer of a queued one. An endpoint whose
+    /// probes ended is queued again once it has rested, for as long as the DHT reports it:
+    /// the peer may have looked us up only after our first probes.
+    fn offer(&mut self, to: SocketAddrV4, issuer: Ipv4Addr, now: u64) {
+        if self.windows.iter().any(|(source, _)| *source == to) { return; }
+        let again = match self.tried.iter().position(|(tried, _)| *tried == to) {
+            Some(at) if now < self.tried[at].1 + REST_MS => return,
+            Some(at) => { self.tried.remove(at); true }
+            None => false,
+        };
         if let Some(known) = self.pending.iter_mut().chain(self.active.iter_mut()).find(|hint| hint.to == to) {
             known.corroborated |= known.issuer != issuer;
             return;
@@ -296,9 +306,9 @@ impl Session {
                 self.pending.iter().enumerate().max_by_key(|(_, hint)| (hint.retries, u64::MAX - hint.first)).map_or(0, |(at, _)| at)
             });
             let gone = self.pending.remove(at);
-            if gone.probed { self.remember_tried(gone.to); }
+            if gone.probed { self.remember_tried(gone.to, now); }
         }
-        self.pending.push(Hint { to, issuer, corroborated: false, seq: self.next_seq, probed: false, first: 0, retries: 0 });
+        self.pending.push(Hint { to, issuer, corroborated: false, again, seq: self.next_seq, probed: false, first: 0, retries: 0 });
         self.next_seq = self.next_seq.wrapping_add(1);
     }
 
@@ -306,14 +316,14 @@ impl Session {
     fn grant(&mut self, from: SocketAddrV4, now: u64) {
         self.pending.retain(|hint| hint.to != from);
         self.active.retain(|hint| hint.to != from);
-        self.tried.retain(|tried| *tried != from);
+        self.tried.retain(|(tried, _)| *tried != from);
         if let Some(window) = self.windows.iter_mut().find(|(source, _)| *source == from) {
             window.1 = now;
         } else {
             if self.windows.len() >= WINDOWS {
                 let oldest = self.windows.iter().enumerate().min_by_key(|(_, (_, since))| *since).map_or(0, |(at, _)| at);
                 let (gone, _) = self.windows.remove(oldest);
-                self.remember_tried(gone);
+                self.remember_tried(gone, now);
             }
             self.windows.push((from, now));
         }
@@ -438,32 +448,31 @@ impl Session {
             if !live { ended.push(*source); }
             live
         });
-        for source in ended { self.remember_tried(source); }
+        for source in ended { self.remember_tried(source, now); }
         if !self.windows.is_empty() && now >= self.next_probe {
             for (source, _) in &self.windows { dht.send(*source, probe.as_slice()); }
             self.next_probe = now + PROBE_MS;
         }
 
-        // Hints past their life are not probed again unless the peer itself speaks from there.
+        // Hints past their life rest: they return when the DHT reports them again after the
+        // rest, or at once when the peer itself speaks from there.
+        let mut rested = Vec::new();
         for list in [&mut self.active, &mut self.pending] {
-            let mut at = 0;
-            while at < list.len() {
-                if list[at].probed && now >= list[at].first + HINT_LIFE_MS {
-                    let gone = list.remove(at).to;
-                    if !self.tried.contains(&gone) {
-                        if self.tried.len() >= TRIED { self.tried.remove(0); }
-                        self.tried.push(gone);
-                    }
-                } else { at += 1; }
-            }
+            list.retain(|hint| {
+                let live = !hint.probed || now < hint.first + HINT_LIFE_MS;
+                if !live { rested.push(hint.to); }
+                live
+            });
         }
+        for gone in rested { self.remember_tried(gone, now); }
         self.first_bucket.refill(FIRST_CREDITS, FIRST_PER_S, now);
         self.retry_bucket.refill(RETRY_CREDITS, RETRY_PER_S, now);
         // First probes never wait for a slot: the most retried active hint steps back.
         while self.first_bucket.milli >= 1000 {
             let oldest = |corroborated: bool| {
+                // An endpoint that was never probed goes before one that returns.
                 self.pending.iter().enumerate().filter(|(_, hint)| !hint.probed && hint.corroborated == corroborated)
-                    .min_by_key(|(_, hint)| hint.seq).map(|(at, _)| at)
+                    .min_by_key(|(_, hint)| (hint.again, hint.seq)).map(|(at, _)| at)
             };
             let (corroborated, single) = (oldest(true), oldest(false));
             let pick = match (corroborated, single) {
@@ -629,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hint_is_probed_at_once_retried_at_1_s_and_3_s_and_is_not_probed_again_after_5_s() {
+    fn a_hint_is_probed_at_once_retried_at_1_s_and_3_s_rests_and_returns_while_the_dht_reports_it() {
         let keys = keys();
         let (mut guest, mut dht) = (session(Role::Guest, None), Fake::default());
         let target = public(1, 5000);
@@ -638,25 +647,46 @@ mod tests {
         assert_eq!(dht.sent, [(target, auth::probe(&keys, Role::Guest, 0, &GUEST_NONCE).as_slice().to_vec())]);
         dht.sent.clear();
         let mut at = Vec::new();
-        for now in (100..=6_000).step_by(100) {
-            // The same value comes back with every lookup and changes nothing.
+        for now in (100..=21_000).step_by(100) {
+            // The same value comes back with every lookup. While the endpoint is probed or
+            // rests it changes nothing; after the rest it starts the next three probes.
             guest.values(now, ip("8.8.4.1"), &peer_id(Role::Guest), &[target]);
             guest.tick(&mut dht, now);
             if !destinations(&mut dht).is_empty() { at.push(now); }
+            if now == 6_000 { assert_eq!(guest.counts(), Counts { nodes: 0, pending: 0, active: 0, windows: 0, heard: false }); }
         }
-        assert_eq!(at, [1_000, 3_000]);
-        assert_eq!(guest.counts(), Counts { nodes: 0, pending: 0, active: 0, windows: 0, heard: false });
-        assert_eq!(running(guest.tick(&mut dht, 6_100)), Some(Phase::Waiting));
-        // Only the peer itself brings the endpoint back: its PROBE opens a 100 ms cadence.
-        guest.datagram(&mut dht, 7_000, target, auth::probe(&keys, Role::Host, 1, &HOST_NONCE).as_slice());
+        assert_eq!(at, [1_000, 3_000, 10_000, 11_000, 13_000, 20_000, 21_000], "one series every 10 s");
+        // No longer reported: the endpoint is dropped and nothing brings it back but the peer.
+        for now in (21_100..=40_000).step_by(100) {
+            guest.tick(&mut dht, now);
+            if !destinations(&mut dht).is_empty() { at.push(now); }
+        }
+        assert_eq!(at.last(), Some(&23_000));
+        assert_eq!(running(guest.tick(&mut dht, 40_100)), Some(Phase::Waiting));
+        // The peer itself speaks from there: its PROBE opens a 100 ms cadence at any time.
+        guest.datagram(&mut dht, 41_000, target, auth::probe(&keys, Role::Host, 1, &HOST_NONCE).as_slice());
         assert_eq!(destinations(&mut dht), [target], "an unverified guest answers a PROBE with its PROBE");
         let mut probes = 0;
-        for now in (7_100..=18_000).step_by(50) {
+        for now in (41_100..=52_000).step_by(50) {
             guest.tick(&mut dht, now);
             probes += destinations(&mut dht).len();
         }
         assert_eq!(probes, 99, "every 100 ms for the 10 s window, then nothing");
         assert_eq!(guest.counts().windows, 0);
+    }
+
+    #[test]
+    fn a_returning_endpoint_waits_behind_one_that_was_never_probed() {
+        let (mut guest, mut dht) = (session(Role::Guest, None), Fake::default());
+        let (old, new) = (public(1, 5000), public(2, 5000));
+        guest.values(0, ip("8.8.4.1"), &peer_id(Role::Guest), &[old]);
+        for now in (0..=5_000).step_by(100) { guest.tick(&mut dht, now); }
+        dht.sent.clear();
+        guest.values(9_999, ip("8.8.4.1"), &peer_id(Role::Guest), &[old]);
+        assert_eq!(guest.counts().pending, 0, "still resting");
+        guest.values(10_000, ip("8.8.4.1"), &peer_id(Role::Guest), &[old, new]);
+        guest.tick(&mut dht, 10_000);
+        assert_eq!(destinations(&mut dht), [new, old]);
     }
 
     #[test]
