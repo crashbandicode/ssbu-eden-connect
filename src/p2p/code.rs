@@ -87,6 +87,20 @@ impl Keys {
         id
     }
 
+    /// The id the role publishes its LAN word `word` (0, 1 or 2) on: the same-NAT path.
+    pub(crate) fn lan_id(&self, role: Role, word: u8) -> Id {
+        let mut id = [0; 20];
+        self.labelled("dht ", role, " lan word", &[word], &mut id);
+        id
+    }
+
+    /// The role's three LAN masks: its address and port are published as words XOR these.
+    pub(crate) fn lan_masks(&self, role: Role) -> [u16; 3] {
+        let mut raw = [0; 6];
+        self.labelled("lan mask ", role, "", &[], &mut raw);
+        [0, 2, 4].map(|at| u16::from_be_bytes([raw[at], raw[at + 1]]))
+    }
+
     /// The role's preferred local port, 49152..=65535.
     pub(crate) fn lan_port(&self, role: Role) -> u16 {
         let mut word = [0; 2];
@@ -159,6 +173,10 @@ pub(crate) mod tests {
         assert_eq!(hex(&test.id(Role::Guest, true)), "37ff44851d121030e879f549507a977700ef89c2");
         assert_eq!((test.lan_port(Role::Host), test.lan_port(Role::Guest)), (55008, 58275));
         assert_eq!(&test.password(&host_nonce, &guest_nonce), b"d0f1bb87764f570dc3a5c2eb58677314");
+        let lan_ids = |keys: &Keys, role| [0, 1, 2].map(|word| hex(&keys.lan_id(role, word)));
+        assert_eq!(lan_ids(&test, Role::Host), ["8e6e3d2f5a42e65ebed8e6ca363e17a5c98ee96d", "a340d729a31e4862f083862844716ead75e5e29b", "4ebf82dc7077de4b8c1eeb18bd1b262a34fbc177"]);
+        assert_eq!(lan_ids(&test, Role::Guest), ["6c257505660a4f0a78a6d069f07c9da6f75e26d0", "1e7bce3283670310ab3d9f910ab7c4b1c258868b", "62ac874783eb01cd5867d5cef96c7c0b7f6d7f45"]);
+        assert_eq!((test.lan_masks(Role::Host), test.lan_masks(Role::Guest)), ([0x1a36, 0xac8e, 0x634b], [0x0341, 0xc8b6, 0x3df9]));
         let production = Keys::derive(CODE, PRODUCTION);
         assert_eq!(production.secret_hex(), "809acb70ae266ebc5a0c19489065ab6504d317af3234726db47bf6d4de0685f3");
         assert_eq!(hex(&production.id(Role::Host, false)), "e3d523cf5b6916333fe8b1a66551bc36d402beb7");
@@ -167,6 +185,9 @@ pub(crate) mod tests {
         assert_eq!(hex(&production.id(Role::Guest, true)), "2cb7b73a96214fc29ab92c8189e56acfb4bcda21");
         assert_eq!((production.lan_port(Role::Host), production.lan_port(Role::Guest)), (59876, 52005));
         assert_eq!(&production.password(&host_nonce, &guest_nonce), b"8107df533627470c678900d1b29662a3");
+        assert_eq!(lan_ids(&production, Role::Host), ["569ae13084fe20c115af7e244ee371968192eaa9", "0faabee4266302b27a97b076051ed4543e3bd157", "b8a319a89cc2ab3fce5cbc8733ae19929813adec"]);
+        assert_eq!(lan_ids(&production, Role::Guest), ["620eb80c0c2d80befacdb60de321dab7101bbba4", "410119a85e2f5c267bf41cdbe1577dbe2548c747", "e944157046a212f68b4f1261ac7e7a73ed357437"]);
+        assert_eq!((production.lan_masks(Role::Host), production.lan_masks(Role::Guest)), ([0x3038, 0xc0e8, 0xd73a], [0xcd35, 0x56ba, 0x79e5]));
         // The password is the same whichever side derives it, and depends on the order.
         assert_ne!(production.password(&guest_nonce, &host_nonce), production.password(&host_nonce, &guest_nonce));
     }

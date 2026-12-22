@@ -9,11 +9,21 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 /// What the session needs from the DHT node and the room socket.
 pub(crate) trait Dht {
-    /// Start a lookup of `id`, or keep the running one. `announce` also publishes our mapping
-    /// there with the implied port.
-    fn search(&mut self, id: Id, announce: bool);
+    /// Start a lookup of `id`, or keep the running one, and publish there as `publish` says.
+    fn search(&mut self, id: Id, publish: Publish);
     /// False when nothing left the socket: zero bytes sent counts as unsent.
     fn send(&mut self, to: SocketAddrV4, bytes: &[u8]) -> bool;
+}
+
+/// What a search stores on the nodes closest to its id.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Publish {
+    /// A lookup only.
+    No,
+    /// Our public mapping: the node stores the source address and port it sees.
+    Implied,
+    /// One masked LAN word, as the port.
+    Port(u16),
 }
 
 const ANNOUNCE_MS: u64 = 30_000;
@@ -141,6 +151,12 @@ pub(crate) struct Session {
     own_ids: [Id; 2],
     peer_ids: [Id; 2],
     lan_port: u16,
+    /// Our LAN address and port as three masked words, when every word can be a port.
+    own_words: Option<[u16; 3]>,
+    own_word_ids: [Id; 3],
+    peer_word_ids: [Id; 3],
+    peer_masks: [u16; 3],
+    peer_words: [Option<u16>; 3],
     started: u64,
     first_node: Option<u64>,
     samples: Samples,
@@ -168,12 +184,22 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(role: Role, keys: Keys, nonce: Nonce, lan: Option<Lan>, now: u64) -> Self {
+    /// `lan` is our qualified subnet and the room socket's local port; without it there is
+    /// no same-NAT path at all (no LAN words, no broadcast, no private source).
+    pub(crate) fn new(role: Role, keys: Keys, nonce: Nonce, lan: Option<(Lan, u16)>, now: u64) -> Self {
         let own_ids = [keys.id(role, false), keys.id(role, true)];
         let peer_ids = [keys.id(role.peer(), false), keys.id(role.peer(), true)];
         let lan_port = keys.lan_port(role.peer());
+        let own_masks = keys.lan_masks(role);
+        // A word of 0 would be port 0, which DHT nodes refuse: then nothing is published.
+        let own_words = lan.map(|(lan, port)| [(lan.own >> 16) as u16 ^ own_masks[0], lan.own as u16 ^ own_masks[1], port ^ own_masks[2]])
+            .filter(|words| words.iter().all(|word| *word != 0));
+        let lan = lan.map(|(lan, _)| lan);
         Self {
-            role, hs: Handshake::new(role, nonce), lan, own_ids, peer_ids, lan_port, keys,
+            role, hs: Handshake::new(role, nonce), lan, own_ids, peer_ids, lan_port, own_words,
+            own_word_ids: [0, 1, 2].map(|word| keys.lan_id(role, word)),
+            peer_word_ids: [0, 1, 2].map(|word| keys.lan_id(role.peer(), word)),
+            peer_masks: keys.lan_masks(role.peer()), peer_words: [None; 3], keys,
             started: now, first_node: None, samples: Samples::default(), class: nat::UNKNOWN, settled: false,
             next_announce: now, next_lookup: now, next_broadcast: now, next_probe: now,
             pending: Vec::new(), active: Vec::new(), tried: Vec::new(), next_seq: 0,
@@ -184,8 +210,7 @@ impl Session {
         }
     }
 
-    /// The local port to bind first, so that the peer's broadcast finds us.
-    pub(crate) fn preferred_port(&self) -> u16 { self.keys.lan_port(self.role) }
+
     /// Unknown until the class settles.
     pub(crate) fn nat_class(&self) -> u8 { self.class }
     pub(crate) fn counts(&self) -> Counts {
@@ -225,26 +250,42 @@ impl Session {
             self.symmetric_seen |= !endpoints.is_empty();
             return;
         }
+        if let (Some(word), Some(lan)) = (self.peer_word_ids.iter().position(|known| known == id), self.lan) {
+            // A LAN word counts only from a node entry with our own public address: the peer
+            // is then behind the same NAT. Shared egress alone never makes us probe inside.
+            for entry in endpoints {
+                if entry.port() != 0 && self.samples.seen_at(*entry.ip()) { self.peer_words[word] = Some(entry.port()); }
+            }
+            let [Some(high), Some(low), Some(port)] = self.peer_words else { return };
+            let [high, low, port] = [high ^ self.peer_masks[0], low ^ self.peer_masks[1], port ^ self.peer_masks[2]];
+            let ip = Ipv4Addr::from(u32::from(high) << 16 | u32::from(low));
+            if port != 0 && scope(ip) == Scope::Private && lan.holds(ip) { self.offer(SocketAddrV4::new(ip, port), issuer); }
+            return;
+        }
         if *id != self.peer_ids[0] { return; }
         for &to in endpoints {
-            if scope(*to.ip()) != Scope::Public || to.port() == 0 { continue; }
-            if self.tried.contains(&to) || self.windows.iter().any(|(source, _)| *source == to) { continue; }
-            if let Some(known) = self.pending.iter_mut().chain(self.active.iter_mut()).find(|hint| hint.to == to) {
-                known.corroborated |= known.issuer != issuer;
-                continue;
-            }
-            if self.pending.len() >= PENDING {
-                // The oldest hint that was never probed goes; it may be offered again.
-                let unprobed = self.pending.iter().enumerate().filter(|(_, hint)| !hint.probed).min_by_key(|(_, hint)| hint.seq).map(|(at, _)| at);
-                let at = unprobed.unwrap_or_else(|| {
-                    self.pending.iter().enumerate().max_by_key(|(_, hint)| (hint.retries, u64::MAX - hint.first)).map_or(0, |(at, _)| at)
-                });
-                let gone = self.pending.remove(at);
-                if gone.probed { self.remember_tried(gone.to); }
-            }
-            self.pending.push(Hint { to, issuer, corroborated: false, seq: self.next_seq, probed: false, first: 0, retries: 0 });
-            self.next_seq = self.next_seq.wrapping_add(1);
+            if scope(*to.ip()) == Scope::Public && to.port() != 0 { self.offer(to, issuer); }
         }
+    }
+
+    /// Queue an in-scope hint, or note a second issuer of a queued one.
+    fn offer(&mut self, to: SocketAddrV4, issuer: Ipv4Addr) {
+        if self.tried.contains(&to) || self.windows.iter().any(|(source, _)| *source == to) { return; }
+        if let Some(known) = self.pending.iter_mut().chain(self.active.iter_mut()).find(|hint| hint.to == to) {
+            known.corroborated |= known.issuer != issuer;
+            return;
+        }
+        if self.pending.len() >= PENDING {
+            // The oldest hint that was never probed goes; it may be offered again.
+            let unprobed = self.pending.iter().enumerate().filter(|(_, hint)| !hint.probed).min_by_key(|(_, hint)| hint.seq).map(|(at, _)| at);
+            let at = unprobed.unwrap_or_else(|| {
+                self.pending.iter().enumerate().max_by_key(|(_, hint)| (hint.retries, u64::MAX - hint.first)).map_or(0, |(at, _)| at)
+            });
+            let gone = self.pending.remove(at);
+            if gone.probed { self.remember_tried(gone.to); }
+        }
+        self.pending.push(Hint { to, issuer, corroborated: false, seq: self.next_seq, probed: false, first: 0, retries: 0 });
+        self.next_seq = self.next_seq.wrapping_add(1);
     }
 
     /// The peer itself spoke from `from`: probe it every 100 ms for 10 s.
@@ -265,11 +306,11 @@ impl Session {
         self.next_probe = self.next_probe.min(now + PROBE_MS);
     }
 
-    /// Rolling one-second ceilings. Until we are complete one slot under each stays free, so
-    /// that the completing ACK always fits.
+    /// Rolling one-second ceilings. Until the peer is verified one slot under each stays
+    /// free, so that the completing ACK always fits.
     fn allow_reply(&mut self, to: SocketAddrV4, now: u64) -> bool {
         self.replies.retain(|(_, at)| at + 1000 > now);
-        let reserve = usize::from(!self.hs.complete());
+        let reserve = usize::from(self.hs.peer().is_none());
         let same = self.replies.iter().filter(|(endpoint, _)| *endpoint == to).count();
         if self.replies.len() + reserve >= REPLIES_PER_S || same + reserve >= REPLIES_PER_ENDPOINT_PER_S { return false; }
         self.replies.push((to, now));
@@ -292,12 +333,15 @@ impl Session {
                 new
             }
         };
-        let was_complete = self.hs.complete();
-        if fresh && !was_complete { self.grant(from, now); }
+        if fresh && self.hs.peer().is_none() { self.grant(from, now); }
         let Some(reply) = self.hs.receive(&self.keys, self.class, from, message) else { return };
-        let completing = !was_complete && self.hs.complete();
-        let sent = self.allow_reply(from, now) && dht.send(from, reply.as_slice());
-        if completing && !sent { self.owed = Some((from, reply)); }
+        if self.allow_reply(from, now) && dht.send(from, reply.as_slice()) {
+            // Only a datagram that left the socket can complete us.
+            self.hs.ack_sent(from, &reply);
+        } else if self.hs.peer().is_some_and(|peer| peer.endpoint == from) {
+            self.owed = Some((from, reply));
+        }
+        if self.hs.complete() { self.owed = None; }
     }
 
     fn connected(&self, now: u64) -> Option<Connected> {
@@ -325,10 +369,11 @@ impl Session {
     /// caller stops the DHT and, when connected, hands the same local port to the room transport.
     pub(crate) fn tick(&mut self, dht: &mut impl Dht, now: u64) -> Step {
         if let Some(cause) = self.failed { return Step::Failed(cause); }
-        if self.hs.complete() {
-            if self.owed.is_some_and(|(to, wire)| dht.send(to, wire.as_slice())) { self.owed = None; }
-            if let (None, Some(connected)) = (self.owed, self.connected(now)) { return Step::Connected(Box::new(connected)); }
+        if let Some((to, wire)) = self.owed.filter(|(to, wire)| dht.send(*to, wire.as_slice())) {
+            self.hs.ack_sent(to, &wire);
+            self.owed = None;
         }
+        if let Some(connected) = self.connected(now).filter(|_| self.hs.complete()) { return Step::Connected(Box::new(connected)); }
         if now >= self.deadline() {
             let cause = if self.role == Role::Host { Cause::CodeExpired }
                 else if self.heard || (self.class == nat::DEPENDENT && self.symmetric_seen) { Cause::NoDirectPath }
@@ -349,11 +394,15 @@ impl Session {
             }
         }
         if now >= self.next_announce {
-            dht.search(self.own_ids[usize::from(self.class == nat::DEPENDENT)], true);
+            dht.search(self.own_ids[usize::from(self.class == nat::DEPENDENT)], Publish::Implied);
+            for (id, word) in self.own_word_ids.into_iter().zip(self.own_words.into_iter().flatten()) { dht.search(id, Publish::Port(word)); }
             self.next_announce = now + ANNOUNCE_MS;
         }
         if now >= self.next_lookup {
-            for id in self.peer_ids { dht.search(id, false); }
+            for id in self.peer_ids { dht.search(id, Publish::No); }
+            if self.lan.is_some() {
+                for id in self.peer_word_ids { dht.search(id, Publish::No); }
+            }
             self.next_lookup = now + LOOKUP_MS;
         }
         let probe = self.hs.probe(&self.keys, self.class);
@@ -361,7 +410,8 @@ impl Session {
             dht.send(SocketAddrV4::new(lan.broadcast(), self.lan_port), probe.as_slice());
             self.next_broadcast = now + BROADCAST_MS;
         }
-        if self.hs.complete() { return Step::Running(Phase::Punching); }
+        // Verified: only the ACK we owe is left, and no other route is tried.
+        if self.hs.peer().is_some() { return Step::Running(Phase::Punching); }
 
         // Sources the peer spoke from: every 100 ms until their window ends.
         let mut ended = Vec::new();
@@ -441,10 +491,10 @@ mod tests {
     use crate::p2p::code::tests::{CODE, TEST_COST};
 
     #[derive(Default)]
-    struct Fake { sent: Vec<(SocketAddrV4, Vec<u8>)>, searches: Vec<(Id, bool)>, down: bool }
+    struct Fake { sent: Vec<(SocketAddrV4, Vec<u8>)>, searches: Vec<(Id, Publish)>, down: bool }
 
     impl Dht for Fake {
-        fn search(&mut self, id: Id, announce: bool) { self.searches.push((id, announce)); }
+        fn search(&mut self, id: Id, publish: Publish) { self.searches.push((id, publish)); }
         fn send(&mut self, to: SocketAddrV4, bytes: &[u8]) -> bool {
             if !self.down { self.sent.push((to, bytes.to_vec())); }
             !self.down
@@ -458,7 +508,10 @@ mod tests {
     const HOST_NONCE: Nonce = [1; 16];
     const GUEST_NONCE: Nonce = [2; 16];
     fn nonce(role: Role) -> Nonce { if role == Role::Host { HOST_NONCE } else { GUEST_NONCE } }
-    fn session(role: Role, lan: Option<Lan>) -> Session { Session::new(role, keys(), nonce(role), lan, 0) }
+    /// With a subnet the room socket is bound to the role's LAN port, as the runtime does.
+    fn session(role: Role, lan: Option<Lan>) -> Session {
+        Session::new(role, keys(), nonce(role), lan.map(|lan| (lan, keys().lan_port(role))), 0)
+    }
     fn peer_id(role: Role) -> Id { keys().id(role.peer(), false) }
     fn destinations(fake: &mut Fake) -> Vec<SocketAddrV4> { fake.sent.drain(..).map(|(to, _)| to).collect() }
     fn running(step: Step) -> Option<Phase> { if let Step::Running(phase) = step { Some(phase) } else { None } }
@@ -522,10 +575,10 @@ mod tests {
     fn the_session_announces_every_30_s_looks_up_both_peer_ids_every_2_s_and_moves_when_symmetric() {
         let keys = keys();
         let (mut host, mut dht) = (session(Role::Host, None), Fake::default());
-        assert_eq!(host.preferred_port(), keys.lan_port(Role::Host));
+
         assert_eq!(running(host.tick(&mut dht, 0)), Some(Phase::Dht));
-        let lookups = [(keys.id(Role::Guest, false), false), (keys.id(Role::Guest, true), false)];
-        assert_eq!(dht.searches, [vec![(keys.id(Role::Host, false), true)], lookups.to_vec()].concat());
+        let lookups = [(keys.id(Role::Guest, false), Publish::No), (keys.id(Role::Guest, true), Publish::No)];
+        assert_eq!(dht.searches, [vec![(keys.id(Role::Host, false), Publish::Implied)], lookups.to_vec()].concat());
         dht.searches.clear();
         host.tick(&mut dht, 1_999);
         assert!(dht.searches.is_empty());
@@ -541,12 +594,12 @@ mod tests {
         dht.searches.clear();
         host.tick(&mut dht, 5_100);
         assert_eq!(host.nat_class(), nat::DEPENDENT);
-        assert_eq!(dht.searches, [(keys.id(Role::Host, true), true)], "the symmetric id at once");
+        assert_eq!(dht.searches, [(keys.id(Role::Host, true), Publish::Implied)], "the symmetric id at once");
         dht.searches.clear();
         host.tick(&mut dht, 35_099);
-        assert!(dht.searches.iter().all(|(_, announce)| !announce));
+        assert!(dht.searches.iter().all(|(_, publish)| *publish == Publish::No));
         host.tick(&mut dht, 35_100);
-        assert_eq!(dht.searches.last(), Some(&(keys.id(Role::Host, true), true)));
+        assert_eq!(dht.searches.last(), Some(&(keys.id(Role::Host, true), Publish::Implied)));
         // No sample ever: the class stays Unknown 10 s after the first node answer.
         let (mut guest, mut dht) = (session(Role::Guest, None), Fake::default());
         guest.values(1_000, ip("8.8.4.1"), &[0; 20], &[]);
@@ -554,7 +607,7 @@ mod tests {
         for n in 1..=3 { guest.observed(11_050, node(n), public(1, u16::from(n))); }
         guest.tick(&mut dht, 11_100);
         assert_eq!(guest.nat_class(), nat::UNKNOWN, "settled as Unknown and stays");
-        assert!(dht.searches.contains(&(keys.id(Role::Guest, false), true)) && !dht.searches.contains(&(keys.id(Role::Guest, true), true)));
+        assert!(dht.searches.contains(&(keys.id(Role::Guest, false), Publish::Implied)) && !dht.searches.contains(&(keys.id(Role::Guest, true), Publish::Implied)));
     }
 
     #[test]
@@ -708,6 +761,65 @@ mod tests {
         let mut alone = side(Role::Host, None);
         alone.session.datagram(&mut alone.dht, 0, guest_at, auth::probe(&keys, Role::Guest, 0, &GUEST_NONCE).as_slice());
         assert!(alone.dht.sent.is_empty() && !alone.session.counts().heard);
+    }
+
+    #[test]
+    fn lan_words_are_published_masked_and_a_peer_endpoint_counts_only_from_our_egress_and_on_our_subnet() {
+        let keys = keys();
+        let (host_lan, guest_lan, host_at, _) = home();
+        // 192.168.1.10 and the host's LAN port 55008 under the host masks of the test vectors.
+        let (mut host, mut dht) = (session(Role::Host, Some(host_lan)), Fake::default());
+        host.tick(&mut dht, 0);
+        let words = [0xc0a8 ^ 0x1a36, 0x010a ^ 0xac8e, 55008 ^ 0x634b];
+        let published: Vec<_> = (0..3).map(|word| (keys.lan_id(Role::Host, word), Publish::Port(words[usize::from(word)]))).collect();
+        assert_eq!(dht.searches[1..4], published);
+        assert_eq!(dht.searches[6..], [0, 1, 2].map(|word| (keys.lan_id(Role::Guest, word), Publish::No)));
+        dht.searches.clear();
+        host.tick(&mut dht, 30_000);
+        assert_eq!(dht.searches[1..4], published, "with the public mapping, every 30 s");
+        // A word that would be port 0 cannot be stored: then no word is published.
+        let (mut odd, mut dht) = (Session::new(Role::Host, self::keys(), HOST_NONCE, Some((host_lan, 0x634b)), 0), Fake::default());
+        odd.tick(&mut dht, 0);
+        assert!(dht.searches.iter().all(|(_, publish)| !matches!(publish, Publish::Port(_))));
+        // Without a qualified subnet: no words either way.
+        let (mut plain, mut dht) = (session(Role::Host, None), Fake::default());
+        plain.tick(&mut dht, 0);
+        assert_eq!(dht.searches.len(), 3);
+
+        let egress = ip("93.184.216.7");
+        let entries = |ip: Ipv4Addr, words: [u16; 3]| words.map(|word| [SocketAddrV4::new(ip, word)]);
+        let offer = |guest: &mut Session, from: Ipv4Addr, words: [u16; 3]| {
+            for (word, entry) in entries(from, words).iter().enumerate() { guest.values(10, ip("8.8.4.1"), &keys.lan_id(Role::Host, word as u8), entry); }
+        };
+        let fresh = || {
+            let mut guest = session(Role::Guest, Some(guest_lan));
+            guest.observed(0, node(1), SocketAddrV4::new(egress, 40_000));
+            guest
+        };
+        let encode = |ip: Ipv4Addr, port: u16| [(u32::from(ip) >> 16) as u16 ^ 0x1a36, u32::from(ip) as u16 ^ 0xac8e, port ^ 0x634b];
+        // The host's words from a node entry with our own public address: one LAN hint.
+        let (mut guest, mut dht) = (fresh(), Fake::default());
+        offer(&mut guest, egress, words);
+        assert_eq!(guest.counts().pending, 1);
+        guest.tick(&mut dht, 10);
+        assert!(destinations(&mut dht).contains(&host_at));
+        // Two of three words are nothing yet; words under another public address never count.
+        let mut guest = fresh();
+        guest.values(10, ip("8.8.4.1"), &keys.lan_id(Role::Host, 0), &entries(egress, words)[0]);
+        guest.values(10, ip("8.8.4.1"), &keys.lan_id(Role::Host, 2), &entries(egress, words)[2]);
+        offer(&mut guest, ip("93.184.216.8"), words);
+        assert_eq!(guest.counts().pending, 0);
+        // Decoded addresses that are not another host of our own subnet are not probed.
+        for (inside, port) in [("192.168.2.10", 55008), ("192.168.1.20", 55008), ("192.168.1.255", 55008), ("192.168.1.0", 55008), ("93.184.216.9", 55008), ("192.168.1.10", 0)] {
+            let mut guest = fresh();
+            offer(&mut guest, egress, encode(ip(inside), port));
+            assert_eq!(guest.counts().pending, 0, "{inside}:{port}");
+        }
+        // No subnet of our own: the words are not even looked at.
+        let mut guest = session(Role::Guest, None);
+        guest.observed(0, node(1), SocketAddrV4::new(egress, 40_000));
+        offer(&mut guest, egress, words);
+        assert_eq!(guest.counts().pending, 0);
     }
 
     #[test]
