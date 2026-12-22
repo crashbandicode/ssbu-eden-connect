@@ -228,9 +228,21 @@ impl Session {
         }
     }
 
+    /// No usable seed means there is no public route. Local discovery can still succeed.
+    pub(crate) fn bootstrap_finished(&mut self, seeded: bool) {
+        if !seeded && self.lan.is_none() && self.first_node.is_none() {
+            self.failed = Some(Cause::DhtUnreachable);
+        }
+    }
+
+    /// A valid reply can lack an address echo. It proves reachability, not a NAT mapping.
+    pub(crate) fn node_answered(&mut self, now: u64) {
+        self.first_node.get_or_insert(now);
+    }
+
     /// A DHT node answered one of our own queries and reported where it saw us.
     pub(crate) fn observed(&mut self, now: u64, node: SocketAddrV4, observed: SocketAddrV4) {
-        let _ = self.first_node.get_or_insert(now);
+        self.node_answered(now);
         self.samples.add(node, observed);
     }
 
@@ -244,7 +256,7 @@ impl Session {
     /// under the credit limits and proves nothing.
     pub(crate) fn values(&mut self, now: u64, issuer: Ipv4Addr, id: &Id, endpoints: &[SocketAddrV4]) {
         if self.over(now) || self.hs.peer().is_some() { return; }
-        let _ = self.first_node.get_or_insert(now);
+        self.node_answered(now);
         if *id == self.peer_ids[1] {
             // A symmetric mapping differs per destination: recorded, never probed.
             self.symmetric_seen |= !endpoints.is_empty();
@@ -975,6 +987,37 @@ mod tests {
         host.values(0, ip("8.8.4.1"), &keys.id(Role::Guest, true), &[public(7, 7000)]);
         assert_eq!(running(host.tick(&mut dht, 0)), Some(Phase::Waiting));
         assert!(dht.sent.is_empty());
+    }
+
+    #[test]
+    fn exhausted_bootstrap_fails_immediately_only_without_lan_or_a_node() {
+        let mut dht = Fake::default();
+        for role in [Role::Host, Role::Guest] {
+            let mut empty = session(role, None);
+            empty.bootstrap_finished(false);
+            assert_eq!(failed(empty.tick(&mut dht, 1)), Some(Cause::DhtUnreachable));
+            assert!(dht.searches.is_empty());
+            let lan = Lan::usable(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::from(0xffffff00));
+            let mut local = session(role, lan);
+            local.bootstrap_finished(false);
+            assert!(running(local.tick(&mut dht, 1)).is_some());
+            let mut seeded = session(role, None);
+            seeded.bootstrap_finished(true);
+            assert!(running(seeded.tick(&mut dht, 1)).is_some());
+            assert_eq!(failed(seeded.tick(&mut dht, NO_NODE_MS)), Some(Cause::DhtUnreachable));
+            dht.searches.clear();
+        }
+    }
+
+    #[test]
+    fn a_valid_dht_token_reply_needs_no_ip_echo_to_prove_reachability() {
+        let mut guest = session(Role::Guest, None);
+        guest.node_answered(1);
+        assert_eq!(guest.nat_class(), nat::UNKNOWN);
+        assert_eq!(guest.counts().nodes, 0);
+        let mut dht = Fake::default();
+        assert!(running(guest.tick(&mut dht, NO_NODE_MS)).is_some());
+        assert_eq!(failed(guest.tick(&mut dht, GUEST_WAIT_MS)), Some(Cause::NoRoom));
     }
 
     #[test]

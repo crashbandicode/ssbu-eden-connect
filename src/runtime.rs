@@ -586,6 +586,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut new_host=false;
     let mut attempt: Option<p2p::Attempt> = None;
     let mut resolver = public_address::Resolver::default();
+    let mut bootstrap = p2p::Resolver::default();
     let mut editor = editor::Editor::new();
     let mut epoch = 0u32;
     let mut scratch = vec![0; crate::proxy::MAX_UDP];
@@ -619,7 +620,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         // A room by code: the search runs on this worker until it ends or hands the socket on.
         let mut p2p_failure = None;
         if let Some(search) = attempt.as_mut() {
-            match search.service() {
+            match search.service(&mut bootstrap) {
                 p2p::Outcome::Running => (),
                 p2p::Outcome::Failed(end) => {
                     attempt = None;
@@ -877,7 +878,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             event_log::append(&format!("ldn first {observed}"));
         });
         std::thread::sleep(Duration::from_millis(
-            crate::outbox::forward_period_ms(session.is_some(), editor.forwarding()),
+            crate::outbox::forward_period_ms(session.is_some() || attempt.is_some(), editor.forwarding()),
         ));
     }
 }

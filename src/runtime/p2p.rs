@@ -6,7 +6,7 @@
 use super::{event, local_scene, mode_provider::now_ms, normal_io, room_status, BoundUdp};
 use crate::p2p::{
     code::{self, Code, Keys, Role},
-    session::{Connected, Dht, Lan, Publish, Session, Step},
+    session::{scope, Connected, Dht, Lan, Publish, Scope, Session, Step},
     state::{End, State, P2P},
 };
 use eden_mainline_adapter::{event_kind, DatagramSocket, Rendezvous};
@@ -93,20 +93,33 @@ const SEEDS: [(&CStr, u16); 4] = [
     (c"router.utorrent.com", 6881), (c"dht.libtorrent.org", 25401),
 ];
 
-fn resolve(name: &CStr) -> Option<Ipv4Addr> {
+/// One outstanding SDK lookup across all visits. The worker, not the attempt, owns its
+/// handle. Cancellation never joins a blocked call or leaves a helper running more names.
+#[derive(Default)]
+pub(super) struct Resolver(Option<JoinHandle<Vec<SocketAddrV4>>>);
+
+fn resolve(name: &CStr, port: u16) -> Vec<SocketAddrV4> {
+    let mut seeds = Vec::new();
     unsafe {
         let mut hints: libc::addrinfo = std::mem::zeroed();
         hints.ai_family = libc::AF_INET;
         hints.ai_socktype = libc::SOCK_DGRAM;
         let mut found = std::ptr::null_mut();
-        if libc::getaddrinfo(name.as_ptr().cast(), std::ptr::null(), &hints, &mut found) != 0 || found.is_null() { return None; }
-        let entry = &*found;
-        let ip = (entry.ai_family == libc::AF_INET && !entry.ai_addr.is_null()
-            && entry.ai_addrlen as usize >= size_of::<libc::sockaddr_in>())
-            .then(|| Ipv4Addr::from((*entry.ai_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr.to_ne_bytes()));
+        if libc::getaddrinfo(name.as_ptr().cast(), std::ptr::null(), &hints, &mut found) != 0 || found.is_null() { return seeds; }
+        // The adapter admits 64 public seeds. Bound both work and storage per name.
+        let mut current = found;
+        for _ in 0..64 {
+            let Some(entry) = current.as_ref() else { break };
+            current = entry.ai_next;
+            if entry.ai_family != libc::AF_INET || entry.ai_addr.is_null()
+                || (entry.ai_addrlen as usize) < size_of::<libc::sockaddr_in>() { continue; }
+            let ip = Ipv4Addr::from((*entry.ai_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr.to_ne_bytes());
+            let addr = SocketAddrV4::new(ip, port);
+            if scope(ip) == Scope::Public && !seeds.contains(&addr) { seeds.push(addr); }
+        }
         libc::freeaddrinfo(found);
-        ip
     }
+    seeds
 }
 
 /// The console's address and netmask, when the SDK of this boot has the call. Worker only.
@@ -129,7 +142,8 @@ pub(super) struct Attempt {
     rendezvous: Rendezvous,
     session: Session,
     ids: Vec<[u8; 20]>,
-    dns: Option<JoinHandle<Vec<SocketAddrV4>>>,
+    next_seed: usize,
+    seeded: bool,
     code: Code,
     started: u64,
     shown: Option<State>,
@@ -150,6 +164,7 @@ impl Attempt {
         let code = code.or_else(|| code::generate(word)).ok_or_else(|| fail(End::Socket))?;
         let keys = Keys::try_derive(&code, code::PRODUCTION).ok_or_else(|| fail(End::Memory))?;
         let derive_ms = now_ms().saturating_sub(started);
+        if !normal_io() || !local_scene::MODE.permits(Some(visit)) { return Err(fail(End::Cancelled)); }
         let mut nonce = [0; 16];
         crate::entropy::fill(&mut nonce).map_err(|_| fail(End::Socket))?;
         // The role's LAN port lets the peer's broadcast find us; any port serves the rest.
@@ -170,17 +185,10 @@ impl Attempt {
         let ids = [Role::Host, Role::Guest].into_iter()
             .flat_map(|role| [keys.id(role, false), keys.id(role, true), keys.lan_id(role, 0), keys.lan_id(role, 1), keys.lan_id(role, 2)])
             .collect();
-        let dns = std::thread::Builder::new().name("ssc-p2p-dns".into()).stack_size(32 * 1024).spawn(move || {
-            // getaddrinfo is synchronous: it runs here, and only while the visit lasts.
-            SEEDS.iter().filter_map(|(name, port)| {
-                let live = normal_io() && local_scene::MODE.permits(Some(visit));
-                live.then(|| resolve(name)).flatten().map(|ip| SocketAddrV4::new(ip, *port))
-            }).collect::<Vec<_>>()
-        }).ok();
-        event(&format!("p2p start role={} lan={} port={port} derive_ms={derive_ms} dns={}",
-            if host { "host" } else { "guest" }, if lan.is_some() { "on" } else { "off" }, if dns.is_some() { "started" } else { "unavailable" }));
+        event(&format!("p2p start role={} lan={} port={port} derive_ms={derive_ms}",
+            if host { "host" } else { "guest" }, if lan.is_some() { "on" } else { "off" }));
         let session = Session::new(role, keys, nonce, lan.map(|lan| (lan, bound)), now_ms());
-        Ok(Self { visit, socket, rendezvous, session, ids, dns, code, started, shown: None })
+        Ok(Self { visit, socket, rendezvous, session, ids, next_seed: 0, seeded: false, code, started, shown: None })
     }
 
     pub(super) fn visit(&self) -> NonZeroU64 { self.visit }
@@ -189,18 +197,40 @@ impl Attempt {
     /// For the host's screen only.
     pub(super) fn code(&self) -> Code { self.code }
 
-    /// One worker pass: at most 32 datagrams and 64 events, then the session's timers.
-    pub(super) fn service(&mut self) -> Outcome {
-        let now = now_ms();
-        if self.dns.as_ref().is_some_and(JoinHandle::is_finished) {
-            let seeds = self.dns.take().and_then(|thread| thread.join().ok()).unwrap_or_default();
-            let seeded = self.rendezvous.seed(&seeds).is_ok();
-            event(&format!("p2p seeds count={} ok={seeded}", seeds.len()));
+    /// Feed each result into the live traversals before resolving the next name. No stale
+    /// result can cross an attempt: index zero means this attempt never started a lookup.
+    fn bootstrap(&mut self, resolver: &mut Resolver) {
+        if self.next_seed > SEEDS.len() { return; }
+        if resolver.0.as_ref().is_some_and(|thread| !thread.is_finished()) { return; }
+        if let Some(thread) = resolver.0.take() {
+            let seeds = thread.join().unwrap_or_default();
+            if self.next_seed != 0 && !seeds.is_empty() {
+                let ok = self.rendezvous.seed(&seeds).is_ok();
+                self.seeded |= ok;
+                event(&format!("p2p seeds count={} ok={ok}", seeds.len()));
+            }
         }
+        if let Some(&(name, port)) = SEEDS.get(self.next_seed) {
+            let visit = self.visit;
+            resolver.0 = std::thread::Builder::new().name("ssc-p2p-dns".into()).stack_size(32 * 1024).spawn(move || {
+                if normal_io() && local_scene::MODE.permits(Some(visit)) { resolve(name, port) }
+                else { Vec::new() }
+            }).ok();
+        } else {
+            self.session.bootstrap_finished(self.seeded);
+        }
+        self.next_seed += 1;
+    }
+
+    /// One worker pass: at most 32 datagrams and 64 events, then the session's timers.
+    pub(super) fn service(&mut self, resolver: &mut Resolver) -> Outcome {
+        self.bootstrap(resolver);
+        let now = now_ms();
         self.rendezvous.tick();
         for _ in 0..64 {
             let Some(found) = self.rendezvous.next_event() else { break };
             match (found.kind, found.address) {
+                (event_kind::TOKEN | event_kind::ANNOUNCE_ACK, Some(_)) => self.session.node_answered(now),
                 (event_kind::OBSERVED, Some(node)) => {
                     if let Some(seen) = found.observed { self.session.observed(now, node, seen); }
                 }
