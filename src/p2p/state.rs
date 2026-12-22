@@ -110,6 +110,9 @@ impl State {
 pub enum Step {
     Overflow, Derive, Published, Ready, PeerSeen, PunchSent, PunchReceived, Confirmed,
     NextPrepared, NextAck, NextReady, Refreshing,
+    /// R641: the main record's token, announce and ack, then the Ready and Hello exchange.
+    MainToken, MainAnnounce, MainAck, ReadySent, ReadyReceived, HelloSent, HelloDirect, HelloAfterReady,
+    ChallengeSent, ChallengeReceived, HelloRetryAdvanced,
     /// A step this build does not know.
     Other,
 }
@@ -130,6 +133,17 @@ impl Step {
             Self::NextAck => "next_ack",
             Self::NextReady => "next_ready",
             Self::Refreshing => "code_refreshing",
+            Self::MainToken => "main_token",
+            Self::MainAnnounce => "main_announce",
+            Self::MainAck => "main_ack",
+            Self::ReadySent => "ready_sent",
+            Self::ReadyReceived => "ready_received",
+            Self::HelloSent => "hello_sent",
+            Self::HelloDirect => "hello_direct",
+            Self::HelloAfterReady => "hello_after_ready",
+            Self::ChallengeSent => "challenge_sent",
+            Self::ChallengeReceived => "challenge_received",
+            Self::HelloRetryAdvanced => "hello_retry_advanced",
             Self::Other => "mark_other",
         }
     }
@@ -456,7 +470,13 @@ mod tests {
         assert_eq!(marks.at(750), 790, "the first ACK follows derivation on the same clock");
         assert_eq!(marks.line(Published, 750).as_deref(), Some("p2p published ms=790"));
         assert_eq!(Marks::since(5_000, 4_000).line(Derive, 7).as_deref(), Some("p2p derive ms=7"), "never before acceptance");
-        for step in all.into_iter().chain([Overflow]) {
+        // R641 steps 12 to 22, each by its own name on the same clock.
+        let later = [MainToken, MainAnnounce, MainAck, ReadySent, ReadyReceived, HelloSent, HelloDirect, HelloAfterReady, ChallengeSent, ChallengeReceived, HelloRetryAdvanced];
+        let names: Vec<_> = later.iter().map(|step| Marks::since(0, 0).line(*step, 5).unwrap()).collect();
+        assert_eq!(names, ["p2p main_token ms=5", "p2p main_announce ms=5", "p2p main_ack ms=5", "p2p ready_sent ms=5", "p2p ready_received ms=5",
+            "p2p hello_sent ms=5", "p2p hello_direct ms=5", "p2p hello_after_ready ms=5", "p2p challenge_sent ms=5", "p2p challenge_received ms=5",
+            "p2p hello_retry_advanced ms=5"]);
+        for step in all.into_iter().chain(later).chain([Overflow]) {
             let name = step.name();
             assert!(!name.contains("refus") && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'), "{name}");
         }

@@ -348,6 +348,17 @@ impl Attempt {
                 mark::NEXT_ACK => Step::NextAck,
                 mark::NEXT_READY => Step::NextReady,
                 mark::REFRESHING => Step::Refreshing,
+                mark::MAIN_TOKEN => Step::MainToken,
+                mark::MAIN_ANNOUNCE => Step::MainAnnounce,
+                mark::MAIN_ACK => Step::MainAck,
+                mark::READY_SENT => Step::ReadySent,
+                mark::READY_RECEIVED => Step::ReadyReceived,
+                mark::HELLO_SENT => Step::HelloSent,
+                mark::HELLO_DIRECT => Step::HelloDirect,
+                mark::HELLO_AFTER_READY => Step::HelloAfterReady,
+                mark::CHALLENGE_SENT => Step::ChallengeSent,
+                mark::CHALLENGE_RECEIVED => Step::ChallengeReceived,
+                mark::HELLO_RETRY_ADVANCED => Step::HelloRetryAdvanced,
                 _ => Step::Other,
             };
             if let Some(line) = marks.line(step, record.elapsed_ms) { event(&line); }
@@ -364,9 +375,11 @@ impl Attempt {
         // draining marks to the card, never at the tick's earlier input time.
         let elapsed = now_ms().saturating_sub(self.accepted);
         Self::marks(room, &mut self.marks);
-        ticked.map_err(|error| end_of(&error))?;
         let progress = room.progress();
+        // R641: a handoff that became ready on a tick that also ended the room wins over the
+        // end, so it is taken before the tick's own status is looked at.
         let handoff = room.take_handoff();
+        if handoff.is_none() { ticked.map_err(|error| end_of(&error))?; }
         self.view = View {
             opened: true,
             first_ack_ms: progress.first_ack_ms.map(|ms| self.marks.at(ms)),
