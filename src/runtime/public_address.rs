@@ -4,7 +4,8 @@ use super::{libc, local_scene, Socket, Udp};
 use crate::stun;
 use std::ffi::CStr;
 use std::net::{Ipv4Addr, SocketAddrV4};
-use std::thread::JoinHandle;
+use std::num::NonZeroU64;
+use crate::helper::{Helper, Poll};
 use std::time::{Duration, Instant};
 
 const SERVERS: [(&CStr, u16); 2] = [(c"stun.cloudflare.com", 3478), (c"stun.l.google.com", 19302)];
@@ -57,8 +58,19 @@ pub(super) fn resolve(name: &CStr) -> Option<Ipv4Addr> {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Resolver(Option<(u32, usize, JoinHandle<Option<Ipv4Addr>>)>);
+type Job = (&'static CStr, NonZeroU64, Instant, usize);
+
+fn lookup((name, visit, started, attempt): Job) -> Option<Ipv4Addr> {
+    if local_scene::MODE.permits(Some(visit)) && started.elapsed().as_secs() == attempt as u64 { resolve(name) } else { None }
+}
+
+/// The lookup that is out (owner epoch, server) and the one helper thread that runs lookups,
+/// kept for good: no thread starts or ends per name.
+pub(super) struct Resolver(Option<(u32, usize)>, Helper<Job, Option<Ipv4Addr>>);
+
+impl Default for Resolver {
+    fn default() -> Self { Self(None, Helper::new("eden-dns", None, lookup)) }
+}
 
 impl Resolver {
     pub fn service(&mut self, socket: &mut Udp, epoch: u32, alone: bool) {
@@ -70,9 +82,13 @@ impl Resolver {
             return;
         }
         let attempt = elapsed as usize;
-        if self.0.as_ref().is_some_and(|(_, _, job)| job.is_finished()) {
-            let (owner, server, job) = self.0.take().unwrap();
-            let ip = job.join().ok().flatten();
+        if let Some((owner, server)) = self.0 {
+            let ip = match self.1.take() {
+                Poll::Busy => return,
+                Poll::Done(ip) => ip,
+                Poll::Idle | Poll::Lost => None,
+            };
+            self.0 = None;
             if owner == epoch && server == attempt {
                 if let Some(ip) = ip {
                     let target = SocketAddrV4::new(ip, SERVERS[server].1);
@@ -83,18 +99,10 @@ impl Resolver {
                 }
             }
         }
-        if self.0.is_none() && probe.attempted != Some(attempt) {
+        if probe.attempted != Some(attempt) {
             probe.attempted = Some(attempt);
             let (name, _) = SERVERS[attempt];
-            let visit = socket.1;
-            let started = probe.started;
-            if let Ok(job) = std::thread::Builder::new().name("eden-dns".into()).spawn(move || {
-                if local_scene::MODE.permits(Some(visit)) && started.elapsed().as_secs() == attempt as u64 {
-                    resolve(name)
-                } else { None }
-            }) {
-                self.0 = Some((epoch, attempt, job));
-            }
+            if self.1.post((name, socket.1, probe.started, attempt)) { self.0 = Some((epoch, attempt)); }
         }
     }
 }

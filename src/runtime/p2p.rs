@@ -21,8 +21,8 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     num::NonZeroU64,
     sync::Arc,
-    thread::JoinHandle,
 };
+use crate::helper::{Helper, Poll};
 
 /// What the room transport lets through on this socket.
 pub(super) enum Gate {
@@ -90,10 +90,18 @@ const SEEDS: [(&CStr, u16); 4] = [
     (c"router.utorrent.com", 6881), (c"dht.libtorrent.org", 25401),
 ];
 
-/// One outstanding SDK lookup across all visits. The worker, not the attempt, owns its
-/// handle. Cancellation never joins a blocked call or leaves a helper running more names.
-#[derive(Default)]
-pub(super) struct Resolver(Option<JoinHandle<Vec<SocketAddrV4>>>);
+/// One outstanding SDK lookup across all visits, on one helper thread that the worker keeps
+/// for good: no thread starts or ends per name. Cancellation never waits on a blocked call
+/// or leaves the helper running more names.
+pub(super) struct Resolver(Helper<(&'static CStr, u16, NonZeroU64), Vec<SocketAddrV4>>);
+
+impl Default for Resolver {
+    fn default() -> Self { Self(Helper::new("ssc-p2p-dns", Some(32 * 1024), lookup)) }
+}
+
+fn lookup((name, port, visit): (&'static CStr, u16, NonZeroU64)) -> Vec<SocketAddrV4> {
+    if normal_io() && local_scene::MODE.permits(Some(visit)) { resolve(name, port) } else { Vec::new() }
+}
 
 /// A unicast address the public DHT can use: not private, shared, loopback, link-local,
 /// documentation, benchmark, multicast or reserved.
@@ -261,21 +269,17 @@ impl Attempt {
     /// result can cross an attempt: index zero means this attempt never started a lookup.
     fn bootstrap(&mut self, resolver: &mut Resolver) {
         if self.next_seed > SEEDS.len() { return; }
-        if resolver.0.as_ref().is_some_and(|thread| !thread.is_finished()) { return; }
-        if let Some(thread) = resolver.0.take() {
-            let seeds = thread.join().unwrap_or_default();
-            if let Some(room) = self.room.as_mut().filter(|_| self.next_seed != 0 && !seeds.is_empty()) {
+        match resolver.0.take() {
+            Poll::Busy => return,
+            Poll::Done(seeds) => if let Some(room) = self.room.as_mut().filter(|_| self.next_seed != 0 && !seeds.is_empty()) {
                 let ok = room.seed(&seeds).is_ok();
                 self.seeded |= ok;
                 event(&format!("p2p seeds count={} ok={ok}", seeds.len()));
-            }
+            },
+            Poll::Idle | Poll::Lost => (),
         }
         if let Some(&(name, port)) = SEEDS.get(self.next_seed) {
-            let visit = self.visit;
-            resolver.0 = std::thread::Builder::new().name("ssc-p2p-dns".into()).stack_size(32 * 1024).spawn(move || {
-                if normal_io() && local_scene::MODE.permits(Some(visit)) { resolve(name, port) }
-                else { Vec::new() }
-            }).ok();
+            resolver.0.post((name, port, self.visit));
         } else {
             // No seed and no LAN: no route at all, unless a node answered already.
             self.unreachable = state::unreachable(self.seeded, self.lan.is_some(), self.view.first_ack_ms.is_some());

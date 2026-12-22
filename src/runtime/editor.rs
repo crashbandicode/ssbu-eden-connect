@@ -9,7 +9,7 @@ use super::{model::Command, room_status, last_session};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::thread::JoinHandle;
+use crate::helper::{Helper, Poll};
 
 pub(super) use crate::form_input::Action;
 pub(super) static REQUEST: crate::form_input::FormRequests = crate::form_input::FormRequests::new();
@@ -126,8 +126,10 @@ pub(super) struct Editor {
     port: u16,
     seats: RoomSeats,
     password: String,
-    pending: Option<(u32, Field, JoinHandle<KeyboardResult>)>,
+    pending: Option<(u32, Field)>,
+    keyboard: Helper<(Field, String), KeyboardResult>,
 }
+fn show((field, initial): (Field, String)) -> KeyboardResult { keyboard::show_native(field, &initial) }
 fn label<const N:usize>(value: &str) -> [u8; N] {
     let mut output = [0;N];
     if value.len() < N { output[..value.len()].copy_from_slice(value.as_bytes()); }
@@ -137,7 +139,7 @@ impl Editor {
     pub(super) fn new() -> Self {
         Self {visit:0,submitted:false,hosting:false,signin:None,private:false,code:None,official:None,profile:Profile::Eden,editing_account:false,trial:Default::default(),online:None,preparing_region:None,switching:None,unowned:None,solo:None,lobby_editor:None,
             account:Account::default(),account_note:"Choose Sign in",account_initialized:false,
-            ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None}
+            ip:None,port:24872,seats:RoomSeats::MAX,password:String::new(),pending:None,keyboard:Helper::new("eden-keyboard",None,show)}
     }
 
     fn initialize_account(&mut self) {
@@ -185,19 +187,24 @@ impl Editor {
             Field::Port => self.port.to_string(),
             Field::Password | Field::AccountPassword | Field::Email | Field::Code => String::new(),
         };
-        let applet=std::thread::Builder::new().name("eden-keyboard".into())
-            .spawn(move || keyboard::show_native(field,&initial));
-        match applet {
-            Ok(thread)=>{crate::form_state::FORM.keyboard_shown(field.typed());self.pending=Some((self.visit,field,thread))},
+        // The applet runs on the one keyboard helper: no thread starts or ends per field.
+        if self.keyboard.post((field,initial)) {
+            crate::form_state::FORM.keyboard_shown(field.typed());self.pending=Some((self.visit,field));
+        } else {
             // restriction: KEYBOARD
-            Err(_)=>{crate::form_state::FORM.keyboard(field.typed(),Outcome::Fail);REQUEST.finished(self.visit);self.publish("Keyboard unavailable");}
+            crate::form_state::FORM.keyboard(field.typed(),Outcome::Fail);REQUEST.finished(self.visit);self.publish("Keyboard unavailable");
         }
     }
     fn complete(&mut self) {
-        if !self.pending.as_ref().is_some_and(|p|p.2.is_finished()) { return; }
-        let (visit,field,thread)=self.pending.take().unwrap();
+        let Some((visit,field))=self.pending else { return };
+        let result=match self.keyboard.take() {
+            Poll::Busy => return,
+            Poll::Done(result) => Some(result),
+            Poll::Idle | Poll::Lost => None,
+        };
+        self.pending=None;
         REQUEST.finished(visit);
-        let Ok(result)=thread.join() else {
+        let Some(result)=result else {
             crate::form_state::FORM.keyboard(field.typed(), Outcome::Fail);
             // restriction: KEYBOARD
             self.publish("Keyboard unavailable");
