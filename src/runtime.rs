@@ -442,9 +442,9 @@ fn end_attempt(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
 // One worker pass of a room by code, in its own frame. A host's failed search is returned so
 // that its waiting room ends with that reason; a guest's is published here.
 #[inline(never)]
-fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>, nick: &str) -> Option<&'static str> {
+fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>, nick: &str, bootstrap: &mut p2p::Resolver) -> Option<&'static str> {
     let search = attempt.as_mut()?;
-    match search.service() {
+    match search.service(bootstrap) {
         p2p::Outcome::Running => None,
         p2p::Outcome::Failed(end) => {
             *attempt = None;
@@ -626,6 +626,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut new_host=false;
     let mut attempt: Option<Box<p2p::Attempt>> = None;
     let mut resolver = public_address::Resolver::default();
+    let mut bootstrap = p2p::Resolver::default();
     let mut editor = editor::Editor::new();
     let mut epoch = 0u32;
     let mut scratch = vec![0; crate::proxy::MAX_UDP];
@@ -657,7 +658,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         }
         editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host,&mut attempt));
         // A room by code: the search runs on this worker until it ends or hands the socket on.
-        let p2p_failure = search_room(&mut attempt, &mut session, &nick);
+        let p2p_failure = search_room(&mut attempt, &mut session, &nick, &mut bootstrap);
         flush_socket_errors();
         if let Some(line) = quickplay::rating_write_line(&mut rating_seen) { event(&line); }
         if session.is_none(){
@@ -884,7 +885,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             event_log::append(&format!("ldn first {observed}"));
         });
         std::thread::sleep(Duration::from_millis(
-            crate::outbox::forward_period_ms(session.is_some(), editor.forwarding()),
+            crate::outbox::forward_period_ms(session.is_some() || attempt.is_some(), editor.forwarding()),
         ));
     }
 }
