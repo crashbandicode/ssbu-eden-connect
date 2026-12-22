@@ -25,7 +25,10 @@ struct Alive<'a, J, R>(&'a Shared<J, R>, bool);
 
 impl<J, R> Drop for Alive<'_, J, R> {
     fn drop(&mut self) {
-        if !self.1 { *self.0 .0.lock().unwrap_or_else(PoisonError::into_inner) = Slot::Dead; }
+        if !self.1 {
+            *self.0 .0.lock().unwrap_or_else(PoisonError::into_inner) = Slot::Dead;
+            self.0 .1.notify_all();
+        }
     }
 }
 
@@ -59,7 +62,29 @@ impl<J: Send + 'static, R: Send + 'static> Helper<J, R> {
             let answer = run(job);
             alive.1 = true;
             *shared.0.lock().unwrap_or_else(PoisonError::into_inner) = Slot::Answer(answer);
+            shared.1.notify_all();
         }
+    }
+
+    /// A job is out: running, or finished and not yet taken.
+    pub fn out(&self) -> bool { self.busy }
+
+    /// The job that is out has ended; `take` will not answer `Busy`.
+    pub fn finished(&self) -> bool {
+        self.busy && self.shared.as_ref().is_none_or(|shared| {
+            matches!(*shared.0.lock().unwrap_or_else(PoisonError::into_inner), Slot::Answer(_) | Slot::Dead)
+        })
+    }
+
+    /// As `take`, but waits for the job that is out, as a join would. Plugin threads only.
+    pub fn wait(&mut self) -> Poll<R> {
+        if let (true, Some(shared)) = (self.busy, self.shared.clone()) {
+            let mut slot = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+            while matches!(*slot, Slot::Job(_) | Slot::Running) {
+                slot = shared.1.wait(slot).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        self.take()
     }
 
     /// Hand over one job. False when one is still out or no helper could be started.
@@ -76,7 +101,7 @@ impl<J: Send + 'static, R: Send + 'static> Helper<J, R> {
         }
         let Some(shared) = &self.shared else { return false };
         *shared.0.lock().unwrap_or_else(PoisonError::into_inner) = Slot::Job(job);
-        shared.1.notify_one();
+        shared.1.notify_all();
         self.busy = true;
         true
     }
@@ -97,6 +122,39 @@ impl<J: Send + 'static, R: Send + 'static> Helper<J, R> {
             other => { *slot = other; Poll::Busy }
         }
     }
+}
+
+type Boxed<R> = Box<dyn FnOnce() -> R + Send>;
+
+fn call<R>(job: Boxed<R>) -> R { job() }
+
+/// A helper whose jobs carry their own state. It stands where an `Option<JoinHandle<R>>`
+/// stood, with the same questions, but its thread is kept for good.
+pub struct Runner<R>(Helper<Boxed<R>, R>);
+
+impl<R: Send + 'static> Runner<R> {
+    pub const fn new() -> Self { Self(Helper::new("ssc-helper", None, call::<R>)) }
+    /// False when a job is still out or no helper could be started; the job is dropped then.
+    /// The name and stack size are those of the first job: the thread is started once.
+    pub fn start(&mut self, name: &'static str, stack: Option<usize>, job: impl FnOnce() -> R + Send + 'static) -> bool {
+        if self.0.shared.is_none() { (self.0.name, self.0.stack) = (name, stack); }
+        self.0.post(Box::new(job))
+    }
+    pub fn is_some(&self) -> bool { self.0.out() }
+    pub fn is_none(&self) -> bool { !self.0.out() }
+    pub fn is_finished(&self) -> bool { self.0.finished() }
+    /// The answer of a finished job, once; `None` if the helper died on it or the job still runs.
+    pub fn join(&mut self) -> Option<R> {
+        match self.0.take() { Poll::Done(answer) => Some(answer), _ => None }
+    }
+    /// Waits for the job that is out, then its answer as `join`.
+    pub fn wait(&mut self) -> Option<R> {
+        match self.0.wait() { Poll::Done(answer) => Some(answer), _ => None }
+    }
+}
+
+impl<R: Send + 'static> Default for Runner<R> {
+    fn default() -> Self { Self::new() }
 }
 
 #[cfg(test)]
@@ -128,6 +186,24 @@ mod tests {
             assert_eq!(answer(&mut helper), Some((n + 1, thread)));
         }
         assert!(matches!(helper.take(), Poll::Idle));
+    }
+
+    #[test]
+    fn a_runner_answers_like_a_thread_handle_and_keeps_one_thread() {
+        let mut runner: Runner<(u32, ThreadId)> = Runner::new();
+        assert!(runner.is_none() && !runner.is_finished() && runner.join().is_none());
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let theirs = gate.clone();
+        assert!(runner.start("test-runner", None, move || { theirs.wait(); (1, std::thread::current().id()) }));
+        assert!(runner.is_some() && !runner.is_finished() && runner.join().is_none());
+        assert!(!runner.start("test-runner", None, || (9, std::thread::current().id())), "a second job while one is out");
+        gate.wait();
+        let (first, thread) = runner.wait().unwrap();
+        assert_eq!(first, 1);
+        assert!(runner.is_none());
+        assert!(runner.start("test-runner", None, move || (2, std::thread::current().id())));
+        while !runner.is_finished() { std::thread::yield_now(); }
+        assert_eq!(runner.join(), Some((2, thread)));
     }
 
     #[test]

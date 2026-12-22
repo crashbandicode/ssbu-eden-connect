@@ -4,7 +4,8 @@ use super::super::{close_udp, errno, libc, native};
 use super::Attempt;
 use crate::relay::park_transport::{ManagedSocket, REGISTRY};
 use crate::runtime::quickplay::{BoundService, park};
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::helper::Runner;
+use std::sync::{Mutex, PoisonError};
 use std::{
     ffi::CStr,
     io::{self, Read, Write},
@@ -149,36 +150,35 @@ fn lookup(name: &CStr) -> io::Result<Ipv4Addr> {
 
 const SLICE: Duration = Duration::from_millis(10);
 pub(super) fn resolve(a: &Attempt, name: &'static CStr) -> io::Result<Ipv4Addr> {
-    // getaddrinfo is synchronous. An expired lookup may only free its own result.
-    static RESOLVING: AtomicBool = AtomicBool::new(false);
+    // getaddrinfo is synchronous, on one helper thread kept for good. An expired lookup may
+    // only free its own result: its answer stays with the helper until the next call drops it.
+    static DNS: Mutex<Runner<io::Result<Ipv4Addr>>> = Mutex::new(Runner::new());
     a.check()?;
-    if RESOLVING.swap(true, Ordering::AcqRel) {
-        return Err(io::ErrorKind::WouldBlock.into());
+    let mut dns = DNS.lock().unwrap_or_else(PoisonError::into_inner);
+    if dns.is_some() {
+        if !dns.is_finished() { return Err(io::ErrorKind::WouldBlock.into()); }
+        let _ = dns.join();
     }
     let visit = a.visit;
     let deadline = a.deadline;
     let serial = a.trial_serial;
-    let job = thread::Builder::new()
-        .name("ssc-https-dns".into())
-        .stack_size(32 * 1024)
-        .spawn(move || {
-            let result = visit
+    if !dns.start("ssc-https-dns", Some(32 * 1024), move || {
+            visit
                 .check(super::current().filter(|_|serial.is_none_or(super::trial::valid)), deadline)
                 .and_then(|_| {
                     let owner = park::account_owner(visit)?;
                     let _permit = owner.map(park::permit).transpose()?;
                     lookup(name)
-                });
-            RESOLVING.store(false, Ordering::Release);
-            result
-        })
-        .inspect_err(|_| RESOLVING.store(false, Ordering::Release))?;
-    while !job.is_finished() {
+                })
+        }) { return Err(io::ErrorKind::OutOfMemory.into()); }
+    drop(dns);
+    loop {
         a.check()?;
+        let mut dns = DNS.lock().unwrap_or_else(PoisonError::into_inner);
+        if dns.is_finished() { return dns.join().ok_or(io::ErrorKind::BrokenPipe)?; }
+        drop(dns);
         thread::sleep(SLICE);
     }
-    a.check()?;
-    job.join().map_err(|_| io::ErrorKind::BrokenPipe)?
 }
 
 // Bind without listening, then close before ShowWebPage. The callback port is

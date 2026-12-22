@@ -14,9 +14,9 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    thread::JoinHandle,
     time::Instant,
 };
+use crate::helper::Runner;
 
 pub(in crate::runtime) const LAN_MESSAGE: &str = "Opening LAN sign-in";
 const STORE: &str = "sd:/ultimate/smash-switch-connect/opensmash";
@@ -43,13 +43,16 @@ pub(in crate::runtime) fn cancel_and_is_busy() -> bool {
 pub(in crate::runtime) struct Trial {
     login: Login,
     saved: Saved,
-    job: Option<JoinHandle<io::Result<Completion>>>,
+    /// The sign-in job, on one helper thread kept for good.
+    job: Runner<io::Result<Completion>>,
     message: Option<&'static str>,
     // Why the last sign-in job ended without a grant, for the Online banner.
     ended: Option<crate::relay::quickplay::service::switching::Cause>,
     region: super::regional::Worker,
     started: Option<Instant>,
     maintenance: Option<Renewal>,
+    /// The renewal that `maintenance` describes, on one helper thread kept for good.
+    ticket: Runner<(Login, io::Result<()>)>,
     native: Option<NativeAttempt>,
 }
 struct NativeAttempt {
@@ -60,7 +63,6 @@ struct NativeAttempt {
 struct Renewal {
     visit: Visit,
     serial: u64,
-    job: JoinHandle<(Login, io::Result<()>)>,
 }
 
 fn unix_seconds() -> io::Result<i64> {
@@ -211,10 +213,10 @@ impl Trial {
         -> Result<(), &'static str> {
         let visit = current().ok_or("Local Wireless ended")?;
         let serial = serial();
-        if let Some(job) = &self.maintenance {
-            if !job.job.is_finished() { return Ok(()); }
+        if self.maintenance.is_some() {
+            if !self.ticket.is_finished() { return Ok(()); }
             let job = self.maintenance.take().unwrap();
-            let (account, result) = job.job.join().map_err(|_| "Ticket renewal failed")?;
+            let (account, result) = self.ticket.join().ok_or("Ticket renewal failed")?;
             if job.visit != visit || job.serial != serial { return Ok(()); }
             self.login = account;
             if !self.login.signed_in() { return Err("Sign in again"); }
@@ -231,8 +233,7 @@ impl Trial {
         let saved = self.saved.clone();
         let generation = saved.lock().unwrap().generation();
         let mut login = std::mem::take(&mut self.login);
-        let job = std::thread::Builder::new().name("ssc-ticket".into()).stack_size(96 * 1024)
-            .spawn(move || {
+        if !self.ticket.start("ssc-ticket", Some(96 * 1024), move || {
                 let result = unix_seconds().and_then(|unix| login.refresh_lobby(
                     start.elapsed().as_secs(), unix, official::PUBLIC_CLIENT_KEY,
                     |refresh, q| {
@@ -245,8 +246,8 @@ impl Trial {
                     |value| saved.lock().unwrap().rotated(Path::new(STORE), generation, value)
                 ));
                 (login, result)
-            }).map_err(|_| "Ticket renewal unavailable")?;
-        self.maintenance = Some(Renewal {visit, serial, job});
+            }) { return Err("Ticket renewal unavailable"); }
+        self.maintenance = Some(Renewal {visit, serial});
         Ok(())
     }
 
@@ -267,23 +268,24 @@ impl Trial {
         }
 
         if self.maintenance.as_ref().is_some_and(|r|
-            (current() != Some(r.visit) || !valid(r.serial)) && r.job.is_finished()) {
+            current() != Some(r.visit) || !valid(r.serial)) && self.ticket.is_finished() {
             self.maintenance.take();
+            let _ = self.ticket.join();
         }
         let was = self.login.signed_in();
         self.login.release_closed_visit(current);
         if was && !self.login.signed_in() {
             self.message = Some("Signed out");
         }
-        if self.job.as_ref().is_some_and(|job| job.is_finished()) {
+        if self.job.is_finished() {
             use crate::relay::quickplay::service::switching::Cause;
-            let result = self.job.take().unwrap().join();
+            let result = self.job.join();
             let ended = match &result {
-                Ok(Ok(_)) => None,
-                Ok(Err(error)) => Some(Cause::of_sign_in(Some(error.kind()))),
-                Err(_) => Some(Cause::of_sign_in(None)),
+                Some(Ok(_)) => None,
+                Some(Err(error)) => Some(Cause::of_sign_in(Some(error.kind()))),
+                None => Some(Cause::of_sign_in(None)),
             };
-            let outcome = result.ok().and_then(Result::ok);
+            let outcome = result.and_then(Result::ok);
             let ok=outcome.is_some_and(|grant| self.login.install(grant,current()).is_ok());
             self.ended = if ok { None } else { ended.or(Some(Cause::LoginFailed)) };
             // Without a readable device key the record lives in memory only:
@@ -306,7 +308,7 @@ impl Trial {
         let Some(visit) = current() else { return };
         // A lobby-ticket renewal in flight rotates the same saved record: no
         // second renewal starts from the old record until its answer is saved.
-        let ticket_renewal = self.maintenance.as_ref().is_some_and(|r| !r.job.is_finished());
+        let ticket_renewal = self.maintenance.is_some() && !self.ticket.is_finished();
         if https::store::renewal_blocked(self.job.is_some(), ticket_renewal)
             || BUSY.swap(true, Ordering::AcqRel)
         {
@@ -347,10 +349,7 @@ impl Trial {
         https::wipe(&mut random);
         let (_, generation) = self.login.scope(Some(visit)).unwrap();
         let serial = SERIAL.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let job = std::thread::Builder::new()
-            .name("ssc-account".into())
-            .stack_size(96 * 1024)
-            .spawn(move || {
+        let started_job = self.job.start("ssc-account", Some(96 * 1024), move || {
                 let result = attempt.and_then(|a| {
                     run(
                         a,
@@ -368,19 +367,15 @@ impl Trial {
                 BUSY.store(false, Ordering::Release);
                 result
             });
-        match job {
-            Ok(handle) => {
-                self.job = Some(handle);
-                self.message = Some(if resuming {
-                    "Resuming sign-in"
-                } else {
-                    LAN_MESSAGE
-                });
-            }
-            Err(_) => {
-                BUSY.store(false, Ordering::Release);
-                self.message = Some("Sign-in job failed");
-            }
+        if started_job {
+            self.message = Some(if resuming {
+                "Resuming sign-in"
+            } else {
+                LAN_MESSAGE
+            });
+        } else {
+            BUSY.store(false, Ordering::Release);
+            self.message = Some("Sign-in job failed");
         }
     }
 }

@@ -2,8 +2,12 @@
 use super::{heap, BoundUdp};
 use crate::{outbox, proxy::MAX_UDP};
 use skyline::nn;
-use std::{io, net::SocketAddrV4, sync::{Arc, atomic::{AtomicBool, Ordering}},
-    thread::{self, JoinHandle}, time::{Duration, Instant}};
+use crate::helper::Runner;
+use std::{io, net::SocketAddrV4, sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, Ordering}},
+    thread, time::{Duration, Instant}};
+
+/// The lease loops run on helper threads kept for good: no thread ends with a lease.
+static WORKERS: [Mutex<Runner<()>>; 4] = [const { Mutex::new(Runner::new()) }; 4];
 
 const STACK_SIZE: usize = 32 * 1024;
 const POLL_MS: u64 = 4;
@@ -62,7 +66,8 @@ pub(super) struct Lease<S: VisitScope> {
     pub(super) scope: Arc<S>,
     pub(super) incoming: outbox::Reader,
     pub(super) retry: outbox::HeadRetry,
-    worker: Option<JoinHandle<()>>,
+    /// The helper in `WORKERS` that runs this lease's loop.
+    worker: Option<usize>,
 }
 
 impl<S: VisitScope> Lease<S> {
@@ -71,21 +76,32 @@ impl<S: VisitScope> Lease<S> {
         let (writer, incoming) = outbox::channel();
         let mut route = make(scope.clone(), writer);
         let active = scope.clone();
-        let worker = thread::Builder::new().name("ssc-lease".into()).stack_size(STACK_SIZE)
-            .spawn(move || heap::on_lease_worker(move || {
+        let mut job = Some(move || heap::on_lease_worker(move || {
                 if let Err(reason) = run(active.as_ref(), &mut route, start) {
                     route.failed(reason);
                 }
                 // Both readers end here. A Local Wireless room does not produce
                 // Quickplay's Closed event. Lease::stop joins before replacement.
                 crate::net_state::TAPS.withdraw_online();
-            }))?;
+            }));
+        let mut worker = None;
+        for (index, helper) in WORKERS.iter().enumerate() {
+            let mut helper = helper.lock().unwrap_or_else(PoisonError::into_inner);
+            if helper.is_none() {
+                if job.take().is_some_and(|job| helper.start("ssc-lease", Some(STACK_SIZE), job)) { worker = Some(index); }
+                break;
+            }
+        }
+        let worker = worker.ok_or(io::ErrorKind::WouldBlock)?;
         Ok(Self { scope, incoming, retry: outbox::HeadRetry::default(), worker: Some(worker) })
     }
 
     pub(super) fn stop(&mut self) {
         self.scope.stopped().store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+        // As a join: wait for this lease's loop to end before anything replaces it.
+        if let Some(worker) = self.worker.take() {
+            let _ = WORKERS[worker].lock().unwrap_or_else(PoisonError::into_inner).wait();
+        }
     }
 }
 

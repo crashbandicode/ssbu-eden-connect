@@ -15,7 +15,6 @@ use std::{
     ffi::CString,
     io,
     net::{Ipv4Addr, SocketAddrV4},
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -57,7 +56,7 @@ struct Active {
 #[derive(Default)]
 pub(super) struct Worker {
     // Keep a cancelled lookup until it finishes. It has no socket, ticket or code.
-    dns: Option<JoinHandle<Result<Selection, &'static str>>>,
+    dns: crate::helper::Runner<Result<Selection, &'static str>>,
     pending: Option<Pending>,
     active: Option<Active>,
     prepared: Option<Relay>,
@@ -188,10 +187,7 @@ impl Worker {
                 let game = p.native.as_ref().map(|native| native.game);
                 let (visit, serial) = (p.visit, p.serial);
                 let inventory=p.inventory.clone();
-                match std::thread::Builder::new()
-                    .name("ssc-regional-dns".into())
-                    .stack_size(32 * 1024)
-                    .spawn(move || {
+                if !self.dns.start("ssc-regional-dns", Some(32 * 1024), move || {
                         let (region,ip,answered) = select(choice, visit, game, serial, deadline).ok_or("Regional lookup failed")?;
                         if !owns(visit,serial) { return Err("Local Wireless ended"); }
                         let auto = answered.and(Region::ALL.iter().position(|r| *r == region)).and_then(AutoRegion::new);
@@ -206,16 +202,13 @@ impl Worker {
                         crate::runtime::event(&format!("mod_inventory rows={} elapsed_ms={} heap_peak_before={} heap_peak_after={}", mods[0],start.elapsed().as_millis(),before,peak));
                         Ok(Selection { region, ip, auto, mods })
                     }) {
-                    Ok(job) => self.dns = Some(job),
-                    Err(_) => {
-                        self.pending = None;
-                        return Some("Regional lookup failed");
-                    }
+                    self.pending = None;
+                    return Some("Regional lookup failed");
                 }
             }
         }
-        if self.dns.as_ref().is_some_and(|dns| dns.is_finished()) {
-            let selected = self.dns.take()?.join().unwrap_or(Err("Regional lookup failed"));
+        if self.dns.is_finished() {
+            let selected = self.dns.join().unwrap_or(Err("Regional lookup failed"));
             let mut p = self.pending.take()?;
             let Selection {region:chosen, ip, auto, mods} = match selected {
                 Ok(value) => value,
