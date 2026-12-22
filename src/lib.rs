@@ -49,6 +49,8 @@ mod stun;
 #[cfg(any(test, target_os = "switch"))]
 mod form_input;
 pub mod relay;
+#[cfg(any(test, target_os = "switch"))]
+mod p2p;
 #[cfg(all(test, not(target_os = "switch")))]
 #[path = "runtime/event_log.rs"]
 mod event_log;
