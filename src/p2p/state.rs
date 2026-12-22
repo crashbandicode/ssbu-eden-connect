@@ -1,18 +1,20 @@
-//! Read-only `ssc.p2p/2` state for the optional ssbu-hw-bridge registry: where a room by code
+//! Read-only `ssc.p2p/3` state for the optional ssbu-hw-bridge registry: where a room by code
 //! stands. Classes, counts and times only. Never the code, an address, a port, an id, a nonce
 //! or the password: a lane that needs the code reads it from the screen, as a person does.
 //! The room worker does relaxed atomic stores; the same worker builds and publishes the block.
+//! Also the SSC side of the adapter's room (R635): the host line for each code snapshot, the
+//! phase and the Ruling 636 timing marks, all without the adapter's types so the host tests
+//! reach them.
 use core::{
     fmt::Write,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
-use super::session::{Cause, Phase};
 use crate::mode_state::Buf;
 
 pub const NAME: &[u8] = b"ssc.p2p";
 pub const SCHEMA_ID: u32 = 19;
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const MAX_PAYLOAD: usize = 448;
 /// Change-only, at most once every 250 ms.
 pub const INTERVAL_MS: u64 = 250;
@@ -21,28 +23,10 @@ pub const INTERVAL_MS: u64 = 250;
 pub enum State { Idle, Deriving, Dht, Waiting, Punching, Connected, Failed }
 const STATE_NAMES: [&str; 7] = ["idle", "deriving", "dht", "waiting", "punching", "connected", "failed"];
 const ROLE_NAMES: [&str; 3] = ["none", "host", "guest"];
-const NAT_NAMES: [&str; 4] = ["unknown", "independent", "dependent", "inconsistent"];
-/// Why an attempt ended. The first four are the protocol's; the rest are ours.
+/// Why an attempt ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum End { None, CodeExpired, NoRoom, NoDirectPath, DhtUnreachable, Socket, Memory, Cancelled }
-const END_NAMES: [&str; 8] = ["none", "code_expired", "no_room", "no_direct_path", "dht_unreachable", "socket", "memory", "cancelled"];
-
-impl From<Phase> for State {
-    fn from(phase: Phase) -> Self {
-        match phase { Phase::Dht => Self::Dht, Phase::Waiting => Self::Waiting, Phase::Punching => Self::Punching }
-    }
-}
-
-impl From<Cause> for End {
-    fn from(cause: Cause) -> Self {
-        match cause {
-            Cause::CodeExpired => Self::CodeExpired,
-            Cause::NoRoom => Self::NoRoom,
-            Cause::NoDirectPath => Self::NoDirectPath,
-            Cause::DhtUnreachable => Self::DhtUnreachable,
-        }
-    }
-}
+pub enum End { None, CodeExpired, NoRoom, NoDirectPath, DhtUnreachable, Socket, Memory, Cancelled, Stopped }
+const END_NAMES: [&str; 9] = ["none", "code_expired", "no_room", "no_direct_path", "dht_unreachable", "socket", "memory", "cancelled", "stopped"];
 
 impl End {
     /// The worker's failure token; `room_status` turns it into the text on screen.
@@ -55,93 +39,183 @@ impl End {
             Self::DhtUnreachable => "p2p_dht_unreachable",
             Self::Socket => "socket_open",
             Self::Memory => "p2p_memory",
+            Self::Stopped => "p2p_stopped",
         }
     }
 }
 
-/// One instance, `P2P`.
-/// What the DHT has shown of this attempt, counts only. `acks`, `published` and `held`
-/// are the adapter's own figures: acknowledged announces of our ordinary and second id
-/// (refreshes included), nodes holding a fresh acknowledgement of them, and traversal sends
-/// its limiter held back. `peer_values` and `peer_sym` are answers that carried an entry
-/// under the peer's ordinary and its second id.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Tally { pub acks: u16, pub published: u16, pub peer_values: u16, pub peer_sym: u16, pub held: u32 }
+/// The adapter's room lifecycle (`Availability`) in SSC's terms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Room { Open, Full, Expired, Closed }
 
-/// Keeps one attempt's counts. No addresses, no allocation.
-pub struct Watch { own: usize, tally: Tally }
-
-impl Watch {
-    /// Ids are numbered as the attempt lists them: the host's five (ordinary, second, three
-    /// same-network hints), then the guest's five.
-    pub fn new(host: bool) -> Self { Self { own: if host { 0 } else { 5 }, tally: Tally::default() } }
-
-    /// The two ids we publish under: ordinary, second.
-    pub fn own(&self) -> [usize; 2] { [self.own, self.own + 1] }
-
-    /// An answer carried at least one entry under `id`.
-    pub fn values(&mut self, id: usize) {
-        let peer = 5 - self.own;
-        if id == peer { self.tally.peer_values = self.tally.peer_values.saturating_add(1); }
-        if id == peer + 1 { self.tally.peer_sym = self.tally.peer_sym.saturating_add(1); }
+/// Why a room that is no longer open ended, or None while it runs. A Full host room with its
+/// final reply still owed keeps running. A guest's room closes when its join window ends: no
+/// record of the host under the typed code means a wrong or old code.
+pub fn ended(host: bool, room: Room, final_send_pending: bool, peer_seen: bool) -> Option<End> {
+    match (room, host) {
+        (Room::Open, _) => None,
+        (Room::Full, true) if final_send_pending => None,
+        (Room::Expired, true) => Some(End::CodeExpired),
+        (_, true) => Some(End::NoDirectPath),
+        (_, false) if peer_seen => Some(End::NoDirectPath),
+        (_, false) => Some(End::NoRoom),
     }
-
-    /// The adapter's figures for our own two ids, summed by the caller. True once: when the
-    /// first announce of our own id has been acknowledged.
-    pub fn publication(&mut self, acks: u32, published: u32, held: u32) -> bool {
-        let first = self.tally.acks == 0 && acks != 0;
-        // The total never steps back if the adapter re-registers an id.
-        self.tally.acks = self.tally.acks.max(acks.min(0xffff) as u16);
-        self.tally.published = published.min(0xffff) as u16;
-        self.tally.held = held;
-        first
-    }
-
-    pub fn published(&self) -> bool { self.tally.acks != 0 }
-
-    pub fn tallied(&self) -> Tally { self.tally }
 }
-pub struct Taps { word: AtomicU32, counts: AtomicU32, connect_ms: AtomicU32, generation: AtomicU32, tally: [AtomicU32; 3] }
+
+/// Every seed name is resolved: with no seed taken, no qualified LAN and no acknowledgement
+/// yet, there is no route at all.
+pub fn unreachable(seeded: bool, lan: bool, acknowledged: bool) -> bool { !seeded && !lan && !acknowledged }
+
+/// The adapter's `code_display()` after a tick, in SSC's terms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Display { Inactive, Refreshing, Current([u8; 8], u32) }
+
+/// One worker observation of the attempt, after a tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    /// The worker has built the adapter's room (keys derived, DHT node up).
+    pub opened: bool,
+    /// The adapter's own times of the first acknowledged announce and of the first one from a
+    /// close node, already in milliseconds since SSC accepted Create or Join.
+    pub first_ack_ms: Option<u64>,
+    pub first_close_ack_ms: Option<u64>,
+    pub peer_seen: bool,
+    pub display: Display,
+    /// The handshake's mutual confirmation is done: the hand-off is in the worker's hands.
+    pub confirmed: bool,
+}
+
+impl View {
+    pub const fn new() -> Self {
+        Self { opened: false, first_ack_ms: None, first_close_ack_ms: None, peer_seen: false, display: Display::Inactive, confirmed: false }
+    }
+}
+
+impl Default for View {
+    fn default() -> Self { Self::new() }
+}
+
+impl State {
+    /// The phase of a running attempt. A host waits once a close node acknowledged its first
+    /// code (the moment the code first appears); a refresh later does not step it back.
+    pub fn of(host: bool, view: &View) -> Self {
+        if !view.opened { return Self::Deriving; }
+        if view.peer_seen { return Self::Punching; }
+        let published = if host { view.first_close_ack_ms } else { view.first_ack_ms };
+        if published.is_some() { Self::Waiting } else { Self::Dht }
+    }
+}
+
+/// Ruling 636: each step once per attempt, rotation steps once per code, as milliseconds since
+/// SSC accepted Create or Join. Only the step name and the time leave this.
+#[derive(Default)]
+pub struct Marks { published: bool, code: Option<[u8; 8]>, refreshing: bool, confirmed: bool }
+
+impl Marks {
+    /// `elapsed` is the worker's time of this observation. "published" uses the adapter's own
+    /// stamp; the others are when the worker first saw them after a tick.
+    pub fn observe(&mut self, view: &View, elapsed: u64, mut mark: impl FnMut(&'static str, u64)) {
+        if let (false, Some(ms)) = (self.published, view.first_ack_ms) {
+            self.published = true;
+            mark("published", ms);
+        }
+        match view.display {
+            Display::Current(code, _) if self.refreshing || self.code != Some(code) => {
+                self.code = Some(code);
+                self.refreshing = false;
+                mark("code_shown", elapsed);
+            }
+            Display::Refreshing if self.code.is_some() && !self.refreshing => {
+                self.refreshing = true;
+                mark("code_refreshing", elapsed);
+            }
+            _ => (),
+        }
+        if view.confirmed && !self.confirmed {
+            self.confirmed = true;
+            mark("confirmed", elapsed);
+        }
+    }
+}
+
+/// What the adapter shows of this attempt, counts only. `acks` and `published` are its own
+/// figures for our current main record (acknowledged announces, refreshes included, and nodes
+/// holding a fresh acknowledgement), `held` the traversal sends its limiter held back.
+/// `peer_seen` and `peer_sym_seen` say an eligible record of the peer arrived, and `legacy`
+/// counts frames of an older protocol revision that were set aside.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally { pub acks: u16, pub published: u16, pub held: u32, pub peer_seen: bool, pub peer_sym_seen: bool, pub legacy: u16 }
+
+impl Tally {
+    /// The adapter's figures, capped rather than wrapped.
+    pub fn new(acks: u32, published: u32, held: u32, peer_seen: bool, peer_sym_seen: bool, legacy: u32) -> Self {
+        Self { acks: acks.min(0xffff) as u16, published: published.min(0xffff) as u16, held, peer_seen, peer_sym_seen, legacy: legacy.min(0xffff) as u16 }
+    }
+}
+
+/// One instance, `P2P`.
+pub struct Taps { word: AtomicU32, code_s: AtomicU32, connect_ms: AtomicU32, generation: AtomicU32, tally: [AtomicU32; 3], accepted: AtomicU64, admitted: AtomicBool }
 
 pub static P2P: Taps = Taps::new();
 
 impl Taps {
     pub const fn new() -> Self {
-        Self { word: AtomicU32::new(0), counts: AtomicU32::new(0), connect_ms: AtomicU32::new(0), generation: AtomicU32::new(0), tally: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)] }
+        Self {
+            word: AtomicU32::new(0), code_s: AtomicU32::new(0), connect_ms: AtomicU32::new(0), generation: AtomicU32::new(0),
+            tally: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)], accepted: AtomicU64::new(0), admitted: AtomicBool::new(true),
+        }
     }
 
-    /// A new attempt: `host` or guest, with a code in hand.
-    pub fn begin(&self, host: bool) {
+    /// A new attempt, accepted at `now_ms`: `host` or guest. A guest has its typed code in hand.
+    pub fn begin(&self, host: bool, now_ms: u64) {
         self.generation.fetch_add(1, Relaxed);
-        self.counts.store(0, Relaxed);
+        self.code_s.store(0, Relaxed);
         self.tally(Tally::default());
         self.connect_ms.store(0, Relaxed);
-        self.word.store(State::Deriving as u32 | (1 + u32::from(!host)) << 4 | 1 << 12, Relaxed);
+        self.accepted.store(now_ms, Relaxed);
+        self.admitted.store(false, Relaxed);
+        self.word.store(State::Deriving as u32 | (1 + u32::from(!host)) << 4 | u32::from(!host) << 12, Relaxed);
     }
 
-    /// The running attempt's phase, NAT class and counts.
-    pub fn progress(&self, state: State, nat: u8, nodes: usize, candidates: usize) {
+    /// Milliseconds since the running attempt was accepted.
+    pub fn elapsed(&self, now_ms: u64) -> u64 { now_ms.saturating_sub(self.accepted.load(Relaxed)) }
+
+    /// The room of this attempt admitted its second member: the elapsed time, once.
+    pub fn admitted(&self, now_ms: u64) -> Option<u64> {
+        (!self.admitted.swap(true, Relaxed)).then(|| self.elapsed(now_ms))
+    }
+
+    /// The running attempt's phase.
+    pub fn progress(&self, state: State) {
         let word = self.word.load(Relaxed);
-        self.word.store(word & !0xf & !(3 << 8) | state as u32 | u32::from(nat & 3) << 8, Relaxed);
-        self.counts.store(nodes.min(0xffff) as u32 | (candidates.min(0xffff) as u32) << 16, Relaxed);
+        self.word.store(word & !0xf | state as u32, Relaxed);
     }
 
-    /// The DHT counts of the running attempt. They stay readable after it ends.
+    /// The host's code line: digits on screen and their whole seconds left, or none.
+    pub fn shown(&self, shown: Shown) {
+        let word = self.word.load(Relaxed);
+        let (present, seconds) = match shown { Shown::Code(_, _, seconds) => (true, seconds), Shown::Refreshing => (false, None) };
+        self.code_s.store(seconds.map_or(0, |seconds| u32::from(seconds) + 1), Relaxed);
+        self.word.store(word & !(1 << 12) | u32::from(present) << 12, Relaxed);
+    }
+
+    /// The adapter's counts of the running attempt. They stay readable after it ends.
     pub fn tally(&self, tally: Tally) {
         self.tally[0].store(u32::from(tally.acks) | u32::from(tally.published) << 16, Relaxed);
-        self.tally[1].store(u32::from(tally.peer_values) | u32::from(tally.peer_sym) << 16, Relaxed);
+        self.tally[1].store(u32::from(tally.peer_seen) | u32::from(tally.peer_sym_seen) << 1 | u32::from(tally.legacy) << 16, Relaxed);
         self.tally[2].store(tally.held, Relaxed);
     }
 
     pub fn tallied(&self) -> Tally {
         let (own, peer) = (self.tally[0].load(Relaxed), self.tally[1].load(Relaxed));
-        Tally { acks: own as u16, published: (own >> 16) as u16, peer_values: peer as u16, peer_sym: (peer >> 16) as u16, held: self.tally[2].load(Relaxed) }
+        Tally { acks: own as u16, published: (own >> 16) as u16, held: self.tally[2].load(Relaxed), peer_seen: peer & 1 != 0, peer_sym_seen: peer & 2 != 0, legacy: (peer >> 16) as u16 }
     }
 
     /// Verified and handed to the room transport. The code is no longer shown.
     pub fn connected(&self, connect_ms: u64) {
         let word = self.word.load(Relaxed);
         self.connect_ms.store(connect_ms.min(u64::from(u32::MAX - 1)) as u32 + 1, Relaxed);
+        self.code_s.store(0, Relaxed);
         self.word.store(word & !0xf & !(1 << 12) | State::Connected as u32, Relaxed);
     }
 
@@ -149,16 +223,15 @@ impl Taps {
     pub fn ended(&self, end: End) {
         let word = self.word.load(Relaxed);
         let state = if end == End::None { State::Idle } else { State::Failed };
+        self.code_s.store(0, Relaxed);
         self.word.store(word & !0xf & !(1 << 12) & !(0xf << 16) | state as u32 | (end as u32) << 16, Relaxed);
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let (word, counts) = (self.word.load(Relaxed), self.counts.load(Relaxed));
+        let word = self.word.load(Relaxed);
         Snapshot {
-            state: (word & 0xf) as u8, role: (word >> 4 & 3) as u8, nat: (word >> 8 & 3) as u8,
-            code: word & 1 << 12 != 0, end: (word >> 16 & 0xf) as u8,
-            nodes: counts as u16, candidates: (counts >> 16) as u16,
-            connect_ms: self.connect_ms.load(Relaxed), generation: self.generation.load(Relaxed), tally: self.tallied(),
+            state: (word & 0xf) as u8, role: (word >> 4 & 3) as u8, code: word & 1 << 12 != 0, end: (word >> 16 & 0xf) as u8,
+            code_s: self.code_s.load(Relaxed), connect_ms: self.connect_ms.load(Relaxed), generation: self.generation.load(Relaxed), tally: self.tallied(),
         }
     }
 }
@@ -168,7 +241,7 @@ impl Default for Taps {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Snapshot { state: u8, role: u8, nat: u8, code: bool, end: u8, nodes: u16, candidates: u16, connect_ms: u32, generation: u32, tally: Tally }
+pub struct Snapshot { state: u8, role: u8, code: bool, end: u8, code_s: u32, connect_ms: u32, generation: u32, tally: Tally }
 
 fn name(names: &'static [&'static str], code: u8) -> &'static str {
     names.get(usize::from(code)).copied().unwrap_or("unknown")
@@ -178,11 +251,14 @@ fn name(names: &'static [&'static str], code: u8) -> &'static str {
 pub fn encode(out: &mut [u8], rev: u64, s: &Snapshot) -> Option<usize> {
     let mut buf = Buf::new(out);
     let state = name(&STATE_NAMES, s.state);
-    let _ = writeln!(buf, "schema=ssc.p2p/2\nrev={rev}\nboot=0\nack=0\nack.result=unsupported\nfocus={state}");
-    let _ = writeln!(buf, "p2p.state={state}\np2p.gen={}\np2p.role={}\np2p.code={}\np2p.nat={}\np2p.nodes={}\np2p.candidates={}\np2p.cause={}",
-                     s.generation, name(&ROLE_NAMES, s.role), if s.code { "present" } else { "absent" },
-                     name(&NAT_NAMES, s.nat), s.nodes, s.candidates, name(&END_NAMES, s.end));
-    let _ = writeln!(buf, "p2p.acks={}\np2p.published={}\np2p.peer_values={}\np2p.peer_sym={}\np2p.held={}", s.tally.acks, s.tally.published, s.tally.peer_values, s.tally.peer_sym, s.tally.held);
+    let _ = writeln!(buf, "schema=ssc.p2p/3\nrev={rev}\nboot=0\nack=0\nack.result=unsupported\nfocus={state}");
+    let _ = writeln!(buf, "p2p.state={state}\np2p.gen={}\np2p.role={}\np2p.code={}", s.generation, name(&ROLE_NAMES, s.role), if s.code { "present" } else { "absent" });
+    let _ = match s.code_s {
+        0 => writeln!(buf, "p2p.code_s=none"),
+        seconds => writeln!(buf, "p2p.code_s={}", seconds - 1),
+    };
+    let _ = writeln!(buf, "p2p.cause={}\np2p.acks={}\np2p.published={}\np2p.held={}\np2p.peer_seen={}\np2p.peer_sym_seen={}\np2p.legacy_frames={}",
+                     name(&END_NAMES, s.end), s.tally.acks, s.tally.published, s.tally.held, u8::from(s.tally.peer_seen), u8::from(s.tally.peer_sym_seen), s.tally.legacy);
     let _ = match s.connect_ms {
         0 => writeln!(buf, "p2p.connect_ms=unknown"),
         ms => writeln!(buf, "p2p.connect_ms={}", ms - 1),
@@ -214,13 +290,20 @@ pub enum Shown {
     /// The digits, whether a DHT node has acknowledged their record, and the whole seconds
     /// left before the code changes (none for a code that does not change).
     Code([u8; 8], bool, Option<u8>),
-    /// The next code is not acknowledged yet: there are no digits to pass on. Built once
-    /// the code rotates (coordinator Ruling 635).
-    #[allow(dead_code)]
+    /// No acknowledged current code: there are no digits to pass on.
     Refreshing,
 }
 
 impl Shown {
+    /// The host line for one display snapshot: the digits only in the Current state, which the
+    /// adapter reaches only with a close node's acknowledgement, with its own countdown.
+    pub fn of(display: Display) -> Self {
+        match display {
+            Display::Current(code, seconds) => Shown::Code(code, true, Some(seconds.min(255) as u8)),
+            Display::Inactive | Display::Refreshing => Shown::Refreshing,
+        }
+    }
+
     /// The status line.
     pub fn line(&self) -> String {
         match *self {
@@ -263,6 +346,103 @@ mod tests {
         }
     }
 
+    #[test]
+    fn digits_appear_only_for_a_current_code_and_the_log_text_stays_the_same_as_seconds_pass() {
+        let code = *b"00012345";
+        assert!(Shown::of(Display::Current(code, 30)) == Shown::Code(code, true, Some(30)));
+        assert!(Shown::of(Display::Current(code, 1)) == Shown::Code(code, true, Some(1)));
+        assert!(Shown::of(Display::Current(code, 4_000)) == Shown::Code(code, true, Some(255)), "capped, not wrapped");
+        assert!(Shown::of(Display::Refreshing) == Shown::Refreshing);
+        assert!(Shown::of(Display::Inactive) == Shown::Refreshing, "no room: no digits");
+        // The status line changes every second; the text that may reach events.log does not.
+        let fixed: Vec<_> = (1..=30).map(|seconds| Shown::of(Display::Current(code, seconds)).fixed()).collect();
+        assert!(fixed.iter().all(|text| *text == "Room code"));
+        assert_ne!(Shown::of(Display::Current(code, 30)).line(), Shown::of(Display::Current(code, 29)).line());
+        assert!(!Shown::of(Display::Refreshing).line().bytes().any(|byte| byte.is_ascii_digit()));
+    }
+
+    #[test]
+    fn the_phase_follows_the_adapters_progress_and_a_refresh_does_not_step_it_back() {
+        let mut view = View::new();
+        assert_eq!((State::of(true, &view), State::of(false, &view)), (State::Deriving, State::Deriving));
+        view.opened = true;
+        assert_eq!((State::of(true, &view), State::of(false, &view)), (State::Dht, State::Dht));
+        view.first_ack_ms = Some(900);
+        assert_eq!((State::of(true, &view), State::of(false, &view)), (State::Dht, State::Waiting), "a host waits for a close node");
+        view.first_close_ack_ms = Some(1_400);
+        view.display = Display::Refreshing;
+        assert_eq!(State::of(true, &view), State::Waiting);
+        view.peer_seen = true;
+        assert_eq!((State::of(true, &view), State::of(false, &view)), (State::Punching, State::Punching));
+    }
+
+    #[test]
+    fn a_room_that_is_no_longer_open_ends_with_a_reason_of_its_own() {
+        use Room::*;
+        for host in [true, false] { assert_eq!(ended(host, Open, false, true), None); }
+        assert_eq!(ended(true, Full, true, true), None, "the final reply is still owed");
+        assert_eq!(ended(true, Full, false, true), Some(End::NoDirectPath));
+        assert_eq!(ended(true, Expired, false, false), Some(End::CodeExpired));
+        assert_eq!(ended(true, Closed, false, false), Some(End::NoDirectPath));
+        assert_eq!(ended(false, Closed, false, false), Some(End::NoRoom), "wrong or old code: no record under it");
+        assert_eq!(ended(false, Closed, false, true), Some(End::NoDirectPath));
+    }
+
+    #[test]
+    fn exhausted_bootstrap_fails_only_without_a_seed_a_lan_or_an_acknowledgement() {
+        assert!(unreachable(false, false, false));
+        for (seeded, lan, acknowledged) in [(true, false, false), (false, true, false), (false, false, true)] {
+            assert!(!unreachable(seeded, lan, acknowledged));
+        }
+    }
+
+    #[test]
+    fn each_mark_is_written_once_and_each_new_code_once() {
+        let (mut marks, mut out) = (Marks::default(), Vec::new());
+        let mut view = View { opened: true, ..View::new() };
+        let mut seen = |marks: &mut Marks, view: &View, at: u64| marks.observe(view, at, |step, ms| out.push((step, ms)));
+        seen(&mut marks, &view, 100);
+        view.display = Display::Refreshing;
+        seen(&mut marks, &view, 200);
+        view.first_ack_ms = Some(1_250);
+        seen(&mut marks, &view, 1_300);
+        view.first_close_ack_ms = Some(1_600);
+        view.display = Display::Current(*b"11112222", 30);
+        seen(&mut marks, &view, 1_600);
+        for (at, left) in [(2_600, 29), (3_600, 28)] {
+            view.display = Display::Current(*b"11112222", left);
+            seen(&mut marks, &view, at);
+        }
+        view.display = Display::Refreshing;
+        seen(&mut marks, &view, 31_600);
+        seen(&mut marks, &view, 31_700);
+        view.display = Display::Current(*b"33334444", 30);
+        seen(&mut marks, &view, 32_100);
+        // A lost acknowledgement takes the same code off the screen and back.
+        view.display = Display::Refreshing;
+        seen(&mut marks, &view, 40_000);
+        view.display = Display::Current(*b"33334444", 21);
+        seen(&mut marks, &view, 41_000);
+        view.confirmed = true;
+        seen(&mut marks, &view, 45_000);
+        seen(&mut marks, &view, 45_010);
+        assert_eq!(out, [("published", 1_250), ("code_shown", 1_600), ("code_refreshing", 31_600), ("code_shown", 32_100),
+                         ("code_refreshing", 40_000), ("code_shown", 41_000), ("confirmed", 45_000)]);
+        for (step, _) in out { assert!(!step.contains("refus") && !step.bytes().any(|b| b.is_ascii_digit())); }
+    }
+
+    #[test]
+    fn the_room_is_admitted_once_per_attempt_in_time_since_it_was_accepted() {
+        let taps = Taps::new();
+        assert_eq!(taps.admitted(5_000), None, "no attempt yet");
+        taps.begin(false, 10_000);
+        assert_eq!(taps.elapsed(12_500), 2_500);
+        assert_eq!(taps.admitted(13_000), Some(3_000));
+        assert_eq!(taps.admitted(14_000), None);
+        taps.begin(true, 20_000);
+        assert_eq!(taps.admitted(20_400), Some(400));
+    }
+
     fn text(taps: &Taps, rev: u64) -> String {
         let mut out = [0u8; MAX_PAYLOAD];
         let len = encode(&mut out, rev, &taps.snapshot()).expect("fits");
@@ -270,26 +450,34 @@ mod tests {
     }
 
     #[test]
-    fn the_p2p_block_carries_classes_counts_and_times_and_never_a_code() {
+    fn the_p2p_block_carries_classes_counts_times_and_the_seconds_left_and_never_a_code() {
         let taps = Taps::new();
         assert_eq!(text(&P2P, 1), text(&taps, 1));
-        assert_eq!(text(&taps, 1), "schema=ssc.p2p/2\nrev=1\nboot=0\nack=0\nack.result=unsupported\nfocus=idle\n\
-            p2p.state=idle\np2p.gen=0\np2p.role=none\np2p.code=absent\np2p.nat=unknown\np2p.nodes=0\np2p.candidates=0\np2p.cause=none\np2p.acks=0\np2p.published=0\np2p.peer_values=0\np2p.peer_sym=0\np2p.held=0\np2p.connect_ms=unknown\n");
-        taps.begin(true);
-        assert!(text(&taps, 2).contains("p2p.state=deriving\np2p.gen=1\np2p.role=host\np2p.code=present\n"));
-        taps.progress(Phase::Punching.into(), 2, 41, 3);
-        assert!(text(&taps, 3).contains("focus=punching\np2p.state=punching\np2p.gen=1\np2p.role=host\np2p.code=present\np2p.nat=dependent\np2p.nodes=41\np2p.candidates=3\np2p.cause=none\n"));
-        taps.tally(Tally { acks: 9, published: 8, peer_values: 2, peer_sym: 1, held: 70_000 });
-        assert!(text(&taps, 3).contains("p2p.cause=none\np2p.acks=9\np2p.published=8\np2p.peer_values=2\np2p.peer_sym=1\np2p.held=70000\n"));
+        assert_eq!(text(&taps, 1), "schema=ssc.p2p/3\nrev=1\nboot=0\nack=0\nack.result=unsupported\nfocus=idle\n\
+            p2p.state=idle\np2p.gen=0\np2p.role=none\np2p.code=absent\np2p.code_s=none\np2p.cause=none\np2p.acks=0\np2p.published=0\np2p.held=0\np2p.peer_seen=0\np2p.peer_sym_seen=0\np2p.legacy_frames=0\np2p.connect_ms=unknown\n");
+        taps.begin(true, 1);
+        assert!(text(&taps, 2).contains("p2p.state=deriving\np2p.gen=1\np2p.role=host\np2p.code=absent\np2p.code_s=none\n"), "a host has no code before its first is acknowledged");
+        taps.progress(State::Waiting);
+        taps.shown(Shown::of(Display::Current(*b"87654321", 30)));
+        assert!(text(&taps, 3).contains("focus=waiting\np2p.state=waiting\np2p.gen=1\np2p.role=host\np2p.code=present\np2p.code_s=30\np2p.cause=none\n"));
+        taps.shown(Shown::of(Display::Current(*b"87654321", 1)));
+        assert!(text(&taps, 3).contains("p2p.code=present\np2p.code_s=1\n"));
+        taps.shown(Shown::of(Display::Refreshing));
+        assert!(text(&taps, 3).contains("p2p.code=absent\np2p.code_s=none\n"));
+        taps.progress(State::Punching);
+        taps.tally(Tally::new(9, 8, 70_000, true, false, 3));
+        assert!(text(&taps, 3).contains("p2p.cause=none\np2p.acks=9\np2p.published=8\np2p.held=70000\np2p.peer_seen=1\np2p.peer_sym_seen=0\np2p.legacy_frames=3\n"));
+        taps.shown(Shown::of(Display::Current(*b"87654321", 12)));
         taps.connected(1_874);
         let done = text(&taps, 4);
-        assert!(done.contains("p2p.state=connected\n") && done.contains("p2p.code=absent\n") && done.ends_with("p2p.connect_ms=1874\n"), "{done}");
-        taps.begin(false);
+        assert!(done.contains("p2p.state=connected\n") && done.contains("p2p.code=absent\np2p.code_s=none\n") && done.ends_with("p2p.connect_ms=1874\n"), "{done}");
+        taps.begin(false, 2);
         assert_eq!(taps.tallied(), Tally::default(), "a new attempt starts its counts at zero");
-        taps.progress(State::Dht, 0, 0, 0);
-        taps.ended(Cause::NoDirectPath.into());
+        assert!(text(&taps, 5).contains("p2p.role=guest\np2p.code=present\np2p.code_s=none\n"), "a guest holds its typed code; it has no countdown");
+        taps.progress(State::Dht);
+        taps.ended(End::NoRoom);
         let failed = text(&taps, 5);
-        assert!(failed.contains("p2p.state=failed\np2p.gen=2\np2p.role=guest\np2p.code=absent\n") && failed.contains("p2p.cause=no_direct_path\n") && failed.ends_with("p2p.connect_ms=unknown\n"), "{failed}");
+        assert!(failed.contains("p2p.state=failed\np2p.gen=2\np2p.role=guest\np2p.code=absent\n") && failed.contains("p2p.cause=no_room\n") && failed.ends_with("p2p.connect_ms=unknown\n"), "{failed}");
         // Every value is one of a fixed set or a number: no digit run of a code's length.
         for block in [text(&taps, 6), done] {
             for line in block.lines() {
@@ -298,49 +486,26 @@ mod tests {
             }
         }
         // The largest block fits.
-        taps.begin(false);
-        taps.progress(State::Punching, 3, usize::MAX, usize::MAX);
-        taps.tally(Tally { acks: u16::MAX, published: u16::MAX, peer_values: u16::MAX, peer_sym: u16::MAX, held: u32::MAX });
+        taps.begin(false, 3);
+        taps.progress(State::Punching);
+        taps.tally(Tally::new(u32::MAX, u32::MAX, u32::MAX, true, true, u32::MAX));
+        taps.shown(Shown::Code(*b"99999999", true, Some(u8::MAX)));
+        assert!(text(&taps, u64::MAX).len() <= MAX_PAYLOAD);
         taps.connected(u64::MAX);
         taps.ended(End::DhtUnreachable);
         assert!(text(&taps, u64::MAX).len() <= MAX_PAYLOAD);
     }
 
     #[test]
-    fn the_watch_counts_acknowledged_announces_of_our_own_id_and_the_peers_entries() {
-        let mut host = Watch::new(true);
-        assert!(!host.published() && host.own() == [0, 1]);
-        assert!(!host.publication(0, 0, 12), "sends held back are not publication");
-        assert_eq!(host.tallied(), Tally { held: 12, ..Tally::default() });
-        assert!(host.publication(1, 1, 40), "the first acknowledgement is reported once");
-        assert!(!host.publication(9, 8, 300));
-        assert!(host.published());
-        assert_eq!(host.tallied(), Tally { acks: 9, published: 8, peer_values: 0, peer_sym: 0, held: 300 });
-        // Nodes whose acknowledgement went stale leave `published`; the total stays.
-        assert!(!host.publication(9, 0, 300));
-        assert_eq!((host.tallied().acks, host.tallied().published), (9, 0));
-        assert!(!host.publication(0, 0, 300), "an id registered anew does not take the total back");
-        assert_eq!(host.tallied().acks, 9);
-        // The guest's ordinary and second id; our own entries coming back are not the peer's.
-        for id in [5, 5, 6, 0, 7] { host.values(id); }
-        assert_eq!(host.tallied(), Tally { acks: 9, published: 0, peer_values: 2, peer_sym: 1, held: 300 });
-        // A guest: its ids are the second five, the host's are the peer's.
-        let mut guest = Watch::new(false);
-        assert_eq!(guest.own(), [5, 6]);
-        assert!(guest.publication(u32::MAX, u32::MAX, u32::MAX), "large figures are capped, not wrapped");
-        for id in [0, 1] { guest.values(id); }
-        assert_eq!(guest.tallied(), Tally { acks: u16::MAX, published: u16::MAX, peer_values: 1, peer_sym: 1, held: u32::MAX });
-    }
-    #[test]
     fn a_block_is_published_on_change_and_at_most_every_250_ms() {
         let (taps, mut publisher, mut out, mut sent) = (Taps::new(), Publisher::default(), [0u8; MAX_PAYLOAD], Vec::new());
         let mut publish = |taps: &Taps, now, accept: bool| publisher.service(taps.snapshot(), now, &mut out, |bytes| { sent.push((now, bytes.len())); accept });
         publish(&taps, 0, true);
         publish(&taps, 300, true);
-        taps.begin(true);
+        taps.begin(true, 300);
         publish(&taps, 400, false);
         publish(&taps, 600, true);
-        taps.progress(State::Dht, 0, 1, 0);
+        taps.progress(State::Dht);
         publish(&taps, 700, true);
         publish(&taps, 850, true);
         publish(&taps, 1_200, true);
@@ -349,12 +514,13 @@ mod tests {
 
     #[test]
     fn every_failure_has_its_own_token_and_no_token_says_refused() {
-        let ends = [End::CodeExpired, End::NoRoom, End::NoDirectPath, End::DhtUnreachable, End::Socket, End::Memory, End::Cancelled];
+        let ends = [End::CodeExpired, End::NoRoom, End::NoDirectPath, End::DhtUnreachable, End::Socket, End::Memory, End::Cancelled, End::Stopped];
         for (at, end) in ends.iter().enumerate() {
             assert!(!end.token().contains("refus"));
             assert!(ends[..at].iter().all(|other| other.token() != end.token()));
         }
-        assert_eq!((STATE_NAMES.len(), END_NAMES.len()), (State::Failed as usize + 1, End::Cancelled as usize + 1));
-        assert_eq!((NAME, SCHEMA_ID, VERSION), (&b"ssc.p2p"[..], 19, 2));
+        assert_eq!((STATE_NAMES.len(), END_NAMES.len()), (State::Failed as usize + 1, End::Stopped as usize + 1));
+        assert!(END_NAMES.iter().all(|name| !name.contains("refus")));
+        assert_eq!((NAME, SCHEMA_ID, VERSION), (&b"ssc.p2p"[..], 19, 3));
     }
 }

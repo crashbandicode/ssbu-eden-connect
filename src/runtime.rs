@@ -294,14 +294,10 @@ impl Socket for Udp {
         }
         if !local_scene::MODE.permits(Some(self.1)) {return Ok(None);}
         // Afterwards only the verified peer reaches the transport, its first CONNECT included.
-        if let p2p::Gate::Peer(peer, responder) = &mut self.4 {
+        if let p2p::Gate::Peer(peer, _) = &self.4 {
             if from != *peer { return Ok(None); }
-            if wire[..n.min(wire.len())].starts_with(b"EDP2") {
-                let now = mode_provider::now_ms();
-                if let Some(ack) = responder.as_mut().and_then(|r| r.answer(now, from, &wire[..n.min(wire.len())])) {
-                    let _ = self.0.write_unlogged(from, ack.as_slice());
-                }
-                if responder.as_ref().is_some_and(|r| r.expired(now)) { *responder = None; }
+            if let Some(reply) = self.4.repair(from, &wire[..n.min(wire.len())]) {
+                let _ = self.0.write_unlogged(from, &reply);
                 return Ok(None);
             }
         }
@@ -438,6 +434,13 @@ fn cancelled_line() {
     event(&format!("p2p ended cause=p2p_cancelled {} rust_heap_peak_bytes={}", p2p::Tail(crate::p2p::state::P2P.tallied()), heap::reading().1));
 }
 
+// A room by code admitted its second member (Ruling 636): once per attempt, in milliseconds
+// since SSC accepted Create or Join. Worker only.
+#[inline(never)]
+fn admitted_line() {
+    if let Some(ms) = crate::p2p::state::P2P.admitted(mode_provider::now_ms()) { event(&format!("p2p admitted ms={ms}")); }
+}
+
 // A room by code ends: a search that still runs lets go of the socket before the room does.
 fn end_attempt(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>) {
     use crate::p2p::state::{End, P2P};
@@ -474,7 +477,7 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
             *attempt = None;
             let (peer, text) = (done.peer, done.password);
             let password = core::str::from_utf8(&text).unwrap_or_default();
-            let gate = p2p::Gate::Peer(peer, Some(Box::new(done.responder)));
+            let gate = p2p::Gate::Peer(peer, done.replay);
             match session {
                 Some(Session::Host(server, _)) => {
                     server.set_password(password);
@@ -540,7 +543,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
                 .and_then(|(code, visit)| {
                     // Armed before the keys are derived: a tap during that second counts.
                     crate::p2p::cancel::CANCEL.arm(visit.get());
-                    p2p::Attempt::start(crate::p2p::code::Role::Guest, Some(code), visit).map_err(|end| end.token())
+                    p2p::Attempt::start(false, Some(code), visit).map_err(|end| end.token())
                 });
             match started {
                 Ok(search) => {
@@ -554,7 +557,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
             return;
         }
         Command::CodeHost => prepare(None, session)
-            .and_then(|visit| p2p::Attempt::start(crate::p2p::code::Role::Host, None, visit).map_err(|end| end.token()))
+            .and_then(|visit| p2p::Attempt::start(true, None, visit).map_err(|end| end.token()))
             .and_then(|search| {
                 // The host sits in its room at once, as with Host Eden room. Until the guest
                 // is verified nobody can reach the room: the gate reads nothing, and the
@@ -823,7 +826,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                     Session::Guest(client,to)=>{
                                         log_only(&format!("joined members={}",client.roster.members));
                                         // The peer of a room by code is never written to the card.
-                                        if by_code { client.socket_mut().4.retire(); }
+                                        if by_code { client.socket_mut().4.retire(); admitted_line(); }
                                         else { remember(|last| {last.join = Some(*to);last.join_profile=profile;}); }
                                     }
                                     Session::Host(server,port)=>{
@@ -884,7 +887,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     Session::Guest(client,to) => Status::Connected(*to,client.roster,profile),
                     Session::Host(server,_) if by_code => {
                         // The second member is in: nothing answers a PROBE any more.
-                        if server.member_count() > 1 { server.socket_mut().4.retire(); }
+                        if server.member_count() > 1 { server.socket_mut().4.retire(); admitted_line(); }
                         Status::ByCode(attempt.as_ref().map(|search| search.on_screen()),server.occupancy(),true)
                     }
                     Session::Host(server,port) => {
