@@ -202,6 +202,33 @@ Keys:
 The Host IP keyboard is the number pad with `.` as its extra key, at most 15
 characters. The Port keyboard is the number pad, at most 5 digits. The
 Password keyboard is unchanged.
+## ssc.p2p/1 (schema id 19)
+
+Where a room by code stands (R592). Published when a value differs from the
+last published block, at most every 250 ms, cap 320 bytes.
+
+**The code, addresses, ports, node ids, the info-hash, nonces and the room
+password are never published, and no hash of one.** A lane reads the host's
+code from a still of the status line and types it through the Room code
+keyboard (`form.kbd.field=code`, eight digits).
+
+Keys:
+
+- `focus` and `p2p.state`: `idle`, `deriving` (keys from the code), `dht`
+  (joining the DHT), `waiting` (published, no peer candidate yet), `punching`,
+  `connected` (peer verified, socket handed to the room), `failed`.
+- `p2p.gen`: counts attempts in this boot.
+- `p2p.role`: `none`, `host`, `guest`.
+- `p2p.code`: `present` while an attempt holds a code, else `absent`.
+- `p2p.nat`: `unknown`, `independent`, `dependent`, `inconsistent`.
+- `p2p.nodes`: DHT nodes that reported our address. `p2p.candidates`: peer
+  endpoints waiting, active or heard.
+- `p2p.cause`: `none`, `code_expired`, `no_room`, `no_direct_path`,
+  `dht_unreachable`, `socket`, `memory`, `cancelled`.
+- `p2p.connect_ms`: start to verified peer, or `unknown`.
+
+The room itself is then read from `ssc.form/1` (`form.state=hosting` or
+`joined`, members out of 2).
 ## Fixed values
 
 Each line is one list the encoder can emit; a host test keeps these lines and
