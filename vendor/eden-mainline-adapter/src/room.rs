@@ -159,6 +159,7 @@ impl FastLookup {
 }
 
 struct OrdinaryLookup {
+    next_send: Instant,
     foreground: bool,
     next_round: Instant,
     waiting: VecDeque<(SocketAddrV4, Id)>,
@@ -412,6 +413,7 @@ impl Room {
                 let foreground = index < PEER_LOOKUP_COUNT;
                 if foreground || target.sustain_lookup {
                     let ordinary = target.ordinary.get_or_insert_with(|| OrdinaryLookup {
+                        next_send: now,
                         foreground,
                         next_round: now + LOOKUP_RECOVERY + Duration::from_secs(index.min(1) as u64),
                         waiting: VecDeque::new(),
@@ -761,6 +763,12 @@ impl Room {
         }
         let target = &mut self.targets[index];
         let Some(ordinary) = &mut target.ordinary else { return 0; };
+        // Spread each existing eight-node round over its two-second
+        // interval. A guest arriving just after one query can now reach
+        // another overlapping issuer without waiting for the next burst.
+        if ordinary.foreground && now < ordinary.next_send {
+            return 0;
+        }
         let round_due = now >= ordinary.next_round
             && (!ordinary.foreground || self.last_ordinary_round.is_none_or(
                 |last| now.duration_since(last) >= Duration::from_secs(1)
@@ -790,12 +798,16 @@ impl Room {
             match self.rpc.fast_get_peers(address, target.id) {
                 Ok(transaction) => {
                     let sent_at = Instant::now();
-                    self.ordinary_window.push_back(sent_at);
+                    self.ordinary_window.push_back(sent_at.max(now));
                     self.fast_pending.insert(transaction, FastPending {
                         target: target.id, generation: target.generation, address, issuer,
                         expires: sent_at + TIMEOUT,
                     });
                     sent += 1;
+                    if ordinary.foreground {
+                        ordinary.next_send = now + LOOKUP_RECOVERY / REPLICAS as u32;
+                        break;
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     ordinary.waiting.push_back((address, issuer));
@@ -966,6 +978,14 @@ impl Room {
                 }
                 for (rank, (index, c)) in target.ranked(now).enumerate() {
                     if c.cooldown.is_some_and(|t| t > now) || paced.contains(&(target.id, c.address)) { continue; }
+                    // Preserve half the existing speculative budget for
+                    // known close issuers. Otherwise fast but distant
+                    // responders can exhaust it before referrals reply.
+                    if !publication.settled() && publication.early_spent >= EARLY_PUBLISH_CREDITS / 2
+                        && self.rpc.traversal_outside_replicas(target.id, c.id, REPLICAS)
+                    {
+                        continue;
+                    }
                     let Some(token_at) = c.token_at else { continue; };
                     let due = c.ack.is_some_and(|t| now.duration_since(t) >= TOKEN_AGE);
                     let pending = self.pending.values().any(|p| p.target == target.id && p.address == c.address);
@@ -1587,6 +1607,20 @@ mod tests {
         assert!(!room.rpc.has_traversal(lan_lookup));
         assert_eq!(room.publication_stats(main, 1).acks, 1, "far ACK still counts as a publication");
 
+        let mut near = [0; 20];
+        near[19] = 1;
+        assert!(!room.rpc.traversal_outside_replicas(main, Id::from(near), REPLICAS),
+            "a seed absent from eight farther referrals still ranks first");
+        assert!(room.rpc.traversal_outside_replicas(main, far_issuer, REPLICAS));
+        // More out-of-rank tokens arrive before the first close answer.
+        // Even a full wave cannot exhaust all four early credits.
+        let target = room.targets.iter_mut().find(|t| t.id == main).unwrap();
+        for label in 26..=29 {
+            let address = SocketAddrV4::new(Ipv4Addr::new(127, 1, 0, label), 2);
+            target.record(address, Id::from([label; 20]), Some(vec![1]), Instant::now(), true);
+        }
+        room.publish();
+        assert_eq!(room.pending.len(), 1, "only one more speculative far send");
         receive.lock().unwrap().push_back((close_address, referrals(&close_get.1, close_issuer, &[])));
         room.tick();
         let close_announce = sent.lock().unwrap().drain(..).find(|(address, packet)| {
@@ -1893,20 +1927,28 @@ mod tests {
         let due = start + Duration::from_secs(20);
         room.start_traversals(due, &[], None);
         assert!(keys.iter().all(|key| !room.rpc.has_traversal(*key)));
-        assert_eq!(room.maintain_peer_lookups(due, &[]), 7);
-        assert_eq!(room.maintain_peer_lookups(due, &[]), 0);
+        let spacing = LOOKUP_RECOVERY / REPLICAS as u32;
+        for step in 0..4 {
+            let now = due + spacing * step;
+            assert_eq!(room.maintain_peer_lookups(now, &[]), 1);
+            assert_eq!(room.maintain_peer_lookups(now, &[]), 0);
+        }
+        assert_eq!(room.targets[0].ordinary.as_ref().unwrap().waiting.len(), 4);
+        assert!(sent.lock().unwrap().iter().all(|(_, query)| sent_get(query, keys[0])));
         blocked.store(false, Ordering::Relaxed);
-        assert_eq!(room.maintain_peer_lookups(due, &[]), 1, "carry the refused responder");
-        assert_eq!(room.ordinary_window.len(), ORDINARY_QUERIES_PER_SECOND);
+        for step in 4..8 {
+            let now = due + spacing * step;
+            assert_eq!(room.maintain_peer_lookups(now, &[]), 2);
+            assert_eq!(room.maintain_peer_lookups(now, &[]), 0);
+        }
         let datagrams = sent.lock().unwrap();
-        assert!(datagrams.iter().all(|(_, query)| sent_get(query, keys[0])));
+        assert_eq!(datagrams.iter().filter(|(_, query)| sent_get(query, keys[0])).count(), 8);
+        assert!(datagrams.iter().any(|(addr, _)| *addr.ip() == busy), "carry the refused responder");
         drop(datagrams);
         assert!(room.set_usable_route(keys[0], 1, true));
         assert!(!room.set_usable_route(keys[0], 2, false));
-        room.ordinary_window.clear();
-        assert_eq!(room.maintain_peer_lookups(due + Duration::from_secs(1), &[]), 8);
+        assert_eq!(room.maintain_peer_lookups(due + LOOKUP_RECOVERY, &[]), 1);
         assert!(room.set_usable_route(keys[0], 1, false));
-        room.ordinary_window.clear();
         // The depleted responder set recovers only once no eligible issuer is left.
         for candidate in &mut room.targets[0].candidates {
             candidate.lookup_misses = FAST_LOOKUP_MISSES;

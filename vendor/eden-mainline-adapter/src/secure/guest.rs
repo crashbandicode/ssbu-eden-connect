@@ -1,5 +1,5 @@
 use pakery_spake2::Spake2Output;
-use std::net::SocketAddrV4;
+use std::{io, net::SocketAddrV4};
 
 use super::admission::CONFIRM_MS;
 use super::crypto::{confirm, nonce, start_guest, Entropy, HandshakeError, StartGuest};
@@ -12,6 +12,12 @@ const HELLO_SPACING_MS: u64 = 150;
 
 fn retry_delay(previous_sends: u8) -> u64 {
     HELLO_SPACING_MS << previous_sends.min(3)
+}
+
+pub(super) enum ProbeSend {
+    Sent,
+    Deferred,
+    Refused,
 }
 
 enum Step {
@@ -175,16 +181,47 @@ impl Guest {
     }
 
     /// Retransmit the original packet when its bounded recovery slot arrives.
-    pub fn outbound(&mut self, now_ms: u64) -> Option<&Packet> {
-        if now_ms >= self.until {
+    fn send_due(&mut self, now: u64) -> bool {
+        if now >= self.until {
             self.step = Step::Closed;
         }
-        if self.finished() || now_ms < self.next_send || self.sends >= MAX_STEP_SENDS {
+        !self.finished() && now >= self.next_send && self.sends < MAX_STEP_SENDS
+    }
+
+    fn spend_send(&mut self, now: u64) {
+        self.next_send = now.saturating_add(retry_delay(self.sends));
+        self.sends += 1;
+    }
+
+    pub fn outbound(&mut self, now: u64) -> Option<&Packet> {
+        if !self.send_due(now) {
             return None;
         }
-        self.next_send = now_ms.saturating_add(retry_delay(self.sends));
-        self.sends += 1;
+        self.spend_send(now);
         Some(&self.outbound)
+    }
+
+    pub(super) fn transmit(
+        &mut self, now: u64, send: impl FnOnce(&Packet) -> io::Result<()>,
+    ) -> Option<ProbeSend> {
+        if !self.send_due(now) {
+            return None;
+        }
+        Some(match send(&self.outbound) {
+            Ok(()) => {
+                self.spend_send(now);
+                self.note_sent();
+                ProbeSend::Sent
+            }
+            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                ProbeSend::Deferred
+            }
+            Err(_) => {
+                // A hard error still uses the ordinary retry spacing and limit.
+                self.spend_send(now);
+                ProbeSend::Refused
+            }
+        })
     }
 
     #[inline(never)]
@@ -259,5 +296,57 @@ impl Guest {
         self.outbound = self.context.packet(kind, body);
         self.next_send = now_ms;
         self.sends = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn advanced_final_hello_is_not_spent_on_backpressure() {
+        let mut entropy = |bytes: &mut [u8]| {
+            bytes.fill(3);
+            Ok(())
+        };
+        let mut guest = Guest::new(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1), 10, 0, &mut entropy).unwrap();
+        let mut sent = Vec::new();
+        for now in [0, 150, 450, 1_050, 2_250] {
+            assert!(matches!(guest.transmit(now, |packet| {
+                sent.push(*packet);
+                Ok(())
+            }), Some(ProbeSend::Sent)));
+        }
+        assert!(guest.advance_hello_retry(2_600));
+        for (now, kind) in [(2_600, io::ErrorKind::WouldBlock), (2_601, io::ErrorKind::Interrupted)] {
+            assert!(matches!(guest.transmit(now, |packet| {
+                assert_eq!(packet, &sent[0]);
+                Err(kind.into())
+            }), Some(ProbeSend::Deferred)));
+            assert_eq!(guest.sends, MAX_STEP_SENDS - 1);
+        }
+        assert!(matches!(guest.transmit(2_602, |packet| {
+            assert_eq!(packet, &sent[0]);
+            Ok(())
+        }), Some(ProbeSend::Sent)));
+        assert_eq!(guest.sends, MAX_STEP_SENDS);
+        assert!(guest.transmit(4_000, |_| panic!("seventh wire send")).is_none());
+        assert!(guest.transmit(CONFIRM_MS, |_| panic!("expired send")).is_none());
+    }
+
+    #[test]
+    fn hard_send_error_keeps_existing_spacing_and_does_not_admit_a_reply() {
+        let mut entropy = |bytes: &mut [u8]| {
+            bytes.fill(3);
+            Ok(())
+        };
+        let mut guest = Guest::new(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1), 10, 0, &mut entropy).unwrap();
+        assert!(matches!(guest.transmit(0, |_| Err(io::ErrorKind::InvalidInput.into())),
+                         Some(ProbeSend::Refused)));
+        assert_eq!(guest.sends, 1);
+        assert!(!guest.sent_any());
+        assert!(guest.transmit(149, |_| panic!("spacing shortened")).is_none());
+        assert!(matches!(guest.transmit(150, |_| Ok(())), Some(ProbeSend::Sent)));
+        assert!(guest.sent_any());
     }
 }

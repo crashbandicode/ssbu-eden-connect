@@ -314,6 +314,19 @@ impl EdenRpc {
         })
     }
 
+    /// Only defer a speculative send when a complete closer set is
+    /// known. A short or empty referral list cannot establish exclusion.
+    pub fn traversal_outside_replicas(&self, target: Id, issuer: Id, replicas: usize) -> bool {
+        self.rpc.iterative_queries.get(&target).is_some_and(|query| {
+            // Seed responders need not appear in the referral list.
+            // Its secure-first ordering also differs from pure XOR rank.
+            let distance = issuer.xor(&target);
+            query.closest().nodes().iter()
+                .filter(|node| node.id().xor(&target) < distance)
+                .take(replicas).count() == replicas
+        })
+    }
+
     /// Retire a traversal for the given target.
     pub fn cancel(&mut self, target: Id) {
         if self.rpc.iterative_queries.get(&target).is_some_and(|query|

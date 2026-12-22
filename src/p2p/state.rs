@@ -113,6 +113,8 @@ pub enum Step {
     /// R641: the main record's token, announce and ack, then the Ready and Hello exchange.
     MainToken, MainAnnounce, MainAck, ReadySent, ReadyReceived, HelloSent, HelloDirect, HelloAfterReady,
     ChallengeSent, ChallengeReceived, HelloRetryAdvanced,
+    /// R645: what became of the Hello that was brought forward: sent, put off, or failed.
+    HelloRetrySent, HelloRetryDeferred, HelloRetryFailed,
     /// A step this build does not know.
     Other,
 }
@@ -144,6 +146,9 @@ impl Step {
             Self::ChallengeSent => "challenge_sent",
             Self::ChallengeReceived => "challenge_received",
             Self::HelloRetryAdvanced => "hello_retry_advanced",
+            Self::HelloRetrySent => "hello_retry_sent",
+            Self::HelloRetryDeferred => "hello_retry_deferred",
+            Self::HelloRetryFailed => "hello_retry_failed",
             Self::Other => "mark_other",
         }
     }
@@ -471,11 +476,12 @@ mod tests {
         assert_eq!(marks.line(Published, 750).as_deref(), Some("p2p published ms=790"));
         assert_eq!(Marks::since(5_000, 4_000).line(Derive, 7).as_deref(), Some("p2p derive ms=7"), "never before acceptance");
         // R641 steps 12 to 22, each by its own name on the same clock.
-        let later = [MainToken, MainAnnounce, MainAck, ReadySent, ReadyReceived, HelloSent, HelloDirect, HelloAfterReady, ChallengeSent, ChallengeReceived, HelloRetryAdvanced];
+        let later = [MainToken, MainAnnounce, MainAck, ReadySent, ReadyReceived, HelloSent, HelloDirect, HelloAfterReady, ChallengeSent, ChallengeReceived, HelloRetryAdvanced,
+            HelloRetrySent, HelloRetryDeferred, HelloRetryFailed];
         let names: Vec<_> = later.iter().map(|step| Marks::since(0, 0).line(*step, 5).unwrap()).collect();
         assert_eq!(names, ["p2p main_token ms=5", "p2p main_announce ms=5", "p2p main_ack ms=5", "p2p ready_sent ms=5", "p2p ready_received ms=5",
             "p2p hello_sent ms=5", "p2p hello_direct ms=5", "p2p hello_after_ready ms=5", "p2p challenge_sent ms=5", "p2p challenge_received ms=5",
-            "p2p hello_retry_advanced ms=5"]);
+            "p2p hello_retry_advanced ms=5", "p2p hello_retry_sent ms=5", "p2p hello_retry_deferred ms=5", "p2p hello_retry_failed ms=5"]);
         for step in all.into_iter().chain(later).chain([Overflow]) {
             let name = step.name();
             assert!(!name.contains("refus") && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'), "{name}");

@@ -6,6 +6,7 @@ use std::{
 
 use super::{
     clock::WorkerClock,
+    guest::ProbeSend,
     marks::{mark, Marks, StepMark},
     host::Invite,
     wire::{Context, Frame, Message, MAGIC, PREVIOUS},
@@ -79,6 +80,13 @@ struct Route {
     provisional: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadyRetry {
+    Unused,
+    Pending,
+    Used,
+}
+
 struct Candidate {
     route: Route,
     guest: Option<Guest>,
@@ -86,7 +94,7 @@ struct Candidate {
     sent: u8,
     next_ready: u64,
     ready_sent: bool,
-    ready_retry_used: bool,
+    ready_retry: ReadyRetry,
 }
 
 struct Routes {
@@ -765,11 +773,19 @@ impl SecureRendezvous {
             }
         }
         if !rotation.depublished {
-            if rotation.display_until.is_none() && window.accepts(self.current.epoch())
-                && self.dht.0.publication_close_acked(self.routes.main.into(), self.generation)
-            {
+            let visible = window.accepts(self.current.epoch())
+                && self.dht.0.publication_close_acked(self.routes.main.into(), self.generation);
+            if rotation.display_until.is_none() && visible {
                 rotation.display_until = Some(now.saturating_add(DISPLAY_MS));
                 self.marks.push(mark::READY, now);
+            } else if rotation.display_until.is_some() {
+                // Replacing a live publication after a mapping or epoch
+                // change hides the code until the new close ACK. Preserve
+                // its original deadline and mark each loss of visibility.
+                if !visible && !rotation.refresh_marked {
+                    self.marks.push(mark::REFRESHING, now);
+                }
+                rotation.refresh_marked = !visible;
             }
             return Ok(());
         }
@@ -1169,10 +1185,10 @@ impl SecureRendezvous {
         if frame.kind == Message::Ready {
             self.marks.push(mark::READY_RECEIVED, now);
             if let Some(candidate) = self.candidates.iter_mut().find(|candidate| candidate.route == route) {
-                if !candidate.ready_retry_used
+                if candidate.ready_retry == ReadyRetry::Unused
                     && candidate.guest.as_mut().is_some_and(|guest| guest.advance_hello_retry(now))
                 {
-                    candidate.ready_retry_used = true;
+                    candidate.ready_retry = ReadyRetry::Pending;
                     self.marks.push(mark::HELLO_RETRY_ADVANCED, now);
                 }
             } else {
@@ -1208,7 +1224,7 @@ impl SecureRendezvous {
                         sent: 0,
                         next_ready: 0,
                         ready_sent: false,
-                        ready_retry_used: false,
+                        ready_retry: ReadyRetry::Unused,
                     });
                     self.marks.push(mark::PUNCH_RECEIVED, now);
                     self.marks.push(mark::CHALLENGE_RECEIVED, now);
@@ -1306,6 +1322,9 @@ impl SecureRendezvous {
                     self.selected = None;
                 }
                 candidate.guest = Some(retry);
+                if candidate.ready_retry == ReadyRetry::Pending {
+                    candidate.ready_retry = ReadyRetry::Used;
+                }
             }
         }
         self.candidates.retain(|candidate| {
@@ -1370,7 +1389,7 @@ impl SecureRendezvous {
                 sent: 0,
                 next_ready: now,
                 ready_sent: false,
-                ready_retry_used: false,
+                ready_retry: ReadyRetry::Unused,
             });
         }
         if self.host.is_some() {
@@ -1404,15 +1423,28 @@ impl SecureRendezvous {
                     continue;
                 }
                 let hello = guest.waiting_for_challenge();
-                if let Some(packet) = guest.outbound(now) {
-                    if self.dht.send_raw(candidate.route.endpoint, packet).is_ok() {
+                let advanced = hello && candidate.ready_retry == ReadyRetry::Pending;
+                let endpoint = candidate.route.endpoint;
+                match guest.transmit(now, |packet| self.dht.send_raw(endpoint, packet)) {
+                    Some(ProbeSend::Sent) => {
                         let sent = self.clock.now();
                         self.marks.push(mark::PUNCH_SENT, sent);
                         if hello {
                             self.marks.push(mark::HELLO_SENT, sent);
                         }
-                        guest.note_sent();
+                        if advanced {
+                            candidate.ready_retry = ReadyRetry::Used;
+                            self.marks.push(mark::HELLO_RETRY_SENT, sent);
+                        }
                     }
+                    Some(ProbeSend::Deferred) if advanced => {
+                        self.marks.push(mark::HELLO_RETRY_DEFERRED, now);
+                    }
+                    Some(ProbeSend::Refused) if advanced => {
+                        candidate.ready_retry = ReadyRetry::Used;
+                        self.marks.push(mark::HELLO_RETRY_REFUSED, now);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1658,6 +1690,28 @@ mod tests {
         assert!(matches!(room.code_display(), CodeDisplay::Current { remaining_seconds: 1, .. }));
         room.clock.fixed = Some(30_400);
         assert!(matches!(room.code_display(), CodeDisplay::Refreshing));
+    }
+
+    #[test]
+    fn replacement_publication_marks_refresh_without_extending_the_invite() {
+        let start = 37_800;
+        let mut host = setup(Side::Host, start);
+        host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+        host.tick(start, 0, &mut random).unwrap();
+        for second in [12, 15] {
+            SecureRendezvous::reset_main_route(&mut host.dht, &host.current, &mut host.routes,
+                host.generation, second == 12, true, Side::Host).unwrap();
+            host.tick(start + second, second * 1000, &mut random).unwrap();
+            host.tick(start + second, second * 1000 + 5, &mut random).unwrap();
+            assert!(matches!(host.code_display(), CodeDisplay::Refreshing));
+            host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+            host.tick(start + second + 1, second * 1000 + 1000, &mut random).unwrap();
+            assert!(matches!(host.code_display(), CodeDisplay::Current { .. }));
+            assert_eq!(host.rotation.as_ref().unwrap().display_until, Some(DISPLAY_MS));
+        }
+        let losses: Vec<_> = std::iter::from_fn(|| host.next_mark())
+            .filter(|m| m.step == mark::REFRESHING).map(|m| m.elapsed_ms).collect();
+        assert_eq!(losses, [12_000, 15_000]);
     }
 
     #[test]

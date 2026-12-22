@@ -32,6 +32,9 @@ pub mod mark {
     pub const CHALLENGE_SENT: u32 = 20;
     pub const CHALLENGE_RECEIVED: u32 = 21;
     pub const HELLO_RETRY_ADVANCED: u32 = 22;
+    pub const HELLO_RETRY_SENT: u32 = 29;
+    pub const HELLO_RETRY_DEFERRED: u32 = 30;
+    pub const HELLO_RETRY_REFUSED: u32 = 31;
 }
 
 const LIMIT: usize = 32;
@@ -52,7 +55,10 @@ impl Marks {
     }
 
     pub(super) fn push(&mut self, step: u32, now: u64) {
-        if step <= mark::CONFIRMED || (mark::MAIN_TOKEN..=mark::HELLO_RETRY_ADVANCED).contains(&step) {
+        if step <= mark::CONFIRMED
+            || (mark::MAIN_TOKEN..=mark::HELLO_RETRY_ADVANCED).contains(&step)
+            || (mark::HELLO_RETRY_SENT..=mark::HELLO_RETRY_REFUSED).contains(&step)
+        {
             let bit = 1 << step;
             if self.seen & bit != 0 {
                 return;

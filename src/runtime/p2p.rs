@@ -359,6 +359,9 @@ impl Attempt {
                 mark::CHALLENGE_SENT => Step::ChallengeSent,
                 mark::CHALLENGE_RECEIVED => Step::ChallengeReceived,
                 mark::HELLO_RETRY_ADVANCED => Step::HelloRetryAdvanced,
+                mark::HELLO_RETRY_SENT => Step::HelloRetrySent,
+                mark::HELLO_RETRY_DEFERRED => Step::HelloRetryDeferred,
+                mark::HELLO_RETRY_REFUSED => Step::HelloRetryFailed,
                 _ => Step::Other,
             };
             if let Some(line) = marks.line(step, record.elapsed_ms) { event(&line); }
