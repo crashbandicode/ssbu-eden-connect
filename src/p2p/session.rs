@@ -269,17 +269,27 @@ impl Session {
     /// that the completing ACK always fits.
     fn allow_reply(&mut self, to: SocketAddrV4, now: u64) -> bool {
         self.replies.retain(|(_, at)| at + 1000 > now);
-        let reserve = usize::from(!self.hs.complete());
+        let reserve = usize::from(self.hs.peer().is_none());
         let same = self.replies.iter().filter(|(endpoint, _)| *endpoint == to).count();
         if self.replies.len() + reserve >= REPLIES_PER_S || same + reserve >= REPLIES_PER_ENDPOINT_PER_S { return false; }
         self.replies.push((to, now));
         true
     }
 
+    /// All replies, including retries of the completing ACK, share the rolling limits.
+    fn reply(&mut self, dht: &mut impl Dht, now: u64, to: SocketAddrV4, wire: Wire) {
+        if self.allow_reply(to, now) && dht.send(to, wire.as_slice()) {
+            self.hs.ack_sent(to, &wire);
+            if self.hs.complete() { self.owed = None; }
+        } else if self.hs.peer().is_some() && !self.hs.complete() {
+            self.owed = Some((to, wire));
+        }
+    }
+
     /// A datagram from the room socket. Anything that is not an authentic message of the peer
     /// role from an in-scope source is dropped without an answer.
     pub(crate) fn datagram(&mut self, dht: &mut impl Dht, now: u64, from: SocketAddrV4, bytes: &[u8]) {
-        if self.over(now) || !self.in_scope(*from.ip()) { return; }
+        if self.over(now) || self.hs.complete() || from.port() == 0 || !self.in_scope(*from.ip()) { return; }
         let Some(message) = auth::parse(&self.keys, self.role, bytes) else { return };
         self.heard = true;
         // An ACK that echoes our nonce proves the return path. A PROBE may be a replay: it earns
@@ -292,12 +302,10 @@ impl Session {
                 new
             }
         };
-        let was_complete = self.hs.complete();
-        if fresh && !was_complete { self.grant(from, now); }
-        let Some(reply) = self.hs.receive(&self.keys, self.class, from, message) else { return };
-        let completing = !was_complete && self.hs.complete();
-        let sent = self.allow_reply(from, now) && dht.send(from, reply.as_slice());
-        if completing && !sent { self.owed = Some((from, reply)); }
+        if fresh && self.hs.peer().is_none() { self.grant(from, now); }
+        if let Some(reply) = self.hs.receive(&self.keys, self.class, from, message) {
+            self.reply(dht, now, from, reply);
+        }
     }
 
     fn connected(&self, now: u64) -> Option<Connected> {
@@ -325,10 +333,6 @@ impl Session {
     /// caller stops the DHT and, when connected, hands the same local port to the room transport.
     pub(crate) fn tick(&mut self, dht: &mut impl Dht, now: u64) -> Step {
         if let Some(cause) = self.failed { return Step::Failed(cause); }
-        if self.hs.complete() {
-            if self.owed.is_some_and(|(to, wire)| dht.send(to, wire.as_slice())) { self.owed = None; }
-            if let (None, Some(connected)) = (self.owed, self.connected(now)) { return Step::Connected(Box::new(connected)); }
-        }
         if now >= self.deadline() {
             let cause = if self.role == Role::Host { Cause::CodeExpired }
                 else if self.heard || (self.class == nat::DEPENDENT && self.symmetric_seen) { Cause::NoDirectPath }
@@ -336,6 +340,12 @@ impl Session {
                 else { Cause::NoRoom };
             return self.fail(cause);
         }
+        if let Some((to, wire)) = self.owed { self.reply(dht, now, to, wire); }
+        if self.hs.complete() {
+            if let Some(connected) = self.connected(now) { return Step::Connected(Box::new(connected)); }
+        }
+        // Never probe an alternative route after selecting a peer.
+        if self.hs.peer().is_some() { return Step::Running(Phase::Punching); }
         if self.first_node.is_none() && self.lan.is_none() && now >= self.started + NO_NODE_MS {
             return self.fail(Cause::DhtUnreachable);
         }
@@ -361,7 +371,6 @@ impl Session {
             dht.send(SocketAddrV4::new(lan.broadcast(), self.lan_port), probe.as_slice());
             self.next_broadcast = now + BROADCAST_MS;
         }
-        if self.hs.complete() { return Step::Running(Phase::Punching); }
 
         // Sources the peer spoke from: every 100 ms until their window ends.
         let mut ended = Vec::new();
@@ -775,6 +784,7 @@ mod tests {
     fn a_probe_earns_one_window_per_source_and_nonce_and_a_replay_cannot_renew_it() {
         let keys = keys();
         let (mut host, mut dht) = (session(Role::Host, None), Fake::default());
+        // This test runs past the no-node timeout, so model a live DHT.
         let source = public(9, 9000);
         host.observed(0, node(1), public(1, 1));
         let replay = auth::probe(&keys, Role::Guest, 0, &[5; 16]);
@@ -906,6 +916,49 @@ mod tests {
         assert!(dht.sent.is_empty());
         assert_eq!(guest.counts(), Counts::default());
         assert!(failed(guest.tick(&mut dht, 90_000)).is_some());
+    }
+
+    #[test]
+    fn owed_ack_retries_respect_the_rolling_limit_and_the_selected_route() {
+        let mut guest = session(Role::Guest, None);
+        let mut dht = Fake::default();
+        let host = public(1, 5678);
+        let keys = keys();
+        let probe = auth::probe(&keys, Role::Host, 1, &HOST_NONCE);
+        for _ in 0..9 { guest.datagram(&mut dht, 0, host, probe.as_slice()); }
+        assert_eq!(dht.sent.len(), 9);
+        dht.down = true;
+        guest.datagram(&mut dht, 0, host, auth::ack(&keys, Role::Host, 1, &HOST_NONCE, &GUEST_NONCE).as_slice());
+        dht.down = false;
+        assert_eq!(running(guest.tick(&mut dht, 999)), Some(Phase::Punching));
+        assert_eq!(dht.sent.len(), 9);
+        assert_eq!(connected(guest.tick(&mut dht, 1000)).unwrap().peer, host);
+        assert_eq!(dht.sent.len(), 10);
+    }
+
+    #[test]
+    fn a_writable_socket_at_expiry_cannot_rescue_an_owed_ack() {
+        let mut guest = session(Role::Guest, None);
+        let mut dht = Fake { down: true, ..Fake::default() };
+        guest.observed(1, node(1), public(1, 1234));
+        let ack = auth::ack(&keys(), Role::Host, 1, &HOST_NONCE, &GUEST_NONCE);
+        guest.datagram(&mut dht, GUEST_WAIT_MS - 1, public(2, 5678), ack.as_slice());
+        dht.down = false;
+        assert_eq!(failed(guest.tick(&mut dht, GUEST_WAIT_MS)), Some(Cause::NoDirectPath));
+        assert!(dht.sent.is_empty());
+    }
+
+    #[test]
+    fn a_blocked_final_ack_does_not_duplicate_a_successful_reply_in_the_same_window() {
+        let mut guest = session(Role::Guest, None);
+        let mut dht = Fake { down: true, ..Fake::default() };
+        let host = public(1, 1234);
+        guest.datagram(&mut dht, 0, host, auth::ack(&keys(), Role::Host, 1, &HOST_NONCE, &GUEST_NONCE).as_slice());
+        dht.down = false;
+        let p = auth::probe(&keys(), Role::Host, 1, &HOST_NONCE);
+        guest.datagram(&mut dht, 5, host, p.as_slice());
+        assert!(connected(guest.tick(&mut dht, 5)).is_some());
+        assert_eq!(dht.sent.len(), 1);
     }
 
     #[test]
