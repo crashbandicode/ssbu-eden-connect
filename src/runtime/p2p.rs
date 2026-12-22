@@ -7,7 +7,7 @@ use super::{event, local_scene, mode_provider::now_ms, normal_io, room_status, B
 use crate::p2p::{
     code::{self, Code, Keys, Role},
     session::{scope, Connected, Dht, Lan, Publish, Scope, Session, Step},
-    state::{End, State, P2P},
+    state::{End, Seen, State, Tally, Watch, P2P},
 };
 use eden_mainline_adapter::{event_kind, DatagramSocket, Rendezvous};
 use skyline::libc;
@@ -147,6 +147,16 @@ pub(super) struct Attempt {
     code: Code,
     started: u64,
     shown: Option<State>,
+    watch: Watch,
+}
+
+/// The counts as the tail of a log line.
+pub(super) struct Tail(pub(super) Tally);
+
+impl std::fmt::Display for Tail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "acks={} published={} peer_values={} peer_sym={}", self.0.acks, self.0.published, self.0.peer_values, self.0.peer_sym)
+    }
 }
 
 impl Attempt {
@@ -188,7 +198,7 @@ impl Attempt {
         event(&format!("p2p start role={} lan={} port={port} derive_ms={derive_ms}",
             if host { "host" } else { "guest" }, if lan.is_some() { "on" } else { "off" }));
         let session = Session::new(role, keys, nonce, lan.map(|lan| (lan, bound)), now_ms());
-        Ok(Box::new(Self { visit, socket, rendezvous, session, ids, next_seed: 0, seeded: false, code, started, shown: None }))
+        Ok(Box::new(Self { visit, socket, rendezvous, session, ids, next_seed: 0, seeded: false, code, started, shown: None, watch: Watch::new(host) }))
     }
 
     pub(super) fn visit(&self) -> NonZeroU64 { self.visit }
@@ -196,6 +206,22 @@ impl Attempt {
     pub(super) fn socket(&self) -> Arc<BoundUdp> { self.socket.clone() }
     /// For the host's screen only.
     pub(super) fn code(&self) -> Code { self.code }
+    /// A DHT node has acknowledged an announce of our own id: a guest can find this room.
+    pub(super) fn published(&self) -> bool { self.watch.published() }
+
+    /// One event's part in the counts. Addresses stay in memory and are never written.
+    fn count(&mut self, now: u64, kind: u32, target: Option<&[u8; 20]>, node: SocketAddrV4, values: bool) {
+        let seen = match kind {
+            event_kind::ANNOUNCE_ACK => Seen::Ack,
+            event_kind::PEERS if values => Seen::Values,
+            _ => return,
+        };
+        // `ids` holds the host's five ids, then the guest's five.
+        let Some(at) = target.and_then(|id| self.ids.iter().position(|known| known == id)) else { return };
+        if self.watch.count(now, seen, at, node) {
+            event(&format!("p2p published ms={}", now.saturating_sub(self.started)));
+        }
+    }
 
     /// Feed each result into the live traversals before resolving the next name. No stale
     /// result can cross an attempt: index zero means this attempt never started a lookup.
@@ -229,6 +255,9 @@ impl Attempt {
         self.rendezvous.tick();
         for _ in 0..64 {
             let Some(found) = self.rendezvous.next_event() else { break };
+            if let Some(node) = found.address {
+                self.count(now, found.kind, found.target.as_ref().map(|id| id.as_bytes()), node, !found.values.is_empty());
+            }
             match (found.kind, found.address) {
                 (event_kind::TOKEN | event_kind::ANNOUNCE_ACK, Some(_)) => self.session.node_answered(now),
                 (event_kind::OBSERVED, Some(node)) => {
@@ -244,13 +273,15 @@ impl Attempt {
         let step = self.session.tick(&mut Wire(&mut self.rendezvous, &self.ids), now);
         let counts = self.session.counts();
         let elapsed = now.saturating_sub(self.started);
+        let tail = Tail(self.watch.tallied(now));
+        P2P.tally(tail.0);
         match step {
             Step::Running(phase) => {
                 let state = State::from(phase);
                 P2P.progress(state, self.session.nat_class(), counts.nodes, counts.pending + counts.active + counts.windows);
                 if self.shown != Some(state) {
                     self.shown = Some(state);
-                    event(&format!("p2p phase={state:?} ms={elapsed} nat={} nodes={} candidates={}",
+                    event(&format!("p2p phase={state:?} ms={elapsed} nat={} nodes={} candidates={} {tail}",
                         self.session.nat_class(), counts.nodes, counts.pending + counts.active + counts.windows));
                 }
                 Outcome::Running
@@ -258,7 +289,7 @@ impl Attempt {
             Step::Connected(done) => {
                 P2P.connected(done.connect_ms);
                 let stats = self.rendezvous.stats();
-                event(&format!("p2p connected ms={} route={} nat={} nodes={} dropped_events={} dropped_raw={} send_deferrals={} rust_heap_peak_bytes={}",
+                event(&format!("p2p connected ms={} route={} nat={} nodes={} dropped_events={} dropped_raw={} send_deferrals={} {tail} rust_heap_peak_bytes={}",
                     done.connect_ms, if done.peer.ip().is_private() { "lan" } else { "public" }, self.session.nat_class(), counts.nodes,
                     stats.dropped_events, stats.dropped_raw, stats.send_deferrals, super::heap::reading().1));
                 Outcome::Connected(done)
@@ -266,7 +297,7 @@ impl Attempt {
             Step::Failed(cause) => {
                 let end = End::from(cause);
                 P2P.ended(end);
-                event(&format!("p2p ended cause={} ms={elapsed} nat={} nodes={} heard={} rust_heap_peak_bytes={}", end.token(), self.session.nat_class(), counts.nodes, counts.heard, super::heap::reading().1));
+                event(&format!("p2p ended cause={} ms={elapsed} nat={} nodes={} heard={} {tail} rust_heap_peak_bytes={}", end.token(), self.session.nat_class(), counts.nodes, counts.heard, super::heap::reading().1));
                 Outcome::Failed(end)
             }
         }

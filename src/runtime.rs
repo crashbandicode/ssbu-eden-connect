@@ -435,7 +435,7 @@ fn room_error(reason: &'static str) {
 // Kept out of the worker's frame: the line carries the heap figure like the other end lines.
 #[inline(never)]
 fn cancelled_line() {
-    event(&format!("p2p ended cause=p2p_cancelled rust_heap_peak_bytes={}", heap::reading().1));
+    event(&format!("p2p ended cause=p2p_cancelled {} rust_heap_peak_bytes={}", p2p::Tail(crate::p2p::state::P2P.tallied()), heap::reading().1));
 }
 
 // A room by code ends: a search that still runs lets go of the socket before the room does.
@@ -885,7 +885,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     Session::Host(server,_) if by_code => {
                         // The second member is in: nothing answers a PROBE any more.
                         if server.member_count() > 1 { server.socket_mut().4.retire(); }
-                        Status::ByCode(attempt.as_ref().map(|search| search.code()),server.occupancy(),true)
+                        Status::ByCode(attempt.as_ref().map(|search| (search.code(), search.published())),server.occupancy(),true)
                     }
                     Session::Host(server,port) => {
                         let occupancy = server.occupancy();
