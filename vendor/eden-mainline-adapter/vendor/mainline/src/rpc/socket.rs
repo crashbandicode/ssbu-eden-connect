@@ -286,6 +286,19 @@ impl KrpcSocket {
     }
 
     #[cfg(feature = "eden")]
+    pub(super) fn eden_token_probe(&self, tid: u32, target: crate::Id, now: Instant) -> Option<SocketAddrV4> {
+        self.inflight_requests.live(tid).filter(|request| {
+            request.get_peers_target == Some(target)
+                && now.saturating_duration_since(request.sent_at) >= Duration::from_secs(1)
+        }).map(|request| request.to)
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn retire_eden_probe(&mut self, tid: u32, address: SocketAddrV4) {
+        self.inflight_requests.remove(tid, &address);
+    }
+
+    #[cfg(feature = "eden")]
     pub(super) fn eden_rate_ready_at(&self, address: SocketAddrV4, now: Instant) -> Option<Instant> {
         let window = Duration::from_secs(1);
         let mut live = self.eden_krpc_window.iter()

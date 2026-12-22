@@ -211,6 +211,14 @@ impl EdenRpc {
         true
     }
 
+    /// Replace one overdue get_peers within the original traversal. Caller
+    /// supplies nearest eligible responders and enforces the room retry budget.
+    pub fn retry_token(&mut self, target: Id, alternatives: &[SocketAddrV4], now: Instant) -> bool {
+        self.rpc.iterative_queries.get_mut(&target).is_some_and(|query| {
+            query.retry_token(&mut self.rpc.socket, alternatives, now)
+        })
+    }
+
     /// Whether a GetPeers traversal for this target is still running.
     pub fn has_traversal(&self, target: Id) -> bool {
         self.rpc.iterative_queries.contains_key(&target)
@@ -320,6 +328,11 @@ impl EdenRpc {
             request_type: RequestTypeSpecific::GetPeers(GetPeersRequestArguments { info_hash: target }),
         });
         result.map(|()| transaction)
+    }
+
+    /// Next slot determined by the shared rolling KRPC limits, if rate-limited.
+    pub fn rate_ready_at(&self, address: SocketAddrV4, now: Instant) -> Option<Instant> {
+        self.rpc.socket.eden_rate_ready_at(address, now)
     }
 
     /// Send an accelerated get_peers if no other request to the endpoint is outstanding.

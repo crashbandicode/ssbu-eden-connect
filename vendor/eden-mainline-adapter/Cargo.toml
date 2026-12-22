@@ -6,7 +6,7 @@ rust-version = "1.88"
 license = "MIT"
 
 [lib]
-crate-type = ["rlib"]
+crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 argon2 = { version = "=0.6.0", default-features = false, features = ["zeroize"] }

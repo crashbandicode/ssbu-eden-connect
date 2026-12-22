@@ -333,6 +333,29 @@ impl IterativeQuery {
         }
     }
 
+    // Replace one overdue main get_peers, retaining this traversal and every
+    // other request. No new visit to a queued or already queried alternate.
+    #[cfg(feature = "eden")]
+    pub(super) fn retry_token(
+        &mut self, socket: &mut KrpcSocket, alternatives: &[SocketAddrV4], now: std::time::Instant,
+    ) -> bool {
+        let Some((old, original)) = self.query_requests.iter().find_map(|&tid| {
+            socket.eden_token_probe(tid, self.target(), now).map(|from| (tid, from))
+        }) else { return false; };
+        let address = alternatives.iter().copied().find(|candidate| {
+            candidate.ip() != original.ip() && !self.visited.contains(candidate)
+                && !self.waiting.iter().any(|visit| visit.address == *candidate)
+                && socket.eden_rate_ready_at(*candidate, now).is_none()
+        }).unwrap_or(original);
+        let (tid, result) = socket.try_request(address, self.request.clone());
+        if result.is_err() { return false; }
+        socket.retire_eden_probe(old, original);
+        self.visited.insert(address);
+        self.inflight_requests.push(tid);
+        self.query_requests.push(tid);
+        true
+    }
+
     /// Return true if a response (by transaction_id) is expected by this query.
     pub fn is_inflight(&self, tid: u32) -> bool {
         self.inflight_requests.contains(&tid)

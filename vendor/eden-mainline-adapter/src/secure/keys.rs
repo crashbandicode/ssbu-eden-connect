@@ -9,7 +9,8 @@ use std::io;
 use zeroize::{Zeroize, Zeroizing};
 
 pub const EPOCH_SECONDS: u64 = 3_600;
-pub const EPOCH_SKEW_SECONDS: u64 = 120;
+/// Accept the nearest neighbouring hour for up to ten minutes at either edge.
+pub const EPOCH_SKEW_SECONDS: u64 = 600;
 pub const MEMORY_KIB: u32 = 4_096;
 pub const PASSES: u32 = 8;
 const SALT_DOMAIN: &[u8; 16] = b"EDEN-SSC-ROOM-V3";
@@ -220,11 +221,11 @@ mod tests {
     #[test]
     fn hour_boundary_selects_one_adjacent_epoch() {
         assert_eq!(EpochWindow::at(3_600).adjacent, Some(0));
-        assert_eq!(EpochWindow::at(3_719).adjacent, Some(0));
-        assert_eq!(EpochWindow::at(3_720).adjacent, None);
-        assert_eq!(EpochWindow::at(7_079).adjacent, None);
-        assert_eq!(EpochWindow::at(7_080).adjacent, Some(2));
-        assert!(!EpochWindow::at(7_080).accepts(0));
+        assert_eq!(EpochWindow::at(4_199).adjacent, Some(0));
+        assert_eq!(EpochWindow::at(4_200).adjacent, None);
+        assert_eq!(EpochWindow::at(6_599).adjacent, None);
+        assert_eq!(EpochWindow::at(6_600).adjacent, Some(2));
+        assert!(!EpochWindow::at(6_600).accepts(0));
         assert_eq!(EpochWindow::at(0).adjacent, None);
     }
 

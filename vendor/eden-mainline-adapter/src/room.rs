@@ -98,6 +98,9 @@ struct Target {
 
 struct Publication {
     port: Option<u16>,
+    token_seen: bool,
+    announce_sent: bool,
+    token_retried: bool,
     traversal_completed: bool,
     rank_ready: bool,
     close_ack: bool,
@@ -109,6 +112,9 @@ impl Publication {
     fn new(port: Option<u16>) -> Self {
         Self {
             port,
+            token_seen: false,
+            announce_sent: false,
+            token_retried: false,
             traversal_completed: false,
             rank_ready: false,
             close_ack: false,
@@ -259,7 +265,7 @@ impl Room {
         }
     }
 
-    pub(crate) fn prioritize_lookups(&mut self, keys: [[u8; 20]; 2], generation: u64) {
+    pub(crate) fn prioritize_lookups<const N: usize>(&mut self, keys: [[u8; 20]; N], generation: u64) {
         // Keep the previous and adjacent groups available as auxiliary targets.
         for key in keys.into_iter().rev() {
             if let Some(index) = self.targets.iter().position(|target| {
@@ -462,6 +468,12 @@ impl Room {
         self.rpc.traversal_refusals()
     }
 
+    pub(crate) fn publication_steps(&self, id: Id, generation: u64) -> (bool, bool) {
+        self.targets.iter().find(|t| t.id == id && t.generation == generation)
+            .and_then(|t| t.publish.as_ref())
+            .map_or((false, false), |p| (p.token_seen, p.announce_sent))
+    }
+
     pub fn publication_stats(&self, id: Id, generation: u64) -> PublicationStats {
         let Some(target) = self.targets.iter().find(|target| target.id == id && target.generation == generation)
         else { return PublicationStats::default(); };
@@ -528,7 +540,10 @@ impl Room {
             }
             if !received { break; }
         }
-        self.publish();
+        let publishing_first_record = self.waiting_for_close_ack().is_some();
+        if publishing_first_record {
+            self.publish();
+        }
         let waiting = self.waiting_for_close_ack();
         let paused = waiting.map_or_else(Vec::new, |index| self.optional_targets(index));
         let main = waiting.map(|index| self.targets[index].id);
@@ -540,7 +555,43 @@ impl Room {
         if main_first_pass.is_none() {
             self.maintain_peer_lookups(now, &paused);
         }
+        // After the close publication ACK, let due foreground rechecks use
+        // their available wire slot before auxiliary announcements and visits.
+        if !publishing_first_record {
+            self.publish();
+        }
         self.rpc.advance_traversals(main, &paused);
+    }
+
+    // Spend at most one existing accelerated lookup credit per foreground
+    // publication. Use actual responders from sibling searches, never peer values.
+    fn recover_main_token(&mut self, now: Instant) -> bool {
+        if self.fast_remaining == 0 || self.fast_window.len() >= FAST_QUERIES_PER_SECOND {
+            return false;
+        }
+        let Some(index) = self.waiting_for_close_ack() else { return false; };
+        let target = &self.targets[index];
+        let Some(state) = &target.publish else { return false; };
+        if state.token_seen || state.token_retried || !target.traversed
+            || now.saturating_duration_since(target.queried) < Duration::from_secs(1)
+            || now.saturating_duration_since(target.queried) >= LOOKUP_RECOVERY
+        {
+            return false;
+        }
+        let id = target.id;
+        let mut close = self.targets.iter()
+            .filter(|t| t.id != id && t.generation == target.generation && t.publish.is_none())
+            .flat_map(|t| t.ranked(now).map(|(_, node)| node))
+            .filter(|node| node.lookup_ready(now))
+            .map(|node| (distance(id, node.id), node.address))
+            .collect::<Vec<_>>();
+        close.sort_unstable();
+        let alternatives = close.into_iter().take(REPLICAS).map(|(_, address)| address).collect::<Vec<_>>();
+        if !self.rpc.retry_token(id, &alternatives, now) { return false; }
+        self.fast_window.push_back(Instant::now());
+        self.fast_remaining -= 1;
+        self.targets[index].publish.as_mut().expect("main publication").token_retried = true;
+        true
     }
 
     fn lookup_more(&mut self, now: Instant, paused: &[Id], main_first_pass: bool) -> usize {
@@ -559,6 +610,9 @@ impl Room {
             false
         });
 
+        if main_first_pass && self.recover_main_token(now) {
+            return 1;
+        }
         if main_first_pass {
             return 0;
         }
@@ -578,6 +632,8 @@ impl Room {
                             .map(|candidate| (candidate.address, candidate.id))
                             .collect::<Vec<_>>();
                         if !closest.is_empty() {
+                            let before = sent;
+                            let mut retry_at = None;
                             for (address, issuer) in closest {
                                 if self.fast_remaining == 0 || self.fast_window.len() >= FAST_QUERIES_PER_SECOND {
                                     break;
@@ -593,7 +649,12 @@ impl Room {
                                             expires: sent_at + TIMEOUT,
                                         });
                                     }
-                                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                        let blocked_at = Instant::now();
+                                        let ready = self.rpc.rate_ready_at(address, blocked_at)
+                                            .unwrap_or(blocked_at + Duration::from_millis(25));
+                                        retry_at = Some(retry_at.map_or(ready, |old: Instant| old.min(ready)));
+                                    }
                                     Err(_) => {
                                         if let Some(candidate) = target.candidates.iter_mut()
                                             .find(|candidate| candidate.address == address && candidate.id == issuer)
@@ -604,7 +665,16 @@ impl Room {
                                     }
                                 }
                             }
-                            fast.advance(Instant::now());
+                            if sent == before {
+                                // Preserve this round. A paced responder retries at
+                                // its actual wire slot; other transient failures keep
+                                // a short recovery delay within the same fast window.
+                                fast.next_round = retry_at.unwrap_or_else(|| {
+                                    Instant::now() + Duration::from_millis(175)
+                                });
+                            } else {
+                                fast.advance(Instant::now());
+                            }
                         }
                     }
                 }
@@ -769,6 +839,11 @@ impl Room {
         let generation = target.generation;
         let new_token = EdenRpc::eligible_issuer(issuer, reply.from)
             && target.record(reply.from, issuer, reply.token, now, reply.traversal);
+        if new_token && target.candidates.iter().any(|c| c.address == reply.from && c.has_token(now)) {
+            if let Some(publication) = &mut target.publish {
+                publication.token_seen = true;
+            }
+        }
         if !reply.values.is_empty() {
             self.event(Event { kind: PEERS, generation, target: Some(id),
                 issuer: Some(issuer), address: Some(reply.from), transaction: reply.transaction,
@@ -884,6 +959,7 @@ impl Room {
                         target: id, generation, address, issuer, expires: now + TIMEOUT, refresh,
                     });
                     if !refresh {
+                        publication.announce_sent = true;
                         self.event(Event { kind: ANNOUNCE_SENT, generation, target: Some(id), issuer: Some(issuer),
                             address: Some(address), transaction, detail: rank as u32, ..Event::default() });
                     }
@@ -1173,6 +1249,81 @@ mod tests {
         fn recv_from(&mut self, data: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
             BufferedSocket(self.receive.clone()).recv_from(data)
         }
+    }
+
+    #[test]
+    fn token_retry_preserves_traversal_budget_and_generation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        for alternate in [true, false] {
+            let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
+            let other = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 3);
+            let expected = if alternate { other } else { seed };
+            let sent = DatagramQueue::default();
+            let receive = DatagramQueue::default();
+            let blocked = Arc::new(AtomicBool::new(false));
+            let mut room = Room::with_datagram(ContendedSocket {
+                receive: receive.clone(), sent: sent.clone(),
+                blocked: blocked.clone(), busy_ip: *expected.ip(),
+            }, &[seed], true).unwrap();
+            let id = Id::from([1; 20]);
+            assert!(room.start(id, 1, Some(None)));
+            room.tick();
+            let tid = |bytes: &[u8]| {
+                let marker = b"1:t4:";
+                let at = bytes.windows(marker.len()).position(|b| b == marker).unwrap() + marker.len();
+                u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap())
+            };
+            let original = tid(&sent.lock().unwrap().pop_front().unwrap().1);
+            let now = Instant::now();
+            if alternate {
+                assert!(room.start(Id::from([3; 20]), 1, None));
+                room.targets[1].record(other, Id::from([2; 20]), None, now, true);
+            }
+            assert!(!room.recover_main_token(now));
+            let due = now + Duration::from_millis(1050);
+            blocked.store(true, Ordering::Relaxed);
+            assert!(!room.recover_main_token(due));
+            assert_eq!(room.fast_remaining, FAST_QUERIES_PER_SESSION);
+            blocked.store(false, Ordering::Relaxed);
+            assert!(room.recover_main_token(due + Duration::from_millis(100)));
+            assert!(!room.recover_main_token(due + Duration::from_millis(200)));
+            assert_eq!(room.fast_remaining, FAST_QUERIES_PER_SESSION - 1);
+            assert_eq!(room.fast_window.len(), 1);
+            let (dest, query) = sent.lock().unwrap().pop_front().unwrap();
+            assert_eq!(dest, expected);
+            let retry = tid(&query);
+            assert_ne!(original, retry);
+            let issuer = Id::from([2; 20]);
+            receive.lock().unwrap().push_back((seed, response(original, issuer, seed, Some(other))));
+            room.tick();
+            assert_eq!(room.publication_steps(id, 1), (false, false));
+            receive.lock().unwrap().push_back((dest, response(retry, issuer, seed, Some(other))));
+            room.tick();
+            assert_eq!(room.publication_steps(id, 1), (true, true));
+            assert!(room.start(id, 2, Some(None)));
+            assert_eq!(room.publication_steps(id, 2), (false, false));
+            assert_eq!(room.publication_steps(id, 1), (false, false));
+        }
+    }
+
+    #[test]
+    fn entirely_deferred_peer_round_keeps_credit_with_backoff() {
+        let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
+        let room_socket = ContendedSocket {
+            receive: DatagramQueue::default(), sent: DatagramQueue::default(),
+            blocked: Arc::new(std::sync::atomic::AtomicBool::new(true)), busy_ip: *seed.ip(),
+        };
+        let mut room = Room::with_datagram(room_socket, &[], true).unwrap();
+        let now = Instant::now();
+        assert!(room.start(Id::from([1; 20]), 1, None));
+        room.targets[0].fast = Some(FastLookup::new(now - FAST_LOOKUP_START));
+        room.targets[0].record(seed, Id::from([2; 20]), None, now, true);
+        assert_eq!(room.lookup_more(now, &[], false), 0);
+        let fast = room.targets[0].fast.as_ref().unwrap();
+        assert_eq!(fast.rounds, 0);
+        assert!(fast.next_round > now);
+        assert_eq!(room.fast_remaining, FAST_QUERIES_PER_SESSION);
     }
 
     #[test]

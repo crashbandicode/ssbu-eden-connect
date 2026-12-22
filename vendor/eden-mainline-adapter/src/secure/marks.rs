@@ -21,6 +21,17 @@ pub mod mark {
     pub const NEXT_ACK: u32 = 9;
     pub const NEXT_READY: u32 = 10;
     pub const REFRESHING: u32 = 11;
+    pub const MAIN_TOKEN: u32 = 12;
+    pub const MAIN_ANNOUNCE: u32 = 13;
+    pub const MAIN_ACK: u32 = 14;
+    pub const READY_SENT: u32 = 15;
+    pub const READY_RECEIVED: u32 = 16;
+    pub const HELLO_SENT: u32 = 17;
+    pub const HELLO_DIRECT: u32 = 18;
+    pub const HELLO_AFTER_READY: u32 = 19;
+    pub const CHALLENGE_SENT: u32 = 20;
+    pub const CHALLENGE_RECEIVED: u32 = 21;
+    pub const HELLO_RETRY_ADVANCED: u32 = 22;
 }
 
 const LIMIT: usize = 32;
@@ -41,7 +52,7 @@ impl Marks {
     }
 
     pub(super) fn push(&mut self, step: u32, now: u64) {
-        if step <= mark::CONFIRMED {
+        if step <= mark::CONFIRMED || (mark::MAIN_TOKEN..=mark::HELLO_RETRY_ADVANCED).contains(&step) {
             let bit = 1 << step;
             if self.seen & bit != 0 {
                 return;
@@ -53,6 +64,13 @@ impl Marks {
             self.overflow.get_or_insert(StepMark { step: mark::OVERFLOW, elapsed_ms });
         } else {
             self.queue.push_back(StepMark { step, elapsed_ms });
+        }
+    }
+
+    pub(super) fn hello_received(&mut self, step: u32, now: u64) {
+        let received = (1 << mark::HELLO_DIRECT) | (1 << mark::HELLO_AFTER_READY);
+        if self.seen & received == 0 {
+            self.push(step, now);
         }
     }
 

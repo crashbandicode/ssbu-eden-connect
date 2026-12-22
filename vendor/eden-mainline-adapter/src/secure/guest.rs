@@ -7,6 +7,13 @@ use super::host::Authenticated;
 use super::keys::EpochSecret;
 use super::wire::{Context, Frame, Message, Packet};
 
+const MAX_STEP_SENDS: u8 = 6;
+const HELLO_SPACING_MS: u64 = 150;
+
+fn retry_delay(previous_sends: u8) -> u64 {
+    HELLO_SPACING_MS << previous_sends.min(3)
+}
+
 enum Step {
     Challenge,
     HostShare(Box<StartGuest>),
@@ -91,6 +98,24 @@ impl Guest {
         self.finished() || now >= self.until
     }
 
+    // A matching Ready is a scheduling hint, not authentication. Keep the
+    // original datagram, send count and deadline, and never compress spacing
+    // below the shortest ordinary Hello retransmit interval.
+    pub(super) fn advance_hello_retry(&mut self, now: u64) -> bool {
+        if !self.waiting_for_challenge() || self.expired(now) || !self.sent_any
+            || self.sends == 0 || self.sends >= MAX_STEP_SENDS
+        {
+            return false;
+        }
+        let last = self.next_send.saturating_sub(retry_delay(self.sends - 1));
+        let earlier = now.max(last.saturating_add(HELLO_SPACING_MS));
+        if earlier >= self.next_send || earlier >= self.until {
+            return false;
+        }
+        self.next_send = earlier;
+        true
+    }
+
     pub(super) fn select(&mut self, now: u64) {
         self.next_send = now;
         self.until = self.until.min(now.saturating_add(2_600));
@@ -112,10 +137,10 @@ impl Guest {
         if now_ms >= self.until {
             self.step = Step::Closed;
         }
-        if self.finished() || now_ms < self.next_send || self.sends >= 6 {
+        if self.finished() || now_ms < self.next_send || self.sends >= MAX_STEP_SENDS {
             return None;
         }
-        self.next_send = now_ms.saturating_add(150 << self.sends.min(3));
+        self.next_send = now_ms.saturating_add(retry_delay(self.sends));
         self.sends += 1;
         Some(&self.outbound)
     }
