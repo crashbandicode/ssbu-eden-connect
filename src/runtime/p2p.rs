@@ -151,8 +151,8 @@ impl Utc {
             return Some(seconds + (now - read) / 1_000);
         }
         let mut time = skyline::nn::time::PosixTime::default();
-        let seconds = (unsafe { skyline::nn::time::StandardUserSystemClock::GetCurrentTime(&mut time) } == 0)
-            .then(|| u64::try_from(time.time).ok()).flatten().filter(|seconds| *seconds != 0);
+        let seconds = (skyline::nn::time::StandardUserSystemClock::GetCurrentTime(&mut time) == 0)
+            .then_some(time.time).filter(|seconds| *seconds != 0);
         self.0 = seconds.map(|seconds| (seconds, now));
         seconds
     }
@@ -246,11 +246,11 @@ impl Attempt {
     fn open(&mut self, now: u64) -> Result<(), End> {
         let utc = self.utc.at(now).ok_or(End::Stopped)?;
         let shim = Shim(self.socket.clone(), self.visit);
-        let dht = if self.lan.is_some() { Rendezvous::with_lan(shim, &[]) } else { Rendezvous::new(shim, &[]) }.map_err(|_| End::Socket)?;
-        let code = match self.typed.take() {
+        let dht = (if self.lan.is_some() { Rendezvous::with_lan(shim, &[]) } else { Rendezvous::new(shim, &[]) }).map_err(|_| End::Socket)?;
+        let code = (match self.typed.take() {
             Some(digits) => RoomCode::parse(digits),
             None => RoomCode::generate(entropy),
-        }.map_err(|error| end_of(&error))?;
+        }).map_err(|error| end_of(&error))?;
         let side = if self.host { Side::Host } else { Side::Guest };
         let mut fill = entropy;
         self.room = Some(SecureRendezvous::new(dht, side, code, self.lan, utc, now, &mut fill).map_err(|error| end_of(&error))?);
