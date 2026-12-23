@@ -774,7 +774,14 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     }
                 }
                 Session::Guest(client,_)=>client.tick_room(normal_io, receive),
-                Session::Host(server,_)=>if server.tick(normal_io, receive,game::lost).is_err(){failure=Some("socket_error")},
+                Session::Host(server,_)=>if let Err(error) = server.tick(normal_io, receive, game::lost) {
+                    let permitted = local_scene::MODE.permits(Some(server.socket_mut().1));
+                    if crate::closing::host_visit_ended(&error, permitted, CONTROL_FAILED.load(Relaxed)) {
+                        // The next pass runs end_visit before accepting another command.
+                        continue;
+                    }
+                    failure = Some("socket_error");
+                },
             }
             }
             // Stamp the completed room turn before the later metrics and SD log. Emit on the

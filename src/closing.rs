@@ -243,6 +243,14 @@ pub fn normal_service(failure: Option<&str>, publication_failed:bool)->bool {
     failure.is_none() && !publication_failed
 }
 
+/// The Local Wireless parent can exit inside host.service, after the worker's
+/// scene check. Only our local I/O refusal belongs to the normal exit path.
+/// Preserve SDK failures (which carry errno) and failed control publication.
+pub fn host_visit_ended(error: &std::io::Error, permitted: bool, publication_failed: bool) -> bool {
+    !permitted && !publication_failed && error.raw_os_error().is_none()
+        && error.kind() == std::io::ErrorKind::NotConnected
+}
+
 /// Check before every ENet service call, including queued events on the host.
 pub fn service_batch(running: impl Fn() -> bool) -> impl Iterator<Item = usize> {
     (0..32).take_while(move |_| running())
@@ -250,6 +258,24 @@ pub fn service_batch(running: impl Fn() -> bool) -> impl Iterator<Item = usize> 
 
 #[cfg(test)]
 mod service_tests {
+    #[test]
+    fn host_service_loses_its_visit_inside_the_tick_without_a_socket_failure() {
+        use std::io::{Error, ErrorKind};
+        let mode = crate::local_mode::LocalMode::new();
+        mode.enter();
+        let host = mode.visit();
+        let refused = Error::from(ErrorKind::NotConnected);
+        let exited = |error: &Error, failed| super::host_visit_ended(error, mode.permits(host), failed);
+        assert!(!exited(&refused, false));
+        mode.exit();
+        assert!(exited(&refused, false));
+        assert!(!exited(&refused, true));
+        assert!(!exited(&Error::from_raw_os_error(107), false));
+        assert!(!exited(&Error::from(ErrorKind::ConnectionReset), false));
+        mode.enter();
+        assert!(exited(&refused, false), "a successor cannot revive the old visit");
+    }
+
     #[test]
     fn callback_failure_ends_current_batch() {
         let terminal = std::cell::Cell::new(false);
