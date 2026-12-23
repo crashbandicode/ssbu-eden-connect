@@ -39,14 +39,18 @@ pub(crate) const OFF_FLAG: &str = "p2p-routing-off";
 pub(crate) const COLD_FLAG: &str = "p2p-cold";
 /// At most one write in this long, for the whole process.
 pub(crate) const WRITE_GAP_MS: u64 = 60_000;
+/// Handed over in place of a file that was there and is no blob (zero-length or oversized), so
+/// the adapter can tell it from no file (an empty slice) and answer with a valid export that
+/// replaces it (Ruling 664). Its content is never read from the card.
+const REJECTED: [u8; 1] = [0];
 
 /// What a read, an export or a write came to, for one log line without contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Class { Cold, None, Ok, Oversize, Error }
+pub(crate) enum Class { Cold, None, Ok, Zero, Oversize, Error }
 
 impl Class {
     fn token(self) -> &'static str {
-        match self { Self::Cold => "cold", Self::None => "none", Self::Ok => "ok", Self::Oversize => "oversize", Self::Error => "error" }
+        match self { Self::Cold => "cold", Self::None => "none", Self::Ok => "ok", Self::Zero => "zero", Self::Oversize => "oversize", Self::Error => "error" }
     }
 }
 
@@ -117,7 +121,7 @@ fn load(root: &Path) -> (Vec<u8>, Class) {
         let mut bytes = Vec::with_capacity(ROUTING_CACHE_MAX + 1);
         (&mut file).take(ROUTING_CACHE_MAX as u64 + 1).read_to_end(&mut bytes)?;
         Ok(match bytes.len() {
-            0 => (Vec::new(), Class::None),
+            0 => (Vec::new(), Class::Zero),
             n if n > ROUTING_CACHE_MAX => (Vec::new(), Class::Oversize),
             _ => (bytes, Class::Ok),
         })
@@ -205,7 +209,10 @@ impl Routing {
             Cache::Warm => {
                 let (bytes, class) = load(root);
                 let len = bytes.len();
-                let started = room.routing_start(RoutingStart::UseCache, &bytes, utc_seconds).is_ok();
+                let handed: &[u8] = if matches!(class, Class::Zero | Class::Oversize) { &REJECTED } else { &bytes };
+                // A file that could not be read may still be good: this room neither exports nor
+                // writes, so a passing read error never replaces it.
+                let started = room.routing_start(RoutingStart::UseCache, handed, utc_seconds).is_ok() && class != Class::Error;
                 let saver = self.0.get_or_insert_with(Box::default);
                 saver.armed = started;
                 saver.written = (class == Class::Ok).then_some(bytes);
@@ -307,7 +314,7 @@ mod tests {
         let root = dir("read");
         assert_eq!(load(&root), (Vec::new(), Class::None), "no file");
         fs::write(root.join(LIVE), b"").unwrap();
-        assert_eq!(load(&root), (Vec::new(), Class::None), "an empty file");
+        assert_eq!(load(&root), (Vec::new(), Class::Zero), "an empty file");
         fs::write(root.join(LIVE), vec![7; ROUTING_CACHE_MAX]).unwrap();
         assert_eq!(load(&root), (vec![7; ROUTING_CACHE_MAX], Class::Ok), "a full file, whole");
         fs::write(root.join(LIVE), vec![7; ROUTING_CACHE_MAX + 1]).unwrap();
@@ -315,16 +322,32 @@ mod tests {
         fs::remove_file(root.join(LIVE)).unwrap();
         fs::create_dir(root.join(LIVE)).unwrap();
         assert_eq!(load(&root), (Vec::new(), Class::Error), "unreadable");
-        // Each class hands the adapter what was read, and an empty payload for every miss.
+        // A file that cannot be read may still be good: the room starts without it and neither
+        // exports nor writes (Ruling 664).
+        let mut routing = Routing::default();
+        let mut fake = Fake { table: Some(b"table".to_vec()), ..Fake::default() };
+        let (mut cache, read) = routing.start(&root, &mut fake, 0);
+        assert_eq!((cache, read), (Cache::Released, Some(line("read", Class::Error, 0))));
+        assert_eq!(fake.starts, [(RoutingStart::UseCache, Vec::new())]);
+        assert!(routing.release(&mut cache, &mut fake, Some(1)).is_none() && fake.exports == 0);
+        assert!(routing.service(false, &root, 10 * WRITE_GAP_MS).is_none());
+        // Each class hands the adapter what was read; nothing for no file; and one byte that is
+        // no blob for a file that was there and is not one, so its export can replace it.
         fs::remove_dir(root.join(LIVE)).unwrap();
-        for (bytes, class) in [(None, Class::None), (Some(vec![9; ROUTING_CACHE_MAX + 1]), Class::Oversize), (Some(vec![9; 34]), Class::Ok)] {
+        for (bytes, class) in [(None, Class::None), (Some(Vec::new()), Class::Zero), (Some(vec![9; ROUTING_CACHE_MAX + 1]), Class::Oversize), (Some(vec![9; 34]), Class::Ok)] {
             if let Some(bytes) = &bytes { fs::write(root.join(LIVE), bytes).unwrap(); }
             let mut fake = Fake::default();
             let (cache, read) = Routing::default().start(&root, &mut fake, 0);
-            let handed = if class == Class::Ok { vec![9; 34] } else { Vec::new() };
-            assert_eq!((cache, read), (Cache::Warm, Some(line("read", class, handed.len()))));
+            let (handed, len) = match class { Class::Ok => (vec![9; 34], 34), Class::None => (Vec::new(), 0), _ => (REJECTED.to_vec(), 0) };
+            assert_eq!((cache, read), (Cache::Warm, Some(line("read", class, len))));
             assert_eq!(fake.starts, [(RoutingStart::UseCache, handed)]);
         }
+        // A rejected file is replaced by the room's export, even one with no contact in it.
+        fs::write(root.join(LIVE), vec![9; ROUTING_CACHE_MAX + 1]).unwrap();
+        let envelope = [7u8; 16];
+        let (_, lines) = attempt(&mut Routing::default(), &root, Some(&envelope), 0);
+        assert_eq!(lines, [line("read", Class::Oversize, 0), line("export", Class::Ok, 16), line("write", Class::Ok, 16)]);
+        assert_eq!(fs::read(root.join(LIVE)).unwrap(), envelope);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -517,7 +540,7 @@ mod tests {
         let (_, lines) = attempt(&mut routing, &root, Some(&table), 0);
         let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
         assert_eq!(text, ["p2p routing read=ok len=50", "p2p routing export=ok len=50", "p2p routing write=ok len=50"]);
-        for class in [Class::Cold, Class::None, Class::Ok, Class::Oversize, Class::Error] {
+        for class in [Class::Cold, Class::None, Class::Ok, Class::Zero, Class::Oversize, Class::Error] {
             for what in ["read", "export", "write"] {
                 let text = line(what, class, ROUTING_CACHE_MAX).to_string();
                 let (head, len) = text.split_once(" len=").unwrap();
