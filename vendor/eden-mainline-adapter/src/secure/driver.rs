@@ -334,6 +334,9 @@ impl SecureRendezvous {
             monotonic: now_ms,
             incompatible_frames: 0,
         });
+        if matches!(side, Side::Guest) {
+            visit.dht.0.prefer_peer_issuers();
+        }
         visit.advertise()?;
         Ok(visit)
     }
@@ -701,12 +704,12 @@ impl SecureRendezvous {
         }
         if let Some(deadline) = rotation.display_until {
             if now >= deadline && !rotation.depublished {
-                self.dht.0.stop_target(self.routes.main.into(), self.generation);
+                self.dht.0.stop_publication(self.routes.main.into(), self.generation);
                 for id in self.current.lan_ids(self.side) {
                     self.dht.0.stop_target(id.into(), self.generation);
                 }
                 if let Some(edge) = &rotation.edge {
-                    self.dht.0.stop_target(edge.routes.main.into(), edge.generation);
+                    self.dht.0.stop_publication(edge.routes.main.into(), edge.generation);
                 }
                 rotation.depublished = true;
                 rotation.lan_words = false;
@@ -957,7 +960,7 @@ impl SecureRendezvous {
         dht: &mut Rendezvous, keys: &EpochSecret, routes: &mut Routes, generation: u64,
         symmetric: bool, foreground: bool, side: Side,
     ) -> io::Result<()> {
-        dht.0.stop_target(routes.main.into(), generation);
+        dht.0.stop_publication(routes.main.into(), generation);
         routes.main = if symmetric { keys.symmetric_id(side) } else { keys.main_id(side) };
         if !dht.0.stage_publication(routes.main.into(), generation) {
             return Err(io::Error::other("room target budget exhausted"));
@@ -983,6 +986,7 @@ impl SecureRendezvous {
         if observed.ip() == first.ip() {
             if issuer != first_issuer {
                 self.qualified_egress = true;
+                self.dht.0.set_own_mapping((!self.symmetric && first == observed).then_some(first));
                 if first.port() != observed.port() && !self.symmetric {
                     self.symmetric = true;
                     changed = true;
@@ -996,10 +1000,14 @@ impl SecureRendezvous {
                 self.first_issuer = Some(candidate_issuer);
                 self.qualified_egress = true;
                 self.symmetric = candidate.port() != observed.port();
+                self.dht.0.set_own_mapping((!self.symmetric).then_some(candidate));
                 self.changed_egress = None;
                 changed = true;
             }
         } else {
+            if first_issuer == issuer {
+                self.dht.0.set_own_mapping(None);
+            }
             self.changed_egress = Some((observed, issuer));
         }
         if self.qualified_egress && self.advertised {
@@ -1100,8 +1108,21 @@ impl SecureRendezvous {
         let epoch = keys.epoch();
         let symmetric = target == routes.peer_symmetric;
         if target == routes.peer || symmetric {
-            let loopback = self.dht.local_addr().ip().is_loopback();
+            let bound = self.dht.local_addr();
+            let loopback = bound.ip().is_loopback();
+            let own_mapping = self.dht.0.own_mapping();
+            let issuer_mapping = event.observed.or_else(|| {
+                let issuer = *event.address?.ip();
+                if self.first_issuer == Some(issuer) { self.observed }
+                else { self.changed_egress.filter(|(_, source)| *source == issuer).map(|(value, _)| value) }
+            });
             for value in event.values {
+                // Exact local tuples are definite echoes. A public report
+                // matching the issuer's own observation is ambiguous and
+                // cannot suppress this endpoint in any other issuer's reply.
+                if value == bound || Some(value) == issuer_mapping || Some(value) == own_mapping {
+                    continue;
+                }
                 if public(value) || (loopback && value.ip().is_loopback()) {
                     self.progress.peer_record_seen = true;
                     self.progress.symmetric_peer_seen |= symmetric;
@@ -1124,6 +1145,7 @@ impl SecureRendezvous {
 
     fn permits(&self, endpoint: SocketAddrV4) -> bool {
         endpoint.port() != 0
+            && endpoint != self.bound()
             && (public(endpoint)
                 || (self.bound().ip().is_loopback() && endpoint.ip().is_loopback())
                 || self.lan.is_some_and(|lan| lan.permits(*endpoint.ip())))
@@ -2289,6 +2311,129 @@ mod tests {
         guest.close();
         assert!(guest.progress().peer_record_seen);
         assert!(guest.progress().symmetric_peer_seen);
+    }
+
+    #[test]
+    fn shared_self_echo_does_not_hide_another_port_or_a_later_independent_hint() {
+        let mut guest = setup(Side::Guest, 37_800);
+        let local = guest.bound();
+        let target = guest.routes.peer.into();
+        let generation = guest.generation;
+        let liar = SocketAddrV4::new(Ipv4Addr::new(127, 1, 0, 1), 1);
+        let honest = SocketAddrV4::new(Ipv4Addr::new(127, 1, 0, 2), 1);
+        let reported = SocketAddrV4::new(*local.ip(), 1234);
+        let peer = SocketAddrV4::new(*local.ip(), 1235);
+        guest.offer_values(RendezvousEvent {
+            target: Some(target), generation, address: Some(liar), observed: Some(reported),
+            values: vec![local, reported, reported], ..RendezvousEvent::default()
+        }, 1);
+        assert!(guest.queued.is_empty() && !guest.discovered && !guest.progress.peer_record_seen);
+        assert!(guest.previous_trials.iter().all(Option::is_none));
+        guest.offer_values(RendezvousEvent {
+            target: Some(target), generation, address: Some(honest), observed: Some(local),
+            values: vec![peer, reported, peer], ..RendezvousEvent::default()
+        }, 2);
+        assert!(guest.progress.peer_record_seen);
+        assert_eq!(guest.queued.len(), 2);
+        assert_eq!(guest.queued[0].0.endpoint, peer);
+        assert_eq!(guest.queued[1].0.endpoint, reported);
+        assert!(guest.handoff.is_none());
+    }
+
+    #[test]
+    fn shared_public_self_evidence_follows_egress_and_keeps_distinct_symmetric_ports() {
+        let mut host = setup(Side::Host, 37_800);
+        let issuer = |n| SocketAddrV4::new(Ipv4Addr::new(127, 3, 0, n), 1);
+        let observed = |n, port| SocketAddrV4::new(Ipv4Addr::new(127, 2, 0, n), port);
+        let observe = |host: &mut SecureRendezvous, n, mapping, now| {
+            host.observe(&RendezvousEvent {
+                address: Some(issuer(n)), observed: Some(mapping), ..RendezvousEvent::default()
+            }, now).unwrap()
+        };
+        let old = observed(1, 1300);
+        observe(&mut host, 1, old, 1);
+        assert_eq!(host.dht.0.own_mapping(), None);
+        observe(&mut host, 2, old, 2);
+        assert_eq!(host.dht.0.own_mapping(), Some(old));
+        host.offer_values(RendezvousEvent {
+            target: Some(host.routes.peer.into()), generation: host.generation,
+            address: Some(issuer(3)), values: vec![old], ..RendezvousEvent::default()
+        }, 3);
+        assert!(!host.progress.peer_record_seen);
+
+        let moved = observed(2, 1300);
+        observe(&mut host, 1, moved, 4);
+        assert_eq!(host.dht.0.own_mapping(), None);
+        observe(&mut host, 2, moved, 5);
+        assert_eq!(host.dht.0.own_mapping(), Some(moved));
+        let other_port = observed(2, 1301);
+        observe(&mut host, 2, other_port, 6);
+        assert!(host.symmetric);
+        assert_eq!(host.dht.0.own_mapping(), None);
+        host.offer_values(RendezvousEvent {
+            target: Some(host.routes.peer_symmetric.into()), generation: host.generation,
+            address: Some(issuer(2)), observed: Some(other_port),
+            values: vec![moved, other_port], ..RendezvousEvent::default()
+        }, 7);
+        assert!(host.progress.symmetric_peer_seen);
+        assert_eq!(host.queued.len(), 1);
+        assert_eq!(host.queued[0].0.endpoint, moved);
+    }
+
+    #[test]
+    fn shared_value_flood_stays_bounded_and_keeps_a_fresh_tail_hint() {
+        let mut host = setup(Side::Host, 37_800);
+        let local = host.bound();
+        let target = host.routes.peer.into();
+        let generation = host.generation;
+        let peer = SocketAddrV4::new(*local.ip(), 1300);
+        let mut values: Vec<_> = (1200..1240).flat_map(|port| {
+            let value = SocketAddrV4::new(*local.ip(), port);
+            [local, value, value]
+        }).collect();
+        values.push(peer);
+        host.offer_values(RendezvousEvent {
+            target: Some(target), generation, observed: Some(local), values,
+            ..RendezvousEvent::default()
+        }, 0);
+        assert_eq!(host.queued.len(), QUEUED_HINTS);
+        assert_eq!(host.queued.back().unwrap().0.endpoint, peer);
+        assert!(host.handoff.is_none());
+    }
+
+    #[test]
+    fn shared_class_switch_then_rotation_keeps_reads_until_grace_expires() {
+        let utc = 37_800;
+        let mut host = setup(Side::Host, utc);
+        let generation = host.generation;
+        let normal = host.routes.peer.into();
+        let symmetric = host.routes.peer_symmetric.into();
+        let state = |host: &SecureRendezvous, id| host.dht.0.fixture_shared_intents(id, generation);
+        assert_eq!(state(&host, normal), Some((true, true)));
+        assert_eq!(state(&host, symmetric), Some((true, false)));
+        host.dht.0.fixture_ack(normal, generation);
+        host.tick(utc, 0, &mut random).unwrap();
+        for n in [1, 2] {
+            host.observe(&RendezvousEvent {
+                observed: Some(SocketAddrV4::new(Ipv4Addr::new(127, 2, 0, 1), 1300 + u16::from(n))),
+                address: Some(SocketAddrV4::new(Ipv4Addr::new(127, 3, 0, n), 1)),
+                ..RendezvousEvent::default()
+            }, 1).unwrap();
+        }
+        assert!(host.symmetric);
+        assert_eq!(state(&host, normal), Some((true, false)));
+        assert_eq!(state(&host, symmetric), Some((true, true)));
+        host.dht.0.fixture_ack(symmetric, generation);
+        host.tick(utc + 22, 22_000, &mut random).unwrap();
+        let preview = &host.rotation.as_ref().unwrap().prepared.as_ref().unwrap().epoch;
+        host.dht.0.fixture_ack(preview.routes.main.into(), preview.generation);
+        host.tick(utc + 30, 30_000, &mut random).unwrap();
+        assert_eq!(state(&host, normal), Some((true, false)));
+        assert_eq!(state(&host, symmetric), Some((true, false)));
+        assert!(host.rotation.as_ref().unwrap().grace.is_some());
+        host.tick(utc + 45, 45_000, &mut random).unwrap();
+        assert_eq!(state(&host, normal), None);
+        assert_eq!(state(&host, symmetric), None);
     }
 
     #[test]

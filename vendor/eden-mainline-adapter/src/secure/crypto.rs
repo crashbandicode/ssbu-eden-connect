@@ -9,7 +9,7 @@ use sha2::Sha256;
 use std::{io, net::SocketAddrV4};
 use zeroize::Zeroizing;
 
-use super::keys::{EpochSecret, Side};
+use super::keys::EpochSecret;
 use super::wire::{Context, Cookie, Nonce, MAGIC};
 
 const GUEST: &[u8] = b"EDP3-guest";
@@ -56,7 +56,7 @@ pub(super) fn start_guest(
         &scalar,
         GUEST,
         HOST,
-        &context.aad(&keys.main_id(Side::Host)),
+        &context.aad(&keys.v3_authentication_id()),
         &mut rng,
     )
     .map_err(|_| HandshakeError::InvalidProof)
@@ -78,7 +78,7 @@ pub(super) fn start_host(
         &scalar,
         GUEST,
         HOST,
-        &context.aad(&keys.main_id(Side::Host)),
+        &context.aad(&keys.v3_authentication_id()),
         &mut rng,
     )
     .map_err(|_| HandshakeError::InvalidProof)?;
@@ -103,7 +103,7 @@ pub(super) fn confirm(
         .expand_multi_info(
             &[
                 b"EDP3 game transport",
-                &context.aad(&keys.main_id(Side::Host)),
+                &context.aad(&keys.v3_authentication_id()),
             ],
             &mut key[..],
         )

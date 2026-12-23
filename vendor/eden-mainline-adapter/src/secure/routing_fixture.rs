@@ -276,6 +276,10 @@ fn complete_dns_outage_waits_for_a_live_cached_reply_on_both_sides() {
     }
 }
 
+// The normal publication doubles as the normal lookup. The
+// separate symmetric lookup still has to visit the numeric bootstrap.
+const INITIAL_TARGETS: usize = 2;
+
 #[test]
 fn dns_inserts_into_existing_cache_traversal_and_merges_duplicates() {
     let duplicate = peer(1);
@@ -293,9 +297,8 @@ fn dns_inserts_into_existing_cache_traversal_and_merges_duplicates() {
         let queries = get_peers(&wire);
         let keys: Vec<_> = queries.iter().filter(|(to, _)| *to == duplicate.address)
             .map(|(_, packet)| target(packet)).collect();
-        // One main visit, plus the two distinct peer namespaces opened by DNS.
-        assert_eq!(keys.len(), 3);
-        assert_eq!(keys.iter().collect::<std::collections::HashSet<_>>().len(), 3);
+        assert_eq!(keys.len(), INITIAL_TARGETS);
+        assert_eq!(keys.iter().collect::<std::collections::HashSet<_>>().len(), INITIAL_TARGETS);
     }
     reply(&wire, online.address, online.address, online.id, false);
     room.tick(UTC, 10, &mut entropy).unwrap();
@@ -347,10 +350,10 @@ fn fully_blackholed_snapshot_leaves_late_bootstrap_unblocked() {
         let main_queries: Vec<_> = queries.iter().filter(|(_, packet)| target(packet) == main).collect();
         assert_eq!(main_queries.len(), 9);
         assert!(main_queries[8].0 == online.address);
-        assert_eq!(queries.len(), 11);
+        assert_eq!(queries.len(), 8 + INITIAL_TARGETS);
         assert!(queries[8..].iter().all(|(to, _)| *to == online.address));
         assert_eq!(queries[8..].iter().map(|(_, packet)| target(packet))
-            .collect::<std::collections::HashSet<_>>().len(), 3);
+            .collect::<std::collections::HashSet<_>>().len(), INITIAL_TARGETS);
     }
 
     reply(&wire, online.address, online.address, online.id, false);

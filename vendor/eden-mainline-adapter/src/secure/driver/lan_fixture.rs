@@ -292,3 +292,28 @@ fn early_lan_words_expire_and_do_not_mix_sources_or_survive_egress_change() {
     values(&mut guest, &[0], generation, b, 104 + HINT_TTL_MS);
     assert!(guest.queued.is_empty());
 }
+
+#[test]
+fn shared_qualified_echo_from_another_issuer_never_marks_a_peer() {
+    let wire = Arc::new(Mutex::new(Wire::default()));
+    let mut entropy = entropy();
+    let [_, mut guest] = pair(&wire, false, &mut entropy);
+    let egress = Ipv4Addr::new(23, 1, 1, 1);
+    let mine = SocketAddrV4::new(egress, GUEST.port());
+    let other = SocketAddrV4::new(egress, HOST_A.port());
+    let issuer = SocketAddrV4::new(Ipv4Addr::new(51, 22, 1, 3), GUEST.port());
+    observation(&mut guest, egress, 1, 1);
+    observation(&mut guest, egress, 2, 2);
+    assert!(guest.qualified_egress && !guest.symmetric);
+    let target = Some(guest.routes.peer.into());
+    let generation = guest.generation;
+    let page = |values| RendezvousEvent {
+        target, generation, address: Some(issuer), values, ..RendezvousEvent::default()
+    };
+    guest.offer_values(page(vec![mine]), 3);
+    assert!(!guest.progress.peer_record_seen && !guest.discovered && guest.queued.is_empty());
+    guest.offer_values(page(vec![mine, other]), 4);
+    assert_eq!(guest.queued.len(), 1);
+    assert_eq!(guest.queued[0].0.endpoint, other);
+    assert!(guest.handoff.is_none());
+}

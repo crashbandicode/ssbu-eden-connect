@@ -151,6 +151,14 @@ impl EpochSecret {
         self.epoch
     }
 
+    // The original v3 transcript uses the legacy host-normal bytes in
+    // both PAKE AAD and transport HKDF, regardless of discovery placement.
+    pub(super) fn v3_authentication_id(&self) -> [u8; 20] {
+        let mut id = [0; 20];
+        self.expand(&[b"DHT route", b"normal", &[Side::Host as u8, 0]], &mut id);
+        id
+    }
+
     pub fn main_id(&self, side: Side) -> [u8; 20] {
         self.route(b"normal", side, 0)
     }
@@ -182,7 +190,12 @@ impl EpochSecret {
 
     fn route(&self, label: &[u8], side: Side, index: u8) -> [u8; 20] {
         let mut id = [0; 20];
-        self.expand(&[b"DHT route", label, &[side as u8, index]], &mut id);
+        // Keep the selected C2 namespaces byte-for-byte.
+        if label == b"LAN word" {
+            self.expand(&[b"DHT trial LAN", label, &[side as u8, index]], &mut id);
+        } else {
+            self.expand(&[b"DHT trial shared", label], &mut id);
+        }
         id
     }
 
@@ -236,12 +249,89 @@ mod tests {
         let first = workspace.derive(&code, 100).unwrap();
         let second = workspace.derive(&code, 101).unwrap();
         assert_ne!(first.main_id(Side::Host), second.main_id(Side::Host));
-        assert_ne!(first.main_id(Side::Host), first.main_id(Side::Guest));
+        assert_eq!(first.main_id(Side::Host), first.main_id(Side::Guest));
+        assert_eq!(first.symmetric_id(Side::Host), first.symmetric_id(Side::Guest));
+        assert_ne!(first.lan_ids(Side::Host), first.lan_ids(Side::Guest));
         assert_ne!(first.main_id(Side::Host), first.symmetric_id(Side::Host));
         assert_ne!(first.main_id(Side::Host), first.lan_ids(Side::Host)[0]);
         assert_eq!(
             workspace.derive(&code, 100).unwrap().main_id(Side::Host),
             first.main_id(Side::Host)
         );
+    }
+
+    #[test]
+    fn shared_discovery_is_disjoint_from_legacy_without_changing_lan_masks() {
+        let mut workspace = Workspace::allocate().unwrap();
+        let code = RoomCode::parse([b'0'; 8]).unwrap();
+        for epoch in [100, 101] {
+            let keys = workspace.derive(&code, epoch).unwrap();
+            for side in [Side::Host, Side::Guest] {
+                let trial = [keys.main_id(side), keys.symmetric_id(side),
+                    keys.lan_ids(side)[0], keys.lan_ids(side)[1], keys.lan_ids(side)[2]];
+                for (label, index) in [(b"normal".as_slice(), 0), (b"symmetric", 0),
+                    (b"LAN word", 0), (b"LAN word", 1), (b"LAN word", 2)]
+                {
+                    let mut legacy = [0; 20];
+                    keys.expand(&[b"DHT route", label, &[side as u8, index]], &mut legacy);
+                    assert!(!trial.contains(&legacy));
+                }
+                let mut mask_bytes = [0; 6];
+                keys.expand(&[b"LAN masks", &[side as u8]], &mut mask_bytes);
+                let legacy_masks = std::array::from_fn(|i|
+                    u16::from_be_bytes([mask_bytes[2 * i], mask_bytes[2 * i + 1]])
+                );
+                assert_eq!(keys.lan_masks(side), legacy_masks);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_discovery_preserves_v3_confirmation_and_transport_in_both_roles() {
+        use super::super::{crypto, wire::Context};
+        use pakery_core::crypto::CpaceGroup;
+        use pakery_crypto::{P256Group, Spake2P256};
+        use pakery_spake2::{PartyA, PartyB};
+        use rand_chacha::ChaCha20Rng;
+        use rand_core::SeedableRng;
+
+        let mut workspace = Workspace::allocate().unwrap();
+        let code = RoomCode::parse([b'0'; 8]).unwrap();
+        let keys = workspace.derive(&code, 100).unwrap();
+        let mut context = Context::fresh(keys.epoch(), [1; 16]);
+        context.host = [2; 16];
+        context.cookie = [3; 16];
+
+        // Reconstruct the original 9adf114 caller independently of discovery.
+        let mut legacy = [0; 20];
+        keys.expand(&[b"DHT route", b"normal", &[Side::Host as u8, 0]], &mut legacy);
+        let aad = context.aad(&legacy);
+        let scalar = Zeroizing::new(
+            P256Group::scalar_from_wide_bytes(&keys.password_material()[..]).unwrap(),
+        );
+        let mut entropy = |out: &mut [u8]| {
+            out.fill(4);
+            Ok(())
+        };
+        let mut rng = ChaCha20Rng::from_seed([5; 32]);
+        let (offer, guest) = crypto::start_guest(&keys, context, &mut entropy).unwrap();
+        let (reply, host) = PartyB::<Spake2P256>::start(
+            &scalar, b"EDP3-guest", b"EDP3-host", &aad, &mut rng,
+        ).unwrap();
+        let first = (guest.finish(&reply).unwrap(), host.finish(&offer).unwrap());
+
+        let (offer, guest) = PartyA::<Spake2P256>::start(
+            &scalar, b"EDP3-guest", b"EDP3-host", &aad, &mut rng,
+        ).unwrap();
+        let (reply, host) = crypto::start_host(&keys, context, &offer, &mut entropy).unwrap();
+        let second = (host, guest.finish(&reply).unwrap());
+        for (current, reference) in [first, second] {
+            assert!(reference.verify_peer_confirmation(&current.confirmation_mac).is_ok());
+            let actual = crypto::confirm(&current, &reference.confirmation_mac, &keys, context).unwrap();
+            let mut expected = Zeroizing::new([0; 32]);
+            Hkdf::<Sha256>::new(None, reference.session_key.as_bytes())
+                .expand_multi_info(&[b"EDP3 game transport", &aad], &mut expected[..]).unwrap();
+            assert!(actual[..] == expected[..]);
+        }
     }
 }
