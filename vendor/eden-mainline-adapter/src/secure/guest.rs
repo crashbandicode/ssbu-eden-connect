@@ -85,6 +85,40 @@ impl Guest {
             && context.guest_offer == self.context.guest_offer
     }
 
+    fn correlated_challenge(
+        &self, peer: SocketAddrV4, frame: &Frame<'_>, keys: &EpochSecret, now: u64,
+    ) -> bool {
+        self.sent_any && !self.expired(now) && self.waiting_for_challenge()
+            && peer != self.peer && frame.kind == Message::Challenge
+            && self.matches_hello(frame.context) && keys.epoch() == frame.context.epoch
+            && frame.body == keys.room_tag()
+    }
+
+    /// Broadcast and unicast may leave through different local addresses.
+    /// Ask for a cookie on the share route. A fresh nonce excludes delayed
+    /// broadcast replies even when both replies come from the same host tuple.
+    pub(super) fn redirect_solicit(
+        &self,
+        peer: SocketAddrV4,
+        frame: &Frame<'_>,
+        keys: &EpochSecret,
+        now: u64,
+        entropy: &mut impl Entropy,
+    ) -> Result<Option<Self>, HandshakeError> {
+        if self.sends >= MAX_STEP_SENDS {
+            // No Hello remains. Preserve the last same-source opportunity.
+            return self.follow_challenge(peer, frame, keys, now, entropy);
+        }
+        if !self.correlated_challenge(peer, frame, keys, now) {
+            return Ok(None);
+        }
+        let mut direct = Self::for_slot(peer, keys, self.context.slot, now, entropy)?;
+        direct.sends = self.sends;
+        direct.until = self.until;
+        direct.alternate_confirmation_allowed = false;
+        Ok(Some(direct))
+    }
+
     /// Follow one correlated Challenge from an endpoint accepted by the driver.
     /// This keeps the original Hello and its recovery state intact.
     pub(super) fn follow_challenge(
@@ -95,11 +129,7 @@ impl Guest {
         now: u64,
         entropy: &mut impl Entropy,
     ) -> Result<Option<Self>, HandshakeError> {
-        if !self.sent_any || self.expired(now) || !self.waiting_for_challenge()
-            || peer == self.peer
-            || frame.kind != Message::Challenge || !self.matches_hello(frame.context)
-            || keys.epoch() != frame.context.epoch || frame.body != keys.room_tag()
-        {
+        if !self.correlated_challenge(peer, frame, keys, now) {
             return Ok(None);
         }
         let (share, state) = start_guest(keys, frame.context, entropy)?;

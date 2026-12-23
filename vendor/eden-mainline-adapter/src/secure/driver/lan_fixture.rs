@@ -26,6 +26,13 @@ struct Wire {
     limited_ready: usize,
     lost_ready: LostReady,
     route_solicit: bool,
+    split_guest: bool,
+    unicast_hellos: usize,
+    shares: usize,
+    host_shares: usize,
+    late_ready: Option<Ingress>,
+    drop_first_unicast: bool,
+    fresh_unicast_nonce: bool,
     solicit_sends: usize,
     solicit_packets: Vec<super::super::Packet>,
     defer_solicit: bool,
@@ -55,7 +62,18 @@ impl DatagramSocket for LanSocket {
         let Some(frame) = Frame::parse(bytes) else { return Ok(()); };
         let packet: super::super::Packet = bytes.try_into().unwrap();
         let mut wire = self.wire.lock().unwrap();
+        // The broadcast interface can differ from the OS unicast route.
+        let mut broadcast_source = GUEST;
+        if wire.split_guest {
+            broadcast_source.set_ip(Ipv4Addr::from(u32::from(*GUEST.ip()) ^ 64));
+        }
+        if !self.guest && frame.kind == Message::HostShare {
+            wire.host_shares += 1;
+        }
         if !self.guest && frame.kind == Message::Ready {
+            if wire.split_guest {
+                wire.late_ready = Some((HOST_A, packet));
+            }
             let directed = *to.ip() == DIRECTED;
             let limited = to.ip().is_broadcast();
             wire.directed_ready += usize::from(directed);
@@ -84,11 +102,24 @@ impl DatagramSocket for LanSocket {
                 if std::mem::take(&mut wire.lose_first_solicit) {
                     return Ok(());
                 }
-                wire.inbox[0].push_back((GUEST, packet));
+                wire.inbox[0].push_back((broadcast_source, packet));
             } else if to == HOST_A || to == HOST_B {
+                if frame.kind == Message::Hello {
+                    wire.unicast_hellos += 1;
+                    if let Some(first) = wire.solicit_packets.first() {
+                        let changed = Frame::parse(first).unwrap().context.guest != frame.context.guest;
+                        wire.fresh_unicast_nonce |= changed;
+                    }
+                    if std::mem::take(&mut wire.drop_first_unicast) {
+                        return Ok(());
+                    }
+                }
+                if frame.kind == Message::GuestShare {
+                    wire.shares += 1;
+                }
                 wire.inbox[0].push_back((GUEST, packet));
             }
-        } else if (to == GUEST || *to.ip() == DIRECTED || to.ip().is_broadcast())
+        } else if (to == GUEST || to == broadcast_source || *to.ip() == DIRECTED || to.ip().is_broadcast())
             && to.port() == GUEST.port()
         {
             if frame.kind == Message::Challenge && std::mem::take(&mut wire.lose_first_challenge) {
@@ -541,4 +572,51 @@ fn shared_qualified_echo_from_another_issuer_never_marks_a_peer() {
     assert_eq!(guest.queued.len(), 1);
     assert_eq!(guest.queued[0].0.endpoint, other);
     assert!(guest.handoff.is_none());
+}
+
+#[test]
+fn solicit_cookie_follows_the_unicast_guest_source() {
+    for (split_host, late_ready) in [(false, false), (true, false), (true, true)] {
+        let wire = Arc::new(Mutex::new(Wire {
+            lost_ready: LostReady::Both,
+            route_solicit: true,
+            split_guest: true,
+            drop_first_unicast: late_ready,
+            ..Wire::default()
+        }));
+        let mut entropy = entropy();
+        let [mut host, mut guest] = pair(&wire, split_host, &mut entropy);
+        host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+        host.tick(UTC, 0, &mut entropy).unwrap();
+        for now in (1..1_000).step_by(10) {
+            if late_ready && now == 181 {
+                let mut traffic = wire.lock().unwrap();
+                let ready = traffic.late_ready.take().unwrap();
+                traffic.inbox[1].push_back(ready);
+            }
+            guest.tick(UTC, now, &mut entropy).unwrap();
+            assert!(guest.candidates.len() + usize::from(guest.lan_solicit.is_some()) <= CANDIDATES);
+            host.tick(UTC, now, &mut entropy).unwrap();
+            let mut traffic = wire.lock().unwrap();
+            if let Some(reply) = traffic.deferred_confirm.take() {
+                traffic.inbox[1].push_back(reply);
+            }
+            if guest.progress().handoff_ready {
+                break;
+            }
+        }
+        let marks: Vec<_> = std::iter::from_fn(|| guest.next_mark()).collect();
+        let at = |kind| marks.iter().find(|m| m.step == kind).map(|m| m.elapsed_ms);
+        let traffic = wire.lock().unwrap();
+        eprintln!("split guest, split_host={split_host} late_ready={late_ready} unicast={} shares={} host_shares={} confirmed={:?}",
+            traffic.unicast_hellos, traffic.shares, traffic.host_shares, at(mark::CONFIRMED));
+        assert!(at(mark::LAN_SOLICIT_CHALLENGE).is_some());
+        assert_eq!(at(mark::READY_RECEIVED).is_some(), late_ready);
+        assert!(at(mark::CONFIRMED).is_some_and(|ms| ms < if late_ready { 800 } else { 200 }));
+        assert_eq!(traffic.solicit_sends, 1);
+        assert!(traffic.fresh_unicast_nonce);
+        assert!(traffic.host_shares > 0);
+        assert_eq!(guest.take_handoff().unwrap().authenticated.peer, if split_host { HOST_B } else { HOST_A });
+        assert_eq!(host.take_handoff().unwrap().authenticated.peer, GUEST);
+    }
 }

@@ -1353,9 +1353,16 @@ impl SecureRendezvous {
                         && self.lan.is_some_and(|lan| lan.permits(*source.ip()))
                 }).map(|original| (original, true));
                 for (original, from_solicit) in normal.chain(solicit) {
-                    let guest = original.follow_challenge(source, &frame, keys, now, entropy)
-                        .map_err(entropy_error)?;
+                    let guest = if from_solicit {
+                        original.redirect_solicit(source, &frame, keys, now, entropy)
+                    } else {
+                        original.follow_challenge(source, &frame, keys, now, entropy)
+                    }.map_err(entropy_error)?;
                     let Some(guest) = guest else { continue; };
+                    self.marks.push(mark::PUNCH_RECEIVED, now);
+                    if !guest.waiting_for_challenge() {
+                        self.marks.push(mark::CHALLENGE_RECEIVED, now);
+                    }
                     self.provisional_used = true;
                     self.lan_solicit = None;
                     self.lan_solicit_available = false;
@@ -1366,10 +1373,10 @@ impl SecureRendezvous {
                         sent: 0,
                         next_ready: 0,
                         ready_sent: false,
-                        ready_retry: ReadyRetry::Unused,
+                        // Ready targets ordinary routes. The redirected Hello
+                        // may spend the last remaining send immediately.
+                        ready_retry: ReadyRetry::Used,
                     });
-                    self.marks.push(mark::PUNCH_RECEIVED, now);
-                    self.marks.push(mark::CHALLENGE_RECEIVED, now);
                     if from_solicit {
                         self.marks.push(mark::LAN_SOLICIT_CHALLENGE, now);
                     }
@@ -1393,6 +1400,9 @@ impl SecureRendezvous {
             return Ok(());
         };
         let awaiting = guest.waiting_for_challenge();
+        if awaiting && selected_route.provisional && !guest.sent_any() {
+            return Ok(());
+        }
         match guest.receive(source, bytes, keys, now, entropy) {
             Ok(()) => {}
             Err(HandshakeError::InvalidProof) => return Ok(()),
