@@ -85,8 +85,18 @@ typedef struct {
     uint32_t can_replay;
 } eden_room_v3_handoff;
 
+/* Local room-code helpers. Buffers have the stated byte counts and no NUL.
+   Canonicalize accepts ASCII space/hyphen separators, ignores case, and maps
+   O to 0 and I/L to 1. Display takes eight symbols and inserts one hyphen.
+   Input and output may alias. On error a non-null output is zeroed. Use an
+   OS entropy callback for generation. The live host already generates its own
+   code; format that snapshot instead of generating a separate display value. */
+uint32_t eden_room_code_canonicalize(const uint8_t* input, size_t len, uint8_t out[8]);
+uint32_t eden_room_code_display(const uint8_t input[8], uint8_t out[9]);
+uint32_t eden_room_code_generate(eden_room_v3_entropy entropy, void* context, uint8_t out[8]);
+
 /* One worker per handle. Entropy writes the requested bytes and returns zero on success.
-   Host passes NULL for code_in. Guest provides eight ASCII digits without a NUL terminator.
+   Host passes NULL for code_in. Guest provides eight canonical ASCII symbols without a NUL.
    Pass NULL for the reserved code_out argument and read a host code through eden_room_v3_display.
    Wall time is UTC Unix seconds. Monotonic milliseconds must share one origin. */
 uint32_t eden_room_v3_open(const eden_room_v3_config*, const eden_dht_endpoint*, uint32_t,

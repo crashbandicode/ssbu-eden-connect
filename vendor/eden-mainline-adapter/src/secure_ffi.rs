@@ -104,6 +104,68 @@ fn call(pointer: *mut c_void, f: impl FnOnce(&mut Handle) -> u32) -> u32 {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_code_canonicalize(
+    input: *const u8,
+    len: usize,
+    out: *mut [u8; 8],
+) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    let code = if input.is_null() || len > isize::MAX as usize {
+        None
+    } else {
+        RoomCode::canonicalize(unsafe { slice::from_raw_parts(input, len) }).ok()
+    };
+    let Some(code) = code else {
+        unsafe { out.write([0; 8]) };
+        return INVALID;
+    };
+    unsafe { out.write(*code.as_bytes()) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_code_display(
+    input: *const [u8; 8],
+    out: *mut [u8; 9],
+) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    let Some(code) = (unsafe { input.as_ref() })
+        .and_then(|bytes| RoomCode::canonicalize(bytes).ok())
+    else {
+        unsafe { out.write([0; 9]) };
+        return INVALID;
+    };
+    unsafe { out.write(*code.display()) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_code_generate(
+    entropy: Option<RandomFill>,
+    context: *mut c_void,
+    out: *mut [u8; 8],
+) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write([0; 8]) };
+    let Some(entropy) = entropy else {
+        return INVALID;
+    };
+    match RoomCode::generate(random(entropy, context)) {
+        Ok(code) => {
+            unsafe { out.write(*code.as_bytes()) };
+            OK
+        }
+        Err(_) => IO_ERROR,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_v3_open(
     config: *const SecureConfig,
     seeds: *const Endpoint,
@@ -149,7 +211,7 @@ pub unsafe extern "C" fn eden_room_v3_open(
                 Ok(code) => code,
                 Err(_) => return IO_ERROR,
             },
-            Side::Guest if !code_in.is_null() => match RoomCode::parse(unsafe { code_in.read() }) {
+            Side::Guest if !code_in.is_null() => match RoomCode::canonicalize(unsafe { &*code_in }) {
                 Ok(code) => code,
                 Err(_) => return INVALID,
             },
@@ -540,4 +602,63 @@ pub unsafe extern "C" fn eden_room_v3_bound(handle: *mut c_void, out: *mut Endpo
         unsafe { out.write(room.bound().into()) };
         OK
     })
+}
+
+#[cfg(test)]
+mod code_tests {
+    use super::*;
+
+    unsafe extern "C" fn fixed_entropy(context: *mut c_void, out: *mut u8, len: usize) -> u32 {
+        if len != 5 || context.is_null() {
+            return 1;
+        }
+        unsafe { out.copy_from_nonoverlapping(context.cast::<u8>(), len) };
+        0
+    }
+
+    #[test]
+    fn room_code_abi_formats_and_reports_invalid_and_entropy_errors() {
+        let mut input = *b"abcd efgh";
+        let input_ptr = input.as_mut_ptr();
+        assert_eq!(unsafe { eden_room_code_canonicalize(input_ptr, input.len(), input_ptr.cast()) }, OK);
+        assert!(input[..8] == *b"ABCDEFGH");
+        assert_eq!(unsafe { eden_room_code_display(input_ptr.cast(), input_ptr.cast()) }, OK);
+        assert!(input == *b"ABCD-EFGH");
+
+        let mut canon = [255; 8];
+        assert_eq!(unsafe { eden_room_code_canonicalize(ptr::null(), 0, &mut canon) }, INVALID);
+        assert!(canon == [0; 8]);
+        let mut display = [255; 9];
+        assert_eq!(unsafe { eden_room_code_display(&[b'U'; 8], &mut display) }, INVALID);
+        assert!(display == [0; 9]);
+
+        let mut fixed = [255u8; 5];
+        assert_eq!(unsafe { eden_room_code_generate(Some(fixed_entropy), fixed.as_mut_ptr().cast(), &mut canon) }, OK);
+        assert!(canon == [b'Z'; 8]);
+        assert_eq!(unsafe { eden_room_code_generate(Some(fixed_entropy), ptr::null_mut(), &mut canon) }, IO_ERROR);
+        assert!(canon == [0; 8]);
+        assert_eq!(unsafe { eden_room_code_generate(None, ptr::null_mut(), &mut canon) }, INVALID);
+        assert!(canon == [0; 8]);
+    }
+
+    #[test]
+    fn invalid_guest_code_clears_outputs_before_room_creation() {
+        let config = SecureConfig {
+            version: VERSION,
+            size: std::mem::size_of::<SecureConfig>() as u32,
+            bind: std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into(),
+            host: 0,
+            use_lan: 0,
+            lan_ipv4: [0; 4],
+            lan_mask: [0; 4],
+            entropy: Some(fixed_entropy),
+            entropy_context: ptr::null_mut(),
+        };
+        let mut handle = ptr::dangling_mut::<c_void>();
+        let mut reserved = [255; 8];
+        assert_eq!(unsafe {
+            eden_room_v3_open(&config, ptr::null(), 0, &[b'U'; 8], &mut reserved, 0, 0, &mut handle)
+        }, INVALID);
+        assert!(handle.is_null() && reserved == [0; 8]);
+    }
 }

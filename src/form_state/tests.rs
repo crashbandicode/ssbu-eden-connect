@@ -111,9 +111,9 @@ fn host_and_port_keyboards_are_number_pads_and_accept_only_their_characters() {
     for ok in ["1", "65535", "00080"] { assert!(Typed::Port.accepts(ok), "{ok}"); }
     for bad in ["", "-1", "1.0", "123456", "8o"] { assert!(!Typed::Port.accepts(bad), "{bad}"); }
     assert!(Typed::Password.accepts("any text: 1.2"));
-    assert_eq!(Typed::Code.layout(0), Layout { mode: 1, left_symbol: None, limit: 8 });
-    assert!(Typed::Code.accepts("00012345"));
-    for bad in ["", "1234567", "123456789", "1234 567", "1234-567", "1234567a"] { assert!(!Typed::Code.accepts(bad), "{bad}"); }
+    assert_eq!(Typed::Code.layout(0), Layout { mode: 2, left_symbol: None, limit: 9 }, "R675: the ASCII layout, room for the hyphen");
+    for ok in ["00012345", "ABCD-EFGH", "abcdefgh", "o1l2-i3z4"] { assert!(Typed::Code.accepts(ok), "{ok}"); }
+    for bad in ["", "1234567", "123456789", "1234 567", "1234-567", "1234567u", "ABCD--EFGH"] { assert!(!Typed::Code.accepts(bad), "{bad}"); }
 }
 
 #[test]

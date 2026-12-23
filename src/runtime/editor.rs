@@ -231,7 +231,7 @@ impl Editor {
                         Err(_)=>"Enter a port from 1 to 65535",
                     },
                     // restriction: ENTRY-CHARSET
-                    Field::Code if !field.typed().accepts(&value) => "Enter the eight digits",
+                    Field::Code if !field.typed().accepts(&value) => "Enter the 8-character room code",
                     Field::Code => {
                         erase(&mut self.password);
                         std::mem::swap(&mut self.password, &mut value);

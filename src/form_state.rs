@@ -27,10 +27,10 @@ pub const MAX_PAYLOAD: usize = 640;
 pub const HOST_MAX: usize = 15;
 pub const PORT_MAX: usize = 5;
 pub const PASSWORD_MAX: usize = 32;
-/// A room code is exactly eight digits.
-pub const CODE_MAX: usize = 8;
+/// A room code is eight symbols; typed with its hyphen it is nine characters.
+pub const CODE_MAX: usize = 9;
 
-/// The keyboard a form field opens. Host and port use the number pad.
+/// The keyboard a form field opens. Host and port use the number pad, the room code the ASCII layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
     /// nn::swkbd KeyboardMode: 0 full, 1 numeric, 2 ASCII (keeps @ and period).
@@ -51,7 +51,7 @@ impl Typed {
             Self::Password => Layout { mode: 0, left_symbol: None, limit: PASSWORD_MAX as u32 },
             Self::Email => Layout { mode: 2, left_symbol: None, limit: 254 },
             Self::AccountPassword => Layout { mode: 0, left_symbol: None, limit: account_password_max },
-            Self::Code => Layout { mode: 1, left_symbol: None, limit: CODE_MAX as u32 },
+            Self::Code => Layout { mode: 2, left_symbol: None, limit: CODE_MAX as u32 },
         }
     }
 
@@ -61,7 +61,7 @@ impl Typed {
         match self {
             Self::Host => !text.is_empty() && text.len() <= HOST_MAX && text.bytes().all(|b| b.is_ascii_digit() || b == b'.'),
             Self::Port => !text.is_empty() && text.len() <= PORT_MAX && text.bytes().all(|b| b.is_ascii_digit()),
-            Self::Code => text.len() == CODE_MAX && text.bytes().all(|b| b.is_ascii_digit()),
+            Self::Code => text.len() <= CODE_MAX && crate::p2p::code::normalise(text).is_some(),
             Self::Password | Self::Email | Self::AccountPassword => true,
         }
     }

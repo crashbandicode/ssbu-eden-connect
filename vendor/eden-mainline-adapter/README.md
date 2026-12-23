@@ -106,14 +106,24 @@ UTC seconds and a monotonic millisecond clock. The game hook and the SSC
 single fallible 4 MiB workspace until the attempt ends.
 
 The host UI reads `code_display()` in Rust or `eden_room_v3_display` in C.
-Expose the eight digits only in the Current state and use the countdown and
-copy value from the same snapshot. A freshly opened room can be Refreshing
-until its initial close ACK. A rotation can also be Refreshing when the
-prepared record has not received a close ACK. The previous invitation's grace
-ends 15 seconds after its original deadline. Host C callers pass NULL in both
-code positions at open. Guest callers pass the entered eight digits as
-`code_in` and NULL as `code_out`. On handoff, preserve the exact host repair
-reply and give gameplay the sole UDP reader.
+Only the Current state exposes a canonical eight-symbol room code and its
+remaining seconds. Format that snapshot with `RoomCode::display()` or
+`eden_room_code_display` for both the local label and clipboard. The display
+is nine ASCII bytes including the hyphen. A freshly opened room can be
+Refreshing until its initial close ACK. A rotation can also be Refreshing
+when the prepared record has not received a close ACK. The display lifetime
+is five minutes and the previous invitation's grace ends 60 seconds after
+its original deadline.
+
+Use `RoomCode::canonicalize` or `eden_room_code_canonicalize` to validate
+entered text before starting a room operation. Host C callers pass NULL in
+both code positions at open. Guest C callers pass the eight canonical bytes
+as `code_in` and NULL as `code_out`. No helper requires a NUL terminator on a
+sized input and no output includes one. Keep code bytes in local memory and
+omit them from logs. The B3 root-salt label separates the Crockford format
+from the legacy digit format even when the new code contains only digits.
+On handoff, preserve the exact host repair reply and give gameplay the sole
+UDP reader.
 
 Both peers need EDP3 revision 3. The boundary uses `PACKET_LEN` (136) for each
 secure datagram. The two foreground IDs keep asking close responders after the

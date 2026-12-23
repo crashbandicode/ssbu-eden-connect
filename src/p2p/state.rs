@@ -379,9 +379,8 @@ impl Shown {
     pub fn line(&self) -> String {
         match *self {
             Shown::Code(code, published, seconds) => {
-                let digits = core::str::from_utf8(&code).unwrap_or_default();
                 let left = seconds.map(|seconds| format!("{}:{:02} · ", seconds / 60, seconds % 60)).unwrap_or_default();
-                format!("Room code: {} {} · {left}{}", &digits[..digits.len().min(4)], &digits[digits.len().min(4)..],
+                format!("Room code: {} · {left}{}", super::code::shown(&code),
                     if published { "waiting for the other player" } else { "publishing…" })
             }
             Shown::Refreshing => "Refreshing code…".into(),
@@ -405,12 +404,12 @@ mod tests {
     #[test]
     fn the_host_line_shows_the_code_its_seconds_left_and_the_refreshing_state_and_logs_no_digit() {
         let code = *b"12345678";
-        assert_eq!(Shown::Code(code, false, None).line(), "Room code: 1234 5678 · publishing…");
-        assert_eq!(Shown::Code(code, true, None).line(), "Room code: 1234 5678 · waiting for the other player");
-        assert_eq!(Shown::Code(code, true, Some(30)).line(), "Room code: 1234 5678 · 0:30 · waiting for the other player");
-        assert_eq!(Shown::Code(code, true, Some(300)).line(), "Room code: 1234 5678 · 5:00 · waiting for the other player", "R663: minutes and seconds");
-        assert_eq!(Shown::Code(code, true, Some(61)).line(), "Room code: 1234 5678 · 1:01 · waiting for the other player");
-        assert_eq!(Shown::Code(code, false, Some(1)).line(), "Room code: 1234 5678 · 0:01 · publishing…");
+        assert_eq!(Shown::Code(code, false, None).line(), "Room code: 1234-5678 · publishing…");
+        assert_eq!(Shown::Code(code, true, None).line(), "Room code: 1234-5678 · waiting for the other player");
+        assert_eq!(Shown::Code(code, true, Some(30)).line(), "Room code: 1234-5678 · 0:30 · waiting for the other player");
+        assert_eq!(Shown::Code(code, true, Some(300)).line(), "Room code: 1234-5678 · 5:00 · waiting for the other player", "R663: minutes and seconds");
+        assert_eq!(Shown::Code(code, true, Some(61)).line(), "Room code: 1234-5678 · 1:01 · waiting for the other player");
+        assert_eq!(Shown::Code(code, false, Some(1)).line(), "Room code: 1234-5678 · 0:01 · publishing…");
         assert_eq!(Shown::Refreshing.line(), "Refreshing code…");
         // The longest line fits the 96-byte value the frame copies.
         assert!(Shown::Code(code, true, Some(u16::MAX)).line().len() < 96);

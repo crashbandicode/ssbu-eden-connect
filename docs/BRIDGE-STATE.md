@@ -217,7 +217,7 @@ between samples.
 **The code, addresses, ports, node ids, the info-hash, nonces, the session
 key and the room password are never published, and no hash of one.** Read
 the host's code on the status line and enter it through the Room code
-keyboard (`form.kbd.field=code`, eight digits). Keep the digits out of saved
+keyboard (`form.kbd.field=code`, eight letters and digits). Keep the code out of saved
 stills, request logs and receipts.
 
 Keys:
@@ -229,7 +229,7 @@ Keys:
   socket handed to the room), `failed`.
 - `p2p.gen`: counts attempts in this boot.
 - `p2p.role`: `none`, `host`, `guest`.
-- `p2p.code`: a host: `present` while its eight digits are on screen, else
+- `p2p.code`: a host: `present` while its code is on screen, else
   `absent` (refreshing, ended, connected). A guest: `present` while it holds
   its typed code.
 - `p2p.code_s`: a host's whole seconds left before its code changes (from the

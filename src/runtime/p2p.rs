@@ -1,7 +1,7 @@
 //! A room by code on the room worker: the adapter's SecureRendezvous (R636: DHT discovery, EDP3,
 //! its revision set by the adapter, SPAKE2 with mutual confirmation, the rotating code, its mark queue and room
 //! password exporter) on the room socket it shares with the room transport afterwards. This
-//! file is SSC's only contact with the adapter's API. Reached only inside a Local Wireless visit
+//! file and `p2p/code.rs` (the code's text rules) are SSC's only contact with the adapter's API. Reached only inside a Local Wireless visit
 //! in Eden mode; every datagram in or out passes the same visit check as the room transport. No
 //! game hook calls in here. Log lines carry classes, counts and times only: never the code, an
 //! address, a port, an id, a nonce, a key or the password.
@@ -287,7 +287,7 @@ impl Attempt {
         let shim = Shim(self.socket.clone(), self.visit);
         let dht = (if self.lan.is_some() { Rendezvous::with_lan(shim, &[]) } else { Rendezvous::new(shim, &[]) }).map_err(|_| End::Socket)?;
         let code = (match self.typed.take() {
-            Some(digits) => RoomCode::parse(digits),
+            Some(code) => RoomCode::canonicalize(&code),
             None => RoomCode::generate(entropy),
         }).map_err(|error| end_of(&error))?;
         let side = if self.host { Side::Host } else { Side::Guest };

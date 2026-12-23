@@ -6,7 +6,7 @@ use blake2::{
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 
-use super::wire::RoomTag;
+use super::{code::RoomCode, wire::RoomTag};
 use std::io;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -15,7 +15,9 @@ pub const EPOCH_SECONDS: u64 = 3_600;
 pub const EPOCH_SKEW_SECONDS: u64 = 600;
 pub const MEMORY_KIB: u32 = 4_096;
 pub const PASSES: u32 = 8;
-const SALT_DOMAIN: &[u8; 16] = b"EDEN-SSC-ROOM-V3";
+// A numeric-only Base32 draw must never join a legacy digit room. Separate
+// the root salt by code format while retaining the same UTC and purpose domains.
+const SALT_DOMAIN: &[u8; 16] = b"EDEN-SSC-ROOM-B3";
 
 /// One UTC publication epoch and the sole eligible fallback at an edge.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,46 +42,6 @@ impl EpochWindow {
 
     pub fn accepts(self, epoch: u64) -> bool {
         epoch == self.current || self.adjacent == Some(epoch)
-    }
-}
-
-/// Secret canonical eight-digit ASCII invite. Callers display it locally.
-pub struct RoomCode(Zeroizing<[u8; 8]>);
-
-impl RoomCode {
-    pub fn parse(bytes: [u8; 8]) -> io::Result<Self> {
-        let bytes = Zeroizing::new(bytes);
-        if !bytes.iter().all(u8::is_ascii_digit) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        Ok(Self(bytes))
-    }
-
-    pub fn generate(mut fill: impl FnMut(&mut [u8]) -> io::Result<()>) -> io::Result<Self> {
-        const SPACE: u32 = 100_000_000;
-        const LIMIT: u32 = u32::MAX - u32::MAX % SPACE;
-        for _ in 0..16 {
-            let mut bytes = Zeroizing::new([0; 4]);
-            fill(&mut bytes[..])?;
-            let mut number = u32::from_le_bytes(*bytes);
-            if number >= LIMIT {
-                number.zeroize();
-                continue;
-            }
-            number %= SPACE;
-            let mut digits = Zeroizing::new([b'0'; 8]);
-            for digit in digits.iter_mut().rev() {
-                *digit += (number % 10) as u8;
-                number /= 10;
-            }
-            number.zeroize();
-            return Ok(Self(digits));
-        }
-        Err(io::Error::other("random draw limit reached"))
-    }
-
-    pub fn digits(&self) -> &[u8; 8] {
-        &self.0
     }
 }
 
@@ -123,7 +85,7 @@ impl Workspace {
         salt[16..].copy_from_slice(&epoch.to_be_bytes());
         let mut root = Zeroizing::new([0u8; 32]);
         let result = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-            .hash_password_into_with_memory(&code.digits()[..], &salt, &mut root[..], &mut self.0);
+            .hash_password_into_with_memory(&code.as_bytes()[..], &salt, &mut root[..], &mut self.0);
         self.0.iter_mut().for_each(Zeroize::zeroize);
         result.map_err(|_| io::ErrorKind::InvalidData)?;
         let mut keys = EpochSecret { epoch, root, room_tag: [0; 16] };
@@ -228,24 +190,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn room_code_preserves_leading_zero_and_rng_errors() {
-        let code = RoomCode::generate(|bytes| {
-            bytes.copy_from_slice(&7u32.to_le_bytes());
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(code.digits()[..7], [b'0'; 7]);
-        assert_eq!(code.digits()[7], b'7');
-        assert!(RoomCode::generate(|_| Err(io::ErrorKind::Interrupted.into())).is_err());
-        assert!(RoomCode::generate(|out| {
-            out.fill(255);
-            Ok(())
-        })
-        .is_err());
-        assert!(RoomCode::parse([b'?'; 8]).is_err());
-    }
-
-    #[test]
     fn hour_boundary_selects_one_adjacent_epoch() {
         assert_eq!(EpochWindow::at(3_600).adjacent, Some(0));
         assert_eq!(EpochWindow::at(4_199).adjacent, Some(0));
@@ -262,10 +206,14 @@ mod tests {
         let mut workspace = Workspace::allocate().unwrap();
         let first = workspace.derive(&code, 100).unwrap();
         let second = workspace.derive(&code, 101).unwrap();
-        // Independent libargon2 + HKDF-SHA256 fixture for the revision 4 label.
-        assert!(first.room_tag() == [
+        // Even an identical numeric string uses a different room namespace.
+        assert!(first.room_tag() != [
             0x56, 0x24, 0xa1, 0xd3, 0xaf, 0x07, 0xa2, 0x36,
             0x7f, 0xbc, 0x6a, 0xe2, 0x10, 0x39, 0xe5, 0x17,
+        ]);
+        assert!(first.room_tag() == [
+            0xd8, 0x1e, 0x77, 0x5c, 0xab, 0x6a, 0x07, 0x33,
+            0xb1, 0xbf, 0x0c, 0x0e, 0x98, 0xed, 0x3b, 0xac,
         ]);
         assert_ne!(first.room_tag(), second.room_tag());
         assert_ne!(first.main_id(Side::Host), second.main_id(Side::Host));
@@ -278,6 +226,44 @@ mod tests {
             workspace.derive(&code, 100).unwrap().main_id(Side::Host),
             first.main_id(Side::Host)
         );
+    }
+
+
+    #[test]
+    fn base32_known_answer_is_shared_by_eden_and_ssc() {
+        use crate::secure_ffi::eden_room_code_canonicalize;
+        let mut workspace = Workspace::allocate().unwrap();
+        for input in [b"abcd-efgh".as_slice(), b"ABCDEFGH"] {
+            let rust = RoomCode::canonicalize(input).unwrap();
+            let mut eden = Zeroizing::new([0; 8]);
+            assert_eq!(unsafe {
+                eden_room_code_canonicalize(input.as_ptr(), input.len(), &mut *eden)
+            }, 0);
+            assert!(rust.as_bytes() == &*eden);
+            let eden = RoomCode::parse(*eden).unwrap();
+            let keys = workspace.derive(&eden, 100).unwrap();
+            let ssc = workspace.derive(&rust, 100).unwrap();
+            assert!(keys.main_id(Side::Host) == ssc.main_id(Side::Guest));
+            assert!(*keys.password_material() == *ssc.password_material());
+            // Independent libargon2 and HKDF-SHA256 for the published B3 salt.
+            assert!(keys.main_id(Side::Host) == [
+            0xf5, 0x72, 0xf4, 0x02, 0xa8, 0xec, 0xb7, 0x9a,
+            0x45, 0x85, 0x9e, 0xae, 0xce, 0x63, 0x29, 0x16,
+            0xa9, 0x28, 0x84, 0xa7,
+            ]);
+            assert!(Sha256::digest(&keys.password_material()[..])[..] == [
+            0x6b, 0xd6, 0x2e, 0xe2, 0x77, 0x57, 0xfe, 0x44,
+            0x84, 0x24, 0x89, 0x0b, 0xf6, 0xee, 0xb3, 0x55,
+            0x44, 0x72, 0x6d, 0x21, 0x5f, 0x6f, 0x6b, 0xce,
+            0x83, 0xbf, 0xb8, 0xd7, 0x96, 0x71, 0x17, 0x34,
+            ]);
+        }
+        let alternate = RoomCode::canonicalize(b"oOii-lLzz").unwrap();
+        let canonical = RoomCode::canonicalize(b"001111ZZ").unwrap();
+        let alias_keys = workspace.derive(&alternate, 100).unwrap();
+        let canonical_keys = workspace.derive(&canonical, 100).unwrap();
+        assert!(alias_keys.main_id(Side::Host) == canonical_keys.main_id(Side::Guest));
+        assert!(*alias_keys.password_material() == *canonical_keys.password_material());
     }
 
     #[test]

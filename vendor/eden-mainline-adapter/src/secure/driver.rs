@@ -367,7 +367,7 @@ impl SecureRendezvous {
                 self.routes.main.into(), self.generation,
             ) {
                 return CodeDisplay::Current {
-                    code: code.digits(),
+                    code: code.as_bytes(),
                     remaining_seconds: (deadline - now).div_ceil(1_000) as u32,
                 };
             }
@@ -842,8 +842,8 @@ impl SecureRendezvous {
         let mut generated = None;
         for _ in 0..16 {
             let code = RoomCode::generate(|bytes| entropy.fill(bytes))?;
-            if self.code.as_ref().is_none_or(|old| old.digits() != code.digits())
-                && rotation.grace.as_ref().is_none_or(|old| old.code.digits() != code.digits())
+            if self.code.as_ref().is_none_or(|old| old.as_bytes() != code.as_bytes())
+                && rotation.grace.as_ref().is_none_or(|old| old.code.as_bytes() != code.as_bytes())
             {
                 generated = Some(code);
                 break;
@@ -1928,9 +1928,9 @@ mod tests {
         };
         host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
         host.tick(time, 0, &mut entropy).unwrap();
-        let initial = *host.code.as_ref().unwrap().digits();
+        let initial = *host.code.as_ref().unwrap().as_bytes();
         host.tick(time + 6, 6_000, &mut entropy).unwrap();
-        assert!(*host.code.as_ref().unwrap().digits() == initial);
+        assert!(*host.code.as_ref().unwrap().as_bytes() == initial);
         let window = EpochWindow::at(time + 6);
         let rotation = host.rotation.as_deref();
         for epoch in [10, 11] {
