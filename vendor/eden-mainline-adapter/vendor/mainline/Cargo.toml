@@ -50,6 +50,7 @@ all-features = true
 
 [features]
 eden = ["node"]
+eden-test-clock = ["eden"]
 async = [
     "node",
     "flume/async",

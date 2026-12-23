@@ -31,6 +31,8 @@ pub struct InflightRequests {
     // BTreeMap provides O(log n) lookup, insertion, and deletion keyed by transaction_id.
     requests: BTreeMap<u32, InflightRequest>,
     timeout: Duration,
+    #[cfg(feature = "eden-test-clock")]
+    fixture_time: Option<Instant>,
 }
 
 impl InflightRequests {
@@ -38,7 +40,22 @@ impl InflightRequests {
         Self {
             requests: BTreeMap::new(),
             timeout,
+            #[cfg(feature = "eden-test-clock")]
+            fixture_time: None,
         }
+    }
+
+    #[cfg(feature = "eden-test-clock")]
+    pub(super) fn set_fixture_time(&mut self, now: Instant) {
+        self.fixture_time = Some(now);
+    }
+
+    fn now(&self) -> Instant {
+        #[cfg(feature = "eden-test-clock")]
+        if let Some(now) = self.fixture_time {
+            return now;
+        }
+        Instant::now()
     }
 
     /// Add a new inflight request O(log n)
@@ -47,7 +64,7 @@ impl InflightRequests {
             transaction_id,
             InflightRequest {
                 to,
-                sent_at: Instant::now(),
+                sent_at: self.now(),
                 #[cfg(feature = "eden")]
                 get_peers_target: None,
                 #[cfg(feature = "eden")]
@@ -67,8 +84,9 @@ impl InflightRequests {
     /// An accelerated query and any other live request to the same endpoint cannot overlap.
     #[cfg(feature = "eden")]
     pub fn overlaps_fast_query(&self, address: SocketAddrV4, fast: bool) -> bool {
+        let now = self.now();
         self.requests.values().any(|request| request.to == address &&
-            request.sent_at.elapsed() < self.timeout &&
+            now.saturating_duration_since(request.sent_at) < self.timeout &&
             (fast || request.fast_get_peers))
     }
 
@@ -83,7 +101,9 @@ impl InflightRequests {
     }
 
     pub(super) fn live(&self, transaction_id: u32) -> Option<&InflightRequest> {
-        self.requests.get(&transaction_id).filter(|request| request.sent_at.elapsed() < self.timeout)
+        self.requests.get(&transaction_id).filter(|request| {
+            self.now().saturating_duration_since(request.sent_at) < self.timeout
+        })
     }
 
     /// Remove inflight request by transaction_id if it exists and matches the address
@@ -92,7 +112,7 @@ impl InflightRequests {
         let request = self.requests.get(&transaction_id)?;
 
         // Drop immediately if expired; avoid accepting late responses
-        if request.sent_at.elapsed() >= self.timeout {
+        if self.now().saturating_duration_since(request.sent_at) >= self.timeout {
             self.requests.remove(&transaction_id);
             return None;
         }
@@ -107,7 +127,7 @@ impl InflightRequests {
     /// Cleanup expired requests based on timeout
     /// O(n) scans all requests to remove expired ones
     pub fn cleanup(&mut self) {
-        let now = Instant::now();
+        let now = self.now();
         let cutoff = now - self.timeout;
 
         // Remove expired requests in a single pass using retain

@@ -119,6 +119,10 @@ impl Guest {
         }))
     }
 
+    pub(super) fn epoch(&self) -> u64 {
+        self.context.epoch
+    }
+
     pub fn peer(&self) -> SocketAddrV4 {
         self.peer
     }

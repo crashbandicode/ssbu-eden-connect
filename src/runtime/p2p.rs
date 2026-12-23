@@ -405,6 +405,9 @@ impl Attempt {
                 mark::HELLO_RETRY_SENT => Step::HelloRetrySent,
                 mark::HELLO_RETRY_DEFERRED => Step::HelloRetryDeferred,
                 mark::HELLO_RETRY_REFUSED => Step::HelloRetryFailed,
+                mark::LAN_SOLICIT_SENT => Step::LanSolicitSent,
+                mark::LAN_SOLICIT_REFUSED => Step::LanSolicitFailed,
+                mark::LAN_SOLICIT_CHALLENGE => Step::LanSolicitChallenge,
                 _ => Step::Other,
             };
             if let Some(line) = marks.line(step, record.elapsed_ms) { event(&line); }

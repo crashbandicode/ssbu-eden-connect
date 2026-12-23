@@ -283,6 +283,11 @@ impl Room {
         self.rpc.routing_start(target, hints.into_iter().map(|hint| (hint.id, hint.address)).collect());
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_request_time(&mut self, now: Instant) {
+        self.rpc.fixture_request_time(now);
+    }
+
     pub(crate) fn cache_bootstrap_active(&self) -> bool {
         self.rpc.cache_bootstrap_active()
     }

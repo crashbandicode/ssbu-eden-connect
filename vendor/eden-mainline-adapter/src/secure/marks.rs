@@ -35,6 +35,9 @@ pub mod mark {
     pub const HELLO_RETRY_SENT: u32 = 29;
     pub const HELLO_RETRY_DEFERRED: u32 = 30;
     pub const HELLO_RETRY_REFUSED: u32 = 31;
+    pub const LAN_SOLICIT_SENT: u32 = 32;
+    pub const LAN_SOLICIT_REFUSED: u32 = 33;
+    pub const LAN_SOLICIT_CHALLENGE: u32 = 34;
 }
 
 const LIMIT: usize = 32;

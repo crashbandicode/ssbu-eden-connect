@@ -48,6 +48,9 @@ typedef struct { uint32_t step, elapsed_ms; } eden_room_v3_mark;
 #define EDEN_ROOM_V3_MARK_HELLO_RETRY_SENT UINT32_C(29)
 #define EDEN_ROOM_V3_MARK_HELLO_RETRY_DEFERRED UINT32_C(30)
 #define EDEN_ROOM_V3_MARK_HELLO_RETRY_REFUSED UINT32_C(31)
+#define EDEN_ROOM_V3_MARK_LAN_SOLICIT_SENT UINT32_C(32)
+#define EDEN_ROOM_V3_MARK_LAN_SOLICIT_REFUSED UINT32_C(33)
+#define EDEN_ROOM_V3_MARK_LAN_SOLICIT_CHALLENGE UINT32_C(34)
 
 typedef struct eden_room_v3_handle eden_room_v3_handle;
 typedef uint32_t (*eden_room_v3_entropy)(void*, uint8_t*, size_t);

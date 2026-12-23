@@ -226,6 +226,8 @@ pub struct SecureRendezvous {
     progress: Progress,
     handoff: Option<Handoff>,
     next_lan_ready: u64,
+    lan_solicit: Option<Box<Guest>>,
+    lan_solicit_available: bool,
     ready_slots: [u64; CANDIDATES],
     clock: WorkerClock,
     started: u64,
@@ -325,6 +327,8 @@ impl SecureRendezvous {
             progress: Progress::default(),
             handoff: None,
             next_lan_ready: now_ms,
+            lan_solicit: None,
+            lan_solicit_available: true,
             ready_slots: [now_ms; CANDIDATES],
             clock,
             started: now_ms,
@@ -391,6 +395,11 @@ impl SecureRendezvous {
             );
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_request_time(&mut self, now: std::time::Instant) {
+        self.dht.0.fixture_request_time(now);
     }
 
     /// Snapshot checked, recently replying contacts while the worker owns the room.
@@ -890,6 +899,7 @@ impl SecureRendezvous {
                 }
             }
         }
+        self.lan_solicit = None;
         self.code = None;
         self.workspace = None;
         if let Some(edge) = self.guest_edge.take() {
@@ -1307,21 +1317,25 @@ impl SecureRendezvous {
             // At most one alternate Challenge per join, sharing the existing
             // candidate cap. No extra previous-slot retry or PAKE admission.
             if !self.provisional_used && self.candidates.len() < CANDIDATES {
-                for candidate in &self.candidates {
-                    let Some(original) = candidate.guest.as_ref() else { continue; };
-                    let destination = original.peer();
-                    if source.ip() != destination.ip()
-                        && !(source.port() == destination.port()
-                            && self.lan.is_some_and(|lan| {
-                                lan.permits(*destination.ip()) && lan.permits(*source.ip())
-                            }))
-                    {
-                        continue;
-                    }
+                let normal = self.candidates.iter().filter_map(|candidate| candidate.guest.as_ref())
+                    .filter(|original| {
+                        let destination = original.peer();
+                        source.ip() == destination.ip() || (source.port() == destination.port()
+                            && self.lan.is_some_and(|lan|
+                                lan.permits(*destination.ip()) && lan.permits(*source.ip())))
+                    })
+                    .map(|original| (original, false));
+                let solicit = self.lan_solicit.as_deref().filter(|_| {
+                    source.port() == HOST_LAN_PORT
+                        && self.lan.is_some_and(|lan| lan.permits(*source.ip()))
+                }).map(|original| (original, true));
+                for (original, from_solicit) in normal.chain(solicit) {
                     let guest = original.follow_challenge(source, &frame, keys, now, entropy)
                         .map_err(entropy_error)?;
                     let Some(guest) = guest else { continue; };
                     self.provisional_used = true;
+                    self.lan_solicit = None;
+                    self.lan_solicit_available = false;
                     self.candidates.push(Candidate {
                         route: Route { provisional: true, ..route },
                         guest: Some(guest),
@@ -1333,6 +1347,9 @@ impl SecureRendezvous {
                     });
                     self.marks.push(mark::PUNCH_RECEIVED, now);
                     self.marks.push(mark::CHALLENGE_RECEIVED, now);
+                    if from_solicit {
+                        self.marks.push(mark::LAN_SOLICIT_CHALLENGE, now);
+                    }
                     break;
                 }
             }
@@ -1359,6 +1376,8 @@ impl SecureRendezvous {
             Err(error) => return Err(entropy_error(error)),
         }
         if awaiting && !guest.waiting_for_challenge() && !guest.finished() {
+            self.lan_solicit = None;
+            self.lan_solicit_available = false;
             self.marks.push(mark::PUNCH_RECEIVED, now);
             self.marks.push(mark::CHALLENGE_RECEIVED, now);
         }
@@ -1509,6 +1528,7 @@ impl SecureRendezvous {
                 }
             }
         } else {
+            self.send_lan_solicit(window, now, entropy)?;
             if self.selected.is_none() {
                 if let Some((route, guest)) = self.candidates.iter_mut().find_map(|candidate| {
                     candidate
@@ -1556,6 +1576,52 @@ impl SecureRendezvous {
                     _ => {}
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn send_lan_solicit(
+        &mut self,
+        window: EpochWindow,
+        now: u64,
+        entropy: &mut impl Entropy,
+    ) -> io::Result<()> {
+        if self.provisional_used || self.selected.is_some() || self.lan_solicit.as_ref()
+            .is_some_and(|guest| guest.expired(now) || !window.accepts(guest.epoch()))
+        {
+            self.lan_solicit = None;
+        }
+        if self.provisional_used || self.selected.is_some() {
+            return Ok(());
+        }
+        let epoch = self.current.epoch();
+        let Some(lan) = self.lan.filter(|_| window.accepts(epoch)) else { return Ok(()); };
+        let destination = SocketAddrV4::new(lan.broadcast(), HOST_LAN_PORT);
+        if self.lan_solicit_available {
+            self.lan_solicit_available = false;
+            self.lan_solicit = Some(Box::new(Guest::new(destination, epoch, now, entropy)
+                .map_err(entropy_error)?));
+        }
+        let Some(guest) = self.lan_solicit.as_mut() else {
+            return Ok(());
+        };
+        // Use the reserved fourth slot until a Challenge is accepted. The
+        // ordinary three candidates keep their own Hello schedules.
+        if guest.reserve_last_hello(now) {
+            return Ok(());
+        }
+        match guest.transmit(now, |packet| self.dht.send_raw(destination, packet)) {
+            Some(ProbeSend::Sent) => {
+                let sent = self.clock.now();
+                self.marks.push(mark::PUNCH_SENT, sent);
+                self.marks.push(mark::HELLO_SENT, sent);
+                self.marks.push(mark::LAN_SOLICIT_SENT, sent);
+            }
+            Some(ProbeSend::Refused) => {
+                self.marks.push(mark::LAN_SOLICIT_REFUSED, self.clock.now());
+            }
+            _ => {}
         }
         Ok(())
     }

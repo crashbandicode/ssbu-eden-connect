@@ -252,6 +252,12 @@ impl EdenRpc {
         }));
     }
 
+    #[doc(hidden)]
+    #[cfg(feature = "eden-test-clock")]
+    pub fn fixture_request_time(&mut self, now: Instant) {
+        self.rpc.socket.fixture_request_time(now);
+    }
+
     /// Report whether DNS failure alone would prematurely end cached startup.
     pub fn cache_bootstrap_active(&self) -> bool {
         self.routing_cache.as_ref().is_some_and(|cache| {

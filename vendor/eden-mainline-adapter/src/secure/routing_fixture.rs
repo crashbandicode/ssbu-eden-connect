@@ -9,6 +9,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddrV4},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 const UTC: u64 = 100_800;
@@ -239,21 +240,27 @@ fn partial_outage_and_network_change_do_not_block_live_bootstrap() {
 #[test]
 fn complete_dns_outage_waits_for_a_live_cached_reply_on_both_sides() {
     let contact = peer(1);
+    let deadline = mainline::DEFAULT_REQUEST_TIMEOUT;
+    let deadline_ms = u64::try_from(deadline.as_millis()).unwrap();
+    let just_before = deadline - Duration::from_millis(1);
     for side in [Side::Host, Side::Guest] {
         let (mut room, wire) = room(side, &[]);
         room.routing_start(RoutingStart::UseCache, &blob(&[contact]), UTC)
             .unwrap();
-        // DNS already completed with zero addresses. The guard is evaluated
-        // after ticking, before the caller considers failing the attempt.
+        // DNS already completed with zero addresses. Control the transaction
+        // clock so test-runner pauses cannot expire the only outstanding probe.
+        let began = Instant::now();
+        room.fixture_request_time(began);
         room.tick(UTC, 0, &mut entropy).unwrap();
         assert!(got_request(&wire, contact));
         assert!(room.progress().cache_bootstrap_active);
         assert_export(&room, &[]);
-        room.tick(UTC, 5, &mut entropy).unwrap();
+        room.fixture_request_time(began + just_before);
+        room.tick(UTC, deadline_ms - 1, &mut entropy).unwrap();
         assert!(room.progress().cache_bootstrap_active);
         let new_id = Id::from_ipv4(*contact.address.ip());
         reply(&wire, contact.address, contact.address, new_id, true);
-        room.tick(UTC, 10, &mut entropy).unwrap();
+        room.tick(UTC, deadline_ms - 1, &mut entropy).unwrap();
         assert!(room.progress().cache_bootstrap_active);
         assert_export(
             &room,
@@ -263,6 +270,19 @@ fn complete_dns_outage_waits_for_a_live_cached_reply_on_both_sides() {
             }],
         );
     }
+    let (mut expired_room, wire) = room(Side::Guest, &[]);
+    expired_room
+        .routing_start(RoutingStart::UseCache, &blob(&[contact]), UTC)
+        .unwrap();
+    let began = Instant::now();
+    expired_room.fixture_request_time(began);
+    expired_room.tick(UTC, 0, &mut entropy).unwrap();
+    assert!(expired_room.progress().cache_bootstrap_active);
+    expired_room.fixture_request_time(began + deadline);
+    assert!(!expired_room.progress().cache_bootstrap_active);
+    reply(&wire, contact.address, contact.address, contact.id, false);
+    expired_room.tick(UTC, deadline_ms, &mut entropy).unwrap();
+    assert_export(&expired_room, &[]);
     for explicit_opt_in in [false, true] {
         let (mut room, wire) = room(Side::Guest, &[]);
         if explicit_opt_in {

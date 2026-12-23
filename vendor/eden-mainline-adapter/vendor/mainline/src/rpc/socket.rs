@@ -208,6 +208,11 @@ impl KrpcSocket {
         self.inflight_requests.contains(transaction_id)
     }
 
+    #[cfg(feature = "eden-test-clock")]
+    pub(super) fn fixture_request_time(&mut self, now: Instant) {
+        self.inflight_requests.set_fixture_time(now);
+    }
+
     /// Send a request to the given address and return the transaction_id
     pub fn request(&mut self, address: SocketAddrV4, request: RequestSpecific) -> u32 {
         let (tid, result) = self.try_request(address, request);

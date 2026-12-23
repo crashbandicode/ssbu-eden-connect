@@ -25,6 +25,13 @@ struct Wire {
     directed_ready: usize,
     limited_ready: usize,
     lost_ready: LostReady,
+    route_solicit: bool,
+    solicit_sends: usize,
+    solicit_packets: Vec<super::super::Packet>,
+    defer_solicit: bool,
+    refuse_solicit: bool,
+    lose_first_solicit: bool,
+    lose_first_challenge: bool,
     wrong_confirm_delivered: bool,
     deferred_confirm: Option<Ingress>,
 }
@@ -63,12 +70,30 @@ impl DatagramSocket for LanSocket {
             }
         }
         if self.guest {
-            if to == HOST_A || to == HOST_B {
+            if wire.route_solicit && frame.kind == Message::Hello
+                && to == SocketAddrV4::new(DIRECTED, HOST_LAN_PORT)
+            {
+                if std::mem::take(&mut wire.defer_solicit) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                if std::mem::take(&mut wire.refuse_solicit) {
+                    return Err(io::ErrorKind::AddrNotAvailable.into());
+                }
+                wire.solicit_sends += 1;
+                wire.solicit_packets.push(packet);
+                if std::mem::take(&mut wire.lose_first_solicit) {
+                    return Ok(());
+                }
+                wire.inbox[0].push_back((GUEST, packet));
+            } else if to == HOST_A || to == HOST_B {
                 wire.inbox[0].push_back((GUEST, packet));
             }
         } else if (to == GUEST || *to.ip() == DIRECTED || to.ip().is_broadcast())
             && to.port() == GUEST.port()
         {
+            if frame.kind == Message::Challenge && std::mem::take(&mut wire.lose_first_challenge) {
+                return Ok(());
+            }
             let source = if self.split_source && frame.kind != Message::Ready { HOST_B } else { HOST_A };
             let wrong_port = SocketAddrV4::new(*HOST_B.ip(), HOST_B.port() + 1);
             if self.split_source && frame.kind == Message::Challenge {
@@ -82,6 +107,9 @@ impl DatagramSocket for LanSocket {
                     (wrong_port, packet),
                     (source, unrelated.packet(Message::Challenge, &[])),
                 ]);
+            }
+            if self.split_source && wire.route_solicit && frame.kind == Message::Challenge {
+                wire.inbox[1].push_back((source, packet));
             }
             if self.split_source && frame.kind == Message::HostConfirm {
                 wire.inbox[1].push_back((wrong_port, packet));
@@ -195,6 +223,203 @@ fn lan_ready_joins_when_directed_broadcast_is_not_delivered() {
 #[test]
 fn lan_ready_joins_when_limited_broadcast_send_fails() {
     row(false, LostReady::Limited);
+}
+
+#[test]
+fn guest_solicit_confirms_without_passive_ready() {
+    for split_source in [false, true] {
+        let wire = Arc::new(Mutex::new(Wire {
+            lost_ready: LostReady::Both,
+            route_solicit: true,
+            defer_solicit: true,
+            ..Wire::default()
+        }));
+        let mut entropy = entropy();
+        let [mut host, mut guest] = pair(&wire, split_source, &mut entropy);
+        host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+        host.tick(UTC, 0, &mut entropy).unwrap();
+        for now in (1..600).step_by(10) {
+            guest.tick(UTC, now, &mut entropy).unwrap();
+            host.tick(UTC, now, &mut entropy).unwrap();
+            if guest.progress().handoff_ready {
+                break;
+            }
+            let deferred = wire.lock().unwrap().deferred_confirm.take();
+            if let Some(confirm) = deferred {
+                wire.lock().unwrap().inbox[1].push_back(confirm);
+            }
+        }
+        let marks: Vec<_> = std::iter::from_fn(|| guest.next_mark()).collect();
+        let at = |kind| marks.iter().find(|step| step.step == kind).map(|m| m.elapsed_ms);
+        eprintln!("solicit split={split_source} ready={:?} challenge={:?} confirmed={:?}",
+            at(mark::READY_RECEIVED), at(mark::CHALLENGE_RECEIVED), at(mark::CONFIRMED));
+        assert_eq!(at(mark::READY_RECEIVED), None);
+        assert!(at(mark::CONFIRMED).is_some_and(|ms| ms < 200), "no timely solicited confirmation");
+        assert_eq!(wire.lock().unwrap().solicit_sends, 1);
+        assert_eq!(marks.iter().filter(|m| m.step == mark::LAN_SOLICIT_SENT).count(), 1);
+        assert_eq!(marks.iter().filter(|m| m.step == mark::LAN_SOLICIT_CHALLENGE).count(), 1);
+        let guest = guest.take_handoff().unwrap().authenticated;
+        let host = host.take_handoff().unwrap().authenticated;
+        assert_eq!(guest.peer, if split_source { HOST_B } else { HOST_A });
+        assert_eq!(host.peer, GUEST);
+        assert!(guest.session_key() == host.session_key());
+    }
+}
+
+#[test]
+fn guest_solicit_reuses_hello_after_one_lost_frame_and_a_racing_hint() {
+    for lose_reply in [false, true] {
+        let wire = Arc::new(Mutex::new(Wire {
+            lost_ready: LostReady::Both,
+            route_solicit: true,
+            lose_first_solicit: !lose_reply,
+            lose_first_challenge: lose_reply,
+            ..Wire::default()
+        }));
+        let mut entropy = entropy();
+        let [mut host, mut guest] = pair(&wire, false, &mut entropy);
+        host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+        host.tick(UTC, 0, &mut entropy).unwrap();
+        for now in (1..600).step_by(10) {
+            if now == 51 {
+                let hint = SocketAddrV4::new(Ipv4Addr::new(192, 168, 12, 20), HOST_LAN_PORT);
+                guest.offer(hint, guest.current.epoch(), now);
+            }
+            guest.tick(UTC, now, &mut entropy).unwrap();
+            host.tick(UTC, now, &mut entropy).unwrap();
+            if guest.progress().handoff_ready {
+                break;
+            }
+        }
+        let marks: Vec<_> = std::iter::from_fn(|| guest.next_mark()).collect();
+        let confirm = marks.iter().find(|m| m.step == mark::CONFIRMED).map(|m| m.elapsed_ms);
+        let sends: Vec<_> = marks.iter().filter(|m| m.step == mark::LAN_SOLICIT_SENT)
+            .map(|m| m.elapsed_ms).collect();
+        eprintln!("solicit loss_reply={lose_reply} sends={sends:?} confirmed={confirm:?}");
+        assert_eq!(sends, [1, 151]);
+        assert!(confirm.is_some_and(|ms| ms < 250));
+        assert_eq!(marks.iter().filter(|m| m.step == mark::LAN_SOLICIT_CHALLENGE).count(), 1);
+        {
+            let wire = wire.lock().unwrap();
+            assert_eq!(wire.solicit_packets.len(), 2);
+            assert!(wire.solicit_packets[0] == wire.solicit_packets[1]);
+        }
+        assert!(guest.take_handoff().unwrap().authenticated.session_key()
+            == host.take_handoff().unwrap().authenticated.session_key());
+    }
+}
+
+#[test]
+fn guest_solicit_stops_on_an_accepted_ordinary_challenge() {
+    let wire = Arc::new(Mutex::new(Wire {
+        route_solicit: true,
+        lose_first_solicit: true,
+        ..Wire::default()
+    }));
+    let mut entropy = entropy();
+    let [mut host, mut guest] = pair(&wire, false, &mut entropy);
+    host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+    host.tick(UTC, 0, &mut entropy).unwrap();
+    let mut accepted = false;
+    for now in (1..100).step_by(10) {
+        guest.tick(UTC, now, &mut entropy).unwrap();
+        for mark in std::iter::from_fn(|| guest.next_mark()) {
+            assert_ne!(mark.step, mark::LAN_SOLICIT_CHALLENGE);
+            accepted |= mark.step == mark::CHALLENGE_RECEIVED;
+        }
+        if accepted {
+            break;
+        }
+        host.tick(UTC, now, &mut entropy).unwrap();
+    }
+    assert!(accepted);
+    assert!(!guest.progress().handoff_ready);
+    assert!(guest.lan_solicit.is_none());
+    guest.tick(UTC, 301, &mut entropy).unwrap();
+    assert_eq!(wire.lock().unwrap().solicit_sends, 1);
+}
+
+#[test]
+fn guest_solicit_shares_the_reserved_slot_and_bounds_no_reply_and_send_errors() {
+    for refuse_solicit in [false, true] {
+        let wire = Arc::new(Mutex::new(Wire {
+            lost_ready: LostReady::Both,
+            route_solicit: true,
+            refuse_solicit,
+            ..Wire::default()
+        }));
+        let mut entropy = entropy();
+        let [_, mut guest] = pair(&wire, false, &mut entropy);
+        let epoch = guest.current.epoch();
+        for tail in 20..25 {
+            guest.offer(SocketAddrV4::new(Ipv4Addr::new(192, 168, 12, tail), HOST_LAN_PORT), epoch, 0);
+        }
+        let mut sends = Vec::new();
+        let mut refusals = 0;
+        for now in 0..JOIN_WINDOW_MS {
+            guest.tick(UTC + now / 1_000, now, &mut entropy).unwrap();
+            assert!(guest.candidates.len() + usize::from(guest.lan_solicit.is_some()) <= CANDIDATES);
+            if now == 0 {
+                assert_eq!(guest.candidates.len(), CANDIDATES - 1);
+                assert!(guest.lan_solicit.is_some());
+            }
+            for mark in std::iter::from_fn(|| guest.next_mark()) {
+                match mark.step {
+                    mark::LAN_SOLICIT_SENT => sends.push(mark.elapsed_ms),
+                    mark::LAN_SOLICIT_REFUSED => refusals += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(refusals, usize::from(refuse_solicit));
+        let ordinary_schedule = [0, 150, 450, 1_050, 2_250, 4_850];
+        assert_eq!(sends, ordinary_schedule[usize::from(refuse_solicit)..]);
+        assert!(!guest.progress().handoff_ready);
+    }
+}
+
+#[test]
+fn guest_solicit_produces_no_challenge_for_unavailable_rooms() {
+    for full in [false, true] {
+        let wire = Arc::new(Mutex::new(Wire {
+            lost_ready: LostReady::Both,
+            route_solicit: true,
+            ..Wire::default()
+        }));
+        let mut entropy = entropy();
+        let [mut host, mut guest] = pair(&wire, false, &mut entropy);
+        host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+        host.tick(UTC, 0, &mut entropy).unwrap();
+        if full {
+            host.mark_full(1);
+        } else {
+            host.close();
+        }
+        for now in (10..600).step_by(10) {
+            guest.tick(UTC, now, &mut entropy).unwrap();
+            host.tick(UTC, now, &mut entropy).unwrap();
+        }
+        assert_eq!(wire.lock().unwrap().solicit_sends, 3);
+        assert!(!guest.provisional_used);
+        assert!(!guest.progress().handoff_ready);
+    }
+}
+
+#[test]
+fn guest_lan_off_never_solicits() {
+    let wire = Arc::new(Mutex::new(Wire {
+        lost_ready: LostReady::Both,
+        route_solicit: true,
+        ..Wire::default()
+    }));
+    let mut entropy = entropy();
+    let [_, mut guest] = pair(&wire, false, &mut entropy);
+    guest.lan = None;
+    for now in (1..600).step_by(10) {
+        guest.tick(UTC, now, &mut entropy).unwrap();
+    }
+    assert!(guest.lan_solicit.is_none());
+    assert_eq!(wire.lock().unwrap().solicit_sends, 0);
 }
 
 #[test]

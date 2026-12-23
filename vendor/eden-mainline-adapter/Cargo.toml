@@ -24,6 +24,7 @@ zeroize = { version = "=1.9.0", default-features = false, features = ["alloc"] }
 mainline = { version = "=8.0.1", path = "vendor/mainline", default-features = false, features = ["eden"] }
 
 [dev-dependencies]
+mainline = { version = "=8.0.1", path = "vendor/mainline", default-features = false, features = ["eden-test-clock"] }
 pakery-spake2 = { version = "=0.6.2", default-features = false, features = ["test-utils"] }
 
 [profile.release]
