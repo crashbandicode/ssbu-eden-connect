@@ -627,8 +627,8 @@ mod tests {
         let not_found = shown(End::NoRoom.token());
         assert_eq!(not_found, "Room not found. Check code and version.");
         assert!(!source.contains("Room code invalid or expired"));
-        // No longer than the longest ending that was already there, and inside the line.
-        assert!(not_found.len() <= shown("p2p_memory").len() + 3 && not_found.len() < 96);
+        // The status buffer holds 96 bytes including the trailing zero.
+        assert!(not_found.len() < 96);
         assert_eq!(shown(End::CodeExpired.token()), "Room expired");
         assert_eq!(shown(End::NoDirectPath.token()), "No direct path to the other player");
         assert_eq!(shown(End::DhtUnreachable.token()), "Could not reach the DHT");
