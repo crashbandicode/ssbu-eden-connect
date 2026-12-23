@@ -92,15 +92,25 @@ fn recover(root: &Path) -> io::Result<()> {
     remove(&root.join(TMP))
 }
 
+// Skyline's read-only open maps a missing entry to Other. Its metadata probe
+// distinguishes a missing path from an I/O failure. Probe only on that error.
+fn missing_after_open(path: &Path, kind: io::ErrorKind) -> bool {
+    kind == io::ErrorKind::NotFound
+        || (kind == io::ErrorKind::Other && matches!(path.try_exists(), Ok(false)))
+}
+
 /// The stored blob, whole, at most `ROUTING_CACHE_MAX` bytes, on the heap; empty with a class
 /// for anything else. Never an error to the caller: the room starts without a cache instead.
 fn load(root: &Path) -> (Vec<u8>, Class) {
     let read = || -> io::Result<(Vec<u8>, Class)> {
         recover(root)?;
-        let mut file = match fs::File::open(root.join(LIVE)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Class::None)),
+        let live = root.join(LIVE);
+        let mut file = match fs::File::open(&live) {
+            Err(error) if missing_after_open(&live, error.kind()) => return Ok((Vec::new(), Class::None)),
             file => file?,
         };
+        // Skyline can open a directory with a null file handle. Never try to read it.
+        if !file.metadata()?.is_file() { return Ok((Vec::new(), Class::Error)); }
         // One byte past the cap tells an oversized file from a full one without trusting the
         // length the file system reports.
         let mut bytes = Vec::with_capacity(ROUTING_CACHE_MAX + 1);
@@ -279,6 +289,17 @@ mod tests {
     }
 
     fn line(what: &'static str, class: Class, len: usize) -> Line { Line { what, class, len } }
+
+    #[test]
+    fn skyline_other_on_open_means_missing_only_when_the_path_is_absent() {
+        let root = dir("open");
+        let live = root.join(LIVE);
+        assert!(missing_after_open(&live, io::ErrorKind::Other));
+        assert!(!missing_after_open(&live, io::ErrorKind::PermissionDenied));
+        fs::write(&live, b"saved").unwrap();
+        assert!(!missing_after_open(&live, io::ErrorKind::Other));
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn the_routing_file_is_read_whole_up_to_its_cap_and_anything_else_starts_without_a_cache() {
