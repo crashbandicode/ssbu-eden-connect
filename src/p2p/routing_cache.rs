@@ -209,9 +209,17 @@ impl Routing {
             Cache::Warm => {
                 // A snapshot still waiting for its write is newer than the file: the room starts
                 // from it, so what the last room learned is not lost to the write limit.
-                let waiting = self.0.as_ref().and_then(|saver| saver.pending.clone());
-                let from_disk = waiting.is_none();
-                let (bytes, class) = waiting.map_or_else(|| load(root), |bytes| (bytes, Class::Pending));
+                // Only while the file is still the one this process last read or wrote: a file
+                // changed, removed or made unusable since then wins and the waiting snapshot is
+                // dropped. A read error decides nothing: the snapshot stays for a later room.
+                let (disk, disk_class) = load(root);
+                let waiting = self.0.as_mut().and_then(|saver| match disk_class {
+                    Class::Error => None,
+                    Class::Ok | Class::None if (disk_class == Class::Ok).then_some(&disk[..]) == saver.written.as_deref() => saver.pending.clone(),
+                    _ => { saver.pending = None; None }
+                });
+                let from_disk = waiting.is_none() && disk_class != Class::Error;
+                let (bytes, class) = waiting.map_or((disk, disk_class), |bytes| (bytes, Class::Pending));
                 let len = bytes.len();
                 let handed: &[u8] = if matches!(class, Class::Zero | Class::Oversize) { &REJECTED } else { &bytes };
                 // A file that could not be read may still be good: this room neither exports nor
@@ -475,6 +483,30 @@ mod tests {
         assert_eq!(fake.starts, [(RoutingStart::UseCache, b"fourth".to_vec())]);
         assert_eq!(lines, [line("read", Class::Pending, 6), line("export", Class::None, 0), line("write", Class::Ok, 6)]);
         assert_eq!(fs::read(root.join(LIVE)).unwrap(), b"fourth");
+        // A read error decides nothing: the room neither exports nor writes, and the waiting
+        // snapshot is still there for the room after it.
+        attempt(&mut routing, &root, Some(b"fifth"), 2 * WRITE_GAP_MS + 1);
+        fs::create_dir(root.join(TMP)).unwrap();
+        fs::write(root.join(TMP).join("in the way"), b"").unwrap();
+        let (fake, lines) = attempt(&mut routing, &root, Some(b"unused"), 2 * WRITE_GAP_MS + 2);
+        assert_eq!((fake.starts, fake.exports), (vec![(RoutingStart::UseCache, Vec::new())], 0));
+        assert_eq!(lines, [line("read", Class::Error, 0)]);
+        fs::remove_dir_all(root.join(TMP)).unwrap();
+        let (fake, _) = attempt(&mut routing, &root, None, 2 * WRITE_GAP_MS + 3);
+        assert_eq!(fake.starts, [(RoutingStart::UseCache, b"fifth".to_vec())]);
+        // A file replaced from outside wins over the waiting snapshot, which is dropped.
+        fs::write(root.join(LIVE), b"outside").unwrap();
+        let (fake, lines) = attempt(&mut routing, &root, None, 2 * WRITE_GAP_MS + 4);
+        assert_eq!(fake.starts, [(RoutingStart::UseCache, b"outside".to_vec())]);
+        assert_eq!(lines, [line("read", Class::Ok, 7), line("export", Class::None, 0)]);
+        assert!(routing.service(false, &root, 10 * WRITE_GAP_MS).is_none());
+        assert_eq!(fs::read(root.join(LIVE)).unwrap(), b"outside");
+        // So does a file removed from outside: the next room starts with nothing.
+        attempt(&mut routing, &root, Some(b"sixth"), 10 * WRITE_GAP_MS);
+        attempt(&mut routing, &root, Some(b"seventh"), 10 * WRITE_GAP_MS + 1);
+        fs::remove_file(root.join(LIVE)).unwrap();
+        let (fake, _) = attempt(&mut routing, &root, None, 10 * WRITE_GAP_MS + 2);
+        assert_eq!(fake.starts, [(RoutingStart::UseCache, Vec::new())]);
         let _ = fs::remove_dir_all(&root);
     }
 
