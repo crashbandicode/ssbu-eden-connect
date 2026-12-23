@@ -319,7 +319,7 @@ impl Attempt {
     }
 
     /// R645: once, after the room is open and before its first tick, on this worker: the flags,
-    /// with the opt-in the stored contacts, handed to the adapter. Never waits on a name
+    /// unless opted out the stored contacts, handed to the adapter. Never waits on a name
     /// lookup: the resolver's answers are only polled in `bootstrap`, and this reads a local
     /// file of at most 2 KiB and makes one call that borrows the bytes.
     #[inline(never)]

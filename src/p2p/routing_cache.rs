@@ -2,9 +2,10 @@
 //! One plugin-private file on the SD card, read once per room after it opens and replaced at
 //! most once a minute at a room's end, both on the plugin worker; never from a game hook.
 //!
-//! Off unless the player opts in with an empty file `p2p-routing-on` beside it. An empty file
-//! `p2p-cold` wins over that and keeps every room cold: no read, no import, no export, no
-//! write, and a snapshot an earlier room left waiting is dropped.
+//! On by default (Ruling 655). A file `p2p-routing-off` beside it turns the store off: the
+//! adapter is not called and nothing is read or written. An empty file `p2p-cold` wins over
+//! both and keeps every room cold: no read, no import, no export, no write, and a snapshot an
+//! earlier room left waiting is dropped.
 //!
 //! The bytes are public DHT node addresses, ports, ids and reply times. Nothing of them goes to
 //! `events.log` or the Bridge: a log line carries a class and a length. The SD card has no
@@ -32,9 +33,9 @@ pub(crate) const ROOT: &str = "sd:/ultimate/smash-switch-connect";
 const LIVE: &str = "p2p-routing.bin";
 const TMP: &str = "p2p-routing.tmp";
 const PREV: &str = "p2p-routing.prev";
-/// The opt-in: without this file nothing is read or written.
-pub(crate) const ON_FLAG: &str = "p2p-routing-on";
-/// The permanent cold switch; wins over the opt-in.
+/// The opt-out: with this entry present nothing is read or written.
+pub(crate) const OFF_FLAG: &str = "p2p-routing-off";
+/// The permanent cold switch; wins over the default and the opt-out.
 pub(crate) const COLD_FLAG: &str = "p2p-cold";
 /// At most one write in this long, for the whole process.
 pub(crate) const WRITE_GAP_MS: u64 = 60_000;
@@ -62,7 +63,7 @@ impl fmt::Display for Line {
 /// One attempt's use of the cache, decided once after its room opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Cache {
-    /// No opt-in: the adapter is not called and nothing is read or written.
+    /// Opted out: the adapter is not called and nothing is read or written.
     #[default]
     Off,
     /// The cold flag: the adapter was started cold; nothing is exported or written.
@@ -73,11 +74,11 @@ pub(crate) enum Cache {
     Released,
 }
 
-/// The mode the flags ask for. A folder whose cold flag cannot be checked counts as cold:
-/// never warm by accident.
+/// The mode the flags ask for. A folder whose cold flag cannot be checked counts as cold, and
+/// one whose opt-out cannot be checked as off: never warm by accident.
 fn mode(root: &Path) -> Cache {
     if !matches!(root.join(COLD_FLAG).try_exists(), Ok(false)) { return Cache::Cold; }
-    if fs::metadata(root.join(ON_FLAG)).is_ok_and(|m| m.is_file() && m.len() == 0) { Cache::Warm } else { Cache::Off }
+    if matches!(root.join(OFF_FLAG).try_exists(), Ok(false)) { Cache::Warm } else { Cache::Off }
 }
 
 /// A replacement that stopped between its two renames left the last good blob only under the
@@ -162,7 +163,7 @@ impl Saver {
     #[cold]
     fn commit(&mut self, root: &Path, now_ms: u64) -> Option<Line> {
         self.pending.as_ref()?;
-        // The flags are read again: a cold flag set, or the opt-in removed, since the snapshot
+        // The flags are read again: a cold flag or the opt-out set since the snapshot
         // was taken drops it.
         if mode(root) != Cache::Warm { self.pending = None; return None; }
         // Inside the gap the snapshot waits for the next room's end.
@@ -177,13 +178,13 @@ impl Saver {
 }
 
 /// The worker's routing-cache state for the whole process. Nothing is allocated until a room
-/// starts with the opt-in.
+/// starts warm.
 #[derive(Default)]
 pub(crate) struct Routing(Option<Box<Saver>>);
 
 impl Routing {
     /// Once per attempt, on the worker, after the room is open and before its first tick: read
-    /// the flags, and with the opt-in the file, and hand the bytes to the adapter. Nothing here
+    /// the flags, and unless opted out the file, and hand the bytes to the adapter. Nothing here
     /// waits on a name lookup or any network result: the read is a bounded local file read and
     /// the hand-over a single call that only borrows the bytes.
     pub(crate) fn start<A: RoutingAdapter + ?Sized>(&mut self, root: &Path, room: &mut A, utc_seconds: u64) -> (Cache, Option<Line>) {
@@ -316,7 +317,6 @@ mod tests {
         assert_eq!(load(&root), (Vec::new(), Class::Error), "unreadable");
         // Each class hands the adapter what was read, and an empty payload for every miss.
         fs::remove_dir(root.join(LIVE)).unwrap();
-        flag(&root, ON_FLAG);
         for (bytes, class) in [(None, Class::None), (Some(vec![9; ROUTING_CACHE_MAX + 1]), Class::Oversize), (Some(vec![9; 34]), Class::Ok)] {
             if let Some(bytes) = &bytes { fs::write(root.join(LIVE), bytes).unwrap(); }
             let mut fake = Fake::default();
@@ -368,7 +368,6 @@ mod tests {
     #[test]
     fn one_changed_snapshot_is_written_per_minute_at_a_room_end_and_an_unchanged_one_writes_nothing() {
         let root = dir("saver");
-        flag(&root, ON_FLAG);
         let mut routing = Routing::default();
         // No file yet: the room starts without a cache; its snapshot is written at its end.
         let (fake, lines) = attempt(&mut routing, &root, Some(b"one"), 1_000);
@@ -411,7 +410,6 @@ mod tests {
     #[test]
     fn an_export_matching_disk_supersedes_an_older_deferred_change() {
         let root = dir("supersede");
-        flag(&root, ON_FLAG);
         let mut routing = Routing::default();
         attempt(&mut routing, &root, Some(b"current"), 0);
         attempt(&mut routing, &root, Some(b"older"), 1);
@@ -422,26 +420,31 @@ mod tests {
     }
 
     #[test]
-    fn only_an_opted_in_attempt_can_flush_a_waiting_snapshot() {
-        let root = dir("opt-in");
+    fn only_a_warm_attempt_can_flush_a_waiting_snapshot() {
+        let root = dir("opt-out");
         let mut routing = Routing::default();
-        let on = root.join(ON_FLAG);
-        fs::create_dir(&on).unwrap();
+        // On by default; the old opt-in name means nothing; any entry under the opt-out name,
+        // whatever it is or holds, turns the store off.
+        assert_eq!(mode(&root), Cache::Warm);
+        flag(&root, "p2p-routing-on");
+        assert_eq!(mode(&root), Cache::Warm);
+        let off = root.join(OFF_FLAG);
+        fs::create_dir(&off).unwrap();
         assert_eq!(mode(&root), Cache::Off);
-        fs::remove_dir(&on).unwrap();
-        fs::write(&on, b"disabled").unwrap();
+        fs::remove_dir(&off).unwrap();
+        fs::write(&off, b"any content").unwrap();
         assert_eq!(mode(&root), Cache::Off);
-        flag(&root, ON_FLAG);
+        fs::remove_file(&off).unwrap();
         attempt(&mut routing, &root, Some(b"first"), 0);
         attempt(&mut routing, &root, Some(b"pending"), 1);
         // An unrelated room ended after the gap. Only a warm attempt can spend the write.
         assert!(routing.service(true, &root, WRITE_GAP_MS).is_none());
         assert!(routing.service(false, &root, WRITE_GAP_MS).is_none());
-        // An off attempt stays off even if the flag is restored before it ends.
-        fs::remove_file(&on).unwrap();
+        // An off attempt stays off even if the opt-out is removed before it ends.
+        flag(&root, OFF_FLAG);
         let mut fake = Fake::default();
         assert_eq!(routing.start(&root, &mut fake, 1), (Cache::Off, None));
-        flag(&root, ON_FLAG);
+        fs::remove_file(&off).unwrap();
         assert!(routing.service(true, &root, WRITE_GAP_MS).is_none());
         assert!(routing.service(false, &root, WRITE_GAP_MS).is_none());
         attempt(&mut routing, &root, None, WRITE_GAP_MS + 1);
@@ -452,14 +455,13 @@ mod tests {
     #[test]
     fn the_cold_flag_neither_reads_nor_exports_nor_writes_and_drops_an_earlier_rooms_snapshot() {
         let root = dir("cold");
-        flag(&root, ON_FLAG);
         fs::write(root.join(LIVE), b"stored").unwrap();
         let mut routing = Routing::default();
         // A warm room inside the minute after a write leaves its snapshot waiting.
         attempt(&mut routing, &root, Some(b"one"), 0);
         let (_, lines) = attempt(&mut routing, &root, Some(b"pending"), 1);
         assert_eq!(lines.last(), Some(&line("export", Class::Ok, 7)));
-        // The cold flag wins over the opt-in: started cold with nothing, no export, no write,
+        // The cold flag wins over the default: started cold with nothing, no export, no write,
         // and the earlier room's snapshot is not committed under the cold room.
         flag(&root, COLD_FLAG);
         let (fake, lines) = attempt(&mut routing, &root, Some(b"cold table"), 10 * WRITE_GAP_MS);
@@ -482,23 +484,30 @@ mod tests {
     }
 
     #[test]
-    fn without_the_opt_in_nothing_is_read_exported_or_written_and_the_adapter_is_not_called() {
+    fn with_the_opt_out_nothing_is_read_exported_or_written_and_the_adapter_is_not_called() {
         let root = dir("off");
         fs::write(root.join(LIVE), b"stored").unwrap();
+        flag(&root, OFF_FLAG);
         let mut routing = Routing::default();
         let (fake, lines) = attempt(&mut routing, &root, Some(b"table"), 10 * WRITE_GAP_MS);
         assert!(fake.starts.is_empty() && fake.exports == 0 && lines.is_empty());
         assert!(routing.0.is_none(), "nothing is even allocated");
         assert_eq!(fs::read(root.join(LIVE)).unwrap(), b"stored");
-        let names: Vec<_> = fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().file_name()).collect();
-        assert_eq!(names, [std::ffi::OsString::from(LIVE)]);
+        let mut names: Vec<_> = fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, [std::ffi::OsString::from(OFF_FLAG), std::ffi::OsString::from(LIVE)]);
+        // The cold flag wins over the opt-out too.
+        flag(&root, COLD_FLAG);
+        let (fake, lines) = attempt(&mut routing, &root, Some(b"table"), 20 * WRITE_GAP_MS);
+        assert_eq!(fake.starts, [(RoutingStart::Cold, Vec::new())]);
+        assert_eq!((fake.exports, lines), (0, vec![line("read", Class::Cold, 0)]));
+        assert_eq!(fs::read(root.join(LIVE)).unwrap(), b"stored");
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn routing_log_lines_carry_a_class_and_a_length_only() {
         let root = dir("lines");
-        flag(&root, ON_FLAG);
         // A blob as the adapter would write it: magic, then an address, a port and an id.
         let blob: Vec<u8> = b"EDRC".iter().chain(&[1, 0, 34, 0, 1, 0, 0, 0, 0, 0, 0, 0]).chain(&[203, 0, 113, 7, 0x1a, 0xe1]).chain(&[0xab; 28]).copied().collect();
         fs::write(root.join(LIVE), &blob).unwrap();
