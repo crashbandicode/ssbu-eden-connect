@@ -82,7 +82,8 @@ fn text(value: Status) -> String {
             // restriction: ROOM-ADMISSION
             "banned" => "Join refused by the host",
             "socket_open" => "Could not open the room socket",
-            "p2p_no_room" => "Room code invalid or expired",
+            // Also what an outdated build on either side ends with: the two never meet.
+            "p2p_no_room" => "Room not found. Check code and version.",
             "p2p_code_expired" => "Room expired",
             "p2p_stopped" => "Room by code stopped",
             "p2p_no_direct_path" => "No direct path to the other player",

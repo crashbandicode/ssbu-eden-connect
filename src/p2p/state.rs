@@ -613,4 +613,25 @@ mod tests {
         assert!(END_NAMES.iter().all(|name| !name.contains("refus")));
         assert_eq!((NAME, SCHEMA_ID, VERSION), (&b"ssc.p2p"[..], 19, 3));
     }
+
+    #[test]
+    fn a_room_that_was_not_found_names_both_causes_and_the_other_endings_keep_their_text() {
+        // The runtime is Switch-only, so pin its texts by reading its source.
+        let source = include_str!("../runtime/room_status.rs");
+        let shown = |token: &str| {
+            let (_, rest) = source.split_once(&format!("\"{token}\" => \"")).expect(token);
+            rest.split_once('"').unwrap().0
+        };
+        // A guest whose build looks under another discovery key never meets the host, so a
+        // wrong code and an outdated build end alike: the line has to stay true for both.
+        let not_found = shown(End::NoRoom.token());
+        assert_eq!(not_found, "Room not found. Check code and version.");
+        assert!(!source.contains("Room code invalid or expired"));
+        // No longer than the longest ending that was already there, and inside the line.
+        assert!(not_found.len() <= shown("p2p_memory").len() + 3 && not_found.len() < 96);
+        assert_eq!(shown(End::CodeExpired.token()), "Room expired");
+        assert_eq!(shown(End::NoDirectPath.token()), "No direct path to the other player");
+        assert_eq!(shown(End::DhtUnreachable.token()), "Could not reach the DHT");
+        assert_eq!(shown("version_mismatch"), "Room version mismatch");
+    }
 }
