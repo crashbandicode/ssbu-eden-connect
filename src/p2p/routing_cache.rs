@@ -17,15 +17,10 @@ use std::{
 };
 use crate::https::store::{remove, reserve, sync_directory};
 
-/// Stand-ins for the adapter's R645 items, with the design's names and values (R645-PERSISTENCE-
-/// DESIGN.md, "Caller contract"). REPLACE with `eden_mainline_adapter::secure::{RoutingStart,
-/// ROUTING_CACHE_MAX}` and the adapter's own `SecureRendezvous` methods when the frozen pin lands.
-pub(crate) const ROUTING_CACHE_MAX: usize = 2048;
+/// The adapter's own R645 items (the host tests link the same vendored crate).
+pub(crate) use eden_mainline_adapter::secure::{RoutingStart, ROUTING_CACHE_MAX};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RoutingStart { UseCache, Cold }
-
-/// The seam to the adapter: exactly the design's two calls. `runtime::p2p` implements it for
+/// The seam to the adapter: exactly its two calls. `runtime::p2p` forwards them to
 /// `SecureRendezvous`; the tests use a fake.
 pub(crate) trait RoutingAdapter {
     fn routing_start(&mut self, flags: RoutingStart, cache: &[u8], utc_seconds: u64) -> io::Result<()>;

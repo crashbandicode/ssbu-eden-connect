@@ -63,8 +63,11 @@ pub fn ended(host: bool, room: Room, final_send_pending: bool, peer_seen: bool) 
 }
 
 /// Every seed name is resolved: with no seed taken, no qualified LAN and no acknowledgement
-/// yet, there is no route at all.
-pub fn unreachable(seeded: bool, lan: bool, acknowledged: bool) -> bool { !seeded && !lan && !acknowledged }
+/// yet, there is no route at all, unless the adapter still works from cached contacts
+/// (`Progress::cache_bootstrap_active` after the last tick, R645).
+pub fn unreachable(seeded: bool, lan: bool, acknowledged: bool, cache_active: bool) -> bool {
+    !seeded && !lan && !acknowledged && !cache_active
+}
 
 /// The adapter's `code_display()` after a tick, in SSC's terms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -449,9 +452,21 @@ mod tests {
 
     #[test]
     fn exhausted_bootstrap_fails_only_without_a_seed_a_lan_or_an_acknowledgement() {
-        assert!(unreachable(false, false, false));
+        assert!(unreachable(false, false, false, false));
         for (seeded, lan, acknowledged) in [(true, false, false), (false, true, false), (false, false, true)] {
-            assert!(!unreachable(seeded, lan, acknowledged));
+            assert!(!unreachable(seeded, lan, acknowledged, false));
+        }
+    }
+
+    #[test]
+    fn zero_dns_answers_keep_an_attempt_while_cached_contacts_are_active_and_end_it_as_before_without_them() {
+        // Off, cold, empty and invalid caches all leave the adapter's flag false: the end is
+        // the pre-R645 rule exactly, for every combination.
+        for bits in 0..8u8 {
+            let (seeded, lan, acknowledged) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            assert_eq!(unreachable(seeded, lan, acknowledged, false), !seeded && !lan && !acknowledged);
+            // With cached contacts pending or replying, no DNS answer alone ends the attempt.
+            assert!(!unreachable(seeded, lan, acknowledged, true));
         }
     }
 
