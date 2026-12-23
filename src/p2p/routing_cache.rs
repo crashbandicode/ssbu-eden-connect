@@ -415,10 +415,17 @@ mod tests {
         assert!(routing.service(true, &root, 10 * WRITE_GAP_MS).is_none());
         assert!(routing.service(false, &root, 10 * WRITE_GAP_MS).is_none());
         // A failed write keeps the last good file and drops that snapshot.
+        // (The card fails after the read: a room whose read fails does not write at all.)
+        let mut fake = Fake { table: Some(b"four".to_vec()), ..Fake::default() };
+        let (mut cache, read) = routing.start(&root, &mut fake, 0);
+        assert_eq!((cache, read), (Cache::Warm, Some(line("read", Class::Ok, 5))));
+        assert_eq!(routing.release(&mut cache, &mut fake, Some(1)), Some(line("export", Class::Ok, 4)));
         fs::create_dir(root.join(TMP)).unwrap();
         fs::write(root.join(TMP).join("in the way"), b"").unwrap();
-        let (_, lines) = attempt(&mut routing, &root, Some(b"four"), 20 * WRITE_GAP_MS);
-        assert_eq!(lines.last(), Some(&line("write", Class::Error, 4)));
+        assert_eq!(routing.service(false, &root, 20 * WRITE_GAP_MS), Some(line("write", Class::Error, 4)));
+        // With the staging name still blocked the next room cannot read: no export, no write.
+        let (fake, lines) = attempt(&mut routing, &root, Some(b"five"), 30 * WRITE_GAP_MS);
+        assert_eq!((fake.exports, lines), (0, vec![line("read", Class::Error, 0)]));
         fs::remove_dir_all(root.join(TMP)).unwrap();
         assert!(routing.service(true, &root, 40 * WRITE_GAP_MS).is_none() && routing.service(false, &root, 40 * WRITE_GAP_MS).is_none());
         assert_eq!(fs::read(root.join(LIVE)).unwrap(), b"three");
