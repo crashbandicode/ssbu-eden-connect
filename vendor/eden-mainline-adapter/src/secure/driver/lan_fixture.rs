@@ -10,12 +10,21 @@ const UTC: u64 = 37_800;
 
 type Ingress = (SocketAddrV4, super::super::Packet);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LostReady {
+    #[default]
+    None,
+    Limited,
+    Directed,
+    Both,
+}
+
 #[derive(Debug, Default)]
 struct Wire {
     inbox: [VecDeque<Ingress>; 2],
     directed_ready: usize,
     limited_ready: usize,
-    block_broadcast: bool,
+    lost_ready: LostReady,
     wrong_confirm_delivered: bool,
     deferred_confirm: Option<Ingress>,
 }
@@ -40,17 +49,26 @@ impl DatagramSocket for LanSocket {
         let packet: super::super::Packet = bytes.try_into().unwrap();
         let mut wire = self.wire.lock().unwrap();
         if !self.guest && frame.kind == Message::Ready {
-            wire.directed_ready += usize::from(*to.ip() == DIRECTED);
-            wire.limited_ready += usize::from(to.ip().is_broadcast());
-        }
-        if wire.block_broadcast && *to.ip() == DIRECTED {
-            return Ok(());
+            let directed = *to.ip() == DIRECTED;
+            let limited = to.ip().is_broadcast();
+            wire.directed_ready += usize::from(directed);
+            wire.limited_ready += usize::from(limited);
+            if limited && wire.lost_ready == LostReady::Limited {
+                return Err(io::ErrorKind::AddrNotAvailable.into());
+            }
+            if (directed && wire.lost_ready == LostReady::Directed)
+                || ((directed || limited) && wire.lost_ready == LostReady::Both)
+            {
+                return Ok(());
+            }
         }
         if self.guest {
             if to == HOST_A || to == HOST_B {
                 wire.inbox[0].push_back((GUEST, packet));
             }
-        } else if (to == GUEST || *to.ip() == DIRECTED) && to.port() == GUEST.port() {
+        } else if (to == GUEST || *to.ip() == DIRECTED || to.ip().is_broadcast())
+            && to.port() == GUEST.port()
+        {
             let source = if self.split_source && frame.kind != Message::Ready { HOST_B } else { HOST_A };
             let wrong_port = SocketAddrV4::new(*HOST_B.ip(), HOST_B.port() + 1);
             if self.split_source && frame.kind == Message::Challenge {
@@ -114,8 +132,8 @@ fn pair(wire: &Arc<Mutex<Wire>>, split_source: bool, entropy: &mut impl Entropy)
     })
 }
 
-fn row(split_source: bool) {
-    let wire = Arc::new(Mutex::new(Wire::default()));
+fn row(split_source: bool, lost_ready: LostReady) {
+    let wire = Arc::new(Mutex::new(Wire { lost_ready, ..Wire::default() }));
     let mut entropy = entropy();
     let [mut host, mut guest] = pair(&wire, split_source, &mut entropy);
     host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
@@ -149,13 +167,13 @@ fn row(split_source: bool) {
     let marks: Vec<_> = std::iter::from_fn(|| guest.next_mark()).collect();
     let at = |kind| marks.iter().find(|step| step.step == kind).map(|step| step.elapsed_ms);
     eprintln!(
-        "split_source={split_source} ready_ms={:?} hello_ms={:?} challenge_ms={:?} confirmed_ms={:?}",
+        "split_source={split_source} lost_ready={lost_ready:?} ready_ms={:?} hello_ms={:?} challenge_ms={:?} confirmed_ms={:?}",
         at(mark::READY_RECEIVED), at(mark::HELLO_SENT), at(mark::CHALLENGE_RECEIVED), at(mark::CONFIRMED)
     );
-    let ready = wire.lock().unwrap();
-    assert_eq!((ready.directed_ready, ready.limited_ready), (1, 0));
-    drop(ready);
     assert!(at(mark::CONFIRMED).is_some_and(|ms| ms < 1_000), "no timely confirmed route");
+    let ready = wire.lock().unwrap();
+    assert_eq!((ready.directed_ready, ready.limited_ready), (1, 1));
+    drop(ready);
     assert_eq!(checked_provisional, split_source);
     let guest = guest.take_handoff().unwrap().authenticated;
     let host = host.take_handoff().unwrap().authenticated;
@@ -165,8 +183,31 @@ fn row(split_source: bool) {
 
 #[test]
 fn ready_and_challenge_from_different_lan_addresses() {
-    row(false);
-    row(true);
+    row(false, LostReady::None);
+    row(true, LostReady::None);
+}
+
+#[test]
+fn lan_ready_joins_when_directed_broadcast_is_not_delivered() {
+    row(false, LostReady::Directed);
+}
+
+#[test]
+fn lan_ready_joins_when_limited_broadcast_send_fails() {
+    row(false, LostReady::Limited);
+}
+
+#[test]
+fn lan_ready_broadcasts_share_the_original_slot() {
+    let wire = Arc::new(Mutex::new(Wire { lost_ready: LostReady::Both, ..Wire::default() }));
+    let mut entropy = entropy();
+    let [mut host, _] = pair(&wire, false, &mut entropy);
+    host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+    for (now, expected) in [(0, 1), (READY_MS - 1, 1), (READY_MS, 2)] {
+        host.tick(UTC, now, &mut entropy).unwrap();
+        let wire = wire.lock().unwrap();
+        assert_eq!((wire.directed_ready, wire.limited_ready), (expected, expected));
+    }
 }
 
 fn observation(guest: &mut SecureRendezvous, egress: Ipv4Addr, issuer: u8, now: u64) {
@@ -195,7 +236,7 @@ fn values(guest: &mut SecureRendezvous, indexes: &[usize], generation: u64, egre
 
 #[test]
 fn early_lan_words_join_without_waiting_for_our_close_ack() {
-    let wire = Arc::new(Mutex::new(Wire { block_broadcast: true, ..Wire::default() }));
+    let wire = Arc::new(Mutex::new(Wire { lost_ready: LostReady::Both, ..Wire::default() }));
     let mut entropy = entropy();
     let [mut host, mut guest] = pair(&wire, false, &mut entropy);
     let a = Ipv4Addr::new(23, 1, 1, 1);

@@ -1480,10 +1480,11 @@ impl SecureRendezvous {
             if let Some(lan) = self.lan.filter(|_| window.accepts(current) && now >= self.next_lan_ready) {
                 self.next_lan_ready = now.saturating_add(READY_MS);
                 let hint = Context::fresh(current, [0; 16]).packet(Message::Ready, &[]);
-                let _ = self.dht.send_raw(
-                    SocketAddrV4::new(lan.broadcast(), GUEST_LAN_PORT),
-                    &hint,
-                );
+                // Different LAN backends deliver different broadcast scopes.
+                // Keep the legacy limited send and independently try the subnet.
+                for destination in [Ipv4Addr::BROADCAST, lan.broadcast()] {
+                    let _ = self.dht.send_raw(SocketAddrV4::new(destination, GUEST_LAN_PORT), &hint);
+                }
             }
         } else {
             if self.selected.is_none() {
