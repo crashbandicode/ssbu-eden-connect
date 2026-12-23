@@ -82,7 +82,7 @@ pub(crate) enum Cache {
 /// never warm by accident.
 fn mode(root: &Path) -> Cache {
     if !matches!(root.join(COLD_FLAG).try_exists(), Ok(false)) { return Cache::Cold; }
-    if root.join(ON_FLAG).try_exists().unwrap_or(false) { Cache::Warm } else { Cache::Off }
+    if fs::metadata(root.join(ON_FLAG)).is_ok_and(|m| m.is_file() && m.len() == 0) { Cache::Warm } else { Cache::Off }
 }
 
 /// A replacement that stopped between its two renames left the last good blob only under the
@@ -148,8 +148,8 @@ struct Saver {
     written: Option<Vec<u8>>,
     /// When the last write was tried (monotonic ms).
     last: Option<u64>,
-    /// A room or a search was running at the last worker pass.
-    busy: bool,
+    /// Only a successful warm start arms the next idle transition.
+    armed: bool,
 }
 
 impl Saver {
@@ -182,10 +182,17 @@ impl Routing {
     /// waits on a name lookup or any network result: the read is a bounded local file read and
     /// the hand-over a single call that only borrows the bytes.
     pub(crate) fn start<A: RoutingAdapter + ?Sized>(&mut self, root: &Path, room: &mut A, utc_seconds: u64) -> (Cache, Option<Line>) {
-        match mode(root) {
+        let selected = mode(root);
+        if selected != Cache::Warm {
+            // Opting out or forcing cold discards old contacts but keeps the process write limit.
+            if let Some(saver) = self.0.as_mut() {
+                saver.pending = None;
+                saver.written = None;
+                saver.armed = false;
+            }
+        }
+        match selected {
             Cache::Cold => {
-                // A cold room never commits what an earlier room left waiting.
-                if let Some(saver) = self.0.as_mut() { saver.pending = None; }
                 let class = if room.routing_start(RoutingStart::Cold, &[], utc_seconds).is_ok() { Class::Cold } else { Class::Error };
                 (Cache::Cold, Some(Line { what: "read", class, len: 0 }))
             }
@@ -194,6 +201,7 @@ impl Routing {
                 let len = bytes.len();
                 let started = room.routing_start(RoutingStart::UseCache, &bytes, utc_seconds).is_ok();
                 let saver = self.0.get_or_insert_with(Box::default);
+                saver.armed = started;
                 saver.written = (class == Class::Ok).then_some(bytes);
                 let class = if started { class } else { Class::Error };
                 (if started { Cache::Warm } else { Cache::Released }, Some(Line { what: "read", class, len }))
@@ -214,7 +222,8 @@ impl Routing {
             Some(Ok(Some(n))) if (1..=ROUTING_CACHE_MAX).contains(&n) => {
                 out.truncate(n);
                 let saver = self.0.get_or_insert_with(Box::default);
-                if saver.written.as_deref() != Some(&out[..]) { saver.pending = Some(out); }
+                // The latest successful export wins, even if it cancels a deferred change.
+                saver.pending = (saver.written.as_deref() != Some(&out[..])).then_some(out);
                 (Class::Ok, n)
             }
             Some(Ok(None | Some(0))) => (Class::None, 0),
@@ -227,9 +236,7 @@ impl Routing {
     /// waiting snapshot is written if the minute since the last write has passed.
     pub(crate) fn service(&mut self, busy: bool, root: &Path, now_ms: u64) -> Option<Line> {
         let saver = self.0.as_mut()?;
-        let ended = saver.busy && !busy;
-        saver.busy = busy;
-        if ended { saver.commit(root, now_ms) } else { None }
+        if !busy && std::mem::take(&mut saver.armed) { saver.commit(root, now_ms) } else { None }
     }
 }
 
@@ -386,6 +393,47 @@ mod tests {
     }
 
     #[test]
+    fn an_export_matching_disk_supersedes_an_older_deferred_change() {
+        let root = dir("supersede");
+        flag(&root, ON_FLAG);
+        let mut routing = Routing::default();
+        attempt(&mut routing, &root, Some(b"current"), 0);
+        attempt(&mut routing, &root, Some(b"older"), 1);
+        let (_, lines) = attempt(&mut routing, &root, Some(b"current"), WRITE_GAP_MS);
+        assert_eq!(lines, [line("read", Class::Ok, 7), line("export", Class::Ok, 7)]);
+        assert_eq!(fs::read(root.join(LIVE)).unwrap(), b"current");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_an_opted_in_attempt_can_flush_a_waiting_snapshot() {
+        let root = dir("opt-in");
+        let mut routing = Routing::default();
+        let on = root.join(ON_FLAG);
+        fs::create_dir(&on).unwrap();
+        assert_eq!(mode(&root), Cache::Off);
+        fs::remove_dir(&on).unwrap();
+        fs::write(&on, b"disabled").unwrap();
+        assert_eq!(mode(&root), Cache::Off);
+        flag(&root, ON_FLAG);
+        attempt(&mut routing, &root, Some(b"first"), 0);
+        attempt(&mut routing, &root, Some(b"pending"), 1);
+        // An unrelated room ended after the gap. Only a warm attempt can spend the write.
+        assert!(routing.service(true, &root, WRITE_GAP_MS).is_none());
+        assert!(routing.service(false, &root, WRITE_GAP_MS).is_none());
+        // An off attempt stays off even if the flag is restored before it ends.
+        fs::remove_file(&on).unwrap();
+        let mut fake = Fake::default();
+        assert_eq!(routing.start(&root, &mut fake, 1), (Cache::Off, None));
+        flag(&root, ON_FLAG);
+        assert!(routing.service(true, &root, WRITE_GAP_MS).is_none());
+        assert!(routing.service(false, &root, WRITE_GAP_MS).is_none());
+        attempt(&mut routing, &root, None, WRITE_GAP_MS + 1);
+        assert_eq!(fs::read(root.join(LIVE)).unwrap(), b"first");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_cold_flag_neither_reads_nor_exports_nor_writes_and_drops_an_earlier_rooms_snapshot() {
         let root = dir("cold");
         flag(&root, ON_FLAG);
@@ -404,11 +452,15 @@ mod tests {
         assert_eq!(fs::read(root.join(LIVE)).unwrap(), b"one");
         fs::remove_file(root.join(COLD_FLAG)).unwrap();
         assert!(routing.service(true, &root, 20 * WRITE_GAP_MS).is_none() && routing.service(false, &root, 20 * WRITE_GAP_MS).is_none(), "dropped, not deferred");
-        // A flag set after a snapshot was taken stops its write too.
-        let (_, lines) = attempt(&mut routing, &root, Some(b"late"), 1);
-        assert_eq!(lines.last(), Some(&line("export", Class::Ok, 4)));
+        // Set the flag after export while the warm room is still open.
+        let mut fake = Fake { table: Some(b"late".to_vec()), ..Fake::default() };
+        let (mut cache, _) = routing.start(&root, &mut fake, 1);
+        assert_eq!(routing.release(&mut cache, &mut fake, Some(2)), Some(line("export", Class::Ok, 4)));
+        assert!(routing.service(true, &root, 30 * WRITE_GAP_MS).is_none());
         flag(&root, COLD_FLAG);
-        assert!(routing.service(true, &root, 30 * WRITE_GAP_MS).is_none() && routing.service(false, &root, 30 * WRITE_GAP_MS).is_none());
+        assert!(routing.service(false, &root, 30 * WRITE_GAP_MS).is_none());
+        fs::remove_file(root.join(COLD_FLAG)).unwrap();
+        attempt(&mut routing, &root, None, 31 * WRITE_GAP_MS);
         assert_eq!(fs::read(root.join(LIVE)).unwrap(), b"one");
         let _ = fs::remove_dir_all(&root);
     }
