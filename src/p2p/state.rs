@@ -25,8 +25,8 @@ const STATE_NAMES: [&str; 7] = ["idle", "deriving", "dht", "waiting", "punching"
 const ROLE_NAMES: [&str; 3] = ["none", "host", "guest"];
 /// Why an attempt ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum End { None, CodeExpired, NoRoom, NoDirectPath, DhtUnreachable, Socket, Memory, Cancelled, Stopped }
-const END_NAMES: [&str; 9] = ["none", "code_expired", "no_room", "no_direct_path", "dht_unreachable", "socket", "memory", "cancelled", "stopped"];
+pub enum End { None, CodeExpired, NoRoom, NoDirectPath, DhtUnreachable, Socket, Memory, Cancelled, Stopped, Unverified }
+const END_NAMES: [&str; 10] = ["none", "code_expired", "no_room", "no_direct_path", "dht_unreachable", "socket", "memory", "cancelled", "stopped", "unverified"];
 
 impl End {
     /// The worker's failure token; `room_status` turns it into the text on screen.
@@ -40,6 +40,7 @@ impl End {
             Self::Socket => "socket_open",
             Self::Memory => "p2p_memory",
             Self::Stopped => "p2p_stopped",
+            Self::Unverified => "p2p_unverified",
         }
     }
 }
@@ -52,14 +53,18 @@ pub enum Room { Open, Full, Expired, Closed }
 /// final reply still owed keeps running. A guest's room closes when its join window ends: no
 /// record of the host under the typed code means a wrong or old code, but only when the DHT
 /// demonstrably worked (`worked`: a token, an acknowledgement or a peer record was seen, R662).
-/// A window that closes without any of them never reached the DHT.
-pub fn ended(host: bool, room: Room, final_send_pending: bool, peer_seen: bool, worked: bool) -> Option<End> {
+/// A window that closes without any of them never reached the DHT. A peer record alone is a
+/// hint anyone can leave on the public DHT (R680): only a host that answered the guest's Hello
+/// with its Challenge (`answered`) is the other player, and only then is the missing rest a
+/// missing path. A hint nobody stood behind ends as unverified.
+pub fn ended(host: bool, room: Room, final_send_pending: bool, peer_seen: bool, answered: bool, worked: bool) -> Option<End> {
     match (room, host) {
         (Room::Open, _) => None,
         (Room::Full, true) if final_send_pending => None,
         (Room::Expired, true) => Some(End::CodeExpired),
         (_, true) => Some(End::NoDirectPath),
-        (_, false) if peer_seen => Some(End::NoDirectPath),
+        (_, false) if peer_seen && answered => Some(End::NoDirectPath),
+        (_, false) if peer_seen => Some(End::Unverified),
         (_, false) if !worked => Some(End::DhtUnreachable),
         (_, false) => Some(End::NoRoom),
     }
@@ -452,17 +457,32 @@ mod tests {
     #[test]
     fn a_room_that_is_no_longer_open_ends_with_a_reason_of_its_own() {
         use Room::*;
-        for host in [true, false] { for worked in [true, false] { assert_eq!(ended(host, Open, false, true, worked), None); } }
-        assert_eq!(ended(true, Full, true, true, true), None, "the final reply is still owed");
-        assert_eq!(ended(true, Full, false, true, true), Some(End::NoDirectPath));
+        for host in [true, false] { for answered in [true, false] { for worked in [true, false] { assert_eq!(ended(host, Open, false, true, answered, worked), None); } } }
+        assert_eq!(ended(true, Full, true, true, true, true), None, "the final reply is still owed");
+        assert_eq!(ended(true, Full, false, true, true, true), Some(End::NoDirectPath));
         // A host's reasons do not depend on what the DHT showed.
         for worked in [true, false] {
-            assert_eq!(ended(true, Expired, false, false, worked), Some(End::CodeExpired));
-            assert_eq!(ended(true, Closed, false, false, worked), Some(End::NoDirectPath));
+            assert_eq!(ended(true, Expired, false, false, false, worked), Some(End::CodeExpired));
+            assert_eq!(ended(true, Closed, false, false, false, worked), Some(End::NoDirectPath));
         }
-        assert_eq!(ended(false, Closed, false, false, true), Some(End::NoRoom), "wrong or old code: the DHT answered and holds no record under it");
-        assert_eq!(ended(false, Closed, false, false, false), Some(End::DhtUnreachable), "R662: nothing ever answered");
-        for worked in [true, false] { assert_eq!(ended(false, Closed, false, true, worked), Some(End::NoDirectPath)); }
+        assert_eq!(ended(false, Closed, false, false, false, true), Some(End::NoRoom), "wrong or old code: the DHT answered and holds no record under it");
+        assert_eq!(ended(false, Closed, false, false, false, false), Some(End::DhtUnreachable), "R662: nothing ever answered");
+    }
+
+    #[test]
+    fn a_guest_that_saw_only_an_unverified_record_is_not_told_about_another_player() {
+        use Room::*;
+        for worked in [true, false] {
+            // R680: a record under the code and no Challenge from a host. Seen with a wrong code.
+            assert_eq!(ended(false, Closed, false, true, false, worked), Some(End::Unverified));
+            // The host answered the Hello and the exchange still did not finish: a path is missing.
+            assert_eq!(ended(false, Closed, false, true, true, worked), Some(End::NoDirectPath));
+        }
+        // A Challenge without a record (same network) changes neither of the other two endings.
+        assert_eq!(ended(false, Closed, false, false, true, true), Some(End::NoRoom));
+        assert_eq!(ended(false, Closed, false, false, true, false), Some(End::DhtUnreachable));
+        // A host never ends unverified.
+        for answered in [true, false] { assert_eq!(ended(true, Closed, false, true, answered, true), Some(End::NoDirectPath)); }
     }
 
     #[test]
@@ -620,12 +640,12 @@ mod tests {
 
     #[test]
     fn every_failure_has_its_own_token_and_no_token_says_refused() {
-        let ends = [End::CodeExpired, End::NoRoom, End::NoDirectPath, End::DhtUnreachable, End::Socket, End::Memory, End::Cancelled, End::Stopped];
+        let ends = [End::CodeExpired, End::NoRoom, End::NoDirectPath, End::DhtUnreachable, End::Socket, End::Memory, End::Cancelled, End::Stopped, End::Unverified];
         for (at, end) in ends.iter().enumerate() {
             assert!(!end.token().contains("refus"));
             assert!(ends[..at].iter().all(|other| other.token() != end.token()));
         }
-        assert_eq!((STATE_NAMES.len(), END_NAMES.len()), (State::Failed as usize + 1, End::Stopped as usize + 1));
+        assert_eq!((STATE_NAMES.len(), END_NAMES.len()), (State::Failed as usize + 1, End::Unverified as usize + 1));
         assert!(END_NAMES.iter().all(|name| !name.contains("refus")));
         assert_eq!((NAME, SCHEMA_ID, VERSION), (&b"ssc.p2p"[..], 19, 3));
     }
@@ -647,6 +667,10 @@ mod tests {
         assert!(not_found.len() < 96);
         assert_eq!(shown(End::CodeExpired.token()), "Room expired");
         assert_eq!(shown(End::NoDirectPath.token()), "No direct path to the other player");
+        // R680: an unverified record names no player and no path; the wording is Eden's.
+        let unverified = shown(End::Unverified.token());
+        assert_eq!(unverified, "Could not verify a room. Check the code and version.");
+        assert!(unverified.len() < 96);
         assert_eq!(shown(End::DhtUnreachable.token()), "Could not reach the DHT");
         assert_eq!(shown("version_mismatch"), "Room version mismatch");
     }

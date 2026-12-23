@@ -144,7 +144,7 @@ impl Class {
             _ if reason == crate::relay::official::MOD_MISMATCH => Self::Version,
             "banned" | "kicked" => Self::Host,
             "name_collision" | "ip_collision" => Self::Name,
-            "unreachable" | "socket_open" | "p2p_no_room" | "p2p_no_direct_path" | "p2p_dht_unreachable" => Self::Unreachable,
+            "unreachable" | "socket_open" | "p2p_no_room" | "p2p_no_direct_path" | "p2p_unverified" | "p2p_dht_unreachable" => Self::Unreachable,
             "admission_timeout" | "p2p_code_expired" => Self::Timeout,
             "room_closed" | "disconnected" => Self::Closed,
             r if r.starts_with("unavailable") => Self::Scope,

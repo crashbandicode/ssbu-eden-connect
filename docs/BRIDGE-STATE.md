@@ -244,8 +244,10 @@ Keys:
 - `p2p.legacy_frames`: frames of an older protocol revision set aside.
 - `p2p.cause`: `none`, `code_expired` (a host's room aged out), `no_room`
   (a guest found no record under its code: invalid or expired),
-  `no_direct_path`, `dht_unreachable`, `socket`, `memory`, `cancelled`,
-  `stopped` (the adapter ended the attempt with an error).
+  `no_direct_path` (a host: no guest completed; a guest: the host answered and
+  the exchange did not finish), `dht_unreachable`, `socket`, `memory`, `cancelled`,
+  `stopped` (the adapter ended the attempt with an error), `unverified` (a guest
+  saw a record under its code and no host answered for it).
 - `p2p.connect_ms`: milliseconds from accepting Create or Join to mutual
   confirmation, or `unknown`.
 
