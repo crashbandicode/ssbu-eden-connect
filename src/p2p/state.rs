@@ -360,7 +360,7 @@ impl Publisher {
 pub enum Shown {
     /// The digits, whether a DHT node has acknowledged their record, and the whole seconds
     /// left before the code changes (none for a code that does not change).
-    Code([u8; 8], bool, Option<u8>),
+    Code([u8; 8], bool, Option<u16>),
     /// No acknowledged current code: there are no digits to pass on.
     Refreshing,
 }
@@ -370,7 +370,7 @@ impl Shown {
     /// adapter reaches only with a close node's acknowledgement, with its own countdown.
     pub fn of(display: Display) -> Self {
         match display {
-            Display::Current(code, seconds) => Shown::Code(code, true, Some(seconds.min(255) as u8)),
+            Display::Current(code, seconds) => Shown::Code(code, true, Some(seconds.min(u32::from(u16::MAX)) as u16)),
             Display::Inactive | Display::Refreshing => Shown::Refreshing,
         }
     }
@@ -380,7 +380,7 @@ impl Shown {
         match *self {
             Shown::Code(code, published, seconds) => {
                 let digits = core::str::from_utf8(&code).unwrap_or_default();
-                let left = seconds.map(|seconds| format!("{seconds} s · ")).unwrap_or_default();
+                let left = seconds.map(|seconds| format!("{}:{:02} · ", seconds / 60, seconds % 60)).unwrap_or_default();
                 format!("Room code: {} {} · {left}{}", &digits[..digits.len().min(4)], &digits[digits.len().min(4)..],
                     if published { "waiting for the other player" } else { "publishing…" })
             }
@@ -407,11 +407,13 @@ mod tests {
         let code = *b"12345678";
         assert_eq!(Shown::Code(code, false, None).line(), "Room code: 1234 5678 · publishing…");
         assert_eq!(Shown::Code(code, true, None).line(), "Room code: 1234 5678 · waiting for the other player");
-        assert_eq!(Shown::Code(code, true, Some(30)).line(), "Room code: 1234 5678 · 30 s · waiting for the other player");
-        assert_eq!(Shown::Code(code, false, Some(1)).line(), "Room code: 1234 5678 · 1 s · publishing…");
+        assert_eq!(Shown::Code(code, true, Some(30)).line(), "Room code: 1234 5678 · 0:30 · waiting for the other player");
+        assert_eq!(Shown::Code(code, true, Some(300)).line(), "Room code: 1234 5678 · 5:00 · waiting for the other player", "R663: minutes and seconds");
+        assert_eq!(Shown::Code(code, true, Some(61)).line(), "Room code: 1234 5678 · 1:01 · waiting for the other player");
+        assert_eq!(Shown::Code(code, false, Some(1)).line(), "Room code: 1234 5678 · 0:01 · publishing…");
         assert_eq!(Shown::Refreshing.line(), "Refreshing code…");
         // The longest line fits the 96-byte value the frame copies.
-        assert!(Shown::Code(code, true, Some(255)).line().len() < 96);
+        assert!(Shown::Code(code, true, Some(u16::MAX)).line().len() < 96);
         for shown in [Shown::Code(code, false, Some(7)), Shown::Code(code, true, Some(7)), Shown::Refreshing] {
             assert!(!shown.fixed().bytes().any(|byte| byte.is_ascii_digit()), "{}", shown.fixed());
         }
@@ -422,7 +424,8 @@ mod tests {
         let code = *b"00012345";
         assert!(Shown::of(Display::Current(code, 30)) == Shown::Code(code, true, Some(30)));
         assert!(Shown::of(Display::Current(code, 1)) == Shown::Code(code, true, Some(1)));
-        assert!(Shown::of(Display::Current(code, 4_000)) == Shown::Code(code, true, Some(255)), "capped, not wrapped");
+        assert!(Shown::of(Display::Current(code, 300)) == Shown::Code(code, true, Some(300)), "R663: a five-minute code keeps its seconds");
+        assert!(Shown::of(Display::Current(code, 70_000)) == Shown::Code(code, true, Some(u16::MAX)), "capped, not wrapped");
         assert!(Shown::of(Display::Refreshing) == Shown::Refreshing);
         assert!(Shown::of(Display::Inactive) == Shown::Refreshing, "no room: no digits");
         // The status line changes every second; the text that may reach events.log does not.
@@ -593,7 +596,7 @@ mod tests {
         taps.begin(false, 3);
         taps.progress(State::Punching);
         taps.tally(Tally::new(u32::MAX, u32::MAX, u32::MAX, true, true, u32::MAX));
-        taps.shown(Shown::Code(*b"99999999", true, Some(u8::MAX)));
+        taps.shown(Shown::Code(*b"99999999", true, Some(u16::MAX)));
         assert!(text(&taps, u64::MAX).len() <= MAX_PAYLOAD);
         taps.connected(u64::MAX);
         taps.ended(End::DhtUnreachable);

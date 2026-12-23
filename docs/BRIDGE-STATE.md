@@ -232,8 +232,8 @@ Keys:
 - `p2p.code`: a host: `present` while its eight digits are on screen, else
   `absent` (refreshing, ended, connected). A guest: `present` while it holds
   its typed code.
-- `p2p.code_s`: a host's whole seconds left before its code changes (30 to
-  1), or `none` when no code is on screen. A count only.
+- `p2p.code_s`: a host's whole seconds left before its code changes (from the
+  adapter's display time down to 1), or `none` when no code is on screen. A count only.
 - `p2p.acks`, `p2p.published`: the adapter's own figures for the current
   code's main record: acknowledged announces (refreshes included) and nodes
   holding a fresh acknowledgement. `p2p.held`: traversal sends the adapter's
