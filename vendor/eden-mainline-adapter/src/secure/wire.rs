@@ -4,7 +4,11 @@ pub type Packet = [u8; PACKET_LEN];
 pub(super) type Nonce = [u8; 16];
 pub(super) type Cookie = [u8; 16];
 
-pub(super) const MAGIC: &[u8; 5] = b"EDP3\x03";
+pub(super) type RoomTag = [u8; 16];
+
+pub(super) const MAGIC: &[u8; 5] = b"EDP3\x04";
+// Revision four changes routing controls only. Keep the v3 PAKE transcript.
+const AUTH_DOMAIN: &[u8; 5] = b"EDP3\x03";
 pub(super) const CAPABILITIES: u32 = 0;
 const BODY: usize = 71;
 pub(super) const CURRENT: u8 = 0;
@@ -63,7 +67,7 @@ impl Context {
 
     pub fn aad(self, host_main_id: &[u8; 20]) -> [u8; 90] {
         let mut out = [0; 90];
-        out[..5].copy_from_slice(MAGIC);
+        out[..5].copy_from_slice(AUTH_DOMAIN);
         out[5] = self.slot;
         out[6..10].copy_from_slice(&self.guest_offer.to_be_bytes());
         out[10..14].copy_from_slice(&self.host_offer.to_be_bytes());
@@ -78,12 +82,14 @@ impl Context {
 
 #[cfg(test)]
 #[test]
-fn revision_three_context_has_canonical_layout() {
+fn revision_four_context_has_canonical_layout() {
     let mut context = Context::fresh(3, [9; 16]);
     context.slot = PREVIOUS;
     context.guest_offer = 0x0000_0200; // Unrecognized offer remains in the transcript.
-    let hello = context.packet(Message::Hello, &[]);
-    assert_eq!(&hello[..6], b"EDP3\x03\x01");
+    let tag = [8; 16];
+    let hello = context.packet(Message::Hello, &tag);
+    assert_eq!(&hello[..6], b"EDP3\x04\x01");
+    assert_eq!(&hello[71..87], &tag);
     assert_eq!(&hello[62..71], &[1, 0, 0, 2, 0, 0, 0, 0, 0]);
     assert!(Frame::parse(&hello).is_some());
     let mut padded = hello;
@@ -94,7 +100,7 @@ fn revision_three_context_has_canonical_layout() {
     padded[64] ^= 8;
     let tampered = Frame::parse(&padded).unwrap().context;
     assert_ne!(aad, tampered.aad(&[10; 20]));
-    let mut ready = Context::fresh(3, [0; 16]).packet(Message::Ready, &[]);
+    let mut ready = Context::fresh(3, [0; 16]).packet(Message::Ready, &tag);
     assert!(Frame::parse(&ready).is_some());
     ready[62] = PREVIOUS;
     assert!(Frame::parse(&ready).is_none());
@@ -112,13 +118,13 @@ impl<'a> Frame<'a> {
             return None;
         }
         let (kind, body_len) = match input[5] {
-            1 => (Message::Hello, 0),
-            2 => (Message::Challenge, 0),
+            1 => (Message::Hello, 16),
+            2 => (Message::Challenge, 16),
             3 => (Message::GuestShare, 65),
             4 => (Message::HostShare, 65),
             5 => (Message::GuestConfirm, 32),
             6 => (Message::HostConfirm, 32),
-            7 => (Message::Ready, 0),
+            7 => (Message::Ready, 16),
             _ => return None,
         };
         if input[62] > PREVIOUS

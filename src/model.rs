@@ -50,7 +50,7 @@ impl std::fmt::Display for Occupancy {
     }
 }
 
-pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str, RoomSeats), PrivateHost(u16), PrivateJoin(SocketAddrV4), OfficialJoin(crate::relay::official::Choice, &'a str), SignIn { file: bool }, /** Create a room by code (adapter host, EDP3 revision 3). */ CodeHost, /** Join a room by its typed code (adapter guest). */ CodeJoin(&'a str), Leave }
+pub enum Command<'a> { Join(SocketAddrV4, &'a str), Host(u16, &'a str, RoomSeats), PrivateHost(u16), PrivateJoin(SocketAddrV4), OfficialJoin(crate::relay::official::Choice, &'a str), SignIn { file: bool }, /** Create a room by code (adapter host, EDP3). */ CodeHost, /** Join a room by its typed code (adapter guest). */ CodeJoin(&'a str), Leave }
 
 pub fn command(text: &str) -> Option<Command<'_>> {
     let text = text.strip_suffix('\n').unwrap_or(text);

@@ -1,5 +1,5 @@
-//! A room by code on the room worker: the adapter's SecureRendezvous (R636: DHT discovery, EDP3
-//! revision 3, SPAKE2 with mutual confirmation, the rotating 30 s code, its mark queue and room
+//! A room by code on the room worker: the adapter's SecureRendezvous (R636: DHT discovery, EDP3,
+//! its revision set by the adapter, SPAKE2 with mutual confirmation, the rotating 30 s code, its mark queue and room
 //! password exporter) on the room socket it shares with the room transport afterwards. This
 //! file is SSC's only contact with the adapter's API. Reached only inside a Local Wireless visit
 //! in Eden mode; every datagram in or out passes the same visit check as the room transport. No

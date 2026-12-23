@@ -15,7 +15,7 @@ fn duplicate_share_budget_does_not_spend_confirmation_or_reopen_room() {
     let host_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, u16::MAX);
     let guest_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, u16::MAX - 1);
     let mut host = Host::new(0, &mut entropy).unwrap();
-    let mut guest = Guest::new(host_addr, keys.epoch(), 0, &mut entropy).unwrap();
+    let mut guest = Guest::new(host_addr, &keys, 0, &mut entropy).unwrap();
     let hello = *guest.outbound(0).unwrap();
     let challenge = host
         .receive(guest_addr, &hello, &keys, 1, &mut entropy)

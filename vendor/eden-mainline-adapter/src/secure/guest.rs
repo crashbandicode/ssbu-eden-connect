@@ -47,26 +47,26 @@ impl Guest {
     #[inline(never)]
     pub fn new(
         peer: SocketAddrV4,
-        epoch: u64,
+        keys: &EpochSecret,
         now_ms: u64,
         entropy: &mut impl Entropy,
     ) -> Result<Self, HandshakeError> {
-        Self::for_slot(peer, epoch, super::wire::CURRENT, now_ms, entropy)
+        Self::for_slot(peer, keys, super::wire::CURRENT, now_ms, entropy)
     }
 
     pub(super) fn for_slot(
         peer: SocketAddrV4,
-        epoch: u64,
+        keys: &EpochSecret,
         slot: u8,
         now_ms: u64,
         entropy: &mut impl Entropy,
     ) -> Result<Self, HandshakeError> {
-        let mut context = Context::fresh(epoch, nonce(entropy)?);
+        let mut context = Context::fresh(keys.epoch(), nonce(entropy)?);
         context.slot = slot;
         Ok(Self {
             peer,
             context,
-            outbound: context.packet(Message::Hello, &[]),
+            outbound: context.packet(Message::Hello, &keys.room_tag()),
             step: Step::Challenge,
             admitted: None,
             until: now_ms.saturating_add(CONFIRM_MS),
@@ -98,7 +98,7 @@ impl Guest {
         if !self.sent_any || self.expired(now) || !self.waiting_for_challenge()
             || peer == self.peer
             || frame.kind != Message::Challenge || !self.matches_hello(frame.context)
-            || keys.epoch() != frame.context.epoch
+            || keys.epoch() != frame.context.epoch || frame.body != keys.room_tag()
         {
             return Ok(None);
         }
@@ -262,6 +262,9 @@ impl Guest {
             return Ok(());
         }
         if matches!(self.step, Step::Challenge) && frame.kind == Message::Challenge {
+            if frame.body != keys.room_tag() {
+                return Ok(());
+            }
             let (share, state) = start_guest(keys, frame.context, entropy)?;
             self.context = frame.context;
             self.prepare(
@@ -318,13 +321,18 @@ impl Guest {
 mod tests {
     use super::*;
 
+    fn fixture_keys() -> EpochSecret {
+        let code = super::super::RoomCode::parse([b'1'; 8]).unwrap();
+        super::super::Workspace::allocate().unwrap().derive(&code, 10).unwrap()
+    }
+
     #[test]
     fn advanced_final_hello_is_not_spent_on_backpressure() {
         let mut entropy = |bytes: &mut [u8]| {
             bytes.fill(3);
             Ok(())
         };
-        let mut guest = Guest::new(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1), 10, 0, &mut entropy).unwrap();
+        let mut guest = Guest::new(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1), &fixture_keys(), 0, &mut entropy).unwrap();
         let mut sent = Vec::new();
         for now in [0, 150, 450, 1_050, 2_250] {
             assert!(matches!(guest.transmit(now, |packet| {
@@ -355,7 +363,7 @@ mod tests {
             bytes.fill(3);
             Ok(())
         };
-        let mut guest = Guest::new(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1), 10, 0, &mut entropy).unwrap();
+        let mut guest = Guest::new(SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1), &fixture_keys(), 0, &mut entropy).unwrap();
         assert!(matches!(guest.transmit(0, |_| Err(io::ErrorKind::InvalidInput.into())),
                          Some(ProbeSend::Refused)));
         assert_eq!(guest.sends, 1);

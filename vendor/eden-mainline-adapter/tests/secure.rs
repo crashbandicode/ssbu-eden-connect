@@ -30,7 +30,7 @@ fn both_confirmations_required() {
     let mut crypto = deterministic();
     let key = keys(&mut Workspace::allocate().unwrap(), b'2', 24);
     let mut host = Host::new(0, &mut crypto).unwrap();
-    let mut guest = Guest::new(addr(1), 24, 0, &mut crypto).unwrap();
+    let mut guest = Guest::new(addr(1), &key, 0, &mut crypto).unwrap();
     let hello = *guest.outbound(0).unwrap();
     let challenge = host
         .receive(addr(2), &hello, &key, 0, &mut crypto)
@@ -98,7 +98,7 @@ fn wrong_code_context_and_replay_fail() {
     let wrong_keys = keys(&mut arena, b'4', 99);
     let next_keys = keys(&mut arena, b'3', 100);
     let mut host = Host::new(0, &mut crypto).unwrap();
-    let mut guest = Guest::new(addr(1), 99, 0, &mut crypto).unwrap();
+    let mut guest = Guest::new(addr(1), &host_keys, 0, &mut crypto).unwrap();
     let hello = *guest.outbound(0).unwrap();
     assert!(host
         .receive(addr(2), &hello, &next_keys, 0, &mut crypto)
@@ -111,23 +111,28 @@ fn wrong_code_context_and_replay_fail() {
     let mut modified = response;
     modified[30] ^= 1;
     guest
-        .receive(addr(1), &modified, &wrong_keys, 0, &mut crypto)
+        .receive(addr(1), &modified, &host_keys, 0, &mut crypto)
         .unwrap();
     let foreign_share = *guest.outbound(0).unwrap();
     assert!(host
         .receive(addr(2), &foreign_share, &host_keys, 0, &mut crypto)
         .unwrap()
         .is_none());
-    let mut guest = Guest::new(addr(1), 99, 10, &mut crypto).unwrap();
-    guest
-        .receive(addr(1), &response, &wrong_keys, 10, &mut crypto)
-        .unwrap();
-    let restarted = *guest.outbound(10).unwrap();
-    assert_ne!(restarted, foreign_share);
-    let challenge = host
+    let mut guest = Guest::new(addr(1), &wrong_keys, 10, &mut crypto).unwrap();
+    let foreign_hello = *guest.outbound(10).unwrap();
+    assert!(host
+        .receive(addr(2), &foreign_hello, &host_keys, 10, &mut crypto)
+        .unwrap()
+        .is_none());
+    // A matching routing tag still does not authenticate the peer.
+    const ROOM_TAG: std::ops::Range<usize> = 71..87;
+    let mut restarted = foreign_hello;
+    restarted[ROOM_TAG].copy_from_slice(&hello[ROOM_TAG]);
+    let mut challenge = host
         .receive(addr(2), &restarted, &host_keys, 10, &mut crypto)
         .unwrap()
         .unwrap();
+    challenge[ROOM_TAG].copy_from_slice(&foreign_hello[ROOM_TAG]);
     guest
         .receive(addr(1), &challenge, &wrong_keys, 10, &mut crypto)
         .unwrap();
@@ -156,7 +161,7 @@ fn stale_endpoints_cannot_admit() {
     let mut crypto = deterministic();
     let key = keys(&mut Workspace::allocate().unwrap(), b'5', 24);
     let mut host = Host::new(0, &mut crypto).unwrap();
-    let mut guest = Guest::new(addr(1), 24, 0, &mut crypto).unwrap();
+    let mut guest = Guest::new(addr(1), &key, 0, &mut crypto).unwrap();
     let hello = *guest.outbound(0).unwrap();
     let challenge = host
         .receive(addr(2), &hello, &key, 0, &mut crypto)

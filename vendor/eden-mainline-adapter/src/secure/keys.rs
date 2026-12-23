@@ -4,7 +4,9 @@ use blake2::{
     Blake2bMac,
 };
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
+
+use super::wire::RoomTag;
 use std::io;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -124,7 +126,12 @@ impl Workspace {
             .hash_password_into_with_memory(&code.digits()[..], &salt, &mut root[..], &mut self.0);
         self.0.iter_mut().for_each(Zeroize::zeroize);
         result.map_err(|_| io::ErrorKind::InvalidData)?;
-        Ok(EpochSecret { epoch, root })
+        let mut keys = EpochSecret { epoch, root, room_tag: [0; 16] };
+        let mut digest = Sha256::new();
+        Digest::update(&mut digest, b"EDEN-SSC-P2P-v3 room route v1");
+        Digest::update(&mut digest, keys.main_id(Side::Host));
+        keys.room_tag.copy_from_slice(&digest.finalize()[..16]);
+        Ok(keys)
     }
 }
 
@@ -144,11 +151,17 @@ pub enum Side {
 pub struct EpochSecret {
     pub(super) epoch: u64,
     root: Zeroizing<[u8; 32]>,
+    room_tag: RoomTag,
 }
 
 impl EpochSecret {
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// A routing hint computable from the shared public discovery ID.
+    pub(super) fn room_tag(&self) -> RoomTag {
+        self.room_tag
     }
 
     // The original v3 transcript uses the legacy host-normal bytes in
@@ -180,6 +193,7 @@ impl EpochSecret {
 
     pub(super) fn clear(&mut self) {
         self.root.zeroize();
+        self.room_tag.zeroize();
     }
 
     pub(super) fn password_material(&self) -> Zeroizing<[u8; 64]> {
@@ -248,6 +262,12 @@ mod tests {
         let mut workspace = Workspace::allocate().unwrap();
         let first = workspace.derive(&code, 100).unwrap();
         let second = workspace.derive(&code, 101).unwrap();
+        // Independent libargon2 + HKDF-SHA256 fixture for the revision 4 label.
+        assert!(first.room_tag() == [
+            0x56, 0x24, 0xa1, 0xd3, 0xaf, 0x07, 0xa2, 0x36,
+            0x7f, 0xbc, 0x6a, 0xe2, 0x10, 0x39, 0xe5, 0x17,
+        ]);
+        assert_ne!(first.room_tag(), second.room_tag());
         assert_ne!(first.main_id(Side::Host), second.main_id(Side::Host));
         assert_eq!(first.main_id(Side::Host), first.main_id(Side::Guest));
         assert_eq!(first.symmetric_id(Side::Host), first.symmetric_id(Side::Guest));

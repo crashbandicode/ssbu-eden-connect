@@ -244,7 +244,13 @@ impl Host {
         };
         match frame.kind {
             Message::Hello => {
-                let Some(invite) = invites[usize::from(frame.context.slot)] else {
+                // The guest cannot know that the host rotated after the code
+                // was copied. CURRENT may name either live invite by exact tag.
+                // PREVIOUS can name only the grace invite. Keep the wire slot
+                // unchanged and bind the cookie to the one matching serial.
+                let Some(invite) = invites.into_iter().skip(usize::from(frame.context.slot))
+                    .flatten().find(|invite| frame.body == invite.keys.room_tag())
+                else {
                     return Ok(None);
                 };
                 if self.hello_credit < HELLO_INTERVAL_MS {
@@ -257,7 +263,7 @@ impl Host {
                 context.cookie = cookie(
                     &self.cookie_key, source, context, invite.serial, now / COOKIE_SLOT_MS,
                 );
-                Ok(Some(context.packet(Message::Challenge, &[])))
+                Ok(Some(context.packet(Message::Challenge, &invite.keys.room_tag())))
             }
             Message::GuestShare => self.share(id, frame.body, invites, now, entropy),
             Message::GuestConfirm => self.finish(id, frame.body, invites, now, clock),

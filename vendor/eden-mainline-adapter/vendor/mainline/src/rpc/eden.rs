@@ -145,14 +145,14 @@ pub const EDEN_V3_PACKET_LEN: usize = 136;
 
 pub(super) fn outbound_room_shape(bytes: &[u8]) -> bool {
     edp2_shape(bytes)
-        || matches!(bytes, [b'E', b'D', b'P', b'3', 3, 1..=7, ..]
+        || matches!(bytes, [b'E', b'D', b'P', b'3', 4, 1..=7, ..]
             if bytes.len() == EDEN_V3_PACKET_LEN)
 }
 
 pub(super) fn room_packet_shape(bytes: &[u8]) -> bool {
     outbound_room_shape(bytes)
         || matches!(bytes, [b'E', b'D', b'P', b'3', 1, 1..=7, ..] if bytes.len() == 128)
-        || matches!(bytes, [b'E', b'D', b'P', b'3', 2, 1..=7, ..]
+        || matches!(bytes, [b'E', b'D', b'P', b'3', 2 | 3, 1..=7, ..]
             if bytes.len() == EDEN_V3_PACKET_LEN)
 }
 
@@ -165,14 +165,14 @@ pub(super) fn discovery_shape(bytes: &[u8]) -> bool {
 #[test]
 fn r635_wire_and_discovery() {
     let mut data = [0u8; EDEN_V3_PACKET_LEN];
-    data[..5].copy_from_slice(b"EDP3\x03");
+    data[..5].copy_from_slice(b"EDP3\x04");
     for kind in 1..=7 {
         data[5] = kind;
         assert!(room_packet_shape(&data) && outbound_room_shape(&data));
         assert_eq!(discovery_shape(&data), matches!(kind, 1 | 7));
     }
     assert!(!room_packet_shape(&data[..128]));
-    for (rev, len) in [(1, 128), (2, EDEN_V3_PACKET_LEN)] {
+    for (rev, len) in [(1, 128), (2, EDEN_V3_PACKET_LEN), (3, EDEN_V3_PACKET_LEN)] {
         data[4] = rev;
         assert!(room_packet_shape(&data[..len]));
         assert!(!outbound_room_shape(&data[..len]));

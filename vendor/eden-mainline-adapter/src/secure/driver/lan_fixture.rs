@@ -105,7 +105,7 @@ impl DatagramSocket for LanSocket {
                     (wrong_subnet, packet),
                     (public_source, packet),
                     (wrong_port, packet),
-                    (source, unrelated.packet(Message::Challenge, &[])),
+                    (source, unrelated.packet(Message::Challenge, frame.body)),
                 ]);
             }
             if self.split_source && wire.route_solicit && frame.kind == Message::Challenge {
