@@ -312,17 +312,17 @@ impl EdenRpc {
     /// Advance eligible traversal work after draining replies. A startup main
     /// visit learned from a real reply can overtake once per destination window.
     /// Everything else uses first-round priority and FIFO within each class.
-    pub fn advance_traversals(&mut self, main: Option<Id>, paused: &[Id]) {
-        self.dispatch_visits(main, paused, false);
+    pub fn advance_traversals(&mut self, main: Option<Id>, paused: &[Id], secondary: &[Id]) {
+        self.dispatch_visits(main, paused, secondary, false);
     }
 
     /// Dispatch only the preview's preferred visit per destination IP,
     /// sharing the main traversal's rolling overtake and wire limits.
     pub fn advance_preview(&mut self, target: Id) {
-        self.dispatch_visits(Some(target), &[], true);
+        self.dispatch_visits(Some(target), &[], &[], true);
     }
 
-    fn dispatch_visits(&mut self, main: Option<Id>, paused: &[Id], preview: bool) {
+    fn dispatch_visits(&mut self, main: Option<Id>, paused: &[Id], secondary: &[Id], preview: bool) {
         let socket = &mut self.rpc.socket;
         let queries = &mut self.rpc.iterative_queries;
         let now = Instant::now();
@@ -348,7 +348,9 @@ impl EdenRpc {
         let preferred = |visit: &super::iterative_query::EdenVisit| {
             priority.get(visit.address.ip()) == Some(&visit.order)
         };
-        waiting.sort_unstable_by_key(|(_, visit)| (!preferred(visit), !visit.first_round, visit.order));
+        waiting.sort_unstable_by_key(|(target, visit)| {
+            (!preferred(visit), secondary.contains(target), !visit.first_round, visit.order)
+        });
         let mut blocked = HashSet::new();
         for (target, visit) in waiting {
             if preview && !preferred(&visit) { continue; }

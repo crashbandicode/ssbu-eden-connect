@@ -206,7 +206,7 @@ fn matrix_row(filters: [Filter; 2], order: [u8; 2]) {
             room.observe(&RendezvousEvent {
                 address: Some(external(issuer, 9_000)), observed: Some(value),
                 ..RendezvousEvent::default()
-            }).unwrap();
+            }, 0).unwrap();
         }
         assert_eq!(room.symmetric, filters[i] == Filter::Symmetric);
     }

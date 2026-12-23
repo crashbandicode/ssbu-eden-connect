@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 const HOST_A: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 12, 10), HOST_LAN_PORT);
 const HOST_B: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 12, 11), HOST_LAN_PORT);
 const GUEST: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(192, 168, 12, 12), GUEST_LAN_PORT);
+const DIRECTED: Ipv4Addr = Ipv4Addr::new(192, 168, 12, 255);
 const UTC: u64 = 37_800;
 
 type Ingress = (SocketAddrV4, super::super::Packet);
@@ -12,6 +13,9 @@ type Ingress = (SocketAddrV4, super::super::Packet);
 #[derive(Debug, Default)]
 struct Wire {
     inbox: [VecDeque<Ingress>; 2],
+    directed_ready: usize,
+    limited_ready: usize,
+    block_broadcast: bool,
     wrong_confirm_delivered: bool,
     deferred_confirm: Option<Ingress>,
 }
@@ -35,11 +39,18 @@ impl DatagramSocket for LanSocket {
         let Some(frame) = Frame::parse(bytes) else { return Ok(()); };
         let packet: super::super::Packet = bytes.try_into().unwrap();
         let mut wire = self.wire.lock().unwrap();
+        if !self.guest && frame.kind == Message::Ready {
+            wire.directed_ready += usize::from(*to.ip() == DIRECTED);
+            wire.limited_ready += usize::from(to.ip().is_broadcast());
+        }
+        if wire.block_broadcast && *to.ip() == DIRECTED {
+            return Ok(());
+        }
         if self.guest {
             if to == HOST_A || to == HOST_B {
                 wire.inbox[0].push_back((GUEST, packet));
             }
-        } else if (to == GUEST || to.ip().is_broadcast()) && to.port() == GUEST.port() {
+        } else if (to == GUEST || *to.ip() == DIRECTED) && to.port() == GUEST.port() {
             let source = if self.split_source && frame.kind != Message::Ready { HOST_B } else { HOST_A };
             let wrong_port = SocketAddrV4::new(*HOST_B.ip(), HOST_B.port() + 1);
             if self.split_source && frame.kind == Message::Challenge {
@@ -78,15 +89,17 @@ impl DatagramSocket for LanSocket {
     }
 }
 
-fn row(split_source: bool) {
-    let wire = Arc::new(Mutex::new(Wire::default()));
+fn entropy() -> impl Entropy {
     let mut next = 0u8;
-    let mut entropy = |out: &mut [u8]| {
+    move |out: &mut [u8]| {
         next = next.wrapping_add(1);
         out.fill(next);
         Ok(())
-    };
-    let [mut host, mut guest] = [Side::Host, Side::Guest].map(|side| {
+    }
+}
+
+fn pair(wire: &Arc<Mutex<Wire>>, split_source: bool, entropy: &mut impl Entropy) -> [Box<SecureRendezvous>; 2] {
+    [Side::Host, Side::Guest].map(|side| {
         let guest = matches!(side, Side::Guest);
         let socket = LanSocket { wire: wire.clone(), guest, split_source };
         let dht = Rendezvous::with_lan(socket, &[]).unwrap();
@@ -97,8 +110,14 @@ fn row(split_source: bool) {
             if guest { *GUEST.ip() } else { *HOST_A.ip() },
             Ipv4Addr::new(255, 255, 255, 0),
         );
-        SecureRendezvous::new_timed(dht, side, code, lan, UTC, clock, &mut entropy).unwrap()
-    });
+        SecureRendezvous::new_timed(dht, side, code, lan, UTC, clock, entropy).unwrap()
+    })
+}
+
+fn row(split_source: bool) {
+    let wire = Arc::new(Mutex::new(Wire::default()));
+    let mut entropy = entropy();
+    let [mut host, mut guest] = pair(&wire, split_source, &mut entropy);
     host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
     host.tick(UTC, 0, &mut entropy).unwrap();
     let mut checked_provisional = false;
@@ -133,6 +152,9 @@ fn row(split_source: bool) {
         "split_source={split_source} ready_ms={:?} hello_ms={:?} challenge_ms={:?} confirmed_ms={:?}",
         at(mark::READY_RECEIVED), at(mark::HELLO_SENT), at(mark::CHALLENGE_RECEIVED), at(mark::CONFIRMED)
     );
+    let ready = wire.lock().unwrap();
+    assert_eq!((ready.directed_ready, ready.limited_ready), (1, 0));
+    drop(ready);
     assert!(at(mark::CONFIRMED).is_some_and(|ms| ms < 1_000), "no timely confirmed route");
     assert_eq!(checked_provisional, split_source);
     let guest = guest.take_handoff().unwrap().authenticated;
@@ -145,4 +167,87 @@ fn row(split_source: bool) {
 fn ready_and_challenge_from_different_lan_addresses() {
     row(false);
     row(true);
+}
+
+fn observation(guest: &mut SecureRendezvous, egress: Ipv4Addr, issuer: u8, now: u64) {
+    guest.observe(&RendezvousEvent {
+        observed: Some(SocketAddrV4::new(egress, GUEST.port())),
+        address: Some(SocketAddrV4::new(Ipv4Addr::new(51, 22, 1, issuer), GUEST.port())),
+        ..RendezvousEvent::default()
+    }, now).unwrap();
+}
+
+fn values(guest: &mut SecureRendezvous, indexes: &[usize], generation: u64, egress: Ipv4Addr, now: u64) {
+    let address = u32::from(*HOST_A.ip());
+    let mask = guest.current.lan_masks(Side::Host);
+    let plain = [(address >> 16) as u16, address as u16, HOST_A.port()];
+    for &index in indexes {
+        let encoded = plain[index] ^ mask[index];
+        assert_ne!(encoded, 0);
+        guest.offer_values(RendezvousEvent {
+            generation,
+            target: Some(guest.routes.peer_lan[index].into()),
+            values: vec![SocketAddrV4::new(egress, encoded)],
+            ..RendezvousEvent::default()
+        }, now);
+    }
+}
+
+#[test]
+fn early_lan_words_join_without_waiting_for_our_close_ack() {
+    let wire = Arc::new(Mutex::new(Wire { block_broadcast: true, ..Wire::default() }));
+    let mut entropy = entropy();
+    let [mut host, mut guest] = pair(&wire, false, &mut entropy);
+    let a = Ipv4Addr::new(23, 1, 1, 1);
+    let b = Ipv4Addr::new(23, 1, 1, 2);
+    let generation = guest.generation;
+    host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
+    host.tick(UTC, 0, &mut entropy).unwrap();
+    values(&mut guest, &[0, 1], generation, a, 200);
+    values(&mut guest, &[2], generation, b, 210);
+    values(&mut guest, &[2], generation + 99, a, 220);
+    observation(&mut guest, a, 1, 300);
+    assert!(guest.queued.is_empty());
+    values(&mut guest, &[2], generation, a, 400);
+    assert!(guest.queued.is_empty());
+    observation(&mut guest, a, 1, 410);
+    assert!(guest.queued.is_empty());
+    observation(&mut guest, a, 2, 500);
+
+    for now in (501..JOIN_WINDOW_MS).step_by(10) {
+        guest.tick(UTC, now, &mut entropy).unwrap();
+        host.tick(UTC, now, &mut entropy).unwrap();
+        if guest.progress().handoff_ready { break; }
+    }
+    let marks: Vec<_> = std::iter::from_fn(|| guest.next_mark()).collect();
+    let at = |kind| marks.iter().find(|step| step.step == kind).map(|step| step.elapsed_ms);
+    eprintln!("early_words hello_ms={:?} confirmed_ms={:?} published_ms={:?}",
+        at(mark::HELLO_SENT), at(mark::CONFIRMED), at(mark::PUBLISHED));
+    assert_eq!(at(mark::PUBLISHED), None);
+    assert!(at(mark::CONFIRMED).is_some_and(|ms| ms < 700));
+    assert_eq!(guest.take_handoff().unwrap().authenticated.peer, HOST_A);
+}
+
+#[test]
+fn early_lan_words_expire_and_do_not_mix_sources_or_survive_egress_change() {
+    let wire = Arc::new(Mutex::new(Wire::default()));
+    let [_, mut guest] = pair(&wire, false, &mut entropy());
+    let a = Ipv4Addr::new(23, 1, 1, 1);
+    let b = Ipv4Addr::new(23, 1, 1, 2);
+    let generation = guest.generation;
+    values(&mut guest, &[0], generation, a, 100);
+    values(&mut guest, &[1], generation, b, 105);
+    values(&mut guest, &[2], generation, b, 110);
+    observation(&mut guest, a, 1, 120);
+    observation(&mut guest, a, 2, 130);
+    assert!(guest.queued.is_empty());
+    values(&mut guest, &[1, 2], generation, a, 100 + HINT_TTL_MS);
+    assert!(guest.queued.is_empty());
+    values(&mut guest, &[0], generation, a, 101 + HINT_TTL_MS);
+    assert_eq!(guest.queued.len(), 1);
+    observation(&mut guest, b, 1, 102 + HINT_TTL_MS);
+    observation(&mut guest, b, 2, 103 + HINT_TTL_MS);
+    guest.queued.clear();
+    values(&mut guest, &[0], generation, b, 104 + HINT_TTL_MS);
+    assert!(guest.queued.is_empty());
 }

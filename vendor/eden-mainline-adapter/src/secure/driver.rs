@@ -19,6 +19,9 @@ use crate::{
     Rendezvous, RendezvousEvent, RendezvousStats,
 };
 
+mod lan_words;
+use lan_words::LanWords;
+
 const CANDIDATES: usize = 4;
 const QUEUED_HINTS: usize = 16;
 const MAX_READY_SENDS: u8 = 6;
@@ -57,6 +60,10 @@ impl LanConfig {
             && host != 0
             && host != !mask)
             .then_some(Self { own, mask })
+    }
+
+    fn broadcast(self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.own) | !self.mask)
     }
 
     fn permits(self, ip: Ipv4Addr) -> bool {
@@ -102,7 +109,7 @@ struct Routes {
     peer: [u8; 20],
     peer_symmetric: [u8; 20],
     peer_lan: [[u8; 20]; 3],
-    lan_values: [Option<u16>; 3],
+    lan_values: Option<Box<LanWords>>,
 }
 
 impl Routes {
@@ -120,7 +127,7 @@ impl Routes {
             peer: keys.main_id(other),
             peer_symmetric: keys.symmetric_id(other),
             peer_lan: keys.lan_ids(other),
-            lan_values: [None; 3],
+            lan_values: None,
         }
     }
 }
@@ -538,20 +545,19 @@ impl SecureRendezvous {
         }
         while let Some(event) = self.dht.next_event() {
             let now = self.sample();
+            let had_peer = self.progress.peer_record_seen;
             match event.kind {
-                OBSERVED if self.advertised => self.observe(&event)?,
-                PEERS if self.advertised => {
-                    self.offer_values(event, now);
-                    if self.progress.peer_record_seen {
-                        self.marks.push(mark::PEER_SEEN, now);
-                    }
-                }
+                OBSERVED if self.advertised => self.observe(&event, now)?,
+                PEERS if self.advertised => self.offer_values(event, now),
                 RAW => {
                     if let Some(source) = event.address {
                         self.incoming(source, &event.bytes, epoch, now, entropy)?;
                     }
                 }
                 _ => {}
+            }
+            if !had_peer && self.progress.peer_record_seen {
+                self.marks.push(mark::PEER_SEEN, now);
             }
         }
         if !self.advertised {
@@ -575,8 +581,8 @@ impl SecureRendezvous {
             .checked_add(1)
             .ok_or(io::ErrorKind::InvalidData)?;
         self.routes = Routes::new(&self.current, self.side, self.symmetric);
-        // The adapter recognizes the last implied publication and first two lookups
-        // as foreground work. Optional LAN words follow these requests.
+        // The main publication and ordinary peer lookups keep their existing
+        // budgets. Current LAN words can start with them.
         let g = self.generation;
         let mut ok = self.dht.announce(self.routes.main, g, None);
         ok &= Self::register_peers(&mut self.dht, &self.routes, g);
@@ -608,11 +614,11 @@ impl SecureRendezvous {
         let mut ok = true;
         if !values.contains(&0) {
             for (id, port) in keys.lan_ids(side).into_iter().zip(values) {
-                ok &= dht.announce(id, generation, Some(port));
+                ok &= dht.0.register_lan_word(id.into(), generation, Some(port));
             }
         }
         for id in routes.peer_lan {
-            ok &= dht.lookup(id, generation);
+            ok &= dht.0.register_lan_word(id.into(), generation, None);
         }
         ok
     }
@@ -962,7 +968,7 @@ impl SecureRendezvous {
         Ok(())
     }
 
-    fn observe(&mut self, event: &RendezvousEvent) -> io::Result<()> {
+    fn observe(&mut self, event: &RendezvousEvent, now: u64) -> io::Result<()> {
         let (Some(observed), Some(issuer)) = (event.observed, event.address) else {
             return Ok(());
         };
@@ -972,6 +978,7 @@ impl SecureRendezvous {
             self.first_issuer = Some(issuer);
             return Ok(());
         };
+        let was_qualified = self.qualified_egress;
         let mut changed = false;
         if observed.ip() == first.ip() {
             if issuer != first_issuer {
@@ -994,6 +1001,14 @@ impl SecureRendezvous {
             }
         } else {
             self.changed_egress = Some((observed, issuer));
+        }
+        if self.qualified_egress && self.advertised {
+            let verified = *self.observed.expect("qualified observation").ip();
+            if !was_qualified {
+                self.replay_lan_words(verified, now);
+            } else if verified != *first.ip() {
+                self.clear_lan_words();
+            }
         }
         if !changed || !self.advertised {
             return Ok(());
@@ -1026,7 +1041,40 @@ impl SecureRendezvous {
         Ok(())
     }
 
+    fn clear_lan_words(&mut self) {
+        self.routes.lan_values = None;
+        if let Some(grace) = self.rotation.as_mut().and_then(|rotation| rotation.grace.as_mut()) {
+            grace.primary.routes.lan_values = None;
+        }
+    }
+
+    fn replay_lan_words(&mut self, verified: Ipv4Addr, now: u64) {
+        let Some(lan) = self.lan else { return; };
+        let other = self.other_side();
+        let replay = |routes: &mut Routes, keys: &EpochSecret| {
+            let words = routes.lan_values.as_mut()?;
+            words.keep_verified(verified);
+            words.endpoint(verified, lan, keys, other, now).map(|endpoint| (endpoint, keys.epoch()))
+        };
+        let current = replay(&mut self.routes, &self.current);
+        let grace = self.rotation.as_mut().and_then(|rotation| rotation.grace.as_mut())
+            .filter(|grace| now < grace.until)
+            .and_then(|grace| replay(&mut grace.primary.routes, &grace.primary.keys));
+        for (endpoint, epoch) in [current, grace].into_iter().flatten() {
+            self.progress.peer_record_seen = true;
+            self.offer(endpoint, epoch, now);
+        }
+    }
+
+    fn other_side(&self) -> Side {
+        match self.side {
+            Side::Host => Side::Guest,
+            Side::Guest => Side::Host,
+        }
+    }
+
     fn offer_values(&mut self, event: RendezvousEvent, now: u64) {
+        let other = self.other_side();
         let Some(target) = event.target.map(|id| *id.as_bytes()) else { return; };
         let selected = if event.generation == self.generation {
             Some((&mut self.routes, &self.current))
@@ -1062,20 +1110,14 @@ impl SecureRendezvous {
             }
         } else if let Some(index) = routes.peer_lan.iter().position(|id| *id == target) {
             let Some(lan) = self.lan else { return; };
-            let Some(egress) = self.observed.filter(|_| self.qualified_egress) else { return; };
-            let Some(value) = event.values.iter().find(|value| value.ip() == egress.ip() && value.port() != 0)
-            else { return; };
-            routes.lan_values[index] = Some(value.port());
-            let [Some(high), Some(low), Some(port)] = routes.lan_values else { return; };
-            let other = match self.side {
-                Side::Host => Side::Guest,
-                Side::Guest => Side::Host,
-            };
-            let mask = keys.lan_masks(other);
-            let ip = Ipv4Addr::from((u32::from(high ^ mask[0]) << 16) | u32::from(low ^ mask[1]));
-            if lan.permits(ip) {
+            let observed = self.observed.map(|address| *address.ip());
+            let words = routes.lan_values.get_or_insert_with(Box::default);
+            words.remember(index, &event.values, observed, self.qualified_egress, now);
+            if let Some(endpoint) = observed.filter(|_| self.qualified_egress)
+                .and_then(|egress| words.endpoint(egress, lan, keys, other, now))
+            {
                 self.progress.peer_record_seen = true;
-                self.offer(SocketAddrV4::new(ip, port ^ mask[2]), epoch, now);
+                self.offer(endpoint, epoch, now);
             }
         }
     }
@@ -1435,11 +1477,11 @@ impl SecureRendezvous {
         }
         if self.host.is_some() {
             self.send_ready(now);
-            if self.lan.is_some() && window.accepts(current) && now >= self.next_lan_ready {
+            if let Some(lan) = self.lan.filter(|_| window.accepts(current) && now >= self.next_lan_ready) {
                 self.next_lan_ready = now.saturating_add(READY_MS);
                 let hint = Context::fresh(current, [0; 16]).packet(Message::Ready, &[]);
                 let _ = self.dht.send_raw(
-                    SocketAddrV4::new(Ipv4Addr::BROADCAST, GUEST_LAN_PORT),
+                    SocketAddrV4::new(lan.broadcast(), GUEST_LAN_PORT),
                     &hint,
                 );
             }

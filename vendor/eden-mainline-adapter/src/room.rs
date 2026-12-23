@@ -88,6 +88,7 @@ struct Target {
     fast: Option<FastLookup>,
     ordinary: Option<OrdinaryLookup>,
     sustain_lookup: bool,
+    lan_word: bool,
     has_value: bool,
     usable_route: bool,
     requested: bool,
@@ -282,11 +283,15 @@ impl Room {
     }
 
     pub fn start(&mut self, id: Id, generation: u64, publish: Option<Option<u16>>) -> bool {
-        self.register(id, generation, publish, true)
+        self.register(id, generation, publish, true, false)
     }
 
     pub(crate) fn stage_publication(&mut self, id: Id, generation: u64) -> bool {
-        self.register(id, generation, Some(None), false)
+        self.register(id, generation, Some(None), false, false)
+    }
+
+    pub(crate) fn register_lan_word(&mut self, id: Id, generation: u64, port: Option<u16>) -> bool {
+        self.register(id, generation, port.map(Some), false, true)
     }
 
     // The host supplies the remaining interval from its display clock. Bank
@@ -346,6 +351,7 @@ impl Room {
 
     fn register(
         &mut self, id: Id, generation: u64, publish: Option<Option<u16>>, foreground: bool,
+        lan_word: bool,
     ) -> bool {
         if let Some(target) = self.targets.iter_mut().find(|t| t.id == id) {
             if target.generation != generation {
@@ -368,6 +374,7 @@ impl Room {
                 target.candidates.clear();
                 target.publish = target.publish.take().map(|state| Publication::new(state.port));
             }
+            target.lan_word = lan_word;
             if let Some(port) = publish {
                 if target.publish.as_ref().is_some_and(|state| state.port != port) {
                     target.candidates.clear();
@@ -398,7 +405,7 @@ impl Room {
             self.targets.push(Target {
                 id, generation, since: now, queried: now,
                 fast: publish.is_none().then(|| FastLookup::new(now)), ordinary: None,
-                sustain_lookup: false, has_value: false, usable_route: false,
+                sustain_lookup: false, lan_word, has_value: false, usable_route: false,
                 requested: true, traversed: false, publish: publish.map(Publication::new),
                 candidates: Vec::new(),
             });
@@ -422,10 +429,15 @@ impl Room {
 
     fn optional_targets(&self, main_index: usize) -> Vec<Id> {
         // The callers register the peer's normal and symmetric IDs first.
-        // Additional lookup-only IDs and all other publications are auxiliary.
+        // The current LAN words can follow the peer traversals. A prior
+        // invite's words remain auxiliary until the current one is published.
+        let generation = self.targets[main_index].generation;
         let mut peer_lookups = 0;
         self.targets.iter().enumerate().filter_map(|(index, target)| {
             if index == main_index { return None; }
+            if target.lan_word {
+                return (target.generation != generation).then_some(target.id);
+            }
             if target.publish.is_some() { return Some(target.id); }
             peer_lookups += 1;
             (peer_lookups > PEER_LOOKUP_COUNT).then_some(target.id)
@@ -437,8 +449,8 @@ impl Room {
         for target in &mut self.targets {
             if target.publish.is_none() {
                 let index = peer_index;
-                peer_index += 1;
-                let foreground = index < PEER_LOOKUP_COUNT;
+                peer_index += usize::from(!target.lan_word);
+                let foreground = !target.lan_word && index < PEER_LOOKUP_COUNT;
                 if foreground || target.sustain_lookup {
                     let ordinary = target.ordinary.get_or_insert_with(|| OrdinaryLookup {
                         next_send: now,
@@ -624,7 +636,12 @@ impl Room {
         if !urgent {
             self.dispatch_publications();
         }
-        self.rpc.advance_traversals(main, &paused);
+        let secondary = waiting.map_or_else(Vec::new, |index| {
+            let generation = self.targets[index].generation;
+            self.targets.iter().filter(|target| target.lan_word && target.generation == generation)
+                .map(|target| target.id).collect()
+        });
+        self.rpc.advance_traversals(main, &paused, &secondary);
     }
 
     // Spend at most one existing accelerated lookup credit per foreground
@@ -644,7 +661,7 @@ impl Room {
         }
         let id = target.id;
         let mut close = self.targets.iter()
-            .filter(|t| t.id != id && t.generation == target.generation && t.publish.is_none())
+            .filter(|t| t.id != id && t.generation == target.generation && t.publish.is_none() && !t.lan_word)
             .flat_map(|t| t.ranked(now).map(|(_, node)| node))
             .filter(|node| node.lookup_ready(now))
             .map(|node| (distance(id, node.id), node.address))
@@ -990,7 +1007,20 @@ impl Room {
                 }
                 if let Some(main_index) = main.filter(|index| *index != target_index) {
                     let main_target = &self.targets[main_index];
-                    if main_target.publish.as_ref().is_some_and(|main| !main.close_ack) {
+                    // Replies arrive in waves. Keep unsent early main credits for
+                    // closer tokens that may arrive on the very next poll.
+                    let early = main_target.publish.as_ref()
+                        .filter(|p| !p.settled())
+                        .map_or(0, |p| EARLY_PUBLISH_CREDITS.saturating_sub(p.early_spent));
+                    let main_reserve = SETTLED_PUBLISH_RESERVE + CREDIT * u32::from(early);
+                    if main_target.publish.as_ref().is_some_and(|main| !main.close_ack)
+                        && !(target.lan_word
+                            && target.generation == main_target.generation
+                            && publication.spent == 0
+                            && preview.is_none()
+                            && self.pending.len() < MAX_INFLIGHT - 1
+                            && self.credit >= main_reserve.max(self.preview_reserve) + CREDIT)
+                    {
                         continue;
                     }
                     // Keep credit for ranked main replicas whose send is still queued.
@@ -1655,7 +1685,94 @@ mod tests {
     }
 
     #[test]
-    fn optional_lan_work_starts_in_the_poll_that_matches_the_first_close_ack() {
+    fn live_lan_words_share_the_first_round_after_main_and_peer_queries() {
+        let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
+        let sent = DatagramQueue::default();
+        let mut room = Room::with_datagram(ContendedSocket {
+            receive: DatagramQueue::default(), sent: sent.clone(),
+            blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)), busy_ip: *seed.ip(),
+        }, &[seed], true).expect("fixture transport");
+        let [main, peer_a, peer_b, lan_lookup, old_lan] = [0, 1, 2, 3, 4].map(|label| Id::from([label; 20]));
+        assert!(room.start(main, 2, Some(None)));
+        // Interleave registrations to confirm the word cannot acquire either ordinary slot.
+        assert!(room.register_lan_word(lan_lookup, 2, None));
+        assert!(room.register_lan_word(old_lan, 1, None));
+        assert!(room.start(peer_a, 2, None));
+        assert!(room.start(peer_b, 2, None));
+        room.tick();
+        let initial: Vec<_> = sent.lock().unwrap().drain(..).collect();
+        for key in [main, peer_a, peer_b] {
+            let position = initial.iter().position(|(_, bytes)| sent_get(bytes, key)).unwrap();
+            let word = initial.iter().position(|(_, bytes)| sent_get(bytes, lan_lookup)).unwrap();
+            assert!(position < word);
+        }
+        assert!(!initial.iter().any(|(_, bytes)| sent_get(bytes, old_lan)));
+        assert!(!room.publication_close_acked(main, 2));
+        assert!(room.targets.iter().filter_map(|target| target.ordinary.as_ref())
+            .all(|ordinary| ordinary.foreground));
+        assert_eq!(room.targets.iter().filter(|target| target.ordinary.is_some()).count(), 2);
+    }
+
+    #[test]
+    fn lan_words_leave_room_for_late_close_tokens() {
+        let (mut room, _) = buffered_room();
+        let main = Id::from([0; 20]);
+        assert!(room.start(main, 1, Some(None)));
+        for label in 1..=3 {
+            assert!(room.register_lan_word(Id::from([label; 20]), 1, Some(label.into())));
+        }
+        let now = Instant::now();
+        for (index, target) in room.targets.iter_mut().enumerate() {
+            for extra in 1..=2 {
+                let label = (index as u8) * 2 + extra;
+                target.record(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, label), 2),
+                    Id::from([label + 20; 20]), Some(vec![1]), now, true);
+            }
+        }
+        room.publish();
+        for label in [9, 10] {
+            room.targets[0].record(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, label), 2),
+                Id::from([label; 20]), Some(vec![1]), now, true);
+        }
+        room.publish();
+        assert_eq!(room.targets[0].publish.as_ref().unwrap().spent, 4);
+        assert!(room.credit >= SETTLED_PUBLISH_RESERVE);
+    }
+
+    #[test]
+    fn early_lan_announces_only_use_spare_main_credit() {
+        let (mut room, _) = buffered_room();
+        let main = Id::from([0; 20]);
+        assert!(room.start(main, 1, Some(None)));
+        for label in 1..=3 {
+            assert!(room.register_lan_word(Id::from([label; 20]), 1, Some(label.into())));
+        }
+        let now = Instant::now();
+        for (index, target) in room.targets.iter_mut().enumerate() {
+            for extra in 1..=2 {
+                let label = (index as u8) * 2 + extra;
+                target.record(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, label), 2),
+                    Id::from([label; 20]), Some(vec![1]), now, true);
+            }
+        }
+        room.publish();
+        assert_eq!(room.pending.len(), 2);
+        room.last_credit = Instant::now() - CREDIT * 2;
+        room.publish();
+        assert_eq!(room.credit, SETTLED_PUBLISH_RESERVE + CREDIT * 2);
+        assert_eq!(room.targets[0].publish.as_ref().unwrap().spent, 2);
+        let counts: Vec<_> = room.targets[1..].iter().map(|target| target.publish.as_ref().unwrap().spent).collect();
+        assert_eq!(counts, [1, 1, 0]);
+        assert!(!room.publication_close_acked(main, 1));
+        room.last_credit = Instant::now() - CREDIT;
+        room.publish();
+        let counts: Vec<_> = room.targets[1..].iter().map(|target| target.publish.as_ref().unwrap().spent).collect();
+        assert_eq!(counts, [1, 1, 1]);
+        assert!(room.credit >= SETTLED_PUBLISH_RESERVE);
+    }
+
+    #[test]
+    fn other_auxiliary_work_starts_in_the_poll_that_matches_the_first_close_ack() {
         let seed = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
         let receive = DatagramQueue::default();
         let sent = DatagramQueue::default();
@@ -1800,7 +1917,7 @@ mod tests {
         room.fixture_ack(main, 1);
         for i in 2u8..=5 {
             let port = (i < 5).then_some(u16::from(i));
-            assert!(room.register(Id::from([i; 20]), u64::from(i), Some(port), false));
+            assert!(room.register(Id::from([i; 20]), u64::from(i), Some(port), false, false));
             let target = room.targets.last_mut().unwrap();
             target.publish.as_mut().unwrap().traversal_completed = true;
             for j in 1..=4 {
