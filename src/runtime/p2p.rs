@@ -219,8 +219,6 @@ pub(super) struct Attempt {
     seeded: bool,
     /// Every seed name has been resolved.
     exhausted: bool,
-    /// R645: the adapter's `cache_bootstrap_active`, sampled after the last tick.
-    cache_active: bool,
     view: View,
     screen: Shown,
     phase: Option<State>,
@@ -259,7 +257,7 @@ impl Attempt {
         } == 0;
         Ok(Box::new(Self {
             visit, socket: Arc::new(socket), host, typed: code, lan: subnet().filter(|_| broadcast), port, room: None,
-            accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false, cache_active: false,
+            accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(), cache: Cache::Off,
         }))
     }
@@ -314,7 +312,7 @@ impl Attempt {
         if let Some(&(name, port)) = SEEDS.get(self.next_seed) {
             resolver.0.post((name, port, self.visit));
         } else {
-            // Judged in `service` on every pass from here on, against the latest tick.
+            // Judged in `tick` on every pass from here on, after receiving replies.
             self.exhausted = true;
         }
         self.next_seed += 1;
@@ -365,11 +363,6 @@ impl Attempt {
             if let Some(room) = self.room.as_mut() { Self::marks(room, &mut self.marks); }
             self.start_routing(routing, opened);
             return Outcome::Running;
-        }
-        // No seed and no LAN: no route at all, unless a node answered already or the adapter
-        // still works from cached contacts (R645, sampled after the last tick).
-        if self.exhausted && state::unreachable(self.seeded, self.lan.is_some(), self.view.first_ack_ms.is_some(), self.cache_active) {
-            return self.failed(End::DhtUnreachable, now, routing);
         }
         let Some(utc) = self.utc.at(now) else { return self.failed(End::Stopped, now, routing) };
         match self.tick(utc, now, routing) {
@@ -429,7 +422,6 @@ impl Attempt {
         let elapsed = now_ms().saturating_sub(self.accepted);
         Self::marks(room, &mut self.marks);
         let progress = room.progress();
-        self.cache_active = progress.cache_bootstrap_active;
         // R641: a handoff that became ready on a tick that also ended the room wins over the
         // end, so it is taken before the tick's own status is looked at. R645: the routing
         // snapshot comes first, while the adapter still owns its table.
@@ -476,6 +468,12 @@ impl Attempt {
         }
         if let Some(end) = state::ended(self.host, availability, progress.final_send_pending, progress.peer_record_seen) {
             return Err(end);
+        }
+        // The last empty DNS result can coincide with a reply. Let this tick take its
+        // handoff first, then use its ACK and cache activity together (R645).
+        if self.exhausted && state::unreachable(self.seeded, self.lan.is_some(),
+            progress.first_ack_ms.is_some(), progress.cache_bootstrap_active) {
+            return Err(End::DhtUnreachable);
         }
         let phase = State::of(self.host, &self.view);
         P2P.progress(phase);

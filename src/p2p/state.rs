@@ -64,7 +64,7 @@ pub fn ended(host: bool, room: Room, final_send_pending: bool, peer_seen: bool) 
 
 /// Every seed name is resolved: with no seed taken, no qualified LAN and no acknowledgement
 /// yet, there is no route at all, unless the adapter still works from cached contacts
-/// (`Progress::cache_bootstrap_active` after the last tick, R645).
+/// (`Progress::cache_bootstrap_active` from the current tick, R645).
 pub fn unreachable(seeded: bool, lan: bool, acknowledged: bool, cache_active: bool) -> bool {
     !seeded && !lan && !acknowledged && !cache_active
 }
