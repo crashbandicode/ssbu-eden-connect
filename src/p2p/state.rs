@@ -667,9 +667,9 @@ mod tests {
         assert!(not_found.len() < 96);
         assert_eq!(shown(End::CodeExpired.token()), "Room expired");
         assert_eq!(shown(End::NoDirectPath.token()), "No direct path to the other player");
-        // R680: an unverified record names no player and no path; the wording is Eden's.
+        // R680, R681: a record without an answer is a wrong code or two networks that pass nothing; the line is true for both.
         let unverified = shown(End::Unverified.token());
-        assert_eq!(unverified, "Could not verify a room. Check the code and version.");
+        assert_eq!(unverified, "Could not connect. Check code, version and network.");
         assert!(unverified.len() < 96);
         assert_eq!(shown(End::DhtUnreachable.token()), "Could not reach the DHT");
         assert_eq!(shown("version_mismatch"), "Room version mismatch");
