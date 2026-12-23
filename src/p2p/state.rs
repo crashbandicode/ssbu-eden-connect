@@ -50,23 +50,27 @@ pub enum Room { Open, Full, Expired, Closed }
 
 /// Why a room that is no longer open ended, or None while it runs. A Full host room with its
 /// final reply still owed keeps running. A guest's room closes when its join window ends: no
-/// record of the host under the typed code means a wrong or old code.
-pub fn ended(host: bool, room: Room, final_send_pending: bool, peer_seen: bool) -> Option<End> {
+/// record of the host under the typed code means a wrong or old code, but only when the DHT
+/// demonstrably worked (`worked`: a token, an acknowledgement or a peer record was seen, R662).
+/// A window that closes without any of them never reached the DHT.
+pub fn ended(host: bool, room: Room, final_send_pending: bool, peer_seen: bool, worked: bool) -> Option<End> {
     match (room, host) {
         (Room::Open, _) => None,
         (Room::Full, true) if final_send_pending => None,
         (Room::Expired, true) => Some(End::CodeExpired),
         (_, true) => Some(End::NoDirectPath),
         (_, false) if peer_seen => Some(End::NoDirectPath),
+        (_, false) if !worked => Some(End::DhtUnreachable),
         (_, false) => Some(End::NoRoom),
     }
 }
 
-/// Every seed name is resolved: with no seed taken, no qualified LAN and no acknowledgement
-/// yet, there is no route at all, unless the adapter still works from cached contacts
+/// Every seed name is resolved: with no seed taken, no qualified LAN and nothing yet that
+/// shows the DHT worked (a token, an acknowledgement or a peer record, sticky for the attempt,
+/// R662), there is no route at all, unless the adapter still works from cached contacts
 /// (`Progress::cache_bootstrap_active` from the current tick, R645).
-pub fn unreachable(seeded: bool, lan: bool, acknowledged: bool, cache_active: bool) -> bool {
-    !seeded && !lan && !acknowledged && !cache_active
+pub fn unreachable(seeded: bool, lan: bool, worked: bool, cache_active: bool) -> bool {
+    !seeded && !lan && !worked && !cache_active
 }
 
 /// The adapter's `code_display()` after a tick, in SSC's terms.
@@ -446,13 +450,17 @@ mod tests {
     #[test]
     fn a_room_that_is_no_longer_open_ends_with_a_reason_of_its_own() {
         use Room::*;
-        for host in [true, false] { assert_eq!(ended(host, Open, false, true), None); }
-        assert_eq!(ended(true, Full, true, true), None, "the final reply is still owed");
-        assert_eq!(ended(true, Full, false, true), Some(End::NoDirectPath));
-        assert_eq!(ended(true, Expired, false, false), Some(End::CodeExpired));
-        assert_eq!(ended(true, Closed, false, false), Some(End::NoDirectPath));
-        assert_eq!(ended(false, Closed, false, false), Some(End::NoRoom), "wrong or old code: no record under it");
-        assert_eq!(ended(false, Closed, false, true), Some(End::NoDirectPath));
+        for host in [true, false] { for worked in [true, false] { assert_eq!(ended(host, Open, false, true, worked), None); } }
+        assert_eq!(ended(true, Full, true, true, true), None, "the final reply is still owed");
+        assert_eq!(ended(true, Full, false, true, true), Some(End::NoDirectPath));
+        // A host's reasons do not depend on what the DHT showed.
+        for worked in [true, false] {
+            assert_eq!(ended(true, Expired, false, false, worked), Some(End::CodeExpired));
+            assert_eq!(ended(true, Closed, false, false, worked), Some(End::NoDirectPath));
+        }
+        assert_eq!(ended(false, Closed, false, false, true), Some(End::NoRoom), "wrong or old code: the DHT answered and holds no record under it");
+        assert_eq!(ended(false, Closed, false, false, false), Some(End::DhtUnreachable), "R662: nothing ever answered");
+        for worked in [true, false] { assert_eq!(ended(false, Closed, false, true, worked), Some(End::NoDirectPath)); }
     }
 
     #[test]

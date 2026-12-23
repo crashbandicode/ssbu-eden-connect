@@ -225,6 +225,9 @@ pub(super) struct Attempt {
     marks: Marks,
     /// R645: this attempt's use of the routing cache, decided after the room opens.
     cache: Cache,
+    /// R662: the DHT demonstrably worked for this attempt (a token, an acknowledgement or a
+    /// peer record was seen). Sticky.
+    worked: bool,
 }
 
 /// The counts as the tail of a log line.
@@ -258,7 +261,7 @@ impl Attempt {
         Ok(Box::new(Self {
             visit, socket: Arc::new(socket), host, typed: code, lan: subnet().filter(|_| broadcast), port, room: None,
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
-            view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(), cache: Cache::Off,
+            view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(), cache: Cache::Off, worked: false,
         }))
     }
 
@@ -342,7 +345,7 @@ impl Attempt {
         if let Some(room) = self.room.as_mut() {
             snapshot(routing, &mut self.cache, room, self.utc.at(now));
             room.close();
-            Self::marks(room, &mut self.marks);
+            Self::marks(room, &mut self.marks, &mut self.worked);
         }
         P2P.ended(end);
         event(&format!("p2p ended cause={} ms={} {} rust_heap_peak_bytes={}", end.token(), now.saturating_sub(self.accepted), Tail(P2P.tallied()), super::heap::reading().1));
@@ -360,7 +363,7 @@ impl Attempt {
             self.view.opened = true;
             event(&format!("p2p start role={} lan={} port={} derive_ms={}", if self.host { "host" } else { "guest" },
                 if self.lan.is_some() { "on" } else { "off" }, self.port, opened.saturating_sub(now)));
-            if let Some(room) = self.room.as_mut() { Self::marks(room, &mut self.marks); }
+            if let Some(room) = self.room.as_mut() { Self::marks(room, &mut self.marks, &mut self.worked); }
             self.start_routing(routing, opened);
             return Outcome::Running;
         }
@@ -376,8 +379,10 @@ impl Attempt {
     /// adapter's mark queue drained to empty, as milliseconds since SSC accepted Create or Join
     /// and the step name only. Called after the room is built and after every tick, the
     /// terminal one included, before the room is dropped.
-    fn marks(room: &mut SecureRendezvous, marks: &mut Marks) {
+    fn marks(room: &mut SecureRendezvous, marks: &mut Marks, worked: &mut bool) {
         while let Some(record) = room.next_mark() {
+            // R662: any of these shows the DHT answered this attempt.
+            *worked |= matches!(record.step, mark::MAIN_TOKEN | mark::MAIN_ACK | mark::PEER_SEEN);
             let step = match record.step {
                 mark::OVERFLOW => Step::Overflow,
                 mark::DERIVE => Step::Derive,
@@ -423,8 +428,9 @@ impl Attempt {
         // Confirmation may occur inside this tick. Observe its outcome before
         // draining marks to the card, never at the tick's earlier input time.
         let elapsed = now_ms().saturating_sub(self.accepted);
-        Self::marks(room, &mut self.marks);
+        Self::marks(room, &mut self.marks, &mut self.worked);
         let progress = room.progress();
+        self.worked |= progress.first_ack_ms.is_some() || progress.peer_record_seen;
         // R641: a handoff that became ready on a tick that also ended the room wins over the
         // end, so it is taken before the tick's own status is looked at. R645: the routing
         // snapshot comes first, while the adapter still owns its table.
@@ -469,13 +475,14 @@ impl Attempt {
                 replay: handoff.final_reply.map(Box::new),
             })));
         }
-        if let Some(end) = state::ended(self.host, availability, progress.final_send_pending, progress.peer_record_seen) {
+        if let Some(end) = state::ended(self.host, availability, progress.final_send_pending, progress.peer_record_seen, self.worked) {
             return Err(end);
         }
         // The last empty DNS result can coincide with a reply. Let this tick take its
-        // handoff first, then use its ACK and cache activity together (R645).
+        // handoff first, then use what the DHT showed and the cache activity together (R645,
+        // R662: a token or a peer record counts like an ACK, for the rest of the attempt).
         if self.exhausted && state::unreachable(self.seeded, self.lan.is_some(),
-            progress.first_ack_ms.is_some(), progress.cache_bootstrap_active) {
+            self.worked, progress.cache_bootstrap_active) {
             return Err(End::DhtUnreachable);
         }
         let phase = State::of(self.host, &self.view);
