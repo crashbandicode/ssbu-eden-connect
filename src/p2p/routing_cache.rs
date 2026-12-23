@@ -46,11 +46,11 @@ const REJECTED: [u8; 1] = [0];
 
 /// What a read, an export or a write came to, for one log line without contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Class { Cold, None, Ok, Zero, Oversize, Error }
+pub(crate) enum Class { Cold, None, Ok, Pending, Zero, Oversize, Error }
 
 impl Class {
     fn token(self) -> &'static str {
-        match self { Self::Cold => "cold", Self::None => "none", Self::Ok => "ok", Self::Zero => "zero", Self::Oversize => "oversize", Self::Error => "error" }
+        match self { Self::Cold => "cold", Self::None => "none", Self::Ok => "ok", Self::Pending => "pending", Self::Zero => "zero", Self::Oversize => "oversize", Self::Error => "error" }
     }
 }
 
@@ -207,7 +207,11 @@ impl Routing {
                 (Cache::Cold, Some(Line { what: "read", class, len: 0 }))
             }
             Cache::Warm => {
-                let (bytes, class) = load(root);
+                // A snapshot still waiting for its write is newer than the file: the room starts
+                // from it, so what the last room learned is not lost to the write limit.
+                let waiting = self.0.as_ref().and_then(|saver| saver.pending.clone());
+                let from_disk = waiting.is_none();
+                let (bytes, class) = waiting.map_or_else(|| load(root), |bytes| (bytes, Class::Pending));
                 let len = bytes.len();
                 let handed: &[u8] = if matches!(class, Class::Zero | Class::Oversize) { &REJECTED } else { &bytes };
                 // A file that could not be read may still be good: this room neither exports nor
@@ -215,7 +219,7 @@ impl Routing {
                 let started = room.routing_start(RoutingStart::UseCache, handed, utc_seconds).is_ok() && class != Class::Error;
                 let saver = self.0.get_or_insert_with(Box::default);
                 saver.armed = started;
-                saver.written = (class == Class::Ok).then_some(bytes);
+                if from_disk { saver.written = (class == Class::Ok).then_some(bytes); }
                 let class = if started { class } else { Class::Error };
                 (if started { Cache::Warm } else { Cache::Released }, Some(Line { what: "read", class, len }))
             }
@@ -444,8 +448,33 @@ mod tests {
         attempt(&mut routing, &root, Some(b"current"), 0);
         attempt(&mut routing, &root, Some(b"older"), 1);
         let (_, lines) = attempt(&mut routing, &root, Some(b"current"), WRITE_GAP_MS);
-        assert_eq!(lines, [line("read", Class::Ok, 7), line("export", Class::Ok, 7)]);
+        assert_eq!(lines, [line("read", Class::Pending, 5), line("export", Class::Ok, 7)]);
         assert_eq!(fs::read(root.join(LIVE)).unwrap(), b"current");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_snapshot_still_waiting_for_its_write_is_what_the_next_room_starts_from() {
+        let root = dir("carry");
+        let mut routing = Routing::default();
+        attempt(&mut routing, &root, Some(b"first"), 0);
+        // Inside the minute the second room's snapshot waits; the file still holds the first.
+        let (fake, lines) = attempt(&mut routing, &root, Some(b"second"), 40_000);
+        assert_eq!(fake.starts, [(RoutingStart::UseCache, b"first".to_vec())]);
+        assert_eq!(lines, [line("read", Class::Ok, 5), line("export", Class::Ok, 6)]);
+        assert_eq!(fs::read(root.join(LIVE)).unwrap(), b"first");
+        // The third room starts from the waiting snapshot, not from the older file, and its
+        // own snapshot is the one written once the minute has passed.
+        let (fake, lines) = attempt(&mut routing, &root, Some(b"third"), WRITE_GAP_MS);
+        assert_eq!(fake.starts, [(RoutingStart::UseCache, b"second".to_vec())]);
+        assert_eq!(lines, [line("read", Class::Pending, 6), line("export", Class::Ok, 5), line("write", Class::Ok, 5)]);
+        assert_eq!(fs::read(root.join(LIVE)).unwrap(), b"third");
+        // A room that exports nothing keeps the waiting snapshot, and it is still written.
+        attempt(&mut routing, &root, Some(b"fourth"), WRITE_GAP_MS + 1);
+        let (fake, lines) = attempt(&mut routing, &root, None, 2 * WRITE_GAP_MS);
+        assert_eq!(fake.starts, [(RoutingStart::UseCache, b"fourth".to_vec())]);
+        assert_eq!(lines, [line("read", Class::Pending, 6), line("export", Class::None, 0), line("write", Class::Ok, 6)]);
+        assert_eq!(fs::read(root.join(LIVE)).unwrap(), b"fourth");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -547,7 +576,7 @@ mod tests {
         let (_, lines) = attempt(&mut routing, &root, Some(&table), 0);
         let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
         assert_eq!(text, ["p2p routing read=ok len=50", "p2p routing export=ok len=50", "p2p routing write=ok len=50"]);
-        for class in [Class::Cold, Class::None, Class::Ok, Class::Zero, Class::Oversize, Class::Error] {
+        for class in [Class::Cold, Class::None, Class::Ok, Class::Pending, Class::Zero, Class::Oversize, Class::Error] {
             for what in ["read", "export", "write"] {
                 let text = line(what, class, ROUTING_CACHE_MAX).to_string();
                 let (head, len) = text.split_once(" len=").unwrap();
