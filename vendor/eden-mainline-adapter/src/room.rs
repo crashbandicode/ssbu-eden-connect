@@ -1,7 +1,7 @@
 use mainline::{EdenPacket, EdenReply, EdenRpc, Id};
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
 
 pub const MAX_CONTACTS: usize = 64;
@@ -246,7 +246,35 @@ impl Room {
 
     pub fn bootstrap(&mut self, seeds: &[SocketAddrV4]) {
         let seeds: Vec<_> = seeds.iter().copied().filter(|address| allowed_seed(*address, self.lan)).collect();
-        self.rpc.add_bootstrap(&seeds);
+        if let Some(id) = self.rpc.add_bootstrap(&seeds) {
+            if let Some(target) = self.targets.iter_mut().find(|target| target.id == id) {
+                target.traversed = false;
+            }
+        }
+    }
+
+    pub(crate) fn routing_start(&mut self, target: Id, hints: Vec<crate::secure::routing::Contact>) {
+        self.rpc.routing_start(target, hints.into_iter().map(|hint| (hint.id, hint.address)).collect());
+    }
+
+    pub(crate) fn cache_bootstrap_active(&self) -> bool {
+        self.rpc.cache_bootstrap_active()
+    }
+
+    pub(crate) fn routing_export(&self, out: &mut [u8], utc: u64) -> io::Result<Option<usize>> {
+        use crate::secure::routing::{encode, Contact, CONTACTS_MAX};
+
+        let now = Instant::now();
+        let mut contacts: Vec<Contact> = Vec::new();
+        for (id, address, seen) in self.rpc.routing_contacts() {
+            if contacts.len() == CONTACTS_MAX { break; }
+            let seen = utc.saturating_sub(now.saturating_duration_since(seen).as_secs());
+            if seen == 0 || !public(address) || contacts.iter().any(|c| c.address.ip() == address.ip()) {
+                continue;
+            }
+            contacts.push(Contact { address, id, seen });
+        }
+        encode(out, &contacts)
     }
 
     pub fn contacts(&self) -> Vec<SocketAddrV4> {
@@ -915,10 +943,16 @@ impl Room {
                 .nth(REPLICAS - 1).is_some_and(|(_, candidate)| {
                     !self.rpc.traversal_settle_blocked(target.id, candidate.id)
                 });
-            let close_ack = target.ranked(now).any(|(_, candidate)| {
-                candidate.ack.is_some_and(|ack| now.duration_since(ack) < TOKEN_AGE)
-                    && self.rpc.traversal_knows_close(target.id, candidate.id, REPLICAS)
-            });
+            // ranked() is sorted by full XOR distance, with unique IDs.
+            let mut nearer = [target.id; REPLICAS];
+            let close_ack = !target.publish.as_ref().is_some_and(|p| p.close_ack)
+                && target.ranked(now).enumerate().any(|(rank, (_, candidate))| {
+                    nearer[rank] = candidate.id;
+                    candidate.ack.is_some_and(|ack| now.duration_since(ack) < TOKEN_AGE)
+                        && self.rpc.traversal_referrals(target.id).is_none_or(|ids| {
+                            known_close(ids, target.id, candidate.id, &nearer[..rank])
+                        })
+                });
             let complete = target.traversed && !self.rpc.has_traversal(target.id);
             if let Some(publication) = &mut target.publish {
                 publication.traversal_completed |= complete;
@@ -982,7 +1016,9 @@ impl Room {
                     // known close issuers. Otherwise fast but distant
                     // responders can exhaust it before referrals reply.
                     if !publication.settled() && publication.early_spent >= EARLY_PUBLISH_CREDITS / 2
-                        && self.rpc.traversal_outside_replicas(target.id, c.id, REPLICAS)
+                        && self.rpc.traversal_referrals(target.id).is_some_and(|ids| {
+                            outside_replicas(ids, target.id, c.id, &[])
+                        })
                     {
                         continue;
                     }
@@ -1056,6 +1092,43 @@ impl Room {
             }
         }
     }
+}
+
+// The two secure-first partitions can repeat an ID at different
+// endpoints. Count distinct IDs with bounded stack space, even if the
+// referral list is long. Callers supply only a prefix of ranked().
+fn full_set(ids: impl Iterator<Item = Id>, prefix: &[Id]) -> bool {
+    let mut seen = [None; REPLICAS];
+    let mut used = 0;
+    for id in prefix.iter().copied().chain(ids) {
+        if !seen[..used].contains(&Some(id)) {
+            seen[used] = Some(id);
+            used += 1;
+            if used == REPLICAS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn outside_replicas(
+    ids: impl Iterator<Item = Id>, target: Id, issuer: Id, nearer: &[Id],
+) -> bool {
+    let distance = issuer.xor(&target);
+    full_set(ids.filter(|id| id.xor(&target) < distance), nearer)
+}
+
+fn known_close(
+    ids: impl Iterator<Item = Id> + Clone, target: Id, issuer: Id, nearer: &[Id],
+) -> bool {
+    // Preserve Mainline's existing qualification for listed responders.
+    // An omitted responder needs a full comparison set and fewer than
+    // eight distinct closer IDs across both sources.
+    if let Some(rank) = ids.clone().position(|id| id == issuer) {
+        return rank < REPLICAS;
+    }
+    full_set(ids.clone(), &[]) && !outside_replicas(ids, target, issuer, nearer)
 }
 
 fn merge_due_responders<T: Copy + Eq>(
@@ -1145,19 +1218,30 @@ fn allowed_seed(address: SocketAddrV4, lan: bool) -> bool {
 
 pub(crate) fn public(address: SocketAddrV4) -> bool {
     let ip = address.ip();
-    let [first, second, _, _] = ip.octets();
+    let [first, second, third, _] = ip.octets();
     address.port() != 0 && first != 0 && first < 224 &&
         !ip.is_private() && !ip.is_loopback() && !ip.is_link_local() &&
         !ip.is_broadcast() && !ip.is_documentation() && !ip.is_unspecified() &&
         !(first == 100 && (64..128).contains(&second)) &&
-        *ip != Ipv4Addr::new(192, 0, 0, 1)
+        !(first == 192 && second == 0 && third == 0) &&
+        !(first == 198 && matches!(second, 18 | 19))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::UdpSocket;
+    use std::net::{Ipv4Addr, UdpSocket};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn contact_scope_excludes_benchmark_and_protocol_assignment_ranges() {
+        for prefix in [[192, 0, 0], [198, 18, 0], [198, 19, 255]] {
+            for last in [0, 1, 2, 255] {
+                let [a, b, c] = prefix;
+                assert!(!public(SocketAddrV4::new(Ipv4Addr::new(a, b, c, last), 1)));
+            }
+        }
+    }
 
     type DatagramQueue = Arc<Mutex<VecDeque<(SocketAddrV4, Vec<u8>)>>>;
 
@@ -1607,11 +1691,20 @@ mod tests {
         assert!(!room.rpc.has_traversal(lan_lookup));
         assert_eq!(room.publication_stats(main, 1).acks, 1, "far ACK still counts as a publication");
 
+        let refs = || room.rpc.traversal_referrals(main).unwrap();
         let mut near = [0; 20];
         near[19] = 1;
-        assert!(!room.rpc.traversal_outside_replicas(main, Id::from(near), REPLICAS),
+        assert!(!outside_replicas(refs(), main, Id::from(near), &[]),
             "a seed absent from eight farther referrals still ranks first");
-        assert!(room.rpc.traversal_outside_replicas(main, far_issuer, REPLICAS));
+        assert!(outside_replicas(refs(), main, far_issuer, &[]));
+        assert!(known_close(refs(), main, Id::from(near), &[]));
+        assert!(!known_close(refs(), main, far_issuer, &[]));
+        // Seven nearer referrals and one nearer independent responder
+        // push this issuer out. A duplicate must not count twice.
+        let mut eighth = [7; 20];
+        eighth[19] = 8;
+        assert!(!known_close(refs(), main, Id::from(eighth), &[Id::from(near)]));
+        assert!(known_close(refs(), main, Id::from(eighth), &[closer[0].0]));
         // More out-of-rank tokens arrive before the first close answer.
         // Even a full wave cannot exhaust all four early credits.
         let target = room.targets.iter_mut().find(|t| t.id == main).unwrap();
@@ -2043,6 +2136,20 @@ mod tests {
         assert!(!publication.settled());
         publication.traversal_completed = true;
         assert!(publication.settled());
+    }
+
+    #[test]
+    fn repeated_referral_in_both_partitions_does_not_change_rank() {
+        let id = |n| Id::from([n; 20]);
+        let target = id(0);
+        // Same ID appears once in each ordered partition.
+        let short = [2, 3, 4, 5, 2, 6, 7, 8].map(id);
+        assert!(!known_close(short.into_iter(), target, id(1), &[]));
+        assert!(!outside_replicas(short.into_iter(), target, id(9), &[]));
+        let full = [2, 3, 4, 5, 2, 6, 7, 8, 10].map(id);
+        assert!(known_close(full.into_iter(), target, id(9), &[id(2)]));
+        assert!(!known_close(full.into_iter(), target, id(9), &[id(1)]));
+        assert!(outside_replicas(full.into_iter(), target, id(11), &[]));
     }
 
     #[test]

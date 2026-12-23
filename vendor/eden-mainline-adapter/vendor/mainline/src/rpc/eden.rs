@@ -16,6 +16,40 @@ pub struct EdenRpc {
     traversal_refusals: u32,
     rate_ready: HashMap<Ipv4Addr, Instant>,
     last_priority: HashMap<Ipv4Addr, Instant>,
+    routing_cache: Option<Box<RoutingCache>>,
+}
+
+struct RoutingCache {
+    startup_target: Id,
+    startup_dispatched: bool,
+    hints: Vec<(Id, SocketAddrV4)>,
+    seen: Vec<CheckedContact>,
+}
+
+struct CheckedContact {
+    id: Id,
+    address: SocketAddrV4,
+    seen: Instant,
+    from_cache: bool,
+}
+
+const CACHE_CONTACTS_MAX: usize = 48;
+const MATCHED_CONTACTS_MAX: usize = 96;
+
+impl RoutingCache {
+    fn record(&mut self, id: Id, address: SocketAddrV4, from_cache: bool) {
+        let mut from_cache = from_cache;
+        self.seen.retain(|old| {
+            if old.address == address && old.id == id {
+                from_cache |= old.from_cache;
+            }
+            old.address != address && old.id != id
+        });
+        if self.seen.len() == MATCHED_CONTACTS_MAX {
+            self.seen.remove(0);
+        }
+        self.seen.push(CheckedContact { id, address, seen: Instant::now(), from_cache });
+    }
 }
 
 /// One accepted datagram from the directly owned socket.
@@ -173,6 +207,7 @@ impl EdenRpc {
         rpc.socket.enable_eden(lan)?;
         Ok(Self {
             rpc, traversal_refusals: 0, rate_ready: HashMap::new(), last_priority: HashMap::new(),
+            routing_cache: None,
         })
     }
 
@@ -187,6 +222,7 @@ impl EdenRpc {
         rpc.socket.enable_eden(lan)?;
         Ok(Self {
             rpc, traversal_refusals: 0, rate_ready: HashMap::new(), last_priority: HashMap::new(),
+            routing_cache: None,
         })
     }
 
@@ -206,14 +242,57 @@ impl EdenRpc {
         self.rpc.public_address()
     }
 
+    /// Stage bounded saved contacts for the current main traversal only.
+    /// They remain hints until validated by an ordinary matched response.
+    pub fn routing_start(&mut self, startup_target: Id, mut hints: Vec<(Id, SocketAddrV4)>) {
+        hints.truncate(CACHE_CONTACTS_MAX);
+        hints.sort_unstable_by_key(|(id, _)| id.xor(&startup_target));
+        self.routing_cache = Some(Box::new(RoutingCache {
+            startup_target, startup_dispatched: false, hints, seen: Vec::new(),
+        }));
+    }
+
+    /// Report whether DNS failure alone would prematurely end cached startup.
+    pub fn cache_bootstrap_active(&self) -> bool {
+        self.routing_cache.as_ref().is_some_and(|cache| {
+            !cache.hints.is_empty() || self.rpc.iterative_queries.get(&cache.startup_target)
+                .is_some_and(|query| query.eden_cache_active(&self.rpc.socket))
+                || cache.seen.iter().any(|contact| contact.from_cache && self.is_current(contact))
+        })
+    }
+
+    fn is_current(&self, contact: &CheckedContact) -> bool {
+        self.rpc.routing_table().nodes().any(|node| {
+            node.address() == contact.address && *node.id() == contact.id && !node.is_stale()
+        })
+    }
+
+    /// Current non-stale table contacts with positive matched-response provenance,
+    /// most recent first. Cache timestamps and unknown referrals never qualify.
+    pub fn routing_contacts(&self) -> impl Iterator<Item = (Id, SocketAddrV4, Instant)> + '_ {
+        self.routing_cache.iter().flat_map(|cache| cache.seen.iter().rev())
+            .filter(|contact| self.is_current(contact))
+            .map(|contact| (contact.id, contact.address, contact.seen))
+    }
+
     /// Start a traversal unless one is already collecting this target.
     pub fn get_peers(&mut self, target: Id) -> bool {
+        let cache = self.routing_cache.as_mut().filter(|cache|
+            cache.startup_target == target && !cache.hints.is_empty()
+        );
         if self.rpc.iterative_queries.contains_key(&target)
-            || (self.rpc.bootstrap.is_empty() && self.rpc.routing_table().size() == 0)
+            || (cache.is_none() && self.rpc.bootstrap.is_empty() && self.rpc.routing_table().size() == 0)
         {
             return false;
         }
         self.rpc.get(GetRequestSpecific::GetPeers(GetPeersRequestArguments { info_hash: target }), None);
+        if let Some(cache) = cache {
+            cache.startup_dispatched = true;
+            let hints = std::mem::take(&mut cache.hints).into_iter().map(|(_, address)| address);
+            if let Some(query) = self.rpc.iterative_queries.get_mut(&target) {
+                query.queue_cache(hints.collect());
+            }
+        }
         true
     }
 
@@ -293,6 +372,16 @@ impl EdenRpc {
                 _ => {}
             }
         }
+        if !preview {
+            if let Some(cache) = &self.routing_cache {
+                let target = cache.startup_target;
+                if !paused.contains(&target) {
+                    if let Some(query) = queries.get_mut(&target) {
+                        self.traversal_refusals = self.traversal_refusals.saturating_add(query.send_cache(socket));
+                    }
+                }
+            }
+        }
     }
 
     /// Cumulative traversal dispatch attempts that returned WouldBlock.
@@ -306,24 +395,11 @@ impl EdenRpc {
             .is_some_and(|query| query.eden_settle_blocked(&self.rpc.socket, farthest))
     }
 
-    /// A live traversal can recognize an acknowledged issuer from the rank of
-    /// its known referrals. After completion the room ranks actual responders.
-    pub fn traversal_knows_close(&self, target: Id, issuer: Id, replicas: usize) -> bool {
-        self.rpc.iterative_queries.get(&target).is_none_or(|query| {
-            query.closest().nodes().iter().take(replicas).any(|node| *node.id() == issuer)
-        })
-    }
-
-    /// Only defer a speculative send when a complete closer set is
-    /// known. A short or empty referral list cannot establish exclusion.
-    pub fn traversal_outside_replicas(&self, target: Id, issuer: Id, replicas: usize) -> bool {
-        self.rpc.iterative_queries.get(&target).is_some_and(|query| {
-            // Seed responders need not appear in the referral list.
-            // Its secure-first ordering also differs from pure XOR rank.
-            let distance = issuer.xor(&target);
-            query.closest().nodes().iter()
-                .filter(|node| node.id().xor(&target) < distance)
-                .take(replicas).count() == replicas
+    /// Borrow the traversal's referral order, including any repeated IDs
+    /// across the secure and ordinary partitions. No transport side effects.
+    pub fn traversal_referrals(&self, target: Id) -> Option<impl Iterator<Item = Id> + Clone + '_> {
+        self.rpc.iterative_queries.get(&target).map(|query| {
+            query.closest().nodes().iter().map(|node| *node.id())
         })
     }
 
@@ -337,7 +413,8 @@ impl EdenRpc {
     }
 
     /// Seed existing traversals as well as future ones.
-    pub fn add_bootstrap(&mut self, contacts: &[SocketAddrV4]) {
+    pub fn add_bootstrap(&mut self, contacts: &[SocketAddrV4]) -> Option<Id> {
+        let first_numeric_bootstrap = self.rpc.bootstrap.is_empty();
         let mut seeds = self.rpc.bootstrap.to_vec();
         for contact in contacts {
             if seeds.len() >= 64 { break; }
@@ -349,6 +426,12 @@ impl EdenRpc {
             }
         }
         self.rpc.bootstrap = seeds.into_boxed_slice();
+        // If hints expired before the async resolver responded, the first
+        // numeric contact is new evidence, not a no-value recovery round.
+        self.routing_cache.as_ref().filter(|cache| {
+            first_numeric_bootstrap && !self.rpc.bootstrap.is_empty()
+                && cache.startup_dispatched && !self.has_traversal(cache.startup_target)
+        }).map(|cache| cache.startup_target)
     }
 
     /// Send a get_peers request to a single issuer.
@@ -406,9 +489,21 @@ impl EdenRpc {
         self.rpc.tick();
         let (received, mut packet) = self.rpc.socket.take_eden_packet();
         if let Some(EdenPacket::Reply(reply)) = &mut packet {
-            reply.traversal = reply.target
-                .and_then(|target| self.rpc.iterative_queries.get(&target))
-                .is_some_and(|query| query.is_inflight_query_request(reply.transaction));
+            let query = reply.target.and_then(|target| self.rpc.iterative_queries.get(&target));
+            reply.traversal = query.is_some_and(|query| query.is_inflight_query_request(reply.transaction));
+            let from_cache = query.is_some_and(|query| query.eden_from_cache(reply.transaction));
+            if let Some(cache) = &mut self.routing_cache {
+                let validated = reply.author.filter(|id| id.is_valid_for_ip(*reply.from.ip()));
+                if let Some(id) = validated.filter(|_| reply.peer_response) {
+                    if from_cache && reply.traversal {
+                        // GetPeers with values returns before Rpc's table update.
+                        self.rpc.routing_table.add(Node::new(id, reply.from));
+                    }
+                    cache.record(id, reply.from, from_cache);
+                } else if from_cache {
+                    return (received, None);
+                }
+            }
         }
         (received, packet)
     }

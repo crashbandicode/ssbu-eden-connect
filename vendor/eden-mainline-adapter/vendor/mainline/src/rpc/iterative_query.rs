@@ -9,6 +9,19 @@ use std::io::ErrorKind;
 #[cfg(feature = "eden")]
 const EDEN_SEED_LIMIT: usize = 64;
 
+// Startup hints share the socket's existing admission limits. These requests
+// never count as unresolved improving visits until a real node refers to them.
+#[cfg(feature = "eden")]
+#[derive(Debug)]
+struct CacheVisits {
+    waiting: Vec<SocketAddrV4>,
+    sent: Vec<u32>,
+    have_reply: bool,
+}
+
+#[cfg(feature = "eden")]
+const CACHE_INFLIGHT: usize = 8;
+
 #[cfg(feature = "eden")]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EdenVisit {
@@ -112,6 +125,8 @@ pub(crate) struct IterativeQuery {
     visited: HashSet<SocketAddrV4>,
     #[cfg(feature = "eden")]
     waiting: Vec<EdenVisit>,
+    #[cfg(feature = "eden")]
+    cache: Option<Box<CacheVisits>>,
     responses: Vec<Response>,
     mutable_outcome: GetMutableOutcome,
     public_address_votes: HashMap<SocketAddrV4, u16>,
@@ -158,6 +173,8 @@ impl IterativeQuery {
             visited: HashSet::new(),
             #[cfg(feature = "eden")]
             waiting: Vec::new(),
+            #[cfg(feature = "eden")]
+            cache: None,
 
             responses: Vec::new(),
             mutable_outcome: GetMutableOutcome::default(),
@@ -272,6 +289,9 @@ impl IterativeQuery {
         {
             return;
         }
+        if let Some(cache) = &mut self.cache {
+            cache.waiting.retain(|queued| *queued != address);
+        }
         self.waiting.push(EdenVisit { address, first_round, order: socket.next_eden_visit(), seed });
     }
 
@@ -300,6 +320,13 @@ impl IterativeQuery {
     }
 
     #[cfg(feature = "eden")]
+    fn eden_counts_for_completion(&self, tid: u32, address: SocketAddrV4) -> bool {
+        // A live referral independently promotes an already-sent hint.
+        // Never wait on a saved address alone once useful traffic arrives.
+        !self.eden_from_cache(tid) || self.closest.nodes().iter().any(|node| node.address() == address)
+    }
+
+    #[cfg(feature = "eden")]
     pub(super) fn eden_settle_blocked(&self, socket: &KrpcSocket, farthest: Id) -> bool {
         let cutoff = farthest.xor(&self.target());
         let could_improve = |address| {
@@ -310,7 +337,9 @@ impl IterativeQuery {
         self.waiting.iter().any(|visit| could_improve(visit.address))
             || self.closest_candidates().any(|address| !self.visited.contains(&address) && could_improve(address))
             || self.inflight_requests.iter().any(|tid| {
-                socket.eden_inflight_destination(*tid).is_some_and(could_improve)
+                socket.eden_inflight_destination(*tid).is_some_and(|address| {
+                    self.eden_counts_for_completion(*tid, address) && could_improve(address)
+                })
             })
     }
 
@@ -333,6 +362,73 @@ impl IterativeQuery {
         }
     }
 
+    #[cfg(feature = "eden")]
+    pub(super) fn queue_cache(&mut self, mut candidates: Vec<SocketAddrV4>) {
+        candidates.retain(|address| !self.visited.contains(address)
+            && !self.waiting.iter().any(|visit| visit.address == *address));
+        if !candidates.is_empty() {
+            self.cache = Some(Box::new(CacheVisits {
+                waiting: candidates, sent: Vec::new(), have_reply: false,
+            }));
+        }
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn send_cache(&mut self, socket: &mut KrpcSocket) -> u32 {
+        let Some(cache) = &mut self.cache else { return 0; };
+        cache.sent.retain(|tid| socket.inflight(*tid));
+        let mut occupied_ips: HashSet<_> = cache.sent.iter().filter_map(|tid| {
+            socket.eden_inflight_destination(*tid).map(|address| *address.ip())
+        }).collect();
+        // Ordinary visits have already run. Keep a bounded number of hints
+        // outstanding and preserve the remaining turns on each IP.
+        let mut refused = 0u32;
+        let mut index = 0;
+        while index < cache.waiting.len() && cache.sent.len() < CACHE_INFLIGHT
+            && !socket.eden_global_limit()
+        {
+            let address = cache.waiting[index];
+            if !occupied_ips.insert(*address.ip())
+                || socket.eden_rate_ready_at(address, std::time::Instant::now()).is_some()
+            {
+                index += 1;
+                continue;
+            }
+            let (tid, result) = socket.try_request(address, self.request.clone());
+            if result.as_ref().is_err_and(|error| error.kind() == ErrorKind::WouldBlock) {
+                refused = refused.saturating_add(1);
+                index += 1;
+                continue;
+            }
+            cache.waiting.remove(index);
+            if result.is_ok() {
+                self.visited.insert(address);
+                self.inflight_requests.push(tid);
+                self.query_requests.push(tid);
+                cache.sent.push(tid);
+            }
+        }
+        refused
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn eden_from_cache(&self, tid: u32) -> bool {
+        self.cache.as_ref().is_some_and(|cache| cache.sent.contains(&tid))
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn eden_cache_active(&self, socket: &KrpcSocket) -> bool {
+        self.cache.as_ref().is_some_and(|cache| !cache.waiting.is_empty()
+            || cache.sent.iter().any(|tid| socket.inflight(*tid)))
+    }
+
+    #[cfg(feature = "eden")]
+    pub(super) fn record_eden_peer_reply(&mut self) {
+        if let Some(cache) = &mut self.cache {
+            cache.have_reply = true;
+        }
+    }
+
     // Replace one overdue main get_peers, retaining this traversal and every
     // other request. No new visit to a queued or already queried alternate.
     #[cfg(feature = "eden")]
@@ -340,6 +436,7 @@ impl IterativeQuery {
         &mut self, socket: &mut KrpcSocket, alternatives: &[SocketAddrV4], now: std::time::Instant,
     ) -> bool {
         let Some((old, original)) = self.query_requests.iter().find_map(|&tid| {
+            if self.eden_from_cache(tid) { return None; }
             socket.eden_token_probe(tid, self.target(), now).map(|from| (tid, from))
         }) else { return false; };
         let address = alternatives.iter().copied().find(|candidate| {
@@ -412,6 +509,17 @@ impl IterativeQuery {
         if socket.eden_enabled() {
             if self.eden_has_pending() {
                 return false;
+            }
+            if let Some(cache) = &self.cache {
+                if !cache.have_reply && self.eden_cache_active(socket) {
+                    return false;
+                }
+                if cache.have_reply {
+                    return !self.inflight_requests.iter().any(|&tid| {
+                        socket.eden_inflight_destination(tid)
+                            .is_some_and(|address| self.eden_counts_for_completion(tid, address))
+                    });
+                }
             }
         } else {
             self.visit_closest(socket);

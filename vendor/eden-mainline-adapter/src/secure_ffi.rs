@@ -12,7 +12,8 @@ use crate::{
     ffi::Endpoint,
     room::{Room, MAX_CONTACTS},
     secure::{
-        Availability, CodeDisplay, ConfirmationReplay, LanConfig, RoomCode, SecureRendezvous, Side, PACKET_LEN,
+        Availability, CodeDisplay, ConfirmationReplay, LanConfig, RoomCode, RoutingStart,
+        SecureRendezvous, Side, PACKET_LEN, ROUTING_CACHE_MAX,
     },
     Rendezvous,
 };
@@ -261,6 +262,7 @@ pub unsafe extern "C" fn eden_room_v3_tick(
             progress.final_send_pending,
             progress.first_ack_ms.is_some(),
             progress.first_close_ack_ms.is_some(),
+            progress.cache_bootstrap_active,
         ]
         .into_iter()
         .enumerate()
@@ -445,6 +447,55 @@ pub unsafe extern "C" fn eden_room_v3_seed(
             .map(Into::into)
             .collect();
         room.seed(&contacts).map_or(IO_ERROR, |_| OK)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_routing_start(
+    handle: *mut c_void, flags: u32, cache: *const u8, cache_len: usize, utc_seconds: u64,
+) -> u32 {
+    let mode = match flags {
+        0 => RoutingStart::UseCache,
+        1 => RoutingStart::Cold,
+        _ => return INVALID,
+    };
+    if cache_len != 0 && cache.is_null() {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        let Some(room) = handle.room.as_mut() else { return INVALID; };
+        let bytes = if mode == RoutingStart::Cold || cache_len == 0 || cache_len > ROUTING_CACHE_MAX {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(cache, cache_len) }
+        };
+        room.routing_start(mode, bytes, utc_seconds).map_or(INVALID, |_| OK)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_routing_export(
+    handle: *mut c_void, out: *mut u8, capacity: usize, utc_seconds: u64, out_len: *mut usize,
+) -> u32 {
+    if out_len.is_null() || (capacity != 0 && out.is_null()) {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        unsafe { out_len.write(0); }
+        let Some(room) = handle.room.as_ref() else { return NO_RESULT; };
+        let mut buffer = vec![0u8; capacity.min(ROUTING_CACHE_MAX)];
+        match room.routing_export(&mut buffer, utc_seconds) {
+            Ok(Some(size)) => {
+                // The caller's writable buffer may be uninitialized.
+                unsafe {
+                    ptr::copy_nonoverlapping(buffer.as_ptr(), out, size);
+                    out_len.write(size);
+                }
+                OK
+            }
+            Ok(None) => NO_RESULT,
+            Err(_) => INVALID,
+        }
     })
 }
 

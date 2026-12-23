@@ -596,6 +596,20 @@ impl Rpc {
                     RequestTypeSpecific::GetValue(_)
                 );
 
+            #[cfg(feature = "eden")]
+            if self.socket.eden_enabled() && is_query_response {
+                let peer_reply = matches!(query.request.request_type, RequestTypeSpecific::GetPeers(_))
+                    && matches!(message.message_type, MessageType::Response(
+                        ResponseSpecific::GetPeers(_) | ResponseSpecific::NoValues(_)
+                    ));
+                if query.eden_from_cache(message.transaction_id) {
+                    author_id.filter(|id| peer_reply && id.is_valid_for_ip(*from.ip()))?;
+                }
+                if peer_reply {
+                    query.record_eden_peer_reply();
+                }
+            }
+
             // KrpcSocket would not give us a response from the wrong address for the transaction_id
             should_add_node = true;
 

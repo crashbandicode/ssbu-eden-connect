@@ -177,6 +177,8 @@ pub struct Handoff {
 /// Sticky publication timings and record evidence for this attempt.
 #[derive(Clone, Copy, Default)]
 pub struct Progress {
+    /// A cached contact is pending, or replied and remains in routing.
+    pub cache_bootstrap_active: bool,
     /// Milliseconds since the attempt began, based on the caller's monotonic clock.
     pub first_ack_ms: Option<u64>,
     pub first_close_ack_ms: Option<u64>,
@@ -191,6 +193,8 @@ pub struct Progress {
 /// The calling worker owns clocks, entropy, rate-limited ticks and transport handoff.
 pub struct SecureRendezvous {
     dht: Rendezvous,
+    routing_started: bool,
+    ticked: bool,
     host: Option<Host>,
     rotation: Option<Box<Rotation>>,
     workspace: Option<Workspace>,
@@ -288,6 +292,8 @@ impl SecureRendezvous {
         }));
         let mut visit = Box::new(Self {
             dht,
+            routing_started: false,
+            ticked: false,
             host,
             rotation,
             workspace: Some(workspace),
@@ -361,6 +367,30 @@ impl SecureRendezvous {
         self.dht.0.into_native_socket()
     }
 
+    /// Opt into routing persistence, or force cold, once before the first tick.
+    pub fn routing_start(
+        &mut self, flags: super::RoutingStart, cache: &[u8], utc_seconds: u64,
+    ) -> io::Result<()> {
+        if self.routing_started || self.ticked || utc_seconds == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.routing_started = true;
+        if flags == super::RoutingStart::UseCache {
+            self.dht.0.routing_start(
+                self.routes.main.into(), super::routing::decode(cache, utc_seconds),
+            );
+        }
+        Ok(())
+    }
+
+    /// Snapshot checked, recently replying contacts while the worker owns the room.
+    pub fn routing_export(&self, out: &mut [u8], utc_seconds: u64) -> io::Result<Option<usize>> {
+        if utc_seconds == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.dht.0.routing_export(out, utc_seconds)
+    }
+
     pub fn seed(&mut self, seeds: &[SocketAddrV4]) -> io::Result<()> {
         self.dht.seed(seeds)
     }
@@ -379,6 +409,7 @@ impl SecureRendezvous {
 
     pub fn progress(&self) -> Progress {
         Progress {
+            cache_bootstrap_active: self.dht.0.cache_bootstrap_active(),
             handoff_ready: self.handoff.is_some(),
             final_send_pending: self.host.as_ref().is_some_and(Host::final_send_pending),
             ..self.progress
@@ -441,6 +472,7 @@ impl SecureRendezvous {
             self.close();
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        self.ticked = true;
         let now = self.monotonic.max(self.clock.observe(now_ms));
         self.monotonic = now;
         if self.availability(now) != Availability::Open

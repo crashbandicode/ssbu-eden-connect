@@ -13,6 +13,9 @@ extern "C" {
 #define EDEN_ROOM_V3_SYMMETRIC_PEER_SEEN (UINT32_C(1) << 1)
 #define EDEN_ROOM_V3_HANDOFF_READY (UINT32_C(1) << 2)
 #define EDEN_ROOM_V3_FINAL_SEND_PENDING (UINT32_C(1) << 3)
+#define EDEN_ROOM_V3_CACHE_BOOTSTRAP_ACTIVE (UINT32_C(1) << 6)
+#define EDEN_ROOM_V3_ROUTING_CACHE_MAX 2048
+#define EDEN_ROOM_V3_ROUTING_COLD (UINT32_C(1) << 0)
 #define EDEN_ROOM_V3_FIRST_ACK_VALID (UINT32_C(1) << 4)
 #define EDEN_ROOM_V3_FIRST_CLOSE_ACK_VALID (UINT32_C(1) << 5)
 
@@ -92,6 +95,15 @@ uint32_t eden_room_v3_display(eden_room_v3_handle*, eden_room_v3_display_state*)
 /* Read the port after binding, or exchange current numeric routing contacts. */
 uint32_t eden_room_v3_bound(eden_room_v3_handle*, eden_dht_endpoint*);
 uint32_t eden_room_v3_seed(eden_room_v3_handle*, const eden_dht_endpoint*, uint32_t);
+/* Opt in before the first tick. Omit to leave persistence disabled.
+   ROUTING_COLD permanently disables import and export. The input is borrowed
+   for this call only. Invalid cache bytes fall back to ordinary bootstrap. */
+uint32_t eden_room_v3_routing_start(eden_room_v3_handle*, uint32_t flags,
+    const uint8_t* cache, size_t cache_len, uint64_t utc_seconds);
+/* Snapshot on the room worker before socket take or stop. NO_RESULT sets
+   out_len to zero. The output buffer and out_len must not overlap. */
+uint32_t eden_room_v3_routing_export(eden_room_v3_handle*, uint8_t* out,
+    size_t capacity, uint64_t utc_seconds, size_t* out_len);
 uint32_t eden_room_v3_contacts(eden_room_v3_handle*, eden_dht_endpoint*, uint32_t, uint32_t*);
 /* Read HANDOFF_READY and call take before handling Full or Closed.
    Keep ticking a Full room with FINAL_SEND_PENDING until the bounded repair ends.

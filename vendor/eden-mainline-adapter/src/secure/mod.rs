@@ -8,6 +8,7 @@ mod host;
 mod marks;
 mod keys;
 mod wire;
+pub(crate) mod routing;
 
 pub use admission::Availability;
 pub use crypto::{Entropy, HandshakeError};
@@ -22,4 +23,5 @@ pub(crate) use keys::room_password;
 pub use marks::{mark, StepMark};
 #[cfg(not(target_os = "switch"))]
 pub(crate) use marks::Marks;
+pub use routing::{RoutingStart, ROUTING_CACHE_MAX};
 pub use wire::{Packet, PACKET_LEN};
