@@ -102,10 +102,10 @@ fn row(solicit: bool, scope: Ipv4Addr, arrival: Arrival) -> (bool, usize, usize,
         0
     } else {
         host.tick(UTC, 0, &mut entropy).unwrap();
-        host.tick(UTC + 22, 22_000, &mut entropy).unwrap();
+        host.tick(UTC + (DISPLAY_MS - PREVIEW_MS) / 1_000, DISPLAY_MS - PREVIEW_MS, &mut entropy).unwrap();
         let preview = host.rotation.as_ref().unwrap().prepared.as_ref().unwrap();
         host.dht.0.fixture_ack(preview.epoch.routes.main.into(), preview.epoch.generation);
-        host.tick(UTC + 30, DISPLAY_MS, &mut entropy).unwrap();
+        host.tick(UTC + DISPLAY_MS / 1_000, DISPLAY_MS, &mut entropy).unwrap();
         assert_ne!(host.current.room_tag(), guest.current.room_tag());
         assert!(host.rotation.as_ref().unwrap().grace.is_some());
         if arrival == Arrival::GraceRetry {

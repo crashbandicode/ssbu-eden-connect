@@ -1,16 +1,18 @@
 //! Bounded, byte-oriented routing cache. Contents are only bootstrap hints.
 
 use mainline::Id;
+use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 /// Maximum number of input or output bytes a caller needs to allocate.
 pub const ROUTING_CACHE_MAX: usize = 2048;
 const HEADER: usize = 16;
-const RECORD: usize = 34;
+const RECORD: usize = 35;
 pub(crate) const CONTACTS_MAX: usize = 48;
-const VERSION: u16 = 1;
-const MAX_AGE: u64 = 24 * 60 * 60;
+const VERSION: u16 = 2;
+pub(crate) const MAX_MISSES: u8 = 3;
 const FUTURE_SKEW: u64 = 120;
 
 /// Select persistence explicitly before the first tick.
@@ -27,6 +29,7 @@ pub(crate) struct Contact {
     pub(crate) address: SocketAddrV4,
     pub(crate) id: Id,
     pub(crate) seen: u64,
+    pub(crate) misses: u8,
 }
 
 fn crc32(header: &[u8], records: &[u8]) -> u32 {
@@ -62,9 +65,12 @@ pub(crate) fn decode(input: &[u8], utc: u64) -> Vec<Contact> {
         let ip = Ipv4Addr::from(<[u8; 4]>::try_from(&bytes[..4]).unwrap());
         let address = SocketAddrV4::new(ip, u16::from_be_bytes([bytes[4], bytes[5]]));
         let id = Id::from(<[u8; 20]>::try_from(&bytes[6..26]).unwrap());
-        let seen = u64::from_le_bytes(bytes[26..].try_into().unwrap());
+        let seen = u64::from_le_bytes(bytes[26..34].try_into().unwrap());
+        let misses = bytes[34];
+        if misses >= MAX_MISSES {
+            return Vec::new();
+        }
         if seen == 0
-            || utc.saturating_sub(seen) > MAX_AGE
             || seen.saturating_sub(utc) > FUTURE_SKEW
             || !crate::room::public(address)
             || !id.is_valid_for_ip(ip)
@@ -72,23 +78,27 @@ pub(crate) fn decode(input: &[u8], utc: u64) -> Vec<Contact> {
             continue;
         }
         if let Some(old) = contacts
-            .iter()
+            .iter_mut()
             .find(|old| old.address == address || old.id == id)
         {
             if old.address != address || old.id != id {
                 return Vec::new();
             }
+            if (misses, Reverse(seen)) < (old.misses, Reverse(old.seen)) {
+                old.misses = misses;
+                old.seen = seen;
+            }
             continue;
         }
-        contacts.push(Contact { address, id, seen });
+        contacts.push(Contact { address, id, seen, misses });
     }
+    contacts.sort_by_key(|contact| (contact.misses, Reverse(contact.seen)));
+    let mut ips = HashSet::new();
+    contacts.retain(|contact| ips.insert(*contact.address.ip()));
     contacts
 }
 
 pub(crate) fn encode(out: &mut [u8], contacts: &[Contact]) -> io::Result<Option<usize>> {
-    if contacts.is_empty() {
-        return Ok(None);
-    }
     debug_assert!(contacts.len() <= CONTACTS_MAX);
     let size = HEADER + contacts.len() * RECORD;
     let out = out.get_mut(..size).ok_or(io::ErrorKind::InvalidInput)?;
@@ -101,7 +111,8 @@ pub(crate) fn encode(out: &mut [u8], contacts: &[Contact]) -> io::Result<Option<
         bytes[..4].copy_from_slice(&contact.address.ip().octets());
         bytes[4..6].copy_from_slice(&contact.address.port().to_be_bytes());
         bytes[6..26].copy_from_slice(contact.id.as_bytes());
-        bytes[26..].copy_from_slice(&contact.seen.to_le_bytes());
+        bytes[26..34].copy_from_slice(&contact.seen.to_le_bytes());
+        bytes[34] = contact.misses;
     }
     let crc = crc32(&out[..12], &out[HEADER..]);
     out[12..16].copy_from_slice(&crc.to_le_bytes());
@@ -118,11 +129,12 @@ mod tests {
             address: SocketAddrV4::new(ip, 4000),
             id: Id::from_ipv4(ip),
             seen,
+            misses: 0,
         }
     }
 
     #[test]
-    fn bounded_versioned_codec_and_expiry() {
+    fn bounded_versioned_codec_and_age_independent_validation() {
         let now = 100_000;
         let nodes = [contact(now)];
         let mut bytes = vec![0u8; ROUTING_CACHE_MAX];
@@ -132,7 +144,7 @@ mod tests {
         assert!(decode(&[], now).is_empty());
         assert!(decode(&bytes, now).is_empty());
         assert!(decode(&vec![0; ROUTING_CACHE_MAX + 1], now).is_empty());
-        assert!(decode(&bytes[..size], now + MAX_AGE + 1).is_empty());
+        assert_eq!(decode(&bytes[..size], now + 30 * 86_400)[0].seen, now);
         assert!(decode(&bytes[..size], now - FUTURE_SKEW - 1).is_empty());
         assert_eq!(decode(&bytes[..size], now)[0].address, nodes[0].address);
         assert_eq!(decode(&bytes[..size], now)[0].id, nodes[0].id);
@@ -150,19 +162,19 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_conflicts_and_partly_expired_records() {
+    fn duplicate_conflicts_and_one_contact_per_ip() {
         let now = 100_000;
         let node = contact(now);
-        let mut other = contact(now - MAX_AGE - 1);
+        let mut other = contact(now - 86_401);
         let mut bytes = vec![0u8; ROUTING_CACHE_MAX];
         let size = encode(&mut bytes, &[node, node]).unwrap().unwrap();
         assert_eq!(decode(&bytes[..size], now).len(), 1);
         other.address.set_port(node.address.port() + 1);
-        // Stale entries are discarded. A live conflicting mapping rejects the blob.
+        // Multiple historical routes on one IP do not occupy multiple flights.
+        other.id = Id::from_ipv4(*other.address.ip());
+        encode(&mut bytes, &[other, node]).unwrap();
+        assert_eq!(decode(&bytes[..size], now)[0].address, node.address);
         other.id = node.id;
-        encode(&mut bytes, &[node, other]).unwrap();
-        assert_eq!(decode(&bytes[..size], now).len(), 1);
-        other.seen = now;
         encode(&mut bytes, &[node, other]).unwrap();
         assert!(decode(&bytes[..size], now).is_empty());
     }

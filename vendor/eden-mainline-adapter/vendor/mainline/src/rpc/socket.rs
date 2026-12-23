@@ -151,7 +151,7 @@ impl KrpcSocket {
             next_tid: 0,
             server_mode: config.server_mode,
             inflight_requests: InflightRequests::new(config.request_timeout),
-            last_cleanup: Instant::now(),
+            last_cleanup: crate::eden_now(),
             local_addr,
             #[cfg(feature = "eden")]
             eden: false,
@@ -330,7 +330,7 @@ impl KrpcSocket {
     pub(super) fn eden_global_limit(&self) -> bool {
         self.inflight_requests.len() >= 256
             || (self.eden_krpc_window.len() >= EDEN_KRPC_PER_SECOND
-                && self.eden_krpc_window.front().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(1)))
+                && self.eden_krpc_window.front().is_some_and(|(at, _)| crate::eden_now().saturating_duration_since(*at) < Duration::from_secs(1)))
     }
 
     #[cfg(feature = "eden")]
@@ -386,7 +386,7 @@ impl KrpcSocket {
             self.received_datagram = false;
         }
 
-        let now = Instant::now();
+        let now = crate::eden_now();
         if now.duration_since(self.last_cleanup) > INFLIGHT_CLEANUP_INTERVAL {
             self.last_cleanup = now;
             self.inflight_requests.cleanup();
@@ -546,7 +546,7 @@ impl KrpcSocket {
             if !eden_destination(address, self.local_addr.ip().is_loopback(), false) {
                 return Err(std::io::Error::from(ErrorKind::PermissionDenied).into());
             }
-            let now = Instant::now();
+            let now = crate::eden_now();
             while self.eden_krpc_window.front().is_some_and(|(sent_at, _)| now.duration_since(*sent_at) >= Duration::from_secs(1)) {
                 self.eden_krpc_window.pop_front();
             }
@@ -559,7 +559,7 @@ impl KrpcSocket {
         self.socket.send_to(&message.to_bytes()?, address)?;
         #[cfg(feature = "eden")]
         if self.eden {
-            self.eden_krpc_window.push_back((Instant::now(), *address.ip()));
+            self.eden_krpc_window.push_back((crate::eden_now(), *address.ip()));
         }
         trace!(context = "socket_message_sending", message = ?message);
         Ok(())

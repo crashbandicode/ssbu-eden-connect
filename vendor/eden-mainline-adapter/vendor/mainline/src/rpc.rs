@@ -139,8 +139,8 @@ impl Rpc {
                     .expect("MAX_CACHED_BUCKETS is NonZeroUsize"),
             ),
 
-            last_table_refresh: Instant::now(),
-            last_table_ping: Instant::now(),
+            last_table_refresh: crate::eden_now(),
+            last_table_ping: crate::eden_now(),
 
             dht_size_estimates_sum: 0.0,
             responders_based_dht_size_estimates_count: 0,
@@ -790,14 +790,14 @@ impl Rpc {
     /// - Repopulates via bootstrap if table is empty or refresh is due
     /// - Updates last_table_refresh and last_table_ping timers as needed
     fn periodic_node_maintenance(&mut self) {
-        let refresh_is_due = self.last_table_refresh.elapsed() >= REFRESH_TABLE_INTERVAL;
-        let ping_is_due = self.last_table_ping.elapsed() >= PING_TABLE_INTERVAL;
+        let refresh_is_due = crate::eden_now().saturating_duration_since(self.last_table_refresh) >= REFRESH_TABLE_INTERVAL;
+        let ping_is_due = crate::eden_now().saturating_duration_since(self.last_table_ping) >= PING_TABLE_INTERVAL;
 
         // Decide first, act once: avoid double populate in the same tick.
         let should_populate = self.routing_table.is_empty() || refresh_is_due;
         #[cfg(feature = "eden")]
         let should_populate = should_populate && (!self.socket.eden_enabled() ||
-            (self.last_table_refresh.elapsed() >= socket::DEFAULT_REQUEST_TIMEOUT &&
+            (crate::eden_now().saturating_duration_since(self.last_table_refresh) >= socket::DEFAULT_REQUEST_TIMEOUT &&
                 !self.iterative_queries.values().any(|query|
                     matches!(query.request.request_type, RequestTypeSpecific::GetPeers(_)))));
 
@@ -839,7 +839,7 @@ impl Rpc {
     /// It will purge stale nodes from the routing table and periodcially ping nodes.
     /// It will reset the last_table_ping timer.
     fn ping_and_purge(&mut self) {
-        self.last_table_ping = Instant::now();
+        self.last_table_ping = crate::eden_now();
 
         let (to_purge, to_ping) = self.purge_and_ping_candidates();
 
@@ -892,7 +892,7 @@ impl Rpc {
     ///
     /// Reset the last_table_refresh timer.
     fn populate(&mut self) {
-        self.last_table_refresh = Instant::now();
+        self.last_table_refresh = crate::eden_now();
 
         if self.bootstrap.is_empty() {
             return;

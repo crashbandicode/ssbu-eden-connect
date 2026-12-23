@@ -30,9 +30,9 @@ const HINT_TTL_MS: u64 = 8_000;
 const AUTH_RECOVERY_MS: u64 = 2_000;
 const JOIN_WINDOW_MS: u64 = 12_000;
 const READY_MS: u64 = 600;
-const DISPLAY_MS: u64 = 30_000;
+const DISPLAY_MS: u64 = 300_000;
 const PREVIEW_MS: u64 = 8_000;
-const GRACE_MS: u64 = 15_000;
+const GRACE_MS: u64 = 60_000;
 const HOST_LAN_PORT: u16 = 52_362;
 const GUEST_LAN_PORT: u16 = 52_363;
 
@@ -161,8 +161,9 @@ struct Rotation {
     display_until: Option<u64>,
     refresh_marked: bool,
     preview_wait_until: Option<u64>,
-    depublished: bool,
+    display_ended: bool,
     lan_words: bool,
+    lan_publications: bool,
     edge: Option<RegisteredEpoch>,
     prepared: Option<Prepared>,
     grace: Option<Grace>,
@@ -294,8 +295,9 @@ impl SecureRendezvous {
             display_until: None,
             refresh_marked: false,
             preview_wait_until: None,
-            depublished: false,
+            display_ended: false,
             lan_words: false,
+            lan_publications: false,
             edge: None,
             prepared: None,
             grace: None,
@@ -392,7 +394,7 @@ impl SecureRendezvous {
         self.routing_started = true;
         if flags == super::RoutingStart::UseCache {
             self.dht.0.routing_start(
-                self.routes.main.into(), super::routing::decode(cache, utc_seconds),
+                self.routes.main.into(), super::routing::decode(cache, utc_seconds), !cache.is_empty(),
             );
         }
         Ok(())
@@ -403,7 +405,7 @@ impl SecureRendezvous {
         self.dht.0.fixture_request_time(now);
     }
 
-    /// Snapshot checked, recently replying contacts while the worker owns the room.
+    /// Merge recently checked and still-plausible saved contacts while the worker owns the room.
     pub fn routing_export(&self, out: &mut [u8], utc_seconds: u64) -> io::Result<Option<usize>> {
         if utc_seconds == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -509,11 +511,14 @@ impl SecureRendezvous {
             // Retire an out-of-window guest publication before the next DHT tick.
             self.advance_epoch(epoch, now)?;
         }
-        // KDF work may have crossed the display deadline. Stop old writes
-        // before advancing the socket, even when the entry sample was valid.
+        // KDF work can cross a display or grace deadline without a socket tick.
         let now = self.sample();
         if self.rotation.as_ref().is_some_and(|r| {
-            !r.depublished && r.display_until.is_some_and(|deadline| now >= deadline)
+            r.grace.as_ref().is_some_and(|grace| now >= grace.until)
+                || r.display_until.is_some_and(|deadline| {
+                    (!r.display_ended && now >= deadline)
+                        || (self.code.is_some() && now >= deadline.saturating_add(GRACE_MS))
+                })
         }) {
             self.prepare_host_rotation(epoch, utc_seconds, now, entropy)?;
         }
@@ -525,7 +530,7 @@ impl SecureRendezvous {
         if let Some(rotation) = &self.rotation {
             let preview = rotation.prepared.as_ref()
                 .map(|next| (next.epoch.routes.main.into(), next.epoch.generation));
-            let due_in = rotation.display_until.filter(|_| !rotation.depublished && preview.is_none())
+            let due_in = rotation.display_until.filter(|_| !rotation.display_ended && preview.is_none())
                 .map(|deadline| std::time::Duration::from_millis(
                     deadline.saturating_sub(PREVIEW_MS).saturating_sub(now)
                 ));
@@ -620,6 +625,13 @@ impl SecureRendezvous {
         generation: u64,
     ) -> bool {
         let Some(lan) = lan else { return true; };
+        Self::register_lan_publications(dht, lan, keys, side, generation)
+            & Self::register_lan_lookups(dht, routes, generation)
+    }
+
+    fn register_lan_publications(
+        dht: &mut Rendezvous, lan: LanConfig, keys: &EpochSecret, side: Side, generation: u64,
+    ) -> bool {
         let own = u32::from(lan.own);
         let words = [(own >> 16) as u16, own as u16, dht.local_addr().port()];
         let masks = keys.lan_masks(side);
@@ -630,10 +642,25 @@ impl SecureRendezvous {
                 ok &= dht.0.register_lan_word(id.into(), generation, Some(port));
             }
         }
+        ok
+    }
+
+    fn register_lan_lookups(dht: &mut Rendezvous, routes: &Routes, generation: u64) -> bool {
+        let mut ok = true;
         for id in routes.peer_lan {
             ok &= dht.0.register_lan_word(id.into(), generation, None);
         }
         ok
+    }
+
+    fn stop_lan_publications(
+        dht: &mut Rendezvous, keys: &EpochSecret, side: Side, generation: u64, installed: &mut bool,
+    ) {
+        if std::mem::take(installed) {
+            for id in keys.lan_ids(side) {
+                dht.0.stop_target(id.into(), generation);
+            }
+        }
     }
 
     fn register_peers(dht: &mut Rendezvous, routes: &Routes, generation: u64) -> bool {
@@ -661,14 +688,16 @@ impl SecureRendezvous {
         Ok(RegisteredEpoch { keys, routes, generation })
     }
 
-    fn use_host_epoch(&mut self, epoch: RegisteredEpoch) -> RegisteredEpoch {
+    fn use_host_epoch(&mut self, epoch: RegisteredEpoch, foreground: bool) -> RegisteredEpoch {
         let old = RegisteredEpoch {
             keys: std::mem::replace(&mut self.current, epoch.keys),
             routes: std::mem::replace(&mut self.routes, epoch.routes),
             generation: std::mem::replace(&mut self.generation, epoch.generation),
         };
-        self.dht.0.promote_publication(self.routes.main.into(), self.generation);
-        self.dht.0.prioritize_lookups([self.routes.peer, self.routes.peer_symmetric], self.generation);
+        if foreground {
+            self.dht.0.promote_publication(self.routes.main.into(), self.generation);
+            self.dht.0.prioritize_lookups([self.routes.peer, self.routes.peer_symmetric], self.generation);
+        }
         old
     }
 
@@ -682,15 +711,21 @@ impl SecureRendezvous {
         }
     }
 
-    fn ensure_lan_words(&mut self, rotation: &mut Rotation) -> io::Result<()> {
-        if !rotation.lan_words && self.lan.is_some() {
-            let ok = Self::register_lan(
-                &mut self.dht, self.lan, &self.current, self.side, &self.routes, self.generation,
-            );
-            if !ok {
+    fn ensure_lan_words(&mut self, rotation: &mut Rotation, allow_publication: bool) -> io::Result<()> {
+        let Some(lan) = self.lan else { return Ok(()); };
+        if !rotation.lan_words {
+            if !Self::register_lan_lookups(&mut self.dht, &self.routes, self.generation) {
                 return Err(io::Error::other("room target budget exhausted"));
             }
             rotation.lan_words = true;
+        }
+        if allow_publication && !rotation.lan_publications {
+            if !Self::register_lan_publications(
+                &mut self.dht, lan, &self.current, self.side, self.generation,
+            ) {
+                return Err(io::Error::other("room target budget exhausted"));
+            }
+            rotation.lan_publications = true;
         }
         Ok(())
     }
@@ -713,15 +748,13 @@ impl SecureRendezvous {
             self.drop_grace(rotation.grace.take().expect("expired grace"));
         }
         if let Some(deadline) = rotation.display_until {
-            if now >= deadline && !rotation.depublished {
-                self.dht.0.stop_publication(self.routes.main.into(), self.generation);
-                for id in self.current.lan_ids(self.side) {
-                    self.dht.0.stop_target(id.into(), self.generation);
-                }
-                if let Some(edge) = &rotation.edge {
-                    self.dht.0.stop_publication(edge.routes.main.into(), edge.generation);
-                }
-                rotation.depublished = true;
+            if now >= deadline && !rotation.display_ended {
+                // Keep public writes alive under the same credit budget during
+                // grace. The next invite owns the foreground publication.
+                self.dht.0.demote_publication(self.routes.main.into(), self.generation);
+                Self::stop_lan_publications(&mut self.dht, &self.current, self.side,
+                    self.generation, &mut rotation.lan_publications);
+                rotation.display_ended = true;
                 rotation.lan_words = false;
             }
             if now >= deadline.saturating_add(GRACE_MS) && self.code.take().is_some() {
@@ -741,17 +774,35 @@ impl SecureRendezvous {
             let next = rotation.prepared.take().expect("ineligible preview");
             self.dht.cancel(next.epoch.generation);
         }
+        if let Some(grace) = &mut rotation.grace {
+            if grace.edge.as_ref().is_some_and(|edge| !window.accepts(edge.keys.epoch())) {
+                self.dht.cancel(grace.edge.take().expect("ineligible grace edge").generation);
+            }
+            if !window.accepts(grace.primary.keys.epoch()) {
+                if let Some(edge) = grace.edge.take() {
+                    let old = std::mem::replace(&mut grace.primary, edge);
+                    self.dht.cancel(old.generation);
+                } else {
+                    self.drop_grace(rotation.grace.take().expect("out-of-window grace"));
+                }
+            }
+        }
         if window.adjacent.is_some() {
-            // Keep the active invite's LAN words. During overlap the retired
-            // invite retains its normal and symmetric routes within the same
-            // target budget, while its optional LAN queries yield to the edge.
+            // Keep current LAN reads. The previous invite's optional LAN
+            // lookups yield while both invites have public hour variants.
             if let Some(grace) = &rotation.grace {
                 for target in grace.primary.routes.peer_lan {
                     self.dht.0.stop_target(target.into(), grace.primary.generation);
                 }
             }
         }
-        if !rotation.depublished {
+        let dual_grace = rotation.grace.as_ref().is_some_and(|grace| grace.edge.is_some());
+        let allow_lan_publication = !(self.symmetric && dual_grace && window.adjacent.is_some());
+        if !allow_lan_publication {
+            Self::stop_lan_publications(&mut self.dht, &self.current, self.side,
+                self.generation, &mut rotation.lan_publications);
+        }
+        if self.code.is_some() {
             if !window.accepts(self.current.epoch()) {
                 let next = if let Some(edge) = rotation.edge.take() {
                     edge
@@ -761,12 +812,15 @@ impl SecureRendezvous {
                     self.dht.cancel(self.generation);
                     self.stage_epoch(rotation, keys, true)?
                 };
-                let old = self.use_host_epoch(next);
+                let old = self.use_host_epoch(next, !rotation.display_ended);
                 self.dht.cancel(old.generation);
                 rotation.lan_words = false;
+                rotation.lan_publications = false;
                 return Ok(());
             }
-            self.ensure_lan_words(rotation)?;
+            if !rotation.display_ended {
+                self.ensure_lan_words(rotation, allow_lan_publication)?;
+            }
             if let Some(other) = window.adjacent.filter(|_| rotation.edge.is_none()) {
                 let adjacent = if self.current.epoch() == window.current { other } else { window.current };
                 let code = self.code.as_ref().expect("published host code");
@@ -823,7 +877,7 @@ impl SecureRendezvous {
                 next.ack_marked = true;
             }
         }
-        if !rotation.depublished {
+        if !rotation.display_ended {
             let visible = window.accepts(self.current.epoch())
                 && self.dht.0.publication_close_acked(self.routes.main.into(), self.generation);
             if rotation.display_until.is_none() && visible {
@@ -857,7 +911,7 @@ impl SecureRendezvous {
             self.dht.cancel(prepared.epoch.generation);
             return Err(io::Error::other("room target budget exhausted"));
         }
-        let primary = self.use_host_epoch(prepared.epoch);
+        let primary = self.use_host_epoch(prepared.epoch, true);
         let expired = self.code.replace(prepared.code);
         let edge = rotation.edge.take();
         let until = rotation.display_until.expect("departing display").saturating_add(GRACE_MS);
@@ -877,7 +931,7 @@ impl SecureRendezvous {
         rotation.refresh_marked = false;
         self.marks.push(mark::NEXT_READY, now);
         rotation.preview_wait_until = None;
-        rotation.depublished = false;
+        rotation.display_ended = false;
         Ok(())
     }
 
@@ -1033,12 +1087,24 @@ impl SecureRendezvous {
             return Ok(());
         }
         if let Some(rotation) = &mut self.rotation {
-            if !rotation.depublished {
+            if self.symmetric && rotation.edge.is_some()
+                && rotation.grace.as_ref().is_some_and(|grace| grace.edge.is_some())
+            {
+                Self::stop_lan_publications(&mut self.dht, &self.current, self.side,
+                    self.generation, &mut rotation.lan_publications);
+            }
+            if self.code.is_some() {
                 Self::reset_main_route(&mut self.dht, &self.current, &mut self.routes,
-                    self.generation, self.symmetric, true, self.side)?;
+                    self.generation, self.symmetric, !rotation.display_ended, self.side)?;
                 if let Some(edge) = &mut rotation.edge {
                     Self::reset_main_route(&mut self.dht, &edge.keys, &mut edge.routes,
                         edge.generation, self.symmetric, false, self.side)?;
+                }
+            }
+            if let Some(grace) = &mut rotation.grace {
+                for epoch in std::iter::once(&mut grace.primary).chain(grace.edge.as_mut()) {
+                    Self::reset_main_route(&mut self.dht, &epoch.keys, &mut epoch.routes,
+                        epoch.generation, self.symmetric, false, self.side)?;
                 }
             }
             if let Some(prepared) = &mut rotation.prepared {
@@ -1770,26 +1836,26 @@ mod tests {
             let mut host = setup(Side::Host, time);
             host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
             host.tick(time, 0, &mut random).unwrap();
-            host.tick(time + 22, 22_000, &mut random).unwrap();
+            host.tick(time + (DISPLAY_MS - PREVIEW_MS) / 1_000, DISPLAY_MS - PREVIEW_MS, &mut random).unwrap();
             if promote {
                 let preview = host.rotation.as_ref().unwrap().prepared.as_ref().unwrap();
                 host.dht.0.fixture_ack(preview.epoch.routes.main.into(), preview.epoch.generation);
             }
-            host.tick(time + 30, 30_000, &mut random).unwrap();
-            let mut guest = setup(Side::Guest, time + 30);
+            host.tick(time + DISPLAY_MS / 1_000, DISPLAY_MS, &mut random).unwrap();
+            let mut guest = setup(Side::Guest, time + DISPLAY_MS / 1_000);
             let silent: Vec<_> = (0..count).map(|_| {
                 UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
             }).collect();
             for socket in &silent {
                 guest.offer(socket_addr(socket), epoch, 0);
             }
-            guest.tick(time + 30, 0, &mut random).unwrap();
+            guest.tick(time + DISPLAY_MS / 1_000, 0, &mut random).unwrap();
             let live = host.bound();
             guest.offer(live, epoch, 4_900);
             assert!(guest.queued.iter().any(|(r, _)| r.endpoint == live));
-            guest.tick(time + 34, 4_900, &mut random).unwrap();
+            guest.tick(time + DISPLAY_MS / 1_000 + 4, 4_900, &mut random).unwrap();
             // The stale probes expire before the live challenge arrives.
-            guest.tick(time + 35, 5_001, &mut random).unwrap();
+            guest.tick(time + DISPLAY_MS / 1_000 + 5, 5_001, &mut random).unwrap();
             assert!(guest.candidates.iter().any(|c| c.route.endpoint == live));
             // Only three ordinary slots. Fresh queued routes, including
             // the live peer, displace unsent silent retries, never refunding
@@ -1798,8 +1864,8 @@ mod tests {
             assert_eq!(guest.candidates.len(), CANDIDATES - 1);
             assert!(guest.previous_trials[0].is_none());
             for now in (5_002..11_950).step_by(50) {
-                let wall = time + 30 + now / 1_000;
-                host.tick(wall, 30_000 + now, &mut random).unwrap();
+                let wall = time + DISPLAY_MS / 1_000 + now / 1_000;
+                host.tick(wall, DISPLAY_MS + now, &mut random).unwrap();
                 guest.tick(wall, now, &mut random).unwrap();
                 if guest.progress().handoff_ready {
                     break;
@@ -1827,19 +1893,19 @@ mod tests {
         assert_eq!(host.current.epoch(), 10);
         assert_eq!(rotation.edge.as_ref().unwrap().keys.epoch(), 11);
         assert!(!rotation.lan_words);
-        host.tick(time + 22, 22_000, &mut random).unwrap();
+        host.tick(time + (DISPLAY_MS - PREVIEW_MS) / 1_000, DISPLAY_MS - PREVIEW_MS, &mut random).unwrap();
         let preview = host.rotation.as_ref().unwrap().prepared.as_ref().unwrap();
         assert_eq!(preview.epoch.keys.epoch(), 11);
         host.dht.0.fixture_ack(preview.epoch.routes.main.into(), preview.epoch.generation);
-        host.tick(time + 30, 30_000, &mut random).unwrap();
-        let window = EpochWindow::at(time + 31);
+        host.tick(time + DISPLAY_MS / 1_000, DISPLAY_MS, &mut random).unwrap();
+        let window = EpochWindow::at(time + DISPLAY_MS / 1_000 + 1);
         let rotation = host.rotation.as_deref();
         for epoch in [10, 11] {
-            let rules = SecureRendezvous::host_invites(rotation, &host.current, epoch, window, 31_000);
+            let rules = SecureRendezvous::host_invites(rotation, &host.current, epoch, window, DISPLAY_MS + 1_000);
             assert!(rules[1].is_some(), "both old-code publications are eligible during grace");
         }
-        let window = EpochWindow::at(39_720);
-        assert!(SecureRendezvous::host_invites(rotation, &host.current, 10, window, 124_000)
+        let window = EpochWindow::at(time + (DISPLAY_MS + GRACE_MS) / 1_000);
+        assert!(SecureRendezvous::host_invites(rotation, &host.current, 10, window, DISPLAY_MS + GRACE_MS)
             .into_iter().all(|invite| invite.is_none()));
     }
 
@@ -1873,13 +1939,14 @@ mod tests {
         }
         assert!(rotation.unwrap().lan_words);
 
-        for elapsed in (0..630).step_by(30) {
-            let due = elapsed + 22;
+        let display_seconds = DISPLAY_MS / 1_000;
+        for elapsed in (0..=2 * display_seconds).step_by(display_seconds as usize) {
+            let due = elapsed + (DISPLAY_MS - PREVIEW_MS) / 1_000;
             host.activity(due * 1_000);
             host.tick(time + due, due * 1_000, &mut entropy).unwrap();
             let next = host.rotation.as_ref().unwrap().prepared.as_ref().unwrap();
             host.dht.0.fixture_ack(next.epoch.routes.main.into(), next.epoch.generation);
-            let rotated = elapsed + 30;
+            let rotated = elapsed + display_seconds;
             host.tick(time + rotated, rotated * 1_000, &mut entropy).unwrap();
             let resumed = rotated + 1;
             host.tick(time + resumed, resumed * 1_000, &mut entropy).unwrap();
@@ -1887,12 +1954,12 @@ mod tests {
             assert!(host.rotation.as_ref().unwrap().lan_words);
         }
         let rotation = host.rotation.as_deref();
-        let window = EpochWindow::at(time + 631);
+        let window = EpochWindow::at(time + 3 * display_seconds + 1);
         assert_eq!(window.adjacent, None);
         assert!(rotation.unwrap().edge.is_none());
         assert_eq!(host.current.epoch(), 11);
-        assert!(SecureRendezvous::host_invites(rotation, &host.current, 11, window, 631_000)[0].is_some());
-        assert!(SecureRendezvous::host_invites(rotation, &host.current, 10, window, 631_000)
+        assert!(SecureRendezvous::host_invites(rotation, &host.current, 11, window, 3 * DISPLAY_MS + 1_000)[0].is_some());
+        assert!(SecureRendezvous::host_invites(rotation, &host.current, 10, window, 3 * DISPLAY_MS + 1_000)
             .into_iter().all(|invite| invite.is_none()));
     }
 
@@ -1902,9 +1969,10 @@ mod tests {
         room.dht.0.fixture_ack(room.routes.main.into(), room.generation);
         room.clock.fixed = Some(400);
         room.tick(37_800, 0, &mut random).unwrap();
-        room.clock.fixed = Some(30_399);
+        assert!(matches!(room.code_display(), CodeDisplay::Current { remaining_seconds: 300, .. }));
+        room.clock.fixed = Some(400 + DISPLAY_MS - 1);
         assert!(matches!(room.code_display(), CodeDisplay::Current { remaining_seconds: 1, .. }));
-        room.clock.fixed = Some(30_400);
+        room.clock.fixed = Some(400 + DISPLAY_MS);
         assert!(matches!(room.code_display(), CodeDisplay::Refreshing));
     }
 
@@ -1932,19 +2000,19 @@ mod tests {
 
     #[test]
     fn late_preview_after_three_minutes_across_the_hour_never_revives_the_old_invite() {
-        let start = 39_510;
+        let start = 39_275;
         let mut host = setup(Side::Host, start);
         host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
         host.tick(start, 0, &mut random).unwrap();
-        host.tick(start + 22, 22_000, &mut random).unwrap();
+        host.tick(start + (DISPLAY_MS - PREVIEW_MS) / 1_000, DISPLAY_MS - PREVIEW_MS, &mut random).unwrap();
         let preview = host.rotation.as_ref().unwrap().prepared.as_ref().unwrap();
         let (key, generation) = (preview.epoch.routes.main, preview.epoch.generation);
-        for elapsed in [30, 45, 89, 90, 91, 210] {
+        for elapsed in [300, 324, 325, 326, 360, 480] {
             let utc = start + elapsed;
             let now = elapsed * 1_000;
             host.tick(utc, now, &mut random).unwrap();
             assert!(matches!(host.code_display(), CodeDisplay::Refreshing));
-            if elapsed >= 45 {
+            if elapsed * 1_000 >= DISPLAY_MS + GRACE_MS {
                 assert!(host.code.is_none());
                 for epoch in [10, 11] {
                     let invites = SecureRendezvous::host_invites(
@@ -1955,14 +2023,14 @@ mod tests {
             }
         }
         host.dht.0.fixture_ack(key.into(), generation);
-        host.tick(start + 211, 211_000, &mut random).unwrap();
+        host.tick(start + 481, 481_000, &mut random).unwrap();
         assert_eq!(host.generation, generation);
         assert!(host.rotation.as_ref().unwrap().grace.is_none());
-        assert!(matches!(host.code_display(), CodeDisplay::Current { remaining_seconds: 30, .. }));
+        assert!(matches!(host.code_display(), CodeDisplay::Current { remaining_seconds: 300, .. }));
         let marks: Vec<_> = std::iter::from_fn(|| host.next_mark())
             .map(|m| (m.step, m.elapsed_ms)).collect();
         assert_eq!(marks.iter().filter(|(s, _)| *s == mark::REFRESHING).count(), 1);
-        assert!(marks.contains(&(mark::NEXT_READY, 211_000)));
+        assert!(marks.contains(&(mark::NEXT_READY, 481_000)));
     }
 
     #[test]
@@ -1973,30 +2041,30 @@ mod tests {
         assert!(matches!(host.code_display(), CodeDisplay::Refreshing));
         host.dht.0.fixture_ack(host.routes.main.into(), host.generation);
         host.tick(time, 0, &mut random).unwrap();
-        assert!(matches!(host.code_display(), CodeDisplay::Current { remaining_seconds: 30, .. }));
-        host.tick(time + 22, 22_000, &mut random).unwrap();
+        assert!(matches!(host.code_display(), CodeDisplay::Current { remaining_seconds: 300, .. }));
+        host.tick(time + (DISPLAY_MS - PREVIEW_MS) / 1_000, DISPLAY_MS - PREVIEW_MS, &mut random).unwrap();
         let preview = host.rotation.as_ref().unwrap().prepared.as_ref().unwrap();
         let (key, generation) = (preview.epoch.routes.main, preview.epoch.generation);
         assert_ne!(host.generation, generation);
-        host.tick(time + 30, 30_000, &mut random).unwrap();
+        host.tick(time + DISPLAY_MS / 1_000, DISPLAY_MS, &mut random).unwrap();
         assert!(matches!(host.code_display(), CodeDisplay::Refreshing));
         let invites = SecureRendezvous::host_invites(
-            host.rotation.as_deref(), &host.current, window.current, window, 30_000,
+            host.rotation.as_deref(), &host.current, window.current, window, DISPLAY_MS,
         );
         assert!(invites[0].is_none() && invites[1].is_some());
         host.dht.0.fixture_ack(key.into(), generation);
-        host.tick(time + 34, 34_000, &mut random).unwrap();
-        assert!(matches!(host.code_display(), CodeDisplay::Current { remaining_seconds: 30, .. }));
+        host.tick(time + DISPLAY_MS / 1_000 + 4, DISPLAY_MS + 4_000, &mut random).unwrap();
+        assert!(matches!(host.code_display(), CodeDisplay::Current { remaining_seconds: 300, .. }));
         let marks: Vec<_> = std::iter::from_fn(|| host.next_mark())
             .map(|m| (m.step, m.elapsed_ms)).collect();
         assert!(marks.contains(&(mark::READY, 0)));
-        assert!(marks.contains(&(mark::NEXT_PREPARED, 22_000)));
-        assert!(marks.contains(&(mark::REFRESHING, 30_000)));
-        assert!(marks.contains(&(mark::NEXT_ACK, 34_000)));
-        assert!(marks.contains(&(mark::NEXT_READY, 34_000)));
+        assert!(marks.contains(&(mark::NEXT_PREPARED, (DISPLAY_MS - PREVIEW_MS) as u32)));
+        assert!(marks.contains(&(mark::REFRESHING, DISPLAY_MS as u32)));
+        assert!(marks.contains(&(mark::NEXT_ACK, (DISPLAY_MS + 4_000) as u32)));
+        assert!(marks.contains(&(mark::NEXT_READY, (DISPLAY_MS + 4_000) as u32)));
         assert_eq!(host.generation, generation);
-        assert_eq!(host.rotation.as_ref().unwrap().grace.as_ref().unwrap().until, 45_000);
-        for (now, good) in [(44_999, true), (45_000, false)] {
+        assert_eq!(host.rotation.as_ref().unwrap().grace.as_ref().unwrap().until, DISPLAY_MS + GRACE_MS);
+        for (now, good) in [(DISPLAY_MS + GRACE_MS - 1, true), (DISPLAY_MS + GRACE_MS, false)] {
             let invites = SecureRendezvous::host_invites(
                 host.rotation.as_deref(), &host.current, window.current, window, now,
             );
@@ -2010,9 +2078,9 @@ mod tests {
         let time = 37_800;
         let window = EpochWindow::at(time);
         for (final_at, verified_at, allowed) in [
-            (44_999, 44_999, true),
-            (44_999, 45_000, false), // entered in grace, clock crossed during proof
-            (45_000, 45_000, false),
+            (DISPLAY_MS + GRACE_MS - 1, DISPLAY_MS + GRACE_MS - 1, true),
+            (DISPLAY_MS + GRACE_MS - 1, DISPLAY_MS + GRACE_MS, false), // entered in grace, clock crossed during proof
+            (DISPLAY_MS + GRACE_MS, DISPLAY_MS + GRACE_MS, false),
         ] {
             let mut entropy = |out: &mut [u8]| {
                 // Different from the locally injected initial digits. Fixture only.
@@ -2022,38 +2090,38 @@ mod tests {
             let mut room = setup(Side::Host, time);
             room.dht.0.fixture_ack(room.routes.main.into(), room.generation);
             room.tick(time, 0, &mut entropy).unwrap();
-            room.tick(time + 22, 22_000, &mut entropy).unwrap();
+            room.tick(time + (DISPLAY_MS - PREVIEW_MS) / 1_000, DISPLAY_MS - PREVIEW_MS, &mut entropy).unwrap();
             let preview = room.rotation.as_ref().unwrap().prepared.as_ref().unwrap();
             let (key, generation) = (preview.epoch.routes.main, preview.epoch.generation);
             room.dht.0.fixture_ack(key.into(), generation);
 
             let host_addr = room.bound();
             let guest_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
-            let mut guest = Guest::new(host_addr, &room.current, 29_900, &mut entropy).unwrap();
+            let mut guest = Guest::new(host_addr, &room.current, DISPLAY_MS - 100, &mut entropy).unwrap();
             let phase = |room: &SecureRendezvous, now| -> [bool; 2] {
                 SecureRendezvous::host_invites(room.rotation.as_deref(), &room.current, window.current, window, now)
                     .map(|invite| invite.is_some())
             };
-            assert_eq!(phase(&room, 29_900), [true, false]);
-            let hello = *guest.outbound(29_900).unwrap();
+            assert_eq!(phase(&room, DISPLAY_MS - 100), [true, false]);
+            let hello = *guest.outbound(DISPLAY_MS - 100).unwrap();
             let invites = SecureRendezvous::host_invites(
-                room.rotation.as_deref(), &room.current, window.current, window, 29_900,
+                room.rotation.as_deref(), &room.current, window.current, window, DISPLAY_MS - 100,
             );
             let challenge = room.host.as_mut().unwrap().receive_invites(
-                guest_addr, &hello, invites, 29_900, &mut entropy,
+                guest_addr, &hello, invites, DISPLAY_MS - 100, &mut entropy,
             ).unwrap().unwrap();
-            guest.receive(host_addr, &challenge, &room.current, 29_901, &mut entropy).unwrap();
+            guest.receive(host_addr, &challenge, &room.current, DISPLAY_MS - 99, &mut entropy).unwrap();
 
-            room.tick(time + 30, 30_000, &mut entropy).unwrap();
-            assert_eq!(phase(&room, 30_000), [true, true]);
+            room.tick(time + DISPLAY_MS / 1_000, DISPLAY_MS, &mut entropy).unwrap();
+            assert_eq!(phase(&room, DISPLAY_MS), [true, true]);
             let invites = SecureRendezvous::host_invites(
-                room.rotation.as_deref(), &room.current, window.current, window, 30_001,
+                room.rotation.as_deref(), &room.current, window.current, window, DISPLAY_MS + 1,
             );
-            let guest_share = *guest.outbound(30_001).unwrap();
+            let guest_share = *guest.outbound(DISPLAY_MS + 1).unwrap();
             let answer = room.host.as_mut().unwrap().receive_invites(
-                guest_addr, &guest_share, invites, 30_001, &mut entropy,
+                guest_addr, &guest_share, invites, DISPLAY_MS + 1, &mut entropy,
             ).unwrap().unwrap();
-            guest.receive(host_addr, &answer, invites[1].unwrap().keys, 30_002, &mut entropy).unwrap();
+            guest.receive(host_addr, &answer, invites[1].unwrap().keys, DISPLAY_MS + 2, &mut entropy).unwrap();
 
             // An independent previous-slot attempt near cutoff can reach key confirmation.
             let start = final_at - 3;
@@ -2547,14 +2615,14 @@ mod tests {
         assert_eq!(state(&host, normal), Some((true, false)));
         assert_eq!(state(&host, symmetric), Some((true, true)));
         host.dht.0.fixture_ack(symmetric, generation);
-        host.tick(utc + 22, 22_000, &mut random).unwrap();
+        host.tick(utc + (DISPLAY_MS - PREVIEW_MS) / 1_000, DISPLAY_MS - PREVIEW_MS, &mut random).unwrap();
         let preview = &host.rotation.as_ref().unwrap().prepared.as_ref().unwrap().epoch;
         host.dht.0.fixture_ack(preview.routes.main.into(), preview.generation);
-        host.tick(utc + 30, 30_000, &mut random).unwrap();
+        host.tick(utc + DISPLAY_MS / 1_000, DISPLAY_MS, &mut random).unwrap();
         assert_eq!(state(&host, normal), Some((true, false)));
-        assert_eq!(state(&host, symmetric), Some((true, false)));
+        assert_eq!(state(&host, symmetric), Some((true, true)));
         assert!(host.rotation.as_ref().unwrap().grace.is_some());
-        host.tick(utc + 45, 45_000, &mut random).unwrap();
+        host.tick(utc + (DISPLAY_MS + GRACE_MS) / 1_000, DISPLAY_MS + GRACE_MS, &mut random).unwrap();
         assert_eq!(state(&host, normal), None);
         assert_eq!(state(&host, symmetric), None);
     }
@@ -2752,3 +2820,6 @@ mod nat_fixture;
 mod lan_fixture;
 #[cfg(test)]
 mod cross_room_fixture;
+
+#[cfg(test)]
+mod cold_gate;

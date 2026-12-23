@@ -3,6 +3,7 @@ use crate::common::{
     PutRequestSpecific, RequestSpecific, RequestTypeSpecific, ResponseSpecific,
 };
 use crate::{Id, Node};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -22,8 +23,18 @@ pub struct EdenRpc {
 struct RoutingCache {
     startup_target: Id,
     startup_dispatched: bool,
-    hints: Vec<(Id, SocketAddrV4)>,
+    had_blob: bool,
+    hints: Vec<SavedContact>,
     seen: Vec<CheckedContact>,
+}
+
+struct SavedContact {
+    id: Id,
+    address: SocketAddrV4,
+    seen: u64,
+    misses: u8,
+    probed: bool,
+    outstanding: Option<u32>,
 }
 
 struct CheckedContact {
@@ -48,7 +59,7 @@ impl RoutingCache {
         if self.seen.len() == MATCHED_CONTACTS_MAX {
             self.seen.remove(0);
         }
-        self.seen.push(CheckedContact { id, address, seen: Instant::now(), from_cache });
+        self.seen.push(CheckedContact { id, address, seen: crate::eden_now(), from_cache });
     }
 }
 
@@ -244,11 +255,17 @@ impl EdenRpc {
 
     /// Stage bounded saved contacts for the current main traversal only.
     /// They remain hints until validated by an ordinary matched response.
-    pub fn routing_start(&mut self, startup_target: Id, mut hints: Vec<(Id, SocketAddrV4)>) {
-        hints.truncate(CACHE_CONTACTS_MAX);
-        hints.sort_unstable_by_key(|(id, _)| id.xor(&startup_target));
+    pub fn routing_start(
+        &mut self, startup_target: Id, hints: Vec<(Id, SocketAddrV4, u64, u8)>, had_blob: bool,
+    ) {
+        let mut hints: Vec<_> = hints.into_iter().take(CACHE_CONTACTS_MAX)
+            .map(|(id, address, seen, misses)| SavedContact {
+                id, address, seen, misses, probed: false, outstanding: None,
+            })
+            .collect();
+        hints.sort_unstable_by_key(|hint| (hint.misses, Reverse(hint.seen), hint.id.xor(&startup_target)));
         self.routing_cache = Some(Box::new(RoutingCache {
-            startup_target, startup_dispatched: false, hints, seen: Vec::new(),
+            startup_target, startup_dispatched: false, had_blob, hints, seen: Vec::new(),
         }));
     }
 
@@ -261,7 +278,8 @@ impl EdenRpc {
     /// Report whether DNS failure alone would prematurely end cached startup.
     pub fn cache_bootstrap_active(&self) -> bool {
         self.routing_cache.as_ref().is_some_and(|cache| {
-            !cache.hints.is_empty() || self.rpc.iterative_queries.get(&cache.startup_target)
+            (!cache.startup_dispatched && !cache.hints.is_empty())
+                || self.rpc.iterative_queries.get(&cache.startup_target)
                 .is_some_and(|query| query.eden_cache_active(&self.rpc.socket))
                 || cache.seen.iter().any(|contact| contact.from_cache && self.is_current(contact))
         })
@@ -273,18 +291,31 @@ impl EdenRpc {
         })
     }
 
-    /// Current non-stale table contacts with positive matched-response provenance,
-    /// most recent first. Cache timestamps and unknown referrals never qualify.
+    /// Contacts with positive matched-response provenance, most recent first.
+    /// A valid reply with peer values need not enter the Mainline routing table.
     pub fn routing_contacts(&self) -> impl Iterator<Item = (Id, SocketAddrV4, Instant)> + '_ {
         self.routing_cache.iter().flat_map(|cache| cache.seen.iter().rev())
-            .filter(|contact| self.is_current(contact))
             .map(|contact| (contact.id, contact.address, contact.seen))
+    }
+
+    /// Previous contacts still plausible after this attempt, newest first.
+    /// A cache probe stays live on the socket when its traversal is cancelled.
+    pub fn retained_contacts(&self) -> impl Iterator<Item = (Id, SocketAddrV4, u64, u8)> + '_ {
+        self.routing_cache.iter().flat_map(|cache| &cache.hints).map(|hint| {
+            let missed = hint.outstanding.is_some_and(|tid| !self.rpc.socket.inflight(tid));
+            (hint.id, hint.address, hint.seen, hint.misses.saturating_add(u8::from(missed)))
+        })
+    }
+
+    /// Whether export must replace a previously read blob, even with zero contacts.
+    pub fn replaces_routing_blob(&self) -> bool {
+        self.routing_cache.as_ref().is_some_and(|cache| cache.had_blob)
     }
 
     /// Start a traversal unless one is already collecting this target.
     pub fn get_peers(&mut self, target: Id) -> bool {
         let cache = self.routing_cache.as_mut().filter(|cache|
-            cache.startup_target == target && !cache.hints.is_empty()
+            cache.startup_target == target && cache.hints.iter().any(|hint| !hint.probed)
         );
         if self.rpc.iterative_queries.contains_key(&target)
             || (cache.is_none() && self.rpc.bootstrap.is_empty() && self.rpc.routing_table().size() == 0)
@@ -294,7 +325,10 @@ impl EdenRpc {
         self.rpc.get(GetRequestSpecific::GetPeers(GetPeersRequestArguments { info_hash: target }), None);
         if let Some(cache) = cache {
             cache.startup_dispatched = true;
-            let hints = std::mem::take(&mut cache.hints).into_iter().map(|(_, address)| address);
+            // A completed live traversal can leave unsent hints behind. The
+            // same no-value recovery may pick those up without re-probing
+            // earlier hints or holding completion on stale work.
+            let hints = cache.hints.iter().filter(|hint| !hint.probed).map(|hint| hint.address);
             if let Some(query) = self.rpc.iterative_queries.get_mut(&target) {
                 query.queue_cache(hints.collect());
             }
@@ -331,7 +365,7 @@ impl EdenRpc {
     fn dispatch_visits(&mut self, main: Option<Id>, paused: &[Id], secondary: &[Id], preview: bool) {
         let socket = &mut self.rpc.socket;
         let queries = &mut self.rpc.iterative_queries;
-        let now = Instant::now();
+        let now = crate::eden_now();
         let window = Duration::from_secs(1);
         self.rate_ready.retain(|_, ready| *ready > now);
         self.last_priority.retain(|_, sent| now.duration_since(*sent) < window);
@@ -369,23 +403,43 @@ impl EdenRpc {
                 super::iterative_query::EdenDispatch::Deferred => {
                     self.traversal_refusals = self.traversal_refusals.saturating_add(1);
                     if socket.eden_global_limit() { break; }
-                    if let Some(ready) = socket.eden_rate_ready_at(visit.address, Instant::now()) {
+                    if let Some(ready) = socket.eden_rate_ready_at(visit.address, crate::eden_now()) {
                         self.rate_ready.insert(ip, ready);
                     }
                     blocked.insert(ip);
                 }
-                super::iterative_query::EdenDispatch::Sent if preferred(&visit) => {
-                    self.last_priority.insert(ip, Instant::now());
+                super::iterative_query::EdenDispatch::Sent => {
+                    if preferred(&visit) {
+                        self.last_priority.insert(ip, crate::eden_now());
+                    }
+                    if let Some(cache) = self.routing_cache.as_mut().filter(|cache| cache.startup_target == target) {
+                        if let Some(hint) = cache.hints.iter_mut().find(|hint| hint.address == visit.address) {
+                            // A seed or live referral can do the first visit.
+                            // Keep its lifecycle ordinary, including early retry.
+                            hint.probed = true;
+                        }
+                    }
                 }
-                _ => {}
+                super::iterative_query::EdenDispatch::Rejected => {}
             }
         }
         if !preview {
-            if let Some(cache) = &self.routing_cache {
+            if let Some(cache) = &mut self.routing_cache {
                 let target = cache.startup_target;
                 if !paused.contains(&target) {
                     if let Some(query) = queries.get_mut(&target) {
-                        self.traversal_refusals = self.traversal_refusals.saturating_add(query.send_cache(socket));
+                        let mut occupied: HashSet<_> = cache.hints.iter()
+                            .filter(|hint| hint.outstanding.is_some_and(|tid| socket.inflight(tid)))
+                            .map(|hint| *hint.address.ip())
+                            .collect();
+                        let refused = query.send_cache(socket, &mut occupied, |address, tid| {
+                            if let Some(hint) = cache.hints.iter_mut().find(|hint| hint.address == address) {
+                                debug_assert!(!hint.probed);
+                                hint.probed = true;
+                                hint.outstanding = Some(tid);
+                            }
+                        });
+                        self.traversal_refusals = self.traversal_refusals.saturating_add(refused);
                     }
                 }
             }
@@ -501,6 +555,13 @@ impl EdenRpc {
             reply.traversal = query.is_some_and(|query| query.is_inflight_query_request(reply.transaction));
             let from_cache = query.is_some_and(|query| query.eden_from_cache(reply.transaction));
             if let Some(cache) = &mut self.routing_cache {
+                if let Some(hint) = cache.hints.iter_mut().find(|hint| {
+                    hint.address == reply.from && hint.outstanding == Some(reply.transaction)
+                }) {
+                    // A matched error or an invalid identity is not a renewal,
+                    // but it also does not establish an unanswered probe.
+                    hint.outstanding = None;
+                }
                 let validated = reply.author.filter(|id| id.is_valid_for_ip(*reply.from.ip()));
                 if let Some(id) = validated.filter(|_| reply.peer_response) {
                     if from_cache && reply.traversal {

@@ -209,7 +209,7 @@ mod tests {
             id: Id::from_str("5a3ce9c14e7a08645677bbd1cfe7d8f956d53256").unwrap(),
             address: SocketAddrV4::new([21, 75, 31, 124].into(), 0),
             token: None,
-            last_seen: Instant::now(),
+            last_seen: crate::eden_now(),
         }));
 
         let mut closest_nodes = ClosestNodes::new(*unsecure.id());

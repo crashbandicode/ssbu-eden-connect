@@ -102,6 +102,12 @@ impl Id {
         from_ipv4_and_r(bytes[1..].try_into().expect("infallible"), ipv4, bytes[0])
     }
 
+    /// Deterministic BEP 42 identity for scripted network fixtures.
+    #[cfg(feature = "eden-test-clock")]
+    pub fn eden_fixture_ipv4(ipv4: Ipv4Addr, label: u8) -> Self {
+        from_ipv4_and_r([label; 20], ipv4, label)
+    }
+
     /// Validate that this Id is valid with respect to [BEP_0042](http://bittorrent.org/beps/bep_0042.html).
     pub fn is_valid_for_ip(&self, ipv4: Ipv4Addr) -> bool {
         if ipv4.is_private() || ipv4.is_link_local() || ipv4.is_loopback() {

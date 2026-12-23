@@ -55,7 +55,7 @@ impl InflightRequests {
         if let Some(now) = self.fixture_time {
             return now;
         }
-        Instant::now()
+        crate::eden_now()
     }
 
     /// Add a new inflight request O(log n)

@@ -1,0 +1,8 @@
+# Measured 2026-12-23 on f77f9ed04168ba9f9246a9cb9fca5b937b89cd96.
+# Counts are successful socket sends from Join through mutual authentication.
+# shape             confirmed_ms  host_dht host_edp3 guest_dht guest_edp3 other_dht other_edp3
+same-network        40            0        4         16        4          0         0
+wan-lan-off         370           3        4         16        5          0         0
+wan-lan-on          370           3        4         19        7          0         0
+two-rooms           45            0        4         19        5          13        2
+two-address-guest   40            0        4         16        4          0         0

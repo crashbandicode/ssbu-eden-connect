@@ -142,6 +142,7 @@ struct FastLookup {
     next_round: Instant,
     interval: Duration,
     rounds: u8,
+    paced_acks: Vec<Id>,
 }
 
 impl FastLookup {
@@ -151,6 +152,7 @@ impl FastLookup {
             next_round: now + FAST_LOOKUP_START,
             interval: FAST_LOOKUP_START,
             rounds: 0,
+            paced_acks: Vec::new(),
         }
     }
 
@@ -160,6 +162,7 @@ impl FastLookup {
 
     fn advance(&mut self, now: Instant) {
         self.rounds += 1;
+        self.paced_acks.clear();
         self.interval = (self.interval * 2).min(FAST_LOOKUP_BACKOFF_MAX);
         self.next_round = now + self.interval;
     }
@@ -233,7 +236,7 @@ impl Room {
     }
 
     fn from_rpc(rpc: EdenRpc, lan: bool) -> Self {
-        let created = Instant::now();
+        let created = mainline::eden_now();
         Self {
             rpc, targets: Vec::new(), main: None, pending: HashMap::new(), events: VecDeque::new(),
             preview: None, preview_reserve: Duration::ZERO,
@@ -257,11 +260,11 @@ impl Room {
     }
 
     pub(crate) fn set_own_mapping(&mut self, endpoint: Option<SocketAddrV4>) {
-        self.own_mapping = endpoint.map(|address| (address, Instant::now()));
+        self.own_mapping = endpoint.map(|address| (address, mainline::eden_now()));
     }
 
     pub(crate) fn own_mapping(&self) -> Option<SocketAddrV4> {
-        self.own_mapping.filter(|(_, observed)| observed.elapsed() < LOOKUP_RECOVERY * 4)
+        self.own_mapping.filter(|(_, observed)| mainline::eden_now().saturating_duration_since(*observed) < LOOKUP_RECOVERY * 4)
             .map(|(endpoint, _)| endpoint)
     }
 
@@ -279,8 +282,8 @@ impl Room {
         }
     }
 
-    pub(crate) fn routing_start(&mut self, target: Id, hints: Vec<crate::secure::routing::Contact>) {
-        self.rpc.routing_start(target, hints.into_iter().map(|hint| (hint.id, hint.address)).collect());
+    pub(crate) fn routing_start(&mut self, target: Id, hints: Vec<crate::secure::routing::Contact>, had_blob: bool) {
+        self.rpc.routing_start(target, hints.into_iter().map(|hint| (hint.id, hint.address, hint.seen, hint.misses)).collect(), had_blob);
     }
 
     #[cfg(test)]
@@ -293,17 +296,27 @@ impl Room {
     }
 
     pub(crate) fn routing_export(&self, out: &mut [u8], utc: u64) -> io::Result<Option<usize>> {
-        use crate::secure::routing::{encode, Contact, CONTACTS_MAX};
+        use crate::secure::routing::{encode, Contact, CONTACTS_MAX, MAX_MISSES};
+        use std::cmp::Reverse;
 
-        let now = Instant::now();
+        let now = mainline::eden_now();
         let mut contacts: Vec<Contact> = Vec::new();
-        for (id, address, seen) in self.rpc.routing_contacts() {
+        let observed = self.rpc.routing_contacts().map(|(id, address, seen)| {
+            (id, address, utc.saturating_sub(now.saturating_duration_since(seen).as_secs()), 0)
+        });
+        let mut saved: Vec<_> = self.rpc.retained_contacts().collect();
+        saved.sort_by_key(|(_, _, seen, misses)| (*misses, Reverse(*seen)));
+        for (id, address, seen, misses) in observed.chain(saved) {
             if contacts.len() == CONTACTS_MAX { break; }
-            let seen = utc.saturating_sub(now.saturating_duration_since(seen).as_secs());
-            if seen == 0 || !public(address) || contacts.iter().any(|c| c.address.ip() == address.ip()) {
+            if seen == 0 || misses >= MAX_MISSES || !public(address)
+                || contacts.iter().any(|c| c.address.ip() == address.ip() || c.id == id)
+            {
                 continue;
             }
-            contacts.push(Contact { address, id, seen });
+            contacts.push(Contact { address, id, seen, misses });
+        }
+        if contacts.is_empty() && !self.rpc.replaces_routing_blob() {
+            return Ok(None);
         }
         encode(out, &contacts)
     }
@@ -352,7 +365,7 @@ impl Room {
         }) {
             target.sustain_lookup = true;
             if target.publish.is_some() && target.fast.is_none() {
-                target.fast = Some(FastLookup::new(Instant::now()));
+                target.fast = Some(FastLookup::new(mainline::eden_now()));
             }
         }
     }
@@ -378,6 +391,12 @@ impl Room {
         self.events.retain(|event| event.target != Some(id) || event.generation != generation);
         self.pending.retain(|_, pending| pending.target != id || pending.generation != generation);
         self.fast_pending.retain(|_, pending| pending.target != id || pending.generation != generation);
+        if self.main == Some((id, generation)) {
+            self.main = None;
+        }
+    }
+
+    pub(crate) fn demote_publication(&mut self, id: Id, generation: u64) {
         if self.main == Some((id, generation)) {
             self.main = None;
         }
@@ -419,7 +438,7 @@ impl Room {
                     self.main = None;
                 }
                 target.generation = generation;
-                target.since = Instant::now();
+                target.since = mainline::eden_now();
                 target.queried = target.since;
                 target.fast = None;
                 target.ordinary = None;
@@ -452,14 +471,14 @@ impl Room {
                 }
             }
             if target.publish.is_none() && target.fast.is_none() {
-                target.fast = Some(FastLookup::new(Instant::now()));
+                target.fast = Some(FastLookup::new(mainline::eden_now()));
             }
             target.requested = true;
         } else {
             if self.targets.len() == MAX_TARGETS {
                 return false;
             }
-            let now = Instant::now();
+            let now = mainline::eden_now();
             self.targets.push(Target {
                 id, generation, since: now, queried: now,
                 fast: publish.is_none().then(|| FastLookup::new(now)), ordinary: None,
@@ -611,7 +630,7 @@ impl Room {
         PublicationStats {
             acks: publication.acks,
             published: target.candidates.iter()
-                .filter(|candidate| candidate.ack.is_some_and(|ack| ack.elapsed() < TOKEN_AGE))
+                .filter(|candidate| candidate.ack.is_some_and(|ack| mainline::eden_now().saturating_duration_since(ack) < TOKEN_AGE))
                 .count() as u32,
         }
     }
@@ -651,7 +670,7 @@ impl Room {
             }
         }
         debug_assert!(self.events.len() < MAX_EVENTS);
-        event.time_ms = self.created.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        event.time_ms = mainline::eden_now().saturating_duration_since(self.created).as_millis().min(u128::from(u64::MAX)) as u64;
         self.sequence = self.sequence.saturating_add(1);
         event.sequence = self.sequence;
         self.events.push_back(event);
@@ -684,13 +703,17 @@ impl Room {
         let urgent = self.waiting_for_close_ack().is_some() || preview.is_some();
         if urgent {
             self.dispatch_publications();
+        } else if self.prefer_peer_issuers {
+            // A fast read would occupy this tuple until its reply or timeout.
+            // Give an already-tokened shared write the available turn first.
+            self.dispatch_publication_turn(true);
         }
         let waiting = self.waiting_for_close_ack();
         let paused = waiting.map_or_else(Vec::new, |index| self.optional_targets(index));
         let main = waiting.map(|index| self.targets[index].id);
         let main_first_pass = waiting.filter(|&index| self.targets[index].publish.as_ref()
             .is_some_and(|publication| !publication.traversal_completed)).map(|index| self.targets[index].id);
-        let now = Instant::now();
+        let now = mainline::eden_now();
         self.start_traversals(now, &paused, main_first_pass);
         // A cached preview can sit behind dozens of older first visits to
         // one IP. Give it the existing single overtake before rechecks.
@@ -739,7 +762,7 @@ impl Room {
         close.sort_unstable();
         let alternatives = close.into_iter().take(REPLICAS).map(|(_, address)| address).collect::<Vec<_>>();
         if !self.rpc.retry_token(id, &alternatives, now) { return false; }
-        self.fast_window.push_back(Instant::now());
+        self.fast_window.push_back(mainline::eden_now());
         self.fast_remaining -= 1;
         self.targets[index].publish.as_mut().expect("main publication").token_retried = true;
         true
@@ -783,60 +806,93 @@ impl Room {
                 let accelerated = !satisfied && fast_slots > 0 && self.fast_remaining > 0 && fast.active(now);
                 if accelerated {
                     fast_slots -= 1;
-                    if now >= fast.next_round {
+                    let native_round = now >= fast.next_round;
+                    let mut pacing = target.ordinary.as_mut()
+                        .filter(|ordinary| prioritize_acks && ordinary.foreground);
+                    let paced_ack_due = fast.paced_acks.len() < REPLICAS - 1
+                        && pacing.as_ref().is_some_and(|ordinary| now >= ordinary.next_send);
+                    if !native_round && !paced_ack_due { continue; }
+
+                    let acknowledged = ready_responders(&target.candidates,
+                        pacing.as_ref().and_then(|ordinary| ordinary.ack_cursor), now)
+                        .filter(|candidate| prioritize_acks && candidate.open_ack(now)
+                            && !fast.paced_acks.contains(&candidate.id));
+                    let closest = if native_round {
+                        // Leave at least one slot for a non-ACK responder. Reads
+                        // already paced out of this burst reduce its remainder.
+                        let slots = REPLICAS - fast.paced_acks.len();
                         let other = ready_responders(&target.candidates, None, now)
-                            .filter(|candidate| !(prioritize_acks && candidate.open_ack(now)));
-                        let ack_slots = REPLICAS - usize::from(other.clone().next().is_some());
-                        let acknowledged = ready_responders(&target.candidates, None, now)
-                            .filter(|candidate| prioritize_acks && candidate.open_ack(now));
-                        let closest = acknowledged.clone().take(ack_slots).chain(other)
-                            .chain(acknowledged.skip(ack_slots)).take(REPLICAS)
-                            .map(|candidate| (candidate.address, candidate.id))
-                            .collect::<Vec<_>>();
-                        if !closest.is_empty() {
-                            let before = sent;
-                            let mut retry_at = None;
-                            for (address, issuer) in closest {
-                                if self.fast_remaining == 0 || self.fast_window.len() >= FAST_QUERIES_PER_SECOND {
+                            .filter(|candidate| !(prioritize_acks && candidate.open_ack(now))
+                                && !fast.paced_acks.contains(&candidate.id));
+                        let ack_slots = slots - usize::from(other.clone().next().is_some());
+                        acknowledged.clone().take(ack_slots).chain(other)
+                            .chain(acknowledged.skip(ack_slots)).take(slots)
+                            .map(|candidate| (candidate.address, candidate.id, candidate.open_ack(now)))
+                            .collect::<Vec<_>>()
+                    } else {
+                        acknowledged.map(|candidate| (candidate.address, candidate.id, true)).collect()
+                    };
+                    if closest.is_empty() {
+                        // If the only live issuers already received their slice of this
+                        // burst, advance normally instead of retrying them every tick.
+                        if native_round && !fast.paced_acks.is_empty() {
+                            fast.advance(now);
+                        }
+                        continue;
+                    }
+
+                    let before = sent;
+                    let mut retry_at = None;
+                    for (address, issuer, acknowledged) in closest {
+                        if self.fast_remaining == 0 || self.fast_window.len() >= FAST_QUERIES_PER_SECOND {
+                            break;
+                        }
+                        match self.rpc.fast_get_peers(address, target.id) {
+                            Ok(transaction) => {
+                                let sent_at = mainline::eden_now();
+                                self.fast_window.push_back(sent_at);
+                                self.fast_remaining -= 1;
+                                sent += 1;
+                                self.fast_pending.insert(transaction, FastPending {
+                                    target: target.id, generation: target.generation, address, issuer,
+                                    expires: sent_at + TIMEOUT,
+                                });
+                                if let Some(ordinary) = pacing.as_deref_mut().filter(|_| acknowledged) {
+                                    ordinary.next_send = now + LOOKUP_RECOVERY / REPLICAS as u32;
+                                    ordinary.ack_cursor = Some(issuer);
+                                    ordinary.waiting.retain(|node| *node != (address, issuer));
+                                }
+                                if !native_round {
+                                    fast.paced_acks.push(issuer);
                                     break;
                                 }
-                                match self.rpc.fast_get_peers(address, target.id) {
-                                    Ok(transaction) => {
-                                        let sent_at = Instant::now();
-                                        self.fast_window.push_back(sent_at);
-                                        self.fast_remaining -= 1;
-                                        sent += 1;
-                                        self.fast_pending.insert(transaction, FastPending {
-                                            target: target.id, generation: target.generation, address, issuer,
-                                            expires: sent_at + TIMEOUT,
-                                        });
-                                    }
-                                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                                        let blocked_at = Instant::now();
-                                        let ready = self.rpc.rate_ready_at(address, blocked_at)
-                                            .unwrap_or(blocked_at + Duration::from_millis(25));
-                                        retry_at = Some(retry_at.map_or(ready, |old: Instant| old.min(ready)));
-                                    }
-                                    Err(_) => {
-                                        if let Some(candidate) = target.candidates.iter_mut()
-                                            .find(|candidate| candidate.address == address && candidate.id == issuer)
-                                        {
-                                            candidate.lookup_misses = FAST_LOOKUP_MISSES;
-                                        }
-                                        self.deferred = self.deferred.saturating_add(1);
-                                    }
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                if native_round {
+                                    let blocked_at = mainline::eden_now();
+                                    let ready = self.rpc.rate_ready_at(address, blocked_at)
+                                        .unwrap_or(blocked_at + Duration::from_millis(25));
+                                    retry_at = Some(retry_at.map_or(ready, |old: Instant| old.min(ready)));
                                 }
                             }
-                            if sent == before {
-                                // Preserve this round. A paced responder retries at
-                                // its actual wire slot; other transient failures keep
-                                // a short recovery delay within the same fast window.
-                                fast.next_round = retry_at.unwrap_or_else(|| {
-                                    Instant::now() + Duration::from_millis(175)
-                                });
-                            } else {
-                                fast.advance(Instant::now());
+                            Err(_) => {
+                                if let Some(candidate) = target.candidates.iter_mut()
+                                    .find(|candidate| candidate.address == address && candidate.id == issuer)
+                                {
+                                    candidate.lookup_misses = FAST_LOOKUP_MISSES;
+                                }
+                                self.deferred = self.deferred.saturating_add(1);
                             }
+                        }
+                    }
+                    if native_round {
+                        if sent == before {
+                            // Preserve this round on a transient send refusal.
+                            fast.next_round = retry_at.unwrap_or_else(|| {
+                                mainline::eden_now() + Duration::from_millis(175)
+                            });
+                        } else {
+                            fast.advance(mainline::eden_now());
                         }
                     }
                 }
@@ -949,7 +1005,7 @@ impl Room {
             else { continue; };
             match self.rpc.fast_get_peers(address, target.id) {
                 Ok(transaction) => {
-                    let sent_at = Instant::now();
+                    let sent_at = mainline::eden_now();
                     self.ordinary_window.push_back(sent_at.max(now));
                     self.fast_pending.insert(transaction, FastPending {
                         target: target.id, generation: target.generation, address, issuer,
@@ -974,7 +1030,7 @@ impl Room {
     }
 
     fn reply(&mut self, reply: EdenReply) {
-        let now = Instant::now();
+        let now = mainline::eden_now();
         if let Some(pending) = self.fast_pending.remove(&reply.transaction) {
             let Some(node) = self.targets.iter_mut()
                 .find(|target| target.id == pending.target && target.generation == pending.generation)
@@ -1072,7 +1128,7 @@ impl Room {
     }
 
     fn update_publications(&mut self) {
-        let now = Instant::now();
+        let now = mainline::eden_now();
         for target in self.targets.iter_mut().filter(|target| target.publish.is_some()) {
             let rank_ready = target.ranked(now).filter(|(_, candidate)| candidate.has_token(now))
                 .nth(REPLICAS - 1).is_some_and(|(_, candidate)| {
@@ -1098,7 +1154,11 @@ impl Room {
     }
 
     fn dispatch_publications(&mut self) {
-        let now = Instant::now();
+        self.dispatch_publication_turn(false);
+    }
+
+    fn dispatch_publication_turn(&mut self, ready_peer_writes_only: bool) {
+        let now = mainline::eden_now();
         self.credit = (self.credit + now.duration_since(self.last_credit)).min(CAPACITY);
         self.last_credit = now;
         self.pending.retain(|_, p| p.expires > now);
@@ -1111,7 +1171,10 @@ impl Room {
         let reserve = if first.is_some() {
             Duration::ZERO
         } else if preview.is_some() {
-            CAPACITY
+            // After the display boundary the retiring public routes still need
+            // renewal. Let them spend only a surplus turn at full credit if
+            // the preview has no sendable work. Never issue extra credit.
+            if main.is_none() { CAPACITY - CREDIT } else { CAPACITY }
         } else {
             self.preview_reserve
         };
@@ -1157,7 +1220,9 @@ impl Room {
                     && self.main == Some((target.id, target.generation)) && target.shared_reader();
                 let early_limit = !publication.settled() && (publication.early_spent >= EARLY_PUBLISH_CREDITS
                     || self.credit < SETTLED_PUBLISH_RESERVE + CREDIT);
-                if early_limit && !guest_target { continue; }
+                if !guest_target && (early_limit || ready_peer_writes_only) {
+                    continue;
+                }
                 for (rank, (index, c)) in target.live_ranked(now).enumerate() {
                     if rank >= REPLICAS && !guest_target { break; }
                     if c.cooldown.is_some_and(|t| t > now) || paced.contains(&(target.id, c.address)) { continue; }
@@ -1174,6 +1239,9 @@ impl Room {
                     // After a full direct wave leave one credit and the next
                     // selection to ordinary placement whenever rank permits.
                     let yield_ranked = direct_since.is_some() && publication.direct_streak >= REPLICAS;
+                    if ready_peer_writes_only && (direct_since.is_none() || yield_ranked) {
+                        continue;
+                    }
                     if yield_ranked && self.credit < CREDIT * 2 { continue; }
                     if direct_since.is_none() {
                         if early_limit || rank >= REPLICAS { continue; }
@@ -1197,7 +1265,7 @@ impl Room {
                     // priority sends among auxiliaries before repeating any one
                     // of them. Pending sends count too, even before their ACKs.
                     let prefer = self.prefer_peer_issuers && c.peer_token.is_some() && !refresh;
-                    let base = (main.is_some_and(|main_index| main_index != target_index),
+                    let base = (main.or(preview).is_some_and(|index| index != target_index),
                         priority, publication.spent);
                     let placement = if yield_ranked { 2 } else { u8::from(direct_since.is_none()) };
                     let priority = (placement, direct_since, base, !prefer);
@@ -2139,6 +2207,30 @@ mod tests {
     }
 
     #[test]
+    fn stalled_preview_allows_grace_publication_at_full_credit_after_demotion() {
+        let (mut room, _) = buffered_room();
+        let old = Id::from([1; 20]);
+        let preview = Id::from([2; 20]);
+        assert!(room.start(old, 1, Some(None)));
+        room.fixture_ack(old, 1);
+        assert!(room.stage_publication(preview, 2));
+        room.plan_preview(None, Some((preview, 2)));
+        let target = &mut room.targets[0];
+        target.publish.as_mut().unwrap().traversal_completed = true;
+        for n in 1..=2 {
+            let address = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, n), 2);
+            target.record(address, Id::from([n; 20]), Some(vec![1]), Instant::now(), true);
+        }
+        room.publish();
+        assert!(room.pending.is_empty());
+        room.demote_publication(old, 1);
+        room.publish();
+        assert_eq!(room.pending.len(), 1);
+        assert!(room.pending.values().all(|pending| pending.target == old));
+        assert_eq!(room.credit, CAPACITY - CREDIT);
+    }
+
+    #[test]
     fn preview_banks_real_refill_and_wins_over_settled_auxiliary_work() {
         let (mut room, _) = buffered_room();
         let main = Id::from([1; 20]);
@@ -2440,6 +2532,135 @@ mod tests {
         assert!(!room.publication_close_acked(key, 1));
         room.dispatch_publications();
         assert!(sends.lock().unwrap().is_empty(), "no duplicate send or self-only publish");
+    }
+
+    #[test]
+    fn due_c2_write_precedes_fast_read_to_the_same_issuer_after_close_ack() {
+        let sends = DatagramQueue::default();
+        let address = SocketAddrV4::new(Ipv4Addr::new(127, 9, 0, 61), 1);
+        let mut room = Room::with_datagram(ContendedSocket {
+            receive: DatagramQueue::default(), sent: sends.clone(),
+            blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            busy_ip: Ipv4Addr::UNSPECIFIED,
+        }, &[], true).unwrap();
+        let key = Id::from([0; 20]);
+        let symmetric = Id::from([2; 20]);
+        let issuer = Id::from([9; 20]);
+        room.prefer_peer_issuers();
+        assert!(room.start(key, 1, Some(None)));
+        room.sustain_lookup(key, 1);
+        assert!(room.start(symmetric, 1, None));
+
+        let now = mainline::eden_now();
+        room.targets[0].record(address, issuer, Some(vec![b'q']), now, true);
+        room.targets[0].lookup_node(address, issuer).unwrap().peer_token = Some(now);
+        let publication = room.targets[0].publish.as_mut().unwrap();
+        publication.close_ack = true;
+        publication.traversal_completed = true;
+        room.targets[1].record(address, issuer, None, now, true);
+        room.targets[1].fast = Some(FastLookup { next_round: now, ..FastLookup::new(now) });
+
+        room.tick();
+        let sent = sends.lock().unwrap();
+        let (_, first_to_issuer) = sent.iter().find(|(to, _)| *to == address).unwrap();
+        assert!(first_to_issuer.windows(13).any(|field| field == b"announce_peer"));
+        assert!(first_to_issuer.windows(10).any(|field| field == b"5:token1:q"));
+        assert!(!sent.iter().any(|(to, packet)| *to == address && sent_get(packet, symmetric)));
+    }
+
+    #[test]
+    fn sparse_ack_does_not_displace_the_other_seven_issuers() {
+        let sends = DatagramQueue::default();
+        let mut room = Room::with_datagram(ContendedSocket {
+            receive: DatagramQueue::default(), sent: sends.clone(),
+            blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            busy_ip: Ipv4Addr::UNSPECIFIED,
+        }, &[], true).unwrap();
+        let key = Id::from([0; 20]);
+        assert!(room.start(key, 1, Some(None)));
+        room.sustain_lookup(key, 1);
+        let now = mainline::eden_now();
+        room.start_traversals(now, &[], None);
+        room.rpc.cancel(key);
+        let target = &mut room.targets[0];
+        for label in 1..=8 {
+            let address = SocketAddrV4::new(Ipv4Addr::new(127, 11, 0, label), 1);
+            let issuer = Id::from([label; 20]);
+            assert!(target.record(address, issuer, Some(vec![label]), now, true));
+            if label == 1 {
+                target.lookup_node(address, issuer).unwrap().ack = Some(now);
+            }
+        }
+        // A fast reply already cleared the socket flight. This issuer used one
+        // turn in this burst. The next seven belong to distinct fallback paths.
+        let mut fast = FastLookup::new(now);
+        fast.paced_acks.push(Id::from([1; 20]));
+        fast.next_round = now + LOOKUP_RECOVERY;
+        target.fast = Some(fast);
+        target.ordinary.as_mut().unwrap().next_send = now;
+        assert_eq!(room.lookup_more(now, &[], false), 0);
+        assert_eq!(room.lookup_more(now + LOOKUP_RECOVERY, &[], false), REPLICAS - 1);
+        let outgoing = sends.lock().unwrap();
+        assert_eq!(outgoing.len(), REPLICAS - 1);
+        let addresses: std::collections::HashSet<_> = outgoing.iter().map(|(to, _)| *to).collect();
+        assert_eq!(addresses.len(), REPLICAS - 1);
+        let already_served = SocketAddrV4::new(Ipv4Addr::new(127, 11, 0, 1), 1);
+        assert!(!addresses.contains(&already_served));
+    }
+
+    #[test]
+    fn host_rechecks_ack_issuers_between_fast_rounds_within_the_same_burst() {
+        let sends = DatagramQueue::default();
+        let mut room = Room::with_datagram(ContendedSocket {
+            receive: DatagramQueue::default(), sent: sends.clone(),
+            blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            busy_ip: Ipv4Addr::UNSPECIFIED,
+        }, &[], true).unwrap();
+        let key = Id::from([0; 20]);
+        assert!(room.start(key, 1, Some(None)));
+        room.sustain_lookup(key, 1);
+        let now = mainline::eden_now();
+        room.start_traversals(now, &[], None);
+        room.rpc.cancel(key);
+        let fallback = SocketAddrV4::new(Ipv4Addr::new(127, 11, 0, 1), 1);
+        let target = &mut room.targets[0];
+        for label in 1..=9 {
+            let address = SocketAddrV4::new(Ipv4Addr::new(127, 11, 0, label), 1);
+            let issuer = Id::from([label; 20]);
+            assert!(target.record(address, issuer, Some(vec![label]), now, true));
+            if address != fallback {
+                target.lookup_node(address, issuer).unwrap().ack = Some(now);
+            }
+        }
+        let native_round = now + LOOKUP_RECOVERY;
+        let spacing = LOOKUP_RECOVERY / REPLICAS as u32;
+        target.fast = Some(FastLookup {
+            next_round: native_round, interval: LOOKUP_RECOVERY, rounds: 3, ..FastLookup::new(now)
+        });
+        target.ordinary.as_mut().unwrap().next_send = now + spacing;
+        assert!(target.ordinary.as_ref().unwrap().waiting.is_empty());
+
+        assert_eq!(room.lookup_more(now, &[], false), 0);
+        let starting_budget = room.fast_remaining;
+        for step in 1..REPLICAS as u32 {
+            let at = now + spacing * step;
+            assert_eq!(room.lookup_more(at, &[], false), 1, "paced ACK read at slot {step}");
+            assert_eq!(room.lookup_more(at, &[], false), 0, "same slot spent twice");
+            assert_eq!(room.maintain_peer_lookups(at, &[]), 0);
+        }
+        let before_native = sends.lock().unwrap().clone();
+        assert_eq!(before_native.len(), REPLICAS - 1);
+        let addresses: std::collections::HashSet<_> = before_native.iter().map(|(to, _)| *to).collect();
+        assert_eq!(addresses.len(), REPLICAS - 1);
+        assert!(!addresses.contains(&fallback));
+        assert!(before_native.iter().all(|(_, packet)| sent_get(packet, key)));
+
+        assert_eq!(room.lookup_more(native_round, &[], false), 1);
+        assert!(room.ordinary_window.is_empty());
+        assert_eq!(room.fast_remaining, starting_budget - REPLICAS);
+        let outgoing = sends.lock().unwrap();
+        assert_eq!(outgoing.len(), REPLICAS);
+        assert_eq!(outgoing.back().unwrap().0, fallback);
     }
 
     #[test]

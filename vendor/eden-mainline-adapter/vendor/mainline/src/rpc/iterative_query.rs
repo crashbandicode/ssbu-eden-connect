@@ -366,6 +366,18 @@ impl IterativeQuery {
     pub(super) fn queue_cache(&mut self, mut candidates: Vec<SocketAddrV4>) {
         candidates.retain(|address| !self.visited.contains(address)
             && !self.waiting.iter().any(|visit| visit.address == *address));
+        if candidates.len() > CACHE_INFLIGHT {
+            // Hints are ordered by freshness, then distance. Keep half of the
+            // first wave for the leading hints and spread the other slots over the rest,
+            // so a silent nearest prefix need not block all useful probes.
+            let nearest = CACHE_INFLIGHT / 2;
+            let alternates = CACHE_INFLIGHT - nearest;
+            let tail = candidates.len() - nearest;
+            for index in 0..alternates {
+                let from = nearest + ((index + 1) * tail).div_ceil(alternates) - 1;
+                candidates[nearest + index..=from].rotate_right(1);
+            }
+        }
         if !candidates.is_empty() {
             self.cache = Some(Box::new(CacheVisits {
                 waiting: candidates, sent: Vec::new(), have_reply: false,
@@ -374,22 +386,22 @@ impl IterativeQuery {
     }
 
     #[cfg(feature = "eden")]
-    pub(super) fn send_cache(&mut self, socket: &mut KrpcSocket) -> u32 {
+    pub(super) fn send_cache(
+        &mut self, socket: &mut KrpcSocket, occupied_ips: &mut HashSet<std::net::Ipv4Addr>,
+        mut sent: impl FnMut(SocketAddrV4, u32),
+    ) -> u32 {
         let Some(cache) = &mut self.cache else { return 0; };
         cache.sent.retain(|tid| socket.inflight(*tid));
-        let mut occupied_ips: HashSet<_> = cache.sent.iter().filter_map(|tid| {
-            socket.eden_inflight_destination(*tid).map(|address| *address.ip())
-        }).collect();
         // Ordinary visits have already run. Keep a bounded number of hints
         // outstanding and preserve the remaining turns on each IP.
         let mut refused = 0u32;
         let mut index = 0;
-        while index < cache.waiting.len() && cache.sent.len() < CACHE_INFLIGHT
+        while index < cache.waiting.len() && occupied_ips.len() < CACHE_INFLIGHT
             && !socket.eden_global_limit()
         {
             let address = cache.waiting[index];
-            if !occupied_ips.insert(*address.ip())
-                || socket.eden_rate_ready_at(address, std::time::Instant::now()).is_some()
+            if occupied_ips.contains(address.ip())
+                || socket.eden_rate_ready_at(address, crate::eden_now()).is_some()
             {
                 index += 1;
                 continue;
@@ -406,6 +418,8 @@ impl IterativeQuery {
                 self.inflight_requests.push(tid);
                 self.query_requests.push(tid);
                 cache.sent.push(tid);
+                occupied_ips.insert(*address.ip());
+                sent(address, tid);
             }
         }
         refused

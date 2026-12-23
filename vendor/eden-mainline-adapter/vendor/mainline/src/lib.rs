@@ -59,3 +59,25 @@ fn fill_random(bytes: &mut [u8]) {
 
 #[cfg(feature = "eden")]
 pub use rpc::eden::DatagramSocket;
+
+// Use the native monotonic clock outside scripted test scopes.
+#[doc(hidden)]
+#[inline]
+pub fn eden_now() -> std::time::Instant {
+    #[cfg(feature = "eden-test-clock")]
+    if let Some(now) = EDEN_TEST_TIME.get() {
+        return now;
+    }
+    std::time::Instant::now()
+}
+
+#[cfg(feature = "eden-test-clock")]
+std::thread_local! {
+    static EDEN_TEST_TIME: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Set the current test thread's time. Pass None to restore the native clock.
+#[cfg(feature = "eden-test-clock")]
+pub fn eden_set_test_time(now: Option<std::time::Instant>) {
+    EDEN_TEST_TIME.set(now);
+}

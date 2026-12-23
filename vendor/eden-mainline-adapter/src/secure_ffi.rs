@@ -464,8 +464,11 @@ pub unsafe extern "C" fn eden_room_v3_routing_start(
     }
     call(handle, |handle| {
         let Some(room) = handle.room.as_mut() else { return INVALID; };
-        let bytes = if mode == RoutingStart::Cold || cache_len == 0 || cache_len > ROUTING_CACHE_MAX {
+        let bytes: &[u8] = if mode == RoutingStart::Cold || cache_len == 0 {
             &[]
+        } else if cache_len > ROUTING_CACHE_MAX {
+            // Reject the whole prior blob without reading it.
+            &[0]
         } else {
             unsafe { slice::from_raw_parts(cache, cache_len) }
         };
