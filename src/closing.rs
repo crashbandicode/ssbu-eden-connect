@@ -251,6 +251,13 @@ pub fn host_visit_ended(error: &std::io::Error, permitted: bool, publication_fai
         && error.kind() == std::io::ErrorKind::NotConnected
 }
 
+/// The same exit inside a guest's tick. Its transport reports every service error as
+/// `socket_error` and keeps no errno; an SDK failure still writes its own
+/// `socket_error call=` line and count.
+pub fn guest_visit_ended(ending: Option<&str>, permitted: bool, publication_failed: bool) -> bool {
+    !permitted && !publication_failed && ending == Some("socket_error")
+}
+
 /// Check before every ENet service call, including queued events on the host.
 pub fn service_batch(running: impl Fn() -> bool) -> impl Iterator<Item = usize> {
     (0..32).take_while(move |_| running())
@@ -274,6 +281,22 @@ mod service_tests {
         assert!(!exited(&Error::from(ErrorKind::ConnectionReset), false));
         mode.enter();
         assert!(exited(&refused, false), "a successor cannot revive the old visit");
+    }
+
+    #[test]
+    fn guest_service_loses_its_visit_inside_the_tick_without_a_socket_failure() {
+        let mode = crate::local_mode::LocalMode::new();
+        mode.enter();
+        let guest = mode.visit();
+        let exited = |ending, failed| super::guest_visit_ended(ending, mode.permits(guest), failed);
+        assert!(!exited(Some("socket_error"), false));
+        mode.exit();
+        assert!(exited(Some("socket_error"), false));
+        assert!(!exited(Some("socket_error"), true));
+        // The host closing the room, a lost host and a live room keep their own paths.
+        for ending in [Some("disconnected"), Some("unreachable"), Some("send_failed"), None] {
+            assert!(!exited(ending, false));
+        }
     }
 
     #[test]

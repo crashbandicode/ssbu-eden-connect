@@ -773,7 +773,13 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         failure = Some(e);
                     }
                 }
-                Session::Guest(client,_)=>client.tick_room(normal_io, receive),
+                Session::Guest(client,_)=>{
+                    client.tick_room(normal_io, receive);
+                    let ending = match client.state { State::End(reason) => Some(reason), _ => None };
+                    let permitted = local_scene::MODE.permits(Some(client.socket_mut().1));
+                    // As for the host below: the next pass runs end_visit.
+                    if crate::closing::guest_visit_ended(ending, permitted, CONTROL_FAILED.load(Relaxed)) { continue; }
+                }
                 Session::Host(server,_)=>if let Err(error) = server.tick(normal_io, receive, game::lost) {
                     let permitted = local_scene::MODE.permits(Some(server.socket_mut().1));
                     if crate::closing::host_visit_ended(&error, permitted, CONTROL_FAILED.load(Relaxed)) {
