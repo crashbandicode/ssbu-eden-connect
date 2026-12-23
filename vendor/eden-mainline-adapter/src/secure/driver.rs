@@ -1245,6 +1245,15 @@ impl SecureRendezvous {
             if !self.provisional_used && self.candidates.len() < CANDIDATES {
                 for candidate in &self.candidates {
                     let Some(original) = candidate.guest.as_ref() else { continue; };
+                    let destination = original.peer();
+                    if source.ip() != destination.ip()
+                        && !(source.port() == destination.port()
+                            && self.lan.is_some_and(|lan| {
+                                lan.permits(*destination.ip()) && lan.permits(*source.ip())
+                            }))
+                    {
+                        continue;
+                    }
                     let guest = original.follow_challenge(source, &frame, keys, now, entropy)
                         .map_err(entropy_error)?;
                     let Some(guest) = guest else { continue; };
@@ -1378,8 +1387,8 @@ impl SecureRendezvous {
         // A silent retry yields immediately to fresh queued work, never
         // evicting a responsive exchange or the reserved confirmation retry.
         self.queued.retain(|(route, expiry)| now < *expiry && accepts(*route));
-        // Reserve one of four active guest slots for the one correlated
-        // changed-port Challenge. Never evict an existing live exchange or
+        // Reserve one of four active guest slots for one correlated
+        // Challenge from a changed endpoint. Never evict a live exchange or
         // restart a Hello budget to admit it. Hosts keep all four slots.
         let limit = CANDIDATES - usize::from(self.host.is_none() && !self.provisional_used);
         let mut demand = self.queued.len().min(limit)
@@ -1452,6 +1461,9 @@ impl SecureRendezvous {
                     continue;
                 };
                 if guest.awaiting_confirmation() && self.selected != Some(candidate.route) {
+                    continue;
+                }
+                if candidate.ready_retry == ReadyRetry::Unused && guest.reserve_last_hello(now) {
                     continue;
                 }
                 let hello = guest.waiting_for_challenge();
@@ -2063,6 +2075,90 @@ mod tests {
     }
 
     #[test]
+    fn late_ready_after_five_probes_reaches_current_before_fallback() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Debug, Default)]
+        struct Sink(Arc<Mutex<Vec<Vec<u8>>>>);
+
+        impl crate::DatagramSocket for Sink {
+            fn local_addr(&self) -> io::Result<SocketAddrV4> {
+                Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1))
+            }
+
+            fn send_to(&mut self, bytes: &[u8], _: SocketAddrV4) -> io::Result<()> {
+                self.0.lock().unwrap().push(bytes.to_vec());
+                Ok(())
+            }
+
+            fn recv_from(&mut self, _: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+                Ok(None)
+            }
+        }
+
+        let window = EpochWindow::at(37_800);
+        let hint = Context::fresh(window.current, [0; 16]).packet(Message::Ready, &[]);
+        let mut results = Vec::new();
+        // YC2, YC4 and YC6 offsets from first Hello, with Ready repeated
+        // at the ordinary cadence. The fresh host has no previous slot.
+        for opened in [4_214u64, 4_750, 3_192, 11_000] {
+            let sink = Sink::default();
+            let dht = Rendezvous::new(sink.clone(), &[]).unwrap();
+            let code = RoomCode::parse([b'1'; 8]).unwrap();
+            let mut clock = WorkerClock::new(0);
+            clock.fixed = Some(0);
+            let mut guest = SecureRendezvous::new_timed(
+                dht, Side::Guest, code, None, 37_800, clock, &mut random,
+            ).unwrap();
+            let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
+            guest.offer(addr, window.current, 0);
+            let mut first = None;
+            let mut current = 0;
+            let mut previous = 0;
+            let mut arrived = None;
+            let mut ticks: Vec<_> = (0..=11_000).step_by(10).chain((opened..11_000).step_by(600)).collect();
+            ticks.sort_unstable();
+            ticks.dedup();
+            for now in ticks {
+                if (opened..11_000).step_by(600).any(|t| t == now) {
+                    guest.incoming(addr, &hint, window, now, &mut random).unwrap();
+                }
+                guest.send_probes(window, now, &mut random).unwrap();
+                for bytes in sink.0.lock().unwrap().drain(..) {
+                    let frame = Frame::parse(&bytes).unwrap();
+                    assert_eq!(frame.kind, Message::Hello);
+                    if frame.context.slot == PREVIOUS {
+                        previous += 1;
+                        if opened == 11_000 {
+                            assert_eq!(now, 5_000);
+                            assert_eq!(current, 6);
+                            arrived = Some(now);
+                        }
+                    } else {
+                        current += 1;
+                        if now < 5_000 {
+                            assert_eq!(first.get_or_insert_with(|| bytes.clone()), &bytes);
+                        }
+                        if now >= opened {
+                            arrived = Some(now);
+                        }
+                    }
+                }
+                if arrived.is_some() {
+                    break;
+                }
+            }
+            eprintln!("ready={opened} arrival={arrived:?} current={current} previous={previous}");
+            if opened == 11_000 {
+                assert_eq!(arrived, Some(5_000));
+            } else {
+                results.push((arrived == Some(opened), current <= 6 && previous == 0));
+            }
+        }
+        assert_eq!(results, [(true, true); 3]);
+    }
+
+    #[test]
     fn matching_ready_can_advance_one_live_hello_without_resetting_spacing() {
         let window = EpochWindow::at(37_800);
         let mut guest = setup(Side::Guest, 37_800);
@@ -2340,3 +2436,7 @@ mod tests {
 #[cfg(test)]
 #[path = "driver/nat_fixture.rs"]
 mod nat_fixture;
+
+#[cfg(test)]
+#[path = "driver/lan_fixture.rs"]
+mod lan_fixture;

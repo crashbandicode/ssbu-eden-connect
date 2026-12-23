@@ -40,7 +40,7 @@ pub struct Guest {
     sends: u8,
     sent_any: bool,
     confirmation_sent: bool,
-    alternate_confirmation_checked: bool,
+    alternate_confirmation_allowed: bool,
 }
 
 impl Guest {
@@ -74,7 +74,7 @@ impl Guest {
             sends: 0,
             sent_any: false,
             confirmation_sent: false,
-            alternate_confirmation_checked: false,
+            alternate_confirmation_allowed: true,
         })
     }
 
@@ -85,7 +85,7 @@ impl Guest {
             && context.guest_offer == self.context.guest_offer
     }
 
-    /// Follow one correlated Challenge without authenticating its source.
+    /// Follow one correlated Challenge from an endpoint accepted by the driver.
     /// This keeps the original Hello and its recovery state intact.
     pub(super) fn follow_challenge(
         &self,
@@ -96,7 +96,7 @@ impl Guest {
         entropy: &mut impl Entropy,
     ) -> Result<Option<Self>, HandshakeError> {
         if !self.sent_any || self.expired(now) || !self.waiting_for_challenge()
-            || peer.ip() != self.peer.ip() || peer.port() == self.peer.port()
+            || peer == self.peer
             || frame.kind != Message::Challenge || !self.matches_hello(frame.context)
             || keys.epoch() != frame.context.epoch
         {
@@ -114,7 +114,8 @@ impl Guest {
             sends: 0,
             sent_any: false,
             confirmation_sent: false,
-            alternate_confirmation_checked: false,
+            // An exchange opened at a second LAN address proves that exact tuple.
+            alternate_confirmation_allowed: peer.ip() == self.peer.ip(),
         }))
     }
 
@@ -146,6 +147,16 @@ impl Guest {
         self.finished() || now >= self.until
     }
 
+    // After five unanswered current-slot Hellos, keep the last ordinary
+    // send available for a matching Ready. Leave a response interval even
+    // if the peer cannot send Ready. Never defer a promoted retry or grace.
+    pub(super) fn reserve_last_hello(&self, now: u64) -> bool {
+        self.waiting_for_challenge()
+            && self.context.slot == super::wire::CURRENT
+            && self.sends == MAX_STEP_SENDS - 1
+            && now.saturating_add(HELLO_SPACING_MS) < self.until
+    }
+
     // A matching Ready is a scheduling hint, not authentication. Keep the
     // original datagram, send count and deadline, and never compress spacing
     // below the shortest ordinary Hello retransmit interval.
@@ -157,7 +168,7 @@ impl Guest {
         }
         let last = self.next_send.saturating_sub(retry_delay(self.sends - 1));
         let earlier = now.max(last.saturating_add(HELLO_SPACING_MS));
-        if earlier >= self.next_send || earlier >= self.until {
+        if earlier >= self.until || (earlier >= self.next_send && !self.reserve_last_hello(now)) {
             return false;
         }
         self.next_send = earlier;
@@ -279,7 +290,7 @@ impl Guest {
             if !self.confirmation_sent || frame.kind != Message::HostConfirm {
                 return Ok(());
             }
-            if alternate && std::mem::replace(&mut self.alternate_confirmation_checked, true) {
+            if alternate && !std::mem::take(&mut self.alternate_confirmation_allowed) {
                 return Ok(());
             }
             let key = confirm(output, frame.body, keys, self.context);
