@@ -2,9 +2,9 @@
 //!
 //! On an emulator that sends the retail Online path to Pando, the Nintendo row and the Pando
 //! row reach the same servers, and SSC cannot choose between them. So the redirect decides:
-//! while it is seen, the retail path opens only on the Pando row; while it is not, it opens
-//! only on the Nintendo row, and the Pando row never opens. P1 adds no hook, no protocol, no
-//! crypto and no session file, and SSC itself never connects to Pando.
+//! a verified redirect allows only Pando. Complete, disjoint answers allow only Nintendo.
+//! A pending, mixed or inconclusive lookup allows neither. This guards row selection.
+//! The emulator still owns the actual retail connection. SSC opens none here.
 //!
 //! Written from public facts only (two host names); no code, structure or comment of any
 //! GPL or AGPL Pando client is used.
@@ -56,6 +56,10 @@ impl Addresses {
         }
     }
 
+    /// One invalid or unvisited node invalidates the entire answer, including
+    /// when duplicate records left the distinct-address table below its cap.
+    pub fn incomplete(&mut self) { self.overflow = true; }
+
     pub fn contains(&self, address: Ipv4Addr) -> bool { self.list.contains(&Some(address)) }
 
     fn iter(&self) -> impl Iterator<Item = Ipv4Addr> + '_ { self.list.iter().flatten().copied() }
@@ -63,12 +67,19 @@ impl Addresses {
     fn is_empty(&self) -> bool { self.list[0].is_none() }
 }
 
-/// The retail name resolves only to Pando's addresses. An empty, overflowing or unusable
-/// answer on either side is not a redirect.
-pub fn redirected(retail: &Addresses, pando: &Addresses) -> bool {
+/// A partial overlap is ambiguous: the SDK could select either destination.
+pub fn classify(retail: &Addresses, pando: &Addresses) -> Verdict {
     let usable = |set: &Addresses| !set.is_empty() && !set.overflow
-        && set.iter().all(|a| !a.is_unspecified() && !a.is_loopback() && !a.is_broadcast());
-    usable(retail) && usable(pando) && retail.iter().all(|address| pando.contains(address))
+        && set.iter().all(|a| !a.is_unspecified() && !a.is_loopback() && !a.is_broadcast() && !a.is_multicast());
+    if !usable(retail) || !usable(pando) { return Verdict::Unknown; }
+    if retail.iter().all(|address| pando.contains(address)) { return Verdict::Active; }
+    if retail.iter().any(|address| pando.contains(address)) { return Verdict::Unknown; }
+    Verdict::Inactive
+}
+
+/// A complete, verified redirect.
+pub fn redirected(retail: &Addresses, pando: &Addresses) -> bool {
+    classify(retail, pando) == Verdict::Active
 }
 
 /// What a finished check found.
@@ -78,7 +89,7 @@ pub enum Verdict {
     Active,
     /// Both names resolved, and the retail name is not redirected to Pando.
     Inactive,
-    /// A lookup failed; nothing is known.
+    /// The lookup failed, was incomplete or could reach both services.
     Unknown,
 }
 
@@ -103,8 +114,8 @@ pub struct Redirect(AtomicU64);
 impl Redirect {
     pub const fn new() -> Self { Self(AtomicU64::new(0)) }
 
-    /// Starts a new check and returns its serial (never 0). The last verdict stays in force
-    /// until the new one is published.
+    /// Starts a new check and returns its serial (never 0). The old verdict
+    /// remains available for display only until the new one is published.
     pub fn begin(&self) -> u32 {
         let mut serial = 0;
         let _ = self.0.fetch_update(AcqRel, Acquire, |word| {
@@ -132,6 +143,14 @@ impl Redirect {
     /// The last published verdict is Active. Lock-free; game hooks may read it.
     pub fn active(&self) -> bool { Verdict::from_code(self.0.load(Acquire) & 0b11) == Verdict::Active }
 
+    /// Never infer Nintendo from a missing redirect. Read pending and the
+    /// verdict together so a check in flight cannot use a previous result.
+    pub fn retail_open(&self, pando_selected: bool) -> bool {
+        let word = self.0.load(Acquire);
+        let needed = if pando_selected { Verdict::Active } else { Verdict::Inactive };
+        word & PENDING == 0 && Verdict::from_code(word & 0b11) == needed
+    }
+
     /// A check is out.
     pub fn pending(&self) -> bool { self.0.load(Acquire) & PENDING != 0 }
 
@@ -142,10 +161,6 @@ impl Redirect {
 impl Default for Redirect {
     fn default() -> Self { Self::new() }
 }
-
-/// The fence on the retail path while the route is Nintendo's: the Nintendo row opens only
-/// while the redirect is not seen, the Pando row only while it is.
-pub fn retail_open(pando_selected: bool, redirect_active: bool) -> bool { pando_selected == redirect_active }
 
 /// Pando's admission: only the verdict of the check made for this selection, and only Active.
 /// It never reads any other service's state.
@@ -229,12 +244,39 @@ mod tests {
     }
 
     #[test]
-    fn the_retail_path_opens_on_exactly_one_row() {
-        // Redirect seen: only Pando. Not seen: only Nintendo.
-        assert!(retail_open(true, true));
-        assert!(!retail_open(false, true), "nothing reaches Pando while Nintendo is selected");
-        assert!(retail_open(false, false));
-        assert!(!retail_open(true, false), "nothing reaches Nintendo while Pando is selected");
+    fn only_a_complete_unambiguous_answer_opens_either_retail_row() {
+        let own = set(&[[203, 0, 113, 1], [203, 0, 113, 2]]);
+        let other = set(&[[198, 51, 100, 1]]);
+        let both = set(&[[203, 0, 113, 2], [198, 51, 100, 1]]);
+        let mut tail = set(&[[203, 0, 113, 1]]);
+        // The SDK returned a longer list than we traversed. Duplicate
+        // nodes cannot make a prefix decide the whole lookup.
+        for _ in 0..MAX_ADDRESSES { tail.push(Ipv4Addr::new(203, 0, 113, 1)); }
+        tail.incomplete();
+        let bad = set(&[[0, 0, 0, 0]]);
+        let full = set(&(1..=MAX_ADDRESSES as u8 + 1).map(|i| [203, 0, 113, i]).collect::<Vec<_>>());
+        let empty = Addresses::default();
+        for sample in [&both, &bad, &empty, &tail, &full] {
+            assert_eq!(classify(sample, &own), Verdict::Unknown);
+        }
+        for peers in [&bad, &empty, &tail, &full] {
+            assert_eq!(classify(&other, peers), Verdict::Unknown);
+        }
+        assert_eq!(classify(&own, &own), Verdict::Active);
+        assert_eq!(classify(&other, &own), Verdict::Inactive);
+        let r = Redirect::new();
+        let open = || [r.retail_open(false), r.retail_open(true)];
+        assert_eq!(open(), [false, false]);
+        for (verdict, rows) in [
+            (Verdict::Inactive, [true, false]),
+            (Verdict::Active, [false, true]),
+            (Verdict::Unknown, [false, false]),
+        ] {
+            let serial = r.begin();
+            assert_eq!(open(), [false, false]);
+            assert!(r.publish(serial, verdict));
+            assert_eq!(open(), rows);
+        }
     }
 
     #[test]
@@ -250,6 +292,7 @@ mod tests {
             assert!(!runtime.contains(call), "{call}");
         }
         assert_eq!(runtime.matches("getaddrinfo(").count(), 1);
+        assert!(runtime.contains(r#"getaddrinfo(name.as_ptr().cast(), c"443""#));
         let switch = include_str!("../../runtime/quickplay/switch.rs");
         let logged: Vec<_> = switch.lines().filter(|l| l.contains("event(") && l.contains("Pando")).collect();
         assert_eq!(logged.len(), 1);

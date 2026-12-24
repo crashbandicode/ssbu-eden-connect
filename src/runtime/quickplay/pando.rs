@@ -45,7 +45,7 @@ pub(in crate::runtime) fn redirect_active() -> bool { REDIRECT.active() }
 /// The retail path may open on the selected row (Nintendo's or Pando's). Lock-free; read by
 /// game hooks through `service_scope`.
 #[inline]
-pub(in crate::runtime) fn retail_open() -> bool { pando::retail_open(selected(), redirect_active()) }
+pub(in crate::runtime) fn retail_open() -> bool { REDIRECT.retail_open(selected()) }
 
 /// The route moved off Nintendo's, or the player chose Nintendo: the Pando row is no longer selected.
 pub(super) fn deselect() { SELECTED.store(false, Release); }
@@ -57,18 +57,22 @@ fn lookup(name: &CStr) -> Addresses {
         hints.ai_family = libc::AF_INET;
         hints.ai_socktype = libc::SOCK_STREAM;
         let mut list = std::ptr::null_mut();
-        if libc::getaddrinfo(name.as_ptr().cast(), std::ptr::null(), &hints, &mut list) != 0 || list.is_null() {
+        if libc::getaddrinfo(name.as_ptr().cast(), c"443".as_ptr().cast(), &hints, &mut list) != 0 || list.is_null() {
             return found;
         }
         let mut current = list;
-        // One more than the table holds, so a longer answer is seen as one.
+        // Bound the walk even for repeated addresses or a cycle.
         for _ in 0..=pando::MAX_ADDRESSES {
             let Some(entry) = current.as_ref() else { break };
             current = entry.ai_next;
             if entry.ai_family != libc::AF_INET || entry.ai_addr.is_null()
-                || (entry.ai_addrlen as usize) < size_of::<libc::sockaddr_in>() { continue; }
+                || (entry.ai_addrlen as usize) < size_of::<libc::sockaddr_in>() {
+                found.incomplete();
+                break;
+            }
             found.push(Ipv4Addr::from((*entry.ai_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr.to_ne_bytes()));
         }
+        if !current.is_null() { found.incomplete(); }
         libc::freeaddrinfo(list);
     }
     found
@@ -80,10 +84,7 @@ fn check(serial: u32) {
     let verdict = if retail == Addresses::default() {
         Verdict::Unknown
     } else {
-        let own = lookup(PANDO);
-        if own == Addresses::default() { Verdict::Unknown }
-        else if pando::redirected(&retail, &own) { Verdict::Active }
-        else { Verdict::Inactive }
+        pando::classify(&retail, &lookup(PANDO))
     };
     let _ = REDIRECT.publish(serial, verdict);
 }
@@ -93,7 +94,12 @@ fn post(helper: &mut Helper<u32, ()>, now: u64) -> Option<u32> {
     if matches!(helper.take(), Poll::Busy) { return None; }
     let serial = REDIRECT.begin();
     LAST_POST.store(now.max(1), Relaxed);
-    helper.post(serial).then_some(serial)
+    if !helper.post(serial) {
+        // No job will answer. Count this as a finished unknown attempt, so
+        // the selection fails now and the editor keeps its normal retry cap.
+        let _ = REDIRECT.publish(serial, Verdict::Unknown);
+    }
+    Some(serial)
 }
 
 /// At boot, on the plugin thread: the first check, so that the Nintendo row knows whether the

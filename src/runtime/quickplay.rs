@@ -127,8 +127,8 @@ pub(in crate::runtime) fn service_scope() -> ServiceScope {
             return ServiceScope::Private(bound);
         }
     }
-    // Pando fence: the retail path opens on Nintendo's row only while the emulator's redirect
-    // to Pando is not seen, and on Pando's row only while it is.
+    // Pando and Nintendo both require a positive result for their own row.
+    // An unknown or pending lookup opens neither.
     if destination() == Some(ServiceId::Nintendo) && !private_owner_present() && pando::retail_open()
         && park::owner().is_some_and(|b| b.service == ServiceId::Nintendo && park::allows(b)) {
         ServiceScope::Stock
@@ -188,6 +188,9 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
         // Nintendo's row while the emulator sends the retail path to Pando.
         Some(ServiceId::Nintendo) if pando::redirect_active() && !private_owner_present() =>
             Cause::Redirected.banner(None),
+        // An inconclusive check is not a failed switch or a verified redirect.
+        Some(ServiceId::Nintendo) if !private_owner_present() && !pando::retail_open() =>
+            Cause::Ownership.banner(None),
         // After an open failed and the route came back, the cause is shown
         // for three seconds; then, as at any other time on Nintendo, nothing is painted.
         Some(ServiceId::Nintendo) if service_scope() == ServiceScope::Stock => switch::restored_banner(),
