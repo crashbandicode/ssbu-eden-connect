@@ -32,6 +32,9 @@ pub trait Links {
     fn service(&mut self, send: &mut dyn FnMut(&[u8]) -> bool);
     /// The next room packet that reached this guest straight from another on this pass.
     fn direct(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]>;
+    /// A room that was handed over: once its new host's roster came, this guest's sealed
+    /// note for that host, which says that it follows it. Once.
+    fn returned(&mut self) -> Option<Box<[u8]>> { None }
 }
 
 /// Queues one message for the host on the reliable room channel.
@@ -76,9 +79,10 @@ enum Join {
     Proof(String, Prove),
     Confirm(model::Membership),
     /// A room that was handed over, joined again by a member of it: the nickname, the
-    /// member's sealed note for the room's new host, and the room address it had. The note
-    /// goes first, when the host's challenge arrives.
-    Return(String, Box<[u8]>, Ipv4Addr),
+    /// room address it had, and whether the host's challenge has come. The new host speaks
+    /// first on the sealed channel; the member's links answer with its note, and the Join
+    /// goes after the note.
+    Return(String, Ipv4Addr, bool),
 }
 impl<S: Socket> Client<S> {
     pub fn new(sock: S, addr: S::Address, nick: &str, password: &str) -> Result<Self,&'static str> {
@@ -88,12 +92,12 @@ impl<S: Socket> Client<S> {
     pub fn by_code(sock: S, addr: S::Address, nick: &str, prove: Prove) -> Result<Self,&'static str> {
         Self::open(sock, addr, Join::Proof(nick.into(), prove))
     }
-    /// Returns to a room whose creator handed it over to the member at `addr`. `note` is
-    /// this guest's sealed word to that member, which only the two can make and read; `own`
-    /// is the room address this guest keeps.
+    /// Returns to a room whose creator handed it over to the member at `addr`. `own` is the
+    /// room address this guest keeps. The caller gives the client this guest's links, whose
+    /// channel is the one to that member, before the first tick.
     #[allow(dead_code)]
-    pub fn returning(sock: S, addr: S::Address, nick: &str, note: Box<[u8]>, own: Ipv4Addr) -> Result<Self,&'static str> {
-        Self::open(sock, addr, Join::Return(nick.into(), note, own))
+    pub fn returning(sock: S, addr: S::Address, nick: &str, own: Ipv4Addr) -> Result<Self,&'static str> {
+        Self::open(sock, addr, Join::Return(nick.into(), own, false))
     }
     fn open(sock: S, addr: S::Address, join: Join) -> Result<Self,&'static str> {
         let since=Instant::now();
@@ -134,20 +138,32 @@ impl<S: Socket> Client<S> {
                     if peer.send(0,&join).and_then(|_| peer.send(0,&game)).is_err() { self.state=State::End("send_failed");break; }
                     self.state=State::Admitting;self.since=Instant::now();
                 }
+                // A room that was handed over. Its new host challenges the connection like
+                // any other and tells this member the roster and the map on their sealed
+                // channel. Once the links have both, they have the member's note: that goes
+                // first, then the Join for the address the member had. The host takes the
+                // Join only from a connection whose note it could open.
+                Ok(Some(Event::Receive{channel_id:0,packet,peer})) if self.state==State::Connecting && matches!(self.join,Some(Join::Return(..))) => {
+                    let (Some(Join::Return(nick,own,challenged)),Some(links))=(self.join.as_mut(),self.links.as_mut()) else {self.state=State::End("protocol_error");break};
+                    let (budget,mut unsent)=(&self.budget,false);
+                    match packet.data().split_first() {
+                        Some((&model::CHALLENGE_MESSAGE,_)) => *challenged=true,
+                        Some((&model::CONTROL_MESSAGE,body)) => if let Err(reason)=links.control(*own,body,&mut |message| offer(budget,peer,message,&mut unsent)) {self.state=State::End(reason);break},
+                        _ => continue,
+                    }
+                    if unsent {self.state=State::End("send_failed");break}
+                    let Some(note)=challenged.then(|| links.returned()).flatten() else {continue};
+                    let sealed=[&[model::CONTROL_MESSAGE][..],&note[..]].concat();
+                    let (Some(sealed),Some(join),Some(game))=(budget.packet(&sealed),budget.packet(&model::returning_join(nick,*own)),budget.packet(&model::game_info())) else {self.state=State::End("send_budget");break;};
+                    if peer.send(0,&sealed).and_then(|_| peer.send(0,&join)).and_then(|_| peer.send(0,&game)).is_err() { self.state=State::End("send_failed");break; }
+                    self.join=Some(Join::Confirm(model::Membership::new(std::mem::take(nick))));
+                    self.state=State::Admitting;self.since=Instant::now();
+                }
                 Ok(Some(Event::Receive{channel_id:0,packet,peer})) if self.state==State::Connecting && packet.data().first()==Some(&model::CHALLENGE_MESSAGE) => {
                     // One challenge per connection: a second one finds no proof to give.
                     let join=<&[u8;model::CHALLENGE]>::try_from(&packet.data()[1..]).ok().zip(self.join.take()).and_then(|(challenge,join)| match join {
                         Join::Proof(nick,prove)=>{
                             let request = model::proved_join(&nick,|covered| prove(challenge,covered))?;
-                            self.join = Some(Join::Confirm(model::Membership::new(nick)));
-                            Some(request)
-                        }
-                        // The note first, on the same ordered channel: the host takes the
-                        // Join only from a connection that proved to be its member.
-                        Join::Return(nick,note,own)=>{
-                            let sealed=self.budget.packet(&[&[model::CONTROL_MESSAGE][..],&note[..]].concat())?;
-                            peer.send(0,&sealed).ok()?;
-                            let request = model::returning_join(&nick,own);
                             self.join = Some(Join::Confirm(model::Membership::new(nick)));
                             Some(request)
                         }

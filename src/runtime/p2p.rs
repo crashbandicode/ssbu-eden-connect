@@ -196,9 +196,15 @@ impl crate::client::Links for GuestLinks {
 
     fn service(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) {
         let Self { pairs, socket, visit, message, .. } = self;
-        pairs.tick(now_ms(), &mut Self::carry(socket, *visit, message, send));
+        let (now, mut carry) = (now_ms(), Self::carry(socket, *visit, message, send));
+        pairs.tick(now, &mut carry);
+        // A room whose creator hands it over: this guest's votes, and its turn to ask.
+        pairs.succeed(now, &mut |bytes| entropy(bytes).is_ok(), &mut carry);
+        drop(carry);
         self.note();
     }
+
+    fn returned(&mut self) -> Option<Box<[u8]>> { self.pairs.returned() }
 
     fn direct(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> {
         let Self { pairs, socket, visit, message, .. } = self;

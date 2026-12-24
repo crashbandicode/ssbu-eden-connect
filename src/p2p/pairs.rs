@@ -227,16 +227,13 @@ impl Hub {
 
     /// A member that stayed in a room that was handed over: the seat the adapter restored
     /// for it, where it is heard, the room address it keeps and its channel to this host.
-    /// The members that stayed have their links to each other and get no second
-    /// introduction.
+    /// The links the members had to each other ended with their creator's channels: every
+    /// two of them are introduced again, once both are back.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn kept(&mut self, seat: u64, address: SocketAddrV4, room: Ipv4Addr, control: Box<MemberControl>) -> Option<Id> {
         let member = self.seated(seat, address, room, control)?;
         self.committed(seat);
         if let Some(held) = self.seats.last_mut() { held.away = true; }
-        for other in self.seats.iter().map(|seat| seat.member).filter(|other| *other != member) {
-            self.introduced.push(if other < member { (other, member) } else { (member, other) });
-        }
         Some(member)
     }
 
@@ -506,7 +503,7 @@ impl Hub {
             for second in first + 1..self.seats.len() {
                 let (low, high) = if self.seats[first].member < self.seats[second].member { (first, second) } else { (second, first) };
                 let pair = (self.seats[low].member, self.seats[high].member);
-                if self.seats[first].retired || self.seats[second].retired || self.introduced.contains(&pair) { continue; }
+                if [first, second].iter().any(|at| self.seats[*at].retired || self.seats[*at].away) || self.introduced.contains(&pair) { continue; }
                 let grant = self.seats[low].control.grant();
                 let (mut id, mut secret) = ([0; MEMBER_ID], Zeroizing::new([0; 32]));
                 // Tried again on the next pass.
@@ -962,12 +959,14 @@ impl Pairs {
         let to = links[at].route?;
         let fresh = elector.follow(state, &certificate, &mut links[at].session, now)?;
         // From here the member that took the room is this guest's host: its word comes
-        // over the new channel, and the two have no link as guests any more. Nothing this
-        // guest sealed for the creator is of use to anybody now. The new channel carries
-        // this guest's note only after the new host's roster came over it.
+        // over the new channel. The links this guest had lived by the creator's channel
+        // and end with it; the new host introduces the members to each other again, and
+        // until then their packets go through it. Nothing this guest sealed for the
+        // creator is of use to anybody now. The new channel carries this guest's note
+        // only after the new host's roster came over it.
         (succession.owed, succession.lost) = (true, None);
         *control = fresh;
-        links.remove(at);
+        links.clear();
         outbox.clear();
         self.watch();
         Some(Role::Guest { host, to })
@@ -2145,7 +2144,7 @@ mod tests {
             // for it before that host's roster.
             assert_eq!(pairs.control.grant().coordinator_generation, term);
             assert_eq!(pairs.control.grant().member, own);
-            assert!(pairs.links.iter().all(|link| link.member != taker) && pairs.links.len() == 1);
+            assert!(pairs.links.is_empty());
             assert!(pairs.succession(now, 0).is_none() && pairs.lapsed(now).is_none());
             assert!(pairs.returned().is_none());
         }
@@ -2199,14 +2198,21 @@ mod tests {
             assert!(!hub.returning(seat, &note));
         }
         assert_eq!(hub.enrolled(), 2);
-        // The room's ordinary turn has nothing to add: no roster again, no introduction.
-        let told = hub.announce(generation, own, &mut |bytes| { fill(&mut seed, bytes); true }, &mut |_, _| panic!("nothing to tell"));
-        assert_eq!(told, Announced::default());
-        // The two that follow still reach each other over the link they had.
+        // The room's ordinary turn tells no roster again. It introduces the two that are
+        // back to each other anew, and their packets travel the new link.
+        let mut messages = Vec::new();
+        let told = hub.announce(generation, own, &mut |bytes| { fill(&mut seed, bytes); true }, &mut |to, message| {
+            message.is_some_and(|message| { messages.push((*to, message.to_vec())); true })
+        });
+        assert_eq!(told, Announced { rosters: 0, introductions: 1, failed: 0 });
+        for (to, message) in messages {
+            let member = room.members.iter_mut().find(|member| member.id == to).unwrap();
+            member.pairs.control(&message[1..], member.room, now, &mut |bytes| { fill(&mut seed, bytes); true }, &mut |_, _| true).unwrap();
+            assert_eq!(member.pairs.links.len(), 1);
+        }
         let others: Vec<_> = (0..3).filter(|index| *index != first).collect();
         let wire = room.packet(others[0], others[1], b"still here");
-        assert!(room.send(others[0], &wire));
-        assert_eq!(room.members[others[1]].got.last(), Some(&wire));
+        assert_eq!(room.sealed(others[0], others[1], &wire), Some(wire));
     }
 
     #[test]
