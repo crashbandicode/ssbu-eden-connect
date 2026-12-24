@@ -141,6 +141,13 @@ impl Elector {
         self.voter.accept_certificate(cohort, asked, &ballots[..count], now)
     }
 
+    /// Whether `message` is a certificate (kind 3) for the request of `from` that this
+    /// member voted for. Its votes are not checked here: that is for `follow`.
+    pub(crate) fn names(&self, from: &Id, message: &[u8]) -> bool {
+        let Some(message) = Message::decode(message).filter(|message| message.kind() == LEASE_CERTIFICATE) else { return false };
+        self.asked.is_some_and(|asked| asked.coordinator == *from && message.body().get(..REFERENCE) == Some(&lease_reference(&asked)[..]))
+    }
+
     /// This member's cohort without `gone`, one generation on: what a hand-over by `gone`
     /// leads to. None when `gone` is not in the cohort or nobody else is.
     pub(crate) fn without(&self, gone: &Id) -> Option<AuthorityRoster> {

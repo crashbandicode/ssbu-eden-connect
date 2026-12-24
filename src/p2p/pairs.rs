@@ -16,7 +16,9 @@
 use eden_mainline_adapter::secure::{
     member_control::{Introduction, MemberControl, Roster, RosterAddresses, CONTROL_OVERHEAD, PAIR_CANDIDATES_MAX},
     pair_session::{PairPacket, PairSession, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
-    authority::VoterIdentity,
+    authority::{AuthorityRoster, Lease, VoterIdentity},
+    authority_control::{LEASE_CERTIFICATE, LEASE_VOTE, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE, TRANSITION_PROPOSAL, TRANSITION_VOTE},
+    migration::{MigrationState, SNAPSHOT_BYTES},
     pairs::{PairIdentity, Transport, PROBE_LEN},
 };
 use std::{
@@ -27,7 +29,7 @@ use std::{
 use zeroize::Zeroizing;
 
 use crate::model::{CONTROL_MESSAGE, MEMBER_ID};
-use crate::p2p::authority::Elector;
+use crate::p2p::authority::{half_of, kind, Candidacy, Change, Elector, MESSAGE_MAX};
 use crate::proxy::{Profile, Route};
 
 type Id = [u8; MEMBER_ID];
@@ -50,6 +52,68 @@ const CONTROL_FRAME: usize = 8 + MEMBER_ID + 8 * MEMBER_ID + CONTROL_OVERHEAD;
 pub(crate) const PAIR_FRAME: usize = PAIR_OVERHEAD + PAIR_PAYLOAD_MAX;
 /// The first byte of a room packet, the only thing a pair frame carries.
 const PACKET: u8 = 5;
+/// How long a hand-over may take, from the cohort's first message to the note of the
+/// member that took the room. A member's vote for the creator's lease holds five seconds,
+/// and it votes the creator out only after that.
+#[cfg_attr(not(test), allow(dead_code))]
+const HAND_OVER_MS: u64 = 20_000;
+/// The largest sealed authority message.
+const AUTHORITY_FRAME: usize = MESSAGE_MAX + CONTROL_OVERHEAD;
+/// The room's last state, sealed for one member.
+#[cfg_attr(not(test), allow(dead_code))]
+const STATE_FRAME: usize = SNAPSHOT_BYTES + CONTROL_OVERHEAD;
+/// How long a member that stays waits, per place before it in the cohort, until it asks
+/// for the room's lease itself. The first in line asks at once.
+const TURN_MS: u64 = 1_000;
+/// How long a member waits for the votes on its request before it asks again.
+const ASK_AGAIN_MS: u64 = 2 * TURN_MS;
+/// The authority messages of other members one pass keeps.
+const MAIL: usize = 16;
+
+/// What the room's creator does to its own room while it hands it over. The room worker
+/// gives the adapter's driver; nothing here reaches it otherwise.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) trait Chair {
+    /// The creator's lease of its room. From here the room runs under it.
+    fn lease(&mut self, lease: Lease, now: u64) -> bool;
+    /// The room's last state, sealed for the member of `control`: its length in `out`.
+    fn state(&mut self, control: &mut MemberControl, now: u64, out: &mut [u8]) -> Option<usize>;
+    /// The creator stops being the room's host, for good.
+    fn retire(&mut self, term: u64, now: u64) -> bool;
+}
+
+/// Where a hand-over is.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Handover {
+    Running,
+    /// A member that stays has the room. The creator's part is over.
+    Done,
+    /// Nobody took the room in time, or a member could not be told. The room ends as a
+    /// room whose creator left.
+    Failed,
+}
+
+/// The creator's side of a hand-over. On the heap: none of it is on the worker's frame.
+#[cfg_attr(not(test), allow(dead_code))]
+struct Transfer {
+    /// The creator's own vote.
+    chair: Box<Elector>,
+    /// The term the creator hosts under.
+    term: u64,
+    since: u64,
+    sequence: u64,
+    /// The creator's open request for the lease.
+    asking: Option<Box<Candidacy>>,
+    /// The change that takes the creator out, once it is retired.
+    change: Option<Box<Change>>,
+    /// The creator gave its own vote for the change.
+    voted: bool,
+    /// The members were sent both halves of the change's certificate.
+    certified: bool,
+    attached: bool,
+    failed: bool,
+}
 
 /// What one turn of the host's sealed control channels did.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -90,11 +154,13 @@ pub(crate) struct Hub {
     /// The pairs that hold an introduction. A pair is introduced once; a later roster
     /// leaves its link as it is.
     introduced: Vec<(Id, Id)>,
+    /// The hand-over this room's creator began. A room has one, and no roster after it.
+    transfer: Option<Box<Transfer>>,
 }
 
 impl Hub {
     pub(crate) fn new() -> Self {
-        Self { creator: None, announced: 0, committed: Vec::new(), seats: Vec::new(), introduced: Vec::new() }
+        Self { creator: None, announced: 0, committed: Vec::new(), seats: Vec::new(), introduced: Vec::new(), transfer: None }
     }
 
     /// The adapter committed `seat`.
@@ -111,15 +177,35 @@ impl Hub {
         Some(member)
     }
 
-    /// The adapter let go of `seat`.
     /// A frame a member sent the host on its sealed channel: its voting key, once. The
     /// adapter takes it only from the member's own committed seat. Off the admission path:
     /// nothing waits for it.
     pub(crate) fn heard(&mut self, member: &Id, frame: &[u8]) -> bool {
         let Some(seat) = self.seats.iter_mut().find(|seat| seat.member == *member && !seat.retired) else { return false };
-        let Some(voter) = seat.control.open_voter_key(frame) else { return false };
-        seat.voter = Some(voter);
-        true
+        if let Some(voter) = seat.control.open_voter_key(frame) {
+            seat.voter = Some(voter);
+            return true;
+        }
+        // During a hand-over, the member's votes and the note of the member that took the
+        // room. Each is its sender's own; none of them alone moves anything.
+        let Some(transfer) = self.transfer.as_deref_mut() else { return false };
+        let mut plain = vec![0; MESSAGE_MAX];
+        let Some(n) = seat.control.open_authority_message(frame, &mut plain) else { return false };
+        let message = &plain[..n];
+        match kind(message) {
+            Some(LEASE_VOTE) => transfer.asking.as_mut().is_some_and(|asking| asking.vote(member, message)),
+            Some(TRANSITION_VOTE) => {
+                let Transfer { chair, change, .. } = transfer;
+                change.as_mut().is_some_and(|change| change.vote(chair, member, message))
+            }
+            // Only after the change is certified, and only from a member that stays.
+            Some(SUCCESSOR_ATTACHED) => {
+                let stays = transfer.certified && transfer.change.as_ref().is_some_and(|change| change.next().voters().any(|voter| voter.member == *member));
+                transfer.attached |= stays;
+                stays
+            }
+            _ => false,
+        }
     }
 
     /// How many of the seated members have registered a voting key.
@@ -127,12 +213,157 @@ impl Hub {
         self.seats.iter().filter(|seat| seat.voter.is_some()).count()
     }
 
+    /// The adapter let go of `seat`.
     pub(crate) fn released(&mut self, seat: u64) {
+        // A member that leaves during a hand-over ends it: the cohort was fixed at its start.
+        if let Some(transfer) = self.transfer.as_deref_mut() { transfer.failed |= !transfer.attached; }
         self.committed.retain(|held| *held != seat);
         if let Some(index) = self.seats.iter().position(|held| held.seat == seat) {
             let gone = self.seats.swap_remove(index).member;
             self.introduced.retain(|(first, second)| *first != gone && *second != gone);
         }
+    }
+
+    /// One authority message for every member, each on its own channel. False when a
+    /// member could not be told; that member is sent away.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn say(seats: &mut [Seat], payload: &[u8], send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
+        let mut message = vec![0; 1 + AUTHORITY_FRAME];
+        message[0] = CONTROL_MESSAGE;
+        let mut all = true;
+        for seat in seats.iter_mut().filter(|seat| !seat.retired) {
+            let told = match seat.control.seal_authority_message(payload, &mut message[1..]) {
+                Some(n) => send(&seat.member, Some(&message[..1 + n])),
+                None => {
+                    send(&seat.member, None);
+                    false
+                }
+            };
+            seat.retired |= !told;
+            all &= told;
+        }
+        all
+    }
+
+    /// The creator asks the cohort for the lease it hands over under: its next request.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn ask(transfer: &mut Transfer, seats: &mut [Seat], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
+        let mut request = vec![0; MESSAGE_MAX];
+        transfer.sequence += 1;
+        let Some((asking, n)) = Candidacy::open(&mut transfer.chair, transfer.term, transfer.sequence, now, entropy, &mut request) else { return false };
+        transfer.asking = Some(asking);
+        Self::say(seats, &request[..n], send)
+    }
+
+    /// The creator begins to hand its room over. Until here it held no lease and asked no
+    /// vote. Every member must have registered its key and been told the roster of
+    /// `generation`; the caller has stopped admitting. Each member is told the cohort, the
+    /// creator and every member with its key, and asked for the creator's lease. False
+    /// when nothing was begun and the room goes on as it was. Once begun, a hand-over ends
+    /// as `transfer` says, and the room has no second one.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline(never)]
+    pub(crate) fn hand_over(&mut self, generation: Option<u64>, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
+        let (Some(generation), Some(creator)) = (generation, self.creator) else { return false };
+        if self.transfer.is_some() || self.announced != generation || self.seats.is_empty() || self.seats.len() != self.committed.len()
+            || self.seats.iter().any(|seat| seat.retired || seat.voter.is_none())
+        {
+            return false;
+        }
+        let grant = self.seats[0].control.grant();
+        let Some(chair) = Elector::new(grant.room, creator, entropy) else { return false };
+        let mut voters = [chair.identity(); 8];
+        for (slot, seat) in voters[1..].iter_mut().zip(&self.seats) {
+            if let Some(voter) = seat.voter { *slot = voter; }
+        }
+        let count = self.seats.len() + 1;
+        voters[..count].sort_unstable_by_key(|voter| voter.member);
+        let cohort = || AuthorityRoster::new(grant.room, generation, &voters[..count]);
+        let Some(own) = cohort() else { return false };
+        let mut transfer = Box::new(Transfer {
+            chair, term: grant.coordinator_generation, since: now, sequence: 0, asking: None, change: None, voted: false, certified: false, attached: false, failed: false,
+        });
+        let mut message = vec![0; 1 + AUTHORITY_FRAME];
+        message[0] = CONTROL_MESSAGE;
+        let mut told = 0;
+        for seat in &mut self.seats {
+            let sealed = cohort().and_then(|cohort| seat.control.seal_voter_roster(&cohort, transfer.chair.voter(), &mut message[1..]));
+            match sealed {
+                Some(n) if send(&seat.member, Some(&message[..1 + n])) => told += 1,
+                // Nobody was told anything yet.
+                None if told == 0 => return false,
+                _ => {
+                    transfer.failed = true;
+                    break;
+                }
+            }
+        }
+        if !transfer.failed {
+            transfer.failed = !transfer.chair.enroll(own) || !Self::ask(&mut transfer, &mut self.seats, now, entropy, send);
+        }
+        self.transfer = Some(transfer);
+        true
+    }
+
+    /// Once per worker pass while the creator hands over. In this order, and each step
+    /// only after the one before it: the creator's lease from a majority of the cohort;
+    /// the lease's certificate and the room's last state for every member; the creator's
+    /// retirement; the proposal that the cohort go on without the creator; the creator's
+    /// own vote for it; the change's certificate, once a majority of the old cohort and
+    /// one of those that stay voted. Then the room is the members' own, and the first of
+    /// them that leases it says so.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn transfer(&mut self, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, driver: &mut dyn Chair, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> Option<Handover> {
+        let transfer = self.transfer.as_deref_mut()?;
+        if transfer.attached { return Some(Handover::Done); }
+        if !transfer.failed {
+            transfer.failed = now.saturating_sub(transfer.since) > HAND_OVER_MS || !Self::advance(transfer, &mut self.seats, now, entropy, driver, send);
+        }
+        Some(if transfer.failed { Handover::Failed } else { Handover::Running })
+    }
+
+    /// False when the hand-over cannot go on.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline(never)]
+    fn advance(transfer: &mut Transfer, seats: &mut [Seat], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, driver: &mut dyn Chair, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
+        let mut message = vec![0; MESSAGE_MAX];
+        if transfer.asking.as_ref().is_some_and(|asking| asking.decided(&transfer.chair)) {
+            let Some(asking) = transfer.asking.take() else { return true };
+            // Answers were counted; a vote among them that does not verify gives no lease,
+            // and the cohort is asked again.
+            let Some((lease, n)) = asking.close(&transfer.chair, now, &mut message) else { return Self::ask(transfer, seats, now, entropy, send) };
+            if !driver.lease(lease, now) || !Self::say(seats, &message[..n], send) { return false; }
+            let mut state = vec![0; 1 + STATE_FRAME];
+            state[0] = CONTROL_MESSAGE;
+            for seat in seats.iter_mut() {
+                let Some(n) = driver.state(&mut seat.control, now, &mut state[1..]) else { return false };
+                if !send(&seat.member, Some(&state[..1 + n])) {
+                    seat.retired = true;
+                    return false;
+                }
+            }
+            if !driver.retire(transfer.term, now) { return false; }
+            let Some(change) = Change::open(&transfer.chair) else { return false };
+            let Some(n) = transfer.chair.propose(change.next(), &mut message) else { return false };
+            transfer.change = Some(change);
+            return Self::say(seats, &message[..n], send);
+        }
+        let Some(change) = transfer.change.as_mut() else { return true };
+        if !transfer.voted {
+            // Not while the creator's own vote for its lease holds: tried on each pass.
+            if let Some(n) = transfer.chair.change(change.next(), now, &mut message) {
+                let own = transfer.chair.identity().member;
+                transfer.voted = change.vote(&transfer.chair, &own, &message[..n]);
+            }
+        }
+        if !transfer.certified {
+            let mut new = vec![0; MESSAGE_MAX];
+            if let Some((old, fresh)) = change.certificate(&transfer.chair, &mut message, &mut new) {
+                transfer.certified = true;
+                return Self::say(seats, &message[..old], send) && Self::say(seats, &new[..fresh], send);
+            }
+        }
+        true
     }
 
     /// One sealed message for one member. A member the host cannot seal for, or whose
@@ -157,6 +388,8 @@ impl Hub {
     /// order given, and sends that member away when it cannot, or when it is given none.
     pub(crate) fn announce(&mut self, generation: Option<u64>, own: Ipv4Addr, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> Announced {
         let mut done = Announced::default();
+        // The cohort of a hand-over is the room's last roster under this creator.
+        if self.transfer.is_some() { return done; }
         let Some(generation) = generation else { return done };
         // Every committed seat has handed over its channel; until then the roster would
         // name a member the adapter does not let this host speak for.
@@ -337,6 +570,16 @@ impl Link {
         self.flush(send)
     }
 
+    /// A signed authority message for this member: straight to it where the route is
+    /// proved, through the host otherwise. Whether it was sent.
+    fn say(&mut self, payload: &[u8], frame: &mut [u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
+        let Some((path, n)) = self.session.seal_authority(payload, frame) else { return false };
+        match path {
+            Transport::Direct(to) => send(Path::Direct(to), &frame[..n]) || send(Path::Hub(&self.member), &frame[..n]),
+            Transport::Hub => send(Path::Hub(&self.member), &frame[..n]),
+        }
+    }
+
     /// What an opened frame asks for. The length of a room packet that `out` now holds for
     /// the room: one from the room address the host's map gives this member, to this
     /// guest's own address and no other. A member cannot speak for another's address over
@@ -378,8 +621,8 @@ impl Link {
                 }
                 None
             }
-            // A signed authority message from this member. Nothing reads one yet, and the
-            // frame alone gives its sender nothing.
+            // A signed authority message from this member: its readers keep it before
+            // this is called.
             PairPacket::Authority(_) => None,
         }
     }
@@ -403,6 +646,38 @@ pub(crate) struct Pairs {
     frame: Box<[u8; PAIR_FRAME]>,
     /// The room packet a frame carried, until the room has taken it.
     packet: Box<[u8; PAIR_PAYLOAD_MAX]>,
+    /// The room's last state under its creator, from the creator. The member that takes
+    /// the room restores it from this, and the others follow it with this.
+    #[allow(dead_code)]
+    state: Option<Box<MigrationState>>,
+    /// This guest holds the room's last state.
+    snapshot: bool,
+    /// The creator hands the room over: where this guest is in that.
+    succession: Option<Box<Succession>>,
+    /// The authority messages other members sent this guest, until its next pass.
+    mail: VecDeque<(Id, Box<[u8]>)>,
+}
+
+/// A guest's part in a hand-over, from the cohort the creator told it.
+#[derive(Default)]
+struct Succession {
+    /// The creator holds the lease it hands over under.
+    leased: bool,
+    /// The cohort without the creator, as the creator proposed it.
+    next: Option<AuthorityRoster>,
+    /// This guest voted for that change.
+    voted: bool,
+    /// The halves of the change's certificate: the old cohort's votes, the new one's.
+    halves: [Option<Box<[u8]>>; 2],
+    /// Since when this guest's cohort is without the creator.
+    installed: Option<u64>,
+    sequence: u64,
+    /// This guest's open request for the room's lease, and when it asked.
+    asking: Option<(Box<Candidacy>, u64)>,
+    /// This guest's lease of the room: it is the one that takes it.
+    lease: Option<Lease>,
+    /// The member that took the room with this guest's vote, and its certificate.
+    host: Option<(Id, Box<[u8]>)>,
 }
 
 fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
@@ -411,7 +686,7 @@ fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
 
 impl Pairs {
     pub(crate) fn new(control: Box<MemberControl>) -> Self {
-        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]) }
+        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new() }
     }
 
     /// For the room socket's gate.
@@ -467,6 +742,24 @@ impl Pairs {
             for link in &mut self.links { link.address = address_of(&self.map, &link.member); }
             return Ok(());
         }
+        // The creator hands the room over: the cohort, the creator and every member with
+        // its key. Until this frame a guest has a key and no vote.
+        if let Some(cohort) = self.elector.as_ref().and_then(|elector| self.control.open_voter_roster(elector.voter(), frame)) {
+            if self.elector.as_mut().is_some_and(|elector| elector.enroll(cohort)) { self.succession = Some(Box::default()); }
+            return Ok(());
+        }
+        if let Some(state) = self.control.open_migration(frame) {
+            (self.state, self.snapshot) = (Some(Box::new(state)), true);
+            return Ok(());
+        }
+        if self.succession.is_some() {
+            let mut plain = vec![0; MESSAGE_MAX];
+            if let Some(n) = self.control.open_authority_message(frame, &mut plain) {
+                self.host_said(&plain[..n], now);
+                self.post(send);
+                return Ok(());
+            }
+        }
         let Some(introduction) = self.control.open_introduction(frame, now) else { return Ok(()) };
         let (identity, candidates) = (introduction.identity(), *introduction.candidates());
         let own = self.control.grant().member;
@@ -483,6 +776,108 @@ impl Pairs {
         Ok(())
     }
 
+    /// An authority message of the room's creator, during its hand-over. The creator is
+    /// answered on this guest's channel to it. Nothing the creator says makes this guest
+    /// the room's host or names one: that is for the members that stay.
+    #[inline(never)]
+    fn host_said(&mut self, message: &[u8], now: u64) {
+        let (Some(elector), Some(succession), Some(roster)) = (self.elector.as_mut(), self.succession.as_mut(), self.roster) else { return };
+        let creator = roster.coordinator();
+        match kind(message) {
+            Some(REQUEST) => {
+                let mut reply = vec![0; MESSAGE_MAX];
+                let Some(n) = elector.answer(&creator, message, now, &mut reply) else { return };
+                if let Some(n) = self.control.seal_authority_message(&reply[..n], &mut self.frame[..]) { self.outbox.push_back(self.frame[..n].into()); }
+            }
+            Some(LEASE_CERTIFICATE) => succession.leased |= elector.certified(message, now).is_some_and(|(holder, ..)| holder == creator),
+            // Only from a creator that holds the lease, and only with the room's last
+            // state in hand: without it nobody that stays could take the room.
+            Some(TRANSITION_PROPOSAL) if succession.leased && self.snapshot && succession.next.is_none() && succession.installed.is_none() => {
+                succession.next = elector.proposed(&creator, message);
+            }
+            Some(TRANSITION_CERTIFICATE) if succession.installed.is_none() => {
+                if let Some(new) = half_of(message) { succession.halves[usize::from(new)] = Some(message.into()); }
+                let [Some(old), Some(new)] = &succession.halves else { return };
+                let Some(next) = succession.next.take() else { return };
+                if elector.install(next, old, new) { succession.installed = Some(now); }
+                succession.halves = [None, None];
+            }
+            _ => {}
+        }
+    }
+
+    /// Once per worker pass during a hand-over: this guest's vote for the change that
+    /// takes the creator out, once its vote for the creator's lease has run out; then,
+    /// among the members that stay, the votes for the one that takes the room. The first
+    /// in the cohort's order asks at once, each later one a turn after the one before it,
+    /// and only a member with a proved route to every other asks at all. A member's vote
+    /// holds for the first that asked it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline(never)]
+    pub(crate) fn succeed(&mut self, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        self.elect(now, entropy, send);
+        self.post(send);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn elect(&mut self, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        let Self { control, links, elector, succession, mail, outbox, frame, .. } = self;
+        let (Some(elector), Some(succession)) = (elector.as_mut(), succession.as_mut()) else {
+            // An ordinary room: no member has anything to ask another.
+            mail.clear();
+            return;
+        };
+        let mut message = vec![0; MESSAGE_MAX];
+        if let (Some(next), false) = (succession.next.as_ref(), succession.voted) {
+            let sealed = elector.change(next, now, &mut message).and_then(|n| control.seal_authority_message(&message[..n], &mut frame[..]));
+            if let Some(n) = sealed {
+                outbox.push_back(frame[..n].into());
+                succession.voted = true;
+            }
+        }
+        while let Some((from, said)) = mail.pop_front() {
+            // While the creator is in the cohort, no member asks and none is answered.
+            if succession.installed.is_none() { continue; }
+            match kind(&said) {
+                Some(REQUEST) => {
+                    let Some(n) = elector.answer(&from, &said, now, &mut message) else { continue };
+                    if let Some(link) = links.iter_mut().find(|link| link.member == from) { link.say(&message[..n], &mut frame[..], send); }
+                }
+                Some(LEASE_VOTE) => {
+                    if let Some((asking, _)) = succession.asking.as_mut() { asking.vote(&from, &said); }
+                }
+                // Kept for the move to that member; its votes are checked there.
+                Some(LEASE_CERTIFICATE) if succession.lease.is_none() && succession.host.is_none() && elector.names(&from, &said) => {
+                    succession.host = Some((from, said));
+                }
+                _ => {}
+            }
+        }
+        let Some(since) = succession.installed else { return };
+        if succession.lease.is_some() || succession.host.is_some() { return; }
+        let own = elector.identity().member;
+        if succession.asking.as_ref().is_some_and(|(_, asked)| now.saturating_sub(*asked) >= ASK_AGAIN_MS) { succession.asking = None; }
+        if succession.asking.is_none() {
+            let turn = elector.members().position(|member| member == own).unwrap_or(LINKS) as u64;
+            if now < since + turn * TURN_MS { return; }
+            let routed = elector.members().filter(|member| *member != own)
+                .all(|member| links.iter_mut().any(|link| link.member == member && link.session.successor_route().is_some()));
+            if !routed { return; }
+            succession.sequence += 1;
+            let term = control.grant().coordinator_generation + 1;
+            let Some((asking, n)) = Candidacy::open(elector, term, succession.sequence, now, entropy, &mut message) else { return };
+            succession.asking = Some((asking, now));
+            for link in links.iter_mut().filter(|link| elector.votes_with(&link.member)) { link.say(&message[..n], &mut frame[..], send); }
+        }
+        if succession.asking.as_ref().is_some_and(|(asking, _)| asking.decided(elector)) {
+            let Some((asking, _)) = succession.asking.take() else { return };
+            // A vote that does not verify gives no lease: asked again on the next pass.
+            let Some((lease, n)) = asking.close(elector, now, &mut message) else { return };
+            succession.lease = Some(lease);
+            for link in links.iter_mut().filter(|link| elector.votes_with(&link.member)) { link.say(&message[..n], &mut frame[..], send); }
+        }
+    }
+
     /// Offers the host what this guest sealed for it, oldest first, as far as the host's
     /// queue takes it. Nothing of it is urgent: what is left goes on a later pass.
     fn post(&mut self, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
@@ -494,7 +889,7 @@ impl Pairs {
     pub(crate) fn relayed(&mut self, body: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<&[u8]> {
         let (member, sealed) = body.split_first_chunk::<MEMBER_ID>()?;
         let own = self.own();
-        let Self { links, frame, packet, .. } = self;
+        let Self { links, frame, packet, mail, .. } = self;
         let link = links.iter_mut().find(|link| link.member == *member)?;
         let Some(opened) = link.session.open(Transport::Hub, sealed, &mut packet[..]) else {
             // EDMT v1 Offer (two u64s). These public fields only select what to
@@ -507,6 +902,10 @@ impl Pairs {
             }
             return None;
         };
+        if let PairPacket::Authority(n) = &opened {
+            if mail.len() < MAIL { mail.push_back((*member, packet[..*n].into())); }
+            return None;
+        }
         let n = link.opened(opened, &packet[..], own, now, &mut frame[..], send)?;
         Some(&packet[..n])
     }
@@ -515,7 +914,7 @@ impl Pairs {
     /// room packet: that packet. None when the pass's datagrams are used up.
     pub(crate) fn direct(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<&[u8]> {
         let own = self.own();
-        let Self { links, frame, inbox, packet, .. } = self;
+        let Self { links, frame, inbox, packet, mail, .. } = self;
         while let Some((from, datagram)) = inbox.take() {
             if datagram.len() == PROBE_LEN && datagram.starts_with(b"EDMP") {
                 for link in links.iter_mut() {
@@ -539,6 +938,10 @@ impl Pairs {
                 }
             } else if let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[8..24]) {
                 let opened = link.session.open(Transport::Direct(from), &datagram, &mut packet[..]);
+                if let Some(PairPacket::Authority(n)) = &opened {
+                    if mail.len() < MAIL { mail.push_back((link.member, packet[..*n].into())); }
+                    continue;
+                }
                 let carried = opened.and_then(|opened| link.opened(opened, &packet[..], own, now, &mut frame[..], send));
                 if let Some(n) = carried { return Some(&packet[..n]); }
             }
@@ -1322,5 +1725,211 @@ mod tests {
         assert_eq!(std::iter::from_fn(|| inbox.take()).count(), HELD);
         // A pair frame of a wrong size is the pairs' and dropped.
         assert!(inbox.offer(from, b"EDMT\x01") && inbox.take().is_none());
+    }
+
+    /// What the stand-in driver hands out in place of the room's last state.
+    const STATE: [u8; 4] = [0xee; 4];
+
+    /// The creator's driver: what was asked of it, in order.
+    #[derive(Default)]
+    struct Driver {
+        asked: Vec<&'static str>,
+        term: Option<u64>,
+    }
+
+    impl Chair for Driver {
+        fn lease(&mut self, lease: Lease, now: u64) -> bool {
+            self.asked.push("lease");
+            lease.until_ms() > now
+        }
+
+        fn state(&mut self, _: &mut MemberControl, _: u64, out: &mut [u8]) -> Option<usize> {
+            self.asked.push("state");
+            out[..STATE.len()].copy_from_slice(&STATE);
+            Some(STATE.len())
+        }
+
+        fn retire(&mut self, term: u64, _: u64) -> bool {
+            self.asked.push("retire");
+            self.term = Some(term);
+            true
+        }
+    }
+
+    impl Room {
+        /// Carries what the host queued for its members, and everything sent in answer.
+        /// `blind`: the room's last state does not reach them.
+        fn told(&mut self, messages: Vec<(Id, Vec<u8>)>, blind: bool) {
+            for (to, message) in messages {
+                let (now, mut seed) = (self.now, self.seed);
+                let Some(from) = self.members.iter().position(|member| member.id == to) else { continue };
+                let member = &mut self.members[from];
+                if message[1..] == STATE {
+                    member.pairs.snapshot = !blind;
+                    continue;
+                }
+                let mut sent = Vec::new();
+                member.pairs.control(&message[1..], member.room, now, &mut |bytes| { fill(&mut seed, bytes); true }, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).unwrap();
+                self.seed = seed;
+                self.deliver(from, sent);
+            }
+        }
+
+        /// The creator begins to hand the room over.
+        fn hand_over(&mut self) -> bool {
+            let (mut seed, mut messages, now) = (self.seed, Vec::new(), self.now);
+            let began = self.hub.hand_over(Some(self.generation), now, &mut |bytes| { fill(&mut seed, bytes); true }, &mut |to, message| {
+                message.is_some_and(|message| { messages.push((*to, message.to_vec())); true })
+            });
+            self.seed = seed;
+            self.told(messages, false);
+            began
+        }
+
+        /// One pass of the creator's hand-over, then one of every member; 100 ms pass.
+        fn step(&mut self, driver: &mut Driver, blind: bool) -> Option<Handover> {
+            let (mut seed, mut messages, now) = (self.seed, Vec::new(), self.now);
+            let at = self.hub.transfer(now, &mut |bytes| { fill(&mut seed, bytes); true }, driver, &mut |to, message| {
+                message.is_some_and(|message| { messages.push((*to, message.to_vec())); true })
+            });
+            self.seed = seed;
+            self.told(messages, blind);
+            for index in 0..self.members.len() {
+                let (mut seed, mut sent) = (self.seed, Vec::new());
+                self.members[index].pairs.succeed(now, &mut |bytes| { fill(&mut seed, bytes); true }, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+                self.seed = seed;
+                self.deliver(index, sent);
+            }
+            self.now += 100;
+            at
+        }
+
+        /// Steps until `done`, for 25 seconds at most. What the creator's side said last.
+        fn run(&mut self, driver: &mut Driver, blind: bool, done: impl Fn(&Self) -> bool) -> Option<Handover> {
+            let mut at = None;
+            for _ in 0..250 {
+                at = self.step(driver, blind);
+                if done(self) { break; }
+            }
+            at
+        }
+
+        fn succession(&self, index: usize) -> &Succession {
+            self.members[index].pairs.succession.as_ref().unwrap()
+        }
+    }
+
+    #[test]
+    fn a_hand_over_ends_with_the_first_member_in_line_holding_the_rooms_lease() {
+        let mut room = Room::of(3);
+        room.settle();
+        let mut driver = Driver::default();
+        assert!(room.hand_over());
+        // One per room, and no roster after it began.
+        assert!(!room.hand_over());
+        assert_eq!(room.announce(), Announced::default());
+        // The creator's lease, the state for each member, and only then its retirement.
+        assert_eq!(room.step(&mut driver, false), Some(Handover::Running));
+        assert_eq!(driver.asked, ["lease", "state", "state", "state", "retire"]);
+        assert_eq!(driver.term, Some(room.hub.seats[0].control.grant().coordinator_generation));
+        // No member votes the creator out while its vote for the creator's lease holds,
+        // and none asks for the room while the creator is in the cohort.
+        let began = room.now;
+        assert_eq!(room.run(&mut driver, false, |room| room.now >= began + 4_000), Some(Handover::Running));
+        assert!((0..3).all(|index| room.succession(index).next.is_some() && room.succession(index).installed.is_none() && room.succession(index).asking.is_none()));
+        // A member's note that it has the room, before the creator is out, is nothing.
+        let (mut note, mut frame) = ([0; MESSAGE_MAX], [0; PAIR_FRAME]);
+        let (early, pairs) = (room.members[1].id, &mut room.members[1].pairs);
+        let n = pairs.elector.as_ref().unwrap().attached(&mut note).unwrap();
+        let n = pairs.control.seal_authority_message(&note[..n], &mut frame).unwrap();
+        assert!(!room.hub.heard(&early, &frame[..n]));
+        // The votes, both halves of the certificate, and the first in line asks the others.
+        room.run(&mut driver, false, |room| (0..3).any(|index| room.succession(index).lease.is_some()));
+        assert_eq!(room.step(&mut driver, false), Some(Handover::Running));
+        let first = (0..3).min_by_key(|index| room.members[*index].id).unwrap();
+        for index in 0..3 {
+            let succession = room.succession(index);
+            assert!(succession.installed.is_some());
+            if index == first {
+                assert!(succession.lease.is_some() && succession.host.is_none());
+            } else {
+                assert!(succession.lease.is_none());
+                assert_eq!(succession.host.as_ref().map(|(host, _)| *host), Some(room.members[first].id));
+            }
+        }
+        // The driver was asked nothing more, and the creator waits for the note.
+        assert_eq!(driver.asked.len(), 5);
+        let (taker, pairs) = (room.members[first].id, &mut room.members[first].pairs);
+        let n = pairs.elector.as_ref().unwrap().attached(&mut note).unwrap();
+        let n = pairs.control.seal_authority_message(&note[..n], &mut frame).unwrap();
+        assert!(room.hub.heard(&taker, &frame[..n]));
+        assert_eq!(room.step(&mut driver, false), Some(Handover::Done));
+    }
+
+    #[test]
+    fn the_guest_of_a_two_member_room_takes_it_alone_with_both_votes_for_the_change() {
+        let mut room = Room::of(1);
+        let mut driver = Driver::default();
+        // An ordinary room: nothing runs, and the guest has a key and no vote.
+        assert_eq!(room.step(&mut driver, false), None);
+        assert!(room.members[0].pairs.succession.is_none() && driver.asked.is_empty());
+        assert!(room.hand_over());
+        let at = room.run(&mut driver, false, |room| room.succession(0).lease.is_some());
+        assert_eq!(at, Some(Handover::Running));
+        assert!(room.succession(0).lease.is_some());
+        assert_eq!(driver.asked, ["lease", "state", "retire"]);
+    }
+
+    #[test]
+    fn a_vote_that_does_not_verify_gives_the_creator_no_lease_until_the_cohort_is_asked_again() {
+        let mut room = Room::of(2);
+        let mut driver = Driver::default();
+        let (mut seed, mut messages, now) = (room.seed, Vec::new(), room.now);
+        assert!(room.hub.hand_over(Some(room.generation), now, &mut |bytes| { fill(&mut seed, bytes); true }, &mut |to, message| {
+            message.is_some_and(|message| { messages.push((*to, message.to_vec())); true })
+        }));
+        room.seed = seed;
+        // By hand for the first member: its vote arrives with a damaged signature, under
+        // its own name and for the creator's request.
+        let (spoiled, address) = (room.members[0].id, room.members[0].room);
+        let (own, others): (Vec<_>, Vec<_>) = messages.into_iter().partition(|(to, _)| *to == spoiled);
+        let pairs = &mut room.members[0].pairs;
+        pairs.control(&own[0].1[1..], address, now, &mut |_| true, &mut |_, _| true).unwrap();
+        let (mut plain, mut reply, mut frame) = ([0; MESSAGE_MAX], [0; MESSAGE_MAX], [0; PAIR_FRAME]);
+        let n = pairs.control.open_authority_message(&own[1].1[1..], &mut plain).unwrap();
+        let creator = pairs.roster.unwrap().coordinator();
+        let n = pairs.elector.as_mut().unwrap().answer(&creator, &plain[..n], now, &mut reply).unwrap();
+        reply[n - 1] ^= 1;
+        let n = pairs.control.seal_authority_message(&reply[..n], &mut frame).unwrap();
+        assert!(room.hub.heard(&spoiled, &frame[..n]));
+        room.told(others, false);
+        room.now += 100;
+        // Every member answered; one answer is no vote. No lease, nothing asked of the
+        // driver, and the cohort is asked again.
+        assert_eq!(room.step(&mut driver, false), Some(Handover::Running));
+        assert!(driver.asked.is_empty());
+        assert_eq!(room.step(&mut driver, false), Some(Handover::Running));
+        assert_eq!(driver.asked, ["lease", "state", "state", "retire"]);
+    }
+
+    #[test]
+    fn without_the_rooms_last_state_no_member_votes_the_creator_out_and_the_hand_over_fails() {
+        let mut room = Room::of(2);
+        room.settle();
+        let mut driver = Driver::default();
+        assert!(room.hand_over());
+        assert_eq!(room.run(&mut driver, true, |_| false), Some(Handover::Failed));
+        assert!((0..2).all(|index| {
+            let succession = room.succession(index);
+            succession.leased && succession.next.is_none() && !succession.voted && succession.installed.is_none() && succession.lease.is_none()
+        }));
+        // A member that leaves during a hand-over ends it.
+        let mut room = Room::of(2);
+        let mut driver = Driver::default();
+        assert!(room.hand_over());
+        assert_eq!(room.step(&mut driver, false), Some(Handover::Running));
+        let seat = room.seats[1];
+        room.hub.released(seat);
+        assert_eq!(room.step(&mut driver, false), Some(Handover::Failed));
     }
 }
