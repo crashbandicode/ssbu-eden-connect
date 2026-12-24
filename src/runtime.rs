@@ -677,7 +677,11 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
 #[inline(never)]
 fn room_turn(search: &mut p2p::Attempt, server: &mut crate::server::Server<Udp>) {
     search.announce(&mut |member, message| server.send_member(member, message));
-    search.certify(&mut |member, message| server.send_member(member, message));
+    // With a full reliable queue, wait before sealing any background work.
+    // The worker is the only producer. One maximum frame per guest fits.
+    if server.budget.fits(server.member_count().saturating_sub(1) * crate::model::CONTROL_PACKET_MAX) {
+        search.certify(&mut |member, message| server.send_member(member, message));
+    }
     // Nothing for a creator that is alone in its room.
     if search.requested(server.member_count() > 1) {
         search.ask(&mut |member, message| server.send_member(member, message));

@@ -608,11 +608,14 @@ impl Hub {
         }
         let grant = self.seats[0].control.grant();
         let Some(mut chair) = self.chair.take().or_else(|| Elector::new(grant.room, creator, entropy)) else { return false };
-        // Under background certification (Ruling 754) the attempt takes the adapter's
-        // certified electorate: the live one when certified, so no joint change is needed;
-        // else the one certified last, and the joint change below (or majority_lost) as
-        // before.
-        if let Some(certified) = driver.current_certification().or_else(|| driver.certified_predecessor()) {
+        // A locally installed change is already the predecessor, even between the
+        // two certificate halves. Freezing it then would stop the very exchange
+        // the members still need before they can accept the planned roster.
+        let current = driver.current_certification();
+        let pending = current.is_none();
+        let certified = current.or_else(|| driver.certified_predecessor());
+        let certifying = pending && certified.is_some();
+        if let Some(certified) = certified {
             if !chair.cohort().is_some_and(|cohort| same(cohort, &certified)) { chair.adopt(certified); }
         }
         let mut voters = [chair.identity(); 8];
@@ -631,13 +634,20 @@ impl Hub {
         // that changed since is never registered: the attempt moves the electorate to it by
         // a joint change before anything else.
         let joint = match chair.cohort() {
-            Some(certified) if !same(certified, &cohort) => {
+            Some(certified) if certifying || !same(certified, &cohort) => {
                 // Both majorities are needed. When at most half of the certified electorate
                 // remains, its majority cannot be had: declined before anything is frozen, counted,
                 // and the room serves on (Ruling 738 item 2; no exception is built).
                 let kept = certified.voters().filter(|voter| voters[..count].contains(voter)).count();
                 if kept * 2 <= certified.voters().count() {
                     (self.declined, self.majority_lost) = (Some("majority_lost"), self.majority_lost.saturating_add(1));
+                    self.chair = Some(chair);
+                    return false;
+                }
+                // Do not start a competing joint change over an adapter draft. A
+                // room without proactive certification keeps the planned joint path.
+                if certifying {
+                    self.declined = Some("certifying");
                     self.chair = Some(chair);
                     return false;
                 }
@@ -1789,6 +1799,9 @@ impl Pairs {
         // only after the new host's roster came over it.
         (succession.owed, succession.lost) = (true, None);
         *control = fresh;
+        // A new membership control has its own certification exchange. The
+        // voter's installed roster and pins remain with the same Elector.
+        *self.certification = Default::default();
         self.map.clear();
         self.roster = None;
         // The links its retained set adopted live on under the next term (Ruling 730).
@@ -2008,7 +2021,18 @@ impl Pairs {
     /// Offers the host what this guest sealed for it, oldest first, as far as the host's
     /// queue takes it. Nothing of it is urgent: what is left goes on a later pass.
     fn post(&mut self, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
-        while self.outbox.front().is_some_and(|frame| send(Path::Host, frame)) { self.outbox.pop_front(); }
+        self.flush_control(false, send);
+    }
+
+    /// Responses can bunch up when the other voters already make a majority.
+    /// Only the once-per-pass tick spends a certification slot. A full queue
+    /// retains the sealed frame and everything after it, in sequence order.
+    fn flush_control(&mut self, mut certification: bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        while let Some(frame) = self.outbox.front() {
+            if frame.starts_with(b"EDMI\x01\x0b") && !std::mem::take(&mut certification) { break; }
+            if !send(Path::Host, frame) { break; }
+            self.outbox.pop_front();
+        }
     }
 
     /// A frame another member sent through the host: that member's identity as the host
@@ -2111,7 +2135,7 @@ impl Pairs {
     /// packets are acknowledged, and a link whose oldest direct packet waited too long
     /// goes back to the host.
     pub(crate) fn tick(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
-        self.post(send);
+        self.flush_control(true, send);
         let Self { links, frame, .. } = self;
         for link in links.iter_mut() {
             if !link.ended && now >= link.probe_at && link.candidates.iter().any(Option::is_some) {
@@ -3446,6 +3470,157 @@ mod tests {
         assert_eq!((driver.signed, driver.cancels.len()), (1, 0));
     }
 
+    #[test]
+    fn bunched_certification_responses_wait_in_order_for_separate_worker_passes() {
+        let mut room = Room::of(1);
+        let pairs = &mut room.members[0].pairs;
+        let vote = b"EDMI\x01\x0bvote";
+        let installed = b"EDMI\x01\x0binstalled";
+        let later = b"EDMI\x01\x07later";
+        pairs.outbox.extend([&vote[..], &installed[..], &later[..]].map(Box::from));
+        pairs.tick(1, &mut |_, _| false);
+        assert_eq!(pairs.outbox.len(), 3);
+        let mut sent = Vec::new();
+        pairs.tick(2, &mut |_, frame| { sent.push(frame.to_vec()); true });
+        pairs.post(&mut |_, _| panic!("a second response overtook the worker budget"));
+        assert_eq!(sent, [vote.to_vec()]);
+        pairs.tick(3, &mut |_, frame| { sent.push(frame.to_vec()); true });
+        assert_eq!(sent, [vote.to_vec(), installed.to_vec(), later.to_vec()]);
+    }
+
+    /// Use the adapter's own admission, host certification and planned roster. All
+    /// datagrams stay in memory. The member side is the same Pairs as on the console.
+    #[test]
+    fn real_certification_reaches_the_member_and_the_next_planned_roster() {
+        type Queries = Arc<Mutex<Vec<(SocketAddrV4, Vec<u8>)>>>;
+        #[derive(Debug)]
+        struct Capture(Arc<Mutex<VecDeque<Vec<u8>>>>, Queries);
+        impl DatagramSocket for Capture {
+            fn local_addr(&self) -> io::Result<SocketAddrV4> { Quiet.local_addr() }
+            fn send_to(&mut self, bytes: &[u8], to: SocketAddrV4) -> io::Result<()> {
+                if to == PEER { self.0.lock().unwrap().push_back(bytes.to_vec()); }
+                else { self.1.lock().unwrap().push((to, bytes.to_vec())); }
+                Ok(())
+            }
+            fn recv_from(&mut self, _: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> { Ok(None) }
+        }
+
+        const PEER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4_001);
+        const UTC: u64 = 24 * 3600 + 900;
+        let replies = Arc::new(Mutex::new(VecDeque::new()));
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let seed_addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 4_002);
+        let referral = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 3), 4_003);
+        let (dht, ingress) = Rendezvous::with_ingress(Capture(replies.clone(), queries.clone()), &[seed_addr], true).unwrap();
+        let mut seed = 0;
+        let mut crypto = |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) };
+        let code = RoomCode::parse([b'2'; 8]).unwrap();
+        let invite = Workspace::allocate().unwrap().derive(&code, 24).unwrap();
+        let mut room = SecureRendezvous::new_host(dht, 4, code, None, UTC, 0, &mut crypto).unwrap();
+        let scope = room.certification_genesis_room().unwrap();
+        let mut chair = Voter::new(scope, [1; 16], &mut crypto).unwrap();
+        let creator = chair.identity().member;
+        let genesis = AuthorityRoster::new(scope, 1, &[chair.identity()]).unwrap();
+        assert!(room.enable_certification(&mut chair, genesis));
+        // In-memory DHT seed and one referred responder so that the real host
+        // observes publication before receiving the guest's first datagram.
+        for _ in 0..12 {
+            room.tick(UTC, 0, &mut crypto).unwrap();
+            if room.progress().first_close_ack_ms.is_some() { break; }
+            for (to, packet) in queries.lock().unwrap().drain(..) {
+                let at = packet.windows(5).rposition(|w| w == b"1:t4:").unwrap() + 5;
+                let mut reply = b"d1:rd2:id20:".to_vec();
+                reply.extend([if to == seed_addr { 2 } else { 3 }; 20]);
+                if packet.windows(9).any(|w| w == b"get_peers") {
+                    if to == seed_addr {
+                        reply.extend(b"5:nodes26:");
+                        reply.extend([3; 20]);
+                        reply.extend(referral.ip().octets());
+                        reply.extend(referral.port().to_be_bytes());
+                    } else { reply.extend(b"5:nodes0:"); }
+                    reply.extend(b"5:token1:x");
+                }
+                reply.extend(b"e1:t4:");
+                reply.extend(&packet[at..at + 4]);
+                reply.extend(b"1:y1:re");
+                ingress.ingest(to, &reply);
+            }
+        }
+        assert!(room.progress().first_close_ack_ms.is_some());
+        let route = room.bound();
+        let mut guest = Guest::new(route, &invite, 0, &mut crypto).unwrap();
+        for flight in 0..3 {
+            let packet = *guest.outbound(0).unwrap();
+            if flight == 2 { guest.note_sent(); }
+            ingress.ingest(PEER, &packet);
+            room.tick(UTC, 0, &mut crypto).unwrap();
+            for _ in 0..=usize::from(flight == 2) {
+                let reply = replies.lock().unwrap().pop_front().expect("handshake reply");
+                guest.receive(route, &reply, &invite, 0, &mut crypto).unwrap();
+            }
+        }
+        let mut admitted = guest.take_admitted().unwrap();
+        let seat = room.next_attachment().unwrap().seat;
+        let proof = admitted.attach_proof(&[3; 16], b"join").unwrap();
+        assert!(room.verify_attach(seat, PEER, 0, &[3; 16], b"join", &proof));
+        assert!(room.attached(seat, 0));
+        assert_eq!(room.roster_generation(), Some(2));
+        let mut pairs = Pairs::new(admitted.take_member_control().unwrap());
+        let mut hub = Hub::new();
+        hub.creator = Some(creator);
+        hub.committed(seat.get());
+        let own = Ipv4Addr::new(10, 0, 0, 2);
+        let id = hub.seated(seat.get(), PEER, own, room.take_seat_control(seat, 0).unwrap()).unwrap();
+        let mut messages = Vec::new();
+        let mut random = |bytes: &mut [u8]| crypto(bytes).is_ok();
+        hub.announce(room.roster_generation(), HOST, &mut random, &mut |_, data| {
+            messages.push(data.unwrap().to_vec());
+            true
+        });
+        for message in messages {
+            pairs.control(&message[1..], own, 1, &mut random, &mut |path, frame| {
+                assert!(matches!(path, Path::Host));
+                hub.heard(&id, frame)
+            }).unwrap();
+        }
+        assert_eq!(hub.enrolled(), 1);
+        let control = &mut hub.seats[0].control;
+        let (mut wire, mut plain, mut scratch) = ([0; AUTHORITY_FRAME], [0; AUTHORITY_FRAME], [0; AUTHORITY_FRAME]);
+        let mut answers = Vec::new();
+        for now in 2..6 {
+            room.poll_certification(&mut chair, now);
+            let mut queued = Vec::new();
+            assert!(room.send_certification(control, None, now, &mut wire, &mut plain, &mut scratch, |frame| {
+                queued.extend_from_slice(frame);
+                true
+            }));
+            assert!(queued.starts_with(b"EDMI\x01\x0b"));
+            pairs.control(&queued, own, now, &mut random, &mut |_, _| panic!("before worker turn")).unwrap();
+            if now == 4 {
+                // The chair installed locally, the member received only one half.
+                let local = room.certified_predecessor().unwrap();
+                assert_eq!(local.scope(), (scope, 2));
+                assert!(room.current_certification().is_none());
+                assert!(!pairs.elector.as_mut().unwrap().enroll(copy_of(local).unwrap()));
+            }
+            pairs.tick(now, &mut |path, response| {
+                assert!(matches!(path, Path::Host) && response.starts_with(b"EDMI\x01\x0b"));
+                answers.push(response.to_vec());
+                true
+            });
+            assert!(answers.len() <= 1);
+            for answer in answers.drain(..) {
+                assert!(room.receive_certification(control, None, now, &answer, &mut scratch));
+            }
+        }
+        let live = copy_of(room.current_certification().unwrap()).unwrap();
+        assert_eq!(live.scope(), (scope, 2));
+        assert!(room.freeze_planned([5; 32], 6));
+        let n = room.seal_planned_voter_roster(control, &live, &chair, 6, &mut wire).unwrap();
+        pairs.control(&wire[..n], own, 6, &mut random, &mut |_, _| true).unwrap();
+        assert!(pairs.succession.is_some());
+    }
+
     /// A room socket that nothing is sent on and nothing arrives at.
     #[derive(Debug)]
     struct Quiet;
@@ -4019,6 +4194,26 @@ mod tests {
         assert_eq!(room.hub.declined(), (None, 0));
         assert_eq!(driver.asked, ["freeze", "roster"]);
         assert!(room.members[0].pairs.joint.is_none() && room.members[0].pairs.succession.is_some());
+    }
+
+    #[test]
+    fn a_proactive_change_cannot_be_overtaken_by_a_planned_freeze() {
+        let mut room = certified_three_then_cancelled();
+        let mut driver = room.certifying();
+        // The chair has installed the change locally. Neither the two halves nor
+        // the member acknowledgements are guaranteed yet.
+        driver.cert.as_mut().unwrap().current = None;
+        assert!(!room.hand_over(&mut driver));
+        assert_eq!(room.hub.declined(), (Some("certifying"), 0));
+        assert!(driver.asked.is_empty() && room.hub.transfer.is_none());
+        // A newer generation does not allow a second joint vote over the first.
+        room.leave(1);
+        assert!(!room.hand_over(&mut driver));
+        assert_eq!(room.hub.declined(), (Some("certifying"), 0));
+        assert!(driver.asked.is_empty() && room.hub.transfer.is_none());
+        assert!(room.recertify(&mut driver));
+        assert!(room.hand_over(&mut driver));
+        assert!(room.hub.transfer.as_ref().unwrap().joint.is_none());
     }
 
     #[test]

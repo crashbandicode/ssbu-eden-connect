@@ -1088,6 +1088,9 @@ impl Attempt {
     pub(super) fn certify(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) {
         if !self.host || self.stopped || self.leaving.is_some() || self.hub.restored() { return; }
         let Some(room) = self.room.as_mut() else { return };
+        // No pending work on a settled or unenrolled room. Avoid reconstructing
+        // the electorate and allocating per-seat wire buffers on every idle turn.
+        if room.current_certification().is_some() || room.certified_predecessor().is_none() { return; }
         let done = self.hub.certification_pass(now_ms(), &mut Leaving { room: &mut **room, utc_ms: 0 }, send);
         if done.installed { event("p2p certification installed=1"); }
     }
