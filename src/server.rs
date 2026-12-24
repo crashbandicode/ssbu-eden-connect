@@ -242,14 +242,15 @@ pub struct Server<S: Socket> {
     pub delivery: Delivery,
 }
 
-/// The ordinary room addresses: 192.168.a.b with a and b in 1..=254.
-const POOL: u32 = 254 * 254;
+/// The ordinary room addresses: the 254 host addresses of the room's /24, the subnet of
+/// the host's own room address (the creator's 192.168.1.1, or the address a successor
+/// kept), so every member stays in one emulated subnet, as in Eden.
+const POOL: u32 = 254;
 
-fn pool_address(index: u32) -> Ip { [192, 168, (index / 254 + 1) as u8, (index % 254 + 1) as u8] }
+fn pool_address(net: Ip, index: u32) -> Ip { [net[0], net[1], net[2], (index % POOL + 1) as u8] }
 
-fn pool_index(ip: Ip) -> Option<u32> {
-    let [192, 168, a @ 1..=254, b @ 1..=254] = ip else { return None };
-    Some(u32::from(a - 1) * 254 + u32::from(b - 1))
+fn pool_index(net: Ip, ip: Ip) -> Option<u32> {
+    (ip[..3] == net[..3] && (1..=254).contains(&ip[3])).then(|| u32::from(ip[3] - 1))
 }
 
 /// A retired room's peers schedule no new ENet PING: its final-write filter never sends
@@ -287,8 +288,8 @@ impl<S: Socket> Server<S> {
     pub fn handed_over(socket: S, port: u16, nick: &str, seats: RoomSeats, own: Ip) -> Result<Self, &'static str> {
         let mut room = Self::by_code(socket, port, nick, seats)?;
         room.members[0].ip = own;
-        // Round the pool from the member's own address, as from the creator's.
-        room.cursor = pool_index(own).unwrap_or(0);
+        // Round the pool of its own /24 from the member's own address, as from the creator's.
+        room.cursor = pool_index(own, own).unwrap_or(0);
         Ok(room)
     }
     /// A room that was handed over: `ip` is the room address of a member that stayed.
@@ -341,7 +342,7 @@ impl<S: Socket> Server<S> {
             identities: Vec::new(),
             delivery: Delivery::default(),
             reserved: Vec::new(),
-            cursor: pool_index(HOST_IP).unwrap_or(0),
+            cursor: pool_index(HOST_IP, HOST_IP).unwrap_or(0),
             retiring: false,
             unforwarded: 0,
             port, seats, access,
@@ -396,9 +397,10 @@ impl<S: Socket> Server<S> {
         }
         let occupied = |ip| self.members.iter().any(|m| m.ip == ip);
         let reservation = |ip| self.reserved.iter().find(|(_, held)| *held == ip).map(|(seat, _)| *seat);
+        let net = self.members[0].ip;
         let ip = if preferred == [255; 4] {
             (1..=POOL)
-                .map(|step| pool_address((self.cursor + step) % POOL))
+                .map(|step| pool_address(net, (self.cursor + step) % POOL))
                 .find(|&ip| !occupied(ip) && reservation(ip).is_none())?
         } else if let Some(owner) = reservation(preferred) {
             // The authenticated snapshot is authoritative even outside the local pool.
@@ -418,7 +420,7 @@ impl<S: Socket> Server<S> {
         if attach.is_some_and(|(seat, from, challenge, proof)| !seats.verify(seat, from, &challenge, signed, &proof)) {
             return Some(Err(11));
         }
-        if preferred == [255; 4] { self.cursor = pool_index(ip).unwrap_or(self.cursor); }
+        if preferred == [255; 4] { self.cursor = pool_index(net, ip).unwrap_or(self.cursor); }
         self.members.push(Member {
             peer: Some(peer),
             nick: nick.to_vec(),
@@ -854,22 +856,24 @@ mod tests {
     }
 
     #[test]
-    fn many_joins_take_the_pool_round_skipping_live_members_and_held_addresses() {
+    fn many_joins_go_round_the_rooms_24_skipping_live_members_and_held_addresses() {
         let mut server = Server::with_seats(UdpSocket::bind("127.0.0.1:0").unwrap(), 24872, "pw", "Host", RoomSeats::new(4).unwrap()).unwrap();
         // A returning member's address is held; a member that stays keeps its own.
         server.reserve(9, [192, 168, 1, 3]);
         let stays = server.admit(PeerID(0), &join_request("Stays", "pw")[1..]).unwrap().unwrap();
         assert_eq!(stays, [192, 168, 1, 2]);
-        let mut last = pool_index(stays).unwrap();
+        let mut last = pool_index(HOST_IP, stays).unwrap();
         let mut wrapped = false;
         // More joins than the pool has addresses: each takes the next free one after the
-        // last given, never the host's, a held one or a live member's.
-        for n in 1..=(POOL as usize + 300) {
+        // last given, never the host's, a held one or a live member's, and never one
+        // outside the room's /24: after 192.168.1.254 comes 192.168.1.2 again.
+        for n in 1..=(2 * POOL as usize + 30) {
             let peer = PeerID(n);
             let ip = server.admit(peer, &join_request(&format!("G{n:06}"), "pw")[1..]).unwrap().unwrap();
-            let index = pool_index(ip).unwrap();
+            assert_eq!(ip[..3], [192, 168, 1], "join {n}");
+            let index = pool_index(HOST_IP, ip).unwrap();
             let mut expected = (last + 1) % POOL;
-            while [HOST_IP, [192, 168, 1, 3], stays].contains(&pool_address(expected)) { expected = (expected + 1) % POOL; }
+            while [HOST_IP, [192, 168, 1, 3], stays].contains(&pool_address(HOST_IP, expected)) { expected = (expected + 1) % POOL; }
             assert_eq!(index, expected, "join {n}");
             wrapped |= index < last;
             last = index;
@@ -881,6 +885,23 @@ mod tests {
         assert!(server.remove_peer(PeerID(1)).is_some());
         let b = server.admit(PeerID(2), &join_request("Other", "pw")[1..]).unwrap().unwrap();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_successor_gives_addresses_round_its_own_24_from_its_own_address() {
+        // A successor whose room address is in another /24 (a mixed room's creator chose
+        // it) keeps that subnet for every new member, wrapping inside it.
+        let own = [192, 168, 7, 250];
+        let mut server = Server::handed_over(UdpSocket::bind("127.0.0.1:0").unwrap(), 24872, "Taker", RoomSeats::new(4).unwrap(), own).unwrap();
+        // Joins by password here only to reach the address choice without seats.
+        server.access = Access::Shared(b"pw".to_vec());
+        let mut given = Vec::new();
+        for n in 0..8 {
+            let ip = server.admit(PeerID(n), &join_request(&format!("Guest{n}"), "pw")[1..]).unwrap().unwrap();
+            assert!(server.remove_peer(PeerID(n)).is_some());
+            given.push(ip);
+        }
+        assert_eq!(given, [[192, 168, 7, 251], [192, 168, 7, 252], [192, 168, 7, 253], [192, 168, 7, 254], [192, 168, 7, 1], [192, 168, 7, 2], [192, 168, 7, 3], [192, 168, 7, 4]]);
     }
 
     #[test]
