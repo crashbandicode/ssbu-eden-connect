@@ -4093,7 +4093,8 @@ mod tests {
     /// The heap a stage 3b hand-over adds at capacity 4 (the creator and three members, two
     /// of them following), on top of the room it starts from, up to the candidate's lease:
     /// every member's stage and retained set, with the harness's own traffic counted too
-    /// (an upper bound). The standby queues are bounded apart, one full queue per console.
+    /// (an upper bound). The standby queues are bounded apart, one full queue per console:
+    /// at most `STANDBY_BYTES` (16 KiB) of datagrams and 16 slots each.
     const STAGED_HEAP_AT_FOUR: usize = 24 * 1024;
 
     #[test]
@@ -4107,7 +4108,8 @@ mod tests {
         // The stages and retained sets of all four, with the harness's own traffic.
         let (live, staged, _) = HEAP.with(|heap| heap.get());
         HEAP.with(|heap| heap.set((live, live, true)));
-        // Each member's standby queue at its bound: datagrams of the largest size kept.
+        // Each member's standby queue at its bound: datagrams of the largest size offered
+        // until its byte cap drops them.
         let old = crate::p2p::gate::Admitted::default();
         let queues: Vec<_> = room.members.iter().map(|member| {
             let peers: Vec<SocketAddrV4> = member.pairs.staging().unwrap();
@@ -4120,7 +4122,8 @@ mod tests {
         let queued = peak - live;
         eprintln!("stage 3b heap at capacity 4: staged peak {staged} bytes, three full standby queues {queued} bytes, peak {peak} bytes");
         assert!(staged <= STAGED_HEAP_AT_FOUR, "staged peak {staged} bytes");
-        // One full queue per console: its datagrams and the queue's own slots.
-        assert!(queued <= 3 * (crate::p2p::gate::STANDBY_HELD * (rusty_enet::MTU_MAX + 1) + 1024), "queues {queued} bytes");
+        // One full queue per console: its bytes, each datagram at its own length, and the
+        // queue's own slots.
+        assert!(queued <= 3 * (crate::p2p::gate::STANDBY_BYTES + 1024), "queues {queued} bytes");
     }
 }

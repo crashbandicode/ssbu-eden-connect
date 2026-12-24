@@ -66,11 +66,17 @@ impl Admitted {
 /// The most datagrams a standby transport holds between two worker passes.
 #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
 pub const STANDBY_HELD: usize = 16;
+/// The most bytes a standby transport holds between two worker passes, all its datagrams
+/// together, each kept at its own length.
+#[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+pub const STANDBY_BYTES: usize = 16 * 1024;
 
 #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
 struct Held {
     peers: Admitted,
     queue: VecDeque<(SocketAddrV4, Box<[u8]>)>,
+    /// The bytes of the datagrams in `queue`.
+    bytes: usize,
     dropped: u64,
 }
 
@@ -94,7 +100,7 @@ impl Standby {
         for &peer in peers {
             if !admitted.admit(peer) { return None; }
         }
-        Some(Self(Arc::new(Mutex::new(Held { peers: admitted, queue: VecDeque::new(), dropped: 0 }))))
+        Some(Self(Arc::new(Mutex::new(Held { peers: admitted, queue: VecDeque::new(), bytes: 0, dropped: 0 }))))
     }
 
     /// Whether the datagram is the standby transport's. `old`: the addresses the room
@@ -104,7 +110,8 @@ impl Standby {
         if old.passes(from) { return false; }
         let Ok(mut held) = self.0.try_lock() else { return false };
         if !held.peers.passes(from) { return false; }
-        if held.queue.len() < STANDBY_HELD && datagram.len() <= rusty_enet::MTU_MAX + 1 {
+        if held.queue.len() < STANDBY_HELD && datagram.len() <= rusty_enet::MTU_MAX + 1 && held.bytes + datagram.len() <= STANDBY_BYTES {
+            held.bytes += datagram.len();
             held.queue.push_back((from, datagram.into()));
         } else {
             held.dropped = held.dropped.saturating_add(1);
@@ -114,7 +121,10 @@ impl Standby {
 
     /// The next datagram for the standby host, oldest first.
     pub fn take(&self) -> Option<(SocketAddrV4, Box<[u8]>)> {
-        self.0.try_lock().ok()?.queue.pop_front()
+        let mut held = self.0.try_lock().ok()?;
+        let next = held.queue.pop_front()?;
+        held.bytes -= next.1.len();
+        Some(next)
     }
 
     /// Whether `peer` is one of this transport's peers.
@@ -340,6 +350,30 @@ mod standby_tests {
         let mut n = 0;
         while standby.take().is_some() { n += 1; }
         assert_eq!(n, STANDBY_HELD);
+    }
+
+    #[test]
+    fn the_standby_queue_holds_at_most_its_byte_cap_and_frees_bytes_as_it_is_read() {
+        let leg = at(2);
+        let standby = Standby::new(&[leg]).unwrap();
+        let old = Admitted::default();
+        let big = vec![7; rusty_enet::MTU_MAX + 1];
+        let fit = STANDBY_BYTES / big.len();
+        for _ in 0..STANDBY_HELD { assert!(standby.offer(&old, leg, &big)); }
+        // Fewer than 16 datagrams of the largest size fit; the rest are dropped and counted.
+        assert!(fit < STANDBY_HELD);
+        assert_eq!(standby.dropped(), (STANDBY_HELD - fit) as u64);
+        // A small datagram still fits beside them, each kept at its own length.
+        assert!(standby.offer(&old, leg, &[1; 8]));
+        assert_eq!(standby.dropped(), (STANDBY_HELD - fit) as u64);
+        let (_, first) = standby.take().unwrap();
+        assert_eq!(first.len(), big.len());
+        // Reading one frees its bytes for the next.
+        assert!(standby.offer(&old, leg, &big));
+        assert_eq!(standby.dropped(), (STANDBY_HELD - fit) as u64);
+        let mut n = 1;
+        while standby.take().is_some() { n += 1; }
+        assert_eq!(n, fit + 2);
     }
 
     #[test]
