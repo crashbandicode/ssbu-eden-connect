@@ -142,6 +142,10 @@ pub trait Seats<A> {
     /// Whether it proved to be that member. Only then does `verify` take its Join, and
     /// only for the room address it had.
     fn returned(&mut self, _seat: u64, _address: &A, _frame: &[u8]) -> bool { false }
+    /// A room that was handed over: what its host tells the member of `seat` first, on
+    /// the connection that came from that member's address and was just challenged. Two
+    /// room messages, sealed for that member. None for every other seat.
+    fn greeting(&mut self, _seat: u64) -> Option<[Box<[u8]>; 2]> { None }
 }
 
 /// What the admission knows of a member that joined.
@@ -612,7 +616,12 @@ impl<S: Socket> Server<S> {
                             }
                             let mut message = [CHALLENGE_MESSAGE; 1 + CHALLENGE];
                             message[1..].copy_from_slice(&challenge);
+                            // A room that was handed over: its host's first sealed word to
+                            // a member that stayed goes right behind the challenge.
                             self.budget.packet(&message).is_some_and(|packet| peer.send(0, &packet).is_ok())
+                                && seats.greeting(seat).is_none_or(|greeting| greeting.iter().all(|message| {
+                                    self.budget.packet(message).is_some_and(|packet| peer.send(0, &packet).is_ok())
+                                }))
                         }),
                     };
                     if welcome {
