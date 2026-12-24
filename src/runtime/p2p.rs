@@ -52,12 +52,12 @@ impl Gate {
     /// when the gate holds as many peers as the largest room has other members.
     pub(super) fn admit(&mut self, peer: SocketAddrV4, replay: Option<Box<ConfirmationReplay>>) -> bool {
         if !matches!(self, Self::Members(_)) { *self = Self::Members(Admitted::default()); }
-        matches!(self, Self::Members(admitted) if admitted.admit(peer, replay))
+        match self { Self::Members(admitted) => admitted.admit(peer, replay), _ => false }
     }
 
     /// `peer` is in the room: nothing repairs its hand-off any more. True the first time.
     pub(super) fn seat(&mut self, peer: SocketAddrV4) -> bool {
-        matches!(self, Self::Members(admitted) if admitted.seat(peer))
+        match self { Self::Members(admitted) => admitted.seat(peer), _ => false }
     }
 
     /// Whether the room transport may see a datagram from `from`.

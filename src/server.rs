@@ -142,6 +142,9 @@ impl<A> Seats<A> for () {
     fn release(&mut self, _: u64) {}
 }
 
+/// Takes a room datagram for the game and writes the game's reply, if it has one.
+type Receive<'a> = dyn FnMut(&[u8], &mut [u8]) -> Option<usize> + 'a;
+
 /// What a join request has to present.
 enum Access {
     /// One password that every guest of the room knows.
@@ -166,7 +169,7 @@ fn proof(password: &[u8]) -> Option<[u8; PROOF]> {
     };
     let mut out = [0; PROOF];
     if password.len() != 2 * PROOF { return None; }
-    for (byte, pair) in out.iter_mut().zip(password.chunks_exact(2)) {
+    for (byte, pair) in out.iter_mut().zip(password.as_chunks::<2>().0) {
         *byte = digit(pair[0])? << 4 | digit(pair[1])?;
     }
     Some(out)
@@ -492,7 +495,7 @@ impl<S: Socket> Server<S> {
     fn serve(
         &mut self,
         running: impl Fn() -> bool,
-        receive: &mut dyn FnMut(&[u8], &mut [u8]) -> Option<usize>,
+        receive: &mut Receive<'_>,
         lost: &mut dyn FnMut(Ip),
         seats: &mut dyn Seats<S::Address>,
     ) -> Result<(), S::Error> {
@@ -700,7 +703,7 @@ mod tests {
         let mut server = Server::by_code(sock, 24872, "Host", RoomSeats::new(4).unwrap()).unwrap();
         let [first, second, third]: [std::net::SocketAddr; 3] = ["203.0.113.5:4000", "203.0.113.5:4001", "198.51.100.7:4000"].map(|a| a.parse().unwrap());
         let mut held = Held { seats: vec![(7, first), (8, second)], ..Held::default() };
-        let (one, two) = ([1; CHALLENGE], [2; CHALLENGE]);
+        let (one, two) = ([0xa1; CHALLENGE], [0xb2; CHALLENGE]);
         let Access::Granted(attaching) = &mut server.access else { panic!("a room by code") };
         attaching.push(Attach { peer: PeerID(0), seat: 7, challenge: one });
         attaching.push(Attach { peer: PeerID(1), seat: 8, challenge: two });
