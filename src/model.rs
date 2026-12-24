@@ -145,10 +145,12 @@ pub const CONTROL_PACKET_MAX: usize = 545;
 const _: () = assert!(CONTROL_PACKET_MAX == 1 + eden_mainline_adapter::secure::authority_control::PAYLOAD_MAX
     + eden_mainline_adapter::secure::member_control::CONTROL_OVERHEAD);
 /// How many member control packets a guest holds that reached it on `CONTROL_CHANNEL`
-/// before its Joined on channel 0 (Ruling 732): ENet orders each channel alone. Held in
-/// arrival order on the heap (at most 2,180 B of frames), handed on once Joined; a packet
-/// over this count or over `CONTROL_PACKET_MAX` is dropped and counted.
-pub const EARLY_CONTROL_PACKETS: usize = 4;
+/// before its Joined on channel 0 (Rulings 732 and 736): ENet orders each channel alone.
+/// A newcomer's whole first burst fits: the roster, the map and one introduction for each
+/// other member of a room by code at its capacity. Held in arrival order on the heap and
+/// handed on once Joined. One more, or one over `CONTROL_PACKET_MAX`, ends the visit
+/// (`control_gap`): a numbered channel with a gap in it never heals.
+pub const EARLY_CONTROL_PACKETS: usize = 2 + (RoomSeats::BY_CODE.get() as usize - 1);
 /// The largest frame two members exchange: 1,024 bytes of payload under the 40-byte EDMT v2
 /// header and a 16-byte tag (1,080 bytes; the payload limit is unchanged).
 pub const PAIR_FRAME_MAX: usize = 40 + 1_024 + 16;
@@ -301,7 +303,7 @@ mod tests {
         assert_eq!(proved_join("Guest", |_| None), None);
         assert_eq!((CHALLENGE, PROOF, CHALLENGE_MESSAGE), (16, 32, 25));
         assert_eq!((MEMBER_ID, CONTROL_MESSAGE, PAIR_MESSAGE, PAIR_FRAME_MAX), (16, 26, 27, 1_080));
-        assert_eq!((ROOM_CHANNELS, CONTROL_CHANNEL, CONTROL_PACKET_MAX, EARLY_CONTROL_PACKETS), (2, 1, 545, 4));
+        assert_eq!((ROOM_CHANNELS, CONTROL_CHANNEL, CONTROL_PACKET_MAX, EARLY_CONTROL_PACKETS), (2, 1, 545, 5));
         assert_eq!([channel_of(&[CONTROL_MESSAGE, 1]), channel_of(&[PAIR_MESSAGE]), channel_of(&[5]), channel_of(&[])], [1, 0, 0, 0]);
     }
     #[test] fn any_host_address_is_assigned_on_its_own_subnet() {

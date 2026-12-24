@@ -18,7 +18,8 @@ pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:cr
 #[derive(Default)]
 pub struct ControlOrder {
     early: std::collections::VecDeque<Box<[u8]>>,
-    /// Early control over `model::EARLY_CONTROL_PACKETS` or `model::CONTROL_PACKET_MAX`.
+    /// Early control over `model::EARLY_CONTROL_PACKETS` or `model::CONTROL_PACKET_MAX`;
+    /// each ends its visit (`control_gap`).
     pub overflow: u32,
     /// Packets on the wrong channel: member control on channel 0 outside admission, or
     /// anything but member control on the control channel.
@@ -26,13 +27,16 @@ pub struct ControlOrder {
 }
 
 impl ControlOrder {
-    /// Holds one control packet that came before Joined, or drops and counts it.
-    fn hold(&mut self, packet: &[u8]) {
+    /// Holds one control packet that came before Joined. False, counted, for one over
+    /// the cap or the size: the visit then ends, since its control would have a gap.
+    fn hold(&mut self, packet: &[u8]) -> bool {
         if self.early.len() >= model::EARLY_CONTROL_PACKETS || packet.len() > model::CONTROL_PACKET_MAX {
             self.overflow += 1;
-            return;
+            self.early = Default::default();
+            return false;
         }
         self.early.push_back(packet.into());
+        true
     }
     /// How many control packets wait for Joined.
     pub fn held(&self) -> usize { self.early.len() }
@@ -226,7 +230,7 @@ impl<S: Socket> Client<S> {
                     match (channel_id,packet.data().split_first()) {
                         (0,Some((&model::CHALLENGE_MESSAGE,_))) => *challenged=true,
                         (0,Some((&model::CONTROL_MESSAGE,body))) => if let Err(reason)=links.control(*own,body,&mut |message| offer(budget,peer,message,&mut unsent)) {self.state=State::End(reason);break},
-                        (model::CONTROL_CHANNEL,Some((&model::CONTROL_MESSAGE,_))) => {self.order.hold(packet.data());continue}
+                        (model::CONTROL_CHANNEL,Some((&model::CONTROL_MESSAGE,_))) => if self.order.hold(packet.data()) {continue} else {self.state=State::End("control_gap");break},
                         (model::CONTROL_CHANNEL,_) => {self.order.misplaced+=1;continue}
                         _ => continue,
                     }
@@ -286,7 +290,7 @@ impl<S: Socket> Client<S> {
                 }
                 // Member control before this guest's Joined: held in arrival order, read once
                 // Joined (Ruling 732).
-                Ok(Some(Event::Receive{channel_id:model::CONTROL_CHANNEL,packet,..})) if !matches!(self.state,State::Joined(_)) && packet.data().first()==Some(&model::CONTROL_MESSAGE) => self.order.hold(packet.data()),
+                Ok(Some(Event::Receive{channel_id:model::CONTROL_CHANNEL,packet,..})) if !matches!(self.state,State::Joined(_)) && packet.data().first()==Some(&model::CONTROL_MESSAGE) => if !self.order.hold(packet.data()) {self.state=State::End("control_gap");break},
                 // Member control on the room data channel, or anything else on the control
                 // channel, is not heard: dropped unread and counted.
                 Ok(Some(Event::Receive{channel_id:0,packet,..})) if packet.data().first()==Some(&model::CONTROL_MESSAGE) => self.order.misplaced+=1,
@@ -435,8 +439,10 @@ impl<S: Socket> Client<S> {
         send(0, answer);
         for message in after { send(model::CONTROL_CHANNEL, message); }
         creator.flush();
-        // They reach the guest in the order queued, as ENet may deliver two channels.
+        // They reach the guest in the order queued, as ENet may deliver two channels. A
+        // visit that ended is not ticked again, as the worker ends its session then.
         for _ in 0..16 {
+            if matches!(guest.state, State::End(_)) { break; }
             guest.tick();
             while creator.service().unwrap().is_some() {}
         }
@@ -479,24 +485,31 @@ impl<S: Socket> Client<S> {
     }
 
     #[test]
-    fn early_control_over_the_cap_is_dropped_and_counted_and_control_on_channel_zero_is_not_heard() {
+    fn a_full_first_burst_before_joined_is_kept_in_order_and_one_more_ends_the_visit() {
         let control = |n: u8| vec![model::CONTROL_MESSAGE, n];
-        // Six before Joined: the first four wait, two are over the count; one too large.
+        let cap = model::EARLY_CONTROL_PACKETS as u8;
+        // Roster, map and an introduction for each other member at capacity, all before
+        // Joined: every one handed on in order once Joined.
+        let (kept, guest) = admitted_with(&(1..=cap).map(control).collect::<Vec<_>>(), &[], &[]);
+        assert_eq!(guest.state, State::Joined(Ipv4Addr::new(192, 168, 1, 2)));
+        assert_eq!(kept, (1..=cap).map(|n| vec![n]).collect::<Vec<_>>());
+        assert_eq!((guest.order.held(), guest.order.overflow, guest.order.misplaced), (0, 0, 0));
+        // One more ends the visit at once, counted, and frees what was held: none is read.
+        let (kept, guest) = admitted_with(&(1..=cap + 1).map(control).collect::<Vec<_>>(), &[], &[]);
+        assert_eq!(guest.state, State::End("control_gap"));
+        assert!(kept.is_empty());
+        assert_eq!((guest.order.held(), guest.order.overflow), (0, 1));
+        // One over the size, the same.
         let mut large = vec![model::CONTROL_MESSAGE; model::CONTROL_PACKET_MAX + 1];
         large[1] = 9;
-        let before: Vec<_> = (1..=6).map(control).chain([large]).collect();
-        let (kept, guest) = admitted_with(&before, &[], &[]);
-        assert_eq!(guest.state, State::Joined(Ipv4Addr::new(192, 168, 1, 2)));
-        assert_eq!(kept, [vec![1], vec![2], vec![3], vec![4]]);
-        assert_eq!((guest.order.overflow, guest.order.misplaced), (3, 0));
-        // A fifth arriving alone is dropped too, and the four held are still the first four.
-        let (kept, guest) = admitted_with(&(1..=5).map(control).collect::<Vec<_>>(), &[], &[]);
-        assert_eq!(kept, [vec![1], vec![2], vec![3], vec![4]]);
-        assert_eq!(guest.order.overflow, 1);
+        let (kept, guest) = admitted_with(&[control(1), large], &[], &[]);
+        assert_eq!(guest.state, State::End("control_gap"));
+        assert!(kept.is_empty());
+        assert_eq!((guest.order.held(), guest.order.overflow), (0, 1));
         // Admission refused: what was held is freed and never read; a new connection is a
         // new client with a queue of its own, so connecting again grows nothing.
         for _ in 0..2 {
-            let (kept, guest) = answered_with(&(1..=4).map(control).collect::<Vec<_>>(), &[], &[], &[11]);
+            let (kept, guest) = answered_with(&(1..=cap).map(control).collect::<Vec<_>>(), &[], &[], &[11]);
             assert_eq!(guest.state, State::End("wrong_password"));
             assert!(kept.is_empty());
             assert_eq!((guest.order.held(), guest.order.overflow), (0, 0));
@@ -506,7 +519,6 @@ impl<S: Socket> Client<S> {
         assert_eq!(kept, [vec![7]]);
         assert_eq!((guest.order.overflow, guest.order.misplaced), (0, 1));
     }
-
     #[test]
     fn only_an_acknowledged_note_counts_as_progress_before_close() {
         use std::{cell::RefCell, collections::VecDeque, io, net::SocketAddr, rc::Rc};
