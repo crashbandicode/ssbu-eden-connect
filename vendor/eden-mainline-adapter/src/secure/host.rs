@@ -701,6 +701,29 @@ impl Host {
         members.fenced = true;
     }
 
+    pub(super) fn seal_planned_voter_roster(
+        &self,
+        control: &mut MemberControl,
+        voters: &super::authority::AuthorityRoster,
+        coordinator: &super::authority::Voter,
+        attempt: [u8; 32],
+        output: &mut [u8],
+    ) -> Option<usize> {
+        let members = self.active_members.as_ref()?;
+        if !control.owns_roster(members) {
+            return None;
+        }
+        control.seal_voter_roster_for(voters, coordinator, output, Some(attempt))
+    }
+
+    pub(super) fn unarmed_cohort(&self) -> Option<([u8; 32], [u8; 32])> {
+        let members = self.active_members.as_ref()?.try_lock().ok()?;
+        if members.fenced {
+            return None;
+        }
+        Some((members.cohort?, members.coordinator_key?))
+    }
+
     pub(super) fn cohort(&self) -> Option<[u8; 32]> {
         self.active_members.as_ref()?.try_lock().ok()?.cohort
     }

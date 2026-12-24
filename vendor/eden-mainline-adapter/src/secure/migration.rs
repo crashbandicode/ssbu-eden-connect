@@ -40,6 +40,8 @@ pub struct MigrationState {
     adopted: Arc<AtomicBool>,
     cohort: Option<([u8; 32], Weak<()>)>,
     pub(super) planned_chair: Option<MemberId>,
+    planned_only: bool,
+    planned_attempt: Option<[u8; 32]>,
     room: [u8; 16],
     term: u64,
     roster_generation: u64,
@@ -205,6 +207,8 @@ impl MigrationState {
             adopted: Arc::default(),
             cohort: None,
             planned_chair: None,
+            planned_only: false,
+            planned_attempt: None,
             room,
             term,
             roster_generation,
@@ -279,10 +283,27 @@ impl MigrationState {
         self.capacity
     }
 
+    pub(super) fn restrict_to_planned(&mut self) {
+        self.planned_only = true;
+    }
+
+    pub(super) fn bind_planned_attempt(&mut self, digest: [u8; 32]) {
+        self.planned_attempt = Some(digest);
+    }
+
+    pub(super) fn planned_attempt(&self) -> Option<[u8; 32]> {
+        self.planned_attempt
+    }
+
+    pub(super) fn planned_only(&self) -> bool {
+        self.planned_only
+    }
+
     pub(crate) fn encode(&self) -> Zeroizing<[u8; SNAPSHOT_BYTES]> {
         let mut out = Zeroizing::new([0; SNAPSHOT_BYTES]);
         out[..5].copy_from_slice(b"EDMS\x01");
         out[5] = self.capacity;
+        out[6] = u8::from(self.planned_only);
         out[8..24].copy_from_slice(&self.room);
         out[24..32].copy_from_slice(&self.term.to_be_bytes());
         out[32..40].copy_from_slice(&self.roster_generation.to_be_bytes());
@@ -310,7 +331,7 @@ impl MigrationState {
     }
 
     pub(crate) fn decode(bytes: &[u8; SNAPSHOT_BYTES]) -> Option<Self> {
-        if &bytes[..5] != b"EDMS\x01" || bytes[6..8] != [0; 2] || bytes[240..] != [0; 12] {
+        if &bytes[..5] != b"EDMS\x01" || bytes[6] > 1 || bytes[7] != 0 || bytes[240..] != [0; 12] {
             return None;
         }
         let word = |start| {
@@ -346,12 +367,14 @@ impl MigrationState {
                 });
             }
         }
-        Self::new(
+        let mut snapshot = Self::new(
             (bytes[8..24].try_into().ok()?, word(24)?, word(32)?),
             bytes[5],
             invite,
             members,
-        )
+        )?;
+        snapshot.planned_only = bytes[6] == 1;
+        Some(snapshot)
     }
 
     /// Verify the old coordinator's exact commitment before staging returning routes.
@@ -501,6 +524,9 @@ impl MigrationState {
         pair: &mut PairSession,
         now_ms: u64,
     ) -> Option<Box<MemberControl>> {
+        if self.planned_only {
+            return None;
+        }
         self.follow_bound(voter, voters, certificate, pair, now_ms, certificate.0.digest())
     }
 
@@ -554,6 +580,9 @@ impl MigrationState {
         clocks: (u64, u64),
         routes: &[VerifiedRoute],
     ) -> Option<Successor> {
+        if self.planned_only {
+            return None;
+        }
         let context = lease.digest();
         self.authorize_bound((lease, context), voters, successor, term, clocks, routes)
     }

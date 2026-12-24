@@ -305,6 +305,19 @@ impl Voter {
         true
     }
 
+    /// Register the electorate for a planned handover. An exact retry leaves
+    /// its existing vote holds and transition state intact.
+    pub fn register_planned(&mut self, roster: &AuthorityRoster) -> bool {
+        let Some(existing) = self.roster else {
+            return self.register(roster);
+        };
+        !self.suspended && self.transition.is_none() && existing == roster.hash && self.belongs(roster)
+    }
+
+    pub(super) fn may_retire_unarmed(&self, roster: &AuthorityRoster, now: u64) -> bool {
+        self.roster == Some(roster.fingerprint()) && self.observe(now)
+    }
+
     fn belongs(&self, roster: &AuthorityRoster) -> bool {
         roster.room == self.room
             && roster

@@ -804,9 +804,11 @@ mod tests {
         }
         let mut snapshot = MigrationState::new((scope.room, 3, 4), 4, None, map).unwrap();
         snapshot.planned_chair = Some(chair_id);
+        snapshot.restrict_to_planned();
         snapshot.bind_cohort(old.fingerprint(), Arc::downgrade(&predecessor_control));
         // Each recipient opens and claims its own authenticated snapshot.
         let mut follower_snapshot = MigrationState::decode(&snapshot.encode()).unwrap();
+        assert!(follower_snapshot.planned_only());
         follower_snapshot.planned_chair = Some(chair_id);
         follower_snapshot.bind_cohort(old.fingerprint(), Arc::downgrade(&predecessor_control));
         let plan = PlannedHandover { predecessor: &old, survivors: &survivors, candidate: scope.members[0], manifest: [14; 32] };
@@ -893,6 +895,7 @@ mod tests {
             b_voter.vote(&survivors, request, 111).unwrap(),
         ];
         let lease = attempt.finish(&survivors, &votes, 112).unwrap();
+        assert!(follower_snapshot.follow(&mut b_voter, &survivors, (request, &votes), &mut b, 112).is_none());
         let impostor = Retirement::from_bytes(*prepare.as_bytes());
         assert!(follower_snapshot.follow_staged(
             (&mut b_voter, &mut b), &plan, (&prepare, &impostor), (request, &votes), 112, &shadow_b,

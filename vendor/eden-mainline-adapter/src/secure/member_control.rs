@@ -30,9 +30,12 @@ const VOTER_KEY_KIND: u8 = 5;
 const VOTER_ROSTER_KIND: u8 = 6;
 const AUTHORITY_KIND: u8 = 7;
 const SHADOW_READY_KIND: u8 = 8;
+const PLANNED_VOTER_ROSTER_KIND: u8 = 10;
+const ATTEMPT_BYTES: usize = 32;
 const VOTER_ROSTER_BYTES: usize = 8 + 8 * 32;
 pub const VOTER_KEY_FRAME_LEN: usize = 32 + CONTROL_OVERHEAD;
 pub const VOTER_ROSTER_FRAME_LEN: usize = VOTER_ROSTER_BYTES + CONTROL_OVERHEAD;
+pub const PLANNED_VOTER_ROSTER_FRAME_LEN: usize = VOTER_ROSTER_FRAME_LEN + ATTEMPT_BYTES;
 const ROSTER_BYTES: usize = 8 + 16 + 8 * 16;
 pub(super) const MAX_LIFETIME_MS: u32 = 12_000;
 pub const CONTROL_OVERHEAD: usize = HEADER_BYTES + TAG_BYTES;
@@ -142,6 +145,7 @@ pub struct MemberControl {
     addresses: Option<RosterAddresses>,
     voter_key_sent: bool,
     voter_roster_seen: bool,
+    planned_attempt: Option<[u8; 32]>,
     cohort: Option<[u8; 32]>,
     latest_snapshot: Option<Arc<()>>,
     adopted: Arc<std::sync::atomic::AtomicBool>,
@@ -181,6 +185,7 @@ impl MemberControl {
             addresses: None,
             voter_key_sent: false,
             voter_roster_seen: false,
+            planned_attempt: None,
             cohort: None,
             latest_snapshot: None,
             adopted: Arc::default(),
@@ -215,6 +220,7 @@ impl MemberControl {
         self.roster = Some(roster);
         self.addresses = None;
         self.voter_roster_seen = false;
+        self.planned_attempt = None;
         self.cohort = None;
         self.latest_snapshot = None;
         self.introduced = [[0; 16]; 7];
@@ -241,6 +247,7 @@ impl MemberControl {
         self.roster = Some(roster);
         self.addresses = None;
         self.voter_roster_seen = false;
+        self.planned_attempt = None;
         self.cohort = None;
         self.latest_snapshot = None;
         self.introduced = [[0; 16]; 7];
@@ -332,9 +339,25 @@ impl MemberControl {
     pub fn seal_voter_roster(
         &mut self, voters: &AuthorityRoster, coordinator: &Voter, output: &mut [u8],
     ) -> Option<usize> {
+        self.seal_voter_roster_for(voters, coordinator, output, None)
+    }
+
+    pub(super) fn owns_roster(
+        &self, active: &Arc<Mutex<ActiveMembers>>,
+    ) -> bool {
+        self.authority.as_ref().is_some_and(|(_, ours)| ours.ptr_eq(&Arc::downgrade(active)))
+    }
+
+    pub(super) fn seal_voter_roster_for(
+        &mut self, voters: &AuthorityRoster, coordinator: &Voter, output: &mut [u8],
+        attempt: Option<[u8; 32]>,
+    ) -> Option<usize> {
         let roster = self.roster?;
         let chair = coordinator.identity();
-        if self.side != MemberSide::Coordinator || self.voter_roster_seen
+        let arm = attempt.is_none();
+        if self.side != MemberSide::Coordinator
+            || (arm && self.voter_roster_seen)
+            || attempt.is_some_and(|digest| digest == [0; 32] || self.planned_attempt == attempt)
             || coordinator.room() != self.grant.room || chair.member != roster.coordinator
             || voters.scope() != (self.grant.room, roster.generation)
             || !voters.members().eq(roster.members().iter().copied())
@@ -345,6 +368,7 @@ impl MemberControl {
         let active = active.upgrade()?;
         let mut current = active.try_lock().ok()?;
         if !current.matches(roster, *seat, self.grant.member)
+            || (!arm && current.fenced)
             || current.cohort.is_some_and(|digest| digest != voters.fingerprint())
             || current.coordinator_key.is_some_and(|key| key != chair.verification_key)
             || !voters.voters().all(|id| {
@@ -357,16 +381,26 @@ impl MemberControl {
         {
             return None;
         }
-        let mut body = [0; VOTER_ROSTER_BYTES];
+        let mut body = [0; VOTER_ROSTER_BYTES + ATTEMPT_BYTES];
         body[..8].copy_from_slice(&roster.generation.to_be_bytes());
-        for (slot, id) in body[8..].as_chunks_mut::<32>().0.iter_mut().zip(voters.voters()) {
+        let (cohort_body, attempt_body) = body.split_at_mut(VOTER_ROSTER_BYTES);
+        for (slot, id) in cohort_body[8..].as_chunks_mut::<32>().0.iter_mut().zip(voters.voters()) {
             *slot = id.verification_key;
         }
-        let len = self.seal(VOTER_ROSTER_KIND, &body, output)?;
+        let len = if let Some(digest) = attempt {
+            attempt_body.copy_from_slice(&digest);
+            self.seal(PLANNED_VOTER_ROSTER_KIND, &body, output)?
+        } else {
+            self.seal(VOTER_ROSTER_KIND, cohort_body, output)?
+        };
         current.coordinator_key = Some(chair.verification_key);
         current.cohort = Some(voters.fingerprint());
-        current.fenced = true;
-        self.voter_roster_seen = true;
+        current.fenced = arm;
+        if let Some(digest) = attempt {
+            self.planned_attempt = Some(digest);
+        } else {
+            self.voter_roster_seen = true;
+        }
         Some(len)
     }
 
@@ -374,14 +408,25 @@ impl MemberControl {
     /// After initial registration, the voter still requires a joint commit.
     pub fn open_voter_roster(&mut self, voter: &Voter, frame: &[u8]) -> Option<AuthorityRoster> {
         let roster = self.roster?;
-        if self.side != MemberSide::Member || !self.voter_key_sent || self.voter_roster_seen
+        let planned = frame.len() == PLANNED_VOTER_ROSTER_FRAME_LEN;
+        if self.side != MemberSide::Member || !self.voter_key_sent
+            || (!planned && self.voter_roster_seen)
             || voter.room() != self.grant.room || voter.identity().member != self.grant.member
         {
             return None;
         }
-        let mut body = [0; VOTER_ROSTER_BYTES];
-        let sequence = self.open(frame, VOTER_ROSTER_KIND, &mut body)?;
-        let (generation, keys) = body.split_first_chunk::<8>()?;
+        let mut body = [0; VOTER_ROSTER_BYTES + ATTEMPT_BYTES];
+        let (sequence, attempt) = if planned {
+            let sequence = self.open(frame, PLANNED_VOTER_ROSTER_KIND, &mut body)?;
+            let digest = <[u8; 32]>::try_from(&body[VOTER_ROSTER_BYTES..]).ok()?;
+            if digest == [0; 32] || self.planned_attempt == Some(digest) {
+                return None;
+            }
+            (sequence, Some(digest))
+        } else {
+            (self.open(frame, VOTER_ROSTER_KIND, &mut body[..VOTER_ROSTER_BYTES])?, None)
+        };
+        let (generation, keys) = body[..VOTER_ROSTER_BYTES].split_first_chunk::<8>()?;
         let keys = keys.as_chunks::<32>().0;
         if u64::from_be_bytes(*generation) != roster.generation
             || keys[roster.count()..].iter().any(|key| *key != [0; 32])
@@ -396,8 +441,16 @@ impl MemberControl {
             return None;
         }
         let voters = AuthorityRoster::new(self.grant.room, roster.generation, &identities[..roster.count()])?;
+        if planned && self.cohort.is_some_and(|old| old != voters.fingerprint()) {
+            return None;
+        }
         self.rx = sequence;
-        self.voter_roster_seen = true;
+        if let Some(digest) = attempt {
+            self.planned_attempt = Some(digest);
+            self.latest_snapshot = None;
+        } else {
+            self.voter_roster_seen = true;
+        }
         self.cohort = Some(voters.fingerprint());
         Some(voters)
     }
@@ -578,6 +631,9 @@ impl MemberControl {
         if !live.matches(self.roster?, *seat, self.grant.member) {
             return None;
         }
+        if snapshot.planned_only() && snapshot.planned_attempt() != self.planned_attempt {
+            return None;
+        }
         self.seal(MIGRATION_KIND, &snapshot.encode()[..], output)
     }
 
@@ -590,6 +646,9 @@ impl MemberControl {
         let mut snapshot = MigrationState::decode(&bytes)?;
         if !self.migration_matches(&snapshot) {
             return None;
+        }
+        if snapshot.planned_only() {
+            snapshot.bind_planned_attempt(self.planned_attempt?);
         }
         let current = Arc::new(());
         snapshot.bind_cohort(self.cohort?, Arc::downgrade(&current));

@@ -18,7 +18,8 @@ use crate::secure::{
         LeaseRequest, RosterTransition, Voter, VoterIdentity,
     },
     member_control::{
-        CONTROL_OVERHEAD, MemberControl, MemberSide, VOTER_KEY_FRAME_LEN, VOTER_ROSTER_FRAME_LEN,
+        CONTROL_OVERHEAD, MemberControl, MemberSide, PLANNED_VOTER_ROSTER_FRAME_LEN,
+        VOTER_KEY_FRAME_LEN, VOTER_ROSTER_FRAME_LEN,
     },
     migration::{MigrationState, SNAPSHOT_BYTES},
     authority_control::HEADER_BYTES as AUTHORITY_HEADER_BYTES,
@@ -194,10 +195,61 @@ pub unsafe extern "C" fn eden_room_m3_seal_voter_roster(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_seal_planned_voter_roster(
+    host: *mut c_void,
+    control: *mut MemberControl,
+    roster: *const AuthorityRoster,
+    coordinator: *const Voter,
+    now_ms: u64,
+    output: *mut [u8; PLANNED_VOTER_ROSTER_FRAME_LEN],
+) -> u32 {
+    let (Some(control), Some(roster), Some(coordinator), Some(output)) = (
+        unsafe { control.as_mut() },
+        unsafe { roster.as_ref() },
+        unsafe { coordinator.as_ref() },
+        unsafe { output.as_mut() },
+    ) else {
+        return INVALID;
+    };
+    call(host, |handle| {
+        if handle.room.as_mut().and_then(|room| {
+            room.seal_planned_voter_roster(control, roster, coordinator, now_ms, output)
+        }).is_some() {
+            OK
+        } else {
+            NO_RESULT
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3_open_voter_roster(
     control: *mut MemberControl,
     voter: *const Voter,
     frame: *const [u8; VOTER_ROSTER_FRAME_LEN],
+    output: *mut *mut AuthorityRoster,
+) -> u32 {
+    let (Some(control), Some(voter), Some(frame), Some(output)) = (
+        unsafe { control.as_mut() },
+        unsafe { voter.as_ref() },
+        unsafe { frame.as_ref() },
+        unsafe { output.as_mut() },
+    ) else {
+        return INVALID;
+    };
+    *output = ptr::null_mut();
+    let Some(roster) = control.open_voter_roster(voter, frame) else {
+        return NO_RESULT;
+    };
+    *output = Box::into_raw(Box::new(roster));
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_open_planned_voter_roster(
+    control: *mut MemberControl,
+    voter: *const Voter,
+    frame: *const [u8; PLANNED_VOTER_ROSTER_FRAME_LEN],
     output: *mut *mut AuthorityRoster,
 ) -> u32 {
     let (Some(control), Some(voter), Some(frame), Some(output)) = (
@@ -226,6 +278,22 @@ pub unsafe extern "C" fn eden_room_m3_voter_register(
         return INVALID;
     };
     if voter.register(roster) {
+        OK
+    } else {
+        NO_RESULT
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_voter_register_planned(
+    voter: *mut Voter,
+    roster: *const AuthorityRoster,
+) -> u32 {
+    let (Some(voter), Some(roster)) = (unsafe { voter.as_mut() }, unsafe { roster.as_ref() })
+    else {
+        return INVALID;
+    };
+    if voter.register_planned(roster) {
         OK
     } else {
         NO_RESULT

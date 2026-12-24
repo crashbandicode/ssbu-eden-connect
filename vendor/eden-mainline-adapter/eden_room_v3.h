@@ -348,6 +348,7 @@ uint32_t eden_room_m3_pair_seal(eden_room_m2_pair*, const uint8_t*, size_t,
     uint8_t*, size_t, eden_room_m2_result*);
 #define EDEN_ROOM_M3_VOTER_KEY_LEN 64
 #define EDEN_ROOM_M3_VOTER_ROSTER_LEN 296
+#define EDEN_ROOM_M3B_PLANNED_VOTER_ROSTER_LEN 328
 #define EDEN_ROOM_M3_LEASE_REQUEST_LEN 184
 #define EDEN_ROOM_M3_BALLOT_LEN 80
 typedef struct eden_room_m3_voter eden_room_m3_voter;
@@ -370,9 +371,18 @@ uint32_t eden_room_m3_roster_open(const uint8_t room[16], uint64_t generation,
 void eden_room_m3_roster_stop(eden_room_m3_roster*);
 uint32_t eden_room_m3_seal_voter_roster(eden_room_m2_control*, const eden_room_m3_roster*,
     const eden_room_m3_voter*, uint8_t out[EDEN_ROOM_M3_VOTER_ROSTER_LEN]);
+/* Seal all unarmed planned cohort records on the frozen worker before the snapshot.
+   The ordinary legacy lease-backed roster entry point is separate. */
+uint32_t eden_room_m3b_seal_planned_voter_roster(eden_room_v3_handle*,
+    eden_room_m2_control*, const eden_room_m3_roster*, const eden_room_m3_voter*,
+    uint64_t now_ms, uint8_t out[EDEN_ROOM_M3B_PLANNED_VOTER_ROSTER_LEN]);
+uint32_t eden_room_m3b_open_planned_voter_roster(eden_room_m2_control*, const eden_room_m3_voter*,
+    const uint8_t frame[EDEN_ROOM_M3B_PLANNED_VOTER_ROSTER_LEN], eden_room_m3_roster**);
 uint32_t eden_room_m3_open_voter_roster(eden_room_m2_control*, const eden_room_m3_voter*,
     const uint8_t frame[EDEN_ROOM_M3_VOTER_ROSTER_LEN], eden_room_m3_roster**);
 uint32_t eden_room_m3_voter_register(eden_room_m3_voter*, const eden_room_m3_roster*);
+/* An exact planned retry preserves the current electorate and vote state. */
+uint32_t eden_room_m3b_voter_register_planned(eden_room_m3_voter*, const eden_room_m3_roster*);
 uint32_t eden_room_m3_lease_begin(const eden_room_m3_voter*, const eden_room_m3_roster*,
     uint64_t term, uint64_t sequence, uint64_t now_ms, eden_room_v3_entropy, void*,
     eden_room_m3_lease_attempt**, uint8_t out[EDEN_ROOM_M3_LEASE_REQUEST_LEN]);

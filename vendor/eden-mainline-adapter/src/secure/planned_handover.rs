@@ -41,6 +41,9 @@ impl PlannedHandover<'_> {
         transfer.update(self.predecessor.fingerprint());
         transfer.update(self.survivors.fingerprint());
         transfer.update(&snapshot.encode()[..]);
+        if let Some(attempt) = snapshot.planned_attempt() {
+            transfer.update(attempt);
+        }
 
         let mut body = [0; BODY_BYTES];
         body[..16].copy_from_slice(&room);

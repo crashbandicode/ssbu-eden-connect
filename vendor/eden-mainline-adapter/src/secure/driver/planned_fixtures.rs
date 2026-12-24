@@ -57,6 +57,186 @@ fn persistent() -> Box<SecureRendezvous> {
     ).unwrap()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PlannedFault {
+    WithdrawBeforeRetire,
+    SceneRevokedBeforeRetire,
+    InstallReportMissing,
+    LoseSuccessorAfterRetire,
+    CompletionAckMissing,
+}
+
+#[test]
+fn unarmed_frozen_chair_retires_before_successor_without_an_extra_vote_hold() {
+    unarmed_boundary(PlannedFault::CompletionAckMissing);
+}
+
+#[test]
+fn planned_retirement_faults_leave_at_most_one_admitting_coordinator() {
+    for fault in [
+        PlannedFault::WithdrawBeforeRetire,
+        PlannedFault::SceneRevokedBeforeRetire,
+        PlannedFault::InstallReportMissing,
+        PlannedFault::LoseSuccessorAfterRetire,
+    ] {
+        unarmed_boundary(fault);
+    }
+}
+
+fn unarmed_boundary(fault: PlannedFault) {
+    use crate::secure::member_control::RosterAddresses;
+
+    let mut source = persistent();
+    let mut chair = Voter::new(ROOM, [2; 16], &mut entropy(2)).unwrap();
+    let mut next = Voter::new(ROOM, [3; 16], &mut entropy(3)).unwrap();
+    let cohort = AuthorityRoster::new(ROOM, GENERATION, &[chair.identity(), next.identity()]).unwrap();
+    let survivors = AuthorityRoster::new(ROOM, GENERATION + 1, &[next.identity()]).unwrap();
+    let plan = PlannedHandover {
+        predecessor: &cohort, survivors: &survivors, candidate: next.identity().member, manifest: MANIFEST,
+    };
+    let grant = Grant {
+        room: ROOM, member: next.identity().member, coordinator_generation: TERM,
+        roster_generation: GENERATION - 1, capacity: 4,
+    };
+    let mut host_control = MemberControl::new(grant, &[7; 32], MemberSide::Coordinator);
+    let mut follower = MemberControl::new(grant, &[7; 32], MemberSide::Member);
+    let host = source.host.as_mut().unwrap();
+    host.restore(ROOM, chair.identity().member, GENERATION, 0, 40_000);
+    assert!(host.set_coordinator_generation(TERM));
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let std::net::SocketAddr::V4(peer) = socket.local_addr().unwrap() else { unreachable!() };
+    let seat = host.restore_active(peer, grant.member, &mut host_control).unwrap();
+
+    let mut names = [[0; 16]; 8];
+    names[0] = chair.identity().member;
+    names[1] = next.identity().member;
+    let roster = Roster::new(GENERATION, names[0], names).unwrap();
+    let mut ips = [Ipv4Addr::UNSPECIFIED; 8];
+    ips[0] = fixture_addr(2);
+    ips[1] = fixture_addr(3);
+    let map = RosterAddresses { generation: GENERATION, addresses: ips };
+    let mut frame = [0; 544];
+    let len = host_control.seal_roster(roster, &mut frame).unwrap();
+    assert!(follower.open_roster(&frame[..len]).is_some());
+    let len = host_control.seal_addresses(map, &mut frame).unwrap();
+    assert!(follower.open_addresses(&frame[..len]).is_some());
+    let len = follower.seal_voter_key(&next, &mut frame).unwrap();
+    assert!(host_control.open_voter_key(&frame[..len]) == Some(next.identity()));
+    assert!(source.seal_planned_voter_roster(&mut host_control, &cohort, &chair, 1, &mut frame).is_none());
+
+    let abandoned = [90; 32];
+    assert!(source.freeze_planned(abandoned, 0));
+    let len = source.seal_planned_voter_roster(&mut host_control, &cohort, &chair, 0, &mut frame).unwrap();
+    let first_roster = frame;
+    let first_roster_len = len;
+    let opened = follower.open_voter_roster(&next, &frame[..len]).unwrap();
+    assert!(chair.register_planned(&cohort) && next.register_planned(&opened));
+    assert!(source.seal_planned_voter_roster(&mut host_control, &cohort, &chair, 0, &mut frame).is_none());
+    let len = source.seal_live_migration(&mut host_control, UTC, 0, &mut frame).unwrap();
+    let first_snapshot = frame;
+    let first_snapshot_len = len;
+    let old_snapshot = follower.open_migration(&frame[..len]).unwrap();
+    let old_plan = PlannedHandover { manifest: abandoned, ..plan };
+    let old_prepare = crate::secure::planned_handover::Preparation::from_bytes(
+        *source.prepare_planned(&old_plan, &chair, 0).unwrap().as_bytes(),
+    );
+    assert!(old_snapshot.verifies_preparation(&old_plan, &old_prepare));
+    assert!(source.cancel_planned(abandoned));
+    assert!(source.set_waiting_eligible(true, 0) && source.admission_dispatch_allowed(0));
+    let second_freeze = 1;
+    let retirement_deadline = second_freeze + PLANNED_TRANSFER_MS;
+    assert!(source.freeze_planned(MANIFEST, second_freeze));
+    assert!(source.seal_live_migration(&mut host_control, UTC + 1, 1, &mut frame).is_none());
+    let len = source.seal_planned_voter_roster(&mut host_control, &cohort, &chair, 2, &mut frame).unwrap();
+    let opened = follower.open_voter_roster(&next, &frame[..len]).unwrap();
+    assert!(opened.fingerprint() == cohort.fingerprint());
+    assert!(chair.register_planned(&cohort) && next.register_planned(&opened));
+    assert!(!chair.register(&cohort) && !next.register(&opened));
+    let wrong_cohort = AuthorityRoster::new(ROOM, GENERATION + 1, &[chair.identity(), next.identity()]).unwrap();
+    assert!(!chair.register_planned(&wrong_cohort) && !next.register_planned(&wrong_cohort));
+    assert!(!old_snapshot.verifies_preparation(&old_plan, &old_prepare));
+    assert!(follower.open_voter_roster(&next, &first_roster[..first_roster_len]).is_none());
+    assert!(follower.open_migration(&first_snapshot[..first_snapshot_len]).is_none());
+    let len = source.seal_live_migration(&mut host_control, UTC + 3, 3, &mut frame).unwrap();
+    let snapshot = follower.open_migration(&frame[..len]).unwrap();
+    assert!(source.authority_lease.is_none() && snapshot.planned_only());
+    assert!(source.retire_planned(&plan, &chair, 3).is_none());
+    let prepared = crate::secure::planned_handover::Preparation::from_bytes(
+        *source.prepare_planned(&plan, &chair, 3).unwrap().as_bytes(),
+    );
+    assert!(snapshot.verifies_preparation(&plan, &prepared));
+    let mut installed = source.planned_survivors(&plan, &chair, 4).unwrap();
+    assert!(source.retire_planned(&plan, &chair, 4).is_none());
+    assert!(source.retire_planned_ready(&plan, &chair, 4, &installed).is_none());
+    if fault == PlannedFault::InstallReportMissing {
+        assert!(source.retire_planned_ready(&plan, &chair, retirement_deadline, &installed).is_none());
+        assert!(source.cancel_planned(MANIFEST));
+        assert!(source.set_waiting_eligible(true, retirement_deadline));
+        assert!(source.admission_dispatch_allowed(retirement_deadline));
+        return;
+    }
+    let mut report = [0; 72];
+    let mut payload = [0; 72];
+    let transfer = prepared.as_bytes()[32..64].try_into().unwrap();
+    let len = crate::secure::shadow_control::installed_report(transfer, [42; 32], &mut report).unwrap();
+    let len = follower.seal_authority_message(&report[..len], &mut frame).unwrap();
+    assert!(host_control.accept_installed_survivor(&frame[..len], &mut installed, &mut payload));
+    assert!(!host_control.accept_installed_survivor(&frame[..len], &mut installed, &mut payload));
+    if matches!(fault, PlannedFault::WithdrawBeforeRetire | PlannedFault::SceneRevokedBeforeRetire) {
+        if fault == PlannedFault::WithdrawBeforeRetire {
+            assert!(source.release(seat));
+            assert!(source.retire_planned_ready(&plan, &chair, 4, &installed).is_none());
+        }
+        // The product maps an observed loss of the target's waiting-scene
+        // eligibility to an abort before the irreversible dispatch.
+        assert!(source.cancel_planned(MANIFEST));
+        assert!(source.retire_planned_ready(&plan, &chair, 4, &installed).is_none());
+        assert!(source.set_waiting_eligible(true, 4) && source.admission_dispatch_allowed(4));
+        return;
+    }
+    let retired = Retirement::from_bytes(
+        *source.retire_planned_ready(&plan, &chair, 4, &installed).unwrap().as_bytes(),
+    );
+    assert!(source.authority_retired && source.seat_live(seat, 4));
+    assert!(!source.admission_dispatch_allowed(4) && !source.cancel_planned(MANIFEST));
+    assert!(!source.set_waiting_eligible(true, 4));
+    // Losing the retirement datagram does not create an alternate proof.
+    assert!(!snapshot.verifies_planned(&plan, &Retirement::from_bytes(*prepared.as_bytes())));
+    let retry = source.retire_planned(&plan, &chair, 5).unwrap();
+    assert!(retry.as_bytes() == retired.as_bytes());
+    if fault == PlannedFault::LoseSuccessorAfterRetire {
+        assert!(source.release(seat));
+        drop(follower);
+        assert!(!snapshot.verifies_planned(&plan, &retired));
+        source.finish_retired_control();
+        assert!(!source.set_waiting_eligible(true, 6) && !source.admission_dispatch_allowed(6));
+        return;
+    }
+
+    let change = RosterTransition::new(&cohort, &survivors).unwrap();
+    let a = chair.vote_transition(&change, 5).unwrap();
+    let b = next.vote_transition(&change, 5).unwrap();
+    assert!(next.install_transition(change.commit(&[a, b], &[b]).unwrap()));
+    let adopted = lease(&survivors, &mut [&mut next], TERM + 1, 1, 6);
+    let adopted = snapshot.authorize_planned(
+        adopted, &next, &plan, (&prepared, &retired), (8, UTC + 8), &[],
+    ).unwrap();
+    let mut restored = SecureRendezvous::new_successor(
+        dht(), adopted, None, (8, UTC + 8), &mut entropy(13),
+    ).unwrap();
+    let target = &mut restored.driver;
+    assert!(!target.admission_dispatch_allowed(8));
+    assert!(target.activate_planned(MANIFEST, &[], 8));
+    assert!(!target.activate_planned(MANIFEST, &[], 8));
+    assert!(!target.admission_dispatch_allowed(8));
+    assert!(target.set_waiting_eligible(true, 8) && target.admission_dispatch_allowed(8));
+    // No completion ACK reaches the old worker. It remains fenced even
+    // after its receipt replay window expires.
+    assert!(source.retire_planned(&plan, &chair, retirement_deadline - 1).is_some());
+    assert!(source.retire_planned(&plan, &chair, retirement_deadline).is_none());
+    assert!(!source.admission_dispatch_allowed(retirement_deadline));
+}
+
 #[test]
 fn planned_two_to_one_is_single_use_and_no_longer_needs_a_lease() {
     let mut first = Voter::new(ROOM, [2; 16], &mut entropy(2)).unwrap();

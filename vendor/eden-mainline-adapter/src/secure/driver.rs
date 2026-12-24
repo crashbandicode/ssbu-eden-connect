@@ -281,6 +281,7 @@ const PLANNED_TRANSFER_MS: u64 = 20_000;
 
 struct FrozenAdmission {
     manifest: [u8; 32],
+    attempt: [u8; 32],
     until: u64,
     snapshot: Option<Box<super::migration::MigrationState>>,
     prepared: Option<super::planned_handover::Preparation>,
@@ -565,7 +566,13 @@ impl SecureRendezvous {
         utc_ms: u64,
         now_ms: u64,
     ) -> Option<super::migration::MigrationState> {
-        self.authority_lease.as_ref()?;
+        let planned_only = self.authority_lease.is_none();
+        if planned_only && (!matches!(&self.planned_admission,
+            PlannedAdmission::Frozen(frozen) if now_ms < frozen.until)
+            || self.host.as_ref()?.unarmed_cohort().is_none())
+        {
+            return None;
+        }
         if !self.authority_allows(now_ms) {
             return None;
         }
@@ -602,9 +609,15 @@ impl SecureRendezvous {
                 current, previous,
             })
         }).flatten();
-        super::migration::MigrationState::new(
+        let mut snapshot = super::migration::MigrationState::new(
             (room, term, roster.generation()), occupancy.capacity, invite, members,
-        )
+        )?;
+        if planned_only {
+            let PlannedAdmission::Frozen(frozen) = &self.planned_admission else { return None; };
+            snapshot.restrict_to_planned();
+            snapshot.bind_planned_attempt(frozen.attempt);
+        }
+        Some(snapshot)
     }
 
     #[inline(never)]
@@ -922,7 +935,7 @@ impl SecureRendezvous {
         else { return false; };
         self.revoke_waiting(now, revision);
         self.planned_admission = PlannedAdmission::Frozen(Box::new(FrozenAdmission {
-            manifest, until, snapshot: None, prepared: None,
+            manifest, attempt: manifest, until, snapshot: None, prepared: None,
         }));
         true
     }
@@ -958,6 +971,46 @@ impl SecureRendezvous {
         true
     }
 
+    /// Bind voters on the live admitted controls during an unarmed planned freeze.
+    /// This changes neither ordinary dispatch nor the legacy lease-backed path.
+    pub fn seal_planned_voter_roster(
+        &mut self,
+        control: &mut super::member_control::MemberControl,
+        voters: &super::authority::AuthorityRoster,
+        coordinator: &super::authority::Voter,
+        now_ms: u64,
+        output: &mut [u8],
+    ) -> Option<usize> {
+        let now = self.sample().max(now_ms);
+        let PlannedAdmission::Frozen(frozen) = &self.planned_admission else { return None };
+        if self.authority_retired || self.authority_lease.is_some()
+            || now >= frozen.until || frozen.snapshot.is_some()
+        {
+            return None;
+        }
+        self.host.as_ref()?.seal_planned_voter_roster(control, voters, coordinator, frozen.attempt, output)
+    }
+
+    fn may_sign_planned(
+        host: &Host, lease: Option<&super::authority::Lease>,
+        snapshot: &super::migration::MigrationState, voter: &super::authority::Voter,
+        plan: &super::planned_handover::PlannedHandover<'_>, now: u64,
+    ) -> bool {
+        let chair = voter.identity();
+        let (room, term, generation) = snapshot.scope();
+        let cohort = plan.predecessor.fingerprint();
+        host.room_id() == room && host.coordinator_generation() == term
+            && host.roster_generation() == Some(generation)
+            && host.coordinator_member() == Some(chair.member)
+            && match lease {
+                Some(lease) => !snapshot.planned_only()
+                    && lease.owned_by(voter) && lease.valid_for(room, now) && lease.cohort() == cohort,
+                None => snapshot.planned_only()
+                    && voter.may_retire_unarmed(plan.predecessor, now)
+                    && host.unarmed_cohort() == Some((cohort, chair.verification_key)),
+            }
+    }
+
     /// Sign an exact live snapshot before the successor prepares its transport.
     pub fn prepare_planned(
         &mut self, plan: &super::planned_handover::PlannedHandover<'_>,
@@ -966,15 +1019,9 @@ impl SecureRendezvous {
         let now = self.sample().max(now);
         let PlannedAdmission::Frozen(frozen) = &mut self.planned_admission else { return None; };
         let snapshot = frozen.snapshot.as_ref()?;
-        let (room, term, generation) = snapshot.scope();
-        let host = self.host.as_ref()?;
-        let lease = self.authority_lease.as_ref()?;
         if frozen.manifest != plan.manifest || now >= frozen.until
-            || host.room_id() != room || host.coordinator_generation() != term
-            || host.roster_generation() != Some(generation)
-            || host.coordinator_member()? != voter.identity().member
-            || !lease.owned_by(voter) || !lease.valid_for(room, now)
-            || lease.cohort() != plan.predecessor.fingerprint()
+            || !Self::may_sign_planned(self.host.as_ref()?, self.authority_lease.as_deref(),
+                snapshot, voter, plan, now)
         {
             return None;
         }
@@ -1049,21 +1096,20 @@ impl SecureRendezvous {
             if !installed.is_some_and(|installed| installed.verifies(prepared, plan)) {
                 return None;
             }
-            let host = self.host.as_ref()?;
-            let (room, term, generation) = snapshot.scope();
-            let lease = self.authority_lease.as_ref()?;
             if frozen.manifest != plan.manifest || now >= frozen.until
-                || host.room_id() != room || host.coordinator_generation() != term
-                || host.roster_generation() != Some(generation)
-                || host.coordinator_member()? != voter.identity().member
-                || !lease.owned_by(voter) || !lease.valid_for(room, now)
-                || lease.cohort() != plan.predecessor.fingerprint()
+                || !Self::may_sign_planned(self.host.as_ref()?, self.authority_lease.as_deref(),
+                    snapshot, voter, plan, now)
             {
                 return None;
             }
             let body = plan.retirement_body(snapshot, voter)?;
             let until = frozen.until;
-            if prepared.as_bytes()[..80] != body || !self.fence_leased_coordinator(term, now) {
+            if prepared.as_bytes()[..80] != body {
+                return None;
+            }
+            if snapshot.planned_only() {
+                self.authority_retired = true;
+            } else if !self.fence_leased_coordinator(snapshot.scope().1, now) {
                 return None;
             }
             self.retire();
