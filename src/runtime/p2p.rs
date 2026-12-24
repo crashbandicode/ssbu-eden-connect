@@ -428,7 +428,7 @@ fn prepared(manifest: &Manifest, plan: &PlannedHandover<'_>, receipt: &[u8; RETI
     message.truncate(n);
     let mut transfer = [0; 32];
     transfer.copy_from_slice(&receipt[32..64]);
-    Some(Box::new(SignedPrepare { manifest: plan.manifest, candidate: plan.candidate, transfer, message, installed: Box::new(installed) }))
+    Some(Box::new(SignedPrepare { candidate: plan.candidate, transfer, message, installed: Box::new(installed) }))
 }
 
 impl Chair for Leaving<'_> {
@@ -447,9 +447,11 @@ impl Chair for Leaving<'_> {
     // Out of line: the manifest, the receipt and the collector are built here, never on
     // the room worker's frame; only the box comes back.
     #[inline(never)]
-    fn prepare(&mut self, collection: Collection, cohorts: [&AuthorityRoster; 3], roster: &Roster, graph: Reachability, voter: &Voter, now: u64) -> Option<Box<SignedPrepare>> {
+    fn prepare(&mut self, collection: Collection, cohorts: [&AuthorityRoster; 3], (roster, graph): (&Roster, Reachability), voter: &Voter, now: u64, cancel: &mut [u8; 32]) -> Option<Box<SignedPrepare>> {
         let manifest = self.room.seal_frozen_manifest(collection, cohorts, roster, graph, 0)?;
         let plan = manifest.plan(cohorts[1], cohorts[2])?;
+        // The seal above already replaced the anchor, even if the deadline expires next.
+        *cancel = plan.manifest;
         let receipt = *self.room.prepare_planned(&plan, voter, now)?.as_bytes();
         let installed = self.room.planned_survivors(&plan, voter, now)?;
         prepared(&manifest, &plan, &receipt, installed)

@@ -92,8 +92,9 @@ pub(crate) trait Chair {
     /// The attempt's manifest over the state just sealed (the frozen attempt is the one of
     /// `collection`, its graph `graph`), and the creator's signed commitment to it: the
     /// Prepare (EDAE 11) for every survivor and the collector of their Installed reports.
-    /// The adapter's `seal_frozen_manifest`, `prepare_planned` and `planned_survivors`.
-    fn prepare(&mut self, collection: Collection, cohorts: [&AuthorityRoster; 3], roster: &Roster, graph: Reachability, voter: &Voter, now: u64) -> Option<Box<Prepared>>;
+    /// Set `cancel` as soon as the seal replaces the freeze anchor. Signing and collecting
+    /// can still fail after that, and the adapter now accepts only the new digest.
+    fn prepare(&mut self, collection: Collection, cohorts: [&AuthorityRoster; 3], graph: (&Roster, Reachability), voter: &Voter, now: u64, cancel: &mut [u8; 32]) -> Option<Box<Prepared>>;
     /// The creator fences itself for good, then signs its retirement: the adapter's
     /// `retire_planned_ready`, which checks the exact authenticated Installed set itself.
     /// The same receipt again on a later call.
@@ -134,8 +135,6 @@ impl Installed for InstalledSurvivors {
 
 /// A signed Prepare, on the heap.
 pub(crate) struct Prepared {
-    /// The manifest digest the room is now frozen for: the Prepare and the Retire bind it.
-    pub(crate) manifest: [u8; 32],
     /// The survivor the manifest's graph names.
     pub(crate) candidate: Id,
     /// The transfer digest every Installed report begins with.
@@ -550,7 +549,7 @@ impl Hub {
         }
         if transfer.failed && transfer.retirement.is_none() {
             // Not retired: the creator takes its room back and serves it, with the current
-            // digest (the anchor, or the sealed manifest once prepared). The attempt's
+            // digest (the anchor, or the digest as soon as sealed). The attempt's
             // Prepare and Installed reports go with it; the chair and its registered
             // cohort stay for a later attempt on the same controls, with a new nonce.
             let (manifest, stood) = (transfer.manifest, Self::stood(transfer));
@@ -570,7 +569,7 @@ impl Hub {
     /// the candidate.
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline(never)]
-    fn prepare(transfer: &Transfer, now: u64, driver: &mut dyn Chair) -> Option<Box<Prepared>> {
+    fn prepare(transfer: &mut Transfer, now: u64, driver: &mut dyn Chair) -> Option<Box<Prepared>> {
         let survivors = transfer.chair.without(&transfer.chair.identity().member)?;
         let cohort = transfer.chair.cohort()?;
         let (room, roster_generation) = cohort.scope();
@@ -580,7 +579,7 @@ impl Hub {
         let count = cohort.voters().count();
         let eligible = transfer.roster.members().iter().take(count).enumerate().filter(|(_, member)| **member != creator).fold(0u8, |mask, (index, _)| mask | 1 << index);
         let graph = Reachability::new(&transfer.roster, [0; 8], eligible)?;
-        driver.prepare(collection, [cohort, cohort, &survivors], &transfer.roster, graph, transfer.chair.voter(), now)
+        driver.prepare(collection, [cohort, cohort, &survivors], (&transfer.roster, graph), transfer.chair.voter(), now, &mut transfer.manifest)
     }
 
     fn stood(transfer: &Transfer) -> &'static str {
@@ -637,7 +636,6 @@ impl Hub {
             // The manifest and the signed commitment over the state just sealed, sent to
             // every survivor on its own control (EDAE 11).
             let Some(prepared) = Self::prepare(transfer, now, driver) else { return false };
-            transfer.manifest = prepared.manifest;
             let told = Self::say(seats, &prepared.message, send);
             transfer.prepared = Some(prepared);
             return told;
@@ -649,7 +647,7 @@ impl Hub {
             let Some(survivors) = transfer.chair.without(&transfer.chair.identity().member) else { return false };
             if transfer.reports < survivors.voters().count() { return true; }
             let Some(cohort) = transfer.chair.cohort() else { return false };
-            let plan = PlannedHandover { predecessor: cohort, survivors: &survivors, candidate: prepared.candidate, manifest: prepared.manifest };
+            let plan = PlannedHandover { predecessor: cohort, survivors: &survivors, candidate: prepared.candidate, manifest: transfer.manifest };
             // A declined retirement left the creator unfenced: the caller cancels.
             let Some(retired) = driver.retire(&plan, transfer.chair.voter(), now, &*prepared.installed) else { return false };
             transfer.retirement = Some(Box::new(retired));
@@ -2362,6 +2360,8 @@ mod tests {
         candidate: Option<Id>,
         /// The retirement is declined once: the worker could not fence.
         decline: bool,
+        /// The deadline fell after the adapter sealed the manifest but before signing.
+        decline_prepare: bool,
         /// Each retirement signed: a resend must not add one.
         signed: usize,
         /// Once retired the room never serves again under this creator.
@@ -2429,13 +2429,15 @@ mod tests {
             Some(STATE.len())
         }
 
-        fn prepare(&mut self, collection: Collection, cohorts: [&AuthorityRoster; 3], roster: &Roster, _: Reachability, _: &Voter, _: u64) -> Option<Box<Prepared>> {
+        fn prepare(&mut self, collection: Collection, cohorts: [&AuthorityRoster; 3], (roster, _): (&Roster, Reachability), _: &Voter, _: u64, cancel: &mut [u8; 32]) -> Option<Box<Prepared>> {
             self.asked.push("prepare");
             if self.frozen != Some(Manifest::freeze_anchor(collection.nonce)) { return None; }
             // The sealed manifest: another digest than the anchor, as the adapter's is.
             let mut manifest = Manifest::freeze_anchor(collection.nonce);
             manifest[0] ^= 0xff;
             (self.frozen, self.sealed) = (Some(manifest), Some(manifest));
+            *cancel = manifest;
+            if std::mem::take(&mut self.decline_prepare) { return None; }
             let candidate = *roster.members().iter().find(|member| **member != roster.coordinator())?;
             self.candidate = Some(candidate);
             let mut transfer = manifest;
@@ -2451,7 +2453,7 @@ mod tests {
             let n = Message::encode(PLANNED_PREPARE, &body, &mut message)?;
             message.truncate(n);
             let survivors = cohorts[2].voters().map(|voter| voter.member).collect();
-            Some(Box::new(Prepared { manifest, candidate, transfer, message, installed: Box::new(Reports { transfer, survivors, seen: Vec::new() }) }))
+            Some(Box::new(Prepared { candidate, transfer, message, installed: Box::new(Reports { transfer, survivors, seen: Vec::new() }) }))
         }
 
         fn retire(&mut self, plan: &PlannedHandover<'_>, _: &Voter, _: u64, installed: &dyn Installed) -> Option<[u8; RETIREMENT_BYTES]> {
@@ -2821,6 +2823,22 @@ mod tests {
         // The members stay its members once the deadline passed without a Retire.
         for index in 0..2 { assert_eq!(room.members[index].pairs.lapsed(room.now), None); }
         assert!(room.members.iter().all(|member| member.pairs.succession.is_none()));
+    }
+
+    #[test]
+    fn a_declined_signature_after_sealing_cancels_the_manifest_and_allows_a_retry() {
+        let mut room = Room::planned(1);
+        let mut driver = Driver { decline_prepare: true, ..Driver::default() };
+        assert!(room.hand_over(&mut driver));
+        let anchor = driver.frozen.unwrap();
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Cancelled));
+        let manifest = driver.sealed.unwrap();
+        assert_ne!(anchor, manifest);
+        assert_eq!(driver.cancels, [manifest]);
+        assert!(driver.frozen.is_none() && !driver.retired);
+        assert!(room.hand_over(&mut driver));
+        room.run(&mut driver, |room| room.succession(0).lease.is_some());
+        assert!(room.takes(0, true));
     }
 
     #[test]
