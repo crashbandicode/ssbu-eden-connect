@@ -690,7 +690,7 @@ struct Succession {
 #[allow(dead_code)]
 pub(crate) enum Role {
     /// It took the room: what the adapter restores the room's host from.
-    Host(Successor),
+    Host(Box<Successor>),
     /// Another member took it: that member, and this guest's sealed channel to it.
     Guest { host: Id, control: Box<MemberControl> },
 }
@@ -859,7 +859,7 @@ impl Pairs {
             let mut note = [0; 64];
             let sealed = elector.attached(&mut note).and_then(|n| control.seal_authority_message(&note[..n], &mut frame[..]));
             if let Some(n) = sealed { outbox.push_back(frame[..n].into()); }
-            return Some(Role::Host(successor));
+            return Some(Role::Host(Box::new(successor)));
         }
         let (host, certificate) = succession.host.take()?;
         succession.settled = true;
