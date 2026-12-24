@@ -291,6 +291,9 @@ impl Udp {
         if self.4.discovery(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
         // A guest of a room by code: the datagrams of its links to other guests are theirs.
         if self.4.pair(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
+        // A hand-over with members that follow: the datagrams of this guest's replacement
+        // legs are its standby host's, on the same pass and the same budget (stage 3b).
+        if self.4.standby(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
         // A room by code: only a peer that proved the code reaches the transport, its first
         // CONNECT included. Anything else on the socket is passed over, not waited behind.
         if !self.4.passes(from) {
@@ -308,6 +311,14 @@ impl Udp {
         };
         Ok(Some(SocketRead::Deliver((from, kind))))
     }
+}
+/// One datagram the room transport's gate left for a standby host, in ENet's buffer.
+#[inline(never)]
+fn standby_read(next: Option<(SocketAddrV4, Box<[u8]>)>, buf: &mut [u8; MTU_MAX]) -> Option<(SocketAddrV4, PacketReceived)> {
+    let (from, datagram) = next?;
+    if datagram.len() > buf.len() { return Some((from, PacketReceived::Partial)); }
+    buf[..datagram.len()].copy_from_slice(&datagram);
+    Some((from, PacketReceived::Complete(datagram.len())))
 }
 impl Socket for Udp {
     type Address = SocketAddrV4;
@@ -327,6 +338,8 @@ impl Socket for Udp {
         &mut self,
         buf: &mut [u8; MTU_MAX],
     ) -> io::Result<Option<(SocketAddrV4, PacketReceived)>> {
+        // A standby host reads only what the room transport's gate left for it.
+        if let Some(next) = self.4.standing() { return Ok(standby_read(next, buf)); }
         // A hosted room by code before its adapter is built: nothing is read yet.
         if self.2.is_none() && matches!(self.4, p2p::Gate::Rendezvous) { return Ok(None); }
         // A closing room reads one acknowledgement per call and delivers nothing.
@@ -743,12 +756,29 @@ fn guest_status(client: &mut Client<Udp>) -> Status {
     }
 }
 
+/// A guest's standby queue on its room socket follows its stage (stage 3b): made when it
+/// stages a hand-over with members that follow, freed when the stage goes.
+#[inline(never)]
+fn stand_by(client: &mut Client<Udp>) {
+    let peers = client.links.as_ref().and_then(|links| links.staging()).filter(|peers| !peers.is_empty());
+    let gate = &mut client.socket_mut().4;
+    match peers {
+        Some(peers) if !gate.standing_by() => { if let Some(standby) = crate::p2p::gate::Standby::new(&peers) { gate.stand_by(Some(standby)); } }
+        None if gate.standing_by() => {
+            let dropped = gate.stand_by(None);
+            event(&format!("p2p standby ended dropped={dropped}"));
+        }
+        _ => {}
+    }
+}
+
 /// After a guest's room turn: what a hand-over of its room made of it on this pass. A guest
 /// that took the room over is the room's host from here. The room it becomes never passes
 /// through the worker's own frame.
 #[inline(never)]
 fn handed_over(session: &mut Session, nick: &str, attempt: &mut Option<Box<p2p::Attempt>>) {
     let Session::Guest(client, to) = session else { return };
+    stand_by(client);
     if let Some((room, ms)) = moved(client, to, nick, attempt) {
         if let Session::Guest(old, _) = std::mem::replace(session, room) {
             if let Some(search) = attempt { search.report(old, ms); }

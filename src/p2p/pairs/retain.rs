@@ -326,6 +326,11 @@ impl Stage {
         self.legs.iter().find(|staged| staged.member == *member).map(|staged| staged.leg.as_ref())
     }
 
+    /// The members this member's legs reach: whom its standby host hears.
+    pub(crate) fn peers(&self) -> impl Iterator<Item = &Id> {
+        self.legs.iter().map(|staged| &staged.member)
+    }
+
     /// The legs, for the successor's `authorize_staged`.
     pub(crate) fn legs(&self) -> Vec<&dyn Leg> {
         self.legs.iter().map(|staged| staged.leg.as_ref()).collect()
@@ -359,7 +364,6 @@ impl Stage {
     }
 
     /// A member left during the attempt: its pairs are revoked in the retained set.
-    #[allow(dead_code)]
     pub(crate) fn removed(&mut self, member: Id) {
         self.pairs.retain(|pair| pair.member != member);
         self.keep.remove(member);

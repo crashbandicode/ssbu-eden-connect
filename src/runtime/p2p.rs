@@ -15,7 +15,7 @@
 use super::{event, local_scene, mode_provider::now_ms, normal_io, room_status, BoundUdp};
 use crate::p2p::{
     code::Code,
-    gate::{Admitted, MAX},
+    gate::{Admitted, Standby, MAX},
     routing_cache::{Cache, Routing, RoutingAdapter, RoutingStart, ROOT},
     state::{self, End, Marks, Shown, State, Step, Tally, View, P2P},
 };
@@ -48,7 +48,14 @@ pub(super) enum Gate {
     /// from the address it proved the code from; the datagrams of its links to other
     /// guests are left for the links. A host whose search failed hears only guests
     /// already in the room, until each leaves.
-    Members(Admitted, Option<Inbox>),
+    /// `Option<Standby>`: during a hand-over with members that follow, the datagrams of this
+    /// guest's replacement legs, for its standby host on the same socket (stage 3b).
+    Members(Admitted, Option<Inbox>, Option<Standby>),
+    /// The socket of a standby host (stage 3b): it reads nothing itself and takes what the
+    /// room transport's gate left in the queue for it. Made by the standby host, which
+    /// stage 3b part 2 adds next; until then the queue's datagrams are dropped and counted.
+    #[allow(dead_code)]
+    Standby(Standby),
     /// The host of a room by code. Every other member reaches the room transport from the
     /// address it proved the code from. Discovery traffic goes to the adapter's ingress
     /// queue, except while admission is paused: then it is dropped unread.
@@ -65,14 +72,14 @@ impl Gate {
     pub(super) fn host(peer: SocketAddrV4) -> Self {
         let mut admitted = Admitted::default();
         admitted.admit(peer);
-        Self::Members(admitted, None)
+        Self::Members(admitted, None, None)
     }
 
     /// The peers that proved the code.
     pub(super) fn members(&mut self) -> Option<&mut Admitted> {
         match self {
-            Self::Members(members, _) | Self::Hub { members, .. } | Self::Retiring { members, .. } => Some(members),
-            Self::Open | Self::Rendezvous => None,
+            Self::Members(members, ..) | Self::Hub { members, .. } | Self::Retiring { members, .. } => Some(members),
+            Self::Open | Self::Rendezvous | Self::Standby(_) => None,
         }
     }
 
@@ -86,13 +93,14 @@ impl Gate {
         match self {
             Self::Open => true,
             Self::Rendezvous => false,
-            Self::Members(members, _) | Self::Hub { members, .. } | Self::Retiring { members, .. } => members.passes(from),
+            Self::Members(members, ..) | Self::Hub { members, .. } | Self::Retiring { members, .. } => members.passes(from),
+            Self::Standby(standby) => standby.reaches(from),
         }
     }
 
     /// The host left Local Wireless while it hands the room over, which began at `began`.
     pub(super) fn retire(&mut self, began: u64) {
-        if let Self::Members(members, _) | Self::Hub { members, .. } = self {
+        if let Self::Members(members, ..) | Self::Hub { members, .. } = self {
             *self = Self::Retiring { members: std::mem::take(members), began, dropped: 0 };
         }
     }
@@ -124,7 +132,8 @@ impl Gate {
     /// A guest whose room was handed over hears its new host and nobody else. Its links
     /// keep the pair datagrams.
     pub(super) fn follow(&mut self, peer: SocketAddrV4) {
-        if let Self::Members(members, _) = self {
+        if let Self::Members(members, _, standby) = self {
+            *standby = None;
             *members = Admitted::default();
             members.admit(peer);
         }
@@ -132,7 +141,7 @@ impl Gate {
 
     /// A guest's links take the pair datagrams of this socket from here on.
     pub(super) fn link(&mut self, inbox: Inbox) {
-        if let Self::Members(_, links) = self { *links = Some(inbox); }
+        if let Self::Members(_, links, _) = self { *links = Some(inbox); }
     }
 
     /// Whether `datagram` is one of a guest's pairs and was left for its links. Another
@@ -140,13 +149,34 @@ impl Gate {
     /// links check each one against its pair's own key, and no room transport datagram
     /// starts like one.
     pub(super) fn pair(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
-        matches!(self, Self::Members(_, Some(inbox)) if inbox.offer(from, datagram))
+        matches!(self, Self::Members(_, Some(inbox), _) if inbox.offer(from, datagram))
+    }
+
+    /// Whether `datagram` is for this guest's standby host and was left in its queue
+    /// (stage 3b). The host this guest proved the code to always keeps its own.
+    pub(super) fn standby(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
+        matches!(self, Self::Members(members, _, Some(standby)) if standby.offer(members, from, datagram))
+    }
+
+    /// A hand-over with members that follow began (`Some`) or ended (`None`) for this guest.
+    /// What the queue it ends had to drop.
+    pub(super) fn stand_by(&mut self, standby: Option<Standby>) -> u64 {
+        let Self::Members(_, _, held) = self else { return 0 };
+        std::mem::replace(held, standby).map_or(0, |ended| ended.dropped())
+    }
+
+    /// Whether this guest's gate holds a standby queue.
+    pub(super) fn standing_by(&self) -> bool { matches!(self, Self::Members(_, _, Some(_))) }
+
+    /// The next datagram of a standby host's socket.
+    pub(super) fn standing(&self) -> Option<Option<(SocketAddrV4, Box<[u8]>)>> {
+        match self { Self::Standby(standby) => Some(standby.take()), _ => None }
     }
 
     /// Drop the ingress queue with the failed search. Do not add any new address.
     pub(super) fn stop_discovery(&mut self) {
         if let Self::Hub { members, .. } = self {
-            *self = Self::Members(std::mem::take(members), None);
+            *self = Self::Members(std::mem::take(members), None, None);
         }
     }
 
@@ -259,6 +289,8 @@ impl crate::client::Links for GuestLinks {
     }
 
     fn began(&self) -> Option<u64> { self.pairs.began() }
+
+    fn staging(&self) -> Option<Vec<SocketAddrV4>> { self.pairs.staging() }
 
     fn handing(&mut self) -> Option<bool> {
         let now = now_ms();

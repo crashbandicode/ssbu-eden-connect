@@ -1355,6 +1355,7 @@ impl Pairs {
     /// again would change that.
     pub(crate) fn control(&mut self, frame: &[u8], own: Ipv4Addr, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Result<(), &'static str> {
         if let Some(roster) = self.control.open_roster(frame) {
+            self.left(roster.members());
             self.links.retain(|link| roster.members().contains(&link.member));
             self.roster = Some(roster);
             self.watch();
@@ -1662,6 +1663,27 @@ impl Pairs {
         // A sealed frame is used up: one the queue does not take is not offered again.
         succession.report = false;
         send(Path::Host, &self.frame[..n])
+    }
+
+    /// While this guest stages a hand-over with members that follow (stage 3b): the proved
+    /// endpoints of its legs' peers, whom its standby host on the room socket hears. Peers
+    /// without a proved route are left out.
+    pub(crate) fn staging(&self) -> Option<Vec<SocketAddrV4>> {
+        let stage = self.succession.as_deref()?.stage.as_deref()?;
+        Some(stage.peers().filter_map(|member| self.links.iter().find(|link| link.member == *member)?.route).collect())
+    }
+
+    /// A roster without some member this guest has a link to (stage 3b): that member left,
+    /// and its pairs are revoked in the retained set of the last transfer and in a staged
+    /// one before its links go. (A creator tells no roster while it hands over, so in the
+    /// product this is the new host's roster after the retained set was committed.)
+    #[inline(never)]
+    fn left(&mut self, members: &[Id]) {
+        let Self { links, succession, retained, .. } = self;
+        let staged = succession.as_deref_mut().and_then(|succession| succession.stage.as_deref_mut());
+        for stage in staged.into_iter().chain(retained.as_deref_mut()) {
+            for link in links.iter().filter(|link| !members.contains(&link.member)) { stage.removed(link.member); }
+        }
     }
 
     /// Once per worker pass during a hand-over with members that follow (stage 3b), until
@@ -2917,6 +2939,8 @@ mod tests {
     /// What the stand-in retained sets did, over every member of a room.
     #[derive(Default)]
     struct Kept {
+        /// The members whose pairs a retained set revoked, one entry per set that did.
+        removed: Vec<Id>,
         /// Each pair end that began to drain, by pair, in order.
         began: Vec<[u8; 16]>,
         /// Drain frames sealed and drain frames received, over all ends.
@@ -3015,7 +3039,7 @@ mod tests {
             self.kept.lock().unwrap().installed += 1;
             true
         }
-        fn remove(&mut self, _: Id) {}
+        fn remove(&mut self, member: Id) { self.kept.lock().unwrap().removed.push(member); }
     }
 
     /// The stand-in checks with stage 3b's seams: stand-in legs and retained sets, and,
@@ -3812,6 +3836,30 @@ mod tests {
         assert_eq!((kept.retired, kept.installed), (0, 0));
         assert_eq!(room.linked(), links);
         assert!(room.hub.chair.is_some());
+    }
+
+    #[test]
+    fn a_roster_without_a_member_revokes_its_pairs_in_the_staged_set() {
+        let (mut room, kept) = Room::staged(3, false, None);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        for _ in 0..5 {
+            room.lead(&mut driver, &[]);
+            for index in 0..3 {
+                let sent = room.succeed(index);
+                room.deliver(index, sent);
+            }
+            room.standby_pass(None);
+            room.now += 100;
+        }
+        assert!(!kept.lock().unwrap().began.is_empty());
+        // Every member stages: its standby host has the peers of its legs.
+        assert!(room.members.iter().all(|member| member.pairs.staging().is_some()));
+        // A creator tells no roster while it hands over; a roster without a member (here
+        // applied directly) revokes that member's pairs in the staged set, once.
+        let (stays, gone) = ([room.members[0].id, room.members[1].id], room.members[2].id);
+        room.members[0].pairs.left(&stays);
+        assert_eq!(kept.lock().unwrap().removed, vec![gone]);
     }
 
     #[test]

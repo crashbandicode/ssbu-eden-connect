@@ -81,6 +81,9 @@ pub trait Links {
     /// A guest that took its room over and has installed it: its sealed note for the
     /// creator, on the channel it still has to it. Whether the host's queue took it; once.
     fn report(&mut self, _send: &mut dyn FnMut(&[u8]) -> bool) -> bool { false }
+    /// While this guest stages a hand-over with members that follow: the proved endpoints
+    /// its standby host hears (stage 3b).
+    fn staging(&self) -> Option<Vec<std::net::SocketAddrV4>> { None }
 }
 
 /// What a hand-over of its room made of a guest.

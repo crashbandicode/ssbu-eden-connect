@@ -6,7 +6,12 @@
 //! the address it proved the code from. `Admitted` is that set of addresses. It has one entry
 //! on a guest (the host) and up to `MAX` on a host (every other member). Everything else on
 //! the socket belongs to discovery, which the host keeps running to take further players.
-use std::{io, net::SocketAddrV4};
+use std::{
+    collections::VecDeque,
+    io,
+    net::SocketAddrV4,
+    sync::{Arc, Mutex},
+};
 
 /// The most peers one member's transport can hear: every seat of the largest room but its own.
 pub const MAX: usize = crate::model::RoomSeats::MAX.get() as usize - 1;
@@ -56,6 +61,71 @@ impl Admitted {
     /// How many peers are admitted.
     #[cfg(test)]
     pub fn count(&self) -> usize { self.entries.iter().flatten().count() }
+}
+
+/// The most datagrams a standby transport holds between two worker passes.
+#[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+pub const STANDBY_HELD: usize = 16;
+
+#[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+struct Held {
+    peers: Admitted,
+    queue: VecDeque<(SocketAddrV4, Box<[u8]>)>,
+    dropped: u64,
+}
+
+/// A member's second transport on the room socket while its room is handed over to a member
+/// it follows, or by it to members that follow it (stage 3b): the datagrams that socket read
+/// from the proved endpoints of this member's replacement legs, for the standby ENet host on
+/// the same socket to take on the same worker pass. The socket has one reader; this queue is
+/// the only way the standby host hears anything.
+///
+/// Only the room worker uses it. A lock it cannot take drops the datagram, as a full queue
+/// does: either is counted, and ENet sends it again. Dropping the last handle frees the queue.
+#[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+#[derive(Clone)]
+pub struct Standby(Arc<Mutex<Held>>);
+
+#[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+impl Standby {
+    /// The standby transport of a member whose legs reach `peers`. None when they do not fit.
+    pub fn new(peers: &[SocketAddrV4]) -> Option<Self> {
+        let mut admitted = Admitted::default();
+        for &peer in peers {
+            if !admitted.admit(peer) { return None; }
+        }
+        Some(Self(Arc::new(Mutex::new(Held { peers: admitted, queue: VecDeque::new(), dropped: 0 }))))
+    }
+
+    /// Whether the datagram is the standby transport's. `old`: the addresses the room
+    /// transport this member has now hears. A datagram from one of them stays the old
+    /// room's, whoever else it is; one from an address neither proved is nobody's here.
+    pub fn offer(&self, old: &Admitted, from: SocketAddrV4, datagram: &[u8]) -> bool {
+        if old.passes(from) { return false; }
+        let Ok(mut held) = self.0.try_lock() else { return false };
+        if !held.peers.passes(from) { return false; }
+        if held.queue.len() < STANDBY_HELD && datagram.len() <= rusty_enet::MTU_MAX + 1 {
+            held.queue.push_back((from, datagram.into()));
+        } else {
+            held.dropped = held.dropped.saturating_add(1);
+        }
+        true
+    }
+
+    /// The next datagram for the standby host, oldest first.
+    pub fn take(&self) -> Option<(SocketAddrV4, Box<[u8]>)> {
+        self.0.try_lock().ok()?.queue.pop_front()
+    }
+
+    /// Whether `peer` is one of this transport's peers.
+    pub fn reaches(&self, peer: SocketAddrV4) -> bool {
+        self.0.try_lock().is_ok_and(|held| held.peers.passes(peer))
+    }
+
+    /// The datagrams for the standby host that were not kept.
+    pub fn dropped(&self) -> u64 {
+        self.0.try_lock().map_or(0, |held| held.dropped)
+    }
 }
 
 /// What became of one datagram read from a shared socket.
@@ -230,5 +300,78 @@ mod tests {
         assert_eq!(delivered, DRAIN / 2);
         assert!(budget.spent() && queue.len() == DRAIN);
         assert_eq!(DRAIN, 32);
+    }
+}
+#[cfg(test)]
+mod standby_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn at(port: u16) -> SocketAddrV4 { SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 9), port) }
+
+    #[test]
+    fn the_standby_queue_never_takes_a_datagram_of_the_old_room_or_of_an_unproved_address() {
+        let (creator, leg, stranger) = (at(1), at(2), at(3));
+        let mut old = Admitted::default();
+        assert!(old.admit(creator));
+        // Even a leg peer listed at the creator's address is left to the old room.
+        let standby = Standby::new(&[leg, creator]).unwrap();
+        assert!(!standby.offer(&old, creator, b"room"));
+        // An address neither transport proved is nobody's here: the caller passes it over.
+        assert!(!standby.offer(&old, stranger, b"room"));
+        assert!(!old.passes(stranger));
+        assert!(standby.offer(&old, leg, b"leg"));
+        let (from, bytes) = standby.take().unwrap();
+        assert_eq!((from, &bytes[..]), (leg, &b"leg"[..]));
+        assert!(standby.take().is_none());
+        assert_eq!(standby.dropped(), 0);
+    }
+
+    #[test]
+    fn a_full_standby_queue_drops_and_counts_and_never_holds_the_reader() {
+        let leg = at(2);
+        let standby = Standby::new(&[leg]).unwrap();
+        let old = Admitted::default();
+        for _ in 0..STANDBY_HELD + 3 { assert!(standby.offer(&old, leg, &[7; 8])); }
+        assert_eq!(standby.dropped(), 3);
+        // Oversize is dropped and counted too, never truncated.
+        assert!(standby.offer(&old, leg, &vec![0; rusty_enet::MTU_MAX + 2]));
+        assert_eq!(standby.dropped(), 4);
+        let mut n = 0;
+        while standby.take().is_some() { n += 1; }
+        assert_eq!(n, STANDBY_HELD);
+    }
+
+    #[test]
+    fn cancelling_frees_the_queue_with_its_last_handle() {
+        let leg = at(2);
+        let standby = Standby::new(&[leg]).unwrap();
+        let socket_side = standby.clone();
+        assert!(standby.offer(&Admitted::default(), leg, &[1; 64]));
+        let weak = Arc::downgrade(&standby.0);
+        drop(standby);
+        assert!(weak.upgrade().is_some());
+        drop(socket_side);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn standby_reads_count_against_the_one_budget_of_the_pass() {
+        let leg = at(2);
+        let standby = Standby::new(&[leg]).unwrap();
+        let old = Admitted::default();
+        let mut budget = Budget::default();
+        // Every datagram the standby queue takes is a Skip for the old transport's read.
+        let read = drain(&mut budget, || Ok(Some(if standby.offer(&old, leg, b"x") { Read::<()>::Skip } else { Read::Deliver(()) })));
+        assert!(matches!(read, Ok(None)));
+        assert!(budget.spent());
+        assert_eq!(standby.dropped(), (DRAIN - STANDBY_HELD) as u64);
+    }
+
+    #[test]
+    fn more_leg_peers_than_one_member_hears_make_no_standby() {
+        let peers: Vec<_> = (1..=MAX as u16 + 1).map(at).collect();
+        assert!(Standby::new(&peers).is_none());
+        assert!(Standby::new(&peers[..MAX]).is_some());
     }
 }
