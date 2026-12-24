@@ -554,6 +554,21 @@ uint32_t eden_room_m3b_staying_pairs_prepare(eden_room_v3_handle*, const eden_ro
     uint64_t now_ms, eden_room_m3b_retained_pairs**);
 uint32_t eden_room_m3b_staying_pairs_commit(eden_room_v3_handle*, eden_room_m3b_retained_pairs*, uint64_t now_ms);
 
+/* One owner per physical room socket, retained across transfers. Poll pairs
+   fairly only after gameplay/admission and only with a spare physical send.
+   Send OK output once immediately. A failed send still spends the slot.
+   candidate may be NULL (last proved endpoint) or a fresh authenticated hint.
+   Dispatch a classified frame to its pair; receive never sends directly. */
+typedef struct eden_room_m3b_recovery eden_room_m3b_recovery;
+uint32_t eden_room_m3b_recovery_open(eden_room_m3b_recovery**);
+void eden_room_m3b_recovery_stop(eden_room_m3b_recovery*);
+uint32_t eden_room_m3b_recovery_frame(const uint8_t* frame, size_t len);
+uint32_t eden_room_m3b_recovery_poll(eden_room_m2_pair*, eden_room_m3b_recovery*,
+    const eden_dht_endpoint* candidate, uint64_t now_ms, eden_room_v3_entropy, void* entropy_context,
+    eden_dht_endpoint* endpoint, uint8_t out[EDEN_ROOM_M2_PROBE_BYTES]);
+uint32_t eden_room_m3b_recovery_receive(eden_room_m2_pair*, eden_dht_endpoint,
+    const uint8_t frame[EDEN_ROOM_M2_PROBE_BYTES], uint64_t now_ms, eden_room_v3_entropy, void* entropy_context);
+
 #define EDEN_ROOM_M3B_COLLECTION_LEN 48
 #define EDEN_ROOM_M3B_REPORT_LEN 184
 #define EDEN_ROOM_M3B_MANIFEST_LEN 258

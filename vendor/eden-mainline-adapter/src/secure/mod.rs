@@ -14,6 +14,7 @@ pub mod former_chair;
 pub mod migration;
 pub mod planned_handover;
 pub mod reachability;
+pub mod recovery;
 pub mod shadow_control;
 mod pair_delivery;
 pub mod pair_session;

@@ -9,6 +9,7 @@ use zeroize::Zeroizing;
 pub const PROBE_LEN: usize = 120;
 const HEADER_LEN: usize = 88;
 const PROBE_MAGIC: &[u8; 5] = b"EDMP\x01";
+pub(super) const RECOVERY_MAGIC: &[u8; 5] = b"EDMP\x02";
 type Member = [u8; 16];
 type Nonce = [u8; 16];
 type Tag = Hmac<Sha256>;
@@ -47,6 +48,7 @@ pub struct ProbeKey {
     identity: PairIdentity,
     side: u8,
     direction: Zeroizing<[[u8; 32]; 2]>,
+    recovery: Option<(u64, u64)>,
 }
 
 impl ProbeKey {
@@ -86,18 +88,39 @@ impl ProbeKey {
             identity,
             side,
             direction,
+            recovery: None,
         })
+    }
+
+    pub(super) fn recovery(
+        identity: PairIdentity, side: u8, secret: &[u8; 32],
+        term: u64, roster: u64, round: u64,
+    ) -> Self {
+        let kdf = hkdf::Hkdf::<Sha256>::new(Some(&identity.room), secret);
+        let mut direction = Zeroizing::new([[0; 32]; 2]);
+        for (index, output) in direction.iter_mut().enumerate() {
+            kdf.expand_multi_info(&[
+                b"multi/v6/pair/recovery-proof", &identity.pair,
+                &identity.members[0], &identity.members[1],
+                &term.to_be_bytes(), &roster.to_be_bytes(), &round.to_be_bytes(), &[index as u8],
+            ], output).expect("fixed recovery key length");
+        }
+        Self { identity, side, direction, recovery: Some((term, round)) }
     }
 
     fn header(&self, side: u8, flight: Flight, challenge: Nonce, echo: Nonce) -> [u8; HEADER_LEN] {
         let mut out = [0; HEADER_LEN];
-        out[..5].copy_from_slice(PROBE_MAGIC);
+        let (magic, term, context) = match self.recovery {
+            Some((term, round)) => (RECOVERY_MAGIC, term, round),
+            None => (PROBE_MAGIC, self.identity.coordinator_generation, self.identity.roster_generation),
+        };
+        out[..5].copy_from_slice(magic);
         out[5] = flight as u8;
         out[6] = side;
         out[8..24].copy_from_slice(&self.identity.room);
         out[24..40].copy_from_slice(&self.identity.pair);
-        out[40..48].copy_from_slice(&self.identity.coordinator_generation.to_be_bytes());
-        out[48..56].copy_from_slice(&self.identity.roster_generation.to_be_bytes());
+        out[40..48].copy_from_slice(&term.to_be_bytes());
+        out[48..56].copy_from_slice(&context.to_be_bytes());
         out[56..72].copy_from_slice(&challenge);
         out[72..88].copy_from_slice(&echo);
         out
@@ -391,6 +414,22 @@ impl PairTransport {
         }
         self.proved = Some(route);
         true
+    }
+
+    pub(super) fn endpoint(&self) -> Option<SocketAddrV4> {
+        self.proved
+    }
+
+    pub(super) fn incoming_direct(&self) -> bool {
+        self.incoming.is_some()
+    }
+
+    pub(super) fn outgoing_direct(&self) -> bool {
+        self.outgoing.is_some()
+    }
+
+    pub(super) fn both_direct(&self) -> bool {
+        self.incoming_direct() && self.outgoing_direct()
     }
 
     pub fn offer(&mut self) -> Option<Cutover> {

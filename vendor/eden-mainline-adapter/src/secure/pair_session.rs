@@ -15,6 +15,9 @@ use super::pairs::{
     Cutover, PairIdentity, PairTransport, ProbeAction, ProbeKey, RouteProof, Transport,
 };
 
+use super::recovery::{DirectRecovery, RecoverySend, RecoverySends, Scope};
+use super::Entropy;
+
 const HEADER: usize = 40;
 const CURRENT: &[u8; 5] = b"EDMT\x02";
 const TAG: usize = 16;
@@ -94,6 +97,8 @@ pub struct PairSession {
     control_seen: u64,
     direct_ended: bool,
     last_direct_evidence_ms: Option<u64>,
+    recovery: Option<Box<DirectRecovery>>,
+    last_direct_endpoint: Option<SocketAddrV4>,
     successor_route: Option<Arc<()>>,
     shadow_nonces: Option<Arc<super::shadow_control::ShadowNonces>>,
 }
@@ -166,6 +171,8 @@ impl PairSession {
             control_seen: 0,
             direct_ended: false,
             last_direct_evidence_ms: None,
+            recovery: None,
+            last_direct_endpoint: None,
             successor_route: None,
             shadow_nonces: None,
         })
@@ -185,7 +192,7 @@ impl PairSession {
         if self.peer.strong_count() == 0 || self.direct_ended {
             return None;
         }
-        let endpoint = self.proof.route()?;
+        let endpoint = self.transport.endpoint()?;
         let identity = self.identity();
         let live = self.successor_route.get_or_insert_with(Default::default);
         Some(super::migration::VerifiedRoute::new(
@@ -232,14 +239,85 @@ impl PairSession {
             && self.transport.proved(&self.proof)
         {
             self.last_direct_evidence_ms = Some(now_ms);
+            self.last_direct_endpoint = self.transport.endpoint();
         }
         result
+    }
+
+    fn recovery_scope(&self) -> Scope {
+        Scope {
+            // The transport keeps its original pair identity across rollover.
+            // The proof key and wire header bind the current term separately.
+            identity: self.identity,
+            side: self.side,
+            term: self.traffic_term,
+            roster: self.live_roster,
+        }
+    }
+
+    fn recovery_admitted(&self) -> bool {
+        self.direct_ended && self.peer.strong_count() != 0 && self.pending_term.is_none()
+    }
+
+    fn expire_recovery(&mut self, scope: Scope, now_ms: u64) {
+        if self.recovery.as_mut().is_some_and(|state| state.expire(scope, now_ms)) {
+            self.transport.route_failed();
+        }
+    }
+
+    /// Poll only when the physical socket has a spare send opportunity and
+    /// the fallback carrier is live. One room budget is shared by every pair.
+    /// Attempt the returned datagram immediately; a failed send uses this
+    /// slot and the round can recover normally. Do not enqueue another copy.
+    pub fn poll_direct_recovery(
+        &mut self, room: &mut RecoverySends, candidate: Option<SocketAddrV4>,
+        now_ms: u64, entropy: &mut impl Entropy,
+    ) -> Option<RecoverySend> {
+        if !self.recovery_admitted() {
+            return None;
+        }
+        let scope = self.recovery_scope();
+        self.expire_recovery(scope, now_ms);
+        let candidate = candidate.or(self.last_direct_endpoint)
+            .unwrap_or_else(|| SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0));
+        let recovery = self.recovery.get_or_insert_with(|| Box::new(DirectRecovery::new(now_ms)));
+        let send = recovery.next(scope, &self.migration, candidate, room, now_ms, entropy)?;
+        if let Some(proof) = recovery.proof() {
+            self.transport.proved(proof);
+        }
+        Some(send)
+    }
+
+    /// Receive a recovery probe from the room socket after its scope filter.
+    /// Authenticated source changes remain provisional through the proof;
+    /// the caller still uses the fallback carrier until the ordered cutover.
+    pub fn receive_direct_recovery(
+        &mut self, from: SocketAddrV4, packet: &[u8], now_ms: u64, entropy: &mut impl Entropy,
+    ) -> bool {
+        if !self.recovery_admitted() {
+            return false;
+        }
+        let scope = self.recovery_scope();
+        self.expire_recovery(scope, now_ms);
+        // Do not allocate on unsolicited input. The worker arms recovery in
+        // its normal spare polling pass before handling this route's probes.
+        let Some(recovery) = self.recovery.as_mut() else { return false };
+        if recovery.receive(scope, &self.migration, from, packet, now_ms, entropy).is_none() {
+            return false;
+        }
+        if let Some(proof) = recovery.proof() {
+            self.transport.proved(proof);
+        }
+        true
     }
 
     /// Send the offer over the reliable ordered hub link. It is bound to
     /// a pair, a route incarnation and the first eligible direct sequence.
     pub fn offer_direct(&mut self, output: &mut [u8]) -> Option<usize> {
-        if self.peer.strong_count() == 0 || output.len() < SWITCH_BYTES + PAIR_OVERHEAD {
+        if self.peer.strong_count() == 0 || output.len() < SWITCH_BYTES + PAIR_OVERHEAD
+            || self.direct_ended && (self.delivery.next_relay().is_some()
+                || self.side != 0 && !self.transport.incoming_direct())
+        {
             return None;
         }
         let offer = self.transport.offer()?;
@@ -251,7 +329,11 @@ impl PairSession {
             return None;
         }
         let len = self.write_control(ACCEPT, offer, output)?;
-        self.transport.ack_sealed(offer).then_some(len)
+        if !self.transport.ack_sealed(offer) {
+            return None;
+        }
+        self.complete_recovery();
+        Some(len)
     }
 
     /// Change local dispatch immediately. The written control tells the peer
@@ -298,14 +380,18 @@ impl PairSession {
     /// Once fallback starts, enqueue these frames in sequence on the hub.
     /// The storage stays live until authenticated cumulative acknowledgment.
     pub fn next_relay(&self) -> Option<(u64, &[u8])> {
-        if self.peer.strong_count() == 0 || !self.direct_ended {
+        // During recovery one direction can already be active while the
+        // reverse offer is still in flight. Keep new direct frames retained
+        // for failure, but don't also dispatch them on a healthy hub.
+        if self.peer.strong_count() == 0 || !self.direct_ended || self.transport.outgoing_direct() {
             return None;
         }
         self.delivery.next_relay()
     }
 
     pub fn relay_queued(&mut self, sequence: u64) -> bool {
-        self.peer.strong_count() != 0 && self.direct_ended && self.delivery.relay_queued(sequence)
+        self.peer.strong_count() != 0 && self.direct_ended && !self.transport.outgoing_direct()
+            && self.delivery.relay_queued(sequence)
     }
 
     /// Acknowledge only delivered contiguous data. Coalesce every receipt
@@ -319,7 +405,7 @@ impl PairSession {
         let size = self.seal(&self.ack.tx, [DELIVERY_ACK, 0], sequence, &payload, output)?;
         self.ack_sent = sequence;
         self.delivery.ack_emitted();
-        let path = if self.direct_ended { None } else { self.proof.route() }
+        let path = self.transport.endpoint().filter(|_| !self.direct_ended)
             .map_or(Transport::Hub, Transport::Direct);
         Some((path, size))
     }
@@ -507,14 +593,24 @@ impl PairSession {
         let acknowledged = self.delivery.acknowledge(pending.drain.local_boundary());
         debug_assert!(acknowledged);
         self.peer = owner;
-        self.traffic_term = term.term;
-        self.live_roster = term.roster;
+        self.install_scope(term.term, term.roster);
         self.data = pending.data;
         self.controls = controls;
         self.ack = ack;
         self.authority = authority;
         self.last_direct_evidence_ms = None;
         true
+    }
+
+    fn install_scope(&mut self, term: u64, roster: u64) {
+        // New-term data and reliable controls can run before the next
+        // recovery poll. Retain committed paths only, never a provisional
+        // proof, pending offer or one-way cutover from the previous term.
+        if self.direct_ended && self.transport.endpoint().is_some() {
+            self.end_direct();
+        }
+        self.traffic_term = term;
+        self.live_roster = roster;
     }
 
     fn term_keys(&self, transfer: Transfer, label: &[u8]) -> FrameKeys {
@@ -542,7 +638,7 @@ impl PairSession {
         {
             return None;
         }
-        let path = self.proof.route().filter(|_| !self.direct_ended)
+        let path = self.transport.endpoint().filter(|_| !self.direct_ended)
             .map_or(Transport::Hub, Transport::Direct);
         let sequence = self.authority_sent.checked_add(1)?;
         let size = self.seal(&self.authority.tx, [AUTHORITY, 0], sequence, payload, output)?;
@@ -560,6 +656,11 @@ impl PairSession {
             && !self.direct_ended
         {
             self.last_direct_evidence_ms = Some(now_ms);
+            if self.transport.both_direct() {
+                if let Some(recovery) = self.recovery.as_mut() {
+                    recovery.record_direct(now_ms);
+                }
+            }
         }
         Some(packet)
     }
@@ -613,7 +714,7 @@ impl PairSession {
         if kind == DELIVERY_ACK {
             if len != ACK_BYTES || sequence <= self.ack_seen
                 || matches!(from, Transport::Direct(source)
-                    if self.direct_ended || self.proof.route() != Some(source))
+                    if self.direct_ended || self.transport.endpoint() != Some(source))
             {
                 return None;
             }
@@ -629,7 +730,7 @@ impl PairSession {
         if kind == AUTHORITY {
             if len > AUTHORITY_PAYLOAD_MAX || sequence <= self.authority_seen
                 || matches!(from, Transport::Direct(source)
-                    if self.direct_ended || self.proof.route() != Some(source))
+                    if self.direct_ended || self.transport.endpoint() != Some(source))
             {
                 return None;
             }
@@ -659,7 +760,10 @@ impl PairSession {
             OFFER if self.transport.accept_offer(offer) => {
                 PairPacket::AcceptedOffer(offer)
             }
-            ACCEPT if self.transport.acknowledge(offer) => PairPacket::DirectActive,
+            ACCEPT if self.transport.acknowledge(offer) => {
+                self.complete_recovery();
+                PairPacket::DirectActive
+            }
             FALLBACK if plain == [0; SWITCH_BYTES] => {
                 self.end_direct();
                 PairPacket::Fallback
@@ -670,7 +774,22 @@ impl PairSession {
         Some(event)
     }
 
+    fn complete_recovery(&mut self) {
+        if self.direct_ended && self.transport.both_direct() {
+            self.direct_ended = false;
+            self.last_direct_endpoint = self.transport.endpoint();
+            if let Some(recovery) = self.recovery.as_mut() {
+                recovery.finish();
+            }
+        }
+    }
+
     fn end_direct(&mut self) {
+        if let Some(recovery) = self.recovery.as_mut().filter(|_| {
+            !self.direct_ended || self.transport.endpoint().is_some()
+        }) {
+            recovery.fell_back();
+        }
         self.direct_ended = true;
         self.last_direct_evidence_ms = None;
         self.successor_route = None;
@@ -1112,5 +1231,99 @@ mod tests {
             b.open(Transport::Hub, &sealed[..len], &mut plain),
             Some(PairPacket::Data(3))
         );
+    }
+
+
+    #[test]
+    fn fresh_recovery_proof_preserves_hub_delivery_until_ordered_cutover() {
+        exercise_recovery(false);
+    }
+
+    #[test]
+    fn provisional_recovery_cannot_switch_in_the_next_term_before_poll() {
+        exercise_recovery(true);
+    }
+
+    fn exercise_recovery(change_term: bool) {
+        let (mut a, mut b, _live) = pair();
+        let address_a = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7);
+        let old_address_b = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8);
+        let address_b = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+        let mut wire = [0; 96];
+        let mut plain = [0; 64];
+        let mut a_budget = RecoverySends::new();
+        let mut b_budget = RecoverySends::new();
+        let mut a_entropy = |bytes: &mut [u8]| { bytes.fill(10); Ok(()) };
+        let mut b_entropy = |bytes: &mut [u8]| { bytes.fill(11); Ok(()) };
+
+        let setup = a.probe(1).unwrap();
+        let length = a.fallback(&mut wire).unwrap();
+        assert_eq!(b.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::Fallback));
+        assert!(a.poll_direct_recovery(&mut a_budget, Some(old_address_b), 5_000, &mut a_entropy).is_none());
+        assert!(b.poll_direct_recovery(&mut b_budget, None, 5_000, &mut b_entropy).is_none());
+        assert!(!b.receive_direct_recovery(address_a, &setup, 6_000, &mut b_entropy));
+        assert!(b.receive_probe(address_a, &setup, 6_000).is_none());
+
+        let probe = a.poll_direct_recovery(&mut a_budget, Some(old_address_b), 6_000, &mut a_entropy).unwrap();
+        assert_eq!(probe.peer, old_address_b);
+        assert!(b.receive_direct_recovery(address_a, &probe.packet, 6_000, &mut b_entropy));
+        assert!(!b.receive_direct_recovery(address_a, &probe.packet, 6_000, &mut b_entropy));
+        let answer = b.poll_direct_recovery(&mut b_budget, None, 6_000, &mut b_entropy).unwrap();
+        assert_eq!(answer.peer, address_a);
+        assert!(a.receive_direct_recovery(address_b, &answer.packet, 6_001, &mut a_entropy));
+        assert!(a.poll_direct_recovery(&mut a_budget, None, 6_199, &mut a_entropy).is_none());
+        assert!(a.offer_direct(&mut wire).is_none());
+        let (path, length) = a.seal_data(b"fallback", &mut wire).unwrap();
+        assert_eq!(path, Transport::Hub);
+        assert_eq!(b.open(path, &wire[..length], &mut plain), Some(PairPacket::Data(8)));
+        assert_eq!(&plain[..8], b"fallback");
+
+        let confirm = a.poll_direct_recovery(&mut a_budget, None, 6_200, &mut a_entropy).unwrap();
+        assert_eq!(confirm.peer, address_b);
+        assert!(b.receive_direct_recovery(address_a, &confirm.packet, 6_200, &mut b_entropy));
+        let confirmed = b.poll_direct_recovery(&mut b_budget, None, 6_200, &mut b_entropy).unwrap();
+        assert!(a.receive_direct_recovery(address_b, &confirmed.packet, 6_201, &mut a_entropy));
+        assert!(a.direct_ended && b.direct_ended);
+        if change_term {
+            assert_eq!(a.transport.endpoint(), Some(address_b));
+            a.install_scope(a.traffic_term + 1, a.live_roster + 1);
+            assert!(a.offer_direct(&mut wire).is_none());
+            assert!(a.transport.endpoint().is_none());
+            assert_eq!(a.seal_data(b"new term", &mut wire).unwrap().0, Transport::Hub);
+            return;
+        }
+        assert!(b.offer_direct(&mut wire).is_none());
+        {
+            let (caller, other) = (&mut a, &mut b);
+            // The proof has succeeded but outbound still goes via the hub
+            // until the receiver's ordered cutover ACK is accepted.
+            let length = caller.offer_direct(&mut wire).unwrap();
+            let PairPacket::AcceptedOffer(offer) = other.open(Transport::Hub, &wire[..length], &mut plain).unwrap()
+            else { panic!("proved route rejected"); };
+            let (path, length) = caller.seal_data(b"hub during cutover", &mut wire).unwrap();
+            assert_eq!(path, Transport::Hub);
+            assert_eq!(other.open(path, &wire[..length], &mut plain), Some(PairPacket::Data(18)));
+            let length = other.acknowledge_direct(offer, &mut wire).unwrap();
+            assert_eq!(caller.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::DirectActive));
+        }
+        // A is sending direct while B still sends over the hub. A's
+        // retained frame must not be mistaken for an overdue fallback.
+        let (path, length) = a.seal_data(b"one way", &mut wire).unwrap();
+        assert_eq!(path, Transport::Direct(address_b));
+        assert!(a.awaiting_delivery() && a.next_relay().is_none());
+        assert!(!a.relay_queued(a.delivery.sent_through()));
+        assert_eq!(b.open(Transport::Direct(address_a), &wire[..length], &mut plain), Some(PairPacket::Data(7)));
+        let length = b.offer_direct(&mut wire).unwrap();
+        let PairPacket::AcceptedOffer(offer) = a.open(Transport::Hub, &wire[..length], &mut plain).unwrap()
+        else { panic!("reverse proved route rejected"); };
+        let length = a.acknowledge_direct(offer, &mut wire).unwrap();
+        assert_eq!(b.open(Transport::Hub, &wire[..length], &mut plain), Some(PairPacket::DirectActive));
+        assert!(!a.direct_ended && !b.direct_ended);
+        assert_eq!(a.last_direct_endpoint, Some(address_b));
+        assert_eq!(b.last_direct_endpoint, Some(address_a));
+        let (path, length) = a.seal_data(b"direct", &mut wire).unwrap();
+        assert_eq!(path, Transport::Direct(address_b));
+        assert_eq!(b.open(Transport::Direct(address_a), &wire[..length], &mut plain), Some(PairPacket::Data(6)));
+        assert!(b.open(Transport::Hub, &wire[..length], &mut plain).is_none());
     }
 }

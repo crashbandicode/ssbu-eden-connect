@@ -3,7 +3,7 @@
 use std::{ffi::c_void, net::Ipv4Addr, ptr, slice};
 use zeroize::Zeroizing;
 
-use super::{call, Endpoint, INVALID, NO_RESULT, OK};
+use super::{call, random, Endpoint, INVALID, NO_RESULT, OK, RandomFill};
 
 const RELAY_REQUIRED: u32 = 7;
 const HANDOVER_PENDING: u32 = 8;
@@ -14,6 +14,7 @@ use crate::secure::{
     pair_handover::RetainedPairs,
     pair_session::{PairPacket, PairSession, AUTHORITY_PAYLOAD_MAX, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     pairs::{Cutover, PairIdentity, Transport, PROBE_LEN},
+    recovery::{RecoverySends, is_direct_recovery},
     SeatId,
 };
 
@@ -749,4 +750,58 @@ pub unsafe extern "C" fn eden_room_m3b_pair_install(
         return INVALID;
     };
     if pair.install_handover(owner) { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_recovery_open(out: *mut *mut RecoverySends) -> u32 {
+    let Some(out) = (unsafe { out.as_mut() }) else { return INVALID; };
+    *out = Box::into_raw(Box::new(RecoverySends::new()));
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_recovery_stop(room: *mut RecoverySends) {
+    if !room.is_null() {
+        drop(unsafe { Box::from_raw(room) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_recovery_frame(frame: *const u8, len: usize) -> u32 {
+    if frame.is_null() || len != PROBE_LEN {
+        return 0;
+    }
+    u32::from(is_direct_recovery(unsafe { slice::from_raw_parts(frame, len) }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_recovery_poll(
+    pair: *mut PairSession, room: *mut RecoverySends, candidate: *const Endpoint,
+    now: u64, entropy: Option<RandomFill>, context: *mut c_void,
+    endpoint: *mut Endpoint, out: *mut [u8; PROBE_LEN],
+) -> u32 {
+    let (Some(pair), Some(room), Some(entropy), Some(endpoint), Some(out)) = (
+        unsafe { pair.as_mut() }, unsafe { room.as_mut() }, entropy,
+        unsafe { endpoint.as_mut() }, unsafe { out.as_mut() },
+    ) else { return INVALID; };
+    let candidate = unsafe { candidate.as_ref() }.copied().map(Into::into);
+    let Some(send) = pair.poll_direct_recovery(room, candidate, now, &mut random(entropy, context))
+    else { return NO_RESULT; };
+    *endpoint = send.peer.into();
+    *out = send.packet;
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_recovery_receive(
+    pair: *mut PairSession, from: Endpoint, frame: *const [u8; PROBE_LEN],
+    now: u64, entropy: Option<RandomFill>, context: *mut c_void,
+) -> u32 {
+    let (Some(pair), Some(frame), Some(entropy)) =
+        (unsafe { pair.as_mut() }, unsafe { frame.as_ref() }, entropy) else { return INVALID; };
+    if pair.receive_direct_recovery(from.into(), frame, now, &mut random(entropy, context)) {
+        OK
+    } else {
+        NO_RESULT
+    }
 }
