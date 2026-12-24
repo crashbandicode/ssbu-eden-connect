@@ -235,6 +235,11 @@ pub struct Server<S: Socket> {
     /// The last ordinary room address given out: the next goes to the first free one after
     /// it, round the pool, so a member that left is not followed by one with its address.
     cursor: u32,
+    /// Addresses of members that left, each with how far the cursor must still go round
+    /// the pool to reach it (`u32::MAX`: outside the pool, never). Until it does, a guest
+    /// that asks for one is given the next free address instead (Ruling 748), so nothing
+    /// sent to the member that left reaches a newcomer at once.
+    quarantine: Vec<(Ip, u32)>,
     /// The creator left Local Wireless while it hands this room over: see `retire`.
     retiring: bool,
     /// Frames between two members that a retiring room did not forward.
@@ -353,6 +358,7 @@ impl<S: Socket> Server<S> {
             delivery: Delivery::default(),
             reserved: Vec::new(),
             cursor: pool_index(HOST_IP, HOST_IP).unwrap_or(0),
+            quarantine: Vec::new(),
             retiring: false,
             unforwarded: 0,
             port, seats, access,
@@ -408,21 +414,25 @@ impl<S: Socket> Server<S> {
         let occupied = |ip| self.members.iter().any(|m| m.ip == ip);
         let reservation = |ip| self.reserved.iter().find(|(_, held)| *held == ip).map(|(seat, _)| *seat);
         let net = self.members[0].ip;
-        let ip = if preferred == [255; 4] {
-            (1..=POOL)
-                .map(|step| pool_address(net, (self.cursor + step) % POOL))
-                .find(|&ip| !occupied(ip) && reservation(ip).is_none())?
+        // A member that left keeps its address from a newcomer that asks for it until the
+        // cursor reaches it (Ruling 748): that newcomer is given the next free one instead.
+        let quarantined = self.quarantine.iter().any(|(held, _)| *held == preferred);
+        let (ip, step) = if preferred == [255; 4] || (quarantined && reservation(preferred).is_none()) {
+            let (step, ip) = (1..=POOL)
+                .map(|step| (step, pool_address(net, (self.cursor + step) % POOL)))
+                .find(|&(_, ip)| !occupied(ip) && reservation(ip).is_none())?;
+            (ip, Some(step))
         } else if let Some(owner) = reservation(preferred) {
             // The authenticated snapshot is authoritative even outside the local pool.
             // The seat proof below is still required for this exact connection.
             if occupied(preferred) || attach.as_ref().is_none_or(|(seat, ..)| *seat != owner) {
                 return Some(Err(11));
             }
-            preferred
+            (preferred, None)
         } else if !crate::model::fake_ip(preferred) || occupied(preferred) {
             return Some(Err(9));
         } else {
-            preferred
+            (preferred, None)
         };
         if version != 1 {
             return Some(Err(10));
@@ -430,7 +440,14 @@ impl<S: Socket> Server<S> {
         if attach.is_some_and(|(seat, from, challenge, proof)| !seats.verify(seat, from, &challenge, signed, &proof)) {
             return Some(Err(11));
         }
-        if preferred == [255; 4] { self.cursor = pool_index(net, ip).unwrap_or(self.cursor); }
+        if let Some(step) = step {
+            self.cursor = pool_index(net, ip).unwrap_or(self.cursor);
+            // The cursor went `step` addresses round the pool: those it reached are free again.
+            self.quarantine.retain_mut(|(_, left)| {
+                if *left != u32::MAX { *left = left.saturating_sub(step); }
+                *left > 0
+            });
+        }
         self.members.push(Member {
             peer: Some(peer),
             nick: nick.to_vec(),
@@ -471,7 +488,15 @@ impl<S: Socket> Server<S> {
     fn unseat(&mut self, id: PeerID) -> Option<Ip> {
         self.detach(id);
         let index = self.members.iter().position(|m| m.peer == Some(id))?;
-        Some(self.members.remove(index).ip)
+        let ip = self.members.remove(index).ip;
+        // How far the cursor must go to reach it: once round the pool when it stands on it.
+        let left = pool_index(self.members[0].ip, ip).map_or(u32::MAX, |at| match (at + POOL - self.cursor) % POOL {
+            0 => POOL,
+            ahead => ahead,
+        });
+        self.quarantine.retain(|(held, _)| *held != ip);
+        self.quarantine.push((ip, left));
+        Some(ip)
     }
     pub fn member_count(&self)->usize { self.members.len() }
 
@@ -1088,6 +1113,11 @@ mod tests {
         seats.returning[0].1 = address;
         let join = crate::model::returning_join("Guest0", address.into());
         assert_eq!(server.admit_from(peer, Some(&here), &join[1..], &mut seats), Some(Ok(address)));
+        // Ruling 748: once it has left, it is still given its own reserved address on its return.
+        assert_eq!(server.unseat(peer), Some(address));
+        let Access::Granted(table) = &mut server.access else { unreachable!() };
+        table.push(Attach { peer, seat: 7, challenge: [1; CHALLENGE] });
+        assert_eq!(server.admit_from(peer, Some(&here), &join[1..], &mut seats), Some(Ok(address)));
     }
 
     #[test]
@@ -1606,6 +1636,54 @@ mod tests {
         assert_eq!(server.delivery.failures, 0);
     }
 
+    /// Ruling 748: a guest may ask for a room address (Eden's can). The address of a member
+    /// that left is not given to a newcomer that asks for it until the cursor has reached
+    /// it round the pool: the newcomer is given the next free one, and nothing addressed
+    /// to the member that left reaches it. Any other free address is given as asked.
+    #[test]
+    fn a_newcomer_that_asks_for_the_address_of_a_member_that_just_left_is_given_the_next_one() {
+        let mut server = Server::new(UdpSocket::bind("127.0.0.1:0").unwrap(), 24872, "pw", "Host").unwrap();
+        // The address a Join asks for follows its nickname (a length, then the bytes).
+        let asking = |nick: &str, ip: Ip| {
+            let mut join = join_request(nick, "pw");
+            let at = 1 + 4 + nick.len();
+            join[at..at + 4].copy_from_slice(&ip);
+            join
+        };
+        let (stays, leaves, comes) = (PeerID(0), PeerID(1), PeerID(2));
+        let (a, b, c) = ([192, 168, 1, 2], [192, 168, 1, 3], [192, 168, 1, 4]);
+        assert_eq!(server.admit(stays, &join_request("Stays", "pw")[1..]), Some(Ok(a)));
+        assert_eq!(server.admit(leaves, &join_request("Leaves", "pw")[1..]), Some(Ok(b)));
+        assert_eq!(server.unseat(leaves), Some(b));
+        assert_eq!(server.admit(comes, &asking("Comes", b)[1..]), Some(Ok(c)));
+        // Addressed to the member that left, from a member or the host: no member holds it,
+        // so the newcomer gets no copy; counted, and only the host's game sees a guest's.
+        assert_eq!(server.route(Some(stays), &message(a, b, false)), Some(true));
+        assert!(server.send_room(&message(HOST_IP, b, false)));
+        assert_eq!((server.delivery.unknown_dst, server.delivery.failures), (2, 0));
+        // A free address no member had is given as asked.
+        let other = [192, 168, 1, 9];
+        assert_eq!(server.admit(PeerID(3), &asking("Other", other)[1..]), Some(Ok(other)));
+        assert_eq!(server.unseat(PeerID(3)), Some(other));
+
+        // The cursor goes on round the pool, one newcomer after another, each of which
+        // leaves again. The address stays kept until the cursor reaches it; there the
+        // ordinary round gives it out, as before, and it is kept no longer.
+        let mut given = 0;
+        let ip = loop {
+            let ip = server.admit(PeerID(4), &join_request("Round", "pw")[1..]).unwrap().unwrap();
+            given += 1;
+            if ip == b { break ip; }
+            assert!(server.quarantine.iter().any(|(held, _)| *held == b), "{given}");
+            assert_eq!(server.unseat(PeerID(4)), Some(ip));
+        };
+        // .5 to .254, then past the host's and a member's address to .3.
+        assert_eq!((ip, given), (b, 251));
+        assert!(!server.quarantine.iter().any(|(held, _)| *held == b));
+        // Freed again, it is kept again from a newcomer that asks for it.
+        assert_eq!(server.unseat(PeerID(4)), Some(b));
+        assert_ne!(server.admit(PeerID(5), &asking("Asks", b)[1..]), Some(Ok(b)));
+    }
     fn message(source: Ip, destination: Ip, broadcast: bool) -> [u8; 15] {
         let mut wire = [0u8; 15];
         wire[0] = 6;
