@@ -24,6 +24,8 @@ use eden_mainline_adapter::secure::{
     member_control::MemberControl,
     migration::MigrationState,
     pair_session::PairSession,
+    planned_handover::{PlannedHandover, Preparation, Retirement},
+    shadow_control::ShadowControl,
 };
 use std::io;
 
@@ -299,6 +301,17 @@ impl Elector {
         if reference != lease_reference(&asked) { return None; }
         let (ballots, count) = ballots(votes)?;
         room.follow(&mut self.voter, cohort, (asked, &ballots[..count]), pair, now)
+    }
+
+    /// As `follow`, for a planned transfer: only over this member's installed leg to the
+    /// candidate (stage 3b), with the creator's Prepare and verified Retire.
+    pub(crate) fn follow_staged(&mut self, room: &MigrationState, (message, now): (&[u8], u64), pair: &mut PairSession, plan: &PlannedHandover<'_>, receipts: (&Preparation, &Retirement), staged: &ShadowControl) -> Option<Box<MemberControl>> {
+        let message = Message::decode(message).filter(|message| message.kind() == LEASE_CERTIFICATE)?;
+        let asked = self.asked?;
+        let (reference, votes) = message.body().split_at_checked(REFERENCE)?;
+        if reference != lease_reference(&asked) { return None; }
+        let (ballots, count) = ballots(votes)?;
+        room.follow_staged((&mut self.voter, pair), plan, receipts, (asked, &ballots[..count]), now, staged)
     }
 
     /// The note (kind 7) that this member has its channel to the room's new host.
