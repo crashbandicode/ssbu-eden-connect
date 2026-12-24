@@ -18,7 +18,7 @@ use eden_mainline_adapter::secure::{
     pair_session::{PairPacket, PairSession, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     authority::{AuthorityRoster, Lease, VoterIdentity},
     authority_control::{LEASE_CERTIFICATE, LEASE_VOTE, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE, TRANSITION_PROPOSAL, TRANSITION_VOTE},
-    migration::{MigrationState, SNAPSHOT_BYTES},
+    migration::{MigrationState, Successor, SNAPSHOT_BYTES},
     pairs::{PairIdentity, Transport, PROBE_LEN},
 };
 use std::{
@@ -681,6 +681,18 @@ struct Succession {
     lease: Option<Lease>,
     /// The member that took the room with this guest's vote, and its certificate.
     host: Option<(Id, Box<[u8]>)>,
+    /// This guest's part is over: it took the room, follows the member that did, or
+    /// could do neither.
+    settled: bool,
+}
+
+/// What a guest becomes when its room's creator has handed the room over.
+#[allow(dead_code)]
+pub(crate) enum Role {
+    /// It took the room: what the adapter restores the room's host from.
+    Host(Successor),
+    /// Another member took it: that member, and this guest's sealed channel to it.
+    Guest { host: Id, control: Box<MemberControl> },
 }
 
 fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
@@ -822,6 +834,40 @@ impl Pairs {
         self.post(send);
     }
 
+    /// Once the members that stay have chosen: what this guest is from here, at most once.
+    /// The guest that holds the lease takes the room, from the room's last state and its
+    /// proved routes to every other member, and tells the creator on the channel it still
+    /// has to it. A guest whose vote helped another to the lease gets its channel to that
+    /// member, which the adapter gives only within the five seconds its vote holds. `now`
+    /// is the worker's clock, `utc_ms` the wall clock, never ahead of the real one.
+    ///
+    /// The room's last state comes only from a running host: no host test reaches this.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub(crate) fn succession(&mut self, now: u64, utc_ms: u64) -> Option<Role> {
+        let Self { control, links, elector, succession, state, outbox, frame, .. } = self;
+        let (elector, succession, state) = (elector.as_mut()?, succession.as_mut()?, state.as_ref()?);
+        if let Some(lease) = succession.lease.take() {
+            succession.settled = true;
+            let own = elector.identity().member;
+            let mut routes = Vec::with_capacity(LINKS);
+            for member in elector.members().filter(|member| *member != own) {
+                routes.push(links.iter_mut().find(|link| link.member == member)?.session.successor_route()?);
+            }
+            let term = control.grant().coordinator_generation + 1;
+            let successor = state.authorize(lease, elector.cohort()?, own, term, (now, utc_ms), &routes)?;
+            let mut note = [0; 64];
+            let sealed = elector.attached(&mut note).and_then(|n| control.seal_authority_message(&note[..n], &mut frame[..]));
+            if let Some(n) = sealed { outbox.push_back(frame[..n].into()); }
+            return Some(Role::Host(successor));
+        }
+        let (host, certificate) = succession.host.take()?;
+        succession.settled = true;
+        let link = links.iter_mut().find(|link| link.member == host)?;
+        let control = elector.follow(state, &certificate, &mut link.session, now)?;
+        Some(Role::Guest { host, control })
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     fn elect(&mut self, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
         let Self { control, links, elector, succession, mail, outbox, frame, .. } = self;
@@ -857,7 +903,7 @@ impl Pairs {
             }
         }
         let Some(since) = succession.installed else { return };
-        if succession.lease.is_some() || succession.host.is_some() { return; }
+        if succession.settled || succession.lease.is_some() || succession.host.is_some() { return; }
         let own = elector.identity().member;
         if succession.asking.as_ref().is_some_and(|(_, asked)| now.saturating_sub(*asked) >= ASK_AGAIN_MS) { succession.asking = None; }
         if succession.asking.is_none() {

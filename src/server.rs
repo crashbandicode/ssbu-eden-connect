@@ -137,6 +137,11 @@ pub trait Seats<A> {
     fn member(&mut self, _seat: u64, _room: Ip) -> Sealed { Sealed::Unused }
     /// A frame that the member with this identity sent the host on its sealed channel.
     fn heard(&mut self, _member: &[u8; MEMBER_ID], _frame: &[u8]) {}
+    /// A room that was handed over: a connection from `address`, challenged for `seat` and
+    /// not joined yet, sent `frame` on the sealed channel a member of that room kept.
+    /// Whether it proved to be that member. Only then does `verify` take its Join, and
+    /// only for the room address it had.
+    fn returned(&mut self, _seat: u64, _address: &A, _frame: &[u8]) -> bool { false }
 }
 
 /// What the admission knows of a member that joined.
@@ -244,6 +249,14 @@ impl<S: Socket> Server<S> {
     /// A room by code: a guest joins only through a seat the `Seats` of `tick` hold for it.
     pub fn by_code(socket: S, port: u16, nick: &str, seats: RoomSeats) -> Result<Self, &'static str> {
         Self::open(socket, port, Access::Granted(Vec::with_capacity(usize::from(seats.get()) - 1)), nick, seats)
+    }
+    /// A room by code that its creator handed over to this member: the room goes on under
+    /// the room address `own` that the member had in it, and the members that stay return
+    /// to theirs.
+    pub fn handed_over(socket: S, port: u16, nick: &str, seats: RoomSeats, own: Ip) -> Result<Self, &'static str> {
+        let mut room = Self::by_code(socket, port, nick, seats)?;
+        room.members[0].ip = own;
+        Ok(room)
     }
     fn open(socket: S, port: u16, access: Access, nick: &str, seats: RoomSeats) -> Result<Self, &'static str> {
         let start = Instant::now();
@@ -355,6 +368,18 @@ impl<S: Socket> Server<S> {
             if let Some(index) = attaching.iter().position(|attach| attach.peer == id) {
                 self.released.push(attaching.swap_remove(index).seat);
             }
+        }
+    }
+    /// A frame on a connection's sealed channel. A member's goes to the admission under
+    /// the member's identity. A connection that has not joined has that channel only as a
+    /// member of a room that was handed over, and only the admission can tell.
+    fn sealed(&mut self, id: PeerID, from: Option<&S::Address>, body: &[u8], seats: &mut dyn Seats<S::Address>) {
+        if let Some(&(_, member)) = self.identities.iter().find(|(peer, _)| *peer == id) {
+            return seats.heard(&member, body);
+        }
+        let waiting = self.pending.iter().any(|(peer, _)| *peer == id);
+        if !self.seat(id).zip(from).is_some_and(|(seat, from)| waiting && seats.returned(seat, from, body)) {
+            self.delivery.rejected += 1;
         }
     }
     /// A member is gone: its place in the room is free, and so is its seat.
@@ -657,12 +682,9 @@ impl<S: Socket> Server<S> {
                             }
                         }
                         4 => {self.delivery.rejected+=1;}
-                        // A member's own sealed word to the host. Only a connection with an
-                        // identity has that channel.
-                        CONTROL_MESSAGE => match self.identities.iter().find(|(peer, _)| *peer == id) {
-                            Some(&(_, member)) => seats.heard(&member, body),
-                            None => self.delivery.rejected += 1,
-                        },
+                        // A member's own sealed word to the host, or that of a member
+                        // returning to a room that was handed over.
+                        CONTROL_MESSAGE => self.sealed(id, from.as_ref(), body, seats),
                         PAIR_MESSAGE => match self.relayed(id, body) {
                             Some((to, message)) => {
                                 // The two members number their frames, and neither hands on
@@ -768,6 +790,10 @@ mod tests {
         released: Vec<u64>,
         challenges: u8,
         verified: u8,
+        /// A room that was handed over: the room address each seat's member had.
+        returning: Vec<(u64, Ip)>,
+        /// The seats whose member proved itself on its kept channel.
+        proved: Vec<u64>,
     }
 
     impl Held {
@@ -787,7 +813,17 @@ mod tests {
         }
         fn verify(&mut self, seat: u64, address: &std::net::SocketAddr, challenge: &[u8; CHALLENGE], join: &[u8], proof: &[u8; PROOF]) -> bool {
             self.verified += 1;
+            if let Some((_, had)) = self.returning.iter().find(|(held, _)| *held == seat) {
+                // The address the Join asks for follows its nickname.
+                let asked = join.get(..4).and_then(|size| join.get(4 + u32::from_be_bytes(size.try_into().ok()?) as usize..)?.get(..4));
+                return self.proved.contains(&seat) && asked == Some(&had[..]);
+            }
             self.seats.contains(&(seat, *address)) && super::proof(Self::proof(seat, challenge, join).as_bytes()) == Some(*proof)
+        }
+        fn returned(&mut self, seat: u64, address: &std::net::SocketAddr, frame: &[u8]) -> bool {
+            let proved = frame == b"mine" && self.seats.contains(&(seat, *address));
+            if proved { self.proved.push(seat); }
+            proved
         }
         fn attached(&mut self, seat: u64) -> bool {
             let held = self.seats.iter().any(|(held, _)| *held == seat);
@@ -869,6 +905,50 @@ mod tests {
         let mut shared = Server::new(UdpSocket::bind("127.0.0.1:0").unwrap(), 24873, "pw", "Host").unwrap();
         assert_eq!(shared.admit_from(PeerID(0), Some(&first), &join_request("Guest0", "pw")[1..], &mut held), Some(Ok([192, 168, 1, 2])));
         assert_eq!(shared.seat(PeerID(0)), None);
+    }
+
+    #[test]
+    fn a_member_of_a_room_that_was_handed_over_returns_to_its_own_address_only_once_it_proved_itself() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut server = Server::handed_over(sock, 24872, "Taker", RoomSeats::new(4).unwrap(), [192, 168, 1, 3]).unwrap();
+        // The room goes on under the address its new host had as a guest.
+        assert_eq!(server.members[0].ip, [192, 168, 1, 3]);
+        let [first, second]: [std::net::SocketAddr; 2] = ["203.0.113.5:4000", "198.51.100.7:4000"].map(|a| a.parse().unwrap());
+        let mut held = Held { seats: vec![(7, first), (8, second)], returning: vec![(7, [192, 168, 1, 2]), (8, [192, 168, 1, 4])], ..Held::default() };
+        let Access::Granted(attaching) = &mut server.access else { panic!("a room by code") };
+        attaching.push(Attach { peer: PeerID(0), seat: 7, challenge: [0xa1; CHALLENGE] });
+        attaching.push(Attach { peer: PeerID(1), seat: 8, challenge: [0xb2; CHALLENGE] });
+        for peer in 0..2 { server.pending.push((PeerID(peer), Instant::now() + ADMISSION_TIME)); }
+        // A returning member's Join carries no proof of the code and asks for an address.
+        let request = |nick: &str, ip: Ip| {
+            let mut request = join_request(nick, &"0".repeat(2 * PROOF));
+            let at = 1 + 4 + nick.len();
+            request[at..at + 4].copy_from_slice(&ip);
+            request
+        };
+        let own = request("Guest0", [192, 168, 1, 2]);
+        // Before it proved itself it is nobody.
+        assert_eq!(server.admit_from(PeerID(0), Some(&first), &own[1..], &mut held), Some(Err(11)));
+        // A frame that does not open, the right frame from another member's address, and
+        // one on a connection that was never challenged prove nothing.
+        server.sealed(PeerID(0), Some(&first), b"other", &mut held);
+        server.sealed(PeerID(0), Some(&second), b"mine", &mut held);
+        server.sealed(PeerID(2), Some(&first), b"mine", &mut held);
+        assert_eq!((server.delivery.rejected, held.proved.len()), (3, 0));
+        server.sealed(PeerID(0), Some(&first), b"mine", &mut held);
+        assert_eq!((server.delivery.rejected, held.proved.as_slice()), (3, &[7][..]));
+        // It returns to the address it had: not to another member's, and not to a free one.
+        assert_eq!(server.admit_from(PeerID(0), Some(&first), &request("Guest0", [192, 168, 1, 4])[1..], &mut held), Some(Err(11)));
+        assert_eq!(server.admit_from(PeerID(0), Some(&first), &join_request("Guest0", &"0".repeat(2 * PROOF))[1..], &mut held), Some(Err(11)));
+        assert_eq!(server.admit_from(PeerID(0), Some(&first), &own[1..], &mut held), Some(Ok([192, 168, 1, 2])));
+        // The other member's connection proved nothing and stays out.
+        assert_eq!(server.admit_from(PeerID(1), Some(&second), &request("Guest1", [192, 168, 1, 4])[1..], &mut held), Some(Err(11)));
+        assert_eq!(server.occupancy().to_string(), "2/4");
+        // After it joined, its sealed frames are a member's: none here, it has no identity
+        // until the admission gives it one.
+        server.identities.push((PeerID(0), [9; MEMBER_ID]));
+        server.sealed(PeerID(0), Some(&first), b"mine", &mut held);
+        assert_eq!((server.delivery.rejected, held.proved.len()), (3, 1));
     }
 
     #[test]
