@@ -133,7 +133,7 @@ impl Session {
     ) -> io::Result<()> {
         let old = self.tokens.as_ref().ok_or(io::ErrorKind::NotConnected)?;
         let body = refresh_body(old.refresh.bytes());
-        let request = request_with_auth(ORIGIN, REFRESH, Some(body.bytes()), Some((key, None)))?;
+        let request = request_with_auth(ORIGIN, REFRESH, Some(body.bytes()), Some((Some(key), None)))?;
         drop(body);
         // A transport error does not tell us whether the issuer rotated the
         // token. Keep it for an explicit retry; a parsed 400/401 signs out.
@@ -244,7 +244,7 @@ impl Session {
             ORIGIN,
             std::str::from_utf8(target.bytes()).map_err(|_| invalid())?,
             None,
-            Some((key, Some(grant.access.bytes()))),
+            Some((Some(key), Some(grant.access.bytes()))),
         )?;
         drop(target);
         let body = json_body(self.checked(exchange(&req)?)?)?;
@@ -281,7 +281,7 @@ impl Session {
                 ORIGIN,
                 TICKET,
                 Some(b"{}"),
-                Some((key, Some(grant.access.bytes()))),
+                Some((Some(key), Some(grant.access.bytes()))),
             )?;
             let response = self.checked(exchange(&req)?)?;
             let id = self.grant(elapsed)?.user_id.bytes();

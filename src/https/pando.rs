@@ -97,5 +97,100 @@ impl Drop for Import {
     fn drop(&mut self) { super::wipe(&mut self.code); }
 }
 
+/// SSBU's title id, as `POST /api/game-token` wants it: 16 lowercase hex characters.
+pub(crate) const TITLE_ID: &str = "01006a800016e000";
+/// The longest game proof and the longest lifetime taken.
+const PROOF_LIMIT: usize = 4096;
+const LIFETIME_LIMIT: u64 = 24 * 60 * 60;
+
+/// `GET /api/me`: the account behind the saved bearer.
+pub(crate) fn me_request(session: &Session) -> io::Result<Scratch> {
+    let host = std::str::from_utf8(session.origin).map_err(|_| invalid())?;
+    super::request_with_auth(host, "/api/me", None, Some((None, Some(session.bearer))))
+}
+
+/// `POST /api/game-token` for SSBU.
+pub(crate) fn game_token_request(session: &Session) -> io::Result<Scratch> {
+    let host = std::str::from_utf8(session.origin).map_err(|_| invalid())?;
+    let body = Scratch::concat(&[br#"{"title_id":""#, TITLE_ID.as_bytes(), br#""}"#]);
+    super::request_with_auth(host, "/api/game-token", Some(body.bytes()), Some((None, Some(session.bearer))))
+}
+
+/// What one account answer means for the session.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Answer<T> {
+    Ok(T),
+    /// 400 or 401: the bearer is no longer usable; the saved session is cleared.
+    SignedOut,
+    /// Anything else (transport, server, malformed): the session stays, the visit does not open.
+    Failed,
+}
+
+fn answer<T>(response: &io::Result<super::Response>, parse: impl FnOnce(&[u8]) -> io::Result<T>) -> Answer<T> {
+    match response {
+        Ok(r) if matches!(r.status, 400 | 401) => Answer::SignedOut,
+        Ok(r) if r.status == 200 && r.json_content => parse(r.body.bytes()).map_or(Answer::Failed, Answer::Ok),
+        _ => Answer::Failed,
+    }
+}
+
+/// The answer to `/api/me`: a JSON object with a nonzero account number (`pid`, or `id`).
+pub(crate) fn me_answer(response: &io::Result<super::Response>) -> Answer<()> {
+    answer(response, |body| {
+        let pid = match super::json::field(body, "pid")? { Some(pid) => pid, None => super::json::field(body, "id")?.ok_or_else(invalid)? };
+        match pid.parse::<u64>() { Ok(n) if n != 0 => Ok(()), _ => Err(invalid()) }
+    })
+}
+
+/// A game proof and its lifetime in seconds, as the issuer returned them.
+pub(crate) struct Proof {
+    pub token: Scratch,
+    pub lifetime: u64,
+}
+
+impl std::fmt::Debug for Proof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Proof({} s)", self.lifetime) }
+}
+impl PartialEq for Proof {
+    fn eq(&self, other: &Self) -> bool { self.token.bytes() == other.token.bytes() && self.lifetime == other.lifetime }
+}
+impl Eq for Proof {}
+
+/// A proof as the envelope may carry it: printable ASCII with no quote or backslash.
+fn proof_text(value: &[u8]) -> bool {
+    (1..=PROOF_LIMIT).contains(&value.len()) && value.iter().all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
+}
+
+/// The answer to `/api/game-token`: `token` and a positive `expires_in`.
+pub(crate) fn game_token_answer(response: &io::Result<super::Response>) -> Answer<Proof> {
+    answer(response, |body| {
+        let token = super::json::string(super::json::field(body, "token")?.ok_or_else(invalid)?.as_bytes())?;
+        let lifetime = super::json::field(body, "expires_in")?.ok_or_else(invalid)?.parse::<u64>().map_err(|_| invalid())?;
+        if !proof_text(token.bytes()) || !(1..=LIFETIME_LIMIT).contains(&lifetime) { return Err(invalid()); }
+        Ok(Proof { token, lifetime })
+    })
+}
+
+/// When to fetch the next proof, in seconds after this one was issued: the lifetime less
+/// 60 s, at least 30 s, and never after the proof itself expires.
+pub(crate) fn renew_after(lifetime: u64) -> u64 { lifetime.saturating_sub(60).max(30).min(lifetime) }
+
+/// The one published proof. Hooks take it only for the provider generation it was made for
+/// and only before it expires; anything else fails closed.
+pub(crate) struct Snapshot {
+    pub generation: u64,
+    /// Clock values in the caller's unit (seconds or ticks), issued and expiry.
+    pub renew_at: u64,
+    pub expires_at: u64,
+    pub envelope: Scratch,
+}
+
+impl Snapshot {
+    pub(crate) fn usable(&self, generation: u64, now: u64) -> Option<&[u8]> {
+        (self.generation == generation && now < self.expires_at).then(|| self.envelope.bytes())
+    }
+    pub(crate) fn due(&self, now: u64) -> bool { now >= self.renew_at }
+}
+
 #[cfg(test)]
 mod tests;

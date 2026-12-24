@@ -99,7 +99,7 @@ pub fn request(host: &str, target: &str, json_body: Option<&[u8]>) -> io::Result
 }
 
 // Only the fixed-origin account builders supply these headers.
-type AuthHeaders<'a> = (&'a [u8], Option<&'a [u8]>);
+type AuthHeaders<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
 fn request_with_auth(
     host: &str,
     target: &str,
@@ -127,7 +127,7 @@ fn request_with_auth(
     // Includes all fixed fields and a decimal length; one allocation, no copies on grow.
     let mut head_cap = host.len() + target.len() + 160;
     if let Some((key, bearer)) = auth {
-        for value in [Some(key), bearer].into_iter().flatten() {
+        for value in [key, bearer].into_iter().flatten() {
             if value.is_empty()
                 || value.len() > HEAD_LIMIT
                 || !value.iter().all(u8::is_ascii_graphic)
@@ -144,9 +144,11 @@ fn request_with_auth(
     let method = if json_body.is_some() { "POST" } else { "GET" };
     write!(out.0, "{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept-Encoding: identity\r\n")?;
     if let Some((key, bearer)) = auth {
-        out.0.extend_from_slice(b"apikey: ");
-        out.0.extend_from_slice(key);
-        out.0.extend_from_slice(b"\r\n");
+        if let Some(key) = key {
+            out.0.extend_from_slice(b"apikey: ");
+            out.0.extend_from_slice(key);
+            out.0.extend_from_slice(b"\r\n");
+        }
         if let Some(token) = bearer {
             out.0.extend_from_slice(b"Authorization: Bearer ");
             out.0.extend_from_slice(token);
