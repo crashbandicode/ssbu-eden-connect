@@ -578,9 +578,11 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
 fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool, attempt: &mut Option<Box<p2p::Attempt>>, routing: &mut Routing) {
     // Create in a room by code that has guests asks for a fresh code and nothing else: the
     // room, its members and its socket stay. Every other command ends the room it finds.
-    if let (Command::CodeHost, Some(search), Some(Session::Host(server, _))) = (&cmd, attempt.as_mut(), session.as_ref()) {
-        if server.member_count() > 1 {
-            search.reopen();
+    if let (Command::CodeHost, Some(Session::Host(server, _))) = (&cmd, session.as_mut()) {
+        if server.member_count() > 1 && !matches!(server.socket_mut().4, p2p::Gate::Open) {
+            if let Some(search) = attempt.as_mut() { search.reopen(); }
+            // No new Joined edge will release a deferred parent on this route.
+            editor::release_native();
             return;
         }
     }
