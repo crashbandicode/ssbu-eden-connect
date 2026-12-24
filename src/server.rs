@@ -132,9 +132,20 @@ pub trait Seats<A> {
     fn attached(&mut self, seat: u64) -> bool;
     /// `seat` is free: its guest left, did not join or was turned away.
     fn release(&mut self, seat: u64);
-    /// The identity of the member in `seat`, by which other members address frames to it.
-    /// None when the admission gives members no identity.
-    fn member(&mut self, _seat: u64) -> Option<[u8; MEMBER_ID]> { None }
+    /// The guest of `seat` joined and was given the room address `room`: its identity, by
+    /// which other members address frames to it.
+    fn member(&mut self, _seat: u64, _room: Ip) -> Sealed { Sealed::Unused }
+}
+
+/// What the admission knows of a member that joined.
+pub enum Sealed {
+    /// The admission gives members no identity.
+    Unused,
+    /// The member's identity. The host has a sealed channel to it.
+    Member([u8; MEMBER_ID]),
+    /// The admission gives members an identity and has none for this one: the host could
+    /// never tell it who else is in the room. It leaves and can join again.
+    Lost,
 }
 
 /// A room with a shared password holds no seats.
@@ -511,11 +522,20 @@ impl<S: Socket> Server<S> {
         message.extend_from_slice(frame);
         Some((target, message))
     }
-    /// Queues `message` on the reliable room channel for the member with this identity.
-    /// False when no such member is in the room or the message could not be queued.
-    pub fn send_member(&mut self, member: &[u8; MEMBER_ID], message: &[u8]) -> bool {
+    /// Queues the host's sealed `message` on the reliable room channel for the member with
+    /// this identity. The host numbers what it seals for a member, and the member takes
+    /// nothing after a gap: one message that cannot be queued, or that the host could not
+    /// seal (None), would leave the member with a wrong picture of the room for good. The
+    /// member leaves instead and can join again; the others then learn who is left. False
+    /// when the message was not queued.
+    pub fn send_member(&mut self, member: &[u8; MEMBER_ID], message: Option<&[u8]>) -> bool {
         let Some(&(peer, _)) = self.identities.iter().find(|(_, held)| held == member) else { return false };
-        self.budget.packet(message).is_some_and(|packet| self.host.peer_mut(peer).send(0, &packet).is_ok())
+        let sent = message.and_then(|message| self.budget.packet(message)).is_some_and(|packet| self.host.peer_mut(peer).send(0, &packet).is_ok());
+        if !sent {
+            self.delivery.failures += 1;
+            self.host.peer_mut(peer).disconnect_later(0);
+        }
+        sent
     }
     fn note(&mut self, note: RouteNote) {
         if self.delivery.noted < NOTES {
@@ -606,8 +626,14 @@ impl<S: Socket> Server<S> {
                                 }
                                 Some(Ok(ip))=>{
                                     if self.joined(id,ip) {
-                                        let member = self.seat(id).and_then(|seat| seats.member(seat));
-                                        if let Some(member) = member { self.identities.push((id, member)); }
+                                        match self.seat(id).map(|seat| seats.member(seat, ip)) {
+                                            Some(Sealed::Member(member)) => self.identities.push((id, member)),
+                                            Some(Sealed::Lost) => {
+                                                self.delivery.failures += 1;
+                                                self.host.peer_mut(id).disconnect_later(0);
+                                            }
+                                            Some(Sealed::Unused) | None => (),
+                                        }
                                     }
                                 }
                                 Some(Err(rc))=>{
@@ -857,6 +883,12 @@ mod tests {
         // The largest pair frame passes and one byte more does not.
         assert!(relayed(&server, 1, &message(b, &[7; PAIR_FRAME_MAX])).is_some());
         assert_eq!(relayed(&server, 1, &message(b, &[7; PAIR_FRAME_MAX + 1])), None);
+        // The host's own sealed word to a member: one that cannot be queued, or that the
+        // host could not seal, counts and sends that member away. A stranger gets nothing.
+        assert!(!server.send_member(&c, Some(b"sealed")));
+        assert_eq!(server.delivery.failures, 0);
+        assert!(!server.send_member(&a, Some(b"sealed")) && !server.send_member(&a, None));
+        assert_eq!(server.delivery.failures, 2);
         // A member that left is no destination and no sender any more.
         server.detach(PeerID(2));
         assert_eq!(relayed(&server, 1, &message(b, b"sealed")), None);

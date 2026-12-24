@@ -385,6 +385,10 @@ impl Session {
             Self::OfficialEntry { .. }|Self::AccountVisit { .. }=>return,
             Self::Private(p)=>{p.close();return;}
             Self::Guest(c,to) => {
+                // The links hold the room socket for their own datagrams. They go first:
+                // nothing of theirs is sent in the closing window, and the socket is this
+                // session's alone when it is closed.
+                c.links=None;
                 c.socket_mut().2=Some(Closing::new(Role::Guest,[*to]));
                 if local_scene::closing_window(c.socket_mut().1) { c.start_disconnect(); }
             }
@@ -536,17 +540,21 @@ fn routing_end(routing: &mut Routing, busy: bool) {
 // that its waiting room ends with that reason; a guest's is published here.
 #[inline(never)]
 fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>, nick: &str, bootstrap: &mut p2p::Resolver, routing: &mut Routing, keys: &mut p2p::Keys) -> Option<&'static str> {
-    let Some(search) = attempt.as_mut() else {
+    // A search that failed under a host with guests stays for what it holds of them: their
+    // seats and the host's sealed word to each. It is not serviced again.
+    let Some(search) = attempt.as_mut().filter(|search| !search.stopped()) else {
         if keys.is_some() { keys.discard_finished(); }
-        if let Some(Session::Host(server, _)) = session {
-            if matches!(server.socket_mut().4, p2p::Gate::Members(..)) {
+        match session {
+            Some(Session::Host(server, _)) => if matches!(server.socket_mut().4, p2p::Gate::Members(..)) {
                 keep_joined(server);
                 if server.member_count() <= 1 {
                     let end = crate::p2p::state::End::Stopped;
                     crate::p2p::state::P2P.ended(end);
+                    *attempt = None;
                     return Some(end.token());
                 }
-            }
+            },
+            _ => *attempt = None,
         }
         return None;
     };
@@ -566,19 +574,18 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
             if let Some(Session::Host(server, _)) = session { follow_seats(search, server); }
             None
         }
-        p2p::Outcome::Failed(end) => {
-            *attempt = None;
-            match session {
-                Some(Session::Host(server, _)) if server.member_count() > 1 => {
-                    server.socket_mut().4.stop_discovery();
-                    keep_joined(server);
-                    admission_closed(end, server.member_count());
-                    None
-                }
-                Some(_) => Some(end.token()),
-                None => { room_error(end.token()); local_scene::clear(); socket_error_summary(); None }
+        p2p::Outcome::Failed(end) => match session {
+            // The members stay, and with them what tells them about each other: a guest
+            // that leaves later must still be taken out of every other guest's links.
+            Some(Session::Host(server, _)) if server.member_count() > 1 => {
+                server.socket_mut().4.stop_discovery();
+                keep_joined(server);
+                admission_closed(end, server.member_count());
+                None
             }
-        }
+            Some(_) => { *attempt = None; Some(end.token()) }
+            None => { *attempt = None; room_error(end.token()); local_scene::clear(); socket_error_summary(); None }
+        },
         p2p::Outcome::Connected(done) => {
             // A guest verified its host. The DHT node goes first: from here the room transport
             // is the only reader, and it hears only that host.

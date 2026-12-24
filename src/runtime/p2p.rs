@@ -177,13 +177,13 @@ impl crate::client::Links for GuestLinks {
     fn relayed(&mut self, body: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> {
         let Self { pairs, socket, visit, message, .. } = self;
         let mut carry = Self::carry(socket, *visit, message, send);
-        pairs.relayed(body, &mut carry)
+        pairs.relayed(body, now_ms(), &mut carry)
     }
 
     fn route(&mut self, wire: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> {
         let Self { pairs, socket, visit, message, .. } = self;
         let mut carry = Self::carry(socket, *visit, message, send);
-        pairs.route(wire, &mut carry)
+        pairs.route(wire, now_ms(), &mut carry)
     }
 
     fn service(&mut self, own: Ipv4Addr, send: &mut dyn FnMut(&[u8]) -> bool) {
@@ -419,6 +419,9 @@ pub(super) struct Attempt {
     closed: bool,
     /// What a host tells its guests about each other.
     hub: Hub,
+    /// The search ended on an error. Under a host with guests the attempt stays for their
+    /// seats and for `hub`, and is not serviced again.
+    stopped: bool,
 }
 
 /// The counts as the tail of a log line.
@@ -453,7 +456,7 @@ impl Attempt {
             visit, socket: Arc::new(socket), host, typed: code, lan: subnet().filter(|_| broadcast), port, room: None,
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
-            ingress: None, gated: false, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub: Hub::new(),
+            ingress: None, gated: false, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub: Hub::new(), stopped: false,
         }))
     }
 
@@ -463,7 +466,7 @@ impl Attempt {
     /// For the host's screen only: the code of the adapter's last snapshot with its seconds
     /// left, or the refreshing state. None while the room takes nobody: paused, or expired
     /// with guests inside.
-    pub(super) fn on_screen(&self) -> Option<Shown> { (self.paused.is_none() && !self.closed).then_some(self.screen) }
+    pub(super) fn on_screen(&self) -> Option<Shown> { (self.paused.is_none() && !self.closed && !self.stopped).then_some(self.screen) }
 
     /// Right after the worker stored the status line the game's frame draws from
     /// `on_screen()`: SSC's `p2p code_shown` mark when that line carries a new code.
@@ -494,11 +497,17 @@ impl Attempt {
     /// Admission is paused.
     pub(super) fn paused(&self) -> bool { self.paused.is_some() }
 
+    /// The search ended on an error and is not serviced again.
+    pub(super) fn stopped(&self) -> bool { self.stopped }
+
     /// After the room server's turn: when the members of a hosted room changed, each is
-    /// told who is in the room, and every two guests that have no link yet are introduced.
-    /// `send` queues one message for one member on the reliable room channel.
-    pub(super) fn announce(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], &[u8]) -> bool) {
-        let done = self.hub.announce(&mut |bytes| entropy(bytes).is_ok(), send);
+    /// told who is in the room and at which room address, and every two guests that have
+    /// no link yet are introduced. `send` queues one message for one member on the
+    /// reliable room channel, and sends away a member it cannot queue for or is given no
+    /// message for.
+    pub(super) fn announce(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) {
+        let generation = self.room.as_ref().and_then(|room| room.roster_generation());
+        let done = self.hub.announce(generation, crate::server::HOST_IP.into(), &mut |bytes| entropy(bytes).is_ok(), send);
         if done != Announced::default() {
             event(&format!("p2p roster members={} introduced={} unsent={}", done.rosters, done.introductions, done.failed));
         }
@@ -579,6 +588,8 @@ impl Attempt {
     /// snapshot before the room is dropped.
     #[inline(never)]
     pub(super) fn release(&mut self, routing: &mut Routing) {
+        // A search that ended on an error took its snapshot then.
+        if self.stopped { return; }
         let Some(room) = self.room.as_mut() else { return };
         snapshot(routing, &mut self.cache, room, self.utc.at(now_ms()));
     }
@@ -589,6 +600,7 @@ impl Attempt {
             room.close();
             Self::marks(room, &mut self.marks, &mut self.worked, &mut self.answered);
         }
+        self.stopped = true;
         P2P.ended(end);
         event(&format!("p2p ended cause={} ms={} {} rust_heap_peak_bytes={}", end.token(), now.saturating_sub(self.accepted), Tail(P2P.tallied()), super::heap::reading().1));
         Outcome::Failed(end)
@@ -896,11 +908,13 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
         attached
     }
 
-    fn member(&mut self, seat: u64) -> Option<[u8; MEMBER_ID]> {
-        let id = SeatId::from_raw(seat)?;
-        let address = self.held.iter().flatten().find(|(held, _)| *held == id)?.1;
-        let control = self.room.as_mut()?.take_seat_control(id, now_ms())?;
-        self.hub.seated(seat, address, control)
+    fn member(&mut self, seat: u64, room: [u8; 4]) -> crate::server::Sealed {
+        let member = SeatId::from_raw(seat).and_then(|id| {
+            let address = self.held.iter().flatten().find(|(held, _)| *held == id)?.1;
+            let control = self.room.as_mut()?.take_seat_control(id, now_ms())?;
+            self.hub.seated(seat, address, room.into(), control)
+        });
+        member.map_or(crate::server::Sealed::Lost, crate::server::Sealed::Member)
     }
 
     fn release(&mut self, seat: u64) {

@@ -88,9 +88,13 @@ impl<S: Socket> Client<S> {
         self.host.peers_mut().next().is_some_and(|peer|peer.send(0,&packet).is_ok())
     }
     /// A packet for one other guest goes over this guest's link to it, when it has one.
+    /// A link's frame that the host's queue does not take would leave the other guest a gap
+    /// that nothing fills: the visit ends.
     fn linked(&mut self, wire:&[u8]) -> Option<bool> {
-        let (links,budget,peer)=(self.links.as_mut()?,&self.budget,self.host.peers_mut().next()?);
-        links.route(wire,&mut |message| queue(budget,peer,message))
+        let (links,budget,peer,mut unsent)=(self.links.as_mut()?,&self.budget,self.host.peers_mut().next()?,false);
+        let sent=links.route(wire,&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent});
+        if unsent {self.state=State::End("send_failed");}
+        sent
     }
     pub fn tick_room(&mut self, running: impl Fn() -> bool, mut on_room:impl FnMut(&[u8], &mut [u8])->Option<usize>) {
         // A bounded batch leaves command consumption responsive even with busy room traffic.
@@ -167,15 +171,16 @@ impl<S: Socket> Client<S> {
                 Err(_)=>{self.state=State::End("socket_error");break}, Ok(None)=>break, Ok(Some(_))=>(),
             }
         }
-        // A room by code: the links' own turn, then the room packets that reached this guest
-        // straight from another.
+        // A room by code: the room packets that reached this guest straight from another,
+        // then the links' own turn. Everything this pass read is taken first, so that an
+        // acknowledgement among it counts before a link's wait for one is judged.
         if let (true,State::Joined(own),Some(links),Some(peer))=(running(),self.state,self.links.as_mut(),self.host.peers_mut().next()) {
             let (budget,mut unsent,mut end)=(&self.budget,false,None);
-            links.service(own,&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent});
             while end.is_none() && !unsent {
                 let Some(wire)=links.direct(&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent}) else {break};
                 match hand_on(budget,peer,wire,&running,&mut on_room) {Ok(true)=>(),Ok(false)=>break,Err(reason)=>end=Some(reason)}
             }
+            if end.is_none() && !unsent {links.service(own,&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent});}
             if let Some(reason)=end.or(unsent.then_some("send_failed")) {self.state=State::End(reason);}
         }
         if self.since.elapsed()>=Duration::from_secs(5) {self.state=self.state.deadline();}
