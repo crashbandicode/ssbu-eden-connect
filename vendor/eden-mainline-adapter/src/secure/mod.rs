@@ -1,21 +1,24 @@
 //! Shared room-code, bounded discovery epoch and direct authentication.
 mod admission;
+mod control;
 pub(crate) mod clock;
 mod crypto;
 mod driver;
 mod guest;
 mod host;
 mod marks;
+mod seats;
 mod code;
 mod keys;
 mod wire;
 pub(crate) mod routing;
 
 pub use admission::Availability;
+pub use control::{AttachProof, Grant, GRANT_BYTES, JOIN_FIELDS_MAX};
 pub use crypto::{Entropy, HandshakeError};
-pub use driver::{preferred_lan_port, CodeDisplay, Handoff, LanConfig, Progress, SecureRendezvous};
+pub use driver::{preferred_lan_port, CodeDisplay, Handoff, HostDerivation, HostDerived, HostReopen, LanConfig, Progress, SecureRendezvous};
 pub use guest::Guest;
-pub use host::{Authenticated, ConfirmationReplay, Host};
+pub use host::{Attachment, Authenticated, ConfirmationReplay, Host};
 pub use keys::{
     EpochSecret, EpochWindow, Side, Workspace, EPOCH_SECONDS, EPOCH_SKEW_SECONDS,
 };
@@ -23,6 +26,7 @@ pub use code::RoomCode;
 #[cfg(not(target_os = "switch"))]
 pub(crate) use keys::room_password;
 pub use marks::{mark, StepMark};
+pub use seats::{SeatCounts, SeatId};
 #[cfg(not(target_os = "switch"))]
 pub(crate) use marks::Marks;
 pub use routing::{RoutingStart, ROUTING_CACHE_MAX};

@@ -196,3 +196,119 @@ fn stale_endpoints_cannot_admit() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn persistent_host_confirms_seven_joiners_without_resetting_reservations() {
+    let mut crypto = deterministic();
+    let mut workspace = Workspace::allocate().unwrap();
+    let invite = keys(&mut workspace, b'2', 24);
+    let mut host = Host::with_capacity(0, &mut crypto, 8).unwrap();
+    let host_route = addr(1);
+    let mut seats = Vec::new();
+
+    for batch in [1..5, 5..8] {
+        let mut pending = Vec::new();
+        for number in batch {
+            let peer = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, number), 2);
+            let mut guest = Guest::new(host_route, &invite, 0, &mut crypto).unwrap();
+            let hello = *guest.outbound(0).unwrap();
+            let challenge = host.receive(peer, &hello, &invite, 0, &mut crypto).unwrap().unwrap();
+            guest.receive(host_route, &challenge, &invite, 0, &mut crypto).unwrap();
+            let guest_share = *guest.outbound(0).unwrap();
+            let host_share = host.receive(peer, &guest_share, &invite, 0, &mut crypto).unwrap().unwrap();
+            guest.receive(host_route, &host_share, &invite, 0, &mut crypto).unwrap();
+            pending.push((peer, guest));
+        }
+        assert_eq!(host.occupancy(0).unwrap().reserved, pending.len() as u8);
+        for (peer, mut guest) in pending {
+            let proof = *guest.outbound(0).unwrap();
+            guest.note_sent();
+            let reply = host.receive(peer, &proof, &invite, 0, &mut crypto).unwrap().unwrap();
+            let (seat, authenticated) = host.take_confirmed_seat(peer, &reply).unwrap();
+            assert!(host.take_confirmed_seat(peer, &reply).is_none());
+            let repeated = host.receive(peer, &proof, &invite, 0, &mut crypto).unwrap().unwrap();
+            assert_eq!(reply, repeated);
+            let grant = *host.control_reply(peer, &repeated).unwrap();
+            if seat.get() % 2 == 0 {
+                guest.receive(host_route, &grant, &invite, 0, &mut crypto).unwrap();
+                assert!(guest.take_admitted().is_none());
+                guest.receive(host_route, &repeated, &invite, 0, &mut crypto).unwrap();
+            } else {
+                guest.receive(host_route, &repeated, &invite, 0, &mut crypto).unwrap();
+                assert!(guest.take_admitted().is_none());
+                guest.receive(host_route, &grant, &invite, 0, &mut crypto).unwrap();
+            }
+            let guest_key = guest.take_admitted().unwrap();
+            assert!(authenticated.session_key() == guest_key.session_key());
+            assert_eq!(guest_key.grant().unwrap().capacity, 8);
+            let challenge = [3; 16];
+            let join = b"canonical join";
+            let attach = guest_key.attach_proof(&challenge, join).unwrap();
+            assert!(!host.commit_seat(seat, 0));
+            assert!(!host.verify_attach(seat, host_route, 0, &challenge, join, &attach));
+            assert!(host.verify_attach(seat, peer, 0, &challenge, join, &attach));
+            assert!(!host.verify_attach(seat, peer, 0, &challenge, join, &attach));
+            assert!(host.commit_seat(seat, 0));
+            assert!(!host.commit_seat(seat, 0));
+            seats.push(seat);
+        }
+    }
+
+    assert_eq!(host.tick(6_000), Availability::Full);
+    assert_eq!(host.occupancy(6_000).unwrap().members, 8);
+    let outside = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 8), 2);
+    let mut guest = Guest::new(host_route, &invite, 6_000, &mut crypto).unwrap();
+    let hello = *guest.outbound(6_000).unwrap();
+    let challenge = host.receive(outside, &hello, &invite, 6_000, &mut crypto).unwrap().unwrap();
+    guest.receive(host_route, &challenge, &invite, 6_000, &mut crypto).unwrap();
+    let share = *guest.outbound(6_000).unwrap();
+    let host_share = host.receive(outside, &share, &invite, 6_000, &mut crypto).unwrap().unwrap();
+    guest.receive(host_route, &host_share, &invite, 6_000, &mut crypto).unwrap();
+    assert!(host.release_seat(seats[3]));
+    let confirm = *guest.outbound(6_001).unwrap();
+    guest.note_sent();
+    let response = host.receive(outside, &confirm, &invite, 6_001, &mut crypto).unwrap().unwrap();
+    let full = *host.control_reply(outside, &response).unwrap();
+    guest.receive(host_route, &response, &invite, 6_001, &mut crypto).unwrap();
+    guest.receive(host_route, &full, &invite, 6_001, &mut crypto).unwrap();
+    assert!(guest.full());
+    assert!(guest.take_admitted().is_none());
+    assert!(host.take_confirmed_seat(outside, &response).is_none());
+    assert_eq!(host.tick(6_001), Availability::Open);
+    assert_eq!(host.occupancy(6_001).unwrap().members, 7);
+    assert!(!host.release_seat(seats[3]));
+}
+
+#[test]
+fn verified_same_join_on_two_routes_retains_only_the_winner() {
+    let mut crypto = deterministic();
+    let mut workspace = Workspace::allocate().unwrap();
+    let invite = keys(&mut workspace, b'2', 24);
+    let mut host = Host::with_capacity(0, &mut crypto, 4).unwrap();
+    let routes = [addr(2), addr(3)];
+    let mut guests = routes.map(|peer| {
+        let mut route_nonce = |bytes: &mut [u8]| {
+            bytes[..8].fill(7);
+            bytes[8..].fill(peer.port() as u8);
+            Ok(())
+        };
+        let mut guest = Guest::new(addr(1), &invite, 0, &mut route_nonce).unwrap();
+        let hello = *guest.outbound(0).unwrap();
+        let challenge = host.receive(peer, &hello, &invite, 0, &mut crypto).unwrap().unwrap();
+        guest.receive(addr(1), &challenge, &invite, 0, &mut crypto).unwrap();
+        let share = *guest.outbound(0).unwrap();
+        let reply = host.receive(peer, &share, &invite, 0, &mut crypto).unwrap().unwrap();
+        guest.receive(addr(1), &reply, &invite, 0, &mut crypto).unwrap();
+        guest
+    });
+    assert_eq!(host.occupancy(0).unwrap().reserved, 2);
+
+    let valid = *guests[0].outbound(0).unwrap();
+    let losing = *guests[1].outbound(0).unwrap();
+    assert!(host.receive(routes[0], &valid, &invite, 0, &mut crypto).unwrap().is_some());
+    assert_eq!(host.occupancy(0).unwrap().reserved, 0);
+    assert_eq!(host.occupancy(0).unwrap().attaching, 1);
+    assert!(host.receive(routes[1], &losing, &invite, 0, &mut crypto).unwrap().is_none());
+    assert_eq!(host.next_attachment().unwrap().peer, routes[0]);
+    assert!(host.next_attachment().is_none());
+}

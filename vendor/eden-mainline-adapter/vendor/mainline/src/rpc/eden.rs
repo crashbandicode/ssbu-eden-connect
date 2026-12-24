@@ -146,6 +146,12 @@ impl EdenReply {
     }
 }
 
+/// Check the protocol shape of one bounded KRPC datagram. Reply correlation
+/// is performed by RPC state when the packet is serviced.
+pub fn is_krpc_datagram(bytes: &[u8]) -> bool {
+    bytes.len() <= 2048 && crate::common::Message::from_bytes(bytes).is_ok()
+}
+
 pub(super) fn edp2_shape(bytes: &[u8]) -> bool {
     matches!(bytes, [b'E', b'D', b'P', b'2', 1, 1, ..] if bytes.len() == 40)
         || matches!(bytes, [b'E', b'D', b'P', b'2', 1, 2, ..] if bytes.len() == 56)
@@ -156,39 +162,59 @@ pub const EDEN_V3_PACKET_LEN: usize = 136;
 
 pub(super) fn outbound_room_shape(bytes: &[u8]) -> bool {
     edp2_shape(bytes)
-        || matches!(bytes, [b'E', b'D', b'P', b'3', 4, 1..=7, ..]
+        || matches!(bytes, [b'E', b'D', b'P', b'3', 5, 1..=7, ..]
             if bytes.len() == EDEN_V3_PACKET_LEN)
+        || matches!(bytes, [b'E', b'D', b'M', b'C', 5, 1 | 2, 0, 3, ..]
+            if bytes.len() == 99)
+}
+
+// The previous guest sees this exact unicast-only marker as a version
+// mismatch. No old Hello, Ready or handshake reply is sent by this version.
+pub(super) fn room_update_shape(bytes: &[u8]) -> bool {
+    bytes.len() == EDEN_V3_PACKET_LEN && bytes.starts_with(b"EDP3\x03\x02")
+        && bytes[30..].iter().all(|&byte| byte == 0)
 }
 
 pub(super) fn room_packet_shape(bytes: &[u8]) -> bool {
     outbound_room_shape(bytes)
         || matches!(bytes, [b'E', b'D', b'P', b'3', 1, 1..=7, ..] if bytes.len() == 128)
-        || matches!(bytes, [b'E', b'D', b'P', b'3', 2 | 3, 1..=7, ..]
+        || matches!(bytes, [b'E', b'D', b'P', b'3', 2..=4, 1..=7, ..]
             if bytes.len() == EDEN_V3_PACKET_LEN)
 }
 
 pub(super) fn discovery_shape(bytes: &[u8]) -> bool {
     edp2_shape(bytes)
-        || (outbound_room_shape(bytes) && matches!(bytes[5], 1 | 7))
+        || (bytes.starts_with(b"EDP3") && outbound_room_shape(bytes) && matches!(bytes[5], 1 | 7))
 }
 
 #[cfg(test)]
 #[test]
-fn r635_wire_and_discovery() {
+fn only_current_direct_hello_and_ready_can_broadcast() {
     let mut data = [0u8; EDEN_V3_PACKET_LEN];
-    data[..5].copy_from_slice(b"EDP3\x04");
+    data[..5].copy_from_slice(b"EDP3\x05");
     for kind in 1..=7 {
         data[5] = kind;
         assert!(room_packet_shape(&data) && outbound_room_shape(&data));
         assert_eq!(discovery_shape(&data), matches!(kind, 1 | 7));
     }
     assert!(!room_packet_shape(&data[..128]));
-    for (rev, len) in [(1, 128), (2, EDEN_V3_PACKET_LEN), (3, EDEN_V3_PACKET_LEN)] {
+    for (rev, len) in [(1, 128), (2, EDEN_V3_PACKET_LEN), (3, EDEN_V3_PACKET_LEN), (4, EDEN_V3_PACKET_LEN)] {
         data[4] = rev;
         assert!(room_packet_shape(&data[..len]));
         assert!(!outbound_room_shape(&data[..len]));
         assert!(!discovery_shape(&data[..len]));
     }
+}
+
+/// Outcome of one nonblocking receive on a shared socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatagramRead {
+    /// No datagram was ready.
+    Empty,
+    /// A datagram was consumed without delivering its contents.
+    Discarded,
+    /// The source endpoint and the number of bytes written to the buffer.
+    Packet(SocketAddrV4, usize),
 }
 
 /// The caller owns and configures the IPv4 UDP socket. All I/O must be
@@ -203,6 +229,16 @@ pub trait DatagramSocket: std::fmt::Debug + Send {
 
     /// Read one datagram into the supplied buffer or return None if empty.
     fn recv_from(&mut self, bytes: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>>;
+
+    /// Consume at most one datagram. A reader that filters packets reports
+    /// each consumed packet as Discarded so the worker can charge its budget
+    /// and continue reading while the socket still has data.
+    fn read_datagram(&mut self, bytes: &mut [u8]) -> io::Result<DatagramRead> {
+        Ok(match self.recv_from(bytes)? {
+            Some((from, count)) => DatagramRead::Packet(from, count),
+            None => DatagramRead::Empty,
+        })
+    }
 }
 
 impl EdenRpc {

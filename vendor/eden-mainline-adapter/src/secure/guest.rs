@@ -2,10 +2,11 @@ use pakery_spake2::Spake2Output;
 use std::{io, net::SocketAddrV4};
 
 use super::admission::CONFIRM_MS;
+use super::control::{self, Decision, FlightHash, GRANT_BYTES};
 use super::crypto::{confirm, nonce, start_guest, Entropy, HandshakeError, StartGuest};
 use super::host::Authenticated;
 use super::keys::EpochSecret;
-use super::wire::{Context, Frame, Message, Packet};
+use super::wire::{capacity, join_group, Context, Frame, JoinGroup, Message, Nonce, Packet};
 
 const MAX_STEP_SENDS: u8 = 6;
 const HELLO_SPACING_MS: u64 = 150;
@@ -27,6 +28,13 @@ enum Step {
     Closed,
 }
 
+struct AwaitControl {
+    flight: FlightHash,
+    capacity: u8,
+    verified: Option<Authenticated>,
+    early: Option<(SocketAddrV4, [u8; GRANT_BYTES])>,
+}
+
 /// Direct handshake for one candidate endpoint. Hold each object on the worker,
 /// and select another candidate on failure or timeout.
 pub struct Guest {
@@ -35,6 +43,8 @@ pub struct Guest {
     outbound: Packet,
     step: Step,
     admitted: Option<Authenticated>,
+    control: Option<Box<AwaitControl>>,
+    full: bool,
     until: u64,
     next_send: u64,
     sends: u8,
@@ -61,21 +71,36 @@ impl Guest {
         now_ms: u64,
         entropy: &mut impl Entropy,
     ) -> Result<Self, HandshakeError> {
-        let mut context = Context::fresh(keys.epoch(), nonce(entropy)?);
+        Ok(Self::with_nonce(peer, keys, slot, now_ms, nonce(entropy)?))
+    }
+
+    pub(super) fn for_attempt(
+        peer: SocketAddrV4, keys: &EpochSecret, slot: u8, now: u64, group: JoinGroup,
+        entropy: &mut impl Entropy,
+    ) -> Result<Self, HandshakeError> {
+        let mut route_nonce = nonce(entropy)?;
+        route_nonce[..group.len()].copy_from_slice(&group);
+        Ok(Self::with_nonce(peer, keys, slot, now, route_nonce))
+    }
+
+    fn with_nonce(peer: SocketAddrV4, keys: &EpochSecret, slot: u8, now_ms: u64, value: Nonce) -> Self {
+        let mut context = Context::fresh(keys.epoch(), value);
         context.slot = slot;
-        Ok(Self {
+        Self {
             peer,
             context,
             outbound: context.packet(Message::Hello, &keys.room_tag()),
             step: Step::Challenge,
             admitted: None,
+            control: None,
+            full: false,
             until: now_ms.saturating_add(CONFIRM_MS),
             next_send: now_ms,
             sends: 0,
             sent_any: false,
             confirmation_sent: false,
             alternate_confirmation_allowed: true,
-        })
+        }
     }
 
     pub(super) fn matches_hello(&self, context: Context) -> bool {
@@ -112,7 +137,7 @@ impl Guest {
         if !self.correlated_challenge(peer, frame, keys, now) {
             return Ok(None);
         }
-        let mut direct = Self::for_slot(peer, keys, self.context.slot, now, entropy)?;
+        let mut direct = Self::for_attempt(peer, keys, self.context.slot, now, join_group(self.context.guest), entropy)?;
         direct.sends = self.sends;
         direct.until = self.until;
         direct.alternate_confirmation_allowed = false;
@@ -139,6 +164,8 @@ impl Guest {
             outbound: frame.context.packet(Message::GuestShare, &share),
             step: Step::HostShare(Box::new(state)),
             admitted: None,
+            control: None,
+            full: false,
             until: self.until,
             next_send: now,
             sends: 0,
@@ -221,6 +248,10 @@ impl Guest {
         }
     }
 
+    pub fn full(&self) -> bool {
+        self.full
+    }
+
     pub fn take_admitted(&mut self) -> Option<Authenticated> {
         self.admitted.take()
     }
@@ -278,6 +309,10 @@ impl Guest {
         now_ms: u64,
         entropy: &mut impl Entropy,
     ) -> Result<(), HandshakeError> {
+        if bytes.starts_with(b"EDMC") {
+            self.receive_control(peer, bytes, now_ms);
+            return Ok(());
+        }
         if now_ms >= self.until {
             self.step = Step::Closed;
         }
@@ -315,6 +350,18 @@ impl Guest {
             let output = state
                 .finish(frame.body)
                 .map_err(|_| HandshakeError::InvalidProof)?;
+            if let Some(capacity) = capacity(self.context.host_offer) {
+                self.control = Some(Box::new(AwaitControl {
+                    flight: control::flight_hash(
+                        &self.context.aad(&keys.v3_authentication_id()),
+                        &self.outbound[71..],
+                        frame.body,
+                    ),
+                    capacity,
+                    verified: None,
+                    early: None,
+                }));
+            }
             let outbound = self
                 .context
                 .packet(Message::GuestConfirm, &output.confirmation_mac);
@@ -324,19 +371,57 @@ impl Guest {
             self.next_send = now_ms;
             self.sends = 0;
         } else if let Step::HostConfirm(output) = &self.step {
-            if !self.confirmation_sent || frame.kind != Message::HostConfirm {
+            if !self.confirmation_sent || frame.kind != Message::HostConfirm
+                || self.control.as_ref().is_some_and(|control| control.verified.is_some())
+            {
                 return Ok(());
             }
             if alternate && !std::mem::take(&mut self.alternate_confirmation_allowed) {
                 return Ok(());
             }
             let key = confirm(output, frame.body, keys, self.context);
-            if !alternate || key.is_ok() {
-                self.step = Step::Closed;
+            if let Some(control) = &mut self.control {
+                control.verified = Some(Authenticated { peer, key: key?, grant: None });
+                if let Some((from, bytes)) = control.early.take() {
+                    self.receive_control(from, &bytes, now_ms);
+                }
+            } else {
+                if !alternate || key.is_ok() {
+                    self.step = Step::Closed;
+                }
+                self.admitted = Some(Authenticated { peer, key: key?, grant: None });
             }
-            self.admitted = Some(Authenticated { peer, key: key? });
         }
         Ok(())
+    }
+
+    pub(super) fn receive_control(&mut self, peer: SocketAddrV4, bytes: &[u8], now: u64) {
+        if now >= self.until || self.finished() || !self.confirmation_sent || peer.ip() != self.peer.ip() {
+            return;
+        }
+        let Some(control) = &mut self.control else { return; };
+        let Some(verified) = &control.verified else {
+            // A single early control record can follow the same recovery
+            // flight even when UDP reorders the two datagrams.
+            if control.early.is_none() && bytes.starts_with(b"EDMC\x05") {
+                control.early = bytes.try_into().ok().map(|packet| (peer, packet));
+            }
+            return;
+        };
+        if verified.peer != peer {
+            return;
+        }
+        let Some(decision) = control::open(bytes, verified.session_key(), &control.flight, control.capacity)
+        else { return; };
+        if let Decision::Grant(grant, proof) = decision {
+            let mut authenticated = control.verified.take().expect("verified role");
+            authenticated.grant = Some(Box::new((grant, proof)));
+            self.admitted = Some(authenticated);
+        } else {
+            self.full = true;
+        }
+        self.control = None;
+        self.step = Step::Closed;
     }
 
     fn prepare(&mut self, step: Step, kind: Message, body: &[u8], now_ms: u64) {

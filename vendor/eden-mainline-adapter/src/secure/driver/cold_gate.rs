@@ -306,6 +306,10 @@ impl DatagramSocket for Socket {
         if let Some(frame) = Frame::parse(bytes) {
             wire.sent[self.1][1] += 1;
             wire.private(self.1, to, bytes, frame.kind);
+        } else if bytes.starts_with(b"EDMC") {
+            assert_eq!(bytes.len(), super::super::GRANT_BYTES);
+            wire.sent[self.1][1] += 1;
+            wire.private(self.1, to, bytes, Message::HostConfirm);
         } else {
             wire.sent[self.1][0] += 1;
             wire.krpc(self.1, to, bytes);
@@ -400,7 +404,7 @@ fn network(shape: Shape, issuer_count: u8) -> (Arc<Mutex<Network>>, Vec<SocketAd
     (wire, seeds)
 }
 
-fn row(shape: Shape) -> Sample {
+fn row(shape: Shape, persistent: bool) -> Sample {
     let began = Instant::now();
     mainline::eden_set_test_time(Some(began));
     let _clock = RestoreClock;
@@ -415,21 +419,29 @@ fn row(shape: Shape) -> Sample {
         // Construct this seat's DHT and driver at the same virtual instant.
         // The first tick resets the shared thread clock to host time zero.
         mainline::eden_set_test_time(Some(began + Duration::from_millis(time)));
-        let dht = Rendezvous::with_lan(Socket(wire.clone(), seat), &seeds).unwrap();
+        let socket = Socket(wire.clone(), seat);
+        let (dht, ingress) = if persistent && seat == 0 {
+            let (dht, ingress) = Rendezvous::with_ingress(socket, &seeds, true).unwrap();
+            (dht, Some(ingress))
+        } else {
+            (Rendezvous::with_lan(socket, &seeds).unwrap(), None)
+        };
         let side = if seat == 1 { Side::Guest } else { Side::Host };
         let code = RoomCode::parse([if seat == 2 { b'2' } else { b'1' }; 8]).unwrap();
         let mut clock = WorkerClock::new(time);
         clock.fixed = Some(time);
-        let mut driver =
-            SecureRendezvous::new_timed(dht, side, code, shape.lan(seat), UTC, clock, &mut entropy)
-                .unwrap();
+        let capacity = ingress.is_some().then_some(4);
+        let mut driver = SecureRendezvous::open(
+            dht, (side, capacity), code, shape.lan(seat), UTC, clock, &mut entropy,
+        ).unwrap();
         driver.routing_start(RoutingStart::Cold, &[], UTC).unwrap();
-        driver
+        (driver, ingress)
     };
-    let mut host = start(0, 0);
+    let (mut host, inbound) = start(0, 0);
+    let mut host_reader = Socket(wire.clone(), 0);
     wire.lock().unwrap().shared = host.routes.peer;
-    let mut guest = start(1, JOIN);
-    let mut foreign = (shape == Shape::TwoRooms).then(|| start(2, JOIN));
+    let (mut guest, _) = start(1, JOIN);
+    let mut foreign = (shape == Shape::TwoRooms).then(|| start(2, JOIN).0);
     let mut confirmed = None;
     for now in (0..JOIN + 2_000).step_by(STEP as usize) {
         mainline::eden_set_test_time(Some(began + Duration::from_millis(now)));
@@ -450,6 +462,14 @@ fn row(shape: Shape) -> Sample {
             }
         }
         let utc = UTC + now / 1_000;
+        if let Some(inbound) = &inbound {
+            // The simulated game transport owns the sole socket reader.
+            let mut packet = [0; 2048];
+            for _ in 0..32 {
+                let Some((source, size)) = host_reader.recv_from(&mut packet).unwrap() else { break; };
+                assert_eq!(inbound.ingest(source, &packet[..size]), crate::Ingress::Queued);
+            }
+        }
         host.tick(utc, now, &mut entropy).unwrap();
         if now >= JOIN {
             if let Some(driver) = &mut foreign {
@@ -474,9 +494,53 @@ fn row(shape: Shape) -> Sample {
         private(1)
     };
     let guest = guest.take_handoff().unwrap().authenticated;
-    let host = host.take_handoff().unwrap().authenticated;
-    assert_eq!(host.peer, remote);
-    assert!(host.session_key() == guest.session_key());
+    if persistent {
+        assert!(host.take_handoff().is_none());
+        let attach = host.next_attachment().unwrap();
+        assert_eq!(attach.peer, remote);
+        assert!(host.next_attachment().is_none());
+        assert_eq!(guest.grant().unwrap().capacity, 4);
+        let challenge = [1; 16];
+        let join = [0, 0, 0, 1, b'A', 0, 0, 0, 0, 0, 0, 0, 4];
+        let proof = guest.attach_proof(&challenge, &join).unwrap();
+        let now = JOIN + u64::from(confirmed_ms);
+        assert!(host.verify_attach(attach.seat, attach.peer, now, &challenge, &join, &proof));
+        assert!(host.attached(attach.seat, now));
+        assert!(!host.verify_attach(attach.seat, attach.peer, now, &challenge, &join, &proof));
+        assert_eq!(host.occupancy(now).unwrap().members, 2);
+        assert_eq!(host.availability(now), crate::secure::Availability::Open);
+        if shape == Shape::SameNetwork {
+            let other_code = RoomCode::parse([b'4'; 8]).unwrap();
+            assert!(host.host_keys(other_code, host.current.epoch()).unwrap().is_none());
+            let in_flight = host.take_host_derivation().unwrap();
+            let paused = host.pause_admission(now).unwrap();
+            inbound.as_ref().unwrap().clear();
+            assert!(host.workspace.is_none());
+            assert_eq!(host.availability(now), crate::secure::Availability::Paused);
+            assert!(matches!(host.code_display(), CodeDisplay::Inactive));
+            assert!(host.seat_live(attach.seat, now));
+            assert!(!host.complete_host_derivation(in_flight.run()).unwrap());
+            assert!(host.resume_admission(paused, Workspace::allocate().unwrap(), now));
+
+            let later = now + 600_000;
+            assert_eq!(host.availability(later), crate::secure::Availability::Expired);
+            assert!(host.seat_live(attach.seat, later));
+            let later_utc = UTC + later / 1_000;
+            let reopen = host.begin_reopen(later_utc, later, &mut entropy).unwrap().unwrap();
+            let superseded = host.pause_admission(later).unwrap();
+            assert_ne!(paused, superseded);
+            assert!(!host.finish_reopen(reopen.run(), later_utc, later, &mut entropy).unwrap());
+            let reopen = host.begin_reopen(later_utc, later, &mut entropy).unwrap().unwrap();
+            assert!(host.finish_reopen(reopen.run(), later_utc, later, &mut entropy).unwrap());
+            assert_eq!(host.occupancy(later).unwrap().members, 2);
+            assert!(host.release(attach.seat));
+            assert_eq!(host.occupancy(later).unwrap().members, 1);
+        }
+    } else {
+        let once = host.take_handoff().unwrap().authenticated;
+        assert_eq!(once.peer, remote);
+        assert!(once.session_key() == guest.session_key());
+    }
     let network = wire.lock().unwrap();
     assert_eq!(network.foreign_challenges, 0);
     if shape == Shape::TwoRooms {
@@ -519,7 +583,7 @@ fn cold_join_time_and_traffic_stay_within_the_recorded_ceilings() {
         let mut columns = baseline.next().unwrap().split_whitespace();
         assert_eq!(columns.next(), Some(label));
         let expected: Vec<u32> = columns.map(|number| number.parse().unwrap()).collect();
-        let actual = row(shape).fields();
+        let actual = row(shape, false).fields();
         eprintln!("{label} {actual:?}");
         assert_eq!(expected.len(), actual.len());
         assert!(
@@ -531,6 +595,18 @@ fn cold_join_time_and_traffic_stay_within_the_recorded_ceilings() {
         );
     }
     assert!(baseline.next().is_none());
+}
+
+#[test]
+fn persistent_shared_socket_confirms_and_attaches_in_cold_lan_and_wan_shapes() {
+    for (shape, limit_ms) in [(Shape::SameNetwork, 500), (Shape::WanLanOff, 2000),
+        (Shape::WanLanOn, 2000), (Shape::TwoAddressGuest, 500)] {
+        let old = row(shape, false);
+        let multi = row(shape, true);
+        eprintln!("{shape:?}: prior {:?}; persistent {:?}", old.fields(), multi.fields());
+        assert!(multi.confirmed_ms <= limit_ms);
+        assert!(multi.confirmed_ms <= old.confirmed_ms + 2 * STEP as u32);
+    }
 }
 
 #[path = "cold_gate/degraded_cache.rs"]

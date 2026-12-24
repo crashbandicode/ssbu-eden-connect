@@ -13,7 +13,7 @@ use tracing::{debug, trace, warn};
 
 use super::config::Config;
 #[cfg(feature = "eden")]
-use super::eden::{discovery_shape, outbound_room_shape, room_packet_shape, DatagramSocket, EdenPacket, EdenReply};
+use super::eden::{discovery_shape, outbound_room_shape, room_packet_shape, room_update_shape, DatagramSocket, EdenPacket, EdenReply};
 
 const VERSION: [u8; 4] = [82, 83, 0, 5]; // "RS" version 05
 const MTU: usize = 2048;
@@ -96,14 +96,16 @@ impl Transport {
         }
     }
 
-    fn recv_from(&mut self, bytes: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+    fn recv_from(&mut self, bytes: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
         match self {
-            Self::Native(socket) => socket.recv_from(bytes),
+            Self::Native(socket) => socket.recv_from(bytes).map(Some),
             #[cfg(feature = "eden")]
-            Self::Caller(socket) => match socket.recv_from(bytes)? {
-                Some((from, count)) if count <= bytes.len() => Ok((count, from.into())),
-                Some(_) => Err(ErrorKind::InvalidData.into()),
-                None => Err(ErrorKind::WouldBlock.into()),
+            Self::Caller(socket) => match socket.read_datagram(bytes)? {
+                crate::DatagramRead::Packet(from, count) if count <= bytes.len() => {
+                    Ok(Some((count, from.into())))
+                }
+                crate::DatagramRead::Packet(..) | crate::DatagramRead::Discarded => Ok(None),
+                crate::DatagramRead::Empty => Err(ErrorKind::WouldBlock.into()),
             },
         }
     }
@@ -348,7 +350,10 @@ impl KrpcSocket {
         let offline = self.local_addr.ip().is_loopback();
         let discovery = discovery_shape(bytes);
         let limited_broadcast = discovery && self.eden_lan && !offline && to.ip().is_broadcast() && to.port() != 0;
-        if !outbound_room_shape(bytes) || !(limited_broadcast || eden_destination(to, offline, self.eden_lan)) {
+        let unicast_update = room_update_shape(bytes) && !to.ip().is_broadcast();
+        if !(outbound_room_shape(bytes) || unicast_update)
+            || !(limited_broadcast || eden_destination(to, offline, self.eden_lan))
+        {
             return Err(std::io::Error::from(ErrorKind::InvalidInput));
         }
         self.socket.send_to(bytes, to)
@@ -393,7 +398,7 @@ impl KrpcSocket {
         }
 
         match self.socket.recv_from(&mut buf) {
-            Ok((amt, SocketAddr::V4(from))) => {
+            Ok(Some((amt, SocketAddr::V4(from)))) => {
                 let bytes = &buf[..amt];
                 #[cfg(feature = "eden")]
                 {
@@ -461,11 +466,12 @@ impl KrpcSocket {
                     }
                 }
             }
-            Ok((_, SocketAddr::V6(_))) => {
-                trace!(
-                    context = "socket_validation",
-                    message = "Received IPv6 packet"
-                );
+            Ok(_) => {
+                // A filtered or unsupported packet still used one receive turn.
+                #[cfg(feature = "eden")]
+                {
+                    self.received_datagram = true;
+                }
             }
             Err(error) => match error.kind() {
                 ErrorKind::WouldBlock => {}

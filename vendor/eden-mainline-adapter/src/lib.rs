@@ -2,6 +2,7 @@
 
 #[cfg(not(target_os = "switch"))]
 mod ffi;
+mod ingress;
 mod room;
 pub mod secure;
 #[cfg(not(target_os = "switch"))]
@@ -9,7 +10,8 @@ mod secure_ffi;
 
 #[cfg(not(target_os = "switch"))]
 pub use ffi::*;
-pub use mainline::DatagramSocket;
+pub use ingress::{Ingress, IngressQueue};
+pub use mainline::{DatagramRead, DatagramSocket};
 pub use room::{Event as RendezvousEvent, PublicationStats};
 
 use std::io;
@@ -53,6 +55,18 @@ impl Rendezvous {
         seeds: &[SocketAddrV4],
     ) -> io::Result<Self> {
         Self::open(socket, seeds, true)
+    }
+
+    /// Start on the caller's send transport. Only the returned ingress
+    /// queue supplies packets to the room.
+    pub fn with_ingress(
+        socket: impl DatagramSocket + 'static,
+        seeds: &[SocketAddrV4],
+        lan: bool,
+    ) -> io::Result<(Self, IngressQueue)> {
+        let ingress = IngressQueue::new()?;
+        let transport = ingress::PushSocket { socket, ingress: ingress.clone() };
+        Ok((Self::open(transport, seeds, lan)?, ingress))
     }
 
     fn open(

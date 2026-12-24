@@ -58,7 +58,7 @@ fn fill_random(bytes: &mut [u8]) {
 }
 
 #[cfg(feature = "eden")]
-pub use rpc::eden::DatagramSocket;
+pub use rpc::eden::{is_krpc_datagram, DatagramRead, DatagramSocket};
 
 // Use the native monotonic clock outside scripted test scopes.
 #[doc(hidden)]

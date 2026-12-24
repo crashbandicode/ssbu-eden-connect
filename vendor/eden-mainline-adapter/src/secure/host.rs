@@ -4,8 +4,10 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::admission::{Admission, Availability, CONFIRM_MS, PENDING_LIMIT};
+use super::control::{self, AttachProof, Grant, GRANT_BYTES};
 use super::crypto::{confirm, cookie, nonce, start_host, Entropy, HandshakeError};
 use super::keys::EpochSecret;
+use super::seats::{SeatCounts, SeatId, Seats};
 use super::wire::{Context, Frame, Message, Packet, CAPABILITIES};
 
 const COOKIE_SLOT_MS: u64 = 5_000;
@@ -17,6 +19,7 @@ const HELLO_BURST: u64 = HELLO_INTERVAL_MS * 32;
 struct Attempt {
     id: Identity,
     serial: u64,
+    seat: Option<SeatId>,
     guest_share: [u8; 65],
     response: Packet,
     duplicate_replies: u8,
@@ -42,15 +45,36 @@ struct Completion {
     id: Identity,
     replay: ConfirmationReplay,
     key: Option<Zeroizing<[u8; 32]>>,
+    seat: Option<SeatId>,
+    decision: Option<[u8; GRANT_BYTES]>,
+    attach: Option<AttachProof>,
+    proof_used: bool,
+}
+
+/// A verified route allowed to complete an application Join.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attachment {
+    pub seat: SeatId,
+    pub peer: SocketAddrV4,
+    pub until_ms: u64,
 }
 
 /// The authenticated endpoint and one-use application session key.
 pub struct Authenticated {
     pub peer: SocketAddrV4,
     pub(crate) key: Zeroizing<[u8; 32]>,
+    pub(crate) grant: Option<Box<(Grant, AttachProof)>>,
 }
 
 impl Authenticated {
+    pub fn grant(&self) -> Option<&Grant> {
+        self.grant.as_ref().map(|grant| &grant.0)
+    }
+
+    pub fn attach_proof(&self, challenge: &[u8; 16], join_fields: &[u8]) -> Option<[u8; 32]> {
+        self.grant.as_ref()?.1.sign(challenge, join_fields)
+    }
+
     pub fn session_key(&self) -> &[u8; 32] {
         &self.key
     }
@@ -91,7 +115,10 @@ pub struct Host {
     admission: Admission,
     pending: Vec<Attempt>,
     seen: Vec<(Identity, u64)>,
-    completed: Option<Box<Completion>>,
+    completed: Vec<Completion>,
+    seats: Option<Seats>,
+    room_id: [u8; 16],
+    roster_generation: u64,
     monotonic_ms: u64,
     hello_credit: u64,
 }
@@ -99,6 +126,18 @@ pub struct Host {
 impl Host {
     #[inline(never)]
     pub fn new(now_ms: u64, entropy: &mut impl Entropy) -> io::Result<Self> {
+        Self::open(now_ms, entropy, None)
+    }
+
+    /// Retain authentication state and existing membership across successive
+    /// joins. Capacity includes the creator.
+    #[inline(never)]
+    pub fn with_capacity(now_ms: u64, entropy: &mut impl Entropy, capacity: u8) -> io::Result<Self> {
+        Self::open(now_ms, entropy, Some(Seats::new(capacity)?))
+    }
+
+    #[inline(never)]
+    fn open(now_ms: u64, entropy: &mut impl Entropy, seats: Option<Seats>) -> io::Result<Self> {
         let mut cookie_key = Zeroizing::new([0; 32]);
         entropy.fill(&mut cookie_key[..])?;
         let mut pending = Vec::new();
@@ -108,12 +147,25 @@ impl Host {
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
         seen.try_reserve_exact(REPLAY_LIMIT)
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let mut completed = Vec::new();
+        let replay_capacity = seats.as_ref().map_or(1, |_| REPLAY_LIMIT);
+        completed.try_reserve_exact(replay_capacity).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        let mut room_id = [0u8; 16];
+        if seats.is_some() {
+            entropy.fill(&mut room_id)?;
+            if room_id == [0; 16] {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
         Ok(Self {
             cookie_key,
             admission: Admission::new(now_ms)?,
             pending,
             seen,
-            completed: None,
+            completed,
+            seats,
+            room_id,
+            roster_generation: 0,
             monotonic_ms: now_ms,
             hello_credit: HELLO_BURST,
         })
@@ -132,14 +184,22 @@ impl Host {
             self.pending.clear();
             self.seen.clear();
         }
-        if self
-            .completed
-            .as_ref()
-            .is_some_and(|done| now_ms >= done.replay.until_ms)
+        if self.seats.is_none()
+            && self.completed.first().is_some_and(|done| now_ms >= done.replay.until_ms)
         {
             // No final datagram ever made it onto the wire.
             self.close();
             return Availability::Closed;
+        }
+        self.completed.retain(|done| now_ms < done.replay.until_ms);
+        if let Some(seats) = &mut self.seats {
+            seats.expire(now_ms);
+            if state != Availability::Open {
+                seats.cancel_provisional();
+            }
+            if state == Availability::Open && seats.full() {
+                return Availability::Full;
+            }
         }
         if state == Availability::Expired {
             self.cookie_key.zeroize();
@@ -147,8 +207,18 @@ impl Host {
         state
     }
 
+    pub(super) fn take_hello_credit(&mut self, now: u64) -> bool {
+        if !matches!(self.tick(now), Availability::Open | Availability::Full)
+            || self.hello_credit < HELLO_INTERVAL_MS
+        {
+            return false;
+        }
+        self.hello_credit -= HELLO_INTERVAL_MS;
+        true
+    }
+
     pub(super) fn final_send_pending(&self) -> bool {
-        self.completed.is_some()
+        self.completed.iter().any(|done| done.key.is_some())
     }
 
     pub(super) fn exchange_deadline(&self) -> Option<u64> {
@@ -156,7 +226,16 @@ impl Host {
     }
 
     pub(super) fn retire_generation(&mut self, serial: u64) {
-        self.pending.retain(|attempt| attempt.serial != serial);
+        let seats = &mut self.seats;
+        self.pending.retain(|attempt| {
+            if attempt.serial != serial {
+                return true;
+            }
+            if let (Some(seats), Some(seat)) = (seats.as_mut(), attempt.seat) {
+                seats.release(seat);
+            }
+            false
+        });
     }
 
     pub fn local_activity(&mut self, now_ms: u64) {
@@ -168,7 +247,10 @@ impl Host {
         self.admission.close();
         self.pending.clear();
         self.seen.clear();
-        self.completed = None;
+        self.completed.clear();
+        if let Some(seats) = &mut self.seats {
+            seats.cancel_provisional();
+        }
         self.cookie_key.zeroize();
     }
 
@@ -220,17 +302,21 @@ impl Host {
     ) -> Result<Option<Packet>, HandshakeError> {
         let phase = self.tick(now_ms);
         let now = self.monotonic_ms;
-        if phase == Availability::Full {
-            return Ok(self
-                .completed
-                .as_mut()
-                .and_then(|done| done.replay.reply(source, bytes, now))
-                .copied());
+        if let Some(reply) = self.completed.iter_mut()
+            .find_map(|done| done.replay.reply(source, bytes, now).copied())
+        {
+            return Ok(Some(reply));
+        }
+        if phase == Availability::Full && self.seats.is_none() {
+            return Ok(None);
         }
         let Some(frame) = Frame::parse(bytes) else {
             return Ok(None);
         };
-        if phase != Availability::Open {
+        if !matches!(phase, Availability::Open | Availability::Full) {
+            return Ok(None);
+        }
+        if phase == Availability::Full && self.admission.tick(now) != Availability::Open {
             return Ok(None);
         }
         for invite in &mut invites {
@@ -253,20 +339,20 @@ impl Host {
                 else {
                     return Ok(None);
                 };
-                if self.hello_credit < HELLO_INTERVAL_MS {
+                if !self.take_hello_credit(now) {
                     return Ok(None);
                 }
-                self.hello_credit -= HELLO_INTERVAL_MS;
                 let mut context = frame.context;
                 context.host = nonce(entropy)?;
-                context.host_offer = CAPABILITIES;
+                let capacity = self.seats.as_ref().map_or(0, |seats| seats.counts().capacity);
+                context.host_offer = CAPABILITIES | (u32::from(capacity) << 16);
                 context.cookie = cookie(
                     &self.cookie_key, source, context, invite.serial, now / COOKIE_SLOT_MS,
                 );
                 Ok(Some(context.packet(Message::Challenge, &invite.keys.room_tag())))
             }
             Message::GuestShare => self.share(id, frame.body, invites, now, entropy),
-            Message::GuestConfirm => self.finish(id, frame.body, invites, now, clock),
+            Message::GuestConfirm => self.finish(id, frame.body, invites, now, entropy, clock),
             _ => Ok(None),
         }
     }
@@ -312,17 +398,24 @@ impl Host {
             id,
             cookie_slot.saturating_add(2).saturating_mul(COOKIE_SLOT_MS),
         ));
-        let (host_share, output) = start_host(invite.keys, id.context, guest_share, entropy)?;
+        let deadline = now.saturating_add(CONFIRM_MS).min(invite.until);
+        let seat = self.seats.as_mut().and_then(|seats| seats.reserve(deadline, now));
+        let result = start_host(invite.keys, id.context, guest_share, entropy);
+        if result.is_err() {
+            self.release_reservation(seat);
+        }
+        let (host_share, output) = result?;
         let response = id.context.packet(Message::HostShare, &host_share);
         self.pending.push(Attempt {
             id,
             serial: invite.serial,
+            seat,
             guest_share: guest_share.try_into().expect("fixed share length"),
             response,
             duplicate_replies: 5,
             alternate_confirmation_checked: false,
             output,
-            deadline: now.saturating_add(CONFIRM_MS).min(invite.until),
+            deadline,
         });
         Ok(Some(response))
     }
@@ -333,6 +426,7 @@ impl Host {
         confirmation: &[u8],
         invites: [Option<Invite<'_>>; 2],
         now: u64,
+        entropy: &mut impl Entropy,
         clock: impl FnOnce() -> u64,
     ) -> Result<Option<Packet>, HandshakeError> {
         let Some(index) = self.pending.iter().position(|row| {
@@ -352,6 +446,9 @@ impl Host {
             return Err(HandshakeError::InvalidProof);
         }
         let pending = self.pending.swap_remove(index);
+        if key.is_err() {
+            self.release_reservation(pending.seat);
+        }
         let key = key?;
         let response = id
             .context
@@ -359,24 +456,81 @@ impl Host {
         // Recheck the selected invite and room after confirmation work.
         self.tick(now.max(clock()));
         let now = self.monotonic_ms;
-        if now >= pending.deadline || now >= invite.until || !self.admission.fill(now) {
+        let until_ms = now.saturating_add(CONFIRM_MS);
+        if now >= pending.deadline || now >= invite.until
+            || self.admission.tick(now) != Availability::Open
+        {
+            self.release_reservation(pending.seat);
             return Ok(None);
         }
-        self.pending.clear();
-        self.seen.clear();
-        self.cookie_key.zeroize();
+        let mut decision = None;
+        let mut attach = None;
+        if let Some(seats) = &mut self.seats {
+            let attempt_group = super::wire::join_group(id.context.guest);
+            if self.completed.len() == REPLAY_LIMIT || seats.has_confirmed_attempt(attempt_group) {
+                self.release_reservation(pending.seat);
+                return Ok(None);
+            }
+            let mut member = [0; 16];
+            if let Some(seat) = pending.seat {
+                let next_id = nonce(entropy);
+                if !matches!(&next_id, Ok(id) if id != &[0; 16]) {
+                    seats.release(seat);
+                    return Err(next_id.err().unwrap_or(HandshakeError::InvalidProof));
+                }
+                member = next_id.expect("checked entropy");
+                if !seats.attaching(seat, id.source, id.context.guest, until_ms, now) {
+                    seats.release(seat);
+                    return Ok(None);
+                }
+                self.pending.retain(|attempt| {
+                    if super::wire::join_group(attempt.id.context.guest) != attempt_group {
+                        return true;
+                    }
+                    if let Some(sibling) = attempt.seat {
+                        seats.release(sibling);
+                    }
+                    false
+                });
+            }
+            let flight = control::flight_hash(
+                &id.context.aad(&invite.keys.v3_authentication_id()),
+                &pending.guest_share,
+                &pending.response[71..],
+            );
+            let (wire, credential) = control::seal(Grant {
+                room: self.room_id,
+                member,
+                coordinator_generation: 1,
+                roster_generation: self.roster_generation,
+                capacity: seats.counts().capacity,
+            }, &key, &flight);
+            decision = Some(wire);
+            attach = credential;
+        } else {
+            if !self.admission.fill(now) {
+                return Ok(None);
+            }
+            self.pending.clear();
+            self.seen.clear();
+            self.cookie_key.zeroize();
+        }
         let replay = ConfirmationReplay {
             peer: id.source,
             request: id.context.packet(Message::GuestConfirm, confirmation),
             response,
-            until_ms: now.saturating_add(CONFIRM_MS),
+            until_ms,
             remaining: 8,
         };
-        self.completed = Some(Box::new(Completion {
+        self.completed.push(Completion {
             id,
             replay,
             key: Some(key),
-        }));
+            seat: pending.seat,
+            decision,
+            attach,
+            proof_used: false,
+        });
         Ok(Some(response))
     }
 
@@ -389,15 +543,132 @@ impl Host {
         now_ms: u64,
     ) -> Option<(Authenticated, ConfirmationReplay)> {
         self.tick(now_ms);
-        let done = self.completed.as_ref()?;
+        if self.seats.is_some() {
+            return None;
+        }
+        let done = self.completed.first()?;
         if peer != done.id.source || *sent != done.replay.response {
             return None;
         }
-        let mut done = self.completed.take()?;
+        let mut done = self.completed.swap_remove(0);
         let authenticated = Authenticated {
             peer,
             key: done.key.take()?,
+            grant: None,
         };
         Some((authenticated, done.replay))
+    }
+
+    fn release_reservation(&mut self, seat: Option<SeatId>) {
+        if let (Some(seat), Some(seats)) = (seat, self.seats.as_mut()) {
+            seats.release(seat);
+        }
+    }
+
+    /// Return a verified seat once. Its confirmation replay stays with the
+    /// live host; the transport must commit the seat before its deadline.
+    pub fn take_confirmed_seat(&mut self, peer: SocketAddrV4, reply: &Packet)
+        -> Option<(SeatId, Authenticated)>
+    {
+        let done = self.completed.iter_mut()
+            .find(|done| done.id.source == peer && done.replay.response == *reply)?;
+        let seat = done.seat?;
+        let key = done.key.take()?;
+        Some((seat, Authenticated { peer, key, grant: None }))
+    }
+
+    pub fn control_reply(&self, peer: SocketAddrV4, sent: &Packet) -> Option<&[u8; GRANT_BYTES]> {
+        self.completed.iter().find(|done| done.id.source == peer && done.replay.response == *sent)?
+            .decision.as_ref()
+    }
+
+    pub fn verify_attach(
+        &mut self, seat: SeatId, peer: SocketAddrV4, now: u64, challenge: &[u8; 16],
+        join_fields: &[u8], proof: &[u8; 32],
+    ) -> bool {
+        self.tick(now);
+        let Some(done) = self.completed.iter_mut()
+            .find(|done| done.seat == Some(seat) && done.id.source == peer)
+        else { return false; };
+        if !done.attach.as_ref().is_some_and(|credential| credential.check(challenge, join_fields, proof)) {
+            return false;
+        }
+        done.attach = None;
+        done.proof_used = true;
+        true
+    }
+
+    pub fn next_attachment(&mut self) -> Option<Attachment> {
+        let done = self.completed.iter_mut().find(|done| done.seat.is_some() && done.key.is_some())?;
+        done.key.take();
+        Some(Attachment { seat: done.seat?, peer: done.id.source, until_ms: done.replay.until_ms })
+    }
+
+    pub(super) fn has_members(&self) -> bool {
+        self.seats.as_ref().is_some_and(|seats| seats.counts().members > 1)
+    }
+
+    pub(super) fn reopen(&mut self, now: u64, entropy: &mut impl Entropy) -> io::Result<bool> {
+        if !self.persistent() || self.tick(now) != Availability::Expired {
+            return Ok(false);
+        }
+        let mut key = Zeroizing::new([0; 32]);
+        entropy.fill(&mut key[..])?;
+        if !self.admission.reopen(now) {
+            return Ok(false);
+        }
+        self.cookie_key = key;
+        Ok(true)
+    }
+
+    pub(super) fn pause(&mut self, now: u64) {
+        self.tick(now);
+        self.pending.clear();
+        self.completed.clear();
+        if let Some(seats) = &mut self.seats {
+            seats.cancel_provisional();
+        }
+    }
+
+    pub(super) fn room_id(&self) -> [u8; 16] {
+        self.room_id
+    }
+
+    pub(super) fn persistent(&self) -> bool {
+        self.seats.is_some()
+    }
+
+    pub fn seat_live(&mut self, seat: SeatId, now: u64) -> bool {
+        self.tick(now);
+        self.seats.as_ref().is_some_and(|seats| seats.contains(seat))
+    }
+
+    pub fn occupancy(&mut self, now: u64) -> Option<SeatCounts> {
+        self.tick(now);
+        self.seats.as_ref().map(Seats::counts)
+    }
+
+    pub fn commit_seat(&mut self, seat: SeatId, now: u64) -> bool {
+        self.tick(now);
+        if !self.completed.iter().any(|done| done.seat == Some(seat) && done.proof_used) {
+            return false;
+        }
+        if self.seats.as_mut().is_some_and(|seats| seats.admit(seat, self.monotonic_ms)) {
+            self.roster_generation = self.roster_generation.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    pub fn release_seat(&mut self, seat: SeatId) -> bool {
+        let Some(seats) = &mut self.seats else { return false; };
+        self.pending.retain(|attempt| attempt.seat != Some(seat));
+        self.completed.retain(|done| done.seat != Some(seat));
+        let active = seats.active(seat);
+        let released = seats.release(seat);
+        if active && released {
+            self.roster_generation = self.roster_generation.saturating_add(1);
+        }
+        released
     }
 }

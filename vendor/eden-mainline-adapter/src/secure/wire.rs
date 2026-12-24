@@ -3,13 +3,23 @@ pub const PACKET_LEN: usize = mainline::EDEN_V3_PACKET_LEN;
 pub type Packet = [u8; PACKET_LEN];
 pub(super) type Nonce = [u8; 16];
 pub(super) type Cookie = [u8; 16];
+pub(super) type JoinGroup = [u8; 8];
+
+pub(super) fn join_group(nonce: Nonce) -> JoinGroup {
+    nonce[..8].try_into().expect("fixed nonce")
+}
 
 pub(super) type RoomTag = [u8; 16];
 
-pub(super) const MAGIC: &[u8; 5] = b"EDP3\x04";
-// Revision four changes routing controls only. Keep the v3 PAKE transcript.
-const AUTH_DOMAIN: &[u8; 5] = b"EDP3\x03";
-pub(super) const CAPABILITIES: u32 = 0;
+pub(super) const MAGIC: &[u8; 5] = b"EDP3\x05";
+// Bind the wire revision and both offers into the authenticated transcript.
+const AUTH_DOMAIN: &[u8; 5] = MAGIC;
+pub(super) const CAPABILITIES: u32 = 1 << 8;
+
+pub(super) fn capacity(offer: u32) -> Option<u8> {
+    let count = ((offer >> 16) & 15) as u8;
+    (offer & 0xfff0_ff00 == CAPABILITIES && (2..=8).contains(&count)).then_some(count)
+}
 const BODY: usize = 71;
 pub(super) const CURRENT: u8 = 0;
 pub(super) const PREVIOUS: u8 = 1;
@@ -55,12 +65,14 @@ impl Context {
         out[..5].copy_from_slice(MAGIC);
         out[5] = kind as u8;
         out[6..14].copy_from_slice(&self.epoch.to_be_bytes());
-        out[14..30].copy_from_slice(&self.guest);
-        out[30..46].copy_from_slice(&self.host);
-        out[46..62].copy_from_slice(&self.cookie);
-        out[62] = self.slot;
-        out[63..67].copy_from_slice(&self.guest_offer.to_be_bytes());
-        out[67..BODY].copy_from_slice(&self.host_offer.to_be_bytes());
+        if kind != Message::Ready {
+            out[14..30].copy_from_slice(&self.guest);
+            out[30..46].copy_from_slice(&self.host);
+            out[46..62].copy_from_slice(&self.cookie);
+            out[62] = self.slot;
+            out[63..67].copy_from_slice(&self.guest_offer.to_be_bytes());
+            out[67..BODY].copy_from_slice(&self.host_offer.to_be_bytes());
+        }
         out[BODY..BODY + body.len()].copy_from_slice(body);
         out
     }
@@ -82,22 +94,22 @@ impl Context {
 
 #[cfg(test)]
 #[test]
-fn revision_four_context_has_canonical_layout() {
+fn revision_five_context_has_canonical_layout() {
     let mut context = Context::fresh(3, [9; 16]);
     context.slot = PREVIOUS;
-    context.guest_offer = 0x0000_0200; // Unrecognized offer remains in the transcript.
+    context.guest_offer = CAPABILITIES | 2; // Optional bits remain in the transcript.
     let tag = [8; 16];
     let hello = context.packet(Message::Hello, &tag);
-    assert_eq!(&hello[..6], b"EDP3\x04\x01");
+    assert_eq!(&hello[..6], b"EDP3\x05\x01");
     assert_eq!(&hello[71..87], &tag);
-    assert_eq!(&hello[62..71], &[1, 0, 0, 2, 0, 0, 0, 0, 0]);
+    assert_eq!(&hello[62..71], &[1, 0, 0, 1, 2, 0, 0, 0, 0]);
     assert!(Frame::parse(&hello).is_some());
     let mut padded = hello;
     padded[135] = 1;
     assert!(Frame::parse(&padded).is_none());
     let aad = context.aad(&[10; 20]);
     padded = hello;
-    padded[64] ^= 8;
+    padded[66] ^= 8;
     let tampered = Frame::parse(&padded).unwrap().context;
     assert_ne!(aad, tampered.aad(&[10; 20]));
     let mut ready = Context::fresh(3, [0; 16]).packet(Message::Ready, &tag);
@@ -114,7 +126,20 @@ pub(super) struct Frame<'a> {
 
 impl<'a> Frame<'a> {
     pub fn parse(input: &'a [u8]) -> Option<Self> {
-        if input.len() != PACKET_LEN || input[..5] != *MAGIC {
+        Self::parse_revision(input, MAGIC[4], CAPABILITIES)
+    }
+
+    // Only the previous released secure format can plausibly share this
+    // invitation's discovery records. These frames are never authenticated.
+    pub fn previous_hint(input: &'a [u8]) -> Option<Self> {
+        let frame = Self::parse_revision(input, 4, 0)?;
+        matches!(frame.kind, Message::Hello | Message::Ready).then_some(frame)
+    }
+
+    fn parse_revision(input: &'a [u8], revision: u8, required: u32) -> Option<Self> {
+        if input.len() != PACKET_LEN || !input.starts_with(b"EDP3")
+            || input[4] != revision
+        {
             return None;
         }
         let (kind, body_len) = match input[5] {
@@ -127,7 +152,9 @@ impl<'a> Frame<'a> {
             7 => (Message::Ready, 16),
             _ => return None,
         };
+        let guest_offer = u32::from_be_bytes(input[63..67].try_into().ok()?);
         if input[62] > PREVIOUS
+            || (kind != Message::Ready && guest_offer & 0xffff_ff00 != required)
             || input[BODY + body_len..].iter().any(|&byte| byte != 0)
             || (body_len == 65 && input[BODY] != 4)
             || (kind == Message::Hello
@@ -151,4 +178,14 @@ impl<'a> Frame<'a> {
             body: &input[BODY..BODY + body_len],
         })
     }
+}
+
+/// A previous released guest classifies this stateless marker as an update
+/// hint before attempting authentication. It has no usable cookie or body.
+pub(super) fn previous_update(hello: &Frame<'_>) -> Packet {
+    let mut packet = [0; PACKET_LEN];
+    packet[..6].copy_from_slice(b"EDP3\x03\x02");
+    packet[6..14].copy_from_slice(&hello.context.epoch.to_be_bytes());
+    packet[14..30].copy_from_slice(&hello.context.guest);
+    packet
 }

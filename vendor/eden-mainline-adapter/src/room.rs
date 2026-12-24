@@ -9,6 +9,7 @@ const MAX_TARGETS: usize = 16;
 const MAX_CANDIDATES: usize = 64;
 const MAX_EVENTS: usize = 64;
 const MAX_RAW_EVENTS: usize = 8;
+const RX_DATAGRAMS_PER_TICK: usize = 32;
 const ADVISORY_SLOTS: usize = 2;
 // One GetPeers reply can produce OBSERVED, PEERS and TOKEN.
 const EVENTS_PER_DATAGRAM: usize = 3;
@@ -216,6 +217,7 @@ pub struct Room {
     sequence: u64,
     lan: bool,
     prefer_peer_issuers: bool,
+    publication_enabled: bool,
     own_mapping: Option<(SocketAddrV4, Instant)>,
 }
 
@@ -249,6 +251,7 @@ impl Room {
             fast_remaining: FAST_QUERIES_PER_SESSION,
             credit: CAPACITY, sequence: 0, lan,
             prefer_peer_issuers: false,
+            publication_enabled: true,
             own_mapping: None,
         }
     }
@@ -678,7 +681,7 @@ impl Room {
 
     pub fn tick(&mut self) {
         let raw_full = self.events.iter().filter(|entry| entry.kind == RAW).count() >= MAX_RAW_EVENTS;
-        for _ in 0..32 {
+        for _ in 0..RX_DATAGRAMS_PER_TICK {
             // Reserve room before reading: a consumed reply may not be repeated.
             // Publication also needs space for up to two coalesced advisory events.
             if raw_full || self.events.len() > MAX_EVENTS - ADVISORY_SLOTS - EVENTS_PER_DATAGRAM {
@@ -1157,7 +1160,14 @@ impl Room {
         self.dispatch_publication_turn(false);
     }
 
+    pub(crate) fn set_publication_enabled(&mut self, enabled: bool) {
+        self.publication_enabled = enabled;
+    }
+
     fn dispatch_publication_turn(&mut self, ready_peer_writes_only: bool) {
+        if !self.publication_enabled {
+            return;
+        }
         let now = mainline::eden_now();
         self.credit = (self.credit + now.duration_since(self.last_credit)).min(CAPACITY);
         self.last_credit = now;
@@ -1536,6 +1546,49 @@ mod tests {
                 buffer[..bytes.len()].copy_from_slice(&bytes);
                 (from, bytes.len())
             }))
+        }
+    }
+
+    #[derive(Debug)]
+    struct FilteringSocket(BufferedSocket, usize);
+
+    impl mainline::DatagramSocket for FilteringSocket {
+        fn local_addr(&self) -> io::Result<SocketAddrV4> {
+            self.0.local_addr()
+        }
+
+        fn send_to(&mut self, bytes: &[u8], to: SocketAddrV4) -> io::Result<()> {
+            self.0.send_to(bytes, to)
+        }
+
+        fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+            self.0.recv_from(buf)
+        }
+
+        fn read_datagram(&mut self, buf: &mut [u8]) -> io::Result<crate::DatagramRead> {
+            if self.1 != 0 {
+                self.1 -= 1;
+                return Ok(crate::DatagramRead::Discarded);
+            }
+            self.0.read_datagram(buf)
+        }
+    }
+
+    #[test]
+    fn discarded_packets_do_not_end_a_tick_or_bypass_its_receive_budget() {
+        for discarded in [1, RX_DATAGRAMS_PER_TICK] {
+            let queue = DatagramQueue::default();
+            let socket = FilteringSocket(BufferedSocket(queue.clone()), discarded);
+            let mut room = Room::with_datagram(socket, &[], true).unwrap();
+            queue.lock().unwrap().push_back((room.bound(), raw_frame(1)));
+            room.tick();
+            if discarded == RX_DATAGRAMS_PER_TICK {
+                assert!(room.events.is_empty());
+                assert_eq!(queue.lock().unwrap().len(), 1);
+                room.tick();
+            }
+            assert_eq!(room.events.pop_front().unwrap().bytes, raw_frame(1));
+            assert!(queue.lock().unwrap().is_empty());
         }
     }
 

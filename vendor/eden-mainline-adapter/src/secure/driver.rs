@@ -9,7 +9,7 @@ use super::{
     guest::ProbeSend,
     marks::{mark, Marks, StepMark},
     host::Invite,
-    wire::{Context, Frame, Message, MAGIC, PREVIOUS},
+    wire::{Context, Frame, Message, CURRENT, PREVIOUS},
     Authenticated, Availability, ConfirmationReplay, Entropy, EpochSecret, EpochWindow, Guest,
     HandshakeError, Host, RoomCode, Side, Workspace, PACKET_LEN,
 };
@@ -166,7 +166,19 @@ struct Rotation {
     lan_publications: bool,
     edge: Option<RegisteredEpoch>,
     prepared: Option<Prepared>,
+    preview_code: Option<RoomCode>,
     grace: Option<Grace>,
+}
+
+impl Rotation {
+    fn new(serial: u64) -> Self {
+        Self {
+            serial, next_serial: serial, generation: 1, display_until: None,
+            refresh_marked: false, preview_wait_until: None, display_ended: false,
+            lan_words: false, lan_publications: false, edge: None, prepared: None,
+            preview_code: None, grace: None,
+        }
+    }
 }
 
 /// Local host UI state. Copy uses the code from the same snapshot as the countdown.
@@ -198,7 +210,58 @@ pub struct Progress {
     pub final_send_pending: bool,
 }
 
-/// Owns one v3 invitation and the associated DHT generation on its existing socket.
+/// Detached derivation work for a host that already has gameplay to service.
+/// Run it away from the socket worker, then return the result to that worker.
+pub struct HostDerivation {
+    revision: u64,
+    room: [u8; 16],
+    code: RoomCode,
+    epoch: u64,
+    workspace: Workspace,
+}
+
+/// A fresh invitation prepared after an explicit local reopen action.
+pub struct HostReopen {
+    revision: u64,
+    room: [u8; 16],
+    code: RoomCode,
+    epoch: u64,
+}
+
+impl HostReopen {
+    pub fn run(self) -> HostDerived {
+        match Workspace::allocate() {
+            Ok(workspace) => HostDerivation {
+                revision: self.revision, room: self.room, code: self.code, epoch: self.epoch, workspace,
+            }.run(),
+            Err(error) => HostDerived {
+                revision: self.revision, room: self.room, code: self.code, epoch: self.epoch,
+                workspace: None, keys: Err(error),
+            },
+        }
+    }
+}
+
+pub struct HostDerived {
+    revision: u64,
+    room: [u8; 16],
+    code: RoomCode,
+    epoch: u64,
+    workspace: Option<Workspace>,
+    keys: io::Result<EpochSecret>,
+}
+
+impl HostDerivation {
+    pub fn run(mut self) -> HostDerived {
+        let keys = self.workspace.derive(&self.code, self.epoch);
+        HostDerived {
+            revision: self.revision, room: self.room, code: self.code, epoch: self.epoch,
+            workspace: Some(self.workspace), keys,
+        }
+    }
+}
+
+/// Owns one invitation and its DHT generations on the bound socket.
 /// The calling worker owns clocks, entropy, rate-limited ticks and transport handoff.
 pub struct SecureRendezvous {
     dht: Rendezvous,
@@ -207,6 +270,12 @@ pub struct SecureRendezvous {
     host: Option<Host>,
     rotation: Option<Box<Rotation>>,
     workspace: Option<Workspace>,
+    queued_derivation: Option<Box<HostDerivation>>,
+    kdf_running: Option<u64>,
+    derived: Option<Box<(RoomCode, u64, EpochSecret)>>,
+    admission_revision: u64,
+    paused: bool,
+    reopening: bool,
     side: Side,
     code: Option<RoomCode>,
     current: EpochSecret,
@@ -234,9 +303,11 @@ pub struct SecureRendezvous {
     clock: WorkerClock,
     started: u64,
     tried_adjacent: bool,
+    join_group: super::wire::JoinGroup,
     // One previous-slot fallback per route. Silent probes cannot spend the
     // reserved opportunity for an exchange that actually sent confirmation.
     previous_trials: [Option<Route>; CANDIDATES + 1],
+    guest_full: bool,
     discovered: bool,
     monotonic: u64,
     incompatible_frames: u32,
@@ -266,6 +337,34 @@ impl SecureRendezvous {
         clock: WorkerClock,
         entropy: &mut impl Entropy,
     ) -> io::Result<Box<Self>> {
+        Self::open(dht, (side, None), code, lan, utc_seconds, clock, entropy)
+    }
+
+    /// Start persistent host admission on the same transport as the room.
+    #[inline(never)]
+    pub fn new_host(
+        dht: Rendezvous,
+        capacity: u8,
+        code: RoomCode,
+        lan: Option<LanConfig>,
+        utc_seconds: u64,
+        now_ms: u64,
+        entropy: &mut impl Entropy,
+    ) -> io::Result<Box<Self>> {
+        Self::open(dht, (Side::Host, Some(capacity)), code, lan, utc_seconds,
+            WorkerClock::new(now_ms), entropy)
+    }
+
+    #[inline(never)]
+    fn open(
+        dht: Rendezvous,
+        (side, capacity): (Side, Option<u8>),
+        code: RoomCode,
+        lan: Option<LanConfig>,
+        utc_seconds: u64,
+        clock: WorkerClock,
+        entropy: &mut impl Entropy,
+    ) -> io::Result<Box<Self>> {
         let now_ms = clock.base_ms();
         if utc_seconds == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -277,7 +376,10 @@ impl SecureRendezvous {
         marks.push(mark::DERIVE, clock.now());
         let routes = Routes::new(&current, side, false);
         let host = match side {
-            Side::Host => Some(Host::new(now_ms, entropy)?),
+            Side::Host => Some(match capacity {
+                Some(capacity) => Host::with_capacity(now_ms, entropy, capacity)?,
+                None => Host::new(now_ms, entropy)?,
+            }),
             Side::Guest => None,
         };
         let mut candidates = Vec::new();
@@ -288,20 +390,7 @@ impl SecureRendezvous {
         queued
             .try_reserve_exact(QUEUED_HINTS)
             .map_err(|_| io::ErrorKind::OutOfMemory)?;
-        let rotation = host.as_ref().map(|_| Box::new(Rotation {
-            serial: 1,
-            next_serial: 1,
-            generation: 1,
-            display_until: None,
-            refresh_marked: false,
-            preview_wait_until: None,
-            display_ended: false,
-            lan_words: false,
-            lan_publications: false,
-            edge: None,
-            prepared: None,
-            grace: None,
-        }));
+        let rotation = host.as_ref().map(|_| Box::new(Rotation::new(1)));
         let mut visit = Box::new(Self {
             dht,
             routing_started: false,
@@ -309,6 +398,12 @@ impl SecureRendezvous {
             host,
             rotation,
             workspace: Some(workspace),
+            queued_derivation: None,
+            kdf_running: None,
+            derived: None,
+            admission_revision: 1,
+            paused: false,
+            reopening: false,
             side,
             code: Some(code),
             current,
@@ -336,7 +431,15 @@ impl SecureRendezvous {
             clock,
             started: now_ms,
             tried_adjacent: false,
+            join_group: {
+                let mut group = [0; 8];
+                if matches!(side, Side::Guest) {
+                    entropy.fill(&mut group)?;
+                }
+                group
+            },
             previous_trials: [None; CANDIDATES + 1],
+            guest_full: false,
             discovered: false,
             monotonic: now_ms,
             incompatible_frames: 0,
@@ -360,6 +463,9 @@ impl SecureRendezvous {
     }
 
     pub fn code_display(&self) -> CodeDisplay<'_> {
+        if self.paused {
+            return CodeDisplay::Inactive;
+        }
         let Some(rotation) = &self.rotation else { return CodeDisplay::Inactive; };
         let now = self.monotonic.max(self.clock.now());
         if let (Some(deadline), Some(code)) = (rotation.display_until, &self.code) {
@@ -447,6 +553,142 @@ impl SecureRendezvous {
             .publication_stats(self.routes.main, self.generation)
     }
 
+    pub fn take_host_derivation(&mut self) -> Option<Box<HostDerivation>> {
+        let work = self.queued_derivation.take()?;
+        self.kdf_running = Some(work.revision);
+        Some(work)
+    }
+
+    pub fn complete_host_derivation(&mut self, work: HostDerived) -> io::Result<bool> {
+        if self.kdf_running != Some(work.revision)
+            || self.host.as_ref().map(Host::room_id) != Some(work.room)
+        {
+            return Ok(false);
+        }
+        self.kdf_running = None;
+        if work.revision != self.admission_revision || self.paused || !self.advertised {
+            return Ok(false);
+        }
+        self.workspace = work.workspace;
+        self.derived = Some(Box::new((work.code, work.epoch, work.keys?)));
+        Ok(true)
+    }
+
+    /// Suspend admission without touching the shared gameplay transport.
+    /// The returned generation fences late derivation and resume results.
+    pub fn pause_admission(&mut self, now: u64) -> Option<u64> {
+        let host = self.host.as_mut().filter(|host| host.persistent())?;
+        if !self.paused || self.reopening {
+            host.pause(now);
+            self.reopening = false;
+            self.admission_revision = self.admission_revision.checked_add(1)?;
+            self.paused = true;
+            self.workspace = None;
+            self.queued_derivation = None;
+            self.derived = None;
+            self.dht.0.set_publication_enabled(false);
+        }
+        Some(self.admission_revision)
+    }
+
+    /// The caller can allocate the workspace away from socket service.
+    pub fn resume_admission(&mut self, revision: u64, workspace: Workspace, now: u64) -> bool {
+        if !self.paused || revision != self.admission_revision || self.kdf_running.is_some() {
+            return false;
+        }
+        let Some(host) = &mut self.host else { return false; };
+        let phase = host.tick(now);
+        if matches!(phase, Availability::Expired | Availability::Closed) {
+            return false;
+        }
+        self.paused = false;
+        self.workspace = Some(workspace);
+        self.update_admission(now);
+        true
+    }
+
+    pub fn begin_reopen(
+        &mut self, utc: u64, now: u64, entropy: &mut impl Entropy,
+    ) -> io::Result<Option<HostReopen>> {
+        if utc == 0 || self.kdf_running.is_some() || self.availability(now) != Availability::Expired
+            || !self.host.as_ref().is_some_and(Host::persistent)
+        {
+            return Ok(None);
+        }
+        self.retire();
+        let code = RoomCode::generate(|out| entropy.fill(out))?;
+        self.admission_revision = self.admission_revision.checked_add(1)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        self.reopening = true;
+        self.kdf_running = Some(self.admission_revision);
+        Ok(Some(HostReopen {
+            revision: self.admission_revision,
+            room: self.host.as_ref().expect("persistent host").room_id(),
+            code,
+            epoch: EpochWindow::at(utc).current,
+        }))
+    }
+
+    pub fn finish_reopen(
+        &mut self, prepared: HostDerived, utc: u64, now: u64, entropy: &mut impl Entropy,
+    ) -> io::Result<bool> {
+        if self.kdf_running != Some(prepared.revision)
+            || self.host.as_ref().map(Host::room_id) != Some(prepared.room)
+        {
+            return Ok(false);
+        }
+        self.kdf_running = None;
+        if !std::mem::take(&mut self.reopening) || prepared.revision != self.admission_revision
+            || utc == 0 || EpochWindow::at(utc).current != prepared.epoch
+        {
+            return Ok(false);
+        }
+        let keys = prepared.keys?;
+        let Some(host) = self.host.as_mut() else { return Ok(false); };
+        if !host.reopen(now, entropy)? {
+            return Ok(false);
+        }
+        self.current = keys;
+        self.code = Some(prepared.code);
+        self.workspace = prepared.workspace;
+        self.rotation = Some(Box::new(Rotation::new(self.admission_revision)));
+        self.paused = false;
+        self.update_admission(now);
+        self.advertise()?;
+        Ok(true)
+    }
+
+    pub fn guest_full(&self) -> bool {
+        self.guest_full
+    }
+
+    pub fn next_attachment(&mut self) -> Option<super::Attachment> {
+        self.host.as_mut()?.next_attachment()
+    }
+
+    pub fn occupancy(&mut self, now: u64) -> Option<super::SeatCounts> {
+        self.host.as_mut()?.occupancy(now)
+    }
+
+    pub fn seat_live(&mut self, seat: super::SeatId, now: u64) -> bool {
+        self.host.as_mut().is_some_and(|host| host.seat_live(seat, now))
+    }
+
+    pub fn verify_attach(
+        &mut self, seat: super::SeatId, peer: SocketAddrV4, now: u64,
+        challenge: &[u8; 16], join_fields: &[u8], proof: &[u8; 32],
+    ) -> bool {
+        self.host.as_mut().is_some_and(|host| host.verify_attach(seat, peer, now, challenge, join_fields, proof))
+    }
+
+    pub fn attached(&mut self, seat: super::SeatId, now: u64) -> bool {
+        self.host.as_mut().is_some_and(|host| host.commit_seat(seat, now))
+    }
+
+    pub fn release(&mut self, seat: super::SeatId) -> bool {
+        self.host.as_mut().is_some_and(|host| host.release_seat(seat))
+    }
+
     pub fn take_handoff(&mut self) -> Option<Handoff> {
         self.handoff.take()
     }
@@ -458,7 +700,10 @@ impl SecureRendezvous {
             } else {
                 Availability::Closed
             },
-            |host| host.tick(now_ms),
+            |host| match host.tick(now_ms) {
+                Availability::Open | Availability::Full if self.paused => Availability::Paused,
+                phase => phase,
+            },
         )
     }
 
@@ -497,11 +742,11 @@ impl SecureRendezvous {
         self.ticked = true;
         let now = self.monotonic.max(self.clock.observe(now_ms));
         self.monotonic = now;
-        if self.availability(now) != Availability::Open
-            || (self.host.is_none() && now.saturating_sub(self.started) >= JOIN_WINDOW_MS)
-        {
-            self.retire();
+        if self.paused {
+            self.availability(now);
+            return Ok(());
         }
+        self.update_admission(now);
         let epoch = EpochWindow::at(utc_seconds);
         if self.advertised && self.host.is_some() {
             self.prepare_host_rotation(epoch, utc_seconds, now, entropy)?;
@@ -522,11 +767,7 @@ impl SecureRendezvous {
         }) {
             self.prepare_host_rotation(epoch, utc_seconds, now, entropy)?;
         }
-        if self.availability(now) != Availability::Open
-            || (self.host.is_none() && now.saturating_sub(self.started) >= JOIN_WINDOW_MS)
-        {
-            self.retire();
-        }
+        self.update_admission(now);
         if let Some(rotation) = &self.rotation {
             let preview = rotation.prepared.as_ref()
                 .map(|next| (next.epoch.routes.main.into(), next.epoch.generation));
@@ -588,8 +829,21 @@ impl SecureRendezvous {
             self.promote_ready(epoch, now)?;
         }
         let now = self.sample();
-        self.send_probes(epoch, now, entropy)?;
+        if self.availability(now) == Availability::Open {
+            self.send_probes(epoch, now, entropy)?;
+        }
         Ok(())
+    }
+
+    fn update_admission(&mut self, now: u64) {
+        let phase = self.availability(now);
+        let full = phase == Availability::Full && self.host.as_ref().is_some_and(Host::persistent);
+        self.dht.0.set_publication_enabled(!full);
+        if (!full && phase != Availability::Open)
+            || (self.host.is_none() && now.saturating_sub(self.started) >= JOIN_WINDOW_MS)
+        {
+            self.retire();
+        }
     }
 
     fn advertise(&mut self) -> io::Result<()> {
@@ -807,8 +1061,9 @@ impl SecureRendezvous {
                 let next = if let Some(edge) = rotation.edge.take() {
                     edge
                 } else {
-                    let code = self.code.as_ref().expect("published host code");
-                    let keys = self.workspace.as_mut().expect("host workspace").derive(code, window.current)?;
+                    let code = RoomCode::parse(*self.code.as_ref().expect("published host code").as_bytes())
+                        .expect("stored canonical code");
+                    let Some(keys) = self.host_keys(code, window.current)? else { return Ok(()); };
                     self.dht.cancel(self.generation);
                     self.stage_epoch(rotation, keys, true)?
                 };
@@ -823,8 +1078,9 @@ impl SecureRendezvous {
             }
             if let Some(other) = window.adjacent.filter(|_| rotation.edge.is_none()) {
                 let adjacent = if self.current.epoch() == window.current { other } else { window.current };
-                let code = self.code.as_ref().expect("published host code");
-                let keys = self.workspace.as_mut().expect("host workspace").derive(code, adjacent)?;
+                let code = RoomCode::parse(*self.code.as_ref().expect("published host code").as_bytes())
+                    .expect("stored canonical code");
+                let Some(keys) = self.host_keys(code, adjacent)? else { return Ok(()); };
                 rotation.edge = Some(self.stage_epoch(rotation, keys, true)?);
                 return Ok(());
             }
@@ -839,23 +1095,50 @@ impl SecureRendezvous {
         if pending.is_some() && now < *wait_until {
             return Ok(());
         }
-        let mut generated = None;
+        if rotation.preview_code.is_none() {
+            rotation.preview_code = Some(self.generate_preview(rotation, entropy)?);
+        }
+        let code = RoomCode::parse(*rotation.preview_code.as_ref().expect("preview code").as_bytes())
+            .expect("stored canonical code");
+        let Some(keys) = self.host_keys(code, promote_hour)? else { return Ok(()); };
+        let code = rotation.preview_code.take().expect("derived preview");
+        rotation.next_serial = rotation.next_serial.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
+        let epoch = self.stage_epoch(rotation, keys, false)?;
+        rotation.prepared = Some(Prepared { code, serial: rotation.next_serial, epoch, ack_marked: false });
+        let prepared_at = self.sample();
+        self.marks.push(mark::NEXT_PREPARED, prepared_at);
+        Ok(())
+    }
+
+    fn generate_preview(&self, rotation: &Rotation, entropy: &mut impl Entropy) -> io::Result<RoomCode> {
         for _ in 0..16 {
             let code = RoomCode::generate(|bytes| entropy.fill(bytes))?;
             if self.code.as_ref().is_none_or(|old| old.as_bytes() != code.as_bytes())
                 && rotation.grace.as_ref().is_none_or(|old| old.code.as_bytes() != code.as_bytes())
             {
-                generated = Some(code);
-                break;
+                return Ok(code);
             }
         }
-        let code = generated.ok_or_else(|| io::Error::other("room code entropy source repeated"))?;
-        let keys = self.workspace.as_mut().expect("host workspace").derive(&code, promote_hour)?;
-        rotation.next_serial = rotation.next_serial.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
-        let epoch = self.stage_epoch(rotation, keys, false)?;
-        rotation.prepared = Some(Prepared { code, serial: rotation.next_serial, epoch, ack_marked: false });
-        self.marks.push(mark::NEXT_PREPARED, self.clock.now());
-        Ok(())
+        Err(io::Error::other("room code entropy source repeated"))
+    }
+
+    fn host_keys(&mut self, code: RoomCode, epoch: u64) -> io::Result<Option<EpochSecret>> {
+        if let Some(result) = self.derived.take() {
+            let (prepared, prepared_epoch, keys) = *result;
+            if prepared_epoch == epoch && prepared.as_bytes() == code.as_bytes() {
+                return Ok(Some(keys));
+            }
+        }
+        let Some(mut workspace) = self.workspace.take() else { return Ok(None); };
+        if let Some(host) = self.host.as_ref().filter(|host| host.has_members()) {
+            self.queued_derivation = Some(Box::new(HostDerivation {
+                revision: self.admission_revision, room: host.room_id(), code, epoch, workspace,
+            }));
+            return Ok(None);
+        }
+        let result = workspace.derive(&code, epoch);
+        self.workspace = Some(workspace);
+        result.map(Some)
     }
 
     fn promote_ready(&mut self, window: EpochWindow, now: u64) -> io::Result<()> {
@@ -957,6 +1240,8 @@ impl SecureRendezvous {
         self.lan_solicit = None;
         self.code = None;
         self.workspace = None;
+        self.queued_derivation = None;
+        self.derived = None;
         if let Some(edge) = self.guest_edge.take() {
             self.dht.cancel(edge.generation);
         }
@@ -1308,10 +1593,22 @@ impl SecureRendezvous {
         if !self.permits(source) {
             return Ok(());
         }
-        if bytes.starts_with(b"EDP2")
-            || (bytes.starts_with(b"EDP3") && bytes.get(4).is_some_and(|revision| *revision != MAGIC[4]))
-        {
-            self.incompatible_frames = self.incompatible_frames.saturating_add(1);
+        if bytes.starts_with(b"EDMC") {
+            if let Some(route) = self.selected {
+                if let Some(guest) = self.candidates.iter_mut()
+                    .find(|candidate| candidate.route == route)
+                    .and_then(|candidate| candidate.guest.as_mut())
+                {
+                    guest.receive_control(source, bytes, now);
+                    let admitted = guest.take_admitted();
+                    let full = guest.full();
+                    self.guest_result(route, admitted, full);
+                }
+            }
+            return Ok(());
+        }
+        if let Some(previous) = Frame::previous_hint(bytes) {
+            self.observe_previous(source, &previous, window, now);
             return Ok(());
         }
         if bytes.len() != PACKET_LEN {
@@ -1355,9 +1652,10 @@ impl SecureRendezvous {
                             });
                         }
                     }
-                    if host.tick(now) != Availability::Open {
-                        self.retire();
+                    if let Some(decision) = host.control_reply(source, &reply) {
+                        let _ = self.dht.send_raw(source, decision);
                     }
+                    self.update_admission(now);
                 }
                 Ok(None) | Err(HandshakeError::InvalidProof) => {}
                 Err(error) => return Err(entropy_error(error)),
@@ -1480,19 +1778,53 @@ impl SecureRendezvous {
             self.marks.push(mark::PUNCH_RECEIVED, now);
             self.marks.push(mark::CHALLENGE_RECEIVED, now);
         }
-        if let Some(authenticated) = guest.take_admitted() {
-            if self.selected == Some(selected_route)
-                && self.sample().saturating_sub(self.started) < JOIN_WINDOW_MS
-            {
-                self.marks.push(mark::CONFIRMED, self.monotonic);
-                self.handoff = Some(Handoff {
-                    authenticated,
-                    final_reply: None,
-                });
-                self.retire();
-            }
-        }
+        let admitted = guest.take_admitted();
+        let full = guest.full();
+        self.guest_result(selected_route, admitted, full);
         Ok(())
+    }
+
+    fn observe_previous(&mut self, source: SocketAddrV4, frame: &Frame<'_>, window: EpochWindow, now: u64) {
+        if !self.advertised {
+            return;
+        }
+        if let Some(host) = &mut self.host {
+            let invites = Self::host_invites(
+                self.rotation.as_deref(), &self.current, frame.context.epoch, window, now,
+            );
+            if frame.kind == Message::Hello && invites.iter().flatten().any(|invite| {
+                now < invite.until && invite.keys.room_tag() == frame.body
+            }) && host.take_hello_credit(now) {
+                self.incompatible_frames = self.incompatible_frames.saturating_add(1);
+                let _ = self.dht.send_raw(source, &super::wire::previous_update(frame));
+            }
+        } else if frame.kind == Message::Ready && self.keys_for(frame.context.epoch, window)
+            .is_some_and(|keys| keys.room_tag() == frame.body)
+            && (self.lan.is_some_and(|lan| lan.permits(*source.ip()))
+                || self.candidates.iter().any(|candidate| {
+                    candidate.route.endpoint == source && candidate.route.epoch == frame.context.epoch
+                })
+                || self.queued.iter().any(|(route, expiry)| {
+                    route.endpoint == source && route.epoch == frame.context.epoch && now < *expiry
+                }))
+        {
+            // Advisory only. A real v5 response can still complete this join.
+            self.incompatible_frames = self.incompatible_frames.saturating_add(1);
+        }
+    }
+
+    fn guest_result(&mut self, route: Route, admitted: Option<Authenticated>, full: bool) {
+        if self.selected != Some(route) || self.sample().saturating_sub(self.started) >= JOIN_WINDOW_MS {
+            return;
+        }
+        if let Some(authenticated) = admitted {
+            self.marks.push(mark::CONFIRMED, self.monotonic);
+            self.handoff = Some(Handoff { authenticated, final_reply: None });
+            self.retire();
+        } else if full {
+            self.guest_full = true;
+            self.retire();
+        }
     }
 
     fn send_probes(
@@ -1544,7 +1876,7 @@ impl SecureRendezvous {
                     free + 1
                 };
                 let keys = guest_keys(route).expect("eligible guest route");
-                let retry = Guest::for_slot(route.endpoint, keys, PREVIOUS, now, entropy)
+                let retry = Guest::for_attempt(route.endpoint, keys, PREVIOUS, now, self.join_group, entropy)
                     .map_err(entropy_error)?;
                 self.previous_trials[index] = Some(route);
                 if self.selected == Some(route) {
@@ -1608,7 +1940,8 @@ impl SecureRendezvous {
             }
             let guest = if self.host.is_none() {
                 let keys = guest_keys(route).expect("eligible guest route");
-                Some(Guest::new(route.endpoint, keys, now, entropy).map_err(entropy_error)?)
+                Some(Guest::for_attempt(route.endpoint, keys, CURRENT, now, self.join_group, entropy)
+                    .map_err(entropy_error)?)
             } else {
                 None
             };
@@ -1706,7 +2039,7 @@ impl SecureRendezvous {
         let destination = SocketAddrV4::new(lan.broadcast(), HOST_LAN_PORT);
         if self.lan_solicit_available {
             self.lan_solicit_available = false;
-            self.lan_solicit = Some(Box::new(Guest::new(destination, &self.current, now, entropy)
+            self.lan_solicit = Some(Box::new(Guest::for_attempt(destination, &self.current, CURRENT, now, self.join_group, entropy)
                 .map_err(entropy_error)?));
         }
         let Some(guest) = self.lan_solicit.as_mut() else {
@@ -1800,7 +2133,46 @@ mod tests {
     }
 
     #[test]
-    fn revision_three_completes_through_udp_demux() {
+    fn previous_revision_hint_is_room_bound_and_never_admits() {
+        let wall = 37_800;
+        let window = EpochWindow::at(wall);
+        let mut host = setup(Side::Host, wall);
+        host.rotation.as_mut().unwrap().display_until = Some(10_000);
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let source = socket_addr(&receiver);
+        let mut old_context = Context::fresh(window.current, [5; 16]);
+        old_context.guest_offer = 0;
+        let mut hello = old_context.packet(Message::Hello, &[0; 16]);
+        hello[4] = 4;
+        host.incoming(source, &hello, window, 0, &mut random).unwrap();
+        assert_eq!(host.incompatible_frames(), 0);
+        assert_eq!(receiver.recv(&mut [0; PACKET_LEN]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        hello[71..87].copy_from_slice(&host.current.room_tag());
+        host.incoming(source, &hello, window, 0, &mut random).unwrap();
+        let marker = packet(&receiver);
+        assert_eq!(&marker[..6], b"EDP3\x03\x02");
+        assert_eq!(&marker[6..30], &hello[6..30]);
+        assert!(marker[30..].iter().all(|&byte| byte == 0));
+        assert_eq!(host.incompatible_frames(), 1);
+        assert!(host.take_handoff().is_none());
+        assert!(host.next_attachment().is_none());
+
+        let mut guest = setup(Side::Guest, wall);
+        let mut ready = old_context.packet(Message::Ready, &guest.current.room_tag());
+        ready[4] = 4;
+        guest.incoming(source, &ready, window, 0, &mut random).unwrap();
+        assert_eq!(guest.incompatible_frames(), 0);
+        guest.offer(source, window.current, 0);
+        guest.incoming(source, &ready, window, 0, &mut random).unwrap();
+        assert_eq!(guest.incompatible_frames(), 1);
+        assert_eq!(guest.availability(0), Availability::Open);
+        assert!(guest.take_handoff().is_none());
+    }
+
+    #[test]
+    fn mutual_confirmation_completes_through_udp_demux() {
         let time = 37_800;
         let mut host = setup(Side::Host, time);
         let mut guest = setup(Side::Guest, time);

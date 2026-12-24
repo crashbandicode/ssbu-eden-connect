@@ -142,6 +142,70 @@ uint32_t eden_room_v3_replay(eden_room_v3_handle*, eden_dht_endpoint,
     uint8_t (*reply)[EDEN_ROOM_V3_PACKET_LEN]);
 uint32_t eden_room_v3_stop(eden_room_v3_handle**);
 
+#define EDEN_ROOM_M1 UINT32_C(1)
+#define EDEN_ROOM_M1_GUEST_FULL (UINT32_C(1) << 7)
+#define EDEN_ROOM_M1_NOT_MINE UINT32_C(0)
+#define EDEN_ROOM_M1_QUEUED UINT32_C(1)
+#define EDEN_ROOM_M1_CONSUMED UINT32_C(2)
+
+typedef uint32_t (*eden_room_m1_send)(void*, eden_dht_endpoint, const uint8_t*, size_t);
+typedef struct {
+    uint32_t version, size;
+    eden_room_v3_config common;
+    uint32_t capacity;
+    eden_room_m1_send send;
+    void* send_context;
+} eden_room_m1_host_config;
+typedef struct { uint64_t seat; eden_dht_endpoint peer; uint64_t until_ms; } eden_room_m1_attachment;
+typedef struct { uint32_t capacity, reserved, attaching, members; } eden_room_m1_seats;
+typedef struct { eden_dht_endpoint binding, peer; uint32_t capacity; } eden_room_m1_guest;
+
+/* The caller owns the bound socket and supplies the only reader. common.bind
+   is its actual endpoint (nonzero port) and common.host is one. Callback
+   returns 0 if sent, 1 if no bytes sent and would block, or 2 on hard error.
+   It must not reenter the adapter. All calls use the same room worker.
+   Caller callback pointers and contexts remain valid until stop returns. */
+typedef struct eden_room_m1_pending_work eden_room_m1_pending_work;
+typedef struct eden_room_m1_completed_work eden_room_m1_completed_work;
+
+uint32_t eden_room_m1_open_host(const eden_room_m1_host_config*, const eden_dht_endpoint*,
+    uint32_t, uint64_t utc_seconds, uint64_t now_ms, eden_room_v3_handle**);
+/* Queue protocol ingress before applying transport tuple gating. Packets in
+   the caller buffer are borrowed only for the call. Forward only NOT_MINE
+   datagrams to transport after an independent exact route check. */
+uint32_t eden_room_m1_ingest(eden_room_v3_handle*, eden_dht_endpoint, const uint8_t* bytes,
+    size_t len, uint32_t* disposition);
+uint32_t eden_room_m1_next_attachment(eden_room_v3_handle*, eden_room_m1_attachment*);
+uint32_t eden_room_m1_occupancy(eden_room_v3_handle*, uint64_t now_ms, eden_room_m1_seats*);
+/* Seat actions: 0 checks liveness, 1 commits after Join, 2 releases. */
+uint32_t eden_room_m1_seat(eden_room_v3_handle*, uint64_t seat, uint32_t action, uint64_t now_ms);
+/* The application associates a fresh challenge with exactly one connection.
+   The Join bytes exclude its proof. Verification consumes the proof on success. */
+uint32_t eden_room_m1_verify_attach(eden_room_v3_handle*, uint64_t seat, eden_dht_endpoint peer,
+    uint64_t now_ms, const uint8_t (*challenge)[16], const uint8_t* join, size_t len,
+    const uint8_t (*proof)[32]);
+/* Open the guest using eden_room_v3_open. After a verified Grant, this call
+   transfers the bound guest socket to the caller, once, and leaves the proof
+   capability in the handle. Host sockets are never taken. */
+uint32_t eden_room_m1_take_guest(eden_room_v3_handle*, eden_room_m1_guest*, uintptr_t* socket);
+uint32_t eden_room_m1_attach_proof(eden_room_v3_handle*, const uint8_t (*challenge)[16],
+    const uint8_t* join, size_t len, uint8_t (*proof)[32]);
+
+/* On the socket worker, request rotation work (reopen=0) or an explicit
+ * expired-invite reopen (reopen=1). NO_RESULT means no pending work.
+ * Run once off-worker, then finish once on the originating handle's worker.
+ * run consumes pending work when both pointers are valid. finish always
+ * consumes the result. A stale result returns NO_RESULT.
+ * If the host is destroyed first, discard its outstanding work. */
+uint32_t eden_room_m1_host_work(eden_room_v3_handle*, uint32_t reopen, uint64_t utc,
+                               uint64_t now_ms, eden_room_m1_pending_work**);
+uint32_t eden_room_m1_run_host_work(eden_room_m1_pending_work*, eden_room_m1_completed_work**);
+uint32_t eden_room_m1_finish_host_work(eden_room_v3_handle*, eden_room_m1_completed_work*,
+                                      uint64_t utc, uint64_t now_ms);
+void eden_room_m1_drop_host_work(void*, uint32_t complete);
+
+
+
 #ifdef __cplusplus
 }
 static_assert(sizeof(eden_room_v3_display_state) == 16);

@@ -1,7 +1,7 @@
 use std::{
     ffi::c_void,
     io,
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddrV4},
     panic::{catch_unwind, AssertUnwindSafe},
     ptr, slice,
 };
@@ -12,10 +12,10 @@ use crate::{
     ffi::Endpoint,
     room::{Room, MAX_CONTACTS},
     secure::{
-        Availability, CodeDisplay, ConfirmationReplay, LanConfig, RoomCode, RoutingStart,
-        SecureRendezvous, Side, PACKET_LEN, ROUTING_CACHE_MAX,
+        Authenticated, Availability, CodeDisplay, ConfirmationReplay, HostDerivation, HostDerived, HostReopen, LanConfig, RoomCode, RoutingStart,
+        SecureRendezvous, SeatId, Side, JOIN_FIELDS_MAX, PACKET_LEN, ROUTING_CACHE_MAX,
     },
-    Rendezvous,
+    DatagramSocket, IngressQueue, Rendezvous,
 };
 
 const OK: u32 = 0;
@@ -75,6 +75,8 @@ struct Handle {
     entropy: RandomFill,
     entropy_context: *mut c_void,
     poisoned: bool,
+    ingress: Option<IngressQueue>,
+    guest: Option<Authenticated>,
 }
 
 fn random(callback: RandomFill, context: *mut c_void) -> impl FnMut(&mut [u8]) -> io::Result<()> {
@@ -258,11 +260,351 @@ pub unsafe extern "C" fn eden_room_v3_open(
             entropy,
             entropy_context: config.entropy_context,
             poisoned: false,
+            ingress: None,
+            guest: None,
         });
         unsafe { out.write(Box::into_raw(handle).cast()) };
         OK
     }))
     .unwrap_or(PANIC)
+}
+
+type RoomSend = unsafe extern "C" fn(*mut c_void, Endpoint, *const u8, usize) -> u32;
+
+#[repr(C)]
+pub struct MultiHostConfig {
+    pub version: u32,
+    pub size: u32,
+    pub common: SecureConfig,
+    pub capacity: u32,
+    pub send: Option<RoomSend>,
+    pub send_context: *mut c_void,
+}
+
+#[repr(C)]
+pub struct MultiAttachment {
+    pub seat: u64,
+    pub peer: Endpoint,
+    pub until_ms: u64,
+}
+
+#[repr(C)]
+pub struct MultiOccupancy {
+    pub capacity: u32,
+    pub reserved: u32,
+    pub attaching: u32,
+    pub members: u32,
+}
+
+#[repr(C)]
+pub struct MultiGuest {
+    pub binding: Endpoint,
+    pub peer: Endpoint,
+    pub capacity: u32,
+}
+
+#[derive(Debug)]
+struct SendSocket {
+    bound: SocketAddrV4,
+    send: RoomSend,
+    // The callback and its context are borrowed for the handle's lifetime.
+    // Rust never dereferences it or calls it concurrently.
+    context: usize,
+}
+
+impl DatagramSocket for SendSocket {
+    fn local_addr(&self) -> io::Result<SocketAddrV4> {
+        Ok(self.bound)
+    }
+
+    fn send_to(&mut self, bytes: &[u8], to: SocketAddrV4) -> io::Result<()> {
+        match unsafe { (self.send)(self.context as *mut c_void, to.into(), bytes.as_ptr(), bytes.len()) } {
+            0 => Ok(()),
+            1 => Err(io::ErrorKind::WouldBlock.into()),
+            _ => Err(io::ErrorKind::Other.into()),
+        }
+    }
+
+    fn recv_from(&mut self, _: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m1_open_host(
+    config: *const MultiHostConfig, seeds: *const Endpoint, count: u32, utc: u64, now: u64,
+    out: *mut *mut c_void,
+) -> u32 {
+    let (Some(config), Some(out)) = (unsafe { config.as_ref() }, unsafe { out.as_mut() })
+    else { return INVALID; };
+    *out = ptr::null_mut();
+    let common = &config.common;
+    if config.version != 1 || config.size as usize != std::mem::size_of::<MultiHostConfig>()
+        || common.version != VERSION || common.size as usize != std::mem::size_of::<SecureConfig>()
+        || common.host != 1 || common.use_lan > 1 || !(2..=8).contains(&config.capacity)
+        || count as usize > MAX_CONTACTS || (count != 0 && seeds.is_null())
+    {
+        return INVALID;
+    }
+    let (Some(entropy), Some(send)) = (common.entropy, config.send) else { return INVALID; };
+    let bound: SocketAddrV4 = common.bind.into();
+    if bound.port() == 0 {
+        return INVALID;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let lan = if common.use_lan == 1 {
+            let Some(lan) = LanConfig::new(Ipv4Addr::from(common.lan_ipv4), Ipv4Addr::from(common.lan_mask))
+            else { return INVALID; };
+            Some(lan)
+        } else {
+            None
+        };
+        let seeds = if count == 0 { &[] } else { unsafe { slice::from_raw_parts(seeds, count as usize) } };
+        let seeds: Vec<_> = seeds.iter().copied().map(Into::into).collect();
+        let socket = SendSocket { bound, send, context: config.send_context as usize };
+        let Ok((dht, ingress)) = Rendezvous::with_ingress(socket, &seeds, lan.is_some())
+        else { return IO_ERROR; };
+        let mut fill = random(entropy, common.entropy_context);
+        let Ok(code) = RoomCode::generate(&mut fill) else { return IO_ERROR; };
+        let Ok(room) = SecureRendezvous::new_host(dht, config.capacity as u8, code, lan, utc, now, &mut fill)
+        else { return IO_ERROR; };
+        *out = Box::into_raw(Box::new(Handle {
+            retired_marks: crate::secure::Marks::default(),
+            room: Some(room),
+            replay: None,
+            entropy,
+            entropy_context: common.entropy_context,
+            poisoned: false,
+            ingress: Some(ingress),
+            guest: None,
+        })).cast();
+        OK
+    })).unwrap_or(PANIC)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m1_ingest(
+    handle: *mut c_void, from: Endpoint, bytes: *const u8, len: usize, outcome: *mut u32,
+) -> u32 {
+    if bytes.is_null() || outcome.is_null() || len > 65_535 {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        let Some(ingress) = &handle.ingress else { return INVALID; };
+        let data = unsafe { slice::from_raw_parts(bytes, len) };
+        unsafe { outcome.write(ingress.ingest(from.into(), data) as u32); }
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m1_next_attachment(
+    handle: *mut c_void, out: *mut MultiAttachment,
+) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        let Some(attachment) = handle.room.as_mut().and_then(|room| room.next_attachment())
+        else { return NO_RESULT; };
+        unsafe { out.write(MultiAttachment {
+            seat: attachment.seat.get(), peer: attachment.peer.into(), until_ms: attachment.until_ms,
+        }); }
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m1_occupancy(
+    handle: *mut c_void, now: u64, out: *mut MultiOccupancy,
+) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        let Some(counts) = handle.room.as_mut().and_then(|room| room.occupancy(now))
+        else { return NO_RESULT; };
+        unsafe { out.write(MultiOccupancy {
+            capacity: counts.capacity.into(), reserved: counts.reserved.into(),
+            attaching: counts.attaching.into(), members: counts.members.into(),
+        }); }
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m1_seat(
+    handle: *mut c_void, seat: u64, action: u32, now: u64,
+) -> u32 {
+    let Some(seat) = SeatId::from_raw(seat) else { return INVALID; };
+    call(handle, |handle| {
+        let Some(room) = &mut handle.room else { return NO_RESULT; };
+        let applied = match action {
+            0 => room.seat_live(seat, now),
+            1 => room.attached(seat, now),
+            2 => room.release(seat),
+            _ => return INVALID,
+        };
+        if applied { OK } else { NO_RESULT }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m1_verify_attach(
+    handle: *mut c_void, seat: u64, from: Endpoint, now: u64, challenge: *const [u8; 16],
+    join: *const u8, len: usize, proof: *const [u8; 32],
+) -> u32 {
+    let Some(seat) = SeatId::from_raw(seat) else { return INVALID; };
+    if join.is_null() || !(1..=JOIN_FIELDS_MAX).contains(&len) || challenge.is_null() || proof.is_null() {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        let data = unsafe { slice::from_raw_parts(join, len) };
+        let valid = handle.room.as_mut().is_some_and(|room| {
+            room.verify_attach(seat, from.into(), now, unsafe { &*challenge }, data, unsafe { &*proof })
+        });
+        if valid { OK } else { NO_RESULT }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m1_take_guest(
+    handle: *mut c_void, out: *mut MultiGuest, out_socket: *mut usize,
+) -> u32 {
+    if out.is_null() || out_socket.is_null() {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        if handle.ingress.is_some() {
+            return INVALID;
+        }
+        let Some(room) = &mut handle.room else { return NO_RESULT; };
+        let Some(handoff) = room.take_handoff() else { return NO_RESULT; };
+        let Some(grant) = handoff.authenticated.grant() else { return NO_RESULT; };
+        let info = MultiGuest { binding: room.bound().into(), peer: handoff.authenticated.peer.into(),
+            capacity: grant.capacity.into() };
+        handle.retired_marks = std::mem::take(&mut room.marks);
+        let Some(socket) = handle.room.take().and_then(|room| room.into_native_socket()) else {
+            return IO_ERROR;
+        };
+        #[cfg(unix)]
+        let native = std::os::fd::IntoRawFd::into_raw_fd(socket) as usize;
+        #[cfg(windows)]
+        let native = std::os::windows::io::IntoRawSocket::into_raw_socket(socket) as usize;
+        handle.guest = Some(handoff.authenticated);
+        unsafe { out.write(info); out_socket.write(native); }
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m1_attach_proof(
+    handle: *mut c_void, challenge: *const [u8; 16], join: *const u8, len: usize, out: *mut [u8; 32],
+) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write([0; 32]); }
+    if join.is_null() || challenge.is_null() || !(1..=JOIN_FIELDS_MAX).contains(&len) {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        let proof = handle.guest.as_ref().and_then(|guest| guest.attach_proof(
+            unsafe { &*challenge }, unsafe { slice::from_raw_parts(join, len) },
+        ));
+        let Some(proof) = proof else { return NO_RESULT; };
+        unsafe { out.write(proof); }
+        OK
+    })
+}
+
+enum HostWork {
+    Rotation(Box<HostDerivation>),
+    Reopen(HostReopen),
+}
+
+struct CompletedHostWork {
+    reopened: bool,
+    result: HostDerived,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m1_host_work(
+    handle: *mut c_void, reopen: u32, utc: u64, now: u64, out: *mut *mut c_void,
+) -> u32 {
+    let Some(out) = (unsafe { out.as_mut() }) else { return INVALID; };
+    *out = ptr::null_mut();
+    if reopen > 1 {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        let Some(room) = &mut handle.room else { return NO_RESULT; };
+        let work = if reopen == 0 {
+            room.take_host_derivation().map(HostWork::Rotation)
+        } else {
+            match room.begin_reopen(utc, now, &mut random(handle.entropy, handle.entropy_context)) {
+                Ok(work) => work.map(HostWork::Reopen),
+                Err(_) => return IO_ERROR,
+            }
+        };
+        let Some(work) = work else { return NO_RESULT; };
+        *out = Box::into_raw(Box::new(work)).cast();
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m1_run_host_work(
+    work: *mut c_void, out: *mut *mut c_void,
+) -> u32 {
+    let Some(out) = (unsafe { out.as_mut() }) else { return INVALID; };
+    *out = ptr::null_mut();
+    if work.is_null() {
+        return INVALID;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let work = unsafe { Box::from_raw(work.cast::<HostWork>()) };
+        let (reopened, result) = match *work {
+            HostWork::Rotation(work) => (false, work.run()),
+            HostWork::Reopen(work) => (true, work.run()),
+        };
+        *out = Box::into_raw(Box::new(CompletedHostWork { reopened, result })).cast();
+        OK
+    })).unwrap_or(PANIC)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m1_finish_host_work(
+    handle: *mut c_void, work: *mut c_void, utc: u64, now: u64,
+) -> u32 {
+    if work.is_null() {
+        return INVALID;
+    }
+    let work = unsafe { Box::from_raw(work.cast::<CompletedHostWork>()) };
+    call(handle, |handle| {
+        let Some(room) = &mut handle.room else { return NO_RESULT; };
+        let applied = if work.reopened {
+            room.finish_reopen(work.result, utc, now, &mut random(handle.entropy, handle.entropy_context))
+        } else {
+            room.complete_host_derivation(work.result)
+        };
+        match applied {
+            Ok(true) => OK,
+            Ok(false) => NO_RESULT,
+            Err(_) => IO_ERROR,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m1_drop_host_work(work: *mut c_void, complete: u32) {
+    if !work.is_null() {
+        match complete {
+            0 => drop(unsafe { Box::from_raw(work.cast::<HostWork>()) }),
+            1 => drop(unsafe { Box::from_raw(work.cast::<CompletedHostWork>()) }),
+            _ => {}
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -328,12 +670,13 @@ pub unsafe extern "C" fn eden_room_v3_tick(
         ]
         .into_iter()
         .enumerate()
-        .fold(0, |flags, (bit, set)| flags | u32::from(set) << bit);
+        .fold(0, |flags, (bit, set)| flags | u32::from(set) << bit) | (u32::from(room.guest_full()) << 7);
         let availability = match room.availability(now_ms) {
             Availability::Open => 0,
             Availability::Full => 1,
             Availability::Expired => 2,
             Availability::Closed => 3,
+            Availability::Paused => 4,
         };
         unsafe {
             out.write(SecurePoll {

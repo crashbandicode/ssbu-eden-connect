@@ -43,6 +43,7 @@ struct Source {
 pub enum Availability {
     Open,
     Full,
+    Paused,
     Expired,
     Closed,
 }
@@ -87,6 +88,16 @@ impl Admission {
         if self.tick(now) == Availability::Open {
             self.last_activity = self.now;
         }
+    }
+
+    pub(super) fn reopen(&mut self, now: u64) -> bool {
+        if self.tick(now) != Availability::Expired {
+            return false;
+        }
+        self.opened = self.now;
+        self.last_activity = self.now;
+        self.state = Availability::Open;
+        true
     }
 
     pub(super) fn close(&mut self) {
@@ -183,6 +194,21 @@ mod tests {
         }
         assert!(!gate.reserve_trial(ip, almost));
         assert!(gate.reserve_trial(ip, almost + 1));
+    }
+
+    #[test]
+    fn explicit_reopen_preserves_trial_credit_and_terminal_close() {
+        let mut gate = Admission::new(0).unwrap();
+        let ip = Ipv4Addr::LOCALHOST;
+        let before = IDLE_MS - 1;
+        for _ in 0..SOURCE_CAPACITY {
+            assert!(gate.reserve_trial(ip, before));
+        }
+        assert!(gate.reopen(IDLE_MS));
+        assert!(!gate.reserve_trial(ip, IDLE_MS));
+        assert!(gate.reserve_trial(ip, before + SOURCE_REFILL_MS));
+        gate.close();
+        assert!(!gate.reopen(IDLE_MS + LIFETIME_MS));
     }
 
     #[test]

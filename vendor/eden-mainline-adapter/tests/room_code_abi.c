@@ -12,6 +12,61 @@ static uint32_t fixture_entropy(void* context, uint8_t* out, size_t count) {
     return 0;
 }
 
+static uint32_t room_entropy(void* context, uint8_t* out, size_t count) {
+    uint8_t* next = context;
+    memset(out, *next, count);
+    ++*next;
+    return 0;
+}
+
+static uint32_t room_send(void* context, eden_dht_endpoint peer, const uint8_t* bytes,
+                          size_t count) {
+    (void)context;
+    (void)peer;
+    (void)bytes;
+    (void)count;
+    return 0;
+}
+
+static int persistent_host_abi(void) {
+    const eden_dht_endpoint local = {{127, 0, 0, 1}, {12, 43}, {0, 0}};
+    const eden_dht_endpoint other = {{127, 0, 0, 1}, {12, 44}, {0, 0}};
+    uint8_t next = 1;
+    const eden_room_m1_host_config config = {
+        .version = EDEN_ROOM_M1,
+        .size = sizeof(config),
+        .common = {
+            .version = EDEN_ROOM_V3,
+            .size = sizeof(eden_room_v3_config),
+            .bind = local,
+            .host = 1,
+            .entropy = room_entropy,
+            .entropy_context = &next,
+        },
+        .capacity = 4,
+        .send = room_send,
+    };
+    const uint8_t game[] = {1, 2, 3};
+    const uint8_t malformed_control[] = {'E', 'D', 'P', '3'};
+    eden_room_v3_handle* host = NULL;
+    eden_room_m1_seats seats = {0};
+    eden_room_m1_attachment attachment = {0};
+    eden_room_m1_pending_work* work = NULL;
+    uint32_t outcome = 0;
+    REQUIRE(eden_room_m1_open_host(&config, NULL, 0, 37800, 0, &host) == 0);
+    REQUIRE(eden_room_m1_ingest(host, other, game, sizeof(game), &outcome) == 0);
+    REQUIRE(outcome == EDEN_ROOM_M1_NOT_MINE);
+    REQUIRE(eden_room_m1_ingest(host, other, malformed_control, sizeof(malformed_control), &outcome) == 0);
+    REQUIRE(outcome == EDEN_ROOM_M1_QUEUED);
+    REQUIRE(eden_room_m1_occupancy(host, 1, &seats) == 0);
+    REQUIRE(seats.capacity == 4 && seats.members == 1 && seats.reserved == 0 && seats.attaching == 0);
+    REQUIRE(eden_room_m1_next_attachment(host, &attachment) == EDEN_ROOM_V3_NO_RESULT);
+    REQUIRE(eden_room_m1_host_work(host, 0, 37800, 1, &work) == EDEN_ROOM_V3_NO_RESULT);
+    REQUIRE(work == NULL);
+    REQUIRE(eden_room_v3_stop(&host) == 0 && host == NULL);
+    return 0;
+}
+
 int main(void) {
     static const uint8_t input[] = "  oO-iL 1lzx";
     static const uint8_t expected[8] = {'0', '0', '1', '1', '1', '1', 'Z', 'X'};
@@ -33,5 +88,5 @@ int main(void) {
     REQUIRE(memcmp(canonical, zero, sizeof(canonical)) == 0);
     REQUIRE(eden_room_code_canonicalize(invalid, sizeof(invalid), canonical) == 1);
     REQUIRE(memcmp(canonical, zero, sizeof(canonical)) == 0);
-    return 0;
+    return persistent_host_abi();
 }
