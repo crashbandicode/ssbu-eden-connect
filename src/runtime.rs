@@ -414,7 +414,8 @@ impl Session {
             Self::Guest(c,to) => {
                 // The links hold the room socket for their own datagrams. They go first:
                 // nothing of theirs is sent in the closing window, and the socket is this
-                // session's alone when it is closed.
+                // session's alone when it is closed. A vote this guest owes goes before.
+                depart(c);
                 c.links=None;
                 c.socket_mut().2=Some(Closing::new(Role::Guest,[*to]));
                 if local_scene::closing_window(c.socket_mut().1) { c.start_disconnect(); }
@@ -464,6 +465,7 @@ impl Session {
             Self::OfficialEntry { .. }|Self::AccountVisit { .. }=>(),
             Self::Private(p)=>p.close(),
             Self::Guest(c,to)=>{
+                depart(c);
                 c.socket_mut().2=Some(Closing::new(Role::Guest,[*to]));
                 c.start_disconnect();
             }
@@ -474,6 +476,17 @@ impl Session {
         }
     }
 }
+/// A guest's graceful leave (Ruling 754 step 4): the host is told, and this worker, never
+/// the game thread, waits at most five seconds for the host's exchange of this guest's
+/// vote, ending at once when the vote is handed over, the host is gone or the scene is lost.
+#[inline(never)]
+fn depart(c: &mut Client<Udp>) {
+    let lingered = c.linger(Duration::from_millis(crate::p2p::pairs::LINGER_MS), &mut |socket: &mut Udp| local_scene::closing_window(socket.1));
+    if lingered.end != "none" {
+        event(&format!("departure_vote end={} ms={} frames={} bytes={}", lingered.end, lingered.ms, lingered.frames, lingered.bytes));
+    }
+}
+
 // End a room before summarizing its errors, including any failure during close.
 fn leave_room(session: &mut Option<Session>) {
     if let Some(mut old) = session.take() {

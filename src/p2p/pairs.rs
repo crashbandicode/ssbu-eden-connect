@@ -17,7 +17,7 @@ use eden_mainline_adapter::secure::{
     member_control::{Introduction, MemberControl, MemberSide, Roster, RosterAddresses, CONTROL_OVERHEAD, PAIR_CANDIDATES_MAX},
     pair_session::{PairPacket, PairSession, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     authority::{AuthorityRoster, Lease, RosterTransition, Voter, VoterIdentity},
-    certification::CertificationMember,
+    certification::{CertificationMember, DepartureVote},
     planned_handover::{Manifest, PlannedHandover, Preparation, Retirement, PREPARATION_BYTES, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES},
     reachability::{Collection, Reachability},
     pair_handover::RetainedPairs,
@@ -129,6 +129,54 @@ pub(crate) trait Chair {
     fn current_certification(&self) -> Option<AuthorityRoster> { None }
     /// The electorate certified last, even while the live roster is ahead of it.
     fn certified_predecessor(&self) -> Option<AuthorityRoster> { None }
+    /// A member of `seat` said it leaves: the seat is free at once (the adapter's
+    /// `release_for_certification`). Some while its old `control` may carry its vote on
+    /// the change that takes it out, for five seconds at most.
+    fn release_for_certification(&mut self, _seat: u64, _control: &MemberControl, _now: u64) -> Option<Departure> { None }
+    /// At most one sealed frame of that exchange for the member that left.
+    fn send_departure(&mut self, _control: &mut MemberControl, _departure: &mut Departure, _now: u64, _submit: &mut dyn FnMut(&[u8]) -> bool) -> bool { false }
+    /// The vote of the member that left, on its old control. True once it counted.
+    fn receive_departure(&mut self, _control: &mut MemberControl, _departure: &Departure, _now: u64, _frame: &[u8]) -> bool { false }
+}
+
+/// One certification frame for `member` behind the control byte, queued by `send` like any
+/// sealed control message, and counted.
+fn queue_for(message: &mut [u8], member: &Id, frame: &[u8], send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool, done: &mut Certifying) -> bool {
+    let Some(out) = message.get_mut(..1 + frame.len()) else { return false };
+    out[0] = CONTROL_MESSAGE;
+    out[1..].copy_from_slice(frame);
+    let queued = send(member, Some(out));
+    if queued {
+        done.frames += 1;
+        done.bytes += out.len() as u32;
+    }
+    queued
+}
+
+/// How long a member that left may still give its vote: the adapter's departure token.
+pub(crate) const LINGER_MS: u64 = 5_000;
+
+/// The adapter's token for one graceful departure (Ruling 754 step 4). A test chair's
+/// stands in without one.
+pub(crate) struct Departure(Option<DepartureVote>);
+
+impl Departure {
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub(crate) fn of(vote: DepartureVote) -> Self { Self(Some(vote)) }
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub(crate) fn vote(&mut self) -> Option<&mut DepartureVote> { self.0.as_mut() }
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub(crate) fn get(&self) -> Option<&DepartureVote> { self.0.as_ref() }
+    #[cfg(test)]
+    pub(crate) fn stand_in() -> Self { Self(None) }
+}
+
+/// A member that left and may still give its vote: its old control, until `until`.
+struct Departed {
+    member: Id,
+    control: Box<MemberControl>,
+    departure: Departure,
+    until: u64,
 }
 
 /// What one certification pass sent, for the log and the traffic rows.
@@ -291,11 +339,14 @@ pub(crate) struct Hub {
     /// The room was handed over to this host by a planned transfer, which the adapter
     /// activated unarmed: it admits and hands over like any room by code.
     activated: bool,
+    /// Members that said they leave and may still give their vote on the change that
+    /// takes them out (Ruling 754 step 4): each seat is free already. Five seconds at most.
+    departed: Vec<Departed>,
 }
 
 impl Hub {
     pub(crate) fn new() -> Self {
-        Self { creator: None, announced: 0, committed: Vec::new(), seats: Vec::new(), introduced: Vec::new(), transfer: None, chair: None, cancelled: None, declined: None, majority_lost: 0, proof: None, taken: None, activated: false }
+        Self { creator: None, announced: 0, committed: Vec::new(), seats: Vec::new(), introduced: Vec::new(), transfer: None, chair: None, cancelled: None, declined: None, majority_lost: 0, proof: None, taken: None, activated: false, departed: Vec::new() }
     }
 
     /// Why the last hand-over that the members were ready for began nothing, and how many
@@ -509,6 +560,7 @@ impl Hub {
     #[inline(never)]
     pub(crate) fn certification_pass(&mut self, now: u64, driver: &mut dyn Chair, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> Certifying {
         let mut done = Certifying::default();
+        self.departed.retain(|gone| now < gone.until);
         if self.transfer.is_some() { return done; }
         let Some(chair) = self.chair.as_deref_mut() else { return done };
         done.installed = driver.poll_certification(chair.voter_mut(), now);
@@ -521,25 +573,51 @@ impl Hub {
         for seat in self.seats.iter_mut().filter(|seat| !seat.retired && !seat.away) {
             let Seat { control, member, retired, .. } = seat;
             driver.send_certification(control, now, &mut |frame| {
-                let Some(out) = message.get_mut(..1 + frame.len()) else { return false };
-                out[0] = CONTROL_MESSAGE;
-                out[1..].copy_from_slice(frame);
-                let queued = send(member, Some(out));
+                let queued = queue_for(&mut message, member, frame, send, &mut done);
                 *retired |= !queued;
-                if queued {
-                    done.frames += 1;
-                    done.bytes += out.len() as u32;
-                }
                 queued
             });
         }
+        // A member that left: only the exchange of its vote, on its old control.
+        for gone in &mut self.departed {
+            let Departed { control, member, departure, .. } = gone;
+            driver.send_departure(control, departure, now, &mut |frame| queue_for(&mut message, member, frame, send, &mut done));
+        }
         done
     }
+
+    /// The member `member` said it leaves (Ruling 754 step 4). Its seat is freed at once,
+    /// as at a disconnect; while no hand-over runs, its old control is kept for its vote on
+    /// the change that takes it out, five seconds at most. The seat, and whether the vote
+    /// is still awaited. None when it holds no seat here.
+    #[inline(never)]
+    pub(crate) fn depart(&mut self, member: &Id, now: u64, driver: &mut dyn Chair) -> Option<(u64, bool)> {
+        let index = self.seats.iter().position(|seat| seat.member == *member && !seat.retired && !seat.away)?;
+        let seat = self.seats[index].seat;
+        let departure = driver.release_for_certification(seat, &self.seats[index].control, now);
+        let Seat { control, .. } = self.seats.swap_remove(index);
+        self.introduced.retain(|(first, second)| first != member && second != member);
+        self.released(seat);
+        let Some(departure) = departure.filter(|_| self.transfer.is_none() && self.departed.len() < LINKS) else { return Some((seat, false)) };
+        self.departed.push(Departed { member: *member, control, departure, until: now.saturating_add(LINGER_MS) });
+        Some((seat, true))
+    }
+
+    /// The members that left and may still give their vote.
+    #[cfg(test)]
+    pub(crate) fn lingering(&self) -> usize { self.departed.len() }
 
     /// A certification frame a member sent on its own control: its vote or its install
     /// acknowledgement. False leaves the frame whole for `heard`.
     #[inline(never)]
     pub(crate) fn certification(&mut self, member: &Id, frame: &[u8], now: u64, driver: &mut dyn Chair) -> bool {
+        // A member that left: its vote, once, and then its control is let go.
+        if let Some(index) = self.departed.iter().position(|gone| gone.member == *member) {
+            let gone = &mut self.departed[index];
+            let counted = now < gone.until && driver.receive_departure(&mut gone.control, &gone.departure, now, frame);
+            if counted { self.departed.swap_remove(index); }
+            return counted;
+        }
         if self.transfer.is_some() { return false; }
         let Some(seat) = self.seats.iter_mut().find(|seat| seat.member == *member && !seat.retired) else { return false };
         driver.receive_certification(&mut seat.control, now, frame)
@@ -1193,6 +1271,11 @@ pub(crate) struct Pairs {
     /// This guest's part in the host's background certification (Ruling 754): the one
     /// exact draft it holds, kept apart from any planned attempt.
     certification: Box<CertificationMember>,
+    /// This guest said it leaves (Ruling 754 step 4): its control carries the host's
+    /// certification exchange only, read as a leaving voter's, and nothing else of the
+    /// room is read or sent. `answered`: it sealed its answer in that exchange.
+    leaving: bool,
+    answered: bool,
     /// What this guest sealed for the host and the host's queue has yet to take, in the
     /// order sealed: the host takes nothing that comes after a gap.
     outbox: VecDeque<Box<[u8]>>,
@@ -1445,7 +1528,7 @@ fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
 
 impl Pairs {
     pub(crate) fn new(control: Box<MemberControl>) -> Self {
-        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None }
+        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None }
     }
 
     /// For the room socket's gate.
@@ -1486,6 +1569,11 @@ impl Pairs {
     /// other guests go on as if this guest had what the frame gave it, and nothing sent
     /// again would change that.
     pub(crate) fn control(&mut self, frame: &[u8], own: Ipv4Addr, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Result<(), &'static str> {
+        // A guest that leaves reads the host's certification exchange and nothing else.
+        if self.leaving {
+            if self.background_certification(frame, now) { self.post(send); }
+            return Ok(());
+        }
         if let Some(roster) = self.control.open_roster(frame) {
             self.left(roster.members());
             self.links.retain(|link| roster.members().contains(&link.member));
@@ -1563,16 +1651,37 @@ impl Pairs {
     fn background_certification(&mut self, frame: &[u8], now: u64) -> bool {
         let Some(elector) = self.elector.as_deref_mut() else { return false };
         let mut scratch = vec![0; AUTHORITY_FRAME];
-        if !self.control.receive_certification(&mut self.certification, elector.voter_mut(), false, now, frame, &mut scratch) {
+        if !self.control.receive_certification(&mut self.certification, elector.voter_mut(), self.leaving, now, frame, &mut scratch) {
             return false;
         }
         let (mut out, mut plain) = (vec![0; AUTHORITY_FRAME], vec![0; AUTHORITY_FRAME]);
         let outbox = &mut self.outbox;
-        self.control.send_certification(&mut self.certification, &mut out, &mut plain, &mut scratch, |sealed| {
+        let answered = self.control.send_certification(&mut self.certification, &mut out, &mut plain, &mut scratch, |sealed| {
             outbox.push_back(sealed.into());
             true
         });
+        self.answered |= self.leaving && answered;
         true
+    }
+
+    /// This guest leaves the room (Ruling 754 step 4). From here it reads only the host's
+    /// certification exchange, as a leaving voter, and sends only its answer: whatever it
+    /// sealed for the host before is dropped (the host's control takes later frames after a
+    /// gap). Whether it has a vote the host may still ask for.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub(crate) fn leave(&mut self) -> bool {
+        self.leaving = true;
+        self.outbox.clear();
+        self.elector.is_some()
+    }
+
+    /// A guest that leaves: its answer is sealed and the host's queue took all of it.
+    /// Offers the host what is left of it first.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub(crate) fn voted(&mut self, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
+        if !self.leaving { return false; }
+        self.post(send);
+        self.answered && self.outbox.is_empty()
     }
 
     /// The cohort of a planned attempt, as the creator's roster for it named it: a new
@@ -3045,6 +3154,19 @@ mod tests {
         }
         fn current_certification(&self) -> Option<AuthorityRoster> { self.cert.as_ref()?.current.as_ref().and_then(copy_of) }
         fn certified_predecessor(&self) -> Option<AuthorityRoster> { self.cert.as_ref()?.predecessor.as_ref().and_then(copy_of) }
+        fn release_for_certification(&mut self, _: u64, _: &MemberControl, _: u64) -> Option<Departure> {
+            let cert = self.cert.as_deref_mut()?;
+            cert.departures += 1;
+            Some(Departure::stand_in())
+        }
+        fn send_departure(&mut self, _: &mut MemberControl, _: &mut Departure, _: u64, submit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+            let Some(cert) = self.cert.as_deref_mut().filter(|cert| cert.departure_queued > 0) else { return false };
+            cert.departure_queued -= 1;
+            submit(&[0xc7; RECERT_FRAME])
+        }
+        fn receive_departure(&mut self, _: &mut MemberControl, _: &Departure, _: u64, frame: &[u8]) -> bool {
+            self.cert.as_deref_mut().is_some_and(|cert| frame.first() == Some(&0xc8) && { cert.departure_votes += 1; true })
+        }
         fn freeze(&mut self, manifest: [u8; 32], _: u64) -> bool {
             self.asked.push("freeze");
             !self.retired && self.frozen.is_none() && self.frozen.replace(manifest).is_none()
@@ -4048,6 +4170,11 @@ mod tests {
         polls: usize,
         heard: usize,
         queued: usize,
+        /// Graceful departures given a token, frames still to send on a departed member's
+        /// old control (0xc7), and departure votes counted (0xc8).
+        departures: usize,
+        departure_queued: usize,
+        departure_votes: usize,
     }
 
     impl Room {
@@ -4061,7 +4188,11 @@ mod tests {
         /// One background exchange to the live cohort: every voter of the electorate
         /// certified last that is still here votes the change, and the chair and every live
         /// member install it. False when the old majority is not here: nothing changes.
-        fn recertify(&mut self, driver: &mut Driver) -> bool {
+        fn recertify(&mut self, driver: &mut Driver) -> bool { self.recertify_with(driver, &mut []) }
+
+        /// As `recertify`, with the votes of members that left gracefully: each votes on
+        /// its old control for the old half only and installs nothing.
+        fn recertify_with(&mut self, driver: &mut Driver, departed: &mut [Member]) -> bool {
             let cert = driver.cert.as_deref_mut().unwrap();
             let old = copy_of(cert.predecessor.as_ref().unwrap()).unwrap();
             let chair = self.hub.chair.as_deref_mut().unwrap();
@@ -4081,10 +4212,28 @@ mod tests {
                 if old.voters().any(|key| key == voter.identity()) { olds.push(ballot); }
                 news.push(ballot);
             }
+            for gone in departed.iter_mut() {
+                let Some(voter) = gone.pairs.elector.as_deref_mut().map(Elector::voter_mut) else { continue };
+                let Some(ballot) = voter.vote_transition(&transition, self.now) else { continue };
+                if old.voters().any(|key| key == voter.identity()) { olds.push(ballot); }
+            }
             let Some(joint) = transition.commit(&olds, &news) else { return false };
             for voter in voters { assert!(voter.install_transition(joint)); }
             (cert.current, cert.predecessor, cert.installed) = (copy_of(&next), Some(next), true);
             true
+        }
+
+        /// The member at `index` says it leaves: the hub frees its seat at once (the adapter
+        /// releases it, as `release_for_certification` does) and keeps its old control for
+        /// its vote. The member's own side, its vote with it, goes to the row.
+        fn depart(&mut self, index: usize, driver: &mut Driver) -> Member {
+            let seat = self.seats.remove(index);
+            let member = self.members.remove(index);
+            assert_eq!(self.hub.depart(&member.id, self.now, driver), Some((seat, true)));
+            assert!(self.host.release_seat(SeatId::from_raw(seat).unwrap()));
+            self.generation += 1;
+            self.announce();
+            member
         }
 
         /// One certification pass of the host's worker: what it queued, per member.
@@ -4237,6 +4386,82 @@ mod tests {
         assert_eq!(room.electorate(), electorate);
         assert_eq!(room.hub.seats.len(), 1);
         assert!(room.hub.seats.iter().all(|seat| !seat.retired));
+    }
+
+    #[test]
+    fn two_near_simultaneous_graceful_leaves_keep_the_room_certified_and_a_hand_over_then_begins() {
+        let mut room = certified_three_then_cancelled();
+        let mut driver = room.certifying();
+        // C and E say they leave together, before any certification could run (the row
+        // above loses the majority that way). Both seats are free at once; each old
+        // control is kept for its member's vote alone.
+        let mut gone = vec![room.depart(1, &mut driver)];
+        gone.push(room.depart(0, &mut driver));
+        assert_eq!((room.hub.lingering(), room.hub.seats.len(), driver.cert.as_ref().unwrap().departures), (2, 0, 2));
+        // The pass sends each of them the exchange of its vote, on its old control, and
+        // nothing else; nobody is sent away.
+        driver.cert.as_mut().unwrap().departure_queued = 8;
+        let (done, queued) = room.certification_pass(&mut driver, None);
+        assert_eq!(done.frames, 2);
+        assert_eq!(sorted(queued.iter().map(|(to, _)| *to).collect()), sorted(gone.iter().map(|member| member.id).collect()));
+        assert!(queued.iter().all(|(_, message)| message[0] == CONTROL_MESSAGE && message[1] == 0xc7));
+        // Each vote counts once, and lets its control go; nothing else is heard of them.
+        for member in &gone {
+            assert!(!room.hub.certification(&member.id, &[0x01; 8], room.now, &mut driver));
+            assert!(room.hub.certification(&member.id, &[0xc8; 8], room.now, &mut driver));
+            assert!(!room.hub.certification(&member.id, &[0xc8; 8], room.now, &mut driver));
+            assert!(!room.hub.heard(&member.id, &[0xc8; 8]));
+        }
+        assert_eq!((room.hub.lingering(), driver.cert.as_ref().unwrap().departure_votes), (0, 2));
+        // With their votes the old majority certifies the change: the room stays certified,
+        // D joins, and a hand-over then begins on the live electorate with no joint change.
+        assert!(room.recertify_with(&mut driver, &mut gone));
+        room.join(9);
+        room.settle();
+        assert!(room.recertify(&mut driver));
+        assert!(room.certification_pass(&mut driver, None).0.installed);
+        assert_eq!(sorted(room.electorate()), sorted(vec![room.hub.creator.unwrap(), room.members[0].id]));
+        driver.asked.clear();
+        assert!(room.hand_over(&mut driver));
+        assert_eq!(room.hub.declined(), (None, 0));
+        assert_eq!(driver.asked, ["freeze", "roster"]);
+    }
+
+    #[test]
+    fn a_departed_members_vote_is_awaited_five_seconds_at_most_and_its_seat_is_reused_meanwhile() {
+        let mut room = certified_three_then_cancelled();
+        room.join(8);
+        room.settle();
+        let mut driver = room.certifying();
+        // A full room (the creator and three members): one says it leaves, and a new member
+        // takes the freed seat while the old control still waits for that vote.
+        assert_eq!(room.members.len(), 3);
+        let (gone, left_at) = (room.depart(2, &mut driver), room.now);
+        room.join(9);
+        room.settle();
+        assert_eq!((room.members.len(), room.hub.seats.len(), room.hub.lingering()), (3, 3, 1));
+        assert!(room.members.iter().all(|member| member.id != gone.id));
+        // Up to the deadline the exchange goes on; at it the control is let go, and a late
+        // vote counts for nothing.
+        driver.cert.as_mut().unwrap().departure_queued = 8;
+        room.now = left_at + LINGER_MS - 1;
+        let (_, queued) = room.certification_pass(&mut driver, None);
+        assert!(queued.iter().any(|(to, message)| *to == gone.id && message[1] == 0xc7));
+        room.now += 1;
+        let (_, queued) = room.certification_pass(&mut driver, None);
+        assert!(queued.iter().all(|(to, _)| *to != gone.id));
+        assert_eq!(room.hub.lingering(), 0);
+        assert!(!room.hub.certification(&gone.id, &[0xc8; 8], room.now, &mut driver));
+        assert_eq!(driver.cert.as_ref().unwrap().departure_votes, 0);
+        // During a hand-over a member that says it leaves is out at once and owes nothing.
+        let mut room = certified_three_then_cancelled();
+        let mut driver = room.certifying();
+        assert!(room.hand_over(&mut driver));
+        let c = room.members[0].id;
+        assert!(matches!(room.hub.depart(&c, room.now, &mut driver), Some((_, false))));
+        assert_eq!(room.hub.lingering(), 0);
+        // And a member the hub does not hold frees nothing.
+        assert_eq!(room.hub.depart(&[0xee; MEMBER_ID], room.now, &mut driver), None);
     }
 
     #[test]

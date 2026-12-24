@@ -34,7 +34,7 @@ use std::{
 };
 use crate::helper::{Helper, Poll, Runner};
 use crate::model::MEMBER_ID;
-use crate::p2p::pairs::{standby::StandbyHost, Announced, Chair, Handover, Hub, Inbox, Installed, Pairs, Path as LinkPath, Prepared as SignedPrepare, Role, PAIR_FRAME};
+use crate::p2p::pairs::{standby::StandbyHost, Announced, Chair, Departure, Handover, Hub, Inbox, Installed, Pairs, Path as LinkPath, Prepared as SignedPrepare, Role, PAIR_FRAME};
 use crate::p2p::handover::{Notice, Showing, SHOWN_MS};
 use eden_mainline_adapter::secure::{authority::{AuthorityRoster, Lease, Voter}, member_control::{MemberControl, Roster}, migration::{RestoredHost, Successor}, authority_control::{Message, PLANNED_PREPARE}, planned_handover::{Manifest, PlannedHandover, Preparation, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES}, reachability::{Collection, Reachability}, shadow_control::InstalledSurvivors};
 
@@ -336,6 +336,14 @@ impl crate::client::Links for GuestLinks {
         pairs.report(&mut carry)
     }
 
+    fn leave(&mut self) -> bool { self.pairs.leave() }
+
+    fn voted(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        let Self { pairs, socket, visit, message, .. } = self;
+        let mut carry = Self::carry(socket, *visit, message, send);
+        pairs.voted(&mut carry)
+    }
+
     fn direct(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> {
         let Self { pairs, socket, visit, message, .. } = self;
         let mut carry = Self::carry(socket, *visit, message, send);
@@ -550,6 +558,26 @@ impl Chair for Leaving<'_> {
     fn current_certification(&self) -> Option<AuthorityRoster> { self.room.current_certification().and_then(crate::p2p::pairs::copy_of) }
 
     fn certified_predecessor(&self) -> Option<AuthorityRoster> { self.room.certified_predecessor().and_then(crate::p2p::pairs::copy_of) }
+
+    fn release_for_certification(&mut self, seat: u64, control: &MemberControl, now: u64) -> Option<Departure> {
+        let seat = SeatId::from_raw(seat)?;
+        self.room.release_for_certification(seat, control, now).map(Departure::of)
+    }
+
+    #[inline(never)]
+    fn send_departure(&mut self, control: &mut MemberControl, departure: &mut Departure, now: u64, submit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        let Some(vote) = departure.vote() else { return false };
+        let frame = crate::p2p::authority::MESSAGE_MAX + eden_mainline_adapter::secure::member_control::CONTROL_OVERHEAD;
+        let (mut output, mut plain, mut scratch) = (vec![0; frame], vec![0; frame], vec![0; frame]);
+        self.room.send_certification(control, Some(vote), now, &mut output, &mut plain, &mut scratch, |sealed| submit(sealed))
+    }
+
+    #[inline(never)]
+    fn receive_departure(&mut self, control: &mut MemberControl, departure: &Departure, now: u64, frame: &[u8]) -> bool {
+        let Some(vote) = departure.get() else { return false };
+        let mut scratch = vec![0; crate::p2p::authority::MESSAGE_MAX + eden_mainline_adapter::secure::member_control::CONTROL_OVERHEAD];
+        self.room.receive_certification(control, Some(vote), now, frame, &mut scratch)
+    }
 }
 
 
@@ -1516,6 +1544,16 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
             if self.hub.certification(member, frame, now_ms(), &mut Leaving { room: &mut **room, utc_ms: 0 }) { return; }
         }
         self.hub.heard(member, frame);
+    }
+
+    fn departing(&mut self, member: &[u8; MEMBER_ID]) -> Option<bool> {
+        // The adapter frees the seat itself; its vote is kept apart from every seat.
+        let room = self.room.as_mut()?;
+        let (seat, lingers) = self.hub.depart(member, now_ms(), &mut Leaving { room: &mut **room, utc_ms: 0 })?;
+        for slot in &mut self.held {
+            if slot.is_some_and(|(held, _)| held.get() == seat) { *slot = None; }
+        }
+        Some(lingers)
     }
 
     fn release(&mut self, seat: u64) {

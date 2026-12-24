@@ -120,6 +120,12 @@ pub const MEMBER_ID: usize = 16;
 /// The room message by which the host hands a member its protected room control (the
 /// roster, an introduction to another member): this byte, then the frame.
 pub const CONTROL_MESSAGE: u8 = 0x1a;
+/// A member's word on its own control channel that it leaves the room now (Ruling 754 step
+/// 4): its seat is free at once, and its connection carries only its vote on the change of
+/// the electorate that takes it out, for at most five seconds. The adapter has no sealed kind
+/// for it; it is no weaker than the transport's disconnect, which frees the seat as well, and
+/// the vote it lets through is sealed. No sealed frame is two bytes long.
+pub const LEAVING: [u8; 2] = [CONTROL_MESSAGE, 0x4c];
 /// The room message that carries a frame between two members by way of the host: this
 /// byte, a member identity, then the frame. A member names the destination; the host
 /// forwards the frame unread with the sender's identity in its place.

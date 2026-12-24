@@ -113,6 +113,25 @@ pub trait Links {
     /// A hand-over that committed: this guest's standby host, for its promotion in place
     /// to the room connection (Ruling 758), for the caller that knows its type. Once.
     fn standby_host(&mut self) -> Option<Box<dyn std::any::Any>> { None }
+    /// This guest leaves gracefully: from here `control` reads only the host's exchange of
+    /// this guest's vote, and nothing else of the room is read or sent. Whether a vote may
+    /// still be asked of it.
+    fn leave(&mut self) -> bool { false }
+    /// A guest that leaves: its vote is sealed and handed to the host's queue. Offers the
+    /// queue what is left of it first.
+    fn voted(&mut self, _send: &mut dyn FnMut(&[u8]) -> bool) -> bool { false }
+}
+
+/// How a graceful leave's wait for this guest's vote ended (Ruling 754 step 4).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+pub struct Lingered {
+    /// "none" (no vote owed, nothing sent), "delivered", "host_gone", "scene", "deadline".
+    pub end: &'static str,
+    pub ms: u64,
+    /// What this guest sent on its connection meanwhile: the notice and its vote only.
+    pub frames: u32,
+    pub bytes: u32,
 }
 
 /// What a hand-over of its room made of a guest.
@@ -522,6 +541,48 @@ impl<S: Socket> Client<S> {
     pub fn start_disconnect(&mut self) {
         for peer in self.host.connected_peers_mut() { peer.disconnect(0); }
         self.host.flush();
+    }
+    /// A member that leaves gracefully while its room certifies its electorate (Ruling 754
+    /// step 4), before the transport's disconnect: it tells the host on its control channel
+    /// (`model::LEAVING`), and this worker, never the game thread, waits at most `bound`
+    /// for the host's exchange of its vote, answering that only. It ends as soon as the
+    /// vote is handed to the queue, the host is gone, or `live` says the scene is lost.
+    /// Nothing else is read or sent meanwhile: every other packet is dropped unread.
+    #[inline(never)]
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub fn linger(&mut self, bound: Duration, live: &mut dyn FnMut(&mut S) -> bool) -> Lingered {
+        let Self { host, budget, state, links, .. } = self;
+        let mut done = Lingered { end: "none", ..Lingered::default() };
+        let (State::Joined(own), Some(links)) = (*state, links.as_mut()) else { return done };
+        if !links.leave() { return done; }
+        let start = Instant::now();
+        let (mut frames, mut bytes) = (0u32, 0u32);
+        let budget: &crate::reliable::Budget = budget;
+        let mut say = |host: &mut Host<S>, message: &[u8]| {
+            let sent = message.first() == Some(&model::CONTROL_MESSAGE) && queue(budget, host.peer_mut(rusty_enet::PeerID(0)), message);
+            if sent { frames += 1; bytes += message.len() as u32; }
+            sent
+        };
+        done.end = if !say(host, &model::LEAVING) { "host_gone" } else {
+            host.flush();
+            loop {
+                if links.voted(&mut |message| say(host, message)) { host.flush(); break "delivered"; }
+                if start.elapsed() >= bound { break "deadline"; }
+                if !live(host.socket_mut()) { break "scene"; }
+                match host.service() {
+                    Ok(Some(Event::Receive { packet, .. })) => if let Some((&model::CONTROL_MESSAGE, body)) = packet.data().split_first() {
+                        if links.control(own, body, &mut |message| say(host, message)).is_err() { break "host_gone"; }
+                        host.flush();
+                    },
+                    Ok(Some(Event::Disconnect { .. })) | Err(_) => break "host_gone",
+                    Ok(Some(_)) => (),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+        };
+        done.ms = start.elapsed().as_millis() as u64;
+        (done.frames, done.bytes) = (frames, bytes);
+        done
     }
     pub fn service_disconnect(&mut self) { let _ = self.host.service(); }
     pub fn flush_room(&mut self) { self.host.flush(); }

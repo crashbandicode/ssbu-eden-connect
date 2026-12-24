@@ -7,9 +7,12 @@ use rusty_enet::{Event, Host, HostSettings, PeerID, Socket};
 use std::time::{Duration, Instant};
 
 pub const HOST_IP: Ip = [192, 168, 1, 1];
-use crate::model::{channel_of, Occupancy, RoomSeats, CHALLENGE, CHALLENGE_MESSAGE, CONTROL_CHANNEL, CONTROL_MESSAGE, MEMBER_ID, PAIR_FRAME_MAX, PAIR_MESSAGE, PROOF};
+use crate::model::{channel_of, Occupancy, RoomSeats, CHALLENGE, CHALLENGE_MESSAGE, CONTROL_CHANNEL, CONTROL_MESSAGE, LEAVING, MEMBER_ID, PAIR_FRAME_MAX, PAIR_MESSAGE, PROOF};
 const PENDING_LIMIT: usize = 2;
 const ADMISSION_TIME: Duration = Duration::from_secs(5);
+/// How long the connection of a member that said it leaves is kept for its vote: the
+/// adapter's departure token holds five seconds.
+const LINGER: Duration = Duration::from_secs(5);
 /// How long a guest that proved a room's code keeps its seat before it has joined the room.
 const MAX_JOIN_BYTES: usize = 4096;
 const MAX_GAME_NAME: usize = 256;
@@ -137,6 +140,11 @@ pub trait Seats<A> {
     fn member(&mut self, _seat: u64, _room: Ip) -> Sealed { Sealed::Unused }
     /// A frame that the member with this identity sent the host on its sealed channel.
     fn heard(&mut self, _member: &[u8; MEMBER_ID], _frame: &[u8]) {}
+    /// The member with this identity said it leaves (`model::LEAVING`). The admission
+    /// frees its seat itself, at once: None when it does not know the member. Some(true)
+    /// while the member's connection may still carry its vote (at most five seconds, then
+    /// `heard` hears nothing more of it); Some(false) when nothing is owed.
+    fn departing(&mut self, _member: &[u8; MEMBER_ID]) -> Option<bool> { None }
     /// A room that was handed over: a connection from `address`, challenged for `seat` and
     /// not joined yet, sent `frame` on the sealed channel a member of that room kept.
     /// Whether it proved to be that member. Only then does `verify` take its Join, and
@@ -227,6 +235,10 @@ pub struct Server<S: Socket> {
     released: Vec<u64>,
     /// The identity of each member of a room by code that has one, by connection.
     identities: Vec<(PeerID, [u8; MEMBER_ID])>,
+    /// Members that said they leave (`model::LEAVING`): no longer in the room and their
+    /// seat free, each connection kept until its deadline for that member's sealed vote
+    /// only (Ruling 754 step 4).
+    lingering: Vec<(PeerID, [u8; MEMBER_ID], Instant)>,
     pending: Vec<(PeerID, Instant)>,
     pending_limit: usize,
     /// A room that was handed over: the room addresses of the members that stayed. Each
@@ -462,6 +474,7 @@ impl<S: Socket> Server<S> {
             pending_limit,
             released: Vec::new(),
             identities: Vec::new(),
+            lingering: Vec::new(),
             delivery: Delivery::default(),
             reserved: Vec::new(),
             cursor: pool_index(HOST_IP, HOST_IP).unwrap_or(0),
@@ -588,6 +601,10 @@ impl<S: Socket> Server<S> {
         if let Some(&(_, member)) = self.identities.iter().find(|(peer, _)| *peer == id) {
             return seats.heard(&member, body);
         }
+        // A member that left and owes its vote: that vote only, and nothing else of it.
+        if let Some(&(_, member, _)) = self.lingering.iter().find(|(peer, ..)| *peer == id) {
+            return seats.heard(&member, body);
+        }
         let waiting = self.pending.iter().any(|(peer, _)| *peer == id);
         if !self.seat(id).zip(from).is_some_and(|(seat, from)| waiting && seats.returned(seat, from, body)) {
             self.delivery.rejected += 1;
@@ -596,6 +613,33 @@ impl<S: Socket> Server<S> {
     /// A member is gone: its place in the room is free, and so is its seat.
     fn unseat(&mut self, id: PeerID) -> Option<Ip> {
         self.detach(id);
+        self.vacate(id)
+    }
+    /// A member said it leaves (`model::LEAVING`): the admission freed its seat already,
+    /// so nothing is released for this connection again. It is out of the room now, as
+    /// at a disconnect; its connection lingers for its vote alone, or is let go. False
+    /// when the admission does not know it.
+    fn depart(&mut self, id: PeerID, seats: &mut dyn Seats<S::Address>, lost: &mut dyn FnMut(Ip)) -> bool {
+        let Some(&(_, member)) = self.identities.iter().find(|(peer, _)| *peer == id) else { return false };
+        let Some(lingers) = seats.departing(&member) else { return false };
+        self.identities.retain(|(peer, _)| *peer != id);
+        if let Access::Granted(attaching) = &mut self.access { attaching.retain(|attach| attach.peer != id); }
+        if lingers {
+            self.lingering.push((id, member, Instant::now() + LINGER));
+        } else {
+            self.host.peer_mut(id).disconnect_later(0);
+        }
+        if let Some(ip) = self.vacate(id) {
+            self.delivery.left += 1;
+            lost(ip);
+            self.publish_roster(None);
+        }
+        true
+    }
+    /// The members that left and still owe their vote.
+    #[cfg(test)]
+    pub fn lingering(&self) -> usize { self.lingering.len() }
+    fn vacate(&mut self, id: PeerID) -> Option<Ip> {
         let index = self.members.iter().position(|m| m.peer == Some(id))?;
         let ip = self.members.remove(index).ip;
         // How far the cursor must go to reach it: once round the pool when it stands on it.
@@ -615,6 +659,7 @@ impl<S: Socket> Server<S> {
     }
     fn remove_peer(&mut self, id: PeerID) -> Option<Ip> {
         self.pending.retain(|(p,_)| *p != id);
+        self.lingering.retain(|(peer, ..)| *peer != id);
         self.unseat(id)
     }
 
@@ -682,6 +727,11 @@ impl<S: Socket> Server<S> {
         while let Some(&(id,_))=self.pending.iter().find(|(_,at)|now>=*at) {
             self.disconnect_pending(id);
             self.delivery.expired+=1;
+        }
+        // A member that left and did not vote in time: its connection is let go.
+        while let Some(index)=self.lingering.iter().position(|(.., until)|now>=*until) {
+            let (id, ..)=self.lingering.swap_remove(index);
+            self.host.peer_mut(id).disconnect_later(0);
         }
     }
     fn route(&mut self, source: Option<PeerID>, wire: &[u8]) -> Option<bool> {
@@ -777,7 +827,10 @@ impl<S: Socket> Server<S> {
     /// member leaves instead and can join again; the others then learn who is left. False
     /// when the message was not queued.
     pub fn send_member(&mut self, member: &[u8; MEMBER_ID], message: Option<&[u8]>) -> bool {
-        let Some(&(peer, _)) = self.identities.iter().find(|(_, held)| held == member) else { return false };
+        // A member that left and owes its vote is reached until its deadline.
+        let peer = self.identities.iter().find(|(_, held)| held == member).map(|(peer, _)| *peer)
+            .or_else(|| self.lingering.iter().find(|(_, held, _)| held == member).map(|(peer, ..)| *peer));
+        let Some(peer) = peer else { return false };
         // A retiring room: only the hand-over's sealed word, and nobody is sent away for
         // anything else that was not sent.
         if self.retiring && message.is_some_and(|message| message.first() != Some(&CONTROL_MESSAGE)) { return false; }
@@ -905,6 +958,8 @@ impl<S: Socket> Server<S> {
                         4 => {self.delivery.rejected+=1;}
                         // A member's own sealed word to the host, or that of a member
                         // returning to a room that was handed over.
+                        // A member that says it leaves: out of the room at once.
+                        CONTROL_MESSAGE if body == &LEAVING[1..] => if !self.depart(id, seats, lost) { self.delivery.rejected += 1; },
                         CONTROL_MESSAGE => self.sealed(id, from.as_ref(), body, seats),
                         PAIR_MESSAGE => match self.relayed(id, body) {
                             Some((to, message)) => {
@@ -1069,11 +1124,14 @@ mod tests {
         members: Vec<(u64, [u8; MEMBER_ID])>,
         /// What each member sent the host on its sealed channel, in order.
         heard: Vec<([u8; MEMBER_ID], Vec<u8>)>,
+        /// What `departing` answers, and the members that said they leave.
+        lingers: Option<bool>,
+        departs: Vec<[u8; MEMBER_ID]>,
     }
 
     impl<A> Default for Held<A> {
         fn default() -> Self {
-            Self { seats: Vec::new(), attached: Vec::new(), released: Vec::new(), challenges: 0, verified: 0, returning: Vec::new(), proved: Vec::new(), require_key: false, keyed: Vec::new(), members: Vec::new(), heard: Vec::new() }
+            Self { seats: Vec::new(), attached: Vec::new(), released: Vec::new(), challenges: 0, verified: 0, returning: Vec::new(), proved: Vec::new(), require_key: false, keyed: Vec::new(), members: Vec::new(), heard: Vec::new(), lingers: None, departs: Vec::new() }
         }
     }
 
@@ -1127,6 +1185,124 @@ mod tests {
             self.members.iter().find(|(held, _)| *held == seat).map_or(Sealed::Unused, |&(_, member)| Sealed::Member(member))
         }
         fn heard(&mut self, member: &[u8; MEMBER_ID], frame: &[u8]) { self.heard.push((*member, frame.to_vec())); }
+        fn departing(&mut self, member: &[u8; MEMBER_ID]) -> Option<bool> {
+            self.departs.push(*member);
+            self.lingers
+        }
+    }
+
+    /// A member that leaves gracefully (Ruling 754 step 4), joined to a real host over
+    /// loopback. The host's exchange of its vote is `[1]` from the host, `[2]` back.
+    struct Voting { voted: bool, leaves: bool, heard: Vec<Vec<u8>> }
+    impl crate::client::Links for Voting {
+        fn control(&mut self, _: std::net::Ipv4Addr, frame: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
+            self.heard.push(frame.to_vec());
+            if frame == [1] { self.voted = send(&[CONTROL_MESSAGE, 2]); }
+            Ok(())
+        }
+        fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+        fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+        fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
+        fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+        fn leave(&mut self) -> bool { self.leaves }
+        fn voted(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> bool { self.voted }
+    }
+
+    const VOTER: [u8; MEMBER_ID] = [0xc8; MEMBER_ID];
+
+    /// A host by code and one member of it (seat 7, `VOTER`), joined.
+    fn voting(lingers: Option<bool>, leaves: bool) -> (Server<UdpSocket>, crate::client::Client<UdpSocket>, Held) {
+        use crate::client::{Client, State};
+        let mut server = Server::by_code(UdpSocket::bind("127.0.0.1:0").unwrap(), 24872, "Host", RoomSeats::new(4).unwrap()).unwrap();
+        let to = server.socket_mut().local_addr().unwrap();
+        let guest = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut held = Held { seats: vec![(7, guest.local_addr().unwrap())], members: vec![(7, VOTER)], lingers, ..Held::default() };
+        let prove: crate::client::Prove = Box::new(|challenge: &[u8; CHALLENGE], covered: &[u8]| super::proof(Held::<std::net::SocketAddr>::proof(7, challenge, covered).as_bytes()));
+        let mut client = Client::by_code(guest, to, "Guest0", prove).unwrap();
+        client.links = Some(Box::new(Voting { voted: false, leaves, heard: Vec::new() }));
+        for _ in 0..200 {
+            client.tick_room(|| true, |_, _| None);
+            server.tick(|| true, |_, _| None, |_| (), &mut held).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            if matches!(client.state, State::Joined(_) | State::End(_)) { break; }
+        }
+        assert!(matches!(client.state, State::Joined(_)));
+        assert_eq!(server.member_count(), 2);
+        (server, client, held)
+    }
+
+    #[test]
+    fn a_member_that_says_it_leaves_is_out_at_once_and_its_link_carries_only_its_vote() {
+        let (mut server, mut client, mut held) = voting(Some(true), true);
+        let wire = message(HOST_IP, [255; 4], true);
+        let (mut asked, mut passes) = (false, 0);
+        let lingered = client.linger(Duration::from_secs(5), &mut |_| {
+            passes += 1;
+            server.tick(|| true, |_, _| None, |_| (), &mut held).unwrap();
+            // Once the member is out: game data for the room, then the host's exchange.
+            if !asked && server.lingering() == 1 {
+                assert!(server.send_room(&wire));
+                asked = server.send_member(&VOTER, Some(&[CONTROL_MESSAGE, 1]));
+                server.flush();
+            }
+            true
+        });
+        // Ends the moment the vote is handed over: the notice and the vote, nothing else.
+        assert_eq!((lingered.end, lingered.frames, lingered.bytes), ("delivered", 2, (LEAVING.len() + 2) as u32));
+        assert!(lingered.ms < 5_000 && passes > 0);
+        for _ in 0..100 {
+            server.tick(|| true, |_, _| None, |_| (), &mut held).unwrap();
+            if held.heard.len() == 1 { break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Out of the room at once: its seat is the admission's again, never released twice.
+        assert_eq!((held.departs.as_slice(), server.member_count(), server.delivery.left), (&[VOTER][..], 1, 1));
+        assert!(held.released.is_empty());
+        // The host heard its vote on its old connection, and it heard nothing but the
+        // host's exchange: no game data reached the link.
+        assert_eq!(held.heard, [(VOTER, vec![2])]);
+        assert_eq!(server.delivery.rejected, 0);
+    }
+
+    #[test]
+    fn a_leaving_members_wait_ends_at_its_bound_on_scene_loss_and_when_the_host_lets_it_go() {
+        // Nobody asks for the vote: the bound ends it, with the notice the only frame sent.
+        let (mut server, mut client, mut held) = voting(Some(true), true);
+        let lingered = client.linger(Duration::from_millis(300), &mut |_| { server.tick(|| true, |_, _| None, |_| (), &mut held).unwrap(); true });
+        assert_eq!((lingered.end, lingered.frames, lingered.bytes), ("deadline", 1, LEAVING.len() as u32));
+        assert!((300..1_000).contains(&lingered.ms), "{}", lingered.ms);
+        // The scene is lost on the third pass.
+        let (mut server, mut client, mut held) = voting(Some(true), true);
+        let mut passes = 0;
+        let lingered = client.linger(Duration::from_secs(5), &mut |_| { passes += 1; server.tick(|| true, |_, _| None, |_| (), &mut held).unwrap(); passes < 3 });
+        assert_eq!((lingered.end, lingered.frames, passes), ("scene", 1, 3));
+        // The host owes it nothing and lets the connection go: the wait ends with it.
+        let (mut server, mut client, mut held) = voting(Some(false), true);
+        let lingered = client.linger(Duration::from_secs(5), &mut |_| { server.tick(|| true, |_, _| None, |_| (), &mut held).unwrap(); true });
+        assert_eq!((lingered.end, lingered.frames), ("host_gone", 1));
+        assert!(lingered.ms < 5_000);
+        assert_eq!((server.member_count(), server.lingering()), (1, 0));
+        // A member with no vote sends nothing and does not wait.
+        let (_, mut client, _) = voting(Some(true), false);
+        assert_eq!(client.linger(Duration::from_secs(5), &mut |_| true), crate::client::Lingered { end: "none", ..Default::default() });
+    }
+
+    #[test]
+    fn the_host_lets_a_leaving_members_link_go_at_its_deadline_and_hears_a_notice_from_members_only() {
+        let (mut server, _client, mut held) = voting(Some(true), true);
+        // An unknown member's notice frees nothing.
+        held.lingers = None;
+        let id = server.identities[0].0;
+        assert!(!server.depart(id, &mut held, &mut |_| ()));
+        assert_eq!(server.member_count(), 2);
+        held.lingers = Some(true);
+        assert!(server.depart(id, &mut held, &mut |_| ()));
+        assert_eq!((server.member_count(), server.lingering()), (1, 1));
+        // Reached for its vote until the deadline, then let go.
+        assert!(server.send_member(&VOTER, Some(&[CONTROL_MESSAGE, 1])));
+        server.expire(Instant::now() + LINGER);
+        assert_eq!(server.lingering(), 0);
+        assert!(!server.send_member(&VOTER, Some(&[CONTROL_MESSAGE, 1])));
     }
 
     /// What a proof covers of `join_request(nick, ..)`.
