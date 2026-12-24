@@ -611,7 +611,7 @@ impl Inbox {
                 return true;
             }
             (datagram.len() == PROBE_LEN).then(|| &datagram[24..40])
-        } else if datagram.starts_with(b"EDMT\x01") {
+        } else if datagram.starts_with(b"EDMT\x02") {
             (PAIR_OVERHEAD + 1..=PAIR_FRAME).contains(&datagram.len()).then(|| &datagram[8..24])
         } else {
             return false;
@@ -1179,9 +1179,9 @@ impl Pairs {
         let Self { links, frame, packet, mail, .. } = self;
         let link = links.iter_mut().find(|link| link.member == *member)?;
         let Some(opened) = link.session.open(Transport::Hub, sealed, &mut packet[..]) else {
-            // EDMT v1 Offer (two u64s). These public fields only select what to
+            // EDMT v2 Offer (two u64s). These public fields only select what to
             // retain for this link. Proof and acceptance both stay in the adapter.
-            if !link.ended && !link.direct && sealed.starts_with(b"EDMT\x01\x02")
+            if !link.ended && !link.direct && sealed.starts_with(b"EDMT\x02\x02")
                 && sealed.get(8..24) == Some(&link.session.identity().pair[..])
                 && sealed.len() == PAIR_OVERHEAD + 16
             {
@@ -2016,7 +2016,7 @@ mod tests {
         // No more than one pass reads.
         assert_eq!(std::iter::from_fn(|| inbox.take()).count(), HELD);
         // A pair frame of a wrong size is the pairs' and dropped.
-        assert!(inbox.offer(from, b"EDMT\x01") && inbox.take().is_none());
+        assert!(inbox.offer(from, b"EDMT\x02") && inbox.take().is_none());
     }
 
     /// What the stand-in driver hands out in place of the room's last state.

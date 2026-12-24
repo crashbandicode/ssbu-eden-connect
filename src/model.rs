@@ -124,9 +124,9 @@ pub const CONTROL_MESSAGE: u8 = 0x1a;
 /// byte, a member identity, then the frame. A member names the destination; the host
 /// forwards the frame unread with the sender's identity in its place.
 pub const PAIR_MESSAGE: u8 = 0x1b;
-/// The largest frame two members exchange: 1,024 bytes of payload under a 32-byte header
-/// and a 16-byte tag.
-pub const PAIR_FRAME_MAX: usize = 32 + 1_024 + 16;
+/// The largest frame two members exchange: 1,024 bytes of payload under the 40-byte EDMT v2
+/// header and a 16-byte tag (1,080 bytes; the payload limit is unchanged).
+pub const PAIR_FRAME_MAX: usize = 40 + 1_024 + 16;
 
 /// The join request of a room by code. `prove` is handed the bytes a proof covers, the
 /// request from its nickname length to its version, and the proof it returns travels in the
@@ -275,7 +275,7 @@ mod tests {
         assert_eq!(&request[request.len() - 4..], &[0; 4], "an empty token");
         assert_eq!(proved_join("Guest", |_| None), None);
         assert_eq!((CHALLENGE, PROOF, CHALLENGE_MESSAGE), (16, 32, 25));
-        assert_eq!((MEMBER_ID, CONTROL_MESSAGE, PAIR_MESSAGE, PAIR_FRAME_MAX), (16, 26, 27, 1_072));
+        assert_eq!((MEMBER_ID, CONTROL_MESSAGE, PAIR_MESSAGE, PAIR_FRAME_MAX), (16, 26, 27, 1_080));
     }
     #[test] fn any_host_address_is_assigned_on_its_own_subnet() {
         // An Eden room may assign outside 192.168/16.

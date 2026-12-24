@@ -8,13 +8,15 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::authority_control::{Message, PAYLOAD_MAX};
+use super::authority_control::{Message, PAYLOAD_MAX, REACHABILITY_COLLECTION};
 use super::pair_delivery::Delivery;
+use super::pair_handover::{Drain, RetainedPairs, Transfer};
 use super::pairs::{
     Cutover, PairIdentity, PairTransport, ProbeAction, ProbeKey, RouteProof, Transport,
 };
 
-const HEADER: usize = 32;
+const HEADER: usize = 40;
+const CURRENT: &[u8; 5] = b"EDMT\x02";
 const TAG: usize = 16;
 const DATA: u8 = 1;
 const OFFER: u8 = 2;
@@ -22,6 +24,8 @@ const ACCEPT: u8 = 3;
 const FALLBACK: u8 = 4;
 const DELIVERY_ACK: u8 = 5;
 const AUTHORITY: u8 = 6;
+const DRAIN_BOUNDARY: u8 = 7;
+const DRAIN_ACK: u8 = 8;
 const RETAINED: u8 = 1;
 const ACK_BYTES: usize = 8;
 const SWITCH_BYTES: usize = 16;
@@ -32,6 +36,24 @@ pub const AUTHORITY_PAYLOAD_MAX: usize = PAYLOAD_MAX;
 struct FrameKeys {
     tx: Zeroizing<[u8; 32]>,
     rx: Zeroizing<[u8; 32]>,
+}
+
+struct PendingTerm {
+    drain: Drain,
+    marker: FrameKeys,
+    data: FrameKeys,
+}
+
+#[derive(Clone, Copy)]
+pub struct HandoverFrame {
+    transfer: Transfer,
+    kind: u8,
+    boundary: u64,
+    sequence: u64,
+}
+
+impl HandoverFrame {
+    pub fn is_ack(self) -> bool { self.kind == DRAIN_ACK }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -60,13 +82,20 @@ pub struct PairSession {
     authority_seen: u64,
     migration: Zeroizing<[u8; 32]>,
     migrated_term: u64,
+    traffic_term: u64,
+    pending_term: Option<Box<PendingTerm>>,
+    handover_sent: u64,
+    handover_seen: u64,
+    live_roster: u64,
     delivery: Delivery,
     ack_sent: u64,
     ack_seen: u64,
     control_sent: u64,
     control_seen: u64,
     direct_ended: bool,
+    last_direct_evidence_ms: Option<u64>,
     successor_route: Option<Arc<()>>,
+    shadow_nonces: Option<Arc<super::shadow_control::ShadowNonces>>,
 }
 
 impl PairSession {
@@ -125,18 +154,29 @@ impl PairSession {
             authority_seen: 0,
             migration: if side == 0 { migration.tx } else { migration.rx },
             migrated_term: identity.coordinator_generation,
+            traffic_term: identity.coordinator_generation,
+            pending_term: None,
+            handover_sent: 0,
+            handover_seen: 0,
+            live_roster: identity.roster_generation,
             delivery: Delivery::new(),
             ack_sent: 0,
             ack_seen: 0,
             control_sent: 0,
             control_seen: 0,
             direct_ended: false,
+            last_direct_evidence_ms: None,
             successor_route: None,
+            shadow_nonces: None,
         })
     }
 
     pub fn identity(&self) -> PairIdentity {
-        self.identity
+        PairIdentity {
+            coordinator_generation: self.traffic_term,
+            roster_generation: self.live_roster,
+            ..self.identity
+        }
     }
 
     /// The caller must retain this live session and its transport on the same
@@ -146,14 +186,16 @@ impl PairSession {
             return None;
         }
         let endpoint = self.proof.route()?;
+        let identity = self.identity();
         let live = self.successor_route.get_or_insert_with(Default::default);
         Some(super::migration::VerifiedRoute::new(
-            self.identity,
+            identity,
             usize::from(self.side),
             endpoint,
             self.peer.clone(),
             Arc::downgrade(live),
             self.migration.clone(),
+            self.shadow_nonces.get_or_insert_with(Default::default).clone(),
         ))
     }
 
@@ -166,7 +208,9 @@ impl PairSession {
     }
 
     pub fn probe(&mut self, now_ms: u64) -> Option<[u8; super::pairs::PROBE_LEN]> {
-        if self.peer.strong_count() == 0 || self.direct_ended {
+        if self.peer.strong_count() == 0 || self.direct_ended
+            || self.traffic_term != self.identity.coordinator_generation
+        {
             return None;
         }
         self.proof.probe(now_ms)
@@ -178,11 +222,17 @@ impl PairSession {
         packet: &[u8],
         now_ms: u64,
     ) -> Option<ProbeAction> {
-        if self.peer.strong_count() == 0 || self.direct_ended {
+        if self.peer.strong_count() == 0 || self.direct_ended
+            || self.traffic_term != self.identity.coordinator_generation
+        {
             return None;
         }
         let result = self.proof.receive(from, packet, now_ms);
-        self.transport.proved(&self.proof);
+        if result.as_ref().is_some_and(|action| action.established.is_some())
+            && self.transport.proved(&self.proof)
+        {
+            self.last_direct_evidence_ms = Some(now_ms);
+        }
         result
     }
 
@@ -226,9 +276,17 @@ impl PairSession {
         self.peer.strong_count() != 0 && self.delivery.awaiting_ack()
     }
 
+    /// Hold application data at the caller without invalidating a proved route.
+    pub fn handover_pending(&self) -> bool {
+        self.peer.strong_count() != 0 && self.pending_term.is_some()
+    }
+
     pub fn send_blocked(&self) -> bool {
         if self.peer.strong_count() == 0 {
             return false;
+        }
+        if self.pending_term.is_some() {
+            return true;
         }
         match self.transport.next_path() {
             Some(Transport::Direct(_)) => self.delivery.full(),
@@ -291,11 +349,193 @@ impl PairSession {
         Some((path, size))
     }
 
+    /// Call once the authenticated replacement carrier is installed. New
+    /// data waits for the negotiated boundary; existing datagrams can drain.
+    #[inline(never)]
+    pub fn begin_handover(&mut self, room: &RetainedPairs) -> bool {
+        if self.peer.strong_count() == 0 || self.pending_term.is_some() {
+            return false;
+        }
+        let Some(transfer) = room.transfer(self.identity, self.traffic_term) else { return false };
+        let marker = self.term_keys(transfer, b"multi/v6/pair/handover");
+        let data = self.term_keys(transfer, b"multi/v6/pair/data");
+        self.pending_term = Some(Box::new(PendingTerm {
+            drain: Drain::new(transfer, self.delivery.sent_through()),
+            marker,
+            data,
+        }));
+        true
+    }
+
+    /// Use only on the exact authenticated replacement carrier. Call
+    /// handover_queued after the immutable encrypted bytes enter its queue.
+    pub fn handover_frame(&self, output: &mut [u8]) -> Option<(HandoverFrame, usize)> {
+        let pending = self.pending_term.as_ref()?;
+        let (kind, boundary) = if let Some(offer) = pending.drain.offer() {
+            (DRAIN_BOUNDARY, offer)
+        } else {
+            (DRAIN_ACK, pending.drain.ack(self.delivery.received_through())?)
+        };
+        let transfer = pending.drain.transfer;
+        let sequence = self.handover_sent.checked_add(1)?;
+        let len = self.seal_term(
+            &pending.marker.tx, [kind, 0], (sequence, transfer.term),
+            &boundary.to_be_bytes(), output,
+        )?;
+        Some((HandoverFrame { transfer, kind, boundary, sequence }, len))
+    }
+
+    pub fn handover_queued(&mut self, frame: HandoverFrame) -> bool {
+        let Some(pending) = self.pending_term.as_mut() else { return false };
+        if frame.transfer != pending.drain.transfer
+            || self.handover_sent.checked_add(1) != Some(frame.sequence)
+        {
+            return false;
+        }
+        if frame.kind == DRAIN_BOUNDARY && pending.drain.offer() == Some(frame.boundary) {
+            pending.drain.offer_sent();
+        } else if frame.kind == DRAIN_ACK
+            && pending.drain.ack(self.delivery.received_through()) == Some(frame.boundary)
+        {
+            pending.drain.ack_sent();
+        } else {
+            return false;
+        }
+        self.handover_sent = frame.sequence;
+        true
+    }
+
+    /// The caller dispatches this on the replacement control, never the
+    /// old hub. The receiver still proves the pair and transfer end to end.
+    pub fn receive_handover(&mut self, wire: &[u8]) -> bool {
+        let Some(pending) = self.pending_term.as_mut() else { return false };
+        if self.peer.strong_count() == 0 || wire.len() != PAIR_OVERHEAD + ACK_BYTES
+            || &wire[..5] != CURRENT || wire[6] != self.side ^ 1 || wire[7] != 0
+            || wire[8..24] != self.identity.pair
+            || wire[32..40] != pending.drain.transfer.term.to_be_bytes()
+            || !matches!(wire[5], DRAIN_BOUNDARY | DRAIN_ACK)
+        {
+            return false;
+        }
+        let sequence = u64::from_be_bytes(wire[24..32].try_into().expect("checked header"));
+        if sequence <= self.handover_seen {
+            return false;
+        }
+        let (header, body) = wire.split_at(HEADER);
+        let (body, tag) = body.split_at(ACK_BYTES);
+        let mut plaintext = [0; ACK_BYTES];
+        if open(&pending.marker.rx, sequence, header, body, tag, &mut plaintext).is_none() {
+            return false;
+        }
+        let boundary = u64::from_be_bytes(plaintext);
+        let accepted = if wire[5] == DRAIN_BOUNDARY {
+            pending.drain.see_offer(boundary, self.delivery.received_through())
+        } else {
+            pending.drain.see_ack(boundary)
+        };
+        if accepted {
+            self.handover_seen = sequence;
+        }
+        accepted
+    }
+
+    /// Accept early new-term data on the replacement channel only after the
+    /// old prefix drained and this receiver authenticated retirement.
+    pub fn open_handover_data(
+        &mut self, room: &RetainedPairs, from: Transport, frame: &[u8], output: &mut [u8],
+    ) -> Option<PairPacket> {
+        let pending = self.pending_term.as_ref()?;
+        if self.peer.strong_count() == 0 || !room.retired()
+            || room.transfer(self.identity, self.traffic_term) != Some(pending.drain.transfer)
+            || !(PAIR_OVERHEAD + 1..=PAIR_OVERHEAD + PAIR_PAYLOAD_MAX).contains(&frame.len())
+            || &frame[..5] != CURRENT || frame[5] != DATA || frame[6] != self.side ^ 1
+            || frame[7] > RETAINED || frame[8..24] != self.identity.pair
+            || frame[32..40] != pending.drain.transfer.term.to_be_bytes()
+        {
+            return None;
+        }
+        let sequence = u64::from_be_bytes(frame[24..32].try_into().ok()?);
+        let retained = frame[7] == RETAINED;
+        if !pending.drain.allows_new(sequence) || !self.transport.allows_data(sequence, from)
+            || matches!(from, Transport::Direct(_)) && !retained
+        {
+            return None;
+        }
+        let len = frame.len() - PAIR_OVERHEAD;
+        let plaintext = output.get_mut(..len)?;
+        let (header, tail) = frame.split_at(HEADER);
+        let (body, tag) = tail.split_at(len);
+        open(&pending.data.rx, sequence, header, body, tag, plaintext)?;
+        if self.delivery.receive(sequence, retained) {
+            return Some(PairPacket::Data(len));
+        }
+        plaintext.zeroize();
+        None
+    }
+
+    pub fn handover_drained(&self) -> bool {
+        self.pending_term.as_ref().is_some_and(|pending| pending.drain.complete())
+    }
+
+    pub fn cancel_handover(&mut self, room: &RetainedPairs) -> bool {
+        if room.retired() || !self.pending_term.as_ref().is_some_and(|pending| {
+            room.transfer(self.identity, self.traffic_term) == Some(pending.drain.transfer)
+        }) {
+            return false;
+        }
+        self.pending_term = None;
+        // A sealed but unqueued boundary may exist in the caller's scratch.
+        // Never reuse its directional AEAD sequence after cancellation.
+        self.handover_sent = self.handover_sent.saturating_add(1);
+        true
+    }
+
+    #[inline(never)]
+    pub fn install_handover(&mut self, room: &mut RetainedPairs) -> bool {
+        let Some(pending) = self.pending_term.as_ref().filter(|pending| pending.drain.complete()) else {
+            return false;
+        };
+        if self.peer.strong_count() == 0 {
+            return false;
+        }
+        let term = pending.drain.transfer;
+        let Some(owner) = room.adopt(self.identity, self.traffic_term, term) else { return false };
+        let controls = self.term_keys(term, b"multi/v6/pair/switch");
+        let ack = self.term_keys(term, b"multi/v6/pair/delivery-ack");
+        let authority = self.term_keys(term, b"multi/v6/pair/authority");
+        let pending = self.pending_term.take().expect("reserved handover");
+        let acknowledged = self.delivery.acknowledge(pending.drain.local_boundary());
+        debug_assert!(acknowledged);
+        self.peer = owner;
+        self.traffic_term = term.term;
+        self.live_roster = term.roster;
+        self.data = pending.data;
+        self.controls = controls;
+        self.ack = ack;
+        self.authority = authority;
+        self.last_direct_evidence_ms = None;
+        true
+    }
+
+    fn term_keys(&self, transfer: Transfer, label: &[u8]) -> FrameKeys {
+        let derive = |direction| {
+            let mut key = Zeroizing::new([0; 32]);
+            Hkdf::<Sha256>::new(Some(&transfer.digest), &self.migration[..])
+                .expand_multi_info(
+                    &[label, &self.identity.room, &transfer.term.to_be_bytes(), &transfer.roster.to_be_bytes(), &self.identity.pair,
+                        &self.identity.members[0], &self.identity.members[1], &[direction]],
+                    &mut key[..],
+                ).expect("fixed key length");
+            key
+        };
+        FrameKeys { tx: derive(self.side), rx: derive(self.side ^ 1) }
+    }
+
     /// Carry signed authority messages separately from ordered gameplay.
     /// The caller retries the transaction if the peer is temporarily unreachable.
     pub fn seal_authority(&mut self, payload: &[u8], output: &mut [u8]) -> Option<(Transport, usize)> {
         let message = Message::decode(payload)?;
-        if self.peer.strong_count() == 0
+        if self.peer.strong_count() == 0 || message.kind() >= REACHABILITY_COLLECTION
             || !message.matches_sender(
                 self.identity.room, self.identity.members[usize::from(self.side)], false,
             )
@@ -310,10 +550,34 @@ impl PairSession {
         Some((path, size))
     }
 
+    /// Direct receipt evidence is emitted only after pair authentication.
+    pub fn open_at(
+        &mut self, from: Transport, frame: &[u8], output: &mut [u8], now_ms: u64,
+    ) -> Option<PairPacket> {
+        let packet = self.open(from, frame, output)?;
+        if matches!(from, Transport::Direct(_))
+            && matches!(packet, PairPacket::Data(_) | PairPacket::DeliveryAcknowledged(_))
+            && !self.direct_ended
+        {
+            self.last_direct_evidence_ms = Some(now_ms);
+        }
+        Some(packet)
+    }
+
+    pub fn direct_evidence(&self) -> Option<super::reachability::DirectEvidence> {
+        if self.peer.strong_count() == 0 || self.direct_ended {
+            return None;
+        }
+        Some(super::reachability::DirectEvidence::new(
+            self.identity, self.traffic_term, self.last_direct_evidence_ms?,
+        ))
+    }
+
     pub fn open(&mut self, from: Transport, frame: &[u8], output: &mut [u8]) -> Option<PairPacket> {
         if self.peer.strong_count() == 0
             || !(PAIR_OVERHEAD + 1..=PAIR_OVERHEAD + PAIR_PAYLOAD_MAX).contains(&frame.len())
-            || &frame[..5] != b"EDMT\x01"
+            || &frame[..5] != CURRENT
+            || frame[32..40] != self.traffic_term.to_be_bytes()
             || frame[6] != (self.side ^ 1)
             || frame[8..24] != self.identity.pair
             || frame[7] != 0 && (frame[5] != DATA || frame[7] != RETAINED)
@@ -323,7 +587,7 @@ impl PairSession {
         let kind = frame[5];
         // The sequence starts after the pair ID. The same bytes authenticate
         // identically when retransmitted through the hub.
-        let sequence = u64::from_be_bytes(frame[24..HEADER].try_into().ok()?);
+        let sequence = u64::from_be_bytes(frame[24..32].try_into().ok()?);
         if sequence == 0 {
             return None;
         }
@@ -333,6 +597,7 @@ impl PairSession {
         if kind == DATA {
             let retained = frame[7] == RETAINED;
             if !self.transport.allows_data(sequence, from)
+                || self.pending_term.as_ref().is_some_and(|term| !term.drain.allows_old(sequence))
                 || matches!(from, Transport::Direct(_)) && !retained
             {
                 return None;
@@ -371,7 +636,7 @@ impl PairSession {
             let plaintext = output.get_mut(..len)?;
             open(&self.authority.rx, sequence, header, body, tag, plaintext)?;
             if !Message::decode(plaintext).is_some_and(|message| {
-                message.matches_sender(
+                message.kind() < REACHABILITY_COLLECTION && message.matches_sender(
                     self.identity.room, self.identity.members[usize::from(self.side ^ 1)], false,
                 )
             }) {
@@ -407,6 +672,7 @@ impl PairSession {
 
     fn end_direct(&mut self) {
         self.direct_ended = true;
+        self.last_direct_evidence_ms = None;
         self.successor_route = None;
         self.transport.route_failed();
     }
@@ -429,14 +695,22 @@ impl PairSession {
         payload: &[u8],
         output: &mut [u8],
     ) -> Option<usize> {
+        self.seal_term(key, [kind, flags], (sequence, self.traffic_term), payload, output)
+    }
+
+    fn seal_term(
+        &self, key: &[u8; 32], [kind, flags]: [u8; 2], (sequence, term): (u64, u64),
+        payload: &[u8], output: &mut [u8],
+    ) -> Option<usize> {
         let output = output.get_mut(..payload.len() + PAIR_OVERHEAD)?;
         let (header, tail) = output.split_at_mut(HEADER);
-        header[..5].copy_from_slice(b"EDMT\x01");
+        header[..5].copy_from_slice(CURRENT);
         header[5] = kind;
         header[6] = self.side;
         header[7] = flags;
         header[8..24].copy_from_slice(&self.identity.pair);
-        header[24..HEADER].copy_from_slice(&sequence.to_be_bytes());
+        header[24..32].copy_from_slice(&sequence.to_be_bytes());
+        header[32..].copy_from_slice(&term.to_be_bytes());
         let (body, tag) = tail.split_at_mut(payload.len());
         body.copy_from_slice(payload);
         let value = ChaCha20Poly1305::new(key.into())
@@ -499,6 +773,173 @@ mod tests {
             PairSession::new(id, id.members[1], &[7; 32], [9; 16], 1_000, 1000, Arc::downgrade(&live)).unwrap(),
             live,
         )
+    }
+
+
+    #[test]
+    fn signed_handover_keeps_delivery_and_room_owned_liveness() {
+        use super::super::{
+            authority::{AuthorityRoster, LeaseAttempt, RosterTransition, Voter},
+            member_control::MemberSide,
+            migration::{MemberRoute, MigrationState},
+            planned_handover::{PlannedHandover, Preparation, Retirement},
+            shadow_control::{SHADOW_FRAME_BYTES, ShadowPhase},
+        };
+
+        let (mut a, mut b, predecessor_control) = pair();
+        let scope = a.identity();
+        let chair_id = [4; 16];
+        let voter = |id: [u8; 16]| {
+            Voter::new(scope.room, id, &mut |out: &mut [u8]| { out.fill(id[0]); Ok(()) }).unwrap()
+        };
+        let mut chair = voter(chair_id);
+        let mut a_voter = voter(scope.members[0]);
+        let mut b_voter = voter(scope.members[1]);
+        let old = AuthorityRoster::new(scope.room, 4, &[chair.identity(), a_voter.identity(), b_voter.identity()]).unwrap();
+        let survivors = AuthorityRoster::new(scope.room, 5, &[a_voter.identity(), b_voter.identity()]).unwrap();
+        let local = |last| Ipv4Addr::new(127, 0, 0, last);
+        let mut map = [None; 8];
+        for (slot, (i, member)) in map.iter_mut().zip([chair_id, scope.members[0], scope.members[1]].into_iter().enumerate()) {
+            *slot = Some(MemberRoute { member, virtual_ip: local(i as u8 + 1) });
+        }
+        let mut snapshot = MigrationState::new((scope.room, 3, 4), 4, None, map).unwrap();
+        snapshot.planned_chair = Some(chair_id);
+        snapshot.bind_cohort(old.fingerprint(), Arc::downgrade(&predecessor_control));
+        // Each recipient opens and claims its own authenticated snapshot.
+        let mut follower_snapshot = MigrationState::decode(&snapshot.encode()).unwrap();
+        follower_snapshot.planned_chair = Some(chair_id);
+        follower_snapshot.bind_cohort(old.fingerprint(), Arc::downgrade(&predecessor_control));
+        let plan = PlannedHandover { predecessor: &old, survivors: &survivors, candidate: scope.members[0], manifest: [14; 32] };
+        let body = plan.retirement_body(&snapshot, &chair).unwrap();
+        let prepare = Preparation::sign(body, &chair);
+        let retire = Retirement::sign(body, &chair);
+        let mut owner_a = RetainedPairs::prepare(&snapshot, &plan, &prepare).unwrap();
+        let mut owner_b = RetainedPairs::prepare(&follower_snapshot, &plan, &prepare).unwrap();
+
+        let a_addr = SocketAddrV4::new(local(1), 1);
+        let b_addr = SocketAddrV4::new(local(2), 1);
+        let probe = a.probe(1).unwrap();
+        let answer = b.receive_probe(a_addr, &probe, 2).unwrap().reply.unwrap();
+        let confirm = a.receive_probe(b_addr, &answer, 3).unwrap().reply.unwrap();
+        let confirmed = b.receive_probe(a_addr, &confirm, 4).unwrap().reply.unwrap();
+        assert!(a.receive_probe(b_addr, &confirmed, 5).unwrap().established.is_some());
+        let route_a = a.successor_route().unwrap();
+        let route_b = b.successor_route().unwrap();
+        let mut shadow_a = snapshot.prepare_shadow(&plan, &prepare, scope.members[1], MemberSide::Coordinator, route_a).unwrap();
+        let mut shadow_b = follower_snapshot.prepare_shadow(&plan, &prepare, scope.members[1], MemberSide::Member, route_b.clone()).unwrap();
+        let mut shadow_wire = [0; SHADOW_FRAME_BYTES];
+        assert!(!shadow_a.confirmed(ShadowPhase::Ready));
+        assert!(shadow_a.seal(ShadowPhase::Installed, [8; 32], &mut shadow_wire).is_none());
+        assert_eq!(shadow_a.seal(ShadowPhase::Ready, [9; 32], &mut shadow_wire), Some(SHADOW_FRAME_BYTES));
+        assert!(shadow_a.queued(ShadowPhase::Ready));
+        assert!(shadow_b.open(ShadowPhase::Ready, [9; 32], &shadow_wire));
+        let mut second_shadow = follower_snapshot.prepare_shadow(&plan, &prepare, scope.members[1], MemberSide::Member, route_b).unwrap();
+        assert!(!second_shadow.open(ShadowPhase::Ready, [9; 32], &shadow_wire));
+        assert_eq!(shadow_b.seal(ShadowPhase::Ready, [9; 32], &mut shadow_wire), Some(SHADOW_FRAME_BYTES));
+        assert!(shadow_a.open(ShadowPhase::Ready, [9; 32], &shadow_wire));
+        assert!(shadow_a.confirmed(ShadowPhase::Ready));
+        assert!(!shadow_b.confirmed(ShadowPhase::Ready));
+        assert!(!shadow_b.queued(ShadowPhase::Installed));
+        assert!(shadow_b.seal(ShadowPhase::Ready, [9; 32], &mut shadow_wire).is_none());
+        assert!(shadow_b.queued(ShadowPhase::Ready));
+        assert!(!shadow_b.queued(ShadowPhase::Ready));
+        assert!(shadow_b.confirmed(ShadowPhase::Ready));
+
+        let mut game = [0; PAIR_OVERHEAD + 8];
+        let mut out = [0; 64];
+        let (_, old_len) = a.seal_data(b"first", &mut game).unwrap();
+        let mut ctrl = [0; PAIR_OVERHEAD + ACK_BYTES];
+        let send = |from: &mut PairSession, to: &mut PairSession, wire: &mut [u8]| {
+            let (mark, len) = from.handover_frame(wire).unwrap();
+            assert!(from.handover_queued(mark));
+            assert!(to.receive_handover(&wire[..len]));
+            assert!(!to.receive_handover(&wire[..len]));
+        };
+        assert!(a.begin_handover(&owner_a) && b.begin_handover(&owner_b));
+        assert!(a.send_blocked() && a.handover_pending());
+        let before = a.delivery.sent_through();
+        assert!(a.seal_data(b"hold", &mut ctrl).is_none());
+        assert_eq!(a.delivery.sent_through(), before);
+        assert!(a.successor_route().is_some());
+        send(&mut a, &mut b, &mut ctrl);
+        send(&mut b, &mut a, &mut ctrl);
+        assert!(b.handover_frame(&mut ctrl).is_none());
+        assert!(!a.install_handover(&mut owner_a));
+        assert_eq!(b.open(Transport::Hub, &game[..old_len], &mut out), Some(PairPacket::Data(5)));
+        send(&mut a, &mut b, &mut ctrl);
+        send(&mut b, &mut a, &mut ctrl);
+        assert!(a.handover_drained() && b.handover_drained());
+        assert!(shadow_a.seal(ShadowPhase::Installed, [8; 32], &mut shadow_wire).is_some());
+        assert!(shadow_a.queued(ShadowPhase::Installed));
+        assert!(shadow_b.open(ShadowPhase::Installed, [8; 32], &shadow_wire));
+        assert!(shadow_b.seal(ShadowPhase::Installed, [8; 32], &mut shadow_wire).is_some());
+        assert!(shadow_b.queued(ShadowPhase::Installed));
+        assert!(shadow_a.open(ShadowPhase::Installed, [8; 32], &shadow_wire));
+        assert!(shadow_a.confirmed(ShadowPhase::Installed) && shadow_b.confirmed(ShadowPhase::Installed));
+        assert!(chair.register(&old) && a_voter.register(&old) && b_voter.register(&old));
+        let change = RosterTransition::new(&old, &survivors).unwrap();
+        let chair_vote = chair.vote_transition(&change, 100).unwrap();
+        let a_vote = a_voter.vote_transition(&change, 100).unwrap();
+        let b_vote = b_voter.vote_transition(&change, 100).unwrap();
+        let joint = change.commit(&[chair_vote, a_vote, b_vote], &[a_vote, b_vote]).unwrap();
+        assert!(a_voter.install_transition(joint));
+        assert!(b_voter.install_transition(joint));
+        let attempt = LeaseAttempt::begin(
+            &survivors, &a_voter, 4, 1, 110, &mut |out: &mut [u8]| { out.fill(19); Ok(()) },
+        ).unwrap();
+        let request = attempt.request();
+        let votes = [
+            a_voter.vote(&survivors, request, 111).unwrap(),
+            b_voter.vote(&survivors, request, 111).unwrap(),
+        ];
+        let lease = attempt.finish(&survivors, &votes, 112).unwrap();
+        let impostor = Retirement::from_bytes(*prepare.as_bytes());
+        assert!(follower_snapshot.follow_staged(
+            (&mut b_voter, &mut b), &plan, (&prepare, &impostor), (request, &votes), 112, &shadow_b,
+        ).is_none());
+        let next = snapshot.authorize_staged(
+            lease, &a_voter, &plan, (&prepare, &retire), (112, 38_000_112), &[&shadow_a],
+        );
+        let mut next = next.unwrap();
+        let mut follower = follower_snapshot.follow_staged(
+            (&mut b_voter, &mut b), &plan, (&prepare, &retire), (request, &votes), 112, &shadow_b,
+        ).unwrap();
+        assert_eq!(follower.grant().member, scope.members[1]);
+        // Compare the two independently derived live controls on an authenticated
+        // frame. The same frame cannot open under the standby exporter.
+        let coordinator = &mut next.members[0].as_mut().unwrap().control;
+        coordinator.seal_shadow(1, 10, &[7; 32], &[6; 32], &mut shadow_wire).unwrap();
+        assert!(shadow_b.control.open_shadow(1, 0, &[7; 32], &[6; 32], &shadow_wire).is_none());
+        assert!(follower.open_shadow(1, 0, &[7; 32], &[6; 32], &shadow_wire).is_some());
+        assert!(!a.install_handover(&mut owner_a));
+        assert!(owner_a.accept_retirement(&snapshot, &plan, &retire));
+        assert!(owner_b.accept_retirement(&follower_snapshot, &plan, &retire));
+        assert!(a.install_handover(&mut owner_a));
+        assert!(!a.handover_pending());
+        assert_eq!(a.identity().coordinator_generation, 4);
+        assert!(b.open(Transport::Hub, &game[..old_len], &mut out).is_none());
+        let (_, early) = a.seal_data(b"second", &mut game).unwrap();
+        assert!(b.open(Transport::Hub, &game[..early], &mut out).is_none());
+        assert_eq!(b.open_handover_data(&owner_b, Transport::Hub, &game[..early], &mut out), Some(PairPacket::Data(6)));
+        assert!(b.install_handover(&mut owner_b));
+        drop(predecessor_control);
+        assert!(!shadow_a.confirmed(ShadowPhase::Installed));
+        assert!(!shadow_b.confirmed(ShadowPhase::Installed));
+        assert!(b.open(Transport::Hub, &game[..early], &mut out).is_none());
+        let (_, live_len) = a.seal_data(b"third", &mut game).unwrap();
+        assert_eq!(b.open(Transport::Hub, &game[..live_len], &mut out), Some(PairPacket::Data(5)));
+        let mut switch = [0; PAIR_OVERHEAD + SWITCH_BYTES];
+        let len = a.offer_direct(&mut switch).unwrap();
+        let Some(PairPacket::AcceptedOffer(offer)) = b.open(Transport::Hub, &switch[..len], &mut out) else {
+            panic!("retained direct proof did not allow a switch");
+        };
+        let len = b.acknowledge_direct(offer, &mut switch).unwrap();
+        assert_eq!(a.open(Transport::Hub, &switch[..len], &mut out), Some(PairPacket::DirectActive));
+        let (path, len) = a.seal_data(b"direct", &mut game).unwrap();
+        assert_eq!(path, Transport::Direct(b_addr));
+        assert_eq!(b.open(Transport::Direct(a_addr), &game[..len], &mut out), Some(PairPacket::Data(6)));
+        owner_b.remove(scope.members[0]);
+        assert!(b.seal_data(b"gone", &mut game).is_none());
     }
 
     #[test]
@@ -601,7 +1042,7 @@ mod tests {
             Some(PairPacket::DirectActive)
         );
 
-        let mut sealed = [0; 64];
+        let mut sealed = [0; PAIR_OVERHEAD + 9];
         let (path, len) = a.seal_data(b"one frame", &mut sealed).unwrap();
         assert_eq!(path, Transport::Direct(b_actual));
         assert!(b

@@ -74,7 +74,7 @@ fn planned_two_to_one_is_single_use_and_no_longer_needs_a_lease() {
     let host = source.host.as_mut().unwrap();
     host.restore(ROOM, [2; 16], GENERATION, 0, 40_000);
     let grant = Grant {
-        room: ROOM, member: [3; 16], coordinator_generation: TERM, roster_generation: GENERATION, capacity: 4,
+        room: ROOM, member: [3; 16], coordinator_generation: TERM, roster_generation: GENERATION - 1, capacity: 4,
     };
     let mut control = MemberControl::new(grant, &[7; 32], MemberSide::Coordinator);
     let seat = host.restore_active(peer_addr, grant.member, &mut control).unwrap();
@@ -116,10 +116,35 @@ fn planned_two_to_one_is_single_use_and_no_longer_needs_a_lease() {
     assert_eq!(*source.prepare_planned(&plan, &first, 3).unwrap().as_bytes(), prepared);
     let window = EpochWindow::at(UTC / 1_000);
     let hello = Context::fresh(window.current, [4; 16]).packet(Message::Hello, &source.current.room_tag());
-    let retired = *source.retire_planned(&plan, &first, 4).unwrap().as_bytes();
+    let mut installed = source.planned_survivors(&plan, &first, 4).unwrap();
+    assert!(source.retire_planned_ready(&plan, &first, 4, &installed).is_none());
+    assert!(source.retire_planned(&plan, &first, 4).is_none());
+    assert!(!source.retire_coordinator(TERM, 4));
+    assert!(source.seat_live(seat, 4));
+
+    let mut follower = MemberControl::new(grant, &[7; 32], MemberSide::Member);
+    let mut wire = [0; 544];
+    let len = control.seal_roster(roster, &mut wire).unwrap();
+    assert!(follower.open_roster(&wire[..len]).is_some());
+    let mut report = [0; 72];
+    let mut workspace = [0; 72];
+    let transfer: [u8; 32] = prepared[32..64].try_into().unwrap();
+    let len = crate::secure::shadow_control::installed_report(transfer, [42; 32], &mut report).unwrap();
+    let len = follower.seal_authority_message(&report[..len], &mut wire).unwrap();
+    assert!(control.accept_installed_survivor(&wire[..len], &mut installed, &mut workspace));
+    assert!(!control.accept_installed_survivor(&wire[..len], &mut installed, &mut workspace));
+    let retired = *source.retire_planned_ready(&plan, &first, 4, &installed).unwrap().as_bytes();
     assert!(source.retire_planned(&unrelated, &first, 4).is_none());
     assert_eq!(*source.retire_planned(&plan, &first, 5).unwrap().as_bytes(), retired);
     assert!(!source.cancel_planned(MANIFEST) && !source.freeze_planned([91; 32], 5));
+    assert!(!source.admission_dispatch_allowed(5));
+    assert_eq!(source.retired_control_until(), Some(PLANNED_TRANSFER_MS));
+    assert!(source.retire_planned(&plan, &first, PLANNED_TRANSFER_MS).is_none());
+    assert!(source.retired_control_until().is_none());
+    assert!(source.retire_planned(&plan, &first, 5).is_none());
+    source.finish_retired_control();
+    assert!(source.retired_control_until().is_none());
+    assert!(source.retire_planned(&plan, &first, 5).is_none());
     assert!(!source.attached(seat, 5));
     source.incoming(peer_addr, &hello, window, 5, &mut entropy(2)).unwrap();
     assert_eq!(peer.recv(&mut [0; PACKET_LEN]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
@@ -153,8 +178,25 @@ fn planned_two_to_one_is_single_use_and_no_longer_needs_a_lease() {
     let retired = Retirement::from_bytes(retired);
     assert!(snapshot.verifies_preparation(&plan, &prepared));
     assert!(snapshot.verifies_planned(&plan, &retired));
+    assert!(!snapshot.verifies_planned(&plan, &Retirement::from_bytes([0; crate::secure::planned_handover::RETIREMENT_BYTES])));
     assert!(!snapshot.verifies_preparation(&unrelated, &prepared));
     assert!(!snapshot.verifies_planned(&plan, &Retirement::from_bytes(*prepared.as_bytes())));
+
+    let graph = crate::secure::reachability::Reachability::new(&roster, [0; 8], 1 << 1).unwrap();
+    let cohorts = [&old, &old, &survivors];
+    let sealed = crate::secure::planned_handover::Manifest::build(
+        &snapshot, cohorts, &roster, graph, 0, [43; 16],
+    ).unwrap();
+    let scoped = sealed.plan(&old, &survivors).unwrap();
+    let attestation = crate::secure::planned_handover::Preparation::sign(
+        scoped.retirement_body(&snapshot, &first).unwrap(), &first,
+    );
+    let mut frame = [0; crate::secure::planned_handover::PREPARE_MESSAGE_BYTES];
+    sealed.encode(&attestation, &mut frame).unwrap();
+    assert!(crate::secure::planned_handover::Manifest::verify(&frame, &snapshot, cohorts, &roster, 0).is_some());
+    assert!(crate::secure::planned_handover::Manifest::verify(&frame, &snapshot, cohorts, &roster, 1).is_none());
+    frame[216] ^= 1 << 1;
+    assert!(crate::secure::planned_handover::Manifest::verify(&frame, &snapshot, cohorts, &roster, 0).is_none());
     let authorized = snapshot.authorize_planned(
         new_lease, &next, &plan, (&prepared, &retired), (5_005, UTC + 5_005), &[],
     ).unwrap();
@@ -204,10 +246,10 @@ fn planned_two_to_one_is_single_use_and_no_longer_needs_a_lease() {
     assert!(next.install_transition(certified) && last.install_transition(certified));
     let host = target.host.as_mut().unwrap();
     host.restore(ROOM, [3; 16], GENERATION + 2, later + 1, later + 60_000);
-    let mut newcomer = MemberControl::new(
-        Grant { member: [4; 16], coordinator_generation: TERM + 1, roster_generation: GENERATION + 2, ..grant },
-        &[8; 32], MemberSide::Coordinator,
-    );
+    let replacement = Grant {
+        member: [4; 16], coordinator_generation: TERM + 1, roster_generation: GENERATION + 1, ..grant
+    };
+    let mut newcomer = MemberControl::new(replacement, &[8; 32], MemberSide::Coordinator);
     let returned = host.restore_active(peer_addr, [4; 16], &mut newcomer).unwrap();
     host.seed_cohort(membership.fingerprint(), next.identity().verification_key);
     host.disarm_planned_successor(0, false);
@@ -234,10 +276,22 @@ fn planned_two_to_one_is_single_use_and_no_longer_needs_a_lease() {
     let prepared = crate::secure::planned_handover::Preparation::from_bytes(
         *target.prepare_planned(&final_plan, &next, later + 4).unwrap().as_bytes(),
     );
+    assert!(target.retire_planned(&final_plan, &next, later + 5).is_none());
+    assert!(target.retire_planned_ready(&final_plan, &next, later + 5, &installed).is_none());
+    let mut second = target.planned_survivors(&final_plan, &next, later + 5).unwrap();
+    let mut replacement_control = MemberControl::new(replacement, &[8; 32], MemberSide::Member);
+    let len = newcomer.seal_roster(roster, &mut wire).unwrap();
+    assert!(replacement_control.open_roster(&wire[..len]).is_some());
+    let digest = prepared.as_bytes()[32..64].try_into().unwrap();
+    let len = crate::secure::shadow_control::installed_report(digest, [43; 32], &mut report).unwrap();
+    let len = replacement_control.seal_authority_message(&report[..len], &mut wire).unwrap();
+    assert!(newcomer.accept_installed_survivor(&wire[..len], &mut second, &mut workspace));
     let retired = Retirement::from_bytes(
-        *target.retire_planned(&final_plan, &next, later + 5).unwrap().as_bytes(),
+        *target.retire_planned_ready(&final_plan, &next, later + 5, &second).unwrap().as_bytes(),
     );
     assert!(target.seat_live(returned, later + 5));
+    target.finish_retired_control();
+    assert!(target.retire_planned(&final_plan, &next, later + 6).is_none());
     let remove = RosterTransition::new(&membership, &last_cohort).unwrap();
     let vote_at = later + 5_003;
     let a = next.vote_transition(&remove, vote_at).unwrap();

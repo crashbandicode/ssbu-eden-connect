@@ -6,10 +6,12 @@ use zeroize::Zeroizing;
 use super::{call, Endpoint, INVALID, NO_RESULT, OK};
 
 const RELAY_REQUIRED: u32 = 7;
+const HANDOVER_PENDING: u32 = 8;
 use crate::secure::{
     member_control::{
         Introduction, MemberControl, Roster, RosterAddresses, ROSTER_ADDRESSES_FRAME_LEN,
     },
+    pair_handover::RetainedPairs,
     pair_session::{PairPacket, PairSession, AUTHORITY_PAYLOAD_MAX, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     pairs::{Cutover, PairIdentity, Transport, PROBE_LEN},
     SeatId,
@@ -29,6 +31,12 @@ pub struct RosterInfo {
     generation: u64,
     coordinator: [u8; 16],
     members: [[u8; 16]; 8],
+}
+
+impl RosterInfo {
+    pub(super) fn roster(&self) -> Option<Roster> {
+        Roster::new(self.generation, self.coordinator, self.members)
+    }
 }
 
 impl From<Roster> for RosterInfo {
@@ -143,7 +151,7 @@ pub unsafe extern "C" fn eden_room_m2_seal_roster(
     let (Some(control), Some(roster)) = (unsafe { (pointer.as_mut(), roster.as_ref()) }) else {
         return 0;
     };
-    let Some(roster) = Roster::new(roster.generation, roster.coordinator, roster.members) else {
+    let Some(roster) = roster.roster() else {
         return 0;
     };
     control
@@ -444,6 +452,9 @@ pub unsafe extern "C" fn eden_room_m2_seal_data(
     let Some(pair) = (unsafe { pointer.as_mut() }) else {
         return INVALID;
     };
+    if pair.handover_pending() {
+        return HANDOVER_PENDING;
+    }
     if pair.send_blocked() {
         return RELAY_REQUIRED;
     }
@@ -583,6 +594,42 @@ pub unsafe extern "C" fn eden_room_m2_open_packet(
     capacity: usize,
     result: *mut PairResult,
 ) -> u32 {
+    unsafe { open_pair_packet(pointer, direct, input, len, out, capacity, result, PairReceive::Current(None)) }
+}
+
+/* Use the authenticated packet's worker clock for reachability evidence. */
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_open_pair_packet(
+    pointer: *mut PairSession, direct: *const Endpoint, input: *const u8, len: usize,
+    out: *mut u8, capacity: usize, result: *mut PairResult, now_ms: u64,
+) -> u32 {
+    unsafe { open_pair_packet(pointer, direct, input, len, out, capacity, result, PairReceive::Current(Some(now_ms))) }
+}
+
+/// Use only for new-term frames on the proved replacement carrier.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_open_replacement_packet(
+    pointer: *mut PairSession, owner: *const RetainedPairs, direct: *const Endpoint,
+    input: *const u8, len: usize, out: *mut u8, capacity: usize, result: *mut PairResult,
+) -> u32 {
+    let Some(owner) = (unsafe { owner.as_ref() }) else {
+        return INVALID;
+    };
+    unsafe {
+        open_pair_packet(pointer, direct, input, len, out, capacity, result, PairReceive::Replacing(owner))
+    }
+}
+
+enum PairReceive<'a> {
+    Current(Option<u64>),
+    Replacing(&'a RetainedPairs),
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn open_pair_packet(
+    pointer: *mut PairSession, direct: *const Endpoint, input: *const u8, len: usize,
+    out: *mut u8, capacity: usize, result: *mut PairResult, receive: PairReceive<'_>,
+) -> u32 {
     if input.is_null()
         || out.is_null()
         || result.is_null()
@@ -596,8 +643,12 @@ pub unsafe extern "C" fn eden_room_m2_open_packet(
     };
     let src =
         unsafe { direct.as_ref() }.map_or(Transport::Hub, |from| Transport::Direct((*from).into()));
-    let Some(packet) = pair.open(src, unsafe { slice::from_raw_parts(input, len) }, unsafe {
-        slice::from_raw_parts_mut(out, capacity)
+    let input = unsafe { slice::from_raw_parts(input, len) };
+    let out = unsafe { slice::from_raw_parts_mut(out, capacity) };
+    let Some(packet) = (match receive {
+        PairReceive::Current(Some(now)) => pair.open_at(src, input, out, now),
+        PairReceive::Current(None) => pair.open(src, input, out),
+        PairReceive::Replacing(owner) => pair.open_handover_data(owner, src, input, out),
     }) else {
         return NO_RESULT;
     };
@@ -619,4 +670,83 @@ pub unsafe extern "C" fn eden_room_m2_open_packet(
         });
     }
     OK
+}
+
+/* Epoch markers go over the selected reliable replacement path. */
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pair_begin(
+    pair: *mut PairSession,
+    owner: *const RetainedPairs,
+) -> u32 {
+    let (Some(pair), Some(owner)) = (unsafe { (pair.as_mut(), owner.as_ref()) }) else {
+        return INVALID;
+    };
+    if pair.begin_handover(owner) { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pair_marker(
+    pair: *const PairSession,
+    out: *mut [u8; PAIR_OVERHEAD + 8],
+) -> u32 {
+    let (Some(pair), Some(out)) = (unsafe { (pair.as_ref(), out.as_mut()) }) else {
+        return INVALID;
+    };
+    if pair.handover_frame(out).is_some() { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pair_marker_queued(
+    pair: *mut PairSession,
+    sent: *const [u8; PAIR_OVERHEAD + 8],
+) -> u32 {
+    let (Some(pair), Some(sent)) = (unsafe { (pair.as_mut(), sent.as_ref()) }) else {
+        return INVALID;
+    };
+    let mut expected = [0; PAIR_OVERHEAD + 8];
+    let Some((frame, _)) = pair.handover_frame(&mut expected) else {
+        return NO_RESULT;
+    };
+    if *sent == expected && pair.handover_queued(frame) { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pair_receive_marker(
+    pair: *mut PairSession,
+    frame: *const [u8; PAIR_OVERHEAD + 8],
+) -> u32 {
+    let (Some(pair), Some(frame)) = (unsafe { (pair.as_mut(), frame.as_ref()) }) else {
+        return INVALID;
+    };
+    if pair.receive_handover(frame) { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pair_drained(pair: *const PairSession) -> u32 {
+    let Some(pair) = (unsafe { pair.as_ref() }) else {
+        return INVALID;
+    };
+    if pair.handover_drained() { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pair_cancel(
+    pair: *mut PairSession,
+    owner: *const RetainedPairs,
+) -> u32 {
+    let (Some(pair), Some(owner)) = (unsafe { (pair.as_mut(), owner.as_ref()) }) else {
+        return INVALID;
+    };
+    if pair.cancel_handover(owner) { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pair_install(
+    pair: *mut PairSession,
+    owner: *mut RetainedPairs,
+) -> u32 {
+    let (Some(pair), Some(owner)) = (unsafe { (pair.as_mut(), owner.as_mut()) }) else {
+        return INVALID;
+    };
+    if pair.install_handover(owner) { OK } else { NO_RESULT }
 }

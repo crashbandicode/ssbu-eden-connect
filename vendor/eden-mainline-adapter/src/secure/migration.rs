@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::RoomCode;
@@ -17,6 +17,16 @@ use super::pairs::PairIdentity;
 use super::planned_handover::{PlannedHandover, Preparation, Retirement};
 
 pub const SNAPSHOT_BYTES: usize = 252;
+
+// Both endpoints verify the exact signed retirement and the elected lease
+// before using this binding. Preserve the lease-only path for legacy restores.
+fn active_context(retired: &Retirement, lease_digest: [u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"multi/v6/planned-active")
+        .chain_update(Sha256::digest(retired.as_bytes()))
+        .chain_update(lease_digest)
+        .finalize().into()
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct MemberRoute {
@@ -39,6 +49,7 @@ pub struct MigrationState {
 }
 
 /// Created by the adapter from one proved pair on its current socket.
+#[derive(Clone)]
 pub struct VerifiedRoute {
     pair: PairIdentity,
     local: usize,
@@ -46,22 +57,34 @@ pub struct VerifiedRoute {
     member_live: Weak<()>,
     route_live: Weak<()>,
     migration: Zeroizing<[u8; 32]>,
+    pub(super) shadow_nonces: Arc<super::shadow_control::ShadowNonces>,
 }
 
 impl VerifiedRoute {
     pub(super) fn new(
         pair: PairIdentity, local: usize, endpoint: SocketAddrV4, member_live: Weak<()>,
         route_live: Weak<()>, migration: Zeroizing<[u8; 32]>,
+        shadow_nonces: Arc<super::shadow_control::ShadowNonces>,
     ) -> Self {
-        Self { pair, local, endpoint, member_live, route_live, migration }
+        Self { pair, local, endpoint, member_live, route_live, migration, shadow_nonces }
+    }
+
+    pub(super) fn live(&self) -> bool {
+        self.member_live.strong_count() != 0 && self.route_live.strong_count() != 0
     }
 
     pub(super) fn member_control(
         &self, certificate: &[u8; 32], grant: Grant, side: MemberSide,
     ) -> Box<MemberControl> {
+        self.control_in_domain(certificate, grant, side, b"multi/v6/member-migration/control")
+    }
+
+    fn control_in_domain(
+        &self, certificate: &[u8; 32], grant: Grant, side: MemberSide, domain: &[u8],
+    ) -> Box<MemberControl> {
         let mut exporter = Zeroizing::new([0; 32]);
         Hkdf::<Sha256>::new(Some(certificate), &self.migration[..])
-            .expand(b"multi/v6/member-migration/control", &mut exporter[..])
+            .expand(domain, &mut exporter[..])
             .expect("fixed key length");
         Box::new(MemberControl::new(grant, &exporter, side))
     }
@@ -363,9 +386,90 @@ impl MigrationState {
         }))
     }
 
+    /// Stage an authenticated successor control without acquiring a lease,
+    /// claiming the snapshot, or becoming an admission authority.
+    pub fn prepare_shadow(
+        &self, plan: &PlannedHandover<'_>, prepared: &Preparation,
+        member: MemberId, side: MemberSide, route: VerifiedRoute,
+    ) -> Option<super::shadow_control::ShadowControl> {
+        if !self.verifies_preparation(plan, prepared) || plan.survivors.find(member).is_none()
+            || member == plan.candidate
+        {
+            return None;
+        }
+        let (local, peer) = match side {
+            MemberSide::Coordinator => (plan.candidate, member),
+            MemberSide::Member => (member, plan.candidate),
+        };
+        if !route.matches(self.room, self.term, self.roster_generation, local, peer) {
+            return None;
+        }
+        let transfer = prepared.as_bytes()[32..64].try_into().ok()?;
+        let grant = self.migrated_grant(
+            member, self.term.checked_add(1)?, plan.survivors.generation(),
+        )?;
+        let control = route.control_in_domain(
+            &transfer, grant, side, b"multi/v6/planned-standby",
+        );
+        Some(super::shadow_control::ShadowControl::new(
+            route, control, side, member, transfer, self.cohort.as_ref()?.1.clone(),
+        ))
+    }
+
+    /// Authorize after retirement on the already installed transport.
+    /// The active control derives separate keys from the new lease.
+    pub fn authorize_staged(
+        &self, lease: Lease, voter: &Voter, plan: &PlannedHandover<'_>,
+        receipts: (&Preparation, &Retirement), clocks: (u64, u64),
+        staged: &[&super::shadow_control::ShadowControl],
+    ) -> Option<Successor> {
+        use super::shadow_control::ShadowPhase;
+
+        let transfer = &receipts.0.as_bytes()[32..64];
+        if staged.len() > 7 || staged.iter().enumerate().any(|(index, control)| {
+            control.side != MemberSide::Coordinator || control.transfer != transfer
+                || !control.confirmed(ShadowPhase::Installed)
+                || staged[..index].iter().any(|old| old.member == control.member)
+        }) {
+            return None;
+        }
+        let routes = staged.iter().map(|control| control.route.clone()).collect::<Vec<_>>();
+        self.authorize_ready(lease, voter, plan, receipts, clocks, &routes)
+    }
+
+    pub fn follow_staged(
+        &self, (voter, pair): (&mut Voter, &mut PairSession), plan: &PlannedHandover<'_>,
+        receipts: (&Preparation, &Retirement), certificate: (LeaseRequest, &[Ballot]),
+        now_ms: u64, staged: &super::shadow_control::ShadowControl,
+    ) -> Option<Box<MemberControl>> {
+        if staged.side != MemberSide::Member || staged.member != voter.identity().member
+            || staged.transfer != receipts.0.as_bytes()[32..64]
+            || !staged.confirmed(super::shadow_control::ShadowPhase::Installed)
+            || !self.verifies_preparation(plan, receipts.0) || !self.verifies_planned(plan, receipts.1)
+            || certificate.0.coordinator != plan.candidate
+            || certificate.0.term != self.term.checked_add(1)?
+            || pair.identity() != staged.route.pair
+        {
+            return None;
+        }
+        let context = active_context(receipts.1, certificate.0.digest());
+        self.follow_bound(voter, plan.survivors, certificate, pair, now_ms, context)
+    }
+
     /// Only the named successor of a verified irrevocable retirement may stage
     /// a room which can later leave the short-lived election lease.
     pub fn authorize_planned(
+        &self, lease: Lease, voter: &Voter, plan: &PlannedHandover<'_>,
+        receipts: (&Preparation, &Retirement), clocks: (u64, u64), routes: &[VerifiedRoute],
+    ) -> Option<Successor> {
+        // A successor with followers must prove installation for each leg.
+        if !routes.is_empty() {
+            return None;
+        }
+        self.authorize_ready(lease, voter, plan, receipts, clocks, routes)
+    }
+
+    fn authorize_ready(
         &self, lease: Lease, voter: &Voter, plan: &PlannedHandover<'_>,
         receipts: (&Preparation, &Retirement), clocks: (u64, u64), routes: &[VerifiedRoute],
     ) -> Option<Successor> {
@@ -376,8 +480,9 @@ impl MigrationState {
         {
             return None;
         }
-        let mut successor = self.authorize(
-            lease, plan.survivors, plan.candidate, self.term.checked_add(1)?, clocks, routes,
+        let context = active_context(receipts.1, lease.digest());
+        let mut successor = self.authorize_bound(
+            (lease, context), plan.survivors, plan.candidate, self.term.checked_add(1)?, clocks, routes,
         )?;
         // A transfer may cross the display boundary while the code is still
         // inside its promised grace. The ordinary restore path stays display-only.
@@ -395,6 +500,14 @@ impl MigrationState {
         certificate: (LeaseRequest, &[Ballot]),
         pair: &mut PairSession,
         now_ms: u64,
+    ) -> Option<Box<MemberControl>> {
+        self.follow_bound(voter, voters, certificate, pair, now_ms, certificate.0.digest())
+    }
+
+    fn follow_bound(
+        &self, voter: &mut Voter, voters: &AuthorityRoster,
+        certificate: (LeaseRequest, &[Ballot]), pair: &mut PairSession,
+        now_ms: u64, context: [u8; 32],
     ) -> Option<Box<MemberControl>> {
         if !self.eligible(voters, voter.predecessor) {
             return None;
@@ -414,7 +527,7 @@ impl MigrationState {
             return None;
         }
         let grant = self.migrated_grant(member, term, voters.generation())?;
-        Some(route.member_control(&request.digest(), grant, MemberSide::Member))
+        Some(route.member_control(&context, grant, MemberSide::Member))
     }
 
     fn migrated_grant(&self, member: MemberId, term: u64, roster: u64) -> Option<Grant> {
@@ -434,12 +547,20 @@ impl MigrationState {
     /// or a jointly committed removal. The new set cannot add identities.
     pub fn authorize(
         &self,
-        mut lease: Lease,
+        lease: Lease,
         voters: &AuthorityRoster,
         successor: MemberId,
         term: u64,
         clocks: (u64, u64),
         routes: &[VerifiedRoute],
+    ) -> Option<Successor> {
+        let context = lease.digest();
+        self.authorize_bound((lease, context), voters, successor, term, clocks, routes)
+    }
+
+    fn authorize_bound(
+        &self, (mut lease, context): (Lease, [u8; 32]), voters: &AuthorityRoster,
+        successor: MemberId, term: u64, clocks: (u64, u64), routes: &[VerifiedRoute],
     ) -> Option<Successor> {
         let (now_monotonic_ms, conservative_utc_ms) = clocks;
         if term <= self.term
@@ -482,7 +603,7 @@ impl MigrationState {
                 member_live: route.member_live.clone(),
                 route_live: route.route_live.clone(),
                 control: route.member_control(
-                    &lease.digest(),
+                    &context,
                     self.migrated_grant(voter, term, voters.generation())?,
                     MemberSide::Coordinator,
                 ),

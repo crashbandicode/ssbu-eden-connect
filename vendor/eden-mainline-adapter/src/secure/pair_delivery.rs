@@ -96,6 +96,10 @@ impl Delivery {
         true
     }
 
+    pub(super) fn sent_through(&self) -> u64 { self.sent }
+
+    pub(super) fn received_through(&self) -> u64 { self.received }
+
     pub(super) fn pending_ack(&self) -> Option<u64> {
         self.ack_due.then_some(self.received)
     }

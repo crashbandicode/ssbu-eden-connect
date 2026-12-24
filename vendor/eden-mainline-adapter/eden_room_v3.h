@@ -223,10 +223,14 @@ void eden_room_m1_drop_host_work(void*, uint32_t complete);
    Keep guest control alive throughout pair use. Applying a roster removal
    revokes that member's pair handles. Still call pair_stop for each. */
 #define EDEN_ROOM_M2_PROBE_BYTES 120
-#define EDEN_ROOM_M2_PAIR_OVERHEAD 48
+#define EDEN_ROOM_M2_PAIR_OVERHEAD 56
 #define EDEN_ROOM_M2_PAIR_PAYLOAD_MAX 1024
 typedef struct eden_room_m2_control eden_room_m2_control;
 typedef struct eden_room_m2_pair eden_room_m2_pair;
+typedef struct eden_room_m3b_retained_pairs eden_room_m3b_retained_pairs;
+typedef struct eden_room_m3b_installed eden_room_m3b_installed;
+typedef struct eden_room_m3b_shadow eden_room_m3b_shadow;
+typedef struct eden_room_m3b_reports eden_room_m3b_reports;
 typedef struct {
     uint8_t room[16], member[16];
     uint64_t coordinator_generation, roster_generation;
@@ -289,7 +293,10 @@ uint32_t eden_room_m2_seal_data(eden_room_m2_pair*, const uint8_t*, size_t,
    Activate fallback, peek in order, send those exact bytes by hub and then
    report queued. Do not report queued for a failed enqueue. */
 #define EDEN_ROOM_M2_RELAY_REQUIRED UINT32_C(7)
-#define EDEN_ROOM_M2_DELIVERY_ACK_LEN 56
+/* Seal during a planned drain consumes no sequence. Keep the plaintext in
+   bounded caller order until install/cancel. Do not initiate fallback. */
+#define EDEN_ROOM_M3B_HANDOVER_PENDING UINT32_C(8)
+#define EDEN_ROOM_M2_DELIVERY_ACK_LEN (EDEN_ROOM_M2_PAIR_OVERHEAD + 8)
 uint32_t eden_room_m2_delivery_ack(eden_room_m2_pair*, uint8_t out[EDEN_ROOM_M2_DELIVERY_ACK_LEN],
     eden_room_m2_result*);
 uint32_t eden_room_m2_awaiting_delivery(const eden_room_m2_pair*);
@@ -307,7 +314,7 @@ uint32_t eden_room_m2_open_packet(eden_room_m2_pair*, const eden_dht_endpoint* d
    eden_room_m2_open_packet result kind 6 is authenticated authority data.
    Authenticated delivery of an authority message does not make it a valid vote. */
 #define EDEN_ROOM_M3_AUTHORITY_PAYLOAD_MAX 512
-/* Signed M3 messages use EDAE v1 framing inside authenticated carriers.
+/* EDAE uses v1 for kinds 1-8 and v2 for 9-14 inside authenticated carriers.
  * Encode inputs/output must not alias. Kind returns zero for invalid input.
  * A valid shape does not prove a signature or grant authority. */
 #define EDEN_ROOM_M3_AUTHORITY_HEADER 8
@@ -320,6 +327,12 @@ uint32_t eden_room_m2_open_packet(eden_room_m2_pair*, const eden_dht_endpoint* d
 #define EDEN_ROOM_M3_TRANSITION_CERTIFICATE 6
 #define EDEN_ROOM_M3_SUCCESSOR_ATTACHED 7
 #define EDEN_ROOM_M3_PRIOR_COHORT 8
+#define EDEN_ROOM_M3B_REACHABILITY_COLLECTION 9
+#define EDEN_ROOM_M3B_REACHABILITY_REPORT 10
+#define EDEN_ROOM_M3B_PLANNED_PREPARE 11
+#define EDEN_ROOM_M3B_PLANNED_READY 12
+#define EDEN_ROOM_M3B_PLANNED_INSTALLED 13
+#define EDEN_ROOM_M3B_PLANNED_RETIRE 14
 uint32_t eden_room_m3_authority_encode(uint8_t kind, const uint8_t* body, size_t body_len,
                                      uint8_t output[512], size_t* written);
 uint8_t eden_room_m3_authority_kind(const uint8_t* frame, size_t len);
@@ -428,16 +441,103 @@ uint32_t eden_room_m3_open_successor(const eden_room_m1_host_config*, const eden
  * Waiting changes retain scratch memory and are independent of resource pause.
  */
 enum { EDEN_ROOM_M3B_RECEIPT_BYTES = 144, EDEN_ROOM_M3B_MANIFEST_BYTES = 32 };
+enum { EDEN_ROOM_M3B_PAIR_MARKER_LEN = EDEN_ROOM_M2_PAIR_OVERHEAD + 8 };
+
+uint32_t eden_room_m3b_open_pair_packet(eden_room_m2_pair*, const eden_dht_endpoint* direct,
+    const uint8_t*, size_t, uint8_t*, size_t, eden_room_m2_result*, uint64_t now_ms);
+uint32_t eden_room_m3b_open_replacement_packet(eden_room_m2_pair*, const eden_room_m3b_retained_pairs*,
+    const eden_dht_endpoint* direct, const uint8_t*, size_t, uint8_t*, size_t, eden_room_m2_result*);
+uint32_t eden_room_m3b_pair_begin(eden_room_m2_pair*, const eden_room_m3b_retained_pairs*);
+uint32_t eden_room_m3b_pair_marker(const eden_room_m2_pair*, uint8_t out[EDEN_ROOM_M3B_PAIR_MARKER_LEN]);
+/* Commit only the exact bytes accepted by the reliable replacement carrier. */
+uint32_t eden_room_m3b_pair_marker_queued(eden_room_m2_pair*, const uint8_t sent[EDEN_ROOM_M3B_PAIR_MARKER_LEN]);
+uint32_t eden_room_m3b_pair_receive_marker(eden_room_m2_pair*, const uint8_t frame[EDEN_ROOM_M3B_PAIR_MARKER_LEN]);
+uint32_t eden_room_m3b_pair_drained(const eden_room_m2_pair*);
+uint32_t eden_room_m3b_pair_cancel(eden_room_m2_pair*, const eden_room_m3b_retained_pairs*);
+uint32_t eden_room_m3b_pair_install(eden_room_m2_pair*, eden_room_m3b_retained_pairs*);
+
 typedef struct eden_room_m3b_plan {
     const eden_room_m3_roster* predecessor;
     const eden_room_m3_roster* survivors;
     uint8_t candidate[16];
     uint8_t manifest[EDEN_ROOM_M3B_MANIFEST_BYTES];
 } eden_room_m3b_plan;
+
+uint32_t eden_room_m3b_pairs_prepare(const eden_room_m3_snapshot*, const eden_room_m3b_plan*,
+    const uint8_t prepared[144], eden_room_m3b_retained_pairs**);
+uint32_t eden_room_m3b_pairs_retire(eden_room_m3b_retained_pairs*, const eden_room_m3_snapshot*,
+    const eden_room_m3b_plan*, const uint8_t retired[144]);
+uint32_t eden_room_m3b_pairs_remove(eden_room_m3b_retained_pairs*, const uint8_t member[16]);
+void eden_room_m3b_pairs_stop(eden_room_m3b_retained_pairs*);
+
+/* Retiring host: after prepare use this live-worker collector, accept each
+   old-control Installed once, retire_ready, then installed_stop. Close the
+   receipt retry window immediately on authenticated completion. */
+uint32_t eden_room_m3b_planned_survivors(eden_room_v3_handle*, const eden_room_m3b_plan*,
+    const eden_room_m3_voter*, uint64_t now_ms, eden_room_m3b_installed**);
+uint32_t eden_room_m3b_finish_retired_control(eden_room_v3_handle*);
+/* Snapshot-side constructor. Only a recipient can open a snapshot. */
+uint32_t eden_room_m3b_installed_start(const eden_room_m3_snapshot*, const eden_room_m3b_plan*,
+    const uint8_t prepared[144], eden_room_m3b_installed**);
+uint32_t eden_room_m3b_installed_accept(eden_room_m3b_installed*, eden_room_m2_control*,
+    const uint8_t*, size_t);
+void eden_room_m3b_installed_stop(eden_room_m3b_installed*);
+uint32_t eden_room_m3b_retire_ready(eden_room_v3_handle*, const eden_room_m3b_plan*,
+    const eden_room_m3_voter*, const eden_room_m3b_installed*, uint64_t now_ms, uint8_t out[144]);
+
+/* Side 1 is successor, side 2 is follower. Phase 1 is Ready, phase 2 Installed.
+   Seal once, keep the exact bytes across backpressure and report enqueue only
+   on successful entry into the reliable replacement carrier. */
+#define EDEN_ROOM_M3B_SHADOW_LEN 96
+uint32_t eden_room_m3b_shadow_prepare(const eden_room_m3_snapshot*, const eden_room_m3b_plan*,
+    const uint8_t prepared[144], const uint8_t member[16], uint32_t side, eden_room_m2_pair*,
+    eden_room_m3b_shadow**);
+uint32_t eden_room_m3b_shadow_seal(eden_room_m3b_shadow*, uint32_t phase, const uint8_t boundary[32],
+    uint8_t out[EDEN_ROOM_M3B_SHADOW_LEN]);
+uint32_t eden_room_m3b_shadow_queued(eden_room_m3b_shadow*, uint32_t phase);
+uint32_t eden_room_m3b_shadow_open(eden_room_m3b_shadow*, uint32_t phase, const uint8_t boundary[32],
+    const uint8_t input[EDEN_ROOM_M3B_SHADOW_LEN]);
+uint32_t eden_room_m3b_shadow_confirmed(const eden_room_m3b_shadow*, uint32_t phase);
+void eden_room_m3b_shadow_stop(eden_room_m3b_shadow*);
+uint32_t eden_room_m3b_open_staged_successor(
+    const eden_room_m1_host_config*, const eden_dht_endpoint* seeds, size_t seed_count,
+    const eden_room_m3_snapshot*, const eden_room_m3_voter*, const eden_room_m3b_plan*,
+    const uint8_t prepared[144], const uint8_t retired[144], eden_room_m3_lease**,
+    uint64_t term, uint64_t utc_ms, uint64_t now_ms, const eden_room_m3b_shadow* const* shadows,
+    size_t count, eden_room_m3_restored_route routes[7], eden_room_v3_handle**);
+uint32_t eden_room_m3b_follow_staged(
+    const eden_room_m3_snapshot*, eden_room_m3_voter*, eden_room_m2_pair*, const eden_room_m3b_plan*,
+    const uint8_t prepared[144], const uint8_t retired[144], const eden_room_m3b_shadow*,
+    uint64_t now_ms, const uint8_t request[EDEN_ROOM_M3_LEASE_REQUEST_LEN],
+    const uint8_t (*ballots)[EDEN_ROOM_M3_BALLOT_LEN], size_t count, eden_room_m2_control**);
+#define EDEN_ROOM_M3B_COLLECTION_LEN 48
+#define EDEN_ROOM_M3B_REPORT_LEN 184
+#define EDEN_ROOM_M3B_MANIFEST_LEN 257
+#define EDEN_ROOM_M3B_PREPARE_MESSAGE_LEN (EDEN_ROOM_M3B_MANIFEST_LEN + 144)
+uint32_t eden_room_m3b_collect_report(const uint8_t collection[EDEN_ROOM_M3B_COLLECTION_LEN],
+    const eden_room_m2_roster_info*, const uint8_t member[16],
+    const eden_room_m2_pair* const* pairs, size_t count, uint64_t now_ms,
+    uint8_t out[EDEN_ROOM_M3B_REPORT_LEN]);
+uint32_t eden_room_m3b_collection_start(const uint8_t collection[EDEN_ROOM_M3B_COLLECTION_LEN],
+    const eden_room_m2_roster_info*, eden_room_m3b_reports**);
+uint32_t eden_room_m3b_collection_accept(eden_room_m3b_reports*, eden_room_m2_control*,
+    const uint8_t* frame, size_t len);
+void eden_room_m3b_collection_stop(eden_room_m3b_reports*);
+uint32_t eden_room_m3b_freeze_collection(eden_room_v3_handle*, const uint8_t nonce[16], uint64_t now_ms);
+/* Cancel by nonce before manifest_seal succeeds. Afterwards use cancel with the sealed manifest digest. */
+uint32_t eden_room_m3b_cancel_collection(eden_room_v3_handle*, const uint8_t nonce[16]);
+uint32_t eden_room_m3b_manifest_seal(eden_room_v3_handle*, const eden_room_m3b_reports*,
+    const eden_room_m3_roster* prior, const eden_room_m3_roster* live, const eden_room_m3_roster* survivors,
+    uint8_t eligible, size_t turn, uint8_t out[EDEN_ROOM_M3B_MANIFEST_LEN], eden_room_m3b_plan*);
+uint32_t eden_room_m3b_manifest_open(const uint8_t frame[EDEN_ROOM_M3B_PREPARE_MESSAGE_LEN],
+    const eden_room_m3_snapshot*, const eden_room_m2_roster_info*, const eden_room_m3_roster* prior,
+    const eden_room_m3_roster* live, const eden_room_m3_roster* survivors, size_t turn,
+    eden_room_m3b_plan*, uint8_t prepared[144]);
 uint32_t eden_room_m3b_freeze(eden_room_v3_handle*, const uint8_t manifest[32], uint64_t now_ms);
 uint32_t eden_room_m3b_cancel(eden_room_v3_handle*, const uint8_t manifest[32]);
 uint32_t eden_room_m3b_prepare(eden_room_v3_handle*, const eden_room_m3b_plan*, const eden_room_m3_voter*,
                               uint64_t now_ms, uint8_t out[EDEN_ROOM_M3B_RECEIPT_BYTES]);
+/* Retransmission only. The first retirement requires eden_room_m3b_retire_ready. */
 uint32_t eden_room_m3b_retire(eden_room_v3_handle*, const eden_room_m3b_plan*, const eden_room_m3_voter*,
                              uint64_t now_ms, uint8_t out[EDEN_ROOM_M3B_RECEIPT_BYTES]);
 uint32_t eden_room_m3b_activate(eden_room_v3_handle*, const uint8_t manifest[32],
@@ -448,6 +548,7 @@ uint32_t eden_room_m3b_verify_receipts(const eden_room_m3_snapshot*, const eden_
                                       const uint8_t retired[EDEN_ROOM_M3B_RECEIPT_BYTES]);
 uint32_t eden_room_m3b_waiting(eden_room_v3_handle*, uint32_t waiting, uint64_t now_ms);
 uint32_t eden_room_m3b_reopen_due(eden_room_v3_handle*, uint64_t now_ms);
+/* Only for a sole survivor. With followers use open_staged_successor and follow_staged. */
 uint32_t eden_room_m3b_open_successor(
     const eden_room_m1_host_config*, const eden_dht_endpoint* seeds, size_t seed_count,
     const eden_room_m3_snapshot*, const eden_room_m3_voter*, const eden_room_m3b_plan*,

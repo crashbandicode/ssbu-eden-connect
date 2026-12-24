@@ -301,7 +301,7 @@ struct StandbyRoute {
 enum PlannedAdmission {
     Serving,
     Frozen(Box<FrozenAdmission>),
-    Retired([u8; 32], super::planned_handover::Retirement),
+    Retired([u8; 32], super::planned_handover::Retirement, u64),
     Standby(Box<StandbyAdmission>),
 }
 
@@ -887,6 +887,11 @@ impl SecureRendezvous {
     /// The caller keeps the existing transport until the successor is ready.
     /// The expected term protects a newer instance from a stale UI callback.
     pub fn retire_coordinator(&mut self, expected_term: u64, now_ms: u64) -> bool {
+        matches!(self.planned_admission, PlannedAdmission::Serving)
+            && self.fence_leased_coordinator(expected_term, now_ms)
+    }
+
+    fn fence_leased_coordinator(&mut self, expected_term: u64, now_ms: u64) -> bool {
         let Some(host) = self.host.as_ref().filter(|host| host.persistent()) else { return false; };
         if self.authority_lease.is_none() || expected_term != host.coordinator_generation() {
             return false;
@@ -980,17 +985,70 @@ impl SecureRendezvous {
         (prepared.as_bytes()[..80] == body).then_some(prepared)
     }
 
-    /// Permanently fence this worker, then sign the exact result. A lost reliable
-    /// receipt can only be retried as the same retirement on this worker.
+    /// Bind the candidate graph after capturing the frozen roster. The
+    /// freeze anchor and final manifest both carry the same unique nonce.
+    pub fn seal_frozen_manifest(
+        &mut self, collection: super::reachability::Collection,
+        cohorts: [&super::authority::AuthorityRoster; 3],
+        roster: &super::member_control::Roster, graph: super::reachability::Reachability,
+        turn: usize,
+    ) -> Option<super::planned_handover::Manifest> {
+        use super::planned_handover::Manifest;
+        let PlannedAdmission::Frozen(frozen) = &mut self.planned_admission else { return None };
+        let snapshot = frozen.snapshot.as_ref()?;
+        let nonce = collection.nonce;
+        if snapshot.scope() != (collection.room, collection.term, collection.roster_generation)
+            || frozen.manifest != Manifest::freeze_anchor(nonce) || frozen.prepared.is_some()
+        {
+            return None;
+        }
+        let manifest = Manifest::build(snapshot, cohorts, roster, graph, turn, nonce)?;
+        frozen.manifest = manifest.digest();
+        Some(manifest)
+    }
+
+    pub fn planned_survivors(
+        &mut self, plan: &super::planned_handover::PlannedHandover<'_>,
+        voter: &super::authority::Voter, now: u64,
+    ) -> Option<super::shadow_control::InstalledSurvivors> {
+        let prepared = self.prepare_planned(plan, voter, now)?;
+        Some(super::shadow_control::InstalledSurvivors::from_prepared(plan, prepared))
+    }
+
+    /// End the old authority only after each authenticated control reports
+    /// installation of its replacement leg and delivery boundary.
+    pub fn retire_planned_ready(
+        &mut self, plan: &super::planned_handover::PlannedHandover<'_>,
+        voter: &super::authority::Voter, now: u64, installed: &super::shadow_control::InstalledSurvivors,
+    ) -> Option<&super::planned_handover::Retirement> {
+        self.commit_planned_retirement(plan, voter, now, Some(installed))
+    }
+
+    /// Retry only. Initial signing always requires retire_planned_ready,
+    /// including when the caller supplied a precomputed manifest.
     pub fn retire_planned(
         &mut self, plan: &super::planned_handover::PlannedHandover<'_>,
         voter: &super::authority::Voter, now: u64,
     ) -> Option<&super::planned_handover::Retirement> {
+        self.commit_planned_retirement(plan, voter, now, None)
+    }
+
+    fn commit_planned_retirement(
+        &mut self, plan: &super::planned_handover::PlannedHandover<'_>,
+        voter: &super::authority::Voter, now: u64,
+        installed: Option<&super::shadow_control::InstalledSurvivors>,
+    ) -> Option<&super::planned_handover::Retirement> {
         let now = self.sample().max(now);
+        if self.retired_control_until().is_some_and(|until| now >= until) {
+            self.finish_retired_control();
+        }
         if !matches!(self.planned_admission, PlannedAdmission::Retired(..)) {
             let PlannedAdmission::Frozen(frozen) = &self.planned_admission else { return None; };
             let snapshot = frozen.snapshot.as_ref()?;
             let prepared = frozen.prepared.as_ref()?;
+            if !installed.is_some_and(|installed| installed.verifies(prepared, plan)) {
+                return None;
+            }
             let host = self.host.as_ref()?;
             let (room, term, generation) = snapshot.scope();
             let lease = self.authority_lease.as_ref()?;
@@ -1004,17 +1062,34 @@ impl SecureRendezvous {
                 return None;
             }
             let body = plan.retirement_body(snapshot, voter)?;
-            if prepared.as_bytes()[..80] != body || !self.retire_coordinator(term, now) {
+            let until = frozen.until;
+            if prepared.as_bytes()[..80] != body || !self.fence_leased_coordinator(term, now) {
                 return None;
             }
             self.retire();
             self.planned_admission = PlannedAdmission::Retired(
-                plan.manifest, super::planned_handover::Retirement::sign(body, voter),
+                plan.manifest, super::planned_handover::Retirement::sign(body, voter), until,
             );
         }
         match &self.planned_admission {
-            PlannedAdmission::Retired(manifest, receipt) if *manifest == plan.manifest => Some(receipt),
+            PlannedAdmission::Retired(manifest, receipt, until)
+                if *manifest == plan.manifest && now < *until => Some(receipt),
             _ => None,
+        }
+    }
+
+    /// The caller may keep only the previously authenticated migration
+    /// control carrier until this existing transfer deadline.
+    pub fn retired_control_until(&self) -> Option<u64> {
+        match self.planned_admission {
+            PlannedAdmission::Retired(_, _, until) if until != 0 => Some(until),
+            _ => None,
+        }
+    }
+
+    pub fn finish_retired_control(&mut self) {
+        if let PlannedAdmission::Retired(_, _, until) = &mut self.planned_admission {
+            *until = 0;
         }
     }
 

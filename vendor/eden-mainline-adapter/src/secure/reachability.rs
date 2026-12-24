@@ -1,0 +1,287 @@
+//! Authenticated reports are collected once for one frozen roster.
+use sha2::{Digest, Sha256};
+
+use super::authority::MemberId;
+use super::member_control::Roster;
+use super::pairs::PairIdentity;
+
+pub const REPORT_BYTES: usize = 184;
+pub const CONTEXT_BYTES: usize = 48;
+const MAX_MEMBERS: usize = 8;
+pub const DIRECT_EVIDENCE_MS: u64 = 5_000;
+
+/// Only PairSession can issue a report edge from its evidence on a direct path.
+#[derive(Clone, Copy)]
+pub struct DirectEvidence {
+    identity: PairIdentity,
+    term: u64,
+    observed_ms: u64,
+}
+
+impl DirectEvidence {
+    pub(super) fn new(identity: PairIdentity, term: u64, observed_ms: u64) -> Self {
+        Self { identity, term, observed_ms }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Collection {
+    pub room: [u8; 16],
+    pub term: u64,
+    pub roster_generation: u64,
+    pub nonce: [u8; 16],
+}
+
+impl Collection {
+    pub fn encode(self) -> [u8; CONTEXT_BYTES] {
+        let mut out = [0; CONTEXT_BYTES];
+        out[..16].copy_from_slice(&self.room);
+        out[16..24].copy_from_slice(&self.term.to_be_bytes());
+        out[24..32].copy_from_slice(&self.roster_generation.to_be_bytes());
+        out[32..].copy_from_slice(&self.nonce);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; CONTEXT_BYTES] = bytes.try_into().ok()?;
+        let result = Self {
+            room: bytes[..16].try_into().ok()?,
+            term: u64::from_be_bytes(bytes[16..24].try_into().ok()?),
+            roster_generation: u64::from_be_bytes(bytes[24..32].try_into().ok()?),
+            nonce: bytes[32..].try_into().ok()?,
+        };
+        (result.room != [0; 16] && result.term != 0
+            && result.roster_generation != 0 && result.nonce != [0; 16]).then_some(result)
+    }
+
+    pub fn report(
+        self, roster: &Roster, local: MemberId, now_ms: u64,
+        evidence: impl IntoIterator<Item = DirectEvidence>,
+    ) -> Option<Report> {
+        let local = roster.members().binary_search(&local).ok()?;
+        if self.roster_generation != roster.generation() || Collection::decode(&self.encode()).is_none() {
+            return None;
+        }
+        let mut result = Report { context: self, sender: local as u8, edges: [[0; 16]; MAX_MEMBERS] };
+        for edge in evidence {
+            let id = edge.identity;
+            if id.room != self.room || edge.term != self.term
+                || now_ms.checked_sub(edge.observed_ms).is_none_or(|age| age > DIRECT_EVIDENCE_MS)
+            {
+                continue;
+            }
+            let here = roster.members()[local];
+            let member = if id.members[0] == here {
+                id.members[1]
+            } else if id.members[1] == here {
+                id.members[0]
+            } else {
+                continue;
+            };
+            let Ok(remote) = roster.members().binary_search(&member) else { continue };
+            if remote == local {
+                continue;
+            }
+            let mut hash = Sha256::new();
+            hash.update(b"multi/v6/reachability/pair");
+            hash.update(self.encode());
+            hash.update(id.pair);
+            let digest = hash.finalize();
+            let incarnation: [u8; 16] = digest[..16].try_into().expect("fixed digest");
+            let slot = &mut result.edges[remote];
+            if *slot != [0; 16] && *slot != incarnation {
+                return None;
+            }
+            *slot = incarnation;
+        }
+        Some(result)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Report {
+    context: Collection,
+    sender: u8,
+    edges: [[u8; 16]; MAX_MEMBERS],
+}
+
+impl Report {
+    pub(super) fn room(&self) -> [u8; 16] {
+        self.context.room
+    }
+
+    pub fn encode(self, out: &mut [u8]) -> Option<()> {
+        let out = out.get_mut(..REPORT_BYTES)?;
+        out[..CONTEXT_BYTES].copy_from_slice(&self.context.encode());
+        out[CONTEXT_BYTES] = self.sender;
+        out[CONTEXT_BYTES + 1..56].fill(0);
+        for (dst, edge) in out[56..].as_chunks_mut::<16>().0.iter_mut().zip(self.edges) {
+            dst.copy_from_slice(&edge);
+        }
+        Some(())
+    }
+
+    pub(super) fn decode(wire: &[u8]) -> Option<Self> {
+        if wire.len() != REPORT_BYTES || wire[CONTEXT_BYTES] as usize >= MAX_MEMBERS
+            || wire[CONTEXT_BYTES + 1..56] != [0; 7]
+        {
+            return None;
+        }
+        let mut result = Self {
+            context: Collection::decode(&wire[..CONTEXT_BYTES])?,
+            sender: wire[CONTEXT_BYTES],
+            edges: [[0; 16]; MAX_MEMBERS],
+        };
+        for (dst, edge) in result.edges.iter_mut().zip(wire[56..].as_chunks::<16>().0) {
+            dst.copy_from_slice(edge);
+        }
+        (result.edges[usize::from(result.sender)] == [0; 16]).then_some(result)
+    }
+}
+
+/// The roster is immutable. A message from an earlier collection cannot
+/// consume a report slot for this collection.
+pub struct Reports {
+    context: Collection,
+    roster: Roster,
+    reports: Vec<Option<Report>>,
+}
+
+impl Reports {
+    pub fn new(context: Collection, roster: Roster) -> Option<Self> {
+        if Collection::decode(&context.encode()).is_none() || context.roster_generation != roster.generation() {
+            return None;
+        }
+        let mut reports = Vec::new();
+        reports.try_reserve_exact(roster.members().len()).ok()?;
+        reports.resize(roster.members().len(), None);
+        Some(Self { context, roster, reports })
+    }
+
+    pub(super) fn insert(&mut self, authenticated_sender: MemberId, report: Report) -> bool {
+        let index = usize::from(report.sender);
+        let count = self.reports.len();
+        if report.context != self.context || index >= count
+            || authenticated_sender == self.roster.coordinator()
+            || self.roster.members()[index] != authenticated_sender
+            || report.edges[count..].iter().any(|edge| *edge != [0; 16])
+            || self.reports[index].is_some()
+        {
+            return false;
+        }
+        self.reports[index] = Some(report);
+        true
+    }
+
+    pub fn roster(&self) -> &Roster {
+        &self.roster
+    }
+
+    pub fn collection(&self) -> Collection {
+        self.context
+    }
+
+    pub fn graph(&self, eligible: u8) -> Option<Reachability> {
+        let mut rows = [0; MAX_MEMBERS];
+        for (a, report) in self.reports.iter().enumerate() {
+            let Some(report) = report else { continue };
+            for (b, peer) in self.reports.iter().enumerate().skip(a + 1) {
+                let edge = report.edges[b];
+                if edge != [0; 16] && peer.as_ref().is_some_and(|peer| peer.edges[a] == edge) {
+                    rows[a] |= 1 << b;
+                    rows[b] |= 1 << a;
+                }
+            }
+        }
+        Reachability::new(&self.roster, rows, eligible)
+    }
+}
+
+/// Only the sealed graph affects candidate preference. A graph conveys no vote.
+#[derive(Clone, Copy)]
+pub struct Reachability {
+    rows: [u8; MAX_MEMBERS],
+    eligible: u8,
+}
+
+impl Reachability {
+    pub fn new(roster: &Roster, rows: [u8; MAX_MEMBERS], eligible: u8) -> Option<Self> {
+        let members = roster.members();
+        let chair = members.binary_search(&roster.coordinator()).ok()?;
+        let valid = (u8::MAX >> (MAX_MEMBERS - members.len())) & !(1 << chair);
+        if eligible == 0 || eligible & !valid != 0 {
+            return None;
+        }
+        for (a, row) in rows.into_iter().enumerate() {
+            if row & (!valid | (1 << a)) != 0 || valid & (1 << a) == 0 && row != 0 {
+                return None;
+            }
+            for (b, opposite) in rows.iter().enumerate().skip(a + 1) {
+                if (row >> b) & 1 != (opposite >> a) & 1 {
+                    return None;
+                }
+            }
+        }
+        Some(Self { rows, eligible })
+    }
+
+    pub fn fields(self) -> ([u8; MAX_MEMBERS], u8) {
+        (self.rows, self.eligible)
+    }
+
+    /// Index in the sealed roster of the candidate at this turn.
+    pub fn candidate(self, place: usize) -> Option<usize> {
+        let mut remaining = self.eligible;
+        for turn in 0..=place.min(MAX_MEMBERS) {
+            let index = (0..MAX_MEMBERS)
+                .filter(|index| remaining & (1 << index) != 0)
+                .max_by_key(|&index| (self.rows[index].count_ones(), MAX_MEMBERS - index))?;
+            if turn == place {
+                return Some(index);
+            }
+            remaining &= !(1 << index);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_both_incarnations_and_ignore_stale_missing_and_replayed_edges() {
+        let roster = Roster::new(5, [1; 16], [[1; 16], [2; 16], [3; 16], [4; 16], [5; 16], [0; 16], [0; 16], [0; 16]]).unwrap();
+        let context = Collection { room: [6; 16], term: 8, roster_generation: 5, nonce: [7; 16] };
+        let edge = |a, b, pair, at| DirectEvidence::new(PairIdentity {
+            room: context.room, pair: [pair; 16], coordinator_generation: 8,
+            roster_generation: 5, members: [[a; 16], [b; 16]],
+        }, 8, at);
+        let good_two = edge(2, 3, 8, 2_000);
+        let good_three = edge(3, 4, 9, 2_000);
+        let wrong = edge(2, 4, 10, 2_000);
+        let other = edge(2, 4, 11, 2_000);
+        let stale = edge(3, 5, 12, 999);
+        let mut reports = Reports::new(context, roster).unwrap();
+        let r = context.report(&roster, [2; 16], 6_000, [good_two, wrong]).unwrap();
+        let mut wire = [0; REPORT_BYTES];
+        r.encode(&mut wire).unwrap();
+        assert_eq!(wire.len(), REPORT_BYTES);
+        let r = Report::decode(&wire).unwrap();
+        assert!(!reports.insert([3; 16], r));
+        assert!(reports.insert([2; 16], r));
+        assert!(!reports.insert([2; 16], r));
+        for (member, evidence) in [
+            (3, &[good_two, good_three, stale][..]), (4, &[good_three, other]), (5, &[stale]),
+        ] {
+            let report = context.report(&roster, [member; 16], 6_000, evidence.iter().copied()).unwrap();
+            assert!(reports.insert([member; 16], report));
+        }
+        let graph = reports.graph(0b1_1110).unwrap();
+        assert_eq!(graph.fields().0, [0, 4, 10, 4, 0, 0, 0, 0]);
+        assert_eq!((0..5).map(|turn| graph.candidate(turn)).collect::<Vec<_>>(),
+            vec![Some(2), Some(1), Some(3), Some(4), None]);
+        assert!(reports.graph(1).is_none());
+        assert!(Reachability::new(&roster, [0, 4, 0, 0, 0, 0, 0, 0], 2).is_none());
+    }
+}

@@ -6,6 +6,7 @@ use std::{
     ptr, slice,
 };
 
+use super::multi_pair::RosterInfo;
 use super::{
     Endpoint, INVALID, IO_ERROR, MAX_CONTACTS, MultiHostConfig, MultiHostTransport, NO_RESULT, OK,
     PANIC, RandomFill, call, multi_host_handle, multi_host_transport, random,
@@ -17,11 +18,15 @@ use crate::secure::{
         LeaseRequest, RosterTransition, Voter, VoterIdentity,
     },
     member_control::{
-        CONTROL_OVERHEAD, MemberControl, VOTER_KEY_FRAME_LEN, VOTER_ROSTER_FRAME_LEN,
+        CONTROL_OVERHEAD, MemberControl, MemberSide, VOTER_KEY_FRAME_LEN, VOTER_ROSTER_FRAME_LEN,
     },
     migration::{MigrationState, SNAPSHOT_BYTES},
+    authority_control::HEADER_BYTES as AUTHORITY_HEADER_BYTES,
+    pair_handover::RetainedPairs,
     pair_session::PairSession,
-    planned_handover::{PlannedHandover, Preparation, Retirement, PREPARATION_BYTES, RETIREMENT_BYTES},
+    shadow_control::{InstalledSurvivors, SHADOW_FRAME_BYTES, SHADOW_PAYLOAD_BYTES, ShadowControl, ShadowPhase},
+    planned_handover::{Manifest, PlannedHandover, Preparation, Retirement, MANIFEST_BYTES, PREPARATION_BYTES, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES},
+    reachability::{Collection, Reports, CONTEXT_BYTES, REPORT_BYTES},
 };
 
 const SNAPSHOT_FRAME_LEN: usize = SNAPSHOT_BYTES + CONTROL_OVERHEAD;
@@ -614,6 +619,7 @@ struct PlannedProofs<'a> {
     plan: PlannedHandover<'a>,
     prepared: Preparation,
     retired: Retirement,
+    staged: Option<&'a [&'a ShadowControl]>,
 }
 
 #[unsafe(no_mangle)]
@@ -642,7 +648,7 @@ pub unsafe extern "C" fn eden_room_m3b_open_successor(
     ) else { return INVALID; };
     let roster = plan.survivors as *const AuthorityRoster;
     let planned = PlannedProofs {
-        plan, prepared: Preparation::from_bytes(*prepared), retired: Retirement::from_bytes(*retired),
+        plan, prepared: Preparation::from_bytes(*prepared), retired: Retirement::from_bytes(*retired), staged: None,
     };
     unsafe { open_successor(config, seeds, seed_count, snapshot, voter, roster, lease, term, utc_ms, now_ms, pairs, count, routes, output, Some(planned)) }
 }
@@ -728,10 +734,14 @@ unsafe fn open_successor(
             return NO_RESULT;
         }
         let next = match planned {
-            Some(planned) if snapshot.scope().1.checked_add(1) == Some(term) => snapshot.authorize_planned(
-                *lease, voter, &planned.plan, (&planned.prepared, &planned.retired),
-                (now_ms, utc_ms), &verified,
-            ),
+            Some(planned) if snapshot.scope().1.checked_add(1) == Some(term) => {
+                let receipts = (&planned.prepared, &planned.retired);
+                if let Some(staged) = planned.staged {
+                    snapshot.authorize_staged(*lease, voter, &planned.plan, receipts, (now_ms, utc_ms), staged)
+                } else {
+                    snapshot.authorize_planned(*lease, voter, &planned.plan, receipts, (now_ms, utc_ms), &verified)
+                }
+            }
             Some(_) => None,
             None => snapshot.authorize(
                 *lease, roster, voter.identity().member, term, (now_ms, utc_ms), &verified,
@@ -892,4 +902,532 @@ pub unsafe extern "C" fn eden_room_m3b_verify_receipts(
             NO_RESULT
         }
     })).unwrap_or(PANIC)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pairs_prepare(
+    snapshot: *const MigrationState,
+    plan: *const PlannedInput,
+    prepared: *const [u8; PREPARATION_BYTES],
+    out: *mut *mut RetainedPairs,
+) -> u32 {
+    let (Some(snapshot), Some(plan), Some(prepared), Some(out)) = (
+        unsafe { snapshot.as_ref() },
+        unsafe { plan.as_ref().and_then(|input| input.plan()) },
+        unsafe { prepared.as_ref() },
+        unsafe { out.as_mut() },
+    ) else {
+        return INVALID;
+    };
+    *out = ptr::null_mut();
+    let Some(owner) = RetainedPairs::prepare(snapshot, &plan, &Preparation::from_bytes(*prepared)) else {
+        return NO_RESULT;
+    };
+    *out = Box::into_raw(Box::new(owner));
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pairs_retire(
+    owner: *mut RetainedPairs,
+    snapshot: *const MigrationState,
+    plan: *const PlannedInput,
+    retired: *const [u8; RETIREMENT_BYTES],
+) -> u32 {
+    let (Some(owner), Some(snapshot), Some(plan), Some(retired)) = (
+        unsafe { owner.as_mut() },
+        unsafe { snapshot.as_ref() },
+        unsafe { plan.as_ref().and_then(|input| input.plan()) },
+        unsafe { retired.as_ref() },
+    ) else {
+        return INVALID;
+    };
+    if owner.accept_retirement(snapshot, &plan, &Retirement::from_bytes(*retired)) { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pairs_remove(
+    owner: *mut RetainedPairs,
+    member: *const [u8; 16],
+) -> u32 {
+    let (Some(owner), Some(member)) = (unsafe { (owner.as_mut(), member.as_ref()) }) else {
+        return INVALID;
+    };
+    owner.remove(*member);
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_pairs_stop(owner: *mut RetainedPairs) {
+    if !owner.is_null() {
+        drop(unsafe { Box::from_raw(owner) });
+    }
+}
+
+// The outgoing coordinator seals snapshots, but only members can open one.
+// Start its collector against the actual frozen driver, never a loopback copy.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_planned_survivors(
+    host: *mut c_void, plan: *const PlannedInput, voter: *const Voter, now: u64,
+    out: *mut *mut InstalledSurvivors,
+) -> u32 {
+    let Some(out) = (unsafe { out.as_mut() }) else { return INVALID; };
+    *out = ptr::null_mut();
+    let (Some(plan), Some(voter)) = (
+        unsafe { plan.as_ref().and_then(|input| input.plan()) },
+        unsafe { voter.as_ref() },
+    ) else { return INVALID; };
+    call(host, |handle| {
+        let Some(installed) = handle.room.as_mut()
+            .and_then(|room| room.planned_survivors(&plan, voter, now))
+        else { return NO_RESULT; };
+        *out = Box::into_raw(Box::new(installed));
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_finish_retired_control(host: *mut c_void) -> u32 {
+    call(host, |handle| {
+        let Some(room) = handle.room.as_mut() else { return NO_RESULT; };
+        if room.retired_control_until().is_none() {
+            return NO_RESULT;
+        }
+        room.finish_retired_control();
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_installed_start(
+    snapshot: *const MigrationState,
+    plan: *const PlannedInput,
+    prepared: *const [u8; PREPARATION_BYTES],
+    out: *mut *mut InstalledSurvivors,
+) -> u32 {
+    let (Some(snapshot), Some(plan), Some(prepared), Some(out)) = (
+        unsafe { snapshot.as_ref() },
+        unsafe { plan.as_ref().and_then(|input| input.plan()) },
+        unsafe { prepared.as_ref() },
+        unsafe { out.as_mut() },
+    ) else {
+        return INVALID;
+    };
+    *out = ptr::null_mut();
+    let Some(installed) = InstalledSurvivors::new(snapshot, &plan, &Preparation::from_bytes(*prepared)) else {
+        return NO_RESULT;
+    };
+    *out = Box::into_raw(Box::new(installed));
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_installed_accept(
+    installed: *mut InstalledSurvivors,
+    old_control: *mut MemberControl,
+    input: *const u8,
+    len: usize,
+) -> u32 {
+    const INSTALLED_BYTES: usize = CONTROL_OVERHEAD + AUTHORITY_HEADER_BYTES + SHADOW_PAYLOAD_BYTES;
+    if input.is_null() || len != INSTALLED_BYTES {
+        return INVALID;
+    }
+    let (Some(installed), Some(control)) = (unsafe { (installed.as_mut(), old_control.as_mut()) }) else {
+        return INVALID;
+    };
+    let mut workspace = [0; AUTHORITY_HEADER_BYTES + SHADOW_PAYLOAD_BYTES];
+    let input = unsafe { slice::from_raw_parts(input, len) };
+    if control.accept_installed_survivor(input, installed, &mut workspace) { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_installed_stop(installed: *mut InstalledSurvivors) {
+    if !installed.is_null() {
+        drop(unsafe { Box::from_raw(installed) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_retire_ready(
+    host: *mut c_void,
+    plan: *const PlannedInput,
+    voter: *const Voter,
+    installed: *const InstalledSurvivors,
+    now: u64,
+    out: *mut [u8; RETIREMENT_BYTES],
+) -> u32 {
+    let (Some(plan), Some(voter), Some(installed), Some(out)) = (
+        unsafe { plan.as_ref().and_then(|input| input.plan()) },
+        unsafe { voter.as_ref() },
+        unsafe { installed.as_ref() },
+        unsafe { out.as_mut() },
+    ) else {
+        return INVALID;
+    };
+    call(host, |handle| {
+        let Some(receipt) = handle.room.as_mut().and_then(|room| {
+            room.retire_planned_ready(&plan, voter, now, installed)
+        }) else {
+            return NO_RESULT;
+        };
+        *out = *receipt.as_bytes();
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_shadow_prepare(
+    snapshot: *const MigrationState,
+    plan: *const PlannedInput,
+    prepared: *const [u8; PREPARATION_BYTES],
+    member: *const [u8; 16],
+    side: u32,
+    pair: *mut PairSession,
+    out: *mut *mut ShadowControl,
+) -> u32 {
+    let (Some(snapshot), Some(plan), Some(prepared), Some(member), Some(pair), Some(out)) = (
+        unsafe { snapshot.as_ref() },
+        unsafe { plan.as_ref().and_then(|input| input.plan()) },
+        unsafe { prepared.as_ref() },
+        unsafe { member.as_ref() },
+        unsafe { pair.as_mut() },
+        unsafe { out.as_mut() },
+    ) else {
+        return INVALID;
+    };
+    *out = ptr::null_mut();
+    let side = match side {
+        1 => MemberSide::Coordinator,
+        2 => MemberSide::Member,
+        _ => return INVALID,
+    };
+    let control = pair.successor_route().and_then(|route| {
+        snapshot.prepare_shadow(&plan, &Preparation::from_bytes(*prepared), *member, side, route)
+    });
+    let Some(control) = control else { return NO_RESULT; };
+    *out = Box::into_raw(Box::new(control));
+    OK
+}
+
+fn shadow_phase(phase: u32) -> Option<ShadowPhase> {
+    match phase {
+        1 => Some(ShadowPhase::Ready),
+        2 => Some(ShadowPhase::Installed),
+        _ => None,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_shadow_seal(
+    shadow: *mut ShadowControl,
+    phase: u32,
+    boundary: *const [u8; 32],
+    out: *mut [u8; SHADOW_FRAME_BYTES],
+) -> u32 {
+    let (Some(shadow), Some(phase), Some(boundary), Some(out)) = (
+        unsafe { shadow.as_mut() },
+        shadow_phase(phase),
+        unsafe { boundary.as_ref() },
+        unsafe { out.as_mut() },
+    ) else {
+        return INVALID;
+    };
+    if shadow.seal(phase, *boundary, out).is_some() { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_shadow_queued(shadow: *mut ShadowControl, phase: u32) -> u32 {
+    let (Some(shadow), Some(phase)) = (unsafe { shadow.as_mut() }, shadow_phase(phase)) else {
+        return INVALID;
+    };
+    if shadow.queued(phase) { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_shadow_open(
+    shadow: *mut ShadowControl,
+    phase: u32,
+    boundary: *const [u8; 32],
+    input: *const [u8; SHADOW_FRAME_BYTES],
+) -> u32 {
+    let (Some(shadow), Some(phase), Some(boundary), Some(input)) = (
+        unsafe { shadow.as_mut() },
+        shadow_phase(phase),
+        unsafe { boundary.as_ref() },
+        unsafe { input.as_ref() },
+    ) else {
+        return INVALID;
+    };
+    if shadow.open(phase, *boundary, input) { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_shadow_confirmed(shadow: *const ShadowControl, phase: u32) -> u32 {
+    let (Some(shadow), Some(phase)) = (unsafe { shadow.as_ref() }, shadow_phase(phase)) else {
+        return INVALID;
+    };
+    if shadow.confirmed(phase) { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_shadow_stop(shadow: *mut ShadowControl) {
+    if !shadow.is_null() {
+        drop(unsafe { Box::from_raw(shadow) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_collect_report(
+    collection: *const [u8; CONTEXT_BYTES],
+    roster: *const RosterInfo,
+    member: *const [u8; 16],
+    pairs: *const *const PairSession,
+    count: usize,
+    now: u64,
+    out: *mut [u8; REPORT_BYTES],
+) -> u32 {
+    if count > 7 || count != 0 && pairs.is_null() {
+        return INVALID;
+    }
+    let (Some(collection), Some(roster), Some(member), Some(out)) = (
+        unsafe { collection.as_ref().and_then(|input| Collection::decode(input)) },
+        unsafe { roster.as_ref().and_then(RosterInfo::roster) },
+        unsafe { member.as_ref() },
+        unsafe { out.as_mut() },
+    ) else {
+        return INVALID;
+    };
+    let pairs = if count == 0 { &[] } else { unsafe { slice::from_raw_parts(pairs, count) } };
+    let evidence = pairs.iter().filter_map(|&pair| unsafe { pair.as_ref() }.and_then(PairSession::direct_evidence));
+    if collection.report(&roster, *member, now, evidence).and_then(|report| report.encode(out)).is_some() {
+        OK
+    } else {
+        NO_RESULT
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_collection_start(
+    collection: *const [u8; CONTEXT_BYTES],
+    roster: *const RosterInfo,
+    out: *mut *mut Reports,
+) -> u32 {
+    let (Some(collection), Some(roster), Some(out)) = (
+        unsafe { collection.as_ref().and_then(|input| Collection::decode(input)) },
+        unsafe { roster.as_ref().and_then(RosterInfo::roster) },
+        unsafe { out.as_mut() },
+    ) else {
+        return INVALID;
+    };
+    *out = ptr::null_mut();
+    let Some(reports) = Reports::new(collection, roster) else { return NO_RESULT; };
+    *out = Box::into_raw(Box::new(reports));
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_collection_accept(
+    reports: *mut Reports,
+    control: *mut MemberControl,
+    input: *const u8,
+    len: usize,
+) -> u32 {
+    const FRAME_BYTES: usize = CONTROL_OVERHEAD + REPORT_BYTES + AUTHORITY_HEADER_BYTES;
+    if input.is_null() || len != FRAME_BYTES {
+        return INVALID;
+    }
+    let (Some(reports), Some(control)) = (unsafe { (reports.as_mut(), control.as_mut()) }) else {
+        return INVALID;
+    };
+    let mut workspace = [0; REPORT_BYTES + AUTHORITY_HEADER_BYTES];
+    let frame = unsafe { slice::from_raw_parts(input, len) };
+    if control.accept_reachability_report(frame, reports, &mut workspace) { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_collection_stop(reports: *mut Reports) {
+    if !reports.is_null() {
+        drop(unsafe { Box::from_raw(reports) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_freeze_collection(
+    host: *mut c_void,
+    nonce: *const [u8; 16],
+    now: u64,
+) -> u32 {
+    let Some(nonce) = (unsafe { nonce.as_ref() }).filter(|nonce| **nonce != [0; 16]) else {
+        return INVALID;
+    };
+    unsafe { eden_room_m3b_freeze(host, &Manifest::freeze_anchor(*nonce), now) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_cancel_collection(
+    host: *mut c_void, nonce: *const [u8; 16],
+) -> u32 {
+    let Some(nonce) = (unsafe { nonce.as_ref() }).filter(|nonce| **nonce != [0; 16]) else {
+        return INVALID;
+    };
+    unsafe { eden_room_m3b_cancel(host, &Manifest::freeze_anchor(*nonce)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_manifest_seal(
+    host: *mut c_void,
+    reports: *const Reports,
+    prior: *const AuthorityRoster,
+    live: *const AuthorityRoster,
+    survivors: *const AuthorityRoster,
+    eligible: u8,
+    turn: usize,
+    out: *mut [u8; MANIFEST_BYTES],
+    plan: *mut PlannedInput,
+) -> u32 {
+    let (Some(reports), Some(prior), Some(live_roster), Some(survivor_roster), Some(out), Some(plan)) = (
+        unsafe { reports.as_ref() },
+        unsafe { prior.as_ref() },
+        unsafe { live.as_ref() },
+        unsafe { survivors.as_ref() },
+        unsafe { out.as_mut() },
+        unsafe { plan.as_mut() },
+    ) else {
+        return INVALID;
+    };
+    let Some(graph) = reports.graph(eligible) else { return NO_RESULT; };
+    call(host, |handle| {
+        let Some(manifest) = handle.room.as_mut().and_then(|room| {
+            room.seal_frozen_manifest(reports.collection(),
+                [prior, live_roster, survivor_roster], reports.roster(), graph, turn)
+        }) else {
+            return NO_RESULT;
+        };
+        let Some(verified) = manifest.plan(live_roster, survivor_roster) else { return NO_RESULT; };
+        *out = *manifest.as_bytes();
+        *plan = PlannedInput { predecessor: live, survivors, candidate: verified.candidate, manifest: verified.manifest };
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_manifest_open(
+    input: *const [u8; PREPARE_MESSAGE_BYTES],
+    snapshot: *const MigrationState,
+    roster: *const RosterInfo,
+    prior: *const AuthorityRoster,
+    live: *const AuthorityRoster,
+    survivors: *const AuthorityRoster,
+    turn: usize,
+    out_plan: *mut PlannedInput,
+    out_prepared: *mut [u8; PREPARATION_BYTES],
+) -> u32 {
+    let (Some(input), Some(snapshot), Some(roster), Some(prior), Some(live_roster), Some(survivor_roster), Some(out_plan), Some(out_prepared)) = (
+        unsafe { input.as_ref() },
+        unsafe { snapshot.as_ref() },
+        unsafe { roster.as_ref().and_then(RosterInfo::roster) },
+        unsafe { prior.as_ref() },
+        unsafe { live.as_ref() },
+        unsafe { survivors.as_ref() },
+        unsafe { out_plan.as_mut() },
+        unsafe { out_prepared.as_mut() },
+    ) else {
+        return INVALID;
+    };
+    let Some((manifest, prepared)) = Manifest::verify(input, snapshot,
+        [prior, live_roster, survivor_roster], &roster, turn)
+    else {
+        return NO_RESULT;
+    };
+    let Some(verified) = manifest.plan(live_roster, survivor_roster) else { return NO_RESULT; };
+    *out_plan = PlannedInput { predecessor: live, survivors, candidate: verified.candidate, manifest: verified.manifest };
+    *out_prepared = *prepared.as_bytes();
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_open_staged_successor(
+    config: *const MultiHostConfig,
+    seeds: *const Endpoint,
+    seed_count: usize,
+    snapshot: *const MigrationState,
+    voter: *const Voter,
+    plan: *const PlannedInput,
+    prepared: *const [u8; PREPARATION_BYTES],
+    retired: *const [u8; RETIREMENT_BYTES],
+    lease: *mut *mut Lease,
+    term: u64,
+    utc_ms: u64,
+    now_ms: u64,
+    shadows: *const *const ShadowControl,
+    count: usize,
+    routes: *mut [RestoredRouteInfo; 7],
+    output: *mut *mut c_void,
+) -> u32 {
+    if count > 7 || count != 0 && shadows.is_null() {
+        return INVALID;
+    }
+    let (Some(plan), Some(prepared), Some(retired)) = (
+        unsafe { plan.as_ref().and_then(|input| input.plan()) },
+        unsafe { prepared.as_ref() },
+        unsafe { retired.as_ref() },
+    ) else {
+        return INVALID;
+    };
+    let shadows = if count == 0 { &[] } else { unsafe { slice::from_raw_parts(shadows, count) } };
+    let Some(staged) = shadows.iter().map(|&shadow| unsafe { shadow.as_ref() }).collect::<Option<Vec<_>>>() else {
+        return INVALID;
+    };
+    let roster = plan.survivors as *const AuthorityRoster;
+    let planned = PlannedProofs {
+        plan,
+        prepared: Preparation::from_bytes(*prepared),
+        retired: Retirement::from_bytes(*retired),
+        staged: Some(&staged),
+    };
+    unsafe {
+        open_successor(config, seeds, seed_count, snapshot, voter, roster, lease, term, utc_ms,
+            now_ms, ptr::null(), 0, routes, output, Some(planned))
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_follow_staged(
+    snapshot: *const MigrationState,
+    voter: *mut Voter,
+    pair: *mut PairSession,
+    plan: *const PlannedInput,
+    prepared: *const [u8; PREPARATION_BYTES],
+    retired: *const [u8; RETIREMENT_BYTES],
+    shadow: *const ShadowControl,
+    now_ms: u64,
+    request: *const [u8; LEASE_REQUEST_BYTES],
+    ballots: *const [u8; BALLOT_BYTES],
+    count: usize,
+    output: *mut *mut MemberControl,
+) -> u32 {
+    if output.is_null() {
+        return INVALID;
+    }
+    unsafe { output.write(ptr::null_mut()) };
+    let (Some(snapshot), Some(voter), Some(pair), Some(plan), Some(prepared), Some(retired), Some(shadow), Some(request), Some(ballots)) = (
+        unsafe { snapshot.as_ref() },
+        unsafe { voter.as_mut() },
+        unsafe { pair.as_mut() },
+        unsafe { plan.as_ref().and_then(|input| input.plan()) },
+        unsafe { prepared.as_ref() },
+        unsafe { retired.as_ref() },
+        unsafe { shadow.as_ref() },
+        unsafe { request.as_ref().and_then(|wire| LeaseRequest::decode(wire)) },
+        unsafe { decode_ballots(ballots, count) },
+    ) else {
+        return INVALID;
+    };
+    let receipts = (&Preparation::from_bytes(*prepared), &Retirement::from_bytes(*retired));
+    let Some(control) = snapshot.follow_staged((voter, pair), &plan, receipts, (request, &ballots), now_ms, shadow)
+    else {
+        return NO_RESULT;
+    };
+    unsafe { output.write(Box::into_raw(control)) };
+    OK
 }

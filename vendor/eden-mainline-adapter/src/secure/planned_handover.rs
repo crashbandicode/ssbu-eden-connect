@@ -88,6 +88,131 @@ impl PlannedHandover<'_> {
     }
 }
 
+
+/// Fixed public part of the sealed Prepare message. The exact snapshot
+/// (which can contain an invite) stays on the encrypted member controls.
+pub const MANIFEST_BYTES: usize = 257;
+pub const PREPARE_MESSAGE_BYTES: usize = MANIFEST_BYTES + PREPARATION_BYTES;
+
+pub struct Manifest([u8; MANIFEST_BYTES]);
+
+impl Manifest {
+    /// This attempt identifier exists before the frozen snapshot is known.
+    pub fn freeze_anchor(nonce: [u8; 16]) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"multi/v6/planned-freeze");
+        hash.update(nonce);
+        hash.finalize().into()
+    }
+
+    pub fn as_bytes(&self) -> &[u8; MANIFEST_BYTES] {
+        &self.0
+    }
+
+    pub(super) fn digest(&self) -> [u8; 32] {
+        Sha256::digest(self.0).into()
+    }
+
+    pub fn build(
+        snapshot: &MigrationState, cohorts: [&AuthorityRoster; 3],
+        roster: &super::member_control::Roster, graph: super::reachability::Reachability,
+        turn: usize, nonce: [u8; 16],
+    ) -> Option<Self> {
+        let [prior, live, survivors] = cohorts;
+        let (room, term, generation) = snapshot.scope();
+        let (prior_room, prior_generation) = prior.scope();
+        let next = term.checked_add(1)?;
+        let survivor_generation = generation.checked_add(1)?;
+        let chair = roster.coordinator();
+        if prior_room != room || prior_generation > generation
+            || live.scope() != (room, generation) || survivors.scope() != (room, survivor_generation)
+            || roster.generation() != generation || nonce == [0; 16]
+            || snapshot.planned_chair.is_some_and(|expected| expected != chair)
+            || !snapshot.members().iter().flatten().map(|entry| entry.member).eq(roster.members().iter().copied())
+            || !live.members().eq(roster.members().iter().copied())
+            || !live.voters().filter(|entry| entry.member != chair).eq(survivors.voters())
+        {
+            return None;
+        }
+        let (rows, eligible) = graph.fields();
+        let graph = super::reachability::Reachability::new(roster, rows, eligible)?;
+        let candidate = roster.members()[graph.candidate(turn)?];
+        let mut map = Sha256::new();
+        map.update(b"multi/v6/planned-address-map");
+        map.update(chair);
+        for route in snapshot.members().iter().flatten() {
+            map.update(route.member);
+            map.update(route.virtual_ip.octets());
+        }
+        let mut bytes = [0; MANIFEST_BYTES];
+        bytes[..16].copy_from_slice(&room);
+        for (dst, value) in bytes[16..56].as_chunks_mut::<8>().0.iter_mut().zip([
+            term, next, prior_generation, generation, survivor_generation,
+        ]) {
+            dst.copy_from_slice(&value.to_be_bytes());
+        }
+        for (dst, hash) in bytes[56..216].as_chunks_mut::<32>().0.iter_mut().zip([
+            prior.fingerprint(), live.fingerprint(), survivors.fingerprint(),
+            map.finalize().into(), Sha256::digest(&snapshot.encode()[..]).into(),
+        ]) {
+            dst.copy_from_slice(&hash);
+        }
+        bytes[216..224].copy_from_slice(&rows);
+        bytes[224] = eligible;
+        bytes[225..241].copy_from_slice(&candidate);
+        bytes[241..].copy_from_slice(&nonce);
+        Some(Self(bytes))
+    }
+
+    pub fn plan<'a>(
+        &self, predecessor: &'a AuthorityRoster, survivors: &'a AuthorityRoster,
+    ) -> Option<PlannedHandover<'a>> {
+        if self.0[88..120] != predecessor.fingerprint()
+            || self.0[120..152] != survivors.fingerprint()
+        {
+            return None;
+        }
+        Some(PlannedHandover {
+            predecessor,
+            survivors,
+            candidate: self.0[225..241].try_into().ok()?,
+            manifest: self.digest(),
+        })
+    }
+
+    pub fn encode(&self, prepared: &Preparation, output: &mut [u8]) -> Option<usize> {
+        let output = output.get_mut(..PREPARE_MESSAGE_BYTES)?;
+        output[..MANIFEST_BYTES].copy_from_slice(&self.0);
+        output[MANIFEST_BYTES..].copy_from_slice(prepared.as_bytes());
+        Some(PREPARE_MESSAGE_BYTES)
+    }
+
+    pub fn verify(
+        input: &[u8; PREPARE_MESSAGE_BYTES],
+        snapshot: &MigrationState,
+        cohorts: [&AuthorityRoster; 3],
+        roster: &super::member_control::Roster,
+        turn: usize,
+    ) -> Option<(Self, Preparation)> {
+        let rows = input[216..224].try_into().ok()?;
+        let graph = super::reachability::Reachability::new(roster, rows, input[224])?;
+        let nonce = input[241..MANIFEST_BYTES].try_into().ok()?;
+        let manifest = Self::build(snapshot, cohorts, roster, graph, turn, nonce)?;
+        let prepared = manifest.match_preparation(input)?;
+        snapshot.verifies_preparation(&manifest.plan(cohorts[1], cohorts[2])?, &prepared)
+            .then_some((manifest, prepared))
+    }
+
+    /// Rebuild using the exact roster and snapshot authenticated locally. A
+    /// valid frame still has to pass verifies_preparation before staging.
+    pub fn match_preparation(&self, input: &[u8]) -> Option<Preparation> {
+        if input.len() != PREPARE_MESSAGE_BYTES || input[..MANIFEST_BYTES] != self.0 {
+            return None;
+        }
+        Some(Preparation::from_bytes(input[MANIFEST_BYTES..].try_into().ok()?))
+    }
+}
+
 pub struct Preparation([u8; PREPARATION_BYTES]);
 
 impl Preparation {

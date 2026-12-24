@@ -29,6 +29,7 @@ pub const ROSTER_ADDRESSES_FRAME_LEN: usize = ADDRESSES_BYTES + CONTROL_OVERHEAD
 const VOTER_KEY_KIND: u8 = 5;
 const VOTER_ROSTER_KIND: u8 = 6;
 const AUTHORITY_KIND: u8 = 7;
+const SHADOW_READY_KIND: u8 = 8;
 const VOTER_ROSTER_BYTES: usize = 8 + 8 * 32;
 pub const VOTER_KEY_FRAME_LEN: usize = 32 + CONTROL_OVERHEAD;
 pub const VOTER_ROSTER_FRAME_LEN: usize = VOTER_ROSTER_BYTES + CONTROL_OVERHEAD;
@@ -422,7 +423,65 @@ impl MemberControl {
         self.seal(AUTHORITY_KIND, payload, output)
     }
 
+    pub(super) fn seal_shadow(
+        &mut self, phase: u8, reserved: u64, transfer: &[u8; 32], boundary: &[u8; 32], output: &mut [u8],
+    ) -> Option<usize> {
+        let mut evidence = [0; 64];
+        evidence[..32].copy_from_slice(transfer);
+        evidence[32..].copy_from_slice(boundary);
+        self.tx = self.tx.max(reserved);
+        self.seal(SHADOW_READY_KIND - 1 + phase, &evidence, output)
+    }
+
+    pub(super) fn open_shadow(
+        &mut self, phase: u8, floor: u64, transfer: &[u8; 32], boundary: &[u8; 32], frame: &[u8],
+    ) -> Option<u64> {
+        let mut evidence = [0; 64];
+        let seq = self.open(frame, SHADOW_READY_KIND - 1 + phase, &mut evidence)?;
+        if seq <= floor || evidence[..32] != *transfer || evidence[32..] != *boundary {
+            return None;
+        }
+        self.rx = seq;
+        Some(seq)
+    }
+
+    /// Collect a survivor report only from that exact existing member control.
+    /// Try typed collectors before the general authority handler. A different
+    /// authenticated kind on this channel remains available to its own handler.
+    pub fn accept_installed_survivor(
+        &mut self, frame: &[u8], installed: &mut super::shadow_control::InstalledSurvivors,
+        workspace: &mut [u8],
+    ) -> bool {
+        if self.side != MemberSide::Coordinator {
+            return false;
+        }
+        let kind = super::authority_control::PLANNED_INSTALLED;
+        let Some((member, len)) = self.open_authority(frame, workspace, Some(kind)) else { return false };
+        installed.record(member, &workspace[super::authority_control::HEADER_BYTES..len])
+    }
+
+    /// Consumes one report on this authenticated member connection.
+    pub fn accept_reachability_report(
+        &mut self, frame: &[u8], reports: &mut super::reachability::Reports, workspace: &mut [u8],
+    ) -> bool {
+        if self.side != MemberSide::Coordinator {
+            return false;
+        }
+        let kind = super::authority_control::REACHABILITY_REPORT;
+        let Some((voter, len)) = self.open_authority(frame, workspace, Some(kind)) else { return false };
+        super::reachability::Report::decode(&workspace[super::authority_control::HEADER_BYTES..len])
+            .is_some_and(|report| reports.insert(voter, report))
+    }
+
     pub fn open_authority_message(&mut self, frame: &[u8], output: &mut [u8]) -> Option<usize> {
+        self.open_authority(frame, output, None).map(|(_, len)| len)
+    }
+
+    // Check the inner kind before spending the shared sequence. Ready and
+    // Installed even have the same length on the same EDMI channel.
+    fn open_authority(
+        &mut self, frame: &[u8], output: &mut [u8], expected: Option<u8>,
+    ) -> Option<([u8; 16], usize)> {
         let (_, remote) = self.authority_members()?;
         let len = frame.len().checked_sub(CONTROL_OVERHEAD)?;
         if len > AUTHORITY_MESSAGE_MAX {
@@ -430,14 +489,15 @@ impl MemberControl {
         }
         let plaintext = output.get_mut(..len)?;
         let sequence = self.open(frame, AUTHORITY_KIND, plaintext)?;
-        if !Message::decode(plaintext)
-            .is_some_and(|message| message.matches_sender(self.grant.room, remote, self.side == MemberSide::Member))
-        {
+        if !Message::decode(plaintext).is_some_and(|message| {
+            expected.is_none_or(|kind| kind == message.kind())
+                && message.matches_sender(self.grant.room, remote, self.side == MemberSide::Member)
+        }) {
             plaintext.zeroize();
             return None;
         }
         self.rx = sequence;
-        Some(len)
+        Some((remote, len))
     }
 
     fn authority_members(&self) -> Option<([u8; 16], [u8; 16])> {
@@ -935,6 +995,50 @@ mod tests {
         assert!(hub.seal_introduction(&intro, &mut frame).is_none());
         let forged = Roster::new(5, [2; 16], members).unwrap();
         assert!(hub.seal_roster(forged, &mut frame).is_none());
+    }
+
+    #[test]
+    fn a_typed_collector_does_not_consume_another_authority_message() {
+        use crate::secure::{
+            authority_control::PLANNED_READY,
+            planned_handover::{PlannedHandover, Preparation, PREPARATION_BYTES},
+            reachability::{Collection, Reports},
+            shadow_control::{installed_report, InstalledSurvivors},
+        };
+        let voter = |member| Voter::new([1; 16], [member; 16], &mut |out: &mut [u8]| {
+            out.fill(member);
+            Ok(())
+        }).unwrap().identity();
+        let old = AuthorityRoster::new([1; 16], 4, &[voter(2), voter(3)]).unwrap();
+        let next = AuthorityRoster::new([1; 16], 5, &[voter(3)]).unwrap();
+        let plan = PlannedHandover { predecessor: &old, survivors: &next, candidate: [3; 16], manifest: [8; 32] };
+        let prepared = Preparation::from_bytes([9; PREPARATION_BYTES]);
+        let mut installed = InstalledSurvivors::from_prepared(&plan, &prepared);
+        let mut hub = MemberControl::new(grant(3), &[6; 32], MemberSide::Coordinator);
+        let _active = bind(&mut hub, &[3]);
+        let mut guest = MemberControl::new(grant(3), &[6; 32], MemberSide::Member);
+        let mut ids = [[0; 16]; 8];
+        ids[..2].copy_from_slice(&[[2; 16], [3; 16]]);
+        let roster = Roster::new(4, [2; 16], ids).unwrap();
+        let mut reports = Reports::new(Collection {
+            room: [1; 16], term: 1, roster_generation: 4, nonce: [1; 16],
+        }, roster).unwrap();
+        let (mut frame, mut output, mut msg) = ([0; 544], [0; 512], [0; 72]);
+        let n = hub.seal_roster(roster, &mut frame).unwrap();
+        guest.open_roster(&frame[..n]).unwrap();
+
+        // Ready and Installed have the same length and outer EDMI kind.
+        let n = Message::encode(PLANNED_READY, &[1; 64], &mut msg).unwrap();
+        let len = guest.seal_authority_message(&msg[..n], &mut frame).unwrap();
+        assert!(!hub.accept_installed_survivor(&frame[..len], &mut installed, &mut output));
+        assert_eq!(hub.open_authority_message(&frame[..len], &mut output), Some(n));
+        assert!(hub.open_authority_message(&frame[..len], &mut output).is_none());
+
+        let n = installed_report([9; 32], [3; 32], &mut msg).unwrap();
+        let len = guest.seal_authority_message(&msg[..n], &mut frame).unwrap();
+        assert!(!hub.accept_reachability_report(&frame[..len], &mut reports, &mut output));
+        assert!(hub.accept_installed_survivor(&frame[..len], &mut installed, &mut output));
+        assert!(hub.open_authority_message(&frame[..len], &mut output).is_none());
     }
 
     #[test]

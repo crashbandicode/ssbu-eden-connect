@@ -15,7 +15,17 @@ pub const TRANSITION_VOTE: u8 = 5;
 pub const TRANSITION_CERTIFICATE: u8 = 6;
 pub const SUCCESSOR_ATTACHED: u8 = 7;
 pub const PRIOR_COHORT: u8 = 8;
-const MAGIC: &[u8; 5] = b"EDAE\x01";
+pub const REACHABILITY_COLLECTION: u8 = 9;
+pub const REACHABILITY_REPORT: u8 = 10;
+pub const PLANNED_PREPARE: u8 = 11;
+pub const PLANNED_READY: u8 = 12;
+pub const PLANNED_INSTALLED: u8 = 13;
+pub const PLANNED_RETIRE: u8 = 14;
+const MAGIC: &[u8; 4] = b"EDAE";
+
+fn version(kind: u8) -> u8 {
+    if kind < REACHABILITY_COLLECTION { 1 } else { 2 }
+}
 const REFERENCE_BYTES: usize = 32;
 const VOTER_BYTES: usize = 48;
 const MAX_VOTERS: usize = 8;
@@ -30,7 +40,8 @@ pub struct Message<'a> {
 impl<'a> Message<'a> {
     pub fn decode(wire: &'a [u8]) -> Option<Self> {
         if !(HEADER_BYTES..=PAYLOAD_MAX).contains(&wire.len())
-            || &wire[..5] != MAGIC
+            || &wire[..4] != MAGIC
+            || wire[4] != version(wire[5])
             || wire[6..8] != [0; 2]
         {
             return None;
@@ -46,7 +57,8 @@ impl<'a> Message<'a> {
         }
         let length = HEADER_BYTES + body.len();
         let wire = wire.get_mut(..length)?;
-        wire[..5].copy_from_slice(MAGIC);
+        wire[..4].copy_from_slice(MAGIC);
+        wire[4] = version(kind);
         wire[5..8].copy_from_slice(&[kind, 0, 0]);
         wire[HEADER_BYTES..].copy_from_slice(body);
         Some(length)
@@ -68,6 +80,12 @@ impl<'a> Message<'a> {
     ) -> bool {
         match self.kind {
             PRIOR_COHORT => sender_is_coordinator,
+            PLANNED_PREPARE | PLANNED_RETIRE => sender_is_coordinator && self.body[..16] == room,
+            PLANNED_READY | PLANNED_INSTALLED => !sender_is_coordinator,
+            REACHABILITY_COLLECTION => sender_is_coordinator
+                && super::reachability::Collection::decode(self.body).is_some_and(|scope| scope.room == room),
+            REACHABILITY_REPORT => !sender_is_coordinator
+                && super::reachability::Report::decode(self.body).is_some_and(|report| report.room() == room),
             REQUEST => LeaseRequest::decode(self.body)
                 .is_some_and(|request| request.room == room && request.coordinator == sender),
             LEASE_VOTE | TRANSITION_VOTE => {
@@ -96,6 +114,11 @@ fn valid_body(kind: u8, body: &[u8]) -> bool {
                 && certificate(body.get(REFERENCE_BYTES + 1..))
         }
         SUCCESSOR_ATTACHED => body.len() == REFERENCE_BYTES,
+        REACHABILITY_COLLECTION => super::reachability::Collection::decode(body).is_some(),
+        REACHABILITY_REPORT => super::reachability::Report::decode(body).is_some(),
+        PLANNED_PREPARE => body.len() == super::planned_handover::PREPARE_MESSAGE_BYTES,
+        PLANNED_READY | PLANNED_INSTALLED => body.len() == 2 * REFERENCE_BYTES,
+        PLANNED_RETIRE => body.len() == super::planned_handover::RETIREMENT_BYTES,
         _ => false,
     }
 }
