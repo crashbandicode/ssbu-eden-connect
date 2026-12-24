@@ -1057,6 +1057,9 @@ mod tests {
         returning: Vec<(u64, Ip)>,
         /// The seats whose member proved itself on its kept channel.
         proved: Vec<u64>,
+        // The transport rows model both halves of the real return greeting.
+        require_key: bool,
+        keyed: Vec<u64>,
         /// The identity each seat's member is given once it joined; Unused for the others.
         members: Vec<(u64, [u8; MEMBER_ID])>,
         /// What each member sent the host on its sealed channel, in order.
@@ -1065,7 +1068,7 @@ mod tests {
 
     impl<A> Default for Held<A> {
         fn default() -> Self {
-            Self { seats: Vec::new(), attached: Vec::new(), released: Vec::new(), challenges: 0, verified: 0, returning: Vec::new(), proved: Vec::new(), members: Vec::new(), heard: Vec::new() }
+            Self { seats: Vec::new(), attached: Vec::new(), released: Vec::new(), challenges: 0, verified: 0, returning: Vec::new(), proved: Vec::new(), require_key: false, keyed: Vec::new(), members: Vec::new(), heard: Vec::new() }
         }
     }
 
@@ -1093,8 +1096,19 @@ mod tests {
             }
             self.seats.contains(&(seat, *address)) && super::proof(Self::proof(seat, challenge, join).as_bytes()) == Some(*proof)
         }
+        fn greeting(&mut self, seat: u64) -> Option<[Box<[u8]>; 2]> {
+            (self.require_key && self.returning.iter().any(|(held, _)| *held == seat)).then(|| {
+                [1, 2].map(|part| Box::<[u8]>::from([CONTROL_MESSAGE, part]))
+            })
+        }
         fn returned(&mut self, seat: u64, address: &A, frame: &[u8]) -> bool {
-            let proved = frame == b"mine" && self.seats.contains(&(seat, *address));
+            if !self.seats.contains(&(seat, *address)) { return false; }
+            if self.require_key && !self.keyed.contains(&seat) {
+                if frame != b"key" { return false; }
+                self.keyed.push(seat);
+                return true;
+            }
+            let proved = frame == b"mine";
             if proved { self.proved.push(seat); }
             proved
         }
@@ -1874,14 +1888,23 @@ mod tests {
         fn at(port: u16) -> SocketAddrV4 { SocketAddrV4::new(Ipv4Addr::LOCALHOST, port) }
 
         /// The links of a member that stays: its note says that it follows, once.
-        struct Stays(bool);
+        struct Stays(u8);
         impl Links for Stays {
-            fn control(&mut self, _: Ipv4Addr, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> { Ok(()) }
+            // As in Pairs::control, emit the key only after roster and map. The
+            // server rejects the note unless the key arrived on admission first.
+            fn control(&mut self, _: Ipv4Addr, frame: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
+                match (self.0, frame) {
+                    (0, [1]) => self.0 = 1,
+                    (1, [2]) if send(&[CONTROL_MESSAGE, b'k', b'e', b'y']) => self.0 = 2,
+                    _ => return Err("protocol_error"),
+                }
+                Ok(())
+            }
             fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
             fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
             fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
             fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
-            fn returned(&mut self) -> Option<Box<[u8]>> { (!std::mem::replace(&mut self.0, true)).then(|| b"mine"[..].into()) }
+            fn returned(&mut self) -> Option<Box<[u8]>> { (self.0 == 2).then(|| { self.0 = 3; b"mine"[..].into() }) }
         }
 
         /// A room's traffic, counted: room packets each joined guest sent its host and the
@@ -1951,12 +1974,12 @@ mod tests {
             drop(guest);
             assert!(follower.send_standby(&[1, 7]) && candidate.send_standby(&route, &[1, 8]));
             let mut room = candidate.promoted(24872, "Taker", SEATS, host_ip).unwrap();
-            let mut held = Held { seats: vec![(7, route)], returning: vec![(7, own.octets())], ..Held::default() };
+            let mut held = Held { require_key: true, seats: vec![(7, route)], returning: vec![(7, own.octets())], ..Held::default() };
             let mut after = Count::default();
             turn(&mut room, &mut held, &mut [], &mut after, true);
             if read_first { follower.tick_standby(&mut |_| ()); }
             assert!(follower.promote(host_at, "Guest0", own));
-            follower.links = Some(Box::new(Stays(false)));
+            follower.links = Some(Box::new(Stays(0)));
             let mut gap = 1;
             for _ in 0..12 {
                 if !matches!(follower.state, State::Joined(_)) { gap += 1; }
@@ -1976,6 +1999,7 @@ mod tests {
             let (room, held, follower, report) = take_over(&mut old, &mut old_held, guest, pair, (c, sa), [192, 168, 1, 3], true);
             eprintln!("promotion row: {report:?}");
             assert_eq!(follower.state, State::Joined(Ipv4Addr::new(192, 168, 1, 2)));
+            assert_eq!(held.keyed, [7]);
             assert_eq!((room.address(), room.occupancy().to_string(), held.proved.as_slice()), ([192, 168, 1, 3], "2/4".to_string(), &[7][..]));
             // Nothing that either room took was lost: every room packet reached its host and
             // every announcement its member, before the take-over and after it.
@@ -1998,16 +2022,16 @@ mod tests {
             let mut unconnected = Client::standby(wsb.clone(), c).unwrap();
             for _ in 0..16 { follower.tick_standby(&mut |_| ()); candidate.tick_standby(&mut |_, _| ()); }
             let mut room = candidate.promoted(24872, "Taker", SEATS, [192, 168, 1, 3]).unwrap();
-            let mut held = Held { seats: vec![(7, sa), (8, sb)], returning: vec![(7, [192, 168, 1, 2]), (8, [192, 168, 1, 4])], ..Held::default() };
+            let mut held = Held { require_key: true, seats: vec![(7, sa), (8, sb)], returning: vec![(7, [192, 168, 1, 2]), (8, [192, 168, 1, 4])], ..Held::default() };
             // Promotion is only to the member that took the room, over a connected transport.
             assert!(!follower.promote(at(99), "Guest0", Ipv4Addr::new(192, 168, 1, 2)));
             assert!(!unconnected.promote(c, "Guest1", Ipv4Addr::new(192, 168, 1, 4)));
             assert_eq!((follower.state, unconnected.state), (State::Admitting, State::Connecting));
             assert!(follower.promote(c, "Guest0", Ipv4Addr::new(192, 168, 1, 2)));
-            follower.links = Some(Box::new(Stays(false)));
+            follower.links = Some(Box::new(Stays(0)));
             drop(unconnected);
             let mut returning = Client::returning(wsb, c, "Guest1", Ipv4Addr::new(192, 168, 1, 4)).unwrap();
-            returning.links = Some(Box::new(Stays(false)));
+            returning.links = Some(Box::new(Stays(0)));
             let (mut count, mut turns) = (Count::default(), [0u32; 2]);
             for _ in 0..32 {
                 for (n, guest) in turns.iter_mut().zip([&follower, &returning]) { if !matches!(guest.state, State::Joined(_)) { *n += 1; } }
@@ -2016,6 +2040,7 @@ mod tests {
             eprintln!("fallback row: turns to Joined promoted={} new connection={}", turns[0], turns[1]);
             assert_eq!((follower.state, returning.state), (State::Joined(Ipv4Addr::new(192, 168, 1, 2)), State::Joined(Ipv4Addr::new(192, 168, 1, 4))));
             assert_eq!(room.occupancy().to_string(), "3/4");
+            assert_eq!((held.keyed.len(), held.proved.len(), room.delivery.rejected), (2, 2, 0));
             assert!(turns[0] < turns[1]);
         }
 

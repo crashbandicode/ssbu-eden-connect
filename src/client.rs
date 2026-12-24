@@ -177,7 +177,14 @@ fn returning_frame<S: Socket>(join: &mut Option<Join>, links: &mut Option<Box<dy
     // the control channel waits for Joined.
     match (channel,data.split_first()) {
         (0,Some((&model::CHALLENGE_MESSAGE,_))) => *challenged=true,
-        (0,Some((&model::CONTROL_MESSAGE,body))) => if let Err(reason)=links.control(*own,body,&mut |message| offer(budget,peer,message,&mut unsent)) {return Returned::End(reason)},
+        (0,Some((&model::CONTROL_MESSAGE,body))) => if let Err(reason)=links.control(*own,body,&mut |message| {
+            // The voter key emitted after the address map is part of the return.
+            // The pending host accepts key, note and Join on channel 0, in order.
+            let sent = message.first() == Some(&model::CONTROL_MESSAGE)
+                && budget.packet(message).is_some_and(|packet| peer.send(0, &packet).is_ok());
+            unsent |= !sent;
+            sent
+        }) {return Returned::End(reason)},
         (model::CONTROL_CHANNEL,Some((&model::CONTROL_MESSAGE,_))) => return if order.hold(data, links.capacity()) {Returned::Wait} else {Returned::End("control_gap")},
         // A late frame of a standby transport that was promoted is one of these too.
         (model::CONTROL_CHANNEL,_) => {order.misplaced+=1;return Returned::Wait}

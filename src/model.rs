@@ -127,8 +127,8 @@ pub const PAIR_MESSAGE: u8 = 0x1b;
 /// The reliable ENet channels a room by code negotiates: room data, joins and frames between
 /// two members on 0, member control on `CONTROL_CHANNEL`.
 pub const ROOM_CHANNELS: usize = 2;
-/// The reliable ENet channel of member control: every `CONTROL_MESSAGE` frame, both ways.
-/// A gap on the room data channel does not hold it up. Control on channel 0 is not heard.
+/// The reliable ENet channel of member control after admission. A gap on the room
+/// data channel does not hold it up. The return greeting, key and note are admission.
 pub const CONTROL_CHANNEL: u8 = 1;
 /// The ENet channel a room message goes on: `CONTROL_CHANNEL` for member control between
 /// admitted members, 0 else. Admission stays on channel 0 in its own order (Ruling 732):
