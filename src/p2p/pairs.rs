@@ -4078,9 +4078,10 @@ mod tests {
     static COUNTING: Counting = Counting;
 
     /// The heap a stage 3b hand-over adds at capacity 4 (the creator and three members, two
-    /// of them following), on top of the room it starts from: every member's stage and
-    /// retained set, plus a standby queue held full on each of the three members.
-    const STAGED_HEAP_AT_FOUR: usize = 160 * 1024;
+    /// of them following), on top of the room it starts from, up to the candidate's lease:
+    /// every member's stage and retained set, with the harness's own traffic counted too
+    /// (an upper bound). The standby queues are bounded apart, one full queue per console.
+    const STAGED_HEAP_AT_FOUR: usize = 24 * 1024;
 
     #[test]
     fn a_staged_hand_over_at_capacity_four_stays_within_its_heap_budget() {
@@ -4090,6 +4091,9 @@ mod tests {
         assert!(room.hand_over(&mut driver));
         room.run(&mut driver, |room| (0..3).any(|index| room.succession(index).lease.is_some()));
         assert_eq!(driver.signed, 1);
+        // The stages and retained sets of all four, with the harness's own traffic.
+        let (live, staged, _) = HEAP.with(|heap| heap.get());
+        HEAP.with(|heap| heap.set((live, live, true)));
         // Each member's standby queue at its bound: datagrams of the largest size kept.
         let old = crate::p2p::gate::Admitted::default();
         let queues: Vec<_> = room.members.iter().map(|member| {
@@ -4100,7 +4104,10 @@ mod tests {
         }).collect();
         let (_, peak, _) = HEAP.with(|heap| heap.replace((0, 0, false)));
         drop(queues);
-        eprintln!("stage 3b heap peak at capacity 4: {peak} bytes");
-        assert!(peak <= STAGED_HEAP_AT_FOUR, "stage 3b heap peak at capacity 4: {peak} bytes");
+        let queued = peak - live;
+        eprintln!("stage 3b heap at capacity 4: staged peak {staged} bytes, three full standby queues {queued} bytes, peak {peak} bytes");
+        assert!(staged <= STAGED_HEAP_AT_FOUR, "staged peak {staged} bytes");
+        // One full queue per console: its datagrams and the queue's own slots.
+        assert!(queued <= 3 * (crate::p2p::gate::STANDBY_HELD * (rusty_enet::MTU_MAX + 1) + 1024), "queues {queued} bytes");
     }
 }
