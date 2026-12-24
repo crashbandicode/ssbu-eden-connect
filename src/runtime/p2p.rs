@@ -34,7 +34,7 @@ use std::{
 };
 use crate::helper::{Helper, Poll, Runner};
 use crate::model::MEMBER_ID;
-use crate::p2p::pairs::{Announced, Chair, Handover, Hub, Inbox, Pairs, Path as LinkPath, PAIR_FRAME};
+use crate::p2p::pairs::{Announced, Chair, Handover, Hub, Inbox, Pairs, Path as LinkPath, Role, PAIR_FRAME};
 use eden_mainline_adapter::secure::{authority::Lease, member_control::MemberControl};
 
 /// What the room transport lets through on this socket.
@@ -95,6 +95,15 @@ impl Gate {
         }
     }
 
+    /// A guest whose room was handed over hears its new host and nobody else. Its links
+    /// keep the pair datagrams.
+    pub(super) fn follow(&mut self, peer: SocketAddrV4) {
+        if let Self::Members(members, _) = self {
+            *members = Admitted::default();
+            members.admit(peer);
+        }
+    }
+
     /// A guest's links take the pair datagrams of this socket from here on.
     pub(super) fn link(&mut self, inbox: Inbox) {
         if let Self::Members(_, links) = self { *links = Some(inbox); }
@@ -130,13 +139,14 @@ struct GuestLinks {
     message: Vec<u8>,
     /// The link counts last logged.
     shown: (usize, usize),
+    utc: Utc,
 }
 
 /// The links of a guest that the host gave a control channel, on the guest's room socket.
 pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate) -> Box<dyn crate::client::Links> {
     let pairs = Pairs::new(control);
     gate.link(pairs.inbox());
-    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0) })
+    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default() })
 }
 
 impl GuestLinks {
@@ -205,6 +215,18 @@ impl crate::client::Links for GuestLinks {
     }
 
     fn returned(&mut self) -> Option<Box<[u8]>> { self.pairs.returned() }
+
+    fn moved(&mut self) -> Option<crate::client::Moved> {
+        use crate::client::Moved;
+        let now = now_ms();
+        // Without the wall clock the room's code is not carried over; the room is.
+        let utc_ms = self.utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
+        match self.pairs.succession(now, utc_ms) {
+            Some(Role::Guest { to, .. }) => Some(Moved::Follows(to)),
+            Some(Role::Host(successor, proof)) => Some(Moved::Took(Box::new((successor, proof)))),
+            None => self.pairs.lapsed(now).map(Moved::Lost),
+        }
+    }
 
     fn direct(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> {
         let Self { pairs, socket, visit, message, .. } = self;

@@ -35,6 +35,19 @@ pub trait Links {
     /// A room that was handed over: once its new host's roster came, this guest's sealed
     /// note for that host, which says that it follows it. Once.
     fn returned(&mut self) -> Option<Box<[u8]>> { None }
+    /// A room whose creator handed it over: what that made of this guest, once.
+    fn moved(&mut self) -> Option<Moved> { None }
+}
+
+/// What a hand-over of its room made of a guest.
+#[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+pub enum Moved {
+    /// Another member took the room: where that member is reached.
+    Follows(std::net::SocketAddrV4),
+    /// This guest took it: what its room is restored from, for the caller that knows it.
+    Took(Box<dyn std::any::Any>),
+    /// Neither, and why: for the log.
+    Lost(&'static str),
 }
 
 /// Queues one message for the host on the reliable room channel.
