@@ -51,5 +51,51 @@ impl<'a> Session<'a> {
     }
 }
 
+/// How long one sign-in attempt waits for the PC helper's import.
+pub(crate) const IMPORT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// The first field of the helper's import (`tools/pando-sign-in.py`).
+const IMPORT_FORMAT: &[u8] = b"pando1";
+
+/// One sign-in attempt on this seat: the PC helper signs in in the operator's browser (PKCE,
+/// state check, loopback callback; all on the PC) and hands over `pando1:<code>:<bearer>`
+/// through the LAN page or the emulator's handoff folder. `code` is this attempt's own random
+/// code, shown to the operator (LAN address) or written for the helper (emulator file), so an
+/// import made for another seat or attempt is not taken. One import is taken, within
+/// `IMPORT_LIMIT`.
+pub(crate) struct Import {
+    code: [u8; 8],
+    deadline: std::time::Instant,
+    taken: bool,
+}
+
+impl Import {
+    pub(crate) fn new(code: [u8; 8], now: std::time::Instant) -> Self {
+        Self { code, deadline: now + IMPORT_LIMIT, taken: false }
+    }
+
+    pub(crate) fn code(&self) -> &[u8; 8] { &self.code }
+
+    pub(crate) fn deadline(&self) -> std::time::Instant { self.deadline }
+
+    /// Takes the import and returns the session value to save. A wrong code or a malformed
+    /// import leaves the attempt open; once one import was taken, or after the deadline,
+    /// nothing more is taken.
+    pub(crate) fn take(&mut self, import: &[u8], now: std::time::Instant) -> io::Result<Scratch> {
+        if self.taken { return Err(io::ErrorKind::AlreadyExists.into()); }
+        if now >= self.deadline { return Err(io::ErrorKind::TimedOut.into()); }
+        let mut fields = import.splitn(3, |b| *b == b':');
+        let (Some(IMPORT_FORMAT), Some(code), Some(bearer_value)) = (fields.next(), fields.next(), fields.next())
+            else { return Err(invalid()) };
+        if !super::same_target(code, &self.code) || !bearer(bearer_value) { return Err(invalid()); }
+        let value = Session { origin: ORIGIN.as_bytes(), bearer: bearer_value }.encode()?;
+        self.taken = true;
+        Ok(value)
+    }
+}
+
+impl Drop for Import {
+    fn drop(&mut self) { super::wipe(&mut self.code); }
+}
+
 #[cfg(test)]
 mod tests;

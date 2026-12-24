@@ -111,3 +111,53 @@ fn one_providers_record_never_opens_as_the_others() {
     fs::remove_dir_all(pando).unwrap();
     fs::remove_dir_all(opensmash).unwrap();
 }
+
+#[test]
+fn an_import_is_taken_once_only_for_its_own_code_and_only_within_five_minutes() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut attempt = Import::new(*b"acdefhjk", start);
+    assert_eq!(attempt.deadline(), start + Duration::from_secs(300));
+    for bad in [
+        &b"pando1:acdefhjm:fixture-bearer-aaaaaaaaaaaaaaaa"[..], // another attempt's code
+        b"pando1:acdefhj:fixture-bearer-aaaaaaaaaaaaaaaa",
+        b"pando2:acdefhjk:fixture-bearer-aaaaaaaaaaaaaaaa",
+        b"pando1:acdefhjk:short",
+        b"pando1:acdefhjk",
+        b"fixture-bearer-aaaaaaaaaaaaaaaa",
+    ] {
+        assert_eq!(attempt.take(bad, start).err().map(|e| e.kind()).unwrap(), io::ErrorKind::InvalidData, "{bad:?}");
+    }
+    // A bearer may itself hold colons; only the first two separate fields.
+    let saved = attempt.take(b"pando1:acdefhjk:fixture:bearer:aaaaaaaaaaaaaaaa", start + Duration::from_secs(299)).unwrap();
+    assert_eq!(Session::parse(saved.bytes()).unwrap().bearer, b"fixture:bearer:aaaaaaaaaaaaaaaa");
+    assert_eq!(attempt.take(b"pando1:acdefhjk:fixture-bearer-aaaaaaaaaaaaaaaa", start).err().map(|e| e.kind()).unwrap(),
+               io::ErrorKind::AlreadyExists, "single use");
+    let mut late = Import::new(*b"acdefhjk", start);
+    assert_eq!(late.take(b"pando1:acdefhjk:fixture-bearer-aaaaaaaaaaaaaaaa", start + IMPORT_LIMIT).err().map(|e| e.kind()).unwrap(),
+               io::ErrorKind::TimedOut);
+}
+
+#[test]
+fn the_emulator_handoff_takes_the_helpers_file_once_and_saves_the_session() {
+    use crate::https::handoff::{self, PANDO_CODE, PANDO_RETURN};
+    let dir = root("handoff");
+    let store_root = dir.join("pando");
+    fs::create_dir_all(&dir).unwrap();
+    let mut attempt = Import::new(*b"wxvtrpnm", std::time::Instant::now());
+    fs::write(dir.join(PANDO_CODE), attempt.code()).unwrap();
+    assert!(handoff::consume_named(&dir, PANDO_RETURN).unwrap().is_none());
+    // What the helper writes: the import and a line end.
+    fs::write(dir.join(PANDO_RETURN), b"pando1:wxvtrpnm:fixture-bearer-aaaaaaaaaaaaaaaa\n").unwrap();
+    let raw = handoff::consume_named(&dir, PANDO_RETURN).unwrap().unwrap();
+    assert!(!dir.join(PANDO_RETURN).exists(), "read once");
+    let import = raw.bytes().trim_ascii_end();
+    let value = attempt.take(import, std::time::Instant::now()).unwrap();
+    let mut store = Store::<store::Pando>::default();
+    store.rotated(&store_root, store.generation(), value.bytes()).unwrap();
+    handoff::clear(&dir).unwrap();
+    assert!(!dir.join(PANDO_CODE).exists());
+    let reloaded = Store::<store::Pando>::default().load(&store_root).unwrap().unwrap();
+    assert_eq!(Session::parse(reloaded.bytes()).unwrap().bearer, BEARER_A);
+    fs::remove_dir_all(dir).unwrap();
+}
