@@ -1126,6 +1126,9 @@ impl Pairs {
     /// This guest's identity in the room.
     pub(crate) fn member(&self) -> Id { self.control.grant().member }
 
+    /// The authenticated room size is available even before Joined and the first roster.
+    pub(crate) fn capacity(&self) -> u8 { self.control.grant().capacity }
+
     /// The creator hands the room over and this guest's part in that is not over.
     pub(crate) fn pending(&self) -> bool { self.succession.as_ref().is_some_and(|succession| !succession.settled) }
 
@@ -1706,6 +1709,7 @@ mod tests {
                 reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(), live: None,
             };
             for number in 1..=guests { room.join(number); }
+            assert!(room.members.iter().all(|member| member.pairs.capacity() == 4));
             room
         }
 

@@ -210,6 +210,8 @@ impl GuestLinks {
 }
 
 impl crate::client::Links for GuestLinks {
+    fn capacity(&self) -> u8 { self.pairs.capacity() }
+
     fn control(&mut self, own: Ipv4Addr, frame: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
         let Self { pairs, socket, visit, message, .. } = self;
         let done = {

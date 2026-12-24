@@ -150,7 +150,9 @@ const _: () = assert!(CONTROL_PACKET_MAX == 1 + eden_mainline_adapter::secure::a
 /// other member of a room by code at its capacity. Held in arrival order on the heap and
 /// handed on once Joined. One more, or one over `CONTROL_PACKET_MAX`, ends the visit
 /// (`control_gap`): a numbered channel with a gap in it never heals.
-pub const EARLY_CONTROL_PACKETS: usize = 2 + (RoomSeats::BY_CODE.get() as usize - 1);
+pub const fn early_control_packets(seats: RoomSeats) -> usize {
+    2 + (seats.get() as usize - 1)
+}
 /// The largest frame two members exchange: 1,024 bytes of payload under the 40-byte EDMT v2
 /// header and a 16-byte tag (1,080 bytes; the payload limit is unchanged).
 pub const PAIR_FRAME_MAX: usize = 40 + 1_024 + 16;
@@ -303,7 +305,7 @@ mod tests {
         assert_eq!(proved_join("Guest", |_| None), None);
         assert_eq!((CHALLENGE, PROOF, CHALLENGE_MESSAGE), (16, 32, 25));
         assert_eq!((MEMBER_ID, CONTROL_MESSAGE, PAIR_MESSAGE, PAIR_FRAME_MAX), (16, 26, 27, 1_080));
-        assert_eq!((ROOM_CHANNELS, CONTROL_CHANNEL, CONTROL_PACKET_MAX, EARLY_CONTROL_PACKETS), (2, 1, 545, 5));
+        assert_eq!((ROOM_CHANNELS, CONTROL_CHANNEL, CONTROL_PACKET_MAX, early_control_packets(RoomSeats::BY_CODE), early_control_packets(RoomSeats::MAX)), (2, 1, 545, 5, 9));
         assert_eq!([channel_of(&[CONTROL_MESSAGE, 1]), channel_of(&[PAIR_MESSAGE]), channel_of(&[5]), channel_of(&[])], [1, 0, 0, 0]);
     }
     #[test] fn any_host_address_is_assigned_on_its_own_subnet() {

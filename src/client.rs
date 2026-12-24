@@ -18,7 +18,7 @@ pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:cr
 #[derive(Default)]
 pub struct ControlOrder {
     early: std::collections::VecDeque<Box<[u8]>>,
-    /// Early control over `model::EARLY_CONTROL_PACKETS` or `model::CONTROL_PACKET_MAX`;
+    /// Early control over `model::early_control_packets` or `model::CONTROL_PACKET_MAX`;
     /// each ends its visit (`control_gap`).
     pub overflow: u32,
     /// Packets on the wrong channel: member control on channel 0 outside admission, or
@@ -29,8 +29,9 @@ pub struct ControlOrder {
 impl ControlOrder {
     /// Holds one control packet that came before Joined. False, counted, for one over
     /// the cap or the size: the visit then ends, since its control would have a gap.
-    fn hold(&mut self, packet: &[u8]) -> bool {
-        if self.early.len() >= model::EARLY_CONTROL_PACKETS || packet.len() > model::CONTROL_PACKET_MAX {
+    fn hold(&mut self, packet: &[u8], capacity: u8) -> bool {
+        let limit = model::RoomSeats::new(capacity).map_or(0, model::early_control_packets);
+        if self.early.len() >= limit || packet.len() > model::CONTROL_PACKET_MAX {
             self.overflow += 1;
             self.early = Default::default();
             return false;
@@ -51,6 +52,8 @@ pub type Prove = Box<dyn FnOnce(&[u8; model::CHALLENGE], &[u8]) -> Option<[u8; m
 /// its own carries their packets past the host. Room worker only, like the client that
 /// holds them. `send` queues one message for the host on the reliable room channel.
 pub trait Links {
+    /// Capacity from the authenticated grant. Kept across a return with the member links.
+    fn capacity(&self) -> u8 { model::RoomSeats::BY_CODE.get() }
     /// A frame of the host's sealed control channel to this guest, which has the room
     /// address `own`. An error ends the visit with that reason.
     fn control(&mut self, own: Ipv4Addr, frame: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str>;
@@ -230,7 +233,7 @@ impl<S: Socket> Client<S> {
                     match (channel_id,packet.data().split_first()) {
                         (0,Some((&model::CHALLENGE_MESSAGE,_))) => *challenged=true,
                         (0,Some((&model::CONTROL_MESSAGE,body))) => if let Err(reason)=links.control(*own,body,&mut |message| offer(budget,peer,message,&mut unsent)) {self.state=State::End(reason);break},
-                        (model::CONTROL_CHANNEL,Some((&model::CONTROL_MESSAGE,_))) => if self.order.hold(packet.data()) {continue} else {self.state=State::End("control_gap");break},
+                        (model::CONTROL_CHANNEL,Some((&model::CONTROL_MESSAGE,_))) => if self.order.hold(packet.data(), links.capacity()) {continue} else {self.state=State::End("control_gap");break},
                         (model::CONTROL_CHANNEL,_) => {self.order.misplaced+=1;continue}
                         _ => continue,
                     }
@@ -290,7 +293,10 @@ impl<S: Socket> Client<S> {
                 }
                 // Member control before this guest's Joined: held in arrival order, read once
                 // Joined (Ruling 732).
-                Ok(Some(Event::Receive{channel_id:model::CONTROL_CHANNEL,packet,..})) if !matches!(self.state,State::Joined(_)) && packet.data().first()==Some(&model::CONTROL_MESSAGE) => if !self.order.hold(packet.data()) {self.state=State::End("control_gap");break},
+                Ok(Some(Event::Receive{channel_id:model::CONTROL_CHANNEL,packet,..})) if !matches!(self.state,State::Joined(_)) && packet.data().first()==Some(&model::CONTROL_MESSAGE) => {
+                    let capacity = self.links.as_deref().map_or(model::RoomSeats::BY_CODE.get(), Links::capacity);
+                    if !self.order.hold(packet.data(), capacity) {self.state=State::End("control_gap");break}
+                }
                 // Member control on the room data channel, or anything else on the control
                 // channel, is not heard: dropped unread and counted.
                 Ok(Some(Event::Receive{channel_id:0,packet,..})) if packet.data().first()==Some(&model::CONTROL_MESSAGE) => self.order.misplaced+=1,
@@ -398,8 +404,9 @@ impl<S: Socket> Client<S> {
     }
 
     /// Links that keep every control frame they are given, in order.
-    struct Kept(std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>);
+    struct Kept(std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>, u8);
     impl Links for Kept {
+        fn capacity(&self) -> u8 { self.1 }
         fn control(&mut self, _: Ipv4Addr, frame: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
             self.0.borrow_mut().push(frame.to_vec());
             Ok(())
@@ -419,13 +426,17 @@ impl<S: Socket> Client<S> {
 
     /// As `admitted_with`, with `answer` in place of the Joined.
     fn answered_with(before: &[Vec<u8>], after: &[Vec<u8>], data: &[Vec<u8>], answer: &[u8]) -> (Vec<Vec<u8>>, Client<UdpLink>) {
+        answer_at_capacity(before, after, data, answer, model::RoomSeats::BY_CODE.get())
+    }
+
+    fn answer_at_capacity(before: &[Vec<u8>], after: &[Vec<u8>], data: &[Vec<u8>], answer: &[u8], capacity: u8) -> (Vec<Vec<u8>>, Client<UdpLink>) {
         let (a, b) = (std::net::SocketAddr::from(([127,0,0,1], 1)), std::net::SocketAddr::from(([127,0,0,1], 2)));
         let (left, right) = (LinkQueue::default(), LinkQueue::default());
         let mut creator = Host::new(UdpLink { from: b, input: left.clone(), output: right.clone() },
             HostSettings { peer_limit: 1, channel_limit: model::ROOM_CHANNELS, ..Default::default() }).unwrap();
         let mut guest = Client::new(UdpLink { from: a, input: right, output: left }, a, "Guest", "").unwrap();
         let kept = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        guest.links = Some(Box::new(Kept(kept.clone())));
+        guest.links = Some(Box::new(Kept(kept.clone(), capacity)));
         for _ in 0..16 {
             guest.tick();
             while creator.service().unwrap().is_some() {}
@@ -485,9 +496,26 @@ impl<S: Socket> Client<S> {
     }
 
     #[test]
+    fn early_control_fits_the_granted_room_even_when_the_guest_hosts_a_smaller_one() {
+        // No room roster has arrived. The authenticated links already know its capacity.
+        for (seats, cap) in [(8, 9), (4, 5), (2, 3)] {
+            let messages: Vec<_> = (1..=cap + 1).map(|n| vec![model::CONTROL_MESSAGE, n]).collect();
+            let connect = |burst: &[Vec<u8>]| answer_at_capacity(burst, &[], &[], &[2, 192, 168, 1, 2], seats);
+            let (kept, guest) = connect(&messages[..usize::from(cap)]);
+            assert!(matches!(guest.state, State::Joined(_)));
+            assert_eq!(kept, (1..=cap).map(|n| vec![n]).collect::<Vec<_>>());
+            assert_eq!((guest.order.held(), guest.order.overflow), (0, 0));
+            let (kept, guest) = connect(&messages);
+            assert_eq!(guest.state, State::End("control_gap"));
+            assert!(kept.is_empty());
+            assert_eq!((guest.order.held(), guest.order.overflow), (0, 1));
+        }
+    }
+
+    #[test]
     fn a_full_first_burst_before_joined_is_kept_in_order_and_one_more_ends_the_visit() {
         let control = |n: u8| vec![model::CONTROL_MESSAGE, n];
-        let cap = model::EARLY_CONTROL_PACKETS as u8;
+        let cap = model::early_control_packets(model::RoomSeats::BY_CODE) as u8;
         // Roster, map and an introduction for each other member at capacity, all before
         // Joined: every one handed on in order once Joined.
         let (kept, guest) = admitted_with(&(1..=cap).map(control).collect::<Vec<_>>(), &[], &[]);
