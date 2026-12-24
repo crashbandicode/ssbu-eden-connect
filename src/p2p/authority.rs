@@ -8,12 +8,22 @@
 //! Whether a member is in the cohort, and who may ask, is the adapter's to decide; a frame
 //! alone gives nobody anything.
 //!
+//! A planned hand-over then takes the creator out of the cohort: a change both the old and
+//! the new cohort vote for, each with its own majority. A member votes for it only once its
+//! vote for a lease has run out, so the change takes some seconds.
+//!
 //! Not wired into the room yet: the room worker gets it with the cohort's distribution.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use eden_mainline_adapter::secure::{
-    authority::{AuthorityRoster, Ballot, Lease, LeaseAttempt, LeaseRequest, Voter, VoterIdentity, BALLOT_BYTES},
-    authority_control::{lease_reference, Message, LEASE_CERTIFICATE, LEASE_VOTE, PAYLOAD_MAX, REQUEST},
+    authority::{AuthorityRoster, Ballot, Lease, LeaseAttempt, LeaseRequest, RosterTransition, Voter, VoterIdentity, BALLOT_BYTES},
+    authority_control::{
+        lease_reference, Message, HEADER_BYTES, LEASE_CERTIFICATE, LEASE_VOTE, PAYLOAD_MAX, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE,
+        TRANSITION_PROPOSAL, TRANSITION_VOTE,
+    },
+    member_control::MemberControl,
+    migration::MigrationState,
+    pair_session::PairSession,
 };
 use std::io;
 
@@ -27,6 +37,47 @@ pub(crate) const MESSAGE_MAX: usize = PAYLOAD_MAX;
 const CERTIFICATE_VOTES: usize = 5;
 /// What a vote and a certificate begin with: which request they are for.
 const REFERENCE: usize = 32;
+/// One voter of a proposed cohort: its member and its key.
+const VOTER: usize = MEMBER_ID + 32;
+
+type Ballots = ([Ballot; CERTIFICATE_VOTES], usize);
+
+/// The kind of an authority message, if it is one.
+pub(crate) fn kind(message: &[u8]) -> Option<u8> {
+    Message::decode(message).map(|message| message.kind())
+}
+
+/// The votes of a certificate, after its count.
+fn ballots(votes: &[u8]) -> Option<Ballots> {
+    let (_, votes) = votes.split_first()?;
+    let mut ballots = [Ballot { member: [0; MEMBER_ID], signature: [0; 64] }; CERTIFICATE_VOTES];
+    let mut count = 0;
+    for (slot, vote) in ballots.iter_mut().zip(votes.as_chunks::<BALLOT_BYTES>().0) {
+        *slot = Ballot::decode(vote)?;
+        count += 1;
+    }
+    Some((ballots, count))
+}
+
+/// One half (kind 6) of the certificate of the change `reference`: the old cohort's votes
+/// when `new` is false, the new cohort's when it is true.
+fn half(reference: &[u8; REFERENCE], new: bool, message: &[u8]) -> Option<Ballots> {
+    let message = Message::decode(message).filter(|message| message.kind() == TRANSITION_CERTIFICATE)?;
+    let (named, votes) = message.body().split_at_checked(REFERENCE)?;
+    let (which, votes) = votes.split_first()?;
+    if named != reference || *which != u8::from(new) { return None; }
+    ballots(votes)
+}
+
+/// Which half a certificate of a change (kind 6) is: the new cohort's when true.
+pub(crate) fn half_of(message: &[u8]) -> Option<bool> {
+    let message = Message::decode(message).filter(|message| message.kind() == TRANSITION_CERTIFICATE)?;
+    match message.body().get(REFERENCE)? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
 
 fn filling(entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> impl FnMut(&mut [u8]) -> io::Result<()> + '_ {
     move |bytes| if entropy(bytes) { Ok(()) } else { Err(io::ErrorKind::Other.into()) }
@@ -53,6 +104,9 @@ impl Elector {
 
     /// What the other members know this one's vote by.
     pub(crate) fn identity(&self) -> VoterIdentity { self.voter.identity() }
+
+    /// This member's cohort, once it was told one.
+    pub(crate) fn cohort(&self) -> Option<&AuthorityRoster> { self.cohort.as_ref() }
 
     /// The first cohort this member is told. Later ones come only by a joint change.
     pub(crate) fn enroll(&mut self, cohort: AuthorityRoster) -> bool {
@@ -83,14 +137,157 @@ impl Elector {
         let (cohort, asked) = (self.cohort.as_ref()?, self.asked?);
         let (reference, votes) = message.body().split_at_checked(REFERENCE)?;
         if reference != lease_reference(&asked) { return None; }
-        let (_, votes) = votes.split_first()?;
-        let mut ballots = [Ballot { member: [0; MEMBER_ID], signature: [0; 64] }; CERTIFICATE_VOTES];
+        let (ballots, count) = ballots(votes)?;
+        self.voter.accept_certificate(cohort, asked, &ballots[..count], now)
+    }
+
+    /// This member's cohort without `gone`, one generation on: what a hand-over by `gone`
+    /// leads to. None when `gone` is not in the cohort or nobody else is.
+    pub(crate) fn without(&self, gone: &Id) -> Option<AuthorityRoster> {
+        let cohort = self.cohort.as_ref()?;
+        let (room, generation) = cohort.scope();
+        let mut stay = [self.voter.identity(); 8];
         let mut count = 0;
-        for (slot, vote) in ballots.iter_mut().zip(votes.as_chunks::<BALLOT_BYTES>().0) {
-            *slot = Ballot::decode(vote)?;
+        for voter in cohort.voters().filter(|voter| voter.member != *gone) {
+            stay[count] = voter;
             count += 1;
         }
-        self.voter.accept_certificate(cohort, asked, &ballots[..count], now)
+        if count == cohort.voters().count() { return None; }
+        AuthorityRoster::new(room, generation.checked_add(1)?, &stay[..count])
+    }
+
+    /// Whether `member` has a vote in this member's cohort.
+    pub(crate) fn votes_with(&self, member: &Id) -> bool {
+        self.cohort.as_ref().is_some_and(|cohort| cohort.voters().any(|voter| voter.member == *member))
+    }
+
+    /// The members of this member's cohort, in their order.
+    pub(crate) fn members(&self) -> impl Iterator<Item = Id> + '_ {
+        self.cohort.iter().flat_map(|cohort| cohort.voters().map(|voter| voter.member))
+    }
+
+    /// The proposal (kind 4) that `next` follows this member's cohort.
+    pub(crate) fn propose(&self, next: &AuthorityRoster, message: &mut [u8]) -> Option<usize> {
+        let (_, generation) = self.cohort.as_ref()?.scope();
+        let mut body = [0; 9 + 8 * VOTER];
+        body[..8].copy_from_slice(&generation.to_be_bytes());
+        let mut count = 0;
+        for (slot, voter) in body[9..].as_chunks_mut::<VOTER>().0.iter_mut().zip(next.voters()) {
+            slot[..MEMBER_ID].copy_from_slice(&voter.member);
+            slot[MEMBER_ID..].copy_from_slice(&voter.verification_key);
+            count += 1;
+        }
+        body[8] = count as u8;
+        Message::encode(TRANSITION_PROPOSAL, &body[..9 + count * VOTER], message)
+    }
+
+    /// A proposal (kind 4) that `gone` sent: the cohort it leads to, only when that is this
+    /// member's own cohort without `gone` and nothing else. Nobody is added by one, and
+    /// nobody but its sender is taken out.
+    pub(crate) fn proposed(&self, gone: &Id, message: &[u8]) -> Option<AuthorityRoster> {
+        let message = Message::decode(message).filter(|message| message.kind() == TRANSITION_PROPOSAL)?;
+        let next = self.without(gone)?;
+        let mut own = [0; MESSAGE_MAX];
+        let n = self.propose(&next, &mut own)?;
+        (own[HEADER_BYTES..n] == *message.body()).then_some(next)
+    }
+
+    /// This member's vote (kind 5) for the change to `next`. None while its vote for a lease
+    /// still holds: it is asked again on a later pass. A member that gave it votes for no
+    /// lease of the old cohort again.
+    pub(crate) fn change(&mut self, next: &AuthorityRoster, now: u64, message: &mut [u8]) -> Option<usize> {
+        let draft = RosterTransition::new(self.cohort.as_ref()?, next)?;
+        let ballot = self.voter.vote_transition(&draft, now)?;
+        let mut body = [0; REFERENCE + BALLOT_BYTES];
+        body[..REFERENCE].copy_from_slice(&draft.reference());
+        body[REFERENCE..].copy_from_slice(&ballot.encode());
+        Message::encode(TRANSITION_VOTE, &body, message)
+    }
+
+    /// Both halves (kind 6) of the certificate of the change to `next`. With a majority of
+    /// the old cohort and one of the new, each checked vote by vote, `next` is this
+    /// member's cohort from here. One half alone, or halves of another change, are nothing.
+    pub(crate) fn install(&mut self, next: AuthorityRoster, old: &[u8], new: &[u8]) -> bool {
+        let Some(draft) = self.cohort.as_ref().and_then(|cohort| RosterTransition::new(cohort, &next)) else { return false };
+        let reference = draft.reference();
+        let (Some((old, olds)), Some((new, news))) = (half(&reference, false, old), half(&reference, true, new)) else { return false };
+        let Some(joint) = draft.commit(&old[..olds], &new[..news]) else { return false };
+        if !self.voter.install_transition(joint) { return false; }
+        (self.cohort, self.asked) = (Some(next), None);
+        true
+    }
+
+    /// A certificate (kind 3) for the request this member voted for, from the member that
+    /// takes the room over: this member's channel to it as the room's new host, made from
+    /// the room's last state `room` and the proved route `pair`. Once.
+    pub(crate) fn follow(&mut self, room: &MigrationState, message: &[u8], pair: &mut PairSession, now: u64) -> Option<Box<MemberControl>> {
+        let message = Message::decode(message).filter(|message| message.kind() == LEASE_CERTIFICATE)?;
+        let (cohort, asked) = (self.cohort.as_ref()?, self.asked?);
+        let (reference, votes) = message.body().split_at_checked(REFERENCE)?;
+        if reference != lease_reference(&asked) { return None; }
+        let (ballots, count) = ballots(votes)?;
+        room.follow(&mut self.voter, cohort, (asked, &ballots[..count]), pair, now)
+    }
+
+    /// The note (kind 7) that this member has its channel to the room's new host.
+    pub(crate) fn attached(&self, message: &mut [u8]) -> Option<usize> {
+        Message::encode(SUCCESSOR_ATTACHED, &lease_reference(&self.asked?), message)
+    }
+}
+
+/// The change a hand-over asks for, on the member that hands over: the cohort without it,
+/// and the votes it has from the old cohort and from the new.
+pub(crate) struct Change {
+    next: AuthorityRoster,
+    old: Vec<Ballot>,
+    new: Vec<Ballot>,
+}
+
+impl Change {
+    /// `chair` leaves its cohort.
+    pub(crate) fn open(chair: &Elector) -> Option<Box<Self>> {
+        let next = chair.without(&chair.identity().member)?;
+        Some(Box::new(Self { next, old: Vec::new(), new: Vec::new() }))
+    }
+
+    pub(crate) fn next(&self) -> &AuthorityRoster { &self.next }
+
+    /// A vote (kind 5) that `from` sent, or the chair's own. Whether it is a new vote of
+    /// its sender for this change.
+    pub(crate) fn vote(&mut self, chair: &Elector, from: &Id, message: &[u8]) -> bool {
+        let Some(message) = Message::decode(message).filter(|message| message.kind() == TRANSITION_VOTE) else { return false };
+        let Some(draft) = chair.cohort.as_ref().and_then(|cohort| RosterTransition::new(cohort, &self.next)) else { return false };
+        let (reference, ballot) = message.body().split_at(REFERENCE);
+        let Some(ballot) = Ballot::decode(ballot) else { return false };
+        if reference != draft.reference() || ballot.member != *from { return false; }
+        let mut counted = false;
+        for (votes, voting) in [(&mut self.old, chair.votes_with(from)), (&mut self.new, self.next.voters().any(|voter| voter.member == *from))] {
+            if voting && votes.len() < CERTIFICATE_VOTES && votes.iter().all(|vote| vote.member != ballot.member) {
+                votes.push(ballot);
+                counted = true;
+            }
+        }
+        counted
+    }
+
+    /// Both halves (kind 6) of the certificate, once a majority of the old cohort and one
+    /// of the new have voted and every vote verifies: `old` and `new`, and their lengths.
+    pub(crate) fn certificate(&mut self, chair: &Elector, old: &mut [u8], new: &mut [u8]) -> Option<(usize, usize)> {
+        let draft = RosterTransition::new(chair.cohort.as_ref()?, &self.next)?;
+        self.old.sort_unstable_by_key(|vote| vote.member);
+        self.new.sort_unstable_by_key(|vote| vote.member);
+        draft.commit(&self.old, &self.new)?;
+        let mut lengths = [0; 2];
+        for ((length, (votes, out)), which) in lengths.iter_mut().zip([(&self.old, old), (&self.new, new)]).zip(0u8..) {
+            let mut body = [0; REFERENCE + 2 + CERTIFICATE_VOTES * BALLOT_BYTES];
+            body[..REFERENCE].copy_from_slice(&draft.reference());
+            (body[REFERENCE], body[REFERENCE + 1]) = (which, votes.len() as u8);
+            for (slot, vote) in body[REFERENCE + 2..].as_chunks_mut::<BALLOT_BYTES>().0.iter_mut().zip(votes) {
+                slot.copy_from_slice(&vote.encode());
+            }
+            *length = Message::encode(TRANSITION_CERTIFICATE, &body[..REFERENCE + 2 + votes.len() * BALLOT_BYTES], out)?;
+        }
+        Some((lengths[0], lengths[1]))
     }
 }
 
@@ -301,5 +498,121 @@ mod tests {
         let (mut renewal, k) = Candidacy::open(first, 1, 2, 2_000, &mut entropy(7), &mut request).unwrap();
         assert!(ask(&mut renewal, &request[..k], &one, &mut members[0], 2_001));
         assert!(renewal.close(first, 2_002, &mut reply).is_some());
+    }
+
+    /// The first of `electors` takes the lease of term 1 with every other member's vote,
+    /// as a room's creator does when it hands over. Every vote holds from `now`.
+    fn leased(electors: &mut [Elector], now: u64) {
+        let (candidate, members) = electors.split_first_mut().unwrap();
+        let id = candidate.identity().member;
+        let (mut request, mut certificate) = ([0; MESSAGE_MAX], [0; MESSAGE_MAX]);
+        let (mut candidacy, n) = Candidacy::open(candidate, 1, 1, now, &mut entropy(9), &mut request).unwrap();
+        for member in members.iter_mut() { assert!(ask(&mut candidacy, &request[..n], &id, member, now)); }
+        assert!(candidacy.close(candidate, now + 1, &mut certificate).is_some());
+    }
+
+    /// The vote of `voter` for the change, taken by the tally.
+    fn change(tally: &mut Change, chair: &Elector, voter: &mut Elector, now: u64) -> bool {
+        let (mut vote, id, next) = ([0; MESSAGE_MAX], voter.identity().member, chair.without(&chair.identity().member).unwrap());
+        voter.change(&next, now, &mut vote).is_some_and(|n| tally.vote(chair, &id, &vote[..n]))
+    }
+
+    #[test]
+    fn a_hand_over_takes_the_creator_out_of_the_cohort_with_a_majority_of_the_old_and_of_the_new() {
+        let mut electors = cohort(3);
+        leased(&mut electors, 10);
+        let (creator, members) = electors.split_first_mut().unwrap();
+        let id = creator.identity().member;
+        let mut tally = Change::open(creator).unwrap();
+        let mut proposal = [0; MESSAGE_MAX];
+        let n = creator.propose(tally.next(), &mut proposal).unwrap();
+        assert_eq!(kind(&proposal[..n]), Some(TRANSITION_PROPOSAL));
+        // Nobody votes for the change while its vote for the lease holds.
+        assert!(!change(&mut tally, creator, &mut members[0], 4_000));
+        let mut own = [0; MESSAGE_MAX];
+        assert!(creator.change(tally.next(), 4_000, &mut own).is_none());
+        let m = creator.change(tally.next(), 5_100, &mut own).unwrap();
+        assert!(tally.vote(creator, &id, &own[..m]));
+        assert!(!tally.vote(creator, &id, &own[..m]));
+        let (mut old, mut new) = ([0; MESSAGE_MAX], [0; MESSAGE_MAX]);
+        assert!(tally.certificate(creator, &mut old, &mut new).is_none());
+        // Two of the three old members, but one of the two that stay.
+        assert!(change(&mut tally, creator, &mut members[0], 5_100));
+        assert!(tally.certificate(creator, &mut old, &mut new).is_none());
+        assert!(change(&mut tally, creator, &mut members[1], 5_100));
+        let (a, b) = tally.certificate(creator, &mut old, &mut new).unwrap();
+        assert_eq!((half_of(&old[..a]), half_of(&new[..b]), half_of(&proposal[..n])), (Some(false), Some(true), None));
+        assert_eq!(creator.cohort().map(|cohort| cohort.scope().1), Some(1));
+        for member in members.iter_mut() {
+            let next = member.proposed(&id, &proposal[..n]).unwrap();
+            // One half twice, or the halves the wrong way round, change nothing.
+            assert!(!member.install(next, &old[..a], &old[..a]));
+            let next = member.proposed(&id, &proposal[..n]).unwrap();
+            assert!(!member.install(next, &new[..b], &old[..a]));
+            let next = member.proposed(&id, &proposal[..n]).unwrap();
+            assert!(member.install(next, &old[..a], &new[..b]));
+            assert!(member.members().eq([[3; 16], [4; 16]]));
+        }
+        // The member that left has no place in the cohort it left.
+        let next = creator.without(&id).unwrap();
+        assert!(!creator.install(next, &old[..a], &new[..b]));
+        // One of those that stay takes the lease of the next term from the other.
+        let (successor, others) = members.split_first_mut().unwrap();
+        let (mut request, mut certificate) = ([0; MESSAGE_MAX], [0; MESSAGE_MAX]);
+        let (mut candidacy, n) = Candidacy::open(successor, 2, 1, 5_200, &mut entropy(8), &mut request).unwrap();
+        assert!(ask(&mut candidacy, &request[..n], &[3; 16], &mut others[0], 5_201));
+        // The member that left is asked in vain.
+        assert!(!ask(&mut candidacy, &request[..n], &[3; 16], creator, 5_201));
+        let (_, m) = candidacy.close(successor, 5_202, &mut certificate).unwrap();
+        assert_eq!(others[0].certified(&certificate[..m], 5_203), Some(([3; 16], 2, 1)));
+    }
+
+    #[test]
+    fn two_members_hand_over_only_with_both_votes_and_the_one_that_stays_leases_alone() {
+        let mut electors = cohort(2);
+        leased(&mut electors, 10);
+        let (creator, members) = electors.split_first_mut().unwrap();
+        let id = creator.identity().member;
+        let mut tally = Change::open(creator).unwrap();
+        let (mut proposal, mut old, mut new) = ([0; MESSAGE_MAX], [0; MESSAGE_MAX], [0; MESSAGE_MAX]);
+        let n = creator.propose(tally.next(), &mut proposal).unwrap();
+        assert!(change(&mut tally, creator, &mut members[0], 5_100));
+        // The one that stays is all of the new cohort and half of the old.
+        assert!(tally.certificate(creator, &mut old, &mut new).is_none());
+        let mut own = [0; MESSAGE_MAX];
+        let m = creator.change(tally.next(), 5_100, &mut own).unwrap();
+        assert!(tally.vote(creator, &id, &own[..m]));
+        let (a, b) = tally.certificate(creator, &mut old, &mut new).unwrap();
+        let next = members[0].proposed(&id, &proposal[..n]).unwrap();
+        assert!(members[0].install(next, &old[..a], &new[..b]));
+        let (mut request, mut certificate) = ([0; MESSAGE_MAX], [0; MESSAGE_MAX]);
+        let (candidacy, _) = Candidacy::open(&mut members[0], 2, 1, 5_200, &mut entropy(8), &mut request).unwrap();
+        assert!(candidacy.decided(&members[0]));
+        assert!(candidacy.close(&members[0], 5_201, &mut certificate).is_some());
+    }
+
+    #[test]
+    fn a_proposal_takes_out_its_sender_and_nobody_else() {
+        let mut electors = cohort(3);
+        let (creator, members) = electors.split_first_mut().unwrap();
+        let id = creator.identity().member;
+        let mut proposal = [0; MESSAGE_MAX];
+        let n = creator.propose(&creator.without(&id).unwrap(), &mut proposal).unwrap();
+        assert!(members[0].proposed(&id, &proposal[..n]).is_some());
+        // The same proposal from another member, and another member's proposal that the
+        // creator leave.
+        assert!(members[0].proposed(&[4; 16], &proposal[..n]).is_none());
+        let n = members[1].propose(&members[1].without(&id).unwrap(), &mut proposal).unwrap();
+        assert!(members[0].proposed(&[4; 16], &proposal[..n]).is_none());
+        // A vote for a change is not a vote for a lease, and the other way round.
+        let (mut vote, next) = ([0; MESSAGE_MAX], members[0].without(&id).unwrap());
+        let m = members[0].change(&next, 10, &mut vote).unwrap();
+        assert_eq!(kind(&vote[..m]), Some(TRANSITION_VOTE));
+        let (mut request, mut tally) = ([0; MESSAGE_MAX], Change::open(creator).unwrap());
+        let (mut candidacy, _) = Candidacy::open(creator, 1, 1, 10, &mut entropy(9), &mut request).unwrap();
+        assert!(!candidacy.vote(&[3; 16], &vote[..m]));
+        assert!(tally.vote(creator, &[3; 16], &vote[..m]));
+        // And it counts for its own sender only.
+        assert!(!tally.vote(creator, &[4; 16], &vote[..m]));
     }
 }
