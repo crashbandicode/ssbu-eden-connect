@@ -907,7 +907,12 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     let seats: &mut dyn crate::server::Seats<SocketAddrV4> = match attempt.as_deref_mut() { Some(search) => search, None => &mut none };
                     let served = server.tick(normal_io, receive, game::lost, seats);
                     // A room by code tells its members about each other when they changed.
-                    if let Some(search) = attempt.as_deref_mut() { search.announce(&mut |member, message| server.send_member(member, message)); }
+                    if let Some(search) = attempt.as_deref_mut() {
+                        search.announce(&mut |member, message| server.send_member(member, message));
+                        // A room its creator hands over: one step of that. What follows its end
+                        // comes with what starts it.
+                        search.transfer(&mut |member, message| server.send_member(member, message));
+                    }
                     served
                 } {
                     let permitted = local_scene::MODE.permits(Some(server.socket_mut().1));

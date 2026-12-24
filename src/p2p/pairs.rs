@@ -258,7 +258,8 @@ impl Hub {
     /// The creator begins to hand its room over. Until here it held no lease and asked no
     /// vote. Every member must have registered its key and been told the roster of
     /// `generation`; the caller has stopped admitting. Each member is told the cohort, the
-    /// creator and every member with its key, and asked for the creator's lease. False
+    /// creator and every member with its key, and asked for the creator's lease. Every two
+    /// members must have been introduced. False
     /// when nothing was begun and the room goes on as it was. Once begun, a hand-over ends
     /// as `transfer` says, and the room has no second one.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -267,6 +268,8 @@ impl Hub {
         let (Some(generation), Some(creator)) = (generation, self.creator) else { return false };
         if self.transfer.is_some() || self.announced != generation || self.seats.is_empty() || self.seats.len() != self.committed.len()
             || self.seats.iter().any(|seat| seat.retired || seat.voter.is_none())
+            // Every two members that stay were given their link: they choose among themselves.
+            || self.introduced.len() != self.seats.len() * (self.seats.len() - 1) / 2
         {
             return false;
         }

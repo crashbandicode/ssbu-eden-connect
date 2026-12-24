@@ -34,8 +34,8 @@ use std::{
 };
 use crate::helper::{Helper, Poll, Runner};
 use crate::model::MEMBER_ID;
-use crate::p2p::pairs::{Announced, Hub, Inbox, Pairs, Path as LinkPath, PAIR_FRAME};
-use eden_mainline_adapter::secure::member_control::MemberControl;
+use crate::p2p::pairs::{Announced, Chair, Handover, Hub, Inbox, Pairs, Path as LinkPath, PAIR_FRAME};
+use eden_mainline_adapter::secure::{authority::Lease, member_control::MemberControl};
 
 /// What the room transport lets through on this socket.
 pub(super) enum Gate {
@@ -324,6 +324,23 @@ impl Utc {
 
 fn entropy(out: &mut [u8]) -> io::Result<()> { crate::entropy::fill(out) }
 
+/// The adapter's driver of a room whose creator hands it over.
+struct Leaving<'a> {
+    room: &'a mut SecureRendezvous,
+    /// The wall clock, never ahead of the real one: the state's deadlines are measured by it.
+    utc_ms: u64,
+}
+
+impl Chair for Leaving<'_> {
+    fn lease(&mut self, lease: Lease, now: u64) -> bool { self.room.install_authority(lease, now) }
+
+    fn state(&mut self, control: &mut MemberControl, now: u64, out: &mut [u8]) -> Option<usize> {
+        self.room.seal_live_migration(control, self.utc_ms, now, out)
+    }
+
+    fn retire(&mut self, term: u64, now: u64) -> bool { self.room.retire_coordinator(term, now) }
+}
+
 // The adapter's own routing calls, behind the seam the host tests fake.
 impl RoutingAdapter for SecureRendezvous {
     fn routing_start(&mut self, flags: RoutingStart, cache: &[u8], utc_seconds: u64) -> io::Result<()> {
@@ -430,6 +447,9 @@ pub(super) struct Attempt {
     /// The search ended on an error. Under a host with guests the attempt stays for their
     /// seats and for `hub`, and is not serviced again.
     stopped: bool,
+    /// The creator hands this room over: where that is, as last logged. From its start
+    /// the room takes nobody new and admission is not resumed.
+    leaving: Option<Handover>,
 }
 
 /// The counts as the tail of a log line.
@@ -464,7 +484,7 @@ impl Attempt {
             visit, socket: Arc::new(socket), host, typed: code, lan: subnet().filter(|_| broadcast), port, room: None,
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
-            ingress: None, gated: false, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub: Hub::new(), stopped: false,
+            ingress: None, gated: false, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
         }))
     }
 
@@ -519,6 +539,48 @@ impl Attempt {
         if done != Announced::default() {
             event(&format!("p2p roster members={} introduced={} unsent={}", done.rosters, done.introductions, done.failed));
         }
+    }
+
+    /// The creator begins to hand its room over to the members that stay. False when the
+    /// room cannot be handed over and goes on as it was: no room, a search that ended, a
+    /// member without its key or its roster. From a true answer the room takes nobody new;
+    /// `transfer` runs it on every pass after the room server's turn. `send` as for
+    /// `announce`.
+    ///
+    /// What starts it is not decided: nothing calls this yet.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub(super) fn hand_over(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> bool {
+        if !self.host || self.stopped || self.leaving.is_some() { return false; }
+        let now = now_ms();
+        let Some(room) = self.room.as_mut() else { return false };
+        let began = self.hub.hand_over(room.roster_generation(), now, &mut |bytes| entropy(bytes).is_ok(), send);
+        if began {
+            // No new player from here, and none whose join is under way.
+            if self.paused.is_none() { self.paused = room.pause_admission(now); }
+            if let Some(ingress) = &self.ingress { ingress.clear(); }
+            self.leaving = Some(Handover::Running);
+        }
+        event(&format!("p2p handover begun={} members={}", u8::from(began), self.held.iter().flatten().count()));
+        began
+    }
+
+    /// One pass of the creator's hand-over, after the room server's turn. None while there
+    /// is none. `Done`: a member that stays has the room and this creator's part is over.
+    /// `Failed`: nobody took it; the room ends as a room whose creator left.
+    #[inline(never)]
+    pub(super) fn transfer(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> Option<Handover> {
+        let last = self.leaving?;
+        let now = now_ms();
+        let room = self.room.as_mut()?;
+        // Without the wall clock no state can be sealed: the hand-over runs into its end.
+        let utc_ms = self.utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
+        let at = self.hub.transfer(now, &mut |bytes| entropy(bytes).is_ok(), &mut Leaving { room: &mut **room, utc_ms }, send)?;
+        if at != last {
+            self.leaving = Some(at);
+            event(&format!("p2p handover state={} ms={}", match at { Handover::Running => "running", Handover::Done => "done", Handover::Failed => "failed" }, now.saturating_sub(self.accepted)));
+        }
+        Some(at)
     }
 
     pub(super) fn reopen(&mut self) {
@@ -636,11 +698,11 @@ impl Attempt {
             return Outcome::Running;
         }
         let Some(utc) = self.utc.at(now) else { return self.failed(End::Stopped, now, routing) };
-        if self.host { self.screen_gate(code_screen, now); }
+        if self.host && self.leaving.is_none() { self.screen_gate(code_screen, now); }
         match self.tick(utc, now, routing) {
             Ok(Some(done)) => Outcome::Connected(done),
             Ok(None) => {
-                if self.host { self.admission(keys, code_screen, utc, now); }
+                if self.host && self.leaving.is_none() { self.admission(keys, code_screen, utc, now); }
                 Outcome::Running
             }
             Err(end) => self.failed(end, now_ms(), routing),
