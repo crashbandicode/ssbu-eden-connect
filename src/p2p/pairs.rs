@@ -40,7 +40,7 @@ type Id = [u8; MEMBER_ID];
 
 /// Stage 3b: replacement legs, pair drain and the retained set (Ruling 730 option (a)).
 mod retain;
-use retain::{boundary_of, Carrier, Keep, Leg, Owner, Stage};
+use retain::{boundary_of, Carrier, Keep, Leg, Owner, Stage, BOUNDED};
 
 /// The other guests one guest can have a link to.
 const LINKS: usize = 7;
@@ -1154,6 +1154,8 @@ pub(crate) trait Witness {
     fn retained(&self, state: &MigrationState, plan: &Plan) -> Option<Box<dyn Keep>>;
     /// The delivery boundary of `pairs` drained for `transfer` (Ruling 751).
     fn boundary(&self, transfer: [u8; 32], pairs: &[&PairSession]) -> Option<[u8; 32]>;
+    /// Whether `boundary` is defined at all (Ruling 751): without it a stage never starts.
+    fn bounded(&self) -> bool { BOUNDED }
     /// A member that follows: its control to the candidate from the lease certificate, over
     /// its installed leg to it.
     fn follow(&self, elector: &mut Elector, state: &MigrationState, receipts: (&Plan, &[u8; RETIREMENT_BYTES]), certified: (&[u8], u64), pair: &mut PairSession, leg: &dyn Leg) -> Option<Box<MemberControl>>;
@@ -1230,7 +1232,7 @@ fn staged(witness: &dyn Witness, state: &MigrationState, plan: &Plan, own: Id, c
         pairs.push((peer, !candidate && peer != plan.candidate));
     }
     let needed = if candidate { plan.survivors.voters().count() - 1 } else { 1 };
-    (legs.len() == needed).then(|| Stage::new(plan.transfer(), legs, keep, &pairs))
+    (legs.len() == needed).then(|| Stage::new(plan.transfer(), legs, keep, &pairs, witness.bounded()))
 }
 
 /// A guest's part in a hand-over, from the cohort the creator told it.
@@ -1669,7 +1671,7 @@ impl Pairs {
     /// endpoints of its legs' peers, whom its standby host on the room socket hears. Peers
     /// without a proved route are left out.
     pub(crate) fn staging(&self) -> Option<Vec<SocketAddrV4>> {
-        let stage = self.succession.as_deref()?.stage.as_deref()?;
+        let stage = self.succession.as_deref()?.stage.as_deref().filter(|stage| stage.bounded())?;
         Some(stage.peers().filter_map(|member| self.links.iter().find(|link| link.member == *member)?.route).collect())
     }
 
@@ -3051,6 +3053,8 @@ mod tests {
         boundary: bool,
         /// A member that can make no leg.
         refuse: Option<Id>,
+        /// The adapter defines a boundary at all (false: the product until Ruling 751's pin).
+        bounded: bool,
     }
 
     impl Witness for Staged {
@@ -3076,6 +3080,7 @@ mod tests {
             at[31] |= 1;
             self.boundary.then_some(at)
         }
+        fn bounded(&self) -> bool { self.bounded }
         fn follow(&self, elector: &mut Elector, state: &MigrationState, receipts: (&Plan, &[u8; RETIREMENT_BYTES]), certified: (&[u8], u64), pair: &mut PairSession, leg: &dyn Leg) -> Option<Box<MemberControl>> {
             leg.confirmed(ShadowPhase::Installed).then_some(())?;
             Checks.follow(elector, state, receipts, certified, pair, leg)
@@ -3200,7 +3205,7 @@ mod tests {
             let mut room = Room::planned(guests);
             let kept = Arc::new(Mutex::new(Kept::default()));
             let refuse = refuse.map(|index| room.members[index].id);
-            for member in &mut room.members { member.pairs.witness = Box::new(Staged { kept: kept.clone(), boundary, refuse }); }
+            for member in &mut room.members { member.pairs.witness = Box::new(Staged { kept: kept.clone(), boundary, refuse, bounded: true }); }
             (room, kept)
         }
 
@@ -3863,6 +3868,35 @@ mod tests {
     }
 
     #[test]
+    fn without_the_adapters_boundary_a_hand_over_with_followers_starts_no_drain_and_pauses_no_pair() {
+        // As in the product until Ruling 751's pin: the adapter defines no boundary at all.
+        let (mut room, kept) = Room::staged(3, false, None);
+        for member in &mut room.members { member.pairs.witness = Box::new(Staged { kept: kept.clone(), boundary: false, refuse: None, bounded: false }); }
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        let followers: Vec<usize> = (0..3).filter(|&index| Some(room.members[index].id) != driver.candidate).collect();
+        for _ in 0..5 { room.step(&mut driver, &[]); }
+        // Every member staged, none started: no drain began or was sealed, no standby queue.
+        assert!(room.members.iter().all(|member| member.pairs.succession.as_deref().is_some_and(|succession| succession.stage.is_some())));
+        {
+            let kept = kept.lock().unwrap();
+            assert!(kept.began.is_empty());
+            assert_eq!((kept.sealed, kept.received), (0, 0));
+        }
+        assert!(room.members.iter().all(|member| member.pairs.staging().is_none()));
+        // The pair of two followers keeps carrying room packets in the middle of the attempt.
+        let (a, b) = (followers[0], followers[1]);
+        let packet = room.packet(a, b, b"still running");
+        let got = room.members[b].got.len();
+        assert!(room.send(a, &packet));
+        assert_eq!(room.members[b].got[got..], [packet]);
+        // The creator cancels at its deadline with the room serving on; nothing ever began.
+        let at = room.run(&mut driver, |room| room.hub.transfer.is_none());
+        assert_eq!(at, Some(Handover::Cancelled));
+        assert!(kept.lock().unwrap().began.is_empty());
+    }
+
+    #[test]
     fn a_cancelled_attempt_loses_and_repeats_no_drain_frame_and_leaves_every_pair_as_it_was() {
         // No boundary, as in the product until the adapter's pin: drained, never Installed.
         let (mut room, kept) = Room::staged(3, false, None);
@@ -4022,5 +4056,51 @@ mod tests {
         room.step(&mut driver, &[]);
         assert_eq!(room.step(&mut driver, &[]), Some(Handover::Cancelled));
         assert_eq!((driver.signed, driver.cancels.len()), (0, 1));
+    }
+
+    /// Live and peak heap bytes of the thread that turned counting on (host tests only).
+    struct Counting;
+    thread_local! { static HEAP: std::cell::Cell<(usize, usize, bool)> = const { std::cell::Cell::new((0, 0, false)) }; }
+    fn account(grow: usize, shrink: usize) {
+        let _ = HEAP.try_with(|heap| {
+            let (live, peak, on) = heap.get();
+            if on { let live = (live + grow).saturating_sub(shrink); heap.set((live, peak.max(live), on)); }
+        });
+    }
+    use std::alloc::{GlobalAlloc, Layout, System};
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 { account(layout.size(), 0); unsafe { System.alloc(layout) } }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 { account(layout.size(), 0); unsafe { System.alloc_zeroed(layout) } }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 { account(size, layout.size()); unsafe { System.realloc(ptr, layout, size) } }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) { account(0, layout.size()); unsafe { System.dealloc(ptr, layout) } }
+    }
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    /// The heap a stage 3b hand-over adds at capacity 4 (the creator and three members, two
+    /// of them following), on top of the room it starts from: every member's stage and
+    /// retained set, plus a standby queue held full on each of the three members.
+    const STAGED_HEAP_AT_FOUR: usize = 160 * 1024;
+
+    #[test]
+    fn a_staged_hand_over_at_capacity_four_stays_within_its_heap_budget() {
+        let (mut room, _kept) = Room::staged(3, true, None);
+        HEAP.with(|heap| heap.set((0, 0, true)));
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        room.run(&mut driver, |room| (0..3).any(|index| room.succession(index).lease.is_some()));
+        assert_eq!(driver.signed, 1);
+        // Each member's standby queue at its bound: datagrams of the largest size kept.
+        let old = crate::p2p::gate::Admitted::default();
+        let queues: Vec<_> = room.members.iter().map(|member| {
+            let peers: Vec<SocketAddrV4> = member.pairs.staging().unwrap();
+            let standby = crate::p2p::gate::Standby::new(&peers).unwrap();
+            for _ in 0..crate::p2p::gate::STANDBY_HELD { assert!(standby.offer(&old, peers[0], &[7; rusty_enet::MTU_MAX + 1])); }
+            standby
+        }).collect();
+        let (_, peak, _) = HEAP.with(|heap| heap.replace((0, 0, false)));
+        drop(queues);
+        eprintln!("stage 3b heap peak at capacity 4: {peak} bytes");
+        assert!(peak <= STAGED_HEAP_AT_FOUR, "stage 3b heap peak at capacity 4: {peak} bytes");
     }
 }

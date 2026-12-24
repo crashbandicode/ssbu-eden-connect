@@ -135,6 +135,11 @@ pub(crate) fn boundary_of(_transfer: [u8; 32], _pairs: &[&PairSession]) -> Optio
     None
 }
 
+/// Whether the adapter defines `boundary_of` at all. False until the pin of Ruling 751: a
+/// hand-over with members that follow then starts no drain and pauses no pair; the pairs
+/// keep running and the creator cancels at its deadline with the room serving on.
+pub(crate) const BOUNDED: bool = false;
+
 /// The boundary of the pairs a seam is asked about, for this member's transfer.
 pub(crate) type Boundary<'b> = &'b dyn Fn(&[&PairSession]) -> Option<[u8; 32]>;
 
@@ -176,6 +181,8 @@ pub(crate) struct Stage {
     /// term, and the set is kept (until a later transfer installs its own) rather than
     /// cancelled.
     pub(crate) committed: bool,
+    /// The adapter defines the boundary (`Witness::bounded`). Without it nothing starts.
+    bounded: bool,
 }
 
 /// The live session of this member's link to `member`.
@@ -190,18 +197,23 @@ fn slot(phase: ShadowPhase) -> usize {
 impl Stage {
     /// `legs`: the legs this member proved. `pairs`: the other members it keeps a link to,
     /// each with whether its drain goes through the candidate's standby hub.
-    pub(crate) fn new(transfer: [u8; 32], legs: Vec<(Id, Box<dyn Leg>)>, keep: Box<dyn Keep>, pairs: &[(Id, bool)]) -> Box<Self> {
+    pub(crate) fn new(transfer: [u8; 32], legs: Vec<(Id, Box<dyn Leg>)>, keep: Box<dyn Keep>, pairs: &[(Id, bool)], bounded: bool) -> Box<Self> {
         let legs = legs.into_iter().map(|(member, leg)| Staged { member, leg, ready: None, sent: false, installed: None, installed_sent: false, early: [None, None] }).collect();
         let pairs = pairs.iter().map(|&(member, relayed)| Pair { member, relayed, began: false, pending: None }).collect();
-        Box::new(Self { transfer, legs, keep, pairs, reported: false, retired: false, committed: false })
+        Box::new(Self { transfer, legs, keep, pairs, reported: false, retired: false, committed: false, bounded })
     }
 
     pub(crate) fn transfer(&self) -> [u8; 32] { self.transfer }
 
+    /// Whether this stage may start at all: only where the adapter defines the boundary.
+    pub(crate) fn bounded(&self) -> bool { self.bounded }
+
     /// Start on the first carrier turn in either direction. A reliable offer may
-    /// arrive before our first send. No leg sends anything on a partial start.
+    /// arrive before our first send. No leg sends anything on a partial start. The one
+    /// place a drain begins: never without a defined boundary (Ruling 751), so until the
+    /// adapter has one no pair is paused.
     pub(crate) fn start(&mut self, links: &mut [Link]) -> bool {
-        if self.retired { return false; }
+        if self.retired || !self.bounded { return false; }
         for pair in &mut self.pairs {
             if pair.began { continue; }
             if !session(links, &pair.member).is_some_and(|live| self.keep.begin(live)) {
