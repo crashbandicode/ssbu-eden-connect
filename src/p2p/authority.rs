@@ -140,6 +140,18 @@ impl Elector {
     /// The key itself, for the adapter's sealed registration with the host.
     pub(crate) fn voter(&self) -> &Voter { &self.voter }
 
+    /// The key, for the adapter's background certification (Ruling 754): it installs each
+    /// change of the electorate it certifies into this voter itself.
+    pub(crate) fn voter_mut(&mut self) -> &mut Voter { &mut self.voter }
+
+    /// The electorate the adapter certified for this voter last: the cohort from here, as
+    /// if this member had installed it itself. Only a roster the adapter gave back for this
+    /// voter is put here; a roster that is not this voter's own changes nothing later, since
+    /// every vote and install checks the voter's own installed digest.
+    pub(crate) fn adopt(&mut self, certified: AuthorityRoster) {
+        (self.cohort, self.asked) = (Some(certified), None);
+    }
+
     /// What the other members know this one's vote by.
     pub(crate) fn identity(&self) -> VoterIdentity { self.voter.identity() }
 

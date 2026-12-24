@@ -17,6 +17,7 @@ use eden_mainline_adapter::secure::{
     member_control::{Introduction, MemberControl, MemberSide, Roster, RosterAddresses, CONTROL_OVERHEAD, PAIR_CANDIDATES_MAX},
     pair_session::{PairPacket, PairSession, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     authority::{AuthorityRoster, Lease, RosterTransition, Voter, VoterIdentity},
+    certification::CertificationMember,
     planned_handover::{Manifest, PlannedHandover, Preparation, Retirement, PREPARATION_BYTES, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES},
     reachability::{Collection, Reachability},
     pair_handover::RetainedPairs,
@@ -106,6 +107,36 @@ pub(crate) trait Chair {
     /// `retire_planned_ready`, which checks the exact authenticated Installed set itself.
     /// The same receipt again on a later call.
     fn retire(&mut self, plan: &PlannedHandover<'_>, voter: &Voter, now: u64, installed: &dyn Installed) -> Option<[u8; RETIREMENT_BYTES]>;
+
+    // Background certification of the live electorate (Ruling 754): the adapter's
+    // `certification_genesis_room`, `enable_certification`, `poll_certification`,
+    // `send_certification`, `receive_certification`, `current_certification` and
+    // `certified_predecessor`. Nothing here waits; a room without it answers none.
+
+    /// The room id for the creator's genesis electorate, before any reservation.
+    fn genesis(&self) -> Option<[u8; 16]> { None }
+    /// Certification starts on `certified`: the genesis electorate or a successor's exact
+    /// restored cohort.
+    fn enable_certification(&mut self, _voter: &mut Voter, _certified: AuthorityRoster) -> bool { false }
+    /// The chair's own share of a pass: ballots collected, a certificate installed.
+    fn poll_certification(&mut self, _voter: &mut Voter, _now: u64) -> bool { false }
+    /// At most one sealed certification frame for the member of `control`, given to
+    /// `submit` (the bounded reliable queue). The adapter commits it only when queued.
+    fn send_certification(&mut self, _control: &mut MemberControl, _now: u64, _submit: &mut dyn FnMut(&[u8]) -> bool) -> bool { false }
+    /// A frame the member of `control` sent: its vote or its install acknowledgement.
+    fn receive_certification(&mut self, _control: &mut MemberControl, _now: u64, _frame: &[u8]) -> bool { false }
+    /// The certified electorate when it is the live one; None while a change is open.
+    fn current_certification(&self) -> Option<AuthorityRoster> { None }
+    /// The electorate certified last, even while the live roster is ahead of it.
+    fn certified_predecessor(&self) -> Option<AuthorityRoster> { None }
+}
+
+/// What one certification pass sent, for the log and the traffic rows.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Certifying {
+    pub(crate) frames: u32,
+    pub(crate) bytes: u32,
+    pub(crate) installed: bool,
 }
 
 /// Where a hand-over is.
@@ -443,6 +474,77 @@ impl Hub {
         }
     }
 
+    /// A new room by code, before its first reservation: the creator's identity and vote
+    /// are drawn here, and the adapter certifies the creator alone as generation one of
+    /// the room's electorate (Ruling 754). From here every change of the live roster is
+    /// certified in the background. False leaves the room as it was without it.
+    #[inline(never)]
+    pub(crate) fn certify_genesis(&mut self, driver: &mut dyn Chair, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
+        if self.creator.is_some() || self.chair.is_some() { return false; }
+        let Some(room) = driver.genesis() else { return false };
+        let mut creator = [0; MEMBER_ID];
+        if !entropy(&mut creator) { return false; }
+        let Some(mut chair) = Elector::new(room, creator, entropy) else { return false };
+        let Some(genesis) = AuthorityRoster::new(room, 1, &[chair.identity()]) else { return false };
+        let Some(copy) = copy_of(&genesis) else { return false };
+        if !driver.enable_certification(chair.voter_mut(), copy) { return false; }
+        chair.adopt(genesis);
+        (self.creator, self.chair) = (Some(creator), Some(chair));
+        true
+    }
+
+    /// A room handed over to this host, right after the adapter activated it: the exact
+    /// cohort the members that stayed certified goes on being certified from here.
+    #[inline(never)]
+    pub(crate) fn certify_successor(&mut self, driver: &mut dyn Chair) -> bool {
+        let Some(chair) = self.chair.as_deref_mut() else { return false };
+        let Some(copy) = chair.cohort().and_then(copy_of) else { return false };
+        driver.enable_certification(chair.voter_mut(), copy)
+    }
+
+    /// One certification pass after the room server's turn and the roster: the chair's
+    /// own share, then at most one frame per member on its own control, queued by `send`
+    /// like any sealed control message (a member it cannot be queued for is sent away, as
+    /// the control numbers what it seals). Nothing while a hand-over runs.
+    #[inline(never)]
+    pub(crate) fn certification_pass(&mut self, now: u64, driver: &mut dyn Chair, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> Certifying {
+        let mut done = Certifying::default();
+        if self.transfer.is_some() { return done; }
+        let Some(chair) = self.chair.as_deref_mut() else { return done };
+        done.installed = driver.poll_certification(chair.voter_mut(), now);
+        // The chair's vote follows what the adapter certified for it: a later hand-over
+        // starts from that electorate (Ruling 737/754).
+        if let Some(certified) = driver.certified_predecessor() {
+            if !chair.cohort().is_some_and(|cohort| same(cohort, &certified)) { chair.adopt(certified); }
+        }
+        let mut message = vec![0; 1 + AUTHORITY_FRAME];
+        for seat in self.seats.iter_mut().filter(|seat| !seat.retired && !seat.away) {
+            let Seat { control, member, retired, .. } = seat;
+            driver.send_certification(control, now, &mut |frame| {
+                let Some(out) = message.get_mut(..1 + frame.len()) else { return false };
+                out[0] = CONTROL_MESSAGE;
+                out[1..].copy_from_slice(frame);
+                let queued = send(member, Some(out));
+                *retired |= !queued;
+                if queued {
+                    done.frames += 1;
+                    done.bytes += out.len() as u32;
+                }
+                queued
+            });
+        }
+        done
+    }
+
+    /// A certification frame a member sent on its own control: its vote or its install
+    /// acknowledgement. False leaves the frame whole for `heard`.
+    #[inline(never)]
+    pub(crate) fn certification(&mut self, member: &Id, frame: &[u8], now: u64, driver: &mut dyn Chair) -> bool {
+        if self.transfer.is_some() { return false; }
+        let Some(seat) = self.seats.iter_mut().find(|seat| seat.member == *member && !seat.retired) else { return false };
+        driver.receive_certification(&mut seat.control, now, frame)
+    }
+
     /// How many of the seated members have registered a voting key.
     pub(crate) fn enrolled(&self) -> usize {
         self.seats.iter().filter(|seat| seat.voter.is_some()).count()
@@ -506,6 +608,13 @@ impl Hub {
         }
         let grant = self.seats[0].control.grant();
         let Some(mut chair) = self.chair.take().or_else(|| Elector::new(grant.room, creator, entropy)) else { return false };
+        // Under background certification (Ruling 754) the attempt takes the adapter's
+        // certified electorate: the live one when certified, so no joint change is needed;
+        // else the one certified last, and the joint change below (or majority_lost) as
+        // before.
+        if let Some(certified) = driver.current_certification().or_else(|| driver.certified_predecessor()) {
+            if !chair.cohort().is_some_and(|cohort| same(cohort, &certified)) { chair.adopt(certified); }
+        }
         let mut voters = [chair.identity(); 8];
         for (slot, seat) in voters[1..].iter_mut().zip(&self.seats) {
             if let Some(voter) = seat.voter { *slot = voter; }
@@ -1071,6 +1180,9 @@ pub(crate) struct Pairs {
     links: Vec<Link>,
     /// This guest's vote in the room, made at the first roster.
     elector: Option<Box<Elector>>,
+    /// This guest's part in the host's background certification (Ruling 754): the one
+    /// exact draft it holds, kept apart from any planned attempt.
+    certification: Box<CertificationMember>,
     /// What this guest sealed for the host and the host's queue has yet to take, in the
     /// order sealed: the host takes nothing that comes after a gap.
     outbox: VecDeque<Box<[u8]>>,
@@ -1306,7 +1418,7 @@ pub(crate) enum Role {
 }
 
 /// The same cohort again: the adapter's roster is not Clone.
-fn copy_of(cohort: &AuthorityRoster) -> Option<AuthorityRoster> {
+pub(crate) fn copy_of(cohort: &AuthorityRoster) -> Option<AuthorityRoster> {
     let (room, generation) = cohort.scope();
     let mut voters = [cohort.voters().next()?; 8];
     let mut count = 0;
@@ -1323,7 +1435,7 @@ fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
 
 impl Pairs {
     pub(crate) fn new(control: Box<MemberControl>) -> Self {
-        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None }
+        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None }
     }
 
     /// For the room socket's gate.
@@ -1404,6 +1516,10 @@ impl Pairs {
             (self.state, self.snapshot) = (Some(Box::new(state)), true);
             return Ok(());
         }
+        if self.background_certification(frame, now) {
+            self.post(send);
+            return Ok(());
+        }
         if self.succession.is_some() || self.elector.is_some() {
             let mut plain = vec![0; MESSAGE_MAX];
             if let Some(n) = self.control.open_authority_message(frame, &mut plain) {
@@ -1427,6 +1543,26 @@ impl Pairs {
         }
         self.watch();
         Ok(())
+    }
+
+    /// A frame of the host's background certification (Ruling 754): the prior cohort, a
+    /// proposal or a certificate. This guest's answer, if it gives one, goes into its
+    /// outbox for the host. False leaves the frame whole for the other readers: a frame of
+    /// another kind spends no receive sequence here.
+    #[inline(never)]
+    fn background_certification(&mut self, frame: &[u8], now: u64) -> bool {
+        let Some(elector) = self.elector.as_deref_mut() else { return false };
+        let mut scratch = vec![0; AUTHORITY_FRAME];
+        if !self.control.receive_certification(&mut self.certification, elector.voter_mut(), false, now, frame, &mut scratch) {
+            return false;
+        }
+        let (mut out, mut plain) = (vec![0; AUTHORITY_FRAME], vec![0; AUTHORITY_FRAME]);
+        let outbox = &mut self.outbox;
+        self.control.send_certification(&mut self.certification, &mut out, &mut plain, &mut scratch, |sealed| {
+            outbox.push_back(sealed.into());
+            true
+        });
+        true
     }
 
     /// The cohort of a planned attempt, as the creator's roster for it named it: a new

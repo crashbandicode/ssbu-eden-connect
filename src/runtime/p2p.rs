@@ -524,7 +524,34 @@ impl Chair for Leaving<'_> {
         let installed = installed.as_any().downcast_ref::<InstalledSurvivors>()?;
         self.room.retire_planned_ready(plan, voter, now, installed).map(|retired| *retired.as_bytes())
     }
+
+    fn genesis(&self) -> Option<[u8; 16]> { self.room.certification_genesis_room() }
+
+    fn enable_certification(&mut self, voter: &mut Voter, certified: AuthorityRoster) -> bool {
+        self.room.enable_certification(voter, certified)
+    }
+
+    fn poll_certification(&mut self, voter: &mut Voter, now: u64) -> bool { self.room.poll_certification(voter, now) }
+
+    // Out of line: the frame buffers are on the heap, never on the room worker's frame.
+    #[inline(never)]
+    fn send_certification(&mut self, control: &mut MemberControl, now: u64, submit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+        let frame = crate::p2p::authority::MESSAGE_MAX + eden_mainline_adapter::secure::member_control::CONTROL_OVERHEAD;
+        let (mut output, mut plain, mut scratch) = (vec![0; frame], vec![0; frame], vec![0; frame]);
+        self.room.send_certification(control, None, now, &mut output, &mut plain, &mut scratch, |sealed| submit(sealed))
+    }
+
+    #[inline(never)]
+    fn receive_certification(&mut self, control: &mut MemberControl, now: u64, frame: &[u8]) -> bool {
+        let mut scratch = vec![0; crate::p2p::authority::MESSAGE_MAX + eden_mainline_adapter::secure::member_control::CONTROL_OVERHEAD];
+        self.room.receive_certification(control, None, now, frame, &mut scratch)
+    }
+
+    fn current_certification(&self) -> Option<AuthorityRoster> { self.room.current_certification().and_then(crate::p2p::pairs::copy_of) }
+
+    fn certified_predecessor(&self) -> Option<AuthorityRoster> { self.room.certified_predecessor().and_then(crate::p2p::pairs::copy_of) }
 }
+
 
 // The adapter's own routing calls, behind the seam the host tests fake.
 impl RoutingAdapter for SecureRendezvous {
@@ -742,6 +769,9 @@ impl Attempt {
         // positive observation of this console's own waiting visit (the stage 1 permit).
         if !room.activate_planned(manifest, &installed, now) { return Err("activate"); }
         hub.activated();
+        // The exact cohort the members that stayed certified goes on being certified.
+        let certified = hub.certify_successor(&mut Leaving { room: &mut *room, utc_ms });
+        event(&format!("p2p certification start=successor enabled={}", u8::from(certified)));
         let paused = None;
         ingress.clear();
         let mut showing = Showing::default();
@@ -1038,7 +1068,28 @@ impl Attempt {
         };
         self.room = Some(room.map_err(|error| end_of(&error))?);
         self.marks = Marks::since(self.accepted, origin);
+        if self.host { self.certify_genesis(); }
         Ok(())
+    }
+
+    /// Before the room's first reservation: the creator alone is certified as the room's
+    /// first electorate, and every later change of it in the background (Ruling 754). A
+    /// room where that cannot start serves as before; its hand-over falls back on the
+    /// joint change, or is declined as majority_lost.
+    #[inline(never)]
+    fn certify_genesis(&mut self) {
+        let Some(room) = self.room.as_mut() else { return };
+        let enabled = self.hub.certify_genesis(&mut Leaving { room: &mut **room, utc_ms: 0 }, &mut |bytes| entropy(bytes).is_ok());
+        event(&format!("p2p certification start=genesis enabled={}", u8::from(enabled)));
+    }
+
+    /// After the room server's turn and the roster: one background certification pass.
+    #[inline(never)]
+    pub(super) fn certify(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) {
+        if !self.host || self.stopped || self.leaving.is_some() || self.hub.restored() { return; }
+        let Some(room) = self.room.as_mut() else { return };
+        let done = self.hub.certification_pass(now_ms(), &mut Leaving { room: &mut **room, utc_ms: 0 }, send);
+        if done.installed { event("p2p certification installed=1"); }
     }
 
     /// Feed each result into the live traversals before resolving the next name. No stale
@@ -1457,6 +1508,10 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
     }
 
     fn heard(&mut self, member: &[u8; MEMBER_ID], frame: &[u8]) {
+        // A certification frame first: any other frame is left whole for the hub.
+        if let Some(room) = self.room.as_mut() {
+            if self.hub.certification(member, frame, now_ms(), &mut Leaving { room: &mut **room, utc_ms: 0 }) { return; }
+        }
         self.hub.heard(member, frame);
     }
 
