@@ -236,13 +236,13 @@ pub(crate) struct Hub {
     /// registered for planned transfers only), or this host's own vote from when it was a
     /// member, for a room handed over to it. Its cohort is the electorate certified last; a
     /// later attempt over a changed live cohort moves it by a joint change (Ruling 737),
-    /// unless more than half of it is gone.
+    /// unless at most half of it remains.
     chair: Option<Box<Elector>>,
     /// Where the last cancelled hand-over stood, for the log. A later attempt may begin.
     cancelled: Option<&'static str>,
     /// Why the last call to begin a hand-over began nothing although every member was
-    /// ready, for the log; and how many times a strict majority of the chair's certified
-    /// electorate had gone (Ruling 738 item 2: declined before anything, the room serves on).
+    /// ready, for the log; and how many times the chair's certified
+    /// electorate lacked a majority (Ruling 738 item 2: declined before anything, the room serves on).
     declined: Option<&'static str>,
     majority_lost: u32,
     /// A room that was handed over to this host: what the note of a member that follows
@@ -261,7 +261,7 @@ impl Hub {
     }
 
     /// Why the last hand-over that the members were ready for began nothing, and how many
-    /// were declined because a strict majority of the certified electorate had gone.
+    /// were declined because the certified electorate lacked a majority.
     pub(crate) fn declined(&self) -> (Option<&'static str>, u32) { (self.declined, self.majority_lost) }
 
     /// The host's side of a room that was handed over to this console, a guest of it until
@@ -510,8 +510,8 @@ impl Hub {
         // a joint change before anything else.
         let joint = match chair.cohort() {
             Some(certified) if !same(certified, &cohort) => {
-                // Both majorities are needed. When more than half of the certified electorate
-                // is gone, its half cannot be had: declined before anything is frozen, counted,
+                // Both majorities are needed. When at most half of the certified electorate
+                // remains, its majority cannot be had: declined before anything is frozen, counted,
                 // and the room serves on (Ruling 738 item 2; no exception is built).
                 let kept = certified.voters().filter(|voter| voters[..count].contains(voter)).count();
                 if kept * 2 <= certified.voters().count() {
@@ -769,6 +769,9 @@ impl Hub {
         let Some(change) = joint.as_mut() else { return true };
         let mut message = vec![0; MESSAGE_MAX];
         if !*joint_voted {
+            // A vote binds the chair to this exact change until it installs. Keep it free
+            // to retry if a newcomer leaves before the other votes arrive.
+            if !change.ready_for_chair(chair) { return true; }
             if let Some(n) = chair.change(change.next(), now, &mut message) {
                 let own = chair.identity().member;
                 *joint_voted = change.vote(chair, &own, &message[..n]);
@@ -779,7 +782,11 @@ impl Hub {
         let Some(next) = copy_of(change.next()) else { return false };
         if !chair.install(next, &message[..old], &new[..fresh]) { return false; }
         *joint = None;
-        Self::say(seats, &message[..old], send) && Self::say(seats, &new[..fresh], send)
+        // The chair already installed the certificate. A failed queue retires that seat,
+        // but every other seat must get both halves even when the transfer cancels.
+        let sent_old = Self::say(seats, &message[..old], send);
+        let sent_new = Self::say(seats, &new[..fresh], send);
+        sent_old && sent_new
     }
 
     /// One sealed message for one member. A member the host cannot seal for, or whose
@@ -3164,6 +3171,58 @@ mod tests {
         assert_eq!(room.electorate().len(), 3);
         for member in &room.members { assert_eq!(member.pairs.elector.as_ref().unwrap().members().count(), 3); }
         room
+    }
+
+    #[test]
+    fn a_full_queue_for_one_member_does_not_strand_another_with_half_a_certificate() {
+        let mut first = Room::planned(1);
+        let chair = first.handed_to_first(&mut Driver::default());
+        let mut room = first.next(0, chair, 2);
+        let (kept, gone) = (room.members[0].id, room.members[1].id);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        assert_eq!(room.step(&mut driver, &[]), Some(Handover::Running));
+
+        // One queue rejects the first half after the chair has committed. That member
+        // leaves. The other still needs both halves before the next change can succeed.
+        let mut messages = Vec::new();
+        let mut failures = 0;
+        let result = room.hub.transfer(room.now, &mut driver, &mut |to, message| {
+            if *to == gone { failures += 1; return false; }
+            assert_eq!(*to, kept);
+            messages.push((*to, message.unwrap().to_vec()));
+            true
+        });
+        assert_eq!(result, Some(Handover::Cancelled));
+        assert_eq!(failures, 1);
+        assert_eq!(driver.signed, 0);
+        room.told(messages);
+        let member = &room.members[0].pairs;
+        assert!(member.joint.is_none());
+        assert!(same(room.hub.chair.as_ref().unwrap().cohort().unwrap(), member.elector.as_ref().unwrap().cohort().unwrap()));
+        room.leave(1);
+        let chair = room.handed_to_first(&mut driver);
+        assert_eq!(chair.members().collect::<Vec<_>>(), [kept]);
+    }
+
+    #[test]
+    fn a_joiner_leaving_before_its_vote_does_not_pin_the_chair_to_the_lost_roster() {
+        let mut first = Room::planned(1);
+        let chair = first.handed_to_first(&mut Driver::default());
+        let mut room = first.next(0, chair, 1);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        // The chair has run but has not received the newcomer's vote. That member
+        // leaves and the chair keeps serving under its original electorate.
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Running));
+        room.leave(0);
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Cancelled));
+        assert_eq!(room.electorate(), [room.hub.creator.unwrap()]);
+        assert_eq!(room.join(9).rosters, 1);
+        room.settle();
+        room.members[0].pairs.witness = Box::new(Checks);
+        let chair = room.handed_to_first(&mut driver);
+        assert_eq!(chair.members().collect::<Vec<_>>(), [room.members[0].id]);
     }
 
     #[test]

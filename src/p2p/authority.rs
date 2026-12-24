@@ -331,6 +331,12 @@ impl Change {
 
     pub(crate) fn next(&self) -> &AuthorityRoster { &self.next }
 
+    /// The chair belongs to both cohorts. Only ask for its binding vote when adding it
+    /// could complete both majorities. The adapter still verifies every certificate.
+    pub(crate) fn ready_for_chair(&self, chair: &Elector) -> bool {
+        self.old.len() >= chair.members().count() / 2 && self.new.len() >= self.next.voters().count() / 2
+    }
+
     /// A vote (kind 5) that `from` sent, or the chair's own. Whether it is a new vote of
     /// its sender for this change.
     pub(crate) fn vote(&mut self, chair: &Elector, from: &Id, message: &[u8]) -> bool {
