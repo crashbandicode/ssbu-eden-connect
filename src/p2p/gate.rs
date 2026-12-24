@@ -84,6 +84,10 @@ impl Default for Budget {
 }
 
 impl Budget {
+    /// Discovery already had this pass. ENet may send its connect now, but the next
+    /// read belongs to the next worker pass, even if discovery used fewer than 32.
+    pub fn handed_off() -> Self { Self { left: 0, spent: true } }
+
     /// Starts the next pass.
     pub fn refill(&mut self) { *self = Self::default(); }
 
@@ -193,6 +197,16 @@ mod tests {
         // A socket error is the caller's.
         let failed = drain::<u8>(&mut budget, || Err(io::ErrorKind::NotConnected.into()));
         assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[test]
+    fn handoff_never_grants_a_second_read_budget_in_the_same_pass() {
+        let mut budget = Budget::handed_off();
+        assert_eq!(drain::<u8>(&mut budget, || panic!("read on handoff")).unwrap(), None);
+        assert!(budget.spent());
+        budget.refill();
+        assert_eq!(drain(&mut budget, || Ok(Some(Read::Deliver(1)))).unwrap(), Some(1));
+        assert!(!budget.spent());
     }
 
     #[test]

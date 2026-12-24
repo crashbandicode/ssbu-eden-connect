@@ -562,7 +562,7 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
             let p2p::Connected { peer, seat } = *done;
             match session {
                 Some(_) => (),
-                None => match Client::by_code(Udp(socket, visit, None, None, p2p::Gate::host(peer), Default::default()), peer, nick, Box::new(move |challenge, join| seat.attach_proof(challenge, join))) {
+                None => match Client::by_code(Udp(socket, visit, None, None, p2p::Gate::host(peer), crate::p2p::gate::Budget::handed_off()), peer, nick, Box::new(move |challenge, join| seat.attach_proof(challenge, join))) {
                     Ok(mut guest) => { guest.profile = Profile::Eden; *session = Some(Session::Guest(guest, peer)); }
                     Err(reason) => {
                         crate::p2p::state::P2P.ended(crate::p2p::state::End::Socket);
@@ -766,6 +766,13 @@ extern "C" fn worker(_: *mut libc::c_void) {
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt,&mut routing);
         }
         editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host,&mut attempt,&mut routing));
+        // Refill only a socket already owned by ENet at the start of the pass.
+        // A guest handing off below has already given the adapter this pass's reads.
+        match &mut session {
+            Some(Session::Guest(client, _)) => client.socket_mut().5.refill(),
+            Some(Session::Host(server, _)) => server.socket_mut().5.refill(),
+            _ => (),
+        }
         // A room by code: the search runs on this worker until it ends or hands the socket on.
         let p2p_failure = search_room(&mut attempt, &mut session, &nick, &mut bootstrap, &mut routing, &mut keys);
         flush_socket_errors();
@@ -848,7 +855,6 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     }
                 }
                 Session::Guest(client,_)=>{
-                    client.socket_mut().5.refill();
                     client.tick_room(normal_io, receive);
                     let ending = match client.state { State::End(reason) => Some(reason), _ => None };
                     let permitted = local_scene::MODE.permits(Some(client.socket_mut().1));
@@ -856,7 +862,6 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     if crate::closing::guest_visit_ended(ending, permitted, CONTROL_FAILED.load(Relaxed)) { continue; }
                 }
                 Session::Host(server,_)=>if let Err(error) = {
-                    server.socket_mut().5.refill();
                     // The seats of a room by code are its search's; any other room has none.
                     let mut none = ();
                     let seats: &mut dyn crate::server::Seats<SocketAddrV4> = match attempt.as_deref_mut() { Some(search) => search, None => &mut none };
