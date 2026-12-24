@@ -659,6 +659,10 @@ impl Host {
         self.seats.is_some()
     }
 
+    pub(super) fn roster_generation(&self) -> Option<u64> {
+        self.persistent().then_some(self.roster_generation)
+    }
+
     pub fn seat_live(&mut self, seat: SeatId, now: u64) -> bool {
         self.tick(now);
         self.seats.as_ref().is_some_and(|seats| seats.contains(seat))

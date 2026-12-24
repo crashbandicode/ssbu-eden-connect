@@ -671,6 +671,11 @@ impl SecureRendezvous {
         self.guest_full
     }
 
+    /// Current committed roster generation for a persistent host.
+    pub fn roster_generation(&self) -> Option<u64> {
+        self.host.as_ref()?.roster_generation()
+    }
+
     pub fn next_attachment(&mut self) -> Option<super::Attachment> {
         self.host.as_mut()?.next_attachment()
     }

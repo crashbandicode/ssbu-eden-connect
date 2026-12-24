@@ -235,6 +235,10 @@ typedef struct {
     uint8_t coordinator[16], members[8][16];
 } eden_room_m2_roster_info;
 typedef struct {
+    uint64_t generation;
+    uint8_t addrs[8][4]; /* IPv4 octets in roster order; empty slots zero. */
+} eden_room_m2_roster_addresses;
+typedef struct {
     uint8_t room[16], pair[16];
     uint64_t coordinator_generation, roster_generation;
     uint8_t members[2][16];
@@ -251,6 +255,13 @@ uint32_t eden_room_m2_take_control(eden_room_v3_handle*, uint64_t seat, uint64_t
 void eden_room_m2_control_stop(eden_room_m2_control*);
 size_t eden_room_m2_seal_roster(eden_room_m2_control*, const eden_room_m2_roster_info*, uint8_t*, size_t);
 uint32_t eden_room_m2_open_roster(eden_room_m2_control*, const uint8_t*, size_t, eden_room_m2_roster_info*);
+#define EDEN_ROOM_M2_ROSTER_ADDRESSES_LEN 72
+/* Use the committed room server addresses in the same sorted order as the roster. */
+uint32_t eden_room_m2_roster_generation(eden_room_v3_handle*, uint64_t* generation);
+size_t eden_room_m2_seal_addresses(eden_room_m2_control*, const eden_room_m2_roster_addresses*,
+    uint8_t*, size_t);
+uint32_t eden_room_m2_open_addresses(eden_room_m2_control*, const uint8_t*, size_t,
+    eden_room_m2_roster_addresses*);
 size_t eden_room_m2_seal_intro(eden_room_m2_control*, const eden_room_m2_intro_info*,
     const uint8_t secret[32], uint8_t*, size_t);
 uint32_t eden_room_m2_open_intro(eden_room_m2_control*, const uint8_t*, size_t, uint64_t now_ms,
@@ -278,12 +289,13 @@ uint32_t eden_room_m2_seal_data(eden_room_m2_pair*, const uint8_t*, size_t,
 #define EDEN_ROOM_M2_RELAY_REQUIRED UINT32_C(7)
 #define EDEN_ROOM_M2_DELIVERY_ACK_LEN 56
 uint32_t eden_room_m2_delivery_ack(eden_room_m2_pair*, uint8_t out[EDEN_ROOM_M2_DELIVERY_ACK_LEN],
-    eden_room_m2_pair_result*);
+    eden_room_m2_result*);
 uint32_t eden_room_m2_awaiting_delivery(const eden_room_m2_pair*);
 uint32_t eden_room_m2_relay_peek(const eden_room_m2_pair*, uint8_t*, size_t,
-    eden_room_m2_pair_result*);
+    eden_room_m2_result*);
 uint32_t eden_room_m2_relay_queued(eden_room_m2_pair*, uint64_t sequence);
 /* Open kind 5 is a received delivery acknowledgement, with zero data bytes. */
+/* On result.kind == 5, first_sequence carries the cumulative delivery watermark. */
 uint32_t eden_room_m2_open_packet(eden_room_m2_pair*, const eden_dht_endpoint* direct, const uint8_t*,
     size_t, uint8_t*, size_t, eden_room_m2_result*);
 

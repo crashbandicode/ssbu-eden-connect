@@ -1,13 +1,15 @@
 //! C bridge for the stage-two room worker.
 
-use std::{ffi::c_void, ptr, slice};
+use std::{ffi::c_void, net::Ipv4Addr, ptr, slice};
 use zeroize::Zeroizing;
 
 use super::{call, Endpoint, INVALID, NO_RESULT, OK};
 
 const RELAY_REQUIRED: u32 = 7;
 use crate::secure::{
-    member_control::{Introduction, MemberControl, Roster},
+    member_control::{
+        Introduction, MemberControl, Roster, RosterAddresses, ROSTER_ADDRESSES_FRAME_LEN,
+    },
     pair_session::{PairPacket, PairSession, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     pairs::{Cutover, PairIdentity, Transport, PROBE_LEN},
     SeatId,
@@ -39,6 +41,12 @@ impl From<Roster> for RosterInfo {
             members,
         }
     }
+}
+
+#[repr(C)]
+pub struct RosterAddressesInfo {
+    generation: u64,
+    addrs: [[u8; 4]; 8],
 }
 
 #[repr(C)]
@@ -161,6 +169,72 @@ pub unsafe extern "C" fn eden_room_m2_open_roster(
     };
     unsafe {
         out.write(roster.into());
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_roster_generation(
+    pointer: *mut c_void, out: *mut u64,
+) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    call(pointer, |handle| {
+        let Some(generation) = handle.room.as_ref().and_then(|room| room.roster_generation())
+        else {
+            return NO_RESULT;
+        };
+        unsafe { out.write(generation) };
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_seal_addresses(
+    pointer: *mut MemberControl,
+    map: *const RosterAddressesInfo,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    if out.is_null() || capacity < ROSTER_ADDRESSES_FRAME_LEN {
+        return 0;
+    }
+    let (Some(control), Some(map)) = (unsafe { (pointer.as_mut(), map.as_ref()) }) else {
+        return 0;
+    };
+    let addresses = RosterAddresses {
+        generation: map.generation,
+        addresses: map.addrs.map(Ipv4Addr::from),
+    };
+    control
+        .seal_addresses(addresses, unsafe {
+            slice::from_raw_parts_mut(out, ROSTER_ADDRESSES_FRAME_LEN)
+        })
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_open_addresses(
+    pointer: *mut MemberControl,
+    input: *const u8,
+    len: usize,
+    out: *mut RosterAddressesInfo,
+) -> u32 {
+    if input.is_null() || out.is_null() || len != ROSTER_ADDRESSES_FRAME_LEN {
+        return INVALID;
+    }
+    let Some(control) = (unsafe { pointer.as_mut() }) else {
+        return INVALID;
+    };
+    let Some(map) = control.open_addresses(unsafe { slice::from_raw_parts(input, len) }) else {
+        return NO_RESULT;
+    };
+    unsafe {
+        out.write(RosterAddressesInfo {
+            generation: map.generation,
+            addrs: map.addresses.map(|address| address.octets()),
+        });
     }
     OK
 }
@@ -496,7 +570,7 @@ pub unsafe extern "C" fn eden_room_m2_open_packet(
         PairPacket::AcceptedOffer(offer) => (2, 0, offer.first_sequence, offer.incarnation),
         PairPacket::DirectActive => (3, 0, 0, 0),
         PairPacket::Fallback => (4, 0, 0, 0),
-        PairPacket::DeliveryAcknowledged => (5, 0, 0, 0),
+        PairPacket::DeliveryAcknowledged(delivered) => (5, 0, delivered, 0),
     };
     unsafe {
         result.write(PairResult {

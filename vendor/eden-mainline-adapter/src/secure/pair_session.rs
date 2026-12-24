@@ -37,7 +37,7 @@ pub enum PairPacket {
     AcceptedOffer(Cutover),
     DirectActive,
     Fallback,
-    DeliveryAcknowledged,
+    DeliveryAcknowledged(u64),
 }
 
 /// One instance per negotiated pair. Both members keep the hub connection
@@ -292,11 +292,12 @@ impl PairSession {
             }
             let mut plaintext = [0; ACK_BYTES];
             open(&self.ack.rx, sequence, header, body, tag, &mut plaintext)?;
-            if !self.delivery.acknowledge(u64::from_be_bytes(plaintext)) {
+            let delivered = u64::from_be_bytes(plaintext);
+            if !self.delivery.acknowledge(delivered) {
                 return None;
             }
             self.ack_seen = sequence;
-            return Some(PairPacket::DeliveryAcknowledged);
+            return Some(PairPacket::DeliveryAcknowledged(delivered));
         }
         if from != Transport::Hub || sequence <= self.control_seen || len != SWITCH_BYTES {
             return None;
@@ -494,7 +495,7 @@ mod tests {
         invalid_ack[HEADER] ^= 1;
         assert!(a.open(Transport::Direct(b_actual), &invalid_ack[..ack_size], &mut plain).is_none());
         assert_eq!(a.open(Transport::Direct(b_actual), &ack[..ack_size], &mut plain),
-            Some(PairPacket::DeliveryAcknowledged));
+            Some(PairPacket::DeliveryAcknowledged(1)));
         assert!(!a.awaiting_delivery());
 
         assert!(a.fallback(&mut []).is_none());
@@ -525,7 +526,7 @@ mod tests {
         let (path, ack_size) = b.delivery_ack(&mut ack).unwrap();
         assert_eq!(path, Transport::Hub);
         assert_eq!(a.open(Transport::Hub, &ack[..ack_size], &mut plain),
-            Some(PairPacket::DeliveryAcknowledged));
+            Some(PairPacket::DeliveryAcknowledged(3)));
         assert!(!a.awaiting_delivery());
         assert!(b.open(Transport::Hub, &changed[..len2], &mut plain).is_none());
         assert!(a.receive_probe(b_actual, &confirmed, 7).is_none());

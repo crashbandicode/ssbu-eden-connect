@@ -71,7 +71,21 @@ static int persistent_host_abi(void) {
     REQUIRE(eden_room_m2_take_control(host, 0, 1, &empty, &info) == EDEN_ROOM_V3_NO_RESULT);
     REQUIRE(empty == NULL);
     eden_room_m2_control_stop(empty);
+    uint64_t generation = UINT64_MAX;
+    REQUIRE(eden_room_m2_roster_generation(host, &generation) == 0);
+    REQUIRE(generation == 0);
+    eden_room_m2_roster_addresses addrs = {0};
+    uint8_t map[EDEN_ROOM_M2_ROSTER_ADDRESSES_LEN] = {0};
+    REQUIRE(eden_room_m2_seal_addresses(NULL, &addrs, map, sizeof(map)) == 0);
+    REQUIRE(eden_room_m2_open_addresses(NULL, map, sizeof(map), &addrs) == 1);
     REQUIRE(EDEN_ROOM_M2_PAIR_OVERHEAD == 48);
+    REQUIRE(EDEN_ROOM_M2_DELIVERY_ACK_LEN == 56 && EDEN_ROOM_M2_RELAY_REQUIRED == 7);
+    eden_room_m2_result pair_result = {0};
+    uint8_t ack[EDEN_ROOM_M2_DELIVERY_ACK_LEN] = {0};
+    REQUIRE(eden_room_m2_awaiting_delivery(NULL) == 0);
+    REQUIRE(eden_room_m2_delivery_ack(NULL, ack, &pair_result) == 1);
+    REQUIRE(eden_room_m2_relay_peek(NULL, ack, sizeof(ack), &pair_result) == 1);
+    REQUIRE(eden_room_m2_relay_queued(NULL, 1) == 1);
     REQUIRE(eden_room_v3_stop(&host) == 0 && host == NULL);
     return 0;
 }

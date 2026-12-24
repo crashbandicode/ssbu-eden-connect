@@ -19,6 +19,9 @@ const TAG_BYTES: usize = 16;
 const INTRO_BYTES: usize = 140;
 const INTRO_KIND: u8 = 1;
 const ROSTER_KIND: u8 = 2;
+const ADDRESSES_KIND: u8 = 4;
+const ADDRESSES_BYTES: usize = 8 + 8 * 4;
+pub const ROSTER_ADDRESSES_FRAME_LEN: usize = ADDRESSES_BYTES + CONTROL_OVERHEAD;
 const ROSTER_BYTES: usize = 8 + 16 + 8 * 16;
 pub(super) const MAX_LIFETIME_MS: u32 = 12_000;
 pub const CONTROL_OVERHEAD: usize = HEADER_BYTES + TAG_BYTES;
@@ -46,6 +49,7 @@ impl MemberSide {
 pub(super) struct ActiveMembers {
     generation: u64,
     coordinator: Option<[u8; 16]>,
+    addresses: Option<RosterAddresses>,
     guests: [Option<(SeatId, [u8; 16])>; 7],
 }
 
@@ -54,6 +58,7 @@ impl ActiveMembers {
         if let Some(slot) = self.guests.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some((seat, id));
             self.generation = generation;
+            self.addresses = None;
         }
     }
 
@@ -64,6 +69,7 @@ impl ActiveMembers {
             }
         }
         self.generation = generation;
+        self.addresses = None;
     }
 
     fn matches(&self, roster: Roster, seat: SeatId, member: [u8; 16]) -> bool {
@@ -90,6 +96,7 @@ pub struct MemberControl {
     send: Zeroizing<[u8; 32]>,
     receive: Zeroizing<[u8; 32]>,
     roster: Option<Roster>,
+    mapped: bool,
     introduced: [[u8; 16]; 7],
     generation: Option<Arc<()>>,
     // Ownership stays with the authenticated connection. A removed member
@@ -123,6 +130,7 @@ impl MemberControl {
             send,
             receive,
             roster: None,
+            mapped: false,
             introduced: [[0; 16]; 7],
             generation: None,
             peers: std::array::from_fn(|_| None),
@@ -152,6 +160,7 @@ impl MemberControl {
         let len = self.seal(ROSTER_KIND, &roster.encode(), output)?;
         current.coordinator = Some(roster.coordinator);
         self.roster = Some(roster);
+        self.mapped = false;
         self.introduced = [[0; 16]; 7];
         Some(len)
     }
@@ -174,8 +183,49 @@ impl MemberControl {
             }
         }
         self.roster = Some(roster);
+        self.mapped = false;
         self.introduced = [[0; 16]; 7];
         Some(roster)
+    }
+
+    /// Bind the room server's virtual addresses to the committed member order.
+    /// Every committed seat receives the same map for this roster generation.
+    pub fn seal_addresses(
+        &mut self, map: RosterAddresses, output: &mut [u8],
+    ) -> Option<usize> {
+        let roster = self.roster?;
+        if self.side != MemberSide::Coordinator || self.mapped || !map.matches(roster) {
+            return None;
+        }
+        let (seat, active) = self.authority.as_ref()?;
+        let active = active.upgrade()?;
+        let mut current = active.try_lock().ok()?;
+        if !current.matches(roster, *seat, self.grant.member)
+            || current.addresses.is_some_and(|existing| existing != map)
+        {
+            return None;
+        }
+        let len = self.seal(ADDRESSES_KIND, &map.encode(), output)?;
+        current.addresses = Some(map);
+        self.mapped = true;
+        Some(len)
+    }
+
+    /// A map applies to the current authenticated roster only.
+    pub fn open_addresses(&mut self, frame: &[u8]) -> Option<RosterAddresses> {
+        let roster = self.roster?;
+        if self.side != MemberSide::Member || self.mapped {
+            return None;
+        }
+        let mut payload = [0; ADDRESSES_BYTES];
+        let sequence = self.open(frame, ADDRESSES_KIND, &mut payload)?;
+        let map = RosterAddresses::decode(payload);
+        if !map.matches(roster) {
+            return None;
+        }
+        self.rx = sequence;
+        self.mapped = true;
+        Some(map)
     }
 
     fn next_roster(&self, roster: Roster) -> bool {
@@ -378,6 +428,47 @@ impl Roster {
     }
 }
 
+/// Virtual IPv4 addresses in the corresponding sorted roster's member order.
+/// Use an unspecified address in each unused slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RosterAddresses {
+    pub generation: u64,
+    pub addresses: [Ipv4Addr; 8],
+}
+
+impl RosterAddresses {
+    fn matches(self, roster: Roster) -> bool {
+        let (assigned, unused) = self.addresses.split_at(roster.count());
+        self.generation == roster.generation
+            && unused.iter().all(Ipv4Addr::is_unspecified)
+            && assigned.iter().enumerate().all(|(index, ip)| {
+                !ip.is_unspecified()
+                    && !ip.is_broadcast()
+                    && !ip.is_multicast()
+                    && !ip.is_loopback()
+                    && !assigned[..index].contains(ip)
+            })
+    }
+
+    fn encode(self) -> [u8; ADDRESSES_BYTES] {
+        let mut out = [0; ADDRESSES_BYTES];
+        out[..8].copy_from_slice(&self.generation.to_be_bytes());
+        for (slot, addr) in out[8..].as_chunks_mut::<4>().0.iter_mut().zip(self.addresses) {
+            *slot = addr.octets();
+        }
+        out
+    }
+
+    fn decode(bytes: [u8; ADDRESSES_BYTES]) -> Self {
+        let (generation, addresses) = bytes.split_at(8);
+        let addresses = addresses.as_chunks::<4>().0;
+        Self {
+            generation: u64::from_be_bytes(generation.try_into().expect("fixed generation length")),
+            addresses: std::array::from_fn(|i| Ipv4Addr::from(addresses[i])),
+        }
+    }
+}
+
 /// A coordinator creates one introduction per pair and protects a copy for
 /// each member using that member's authenticated control channel.
 pub struct Introduction {
@@ -577,6 +668,65 @@ mod tests {
         assert!(hub.seal_introduction(&intro, &mut frame).is_none());
         let forged = Roster::new(5, [2; 16], members).unwrap();
         assert!(hub.seal_roster(forged, &mut frame).is_none());
+    }
+
+    #[test]
+    fn addresses_are_unique_and_bound_to_one_committed_roster() {
+        let mut hub = MemberControl::new(grant(3), &[6; 32], MemberSide::Coordinator);
+        let mut other_hub = MemberControl::new(grant(4), &[7; 32], MemberSide::Coordinator);
+        let mut member = MemberControl::new(grant(3), &[6; 32], MemberSide::Member);
+        let active = bind(&mut hub, &[3, 4]);
+        other_hub.bind(SeatId::from_raw(4).unwrap(), &active);
+        let mut members = [[0; 16]; 8];
+        members[..3].copy_from_slice(&[[2; 16], [3; 16], [4; 16]]);
+        let roster = Roster::new(4, [2; 16], members).unwrap();
+        let mut addresses = [Ipv4Addr::UNSPECIFIED; 8];
+        for (i, entry) in addresses[..3].iter_mut().enumerate() {
+            *entry = Ipv4Addr::new(10, 0, 0, 1 + i as u8);
+        }
+        let map = RosterAddresses { generation: 4, addresses };
+        let mut frame = [0; ROSTER_ADDRESSES_FRAME_LEN];
+        assert!(hub.seal_addresses(map, &mut frame).is_none());
+        let mut roster_frame = [0; ROSTER_BYTES + CONTROL_OVERHEAD];
+        hub.seal_roster(roster, &mut roster_frame).unwrap();
+        let mut other_frame = [0; ROSTER_BYTES + CONTROL_OVERHEAD];
+        other_hub.seal_roster(roster, &mut other_frame).unwrap();
+        let mut conflicting = map;
+        conflicting.addresses[0] = map.addresses[1];
+        assert!(hub.seal_addresses(conflicting, &mut frame).is_none());
+        conflicting.addresses[0] = map.addresses[0];
+        conflicting.addresses[7] = map.addresses[0];
+        assert!(hub.seal_addresses(conflicting, &mut frame).is_none());
+        assert_eq!(hub.seal_addresses(map, &mut frame), Some(frame.len()));
+        assert!(member.open_addresses(&frame).is_none());
+        assert_eq!(member.open_roster(&roster_frame), Some(roster));
+        let mut altered = frame;
+        altered[HEADER_BYTES] ^= 1;
+        assert!(member.open_addresses(&altered).is_none());
+        assert_eq!(member.open_addresses(&frame), Some(map));
+        assert!(member.open_addresses(&frame).is_none());
+        assert!(hub.seal_addresses(map, &mut frame).is_none());
+        let mut duplicate = [0; ROSTER_ADDRESSES_FRAME_LEN];
+        hub.seal(ADDRESSES_KIND, &map.encode(), &mut duplicate).unwrap();
+        assert!(member.open_addresses(&duplicate).is_none());
+        conflicting = map;
+        conflicting.addresses.swap(1, 2);
+        assert!(other_hub.seal_addresses(conflicting, &mut frame).is_none());
+        assert!(other_hub.seal_addresses(map, &mut frame).is_some());
+
+        active.lock().unwrap().remove(SeatId::from_raw(4).unwrap(), 5);
+        members[2] = [0; 16];
+        let next = Roster::new(5, [2; 16], members).unwrap();
+        hub.seal_roster(next, &mut roster_frame).unwrap();
+        assert_eq!(member.open_roster(&roster_frame), Some(next));
+        hub.seal(ADDRESSES_KIND, &map.encode(), &mut frame).unwrap();
+        assert!(member.open_addresses(&frame).is_none());
+        let mut next_map = map;
+        next_map.generation = 5;
+        next_map.addresses[2] = Ipv4Addr::UNSPECIFIED;
+        assert!(other_hub.seal_addresses(next_map, &mut frame).is_none());
+        assert!(hub.seal_addresses(next_map, &mut frame).is_some());
+        assert_eq!(member.open_addresses(&frame), Some(next_map));
     }
 
     #[test]
