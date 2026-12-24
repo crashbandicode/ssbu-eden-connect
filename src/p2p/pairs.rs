@@ -2960,6 +2960,8 @@ mod tests {
         retired: bool,
         /// The digest of the sealed manifest, once prepared.
         sealed: Option<[u8; 32]>,
+        /// The adapter's background certification, as the rows need it (see Recert).
+        cert: Option<Box<Recert>>,
     }
 
     /// The stand-in receipt: the room and the transfer digest in their places, `mark`
@@ -2996,6 +2998,29 @@ mod tests {
     }
 
     impl Chair for Driver {
+        fn genesis(&self) -> Option<[u8; 16]> { self.cert.as_ref().filter(|cert| cert.current.is_none()).map(|cert| cert.room) }
+        fn enable_certification(&mut self, voter: &mut Voter, certified: AuthorityRoster) -> bool {
+            let Some(cert) = self.cert.as_deref_mut() else { return false };
+            let (genesis, successor) = (certified.scope() == (cert.room, 1) && certified.voters().eq([voter.identity()]), cert.restored.as_ref().is_some_and(|restored| same(restored, &certified)));
+            if cert.current.is_some() || !(genesis || successor) { return false; }
+            if genesis && !voter.register_planned(&certified) { return false; }
+            cert.enabled += 1;
+            (cert.current, cert.predecessor) = (copy_of(&certified), Some(certified));
+            true
+        }
+        fn poll_certification(&mut self, _: &mut Voter, _: u64) -> bool {
+            self.cert.as_deref_mut().is_some_and(|cert| { cert.polls += 1; std::mem::take(&mut cert.installed) })
+        }
+        fn send_certification(&mut self, _: &mut MemberControl, _: u64, submit: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+            let Some(cert) = self.cert.as_deref_mut().filter(|cert| cert.queued > 0) else { return false };
+            cert.queued -= 1;
+            submit(&[0xc5; RECERT_FRAME])
+        }
+        fn receive_certification(&mut self, _: &mut MemberControl, _: u64, frame: &[u8]) -> bool {
+            self.cert.as_deref_mut().is_some_and(|cert| frame.first() == Some(&0xc6) && { cert.heard += 1; true })
+        }
+        fn current_certification(&self) -> Option<AuthorityRoster> { self.cert.as_ref()?.current.as_ref().and_then(copy_of) }
+        fn certified_predecessor(&self) -> Option<AuthorityRoster> { self.cert.as_ref()?.predecessor.as_ref().and_then(copy_of) }
         fn freeze(&mut self, manifest: [u8; 32], _: u64) -> bool {
             self.asked.push("freeze");
             !self.retired && self.frozen.is_none() && self.frozen.replace(manifest).is_none()
@@ -3829,6 +3854,220 @@ mod tests {
         assert_eq!(chair.members().collect::<Vec<_>>(), [room.members[0].id]);
     }
 
+    /// A stand-in certification frame, the size of the adapter's largest (a certificate
+    /// with eight ballots fits the authority frame; Ruling 754 adds no larger kind).
+    const RECERT_FRAME: usize = AUTHORITY_FRAME;
+
+    /// The adapter's background certification as the host rows need it: SSC's copy of
+    /// what `admit_voter`, `sync_live_cohort` and `exchange_certification` in the adapter's
+    /// planned_fixtures.rs do. Replace with those once the adapter exports them under its
+    /// host-test feature (asked for a later pin).
+    #[derive(Default)]
+    struct Recert {
+        room: [u8; 16],
+        current: Option<AuthorityRoster>,
+        predecessor: Option<AuthorityRoster>,
+        restored: Option<AuthorityRoster>,
+        installed: bool,
+        enabled: usize,
+        polls: usize,
+        heard: usize,
+        queued: usize,
+    }
+
+    impl Room {
+        /// Background certification already running on the chair's certified electorate.
+        fn certifying(&self) -> Driver {
+            let cohort = self.hub.chair.as_ref().unwrap().cohort().unwrap();
+            let cert = Recert { room: cohort.scope().0, current: copy_of(cohort), predecessor: copy_of(cohort), ..Default::default() };
+            Driver { cert: Some(Box::new(cert)), ..Default::default() }
+        }
+
+        /// One background exchange to the live cohort: every voter of the electorate
+        /// certified last that is still here votes the change, and the chair and every live
+        /// member install it. False when the old majority is not here: nothing changes.
+        fn recertify(&mut self, driver: &mut Driver) -> bool {
+            let cert = driver.cert.as_deref_mut().unwrap();
+            let old = copy_of(cert.predecessor.as_ref().unwrap()).unwrap();
+            let chair = self.hub.chair.as_deref_mut().unwrap();
+            let mut keys = vec![chair.identity()];
+            keys.extend(self.members.iter().filter_map(|member| member.pairs.elector.as_ref().map(|elector| elector.identity())));
+            keys.sort_unstable_by_key(|key| key.member);
+            let Some(next) = AuthorityRoster::new(old.scope().0, self.generation, &keys) else { return false };
+            if same(&old, &next) { return true; }
+            // Until certified, the live roster is ahead: no current certification.
+            cert.current = None;
+            let Some(transition) = RosterTransition::new(&old, &next) else { return false };
+            let mut voters: Vec<&mut Voter> = vec![chair.voter_mut()];
+            voters.extend(self.members.iter_mut().filter_map(|member| member.pairs.elector.as_deref_mut().map(Elector::voter_mut)));
+            let (mut olds, mut news) = (Vec::new(), Vec::new());
+            for voter in &mut voters {
+                let Some(ballot) = voter.vote_transition(&transition, self.now) else { continue };
+                if old.voters().any(|key| key == voter.identity()) { olds.push(ballot); }
+                news.push(ballot);
+            }
+            let Some(joint) = transition.commit(&olds, &news) else { return false };
+            for voter in voters { assert!(voter.install_transition(joint)); }
+            (cert.current, cert.predecessor, cert.installed) = (copy_of(&next), Some(next), true);
+            true
+        }
+
+        /// One certification pass of the host's worker: what it queued, per member.
+        fn certification_pass(&mut self, driver: &mut Driver, refuse: Option<Id>) -> (Certifying, Vec<(Id, Vec<u8>)>) {
+            let mut queued = Vec::new();
+            let done = self.hub.certification_pass(self.now, driver, &mut |to, message| {
+                let Some(message) = message.filter(|_| refuse != Some(*to)) else { return false };
+                queued.push((*to, message.to_vec()));
+                true
+            });
+            (done, queued)
+        }
+    }
+
+    #[test]
+    fn the_creator_is_certified_alone_before_any_reservation_and_a_successor_on_its_restored_cohort() {
+        let mut seed = 0u32;
+        let mut driver = Driver { cert: Some(Box::new(Recert { room: [4; 16], ..Default::default() })), ..Default::default() };
+        let mut hub = Hub::new();
+        assert!(hub.certify_genesis(&mut driver, &mut |bytes| { fill(&mut seed, bytes); true }));
+        let creator = hub.creator.unwrap();
+        let chair = hub.chair.as_ref().unwrap();
+        assert_eq!(chair.members().collect::<Vec<_>>(), [creator]);
+        assert_eq!(chair.cohort().unwrap().scope(), ([4; 16], 1));
+        // Once: a second start, or one on a room that already began, does nothing.
+        assert!(!hub.certify_genesis(&mut driver, &mut |bytes| { fill(&mut seed, bytes); true }));
+        assert_eq!(driver.cert.as_ref().unwrap().enabled, 1);
+        // Without the adapter's genesis scope nothing starts and the room is as it was.
+        let mut plain = Hub::new();
+        assert!(!plain.certify_genesis(&mut Driver::default(), &mut |bytes| { fill(&mut seed, bytes); true }));
+        assert!(plain.creator.is_none() && plain.chair.is_none());
+        // A successor goes on from the exact cohort the members that stayed certified.
+        let voters: Vec<_> = (1..=2u8).map(|n| Elector::new([4; 16], [n; 16], &mut |bytes| { fill(&mut seed, bytes); true }).unwrap()).collect();
+        let identities: Vec<_> = voters.iter().map(|voter| voter.identity()).collect();
+        let cohort = AuthorityRoster::new([4; 16], 7, &identities).unwrap();
+        let mut chair = voters.into_iter().next().unwrap();
+        assert!(chair.enroll(copy_of(&cohort).unwrap()));
+        let mut driver = Driver { cert: Some(Box::new(Recert { room: [4; 16], restored: copy_of(&cohort), ..Default::default() })), ..Default::default() };
+        let mut taken = Hub::taken([1; 16], Box::new([]), Some(chair), 0);
+        assert!(taken.certify_successor(&mut driver));
+        assert!(same(driver.current_certification().as_ref().unwrap(), &cohort));
+        // Any other cohort is not this room's restored one.
+        let other = AuthorityRoster::new([4; 16], 8, &identities).unwrap();
+        let mut driver = Driver { cert: Some(Box::new(Recert { room: [4; 16], restored: Some(other), ..Default::default() })), ..Default::default() };
+        let mut taken = Hub::taken([1; 16], Box::new([]), taken.chair.take(), 0);
+        assert!(!taken.certify_successor(&mut driver));
+    }
+
+    #[test]
+    fn a_certification_pass_queues_at_most_one_bounded_frame_per_member_and_nothing_during_a_hand_over() {
+        let mut room = certified_three_then_cancelled();
+        let mut driver = room.certifying();
+        driver.cert.as_mut().unwrap().queued = 16;
+        let (done, queued) = room.certification_pass(&mut driver, None);
+        // One frame for each of the two members, on the sealed control (CONTROL_MESSAGE),
+        // each within the control's authority frame.
+        assert_eq!((done.frames, queued.len()), (2, 2));
+        assert_eq!(done.bytes as usize, 2 * (1 + RECERT_FRAME));
+        assert!(queued.iter().all(|(_, message)| message[0] == CONTROL_MESSAGE && message.len() <= 1 + AUTHORITY_FRAME));
+        assert_eq!(sorted(queued.iter().map(|(to, _)| *to).collect()), sorted(room.members.iter().map(|member| member.id).collect()));
+        // A member's answer is taken by the certification reader; any other frame is left
+        // whole for the hub's own reader.
+        let c = room.members[0].id;
+        assert!(room.hub.certification(&c, &[0xc6; 8], room.now, &mut driver));
+        assert!(!room.hub.certification(&c, &[0x01; 8], room.now, &mut driver));
+        assert!(!room.hub.certification(&[0xee; MEMBER_ID], &[0xc6; 8], room.now, &mut driver));
+        assert_eq!(driver.cert.as_ref().unwrap().heard, 1);
+        // A frame that could not be queued sends that member away, as for any sealed control
+        // message; the other member is served.
+        let (done, _) = room.certification_pass(&mut driver, Some(c));
+        assert_eq!(done.frames, 1);
+        assert!(room.hub.seats.iter().any(|seat| seat.member == c && seat.retired));
+        // While a hand-over runs, certification is the adapter's to hold: nothing is sent.
+        let mut room = certified_three_then_cancelled();
+        let mut driver = room.certifying();
+        assert!(room.hand_over(&mut driver));
+        driver.cert.as_mut().unwrap().queued = 16;
+        let polls = driver.cert.as_ref().unwrap().polls;
+        let (done, queued) = room.certification_pass(&mut driver, None);
+        assert_eq!((done, queued.len(), driver.cert.as_ref().unwrap().polls), (Certifying::default(), 0, polls));
+        let c = room.members[0].id;
+        assert!(!room.hub.certification(&c, &[0xc6; 8], room.now, &mut driver));
+    }
+
+    #[test]
+    fn graceful_leaves_one_at_a_time_keep_the_room_certified_and_the_hand_over_needs_no_joint_change() {
+        let mut room = certified_three_then_cancelled();
+        let mut driver = room.certifying();
+        // E leaves, D joins, C leaves: without certification in between, B and D of B, C and
+        // E are short of the old majority (the row below). Certified after each change, the
+        // electorate follows the live roster.
+        room.leave(1);
+        assert!(room.recertify(&mut driver));
+        room.join(9);
+        room.settle();
+        assert!(room.recertify(&mut driver));
+        room.leave(0);
+        room.settle();
+        assert!(room.recertify(&mut driver));
+        let (done, _) = room.certification_pass(&mut driver, None);
+        assert!(done.installed);
+        let live = sorted(vec![room.hub.creator.unwrap(), room.members[0].id]);
+        assert_eq!(sorted(room.electorate()), live);
+        // The attempt takes the live certified electorate: no EDAE 8, no joint change.
+        driver.asked.clear();
+        assert!(room.hand_over(&mut driver));
+        assert_eq!(room.hub.declined(), (None, 0));
+        assert_eq!(driver.asked, ["freeze", "roster"]);
+        assert!(room.members[0].pairs.joint.is_none() && room.members[0].pairs.succession.is_some());
+    }
+
+    #[test]
+    fn an_abrupt_loss_of_the_majority_still_declines_with_the_room_kept_and_nobody_sent_away() {
+        let mut room = certified_three_then_cancelled();
+        let mut driver = room.certifying();
+        let electorate = room.electorate();
+        // C and E are gone together, before any certification could run: B alone cannot
+        // certify the change, and D joins.
+        room.leave(1);
+        room.leave(0);
+        assert!(!room.recertify(&mut driver));
+        room.join(9);
+        room.settle();
+        assert!(!room.recertify(&mut driver));
+        room.certification_pass(&mut driver, None);
+        assert!(driver.current_certification().is_none());
+        assert!(!room.hand_over(&mut driver));
+        assert_eq!(room.hub.declined(), (Some("majority_lost"), 1));
+        assert!(driver.asked.is_empty() && room.hub.transfer.is_none());
+        assert_eq!(room.electorate(), electorate);
+        assert_eq!(room.hub.seats.len(), 1);
+        assert!(room.hub.seats.iter().all(|seat| !seat.retired));
+    }
+
+    #[test]
+    fn rotation_and_readmission_keep_the_certified_electorate_equal_to_the_live_roster() {
+        let mut room = certified_three_then_cancelled();
+        let mut driver = room.certifying();
+        // E leaves; D joins; E's console comes back as a new member; C leaves.
+        room.leave(1);
+        assert!(room.recertify(&mut driver));
+        for number in [9, 11] {
+            room.join(number);
+            room.settle();
+            assert!(room.recertify(&mut driver));
+        }
+        room.leave(0);
+        room.settle();
+        assert!(room.recertify(&mut driver));
+        room.certification_pass(&mut driver, None);
+        let mut live: Vec<Id> = room.members.iter().map(|member| member.id).collect();
+        live.push(room.hub.creator.unwrap());
+        assert_eq!(sorted(room.electorate()), sorted(live));
+        assert!(same(&driver.current_certification().unwrap(), room.hub.chair.as_ref().unwrap().cohort().unwrap()));
+        assert!(room.hand_over(&mut driver));
+        assert_eq!(room.hub.declined(), (None, 0));
+        assert!(room.members.iter().all(|member| member.pairs.joint.is_none()));
+    }
     #[test]
     fn a_member_of_the_electorate_leaves_and_the_next_hand_over_recertifies_the_rest() {
         let mut room = certified_three_then_cancelled();
