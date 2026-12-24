@@ -20,6 +20,23 @@ fn blend(out: &mut [u8], moment: [u64; 3], digest: impl Fn(&[u8; 32]) -> [u8; 32
     }
 }
 
+/// The UDP port the room socket of a room by code is bound to, 0 before the first. Two
+/// emulators on one computer can share a tick and a draw count; they cannot share a port.
+/// It only ever enters the mask: it is not sent, logged or stored anywhere else.
+#[cfg(any(test, target_os = "switch"))]
+static BOUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The room worker bound a room by code's socket to `port`. Draws from here on carry it.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn bound(port: u16) { BOUND.store(port.into(), std::sync::atomic::Ordering::Relaxed); }
+
+/// A draw's moment: the system tick, the count of draws since boot with the bound port
+/// above it, and where the bytes go.
+#[cfg(any(test, target_os = "switch"))]
+fn moment(tick: u64, draws: u64, address: u64) -> [u64; 3] {
+    [tick, draws & ((1 << 48) - 1) | BOUND.load(std::sync::atomic::Ordering::Relaxed) << 48, address]
+}
+
 // Horizon csrng command 0: one mapped output, no input data or handles.
 // The eight CMIF data words include the alignment padding before SFCI.
 fn entropy_request(address: u64, size: u32) -> [u32; 13] {
@@ -82,7 +99,7 @@ pub(crate) fn fill(out: &mut [u8]) -> io::Result<()> {
             return result;
         }
         static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let moment = [skyline::nn::os::GetSystemTick() as u64, DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), out.as_ptr() as u64];
+        let moment = moment(skyline::nn::os::GetSystemTick() as u64, DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), out.as_ptr() as u64);
         blend(out, moment, |input| {
             let mut digest = [0; 32];
             skyline::nn::crypto::GenerateSha256Hash(digest.as_mut_ptr(), 32, input.as_ptr(), input.len() as _);
@@ -119,6 +136,27 @@ mod tests {
         assert_ne!(first[..8], second[..8]);
         // Every block of one draw has its own mask.
         assert_ne!(first[..16], first[32..]);
+    }
+
+    #[test]
+    fn two_emulators_on_one_computer_with_the_same_tick_and_count_differ_by_their_bound_port() {
+        // Before a room socket is bound the moment is what it was.
+        assert_eq!(moment(1_000, 7, 0x4000), [1_000, 7, 0x4000]);
+        let system = [0x5a; 48];
+        let (mut first, mut second) = (system, system);
+        bound(52_362);
+        let one = moment(1_000, 7, 0x4000);
+        blend(&mut first, one, digest);
+        bound(52_363);
+        let other = moment(1_000, 7, 0x4000);
+        blend(&mut second, other, digest);
+        // Same tick, same draw, same address: only the port tells them apart, and it does.
+        assert_eq!((one[0], one[2]), (other[0], other[2]));
+        assert_ne!(first[..8], second[..8]);
+        // The port sits above the count and never runs into it.
+        assert_eq!(other[1], 7 | 52_363 << 48);
+        assert_eq!(moment(1, u64::MAX, 2)[1] >> 48, 52_363);
+        bound(0);
     }
 
     #[test]

@@ -550,6 +550,8 @@ impl Attempt {
             Err(_) => (BoundUdp::bind_socket(0).map_err(|_| fail(End::Socket))?, "os"),
         };
         let lan = lan_of(&socket);
+        // For this console's draws only: see `entropy::bound`.
+        crate::entropy::bound(socket.bound_address().map_or(0, |bound| bound.port()));
         Ok(Box::new(Self {
             visit, socket: Arc::new(socket), host, typed: code, lan, port, room: None,
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
