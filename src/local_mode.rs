@@ -269,6 +269,10 @@ mod tests {
 
 /// A native room ends at the next Rooms List frame. Official relay admission
 /// belongs to the parent list and survives the end of either inner-room role.
+/// The marker is the exit of the room it was seen in. That room can end first, when its
+/// host closes it before the next Rooms List frame; the marker goes with it. The next
+/// room is known by the old epoch until it is admitted and would otherwise be left the
+/// moment it connects.
 #[derive(Default)]
 pub struct NativeExit(Option<(u64,u64)>);
 impl NativeExit {
@@ -278,7 +282,9 @@ impl NativeExit {
             self.0=Some((epoch,tick));
         }
     }
-    pub fn should_leave(&mut self,epoch:u64,list_tick:u64,official:bool)->bool {
+    /// `admitted`: a room is open and has been admitted, so `epoch` is its own.
+    pub fn should_leave(&mut self,admitted:bool,epoch:u64,list_tick:u64,official:bool)->bool {
+        if !admitted { self.0=None; return false; }
         if self.0.is_some_and(|(id,at)|id==epoch && list_tick>at) {
             self.0=None;!official
         }else{false}
@@ -293,8 +299,8 @@ mod native_exit_tests {
         for (import, previous) in [(26,Created),(23,Created),(1,Created),(12,Connected),(9,Connected),(1,Connected)] {
             let mut exit=NativeExit::default();
             exit.observe(5,import,previous,4);
-            assert!(!exit.should_leave(5,5,true));
-            assert!(!exit.should_leave(5,6,false)); // A later session cannot inherit the consumed exit.
+            assert!(!exit.should_leave(true,5,5,true));
+            assert!(!exit.should_leave(true,5,6,false)); // A later session cannot inherit the consumed exit.
         }
     }
     #[test]
@@ -302,12 +308,32 @@ mod native_exit_tests {
         for (i,state) in [(12,Connected),(9,Connected),(23,Created),(26,Created),(1,Created)] {
             let mut exit=NativeExit::default();
             exit.observe(5,9,Station,2);
-            assert!(!exit.should_leave(5,3,false));
+            assert!(!exit.should_leave(true,5,3,false));
             exit.observe(5,i,state,4);
-            assert!(!exit.should_leave(5,4,false));
-            assert!(!exit.should_leave(6,5,false));
-            assert!(exit.should_leave(5,5,false));
-            assert!(!exit.should_leave(5,6,false));
+            assert!(!exit.should_leave(true,5,4,false));
+            assert!(!exit.should_leave(true,6,5,false));
+            assert!(exit.should_leave(true,5,5,false));
+            assert!(!exit.should_leave(true,5,6,false));
+        }
+    }
+    #[test]
+    fn a_room_that_ended_before_the_next_list_frame_leaves_no_exit_for_the_next_room() {
+        for (i,state) in [(12,Connected),(9,Connected),(1,Connected),(23,Created),(26,Created),(1,Created)] {
+            // The native room was left in room 5 at frame 4; the room itself ended before
+            // frame 5 was seen.
+            let mut exit=NativeExit::default();
+            exit.observe(5,i,state,4);
+            assert!(!exit.should_leave(true,5,4,false));
+            // No room, then the next room connecting: still epoch 5, later frames.
+            assert!(!exit.should_leave(false,5,5,false));
+            assert!(!exit.should_leave(false,5,9,false));
+            // Admitted, the next room has its own epoch; asked with the old one, as on the
+            // pass before its admission is noted, it stays too.
+            assert!(!exit.should_leave(true,5,10,false));
+            assert!(!exit.should_leave(true,6,11,false));
+            // Its own native exit still ends it at the next list frame.
+            exit.observe(6,i,state,12);
+            assert!(exit.should_leave(true,6,13,false));
         }
     }
 }
