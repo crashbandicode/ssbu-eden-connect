@@ -40,8 +40,8 @@ pub(super) enum Gate {
     Open,
     /// A hosted room by code whose adapter is not built yet: nothing is read.
     Rendezvous,
-    /// A guest of a room by code: only the host it proved the code to reaches the room
-    /// transport, from the address it proved the code from.
+    /// No discovery. A guest hears only its host. A host whose search failed hears
+    /// only guests already in the room, until each leaves.
     Members(Admitted),
     /// The host of a room by code. Every other member reaches the room transport from the
     /// address it proved the code from. Discovery traffic goes to the adapter's ingress
@@ -87,6 +87,13 @@ impl Gate {
         match self {
             Self::Hub { ingress, paused: false, .. } => ingress.ingest(from, datagram) != Ingress::NotMine,
             _ => false,
+        }
+    }
+
+    /// Drop the ingress queue with the failed search. Do not add any new address.
+    pub(super) fn stop_discovery(&mut self) {
+        if let Self::Hub { members, .. } = self {
+            *self = Self::Members(std::mem::take(members));
         }
     }
 

@@ -480,10 +480,23 @@ fn follow_seats(search: &mut p2p::Attempt, server: &mut crate::server::Server<Ud
     }
 }
 
-// A hosted room by code: the join of each member is logged once.
-fn seat_members(server: &mut crate::server::Server<Udp>, at: u64) {
+fn joined_peers(server: &crate::server::Server<Udp>) -> [Option<SocketAddrV4>; crate::p2p::gate::MAX] {
     let mut joined = [None; crate::p2p::gate::MAX];
     for (slot, address) in joined.iter_mut().zip(server.member_addresses()) { *slot = Some(address); }
+    joined
+}
+
+// Without the adapter only current members may keep their routes. Never add an address.
+fn keep_joined(server: &mut crate::server::Server<Udp>) {
+    let joined = joined_peers(server);
+    if let Some(members) = server.socket_mut().4.members() {
+        members.retain(|peer| joined.contains(&Some(peer)));
+    }
+}
+
+// A hosted room by code: the join of each member is logged once.
+fn seat_members(server: &mut crate::server::Server<Udp>, at: u64) {
+    let joined = joined_peers(server);
     let count = server.member_count() as u32;
     for member in joined.into_iter().flatten() {
         if server.socket_mut().4.seat(member) { admitted_line(at, count); }
@@ -523,6 +536,16 @@ fn routing_end(routing: &mut Routing, busy: bool) {
 fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>, nick: &str, bootstrap: &mut p2p::Resolver, routing: &mut Routing, keys: &mut p2p::Keys) -> Option<&'static str> {
     let Some(search) = attempt.as_mut() else {
         if keys.is_some() { keys.discard_finished(); }
+        if let Some(Session::Host(server, _)) = session {
+            if matches!(server.socket_mut().4, p2p::Gate::Members(_)) {
+                keep_joined(server);
+                if server.member_count() <= 1 {
+                    let end = crate::p2p::state::End::Stopped;
+                    crate::p2p::state::P2P.ended(end);
+                    return Some(end.token());
+                }
+            }
+        }
         return None;
     };
     // A host takes players only while a screen that shows its code is up.
@@ -545,8 +568,8 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
             *attempt = None;
             match session {
                 Some(Session::Host(server, _)) if server.member_count() > 1 => {
-                    // Nothing reads the adapter's queue any more.
-                    server.socket_mut().4.pause(true);
+                    server.socket_mut().4.stop_discovery();
+                    keep_joined(server);
                     admission_closed(end, server.member_count());
                     None
                 }
