@@ -690,6 +690,12 @@ impl SecureRendezvous {
         self.host.as_mut().is_some_and(|host| host.verify_attach(seat, peer, now, challenge, join_fields, proof))
     }
 
+    pub fn take_seat_control(&mut self, seat: super::SeatId, now: u64)
+        -> Option<Box<super::member_control::MemberControl>>
+    {
+        self.host.as_mut()?.take_seat_control(seat, now)
+    }
+
     pub fn attached(&mut self, seat: super::SeatId, now: u64) -> bool {
         self.host.as_mut().is_some_and(|host| host.commit_seat(seat, now))
     }

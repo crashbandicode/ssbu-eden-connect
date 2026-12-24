@@ -1,0 +1,511 @@
+//! C bridge for the stage-two room worker.
+
+use std::{ffi::c_void, ptr, slice};
+use zeroize::Zeroizing;
+
+use super::{call, Endpoint, INVALID, NO_RESULT, OK};
+
+const RELAY_REQUIRED: u32 = 7;
+use crate::secure::{
+    member_control::{Introduction, MemberControl, Roster},
+    pair_session::{PairPacket, PairSession, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
+    pairs::{Cutover, PairIdentity, Transport, PROBE_LEN},
+    SeatId,
+};
+
+#[repr(C)]
+pub struct MemberInfo {
+    room: [u8; 16],
+    member: [u8; 16],
+    coordinator_generation: u64,
+    roster_generation: u64,
+    capacity: u32,
+}
+
+#[repr(C)]
+pub struct RosterInfo {
+    generation: u64,
+    coordinator: [u8; 16],
+    members: [[u8; 16]; 8],
+}
+
+impl From<Roster> for RosterInfo {
+    fn from(roster: Roster) -> Self {
+        let mut members = [[0; 16]; 8];
+        members[..roster.members().len()].copy_from_slice(roster.members());
+        Self {
+            generation: roster.generation(),
+            coordinator: roster.coordinator(),
+            members,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct IntroInfo {
+    room: [u8; 16],
+    pair: [u8; 16],
+    coordinator_generation: u64,
+    roster_generation: u64,
+    members: [[u8; 16]; 2],
+    candidates: [Endpoint; 4],
+    lifetime_ms: u32,
+}
+
+impl IntroInfo {
+    fn identity(&self) -> PairIdentity {
+        PairIdentity {
+            room: self.room,
+            pair: self.pair,
+            coordinator_generation: self.coordinator_generation,
+            roster_generation: self.roster_generation,
+            members: self.members,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct PairResult {
+    kind: u32,
+    bytes: u32,
+    first_sequence: u64,
+    incarnation: u64,
+    endpoint: Endpoint,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_take_control(
+    pointer: *mut c_void,
+    seat_id: u64,
+    now: u64,
+    out: *mut *mut MemberControl,
+    info: *mut MemberInfo,
+) -> u32 {
+    if out.is_null() || info.is_null() {
+        return INVALID;
+    }
+    unsafe {
+        out.write(ptr::null_mut());
+    }
+    call(pointer, |handle| {
+        let control = if seat_id == 0 {
+            handle
+                .guest
+                .as_mut()
+                .and_then(|guest| guest.take_member_control())
+        } else {
+            SeatId::from_raw(seat_id)
+                .and_then(|seat| handle.room.as_mut()?.take_seat_control(seat, now))
+        };
+        let Some(control) = control else {
+            return NO_RESULT;
+        };
+        let grant = control.grant();
+        unsafe {
+            info.write(MemberInfo {
+                room: grant.room,
+                member: grant.member,
+                coordinator_generation: grant.coordinator_generation,
+                roster_generation: grant.roster_generation,
+                capacity: grant.capacity.into(),
+            });
+            out.write(Box::into_raw(control));
+        }
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_control_stop(pointer: *mut MemberControl) {
+    if !pointer.is_null() {
+        drop(unsafe { Box::from_raw(pointer) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_seal_roster(
+    pointer: *mut MemberControl,
+    roster: *const RosterInfo,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    if out.is_null() || !(1..=512).contains(&capacity) {
+        return 0;
+    }
+    let (Some(control), Some(roster)) = (unsafe { (pointer.as_mut(), roster.as_ref()) }) else {
+        return 0;
+    };
+    let Some(roster) = Roster::new(roster.generation, roster.coordinator, roster.members) else {
+        return 0;
+    };
+    control
+        .seal_roster(roster, unsafe { slice::from_raw_parts_mut(out, capacity) })
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_open_roster(
+    pointer: *mut MemberControl,
+    input: *const u8,
+    len: usize,
+    out: *mut RosterInfo,
+) -> u32 {
+    if input.is_null() || out.is_null() || !(1..=512).contains(&len) {
+        return INVALID;
+    }
+    let Some(control) = (unsafe { pointer.as_mut() }) else {
+        return INVALID;
+    };
+    let Some(roster) = control.open_roster(unsafe { slice::from_raw_parts(input, len) }) else {
+        return NO_RESULT;
+    };
+    unsafe {
+        out.write(roster.into());
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_seal_intro(
+    pointer: *mut MemberControl,
+    intro: *const IntroInfo,
+    secret: *const [u8; 32],
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    if out.is_null() || !(1..=512).contains(&capacity) {
+        return 0;
+    }
+    let (Some(control), Some(intro), Some(secret)) =
+        (unsafe { (pointer.as_mut(), intro.as_ref(), secret.as_ref()) })
+    else {
+        return 0;
+    };
+    let candidates = intro.candidates.map(|ep| {
+        let addr: std::net::SocketAddrV4 = ep.into();
+        if addr.port() == 0 {
+            None
+        } else {
+            Some(addr)
+        }
+    });
+    let Some(intro) = Introduction::new(
+        intro.identity(),
+        Zeroizing::new(*secret),
+        intro.lifetime_ms,
+        candidates,
+    ) else {
+        return 0;
+    };
+    control
+        .seal_introduction(&intro, unsafe { slice::from_raw_parts_mut(out, capacity) })
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_open_intro(
+    pointer: *mut MemberControl,
+    input: *const u8,
+    len: usize,
+    now_ms: u64,
+    challenge: *const [u8; 16],
+    info: *mut IntroInfo,
+    out: *mut *mut PairSession,
+) -> u32 {
+    if input.is_null() || info.is_null() || out.is_null() || !(1..=512).contains(&len) {
+        return INVALID;
+    }
+    unsafe {
+        out.write(ptr::null_mut());
+    }
+    let (Some(control), Some(challenge)) = (unsafe { (pointer.as_mut(), challenge.as_ref()) })
+    else {
+        return INVALID;
+    };
+    if *challenge == [0; 16] {
+        return INVALID;
+    }
+    let Some(intro) =
+        control.open_introduction(unsafe { slice::from_raw_parts(input, len) }, now_ms)
+    else {
+        return NO_RESULT;
+    };
+    let id = intro.identity();
+    let candidates = intro
+        .candidates()
+        .map(|value| value.map(Endpoint::from).unwrap_or_default());
+    let duration = intro.until_ms() - now_ms;
+    let Some(pair) = intro.into_session(now_ms, *challenge) else {
+        return NO_RESULT;
+    };
+    unsafe {
+        info.write(IntroInfo {
+            room: id.room,
+            pair: id.pair,
+            coordinator_generation: id.coordinator_generation,
+            roster_generation: id.roster_generation,
+            members: id.members,
+            candidates,
+            lifetime_ms: duration as u32,
+        });
+        out.write(Box::into_raw(Box::new(pair)));
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_pair_stop(pointer: *mut PairSession) {
+    if !pointer.is_null() {
+        drop(unsafe { Box::from_raw(pointer) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_probe(
+    pointer: *mut PairSession,
+    now: u64,
+    out: *mut [u8; PROBE_LEN],
+) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    let Some(pair) = (unsafe { pointer.as_mut() }) else {
+        return INVALID;
+    };
+    let Some(packet) = pair.probe(now) else {
+        return NO_RESULT;
+    };
+    unsafe {
+        out.write(packet);
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_receive_probe(
+    pointer: *mut PairSession,
+    from: Endpoint,
+    input: *const [u8; PROBE_LEN],
+    now: u64,
+    out: *mut [u8; PROBE_LEN],
+    result: *mut PairResult,
+) -> u32 {
+    if out.is_null() || result.is_null() {
+        return INVALID;
+    }
+    let (Some(pair), Some(input)) = (unsafe { (pointer.as_mut(), input.as_ref()) }) else {
+        return INVALID;
+    };
+    let Some(action) = pair.receive_probe(from.into(), input, now) else {
+        return NO_RESULT;
+    };
+    let bytes = if let Some(reply) = action.reply {
+        unsafe {
+            out.write(reply);
+        }
+        PROBE_LEN as u32
+    } else {
+        0
+    };
+    unsafe {
+        result.write(PairResult {
+            kind: u32::from(action.established.is_some()),
+            bytes,
+            first_sequence: 0,
+            incarnation: 0,
+            endpoint: action.established.map(Endpoint::from).unwrap_or_default(),
+        });
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_switch(
+    pointer: *mut PairSession,
+    action: u32,
+    incarnation: u64,
+    first_sequence: u64,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    if out.is_null() || !(1..=512).contains(&capacity) {
+        return 0;
+    }
+    let Some(pair) = (unsafe { pointer.as_mut() }) else {
+        return 0;
+    };
+    let out = unsafe { slice::from_raw_parts_mut(out, capacity) };
+    match action {
+        0 => pair.offer_direct(out),
+        1 => pair.acknowledge_direct(
+            Cutover {
+                incarnation,
+                first_sequence,
+            },
+            out,
+        ),
+        2 => pair.fallback(out),
+        _ => None,
+    }
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_seal_data(
+    pointer: *mut PairSession,
+    input: *const u8,
+    len: usize,
+    out: *mut u8,
+    capacity: usize,
+    result: *mut PairResult,
+) -> u32 {
+    if input.is_null()
+        || out.is_null()
+        || result.is_null()
+        || !(1..=PAIR_PAYLOAD_MAX).contains(&len)
+        || !(len + PAIR_OVERHEAD..=PAIR_PAYLOAD_MAX + PAIR_OVERHEAD).contains(&capacity)
+    {
+        return INVALID;
+    }
+    let Some(pair) = (unsafe { pointer.as_mut() }) else {
+        return INVALID;
+    };
+    if pair.send_blocked() {
+        return RELAY_REQUIRED;
+    }
+    let Some((route, bytes)) = pair
+        .seal_data(unsafe { slice::from_raw_parts(input, len) }, unsafe {
+            slice::from_raw_parts_mut(out, capacity)
+        })
+    else {
+        return NO_RESULT;
+    };
+    let endpoint = match route {
+        Transport::Hub => None,
+        Transport::Direct(endpoint) => Some(endpoint),
+    };
+    unsafe {
+        result.write(PairResult {
+            kind: u32::from(endpoint.is_some()),
+            bytes: bytes as u32,
+            first_sequence: 0,
+            incarnation: 0,
+            endpoint: endpoint.map(Endpoint::from).unwrap_or_default(),
+        });
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_delivery_ack(
+    pointer: *mut PairSession,
+    output: *mut u8,
+    result: *mut PairResult,
+) -> u32 {
+    let Some(pair) = (unsafe { pointer.as_mut() }) else { return INVALID; };
+    if output.is_null() || result.is_null() {
+        return INVALID;
+    }
+    let buffer = unsafe { slice::from_raw_parts_mut(output, PAIR_OVERHEAD + 8) };
+    let Some((path, bytes)) = pair.delivery_ack(buffer) else { return NO_RESULT; };
+    let endpoint = match path {
+        Transport::Hub => None,
+        Transport::Direct(endpoint) => Some(endpoint.into()),
+    };
+    unsafe {
+        result.write(PairResult {
+            kind: u32::from(endpoint.is_some()),
+            bytes: bytes as u32,
+            first_sequence: 0,
+            incarnation: 0,
+            endpoint: endpoint.unwrap_or_default(),
+        });
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_awaiting_delivery(pointer: *const PairSession) -> u32 {
+    u32::from(unsafe { pointer.as_ref() }.is_some_and(PairSession::awaiting_delivery))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_relay_peek(
+    pointer: *const PairSession,
+    output: *mut u8,
+    capacity: usize,
+    result: *mut PairResult,
+) -> u32 {
+    let Some(pair) = (unsafe { pointer.as_ref() }) else { return INVALID; };
+    if output.is_null() || result.is_null() || capacity > PAIR_PAYLOAD_MAX + PAIR_OVERHEAD {
+        return INVALID;
+    }
+    let Some((sequence, frame)) = pair.next_relay() else { return NO_RESULT; };
+    if capacity < frame.len() {
+        return INVALID;
+    }
+    unsafe {
+        slice::from_raw_parts_mut(output, frame.len()).copy_from_slice(frame);
+        result.write(PairResult {
+            kind: 0,
+            bytes: frame.len() as u32,
+            first_sequence: sequence,
+            incarnation: 0,
+            endpoint: Endpoint::default(),
+        });
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_relay_queued(pointer: *mut PairSession, sequence: u64) -> u32 {
+    let Some(pair) = (unsafe { pointer.as_mut() }) else { return INVALID; };
+    if pair.relay_queued(sequence) { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m2_open_packet(
+    pointer: *mut PairSession,
+    direct: *const Endpoint,
+    input: *const u8,
+    len: usize,
+    out: *mut u8,
+    capacity: usize,
+    result: *mut PairResult,
+) -> u32 {
+    if input.is_null()
+        || out.is_null()
+        || result.is_null()
+        || capacity > PAIR_PAYLOAD_MAX
+        || !(1..=PAIR_PAYLOAD_MAX + PAIR_OVERHEAD).contains(&len)
+    {
+        return INVALID;
+    }
+    let Some(pair) = (unsafe { pointer.as_mut() }) else {
+        return INVALID;
+    };
+    let src =
+        unsafe { direct.as_ref() }.map_or(Transport::Hub, |from| Transport::Direct((*from).into()));
+    let Some(packet) = pair.open(src, unsafe { slice::from_raw_parts(input, len) }, unsafe {
+        slice::from_raw_parts_mut(out, capacity)
+    }) else {
+        return NO_RESULT;
+    };
+    let (kind, bytes, sequence, incarnation) = match packet {
+        PairPacket::Data(len) => (1, len as u32, 0, 0),
+        PairPacket::AcceptedOffer(offer) => (2, 0, offer.first_sequence, offer.incarnation),
+        PairPacket::DirectActive => (3, 0, 0, 0),
+        PairPacket::Fallback => (4, 0, 0, 0),
+        PairPacket::DeliveryAcknowledged => (5, 0, 0, 0),
+    };
+    unsafe {
+        result.write(PairResult {
+            kind,
+            bytes,
+            first_sequence: sequence,
+            incarnation,
+            endpoint: Endpoint::default(),
+        });
+    }
+    OK
+}

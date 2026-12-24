@@ -210,6 +210,83 @@ void eden_room_m1_drop_host_work(void*, uint32_t complete);
 
 
 
+/* Stage-two worker. Opaque pointers have unique ownership. Call each stop
+   once. Buffers passed into these functions must not overlap and are never
+   retained. Send all roster, intro and switch frames on the reliable ordered
+   authenticated room channel. A guest takes its control after Join success
+   with seat 0. The host takes it with its exact just-committed seat.
+   Use a single stable creator ID plus exactly the host's active guests.
+   Roster generation starts at zero and increments on each committed guest
+   and each released active guest. Seal after committing the change.
+   Keep guest control alive throughout pair use. Applying a roster removal
+   revokes that member's pair handles. Still call pair_stop for each. */
+#define EDEN_ROOM_M2_PROBE_BYTES 120
+#define EDEN_ROOM_M2_PAIR_OVERHEAD 48
+#define EDEN_ROOM_M2_PAIR_PAYLOAD_MAX 1024
+typedef struct eden_room_m2_control eden_room_m2_control;
+typedef struct eden_room_m2_pair eden_room_m2_pair;
+typedef struct {
+    uint8_t room[16], member[16];
+    uint64_t coordinator_generation, roster_generation;
+    uint32_t capacity;
+} eden_room_m2_member_info;
+typedef struct {
+    uint64_t generation;
+    uint8_t coordinator[16], members[8][16];
+} eden_room_m2_roster_info;
+typedef struct {
+    uint8_t room[16], pair[16];
+    uint64_t coordinator_generation, roster_generation;
+    uint8_t members[2][16];
+    eden_dht_endpoint candidates[4];
+    uint32_t lifetime_ms;
+} eden_room_m2_intro_info;
+typedef struct {
+    uint32_t kind, bytes;
+    uint64_t first_sequence, incarnation;
+    eden_dht_endpoint endpoint;
+} eden_room_m2_result;
+uint32_t eden_room_m2_take_control(eden_room_v3_handle*, uint64_t seat, uint64_t now_ms,
+    eden_room_m2_control**, eden_room_m2_member_info*);
+void eden_room_m2_control_stop(eden_room_m2_control*);
+size_t eden_room_m2_seal_roster(eden_room_m2_control*, const eden_room_m2_roster_info*, uint8_t*, size_t);
+uint32_t eden_room_m2_open_roster(eden_room_m2_control*, const uint8_t*, size_t, eden_room_m2_roster_info*);
+size_t eden_room_m2_seal_intro(eden_room_m2_control*, const eden_room_m2_intro_info*,
+    const uint8_t secret[32], uint8_t*, size_t);
+uint32_t eden_room_m2_open_intro(eden_room_m2_control*, const uint8_t*, size_t, uint64_t now_ms,
+    const uint8_t challenge[16], eden_room_m2_intro_info*, eden_room_m2_pair**);
+void eden_room_m2_pair_stop(eden_room_m2_pair*);
+/* Probe result kind 1 proves the observed tuple. Nonzero bytes requests its reply. */
+uint32_t eden_room_m2_probe(eden_room_m2_pair*, uint64_t now_ms, uint8_t out[120]);
+uint32_t eden_room_m2_receive_probe(eden_room_m2_pair*, eden_dht_endpoint, const uint8_t input[120],
+    uint64_t now_ms, uint8_t out[120], eden_room_m2_result*);
+/* Switch action 0 offer / 1 acknowledge accepted offer / 2 fallback.
+   A data seal result kind 0 uses hub and kind 1 uses its direct endpoint.
+   Keep sealed bytes until authenticated delivery. Limit the sequence span
+   from oldest missing to newest to 64 inclusive. Retry outstanding frames
+   unchanged and in order over the hub on fallback. Caller owns delivery,
+   ordering and backpressure. No ACK is implied by an unsuccessful open.
+   Open: NULL direct means hub. Kind 1 data, 2 offer, 3 active, 4 fallback. */
+size_t eden_room_m2_switch(eden_room_m2_pair*, uint32_t action, uint64_t incarnation,
+    uint64_t first_sequence, uint8_t*, size_t);
+uint32_t eden_room_m2_seal_data(eden_room_m2_pair*, const uint8_t*, size_t,
+    uint8_t*, size_t, eden_room_m2_result*);
+/* Seal returns RELAY_REQUIRED when the direct window is full or a retained
+   frame has yet to enter the reliable ordered hub queue. No sequence is spent.
+   Activate fallback, peek in order, send those exact bytes by hub and then
+   report queued. Do not report queued for a failed enqueue. */
+#define EDEN_ROOM_M2_RELAY_REQUIRED UINT32_C(7)
+#define EDEN_ROOM_M2_DELIVERY_ACK_LEN 56
+uint32_t eden_room_m2_delivery_ack(eden_room_m2_pair*, uint8_t out[EDEN_ROOM_M2_DELIVERY_ACK_LEN],
+    eden_room_m2_pair_result*);
+uint32_t eden_room_m2_awaiting_delivery(const eden_room_m2_pair*);
+uint32_t eden_room_m2_relay_peek(const eden_room_m2_pair*, uint8_t*, size_t,
+    eden_room_m2_pair_result*);
+uint32_t eden_room_m2_relay_queued(eden_room_m2_pair*, uint64_t sequence);
+/* Open kind 5 is a received delivery acknowledgement, with zero data bytes. */
+uint32_t eden_room_m2_open_packet(eden_room_m2_pair*, const eden_dht_endpoint* direct, const uint8_t*,
+    size_t, uint8_t*, size_t, eden_room_m2_result*);
+
 #ifdef __cplusplus
 }
 static_assert(sizeof(eden_room_v3_display_state) == 16);

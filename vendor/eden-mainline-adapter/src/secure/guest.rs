@@ -381,7 +381,7 @@ impl Guest {
             }
             let key = confirm(output, frame.body, keys, self.context);
             if let Some(control) = &mut self.control {
-                control.verified = Some(Authenticated { peer, key: key?, grant: None });
+                control.verified = Some(Authenticated { peer, key: key?, grant: None, member_control_taken: false });
                 if let Some((from, bytes)) = control.early.take() {
                     self.receive_control(from, &bytes, now_ms);
                 }
@@ -389,7 +389,7 @@ impl Guest {
                 if !alternate || key.is_ok() {
                     self.step = Step::Closed;
                 }
-                self.admitted = Some(Authenticated { peer, key: key?, grant: None });
+                self.admitted = Some(Authenticated { peer, key: key?, grant: None, member_control_taken: false });
             }
         }
         Ok(())

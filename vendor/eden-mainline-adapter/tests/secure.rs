@@ -238,7 +238,7 @@ fn persistent_host_confirms_seven_joiners_without_resetting_reservations() {
                 assert!(guest.take_admitted().is_none());
                 guest.receive(host_route, &grant, &invite, 0, &mut crypto).unwrap();
             }
-            let guest_key = guest.take_admitted().unwrap();
+            let mut guest_key = guest.take_admitted().unwrap();
             assert!(authenticated.session_key() == guest_key.session_key());
             assert_eq!(guest_key.grant().unwrap().capacity, 8);
             let challenge = [3; 16];
@@ -250,6 +250,27 @@ fn persistent_host_confirms_seven_joiners_without_resetting_reservations() {
             assert!(!host.verify_attach(seat, peer, 0, &challenge, join, &attach));
             assert!(host.commit_seat(seat, 0));
             assert!(!host.commit_seat(seat, 0));
+            if seats.is_empty() {
+                use eden_mainline_adapter::secure::member_control::Roster;
+                let mut host_control = host.take_seat_control(seat, 0).unwrap();
+                let mut guest_control = guest_key.take_member_control().unwrap();
+                assert!(host.take_seat_control(seat, 0).is_none());
+                assert!(guest_key.take_member_control().is_none());
+                let grant = host_control.grant();
+                let coordinator = [0xf1; 16];
+                let mut members = [[0; 16]; 8];
+                members[..2].copy_from_slice(&[coordinator, grant.member]);
+                members[..2].sort();
+                let roster = Roster::new(grant.roster_generation + 1, coordinator, members).unwrap();
+                let mut frame = [0; 512];
+                let mut extra = members;
+                extra[2] = [0xf2; 16];
+                extra[..3].sort();
+                let unadmitted = Roster::new(roster.generation(), coordinator, extra).unwrap();
+                assert!(host_control.seal_roster(unadmitted, &mut frame).is_none());
+                let len = host_control.seal_roster(roster, &mut frame).unwrap();
+                assert_eq!(guest_control.open_roster(&frame[..len]), Some(roster));
+            }
             seats.push(seat);
         }
     }

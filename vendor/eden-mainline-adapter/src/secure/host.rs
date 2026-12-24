@@ -7,6 +7,8 @@ use super::admission::{Admission, Availability, CONFIRM_MS, PENDING_LIMIT};
 use super::control::{self, AttachProof, Grant, GRANT_BYTES};
 use super::crypto::{confirm, cookie, nonce, start_host, Entropy, HandshakeError};
 use super::keys::EpochSecret;
+use super::member_control::{ActiveMembers, MemberControl, MemberSide};
+use std::sync::{Arc, Mutex};
 use super::seats::{SeatCounts, SeatId, Seats};
 use super::wire::{Context, Frame, Message, Packet, CAPABILITIES};
 
@@ -49,6 +51,7 @@ struct Completion {
     decision: Option<[u8; GRANT_BYTES]>,
     attach: Option<AttachProof>,
     proof_used: bool,
+    member_control: Option<Box<MemberControl>>,
 }
 
 /// A verified route allowed to complete an application Join.
@@ -64,6 +67,7 @@ pub struct Authenticated {
     pub peer: SocketAddrV4,
     pub(crate) key: Zeroizing<[u8; 32]>,
     pub(crate) grant: Option<Box<(Grant, AttachProof)>>,
+    pub(crate) member_control_taken: bool,
 }
 
 impl Authenticated {
@@ -73,6 +77,15 @@ impl Authenticated {
 
     pub fn attach_proof(&self, challenge: &[u8; 16], join_fields: &[u8]) -> Option<[u8; 32]> {
         self.grant.as_ref()?.1.sign(challenge, join_fields)
+    }
+
+    /// Transfer the control channel once after the application Join succeeds.
+    pub fn take_member_control(&mut self) -> Option<Box<MemberControl>> {
+        let grant = *self.grant()?;
+        if std::mem::replace(&mut self.member_control_taken, true) {
+            return None;
+        }
+        Some(Box::new(MemberControl::new(grant, &self.key, MemberSide::Member)))
     }
 
     pub fn session_key(&self) -> &[u8; 32] {
@@ -119,6 +132,7 @@ pub struct Host {
     seats: Option<Seats>,
     room_id: [u8; 16],
     roster_generation: u64,
+    active_members: Option<Arc<Mutex<ActiveMembers>>>,
     monotonic_ms: u64,
     hello_credit: u64,
 }
@@ -166,6 +180,7 @@ impl Host {
             seats,
             room_id,
             roster_generation: 0,
+            active_members: None,
             monotonic_ms: now_ms,
             hello_credit: HELLO_BURST,
         })
@@ -468,6 +483,7 @@ impl Host {
         }
         let mut decision = None;
         let mut attach = None;
+        let mut member_control = None;
         if let Some(seats) = &mut self.seats {
             let attempt_group = super::wire::join_group(id.context.guest);
             if self.completed.len() == REPLAY_LIMIT || seats.has_confirmed_attempt(attempt_group) {
@@ -501,13 +517,17 @@ impl Host {
                 &pending.guest_share,
                 &pending.response[71..],
             );
-            let (wire, credential) = control::seal(Grant {
+            let grant = Grant {
                 room: self.room_id,
                 member,
                 coordinator_generation: 1,
                 roster_generation: self.roster_generation,
                 capacity: seats.counts().capacity,
-            }, &key, &flight);
+            };
+            let (wire, credential) = control::seal(grant, &key, &flight);
+            if credential.is_some() {
+                member_control = Some(Box::new(MemberControl::new(grant, &key, MemberSide::Coordinator)));
+            }
             decision = Some(wire);
             attach = credential;
         } else {
@@ -533,6 +553,7 @@ impl Host {
             decision,
             attach,
             proof_used: false,
+            member_control,
         });
         Ok(Some(response))
     }
@@ -558,6 +579,7 @@ impl Host {
             peer,
             key: done.key.take()?,
             grant: None,
+            member_control_taken: false,
         };
         Some((authenticated, done.replay))
     }
@@ -577,7 +599,7 @@ impl Host {
             .find(|done| done.id.source == peer && done.replay.response == *reply)?;
         let seat = done.seat?;
         let key = done.key.take()?;
-        Some((seat, Authenticated { peer, key, grant: None }))
+        Some((seat, Authenticated { peer, key, grant: None, member_control_taken: false }))
     }
 
     pub fn control_reply(&self, peer: SocketAddrV4, sent: &Packet) -> Option<&[u8; GRANT_BYTES]> {
@@ -649,14 +671,31 @@ impl Host {
 
     pub fn commit_seat(&mut self, seat: SeatId, now: u64) -> bool {
         self.tick(now);
-        if !self.completed.iter().any(|done| done.seat == Some(seat) && done.proof_used) {
+        let Some(done) = self.completed.iter_mut().find(|done| {
+            done.seat == Some(seat) && done.proof_used
+        }) else {
             return false;
-        }
+        };
         if self.seats.as_mut().is_some_and(|seats| seats.admit(seat, self.monotonic_ms)) {
             self.roster_generation = self.roster_generation.saturating_add(1);
+            if let Some(control) = &mut done.member_control {
+                let active = self.active_members.get_or_insert_with(Default::default);
+                active.lock().unwrap_or_else(|e| e.into_inner())
+                    .add(seat, control.grant().member, self.roster_generation);
+                control.bind(seat, active);
+            }
             return true;
         }
         false
+    }
+
+    /// Transfer the matching channel only after the application committed this seat.
+    pub fn take_seat_control(&mut self, seat: SeatId, now: u64) -> Option<Box<MemberControl>> {
+        self.tick(now);
+        if !self.seats.as_ref()?.active(seat) {
+            return None;
+        }
+        self.completed.iter_mut().find(|done| done.seat == Some(seat))?.member_control.take()
     }
 
     pub fn release_seat(&mut self, seat: SeatId) -> bool {
@@ -667,6 +706,10 @@ impl Host {
         let released = seats.release(seat);
         if active && released {
             self.roster_generation = self.roster_generation.saturating_add(1);
+            if let Some(members) = &self.active_members {
+                members.lock().unwrap_or_else(|e| e.into_inner())
+                    .remove(seat, self.roster_generation);
+            }
         }
         released
     }

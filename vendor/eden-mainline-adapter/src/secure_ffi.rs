@@ -1,3 +1,5 @@
+mod multi_pair;
+
 use std::{
     ffi::c_void,
     io,

@@ -66,6 +66,12 @@ static int persistent_host_abi(void) {
     REQUIRE(eden_room_m1_next_attachment(host, &attachment) == EDEN_ROOM_V3_NO_RESULT);
     REQUIRE(eden_room_m1_host_work(host, 0, 37800, 1, &work) == EDEN_ROOM_V3_NO_RESULT);
     REQUIRE(work == NULL);
+    eden_room_m2_control* empty = NULL;
+    eden_room_m2_member_info info = {0};
+    REQUIRE(eden_room_m2_take_control(host, 0, 1, &empty, &info) == EDEN_ROOM_V3_NO_RESULT);
+    REQUIRE(empty == NULL);
+    eden_room_m2_control_stop(empty);
+    REQUIRE(EDEN_ROOM_M2_PAIR_OVERHEAD == 48);
     REQUIRE(eden_room_v3_stop(&host) == 0 && host == NULL);
     return 0;
 }
