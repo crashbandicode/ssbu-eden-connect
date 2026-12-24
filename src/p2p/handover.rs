@@ -126,6 +126,59 @@ pub static HOLD: Hold = Hold::new();
 /// once by a new room, by sleep or by leaving the game.
 pub const RETIRING_TRAFFIC: bool = false;
 
+/// How long a retiring creator's room may still send.
+const RETIRING_MS: u64 = 20_000;
+
+/// What a datagram of a retiring creator's room is.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy)]
+pub enum Outgoing<'a> {
+    /// A room message, as queued for a member.
+    Room(&'a [u8]),
+    /// The transport's own acknowledgement or keep-alive: no payload of the room's.
+    Transport,
+}
+
+/// The whole of what a retiring creator's room may still send, for the room transport to
+/// ask before each datagram once the creator's part is over. Nothing asks it yet: what
+/// would carry such a datagram past the end of the creator's visit is not written, and
+/// with the switch off `begin` gives nothing to ask.
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct Retiring {
+    until: u64,
+    members: [Option<std::net::SocketAddrV4>; 7],
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl Retiring {
+    /// At the end of the creator's part, for the members' own addresses. None with the
+    /// switch off.
+    pub fn begin(members: impl Iterator<Item = std::net::SocketAddrV4>, now: u64) -> Option<Self> {
+        Self::begin_if(RETIRING_TRAFFIC, members, now)
+    }
+
+    fn begin_if(on: bool, members: impl Iterator<Item = std::net::SocketAddrV4>, now: u64) -> Option<Self> {
+        if !on { return None; }
+        let mut kept = [None; 7];
+        for (slot, member) in kept.iter_mut().zip(members) { *slot = Some(member); }
+        Some(Self { until: now + RETIRING_MS, members: kept })
+    }
+
+    /// Whether `datagram` may go to `to` at `now`: only to a member's own address, only
+    /// within the twenty seconds, and only a sealed control frame of the room or the
+    /// transport's own acknowledgement or keep-alive. No room packet, no roster, no reply
+    /// to a join, nothing to anybody else.
+    pub fn permits(&self, to: std::net::SocketAddrV4, datagram: Outgoing<'_>, now: u64) -> bool {
+        now < self.until && self.members.contains(&Some(to)) && match datagram {
+            Outgoing::Room(message) => message.first() == Some(&crate::model::CONTROL_MESSAGE),
+            Outgoing::Transport => true,
+        }
+    }
+
+    /// A new room, sleep or leaving the game: over at once.
+    pub fn end(&mut self) { self.until = 0; }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,7 +243,35 @@ mod tests {
         assert_eq!(showing.at(u64::MAX - 1), Some(Notice::Running));
         showing.set(Notice::Done, 6_000);
         assert_eq!(showing.at(6_000), Some(Notice::Done));
-        // Off in this build.
-        assert!(!RETIRING_TRAFFIC);
+    }
+
+    #[test]
+    fn a_retiring_creator_sends_nothing_with_the_switch_off_and_only_its_scope_with_it_on() {
+        let [first, second, other]: [std::net::SocketAddrV4; 3] = ["203.0.113.5:4000", "198.51.100.7:4000", "192.0.2.9:4000"].map(|a| a.parse().unwrap());
+        // Off in this build: there is nothing to ask, so nothing is sent.
+        const { assert!(!RETIRING_TRAFFIC) };
+        assert!(Retiring::begin([first, second].into_iter(), 1_000).is_none());
+        assert!(Retiring::begin_if(false, [first, second].into_iter(), 1_000).is_none());
+        // On: the members' own addresses, sealed control frames and the transport's own
+        // acknowledgements, for twenty seconds.
+        let mut retiring = Retiring::begin_if(true, [first, second].into_iter(), 1_000).unwrap();
+        let control = [crate::model::CONTROL_MESSAGE, 1, 2, 3];
+        assert!(retiring.permits(first, Outgoing::Room(&control), 1_000));
+        assert!(retiring.permits(second, Outgoing::Transport, 20_999));
+        // Not to anybody else, not a room packet, a roster, a forwarded pair frame or an
+        // empty message, and not after the twenty seconds.
+        assert!(!retiring.permits(other, Outgoing::Room(&control), 1_000));
+        assert!(!retiring.permits(other, Outgoing::Transport, 1_000));
+        for kind in [5, 6, 2, crate::model::PAIR_MESSAGE, crate::model::CHALLENGE_MESSAGE] {
+            assert!(!retiring.permits(first, Outgoing::Room(&[kind, 1, 2, 3]), 1_000), "{kind}");
+        }
+        assert!(!retiring.permits(first, Outgoing::Room(&[]), 1_000));
+        assert!(!retiring.permits(first, Outgoing::Room(&control), 21_000));
+        assert!(!retiring.permits(first, Outgoing::Transport, 21_000));
+        // A new room, sleep or leaving the game ends it at once.
+        assert!(retiring.permits(first, Outgoing::Transport, 2_000));
+        retiring.end();
+        assert!(!retiring.permits(first, Outgoing::Transport, 2_000));
+        assert!(!retiring.permits(first, Outgoing::Room(&control), 2_000));
     }
 }
