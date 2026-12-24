@@ -157,7 +157,7 @@ mod tests {
         let krpc = b"d1:ad2:id20:abcdefghijklmnopqrste1:q4:ping1:t4:test1:y1:qe";
         assert_eq!(queues.ingest(from, b"EDP3"), Ingress::Consumed);
         let mut packet = [0; 136];
-        packet[..6].copy_from_slice(b"EDP3\x05\x01");
+        packet[..6].copy_from_slice(b"EDP3\x06\x01");
         let control = &packet[..];
         assert_eq!(queues.ingest(from, b"do not interpret transport bytes"), Ingress::NotMine);
         for _ in 0..MAX_CONTROL {

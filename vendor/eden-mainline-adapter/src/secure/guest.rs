@@ -403,7 +403,7 @@ impl Guest {
         let Some(verified) = &control.verified else {
             // A single early control record can follow the same recovery
             // flight even when UDP reorders the two datagrams.
-            if control.early.is_none() && bytes.starts_with(b"EDMC\x05") {
+            if control.early.is_none() && bytes.starts_with(b"EDMC\x06") {
                 control.early = bytes.try_into().ok().map(|packet| (peer, packet));
             }
             return;

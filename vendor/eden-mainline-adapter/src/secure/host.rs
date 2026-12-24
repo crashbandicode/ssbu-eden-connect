@@ -305,11 +305,11 @@ impl Host {
     }
 
     #[inline(never)]
-    pub(super) fn receive_invites(
+    pub(super) fn receive_invites<const INVITES: usize>(
         &mut self,
         source: SocketAddrV4,
         bytes: &[u8],
-        invites: [Option<Invite<'_>>; 2],
+        invites: [Option<Invite<'_>>; INVITES],
         now_ms: u64,
         entropy: &mut impl Entropy,
     ) -> Result<Option<Packet>, HandshakeError> {
@@ -317,11 +317,11 @@ impl Host {
     }
 
     #[inline(never)]
-    pub(super) fn receive_timed(
+    pub(super) fn receive_timed<const INVITES: usize>(
         &mut self,
         source: SocketAddrV4,
         bytes: &[u8],
-        mut invites: [Option<Invite<'_>>; 2],
+        mut invites: [Option<Invite<'_>>; INVITES],
         now_ms: u64,
         entropy: &mut impl Entropy,
         clock: impl FnOnce() -> u64,
@@ -383,11 +383,11 @@ impl Host {
         }
     }
 
-    fn share(
+    fn share<const INVITES: usize>(
         &mut self,
         id: Identity,
         guest_share: &[u8],
-        invites: [Option<Invite<'_>>; 2],
+        invites: [Option<Invite<'_>>; INVITES],
         now: u64,
         entropy: &mut impl Entropy,
     ) -> Result<Option<Packet>, HandshakeError> {
@@ -446,11 +446,11 @@ impl Host {
         Ok(Some(response))
     }
 
-    fn finish(
+    fn finish<const INVITES: usize>(
         &mut self,
         id: Identity,
         confirmation: &[u8],
-        invites: [Option<Invite<'_>>; 2],
+        invites: [Option<Invite<'_>>; INVITES],
         now: u64,
         entropy: &mut impl Entropy,
         clock: impl FnOnce() -> u64,
@@ -703,6 +703,14 @@ impl Host {
 
     pub(super) fn cohort(&self) -> Option<[u8; 32]> {
         self.active_members.as_ref()?.try_lock().ok()?.cohort
+    }
+
+    pub(super) fn disarm_planned_successor(&mut self, now: u64, has_invites: bool) {
+        self.active_members.as_ref().expect("restored successor")
+            .lock().unwrap_or_else(|error| error.into_inner()).fenced = false;
+        if has_invites {
+            self.admission.activate_transferred_invites(now);
+        }
     }
 
     pub(super) fn requires_lease(&self) -> bool {

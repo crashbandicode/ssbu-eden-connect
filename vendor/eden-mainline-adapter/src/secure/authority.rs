@@ -95,7 +95,7 @@ impl AuthorityRoster {
         self.generation
     }
 
-    fn find(&self, member: MemberId) -> Option<(usize, VoterIdentity)> {
+    pub(super) fn find(&self, member: MemberId) -> Option<(usize, VoterIdentity)> {
         self.members
             .iter()
             .copied()
@@ -392,7 +392,7 @@ impl Voter {
         Some((request.coordinator, request.term, request.sequence))
     }
 
-    fn sign(&self, message: &[u8]) -> Ballot {
+    pub(super) fn sign(&self, message: &[u8]) -> Ballot {
         Ballot {
             member: self.member,
             signature: self.signer.sign(message).to_bytes(),
@@ -535,7 +535,6 @@ pub struct Lease {
 }
 
 impl Lease {
-    #[cfg(not(target_os = "switch"))]
     pub(crate) fn owned_by(&self, voter: &Voter) -> bool {
         self.tenure.ptr_eq(&Arc::downgrade(&voter.tenure))
     }

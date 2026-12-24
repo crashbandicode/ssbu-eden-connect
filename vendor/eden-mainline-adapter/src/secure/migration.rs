@@ -14,6 +14,7 @@ use super::control::Grant;
 use super::member_control::{MemberControl, MemberSide};
 use super::pair_session::PairSession;
 use super::pairs::PairIdentity;
+use super::planned_handover::{PlannedHandover, Preparation, Retirement};
 
 pub const SNAPSHOT_BYTES: usize = 252;
 
@@ -28,6 +29,7 @@ pub struct MemberRoute {
 pub struct MigrationState {
     adopted: Arc<AtomicBool>,
     cohort: Option<([u8; 32], Weak<()>)>,
+    pub(super) planned_chair: Option<MemberId>,
     room: [u8; 16],
     term: u64,
     roster_generation: u64,
@@ -59,7 +61,7 @@ impl VerifiedRoute {
     ) -> Box<MemberControl> {
         let mut exporter = Zeroizing::new([0; 32]);
         Hkdf::<Sha256>::new(Some(certificate), &self.migration[..])
-            .expand(b"multi/v5/member-migration/control", &mut exporter[..])
+            .expand(b"multi/v6/member-migration/control", &mut exporter[..])
             .expect("fixed key length");
         Box::new(MemberControl::new(grant, &exporter, side))
     }
@@ -93,6 +95,10 @@ impl RestoredMember {
     pub(super) fn live(&self) -> bool {
         self.member_live.strong_count() != 0 && self.route_live.strong_count() != 0
     }
+
+    pub(super) fn lifetimes(&self) -> (Weak<()>, Weak<()>) {
+        (self.member_live.clone(), self.route_live.clone())
+    }
 }
 
 pub struct Successor {
@@ -103,6 +109,7 @@ pub struct Successor {
     pub(super) roster_generation: u64,
     pub(super) members: [Option<RestoredMember>; 7],
     pub(super) lease: Lease,
+    pub(super) planned: Option<[u8; 32]>,
     pub(super) invite: Option<MigrationInvite>,
     pub(super) sampled_utc_ms: u64,
     pub(super) sampled_monotonic_ms: u64,
@@ -174,6 +181,7 @@ impl MigrationState {
         Some(Self {
             adopted: Arc::default(),
             cohort: None,
+            planned_chair: None,
             room,
             term,
             roster_generation,
@@ -323,6 +331,61 @@ impl MigrationState {
         )
     }
 
+    /// Verify the old coordinator's exact commitment before staging returning routes.
+    pub fn verifies_preparation(&self, plan: &PlannedHandover<'_>, prepared: &Preparation) -> bool {
+        let (Some(chair), Some((cohort, _))) = (self.planned_chair, &self.cohort) else {
+            return false;
+        };
+        self.current() && *cohort == plan.predecessor.fingerprint()
+            && plan.verifies_prepared(self, chair, prepared)
+    }
+
+    /// Validate the source of a planned retirement against the exact authenticated snapshot.
+    pub fn verifies_planned(&self, plan: &PlannedHandover<'_>, retirement: &Retirement) -> bool {
+        let (Some(chair), Some((cohort, _))) = (self.planned_chair, &self.cohort) else {
+            return false;
+        };
+        self.current() && *cohort == plan.predecessor.fingerprint()
+            && plan.verifies_retired(self, chair, retirement)
+    }
+
+    pub(super) fn live_invite(&self, conservative_utc_ms: u64, grace_ms: u64) -> Option<MigrationInvite> {
+        self.invite.as_ref().filter(|invite| {
+            conservative_utc_ms != 0 && conservative_utc_ms < invite.deadline_ms
+                && conservative_utc_ms < invite.display_until_ms.saturating_add(grace_ms)
+        }).and_then(|invite| Some(MigrationInvite {
+            deadline_ms: invite.deadline_ms,
+            display_until_ms: invite.display_until_ms,
+            current: RoomCode::parse(*invite.current.as_bytes()).ok()?,
+            previous: invite.previous.as_ref()
+                .filter(|(_, until)| conservative_utc_ms < *until)
+                .and_then(|(code, until)| Some((RoomCode::parse(*code.as_bytes()).ok()?, *until))),
+        }))
+    }
+
+    /// Only the named successor of a verified irrevocable retirement may stage
+    /// a room which can later leave the short-lived election lease.
+    pub fn authorize_planned(
+        &self, lease: Lease, voter: &Voter, plan: &PlannedHandover<'_>,
+        receipts: (&Preparation, &Retirement), clocks: (u64, u64), routes: &[VerifiedRoute],
+    ) -> Option<Successor> {
+        if voter.identity().member != plan.candidate
+            || !lease.owned_by(voter)
+            || lease.predecessor != Some(plan.predecessor.fingerprint())
+            || !self.verifies_preparation(plan, receipts.0) || !self.verifies_planned(plan, receipts.1)
+        {
+            return None;
+        }
+        let mut successor = self.authorize(
+            lease, plan.survivors, plan.candidate, self.term.checked_add(1)?, clocks, routes,
+        )?;
+        // A transfer may cross the display boundary while the code is still
+        // inside its promised grace. The ordinary restore path stays display-only.
+        successor.invite = self.live_invite(clocks.1, super::driver::GRACE_MS);
+        successor.planned = Some(plan.manifest);
+        Some(successor)
+    }
+
     /// Establish the follower control only after accepting a live quorum
     /// certificate. The caller retires the former coordinator channel.
     pub fn follow(
@@ -441,17 +504,8 @@ impl MigrationState {
             roster_generation: voters.generation(),
             members,
             lease,
-            invite: self.invite.as_ref().filter(|invite| {
-                conservative_utc_ms != 0 && conservative_utc_ms < invite.deadline_ms
-                    && conservative_utc_ms < invite.display_until_ms
-            }).and_then(|invite| Some(MigrationInvite {
-                deadline_ms: invite.deadline_ms,
-                display_until_ms: invite.display_until_ms,
-                current: RoomCode::parse(*invite.current.as_bytes()).ok()?,
-                previous: invite.previous.as_ref()
-                    .filter(|(_, until)| conservative_utc_ms < *until)
-                    .and_then(|(code, until)| Some((RoomCode::parse(*code.as_bytes()).ok()?, *until))),
-            })),
+            planned: None,
+            invite: self.live_invite(conservative_utc_ms, 0),
             sampled_utc_ms: conservative_utc_ms,
             sampled_monotonic_ms: now_monotonic_ms,
         })

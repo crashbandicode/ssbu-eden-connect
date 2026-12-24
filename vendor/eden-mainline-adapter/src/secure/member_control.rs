@@ -533,6 +533,7 @@ impl MemberControl {
         }
         let current = Arc::new(());
         snapshot.bind_cohort(self.cohort?, Arc::downgrade(&current));
+        snapshot.planned_chair = Some(self.roster?.coordinator);
         snapshot.share_adoption(self.adopted.clone());
         self.latest_snapshot = Some(current);
         self.rx = sequence;

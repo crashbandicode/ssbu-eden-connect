@@ -118,6 +118,14 @@ impl Admission {
         true
     }
 
+    pub(super) fn activate_transferred_invites(&mut self, now: u64) {
+        self.now = self.now.max(now);
+        self.opened = self.now;
+        self.last_activity = self.now;
+        self.inherited_until = None;
+        self.state = Availability::Open;
+    }
+
     pub(super) fn close(&mut self) {
         self.state = Availability::Closed;
     }

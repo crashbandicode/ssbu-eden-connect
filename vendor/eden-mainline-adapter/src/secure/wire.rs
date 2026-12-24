@@ -11,7 +11,7 @@ pub(super) fn join_group(nonce: Nonce) -> JoinGroup {
 
 pub(super) type RoomTag = [u8; 16];
 
-pub(super) const MAGIC: &[u8; 5] = b"EDP3\x05";
+pub(super) const MAGIC: &[u8; 5] = b"EDP3\x06";
 // Bind the wire revision and both offers into the authenticated transcript.
 const AUTH_DOMAIN: &[u8; 5] = MAGIC;
 pub(super) const CAPABILITIES: u32 = 1 << 8;
@@ -104,13 +104,13 @@ fn persistent_offers_require_valid_capacity_and_known_required_bits() {
 }
 
 #[test]
-fn revision_five_context_has_canonical_layout() {
+fn revision_six_context_has_canonical_layout() {
     let mut context = Context::fresh(3, [9; 16]);
     context.slot = PREVIOUS;
     context.guest_offer = CAPABILITIES | 2; // Optional bits remain in the transcript.
     let tag = [8; 16];
     let hello = context.packet(Message::Hello, &tag);
-    assert_eq!(&hello[..6], b"EDP3\x05\x01");
+    assert_eq!(&hello[..6], b"EDP3\x06\x01");
     assert_eq!(&hello[71..87], &tag);
     assert_eq!(&hello[62..71], &[1, 0, 0, 1, 2, 0, 0, 0, 0]);
     assert!(Frame::parse(&hello).is_some());
@@ -142,7 +142,8 @@ impl<'a> Frame<'a> {
     // Only the previous released secure format can plausibly share this
     // invitation's discovery records. These frames are never authenticated.
     pub fn previous_hint(input: &'a [u8]) -> Option<Self> {
-        let frame = Self::parse_revision(input, 4, 0)?;
+        let frame = Self::parse_revision(input, 5, CAPABILITIES)
+            .or_else(|| Self::parse_revision(input, 4, 0))?;
         matches!(frame.kind, Message::Hello | Message::Ready).then_some(frame)
     }
 

@@ -11,6 +11,7 @@ mod host;
 mod marks;
 pub mod member_control;
 pub mod migration;
+pub mod planned_handover;
 mod pair_delivery;
 pub mod pair_session;
 pub mod pairs;

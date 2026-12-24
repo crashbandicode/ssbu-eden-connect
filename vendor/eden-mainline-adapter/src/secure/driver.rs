@@ -32,7 +32,7 @@ const JOIN_WINDOW_MS: u64 = 12_000;
 const READY_MS: u64 = 600;
 pub(super) const DISPLAY_MS: u64 = 300_000;
 const PREVIEW_MS: u64 = 8_000;
-const GRACE_MS: u64 = 60_000;
+pub(super) const GRACE_MS: u64 = 60_000;
 const HOST_LAN_PORT: u16 = 52_362;
 const GUEST_LAN_PORT: u16 = 52_363;
 
@@ -168,6 +168,8 @@ struct Rotation {
     prepared: Option<Prepared>,
     preview_code: Option<RoomCode>,
     grace: Option<Grace>,
+    inherited_grace: Option<Box<Grace>>,
+    transferred_until: Option<u64>,
 }
 
 impl Rotation {
@@ -176,8 +178,17 @@ impl Rotation {
             serial, next_serial: serial, generation: 1, display_until: None,
             refresh_marked: false, preview_wait_until: None, display_ended: false,
             lan_words: false, lan_publications: false, edge: None, prepared: None,
-            preview_code: None, grace: None,
+            preview_code: None, grace: None, inherited_grace: None, transferred_until: None,
         }
+    }
+
+    fn current_invite_until(&self, display_until: u64) -> u64 {
+        let grace_until = display_until.saturating_add(GRACE_MS);
+        self.transferred_until.map_or(grace_until, |until| until.min(grace_until))
+    }
+
+    fn aliases(&self) -> impl Iterator<Item = &Grace> {
+        self.grace.iter().chain(self.inherited_grace.as_deref())
     }
 }
 
@@ -213,6 +224,7 @@ pub struct Progress {
 /// Detached derivation work for a host that already has gameplay to service.
 /// Run it away from the socket worker, then return the result to that worker.
 pub struct HostDerivation {
+    owner: std::sync::Weak<()>,
     revision: u64,
     room: [u8; 16],
     code: RoomCode,
@@ -222,6 +234,7 @@ pub struct HostDerivation {
 
 /// A fresh invitation prepared after an explicit local reopen action.
 pub struct HostReopen {
+    owner: std::sync::Weak<()>,
     revision: u64,
     room: [u8; 16],
     code: RoomCode,
@@ -232,10 +245,10 @@ impl HostReopen {
     pub fn run(self) -> HostDerived {
         match Workspace::allocate() {
             Ok(workspace) => HostDerivation {
-                revision: self.revision, room: self.room, code: self.code, epoch: self.epoch, workspace,
+                owner: self.owner, revision: self.revision, room: self.room, code: self.code, epoch: self.epoch, workspace,
             }.run(),
             Err(error) => HostDerived {
-                revision: self.revision, room: self.room, code: self.code, epoch: self.epoch,
+                owner: self.owner, revision: self.revision, room: self.room, code: self.code, epoch: self.epoch,
                 workspace: None, keys: Err(error),
             },
         }
@@ -243,6 +256,7 @@ impl HostReopen {
 }
 
 pub struct HostDerived {
+    owner: std::sync::Weak<()>,
     revision: u64,
     room: [u8; 16],
     code: RoomCode,
@@ -255,7 +269,7 @@ impl HostDerivation {
     pub fn run(mut self) -> HostDerived {
         let keys = self.workspace.derive(&self.code, self.epoch);
         HostDerived {
-            revision: self.revision, room: self.room, code: self.code, epoch: self.epoch,
+            owner: self.owner, revision: self.revision, room: self.room, code: self.code, epoch: self.epoch,
             workspace: Some(self.workspace), keys,
         }
     }
@@ -263,6 +277,34 @@ impl HostDerivation {
 
 /// Owns one invitation and its DHT generations on the bound socket.
 /// The calling worker owns clocks, entropy, rate-limited ticks and transport handoff.
+const PLANNED_TRANSFER_MS: u64 = 20_000;
+
+struct FrozenAdmission {
+    manifest: [u8; 32],
+    until: u64,
+    snapshot: Option<Box<super::migration::MigrationState>>,
+    prepared: Option<super::planned_handover::Preparation>,
+}
+
+struct StandbyAdmission {
+    manifest: [u8; 32],
+    snapshot: std::sync::Weak<()>,
+    routes: [Option<StandbyRoute>; 7],
+}
+
+struct StandbyRoute {
+    seat: super::SeatId,
+    member: std::sync::Weak<()>,
+    route: std::sync::Weak<()>,
+}
+
+enum PlannedAdmission {
+    Serving,
+    Frozen(Box<FrozenAdmission>),
+    Retired([u8; 32], super::planned_handover::Retirement),
+    Standby(Box<StandbyAdmission>),
+}
+
 pub struct SecureRendezvous {
     dht: Rendezvous,
     routing_started: bool,
@@ -273,9 +315,15 @@ pub struct SecureRendezvous {
     queued_derivation: Option<Box<HostDerivation>>,
     kdf_running: Option<u64>,
     derived: Option<Box<(RoomCode, u64, EpochSecret)>>,
+    // Room and revision can both recur on a successor. A late callback
+    // must not even clear the next worker's in-flight job.
+    worker_owner: std::sync::Arc<()>,
     admission_revision: u64,
     authority_lease: Option<Box<super::authority::Lease>>,
     authority_retired: bool,
+    planned_admission: PlannedAdmission,
+    waiting_eligible: bool,
+    reopen_on_waiting_edge: bool,
     paused: bool,
     reopening: bool,
     side: Side,
@@ -372,7 +420,7 @@ impl SecureRendezvous {
         let (now_mono, utc_ms) = clocks;
         let super::migration::Successor {
             room, coordinator, capacity, roster_generation, members, lease, invite,
-            sampled_utc_ms, sampled_monotonic_ms, current_snapshot,
+            sampled_utc_ms, sampled_monotonic_ms, current_snapshot, planned,
         } = next;
         if current_snapshot.strong_count() == 0 { return Err(io::ErrorKind::InvalidData.into()); }
         let elapsed = now_mono.checked_sub(sampled_monotonic_ms)
@@ -385,15 +433,22 @@ impl SecureRendezvous {
                 .and_then(|value| now_mono.checked_add(value))
         };
         let active = invite.and_then(|invite| {
-            let display_until = remaining(invite.display_until_ms)
-                .filter(|until| until - now_mono <= DISPLAY_MS)?;
+            let original_display = remaining(invite.display_until_ms)
+                .filter(|until| until - now_mono <= DISPLAY_MS);
             let expires = remaining(invite.deadline_ms)?;
-            Some((invite, display_until, expires))
+            if planned.is_some() {
+                let cutoff = remaining(invite.display_until_ms.saturating_add(GRACE_MS))
+                    .map(|until| until.min(expires));
+                // Promotion produces the first visible code in this term.
+                Some((invite, now_mono, expires, Some(cutoff?)))
+            } else {
+                Some((invite, original_display?, expires, None))
+            }
         });
-        let display_until = active.as_ref().map(|(_, until, _)| *until);
-        let expires = active.as_ref().map_or(now_mono, |(_, _, expires)| *expires);
-        let (code, previous) = active.map_or((None, None), |(invite, _, _)| {
-            (Some(invite.current), invite.previous)
+        let display_until = active.as_ref().map(|(_, until, _, _)| *until);
+        let expires = active.as_ref().map_or(now_mono, |(_, _, expires, _)| *expires);
+        let (code, previous, transferred_until) = active.map_or((None, None, None), |(invite, _, _, cutoff)| {
+            (Some(invite.current), invite.previous, cutoff)
         });
         // An absent or expired invitation needs no KDF or discovery target.
         let derive_utc = (utc_ms / 1_000).max(1);
@@ -413,8 +468,9 @@ impl SecureRendezvous {
         host.seed_cohort(lease.cohort(), lease.chair.verification_key);
         let mut rotation = next.rotation.take().expect("persistent successor");
         rotation.display_until = display_until;
+        rotation.transferred_until = transferred_until.or_else(|| planned.and(display_until));
         if let Some((code, expiry)) = previous {
-            if let Some(until) = remaining(expiry).filter(|_| expires > now_mono) {
+            if let Some(until) = remaining(expiry).map(|end| end.min(expires)).filter(|_| expires > now_mono) {
                 let window = EpochWindow::at(derive_utc);
                 let keys = next.workspace.as_mut().expect("successor workspace")
                     .derive(&code, window.current)?;
@@ -442,11 +498,27 @@ impl SecureRendezvous {
         if !next.install_authority(lease, finished) {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        if display_until.is_some_and(|until| finished >= until) {
+        // On planned transfer the synthetic display boundary is immediate.
+        // Keep the actual admission deadline until activation. Ticking an
+        // expired standby wipes its cookie key, so it must reopen normally.
+        if planned.is_none() && display_until.is_some_and(|until| finished >= until) {
             next.host.as_mut().expect("persistent successor")
                 .restore(room, coordinator, roster_generation, finished, finished);
         }
-        next.update_admission(finished);
+        if let Some(manifest) = planned {
+            let mut routes = [const { None }; 7];
+            for (slot, seat) in routes.iter_mut().zip(seats.iter().flatten()) {
+                let (member, route) = seat.route.lifetimes();
+                *slot = Some(StandbyRoute { seat: seat.seat, member, route });
+            }
+            next.planned_admission = PlannedAdmission::Standby(Box::new(StandbyAdmission {
+                manifest, snapshot: current_snapshot, routes,
+            }));
+            next.waiting_eligible = false;
+            next.dht.0.set_publication_enabled(false);
+        } else {
+            next.update_admission(finished);
+        }
         Ok(super::migration::RestoredHost { driver: next, seats })
     }
 
@@ -463,8 +535,25 @@ impl SecureRendezvous {
         for ((slot, member), virtual_ip) in members.iter_mut().zip(roster.members()).zip(mapping.addresses) {
             *slot = Some(super::migration::MemberRoute { member: *member, virtual_ip });
         }
+        if let PlannedAdmission::Frozen(frozen) = &self.planned_admission {
+            if now_ms >= frozen.until {
+                return None;
+            }
+            if let Some(snapshot) = &frozen.snapshot {
+                if snapshot.scope().2 != roster.generation()
+                    || !snapshot.members().iter().flatten().eq(members.iter().flatten())
+                {
+                    return None;
+                }
+                return control.seal_migration(snapshot, output);
+            }
+        }
         let snapshot = self.migration_snapshot(&roster, members, utc_ms, now_ms)?;
-        control.seal_migration(&snapshot, output)
+        let written = control.seal_migration(&snapshot, output)?;
+        if let PlannedAdmission::Frozen(frozen) = &mut self.planned_admission {
+            frozen.snapshot = Some(Box::new(snapshot));
+        }
+        Some(written)
     }
 
     /// Collect live invitation deadlines for an admitted member control
@@ -491,10 +580,18 @@ impl SecureRendezvous {
         {
             return None;
         }
-        let invite = (utc_ms != 0 && !self.paused && now_ms < expiry).then(|| {
+        let frozen = matches!(self.planned_admission, PlannedAdmission::Frozen(_));
+        let invite = (utc_ms != 0 && (!self.paused || frozen) && now_ms < expiry).then(|| {
             let rotation = self.rotation.as_ref()?;
-            let display_until = rotation.display_until.filter(|&until| now_ms < until)?;
-            let utc_deadline = |until: u64| utc_ms.checked_add(until.checked_sub(now_ms)?);
+            let display_until = rotation.display_until?;
+            if now_ms >= display_until && (!frozen || now_ms >= rotation.current_invite_until(display_until))
+            {
+                return None;
+            }
+            let utc_deadline = |until: u64| {
+                if until >= now_ms { utc_ms.checked_add(until - now_ms) }
+                else { utc_ms.checked_sub(now_ms - until) }
+            };
             let current = RoomCode::parse(*self.code.as_ref()?.as_bytes()).ok()?;
             let previous = rotation.grace.as_ref().filter(|grace| grace.until > now_ms)
                 .and_then(|grace| Some((RoomCode::parse(*grace.code.as_bytes()).ok()?,
@@ -561,9 +658,13 @@ impl SecureRendezvous {
             queued_derivation: None,
             kdf_running: None,
             derived: None,
+            worker_owner: std::sync::Arc::default(),
             admission_revision: 1,
             authority_lease: None,
             authority_retired: false,
+            planned_admission: PlannedAdmission::Serving,
+            waiting_eligible: true,
+            reopen_on_waiting_edge: false,
             paused: false,
             reopening: false,
             side,
@@ -629,7 +730,9 @@ impl SecureRendezvous {
 
     pub fn code_display(&self) -> CodeDisplay<'_> {
         let now = self.monotonic.max(self.clock.now());
-        if self.paused || self.host.as_ref().is_some_and(|host| {
+        if self.paused || !self.waiting_eligible
+            || !matches!(self.planned_admission, PlannedAdmission::Serving)
+            || self.host.as_ref().is_some_and(|host| {
             self.authority_lease.as_ref().map_or_else(|| host.requires_lease(), |lease| {
                 host.cohort() != Some(lease.cohort()) || !lease.valid_for(host.room_id(), now)
             })
@@ -729,13 +832,19 @@ impl SecureRendezvous {
     }
 
     pub fn complete_host_derivation(&mut self, work: HostDerived) -> io::Result<bool> {
-        if self.kdf_running != Some(work.revision)
+        if !work.owner.ptr_eq(&std::sync::Arc::downgrade(&self.worker_owner))
+            || self.kdf_running != Some(work.revision)
             || self.host.as_ref().map(Host::room_id) != Some(work.room)
         {
             return Ok(false);
         }
         self.kdf_running = None;
         if work.revision != self.admission_revision || self.paused || !self.advertised {
+            // A freeze revokes the derived result but retains the one workspace.
+            // The next serving tick can reuse it after a cancelled transfer.
+            if !self.authority_retired && !self.paused && self.advertised {
+                self.workspace = work.workspace;
+            }
             return Ok(false);
         }
         self.workspace = work.workspace;
@@ -746,7 +855,7 @@ impl SecureRendezvous {
     /// Enable authority fencing for a persistent room or install a renewal.
     /// An expired room remains paused until its existing resume path succeeds.
     pub fn install_authority(&mut self, mut lease: super::authority::Lease, now_ms: u64) -> bool {
-        if self.authority_retired {
+        if self.authority_retired || matches!(self.planned_admission, PlannedAdmission::Standby(_)) {
             return false;
         }
         let Some(host) = self.host.as_mut().filter(|host| host.persistent()) else { return false; };
@@ -789,6 +898,207 @@ impl SecureRendezvous {
         true
     }
 
+    /// Freeze admissions at the socket owner while leaving existing room routes live.
+    pub fn freeze_planned(&mut self, manifest: [u8; 32], now: u64) -> bool {
+        let now = self.sample().max(now);
+        let Some(host) = self.host.as_mut().filter(|host| host.persistent()) else { return false; };
+        if manifest == [0; 32] || self.authority_retired
+            || !matches!(self.planned_admission, PlannedAdmission::Serving)
+            || host.requires_lease() || self.authority_lease.is_some()
+            || self.rotation.as_ref().is_some_and(|rotation| {
+                rotation.transferred_until.is_some()
+                    || rotation.inherited_grace.as_ref().is_some_and(|alias| now < alias.until)
+            })
+        {
+            return false;
+        }
+        let (Some(until), Some(revision)) = (now.checked_add(PLANNED_TRANSFER_MS),
+            self.admission_revision.checked_add(1))
+        else { return false; };
+        self.revoke_waiting(now, revision);
+        self.planned_admission = PlannedAdmission::Frozen(Box::new(FrozenAdmission {
+            manifest, until, snapshot: None, prepared: None,
+        }));
+        true
+    }
+
+    // Keep the worker's workspace on short scene edges. Explicit pause
+    // remains available to release it on a longer resource suspension.
+    fn revoke_waiting(&mut self, now: u64, revision: u64) {
+        self.waiting_eligible = false;
+        self.reopen_on_waiting_edge = false;
+        self.admission_revision = revision;
+        self.host.as_mut().expect("persistent host").pause(now);
+        self.reopening = false;
+        if let Some(queued) = self.queued_derivation.take() {
+            self.workspace = Some(queued.workspace);
+        }
+        self.derived = None;
+        self.queued.clear();
+        self.candidates.clear();
+        self.dht.0.set_publication_enabled(false);
+    }
+
+    pub fn cancel_planned(&mut self, manifest: [u8; 32]) -> bool {
+        if !matches!(&self.planned_admission, PlannedAdmission::Frozen(frozen)
+            if frozen.manifest == manifest)
+        {
+            return false;
+        }
+        self.planned_admission = PlannedAdmission::Serving;
+        self.authority_lease = None;
+        if let Some(host) = &mut self.host {
+            host.disarm_planned_successor(0, false);
+        }
+        true
+    }
+
+    /// Sign an exact live snapshot before the successor prepares its transport.
+    pub fn prepare_planned(
+        &mut self, plan: &super::planned_handover::PlannedHandover<'_>,
+        voter: &super::authority::Voter, now: u64,
+    ) -> Option<&super::planned_handover::Preparation> {
+        let now = self.sample().max(now);
+        let PlannedAdmission::Frozen(frozen) = &mut self.planned_admission else { return None; };
+        let snapshot = frozen.snapshot.as_ref()?;
+        let (room, term, generation) = snapshot.scope();
+        let host = self.host.as_ref()?;
+        let lease = self.authority_lease.as_ref()?;
+        if frozen.manifest != plan.manifest || now >= frozen.until
+            || host.room_id() != room || host.coordinator_generation() != term
+            || host.roster_generation() != Some(generation)
+            || host.coordinator_member()? != voter.identity().member
+            || !lease.owned_by(voter) || !lease.valid_for(room, now)
+            || lease.cohort() != plan.predecessor.fingerprint()
+        {
+            return None;
+        }
+        let body = plan.retirement_body(snapshot, voter)?;
+        let prepared = frozen.prepared.get_or_insert_with(|| {
+            super::planned_handover::Preparation::sign(body, voter)
+        });
+        (prepared.as_bytes()[..80] == body).then_some(prepared)
+    }
+
+    /// Permanently fence this worker, then sign the exact result. A lost reliable
+    /// receipt can only be retried as the same retirement on this worker.
+    pub fn retire_planned(
+        &mut self, plan: &super::planned_handover::PlannedHandover<'_>,
+        voter: &super::authority::Voter, now: u64,
+    ) -> Option<&super::planned_handover::Retirement> {
+        let now = self.sample().max(now);
+        if !matches!(self.planned_admission, PlannedAdmission::Retired(..)) {
+            let PlannedAdmission::Frozen(frozen) = &self.planned_admission else { return None; };
+            let snapshot = frozen.snapshot.as_ref()?;
+            let prepared = frozen.prepared.as_ref()?;
+            let host = self.host.as_ref()?;
+            let (room, term, generation) = snapshot.scope();
+            let lease = self.authority_lease.as_ref()?;
+            if frozen.manifest != plan.manifest || now >= frozen.until
+                || host.room_id() != room || host.coordinator_generation() != term
+                || host.roster_generation() != Some(generation)
+                || host.coordinator_member()? != voter.identity().member
+                || !lease.owned_by(voter) || !lease.valid_for(room, now)
+                || lease.cohort() != plan.predecessor.fingerprint()
+            {
+                return None;
+            }
+            let body = plan.retirement_body(snapshot, voter)?;
+            if prepared.as_bytes()[..80] != body || !self.retire_coordinator(term, now) {
+                return None;
+            }
+            self.retire();
+            self.planned_admission = PlannedAdmission::Retired(
+                plan.manifest, super::planned_handover::Retirement::sign(body, voter),
+            );
+        }
+        match &self.planned_admission {
+            PlannedAdmission::Retired(manifest, receipt) if *manifest == plan.manifest => Some(receipt),
+            _ => None,
+        }
+    }
+
+    /// Commit the previously staged instance after the caller installs every
+    /// returning control. Admission still requires a fresh waiting-scene edge.
+    pub fn activate_planned(
+        &mut self, manifest: [u8; 32], installed: &[super::SeatId], now: u64,
+    ) -> bool {
+        let now = self.sample().max(now);
+        let PlannedAdmission::Standby(standby) = &self.planned_admission else { return false; };
+        let Some(host) = self.host.as_mut() else { return false; };
+        let Some(lease) = &self.authority_lease else { return false; };
+        let phase = host.tick(now);
+        if standby.manifest != manifest || standby.snapshot.strong_count() == 0
+            || phase == Availability::Closed
+            || !host.coordinator_member().zip(host.roster_generation())
+                .is_some_and(|(member, generation)| lease.bound_to(member, generation))
+            || installed.len() != standby.routes.iter().flatten().count()
+            || standby.routes.iter().flatten().any(|binding| {
+                !installed.contains(&binding.seat) || !host.seat_live(binding.seat, now)
+                    || binding.member.strong_count() == 0
+                    || binding.route.strong_count() == 0
+            })
+            || !self.authority_allows(now)
+        {
+            return false;
+        }
+        let has_invites = self.code.is_some() && phase == Availability::Open;
+        if !has_invites {
+            self.retire();
+        }
+        self.host.as_mut().expect("staged host").disarm_planned_successor(now, has_invites);
+        self.authority_lease = None;
+        self.planned_admission = PlannedAdmission::Serving;
+        self.reopen_on_waiting_edge = true;
+        true
+    }
+
+    /// The caller must revoke this permit on every transition out of its
+    /// current waiting-room visit, before dispatching any more socket work.
+    pub fn set_waiting_eligible(&mut self, eligible: bool, now: u64) -> bool {
+        if !self.host.as_ref().is_some_and(Host::persistent)
+            || (eligible && !matches!(self.planned_admission, PlannedAdmission::Serving))
+            || self.authority_retired
+        {
+            return false;
+        }
+        if self.waiting_eligible != eligible {
+            if eligible {
+                self.waiting_eligible = true;
+                self.reopen_on_waiting_edge = true;
+            } else {
+                let Some(revision) = self.admission_revision.checked_add(1) else { return false; };
+                self.revoke_waiting(now, revision);
+            }
+        }
+        true
+    }
+
+    /// A coalesced transition may request one off-worker reopen task when the
+    /// current invite has expired and the room can accept another member.
+    pub fn automatic_reopen_due(&mut self, now: u64) -> bool {
+        if !self.admission_dispatch_allowed(now) {
+            return false;
+        }
+        // Querying a paused room must not retire a still-valid invite.
+        if self.availability(now) != Availability::Expired {
+            self.reopen_on_waiting_edge = false;
+            return false;
+        }
+        self.reopen_on_waiting_edge && self.kdf_running.is_none() && self.has_vacancy(now)
+    }
+
+    fn has_vacancy(&mut self, now: u64) -> bool {
+        self.host.as_mut().and_then(|host| host.occupancy(now))
+            .is_some_and(|seats| seats.members < seats.capacity)
+    }
+
+    fn admission_dispatch_allowed(&mut self, now: u64) -> bool {
+        self.waiting_eligible
+            && matches!(self.planned_admission, PlannedAdmission::Serving)
+            && self.authority_allows(now)
+    }
+
     fn authority_allows(&mut self, now_ms: u64) -> bool {
         if self.authority_retired {
             return false;
@@ -825,7 +1135,7 @@ impl SecureRendezvous {
 
     /// The caller can allocate the workspace away from socket service.
     pub fn resume_admission(&mut self, revision: u64, workspace: Workspace, now: u64) -> bool {
-        if !self.authority_allows(now) || !self.paused || revision != self.admission_revision
+        if !self.admission_dispatch_allowed(now) || !self.paused || revision != self.admission_revision
             || self.kdf_running.is_some() {
             return false;
         }
@@ -843,8 +1153,8 @@ impl SecureRendezvous {
     pub fn begin_reopen(
         &mut self, utc: u64, now: u64, entropy: &mut impl Entropy,
     ) -> io::Result<Option<HostReopen>> {
-        if !self.authority_allows(now) || utc == 0 || self.kdf_running.is_some()
-            || self.availability(now) != Availability::Expired
+        if !self.admission_dispatch_allowed(now) || utc == 0 || self.kdf_running.is_some()
+            || self.availability(now) != Availability::Expired || !self.has_vacancy(now)
             || !self.host.as_ref().is_some_and(Host::persistent)
         {
             return Ok(None);
@@ -853,9 +1163,11 @@ impl SecureRendezvous {
         let code = RoomCode::generate(|out| entropy.fill(out))?;
         self.admission_revision = self.admission_revision.checked_add(1)
             .ok_or(io::ErrorKind::InvalidData)?;
+        self.reopen_on_waiting_edge = false;
         self.reopening = true;
         self.kdf_running = Some(self.admission_revision);
         Ok(Some(HostReopen {
+            owner: std::sync::Arc::downgrade(&self.worker_owner),
             revision: self.admission_revision,
             room: self.host.as_ref().expect("persistent host").room_id(),
             code,
@@ -866,14 +1178,15 @@ impl SecureRendezvous {
     pub fn finish_reopen(
         &mut self, prepared: HostDerived, utc: u64, now: u64, entropy: &mut impl Entropy,
     ) -> io::Result<bool> {
-        if self.kdf_running != Some(prepared.revision)
+        if !prepared.owner.ptr_eq(&std::sync::Arc::downgrade(&self.worker_owner))
+            || self.kdf_running != Some(prepared.revision)
             || self.host.as_ref().map(Host::room_id) != Some(prepared.room)
         {
             return Ok(false);
         }
         self.kdf_running = None;
-        if !self.authority_allows(now) || !std::mem::take(&mut self.reopening) || prepared.revision != self.admission_revision
-            || utc == 0 || EpochWindow::at(utc).current != prepared.epoch
+        if !self.admission_dispatch_allowed(now) || !std::mem::take(&mut self.reopening) || prepared.revision != self.admission_revision
+            || utc == 0 || EpochWindow::at(utc).current != prepared.epoch || !self.has_vacancy(now)
         {
             return Ok(false);
         }
@@ -923,7 +1236,8 @@ impl SecureRendezvous {
         &mut self, seat: super::SeatId, peer: SocketAddrV4, now: u64,
         challenge: &[u8; 16], join_fields: &[u8], proof: &[u8; 32],
     ) -> bool {
-        self.authority_allows(now) && self.host.as_mut().is_some_and(|host| host.verify_attach(seat, peer, now, challenge, join_fields, proof))
+        self.admission_dispatch_allowed(now) && !self.paused
+            && self.host.as_mut().is_some_and(|host| host.verify_attach(seat, peer, now, challenge, join_fields, proof))
     }
 
     pub fn take_seat_control(&mut self, seat: super::SeatId, now: u64)
@@ -933,12 +1247,14 @@ impl SecureRendezvous {
     }
 
     pub fn attached(&mut self, seat: super::SeatId, now: u64) -> bool {
-        self.authority_allows(now)
+        self.admission_dispatch_allowed(now) && !self.paused
             && self.host.as_mut().is_some_and(|host| host.commit_seat(seat, now))
     }
 
     pub fn release(&mut self, seat: super::SeatId) -> bool {
-        self.host.as_mut().is_some_and(|host| host.release_seat(seat))
+        let released = self.host.as_mut().is_some_and(|host| host.release_seat(seat));
+        self.reopen_on_waiting_edge |= released;
+        released
     }
 
     pub fn take_handoff(&mut self) -> Option<Handoff> {
@@ -994,7 +1310,7 @@ impl SecureRendezvous {
         self.ticked = true;
         let now = self.monotonic.max(self.clock.observe(now_ms));
         self.monotonic = now;
-        if !self.authority_allows(now) {
+        if !self.admission_dispatch_allowed(now) {
             return Ok(());
         }
         if self.paused {
@@ -1014,10 +1330,10 @@ impl SecureRendezvous {
         // KDF work can cross a display or grace deadline without a socket tick.
         let now = self.sample();
         if self.rotation.as_ref().is_some_and(|r| {
-            r.grace.as_ref().is_some_and(|grace| now >= grace.until)
+            r.aliases().any(|grace| now >= grace.until)
                 || r.display_until.is_some_and(|deadline| {
                     (!r.display_ended && now >= deadline)
-                        || (self.code.is_some() && now >= deadline.saturating_add(GRACE_MS))
+                        || (self.code.is_some() && now >= r.current_invite_until(deadline))
                 })
         }) {
             self.prepare_host_rotation(epoch, utc_seconds, now, entropy)?;
@@ -1033,7 +1349,7 @@ impl SecureRendezvous {
             self.dht.0.plan_preview(due_in, preview);
         }
         let now = self.sample();
-        if !self.authority_allows(now) {
+        if !self.admission_dispatch_allowed(now) {
             return Ok(());
         }
         self.dht.tick();
@@ -1063,7 +1379,7 @@ impl SecureRendezvous {
         }
         while let Some(event) = self.dht.next_event() {
             let now = self.sample();
-            if !self.authority_allows(now) {
+            if !self.admission_dispatch_allowed(now) {
                 return Ok(());
             }
             let had_peer = self.progress.peer_record_seen;
@@ -1091,7 +1407,7 @@ impl SecureRendezvous {
             self.promote_ready(epoch, now)?;
         }
         let now = self.sample();
-        if self.authority_allows(now) && self.availability(now) == Availability::Open {
+        if self.admission_dispatch_allowed(now) && self.availability(now) == Availability::Open {
             self.send_probes(epoch, now, entropy)?;
         }
         Ok(())
@@ -1105,6 +1421,10 @@ impl SecureRendezvous {
             || (self.host.is_none() && now.saturating_sub(self.started) >= JOIN_WINDOW_MS)
         {
             self.retire();
+        } else {
+            // An open publication has satisfied the edge. Idle expiry alone
+            // cannot mint a new invitation every ten minutes.
+            self.reopen_on_waiting_edge = false;
         }
     }
 
@@ -1234,13 +1554,13 @@ impl SecureRendezvous {
 
     fn ensure_lan_words(&mut self, rotation: &mut Rotation, allow_publication: bool) -> io::Result<()> {
         let Some(lan) = self.lan else { return Ok(()); };
-        if !rotation.lan_words {
+        if !rotation.lan_words && rotation.inherited_grace.is_none() {
             if !Self::register_lan_lookups(&mut self.dht, &self.routes, self.generation) {
                 return Err(io::Error::other("room target budget exhausted"));
             }
             rotation.lan_words = true;
         }
-        if allow_publication && !rotation.lan_publications {
+        if allow_publication && !rotation.lan_publications && rotation.inherited_grace.is_none() {
             if !Self::register_lan_publications(
                 &mut self.dht, lan, &self.current, self.side, self.generation,
             ) {
@@ -1268,6 +1588,9 @@ impl SecureRendezvous {
         if rotation.grace.as_ref().is_some_and(|grace| now >= grace.until) {
             self.drop_grace(rotation.grace.take().expect("expired grace"));
         }
+        if rotation.inherited_grace.as_ref().is_some_and(|grace| now >= grace.until) {
+            self.drop_grace(*rotation.inherited_grace.take().expect("expired transferred grace"));
+        }
         if let Some(deadline) = rotation.display_until {
             if now >= deadline && !rotation.display_ended {
                 // Keep public writes alive under the same credit budget during
@@ -1278,7 +1601,7 @@ impl SecureRendezvous {
                 rotation.display_ended = true;
                 rotation.lan_words = false;
             }
-            if now >= deadline.saturating_add(GRACE_MS) && self.code.take().is_some() {
+            if now >= rotation.current_invite_until(deadline) && self.code.take().is_some() {
                 self.dht.cancel(self.generation);
                 self.current.clear();
                 if let Some(edge) = rotation.edge.take() {
@@ -1305,6 +1628,17 @@ impl SecureRendezvous {
                     self.dht.cancel(old.generation);
                 } else {
                     self.drop_grace(rotation.grace.take().expect("out-of-window grace"));
+                }
+            }
+        }
+        if let Some(grace) = &mut rotation.inherited_grace {
+            if grace.edge.as_ref().is_some_and(|edge| !window.accepts(edge.keys.epoch())) {
+                self.dht.cancel(grace.edge.take().expect("ineligible inherited edge").generation);
+            }
+            if !window.accepts(grace.primary.keys.epoch()) {
+                if let Some(edge) = grace.edge.take() {
+                    let old = std::mem::replace(&mut grace.primary, edge);
+                    self.dht.cancel(old.generation);
                 }
             }
         }
@@ -1381,7 +1715,7 @@ impl SecureRendezvous {
         for _ in 0..16 {
             let code = RoomCode::generate(|bytes| entropy.fill(bytes))?;
             if self.code.as_ref().is_none_or(|old| old.as_bytes() != code.as_bytes())
-                && rotation.grace.as_ref().is_none_or(|old| old.code.as_bytes() != code.as_bytes())
+                && rotation.aliases().all(|old| old.code.as_bytes() != code.as_bytes())
             {
                 return Ok(code);
             }
@@ -1399,6 +1733,7 @@ impl SecureRendezvous {
         let Some(mut workspace) = self.workspace.take() else { return Ok(None); };
         if let Some(host) = self.host.as_ref().filter(|host| host.persistent()) {
             self.queued_derivation = Some(Box::new(HostDerivation {
+                owner: std::sync::Arc::downgrade(&self.worker_owner),
                 revision: self.admission_revision, room: host.room_id(), code, epoch, workspace,
             }));
             return Ok(None);
@@ -1464,10 +1799,15 @@ impl SecureRendezvous {
         let primary = self.use_host_epoch(prepared.epoch, true);
         let expired = self.code.replace(prepared.code);
         let edge = rotation.edge.take();
-        let until = rotation.display_until.expect("departing display").saturating_add(GRACE_MS);
+        let until = rotation.current_invite_until(rotation.display_until.expect("departing display"));
         if let Some(old) = rotation.grace.take() {
-            self.drop_grace(old);
+            if rotation.transferred_until.is_some() && now < old.until {
+                rotation.inherited_grace = Some(Box::new(old));
+            } else {
+                self.drop_grace(old);
+            }
         }
+        rotation.transferred_until = None;
         if let Some(code) = expired.filter(|_| now < until) {
             rotation.grace = Some(Grace { code, serial: rotation.serial, until, primary, edge });
         } else {
@@ -1499,7 +1839,7 @@ impl SecureRendezvous {
             if let Some(prepared) = rotation.prepared {
                 self.dht.cancel(prepared.epoch.generation);
             }
-            if let Some(grace) = rotation.grace {
+            for grace in rotation.grace.into_iter().chain(rotation.inherited_grace.map(|alias| *alias)) {
                 self.dht.cancel(grace.primary.generation);
                 if let Some(edge) = grace.edge {
                     self.dht.cancel(edge.generation);
@@ -1655,7 +1995,7 @@ impl SecureRendezvous {
                         edge.generation, self.symmetric, false, self.side)?;
                 }
             }
-            if let Some(grace) = &mut rotation.grace {
+            for grace in rotation.grace.iter_mut().chain(rotation.inherited_grace.as_deref_mut()) {
                 for epoch in std::iter::once(&mut grace.primary).chain(grace.edge.as_mut()) {
                     Self::reset_main_route(&mut self.dht, &epoch.keys, &mut epoch.routes,
                         epoch.generation, self.symmetric, false, self.side)?;
@@ -1723,15 +2063,17 @@ impl SecureRendezvous {
         } else if let Some(rotation) = &mut self.rotation {
             if let Some(edge) = rotation.edge.as_mut().filter(|edge| edge.generation == event.generation) {
                 Some((&mut edge.routes, &edge.keys))
-            } else if let Some(grace) = rotation.grace.as_mut().filter(|grace| now < grace.until) {
-                if grace.primary.generation == event.generation {
-                    Some((&mut grace.primary.routes, &grace.primary.keys))
-                } else {
-                    grace.edge.as_mut().filter(|edge| edge.generation == event.generation)
-                        .map(|edge| (&mut edge.routes, &edge.keys))
-                }
             } else {
-                None
+                rotation.grace.iter_mut().chain(rotation.inherited_grace.as_deref_mut())
+                    .filter(|grace| now < grace.until)
+                    .find_map(|grace| {
+                        if grace.primary.generation == event.generation {
+                            Some((&mut grace.primary.routes, &grace.primary.keys))
+                        } else {
+                            grace.edge.as_mut().filter(|edge| edge.generation == event.generation)
+                                .map(|edge| (&mut edge.routes, &edge.keys))
+                        }
+                    })
             }
         } else {
             None
@@ -1830,25 +2172,31 @@ impl SecureRendezvous {
     fn host_invites<'a>(
         rotation: Option<&'a Rotation>, current: &'a EpochSecret, epoch: u64,
         window: EpochWindow, now: u64,
-    ) -> [Option<Invite<'a>>; 2] {
-        let Some(rotation) = rotation else { return [None, None]; };
-        let Some(deadline) = rotation.display_until else { return [None, None]; };
+    ) -> [Option<Invite<'a>>; 4] {
+        let Some(rotation) = rotation else { return [None; 4]; };
+        let Some(deadline) = rotation.display_until else { return [None; 4]; };
         if !window.accepts(epoch) {
-            return [None, None];
+            return [None; 4];
         }
         let current = Some(current).filter(|key| key.epoch() == epoch).or_else(|| {
             rotation.edge.as_ref().filter(|edge| edge.keys.epoch() == epoch).map(|edge| &edge.keys)
-        }).map(|keys| Invite { keys, serial: rotation.serial, until: deadline.saturating_add(GRACE_MS) })
+        }).map(|keys| Invite { keys, serial: rotation.serial, until: rotation.current_invite_until(deadline) })
           .filter(|invite| now < invite.until);
-        if now >= deadline {
-            return [None, current];
-        }
-        let previous = rotation.grace.as_ref().filter(|grace| now < grace.until).and_then(|grace| {
+        let alias = |grace: &'a Grace| {
+            if now >= grace.until {
+                return None;
+            }
             Some(&grace.primary.keys).filter(|keys| keys.epoch() == epoch).or_else(|| {
                 grace.edge.as_ref().filter(|edge| edge.keys.epoch() == epoch).map(|edge| &edge.keys)
             }).map(|keys| Invite { keys, serial: grace.serial, until: grace.until })
-        });
-        [current, previous]
+        };
+        let previous = rotation.grace.as_ref().and_then(alias);
+        let inherited = rotation.inherited_grace.as_deref().and_then(alias);
+        if now >= deadline {
+            [None, current, previous, inherited]
+        } else {
+            [current, previous, inherited, None]
+        }
     }
 
     fn incoming(
@@ -1859,7 +2207,7 @@ impl SecureRendezvous {
         now: u64,
         entropy: &mut impl Entropy,
     ) -> io::Result<()> {
-        if !self.permits(source) {
+        if !self.admission_dispatch_allowed(now) || self.paused || !self.permits(source) {
             return Ok(());
         }
         if bytes.starts_with(b"EDMC") {
@@ -2970,8 +3318,10 @@ mod tests {
             let guest_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
             let mut guest = Guest::new(host_addr, &room.current, DISPLAY_MS - 100, &mut entropy).unwrap();
             let phase = |room: &SecureRendezvous, now| -> [bool; 2] {
-                SecureRendezvous::host_invites(room.rotation.as_deref(), &room.current, window.current, window, now)
-                    .map(|invite| invite.is_some())
+                let invites = SecureRendezvous::host_invites(
+                    room.rotation.as_deref(), &room.current, window.current, window, now,
+                );
+                [invites[0].is_some(), invites[1].is_some()]
             };
             assert_eq!(phase(&room, DISPLAY_MS - 100), [true, false]);
             let hello = *guest.outbound(DISPLAY_MS - 100).unwrap();
@@ -3694,3 +4044,6 @@ mod cross_room_fixture;
 
 #[cfg(test)]
 mod cold_gate;
+
+#[cfg(test)]
+mod planned_fixtures;

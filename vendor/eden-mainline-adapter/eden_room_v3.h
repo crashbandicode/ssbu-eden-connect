@@ -418,6 +418,47 @@ uint32_t eden_room_m3_open_successor(const eden_room_m1_host_config*, const eden
     uint64_t now_ms, eden_room_m2_pair* const* pairs, size_t pair_count,
     eden_room_m3_restored_route routes[7], eden_room_v3_handle**);
 
+/* One worker owns the room and its final admission/UDP dispatch. A frozen
+ * attempt can cancel, but a retired attempt can only resend the same receipt.
+ * Process and local room handles must stay live for preparation/activation.
+ * Use the normal multi-host work API to perform a due reopen off-worker.
+ * Initial host construction requires a positive current waiting observation.
+ * Revoke before dispatch on scene exit. Freeze revokes it too. After cancel
+ * or activation supply a fresh observation on the owner before any admission.
+ * Waiting changes retain scratch memory and are independent of resource pause.
+ */
+enum { EDEN_ROOM_M3B_RECEIPT_BYTES = 144, EDEN_ROOM_M3B_MANIFEST_BYTES = 32 };
+typedef struct eden_room_m3b_plan {
+    const eden_room_m3_roster* predecessor;
+    const eden_room_m3_roster* survivors;
+    uint8_t candidate[16];
+    uint8_t manifest[EDEN_ROOM_M3B_MANIFEST_BYTES];
+} eden_room_m3b_plan;
+uint32_t eden_room_m3b_freeze(eden_room_v3_handle*, const uint8_t manifest[32], uint64_t now_ms);
+uint32_t eden_room_m3b_cancel(eden_room_v3_handle*, const uint8_t manifest[32]);
+uint32_t eden_room_m3b_prepare(eden_room_v3_handle*, const eden_room_m3b_plan*, const eden_room_m3_voter*,
+                              uint64_t now_ms, uint8_t out[EDEN_ROOM_M3B_RECEIPT_BYTES]);
+uint32_t eden_room_m3b_retire(eden_room_v3_handle*, const eden_room_m3b_plan*, const eden_room_m3_voter*,
+                             uint64_t now_ms, uint8_t out[EDEN_ROOM_M3B_RECEIPT_BYTES]);
+uint32_t eden_room_m3b_activate(eden_room_v3_handle*, const uint8_t manifest[32],
+                               const uint64_t* installed, size_t installed_count, uint64_t now_ms);
+/* Retired may be null for preparation-only validation on a following member. */
+uint32_t eden_room_m3b_verify_receipts(const eden_room_m3_snapshot*, const eden_room_m3b_plan*,
+                                      const uint8_t prepared[EDEN_ROOM_M3B_RECEIPT_BYTES],
+                                      const uint8_t retired[EDEN_ROOM_M3B_RECEIPT_BYTES]);
+uint32_t eden_room_m3b_waiting(eden_room_v3_handle*, uint32_t waiting, uint64_t now_ms);
+uint32_t eden_room_m3b_reopen_due(eden_room_v3_handle*, uint64_t now_ms);
+uint32_t eden_room_m3b_open_successor(
+    const eden_room_m1_host_config*, const eden_dht_endpoint* seeds, size_t seed_count,
+    const eden_room_m3_snapshot*, const eden_room_m3_voter*, const eden_room_m3b_plan*,
+    const uint8_t prepared[EDEN_ROOM_M3B_RECEIPT_BYTES],
+    const uint8_t retired[EDEN_ROOM_M3B_RECEIPT_BYTES],
+    eden_room_m3_lease**, uint64_t term, uint64_t utc_ms, uint64_t now_ms,
+    eden_room_m2_pair* const* pairs, size_t pair_count, eden_room_m3_restored_route routes[7],
+    eden_room_v3_handle**);
+
+
+
 #ifdef __cplusplus
 }
 static_assert(sizeof(eden_room_v3_display_state) == 16);
