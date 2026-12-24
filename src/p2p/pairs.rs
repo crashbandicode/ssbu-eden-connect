@@ -1859,7 +1859,7 @@ mod tests {
     fn last_state(pairs: &Pairs, rooms: &[(Id, Ipv4Addr)], live: &Arc<()>) -> Box<MigrationState> {
         let (grant, cohort) = (pairs.control.grant(), pairs.elector.as_ref().unwrap().cohort().unwrap());
         let mut members = [None; 8];
-        for (slot, member) in members.iter_mut().zip(cohort.members()) {
+        for (slot, member) in members.iter_mut().zip(cohort.voters().map(|voter| voter.member)) {
             *slot = Some(MemberRoute { member, virtual_ip: address_of(rooms, &member).unwrap_or(HOST) });
         }
         let state = MigrationState::new((grant.room, grant.coordinator_generation, cohort.scope().1), grant.capacity, None, members).unwrap();
