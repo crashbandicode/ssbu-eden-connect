@@ -54,7 +54,17 @@ impl<T> Consumer<T>{
     }
 }
 pub fn channel<T>()->(std::sync::Arc<Queue<T>>,Consumer<T>){
-    let queue=std::sync::Arc::new(Queue::default());
+    // Built in place on the heap: as a value the queue would be a temporary in the
+    // caller's frame, and the caller is the worker loop.
+    let mut queue=std::sync::Arc::<Queue<T>>::new_uninit();
+    let place=std::sync::Arc::get_mut(&mut queue).expect("new allocation").as_mut_ptr();
+    let slots=unsafe{&raw mut (*place).slots}.cast::<Slot<T>>();
+    for i in 0..CAPACITY{
+        // The values stay uninitialised until a reservation publishes them.
+        unsafe{(&raw mut (*slots.add(i)).state).write(AtomicU8::new(0));}
+    }
+    // Every state is written and the values are MaybeUninit.
+    let queue=unsafe{queue.assume_init()};
     (queue.clone(),Consumer{queue,epoch:0,applied:0})
 }
 pub fn transition(index:usize,state:State)->Result<State,u32>{
