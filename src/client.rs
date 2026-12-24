@@ -39,6 +39,16 @@ fn queue<S: Socket>(budget:&crate::reliable::Budget, peer:&mut rusty_enet::Peer<
     budget.packet(message).is_some_and(|packet| peer.send(0,&packet).is_ok())
 }
 
+/// Queues a link's message for the host and notes one that was not taken. A guest's own
+/// sealed word to the host is not room traffic: the links keep it and offer it again when
+/// the queue has room, so only another message's failure is noted.
+fn offer<S: Socket>(budget:&crate::reliable::Budget, peer:&mut rusty_enet::Peer<S>, message:&[u8], unsent:&mut bool) -> bool {
+    if message.first()==Some(&model::CONTROL_MESSAGE) {return budget.fits(message.len()) && queue(budget,peer,message);}
+    let sent=queue(budget,peer,message);
+    *unsent|=!sent;
+    sent
+}
+
 /// The room's side of a packet: what it answers into the buffer, if anything.
 type OnRoom<'a> = dyn FnMut(&[u8],&mut [u8])->Option<usize> + 'a;
 
@@ -96,7 +106,7 @@ impl<S: Socket> Client<S> {
     /// that nothing fills: the visit ends.
     fn linked(&mut self, wire:&[u8]) -> Option<bool> {
         let (links,budget,peer,mut unsent)=(self.links.as_mut()?,&self.budget,self.host.peers_mut().next()?,false);
-        let sent=links.route(wire,&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent});
+        let sent=links.route(wire,&mut |message| offer(budget,peer,message,&mut unsent));
         if unsent {self.state=State::End("send_failed");}
         sent
     }
@@ -146,12 +156,12 @@ impl<S: Socket> Client<S> {
                     let (kind,body)=(packet.data()[0],&packet.data()[1..]);
                     if kind==model::CONTROL_MESSAGE {
                         let (budget,mut unsent)=(&self.budget,false);
-                        let done=links.control(own,body,&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent});
+                        let done=links.control(own,body,&mut |message| offer(budget,peer,message,&mut unsent));
                         if let Err(reason)=done.and(if unsent {Err("send_failed")} else {Ok(())}) {self.state=State::End(reason);break;}
                         continue;
                     }
                     let (budget,mut unsent)=(&self.budget,false);
-                    let carried=links.relayed(body,&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent});
+                    let carried=links.relayed(body,&mut |message| offer(budget,peer,message,&mut unsent));
                     let handed=match carried {Some(wire) if !unsent=>hand_on(budget,peer,wire,&running,&mut on_room),_=>Ok(true)};
                     match handed {
                         _ if unsent=>{self.state=State::End("send_failed");break},
@@ -186,10 +196,10 @@ impl<S: Socket> Client<S> {
         if let (true,State::Joined(_),Some(links),Some(peer))=(running(),self.state,self.links.as_mut(),self.host.peers_mut().next()) {
             let (budget,mut unsent,mut end)=(&self.budget,false,None);
             while end.is_none() && !unsent {
-                let Some(wire)=links.direct(&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent}) else {break};
+                let Some(wire)=links.direct(&mut |message| offer(budget,peer,message,&mut unsent)) else {break};
                 match hand_on(budget,peer,wire,&running,&mut on_room) {Ok(true)=>(),Ok(false)=>break,Err(reason)=>end=Some(reason)}
             }
-            if end.is_none() && !unsent {links.service(&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent});}
+            if end.is_none() && !unsent {links.service(&mut |message| offer(budget,peer,message,&mut unsent));}
             if let Some(reason)=end.or(unsent.then_some("send_failed")) {self.state=State::End(reason);}
         }
         if self.since.elapsed()>=Duration::from_secs(5) {self.state=self.state.deadline();}

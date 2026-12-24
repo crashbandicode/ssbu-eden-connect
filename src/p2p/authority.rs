@@ -1,10 +1,12 @@
 //! The lease a room's coordinator holds from the room's members.
 //!
-//! Every member of a room by code has a voting key that lives only in its room worker. The
-//! members that vote together are a cohort. A coordinator may publish the room and admit
-//! players only while it holds a lease: its own signed request, and the votes of more than
-//! half of the cohort. This module carries that exchange. Whether a member is in the
-//! cohort, and who may ask, is the adapter's to decide; a frame alone gives nobody anything.
+//! Every member of a room by code has a voting key that lives only in its room worker. An
+//! ordinary room asks for no vote: its creator publishes and admits without a lease, and
+//! nothing here runs. Only when the creator hands the room over do the members become a
+//! cohort that votes, and from then on a coordinator needs a lease: its own signed request,
+//! and the votes of more than half of the cohort. This module carries that exchange.
+//! Whether a member is in the cohort, and who may ask, is the adapter's to decide; a frame
+//! alone gives nobody anything.
 //!
 //! Not wired into the room yet: the room worker gets it with the cohort's distribution.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -126,7 +128,9 @@ impl Candidacy {
         true
     }
 
-    /// Whether more than half of the candidate's cohort has voted.
+    /// Whether enough members have answered for the votes to be worth checking. The answers
+    /// are counted, not verified: only `close` says whether there is a lease, and nothing
+    /// may be retired or attached on this.
     pub(crate) fn decided(&self, candidate: &Elector) -> bool {
         candidate.cohort.as_ref().is_some_and(|cohort| self.votes.len() > cohort.voters().count() / 2)
     }
@@ -246,6 +250,39 @@ mod tests {
         let m = members[2].answer(&id, &later[..k], 13, &mut reply).unwrap();
         assert!(!candidacy.vote(&members[2].identity().member, &reply[..m]));
         assert!(renewal.vote(&members[2].identity().member, &reply[..m]));
+    }
+
+    #[test]
+    fn an_answer_that_does_not_verify_gives_no_lease_whatever_was_counted() {
+        let mut electors = cohort(3);
+        let (candidate, members) = electors.split_first_mut().unwrap();
+        let id = candidate.identity().member;
+        let (mut request, mut reply, mut certificate) = ([0; MESSAGE_MAX], [0; MESSAGE_MAX], [0; MESSAGE_MAX]);
+        let (mut candidacy, n) = Candidacy::open(candidate, 1, 1, 10, &mut entropy(9), &mut request).unwrap();
+        // The member's answer arrives damaged: it is its own, and for this request.
+        let m = members[0].answer(&id, &request[..n], 11, &mut reply).unwrap();
+        reply[m - 1] ^= 1;
+        assert!(candidacy.vote(&members[0].identity().member, &reply[..m]));
+        assert!(candidacy.decided(candidate));
+        assert!(candidacy.close(candidate, 12, &mut certificate).is_none());
+        // The next request, answered properly by the other member, is a lease.
+        let (mut renewal, n) = Candidacy::open(candidate, 1, 2, 13, &mut entropy(8), &mut request).unwrap();
+        assert!(ask(&mut renewal, &request[..n], &id, &mut members[1], 14));
+        assert!(renewal.close(candidate, 15, &mut certificate).is_some());
+    }
+
+    #[test]
+    fn a_member_of_an_ordinary_room_answers_no_request() {
+        // Three members with their keys and no cohort: the room never asked for a vote.
+        let mut electors: Vec<_> = (2..5).map(|id| *Elector::new(ROOM, [id; 16], &mut entropy(id)).unwrap()).collect();
+        let mut request = [0; MESSAGE_MAX];
+        assert!(Candidacy::open(&mut electors[0], 1, 1, 10, &mut entropy(9), &mut request).is_none());
+        // Nor one from a room where the others did form a cohort without it.
+        let mut others = cohort(2);
+        let id = others[0].identity().member;
+        let (_, n) = Candidacy::open(&mut others[0], 1, 1, 10, &mut entropy(9), &mut request).unwrap();
+        assert!(electors[1].answer(&id, &request[..n], 11, &mut [0; MESSAGE_MAX]).is_none());
+        assert!(electors[1].certified(&request[..n], 11).is_none());
     }
 
     #[test]

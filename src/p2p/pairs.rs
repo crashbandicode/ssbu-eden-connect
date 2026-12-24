@@ -395,6 +395,9 @@ pub(crate) struct Pairs {
     links: Vec<Link>,
     /// This guest's vote in the room, made at the first roster.
     elector: Option<Box<Elector>>,
+    /// What this guest sealed for the host and the host's queue has yet to take, in the
+    /// order sealed: the host takes nothing that comes after a gap.
+    outbox: VecDeque<Box<[u8]>>,
     inbox: Inbox,
     /// One sealed frame at a time.
     frame: Box<[u8; PAIR_FRAME]>,
@@ -408,7 +411,7 @@ fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
 
 impl Pairs {
     pub(crate) fn new(control: Box<MemberControl>) -> Self {
-        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]) }
+        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]) }
     }
 
     /// For the room socket's gate.
@@ -445,9 +448,9 @@ impl Pairs {
             // guest that cannot make one stays, without a vote.
             let grant = self.control.grant();
             if self.elector.is_none() { self.elector = Elector::new(grant.room, grant.member, entropy); }
-            if let Some(n) = self.elector.as_ref().and_then(|elector| self.control.seal_voter_key(elector.voter(), &mut self.frame[..])) {
-                send(Path::Host, &self.frame[..n]);
-            }
+            let sealed = self.elector.as_ref().and_then(|elector| self.control.seal_voter_key(elector.voter(), &mut self.frame[..]));
+            if let Some(n) = sealed { self.outbox.push_back(self.frame[..n].into()); }
+            self.post(send);
             return Ok(());
         }
         if let Some(map) = self.control.open_addresses(frame) {
@@ -478,6 +481,12 @@ impl Pairs {
         }
         self.watch();
         Ok(())
+    }
+
+    /// Offers the host what this guest sealed for it, oldest first, as far as the host's
+    /// queue takes it. Nothing of it is urgent: what is left goes on a later pass.
+    fn post(&mut self, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        while self.outbox.front().is_some_and(|frame| send(Path::Host, frame)) { self.outbox.pop_front(); }
     }
 
     /// A frame another member sent through the host: that member's identity as the host
@@ -570,6 +579,7 @@ impl Pairs {
     /// packets are acknowledged, and a link whose oldest direct packet waited too long
     /// goes back to the host.
     pub(crate) fn tick(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        self.post(send);
         let Self { links, frame, .. } = self;
         for link in links.iter_mut() {
             if !link.ended && now >= link.probe_at && link.candidates.iter().any(Option::is_some) {
@@ -655,6 +665,8 @@ mod tests {
         retired: Vec<Id>,
         /// A member that gets no entropy for a link.
         dry: Option<Id>,
+        /// The host's queue takes nothing a guest seals for the host itself.
+        deaf: bool,
         /// The members whose visit a control frame ended, and why.
         ended: Vec<(Id, &'static str)>,
     }
@@ -676,7 +688,7 @@ mod tests {
             let host = Host::with_capacity(0, &mut crypto, 4).unwrap();
             let mut room = Self {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
-                reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, ended: Vec::new(),
+                reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(),
             };
             for number in 1..=guests { room.join(number); }
             room
@@ -749,12 +761,16 @@ mod tests {
             self.retired.extend(retired);
             for (to, message) in messages {
                 assert_eq!(message[0], CONTROL_MESSAGE);
-                let (now, dry, member) = (self.now, self.dry == Some(to), self.members.iter_mut().find(|member| member.id == to).unwrap());
+                let (now, dry, deaf, member) = (self.now, self.dry == Some(to), self.deaf, self.members.iter_mut().find(|member| member.id == to).unwrap());
                 let mut sent = Vec::new();
                 let done = member.pairs.control(&message[1..], member.room, now, &mut |bytes| {
                     fill(&mut seed, bytes);
                     !dry
-                }, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+                }, &mut |path, frame| {
+                    if deaf && matches!(path, Path::Host) { return false; }
+                    sent.push(wire_of(path, frame));
+                    true
+                });
                 if let Err(reason) = done { self.ended.push((to, reason)); }
                 let from = self.members.iter().position(|member| member.id == to).unwrap();
                 self.deliver(from, sent);
@@ -812,8 +828,12 @@ mod tests {
 
         /// One member's worker pass. Whether it had nothing to send.
         fn turn(&mut self, index: usize) -> bool {
-            let (now, member, mut sent) = (self.now, &mut self.members[index], Vec::new());
-            member.pairs.tick(now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+            let (now, deaf, member, mut sent) = (self.now, self.deaf, &mut self.members[index], Vec::new());
+            member.pairs.tick(now, &mut |path, frame| {
+                if deaf && matches!(path, Path::Host) { return false; }
+                sent.push(wire_of(path, frame));
+                true
+            });
             let quiet = sent.is_empty();
             self.deliver(index, sent);
             quiet
@@ -961,15 +981,39 @@ mod tests {
         // A later roster brings no second key, and a member cannot register for another.
         assert_eq!(room.leave(2), Announced { rosters: 2, introductions: 0, failed: 0 });
         assert_eq!(room.hub.enrolled(), 2);
-        let (first, second) = (room.members[0].id, room.members[1].id);
+        let first = room.members[0].id;
         let mut frame = [0; PAIR_FRAME];
         let pairs = &mut room.members[0].pairs;
         assert!(pairs.control.seal_voter_key(pairs.elector.as_ref().unwrap().voter(), &mut frame).is_none());
         let other = Elector::new(pairs.control.grant().room, first, &mut |bytes| { bytes.fill(7); true }).unwrap();
         assert!(pairs.control.seal_voter_key(other.voter(), &mut frame).is_none());
-        assert!(!room.hub.heard(&second, &frame[..64]));
         // The room asked nobody for a vote: the guests have a key and no cohort.
         assert!(room.retired.is_empty() && room.ended.is_empty());
+    }
+
+    #[test]
+    fn a_key_the_hosts_queue_does_not_take_is_kept_and_registers_once() {
+        let mut room = Room::of(0);
+        room.deaf = true;
+        room.join(1);
+        room.join(2);
+        // Both guests are in the room with their link, and neither visit ended.
+        assert_eq!((room.hub.enrolled(), room.ended.len()), (0, 0));
+        assert_eq!(room.links().iter().map(|links| links.0).collect::<Vec<_>>(), [1, 1]);
+        // One member's own registration, sent under the other's name, registers nobody.
+        let captured = room.members[0].pairs.outbox.front().unwrap().clone();
+        let other = room.members[1].id;
+        assert!(!room.hub.heard(&other, &captured));
+        room.pass();
+        assert_eq!(room.hub.enrolled(), 0);
+        // The queue has room again: each key goes once, and the other member's is its own.
+        room.deaf = false;
+        room.pass();
+        assert_eq!(room.hub.enrolled(), 2);
+        assert!(room.members.iter().all(|member| member.pairs.outbox.is_empty()));
+        room.pass();
+        assert_eq!(room.hub.enrolled(), 2);
+        assert!(room.ended.is_empty());
     }
 
     #[test]
