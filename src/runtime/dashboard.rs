@@ -608,6 +608,11 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
         }
         _=>return,
     };
+    // The native waiting room: the creator's hold of the control that hands a room by code
+    // over. The pad's state and atomics only; the room worker decides what a hold means.
+    if name==b"info_waiting" {
+        crate::p2p::handover::HOLD.sample(safe && buttons() & crate::p2p::handover::BUTTON != 0, super::mode_provider::now_ms());
+    }
     let Some(pane)=find((*layout).root_pane,STATUS_NAME) else{return;};
     if name==b"info_waiting" && !safe {show(pane,false);return;}
     let overlay = (name==b"local_top" && list_tick()!=0).then(super::v3_lobby::line).flatten();

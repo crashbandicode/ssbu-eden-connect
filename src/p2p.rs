@@ -7,6 +7,7 @@ pub(crate) mod code;
 pub(crate) mod admission;
 pub(crate) mod authority;
 pub(crate) mod gate;
+pub(crate) mod handover;
 #[cfg(test)]
 mod joiners;
 pub(crate) mod pairs;

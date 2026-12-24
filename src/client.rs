@@ -40,6 +40,9 @@ pub trait Links {
     /// When the room's creator told this guest that it hands the room over, on the
     /// worker's clock.
     fn began(&self) -> Option<u64> { None }
+    /// For this guest's status line. Some(false) while its room's creator hands the room
+    /// over; Some(true) for a moment once this guest follows the room's new host.
+    fn handing(&mut self) -> Option<bool> { None }
     /// A guest that took its room over and has installed it: its sealed note for the
     /// creator, on the channel it still has to it. Whether the host's queue took it; once.
     fn report(&mut self, _send: &mut dyn FnMut(&[u8]) -> bool) -> bool { false }

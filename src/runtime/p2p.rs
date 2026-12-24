@@ -35,6 +35,7 @@ use std::{
 use crate::helper::{Helper, Poll, Runner};
 use crate::model::MEMBER_ID;
 use crate::p2p::pairs::{Announced, Chair, Handover, Hub, Inbox, Pairs, Path as LinkPath, Role, PAIR_FRAME};
+use crate::p2p::handover::{Notice, Showing, SHOWN_MS};
 use eden_mainline_adapter::secure::{authority::Lease, member_control::MemberControl, migration::{RestoredHost, Successor}};
 
 /// What the room transport lets through on this socket.
@@ -140,13 +141,15 @@ struct GuestLinks {
     /// The link counts last logged.
     shown: (usize, usize),
     utc: Utc,
+    /// This guest follows a new host: since when its line says so, 0 until it first does.
+    followed: Option<u64>,
 }
 
 /// The links of a guest that the host gave a control channel, on the guest's room socket.
 pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate) -> Box<dyn crate::client::Links> {
     let pairs = Pairs::new(control);
     gate.link(pairs.inbox());
-    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default() })
+    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None })
 }
 
 impl GuestLinks {
@@ -222,13 +225,22 @@ impl crate::client::Links for GuestLinks {
         // Without the wall clock the room's code is not carried over; the room is.
         let utc_ms = self.utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
         match self.pairs.succession(now, utc_ms) {
-            Some(Role::Guest { to, .. }) => Some(Moved::Follows(to)),
+            Some(Role::Guest { to, .. }) => { self.followed = Some(0); Some(Moved::Follows(to)) }
             Some(Role::Host(successor, proof)) => Some(Moved::Took(Box::new(Taking { successor, proof, member: self.pairs.member() }))),
             None => self.pairs.lapsed(now).map(Moved::Lost),
         }
     }
 
     fn began(&self) -> Option<u64> { self.pairs.began() }
+
+    fn handing(&mut self) -> Option<bool> {
+        let now = now_ms();
+        match self.followed {
+            Some(0) => { self.followed = Some(now.max(1)); Some(true) }
+            Some(since) => (now.saturating_sub(since) < SHOWN_MS).then_some(true),
+            None => self.pairs.pending().then_some(false),
+        }
+    }
 
     fn report(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> bool {
         let Self { pairs, socket, visit, message, .. } = self;
@@ -500,6 +512,8 @@ pub(super) struct Attempt {
     /// The room was handed over to this console. It keeps its members and takes nobody
     /// new: its admission stays paused, and it is not handed over again.
     taken: bool,
+    /// What a hand-over put in this host's status line.
+    showing: Showing,
 }
 
 /// The LAN the room socket may broadcast on.
@@ -541,7 +555,7 @@ impl Attempt {
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
             ingress: None, gated: false, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
-            own: crate::server::HOST_IP.into(), taken: false,
+            own: crate::server::HOST_IP.into(), taken: false, showing: Showing::default(),
         }))
     }
 
@@ -573,12 +587,14 @@ impl Attempt {
         // adapter admits by the code under no other.
         let paused = room.pause_admission(now);
         ingress.clear();
+        let mut showing = Showing::default();
+        showing.set(Notice::Hosting, now);
         Ok(Box::new(Self {
             visit, socket, host: true, typed: None, lan, port: "kept", room: Some(room),
             accepted: now, utc, next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, held, paused, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub, stopped: false, leaving: None,
-            own, taken: true,
+            own, taken: true, showing,
         }))
     }
 
@@ -622,7 +638,7 @@ impl Attempt {
     pub(super) fn occupied(&self) -> bool { self.host && self.held.iter().any(Option::is_some) }
 
     /// Admission is paused.
-    pub(super) fn paused(&self) -> bool { self.paused.is_some() }
+    pub(super) fn paused(&self) -> bool { self.paused.is_some() || self.taken }
 
     /// The search ended on an error and is not serviced again.
     pub(super) fn stopped(&self) -> bool { self.stopped }
@@ -654,10 +670,8 @@ impl Attempt {
     /// `transfer` runs it on every pass after the room server's turn. `send` as for
     /// `announce`.
     ///
-    /// What starts it is not decided: nothing calls this yet.
-    #[allow(dead_code)]
     #[inline(never)]
-    pub(super) fn hand_over(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> bool {
+    fn hand_over(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> bool {
         if !self.host || self.stopped || self.leaving.is_some() || self.taken { return false; }
         let now = now_ms();
         let Some(room) = self.room.as_mut() else { return false };
@@ -667,9 +681,27 @@ impl Attempt {
             if self.paused.is_none() { self.paused = room.pause_admission(now); }
             if let Some(ingress) = &self.ingress { ingress.clear(); }
             self.leaving = Some(Handover::Running);
+            self.showing.set(Notice::Running, now);
         }
         event(&format!("p2p handover begun={} members={}", u8::from(began), self.held.iter().flatten().count()));
         began
+    }
+
+    /// The creator held the control in the native waiting room with a guest in the room.
+    /// A room that is being handed over, was handed over or was taken over does nothing
+    /// with it. A room that cannot be handed over right now says so for a moment.
+    pub(super) fn ask(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) {
+        if self.leaving.is_some() || self.taken { return; }
+        if !self.hand_over(send) { self.showing.set(Notice::NotReady, now_ms()); }
+    }
+
+    /// The status line of this host's room, which holds `room`.
+    pub(super) fn status(&mut self, room: crate::model::Occupancy) -> room_status::Status {
+        match self.showing.at(now_ms()) {
+            Some(notice) => room_status::Status::Handover(Some(notice), room, true),
+            None if self.taken => room_status::Status::Handover(None, room, true),
+            None => room_status::Status::ByCode(self.on_screen(), room, true),
+        }
     }
 
     /// One pass of the creator's hand-over, after the room server's turn. None while there
@@ -686,6 +718,7 @@ impl Attempt {
         if at != last {
             self.leaving = Some(at);
             let state = match at { Handover::Running => "running", Handover::Done => "done", Handover::Failed => "failed" };
+            self.showing.set(match at { Handover::Running => Notice::Running, Handover::Done => Notice::Done, Handover::Failed => Notice::Failed }, now);
             let stood = self.hub.stalled().map_or_else(String::new, |stood| format!(" at={stood}"));
             event(&format!("p2p handover state={state}{stood} ms={}", now.saturating_sub(self.accepted)));
         }
@@ -693,6 +726,8 @@ impl Attempt {
     }
 
     pub(super) fn reopen(&mut self) {
+        // A room that was taken over gets no fresh code.
+        if self.taken { return; }
         self.reopen = self.room.as_mut().is_some_and(|room| room.availability(now_ms()) == Availability::Expired);
     }
 
@@ -999,8 +1034,9 @@ impl Attempt {
             // the room transport as long as the adapter keeps the seat.
             while let Some(arrival) = room.next_attachment() {
                 match self.held.iter_mut().find(|slot| slot.is_none()) {
-                    Some(slot) => { *slot = Some((arrival.seat, arrival.peer)); connected(arrival.peer); }
-                    None => { room.release(arrival.seat); }
+                    // A room that was taken over seats nobody new, whatever reached it.
+                    Some(slot) if !self.taken => { *slot = Some((arrival.seat, arrival.peer)); connected(arrival.peer); }
+                    _ => { room.release(arrival.seat); }
                 }
             }
             for slot in &mut self.held {

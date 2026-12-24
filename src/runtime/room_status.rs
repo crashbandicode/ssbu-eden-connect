@@ -22,6 +22,9 @@ pub(super) enum Status {
     /// With the code goes whether a DHT node has acknowledged the room's record yet: until
     /// then a guest on another network cannot find it. The flag is true on the host.
     ByCode(Option<Shown>, Occupancy, bool),
+    /// A room by code during or after a hand-over: what the hand-over says, or the line of
+    /// a host that took the room over, which shows no code. The flag is true on a host.
+    Handover(Option<crate::p2p::handover::Notice>, Occupancy, bool),
 }
 
 static LINE: Mutex<(Status, [u8; 96], u64)> = Mutex::new((Status::Idle, [0; 96], 0));
@@ -63,6 +66,8 @@ fn text(value: Status) -> String {
         Status::Finding => "Finding the room…".into(),
         Status::ByCode(Some(shown), n, _) => shown.line(n),
         Status::ByCode(None, n, _) => format!("Room by code · connected · {n}"),
+        Status::Handover(Some(notice), ..) => notice.text().into(),
+        Status::Handover(None, n, _) => crate::p2p::handover::host_line(n),
         Status::Failed(reason) => match reason {
             // restriction: LW-SCOPE
             "unavailable: not in local wireless" => "Unavailable outside Local Wireless",
@@ -116,7 +121,7 @@ fn form_status(value: Status) {
         Status::Account(_) => (State::Account, Class::None, None),
         Status::Left => (State::Left, Class::None, None),
         Status::Finding => (State::Connecting, Class::None, None),
-        Status::ByCode(_, n, host) => (if host { State::Hosting } else { State::Joined }, Class::None, room(n)),
+        Status::ByCode(_, n, host) | Status::Handover(_, n, host) => (if host { State::Hosting } else { State::Joined }, Class::None, room(n)),
         Status::Failed(reason) => { let class = Class::of(reason); (class.state(), class, None) }
     };
     FORM.status(state, class, members);
@@ -133,6 +138,8 @@ fn fixed_part(value: Status, text: &str) -> String {
         Status::Regional(server, _) => format!("{server} · Local Wireless"),
         Status::ByCode(Some(shown), ..) => shown.fixed().into(),
         Status::ByCode(None, ..) => "Room by code".into(),
+        Status::Handover(Some(notice), ..) => notice.fixed().into(),
+        Status::Handover(None, ..) => "Room".into(),
         Status::Idle | Status::Pending | Status::Account(_) | Status::Left | Status::Failed(_) | Status::Finding => text.to_owned(),
     }
 }

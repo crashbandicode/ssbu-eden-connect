@@ -828,6 +828,9 @@ impl Pairs {
     /// This guest's identity in the room.
     pub(crate) fn member(&self) -> Id { self.control.grant().member }
 
+    /// The creator hands the room over and this guest's part in that is not over.
+    pub(crate) fn pending(&self) -> bool { self.succession.as_ref().is_some_and(|succession| !succession.settled) }
+
     /// When the creator told this guest that it hands the room over.
     pub(crate) fn began(&self) -> Option<u64> { self.succession.as_ref().map(|succession| succession.since) }
 
@@ -2185,6 +2188,7 @@ mod tests {
         for index in (0..3).filter(|index| *index != first) {
             let (own, reached) = (room.members[index].id, room.members[first].socket);
             let pairs = &mut room.members[index].pairs;
+            assert!(pairs.pending());
             let Some(Role::Guest { host, to }) = pairs.succession(now, 0) else { panic!("no channel to the member that took the room") };
             assert_eq!((host, to), (taker, reached));
             // Its channel is the new one, it has no link to its host, and it has no note
@@ -2192,6 +2196,7 @@ mod tests {
             assert_eq!(pairs.control.grant().coordinator_generation, term);
             assert_eq!(pairs.member(), own);
             assert!(pairs.began().is_some_and(|began| began <= now));
+            assert!(!pairs.pending());
             assert!(pairs.links.is_empty());
             assert!(pairs.succession(now, 0).is_none() && pairs.lapsed(now).is_none());
             assert!(pairs.returned().is_none());

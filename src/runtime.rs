@@ -597,9 +597,54 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
                 event(&format!("p2p succession role=host told={} ms={ms}", u8::from(told)));
                 Some(room)
             }
-            Err(reason) => { event(&format!("p2p succession role=none reason={reason} ms={ms}")); None }
+            // The room could not be installed here. Nobody is told that it was; this guest
+            // leaves, and the creator sees its hand-over end.
+            Err(reason) => {
+                event(&format!("p2p succession role=none reason={reason} ms={ms}"));
+                client.state = State::End("room_closed");
+                None
+            }
         },
-        crate::client::Moved::Lost(reason) => { event(&format!("p2p succession role=none reason={reason} ms={ms}")); None }
+        // Neither the room nor a host to follow: this guest's visit ends, as in a room whose
+        // creator left.
+        crate::client::Moved::Lost(reason) => {
+            event(&format!("p2p succession role=none reason={reason} ms={ms}"));
+            client.state = State::End("room_closed");
+            None
+        }
+    }
+}
+
+/// A hosted room by code after its server's turn, in its own frame: its members are told
+/// about each other when they changed; the creator's hold of the control in the native
+/// waiting room, with a guest in the room, starts a hand-over; a hand-over takes one step.
+#[inline(never)]
+fn room_turn(search: &mut p2p::Attempt, server: &mut crate::server::Server<Udp>) {
+    search.announce(&mut |member, message| server.send_member(member, message));
+    // Nothing for a creator that is alone in its room.
+    if crate::p2p::handover::HOLD.take(mode_provider::now_ms()) && server.member_count() > 1 {
+        search.ask(&mut |member, message| server.send_member(member, message));
+    }
+    search.transfer(&mut |member, message| server.send_member(member, message));
+}
+
+/// The status line of a room by code's host.
+#[inline(never)]
+fn host_status(search: Option<&mut p2p::Attempt>, room: model::Occupancy) -> Status {
+    match search {
+        Some(search) => search.status(room),
+        None => Status::ByCode(None, room, true),
+    }
+}
+
+/// The status line of a guest in a room by code.
+#[inline(never)]
+fn guest_status(client: &mut Client<Udp>) -> Status {
+    use crate::p2p::handover::Notice;
+    match client.links.as_mut().and_then(|links| links.handing()) {
+        Some(true) => Status::Handover(Some(Notice::NewHost), client.roster, false),
+        Some(false) => Status::Handover(Some(Notice::Running), client.roster, false),
+        None => Status::ByCode(None, client.roster, false),
     }
 }
 
@@ -982,13 +1027,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     let mut none = ();
                     let seats: &mut dyn crate::server::Seats<SocketAddrV4> = match attempt.as_deref_mut() { Some(search) => search, None => &mut none };
                     let served = server.tick(normal_io, receive, game::lost, seats);
-                    // A room by code tells its members about each other when they changed.
-                    if let Some(search) = attempt.as_deref_mut() {
-                        search.announce(&mut |member, message| server.send_member(member, message));
-                        // A room its creator hands over: one step of that. What follows its end
-                        // comes with what starts it.
-                        search.transfer(&mut |member, message| server.send_member(member, message));
-                    }
+                    if let Some(search) = attempt.as_deref_mut() { room_turn(search, server); }
                     served
                 } {
                     let permitted = local_scene::MODE.permits(Some(server.socket_mut().1));
@@ -1125,11 +1164,11 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         Some(to)=>Status::Connected(to,model::Occupancy { members:p.room.members(), capacity:8 },profile),
                         None=>Status::Hosting(public_address::Address::Pending,p.port,model::Occupancy { members:p.room.members(), capacity:8 },profile)
                     } },
-                    Session::Guest(client,_) if by_code => Status::ByCode(None,client.roster,false),
+                    Session::Guest(client,_) if by_code => guest_status(client),
                     Session::Guest(client,to) => Status::Connected(*to,client.roster,profile),
                     Session::Host(server,_) if by_code => {
                         seat_members(server, room_at);
-                        Status::ByCode(attempt.as_ref().and_then(|search| search.on_screen()),server.occupancy(),true)
+                        host_status(attempt.as_deref_mut(), server.occupancy())
                     }
                     Session::Host(server,port) => {
                         let occupancy = server.occupancy();
