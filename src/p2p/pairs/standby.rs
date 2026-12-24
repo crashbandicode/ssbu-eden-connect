@@ -112,8 +112,12 @@ impl<S: Socket<Address = SocketAddrV4>> StandbyHost<S> {
     }
 }
 
+// A frame of the replacement carrier is never read as member control (Ruling 758): on a
+// promoted connection a late one is counted and dropped.
+const _: () = assert!(STANDBY_LEG != crate::model::CONTROL_MESSAGE && STANDBY_RELAY != crate::model::CONTROL_MESSAGE);
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::p2p::gate::{Admitted, Standby};
     use rusty_enet::{PacketReceived, MTU_MAX};
@@ -121,10 +125,17 @@ mod tests {
 
     // The real ENet client/server and the room's standby queues. Only the UDP wire
     // is in memory. A member that has not turned yet cannot have connected.
-    struct Wire {
+    #[derive(Clone)]
+    pub(crate) struct Wire {
         own: SocketAddrV4,
         queue: Standby,
         routes: Vec<(SocketAddrV4, Standby)>,
+    }
+
+    /// One wire per end, each of whose queues takes datagrams only from the ends it names.
+    pub(crate) fn wires(ends: &[(SocketAddrV4, &[SocketAddrV4])]) -> Vec<Wire> {
+        let routes: Vec<_> = ends.iter().map(|(own, from)| (*own, Standby::new(from).unwrap())).collect();
+        routes.iter().map(|(own, queue)| Wire { own: *own, queue: queue.clone(), routes: routes.clone() }).collect()
     }
 
     impl Socket for Wire {

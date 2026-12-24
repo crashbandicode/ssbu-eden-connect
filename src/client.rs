@@ -24,7 +24,15 @@ pub struct ControlOrder {
     /// Packets on the wrong channel: member control on channel 0 outside admission, or
     /// anything but member control on the control channel.
     pub misplaced: u32,
+    /// A standby transport whose candidate already took the room (Ruling 758): the
+    /// admission frames it sent on channel 0 before this member was promoted, in order,
+    /// read once it is (`Client::promote`).
+    standing: Vec<Box<[u8]>>,
 }
+
+/// The most admission frames a standby transport holds for its promotion: the challenge
+/// and the two of the greeting.
+const STANDING_HELD: usize = 3;
 
 impl ControlOrder {
     /// Holds one control packet that came before Joined. False, counted, for one over
@@ -38,6 +46,17 @@ impl ControlOrder {
         }
         self.early.push_back(packet.into());
         true
+    }
+    /// What a standby transport heard from a candidate that already took the room: its
+    /// admission on channel 0 is held for the promotion, its member control for Joined.
+    /// False, counted, for more than either holds.
+    fn stand(&mut self, channel: u8, packet: &[u8]) -> bool {
+        match channel {
+            0 if self.standing.len() < STANDING_HELD && packet.len() <= model::CONTROL_PACKET_MAX => { self.standing.push(packet.into()); true }
+            0 => { self.overflow += 1; self.standing = Vec::new(); false }
+            model::CONTROL_CHANNEL => self.hold(packet, model::RoomSeats::BY_CODE.get()),
+            _ => { self.misplaced += 1; true }
+        }
     }
     /// How many control packets wait for Joined.
     pub fn held(&self) -> usize { self.early.len() }
@@ -91,6 +110,9 @@ pub trait Links {
     /// Once per worker pass while this guest has a standby host: the replacement
     /// carrier's frames both ways (stage 3b).
     fn standby_turn(&mut self) {}
+    /// A hand-over that committed: this guest's standby host, for its promotion in place
+    /// to the room connection (Ruling 758), for the caller that knows its type. Once.
+    fn standby_host(&mut self) -> Option<Box<dyn std::any::Any>> { None }
 }
 
 /// What a hand-over of its room made of a guest.
@@ -139,6 +161,37 @@ fn hand_on<S: Socket>(budget:&crate::reliable::Budget, peer:&mut rusty_enet::Pee
     Ok(true)
 }
 
+/// What one frame of a returning member's admission made of its visit.
+enum Returned { Wait, Admitting, End(&'static str) }
+
+/// One frame a returning member heard before its Join went. The new host challenges the
+/// connection like any other and tells this member the roster and the map on their sealed
+/// channel. Once the links have both, they have the member's note: that goes first, then
+/// the Join for the address the member had. The host takes the Join only from a connection
+/// whose note it could open. Its own frame, never the worker's.
+#[inline(never)]
+fn returning_frame<S: Socket>(join: &mut Option<Join>, links: &mut Option<Box<dyn Links>>, budget: &crate::reliable::Budget, order: &mut ControlOrder, peer: &mut rusty_enet::Peer<S>, channel: u8, data: &[u8]) -> Returned {
+    let (Some(Join::Return(nick,own,challenged)),Some(links))=(join.as_mut(),links.as_deref_mut()) else {return Returned::End("protocol_error")};
+    let mut unsent=false;
+    // All of it admission, on channel 0 in order; migration control that came early on
+    // the control channel waits for Joined.
+    match (channel,data.split_first()) {
+        (0,Some((&model::CHALLENGE_MESSAGE,_))) => *challenged=true,
+        (0,Some((&model::CONTROL_MESSAGE,body))) => if let Err(reason)=links.control(*own,body,&mut |message| offer(budget,peer,message,&mut unsent)) {return Returned::End(reason)},
+        (model::CONTROL_CHANNEL,Some((&model::CONTROL_MESSAGE,_))) => return if order.hold(data, links.capacity()) {Returned::Wait} else {Returned::End("control_gap")},
+        // A late frame of a standby transport that was promoted is one of these too.
+        (model::CONTROL_CHANNEL,_) => {order.misplaced+=1;return Returned::Wait}
+        _ => return Returned::Wait,
+    }
+    if unsent {return Returned::End("send_failed")}
+    let Some(note)=challenged.then(|| links.returned()).flatten() else {return Returned::Wait};
+    let sealed=[&[model::CONTROL_MESSAGE][..],&note[..]].concat();
+    let (Some(sealed),Some(request),Some(game))=(budget.packet(&sealed),budget.packet(&model::returning_join(nick,*own)),budget.packet(&model::game_info())) else {return Returned::End("send_budget")};
+    if peer.send(0,&sealed).and_then(|_| peer.send(0,&request)).and_then(|_| peer.send(0,&game)).is_err() {return Returned::End("send_failed")}
+    *join=Some(Join::Confirm(model::Membership::new(std::mem::take(nick)), Some(*own)));
+    Returned::Admitting
+}
+
 /// The join request a guest still has to send.
 enum Join {
     /// A room with a shared password: sent as soon as the transport connects.
@@ -158,11 +211,15 @@ enum Join {
     Standby,
 }
 
-/// The one channel of a standby transport (stage 3b): the replacement carrier's frames,
-/// reliable and in order, apart from every room channel.
-pub const STANDBY_CHANNEL: u8 = 0;
-/// A standby transport has no other channel.
-pub const STANDBY_CHANNELS: usize = 1;
+/// The channel of the replacement carrier's frames on a standby transport (stage 3b),
+/// reliable and in order. A standby transport has the room's channels from its setup, so
+/// that it can be promoted in place to the room connection (Ruling 758); its frames go on
+/// the control channel and never start like member control. Room admission stays on
+/// channel 0, so a late standby frame is never read as admission or room traffic: once
+/// promoted, both ends count it as misplaced and drop it.
+pub const STANDBY_CHANNEL: u8 = model::CONTROL_CHANNEL;
+/// A standby transport has the room's channels.
+pub const STANDBY_CHANNELS: usize = model::ROOM_CHANNELS;
 /// The most events a standby transport services on one pass: as many as its queue holds.
 pub const STANDBY_PASS: usize = 16;
 impl<S: Socket> Client<S> {
@@ -195,13 +252,17 @@ impl<S: Socket> Client<S> {
     }
     /// A standby transport's pass (stage 3b): each frame its peer sent on the standby
     /// channel goes to `heard`. Connected, it is `Admitting` and never more; a disconnect
-    /// ends it.
+    /// ends it. A candidate that already took the room speaks to it as to a returning
+    /// member: that admission is held for `promote`, and member control for Joined.
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub fn tick_standby(&mut self, heard: &mut dyn FnMut(&[u8])) {
         if !matches!(self.join, Some(Join::Standby)) { return; }
         for _ in 0..STANDBY_PASS {
             match self.host.service() {
                 Ok(Some(Event::Connect {..})) if self.state==State::Connecting => self.state=State::Admitting,
+                Ok(Some(Event::Receive {channel_id,packet,..})) if self.state==State::Admitting && (channel_id!=STANDBY_CHANNEL || packet.data().first()==Some(&model::CONTROL_MESSAGE)) => {
+                    if !self.order.stand(channel_id, packet.data()) { self.state=State::End("control_gap"); break }
+                }
                 Ok(Some(Event::Receive {channel_id:STANDBY_CHANNEL,packet,..})) if self.state==State::Admitting => heard(packet.data()),
                 Ok(Some(Event::Disconnect {..})) | Err(_) => { self.state=State::End("disconnected"); break }
                 Ok(Some(_)) => {}
@@ -215,6 +276,36 @@ impl<S: Socket> Client<S> {
         if !matches!(self.join, Some(Join::Standby)) || self.state!=State::Admitting { return false; }
         let Some(packet)=self.budget.packet(frame) else { return false };
         self.host.peers_mut().next().is_some_and(|peer| peer.send(STANDBY_CHANNEL,&packet).is_ok())
+    }
+    /// A standby transport promoted in place to the room connection (Ruling 758): the
+    /// candidate at `to` took the room, and this member returns to it as `nick` under the
+    /// room address `own` it keeps, over the connection it already has. Nothing new
+    /// connects: the new host's challenge, or what of its admission already came, is read
+    /// as a returning member's. The caller gives the client this guest's links before the
+    /// next tick. False, and nothing changed, unless this is a connected standby transport
+    /// to `to`: the member then returns over a new connection (`returning`).
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub fn promote(&mut self, to: S::Address, nick: &str, own: Ipv4Addr) -> bool where S::Address: PartialEq {
+        if !matches!(self.join, Some(Join::Standby)) || self.state!=State::Admitting { return false; }
+        if !self.host.peers_mut().next().is_some_and(|peer| peer.connected() && peer.address().as_ref()==Some(&to)) { return false; }
+        self.join=Some(Join::Return(nick.into(), own, false));
+        self.state=State::Connecting;
+        self.since=Instant::now();
+        true
+    }
+    /// A promoted member's admission frames that its standby transport held, in the order
+    /// they came, before anything read since. Its own frame, never the worker's.
+    #[inline(never)]
+    fn standing_admission(&mut self) {
+        let standing=std::mem::take(&mut self.order.standing);
+        let Some(peer)=self.host.peers_mut().next() else {return};
+        for frame in standing {
+            match returning_frame(&mut self.join, &mut self.links, &self.budget, &mut self.order, peer, 0, &frame) {
+                Returned::Wait => (),
+                Returned::Admitting => { self.state=State::Admitting; self.since=Instant::now(); return }
+                Returned::End(reason) => { self.state=State::End(reason); return }
+            }
+        }
     }
     fn open(sock: S, addr: S::Address, join: Join) -> Result<Self,&'static str> {
         let since=Instant::now();
@@ -260,6 +351,7 @@ impl<S: Socket> Client<S> {
         sent
     }
     pub fn tick_room(&mut self, running: impl Fn() -> bool, mut on_room:impl FnMut(&[u8], &mut [u8])->Option<usize>) {
+        if self.state==State::Connecting && !self.order.standing.is_empty() {self.standing_admission();}
         self.early_control();
         // A bounded batch leaves command consumption responsive even with busy room traffic.
         for _ in crate::closing::service_batch(&running) {
@@ -279,24 +371,11 @@ impl<S: Socket> Client<S> {
                 // first, then the Join for the address the member had. The host takes the
                 // Join only from a connection whose note it could open.
                 Ok(Some(Event::Receive{channel_id,packet,peer})) if self.state==State::Connecting && matches!(self.join,Some(Join::Return(..))) => {
-                    let (Some(Join::Return(nick,own,challenged)),Some(links))=(self.join.as_mut(),self.links.as_mut()) else {self.state=State::End("protocol_error");break};
-                    let (budget,mut unsent)=(&self.budget,false);
-                    // All of it admission, on channel 0 in order; migration control that
-                    // came early on the control channel waits for Joined.
-                    match (channel_id,packet.data().split_first()) {
-                        (0,Some((&model::CHALLENGE_MESSAGE,_))) => *challenged=true,
-                        (0,Some((&model::CONTROL_MESSAGE,body))) => if let Err(reason)=links.control(*own,body,&mut |message| offer(budget,peer,message,&mut unsent)) {self.state=State::End(reason);break},
-                        (model::CONTROL_CHANNEL,Some((&model::CONTROL_MESSAGE,_))) => if self.order.hold(packet.data(), links.capacity()) {continue} else {self.state=State::End("control_gap");break},
-                        (model::CONTROL_CHANNEL,_) => {self.order.misplaced+=1;continue}
-                        _ => continue,
+                    match returning_frame(&mut self.join, &mut self.links, &self.budget, &mut self.order, peer, channel_id, packet.data()) {
+                        Returned::Wait => continue,
+                        Returned::Admitting => { self.state=State::Admitting;self.since=Instant::now(); }
+                        Returned::End(reason) => { self.state=State::End(reason);break }
                     }
-                    if unsent {self.state=State::End("send_failed");break}
-                    let Some(note)=challenged.then(|| links.returned()).flatten() else {continue};
-                    let sealed=[&[model::CONTROL_MESSAGE][..],&note[..]].concat();
-                    let (Some(sealed),Some(join),Some(game))=(budget.packet(&sealed),budget.packet(&model::returning_join(nick,*own)),budget.packet(&model::game_info())) else {self.state=State::End("send_budget");break;};
-                    if peer.send(0,&sealed).and_then(|_| peer.send(0,&join)).and_then(|_| peer.send(0,&game)).is_err() { self.state=State::End("send_failed");break; }
-                    self.join=Some(Join::Confirm(model::Membership::new(std::mem::take(nick)), Some(*own)));
-                    self.state=State::Admitting;self.since=Instant::now();
                 }
                 Ok(Some(Event::Receive{channel_id:0,packet,peer})) if self.state==State::Connecting && packet.data().first()==Some(&model::CHALLENGE_MESSAGE) => {
                     // One challenge per connection: a second one finds no proof to give.

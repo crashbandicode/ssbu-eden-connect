@@ -316,6 +316,10 @@ impl crate::client::Links for GuestLinks {
         pairs.carry(&mut |carrier, frame| host.send(carrier, frame));
     }
 
+    fn standby_host(&mut self) -> Option<Box<dyn std::any::Any>> {
+        self.standby.take().map(|host| Box::new(host) as Box<dyn std::any::Any>)
+    }
+
     fn handing(&mut self) -> Option<bool> {
         let now = now_ms();
         match self.followed {

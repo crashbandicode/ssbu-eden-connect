@@ -26,7 +26,7 @@ static MARKS: Marks = Marks::new();
 use crate::{
     client::{Client, State},
     model::{self, Command},
-    p2p::routing_cache::Routing,
+    p2p::{pairs::standby::StandbyHost, routing_cache::Routing},
 };
 use rusty_enet::{PacketReceived, Socket, MTU_MAX};
 use crate::p2p::gate::Read as SocketRead;
@@ -579,10 +579,33 @@ fn took(client: &mut Client<Udp>, taking: Box<dyn std::any::Any>, own: Ipv4Addr,
     let search = p2p::Attempt::taken(socket.clone(), visit, taking, own)?;
     let port = socket.bound_address().map_or(0, |bound| bound.port());
     // Nothing reads the socket for the new room before the old connection is closed.
-    let mut host = crate::server::Server::handed_over(Udp(socket, visit, None, None, p2p::Gate::Rendezvous, crate::p2p::gate::Budget::handed_off()), port, nick, search.capacity(), own.octets())?;
+    // The standby server the followers are connected to becomes the room (Ruling 758);
+    // without one, or one too small for the room, a new server takes the followers' new
+    // connections.
+    let standby = client.links.as_mut().and_then(|links| links.standby_host()).and_then(|host| host.downcast::<StandbyHost<Udp>>().ok());
+    let promoted = match standby.map(|host| *host) {
+        Some(StandbyHost::Candidate(mut server, ..)) => {
+            server.socket_mut().4 = p2p::Gate::Rendezvous;
+            (*server).promoted(port, nick, search.capacity(), own.octets())
+        }
+        _ => None,
+    };
+    let mut host = match promoted {
+        Some(host) => { event("p2p standby host promoted role=candidate"); host }
+        None => crate::server::Server::handed_over(Udp(socket, visit, None, None, p2p::Gate::Rendezvous, crate::p2p::gate::Budget::handed_off()), port, nick, search.capacity(), own.octets())?,
+    };
     host.profile = Profile::Eden;
     for (seat, room) in search.kept() { host.reserve(seat, room.octets()); }
     Ok((search, Session::Host(host, port)))
+}
+
+/// A follower's standby transport to `peer`, promoted in place to its room connection
+/// (Ruling 758). None when it has none, or one that is not connected to `peer`.
+#[inline(never)]
+fn promote(client: &mut Client<Udp>, peer: SocketAddrV4, nick: &str, own: Ipv4Addr) -> Option<Client<Udp>> {
+    let host = client.links.as_mut()?.standby_host()?.downcast::<StandbyHost<Udp>>().ok()?;
+    let StandbyHost::Follower(mut next, _) = *host else { return None };
+    next.promote(peer, nick, own).then_some(*next)
 }
 
 /// A hand-over changes transports inside one admitted LDN visit. Both the
@@ -598,7 +621,14 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
             let (socket, visit) = (client.socket_mut().0.clone(), client.socket_mut().1);
             let mut gate = std::mem::replace(&mut client.socket_mut().4, p2p::Gate::Rendezvous);
             gate.follow(peer);
-            match Client::returning(Udp(socket, visit, None, None, gate, crate::p2p::gate::Budget::handed_off()), peer, nick, own) {
+            // The standby transport to the member that took the room becomes this guest's
+            // room connection (Ruling 758); one that cannot is dropped, and this guest
+            // returns over a new connection, as before.
+            let next = match promote(client, peer, nick, own) {
+                Some(mut next) => { next.socket_mut().4 = gate; event("p2p standby host promoted role=follower"); Ok(next) }
+                None => Client::returning(Udp(socket, visit, None, None, gate, crate::p2p::gate::Budget::handed_off()), peer, nick, own),
+            };
+            match next {
                 Ok(mut next) => {
                     (next.profile, next.roster, next.links) = (Profile::Eden, client.roster, client.links.take());
                     // Make before break (stage 3b): the pairs were drained on the standby

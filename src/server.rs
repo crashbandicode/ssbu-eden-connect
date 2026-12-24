@@ -265,6 +265,28 @@ fn quiet<S: Socket>(host: &mut Host<S>) {
     for peer in host.peers_mut() { peer.set_ping_interval(u32::MAX); }
 }
 
+/// A room by code answers a connection with its challenge, and only one from an address a
+/// seat is held for. Whether the connection holds that seat now and its queue took the
+/// challenge. Its own frame.
+#[inline(never)]
+fn challenge<S: Socket>(budget: &crate::reliable::Budget, attaching: &mut Vec<Attach>, released: &[u64], peer: &mut rusty_enet::Peer<S>, seats: &mut dyn Seats<S::Address>) -> bool {
+    let (id, from) = (peer.id(), peer.address());
+    from.as_ref().and_then(|from| seats.challenge(from)).is_some_and(|(seat, challenge)| {
+        if !(Attach { peer: id, seat, challenge }).claim(attaching, released) {
+            return false;
+        }
+        let mut message = [CHALLENGE_MESSAGE; 1 + CHALLENGE];
+        message[1..].copy_from_slice(&challenge);
+        // A room that was handed over: its host's first sealed word to a member that
+        // stayed goes right behind the challenge, on the admission channel 0 like its
+        // answer, the member's note.
+        budget.packet(&message).is_some_and(|packet| peer.send(0, &packet).is_ok())
+            && seats.greeting(seat).is_none_or(|greeting| greeting.iter().all(|message| {
+                budget.packet(message).is_some_and(|packet| peer.send(0, &packet).is_ok())
+            }))
+    })
+}
+
 /// How many connections may be waiting for their Join at once.
 ///
 /// A room with a shared password takes connections from anybody, so few may wait. In a room
@@ -300,19 +322,56 @@ impl<S: Socket> Server<S> {
     /// The standby server of a hand-over's candidate (stage 3b), on a socket that reads only
     /// what its room transport's gate left for it, which is what the proved endpoints of its
     /// legs' peers sent. No discovery, no admission and no seats: `tick` is never called on
-    /// it, only `tick_standby`, and a connection is the whole join.
+    /// it, only `tick_standby`, and a connection is the whole join. Its transport is sized
+    /// and channelled for the room by code it may be promoted to (`promoted`, Ruling 758).
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub fn standby(socket: S, followers: usize) -> Result<Self, &'static str> {
         let start = Instant::now();
+        let seats = RoomSeats::BY_CODE;
+        let room_peers = usize::from(seats.get()) - 1 + pending_limit(&Access::Granted(Vec::new()), seats);
         let host = Host::new(socket, HostSettings {
-            peer_limit: followers.max(1),
+            peer_limit: followers.max(room_peers),
             channel_limit: crate::client::STANDBY_CHANNELS,
             time: Box::new(move || start.elapsed()),
             ..Default::default()
         }).map_err(|_| "transport_init")?;
-        let mut room = Self::open_on(host, 0, Access::Granted(Vec::new()), "", RoomSeats::MAX);
+        let mut room = Self::open_on(host, 0, Access::Granted(Vec::new()), "", seats);
         room.pending_limit = 0;
         Ok(room)
+    }
+    /// A candidate's standby server promoted in place to the room it took (Ruling 758): the
+    /// room by code that its creator handed over to this member, as `handed_over` makes it,
+    /// on the transport the followers are already connected to. Each of them is challenged
+    /// as a returning member once the admission holds its seat, within the admission time,
+    /// over the connection it has: nothing new connects. None when its transport is too
+    /// small for `seats`.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub fn promoted(mut self, port: u16, nick: &str, seats: RoomSeats, own: Ip) -> Option<Self> {
+        if seats.get() > self.seats.get() { return None; }
+        let access = Access::Granted(Vec::with_capacity(usize::from(seats.get()) - 1));
+        (self.pending_limit, self.port, self.seats, self.access) = (pending_limit(&access, seats), port, seats, access);
+        self.members[0].nick = nick.as_bytes().to_vec();
+        self.members[0].ip = own;
+        self.cursor = pool_index(own, own).unwrap_or(0);
+        let deadline = Instant::now() + ADMISSION_TIME;
+        let standing: Vec<PeerID> = self.host.peers_mut().filter(|peer| peer.connected()).map(|peer| peer.id()).collect();
+        for id in standing {
+            if self.pending.len() < self.pending_limit { self.pending.push((id, deadline)); } else { self.host.peer_mut(id).disconnect_now(0); }
+        }
+        Some(self)
+    }
+    /// A promoted room's followers that wait for their challenge: each is sent it once the
+    /// admission holds its seat. One that never is goes at the admission time like any
+    /// connection whose Join did not come. Its own frame.
+    #[inline(never)]
+    fn challenge_standing(&mut self, seats: &mut dyn Seats<S::Address>) {
+        let Access::Granted(attaching) = &mut self.access else { return };
+        if self.retiring { return; }
+        for &(id, _) in &self.pending {
+            if attaching.iter().any(|attach| attach.peer == id) { continue; }
+            let peer = self.host.peer_mut(id);
+            challenge(&self.budget, attaching, &self.released, peer, seats);
+        }
     }
     /// A standby server's pass (stage 3b): each frame a connected follower sent on the
     /// standby channel goes to `heard` with where it came from. A follower that
@@ -758,29 +817,17 @@ impl<S: Socket> Server<S> {
         seats: &mut dyn Seats<S::Address>,
     ) -> Result<(), S::Error> {
         self.expire(Instant::now());
+        self.challenge_standing(seats);
         for _ in crate::closing::service_batch(&running) {
             match self.host.service()? {
                 None => break,
                 Some(Event::Connect {peer,..}) => {
-                    let (id, from) = (peer.id(), peer.address());
+                    let id = peer.id();
                     // A room by code answers a connection with its challenge, and only one
                     // from an address a seat is held for.
                     let welcome = !self.retiring && self.pending.len() < self.pending_limit && match &mut self.access {
                         Access::Shared(_) => true,
-                        Access::Granted(attaching) => from.as_ref().and_then(|from| seats.challenge(from)).is_some_and(|(seat, challenge)| {
-                            if !(Attach { peer: id, seat, challenge }).claim(attaching, &self.released) {
-                                return false;
-                            }
-                            let mut message = [CHALLENGE_MESSAGE; 1 + CHALLENGE];
-                            message[1..].copy_from_slice(&challenge);
-                            // A room that was handed over: its host's first sealed word to
-                            // a member that stayed goes right behind the challenge, on the
-                            // admission channel 0 like its answer, the member's note.
-                            self.budget.packet(&message).is_some_and(|packet| peer.send(0, &packet).is_ok())
-                                && seats.greeting(seat).is_none_or(|greeting| greeting.iter().all(|message| {
-                                    self.budget.packet(message).is_some_and(|packet| peer.send(0, &packet).is_ok())
-                                }))
-                        }),
+                        Access::Granted(attaching) => challenge(&self.budget, attaching, &self.released, peer, seats),
                     };
                     if welcome {
                         self.pending.push((id,Instant::now()+ADMISSION_TIME));
@@ -1000,9 +1047,8 @@ mod tests {
 
     /// An admission that holds seats by address and accepts one proof per seat: the
     /// challenge, then the signed bytes' length, padded with the seat number.
-    #[derive(Default)]
-    struct Held {
-        seats: Vec<(u64, std::net::SocketAddr)>,
+    struct Held<A = std::net::SocketAddr> {
+        seats: Vec<(u64, A)>,
         attached: Vec<u64>,
         released: Vec<u64>,
         challenges: u8,
@@ -1017,7 +1063,13 @@ mod tests {
         heard: Vec<([u8; MEMBER_ID], Vec<u8>)>,
     }
 
-    impl Held {
+    impl<A> Default for Held<A> {
+        fn default() -> Self {
+            Self { seats: Vec::new(), attached: Vec::new(), released: Vec::new(), challenges: 0, verified: 0, returning: Vec::new(), proved: Vec::new(), members: Vec::new(), heard: Vec::new() }
+        }
+    }
+
+    impl<A> Held<A> {
         fn proof(seat: u64, challenge: &[u8; CHALLENGE], join: &[u8]) -> String {
             let mut proof = [seat as u8; PROOF];
             proof[..CHALLENGE].copy_from_slice(challenge);
@@ -1026,13 +1078,13 @@ mod tests {
         }
     }
 
-    impl Seats<std::net::SocketAddr> for Held {
-        fn challenge(&mut self, address: &std::net::SocketAddr) -> Option<(u64, [u8; CHALLENGE])> {
+    impl<A: PartialEq + Copy> Seats<A> for Held<A> {
+        fn challenge(&mut self, address: &A) -> Option<(u64, [u8; CHALLENGE])> {
             let seat = self.seats.iter().find(|(_, held)| held == address)?.0;
             self.challenges += 1;
             Some((seat, [self.challenges; CHALLENGE]))
         }
-        fn verify(&mut self, seat: u64, address: &std::net::SocketAddr, challenge: &[u8; CHALLENGE], join: &[u8], proof: &[u8; PROOF]) -> bool {
+        fn verify(&mut self, seat: u64, address: &A, challenge: &[u8; CHALLENGE], join: &[u8], proof: &[u8; PROOF]) -> bool {
             self.verified += 1;
             if let Some((_, had)) = self.returning.iter().find(|(held, _)| *held == seat) {
                 // The address the Join asks for follows its nickname.
@@ -1041,7 +1093,7 @@ mod tests {
             }
             self.seats.contains(&(seat, *address)) && super::proof(Self::proof(seat, challenge, join).as_bytes()) == Some(*proof)
         }
-        fn returned(&mut self, seat: u64, address: &std::net::SocketAddr, frame: &[u8]) -> bool {
+        fn returned(&mut self, seat: u64, address: &A, frame: &[u8]) -> bool {
             let proved = frame == b"mine" && self.seats.contains(&(seat, *address));
             if proved { self.proved.push(seat); }
             proved
@@ -1074,7 +1126,7 @@ mod tests {
         let Access::Granted(attaching) = &mut server.access else { panic!("a room by code") };
         attaching.push(Attach { peer: PeerID(0), seat: 7, challenge: one });
         attaching.push(Attach { peer: PeerID(1), seat: 8, challenge: two });
-        let good = Held::proof(7, &one, &signed("Guest0"));
+        let good = Held::<std::net::SocketAddr>::proof(7, &one, &signed("Guest0"));
         let join = |server: &mut Server<UdpSocket>, held: &mut Held, peer: usize, from: Option<&std::net::SocketAddr>, nick: &str, password: &str| {
             server.admit_from(PeerID(peer), from, &join_request(nick, password)[1..], held)
         };
@@ -1089,9 +1141,9 @@ mod tests {
         extra.extend([1, 0]);
         assert_eq!(server.admit_from(PeerID(0), Some(&first), &extra[1..], &mut held), None);
         assert_eq!(held.verified, 0);
-        let other_seat = Held::proof(8, &one, &signed("Guest0"));
-        let other_challenge = Held::proof(7, &two, &signed("Guest0"));
-        let other_nick = Held::proof(7, &one, &signed("Guest00"));
+        let other_seat = Held::<std::net::SocketAddr>::proof(8, &one, &signed("Guest0"));
+        let other_challenge = Held::<std::net::SocketAddr>::proof(7, &two, &signed("Guest0"));
+        let other_nick = Held::<std::net::SocketAddr>::proof(7, &one, &signed("Guest00"));
         for (peer, from, password) in [
             (0, Some(&first), ""), (0, Some(&first), "pw"), (0, Some(&first), other_seat.as_str()),
             (0, Some(&first), other_challenge.as_str()), (0, Some(&first), other_nick.as_str()),
@@ -1102,7 +1154,7 @@ mod tests {
         }
         assert_eq!(join(&mut server, &mut held, 0, Some(&first), "Guest0", &good.to_uppercase()), Some(Err(11)), "lowercase only");
         assert_eq!(join(&mut server, &mut held, 0, Some(&first), "Guest0", &good), Some(Ok([192, 168, 1, 2])));
-        let second_proof = Held::proof(8, &two, &signed("Guest1"));
+        let second_proof = Held::<std::net::SocketAddr>::proof(8, &two, &signed("Guest1"));
         assert_eq!(join(&mut server, &mut held, 1, Some(&second), "Guest1", &second_proof), Some(Ok([192, 168, 1, 3])));
         assert_eq!(server.occupancy().to_string(), "3/4");
         let packet = server.roster_packet().unwrap();
@@ -1154,7 +1206,7 @@ mod tests {
             let mut prefix = signed(nick);
             let at = 4 + nick.len();
             prefix[at..at + 4].copy_from_slice(&old);
-            let mut join = join_request(nick, &Held::proof(seat, &challenge, &prefix));
+            let mut join = join_request(nick, &Held::<std::net::SocketAddr>::proof(seat, &challenge, &prefix));
             join[1..1 + prefix.len()].copy_from_slice(&prefix);
             assert_eq!(server.admit_from(peer, Some(&here), &join[1..], &mut held), Some(Ok(expected)));
             if seat == 7 { assert_eq!(server.unseat(peer), Some(old)); }
@@ -1233,7 +1285,7 @@ mod tests {
         held.seats.push((9, third));
         let Access::Granted(attaching) = &mut server.access else { panic!("a room by code") };
         attaching.push(Attach { peer: PeerID(3), seat: 9, challenge: [0xc3; CHALLENGE] });
-        let proof = Held::proof(9, &[0xc3; CHALLENGE], &signed("Guest9"));
+        let proof = Held::<std::net::SocketAddr>::proof(9, &[0xc3; CHALLENGE], &signed("Guest9"));
         assert_eq!(server.admit_from(PeerID(3), Some(&third), &join_request("Guest9", &proof)[1..], &mut held), Some(Ok([192, 168, 1, 5])));
         // The member that stayed still returns to its own.
         server.sealed(PeerID(1), Some(&second), b"mine", &mut held);
@@ -1427,7 +1479,7 @@ mod tests {
         let guest = UdpSocket::bind("127.0.0.1:0").unwrap();
         let identity = [0xc7; MEMBER_ID];
         let mut held = Held { seats: vec![(7, guest.local_addr().unwrap())], members: vec![(7, identity)], ..Held::default() };
-        let prove: crate::client::Prove = Box::new(|challenge: &[u8; CHALLENGE], covered: &[u8]| super::proof(Held::proof(7, challenge, covered).as_bytes()));
+        let prove: crate::client::Prove = Box::new(|challenge: &[u8; CHALLENGE], covered: &[u8]| super::proof(Held::<std::net::SocketAddr>::proof(7, challenge, covered).as_bytes()));
         let mut client = Client::by_code(guest, to, "Guest0", prove).unwrap();
         let control = Rc::new(RefCell::new(Vec::new()));
         client.links = Some(Box::new(Kept(control.clone(), false)));
@@ -1551,7 +1603,7 @@ mod tests {
         server.expire(Instant::now());
         assert_eq!(server.released, [2]);
         // A member whose Join reply cannot be sent is no member, and its seat is free.
-        let proof = Held::proof(1, &challenge, &signed("Guest1"));
+        let proof = Held::<std::net::SocketAddr>::proof(1, &challenge, &signed("Guest1"));
         let ip = server.admit_from(PeerID(1), Some(&address(1)), &join_request("Guest1", &proof)[1..], &mut held).unwrap().unwrap();
         assert!(!server.joined(PeerID(1), ip));
         assert_eq!((server.member_count(), server.released.as_slice()), (1, &[2, 1][..]));
@@ -1561,7 +1613,7 @@ mod tests {
         let Access::Granted(attaching) = &mut two.access else { panic!("a room by code") };
         for seat in 1..=2 { attaching.push(Attach { peer: PeerID(seat as usize), seat, challenge }); }
         assert!(two.admit_from(PeerID(1), Some(&address(1)), &join_request("Guest1", &proof)[1..], &mut held).unwrap().is_ok());
-        let late = Held::proof(2, &challenge, &signed("Guest2"));
+        let late = Held::<std::net::SocketAddr>::proof(2, &challenge, &signed("Guest2"));
         assert_eq!(two.admit_from(PeerID(2), Some(&address(2)), &join_request("Guest2", &late)[1..], &mut held), Some(Err(13)));
         two.disconnect_pending(PeerID(2));
         assert_eq!((two.member_count(), two.released.as_slice()), (2, &[2][..]));
@@ -1596,7 +1648,7 @@ mod tests {
         let (old, new) = ([0xc3; CHALLENGE], [0xd4; CHALLENGE]);
         let Access::Granted(attaching) = &mut server.access else { panic!("a room by code") };
         attaching.push(Attach { peer: PeerID(1), seat: 1, challenge: old });
-        let departed = Held::proof(1, &old, &signed("Guest1"));
+        let departed = Held::<std::net::SocketAddr>::proof(1, &old, &signed("Guest1"));
         assert!(server.admit_from(PeerID(1), Some(&address), &join_request("Guest1", &departed)[1..], &mut held).unwrap().is_ok());
         // A Join that is turned away for its own content does not use up its proof: the
         // admission is asked only when the Join would otherwise be accepted.
@@ -1604,7 +1656,7 @@ mod tests {
         held.seats.push((2, other));
         let Access::Granted(attaching) = &mut server.access else { panic!("a room by code") };
         attaching.push(Attach { peer: PeerID(3), seat: 2, challenge: old });
-        let taken = Held::proof(2, &old, &signed("Guest1"));
+        let taken = Held::<std::net::SocketAddr>::proof(2, &old, &signed("Guest1"));
         let asked = held.verified;
         assert_eq!(server.admit_from(PeerID(3), Some(&other), &join_request("Guest1", &taken)[1..], &mut held), Some(Err(8)), "the nickname is taken");
         assert_eq!(held.verified, asked);
@@ -1618,7 +1670,7 @@ mod tests {
         attaching.push(Attach { peer: PeerID(2), seat: 4, challenge: new });
         // What the departed member proved its seat with opens nothing on the new connection.
         assert_eq!(server.admit_from(PeerID(2), Some(&address), &join_request("Guest1", &departed)[1..], &mut held), Some(Err(11)));
-        let renewed = Held::proof(4, &new, &signed("Guest1"));
+        let renewed = Held::<std::net::SocketAddr>::proof(4, &new, &signed("Guest1"));
         assert!(server.admit_from(PeerID(2), Some(&address), &join_request("Guest1", &renewed)[1..], &mut held).unwrap().is_ok());
         // The old connection ending once more frees nothing: the new member keeps its seat.
         assert_eq!(server.remove_peer(PeerID(1)), None);
@@ -1808,5 +1860,211 @@ mod tests {
         let mut alone = Server::new(UdpSocket::bind("127.0.0.1:0").unwrap(), 24873, "pw", "Host").unwrap();
         assert!(alone.send_room(&message(HOST_IP, [192, 168, 1, 255], false)));
         assert_eq!((alone.delivery.subnet_broadcast, alone.delivery.failures), (1, 0));
+    }
+
+    /// Ruling 758: a hand-over's standby transports promoted in place to the room, over the
+    /// standby seam (the real ENet client and server, the room's standby queues as the wire).
+    mod promotion {
+        use super::*;
+        use crate::client::{Client, Links, State};
+        use crate::p2p::pairs::standby::tests::{wires, Wire};
+        use std::net::{Ipv4Addr, SocketAddrV4};
+
+        const SEATS: RoomSeats = RoomSeats::BY_CODE;
+        fn at(port: u16) -> SocketAddrV4 { SocketAddrV4::new(Ipv4Addr::LOCALHOST, port) }
+
+        /// The links of a member that stays: its note says that it follows, once.
+        struct Stays(bool);
+        impl Links for Stays {
+            fn control(&mut self, _: Ipv4Addr, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> { Ok(()) }
+            fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+            fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+            fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
+            fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+            fn returned(&mut self) -> Option<Box<[u8]>> { (!std::mem::replace(&mut self.0, true)).then(|| b"mine"[..].into()) }
+        }
+
+        /// A room's traffic, counted: room packets each joined guest sent its host and the
+        /// host heard, and the host's announcements to its members and what they heard.
+        #[derive(Default, Debug)]
+        struct Count { sent: u32, heard: u32, announced: u32, told: u32 }
+
+        /// One worker turn of a room: with `send`, each joined guest sends the host a room
+        /// packet and the host announces one to every member.
+        fn turn(host: &mut Server<Wire>, held: &mut Held<SocketAddrV4>, guests: &mut [&mut Client<Wire>], count: &mut Count, send: bool) {
+            for guest in guests.iter_mut() {
+                if let (true, State::Joined(ip)) = (send, guest.state) {
+                    if guest.send_room(&message(ip.octets(), [255; 4], true)) { count.sent += 1; }
+                }
+                let told = &mut count.told;
+                guest.tick_room(|| true, |wire, _| { if wire[0] == 6 { *told += 1; } None });
+            }
+            if send && host.member_count() > 1 && host.send_room(&message(host.address(), [255; 4], true)) { count.announced += 1; }
+            let heard = &mut count.heard;
+            host.tick(|| true, |_, _| { *heard += 1; None }, |_| (), held).unwrap();
+            host.flush();
+        }
+
+        /// A room by code on `host_wire` and a guest on `guest_wire` at `guest_at` that joined it.
+        fn joined(host_wire: Wire, guest_wire: Wire, host_at: SocketAddrV4, guest_at: SocketAddrV4) -> (Server<Wire>, Held<SocketAddrV4>, Client<Wire>) {
+            let mut host = Server::by_code(host_wire, 24872, "Host", SEATS).unwrap();
+            let mut held = Held { seats: vec![(7, guest_at)], ..Held::default() };
+            let prove: crate::client::Prove = Box::new(|challenge: &[u8; CHALLENGE], covered: &[u8]| crate::server::proof(Held::<std::net::SocketAddr>::proof(7, challenge, covered).as_bytes()));
+            let mut guest = Client::by_code(guest_wire, host_at, "Guest0", prove).unwrap();
+            for _ in 0..64 {
+                turn(&mut host, &mut held, &mut [&mut guest], &mut Count::default(), false);
+                if matches!(guest.state, State::Joined(_) | State::End(_)) { break; }
+            }
+            assert_eq!(guest.state, State::Joined(Ipv4Addr::new(192, 168, 1, 2)));
+            (host, held, guest)
+        }
+
+        /// A standby pair: the candidate's server on `candidate_wire` and the follower's
+        /// client to it at `candidate_at`, connected.
+        fn standing(candidate_wire: Wire, follower_wire: Wire, candidate_at: SocketAddrV4) -> (Server<Wire>, Client<Wire>) {
+            let (mut candidate, mut follower) = (Server::standby(candidate_wire, 1).unwrap(), Client::standby(follower_wire, candidate_at).unwrap());
+            for _ in 0..16 { follower.tick_standby(&mut |_| ()); candidate.tick_standby(&mut |_, _| ()); }
+            assert_eq!(follower.state, State::Admitting);
+            (candidate, follower)
+        }
+
+        /// What one take-over did to the follower's traffic.
+        #[derive(Debug)]
+        struct Report { before: Count, after: Count, gap: u32, rejected: u64, misplaced: u32 }
+
+        /// `guest` sends to `old` for twelve turns. Each side sends one frame on the standby
+        /// carrier, which arrives late; then the candidate takes the room under `host_ip`
+        /// and the follower, which it reaches at `route`, returns to it at `host_at` in place.
+        /// With `read_first`
+        /// the follower's standby transport reads once in between, so that the new host's
+        /// challenge waits there for the promotion. Then twelve more turns, and four to
+        /// drain. `gap`: the worker turns in which the follower had no room to send to.
+        fn take_over(old: &mut Server<Wire>, old_held: &mut Held<SocketAddrV4>, mut guest: Client<Wire>, (mut candidate, mut follower): (Server<Wire>, Client<Wire>), (host_at, route): (SocketAddrV4, SocketAddrV4), host_ip: Ip, read_first: bool) -> (Server<Wire>, Held<SocketAddrV4>, Client<Wire>, Report) {
+            let State::Joined(own) = guest.state else { panic!("a member") };
+            let mut before = Count::default();
+            for _ in 0..12 {
+                turn(old, old_held, &mut [&mut guest], &mut before, true);
+                follower.tick_standby(&mut |_| ());
+                candidate.tick_standby(&mut |_, _| ());
+            }
+            for _ in 0..4 { turn(old, old_held, &mut [&mut guest], &mut before, false); }
+            drop(guest);
+            assert!(follower.send_standby(&[1, 7]) && candidate.send_standby(&route, &[1, 8]));
+            let mut room = candidate.promoted(24872, "Taker", SEATS, host_ip).unwrap();
+            let mut held = Held { seats: vec![(7, route)], returning: vec![(7, own.octets())], ..Held::default() };
+            let mut after = Count::default();
+            turn(&mut room, &mut held, &mut [], &mut after, true);
+            if read_first { follower.tick_standby(&mut |_| ()); }
+            assert!(follower.promote(host_at, "Guest0", own));
+            follower.links = Some(Box::new(Stays(false)));
+            let mut gap = 1;
+            for _ in 0..12 {
+                if !matches!(follower.state, State::Joined(_)) { gap += 1; }
+                turn(&mut room, &mut held, &mut [&mut follower], &mut after, true);
+            }
+            for _ in 0..4 { turn(&mut room, &mut held, &mut [&mut follower], &mut after, false); }
+            let report = Report { before, after, gap, rejected: room.delivery.rejected, misplaced: follower.order.misplaced };
+            (room, held, follower, report)
+        }
+
+        #[test]
+        fn a_followers_room_traffic_and_announcements_go_on_over_its_promoted_standby_connection() {
+            let (x, a, sa, c) = (at(10), at(11), at(21), at(23));
+            let [wx, wa, wsa, wc]: [Wire; 4] = wires(&[(x, &[a][..]), (a, &[x][..]), (sa, &[c][..]), (c, &[sa][..])]).try_into().ok().unwrap();
+            let (mut old, mut old_held, guest) = joined(wx, wa, x, a);
+            let pair = standing(wc, wsa, c);
+            let (room, held, follower, report) = take_over(&mut old, &mut old_held, guest, pair, (c, sa), [192, 168, 1, 3], true);
+            eprintln!("promotion row: {report:?}");
+            assert_eq!(follower.state, State::Joined(Ipv4Addr::new(192, 168, 1, 2)));
+            assert_eq!((room.address(), room.occupancy().to_string(), held.proved.as_slice()), ([192, 168, 1, 3], "2/4".to_string(), &[7][..]));
+            // Nothing that either room took was lost: every room packet reached its host and
+            // every announcement its member, before the take-over and after it.
+            let Report { before, after, gap, rejected, misplaced } = report;
+            assert_eq!((before.sent, before.heard, before.announced, before.told), (12, 12, 12, 12));
+            assert!(after.sent > 0 && after.announced > 0);
+            assert_eq!((after.heard, after.told), (after.sent, after.announced));
+            // The follower's late standby frame reached the new host after its promotion:
+            // counted and dropped, never read as admission. No new connection was made.
+            assert_eq!((rejected, misplaced), (1, 0));
+            assert!(gap <= 3, "gap {gap}");
+        }
+
+        #[test]
+        fn a_follower_that_cannot_promote_returns_over_a_new_connection_and_the_room_stays() {
+            let (sa, sb, c) = (at(21), at(22), at(23));
+            let [wsa, wsb, wc]: [Wire; 3] = wires(&[(sa, &[c][..]), (sb, &[c][..]), (c, &[sa, sb][..])]).try_into().ok().unwrap();
+            let (mut candidate, mut follower) = (Server::standby(wc, 2).unwrap(), Client::standby(wsa, c).unwrap());
+            // The second follower's standby transport never connected.
+            let mut unconnected = Client::standby(wsb.clone(), c).unwrap();
+            for _ in 0..16 { follower.tick_standby(&mut |_| ()); candidate.tick_standby(&mut |_, _| ()); }
+            let mut room = candidate.promoted(24872, "Taker", SEATS, [192, 168, 1, 3]).unwrap();
+            let mut held = Held { seats: vec![(7, sa), (8, sb)], returning: vec![(7, [192, 168, 1, 2]), (8, [192, 168, 1, 4])], ..Held::default() };
+            // Promotion is only to the member that took the room, over a connected transport.
+            assert!(!follower.promote(at(99), "Guest0", Ipv4Addr::new(192, 168, 1, 2)));
+            assert!(!unconnected.promote(c, "Guest1", Ipv4Addr::new(192, 168, 1, 4)));
+            assert_eq!((follower.state, unconnected.state), (State::Admitting, State::Connecting));
+            assert!(follower.promote(c, "Guest0", Ipv4Addr::new(192, 168, 1, 2)));
+            follower.links = Some(Box::new(Stays(false)));
+            drop(unconnected);
+            let mut returning = Client::returning(wsb, c, "Guest1", Ipv4Addr::new(192, 168, 1, 4)).unwrap();
+            returning.links = Some(Box::new(Stays(false)));
+            let (mut count, mut turns) = (Count::default(), [0u32; 2]);
+            for _ in 0..32 {
+                for (n, guest) in turns.iter_mut().zip([&follower, &returning]) { if !matches!(guest.state, State::Joined(_)) { *n += 1; } }
+                turn(&mut room, &mut held, &mut [&mut follower, &mut returning], &mut count, true);
+            }
+            eprintln!("fallback row: turns to Joined promoted={} new connection={}", turns[0], turns[1]);
+            assert_eq!((follower.state, returning.state), (State::Joined(Ipv4Addr::new(192, 168, 1, 2)), State::Joined(Ipv4Addr::new(192, 168, 1, 4))));
+            assert_eq!(room.occupancy().to_string(), "3/4");
+            assert!(turns[0] < turns[1]);
+        }
+
+        #[test]
+        fn a_hand_over_cancelled_before_retire_leaves_the_old_room_untouched() {
+            let (x, a, sa, c) = (at(10), at(11), at(21), at(23));
+            let [wx, wa, wsa, wc]: [Wire; 4] = wires(&[(x, &[a][..]), (a, &[x][..]), (sa, &[c][..]), (c, &[sa][..])]).try_into().ok().unwrap();
+            let (mut old, mut old_held, mut guest) = joined(wx, wa, x, a);
+            let (mut candidate, mut follower) = standing(wc, wsa, c);
+            let mut count = Count::default();
+            let mut carried = 0;
+            for _ in 0..12 {
+                turn(&mut old, &mut old_held, &mut [&mut guest], &mut count, true);
+                assert!(follower.send_standby(&[1, 7]));
+                follower.tick_standby(&mut |_| ());
+                candidate.tick_standby(&mut |_, _| carried += 1);
+            }
+            // Cancelled: both standby hosts go; the room goes on as it was.
+            drop((candidate, follower));
+            let mut quiet = 0;
+            for _ in 0..12 {
+                let heard = count.heard;
+                turn(&mut old, &mut old_held, &mut [&mut guest], &mut count, true);
+                if count.heard == heard { quiet += 1; }
+            }
+            for _ in 0..4 { turn(&mut old, &mut old_held, &mut [&mut guest], &mut count, false); }
+            assert!(carried > 0);
+            assert_eq!(guest.state, State::Joined(Ipv4Addr::new(192, 168, 1, 2)));
+            assert_eq!((count.sent, count.heard, count.announced, count.told), (24, 24, 24, 24));
+            assert_eq!((old.occupancy().to_string(), old.delivery.rejected, guest.order.misplaced, quiet), ("2/4".to_string(), 0, 0, 0));
+        }
+
+        #[test]
+        fn the_promoted_successor_hands_its_room_over_again() {
+            let (x, a, sa, c, sa2, d) = (at(10), at(11), at(21), at(23), at(31), at(33));
+            let [wx, wa, wsa, wc, wsa2, wd]: [Wire; 6] = wires(&[(x, &[a][..]), (a, &[x][..]), (sa, &[c][..]), (c, &[sa][..]), (sa2, &[d][..]), (d, &[sa2][..])]).try_into().ok().unwrap();
+            let (mut old, mut old_held, guest) = joined(wx, wa, x, a);
+            let (mut room, mut held, follower, _) = take_over(&mut old, &mut old_held, guest, standing(wc, wsa, c), (c, sa), [192, 168, 1, 3], true);
+            // The promoted room and its promoted member are the old room of the next
+            // hand-over. This time the follower promotes before its standby transport reads
+            // again, so the late standby frame reaches its room connection.
+            let (next, _, again, report) = take_over(&mut room, &mut held, follower, standing(wd, wsa2, d), (d, sa2), [192, 168, 1, 5], false);
+            eprintln!("second hand-over row: {report:?}");
+            assert_eq!((again.state, next.address()), (State::Joined(Ipv4Addr::new(192, 168, 1, 2)), [192, 168, 1, 5]));
+            let Report { before, after, gap, rejected, misplaced } = report;
+            assert_eq!((before.sent, before.heard, before.announced, before.told), (12, 12, 12, 12));
+            assert!(after.sent > 0 && (after.heard, after.told) == (after.sent, after.announced));
+            assert_eq!((rejected, misplaced), (1, 1));
+            assert!(gap <= 3, "gap {gap}");
+        }
     }
 }
