@@ -35,8 +35,10 @@ impl PollErrors {
 pub struct RoomSeats(u8);
 impl RoomSeats {
     pub const MAX: Self = Self(8);
+    /// A room by code that this plugin hosts: the game on this console plus three guests.
+    pub const BY_CODE: Self = Self(4);
     pub fn new(n: u8) -> Option<Self> { (2..=Self::MAX.0).contains(&n).then_some(Self(n)) }
-    pub fn get(self) -> u8 { self.0 }
+    pub const fn get(self) -> u8 { self.0 }
     pub fn step(self, increase: bool) -> Self {
         Self(if increase { (self.0 + 1).min(Self::MAX.0) } else { (self.0 - 1).max(2) })
     }

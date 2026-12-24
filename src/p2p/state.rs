@@ -7,7 +7,7 @@
 //! reach them.
 use core::{
     fmt::Write,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
 use crate::mode_state::Buf;
@@ -230,7 +230,7 @@ impl Tally {
 }
 
 /// One instance, `P2P`.
-pub struct Taps { word: AtomicU32, code_s: AtomicU32, connect_ms: AtomicU32, generation: AtomicU32, tally: [AtomicU32; 3], accepted: AtomicU64, admitted: AtomicBool }
+pub struct Taps { word: AtomicU32, code_s: AtomicU32, connect_ms: AtomicU32, generation: AtomicU32, tally: [AtomicU32; 3], accepted: AtomicU64 }
 
 pub static P2P: Taps = Taps::new();
 
@@ -238,7 +238,7 @@ impl Taps {
     pub const fn new() -> Self {
         Self {
             word: AtomicU32::new(0), code_s: AtomicU32::new(0), connect_ms: AtomicU32::new(0), generation: AtomicU32::new(0),
-            tally: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)], accepted: AtomicU64::new(0), admitted: AtomicBool::new(true),
+            tally: [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)], accepted: AtomicU64::new(0),
         }
     }
 
@@ -249,17 +249,12 @@ impl Taps {
         self.tally(Tally::default());
         self.connect_ms.store(0, Relaxed);
         self.accepted.store(now_ms, Relaxed);
-        self.admitted.store(false, Relaxed);
         self.word.store(State::Deriving as u32 | (1 + u32::from(!host)) << 4 | u32::from(!host) << 12, Relaxed);
     }
 
     /// Milliseconds since the running attempt was accepted.
     pub fn elapsed(&self, now_ms: u64) -> u64 { now_ms.saturating_sub(self.accepted.load(Relaxed)) }
 
-    /// The room of this attempt admitted its second member: the elapsed time, once.
-    pub fn admitted(&self, now_ms: u64) -> Option<u64> {
-        (!self.admitted.swap(true, Relaxed)).then(|| self.elapsed(now_ms))
-    }
 
     /// The running attempt's phase.
     pub fn progress(&self, state: State) {
@@ -293,6 +288,14 @@ impl Taps {
         self.connect_ms.store(connect_ms.min(u64::from(u32::MAX - 1)) as u32 + 1, Relaxed);
         self.code_s.store(0, Relaxed);
         self.word.store(word & !0xf & !(1 << 12) | State::Connected as u32, Relaxed);
+    }
+
+    /// A host's search ended while its room has members: the room is still connected, and
+    /// it shows no code any more. The time of the first connection stays.
+    pub fn occupied(&self) {
+        let word = self.word.load(Relaxed);
+        self.code_s.store(0, Relaxed);
+        self.word.store(word & !0xf & !(1 << 12) & !(0xf << 16) | State::Connected as u32, Relaxed);
     }
 
     /// The attempt ended without a room. The code is withdrawn.
@@ -558,15 +561,22 @@ mod tests {
     }
 
     #[test]
-    fn the_room_is_admitted_once_per_attempt_in_time_since_it_was_accepted() {
+    fn a_join_is_timed_from_the_attempt_and_a_room_with_members_outlives_its_search() {
         let taps = Taps::new();
-        assert_eq!(taps.admitted(5_000), None, "no attempt yet");
         taps.begin(false, 10_000);
         assert_eq!(taps.elapsed(12_500), 2_500);
-        assert_eq!(taps.admitted(13_000), Some(3_000));
-        assert_eq!(taps.admitted(14_000), None);
         taps.begin(true, 20_000);
-        assert_eq!(taps.admitted(20_400), Some(400));
+        assert_eq!(taps.elapsed(20_400), 400);
+        // A host with a member inside: the search ends (here because admission expired).
+        taps.progress(State::Waiting);
+        taps.shown(Shown::of(Display::Current(*b"87654321", 30)));
+        taps.connected(1_874);
+        taps.ended(End::CodeExpired);
+        assert!(text(&taps, 1).contains("p2p.state=failed\n") && text(&taps, 1).contains("p2p.cause=code_expired\n"));
+        taps.occupied();
+        let kept = text(&taps, 2);
+        assert!(kept.contains("focus=connected\np2p.state=connected\n") && kept.contains("p2p.role=host\np2p.code=absent\np2p.code_s=none\np2p.cause=none\n"), "{kept}");
+        assert!(kept.ends_with("p2p.connect_ms=1874\n"), "{kept}");
     }
 
     fn text(taps: &Taps, rev: u64) -> String {

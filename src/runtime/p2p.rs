@@ -8,6 +8,7 @@
 use super::{event, local_scene, mode_provider::now_ms, normal_io, room_status, BoundUdp};
 use crate::p2p::{
     code::Code,
+    gate::Admitted,
     routing_cache::{Cache, Routing, RoutingAdapter, RoutingStart, ROOT},
     state::{self, End, Marks, Shown, State, Step, Tally, View, P2P},
 };
@@ -32,24 +33,49 @@ pub(super) enum Gate {
     Open,
     /// The adapter is the only reader: the room transport reads nothing.
     Rendezvous,
-    /// Only the verified peer reaches the room transport. On a host, the adapter's bounded
-    /// repair answers a repeat of the guest's final confirmation while it lives.
-    Peer(SocketAddrV4, Option<Box<ConfirmationReplay>>),
+    /// Only the peers that proved the code reach the room transport, each from the address
+    /// it proved the code from: the host on a guest, every other member on a host. On a
+    /// host, the adapter's bounded repair answers a repeat of a guest's final confirmation
+    /// until that guest is in the room.
+    Members(Admitted<Box<ConfirmationReplay>>),
 }
 
 impl Gate {
-    /// The second member is in: nothing repairs the hand-off any more.
-    pub(super) fn retire(&mut self) {
-        if let Self::Peer(_, replay) = self { *replay = None; }
+    /// A guest's gate: the host it proved the code to.
+    pub(super) fn host(peer: SocketAddrV4) -> Self {
+        let mut gate = Self::Rendezvous;
+        gate.admit(peer, None);
+        gate
     }
 
-    /// A datagram of the verified peer before the room transport sees it: the exact reply the
+    /// `peer` proved the code: its datagrams reach the room transport from here on. False
+    /// when the gate holds as many peers as the largest room has other members.
+    pub(super) fn admit(&mut self, peer: SocketAddrV4, replay: Option<Box<ConfirmationReplay>>) -> bool {
+        if !matches!(self, Self::Members(_)) { *self = Self::Members(Admitted::default()); }
+        matches!(self, Self::Members(admitted) if admitted.admit(peer, replay))
+    }
+
+    /// `peer` is in the room: nothing repairs its hand-off any more. True the first time.
+    pub(super) fn seat(&mut self, peer: SocketAddrV4) -> bool {
+        matches!(self, Self::Members(admitted) if admitted.seat(peer))
+    }
+
+    /// Whether the room transport may see a datagram from `from`.
+    pub(super) fn passes(&self, from: SocketAddrV4) -> bool {
+        match self {
+            Self::Open => true,
+            Self::Rendezvous => false,
+            Self::Members(admitted) => admitted.passes(from),
+        }
+    }
+
+    /// A datagram of an admitted peer before the room transport sees it: the exact reply the
     /// adapter keeps for a repeated final confirmation, if this is one. Everything else is
     /// the transport's, as the adapter's caller contract asks.
     pub(super) fn repair(&mut self, from: SocketAddrV4, datagram: &[u8]) -> Option<Packet> {
-        let Self::Peer(peer, Some(replay)) = self else { return None };
-        if from != *peer || datagram.len() != PACKET_LEN { return None; }
-        replay.reply(from, datagram, now_ms()).copied()
+        let Self::Members(admitted) = self else { return None };
+        if datagram.len() != PACKET_LEN { return None; }
+        admitted.repair(from)?.reply(from, datagram, now_ms()).copied()
     }
 }
 
