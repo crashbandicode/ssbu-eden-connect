@@ -159,7 +159,9 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session,exit:&mut crate
         }
         // The creator's leaving waits on its hand-over: the room that is being left takes
         // no new native room. The ticket ends at once, as one that did not connect.
-        if exit.held() && matches!(action.data, Data::Create(..) | Data::Connect(..)) {
+        let starting = matches!(action.data, Data::Create(..) | Data::Connect(..));
+        let creator = starting && matches!(client, Session::Host(server, _) if server.member_count() > 1) && client.by_code();
+        if starting && exit.blocks_start(epoch, super::super::dashboard::list_tick(), creator) {
             if let Some((id, _, ticket)) = action.request {
                 ticket.fail(action.epoch as u32, id, CONNECTION_FAILED);
             }
@@ -182,7 +184,9 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session,exit:&mut crate
                 if Instant::now() >= deadline { t.cancel(); continue; }
                 let rc = filled.map_err(|_| CONNECTION_FAILED)
                     .and_then(|_| c.create_from_config(&cfg, &security, &user, random));
-                created=Some((id,t,rc));
+                // The earlier native room was replaced before a qualifying list frame.
+            if creator && rc.is_ok() { exit.clear(); }
+            created=Some((id,t,rc));
                 Ok(())
             },
             data=>{
@@ -197,6 +201,7 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session,exit:&mut crate
                 }
                 let input=match &data{Data::Scan(f)=>Input::Scan(f),Data::Connect(n,user,v)=>Input::Connect{network:n,user,version:*v},_=>unreachable!()};
                 if let Err(rc)=l.service.accept(input,now,id,t.clone()){t.fail(action.epoch as u32,id,rc);}
+            else if creator { exit.clear(); }
                 Ok(())
             }
         };
