@@ -1335,11 +1335,15 @@ extern "C" fn worker(_: *mut libc::c_void) {
     }
 }
 
+const STACK_BYTES: usize = 131072;
+/// Filled into the worker stack before the thread starts. The lowest byte that no longer holds
+/// it is the worker's deepest stack use, read from guest memory (docs: STACK-AUDIT).
+const STACK_PAINT: u8 = 0xA5;
 #[repr(align(4096))]
-struct Stack(UnsafeCell<[u8; 131072]>);
+struct Stack(UnsafeCell<[u8; STACK_BYTES]>);
 // The static stack and thread object are assigned once at installation.
 unsafe impl Sync for Stack {}
-static STACK: Stack = Stack(UnsafeCell::new([0; 131072]));
+static STACK: Stack = Stack(UnsafeCell::new([0; STACK_BYTES]));
 static mut THREAD: MaybeUninit<nn::os::ThreadType> = MaybeUninit::uninit();
 #[skyline::main(name = "smash-switch-connect")]
 pub fn main() {
@@ -1387,12 +1391,14 @@ fn install() {
     unsafe {
         let t = (&raw mut THREAD).cast::<nn::os::ThreadType>();
         let p = nn::os::GetThreadPriority(nn::os::GetCurrentThread());
+        // No thread uses the stack yet: install runs once, before the worker exists.
+        STACK.0.get().cast::<u8>().write_bytes(STACK_PAINT, STACK_BYTES);
         if nn::os::CreateThread(
             t,
             worker,
             std::ptr::null_mut(),
             STACK.0.get().cast(),
-            131072,
+            STACK_BYTES,
             p,
         ) != 0
         {
