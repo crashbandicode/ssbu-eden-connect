@@ -219,7 +219,9 @@ impl Elector {
 
     /// A certificate (kind 3) for the request this member voted for, from the member that
     /// takes the room over: this member's channel to it as the room's new host, made from
-    /// the room's last state `room` and the proved route `pair`. Once.
+    /// the room's last state `room` and the proved route `pair`. Once. The room's last
+    /// state comes only from a running host, so no host test reaches this.
+    #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn follow(&mut self, room: &MigrationState, message: &[u8], pair: &mut PairSession, now: u64) -> Option<Box<MemberControl>> {
         let message = Message::decode(message).filter(|message| message.kind() == LEASE_CERTIFICATE)?;
         let (cohort, asked) = (self.cohort.as_ref()?, self.asked?);
@@ -230,6 +232,7 @@ impl Elector {
     }
 
     /// The note (kind 7) that this member has its channel to the room's new host.
+    #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn attached(&self, message: &mut [u8]) -> Option<usize> {
         Message::encode(SUCCESSOR_ATTACHED, &lease_reference(&self.asked?), message)
     }
