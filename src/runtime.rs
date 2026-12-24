@@ -603,6 +603,15 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
     }
 }
 
+/// After a guest's room turn: what a hand-over of its room made of it on this pass. A guest
+/// that took the room over is the room's host from here. The room it becomes never passes
+/// through the worker's own frame.
+#[inline(never)]
+fn handed_over(session: &mut Session, nick: &str, attempt: &mut Option<Box<p2p::Attempt>>, new_host: &mut bool) {
+    let Session::Guest(client, to) = session else { return };
+    if let Some(room) = moved(client, to, nick, attempt, new_host) { *session = room; }
+}
+
 // One worker pass of a room by code, in its own frame. A host's failed search is returned so
 // that its waiting room ends with that reason; a guest's is published here.
 #[inline(never)]
@@ -963,13 +972,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 }
                 Session::Guest(client,to)=>{
                     client.tick_room(normal_io, receive);
-                    let taken = moved(client, to, &nick, &mut attempt, &mut new_host);
                     let ending = match client.state { State::End(reason) => Some(reason), _ => None };
                     let permitted = local_scene::MODE.permits(Some(client.socket_mut().1));
                     // As for the host below: the next pass runs end_visit.
                     if crate::closing::guest_visit_ended(ending, permitted, CONTROL_FAILED.load(Relaxed)) { continue; }
-                    // This guest took its room over: from here it is the room's host.
-                    if let Some(room) = taken { *c = room; }
                 }
                 Session::Host(server,_)=>if let Err(error) = {
                     // The seats of a room by code are its search's; any other room has none.
@@ -993,6 +999,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     failure = Some("socket_error");
                 },
             }
+            handed_over(c, &nick, &mut attempt, &mut new_host);
             }
             // Stamp the completed room turn before the later metrics and SD log. Emit on the
             // existing success paths, after cancellation and native admission checks.
