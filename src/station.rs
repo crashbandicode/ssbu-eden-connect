@@ -29,7 +29,8 @@ impl<N: Notify> Notify for Arc<N> {
 pub struct Ticket<N> {
     event: Arc<N>,
     done: OnceLock<Completion<Arc<N>>>,
-    reply: OnceLock<([Network; 24], usize)>,
+    /// Filled on the heap where it stays: see `discovery::records`.
+    reply: OnceLock<(Box<[Network; 24]>, usize)>,
 }
 impl<N: Notify> Ticket<N> {
     pub fn new(event: N) -> Self {
@@ -158,8 +159,8 @@ impl<N: Notify> Service<N> {
     pub fn complete(&mut self, now: Instant) -> bool {
         let rc = match self.round {
             Some(Round::Scan) => {
-                let mut records = [[0; 0x480]; 24];
-                let Some(n) = self.worker.finish_scan(now, &mut records) else {
+                // The scan's own records become the reply: nothing is copied or built here.
+                let Some((records, n)) = self.worker.take_scan(now) else {
                     return false;
                 };
                 if self.ticket.reply.set((records, n)).is_ok() {
@@ -269,6 +270,36 @@ mod tests {
             assert_eq!(waiter.join().unwrap(),(0,State::Connected as u32));
         });
     }
+    /// Ruling 738 item 1: the 24 scan records (27,648 B) live on the heap, so neither a
+    /// station nor a ticket is built on the worker's stack with them and then moved.
+    #[test]
+    fn the_scan_records_are_on_the_heap_and_given_to_the_reply_once() {
+        // Inline, the records alone were 27,648 B; what is left of either is under a page.
+        assert!(std::mem::size_of::<Service<Bell>>() < 4096, "{}", std::mem::size_of::<Service<Bell>>());
+        assert!(std::mem::size_of::<Ticket<Bell>>() < 4096, "{}", std::mem::size_of::<Ticket<Bell>>());
+        let start = Instant::now();
+        let (guest, host) = ([192, 168, 1, 2], [192, 168, 1, 1]);
+        let mut s = Service::new(47, guest, Bell);
+        s.worker.control.initialize();
+        s.worker.control.open_station().unwrap();
+        let mut network = [0; 0x480];
+        network[0x66] = 8; network[0x73] = 1; network[0x67] = 1;
+        network[0x68..0x6c].copy_from_slice(&[1, 1, 168, 192]);
+        let ticket = s.submit(Input::Scan(&[0; 0x60]), start).unwrap();
+        let mut bytes = [0; 15 + 0x480];
+        let msg = crate::ldn::Message { source: host, destination: guest, broadcast: false, body: crate::ldn::Body::ScanResponse(&network) };
+        msg.write(&mut bytes).unwrap();
+        s.worker.receive(start, &bytes, &mut []);
+        // Before the second is over nothing completes, and every packet leaves the scan be.
+        assert!(!s.complete(start));
+        assert!(ticket.scan_output().is_none());
+        assert!(!s.complete(start + Duration::from_secs(1)));
+        assert_eq!(ticket.wait(), 0);
+        assert_eq!(ticket.scan_output(), Some(&[network][..]));
+        // Taken once: a later pass completes nothing again.
+        assert!(!s.complete(start + Duration::from_secs(2)));
+    }
+
     #[test]
     fn station_scan_connect_and_session_loss_through_owned_tickets() {
         let start = Instant::now();

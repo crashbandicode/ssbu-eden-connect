@@ -43,18 +43,24 @@ impl<const N: usize> Worker<N> {
         }
         self.control.answer(&msg)?.write(out)
     }
-    pub fn finish_scan(&mut self, now: Instant, out: &mut [Network]) -> Option<usize> {
-        let scan = self.scan.as_mut()?;
-        scan.completed(now)?;
+    /// A completed scan's own records, the preferred host's first, and how many it holds.
+    /// The records stay where the scan wrote them on the heap (Ruling 738 item 1).
+    pub fn take_scan(&mut self, now: Instant) -> Option<(Box<[Network; N]>, usize)> {
+        self.scan.as_ref()?.completed(now)?;
+        let mut scan = self.scan.take()?;
         let records = &mut scan.records[..scan.len];
         if let Some(host) = self.preferred_host {
             if let Some(i) = records.iter().position(|n| n[0x68..0x6c] == u32::from(host).to_le_bytes()) {
                 records[..=i].rotate_right(1);
             }
         }
-        let len = out.len().min(records.len());
+        Some((scan.records, scan.len))
+    }
+    #[cfg(test)]
+    pub fn finish_scan(&mut self, now: Instant, out: &mut [Network]) -> Option<usize> {
+        let (records, len) = self.take_scan(now)?;
+        let len = out.len().min(len);
         out[..len].copy_from_slice(&records[..len]);
-        self.scan = None;
         Some(len)
     }
 }
@@ -70,12 +76,21 @@ fn selected(f: &Filter, n: &Network) -> bool {
         && (flags & 32 == 0 || n[10..12] == f[10..12])
 }
 
+/// `N` zeroed scan records on the heap, written there directly: 24 of them are 27,648 B,
+/// too large to build on the worker's stack and move (STACK-AUDIT, Ruling 738 item 1).
+pub fn records<const N: usize>() -> Box<[Network; N]> {
+    match vec![[0; 0x480]; N].into_boxed_slice().try_into() {
+        Ok(records) => records,
+        Err(_) => unreachable!("a vector of N records"),
+    }
+}
+
 pub struct ScanRound<const N: usize> {
     until: Instant,
     filter: Filter,
     station: Ip,
     len: usize,
-    records: [Network; N],
+    records: Box<[Network; N]>,
 }
 impl<const N: usize> ScanRound<N> {
     pub fn begin(now: Instant, station: Ip, filter: Filter) -> Self {
@@ -84,7 +99,7 @@ impl<const N: usize> ScanRound<N> {
             filter,
             station,
             len: 0,
-            records: [[0; 0x480]; N],
+            records: records(),
         }
     }
     pub fn receive(&mut self, now: Instant, msg: &Message<'_>) {
