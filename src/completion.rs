@@ -58,6 +58,9 @@ impl<N: Notify> Completion<N> {
                 rc
             })
     }
+    pub(crate) fn pending_at(&self, now: Instant) -> bool {
+        now < self.deadline && self.result().is_none()
+    }
     pub fn cancel(&self) {
         self.finish(CONNECTION_FAILED);
     }

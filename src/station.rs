@@ -29,8 +29,8 @@ impl<N: Notify> Notify for Arc<N> {
 pub struct Ticket<N> {
     event: Arc<N>,
     done: OnceLock<Completion<Arc<N>>>,
-    /// Filled on the heap where it stays: see `discovery::records`.
-    reply: OnceLock<(Box<[Network; 24]>, usize)>,
+    /// The scan's original allocation, shared only through this ticket.
+    reply: OnceLock<Vec<Network>>,
 }
 impl<N: Notify> Ticket<N> {
     pub fn new(event: N) -> Self {
@@ -49,8 +49,10 @@ impl<N: Notify> Ticket<N> {
         self.done.get().map_or(CONNECTION_FAILED, Completion::wait)
     }
     pub fn scan_output(&self) -> Option<&[Network]> {
-        let (list, n) = self.reply.get()?;
-        Some(&list[..*n])
+        // Even if cancellation wins between the worker check and publication,
+        // only a successful waiter may borrow the records.
+        if self.done.get()?.result() != Some(0) { return None; }
+        self.reply.get().map(Vec::as_slice)
     }
 }
 enum Round {
@@ -160,10 +162,14 @@ impl<N: Notify> Service<N> {
         let rc = match self.round {
             Some(Round::Scan) => {
                 // The scan's own records become the reply: nothing is copied or built here.
-                let Some((records, n)) = self.worker.take_scan(now) else {
+                if !self.ticket.done.get().is_some_and(|done| done.pending_at(now)) {
+                    self.cancel();
+                    return false;
+                }
+                let Some(records) = self.worker.take_scan(now) else {
                     return false;
                 };
-                if self.ticket.reply.set((records, n)).is_ok() {
+                if self.ticket.reply.set(records).is_ok() {
                     0
                 } else {
                     BAD_STATE
@@ -192,6 +198,7 @@ impl<N: Notify> Service<N> {
         if let Some(c) = self.ticket.done.get() {
             c.cancel();
         }
+        self.worker.cancel_scan();
         self.round = None;
         if self.pending.as_ref().is_some_and(|(wire,_)|wire[..2]!=[6,4]) {self.pending=None;}
     }
@@ -270,6 +277,65 @@ mod tests {
             assert_eq!(waiter.join().unwrap(),(0,State::Connected as u32));
         });
     }
+    fn scanning(start: Instant) -> (Service<Bell>, Arc<Ticket<Bell>>) {
+        let mut s = Service::new(47, [192, 168, 1, 2], Bell);
+        s.worker.control.initialize();
+        s.worker.control.open_station().unwrap();
+        let t = s.submit(Input::Scan(&[0; 0x60]), start).unwrap();
+        (s, t)
+    }
+
+    #[test]
+    fn cancelling_a_scan_discards_the_round_and_allows_another_scan() {
+        let now = Instant::now();
+        let (mut s, t) = scanning(now);
+        s.cancel();
+        assert_eq!(t.wait(), CONNECTION_FAILED);
+        assert!(s.worker.take_scan(now + SCAN_BOUND).is_none());
+        assert!(s.take_wire().is_none());
+        assert!(t.scan_output().is_none());
+        drop(t);
+        s.replenish(|| Bell);
+        let next = s.submit(Input::Scan(&[0; 0x60]), now).unwrap();
+        s.complete(now + Duration::from_secs(1));
+        assert_eq!(next.wait(), 0);
+        assert_eq!(next.scan_output(), Some([].as_slice()));
+    }
+
+    #[test]
+    fn a_late_scan_or_expired_waiter_gets_no_reply_allocation() {
+        let now = Instant::now();
+        for waiter_gone in [true, false] {
+            let (mut s, t) = scanning(now);
+            s.take_wire();
+            let elapsed = if waiter_gone {
+                t.cancel();
+                Duration::from_secs(1)
+            } else {
+                SCAN_BOUND
+            };
+            s.complete(now + elapsed);
+            assert_eq!(t.wait(), CONNECTION_FAILED);
+            assert!(t.reply.get().is_none());
+            assert!(s.worker.take_scan(now + elapsed).is_none());
+        }
+    }
+
+    #[test]
+    fn losing_the_scene_during_or_after_a_scan_keeps_the_ticket_valid() {
+        let now = Instant::now();
+        for completed in [false, true] {
+            let (mut s, t) = scanning(now);
+            if completed { s.complete(now + Duration::from_secs(1)); }
+            let weak = Arc::downgrade(&t);
+            drop(s);
+            assert_eq!(t.wait(), if completed { 0 } else { CONNECTION_FAILED });
+            assert_eq!(t.scan_output().is_some(), completed);
+            drop(t);
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
     /// Ruling 738 item 1: the 24 scan records (27,648 B) live on the heap, so neither a
     /// station nor a ticket is built on the worker's stack with them and then moved.
     #[test]

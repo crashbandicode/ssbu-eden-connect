@@ -23,7 +23,7 @@ impl<const N: usize> Worker<N> {
     }
     pub fn begin_scan(&mut self, now: Instant, filter: Filter) -> Result<Message<'static>, u32> {
         let request = self.control.scan_request()?;
-        self.scan = Some(ScanRound::begin(now, self.control.ip(), filter));
+        self.scan = Some(ScanRound::begin(now, self.control.ip(), filter)?);
         Ok(request)
     }
     pub fn receive(&mut self, now: Instant, bytes: &[u8], out: &mut [u8]) -> Option<usize> {
@@ -43,23 +43,26 @@ impl<const N: usize> Worker<N> {
         }
         self.control.answer(&msg)?.write(out)
     }
-    /// A completed scan's own records, the preferred host's first, and how many it holds.
+    pub(crate) fn cancel_scan(&mut self) {
+        self.scan = None;
+    }
+    /// A completed scan's own records, the preferred host's first.
     /// The records stay where the scan wrote them on the heap (Ruling 738 item 1).
-    pub fn take_scan(&mut self, now: Instant) -> Option<(Box<[Network; N]>, usize)> {
+    pub fn take_scan(&mut self, now: Instant) -> Option<Vec<Network>> {
         self.scan.as_ref()?.completed(now)?;
         let mut scan = self.scan.take()?;
-        let records = &mut scan.records[..scan.len];
+        let records = &mut scan.records;
         if let Some(host) = self.preferred_host {
             if let Some(i) = records.iter().position(|n| n[0x68..0x6c] == u32::from(host).to_le_bytes()) {
                 records[..=i].rotate_right(1);
             }
         }
-        Some((scan.records, scan.len))
+        Some(scan.records)
     }
     #[cfg(test)]
     pub fn finish_scan(&mut self, now: Instant, out: &mut [Network]) -> Option<usize> {
-        let (records, len) = self.take_scan(now)?;
-        let len = out.len().min(len);
+        let records = self.take_scan(now)?;
+        let len = out.len().min(records.len());
         out[..len].copy_from_slice(&records[..len]);
         Some(len)
     }
@@ -76,31 +79,19 @@ fn selected(f: &Filter, n: &Network) -> bool {
         && (flags & 32 == 0 || n[10..12] == f[10..12])
 }
 
-/// `N` zeroed scan records on the heap, written there directly: 24 of them are 27,648 B,
-/// too large to build on the worker's stack and move (STACK-AUDIT, Ruling 738 item 1).
-pub fn records<const N: usize>() -> Box<[Network; N]> {
-    match vec![[0; 0x480]; N].into_boxed_slice().try_into() {
-        Ok(records) => records,
-        Err(_) => unreachable!("a vector of N records"),
-    }
-}
-
 pub struct ScanRound<const N: usize> {
     until: Instant,
     filter: Filter,
     station: Ip,
-    len: usize,
-    records: Box<[Network; N]>,
+    records: Vec<Network>,
 }
 impl<const N: usize> ScanRound<N> {
-    pub fn begin(now: Instant, station: Ip, filter: Filter) -> Self {
-        Self {
-            until: now + Duration::from_secs(1),
-            filter,
-            station,
-            len: 0,
-            records: records(),
-        }
+    pub fn begin(now: Instant, station: Ip, filter: Filter) -> Result<Self, u32> {
+        // Reserve all 24 records (27,648 B) before sending. Each accepted
+        // response fills one slot. Moving the Vec to the ticket cannot resize it.
+        let mut records = Vec::new();
+        records.try_reserve_exact(N).map_err(|_| crate::ldn::CONNECTION_FAILED)?;
+        Ok(Self { until: now + Duration::from_secs(1), filter, station, records })
     }
     pub fn receive(&mut self, now: Instant, msg: &Message<'_>) {
         let Body::ScanResponse(net) = msg.body else {
@@ -110,23 +101,22 @@ impl<const N: usize> ScanRound<N> {
             || msg.broadcast
             || msg.destination != self.station
             || msg.source == self.station
-            || self.len == N
+            || self.records.len() == N
             || !selected(&self.filter, net)
         {
             return;
         }
         // Eden's scan map is keyed by common.bssid and keeps the first response.
-        if self.records[..self.len]
+        if self.records
             .iter()
             .any(|n| n[0x20..0x26] == net[0x20..0x26])
         {
             return;
         }
-        self.records[self.len] = *net;
-        self.len += 1;
+        self.records.push(*net);
     }
     pub fn completed(&self, now: Instant) -> Option<&[Network]> {
-        (now >= self.until).then_some(&self.records[..self.len])
+        (now >= self.until).then_some(self.records.as_slice())
     }
 }
 
@@ -134,12 +124,23 @@ impl<const N: usize> ScanRound<N> {
 mod tests {
     use super::*;
     #[test]
+    fn failed_scan_reservation_submits_no_request_and_keeps_the_station_open() {
+        // Force try_reserve_exact to fail before the allocator sees the request.
+        let mut worker = Worker::<{ usize::MAX }>::new([10, 13, 1, 4]);
+        worker.control.initialize();
+        worker.control.open_station().unwrap();
+        assert!(matches!(worker.begin_scan(Instant::now(), [0; 0x60]), Err(crate::ldn::CONNECTION_FAILED)));
+        assert!(worker.scan.is_none());
+        assert_eq!(worker.control.state(), crate::ldn::State::Station);
+    }
+
+    #[test]
     fn preferred_native_host_moves_first_without_changing_membership() {
         let now = Instant::now();
         let host = std::net::Ipv4Addr::new(10, 13, 1, 8);
         let mut worker = Worker::<3>::new([10, 13, 1, 4]);
-        let mut scan = ScanRound::begin(now, [10, 13, 1, 4], [0; 0x60]);
-        scan.len = 3;
+        let mut scan = ScanRound::begin(now, [10, 13, 1, 4], [0; 0x60]).unwrap();
+        scan.records.resize(3, [0; 0x480]);
         scan.records[0][0] = 1;
         scan.records[1][0] = 2;
         scan.records[2][0] = 3;
@@ -313,10 +314,10 @@ mod tests {
             wrong[off] ^= 1;
             assert!(!selected(&f, &wrong));
         }
-        let round = ScanRound::<2>::begin(now, ip, f);
+        let round = ScanRound::<2>::begin(now, ip, f).unwrap();
         assert!(round.completed(now).is_none());
         assert_eq!(round.completed(end), Some([].as_slice()));
-        let mut round = ScanRound::<2>::begin(now, ip, f);
+        let mut round = ScanRound::<2>::begin(now, ip, f).unwrap();
         let msg = Message {
             source: [192, 168, 1, 1],
             destination: ip,
