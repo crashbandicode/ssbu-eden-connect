@@ -170,7 +170,9 @@ pub(crate) struct Stage {
     pairs: Vec<Pair>,
     /// Installed went into the old control's outbox.
     pub(crate) reported: bool,
-    /// The retained set took the creator's verified retirement: the pairs live in the next
+    /// Retire fences the creator, but authorization still needs the old pair identities.
+    retired: bool,
+    /// The route checks succeeded and the pairs now live in the next
     /// term, and the set is kept (until a later transfer installs its own) rather than
     /// cancelled.
     pub(crate) committed: bool,
@@ -191,10 +193,25 @@ impl Stage {
     pub(crate) fn new(transfer: [u8; 32], legs: Vec<(Id, Box<dyn Leg>)>, keep: Box<dyn Keep>, pairs: &[(Id, bool)]) -> Box<Self> {
         let legs = legs.into_iter().map(|(member, leg)| Staged { member, leg, ready: None, sent: false, installed: None, installed_sent: false, early: [None, None] }).collect();
         let pairs = pairs.iter().map(|&(member, relayed)| Pair { member, relayed, began: false, pending: None }).collect();
-        Box::new(Self { transfer, legs, keep, pairs, reported: false, committed: false })
+        Box::new(Self { transfer, legs, keep, pairs, reported: false, retired: false, committed: false })
     }
 
     pub(crate) fn transfer(&self) -> [u8; 32] { self.transfer }
+
+    /// Start on the first carrier turn in either direction. A reliable offer may
+    /// arrive before our first send. No leg sends anything on a partial start.
+    pub(crate) fn start(&mut self, links: &mut [Link]) -> bool {
+        if self.retired { return false; }
+        for pair in &mut self.pairs {
+            if pair.began { continue; }
+            if !session(links, &pair.member).is_some_and(|live| self.keep.begin(live)) {
+                self.cancel(links);
+                return false;
+            }
+            pair.began = true;
+        }
+        true
+    }
 
     /// Once per worker pass: each pair's drain frames, each sent as sealed; then, on every
     /// leg whose pair has drained, the peer's early frames and this end's Ready, both with
@@ -205,8 +222,6 @@ impl Stage {
         let mut out = [0u8; CARRIED];
         for pair in &mut self.pairs {
             let Some(live) = session(links, &pair.member) else { continue };
-            if !pair.began { pair.began = self.keep.begin(live); }
-            if !pair.began { continue; }
             if pair.pending.is_none() {
                 out[0] = DRAIN;
                 let Some(n) = self.keep.frame(live, &mut out[1..]) else { continue };
@@ -249,7 +264,7 @@ impl Stage {
             LEG_INSTALLED => ShadowPhase::Installed,
             DRAIN => {
                 // After the retirement a pair's drain is over: only a leg's Installed is late.
-                return !self.committed && self.pairs.iter().any(|pair| pair.member == *from && pair.began)
+                return !self.retired && self.pairs.iter().any(|pair| pair.member == *from && pair.began)
                     && session.is_some_and(|live| self.keep.receive(live, body));
             }
             _ => return false,
@@ -316,16 +331,21 @@ impl Stage {
         self.legs.iter().map(|staged| staged.leg.as_ref()).collect()
     }
 
-    /// After the creator's verified Retire: every drained pair moves into the retained set.
-    /// False when the set refused the retirement or a pair; after retirement there is no
-    /// going back to the old term, so the caller ends what it cannot keep.
-    pub(crate) fn commit(&mut self, state: &MigrationState, plan: &PlannedHandover<'_>, retirement: &[u8; RETIREMENT_BYTES], links: &mut [Link]) -> bool {
-        if !self.keep.retired(state, plan, retirement) { return false; }
-        self.committed = true;
+    /// The old creator is fenced even if the last leg confirmation is still in flight.
+    pub(crate) fn retire(&mut self, state: &MigrationState, plan: &PlannedHandover<'_>, retirement: &[u8; RETIREMENT_BYTES]) -> bool {
+        self.retired = self.reported && self.keep.retired(state, plan, retirement);
+        self.retired
+    }
+
+    /// Only after authorize_staged / follow_staged have checked the old term. From
+    /// here on a failure ends the visit, never rolls back into a retired room.
+    pub(crate) fn commit(&mut self, links: &mut [Link]) -> bool {
+        if !self.retired || self.committed || !self.confirmed() { return false; }
         let mut all = true;
         for pair in &self.pairs {
             all &= session(links, &pair.member).is_some_and(|live| self.keep.install(live));
         }
+        self.committed = all;
         all
     }
 

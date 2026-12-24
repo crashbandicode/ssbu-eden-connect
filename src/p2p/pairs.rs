@@ -1447,8 +1447,9 @@ impl Pairs {
     /// committed is kept for the pairs it holds until a later transfer installs its own.
     #[inline(never)]
     fn end_attempt(&mut self) {
-        let Some(mut stage) = self.succession.take().and_then(|succession| succession.stage) else { return };
-        if stage.committed { self.retained = Some(stage); } else { stage.cancel(&mut self.links); }
+        let Some(succession) = self.succession.take() else { return };
+        let Some(mut stage) = succession.stage else { return };
+        if stage.committed { self.retained = Some(stage); } else if !succession.retired { stage.cancel(&mut self.links); }
     }
 
     /// This guest's part in a planned attempt begins.
@@ -1542,15 +1543,10 @@ impl Pairs {
                 if !self.witness.retired(state, plan, body) { return; }
                 let mut receipt = Box::new([0; RETIREMENT_BYTES]);
                 receipt.copy_from_slice(body);
-                // The drained pairs move into the retained set under the next term; the set
-                // of an earlier transfer goes once this one has installed its own. What the
-                // set cannot keep ends this member's visit: the old term is retired for good.
-                if let Some(stage) = succession.stage.as_deref_mut() {
-                    if stage.commit(state, &plan.handover(), &receipt, &mut self.links) {
-                        self.retained = None;
-                    } else {
-                        (succession.settled, succession.lost) = (true, Some("retain"));
-                    }
+                // Accept the retirement now. Leave each drained pair on the old term
+                // through the election and the adapter's check of the prepared route.
+                if succession.stage.as_deref_mut().is_some_and(|stage| !stage.retire(state, &plan.handover(), &receipt)) {
+                    (succession.settled, succession.lost) = (true, Some("retain"));
                 }
                 (succession.retired, succession.retirement) = (true, Some(receipt));
             }
@@ -1595,16 +1591,21 @@ impl Pairs {
     pub(crate) fn succession(&mut self, now: u64, utc_ms: u64) -> Option<Role> {
         let Self { control, links, elector: held, succession, state, outbox, witness, .. } = self;
         let (elector, succession, state) = (held.as_mut()?, succession.as_mut()?, state.as_ref()?);
+        // Installed on the replacement transport can trail the certificate on the
+        // old one. Keep the result until every leg confirms or the attempt lapses.
+        if succession.settled || succession.stage.as_deref().is_some_and(|stage| !stage.confirmed()) { return None; }
         if let Some(lease) = succession.lease.take() {
             (succession.settled, succession.lost) = (true, Some("restore"));
-            // Only the manifest's candidate, after the creator's verified retirement, and
-            // with nobody to follow it: a member that follows needs a drained shadow leg,
-            // which stage 3b brings (until then no such room is ever retired).
+            // Only the manifest's candidate, after the creator's verified retirement.
             let (Some(plan), Some(retirement)) = (succession.plan.as_deref(), succession.retirement.as_deref()) else { return None };
             // With members that follow: only over an installed leg to each of them.
-            let legs = succession.stage.as_deref().filter(|stage| stage.confirmed()).map(|stage| stage.legs()).unwrap_or_default();
+            let legs = succession.stage.as_deref().map(|stage| stage.legs()).unwrap_or_default();
             if legs.len() + 1 != plan.survivors.voters().count() { return None; }
             let successor = witness.authorize(state, lease, elector.voter(), (plan, retirement), (now, utc_ms), &legs)?;
+            if let Some(stage) = succession.stage.as_deref_mut() {
+                if !stage.commit(links) { succession.lost = Some("retain"); return None; }
+                self.retained = None;
+            }
             let mut note = [0; 64];
             let n = elector.attached(&mut note)?;
             // The creator hears of it only once this console has installed the room: see
@@ -1620,14 +1621,18 @@ impl Pairs {
         (succession.settled, succession.lost) = (true, Some("follow"));
         let at = links.iter().position(|link| link.member == host)?;
         let to = links[at].route?;
-        // A planned room's state lets a member follow only over its installed leg
-        // (`follow_staged`, stage 3b); the plain follow refuses it. The pairs this guest
-        // keeps already moved to the next term with the creator's retirement: they stay.
-        let staged = succession.stage.as_deref().filter(|stage| stage.committed && stage.confirmed());
-        let kept = staged.is_some();
-        let fresh = match (staged.and_then(|stage| stage.leg(&host)), succession.plan.as_deref(), succession.retirement.as_deref()) {
-            (Some(leg), Some(plan), Some(retirement)) => witness.follow(elector, state, (plan, retirement), (&certificate, now), &mut links[at].session, leg)?,
-            _ => elector.follow(state, &certificate, &mut links[at].session, now)?,
+        // follow_staged checks the old identity against the route frozen at
+        // Prepare. Installing the new term first would invalidate that proof.
+        let kept = succession.stage.is_some();
+        let fresh = if let Some(stage) = succession.stage.as_deref_mut() {
+            let receipts = (succession.plan.as_deref()?, succession.retirement.as_deref()?);
+            let next = witness.follow(elector, state, receipts, (&certificate, now), &mut links[at].session, stage.leg(&host)?)?;
+            if !stage.commit(links) { succession.lost = Some("retain"); return None; }
+            self.retained = None;
+            next
+        } else {
+            // The adapter refuses plain follow on a planned-only snapshot.
+            elector.follow(state, &certificate, &mut links[at].session, now)?
         };
         // From here the member that took the room is this guest's host: its word comes
         // over the new channel. The links this guest had lived by the creator's channel
@@ -1668,7 +1673,8 @@ impl Pairs {
     #[inline(never)]
     pub(crate) fn carry(&mut self, send: &mut dyn FnMut(Carrier<'_>, &[u8]) -> bool) {
         let Self { links, succession, witness, control, frame, outbox, .. } = self;
-        let Some(stage) = succession.as_deref_mut().and_then(|succession| succession.stage.as_deref_mut()).filter(|stage| !stage.committed) else { return };
+        let Some(stage) = succession.as_deref_mut().filter(|s| !s.retired).and_then(|s| s.stage.as_deref_mut()) else { return };
+        if !stage.start(links) { return; }
         let transfer = stage.transfer();
         let boundary = |pairs: &[&PairSession]| witness.boundary(transfer, pairs);
         stage.pump(links, &boundary, send);
@@ -1689,10 +1695,14 @@ impl Pairs {
     #[inline(never)]
     pub(crate) fn standby(&mut self, from: &Id, frame: &[u8]) -> bool {
         let Self { links, succession, witness, .. } = self;
-        let Some(stage) = succession.as_deref_mut().and_then(|succession| succession.stage.as_deref_mut()) else { return false };
-        let at = links.iter().position(|link| link.member == *from);
-        let boundary = at.and_then(|at| witness.boundary(stage.transfer(), &[&links[at].session]));
-        stage.heard(from, frame, at.map(|at| &mut links[at].session), boundary)
+        let Some(succession) = succession.as_deref_mut().filter(|s| !s.settled) else { return false };
+        let Some(stage) = succession.stage.as_deref_mut() else { return false };
+        if frame.is_empty() || frame.len() > retain::CARRIED { return false; }
+        let Some(index) = links.iter().position(|link| link.member == *from) else { return false };
+        if !succession.retired && !stage.start(links) { return false; }
+        let session = &mut links[index].session;
+        let boundary = witness.boundary(stage.transfer(), &[session]);
+        stage.heard(from, frame, Some(session), boundary)
     }
 
     /// Once, when the room's new host has told this guest the roster on their channel:
@@ -3862,6 +3872,71 @@ mod tests {
     /// Waits for the adapter's boundary getter (Ruling 751): runs on the stand-in boundary
     /// until that pin is ruled; the product reports no Installed with a follower before it.
     #[test]
+    fn the_first_drain_can_arrive_before_the_receivers_first_worker_pass() {
+        let (mut room, kept) = Room::staged(2, true, None);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        room.lead(&mut driver, &[]);
+        let from = room.members[0].id;
+        let mut wire = Vec::new();
+        room.members[0].pairs.carry(&mut |_, frame| { wire.push(frame.to_vec()); true });
+        let drain = wire.iter().find(|frame| frame[0] == retain::DRAIN).unwrap();
+        assert!(room.members[1].pairs.standby(&from, drain));
+        assert_eq!(kept.lock().unwrap().received, 1);
+        // A new attempt cancels both ends, even if the return frame was refused.
+        let mut attempts = Vec::new();
+        for _ in 0..2 {
+            room.members[1].pairs.carry(&mut |_, frame| { attempts.push(frame.to_vec()); false });
+        }
+        let drains: Vec<_> = attempts.iter().filter(|frame| frame[0] == retain::DRAIN).collect();
+        assert_eq!(drains.len(), 2);
+        assert_eq!(drains[0], drains[1]);
+        for member in &mut room.members { member.pairs.begin(room.now); }
+        let kept = kept.lock().unwrap();
+        assert_eq!(kept.sealed, 2);
+        assert_eq!(in_order(kept.cancelled.clone()), in_order(kept.began.clone()));
+    }
+
+    #[test]
+    fn an_installed_leg_can_arrive_after_the_lease_without_spending_it() {
+        let (mut room, kept) = Room::staged(2, true, None);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        let mut late = None;
+        for _ in 0..50 {
+            room.lead(&mut driver, &[]);
+            for index in 0..2 {
+                let sent = room.succeed(index);
+                room.deliver(index, sent);
+            }
+            let mut frames = Vec::new();
+            for member in &mut room.members {
+                member.pairs.carry(&mut |to, frame| {
+                    let Carrier::Leg(to) = to else { panic!() };
+                    if Some(*to) == driver.candidate && frame[0] == retain::LEG_INSTALLED {
+                        late = Some((member.id, frame.to_vec()));
+                    } else {
+                        frames.push((member.id, *to, frame.to_vec()));
+                    }
+                    true
+                });
+            }
+            for (from, to, frame) in frames {
+                room.members.iter_mut().find(|member| member.id == to).unwrap().pairs.standby(&from, &frame);
+            }
+            room.now += 100;
+            if (0..2).any(|i| room.succession(i).lease.is_some()) { break; }
+        }
+        let first = (0..2).find(|&i| room.succession(i).lease.is_some()).unwrap();
+        assert!(!room.takes(first, true));
+        assert!(room.succession(first).lease.is_some());
+        let (from, frame) = late.unwrap();
+        assert!(room.members[first].pairs.standby(&from, &frame));
+        assert!(room.takes(first, true));
+        assert_eq!(kept.lock().unwrap().installed, 1);
+    }
+
+    #[test]
     fn three_members_hand_over_with_followers_over_installed_legs_and_keep_their_pairs() {
         let (mut room, kept) = Room::staged(3, true, None);
         let mut driver = Driver::default();
@@ -3871,13 +3946,15 @@ mod tests {
         {
             let kept = kept.lock().unwrap();
             assert_eq!((kept.began.len(), kept.sealed, kept.received), (6, 6, 6));
-            // Each member's set took the retirement and adopted both of its pairs.
-            assert_eq!((kept.retired, kept.installed), (3, 6));
+            // The verified retirement fenced the creator. Route verification still
+            // needs the *old* pair identities on every member.
+            assert_eq!((kept.retired, kept.installed), (3, 0));
             assert!(kept.cancelled.is_empty());
         }
         let first = room.members.iter().position(|member| Some(member.id) == driver.candidate).unwrap();
         let taker = room.members[first].id;
         assert!(room.takes(first, true));
+        assert_eq!(kept.lock().unwrap().installed, 2);
         room.run(&mut driver, |room| (0..3).filter(|index| *index != first).all(|index| room.succession(index).host.is_some()));
         let now = room.now;
         for index in (0..3).filter(|index| *index != first) {
@@ -3886,6 +3963,7 @@ mod tests {
             // Its retained pairs live on under the next term.
             assert_eq!(pairs.links.len(), 2);
         }
+        assert_eq!(kept.lock().unwrap().installed, 6);
     }
 
     #[test]
