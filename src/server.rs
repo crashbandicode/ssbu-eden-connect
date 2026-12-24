@@ -234,6 +234,8 @@ pub struct Server<S: Socket> {
     reserved: Vec<(u64, Ip)>,
     /// The creator left Local Wireless while it hands this room over: see `retire`.
     retiring: bool,
+    /// Frames between two members that a retiring room did not forward.
+    unforwarded: u64,
     pub delivery: Delivery,
 }
 
@@ -279,6 +281,18 @@ impl<S: Socket> Server<S> {
     /// no join, no game packet, no Local Wireless message, no frame between two members
     /// and no roster is read, forwarded or sent. There is no way back.
     pub fn retire(&mut self) { self.retiring = true; }
+    /// Whether a retiring room passes over a member's message of this kind unread. A
+    /// frame between two members is sealed between them: the host cannot tell a vote of
+    /// the hand-over from a game packet, so none is forwarded and each is counted. Two
+    /// members whose only path to each other is this host cannot finish the hand-over.
+    fn passed_over(&mut self, kind: u8) -> bool {
+        if !self.retiring || kind == CONTROL_MESSAGE { return false; }
+        if kind == PAIR_MESSAGE { self.unforwarded += 1; }
+        self.delivery.rejected += 1;
+        true
+    }
+    /// How many frames between two members a retiring room did not forward.
+    pub fn unforwarded(&self) -> u64 { self.unforwarded }
     fn open(socket: S, port: u16, access: Access, nick: &str, seats: RoomSeats) -> Result<Self, &'static str> {
         let start = Instant::now();
         let pending_limit = pending_limit(&access, seats);
@@ -303,6 +317,7 @@ impl<S: Socket> Server<S> {
             delivery: Delivery::default(),
             reserved: Vec::new(),
             retiring: false,
+            unforwarded: 0,
             port, seats, access,
             members: vec![Member {
                 peer: None,
@@ -685,7 +700,7 @@ impl<S: Socket> Server<S> {
                     };
                     match kind {
                         // A retiring room hears the hand-over only.
-                        _ if self.retiring && kind != CONTROL_MESSAGE => self.delivery.rejected += 1,
+                        _ if self.passed_over(kind) => (),
                         1 if self.pending.iter().any(|(p,_)|*p==id) => {
                             match self.admit_from(id,from.as_ref(),body,seats) {
                                 // The seat lapsed while the request was on its way.
@@ -1094,6 +1109,24 @@ mod tests {
             assert!(!server.send_member(&b, Some(other)));
         }
         assert_eq!(server.delivery.failures, failures + 1);
+    }
+    /// Today's behaviour, fixed here so that a change to it shows: a retiring host does
+    /// not forward a frame between two members, vote or not, and counts each one.
+    #[test]
+    fn a_retiring_room_forwards_no_frame_between_two_members_and_counts_each() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut server = Server::by_code(sock, 24872, "Host", RoomSeats::new(4).unwrap()).unwrap();
+        // An ordinary room passes nothing over.
+        for kind in [1, 4, 5, 6, CONTROL_MESSAGE, PAIR_MESSAGE] { assert!(!server.passed_over(kind), "{kind}"); }
+        assert_eq!((server.unforwarded(), server.delivery.rejected), (0, 0));
+        server.retire();
+        // The members' sealed word to the host is heard; everything else is passed over.
+        assert!(!server.passed_over(CONTROL_MESSAGE));
+        for kind in [1, 4, 5, 6] { assert!(server.passed_over(kind), "{kind}"); }
+        assert_eq!((server.unforwarded(), server.delivery.rejected), (0, 4));
+        // A frame between two members is passed over like a game packet, and counted.
+        assert!(server.passed_over(PAIR_MESSAGE) && server.passed_over(PAIR_MESSAGE));
+        assert_eq!((server.unforwarded(), server.delivery.rejected), (2, 6));
     }
     #[test]
     fn a_proof_is_sixty_four_lowercase_hexadecimal_characters() {

@@ -678,8 +678,10 @@ fn retired_turn(retired: &mut Option<Box<Retired>>, superseded: bool, routing: &
         }
     }
     if let Some(why) = end {
-        if let Some(mut room) = retired.take() { room.search.release(routing); }
-        event(&format!("p2p handover retired={why} ms={}", now.saturating_sub(began)));
+        // Frames between two members are not forwarded by a retiring host: a hand-over
+        // that needed one did not finish, and the count says so.
+        let unforwarded = retired.take().map_or(0, |mut room| { room.search.release(routing); room.server.unforwarded() });
+        event(&format!("p2p handover retired={why} member_frames_unforwarded={unforwarded} ms={}", now.saturating_sub(began)));
     }
 }
 
