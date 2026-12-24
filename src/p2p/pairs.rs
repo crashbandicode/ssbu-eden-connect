@@ -40,6 +40,7 @@ type Id = [u8; MEMBER_ID];
 
 /// Stage 3b: replacement legs, pair drain and the retained set (Ruling 730 option (a)).
 mod retain;
+pub(crate) mod standby;
 use retain::{boundary_of, Keep, Leg, Owner, Stage, BOUNDED};
 pub(crate) use retain::Carrier;
 
@@ -966,8 +967,8 @@ struct Link {
     direct: bool,
     /// The direct route was given up. The link stays on the host path.
     ended: bool,
-    /// Where the member's last sealed datagram came from: the adapter opened it, so it is
-    /// the member's end of the proved route. Never logged.
+    /// The member's mutually proved endpoint, also observed on opened direct
+    /// packets. An idle member need not send game data before a hand-over.
     route: Option<SocketAddrV4>,
 }
 
@@ -1535,7 +1536,7 @@ impl Pairs {
                 }
                 // With members that follow: this member's legs and its pairs' drain, all or
                 // nothing. Without them it reports nothing and the creator cancels.
-                if plan.survivors.voters().count() > 1 {
+                if plan.survivors.voters().count() > 1 && self.witness.bounded() {
                     succession.stage = staged(self.witness.as_ref(), state, &plan, own, &creator, &mut self.links);
                 }
                 succession.plan = Some(plan);
@@ -1669,22 +1670,22 @@ impl Pairs {
     }
 
     /// While this guest stages a hand-over with members that follow (stage 3b): the proved
-    /// endpoints of its legs' peers, whom its standby host on the room socket hears. Peers
-    /// without a proved route are left out.
+    /// endpoints of its legs' peers, whom its standby host on the room socket hears. No partial
+    /// route set is usable.
     pub(crate) fn staging(&self) -> Option<Vec<SocketAddrV4>> {
-        let stage = self.succession.as_deref()?.stage.as_deref().filter(|stage| stage.bounded())?;
-        Some(stage.peers().filter_map(|member| self.links.iter().find(|link| link.member == *member)?.route).collect())
+        let stage = self.succession.as_deref().filter(|s| !s.settled)?.stage.as_deref().filter(|stage| stage.bounded())?;
+        stage.peers().map(|member| self.links.iter().find(|link| link.member == *member)?.route).collect()
     }
 
     /// While this guest stages a hand-over with members that follow (stage 3b), for its
     /// standby host: whether it is the plan's candidate, and each leg's peer with its proved
-    /// endpoint. Peers without a proved route are left out.
+    /// endpoint. All or none.
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn standing(&self) -> Option<(bool, Vec<(Id, SocketAddrV4)>)> {
-        let succession = self.succession.as_deref()?;
+        let succession = self.succession.as_deref().filter(|s| !s.settled)?;
         let stage = succession.stage.as_deref().filter(|stage| stage.bounded())?;
         let candidate = succession.plan.as_deref().is_some_and(|plan| plan.candidate == self.member());
-        let peers = stage.peers().filter_map(|member| Some((*member, self.links.iter().find(|link| link.member == *member)?.route?))).collect();
+        let peers = stage.peers().map(|member| Some((*member, self.links.iter().find(|link| link.member == *member)?.route?))).collect::<Option<_>>()?;
         Some((candidate, peers))
     }
 
@@ -1904,7 +1905,8 @@ impl Pairs {
                 for link in links.iter_mut() {
                     let Some(action) = link.session.receive_probe(from, &datagram, now) else { continue };
                     if let Some(reply) = action.reply { send(Path::Direct(from), &reply[..]); }
-                    if action.established.is_none() { break; }
+                    let Some(endpoint) = action.established else { break };
+                link.route = Some(endpoint);
                     let offered = link.early_offer.take().and_then(|early| link.session.open(Transport::Hub, &early, &mut packet[..]));
                     if let Some(opened @ PairPacket::AcceptedOffer(_)) = offered {
                         link.opened(opened, &packet[..], own, now, &mut frame[..], send);
@@ -3872,7 +3874,15 @@ mod tests {
         }
         assert!(!kept.lock().unwrap().began.is_empty());
         // Every member stages: its standby host has the peers of its legs.
-        assert!(room.members.iter().all(|member| member.pairs.staging().is_some()));
+        // No game packets have passed. The proof itself supplies every endpoint.
+        for member in &room.members {
+            let (_, peers) = member.pairs.standing().unwrap();
+            assert!(!peers.is_empty());
+            assert_eq!(member.pairs.staging().unwrap().len(), peers.len());
+            for (id, endpoint) in peers {
+                assert!(room.members.iter().any(|other| other.id == id && other.socket == endpoint));
+            }
+        }
         // A creator tells no roster while it hands over; a roster without a member (here
         // applied directly) revokes that member's pairs in the staged set, once.
         let (stays, gone) = ([room.members[0].id, room.members[1].id], room.members[2].id);
@@ -3889,8 +3899,8 @@ mod tests {
         assert!(room.hand_over(&mut driver));
         let followers: Vec<usize> = (0..3).filter(|&index| Some(room.members[index].id) != driver.candidate).collect();
         for _ in 0..5 { room.step(&mut driver, &[]); }
-        // Every member staged, none started: no drain began or was sealed, no standby queue.
-        assert!(room.members.iter().all(|member| member.pairs.succession.as_deref().is_some_and(|succession| succession.stage.is_some())));
+        // There is no transfer work to allocate without an adapter boundary.
+        assert!(room.members.iter().all(|member| member.pairs.succession.as_deref().is_some_and(|succession| succession.stage.is_none())));
         {
             let kept = kept.lock().unwrap();
             assert!(kept.began.is_empty());
@@ -4055,6 +4065,9 @@ mod tests {
         for index in (0..3).filter(|index| *index != first) {
             let pairs = &mut room.members[index].pairs;
             assert!(matches!(pairs.succession(now, 0), Some(Role::Guest { host, .. }) if host == taker));
+            // The new client still owns the links. Its next turn must not open
+            // a second ENet client to its own new host.
+            assert!(pairs.staging().is_none() && pairs.standing().is_none());
             // Its retained pairs live on under the next term.
             assert_eq!(pairs.links.len(), 2);
         }

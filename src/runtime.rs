@@ -602,8 +602,8 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
                 Ok(mut next) => {
                     (next.profile, next.roster, next.links) = (Profile::Eden, client.roster, client.links.take());
                     // Make before break (stage 3b): the pairs were drained on the standby
-                    // carrier and committed before this; its host goes only now that the
-                    // connection to the new host is made, and with the old room's client.
+                    // carrier and committed before this. Returning has only begun to
+                    // connect. Room and direct traffic wait for Joined again.
                     if let Some(links) = next.links.as_mut() { links.stand_by(None); }
                     *client = next;
                     *to = peer;

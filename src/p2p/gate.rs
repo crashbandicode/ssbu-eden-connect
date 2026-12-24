@@ -86,8 +86,8 @@ struct Held {
 /// the same socket to take on the same worker pass. The socket has one reader; this queue is
 /// the only way the standby host hears anything.
 ///
-/// Only the room worker uses it. A lock it cannot take drops the datagram, as a full queue
-/// does: either is counted, and ENet sends it again. Dropping the last handle frees the queue.
+/// Only the room worker uses it. A full queue counts each drop. A failed lock
+/// passes nothing to standby. Dropping the last handle frees the queue.
 #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
 #[derive(Clone)]
 pub struct Standby(Arc<Mutex<Held>>);
@@ -98,7 +98,7 @@ impl Standby {
     pub fn new(peers: &[SocketAddrV4]) -> Option<Self> {
         let mut admitted = Admitted::default();
         for &peer in peers {
-            if !admitted.admit(peer) { return None; }
+            if admitted.passes(peer) || !admitted.admit(peer) { return None; }
         }
         Some(Self(Arc::new(Mutex::new(Held { peers: admitted, queue: VecDeque::new(), bytes: 0, dropped: 0 }))))
     }
@@ -405,6 +405,7 @@ mod standby_tests {
     #[test]
     fn more_leg_peers_than_one_member_hears_make_no_standby() {
         let peers: Vec<_> = (1..=MAX as u16 + 1).map(at).collect();
+        assert!(Standby::new(&[at(1), at(1)]).is_none());
         assert!(Standby::new(&peers).is_none());
         assert!(Standby::new(&peers[..MAX]).is_some());
     }
