@@ -1058,11 +1058,13 @@ mod tests {
     #[test]
     fn an_acknowledgement_of_nothing_new_does_not_restart_the_wait() {
         let mut room = direct();
+        room.now += ACK_WAIT_MS + 1;
         let (sent, packets) = (room.now, [room.packet(0, 1, &[0]), room.packet(0, 1, &[1])]);
         // The first is lost and the second arrives: the member acknowledges what it had
         // before, which is nothing.
         room.lose = 1;
         assert!(room.send(0, &packets[0]) && room.send(0, &packets[1]));
+        room.now = sent + ACK_WAIT_MS - 2;
         assert!(!room.turn(1));
         assert_eq!(room.members[0].pairs.links[0].waiting, Some(sent));
         room.now = sent + ACK_WAIT_MS - 1;
