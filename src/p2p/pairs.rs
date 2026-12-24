@@ -772,6 +772,8 @@ struct Succession {
     split: bool,
     /// This guest follows the room's new host and has yet to tell it so.
     owed: bool,
+    /// This guest took the room and has yet to tell the creator that it is installed.
+    report: bool,
     /// Why this guest, chosen or with a host to follow, could do neither: for the log.
     lost: Option<&'static str>,
 }
@@ -935,7 +937,7 @@ impl Pairs {
     #[allow(dead_code)]
     #[inline(never)]
     pub(crate) fn succession(&mut self, now: u64, utc_ms: u64) -> Option<Role> {
-        let Self { control, links, elector, succession, state, outbox, frame, .. } = self;
+        let Self { control, links, elector, succession, state, outbox, .. } = self;
         let (elector, succession, state) = (elector.as_mut()?, succession.as_mut()?, state.as_ref()?);
         if let Some(lease) = succession.lease.take() {
             (succession.settled, succession.lost) = (true, Some("restore"));
@@ -948,9 +950,9 @@ impl Pairs {
             let successor = state.authorize(lease, elector.cohort()?, own, term, (now, utc_ms), &routes)?;
             let mut note = [0; 64];
             let n = elector.attached(&mut note)?;
-            let sealed = control.seal_authority_message(&note[..n], &mut frame[..]);
-            if let Some(n) = sealed { outbox.push_back(frame[..n].into()); }
-            succession.lost = None;
+            // The creator hears of it only once this console has installed the room: see
+            // `report`. A room that could not be installed is reported to nobody.
+            (succession.lost, succession.report) = (None, true);
             return Some(Role::Host(Box::new(successor), note[..n].into()));
         }
         let (host, certificate) = succession.host.take()?;
@@ -970,6 +972,22 @@ impl Pairs {
         outbox.clear();
         self.watch();
         Some(Role::Guest { host, to })
+    }
+
+    /// The guest that took the room, once its own room and transport are installed: its
+    /// note to the creator on the channel it still has to it. To the creator that is word
+    /// from a member that stays, that the room is installed somewhere; it says nothing of
+    /// the members that follow. Whether the host's queue took it; once.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn report(&mut self, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
+        let Some(succession) = self.succession.as_mut().filter(|succession| succession.report) else { return false };
+        let mut note = [0; 64];
+        let sealed = self.elector.as_ref().and_then(|elector| elector.attached(&mut note))
+            .and_then(|n| self.control.seal_authority_message(&note[..n], &mut self.frame[..]));
+        let Some(n) = sealed else { return false };
+        // A sealed frame is used up: one the queue does not take is not offered again.
+        succession.report = false;
+        send(Path::Host, &self.frame[..n])
     }
 
     /// Once, when the room's new host has told this guest the roster on their channel:
@@ -2153,10 +2171,9 @@ mod tests {
         let pairs = &mut room.members[first].pairs;
         let Some(Role::Host(successor, proof)) = pairs.succession(now, 0) else { panic!("the room was not taken") };
         assert!(pairs.succession(now, 0).is_none());
-        let mut sent = Vec::new();
-        pairs.succeed(now, &mut |_| true, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
-        room.deliver(first, sent);
-        assert_eq!(room.step(&mut driver, false), Some(Handover::Done));
+        // The creator hears nothing of it before the room is installed.
+        assert_eq!(room.step(&mut driver, false), Some(Handover::Running));
+        assert_eq!(room.step(&mut driver, false), Some(Handover::Running));
         // The adapter restores the room's host from it, with a seat for each member that
         // stayed: at the address it is reached at, under the room address it had, and with
         // the channel that member's note opens under.
@@ -2164,6 +2181,12 @@ mod tests {
         let mut crypto = |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) };
         let restored = SecureRendezvous::new_successor(Rendezvous::new(Quiet, &[]).unwrap(), *successor, None, (now, 0), &mut crypto).unwrap();
         assert_eq!(kind(&proof), Some(SUCCESSOR_ATTACHED));
+        // Installed: now the creator is told, once, and its part is over.
+        let mut sent = Vec::new();
+        assert!(room.members[first].pairs.report(&mut |path, frame| { sent.push(wire_of(path, frame)); true }));
+        assert!(!room.members[first].pairs.report(&mut |_, _| panic!("told twice")));
+        room.deliver(first, sent);
+        assert_eq!(room.step(&mut driver, false), Some(Handover::Done));
         let mut hub = Hub::taken(taker, proof);
         let mut seats = Vec::new();
         for seat in restored.seats.into_iter().flatten() {
