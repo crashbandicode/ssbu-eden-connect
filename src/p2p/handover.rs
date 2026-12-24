@@ -107,6 +107,16 @@ impl Hold {
 
     /// The room worker of a hosted room by code, once per pass at `now`: whether a hold
     /// asked just now. A request nobody took when it was made is not kept for a later room.
+    /// The worker remembers when this creator first had a guest. A press
+    /// sampled while alone or on another visit cannot start a transfer.
+    pub fn request(&self, eligible: bool, since: &mut Option<u64>, now: u64) -> bool {
+        if !eligible { *since = None; }
+        let asked = self.asked.swap(0, Relaxed);
+        eligible && asked >= since.get_or_insert(now).saturating_add(HOLD_MS)
+            && now.saturating_sub(asked) <= 2 * GAP_MS
+    }
+
+    #[cfg(test)]
     pub fn take(&self, now: u64) -> bool {
         let asked = self.asked.swap(0, Relaxed);
         asked != 0 && now.saturating_sub(asked) <= 2 * GAP_MS
@@ -182,6 +192,19 @@ impl Retiring {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_cannot_move_between_rooms_or_across_the_first_guests_arrival() {
+        let (hold, mut since) = (Hold::new(), None);
+        for now in (100..1_200).step_by(10) { hold.sample(true, now); }
+        assert!(!hold.request(true, &mut since, 1_200));
+        hold.sample(false, 1_250);
+        for now in (1_300..2_400).step_by(10) { hold.sample(true, now); }
+        assert!(hold.request(true, &mut since, 2_400));
+        assert!(!hold.request(true, &mut since, 2_401));
+        assert!(!hold.request(false, &mut since, 2_402));
+        assert!(since.is_none());
+    }
 
     #[test]
     fn a_hold_of_one_second_in_the_waiting_room_asks_once_and_a_shorter_or_broken_one_does_not() {

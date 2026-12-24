@@ -417,6 +417,12 @@ impl Session {
             });
     }
     fn send_room(&mut self, wire:&[u8])->bool {
+        // During a same-visit return the LDN worker still services native
+        // deadlines and Finalize. As in an empty room, there is no recipient
+        // for LDN announcements until the restored host admits our proof.
+        if wire.first() == Some(&6) && matches!(self, Self::Guest(c, _) if c.returning_address().is_some()) {
+            return true;
+        }
         let queued=match self {Self::OfficialEntry { .. }|Self::AccountVisit { .. }=>true, /* empty virtual room: no recipients */ Self::Private(p)=>if wire.starts_with(b"SN"){p.data(wire)}else{p.control(wire)},Self::Guest(c,_)=>c.send_room(wire),Self::Host(s,_)=>s.send_room(wire)};
         if queued { room_queued(wire); }
         queued
@@ -538,38 +544,24 @@ fn routing_end(routing: &mut Routing, busy: bool) {
 
 /// A guest took its room over: the room is installed on this console first, on the socket
 /// the guest has and under the room address it has, while its links and its connection to
-/// the creator still live. Only then is the creator told, on that connection, and the
-/// connection closes behind the note: the transport closes it once the creator has
-/// acknowledged the note, and this waits at most a second for that. A room that could not
-/// be installed is reported to nobody, and the guest stays where it is. The search of the
-/// new room, the room, and whether the creator has the note.
+/// the creator still live. Only a successful install may start the old-channel report.
 #[inline(never)]
-fn took(client: &mut Client<Udp>, taking: Box<dyn std::any::Any>, own: Ipv4Addr, nick: &str) -> Result<(Box<p2p::Attempt>, Session, bool), &'static str> {
+fn took(client: &mut Client<Udp>, taking: Box<dyn std::any::Any>, own: Ipv4Addr, nick: &str) -> Result<(Box<p2p::Attempt>, Session), &'static str> {
     let taking = taking.downcast::<p2p::Taking>().map_err(|_| "restore")?;
     let (socket, visit) = (client.socket_mut().0.clone(), client.socket_mut().1);
     let search = p2p::Attempt::taken(socket.clone(), visit, taking, own)?;
     let port = socket.bound_address().map_or(0, |bound| bound.port());
     // Nothing reads the socket for the new room before the old connection is closed.
-    let mut host = crate::server::Server::handed_over(Udp(socket, visit, None, None, p2p::Gate::Rendezvous, crate::p2p::gate::Budget::handed_off()), port, nick, crate::model::RoomSeats::BY_CODE, own.octets())?;
+    let mut host = crate::server::Server::handed_over(Udp(socket, visit, None, None, p2p::Gate::Rendezvous, crate::p2p::gate::Budget::handed_off()), port, nick, search.capacity(), own.octets())?;
     host.profile = Profile::Eden;
-    for room in search.kept() { host.reserve(room.octets()); }
-    let (queued, until, mut closed) = (client.part(), mode_provider::now_ms() + 1_000, false);
-    while queued && !closed && normal_io() && mode_provider::now_ms() < until {
-        client.socket_mut().5.refill();
-        closed = client.parted();
-        if !closed { std::thread::sleep(Duration::from_millis(2)); }
-    }
-    Ok((search, Session::Host(host, port), queued && closed))
+    for (seat, room) in search.kept() { host.reserve(seat, room.octets()); }
+    Ok((search, Session::Host(host, port)))
 }
 
-/// A room by code whose creator handed it over, on a guest's worker pass. A guest that
-/// follows the member that took the room connects to that member on the same socket, under
-/// the room address it has, and takes its links with it. The game is admitted to the room
-/// again when that member has taken it back. A guest that took the room is its host from
-/// here: what is returned replaces this guest's session, and the game is admitted to the
-/// room again as its host's. Out of the worker's own frame.
+/// A hand-over changes transports inside one admitted LDN visit. Both the
+/// successor and returning members retain their address and admission epoch.
 #[inline(never)]
-fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &mut Option<Box<p2p::Attempt>>, new_host: &mut bool) -> Option<Session> {
+fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &mut Option<Box<p2p::Attempt>>) -> Option<(Session, u64)> {
     let State::Joined(own) = client.state else { return None };
     let links = client.links.as_mut()?;
     let moved = links.moved()?;
@@ -591,11 +583,10 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
             None
         }
         crate::client::Moved::Took(taking) => match took(client, taking, own, nick) {
-            Ok((search, room, told)) => {
+            Ok((search, room)) => {
                 crate::p2p::state::P2P.begin(true, mode_provider::now_ms());
-                (*attempt, *new_host) = (Some(search), true);
-                event(&format!("p2p succession role=host told={} ms={ms}", u8::from(told)));
-                Some(room)
+                *attempt = Some(search);
+                Some((room, ms))
             }
             // The room could not be installed here. Nobody is told that it was; this guest
             // leaves, and the creator sees its hand-over end.
@@ -622,7 +613,7 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
 fn room_turn(search: &mut p2p::Attempt, server: &mut crate::server::Server<Udp>) {
     search.announce(&mut |member, message| server.send_member(member, message));
     // Nothing for a creator that is alone in its room.
-    if crate::p2p::handover::HOLD.take(mode_provider::now_ms()) && server.member_count() > 1 {
+    if search.requested(server.member_count() > 1) {
         search.ask(&mut |member, message| server.send_member(member, message));
     }
     search.transfer(&mut |member, message| server.send_member(member, message));
@@ -652,9 +643,13 @@ fn guest_status(client: &mut Client<Udp>) -> Status {
 /// that took the room over is the room's host from here. The room it becomes never passes
 /// through the worker's own frame.
 #[inline(never)]
-fn handed_over(session: &mut Session, nick: &str, attempt: &mut Option<Box<p2p::Attempt>>, new_host: &mut bool) {
+fn handed_over(session: &mut Session, nick: &str, attempt: &mut Option<Box<p2p::Attempt>>) {
     let Session::Guest(client, to) = session else { return };
-    if let Some(room) = moved(client, to, nick, attempt, new_host) { *session = room; }
+    if let Some((room, ms)) = moved(client, to, nick, attempt) {
+        if let Session::Guest(old, _) = std::mem::replace(session, room) {
+            if let Some(search) = attempt { search.report(old, ms); }
+        }
+    }
 }
 
 // One worker pass of a room by code, in its own frame. A host's failed search is returned so
@@ -738,7 +733,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
     // Create in a room by code that has guests asks for a fresh code and nothing else: the
     // room, its members and its socket stay. Every other command ends the room it finds.
     if let (Command::CodeHost, Some(Session::Host(server, _))) = (&cmd, session.as_mut()) {
-        if server.member_count() > 1 && !matches!(server.socket_mut().4, p2p::Gate::Open) {
+        if (server.member_count() > 1 || attempt.as_deref().is_some_and(p2p::Attempt::frozen)) && !matches!(server.socket_mut().4, p2p::Gate::Open) {
             if let Some(search) = attempt.as_mut() { search.reopen(); }
             // No new Joined edge will release a deferred parent on this route.
             editor::release_native();
@@ -969,9 +964,11 @@ extern "C" fn worker(_: *mut libc::c_void) {
             let by_code=c.by_code();
             let mut failure=p2p_failure;
             // The peer is verified and the room has not admitted this guest yet: B still ends it.
-            let held_guest = by_code && !matches!(prev, State::Joined(_)) && matches!(c, Session::Guest(..));
+            let returning = matches!(c, Session::Guest(client, _) if client.returning_address().is_some());
+            let held_guest = !returning && by_code && !matches!(prev, State::Joined(_)) && matches!(c, Session::Guest(..));
             let mut cancelled = held_guest && crate::p2p::cancel::CANCEL.requested();
             if cancelled { failure = Some("p2p_cancelled"); }
+            else if returning && (ADMISSION.epoch()!=epoch || ADMISSION.assigned().is_none()) { failure=Some("control_error"); }
             else if let Err(e)=game::service(c,&mut actions,&mut native_exit){failure=Some(e);}
             if matches!(prev,State::Joined(_)) && ADMISSION.epoch()==0{failure=Some("control_error");}
             let private=matches!(c,Session::Private(_));
@@ -1038,7 +1035,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     failure = Some("socket_error");
                 },
             }
-            handed_over(c, &nick, &mut attempt, &mut new_host);
+            handed_over(c, &nick, &mut attempt);
             }
             // Stamp the completed room turn before the later metrics and SD log. Emit on the
             // existing success paths, after cancellation and native admission checks.
@@ -1086,6 +1083,13 @@ extern "C" fn worker(_: *mut libc::c_void) {
             let state=failure.map_or_else(||c.state(),State::End);
             if state != prev {
                 match state {
+                    State::Joined(ip) if returning => {
+                        if ADMISSION.assigned() != Some(ip.octets()) {
+                            failure = Some("protocol_error");
+                        } else if let Session::Guest(client, to) = c {
+                            if client.socket_mut().4.seat(*to) { admitted_line(room_at, client.roster.members); }
+                        }
+                    }
                     State::Joined(ip) => {
                         if let Some(id) = epoch.checked_add(1).and_then(NonZeroU32::new) {
                             epoch = id.get();

@@ -144,6 +144,10 @@ struct Seat {
     away: bool,
     /// A member that stayed, away or back: its seat came with the room, not by the code.
     kept: bool,
+    /// A valid return note reserves the Join, but does not create an ENet member.
+    proved: bool,
+    /// Do not spend a roster twice when CONNECT and Join land on different turns.
+    greeted: u64,
 }
 
 /// The host's side: one control channel per guest that joined the room.
@@ -179,6 +183,8 @@ impl Hub {
         Self { creator: Some(own), proof: Some(proof), taken: Some(now), ..Self::new() }
     }
 
+    pub(crate) fn restored(&self) -> bool { self.taken.is_some() }
+
     /// The member whose seat came with the room, away or back, and the room address it
     /// keeps. None for a seat that a
     /// player holds by the code.
@@ -193,7 +199,19 @@ impl Hub {
     pub(crate) fn rejoins(&self, seat: u64, join: &[u8]) -> Option<bool> {
         let held = self.seats.iter().find(|held| held.seat == seat && held.kept)?;
         let asked = join.get(..4).and_then(|size| join.get(4 + u32::from_be_bytes(size.try_into().ok()?) as usize..)?.get(..4));
-        Some(!held.away && asked == Some(&held.room.octets()[..]))
+        Some(held.proved && asked == Some(&held.room.octets()[..]))
+    }
+
+    /// Until the Join succeeds the server has no member to send introductions to.
+    pub(crate) fn rejoined(&mut self, seat: u64) -> bool {
+        let Some(held) = self.seats.iter_mut().find(|held| held.seat == seat && held.kept && held.away && held.proved) else { return false };
+        held.away = false;
+        if held.greeted != self.announced { self.announced = 0; }
+        true
+    }
+
+    pub(crate) fn accepting_returns(&self, now: u64) -> bool {
+        self.taken.is_some_and(|at| now.saturating_sub(at) <= HAND_OVER_MS)
     }
 
     /// The seat of a member that stayed and has not come back twenty seconds after this
@@ -217,7 +235,7 @@ impl Hub {
         let n = held.control.seal_roster(roster, &mut message[1..])?;
         let first = message[..1 + n].into();
         let n = held.control.seal_addresses(map, &mut message[1..])?;
-        self.announced = generation;
+        held.greeted = generation;
         Some([first, message[..1 + n].into()])
     }
 
@@ -225,14 +243,15 @@ impl Hub {
     /// stayed, before it is a member again. Its voting key is kept. True for its note
     /// that it follows this host, once: from then on the connection is that member.
     pub(crate) fn returning(&mut self, seat: u64, frame: &[u8]) -> bool {
-        let (Some(proof), Some(held)) = (self.proof.as_deref(), self.seats.iter_mut().find(|held| held.seat == seat && held.away)) else { return false };
+        let (Some(proof), Some(held)) = (self.proof.as_deref(), self.seats.iter_mut().find(|held| held.seat == seat && held.away && !held.proved)) else { return false };
         if let Some(voter) = held.control.open_voter_key(frame) {
             held.voter = Some(voter);
-            return false;
+            return true; // Consumed key, still away until proof and Join.
         }
+        if held.voter.is_none() { return false; }
         let mut plain = [0; 64];
         let back = held.control.open_authority_message(frame, &mut plain).is_some_and(|n| plain[..n] == *proof);
-        held.away = !back;
+        held.proved = back;
         back
     }
 
@@ -271,7 +290,7 @@ impl Hub {
     pub(crate) fn seated(&mut self, seat: u64, address: SocketAddrV4, room: Ipv4Addr, control: Box<MemberControl>) -> Option<Id> {
         if self.seats.len() == LINKS || self.seats.iter().any(|held| held.seat == seat) { return None; }
         let member = control.grant().member;
-        self.seats.push(Seat { seat, member, address, room, control, retired: false, voter: None, away: false, kept: false });
+        self.seats.push(Seat { seat, member, address, room, control, retired: false, voter: None, away: false, kept: false, proved: false, greeted: 0 });
         Some(member)
     }
 
@@ -298,7 +317,7 @@ impl Hub {
             }
             // Only after the change is certified, and only from a member that stays.
             Some(SUCCESSOR_ATTACHED) => {
-                let stays = transfer.certified && transfer.change.as_ref().is_some_and(|change| change.next().voters().any(|voter| voter.member == *member));
+                let stays = !transfer.failed && transfer.certified && transfer.change.as_ref().is_some_and(|change| change.next().voters().any(|voter| voter.member == *member));
                 transfer.attached |= stays;
                 stays
             }
@@ -313,8 +332,11 @@ impl Hub {
 
     /// The adapter let go of `seat`.
     pub(crate) fn released(&mut self, seat: u64) {
-        // A member that leaves during a hand-over ends it: the cohort was fixed at its start.
-        if let Some(transfer) = self.transfer.as_deref_mut() { transfer.failed |= !transfer.attached; }
+        // Only losing a committed voter before the joint certificate aborts the change.
+        if let Some(transfer) = self.transfer.as_deref_mut() {
+            // Cancelling an uncommitted reservation is part of freezing admission.
+            transfer.failed |= !transfer.certified && self.committed.contains(&seat);
+        }
         self.committed.retain(|held| *held != seat);
         if let Some(index) = self.seats.iter().position(|held| held.seat == seat) {
             let gone = self.seats.swap_remove(index).member;
@@ -517,10 +539,12 @@ impl Hub {
             };
             let Some((roster, map)) = Self::told(&self.seats, generation, creator, own) else { return done };
             self.announced = generation;
-            for seat in self.seats.iter_mut().filter(|seat| !seat.retired) {
+            // A returning member has no ENet identity until its Join. Its CONNECT
+            // greeting, not a regular worker turn, must seal the first roster.
+            for seat in self.seats.iter_mut().filter(|seat| !seat.retired && !seat.away && seat.greeted != generation) {
                 let told = Self::tell(seat, &mut message, send, |control, out| control.seal_roster(roster, out))
                     && Self::tell(seat, &mut message, send, |control, out| control.seal_addresses(map, out));
-                if told { done.rosters += 1; } else { done.failed += 1; }
+                if told { seat.greeted = generation; done.rosters += 1; } else { done.failed += 1; }
             }
         }
         for first in 0..self.seats.len() {
@@ -867,7 +891,7 @@ impl Pairs {
             if self.elector.is_none() { self.elector = Elector::new(grant.room, grant.member, entropy); }
             let sealed = self.elector.as_ref().and_then(|elector| self.control.seal_voter_key(elector.voter(), &mut self.frame[..]));
             if let Some(n) = sealed { self.outbox.push_back(self.frame[..n].into()); }
-            self.post(send);
+            if !self.succession.as_ref().is_some_and(|s| s.owed) { self.post(send); }
             return Ok(());
         }
         if let Some(map) = self.control.open_addresses(frame) {
@@ -882,6 +906,8 @@ impl Pairs {
                 return Err("protocol_error");
             }
             for link in &mut self.links { link.address = address_of(&self.map, &link.member); }
+            // On a return, wait for the matching address map before sending even the voter key.
+            if self.succession.as_ref().is_some_and(|s| s.owed) { self.post(send); }
             return Ok(());
         }
         // The creator hands the room over: the cohort, the creator and every member with
@@ -1001,6 +1027,8 @@ impl Pairs {
         // only after the new host's roster came over it.
         (succession.owed, succession.lost) = (true, None);
         *control = fresh;
+        self.map.clear();
+        self.roster = None;
         links.clear();
         outbox.clear();
         self.watch();
@@ -1028,6 +1056,9 @@ impl Pairs {
     /// kind on a channel that has no roster yet.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn returned(&mut self) -> Option<Box<[u8]>> {
+        // Only the new host's own map, checked against our unchanged address,
+        // permits the note. A pending key must stay ahead of it on channel zero.
+        if self.own().is_none() || !self.outbox.is_empty() { return None; }
         let succession = self.succession.as_mut().filter(|succession| succession.owed)?;
         let mut note = [0; 64];
         let n = self.elector.as_ref()?.attached(&mut note)?;
@@ -2218,6 +2249,9 @@ mod tests {
         assert_eq!(kind(&proof), Some(SUCCESSOR_ATTACHED));
         // Installed: now the creator is told, once, and its part is over.
         let mut sent = Vec::new();
+        // A follower can switch its transport before the taker's progress note.
+        room.hub.released(room.seats[(first + 1) % 3]);
+        assert_eq!(room.lead(&mut driver, false), Some(Handover::Running));
         assert!(room.members[first].pairs.report(&mut |path, frame| { sent.push(wire_of(path, frame)); true }));
         assert!(!room.members[first].pairs.report(&mut |_, _| panic!("told twice")));
         room.deliver(first, sent);
@@ -2239,7 +2273,15 @@ mod tests {
         // the roster under its own name, then the map. The member answers with its key and
         // then with its note, and on the note alone it is that member again, once.
         let generation = restored.driver.roster_generation();
+        // Room workers run between install and the first follower CONNECT. There is
+        // no ENet identity to send to yet, and the greeting is one-use.
+        for _ in 0..2 {
+            let sent = hub.announce(generation, own, &mut |_| true, &mut |_, _| false);
+            assert_eq!(sent, Announced::default(), "a regular tick spent a follower greeting");
+        }
         // A member that has not come back keeps its seat for twenty seconds and no longer.
+        assert!(hub.accepting_returns(now + HAND_OVER_MS));
+        assert!(!hub.accepting_returns(now + HAND_OVER_MS + 1));
         assert_eq!(hub.absent(now + HAND_OVER_MS), None);
         assert_eq!(hub.absent(now + HAND_OVER_MS + 1), Some(seats[0].0));
         for (seat, id) in seats {
@@ -2247,14 +2289,15 @@ mod tests {
             assert!(hub.greet(seat, generation, own).is_none());
             let member = room.members.iter_mut().find(|member| member.id == id).unwrap();
             let mut answers = Vec::new();
-            for message in &greeting {
+            for (index, message) in greeting.iter().enumerate() {
                 assert_eq!(message[0], CONTROL_MESSAGE);
                 member.pairs.control(&message[1..], member.room, now, &mut |_| true, &mut |path, frame| { answers.push(wire_of(path, frame)); true }).unwrap();
+                if index == 0 { assert!(member.pairs.returned().is_none(), "roster without map"); }
             }
             assert_eq!(member.pairs.roster.unwrap().coordinator(), taker);
             assert_eq!(member.pairs.own(), Some(member.room));
             let [Wire::Host(key)] = &answers[..] else { panic!("one frame, for the host") };
-            assert!(!hub.returning(seat, key));
+            assert!(hub.returning(seat, key));
             // Its seat came with the room. Its Join is taken only once it is back, and
             // only for the room address it had.
             let join = |room: Ipv4Addr| [&4u32.to_be_bytes()[..], b"Nick", &room.octets()[..], &1u32.to_be_bytes()[..]].concat();
@@ -2267,6 +2310,9 @@ mod tests {
             assert!(hub.returning(seat, &note));
             assert!(!hub.returning(seat, &note));
             assert_eq!(hub.rejoins(seat, &join(member.room)), Some(true));
+            assert_eq!(hub.announce(generation, own, &mut |_| true, &mut |_, _| false), Announced::default());
+            assert!(hub.rejoined(seat));
+            assert!(!hub.rejoined(seat));
             assert_eq!(hub.rejoins(seat, &join(own)), Some(false));
             assert_eq!(hub.rejoins(seat, &join(Ipv4Addr::BROADCAST)), Some(false));
             assert_eq!(hub.rejoins(seat, b"Nick"), Some(false));
@@ -2386,6 +2432,7 @@ mod tests {
     fn the_guest_of_a_two_member_room_takes_it_alone_with_both_votes_for_the_change() {
         let mut room = Room::of(1);
         let mut driver = Driver::default();
+        room.live = Some(Arc::new(()));
         // An ordinary room: nothing runs, and the guest has a key and no vote.
         assert_eq!(room.step(&mut driver, false), None);
         assert!(room.members[0].pairs.succession.is_none() && driver.asked.is_empty());
@@ -2394,6 +2441,17 @@ mod tests {
         assert_eq!(at, Some(Handover::Running));
         assert!(room.succession(0).lease.is_some());
         assert_eq!(driver.asked, ["lease", "state", "retire"]);
+        let now = room.now;
+        let Some(Role::Host(successor, proof)) = room.members[0].pairs.succession(now, 0) else { panic!("no successor") };
+        let mut seed = room.seed;
+        let mut crypto = |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) };
+        let mut restored = SecureRendezvous::new_successor(Rendezvous::new(Quiet, &[]).unwrap(), *successor, None, (now, 0), &mut crypto).unwrap();
+        assert!(restored.seats.iter().all(Option::is_none));
+        restored.driver.pause_admission(now).unwrap();
+        assert_eq!(restored.driver.availability(now), eden_mainline_adapter::secure::Availability::Expired);
+        use crate::p2p::state::{ended, Room as Status};
+        assert!(ended(true, Status::Expired, false, false, false, false).is_some(), "ordinary invitation would end");
+        assert!(Hub::taken(room.members[0].id, proof, now).restored(), "a restored host is independent of invitation life");
     }
 
     #[test]
@@ -2458,6 +2516,7 @@ mod tests {
         let mut room = Room::of(2);
         let mut driver = Driver::default();
         assert!(room.hand_over());
+        room.hub.released(u64::MAX);
         assert_eq!(room.step(&mut driver, false), Some(Handover::Running));
         let seat = room.seats[1];
         room.hub.released(seat);

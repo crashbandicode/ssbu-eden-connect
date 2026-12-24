@@ -454,7 +454,17 @@ const RESUME_RETRY_MS: u64 = 1_000;
 
 pub(super) enum Outcome { Running, Connected(Box<Connected>), Failed(End) }
 
+/// The old transport is the only socket reader until it drains. Keep the
+/// worker free for native requests, scene changes and the normal close path.
+struct Parting {
+    client: super::Client<super::Udp>,
+    until: u64,
+    elapsed: u64,
+}
+
 pub(super) struct Attempt {
+    parting: Option<Box<Parting>>,
+    eligible_since: Option<u64>,
     visit: NonZeroU64,
     socket: Arc<BoundUdp>,
     host: bool,
@@ -509,9 +519,8 @@ pub(super) struct Attempt {
     leaving: Option<Handover>,
     /// This host's own address in the room.
     own: Ipv4Addr,
-    /// The room was handed over to this console. It keeps its members and takes nobody
-    /// new: its admission stays paused, and it is not handed over again.
-    taken: bool,
+    /// Capacity from the original room, including an Eden creator's larger room.
+    capacity: crate::model::RoomSeats,
     /// What a hand-over put in this host's status line.
     showing: Showing,
 }
@@ -556,8 +565,8 @@ impl Attempt {
             visit, socket: Arc::new(socket), host, typed: code, lan, port, room: None,
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
-            ingress: None, gated: false, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
-            own: crate::server::HOST_IP.into(), taken: false, showing: Showing::default(),
+            ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
+            own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(),
         }))
     }
 
@@ -579,6 +588,7 @@ impl Attempt {
         let (dht, ingress) = Rendezvous::with_ingress(Shim(socket.clone(), visit), &[], lan.is_some()).map_err(|_| "socket")?;
         let mut fill = entropy;
         let RestoredHost { driver: mut room, seats } = SecureRendezvous::new_successor(dht, *successor, lan, (now, utc_ms), &mut fill).map_err(|_| "restore")?;
+        let capacity = room.occupancy(now).and_then(|s| crate::model::RoomSeats::new(s.capacity)).ok_or("capacity")?;
         let (mut hub, mut held) = (Hub::taken(member, proof, now), [None; MAX]);
         for (slot, seat) in held.iter_mut().zip(seats.into_iter().flatten()) {
             let (id, route) = (seat.seat, seat.route);
@@ -587,7 +597,7 @@ impl Attempt {
         }
         // Nobody new: the room's lease is this console's for a few seconds only, and the
         // adapter admits by the code under no other.
-        let paused = room.pause_admission(now);
+        let paused = Some(room.pause_admission(now).ok_or("pause")?);
         ingress.clear();
         let mut showing = Showing::default();
         showing.set(Notice::Hosting, now);
@@ -595,14 +605,38 @@ impl Attempt {
             visit, socket, host: true, typed: None, lan, port: "kept", room: Some(room),
             accepted: now, utc, next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
-            ingress: Some(ingress), gated: false, held, paused, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub, stopped: false, leaving: None,
-            own, taken: true, showing,
+            ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub, stopped: false, leaving: None,
+            own, capacity, showing,
         }))
     }
 
-    /// The room addresses of the members that stayed in a room that was handed over.
-    pub(super) fn kept(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
-        self.held.iter().flatten().filter_map(|(seat, _)| Some(self.hub.keeps(seat.get())?.1))
+    /// The creator's original capacity.
+    pub(super) fn capacity(&self) -> crate::model::RoomSeats { self.capacity }
+
+    #[inline(never)]
+    pub(super) fn report(&mut self, mut client: super::Client<super::Udp>, elapsed: u64) {
+        if client.part() {
+            self.parting = Some(Box::new(Parting { client, until: now_ms() + 1_000, elapsed }));
+        } else {
+            event(&format!("p2p succession role=host told=0 ms={elapsed}"));
+        }
+    }
+
+    fn drain_report(&mut self) {
+        let Some(old) = self.parting.as_mut() else { return };
+        let told = if now_ms() < old.until {
+            old.client.socket_mut().5.refill();
+            let Some(done) = old.client.parted() else { return };
+            done
+        } else { false };
+        event(&format!("p2p succession role=host told={} ms={}", u8::from(told), old.elapsed));
+        self.parting = None;
+    }
+
+    pub(super) fn frozen(&self) -> bool { self.hub.restored() || self.leaving.is_some() }
+
+    pub(super) fn kept(&self) -> impl Iterator<Item = (u64, Ipv4Addr)> + '_ {
+        self.held.iter().flatten().filter_map(|(seat, _)| Some((seat.get(), self.hub.keeps(seat.get())?.1)))
     }
 
     pub(super) fn visit(&self) -> NonZeroU64 { self.visit }
@@ -611,7 +645,7 @@ impl Attempt {
     /// For the host's screen only: the code of the adapter's last snapshot with its seconds
     /// left, or the refreshing state. None while the room takes nobody: paused, or expired
     /// with guests inside.
-    pub(super) fn on_screen(&self) -> Option<Shown> { (self.paused.is_none() && !self.closed && !self.stopped && !self.taken).then_some(self.screen) }
+    pub(super) fn on_screen(&self) -> Option<Shown> { (self.paused.is_none() && !self.closed && !self.stopped && !self.hub.restored()).then_some(self.screen) }
 
     /// Right after the worker stored the status line the game's frame draws from
     /// `on_screen()`: SSC's `p2p code_shown` mark when that line carries a new code.
@@ -622,7 +656,7 @@ impl Attempt {
 
     /// Once, when a host's room is built: the gate its room transport reads the socket through.
     pub(super) fn hub(&mut self) -> Option<Gate> {
-        if self.gated { return None; }
+        if self.gated || self.parting.is_some() { return None; }
         let ingress = self.ingress.clone()?;
         self.gated = true;
         Some(Gate::Hub { members: Admitted::default(), ingress, paused: false })
@@ -637,10 +671,10 @@ impl Attempt {
     pub(super) fn holds(&self, peer: SocketAddrV4) -> bool { self.held().any(|held| held == peer) }
 
     /// Guests hold seats in this host's room.
-    pub(super) fn occupied(&self) -> bool { self.host && self.held.iter().any(Option::is_some) }
+    pub(super) fn occupied(&self) -> bool { self.host && (self.hub.restored() || self.held.iter().any(Option::is_some)) }
 
     /// Admission is paused.
-    pub(super) fn paused(&self) -> bool { self.paused.is_some() || self.taken }
+    pub(super) fn paused(&self) -> bool { self.paused.is_some() || self.hub.restored() }
 
     /// The search ended on an error and is not serviced again.
     pub(super) fn stopped(&self) -> bool { self.stopped }
@@ -674,7 +708,7 @@ impl Attempt {
     ///
     #[inline(never)]
     fn hand_over(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> bool {
-        if !self.host || self.stopped || self.leaving.is_some() || self.taken { return false; }
+        if !self.host || self.stopped || self.leaving.is_some() || self.hub.restored() { return false; }
         let now = now_ms();
         let Some(room) = self.room.as_mut() else { return false };
         let began = self.hub.hand_over(room.roster_generation(), now, &mut |bytes| entropy(bytes).is_ok(), send);
@@ -692,8 +726,12 @@ impl Attempt {
     /// The creator held the control in the native waiting room with a guest in the room.
     /// A room that is being handed over, was handed over or was taken over does nothing
     /// with it. A room that cannot be handed over right now says so for a moment.
+    pub(super) fn requested(&mut self, has_guest: bool) -> bool {
+        crate::p2p::handover::HOLD.request(has_guest && !self.frozen(), &mut self.eligible_since, now_ms())
+    }
+
     pub(super) fn ask(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) {
-        if self.leaving.is_some() || self.taken { return; }
+        if self.leaving.is_some() || self.hub.restored() { return; }
         if !self.hand_over(send) { self.showing.set(Notice::NotReady, now_ms()); }
     }
 
@@ -701,7 +739,7 @@ impl Attempt {
     pub(super) fn status(&mut self, room: crate::model::Occupancy) -> room_status::Status {
         match self.showing.at(now_ms()) {
             Some(notice) => room_status::Status::Handover(Some(notice), room, true),
-            None if self.taken => room_status::Status::Handover(None, room, true),
+            None if self.hub.restored() => room_status::Status::Handover(None, room, true),
             None => room_status::Status::ByCode(self.on_screen(), room, true),
         }
     }
@@ -729,7 +767,7 @@ impl Attempt {
 
     pub(super) fn reopen(&mut self) {
         // A room that was taken over gets no fresh code.
-        if self.taken { return; }
+        if self.frozen() { return; }
         self.reopen = self.room.as_mut().is_some_and(|room| room.availability(now_ms()) == Availability::Expired);
     }
 
@@ -830,7 +868,15 @@ impl Attempt {
         // cancellation, but never open a second arena beside the first.
         if self.room.is_none() && !keys.discard_finished() { return Outcome::Running; }
         // The first lookup runs while the keys are derived.
-        if !self.taken && (!self.host || code_screen) { self.bootstrap(resolver); }
+        // The creator paused before sealing. A successor therefore inherits an
+        // expired invitation even while its room is live. Never restart admission
+        // or feed a dormant invitation into the ordinary empty-room expiry path.
+        if self.hub.restored() {
+            self.drain_report();
+            P2P.occupied();
+            return Outcome::Running;
+        }
+        if !self.host || (code_screen && !self.frozen()) { self.bootstrap(resolver); }
         let now = now_ms();
         if self.room.is_none() {
             if let Err(end) = self.open(now) { return self.failed(end, now_ms(), routing); }
@@ -844,11 +890,11 @@ impl Attempt {
             return Outcome::Running;
         }
         let Some(utc) = self.utc.at(now) else { return self.failed(End::Stopped, now, routing) };
-        if self.host && self.leaving.is_none() && !self.taken { self.screen_gate(code_screen, now); }
+        if self.host && self.leaving.is_none() { self.screen_gate(code_screen, now); }
         match self.tick(utc, now, routing) {
             Ok(Some(done)) => Outcome::Connected(done),
             Ok(None) => {
-                if self.host && self.leaving.is_none() && !self.taken { self.admission(keys, code_screen, utc, now); }
+                if self.host && self.leaving.is_none() { self.admission(keys, code_screen, utc, now); }
                 Outcome::Running
             }
             Err(end) => self.failed(end, now_ms(), routing),
@@ -1037,7 +1083,7 @@ impl Attempt {
             while let Some(arrival) = room.next_attachment() {
                 match self.held.iter_mut().find(|slot| slot.is_none()) {
                     // A room that was taken over seats nobody new, whatever reached it.
-                    Some(slot) if !self.taken => { *slot = Some((arrival.seat, arrival.peer)); connected(arrival.peer); }
+                    Some(slot) if self.leaving.is_none() && !self.hub.restored() => { *slot = Some((arrival.seat, arrival.peer)); connected(arrival.peer); }
                     _ => { room.release(arrival.seat); }
                 }
             }
@@ -1053,7 +1099,7 @@ impl Attempt {
             self.closed = closed;
             self.screen = Shown::of(self.view.display);
             // The Bridge reads a code as present only while the status line shows one.
-            P2P.shown(if closed || self.paused.is_some() || self.taken { Shown::Refreshing } else { self.screen });
+            P2P.shown(if closed || self.paused.is_some() || self.hub.restored() { Shown::Refreshing } else { self.screen });
             if let Some(end) = state::ended(true, availability, occupied, progress.peer_record_seen, self.answered, self.worked) {
                 return Err(end);
             }
@@ -1102,6 +1148,7 @@ impl Attempt {
 // worker only, from the room server's tick.
 impl crate::server::Seats<SocketAddrV4> for Attempt {
     fn challenge(&mut self, address: &SocketAddrV4) -> Option<(u64, [u8; crate::model::CHALLENGE])> {
+        if self.leaving.is_some() { return None; }
         let seat = self.held.iter().flatten().find(|(_, peer)| peer == address)?.0;
         if !self.room.as_mut()?.seat_live(seat, now_ms()) { return None; }
         let mut challenge = [0; crate::model::CHALLENGE];
@@ -1112,7 +1159,8 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
     fn verify(&mut self, seat: u64, address: &SocketAddrV4, challenge: &[u8; crate::model::CHALLENGE], join: &[u8], proof: &[u8; crate::model::PROOF]) -> bool {
         // The seat of a member that stayed in a room that was handed over: it proved
         // itself on its kept channel, and its Join is for the room address it had.
-        if let Some(back) = self.hub.rejoins(seat, join) { return back; }
+        if self.leaving.is_some() { return false; }
+        if let Some(back) = self.hub.rejoins(seat, join) { return back && self.hub.accepting_returns(now_ms()); }
         match (SeatId::from_raw(seat), self.room.as_mut()) {
             (Some(seat), Some(room)) => room.verify_attach(seat, *address, now_ms(), challenge, join, proof),
             _ => false,
@@ -1122,7 +1170,9 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
     fn attached(&mut self, seat: u64) -> bool {
         // A member that stayed is in the adapter's roster already.
         if self.hub.keeps(seat).is_some() {
-            return SeatId::from_raw(seat).zip(self.room.as_mut()).is_some_and(|(seat, room)| room.seat_live(seat, now_ms()));
+            return self.hub.accepting_returns(now_ms())
+                && SeatId::from_raw(seat).zip(self.room.as_mut()).is_some_and(|(seat, room)| room.seat_live(seat, now_ms()))
+                && self.hub.rejoined(seat);
         }
         let attached = match (SeatId::from_raw(seat), self.room.as_mut()) {
             (Some(seat), Some(room)) => room.attached(seat, now_ms()),
@@ -1133,7 +1183,7 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
     }
 
     fn returned(&mut self, seat: u64, address: &SocketAddrV4, frame: &[u8]) -> bool {
-        self.held.iter().flatten().any(|(held, peer)| held.get() == seat && peer == address) && self.hub.returning(seat, frame)
+        self.hub.accepting_returns(now_ms()) && self.held.iter().flatten().any(|(held, peer)| held.get() == seat && peer == address) && self.hub.returning(seat, frame)
     }
 
     fn greeting(&mut self, seat: u64) -> Option<[Box<[u8]>; 2]> {

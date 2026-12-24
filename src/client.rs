@@ -99,7 +99,7 @@ enum Join {
     Password(Vec<u8>),
     /// A room by code: built when the host's challenge arrives.
     Proof(String, Prove),
-    Confirm(model::Membership),
+    Confirm(model::Membership, Option<Ipv4Addr>),
     /// A room that was handed over, joined again by a member of it: the nickname, the
     /// room address it had, and whether the host's challenge has come. The new host speaks
     /// first on the sealed channel; the member's links answer with its note, and the Join
@@ -120,6 +120,13 @@ impl<S: Socket> Client<S> {
     #[allow(dead_code)]
     pub fn returning(sock: S, addr: S::Address, nick: &str, own: Ipv4Addr) -> Result<Self,&'static str> {
         Self::open(sock, addr, Join::Return(nick.into(), own, false))
+    }
+    /// A transport change within the same admission, never a second LDN visit.
+    pub(crate) fn returning_address(&self) -> Option<Ipv4Addr> {
+        match &self.join {
+            Some(Join::Return(_, own, _) | Join::Confirm(_, Some(own))) => Some(*own),
+            _ => None,
+        }
     }
     fn open(sock: S, addr: S::Address, join: Join) -> Result<Self,&'static str> {
         let since=Instant::now();
@@ -178,7 +185,7 @@ impl<S: Socket> Client<S> {
                     let sealed=[&[model::CONTROL_MESSAGE][..],&note[..]].concat();
                     let (Some(sealed),Some(join),Some(game))=(budget.packet(&sealed),budget.packet(&model::returning_join(nick,*own)),budget.packet(&model::game_info())) else {self.state=State::End("send_budget");break;};
                     if peer.send(0,&sealed).and_then(|_| peer.send(0,&join)).and_then(|_| peer.send(0,&game)).is_err() { self.state=State::End("send_failed");break; }
-                    self.join=Some(Join::Confirm(model::Membership::new(std::mem::take(nick))));
+                    self.join=Some(Join::Confirm(model::Membership::new(std::mem::take(nick)), Some(*own)));
                     self.state=State::Admitting;self.since=Instant::now();
                 }
                 Ok(Some(Event::Receive{channel_id:0,packet,peer})) if self.state==State::Connecting && packet.data().first()==Some(&model::CHALLENGE_MESSAGE) => {
@@ -186,7 +193,7 @@ impl<S: Socket> Client<S> {
                     let join=<&[u8;model::CHALLENGE]>::try_from(&packet.data()[1..]).ok().zip(self.join.take()).and_then(|(challenge,join)| match join {
                         Join::Proof(nick,prove)=>{
                             let request = model::proved_join(&nick,|covered| prove(challenge,covered))?;
-                            self.join = Some(Join::Confirm(model::Membership::new(nick)));
+                            self.join = Some(Join::Confirm(model::Membership::new(nick), None));
                             Some(request)
                         }
                         _=>None,
@@ -229,12 +236,16 @@ impl<S: Socket> Client<S> {
                 }
                 Ok(Some(Event::Receive{channel_id:0,packet,..})) => {
                     let result = match &mut self.join {
-                        Some(Join::Confirm(waiting)) => waiting.observe(packet.data(), &mut self.roster),
+                        Some(Join::Confirm(waiting, _)) => waiting.observe(packet.data(), &mut self.roster),
                         _ => model::reply(packet.data()),
                     };
                     match result {
                         Some(Reply::Roster(roster)) => self.roster = roster,
                         Some(Reply::Joined(ip)) if self.state == State::Admitting => {
+                            if self.returning_address().is_some_and(|own| own != ip) {
+                                self.state=State::End("protocol_error");
+                                break;
+                            }
                             self.join = None;
                             self.state = State::Joined(ip);
                             break;
@@ -275,18 +286,23 @@ impl<S: Socket> Client<S> {
         self.host.flush();
         told
     }
-    /// One turn of a connection that is parting. True when the host acknowledged the
-    /// close, and with it all that was queued before it, or when the transport failed.
+    /// ENet leaves DisconnectLater for Disconnecting once the reliable queue
+    /// drains. A remote hangup, timeout or socket error is not that witness.
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
-    pub fn parted(&mut self) -> bool {
+    pub fn parted(&mut self) -> Option<bool> {
         for _ in 0..64 {
-            match self.host.service() {
-                Ok(Some(Event::Disconnect{..}))|Err(_) => return true,
-                Ok(None) => return false,
-                Ok(Some(_)) => (),
+            let idle = match self.host.service() {
+                Ok(Some(Event::Disconnect { .. })) | Err(_) => return Some(false),
+                Ok(None) => true,
+                Ok(Some(_)) => false,
+            };
+            if self.host.peer(rusty_enet::PeerID(0)).state() == rusty_enet::PeerState::Disconnecting {
+                self.host.flush();
+                return Some(true);
             }
+            if idle { break; }
         }
-        false
+        None
     }
     pub fn socket_mut(&mut self) -> &mut S { self.host.socket_mut() }
     pub fn start_disconnect(&mut self) {
@@ -314,6 +330,52 @@ impl<S: Socket> Client<S> {
         fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
         fn report(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> bool {
             !std::mem::replace(&mut self.0, true) && send(&[model::CONTROL_MESSAGE, 7, 7])
+        }
+    }
+
+    #[test]
+    fn only_an_acknowledged_note_counts_as_progress_before_close() {
+        use std::{cell::RefCell, collections::VecDeque, io, net::SocketAddr, rc::Rc};
+        type Queue = Rc<RefCell<VecDeque<Vec<u8>>>>;
+        struct Link { from: SocketAddr, input: Queue, output: Queue, broken: bool }
+        impl Socket for Link {
+            type Address = SocketAddr;
+            type Error = io::Error;
+            fn send(&mut self, _: SocketAddr, data: &[u8]) -> io::Result<usize> {
+                self.output.borrow_mut().push_back(data.to_vec());
+                Ok(data.len())
+            }
+            fn receive(&mut self, data: &mut [u8; rusty_enet::MTU_MAX]) -> io::Result<Option<(SocketAddr, rusty_enet::PacketReceived)>> {
+                if self.broken { return Err(io::ErrorKind::NotConnected.into()); }
+                Ok(self.input.borrow_mut().pop_front().map(|bytes| {
+                    data[..bytes.len()].copy_from_slice(&bytes);
+                    (self.from, rusty_enet::PacketReceived::Complete(bytes.len()))
+                }))
+            }
+        }
+        for broken in [false, true] {
+            let (a, b) = (SocketAddr::from(([127,0,0,1], 1)), SocketAddr::from(([127,0,0,1], 2)));
+            let (left, right) = (Queue::default(), Queue::default());
+            let mut creator = Host::new(Link { from: b, input: left.clone(), output: right.clone(), broken: false },
+                HostSettings { peer_limit: 1, channel_limit: 1, ..Default::default() }).unwrap();
+            let mut guest = Client::new(Link { from: a, input: right, output: left, broken: false }, a, "Guest", "").unwrap();
+            guest.links = Some(Box::new(Note(false)));
+            for _ in 0..16 {
+                guest.tick();
+                while creator.service().unwrap().is_some() {}
+                if guest.state != State::Connecting { break; }
+            }
+            assert_eq!(guest.state, State::Admitting);
+            assert!(guest.part());
+            assert_eq!(guest.parted(), None, "sending is not an acknowledgement");
+            guest.socket_mut().broken = broken;
+            let mut result = None;
+            for _ in 0..16 {
+                while creator.service().unwrap().is_some() {}
+                result = guest.parted();
+                if result.is_some() { break; }
+            }
+            assert_eq!(result, Some(!broken));
         }
     }
 
@@ -348,7 +410,7 @@ impl<S: Socket> Client<S> {
         assert!(guest.part());
         let mut gone = false;
         for _ in 0..200 {
-            gone = guest.parted();
+            gone = guest.parted().unwrap_or(false);
             turn(&mut creator, &mut heard);
             if gone { break; }
             std::thread::sleep(Duration::from_millis(5));

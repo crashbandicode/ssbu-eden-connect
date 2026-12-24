@@ -231,7 +231,7 @@ pub struct Server<S: Socket> {
     pending_limit: usize,
     /// A room that was handed over: the room addresses of the members that stayed. Each
     /// is its member's to return to, and no new member is given one.
-    reserved: Vec<Ip>,
+    reserved: Vec<(u64, Ip)>,
     pub delivery: Delivery,
 }
 
@@ -266,8 +266,8 @@ impl<S: Socket> Server<S> {
         Ok(room)
     }
     /// A room that was handed over: `ip` is the room address of a member that stayed.
-    pub fn reserve(&mut self, ip: Ip) {
-        if !self.reserved.contains(&ip) { self.reserved.push(ip); }
+    pub fn reserve(&mut self, seat: u64, ip: Ip) {
+        if !self.reserved.contains(&(seat, ip)) { self.reserved.push((seat, ip)); }
     }
     /// The room address of this room's host.
     pub fn address(&self) -> Ip { self.members[0].ip }
@@ -345,10 +345,18 @@ impl<S: Socket> Server<S> {
             return Some(Err(8));
         }
         let occupied = |ip| self.members.iter().any(|m| m.ip == ip);
+        let reservation = |ip| self.reserved.iter().find(|(_, held)| *held == ip).map(|(seat, _)| *seat);
         let ip = if preferred == [255; 4] {
             (1..=254)
                 .flat_map(|a| (1..=254).map(move |b| [192, 168, a, b]))
-                .find(|&ip| !occupied(ip) && !self.reserved.contains(&ip))?
+                .find(|&ip| !occupied(ip) && reservation(ip).is_none())?
+        } else if let Some(owner) = reservation(preferred) {
+            // The authenticated snapshot is authoritative even outside the local pool.
+            // The seat proof below is still required for this exact connection.
+            if occupied(preferred) || attach.as_ref().is_none_or(|(seat, ..)| *seat != owner) {
+                return Some(Err(11));
+            }
+            preferred
         } else if !crate::model::fake_ip(preferred) || occupied(preferred) {
             return Some(Err(9));
         } else {
@@ -927,6 +935,34 @@ mod tests {
     }
 
     #[test]
+    fn a_reserved_address_outside_the_local_pool_belongs_only_to_its_snapshot_seat() {
+        struct Quiet;
+        impl Socket for Quiet {
+            type Address = std::net::SocketAddr;
+            type Error = std::io::Error;
+            fn send(&mut self, _: Self::Address, bytes: &[u8]) -> Result<usize, Self::Error> { Ok(bytes.len()) }
+            fn receive(&mut self, _: &mut [u8; rusty_enet::MTU_MAX]) -> Result<Option<(Self::Address, rusty_enet::PacketReceived)>, Self::Error> { Ok(None) }
+        }
+        let mut server = Server::handed_over(Quiet, 24872, "Taker", RoomSeats::MAX, [10, 13, 0, 2]).unwrap();
+        let peer = PeerID(0);
+        let here = std::net::SocketAddr::from(([127, 0, 0, 1], 5000));
+        let address = [10, 13, 0, 3];
+        server.reserve(7, address);
+        let mut seats = Held { seats: vec![(7, here)], returning: vec![(7, address)], proved: vec![7], ..Held::default() };
+        let Access::Granted(table) = &mut server.access else { unreachable!() };
+        table.push(Attach { peer, seat: 7, challenge: [1; CHALLENGE] });
+        // Even a valid proof for another seat cannot appropriate a reservation.
+        let other = [192, 168, 1, 5];
+        server.reserve(8, other);
+        seats.returning[0].1 = other;
+        let wrong = crate::model::returning_join("Guest0", other.into());
+        assert_eq!(server.admit_from(peer, Some(&here), &wrong[1..], &mut seats), Some(Err(11)));
+        seats.returning[0].1 = address;
+        let join = crate::model::returning_join("Guest0", address.into());
+        assert_eq!(server.admit_from(peer, Some(&here), &join[1..], &mut seats), Some(Ok(address)));
+    }
+
+    #[test]
     fn a_member_of_a_room_that_was_handed_over_returns_to_its_own_address_only_once_it_proved_itself() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut server = Server::handed_over(sock, 24872, "Taker", RoomSeats::new(4).unwrap(), [192, 168, 1, 3]).unwrap();
@@ -965,7 +1001,7 @@ mod tests {
         assert_eq!(server.address(), [192, 168, 1, 3]);
         // A player that joins by the code meanwhile is given the first address that is
         // neither in use nor one a member that stayed has yet to return to.
-        for ip in [[192, 168, 1, 1], [192, 168, 1, 4], [192, 168, 1, 4]] { server.reserve(ip); }
+        for ip in [[192, 168, 1, 1], [192, 168, 1, 4], [192, 168, 1, 4]] { server.reserve(8, ip); }
         let third: std::net::SocketAddr = "192.0.2.9:4000".parse().unwrap();
         held.seats.push((9, third));
         let Access::Granted(attaching) = &mut server.access else { panic!("a room by code") };
