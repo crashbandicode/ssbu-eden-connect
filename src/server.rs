@@ -499,6 +499,12 @@ impl<S: Socket> Server<S> {
         message.extend_from_slice(frame);
         Some((target, message))
     }
+    /// Queues `message` on the reliable room channel for the member with this identity.
+    /// False when no such member is in the room or the message could not be queued.
+    pub fn send_member(&mut self, member: &[u8; MEMBER_ID], message: &[u8]) -> bool {
+        let Some(&(peer, _)) = self.identities.iter().find(|(_, held)| held == member) else { return false };
+        self.budget.packet(message).is_some_and(|packet| self.host.peer_mut(peer).send(0, &packet).is_ok())
+    }
     fn note(&mut self, note: RouteNote) {
         if self.delivery.noted < NOTES {
             self.delivery.noted += 1;
@@ -610,12 +616,20 @@ impl<S: Socket> Server<S> {
                             }
                         }
                         4 => {self.delivery.rejected+=1;}
-                        PAIR_MESSAGE => {
-                            let sent = self.relayed(id, body).is_some_and(|(to, message)| {
-                                self.budget.packet(&message).is_some_and(|packet| self.host.peer_mut(to).send(0, &packet).is_ok())
-                            });
-                            if !sent { self.delivery.rejected+=1; }
-                        }
+                        PAIR_MESSAGE => match self.relayed(id, body) {
+                            Some((to, message)) => {
+                                // The two members number their frames, and neither hands on
+                                // what comes after a gap. A frame this host cannot queue
+                                // would stop their link for good, with both still in the
+                                // room: the member it was for leaves instead and can join
+                                // again.
+                                if !self.budget.packet(&message).is_some_and(|packet| self.host.peer_mut(to).send(0, &packet).is_ok()) {
+                                    self.delivery.failures += 1;
+                                    self.host.peer_mut(to).disconnect_later(0);
+                                }
+                            }
+                            None => self.delivery.rejected += 1,
+                        },
                         5 | 6 if self.route(Some(id), packet.data()) == Some(true) => {
                                 let mut out = [0; 15 + 0x480];
                                 if let Some(w) =

@@ -8,11 +8,51 @@ pub enum State { Connecting, Admitting, Joined(Ipv4Addr), End(&'static str) }
 impl State {
     fn deadline(self) -> Self { match self { Self::Connecting => Self::End("unreachable"), Self::Admitting => Self::End("admission_timeout"), other => other } }
 }
-pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget, host: Host<S>, pub state: State, pub roster: model::Occupancy, /** The transport's code when the host disconnected this guest. */ pub end_code: Option<u32>, since: Instant, join: Option<Join> }
+pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget, host: Host<S>, pub state: State, pub roster: model::Occupancy, /** The transport's code when the host disconnected this guest. */ pub end_code: Option<u32>, since: Instant, join: Option<Join>, /** A room by code: this guest's links to the other guests. */ pub links: Option<Box<dyn Links>> }
 
 /// What answers a room by code's challenge: the proof for that challenge over the join
 /// request's covered bytes, or None when the guest holds no seat.
 pub type Prove = Box<dyn FnOnce(&[u8; model::CHALLENGE], &[u8]) -> Option<[u8; model::PROOF]>>;
+
+/// A guest's links to the other guests of a room by code. The host forwards what two guests
+/// send each other over their link without reading it, and a link that proved a route of
+/// its own carries their packets past the host. Room worker only, like the client that
+/// holds them. `send` queues one message for the host on the reliable room channel.
+pub trait Links {
+    /// A frame of the host's sealed control channel to this guest.
+    fn control(&mut self, frame: &[u8]);
+    /// What the host forwarded from another guest: that guest's identity and its frame.
+    /// The room packet the frame carried, if it carried one.
+    fn relayed(&mut self, body: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]>;
+    /// A room packet this guest sends. None when no link takes it; otherwise whether it
+    /// was sent.
+    fn route(&mut self, wire: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool>;
+    /// Once per worker pass, with this guest's room address.
+    fn service(&mut self, own: Ipv4Addr, send: &mut dyn FnMut(&[u8]) -> bool);
+    /// The next room packet that reached this guest straight from another on this pass.
+    fn direct(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]>;
+}
+
+/// Queues one message for the host on the reliable room channel.
+fn queue<S: Socket>(budget:&crate::reliable::Budget, peer:&mut rusty_enet::Peer<S>, message:&[u8]) -> bool {
+    budget.packet(message).is_some_and(|packet| peer.send(0,&packet).is_ok())
+}
+
+/// A room packet that reached this guest over a link. The room takes it as it takes one the
+/// host sent, and its answer goes to the host. False when the room is closing. The answer's
+/// buffer stays out of the caller's frame.
+#[inline(never)]
+fn hand_on<S: Socket>(budget:&crate::reliable::Budget, peer:&mut rusty_enet::Peer<S>, wire:&[u8], running:&dyn Fn()->bool, on_room:&mut dyn FnMut(&[u8],&mut [u8])->Option<usize>) -> Result<bool,&'static str> {
+    let mut response=[0u8;15+0x480];
+    let Some(n)=on_room(wire,&mut response) else {return Ok(true)};
+    if !running() {return Ok(false);}
+    let bytes=response.get(..n).ok_or("protocol_error")?;
+    let packet=budget.packet(bytes).ok_or("send_budget")?;
+    peer.send(0,&packet).map_err(|_| "send_failed")?;
+    #[cfg(target_os = "switch")]
+    crate::runtime::room_queued(bytes);
+    Ok(true)
+}
 
 /// The join request a guest still has to send.
 enum Join {
@@ -33,7 +73,7 @@ impl<S: Socket> Client<S> {
         let since=Instant::now();
         let mut host=Host::new(sock, HostSettings {peer_limit:1,channel_limit:1,time:Box::new(move || since.elapsed()),..Default::default()}).map_err(|_| "transport_init")?;
         host.connect(addr,1,0).map_err(|_| "transport_connect")?;
-        Ok(Self {profile:Default::default(),budget:Default::default(),host,state:State::Connecting,roster:model::Occupancy { members:0, capacity:u32::from(model::RoomSeats::MAX.get()) },end_code:None,since,join:Some(join)})
+        Ok(Self {profile:Default::default(),budget:Default::default(),host,state:State::Connecting,roster:model::Occupancy { members:0, capacity:u32::from(model::RoomSeats::MAX.get()) },end_code:None,since,join:Some(join),links:None})
     }
     pub fn tick(&mut self) { self.tick_control(|_,_|None); }
     /// The worker consumes payloads only after fake-IP assignment, on reliable room channel 0.
@@ -42,8 +82,14 @@ impl<S: Socket> Client<S> {
     }
     pub fn send_room(&mut self, wire:&[u8]) -> bool {
         if !matches!(self.state,State::Joined(_)) || !matches!(wire.first(),Some(5|6)){return false;}
+        if let Some(sent)=self.linked(wire) {return sent;}
         let Some(packet)=self.budget.packet(wire) else{return false;};
         self.host.peers_mut().next().is_some_and(|peer|peer.send(0,&packet).is_ok())
+    }
+    /// A packet for one other guest goes over this guest's link to it, when it has one.
+    fn linked(&mut self, wire:&[u8]) -> Option<bool> {
+        let (links,budget,peer)=(self.links.as_mut()?,&self.budget,self.host.peers_mut().next()?);
+        links.route(wire,&mut |message| queue(budget,peer,message))
     }
     pub fn tick_room(&mut self, running: impl Fn() -> bool, mut on_room:impl FnMut(&[u8], &mut [u8])->Option<usize>) {
         // A bounded batch leaves command consumption responsive even with busy room traffic.
@@ -80,6 +126,21 @@ impl<S: Socket> Client<S> {
                         crate::runtime::room_queued(bytes);
                     }
                 }
+                // A room by code: the host's sealed word to this guest, or another guest's
+                // sealed frame that the host forwarded. A guest without links passes it over.
+                Ok(Some(Event::Receive{channel_id:0,packet,peer})) if matches!(self.state,State::Joined(_)) && matches!(packet.data().first(),Some(&(model::CONTROL_MESSAGE|model::PAIR_MESSAGE))) => {
+                    let Some(links)=self.links.as_mut() else {continue};
+                    let (kind,body)=(packet.data()[0],&packet.data()[1..]);
+                    if kind==model::CONTROL_MESSAGE {links.control(body);continue;}
+                    let (budget,mut unsent)=(&self.budget,false);
+                    let carried=links.relayed(body,&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent});
+                    let handed=match carried {Some(wire) if !unsent=>hand_on(budget,peer,wire,&running,&mut on_room),_=>Ok(true)};
+                    match handed {
+                        _ if unsent=>{self.state=State::End("send_failed");break},
+                        Err(reason)=>{self.state=State::End(reason);break},
+                        Ok(false)=>break, Ok(true)=>(),
+                    }
+                }
                 Ok(Some(Event::Receive{channel_id:0,packet,..})) => match model::reply(packet.data()) {
                     Some(Reply::Roster(roster))=>self.roster=roster,
                     Some(Reply::Joined(ip)) if self.state==State::Admitting=>{self.state=State::Joined(ip);break;},
@@ -89,6 +150,17 @@ impl<S: Socket> Client<S> {
                 Ok(Some(Event::Disconnect{data,..}))=>{self.end_code=Some(data);self.state=State::End(if self.state==State::Connecting {"unreachable"}else{"disconnected"});break},
                 Err(_)=>{self.state=State::End("socket_error");break}, Ok(None)=>break, Ok(Some(_))=>(),
             }
+        }
+        // A room by code: the links' own turn, then the room packets that reached this guest
+        // straight from another.
+        if let (true,State::Joined(own),Some(links),Some(peer))=(running(),self.state,self.links.as_mut(),self.host.peers_mut().next()) {
+            let (budget,mut unsent,mut end)=(&self.budget,false,None);
+            links.service(own,&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent});
+            while end.is_none() && !unsent {
+                let Some(wire)=links.direct(&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent}) else {break};
+                match hand_on(budget,peer,wire,&running,&mut on_room) {Ok(true)=>(),Ok(false)=>break,Err(reason)=>end=Some(reason)}
+            }
+            if let Some(reason)=end.or(unsent.then_some("send_failed")) {self.state=State::End(reason);}
         }
         if self.since.elapsed()>=Duration::from_secs(5) {self.state=self.state.deadline();}
     }
