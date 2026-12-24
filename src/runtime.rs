@@ -276,6 +276,8 @@ impl Udp {
         // A hosted room by code: discovery shares the socket, and its datagrams go to the
         // adapter, whoever sent them.
         if self.4.discovery(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
+        // A guest of a room by code: the datagrams of its links to other guests are theirs.
+        if self.4.pair(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
         // A room by code: only a peer that proved the code reaches the transport, its first
         // CONNECT included. Anything else on the socket is passed over, not waited behind.
         if !self.4.passes(from) {
@@ -556,11 +558,17 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
             // is the only reader, and it hears only that host.
             let (socket, visit) = (search.socket(), search.visit());
             *attempt = None;
-            let p2p::Connected { peer, seat } = *done;
+            let p2p::Connected { peer, mut seat } = *done;
+            // The host's sealed channel to this guest, for the links to the other guests.
+            let (control, linked) = (seat.take_member_control(), socket.clone());
             match session {
                 Some(_) => (),
                 None => match Client::by_code(Udp(socket, visit, None, None, p2p::Gate::host(peer), Default::default()), peer, nick, Box::new(move |challenge, join| seat.attach_proof(challenge, join))) {
-                    Ok(mut guest) => { guest.profile = Profile::Eden; *session = Some(Session::Guest(guest, peer)); }
+                    Ok(mut guest) => {
+                        guest.profile = Profile::Eden;
+                        if let Some(control) = control { guest.links = Some(p2p::links(control, linked, visit, &mut guest.socket_mut().4)); }
+                        *session = Some(Session::Guest(guest, peer));
+                    }
                     Err(reason) => {
                         crate::p2p::state::P2P.ended(crate::p2p::state::End::Socket);
                         room_error(reason); local_scene::clear(); socket_error_summary();
@@ -857,7 +865,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     // The seats of a room by code are its search's; any other room has none.
                     let mut none = ();
                     let seats: &mut dyn crate::server::Seats<SocketAddrV4> = match attempt.as_deref_mut() { Some(search) => search, None => &mut none };
-                    server.tick(normal_io, receive, game::lost, seats)
+                    let served = server.tick(normal_io, receive, game::lost, seats);
+                    // A room by code tells its members about each other when they changed.
+                    if let Some(search) = attempt.as_deref_mut() { search.announce(&mut |member, message| server.send_member(member, message)); }
+                    served
                 } {
                     let permitted = local_scene::MODE.permits(Some(server.socket_mut().1));
                     if crate::closing::host_visit_ended(&error, permitted, CONTROL_FAILED.load(Relaxed)) {

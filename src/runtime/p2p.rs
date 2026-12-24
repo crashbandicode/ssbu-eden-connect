@@ -33,6 +33,9 @@ use std::{
     sync::{atomic::{AtomicU32, Ordering::Relaxed}, Arc},
 };
 use crate::helper::{Helper, Poll, Runner};
+use crate::model::MEMBER_ID;
+use crate::p2p::pairs::{Announced, Hub, Inbox, Pairs, Path, PAIR_FRAME};
+use eden_mainline_adapter::secure::member_control::MemberControl;
 
 /// What the room transport lets through on this socket.
 pub(super) enum Gate {
@@ -41,8 +44,9 @@ pub(super) enum Gate {
     /// A hosted room by code whose adapter is not built yet: nothing is read.
     Rendezvous,
     /// A guest of a room by code: only the host it proved the code to reaches the room
-    /// transport, from the address it proved the code from.
-    Members(Admitted),
+    /// transport, from the address it proved the code from. The datagrams of this guest's
+    /// links to other guests are left for the links.
+    Members(Admitted, Option<Inbox>),
     /// The host of a room by code. Every other member reaches the room transport from the
     /// address it proved the code from. Discovery traffic goes to the adapter's ingress
     /// queue, except while admission is paused: then it is dropped unread.
@@ -54,13 +58,13 @@ impl Gate {
     pub(super) fn host(peer: SocketAddrV4) -> Self {
         let mut admitted = Admitted::default();
         admitted.admit(peer);
-        Self::Members(admitted)
+        Self::Members(admitted, None)
     }
 
     /// The peers that proved the code.
     pub(super) fn members(&mut self) -> Option<&mut Admitted> {
         match self {
-            Self::Members(members) | Self::Hub { members, .. } => Some(members),
+            Self::Members(members, _) | Self::Hub { members, .. } => Some(members),
             Self::Open | Self::Rendezvous => None,
         }
     }
@@ -75,7 +79,7 @@ impl Gate {
         match self {
             Self::Open => true,
             Self::Rendezvous => false,
-            Self::Members(members) | Self::Hub { members, .. } => members.passes(from),
+            Self::Members(members, _) | Self::Hub { members, .. } => members.passes(from),
         }
     }
 
@@ -90,9 +94,100 @@ impl Gate {
         }
     }
 
+    /// A guest's links take the pair datagrams of this socket from here on.
+    pub(super) fn link(&mut self, inbox: Inbox) {
+        if let Self::Members(_, links) = self { *links = Some(inbox); }
+    }
+
+    /// Whether `datagram` is one of a guest's pairs and was left for its links. Another
+    /// guest sends these from an address that never proved the code to this guest; the
+    /// links check each one against its pair's own key, and no room transport datagram
+    /// starts like one.
+    pub(super) fn pair(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
+        matches!(self, Self::Members(_, Some(inbox)) if inbox.offer(from, datagram))
+    }
+
     /// Admission paused or resumed.
     pub(super) fn pause(&mut self, now: bool) {
         if let Self::Hub { paused, .. } = self { *paused = now; }
+    }
+}
+
+/// A guest's links to the other guests, with the room socket their own datagrams go out on.
+struct GuestLinks {
+    pairs: Pairs,
+    socket: Arc<BoundUdp>,
+    visit: NonZeroU64,
+    /// One forwarded frame at a time, in the host's envelope.
+    message: Vec<u8>,
+    /// The link counts last logged.
+    shown: (usize, usize),
+}
+
+/// The links of a guest that the host gave a control channel, on the guest's room socket.
+pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate) -> Box<dyn crate::client::Links> {
+    let pairs = Pairs::new(control);
+    gate.link(pairs.inbox());
+    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0) })
+}
+
+impl GuestLinks {
+    /// Where a link's frame goes: to the host in its envelope for the other guest, or
+    /// straight to that guest's proved address.
+    fn carry<'a>(socket: &'a BoundUdp, visit: NonZeroU64, message: &'a mut Vec<u8>, send: &'a mut dyn FnMut(&[u8]) -> bool) -> impl FnMut(Path<'_>, &[u8]) -> bool + 'a {
+        move |path, frame| match path {
+            Path::Hub(member) => {
+                message.clear();
+                message.push(crate::model::PAIR_MESSAGE);
+                message.extend_from_slice(member);
+                message.extend_from_slice(frame);
+                send(&message[..])
+            }
+            Path::Direct(to) => normal_io() && local_scene::MODE.permits(Some(visit)) && socket.write_unlogged(to, frame).is_ok_and(|n| n == frame.len()),
+        }
+    }
+
+    /// The link counts, logged when they change. No identity and no address.
+    fn note(&mut self) {
+        let now = self.pairs.links();
+        if now != self.shown {
+            self.shown = now;
+            event(&format!("p2p links={} direct={}", now.0, now.1));
+        }
+    }
+}
+
+impl crate::client::Links for GuestLinks {
+    fn control(&mut self, frame: &[u8]) {
+        self.pairs.control(frame, now_ms(), &mut || {
+            let mut challenge = [0; 16];
+            entropy(&mut challenge).ok().map(|()| challenge)
+        });
+        self.note();
+    }
+
+    fn relayed(&mut self, body: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> {
+        let Self { pairs, socket, visit, message, .. } = self;
+        let mut carry = Self::carry(socket, *visit, message, send);
+        pairs.relayed(body, &mut carry)
+    }
+
+    fn route(&mut self, wire: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> {
+        let Self { pairs, socket, visit, message, .. } = self;
+        let mut carry = Self::carry(socket, *visit, message, send);
+        pairs.route(wire, &mut carry)
+    }
+
+    fn service(&mut self, own: Ipv4Addr, send: &mut dyn FnMut(&[u8]) -> bool) {
+        let Self { pairs, socket, visit, message, .. } = self;
+        pairs.tick(own, now_ms(), &mut Self::carry(socket, *visit, message, send));
+        self.note();
+    }
+
+    fn direct(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> {
+        let Self { pairs, socket, visit, message, .. } = self;
+        let mut carry = Self::carry(socket, *visit, message, send);
+        pairs.direct(now_ms(), &mut carry)
     }
 }
 
@@ -314,6 +409,8 @@ pub(super) struct Attempt {
     reopen: bool,
     /// Admission expired or closed while guests hold seats: the room goes on without a code.
     closed: bool,
+    /// What a host tells its guests about each other.
+    hub: Hub,
 }
 
 /// The counts as the tail of a log line.
@@ -348,7 +445,7 @@ impl Attempt {
             visit, socket: Arc::new(socket), host, typed: code, lan: subnet().filter(|_| broadcast), port, room: None,
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
-            ingress: None, gated: false, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, reopen: false, closed: false,
+            ingress: None, gated: false, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub: Hub::new(),
         }))
     }
 
@@ -388,6 +485,16 @@ impl Attempt {
 
     /// Admission is paused.
     pub(super) fn paused(&self) -> bool { self.paused.is_some() }
+
+    /// After the room server's turn: when the members of a hosted room changed, each is
+    /// told who is in the room, and every two guests that have no link yet are introduced.
+    /// `send` queues one message for one member on the reliable room channel.
+    pub(super) fn announce(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], &[u8]) -> bool) {
+        let done = self.hub.announce(&mut |bytes| entropy(bytes).is_ok(), send);
+        if done != Announced::default() {
+            event(&format!("p2p roster members={} introduced={} unsent={}", done.rosters, done.introductions, done.failed));
+        }
+    }
 
     /// The host asked for a fresh code while guests are inside. It takes effect once the
     /// room's admission has expired; the room, its members and its socket stay as they are.
@@ -761,13 +868,23 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
     }
 
     fn attached(&mut self, seat: u64) -> bool {
-        match (SeatId::from_raw(seat), self.room.as_mut()) {
+        let attached = match (SeatId::from_raw(seat), self.room.as_mut()) {
             (Some(seat), Some(room)) => room.attached(seat, now_ms()),
             _ => false,
-        }
+        };
+        if attached { self.hub.committed(seat); }
+        attached
+    }
+
+    fn member(&mut self, seat: u64) -> Option<[u8; MEMBER_ID]> {
+        let id = SeatId::from_raw(seat)?;
+        let address = self.held.iter().flatten().find(|(held, _)| *held == id)?.1;
+        let control = self.room.as_mut()?.take_seat_control(id, now_ms())?;
+        self.hub.seated(seat, address, control)
     }
 
     fn release(&mut self, seat: u64) {
+        self.hub.released(seat);
         let Some(seat) = SeatId::from_raw(seat) else { return };
         if let Some(room) = self.room.as_mut() { room.release(seat); }
         for slot in &mut self.held {
