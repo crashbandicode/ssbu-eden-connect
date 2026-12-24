@@ -295,6 +295,11 @@ impl NativeExit {
     /// While it waits, the room that is being left takes no new native room: a Create or a
     /// Connect ends at once as one that did not connect.
     pub fn held(&self)->bool { self.1 }
+    /// Native actions drain before the worker decides whether to start a hand-over.
+    /// Include the first qualifying list frame. Never carry a hold into another room.
+    pub fn blocks_start(&self, epoch:u64, list_tick:u64, creator_with_guest:bool)->bool {
+        self.0.is_some_and(|(id,at)| id == epoch && (self.held() || creator_with_guest && list_tick > at))
+    }
     /// `admitted`: a room is open and has been admitted, so `epoch` is its own.
     pub fn should_leave(&mut self,admitted:bool,epoch:u64,list_tick:u64,official:bool)->bool {
         if !admitted { self.0=None; return false; }
@@ -352,7 +357,25 @@ mod native_exit_tests {
         exit.observe(7,12,Connected,20);
         assert!(!exit.should_leave(true,7,20,false));
         assert!(exit.should_leave(true,7,21,false));
-    }    #[test]
+    }
+    #[test]
+    fn a_new_native_room_cannot_inherit_a_creators_old_exit() {
+        let mut exit=NativeExit::default();
+        exit.observe(5,26,Created,10);
+        assert!(!exit.blocks_start(5,10,true));
+        // Even before the worker has called hold, the first list frame commits the exit.
+        assert!(exit.blocks_start(5,11,true));
+        assert!(!exit.blocks_start(5,11,false));
+        exit.hold(true);
+        assert!(exit.blocks_start(5,10,false));
+        assert!(!exit.blocks_start(6,11,true));
+        // A new native room accepted before the list replaces the old marker.
+        exit.hold(false);
+        exit.clear();
+        assert!(!exit.left(true,5,11,false));
+        assert!(!exit.blocks_start(5,11,true));
+    }
+    #[test]
     fn a_room_that_ended_before_the_next_list_frame_leaves_no_exit_for_the_next_room() {
         for (i,state) in [(12,Connected),(9,Connected),(1,Connected),(23,Created),(26,Created),(1,Created)] {
             // The native room was left in room 5 at frame 4; the room itself ended before

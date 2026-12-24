@@ -269,6 +269,15 @@ impl Udp {
     /// The socket of a creator's room that left Local Wireless while its hand-over runs,
     /// within that hand-over's time: `handover::RETIRING_TRAFFIC`.
     fn retiring(&self) -> bool { normal_io() && self.4.retiring(mode_provider::now_ms()) }
+    // ENet can retransmit a room packet queued before the scene ended.
+    #[inline(never)]
+    fn send_retiring(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
+        if !self.retiring() { return Err(io::ErrorKind::NotConnected.into()); }
+        if !self.4.passes(to) { return Ok(0); }
+        let mut wire = [0; MTU_MAX];
+        let Some(n) = crate::closing::migration(bytes, &mut wire) else { return Ok(0) };
+        self.write(to, &wire[..n])
+    }
     /// One datagram of the room socket: for the room transport, or already dealt with here.
     fn receive_one(&mut self, buf: &mut [u8; MTU_MAX]) -> io::Result<Option<SocketRead<(SocketAddrV4, PacketReceived)>>> {
         let mut wire = [0u8; MTU_MAX + 1];
@@ -303,14 +312,13 @@ impl Socket for Udp {
     type Address = SocketAddrV4;
     type Error = io::Error;
     fn send(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
+        if matches!(self.4, p2p::Gate::Retiring { .. }) { return self.send_retiring(to, bytes); }
         let mut terminal=[0;12];
         let bytes=if let Some(closing)=&mut self.2 {
             if !local_scene::MODE.permits(Some(self.1)) && !local_scene::closing_window(self.1) {return Err(io::ErrorKind::NotConnected.into());}
             let Some(n)=closing.terminal(to,bytes,&mut terminal) else {return Ok(0);};
             &terminal[..n]
         } else if normal_io() && local_scene::MODE.permits(Some(self.1)) { bytes }
-        // A retiring room sends to the members it had, each at its own address.
-        else if self.retiring() && self.4.passes(to) { bytes }
         else { return Err(io::ErrorKind::NotConnected.into()); };
         self.write(to,bytes)
     }
@@ -639,7 +647,7 @@ struct Retired {
 /// runs: the room is taken out of the session and kept for that hand-over alone. False for
 /// every other room, which ends as it always did.
 #[inline(never)]
-fn retire(retired: &mut Option<Box<Retired>>, session: &mut Option<Session>, attempt: &mut Option<Box<p2p::Attempt>>) -> bool {
+fn retire(retired: &mut Option<Box<Retired>>, last: u64, session: &mut Option<Session>, attempt: &mut Option<Box<p2p::Attempt>>) -> bool {
     let (state, began) = match (&*session, attempt.as_deref()) {
         (Some(Session::Host(..)), Some(search)) => search.handing(),
         _ => return false,
@@ -647,13 +655,15 @@ fn retire(retired: &mut Option<Box<Retired>>, session: &mut Option<Session>, att
     if !crate::p2p::handover::retires(state) || !normal_io() { return false; }
     let Some(Session::Host(mut server, _)) = session.take() else { return false };
     let Some(search) = attempt.take() else { return false };
+    // A completed handshake alone can put an attaching address in the socket gate.
+    keep_joined(&mut server);
     server.retire();
     server.socket_mut().4.retire(began);
     // For this console the room by code is over: a new one starts from nothing.
     crate::p2p::state::P2P.ended(crate::p2p::state::End::None);
     let now = mode_provider::now_ms();
     event(&format!("p2p handover retiring=1 members={} ms={}", server.member_count().saturating_sub(1), now.saturating_sub(began)));
-    *retired = Some(Box::new(Retired { server, search, last: now }));
+    *retired = Some(Box::new(Retired { server, search, last }));
     true
 }
 
@@ -674,7 +684,10 @@ fn retired_turn(retired: &mut Option<Box<Retired>>, superseded: bool, routing: &
         if server.tick(normal_io, |_: &[u8], _: &mut [u8]| None, |_| (), seats).is_err() {
             end = Some("socket");
         } else {
-            search.transfer(&mut |member, message| server.send_member(member, message));
+            keep_joined(server);
+            let state = search.transfer(&mut |member, message| server.send_member(member, message));
+            // Do not keep the old transport for another turn after completion.
+            end = crate::p2p::handover::retiring(state, began, now, mode_provider::now_ms(), false, normal_io()).err();
         }
     }
     if let Some(why) = end {
@@ -995,15 +1008,18 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut rating_seen = 0u64;
     let mut report_at=Instant::now();
     let mut idle_report=None;
+    let mut previous_pass = mode_provider::now_ms();
     let mut mode_provider=mode_provider::Provider::default();
     loop {
         mode_provider.service();
+        // Include a suspend across the transition from the live to the retired room.
+        let last = std::mem::replace(&mut previous_pass, mode_provider::now_ms());
         // As the last pass left them: a room that ended there writes its routing snapshot now.
         routing_end(&mut routing, session.is_some() || attempt.is_some() || retired.is_some());
         if session.is_some() && !local_scene::active() {
             crate::p2p::cancel::CANCEL.disarm();
             // A creator's room whose hand-over runs is kept for it; every other room ends.
-            if !retire(&mut retired, &mut session, &mut attempt) {
+            if !retire(&mut retired, last, &mut session, &mut attempt) {
                 end_attempt(&mut attempt, &mut session, &mut routing);
                 session.take().unwrap().end_visit();
                 socket_error_summary();

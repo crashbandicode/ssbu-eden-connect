@@ -1,6 +1,6 @@
-//! Only an ENet disconnect or Eden's one-byte IdCloseRoom may cross the
-//! transport during scene retirement. ENet may batch that command with older
-//! work. Walk command lengths without inspecting a game packet's contents.
+//! During ordinary scene retirement, send only ENet disconnect or Eden's
+//! one-byte IdCloseRoom. The separate hand-over window allows migration
+//! control and transport ACKs. ENet can batch either with older work.
 use std::net::SocketAddrV4;
 
 // Horizon system counter runs at 19.2 MHz. Allow 50 ms of the one-second
@@ -123,6 +123,30 @@ fn command_len(bytes: &[u8]) -> Option<usize> {
     (n <= bytes.len()).then_some(n)
 }
 
+/// Retirement does not empty ENet's reliable queues. A retry or a single batch can
+/// contain old room data alongside a migration message. Keep only real ACKs and
+/// coordinator EDMI snapshot, voter-roster and authority frames on channel zero.
+/// All three fit unfragmented even at the minimum negotiated MTU. Never invent
+/// an ACK or renumber a command to bypass a gap in the remote receive queue.
+pub fn migration(packet: &[u8], out: &mut [u8]) -> Option<usize> {
+    let mut used = header_len(packet)?;
+    out.get_mut(..used)?.copy_from_slice(packet.get(..used)?);
+    let mut commands = &packet[used..];
+    let header = used;
+    while !commands.is_empty() {
+        let (one, rest) = commands.split_at_checked(command_len(commands)?)?;
+        commands = rest;
+        let keep = one[0] == 1 || (one[0] == 0x86 && one[1] == 0
+            && one.len() >= 6 + 1 + 32 && one[6] == crate::model::CONTROL_MESSAGE
+            && &one[7..12] == b"EDMI\x01" && matches!(one[12], 3 | 6 | 7) && one[13..15] == [0, 0]);
+        if keep {
+            out.get_mut(used..used + one.len())?.copy_from_slice(one);
+            used += one.len();
+        }
+    }
+    (used > header).then_some(used)
+}
+
 impl Closing {
     pub fn new(role: Role, addresses: impl IntoIterator<Item=SocketAddrV4>) -> Self {
         let mut peers = [Peer::default(); 7];
@@ -185,6 +209,48 @@ pub fn drain<T,R>(mut socket: T, mut should_service: impl FnMut(&mut T)->bool,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retiring_rechecks_mixed_batches_and_old_retransmissions_at_the_socket() {
+        use crate::model::{CONTROL_MESSAGE, PAIR_MESSAGE};
+        fn reliable(data: &[u8]) -> Vec<u8> {
+            let mut command = vec![0x86, 0, 0, 7];
+            command.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            command.extend_from_slice(data);
+            command
+        }
+        fn sealed(kind: u8) -> Vec<u8> {
+            let mut data = vec![CONTROL_MESSAGE];
+            data.extend_from_slice(b"EDMI\x01");
+            data.push(kind);
+            data.resize(34, 0);
+            reliable(&data)
+        }
+        let head = [0x80, 2, 0, 1];
+        let ack = [1, 0, 0, 7, 0, 7, 0, 1];
+        let mut out = [0; 512];
+        let mut batch = head.to_vec();
+        for old in [reliable(&[5]), reliable(&[6]), reliable(&[PAIR_MESSAGE]), reliable(&[2]), sealed(1), sealed(2), sealed(4), sealed(5), vec![0x85, 255, 0, 1]] {
+            batch.extend_from_slice(&old);
+            assert!(migration(&batch, &mut out).is_none());
+        }
+        let mut expected = head.to_vec();
+        batch.extend_from_slice(&ack);
+        expected.extend_from_slice(&ack);
+        for kind in [3, 6, 7] {
+            batch.extend_from_slice(&sealed(kind));
+            expected.extend_from_slice(&sealed(kind));
+            batch.extend_from_slice(&reliable(&[6]));
+        }
+        let n = migration(&batch, &mut out).unwrap();
+        assert_eq!(&out[..n], &expected);
+        assert!(migration(&batch, &mut out[..8]).is_none());
+        batch.pop();
+        assert!(migration(&batch, &mut out).is_none());
+        assert_eq!(migration(&[&[0, 2][..], &ack].concat(), &mut out), Some(10));
+        // The largest reliable authority message even fits ENet's minimum MTU unfragmented.
+        const { assert!(1 + crate::p2p::authority::MESSAGE_MAX + eden_mainline_adapter::secure::member_control::CONTROL_OVERHEAD <= 576 - 28); }
+    }
 
     #[test]
     fn release_window_ends_at_the_deadline_or_before_the_next_scene() {

@@ -62,7 +62,7 @@ pub(crate) fn exit(left: bool, guests: bool, waiting: bool, state: Option<Handov
 pub const RETIRING_TRAFFIC: bool = true;
 
 /// Whether the socket of a retiring room whose hand-over began at `began` may be used at `now`.
-pub fn window(began: u64, now: u64) -> bool { RETIRING_TRAFFIC && now.saturating_sub(began) <= HAND_OVER_MS }
+pub fn window(began: u64, now: u64) -> bool { RETIRING_TRAFFIC && now >= began && now - began <= HAND_OVER_MS }
 
 /// Two passes of a retiring room further apart than this: the console slept between them.
 const RETIRING_GAP_MS: u64 = 2_000;
@@ -76,7 +76,7 @@ pub(crate) fn retires(state: Option<Handover>) -> bool { RETIRING_TRAFFIC && sta
 pub(crate) fn retiring(state: Option<Handover>, began: u64, last: u64, now: u64, superseded: bool, io: bool) -> Result<(), &'static str> {
     if superseded { return Err("new_room"); }
     if !io { return Err("io"); }
-    if now.saturating_sub(last) > RETIRING_GAP_MS { return Err("sleep"); }
+    if now < last || now < began || now - last > RETIRING_GAP_MS { return Err("sleep"); }
     match state {
         Some(Handover::Done) => Err("done"),
         Some(Handover::Running) if now.saturating_sub(began) <= HAND_OVER_MS => Ok(()),
@@ -331,6 +331,7 @@ mod tests {
         assert_eq!(retiring(Some(Running), 1_000, 5_000, 5_010, true, true), Err("new_room"));
         assert_eq!(retiring(Some(Done), 1_000, 5_000, 5_010, true, false), Err("new_room"));
         assert_eq!(retiring(Some(Running), 1_000, 5_000, 5_010, false, false), Err("io"));
+        assert_eq!(retiring(Some(Running), 1_000, 5_000, 4_999, false, true), Err("sleep"));
         assert_eq!(retiring(Some(Running), 1_000, 5_000, 5_000 + RETIRING_GAP_MS, false, true), Ok(()));
         assert_eq!(retiring(Some(Running), 1_000, 5_000, 5_001 + RETIRING_GAP_MS, false, true), Err("sleep"));
     }
