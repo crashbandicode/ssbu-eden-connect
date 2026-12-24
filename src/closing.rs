@@ -128,6 +128,28 @@ fn command_len(bytes: &[u8]) -> Option<usize> {
 /// coordinator EDMI snapshot, voter-roster and authority frames on channel zero.
 /// All three fit unfragmented even at the minimum negotiated MTU. Never invent
 /// an ACK or renumber a command to bypass a gap in the remote receive queue.
+/// One ENet command the retiring window sends: an ACK, the host's own PING (channel
+/// 0xFF, no data), or a reliable channel-zero coordinator EDMI snapshot, voter-roster or
+/// authority frame. An unacknowledged PING would end the member at ENet's timeout.
+fn kept(one: &[u8]) -> bool {
+    one[0] == 1 || (one[0] == 0x85 && one[1] == 0xFF && one.len() == 4)
+        || (one[0] == 0x86 && one[1] == 0
+            && one.len() >= 6 + 1 + 32 && one[6] == crate::model::CONTROL_MESSAGE
+            && &one[7..12] == b"EDMI\x01" && matches!(one[12], 3 | 6 | 7) && one[13..15] == [0, 0])
+}
+
+/// The reliable commands of `packet` that `migration` leaves out. Each is never
+/// acknowledged, and one on channel zero leaves the member a sequence gap.
+pub fn dropped(packet: &[u8]) -> u32 {
+    let Some(mut commands) = header_len(packet).and_then(|used| packet.get(used..)) else { return 0 };
+    let mut count = 0;
+    while let Some((one, rest)) = command_len(commands).and_then(|n| commands.split_at_checked(n)) {
+        if one.is_empty() { break; }
+        commands = rest;
+        count += u32::from(one[0] & 0x80 != 0 && !kept(one));
+    }
+    count
+}
 pub fn migration(packet: &[u8], out: &mut [u8]) -> Option<usize> {
     let mut used = header_len(packet)?;
     out.get_mut(..used)?.copy_from_slice(packet.get(..used)?);
@@ -136,10 +158,7 @@ pub fn migration(packet: &[u8], out: &mut [u8]) -> Option<usize> {
     while !commands.is_empty() {
         let (one, rest) = commands.split_at_checked(command_len(commands)?)?;
         commands = rest;
-        let keep = one[0] == 1 || (one[0] == 0x86 && one[1] == 0
-            && one.len() >= 6 + 1 + 32 && one[6] == crate::model::CONTROL_MESSAGE
-            && &one[7..12] == b"EDMI\x01" && matches!(one[12], 3 | 6 | 7) && one[13..15] == [0, 0]);
-        if keep {
+        if kept(one) {
             out.get_mut(used..used + one.len())?.copy_from_slice(one);
             used += one.len();
         }
@@ -230,7 +249,7 @@ mod tests {
         let ack = [1, 0, 0, 7, 0, 7, 0, 1];
         let mut out = [0; 512];
         let mut batch = head.to_vec();
-        for old in [reliable(&[5]), reliable(&[6]), reliable(&[PAIR_MESSAGE]), reliable(&[2]), sealed(1), sealed(2), sealed(4), sealed(5), vec![0x85, 255, 0, 1]] {
+        for old in [reliable(&[5]), reliable(&[6]), reliable(&[PAIR_MESSAGE]), reliable(&[2]), sealed(1), sealed(2), sealed(4), sealed(5), vec![0x85, 0, 0, 1], vec![0x05, 255, 0, 1]] {
             batch.extend_from_slice(&old);
             assert!(migration(&batch, &mut out).is_none());
         }
@@ -252,6 +271,44 @@ mod tests {
         const { assert!(1 + crate::p2p::authority::MESSAGE_MAX + eden_mainline_adapter::secure::member_control::CONTROL_OVERHEAD <= 576 - 28); }
     }
 
+    #[test]
+    fn the_retiring_hosts_own_ping_passes_like_an_acknowledgement() {
+        let head = [0x80, 2, 0, 1];
+        let ping = [0x85, 0xFF, 0, 9];
+        let mut out = [0; 64];
+        let packet = [&head[..], &ping].concat();
+        assert_eq!(migration(&packet, &mut out), Some(8));
+        assert_eq!(&out[..8], &packet[..]);
+        assert_eq!(dropped(&packet), 0);
+        // Only on its own channel: a reliable ping-sized command on channel zero stays out.
+        assert!(migration(&[&head[..], &[0x85, 0, 0, 9]].concat(), &mut out).is_none());
+    }
+
+    #[test]
+    fn the_reliable_commands_left_out_are_counted_and_acknowledgements_are_not() {
+        use crate::model::CONTROL_MESSAGE;
+        fn reliable(data: &[u8]) -> Vec<u8> {
+            let mut command = vec![0x86, 0, 0, 7];
+            command.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            command.extend_from_slice(data);
+            command
+        }
+        let mut control = vec![CONTROL_MESSAGE];
+        control.extend_from_slice(b"EDMI\x01");
+        control.push(7);
+        control.resize(34, 0);
+        let mut batch = vec![0x80, 2, 0, 1];
+        // An ACK, two old room packets, a kept authority frame, an unreliable send, a ping.
+        batch.extend_from_slice(&[1, 0, 0, 7, 0, 7, 0, 1]);
+        batch.extend_from_slice(&reliable(&[5]));
+        batch.extend_from_slice(&reliable(&[6, 1, 2]));
+        batch.extend_from_slice(&reliable(&control));
+        batch.extend_from_slice(&[0x07, 0, 0, 3, 0, 1, 0, 1, 9]);
+        batch.extend_from_slice(&[0x85, 0xFF, 0, 9]);
+        assert_eq!(dropped(&batch), 2);
+        assert_eq!(dropped(&batch[..4]), 0);
+        assert_eq!(dropped(&[]), 0);
+    }
     #[test]
     fn release_window_ends_at_the_deadline_or_before_the_next_scene() {
         let release=9_000;

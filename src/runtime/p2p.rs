@@ -56,7 +56,8 @@ pub(super) enum Gate {
     /// The host of a room by code that left Local Wireless while it hands the room over,
     /// since `began`: only the members it had, each from and to its own address, and only
     /// while the hand-over's time lasts. No discovery: nobody is admitted.
-    Retiring { members: Admitted, began: u64 },
+    /// `dropped`: reliable ENet commands the final-write filter left out.
+    Retiring { members: Admitted, began: u64, dropped: u64 },
 }
 
 impl Gate {
@@ -92,9 +93,18 @@ impl Gate {
     /// The host left Local Wireless while it hands the room over, which began at `began`.
     pub(super) fn retire(&mut self, began: u64) {
         if let Self::Members(members, _) | Self::Hub { members, .. } = self {
-            *self = Self::Retiring { members: std::mem::take(members), began };
+            *self = Self::Retiring { members: std::mem::take(members), began, dropped: 0 };
         }
     }
+
+    /// A retiring room's final writes left out 
+ more reliable commands.
+    pub(super) fn dropped(&mut self, n: u32) {
+        if let Self::Retiring { dropped, .. } = self { *dropped = dropped.saturating_add(u64::from(n)); }
+    }
+
+    /// The reliable commands a retiring room's final writes left out so far.
+    pub(super) fn left_out(&self) -> u64 { if let Self::Retiring { dropped, .. } = self { *dropped } else { 0 } }
 
     /// Whether this is a retiring room's socket that may still be used at `now`.
     pub(super) fn retiring(&self, now: u64) -> bool {

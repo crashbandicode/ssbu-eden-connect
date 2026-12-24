@@ -271,9 +271,10 @@ impl Udp {
     fn retiring(&self) -> bool { normal_io() && self.4.retiring(mode_provider::now_ms()) }
     // ENet can retransmit a room packet queued before the scene ended.
     #[inline(never)]
-    fn send_retiring(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
+    fn send_retiring(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> {
         if !self.retiring() { return Err(io::ErrorKind::NotConnected.into()); }
         if !self.4.passes(to) { return Ok(0); }
+        self.4.dropped(crate::closing::dropped(bytes));
         let mut wire = [0; MTU_MAX];
         let Some(n) = crate::closing::migration(bytes, &mut wire) else { return Ok(0) };
         self.write(to, &wire[..n])
@@ -693,8 +694,8 @@ fn retired_turn(retired: &mut Option<Box<Retired>>, superseded: bool, routing: &
     if let Some(why) = end {
         // Frames between two members are not forwarded by a retiring host: a hand-over
         // that needed one did not finish, and the count says so.
-        let unforwarded = retired.take().map_or(0, |mut room| { room.search.release(routing); room.server.unforwarded() });
-        event(&format!("p2p handover retired={why} member_frames_unforwarded={unforwarded} ms={}", now.saturating_sub(began)));
+        let (unforwarded, left_out) = retired.take().map_or((0, 0), |mut room| { room.search.release(routing); (room.server.unforwarded(), room.server.socket_mut().4.left_out()) });
+        event(&format!("p2p handover retired={why} member_frames_unforwarded={unforwarded} reliable_left_out={left_out} ms={}", now.saturating_sub(began)));
     }
 }
 
