@@ -151,6 +151,12 @@ impl GuestLinks {
                 message.extend_from_slice(frame);
                 send(&message[..])
             }
+            LinkPath::Host => {
+                message.clear();
+                message.push(crate::model::CONTROL_MESSAGE);
+                message.extend_from_slice(frame);
+                send(&message[..])
+            }
             LinkPath::Direct(to) => normal_io() && local_scene::MODE.permits(Some(visit)) && socket.write_unlogged(to, frame).is_ok_and(|n| n == frame.len()),
         }
     }
@@ -166,11 +172,10 @@ impl GuestLinks {
 }
 
 impl crate::client::Links for GuestLinks {
-    fn control(&mut self, own: Ipv4Addr, frame: &[u8]) -> Result<(), &'static str> {
-        let done = self.pairs.control(frame, own, now_ms(), &mut || {
-            let mut challenge = [0; 16];
-            entropy(&mut challenge).ok().map(|()| challenge)
-        });
+    fn control(&mut self, own: Ipv4Addr, frame: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
+        let Self { pairs, socket, visit, message, .. } = self;
+        let mut carry = Self::carry(socket, *visit, message, send);
+        let done = pairs.control(frame, own, now_ms(), &mut |bytes| entropy(bytes).is_ok(), &mut carry);
         self.note();
         done
     }
@@ -916,6 +921,10 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
             self.hub.seated(seat, address, room.into(), control)
         });
         member.map_or(crate::server::Sealed::Lost, crate::server::Sealed::Member)
+    }
+
+    fn heard(&mut self, member: &[u8; MEMBER_ID], frame: &[u8]) {
+        self.hub.heard(member, frame);
     }
 
     fn release(&mut self, seat: u64) {

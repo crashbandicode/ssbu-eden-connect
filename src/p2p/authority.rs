@@ -46,6 +46,9 @@ impl Elector {
         Some(Box::new(Self { voter, cohort: None, asked: None }))
     }
 
+    /// The key itself, for the adapter's sealed registration with the host.
+    pub(crate) fn voter(&self) -> &Voter { &self.voter }
+
     /// What the other members know this one's vote by.
     pub(crate) fn identity(&self) -> VoterIdentity { self.voter.identity() }
 

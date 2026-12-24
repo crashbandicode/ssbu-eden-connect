@@ -7,7 +7,7 @@ use rusty_enet::{Event, Host, HostSettings, PeerID, Socket};
 use std::time::{Duration, Instant};
 
 pub const HOST_IP: Ip = [192, 168, 1, 1];
-use crate::model::{Occupancy, RoomSeats, CHALLENGE, CHALLENGE_MESSAGE, MEMBER_ID, PAIR_FRAME_MAX, PAIR_MESSAGE, PROOF};
+use crate::model::{Occupancy, RoomSeats, CHALLENGE, CHALLENGE_MESSAGE, CONTROL_MESSAGE, MEMBER_ID, PAIR_FRAME_MAX, PAIR_MESSAGE, PROOF};
 const PENDING_LIMIT: usize = 2;
 const ADMISSION_TIME: Duration = Duration::from_secs(5);
 /// How long a guest that proved a room's code keeps its seat before it has joined the room.
@@ -135,6 +135,8 @@ pub trait Seats<A> {
     /// The guest of `seat` joined and was given the room address `room`: its identity, by
     /// which other members address frames to it.
     fn member(&mut self, _seat: u64, _room: Ip) -> Sealed { Sealed::Unused }
+    /// A frame that the member with this identity sent the host on its sealed channel.
+    fn heard(&mut self, _member: &[u8; MEMBER_ID], _frame: &[u8]) {}
 }
 
 /// What the admission knows of a member that joined.
@@ -655,6 +657,12 @@ impl<S: Socket> Server<S> {
                             }
                         }
                         4 => {self.delivery.rejected+=1;}
+                        // A member's own sealed word to the host. Only a connection with an
+                        // identity has that channel.
+                        CONTROL_MESSAGE => match self.identities.iter().find(|(peer, _)| *peer == id) {
+                            Some(&(_, member)) => seats.heard(&member, body),
+                            None => self.delivery.rejected += 1,
+                        },
                         PAIR_MESSAGE => match self.relayed(id, body) {
                             Some((to, message)) => {
                                 // The two members number their frames, and neither hands on

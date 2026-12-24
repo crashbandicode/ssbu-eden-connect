@@ -21,7 +21,7 @@ pub type Prove = Box<dyn FnOnce(&[u8; model::CHALLENGE], &[u8]) -> Option<[u8; m
 pub trait Links {
     /// A frame of the host's sealed control channel to this guest, which has the room
     /// address `own`. An error ends the visit with that reason.
-    fn control(&mut self, own: Ipv4Addr, frame: &[u8]) -> Result<(), &'static str>;
+    fn control(&mut self, own: Ipv4Addr, frame: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str>;
     /// What the host forwarded from another guest: that guest's identity and its frame.
     /// The room packet the frame carried, if it carried one.
     fn relayed(&mut self, body: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]>;
@@ -145,7 +145,9 @@ impl<S: Socket> Client<S> {
                     let (State::Joined(own),Some(links))=(self.state,self.links.as_mut()) else {continue};
                     let (kind,body)=(packet.data()[0],&packet.data()[1..]);
                     if kind==model::CONTROL_MESSAGE {
-                        if let Err(reason)=links.control(own,body) {self.state=State::End(reason);break;}
+                        let (budget,mut unsent)=(&self.budget,false);
+                        let done=links.control(own,body,&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent});
+                        if let Err(reason)=done.and(if unsent {Err("send_failed")} else {Ok(())}) {self.state=State::End(reason);break;}
                         continue;
                     }
                     let (budget,mut unsent)=(&self.budget,false);
