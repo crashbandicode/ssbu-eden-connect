@@ -1059,6 +1059,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
         // that is not in yet must not be asked with it.
         let admitted = session.as_ref().is_some_and(|room| matches!(room.state(), State::Joined(_)));
         if native_exit.should_leave(admitted,epoch.into(),dashboard::list_tick(),official) {
+            // Tells this Leave from the player's own in the log.
+            event("leave cause=native_exit");
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt,&mut routing);
         }
         MARKS.drain(&mut seen, |_, verb, value| {
