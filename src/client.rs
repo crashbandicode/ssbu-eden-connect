@@ -8,7 +8,35 @@ pub enum State { Connecting, Admitting, Joined(Ipv4Addr), End(&'static str) }
 impl State {
     fn deadline(self) -> Self { match self { Self::Connecting => Self::End("unreachable"), Self::Admitting => Self::End("admission_timeout"), other => other } }
 }
-pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget, host: Host<S>, pub state: State, pub roster: model::Occupancy, /** The transport's code when the host disconnected this guest. */ pub end_code: Option<u32>, since: Instant, join: Option<Join>, /** A room by code: this guest's links to the other guests. */ pub links: Option<Box<dyn Links>> }
+pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget, host: Host<S>, pub state: State, pub roster: model::Occupancy, /** The transport's code when the host disconnected this guest. */ pub end_code: Option<u32>, since: Instant, join: Option<Join>, /** A room by code: this guest's links to the other guests. */ pub links: Option<Box<dyn Links>>, /** Member control held until Joined, and what the channels dropped. */ pub order: Box<ControlOrder> }
+
+/// The order of member control against admission (Ruling 732). ENet orders each channel
+/// alone, so the host's first control on `model::CONTROL_CHANNEL` can overtake this guest's
+/// Joined on channel 0: such packets wait here, in arrival order, and are handed to the
+/// links once Joined, before anything read after them. Never read before Joined; gone with
+/// the client when admission fails or the connection closes.
+#[derive(Default)]
+pub struct ControlOrder {
+    early: std::collections::VecDeque<Box<[u8]>>,
+    /// Early control over `model::EARLY_CONTROL_PACKETS` or `model::CONTROL_PACKET_MAX`.
+    pub overflow: u32,
+    /// Packets on the wrong channel: member control on channel 0 outside admission, or
+    /// anything but member control on the control channel.
+    pub misplaced: u32,
+}
+
+impl ControlOrder {
+    /// Holds one control packet that came before Joined, or drops and counts it.
+    fn hold(&mut self, packet: &[u8]) {
+        if self.early.len() >= model::EARLY_CONTROL_PACKETS || packet.len() > model::CONTROL_PACKET_MAX {
+            self.overflow += 1;
+            return;
+        }
+        self.early.push_back(packet.into());
+    }
+    /// How many control packets wait for Joined.
+    pub fn held(&self) -> usize { self.early.len() }
+}
 
 /// What answers a room by code's challenge: the proof for that challenge over the join
 /// request's covered bytes, or None when the guest holds no seat.
@@ -59,9 +87,10 @@ pub enum Moved {
     Lost(&'static str),
 }
 
-/// Queues one message for the host on the reliable room channel.
+/// Queues one message for the host on its reliable channel: member control on
+/// `model::CONTROL_CHANNEL`, everything else on the room data channel 0.
 fn queue<S: Socket>(budget:&crate::reliable::Budget, peer:&mut rusty_enet::Peer<S>, message:&[u8]) -> bool {
-    budget.packet(message).is_some_and(|packet| peer.send(0,&packet).is_ok())
+    budget.packet(message).is_some_and(|packet| peer.send(model::channel_of(message),&packet).is_ok())
 }
 
 /// Queues a link's message for the host and notes one that was not taken. A guest's own
@@ -130,12 +159,13 @@ impl<S: Socket> Client<S> {
     }
     fn open(sock: S, addr: S::Address, join: Join) -> Result<Self,&'static str> {
         let since=Instant::now();
-        let mut host=Host::new(sock, HostSettings {peer_limit:1,channel_limit:1,time:Box::new(move || since.elapsed()),..Default::default()}).map_err(|_| "transport_init")?;
-        host.connect(addr,1,0).map_err(|_| "transport_connect")?;
-        Ok(Self {profile:Default::default(),budget:Default::default(),host,state:State::Connecting,roster:model::Occupancy { members:0, capacity:u32::from(model::RoomSeats::MAX.get()) },end_code:None,since,join:Some(join),links:None})
+        let mut host=Host::new(sock, HostSettings {peer_limit:1,channel_limit:model::ROOM_CHANNELS,time:Box::new(move || since.elapsed()),..Default::default()}).map_err(|_| "transport_init")?;
+        host.connect(addr,model::ROOM_CHANNELS,0).map_err(|_| "transport_connect")?;
+        Ok(Self {profile:Default::default(),budget:Default::default(),host,state:State::Connecting,roster:model::Occupancy { members:0, capacity:u32::from(model::RoomSeats::MAX.get()) },end_code:None,since,join:Some(join),links:None,order:Box::default()})
     }
     pub fn tick(&mut self) { self.tick_control(|_,_|None); }
-    /// The worker consumes payloads only after fake-IP assignment, on reliable room channel 0.
+    /// The worker consumes payloads only after fake-IP assignment, on reliable room channel 0;
+    /// member control has its own channel, `model::CONTROL_CHANNEL`.
     pub fn tick_control(&mut self, mut on_ldn:impl FnMut(&[u8], &mut [u8])->Option<usize>) {
         self.tick_room(|| true, |w,out| if w[0]==6 {on_ldn(w,out)}else{None});
     }
@@ -144,6 +174,21 @@ impl<S: Socket> Client<S> {
         if let Some(sent)=self.linked(wire) {return sent;}
         let Some(packet)=self.budget.packet(wire) else{return false;};
         self.host.peers_mut().next().is_some_and(|peer|peer.send(0,&packet).is_ok())
+    }
+    /// Once Joined: the member control that came before Joined goes to the links, in the
+    /// order it came, before anything the transport has read since. A guest without links
+    /// passes it over, as it does later control.
+    #[inline(never)]
+    fn early_control(&mut self) {
+        let State::Joined(own)=self.state else {return};
+        if self.order.early.is_empty() {return;}
+        let early=std::mem::take(&mut self.order.early);
+        let (Some(links),Some(peer))=(self.links.as_mut(),self.host.peers_mut().next()) else {return};
+        let (budget,mut unsent)=(&self.budget,false);
+        for packet in early {
+            let done=links.control(own,&packet[1..],&mut |message| offer(budget,peer,message,&mut unsent));
+            if let Err(reason)=done.and(if unsent {Err("send_failed")} else {Ok(())}) {self.state=State::End(reason);return;}
+        }
     }
     /// A packet for one other guest goes over this guest's link to it, when it has one.
     /// A link's frame that the host's queue does not take would leave the other guest a gap
@@ -155,6 +200,7 @@ impl<S: Socket> Client<S> {
         sent
     }
     pub fn tick_room(&mut self, running: impl Fn() -> bool, mut on_room:impl FnMut(&[u8], &mut [u8])->Option<usize>) {
+        self.early_control();
         // A bounded batch leaves command consumption responsive even with busy room traffic.
         for _ in crate::closing::service_batch(&running) {
             match self.host.service() {
@@ -172,12 +218,16 @@ impl<S: Socket> Client<S> {
                 // channel. Once the links have both, they have the member's note: that goes
                 // first, then the Join for the address the member had. The host takes the
                 // Join only from a connection whose note it could open.
-                Ok(Some(Event::Receive{channel_id:0,packet,peer})) if self.state==State::Connecting && matches!(self.join,Some(Join::Return(..))) => {
+                Ok(Some(Event::Receive{channel_id,packet,peer})) if self.state==State::Connecting && matches!(self.join,Some(Join::Return(..))) => {
                     let (Some(Join::Return(nick,own,challenged)),Some(links))=(self.join.as_mut(),self.links.as_mut()) else {self.state=State::End("protocol_error");break};
                     let (budget,mut unsent)=(&self.budget,false);
-                    match packet.data().split_first() {
-                        Some((&model::CHALLENGE_MESSAGE,_)) => *challenged=true,
-                        Some((&model::CONTROL_MESSAGE,body)) => if let Err(reason)=links.control(*own,body,&mut |message| offer(budget,peer,message,&mut unsent)) {self.state=State::End(reason);break},
+                    // All of it admission, on channel 0 in order; migration control that
+                    // came early on the control channel waits for Joined.
+                    match (channel_id,packet.data().split_first()) {
+                        (0,Some((&model::CHALLENGE_MESSAGE,_))) => *challenged=true,
+                        (0,Some((&model::CONTROL_MESSAGE,body))) => if let Err(reason)=links.control(*own,body,&mut |message| offer(budget,peer,message,&mut unsent)) {self.state=State::End(reason);break},
+                        (model::CONTROL_CHANNEL,Some((&model::CONTROL_MESSAGE,_))) => {self.order.hold(packet.data());continue}
+                        (model::CONTROL_CHANNEL,_) => {self.order.misplaced+=1;continue}
                         _ => continue,
                     }
                     if unsent {self.state=State::End("send_failed");break}
@@ -216,7 +266,7 @@ impl<S: Socket> Client<S> {
                 }
                 // A room by code: the host's sealed word to this guest, or another guest's
                 // sealed frame that the host forwarded. A guest without links passes it over.
-                Ok(Some(Event::Receive{channel_id:0,packet,peer})) if matches!(self.state,State::Joined(_)) && matches!(packet.data().first(),Some(&(model::CONTROL_MESSAGE|model::PAIR_MESSAGE))) => {
+                Ok(Some(Event::Receive{channel_id,packet,peer})) if matches!(self.state,State::Joined(_)) && matches!((channel_id,packet.data().first()),(model::CONTROL_CHANNEL,Some(&model::CONTROL_MESSAGE))|(0,Some(&model::PAIR_MESSAGE))) => {
                     let (State::Joined(own),Some(links))=(self.state,self.links.as_mut()) else {continue};
                     let (kind,body)=(packet.data()[0],&packet.data()[1..]);
                     if kind==model::CONTROL_MESSAGE {
@@ -234,6 +284,13 @@ impl<S: Socket> Client<S> {
                         Ok(false)=>break, Ok(true)=>(),
                     }
                 }
+                // Member control before this guest's Joined: held in arrival order, read once
+                // Joined (Ruling 732).
+                Ok(Some(Event::Receive{channel_id:model::CONTROL_CHANNEL,packet,..})) if !matches!(self.state,State::Joined(_)) && packet.data().first()==Some(&model::CONTROL_MESSAGE) => self.order.hold(packet.data()),
+                // Member control on the room data channel, or anything else on the control
+                // channel, is not heard: dropped unread and counted.
+                Ok(Some(Event::Receive{channel_id:0,packet,..})) if packet.data().first()==Some(&model::CONTROL_MESSAGE) => self.order.misplaced+=1,
+                Ok(Some(Event::Receive{channel_id:model::CONTROL_CHANNEL,..})) => self.order.misplaced+=1,
                 Ok(Some(Event::Receive{channel_id:0,packet,..})) => {
                     let result = match &mut self.join {
                         Some(Join::Confirm(waiting, _)) => waiting.observe(packet.data(), &mut self.roster),
@@ -333,6 +390,103 @@ impl<S: Socket> Client<S> {
         }
     }
 
+    /// Links that keep every control frame they are given, in order.
+    struct Kept(std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>);
+    impl Links for Kept {
+        fn control(&mut self, _: Ipv4Addr, frame: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
+            self.0.borrow_mut().push(frame.to_vec());
+            Ok(())
+        }
+        fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+        fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+        fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
+        fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+    }
+
+    /// A guest admitted by an in-memory host that sends `before` on the control channel
+    /// ahead of its Joined on channel 0, then `after`: what the guest's links were given,
+    /// and the guest.
+    fn admitted_with(before: &[Vec<u8>], after: &[Vec<u8>], data: &[Vec<u8>]) -> (Vec<Vec<u8>>, Client<UdpLink>) {
+        let (a, b) = (std::net::SocketAddr::from(([127,0,0,1], 1)), std::net::SocketAddr::from(([127,0,0,1], 2)));
+        let (left, right) = (LinkQueue::default(), LinkQueue::default());
+        let mut creator = Host::new(UdpLink { from: b, input: left.clone(), output: right.clone() },
+            HostSettings { peer_limit: 1, channel_limit: model::ROOM_CHANNELS, ..Default::default() }).unwrap();
+        let mut guest = Client::new(UdpLink { from: a, input: right, output: left }, a, "Guest", "").unwrap();
+        let kept = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        guest.links = Some(Box::new(Kept(kept.clone())));
+        for _ in 0..16 {
+            guest.tick();
+            while creator.service().unwrap().is_some() {}
+            if guest.state != State::Connecting { break; }
+        }
+        assert_eq!(guest.state, State::Admitting);
+        let peer = creator.peers_mut().find(|peer| peer.connected()).map(|peer| peer.id()).unwrap();
+        let mut send = |channel: u8, message: &[u8]| { creator.peer_mut(peer).send(channel, &rusty_enet::Packet::reliable(message)).unwrap(); };
+        for message in before { send(model::CONTROL_CHANNEL, message); }
+        for message in data { send(0, message); }
+        send(0, &[2, 192, 168, 1, 2]);
+        for message in after { send(model::CONTROL_CHANNEL, message); }
+        creator.flush();
+        // They reach the guest in the order queued, as ENet may deliver two channels.
+        for _ in 0..16 {
+            guest.tick();
+            while creator.service().unwrap().is_some() {}
+        }
+        let kept = kept.borrow().clone();
+        (kept, guest)
+    }
+
+    type LinkQueue = std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<Vec<u8>>>>;
+    /// One end of an in-memory link.
+    struct UdpLink { from: std::net::SocketAddr, input: LinkQueue, output: LinkQueue }
+    impl Socket for UdpLink {
+        type Address = std::net::SocketAddr;
+        type Error = std::io::Error;
+        fn send(&mut self, _: std::net::SocketAddr, data: &[u8]) -> std::io::Result<usize> {
+            self.output.borrow_mut().push_back(data.to_vec());
+            Ok(data.len())
+        }
+        fn receive(&mut self, data: &mut [u8; rusty_enet::MTU_MAX]) -> std::io::Result<Option<(std::net::SocketAddr, rusty_enet::PacketReceived)>> {
+            Ok(self.input.borrow_mut().pop_front().map(|bytes| {
+                data[..bytes.len()].copy_from_slice(&bytes);
+                (self.from, rusty_enet::PacketReceived::Complete(bytes.len()))
+            }))
+        }
+    }
+
+    #[test]
+    fn control_that_overtakes_joined_waits_for_it_and_keeps_its_order() {
+        let control = |n: u8| vec![model::CONTROL_MESSAGE, n];
+        // Control first, then Joined: held, then handed on in arrival order once Joined,
+        // ahead of what came after it.
+        let (kept, guest) = admitted_with(&[control(1), control(2)], &[control(3)], &[]);
+        assert_eq!(guest.state, State::Joined(Ipv4Addr::new(192, 168, 1, 2)));
+        assert_eq!(kept, [vec![1], vec![2], vec![3]]);
+        assert_eq!((guest.order.held(), guest.order.overflow, guest.order.misplaced), (0, 0, 0));
+        // Joined first, then control: handed on as it comes.
+        let (kept, guest) = admitted_with(&[], &[control(4), control(5)], &[]);
+        assert_eq!(guest.state, State::Joined(Ipv4Addr::new(192, 168, 1, 2)));
+        assert_eq!(kept, [vec![4], vec![5]]);
+        assert_eq!((guest.order.overflow, guest.order.misplaced), (0, 0));
+    }
+
+    #[test]
+    fn early_control_over_the_cap_is_dropped_and_counted_and_control_on_channel_zero_is_not_heard() {
+        let control = |n: u8| vec![model::CONTROL_MESSAGE, n];
+        // Six before Joined: the first four wait, two are over the count; one too large.
+        let mut large = vec![model::CONTROL_MESSAGE; model::CONTROL_PACKET_MAX + 1];
+        large[1] = 9;
+        let before: Vec<_> = (1..=6).map(control).chain([large]).collect();
+        let (kept, guest) = admitted_with(&before, &[], &[]);
+        assert_eq!(guest.state, State::Joined(Ipv4Addr::new(192, 168, 1, 2)));
+        assert_eq!(kept, [vec![1], vec![2], vec![3], vec![4]]);
+        assert_eq!((guest.order.overflow, guest.order.misplaced), (3, 0));
+        // Member control on the room data channel is dropped unread and counted.
+        let (kept, guest) = admitted_with(&[], &[control(7)], &[control(8)]);
+        assert_eq!(kept, [vec![7]]);
+        assert_eq!((guest.order.overflow, guest.order.misplaced), (0, 1));
+    }
+
     #[test]
     fn only_an_acknowledged_note_counts_as_progress_before_close() {
         use std::{cell::RefCell, collections::VecDeque, io, net::SocketAddr, rc::Rc};
@@ -357,7 +511,7 @@ impl<S: Socket> Client<S> {
             let (a, b) = (SocketAddr::from(([127,0,0,1], 1)), SocketAddr::from(([127,0,0,1], 2)));
             let (left, right) = (Queue::default(), Queue::default());
             let mut creator = Host::new(Link { from: b, input: left.clone(), output: right.clone(), broken: false },
-                HostSettings { peer_limit: 1, channel_limit: 1, ..Default::default() }).unwrap();
+                HostSettings { peer_limit: 1, channel_limit: model::ROOM_CHANNELS, ..Default::default() }).unwrap();
             let mut guest = Client::new(Link { from: a, input: right, output: left, broken: false }, a, "Guest", "").unwrap();
             guest.links = Some(Box::new(Note(false)));
             for _ in 0..16 {
@@ -384,7 +538,7 @@ impl<S: Socket> Client<S> {
         use std::net::UdpSocket;
         let there = UdpSocket::bind("127.0.0.1:0").unwrap();
         let to = there.local_addr().unwrap();
-        let mut creator = Host::new(there, HostSettings { peer_limit: 1, channel_limit: 1, ..Default::default() }).unwrap();
+        let mut creator = Host::new(there, HostSettings { peer_limit: 1, channel_limit: model::ROOM_CHANNELS, ..Default::default() }).unwrap();
         let mut guest = Client::new(UdpSocket::bind("127.0.0.1:0").unwrap(), to, "Guest", "").unwrap();
         guest.links = Some(Box::new(Note(false)));
         // What the creator's transport hands up, in order: each message, and None for the close.

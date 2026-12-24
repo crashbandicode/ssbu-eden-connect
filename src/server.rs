@@ -7,7 +7,7 @@ use rusty_enet::{Event, Host, HostSettings, PeerID, Socket};
 use std::time::{Duration, Instant};
 
 pub const HOST_IP: Ip = [192, 168, 1, 1];
-use crate::model::{Occupancy, RoomSeats, CHALLENGE, CHALLENGE_MESSAGE, CONTROL_MESSAGE, MEMBER_ID, PAIR_FRAME_MAX, PAIR_MESSAGE, PROOF};
+use crate::model::{channel_of, Occupancy, RoomSeats, CHALLENGE, CHALLENGE_MESSAGE, CONTROL_CHANNEL, CONTROL_MESSAGE, MEMBER_ID, PAIR_FRAME_MAX, PAIR_MESSAGE, PROOF};
 const PENDING_LIMIT: usize = 2;
 const ADMISSION_TIME: Duration = Duration::from_secs(5);
 /// How long a guest that proved a room's code keeps its seat before it has joined the room.
@@ -307,12 +307,22 @@ impl<S: Socket> Server<S> {
         self.retiring = true;
         quiet(&mut self.host);
     }
-    /// Whether a retiring room passes over a member's message of this kind unread. A
-    /// frame between two members is sealed between them: the host cannot tell a vote of
-    /// the hand-over from a game packet, so none is forwarded and each is counted. Two
-    /// members whose only path to each other is this host cannot finish the hand-over.
-    fn passed_over(&mut self, kind: u8) -> bool {
-        if !self.retiring || kind == CONTROL_MESSAGE { return false; }
+    /// Whether the room passes over a message of this kind on this ENet channel unread,
+    /// from a member, or from a connection still `admitting`. Admission stays on channel 0
+    /// in its own order (Ruling 732): there a returning member's note comes before its Join.
+    /// Control from an admitted member is heard on `CONTROL_CHANNEL` only, and nothing
+    /// else is heard there: anything on the wrong channel is counted and dropped. A
+    /// retiring room admits nobody and hears admitted members' control alone. A frame
+    /// between two members is sealed between them: the host cannot tell a vote of the
+    /// hand-over from a game packet, so none is forwarded and each is counted. Two members
+    /// whose only path to each other is this host cannot finish the hand-over.
+    fn passed_over(&mut self, channel: u8, kind: u8, admitting: bool) -> bool {
+        let migration = kind == CONTROL_MESSAGE && !admitting;
+        if channel != if migration { CONTROL_CHANNEL } else { 0 } {
+            self.delivery.rejected += 1;
+            return true;
+        }
+        if !self.retiring || migration { return false; }
         if kind == PAIR_MESSAGE { self.unforwarded += 1; }
         self.delivery.rejected += 1;
         true
@@ -326,7 +336,7 @@ impl<S: Socket> Server<S> {
             socket,
             HostSettings {
                 peer_limit: usize::from(seats.get()) - 1 + pending_limit,
-                channel_limit: 1,
+                channel_limit: crate::model::ROOM_CHANNELS,
                 time: Box::new(move || start.elapsed()),
                 ..Default::default()
             },
@@ -637,7 +647,8 @@ impl<S: Socket> Server<S> {
         // A retiring room: only the hand-over's sealed word, and nobody is sent away for
         // anything else that was not sent.
         if self.retiring && message.is_some_and(|message| message.first() != Some(&CONTROL_MESSAGE)) { return false; }
-        let sent = message.and_then(|message| self.budget.packet(message)).is_some_and(|packet| self.host.peer_mut(peer).send(0, &packet).is_ok());
+        let sent = message.and_then(|message| Some((channel_of(message), self.budget.packet(message)?)))
+            .is_some_and(|(channel, packet)| self.host.peer_mut(peer).send(channel, &packet).is_ok());
         if !sent {
             self.delivery.failures += 1;
             self.host.peer_mut(peer).disconnect_later(0);
@@ -693,7 +704,8 @@ impl<S: Socket> Server<S> {
                             let mut message = [CHALLENGE_MESSAGE; 1 + CHALLENGE];
                             message[1..].copy_from_slice(&challenge);
                             // A room that was handed over: its host's first sealed word to
-                            // a member that stayed goes right behind the challenge.
+                            // a member that stayed goes right behind the challenge, on the
+                            // admission channel 0 like its answer, the member's note.
                             self.budget.packet(&message).is_some_and(|packet| peer.send(0, &packet).is_ok())
                                 && seats.greeting(seat).is_none_or(|greeting| greeting.iter().all(|message| {
                                     self.budget.packet(message).is_some_and(|packet| peer.send(0, &packet).is_ok())
@@ -720,7 +732,7 @@ impl<S: Socket> Server<S> {
                 }
                 Some(Event::Receive {
                     peer,
-                    channel_id: 0,
+                    channel_id,
                     packet,
                 }) => {
                     let (id, from) = (peer.id(), peer.address());
@@ -729,7 +741,7 @@ impl<S: Socket> Server<S> {
                     };
                     match kind {
                         // A retiring room hears the hand-over only.
-                        _ if self.passed_over(kind) => (),
+                        _ if { let admitting = self.pending.iter().any(|(p,_)|*p==id); self.passed_over(channel_id, kind, admitting) } => (),
                         1 if self.pending.iter().any(|(p,_)|*p==id) => {
                             match self.admit_from(id,from.as_ref(),body,seats) {
                                 // The seat lapsed while the request was on its way.
@@ -800,7 +812,6 @@ impl<S: Socket> Server<S> {
                         _ => (),
                     }
                 }
-                _ => (),
             }
         }
         Ok(())
@@ -930,6 +941,10 @@ mod tests {
         returning: Vec<(u64, Ip)>,
         /// The seats whose member proved itself on its kept channel.
         proved: Vec<u64>,
+        /// The identity each seat's member is given once it joined; Unused for the others.
+        members: Vec<(u64, [u8; MEMBER_ID])>,
+        /// What each member sent the host on its sealed channel, in order.
+        heard: Vec<([u8; MEMBER_ID], Vec<u8>)>,
     }
 
     impl Held {
@@ -967,6 +982,10 @@ mod tests {
             held
         }
         fn release(&mut self, seat: u64) { self.released.push(seat); }
+        fn member(&mut self, seat: u64, _: Ip) -> Sealed {
+            self.members.iter().find(|(held, _)| *held == seat).map_or(Sealed::Unused, |&(_, member)| Sealed::Member(member))
+        }
+        fn heard(&mut self, member: &[u8; MEMBER_ID], frame: &[u8]) { self.heard.push((*member, frame.to_vec())); }
     }
 
     /// What a proof covers of `join_request(nick, ..)`.
@@ -1222,10 +1241,10 @@ mod tests {
             let clock = Arc::new(AtomicU64::new(0));
             let (to_host, to_guest, sent) = (Queue::default(), Queue::default(), Queue::default());
             let (host_at, guest_at) = (SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2));
-            let settings = |clock: &Arc<AtomicU64>| { let clock = clock.clone(); HostSettings { peer_limit: 2, channel_limit: 1, time: Box::new(move || Duration::from_millis(clock.load(Relaxed))), ..Default::default() } };
+            let settings = |clock: &Arc<AtomicU64>| { let clock = clock.clone(); HostSettings { peer_limit: 2, channel_limit: crate::model::ROOM_CHANNELS, time: Box::new(move || Duration::from_millis(clock.load(Relaxed))), ..Default::default() } };
             let mut host = Host::new(End { at: host_at, to: to_guest.clone(), from: to_host.clone(), sent: sent.clone() }, settings(&clock)).unwrap();
             let mut guest = Host::new(End { at: guest_at, to: to_host.clone(), from: to_guest.clone(), sent: Queue::default() }, settings(&clock)).unwrap();
-            guest.connect(host_at, 1, 0).unwrap();
+            guest.connect(host_at, crate::model::ROOM_CHANNELS, 0).unwrap();
             for _ in 0..20 {
                 while host.service().unwrap().is_some() {}
                 while guest.service().unwrap().is_some() {}
@@ -1251,16 +1270,151 @@ mod tests {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut server = Server::by_code(sock, 24872, "Host", RoomSeats::new(4).unwrap()).unwrap();
         // An ordinary room passes nothing over.
-        for kind in [1, 4, 5, 6, CONTROL_MESSAGE, PAIR_MESSAGE] { assert!(!server.passed_over(kind), "{kind}"); }
+        for kind in [1, 4, 5, 6, PAIR_MESSAGE] { assert!(!server.passed_over(0, kind, false), "{kind}"); }
+        assert!(!server.passed_over(CONTROL_CHANNEL, CONTROL_MESSAGE, false));
         assert_eq!((server.unforwarded(), server.delivery.rejected), (0, 0));
         server.retire();
         // The members' sealed word to the host is heard; everything else is passed over.
-        assert!(!server.passed_over(CONTROL_MESSAGE));
-        for kind in [1, 4, 5, 6] { assert!(server.passed_over(kind), "{kind}"); }
+        assert!(!server.passed_over(CONTROL_CHANNEL, CONTROL_MESSAGE, false));
+        for kind in [1, 4, 5, 6] { assert!(server.passed_over(0, kind, false), "{kind}"); }
         assert_eq!((server.unforwarded(), server.delivery.rejected), (0, 4));
         // A frame between two members is passed over like a game packet, and counted.
-        assert!(server.passed_over(PAIR_MESSAGE) && server.passed_over(PAIR_MESSAGE));
+        assert!(server.passed_over(0, PAIR_MESSAGE, false) && server.passed_over(0, PAIR_MESSAGE, false));
         assert_eq!((server.unforwarded(), server.delivery.rejected), (2, 6));
+    }
+    #[test]
+    fn member_control_is_heard_on_channel_one_only_and_a_retiring_room_drops_channel_zero() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut server = Server::by_code(sock, 24872, "Host", RoomSeats::new(4).unwrap()).unwrap();
+        // Control on the room data channel, and room data on the control channel, are
+        // dropped and counted, in an ordinary room as in a retiring one; nothing is forwarded.
+        assert!(server.passed_over(0, CONTROL_MESSAGE, false));
+        for kind in [1, 4, 5, 6, PAIR_MESSAGE] { assert!(server.passed_over(CONTROL_CHANNEL, kind, false), "{kind}"); }
+        assert_eq!((server.unforwarded(), server.delivery.rejected), (0, 6));
+        // Admission is channel 0 alone (Ruling 732): a returning member's note and its Join
+        // are heard there; its control or Join on the control channel is not.
+        assert!(!server.passed_over(0, CONTROL_MESSAGE, true) && !server.passed_over(0, 1, true));
+        assert!(server.passed_over(CONTROL_CHANNEL, CONTROL_MESSAGE, true) && server.passed_over(CONTROL_CHANNEL, 1, true));
+        assert_eq!(server.delivery.rejected, 8);
+        server.retire();
+        // Retiring: channel-one control is heard; all of channel zero is dropped, control too,
+        // and nobody's admission is heard.
+        assert!(!server.passed_over(CONTROL_CHANNEL, CONTROL_MESSAGE, false));
+        for kind in [1, 4, 5, 6, CONTROL_MESSAGE] { assert!(server.passed_over(0, kind, false), "{kind}"); }
+        assert!(server.passed_over(CONTROL_CHANNEL, PAIR_MESSAGE, false));
+        assert!(server.passed_over(0, CONTROL_MESSAGE, true) && server.passed_over(CONTROL_CHANNEL, CONTROL_MESSAGE, true));
+        assert_eq!((server.unforwarded(), server.delivery.rejected), (0, 16));
+    }
+    #[test]
+    fn a_host_and_a_member_by_code_carry_control_on_channel_one_and_game_data_on_channel_zero() {
+        use crate::client::{Client, Links, State};
+        use std::{cell::RefCell, net::Ipv4Addr, rc::Rc};
+        /// Links that keep each control frame the host sent, and send one of their own once.
+        struct Kept(Rc<RefCell<Vec<Vec<u8>>>>, bool);
+        impl Links for Kept {
+            fn control(&mut self, _: Ipv4Addr, frame: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
+                self.0.borrow_mut().push(frame.to_vec());
+                Ok(())
+            }
+            fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+            fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+            fn service(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) {
+                if !self.1 { self.1 = send(&[CONTROL_MESSAGE, 9, 9]); }
+            }
+            fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+        }
+        let mut server = Server::by_code(UdpSocket::bind("127.0.0.1:0").unwrap(), 24872, "Host", RoomSeats::new(4).unwrap()).unwrap();
+        let to = server.socket_mut().local_addr().unwrap();
+        let guest = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let identity = [0xc7; MEMBER_ID];
+        let mut held = Held { seats: vec![(7, guest.local_addr().unwrap())], members: vec![(7, identity)], ..Held::default() };
+        let prove: crate::client::Prove = Box::new(|challenge: &[u8; CHALLENGE], covered: &[u8]| super::proof(Held::proof(7, challenge, covered).as_bytes()));
+        let mut client = Client::by_code(guest, to, "Guest0", prove).unwrap();
+        let control = Rc::new(RefCell::new(Vec::new()));
+        client.links = Some(Box::new(Kept(control.clone(), false)));
+        let mut game: Vec<Vec<u8>> = Vec::new();
+        let turn = |server: &mut Server<UdpSocket>, client: &mut Client<UdpSocket>, held: &mut Held, game: &mut Vec<Vec<u8>>| {
+            client.tick_room(|| true, |wire, _| { game.push(wire.to_vec()); None });
+            server.tick(|| true, |_, _| None, |_| (), held).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        for _ in 0..200 {
+            turn(&mut server, &mut client, &mut held, &mut game);
+            if matches!(client.state, State::Joined(_) | State::End(_)) { break; }
+        }
+        assert_eq!(client.state, State::Joined(Ipv4Addr::new(192, 168, 1, 2)));
+        // The host's sealed word goes on channel 1 and a game packet on channel 0; the
+        // member's own sealed word comes back on channel 1. The client hears control on
+        // channel 1 only and game data on channel 0 only, and so does the host.
+        assert!(server.send_member(&identity, Some(&[CONTROL_MESSAGE, 1, 2, 3])));
+        let wire = message(HOST_IP, [255; 4], true);
+        assert!(server.send_room(&wire));
+        server.flush();
+        for _ in 0..200 {
+            turn(&mut server, &mut client, &mut held, &mut game);
+            if !control.borrow().is_empty() && !game.is_empty() && !held.heard.is_empty() { break; }
+        }
+        assert_eq!(*control.borrow(), [vec![1, 2, 3]]);
+        assert_eq!(game, [wire.to_vec()]);
+        assert_eq!(held.heard, [(identity, vec![9, 9])]);
+        assert_eq!(server.delivery.rejected, 0);
+    }
+    #[test]
+    fn a_gap_on_the_room_data_channel_does_not_hold_up_a_control_frame_on_channel_one() {
+        use std::{collections::VecDeque, net::{Ipv4Addr, SocketAddrV4}, sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, Mutex}};
+        type Queue = Arc<Mutex<VecDeque<(SocketAddrV4, Vec<u8>)>>>;
+        /// One end of an in-memory link.
+        struct End { at: SocketAddrV4, to: Queue, from: Queue }
+        impl Socket for End {
+            type Address = SocketAddrV4;
+            type Error = std::io::Error;
+            fn send(&mut self, _: SocketAddrV4, bytes: &[u8]) -> Result<usize, Self::Error> {
+                self.to.lock().unwrap().push_back((self.at, bytes.to_vec()));
+                Ok(bytes.len())
+            }
+            fn receive(&mut self, buffer: &mut [u8; rusty_enet::MTU_MAX]) -> Result<Option<(SocketAddrV4, rusty_enet::PacketReceived)>, Self::Error> {
+                let Some((from, bytes)) = self.from.lock().unwrap().pop_front() else { return Ok(None) };
+                buffer[..bytes.len()].copy_from_slice(&bytes);
+                Ok(Some((from, rusty_enet::PacketReceived::Complete(bytes.len()))))
+            }
+        }
+        let clock = Arc::new(AtomicU64::new(0));
+        let settings = |clock: &Arc<AtomicU64>| { let clock = clock.clone(); HostSettings { peer_limit: 2, channel_limit: crate::model::ROOM_CHANNELS, time: Box::new(move || Duration::from_millis(clock.load(Relaxed))), ..Default::default() } };
+        let (to_host, to_member) = (Queue::default(), Queue::default());
+        let (host_at, member_at) = (SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2));
+        let mut host = Host::new(End { at: host_at, to: to_member.clone(), from: to_host.clone() }, settings(&clock)).unwrap();
+        let mut member = Host::new(End { at: member_at, to: to_host.clone(), from: to_member.clone() }, settings(&clock)).unwrap();
+        member.connect(host_at, crate::model::ROOM_CHANNELS, 0).unwrap();
+        let mut heard: Vec<(u8, Vec<u8>)> = Vec::new();
+        let turn = |host: &mut Host<End>, member: &mut Host<End>, heard: &mut Vec<(u8, Vec<u8>)>| {
+            while host.service().unwrap().is_some() {}
+            while let Some(event) = member.service().unwrap() {
+                if let Event::Receive { channel_id, packet, .. } = event { heard.push((channel_id, packet.data().to_vec())); }
+            }
+            clock.fetch_add(10, Relaxed);
+        };
+        for _ in 0..20 { turn(&mut host, &mut member, &mut heard); }
+        let id = host.peers_mut().find(|peer| peer.connected()).map(|peer| peer.id()).unwrap();
+        let send = |host: &mut Host<End>, message: &[u8]| {
+            host.peer_mut(id).send(channel_of(message), &rusty_enet::Packet::reliable(message)).unwrap();
+            host.flush();
+        };
+        // A reliable game packet on channel 0 is lost on the wire; the next one waits behind
+        // its gap. The control frame sent after both arrives at once on channel 1.
+        send(&mut host, &[6, 1]);
+        to_member.lock().unwrap().clear();
+        send(&mut host, &[6, 2]);
+        send(&mut host, &[CONTROL_MESSAGE, 7]);
+        while let Some(event) = member.service().unwrap() {
+            if let Event::Receive { channel_id, packet, .. } = event { heard.push((channel_id, packet.data().to_vec())); }
+        }
+        assert_eq!(heard, [(CONTROL_CHANNEL, vec![CONTROL_MESSAGE, 7])]);
+        // The lost packet is sent again, and channel 0 goes on in its own order.
+        for _ in 0..300 {
+            turn(&mut host, &mut member, &mut heard);
+            if heard.len() == 3 { break; }
+        }
+        assert_eq!(heard, [(CONTROL_CHANNEL, vec![CONTROL_MESSAGE, 7]), (0, vec![6, 1]), (0, vec![6, 2])]);
     }
     #[test]
     fn a_proof_is_sixty_four_lowercase_hexadecimal_characters() {

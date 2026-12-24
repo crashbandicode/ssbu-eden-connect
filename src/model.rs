@@ -124,6 +124,31 @@ pub const CONTROL_MESSAGE: u8 = 0x1a;
 /// byte, a member identity, then the frame. A member names the destination; the host
 /// forwards the frame unread with the sender's identity in its place.
 pub const PAIR_MESSAGE: u8 = 0x1b;
+/// The reliable ENet channels a room by code negotiates: room data, joins and frames between
+/// two members on 0, member control on `CONTROL_CHANNEL`.
+pub const ROOM_CHANNELS: usize = 2;
+/// The reliable ENet channel of member control: every `CONTROL_MESSAGE` frame, both ways.
+/// A gap on the room data channel does not hold it up. Control on channel 0 is not heard.
+pub const CONTROL_CHANNEL: u8 = 1;
+/// The ENet channel a room message goes on: `CONTROL_CHANNEL` for member control between
+/// admitted members, 0 else. Admission stays on channel 0 in its own order (Ruling 732):
+/// Join, Joined, and a returning member's note with the new host's word before it; their
+/// senders put them on channel 0 themselves.
+pub fn channel_of(message: &[u8]) -> u8 {
+    if message.first() == Some(&CONTROL_MESSAGE) { CONTROL_CHANNEL } else { 0 }
+}
+/// The largest member control packet: its kind byte and the adapter's largest sealed
+/// authority frame. The adapter is not linked into every build of this module; where it
+/// is, the build fails unless this is exactly its size.
+pub const CONTROL_PACKET_MAX: usize = 545;
+#[cfg(any(test, target_os = "switch"))]
+const _: () = assert!(CONTROL_PACKET_MAX == 1 + eden_mainline_adapter::secure::authority_control::PAYLOAD_MAX
+    + eden_mainline_adapter::secure::member_control::CONTROL_OVERHEAD);
+/// How many member control packets a guest holds that reached it on `CONTROL_CHANNEL`
+/// before its Joined on channel 0 (Ruling 732): ENet orders each channel alone. Held in
+/// arrival order on the heap (at most 2,180 B of frames), handed on once Joined; a packet
+/// over this count or over `CONTROL_PACKET_MAX` is dropped and counted.
+pub const EARLY_CONTROL_PACKETS: usize = 4;
 /// The largest frame two members exchange: 1,024 bytes of payload under the 40-byte EDMT v2
 /// header and a 16-byte tag (1,080 bytes; the payload limit is unchanged).
 pub const PAIR_FRAME_MAX: usize = 40 + 1_024 + 16;
@@ -276,6 +301,8 @@ mod tests {
         assert_eq!(proved_join("Guest", |_| None), None);
         assert_eq!((CHALLENGE, PROOF, CHALLENGE_MESSAGE), (16, 32, 25));
         assert_eq!((MEMBER_ID, CONTROL_MESSAGE, PAIR_MESSAGE, PAIR_FRAME_MAX), (16, 26, 27, 1_080));
+        assert_eq!((ROOM_CHANNELS, CONTROL_CHANNEL, CONTROL_PACKET_MAX, EARLY_CONTROL_PACKETS), (2, 1, 545, 4));
+        assert_eq!([channel_of(&[CONTROL_MESSAGE, 1]), channel_of(&[PAIR_MESSAGE]), channel_of(&[5]), channel_of(&[])], [1, 0, 0, 0]);
     }
     #[test] fn any_host_address_is_assigned_on_its_own_subnet() {
         // An Eden room may assign outside 192.168/16.
