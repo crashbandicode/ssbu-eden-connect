@@ -701,6 +701,10 @@ impl Host {
         members.fenced = true;
     }
 
+    pub(super) fn owns_control(&self, control: &MemberControl) -> bool {
+        self.active_members.as_ref().is_some_and(|members| control.owns_roster(members))
+    }
+
     pub(super) fn seal_planned_voter_roster(
         &self,
         control: &mut MemberControl,

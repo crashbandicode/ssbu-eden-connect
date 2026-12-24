@@ -189,7 +189,7 @@ mod tests {
         }
         assert_eq!(
             Message::encode(TRANSITION_PROPOSAL, &proposal, &mut output),
-            Some(401)
+            Some(HEADER_BYTES + proposal.len())
         );
         let mut certificate = [0; REFERENCE_BYTES + 2 + MAX_CERTIFICATE_VOTES * BALLOT_BYTES];
         certificate[REFERENCE_BYTES] = 1;

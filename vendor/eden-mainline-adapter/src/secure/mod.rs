@@ -10,6 +10,7 @@ mod guest;
 mod host;
 mod marks;
 pub mod member_control;
+pub mod former_chair;
 pub mod migration;
 pub mod planned_handover;
 pub mod reachability;

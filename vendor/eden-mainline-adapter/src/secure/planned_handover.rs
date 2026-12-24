@@ -12,6 +12,26 @@ const PREPARE_LABEL: &[u8] = b"multi/v6/planned-prepare";
 const RETIRE_LABEL: &[u8] = b"multi/v6/planned-retire";
 const TRANSFER_LABEL: &[u8] = b"multi/v6/planned-transfer";
 
+/// Whether the old coordinator gives up its seat along with the role.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Disposition {
+    Leave = 0,
+    Stay = 1,
+}
+
+impl Disposition {
+    fn for_rosters(predecessor: &AuthorityRoster, next: &AuthorityRoster, chair: MemberId) -> Option<Self> {
+        let stays = next.find(chair).is_some();
+        if predecessor.find(chair).is_none()
+            || !predecessor.voters().filter(|voter| stays || voter.member != chair).eq(next.voters())
+        {
+            return None;
+        }
+        Some(if stays { Self::Stay } else { Self::Leave })
+    }
+}
+
 pub struct PlannedHandover<'a> {
     pub predecessor: &'a AuthorityRoster,
     pub survivors: &'a AuthorityRoster,
@@ -20,23 +40,28 @@ pub struct PlannedHandover<'a> {
 }
 
 impl PlannedHandover<'_> {
+    pub fn disposition(&self, chair: MemberId) -> Option<Disposition> {
+        Disposition::for_rosters(self.predecessor, self.survivors, chair)
+    }
+
     fn body(&self, snapshot: &MigrationState, chair: MemberId) -> Option<[u8; BODY_BYTES]> {
         let (room, term, generation) = snapshot.scope();
         let next_term = term.checked_add(1)?;
+        let disposition = self.disposition(chair)?;
         if self.manifest == [0; 32]
             || self.predecessor.scope() != (room, generation)
             || self.survivors.scope() != (room, generation.checked_add(1)?)
             || self.candidate == chair
             || self.survivors.find(self.candidate).is_none()
-            || self.predecessor.find(chair).is_none()
             || !self.predecessor.members().eq(snapshot.members().iter().flatten().map(|entry| entry.member))
-            || !self.predecessor.voters().filter(|entry| entry.member != chair).eq(self.survivors.voters())
+            || disposition == Disposition::Stay && snapshot.planned_attempt().is_none()
         {
             return None;
         }
 
         let mut transfer = Sha256::new();
         transfer.update(TRANSFER_LABEL);
+        transfer.update([disposition as u8]);
         transfer.update(self.manifest);
         transfer.update(self.predecessor.fingerprint());
         transfer.update(self.survivors.fingerprint());
@@ -94,7 +119,8 @@ impl PlannedHandover<'_> {
 
 /// Fixed public part of the sealed Prepare message. The exact snapshot
 /// (which can contain an invite) stays on the encrypted member controls.
-pub const MANIFEST_BYTES: usize = 257;
+const NONCE_END: usize = 257;
+pub const MANIFEST_BYTES: usize = NONCE_END + 1;
 pub const PREPARE_MESSAGE_BYTES: usize = MANIFEST_BYTES + PREPARATION_BYTES;
 
 pub struct Manifest([u8; MANIFEST_BYTES]);
@@ -127,13 +153,14 @@ impl Manifest {
         let next = term.checked_add(1)?;
         let survivor_generation = generation.checked_add(1)?;
         let chair = roster.coordinator();
+        let disposition = Disposition::for_rosters(live, survivors, chair)?;
         if prior_room != room || prior_generation > generation
             || live.scope() != (room, generation) || survivors.scope() != (room, survivor_generation)
             || roster.generation() != generation || nonce == [0; 16]
             || snapshot.planned_chair.is_some_and(|expected| expected != chair)
             || !snapshot.members().iter().flatten().map(|entry| entry.member).eq(roster.members().iter().copied())
             || !live.members().eq(roster.members().iter().copied())
-            || !live.voters().filter(|entry| entry.member != chair).eq(survivors.voters())
+            || disposition == Disposition::Stay && snapshot.planned_attempt().is_none()
         {
             return None;
         }
@@ -147,6 +174,9 @@ impl Manifest {
             map.update(route.member);
             map.update(route.virtual_ip.octets());
         }
+        let mut protected = Sha256::new();
+        protected.update(&snapshot.encode()[..]);
+        protected.update([disposition as u8]);
         let mut bytes = [0; MANIFEST_BYTES];
         bytes[..16].copy_from_slice(&room);
         for (dst, value) in bytes[16..56].as_chunks_mut::<8>().0.iter_mut().zip([
@@ -156,14 +186,15 @@ impl Manifest {
         }
         for (dst, hash) in bytes[56..216].as_chunks_mut::<32>().0.iter_mut().zip([
             prior.fingerprint(), live.fingerprint(), survivors.fingerprint(),
-            map.finalize().into(), Sha256::digest(&snapshot.encode()[..]).into(),
+            map.finalize().into(), protected.finalize().into(),
         ]) {
             dst.copy_from_slice(&hash);
         }
         bytes[216..224].copy_from_slice(&rows);
         bytes[224] = eligible;
         bytes[225..241].copy_from_slice(&candidate);
-        bytes[241..].copy_from_slice(&nonce);
+        bytes[241..NONCE_END].copy_from_slice(&nonce);
+        bytes[NONCE_END] = disposition as u8;
         Some(Self(bytes))
     }
 
@@ -199,7 +230,7 @@ impl Manifest {
     ) -> Option<(Self, Preparation)> {
         let rows = input[216..224].try_into().ok()?;
         let graph = super::reachability::Reachability::new(roster, rows, input[224])?;
-        let nonce = input[241..MANIFEST_BYTES].try_into().ok()?;
+        let nonce = input[241..NONCE_END].try_into().ok()?;
         let manifest = Self::build(snapshot, cohorts, roster, graph, turn, nonce)?;
         let prepared = manifest.match_preparation(input)?;
         snapshot.verifies_preparation(&manifest.plan(cohorts[1], cohorts[2])?, &prepared)

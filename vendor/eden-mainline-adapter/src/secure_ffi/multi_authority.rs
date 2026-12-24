@@ -13,6 +13,8 @@ use super::{
 };
 use crate::secure::{
     SecureRendezvous,
+    former_chair::FormerChairProbe,
+    pairs::PROBE_LEN,
     authority::{
         AuthorityRoster, BALLOT_BYTES, Ballot, LEASE_REQUEST_BYTES, Lease, LeaseAttempt,
         LeaseRequest, RosterTransition, Voter, VoterIdentity,
@@ -1498,4 +1500,183 @@ pub unsafe extern "C" fn eden_room_m3b_follow_staged(
     };
     unsafe { output.write(Box::into_raw(control)) };
     OK
+}
+
+/// Exactly one of host (retiring chair) or snapshot (named successor) is set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_former_begin(
+    host: *mut c_void,
+    snapshot: *const MigrationState,
+    control: *mut MemberControl,
+    plan: *const PlannedInput,
+    prepared: *const [u8; PREPARATION_BYTES],
+    now: u64,
+    entropy: Option<RandomFill>,
+    context: *mut c_void,
+    out: *mut *mut FormerChairProbe,
+) -> u32 {
+    let Some(out) = (unsafe { out.as_mut() }) else { return INVALID; };
+    *out = ptr::null_mut();
+    let (Some(control), Some(plan), Some(prepared), Some(entropy)) = (
+        unsafe { control.as_mut() },
+        unsafe { plan.as_ref().and_then(|input| input.plan()) },
+        unsafe { prepared.as_ref() },
+        entropy,
+    ) else {
+        return INVALID;
+    };
+    let prepared = Preparation::from_bytes(*prepared);
+    let mut entropy = random(entropy, context);
+    let (host_set, snapshot_set) = (!host.is_null(), !snapshot.is_null());
+    match (host_set, snapshot_set) {
+        (true, false) => call(host, |handle| {
+            let probe = handle.room.as_mut().and_then(|room| {
+                room.begin_former_chair(control, &plan, &prepared, now, &mut entropy)
+            });
+            let Some(probe) = probe else { return NO_RESULT; };
+            *out = Box::into_raw(probe);
+            OK
+        }),
+        (false, true) => {
+            let snapshot = unsafe { &*snapshot };
+            let Some(probe) = snapshot.begin_former_chair(control, &plan, &prepared, now, &mut entropy)
+            else { return NO_RESULT; };
+            *out = Box::into_raw(probe);
+            OK
+        }
+        _ => INVALID,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_former_probe(
+    probe: *mut FormerChairProbe, now: u64, out: *mut [u8; PROBE_LEN],
+) -> u32 {
+    let (Some(probe), Some(out)) = (unsafe { probe.as_mut() }, unsafe { out.as_mut() }) else {
+        return INVALID;
+    };
+    let Some(frame) = probe.probe(now) else { return NO_RESULT; };
+    *out = frame;
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_former_receive(
+    probe: *mut FormerChairProbe, from: Endpoint, frame: *const [u8; PROBE_LEN],
+    now: u64, out: *mut [u8; PROBE_LEN], reply: *mut u32,
+) -> u32 {
+    let (Some(probe), Some(frame), Some(out), Some(reply)) = (
+        unsafe { probe.as_mut() }, unsafe { frame.as_ref() }, unsafe { out.as_mut() },
+        unsafe { reply.as_mut() },
+    ) else { return INVALID; };
+    *reply = 0;
+    let Some(action) = probe.receive(from.into(), frame, now) else { return NO_RESULT; };
+    if let Some(frame) = action.reply {
+        *out = frame;
+        *reply = 1;
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_former_shadow(
+    probe: *mut FormerChairProbe, now: u64, endpoint: *mut Endpoint, out: *mut *mut ShadowControl,
+) -> u32 {
+    let (Some(probe), Some(endpoint), Some(out)) = (
+        unsafe { probe.as_mut() }, unsafe { endpoint.as_mut() }, unsafe { out.as_mut() },
+    ) else { return INVALID; };
+    *out = ptr::null_mut();
+    let Some(peer) = probe.endpoint(now) else { return NO_RESULT; };
+    let Some(shadow) = probe.shadow(now) else { return NO_RESULT; };
+    *endpoint = peer.into();
+    *out = Box::into_raw(shadow);
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_former_stop(probe: *mut FormerChairProbe) {
+    if !probe.is_null() {
+        drop(unsafe { Box::from_raw(probe) });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_retire_staying(
+    host: *mut c_void, plan: *const PlannedInput, voter: *const Voter,
+    installed: *const InstalledSurvivors, former: *const ShadowControl, now: u64,
+    out: *mut [u8; RETIREMENT_BYTES],
+) -> u32 {
+    let (Some(plan), Some(voter), Some(installed), Some(former), Some(out)) = (
+        unsafe { plan.as_ref().and_then(|input| input.plan()) },
+        unsafe { voter.as_ref() },
+        unsafe { installed.as_ref() },
+        unsafe { former.as_ref() },
+        unsafe { out.as_mut() },
+    ) else {
+        return INVALID;
+    };
+    call(host, |handle| {
+        let Some(receipt) = handle.room.as_mut().and_then(|room| {
+            room.retire_planned_staying(&plan, voter, now, installed, former)
+        }) else { return NO_RESULT; };
+        *out = *receipt.as_bytes();
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_follow_former(
+    host: *mut c_void, plan: *const PlannedInput, voter: *mut Voter, former: *const ShadowControl,
+    now: u64, request: *const [u8; LEASE_REQUEST_BYTES], ballots: *const [u8; BALLOT_BYTES],
+    count: usize, out: *mut *mut MemberControl,
+) -> u32 {
+    let Some(out) = (unsafe { out.as_mut() }) else { return INVALID; };
+    *out = ptr::null_mut();
+    let (Some(plan), Some(voter), Some(former), Some(request), Some(ballots)) = (
+        unsafe { plan.as_ref().and_then(|input| input.plan()) },
+        unsafe { voter.as_mut() },
+        unsafe { former.as_ref() },
+        unsafe { request.as_ref().and_then(|wire| LeaseRequest::decode(wire)) },
+        unsafe { decode_ballots(ballots, count) },
+    ) else {
+        return INVALID;
+    };
+    call(host, |handle| {
+        let Some(control) = handle.room.as_mut().and_then(|room| {
+            room.follow_former_chair(voter, &plan, (request, &ballots), now, former)
+        }) else { return NO_RESULT; };
+        *out = Box::into_raw(control);
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_staying_pairs_prepare(
+    host: *mut c_void, plan: *const PlannedInput, now: u64, out: *mut *mut RetainedPairs,
+) -> u32 {
+    let Some(out) = (unsafe { out.as_mut() }) else { return INVALID; };
+    *out = ptr::null_mut();
+    let Some(plan) = (unsafe { plan.as_ref().and_then(|input| input.plan()) }) else {
+        return INVALID;
+    };
+    call(host, |handle| {
+        let Some(pairs) = handle.room.as_mut().and_then(|room| room.prepare_staying_pairs(&plan, now))
+        else { return NO_RESULT; };
+        *out = Box::into_raw(Box::new(pairs));
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_staying_pairs_commit(
+    host: *mut c_void, pairs: *mut RetainedPairs, now: u64,
+) -> u32 {
+    let Some(pairs) = (unsafe { pairs.as_mut() }) else { return INVALID; };
+    call(host, |handle| {
+        if handle.room.as_mut().is_some_and(|room| room.commit_staying_pairs(pairs, now)) {
+            OK
+        } else {
+            NO_RESULT
+        }
+    })
 }

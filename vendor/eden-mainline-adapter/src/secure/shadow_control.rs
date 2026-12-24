@@ -44,6 +44,16 @@ impl ShadowControl {
         Self { route, snapshot, control, side, member, transfer, local: 0, remote: 0, pending: false }
     }
 
+    pub(super) fn belongs_to(&self, live: &std::sync::Arc<()>) -> bool {
+        self.snapshot.ptr_eq(&std::sync::Arc::downgrade(live))
+    }
+
+    pub(super) fn installed_former_chair(&self, member: MemberId) -> bool {
+        self.member == member && self.side == MemberSide::Member
+            && self.route.former_chair == Some(self.transfer)
+            && self.confirmed(ShadowPhase::Installed)
+    }
+
     fn live(&self) -> bool {
         self.snapshot.strong_count() != 0 && self.route.live()
     }
@@ -144,6 +154,21 @@ impl InstalledSurvivors {
         }
         self.seen |= bit;
         true
+    }
+
+    pub(super) fn verifies_with_chair(
+        &self, prepared: &Preparation, plan: &PlannedHandover<'_>, former: &ShadowControl,
+        chair: MemberId, scope: ([u8; 16], u64, u64),
+    ) -> bool {
+        let Some(index) = self.names.iter().position(|slot| *slot == Some(chair)) else {
+            return false;
+        };
+        let chair_bit = 1 << index;
+        self.seen & chair_bit == 0 && self.seen | chair_bit == self.all
+            && former.transfer == self.transfer && former.installed_former_chair(chair)
+            && former.route.matches(scope.0, scope.1, scope.2, chair, plan.candidate)
+            && prepared.as_bytes()[32..64] == self.transfer
+            && self.names.iter().flatten().copied().eq(plan.survivors.members())
     }
 
     pub(super) fn verifies(&self, prepared: &Preparation, plan: &PlannedHandover<'_>) -> bool {

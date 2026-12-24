@@ -70,6 +70,14 @@ impl RetainedPairs {
         true
     }
 
+    pub(super) fn accept_local_retirement(&mut self, retirement: &Retirement) -> bool {
+        if self.retired || retirement.as_bytes()[32..64] != self.transfer.digest {
+            return false;
+        }
+        self.retired = true;
+        true
+    }
+
     pub fn remove(&mut self, member: MemberId) {
         if let Some(slot) = self.survivors.iter_mut().find(|slot| **slot == Some(member)) {
             *slot = None;

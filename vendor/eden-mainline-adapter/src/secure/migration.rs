@@ -20,7 +20,7 @@ pub const SNAPSHOT_BYTES: usize = 252;
 
 // Both endpoints verify the exact signed retirement and the elected lease
 // before using this binding. Preserve the lease-only path for legacy restores.
-fn active_context(retired: &Retirement, lease_digest: [u8; 32]) -> [u8; 32] {
+pub(super) fn active_context(retired: &Retirement, lease_digest: [u8; 32]) -> [u8; 32] {
     Sha256::new()
         .chain_update(b"multi/v6/planned-active")
         .chain_update(Sha256::digest(retired.as_bytes()))
@@ -60,6 +60,7 @@ pub struct VerifiedRoute {
     route_live: Weak<()>,
     migration: Zeroizing<[u8; 32]>,
     pub(super) shadow_nonces: Arc<super::shadow_control::ShadowNonces>,
+    pub(super) former_chair: Option<[u8; 32]>,
 }
 
 impl VerifiedRoute {
@@ -68,7 +69,7 @@ impl VerifiedRoute {
         route_live: Weak<()>, migration: Zeroizing<[u8; 32]>,
         shadow_nonces: Arc<super::shadow_control::ShadowNonces>,
     ) -> Self {
-        Self { pair, local, endpoint, member_live, route_live, migration, shadow_nonces }
+        Self { pair, local, endpoint, member_live, route_live, migration, shadow_nonces, former_chair: None }
     }
 
     pub(super) fn live(&self) -> bool {
@@ -78,10 +79,15 @@ impl VerifiedRoute {
     pub(super) fn member_control(
         &self, certificate: &[u8; 32], grant: Grant, side: MemberSide,
     ) -> Box<MemberControl> {
-        self.control_in_domain(certificate, grant, side, b"multi/v6/member-migration/control")
+        let domain = if self.former_chair.is_some() {
+            &b"multi/v6/former-chair/active"[..]
+        } else {
+            &b"multi/v6/member-migration/control"[..]
+        };
+        self.control_in_domain(certificate, grant, side, domain)
     }
 
-    fn control_in_domain(
+    pub(super) fn control_in_domain(
         &self, certificate: &[u8; 32], grant: Grant, side: MemberSide, domain: &[u8],
     ) -> Box<MemberControl> {
         let mut exporter = Zeroizing::new([0; 32]);
@@ -91,7 +97,7 @@ impl VerifiedRoute {
         Box::new(MemberControl::new(grant, &exporter, side))
     }
 
-    fn matches(
+    pub(super) fn matches(
         &self,
         room: [u8; 16],
         term: u64,
@@ -409,6 +415,23 @@ impl MigrationState {
         }))
     }
 
+    pub fn begin_former_chair(
+        &self, control: &mut MemberControl, plan: &PlannedHandover<'_>,
+        prepared: &Preparation, now_ms: u64, entropy: &mut impl super::Entropy,
+    ) -> Option<Box<super::former_chair::FormerChairProbe>> {
+        let source = &self.cohort.as_ref()?.1;
+        if !control.owns_snapshot(source) {
+            return None;
+        }
+        super::former_chair::FormerChairProbe::new(
+            self, control, plan, prepared, now_ms, entropy,
+        )
+    }
+
+    pub(super) fn lifetime(&self) -> Option<Weak<()>> {
+        Some(self.cohort.as_ref()?.1.clone())
+    }
+
     /// Stage an authenticated successor control without acquiring a lease,
     /// claiming the snapshot, or becoming an admission authority.
     pub fn prepare_shadow(
@@ -416,7 +439,8 @@ impl MigrationState {
         member: MemberId, side: MemberSide, route: VerifiedRoute,
     ) -> Option<super::shadow_control::ShadowControl> {
         if !self.verifies_preparation(plan, prepared) || plan.survivors.find(member).is_none()
-            || member == plan.candidate
+            || member == plan.candidate || route.former_chair.is_some()
+            || self.planned_chair == Some(member)
         {
             return None;
         }
@@ -448,9 +472,11 @@ impl MigrationState {
     ) -> Option<Successor> {
         use super::shadow_control::ShadowPhase;
 
-        let transfer = &receipts.0.as_bytes()[32..64];
+        let transfer: &[u8; 32] = receipts.0.as_bytes()[32..64].try_into().ok()?;
         if staged.len() > 7 || staged.iter().enumerate().any(|(index, control)| {
-            control.side != MemberSide::Coordinator || control.transfer != transfer
+            control.side != MemberSide::Coordinator || control.transfer != *transfer
+                || (self.planned_chair == Some(control.member))
+                    != (control.route.former_chair.as_ref() == Some(transfer))
                 || !control.confirmed(ShadowPhase::Installed)
                 || staged[..index].iter().any(|old| old.member == control.member)
         }) {
@@ -556,7 +582,7 @@ impl MigrationState {
         Some(route.member_control(&context, grant, MemberSide::Member))
     }
 
-    fn migrated_grant(&self, member: MemberId, term: u64, roster: u64) -> Option<Grant> {
+    pub(super) fn migrated_grant(&self, member: MemberId, term: u64, roster: u64) -> Option<Grant> {
         Some(Grant {
             room: self.room,
             member,
@@ -580,7 +606,7 @@ impl MigrationState {
         clocks: (u64, u64),
         routes: &[VerifiedRoute],
     ) -> Option<Successor> {
-        if self.planned_only {
+        if self.planned_only || routes.iter().any(|route| route.former_chair.is_some()) {
             return None;
         }
         let context = lease.digest();

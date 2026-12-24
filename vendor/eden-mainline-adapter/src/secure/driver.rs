@@ -284,6 +284,7 @@ struct FrozenAdmission {
     attempt: [u8; 32],
     until: u64,
     snapshot: Option<Box<super::migration::MigrationState>>,
+    proof_life: std::sync::Arc<()>,
     prepared: Option<super::planned_handover::Preparation>,
 }
 
@@ -299,10 +300,18 @@ struct StandbyRoute {
     route: std::sync::Weak<()>,
 }
 
+struct RetiredAdmission {
+    manifest: [u8; 32],
+    receipt: super::planned_handover::Retirement,
+    until: u64,
+    former_chair: Option<std::sync::Arc<()>>,
+    survivors: [u8; 32],
+}
+
 enum PlannedAdmission {
     Serving,
     Frozen(Box<FrozenAdmission>),
-    Retired([u8; 32], super::planned_handover::Retirement, u64),
+    Retired(Box<RetiredAdmission>),
     Standby(Box<StandbyAdmission>),
 }
 
@@ -616,6 +625,8 @@ impl SecureRendezvous {
             let PlannedAdmission::Frozen(frozen) = &self.planned_admission else { return None; };
             snapshot.restrict_to_planned();
             snapshot.bind_planned_attempt(frozen.attempt);
+            snapshot.planned_chair = Some(roster.coordinator());
+            snapshot.bind_cohort(host.unarmed_cohort()?.0, std::sync::Arc::downgrade(&frozen.proof_life));
         }
         Some(snapshot)
     }
@@ -935,7 +946,8 @@ impl SecureRendezvous {
         else { return false; };
         self.revoke_waiting(now, revision);
         self.planned_admission = PlannedAdmission::Frozen(Box::new(FrozenAdmission {
-            manifest, attempt: manifest, until, snapshot: None, prepared: None,
+            manifest, attempt: manifest, until, snapshot: None,
+            proof_life: std::sync::Arc::new(()), prepared: None,
         }));
         true
     }
@@ -1062,13 +1074,44 @@ impl SecureRendezvous {
         Some(super::shadow_control::InstalledSurvivors::from_prepared(plan, prepared))
     }
 
+    /// Stage the old coordinator's replacement transport while the existing
+    /// control is still live. The signed preparation binds both roles.
+    pub fn begin_former_chair(
+        &mut self, control: &mut super::member_control::MemberControl,
+        plan: &super::planned_handover::PlannedHandover<'_>,
+        prepared: &super::planned_handover::Preparation, now: u64, entropy: &mut impl Entropy,
+    ) -> Option<Box<super::former_chair::FormerChairProbe>> {
+        let now = self.sample().max(now);
+        let PlannedAdmission::Frozen(frozen) = &self.planned_admission else { return None; };
+        if now >= frozen.until || frozen.prepared.as_ref()?.as_bytes() != prepared.as_bytes() {
+            return None;
+        }
+        if !self.host.as_ref()?.owns_control(control) {
+            return None;
+        }
+        control.check_live_coordinator()?;
+        super::former_chair::FormerChairProbe::new(
+            frozen.snapshot.as_ref()?, control, plan, prepared, now, entropy,
+        )
+    }
+
     /// End the old authority only after each authenticated control reports
     /// installation of its replacement leg and delivery boundary.
     pub fn retire_planned_ready(
         &mut self, plan: &super::planned_handover::PlannedHandover<'_>,
         voter: &super::authority::Voter, now: u64, installed: &super::shadow_control::InstalledSurvivors,
     ) -> Option<&super::planned_handover::Retirement> {
-        self.commit_planned_retirement(plan, voter, now, Some(installed))
+        self.commit_planned_retirement(plan, voter, now, Some((installed, None)))
+    }
+
+    /// As above, with the old coordinator's own authenticated installation
+    /// on the replacement leg as well as every remote Installed report.
+    pub fn retire_planned_staying(
+        &mut self, plan: &super::planned_handover::PlannedHandover<'_>,
+        voter: &super::authority::Voter, now: u64,
+        installed: &super::shadow_control::InstalledSurvivors, former: &super::shadow_control::ShadowControl,
+    ) -> Option<&super::planned_handover::Retirement> {
+        self.commit_planned_retirement(plan, voter, now, Some((installed, Some(former))))
     }
 
     /// Retry only. Initial signing always requires retire_planned_ready,
@@ -1083,7 +1126,7 @@ impl SecureRendezvous {
     fn commit_planned_retirement(
         &mut self, plan: &super::planned_handover::PlannedHandover<'_>,
         voter: &super::authority::Voter, now: u64,
-        installed: Option<&super::shadow_control::InstalledSurvivors>,
+        installed: Option<(&super::shadow_control::InstalledSurvivors, Option<&super::shadow_control::ShadowControl>)>,
     ) -> Option<&super::planned_handover::Retirement> {
         let now = self.sample().max(now);
         if self.retired_control_until().is_some_and(|until| now >= until) {
@@ -1093,7 +1136,17 @@ impl SecureRendezvous {
             let PlannedAdmission::Frozen(frozen) = &self.planned_admission else { return None; };
             let snapshot = frozen.snapshot.as_ref()?;
             let prepared = frozen.prepared.as_ref()?;
-            if !installed.is_some_and(|installed| installed.verifies(prepared, plan)) {
+            let chair = voter.identity().member;
+            let staying = plan.disposition(chair)? == super::planned_handover::Disposition::Stay;
+            if !installed.is_some_and(|(installed, former)| {
+                if staying {
+                    former.is_some_and(|former| installed.verifies_with_chair(
+                        prepared, plan, former, chair, snapshot.scope(),
+                    ))
+                } else {
+                    former.is_none() && installed.verifies(prepared, plan)
+                }
+            }) {
                 return None;
             }
             if frozen.manifest != plan.manifest || now >= frozen.until
@@ -1104,6 +1157,7 @@ impl SecureRendezvous {
             }
             let body = plan.retirement_body(snapshot, voter)?;
             let until = frozen.until;
+            let former_chair = staying.then(|| frozen.proof_life.clone());
             if prepared.as_bytes()[..80] != body {
                 return None;
             }
@@ -1113,13 +1167,14 @@ impl SecureRendezvous {
                 return None;
             }
             self.retire();
-            self.planned_admission = PlannedAdmission::Retired(
-                plan.manifest, super::planned_handover::Retirement::sign(body, voter), until,
-            );
+            self.planned_admission = PlannedAdmission::Retired(Box::new(RetiredAdmission {
+                manifest: plan.manifest, receipt: super::planned_handover::Retirement::sign(body, voter),
+                until, former_chair, survivors: plan.survivors.fingerprint(),
+            }));
         }
         match &self.planned_admission {
-            PlannedAdmission::Retired(manifest, receipt, until)
-                if *manifest == plan.manifest && now < *until => Some(receipt),
+            PlannedAdmission::Retired(retired)
+                if retired.manifest == plan.manifest && now < retired.until => Some(&retired.receipt),
             _ => None,
         }
     }
@@ -1127,16 +1182,71 @@ impl SecureRendezvous {
     /// The caller may keep only the previously authenticated migration
     /// control carrier until this existing transfer deadline.
     pub fn retired_control_until(&self) -> Option<u64> {
-        match self.planned_admission {
-            PlannedAdmission::Retired(_, _, until) if until != 0 => Some(until),
+        match &self.planned_admission {
+            PlannedAdmission::Retired(retired) if retired.until != 0 => Some(retired.until),
             _ => None,
         }
     }
 
     pub fn finish_retired_control(&mut self) {
-        if let PlannedAdmission::Retired(_, _, until) = &mut self.planned_admission {
-            *until = 0;
+        if let PlannedAdmission::Retired(retired) = &mut self.planned_admission {
+            retired.until = 0;
+            retired.former_chair = None;
         }
+    }
+
+    /// The outgoing chair may also own pairs retained from an earlier
+    /// hand-over. Stage them from the same authenticated frozen snapshot.
+    pub fn prepare_staying_pairs(
+        &mut self, plan: &super::planned_handover::PlannedHandover<'_>, now: u64,
+    ) -> Option<super::pair_handover::RetainedPairs> {
+        let now = self.sample().max(now);
+        let PlannedAdmission::Frozen(frozen) = &self.planned_admission else { return None; };
+        let snapshot = frozen.snapshot.as_ref()?;
+        if now >= frozen.until || plan.manifest != frozen.manifest
+            || plan.disposition(snapshot.planned_chair?)? != super::planned_handover::Disposition::Stay
+        {
+            return None;
+        }
+        super::pair_handover::RetainedPairs::prepare(snapshot, plan, frozen.prepared.as_ref()?)
+    }
+
+    /// Commit only this worker's irrevocably retired attempt, in the old
+    /// control window. A caller cannot supply a retirement receipt here.
+    pub fn commit_staying_pairs(&mut self, pairs: &mut super::pair_handover::RetainedPairs, now: u64) -> bool {
+        let now = self.sample().max(now);
+        let PlannedAdmission::Retired(retired) = &self.planned_admission else { return false; };
+        now < retired.until && retired.former_chair.is_some() && pairs.accept_local_retirement(&retired.receipt)
+    }
+
+    /// Consume the old coordinator's one remaining follower attach. The old
+    /// authority has already been fenced. Retry of Retire remains independent.
+    pub fn follow_former_chair(
+        &mut self, voter: &mut super::authority::Voter,
+        plan: &super::planned_handover::PlannedHandover<'_>,
+        certificate: (super::authority::LeaseRequest, &[super::authority::Ballot]),
+        now: u64, staged: &super::shadow_control::ShadowControl,
+    ) -> Option<Box<super::member_control::MemberControl>> {
+        let now = self.sample().max(now);
+        let PlannedAdmission::Retired(retired) = &mut self.planned_admission else { return None; };
+        let life = retired.former_chair.as_ref()?;
+        let grant = staged.control.grant();
+        let (request, votes) = certificate;
+        if now >= retired.until || plan.manifest != retired.manifest
+            || plan.survivors.fingerprint() != retired.survivors
+            || plan.candidate != retired.receipt.as_bytes()[64..80]
+            || staged.transfer != retired.receipt.as_bytes()[32..64] || !staged.belongs_to(life)
+            || !staged.installed_former_chair(voter.identity().member)
+            || grant.coordinator_generation != request.term || request.coordinator != plan.candidate
+            || voter.predecessor != Some(plan.predecessor.fingerprint())
+        {
+            return None;
+        }
+        voter.accept_certificate(plan.survivors, request, votes, now)?;
+        let context = super::migration::active_context(&retired.receipt, request.digest());
+        let control = staged.route.member_control(&context, grant, staged.side);
+        retired.former_chair = None;
+        Some(control)
     }
 
     /// Commit the previously staged instance after the caller installs every

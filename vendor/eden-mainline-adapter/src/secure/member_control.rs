@@ -10,7 +10,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::authority::{AuthorityRoster, Voter, VoterIdentity};
+use super::authority::{AuthorityRoster, MemberId, Voter, VoterIdentity};
 use super::authority_control::{Message, PAYLOAD_MAX as AUTHORITY_MESSAGE_MAX};
 use super::control::Grant;
 use super::migration::{MigrationState, SNAPSHOT_BYTES};
@@ -146,6 +146,7 @@ pub struct MemberControl {
     voter_key_sent: bool,
     voter_roster_seen: bool,
     planned_attempt: Option<[u8; 32]>,
+    former_chair_transfer: Option<[u8; 32]>,
     cohort: Option<[u8; 32]>,
     latest_snapshot: Option<Arc<()>>,
     adopted: Arc<std::sync::atomic::AtomicBool>,
@@ -186,6 +187,7 @@ impl MemberControl {
             voter_key_sent: false,
             voter_roster_seen: false,
             planned_attempt: None,
+            former_chair_transfer: None,
             cohort: None,
             latest_snapshot: None,
             adopted: Arc::default(),
@@ -201,6 +203,50 @@ impl MemberControl {
 
     pub fn grant(&self) -> Grant {
         self.grant
+    }
+
+    pub(super) fn owns_snapshot(&self, snapshot: &Weak<()>) -> bool {
+        self.side == MemberSide::Member
+            && self.latest_snapshot.as_ref().is_some_and(|live| Arc::downgrade(live).ptr_eq(snapshot))
+    }
+
+    pub(super) fn check_live_coordinator(&self) -> Option<()> {
+        let (seat, active) = self.authority.as_ref()?;
+        let active = active.upgrade()?;
+        let live = active.try_lock().ok()?;
+        (self.side == MemberSide::Coordinator
+            && live.matches(self.roster?, *seat, self.grant.member)).then_some(())
+    }
+
+    pub(super) fn former_chair_key(
+        &mut self, scope: ([u8; 16], u64, u64), members: (MemberId, MemberId),
+        attempt: [u8; 32], transfer: [u8; 32],
+    ) -> Option<(MemberSide, Zeroizing<[u8; 32]>)> {
+        let (room, term, generation) = scope;
+        let (chair, next) = members;
+        let roster = self.roster?;
+        if self.grant.room != room || self.grant.coordinator_generation != term
+            || self.grant.member != next || roster.coordinator != chair
+            || roster.generation != generation || self.addresses.is_none()
+            || self.planned_attempt != Some(attempt) || self.former_chair_transfer == Some(transfer)
+        {
+            return None;
+        }
+        let mut input = Zeroizing::new([0u8; 64]);
+        let (hub, member) = match self.side {
+            MemberSide::Coordinator => (&self.send, &self.receive),
+            MemberSide::Member => (&self.receive, &self.send),
+        };
+        input[..32].copy_from_slice(&hub[..]);
+        input[32..].copy_from_slice(&member[..]);
+        let mut key = Zeroizing::new([0; 32]);
+        Hkdf::<Sha256>::new(Some(&transfer), &input[..]).expand_multi_info(
+            &[b"multi/v6/former-chair/exporter", &room, &term.to_be_bytes(), &generation.to_be_bytes(),
+                &attempt, &chair, &next],
+            &mut key[..],
+        ).ok()?;
+        self.former_chair_transfer = Some(transfer);
+        Some((self.side, key))
     }
 
     /// Seal a strictly newer committed roster for this connection. The
@@ -221,6 +267,7 @@ impl MemberControl {
         self.addresses = None;
         self.voter_roster_seen = false;
         self.planned_attempt = None;
+        self.former_chair_transfer = None;
         self.cohort = None;
         self.latest_snapshot = None;
         self.introduced = [[0; 16]; 7];
@@ -248,6 +295,7 @@ impl MemberControl {
         self.addresses = None;
         self.voter_roster_seen = false;
         self.planned_attempt = None;
+        self.former_chair_transfer = None;
         self.cohort = None;
         self.latest_snapshot = None;
         self.introduced = [[0; 16]; 7];

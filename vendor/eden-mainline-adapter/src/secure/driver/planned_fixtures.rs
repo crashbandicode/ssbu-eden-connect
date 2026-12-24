@@ -540,3 +540,165 @@ fn returning_work_cannot_cross_between_room_workers() {
     assert!(!current.finish_reopen(late.run(), utc, now, &mut entropy(12)).unwrap());
     assert!(current.finish_reopen(active.run(), utc, now, &mut entropy(13)).unwrap());
 }
+
+#[test]
+fn planned_stay_reproves_former_chair_before_fencing_and_preserves_its_seat() {
+    use crate::secure::{
+        member_control::RosterAddresses,
+        planned_handover::{Disposition, Manifest, Preparation, PREPARE_MESSAGE_BYTES},
+        reachability::{Collection, Reachability},
+        shadow_control::{SHADOW_FRAME_BYTES, ShadowPhase, installed_report},
+    };
+
+    let mut source = persistent();
+    let mut chair = Voter::new(ROOM, [2; 16], &mut entropy(2)).unwrap();
+    let mut next = Voter::new(ROOM, [3; 16], &mut entropy(3)).unwrap();
+    let voters = [chair.identity(), next.identity()];
+    let old = AuthorityRoster::new(ROOM, GENERATION, &voters).unwrap();
+    let survivors = AuthorityRoster::new(ROOM, GENERATION + 1, &voters).unwrap();
+    let grant = Grant {
+        room: ROOM, member: voters[1].member, coordinator_generation: TERM,
+        roster_generation: GENERATION - 1, capacity: 4,
+    };
+    let mut hub = MemberControl::new(grant, &[7; 32], MemberSide::Coordinator);
+    let mut guest = MemberControl::new(grant, &[7; 32], MemberSide::Member);
+    let host = source.host.as_mut().unwrap();
+    host.restore(ROOM, voters[0].member, GENERATION, 0, 40_000);
+    assert!(host.set_coordinator_generation(TERM));
+    let chair_endpoint = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 20_002);
+    let next_endpoint = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 20_003);
+    let old_seat = host.restore_active(next_endpoint, voters[1].member, &mut hub).unwrap();
+
+    let mut names = [[0; 16]; 8];
+    let mut addresses = [Ipv4Addr::UNSPECIFIED; 8];
+    for (index, voter) in voters.iter().enumerate() {
+        names[index] = voter.member;
+        addresses[index] = fixture_addr(2 + index as u8);
+    }
+    let roster = Roster::new(GENERATION, voters[0].member, names).unwrap();
+    let map = RosterAddresses { generation: GENERATION, addresses };
+    let mut wire = [0; 544];
+    let len = hub.seal_roster(roster, &mut wire).unwrap();
+    assert!(guest.open_roster(&wire[..len]).is_some());
+    let len = hub.seal_addresses(map, &mut wire).unwrap();
+    assert!(guest.open_addresses(&wire[..len]).is_some());
+    let len = guest.seal_voter_key(&next, &mut wire).unwrap();
+    assert!(hub.open_voter_key(&wire[..len]) == Some(voters[1]));
+
+    // Same connection, different frozen attempt. The abandoned proof cannot
+    // emit a probe or fulfill an installation in the later attempt.
+    let mut abandoned = None;
+    let graph = Reachability::new(&roster, [0; 8], 1 << 1).unwrap();
+    let cohorts = [&old, &old, &survivors];
+    for index in 0u8..2 {
+        let now = u64::from(index) * 10;
+        let nonce = [11 + index; 16];
+        let anchor = Manifest::freeze_anchor(nonce);
+        assert!(source.freeze_planned(anchor, now));
+        let len = source.seal_planned_voter_roster(&mut hub, &old, &chair, now, &mut wire).unwrap();
+        let opened = guest.open_voter_roster(&next, &wire[..len]).unwrap();
+        assert!(chair.register_planned(&old) && next.register_planned(&opened));
+        let len = source.seal_live_migration(&mut hub, UTC + now, now, &mut wire).unwrap();
+        let snapshot = guest.open_migration(&wire[..len]).unwrap();
+        let collection = Collection { room: ROOM, term: TERM, roster_generation: GENERATION, nonce };
+        let manifest = source.seal_frozen_manifest(collection, cohorts, &roster, graph, 0).unwrap();
+        assert_eq!(manifest.as_bytes()[257], Disposition::Stay as u8);
+        let plan = manifest.plan(&old, &survivors).unwrap();
+        let prepared = Preparation::from_bytes(
+            *source.prepare_planned(&plan, &chair, now).unwrap().as_bytes(),
+        );
+        let mut public = [0; PREPARE_MESSAGE_BYTES];
+        manifest.encode(&prepared, &mut public).unwrap();
+        assert!(Manifest::verify(&public, &snapshot, cohorts, &roster, 0).is_some());
+        public[257] = Disposition::Leave as u8;
+        assert!(Manifest::verify(&public, &snapshot, cohorts, &roster, 0).is_none());
+        let mut a = source.begin_former_chair(&mut hub, &plan, &prepared, now, &mut entropy(8)).unwrap();
+        let mut b = snapshot.begin_former_chair(&mut guest, &plan, &prepared, now, &mut entropy(9)).unwrap();
+        assert!(source.begin_former_chair(&mut hub, &plan, &prepared, now, &mut entropy(8)).is_none());
+        assert!(a.shadow(now).is_none() && b.shadow(now).is_none());
+        let probe = a.probe(now + 1).unwrap();
+        if index == 0 {
+            assert!(source.cancel_planned(plan.manifest));
+            assert!(a.probe(now + 1).is_none());
+            assert!(source.set_waiting_eligible(true, now + 1));
+            assert!(source.admission_dispatch_allowed(now + 1));
+            abandoned = Some(probe);
+            continue;
+        }
+        assert!(b.receive(chair_endpoint, &abandoned.unwrap(), now + 1).is_none());
+        let answer = b.receive(chair_endpoint, &probe, now + 1).unwrap().reply.unwrap();
+        let confirm = a.receive(next_endpoint, &answer, now + 2).unwrap().reply.unwrap();
+        let finish = b.receive(chair_endpoint, &confirm, now + 3).unwrap().reply.unwrap();
+        a.receive(next_endpoint, &finish, now + 4).unwrap();
+        assert_eq!(a.endpoint(now + 4), Some(next_endpoint));
+        assert_eq!(b.endpoint(now + 4), Some(chair_endpoint));
+
+        let mut a_leg = a.shadow(now + 4).unwrap();
+        let mut b_leg = b.shadow(now + 4).unwrap();
+        assert!(a.shadow(now + 4).is_none() && b.shadow(now + 4).is_none());
+        let mut retained = source.prepare_staying_pairs(&plan, now + 4).unwrap();
+        assert!(!source.commit_staying_pairs(&mut retained, now + 4));
+        let mut installed = source.planned_survivors(&plan, &chair, now + 4).unwrap();
+        let mut report = [0; 72];
+        let mut workspace = [0; 72];
+        let len = installed_report(prepared.as_bytes()[32..64].try_into().unwrap(), [4; 32], &mut report).unwrap();
+        let len = guest.seal_authority_message(&report[..len], &mut wire).unwrap();
+        assert!(hub.accept_installed_survivor(&wire[..len], &mut installed, &mut workspace));
+        assert!(source.retire_planned_staying(&plan, &chair, now + 4, &installed, &a_leg).is_none());
+        for (phase, boundary) in [(ShadowPhase::Ready, [0; 32]), (ShadowPhase::Installed, [4; 32])] {
+            let mut a_frame = [0; SHADOW_FRAME_BYTES];
+            let mut b_frame = [0; SHADOW_FRAME_BYTES];
+            a_leg.seal(phase, boundary, &mut a_frame).unwrap();
+            b_leg.seal(phase, boundary, &mut b_frame).unwrap();
+            assert!(a_leg.queued(phase) && b_leg.queued(phase));
+            assert!(a_leg.open(phase, boundary, &b_frame));
+            assert!(b_leg.open(phase, boundary, &a_frame));
+        }
+        assert!(source.retire_planned_ready(&plan, &chair, now + 4, &installed).is_none());
+        let retired = Retirement::from_bytes(
+            *source.retire_planned_staying(&plan, &chair, now + 4, &installed, &a_leg)
+                .unwrap().as_bytes(),
+        );
+        assert!(source.authority_retired && source.seat_live(old_seat, now + 4));
+        assert!(!source.admission_dispatch_allowed(now + 4) && !source.cancel_planned(plan.manifest));
+        assert!(source.commit_staying_pairs(&mut retained, now + 4));
+        assert!(!source.commit_staying_pairs(&mut retained, now + 4));
+
+        let transition = RosterTransition::new(&old, &survivors).unwrap();
+        let joint = [
+            chair.vote_transition(&transition, now + 5).unwrap(),
+            next.vote_transition(&transition, now + 5).unwrap(),
+        ];
+        let joint = transition.commit(&joint, &joint).unwrap();
+        assert!(chair.install_transition(joint) && next.install_transition(joint));
+        let attempt = LeaseAttempt::begin(&survivors, &next, TERM + 1, 1, now + 6, &mut entropy(16)).unwrap();
+        let request = attempt.request();
+        let votes = [
+            chair.vote(&survivors, request, now + 7).unwrap(),
+            next.vote(&survivors, request, now + 7).unwrap(),
+        ];
+        let lease = attempt.finish(&survivors, &votes, now + 8).unwrap();
+        let ready = snapshot.authorize_staged(lease, &next, &plan, (&prepared, &retired),
+            (now + 9, UTC + now + 9), &[&b_leg]).unwrap();
+        let mut restored = SecureRendezvous::new_successor(
+            dht(), ready, None, (now + 9, UTC + now + 9), &mut entropy(14),
+        ).unwrap();
+        let seat = restored.seats[0].as_mut().unwrap();
+        assert_eq!(seat.route.member.member, voters[0].member);
+        assert_eq!(seat.route.member.virtual_ip, addresses[0]);
+        assert_eq!(seat.route.endpoint, chair_endpoint);
+        assert!(!restored.driver.admission_dispatch_allowed(now + 9));
+        assert!(source.follow_former_chair(&mut chair, &plan, (request, &votes[..1]), now + 9, &a_leg).is_none());
+        let mut regular = source.follow_former_chair(&mut chair, &plan, (request, &votes), now + 9, &a_leg).unwrap();
+        assert!(source.follow_former_chair(&mut chair, &plan, (request, &votes), now + 9, &a_leg).is_none());
+        assert_eq!(regular.grant(), seat.route.control.grant());
+        assert!(restored.driver.activate_planned(plan.manifest, &[seat.seat], now + 9));
+        assert!(restored.driver.set_waiting_eligible(true, now + 9));
+        assert!(restored.driver.admission_dispatch_allowed(now + 9));
+        source.finish_retired_control();
+        assert!(!source.admission_dispatch_allowed(now + 9));
+        let restored_roster = Roster::new(GENERATION + 1, voters[1].member, names).unwrap();
+        let len = seat.route.control.seal_roster(restored_roster, &mut wire).unwrap();
+        assert!(regular.open_roster(&wire[..len]).is_some());
+    }
+}

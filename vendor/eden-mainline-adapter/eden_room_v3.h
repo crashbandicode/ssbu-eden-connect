@@ -520,9 +520,43 @@ uint32_t eden_room_m3b_follow_staged(
     const uint8_t prepared[144], const uint8_t retired[144], const eden_room_m3b_shadow*,
     uint64_t now_ms, const uint8_t request[EDEN_ROOM_M3_LEASE_REQUEST_LEN],
     const uint8_t (*ballots)[EDEN_ROOM_M3_BALLOT_LEN], size_t count, eden_room_m2_control**);
+/* Stay only. Exactly one of the retiring host and the successor snapshot
+   is non-NULL. Pass the existing admitted A-B control for that side.
+   Send proof and reply frames on the room socket at the pair-proof cadence.
+   Use the proved endpoint for the replacement reliable control. Keep the
+   proof handle and shadow alive through attach. Both are caller-owned. */
+typedef struct eden_room_m3b_former_chair eden_room_m3b_former_chair;
+uint32_t eden_room_m3b_former_begin(eden_room_v3_handle* retiring, const eden_room_m3_snapshot* successor,
+    eden_room_m2_control*, const eden_room_m3b_plan*, const uint8_t prepared[144], uint64_t now_ms,
+    eden_room_v3_entropy, void* entropy_context, eden_room_m3b_former_chair**);
+uint32_t eden_room_m3b_former_probe(eden_room_m3b_former_chair*, uint64_t now_ms,
+    uint8_t out[EDEN_ROOM_M2_PROBE_BYTES]);
+/* When reply is 1 send out back to from; reply is reset on entry. */
+uint32_t eden_room_m3b_former_receive(eden_room_m3b_former_chair*, eden_dht_endpoint from,
+    const uint8_t frame[EDEN_ROOM_M2_PROBE_BYTES], uint64_t now_ms,
+    uint8_t out[EDEN_ROOM_M2_PROBE_BYTES], uint32_t* reply);
+uint32_t eden_room_m3b_former_shadow(eden_room_m3b_former_chair*, uint64_t now_ms,
+    eden_dht_endpoint* proved, eden_room_m3b_shadow**);
+void eden_room_m3b_former_stop(eden_room_m3b_former_chair*);
+uint32_t eden_room_m3b_retire_staying(eden_room_v3_handle*, const eden_room_m3b_plan*,
+    const eden_room_m3_voter*, const eden_room_m3b_installed*, const eden_room_m3b_shadow* former,
+    uint64_t now_ms, uint8_t out[144]);
+/* One-use former-chair attachment after Retire. The returned member control
+   has normal member ownership. Finish the old control only after the switch. */
+uint32_t eden_room_m3b_follow_former(eden_room_v3_handle*, const eden_room_m3b_plan*,
+    eden_room_m3_voter*, const eden_room_m3b_shadow*, uint64_t now_ms,
+    const uint8_t request[EDEN_ROOM_M3_LEASE_REQUEST_LEN],
+    const uint8_t (*ballots)[EDEN_ROOM_M3_BALLOT_LEN], size_t count, eden_room_m2_control**);
+
+/* Only needed if the outgoing chair already owns retained direct pairs.
+   Stage before retirement. Commit after Retire and before following. */
+uint32_t eden_room_m3b_staying_pairs_prepare(eden_room_v3_handle*, const eden_room_m3b_plan*,
+    uint64_t now_ms, eden_room_m3b_retained_pairs**);
+uint32_t eden_room_m3b_staying_pairs_commit(eden_room_v3_handle*, eden_room_m3b_retained_pairs*, uint64_t now_ms);
+
 #define EDEN_ROOM_M3B_COLLECTION_LEN 48
 #define EDEN_ROOM_M3B_REPORT_LEN 184
-#define EDEN_ROOM_M3B_MANIFEST_LEN 257
+#define EDEN_ROOM_M3B_MANIFEST_LEN 258
 #define EDEN_ROOM_M3B_PREPARE_MESSAGE_LEN (EDEN_ROOM_M3B_MANIFEST_LEN + 144)
 uint32_t eden_room_m3b_collect_report(const uint8_t collection[EDEN_ROOM_M3B_COLLECTION_LEN],
     const eden_room_m2_roster_info*, const uint8_t member[16],
