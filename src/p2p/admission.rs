@@ -25,6 +25,17 @@ pub fn on_screen(drawn: u64, now: u64) -> bool {
     drawn != 0 && now >= drawn && now - drawn <= LINGER
 }
 
+/// Every exit invalidates pending work, even if a previous pause is still in force.
+/// Observe returns while the helper is busy, before deciding whether to start a job.
+pub fn must_pause(visible: bool, paused: bool, returned: &mut Option<u64>, now: u64) -> bool {
+    if visible {
+        if paused { returned.get_or_insert(now); }
+        false
+    } else {
+        returned.take().is_some() || !paused
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -40,6 +51,19 @@ mod tests {
         assert!(!on_screen(0, 0));
         assert!(!on_screen(drawn, drawn - 1), "a stamp from after the sample decides nothing");
         assert_eq!(LINGER, 38_400_000);
+    }
+
+    #[test]
+    fn a_busy_helper_cannot_hide_another_departure() {
+        let mut returned = None;
+        assert!(must_pause(false, false, &mut returned, 1));
+        assert!(!must_pause(false, true, &mut returned, 2));
+        assert!(!must_pause(true, true, &mut returned, 3));
+        assert!(!must_pause(true, true, &mut returned, 4));
+        assert_eq!(returned, Some(3));
+        assert!(must_pause(false, true, &mut returned, 5));
+        assert_eq!(returned, None);
+        assert!(!must_pause(false, true, &mut returned, 6));
     }
 
     #[test]

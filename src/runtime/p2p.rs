@@ -43,9 +43,10 @@ pub(super) enum Gate {
     Open,
     /// A hosted room by code whose adapter is not built yet: nothing is read.
     Rendezvous,
-    /// A guest of a room by code: only the host it proved the code to reaches the room
-    /// transport, from the address it proved the code from. The datagrams of this guest's
-    /// links to other guests are left for the links.
+    /// No discovery. A guest of a room by code hears only the host it proved the code to,
+    /// from the address it proved the code from; the datagrams of its links to other
+    /// guests are left for the links. A host whose search failed hears only guests
+    /// already in the room, until each leaves.
     Members(Admitted, Option<Inbox>),
     /// The host of a room by code. Every other member reaches the room transport from the
     /// address it proved the code from. Discovery traffic goes to the adapter's ingress
@@ -105,6 +106,13 @@ impl Gate {
     /// starts like one.
     pub(super) fn pair(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
         matches!(self, Self::Members(_, Some(inbox)) if inbox.offer(from, datagram))
+    }
+
+    /// Drop the ingress queue with the failed search. Do not add any new address.
+    pub(super) fn stop_discovery(&mut self) {
+        if let Self::Hub { members, .. } = self {
+            *self = Self::Members(std::mem::take(members), None);
+        }
     }
 
     /// Admission paused or resumed.
@@ -496,12 +504,12 @@ impl Attempt {
         }
     }
 
-    /// The host asked for a fresh code while guests are inside. It takes effect once the
-    /// room's admission has expired; the room, its members and its socket stay as they are.
-    pub(super) fn reopen(&mut self) { self.reopen = true; }
+    pub(super) fn reopen(&mut self) {
+        self.reopen = self.room.as_mut().is_some_and(|room| room.availability(now_ms()) == Availability::Expired);
+    }
 
-    /// The worker's first pass: derive the keys in the adapter's 4 MiB workspace (it stays
-    /// until the room retires), start the DHT node on the room socket, open the room.
+    /// The worker's first pass: derive the keys in the adapter's 4 MiB workspace,
+    /// start the DHT node on the room socket, open the room.
     #[inline(never)]
     fn open(&mut self, now: u64) -> Result<(), End> {
         let utc = self.utc.at(now).ok_or(End::Stopped)?;
@@ -590,8 +598,11 @@ impl Attempt {
     /// `code_screen` says a screen that shows the room's code is up: only then does a host
     /// take players.
     pub(super) fn service(&mut self, resolver: &mut Resolver, routing: &mut Routing, keys: &mut Keys, code_screen: bool) -> Outcome {
+        // A visit can end while its helper owns the arena. Keep servicing
+        // cancellation, but never open a second arena beside the first.
+        if self.room.is_none() && !keys.discard_finished() { return Outcome::Running; }
         // The first lookup runs while the keys are derived.
-        self.bootstrap(resolver);
+        if !self.host || code_screen { self.bootstrap(resolver); }
         let now = now_ms();
         if self.room.is_none() {
             if let Err(end) = self.open(now) { return self.failed(end, now_ms(), routing); }
@@ -601,9 +612,11 @@ impl Attempt {
                 if self.lan.is_some() { "on" } else { "off" }, self.port, opened.saturating_sub(now)));
             if let Some(room) = self.room.as_mut() { Self::marks(room, &mut self.marks, &mut self.worked, &mut self.answered); }
             self.start_routing(routing, opened);
+            if self.host { self.screen_gate(code_screen, opened); }
             return Outcome::Running;
         }
         let Some(utc) = self.utc.at(now) else { return self.failed(End::Stopped, now, routing) };
+        if self.host { self.screen_gate(code_screen, now); }
         match self.tick(utc, now, routing) {
             Ok(Some(done)) => Outcome::Connected(done),
             Ok(None) => {
@@ -611,6 +624,23 @@ impl Attempt {
                 Outcome::Running
             }
             Err(end) => self.failed(end, now_ms(), routing),
+        }
+    }
+
+    /// Revoke the old revision before the next tick or any helper completion.
+    #[inline(never)]
+    fn screen_gate(&mut self, code_screen: bool, now: u64) {
+        if !code_screen { self.reopen = false; }
+        let first = self.paused.is_none();
+        if !crate::p2p::admission::must_pause(code_screen, !first, &mut self.returned, now) { return; }
+        let Some(room) = self.room.as_mut() else { return };
+        self.paused = room.pause_admission(now);
+        if let Some(ingress) = &self.ingress { ingress.clear(); }
+        if first && self.paused.is_some() {
+            let members = room.occupancy(now).map_or(1, |seats| seats.members);
+            let drops = self.ingress.as_ref().map(IngressQueue::drops).unwrap_or_default();
+            event(&format!("p2p admission paused members={members} passed_over={} control_full={} dht_full={} malformed={} allocation={}",
+                PASSED_OVER.swap(0, Relaxed), drops.control_full, drops.dht_full, drops.malformed, drops.allocation));
         }
     }
 
@@ -645,7 +675,7 @@ impl Attempt {
                     }
                     Some(Prepared::Reopened(derived)) => match room.finish_reopen(derived, utc, now, &mut fill) {
                         Ok(true) => {
-                            (self.paused, self.closed) = (None, false);
+                            (self.paused, self.returned, self.closed) = (None, None, false);
                             event("p2p admission reopened");
                         }
                         Ok(false) => (),
@@ -654,35 +684,25 @@ impl Attempt {
                 }
             }
         }
-        // A pause never waits for the helper: the adapter sets a late answer aside. Each
-        // time the code screens are left counts, also during a pause whose resume is still
-        // being prepared, so that the answer to that resume no longer fits.
-        if !code_screen {
-            let first = self.paused.is_none();
-            if first || self.returned.take().is_some() {
-                self.paused = room.pause_admission(now);
-                if let Some(ingress) = &self.ingress { ingress.clear(); }
-                if first && self.paused.is_some() {
-                    let members = room.occupancy(now).map_or(1, |seats| seats.members);
-                    let drops = self.ingress.as_ref().map(IngressQueue::drops).unwrap_or_default();
-                    event(&format!("p2p admission paused members={members} passed_over={} control_full={} dht_full={} malformed={} allocation={}",
-                        PASSED_OVER.swap(0, Relaxed), drops.control_full, drops.dht_full, drops.malformed, drops.allocation));
-                }
-            }
+        if !code_screen { return; }
+        if keys.is_some() || now < self.retry_at { return; }
+        let expired = room.availability(now) == Availability::Expired;
+        if expired && !self.reopen { return; }
+        // Taking a derivation marks it running in the adapter. Do that
+        // only after the long-lived helper exists and can accept it.
+        if !keys.ready(KEYS_THREAD, Some(KEYS_STACK)) {
+            self.retry_at = now + RESUME_RETRY_MS;
+            event("p2p keys helper not started");
             return;
         }
-        if keys.is_some() { return; }
-        let expired = room.availability(now) == Availability::Expired;
         let started = if std::mem::take(&mut self.reopen) && expired {
             match room.begin_reopen(utc, now, &mut fill) {
                 Ok(Some(reopen)) => Some(keys.start(KEYS_THREAD, Some(KEYS_STACK), move || Prepared::Reopened(reopen.run()))),
                 Ok(None) | Err(_) => None,
             }
         } else if let Some(revision) = self.paused {
-            self.returned.get_or_insert(now);
             // An expired room resumes only by a fresh invitation.
-            (!expired && now >= self.retry_at)
-                .then(|| keys.start(KEYS_THREAD, Some(KEYS_STACK), move || Prepared::Space(revision, Workspace::allocate())))
+            Some(keys.start(KEYS_THREAD, Some(KEYS_STACK), move || Prepared::Space(revision, Workspace::allocate())))
         } else {
             room.take_host_derivation().map(|derivation| keys.start(KEYS_THREAD, Some(KEYS_STACK), move || Prepared::Keys(derivation.run())))
         };

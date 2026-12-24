@@ -60,6 +60,7 @@ enum Join {
     Password(Vec<u8>),
     /// A room by code: built when the host's challenge arrives.
     Proof(String, Prove),
+    Confirm(model::Membership),
 }
 impl<S: Socket> Client<S> {
     pub fn new(sock: S, addr: S::Address, nick: &str, password: &str) -> Result<Self,&'static str> {
@@ -107,8 +108,12 @@ impl<S: Socket> Client<S> {
                 Ok(Some(Event::Receive{channel_id:0,packet,peer})) if self.state==State::Connecting && packet.data().first()==Some(&model::CHALLENGE_MESSAGE) => {
                     // One challenge per connection: a second one finds no proof to give.
                     let join=<&[u8;model::CHALLENGE]>::try_from(&packet.data()[1..]).ok().zip(self.join.take()).and_then(|(challenge,join)| match join {
-                        Join::Proof(nick,prove)=>model::proved_join(&nick,|covered| prove(challenge,covered)),
-                        Join::Password(_)=>None,
+                        Join::Proof(nick,prove)=>{
+                            let request = model::proved_join(&nick,|covered| prove(challenge,covered))?;
+                            self.join = Some(Join::Confirm(model::Membership::new(nick)));
+                            Some(request)
+                        }
+                        _=>None,
                     });
                     let Some(join)=join else {self.state=State::End("protocol_error");break};
                     let (Some(join),Some(game))=(self.budget.packet(&join),self.budget.packet(&model::game_info())) else {self.state=State::End("send_budget");break;};
@@ -141,12 +146,23 @@ impl<S: Socket> Client<S> {
                         Ok(false)=>break, Ok(true)=>(),
                     }
                 }
-                Ok(Some(Event::Receive{channel_id:0,packet,..})) => match model::reply(packet.data()) {
-                    Some(Reply::Roster(roster))=>self.roster=roster,
-                    Some(Reply::Joined(ip)) if self.state==State::Admitting=>{self.state=State::Joined(ip);break;},
-                    Some(Reply::End(msg))=>{self.state=State::End(msg);break},
-                    Some(Reply::Other)=>(), _=>{self.state=State::End("protocol_error");break},
-                },
+                Ok(Some(Event::Receive{channel_id:0,packet,..})) => {
+                    let result = match &mut self.join {
+                        Some(Join::Confirm(waiting)) => waiting.observe(packet.data(), &mut self.roster),
+                        _ => model::reply(packet.data()),
+                    };
+                    match result {
+                        Some(Reply::Roster(roster)) => self.roster = roster,
+                        Some(Reply::Joined(ip)) if self.state == State::Admitting => {
+                            self.join = None;
+                            self.state = State::Joined(ip);
+                            break;
+                        }
+                        Some(Reply::End(msg)) => { self.state = State::End(msg); break; }
+                        Some(Reply::Other) => (),
+                        _ => { self.state = State::End("protocol_error"); break; }
+                    }
+                }
                 Ok(Some(Event::Disconnect{data,..}))=>{self.end_code=Some(data);self.state=State::End(if self.state==State::Connecting {"unreachable"}else{"disconnected"});break},
                 Err(_)=>{self.state=State::End("socket_error");break}, Ok(None)=>break, Ok(Some(_))=>(),
             }

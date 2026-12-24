@@ -133,12 +133,15 @@ pub const PAIR_FRAME_MAX: usize = 32 + 1_024 + 16;
 /// password field as 64 lowercase hexadecimal characters. A room server can therefore check
 /// exactly the bytes it parsed, and an Eden room server reads an ordinary join request.
 pub fn proved_join(nick: &str, prove: impl FnOnce(&[u8]) -> Option<[u8; PROOF]>) -> Option<Vec<u8>> {
-    let unproved = join_request(nick, "");
-    // An empty password and an empty token end the request: two length words.
-    let proof = prove(&unproved[1..unproved.len() - 8])?;
-    let mut text = String::with_capacity(2 * PROOF);
-    for byte in proof { text.push_str(&format!("{byte:02x}")); }
-    Some(join_request(nick, &text))
+    let mut request = join_request(nick, "");
+    // Replace the empty password in place. The last length word stays zero.
+    let start = request.len() - 8;
+    let proof = prove(&request[1..start])?;
+    let size = 2 * PROOF;
+    request.resize(request.len() + size, 0);
+    request[start..start + 4].copy_from_slice(&(size as u32).to_be_bytes());
+    crate::https::login::hex_state(&proof, &mut request[start + 4..start + 4 + size]);
+    Some(request)
 }
 pub fn game_info() -> Vec<u8> {
     let mut out = vec![4]; string(&mut out, "Super Smash Bros. Ultimate");
@@ -148,12 +151,40 @@ pub fn game_info() -> Vec<u8> {
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Reply { Roster(Occupancy), Joined(Ipv4Addr), End(&'static str), Other }
 struct Reader<'a>(&'a [u8]);
-impl Reader<'_> {
-    fn take(&mut self, n: usize) -> Option<&[u8]> { let (v, rest) = self.0.split_at_checked(n)?; self.0 = rest; Some(v) }
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> { let (v, rest) = self.0.split_at_checked(n)?; self.0 = rest; Some(v) }
     fn num(&mut self) -> Option<u32> { Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?)) }
-    fn string(&mut self) -> Option<()> { let n = self.num()?; self.take(n as usize)?; Some(()) }
+    fn string(&mut self) -> Option<&'a [u8]> { let n = self.num()?; self.take(n as usize) }
 }
-pub fn reply(packet: &[u8]) -> Option<Reply> {
+
+/// A code-room assignment alone is not membership. Wait for this connection's
+/// roster to name the same guest at the assigned address, in either packet order.
+pub(crate) struct Membership {
+    nick: String,
+    listed: Option<Ipv4Addr>,
+    assigned: Option<Ipv4Addr>,
+}
+
+impl Membership {
+    pub fn new(nick: String) -> Self { Self { nick, listed: None, assigned: None } }
+
+    pub fn observe(&mut self, packet: &[u8], roster: &mut Occupancy) -> Option<Reply> {
+        match reply_for(packet, Some(self))? {
+            Reply::Roster(seen) => *roster = seen,
+            Reply::Joined(ip) => self.assigned = Some(ip),
+            other => return Some(other),
+        }
+        match (self.assigned, self.listed) {
+            (Some(ip), Some(listed)) if ip == listed => Some(Reply::Joined(ip)),
+            (Some(_), Some(_)) => None,
+            _ => Some(Reply::Other),
+        }
+    }
+}
+
+pub fn reply(packet: &[u8]) -> Option<Reply> { reply_for(packet, None) }
+
+fn reply_for(packet: &[u8], mut waiting: Option<&mut Membership>) -> Option<Reply> {
     let (&id, body) = packet.split_first()?;
     Some(match id {
         2 | 24 => {
@@ -166,7 +197,18 @@ pub fn reply(packet: &[u8]) -> Option<Reply> {
         3 => {
             let mut r = Reader(body); r.string()?; r.string()?; let slots = r.num()?; r.take(2)?;
             r.string()?; r.string()?; let n = r.num()?; if n > slots || n > 254 { return None; }
-            for _ in 0..n { r.string()?; r.take(4)?; r.string()?; r.take(8)?; for _ in 0..4 { r.string()?; } }
+            if let Some(target) = &mut waiting {
+                if slots > u32::from(RoomSeats::MAX.get()) { return None; }
+                target.listed = None;
+            }
+            for _ in 0..n {
+                let nick = r.string()?;
+                let ip = <[u8; 4]>::try_from(r.take(4)?).ok()?;
+                if let Some(target) = &mut waiting {
+                    if nick == target.nick.as_bytes() && target.listed.replace(ip.into()).is_some() { return None; }
+                }
+                r.string()?; r.take(8)?; for _ in 0..4 { r.string()?; }
+            }
             if !r.0.is_empty() { return None; } Reply::Roster(Occupancy { members: n, capacity: slots })
         }
         8 => Reply::End("name_collision"), 9 => Reply::End("ip_collision"), 10 => Reply::End("version_mismatch"),

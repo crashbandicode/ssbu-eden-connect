@@ -163,6 +163,18 @@ struct Attach {
     challenge: [u8; CHALLENGE],
 }
 
+impl Attach {
+    /// ENet allows a second connect ID at one address. Only the original
+    /// connection can own this seat, including until its release is drained.
+    fn claim(self, owners: &mut Vec<Self>, released: &[u64]) -> bool {
+        if released.contains(&self.seat) || owners.iter().any(|a| a.seat == self.seat || a.peer == self.peer) {
+            return false;
+        }
+        owners.push(self);
+        true
+    }
+}
+
 /// The proof in a Join's password field: 64 lowercase hexadecimal characters.
 fn proof(password: &[u8]) -> Option<[u8; PROOF]> {
     let digit = |byte: u8| match byte {
@@ -263,8 +275,8 @@ impl<S: Socket> Server<S> {
         // What a proof covers: the request from its nickname length to its version.
         let signed = &body[..body.len() - f.0.len()];
         let password = f.string()?;
-        f.string()?;
-        if !f.0.is_empty() {
+        let extra = f.string()?;
+        if !f.0.is_empty() || (matches!(self.access, Access::Granted(_)) && !extra.is_empty()) {
             return None;
         }
         if self.members.len() >= usize::from(self.seats.get()) {
@@ -548,8 +560,9 @@ impl<S: Socket> Server<S> {
                     let welcome = self.pending.len() < self.pending_limit && match &mut self.access {
                         Access::Shared(_) => true,
                         Access::Granted(attaching) => from.as_ref().and_then(|from| seats.challenge(from)).is_some_and(|(seat, challenge)| {
-                            attaching.retain(|attach| attach.peer != id);
-                            attaching.push(Attach { peer: id, seat, challenge });
+                            if !(Attach { peer: id, seat, challenge }).claim(attaching, &self.released) {
+                                return false;
+                            }
                             let mut message = [CHALLENGE_MESSAGE; 1 + CHALLENGE];
                             message[1..].copy_from_slice(&challenge);
                             self.budget.packet(&message).is_some_and(|packet| peer.send(0, &packet).is_ok())
@@ -774,6 +787,13 @@ mod tests {
         // another challenge or another nickname, the right proof from another address or
         // port or from an address the transport does not know, and a connection that was
         // never challenged: all are turned away.
+        // A code room never carries the ordinary verification token. Its bytes are
+        // outside the signed prefix, so reject them before asking for the proof.
+        let mut extra = join_request("Guest0", &good);
+        extra.pop();
+        extra.extend([1, 0]);
+        assert_eq!(server.admit_from(PeerID(0), Some(&first), &extra[1..], &mut held), None);
+        assert_eq!(held.verified, 0);
         let other_seat = Held::proof(8, &one, &signed("Guest0"));
         let other_challenge = Held::proof(7, &two, &signed("Guest0"));
         let other_nick = Held::proof(7, &one, &signed("Guest00"));
@@ -790,6 +810,21 @@ mod tests {
         let second_proof = Held::proof(8, &two, &signed("Guest1"));
         assert_eq!(join(&mut server, &mut held, 1, Some(&second), "Guest1", &second_proof), Some(Ok([192, 168, 1, 3])));
         assert_eq!(server.occupancy().to_string(), "3/4");
+        let packet = server.roster_packet().unwrap();
+        let ip = server.members[1].ip;
+        let assignment = [2, ip[0], ip[1], ip[2], ip[3]];
+        use crate::model::{Membership, Reply};
+        let mut roster = server.occupancy();
+        for (one, two) in [(packet.data(), &assignment[..]), (&assignment[..], packet.data())] {
+            let mut waiting = Membership::new("Guest0".into());
+            assert_eq!(waiting.observe(one, &mut roster), Some(Reply::Other));
+            assert_eq!(waiting.observe(two, &mut roster), Some(Reply::Joined(ip.into())));
+        }
+        for name in ["Missing", "Guest1"] {
+            let mut waiting = Membership::new(name.into());
+            assert_eq!(waiting.observe(&assignment, &mut roster), Some(Reply::Other));
+            assert_ne!(waiting.observe(packet.data(), &mut roster), Some(Reply::Joined(ip.into())));
+        }
         assert_eq!((server.seat(PeerID(0)), server.seat(PeerID(1)), server.seat(PeerID(2))), (Some(7), Some(8), None));
         // A member that leaves frees its own seat only, and the admission is told once.
         assert_eq!(server.remove_peer(PeerID(0)), Some([192, 168, 1, 2]));
@@ -879,6 +914,24 @@ mod tests {
         assert_eq!((two.member_count(), two.released.as_slice()), (2, &[2][..]));
         // Nothing here told the admission of a member: that is the pass's part.
         assert!(held.attached.is_empty() && held.released.is_empty());
+    }
+
+    #[test]
+    fn a_second_connection_cannot_release_an_incumbents_seat() {
+        let sock = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut server = Server::by_code(sock, 1, "Host", RoomSeats::BY_CODE).unwrap();
+        let connection = |id, seat| Attach { peer: PeerID(id), seat, challenge: [1; CHALLENGE] };
+        let Access::Granted(owners) = &mut server.access else { unreachable!() };
+        assert!(connection(0, 7).claim(owners, &server.released));
+        assert!(!connection(1, 7).claim(owners, &server.released));
+        server.detach(PeerID(1));
+        assert!(server.released.is_empty());
+        assert_eq!(server.seat(PeerID(0)), Some(7));
+        server.detach(PeerID(0));
+        let Access::Granted(owners) = &mut server.access else { unreachable!() };
+        assert!(!connection(1, 7).claim(owners, &server.released));
+        assert!(connection(1, 8).claim(owners, &server.released));
+        assert_eq!(server.released, [7]);
     }
 
     #[test]
