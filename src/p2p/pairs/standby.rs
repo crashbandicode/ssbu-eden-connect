@@ -39,6 +39,15 @@ impl<S: Socket<Address = SocketAddrV4>> StandbyHost<S> {
         }
     }
 
+    /// Only a missing transport can fall back to reconnecting. A control gap
+    /// ends this visit, even when it happened before the follower switched.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn follow(self, peer: SocketAddrV4, nick: &str, own: std::net::Ipv4Addr) -> Option<Result<crate::client::Client<S>, &'static str>> {
+        let Self::Follower(mut client, _) = self else { return None };
+        if client.order.overflow != 0 { return Some(Err("control_gap")); }
+        client.promote(peer, nick, own).then_some(Ok(*client))
+    }
+
     /// One frame of the replacement carrier, framed for the standby transport.
     fn framed(kind: u8, member: Option<&Id>, frame: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(1 + MEMBER_ID + frame.len());
@@ -187,6 +196,25 @@ pub(crate) mod tests {
         let StandbyHost::Follower(mut client, _) = follower else { panic!() };
         assert_eq!(client.roster.capacity, u32::from(seats.get()));
         assert!(client.promote(c, "Guest0", Ipv4Addr::new(192, 168, 1, 2)));
+    }
+
+    #[test]
+    fn early_control_overflow_after_the_candidate_moves_cannot_turn_into_a_reconnect() {
+        let [a, c] = [1, 3].map(|port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        let [wa, wc]: [Wire; 2] = wires(&[(a, &[c]), (c, &[a])]).try_into().ok().unwrap();
+        let seats = crate::model::RoomSeats::BY_CODE;
+        let mut candidate = crate::server::Server::standby(wc, 1).unwrap();
+        let mut follower = StandbyHost::new(wa, false, vec![(C, c)], seats).unwrap();
+        for _ in 0..16 {
+            assert!(follower.heard().is_empty());
+            candidate.tick_standby(&mut |_, _| ());
+        }
+        for _ in 0..=crate::model::early_control_packets(seats) {
+            assert!(candidate.send_standby(&a, &[crate::model::CONTROL_MESSAGE, 1]));
+        }
+        candidate.flush();
+        assert!(follower.heard().is_empty());
+        assert!(matches!(follower.follow(c, "Guest0", Ipv4Addr::new(192, 168, 1, 2)), Some(Err("control_gap"))));
     }
 
     fn drain(n: u8) -> Vec<u8> {

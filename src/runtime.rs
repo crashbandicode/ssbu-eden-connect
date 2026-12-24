@@ -602,10 +602,9 @@ fn took(client: &mut Client<Udp>, taking: Box<dyn std::any::Any>, own: Ipv4Addr,
 /// A follower's standby transport to `peer`, promoted in place to its room connection
 /// (Ruling 758). None when it has none, or one that is not connected to `peer`.
 #[inline(never)]
-fn promote(client: &mut Client<Udp>, peer: SocketAddrV4, nick: &str, own: Ipv4Addr) -> Option<Client<Udp>> {
+fn promote(client: &mut Client<Udp>, peer: SocketAddrV4, nick: &str, own: Ipv4Addr) -> Option<Result<Client<Udp>, &'static str>> {
     let host = client.links.as_mut()?.standby_host()?.downcast::<StandbyHost<Udp>>().ok()?;
-    let StandbyHost::Follower(mut next, _) = *host else { return None };
-    next.promote(peer, nick, own).then_some(*next)
+    (*host).follow(peer, nick, own)
 }
 
 /// A hand-over changes transports inside one admitted LDN visit. Both the
@@ -625,7 +624,8 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
             // room connection (Ruling 758); one that cannot is dropped, and this guest
             // returns over a new connection, as before.
             let next = match promote(client, peer, nick, own) {
-                Some(mut next) => { next.socket_mut().4 = gate; event("p2p standby host promoted role=follower"); Ok(next) }
+                Some(Ok(mut next)) => { next.socket_mut().4 = gate; event("p2p standby host promoted role=follower"); Ok(next) }
+                Some(Err(reason)) => Err(reason),
                 None => Client::returning(Udp(socket, visit, None, None, gate, crate::p2p::gate::Budget::handed_off()), peer, nick, own),
             };
             match next {
