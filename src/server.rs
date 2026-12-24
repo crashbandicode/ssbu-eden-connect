@@ -319,7 +319,7 @@ impl<S: Socket> Server<S> {
     /// disconnects is simply gone.
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub fn tick_standby(&mut self, heard: &mut dyn FnMut(&S::Address, &[u8])) {
-        for _ in 0..crate::p2p::gate::STANDBY_HELD {
+        for _ in 0..crate::client::STANDBY_PASS {
             match self.host.service() {
                 Ok(Some(Event::Receive { channel_id: crate::client::STANDBY_CHANNEL, packet, peer })) => {
                     if let Some(from) = peer.address() { heard(&from, packet.data()); }
@@ -332,7 +332,7 @@ impl<S: Socket> Server<S> {
     /// One frame to the connected follower at `to` on the standby channel (stage 3b).
     /// Whether its queue took it.
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
-    pub fn send_standby(&mut self, to: &S::Address, frame: &[u8]) -> bool {
+    pub fn send_standby(&mut self, to: &S::Address, frame: &[u8]) -> bool where S::Address: PartialEq {
         let Some(packet) = self.budget.packet(frame) else { return false };
         self.host.peers_mut().find(|peer| peer.connected() && peer.address().as_ref() == Some(to)).is_some_and(|peer| peer.send(crate::client::STANDBY_CHANNEL, &packet).is_ok())
     }

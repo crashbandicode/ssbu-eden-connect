@@ -1679,7 +1679,7 @@ impl Pairs {
     /// While this guest stages a hand-over with members that follow (stage 3b), for its
     /// standby host: whether it is the plan's candidate, and each leg's peer with its proved
     /// endpoint. Peers without a proved route are left out.
-    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn standing(&self) -> Option<(bool, Vec<(Id, SocketAddrV4)>)> {
         let succession = self.succession.as_deref()?;
         let stage = succession.stage.as_deref().filter(|stage| stage.bounded())?;

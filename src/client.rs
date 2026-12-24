@@ -86,6 +86,7 @@ pub trait Links {
     fn staging(&self) -> Option<Vec<std::net::SocketAddrV4>> { None }
     /// The standby queue its room socket's gate now holds for this guest, or none: its
     /// standby host is made on it, or dropped (stage 3b).
+    #[cfg(any(test, target_os = "switch"))]
     fn stand_by(&mut self, _queue: Option<&crate::p2p::gate::Standby>) {}
     /// Once per worker pass while this guest has a standby host: the replacement
     /// carrier's frames both ways (stage 3b).
@@ -162,6 +163,8 @@ enum Join {
 pub const STANDBY_CHANNEL: u8 = 0;
 /// A standby transport has no other channel.
 pub const STANDBY_CHANNELS: usize = 1;
+/// The most events a standby transport services on one pass: as many as its queue holds.
+pub const STANDBY_PASS: usize = 16;
 impl<S: Socket> Client<S> {
     pub fn new(sock: S, addr: S::Address, nick: &str, password: &str) -> Result<Self,&'static str> {
         Self::open(sock, addr, Join::Password(model::join_request(nick,password)))
@@ -196,7 +199,7 @@ impl<S: Socket> Client<S> {
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub fn tick_standby(&mut self, heard: &mut dyn FnMut(&[u8])) {
         if !matches!(self.join, Some(Join::Standby)) { return; }
-        for _ in 0..crate::p2p::gate::STANDBY_HELD {
+        for _ in 0..STANDBY_PASS {
             match self.host.service() {
                 Ok(Some(Event::Connect {..})) if self.state==State::Connecting => self.state=State::Admitting,
                 Ok(Some(Event::Receive {channel_id:STANDBY_CHANNEL,packet,..})) if self.state==State::Admitting => heard(packet.data()),
