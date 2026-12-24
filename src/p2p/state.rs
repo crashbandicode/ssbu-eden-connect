@@ -10,7 +10,7 @@ use core::{
     sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
 };
 
-use crate::mode_state::Buf;
+use crate::{mode_state::Buf, model::Occupancy};
 
 pub const NAME: &[u8] = b"ssc.p2p";
 pub const SCHEMA_ID: u32 = 19;
@@ -383,14 +383,22 @@ impl Shown {
         }
     }
 
-    /// The status line.
-    pub fn line(&self) -> String {
+    /// The status line of a host whose room holds `room`. The code stays on screen while
+    /// players are inside, since more of them can join with it; the count of players then
+    /// stands where the line says it is waiting.
+    pub fn line(&self, room: Occupancy) -> String {
+        let joined = room.members > 1;
         match *self {
             Shown::Code(code, published, seconds) => {
                 let left = seconds.map(|seconds| format!("{}:{:02} · ", seconds / 60, seconds % 60)).unwrap_or_default();
-                format!("Room code: {} · {left}{}", super::code::shown(&code),
-                    if published { "waiting for the other player" } else { "publishing…" })
+                let code = super::code::shown(&code);
+                match (published, joined) {
+                    (false, _) => format!("Room code: {code} · {left}publishing…"),
+                    (true, false) => format!("Room code: {code} · {left}waiting for players"),
+                    (true, true) => format!("Room code: {code} · {left}{room}"),
+                }
             }
+            Shown::Refreshing if joined => format!("Refreshing code… · {room}"),
             Shown::Refreshing => "Refreshing code…".into(),
         }
     }
@@ -412,15 +420,28 @@ mod tests {
     #[test]
     fn the_host_line_shows_the_code_its_seconds_left_and_the_refreshing_state_and_logs_no_digit() {
         let code = *b"12345678";
-        assert_eq!(Shown::Code(code, false, None).line(), "Room code: 1234-5678 · publishing…");
-        assert_eq!(Shown::Code(code, true, None).line(), "Room code: 1234-5678 · waiting for the other player");
-        assert_eq!(Shown::Code(code, true, Some(30)).line(), "Room code: 1234-5678 · 0:30 · waiting for the other player");
-        assert_eq!(Shown::Code(code, true, Some(300)).line(), "Room code: 1234-5678 · 5:00 · waiting for the other player", "R663: minutes and seconds");
-        assert_eq!(Shown::Code(code, true, Some(61)).line(), "Room code: 1234-5678 · 1:01 · waiting for the other player");
-        assert_eq!(Shown::Code(code, false, Some(1)).line(), "Room code: 1234-5678 · 0:01 · publishing…");
-        assert_eq!(Shown::Refreshing.line(), "Refreshing code…");
+        let alone = Occupancy { members: 1, capacity: 4 };
+        assert_eq!(Shown::Code(code, false, None).line(alone), "Room code: 1234-5678 · publishing…");
+        assert_eq!(Shown::Code(code, true, None).line(alone), "Room code: 1234-5678 · waiting for players");
+        assert_eq!(Shown::Code(code, true, Some(30)).line(alone), "Room code: 1234-5678 · 0:30 · waiting for players");
+        assert_eq!(Shown::Code(code, true, Some(300)).line(alone), "Room code: 1234-5678 · 5:00 · waiting for players", "minutes and seconds");
+        assert_eq!(Shown::Code(code, true, Some(61)).line(alone), "Room code: 1234-5678 · 1:01 · waiting for players");
+        assert_eq!(Shown::Code(code, false, Some(1)).line(alone), "Room code: 1234-5678 · 0:01 · publishing…");
+        assert_eq!(Shown::Refreshing.line(alone), "Refreshing code…");
+        // With players inside, their count stands where the line said it was waiting.
+        let two = Occupancy { members: 2, capacity: 4 };
+        let full = Occupancy { members: 4, capacity: 4 };
+        assert_eq!(Shown::Code(code, true, Some(299)).line(two), "Room code: 1234-5678 · 4:59 · 2/4");
+        assert_eq!(Shown::Code(code, true, None).line(full), "Room code: 1234-5678 · 4/4");
+        assert_eq!(Shown::Code(code, false, Some(9)).line(two), "Room code: 1234-5678 · 0:09 · publishing…");
+        assert_eq!(Shown::Refreshing.line(two), "Refreshing code… · 2/4");
         // The longest line fits the 96-byte value the frame copies.
-        assert!(Shown::Code(code, true, Some(u16::MAX)).line().len() < 96);
+        let most = Occupancy { members: u32::MAX, capacity: u32::MAX };
+        for room in [alone, most] {
+            for shown in [Shown::Code(code, true, Some(u16::MAX)), Shown::Code(code, false, Some(u16::MAX)), Shown::Refreshing] {
+                assert!(shown.line(room).len() < 96);
+            }
+        }
         for shown in [Shown::Code(code, false, Some(7)), Shown::Code(code, true, Some(7)), Shown::Refreshing] {
             assert!(!shown.fixed().bytes().any(|byte| byte.is_ascii_digit()), "{}", shown.fixed());
         }
@@ -438,8 +459,9 @@ mod tests {
         // The status line changes every second; the text that may reach events.log does not.
         let fixed: Vec<_> = (1..=30).map(|seconds| Shown::of(Display::Current(code, seconds)).fixed()).collect();
         assert!(fixed.iter().all(|text| *text == "Room code"));
-        assert_ne!(Shown::of(Display::Current(code, 30)).line(), Shown::of(Display::Current(code, 29)).line());
-        assert!(!Shown::of(Display::Refreshing).line().bytes().any(|byte| byte.is_ascii_digit()));
+        let alone = Occupancy { members: 1, capacity: 4 };
+        assert_ne!(Shown::of(Display::Current(code, 30)).line(alone), Shown::of(Display::Current(code, 29)).line(alone));
+        assert!(!Shown::of(Display::Refreshing).line(alone).bytes().any(|byte| byte.is_ascii_digit()));
     }
 
     #[test]
@@ -676,7 +698,7 @@ mod tests {
         // The status buffer holds 96 bytes including the trailing zero.
         assert!(not_found.len() < 96);
         assert_eq!(shown(End::CodeExpired.token()), "Room expired");
-        assert_eq!(shown(End::NoDirectPath.token()), "No direct path to the other player");
+        assert_eq!(shown(End::NoDirectPath.token()), "No direct path to a player");
         // R680, R681: a record without an answer is a wrong code or two networks that pass nothing; the line is true for both.
         let unverified = shown(End::Unverified.token());
         assert_eq!(unverified, "Could not connect. Check code, version and network.");

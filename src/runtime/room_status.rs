@@ -17,8 +17,8 @@ pub(super) enum Status {
     Failed(&'static str),
     /// A guest looks for the room of its code.
     Finding,
-    /// A room by code. The code is on screen only until the other player is verified, and
-    /// only in this line: never in a log, a Bridge key or a file.
+    /// A room by code. A host's code is on screen while its room can still take a player,
+    /// and only in this line: never in a log, a Bridge key or a file.
     /// With the code goes whether a DHT node has acknowledged the room's record yet: until
     /// then a guest on another network cannot find it. The flag is true on the host.
     ByCode(Option<Shown>, Occupancy, bool),
@@ -61,7 +61,7 @@ fn text(value: Status) -> String {
         Status::Account(message) => message.into(),
         Status::Left => "Left the room".into(),
         Status::Finding => "Finding the room…".into(),
-        Status::ByCode(Some(shown), ..) => shown.line(),
+        Status::ByCode(Some(shown), n, _) => shown.line(n),
         Status::ByCode(None, n, _) => format!("Room by code · connected · {n}"),
         Status::Failed(reason) => match reason {
             // restriction: LW-SCOPE
@@ -87,7 +87,7 @@ fn text(value: Status) -> String {
             "p2p_code_expired" => "Room expired",
             "p2p_stopped" => "Room by code stopped",
             // The host answered and the exchange still did not finish.
-            "p2p_no_direct_path" => "No direct path to the other player",
+            "p2p_no_direct_path" => "No direct path to a player",
             // R680, R681: a record under the code and no answer from a host: a wrong code, or a right one between networks that pass nothing.
             "p2p_unverified" => "Could not connect. Check code, version and network.",
             "p2p_dht_unreachable" => "Could not reach the DHT",
