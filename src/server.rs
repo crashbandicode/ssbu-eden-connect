@@ -269,8 +269,8 @@ impl<S: Socket> Server<S> {
         // What a proof covers: the request from its nickname length to its version.
         let signed = &body[..body.len() - f.0.len()];
         let password = f.string()?;
-        f.string()?;
-        if !f.0.is_empty() {
+        let extra = f.string()?;
+        if !f.0.is_empty() || (matches!(self.access, Access::Granted(_)) && !extra.is_empty()) {
             return None;
         }
         if self.members.len() >= usize::from(self.seats.get()) {
@@ -738,6 +738,13 @@ mod tests {
         // another challenge or another nickname, the right proof from another address or
         // port or from an address the transport does not know, and a connection that was
         // never challenged: all are turned away.
+        // A code room never carries the ordinary verification token. Its bytes are
+        // outside the signed prefix, so reject them before asking for the proof.
+        let mut extra = join_request("Guest0", &good);
+        extra.pop();
+        extra.extend([1, 0]);
+        assert_eq!(server.admit_from(PeerID(0), Some(&first), &extra[1..], &mut held), None);
+        assert_eq!(held.verified, 0);
         let other_seat = Held::proof(8, &one, &signed("Guest0"));
         let other_challenge = Held::proof(7, &two, &signed("Guest0"));
         let other_nick = Held::proof(7, &one, &signed("Guest00"));
