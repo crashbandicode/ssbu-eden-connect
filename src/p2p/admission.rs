@@ -5,6 +5,8 @@
 //! match. The host therefore admits only while one of the screens that show the room's code
 //! is on screen: the plugin's own menu, the Local Wireless room list and the waiting room.
 //! Fighter and stage selection, the match and its results show no code and admit nobody.
+//! Members keep their seats through such a pause; only new players wait for the host to
+//! come back.
 //!
 //! The frame that draws the code stamps the system tick. The room worker compares that stamp
 //! with the current tick, so a screen that stopped drawing reads as gone without anybody
@@ -21,33 +23,6 @@ pub const LINGER: u64 = 2 * SECOND;
 /// Zero means no such frame was ever drawn.
 pub fn on_screen(drawn: u64, now: u64) -> bool {
     drawn != 0 && now >= drawn && now - drawn <= LINGER
-}
-
-/// What the worker has to tell the room's admission after a pass.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Order {
-    /// Stop taking players and free what taking them needs.
-    Pause,
-    /// Take players again.
-    Resume,
-}
-
-/// Whether admission runs, as last ordered. A new room admits: it is created from a screen
-/// that shows its code.
-#[derive(Default)]
-pub struct Admission {
-    paused: bool,
-}
-
-impl Admission {
-    /// The order for this pass, if the screen changed what admission should do.
-    pub fn step(&mut self, on_screen: bool) -> Option<Order> {
-        if self.paused != on_screen { return None; }
-        self.paused = !on_screen;
-        Some(if on_screen { Order::Resume } else { Order::Pause })
-    }
-
-    pub fn paused(&self) -> bool { self.paused }
 }
 
 #[cfg(test)]
@@ -78,20 +53,5 @@ mod tests {
         // Back in the waiting room the next frame stamps again.
         let back = last + 8 * 60 * SECOND;
         assert!(on_screen(back, back + SECOND / 30));
-    }
-
-    #[test]
-    fn a_pause_and_a_resume_are_each_ordered_once_per_change() {
-        let mut admission = Admission::default();
-        assert!(!admission.paused());
-        assert_eq!(admission.step(true), None, "a new room already admits");
-        assert_eq!(admission.step(false), Some(Order::Pause));
-        assert!(admission.paused());
-        assert_eq!(admission.step(false), None);
-        assert_eq!(admission.step(false), None);
-        assert_eq!(admission.step(true), Some(Order::Resume));
-        assert!(!admission.paused());
-        assert_eq!(admission.step(true), None);
-        assert_eq!(admission.step(false), Some(Order::Pause));
     }
 }

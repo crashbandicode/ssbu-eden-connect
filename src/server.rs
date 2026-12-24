@@ -796,6 +796,34 @@ mod tests {
         // Nothing here told the admission of a member: that is the pass's part.
         assert!(held.attached.is_empty() && held.released.is_empty());
     }
+
+    #[test]
+    fn a_new_guest_at_a_departed_members_address_needs_its_own_seat() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut server = Server::by_code(sock, 24872, "Host", RoomSeats::new(3).unwrap()).unwrap();
+        let address = std::net::SocketAddr::from(([203, 0, 113, 5], 4000));
+        let mut held = Held { seats: vec![(1, address)], ..Held::default() };
+        let (old, new) = ([0xc3; CHALLENGE], [0xd4; CHALLENGE]);
+        let Access::Granted(attaching) = &mut server.access else { panic!("a room by code") };
+        attaching.push(Attach { peer: PeerID(1), seat: 1, challenge: old });
+        let departed = Held::proof(1, &old, &signed("Guest1"));
+        assert!(server.admit_from(PeerID(1), Some(&address), &join_request("Guest1", &departed)[1..], &mut held).unwrap().is_ok());
+        assert_eq!(server.remove_peer(PeerID(1)), Some([192, 168, 1, 2]));
+        assert_eq!(server.released, [1]);
+        // Another player joins from the same address: the admission holds a new seat for
+        // it, and its connection was given a new challenge.
+        held.seats = vec![(4, address)];
+        let Access::Granted(attaching) = &mut server.access else { panic!("a room by code") };
+        attaching.push(Attach { peer: PeerID(2), seat: 4, challenge: new });
+        // What the departed member proved its seat with opens nothing on the new connection.
+        assert_eq!(server.admit_from(PeerID(2), Some(&address), &join_request("Guest1", &departed)[1..], &mut held), Some(Err(11)));
+        let renewed = Held::proof(4, &new, &signed("Guest1"));
+        assert!(server.admit_from(PeerID(2), Some(&address), &join_request("Guest1", &renewed)[1..], &mut held).unwrap().is_ok());
+        // The old connection ending once more frees nothing: the new member keeps its seat.
+        assert_eq!(server.remove_peer(PeerID(1)), None);
+        server.detach(PeerID(1));
+        assert_eq!((server.released.as_slice(), server.seat(PeerID(2)), server.member_count()), (&[1][..], Some(4), 2));
+    }
     #[test]
     fn metadata_bounds_apply_before_copy_and_deadlines_release_peers() {
         fn fields(name:usize,version:usize)->Vec<u8> {

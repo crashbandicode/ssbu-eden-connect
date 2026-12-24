@@ -91,6 +91,10 @@ fn text(value: Status) -> String {
             // A record under the code and no answer from a host: a wrong code, or a right one between networks that pass nothing.
             "p2p_unverified" => "Could not connect. Check code, version and network.",
             "p2p_dht_unreachable" => "Could not reach the DHT",
+            // restriction: ROOM-ADMISSION
+            "p2p_room_full" => "Room full",
+            // restriction: CODE-ROOM-VERSION
+            "p2p_update_needed" => "Update required",
             "p2p_cancelled" => "Cancelled",
             "p2p_memory" => "Not enough memory for a room by code",
             _ => "Room connection failed",

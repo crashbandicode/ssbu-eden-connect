@@ -29,7 +29,7 @@ use crate::{
     p2p::routing_cache::Routing,
 };
 use rusty_enet::{PacketReceived, Socket, MTU_MAX};
-use crate::p2p::{gate::Read as SocketRead, seats::Held};
+use crate::p2p::gate::Read as SocketRead;
 use skyline::{libc, nn};
 use std::{
     cell::UnsafeCell,
@@ -273,13 +273,12 @@ impl Udp {
         // The scene ended between the read and here: the datagram is dropped, and the next
         // read reports the closed room.
         if !local_scene::MODE.permits(Some(self.1)) { return Ok(Some(SocketRead::Skip)); }
+        // A hosted room by code: discovery shares the socket, and its datagrams go to the
+        // adapter, whoever sent them.
+        if self.4.discovery(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
         // A room by code: only a peer that proved the code reaches the transport, its first
         // CONNECT included. Anything else on the socket is passed over, not waited behind.
         if !self.4.passes(from) { return Ok(Some(SocketRead::Skip)); }
-        if let Some(reply) = self.4.repair(from, &wire[..n.min(wire.len())]) {
-            let _ = self.0.write_unlogged(from, &reply);
-            return Ok(Some(SocketRead::Skip));
-        }
         if self.3.as_mut().is_some_and(|probe| probe.receive(from, &wire[..n.min(wire.len())])) {
             return Ok(Some(SocketRead::Skip));
         }
@@ -309,7 +308,7 @@ impl Socket for Udp {
         &mut self,
         buf: &mut [u8; MTU_MAX],
     ) -> io::Result<Option<(SocketAddrV4, PacketReceived)>> {
-        // A room by code: while the DHT node owns the socket the room transport reads nothing.
+        // A hosted room by code before its adapter is built: nothing is read yet.
         if self.2.is_none() && matches!(self.4, p2p::Gate::Rendezvous) { return Ok(None); }
         // A closing room reads one acknowledgement per call and delivers nothing.
         if self.2.is_some() {
@@ -463,26 +462,33 @@ fn admitted_line(at: u64, members: u32) {
     event(&format!("p2p admitted ms={} members={members}", crate::p2p::state::P2P.elapsed(at)));
 }
 
-// A hosted room by code, on every worker pass. A member that has joined is seated: nothing
-// repairs its hand-off any more, and its join is logged once. An address whose member left,
-// or whose reserved seat lapsed, no longer reaches the room transport; that player has to
-// prove the code again.
-fn seat_members(server: &mut crate::server::Server<Udp>, seats: &mut Held, at: u64) {
-    let peers = match &server.socket_mut().4 { p2p::Gate::Members(admitted) => admitted.peers(), _ => return };
-    let now = Instant::now();
-    let kept = peers.map(|peer| peer.filter(|peer| seats.holds(*peer, now)));
-    let mut members = [None; crate::p2p::gate::MAX];
-    for (slot, address) in members.iter_mut().zip(server.member_addresses()) { *slot = Some(address); }
-    let count = server.member_count() as u32;
-    let p2p::Gate::Members(admitted) = &mut server.socket_mut().4 else { return };
-    admitted.retain(|peer| kept.contains(&Some(peer)));
-    for member in members.into_iter().flatten() {
-        if admitted.seat(member) { admitted_line(at, count); }
+// A hosted room by code, on every worker pass after its search turn: the room transport's
+// gate follows the adapter's seats. A guest that proved the code holds a seat, and its
+// address reaches the transport from then on. An address whose member left, or whose held
+// seat lapsed, no longer does; that player has to prove the code again.
+fn follow_seats(search: &mut p2p::Attempt, server: &mut crate::server::Server<Udp>) {
+    let gate = &mut server.socket_mut().4;
+    if let Some(hub) = search.hub() { *gate = hub; }
+    gate.pause(search.paused());
+    let Some(members) = gate.members() else { return };
+    members.retain(|peer| search.holds(peer));
+    for peer in search.held() {
+        if !members.admit(peer) { event("p2p seat unavailable"); }
     }
 }
 
-// The search of a hosted room by code ended while the room has members. The room goes on
-// with them; only new players can no longer find it. Worker only.
+// A hosted room by code: the join of each member is logged once.
+fn seat_members(server: &mut crate::server::Server<Udp>, at: u64) {
+    let mut joined = [None; crate::p2p::gate::MAX];
+    for (slot, address) in joined.iter_mut().zip(server.member_addresses()) { *slot = Some(address); }
+    let count = server.member_count() as u32;
+    for member in joined.into_iter().flatten() {
+        if server.socket_mut().4.seat(member) { admitted_line(at, count); }
+    }
+}
+
+// The search of a hosted room by code ended on an error while the room has members. The
+// room goes on with them; only new players can no longer find it. Worker only.
 #[inline(never)]
 fn admission_closed(end: crate::p2p::state::End, members: usize) {
     crate::p2p::state::P2P.occupied();
@@ -493,8 +499,12 @@ fn admission_closed(end: crate::p2p::state::End, members: usize) {
 // and takes its routing snapshot before that.
 fn end_attempt(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>, routing: &mut Routing) {
     use crate::p2p::state::{End, P2P};
-    if let Some(mut search) = attempt.take() { search.release(routing); P2P.ended(End::Cancelled); cancelled_line(); }
-    else if session.as_mut().is_some_and(Session::by_code) { P2P.ended(End::None); }
+    match attempt.take() {
+        // A host with guests inside ends its room, not a search.
+        Some(mut search) if search.occupied() => { search.release(routing); P2P.ended(End::None); }
+        Some(mut search) => { search.release(routing); P2P.ended(End::Cancelled); cancelled_line(); }
+        None => if session.as_mut().is_some_and(Session::by_code) { P2P.ended(End::None); },
+    }
 }
 
 // When no search and no room runs any more, a waiting routing snapshot is written, at
@@ -507,43 +517,46 @@ fn routing_end(routing: &mut Routing, busy: bool) {
 // One worker pass of a room by code, in its own frame. A host's failed search is returned so
 // that its waiting room ends with that reason; a guest's is published here.
 #[inline(never)]
-fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>, seats: &mut Held, nick: &str, bootstrap: &mut p2p::Resolver, routing: &mut Routing) -> Option<&'static str> {
+fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>, nick: &str, bootstrap: &mut p2p::Resolver, routing: &mut Routing, keys: &mut p2p::Keys) -> Option<&'static str> {
     let search = attempt.as_mut()?;
+    // A host takes players only while a screen that shows its code is up.
+    let code_screen = crate::p2p::admission::on_screen(dashboard::CODE_SCREEN.load(Relaxed), dashboard::tick());
     // Sample before the search turn and again before handing its socket to ENet.
     let guest = session.is_none();
     let cancelled = || guest && crate::p2p::cancel::CANCEL.requested();
-    let turn = (!cancelled()).then(|| search.service(bootstrap, routing));
+    let turn = (!cancelled()).then(|| search.service(bootstrap, routing, keys, code_screen));
     let Some(outcome) = turn.filter(|_| !cancelled()) else {
         end_attempt(attempt, session, routing);
         room_error("p2p_cancelled"); local_scene::clear(); socket_error_summary();
         return None;
     };
     match outcome {
-        p2p::Outcome::Running => None,
+        p2p::Outcome::Running => {
+            if let Some(Session::Host(server, _)) = session { follow_seats(search, server); }
+            None
+        }
         p2p::Outcome::Failed(end) => {
             *attempt = None;
             match session {
-                Some(Session::Host(server, _)) if server.member_count() > 1 => { admission_closed(end, server.member_count()); None }
+                Some(Session::Host(server, _)) if server.member_count() > 1 => {
+                    // Nothing reads the adapter's queue any more.
+                    server.socket_mut().4.pause(true);
+                    admission_closed(end, server.member_count());
+                    None
+                }
                 Some(_) => Some(end.token()),
                 None => { room_error(end.token()); local_scene::clear(); socket_error_summary(); None }
             }
         }
         p2p::Outcome::Connected(done) => {
-            // The DHT node goes first: from here the room transport is the only reader, and
-            // it hears only peers that proved the code.
+            // A guest verified its host. The DHT node goes first: from here the room transport
+            // is the only reader, and it hears only that host.
             let (socket, visit) = (search.socket(), search.visit());
             *attempt = None;
-            let done = *done;
-            let (peer, text) = (done.peer, done.password);
+            let p2p::Connected { peer, seat } = *done;
             match session {
-                Some(Session::Host(server, _)) => {
-                    // The guest's seat first, then its datagrams.
-                    let guests = usize::from(server.seats().get()) - 1;
-                    let seated = seats.hold(peer, text, guests, Instant::now()) && server.socket_mut().4.admit(peer, done.replay);
-                    if !seated { event("p2p seat unavailable"); }
-                }
                 Some(_) => (),
-                None => match Client::by_code(Udp(socket, visit, None, None, p2p::Gate::host(peer), Default::default()), peer, nick, Box::new(move |_, _| Some(text))) {
+                None => match Client::by_code(Udp(socket, visit, None, None, p2p::Gate::host(peer), Default::default()), peer, nick, Box::new(move |challenge, join| seat.attach_proof(challenge, join))) {
                     Ok(mut guest) => { guest.profile = Profile::Eden; *session = Some(Session::Guest(guest, peer)); }
                     Err(reason) => {
                         crate::p2p::state::P2P.ended(crate::p2p::state::End::Socket);
@@ -557,6 +570,14 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
 }
 
 fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, nick: &str, new_host: &mut bool, attempt: &mut Option<Box<p2p::Attempt>>, routing: &mut Routing) {
+    // Create in a room by code that has guests asks for a fresh code and nothing else: the
+    // room, its members and its socket stay. Every other command ends the room it finds.
+    if let (Command::CodeHost, Some(search), Some(Session::Host(server, _))) = (&cmd, attempt.as_mut(), session.as_ref()) {
+        if server.member_count() > 1 {
+            search.reopen();
+            return;
+        }
+    }
     end_attempt(attempt, session, routing);
     let prepare = |to: Option<SocketAddrV4>, session: &mut Option<Session>| {
         // restriction: LW-SCOPE
@@ -618,9 +639,9 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
         Command::CodeHost => prepare(None, session)
             .and_then(|visit| p2p::Attempt::start(true, None, visit).map_err(|end| end.token()))
             .and_then(|search| {
-                // The host sits in its room at once, as with Host Eden room. Until a guest has
-                // proved the code nobody can reach the room: the gate reads nothing, and the
-                // room has no credential anyone could present.
+                // The host sits in its room at once, as with Host Eden room. Nobody reaches the
+                // room transport before proving the code: the gate passes no address until
+                // the adapter holds a seat for it.
                 let room: Result<_, &'static str> = (|| {
                     let socket = Udp(search.socket(), search.visit(), None, None, p2p::Gate::Rendezvous, Default::default());
                     let port = socket.0.bound_address().map_or(0, |bound| bound.port());
@@ -702,7 +723,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     event(&format!("smash-switch-connect/0.2.6 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
     let mut new_host=false;
     let mut attempt: Option<Box<p2p::Attempt>> = None;
-    let mut seats = Held::new(crate::entropy::fill);
+    let mut keys = p2p::Keys::new();
     let mut resolver = public_address::Resolver::default();
     let mut bootstrap = p2p::Resolver::default();
     let mut routing = Routing::default();
@@ -740,9 +761,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         }
         editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host,&mut attempt,&mut routing));
         // A room by code: the search runs on this worker until it ends or hands the socket on.
-        // The seats of a room by code end with their room.
-        if session.is_none() { seats.clear(); }
-        let p2p_failure = search_room(&mut attempt, &mut session, &mut seats, &nick, &mut bootstrap, &mut routing);
+        let p2p_failure = search_room(&mut attempt, &mut session, &nick, &mut bootstrap, &mut routing, &mut keys);
         flush_socket_errors();
         if let Some(line) = quickplay::rating_write_line(&mut rating_seen) { event(&line); }
         if session.is_none(){
@@ -830,7 +849,13 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     // As for the host below: the next pass runs end_visit.
                     if crate::closing::guest_visit_ended(ending, permitted, CONTROL_FAILED.load(Relaxed)) { continue; }
                 }
-                Session::Host(server,_)=>if let Err(error) = { server.socket_mut().5.refill(); server.tick(normal_io, receive, game::lost, &mut seats) } {
+                Session::Host(server,_)=>if let Err(error) = {
+                    server.socket_mut().5.refill();
+                    // The seats of a room by code are its search's; any other room has none.
+                    let mut none = ();
+                    let seats: &mut dyn crate::server::Seats<SocketAddrV4> = match attempt.as_deref_mut() { Some(search) => search, None => &mut none };
+                    server.tick(normal_io, receive, game::lost, seats)
+                } {
                     let permitted = local_scene::MODE.permits(Some(server.socket_mut().1));
                     if crate::closing::host_visit_ended(&error, permitted, CONTROL_FAILED.load(Relaxed)) {
                         // The next pass runs end_visit before accepting another command.
@@ -923,6 +948,9 @@ extern "C" fn worker(_: *mut libc::c_void) {
                             failure=Some("generation_exhausted");
                         }
                     }
+                    // A room by code has no password: a seat proof its host did not accept
+                    // reads as the join that could not be verified.
+                    State::End("wrong_password") if by_code => room_error(crate::p2p::state::End::Unverified.token()),
                     State::End(reason) => room_error(reason),
                     _ => (),
                 }
@@ -964,8 +992,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     Session::Guest(client,_) if by_code => Status::ByCode(None,client.roster,false),
                     Session::Guest(client,to) => Status::Connected(*to,client.roster,profile),
                     Session::Host(server,_) if by_code => {
-                        seat_members(server, &mut seats, room_at);
-                        Status::ByCode(attempt.as_ref().map(|search| search.on_screen()),server.occupancy(),true)
+                        seat_members(server, room_at);
+                        Status::ByCode(attempt.as_ref().and_then(|search| search.on_screen()),server.occupancy(),true)
                     }
                     Session::Host(server,port) => {
                         let occupancy = server.occupancy();

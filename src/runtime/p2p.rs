@@ -1,20 +1,27 @@
 //! A room by code on the room worker: the adapter's SecureRendezvous (DHT discovery, EDP3,
-//! its revision set by the adapter, SPAKE2 with mutual confirmation, the rotating code, its mark queue and room
-//! password exporter) on the room socket it shares with the room transport afterwards. This
-//! file and `p2p/code.rs` (the code's text rules) are SSC's only contact with the adapter's API. Reached only inside a Local Wireless visit
-//! in Eden mode; every datagram in or out passes the same visit check as the room transport. No
-//! game hook calls in here. Log lines carry classes, counts and times only: never the code, an
-//! address, a port, an id, a nonce, a key or the password.
+//! its revision set by the adapter, SPAKE2 with mutual confirmation, the rotating code, its
+//! mark queue and the seats of a host) on the room socket it shares with the room transport.
+//!
+//! A guest's search ends when the host is verified: the adapter is dropped and the room
+//! transport is the socket's only reader. A host's search lasts as long as its room, since
+//! further players can join with the code. There the room transport is the only reader from
+//! the start, and hands what belongs to discovery to the adapter's ingress queue.
+//!
+//! This file and `p2p/code.rs` (the code's text rules) are SSC's only contact with the
+//! adapter's API. Reached only inside a Local Wireless visit in Eden mode; every datagram in
+//! or out passes the same visit check as the room transport. No game hook calls in here. Log
+//! lines carry classes, counts and times only: never the code, an address, a port, an id, a
+//! nonce, a key or a credential.
 use super::{event, local_scene, mode_provider::now_ms, normal_io, room_status, BoundUdp};
 use crate::p2p::{
     code::Code,
-    gate::Admitted,
+    gate::{Admitted, MAX},
     routing_cache::{Cache, Routing, RoutingAdapter, RoutingStart, ROOT},
     state::{self, End, Marks, Shown, State, Step, Tally, View, P2P},
 };
 use eden_mainline_adapter::{
-    secure::{mark, preferred_lan_port, Availability, CodeDisplay, ConfirmationReplay, LanConfig, Packet, RoomCode, SecureRendezvous, Side, PACKET_LEN},
-    DatagramSocket, Rendezvous,
+    secure::{mark, preferred_lan_port, Authenticated, Availability, CodeDisplay, HostDerived, LanConfig, RoomCode, SeatId, SecureRendezvous, Side, Workspace},
+    DatagramSocket, Ingress, IngressQueue, Rendezvous,
 };
 use skyline::libc;
 use std::{
@@ -25,39 +32,42 @@ use std::{
     path::Path,
     sync::Arc,
 };
-use crate::helper::{Helper, Poll};
+use crate::helper::{Helper, Poll, Runner};
 
 /// What the room transport lets through on this socket.
 pub(super) enum Gate {
     /// An ordinary room.
     Open,
-    /// The adapter is the only reader: the room transport reads nothing.
+    /// A hosted room by code whose adapter is not built yet: nothing is read.
     Rendezvous,
-    /// Only the peers that proved the code reach the room transport, each from the address
-    /// it proved the code from: the host on a guest, every other member on a host. On a
-    /// host, the adapter's bounded repair answers a repeat of a guest's final confirmation
-    /// until that guest is in the room.
-    Members(Admitted<Box<ConfirmationReplay>>),
+    /// A guest of a room by code: only the host it proved the code to reaches the room
+    /// transport, from the address it proved the code from.
+    Members(Admitted),
+    /// The host of a room by code. Every other member reaches the room transport from the
+    /// address it proved the code from. Discovery traffic goes to the adapter's ingress
+    /// queue, except while admission is paused: then it is dropped unread.
+    Hub { members: Admitted, ingress: IngressQueue, paused: bool },
 }
 
 impl Gate {
     /// A guest's gate: the host it proved the code to.
     pub(super) fn host(peer: SocketAddrV4) -> Self {
-        let mut gate = Self::Rendezvous;
-        gate.admit(peer, None);
-        gate
+        let mut admitted = Admitted::default();
+        admitted.admit(peer);
+        Self::Members(admitted)
     }
 
-    /// `peer` proved the code: its datagrams reach the room transport from here on. False
-    /// when the gate holds as many peers as the largest room has other members.
-    pub(super) fn admit(&mut self, peer: SocketAddrV4, replay: Option<Box<ConfirmationReplay>>) -> bool {
-        if !matches!(self, Self::Members(_)) { *self = Self::Members(Admitted::default()); }
-        match self { Self::Members(admitted) => admitted.admit(peer, replay), _ => false }
+    /// The peers that proved the code.
+    pub(super) fn members(&mut self) -> Option<&mut Admitted> {
+        match self {
+            Self::Members(members) | Self::Hub { members, .. } => Some(members),
+            Self::Open | Self::Rendezvous => None,
+        }
     }
 
-    /// `peer` is in the room: nothing repairs its hand-off any more. True the first time.
+    /// `peer` is in the room. True the first time.
     pub(super) fn seat(&mut self, peer: SocketAddrV4) -> bool {
-        match self { Self::Members(admitted) => admitted.seat(peer), _ => false }
+        self.members().is_some_and(|members| members.seat(peer))
     }
 
     /// Whether the room transport may see a datagram from `from`.
@@ -65,17 +75,24 @@ impl Gate {
         match self {
             Self::Open => true,
             Self::Rendezvous => false,
-            Self::Members(admitted) => admitted.passes(from),
+            Self::Members(members) | Self::Hub { members, .. } => members.passes(from),
         }
     }
 
-    /// A datagram of an admitted peer before the room transport sees it: the exact reply the
-    /// adapter keeps for a repeated final confirmation, if this is one. Everything else is
-    /// the transport's, as the adapter's caller contract asks.
-    pub(super) fn repair(&mut self, from: SocketAddrV4, datagram: &[u8]) -> Option<Packet> {
-        let Self::Members(admitted) = self else { return None };
-        if datagram.len() != PACKET_LEN { return None; }
-        admitted.repair(from)?.reply(from, datagram, now_ms()).copied()
+    /// Whether `datagram` belongs to discovery and was handed to the adapter, which reads
+    /// it on its next tick. The adapter decides by the datagram's first bytes alone; a
+    /// member's address does not exempt its discovery traffic, and no room transport
+    /// datagram starts like one.
+    pub(super) fn discovery(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
+        match self {
+            Self::Hub { ingress, paused: false, .. } => ingress.ingest(from, datagram) != Ingress::NotMine,
+            _ => false,
+        }
+    }
+
+    /// Admission paused or resumed.
+    pub(super) fn pause(&mut self, now: bool) {
+        if let Self::Hub { paused, .. } = self { *paused = now; }
     }
 }
 
@@ -217,15 +234,34 @@ fn end_of(error: &io::Error) -> End {
     if error.kind() == io::ErrorKind::OutOfMemory { End::Memory } else { End::Stopped }
 }
 
-/// Verified: the peer, the room password, the time since SSC accepted Create or Join, and on a
-/// host the adapter's bounded repair of the final reply.
+/// A guest verified its host: the host's address and what proves this guest's seat to the
+/// host's room.
 pub(super) struct Connected {
     pub(super) peer: SocketAddrV4,
-    /// 32 lowercase hex characters.
-    pub(super) password: [u8; 32],
-    pub(super) connect_ms: u64,
-    pub(super) replay: Option<Box<ConfirmationReplay>>,
+    pub(super) seat: Authenticated,
 }
+
+/// What the helper thread prepared for a host's admission.
+pub(super) enum Prepared {
+    /// The keys of the next code. With members in the room they are derived off the room
+    /// worker, which has their datagrams to forward.
+    Keys(HostDerived),
+    /// The key workspace for admission to resume with, and the pause it answers.
+    Space(u64, io::Result<Workspace>),
+    /// A fresh invitation, after the host asked for one.
+    Reopened(HostDerived),
+}
+
+/// The worker's one helper for a host's admission, kept for good. A result that belongs to
+/// an earlier room is dropped: only the attempt that started a job takes its answer, and the
+/// adapter checks the answer against the room and the admission revision it was made for.
+pub(super) type Keys = Runner<Prepared>;
+
+const KEYS_THREAD: &str = "ssc-p2p-keys";
+/// The room worker derives keys on a stack of this size.
+const KEYS_STACK: usize = 128 * 1024;
+/// How long a resume that found no memory waits before it asks again.
+const RESUME_RETRY_MS: u64 = 1_000;
 
 pub(super) enum Outcome { Running, Connected(Box<Connected>), Failed(End) }
 
@@ -256,6 +292,24 @@ pub(super) struct Attempt {
     worked: bool,
     /// A host answered this guest's Hello with its Challenge. Sticky.
     answered: bool,
+    /// A host's ingress queue, from the moment the room is built.
+    ingress: Option<IngressQueue>,
+    /// The room transport has been given its gate.
+    gated: bool,
+    /// The seats the adapter holds for guests that proved the code, with their addresses.
+    held: [Option<(SeatId, SocketAddrV4)>; MAX],
+    /// The admission revision of the pause in force.
+    paused: Option<u64>,
+    /// When a code screen came back during that pause.
+    returned: Option<u64>,
+    /// No resume is tried before this time.
+    retry_at: u64,
+    /// This attempt has a job out on the helper.
+    job: bool,
+    /// The host asked for a fresh invitation.
+    reopen: bool,
+    /// Admission expired or closed while guests hold seats: the room goes on without a code.
+    closed: bool,
 }
 
 /// The counts as the tail of a log line.
@@ -290,6 +344,7 @@ impl Attempt {
             visit, socket: Arc::new(socket), host, typed: code, lan: subnet().filter(|_| broadcast), port, room: None,
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
+            ingress: None, gated: false, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, reopen: false, closed: false,
         }))
     }
 
@@ -297,15 +352,42 @@ impl Attempt {
     /// The room socket, to hand to the room transport.
     pub(super) fn socket(&self) -> Arc<BoundUdp> { self.socket.clone() }
     /// For the host's screen only: the code of the adapter's last snapshot with its seconds
-    /// left, or the refreshing state.
-    pub(super) fn on_screen(&self) -> Shown { self.screen }
+    /// left, or the refreshing state. None while the room takes nobody: paused, or expired
+    /// with guests inside.
+    pub(super) fn on_screen(&self) -> Option<Shown> { (self.paused.is_none() && !self.closed).then_some(self.screen) }
 
     /// Right after the worker stored the status line the game's frame draws from
     /// `on_screen()`: SSC's `p2p code_shown` mark when that line carries a new code.
     pub(super) fn line_stored(&mut self) {
-        if !self.host { return; }
-        if let Some(line) = self.marks.shown(self.screen, now_ms().saturating_sub(self.accepted)) { event(&line); }
+        let Some(screen) = self.on_screen().filter(|_| self.host) else { return };
+        if let Some(line) = self.marks.shown(screen, now_ms().saturating_sub(self.accepted)) { event(&line); }
     }
+
+    /// Once, when a host's room is built: the gate its room transport reads the socket through.
+    pub(super) fn hub(&mut self) -> Option<Gate> {
+        if self.gated { return None; }
+        let ingress = self.ingress.clone()?;
+        self.gated = true;
+        Some(Gate::Hub { members: Admitted::default(), ingress, paused: false })
+    }
+
+    /// The addresses of the guests that hold a seat.
+    pub(super) fn held(&self) -> impl Iterator<Item = SocketAddrV4> + '_ {
+        self.held.iter().flatten().map(|(_, peer)| *peer)
+    }
+
+    /// Whether a guest at `peer` holds a seat.
+    pub(super) fn holds(&self, peer: SocketAddrV4) -> bool { self.held().any(|held| held == peer) }
+
+    /// Guests hold seats in this host's room.
+    pub(super) fn occupied(&self) -> bool { self.host && self.held.iter().any(Option::is_some) }
+
+    /// Admission is paused.
+    pub(super) fn paused(&self) -> bool { self.paused.is_some() }
+
+    /// The host asked for a fresh code while guests are inside. It takes effect once the
+    /// room's admission has expired; the room, its members and its socket stay as they are.
+    pub(super) fn reopen(&mut self) { self.reopen = true; }
 
     /// The worker's first pass: derive the keys in the adapter's 4 MiB workspace (it stays
     /// until the room retires), start the DHT node on the room socket, open the room.
@@ -313,16 +395,28 @@ impl Attempt {
     fn open(&mut self, now: u64) -> Result<(), End> {
         let utc = self.utc.at(now).ok_or(End::Stopped)?;
         let shim = Shim(self.socket.clone(), self.visit);
-        let dht = (if self.lan.is_some() { Rendezvous::with_lan(shim, &[]) } else { Rendezvous::new(shim, &[]) }).map_err(|_| End::Socket)?;
+        // A host's room transport is the socket's only reader and feeds the adapter's queue;
+        // a guest's adapter reads the socket itself until it hands it on.
+        let dht = if self.host {
+            let (dht, ingress) = Rendezvous::with_ingress(shim, &[], self.lan.is_some()).map_err(|_| End::Socket)?;
+            self.ingress = Some(ingress);
+            dht
+        } else {
+            (if self.lan.is_some() { Rendezvous::with_lan(shim, &[]) } else { Rendezvous::new(shim, &[]) }).map_err(|_| End::Socket)?
+        };
         let code = (match self.typed.take() {
             Some(code) => RoomCode::canonicalize(&code),
             None => RoomCode::generate(entropy),
         }).map_err(|error| end_of(&error))?;
-        let side = if self.host { Side::Host } else { Side::Guest };
         let mut fill = entropy;
         // Sample after setup, immediately before the adapter starts its own clock.
         let origin = now_ms();
-        self.room = Some(SecureRendezvous::new(dht, side, code, self.lan, utc, origin, &mut fill).map_err(|error| end_of(&error))?);
+        let room = if self.host {
+            SecureRendezvous::new_host(dht, crate::model::RoomSeats::BY_CODE.get(), code, self.lan, utc, origin, &mut fill)
+        } else {
+            SecureRendezvous::new(dht, Side::Guest, code, self.lan, utc, origin, &mut fill)
+        };
+        self.room = Some(room.map_err(|error| end_of(&error))?);
         self.marks = Marks::since(self.accepted, origin);
         Ok(())
     }
@@ -381,7 +475,9 @@ impl Attempt {
     }
 
     /// One worker pass: open the room on the first, then one adapter tick and what it shows.
-    pub(super) fn service(&mut self, resolver: &mut Resolver, routing: &mut Routing) -> Outcome {
+    /// `code_screen` says a screen that shows the room's code is up: only then does a host
+    /// take players.
+    pub(super) fn service(&mut self, resolver: &mut Resolver, routing: &mut Routing, keys: &mut Keys, code_screen: bool) -> Outcome {
         // The first lookup runs while the keys are derived.
         self.bootstrap(resolver);
         let now = now_ms();
@@ -398,8 +494,84 @@ impl Attempt {
         let Some(utc) = self.utc.at(now) else { return self.failed(End::Stopped, now, routing) };
         match self.tick(utc, now, routing) {
             Ok(Some(done)) => Outcome::Connected(done),
-            Ok(None) => Outcome::Running,
+            Ok(None) => {
+                if self.host { self.admission(keys, code_screen, utc, now); }
+                Outcome::Running
+            }
             Err(end) => self.failed(end, now_ms(), routing),
+        }
+    }
+
+    /// A host's admission after its tick. It runs only while a screen shows the room's
+    /// code: away from those screens the adapter stops publishing and answering and frees
+    /// its 4 MiB key workspace, so none of that runs beside a match. Members keep their
+    /// seats throughout. Whatever needs the workspace or derives keys runs on the helper;
+    /// this worker starts the job and takes its answer on a later pass.
+    #[inline(never)]
+    fn admission(&mut self, keys: &mut Keys, code_screen: bool, utc: u64, now: u64) {
+        let Some(room) = self.room.as_mut() else { return };
+        let mut fill = entropy;
+        if keys.is_finished() {
+            let prepared = keys.join();
+            // An answer to an earlier room's job is dropped here.
+            if std::mem::take(&mut self.job) {
+                match prepared {
+                    Some(Prepared::Keys(derived)) => if room.complete_host_derivation(derived).is_err() { event("p2p keys unavailable"); },
+                    Some(Prepared::Space(revision, Ok(space))) => {
+                        if self.paused == Some(revision) && code_screen && room.resume_admission(revision, space, now) {
+                            self.paused = None;
+                            event(&format!("p2p admission resumed ms={}", now.saturating_sub(self.returned.take().unwrap_or(now))));
+                        } else {
+                            self.retry_at = now + RESUME_RETRY_MS;
+                        }
+                    }
+                    Some(Prepared::Space(_, Err(_))) | None => {
+                        self.retry_at = now + RESUME_RETRY_MS;
+                        event("p2p keys unavailable");
+                    }
+                    Some(Prepared::Reopened(derived)) => match room.finish_reopen(derived, utc, now, &mut fill) {
+                        Ok(true) => {
+                            (self.paused, self.closed) = (None, false);
+                            event("p2p admission reopened");
+                        }
+                        Ok(false) => (),
+                        Err(_) => event("p2p keys unavailable"),
+                    },
+                }
+            }
+        }
+        // A pause never waits for the helper: the adapter sets a late answer aside.
+        if !code_screen {
+            self.returned = None;
+            if self.paused.is_none() {
+                self.paused = room.pause_admission(now);
+                if self.paused.is_some() {
+                    if let Some(ingress) = &self.ingress { ingress.clear(); }
+                    let members = room.occupancy(now).map_or(1, |seats| seats.members);
+                    event(&format!("p2p admission paused members={members}"));
+                }
+            }
+            return;
+        }
+        if keys.is_some() { return; }
+        let expired = room.availability(now) == Availability::Expired;
+        let started = if std::mem::take(&mut self.reopen) && expired {
+            match room.begin_reopen(utc, now, &mut fill) {
+                Ok(Some(reopen)) => Some(keys.start(KEYS_THREAD, Some(KEYS_STACK), move || Prepared::Reopened(reopen.run()))),
+                Ok(None) | Err(_) => None,
+            }
+        } else if let Some(revision) = self.paused {
+            self.returned.get_or_insert(now);
+            // An expired room resumes only by a fresh invitation.
+            (!expired && now >= self.retry_at)
+                .then(|| keys.start(KEYS_THREAD, Some(KEYS_STACK), move || Prepared::Space(revision, Workspace::allocate())))
+        } else {
+            room.take_host_derivation().map(|derivation| keys.start(KEYS_THREAD, Some(KEYS_STACK), move || Prepared::Keys(derivation.run())))
+        };
+        match started {
+            Some(true) => self.job = true,
+            Some(false) => event("p2p keys helper unavailable"),
+            None => (),
         }
     }
 
@@ -483,29 +655,59 @@ impl Attempt {
         let availability = match room.availability(now) {
             Availability::Open => state::Room::Open,
             Availability::Full => state::Room::Full,
+            Availability::Paused => state::Room::Paused,
             Availability::Expired => state::Room::Expired,
             Availability::Closed => state::Room::Closed,
         };
         P2P.tally(tally);
+        let connected = |peer: SocketAddrV4| {
+            P2P.connected(elapsed);
+            event(&format!("p2p connected ms={elapsed} route={} send_deferrals={deferrals} {} rust_heap_peak_bytes={}",
+                if peer.ip().is_private() { "lan" } else { "public" }, Tail(tally), super::heap::reading().1));
+        };
         if self.host {
+            // Each guest that proved the code holds a seat from here; its address reaches
+            // the room transport as long as the adapter keeps the seat.
+            while let Some(arrival) = room.next_attachment() {
+                match self.held.iter_mut().find(|slot| slot.is_none()) {
+                    Some(slot) => { *slot = Some((arrival.seat, arrival.peer)); connected(arrival.peer); }
+                    None => { room.release(arrival.seat); }
+                }
+            }
+            for slot in &mut self.held {
+                if slot.is_some_and(|(seat, _)| !room.seat_live(seat, now)) { *slot = None; }
+            }
+            let occupied = self.held.iter().any(Option::is_some);
+            let closed = occupied && matches!(availability, state::Room::Expired | state::Room::Closed);
+            if closed && !self.closed {
+                let end = if availability == state::Room::Expired { End::CodeExpired } else { End::NoDirectPath };
+                event(&format!("p2p admission closed cause={} members={}", end.token(), room.occupancy(now).map_or(1, |seats| seats.members)));
+            }
+            self.closed = closed;
             self.screen = Shown::of(self.view.display);
-            P2P.shown(self.screen);
+            // The Bridge reads a code as present only while the status line shows one.
+            P2P.shown(if closed || self.paused.is_some() { Shown::Refreshing } else { self.screen });
+            if let Some(end) = state::ended(true, availability, occupied, progress.peer_record_seen, self.answered, self.worked) {
+                return Err(end);
+            }
+            let phase = if occupied { State::Connected } else { State::of(true, &self.view) };
+            P2P.progress(phase);
+            if self.phase != Some(phase) {
+                self.phase = Some(phase);
+                event(&format!("p2p phase={phase:?} ms={elapsed} {}", Tail(tally)));
+            }
+            return Ok(None);
         }
         if let Some(handoff) = handoff {
             let peer = handoff.authenticated.peer;
             // The adapter has retired its DHT work; dropping it here leaves the socket to the
             // room transport alone and frees the workspace now.
             self.room = None;
-            P2P.connected(elapsed);
-            event(&format!("p2p connected ms={elapsed} route={} send_deferrals={deferrals} {} rust_heap_peak_bytes={}",
-                if peer.ip().is_private() { "lan" } else { "public" }, Tail(tally), super::heap::reading().1));
-            return Ok(Some(Box::new(Connected {
-                peer, password: *handoff.authenticated.room_password(), connect_ms: elapsed,
-                replay: handoff.final_reply.map(Box::new),
-            })));
+            connected(peer);
+            return Ok(Some(Box::new(Connected { peer, seat: handoff.authenticated })));
         }
-        if let Some(end) = state::ended(self.host, availability, progress.final_send_pending, progress.peer_record_seen, self.answered, self.worked) {
-            return Err(end);
+        if let Some(end) = state::ended(false, availability, false, progress.peer_record_seen, self.answered, self.worked) {
+            return Err(state::guest_end(end, room.guest_full(), room.incompatible_frames()));
         }
         // The last empty DNS result can coincide with a reply. Let this tick take its
         // handoff first, then use what the DHT showed and the cache activity together (a token
@@ -514,12 +716,47 @@ impl Attempt {
             self.worked, progress.cache_bootstrap_active) {
             return Err(End::DhtUnreachable);
         }
-        let phase = State::of(self.host, &self.view);
+        let phase = State::of(false, &self.view);
         P2P.progress(phase);
         if self.phase != Some(phase) {
             self.phase = Some(phase);
             event(&format!("p2p phase={phase:?} ms={elapsed} {}", Tail(tally)));
         }
         Ok(None)
+    }
+}
+
+// The seats of a hosted room by code are the adapter's: it reserved one for each guest
+// during that guest's handshake and holds the credential the guest proves it with. Room
+// worker only, from the room server's tick.
+impl crate::server::Seats<SocketAddrV4> for Attempt {
+    fn challenge(&mut self, address: &SocketAddrV4) -> Option<(u64, [u8; crate::model::CHALLENGE])> {
+        let seat = self.held.iter().flatten().find(|(_, peer)| peer == address)?.0;
+        if !self.room.as_mut()?.seat_live(seat, now_ms()) { return None; }
+        let mut challenge = [0; crate::model::CHALLENGE];
+        entropy(&mut challenge).ok()?;
+        Some((seat.get(), challenge))
+    }
+
+    fn verify(&mut self, seat: u64, address: &SocketAddrV4, challenge: &[u8; crate::model::CHALLENGE], join: &[u8], proof: &[u8; crate::model::PROOF]) -> bool {
+        match (SeatId::from_raw(seat), self.room.as_mut()) {
+            (Some(seat), Some(room)) => room.verify_attach(seat, *address, now_ms(), challenge, join, proof),
+            _ => false,
+        }
+    }
+
+    fn attached(&mut self, seat: u64) -> bool {
+        match (SeatId::from_raw(seat), self.room.as_mut()) {
+            (Some(seat), Some(room)) => room.attached(seat, now_ms()),
+            _ => false,
+        }
+    }
+
+    fn release(&mut self, seat: u64) {
+        let Some(seat) = SeatId::from_raw(seat) else { return };
+        if let Some(room) = self.room.as_mut() { room.release(seat); }
+        for slot in &mut self.held {
+            if slot.is_some_and(|(held, _)| held == seat) { *slot = None; }
+        }
     }
 }

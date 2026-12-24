@@ -213,7 +213,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             std::str::from_utf8(&line[..end]).ok().filter(|s| !s.is_empty())
         });
         show(status,on_form || message.is_some());
-        if let Some(message) = message { paint_text(status,message,false); }
+        if let Some(message) = message { paint_text(status,message,false); stamp_code_screen(); }
         else if on_form {
             // On the OpenSmash pages the relay's counts stand in for the idle line while they are known.
             let mut count = [0; crate::dashboard_layout::BANNER_BYTES];
@@ -502,6 +502,14 @@ static LIST_TICK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(
 pub(super) fn list_tick()->u64 { LIST_TICK.load(Ordering::Acquire) }
 pub(super) fn tick()->u64 {unsafe{skyline::nn::os::GetSystemTick() as u64}}
 
+/// The system tick of the last frame that drew the room's status line: in the plugin's
+/// menu, on the Local Wireless room list or in the waiting room. Those are the screens that
+/// show a room's code, and the host of a room by code takes players only while one of them
+/// is up (`p2p::admission`). Stored by the frame hook, read by the room worker.
+pub(super) static CODE_SCREEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn stamp_code_screen() { CODE_SCREEN.store(tick(), std::sync::atomic::Ordering::Relaxed); }
+
 // Same phase stack as the native bridge's room_list observer. The rooms list
 // uses phase 2, while Create a Room has phase 3 on this same layout.
 unsafe fn stable_phase(ctx:usize,depth:usize,stack:usize,current:usize,expected:u32)->bool {
@@ -608,7 +616,7 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     let text=std::str::from_utf8(&line[..n]).unwrap_or("");
     if name==b"local_top" {lan_qr(pane,text);}
     show(pane,!text.is_empty());
-    if !text.is_empty(){paint_text(pane,text,name==b"local_top");}
+    if !text.is_empty(){paint_text(pane,text,name==b"local_top");stamp_code_screen();}
 }
 
 pub(super) fn install() {

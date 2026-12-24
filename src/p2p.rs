@@ -7,6 +7,5 @@ pub(crate) mod code;
 #[cfg(test)]
 pub(crate) mod admission;
 pub(crate) mod gate;
-pub(crate) mod seats;
 pub(crate) mod routing_cache;
 pub(crate) mod state;

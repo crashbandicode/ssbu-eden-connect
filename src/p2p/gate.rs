@@ -4,43 +4,34 @@
 //! A room by code shares one UDP socket between discovery and the room transport. Only a
 //! peer that proved the room's code may speak to the transport, and it may do so only from
 //! the address it proved the code from. `Admitted` is that set of addresses. It has one entry
-//! on a guest (the host) and up to `MAX` on a host (every other member).
+//! on a guest (the host) and up to `MAX` on a host (every other member). Everything else on
+//! the socket belongs to discovery, which the host keeps running to take further players.
 use std::{io, net::SocketAddrV4};
 
 /// The most peers one member's transport can hear: every seat of the largest room but its own.
 pub const MAX: usize = crate::model::RoomSeats::MAX.get() as usize - 1;
 
 /// One peer that proved the code.
-struct Entry<R> {
+struct Entry {
     peer: SocketAddrV4,
-    /// What answers a repeat of the peer's last handshake datagram until the peer is in the
-    /// room: that datagram's reply can be lost after the handshake state is gone.
-    repair: Option<R>,
     /// The peer has joined the room.
     seated: bool,
 }
 
-/// The peers that proved the code, by transport address. `R` is the handshake's repair state.
-pub struct Admitted<R> {
-    entries: [Option<Entry<R>>; MAX],
+/// The peers that proved the code, by transport address.
+#[derive(Default)]
+pub struct Admitted {
+    entries: [Option<Entry>; MAX],
 }
 
-impl<R> Default for Admitted<R> {
-    fn default() -> Self { Self { entries: std::array::from_fn(|_| None) } }
-}
-
-impl<R> Admitted<R> {
-    /// `peer` proved the code. Proving it again from the same address starts that entry over.
-    /// False when every entry is taken.
-    pub fn admit(&mut self, peer: SocketAddrV4, repair: Option<R>) -> bool {
-        let known = self.entries.iter().position(|entry| entry.as_ref().is_some_and(|entry| entry.peer == peer));
-        let Some(index) = known.or_else(|| self.entries.iter().position(Option::is_none)) else { return false };
-        self.entries[index] = Some(Entry { peer, repair, seated: false });
+impl Admitted {
+    /// `peer` proved the code. An address already admitted keeps its entry. False when
+    /// every entry is taken.
+    pub fn admit(&mut self, peer: SocketAddrV4) -> bool {
+        if self.passes(peer) { return true; }
+        let Some(free) = self.entries.iter_mut().find(|entry| entry.is_none()) else { return false };
+        *free = Some(Entry { peer, seated: false });
         true
-    }
-
-    fn entry(&mut self, peer: SocketAddrV4) -> Option<&mut Entry<R>> {
-        self.entries.iter_mut().flatten().find(|entry| entry.peer == peer)
     }
 
     /// Whether a datagram from `from` may reach the room transport.
@@ -48,19 +39,13 @@ impl<R> Admitted<R> {
         self.entries.iter().flatten().any(|entry| entry.peer == from)
     }
 
-    /// The repair state of a peer that is not in the room yet.
-    pub fn repair(&mut self, from: SocketAddrV4) -> Option<&mut R> {
-        self.entry(from)?.repair.as_mut()
-    }
-
-    /// `peer` is in the room: nothing repairs its handshake any more. True the first time.
+    /// `peer` is in the room. True the first time.
     pub fn seat(&mut self, peer: SocketAddrV4) -> bool {
-        let Some(entry) = self.entry(peer) else { return false };
-        entry.repair = None;
+        let Some(entry) = self.entries.iter_mut().flatten().find(|entry| entry.peer == peer) else { return false };
         !std::mem::replace(&mut entry.seated, true)
     }
 
-    /// Keeps the peers `keep` names. A peer that left, or whose reserved seat lapsed, has to
+    /// Keeps the peers `keep` names. A peer that left, or whose held seat lapsed, has to
     /// prove the code again.
     pub fn retain(&mut self, mut keep: impl FnMut(SocketAddrV4) -> bool) {
         for slot in &mut self.entries {
@@ -68,12 +53,8 @@ impl<R> Admitted<R> {
         }
     }
 
-    /// Every admitted address, in no particular order.
-    pub fn peers(&self) -> [Option<SocketAddrV4>; MAX] {
-        std::array::from_fn(|index| self.entries[index].as_ref().map(|entry| entry.peer))
-    }
-
     /// How many peers are admitted.
+    #[cfg(test)]
     pub fn count(&self) -> usize { self.entries.iter().flatten().count() }
 }
 
@@ -134,6 +115,7 @@ pub fn drain<T>(budget: &mut Budget, mut read: impl FnMut() -> io::Result<Option
         }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,49 +124,42 @@ mod tests {
     fn peer(port: u16) -> SocketAddrV4 { SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 5), port) }
 
     #[test]
-    fn only_addresses_that_proved_the_code_pass_and_each_keeps_its_own_repair() {
-        let mut admitted = Admitted::<u8>::default();
+    fn only_addresses_that_proved_the_code_pass() {
+        let mut admitted = Admitted::default();
         assert!(admitted.count() == 0 && !admitted.passes(peer(1)));
-        assert!(admitted.admit(peer(1), Some(10)) && admitted.admit(peer(2), Some(20)) && admitted.admit(peer(3), None));
+        assert!(admitted.admit(peer(1)) && admitted.admit(peer(2)) && admitted.admit(peer(3)));
         assert_eq!(admitted.count(), 3);
         // The same host on another port is another peer.
         assert!(admitted.passes(peer(1)) && admitted.passes(peer(2)) && admitted.passes(peer(3)) && !admitted.passes(peer(4)));
-        assert_eq!(admitted.repair(peer(1)).copied(), Some(10));
-        assert_eq!(admitted.repair(peer(2)).copied(), Some(20));
-        assert_eq!(admitted.repair(peer(3)).copied(), None);
-        assert_eq!(admitted.repair(peer(4)).copied(), None);
     }
 
     #[test]
-    fn each_member_is_seated_once_and_loses_only_its_own_repair() {
-        let mut admitted = Admitted::<u8>::default();
-        assert!(admitted.admit(peer(1), Some(10)) && admitted.admit(peer(2), Some(20)));
+    fn each_member_is_seated_once_and_a_new_proof_from_its_address_changes_nothing() {
+        let mut admitted = Admitted::default();
+        assert!(admitted.admit(peer(1)) && admitted.admit(peer(2)));
         assert!(!admitted.seat(peer(9)), "a stranger is not seated");
         assert!(admitted.seat(peer(1)));
         assert!(!admitted.seat(peer(1)), "once per member");
-        assert_eq!(admitted.repair(peer(1)).copied(), None);
-        assert_eq!(admitted.repair(peer(2)).copied(), Some(20), "the member still joining keeps its repair");
         assert!(admitted.seat(peer(2)) && admitted.passes(peer(1)) && admitted.passes(peer(2)));
-        // Proving the code again from a seated address starts that entry over.
-        assert!(admitted.admit(peer(1), Some(11)));
-        assert_eq!((admitted.count(), admitted.repair(peer(1)).copied()), (2, Some(11)));
-        assert!(admitted.seat(peer(1)));
+        assert!(admitted.admit(peer(1)));
+        assert!(admitted.count() == 2 && !admitted.seat(peer(1)), "a known address keeps its entry");
+        // A member that left and came back from the same address is seated again.
+        admitted.retain(|kept| kept != peer(1));
+        assert!(!admitted.passes(peer(1)) && admitted.admit(peer(1)) && admitted.seat(peer(1)));
     }
 
     #[test]
     fn a_full_set_takes_nobody_new_until_a_peer_is_dropped() {
-        let mut admitted = Admitted::<u8>::default();
-        for port in 0..MAX as u16 { assert!(admitted.admit(peer(port), None)); }
-        assert!(!admitted.admit(peer(100), None));
-        assert!(admitted.admit(peer(0), Some(1)), "a known address is not a new entry");
+        let mut admitted = Admitted::default();
+        for port in 0..MAX as u16 { assert!(admitted.admit(peer(port))); }
+        assert!(!admitted.admit(peer(100)));
+        assert!(admitted.admit(peer(0)), "a known address is not a new entry");
         // The members at ports 2 and 5 left.
         admitted.retain(|kept| kept.port() != 2 && kept.port() != 5);
         assert_eq!(admitted.count(), MAX - 2);
         assert!(!admitted.passes(peer(2)) && !admitted.passes(peer(5)) && admitted.passes(peer(3)));
-        assert!(admitted.admit(peer(100), None) && admitted.admit(peer(101), None) && !admitted.admit(peer(102), None));
-        let mut ports: Vec<u16> = admitted.peers().into_iter().flatten().map(|kept| kept.port()).collect();
-        ports.sort_unstable();
-        assert_eq!(ports, [0, 1, 3, 4, 6, 100, 101]);
+        assert!(admitted.admit(peer(100)) && admitted.admit(peer(101)) && !admitted.admit(peer(102)));
+        for port in [0, 1, 3, 4, 6, 100, 101] { assert!(admitted.passes(peer(port))); }
         assert_eq!(MAX, 7);
     }
 

@@ -25,8 +25,8 @@ const STATE_NAMES: [&str; 7] = ["idle", "deriving", "dht", "waiting", "punching"
 const ROLE_NAMES: [&str; 3] = ["none", "host", "guest"];
 /// Why an attempt ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum End { None, CodeExpired, NoRoom, NoDirectPath, DhtUnreachable, Socket, Memory, Cancelled, Stopped, Unverified }
-const END_NAMES: [&str; 10] = ["none", "code_expired", "no_room", "no_direct_path", "dht_unreachable", "socket", "memory", "cancelled", "stopped", "unverified"];
+pub enum End { None, CodeExpired, NoRoom, NoDirectPath, DhtUnreachable, Socket, Memory, Cancelled, Stopped, Unverified, Full, UpdateNeeded }
+const END_NAMES: [&str; 12] = ["none", "code_expired", "no_room", "no_direct_path", "dht_unreachable", "socket", "memory", "cancelled", "stopped", "unverified", "room_full", "update_needed"];
 
 impl End {
     /// The worker's failure token; `room_status` turns it into the text on screen.
@@ -41,26 +41,33 @@ impl End {
             Self::Memory => "p2p_memory",
             Self::Stopped => "p2p_stopped",
             Self::Unverified => "p2p_unverified",
+            Self::Full => "p2p_room_full",
+            Self::UpdateNeeded => "p2p_update_needed",
         }
     }
 }
 
 /// The adapter's room lifecycle (`Availability`) in SSC's terms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Room { Open, Full, Expired, Closed }
+pub enum Room { Open, Full, Paused, Expired, Closed }
 
-/// Why a room that is no longer open ended, or None while it runs. A Full host room with its
-/// final reply still owed keeps running. A guest's room closes when its join window ends: no
-/// record of the host under the typed code means a wrong or old code, but only when the DHT
-/// demonstrably worked (`worked`: a token, an acknowledgement or a peer record was seen).
-/// A window that closes without any of them never reached the DHT. A peer record alone is a
-/// hint anyone can leave on the public DHT: only a host that answered the guest's Hello
-/// with its Challenge (`answered`) is the other player, and only then is the missing rest a
-/// missing path. A hint nobody stood behind ends as unverified.
-pub fn ended(host: bool, room: Room, final_send_pending: bool, peer_seen: bool, answered: bool, worked: bool) -> Option<End> {
+/// Why a room that no longer admits ended, or None while it runs.
+///
+/// A host's room that is full or paused runs on, and so does one whose admission expired or
+/// closed while guests hold seats (`occupied`): only new players can no longer find it. An
+/// empty one ends with its admission.
+///
+/// A guest's room closes when its join window ends (`occupied` is unused). No record of the
+/// host under the typed code means a wrong or old code, but only when the DHT demonstrably
+/// worked (`worked`: a token, an acknowledgement or a peer record was seen). A window that
+/// closes without any of them never reached the DHT. A peer record alone is a hint anyone can
+/// leave on the public DHT: only a host that answered the guest's Hello with its Challenge
+/// (`answered`) is a player of the room, and only then is the missing rest a missing path. A
+/// hint nobody stood behind ends as unverified.
+pub fn ended(host: bool, room: Room, occupied: bool, peer_seen: bool, answered: bool, worked: bool) -> Option<End> {
     match (room, host) {
-        (Room::Open, _) => None,
-        (Room::Full, true) if final_send_pending => None,
+        (Room::Open | Room::Paused, _) | (Room::Full, true) => None,
+        (Room::Expired | Room::Closed, true) if occupied => None,
         (Room::Expired, true) => Some(End::CodeExpired),
         (_, true) => Some(End::NoDirectPath),
         (_, false) if peer_seen && answered => Some(End::NoDirectPath),
@@ -70,6 +77,17 @@ pub fn ended(host: bool, room: Room, final_send_pending: bool, peer_seen: bool, 
     }
 }
 
+/// What a guest is told when its join ended with `end`. A host that proved the code and
+/// answered that every seat is taken ends the join as full. A join that met only frames of
+/// another protocol revision, where it would otherwise report a missing room or path, ends
+/// as an update that one of the two builds needs.
+pub fn guest_end(end: End, full: bool, incompatible_frames: u32) -> End {
+    match end {
+        _ if full => End::Full,
+        End::NoRoom | End::Unverified | End::NoDirectPath if incompatible_frames != 0 => End::UpdateNeeded,
+        other => other,
+    }
+}
 /// Every seed name is resolved: with no seed taken, no qualified LAN and nothing yet that
 /// shows the DHT worked (a token, an acknowledgement or a peer record, sticky for the attempt),
 /// there is no route at all, unless the adapter still works from cached contacts
@@ -483,8 +501,21 @@ mod tests {
     fn a_room_that_is_no_longer_open_ends_with_a_reason_of_its_own() {
         use Room::*;
         for host in [true, false] { for answered in [true, false] { for worked in [true, false] { assert_eq!(ended(host, Open, false, true, answered, worked), None); } } }
-        assert_eq!(ended(true, Full, true, true, true, true), None, "the final reply is still owed");
-        assert_eq!(ended(true, Full, false, true, true, true), Some(End::NoDirectPath));
+        for occupied in [true, false] {
+            assert_eq!(ended(true, Full, occupied, true, true, true), None, "a full room runs on");
+            assert_eq!(ended(true, Paused, occupied, true, true, true), None, "a match is being played");
+        }
+        // Admission that expired or closed ends an empty room and leaves an occupied one.
+        assert_eq!(ended(true, Expired, true, true, true, true), None);
+        assert_eq!(ended(true, Closed, true, true, true, true), None);
+        // A guest that learns the room is full, or that met another revision only.
+        assert_eq!(guest_end(End::NoDirectPath, true, 0), End::Full);
+        assert_eq!(guest_end(End::NoRoom, true, 3), End::Full);
+        for end in [End::NoRoom, End::Unverified, End::NoDirectPath] {
+            assert_eq!(guest_end(end, false, 1), End::UpdateNeeded);
+            assert_eq!(guest_end(end, false, 0), end);
+        }
+        for end in [End::DhtUnreachable, End::Memory, End::Cancelled, End::CodeExpired] { assert_eq!(guest_end(end, false, 9), end); }
         // A host's reasons do not depend on what the DHT showed.
         for worked in [true, false] {
             assert_eq!(ended(true, Expired, false, false, false, worked), Some(End::CodeExpired));
@@ -672,12 +703,12 @@ mod tests {
 
     #[test]
     fn every_failure_has_its_own_token_and_no_token_says_refused() {
-        let ends = [End::CodeExpired, End::NoRoom, End::NoDirectPath, End::DhtUnreachable, End::Socket, End::Memory, End::Cancelled, End::Stopped, End::Unverified];
+        let ends = [End::CodeExpired, End::NoRoom, End::NoDirectPath, End::DhtUnreachable, End::Socket, End::Memory, End::Cancelled, End::Stopped, End::Unverified, End::Full, End::UpdateNeeded];
         for (at, end) in ends.iter().enumerate() {
             assert!(!end.token().contains("refus"));
             assert!(ends[..at].iter().all(|other| other.token() != end.token()));
         }
-        assert_eq!((STATE_NAMES.len(), END_NAMES.len()), (State::Failed as usize + 1, End::Unverified as usize + 1));
+        assert_eq!((STATE_NAMES.len(), END_NAMES.len()), (State::Failed as usize + 1, End::UpdateNeeded as usize + 1));
         assert!(END_NAMES.iter().all(|name| !name.contains("refus")));
         assert_eq!((NAME, SCHEMA_ID, VERSION), (&b"ssc.p2p"[..], 19, 3));
     }
@@ -699,6 +730,8 @@ mod tests {
         assert!(not_found.len() < 96);
         assert_eq!(shown(End::CodeExpired.token()), "Room expired");
         assert_eq!(shown(End::NoDirectPath.token()), "No direct path to a player");
+        assert_eq!(shown(End::Full.token()), "Room full");
+        assert_eq!(shown(End::UpdateNeeded.token()), "Update required");
         // A record without an answer is a wrong code or two networks that pass nothing; the line is true for both.
         let unverified = shown(End::Unverified.token());
         assert_eq!(unverified, "Could not connect. Check code, version and network.");

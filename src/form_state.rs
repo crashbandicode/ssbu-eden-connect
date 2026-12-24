@@ -139,8 +139,8 @@ impl Class {
     pub fn of(reason: &str) -> Self {
         match reason {
             "wrong_password" => Self::Auth,
-            "room_full" => Self::Full,
-            "version_mismatch" => Self::Version,
+            "room_full" | "p2p_room_full" => Self::Full,
+            "version_mismatch" | "p2p_update_needed" => Self::Version,
             _ if reason == crate::relay::official::MOD_MISMATCH => Self::Version,
             "banned" | "kicked" => Self::Host,
             "name_collision" | "ip_collision" => Self::Name,
