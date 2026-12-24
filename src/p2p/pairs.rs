@@ -1242,7 +1242,7 @@ mod tests {
         let mut room = direct();
         let (packet, now, mut sent) = (room.packet(0, 1, b"not on the wire"), room.now, Vec::new());
         let routed = room.members[0].pairs.route(&packet, now, &mut |path, frame| match path {
-            Path::Direct(_) => false,
+            Path::Direct(_) | Path::Host => false,
             Path::Hub(_) => { sent.push(wire_of(path, frame)); true }
         });
         assert_eq!(routed, Some(true));

@@ -174,8 +174,10 @@ impl GuestLinks {
 impl crate::client::Links for GuestLinks {
     fn control(&mut self, own: Ipv4Addr, frame: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
         let Self { pairs, socket, visit, message, .. } = self;
-        let mut carry = Self::carry(socket, *visit, message, send);
-        let done = pairs.control(frame, own, now_ms(), &mut |bytes| entropy(bytes).is_ok(), &mut carry);
+        let done = {
+            let mut carry = Self::carry(socket, *visit, message, send);
+            pairs.control(frame, own, now_ms(), &mut |bytes| entropy(bytes).is_ok(), &mut carry)
+        };
         self.note();
         done
     }
