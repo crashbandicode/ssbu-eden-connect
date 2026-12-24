@@ -731,6 +731,38 @@ pub unsafe extern "C" fn eden_room_m3b_pair_drained(pair: *const PairSession) ->
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_shadow_boundary(
+    owner: *const RetainedPairs,
+    pairs: *const *const PairSession,
+    len: usize,
+    out: *mut [u8; 32],
+) -> u32 {
+    use crate::secure::pair_handover::MAX_SHADOW_PAIRS;
+
+    let Some(out) = (unsafe { out.as_mut() }) else { return INVALID; };
+    *out = [0; 32];
+    let Some(owner) = (unsafe { owner.as_ref() }) else { return INVALID; };
+    if len > MAX_SHADOW_PAIRS || (len != 0 && pairs.is_null()) {
+        return INVALID;
+    }
+    let boundary = if len == 0 {
+        owner.shadow_boundary(&[])
+    } else {
+        let pairs = unsafe { slice::from_raw_parts(pairs, len) };
+        let Some(first) = (unsafe { pairs[0].as_ref() }) else { return INVALID; };
+        let mut sessions = [first; MAX_SHADOW_PAIRS];
+        for (slot, pointer) in sessions.iter_mut().zip(pairs) {
+            let Some(pair) = (unsafe { pointer.as_ref() }) else { return INVALID; };
+            *slot = pair;
+        }
+        owner.shadow_boundary(&sessions[..len])
+    };
+    let Some(boundary) = boundary else { return NO_RESULT; };
+    *out = boundary;
+    OK
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_pair_cancel(
     pair: *mut PairSession,
     owner: *const RetainedPairs,

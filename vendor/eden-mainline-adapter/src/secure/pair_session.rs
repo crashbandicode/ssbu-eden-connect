@@ -563,6 +563,16 @@ impl PairSession {
         self.pending_term.as_ref().is_some_and(|pending| pending.drain.complete())
     }
 
+    pub(super) fn drained_prefixes(&self, room: &RetainedPairs) -> Option<(PairIdentity, [u64; 2], u8)> {
+        let drain = &self.pending_term.as_ref()?.drain;
+        if self.peer.strong_count() == 0
+            || room.transfer(self.identity, self.traffic_term) != Some(drain.transfer)
+        {
+            return None;
+        }
+        Some((self.identity, drain.prefixes(self.side)?, self.side))
+    }
+
     pub fn cancel_handover(&mut self, room: &RetainedPairs) -> bool {
         if room.retired() || !self.pending_term.as_ref().is_some_and(|pending| {
             room.transfer(self.identity, self.traffic_term) == Some(pending.drain.transfer)
@@ -948,24 +958,6 @@ mod tests {
         let route_b = b.successor_route().unwrap();
         let mut shadow_a = snapshot.prepare_shadow(&plan, &prepare, scope.members[1], MemberSide::Coordinator, route_a).unwrap();
         let mut shadow_b = follower_snapshot.prepare_shadow(&plan, &prepare, scope.members[1], MemberSide::Member, route_b.clone()).unwrap();
-        let mut shadow_wire = [0; SHADOW_FRAME_BYTES];
-        assert!(!shadow_a.confirmed(ShadowPhase::Ready));
-        assert!(shadow_a.seal(ShadowPhase::Installed, [8; 32], &mut shadow_wire).is_none());
-        assert_eq!(shadow_a.seal(ShadowPhase::Ready, [9; 32], &mut shadow_wire), Some(SHADOW_FRAME_BYTES));
-        assert!(shadow_a.queued(ShadowPhase::Ready));
-        assert!(shadow_b.open(ShadowPhase::Ready, [9; 32], &shadow_wire));
-        let mut second_shadow = follower_snapshot.prepare_shadow(&plan, &prepare, scope.members[1], MemberSide::Member, route_b).unwrap();
-        assert!(!second_shadow.open(ShadowPhase::Ready, [9; 32], &shadow_wire));
-        assert_eq!(shadow_b.seal(ShadowPhase::Ready, [9; 32], &mut shadow_wire), Some(SHADOW_FRAME_BYTES));
-        assert!(shadow_a.open(ShadowPhase::Ready, [9; 32], &shadow_wire));
-        assert!(shadow_a.confirmed(ShadowPhase::Ready));
-        assert!(!shadow_b.confirmed(ShadowPhase::Ready));
-        assert!(!shadow_b.queued(ShadowPhase::Installed));
-        assert!(shadow_b.seal(ShadowPhase::Ready, [9; 32], &mut shadow_wire).is_none());
-        assert!(shadow_b.queued(ShadowPhase::Ready));
-        assert!(!shadow_b.queued(ShadowPhase::Ready));
-        assert!(shadow_b.confirmed(ShadowPhase::Ready));
-
         let mut game = [0; PAIR_OVERHEAD + 8];
         let mut out = [0; 64];
         let (_, old_len) = a.seal_data(b"first", &mut game).unwrap();
@@ -976,7 +968,9 @@ mod tests {
             assert!(to.receive_handover(&wire[..len]));
             assert!(!to.receive_handover(&wire[..len]));
         };
+        assert!(owner_a.shadow_boundary(&[&a]).is_none());
         assert!(a.begin_handover(&owner_a) && b.begin_handover(&owner_b));
+        assert!(owner_a.shadow_boundary(&[&a]).is_none());
         assert!(a.send_blocked() && a.handover_pending());
         let before = a.delivery.sent_through();
         assert!(a.seal_data(b"hold", &mut ctrl).is_none());
@@ -990,12 +984,91 @@ mod tests {
         send(&mut a, &mut b, &mut ctrl);
         send(&mut b, &mut a, &mut ctrl);
         assert!(a.handover_drained() && b.handover_drained());
-        assert!(shadow_a.seal(ShadowPhase::Installed, [8; 32], &mut shadow_wire).is_some());
+        let transfer: [u8; 32] = prepare.as_bytes()[32..64].try_into().unwrap();
+        assert!(owner_a.shadow_boundary(&[]).is_none());
+        assert!(owner_b.shadow_boundary(&[]).is_none());
+        let boundary = owner_a.shadow_boundary(&[&a]).unwrap();
+        assert_eq!(owner_b.shadow_boundary(&[&b]), Some(boundary));
+        assert_ne!(boundary, transfer);
+        // A newer snapshot can revoke the old control proof even when the
+        // pair itself remains live and drained.
+        let current = Arc::new(());
+        let mut stale = MigrationState::decode(&snapshot.encode()).unwrap();
+        stale.planned_chair = Some(chair_id);
+        stale.bind_cohort(old.fingerprint(), Arc::downgrade(&current));
+        let revoked = RetainedPairs::prepare(&stale, &plan, &prepare).unwrap();
+        assert_eq!(revoked.shadow_boundary(&[&a]), Some(boundary));
+        drop(current);
+        assert!(revoked.shadow_boundary(&[&a]).is_none());
+        assert!(owner_a.shadow_boundary(&[&a, &a]).is_none());
+        assert!(owner_a.shadow_boundary(&[&a; 8]).is_none());
+        // A second follower makes the old-control report a set, whereas
+        // either successor shadow is still just one authenticated pair.
+        {
+            let c = voter([7; 16]);
+            let members = [chair.identity(), a_voter.identity(), b_voter.identity(), c.identity()];
+            let prior = AuthorityRoster::new(scope.room, 4, &members).unwrap();
+            let next = AuthorityRoster::new(scope.room, 5, &members[1..]).unwrap();
+            map[3] = Some(MemberRoute { member: c.identity().member, virtual_ip: local(4) });
+            let mut state = MigrationState::new((scope.room, 3, 4), 4, None, map).unwrap();
+            state.planned_chair = Some(chair_id);
+            state.restrict_to_planned();
+            state.bind_cohort(prior.fingerprint(), Arc::downgrade(&predecessor_control));
+            let many = PlannedHandover { predecessor: &prior, survivors: &next, ..plan };
+            let signed = Preparation::sign(many.retirement_body(&state, &chair).unwrap(), &chair);
+            let owner = RetainedPairs::prepare(&state, &many, &signed).unwrap();
+            let drain = |peer, id| {
+                let identity = PairIdentity { pair: [id; 16], members: [scope.members[0], peer], ..scope };
+                let session = |member| PairSession::new(identity, member, &[7; 32], [id; 16],
+                    1_000, 1000, Arc::downgrade(&predecessor_control)).unwrap();
+                let mut left = session(scope.members[0]);
+                let mut right = session(peer);
+                assert!(left.begin_handover(&owner) && right.begin_handover(&owner));
+                let mut frame = [0; PAIR_OVERHEAD + ACK_BYTES];
+                for _ in 0..2 {
+                    send(&mut left, &mut right, &mut frame);
+                    send(&mut right, &mut left, &mut frame);
+                }
+                (left, right)
+            };
+            let (ab, ba) = drain(scope.members[1], 11);
+            let (ac, _) = drain(c.identity().member, 10);
+            let report = owner.shadow_boundary(&[&ab, &ac]).unwrap();
+            assert_eq!(owner.shadow_boundary(&[&ac, &ab]), Some(report));
+            assert_ne!(owner.shadow_boundary(&[&ab]).unwrap(), report);
+            assert!(owner.shadow_boundary(&[&ba, &ac]).is_none());
+            let (replacement, _) = drain(scope.members[1], 12);
+            assert!(owner.shadow_boundary(&[&ab, &replacement]).is_none());
+        }
+        // A foreign transfer must not reuse a previously acknowledged pair.
+        let other_plan = PlannedHandover { manifest: [15; 32], ..plan };
+        let other_prepare = Preparation::sign(other_plan.retirement_body(&snapshot, &chair).unwrap(), &chair);
+        let other_owner = RetainedPairs::prepare(&snapshot, &other_plan, &other_prepare).unwrap();
+        assert!(other_owner.shadow_boundary(&[&a]).is_none());
+        let mut shadow_wire = [0; SHADOW_FRAME_BYTES];
+        assert!(!shadow_a.confirmed(ShadowPhase::Ready));
+        assert!(shadow_a.seal(ShadowPhase::Installed, [8; 32], &mut shadow_wire).is_none());
+        assert_eq!(shadow_a.seal(ShadowPhase::Ready, boundary, &mut shadow_wire), Some(SHADOW_FRAME_BYTES));
+        assert!(shadow_a.queued(ShadowPhase::Ready));
+        assert!(shadow_b.open(ShadowPhase::Ready, boundary, &shadow_wire));
+        let mut second_shadow = follower_snapshot.prepare_shadow(&plan, &prepare, scope.members[1], MemberSide::Member, route_b).unwrap();
+        assert!(!second_shadow.open(ShadowPhase::Ready, boundary, &shadow_wire));
+        assert_eq!(shadow_b.seal(ShadowPhase::Ready, boundary, &mut shadow_wire), Some(SHADOW_FRAME_BYTES));
+        assert!(shadow_a.open(ShadowPhase::Ready, boundary, &shadow_wire));
+        assert!(shadow_a.confirmed(ShadowPhase::Ready));
+        assert!(!shadow_b.confirmed(ShadowPhase::Ready));
+        assert!(!shadow_b.queued(ShadowPhase::Installed));
+        assert!(shadow_b.seal(ShadowPhase::Ready, boundary, &mut shadow_wire).is_none());
+        assert!(shadow_b.queued(ShadowPhase::Ready));
+        assert!(!shadow_b.queued(ShadowPhase::Ready));
+        assert!(shadow_b.confirmed(ShadowPhase::Ready));
+
+        assert!(shadow_a.seal(ShadowPhase::Installed, boundary, &mut shadow_wire).is_some());
         assert!(shadow_a.queued(ShadowPhase::Installed));
-        assert!(shadow_b.open(ShadowPhase::Installed, [8; 32], &shadow_wire));
-        assert!(shadow_b.seal(ShadowPhase::Installed, [8; 32], &mut shadow_wire).is_some());
+        assert!(shadow_b.open(ShadowPhase::Installed, boundary, &shadow_wire));
+        assert!(shadow_b.seal(ShadowPhase::Installed, boundary, &mut shadow_wire).is_some());
         assert!(shadow_b.queued(ShadowPhase::Installed));
-        assert!(shadow_a.open(ShadowPhase::Installed, [8; 32], &shadow_wire));
+        assert!(shadow_a.open(ShadowPhase::Installed, boundary, &shadow_wire));
         assert!(shadow_a.confirmed(ShadowPhase::Installed) && shadow_b.confirmed(ShadowPhase::Installed));
         assert!(chair.register(&old) && a_voter.register(&old) && b_voter.register(&old));
         let change = RosterTransition::new(&old, &survivors).unwrap();
@@ -1037,6 +1110,7 @@ mod tests {
         assert!(owner_a.accept_retirement(&snapshot, &plan, &retire));
         assert!(owner_b.accept_retirement(&follower_snapshot, &plan, &retire));
         assert!(a.install_handover(&mut owner_a));
+        assert!(owner_a.shadow_boundary(&[&a]).is_none());
         assert!(!a.handover_pending());
         assert_eq!(a.identity().coordinator_generation, 4);
         assert!(b.open(Transport::Hub, &game[..old_len], &mut out).is_none());

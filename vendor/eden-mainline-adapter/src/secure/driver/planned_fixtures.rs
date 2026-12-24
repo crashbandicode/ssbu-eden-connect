@@ -146,6 +146,10 @@ fn unarmed_boundary(fault: PlannedFault) {
         *source.prepare_planned(&old_plan, &chair, 0).unwrap().as_bytes(),
     );
     assert!(old_snapshot.verifies_preparation(&old_plan, &old_prepare));
+    let empty_leg = crate::secure::pair_handover::RetainedPairs::prepare(
+        &old_snapshot, &old_plan, &old_prepare,
+    ).unwrap();
+    assert_eq!(empty_leg.shadow_boundary(&[]).unwrap().as_slice(), &old_prepare.as_bytes()[32..64]);
     assert!(source.cancel_planned(abandoned));
     assert!(source.set_waiting_eligible(true, 0) && source.admission_dispatch_allowed(0));
     let second_freeze = 1;
@@ -160,6 +164,7 @@ fn unarmed_boundary(fault: PlannedFault) {
     let wrong_cohort = AuthorityRoster::new(ROOM, GENERATION + 1, &[chair.identity(), next.identity()]).unwrap();
     assert!(!chair.register_planned(&wrong_cohort) && !next.register_planned(&wrong_cohort));
     assert!(!old_snapshot.verifies_preparation(&old_plan, &old_prepare));
+    assert!(empty_leg.shadow_boundary(&[]).is_none());
     assert!(follower.open_voter_roster(&next, &first_roster[..first_roster_len]).is_none());
     assert!(follower.open_migration(&first_snapshot[..first_snapshot_len]).is_none());
     let len = source.seal_live_migration(&mut host_control, UTC + 3, 3, &mut frame).unwrap();
@@ -1499,7 +1504,12 @@ fn private_staying_requires_both_votes_and_the_reproved_chair_route() {
     outgoing.receive(b, &finish, now + 4).unwrap();
     let mut old_leg = outgoing.shadow(now + 4).unwrap();
     let mut new_leg = incoming.shadow(now + 4).unwrap();
-    let boundary = visit.prepared.as_bytes()[32..64].try_into().unwrap();
+    // This former-chair leg uses the admitted control, with no old pair.
+    let empty = crate::secure::pair_handover::RetainedPairs::prepare(
+        &visit.snapshot, &plan, &visit.prepared,
+    ).unwrap();
+    let boundary = empty.shadow_boundary(&[]).unwrap();
+    assert_eq!(boundary.as_slice(), &visit.prepared.as_bytes()[32..64]);
     for (phase, digest) in [(ShadowPhase::Ready, [0; 32]), (ShadowPhase::Installed, boundary)] {
         let mut outgoing = [0; SHADOW_FRAME_BYTES];
         let mut incoming = [0; SHADOW_FRAME_BYTES];

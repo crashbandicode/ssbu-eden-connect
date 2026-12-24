@@ -5,7 +5,11 @@ use std::time::Instant;
 pub(crate) struct WorkerClock {
     anchor: Instant,
     base: u64,
-    #[cfg(test)]
+    #[cfg(any(test, all(
+        feature = "host-test-fixtures",
+        debug_assertions,
+        any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    )))]
     pub(super) fixed: Option<u64>,
 }
 
@@ -14,7 +18,11 @@ impl WorkerClock {
         Self {
             anchor: Instant::now(),
             base,
-            #[cfg(test)]
+            #[cfg(any(test, all(
+                feature = "host-test-fixtures",
+                debug_assertions,
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
+            )))]
             fixed: None,
         }
     }
@@ -24,7 +32,11 @@ impl WorkerClock {
     }
 
     pub(super) fn now(&self) -> u64 {
-        #[cfg(test)]
+        #[cfg(any(test, all(
+            feature = "host-test-fixtures",
+            debug_assertions,
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
+        )))]
         if let Some(value) = self.fixed {
             return value.max(self.base);
         }

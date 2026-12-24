@@ -31,6 +31,12 @@ pub use admission::Availability;
 pub use control::{AttachProof, Grant, GRANT_BYTES, JOIN_FIELDS_MAX, TransferPolicy};
 pub use crypto::{Entropy, HandshakeError};
 pub use driver::{preferred_lan_port, CodeDisplay, Handoff, HostDerivation, HostDerived, HostReopen, LanConfig, Progress, SecureRendezvous};
+#[cfg(all(
+    feature = "host-test-fixtures",
+    debug_assertions,
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub use driver::witness_fixture;
 pub use guest::Guest;
 pub use host::{Attachment, Authenticated, ConfirmationReplay, Host};
 pub use keys::{

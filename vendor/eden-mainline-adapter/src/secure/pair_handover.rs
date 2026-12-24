@@ -1,12 +1,16 @@
 //! Planned transition of surviving pair links to room-scoped ownership.
 use std::sync::{Arc, Weak};
 
+use sha2::{Digest, Sha256};
+
 use super::authority::MemberId;
 use super::migration::MigrationState;
+use super::pair_session::PairSession;
 use super::pairs::PairIdentity;
 use super::planned_handover::{PlannedHandover, Preparation, Retirement};
 
 const MAX_PAIRS: usize = 28;
+pub(crate) const MAX_SHADOW_PAIRS: usize = 7;
 
 /// Identifies the same signed transfer on the retiring and successor controls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,6 +32,9 @@ pub struct RetainedPairs {
     transfer: Transfer,
     survivors: [Option<MemberId>; 8],
     links: Vec<Link>,
+    boundary_life: Weak<()>,
+    chair_stays: bool,
+    candidate_slot: u8,
     retired: bool,
 }
 
@@ -52,8 +59,77 @@ impl RetainedPairs {
             },
             survivors,
             links: Vec::new(),
+            boundary_life: snapshot.lifetime()?,
+            chair_stays: survivors.contains(&Some(snapshot.planned_chair?)),
+            candidate_slot: survivors.iter().position(|id| *id == Some(plan.candidate))? as u8,
             retired: false,
         })
+    }
+
+    /// Derive a transfer boundary from the caller's complete drained set.
+    /// For a successor-follower shadow, each end supplies its local handle
+    /// for their shared pair. For an Installed report on the old control,
+    /// supply all the reporting member's retained pairs, including its pairs
+    /// with other followers. A follower-follower pair does not enter either
+    /// successor-follower shadow. Compute before installing the new term.
+    /// A genuinely empty set uses the signed Prepare transfer digest.
+    /// Check the required inventory before calling: only the caller knows
+    /// whether this is a shared leg or a report, and whether the staying
+    /// chair already holds a pair. Discard on snapshot or membership change.
+    #[inline(never)]
+    pub fn shadow_boundary(&self, pairs: &[&PairSession]) -> Option<[u8; 32]> {
+        if pairs.len() > MAX_SHADOW_PAIRS || self.boundary_life.strong_count() == 0
+            || !self.links.is_empty()
+        {
+            return None;
+        }
+        let Some(first) = pairs.first() else {
+            // Departure with followers always has a successor-pair leg.
+            // In stay mode the former chair may have only its admitted
+            // control. The caller must check the actual leg inventory.
+            return (self.chair_stays || self.survivors[1].is_none()).then_some(self.transfer.digest);
+        };
+        let mut ordered = [*first; MAX_SHADOW_PAIRS];
+        let ordered = &mut ordered[..pairs.len()];
+        ordered.copy_from_slice(pairs);
+        ordered.sort_unstable_by_key(|session| session.identity().pair);
+
+        let mut hash = Sha256::new();
+        hash.update(b"multi/v6/shadow/drained-boundary");
+        hash.update(self.transfer.digest);
+        hash.update([ordered.len() as u8]);
+        let mut previous = None;
+        let mut local = None;
+        let mut peers = 0u8;
+        for session in ordered {
+            let (identity, prefixes, side) = session.drained_prefixes(self)?;
+            let member = identity.members[usize::from(side)];
+            let other = identity.members[usize::from(side ^ 1)];
+            let bit = 1u8 << self.survivors.iter().position(|id| *id == Some(other))?;
+            if local.is_some_and(|id| id != member) || peers & bit != 0 {
+                return None;
+            }
+            local = Some(member);
+            peers |= bit;
+            if previous == Some(identity.pair) {
+                return None;
+            }
+            previous = Some(identity.pair);
+            hash.update(identity.pair);
+            hash.update(identity.coordinator_generation.to_be_bytes());
+            hash.update(identity.roster_generation.to_be_bytes());
+            hash.update(identity.members[0]);
+            hash.update(identity.members[1]);
+            for prefix in prefixes {
+                hash.update(prefix.to_be_bytes());
+            }
+        }
+        if !self.chair_stays && local != self.survivors[usize::from(self.candidate_slot)]
+            && peers & (1u8 << self.candidate_slot) == 0
+        {
+            return None;
+        }
+        Some(hash.finalize().into())
     }
 
     pub fn accept_retirement(
@@ -81,6 +157,7 @@ impl RetainedPairs {
     pub fn remove(&mut self, member: MemberId) {
         if let Some(slot) = self.survivors.iter_mut().find(|slot| **slot == Some(member)) {
             *slot = None;
+            self.boundary_life = Weak::new();
             self.links.retain(|link| !link.identity.members.contains(&member));
         }
     }
@@ -167,6 +244,17 @@ impl Drain {
 
     pub fn complete(&self) -> bool {
         self.offer_sent && self.ack_sent && self.ack_received
+    }
+
+    pub fn prefixes(&self, side: u8) -> Option<[u64; 2]> {
+        if !self.complete() {
+            return None;
+        }
+        let mut ordered = [self.local, self.remote?];
+        if side == 1 {
+            ordered.swap(0, 1);
+        }
+        Some(ordered)
     }
 
     pub fn allows_old(&self, sequence: u64) -> bool {

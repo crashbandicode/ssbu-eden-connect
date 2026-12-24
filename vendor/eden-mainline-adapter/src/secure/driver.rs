@@ -4458,5 +4458,12 @@ mod cross_room_fixture;
 #[cfg(test)]
 mod cold_gate;
 
+#[cfg(all(
+    feature = "host-test-fixtures",
+    debug_assertions,
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub mod witness_fixture;
+
 #[cfg(test)]
 mod planned_fixtures;

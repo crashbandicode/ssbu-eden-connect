@@ -506,6 +506,15 @@ uint32_t eden_room_m3b_pair_marker(const eden_room_m2_pair*, uint8_t out[EDEN_RO
 uint32_t eden_room_m3b_pair_marker_queued(eden_room_m2_pair*, const uint8_t sent[EDEN_ROOM_M3B_PAIR_MARKER_LEN]);
 uint32_t eden_room_m3b_pair_receive_marker(eden_room_m2_pair*, const uint8_t frame[EDEN_ROOM_M3B_PAIR_MARKER_LEN]);
 uint32_t eden_room_m3b_pair_drained(const eden_room_m2_pair*);
+/* Compute before installing the new term. Each endpoint supplies its local
+ * handle for the shared pair on a successor-follower shadow. For an Installed
+ * report on the old control, supply all the reporting member's retained pairs
+ * (up to seven). Check the exact leg inventory before calling. Only a
+ * sole survivor or a pairless former-chair leg can use the empty set.
+ * Do not reuse a boundary across snapshot or membership changes.
+ * A valid output buffer is zeroed on failure. */
+uint32_t eden_room_m3b_shadow_boundary(const eden_room_m3b_retained_pairs*,
+    const eden_room_m2_pair* const* pairs, size_t count, uint8_t out[32]);
 uint32_t eden_room_m3b_pair_cancel(eden_room_m2_pair*, const eden_room_m3b_retained_pairs*);
 uint32_t eden_room_m3b_pair_install(eden_room_m2_pair*, eden_room_m3b_retained_pairs*);
 

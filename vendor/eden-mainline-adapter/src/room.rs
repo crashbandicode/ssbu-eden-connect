@@ -638,7 +638,11 @@ impl Room {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, all(
+        feature = "host-test-fixtures",
+        debug_assertions,
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    )))]
     pub(crate) fn fixture_ack(&mut self, id: Id, generation: u64) {
         let target = self.targets.iter_mut().find(|target| target.id == id && target.generation == generation)
             .expect("registered fixture publication");
