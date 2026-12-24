@@ -838,6 +838,7 @@ dependencies = [
  "rusty_enet",
  "ruzstd",
  "skyline",
+ "zeroize",
 ]
 
 [[package]]
