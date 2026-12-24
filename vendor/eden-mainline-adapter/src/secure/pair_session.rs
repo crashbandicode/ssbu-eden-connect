@@ -296,7 +296,9 @@ impl PairSession {
     pub fn seal_authority(&mut self, payload: &[u8], output: &mut [u8]) -> Option<(Transport, usize)> {
         let message = Message::decode(payload)?;
         if self.peer.strong_count() == 0
-            || !message.matches_sender(self.identity.room, self.identity.members[usize::from(self.side)])
+            || !message.matches_sender(
+                self.identity.room, self.identity.members[usize::from(self.side)], false,
+            )
         {
             return None;
         }
@@ -369,7 +371,9 @@ impl PairSession {
             let plaintext = output.get_mut(..len)?;
             open(&self.authority.rx, sequence, header, body, tag, plaintext)?;
             if !Message::decode(plaintext).is_some_and(|message| {
-                message.matches_sender(self.identity.room, self.identity.members[usize::from(self.side ^ 1)])
+                message.matches_sender(
+                    self.identity.room, self.identity.members[usize::from(self.side ^ 1)], false,
+                )
             }) {
                 plaintext.zeroize();
                 return None;
@@ -524,6 +528,24 @@ mod tests {
         assert_eq!(&out[..4], b"play");
         drop(live);
         assert!(sender.seal_authority(&vote, &mut authority).is_none());
+    }
+
+    #[test]
+    fn prior_cohort_cannot_use_a_pair_carrier() {
+        use crate::secure::authority_control::PRIOR_COHORT;
+
+        let (mut sender, mut receiver, _live) = pair();
+        let mut body = [2; 57];
+        body[..8].copy_from_slice(&1u64.to_be_bytes());
+        body[8] = 1;
+        let mut prior = [0; 65];
+        assert_eq!(Message::encode(PRIOR_COHORT, &body, &mut prior), Some(65));
+        let mut frame = [0; PAIR_OVERHEAD + 65];
+        assert!(sender.seal_authority(&prior, &mut frame).is_none());
+        let len = sender.seal(&sender.authority.tx, [AUTHORITY, 0], 1, &prior, &mut frame).unwrap();
+        let mut out = [u8::MAX; 65];
+        assert!(receiver.open(Transport::Hub, &frame[..len], &mut out).is_none());
+        assert_eq!(out, [0; 65]);
     }
 
     #[test]

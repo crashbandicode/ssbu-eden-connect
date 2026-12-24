@@ -317,6 +317,7 @@ uint32_t eden_room_m2_open_packet(eden_room_m2_pair*, const eden_dht_endpoint* d
 #define EDEN_ROOM_M3_TRANSITION_VOTE 5
 #define EDEN_ROOM_M3_TRANSITION_CERTIFICATE 6
 #define EDEN_ROOM_M3_SUCCESSOR_ATTACHED 7
+#define EDEN_ROOM_M3_PRIOR_COHORT 8
 uint32_t eden_room_m3_authority_encode(uint8_t kind, const uint8_t* body, size_t body_len,
                                      uint8_t output[512], size_t* written);
 uint8_t eden_room_m3_authority_kind(const uint8_t* frame, size_t len);

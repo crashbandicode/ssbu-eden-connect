@@ -416,7 +416,7 @@ impl MemberControl {
     pub fn seal_authority_message(&mut self, payload: &[u8], output: &mut [u8]) -> Option<usize> {
         let (local, _) = self.authority_members()?;
         let message = Message::decode(payload)?;
-        if !message.matches_sender(self.grant.room, local) {
+        if !message.matches_sender(self.grant.room, local, self.side == MemberSide::Coordinator) {
             return None;
         }
         self.seal(AUTHORITY_KIND, payload, output)
@@ -431,7 +431,7 @@ impl MemberControl {
         let plaintext = output.get_mut(..len)?;
         let sequence = self.open(frame, AUTHORITY_KIND, plaintext)?;
         if !Message::decode(plaintext)
-            .is_some_and(|message| message.matches_sender(self.grant.room, remote))
+            .is_some_and(|message| message.matches_sender(self.grant.room, remote, self.side == MemberSide::Member))
         {
             plaintext.zeroize();
             return None;
@@ -938,7 +938,7 @@ mod tests {
 
     #[test]
     fn admitted_authority_channel_authenticates_voter_identity_and_rejects_retired_seat() {
-        use crate::secure::authority_control::{LEASE_VOTE, SUCCESSOR_ATTACHED};
+        use crate::secure::authority_control::{LEASE_VOTE, PRIOR_COHORT, SUCCESSOR_ATTACHED};
 
         let mut hub = MemberControl::new(grant(3), &[6; 32], MemberSide::Coordinator);
         let active = bind(&mut hub, &[3]);
@@ -961,6 +961,23 @@ mod tests {
         assert_eq!(hub.open_authority_message(&frame[..sealed], &mut plaintext), Some(len));
         assert_eq!(plaintext[..len], message[..len]);
         assert!(hub.open_authority_message(&frame[..sealed], &mut plaintext).is_none());
+
+        let mut cohort = [7; 57];
+        cohort[..8].copy_from_slice(&1u64.to_be_bytes());
+        cohort[8] = 1;
+        cohort[9..25].fill(2);
+        let len = Message::encode(PRIOR_COHORT, &cohort, &mut message).unwrap();
+        assert_eq!(&message[..8], b"EDAE\x01\x08\0\0");
+        assert_eq!(len, 65);
+        assert!(member.seal_authority_message(&message[..len], &mut frame).is_none());
+        let sealed = hub.seal_authority_message(&message[..len], &mut frame).unwrap();
+        assert_eq!(member.open_authority_message(&frame[..sealed], &mut plaintext), Some(len));
+        assert_eq!(plaintext[..len], message[..len]);
+        assert!(member.open_authority_message(&frame[..sealed], &mut plaintext).is_none());
+
+        let sealed = member.seal(AUTHORITY_KIND, &message[..len], &mut frame).unwrap();
+        assert!(hub.open_authority_message(&frame[..sealed], &mut plaintext).is_none());
+        assert_eq!(plaintext[..len], [0; 65]);
 
         let len = Message::encode(SUCCESSOR_ATTACHED, &[5; 32], &mut message).unwrap();
         let sealed = member.seal_authority_message(&message[..len], &mut frame).unwrap();

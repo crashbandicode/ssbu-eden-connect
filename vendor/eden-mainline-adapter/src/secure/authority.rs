@@ -614,8 +614,9 @@ pub struct RosterTransition<'a> {
 
 impl<'a> RosterTransition<'a> {
     pub fn new(old: &'a AuthorityRoster, next: &'a AuthorityRoster) -> Option<Self> {
-        (old.room == next.room && old.generation.checked_add(1) == Some(next.generation))
-            .then_some(Self { old, next })
+        // Application roster announcements can coalesce multiple joins or departures.
+        // Sign the exact old and next cohorts, including their explicit generations.
+        (old.room == next.room && old.generation < next.generation).then_some(Self { old, next })
     }
 
     fn bytes(&self) -> [u8; 128] {
@@ -668,6 +669,37 @@ mod tests {
 
     fn voter(number: u8) -> Voter {
         Voter::new([1; 16], [number; 16], &mut random(number + 10)).unwrap()
+    }
+
+    #[test]
+    fn joint_commit_can_skip_application_generations() {
+        let (mut creator, mut incumbent, mut newcomer) = (voter(2), voter(3), voter(4));
+        let room = [1; 16];
+        let old = AuthorityRoster::new(room, 1, &[creator.identity(), incumbent.identity()]).unwrap();
+        let next = AuthorityRoster::new(
+            room,
+            4,
+            &[creator.identity(), incumbent.identity(), newcomer.identity()],
+        ).unwrap();
+        let unchosen = AuthorityRoster::new(
+            room,
+            3,
+            &[creator.identity(), incumbent.identity(), newcomer.identity()],
+        ).unwrap();
+        assert!(creator.register(&old));
+        assert!(incumbent.register(&old));
+        let change = RosterTransition::new(&old, &next).unwrap();
+        let a = creator.vote_transition(&change, 1).unwrap();
+        let b = incumbent.vote_transition(&change, 1).unwrap();
+        let c = newcomer.vote_transition(&change, 1).unwrap();
+        assert!(change.commit(&[a], &[b, c]).is_none());
+        assert!(RosterTransition::new(&old, &unchosen).unwrap().commit(&[a, b], &[b, c]).is_none());
+        assert!(RosterTransition::new(&next, &old).is_none());
+        assert!(RosterTransition::new(&next, &next).is_none());
+        let joint = change.commit(&[a, b], &[b, c]).unwrap();
+        assert!(creator.install_transition(joint));
+        assert!(incumbent.install_transition(joint));
+        assert!(newcomer.install_transition(joint));
     }
 
     #[test]

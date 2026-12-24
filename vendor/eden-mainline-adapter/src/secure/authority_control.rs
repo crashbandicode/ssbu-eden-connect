@@ -14,6 +14,7 @@ pub const TRANSITION_PROPOSAL: u8 = 4;
 pub const TRANSITION_VOTE: u8 = 5;
 pub const TRANSITION_CERTIFICATE: u8 = 6;
 pub const SUCCESSOR_ATTACHED: u8 = 7;
+pub const PRIOR_COHORT: u8 = 8;
 const MAGIC: &[u8; 5] = b"EDAE\x01";
 const REFERENCE_BYTES: usize = 32;
 const VOTER_BYTES: usize = 48;
@@ -62,8 +63,11 @@ impl<'a> Message<'a> {
     /// A proposal or single ballot must arrive from its own signer. A
     /// certificate can contain other members' votes, but each still needs
     /// verification against the bound request and committed cohort.
-    pub(super) fn matches_sender(&self, room: [u8; 16], sender: MemberId) -> bool {
+    pub(super) fn matches_sender(
+        &self, room: [u8; 16], sender: MemberId, sender_is_coordinator: bool,
+    ) -> bool {
         match self.kind {
+            PRIOR_COHORT => sender_is_coordinator,
             REQUEST => LeaseRequest::decode(self.body)
                 .is_some_and(|request| request.room == room && request.coordinator == sender),
             LEASE_VOTE | TRANSITION_VOTE => {
@@ -86,7 +90,7 @@ fn valid_body(kind: u8, body: &[u8]) -> bool {
                 && body[REFERENCE_BYTES..REFERENCE_BYTES + 16] != [0; 16]
         }
         LEASE_CERTIFICATE => certificate(body.get(REFERENCE_BYTES..)),
-        TRANSITION_PROPOSAL => proposal(body),
+        TRANSITION_PROPOSAL | PRIOR_COHORT => cohort(body),
         TRANSITION_CERTIFICATE => {
             body.get(REFERENCE_BYTES).is_some_and(|cohort| *cohort <= 1)
                 && certificate(body.get(REFERENCE_BYTES + 1..))
@@ -106,7 +110,7 @@ fn certificate(body: Option<&[u8]>) -> bool {
         && ordered_members(ballots, BALLOT_BYTES)
 }
 
-fn proposal(body: &[u8]) -> bool {
+fn cohort(body: &[u8]) -> bool {
     let Some((&count, voters)) = body.get(8..).and_then(|body| body.split_first()) else {
         return false;
     };
@@ -141,8 +145,8 @@ mod tests {
         let message = Message::decode(&out[..len]).unwrap();
         assert_eq!(message.kind(), LEASE_VOTE);
         assert_eq!(message.body(), body);
-        assert!(message.matches_sender([2; 16], [7; 16]));
-        assert!(!message.matches_sender([2; 16], [8; 16]));
+        assert!(message.matches_sender([2; 16], [7; 16], false));
+        assert!(!message.matches_sender([2; 16], [8; 16], false));
         assert!(Message::decode(&out[..len - 1]).is_none());
         assert!(Message::decode(&out[..len + 1]).is_none());
         out[7] = 1;
@@ -197,8 +201,8 @@ mod tests {
         let mut out = [0; PAYLOAD_MAX];
         let len = Message::encode(REQUEST, &request.encode(), &mut out).unwrap();
         let message = Message::decode(&out[..len]).unwrap();
-        assert!(message.matches_sender([1; 16], [3; 16]));
-        assert!(!message.matches_sender([2; 16], [3; 16]));
-        assert!(!message.matches_sender([1; 16], [4; 16]));
+        assert!(message.matches_sender([1; 16], [3; 16], false));
+        assert!(!message.matches_sender([2; 16], [3; 16], false));
+        assert!(!message.matches_sender([1; 16], [4; 16], false));
     }
 }
