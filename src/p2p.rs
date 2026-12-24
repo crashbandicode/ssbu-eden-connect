@@ -5,6 +5,7 @@
 pub(crate) mod cancel;
 pub(crate) mod code;
 pub(crate) mod admission;
+pub(crate) mod authority;
 pub(crate) mod gate;
 pub(crate) mod pairs;
 pub(crate) mod routing_cache;
