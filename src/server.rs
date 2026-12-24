@@ -229,6 +229,9 @@ pub struct Server<S: Socket> {
     identities: Vec<(PeerID, [u8; MEMBER_ID])>,
     pending: Vec<(PeerID, Instant)>,
     pending_limit: usize,
+    /// A room that was handed over: the room addresses of the members that stayed. Each
+    /// is its member's to return to, and no new member is given one.
+    reserved: Vec<Ip>,
     pub delivery: Delivery,
 }
 
@@ -262,6 +265,12 @@ impl<S: Socket> Server<S> {
         room.members[0].ip = own;
         Ok(room)
     }
+    /// A room that was handed over: `ip` is the room address of a member that stayed.
+    pub fn reserve(&mut self, ip: Ip) {
+        if !self.reserved.contains(&ip) { self.reserved.push(ip); }
+    }
+    /// The room address of this room's host.
+    pub fn address(&self) -> Ip { self.members[0].ip }
     fn open(socket: S, port: u16, access: Access, nick: &str, seats: RoomSeats) -> Result<Self, &'static str> {
         let start = Instant::now();
         let pending_limit = pending_limit(&access, seats);
@@ -284,6 +293,7 @@ impl<S: Socket> Server<S> {
             released: Vec::new(),
             identities: Vec::new(),
             delivery: Delivery::default(),
+            reserved: Vec::new(),
             port, seats, access,
             members: vec![Member {
                 peer: None,
@@ -338,7 +348,7 @@ impl<S: Socket> Server<S> {
         let ip = if preferred == [255; 4] {
             (1..=254)
                 .flat_map(|a| (1..=254).map(move |b| [192, 168, a, b]))
-                .find(|&ip| !occupied(ip))?
+                .find(|&ip| !occupied(ip) && !self.reserved.contains(&ip))?
         } else if !crate::model::fake_ip(preferred) || occupied(preferred) {
             return Some(Err(9));
         } else {
@@ -952,11 +962,25 @@ mod tests {
         // The other member's connection proved nothing and stays out.
         assert_eq!(server.admit_from(PeerID(1), Some(&second), &request("Guest1", [192, 168, 1, 4])[1..], &mut held), Some(Err(11)));
         assert_eq!(server.occupancy().to_string(), "2/4");
+        assert_eq!(server.address(), [192, 168, 1, 3]);
+        // A player that joins by the code meanwhile is given the first address that is
+        // neither in use nor one a member that stayed has yet to return to.
+        for ip in [[192, 168, 1, 1], [192, 168, 1, 4], [192, 168, 1, 4]] { server.reserve(ip); }
+        let third: std::net::SocketAddr = "192.0.2.9:4000".parse().unwrap();
+        held.seats.push((9, third));
+        let Access::Granted(attaching) = &mut server.access else { panic!("a room by code") };
+        attaching.push(Attach { peer: PeerID(3), seat: 9, challenge: [0xc3; CHALLENGE] });
+        let proof = Held::proof(9, &[0xc3; CHALLENGE], &signed("Guest9"));
+        assert_eq!(server.admit_from(PeerID(3), Some(&third), &join_request("Guest9", &proof)[1..], &mut held), Some(Ok([192, 168, 1, 5])));
+        // The member that stayed still returns to its own.
+        server.sealed(PeerID(1), Some(&second), b"mine", &mut held);
+        assert_eq!(server.admit_from(PeerID(1), Some(&second), &request("Guest1", [192, 168, 1, 4])[1..], &mut held), Some(Ok([192, 168, 1, 4])));
+        assert_eq!(server.occupancy().to_string(), "4/4");
         // After it joined, its sealed frames are a member's: none here, it has no identity
         // until the admission gives it one.
         server.identities.push((PeerID(0), [9; MEMBER_ID]));
         server.sealed(PeerID(0), Some(&first), b"mine", &mut held);
-        assert_eq!((server.delivery.rejected, held.proved.len()), (3, 1));
+        assert_eq!((server.delivery.rejected, held.proved.len()), (3, 2));
     }
 
     #[test]

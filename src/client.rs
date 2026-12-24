@@ -37,6 +37,12 @@ pub trait Links {
     fn returned(&mut self) -> Option<Box<[u8]>> { None }
     /// A room whose creator handed it over: what that made of this guest, once.
     fn moved(&mut self) -> Option<Moved> { None }
+    /// When the room's creator told this guest that it hands the room over, on the
+    /// worker's clock.
+    fn began(&self) -> Option<u64> { None }
+    /// A guest that took its room over and has installed it: its sealed note for the
+    /// creator, on the channel it still has to it. Whether the host's queue took it; once.
+    fn report(&mut self, _send: &mut dyn FnMut(&[u8]) -> bool) -> bool { false }
 }
 
 /// What a hand-over of its room made of a guest.
@@ -253,6 +259,32 @@ impl<S: Socket> Client<S> {
         }
         if self.since.elapsed()>=Duration::from_secs(5) {self.state=self.state.deadline();}
     }
+    /// A guest that took its room over, once that room is installed here: its links' note
+    /// goes to the creator, and the connection closes behind it. The transport closes a
+    /// connection that way only when the host has acknowledged everything queued before,
+    /// so the note is not lost to the close. Whether the note was queued.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub fn part(&mut self) -> bool {
+        let (Some(links),Some(peer))=(self.links.as_mut(),self.host.peers_mut().next()) else {return false};
+        let (budget,mut unsent)=(&self.budget,false);
+        let told=links.report(&mut |message| offer(budget,peer,message,&mut unsent));
+        peer.disconnect_later(0);
+        self.host.flush();
+        told
+    }
+    /// One turn of a connection that is parting. True when the host acknowledged the
+    /// close, and with it all that was queued before it, or when the transport failed.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub fn parted(&mut self) -> bool {
+        for _ in 0..64 {
+            match self.host.service() {
+                Ok(Some(Event::Disconnect{..}))|Err(_) => return true,
+                Ok(None) => return false,
+                Ok(Some(_)) => (),
+            }
+        }
+        false
+    }
     pub fn socket_mut(&mut self) -> &mut S { self.host.socket_mut() }
     pub fn start_disconnect(&mut self) {
         for peer in self.host.connected_peers_mut() { peer.disconnect(0); }
@@ -267,5 +299,62 @@ impl<S: Socket> Client<S> {
     #[test] fn admission_outcomes() {
         assert_eq!(model::reply(&[11]), Some(Reply::End("wrong_password"))); assert_eq!(State::Connecting.deadline(),State::End("unreachable"));
         assert_eq!(State::Admitting.deadline(),State::End("admission_timeout")); let joined=State::Joined(Ipv4Addr::LOCALHOST);assert_eq!(joined.deadline(),joined);
+    }
+
+    /// Links whose only word is the note of a guest that took its room over.
+    struct Note(bool);
+    impl Links for Note {
+        fn control(&mut self, _: Ipv4Addr, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> { Ok(()) }
+        fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+        fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+        fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
+        fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+        fn report(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+            !std::mem::replace(&mut self.0, true) && send(&[model::CONTROL_MESSAGE, 7, 7])
+        }
+    }
+
+    #[test]
+    fn a_guest_that_took_its_room_closes_its_connection_to_the_creator_only_behind_its_note() {
+        use std::net::UdpSocket;
+        let there = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = there.local_addr().unwrap();
+        let mut creator = Host::new(there, HostSettings { peer_limit: 1, channel_limit: 1, ..Default::default() }).unwrap();
+        let mut guest = Client::new(UdpSocket::bind("127.0.0.1:0").unwrap(), to, "Guest", "").unwrap();
+        guest.links = Some(Box::new(Note(false)));
+        // What the creator's transport hands up, in order: each message, and None for the close.
+        let mut heard: Vec<Option<Vec<u8>>> = Vec::new();
+        let turn = |creator: &mut Host<UdpSocket>, heard: &mut Vec<Option<Vec<u8>>>| {
+            while let Ok(Some(event)) = creator.service() {
+                match event {
+                    Event::Receive { packet, .. } => heard.push(Some(packet.data().to_vec())),
+                    Event::Disconnect { .. } => heard.push(None),
+                    _ => (),
+                }
+            }
+        };
+        for _ in 0..200 {
+            guest.tick();
+            turn(&mut creator, &mut heard);
+            if guest.state != State::Connecting { break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(guest.state, State::Admitting);
+        // The note is queued once, and the close waits behind it: within the second the
+        // caller gives it, the creator has the note first and the close after it.
+        assert!(guest.part());
+        let mut gone = false;
+        for _ in 0..200 {
+            gone = guest.parted();
+            turn(&mut creator, &mut heard);
+            if gone { break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(gone);
+        turn(&mut creator, &mut heard);
+        assert_eq!(heard[heard.len() - 2..], [Some(vec![model::CONTROL_MESSAGE, 7, 7]), None]);
+        // A guest without links has no note; its connection is not closed for one.
+        let mut plain = Client::new(UdpSocket::bind("127.0.0.1:0").unwrap(), to, "Other", "").unwrap();
+        assert!(!plain.part());
     }
 }

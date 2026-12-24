@@ -142,6 +142,8 @@ struct Seat {
     /// A member that stayed when the room was handed over to this host: it has yet to
     /// come back from the address it had and say that it follows.
     away: bool,
+    /// A member that stayed, away or back: its seat came with the room, not by the code.
+    kept: bool,
 }
 
 /// The host's side: one control channel per guest that joined the room.
@@ -162,25 +164,49 @@ pub(crate) struct Hub {
     /// A room that was handed over to this host: what the note of a member that follows
     /// reads once opened.
     proof: Option<Box<[u8]>>,
+    /// When this host took the room. The members that stayed have twenty seconds from here.
+    taken: Option<u64>,
 }
 
 impl Hub {
     pub(crate) fn new() -> Self {
-        Self { creator: None, announced: 0, committed: Vec::new(), seats: Vec::new(), introduced: Vec::new(), transfer: None, proof: None }
+        Self { creator: None, announced: 0, committed: Vec::new(), seats: Vec::new(), introduced: Vec::new(), transfer: None, proof: None, taken: None }
     }
 
     /// The host's side of a room that was handed over to this console, a guest of it until
     /// now: it is in the roster under the identity it had.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn taken(own: Id, proof: Box<[u8]>) -> Self {
-        Self { creator: Some(own), proof: Some(proof), ..Self::new() }
+    pub(crate) fn taken(own: Id, proof: Box<[u8]>, now: u64) -> Self {
+        Self { creator: Some(own), proof: Some(proof), taken: Some(now), ..Self::new() }
+    }
+
+    /// The member whose seat came with the room, away or back, and the room address it
+    /// keeps. None for a seat that a
+    /// player holds by the code.
+    pub(crate) fn keeps(&self, seat: u64) -> Option<(Id, Ipv4Addr)> {
+        self.seats.iter().find(|held| held.seat == seat && held.kept).map(|held| (held.member, held.room))
+    }
+
+    /// The Join on the connection of `seat`, from its nickname's length to its version.
+    /// None for a seat held by the code: there the code's proof decides. For the seat of a
+    /// member that stayed, whether that member is back and asks for the room address it
+    /// had, which follows the nickname. It gets no other, and nobody else gets that one.
+    pub(crate) fn rejoins(&self, seat: u64, join: &[u8]) -> Option<bool> {
+        let held = self.seats.iter().find(|held| held.seat == seat && held.kept)?;
+        let asked = join.get(..4).and_then(|size| join.get(4 + u32::from_be_bytes(size.try_into().ok()?) as usize..)?.get(..4));
+        Some(!held.away && asked == Some(&held.room.octets()[..]))
+    }
+
+    /// The seat of a member that stayed and has not come back twenty seconds after this
+    /// host took the room, for the caller to let go of. One per call.
+    pub(crate) fn absent(&self, now: u64) -> Option<u64> {
+        if now.saturating_sub(self.taken?) <= HAND_OVER_MS { return None; }
+        self.seats.iter().find(|held| held.away).map(|held| held.seat)
     }
 
     /// The first word to a member that stayed, for the connection that comes from the
     /// address it had: the roster under this host and the map, each as a room message
     /// sealed for that member alone. Once per member; the others get theirs the same way,
     /// so the room's ordinary roster turn has nothing left to tell at `generation`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn greet(&mut self, seat: u64, generation: Option<u64>, own: Ipv4Addr) -> Option<[Box<[u8]>; 2]> {
         let (creator, generation) = (self.creator?, generation?);
         let (roster, map) = Self::told(&self.seats, generation, creator, own)?;
@@ -198,7 +224,6 @@ impl Hub {
     /// A sealed frame from the connection that came from the address of a member that
     /// stayed, before it is a member again. Its voting key is kept. True for its note
     /// that it follows this host, once: from then on the connection is that member.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn returning(&mut self, seat: u64, frame: &[u8]) -> bool {
         let (Some(proof), Some(held)) = (self.proof.as_deref(), self.seats.iter_mut().find(|held| held.seat == seat && held.away)) else { return false };
         if let Some(voter) = held.control.open_voter_key(frame) {
@@ -229,11 +254,10 @@ impl Hub {
     /// for it, where it is heard, the room address it keeps and its channel to this host.
     /// The links the members had to each other ended with their creator's channels: every
     /// two of them are introduced again, once both are back.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn kept(&mut self, seat: u64, address: SocketAddrV4, room: Ipv4Addr, control: Box<MemberControl>) -> Option<Id> {
         let member = self.seated(seat, address, room, control)?;
         self.committed(seat);
-        if let Some(held) = self.seats.last_mut() { held.away = true; }
+        if let Some(held) = self.seats.last_mut() { (held.away, held.kept) = (true, true); }
         Some(member)
     }
 
@@ -247,7 +271,7 @@ impl Hub {
     pub(crate) fn seated(&mut self, seat: u64, address: SocketAddrV4, room: Ipv4Addr, control: Box<MemberControl>) -> Option<Id> {
         if self.seats.len() == LINKS || self.seats.iter().any(|held| held.seat == seat) { return None; }
         let member = control.grant().member;
-        self.seats.push(Seat { seat, member, address, room, control, retired: false, voter: None, away: false });
+        self.seats.push(Seat { seat, member, address, room, control, retired: false, voter: None, away: false, kept: false });
         Some(member)
     }
 
@@ -801,6 +825,12 @@ impl Pairs {
     /// For the room socket's gate.
     pub(crate) fn inbox(&self) -> Inbox { self.inbox.clone() }
 
+    /// This guest's identity in the room.
+    pub(crate) fn member(&self) -> Id { self.control.grant().member }
+
+    /// When the creator told this guest that it hands the room over.
+    pub(crate) fn began(&self) -> Option<u64> { self.succession.as_ref().map(|succession| succession.since) }
+
     /// The links this guest has, and how many of them send straight to the member.
     pub(crate) fn links(&self) -> (usize, usize) {
         (self.links.len(), self.links.iter().filter(|link| link.direct).count())
@@ -978,7 +1008,6 @@ impl Pairs {
     /// note to the creator on the channel it still has to it. To the creator that is word
     /// from a member that stays, that the room is installed somewhere; it says nothing of
     /// the members that follow. Whether the host's queue took it; once.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn report(&mut self, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
         let Some(succession) = self.succession.as_mut().filter(|succession| succession.report) else { return false };
         let mut note = [0; 64];
@@ -2161,7 +2190,8 @@ mod tests {
             // Its channel is the new one, it has no link to its host, and it has no note
             // for it before that host's roster.
             assert_eq!(pairs.control.grant().coordinator_generation, term);
-            assert_eq!(pairs.control.grant().member, own);
+            assert_eq!(pairs.member(), own);
+            assert!(pairs.began().is_some_and(|began| began <= now));
             assert!(pairs.links.is_empty());
             assert!(pairs.succession(now, 0).is_none() && pairs.lapsed(now).is_none());
             assert!(pairs.returned().is_none());
@@ -2187,7 +2217,11 @@ mod tests {
         assert!(!room.members[first].pairs.report(&mut |_, _| panic!("told twice")));
         room.deliver(first, sent);
         assert_eq!(room.step(&mut driver, false), Some(Handover::Done));
-        let mut hub = Hub::taken(taker, proof);
+        // From here the taker's part as a guest is gone, with its channel to the creator
+        // and its links: what it restored stands without them.
+        let own = room.members[first].room;
+        drop(room.members.remove(first));
+        let mut hub = Hub::taken(taker, proof, now);
         let mut seats = Vec::new();
         for seat in restored.seats.into_iter().flatten() {
             let (id, control) = (seat.route.member.member, seat.route.control);
@@ -2199,7 +2233,10 @@ mod tests {
         // The new host's first word to each, for the connection from the address it had:
         // the roster under its own name, then the map. The member answers with its key and
         // then with its note, and on the note alone it is that member again, once.
-        let (generation, own) = (restored.driver.roster_generation(), room.members[first].room);
+        let generation = restored.driver.roster_generation();
+        // A member that has not come back keeps its seat for twenty seconds and no longer.
+        assert_eq!(hub.absent(now + HAND_OVER_MS), None);
+        assert_eq!(hub.absent(now + HAND_OVER_MS + 1), Some(seats[0].0));
         for (seat, id) in seats {
             let greeting = hub.greet(seat, generation, own).unwrap();
             assert!(hub.greet(seat, generation, own).is_none());
@@ -2213,14 +2250,27 @@ mod tests {
             assert_eq!(member.pairs.own(), Some(member.room));
             let [Wire::Host(key)] = &answers[..] else { panic!("one frame, for the host") };
             assert!(!hub.returning(seat, key));
+            // Its seat came with the room. Its Join is taken only once it is back, and
+            // only for the room address it had.
+            let join = |room: Ipv4Addr| [&4u32.to_be_bytes()[..], b"Nick", &room.octets()[..], &1u32.to_be_bytes()[..]].concat();
+            assert_eq!(hub.keeps(seat), Some((id, member.room)));
+            assert_eq!(hub.rejoins(seat, &join(member.room)), Some(false));
             let note = member.pairs.returned().unwrap();
             assert!(member.pairs.returned().is_none());
             // Not on another member's seat, and not twice.
             assert!(!hub.returning(seat + 1, &note));
             assert!(hub.returning(seat, &note));
             assert!(!hub.returning(seat, &note));
+            assert_eq!(hub.rejoins(seat, &join(member.room)), Some(true));
+            assert_eq!(hub.rejoins(seat, &join(own)), Some(false));
+            assert_eq!(hub.rejoins(seat, &join(Ipv4Addr::BROADCAST)), Some(false));
+            assert_eq!(hub.rejoins(seat, b"Nick"), Some(false));
+            // A seat that a player holds by the code is not this host's to judge.
+            assert_eq!((hub.keeps(seat + 9), hub.rejoins(seat + 9, &join(member.room))), (None, None));
         }
         assert_eq!(hub.enrolled(), 2);
+        // Both are back: twenty seconds on, no seat is let go of.
+        assert_eq!(hub.absent(now + HAND_OVER_MS + 1), None);
         // The room's ordinary turn tells no roster again. It introduces the two that are
         // back to each other anew, and their packets travel the new link.
         let mut messages = Vec::new();
@@ -2233,9 +2283,8 @@ mod tests {
             member.pairs.control(&message[1..], member.room, now, &mut |bytes| { fill(&mut seed, bytes); true }, &mut |_, _| true).unwrap();
             assert_eq!(member.pairs.links.len(), 1);
         }
-        let others: Vec<_> = (0..3).filter(|index| *index != first).collect();
-        let wire = room.packet(others[0], others[1], b"still here");
-        assert_eq!(room.sealed(others[0], others[1], &wire), Some(wire));
+        let wire = room.packet(0, 1, b"still here");
+        assert_eq!(room.sealed(0, 1, &wire), Some(wire));
     }
 
     #[test]
