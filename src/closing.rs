@@ -126,7 +126,8 @@ fn command_len(bytes: &[u8]) -> Option<usize> {
 /// Retirement does not empty ENet's reliable queues. A retry or a single batch can
 /// contain old room data alongside a migration message. Keep only real ACKs and
 /// coordinator EDMI snapshot, voter-roster and authority frames on the member control
-/// channel (`model::CONTROL_CHANNEL`). All three fit unfragmented even at the minimum
+/// channel (`model::CONTROL_CHANNEL`). Both ordinary (6) and attempt-bound (10)
+/// voter rosters count. All fit unfragmented even at the minimum
 /// negotiated MTU. Never invent an ACK or renumber a command to bypass a gap in the
 /// remote receive queue. The room data channel 0 is left out whole: ENet sequences each
 /// channel on its own, so its gap does not hold up the control channel.
@@ -137,7 +138,7 @@ fn kept(one: &[u8]) -> bool {
     one[0] == 1
         || (one[0] == 0x86 && one[1] == crate::model::CONTROL_CHANNEL
             && one.len() >= 6 + 1 + 32 && one[6] == crate::model::CONTROL_MESSAGE
-            && &one[7..12] == b"EDMI\x01" && matches!(one[12], 3 | 6 | 7) && one[13..15] == [0, 0])
+            && &one[7..12] == b"EDMI\x01" && matches!(one[12], 3 | 6 | 7 | 10) && one[13..15] == [0, 0])
 }
 
 /// The reliable commands of `packet` that `migration` leaves out. Each is never
@@ -254,14 +255,15 @@ mod tests {
         let ack = [1, 0, 0, 7, 0, 7, 0, 1];
         let mut out = [0; 512];
         let mut batch = head.to_vec();
-        for old in [reliable(&[5]), reliable(&[6]), reliable(&[PAIR_MESSAGE]), reliable(&[2]), sealed(1), sealed(2), sealed(4), sealed(5), vec![0x85, 255, 0, 1], reliable(&frame(3)), reliable(&frame(7))] {
+        for old in [reliable(&[5]), reliable(&[6]), reliable(&[PAIR_MESSAGE]), reliable(&[2]), sealed(1), sealed(2), sealed(4), sealed(5), vec![0x85, 255, 0, 1], reliable(&frame(3)), reliable(&frame(7)), reliable(&frame(10))] {
             batch.extend_from_slice(&old);
             assert!(migration(&batch, &mut out).is_none());
         }
         let mut expected = head.to_vec();
         batch.extend_from_slice(&ack);
         expected.extend_from_slice(&ack);
-        for kind in [3, 6, 7] {
+        // A planned voter roster now precedes the snapshot and signed Prepare.
+        for kind in [10, 3, 6, 7] {
             batch.extend_from_slice(&sealed(kind));
             expected.extend_from_slice(&sealed(kind));
             batch.extend_from_slice(&reliable(&[6]));
