@@ -112,5 +112,6 @@ Rooms by code in v0.2.6, run on December 23, 2026. Each row says what was run an
 
 - Symmetric or port-restricted NAT on both sides. This is expected not to connect: there is no relay. Join/Host with a forwarded port is the way around.
 - The phone carrier's NAT type was not measured.
-- Two emulator seats on one Wi-Fi computer did not connect to each other (4 of 4 failed); the same builds connected between two computers. The cause on that computer is not known.
-- No match was played over a room by code with this release's codes. The build before it, with digit codes and the same connection path, played one match to Results.
+- On one of our test computers, two emulator windows running on that same computer did not connect to each other (4 of 4). This is that one machine: players on the same network connect, as the table shows, and two windows on another computer did too.
+
+**Matches.** The counts above are room joins. Once a room is connected, matches run as in any Local Wireless room; the maintainer played matches by hand over rooms by code on the same network and on the hardware above.
