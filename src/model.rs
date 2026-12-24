@@ -121,12 +121,15 @@ pub const CHALLENGE_MESSAGE: u8 = 0x19;
 /// password field as 64 lowercase hexadecimal characters. A room server can therefore check
 /// exactly the bytes it parsed, and an Eden room server reads an ordinary join request.
 pub fn proved_join(nick: &str, prove: impl FnOnce(&[u8]) -> Option<[u8; PROOF]>) -> Option<Vec<u8>> {
-    let unproved = join_request(nick, "");
-    // An empty password and an empty token end the request: two length words.
-    let proof = prove(&unproved[1..unproved.len() - 8])?;
-    let mut text = String::with_capacity(2 * PROOF);
-    for byte in proof { text.push_str(&format!("{byte:02x}")); }
-    Some(join_request(nick, &text))
+    let mut request = join_request(nick, "");
+    // Replace the empty password in place. The last length word stays zero.
+    let start = request.len() - 8;
+    let proof = prove(&request[1..start])?;
+    let size = 2 * PROOF;
+    request.resize(request.len() + size, 0);
+    request[start..start + 4].copy_from_slice(&(size as u32).to_be_bytes());
+    crate::https::login::hex_state(&proof, &mut request[start + 4..start + 4 + size]);
+    Some(request)
 }
 pub fn game_info() -> Vec<u8> {
     let mut out = vec![4]; string(&mut out, "Super Smash Bros. Ultimate");
