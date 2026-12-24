@@ -16,11 +16,11 @@
 use eden_mainline_adapter::secure::{
     member_control::{Introduction, MemberControl, Roster, RosterAddresses, CONTROL_OVERHEAD, PAIR_CANDIDATES_MAX},
     pair_session::{PairPacket, PairSession, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
-    authority::{AuthorityRoster, Lease, Voter, VoterIdentity},
+    authority::{AuthorityRoster, Lease, RosterTransition, Voter, VoterIdentity},
     planned_handover::{Manifest, PlannedHandover, Preparation, Retirement, PREPARATION_BYTES, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES},
     reachability::{Collection, Reachability},
     shadow_control::{installed_report, InstalledSurvivors},
-    authority_control::{Message, LEASE_CERTIFICATE, LEASE_VOTE, PLANNED_PREPARE, PLANNED_RETIRE, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE, TRANSITION_PROPOSAL, TRANSITION_VOTE},
+    authority_control::{Message, LEASE_CERTIFICATE, LEASE_VOTE, PLANNED_PREPARE, PLANNED_RETIRE, PRIOR_COHORT, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE, TRANSITION_PROPOSAL, TRANSITION_VOTE},
     migration::{MigrationState, Successor, SNAPSHOT_BYTES},
     pairs::{PairIdentity, Transport, PROBE_LEN},
 };
@@ -32,7 +32,7 @@ use std::{
 use zeroize::Zeroizing;
 
 use crate::model::{CONTROL_MESSAGE, MEMBER_ID};
-use crate::p2p::authority::{half_of, kind, Candidacy, Change, Elector, MESSAGE_MAX};
+use crate::p2p::authority::{half_of, kind, prior, prior_of, same, Candidacy, Change, Elector, MESSAGE_MAX};
 use crate::proxy::{Profile, Route};
 
 type Id = [u8; MEMBER_ID];
@@ -160,6 +160,12 @@ struct Transfer {
     nonce: [u8; 16],
     /// The live roster the attempt froze.
     roster: Roster,
+    /// The joint change that moves the chair's certified electorate to the live cohort
+    /// before anything else of the attempt (Ruling 737), until it is certified. None when
+    /// the chair's cohort already is the live one.
+    joint: Option<Box<Change>>,
+    /// The chair gave its own vote for that change.
+    joint_voted: bool,
     /// The creator's signed Prepare, once the state was sealed for every member.
     prepared: Option<Box<Prepared>>,
     /// Installed reports accepted for it: one per survivor at most.
@@ -228,11 +234,17 @@ pub(crate) struct Hub {
     transfer: Option<Box<Transfer>>,
     /// The creator's vote between attempts: kept from a cancelled attempt (its cohort is
     /// registered for planned transfers only), or this host's own vote from when it was a
-    /// member, for a room handed over to it. A later attempt must register exactly its
-    /// cohort; any other cohort begins nothing.
+    /// member, for a room handed over to it. Its cohort is the electorate certified last; a
+    /// later attempt over a changed live cohort moves it by a joint change (Ruling 737),
+    /// unless more than half of it is gone.
     chair: Option<Box<Elector>>,
     /// Where the last cancelled hand-over stood, for the log. A later attempt may begin.
     cancelled: Option<&'static str>,
+    /// Why the last call to begin a hand-over began nothing although every member was
+    /// ready, for the log; and how many times a strict majority of the chair's certified
+    /// electorate had gone (Ruling 738 item 2: declined before anything, the room serves on).
+    declined: Option<&'static str>,
+    majority_lost: u32,
     /// A room that was handed over to this host: what the note of a member that follows
     /// reads once opened.
     proof: Option<Box<[u8]>>,
@@ -245,8 +257,12 @@ pub(crate) struct Hub {
 
 impl Hub {
     pub(crate) fn new() -> Self {
-        Self { creator: None, announced: 0, committed: Vec::new(), seats: Vec::new(), introduced: Vec::new(), transfer: None, chair: None, cancelled: None, proof: None, taken: None, activated: false }
+        Self { creator: None, announced: 0, committed: Vec::new(), seats: Vec::new(), introduced: Vec::new(), transfer: None, chair: None, cancelled: None, declined: None, majority_lost: 0, proof: None, taken: None, activated: false }
     }
+
+    /// Why the last hand-over that the members were ready for began nothing, and how many
+    /// were declined because a strict majority of the certified electorate had gone.
+    pub(crate) fn declined(&self) -> (Option<&'static str>, u32) { (self.declined, self.majority_lost) }
 
     /// The host's side of a room that was handed over to this console, a guest of it until
     /// now: it is in the roster under the identity it had, and keeps the vote it had, whose
@@ -395,9 +411,14 @@ impl Hub {
         let Some(n) = seat.control.open_authority_message(frame, &mut plain) else { return false };
         let message = &plain[..n];
         match kind(message) {
+            // The joint change of the electorate while it is open, else the change that
+            // takes the creator out. Each checks the vote's reference itself.
             Some(TRANSITION_VOTE) => {
-                let Transfer { chair, change, .. } = transfer;
-                change.as_mut().is_some_and(|change| change.vote(chair, member, message))
+                let Transfer { chair, change, joint, .. } = transfer;
+                match joint.as_mut() {
+                    Some(joint) => joint.vote(chair, member, message),
+                    None => change.as_mut().is_some_and(|change| change.vote(chair, member, message)),
+                }
             }
             // Only after the change is certified, and only from a member that stays.
             Some(SUCCESSOR_ATTACHED) => {
@@ -461,6 +482,7 @@ impl Hub {
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline(never)]
     pub(crate) fn hand_over(&mut self, generation: Option<u64>, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, driver: &mut dyn Chair, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
+        self.declined = None;
         let (Some(generation), Some(creator)) = (generation, self.creator) else { return false };
         if self.transfer.is_some() || self.announced != generation || self.seats.is_empty() || self.seats.len() != self.committed.len()
             || self.seats.iter().any(|seat| seat.retired || seat.voter.is_none())
@@ -481,13 +503,39 @@ impl Hub {
             self.chair = Some(chair);
             return false;
         };
-        // Planned transfers only, and exactly the cohort the chair has (a retry, or the
-        // cohort the members certified when this host took the room): any other begins
-        // nothing, and the room goes on serving.
-        if !copy_of(&cohort).is_some_and(|copy| chair.enroll(copy)) {
-            self.chair = Some(chair);
-            return false;
-        }
+        // The chair's certified electorate is kept apart from the live cohort (Ruling 737).
+        // The same cohort (a retry, or no member came or went since it was certified) or a
+        // first one (an unarmed creator) is registered for planned transfers only. A cohort
+        // that changed since is never registered: the attempt moves the electorate to it by
+        // a joint change before anything else.
+        let joint = match chair.cohort() {
+            Some(certified) if !same(certified, &cohort) => {
+                // Both majorities are needed. When more than half of the certified electorate
+                // is gone, its half cannot be had: declined before anything is frozen, counted,
+                // and the room serves on (Ruling 738 item 2; no exception is built).
+                let kept = certified.voters().filter(|voter| voters[..count].contains(voter)).count();
+                if kept * 2 <= certified.voters().count() {
+                    (self.declined, self.majority_lost) = (Some("majority_lost"), self.majority_lost.saturating_add(1));
+                    self.chair = Some(chair);
+                    return false;
+                }
+                // The adapter moves an electorate only forward in the room's generations.
+                let Some(next) = copy_of(&cohort).filter(|next| RosterTransition::new(certified, next).is_some()) else {
+                    self.declined = Some("generation");
+                    self.chair = Some(chair);
+                    return false;
+                };
+                Some(Change::to(next))
+            }
+            _ => {
+                if !copy_of(&cohort).is_some_and(|copy| chair.enroll(copy)) {
+                    self.declined = Some("cohort");
+                    self.chair = Some(chair);
+                    return false;
+                }
+                None
+            }
+        };
         // One attempt, one nonce: the room freezes for its anchor, and the manifest sealed
         // later carries the same nonce.
         let mut nonce = [0; 16];
@@ -504,15 +552,43 @@ impl Hub {
             return false;
         };
         let mut transfer = Box::new(Transfer {
-            chair, term: grant.coordinator_generation, since: now, manifest, nonce, roster, prepared: None, reports: 0, retirement: None,
+            chair, term: grant.coordinator_generation, since: now, manifest, nonce, roster, joint, joint_voted: false, prepared: None, reports: 0, retirement: None,
             change: None, voted: false, certified: false, attached: false, failed: false,
         });
+        // For a joint change, the certified electorate (EDAE 8) first, so that a member that
+        // has none of it can vote the change the roster below asks for.
+        let mut electorate = vec![0; MESSAGE_MAX];
+        let electorate = match (&transfer.joint, transfer.chair.cohort()) {
+            (Some(_), Some(certified)) => prior(certified, &mut electorate).map(|n| { electorate.truncate(n); electorate }),
+            _ => None,
+        };
+        if transfer.joint.is_some() && electorate.is_none() {
+            driver.cancel(manifest);
+            self.chair = Some(transfer.chair);
+            return false;
+        }
         // The attempt's roster (EDMI kind 10) for every member before any state is sealed:
         // it binds the voters to this attempt, and makes any state of an earlier one void.
         let mut message = vec![0; 1 + AUTHORITY_FRAME];
         message[0] = CONTROL_MESSAGE;
         let mut told = 0;
         for seat in &mut self.seats {
+            if let Some(electorate) = &electorate {
+                let sealed = seat.control.seal_authority_message(electorate, &mut message[1..]);
+                match sealed {
+                    Some(n) if send(&seat.member, Some(&message[..1 + n])) => {}
+                    None if told == 0 => {
+                        driver.cancel(manifest);
+                        self.chair = Some(transfer.chair);
+                        return false;
+                    }
+                    _ => {
+                        seat.retired = true;
+                        transfer.failed = true;
+                        break;
+                    }
+                }
+            }
             let sealed = driver.roster(&mut seat.control, &cohort, transfer.chair.voter(), now, &mut message[1..]);
             match sealed {
                 Some(n) if send(&seat.member, Some(&message[..1 + n])) => told += 1,
@@ -583,7 +659,7 @@ impl Hub {
     }
 
     fn stood(transfer: &Transfer) -> &'static str {
-        if transfer.certified { "taker" } else if transfer.change.is_some() { "change" } else if transfer.prepared.is_some() { "installed" } else { "prepare" }
+        if transfer.joint.is_some() { "certify" } else if transfer.certified { "taker" } else if transfer.change.is_some() { "change" } else if transfer.prepared.is_some() { "installed" } else { "prepare" }
     }
 
     /// Where a hand-over that failed or was cancelled stood, for the log: before the
@@ -619,6 +695,7 @@ impl Hub {
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline(never)]
     fn advance(transfer: &mut Transfer, seats: &mut [Seat], now: u64, driver: &mut dyn Chair, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
+        if transfer.joint.is_some() { return Self::certify(transfer, seats, now, send); }
         let mut message = vec![0; MESSAGE_MAX];
         if transfer.prepared.is_none() {
             // Every member has the attempt's roster (sent when the hand-over began, in the
@@ -677,6 +754,32 @@ impl Hub {
             }
         }
         true
+    }
+
+    /// The joint change of the electorate, before any state of the attempt (Ruling 737): the
+    /// chair's own vote, tried on each pass until its voter gives it (a lease vote of its
+    /// own still holding); then, once a majority of the certified electorate and one of the
+    /// live cohort voted and every vote verifies, the chair installs the live cohort and
+    /// every member is sent both halves of the certificate. The next pass seals the states.
+    /// False when the hand-over cannot go on; it is cancelled, and a certificate the chair
+    /// installed stays installed for a later attempt.
+    #[inline(never)]
+    fn certify(transfer: &mut Transfer, seats: &mut [Seat], now: u64, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
+        let Transfer { chair, joint, joint_voted, .. } = transfer;
+        let Some(change) = joint.as_mut() else { return true };
+        let mut message = vec![0; MESSAGE_MAX];
+        if !*joint_voted {
+            if let Some(n) = chair.change(change.next(), now, &mut message) {
+                let own = chair.identity().member;
+                *joint_voted = change.vote(chair, &own, &message[..n]);
+            }
+        }
+        let mut new = vec![0; MESSAGE_MAX];
+        let Some((old, fresh)) = change.certificate(chair, &mut message, &mut new) else { return true };
+        let Some(next) = copy_of(change.next()) else { return false };
+        if !chair.install(next, &message[..old], &new[..fresh]) { return false; }
+        *joint = None;
+        Self::say(seats, &message[..old], send) && Self::say(seats, &new[..fresh], send)
     }
 
     /// One sealed message for one member. A member the host cannot seal for, or whose
@@ -968,6 +1071,22 @@ pub(crate) struct Pairs {
     mail: VecDeque<(Id, Box<[u8]>)>,
     /// What checks the creator's planned transfer: the adapter.
     witness: Box<dyn Witness>,
+    /// The joint change of the electorate the coordinator asked for on its planned
+    /// transfer, until this guest installed it.
+    joint: Option<Box<Joint>>,
+}
+
+/// A guest's part in the joint change that moves the coordinator's certified electorate to
+/// the room's live cohort before a planned transfer (Ruling 737). On the heap.
+struct Joint {
+    /// The electorate the coordinator certified last (EDAE 8).
+    prior: AuthorityRoster,
+    /// The live cohort the attempt's roster named, once it came.
+    next: Option<AuthorityRoster>,
+    /// This guest's vote went into its outbox.
+    voted: bool,
+    /// The halves of the change's certificate: the prior electorate's votes, the live one's.
+    halves: [Option<Box<[u8]>>; 2],
 }
 
 /// A planned transfer as a member verified it from the creator's signed Prepare: on the
@@ -1117,7 +1236,7 @@ fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
 
 impl Pairs {
     pub(crate) fn new(control: Box<MemberControl>) -> Self {
-        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter) }
+        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None }
     }
 
     /// For the room socket's gate.
@@ -1197,10 +1316,11 @@ impl Pairs {
             (self.state, self.snapshot) = (Some(Box::new(state)), true);
             return Ok(());
         }
-        if self.succession.is_some() {
+        if self.succession.is_some() || self.elector.is_some() {
             let mut plain = vec![0; MESSAGE_MAX];
             if let Some(n) = self.control.open_authority_message(frame, &mut plain) {
-                self.host_said(&plain[..n], now);
+                let message = &plain[..n];
+                if !self.recertifying(message, now) && self.succession.is_some() { self.host_said(message, now); }
                 self.post(send);
                 return Ok(());
             }
@@ -1225,10 +1345,69 @@ impl Pairs {
     /// attempt, or the same cohort again after a cancel. Whatever this guest held of an
     /// earlier attempt (its state, plan and report) is void; the adapter opens no state of
     /// it any more. A cohort other than the one this guest is registered in begins nothing.
+    ///
+    /// When the coordinator first named the electorate it certified last (EDAE 8) and that
+    /// differs from `cohort`, this guest does not register `cohort`: it votes the joint
+    /// change from that electorate to `cohort` (Ruling 737), and the attempt is its own only
+    /// once it installed the certified change.
     fn attempt(&mut self, cohort: AuthorityRoster, now: u64) {
+        if let Some(joint) = self.joint.as_deref_mut().filter(|joint| joint.next.is_none() && !same(&joint.prior, &cohort)) {
+            joint.next = Some(cohort);
+            // An earlier attempt's state and plan are void as for any new attempt.
+            (self.state, self.snapshot, self.succession) = (None, false, None);
+            self.recertify(now);
+            return;
+        }
+        self.joint = None;
         if self.elector.as_mut().is_some_and(|elector| elector.enroll(cohort)) {
-            (self.state, self.snapshot) = (None, false);
-            self.succession = Some(Box::new(Succession { since: now, ..Default::default() }));
+            self.begin(now);
+        }
+    }
+
+    /// This guest's part in a planned attempt begins.
+    fn begin(&mut self, now: u64) {
+        (self.state, self.snapshot) = (None, false);
+        self.succession = Some(Box::new(Succession { since: now, ..Default::default() }));
+    }
+
+    /// This guest's vote for the joint change, into its outbox for the coordinator: once,
+    /// tried on each pass until its voter gives it (a lease vote of its own still holding).
+    #[inline(never)]
+    fn recertify(&mut self, now: u64) {
+        let (Some(joint), Some(elector)) = (self.joint.as_deref_mut(), self.elector.as_mut()) else { return };
+        let Some(next) = joint.next.as_ref().filter(|_| !joint.voted) else { return };
+        let mut message = vec![0; MESSAGE_MAX];
+        let Some(n) = elector.recertify(&joint.prior, next, now, &mut message) else { return };
+        if let Some(sealed) = self.control.seal_authority_message(&message[..n], &mut self.frame[..]) {
+            self.outbox.push_back(self.frame[..sealed].into());
+            joint.voted = true;
+        }
+    }
+
+    /// An authority message of the coordinator that belongs to the joint change of its
+    /// electorate: the prior electorate (EDAE 8), or a half of the change's certificate
+    /// while this guest waits for it. True when it was one of those.
+    #[inline(never)]
+    fn recertifying(&mut self, message: &[u8], now: u64) -> bool {
+        match kind(message) {
+            Some(PRIOR_COHORT) => {
+                let room = self.control.grant().room;
+                self.joint = prior_of(room, message).map(|prior| Box::new(Joint { prior, next: None, voted: false, halves: [None, None] }));
+                true
+            }
+            Some(TRANSITION_CERTIFICATE) if self.joint.as_ref().is_some_and(|joint| joint.next.is_some()) => {
+                let (Some(joint), Some(elector)) = (self.joint.as_deref_mut(), self.elector.as_mut()) else { return true };
+                if let Some(new) = half_of(message) { joint.halves[usize::from(new)] = Some(message.into()); }
+                let [Some(old), Some(new)] = &joint.halves else { return true };
+                let installed = joint.next.as_ref().and_then(copy_of).is_some_and(|next| elector.recertified(&joint.prior, next, old, new));
+                joint.halves = [None, None];
+                if installed {
+                    self.joint = None;
+                    self.begin(now);
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1297,6 +1476,7 @@ impl Pairs {
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline(never)]
     pub(crate) fn succeed(&mut self, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        self.recertify(now);
         self.elect(now, entropy, send);
         self.post(send);
     }
@@ -2525,7 +2705,8 @@ mod tests {
                 let Some(from) = self.members.iter().position(|member| member.id == to) else { continue };
                 let rooms: Vec<_> = self.members.iter().map(|member| (member.id, member.room)).collect();
                 if message[1..] == ROSTER {
-                    let cohort = self.hub.transfer.as_ref().and_then(|transfer| transfer.chair.cohort()).and_then(copy_of).unwrap();
+                    // The attempt's live cohort: the joint change's, or the chair's own.
+                    let cohort = self.hub.transfer.as_ref().and_then(|transfer| transfer.joint.as_ref().map(|joint| joint.next()).or(transfer.chair.cohort())).and_then(copy_of).unwrap();
                     self.members[from].pairs.attempt(cohort, now);
                     continue;
                 }
@@ -2869,20 +3050,173 @@ mod tests {
         assert_eq!(driver.signed, 1);
     }
 
+    impl Room {
+        /// The room of the member at `index`, the one that took this room: the same room (the
+        /// host tests' rooms all draw the same room id), hosted by that member under its own
+        /// identity with its vote as the chair, and `guests` newcomers admitted by code. Its
+        /// clock goes on from this room's, past any vote of its still holding, and its roster
+        /// generations go on from the electorate its chair was certified in.
+        fn next(&self, index: usize, chair: Box<Elector>, guests: u8) -> Room {
+            let mut room = Room::of(0);
+            let (_, generation) = chair.cohort().unwrap().scope();
+            (room.now, room.seed, room.live) = (self.now + 10_000, self.seed + 50_000, Some(Arc::new(())));
+            (room.hub.creator, room.hub.chair) = (Some(self.members[index].id), Some(chair));
+            // A restored room goes on from the generations of the room it was; a fresh test
+            // host starts at none, and counts a join and a leave each.
+            while room.generation < generation {
+                room.join(200);
+                room.leave(0);
+            }
+            for number in 1..=guests { room.join(number); }
+            room.settle();
+            for member in &mut room.members { member.pairs.witness = Box::new(Checks); }
+            room
+        }
+
+        /// The guest at 0 takes a two-member room handed over to it, tells the creator, and
+        /// the creator's side ends Done: the taker's vote, the chair of its room.
+        fn handed_to_first(&mut self, driver: &mut Driver) -> Box<Elector> {
+            assert!(self.hand_over(driver));
+            self.taken_by_first(driver)
+        }
+
+        /// As `handed_to_first`, for a hand-over already begun.
+        fn taken_by_first(&mut self, driver: &mut Driver) -> Box<Elector> {
+            self.run(driver, |room| room.members[0].pairs.succession.as_ref().is_some_and(|succession| succession.lease.is_some()));
+            let now = self.now;
+            let Some(Role::Host { chair: Some(chair), .. }) = self.members[0].pairs.succession(now, 1_000_000) else { panic!("the guest did not take the room") };
+            let mut sent = Vec::new();
+            assert!(self.members[0].pairs.report(&mut |path, frame| { sent.push(wire_of(path, frame)); true }));
+            self.deliver(0, sent);
+            assert_eq!(self.step(driver, &[]), Some(Handover::Done));
+            assert_eq!(driver.signed, 1);
+            chair
+        }
+
+        /// The members of the chair's certified electorate, in order.
+        fn electorate(&self) -> Vec<Id> {
+            let chair = self.hub.chair.as_ref().or(self.hub.transfer.as_ref().map(|transfer| &transfer.chair)).unwrap();
+            chair.members().collect()
+        }
+    }
+
+    fn sorted(mut members: Vec<Id>) -> Vec<Id> {
+        members.sort_unstable();
+        members
+    }
+
     #[test]
-    fn a_hand_over_whose_cohort_differs_from_the_chairs_begins_nothing() {
-        let mut room = Room::planned(1);
+    fn each_coordinator_recertifies_its_electorate_before_it_hands_over_a_to_b_to_c_to_d() {
+        // A hands over to B: the first electorate, registered as it is.
+        let mut first = Room::planned(1);
+        let b = first.members[0].id;
+        let chair = first.handed_to_first(&mut Driver::default());
+        // B's electorate is B alone, certified by the change that took A out.
+        assert_eq!(chair.members().collect::<Vec<_>>(), [b]);
+        // B admits C, then hands over to C: the electorate moves from B alone to B and C
+        // by a joint change before any state, and only then is the Prepare sealed.
+        let mut second = first.next(0, chair, 1);
+        let c = second.members[0].id;
         let mut driver = Driver::default();
-        // The chair already votes in another cohort (the room grew since it was certified).
-        let grant = room.hub.seats[0].control.grant();
-        let creator = room.hub.creator.unwrap();
-        let mut seed = room.seed;
-        let mut chair = Elector::new(grant.room, creator, &mut |bytes| { fill(&mut seed, bytes); true }).unwrap();
-        let alone = AuthorityRoster::new(grant.room, room.generation, &[chair.identity()]).unwrap();
-        assert!(chair.enroll(alone));
-        room.hub.chair = Some(chair);
+        assert!(second.hand_over(&mut driver));
+        assert_eq!(driver.asked, ["freeze", "roster"]);
+        assert_eq!(second.hub.declined(), (None, 0));
+        // C got B's electorate (EDAE 8) before the roster and voted; nothing of the
+        // attempt is C's until the change is certified.
+        assert!(second.members[0].pairs.joint.as_ref().is_some_and(|joint| joint.voted && joint.next.is_some()));
+        assert!(second.members[0].pairs.succession.is_none());
+        // The chair votes on its pass and C's vote, posted on C's pass, is counted; the
+        // creator's next pass certifies.
+        assert_eq!(second.step(&mut driver, &[]), Some(Handover::Running));
+        assert_eq!(second.electorate(), [b]);
+        assert_eq!(second.step(&mut driver, &[]), Some(Handover::Running));
+        // Certified: the chair and C hold B and C; no state was sealed on those passes.
+        assert_eq!(second.electorate(), sorted(vec![b, c]));
+        assert_eq!(sorted(second.members[0].pairs.elector.as_ref().unwrap().members().collect()), sorted(vec![b, c]));
+        assert!(second.members[0].pairs.joint.is_none() && second.members[0].pairs.succession.is_some());
+        assert_eq!(driver.asked, ["freeze", "roster"]);
+        let chair = second.taken_by_first(&mut driver);
+        assert_eq!(driver.asked[2..4], ["state", "prepare"]);
+        assert_eq!(chair.members().collect::<Vec<_>>(), [c]);
+        // C admits D and hands over to D the same way.
+        let mut third = second.next(0, chair, 1);
+        let d = third.members[0].id;
+        let mut driver = Driver::default();
+        assert!(third.hand_over(&mut driver));
+        for _ in 0..2 { assert_eq!(third.step(&mut driver, &[]), Some(Handover::Running)); }
+        assert_eq!(third.electorate(), sorted(vec![c, d]));
+        let chair = third.taken_by_first(&mut driver);
+        assert_eq!(chair.members().collect::<Vec<_>>(), [d]);
+        assert_eq!(driver.cancels.len(), 0);
+    }
+
+    /// B's room after A handed it over: C and E admitted, an attempt that certified B, C
+    /// and E and then cancelled at its deadline (nobody to follow reports Installed before
+    /// stage 3b). The certificate stays: the chair and both members hold B, C and E.
+    fn certified_three_then_cancelled() -> Room {
+        let mut first = Room::planned(1);
+        let chair = first.handed_to_first(&mut Driver::default());
+        let mut room = first.next(0, chair, 2);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        assert_eq!(room.run(&mut driver, |room| room.hub.transfer.is_none()), Some(Handover::Cancelled));
+        assert_eq!(room.hub.stalled(), Some("installed"));
+        assert_eq!(room.electorate().len(), 3);
+        for member in &room.members { assert_eq!(member.pairs.elector.as_ref().unwrap().members().count(), 3); }
+        room
+    }
+
+    #[test]
+    fn a_member_of_the_electorate_leaves_and_the_next_hand_over_recertifies_the_rest() {
+        let mut room = certified_three_then_cancelled();
+        let (b, c) = (room.hub.creator.unwrap(), room.members[0].id);
+        // E leaves: B and C are still a majority of B, C and E, and the live cohort is B, C.
+        room.leave(1);
+        let mut driver = Driver::default();
+        let chair = room.handed_to_first(&mut driver);
+        assert_eq!(room.hub.declined(), (None, 0));
+        assert_eq!(chair.members().collect::<Vec<_>>(), [c]);
+        assert_eq!(driver.cancels.len(), 0);
+        assert!(b != c);
+    }
+
+    #[test]
+    fn a_hand_over_after_most_of_the_electorate_left_is_declined_counted_and_the_room_serves_on() {
+        let mut room = certified_three_then_cancelled();
+        let electorate = room.electorate();
+        // C and E leave and D joins: B alone is one of three, short of the old majority.
+        room.leave(1);
+        room.leave(0);
+        room.join(9);
+        room.settle();
+        let mut driver = Driver::default();
         assert!(!room.hand_over(&mut driver));
-        assert!(driver.asked.is_empty() && room.hub.chair.is_some());
+        // Declined before anything: no freeze, nobody told, the chair and its certified
+        // electorate as they were, counted; a later try is declined and counted again.
+        assert!(driver.asked.is_empty() && room.hub.transfer.is_none());
+        assert_eq!(room.hub.declined(), (Some("majority_lost"), 1));
+        assert_eq!(room.electorate(), electorate);
+        assert!(room.members[0].pairs.joint.is_none() && room.members[0].pairs.succession.is_none());
+        assert!(!room.hand_over(&mut driver));
+        assert_eq!(room.hub.declined(), (Some("majority_lost"), 2));
+        // The room serves on: another guest is admitted and told the roster.
+        assert_eq!(room.join(10).rosters, 2);
+    }
+
+    #[test]
+    fn the_prior_electorate_message_carries_exactly_the_cohort() {
+        let mut seed = 7;
+        let voters: Vec<_> = (1..=3u8).map(|n| Elector::new([4; 16], [n; 16], &mut |bytes| { fill(&mut seed, bytes); true }).unwrap().identity()).collect();
+        let cohort = AuthorityRoster::new([4; 16], 6, &voters).unwrap();
+        let mut message = [0; MESSAGE_MAX];
+        let n = prior(&cohort, &mut message).unwrap();
+        assert!(prior_of([4; 16], &message[..n]).is_some_and(|opened| same(&opened, &cohort)));
+        // Another room's electorate, a cut message or another kind are nothing.
+        assert!(prior_of([5; 16], &message[..n]).is_none_or(|opened| !same(&opened, &cohort)));
+        assert!(prior_of([4; 16], &message[..n - 1]).is_none());
+        let mut proposal = [0; MESSAGE_MAX];
+        let m = Message::encode(TRANSITION_PROPOSAL, &message[8..n], &mut proposal).unwrap();
+        assert!(prior_of([4; 16], &proposal[..m]).is_none());
     }
 
     #[test]

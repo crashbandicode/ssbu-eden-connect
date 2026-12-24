@@ -18,7 +18,7 @@
 use eden_mainline_adapter::secure::{
     authority::{AuthorityRoster, Ballot, Lease, LeaseAttempt, LeaseRequest, RosterTransition, Voter, VoterIdentity, BALLOT_BYTES},
     authority_control::{
-        lease_reference, Message, HEADER_BYTES, LEASE_CERTIFICATE, LEASE_VOTE, PAYLOAD_MAX, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE,
+        lease_reference, Message, HEADER_BYTES, LEASE_CERTIFICATE, LEASE_VOTE, PAYLOAD_MAX, PRIOR_COHORT, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE,
         TRANSITION_PROPOSAL, TRANSITION_VOTE,
     },
     member_control::MemberControl,
@@ -77,6 +77,42 @@ pub(crate) fn half_of(message: &[u8]) -> Option<bool> {
         1 => Some(true),
         _ => None,
     }
+}
+
+/// Whether two cohorts are the same: room, generation and every voter in order.
+pub(crate) fn same(first: &AuthorityRoster, second: &AuthorityRoster) -> bool {
+    first.scope() == second.scope() && first.voters().eq(second.voters())
+}
+
+/// The coordinator's prior certified electorate (kind 8), for a member that has none of it:
+/// a newcomer needs it to vote the joint change of a planned transfer.
+pub(crate) fn prior(cohort: &AuthorityRoster, message: &mut [u8]) -> Option<usize> {
+    let mut body = [0; 9 + 8 * VOTER];
+    body[..8].copy_from_slice(&cohort.scope().1.to_be_bytes());
+    let mut count = 0;
+    for (slot, voter) in body[9..].as_chunks_mut::<VOTER>().0.iter_mut().zip(cohort.voters()) {
+        slot[..MEMBER_ID].copy_from_slice(&voter.member);
+        slot[MEMBER_ID..].copy_from_slice(&voter.verification_key);
+        count += 1;
+    }
+    body[8] = count as u8;
+    Message::encode(PRIOR_COHORT, &body[..9 + count * VOTER], message)
+}
+
+/// The electorate of a kind 8 message, in `room`. The adapter takes kind 8 only from the
+/// coordinator's own control; what it says is checked again by the joint certificate.
+pub(crate) fn prior_of(room: [u8; 16], message: &[u8]) -> Option<AuthorityRoster> {
+    let message = Message::decode(message).filter(|message| message.kind() == PRIOR_COHORT)?;
+    let (generation, rest) = message.body().split_first_chunk::<8>()?;
+    let (count, voters) = rest.split_first()?;
+    let (chunks, tail) = voters.as_chunks::<VOTER>();
+    if usize::from(*count) != chunks.len() || !tail.is_empty() || chunks.is_empty() { return None; }
+    let mut identities = [VoterIdentity { member: [0; MEMBER_ID], verification_key: [0; 32] }; 8];
+    for (slot, chunk) in identities.iter_mut().zip(chunks) {
+        slot.member.copy_from_slice(&chunk[..MEMBER_ID]);
+        slot.verification_key.copy_from_slice(&chunk[MEMBER_ID..]);
+    }
+    AuthorityRoster::new(room, u64::from_be_bytes(*generation), identities.get(..chunks.len())?)
 }
 
 fn filling(entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> impl FnMut(&mut [u8]) -> io::Result<()> + '_ {
@@ -206,12 +242,38 @@ impl Elector {
     /// still holds: it is asked again on a later pass. A member that gave it votes for no
     /// lease of the old cohort again.
     pub(crate) fn change(&mut self, next: &AuthorityRoster, now: u64, message: &mut [u8]) -> Option<usize> {
-        let draft = RosterTransition::new(self.cohort.as_ref()?, next)?;
-        let ballot = self.voter.vote_transition(&draft, now)?;
+        let Self { voter, cohort, .. } = self;
+        Self::vote_for(voter, cohort.as_ref()?, next, now, message)
+    }
+
+    /// This member's vote (kind 5) for the joint change from `prior`, the electorate the
+    /// coordinator last certified, to `next`, the room's live cohort, on an explicit planned
+    /// transfer (Ruling 737). A member of `prior` votes in both halves; a newcomer that has
+    /// no cohort yet votes as a member of `next` only. The adapter refuses any other.
+    pub(crate) fn recertify(&mut self, prior: &AuthorityRoster, next: &AuthorityRoster, now: u64, message: &mut [u8]) -> Option<usize> {
+        Self::vote_for(&mut self.voter, prior, next, now, message)
+    }
+
+    fn vote_for(voter: &mut Voter, prior: &AuthorityRoster, next: &AuthorityRoster, now: u64, message: &mut [u8]) -> Option<usize> {
+        let draft = RosterTransition::new(prior, next)?;
+        let ballot = voter.vote_transition(&draft, now)?;
         let mut body = [0; REFERENCE + BALLOT_BYTES];
         body[..REFERENCE].copy_from_slice(&draft.reference());
         body[REFERENCE..].copy_from_slice(&ballot.encode());
         Message::encode(TRANSITION_VOTE, &body, message)
+    }
+
+    /// Both halves (kind 6) of the certificate of the joint change from `prior` to `next`:
+    /// with each verified, `next` is this member's cohort from here. The adapter installs it
+    /// only over exactly `prior`, or over no cohort for a newcomer that voted in `next`.
+    pub(crate) fn recertified(&mut self, prior: &AuthorityRoster, next: AuthorityRoster, old: &[u8], new: &[u8]) -> bool {
+        let Some(draft) = RosterTransition::new(prior, &next) else { return false };
+        let reference = draft.reference();
+        let (Some((old, olds)), Some((new, news))) = (half(&reference, false, old), half(&reference, true, new)) else { return false };
+        let Some(joint) = draft.commit(&old[..olds], &new[..news]) else { return false };
+        if !self.voter.install_transition(joint) { return false; }
+        (self.cohort, self.asked) = (Some(next), None);
+        true
     }
 
     /// Both halves (kind 6) of the certificate of the change to `next`. With a majority of
@@ -258,6 +320,13 @@ impl Change {
     pub(crate) fn open(chair: &Elector) -> Option<Box<Self>> {
         let next = chair.without(&chair.identity().member)?;
         Some(Box::new(Self { next, old: Vec::new(), new: Vec::new() }))
+    }
+
+    /// The chair's certified electorate (its cohort) moves to `next`, the room's live
+    /// cohort, before a planned transfer (Ruling 737): the old half from the members of the
+    /// chair's cohort, the new half from `next`.
+    pub(crate) fn to(next: AuthorityRoster) -> Box<Self> {
+        Box::new(Self { next, old: Vec::new(), new: Vec::new() })
     }
 
     pub(crate) fn next(&self) -> &AuthorityRoster { &self.next }

@@ -811,7 +811,13 @@ impl Attempt {
             self.began = now;
             self.showing.set(Notice::Running, now);
         }
-        event(&format!("p2p handover begun={} members={}", u8::from(began), self.held.iter().flatten().count()));
+        // A declined attempt says why; a lost majority of the certified electorate is
+        // counted (Ruling 738 item 2).
+        let declined = match self.hub.declined() {
+            (Some(reason), lost) if !began => format!(" declined={reason} majority_lost={lost}"),
+            _ => String::new(),
+        };
+        event(&format!("p2p handover begun={} members={}{declined}", u8::from(began), self.held.iter().flatten().count()));
         began
     }
 
