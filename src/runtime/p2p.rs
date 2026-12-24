@@ -701,6 +701,10 @@ impl Attempt {
             if let Some(end) = state::ended(true, availability, occupied, progress.peer_record_seen, self.answered, self.worked) {
                 return Err(end);
             }
+            // As for a guest below; a room that has guests is past that question.
+            if !occupied && self.exhausted && state::unreachable(self.seeded, self.lan.is_some(), self.worked, progress.cache_bootstrap_active) {
+                return Err(End::DhtUnreachable);
+            }
             let phase = if occupied { State::Connected } else { State::of(true, &self.view) };
             P2P.progress(phase);
             if self.phase != Some(phase) {
