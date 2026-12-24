@@ -87,9 +87,7 @@ impl<J: Send + 'static, R: Send + 'static> Helper<J, R> {
         self.take()
     }
 
-    /// Hand over one job. False when one is still out or no helper could be started.
-    pub fn post(&mut self, job: J) -> bool {
-        if self.busy { return false; }
+    fn ensure_started(&mut self) -> bool {
         if self.shared.is_none() {
             let shared = Arc::new(Shared(Mutex::new(Slot::Empty), Condvar::new()));
             let (theirs, run) = (shared.clone(), self.run);
@@ -99,6 +97,12 @@ impl<J: Send + 'static, R: Send + 'static> Helper<J, R> {
             if builder.spawn(move || Self::serve(&theirs, run)).is_err() { return false; }
             self.shared = Some(shared);
         }
+        true
+    }
+
+    /// Hand over one job. False when one is still out or no helper could be started.
+    pub fn post(&mut self, job: J) -> bool {
+        if self.busy || !self.ensure_started() { return false; }
         let Some(shared) = &self.shared else { return false };
         *shared.0.lock().unwrap_or_else(PoisonError::into_inner) = Slot::Job(job);
         shared.1.notify_all();
@@ -134,6 +138,17 @@ pub struct Runner<R>(Helper<Boxed<R>, R>);
 
 impl<R: Send + 'static> Runner<R> {
     pub const fn new() -> Self { Self(Helper::new("ssc-helper", None, call::<R>)) }
+    /// Reserve the helper before taking work that cannot be returned on a spawn failure.
+    pub fn ready(&mut self, name: &'static str, stack: Option<usize>) -> bool {
+        if self.0.shared.is_none() { (self.0.name, self.0.stack) = (name, stack); }
+        !self.0.out() && self.0.ensure_started()
+    }
+
+    /// Poll once for abandoned work. A replacement must not allocate alongside it.
+    pub fn discard_finished(&mut self) -> bool {
+        !matches!(self.0.take(), Poll::Busy)
+    }
+
     /// False when a job is still out or no helper could be started; the job is dropped then.
     /// The name and stack size are those of the first job: the thread is started once.
     pub fn start(&mut self, name: &'static str, stack: Option<usize>, job: impl FnOnce() -> R + Send + 'static) -> bool {
@@ -186,6 +201,23 @@ mod tests {
             assert_eq!(answer(&mut helper), Some((n + 1, thread)));
         }
         assert!(matches!(helper.take(), Poll::Idle));
+    }
+
+    #[test]
+    fn a_new_owner_cannot_overlap_or_keep_the_abandoned_result() {
+        let mut runner = Runner::new();
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let theirs = gate.clone();
+        let arena = Arc::new(());
+        let probe = Arc::downgrade(&arena);
+        assert!(runner.ready("test-drain", None));
+        assert!(runner.start("test-drain", None, move || { theirs.wait(); arena }));
+        assert!(!runner.discard_finished());
+        assert!(!runner.ready("test-drain", None));
+        gate.wait();
+        while !runner.discard_finished() { std::thread::yield_now(); }
+        assert!(probe.upgrade().is_none());
+        assert!(runner.ready("test-drain", None));
     }
 
     #[test]

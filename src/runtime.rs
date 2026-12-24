@@ -521,7 +521,10 @@ fn routing_end(routing: &mut Routing, busy: bool) {
 // that its waiting room ends with that reason; a guest's is published here.
 #[inline(never)]
 fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>, nick: &str, bootstrap: &mut p2p::Resolver, routing: &mut Routing, keys: &mut p2p::Keys) -> Option<&'static str> {
-    let search = attempt.as_mut()?;
+    let Some(search) = attempt.as_mut() else {
+        if keys.is_some() { keys.discard_finished(); }
+        return None;
+    };
     // A host takes players only while a screen that shows its code is up.
     let code_screen = crate::p2p::admission::on_screen(dashboard::CODE_SCREEN.load(Relaxed), dashboard::tick());
     // Sample before the search turn and again before handing its socket to ENet.

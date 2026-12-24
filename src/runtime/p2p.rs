@@ -483,6 +483,9 @@ impl Attempt {
     /// `code_screen` says a screen that shows the room's code is up: only then does a host
     /// take players.
     pub(super) fn service(&mut self, resolver: &mut Resolver, routing: &mut Routing, keys: &mut Keys, code_screen: bool) -> Outcome {
+        // A visit can end while its helper owns the arena. Keep servicing
+        // cancellation, but never open a second arena beside the first.
+        if self.room.is_none() && !keys.discard_finished() { return Outcome::Running; }
         // The first lookup runs while the keys are derived.
         self.bootstrap(resolver);
         let now = now_ms();
@@ -564,8 +567,16 @@ impl Attempt {
             }
             return;
         }
-        if keys.is_some() { return; }
+        if keys.is_some() || now < self.retry_at { return; }
         let expired = room.availability(now) == Availability::Expired;
+        if expired && !self.reopen { return; }
+        // Taking a derivation marks it running in the adapter. Do that
+        // only after the long-lived helper exists and can accept it.
+        if !keys.ready(KEYS_THREAD, Some(KEYS_STACK)) {
+            self.retry_at = now + RESUME_RETRY_MS;
+            event("p2p keys helper not started");
+            return;
+        }
         let started = if std::mem::take(&mut self.reopen) && expired {
             match room.begin_reopen(utc, now, &mut fill) {
                 Ok(Some(reopen)) => Some(keys.start(KEYS_THREAD, Some(KEYS_STACK), move || Prepared::Reopened(reopen.run()))),
@@ -574,8 +585,7 @@ impl Attempt {
         } else if let Some(revision) = self.paused {
             self.returned.get_or_insert(now);
             // An expired room resumes only by a fresh invitation.
-            (!expired && now >= self.retry_at)
-                .then(|| keys.start(KEYS_THREAD, Some(KEYS_STACK), move || Prepared::Space(revision, Workspace::allocate())))
+            Some(keys.start(KEYS_THREAD, Some(KEYS_STACK), move || Prepared::Space(revision, Workspace::allocate())))
         } else {
             room.take_host_derivation().map(|derivation| keys.start(KEYS_THREAD, Some(KEYS_STACK), move || Prepared::Keys(derivation.run())))
         };
