@@ -761,6 +761,21 @@ mod tests {
         let second_proof = Held::proof(8, &two, &signed("Guest1"));
         assert_eq!(join(&mut server, &mut held, 1, Some(&second), "Guest1", &second_proof), Some(Ok([192, 168, 1, 3])));
         assert_eq!(server.occupancy().to_string(), "3/4");
+        let packet = server.roster_packet().unwrap();
+        let ip = server.members[1].ip;
+        let assignment = [2, ip[0], ip[1], ip[2], ip[3]];
+        use crate::model::{Membership, Reply};
+        let mut roster = server.occupancy();
+        for (one, two) in [(packet.data(), &assignment[..]), (&assignment[..], packet.data())] {
+            let mut waiting = Membership::new("Guest0".into());
+            assert_eq!(waiting.observe(one, &mut roster), Some(Reply::Other));
+            assert_eq!(waiting.observe(two, &mut roster), Some(Reply::Joined(ip.into())));
+        }
+        for name in ["Missing", "Guest1"] {
+            let mut waiting = Membership::new(name.into());
+            assert_eq!(waiting.observe(&assignment, &mut roster), Some(Reply::Other));
+            assert_ne!(waiting.observe(packet.data(), &mut roster), Some(Reply::Joined(ip.into())));
+        }
         assert_eq!((server.seat(PeerID(0)), server.seat(PeerID(1)), server.seat(PeerID(2))), (Some(7), Some(8), None));
         // A member that leaves frees its own seat only, and the admission is told once.
         assert_eq!(server.remove_peer(PeerID(0)), Some([192, 168, 1, 2]));
