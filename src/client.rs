@@ -50,11 +50,11 @@ impl ControlOrder {
     /// What a standby transport heard from a candidate that already took the room: its
     /// admission on channel 0 is held for the promotion, its member control for Joined.
     /// False, counted, for more than either holds.
-    fn stand(&mut self, channel: u8, packet: &[u8]) -> bool {
+    fn stand(&mut self, channel: u8, packet: &[u8], capacity: u8) -> bool {
         match channel {
             0 if self.standing.len() < STANDING_HELD && packet.len() <= model::CONTROL_PACKET_MAX => { self.standing.push(packet.into()); true }
             0 => { self.overflow += 1; self.standing = Vec::new(); false }
-            model::CONTROL_CHANNEL => self.hold(packet, model::RoomSeats::BY_CODE.get()),
+            model::CONTROL_CHANNEL => self.hold(packet, capacity),
             _ => { self.misplaced += 1; true }
         }
     }
@@ -255,7 +255,12 @@ impl<S: Socket> Client<S> {
     /// reads only what its room transport's gate left for it.
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub fn standby(sock: S, addr: S::Address) -> Result<Self,&'static str> {
-        Self::open(sock, addr, Join::Standby)
+        Self::standby_for(sock, addr, model::RoomSeats::BY_CODE)
+    }
+    pub(crate) fn standby_for(sock: S, addr: S::Address, seats: model::RoomSeats) -> Result<Self,&'static str> {
+        let mut client = Self::open(sock, addr, Join::Standby)?;
+        client.roster.capacity = u32::from(seats.get());
+        Ok(client)
     }
     /// A standby transport's pass (stage 3b): each frame its peer sent on the standby
     /// channel goes to `heard`. Connected, it is `Admitting` and never more; a disconnect
@@ -268,7 +273,7 @@ impl<S: Socket> Client<S> {
             match self.host.service() {
                 Ok(Some(Event::Connect {..})) if self.state==State::Connecting => self.state=State::Admitting,
                 Ok(Some(Event::Receive {channel_id,packet,..})) if self.state==State::Admitting && (channel_id!=STANDBY_CHANNEL || packet.data().first()==Some(&model::CONTROL_MESSAGE)) => {
-                    if !self.order.stand(channel_id, packet.data()) { self.state=State::End("control_gap"); break }
+                    if !self.order.stand(channel_id, packet.data(), self.roster.capacity as u8) { self.state=State::End("control_gap"); break }
                 }
                 Ok(Some(Event::Receive {channel_id:STANDBY_CHANNEL,packet,..})) if self.state==State::Admitting => heard(packet.data()),
                 Ok(Some(Event::Disconnect {..})) | Err(_) => { self.state=State::End("disconnected"); break }

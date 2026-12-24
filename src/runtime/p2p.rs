@@ -301,7 +301,8 @@ impl crate::client::Links for GuestLinks {
         if self.standby.is_some() { return; }
         let Some((candidate, peers)) = self.pairs.standing() else { return };
         let udp = super::Udp(self.socket.clone(), self.visit, None, None, Gate::Standby(queue.clone()), crate::p2p::gate::Budget::handed_off());
-        self.standby = StandbyHost::new(udp, candidate, peers);
+        let Some(seats) = crate::model::RoomSeats::new(self.pairs.capacity()) else { return };
+        self.standby = StandbyHost::new(udp, candidate, peers, seats);
         let made = if self.standby.is_some() { if candidate { "candidate" } else { "follower" } } else { "none" };
         event(&format!("p2p standby host role={made}"));
     }

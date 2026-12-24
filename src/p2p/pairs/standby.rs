@@ -24,17 +24,17 @@ pub(crate) enum StandbyHost<S: Socket<Address = SocketAddrV4>> {
 type Id = [u8; MEMBER_ID];
 
 impl<S: Socket<Address = SocketAddrV4>> StandbyHost<S> {
-    pub(crate) fn new(udp: S, candidate: bool, peers: Vec<(Id, SocketAddrV4)>) -> Option<Self> {
+    pub(crate) fn new(udp: S, candidate: bool, peers: Vec<(Id, SocketAddrV4)>, seats: crate::model::RoomSeats) -> Option<Self> {
         // A sender must map to exactly one leg, in both directions.
         if peers.is_empty() || peers.len() > crate::p2p::gate::MAX || peers.iter().enumerate().any(|(i,(id, addr))| {
             peers[..i].iter().any(|(other, endpoint)| other == id || endpoint == addr)
         }) { return None; }
         if candidate {
-            let server = crate::server::Server::standby(udp, peers.len()).ok()?;
+            let server = crate::server::Server::standby_for(udp, peers.len(), seats).ok()?;
             Some(Self::Candidate(Box::new(server), peers, VecDeque::new()))
         } else {
             let &[(to, route)] = &peers[..] else { return None };
-            let client = crate::client::Client::standby(udp, route).ok()?;
+            let client = crate::client::Client::standby_for(udp, route, seats).ok()?;
             Some(Self::Follower(Box::new(client), to))
         }
     }
@@ -166,8 +166,27 @@ pub(crate) mod tests {
         [0,1,2].map(|i| {
             let (own, queue) = routes[i].clone();
             let peers = if i == 2 { vec![(A,a),(B,b)] } else { vec![(C,c)] };
-            StandbyHost::new(Wire { own, queue, routes: routes.clone() }, i == 2, peers).unwrap()
+            StandbyHost::new(Wire { own, queue, routes: routes.clone() }, i == 2, peers, crate::model::RoomSeats::BY_CODE).unwrap()
         })
+    }
+
+    #[test]
+    fn both_transports_promote_in_a_room_larger_than_the_ssc_creator_default() {
+        let [a, c] = [1, 3].map(|port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        let [wa, wc]: [Wire; 2] = wires(&[(a, &[c]), (c, &[a])]).try_into().ok().unwrap();
+        let seats = crate::model::RoomSeats::MAX;
+        let mut candidate = StandbyHost::new(wc, true, vec![(A, a)], seats).unwrap();
+        let mut follower = StandbyHost::new(wa, false, vec![(C, c)], seats).unwrap();
+        for _ in 0..16 {
+            assert!(follower.heard().is_empty());
+            assert!(candidate.heard().is_empty());
+        }
+        let StandbyHost::Candidate(server, ..) = candidate else { panic!() };
+        let room = (*server).promoted(24872, "Taker", seats, [192, 168, 1, 3]).unwrap();
+        assert_eq!(room.seats(), seats);
+        let StandbyHost::Follower(mut client, _) = follower else { panic!() };
+        assert_eq!(client.roster.capacity, u32::from(seats.get()));
+        assert!(client.promote(c, "Guest0", Ipv4Addr::new(192, 168, 1, 2)));
     }
 
     fn drain(n: u8) -> Vec<u8> {

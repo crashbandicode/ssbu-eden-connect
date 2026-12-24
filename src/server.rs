@@ -326,8 +326,13 @@ impl<S: Socket> Server<S> {
     /// and channelled for the room by code it may be promoted to (`promoted`, Ruling 758).
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub fn standby(socket: S, followers: usize) -> Result<Self, &'static str> {
+        Self::standby_for(socket, followers, RoomSeats::BY_CODE)
+    }
+
+    // An Eden-created room can be larger than an SSC-created one. Size the
+    // existing transport for its grant before a single follower connects.
+    pub(crate) fn standby_for(socket: S, followers: usize, seats: RoomSeats) -> Result<Self, &'static str> {
         let start = Instant::now();
-        let seats = RoomSeats::BY_CODE;
         let room_peers = usize::from(seats.get()) - 1 + pending_limit(&Access::Granted(Vec::new()), seats);
         let host = Host::new(socket, HostSettings {
             peer_limit: followers.max(room_peers),
