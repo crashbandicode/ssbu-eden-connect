@@ -489,14 +489,14 @@ fn admission_closed(end: crate::p2p::state::End, members: usize) {
 }
 
 // A room by code ends: a search that still runs lets go of the socket before the room does,
-// and takes its routing snapshot (R645) before that.
+// and takes its routing snapshot before that.
 fn end_attempt(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Session>, routing: &mut Routing) {
     use crate::p2p::state::{End, P2P};
     if let Some(mut search) = attempt.take() { search.release(routing); P2P.ended(End::Cancelled); cancelled_line(); }
     else if session.as_mut().is_some_and(Session::by_code) { P2P.ended(End::None); }
 }
 
-// R645: when no search and no room runs any more, a waiting routing snapshot is written, at
+// When no search and no room runs any more, a waiting routing snapshot is written, at
 // most once a minute for the process. Worker only; its own frame.
 #[inline(never)]
 fn routing_end(routing: &mut Routing, busy: bool) {
@@ -789,13 +789,13 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     let options=BOOK.options(tag).unwrap_or(0);
                     if options as u16!=route.to.port() || options as u16==0{losses[1]+=1;rejects[2]+=1;return None;}
                     // A hosted room hands its own game only what its routing chose for it, and a
-                    // broadcast address reaches a seat without the flag too (coordinator Ruling 508).
+                    // broadcast address reaches a seat without the flag too.
                     let (mine,to)=(ADMISSION.assigned(),route.to.ip().octets());
                     let named=mine==Some(to) || hosting || to==[255;4] || mine.is_some_and(|ip|model::directed_broadcast(ip,to,private));
                     if (route.broadcast && options&crate::socket_book::BROADCAST==0)
                         || (!route.broadcast && !named){losses[1]+=1;rejects[3]+=1;return None;}
                     // A sender the game's network record does not list is admitted and counted, not
-                    // dropped: the room or relay delivered it (operator order 2026-12-20, Ruling 502).
+                    // dropped: the room or relay delivered it.
                     if !crate::datagram::active_node(&net,*route.from.ip()){crate::net_state::widened(crate::net_state::Wide::Node);}
                     let data=if private{frame}else{let Some(n)=crate::proxy::decode_frame(frame,&mut scratch) else{losses[1]+=1;rejects[4]+=1;return None;}; &scratch[..n]};
                     if ingress.deliver(incoming,tag.generation,route.from,data){
@@ -922,7 +922,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     _ => (),
                 }
             }
-            // The room's record on the card (coordinator Ruling 501): counts and classes only.
+            // The room's record on the card: counts and classes only.
             if matches!(prev,State::Joined(_)) || matches!(state,State::Joined(_)) {
                 let mut room=event_log::RoomCounts {
                     role:"relay", epoch,

@@ -1,8 +1,8 @@
 //! The eight-symbol room code as typed. It may not be logged or published. The room password
-//! the two verified peers share comes from the adapter's exporter (R636).
+//! the two verified peers share comes from the adapter's exporter.
 //!
 //! The alphabet, what typed input is accepted and how a code is shown are the adapter's
-//! (Ruling 675): this file only calls them, so SSC and Eden cannot differ. Besides
+//! own: this file only calls them, so SSC and Eden cannot differ. Besides
 //! `runtime/p2p.rs` it is the only place that touches the adapter's API.
 use eden_mainline_adapter::secure::RoomCode;
 

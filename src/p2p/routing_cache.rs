@@ -1,8 +1,8 @@
-//! The DHT routing contacts the room adapter exports (Ruling 645 part D): SSC only stores them.
+//! The DHT routing contacts the room adapter exports: SSC only stores them.
 //! One plugin-private file on the SD card, read once per room after it opens and replaced at
 //! most once a minute at a room's end, both on the plugin worker; never from a game hook.
 //!
-//! On by default (Ruling 655). A file `p2p-routing-off` beside it turns the store off: the
+//! On by default. A file `p2p-routing-off` beside it turns the store off: the
 //! adapter is not called and nothing is read or written. An empty file `p2p-cold` wins over
 //! both and keeps every room cold: no read, no import, no export, no write, and a snapshot an
 //! earlier room left waiting is dropped.
@@ -18,7 +18,7 @@ use std::{
 };
 use crate::https::store::{remove, reserve, sync_directory};
 
-/// The adapter's own R645 items (the host tests link the same vendored crate).
+/// The adapter's own routing-cache items (the host tests link the same vendored crate).
 pub(crate) use eden_mainline_adapter::secure::{RoutingStart, ROUTING_CACHE_MAX};
 
 /// The seam to the adapter: exactly its two calls. `runtime::p2p` forwards them to
@@ -41,7 +41,7 @@ pub(crate) const COLD_FLAG: &str = "p2p-cold";
 pub(crate) const WRITE_GAP_MS: u64 = 60_000;
 /// Handed over in place of a file that was there and is no blob (zero-length or oversized), so
 /// the adapter can tell it from no file (an empty slice) and answer with a valid export that
-/// replaces it (Ruling 664). Its content is never read from the card.
+/// replaces it. Its content is never read from the card.
 const REJECTED: [u8; 1] = [0];
 
 /// What a read, an export or a write came to, for one log line without contents.
@@ -335,7 +335,7 @@ mod tests {
         fs::create_dir(root.join(LIVE)).unwrap();
         assert_eq!(load(&root), (Vec::new(), Class::Error), "unreadable");
         // A file that cannot be read may still be good: the room starts without it and neither
-        // exports nor writes (Ruling 664).
+        // exports nor writes.
         let mut routing = Routing::default();
         let mut fake = Fake { table: Some(b"table".to_vec()), ..Fake::default() };
         let (mut cache, read) = routing.start(&root, &mut fake, 0);

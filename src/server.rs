@@ -422,7 +422,7 @@ impl<S: Socket> Server<S> {
         }
         // A sender without the broadcast option still reaches every member when it names a
         // broadcast address: Eden flags a broadcast only for such a socket, a console's
-        // radio delivers it either way (coordinator Ruling 508).
+        // radio delivers it either way.
         let all = match destination {
             Destination::Flagged => true,
             Destination::SubnetBroadcast => { self.delivery.subnet_broadcast += 1; true }
@@ -431,7 +431,7 @@ impl<S: Socket> Server<S> {
         };
         // An address no member holds: a guest's datagram goes to the host's game only, so
         // no other guest gets a copy it was not sent; the host's own goes nowhere. Counted
-        // and logged, never a failure (operator order 2026-12-20: admit and log).
+        // and logged, never a failure: a room admits such a member and records it.
         let unknown = destination == Destination::Other;
         let mut local = unknown && source.is_some();
         if unknown { self.delivery.unknown_dst += 1; }

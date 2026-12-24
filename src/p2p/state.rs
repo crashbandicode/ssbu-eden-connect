@@ -1,9 +1,9 @@
 //! Read-only `ssc.p2p/3` state for the optional ssbu-hw-bridge registry: where a room by code
 //! stands. Classes, counts and times only. Never the code, an address, a port, an id, a nonce
-//! or the password: a lane that needs the code reads it from the screen, as a person does.
+//! or the password: a test that needs the code reads it from the screen, as a person does.
 //! The room worker does relaxed atomic stores; the same worker builds and publishes the block.
-//! Also the SSC side of the adapter's room (R635): the host line for each code snapshot, the
-//! phase and the Ruling 636 timing marks, all without the adapter's types so the host tests
+//! Also the SSC side of the adapter's room: the host line for each code snapshot, the
+//! phase and the timing marks, all without the adapter's types so the host tests
 //! reach them.
 use core::{
     fmt::Write,
@@ -52,9 +52,9 @@ pub enum Room { Open, Full, Expired, Closed }
 /// Why a room that is no longer open ended, or None while it runs. A Full host room with its
 /// final reply still owed keeps running. A guest's room closes when its join window ends: no
 /// record of the host under the typed code means a wrong or old code, but only when the DHT
-/// demonstrably worked (`worked`: a token, an acknowledgement or a peer record was seen, R662).
+/// demonstrably worked (`worked`: a token, an acknowledgement or a peer record was seen).
 /// A window that closes without any of them never reached the DHT. A peer record alone is a
-/// hint anyone can leave on the public DHT (R680): only a host that answered the guest's Hello
+/// hint anyone can leave on the public DHT: only a host that answered the guest's Hello
 /// with its Challenge (`answered`) is the other player, and only then is the missing rest a
 /// missing path. A hint nobody stood behind ends as unverified.
 pub fn ended(host: bool, room: Room, final_send_pending: bool, peer_seen: bool, answered: bool, worked: bool) -> Option<End> {
@@ -71,9 +71,9 @@ pub fn ended(host: bool, room: Room, final_send_pending: bool, peer_seen: bool, 
 }
 
 /// Every seed name is resolved: with no seed taken, no qualified LAN and nothing yet that
-/// shows the DHT worked (a token, an acknowledgement or a peer record, sticky for the attempt,
-/// R662), there is no route at all, unless the adapter still works from cached contacts
-/// (`Progress::cache_bootstrap_active` from the current tick, R645).
+/// shows the DHT worked (a token, an acknowledgement or a peer record, sticky for the attempt),
+/// there is no route at all, unless the adapter still works from cached contacts
+/// (`Progress::cache_bootstrap_active` from the current tick).
 pub fn unreachable(seeded: bool, lan: bool, worked: bool, cache_active: bool) -> bool {
     !seeded && !lan && !worked && !cache_active
 }
@@ -116,18 +116,18 @@ impl State {
     }
 }
 
-/// One step of the adapter's mark queue (R636 `secure::mark`), in SSC's terms: the worker maps
+/// One step of the adapter's mark queue (`secure::mark`), in SSC's terms: the worker maps
 /// the adapter's own constants onto these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Overflow, Derive, Published, Ready, PeerSeen, PunchSent, PunchReceived, Confirmed,
     NextPrepared, NextAck, NextReady, Refreshing,
-    /// R641: the main record's token, announce and ack, then the Ready and Hello exchange.
+    /// The main record's token, announce and ack, then the Ready and Hello exchange.
     MainToken, MainAnnounce, MainAck, ReadySent, ReadyReceived, HelloSent, HelloDirect, HelloAfterReady,
     ChallengeSent, ChallengeReceived, HelloRetryAdvanced,
-    /// R645: what became of the Hello that was brought forward: sent, put off, or failed.
+    /// What became of the Hello that was brought forward: sent, put off, or failed.
     HelloRetrySent, HelloRetryDeferred, HelloRetryFailed,
-    /// R648: the guest's own Hello to the LAN: sent, failed to send, or answered by a Challenge.
+    /// The guest's own Hello to the LAN: sent, failed to send, or answered by a Challenge.
     LanSolicitSent, LanSolicitFailed, LanSolicitChallenge,
     /// A step this build does not know.
     Other,
@@ -171,7 +171,7 @@ impl Step {
     }
 }
 
-/// Ruling 636 for one attempt: the adapter's marks as milliseconds since SSC accepted Create or
+/// The timing of one attempt: the adapter's marks as milliseconds since SSC accepted Create or
 /// Join, and SSC's own mark of a code reaching the host's screen. Only a step name and a time
 /// leave this.
 #[derive(Default)]
@@ -452,7 +452,7 @@ mod tests {
         let code = *b"00012345";
         assert!(Shown::of(Display::Current(code, 30)) == Shown::Code(code, true, Some(30)));
         assert!(Shown::of(Display::Current(code, 1)) == Shown::Code(code, true, Some(1)));
-        assert!(Shown::of(Display::Current(code, 300)) == Shown::Code(code, true, Some(300)), "R663: a five-minute code keeps its seconds");
+        assert!(Shown::of(Display::Current(code, 300)) == Shown::Code(code, true, Some(300)), "a five-minute code keeps its seconds");
         assert!(Shown::of(Display::Current(code, 70_000)) == Shown::Code(code, true, Some(u16::MAX)), "capped, not wrapped");
         assert!(Shown::of(Display::Refreshing) == Shown::Refreshing);
         assert!(Shown::of(Display::Inactive) == Shown::Refreshing, "no room: no digits");
@@ -491,14 +491,14 @@ mod tests {
             assert_eq!(ended(true, Closed, false, false, false, worked), Some(End::NoDirectPath));
         }
         assert_eq!(ended(false, Closed, false, false, false, true), Some(End::NoRoom), "wrong or old code: the DHT answered and holds no record under it");
-        assert_eq!(ended(false, Closed, false, false, false, false), Some(End::DhtUnreachable), "R662: nothing ever answered");
+        assert_eq!(ended(false, Closed, false, false, false, false), Some(End::DhtUnreachable), "nothing ever answered");
     }
 
     #[test]
     fn a_guest_that_saw_only_an_unverified_record_is_not_told_about_another_player() {
         use Room::*;
         for worked in [true, false] {
-            // R680: a record under the code and no Challenge from a host. Seen with a wrong code.
+            // A record under the code and no Challenge from a host. Seen with a wrong code.
             assert_eq!(ended(false, Closed, false, true, false, worked), Some(End::Unverified));
             // The host answered the Hello and the exchange still did not finish: a path is missing.
             assert_eq!(ended(false, Closed, false, true, true, worked), Some(End::NoDirectPath));
@@ -521,7 +521,7 @@ mod tests {
     #[test]
     fn zero_dns_answers_keep_an_attempt_while_cached_contacts_are_active_and_end_it_as_before_without_them() {
         // Off, cold, empty and invalid caches all leave the adapter's flag false: the end is
-        // the pre-R645 rule exactly, for every combination.
+        // the rule without cached contacts exactly, for every combination.
         for bits in 0..8u8 {
             let (seeded, lan, acknowledged) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
             assert_eq!(unreachable(seeded, lan, acknowledged, false), !seeded && !lan && !acknowledged);
@@ -550,7 +550,7 @@ mod tests {
         assert_eq!(marks.at(750), 790, "the first ACK follows derivation on the same clock");
         assert_eq!(marks.line(Published, 750).as_deref(), Some("p2p published ms=790"));
         assert_eq!(Marks::since(5_000, 4_000).line(Derive, 7).as_deref(), Some("p2p derive ms=7"), "never before acceptance");
-        // R641 steps 12 to 22, each by its own name on the same clock.
+        // The record and handshake steps, each by its own name on the same clock.
         let later = [MainToken, MainAnnounce, MainAck, ReadySent, ReadyReceived, HelloSent, HelloDirect, HelloAfterReady, ChallengeSent, ChallengeReceived, HelloRetryAdvanced,
             HelloRetrySent, HelloRetryDeferred, HelloRetryFailed, LanSolicitSent, LanSolicitFailed, LanSolicitChallenge];
         let names: Vec<_> = later.iter().map(|step| Marks::since(0, 0).line(*step, 5).unwrap()).collect();
@@ -699,7 +699,7 @@ mod tests {
         assert!(not_found.len() < 96);
         assert_eq!(shown(End::CodeExpired.token()), "Room expired");
         assert_eq!(shown(End::NoDirectPath.token()), "No direct path to a player");
-        // R680, R681: a record without an answer is a wrong code or two networks that pass nothing; the line is true for both.
+        // A record without an answer is a wrong code or two networks that pass nothing; the line is true for both.
         let unverified = shown(End::Unverified.token());
         assert_eq!(unverified, "Could not connect. Check code, version and network.");
         assert!(unverified.len() < 96);

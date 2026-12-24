@@ -88,7 +88,7 @@ fn text(value: Status) -> String {
             "p2p_stopped" => "Room by code stopped",
             // The host answered and the exchange still did not finish.
             "p2p_no_direct_path" => "No direct path to a player",
-            // R680, R681: a record under the code and no answer from a host: a wrong code, or a right one between networks that pass nothing.
+            // A record under the code and no answer from a host: a wrong code, or a right one between networks that pass nothing.
             "p2p_unverified" => "Could not connect. Check code, version and network.",
             "p2p_dht_unreachable" => "Could not reach the DHT",
             "p2p_cancelled" => "Cancelled",

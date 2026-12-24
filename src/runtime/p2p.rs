@@ -1,4 +1,4 @@
-//! A room by code on the room worker: the adapter's SecureRendezvous (R636: DHT discovery, EDP3,
+//! A room by code on the room worker: the adapter's SecureRendezvous (DHT discovery, EDP3,
 //! its revision set by the adapter, SPAKE2 with mutual confirmation, the rotating code, its mark queue and room
 //! password exporter) on the room socket it shares with the room transport afterwards. This
 //! file and `p2p/code.rs` (the code's text rules) are SSC's only contact with the adapter's API. Reached only inside a Local Wireless visit
@@ -196,7 +196,7 @@ impl Utc {
 
 fn entropy(out: &mut [u8]) -> io::Result<()> { crate::entropy::fill(out) }
 
-// R645: the adapter's own routing calls (candidate ca04d48), behind the seam the host tests fake.
+// The adapter's own routing calls, behind the seam the host tests fake.
 impl RoutingAdapter for SecureRendezvous {
     fn routing_start(&mut self, flags: RoutingStart, cache: &[u8], utc_seconds: u64) -> io::Result<()> {
         SecureRendezvous::routing_start(self, flags, cache, utc_seconds)
@@ -206,7 +206,7 @@ impl RoutingAdapter for SecureRendezvous {
     }
 }
 
-/// R645: the attempt's one routing snapshot, just before the adapter lets go of its table.
+/// The attempt's one routing snapshot, just before the adapter lets go of its table.
 /// Worker only; the log line carries a class and a length.
 #[inline(never)]
 fn snapshot(routing: &mut Routing, cache: &mut Cache, room: &mut SecureRendezvous, utc: Option<u64>) {
@@ -249,12 +249,12 @@ pub(super) struct Attempt {
     screen: Shown,
     phase: Option<State>,
     marks: Marks,
-    /// R645: this attempt's use of the routing cache, decided after the room opens.
+    /// This attempt's use of the routing cache, decided after the room opens.
     cache: Cache,
-    /// R662: the DHT demonstrably worked for this attempt (a token, an acknowledgement or a
+    /// The DHT demonstrably worked for this attempt (a token, an acknowledgement or a
     /// peer record was seen). Sticky.
     worked: bool,
-    /// R680: a host answered this guest's Hello with its Challenge. Sticky.
+    /// A host answered this guest's Hello with its Challenge. Sticky.
     answered: bool,
 }
 
@@ -349,7 +349,7 @@ impl Attempt {
         self.next_seed += 1;
     }
 
-    /// R645: once, after the room is open and before its first tick, on this worker: the flags,
+    /// Once, after the room is open and before its first tick, on this worker: the flags,
     /// unless opted out the stored contacts, handed to the adapter. Never waits on a name
     /// lookup: the resolver's answers are only polled in `bootstrap`, and this reads a local
     /// file of at most 2 KiB and makes one call that borrows the bytes.
@@ -361,7 +361,7 @@ impl Attempt {
         if let Some(line) = line { event(&line.to_string()); }
     }
 
-    /// R645: a search that ends from outside (cancel, Leave, the visit ending) takes its routing
+    /// A search that ends from outside (cancel, Leave, the visit ending) takes its routing
     /// snapshot before the room is dropped.
     #[inline(never)]
     pub(super) fn release(&mut self, routing: &mut Routing) {
@@ -403,13 +403,13 @@ impl Attempt {
         }
     }
 
-    /// The one place adapter progress becomes `p2p <step> ms=` lines (Ruling 636): the
+    /// The one place adapter progress becomes `p2p <step> ms=` lines: the
     /// adapter's mark queue drained to empty, as milliseconds since SSC accepted Create or Join
     /// and the step name only. Called after the room is built and after every tick, the
     /// terminal one included, before the room is dropped.
     fn marks(room: &mut SecureRendezvous, marks: &mut Marks, worked: &mut bool, answered: &mut bool) {
         while let Some(record) = room.next_mark() {
-            // R662: any of these shows the DHT answered this attempt.
+            // Any of these shows the DHT answered this attempt.
             *worked |= matches!(record.step, mark::MAIN_TOKEN | mark::MAIN_ACK | mark::PEER_SEEN);
             *answered |= matches!(record.step, mark::CHALLENGE_RECEIVED | mark::LAN_SOLICIT_CHALLENGE);
             let step = match record.step {
@@ -460,8 +460,8 @@ impl Attempt {
         Self::marks(room, &mut self.marks, &mut self.worked, &mut self.answered);
         let progress = room.progress();
         self.worked |= progress.first_ack_ms.is_some() || progress.peer_record_seen;
-        // R641: a handoff that became ready on a tick that also ended the room wins over the
-        // end, so it is taken before the tick's own status is looked at. R645: the routing
+        // A handoff that became ready on a tick that also ended the room wins over the
+        // end, so it is taken before the tick's own status is looked at. The routing
         // snapshot comes first, while the adapter still owns its table.
         if progress.handoff_ready { snapshot(routing, &mut self.cache, room, Some(utc)); }
         let handoff = room.take_handoff();
@@ -508,8 +508,8 @@ impl Attempt {
             return Err(end);
         }
         // The last empty DNS result can coincide with a reply. Let this tick take its
-        // handoff first, then use what the DHT showed and the cache activity together (R645,
-        // R662: a token or a peer record counts like an ACK, for the rest of the attempt).
+        // handoff first, then use what the DHT showed and the cache activity together (a token
+        // or a peer record counts like an ACK, for the rest of the attempt).
         if self.exhausted && state::unreachable(self.seeded, self.lan.is_some(),
             self.worked, progress.cache_bootstrap_active) {
             return Err(End::DhtUnreachable);

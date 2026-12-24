@@ -5,7 +5,7 @@ pub const SUBNET_MASK: u32 = 0xffff_ff00;
 pub fn fake_ip(ip: [u8;4]) -> bool {
     matches!(ip, [192,168,1..=254,1..=254])
 }
-/// An Eden room may assign any address (operator order 2026-12-20, coordinator Ruling 502).
+/// An Eden room may assign any address.
 /// The console's LAN sits on the address's /24 (`SUBNET_MASK`, `directed_broadcast`), so only
 /// that /24's network and broadcast octets, 0.0.0.0/8, loopback and multicast cannot be a host.
 fn usable_assignment(ip: [u8;4]) -> bool {
@@ -147,7 +147,7 @@ pub fn reply(packet: &[u8]) -> Option<Reply> {
 #[cfg(test)]
 mod tests {
     #[test]
-    // The SD event sink came back by operator Ruling 167 (runtime/event_log.rs): event lines
+    // The SD event sink (runtime/event_log.rs) carries event lines
     // only, written by SSC's own threads. No file is ever read as a command.
     fn card_runtime_has_no_file_command() {
         let runtime = include_str!("runtime.rs");
@@ -180,7 +180,7 @@ mod tests {
         assert!(consume(&p, |_| assert!(!p.exists())).unwrap()); assert!(!consume(&p, |_| panic!()).unwrap());
     }
     #[test] fn any_host_address_is_assigned_on_its_own_subnet() {
-        // Ruling 502: an Eden room may assign outside 192.168/16.
+        // An Eden room may assign outside 192.168/16.
         for ip in [[10,0,1,1],[192,168,0,1],[192,168,255,1],[203,0,113,7],[10,13,0,5]] {
             let mut p=vec![2];p.extend(ip);assert_eq!(reply(&p),Some(Reply::Joined(ip.into())));
         }
