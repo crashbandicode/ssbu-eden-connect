@@ -579,7 +579,7 @@ const KEYS_STACK: usize = 128 * 1024;
 /// How long a resume that found no memory waits before it asks again.
 const RESUME_RETRY_MS: u64 = 1_000;
 
-pub(super) enum Outcome { Running, Connected(Box<Connected>), Failed(End) }
+pub(super) enum Outcome { Reporting, Running, Connected(Box<Connected>), Failed(End) }
 
 /// The old transport is the only socket reader until it drains. Keep the
 /// worker free for native requests, scene changes and the normal close path.
@@ -1103,14 +1103,13 @@ impl Attempt {
         // A visit can end while its helper owns the arena. Keep servicing
         // cancellation, but never open a second arena beside the first.
         if self.room.is_none() && !keys.discard_finished() { return Outcome::Running; }
-        // The first lookup runs while the keys are derived.
-        // The creator paused before sealing. A successor therefore inherits an
-        // expired invitation even while its room is live. Never restart admission
-        // or feed a dormant invitation into the ordinary empty-room expiry path.
-        if self.hub.restored() {
+        // Activation precedes report(). The old client remains the sole reader
+        // through the pass that drains it or reaches the one-second deadline.
+        // Leave the new gate closed until its own fresh read budget next pass.
+        if self.hub.hold_socket(self.parting.is_some()) {
             self.drain_report();
             P2P.occupied();
-            return Outcome::Running;
+            return Outcome::Reporting;
         }
         if !self.host || (code_screen && !self.frozen()) { self.bootstrap(resolver); }
         let now = now_ms();

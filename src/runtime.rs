@@ -866,6 +866,7 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
         return None;
     };
     match outcome {
+        p2p::Outcome::Reporting => None,
         p2p::Outcome::Running => {
             if let Some(Session::Host(server, _)) = session { follow_seats(search, server); }
             None
@@ -1208,12 +1209,18 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     if crate::closing::guest_visit_ended(ending, permitted, CONTROL_FAILED.load(Relaxed)) { continue; }
                 }
                 Session::Host(server,_)=>if let Err(error) = {
-                    // The seats of a room by code are its search's; any other room has none.
-                    let mut none = ();
-                    let seats: &mut dyn crate::server::Seats<SocketAddrV4> = match attempt.as_deref_mut() { Some(search) => search, None => &mut none };
-                    let served = server.tick(normal_io, receive, game::lost, seats);
-                    if let Some(search) = attempt.as_deref_mut() { room_turn(search, server); }
-                    served
+                    // No challenges to followers while the old report owns the
+                    // socket. Their replies would reach the old client and be lost.
+                    if matches!(server.socket_mut().4, p2p::Gate::Rendezvous) {
+                        Ok(())
+                    } else {
+                        // The seats of a room by code are its search's; any other room has none.
+                        let mut none = ();
+                        let seats: &mut dyn crate::server::Seats<SocketAddrV4> = match attempt.as_deref_mut() { Some(search) => search, None => &mut none };
+                        let served = server.tick(normal_io, receive, game::lost, seats);
+                        if let Some(search) = attempt.as_deref_mut() { room_turn(search, server); }
+                        served
+                    }
                 } {
                     let permitted = local_scene::MODE.permits(Some(server.socket_mut().1));
                     if crate::closing::host_visit_ended(&error, permitted, CONTROL_FAILED.load(Relaxed)) {

@@ -283,6 +283,12 @@ impl Hub {
     /// The adapter activated the planned transfer this host took the room by.
     pub(crate) fn activated(&mut self) { self.activated = true; }
 
+    /// The room can already be activated while the old client still owns the
+    /// shared socket for its final report. Do not give both a read turn.
+    pub(crate) fn hold_socket(&self, reporting: bool) -> bool {
+        reporting || self.restored()
+    }
+
     /// The member whose seat came with the room, away or back, and the room address it
     /// keeps. None for a seat that a
     /// player holds by the code.
@@ -3421,8 +3427,13 @@ mod tests {
         }
         assert_eq!(hub.absent(now + HAND_OVER_MS + 1), None);
         // Activated for the planned transfer: the room is the successor's own from here.
+        assert!(hub.hold_socket(false));
         hub.activated();
         assert!(!hub.restored());
+        // Activation precedes the report in Attempt::taken. The old client
+        // must still get polled, even on its last (ACK or timeout) pass.
+        assert!(hub.hold_socket(true));
+        assert!(!hub.hold_socket(false));
     }
 
     #[test]
