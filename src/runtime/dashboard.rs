@@ -510,6 +510,11 @@ pub(super) static CODE_SCREEN: std::sync::atomic::AtomicU64 = std::sync::atomic:
 
 fn stamp_code_screen() { CODE_SCREEN.store(tick(), std::sync::atomic::Ordering::Relaxed); }
 
+/// The coordinator's permit to admit (`p2p::admission::Permit`): the last positive
+/// observation of a safe waiting room or a stable Rooms List in this visit, zero after an
+/// unsafe one. Unlike `CODE_SCREEN` it does not depend on a status line being printed.
+pub(super) static WAITING: crate::p2p::admission::Observation = crate::p2p::admission::Observation::new();
+
 // Same phase stack as the native bridge's room_list observer. The rooms list
 // uses phase 2, while Create a Room has phase 3 on this same layout.
 unsafe fn stable_phase(ctx:usize,depth:usize,stack:usize,current:usize,expected:u32)->bool {
@@ -598,7 +603,7 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
         if let Some(nav)=snapshot.filter(|nav|nav.visible){draw((*layout).root_pane,&nav);}
         return;
     }
-    if super::local_scene::MODE.visit().is_none(){return;}
+    let Some(visit)=super::local_scene::MODE.visit() else{return;};
     let safe=match name {
         b"local_top"=>true,
         b"info_waiting"=>{
@@ -608,6 +613,13 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
         }
         _=>return,
     };
+    // The permit to admit: positive only for the safe waiting room and for the Rooms List in
+    // its stable phase (its phase hook found it stable within `FRESH`), whatever the
+    // status line holds; any other draw of either takes it away at once.
+    let now=tick();
+    let list=list_tick();
+    let positive=if name==b"local_top" {list!=0 && now>=list && now-list<=crate::p2p::admission::FRESH} else {safe};
+    if positive {WAITING.seen(visit.get(),now);} else {WAITING.revoked();}
     // The native waiting room: the creator's hold of the control that hands a room by code
     // over. The pad's state and atomics only; the room worker decides what a hold means.
     if name==b"info_waiting" {

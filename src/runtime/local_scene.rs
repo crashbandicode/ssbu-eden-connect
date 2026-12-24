@@ -72,6 +72,8 @@ unsafe extern "C" fn exit(scene: usize) {
         RELEASE_TICK.store(unsafe { skyline::nn::os::GetSystemTick() } as u64,Release);
         EXITING.store(visit.map_or(0,NonZeroU64::get),Release);
         if visit.is_some() { OFFICIAL_DEPARTURE.parent_exit(u64::from(super::ADMISSION.epoch())); }
+        // Leaving Local Wireless ends the coordinator's permit to admit before the visit does.
+        super::dashboard::WAITING.revoked();
         MODE.exit();
         super::game::release_scene();
     }

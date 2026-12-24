@@ -543,6 +543,13 @@ pub(super) struct Attempt {
     began: u64,
     /// The creator left its native room and its leaving waits on the hand-over.
     exit: bool,
+    /// The coordinator's permit to admit, from the frame hook's positive observations.
+    permit: crate::p2p::admission::Permit,
+    /// What the adapter was last told of that permit (its own starting value is true).
+    eligible: bool,
+    /// A guest held a seat in this room at some point: when it empties after its code
+    /// expired, the room stays and reopens on its next waiting edge instead of ending.
+    hosted: bool,
 }
 
 /// The LAN the room socket may broadcast on.
@@ -587,6 +594,7 @@ impl Attempt {
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
             ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
             own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false,
+            permit: Default::default(), eligible: true, hosted: false,
         }))
     }
 
@@ -627,6 +635,7 @@ impl Attempt {
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub, stopped: false, leaving: None,
             own, capacity, showing, began: 0, exit: false,
+            permit: Default::default(), eligible: true, hosted: true,
         }))
     }
 
@@ -733,7 +742,11 @@ impl Attempt {
         let Some(room) = self.room.as_mut() else { return false };
         let began = self.hub.hand_over(room.roster_generation(), now, &mut |bytes| entropy(bytes).is_ok(), send);
         if began {
-            // No new player from here, and none whose join is under way.
+            // No new player from here, and none whose join is under way. The freeze takes the
+            // permit too: no observation from before it grants again.
+            self.permit.revoke(super::dashboard::tick());
+            room.set_waiting_eligible(false, now);
+            self.eligible = false;
             if self.paused.is_none() { self.paused = room.pause_admission(now); }
             if let Some(ingress) = &self.ingress { ingress.clear(); }
             self.leaving = Some(Handover::Running);
@@ -829,6 +842,28 @@ impl Attempt {
             event(&format!("p2p handover state={state}{stood} ms={}", now.saturating_sub(self.accepted)));
         }
         Some(at)
+    }
+
+    /// The coordinator's permit to admit, sampled now and given to the adapter whenever it
+    /// changes: before each tick, when a helper job is taken and at each attach dispatch.
+    /// Only the frame hook's positive observation of this visit's safe waiting room or stable
+    /// Rooms List grants it (`p2p::admission`); a room that is handed over, taken over or
+    /// stopped has none. Existing members' traffic never depends on it.
+    #[inline(never)]
+    fn may_admit(&mut self) -> bool {
+        let Some(room) = self.room.as_mut().filter(|_| self.host) else { return false };
+        let observed = self.permit.sample(super::dashboard::WAITING.read(), self.visit.get(), super::dashboard::tick());
+        let wanted = observed && self.leaving.is_none() && !self.hub.restored() && !self.stopped;
+        if wanted == self.eligible { return wanted; }
+        let now = now_ms();
+        let eligible = room.set_waiting_eligible(wanted, now) && wanted;
+        if eligible == self.eligible { return eligible; }
+        self.eligible = eligible;
+        // The adapter's revocation moved its admission revision. A pause in force must hold the
+        // current one, or the workspace prepared for its resume could never match it.
+        if !eligible && self.paused.is_some() { self.paused = room.pause_admission(now); }
+        event(&format!("p2p admission eligible={}", u8::from(eligible)));
+        eligible
     }
 
     pub(super) fn reopen(&mut self) {
@@ -952,11 +987,13 @@ impl Attempt {
                 if self.lan.is_some() { "on" } else { "off" }, self.port, opened.saturating_sub(now)));
             if let Some(room) = self.room.as_mut() { Self::marks(room, &mut self.marks, &mut self.worked, &mut self.answered); }
             self.start_routing(routing, opened);
-            if self.host { self.screen_gate(code_screen, opened); }
+            if self.host { self.screen_gate(code_screen, opened); self.may_admit(); }
             return Outcome::Running;
         }
         let Some(utc) = self.utc.at(now) else { return self.failed(End::Stopped, now, routing) };
         if self.host && self.leaving.is_none() { self.screen_gate(code_screen, now); }
+        // Before the tick dispatches anything: publication, handshakes and grants.
+        if self.host { self.may_admit(); }
         match self.tick(utc, now, routing) {
             Ok(Some(done)) => Outcome::Connected(done),
             Ok(None) => {
@@ -991,6 +1028,9 @@ impl Attempt {
     /// this worker starts the job and takes its answer on a later pass.
     #[inline(never)]
     fn admission(&mut self, keys: &mut Keys, code_screen: bool, utc: u64, now: u64) {
+        // Sampled again here, where a helper's answer is taken and a new job may start: the
+        // permit at the start of this pass decides neither.
+        let permitted = self.may_admit();
         let Some(room) = self.room.as_mut() else { return };
         let mut fill = entropy;
         if keys.is_finished() {
@@ -1001,7 +1041,7 @@ impl Attempt {
                     Some(Prepared::Keys(derived)) => if room.complete_host_derivation(derived).is_err() { event("p2p keys error"); },
                     // Only the pause this workspace was prepared for takes it, and only while
                     // a code screen is still up. Otherwise it is dropped here.
-                    Some(Prepared::Space(revision, Ok(space))) => if self.paused == Some(revision) && code_screen {
+                    Some(Prepared::Space(revision, Ok(space))) => if self.paused == Some(revision) && code_screen && permitted {
                         if room.resume_admission(revision, space, now) {
                             self.paused = None;
                             event(&format!("p2p admission resumed ms={}", now.saturating_sub(self.returned.take().unwrap_or(now))));
@@ -1024,9 +1064,14 @@ impl Attempt {
                 }
             }
         }
-        if !code_screen { return; }
+        // The code screen keeps the workspace; only the permit starts work that admits.
+        if !code_screen || !permitted { return; }
         if keys.is_some() || now < self.retry_at { return; }
         let expired = room.availability(now) == Availability::Expired;
+        // A vacancy, a waiting entry or an activation after the code expired asks the adapter
+        // for a fresh code by itself (coalesced there); Create asks for one too.
+        let automatic = expired && !self.reopen && room.automatic_reopen_due(now);
+        if automatic { self.reopen = true; event("p2p admission reopen trigger=automatic"); }
         if expired && !self.reopen { return; }
         // Taking a derivation marks it running in the adapter. Do that
         // only after the long-lived helper exists and can accept it.
@@ -1157,7 +1202,11 @@ impl Attempt {
                 if slot.is_some_and(|(seat, _)| !room.seat_live(seat, now)) { *slot = None; }
             }
             let occupied = self.held.iter().any(Option::is_some);
-            let closed = occupied && matches!(availability, state::Room::Expired | state::Room::Closed);
+            self.hosted |= occupied;
+            // A room that had a guest does not end when it empties after its code expired: it
+            // goes on without a code and the adapter reopens it on its next waiting edge.
+            let kept = occupied || (self.hosted && availability == state::Room::Expired);
+            let closed = kept && matches!(availability, state::Room::Expired | state::Room::Closed);
             if closed && !self.closed {
                 let end = if availability == state::Room::Expired { End::CodeExpired } else { End::NoDirectPath };
                 event(&format!("p2p admission closed cause={} members={}", end.token(), room.occupancy(now).map_or(1, |seats| seats.members)));
@@ -1166,11 +1215,11 @@ impl Attempt {
             self.screen = Shown::of(self.view.display);
             // The Bridge reads a code as present only while the status line shows one.
             P2P.shown(if closed || self.paused.is_some() || self.hub.restored() { Shown::Refreshing } else { self.screen });
-            if let Some(end) = state::ended(true, availability, occupied, progress.peer_record_seen, self.answered, self.worked) {
+            if let Some(end) = state::ended(true, availability, kept, progress.peer_record_seen, self.answered, self.worked) {
                 return Err(end);
             }
             // As for a guest below; a room that has guests is past that question.
-            if !occupied && self.exhausted && state::unreachable(self.seeded, self.lan.is_some(), self.worked, progress.cache_bootstrap_active) {
+            if !kept && self.exhausted && state::unreachable(self.seeded, self.lan.is_some(), self.worked, progress.cache_bootstrap_active) {
                 return Err(End::DhtUnreachable);
             }
             let phase = if occupied { State::Connected } else { State::of(true, &self.view) };
@@ -1227,6 +1276,8 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
         // itself on its kept channel, and its Join is for the room address it had.
         if self.leaving.is_some() { return false; }
         if let Some(back) = self.hub.rejoins(seat, join) { return back && self.hub.accepting_returns(now_ms()); }
+        // A new member: the permit is checked again at this dispatch.
+        if !self.may_admit() { return false; }
         match (SeatId::from_raw(seat), self.room.as_mut()) {
             (Some(seat), Some(room)) => room.verify_attach(seat, *address, now_ms(), challenge, join, proof),
             _ => false,
@@ -1240,6 +1291,8 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
                 && SeatId::from_raw(seat).zip(self.room.as_mut()).is_some_and(|(seat, room)| room.seat_live(seat, now_ms()))
                 && self.hub.rejoined(seat);
         }
+        // The final attach of a new member: the permit is checked again at this commit.
+        if !self.may_admit() { return false; }
         let attached = match (SeatId::from_raw(seat), self.room.as_mut()) {
             (Some(seat), Some(room)) => room.attached(seat, now_ms()),
             _ => false,
