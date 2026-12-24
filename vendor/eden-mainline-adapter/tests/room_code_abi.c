@@ -57,7 +57,10 @@ static int persistent_host_abi(void) {
     REQUIRE(eden_room_m1_ingest(host, other, game, sizeof(game), &outcome) == 0);
     REQUIRE(outcome == EDEN_ROOM_M1_NOT_MINE);
     REQUIRE(eden_room_m1_ingest(host, other, malformed_control, sizeof(malformed_control), &outcome) == 0);
-    REQUIRE(outcome == EDEN_ROOM_M1_QUEUED);
+    REQUIRE(outcome == EDEN_ROOM_M1_CONSUMED);
+    eden_room_m1_drops drops = {0};
+    REQUIRE(eden_room_m1_ingress_drops(host, &drops) == 0);
+    REQUIRE(drops.malformed == 1 && drops.control_full == 0 && drops.dht_full == 0);
     REQUIRE(eden_room_m1_occupancy(host, 1, &seats) == 0);
     REQUIRE(seats.capacity == 4 && seats.members == 1 && seats.reserved == 0 && seats.attaching == 0);
     REQUIRE(eden_room_m1_next_attachment(host, &attachment) == EDEN_ROOM_V3_NO_RESULT);

@@ -94,6 +94,16 @@ impl Context {
 
 #[cfg(test)]
 #[test]
+fn persistent_offers_require_valid_capacity_and_known_required_bits() {
+    let offer = CAPABILITIES | (4 << 16);
+    assert_eq!(capacity(offer | 1), Some(4));
+    for invalid in [0, CAPABILITIES, 4 << 16, offer | 0x200, offer | (1 << 20),
+                    CAPABILITIES | (1 << 16), CAPABILITIES | (9 << 16)] {
+        assert!(capacity(invalid).is_none());
+    }
+}
+
+#[test]
 fn revision_five_context_has_canonical_layout() {
     let mut context = Context::fresh(3, [9; 16]);
     context.slot = PREVIOUS;

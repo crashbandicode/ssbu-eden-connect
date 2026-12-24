@@ -21,8 +21,20 @@ struct Packet {
     bytes: Vec<u8>,
 }
 
+/// Saturating, cumulative counters. Malformed counts recognizable room
+/// envelopes rejected at ingress, not authentication or transport failures.
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct IngressDrops {
+    pub control_full: u64,
+    pub dht_full: u64,
+    pub malformed: u64,
+    pub allocation: u64,
+}
+
 #[derive(Default)]
 struct Queues {
+    drops: IngressDrops,
     control: VecDeque<Packet>,
     dht: VecDeque<Packet>,
     dht_turn: bool,
@@ -46,24 +58,37 @@ impl IngressQueue {
         if !control && !mainline::is_krpc_datagram(bytes) {
             return Ingress::NotMine;
         }
-        if from.port() == 0 || bytes.len() > MAX_BYTES {
-            return Ingress::Consumed;
-        }
         let Ok(mut queues) = self.0.lock() else {
             return Ingress::Consumed;
         };
-        let (queue, limit) = if control { (&mut queues.control, MAX_CONTROL) }
-            else { (&mut queues.dht, MAX_DHT) };
-        if queue.len() == limit {
+        let counter = if from.port() == 0 || bytes.len() > MAX_BYTES
+            || (control && !mainline::is_room_datagram(bytes))
+        {
+            Some(&mut queues.drops.malformed)
+        } else if control && queues.control.len() >= MAX_CONTROL {
+            Some(&mut queues.drops.control_full)
+        } else if !control && queues.dht.len() >= MAX_DHT {
+            Some(&mut queues.drops.dht_full)
+        } else {
+            None
+        };
+        if let Some(counter) = counter {
+            *counter = counter.saturating_add(1);
             return Ingress::Consumed;
         }
         let mut copy = Vec::new();
         if copy.try_reserve_exact(bytes.len()).is_err() {
+            queues.drops.allocation = queues.drops.allocation.saturating_add(1);
             return Ingress::Consumed;
         }
         copy.extend_from_slice(bytes);
+        let queue = if control { &mut queues.control } else { &mut queues.dht };
         queue.push_back(Packet { from, bytes: copy });
         Ingress::Queued
+    }
+
+    pub fn drops(&self) -> IngressDrops {
+        self.0.lock().unwrap_or_else(|err| err.into_inner()).drops
     }
 
     /// Discard queued protocol traffic when the caller pauses admissions.
@@ -130,7 +155,10 @@ mod tests {
         let queues = IngressQueue::new().unwrap();
         let from = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1);
         let krpc = b"d1:ad2:id20:abcdefghijklmnopqrste1:q4:ping1:t4:test1:y1:qe";
-        let control = b"EDP3";
+        assert_eq!(queues.ingest(from, b"EDP3"), Ingress::Consumed);
+        let mut packet = [0; 136];
+        packet[..6].copy_from_slice(b"EDP3\x05\x01");
+        let control = &packet[..];
         assert_eq!(queues.ingest(from, b"do not interpret transport bytes"), Ingress::NotMine);
         for _ in 0..MAX_CONTROL {
             assert_eq!(queues.ingest(from, control), Ingress::Queued);
@@ -141,7 +169,10 @@ mod tests {
         }
         assert_eq!(queues.ingest(from, krpc), Ingress::Consumed);
 
-        let mut buffer = [0; 64];
+        assert_eq!(queues.drops().control_full, 1);
+        assert_eq!(queues.drops().dht_full, 1);
+        assert_eq!(queues.drops().malformed, 1);
+        let mut buffer = [0; 136];
         let len = queues.receive(&mut buffer).unwrap().unwrap().1;
         assert_eq!(&buffer[..len], control);
         let len = queues.receive(&mut buffer).unwrap().unwrap().1;

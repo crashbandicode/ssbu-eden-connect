@@ -196,6 +196,9 @@ impl Host {
             seats.expire(now_ms);
             if state != Availability::Open {
                 seats.cancel_provisional();
+                // Expiry revokes every outstanding Grant and refusal together
+                // with the provisional routes, even before an explicit reopen.
+                self.completed.clear();
             }
             if state == Availability::Open && seats.full() {
                 return Availability::Full;
@@ -602,10 +605,6 @@ impl Host {
         let done = self.completed.iter_mut().find(|done| done.seat.is_some() && done.key.is_some())?;
         done.key.take();
         Some(Attachment { seat: done.seat?, peer: done.id.source, until_ms: done.replay.until_ms })
-    }
-
-    pub(super) fn has_members(&self) -> bool {
-        self.seats.as_ref().is_some_and(|seats| seats.counts().members > 1)
     }
 
     pub(super) fn reopen(&mut self, now: u64, entropy: &mut impl Entropy) -> io::Result<bool> {

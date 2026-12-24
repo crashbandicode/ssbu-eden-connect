@@ -62,8 +62,25 @@ pub(crate) fn room_password(key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
 }
 
 /// One full arena can be reused serially for current and edge derivations.
-/// Allocate and derive on the existing networking worker, outside game hooks.
+/// After initial open, move allocation and derivation to the host helper.
 pub struct Workspace(Vec<Block>);
+
+/// Keep the wipe with the only mutable borrow that can dirty the arena.
+/// A returned workspace is clean even on error, so pausing or discarding
+/// a late result never walks four MiB again on the socket worker.
+struct WorkingBlocks<'a>(&'a mut [Block]);
+
+impl AsMut<[Block]> for WorkingBlocks<'_> {
+    fn as_mut(&mut self) -> &mut [Block] {
+        self.0
+    }
+}
+
+impl Drop for WorkingBlocks<'_> {
+    fn drop(&mut self) {
+        self.0.iter_mut().for_each(Zeroize::zeroize);
+    }
+}
 
 impl Workspace {
     #[inline(never)]
@@ -85,8 +102,9 @@ impl Workspace {
         salt[16..].copy_from_slice(&epoch.to_be_bytes());
         let mut root = Zeroizing::new([0u8; 32]);
         let result = Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-            .hash_password_into_with_memory(&code.as_bytes()[..], &salt, &mut root[..], &mut self.0);
-        self.0.iter_mut().for_each(Zeroize::zeroize);
+            .hash_password_into_with_memory(
+                &code.as_bytes()[..], &salt, &mut root[..], WorkingBlocks(&mut self.0),
+            );
         result.map_err(|_| io::ErrorKind::InvalidData)?;
         let mut keys = EpochSecret { epoch, root, room_tag: [0; 16] };
         let mut digest = Sha256::new();
@@ -94,12 +112,6 @@ impl Workspace {
         Digest::update(&mut digest, keys.main_id(Side::Host));
         keys.room_tag.copy_from_slice(&digest.finalize()[..16]);
         Ok(keys)
-    }
-}
-
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        self.0.iter_mut().for_each(Zeroize::zeroize);
     }
 }
 
@@ -205,6 +217,7 @@ mod tests {
         let code = RoomCode::parse([b'0'; 8]).unwrap();
         let mut workspace = Workspace::allocate().unwrap();
         let first = workspace.derive(&code, 100).unwrap();
+        assert!(workspace.0.iter().all(|block| block.as_ref().iter().all(|&word| word == 0)));
         let second = workspace.derive(&code, 101).unwrap();
         // Even an identical numeric string uses a different room namespace.
         assert!(first.room_tag() != [

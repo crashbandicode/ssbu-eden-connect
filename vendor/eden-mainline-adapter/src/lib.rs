@@ -10,7 +10,7 @@ mod secure_ffi;
 
 #[cfg(not(target_os = "switch"))]
 pub use ffi::*;
-pub use ingress::{Ingress, IngressQueue};
+pub use ingress::{Ingress, IngressDrops, IngressQueue};
 pub use mainline::{DatagramRead, DatagramSocket};
 pub use room::{Event as RendezvousEvent, PublicationStats};
 
@@ -47,7 +47,7 @@ impl Rendezvous {
         Self::open(socket, seeds, false)
     }
 
-    /// Enable bundle 05's LAN EDP2 mode. The caller must separately enforce
+    /// Enable room datagrams on private LAN endpoints. The caller must enforce
     /// local interface, subnet and visit policy and configure UDP broadcast if used.
     /// KRPC still uses public unicast destinations.
     pub fn with_lan(
@@ -126,7 +126,7 @@ impl Rendezvous {
         self.0.events.pop_front()
     }
 
-    /// Send a supported EDP2 frame through the rendezvous socket.
+    /// Send a supported room-protocol frame through the rendezvous socket.
     pub fn send_raw(&mut self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<()> {
         self.0.send_raw(to, bytes)
     }

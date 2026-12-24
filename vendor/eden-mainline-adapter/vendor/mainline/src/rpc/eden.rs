@@ -175,6 +175,11 @@ pub(super) fn room_update_shape(bytes: &[u8]) -> bool {
         && bytes[30..].iter().all(|&byte| byte == 0)
 }
 
+/// Recognize the same bounded protocol envelopes as the socket dispatcher.
+pub fn is_room_datagram(bytes: &[u8]) -> bool {
+    room_packet_shape(bytes)
+}
+
 pub(super) fn room_packet_shape(bytes: &[u8]) -> bool {
     outbound_room_shape(bytes)
         || matches!(bytes, [b'E', b'D', b'P', b'3', 1, 1..=7, ..] if bytes.len() == 128)

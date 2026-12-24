@@ -441,6 +441,9 @@ fn row(shape: Shape, persistent: bool) -> Sample {
     let mut host_reader = Socket(wire.clone(), 0);
     wire.lock().unwrap().shared = host.routes.peer;
     let (mut guest, _) = start(1, JOIN);
+    if persistent {
+        guest.require_grant();
+    }
     let mut foreign = (shape == Shape::TwoRooms).then(|| start(2, JOIN).0);
     let mut confirmed = None;
     for now in (0..JOIN + 2_000).step_by(STEP as usize) {
@@ -520,21 +523,38 @@ fn row(shape: Shape, persistent: bool) -> Sample {
             assert!(matches!(host.code_display(), CodeDisplay::Inactive));
             assert!(host.seat_live(attach.seat, now));
             assert!(!host.complete_host_derivation(in_flight.run()).unwrap());
-            assert!(host.resume_admission(paused, Workspace::allocate().unwrap(), now));
+            // Waiting briefly returned and launched a resume, but the
+            // scene left again before the workspace was handed back.
+            let late = Workspace::allocate().unwrap();
+            let second_exit = host.pause_admission(now).unwrap();
+            assert!(!host.resume_admission(paused, late, now));
+            assert_eq!(host.availability(now), crate::secure::Availability::Paused);
+            assert!(host.seat_live(attach.seat, now));
+            assert!(host.resume_admission(second_exit, Workspace::allocate().unwrap(), now));
 
             let later = now + 600_000;
             assert_eq!(host.availability(later), crate::secure::Availability::Expired);
             assert!(host.seat_live(attach.seat, later));
             let later_utc = UTC + later / 1_000;
+            // Simulate a previously staged (then cancelled) adjacent target.
+            let high = host.generation + 3;
+            host.rotation.as_mut().unwrap().generation = high;
             let reopen = host.begin_reopen(later_utc, later, &mut entropy).unwrap().unwrap();
             let superseded = host.pause_admission(later).unwrap();
             assert_ne!(paused, superseded);
             assert!(!host.finish_reopen(reopen.run(), later_utc, later, &mut entropy).unwrap());
             let reopen = host.begin_reopen(later_utc, later, &mut entropy).unwrap().unwrap();
             assert!(host.finish_reopen(reopen.run(), later_utc, later, &mut entropy).unwrap());
+            assert!(host.generation > high);
+            assert_eq!(host.rotation.as_ref().unwrap().generation, host.generation);
             assert_eq!(host.occupancy(later).unwrap().members, 2);
             assert!(host.release(attach.seat));
             assert_eq!(host.occupancy(later).unwrap().members, 1);
+            // Even the creator alone has a live transport to service.
+            let preview = RoomCode::parse([b'4'; 8]).unwrap();
+            assert!(host.host_keys(preview, host.current.epoch()).unwrap().is_none());
+            let task = host.take_host_derivation().unwrap();
+            assert!(host.complete_host_derivation(task.run()).unwrap());
         }
     } else {
         let once = host.take_handoff().unwrap().authenticated;

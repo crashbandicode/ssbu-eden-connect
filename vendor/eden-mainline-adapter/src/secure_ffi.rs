@@ -242,7 +242,7 @@ pub unsafe extern "C" fn eden_room_v3_open(
         let Ok(dht) = Room::new(config.bind.into(), &seed_list, lan.is_some()) else {
             return IO_ERROR;
         };
-        let Ok(room) = SecureRendezvous::new_timed(
+        let Ok(mut room) = SecureRendezvous::new_timed(
             Rendezvous(dht),
             side,
             code,
@@ -253,6 +253,9 @@ pub unsafe extern "C" fn eden_room_v3_open(
         ) else {
             return IO_ERROR;
         };
+        if config.host == 0 {
+            room.require_grant();
+        }
         let handle = Box::new(Handle {
             retired_marks: crate::secure::Marks::default(),
             room: Some(room),
@@ -393,6 +396,20 @@ pub unsafe extern "C" fn eden_room_m1_ingest(
         let Some(ingress) = &handle.ingress else { return INVALID; };
         let data = unsafe { slice::from_raw_parts(bytes, len) };
         unsafe { outcome.write(ingress.ingest(from.into(), data) as u32); }
+        OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m1_ingress_drops(
+    handle: *mut c_void, out: *mut crate::IngressDrops,
+) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    call(handle, |handle| {
+        let Some(queue) = &handle.ingress else { return INVALID; };
+        unsafe { out.write(queue.drops()); }
         OK
     })
 }

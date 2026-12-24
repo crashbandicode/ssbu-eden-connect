@@ -175,6 +175,10 @@ uint32_t eden_room_m1_open_host(const eden_room_m1_host_config*, const eden_dht_
    datagrams to transport after an independent exact route check. */
 uint32_t eden_room_m1_ingest(eden_room_v3_handle*, eden_dht_endpoint, const uint8_t* bytes,
     size_t len, uint32_t* disposition);
+/* Host cumulative counters. Malformed counts rejected room envelopes at
+   ingress, excluding failed authentication and unknown transport packets. */
+typedef struct { uint64_t control_full, dht_full, malformed, allocation; } eden_room_m1_drops;
+uint32_t eden_room_m1_ingress_drops(eden_room_v3_handle*, eden_room_m1_drops*);
 uint32_t eden_room_m1_next_attachment(eden_room_v3_handle*, eden_room_m1_attachment*);
 uint32_t eden_room_m1_occupancy(eden_room_v3_handle*, uint64_t now_ms, eden_room_m1_seats*);
 /* Seat actions: 0 checks liveness, 1 commits after Join, 2 releases. */

@@ -235,7 +235,7 @@ fn scenario(
         RoutingStart::Cold
     };
     host.routing_start(mode, &host_cache, CACHE_UTC).unwrap();
-    // The operator starts the Join clock only once the host actually has a code to share.
+    // Start the Join clock when the host can display its published code.
     let join = (0..=5_000)
         .step_by(STEP as usize)
         .find(|&now| {

@@ -308,6 +308,7 @@ pub struct SecureRendezvous {
     // reserved opportunity for an exchange that actually sent confirmation.
     previous_trials: [Option<Route>; CANDIDATES + 1],
     guest_full: bool,
+    grant_required: bool,
     discovered: bool,
     monotonic: u64,
     incompatible_frames: u32,
@@ -440,6 +441,7 @@ impl SecureRendezvous {
             },
             previous_trials: [None; CANDIDATES + 1],
             guest_full: false,
+            grant_required: false,
             discovered: false,
             monotonic: now_ms,
             incompatible_frames: 0,
@@ -575,13 +577,14 @@ impl SecureRendezvous {
     }
 
     /// Suspend admission without touching the shared gameplay transport.
-    /// The returned generation fences late derivation and resume results.
+    /// Call once per exit from the waiting scene, even if a previous
+    /// resume is still allocating. Each exit invalidates that result.
     pub fn pause_admission(&mut self, now: u64) -> Option<u64> {
         let host = self.host.as_mut().filter(|host| host.persistent())?;
+        self.admission_revision = self.admission_revision.checked_add(1)?;
         if !self.paused || self.reopening {
             host.pause(now);
             self.reopening = false;
-            self.admission_revision = self.admission_revision.checked_add(1)?;
             self.paused = true;
             self.workspace = None;
             self.queued_derivation = None;
@@ -656,6 +659,12 @@ impl SecureRendezvous {
         self.update_admission(now);
         self.advertise()?;
         Ok(true)
+    }
+
+    /// Select the persistent-room contract before the guest's first tick.
+    /// A missing capacity must never select the one-shot handshake path.
+    pub fn require_grant(&mut self) {
+        self.grant_required = true;
     }
 
     pub fn guest_full(&self) -> bool {
@@ -865,6 +874,11 @@ impl SecureRendezvous {
             self.dht.cancel(g);
             self.advertised = false;
             return Err(io::Error::other("room target budget exhausted"));
+        }
+        if let Some(rotation) = &mut self.rotation {
+            // A reopened primary must not share its cancellation generation
+            // with the next adjacent-hour or preview registration.
+            rotation.generation = rotation.generation.max(g);
         }
         self.advertised = true;
         Ok(())
@@ -1130,7 +1144,7 @@ impl SecureRendezvous {
             }
         }
         let Some(mut workspace) = self.workspace.take() else { return Ok(None); };
-        if let Some(host) = self.host.as_ref().filter(|host| host.has_members()) {
+        if let Some(host) = self.host.as_ref().filter(|host| host.persistent()) {
             self.queued_derivation = Some(Box::new(HostDerivation {
                 revision: self.admission_revision, room: host.room_id(), code, epoch, workspace,
             }));
@@ -1224,6 +1238,8 @@ impl SecureRendezvous {
         }
         self.advertised = false;
         if let Some(rotation) = self.rotation.take() {
+            // Preserve the high-water mark, including cancelled previews.
+            self.generation = self.generation.max(rotation.generation);
             if let Some(edge) = rotation.edge {
                 self.dht.cancel(edge.generation);
             }
@@ -1675,6 +1691,12 @@ impl SecureRendezvous {
             room_tag,
             provisional: false,
         };
+        if frame.kind == Message::Challenge
+            && super::wire::capacity(frame.context.host_offer).is_none()
+            && (self.grant_required || frame.context.host_offer != super::wire::CAPABILITIES)
+        {
+            return Ok(());
+        }
         if frame.kind == Message::Ready {
             self.marks.push(mark::READY_RECEIVED, now);
             if let Some(candidate) = self.candidates.iter_mut().find(|candidate| candidate.route == route) {
@@ -1818,6 +1840,9 @@ impl SecureRendezvous {
             return;
         }
         if let Some(authenticated) = admitted {
+            if self.grant_required && authenticated.grant().is_none() {
+                return;
+            }
             self.marks.push(mark::CONFIRMED, self.monotonic);
             self.handoff = Some(Handoff { authenticated, final_reply: None });
             self.retire();

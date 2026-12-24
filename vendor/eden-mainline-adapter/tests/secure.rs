@@ -280,6 +280,29 @@ fn persistent_host_confirms_seven_joiners_without_resetting_reservations() {
 }
 
 #[test]
+fn expiry_discards_uncollected_grants_and_replay() {
+    let mut crypto = deterministic();
+    let mut workspace = Workspace::allocate().unwrap();
+    let invite = keys(&mut workspace, b'2', 24);
+    let mut host = Host::with_capacity(0, &mut crypto, 4).unwrap();
+    let end = 600_000;
+    let now = end - 1;
+    let mut guest = Guest::new(addr(1), &invite, now, &mut crypto).unwrap();
+    for _ in 0..2 {
+        let sent = *guest.outbound(now).unwrap();
+        let reply = host.receive(addr(2), &sent, &invite, now, &mut crypto).unwrap().unwrap();
+        guest.receive(addr(1), &reply, &invite, now, &mut crypto).unwrap();
+    }
+    let proof = *guest.outbound(now).unwrap();
+    let reply = host.receive(addr(2), &proof, &invite, now, &mut crypto).unwrap().unwrap();
+    assert!(host.control_reply(addr(2), &reply).is_some());
+    assert_eq!(host.tick(end), Availability::Expired);
+    assert!(host.next_attachment().is_none());
+    assert!(host.control_reply(addr(2), &reply).is_none());
+    assert!(host.receive(addr(2), &proof, &invite, end, &mut crypto).unwrap().is_none());
+}
+
+#[test]
 fn verified_same_join_on_two_routes_retains_only_the_winner() {
     let mut crypto = deterministic();
     let mut workspace = Workspace::allocate().unwrap();
@@ -309,6 +332,8 @@ fn verified_same_join_on_two_routes_retains_only_the_winner() {
     assert_eq!(host.occupancy(0).unwrap().reserved, 0);
     assert_eq!(host.occupancy(0).unwrap().attaching, 1);
     assert!(host.receive(routes[1], &losing, &invite, 0, &mut crypto).unwrap().is_none());
-    assert_eq!(host.next_attachment().unwrap().peer, routes[0]);
+    let attachment = host.next_attachment().unwrap();
+    assert_eq!(attachment.peer, routes[0]);
     assert!(host.next_attachment().is_none());
+    assert!(host.seat_live(attachment.seat, 1));
 }
