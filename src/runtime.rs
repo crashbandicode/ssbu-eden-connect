@@ -601,6 +601,10 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
             match Client::returning(Udp(socket, visit, None, None, gate, crate::p2p::gate::Budget::handed_off()), peer, nick, own) {
                 Ok(mut next) => {
                     (next.profile, next.roster, next.links) = (Profile::Eden, client.roster, client.links.take());
+                    // Make before break (stage 3b): the pairs were drained on the standby
+                    // carrier and committed before this; its host goes only now that the
+                    // connection to the new host is made, and with the old room's client.
+                    if let Some(links) = next.links.as_mut() { links.stand_by(None); }
                     *client = next;
                     *to = peer;
                     event(&format!("p2p succession role=guest ms={ms}"));
@@ -611,6 +615,10 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
         }
         crate::client::Moved::Took(taking) => match took(client, taking, own, nick) {
             Ok((search, room)) => {
+                // Make before break (stage 3b): the room is installed here first; then the
+                // standby host and its queue go. The old client stays only for its report.
+                if let Some(links) = client.links.as_mut() { links.stand_by(None); }
+                client.socket_mut().4.stand_by(None);
                 crate::p2p::state::P2P.begin(true, mode_provider::now_ms());
                 *attempt = Some(search);
                 Some((room, ms))
@@ -763,13 +771,21 @@ fn stand_by(client: &mut Client<Udp>) {
     let peers = client.links.as_ref().and_then(|links| links.staging()).filter(|peers| !peers.is_empty());
     let gate = &mut client.socket_mut().4;
     match peers {
-        Some(peers) if !gate.standing_by() => { if let Some(standby) = crate::p2p::gate::Standby::new(&peers) { gate.stand_by(Some(standby)); } }
+        Some(peers) if !gate.standing_by() => {
+            let Some(standby) = crate::p2p::gate::Standby::new(&peers) else { return };
+            gate.stand_by(Some(standby.clone()));
+            // Its standby host reads the same queue, on the same socket.
+            if let Some(links) = client.links.as_mut() { links.stand_by(Some(&standby)); }
+        }
         None if gate.standing_by() => {
-            let dropped = gate.stand_by(None);
+            // The host goes before the queue it reads.
+            if let Some(links) = client.links.as_mut() { links.stand_by(None); }
+            let dropped = client.socket_mut().4.stand_by(None);
             event(&format!("p2p standby ended dropped={dropped}"));
         }
         _ => {}
     }
+    if let Some(links) = client.links.as_mut() { links.standby_turn(); }
 }
 
 /// After a guest's room turn: what a hand-over of its room made of it on this pass. A guest

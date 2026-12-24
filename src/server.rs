@@ -297,6 +297,45 @@ impl<S: Socket> Server<S> {
         room.cursor = pool_index(own, own).unwrap_or(0);
         Ok(room)
     }
+    /// The standby server of a hand-over's candidate (stage 3b), on a socket that reads only
+    /// what its room transport's gate left for it, which is what the proved endpoints of its
+    /// legs' peers sent. No discovery, no admission and no seats: `tick` is never called on
+    /// it, only `tick_standby`, and a connection is the whole join.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub fn standby(socket: S, followers: usize) -> Result<Self, &'static str> {
+        let start = Instant::now();
+        let host = Host::new(socket, HostSettings {
+            peer_limit: followers.max(1),
+            channel_limit: crate::client::STANDBY_CHANNELS,
+            time: Box::new(move || start.elapsed()),
+            ..Default::default()
+        }).map_err(|_| "transport_init")?;
+        let mut room = Self::open_on(host, 0, Access::Granted(Vec::new()), "", RoomSeats::MAX);
+        room.pending_limit = 0;
+        Ok(room)
+    }
+    /// A standby server's pass (stage 3b): each frame a connected follower sent on the
+    /// standby channel goes to `heard` with where it came from. A follower that
+    /// disconnects is simply gone.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub fn tick_standby(&mut self, heard: &mut dyn FnMut(&S::Address, &[u8])) {
+        for _ in 0..crate::p2p::gate::STANDBY_HELD {
+            match self.host.service() {
+                Ok(Some(Event::Receive { channel_id: crate::client::STANDBY_CHANNEL, packet, peer })) => {
+                    if let Some(from) = peer.address() { heard(&from, packet.data()); }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+    }
+    /// One frame to the connected follower at `to` on the standby channel (stage 3b).
+    /// Whether its queue took it.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub fn send_standby(&mut self, to: &S::Address, frame: &[u8]) -> bool {
+        let Some(packet) = self.budget.packet(frame) else { return false };
+        self.host.peers_mut().find(|peer| peer.connected() && peer.address().as_ref() == Some(to)).is_some_and(|peer| peer.send(crate::client::STANDBY_CHANNEL, &packet).is_ok())
+    }
     /// A room that was handed over: `ip` is the room address of a member that stayed.
     pub fn reserve(&mut self, seat: u64, ip: Ip) {
         if !self.reserved.contains(&(seat, ip)) { self.reserved.push((seat, ip)); }
@@ -347,7 +386,11 @@ impl<S: Socket> Server<S> {
             },
         )
         .map_err(|_| "transport_init")?;
-        Ok(Self {
+        Ok(Self::open_on(host, port, access, nick, seats))
+    }
+    fn open_on(host: Host<S>, port: u16, access: Access, nick: &str, seats: RoomSeats) -> Self {
+        let pending_limit = pending_limit(&access, seats);
+        Self {
             profile:Default::default(),
             budget:Default::default(),
             host,
@@ -368,7 +411,7 @@ impl<S: Socket> Server<S> {
                 ip: HOST_IP,
                 game: crate::model::game_info()[1..].to_vec(),
             }],
-        })
+        }
     }
     #[cfg(test)]
     fn admit(&mut self, peer: PeerID, body: &[u8]) -> Option<Result<Ip, u8>> { self.admit_from(peer, None, body, &mut ()) }

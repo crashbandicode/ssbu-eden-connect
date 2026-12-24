@@ -84,6 +84,12 @@ pub trait Links {
     /// While this guest stages a hand-over with members that follow: the proved endpoints
     /// its standby host hears (stage 3b).
     fn staging(&self) -> Option<Vec<std::net::SocketAddrV4>> { None }
+    /// The standby queue its room socket's gate now holds for this guest, or none: its
+    /// standby host is made on it, or dropped (stage 3b).
+    fn stand_by(&mut self, _queue: Option<&crate::p2p::gate::Standby>) {}
+    /// Once per worker pass while this guest has a standby host: the replacement
+    /// carrier's frames both ways (stage 3b).
+    fn standby_turn(&mut self) {}
 }
 
 /// What a hand-over of its room made of a guest.
@@ -144,7 +150,18 @@ enum Join {
     /// first on the sealed channel; the member's links answer with its note, and the Join
     /// goes after the note.
     Return(String, Ipv4Addr, bool),
+    /// A standby transport to a hand-over's candidate (stage 3b): the connection is the
+    /// whole join. The candidate's standby server is reached only through its socket's
+    /// standby gate, which passes only the proved endpoints of its legs' peers; it admits
+    /// nobody into the room and gives no seat.
+    Standby,
 }
+
+/// The one channel of a standby transport (stage 3b): the replacement carrier's frames,
+/// reliable and in order, apart from every room channel.
+pub const STANDBY_CHANNEL: u8 = 0;
+/// A standby transport has no other channel.
+pub const STANDBY_CHANNELS: usize = 1;
 impl<S: Socket> Client<S> {
     pub fn new(sock: S, addr: S::Address, nick: &str, password: &str) -> Result<Self,&'static str> {
         Self::open(sock, addr, Join::Password(model::join_request(nick,password)))
@@ -167,10 +184,40 @@ impl<S: Socket> Client<S> {
             _ => None,
         }
     }
+    /// A standby transport to a hand-over's candidate at `addr` (stage 3b), on a socket that
+    /// reads only what its room transport's gate left for it.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub fn standby(sock: S, addr: S::Address) -> Result<Self,&'static str> {
+        Self::open(sock, addr, Join::Standby)
+    }
+    /// A standby transport's pass (stage 3b): each frame its peer sent on the standby
+    /// channel goes to `heard`. Connected, it is `Admitting` and never more; a disconnect
+    /// ends it.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub fn tick_standby(&mut self, heard: &mut dyn FnMut(&[u8])) {
+        if !matches!(self.join, Some(Join::Standby)) { return; }
+        for _ in 0..crate::p2p::gate::STANDBY_HELD {
+            match self.host.service() {
+                Ok(Some(Event::Connect {..})) if self.state==State::Connecting => self.state=State::Admitting,
+                Ok(Some(Event::Receive {channel_id:STANDBY_CHANNEL,packet,..})) if self.state==State::Admitting => heard(packet.data()),
+                Ok(Some(Event::Disconnect {..})) | Err(_) => { self.state=State::End("disconnected"); break }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+            }
+        }
+    }
+    /// One frame on a connected standby transport (stage 3b). Whether its queue took it.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub fn send_standby(&mut self, frame: &[u8]) -> bool {
+        if !matches!(self.join, Some(Join::Standby)) || self.state!=State::Admitting { return false; }
+        let Some(packet)=self.budget.packet(frame) else { return false };
+        self.host.peers_mut().next().is_some_and(|peer| peer.send(STANDBY_CHANNEL,&packet).is_ok())
+    }
     fn open(sock: S, addr: S::Address, join: Join) -> Result<Self,&'static str> {
         let since=Instant::now();
-        let mut host=Host::new(sock, HostSettings {peer_limit:1,channel_limit:model::ROOM_CHANNELS,time:Box::new(move || since.elapsed()),..Default::default()}).map_err(|_| "transport_init")?;
-        host.connect(addr,model::ROOM_CHANNELS,0).map_err(|_| "transport_connect")?;
+        let channels=if matches!(join, Join::Standby) { STANDBY_CHANNELS } else { model::ROOM_CHANNELS };
+        let mut host=Host::new(sock, HostSettings {peer_limit:1,channel_limit:channels,time:Box::new(move || since.elapsed()),..Default::default()}).map_err(|_| "transport_init")?;
+        host.connect(addr,channels,0).map_err(|_| "transport_connect")?;
         Ok(Self {profile:Default::default(),budget:Default::default(),host,state:State::Connecting,roster:model::Occupancy { members:0, capacity:u32::from(model::RoomSeats::MAX.get()) },end_code:None,since,join:Some(join),links:None,order:Box::default()})
     }
     pub fn tick(&mut self) { self.tick_control(|_,_|None); }

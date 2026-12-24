@@ -34,7 +34,7 @@ use std::{
 };
 use crate::helper::{Helper, Poll, Runner};
 use crate::model::MEMBER_ID;
-use crate::p2p::pairs::{Announced, Chair, Handover, Hub, Inbox, Installed, Pairs, Path as LinkPath, Prepared as SignedPrepare, Role, PAIR_FRAME};
+use crate::p2p::pairs::{Announced, Carrier, Chair, Handover, Hub, Inbox, Installed, Pairs, Path as LinkPath, Prepared as SignedPrepare, Role, PAIR_FRAME};
 use crate::p2p::handover::{Notice, Showing, SHOWN_MS};
 use eden_mainline_adapter::secure::{authority::{AuthorityRoster, Lease, Voter}, member_control::{MemberControl, Roster}, migration::{RestoredHost, Successor}, authority_control::{Message, PLANNED_PREPARE}, planned_handover::{Manifest, PlannedHandover, Preparation, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES}, reachability::{Collection, Reachability}, shadow_control::InstalledSurvivors};
 
@@ -198,13 +198,105 @@ struct GuestLinks {
     utc: Utc,
     /// This guest follows a new host: since when its line says so, 0 until it first does.
     followed: Option<u64>,
+    /// While this guest stages a hand-over with members that follow (stage 3b).
+    standby: Option<Box<StandbyHost>>,
+}
+
+/// The first byte of a frame on a standby transport (stage 3b): a frame of the leg between
+/// the two ends, or one relayed through the candidate, the 16-byte member id after it (the
+/// member it goes to on the way in, the member it came from on the way out).
+const STANDBY_LEG: u8 = 1;
+const STANDBY_RELAY: u8 = 2;
+
+/// A guest's standby host (stage 3b): a second ENet host on its room socket that reads only
+/// what the room transport's gate left in the standby queue. No separate socket type: an
+/// ordinary client or server over a `Udp` whose gate is `Gate::Standby`.
+enum StandbyHost {
+    /// A member that follows: a client to the candidate, and the candidate's id.
+    Follower(crate::client::Client<super::Udp>, Id),
+    /// The candidate: a server the followers reach, with each follower's id and proved endpoint.
+    Candidate(crate::server::Server<super::Udp>, Vec<(Id, SocketAddrV4)>),
+}
+
+type Id = [u8; MEMBER_ID];
+
+impl StandbyHost {
+    /// The standby host of a member that stages with `peers`; on its room socket, reading `queue`.
+    fn new(socket: &Arc<BoundUdp>, visit: NonZeroU64, queue: &Standby, candidate: bool, peers: Vec<(Id, SocketAddrV4)>) -> Option<Box<Self>> {
+        let udp = super::Udp(socket.clone(), visit, None, None, Gate::Standby(queue.clone()), crate::p2p::gate::Budget::handed_off());
+        if candidate {
+            let server = crate::server::Server::standby(udp, peers.len()).ok()?;
+            Some(Box::new(Self::Candidate(server, peers)))
+        } else {
+            let &[(to, route)] = &peers[..] else { return None };
+            let client = crate::client::Client::standby(udp, route).ok()?;
+            Some(Box::new(Self::Follower(client, to)))
+        }
+    }
+
+    /// One frame of the replacement carrier, framed for the standby transport.
+    fn framed(kind: u8, member: Option<&Id>, frame: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + MEMBER_ID + frame.len());
+        out.push(kind);
+        if let Some(member) = member { out.extend_from_slice(member); }
+        out.extend_from_slice(frame);
+        out
+    }
+
+    /// The frames heard on this pass, each with the member it came from. A candidate
+    /// forwards a relayed frame on to the follower it names, with the sender's id in front.
+    fn heard(&mut self) -> Vec<(Id, Vec<u8>)> {
+        let mut heard = Vec::new();
+        match self {
+            Self::Follower(client, candidate) => client.tick_standby(&mut |data| match data.split_first() {
+                Some((&STANDBY_LEG, frame)) => heard.push((*candidate, frame.to_vec())),
+                Some((&STANDBY_RELAY, rest)) if rest.len() > MEMBER_ID => {
+                    let (from, frame) = rest.split_at(MEMBER_ID);
+                    if let Ok(from) = Id::try_from(from) { heard.push((from, frame.to_vec())); }
+                }
+                _ => {}
+            }),
+            Self::Candidate(server, followers) => {
+                let mut forward = Vec::new();
+                server.tick_standby(&mut |from, data| {
+                    let Some(&(sender, _)) = followers.iter().find(|(_, route)| route == from) else { return };
+                    match data.split_first() {
+                        Some((&STANDBY_LEG, frame)) => heard.push((sender, frame.to_vec())),
+                        Some((&STANDBY_RELAY, rest)) if rest.len() > MEMBER_ID => {
+                            let (to, frame) = rest.split_at(MEMBER_ID);
+                            if let Some(&(_, route)) = followers.iter().find(|(member, _)| member[..] == *to) {
+                                forward.push((route, Self::framed(STANDBY_RELAY, Some(&sender), frame)));
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+                // A relayed frame the queue does not take is gone; the pair's drain sends it again.
+                for (route, framed) in forward { server.send_standby(&route, &framed); }
+            }
+        }
+        heard
+    }
+
+    /// One frame of this member's stage on its carrier. Whether the transport's queue took it.
+    fn send(&mut self, carrier: Carrier<'_>, frame: &[u8]) -> bool {
+        match (self, carrier) {
+            (Self::Follower(client, candidate), Carrier::Leg(to)) if to == candidate => client.send_standby(&Self::framed(STANDBY_LEG, None, frame)),
+            (Self::Follower(client, _), Carrier::Relay(to)) => client.send_standby(&Self::framed(STANDBY_RELAY, Some(to), frame)),
+            (Self::Candidate(server, followers), Carrier::Leg(to)) => {
+                let Some(&(_, route)) = followers.iter().find(|(member, _)| member == to) else { return false };
+                server.send_standby(&route, &Self::framed(STANDBY_LEG, None, frame))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The links of a guest that the host gave a control channel, on the guest's room socket.
 pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate) -> Box<dyn crate::client::Links> {
     let pairs = Pairs::new(control);
     gate.link(pairs.inbox());
-    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None })
+    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None })
 }
 
 impl GuestLinks {
@@ -291,6 +383,29 @@ impl crate::client::Links for GuestLinks {
     fn began(&self) -> Option<u64> { self.pairs.began() }
 
     fn staging(&self) -> Option<Vec<SocketAddrV4>> { self.pairs.staging() }
+
+    #[inline(never)]
+    fn stand_by(&mut self, queue: Option<&Standby>) {
+        let Some(queue) = queue else {
+            if self.standby.take().is_some() { event("p2p standby host ended"); }
+            return;
+        };
+        if self.standby.is_some() { return; }
+        let Some((candidate, peers)) = self.pairs.standing() else { return };
+        self.standby = StandbyHost::new(&self.socket, self.visit, queue, candidate, peers);
+        let made = if self.standby.is_some() { if candidate { "candidate" } else { "follower" } } else { "none" };
+        event(&format!("p2p standby host role={made}"));
+    }
+
+    /// The replacement carrier's frames: what was heard goes to the stage, then what the
+    /// stage sends goes out. Its own frame, never the worker's.
+    #[inline(never)]
+    fn standby_turn(&mut self) {
+        let Self { pairs, standby, .. } = self;
+        let Some(host) = standby.as_deref_mut() else { return };
+        for (from, frame) in host.heard() { pairs.standby(&from, &frame); }
+        pairs.carry(&mut |carrier, frame| host.send(carrier, frame));
+    }
 
     fn handing(&mut self) -> Option<bool> {
         let now = now_ms();

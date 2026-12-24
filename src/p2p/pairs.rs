@@ -40,7 +40,8 @@ type Id = [u8; MEMBER_ID];
 
 /// Stage 3b: replacement legs, pair drain and the retained set (Ruling 730 option (a)).
 mod retain;
-use retain::{boundary_of, Carrier, Keep, Leg, Owner, Stage, BOUNDED};
+use retain::{boundary_of, Keep, Leg, Owner, Stage, BOUNDED};
+pub(crate) use retain::Carrier;
 
 /// The other guests one guest can have a link to.
 const LINKS: usize = 7;
@@ -1675,6 +1676,18 @@ impl Pairs {
         Some(stage.peers().filter_map(|member| self.links.iter().find(|link| link.member == *member)?.route).collect())
     }
 
+    /// While this guest stages a hand-over with members that follow (stage 3b), for its
+    /// standby host: whether it is the plan's candidate, and each leg's peer with its proved
+    /// endpoint. Peers without a proved route are left out.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn standing(&self) -> Option<(bool, Vec<(Id, SocketAddrV4)>)> {
+        let succession = self.succession.as_deref()?;
+        let stage = succession.stage.as_deref().filter(|stage| stage.bounded())?;
+        let candidate = succession.plan.as_deref().is_some_and(|plan| plan.candidate == self.member());
+        let peers = stage.peers().filter_map(|member| Some((*member, self.links.iter().find(|link| link.member == *member)?.route?))).collect();
+        Some((candidate, peers))
+    }
+
     /// A roster without some member this guest has a link to (stage 3b): that member left,
     /// and its pairs are revoked in the retained set of the last transfer and in a staged
     /// one before its links go. (A creator tells no roster while it hands over, so in the
@@ -1693,7 +1706,7 @@ impl Pairs {
     /// carrier; then, with every leg Ready both ways and every pair drained, Installed on
     /// each leg and on the old control to the creator, each with the adapter's boundary and
     /// never without it (Ruling 751).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     #[inline(never)]
     pub(crate) fn carry(&mut self, send: &mut dyn FnMut(Carrier<'_>, &[u8]) -> bool) {
         let Self { links, succession, witness, control, frame, outbox, .. } = self;
@@ -1715,7 +1728,7 @@ impl Pairs {
 
     /// A frame of the replacement carrier from the member `from` (stage 3b). Whether this
     /// guest's stage took it.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     #[inline(never)]
     pub(crate) fn standby(&mut self, from: &Id, frame: &[u8]) -> bool {
         let Self { links, succession, witness, .. } = self;
