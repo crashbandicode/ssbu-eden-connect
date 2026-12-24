@@ -57,7 +57,7 @@ pub(super) enum Gate {
     /// The host of a room by code. Every other member reaches the room transport from the
     /// address it proved the code from. Discovery traffic goes to the adapter's ingress
     /// queue, except while admission is paused: then it is dropped unread.
-    Hub { members: Admitted, ingress: IngressQueue, paused: bool },
+    Hub { members: Box<Admitted>, ingress: IngressQueue, paused: bool, voters: Vec<(SocketAddrV4, std::time::Instant)> },
     /// The host of a room by code that left Local Wireless while it hands the room over,
     /// since `began`: only the members it had, each from and to its own address, and only
     /// while the hand-over's time lasts. No discovery: nobody is admitted.
@@ -76,7 +76,8 @@ impl Gate {
     /// The peers that proved the code.
     pub(super) fn members(&mut self) -> Option<&mut Admitted> {
         match self {
-            Self::Members(members, ..) | Self::Hub { members, .. } | Self::Retiring { members, .. } => Some(members),
+            Self::Members(members, ..) | Self::Retiring { members, .. } => Some(members),
+            Self::Hub { members, .. } => Some(members.as_mut()),
             Self::Open | Self::Rendezvous | Self::Standby(_) => None,
         }
     }
@@ -91,14 +92,17 @@ impl Gate {
         match self {
             Self::Open => true,
             Self::Rendezvous => false,
-            Self::Members(members, ..) | Self::Hub { members, .. } | Self::Retiring { members, .. } => members.passes(from),
+            Self::Members(members, ..) | Self::Retiring { members, .. } => members.passes(from),
+            Self::Hub { members, voters, .. } => members.passes(from)
+                || voters.iter().any(|&(peer, until)| peer == from && std::time::Instant::now() < until),
             Self::Standby(standby) => standby.reaches(from),
         }
     }
 
     /// The host left Local Wireless while it hands the room over, which began at `began`.
     pub(super) fn retire(&mut self, began: u64) {
-        if let Self::Members(members, ..) | Self::Hub { members, .. } = self {
+        if !matches!(self, Self::Retiring { .. }) {
+            let Some(members) = self.members() else { return };
             *self = Self::Retiring { members: std::mem::take(members), began, dropped: 0 };
         }
     }
@@ -174,7 +178,7 @@ impl Gate {
     /// Drop the ingress queue with the failed search. Do not add any new address.
     pub(super) fn stop_discovery(&mut self) {
         if let Self::Hub { members, .. } = self {
-            *self = Self::Members(std::mem::take(members), None, None);
+            *self = Self::Members(std::mem::take(members.as_mut()), None, None);
         }
     }
 
@@ -863,7 +867,7 @@ impl Attempt {
         if self.gated || self.parting.is_some() { return None; }
         let ingress = self.ingress.clone()?;
         self.gated = true;
-        Some(Gate::Hub { members: Admitted::default(), ingress, paused: false })
+        Some(Gate::Hub { members: Box::default(), ingress, paused: false, voters: Vec::new() })
     }
 
     /// The addresses of the guests that hold a seat.
@@ -1544,6 +1548,16 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
             if self.hub.certification(member, frame, now_ms(), &mut Leaving { room: &mut **room, utc_ms: 0 }) { return; }
         }
         self.hub.heard(member, frame);
+    }
+
+    fn departure_vote(&mut self, member: &[u8; MEMBER_ID], frame: &[u8]) {
+        if let Some(room) = self.room.as_mut() {
+            self.hub.departure_vote(member, frame, now_ms(), &mut Leaving { room: &mut **room, utc_ms: 0 });
+        }
+    }
+
+    fn retain_voters(&mut self, live: &dyn Fn(&[u8; MEMBER_ID]) -> bool) {
+        self.hub.retain_voters(live);
     }
 
     fn departing(&mut self, member: &[u8; MEMBER_ID]) -> Option<bool> {

@@ -546,7 +546,7 @@ impl<S: Socket> Client<S> {
     /// step 4), before the transport's disconnect: it tells the host on its control channel
     /// (`model::LEAVING`), and this worker, never the game thread, waits at most `bound`
     /// for the host's exchange of its vote, answering that only. It ends as soon as the
-    /// vote is handed to the queue, the host is gone, or `live` says the scene is lost.
+    /// reliable channel drains, the host is gone, or `live` says the scene is lost.
     /// Nothing else is read or sent meanwhile: every other packet is dropped unread.
     #[inline(never)]
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
@@ -563,17 +563,33 @@ impl<S: Socket> Client<S> {
             if sent { frames += 1; bytes += message.len() as u32; }
             sent
         };
-        done.end = if !say(host, &model::LEAVING) { "host_gone" } else {
+        done.end = if !live(host.socket_mut()) { "scene" }
+        else if !say(host, &model::LEAVING) { "host_gone" } else {
             host.flush();
+            let id = rusty_enet::PeerID(0);
+            let mut draining = false;
             loop {
-                if links.voted(&mut |message| say(host, message)) { host.flush(); break "delivered"; }
+                // disconnect(0) clears ENet's outgoing and in-flight reliable queues.
+                // DisconnectLater keeps retransmission alive until the last ACK. Only
+                // the transition to Disconnecting witnesses that drain, not flush().
+                if draining && host.peer(id).state() == rusty_enet::PeerState::Disconnecting {
+                    host.flush();
+                    break "delivered";
+                }
                 if start.elapsed() >= bound { break "deadline"; }
                 if !live(host.socket_mut()) { break "scene"; }
+                if !draining && links.voted(&mut |message| say(host, message)) {
+                    draining = true;
+                    host.peer_mut(id).disconnect_later(0);
+                    host.flush();
+                }
                 match host.service() {
-                    Ok(Some(Event::Receive { packet, .. })) => if let Some((&model::CONTROL_MESSAGE, body)) = packet.data().split_first() {
-                        if links.control(own, body, &mut |message| say(host, message)).is_err() { break "host_gone"; }
-                        host.flush();
-                    },
+                    Ok(Some(Event::Receive { channel_id: model::CONTROL_CHANNEL, packet, .. })) if !draining => {
+                        if let Some((&model::CONTROL_MESSAGE, body)) = packet.data().split_first() {
+                            if links.control(own, body, &mut |message| say(host, message)).is_err() { break "host_gone"; }
+                            host.flush();
+                        }
+                    }
                     Ok(Some(Event::Disconnect { .. })) | Err(_) => break "host_gone",
                     Ok(Some(_)) => (),
                     Ok(None) => std::thread::sleep(Duration::from_millis(1)),

@@ -414,8 +414,7 @@ impl Session {
             Self::Guest(c,to) => {
                 // The links hold the room socket for their own datagrams. They go first:
                 // nothing of theirs is sent in the closing window, and the socket is this
-                // session's alone when it is closed. A vote this guest owes goes before.
-                depart(c);
+                // session's alone when it is closed. Loss of the scene ends voting.
                 c.links=None;
                 c.socket_mut().2=Some(Closing::new(Role::Guest,[*to]));
                 if local_scene::closing_window(c.socket_mut().1) { c.start_disconnect(); }
@@ -478,10 +477,15 @@ impl Session {
 }
 /// A guest's graceful leave (Ruling 754 step 4): the host is told, and this worker, never
 /// the game thread, waits at most five seconds for the host's exchange of this guest's
-/// vote, ending at once when the vote is handed over, the host is gone or the scene is lost.
+/// vote, ending when the reliable queue drains, the host is gone or the scene is lost.
 #[inline(never)]
 fn depart(c: &mut Client<Udp>) {
-    let lingered = c.linger(Duration::from_millis(crate::p2p::pairs::LINGER_MS), &mut |socket: &mut Udp| local_scene::closing_window(socket.1));
+    let lingered = c.linger(Duration::from_millis(crate::p2p::pairs::LINGER_MS), &mut |socket: &mut Udp| {
+        // A voluntary Leave still owns the scene. The later closing window
+        // permits terminal disconnects only, never an exchange or a retry.
+        socket.5.refill();
+        normal_io() && local_scene::MODE.permits(Some(socket.1))
+    });
     if lingered.end != "none" {
         event(&format!("departure_vote end={} ms={} frames={} bytes={}", lingered.end, lingered.ms, lingered.frames, lingered.bytes));
     }
@@ -525,6 +529,16 @@ fn follow_seats(search: &mut p2p::Attempt, server: &mut crate::server::Server<Ud
     let gate = &mut server.socket_mut().4;
     if let Some(hub) = search.hub() { *gate = hub; }
     gate.pause(search.paused());
+    // Releasing a seat removes its address from held immediately. Still let
+    // its existing ENet peer deliver a vote, without consuming a new seat.
+    // A retired room or a failed search never inherits these routes.
+    if let p2p::Gate::Hub { voters, .. } = gate {
+        let mut routes = std::mem::take(voters);
+        routes.clear();
+        routes.extend(server.vote_routes());
+        if let p2p::Gate::Hub { voters, .. } = &mut server.socket_mut().4 { *voters = routes; }
+    }
+    let gate = &mut server.socket_mut().4;
     let Some(members) = gate.members() else { return };
     members.retain(|peer| search.holds(peer));
     for peer in search.held() {
@@ -691,8 +705,9 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
 fn room_turn(search: &mut p2p::Attempt, server: &mut crate::server::Server<Udp>) {
     search.announce(&mut |member, message| server.send_member(member, message));
     // With a full reliable queue, wait before sealing any background work.
-    // The worker is the only producer. One maximum frame per guest fits.
-    if server.budget.fits(server.member_count().saturating_sub(1) * crate::model::CONTROL_PACKET_MAX) {
+    // One producer, one maximum frame per active or leaving voter.
+    let voters = server.member_count().saturating_sub(1) + server.lingering();
+    if server.budget.fits(voters * crate::model::CONTROL_PACKET_MAX) {
         search.certify(&mut |member, message| server.send_member(member, message));
     }
     // Nothing for a creator that is alone in its room.

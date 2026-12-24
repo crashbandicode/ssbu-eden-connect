@@ -140,10 +140,14 @@ pub trait Seats<A> {
     fn member(&mut self, _seat: u64, _room: Ip) -> Sealed { Sealed::Unused }
     /// A frame that the member with this identity sent the host on its sealed channel.
     fn heard(&mut self, _member: &[u8; MEMBER_ID], _frame: &[u8]) {}
+    /// Only the old control can vote. Never fall back to current-member handling.
+    fn departure_vote(&mut self, _member: &[u8; MEMBER_ID], _frame: &[u8]) {}
+    /// Drop the old control even when certification has settled or is paused.
+    fn retain_voters(&mut self, _live: &dyn Fn(&[u8; MEMBER_ID]) -> bool) {}
     /// The member with this identity said it leaves (`model::LEAVING`). The admission
     /// frees its seat itself, at once: None when it does not know the member. Some(true)
     /// while the member's connection may still carry its vote (at most five seconds, then
-    /// `heard` hears nothing more of it); Some(false) when nothing is owed.
+    /// `departure_vote` hears nothing more of it); Some(false) when nothing is owed.
     fn departing(&mut self, _member: &[u8; MEMBER_ID]) -> Option<bool> { None }
     /// A room that was handed over: a connection from `address`, challenged for `seat` and
     /// not joined yet, sent `frame` on the sealed channel a member of that room kept.
@@ -602,8 +606,9 @@ impl<S: Socket> Server<S> {
             return seats.heard(&member, body);
         }
         // A member that left and owes its vote: that vote only, and nothing else of it.
-        if let Some(&(_, member, _)) = self.lingering.iter().find(|(peer, ..)| *peer == id) {
-            return seats.heard(&member, body);
+        if let Some(&(_, member, until)) = self.lingering.iter().find(|(peer, ..)| *peer == id) {
+            if !self.retiring && Instant::now() < until { seats.departure_vote(&member, body); }
+            return;
         }
         let waiting = self.pending.iter().any(|(peer, _)| *peer == id);
         if !self.seat(id).zip(from).is_some_and(|(seat, from)| waiting && seats.returned(seat, from, body)) {
@@ -621,13 +626,14 @@ impl<S: Socket> Server<S> {
     /// when the admission does not know it.
     fn depart(&mut self, id: PeerID, seats: &mut dyn Seats<S::Address>, lost: &mut dyn FnMut(Ip)) -> bool {
         let Some(&(_, member)) = self.identities.iter().find(|(peer, _)| *peer == id) else { return false };
+        if self.retiring { return false; }
         let Some(lingers) = seats.departing(&member) else { return false };
         self.identities.retain(|(peer, _)| *peer != id);
         if let Access::Granted(attaching) = &mut self.access { attaching.retain(|attach| attach.peer != id); }
         if lingers {
             self.lingering.push((id, member, Instant::now() + LINGER));
         } else {
-            self.host.peer_mut(id).disconnect_later(0);
+            self.host.peer_mut(id).disconnect_now(0);
         }
         if let Some(ip) = self.vacate(id) {
             self.delivery.left += 1;
@@ -637,8 +643,17 @@ impl<S: Socket> Server<S> {
         true
     }
     /// The members that left and still owe their vote.
-    #[cfg(test)]
     pub fn lingering(&self) -> usize { self.lingering.len() }
+
+    /// Only old ENet connections can still carry a vote. These are transport
+    /// routes, never seats, admission challenges, roster or game destinations.
+    #[cfg(any(test, target_os = "switch"))]
+    pub fn vote_routes(&self) -> impl Iterator<Item = (S::Address, Instant)> + '_ {
+        self.lingering.iter().filter_map(|(id, _, until)| {
+            Some((self.host.get_peer(*id)?.address()?, *until))
+        })
+    }
+
     fn vacate(&mut self, id: PeerID) -> Option<Ip> {
         let index = self.members.iter().position(|m| m.peer == Some(id))?;
         let ip = self.members.remove(index).ip;
@@ -731,7 +746,8 @@ impl<S: Socket> Server<S> {
         // A member that left and did not vote in time: its connection is let go.
         while let Some(index)=self.lingering.iter().position(|(.., until)|now>=*until) {
             let (id, ..)=self.lingering.swap_remove(index);
-            self.host.peer_mut(id).disconnect_later(0);
+            // An unacknowledged proposal must not keep an ENet slot past this bound.
+            self.host.peer_mut(id).disconnect_now(0);
         }
     }
     fn route(&mut self, source: Option<PeerID>, wire: &[u8]) -> Option<bool> {
@@ -829,7 +845,10 @@ impl<S: Socket> Server<S> {
     pub fn send_member(&mut self, member: &[u8; MEMBER_ID], message: Option<&[u8]>) -> bool {
         // A member that left and owes its vote is reached until its deadline.
         let peer = self.identities.iter().find(|(_, held)| held == member).map(|(peer, _)| *peer)
-            .or_else(|| self.lingering.iter().find(|(_, held, _)| held == member).map(|(peer, ..)| *peer));
+            .or_else(|| {
+                if self.retiring || message?.first() != Some(&CONTROL_MESSAGE) { return None; }
+                self.lingering.iter().find(|(_, held, until)| held == member && Instant::now() < *until).map(|(peer, ..)| *peer)
+            });
         let Some(peer) = peer else { return false };
         // A retiring room: only the hand-over's sealed word, and nobody is sent away for
         // anything else that was not sent.
@@ -864,6 +883,7 @@ impl<S: Socket> Server<S> {
         let served = self.serve(running, &mut receive, &mut lost, seats);
         // The admission learns of every seat that became free, also on a pass that failed.
         for seat in self.released.drain(..) { seats.release(seat); }
+        seats.retain_voters(&|member| self.lingering.iter().any(|(_, held, _)| held == member));
         served
     }
 
@@ -1185,6 +1205,7 @@ mod tests {
             self.members.iter().find(|(held, _)| *held == seat).map_or(Sealed::Unused, |&(_, member)| Sealed::Member(member))
         }
         fn heard(&mut self, member: &[u8; MEMBER_ID], frame: &[u8]) { self.heard.push((*member, frame.to_vec())); }
+        fn departure_vote(&mut self, member: &[u8; MEMBER_ID], frame: &[u8]) { self.heard.push((*member, frame.to_vec())); }
         fn departing(&mut self, member: &[u8; MEMBER_ID]) -> Option<bool> {
             self.departs.push(*member);
             self.lingers
@@ -1247,7 +1268,8 @@ mod tests {
             }
             true
         });
-        // Ends the moment the vote is handed over: the notice and the vote, nothing else.
+        // The worker stays on the old channel until the reliable vote has reached the host.
+        assert_eq!(held.heard, [(VOTER, vec![2])]);
         assert_eq!((lingered.end, lingered.frames, lingered.bytes), ("delivered", 2, (LEAVING.len() + 2) as u32));
         assert!(lingered.ms < 5_000 && passes > 0);
         for _ in 0..100 {
@@ -1271,6 +1293,26 @@ mod tests {
         let lingered = client.linger(Duration::from_millis(300), &mut |_| { server.tick(|| true, |_, _| None, |_| (), &mut held).unwrap(); true });
         assert_eq!((lingered.end, lingered.frames, lingered.bytes), ("deadline", 1, LEAVING.len() as u32));
         assert!((300..1_000).contains(&lingered.ms), "{}", lingered.ms);
+        // The host sent a proposal but is no longer servicing its socket. An
+        // enqueued and flushed vote alone must not be reported as delivered.
+        let (mut server, mut client, mut held) = voting(Some(true), true);
+        let mut asked = false;
+        let lingered = client.linger(Duration::from_millis(300), &mut |_| {
+            if !asked {
+                server.tick(|| true, |_, _| None, |_| (), &mut held).unwrap();
+                if server.lingering() == 1 {
+                    asked = server.send_member(&VOTER, Some(&[CONTROL_MESSAGE, 1]));
+                    server.flush();
+                }
+            }
+            true
+        });
+        assert_eq!((lingered.end, lingered.frames), ("deadline", 2));
+        assert!(held.heard.is_empty());
+        // A scene lost before the first turn allows no notice.
+        let (_server, mut client, _) = voting(Some(true), true);
+        let lingered = client.linger(Duration::from_secs(5), &mut |_| false);
+        assert_eq!((lingered.end, lingered.frames), ("scene", 0));
         // The scene is lost on the third pass.
         let (mut server, mut client, mut held) = voting(Some(true), true);
         let mut passes = 0;
@@ -1289,7 +1331,7 @@ mod tests {
 
     #[test]
     fn the_host_lets_a_leaving_members_link_go_at_its_deadline_and_hears_a_notice_from_members_only() {
-        let (mut server, _client, mut held) = voting(Some(true), true);
+        let (mut server, mut client, mut held) = voting(Some(true), true);
         // An unknown member's notice frees nothing.
         held.lingers = None;
         let id = server.identities[0].0;
@@ -1298,10 +1340,18 @@ mod tests {
         held.lingers = Some(true);
         assert!(server.depart(id, &mut held, &mut |_| ()));
         assert_eq!((server.member_count(), server.lingering()), (1, 1));
+        // Reached on the old connection, outside the active gate and game roster.
+        let routes: Vec<_> = server.vote_routes().collect();
+        assert_eq!(routes.len(), 1);
+        assert!(!server.send_member(&VOTER, Some(&[PAIR_MESSAGE, 1])));
+        assert_eq!(routes[0].0, client.socket_mut().local_addr().unwrap());
+        assert_eq!(server.member_addresses().count(), 0);
         // Reached for its vote until the deadline, then let go.
         assert!(server.send_member(&VOTER, Some(&[CONTROL_MESSAGE, 1])));
         server.expire(Instant::now() + LINGER);
         assert_eq!(server.lingering(), 0);
+        assert_eq!(server.host.peer(id).state(), rusty_enet::PeerState::Disconnected);
+        assert_eq!(server.vote_routes().count(), 0);
         assert!(!server.send_member(&VOTER, Some(&[CONTROL_MESSAGE, 1])));
     }
 

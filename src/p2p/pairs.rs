@@ -603,14 +603,18 @@ impl Hub {
         Some((seat, true))
     }
 
+    /// A disconnect or deadline ends the old carrier, even on an idle room.
+    pub(crate) fn retain_voters(&mut self, live: &dyn Fn(&Id) -> bool) {
+        self.departed.retain(|gone| live(&gone.member));
+    }
+
     /// The members that left and may still give their vote.
     #[cfg(test)]
     pub(crate) fn lingering(&self) -> usize { self.departed.len() }
 
-    /// A certification frame a member sent on its own control: its vote or its install
-    /// acknowledgement. False leaves the frame whole for `heard`.
     #[inline(never)]
-    pub(crate) fn certification(&mut self, member: &Id, frame: &[u8], now: u64, driver: &mut dyn Chair) -> bool {
+    pub(crate) fn departure_vote(&mut self, member: &Id, frame: &[u8], now: u64, driver: &mut dyn Chair) -> bool {
+        if self.transfer.is_some() { return false; }
         // A member that left: its vote, once, and then its control is let go.
         if let Some(index) = self.departed.iter().position(|gone| gone.member == *member) {
             let gone = &mut self.departed[index];
@@ -618,6 +622,13 @@ impl Hub {
             if counted { self.departed.swap_remove(index); }
             return counted;
         }
+        false
+    }
+
+    /// A certification frame a member sent on its own control: its vote or its install
+    /// acknowledgement. False leaves the frame whole for `heard`.
+    #[inline(never)]
+    pub(crate) fn certification(&mut self, member: &Id, frame: &[u8], now: u64, driver: &mut dyn Chair) -> bool {
         if self.transfer.is_some() { return false; }
         let Some(seat) = self.seats.iter_mut().find(|seat| seat.member == *member && !seat.retired) else { return false };
         driver.receive_certification(&mut seat.control, now, frame)
@@ -1571,7 +1582,7 @@ impl Pairs {
     pub(crate) fn control(&mut self, frame: &[u8], own: Ipv4Addr, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Result<(), &'static str> {
         // A guest that leaves reads the host's certification exchange and nothing else.
         if self.leaving {
-            if self.background_certification(frame, now) { self.post(send); }
+            if !self.answered { self.background_certification(frame, now); }
             return Ok(());
         }
         if let Some(roster) = self.control.open_roster(frame) {
@@ -1680,7 +1691,7 @@ impl Pairs {
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn voted(&mut self, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
         if !self.leaving { return false; }
-        self.post(send);
+        self.flush_control(true, send);
         self.answered && self.outbox.is_empty()
     }
 
@@ -3614,6 +3625,15 @@ mod tests {
     /// datagrams stay in memory. The member side is the same Pairs as on the console.
     #[test]
     fn real_certification_reaches_the_member_and_the_next_planned_roster() {
+        real_exchange(false);
+    }
+
+    #[test]
+    fn departing_member_votes_on_the_old_control_after_its_seat_is_free() {
+        real_exchange(true);
+    }
+
+    fn real_exchange(depart: bool) {
         type Queries = Arc<Mutex<Vec<(SocketAddrV4, Vec<u8>)>>>;
         #[derive(Debug)]
         struct Capture(Arc<Mutex<VecDeque<Vec<u8>>>>, Queries);
@@ -3737,6 +3757,41 @@ mod tests {
         }
         let live = copy_of(room.current_certification().unwrap()).unwrap();
         assert_eq!(live.scope(), (scope, 2));
+        if depart {
+            assert!(pairs.leave());
+            let mut token = room.release_for_certification(seat, control, 6).unwrap();
+            assert!(!room.seat_live(seat, 6));
+            assert_eq!(room.roster_generation(), Some(3));
+            for now in 6..8 {
+                room.poll_certification(&mut chair, now);
+                let mut proposal = Vec::new();
+                assert!(room.send_certification(control, Some(&mut token), now, &mut wire, &mut plain, &mut scratch, |frame| {
+                    proposal.extend_from_slice(frame);
+                    true
+                }));
+                pairs.control(&proposal, own, now, &mut random, &mut |_, _| panic!("before vote turn")).unwrap();
+                let mut refused = Vec::new();
+                assert!(!pairs.voted(&mut |path, frame| {
+                    assert!(matches!(path, Path::Host));
+                    refused.extend_from_slice(frame);
+                    false
+                }));
+                if now == 6 {
+                    assert!(refused.is_empty());
+                    continue;
+                }
+                assert!(refused.starts_with(b"EDMI\x01\x0b"));
+                assert!(pairs.voted(&mut |_, frame| {
+                    assert_eq!(frame, refused);
+                    true
+                }));
+                assert!(room.receive_certification(control, Some(&token), now, &refused, &mut scratch));
+                assert!(!room.receive_certification(control, Some(&token), now, &refused, &mut scratch));
+            }
+            room.poll_certification(&mut chair, 8);
+            assert_eq!(room.current_certification().unwrap().scope(), (scope, 3));
+            return;
+        }
         assert!(room.freeze_planned([5; 32], 6));
         let n = room.seal_planned_voter_roster(control, &live, &chair, 6, &mut wire).unwrap();
         pairs.control(&wire[..n], own, 6, &mut random, &mut |_, _| true).unwrap();
@@ -4407,9 +4462,9 @@ mod tests {
         assert!(queued.iter().all(|(_, message)| message[0] == CONTROL_MESSAGE && message[1] == 0xc7));
         // Each vote counts once, and lets its control go; nothing else is heard of them.
         for member in &gone {
-            assert!(!room.hub.certification(&member.id, &[0x01; 8], room.now, &mut driver));
-            assert!(room.hub.certification(&member.id, &[0xc8; 8], room.now, &mut driver));
-            assert!(!room.hub.certification(&member.id, &[0xc8; 8], room.now, &mut driver));
+            assert!(!room.hub.departure_vote(&member.id, &[0x01; 8], room.now, &mut driver));
+            assert!(room.hub.departure_vote(&member.id, &[0xc8; 8], room.now, &mut driver));
+            assert!(!room.hub.departure_vote(&member.id, &[0xc8; 8], room.now, &mut driver));
             assert!(!room.hub.heard(&member.id, &[0xc8; 8]));
         }
         assert_eq!((room.hub.lingering(), driver.cert.as_ref().unwrap().departure_votes), (0, 2));
@@ -4425,6 +4480,17 @@ mod tests {
         assert!(room.hand_over(&mut driver));
         assert_eq!(room.hub.declined(), (None, 0));
         assert_eq!(driver.asked, ["freeze", "roster"]);
+    }
+
+    #[test]
+    fn losing_the_old_connection_drops_its_vote_even_without_a_certification_pass() {
+        let mut room = certified_three_then_cancelled();
+        let mut driver = room.certifying();
+        let gone = room.depart(0, &mut driver);
+        assert_eq!(room.hub.lingering(), 1);
+        room.hub.retain_voters(&|id| id != &gone.id);
+        assert_eq!(room.hub.lingering(), 0);
+        assert!(!room.hub.departure_vote(&gone.id, &[0xc8; 8], room.now, &mut driver));
     }
 
     #[test]
@@ -4451,7 +4517,7 @@ mod tests {
         let (_, queued) = room.certification_pass(&mut driver, None);
         assert!(queued.iter().all(|(to, _)| *to != gone.id));
         assert_eq!(room.hub.lingering(), 0);
-        assert!(!room.hub.certification(&gone.id, &[0xc8; 8], room.now, &mut driver));
+        assert!(!room.hub.departure_vote(&gone.id, &[0xc8; 8], room.now, &mut driver));
         assert_eq!(driver.cert.as_ref().unwrap().departure_votes, 0);
         // During a hand-over a member that says it leaves is out at once and owes nothing.
         let mut room = certified_three_then_cancelled();
