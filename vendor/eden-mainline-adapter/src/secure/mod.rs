@@ -1,4 +1,6 @@
 //! Shared room-code, bounded discovery epoch and direct authentication.
+pub mod authority;
+pub mod authority_control;
 mod admission;
 mod control;
 pub(crate) mod clock;
@@ -8,6 +10,7 @@ mod guest;
 mod host;
 mod marks;
 pub mod member_control;
+pub mod migration;
 mod pair_delivery;
 pub mod pair_session;
 pub mod pairs;

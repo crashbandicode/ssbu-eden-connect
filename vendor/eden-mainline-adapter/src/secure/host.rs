@@ -131,6 +131,7 @@ pub struct Host {
     completed: Vec<Completion>,
     seats: Option<Seats>,
     room_id: [u8; 16],
+    coordinator_generation: u64,
     roster_generation: u64,
     active_members: Option<Arc<Mutex<ActiveMembers>>>,
     monotonic_ms: u64,
@@ -179,6 +180,7 @@ impl Host {
             completed,
             seats,
             room_id,
+            coordinator_generation: 1,
             roster_generation: 0,
             active_members: None,
             monotonic_ms: now_ms,
@@ -520,7 +522,7 @@ impl Host {
             let grant = Grant {
                 room: self.room_id,
                 member,
-                coordinator_generation: 1,
+                coordinator_generation: self.coordinator_generation,
                 roster_generation: self.roster_generation,
                 capacity: seats.counts().capacity,
             };
@@ -651,8 +653,74 @@ impl Host {
         }
     }
 
+    pub(super) fn admission_deadline(&self) -> u64 {
+        self.admission.deadline()
+    }
+
+    pub(super) fn restore(
+        &mut self, room: [u8; 16], coordinator: [u8; 16], roster: u64, now: u64, deadline: u64,
+    ) {
+        self.room_id = room;
+        self.roster_generation = roster;
+        let members = self.active_members.get_or_insert_with(Default::default);
+        members.lock().unwrap_or_else(|error| error.into_inner()).seed_coordinator(coordinator);
+        self.admission.inherit(now, deadline);
+    }
+
+    pub(super) fn restore_active(
+        &mut self, peer: SocketAddrV4, member: [u8; 16], control: &mut MemberControl,
+    ) -> Option<super::SeatId> {
+        let members = self.active_members.as_ref()?;
+        let seat = self.seats.as_mut()?.restore_active(peer)?;
+        members.lock().unwrap_or_else(|error| error.into_inner())
+            .add(seat, member, self.roster_generation);
+        control.bind(seat, members);
+        Some(seat)
+    }
+
     pub(super) fn room_id(&self) -> [u8; 16] {
         self.room_id
+    }
+
+    pub(super) fn seed_cohort(&mut self, cohort: [u8; 32], key: [u8; 32]) {
+        let mut members = self.active_members.as_ref().expect("restored members")
+            .lock().unwrap_or_else(|error| error.into_inner());
+        members.coordinator_key = Some(key);
+        members.cohort = Some(cohort);
+        members.fenced = true;
+    }
+
+    pub(super) fn cohort(&self) -> Option<[u8; 32]> {
+        self.active_members.as_ref()?.try_lock().ok()?.cohort
+    }
+
+    pub(super) fn requires_lease(&self) -> bool {
+        self.active_members.as_ref().is_some_and(|members| {
+            members.lock().unwrap_or_else(|error| error.into_inner()).fenced
+        })
+    }
+
+    pub(super) fn coordinator_member(&self) -> Option<[u8; 16]> {
+        self.active_members.as_ref()?.try_lock().ok()?.coordinator()
+    }
+
+    pub(super) fn coordinator_generation(&self) -> u64 {
+        self.coordinator_generation
+    }
+
+    pub(super) fn set_coordinator_generation(&mut self, term: u64) -> bool {
+        if term < self.coordinator_generation {
+            return false;
+        }
+        if term > self.coordinator_generation {
+            self.pending.clear();
+            self.completed.clear();
+            if let Some(seats) = &mut self.seats {
+                seats.cancel_provisional();
+            }
+            self.coordinator_generation = term;
+        }
+        true
     }
 
     pub(super) fn persistent(&self) -> bool {
@@ -711,8 +779,9 @@ impl Host {
         if active && released {
             self.roster_generation = self.roster_generation.saturating_add(1);
             if let Some(members) = &self.active_members {
-                members.lock().unwrap_or_else(|e| e.into_inner())
-                    .remove(seat, self.roster_generation);
+                let mut members = members.lock().unwrap_or_else(|e| e.into_inner());
+                members.remove(seat, self.roster_generation);
+                members.remaining_chair(self.room_id);
             }
         }
         released

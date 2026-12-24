@@ -53,6 +53,8 @@ pub(super) struct Admission {
     last_activity: u64,
     now: u64,
     state: Availability,
+    inherited_until: Option<u64>,
+    inherited_at: Option<u64>,
     room: Budget,
     // Allocate exactly once on the owned worker; no receive path grows it.
     sources: Vec<Source>,
@@ -69,16 +71,31 @@ impl Admission {
             last_activity: now,
             now,
             state: Availability::Open,
+            inherited_until: None,
+            inherited_at: None,
             sources,
             room: Budget::new(now, ROOM_CAPACITY, ROOM_REFILL_MS),
         })
     }
 
+    /// Take a conservative credit lower bound at handover. No source can
+    /// regain spendable attempts earlier than it would under an empty bucket,
+    /// and its credit recovers at the original refill rate.
+    pub(super) fn inherit(&mut self, now: u64, until: u64) {
+        self.inherited_until = Some(until);
+        self.inherited_at = Some(now);
+        self.room = Budget { credit: 0, at: now };
+    }
+
+    pub(super) fn deadline(&self) -> u64 {
+        let normal = self.opened.saturating_add(LIFETIME_MS)
+            .min(self.last_activity.saturating_add(IDLE_MS));
+        self.inherited_until.map_or(normal, |until| normal.min(until))
+    }
+
     pub(super) fn tick(&mut self, now: u64) -> Availability {
         self.now = self.now.max(now);
-        if self.state == Availability::Open
-            && (self.now - self.last_activity >= IDLE_MS || self.now - self.opened >= LIFETIME_MS)
-        {
+        if self.state == Availability::Open && self.now >= self.deadline() {
             self.state = Availability::Expired;
         }
         self.state
@@ -96,6 +113,7 @@ impl Admission {
         }
         self.opened = self.now;
         self.last_activity = self.now;
+        self.inherited_until = None;
         self.state = Availability::Open;
         true
     }
@@ -127,11 +145,11 @@ impl Admission {
             Some(index) => index,
             None if self.sources.len() < SOURCE_TABLE => {
                 let index = self.sources.len();
-                self.sources.push(Source {
-                    ip,
-                    last_trial: now,
-                    budget: Budget::new(now, SOURCE_CAPACITY, SOURCE_REFILL_MS),
-                });
+                let mut budget = Budget::new(now, SOURCE_CAPACITY, SOURCE_REFILL_MS);
+                if let Some(since) = self.inherited_at {
+                    budget.credit = budget.credit.min(now.saturating_sub(since));
+                }
+                self.sources.push(Source { ip, last_trial: now, budget });
                 index
             }
             None => return false,
@@ -153,6 +171,22 @@ impl Admission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_admission_preserves_deadline_and_never_refills_on_transfer() {
+        let mut gate = Admission::new(5).unwrap();
+        gate.inherit(5, 35_005);
+        let first = Ipv4Addr::LOCALHOST;
+        let second = Ipv4Addr::new(127, 0, 0, 2);
+        assert!(!gate.reserve_trial(first, 1_005));
+        assert!(!gate.reserve_trial(first, 10_004));
+        assert!(gate.reserve_trial(first, 10_005));
+        assert!(!gate.reserve_trial(first, 10_005));
+        assert!(gate.reserve_trial(second, 10_005));
+        gate.local_activity(35_004);
+        assert_eq!(gate.tick(35_005), Availability::Expired);
+        assert!(!gate.reserve_trial(first, 35_005));
+    }
 
     #[test]
     fn failed_auth_is_bounded_per_source_and_room() {

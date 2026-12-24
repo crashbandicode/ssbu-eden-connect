@@ -86,7 +86,42 @@ static int persistent_host_abi(void) {
     REQUIRE(eden_room_m2_delivery_ack(NULL, ack, &pair_result) == 1);
     REQUIRE(eden_room_m2_relay_peek(NULL, ack, sizeof(ack), &pair_result) == 1);
     REQUIRE(eden_room_m2_relay_queued(NULL, 1) == 1);
+    uint8_t snapshot[EDEN_ROOM_M3_SNAPSHOT_LEN] = {0};
+    REQUIRE(eden_room_m3_seal_snapshot(host, NULL, 37800000, 1, snapshot) == 1);
+    REQUIRE(eden_room_m3_suspend(host, 1) == 0);
     REQUIRE(eden_room_v3_stop(&host) == 0 && host == NULL);
+    return 0;
+}
+
+static int authority_abi(void) {
+    const uint8_t room[16] = {1};
+    const uint8_t member[16] = {2};
+    uint8_t next = 51;
+    eden_room_m3_voter* voter = NULL;
+    eden_room_m3_roster* roster = NULL;
+    eden_room_m3_lease_attempt* attempt = NULL;
+    eden_room_m3_lease* lease = NULL;
+    eden_room_m3_voter_info info = {0};
+    uint8_t request[EDEN_ROOM_M3_LEASE_REQUEST_LEN] = {0};
+    uint8_t ballot[1][EDEN_ROOM_M3_BALLOT_LEN] = {{0}};
+    REQUIRE(eden_room_m3_voter_open(room, member, room_entropy, &next, &voter, &info) == 0);
+    REQUIRE(memcmp(info.member, member, sizeof(member)) == 0);
+    REQUIRE(eden_room_m3_roster_open(room, 1, &info, 1, &roster) == 0);
+    REQUIRE(eden_room_m3_voter_register(voter, roster) == 0);
+    REQUIRE(eden_room_m3_voter_register(voter, roster) == EDEN_ROOM_V3_NO_RESULT);
+    REQUIRE(eden_room_m3_lease_begin(voter, roster, 1, 1, 9,
+        room_entropy, &next, &attempt, request) == 0);
+    REQUIRE(eden_room_m3_lease_vote(voter, roster, 10, request, ballot[0]) == 0);
+    eden_room_m3_authority_info winner = {0};
+    REQUIRE(eden_room_m3_accept_certificate(voter, roster, 11, request, ballot, 1, &winner) == 0);
+    REQUIRE(winner.term == 1 && winner.sequence == 1 && memcmp(winner.member, member, sizeof(member)) == 0);
+    REQUIRE(eden_room_m3_lease_finish(&attempt, roster, 11, ballot, 1, &lease) == 0);
+    REQUIRE(attempt == NULL && lease != NULL);
+    eden_room_m3_lease_stop(lease);
+    eden_room_m3_voter_suspend(voter);
+    REQUIRE(eden_room_m3_lease_vote(voter, roster, 12, request, ballot[0]) == EDEN_ROOM_V3_NO_RESULT);
+    eden_room_m3_voter_stop(voter);
+    eden_room_m3_roster_stop(roster);
     return 0;
 }
 
@@ -111,5 +146,6 @@ int main(void) {
     REQUIRE(memcmp(canonical, zero, sizeof(canonical)) == 0);
     REQUIRE(eden_room_code_canonicalize(invalid, sizeof(invalid), canonical) == 1);
     REQUIRE(memcmp(canonical, zero, sizeof(canonical)) == 0);
-    return persistent_host_abi();
+    const int host_result = persistent_host_abi();
+    return host_result == 0 ? authority_abi() : host_result;
 }

@@ -432,7 +432,7 @@ fn row(shape: Shape, persistent: bool) -> Sample {
         clock.fixed = Some(time);
         let capacity = ingress.is_some().then_some(4);
         let mut driver = SecureRendezvous::open(
-            dht, (side, capacity), code, shape.lan(seat), UTC, clock, &mut entropy,
+            dht, (side, capacity), Some(code), shape.lan(seat), UTC, clock, &mut entropy,
         ).unwrap();
         driver.routing_start(RoutingStart::Cold, &[], UTC).unwrap();
         (driver, ingress)

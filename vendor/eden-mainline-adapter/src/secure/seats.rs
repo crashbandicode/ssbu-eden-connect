@@ -92,6 +92,18 @@ impl Seats {
         Some(id)
     }
 
+    /// Insert a member whose current tuple was proved before the transfer.
+    /// No provisional seat or old per-connection credential is copied.
+    pub(super) fn restore_active(&mut self, peer: SocketAddrV4) -> Option<SeatId> {
+        if self.full() || self.guests.iter().any(|seat| seat.peer == Some(peer)) {
+            return None;
+        }
+        let id = SeatId::from_raw(self.latest_id.checked_add(1)?)?;
+        self.latest_id = id.get();
+        self.guests.push(Seat { id, phase: Phase::Active, peer: Some(peer), attempt: None });
+        Some(id)
+    }
+
     pub(super) fn attaching(
         &mut self, id: SeatId, peer: SocketAddrV4, nonce: Nonce, until: u64, now: u64,
     ) -> bool {

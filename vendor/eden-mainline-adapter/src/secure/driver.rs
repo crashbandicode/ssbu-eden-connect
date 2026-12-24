@@ -30,7 +30,7 @@ const HINT_TTL_MS: u64 = 8_000;
 const AUTH_RECOVERY_MS: u64 = 2_000;
 const JOIN_WINDOW_MS: u64 = 12_000;
 const READY_MS: u64 = 600;
-const DISPLAY_MS: u64 = 300_000;
+pub(super) const DISPLAY_MS: u64 = 300_000;
 const PREVIEW_MS: u64 = 8_000;
 const GRACE_MS: u64 = 60_000;
 const HOST_LAN_PORT: u16 = 52_362;
@@ -274,6 +274,8 @@ pub struct SecureRendezvous {
     kdf_running: Option<u64>,
     derived: Option<Box<(RoomCode, u64, EpochSecret)>>,
     admission_revision: u64,
+    authority_lease: Option<Box<super::authority::Lease>>,
+    authority_retired: bool,
     paused: bool,
     reopening: bool,
     side: Side,
@@ -338,7 +340,7 @@ impl SecureRendezvous {
         clock: WorkerClock,
         entropy: &mut impl Entropy,
     ) -> io::Result<Box<Self>> {
-        Self::open(dht, (side, None), code, lan, utc_seconds, clock, entropy)
+        Self::open(dht, (side, None), Some(code), lan, utc_seconds, clock, entropy)
     }
 
     /// Start persistent host admission on the same transport as the room.
@@ -352,15 +354,167 @@ impl SecureRendezvous {
         now_ms: u64,
         entropy: &mut impl Entropy,
     ) -> io::Result<Box<Self>> {
-        Self::open(dht, (Side::Host, Some(capacity)), code, lan, utc_seconds,
+        Self::open(dht, (Side::Host, Some(capacity)), Some(code), lan, utc_seconds,
             WorkerClock::new(now_ms), entropy)
+    }
+
+    /// Build the successor away from gameplay service. The caller must lend
+    /// the already-bound gameplay socket and install the returned active
+    /// seats in its transport before ticking the new coordinator.
+    #[inline(never)]
+    pub fn new_successor(
+        dht: Rendezvous,
+        next: super::migration::Successor,
+        lan: Option<LanConfig>,
+        clocks: (u64, u64),
+        entropy: &mut impl Entropy,
+    ) -> io::Result<super::migration::RestoredHost> {
+        let (now_mono, utc_ms) = clocks;
+        let super::migration::Successor {
+            room, coordinator, capacity, roster_generation, members, lease, invite,
+            sampled_utc_ms, sampled_monotonic_ms, current_snapshot,
+        } = next;
+        if current_snapshot.strong_count() == 0 { return Err(io::ErrorKind::InvalidData.into()); }
+        let elapsed = now_mono.checked_sub(sampled_monotonic_ms)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let utc_ms = if sampled_utc_ms == 0 || utc_ms == 0 { 0 }
+            else { utc_ms.max(sampled_utc_ms.saturating_add(elapsed)) };
+        let remaining = |deadline: u64| {
+            (utc_ms != 0).then(|| deadline.checked_sub(utc_ms)).flatten()
+                .filter(|value| *value > 0)
+                .and_then(|value| now_mono.checked_add(value))
+        };
+        let active = invite.and_then(|invite| {
+            let display_until = remaining(invite.display_until_ms)
+                .filter(|until| until - now_mono <= DISPLAY_MS)?;
+            let expires = remaining(invite.deadline_ms)?;
+            Some((invite, display_until, expires))
+        });
+        let display_until = active.as_ref().map(|(_, until, _)| *until);
+        let expires = active.as_ref().map_or(now_mono, |(_, _, expires)| *expires);
+        let (code, previous) = active.map_or((None, None), |(invite, _, _)| {
+            (Some(invite.current), invite.previous)
+        });
+        // An absent or expired invitation needs no KDF or discovery target.
+        let derive_utc = (utc_ms / 1_000).max(1);
+        let mut next = Self::open(dht, (Side::Host, Some(capacity)), code, lan, derive_utc,
+            WorkerClock::new(now_mono), entropy)?;
+        let host = next.host.as_mut().expect("persistent successor");
+        host.restore(room, coordinator, roster_generation, now_mono, expires);
+        let mut seats = [const { None }; 7];
+        for (slot, mut member) in seats.iter_mut().zip(members.into_iter().flatten()) {
+            if !member.live() {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            let seat = host.restore_active(member.endpoint, member.member.member, &mut member.control)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            *slot = Some(super::migration::RestoredSeat { seat, route: member });
+        }
+        host.seed_cohort(lease.cohort(), lease.chair.verification_key);
+        let mut rotation = next.rotation.take().expect("persistent successor");
+        rotation.display_until = display_until;
+        if let Some((code, expiry)) = previous {
+            if let Some(until) = remaining(expiry).filter(|_| expires > now_mono) {
+                let window = EpochWindow::at(derive_utc);
+                let keys = next.workspace.as_mut().expect("successor workspace")
+                    .derive(&code, window.current)?;
+                let primary = next.stage_epoch(&mut rotation, keys, true)?;
+                next.dht.0.demote_publication(primary.routes.main.into(), primary.generation);
+                let edge = if let Some(other) = window.adjacent {
+                    let keys = next.workspace.as_mut().expect("successor workspace")
+                        .derive(&code, other)?;
+                    let edge = next.stage_epoch(&mut rotation, keys, true)?;
+                    next.dht.0.demote_publication(edge.routes.main.into(), edge.generation);
+                    Some(edge)
+                } else {
+                    None
+                };
+                rotation.grace = Some(Grace { code, serial: rotation.serial, until, primary, edge });
+                rotation.serial = rotation.serial.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
+                rotation.next_serial = rotation.serial;
+            }
+        }
+        next.rotation = Some(rotation);
+        let finished = next.sample();
+        if current_snapshot.strong_count() == 0 || seats.iter().flatten().any(|seat| !seat.route.live()) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        if !next.install_authority(lease, finished) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if display_until.is_some_and(|until| finished >= until) {
+            next.host.as_mut().expect("persistent successor")
+                .restore(room, coordinator, roster_generation, finished, finished);
+        }
+        next.update_admission(finished);
+        Ok(super::migration::RestoredHost { driver: next, seats })
+    }
+
+    /// Seal the live invitation state against this channel's committed map.
+    pub fn seal_live_migration(
+        &mut self,
+        control: &mut super::member_control::MemberControl,
+        utc_ms: u64,
+        now_ms: u64,
+        output: &mut [u8],
+    ) -> Option<usize> {
+        let (roster, mapping) = control.migration_binding()?;
+        let mut members = [None; 8];
+        for ((slot, member), virtual_ip) in members.iter_mut().zip(roster.members()).zip(mapping.addresses) {
+            *slot = Some(super::migration::MemberRoute { member: *member, virtual_ip });
+        }
+        let snapshot = self.migration_snapshot(&roster, members, utc_ms, now_ms)?;
+        control.seal_migration(&snapshot, output)
+    }
+
+    /// Collect live invitation deadlines for an admitted member control
+    /// channel. The caller supplies the committed member-to-virtual-IP map.
+    pub fn migration_snapshot(
+        &mut self,
+        roster: &super::member_control::Roster,
+        members: [Option<super::migration::MemberRoute>; 8],
+        utc_ms: u64,
+        now_ms: u64,
+    ) -> Option<super::migration::MigrationState> {
+        self.authority_lease.as_ref()?;
+        if !self.authority_allows(now_ms) {
+            return None;
+        }
+        let host = self.host.as_mut()?;
+        let occupancy = host.occupancy(now_ms)?;
+        let expiry = host.admission_deadline();
+        let room = host.room_id();
+        let term = host.coordinator_generation();
+        if host.roster_generation() != Some(roster.generation())
+            || usize::from(occupancy.members) != roster.members().len()
+            || !members.iter().flatten().map(|member| member.member).eq(roster.members().iter().copied())
+        {
+            return None;
+        }
+        let invite = (utc_ms != 0 && !self.paused && now_ms < expiry).then(|| {
+            let rotation = self.rotation.as_ref()?;
+            let display_until = rotation.display_until.filter(|&until| now_ms < until)?;
+            let utc_deadline = |until: u64| utc_ms.checked_add(until.checked_sub(now_ms)?);
+            let current = RoomCode::parse(*self.code.as_ref()?.as_bytes()).ok()?;
+            let previous = rotation.grace.as_ref().filter(|grace| grace.until > now_ms)
+                .and_then(|grace| Some((RoomCode::parse(*grace.code.as_bytes()).ok()?,
+                    utc_deadline(grace.until)?)));
+            Some(super::migration::MigrationInvite {
+                deadline_ms: utc_deadline(expiry)?,
+                display_until_ms: utc_deadline(display_until)?,
+                current, previous,
+            })
+        }).flatten();
+        super::migration::MigrationState::new(
+            (room, term, roster.generation()), occupancy.capacity, invite, members,
+        )
     }
 
     #[inline(never)]
     fn open(
         dht: Rendezvous,
         (side, capacity): (Side, Option<u8>),
-        code: RoomCode,
+        code: Option<RoomCode>,
         lan: Option<LanConfig>,
         utc_seconds: u64,
         clock: WorkerClock,
@@ -371,10 +525,15 @@ impl SecureRendezvous {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let epoch = EpochWindow::at(utc_seconds).current;
-        let mut workspace = Workspace::allocate()?;
         let mut marks = Marks::new(now_ms)?;
-        let current = workspace.derive(&code, epoch)?;
-        marks.push(mark::DERIVE, clock.now());
+        let (workspace, current) = if let Some(code) = &code {
+            let mut workspace = Workspace::allocate()?;
+            let current = workspace.derive(code, epoch)?;
+            marks.push(mark::DERIVE, clock.now());
+            (Some(workspace), current)
+        } else {
+            (None, EpochSecret::inactive())
+        };
         let routes = Routes::new(&current, side, false);
         let host = match side {
             Side::Host => Some(match capacity {
@@ -398,15 +557,17 @@ impl SecureRendezvous {
             ticked: false,
             host,
             rotation,
-            workspace: Some(workspace),
+            workspace,
             queued_derivation: None,
             kdf_running: None,
             derived: None,
             admission_revision: 1,
+            authority_lease: None,
+            authority_retired: false,
             paused: false,
             reopening: false,
             side,
-            code: Some(code),
+            code,
             current,
             guest_edge: None,
             generation: 0,
@@ -449,7 +610,9 @@ impl SecureRendezvous {
         if matches!(side, Side::Guest) {
             visit.dht.0.prefer_peer_issuers();
         }
-        visit.advertise()?;
+        if visit.code.is_some() {
+            visit.advertise()?;
+        }
         Ok(visit)
     }
 
@@ -465,11 +628,15 @@ impl SecureRendezvous {
     }
 
     pub fn code_display(&self) -> CodeDisplay<'_> {
-        if self.paused {
+        let now = self.monotonic.max(self.clock.now());
+        if self.paused || self.host.as_ref().is_some_and(|host| {
+            self.authority_lease.as_ref().map_or_else(|| host.requires_lease(), |lease| {
+                host.cohort() != Some(lease.cohort()) || !lease.valid_for(host.room_id(), now)
+            })
+        }) {
             return CodeDisplay::Inactive;
         }
         let Some(rotation) = &self.rotation else { return CodeDisplay::Inactive; };
-        let now = self.monotonic.max(self.clock.now());
         if let (Some(deadline), Some(code)) = (rotation.display_until, &self.code) {
             if now < deadline && self.dht.0.publication_close_acked(
                 self.routes.main.into(), self.generation,
@@ -500,7 +667,7 @@ impl SecureRendezvous {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.routing_started = true;
-        if flags == super::RoutingStart::UseCache {
+        if flags == super::RoutingStart::UseCache && self.advertised {
             self.dht.0.routing_start(
                 self.routes.main.into(), super::routing::decode(cache, utc_seconds), !cache.is_empty(),
             );
@@ -576,6 +743,68 @@ impl SecureRendezvous {
         Ok(true)
     }
 
+    /// Enable authority fencing for a persistent room or install a renewal.
+    /// An expired room remains paused until its existing resume path succeeds.
+    pub fn install_authority(&mut self, mut lease: super::authority::Lease, now_ms: u64) -> bool {
+        if self.authority_retired {
+            return false;
+        }
+        let Some(host) = self.host.as_mut().filter(|host| host.persistent()) else { return false; };
+        let Some(member) = host.coordinator_member() else { return false; };
+        let Some(generation) = host.roster_generation() else { return false; };
+        if !lease.bound_to(member, generation)
+            || host.cohort() != Some(lease.cohort())
+            || self.authority_lease.as_ref().is_some_and(|old| !lease.supersedes(old))
+        {
+            return false;
+        }
+        let Some(term) = lease.allow_room(host.room_id(), now_ms) else { return false; };
+        if !host.set_coordinator_generation(term) {
+            return false;
+        }
+        self.authority_lease = Some(Box::new(lease));
+        true
+    }
+
+    /// Call when the worker cannot prove continuity of its monotonic clock.
+    pub fn suspend_authority(&mut self, now_ms: u64) {
+        if let Some(lease) = &mut self.authority_lease {
+            lease.invalidate();
+            self.pause_admission(now_ms);
+        }
+    }
+
+    /// Permanently fence this coordinator instance for an orderly handover.
+    /// The caller keeps the existing transport until the successor is ready.
+    /// The expected term protects a newer instance from a stale UI callback.
+    pub fn retire_coordinator(&mut self, expected_term: u64, now_ms: u64) -> bool {
+        let Some(host) = self.host.as_ref().filter(|host| host.persistent()) else { return false; };
+        if self.authority_lease.is_none() || expected_term != host.coordinator_generation() {
+            return false;
+        }
+        if !self.authority_retired {
+            self.authority_retired = true;
+            self.suspend_authority(now_ms);
+        }
+        true
+    }
+
+    fn authority_allows(&mut self, now_ms: u64) -> bool {
+        if self.authority_retired {
+            return false;
+        }
+        let Some(host) = &self.host else { return true; };
+        if self.authority_lease.as_mut().map_or_else(|| !host.requires_lease(), |lease| {
+            host.cohort() == Some(lease.cohort()) && lease.allow_room(host.room_id(), now_ms).is_some()
+        }) {
+            return true;
+        }
+        if !self.paused || self.reopening {
+            self.pause_admission(now_ms);
+        }
+        false
+    }
+
     /// Suspend admission without touching the shared gameplay transport.
     /// Call once per exit from the waiting scene, even if a previous
     /// resume is still allocating. Each exit invalidates that result.
@@ -596,7 +825,8 @@ impl SecureRendezvous {
 
     /// The caller can allocate the workspace away from socket service.
     pub fn resume_admission(&mut self, revision: u64, workspace: Workspace, now: u64) -> bool {
-        if !self.paused || revision != self.admission_revision || self.kdf_running.is_some() {
+        if !self.authority_allows(now) || !self.paused || revision != self.admission_revision
+            || self.kdf_running.is_some() {
             return false;
         }
         let Some(host) = &mut self.host else { return false; };
@@ -613,7 +843,8 @@ impl SecureRendezvous {
     pub fn begin_reopen(
         &mut self, utc: u64, now: u64, entropy: &mut impl Entropy,
     ) -> io::Result<Option<HostReopen>> {
-        if utc == 0 || self.kdf_running.is_some() || self.availability(now) != Availability::Expired
+        if !self.authority_allows(now) || utc == 0 || self.kdf_running.is_some()
+            || self.availability(now) != Availability::Expired
             || !self.host.as_ref().is_some_and(Host::persistent)
         {
             return Ok(None);
@@ -641,7 +872,7 @@ impl SecureRendezvous {
             return Ok(false);
         }
         self.kdf_running = None;
-        if !std::mem::take(&mut self.reopening) || prepared.revision != self.admission_revision
+        if !self.authority_allows(now) || !std::mem::take(&mut self.reopening) || prepared.revision != self.admission_revision
             || utc == 0 || EpochWindow::at(utc).current != prepared.epoch
         {
             return Ok(false);
@@ -692,7 +923,7 @@ impl SecureRendezvous {
         &mut self, seat: super::SeatId, peer: SocketAddrV4, now: u64,
         challenge: &[u8; 16], join_fields: &[u8], proof: &[u8; 32],
     ) -> bool {
-        self.host.as_mut().is_some_and(|host| host.verify_attach(seat, peer, now, challenge, join_fields, proof))
+        self.authority_allows(now) && self.host.as_mut().is_some_and(|host| host.verify_attach(seat, peer, now, challenge, join_fields, proof))
     }
 
     pub fn take_seat_control(&mut self, seat: super::SeatId, now: u64)
@@ -702,7 +933,8 @@ impl SecureRendezvous {
     }
 
     pub fn attached(&mut self, seat: super::SeatId, now: u64) -> bool {
-        self.host.as_mut().is_some_and(|host| host.commit_seat(seat, now))
+        self.authority_allows(now)
+            && self.host.as_mut().is_some_and(|host| host.commit_seat(seat, now))
     }
 
     pub fn release(&mut self, seat: super::SeatId) -> bool {
@@ -762,6 +994,9 @@ impl SecureRendezvous {
         self.ticked = true;
         let now = self.monotonic.max(self.clock.observe(now_ms));
         self.monotonic = now;
+        if !self.authority_allows(now) {
+            return Ok(());
+        }
         if self.paused {
             self.availability(now);
             return Ok(());
@@ -797,6 +1032,10 @@ impl SecureRendezvous {
                 ));
             self.dht.0.plan_preview(due_in, preview);
         }
+        let now = self.sample();
+        if !self.authority_allows(now) {
+            return Ok(());
+        }
         self.dht.tick();
         let now = self.sample();
         if self.advertised {
@@ -824,6 +1063,9 @@ impl SecureRendezvous {
         }
         while let Some(event) = self.dht.next_event() {
             let now = self.sample();
+            if !self.authority_allows(now) {
+                return Ok(());
+            }
             let had_peer = self.progress.peer_record_seen;
             match event.kind {
                 OBSERVED if self.advertised => self.observe(&event, now)?,
@@ -849,7 +1091,7 @@ impl SecureRendezvous {
             self.promote_ready(epoch, now)?;
         }
         let now = self.sample();
-        if self.availability(now) == Availability::Open {
+        if self.authority_allows(now) && self.availability(now) == Availability::Open {
             self.send_probes(epoch, now, entropy)?;
         }
         Ok(())
@@ -2166,6 +2408,151 @@ mod tests {
         let received = socket.recv(&mut packet).unwrap();
         assert_eq!(received, PACKET_LEN);
         packet
+    }
+
+    #[test]
+    fn elected_successor_keeps_the_room_routes_and_original_invite_windows() {
+        use super::super::authority::{AuthorityRoster, LeaseAttempt, Voter};
+        use super::super::migration::{MemberRoute, MigrationInvite, MigrationState};
+        use super::super::pair_session::PairSession;
+        use super::super::pairs::PairIdentity;
+
+        let room = [1; 16];
+        let mut first = Voter::new(room, [2; 16], &mut random).unwrap();
+        let mut second = Voter::new(room, [3; 16], &mut |out: &mut [u8]| {
+            out.fill(0x29);
+            Ok(())
+        }).unwrap();
+        let voters = AuthorityRoster::new(room, 3, &[first.identity(), second.identity()]).unwrap();
+        assert!(first.register(&voters) && second.register(&voters));
+        let attempt = LeaseAttempt::begin(&voters, &second, 5, 1, 0, &mut random).unwrap();
+        let request = attempt.request();
+        let ballots = [
+            first.vote(&voters, request, 1).unwrap(),
+            second.vote(&voters, request, 1).unwrap(),
+        ];
+        let lease = attempt.finish(&voters, &ballots, 2).unwrap();
+        let wall = 38_000_000;
+        let mut members = [None; 8];
+        members[0] = Some(MemberRoute { member: [2; 16], virtual_ip: Ipv4Addr::new(10, 0, 0, 2) });
+        members[1] = Some(MemberRoute { member: [3; 16], virtual_ip: Ipv4Addr::new(10, 0, 0, 3) });
+        let snapshot_owner = std::sync::Arc::new(());
+        let snapshot = || {
+            let mut state = MigrationState::new((room, 4, 3), 4, Some(MigrationInvite {
+            deadline_ms: wall + 45_000,
+            display_until_ms: wall + 30_000,
+            current: RoomCode::parse([b'1'; 8]).unwrap(),
+            previous: Some((RoomCode::parse([b'2'; 8]).unwrap(), wall + 15_000)),
+        }), members).unwrap();
+            state.bind_cohort(voters.fingerprint(), std::sync::Arc::downgrade(&snapshot_owner));
+            state
+        };
+        let a_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        let dht = Rendezvous(crate::room::Room::new(bind, &[], false).unwrap());
+        let endpoint = socket_addr(&a_socket);
+        let live = std::sync::Arc::new(());
+        let identity = PairIdentity {
+            room, pair: [9; 16], coordinator_generation: 4, roster_generation: 2,
+            members: [[2; 16], [3; 16]],
+        };
+        let mut member_pair = PairSession::new(identity, [2; 16], &[0x9a; 32], [1; 16], 40,
+            40, std::sync::Arc::downgrade(&live)).unwrap();
+        let mut successor_pair = PairSession::new(identity, [3; 16], &[0x9a; 32], [2; 16], 40,
+            40, std::sync::Arc::downgrade(&live)).unwrap();
+        assert!(snapshot().follow(&mut first, &voters, (request, &ballots), &mut member_pair, 2).is_none());
+        let successor_endpoint = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 19);
+        let probe = member_pair.probe(6).unwrap();
+        let answer = successor_pair.receive_probe(endpoint, &probe, 7).unwrap().reply.unwrap();
+        let confirm = member_pair.receive_probe(successor_endpoint, &answer, 8).unwrap().reply.unwrap();
+        let confirmed = successor_pair.receive_probe(endpoint, &confirm, 9).unwrap().reply.unwrap();
+        assert_eq!(member_pair.receive_probe(successor_endpoint, &confirmed, 10).unwrap().established, Some(successor_endpoint));
+        let mut follower = snapshot().follow(&mut first, &voters, (request, &ballots), &mut member_pair, 10).unwrap();
+        assert!(snapshot().follow(&mut first, &voters, (request, &ballots), &mut member_pair, 10).is_none());
+        let next = snapshot().authorize(lease, &voters, [3; 16], 5, (10, wall),
+            &[successor_pair.successor_route().unwrap()]).unwrap();
+        let result = SecureRendezvous::new_successor(dht, next, None, (10, wall), &mut random).unwrap();
+        let mut driver = result.driver;
+        let host = driver.host.as_ref().unwrap();
+        assert_eq!(host.room_id(), room);
+        assert_eq!(host.coordinator_generation(), 5);
+        assert_eq!(host.admission_deadline(), 45_010);
+        let mut seats = result.seats.into_iter().flatten();
+        let mut member = seats.next().unwrap();
+        assert!(seats.next().is_none());
+        assert_eq!(member.route.endpoint, endpoint);
+        assert!(driver.seat_live(member.seat, 3));
+        let rotation = driver.rotation.as_ref().unwrap();
+        assert_eq!(rotation.display_until, Some(30_010));
+        assert_eq!(rotation.grace.as_ref().unwrap().until, 15_010);
+        let mut ids = [[0; 16]; 8];
+        ids[0] = [2; 16];
+        ids[1] = [3; 16];
+        let roster = super::super::member_control::Roster::new(3, [3; 16], ids).unwrap();
+        use super::super::member_control::MemberSide;
+        let grant = member.route.control.grant();
+        let mut wrong = successor_pair.successor_route().unwrap()
+            .member_control(&[0; 32], grant, MemberSide::Member);
+        let mut output = [0; 200];
+        let len = member.route.control.seal_roster(roster, &mut output).unwrap();
+        assert!(wrong.open_roster(&output[..len]).is_none());
+        assert_eq!(follower.open_roster(&output[..len]).unwrap().members(), roster.members());
+        assert!(follower.open_roster(&output[..len]).is_none());
+        use super::super::authority_control::{Message, SUCCESSOR_ATTACHED};
+        let mut attached = [0; 40];
+        let len = Message::encode(SUCCESSOR_ATTACHED, &request.digest(), &mut attached).unwrap();
+        let sealed = follower.seal_authority_message(&attached[..len], &mut output).unwrap();
+        let mut opened = [0; 40];
+        assert_eq!(member.route.control.open_authority_message(&output[..sealed], &mut opened), Some(len));
+        assert_eq!(opened, attached);
+        assert!(member.route.control.open_authority_message(&output[..sealed], &mut opened).is_none());
+        let sampled = driver.sample();
+        assert!(driver.migration_snapshot(&roster, members, wall, sampled).is_some());
+        assert!(driver.pause_admission(sampled).is_some());
+        let paused_wire = driver.migration_snapshot(&roster, members, wall, sampled).unwrap().encode();
+        assert_eq!(paused_wire[40..80], [0; 40]);
+        assert!(!driver.retire_coordinator(4, sampled));
+        assert!(driver.retire_coordinator(5, sampled));
+        assert!(driver.retire_coordinator(5, sampled));
+        assert!(!driver.authority_allows(sampled));
+        assert!(driver.seat_live(member.seat, sampled));
+        driver.tick(wall / 1_000 + 4, 4_000, &mut random).unwrap();
+        assert!(matches!(driver.code_display(), CodeDisplay::Inactive));
+        assert_eq!(driver.occupancy(4_000).unwrap().members, 2);
+        assert!(!driver.attached(member.seat, 4_000));
+        assert!(driver.release(member.seat));
+        let remaining = AuthorityRoster::new(room, 4, &[second.identity()]).unwrap();
+        assert_eq!(driver.host.as_ref().unwrap().cohort(), Some(remaining.fingerprint()));
+        assert!(!driver.authority_allows(4_001));
+
+        let dht = Rendezvous(crate::room::Room::new(bind, &[], false).unwrap());
+        let attempt = LeaseAttempt::begin(&voters, &second, 5, 2, 11, &mut random).unwrap();
+        let (a, b) = (
+            first.vote(&voters, attempt.request(), 12).unwrap(),
+            second.vote(&voters, attempt.request(), 12).unwrap(),
+        );
+        let dormant_lease = attempt.finish(&voters, &[a, b], 13).unwrap();
+        assert!(dormant_lease.bound_to([3; 16], 3));
+        assert!(!dormant_lease.bound_to([2; 16], 3));
+        assert!(!dormant_lease.bound_to([3; 16], 4));
+        let mut paused = MigrationState::new((room, 4, 3), 4, None, members).unwrap();
+        paused.bind_cohort(voters.fingerprint(), std::sync::Arc::downgrade(&snapshot_owner));
+        let mut orphan = Voter::new(room, [3; 16], &mut random).unwrap();
+        let singleton = AuthorityRoster::new(room, 4, &[orphan.identity()]).unwrap();
+        assert!(orphan.register(&singleton));
+        let solo = LeaseAttempt::begin(&singleton, &orphan, 6, 1, 11, &mut random).unwrap();
+        let vote = orphan.vote(&singleton, solo.request(), 12).unwrap();
+        let forged = solo.finish(&singleton, &[vote], 13).unwrap();
+        assert!(paused.authorize(forged, &singleton, [3; 16], 6, (13, wall), &[]).is_none());
+        let next = paused.authorize(dormant_lease, &voters, [3; 16], 5, (13, wall),
+            &[successor_pair.successor_route().unwrap()]).unwrap();
+        let mut dormant = SecureRendezvous::new_successor(dht, next, None, (13, wall), &mut random)
+            .unwrap().driver;
+        assert_eq!(dormant.occupancy(13).unwrap().members, 2);
+        assert_eq!(dormant.availability(13), Availability::Expired);
+        assert!(matches!(dormant.code_display(), CodeDisplay::Inactive));
+        assert!(!dormant.advertised);
+        assert!(dormant.workspace.is_none() && dormant.code.is_none());
     }
 
     #[test]

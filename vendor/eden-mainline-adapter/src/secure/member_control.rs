@@ -8,9 +8,12 @@ use super::seats::SeatId;
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit, Nonce, Tag};
 use hkdf::Hkdf;
 use sha2::Sha256;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
+use super::authority::{AuthorityRoster, Voter, VoterIdentity};
+use super::authority_control::{Message, PAYLOAD_MAX as AUTHORITY_MESSAGE_MAX};
 use super::control::Grant;
+use super::migration::{MigrationState, SNAPSHOT_BYTES};
 use super::pair_session::PairSession;
 use super::pairs::PairIdentity;
 
@@ -19,9 +22,16 @@ const TAG_BYTES: usize = 16;
 const INTRO_BYTES: usize = 140;
 const INTRO_KIND: u8 = 1;
 const ROSTER_KIND: u8 = 2;
+const MIGRATION_KIND: u8 = 3;
 const ADDRESSES_KIND: u8 = 4;
 const ADDRESSES_BYTES: usize = 8 + 8 * 4;
 pub const ROSTER_ADDRESSES_FRAME_LEN: usize = ADDRESSES_BYTES + CONTROL_OVERHEAD;
+const VOTER_KEY_KIND: u8 = 5;
+const VOTER_ROSTER_KIND: u8 = 6;
+const AUTHORITY_KIND: u8 = 7;
+const VOTER_ROSTER_BYTES: usize = 8 + 8 * 32;
+pub const VOTER_KEY_FRAME_LEN: usize = 32 + CONTROL_OVERHEAD;
+pub const VOTER_ROSTER_FRAME_LEN: usize = VOTER_ROSTER_BYTES + CONTROL_OVERHEAD;
 const ROSTER_BYTES: usize = 8 + 16 + 8 * 16;
 pub(super) const MAX_LIFETIME_MS: u32 = 12_000;
 pub const CONTROL_OVERHEAD: usize = HEADER_BYTES + TAG_BYTES;
@@ -50,26 +60,58 @@ pub(super) struct ActiveMembers {
     generation: u64,
     coordinator: Option<[u8; 16]>,
     addresses: Option<RosterAddresses>,
+    pub(super) cohort: Option<[u8; 32]>,
+    pub(super) fenced: bool,
+    pub(super) coordinator_key: Option<[u8; 32]>,
+    registrations: [Option<VoterIdentity>; 7],
     guests: [Option<(SeatId, [u8; 16])>; 7],
 }
 
 impl ActiveMembers {
+    pub(super) fn seed_coordinator(&mut self, member: [u8; 16]) {
+        self.coordinator = Some(member);
+    }
+
+    pub(super) fn coordinator(&self) -> Option<[u8; 16]> {
+        self.coordinator
+    }
+
     pub(super) fn add(&mut self, seat: SeatId, id: [u8; 16], generation: u64) {
         if let Some(slot) = self.guests.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some((seat, id));
             self.generation = generation;
+            self.cohort = None;
             self.addresses = None;
         }
     }
 
     pub(super) fn remove(&mut self, seat: SeatId, generation: u64) {
         for slot in &mut self.guests {
-            if slot.is_some_and(|(s, _)| s == seat) {
+            if let Some((_, member)) = slot.filter(|(s, _)| *s == seat) {
                 *slot = None;
+                if let Some(key) = self.registrations.iter_mut()
+                    .find(|key| key.is_some_and(|id| id.member == member))
+                {
+                    *key = None;
+                }
             }
         }
         self.generation = generation;
+        self.cohort = None;
         self.addresses = None;
+    }
+
+    pub(super) fn remaining_chair(&mut self, room: [u8; 16]) {
+        if !self.fenced || self.guests.iter().any(Option::is_some) {
+            return;
+        }
+        if let (Some(member), Some(verification_key)) = (self.coordinator, self.coordinator_key) {
+            // No guest remains to carry a roster frame. This only supplies
+            // the expected digest. A joint commit is still required.
+            let chair = VoterIdentity { member, verification_key };
+            self.cohort = AuthorityRoster::new(room, self.generation, &[chair])
+                .map(|roster| roster.fingerprint());
+        }
     }
 
     fn matches(&self, roster: Roster, seat: SeatId, member: [u8; 16]) -> bool {
@@ -96,7 +138,12 @@ pub struct MemberControl {
     send: Zeroizing<[u8; 32]>,
     receive: Zeroizing<[u8; 32]>,
     roster: Option<Roster>,
-    mapped: bool,
+    addresses: Option<RosterAddresses>,
+    voter_key_sent: bool,
+    voter_roster_seen: bool,
+    cohort: Option<[u8; 32]>,
+    latest_snapshot: Option<Arc<()>>,
+    adopted: Arc<std::sync::atomic::AtomicBool>,
     introduced: [[u8; 16]; 7],
     generation: Option<Arc<()>>,
     // Ownership stays with the authenticated connection. A removed member
@@ -130,7 +177,12 @@ impl MemberControl {
             send,
             receive,
             roster: None,
-            mapped: false,
+            addresses: None,
+            voter_key_sent: false,
+            voter_roster_seen: false,
+            cohort: None,
+            latest_snapshot: None,
+            adopted: Arc::default(),
             introduced: [[0; 16]; 7],
             generation: None,
             peers: std::array::from_fn(|_| None),
@@ -160,7 +212,10 @@ impl MemberControl {
         let len = self.seal(ROSTER_KIND, &roster.encode(), output)?;
         current.coordinator = Some(roster.coordinator);
         self.roster = Some(roster);
-        self.mapped = false;
+        self.addresses = None;
+        self.voter_roster_seen = false;
+        self.cohort = None;
+        self.latest_snapshot = None;
         self.introduced = [[0; 16]; 7];
         Some(len)
     }
@@ -183,7 +238,10 @@ impl MemberControl {
             }
         }
         self.roster = Some(roster);
-        self.mapped = false;
+        self.addresses = None;
+        self.voter_roster_seen = false;
+        self.cohort = None;
+        self.latest_snapshot = None;
         self.introduced = [[0; 16]; 7];
         Some(roster)
     }
@@ -194,7 +252,7 @@ impl MemberControl {
         &mut self, map: RosterAddresses, output: &mut [u8],
     ) -> Option<usize> {
         let roster = self.roster?;
-        if self.side != MemberSide::Coordinator || self.mapped || !map.matches(roster) {
+        if self.side != MemberSide::Coordinator || self.addresses.is_some() || !map.matches(roster) {
             return None;
         }
         let (seat, active) = self.authority.as_ref()?;
@@ -207,14 +265,14 @@ impl MemberControl {
         }
         let len = self.seal(ADDRESSES_KIND, &map.encode(), output)?;
         current.addresses = Some(map);
-        self.mapped = true;
+        self.addresses = Some(map);
         Some(len)
     }
 
     /// A map applies to the current authenticated roster only.
     pub fn open_addresses(&mut self, frame: &[u8]) -> Option<RosterAddresses> {
         let roster = self.roster?;
-        if self.side != MemberSide::Member || self.mapped {
+        if self.side != MemberSide::Member || self.addresses.is_some() {
             return None;
         }
         let mut payload = [0; ADDRESSES_BYTES];
@@ -224,8 +282,123 @@ impl MemberControl {
             return None;
         }
         self.rx = sequence;
-        self.mapped = true;
+        self.addresses = Some(map);
         Some(map)
+    }
+
+    /// Register the process-local voting key over the admitted member channel.
+    pub fn seal_voter_key(&mut self, voter: &Voter, output: &mut [u8]) -> Option<usize> {
+        let identity = voter.identity();
+        if self.side != MemberSide::Member || self.voter_key_sent
+            || voter.room() != self.grant.room || identity.member != self.grant.member
+        {
+            return None;
+        }
+        let len = self.seal(VOTER_KEY_KIND, &identity.verification_key, output)?;
+        self.voter_key_sent = true;
+        Some(len)
+    }
+
+    /// Read a key only from its committed seat. Later packets cannot change it.
+    pub fn open_voter_key(&mut self, frame: &[u8]) -> Option<VoterIdentity> {
+        if self.side != MemberSide::Coordinator {
+            return None;
+        }
+        let mut verification_key = [0; 32];
+        let sequence = self.open(frame, VOTER_KEY_KIND, &mut verification_key)?;
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&verification_key).ok()?;
+        if key.is_weak() {
+            return None;
+        }
+        let (seat, active) = self.authority.as_ref()?;
+        let active = active.upgrade()?;
+        let mut current = active.try_lock().ok()?;
+        if !current.guests.contains(&Some((*seat, self.grant.member)))
+            || current.registrations.iter().flatten().any(|id| {
+                id.member == self.grant.member || id.verification_key == verification_key
+            })
+        {
+            return None;
+        }
+        let identity = VoterIdentity { member: self.grant.member, verification_key };
+        *current.registrations.iter_mut().find(|slot| slot.is_none())? = Some(identity);
+        self.rx = sequence;
+        Some(identity)
+    }
+
+    /// Send the proposed voting cohort for this exact committed member roster.
+    /// Each guest key must come from that seat's authenticated registration.
+    pub fn seal_voter_roster(
+        &mut self, voters: &AuthorityRoster, coordinator: &Voter, output: &mut [u8],
+    ) -> Option<usize> {
+        let roster = self.roster?;
+        let chair = coordinator.identity();
+        if self.side != MemberSide::Coordinator || self.voter_roster_seen
+            || coordinator.room() != self.grant.room || chair.member != roster.coordinator
+            || voters.scope() != (self.grant.room, roster.generation)
+            || !voters.members().eq(roster.members().iter().copied())
+        {
+            return None;
+        }
+        let (seat, active) = self.authority.as_ref()?;
+        let active = active.upgrade()?;
+        let mut current = active.try_lock().ok()?;
+        if !current.matches(roster, *seat, self.grant.member)
+            || current.cohort.is_some_and(|digest| digest != voters.fingerprint())
+            || current.coordinator_key.is_some_and(|key| key != chair.verification_key)
+            || !voters.voters().all(|id| {
+                if id.member == chair.member {
+                    id == chair
+                } else {
+                    current.registrations.contains(&Some(id))
+                }
+            })
+        {
+            return None;
+        }
+        let mut body = [0; VOTER_ROSTER_BYTES];
+        body[..8].copy_from_slice(&roster.generation.to_be_bytes());
+        for (slot, id) in body[8..].as_chunks_mut::<32>().0.iter_mut().zip(voters.voters()) {
+            *slot = id.verification_key;
+        }
+        let len = self.seal(VOTER_ROSTER_KIND, &body, output)?;
+        current.coordinator_key = Some(chair.verification_key);
+        current.cohort = Some(voters.fingerprint());
+        current.fenced = true;
+        self.voter_roster_seen = true;
+        Some(len)
+    }
+
+    /// Authenticate the cohort against the current roster and our local key.
+    /// After initial registration, the voter still requires a joint commit.
+    pub fn open_voter_roster(&mut self, voter: &Voter, frame: &[u8]) -> Option<AuthorityRoster> {
+        let roster = self.roster?;
+        if self.side != MemberSide::Member || !self.voter_key_sent || self.voter_roster_seen
+            || voter.room() != self.grant.room || voter.identity().member != self.grant.member
+        {
+            return None;
+        }
+        let mut body = [0; VOTER_ROSTER_BYTES];
+        let sequence = self.open(frame, VOTER_ROSTER_KIND, &mut body)?;
+        let (generation, keys) = body.split_first_chunk::<8>()?;
+        let keys = keys.as_chunks::<32>().0;
+        if u64::from_be_bytes(*generation) != roster.generation
+            || keys[roster.count()..].iter().any(|key| *key != [0; 32])
+        {
+            return None;
+        }
+        let mut identities = [voter.identity(); 8];
+        for ((id, member), key) in identities.iter_mut().zip(roster.members()).zip(keys) {
+            *id = VoterIdentity { member: *member, verification_key: *key };
+        }
+        if !identities[..roster.count()].contains(&voter.identity()) {
+            return None;
+        }
+        let voters = AuthorityRoster::new(self.grant.room, roster.generation, &identities[..roster.count()])?;
+        self.rx = sequence;
+        self.voter_roster_seen = true;
+        self.cohort = Some(voters.fingerprint());
+        Some(voters)
     }
 
     fn next_roster(&self, roster: Roster) -> bool {
@@ -236,6 +409,52 @@ impl MemberControl {
             && self.roster.is_none_or(|old| {
                 old.generation < roster.generation && old.coordinator == roster.coordinator
             })
+    }
+
+    /// Carry election control over the reliable admitted connection, including
+    /// the same connection's replacement after a verified succession.
+    pub fn seal_authority_message(&mut self, payload: &[u8], output: &mut [u8]) -> Option<usize> {
+        let (local, _) = self.authority_members()?;
+        let message = Message::decode(payload)?;
+        if !message.matches_sender(self.grant.room, local) {
+            return None;
+        }
+        self.seal(AUTHORITY_KIND, payload, output)
+    }
+
+    pub fn open_authority_message(&mut self, frame: &[u8], output: &mut [u8]) -> Option<usize> {
+        let (_, remote) = self.authority_members()?;
+        let len = frame.len().checked_sub(CONTROL_OVERHEAD)?;
+        if len > AUTHORITY_MESSAGE_MAX {
+            return None;
+        }
+        let plaintext = output.get_mut(..len)?;
+        let sequence = self.open(frame, AUTHORITY_KIND, plaintext)?;
+        if !Message::decode(plaintext)
+            .is_some_and(|message| message.matches_sender(self.grant.room, remote))
+        {
+            plaintext.zeroize();
+            return None;
+        }
+        self.rx = sequence;
+        Some(len)
+    }
+
+    fn authority_members(&self) -> Option<([u8; 16], [u8; 16])> {
+        let roster = self.roster?;
+        let member = self.grant.member;
+        let coordinator = roster.coordinator;
+        match self.side {
+            MemberSide::Member => roster.contains(member).then_some((member, coordinator)),
+            MemberSide::Coordinator => {
+                let (seat, active) = self.authority.as_ref()?;
+                let active = active.upgrade()?;
+                let current = active.try_lock().ok()?;
+                (current.coordinator == Some(coordinator)
+                    && current.guests.contains(&Some((*seat, member))))
+                    .then_some((coordinator, member))
+            }
+        }
     }
 
     /// The roster update and introduction travel on the same reliable,
@@ -285,6 +504,53 @@ impl MemberControl {
             member: self.grant.member,
             until_ms,
         })
+    }
+
+    /// Replicate one snapshot over the existing admitted member channel.
+    /// The receiver cannot use it to admit until it has a current lease.
+    pub(super) fn seal_migration(&mut self, snapshot: &MigrationState, output: &mut [u8]) -> Option<usize> {
+        if self.side != MemberSide::Coordinator || !self.migration_matches(snapshot) {
+            return None;
+        }
+        let (seat, active) = self.authority.as_ref()?;
+        let active = active.upgrade()?;
+        let live = active.try_lock().ok()?;
+        if !live.matches(self.roster?, *seat, self.grant.member) {
+            return None;
+        }
+        self.seal(MIGRATION_KIND, &snapshot.encode()[..], output)
+    }
+
+    pub fn open_migration(&mut self, frame: &[u8]) -> Option<MigrationState> {
+        if self.side != MemberSide::Member || frame.len() != SNAPSHOT_BYTES + CONTROL_OVERHEAD {
+            return None;
+        }
+        let mut bytes = Zeroizing::new([0; SNAPSHOT_BYTES]);
+        let sequence = self.open(frame, MIGRATION_KIND, &mut bytes[..])?;
+        let mut snapshot = MigrationState::decode(&bytes)?;
+        if !self.migration_matches(&snapshot) {
+            return None;
+        }
+        let current = Arc::new(());
+        snapshot.bind_cohort(self.cohort?, Arc::downgrade(&current));
+        snapshot.share_adoption(self.adopted.clone());
+        self.latest_snapshot = Some(current);
+        self.rx = sequence;
+        Some(snapshot)
+    }
+
+    pub(super) fn migration_binding(&self) -> Option<(Roster, RosterAddresses)> {
+        Some((self.roster?, self.addresses?))
+    }
+
+    fn migration_matches(&self, snapshot: &MigrationState) -> bool {
+        let Some((roster, addresses)) = self.migration_binding() else { return false; };
+        let (room, term, generation) = snapshot.scope();
+        room == self.grant.room && term == self.grant.coordinator_generation
+            && generation == roster.generation()
+            && snapshot.capacity() == self.grant.capacity
+            && snapshot.members().iter().flatten().map(|route| (route.member, route.virtual_ip))
+                .eq(roster.members().iter().copied().zip(addresses.addresses))
     }
 
     // Never recreate a pair traffic key and restart its nonce sequence.
@@ -671,6 +937,148 @@ mod tests {
     }
 
     #[test]
+    fn admitted_authority_channel_authenticates_voter_identity_and_rejects_retired_seat() {
+        use crate::secure::authority_control::{LEASE_VOTE, SUCCESSOR_ATTACHED};
+
+        let mut hub = MemberControl::new(grant(3), &[6; 32], MemberSide::Coordinator);
+        let active = bind(&mut hub, &[3]);
+        let mut member = MemberControl::new(grant(3), &[6; 32], MemberSide::Member);
+        let mut members = [[0; 16]; 8];
+        members[..2].copy_from_slice(&[[2; 16], [3; 16]]);
+        let roster = Roster::new(4, [2; 16], members).unwrap();
+        let mut frame = [0; 544];
+        let len = hub.seal_roster(roster, &mut frame).unwrap();
+        member.open_roster(&frame[..len]).unwrap();
+
+        let mut message = [0; 120];
+        let mut plaintext = [0; 120];
+        let mut ballot = [4; 112];
+        let len = Message::encode(LEASE_VOTE, &ballot, &mut message).unwrap();
+        assert!(member.seal_authority_message(&message[..len], &mut frame).is_none());
+        ballot[32..48].fill(3);
+        let len = Message::encode(LEASE_VOTE, &ballot, &mut message).unwrap();
+        let sealed = member.seal_authority_message(&message[..len], &mut frame).unwrap();
+        assert_eq!(hub.open_authority_message(&frame[..sealed], &mut plaintext), Some(len));
+        assert_eq!(plaintext[..len], message[..len]);
+        assert!(hub.open_authority_message(&frame[..sealed], &mut plaintext).is_none());
+
+        let len = Message::encode(SUCCESSOR_ATTACHED, &[5; 32], &mut message).unwrap();
+        let sealed = member.seal_authority_message(&message[..len], &mut frame).unwrap();
+        active.lock().unwrap().remove(SeatId::from_raw(3).unwrap(), 5);
+        assert!(hub.open_authority_message(&frame[..sealed], &mut plaintext).is_none());
+        assert!(hub.seal_authority_message(&message[..len], &mut frame).is_none());
+    }
+
+    #[test]
+    fn migration_snapshot_reuses_only_the_authenticated_address_map() {
+        use super::super::{migration::{MemberRoute, MigrationInvite}, RoomCode};
+
+        let mut hub = MemberControl::new(grant(3), &[6; 32], MemberSide::Coordinator);
+        let _active = bind(&mut hub, &[3]);
+        let mut member = MemberControl::new(grant(3), &[6; 32], MemberSide::Member);
+        let mut members = [[0; 16]; 8];
+        members[..2].copy_from_slice(&[[2; 16], [3; 16]]);
+        let roster = Roster::new(4, [2; 16], members).unwrap();
+        let mut addresses = [Ipv4Addr::UNSPECIFIED; 8];
+        addresses[0] = Ipv4Addr::new(10, 0, 0, 1);
+        addresses[1] = Ipv4Addr::new(10, 0, 0, 2);
+        let snapshot = |first| {
+            let mut rows = [None; 8];
+            rows[0] = Some(MemberRoute { member: members[0], virtual_ip: first });
+            rows[1] = Some(MemberRoute { member: members[1], virtual_ip: addresses[1] });
+            MigrationState::new(
+                ([1; 16], 1, 4), 8,
+                Some(MigrationInvite { deadline_ms: 6_000, display_until_ms: 2_000,
+                    current: RoomCode::parse([b'A'; 8]).unwrap(), previous: None }),
+                rows,
+            ).unwrap()
+        };
+        let mut roster_frame = [0; ROSTER_BYTES + CONTROL_OVERHEAD];
+        hub.seal_roster(roster, &mut roster_frame).unwrap();
+        member.open_roster(&roster_frame).unwrap();
+        let mut frame = [0; SNAPSHOT_BYTES + CONTROL_OVERHEAD];
+        assert!(hub.seal_migration(&snapshot(addresses[0]), &mut frame).is_none());
+        let mut map = [0; ROSTER_ADDRESSES_FRAME_LEN];
+        hub.seal_addresses(RosterAddresses { generation: 4, addresses }, &mut map).unwrap();
+        assert!(hub.seal_migration(&snapshot(Ipv4Addr::new(10, 0, 0, 3)), &mut frame).is_none());
+        assert_eq!(hub.seal_migration(&snapshot(addresses[0]), &mut frame), Some(frame.len()));
+        assert!(member.open_migration(&frame).is_none());
+        member.open_addresses(&map).unwrap();
+        assert!(member.open_migration(&frame).is_none()); // no authenticated voter roster
+        member.cohort = Some([42; 32]);
+        let old = member.open_migration(&frame).unwrap();
+        assert!(old.current());
+        assert!(member.open_migration(&frame).is_none());
+        let dormant = MigrationState::new(
+            old.scope(), old.capacity(), None, *old.members(),
+        ).unwrap();
+        hub.seal_migration(&dormant, &mut frame).unwrap();
+        let latest = member.open_migration(&frame).unwrap();
+        assert!(!old.current());
+        assert!(latest.current());
+    }
+
+    #[test]
+    fn voting_roster_uses_registered_keys_on_their_committed_channels() {
+        let voter = |member| {
+            Voter::new([1; 16], [member; 16], &mut |out: &mut [u8]| {
+                out.fill(member);
+                Ok(())
+            }).unwrap()
+        };
+        let chair = voter(2);
+        let mut candidate = voter(3);
+        let guest = voter(4);
+        let outsider = voter(5);
+        let mut hub = MemberControl::new(grant(3), &[6; 32], MemberSide::Coordinator);
+        let mut other_hub = MemberControl::new(grant(4), &[7; 32], MemberSide::Coordinator);
+        let mut member = MemberControl::new(grant(3), &[6; 32], MemberSide::Member);
+        let mut other = MemberControl::new(grant(4), &[7; 32], MemberSide::Member);
+        let active = bind(&mut hub, &[3, 4]);
+        other_hub.bind(SeatId::from_raw(4).unwrap(), &active);
+        let mut members = [[0; 16]; 8];
+        members[..3].copy_from_slice(&[[2; 16], [3; 16], [4; 16]]);
+        let roster = Roster::new(4, [2; 16], members).unwrap();
+        let correct = AuthorityRoster::new(
+            [1; 16], 4, &[chair.identity(), candidate.identity(), guest.identity()]
+        ).unwrap();
+        let mut roster_frame = [0; ROSTER_BYTES + CONTROL_OVERHEAD];
+        hub.seal_roster(roster, &mut roster_frame).unwrap();
+        member.open_roster(&roster_frame).unwrap();
+        other_hub.seal_roster(roster, &mut roster_frame).unwrap();
+        other.open_roster(&roster_frame).unwrap();
+
+        let mut key_frame = [0; VOTER_KEY_FRAME_LEN];
+        let mut voting_frame = [0; VOTER_ROSTER_FRAME_LEN];
+        assert!(hub.seal_voter_roster(&correct, &chair, &mut voting_frame).is_none());
+        assert!(member.seal_voter_key(&outsider, &mut key_frame).is_none());
+        assert_eq!(member.seal_voter_key(&candidate, &mut key_frame), Some(key_frame.len()));
+        assert!(other_hub.open_voter_key(&key_frame).is_none());
+        assert!(hub.open_voter_key(&key_frame).is_some_and(|id| id == candidate.identity()));
+        assert!(hub.open_voter_key(&key_frame).is_none());
+        assert!(hub.seal_voter_roster(&correct, &chair, &mut voting_frame).is_none());
+        assert!(other.seal_voter_key(&guest, &mut key_frame).is_some());
+        assert!(other_hub.open_voter_key(&key_frame).is_some());
+        let mut impostor = outsider.identity();
+        impostor.member = guest.identity().member;
+        let forged = AuthorityRoster::new(
+            [1; 16], 4, &[chair.identity(), candidate.identity(), impostor]
+        ).unwrap();
+        assert!(hub.seal_voter_roster(&forged, &chair, &mut voting_frame).is_none());
+        assert_eq!(hub.seal_voter_roster(&correct, &chair, &mut voting_frame), Some(voting_frame.len()));
+        assert!(other.open_voter_roster(&guest, &voting_frame).is_none());
+        assert!(member.open_voter_roster(&outsider, &voting_frame).is_none());
+        let cohort = member.open_voter_roster(&candidate, &voting_frame).unwrap();
+        assert!(cohort.voters().eq(correct.voters()));
+        assert!(candidate.register(&cohort));
+        assert!(!candidate.register(&cohort));
+        assert!(member.open_voter_roster(&candidate, &voting_frame).is_none());
+
+        active.lock().unwrap().remove(SeatId::from_raw(4).unwrap(), 5);
+        assert!(other_hub.seal_voter_roster(&correct, &chair, &mut voting_frame).is_none());
+    }
+
+    #[test]
     fn addresses_are_unique_and_bound_to_one_committed_roster() {
         let mut hub = MemberControl::new(grant(3), &[6; 32], MemberSide::Coordinator);
         let mut other_hub = MemberControl::new(grant(4), &[7; 32], MemberSide::Coordinator);
@@ -768,6 +1176,142 @@ mod tests {
         assert!(pending.into_session(2, [9; 16]).is_none());
         drop(member);
         assert!(kept.seal_data(b"closed", &mut frame).is_none());
+    }
+
+    #[test]
+    fn successive_admissions_preserve_proved_pairs_for_joint_creator_loss() {
+        use super::super::authority::{LeaseAttempt, RosterTransition};
+        use super::super::migration::MemberRoute;
+
+        let room = [1; 16];
+        let mut voters: Vec<_> = (2..=5).map(|id| {
+            Voter::new(room, [id; 16], &mut |out: &mut [u8]| {
+                out.fill(id);
+                Ok(())
+            }).unwrap()
+        }).collect();
+        let active = Arc::new(Mutex::new(ActiveMembers::default()));
+        let mut controls = Vec::new();
+        let mut cohort = None;
+        let mut early = None;
+        let mut late = None;
+        let mut frame = [0; 544];
+        for guest_count in 1..=3 {
+            let generation = guest_count as u64;
+            let newcomer = voters[guest_count].identity().member[0];
+            let seat = SeatId::from_raw(u64::from(newcomer)).unwrap();
+            active.lock().unwrap().add(seat, [newcomer; 16], generation);
+            let mut initial = grant(newcomer);
+            initial.roster_generation = generation - 1;
+            let mut hub = MemberControl::new(initial, &[newcomer; 32], MemberSide::Coordinator);
+            hub.bind(seat, &active);
+            let mut guest = MemberControl::new(initial, &[newcomer; 32], MemberSide::Member);
+            let len = guest.seal_voter_key(&voters[guest_count], &mut frame).unwrap();
+            hub.open_voter_key(&frame[..len]).unwrap();
+            controls.push((hub, guest));
+
+            let ids: Vec<_> = voters[..=guest_count].iter().map(Voter::identity).collect();
+            let next = AuthorityRoster::new(room, generation, &ids).unwrap();
+            let mut names = [[0; 16]; 8];
+            let mut addresses = [Ipv4Addr::UNSPECIFIED; 8];
+            for (index, id) in ids.iter().enumerate() {
+                names[index] = id.member;
+                addresses[index] = Ipv4Addr::new(10, 0, 0, id.member[0]);
+            }
+            let roster = Roster::new(generation, [2; 16], names).unwrap();
+            for ((hub, guest), voter) in controls.iter_mut().zip(&voters[1..]) {
+                let len = hub.seal_roster(roster, &mut frame).unwrap();
+                guest.open_roster(&frame[..len]).unwrap();
+                let map = RosterAddresses { generation, addresses };
+                let len = hub.seal_addresses(map, &mut frame).unwrap();
+                guest.open_addresses(&frame[..len]).unwrap();
+                let len = hub.seal_voter_roster(&next, &voters[0], &mut frame).unwrap();
+                let received = guest.open_voter_roster(voter, &frame[..len]).unwrap();
+                assert_eq!(received.fingerprint(), next.fingerprint());
+            }
+            if let Some(old) = cohort.as_ref() {
+                let draft = RosterTransition::new(old, &next).unwrap();
+                let ballots: Vec<_> = voters[..=guest_count].iter_mut().map(|v| {
+                    v.vote_transition(&draft, generation * 10).unwrap()
+                }).collect();
+                let change = draft.commit(&ballots[..guest_count], &ballots).unwrap();
+                for voter in &mut voters[..=guest_count] {
+                    assert!(voter.install_transition(change));
+                }
+            } else {
+                assert!(voters[0].register(&next) && voters[1].register(&next));
+            }
+            cohort = Some(next);
+
+            if guest_count >= 2 {
+                let id = PairIdentity {
+                    room, pair: [newcomer; 16], coordinator_generation: 1,
+                    roster_generation: generation, members: [[3; 16], [newcomer; 16]],
+                };
+                let intro = Introduction::new(id, Zeroizing::new([9; 32]), 2_000, [None; 4]).unwrap();
+                let mut make = |index: usize, nonce: u8| {
+                    let (hub, guest) = &mut controls[index];
+                    let len = hub.seal_introduction(&intro, &mut frame).unwrap();
+                    guest.open_introduction(&frame[..len], 32).unwrap()
+                        .into_session(32, [nonce; 16]).unwrap()
+                };
+                let (mut candidate, mut peer) = (make(0, 7), make(guest_count - 1, 8));
+                let candidate_address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7);
+                let peer_address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, u16::from(newcomer));
+                let probe = candidate.probe(32).unwrap();
+                let answer = peer.receive_probe(candidate_address, &probe, 33).unwrap().reply.unwrap();
+                let confirm = candidate.receive_probe(peer_address, &answer, 34).unwrap().reply.unwrap();
+                let confirmed = peer.receive_probe(candidate_address, &confirm, 35).unwrap().reply.unwrap();
+                assert_eq!(candidate.receive_probe(peer_address, &confirmed, 36).unwrap().established,
+                    Some(peer_address));
+                if guest_count == 2 {
+                    early = Some((candidate, peer));
+                } else {
+                    late = Some((candidate, peer));
+                }
+            }
+        }
+
+        let old = cohort.unwrap();
+        let mut members = [None; 8];
+        for (slot, voter) in members.iter_mut().zip(&voters) {
+            let member = voter.identity().member;
+            *slot = Some(MemberRoute { member, virtual_ip: Ipv4Addr::new(10, 0, 0, member[0]) });
+        }
+        let state = MigrationState::new((room, 1, 3), 8, None, members).unwrap();
+        let snapshots: Vec<_> = controls.iter_mut().map(|(hub, guest)| {
+            let len = hub.seal_migration(&state, &mut frame).unwrap();
+            guest.open_migration(&frame[..len]).unwrap()
+        }).collect();
+        drop(active);
+
+        let survivors: Vec<_> = voters[1..].iter().map(Voter::identity).collect();
+        let replacement = AuthorityRoster::new(room, 4, &survivors).unwrap();
+        let draft = RosterTransition::new(&old, &replacement).unwrap();
+        let votes: Vec<_> = voters[1..].iter_mut().map(|voter| voter.vote_transition(&draft, 60).unwrap()).collect();
+        assert!(draft.commit(&votes[..2], &votes).is_none());
+        let joint = draft.commit(&votes, &votes).unwrap();
+        for voter in &mut voters[1..] {
+            assert!(voter.install_transition(joint));
+        }
+        let attempt = LeaseAttempt::begin(&replacement, &voters[1], 2, 1, 61, &mut |out: &mut [u8]| {
+            out.fill(7);
+            Ok(())
+        }).unwrap();
+        let request = attempt.request();
+        let votes: Vec<_> = voters[1..].iter_mut().map(|voter| voter.vote(&replacement, request, 62).unwrap()).collect();
+        let lease = attempt.finish(&replacement, &votes, 63).unwrap();
+        let (mut early, mut early_follower) = early.unwrap();
+        let (mut late, mut late_follower) = late.unwrap();
+        let routes = [early.successor_route().unwrap(), late.successor_route().unwrap()];
+        assert!(snapshots[1].follow(&mut voters[2], &replacement, (request, &votes), &mut early_follower, 64).is_some());
+        assert!(snapshots[2].follow(&mut voters[3], &replacement, (request, &votes), &mut late_follower, 64).is_some());
+        let successor = snapshots[0].authorize(lease, &replacement, [3; 16], 2, (64, 0), &routes).unwrap();
+        assert_eq!(successor.members.iter().flatten().count(), 2);
+
+        drop(controls);
+        assert!(early.successor_route().is_none());
+        assert!(late.successor_route().is_none());
     }
 
     #[test]

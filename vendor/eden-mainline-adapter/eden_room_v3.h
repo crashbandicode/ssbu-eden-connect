@@ -299,6 +299,122 @@ uint32_t eden_room_m2_relay_queued(eden_room_m2_pair*, uint64_t sequence);
 uint32_t eden_room_m2_open_packet(eden_room_m2_pair*, const eden_dht_endpoint* direct, const uint8_t*,
     size_t, uint8_t*, size_t, eden_room_m2_result*);
 
+/* Host migration authority. Use the same worker serialization as member control.
+   Voting keys stay on authenticated member channels. Stop handles once after ownership transfer.
+   Pair seal kind 0 uses the hub, kind 1 the proved direct endpoint.
+   eden_room_m2_open_packet result kind 6 is authenticated authority data.
+   Authenticated delivery of an authority message does not make it a valid vote. */
+#define EDEN_ROOM_M3_AUTHORITY_PAYLOAD_MAX 512
+/* Signed M3 messages use EDAE v1 framing inside authenticated carriers.
+ * Encode inputs/output must not alias. Kind returns zero for invalid input.
+ * A valid shape does not prove a signature or grant authority. */
+#define EDEN_ROOM_M3_AUTHORITY_HEADER 8
+#define EDEN_ROOM_M3_AUTHORITY_MAX 512
+#define EDEN_ROOM_M3_REQUEST 1
+#define EDEN_ROOM_M3_LEASE_VOTE 2
+#define EDEN_ROOM_M3_LEASE_CERTIFICATE 3
+#define EDEN_ROOM_M3_TRANSITION_PROPOSAL 4
+#define EDEN_ROOM_M3_TRANSITION_VOTE 5
+#define EDEN_ROOM_M3_TRANSITION_CERTIFICATE 6
+#define EDEN_ROOM_M3_SUCCESSOR_ATTACHED 7
+uint32_t eden_room_m3_authority_encode(uint8_t kind, const uint8_t* body, size_t body_len,
+                                     uint8_t output[512], size_t* written);
+uint8_t eden_room_m3_authority_kind(const uint8_t* frame, size_t len);
+uint32_t eden_room_m3_lease_reference(const uint8_t request[184], uint8_t digest[32]);
+/* Reliable EDMI kind 7 and the same framing on both old and successor controls. */
+/* Old host only. Fence the expected term but leave active transport and seats alive. */
+uint32_t eden_room_m3_retire(void* host, uint64_t expected_term, uint64_t now_ms);
+uint32_t eden_room_m3_control_seal(eden_room_m2_control*, const uint8_t* payload, size_t len,
+                                 uint8_t output[544], size_t* written);
+uint32_t eden_room_m3_control_open(eden_room_m2_control*, const uint8_t* frame, size_t len,
+                                 uint8_t output[512], size_t* written);
+uint32_t eden_room_m3_pair_seal(eden_room_m2_pair*, const uint8_t*, size_t,
+    uint8_t*, size_t, eden_room_m2_result*);
+#define EDEN_ROOM_M3_VOTER_KEY_LEN 64
+#define EDEN_ROOM_M3_VOTER_ROSTER_LEN 296
+#define EDEN_ROOM_M3_LEASE_REQUEST_LEN 184
+#define EDEN_ROOM_M3_BALLOT_LEN 80
+typedef struct eden_room_m3_voter eden_room_m3_voter;
+typedef struct eden_room_m3_roster eden_room_m3_roster;
+typedef struct eden_room_m3_lease_attempt eden_room_m3_lease_attempt;
+typedef struct eden_room_m3_lease eden_room_m3_lease;
+typedef struct {
+    uint8_t member[16], verification_key[32];
+} eden_room_m3_voter_info;
+uint32_t eden_room_m3_voter_open(const uint8_t room[16], const uint8_t member[16],
+    eden_room_v3_entropy, void*, eden_room_m3_voter**, eden_room_m3_voter_info*);
+void eden_room_m3_voter_stop(eden_room_m3_voter*);
+void eden_room_m3_voter_suspend(eden_room_m3_voter*);
+uint32_t eden_room_m3_seal_voter_key(eden_room_m2_control*, const eden_room_m3_voter*,
+    uint8_t out[EDEN_ROOM_M3_VOTER_KEY_LEN]);
+uint32_t eden_room_m3_open_voter_key(eden_room_m2_control*,
+    const uint8_t frame[EDEN_ROOM_M3_VOTER_KEY_LEN], eden_room_m3_voter_info*);
+uint32_t eden_room_m3_roster_open(const uint8_t room[16], uint64_t generation,
+    const eden_room_m3_voter_info*, size_t count, eden_room_m3_roster**);
+void eden_room_m3_roster_stop(eden_room_m3_roster*);
+uint32_t eden_room_m3_seal_voter_roster(eden_room_m2_control*, const eden_room_m3_roster*,
+    const eden_room_m3_voter*, uint8_t out[EDEN_ROOM_M3_VOTER_ROSTER_LEN]);
+uint32_t eden_room_m3_open_voter_roster(eden_room_m2_control*, const eden_room_m3_voter*,
+    const uint8_t frame[EDEN_ROOM_M3_VOTER_ROSTER_LEN], eden_room_m3_roster**);
+uint32_t eden_room_m3_voter_register(eden_room_m3_voter*, const eden_room_m3_roster*);
+uint32_t eden_room_m3_lease_begin(const eden_room_m3_voter*, const eden_room_m3_roster*,
+    uint64_t term, uint64_t sequence, uint64_t now_ms, eden_room_v3_entropy, void*,
+    eden_room_m3_lease_attempt**, uint8_t out[EDEN_ROOM_M3_LEASE_REQUEST_LEN]);
+uint32_t eden_room_m3_lease_vote(eden_room_m3_voter*, const eden_room_m3_roster*, uint64_t now_ms,
+    const uint8_t request[EDEN_ROOM_M3_LEASE_REQUEST_LEN], uint8_t out[EDEN_ROOM_M3_BALLOT_LEN]);
+typedef struct {
+    uint8_t member[16];
+    uint64_t term, sequence;
+} eden_room_m3_authority_info;
+/* Verify the survivor's live vote and quorum before selecting a proved route. */
+uint32_t eden_room_m3_accept_certificate(eden_room_m3_voter*, const eden_room_m3_roster*,
+    uint64_t now_ms, const uint8_t request[EDEN_ROOM_M3_LEASE_REQUEST_LEN],
+    const uint8_t (*ballots)[EDEN_ROOM_M3_BALLOT_LEN], size_t count, eden_room_m3_authority_info*);
+/* Consumes and nulls the attempt once argument parsing succeeds, including a refused quorum. */
+uint32_t eden_room_m3_lease_finish(eden_room_m3_lease_attempt**, const eden_room_m3_roster*,
+    uint64_t now_ms, const uint8_t (*ballots)[EDEN_ROOM_M3_BALLOT_LEN], size_t count,
+    eden_room_m3_lease**);
+void eden_room_m3_lease_attempt_stop(eden_room_m3_lease_attempt*);
+void eden_room_m3_lease_stop(eden_room_m3_lease*);
+uint32_t eden_room_m3_transition_reference(const eden_room_m3_roster* old_roster,
+                                            const eden_room_m3_roster* next_roster, uint8_t digest[32]);
+uint32_t eden_room_m3_transition_vote(eden_room_m3_voter*, const eden_room_m3_roster* old_roster,
+    const eden_room_m3_roster* new_roster, uint64_t now_ms, uint8_t out[EDEN_ROOM_M3_BALLOT_LEN]);
+uint32_t eden_room_m3_transition_commit(eden_room_m3_voter*, const eden_room_m3_roster* old_roster,
+    const eden_room_m3_roster* new_roster, const uint8_t (*old_ballots)[EDEN_ROOM_M3_BALLOT_LEN],
+    size_t old_count, const uint8_t (*new_ballots)[EDEN_ROOM_M3_BALLOT_LEN], size_t new_count);
+
+#define EDEN_ROOM_M3_SNAPSHOT_LEN 284
+typedef struct eden_room_m3_snapshot eden_room_m3_snapshot;
+typedef struct {
+    uint64_t seat;
+    uint8_t member[16], virtual_ip[4];
+    eden_dht_endpoint peer;
+    eden_room_m2_control* control;
+} eden_room_m3_restored_route;
+/* Create a follower control for a verified successor on the existing pair.
+   On success stop the returned handle with eden_room_m2_control_stop. */
+uint32_t eden_room_m3_follow(const eden_room_m3_snapshot*, eden_room_m3_voter*,
+    const eden_room_m3_roster*, eden_room_m2_pair*, uint64_t now_ms,
+    const uint8_t request[EDEN_ROOM_M3_LEASE_REQUEST_LEN],
+    const uint8_t (*ballots)[EDEN_ROOM_M3_BALLOT_LEN], size_t count, eden_room_m2_control**);
+uint32_t eden_room_m3_seal_snapshot(eden_room_v3_handle*, eden_room_m2_control*,
+    uint64_t utc_ms, uint64_t now_ms, uint8_t out[EDEN_ROOM_M3_SNAPSHOT_LEN]);
+uint32_t eden_room_m3_open_snapshot(eden_room_m2_control*,
+    const uint8_t frame[EDEN_ROOM_M3_SNAPSHOT_LEN], eden_room_m3_snapshot**);
+void eden_room_m3_snapshot_stop(eden_room_m3_snapshot*);
+uint32_t eden_room_m3_room_lease(eden_room_v3_handle*, eden_room_m3_lease**, uint64_t now_ms);
+uint32_t eden_room_m3_suspend(eden_room_v3_handle*, uint64_t now_ms);
+/* Lend the same bound socket via the send callback. Keep the live pair handles.
+   Install the returned routes and controls before the first tick. An empty slot has seat == 0.
+   Stop each owned control with eden_room_m2_control_stop on departure or replacement.
+   The lease is consumed and nulled when verification starts. The snapshot stays owned by the caller. */
+uint32_t eden_room_m3_open_successor(const eden_room_m1_host_config*, const eden_dht_endpoint* seeds,
+    size_t seed_count, const eden_room_m3_snapshot*, const eden_room_m3_voter*,
+    const eden_room_m3_roster*, eden_room_m3_lease**, uint64_t term, uint64_t utc_ms,
+    uint64_t now_ms, eden_room_m2_pair* const* pairs, size_t pair_count,
+    eden_room_m3_restored_route routes[7], eden_room_v3_handle**);
+
 #ifdef __cplusplus
 }
 static_assert(sizeof(eden_room_v3_display_state) == 16);

@@ -129,6 +129,10 @@ pub struct EpochSecret {
 }
 
 impl EpochSecret {
+    pub(super) fn inactive() -> Self {
+        Self { epoch: 0, root: Zeroizing::new([0; 32]), room_tag: [0; 16] }
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
     }

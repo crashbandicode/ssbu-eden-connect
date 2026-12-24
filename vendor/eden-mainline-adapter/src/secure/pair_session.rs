@@ -1,13 +1,14 @@
 //! Single pair transport state shared by the direct and relayed paths.
 
 use std::net::SocketAddrV4;
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit, Nonce, Tag};
 use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
+use super::authority_control::{Message, PAYLOAD_MAX};
 use super::pair_delivery::Delivery;
 use super::pairs::{
     Cutover, PairIdentity, PairTransport, ProbeAction, ProbeKey, RouteProof, Transport,
@@ -20,11 +21,13 @@ const OFFER: u8 = 2;
 const ACCEPT: u8 = 3;
 const FALLBACK: u8 = 4;
 const DELIVERY_ACK: u8 = 5;
+const AUTHORITY: u8 = 6;
 const RETAINED: u8 = 1;
 const ACK_BYTES: usize = 8;
 const SWITCH_BYTES: usize = 16;
 pub const PAIR_OVERHEAD: usize = HEADER + TAG;
 pub const PAIR_PAYLOAD_MAX: usize = 1_024;
+pub const AUTHORITY_PAYLOAD_MAX: usize = PAYLOAD_MAX;
 
 struct FrameKeys {
     tx: Zeroizing<[u8; 32]>,
@@ -38,6 +41,7 @@ pub enum PairPacket {
     DirectActive,
     Fallback,
     DeliveryAcknowledged(u64),
+    Authority(usize),
 }
 
 /// One instance per negotiated pair. Both members keep the hub connection
@@ -51,12 +55,18 @@ pub struct PairSession {
     controls: FrameKeys,
     data: FrameKeys,
     ack: FrameKeys,
+    authority: FrameKeys,
+    authority_sent: u64,
+    authority_seen: u64,
+    migration: Zeroizing<[u8; 32]>,
+    migrated_term: u64,
     delivery: Delivery,
     ack_sent: u64,
     ack_seen: u64,
     control_sent: u64,
     control_seen: u64,
     direct_ended: bool,
+    successor_route: Option<Arc<()>>,
 }
 
 impl PairSession {
@@ -100,6 +110,7 @@ impl PairSession {
                 rx: derive(side ^ 1),
             }
         };
+        let migration = keys(b"multi/v5/pair/migration");
         Some(Self {
             peer,
             identity,
@@ -109,17 +120,49 @@ impl PairSession {
             controls: keys(b"multi/v5/pair/switch"),
             data: keys(b"multi/v5/pair/data"),
             ack: keys(b"multi/v5/pair/delivery-ack"),
+            authority: keys(b"multi/v5/pair/authority"),
+            authority_sent: 0,
+            authority_seen: 0,
+            migration: if side == 0 { migration.tx } else { migration.rx },
+            migrated_term: identity.coordinator_generation,
             delivery: Delivery::new(),
             ack_sent: 0,
             ack_seen: 0,
             control_sent: 0,
             control_seen: 0,
             direct_ended: false,
+            successor_route: None,
         })
     }
 
     pub fn identity(&self) -> PairIdentity {
         self.identity
+    }
+
+    /// The caller must retain this live session and its transport on the same
+    /// socket. A relayed or failed pair cannot be installed as a direct route.
+    pub fn successor_route(&mut self) -> Option<super::migration::VerifiedRoute> {
+        if self.peer.strong_count() == 0 || self.direct_ended {
+            return None;
+        }
+        let endpoint = self.proof.route()?;
+        let live = self.successor_route.get_or_insert_with(Default::default);
+        Some(super::migration::VerifiedRoute::new(
+            self.identity,
+            usize::from(self.side),
+            endpoint,
+            self.peer.clone(),
+            Arc::downgrade(live),
+            self.migration.clone(),
+        ))
+    }
+
+    pub(super) fn advance_migration(&mut self, term: u64) -> bool {
+        if term <= self.migrated_term {
+            return false;
+        }
+        self.migrated_term = term;
+        true
     }
 
     pub fn probe(&mut self, now_ms: u64) -> Option<[u8; super::pairs::PROBE_LEN]> {
@@ -248,6 +291,23 @@ impl PairSession {
         Some((path, size))
     }
 
+    /// Carry signed authority messages separately from ordered gameplay.
+    /// The caller retries the transaction if the peer is temporarily unreachable.
+    pub fn seal_authority(&mut self, payload: &[u8], output: &mut [u8]) -> Option<(Transport, usize)> {
+        let message = Message::decode(payload)?;
+        if self.peer.strong_count() == 0
+            || !message.matches_sender(self.identity.room, self.identity.members[usize::from(self.side)])
+        {
+            return None;
+        }
+        let path = self.proof.route().filter(|_| !self.direct_ended)
+            .map_or(Transport::Hub, Transport::Direct);
+        let sequence = self.authority_sent.checked_add(1)?;
+        let size = self.seal(&self.authority.tx, [AUTHORITY, 0], sequence, payload, output)?;
+        self.authority_sent = sequence;
+        Some((path, size))
+    }
+
     pub fn open(&mut self, from: Transport, frame: &[u8], output: &mut [u8]) -> Option<PairPacket> {
         if self.peer.strong_count() == 0
             || !(PAIR_OVERHEAD + 1..=PAIR_OVERHEAD + PAIR_PAYLOAD_MAX).contains(&frame.len())
@@ -299,6 +359,24 @@ impl PairSession {
             self.ack_seen = sequence;
             return Some(PairPacket::DeliveryAcknowledged(delivered));
         }
+        if kind == AUTHORITY {
+            if len > AUTHORITY_PAYLOAD_MAX || sequence <= self.authority_seen
+                || matches!(from, Transport::Direct(source)
+                    if self.direct_ended || self.proof.route() != Some(source))
+            {
+                return None;
+            }
+            let plaintext = output.get_mut(..len)?;
+            open(&self.authority.rx, sequence, header, body, tag, plaintext)?;
+            if !Message::decode(plaintext).is_some_and(|message| {
+                message.matches_sender(self.identity.room, self.identity.members[usize::from(self.side ^ 1)])
+            }) {
+                plaintext.zeroize();
+                return None;
+            }
+            self.authority_seen = sequence;
+            return Some(PairPacket::Authority(len));
+        }
         if from != Transport::Hub || sequence <= self.control_seen || len != SWITCH_BYTES {
             return None;
         }
@@ -325,6 +403,7 @@ impl PairSession {
 
     fn end_direct(&mut self) {
         self.direct_ended = true;
+        self.successor_route = None;
         self.transport.route_failed();
     }
 
@@ -397,6 +476,7 @@ fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secure::authority_control::LEASE_VOTE;
     use std::net::Ipv4Addr;
 
     use std::sync::Arc;
@@ -415,6 +495,35 @@ mod tests {
             PairSession::new(id, id.members[1], &[7; 32], [9; 16], 1_000, 1000, Arc::downgrade(&live)).unwrap(),
             live,
         )
+    }
+
+    #[test]
+    fn election_payloads_use_an_independent_authenticated_sequence() {
+        let (mut sender, mut receiver, live) = pair();
+        let mut authority = [0; PAIR_OVERHEAD + AUTHORITY_PAYLOAD_MAX];
+        let mut game = [0; PAIR_OVERHEAD + 4];
+        let mut out = [0; AUTHORITY_PAYLOAD_MAX];
+        let from = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
+        let mut body = [0; 112];
+        body[32..48].copy_from_slice(&sender.identity.members[usize::from(sender.side)]);
+        let mut vote = [0; 120];
+        let len = Message::encode(LEASE_VOTE, &body, &mut vote).unwrap();
+        assert!(sender.seal_authority(b"vote", &mut authority).is_none());
+        assert_eq!(len, vote.len());
+        let (path, count) = sender.seal_authority(&vote, &mut authority).unwrap();
+        assert_eq!(path, Transport::Hub);
+        assert!(receiver.open(Transport::Direct(from), &authority[..count], &mut out).is_none());
+        authority[count - 1] ^= 1;
+        assert!(receiver.open(path, &authority[..count], &mut out).is_none());
+        authority[count - 1] ^= 1;
+        assert_eq!(receiver.open(path, &authority[..count], &mut out), Some(PairPacket::Authority(vote.len())));
+        assert_eq!(&out[..vote.len()], &vote);
+        assert!(receiver.open(path, &authority[..count], &mut out).is_none());
+        let (_, count) = sender.seal_data(b"play", &mut game).unwrap();
+        assert_eq!(receiver.open(path, &game[..count], &mut out), Some(PairPacket::Data(4)));
+        assert_eq!(&out[..4], b"play");
+        drop(live);
+        assert!(sender.seal_authority(&vote, &mut authority).is_none());
     }
 
     #[test]

@@ -1,0 +1,492 @@
+//! Bounded snapshot for an authenticated successor member.
+
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use hkdf::Hkdf;
+use sha2::Sha256;
+use zeroize::Zeroizing;
+
+use super::RoomCode;
+use super::authority::{AuthorityRoster, Ballot, Lease, LeaseRequest, MemberId, Voter};
+use super::control::Grant;
+use super::member_control::{MemberControl, MemberSide};
+use super::pair_session::PairSession;
+use super::pairs::PairIdentity;
+
+pub const SNAPSHOT_BYTES: usize = 252;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct MemberRoute {
+    pub member: MemberId,
+    pub virtual_ip: Ipv4Addr,
+}
+
+/// All deadlines are original UTC milliseconds. Transport leases use a
+/// separate monotonic clock, while invite deadlines retain their wall clock.
+pub struct MigrationState {
+    adopted: Arc<AtomicBool>,
+    cohort: Option<([u8; 32], Weak<()>)>,
+    room: [u8; 16],
+    term: u64,
+    roster_generation: u64,
+    capacity: u8,
+    invite: Option<MigrationInvite>,
+    members: [Option<MemberRoute>; 8],
+}
+
+/// Created by the adapter from one proved pair on its current socket.
+pub struct VerifiedRoute {
+    pair: PairIdentity,
+    local: usize,
+    endpoint: SocketAddrV4,
+    member_live: Weak<()>,
+    route_live: Weak<()>,
+    migration: Zeroizing<[u8; 32]>,
+}
+
+impl VerifiedRoute {
+    pub(super) fn new(
+        pair: PairIdentity, local: usize, endpoint: SocketAddrV4, member_live: Weak<()>,
+        route_live: Weak<()>, migration: Zeroizing<[u8; 32]>,
+    ) -> Self {
+        Self { pair, local, endpoint, member_live, route_live, migration }
+    }
+
+    pub(super) fn member_control(
+        &self, certificate: &[u8; 32], grant: Grant, side: MemberSide,
+    ) -> Box<MemberControl> {
+        let mut exporter = Zeroizing::new([0; 32]);
+        Hkdf::<Sha256>::new(Some(certificate), &self.migration[..])
+            .expand(b"multi/v5/member-migration/control", &mut exporter[..])
+            .expect("fixed key length");
+        Box::new(MemberControl::new(grant, &exporter, side))
+    }
+
+    fn matches(
+        &self,
+        room: [u8; 16],
+        term: u64,
+        roster: u64,
+        local: MemberId,
+        peer: MemberId,
+    ) -> bool {
+        self.member_live.strong_count() != 0 && self.route_live.strong_count() != 0
+            && self.pair.room == room
+            && self.pair.coordinator_generation == term
+            && self.pair.roster_generation <= roster
+            && self.pair.members[self.local] == local
+            && self.pair.members[self.local ^ 1] == peer
+    }
+}
+
+pub struct RestoredMember {
+    pub member: MemberRoute,
+    pub endpoint: SocketAddrV4,
+    pub control: Box<MemberControl>,
+    member_live: Weak<()>,
+    route_live: Weak<()>,
+}
+
+impl RestoredMember {
+    pub(super) fn live(&self) -> bool {
+        self.member_live.strong_count() != 0 && self.route_live.strong_count() != 0
+    }
+}
+
+pub struct Successor {
+    pub(super) current_snapshot: Weak<()>,
+    pub(super) room: [u8; 16],
+    pub(super) coordinator: MemberId,
+    pub(super) capacity: u8,
+    pub(super) roster_generation: u64,
+    pub(super) members: [Option<RestoredMember>; 7],
+    pub(super) lease: Lease,
+    pub(super) invite: Option<MigrationInvite>,
+    pub(super) sampled_utc_ms: u64,
+    pub(super) sampled_monotonic_ms: u64,
+}
+
+pub struct RestoredSeat {
+    pub seat: super::SeatId,
+    pub route: RestoredMember,
+}
+
+pub struct RestoredHost {
+    pub driver: Box<super::SecureRendezvous>,
+    pub seats: [Option<RestoredSeat>; 7],
+}
+
+pub struct MigrationInvite {
+    pub deadline_ms: u64,
+    pub display_until_ms: u64,
+    pub current: RoomCode,
+    pub previous: Option<(RoomCode, u64)>,
+}
+
+impl MigrationState {
+    pub fn new(
+        scope: ([u8; 16], u64, u64),
+        capacity: u8,
+        invite: Option<MigrationInvite>,
+        members: [Option<MemberRoute>; 8],
+    ) -> Option<Self> {
+        let (room, term, roster_generation) = scope;
+        let count = members
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(members.len());
+        if room == [0; 16]
+            || term == 0
+            || roster_generation == 0
+            || !(2..=8).contains(&capacity)
+            || count == 0
+            || count > usize::from(capacity)
+            || members[count..].iter().any(Option::is_some)
+            || invite.as_ref().is_some_and(|invite| {
+                invite.deadline_ms == 0
+                    || invite.display_until_ms == 0
+                    || invite.previous.as_ref().is_some_and(|(code, until)| {
+                        code.as_bytes() == invite.current.as_bytes()
+                            || *until == 0
+                            || *until > invite.display_until_ms
+                    })
+            })
+        {
+            return None;
+        }
+        let mut previous = [0; 16];
+        for (index, route) in members[..count].iter().flatten().enumerate() {
+            if route.member <= previous
+                || route.virtual_ip.is_unspecified()
+                || route.virtual_ip.is_multicast()
+                || route.virtual_ip.is_broadcast()
+                || members[..index]
+                    .iter()
+                    .flatten()
+                    .any(|old| old.virtual_ip == route.virtual_ip)
+            {
+                return None;
+            }
+            previous = route.member;
+        }
+        Some(Self {
+            adopted: Arc::default(),
+            cohort: None,
+            room,
+            term,
+            roster_generation,
+            capacity,
+            invite,
+            members,
+        })
+    }
+
+    // Only an authenticated, current snapshot can authorize adoption. A
+    // locally constructed or decoded snapshot alone conveys no authority.
+    pub(super) fn bind_cohort(&mut self, hash: [u8; 32], live: Weak<()>) {
+        self.cohort = Some((hash, live));
+    }
+
+    pub(super) fn share_adoption(&mut self, adopted: Arc<AtomicBool>) {
+        self.adopted = adopted;
+    }
+
+    fn claim(&self) -> bool {
+        !self.adopted.swap(true, Ordering::AcqRel)
+    }
+
+    pub(super) fn current(&self) -> bool {
+        self.cohort.as_ref().is_some_and(|(_, live)| live.strong_count() != 0)
+    }
+
+    fn eligible(&self, voters: &AuthorityRoster, predecessor: Option<[u8; 32]>) -> bool {
+        let Some((hash, _)) = &self.cohort else { return false; };
+        if !self.current() || !voters.accepts_snapshot(self.room, self.roster_generation) {
+            return false;
+        }
+        if voters.generation() == self.roster_generation {
+            return voters.fingerprint() == *hash;
+        }
+        // A smaller roster is valid only after this exact old electorate
+        // jointly authorized the change. A fresh singleton has no lineage.
+        predecessor == Some(*hash) && voters.members().all(|id| {
+            self.members.iter().flatten().any(|entry| entry.member == id)
+        })
+    }
+
+    pub fn scope(&self) -> ([u8; 16], u64, u64) {
+        (self.room, self.term, self.roster_generation)
+    }
+
+    pub fn members(&self) -> &[Option<MemberRoute>; 8] {
+        &self.members
+    }
+
+    pub fn capacity(&self) -> u8 {
+        self.capacity
+    }
+
+    pub(crate) fn encode(&self) -> Zeroizing<[u8; SNAPSHOT_BYTES]> {
+        let mut out = Zeroizing::new([0; SNAPSHOT_BYTES]);
+        out[..5].copy_from_slice(b"EDMS\x01");
+        out[5] = self.capacity;
+        out[8..24].copy_from_slice(&self.room);
+        out[24..32].copy_from_slice(&self.term.to_be_bytes());
+        out[32..40].copy_from_slice(&self.roster_generation.to_be_bytes());
+        if let Some(invite) = &self.invite {
+            out[40..48].copy_from_slice(&invite.deadline_ms.to_be_bytes());
+            out[48..56].copy_from_slice(&invite.display_until_ms.to_be_bytes());
+            out[56..64].copy_from_slice(invite.current.as_bytes());
+            if let Some((code, until)) = &invite.previous {
+                out[64..72].copy_from_slice(code.as_bytes());
+                out[72..80].copy_from_slice(&until.to_be_bytes());
+            }
+        }
+        for (slot, member) in out[80..240]
+            .as_chunks_mut::<20>()
+            .0
+            .iter_mut()
+            .zip(self.members)
+        {
+            if let Some(member) = member {
+                slot[..16].copy_from_slice(&member.member);
+                slot[16..20].copy_from_slice(&member.virtual_ip.octets());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8; SNAPSHOT_BYTES]) -> Option<Self> {
+        if &bytes[..5] != b"EDMS\x01" || bytes[6..8] != [0; 2] || bytes[240..] != [0; 12] {
+            return None;
+        }
+        let word = |start| {
+            Some(u64::from_be_bytes(
+                bytes.get(start..start + 8)?.try_into().ok()?,
+            ))
+        };
+        let invite = if bytes[40..80] == [0; 40] {
+            None
+        } else {
+            let current = RoomCode::parse(bytes[56..64].try_into().ok()?).ok()?;
+            let previous = if bytes[64..80] == [0; 16] {
+                None
+            } else {
+                Some((
+                    RoomCode::parse(bytes[64..72].try_into().ok()?).ok()?,
+                    word(72)?,
+                ))
+            };
+            Some(MigrationInvite {
+                deadline_ms: word(40)?,
+                display_until_ms: word(48)?,
+                current,
+                previous,
+            })
+        };
+        let mut members = [None; 8];
+        for (slot, member) in bytes[80..240].as_chunks::<20>().0.iter().zip(&mut members) {
+            if *slot != [0; 20] {
+                *member = Some(MemberRoute {
+                    member: slot[..16].try_into().ok()?,
+                    virtual_ip: Ipv4Addr::from(<[u8; 4]>::try_from(&slot[16..]).ok()?),
+                });
+            }
+        }
+        Self::new(
+            (bytes[8..24].try_into().ok()?, word(24)?, word(32)?),
+            bytes[5],
+            invite,
+            members,
+        )
+    }
+
+    /// Establish the follower control only after accepting a live quorum
+    /// certificate. The caller retires the former coordinator channel.
+    pub fn follow(
+        &self,
+        voter: &mut Voter,
+        voters: &AuthorityRoster,
+        certificate: (LeaseRequest, &[Ballot]),
+        pair: &mut PairSession,
+        now_ms: u64,
+    ) -> Option<Box<MemberControl>> {
+        if !self.eligible(voters, voter.predecessor) {
+            return None;
+        }
+        let (request, ballots) = certificate;
+        let (coordinator, term, _) = voter.accept_certificate(voters, request, ballots, now_ms)?;
+        let member = voter.identity().member;
+        let route = pair.successor_route()?;
+        if term <= self.term || coordinator == member
+            || ![member, coordinator].into_iter().all(|id| {
+                self.members.iter().flatten().any(|entry| entry.member == id)
+            })
+            || !route.matches(self.room, self.term, self.roster_generation, member, coordinator)
+            || !pair.advance_migration(term)
+            || !self.claim()
+        {
+            return None;
+        }
+        let grant = self.migrated_grant(member, term, voters.generation())?;
+        Some(route.member_control(&request.digest(), grant, MemberSide::Member))
+    }
+
+    fn migrated_grant(&self, member: MemberId, term: u64, roster: u64) -> Option<Grant> {
+        Some(Grant {
+            room: self.room,
+            member,
+            coordinator_generation: term,
+            // The coordinator sends the existing committed roster as the
+            // first frame on the rekeyed control channel.
+            roster_generation: roster.checked_sub(1)?,
+            capacity: self.capacity,
+        })
+    }
+
+    /// Verify the elected successor, exact live members and every retained route.
+    /// The authenticated original snapshot can authorize the same voter set,
+    /// or a jointly committed removal. The new set cannot add identities.
+    pub fn authorize(
+        &self,
+        mut lease: Lease,
+        voters: &AuthorityRoster,
+        successor: MemberId,
+        term: u64,
+        clocks: (u64, u64),
+        routes: &[VerifiedRoute],
+    ) -> Option<Successor> {
+        let (now_monotonic_ms, conservative_utc_ms) = clocks;
+        if term <= self.term
+            || !lease.permits(voters, successor, term, now_monotonic_ms)
+            || !self.eligible(voters, lease.predecessor)
+            || routes.len() > 7
+        {
+            return None;
+        }
+        let mut members: [Option<RestoredMember>; 7] = std::array::from_fn(|_| None);
+        let mut filled = 0;
+        for voter in voters.members() {
+            let member = *self
+                .members
+                .iter()
+                .flatten()
+                .find(|member| member.member == voter)?;
+            if voter == successor {
+                continue;
+            }
+            let route = routes.iter().find(|route| {
+                route.matches(
+                    self.room,
+                    self.term,
+                    self.roster_generation,
+                    successor,
+                    voter,
+                )
+            })?;
+            if members[..filled]
+                .iter()
+                .flatten()
+                .any(|m| m.endpoint == route.endpoint)
+            {
+                return None;
+            }
+            members[filled] = Some(RestoredMember {
+                member,
+                endpoint: route.endpoint,
+                member_live: route.member_live.clone(),
+                route_live: route.route_live.clone(),
+                control: route.member_control(
+                    &lease.digest(),
+                    self.migrated_grant(voter, term, voters.generation())?,
+                    MemberSide::Coordinator,
+                ),
+            });
+            filled += 1;
+        }
+        if filled != routes.len()
+            || voters.generation() == self.roster_generation
+                && filled + 1 != self.members.iter().flatten().count()
+        {
+            return None;
+        }
+        if !self.claim() { return None; }
+        Some(Successor {
+            current_snapshot: self.cohort.as_ref()?.1.clone(),
+            room: self.room,
+            coordinator: successor,
+            capacity: self.capacity,
+            roster_generation: voters.generation(),
+            members,
+            lease,
+            invite: self.invite.as_ref().filter(|invite| {
+                conservative_utc_ms != 0 && conservative_utc_ms < invite.deadline_ms
+                    && conservative_utc_ms < invite.display_until_ms
+            }).and_then(|invite| Some(MigrationInvite {
+                deadline_ms: invite.deadline_ms,
+                display_until_ms: invite.display_until_ms,
+                current: RoomCode::parse(*invite.current.as_bytes()).ok()?,
+                previous: invite.previous.as_ref()
+                    .filter(|(_, until)| conservative_utc_ms < *until)
+                    .and_then(|(code, until)| Some((RoomCode::parse(*code.as_bytes()).ok()?, *until))),
+            })),
+            sampled_utc_ms: conservative_utc_ms,
+            sampled_monotonic_ms: now_monotonic_ms,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_code(byte: u8) -> RoomCode {
+        RoomCode::parse([byte; 8]).unwrap()
+    }
+
+    #[test]
+    fn snapshot_encodes_original_deadlines_and_rejects_bad_rosters() {
+        let mut members = [None; 8];
+        members[0] = Some(MemberRoute {
+            member: [2; 16],
+            virtual_ip: Ipv4Addr::new(10, 0, 0, 10),
+        });
+        members[1] = Some(MemberRoute {
+            member: [3; 16],
+            virtual_ip: Ipv4Addr::new(10, 0, 0, 11),
+        });
+        let invite = || Some(MigrationInvite {
+            deadline_ms: 100,
+            display_until_ms: 80,
+            current: fake_code(b'0'),
+            previous: Some((fake_code(b'1'), 70)),
+        });
+        let snapshot = MigrationState::new(([1; 16], 2, 3), 4, invite(), members).unwrap();
+        let mut replay = MigrationState::new(([1; 16], 2, 3), 4, invite(), members).unwrap();
+        replay.share_adoption(snapshot.adopted.clone());
+        assert!(snapshot.claim());
+        assert!(!replay.claim());
+        let mut packet = snapshot.encode();
+        let parsed = MigrationState::decode(&packet).unwrap();
+        assert!(parsed.members == members);
+        assert_eq!(parsed.scope(), ([1; 16], 2, 3));
+        let invite_state = parsed.invite.unwrap();
+        assert_eq!(invite_state.deadline_ms, 100);
+        assert_eq!(invite_state.display_until_ms, 80);
+        assert_eq!(invite_state.previous.unwrap().1, 70);
+        let paused = MigrationState::new(([1; 16], 2, 3), 4, None, members).unwrap();
+        let mut paused_wire = paused.encode();
+        assert_eq!(paused_wire[40..80], [0; 40]);
+        let parsed = MigrationState::decode(&paused_wire).unwrap();
+        assert_eq!(parsed.scope(), ([1; 16], 2, 3));
+        assert!(parsed.invite.is_none() && parsed.members == members);
+        paused_wire[40] = 1;
+        assert!(MigrationState::decode(&paused_wire).is_none());
+        packet[251] = 1;
+        assert!(MigrationState::decode(&packet).is_none());
+        members[1] = members[0];
+        assert!(MigrationState::new(([1; 16], 2, 3), 4, invite(), members).is_none());
+    }
+}

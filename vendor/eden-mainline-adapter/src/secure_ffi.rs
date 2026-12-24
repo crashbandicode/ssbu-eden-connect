@@ -1,3 +1,5 @@
+mod multi_authority;
+mod multi_authority_control;
 mod multi_pair;
 
 use std::{
@@ -335,6 +337,56 @@ impl DatagramSocket for SendSocket {
     }
 }
 
+struct MultiHostTransport {
+    dht: Rendezvous,
+    ingress: IngressQueue,
+    lan: Option<LanConfig>,
+    entropy: RandomFill,
+}
+
+fn multi_host_transport(
+    config: &MultiHostConfig, seeds: &[Endpoint],
+) -> Result<MultiHostTransport, u32> {
+    let common = &config.common;
+    if config.version != 1 || config.size as usize != std::mem::size_of::<MultiHostConfig>()
+        || common.version != VERSION || common.size as usize != std::mem::size_of::<SecureConfig>()
+        || common.host != 1 || common.use_lan > 1 || !(2..=8).contains(&config.capacity)
+    {
+        return Err(INVALID);
+    }
+    let (Some(entropy), Some(send)) = (common.entropy, config.send) else { return Err(INVALID); };
+    let bound: SocketAddrV4 = common.bind.into();
+    if bound.port() == 0 {
+        return Err(INVALID);
+    }
+    let lan = if common.use_lan == 1 {
+        Some(LanConfig::new(Ipv4Addr::from(common.lan_ipv4), Ipv4Addr::from(common.lan_mask))
+            .ok_or(INVALID)?)
+    } else {
+        None
+    };
+    let seeds: Vec<_> = seeds.iter().copied().map(Into::into).collect();
+    let socket = SendSocket { bound, send, context: config.send_context as usize };
+    let (dht, ingress) = Rendezvous::with_ingress(socket, &seeds, lan.is_some()).map_err(|_| IO_ERROR)?;
+    Ok(MultiHostTransport { dht, ingress, lan, entropy })
+}
+
+fn multi_host_handle(
+    room: Box<SecureRendezvous>, ingress: IngressQueue, entropy: RandomFill,
+    config: &MultiHostConfig,
+) -> *mut c_void {
+    Box::into_raw(Box::new(Handle {
+        retired_marks: crate::secure::Marks::default(),
+        room: Some(room),
+        replay: None,
+        entropy,
+        entropy_context: config.common.entropy_context,
+        poisoned: false,
+        ingress: Some(ingress),
+        guest: None,
+    })).cast()
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m1_open_host(
     config: *const MultiHostConfig, seeds: *const Endpoint, count: u32, utc: u64, now: u64,
@@ -343,46 +395,20 @@ pub unsafe extern "C" fn eden_room_m1_open_host(
     let (Some(config), Some(out)) = (unsafe { config.as_ref() }, unsafe { out.as_mut() })
     else { return INVALID; };
     *out = ptr::null_mut();
-    let common = &config.common;
-    if config.version != 1 || config.size as usize != std::mem::size_of::<MultiHostConfig>()
-        || common.version != VERSION || common.size as usize != std::mem::size_of::<SecureConfig>()
-        || common.host != 1 || common.use_lan > 1 || !(2..=8).contains(&config.capacity)
-        || count as usize > MAX_CONTACTS || (count != 0 && seeds.is_null())
-    {
-        return INVALID;
-    }
-    let (Some(entropy), Some(send)) = (common.entropy, config.send) else { return INVALID; };
-    let bound: SocketAddrV4 = common.bind.into();
-    if bound.port() == 0 {
+    if count as usize > MAX_CONTACTS || (count != 0 && seeds.is_null()) {
         return INVALID;
     }
     catch_unwind(AssertUnwindSafe(|| {
-        let lan = if common.use_lan == 1 {
-            let Some(lan) = LanConfig::new(Ipv4Addr::from(common.lan_ipv4), Ipv4Addr::from(common.lan_mask))
-            else { return INVALID; };
-            Some(lan)
-        } else {
-            None
-        };
         let seeds = if count == 0 { &[] } else { unsafe { slice::from_raw_parts(seeds, count as usize) } };
-        let seeds: Vec<_> = seeds.iter().copied().map(Into::into).collect();
-        let socket = SendSocket { bound, send, context: config.send_context as usize };
-        let Ok((dht, ingress)) = Rendezvous::with_ingress(socket, &seeds, lan.is_some())
-        else { return IO_ERROR; };
-        let mut fill = random(entropy, common.entropy_context);
+        let MultiHostTransport { dht, ingress, lan, entropy } = match multi_host_transport(config, seeds) {
+            Ok(transport) => transport,
+            Err(status) => return status,
+        };
+        let mut fill = random(entropy, config.common.entropy_context);
         let Ok(code) = RoomCode::generate(&mut fill) else { return IO_ERROR; };
         let Ok(room) = SecureRendezvous::new_host(dht, config.capacity as u8, code, lan, utc, now, &mut fill)
         else { return IO_ERROR; };
-        *out = Box::into_raw(Box::new(Handle {
-            retired_marks: crate::secure::Marks::default(),
-            room: Some(room),
-            replay: None,
-            entropy,
-            entropy_context: common.entropy_context,
-            poisoned: false,
-            ingress: Some(ingress),
-            guest: None,
-        })).cast();
+        *out = multi_host_handle(room, ingress, entropy, config);
         OK
     })).unwrap_or(PANIC)
 }

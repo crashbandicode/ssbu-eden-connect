@@ -10,7 +10,7 @@ use crate::secure::{
     member_control::{
         Introduction, MemberControl, Roster, RosterAddresses, ROSTER_ADDRESSES_FRAME_LEN,
     },
-    pair_session::{PairPacket, PairSession, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
+    pair_session::{PairPacket, PairSession, AUTHORITY_PAYLOAD_MAX, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     pairs::{Cutover, PairIdentity, Transport, PROBE_LEN},
     SeatId,
 };
@@ -538,6 +538,42 @@ pub unsafe extern "C" fn eden_room_m2_relay_queued(pointer: *mut PairSession, se
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3_pair_seal(
+    pointer: *mut PairSession,
+    input: *const u8,
+    len: usize,
+    output: *mut u8,
+    capacity: usize,
+    result: *mut PairResult,
+) -> u32 {
+    if input.is_null() || output.is_null() || result.is_null()
+        || !(1..=AUTHORITY_PAYLOAD_MAX).contains(&len)
+        || !(PAIR_OVERHEAD + len..=PAIR_OVERHEAD + AUTHORITY_PAYLOAD_MAX).contains(&capacity)
+    {
+        return INVALID;
+    }
+    let Some(pair) = (unsafe { pointer.as_mut() }) else { return INVALID; };
+    let Some((path, bytes)) = pair.seal_authority(
+        unsafe { slice::from_raw_parts(input, len) },
+        unsafe { slice::from_raw_parts_mut(output, capacity) },
+    ) else { return NO_RESULT; };
+    let endpoint = match path {
+        Transport::Hub => None,
+        Transport::Direct(peer) => Some(peer.into()),
+    };
+    unsafe {
+        result.write(PairResult {
+            kind: u32::from(endpoint.is_some()),
+            bytes: bytes as u32,
+            first_sequence: 0,
+            incarnation: 0,
+            endpoint: endpoint.unwrap_or_default(),
+        });
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m2_open_packet(
     pointer: *mut PairSession,
     direct: *const Endpoint,
@@ -571,6 +607,7 @@ pub unsafe extern "C" fn eden_room_m2_open_packet(
         PairPacket::DirectActive => (3, 0, 0, 0),
         PairPacket::Fallback => (4, 0, 0, 0),
         PairPacket::DeliveryAcknowledged(delivered) => (5, 0, delivered, 0),
+        PairPacket::Authority(len) => (6, len as u32, 0, 0),
     };
     unsafe {
         result.write(PairResult {
