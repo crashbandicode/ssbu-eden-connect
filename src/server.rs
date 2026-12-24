@@ -2193,7 +2193,7 @@ mod tests {
         /// the follower's standby transport reads once in between, so that the new host's
         /// challenge waits there for the promotion. Then twelve more turns, and four to
         /// drain. `gap`: the worker turns in which the follower had no room to send to.
-        fn take_over(old: &mut Server<Wire>, old_held: &mut Held<SocketAddrV4>, mut guest: Client<Wire>, (mut candidate, mut follower): (Server<Wire>, Client<Wire>), (host_at, route): (SocketAddrV4, SocketAddrV4), host_ip: Ip, read_first: bool) -> (Server<Wire>, Held<SocketAddrV4>, Client<Wire>, Report) {
+        fn take_over(old: &mut Server<Wire>, old_held: &mut Held<SocketAddrV4>, mut guest: Client<Wire>, (mut candidate, mut follower): (Server<Wire>, Client<Wire>), (host_at, route): (SocketAddrV4, SocketAddrV4), (host_ip, members): (Ip, Vec<(u64, [u8; MEMBER_ID])>), read_first: bool) -> (Server<Wire>, Held<SocketAddrV4>, Client<Wire>, Report) {
             let State::Joined(own) = guest.state else { panic!("a member") };
             let mut before = Count::default();
             for _ in 0..12 {
@@ -2205,7 +2205,7 @@ mod tests {
             drop(guest);
             assert!(follower.send_standby(&[1, 7]) && candidate.send_standby(&route, &[1, 8]));
             let mut room = candidate.promoted(24872, "Taker", SEATS, host_ip).unwrap();
-            let mut held = Held { require_key: true, seats: vec![(7, route)], returning: vec![(7, own.octets())], ..Held::default() };
+            let mut held = Held { require_key: true, seats: vec![(7, route)], returning: vec![(7, own.octets())], members, ..Held::default() };
             let mut after = Count::default();
             turn(&mut room, &mut held, &mut [], &mut after, true);
             if read_first { follower.tick_standby(&mut |_| ()); }
@@ -2227,7 +2227,7 @@ mod tests {
             let [wx, wa, wsa, wc]: [Wire; 4] = wires(&[(x, &[a][..]), (a, &[x][..]), (sa, &[c][..]), (c, &[sa][..])]).try_into().ok().unwrap();
             let (mut old, mut old_held, guest) = joined(wx, wa, x, a);
             let pair = standing(wc, wsa, c);
-            let (room, held, follower, report) = take_over(&mut old, &mut old_held, guest, pair, (c, sa), [192, 168, 1, 3], true);
+            let (room, held, follower, report) = take_over(&mut old, &mut old_held, guest, pair, (c, sa), ([192, 168, 1, 3], Vec::new()), true);
             eprintln!("promotion row: {report:?}");
             assert_eq!(follower.state, State::Joined(Ipv4Addr::new(192, 168, 1, 2)));
             assert_eq!(held.keyed, [7]);
@@ -2309,11 +2309,11 @@ mod tests {
             let (x, a, sa, c, sa2, d) = (at(10), at(11), at(21), at(23), at(31), at(33));
             let [wx, wa, wsa, wc, wsa2, wd]: [Wire; 6] = wires(&[(x, &[a][..]), (a, &[x][..]), (sa, &[c][..]), (c, &[sa][..]), (sa2, &[d][..]), (d, &[sa2][..])]).try_into().ok().unwrap();
             let (mut old, mut old_held, guest) = joined(wx, wa, x, a);
-            let (mut room, mut held, follower, _) = take_over(&mut old, &mut old_held, guest, standing(wc, wsa, c), (c, sa), [192, 168, 1, 3], true);
+            let (mut room, mut held, follower, _) = take_over(&mut old, &mut old_held, guest, standing(wc, wsa, c), (c, sa), ([192, 168, 1, 3], Vec::new()), true);
             // The promoted room and its promoted member are the old room of the next
             // hand-over. This time the follower promotes before its standby transport reads
             // again, so the late standby frame reaches its room connection.
-            let (next, _, again, report) = take_over(&mut room, &mut held, follower, standing(wd, wsa2, d), (d, sa2), [192, 168, 1, 5], false);
+            let (next, _, again, report) = take_over(&mut room, &mut held, follower, standing(wd, wsa2, d), (d, sa2), ([192, 168, 1, 5], Vec::new()), false);
             eprintln!("second hand-over row: {report:?}");
             assert_eq!((again.state, next.address()), (State::Joined(Ipv4Addr::new(192, 168, 1, 2)), [192, 168, 1, 5]));
             let Report { before, after, gap, rejected, misplaced } = report;
@@ -2321,6 +2321,42 @@ mod tests {
             assert!(after.sent > 0 && (after.heard, after.told) == (after.sent, after.announced));
             assert_eq!((rejected, misplaced), (1, 1));
             assert!(gap <= 3, "gap {gap}");
+        }
+
+        #[test]
+        fn a_follower_leaves_with_its_departure_vote_right_after_its_in_place_promotion() {
+            let (x, a, sa, c) = (at(10), at(11), at(21), at(23));
+            let [wx, wa, wsa, wc]: [Wire; 4] = wires(&[(x, &[a][..]), (a, &[x][..]), (sa, &[c][..]), (c, &[sa][..])]).try_into().ok().unwrap();
+            let (mut old, mut old_held, guest) = joined(wx, wa, x, a);
+            let (mut room, mut held, mut follower, report) = take_over(&mut old, &mut old_held, guest, standing(wc, wsa, c), (c, sa), ([192, 168, 1, 3], vec![(7, VOTER)]), true);
+            assert_eq!((follower.state, room.member_count()), (State::Joined(Ipv4Addr::new(192, 168, 1, 2)), 2));
+            assert!(report.gap <= 3, "gap {}", report.gap);
+            // Right after the promotion the member leaves gracefully: its vote goes over the
+            // promoted connection, the room's only one to it.
+            held.lingers = Some(true);
+            follower.links = Some(Box::new(Voting { voted: false, leaves: true, heard: Vec::new() }));
+            let (mut asked, mut passes) = (false, 0);
+            let lingered = follower.linger(Duration::from_secs(5), &mut |_| {
+                passes += 1;
+                room.tick(|| true, |_, _| None, |_| (), &mut held).unwrap();
+                if !asked && room.lingering() == 1 {
+                    asked = room.send_member(&VOTER, Some(&[CONTROL_MESSAGE, 1]));
+                    room.flush();
+                }
+                true
+            });
+            eprintln!("departure after promotion row: {lingered:?} passes={passes}");
+            assert_eq!((lingered.end, lingered.frames, lingered.bytes), ("delivered", 2, (LEAVING.len() + 2) as u32));
+            assert!(lingered.ms < 5_000 && asked);
+            for _ in 0..100 {
+                if held.heard.iter().any(|(member, frame)| *member == VOTER && frame == &[2]) { break; }
+                room.tick(|| true, |_, _| None, |_| (), &mut held).unwrap();
+                room.flush();
+            }
+            // Out of the promoted room at once, its seat the admission's, its vote heard once.
+            assert_eq!((held.departs.as_slice(), room.member_count(), room.delivery.left), (&[VOTER][..], 1, 1));
+            assert!(held.released.is_empty());
+            assert_eq!(held.heard.iter().filter(|(member, frame)| *member == VOTER && frame == &[2]).count(), 1);
         }
     }
 }
