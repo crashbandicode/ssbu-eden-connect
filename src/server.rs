@@ -3,15 +3,14 @@ use crate::{
     ldn::{Ip, Message},
     proxy::Route,
 };
-use rusty_enet::{Address, Event, Host, HostSettings, PeerID, Socket};
+use rusty_enet::{Event, Host, HostSettings, PeerID, Socket};
 use std::time::{Duration, Instant};
 
 pub const HOST_IP: Ip = [192, 168, 1, 1];
-use crate::model::{Occupancy, RoomSeats};
+use crate::model::{Occupancy, RoomSeats, CHALLENGE, CHALLENGE_MESSAGE, PROOF};
 const PENDING_LIMIT: usize = 2;
 const ADMISSION_TIME: Duration = Duration::from_secs(5);
 /// How long a guest that proved a room's code keeps its seat before it has joined the room.
-const RESERVATION: Duration = Duration::from_secs(15);
 const MAX_JOIN_BYTES: usize = 4096;
 const MAX_GAME_NAME: usize = 256;
 const MAX_VERSION: usize = 64;
@@ -113,29 +112,64 @@ struct Member {
     ip: Ip,
     game: Vec<u8>,
 }
+
+/// Who may take a seat in a room by code.
+///
+/// Each guest proved the code in a key exchange of its own, from one transport address. The
+/// code's admission holds a seat for that address and knows what proves, on the room
+/// transport, that a connection is that guest. The room server only carries the question and
+/// the answer: it sends a challenge to a new connection and has the Join's proof checked. A
+/// proof is bound to its connection's challenge and to the Join it arrived in, so it opens
+/// the room once and for nobody else.
+pub trait Seats<A> {
+    /// A connection arrived from `address`: the seat held for it and a fresh challenge for
+    /// this connection. None when no seat is held for that address.
+    fn challenge(&mut self, address: &A) -> Option<(u64, [u8; CHALLENGE])>;
+    /// Whether `proof` answers `challenge` for `seat` over `join`, the Join's bytes from its
+    /// nickname length to its version.
+    fn verify(&mut self, seat: u64, address: &A, challenge: &[u8; CHALLENGE], join: &[u8], proof: &[u8; PROOF]) -> bool;
+    /// The guest of `seat` is a member now. False when the seat is no longer held.
+    fn attached(&mut self, seat: u64) -> bool;
+    /// `seat` is free: its guest left, did not join or was turned away.
+    fn release(&mut self, seat: u64);
+}
+
+/// A room with a shared password holds no seats.
+impl<A> Seats<A> for () {
+    fn challenge(&mut self, _: &A) -> Option<(u64, [u8; CHALLENGE])> { None }
+    fn verify(&mut self, _: u64, _: &A, _: &[u8; CHALLENGE], _: &[u8], _: &[u8; PROOF]) -> bool { false }
+    fn attached(&mut self, _: u64) -> bool { false }
+    fn release(&mut self, _: u64) {}
+}
+
 /// What a join request has to present.
-enum Access<A> {
+enum Access {
     /// One password that every guest of the room knows.
     Shared(Vec<u8>),
-    /// A room by code. Each guest proved the code in a key exchange of its own, so each holds a
-    /// credential of its own, and it is valid only from the transport address that exchange
-    /// was made with.
-    Granted(Vec<Grant<A>>),
+    /// A room by code: the connections that were sent a challenge.
+    Granted(Vec<Attach>),
 }
 
-/// One guest's right to a seat in a room by code.
-struct Grant<A> {
-    address: A,
-    secret: Vec<u8>,
-    /// The member this grant seated. None while the seat is only reserved.
-    member: Option<PeerID>,
-    /// When a reservation that was not used lapses.
-    until: Instant,
+/// One connection of a room by code and the seat it attaches to.
+struct Attach {
+    peer: PeerID,
+    seat: u64,
+    challenge: [u8; CHALLENGE],
 }
 
-/// Compares every byte, whatever the first difference is.
-fn same_secret(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
+/// The proof in a Join's password field: 64 lowercase hexadecimal characters.
+fn proof(password: &[u8]) -> Option<[u8; PROOF]> {
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0; PROOF];
+    if password.len() != 2 * PROOF { return None; }
+    for (byte, pair) in out.iter_mut().zip(password.chunks_exact(2)) {
+        *byte = digit(pair[0])? << 4 | digit(pair[1])?;
+    }
+    Some(out)
 }
 
 fn string(out: &mut Vec<u8>, s: &[u8]) {
@@ -148,7 +182,9 @@ pub struct Server<S: Socket> {
     members: Vec<Member>,
     port: u16,
     seats: RoomSeats,
-    access: Access<S::Address>,
+    access: Access,
+    /// Seats of a room by code that became free since the last pass told the admission.
+    released: Vec<u64>,
     pending: Vec<(PeerID, Instant)>,
     pending_limit: usize,
     pub delivery: Delivery,
@@ -159,7 +195,7 @@ pub struct Server<S: Socket> {
 /// A room with a shared password takes connections from anybody, so few may wait. In a room
 /// by code only an address that proved the code reaches the transport at all, and every free
 /// seat can be granted in the same moment: each of those guests must be able to connect.
-fn pending_limit<A>(access: &Access<A>, seats: RoomSeats) -> usize {
+fn pending_limit(access: &Access, seats: RoomSeats) -> usize {
     match access {
         Access::Shared(_) => PENDING_LIMIT,
         Access::Granted(_) => PENDING_LIMIT.max(usize::from(seats.get()) - 1),
@@ -172,11 +208,11 @@ impl<S: Socket> Server<S> {
     pub fn with_seats(socket: S, port: u16, password: &str, nick: &str, seats: RoomSeats) -> Result<Self, &'static str> {
         Self::open(socket, port, Access::Shared(password.as_bytes().to_vec()), nick, seats)
     }
-    /// A room by code: nobody can join until `grant` names a guest.
+    /// A room by code: a guest joins only through a seat the `Seats` of `tick` hold for it.
     pub fn by_code(socket: S, port: u16, nick: &str, seats: RoomSeats) -> Result<Self, &'static str> {
         Self::open(socket, port, Access::Granted(Vec::with_capacity(usize::from(seats.get()) - 1)), nick, seats)
     }
-    fn open(socket: S, port: u16, access: Access<S::Address>, nick: &str, seats: RoomSeats) -> Result<Self, &'static str> {
+    fn open(socket: S, port: u16, access: Access, nick: &str, seats: RoomSeats) -> Result<Self, &'static str> {
         let start = Instant::now();
         let pending_limit = pending_limit(&access, seats);
         let host = Host::new(
@@ -195,6 +231,7 @@ impl<S: Socket> Server<S> {
             host,
             pending: Vec::with_capacity(pending_limit),
             pending_limit,
+            released: Vec::new(),
             delivery: Delivery::default(),
             port, seats, access,
             members: vec![Member {
@@ -206,14 +243,16 @@ impl<S: Socket> Server<S> {
         })
     }
     #[cfg(test)]
-    fn admit(&mut self, peer: PeerID, body: &[u8]) -> Option<Result<Ip, u8>> { self.admit_from(peer, None, body) }
+    fn admit(&mut self, peer: PeerID, body: &[u8]) -> Option<Result<Ip, u8>> { self.admit_from(peer, None, body, &mut ()) }
     /// `from` is the transport address the request came from, when the transport knows it.
-    fn admit_from(&mut self, peer: PeerID, from: Option<&S::Address>, body: &[u8]) -> Option<Result<Ip, u8>> {
+    fn admit_from(&mut self, peer: PeerID, from: Option<&S::Address>, body: &[u8], seats: &mut dyn Seats<S::Address>) -> Option<Result<Ip, u8>> {
         if body.len()>MAX_JOIN_BYTES {return None;}
         let mut f = Fields(body);
         let nick = f.string()?;
         let preferred: Ip = f.bytes(4)?.try_into().ok()?;
         let version = f.number()?;
+        // What a proof covers: the request from its nickname length to its version.
+        let signed = &body[..body.len() - f.0.len()];
         let password = f.string()?;
         f.string()?;
         if !f.0.is_empty() {
@@ -222,19 +261,12 @@ impl<S: Socket> Server<S> {
         if self.members.len() >= usize::from(self.seats.get()) {
             return Some(Err(13));
         }
-        let grant = match &self.access {
-            Access::Shared(shared) => {
-                if password != shared { return Some(Err(11)); }
-                None
-            }
-            Access::Granted(grants) => {
-                let held = from.and_then(|from| grants.iter().position(|grant| {
-                    grant.member.is_none() && grant.address.same(from) && same_secret(&grant.secret, password)
-                }));
-                if held.is_none() { return Some(Err(11)); }
-                held
-            }
+        let proved = match &self.access {
+            Access::Shared(shared) => password == shared,
+            Access::Granted(attaching) => attaching.iter().find(|attach| attach.peer == peer).zip(from).zip(proof(password))
+                .is_some_and(|((attach, from), proof)| seats.verify(attach.seat, from, &attach.challenge, signed, &proof)),
         };
+        if !proved { return Some(Err(11)); }
         if !(4..=20).contains(&nick.len())
             || !nick
                 .iter()
@@ -265,47 +297,26 @@ impl<S: Socket> Server<S> {
             ip,
             game: vec![0; 16],
         });
-        if let (Access::Granted(grants), Some(index)) = (&mut self.access, grant) { grants[index].member = Some(peer); }
         Some(Ok(ip))
     }
-    /// A room by code: the guest that proved the code from `address` may join with `secret`
-    /// from that address, and a seat is held for it until `RESERVATION` has passed. False
-    /// when every seat is taken or reserved, when a member already holds that address, or in
-    /// a room with a shared password.
-    pub fn grant(&mut self, address: S::Address, secret: &[u8], now: Instant) -> bool {
-        self.lapse(now);
-        let (members, seats) = (self.members.len(), usize::from(self.seats.get()));
-        let Access::Granted(grants) = &mut self.access else { return false };
-        let until = now + RESERVATION;
-        if let Some(grant) = grants.iter_mut().find(|grant| grant.address.same(&address)) {
-            if grant.member.is_some() { return false; }
-            (grant.secret, grant.until) = (secret.to_vec(), until);
-            return true;
+    /// The seat a connection of a room by code attaches to.
+    fn seat(&self, id: PeerID) -> Option<u64> {
+        match &self.access {
+            Access::Shared(_) => None,
+            Access::Granted(attaching) => attaching.iter().find(|attach| attach.peer == id).map(|attach| attach.seat),
         }
-        let reserved = grants.iter().filter(|grant| grant.member.is_none()).count();
-        if members + reserved >= seats { return false; }
-        grants.push(Grant { address, secret: secret.to_vec(), member: None, until });
-        true
     }
-    /// Whether `address` holds a seat or a reservation in a room by code.
-    pub fn granted(&self, address: &S::Address) -> bool {
-        matches!(&self.access, Access::Granted(grants) if grants.iter().any(|grant| grant.address.same(address)))
+    /// A connection of a room by code is gone or was turned away: its seat is free.
+    fn detach(&mut self, id: PeerID) {
+        if let Access::Granted(attaching) = &mut self.access {
+            if let Some(index) = attaching.iter().position(|attach| attach.peer == id) {
+                self.released.push(attaching.swap_remove(index).seat);
+            }
+        }
     }
-    /// Seats that are neither taken nor reserved.
-    pub fn vacancies(&self) -> usize {
-        let reserved = match &self.access {
-            Access::Shared(_) => 0,
-            Access::Granted(grants) => grants.iter().filter(|grant| grant.member.is_none()).count(),
-        };
-        usize::from(self.seats.get()).saturating_sub(self.members.len() + reserved)
-    }
-    /// Reservations that were not used in time free their seats.
-    fn lapse(&mut self, now: Instant) {
-        if let Access::Granted(grants) = &mut self.access { grants.retain(|grant| grant.member.is_some() || now < grant.until); }
-    }
-    /// A member is gone: its seat is free, and so is the credential that seated it.
+    /// A member is gone: its place in the room is free, and so is its seat.
     fn unseat(&mut self, id: PeerID) -> Option<Ip> {
-        if let Access::Granted(grants) = &mut self.access { grants.retain(|grant| grant.member != Some(id)); }
+        self.detach(id);
         let index = self.members.iter().position(|m| m.peer == Some(id))?;
         Some(self.members.remove(index).ip)
     }
@@ -375,11 +386,11 @@ impl<S: Socket> Server<S> {
 
     fn disconnect_pending(&mut self,id:PeerID) {
         self.pending.retain(|(p,_)|*p!=id);
+        self.detach(id);
         self.host.peer_mut(id).disconnect_now(0);
     }
 
     fn expire(&mut self,now:Instant) {
-        self.lapse(now);
         while let Some(&(id,_))=self.pending.iter().find(|(_,at)|now>=*at) {
             self.disconnect_pending(id);
             self.delivery.expired+=1;
@@ -470,18 +481,45 @@ impl<S: Socket> Server<S> {
         running: impl Fn() -> bool,
         mut receive: impl FnMut(&[u8], &mut [u8]) -> Option<usize>,
         mut lost: impl FnMut(Ip),
+        seats: &mut dyn Seats<S::Address>,
+    ) -> Result<(), S::Error> {
+        let served = self.serve(running, &mut receive, &mut lost, seats);
+        // The admission learns of every seat that became free, also on a pass that failed.
+        for seat in self.released.drain(..) { seats.release(seat); }
+        served
+    }
+
+    fn serve(
+        &mut self,
+        running: impl Fn() -> bool,
+        receive: &mut dyn FnMut(&[u8], &mut [u8]) -> Option<usize>,
+        lost: &mut dyn FnMut(Ip),
+        seats: &mut dyn Seats<S::Address>,
     ) -> Result<(), S::Error> {
         self.expire(Instant::now());
         for _ in crate::closing::service_batch(&running) {
             match self.host.service()? {
                 None => break,
                 Some(Event::Connect {peer,..}) => {
-                    let id=peer.id();
-                    if self.pending.len()<self.pending_limit {
+                    let (id, from) = (peer.id(), peer.address());
+                    // A room by code answers a connection with its challenge, and only one
+                    // from an address a seat is held for.
+                    let welcome = self.pending.len() < self.pending_limit && match &mut self.access {
+                        Access::Shared(_) => true,
+                        Access::Granted(attaching) => from.as_ref().and_then(|from| seats.challenge(from)).is_some_and(|(seat, challenge)| {
+                            attaching.retain(|attach| attach.peer != id);
+                            attaching.push(Attach { peer: id, seat, challenge });
+                            let mut message = [CHALLENGE_MESSAGE; 1 + CHALLENGE];
+                            message[1..].copy_from_slice(&challenge);
+                            self.budget.packet(&message).is_some_and(|packet| peer.send(0, &packet).is_ok())
+                        }),
+                    };
+                    if welcome {
                         self.pending.push((id,Instant::now()+ADMISSION_TIME));
                     } else {
                         self.delivery.rejected+=1;
                         peer.disconnect_now(0);
+                        self.detach(id);
                     }
                 }
                 Some(Event::Disconnect { peer, data }) => {
@@ -505,7 +543,13 @@ impl<S: Socket> Server<S> {
                     };
                     match kind {
                         1 if self.pending.iter().any(|(p,_)|*p==id) => {
-                            match self.admit_from(id,from.as_ref(),body) {
+                            match self.admit_from(id,from.as_ref(),body,seats) {
+                                // The seat lapsed while the request was on its way.
+                                Some(Ok(_)) if self.seat(id).is_some_and(|seat| !seats.attached(seat)) => {
+                                    self.unseat(id);
+                                    self.delivery.rejected+=1;
+                                    self.disconnect_pending(id);
+                                }
                                 Some(Ok(ip))=>{self.joined(id,ip);}
                                 Some(Err(rc))=>{
                                     self.delivery.refused+=1;
@@ -608,44 +652,110 @@ mod tests {
         assert_eq!(s.delivery.failures,1);
     }
 
+    /// An admission that holds seats by address and accepts one proof per seat: the
+    /// challenge, then the signed bytes' length, padded with the seat number.
+    #[derive(Default)]
+    struct Held {
+        seats: Vec<(u64, std::net::SocketAddr)>,
+        attached: Vec<u64>,
+        released: Vec<u64>,
+        challenges: u8,
+    }
+
+    impl Held {
+        fn proof(seat: u64, challenge: &[u8; CHALLENGE], join: &[u8]) -> String {
+            let mut proof = [seat as u8; PROOF];
+            proof[..CHALLENGE].copy_from_slice(challenge);
+            proof[CHALLENGE] = join.len() as u8;
+            proof.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+    }
+
+    impl Seats<std::net::SocketAddr> for Held {
+        fn challenge(&mut self, address: &std::net::SocketAddr) -> Option<(u64, [u8; CHALLENGE])> {
+            let seat = self.seats.iter().find(|(_, held)| held == address)?.0;
+            self.challenges += 1;
+            Some((seat, [self.challenges; CHALLENGE]))
+        }
+        fn verify(&mut self, seat: u64, address: &std::net::SocketAddr, challenge: &[u8; CHALLENGE], join: &[u8], proof: &[u8; PROOF]) -> bool {
+            self.seats.contains(&(seat, *address)) && super::proof(Self::proof(seat, challenge, join).as_bytes()) == Some(*proof)
+        }
+        fn attached(&mut self, seat: u64) -> bool {
+            let held = self.seats.iter().any(|(held, _)| *held == seat);
+            if held { self.attached.push(seat); }
+            held
+        }
+        fn release(&mut self, seat: u64) { self.released.push(seat); }
+    }
+
+    /// What a proof covers of `join_request(nick, ..)`.
+    fn signed(nick: &str) -> Vec<u8> {
+        let request = join_request(nick, "");
+        request[1..request.len() - 8].to_vec()
+    }
+
     #[test]
     fn a_room_by_code_seats_each_guest_only_with_its_own_credential_from_its_own_address() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut server = Server::by_code(sock, 24872, "Host", RoomSeats::new(4).unwrap()).unwrap();
-        let now = Instant::now();
         let [first, second, third]: [std::net::SocketAddr; 3] = ["203.0.113.5:4000", "203.0.113.5:4001", "198.51.100.7:4000"].map(|a| a.parse().unwrap());
-        // Nobody is named yet: no credential opens the room, and it has no shared password.
-        assert_eq!(server.admit_from(PeerID(0), Some(&first), &join_request("Guest0", "")[1..]), Some(Err(11)));
-        assert!(server.grant(first, b"first-secret", now) && server.grant(second, b"second-secret", now));
-        assert!(server.granted(&first) && server.granted(&second) && !server.granted(&third));
-        // Another guest's credential, the right one from another address or port, and a
-        // request whose address the transport does not know are all turned away.
-        for (from, password) in [(Some(&first), "second-secret"), (Some(&second), "first-secret"), (Some(&third), "first-secret"), (None, "first-secret")] {
-            assert_eq!(server.admit_from(PeerID(0), from, &join_request("Guest0", password)[1..]), Some(Err(11)));
+        let mut held = Held { seats: vec![(7, first), (8, second)], ..Held::default() };
+        let (one, two) = ([1; CHALLENGE], [2; CHALLENGE]);
+        let Access::Granted(attaching) = &mut server.access else { panic!("a room by code") };
+        attaching.push(Attach { peer: PeerID(0), seat: 7, challenge: one });
+        attaching.push(Attach { peer: PeerID(1), seat: 8, challenge: two });
+        let good = Held::proof(7, &one, &signed("Guest0"));
+        let join = |server: &mut Server<UdpSocket>, held: &mut Held, peer: usize, from: Option<&std::net::SocketAddr>, nick: &str, password: &str| {
+            server.admit_from(PeerID(peer), from, &join_request(nick, password)[1..], held)
+        };
+        // No proof, the room's old kind of password, another seat's proof, a proof for
+        // another challenge or another nickname, the right proof from another address or
+        // port or from an address the transport does not know, and a connection that was
+        // never challenged: all are turned away.
+        let other_seat = Held::proof(8, &one, &signed("Guest0"));
+        let other_challenge = Held::proof(7, &two, &signed("Guest0"));
+        let other_nick = Held::proof(7, &one, &signed("Guest00"));
+        for (peer, from, password) in [
+            (0, Some(&first), ""), (0, Some(&first), "pw"), (0, Some(&first), other_seat.as_str()),
+            (0, Some(&first), other_challenge.as_str()), (0, Some(&first), other_nick.as_str()),
+            (0, Some(&second), good.as_str()), (0, Some(&third), good.as_str()), (0, None, good.as_str()),
+            (2, Some(&first), good.as_str()),
+        ] {
+            assert_eq!(join(&mut server, &mut held, peer, from, "Guest0", password), Some(Err(11)), "{peer} {from:?} {password}");
         }
-        assert_eq!(server.admit_from(PeerID(0), Some(&first), &join_request("Guest0", "first-secret")[1..]), Some(Ok([192, 168, 1, 2])));
-        assert_eq!(server.admit_from(PeerID(1), Some(&second), &join_request("Guest1", "second-secret")[1..]), Some(Ok([192, 168, 1, 3])));
-        // A credential seats one member: it does not open the room a second time.
-        assert_eq!(server.admit_from(PeerID(2), Some(&first), &join_request("Guest2", "first-secret")[1..]), Some(Err(11)));
-        assert!(!server.grant(first, b"again", now), "a member already holds that address");
-        // A member that leaves takes its credential with it; the other member keeps its seat.
-        assert_eq!(server.remove_peer(PeerID(0)), Some([192, 168, 1, 2]));
-        assert!(!server.granted(&first) && server.granted(&second));
-        assert_eq!(server.admit_from(PeerID(2), Some(&first), &join_request("Guest2", "first-secret")[1..]), Some(Err(11)));
-        // The same player comes back after proving the code again.
-        assert!(server.grant(first, b"new-secret", now));
-        assert_eq!(server.admit_from(PeerID(2), Some(&first), &join_request("Guest2", "new-secret")[1..]), Some(Ok([192, 168, 1, 2])));
+        assert_eq!(join(&mut server, &mut held, 0, Some(&first), "Guest0", &good.to_uppercase()), Some(Err(11)), "lowercase only");
+        assert_eq!(join(&mut server, &mut held, 0, Some(&first), "Guest0", &good), Some(Ok([192, 168, 1, 2])));
+        let second_proof = Held::proof(8, &two, &signed("Guest1"));
+        assert_eq!(join(&mut server, &mut held, 1, Some(&second), "Guest1", &second_proof), Some(Ok([192, 168, 1, 3])));
         assert_eq!(server.occupancy().to_string(), "3/4");
-        // A room with a shared password names nobody.
+        assert_eq!((server.seat(PeerID(0)), server.seat(PeerID(1)), server.seat(PeerID(2))), (Some(7), Some(8), None));
+        // A member that leaves frees its own seat only, and the admission is told once.
+        assert_eq!(server.remove_peer(PeerID(0)), Some([192, 168, 1, 2]));
+        assert_eq!((server.released.as_slice(), server.seat(PeerID(0)), server.seat(PeerID(1))), (&[7][..], None, Some(8)));
+        assert_eq!(server.remove_peer(PeerID(0)), None);
+        assert_eq!(server.released, [7]);
+        // A room with a shared password asks no admission.
         let mut shared = Server::new(UdpSocket::bind("127.0.0.1:0").unwrap(), 24873, "pw", "Host").unwrap();
-        assert!(!shared.grant(first, b"pw", now) && !shared.granted(&first));
-        assert!(same_secret(b"abc", b"abc") && !same_secret(b"abc", b"abd") && !same_secret(b"abc", b"abcd") && same_secret(b"", b""));
+        assert_eq!(shared.admit_from(PeerID(0), Some(&first), &join_request("Guest0", "pw")[1..], &mut held), Some(Ok([192, 168, 1, 2])));
+        assert_eq!(shared.seat(PeerID(0)), None);
+    }
+
+    #[test]
+    fn a_proof_is_sixty_four_lowercase_hexadecimal_characters() {
+        let text: String = (0..PROOF as u8).map(|byte| format!("{:02x}", byte.wrapping_mul(9))).collect();
+        let bytes: Vec<u8> = (0..PROOF as u8).map(|byte| byte.wrapping_mul(9)).collect();
+        assert_eq!(proof(text.as_bytes()).as_ref().map(|proof| &proof[..]), Some(&bytes[..]));
+        assert_eq!(proof(text.to_uppercase().as_bytes()), None);
+        assert_eq!(proof(&text.as_bytes()[..63]), None);
+        assert_eq!(proof(format!("{text}0").as_bytes()), None);
+        assert_eq!(proof(text.replace('0', "g").as_bytes()), None);
+        assert_eq!(proof(b""), None);
     }
 
     #[test]
     fn a_room_by_code_lets_every_free_seat_connect_at_once() {
-        let shared = Access::<()>::Shared(Vec::new());
-        let granted = Access::<()>::Granted(Vec::new());
+        let shared = Access::Shared(Vec::new());
+        let granted = Access::Granted(Vec::new());
         assert_eq!(pending_limit(&shared, RoomSeats::MAX), 2);
         assert_eq!(pending_limit(&granted, RoomSeats::BY_CODE), 3, "three guests beside the host");
         assert_eq!(pending_limit(&granted, RoomSeats::MAX), 7);
@@ -653,40 +763,36 @@ mod tests {
     }
 
     #[test]
-    fn a_reserved_seat_counts_against_capacity_until_it_is_used_lapses_or_its_member_leaves() {
+    fn a_seat_is_given_back_when_its_connection_ends_before_or_after_it_joined() {
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut server = Server::by_code(sock, 24872, "Host", RoomSeats::new(3).unwrap()).unwrap();
-        let now = Instant::now();
         let address = |port: u16| std::net::SocketAddr::from(([203, 0, 113, 5], port));
-        assert_eq!(server.vacancies(), 2);
-        // Two guests prove the code at the same time: both seats are held, a third is not.
-        assert!(server.grant(address(1), b"one", now) && server.grant(address(2), b"two", now));
-        assert_eq!(server.vacancies(), 0);
-        assert!(!server.grant(address(3), b"three", now));
-        // Proving the code again from the same address renews that reservation only.
-        assert!(server.grant(address(1), b"one-b", now + RESERVATION / 2));
-        assert_eq!(server.vacancies(), 0);
-        assert_eq!(server.admit_from(PeerID(0), Some(&address(1)), &join_request("Guest0", "one")[1..]), Some(Err(11)), "the older credential is void");
-        // The second guest never joins: its seat is free once the reservation has run out.
-        assert!(!server.grant(address(3), b"three", now + RESERVATION - Duration::from_millis(1)));
-        assert!(server.grant(address(3), b"three", now + RESERVATION));
-        assert!(!server.granted(&address(2)) && server.granted(&address(1)));
-        // A seated member's credential does not lapse.
-        assert_eq!(server.admit_from(PeerID(0), Some(&address(1)), &join_request("Guest0", "one-b")[1..]), Some(Ok([192, 168, 1, 2])));
-        server.expire(now + RESERVATION * 10);
-        assert!(server.granted(&address(1)) && !server.granted(&address(3)));
-        assert_eq!((server.member_count(), server.vacancies()), (2, 1));
-        // A full room: the next request is told so before its credential is looked at.
-        assert!(server.grant(address(4), b"four", now + RESERVATION * 10));
-        assert_eq!(server.admit_from(PeerID(1), Some(&address(4)), &join_request("Guest1", "four")[1..]), Some(Ok([192, 168, 1, 3])));
-        assert_eq!(server.vacancies(), 0);
-        assert_eq!(server.admit_from(PeerID(2), Some(&address(5)), &join_request("Guest2", "five")[1..]), Some(Err(13)));
-        // A join whose reply could not be sent gives the seat and the credential back.
-        assert!(!server.joined(PeerID(1), [192, 168, 1, 3]));
-        assert!(!server.granted(&address(4)));
-        assert_eq!(server.vacancies(), 1);
+        let mut held = Held { seats: vec![(1, address(1)), (2, address(2)), (3, address(3))], ..Held::default() };
+        let challenge = [9; CHALLENGE];
+        let Access::Granted(attaching) = &mut server.access else { panic!("a room by code") };
+        for seat in 1..=3 { attaching.push(Attach { peer: PeerID(seat as usize), seat, challenge }); }
+        // A connection that never sends its Join runs out of time.
+        server.pending.push((PeerID(2), Instant::now()));
+        server.expire(Instant::now());
+        assert_eq!(server.released, [2]);
+        // A member whose Join reply cannot be sent is no member, and its seat is free.
+        let proof = Held::proof(1, &challenge, &signed("Guest1"));
+        let ip = server.admit_from(PeerID(1), Some(&address(1)), &join_request("Guest1", &proof)[1..], &mut held).unwrap().unwrap();
+        assert!(!server.joined(PeerID(1), ip));
+        assert_eq!((server.member_count(), server.released.as_slice()), (1, &[2, 1][..]));
+        // A full room turns the next Join away before its proof is looked at, and the seat
+        // of a request that was turned away is free as soon as its connection is dropped.
+        let mut two = Server::by_code(UdpSocket::bind("127.0.0.1:0").unwrap(), 24873, "Host", RoomSeats::new(2).unwrap()).unwrap();
+        let Access::Granted(attaching) = &mut two.access else { panic!("a room by code") };
+        for seat in 1..=2 { attaching.push(Attach { peer: PeerID(seat as usize), seat, challenge }); }
+        assert!(two.admit_from(PeerID(1), Some(&address(1)), &join_request("Guest1", &proof)[1..], &mut held).unwrap().is_ok());
+        let late = Held::proof(2, &challenge, &signed("Guest2"));
+        assert_eq!(two.admit_from(PeerID(2), Some(&address(2)), &join_request("Guest2", &late)[1..], &mut held), Some(Err(13)));
+        two.disconnect_pending(PeerID(2));
+        assert_eq!((two.member_count(), two.released.as_slice()), (2, &[2][..]));
+        // Nothing here told the admission of a member: that is the pass's part.
+        assert!(held.attached.is_empty() && held.released.is_empty());
     }
-
     #[test]
     fn metadata_bounds_apply_before_copy_and_deadlines_release_peers() {
         fn fields(name:usize,version:usize)->Vec<u8> {

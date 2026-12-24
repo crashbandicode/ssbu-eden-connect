@@ -201,6 +201,7 @@ mod tests {
         assert!(reads == 1 && !budget.spent());
         // Nothing but strangers: the pass stops after the bound, says so once, and reads
         // nothing more until the next pass starts.
+        budget.refill();
         let mut reads = 0;
         assert_eq!(drain::<u8>(&mut budget, || { reads += 1; Ok(Some(Read::Skip)) }).unwrap(), None);
         assert_eq!(drain::<u8>(&mut budget, || { reads += 1; Ok(Some(Read::Skip)) }).unwrap(), None);

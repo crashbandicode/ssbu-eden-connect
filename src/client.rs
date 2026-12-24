@@ -8,13 +8,32 @@ pub enum State { Connecting, Admitting, Joined(Ipv4Addr), End(&'static str) }
 impl State {
     fn deadline(self) -> Self { match self { Self::Connecting => Self::End("unreachable"), Self::Admitting => Self::End("admission_timeout"), other => other } }
 }
-pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget, host: Host<S>, pub state: State, pub roster: model::Occupancy, /** The transport's code when the host disconnected this guest. */ pub end_code: Option<u32>, since: Instant, join: Option<Vec<u8>> }
+pub struct Client<S: Socket> { pub profile: crate::proxy::Profile, pub budget:crate::reliable::Budget, host: Host<S>, pub state: State, pub roster: model::Occupancy, /** The transport's code when the host disconnected this guest. */ pub end_code: Option<u32>, since: Instant, join: Option<Join> }
+
+/// What answers a room by code's challenge: the proof for that challenge over the join
+/// request's covered bytes, or None when the guest holds no seat.
+pub type Prove = Box<dyn FnOnce(&[u8; model::CHALLENGE], &[u8]) -> Option<[u8; model::PROOF]>>;
+
+/// The join request a guest still has to send.
+enum Join {
+    /// A room with a shared password: sent as soon as the transport connects.
+    Password(Vec<u8>),
+    /// A room by code: built when the host's challenge arrives.
+    Proof(String, Prove),
+}
 impl<S: Socket> Client<S> {
     pub fn new(sock: S, addr: S::Address, nick: &str, password: &str) -> Result<Self,&'static str> {
+        Self::open(sock, addr, Join::Password(model::join_request(nick,password)))
+    }
+    /// Joins a room by code: the host challenges the connection and `prove` answers.
+    pub fn by_code(sock: S, addr: S::Address, nick: &str, prove: Prove) -> Result<Self,&'static str> {
+        Self::open(sock, addr, Join::Proof(nick.into(), prove))
+    }
+    fn open(sock: S, addr: S::Address, join: Join) -> Result<Self,&'static str> {
         let since=Instant::now();
         let mut host=Host::new(sock, HostSettings {peer_limit:1,channel_limit:1,time:Box::new(move || since.elapsed()),..Default::default()}).map_err(|_| "transport_init")?;
         host.connect(addr,1,0).map_err(|_| "transport_connect")?;
-        Ok(Self {profile:Default::default(),budget:Default::default(),host,state:State::Connecting,roster:model::Occupancy { members:0, capacity:u32::from(model::RoomSeats::MAX.get()) },end_code:None,since,join:Some(model::join_request(nick,password))})
+        Ok(Self {profile:Default::default(),budget:Default::default(),host,state:State::Connecting,roster:model::Occupancy { members:0, capacity:u32::from(model::RoomSeats::MAX.get()) },end_code:None,since,join:Some(join)})
     }
     pub fn tick(&mut self) { self.tick_control(|_,_|None); }
     /// The worker consumes payloads only after fake-IP assignment, on reliable room channel 0.
@@ -30,8 +49,22 @@ impl<S: Socket> Client<S> {
         // A bounded batch leaves command consumption responsive even with busy room traffic.
         for _ in crate::closing::service_batch(&running) {
             match self.host.service() {
+                // A room by code: the transport is up, and the host's challenge has the same
+                // time to arrive that the connection had.
+                Ok(Some(Event::Connect {..})) if self.state==State::Connecting && matches!(self.join,Some(Join::Proof(..))) => self.since=Instant::now(),
                 Ok(Some(Event::Connect {peer,..})) if self.state==State::Connecting => {
-                    let Some(join)=self.join.take() else {self.state=State::End("protocol_error");break};
+                    let Some(Join::Password(join))=self.join.take() else {self.state=State::End("protocol_error");break};
+                    let (Some(join),Some(game))=(self.budget.packet(&join),self.budget.packet(&model::game_info())) else {self.state=State::End("send_budget");break;};
+                    if peer.send(0,&join).and_then(|_| peer.send(0,&game)).is_err() { self.state=State::End("send_failed");break; }
+                    self.state=State::Admitting;self.since=Instant::now();
+                }
+                Ok(Some(Event::Receive{channel_id:0,packet,peer})) if self.state==State::Connecting && packet.data().first()==Some(&model::CHALLENGE_MESSAGE) => {
+                    // One challenge per connection: a second one finds no proof to give.
+                    let join=<&[u8;model::CHALLENGE]>::try_from(&packet.data()[1..]).ok().zip(self.join.take()).and_then(|(challenge,join)| match join {
+                        Join::Proof(nick,prove)=>model::proved_join(&nick,|covered| prove(challenge,covered)),
+                        Join::Password(_)=>None,
+                    });
+                    let Some(join)=join else {self.state=State::End("protocol_error");break};
                     let (Some(join),Some(game))=(self.budget.packet(&join),self.budget.packet(&model::game_info())) else {self.state=State::End("send_budget");break;};
                     if peer.send(0,&join).and_then(|_| peer.send(0,&game)).is_err() { self.state=State::End("send_failed");break; }
                     self.state=State::Admitting;self.since=Instant::now();

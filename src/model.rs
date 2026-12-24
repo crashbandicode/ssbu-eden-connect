@@ -109,6 +109,25 @@ pub fn join_request(nick: &str, password: &str) -> Vec<u8> {
     let mut out = vec![1]; string(&mut out, nick); out.extend([255; 4]); out.extend(1u32.to_be_bytes());
     string(&mut out, password); string(&mut out, ""); out
 }
+/// The bytes of the challenge a room by code sends to a new connection.
+pub const CHALLENGE: usize = 16;
+/// The bytes of the proof a join request answers that challenge with.
+pub const PROOF: usize = 32;
+/// The room message that carries the challenge: this byte, then the challenge.
+pub const CHALLENGE_MESSAGE: u8 = 0x19;
+
+/// The join request of a room by code. `prove` is handed the bytes a proof covers, the
+/// request from its nickname length to its version, and the proof it returns travels in the
+/// password field as 64 lowercase hexadecimal characters. A room server can therefore check
+/// exactly the bytes it parsed, and an Eden room server reads an ordinary join request.
+pub fn proved_join(nick: &str, prove: impl FnOnce(&[u8]) -> Option<[u8; PROOF]>) -> Option<Vec<u8>> {
+    let unproved = join_request(nick, "");
+    // An empty password and an empty token end the request: two length words.
+    let proof = prove(&unproved[1..unproved.len() - 8])?;
+    let mut text = String::with_capacity(2 * PROOF);
+    for byte in proof { text.push_str(&format!("{byte:02x}")); }
+    Some(join_request(nick, &text))
+}
 pub fn game_info() -> Vec<u8> {
     let mut out = vec![4]; string(&mut out, "Super Smash Bros. Ultimate");
     out.extend(0x01006a800016e000u64.to_be_bytes()); string(&mut out, SUPPORTED_VERSION); out
@@ -178,6 +197,21 @@ mod tests {
     #[test] fn one_shot_before_dispatch() {
         let p=std::env::temp_dir().join(format!("eden-connect-{}-cmd",std::process::id())); fs::write(&p,"leave").unwrap();
         assert!(consume(&p, |_| assert!(!p.exists())).unwrap()); assert!(!consume(&p, |_| panic!()).unwrap());
+    }
+    #[test]
+    fn a_proved_join_carries_its_proof_as_hex_over_the_bytes_from_nickname_to_version() {
+        let mut covered = Vec::new();
+        let request = proved_join("Guest", |fields| { covered = fields.to_vec(); Some([0xa5; PROOF]) }).unwrap();
+        assert_eq!(covered, [&[0, 0, 0, 5][..], &b"Guest"[..], &[255; 4][..], &[0, 0, 0, 1][..]].concat());
+        let password = "a5".repeat(PROOF);
+        assert_eq!(request, join_request("Guest", &password));
+        // The request is the covered bytes between its type and the password's length.
+        assert_eq!(request[0], 1);
+        assert_eq!(&request[1..1 + covered.len()], &covered[..]);
+        assert_eq!(&request[1 + covered.len()..][..4], &[0, 0, 0, 64]);
+        assert_eq!(&request[request.len() - 4..], &[0; 4], "an empty token");
+        assert_eq!(proved_join("Guest", |_| None), None);
+        assert_eq!((CHALLENGE, PROOF, CHALLENGE_MESSAGE), (16, 32, 25));
     }
     #[test] fn any_host_address_is_assigned_on_its_own_subnet() {
         // An Eden room may assign outside 192.168/16.
