@@ -1,0 +1,113 @@
+use super::*;
+use crate::https::{store::{self, Kind, Store}, Response};
+use std::fs;
+
+const BEARER_A: &[u8] = b"fixture-bearer-aaaaaaaaaaaaaaaa";
+const BEARER_B: &[u8] = b"fixture-bearer-bbbbbbbbbbbbbbbb";
+
+fn value(bearer: &[u8]) -> Scratch { Session { origin: ORIGIN.as_bytes(), bearer }.encode().unwrap() }
+
+fn root(name: &str) -> std::path::PathBuf {
+    let root = std::env::temp_dir().join(format!("ssc-pando-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    root
+}
+
+#[test]
+fn a_session_value_holds_only_format_origin_and_bearer() {
+    let saved = value(BEARER_A);
+    assert_eq!(saved.bytes(), b"pando-session/1 pandoproject.net fixture-bearer-aaaaaaaaaaaaaaaa");
+    let read = Session::parse(saved.bytes()).unwrap();
+    assert_eq!((read.origin, read.bearer), (ORIGIN.as_bytes(), BEARER_A));
+    for bad in [
+        &b""[..],
+        b"pando-session/1 pandoproject.net",
+        b"pando-session/2 pandoproject.net fixture-bearer-aaaaaaaaaaaaaaaa",
+        b"pando-session/1 pandoproject.net fixture-bearer-aaaaaaaaaaaaaaaa extra",
+        b"pando-session/1  fixture-bearer-aaaaaaaaaaaaaaaa",
+        b"pando-session/1 pando/project fixture-bearer-aaaaaaaaaaaaaaaa",
+        b"pando-session/1 pandoproject.net short",
+        b"pando-session/1 pandoproject.net fixture-bearer\x7faaaaaaaaaaaaaaa",
+        // An OpenSmash refresh token is not a Pando session.
+        b"opensmash-refresh-token-value",
+    ] {
+        assert!(Session::parse(bad).is_err(), "{bad:?}");
+        assert!(store::Pando::check(bad).is_err());
+    }
+    let long = vec![b'a'; 2049];
+    assert!(Session { origin: ORIGIN.as_bytes(), bearer: &long }.encode().is_err());
+}
+
+#[test]
+fn the_pando_session_rotates_survives_a_restart_and_is_sealed() {
+    let root = root("rotate");
+    let mut s = Store::<store::Pando>::default();
+    assert!(s.load(&root).unwrap().is_none());
+    s.rotated(&root, 0, value(BEARER_A).bytes()).unwrap();
+    let live = root.join("session.bin");
+    let sealed = fs::read(&live).unwrap();
+    assert!(!sealed.windows(BEARER_A.len()).any(|w| w == BEARER_A), "only the sealed record reaches the disk");
+    assert!(!sealed.windows(6).any(|w| w == b"pando-"));
+    // A reboot: a fresh store reads the same session.
+    assert_eq!(Store::<store::Pando>::default().load(&root).unwrap().unwrap().bytes(), value(BEARER_A).bytes());
+    // An interrupted save (live moved to prior, staged file partial) recovers the prior.
+    fs::rename(&live, root.join("session.prev")).unwrap();
+    fs::write(root.join("session.tmp"), b"partial").unwrap();
+    assert_eq!(Store::<store::Pando>::default().load(&root).unwrap().unwrap().bytes(), value(BEARER_A).bytes());
+    assert!(!root.join("session.tmp").exists() && !root.join("session.prev").exists());
+    s.rotated(&root, 0, value(BEARER_B).bytes()).unwrap();
+    assert_eq!(Store::<store::Pando>::default().load(&root).unwrap().unwrap().bytes(), value(BEARER_B).bytes());
+    // An invalid value is never written, and the saved one stays.
+    assert!(s.rotated(&root, 0, b"not a session").is_err());
+    assert_eq!(Store::<store::Pando>::default().load(&root).unwrap().unwrap().bytes(), value(BEARER_B).bytes());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn sign_out_and_a_400_or_401_clear_the_session_and_nothing_else_does() {
+    let root = root("clear");
+    let mut s = Store::<store::Pando>::default();
+    s.rotated(&root, 0, value(BEARER_A).bytes()).unwrap();
+    let answer = |status| -> io::Result<Response> {
+        Ok(Response { status, json_content: true, body: Scratch::concat(&[]) })
+    };
+    for kept in [answer(200), answer(403), answer(429), answer(500), Err(io::ErrorKind::TimedOut.into())] {
+        s.answered(&root, s.generation(), &kept).unwrap();
+        assert!(Store::<store::Pando>::default().load(&root).unwrap().is_some());
+    }
+    // A 401 for an older generation (a late answer after a new sign-in) changes nothing.
+    let old = s.generation();
+    s.clear(&root).unwrap();
+    s.rotated(&root, s.generation(), value(BEARER_B).bytes()).unwrap();
+    s.answered(&root, old, &answer(401)).unwrap();
+    assert!(Store::<store::Pando>::default().load(&root).unwrap().is_some());
+    for status in [400, 401] {
+        s.rotated(&root, s.generation(), value(BEARER_A).bytes()).unwrap();
+        s.answered(&root, s.generation(), &answer(status)).unwrap();
+        assert!(Store::<store::Pando>::default().load(&root).unwrap().is_none(), "{status}");
+        assert!(!root.join("session.bin").exists());
+    }
+    // Explicit sign-out.
+    s.rotated(&root, s.generation(), value(BEARER_A).bytes()).unwrap();
+    s.clear(&root).unwrap();
+    assert!(Store::<store::Pando>::default().load(&root).unwrap().is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn one_providers_record_never_opens_as_the_others() {
+    let pando = root("cross-p");
+    let opensmash = root("cross-o");
+    Store::<store::Pando>::default().rotated(&pando, 0, value(BEARER_A).bytes()).unwrap();
+    Store::<store::OpenSmash>::default().rotated(&opensmash, 0, b"opensmash-refresh-token-value").unwrap();
+    // Swap the two files: each is erased by the other provider's store, not opened.
+    let p = fs::read(pando.join("session.bin")).unwrap();
+    let o = fs::read(opensmash.join("session.bin")).unwrap();
+    fs::write(pando.join("session.bin"), &o).unwrap();
+    fs::write(opensmash.join("session.bin"), &p).unwrap();
+    assert!(Store::<store::Pando>::default().load(&pando).unwrap().is_none());
+    assert!(Store::<store::OpenSmash>::default().load(&opensmash).unwrap().is_none());
+    assert!(!pando.join("session.bin").exists() && !opensmash.join("session.bin").exists());
+    fs::remove_dir_all(pando).unwrap();
+    fs::remove_dir_all(opensmash).unwrap();
+}

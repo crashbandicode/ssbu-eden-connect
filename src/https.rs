@@ -10,6 +10,8 @@ pub mod official;
 pub(crate) mod store;
 #[cfg(any(test, target_os = "switch"))]
 pub(crate) mod handoff;
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) mod pando;
 #[cfg(test)]
 mod tests;
 

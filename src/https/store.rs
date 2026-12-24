@@ -1,10 +1,35 @@
-//! The sole disk credential is the renewable OpenSmash session.
+//! The disk credentials: the renewable OpenSmash session and the Pando account session.
+//! Both use the same sealing, staged write, live/prior rotation and startup recovery, each
+//! in its own folder, under its own key and with its own validator.
 use super::{official::token, Scratch, HEAD_LIMIT};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
+    marker::PhantomData,
     path::Path,
 };
+
+/// Which provider's session a store holds: its key label and what a valid value is.
+pub(crate) trait Kind {
+    const LABEL: &'static [u8];
+    fn check(value: &[u8]) -> io::Result<()>;
+}
+
+/// The renewable OpenSmash credential.
+#[derive(Default)]
+pub(crate) struct OpenSmash;
+impl Kind for OpenSmash {
+    const LABEL: &'static [u8] = protection::OPENSMASH_LABEL;
+    fn check(value: &[u8]) -> io::Result<()> { token(value) }
+}
+
+/// The Pando account session (`https::pando::Session`): format, origin and access bearer.
+#[derive(Default)]
+pub(crate) struct Pando;
+impl Kind for Pando {
+    const LABEL: &'static [u8] = protection::PANDO_LABEL;
+    fn check(value: &[u8]) -> io::Result<()> { super::pando::Session::parse(value).map(drop) }
+}
 
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
@@ -47,8 +72,8 @@ pub(crate) fn reserve(path: &Path, length: usize) -> io::Result<File> {
 }
 
 // Only the CCM envelope reaches the filesystem, including intermediate generations.
-fn save(root: &Path, key: &protection::Key, value: &[u8]) -> io::Result<()> {
-    token(value)?;
+fn save(root: &Path, key: &protection::Key, value: &[u8], check: fn(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    check(value)?;
     let record = protection::seal(key, value)?;
     fs::create_dir_all(root)?;
     recover(root)?;
@@ -69,16 +94,22 @@ fn save(root: &Path, key: &protection::Key, value: &[u8]) -> io::Result<()> {
     sync_directory(root)
 }
 
-#[derive(Default)]
-pub(crate) struct Store {
+pub(crate) struct Store<K: Kind = OpenSmash> {
     generation: u64,
     binding: Binding,
     pending: Option<Scratch>,
     erasing: bool,
+    kind: PhantomData<K>,
 }
 
-impl Store {
-    pub(crate) fn persistent(&mut self) -> bool { self.binding.key().is_some() }
+impl<K: Kind> Default for Store<K> {
+    fn default() -> Self {
+        Self { generation: 0, binding: Binding::default(), pending: None, erasing: false, kind: PhantomData }
+    }
+}
+
+impl<K: Kind> Store<K> {
+    pub(crate) fn persistent(&mut self) -> bool { self.binding.key(K::LABEL).is_some() }
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation
@@ -103,8 +134,8 @@ impl Store {
             self.clear(root)?;
         }
         if let Some(value) = self.pending.as_ref() {
-            if let Some(key) = self.binding.key() {
-                save(root, key, value.bytes())?;
+            if let Some(key) = self.binding.key(K::LABEL) {
+                save(root, key, value.bytes(), K::check)?;
                 return Ok(self.pending.take());
             }
             return Ok(Some(Scratch::concat(&[value.bytes()])));
@@ -120,8 +151,8 @@ impl Store {
         };
         // A transient inability to obtain the identity is not an authentication
         // failure. Preserve the protected record until the player signs in again.
-        let Some(key) = self.binding.key() else { return Ok(None); };
-        match protection::open(key, record) {
+        let Some(key) = self.binding.key(K::LABEL) else { return Ok(None); };
+        match protection::open(key, record, K::check) {
             Ok(value) => Ok(Some(value)),
             Err(_) => {
                 self.clear(root)?;
@@ -134,10 +165,10 @@ impl Store {
         if self.generation != generation || self.erasing {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        token(value)?;
+        K::check(value)?;
         self.pending = Some(Scratch::concat(&[value]));
-        if let Some(key) = self.binding.key() {
-            save(root, key, value)?;
+        if let Some(key) = self.binding.key(K::LABEL) {
+            save(root, key, value, K::check)?;
             self.pending = None;
         } else if root.try_exists()? {
             // Successful RAM-only sign-in supersedes any prior saved account.
@@ -177,6 +208,7 @@ pub(crate) fn renewal_blocked(sign_in_job: bool, ticket_renewal: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    type Store = super::Store<OpenSmash>;
 
     #[test]
     fn rotation_restart_and_interrupted_publish() {
@@ -221,7 +253,7 @@ mod tests {
         let file = root.join("session.bin");
         let data = fs::read(&file).unwrap();
         assert!(!data.windows(16).any(|w| w == b"synthetic-secret"));
-        let mut foreign = Store { binding: Binding::from_id([2;16]), ..Store::default() };
+        let mut foreign = Store { binding: Binding::from_id([2;16], OpenSmash::LABEL), ..Store::default() };
         assert!(foreign.load(&root).unwrap().is_none() && !file.exists());
         for i in [0,3,4, 16, data.len()-1] {
             let mut bad=data.clone(); bad[i]^=0x80; fs::write(&file,bad).unwrap();

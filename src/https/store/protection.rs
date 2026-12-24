@@ -1,5 +1,7 @@
 //! SSC v2: authenticated magic/version, random CCM nonce, ciphertext, 128-bit tag.
-use crate::https::{invalid, official::token, Scratch, HEAD_LIMIT};
+//! Each provider derives its own key (its label), so one provider's record never opens as
+//! another's.
+use crate::https::{invalid, Scratch, HEAD_LIMIT};
 use std::io;
 
 #[cfg(target_os="switch")]
@@ -19,7 +21,8 @@ const HEADER: &[u8; 4] = b"SSC\x02";
 const NONCE: usize = 12;
 const TAG: usize = 16;
 pub(super) const OVERHEAD: usize = HEADER.len() + NONCE + TAG;
-const LABEL: &[u8] = b"Smash Switch Connect/OpenSmash/session/v2";
+pub(super) const OPENSMASH_LABEL: &[u8] = b"Smash Switch Connect/OpenSmash/session/v2";
+pub(super) const PANDO_LABEL: &[u8] = b"Smash Switch Connect/Pando/session/v1";
 pub(super) struct Key(Scratch);
 #[derive(Default)]
 pub(super) enum Binding {
@@ -28,9 +31,9 @@ pub(super) enum Binding {
     Available(Key),
 }
 impl Binding {
-    pub(super) fn from_id(mut id: [u8;16]) -> Self {
+    pub(super) fn from_id(mut id: [u8;16], label: &[u8]) -> Self {
         if id == [0;16] { return Self::Unavailable; }
-        let input = Scratch::concat(&[&id, LABEL]);
+        let input = Scratch::concat(&[&id, label]);
         crate::https::wipe(&mut id);
         let mut digest = [0;32];
         platform::hash(input.bytes(), &mut digest);
@@ -39,9 +42,9 @@ impl Binding {
         Self::Available(key)
     }
 
-    pub(super) fn key(&mut self) -> Option<&Key> {
+    pub(super) fn key(&mut self, label: &[u8]) -> Option<&Key> {
         if matches!(self, Self::Unchecked) {
-            *self=platform::identity().map_or(Self::Unavailable, Self::from_id);
+            *self=platform::identity().map_or(Self::Unavailable, |id| Self::from_id(id, label));
         }
         match self { Self::Available(key) => Some(key), _ => None }
     }
@@ -65,12 +68,12 @@ pub(super) fn seal(key: &Key, plain: &[u8]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(super) fn open(key:&Key, bytes:&[u8]) -> io::Result<Scratch> {
+pub(super) fn open(key:&Key, bytes:&[u8], check: fn(&[u8]) -> io::Result<()>) -> io::Result<Scratch> {
     let bytes=envelope(bytes)?;
     let nonce=bytes[4..4+NONCE].try_into().unwrap();
     let (cipher,tag)=bytes[4+NONCE..].split_at(bytes.len()-OVERHEAD);
     let mut plain=Scratch(vec![0;cipher.len()]);
     platform::decrypt(key, nonce, cipher, &mut plain.0, tag.try_into().unwrap())?;
-    token(plain.bytes())?;
+    check(plain.bytes())?;
     Ok(plain)
 }
