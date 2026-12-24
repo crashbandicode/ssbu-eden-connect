@@ -97,8 +97,7 @@ impl Gate {
         }
     }
 
-    /// A retiring room's final writes left out 
- more reliable commands.
+    /// A retiring room's final writes left out `n` more reliable commands.
     pub(super) fn dropped(&mut self, n: u32) {
         if let Self::Retiring { dropped, .. } = self { *dropped = dropped.saturating_add(u64::from(n)); }
     }
