@@ -27,7 +27,9 @@ zeroize = { version = "=1.9.0", default-features = false }
 
 # The host tests use the adapter's own routing types (R645).
 [target.'cfg(not(target_os = "switch"))'.dev-dependencies]
-eden-mainline-adapter = { path = "vendor/eden-mainline-adapter" }
+# The fixture binds a room's last state as a running host's channel would: debug host
+# builds only, and the console build has no such call.
+eden-mainline-adapter = { path = "vendor/eden-mainline-adapter", features = ["host-test-fixtures"] }
 # The adapter takes a pair's secret in this wrapper.
 zeroize = { version = "=1.9.0", default-features = false }
 

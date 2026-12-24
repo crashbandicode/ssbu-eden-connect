@@ -578,7 +578,9 @@ impl Attempt {
         let at = self.hub.transfer(now, &mut |bytes| entropy(bytes).is_ok(), &mut Leaving { room: &mut **room, utc_ms }, send)?;
         if at != last {
             self.leaving = Some(at);
-            event(&format!("p2p handover state={} ms={}", match at { Handover::Running => "running", Handover::Done => "done", Handover::Failed => "failed" }, now.saturating_sub(self.accepted)));
+            let state = match at { Handover::Running => "running", Handover::Done => "done", Handover::Failed => "failed" };
+            let stood = self.hub.stalled().map_or_else(String::new, |stood| format!(" at={stood}"));
+            event(&format!("p2p handover state={state}{stood} ms={}", now.saturating_sub(self.accepted)));
         }
         Some(at)
     }
