@@ -316,6 +316,9 @@ impl<S: Socket> Client<S> {
                 Err(_)=>{self.state=State::End("socket_error");break}, Ok(None)=>break, Ok(Some(_))=>(),
             }
         }
+        // A visit that ended (admission refused or failed, the connection closed) frees the
+        // control it still held for Joined: none of it is ever read.
+        if matches!(self.state,State::End(_)) && !self.order.early.is_empty() {self.order.early=Default::default();}
         // A room by code: the room packets that reached this guest straight from another,
         // then the links' own turn. Everything this pass read is taken first, so that an
         // acknowledgement among it counts before a link's wait for one is judged.
@@ -407,6 +410,11 @@ impl<S: Socket> Client<S> {
     /// ahead of its Joined on channel 0, then `after`: what the guest's links were given,
     /// and the guest.
     fn admitted_with(before: &[Vec<u8>], after: &[Vec<u8>], data: &[Vec<u8>]) -> (Vec<Vec<u8>>, Client<UdpLink>) {
+        answered_with(before, after, data, &[2, 192, 168, 1, 2])
+    }
+
+    /// As `admitted_with`, with `answer` in place of the Joined.
+    fn answered_with(before: &[Vec<u8>], after: &[Vec<u8>], data: &[Vec<u8>], answer: &[u8]) -> (Vec<Vec<u8>>, Client<UdpLink>) {
         let (a, b) = (std::net::SocketAddr::from(([127,0,0,1], 1)), std::net::SocketAddr::from(([127,0,0,1], 2)));
         let (left, right) = (LinkQueue::default(), LinkQueue::default());
         let mut creator = Host::new(UdpLink { from: b, input: left.clone(), output: right.clone() },
@@ -424,7 +432,7 @@ impl<S: Socket> Client<S> {
         let mut send = |channel: u8, message: &[u8]| { creator.peer_mut(peer).send(channel, &rusty_enet::Packet::reliable(message)).unwrap(); };
         for message in before { send(model::CONTROL_CHANNEL, message); }
         for message in data { send(0, message); }
-        send(0, &[2, 192, 168, 1, 2]);
+        send(0, answer);
         for message in after { send(model::CONTROL_CHANNEL, message); }
         creator.flush();
         // They reach the guest in the order queued, as ENet may deliver two channels.
@@ -481,6 +489,18 @@ impl<S: Socket> Client<S> {
         assert_eq!(guest.state, State::Joined(Ipv4Addr::new(192, 168, 1, 2)));
         assert_eq!(kept, [vec![1], vec![2], vec![3], vec![4]]);
         assert_eq!((guest.order.overflow, guest.order.misplaced), (3, 0));
+        // A fifth arriving alone is dropped too, and the four held are still the first four.
+        let (kept, guest) = admitted_with(&(1..=5).map(control).collect::<Vec<_>>(), &[], &[]);
+        assert_eq!(kept, [vec![1], vec![2], vec![3], vec![4]]);
+        assert_eq!(guest.order.overflow, 1);
+        // Admission refused: what was held is freed and never read; a new connection is a
+        // new client with a queue of its own, so connecting again grows nothing.
+        for _ in 0..2 {
+            let (kept, guest) = answered_with(&(1..=4).map(control).collect::<Vec<_>>(), &[], &[], &[11]);
+            assert_eq!(guest.state, State::End("wrong_password"));
+            assert!(kept.is_empty());
+            assert_eq!((guest.order.held(), guest.order.overflow), (0, 0));
+        }
         // Member control on the room data channel is dropped unread and counted.
         let (kept, guest) = admitted_with(&[], &[control(7)], &[control(8)]);
         assert_eq!(kept, [vec![7]]);
