@@ -38,11 +38,14 @@ fn queue<S: Socket>(budget:&crate::reliable::Budget, peer:&mut rusty_enet::Peer<
     budget.packet(message).is_some_and(|packet| peer.send(0,&packet).is_ok())
 }
 
+/// The room's side of a packet: what it answers into the buffer, if anything.
+type OnRoom<'a> = dyn FnMut(&[u8],&mut [u8])->Option<usize> + 'a;
+
 /// A room packet that reached this guest over a link. The room takes it as it takes one the
 /// host sent, and its answer goes to the host. False when the room is closing. The answer's
 /// buffer stays out of the caller's frame.
 #[inline(never)]
-fn hand_on<S: Socket>(budget:&crate::reliable::Budget, peer:&mut rusty_enet::Peer<S>, wire:&[u8], running:&dyn Fn()->bool, on_room:&mut dyn FnMut(&[u8],&mut [u8])->Option<usize>) -> Result<bool,&'static str> {
+fn hand_on<S: Socket>(budget:&crate::reliable::Budget, peer:&mut rusty_enet::Peer<S>, wire:&[u8], running:&dyn Fn()->bool, on_room:&mut OnRoom<'_>) -> Result<bool,&'static str> {
     let mut response=[0u8;15+0x480];
     let Some(n)=on_room(wire,&mut response) else {return Ok(true)};
     if !running() {return Ok(false);}

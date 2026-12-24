@@ -34,7 +34,7 @@ use std::{
 };
 use crate::helper::{Helper, Poll, Runner};
 use crate::model::MEMBER_ID;
-use crate::p2p::pairs::{Announced, Hub, Inbox, Pairs, Path, PAIR_FRAME};
+use crate::p2p::pairs::{Announced, Hub, Inbox, Pairs, Path as LinkPath, PAIR_FRAME};
 use eden_mainline_adapter::secure::member_control::MemberControl;
 
 /// What the room transport lets through on this socket.
@@ -142,16 +142,16 @@ pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: N
 impl GuestLinks {
     /// Where a link's frame goes: to the host in its envelope for the other guest, or
     /// straight to that guest's proved address.
-    fn carry<'a>(socket: &'a BoundUdp, visit: NonZeroU64, message: &'a mut Vec<u8>, send: &'a mut dyn FnMut(&[u8]) -> bool) -> impl FnMut(Path<'_>, &[u8]) -> bool + 'a {
+    fn carry<'a>(socket: &'a BoundUdp, visit: NonZeroU64, message: &'a mut Vec<u8>, send: &'a mut dyn FnMut(&[u8]) -> bool) -> impl FnMut(LinkPath<'_>, &[u8]) -> bool + 'a {
         move |path, frame| match path {
-            Path::Hub(member) => {
+            LinkPath::Hub(member) => {
                 message.clear();
                 message.push(crate::model::PAIR_MESSAGE);
                 message.extend_from_slice(member);
                 message.extend_from_slice(frame);
                 send(&message[..])
             }
-            Path::Direct(to) => normal_io() && local_scene::MODE.permits(Some(visit)) && socket.write_unlogged(to, frame).is_ok_and(|n| n == frame.len()),
+            LinkPath::Direct(to) => normal_io() && local_scene::MODE.permits(Some(visit)) && socket.write_unlogged(to, frame).is_ok_and(|n| n == frame.len()),
         }
     }
 

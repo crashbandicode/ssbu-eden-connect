@@ -321,6 +321,11 @@ impl Link {
                 if let Some(n) = self.session.acknowledge_direct(offer, frame) {
                     send(Path::Hub(&self.member), &frame[..n]);
                 }
+                // The member offered, so it has proved the route: this end's own offer
+                // cannot reach it before that. An offer that did would be lost for good.
+                if let Some(n) = self.session.offer_direct(frame) {
+                    send(Path::Hub(&self.member), &frame[..n]);
+                }
                 None
             }
             PairPacket::DirectActive => {
@@ -440,8 +445,10 @@ impl Pairs {
                 for link in links.iter_mut() {
                     let Some(action) = link.session.receive_probe(from, &datagram, now) else { continue };
                     if let Some(reply) = action.reply { send(Path::Direct(from), &reply[..]); }
-                    // Each end offers the route for its own packets, over the host.
-                    if action.established.is_some() {
+                    // Each end offers the route for its own packets, over the host. The end
+                    // whose proof ends with a datagram still on its way to the member waits
+                    // for the member's offer: the host's channel may be the faster one.
+                    if action.established.is_some() && action.reply.is_none() {
                         if let Some(n) = link.session.offer_direct(&mut frame[..]) {
                             send(Path::Hub(&link.member), &frame[..n]);
                         }
@@ -566,6 +573,8 @@ mod tests {
         reach: bool,
         /// Direct datagrams still to lose.
         lose: usize,
+        /// Which of the direct datagrams still to come is lost, whatever it is.
+        skip: Option<usize>,
         /// Direct datagrams carried.
         direct: usize,
         /// Frames the host forwarded.
@@ -593,7 +602,7 @@ mod tests {
             let host = Host::with_capacity(0, &mut crypto, 4).unwrap();
             let mut room = Self {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
-                reach: true, lose: 0, direct: 0, forwarded: 0, mute: None, retired: Vec::new(),
+                reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(),
             };
             for number in 1..=guests { room.join(number); }
             room
@@ -691,6 +700,10 @@ mod tests {
                     }
                     Wire::Direct(to, frame) => {
                         let Some(index) = self.members.iter().position(|member| member.socket == to).filter(|_| self.reach) else { continue };
+                        if let Some(skip) = self.skip {
+                            self.skip = skip.checked_sub(1);
+                            if skip == 0 { continue; }
+                        }
                         if self.lose > 0 && frame.starts_with(b"EDMT") {
                             self.lose -= 1;
                             continue;
@@ -710,8 +723,9 @@ mod tests {
 
         /// Carries what `from` sent, and everything sent in answer.
         fn deliver(&mut self, from: usize, sent: Vec<Wire>) {
-            let mut work = vec![(from, sent)];
-            while let Some((from, sent)) = work.pop() { work.extend(self.carry(from, sent)); }
+            // In the order sent: the host's channel is an ordered one.
+            let mut work = VecDeque::from([(from, sent)]);
+            while let Some((from, sent)) = work.pop_front() { work.extend(self.carry(from, sent)); }
         }
 
         /// One member's worker pass. Whether it had nothing to send.
@@ -860,6 +874,22 @@ mod tests {
         room.settle();
         assert_eq!(room.links(), [(1, 1), (1, 1)]);
         room
+    }
+
+    #[test]
+    fn a_lost_datagram_of_the_route_proof_still_ends_with_both_ends_direct() {
+        // Whichever datagram it is, the last of the proof too: the end that waits for it
+        // has not proved the route yet, and an offer that reached it then would be lost.
+        for lost in 0..6 {
+            let mut room = Room::of(2);
+            room.skip = Some(lost);
+            for _ in 0..3 {
+                room.settle();
+                room.now += PROBE_EVERY_MS;
+            }
+            room.settle();
+            assert_eq!(room.links(), [(1, 1), (1, 1)], "datagram {lost}");
+        }
     }
 
     #[test]
