@@ -1562,6 +1562,50 @@ mod tests {
         assert_eq!(server.delivery.spoofed, 2);
     }
 
+    /// Address reuse (Ruling 734 item 4, Ruling 736 item 3). What binds a game (kind 5) or
+    /// LDN (kind 6) datagram to its sender is the connection it arrived on together with
+    /// the address that connection's member holds now: both, or it is dropped and counted
+    /// (`spoofed`). The destination is looked up only among the members of the moment. A
+    /// member that left is no member, and the next one is given the next free address
+    /// round the pool, not the freed one.
+    #[test]
+    fn a_late_datagram_of_a_member_that_left_is_never_delivered_to_or_counted_for_the_member_after_it() {
+        let mut server = Server::new(UdpSocket::bind("127.0.0.1:0").unwrap(), 24872, "pw", "Host").unwrap();
+        let (stays, leaves) = (PeerID(0), PeerID(1));
+        let (a, b, c) = ([192, 168, 1, 2], [192, 168, 1, 3], [192, 168, 1, 4]);
+        assert_eq!(server.admit(stays, &join_request("Stays", "pw")[1..]), Some(Ok(a)));
+        assert_eq!(server.admit(leaves, &join_request("Leaves", "pw")[1..]), Some(Ok(b)));
+        let game = |from: Ip, to: Ip, profile| {
+            let route = crate::proxy::Route { from: std::net::SocketAddrV4::new(from.into(), 30_000), to: std::net::SocketAddrV4::new(to.into(), 30_000), broadcast: false };
+            let mut wire = [0; 64];
+            let n = route.encode_for(profile, b"late", &mut wire).unwrap();
+            wire[..n].to_vec()
+        };
+        assert_eq!(server.unseat(leaves), Some(b));
+        // Sent by the member that left and arriving late, game or LDN, to a member, the host
+        // or everyone: its connection is no member's any more.
+        for wire in [game(b, a, server.profile), message(b, a, false).to_vec(), message(b, HOST_IP, false).to_vec(), message(b, [0; 4], true).to_vec()] {
+            assert_eq!(server.route(Some(leaves), &wire), None);
+        }
+        assert_eq!(server.delivery.spoofed, 4);
+        // A replacement on the same connection slot gets the next address, not the freed one.
+        assert_eq!(server.admit(leaves, &join_request("Comes", "pw")[1..]), Some(Ok(c)));
+        // The old address from that slot is still not the new member's: dropped, counted.
+        assert_eq!(server.route(Some(leaves), &message(b, a, false)), None);
+        assert_eq!(server.route(Some(leaves), &game(b, a, server.profile)), None);
+        assert_eq!(server.delivery.spoofed, 6);
+        // Addressed to the member that left, game or LDN: no member holds that address, so
+        // the replacement gets no copy; it is counted, and only the host's game sees it.
+        for wire in [game(a, b, server.profile), message(a, b, false).to_vec()] {
+            let before = server.delivery.unknown_dst;
+            assert_eq!(server.route(Some(stays), &wire), Some(true));
+            assert_eq!(server.delivery.unknown_dst, before + 1);
+            let last = server.delivery.notes.last().map(RouteNote::line).unwrap();
+            assert!(last.contains("dst=other") && last.ends_with("result=host_only"), "{last}");
+        }
+        assert_eq!(server.delivery.failures, 0);
+    }
+
     fn message(source: Ip, destination: Ip, broadcast: bool) -> [u8; 15] {
         let mut wire = [0u8; 15];
         wire[0] = 6;

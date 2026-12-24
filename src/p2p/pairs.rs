@@ -1874,6 +1874,9 @@ mod tests {
         /// The creator's channel that the room's last state came over, while it is open:
         /// with it a member is given a real last state where the stand-in driver gave a mark.
         live: Option<Arc<()>>,
+        /// A member whose announced control frames are held back, not delivered: for a
+        /// frame that arrives late.
+        held: Option<(Id, Vec<Vec<u8>>)>,
     }
 
     fn fill(seed: &mut u32, bytes: &mut [u8]) {
@@ -1893,7 +1896,7 @@ mod tests {
             let host = Host::with_capacity(0, &mut crypto, 4).unwrap();
             let mut room = Self {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
-                reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(), live: None,
+                reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(), live: None, held: None,
             };
             for number in 1..=guests { room.join(number); }
             assert!(room.members.iter().all(|member| member.pairs.capacity() == 4));
@@ -1967,6 +1970,10 @@ mod tests {
             self.retired.extend(retired);
             for (to, message) in messages {
                 assert_eq!(message[0], CONTROL_MESSAGE);
+                if let Some((_, held)) = self.held.as_mut().filter(|(member, _)| *member == to) {
+                    held.push(message);
+                    continue;
+                }
                 let (now, dry, deaf, member) = (self.now, self.dry == Some(to), self.deaf, self.members.iter_mut().find(|member| member.id == to).unwrap());
                 let mut sent = Vec::new();
                 let done = member.pairs.control(&message[1..], member.room, now, &mut |bytes| {
@@ -2482,6 +2489,69 @@ mod tests {
         assert_eq!(room.members[1].got.last(), Some(&kept));
         // A new guest in the freed seat is introduced to both.
         assert_eq!(room.join(4), Announced { rosters: 3, introductions: 2, failed: 0 });
+    }
+
+    /// Address reuse between guests (Ruling 734 item 4, Ruling 736 item 3), the worst case:
+    /// the replacement gets the room address AND the socket of the member that left. A
+    /// pair frame is bound to its pair session (pair identity and keys of that incarnation),
+    /// and a host-forwarded one to the sender's member identity, never to an address; the
+    /// address is looked up only for what the game sends now, among the current links. A
+    /// roster is bound to the host's numbered control channel.
+    #[test]
+    fn a_replacement_with_the_address_and_socket_of_the_member_before_it_gets_nothing_of_that_member() {
+        let mut room = Room::of(2);
+        room.settle();
+        let (old, address, socket) = (room.members[1].id, room.members[1].room, room.members[1].socket);
+        let pair = room.members[0].pairs.links[0].session.identity().pair;
+        // Sealed before the leave, delivered after it: a frame of the member that leaves for
+        // the one that stays, one of the one that stays for it, and the stayer's roster.
+        let seal = |room: &mut Room, from: usize, to: usize| {
+            let (id, target, wire) = (room.members[from].id, room.members[to].id, room.packet(from, to, b"late"));
+            let link = room.members[from].pairs.links.iter_mut().find(|link| link.member == target).unwrap();
+            let mut frame = [0; PAIR_FRAME];
+            let (_, n) = link.session.seal_data(&wire, &mut frame).unwrap();
+            [&id[..], &frame[..n]].concat()
+        };
+        let (from_old, to_old) = (seal(&mut room, 1, 0), seal(&mut room, 0, 1));
+        // The roster and map that tell the stayer of the leave arrive only after those that
+        // tell it of the replacement.
+        let stayer = room.members[0].id;
+        room.held = Some((stayer, Vec::new()));
+        room.leave(1);
+        let (_, late) = room.held.take().unwrap();
+        assert_eq!(late.len(), 2);
+        assert_eq!(room.join(2), Announced { rosters: 2, introductions: 1, failed: 0 });
+        room.settle();
+        let new = room.members[1].id;
+        assert!(new != old && room.members[1].room == address && room.members[1].socket == socket);
+        let now = room.now;
+        let got = room.members[0].got.len();
+        // The old member's frame, forwarded under its identity: no link to that identity.
+        assert!(room.members[0].pairs.relayed(&from_old, now, &mut |_, _| true).is_none());
+        // Even under the replacement's identity it opens under no session of the replacement.
+        let mut forged = from_old.clone();
+        forged[..MEMBER_ID].copy_from_slice(&new);
+        assert!(room.members[0].pairs.relayed(&forged, now, &mut |_, _| true).is_none());
+        // The stayer's frame for the old member reaches the replacement as nothing.
+        assert!(room.members[1].pairs.relayed(&to_old, now, &mut |_, _| true).is_none());
+        // A direct datagram from the reused socket for the old pair is not kept.
+        let mut probe = [0; PROBE_LEN];
+        probe[..5].copy_from_slice(b"EDMP\x01");
+        probe[24..40].copy_from_slice(&pair);
+        let inbox = room.members[0].pairs.inbox();
+        assert!(inbox.offer(socket, &probe) && inbox.take().is_none());
+        // The leave's roster and map, late: not taken, and the replacement keeps its link.
+        let before = room.members[0].pairs.roster.unwrap();
+        let (own, member) = (room.members[0].room, &mut room.members[0]);
+        for frame in &late { member.pairs.control(&frame[1..], own, now, &mut |_| true, &mut |_, _| true).unwrap(); }
+        assert_eq!(member.pairs.roster.unwrap().members(), before.members());
+        assert_eq!(member.pairs.links().0, 1);
+        assert!(before.members().contains(&new) && !before.members().contains(&old));
+        assert_eq!(room.members[0].got.len(), got);
+        // What the game sends to that address now goes to the replacement, on its own link.
+        let fresh = room.packet(0, 1, b"now");
+        assert!(room.send(0, &fresh));
+        assert_eq!(room.members[1].got.last(), Some(&fresh));
     }
 
     #[test]
