@@ -227,6 +227,12 @@ impl Inbox {
     /// names a pair of this guest and the pass has room for it.
     pub(crate) fn offer(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
         let pair = if datagram.starts_with(b"EDMP\x01") {
+            // A proved NAT mapping may differ from the introduction, but a probe
+            // must not solicit a reply to a source excluded as a route candidate.
+            let ip = from.ip();
+            if from.port() == 0 || ip.is_unspecified() || ip.is_loopback() || ip.is_link_local() || ip.octets()[0] >= 224 {
+                return true;
+            }
             (datagram.len() == PROBE_LEN).then(|| &datagram[24..40])
         } else if datagram.starts_with(b"EDMT\x01") {
             (PAIR_OVERHEAD + 1..=PAIR_FRAME).contains(&datagram.len()).then(|| &datagram[8..24])
@@ -269,6 +275,9 @@ struct Link {
     /// The member's room address, from the host's map.
     address: Option<Ipv4Addr>,
     session: PairSession,
+    /// One opaque hub offer can arrive before the last proof datagram. It grants
+    /// nothing until the adapter opens it again on the proved route.
+    early_offer: Option<[u8; PAIR_OVERHEAD + 16]>,
     candidates: [Option<SocketAddrV4>; PAIR_CANDIDATES_MAX],
     probe_at: u64,
     /// Since when the oldest packet sent directly has waited while the member
@@ -298,6 +307,7 @@ impl Link {
     /// the host's queue did not take all of it.
     fn fall_back(&mut self, frame: &mut [u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
         if !self.ended {
+            self.early_offer = None;
             (self.ended, self.direct, self.waiting) = (true, false, None);
             if let Some(n) = self.session.fallback(frame) {
                 if !send(Path::Hub(&self.member), &frame[..n]) { return false; }
@@ -333,6 +343,7 @@ impl Link {
                 None
             }
             PairPacket::Fallback => {
+                self.early_offer = None;
                 (self.ended, self.direct, self.waiting) = (true, false, None);
                 self.flush(send);
                 None
@@ -432,7 +443,7 @@ impl Pairs {
         self.links.retain(|link| link.member != member);
         if self.links.len() < LINKS {
             let address = address_of(&self.map, &member);
-            self.links.push(Link { member, address, session, candidates, probe_at: now, waiting: None, delivered: 0, direct: false, ended: false });
+            self.links.push(Link { member, address, session, early_offer: None, candidates, probe_at: now, waiting: None, delivered: 0, direct: false, ended: false });
         }
         self.watch();
         Ok(())
@@ -445,7 +456,17 @@ impl Pairs {
         let own = self.own();
         let Self { links, frame, packet, .. } = self;
         let link = links.iter_mut().find(|link| link.member == *member)?;
-        let opened = link.session.open(Transport::Hub, sealed, &mut packet[..])?;
+        let Some(opened) = link.session.open(Transport::Hub, sealed, &mut packet[..]) else {
+            // EDMT v1 Offer (two u64s). These public fields only select what to
+            // retain for this link. Proof and acceptance both stay in the adapter.
+            if !link.ended && !link.direct && sealed.starts_with(b"EDMT\x01\x02")
+                && sealed.get(8..24) == Some(&link.session.identity().pair[..])
+                && sealed.len() == PAIR_OVERHEAD + 16
+            {
+                link.early_offer = sealed.try_into().ok();
+            }
+            return None;
+        };
         let n = link.opened(opened, &packet[..], own, now, &mut frame[..], send)?;
         Some(&packet[..n])
     }
@@ -460,10 +481,16 @@ impl Pairs {
                 for link in links.iter_mut() {
                     let Some(action) = link.session.receive_probe(from, &datagram, now) else { continue };
                     if let Some(reply) = action.reply { send(Path::Direct(from), &reply[..]); }
+                    if action.established.is_none() { break; }
+                    let offered = link.early_offer.take().and_then(|early| link.session.open(Transport::Hub, &early, &mut packet[..]));
+                    if let Some(opened @ PairPacket::AcceptedOffer(_)) = offered {
+                        link.opened(opened, &packet[..], own, now, &mut frame[..], send);
+                        break;
+                    }
                     // Each end offers the route for its own packets, over the host. The end
                     // whose proof ends with a datagram still on its way to the member waits
                     // for the member's offer: the host's channel may be the faster one.
-                    if action.established.is_some() && action.reply.is_none() {
+                    if action.reply.is_none() {
                         if let Some(n) = link.session.offer_direct(&mut frame[..]) {
                             send(Path::Hub(&link.member), &frame[..n]);
                         }
@@ -924,10 +951,48 @@ mod tests {
         room
     }
 
+    fn early_offer(corrupt: bool) -> (Room, usize) {
+        let mut room = Room::of(2);
+        let a = usize::from(room.members[0].id > room.members[1].id);
+        let b = 1 - a;
+        let probe = room.members[a].pairs.links[0].session.probe(room.now).unwrap();
+        let mut flight = vec![Wire::Direct(room.members[b].socket, probe.to_vec())];
+        // Leave the responder's final confirmation in flight.
+        for from in [a, b, a] {
+            let mut replies = room.carry(from, flight);
+            assert_eq!(replies.len(), 1);
+            flight = replies.pop().unwrap().1;
+        }
+        // A peer that offers as soon as it proves the path can beat the confirmation.
+        let mut offer = [0; PAIR_FRAME];
+        let n = room.members[b].pairs.links[0].session.offer_direct(&mut offer).unwrap();
+        if corrupt { offer[n - 1] ^= 1; }
+        let early = Wire::Hub(room.members[a].id, offer[..n].to_vec());
+        let held = room.carry(b, vec![early]);
+        assert_eq!(held.len(), 1);
+        assert!(held[0].1.is_empty());
+        assert_eq!(room.links(), [(1, 0), (1, 0)]);
+        room.deliver(b, flight);
+        (room, b)
+    }
+
+    #[test]
+    fn an_offer_that_beats_the_last_proof_waits_for_the_proved_route() {
+        let (room, _) = early_offer(false);
+        assert_eq!(room.links(), [(1, 1), (1, 1)]);
+    }
+
+    #[test]
+    fn proof_alone_does_not_accept_a_damaged_early_offer() {
+        let (room, responder) = early_offer(true);
+        assert_eq!(room.members[responder].pairs.links(), (1, 0));
+        assert_eq!(room.members[1 - responder].pairs.links(), (1, 1));
+    }
+
     #[test]
     fn a_lost_datagram_of_the_route_proof_still_ends_with_both_ends_direct() {
         // Whichever datagram it is, the last of the proof too: the end that waits for it
-        // has not proved the route yet, and an offer that reached it then would be lost.
+        // has not proved the route yet, so SSC waits to make its own offer.
         for lost in 0..6 {
             let mut room = Room::of(2);
             room.skip = Some(lost);
@@ -996,11 +1061,13 @@ mod tests {
     #[test]
     fn an_acknowledgement_of_nothing_new_does_not_restart_the_wait() {
         let mut room = direct();
+        room.now += ACK_WAIT_MS + 1;
         let (sent, packets) = (room.now, [room.packet(0, 1, &[0]), room.packet(0, 1, &[1])]);
         // The first is lost and the second arrives: the member acknowledges what it had
         // before, which is nothing.
         room.lose = 1;
         assert!(room.send(0, &packets[0]) && room.send(0, &packets[1]));
+        room.now = sent + ACK_WAIT_MS - 2;
         assert!(!room.turn(1));
         assert_eq!(room.members[0].pairs.links[0].waiting, Some(sent));
         room.now = sent + ACK_WAIT_MS - 1;
@@ -1109,6 +1176,31 @@ mod tests {
         assert_eq!(room.members[1].got.last(), Some(&kept));
         // A new guest in the freed seat is introduced to both.
         assert_eq!(room.join(4), Announced { rosters: 3, introductions: 2, failed: 0 });
+    }
+
+    #[test]
+    fn probes_may_change_ports_but_their_sources_must_be_usable_candidates() {
+        let mut room = Room::of(2);
+        let a = usize::from(room.members[0].id > room.members[1].id);
+        let probe = room.members[a].pairs.links[0].session.probe(room.now).unwrap();
+        let pairs = &mut room.members[1 - a].pairs;
+        let inbox = pairs.inbox();
+        for ip in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(169, 254, 1, 2), Ipv4Addr::new(224, 0, 0, 1), Ipv4Addr::new(240, 0, 0, 1)] {
+            assert!(inbox.offer(SocketAddrV4::new(ip, 9), &probe));
+            assert!(pairs.direct(room.now, &mut |_, _| panic!("no reply to an invalid source")).is_none());
+        }
+        let mut mapped = room.members[a].socket;
+        mapped.set_port(0);
+        assert!(inbox.offer(mapped, &probe) && inbox.take().is_none());
+        mapped.set_port(9);
+        assert!(inbox.offer(mapped, &probe));
+        let mut answered = false;
+        let _ = room.members[1 - a].pairs.direct(room.now, &mut |path, _| {
+            answered = matches!(path, Path::Direct(to) if to == mapped);
+            true
+        });
+        assert!(answered);
     }
 
     #[test]
