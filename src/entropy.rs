@@ -1,5 +1,24 @@
 //! Fallible Horizon cryptographic random bytes. Call only on an owned worker.
+//!
+//! The system's bytes are not used as they come. On an emulator the csrng service is one
+//! generator seeded with the second its game started: two that start in the same second
+//! give the same bytes in the same order, and two players then draw the same join identity,
+//! which a room's first player takes for one player trying twice. Every draw is therefore
+//! XORed with a mask made from what only this console has at that moment. The mask does
+//! not depend on the system's bytes, so it takes nothing away from them on a console.
 use std::io;
+
+/// One draw's mask over `out`: SHA-256 of the moment and the block's number, for every 32
+/// bytes. `moment` is the system tick, the count of draws since boot, and where the bytes go.
+#[cfg(any(test, target_os = "switch"))]
+fn blend(out: &mut [u8], moment: [u64; 3], digest: impl Fn(&[u8; 32]) -> [u8; 32]) {
+    let mut input = [0; 32];
+    for (word, value) in input.as_chunks_mut::<8>().0.iter_mut().zip(moment) { *word = value.to_le_bytes(); }
+    for (block, chunk) in out.chunks_mut(32).enumerate() {
+        input[24..].copy_from_slice(&(block as u64).to_le_bytes());
+        for (byte, mask) in chunk.iter_mut().zip(digest(&input)) { *byte ^= mask; }
+    }
+}
 
 // Horizon csrng command 0: one mapped output, no input data or handles.
 // The eight CMIF data words include the alignment padding before SFCI.
@@ -60,7 +79,15 @@ pub(crate) fn fill(out: &mut [u8]) -> io::Result<()> {
         });
         if result.is_err() {
             crate::https::wipe(out);
+            return result;
         }
+        static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let moment = [skyline::nn::os::GetSystemTick() as u64, DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), out.as_ptr() as u64];
+        blend(out, moment, |input| {
+            let mut digest = [0; 32];
+            skyline::nn::crypto::GenerateSha256Hash(digest.as_mut_ptr(), 32, input.as_ptr(), input.len() as _);
+            digest
+        });
         result
     }
 }
@@ -68,6 +95,42 @@ pub(crate) fn fill(out: &mut [u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stands in for SHA-256: every input bit moves the whole mask.
+    fn digest(input: &[u8; 32]) -> [u8; 32] {
+        let mut state = input.iter().fold(0x9e37_79b9_7f4a_7c15u64, |state, byte| (state ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3));
+        std::array::from_fn(|_| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 56) as u8
+        })
+    }
+
+    #[test]
+    fn two_consoles_that_get_the_same_system_bytes_draw_different_ones() {
+        // The same generator on both: the same 48 bytes for the same draw of the boot.
+        let system = [0x5a; 48];
+        let (mut first, mut second, mut later) = (system, system, system);
+        blend(&mut first, [1_000, 7, 0x4000], digest);
+        blend(&mut second, [1_001, 7, 0x4000], digest);
+        blend(&mut later, [1_000, 8, 0x4000], digest);
+        assert_ne!(first, second);
+        assert_ne!(first, later);
+        // A join identity is the first eight bytes of one draw.
+        assert_ne!(first[..8], second[..8]);
+        // Every block of one draw has its own mask.
+        assert_ne!(first[..16], first[32..]);
+    }
+
+    #[test]
+    fn the_mask_takes_nothing_from_the_system_bytes() {
+        // It is the same for whatever bytes it covers, and applied twice it is gone.
+        let (mut ones, mut zeros) = ([0xff; 40], [0; 40]);
+        blend(&mut ones, [3, 4, 5], digest);
+        blend(&mut zeros, [3, 4, 5], digest);
+        assert!(ones.iter().zip(zeros).all(|(one, zero)| *one == !zero));
+        blend(&mut ones, [3, 4, 5], digest);
+        assert_eq!(ones, [0xff; 40]);
+    }
 
     #[test]
     fn csrng_maps_the_exact_output_length() {
