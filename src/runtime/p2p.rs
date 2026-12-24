@@ -30,7 +30,7 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     num::NonZeroU64,
     path::Path,
-    sync::Arc,
+    sync::{atomic::{AtomicU32, Ordering::Relaxed}, Arc},
 };
 use crate::helper::{Helper, Poll, Runner};
 
@@ -257,6 +257,10 @@ pub(super) enum Prepared {
 /// adapter checks the answer against the room and the admission revision it was made for.
 pub(super) type Keys = Runner<Prepared>;
 
+/// Datagrams on a room by code's socket that were neither discovery's nor from an address
+/// that proved the code, since the count was last logged. Room worker only.
+pub(super) static PASSED_OVER: AtomicU32 = AtomicU32::new(0);
+
 const KEYS_THREAD: &str = "ssc-p2p-keys";
 /// The room worker derives keys on a stack of this size.
 const KEYS_STACK: usize = 128 * 1024;
@@ -414,7 +418,8 @@ impl Attempt {
         let room = if self.host {
             SecureRendezvous::new_host(dht, crate::model::RoomSeats::BY_CODE.get(), code, self.lan, utc, origin, &mut fill)
         } else {
-            SecureRendezvous::new(dht, Side::Guest, code, self.lan, utc, origin, &mut fill)
+            // A guest joins only a host that grants it a seat: before its first tick.
+            SecureRendezvous::new(dht, Side::Guest, code, self.lan, utc, origin, &mut fill).map(|mut room| { room.require_grant(); room })
         };
         self.room = Some(room.map_err(|error| end_of(&error))?);
         self.marks = Marks::since(self.accepted, origin);
@@ -517,14 +522,16 @@ impl Attempt {
             if std::mem::take(&mut self.job) {
                 match prepared {
                     Some(Prepared::Keys(derived)) => if room.complete_host_derivation(derived).is_err() { event("p2p keys unavailable"); },
-                    Some(Prepared::Space(revision, Ok(space))) => {
-                        if self.paused == Some(revision) && code_screen && room.resume_admission(revision, space, now) {
+                    // Only the pause this workspace was prepared for takes it, and only while
+                    // a code screen is still up. Otherwise it is dropped here.
+                    Some(Prepared::Space(revision, Ok(space))) => if self.paused == Some(revision) && code_screen {
+                        if room.resume_admission(revision, space, now) {
                             self.paused = None;
                             event(&format!("p2p admission resumed ms={}", now.saturating_sub(self.returned.take().unwrap_or(now))));
                         } else {
                             self.retry_at = now + RESUME_RETRY_MS;
                         }
-                    }
+                    },
                     Some(Prepared::Space(_, Err(_))) | None => {
                         self.retry_at = now + RESUME_RETRY_MS;
                         event("p2p keys unavailable");
@@ -540,15 +547,19 @@ impl Attempt {
                 }
             }
         }
-        // A pause never waits for the helper: the adapter sets a late answer aside.
+        // A pause never waits for the helper: the adapter sets a late answer aside. Each
+        // time the code screens are left counts, also during a pause whose resume is still
+        // being prepared, so that the answer to that resume no longer fits.
         if !code_screen {
-            self.returned = None;
-            if self.paused.is_none() {
+            let first = self.paused.is_none();
+            if first || self.returned.take().is_some() {
                 self.paused = room.pause_admission(now);
-                if self.paused.is_some() {
-                    if let Some(ingress) = &self.ingress { ingress.clear(); }
+                if let Some(ingress) = &self.ingress { ingress.clear(); }
+                if first && self.paused.is_some() {
                     let members = room.occupancy(now).map_or(1, |seats| seats.members);
-                    event(&format!("p2p admission paused members={members}"));
+                    let drops = self.ingress.as_ref().map(IngressQueue::drops).unwrap_or_default();
+                    event(&format!("p2p admission paused members={members} passed_over={} control_full={} dht_full={} malformed={} allocation={}",
+                        PASSED_OVER.swap(0, Relaxed), drops.control_full, drops.dht_full, drops.malformed, drops.allocation));
                 }
             }
             return;

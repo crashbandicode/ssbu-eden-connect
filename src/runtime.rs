@@ -278,7 +278,10 @@ impl Udp {
         if self.4.discovery(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
         // A room by code: only a peer that proved the code reaches the transport, its first
         // CONNECT included. Anything else on the socket is passed over, not waited behind.
-        if !self.4.passes(from) { return Ok(Some(SocketRead::Skip)); }
+        if !self.4.passes(from) {
+            p2p::PASSED_OVER.fetch_add(1, Relaxed);
+            return Ok(Some(SocketRead::Skip));
+        }
         if self.3.as_mut().is_some_and(|probe| probe.receive(from, &wire[..n.min(wire.len())])) {
             return Ok(Some(SocketRead::Skip));
         }

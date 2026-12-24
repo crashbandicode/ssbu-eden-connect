@@ -264,12 +264,17 @@ impl<S: Socket> Server<S> {
         if self.members.len() >= usize::from(self.seats.get()) {
             return Some(Err(13));
         }
-        let proved = match &self.access {
-            Access::Shared(shared) => password == shared,
-            Access::Granted(attaching) => attaching.iter().find(|attach| attach.peer == peer).zip(from).zip(proof(password))
-                .is_some_and(|((attach, from), proof)| seats.verify(attach.seat, from, &attach.challenge, signed, &proof)),
+        // A room by code: the connection must have been challenged and carry a well-formed
+        // proof. The proof itself is checked last, when nothing else can turn the Join
+        // away, because the admission accepts it once.
+        let attach = match &self.access {
+            Access::Shared(shared) if password == shared => None,
+            Access::Shared(_) => return Some(Err(11)),
+            Access::Granted(attaching) => match attaching.iter().find(|attach| attach.peer == peer).zip(from).zip(proof(password)) {
+                Some(((attach, from), proof)) => Some((attach.seat, from, attach.challenge, proof)),
+                None => return Some(Err(11)),
+            },
         };
-        if !proved { return Some(Err(11)); }
         if !(4..=20).contains(&nick.len())
             || !nick
                 .iter()
@@ -293,6 +298,9 @@ impl<S: Socket> Server<S> {
         };
         if version != 1 {
             return Some(Err(10));
+        }
+        if attach.is_some_and(|(seat, from, challenge, proof)| !seats.verify(seat, from, &challenge, signed, &proof)) {
+            return Some(Err(11));
         }
         self.members.push(Member {
             peer: Some(peer),
@@ -663,6 +671,7 @@ mod tests {
         attached: Vec<u64>,
         released: Vec<u64>,
         challenges: u8,
+        verified: u8,
     }
 
     impl Held {
@@ -681,6 +690,7 @@ mod tests {
             Some((seat, [self.challenges; CHALLENGE]))
         }
         fn verify(&mut self, seat: u64, address: &std::net::SocketAddr, challenge: &[u8; CHALLENGE], join: &[u8], proof: &[u8; PROOF]) -> bool {
+            self.verified += 1;
             self.seats.contains(&(seat, *address)) && super::proof(Self::proof(seat, challenge, join).as_bytes()) == Some(*proof)
         }
         fn attached(&mut self, seat: u64) -> bool {
@@ -808,8 +818,19 @@ mod tests {
         attaching.push(Attach { peer: PeerID(1), seat: 1, challenge: old });
         let departed = Held::proof(1, &old, &signed("Guest1"));
         assert!(server.admit_from(PeerID(1), Some(&address), &join_request("Guest1", &departed)[1..], &mut held).unwrap().is_ok());
+        // A Join that is turned away for its own content does not use up its proof: the
+        // admission is asked only when the Join would otherwise be accepted.
+        let other = std::net::SocketAddr::from(([203, 0, 113, 6], 4000));
+        held.seats.push((2, other));
+        let Access::Granted(attaching) = &mut server.access else { panic!("a room by code") };
+        attaching.push(Attach { peer: PeerID(3), seat: 2, challenge: old });
+        let taken = Held::proof(2, &old, &signed("Guest1"));
+        let asked = held.verified;
+        assert_eq!(server.admit_from(PeerID(3), Some(&other), &join_request("Guest1", &taken)[1..], &mut held), Some(Err(8)), "the nickname is taken");
+        assert_eq!(held.verified, asked);
+        server.detach(PeerID(3));
         assert_eq!(server.remove_peer(PeerID(1)), Some([192, 168, 1, 2]));
-        assert_eq!(server.released, [1]);
+        assert_eq!(server.released, [2, 1]);
         // Another player joins from the same address: the admission holds a new seat for
         // it, and its connection was given a new challenge.
         held.seats = vec![(4, address)];
@@ -822,7 +843,7 @@ mod tests {
         // The old connection ending once more frees nothing: the new member keeps its seat.
         assert_eq!(server.remove_peer(PeerID(1)), None);
         server.detach(PeerID(1));
-        assert_eq!((server.released.as_slice(), server.seat(PeerID(2)), server.member_count()), (&[1][..], Some(4), 2));
+        assert_eq!((server.released.as_slice(), server.seat(PeerID(2)), server.member_count()), (&[2, 1][..], Some(4), 2));
     }
     #[test]
     fn metadata_bounds_apply_before_copy_and_deadlines_release_peers() {
