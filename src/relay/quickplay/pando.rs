@@ -1,0 +1,272 @@
+//! Pando, stage P1 (Eden only): the row's texts, the redirect verdict and the fence rules.
+//!
+//! On an emulator that sends the retail Online path to Pando, the Nintendo row and the Pando
+//! row reach the same servers, and SSC cannot choose between them. So the redirect decides:
+//! while it is seen, the retail path opens only on the Pando row; while it is not, it opens
+//! only on the Nintendo row, and the Pando row never opens. P1 adds no hook, no protocol, no
+//! crypto and no session file, and SSC itself never connects to Pando.
+//!
+//! Written from public facts only (two host names); no code, structure or comment of any
+//! GPL or AGPL Pando client is used.
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicU64, Ordering::{AcqRel, Acquire}};
+
+/// Every on-screen text of the Pando row, in one place. All are proposals awaiting the
+/// operator's approval (DESIGN.md, "On-screen texts"); P1 shows the first, fourth and eighth,
+/// plus `REDIRECTED`. The rest belong to the hardware stage.
+pub mod text {
+    /// Online card banner.
+    pub const BANNER: &str = "Pando Online";
+    /// No Pando session (cause).
+    pub const NO_ACCOUNT: &str = "No Pando account";
+    /// Pando not reachable.
+    pub const UNREACHABLE: &str = "Pando unreachable";
+    /// Pando not set up, or the emulator's redirect is missing.
+    pub const NOT_SET_UP: &str = "Pando not set up";
+    /// Open failed.
+    pub const OPEN_FAILED: &str = "Pando open failed";
+    /// Open timed out.
+    pub const TIMED_OUT: &str = "Pando timed out";
+    /// Status text behind "No Pando account".
+    pub const SIGN_IN_FIRST: &str = "Sign in to Pando first";
+    /// Status text behind "Pando not set up" on Eden.
+    pub const NOT_ACTIVE: &str = "Pando Online is not active in this emulator";
+    /// Not in the DESIGN table (added in P1, also a proposal): the Nintendo row's banner while
+    /// the emulator sends the retail path to Pando, so Nintendo Online stays closed.
+    pub const REDIRECTED: &str = "Redirected to Pando";
+}
+
+/// Most addresses one name's answer is compared on; a longer answer is not trusted.
+pub const MAX_ADDRESSES: usize = 8;
+
+/// The IPv4 addresses one lookup returned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Addresses {
+    list: [Option<Ipv4Addr>; MAX_ADDRESSES],
+    overflow: bool,
+}
+
+impl Addresses {
+    /// Adds one answer; past `MAX_ADDRESSES` the set is marked as overflowing.
+    pub fn push(&mut self, address: Ipv4Addr) {
+        if self.contains(address) { return; }
+        match self.list.iter_mut().find(|slot| slot.is_none()) {
+            Some(slot) => *slot = Some(address),
+            None => self.overflow = true,
+        }
+    }
+
+    pub fn contains(&self, address: Ipv4Addr) -> bool { self.list.contains(&Some(address)) }
+
+    fn iter(&self) -> impl Iterator<Item = Ipv4Addr> + '_ { self.list.iter().flatten().copied() }
+
+    fn is_empty(&self) -> bool { self.list[0].is_none() }
+}
+
+/// The retail name resolves only to Pando's addresses. An empty, overflowing or unusable
+/// answer on either side is not a redirect.
+pub fn redirected(retail: &Addresses, pando: &Addresses) -> bool {
+    let usable = |set: &Addresses| !set.is_empty() && !set.overflow
+        && set.iter().all(|a| !a.is_unspecified() && !a.is_loopback() && !a.is_broadcast());
+    usable(retail) && usable(pando) && retail.iter().all(|address| pando.contains(address))
+}
+
+/// What a finished check found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// The retail name resolves only to Pando's addresses.
+    Active,
+    /// Both names resolved, and the retail name is not redirected to Pando.
+    Inactive,
+    /// A lookup failed; nothing is known.
+    Unknown,
+}
+
+impl Verdict {
+    const fn code(self) -> u64 {
+        match self { Verdict::Unknown => 0, Verdict::Active => 1, Verdict::Inactive => 2 }
+    }
+    const fn from_code(code: u64) -> Self {
+        match code { 1 => Verdict::Active, 2 => Verdict::Inactive, _ => Verdict::Unknown }
+    }
+}
+
+const PENDING: u64 = 1 << 2;
+const SERIAL_SHIFT: u32 = 32;
+
+/// The newest check and the last verdict, in one word so that a game hook reads it without a
+/// lock: serial of the newest check (high 32 bits), whether it is still out (bit 2), and the
+/// verdict last published (bits 0..2). Only the newest check may publish, so the answer of an
+/// older check, however late, changes nothing.
+pub struct Redirect(AtomicU64);
+
+impl Redirect {
+    pub const fn new() -> Self { Self(AtomicU64::new(0)) }
+
+    /// Starts a new check and returns its serial (never 0). The last verdict stays in force
+    /// until the new one is published.
+    pub fn begin(&self) -> u32 {
+        let mut serial = 0;
+        let _ = self.0.fetch_update(AcqRel, Acquire, |word| {
+            serial = ((word >> SERIAL_SHIFT) as u32).wrapping_add(1).max(1);
+            Some((u64::from(serial) << SERIAL_SHIFT) | PENDING | (word & 0b11))
+        });
+        serial
+    }
+
+    /// Publishes the verdict of check `serial`. False, and nothing changes, unless it is the
+    /// newest check and still out.
+    pub fn publish(&self, serial: u32, verdict: Verdict) -> bool {
+        let out = (u64::from(serial) << SERIAL_SHIFT) | PENDING;
+        self.0.fetch_update(AcqRel, Acquire, |word| {
+            (word & !0b11 == out).then_some((u64::from(serial) << SERIAL_SHIFT) | verdict.code())
+        }).is_ok()
+    }
+
+    /// The verdict of check `serial`, once that check has published and no later one began.
+    pub fn answer(&self, serial: u32) -> Option<Verdict> {
+        let word = self.0.load(Acquire);
+        ((word >> SERIAL_SHIFT) as u32 == serial && word & PENDING == 0).then(|| Verdict::from_code(word & 0b11))
+    }
+
+    /// The last published verdict is Active. Lock-free; game hooks may read it.
+    pub fn active(&self) -> bool { Verdict::from_code(self.0.load(Acquire) & 0b11) == Verdict::Active }
+
+    /// A check is out.
+    pub fn pending(&self) -> bool { self.0.load(Acquire) & PENDING != 0 }
+
+    /// Nothing definite is known: no check published Active or Inactive.
+    pub fn unknown(&self) -> bool { Verdict::from_code(self.0.load(Acquire) & 0b11) == Verdict::Unknown }
+}
+
+impl Default for Redirect {
+    fn default() -> Self { Self::new() }
+}
+
+/// The fence on the retail path while the route is Nintendo's: the Nintendo row opens only
+/// while the redirect is not seen, the Pando row only while it is.
+pub fn retail_open(pando_selected: bool, redirect_active: bool) -> bool { pando_selected == redirect_active }
+
+/// Pando's admission: only the verdict of the check made for this selection, and only Active.
+/// It never reads any other service's state.
+pub fn admits(answer: Option<Verdict>) -> bool { answer == Some(Verdict::Active) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(addresses: &[[u8; 4]]) -> Addresses {
+        let mut out = Addresses::default();
+        for a in addresses { out.push(Ipv4Addr::from(*a)); }
+        out
+    }
+
+    #[test]
+    fn the_redirect_holds_only_when_every_retail_address_is_one_of_pandos() {
+        let pando = set(&[[203, 0, 113, 1], [203, 0, 113, 2]]);
+        assert!(redirected(&set(&[[203, 0, 113, 1]]), &pando));
+        assert!(redirected(&set(&[[203, 0, 113, 2], [203, 0, 113, 1]]), &pando));
+        // One retail address elsewhere (the retail servers): not redirected.
+        assert!(!redirected(&set(&[[203, 0, 113, 1], [198, 51, 100, 7]]), &pando));
+        assert!(!redirected(&set(&[[198, 51, 100, 7]]), &pando));
+        // A failed lookup on either side.
+        assert!(!redirected(&Addresses::default(), &pando));
+        assert!(!redirected(&set(&[[203, 0, 113, 1]]), &Addresses::default()));
+        // Sinkholed or unusable answers are never a redirect, even when both agree.
+        for bad in [[0, 0, 0, 0], [127, 0, 0, 1], [255, 255, 255, 255]] {
+            assert!(!redirected(&set(&[bad]), &set(&[bad])), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_longer_than_the_table_is_not_trusted() {
+        let many: Vec<[u8; 4]> = (1..=MAX_ADDRESSES as u8 + 1).map(|n| [203, 0, 113, n]).collect();
+        let pando = set(&many);
+        assert!(!redirected(&set(&[[203, 0, 113, 1]]), &pando));
+        assert!(!redirected(&pando, &pando));
+        let mut twice = Addresses::default();
+        for _ in 0..20 { twice.push(Ipv4Addr::new(203, 0, 113, 1)); }
+        assert!(redirected(&twice, &twice), "a repeated address is one address");
+    }
+
+    #[test]
+    fn a_late_verdict_from_an_older_check_does_not_admit() {
+        let r = Redirect::new();
+        assert!(!r.active() && r.unknown() && !r.pending());
+        let old = r.begin();
+        let new = r.begin();
+        assert_ne!(old, new);
+        assert!(!r.publish(old, Verdict::Active), "older check");
+        assert!(!r.active());
+        assert_eq!(r.answer(old), None);
+        assert!(!admits(r.answer(new)), "still out");
+        assert!(r.publish(new, Verdict::Inactive));
+        assert!(!admits(r.answer(new)));
+        assert!(!r.publish(new, Verdict::Active), "published once");
+        assert!(!r.publish(old, Verdict::Active));
+        assert!(!r.active());
+        let third = r.begin();
+        assert!(r.publish(third, Verdict::Active));
+        assert!(admits(r.answer(third)) && r.active());
+        assert!(!admits(r.answer(new)), "an answer belongs to its own check");
+    }
+
+    #[test]
+    fn the_last_verdict_holds_while_a_new_check_is_out() {
+        let r = Redirect::new();
+        let first = r.begin();
+        assert!(r.publish(first, Verdict::Active));
+        let second = r.begin();
+        assert!(r.active() && r.pending(), "a check in flight does not reopen Nintendo");
+        assert!(r.publish(second, Verdict::Unknown));
+        assert!(!r.active() && r.unknown());
+    }
+
+    #[test]
+    fn the_serial_skips_zero_when_it_wraps() {
+        let r = Redirect(AtomicU64::new(u64::from(u32::MAX) << SERIAL_SHIFT));
+        assert_eq!(r.begin(), 1);
+    }
+
+    #[test]
+    fn the_retail_path_opens_on_exactly_one_row() {
+        // Redirect seen: only Pando. Not seen: only Nintendo.
+        assert!(retail_open(true, true));
+        assert!(!retail_open(false, true), "nothing reaches Pando while Nintendo is selected");
+        assert!(retail_open(false, false));
+        assert!(!retail_open(true, false), "nothing reaches Nintendo while Pando is selected");
+    }
+
+    #[test]
+    fn admission_takes_only_an_active_verdict_of_its_own_check() {
+        assert!(admits(Some(Verdict::Active)));
+        for answer in [None, Some(Verdict::Inactive), Some(Verdict::Unknown)] { assert!(!admits(answer)); }
+    }
+
+    #[test]
+    fn the_runtime_check_only_looks_names_up_and_logs_no_name_or_address() {
+        let runtime = include_str!("../../runtime/quickplay/pando.rs");
+        for call in ["socket(", "connect(", "sendto(", "send(", "event(", "format!"] {
+            assert!(!runtime.contains(call), "{call}");
+        }
+        assert_eq!(runtime.matches("getaddrinfo(").count(), 1);
+        let switch = include_str!("../../runtime/quickplay/switch.rs");
+        let logged: Vec<_> = switch.lines().filter(|l| l.contains("event(") && l.contains("Pando")).collect();
+        assert_eq!(logged.len(), 1);
+        for line in logged {
+            assert!(!line.contains(".net") && !line.contains(".srv") && !line.to_ascii_lowercase().contains("refus"), "{line}");
+        }
+    }
+
+    #[test]
+    fn texts_fit_the_banner_and_say_nothing_of_refusal() {
+        use text::*;
+        for banner in [BANNER, NO_ACCOUNT, UNREACHABLE, NOT_SET_UP, OPEN_FAILED, TIMED_OUT, REDIRECTED] {
+            assert!(banner.len() <= 21, "{banner}");
+        }
+        for any in [BANNER, NO_ACCOUNT, UNREACHABLE, NOT_SET_UP, OPEN_FAILED, TIMED_OUT, SIGN_IN_FIRST, NOT_ACTIVE, REDIRECTED] {
+            assert!(!any.to_ascii_lowercase().contains("refus"), "{any}");
+            assert!(any.contains("Pando"), "{any}");
+        }
+    }
+}

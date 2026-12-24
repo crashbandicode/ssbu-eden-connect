@@ -309,7 +309,8 @@ impl Editor {
                     return qp::Entry::open_companion(generation).inspect_err(log_open).map(Some)
                         .map_err(|_| "Eden NSO companion or private save unavailable");
                 }
-                qp::ServiceId::Nintendo => return Err("Private service selection closed"),
+                // Pando (stage P1) never becomes a route; it runs on Nintendo's.
+                qp::ServiceId::Nintendo | qp::ServiceId::Pando => return Err("Private service selection closed"),
                 qp::ServiceId::OpenSmash => {
                     let game = qp::regional_game_visit(generation).ok_or("Quickplay selection closed")?;
                     if first {
@@ -401,6 +402,7 @@ impl Editor {
     pub(super) fn service(&mut self, scratch: &mut [u8], dispatch: impl FnOnce(Command<'_>,Profile)) {
         super::quickplay::save_view::settle();
         super::quickplay::save_view::seed();
+        super::quickplay::pando::service(super::dashboard::tick());
         self.trial.service(scratch);
         if let Some(generation) = self.preparing_region { self.open_quickplay(generation, false); }
         if let Some(online) = &mut self.online {

@@ -482,6 +482,7 @@ mod identity;
 pub(crate) mod private_image;
 pub mod developer;
 pub mod eden_nso;
+pub mod pando;
 pub mod profile;
 pub mod service;
 #[cfg(any(test, target_os = "switch"))]

@@ -12,7 +12,7 @@ fn painted(shown: Shown, at_ms: u64) -> Option<Painted> {
 }
 
 /// A table with file rows of every shape, so no test reads the process-wide boot table.
-/// Row 6 is NSO-style (never selectable); row 7 is an undefined file row.
+/// Row 4 is Pando; row 7 is NSO-style (never selectable); row 8 is an undefined file row.
 fn table(first_file_token: &'static str) -> [Row; ROWS] {
     let row = |banner, token, selectable| Row { banner, token, selectable };
     [
@@ -20,6 +20,7 @@ fn table(first_file_token: &'static str) -> [Row; ROWS] {
         row("Eden NSO", "eden-nso", true),
         row("Mock OpenSmash Online", "opensmash-mock", true),
         row("OpenSmash Online", "opensmash-official", true),
+        row("Pando Online", "pando", true),
         row("Lab Online", first_file_token, true),
         row("Q \"x\\y", "quote", true),
         row("Dev NSO", "dev-nso", false),
@@ -76,7 +77,7 @@ fn every_banner_maps_to_a_round_tripping_code() {
 #[test]
 fn a_label_with_a_quote_or_backslash_is_shown_with_question_marks() {
     let rows = table("lab");
-    let text = encoded(&rows, Shown::Private(5));
+    let text = encoded(&rows, Shown::Private(6));
     assert!(text.contains("\nservice=quote\nlabel=\"Q ?x?y\"\n"), "{text}");
     // Only the label's own two quotes remain in the field.
     assert_eq!(text.matches('"').count(), 2);
@@ -91,7 +92,7 @@ fn a_label_with_a_quote_or_backslash_is_shown_with_question_marks() {
 fn unknown_private_labels_and_codes_are_not_observations() {
     assert_eq!(Shown::from_banner(&BannerMode::Private("Somewhere Else")), None);
     let (cause, row) = (Cause::Busy as u16, 5u16 << 5);
-    for code in [0u16, 6, 0x0f, 0x10 | SERVICES.len() as u16, 0x20, 0xff, 0x100, 0x100 | 0x1f, 0x100 | 27,
+    for code in [0u16, 6, 0x0f, 0x10 | SERVICES.len() as u16, 0x20, 0xff, 0x100, 0x100 | 0x1f, 0x100 | (Cause::ALL.len() as u16 + 1),
                  0x100 | row | cause, 0x100 | (1 << 5), 0x200, 0xffff] {
         assert_eq!(Shown::from_code(code), None, "code {code:#x}");
     }
@@ -130,7 +131,7 @@ fn a_cause_on_a_file_row_is_recorded_with_the_text_the_painter_builds_around_its
     for cause in Cause::ALL {
         if cause.around_name().is_none() { continue; }
         named += 1;
-        // Rows 4 and 5 are defined; row 7 is undefined and shows the word instead.
+        // Rows 5 and 6 are defined; row 8 is undefined and shows the word instead.
         for row in [0, 1, 3] {
             let token = rows[BUILT_IN_ROWS + row].token;
             let mode = cause.banner(Some(token));
@@ -173,7 +174,7 @@ fn a_banner_that_cannot_be_traced_records_nothing() {
     }
     // Two selectable rows with one banner: the text cannot say which row is shown.
     let mut twins = table("lab");
-    twins[5].banner = "Lab Online";
+    twins[6].banner = "Lab Online";
     assert_eq!(Shown::from_banner_in(&twins, &BannerMode::Private("Lab Online")), None);
     // The NSO-style file row shares row 1's banner but is never selectable.
     let mut nso = table("lab");

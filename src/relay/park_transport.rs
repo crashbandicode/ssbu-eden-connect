@@ -980,7 +980,7 @@ mod tests {
         use ServiceId::*;
         let r = Registry::new();
         for (index, id) in [File1, File2, File3, File4].into_iter().enumerate() {
-            assert_eq!(id as usize, 4 + index);
+            assert_eq!(id as usize, crate::relay::quickplay::service::BUILT_IN_ROWS + index);
             let first = visit(id, 3);
             r.activate(first).unwrap();
             assert_eq!(r.owner(), Some(first)); // the owner word decodes back to the file row

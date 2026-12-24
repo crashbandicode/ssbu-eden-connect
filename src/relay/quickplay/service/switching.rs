@@ -129,18 +129,18 @@ pub(crate) enum Cause {
     NoAccount = 1, LoginFailed, Unreachable, SignInBusy, AccountStorage, SignInUnavailable,
     NoTicket, NotSetUp, SaveMissing, SaveInvalid, OpenFailed, SaveRestoring, EdenNso, Records,
     ServiceClosed, OnlineClosing, Unavailable, Ownership, Busy, LeftMain, StillOpen,
-    TimedOut, ParkTimedOut, OpenTimedOut, Resume, ModsDiffer,
+    TimedOut, ParkTimedOut, OpenTimedOut, Resume, ModsDiffer, PandoNotSetUp, Redirected,
 }
 
 impl Cause {
-    pub(crate) const ALL: [Cause; 26] = [
+    pub(crate) const ALL: [Cause; 28] = [
         Cause::NoAccount, Cause::LoginFailed, Cause::Unreachable, Cause::SignInBusy,
         Cause::AccountStorage, Cause::SignInUnavailable, Cause::NoTicket, Cause::NotSetUp,
         Cause::SaveMissing, Cause::SaveInvalid, Cause::OpenFailed, Cause::SaveRestoring,
         Cause::EdenNso, Cause::Records, Cause::ServiceClosed, Cause::OnlineClosing,
         Cause::Unavailable, Cause::Ownership, Cause::Busy, Cause::LeftMain, Cause::StillOpen,
         Cause::TimedOut, Cause::ParkTimedOut, Cause::OpenTimedOut, Cause::Resume,
-        Cause::ModsDiffer,
+        Cause::ModsDiffer, Cause::PandoNotSetUp, Cause::Redirected,
     ];
     /// Longest banner text of a cause, in bytes.
     #[cfg(test)]
@@ -179,6 +179,10 @@ impl Cause {
             Cause::Resume => Self::resume_prompt(super::gc_switch()),
             // The server's own reason for refusing the admission (reply reason 6).
             Cause::ModsDiffer => "Mods don't match",
+            // Pando stage P1: the emulator's redirect is not seen (or this is a console).
+            Cause::PandoNotSetUp => crate::relay::quickplay::pando::text::NOT_SET_UP,
+            // Pando stage P1: the emulator sends the retail path to Pando; Nintendo stays closed.
+            Cause::Redirected => crate::relay::quickplay::pando::text::REDIRECTED,
         }
     }
 
@@ -274,7 +278,8 @@ impl Cause {
 /// text that is a refusal under docs/RESTRICTIONS.md cites the same entry as
 /// the place that reports it.
 const _: () = assert!(Cause::ALL.len() < 32);
-pub(crate) const STATUS: [(&str, Cause); 29] = [
+pub(crate) const STATUS: [(&str, Cause); 30] = [
+    (crate::relay::quickplay::pando::text::NOT_ACTIVE, Cause::PandoNotSetUp),
     ("Private save not set up for this service", Cause::NotSetUp),
     ("Sign in from Account first", Cause::NoAccount),
     ("Sign in first", Cause::LoginFailed),
@@ -493,6 +498,8 @@ mod tests {
             include_str!("../../../runtime/https_probe/regional.rs"),
             // The server's refusal text is defined beside its reason byte.
             include_str!("../../official.rs"),
+            // Pando's texts are kept in one place; the runtime names them by constant.
+            include_str!("../pando.rs"),
         ];
         // The one text that comes from this file.
         let (clock, mut request, sticky) = (Deadline::new(), Request::new(), std::sync::atomic::AtomicBool::new(false));
@@ -886,5 +893,28 @@ mod tests {
         assert!(s.failed_open(2, true, &clock));
         assert!(matches!(clock.banner(2000), Some(BannerMode::Refused)));
         assert!(!s.admit(2, 100, &clock));
+    }
+
+    #[test]
+    fn after_pando_was_not_admitted_the_next_press_continues_to_opensmash() {
+        use crate::relay::quickplay::service::EnabledServices;
+        let enabled = EnabledServices::default();
+        let mut s = Request::new();
+        assert_eq!(s.next_service(ServiceId::Nintendo, enabled), ServiceId::Pando);
+        s.after_fallback = Some(ServiceId::Pando);
+        assert_eq!(s.next_service(ServiceId::Nintendo, enabled), ServiceId::OpenSmash);
+        // Consumed once: the press after that starts the cycle again.
+        assert_eq!(s.next_service(ServiceId::Nintendo, enabled), ServiceId::Pando);
+        assert_eq!(s.next_service(ServiceId::Pando, enabled), ServiceId::OpenSmash);
+    }
+
+    #[test]
+    fn the_pando_texts_map_to_their_causes_and_fit_the_banner() {
+        use crate::relay::quickplay::pando::text;
+        assert_eq!(Cause::of(text::NOT_ACTIVE), Some(Cause::PandoNotSetUp));
+        assert_eq!(Cause::PandoNotSetUp.label(), text::NOT_SET_UP);
+        assert_eq!(Cause::Redirected.label(), text::REDIRECTED);
+        assert!(matches!(Cause::PandoNotSetUp.banner(None), BannerMode::Cause(text::NOT_SET_UP)));
+        for cause in Cause::ALL { assert!(cause.label().len() <= Cause::MAX_LABEL, "{cause:?}"); }
     }
 }

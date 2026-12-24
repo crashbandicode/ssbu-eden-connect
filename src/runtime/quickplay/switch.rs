@@ -199,7 +199,9 @@ impl Change {
         if TEARDOWN.busy() && teardown::back_owner().is_none() && !teardown::recover_on_selection() {
             return Err("Previous Online visit has not retired");
         }
-        let from = destination().ok_or("Previous private save has not retired")?;
+        let route = destination().ok_or("Previous private save has not retired")?;
+        // The Pando row runs on Nintendo's route; the cycle continues from the row itself.
+        let from = super::selected_row().unwrap_or(route);
         // Neutral list I/O runs outside the state lock, on the editor only.
         let enabled = crate::relay::quickplay::service::EnabledServices::load(SERVICE_LIST.as_ref());
         let target = {
@@ -207,6 +209,9 @@ impl Change {
             if !s.working(id) { return Err(CLOSED); }
             s.next_service(from, enabled)
         };
+        if route == ServiceId::Nintendo && matches!(target, ServiceId::Pando | ServiceId::Nintendo) {
+            return Self::select_on_retail_route(id, target);
+        }
         if target != from && target != ServiceId::Nintendo && !warm_preinstalled() {
             // The route has not moved yet, so name the service that was asked for.
             CAUSE.store(Cause::row_bits(file_row(Some(target))), Release);
@@ -224,7 +229,7 @@ impl Change {
             s.phase = Phase::Idle;
             return Ok(None);
         }
-        let old = super::park::owner().filter(|old| old.service == from)
+        let old = super::park::owner().filter(|old| old.service == route)
             .ok_or("Online transport ownership unknown")?;
         s.arm(id, super::super::dashboard::tick(), &CLOCK, target, &PRIVATE_BOOT,
             || teardown::request_park(id))?;
@@ -233,6 +238,36 @@ impl Change {
             return Err(CLOSED);
         }
         Ok(Some(Self { id, target, old, retired: false }))
+    }
+
+    /// Between the two rows that run on Nintendo's route (Pando stage P1): no park, and the
+    /// route stays. Pando is selected only when a fresh check made for this press sees the
+    /// emulator's redirect; otherwise the next press continues past it. Editor thread only.
+    #[inline(never)]
+    fn select_on_retail_route(id: u32, target: ServiceId) -> Result<Option<Self>, &'static str> {
+        use super::pando;
+        // Outside the state lock: the check waits for its lookups.
+        let admitted = target != ServiceId::Pando
+            || pando::select(pando::SELECT_LIMIT, super::super::dashboard::tick());
+        let outcome = {
+            let mut s = worker();
+            if !s.working(id) {
+                Err(CLOSED)
+            } else if !admitted {
+                s.after_fallback = Some(ServiceId::Pando);
+                Err(crate::relay::quickplay::pando::text::NOT_ACTIVE)
+            } else if !CLOCK.finish(super::super::dashboard::tick()) {
+                Err(CLOSED)
+            } else {
+                if target == ServiceId::Pando { pando::choose() } else { pando::deselect() }
+                s.phase = Phase::Idle;
+                Ok(None)
+            }
+        };
+        if outcome.is_ok() && target == ServiceId::Pando {
+            super::super::event("Pando Online selected: redirect verified");
+        }
+        outcome
     }
 
     /// The open of `generation` failed after the route moved to a private
@@ -310,6 +345,7 @@ impl Change {
                 return Err(CLOSED);
             }
             editor::close();
+            super::pando::deselect();
             PRIVATE_ROUTE.store(self.target as u8, Release);
             s.phase = Phase::Idle;
         } else {
@@ -319,6 +355,8 @@ impl Change {
             editor::close();
             let generation = editor::form_generation();
             OPENING.store(generation, Release);
+            // The route leaves Nintendo's: the Pando row, which runs on it, is no longer selected.
+            super::pando::deselect();
             let previous = PRIVATE_ROUTE.swap(self.target as u8, std::sync::atomic::Ordering::AcqRel);
             if !super::reserve_selection(crate::relay::quickplay::profile::NativeProfile::OpenSmash, generation) {
                 PRIVATE_ROUTE.store(previous, Release);
