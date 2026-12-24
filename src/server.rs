@@ -920,12 +920,11 @@ mod tests {
         attaching.push(Attach { peer: PeerID(1), seat: 8, challenge: [0xb2; CHALLENGE] });
         for peer in 0..2 { server.pending.push((PeerID(peer), Instant::now() + ADMISSION_TIME)); }
         // A returning member's Join carries no proof of the code and asks for an address.
-        let request = |nick: &str, ip: Ip| {
-            let mut request = join_request(nick, &"0".repeat(2 * PROOF));
-            let at = 1 + 4 + nick.len();
-            request[at..at + 4].copy_from_slice(&ip);
-            request
-        };
+        let request = |nick: &str, ip: Ip| crate::model::returning_join(nick, ip.into());
+        // Byte for byte an ordinary Join with that address and 64 zeros for a password.
+        let mut plain = join_request("Guest0", &"0".repeat(2 * PROOF));
+        plain[11..15].copy_from_slice(&[192, 168, 1, 2]);
+        assert_eq!(request("Guest0", [192, 168, 1, 2]), plain);
         let own = request("Guest0", [192, 168, 1, 2]);
         // Before it proved itself it is nobody.
         assert_eq!(server.admit_from(PeerID(0), Some(&first), &own[1..], &mut held), Some(Err(11)));

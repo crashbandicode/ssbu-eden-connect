@@ -143,6 +143,15 @@ pub fn proved_join(nick: &str, prove: impl FnOnce(&[u8]) -> Option<[u8; PROOF]>)
     crate::https::login::hex_state(&proof, &mut request[start + 4..start + 4 + size]);
     Some(request)
 }
+/// The Join of a member that returns to its room after the room was handed over. It asks
+/// for the room address it had, and its proof field is 64 zeros: such a member proves
+/// itself on its sealed channel before this, not by the room's code.
+pub fn returning_join(nick: &str, own: std::net::Ipv4Addr) -> Vec<u8> {
+    let mut request = join_request(nick, &"0".repeat(2 * PROOF));
+    let at = 1 + 4 + nick.len();
+    request[at..at + 4].copy_from_slice(&own.octets());
+    request
+}
 pub fn game_info() -> Vec<u8> {
     let mut out = vec![4]; string(&mut out, "Super Smash Bros. Ultimate");
     out.extend(0x01006a800016e000u64.to_be_bytes()); string(&mut out, SUPPORTED_VERSION); out

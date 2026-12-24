@@ -163,6 +163,27 @@ impl Hub {
         Self { creator: None, announced: 0, committed: Vec::new(), seats: Vec::new(), introduced: Vec::new(), transfer: None }
     }
 
+    /// The host's side of a room that was handed over to this console, a guest of it until
+    /// now: it is in the roster under the identity it had.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn taken(own: Id) -> Self {
+        Self { creator: Some(own), ..Self::new() }
+    }
+
+    /// A member that stayed in a room that was handed over: the seat the adapter restored
+    /// for it, where it is heard, the room address it keeps and its channel to this host.
+    /// The members that stayed have their links to each other and get no second
+    /// introduction.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn kept(&mut self, seat: u64, address: SocketAddrV4, room: Ipv4Addr, control: Box<MemberControl>) -> Option<Id> {
+        let member = self.seated(seat, address, room, control)?;
+        self.committed(seat);
+        for other in self.seats.iter().map(|seat| seat.member).filter(|other| *other != member) {
+            self.introduced.push(if other < member { (other, member) } else { (member, other) });
+        }
+        Some(member)
+    }
+
     /// The adapter committed `seat`.
     pub(crate) fn committed(&mut self, seat: u64) {
         if !self.committed.contains(&seat) { self.committed.push(seat); }
@@ -554,6 +575,9 @@ struct Link {
     direct: bool,
     /// The direct route was given up. The link stays on the host path.
     ended: bool,
+    /// Where the member's last sealed datagram came from: the adapter opened it, so it is
+    /// the member's end of the proved route. Never logged.
+    route: Option<SocketAddrV4>,
 }
 
 impl Link {
@@ -708,8 +732,10 @@ struct Succession {
 pub(crate) enum Role {
     /// It took the room: what the adapter restores the room's host from.
     Host(Box<Successor>),
-    /// Another member took it: that member, and this guest's sealed channel to it.
-    Guest { host: Id, control: Box<MemberControl> },
+    /// Another member took it: that member, where it is reached, and this guest's sealed
+    /// note for it, which that member takes once and before anything else: this guest
+    /// has its channel to it.
+    Guest { host: Id, to: SocketAddrV4, note: Box<[u8]> },
 }
 
 fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
@@ -802,7 +828,7 @@ impl Pairs {
         self.links.retain(|link| link.member != member);
         if self.links.len() < LINKS {
             let address = address_of(&self.map, &member);
-            self.links.push(Link { member, address, session, early_offer: None, candidates, probe_at: now, waiting: None, delivered: 0, direct: false, ended: false });
+            self.links.push(Link { member, address, session, early_offer: None, candidates, probe_at: now, waiting: None, delivered: 0, direct: false, ended: false, route: None });
         }
         self.watch();
         Ok(())
@@ -878,9 +904,20 @@ impl Pairs {
         }
         let (host, certificate) = succession.host.take()?;
         succession.settled = true;
-        let link = links.iter_mut().find(|link| link.member == host)?;
-        let control = elector.follow(state, &certificate, &mut link.session, now)?;
-        Some(Role::Guest { host, control })
+        let at = links.iter().position(|link| link.member == host)?;
+        let to = links[at].route?;
+        let mut fresh = elector.follow(state, &certificate, &mut links[at].session, now)?;
+        let mut note = [0; 64];
+        let n = elector.attached(&mut note).and_then(|n| fresh.seal_authority_message(&note[..n], &mut frame[..]))?;
+        let note = frame[..n].into();
+        // From here the member that took the room is this guest's host: its word comes
+        // over the new channel, and the two have no link as guests any more. Nothing this
+        // guest sealed for the creator is of use to anybody now.
+        *control = fresh;
+        links.remove(at);
+        outbox.clear();
+        self.watch();
+        Some(Role::Guest { host, to, note })
     }
 
     /// Once, when twenty seconds after the creator began this guest neither has the room
@@ -1033,6 +1070,7 @@ impl Pairs {
                 }
             } else if let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[8..24]) {
                 let opened = link.session.open(Transport::Direct(from), &datagram, &mut packet[..]);
+                if opened.is_some() { link.route = Some(from); }
                 if let Some(PairPacket::Authority(n)) = &opened {
                     if mail.len() < MAIL { mail.push_back((link.member, packet[..*n].into())); }
                     continue;
@@ -1107,7 +1145,8 @@ impl Pairs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eden_mainline_adapter::secure::{migration::MemberRoute, Guest, Host, RoomCode, SeatId, Workspace};
+    use eden_mainline_adapter::secure::{migration::MemberRoute, Guest, Host, RoomCode, SeatId, SecureRendezvous, Workspace};
+    use eden_mainline_adapter::{DatagramSocket, Rendezvous};
     use std::io;
 
     /// The host's own room address.
@@ -1990,6 +2029,16 @@ mod tests {
         assert_eq!(room.step(&mut driver, false), Some(Handover::Done));
     }
 
+    /// A room socket that nothing is sent on and nothing arrives at.
+    #[derive(Debug)]
+    struct Quiet;
+
+    impl DatagramSocket for Quiet {
+        fn local_addr(&self) -> io::Result<SocketAddrV4> { Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 4_000)) }
+        fn send_to(&mut self, _: &[u8], _: SocketAddrV4) -> io::Result<()> { Ok(()) }
+        fn recv_from(&mut self, _: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> { Ok(None) }
+    }
+
     /// A room of three guests with the room's real last state, up to the pass after the
     /// first in line leased it. That member's place among the members.
     fn handed_over(driver: &mut Driver) -> (Room, usize) {
@@ -2012,23 +2061,71 @@ mod tests {
         let term = room.members[first].pairs.control.grant().coordinator_generation + 1;
         // Each of the others: its channel to the member it voted for, in the room's next
         // term, and only once.
+        let mut notes = Vec::new();
         for index in (0..3).filter(|index| *index != first) {
+            let (own, reached) = (room.members[index].id, room.members[first].socket);
             let pairs = &mut room.members[index].pairs;
-            let Some(Role::Guest { host, control }) = pairs.succession(now, 0) else { panic!("no channel to the member that took the room") };
-            assert_eq!(host, taker);
-            assert_eq!(control.grant().coordinator_generation, term);
-            assert_eq!(control.grant().member, room.members[index].id);
-            assert!(room.members[index].pairs.succession(now, 0).is_none());
+            let Some(Role::Guest { host, to, note }) = pairs.succession(now, 0) else { panic!("no channel to the member that took the room") };
+            assert_eq!((host, to), (taker, reached));
+            // Its channel is the new one, it has no link to its host, and its note opens
+            // under nothing the room had before.
+            assert_eq!(pairs.control.grant().coordinator_generation, term);
+            assert_eq!(pairs.control.grant().member, own);
+            assert!(pairs.links.iter().all(|link| link.member != taker) && pairs.links.len() == 1);
+            assert!(pairs.succession(now, 0).is_none());
+            assert!(!room.hub.heard(&own, &note));
+            notes.push((own, note));
         }
         // The one with the lease: what the room is restored from, once, and its note to
         // the creator, which ends the creator's part.
         let pairs = &mut room.members[first].pairs;
-        assert!(matches!(pairs.succession(now, 0), Some(Role::Host(_))));
+        let Some(Role::Host(successor)) = pairs.succession(now, 0) else { panic!("the room was not taken") };
         assert!(pairs.succession(now, 0).is_none());
         let mut sent = Vec::new();
         pairs.succeed(now, &mut |_| true, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
         room.deliver(first, sent);
         assert_eq!(room.step(&mut driver, false), Some(Handover::Done));
+        // The adapter restores the room's host from it, with a seat for each member that
+        // stayed: at the address it is reached at, under the room address it had, and with
+        // the channel that member's note opens under.
+        let mut seed = room.seed;
+        let mut crypto = |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) };
+        let restored = SecureRendezvous::new_successor(Rendezvous::new(Quiet, &[]).unwrap(), *successor, None, (now, 0), &mut crypto).unwrap();
+        let mut hub = Hub::taken(taker);
+        let mut plain = [0; MESSAGE_MAX];
+        for seat in restored.seats.into_iter().flatten() {
+            let (id, mut control) = (seat.route.member.member, seat.route.control);
+            let member = room.members.iter().find(|member| member.id == id).unwrap();
+            assert_eq!((seat.route.endpoint, seat.route.member.virtual_ip), (member.socket, member.room));
+            let (_, note) = notes.iter().find(|(from, _)| *from == id).unwrap();
+            let n = control.open_authority_message(note, &mut plain).unwrap();
+            assert_eq!(kind(&plain[..n]), Some(SUCCESSOR_ATTACHED));
+            assert_eq!(hub.kept(seat.seat.get(), seat.route.endpoint, seat.route.member.virtual_ip, control), Some(id));
+        }
+        // The new host's first word to each: the roster under its own name, then the map,
+        // and no introduction. Each registers its key with it.
+        let (mut messages, own) = (Vec::new(), room.members[first].room);
+        let told = hub.announce(restored.driver.roster_generation(), own, &mut |bytes| { fill(&mut seed, bytes); true }, &mut |to, message| {
+            message.is_some_and(|message| { messages.push((*to, message.to_vec())); true })
+        });
+        assert_eq!(told, Announced { rosters: 2, introductions: 0, failed: 0 });
+        for (to, message) in messages {
+            let member = room.members.iter_mut().find(|member| member.id == to).unwrap();
+            let mut keys = Vec::new();
+            member.pairs.control(&message[1..], member.room, now, &mut |_| true, &mut |path, frame| { keys.push(wire_of(path, frame)); true }).unwrap();
+            for key in keys {
+                let Wire::Host(frame) = key else { panic!("a frame for somebody else") };
+                assert!(hub.heard(&to, &frame));
+            }
+            assert_eq!(member.pairs.roster.unwrap().coordinator(), taker);
+            assert_eq!(member.pairs.own(), Some(member.room));
+        }
+        assert_eq!(hub.enrolled(), 2);
+        // The two that follow still reach each other over the link they had.
+        let others: Vec<_> = (0..3).filter(|index| *index != first).collect();
+        let wire = room.packet(others[0], others[1], b"still here");
+        assert!(room.send(others[0], &wire));
+        assert_eq!(room.members[others[1]].got.last(), Some(&wire));
     }
 
     #[test]

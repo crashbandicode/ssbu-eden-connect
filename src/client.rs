@@ -75,6 +75,10 @@ enum Join {
     /// A room by code: built when the host's challenge arrives.
     Proof(String, Prove),
     Confirm(model::Membership),
+    /// A room that was handed over, joined again by a member of it: the nickname, the
+    /// member's sealed note for the room's new host, and the room address it had. The note
+    /// goes first, when the host's challenge arrives.
+    Return(String, Box<[u8]>, Ipv4Addr),
 }
 impl<S: Socket> Client<S> {
     pub fn new(sock: S, addr: S::Address, nick: &str, password: &str) -> Result<Self,&'static str> {
@@ -83,6 +87,13 @@ impl<S: Socket> Client<S> {
     /// Joins a room by code: the host challenges the connection and `prove` answers.
     pub fn by_code(sock: S, addr: S::Address, nick: &str, prove: Prove) -> Result<Self,&'static str> {
         Self::open(sock, addr, Join::Proof(nick.into(), prove))
+    }
+    /// Returns to a room whose creator handed it over to the member at `addr`. `note` is
+    /// this guest's sealed word to that member, which only the two can make and read; `own`
+    /// is the room address this guest keeps.
+    #[allow(dead_code)]
+    pub fn returning(sock: S, addr: S::Address, nick: &str, note: Box<[u8]>, own: Ipv4Addr) -> Result<Self,&'static str> {
+        Self::open(sock, addr, Join::Return(nick.into(), note, own))
     }
     fn open(sock: S, addr: S::Address, join: Join) -> Result<Self,&'static str> {
         let since=Instant::now();
@@ -116,7 +127,7 @@ impl<S: Socket> Client<S> {
             match self.host.service() {
                 // A room by code: the transport is up, and the host's challenge has the same
                 // time to arrive that the connection had.
-                Ok(Some(Event::Connect {..})) if self.state==State::Connecting && matches!(self.join,Some(Join::Proof(..))) => self.since=Instant::now(),
+                Ok(Some(Event::Connect {..})) if self.state==State::Connecting && matches!(self.join,Some(Join::Proof(..)|Join::Return(..))) => self.since=Instant::now(),
                 Ok(Some(Event::Connect {peer,..})) if self.state==State::Connecting => {
                     let Some(Join::Password(join))=self.join.take() else {self.state=State::End("protocol_error");break};
                     let (Some(join),Some(game))=(self.budget.packet(&join),self.budget.packet(&model::game_info())) else {self.state=State::End("send_budget");break;};
@@ -128,6 +139,15 @@ impl<S: Socket> Client<S> {
                     let join=<&[u8;model::CHALLENGE]>::try_from(&packet.data()[1..]).ok().zip(self.join.take()).and_then(|(challenge,join)| match join {
                         Join::Proof(nick,prove)=>{
                             let request = model::proved_join(&nick,|covered| prove(challenge,covered))?;
+                            self.join = Some(Join::Confirm(model::Membership::new(nick)));
+                            Some(request)
+                        }
+                        // The note first, on the same ordered channel: the host takes the
+                        // Join only from a connection that proved to be its member.
+                        Join::Return(nick,note,own)=>{
+                            let sealed=self.budget.packet(&[&[model::CONTROL_MESSAGE][..],&note[..]].concat())?;
+                            peer.send(0,&sealed).ok()?;
+                            let request = model::returning_join(&nick,own);
                             self.join = Some(Join::Confirm(model::Membership::new(nick)));
                             Some(request)
                         }
