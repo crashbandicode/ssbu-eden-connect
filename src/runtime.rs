@@ -97,7 +97,7 @@ pub(crate) fn room_queued(wire: &[u8]) {
 }
 static UDP_RECEIVED:AtomicU64=AtomicU64::new(0);
 struct BoundUdp(i32, Option<crate::relay::park_transport::ManagedSocket<'static>>);
-struct Udp(std::sync::Arc<BoundUdp>, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>, p2p::Gate);
+struct Udp(std::sync::Arc<BoundUdp>, std::num::NonZeroU64, Option<crate::closing::Closing>, Option<public_address::Probe>, p2p::Gate, crate::p2p::gate::Budget);
 unsafe extern "C" {
     #[link_name="nnsocketClose"]
     fn close_udp(fd:i32)->i32;
@@ -258,7 +258,7 @@ impl BoundUdp {
 impl Udp {
     fn open(port:u16, visit:std::num::NonZeroU64) -> io::Result<Self> {
         if !local_scene::MODE.permits(Some(visit)) { return Err(io::ErrorKind::NotConnected.into()); }
-        Ok(Self(std::sync::Arc::new(BoundUdp::bind_socket(port)?), visit, None, None, p2p::Gate::Open))
+        Ok(Self(std::sync::Arc::new(BoundUdp::bind_socket(port)?), visit, None, None, p2p::Gate::Open, Default::default()))
     }
     fn local_endpoint(&self) -> SocketAddrV4 { self.0.local_endpoint() }
     fn write(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> { self.0.write(to, bytes) }
@@ -270,13 +270,9 @@ impl Udp {
     fn receive_one(&mut self, buf: &mut [u8; MTU_MAX]) -> io::Result<Option<SocketRead<(SocketAddrV4, PacketReceived)>>> {
         let mut wire = [0u8; MTU_MAX + 1];
         let Some((from,n))=self.read(&mut wire)? else{return Ok(None);};
-        if let Some(closing)=&mut self.2 {
-            if n<=buf.len() && local_scene::closing_window(self.1) {
-                closing.observe_ack(from,&wire[..n]);
-            }
-            return Ok(None);
-        }
-        if !local_scene::MODE.permits(Some(self.1)) {return Ok(None);}
+        // The scene ended between the read and here: the datagram is dropped, and the next
+        // read reports the closed room.
+        if !local_scene::MODE.permits(Some(self.1)) { return Ok(Some(SocketRead::Skip)); }
         // A room by code: only a peer that proved the code reaches the transport, its first
         // CONNECT included. Anything else on the socket is passed over, not waited behind.
         if !self.4.passes(from) { return Ok(Some(SocketRead::Skip)); }
@@ -315,7 +311,19 @@ impl Socket for Udp {
     ) -> io::Result<Option<(SocketAddrV4, PacketReceived)>> {
         // A room by code: while the DHT node owns the socket the room transport reads nothing.
         if self.2.is_none() && matches!(self.4, p2p::Gate::Rendezvous) { return Ok(None); }
-        crate::p2p::gate::drain(|| self.receive_one(&mut *buf))
+        // A closing room reads one acknowledgement per call and delivers nothing.
+        if self.2.is_some() {
+            let mut wire = [0u8; MTU_MAX + 1];
+            let Some((from, n)) = self.read(&mut wire)? else { return Ok(None) };
+            if n <= buf.len() && local_scene::closing_window(self.1) {
+                if let Some(closing) = &mut self.2 { closing.observe_ack(from, &wire[..n]); }
+            }
+            return Ok(None);
+        }
+        let mut budget = std::mem::take(&mut self.5);
+        let read = crate::p2p::gate::drain(&mut budget, || self.receive_one(&mut *buf));
+        self.5 = budget;
+        read
     }
 }
 
@@ -354,6 +362,14 @@ impl Session {
             Self::Guest(c,_)=>!matches!(c.socket_mut().4,p2p::Gate::Open),
             Self::Host(s,_)=>!matches!(s.socket_mut().4,p2p::Gate::Open),
             _=>false,
+        }
+    }
+    /// This pass stopped reading the room socket with datagrams still queued.
+    fn behind(&mut self) -> bool {
+        match self {
+            Self::Guest(c,_)=>c.socket_mut().5.spent(),
+            Self::Host(s,_)=>s.socket_mut().5.spent(),
+            Self::OfficialEntry { .. }|Self::AccountVisit { .. }|Self::Private(_)=>false,
         }
     }
     fn socket(&mut self) -> &mut Udp {
@@ -525,7 +541,7 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
                     if !seated { event("p2p seat unavailable"); }
                 }
                 Some(_) => (),
-                None => match Client::new(Udp(socket, visit, None, None, p2p::Gate::host(peer)), peer, nick, core::str::from_utf8(&text).unwrap_or_default()) {
+                None => match Client::new(Udp(socket, visit, None, None, p2p::Gate::host(peer), Default::default()), peer, nick, core::str::from_utf8(&text).unwrap_or_default()) {
                     Ok(mut guest) => { guest.profile = Profile::Eden; *session = Some(Session::Guest(guest, peer)); }
                     Err(reason) => {
                         crate::p2p::state::P2P.ended(crate::p2p::state::End::Socket);
@@ -604,7 +620,7 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
                 // proved the code nobody can reach the room: the gate reads nothing, and the
                 // room has no credential anyone could present.
                 let room: Result<_, &'static str> = (|| {
-                    let socket = Udp(search.socket(), search.visit(), None, None, p2p::Gate::Rendezvous);
+                    let socket = Udp(search.socket(), search.visit(), None, None, p2p::Gate::Rendezvous, Default::default());
                     let port = socket.0.bound_address().map_or(0, |bound| bound.port());
                     let mut host = crate::server::Server::by_code(socket, port, nick, crate::model::RoomSeats::BY_CODE)?;
                     host.profile = Profile::Eden;
@@ -802,13 +818,14 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     }
                 }
                 Session::Guest(client,_)=>{
+                    client.socket_mut().5.refill();
                     client.tick_room(normal_io, receive);
                     let ending = match client.state { State::End(reason) => Some(reason), _ => None };
                     let permitted = local_scene::MODE.permits(Some(client.socket_mut().1));
                     // As for the host below: the next pass runs end_visit.
                     if crate::closing::guest_visit_ended(ending, permitted, CONTROL_FAILED.load(Relaxed)) { continue; }
                 }
-                Session::Host(server,_)=>if let Err(error) = server.tick(normal_io, receive, game::lost) {
+                Session::Host(server,_)=>if let Err(error) = { server.socket_mut().5.refill(); server.tick(normal_io, receive, game::lost) } {
                     let permitted = local_scene::MODE.permits(Some(server.socket_mut().1));
                     if crate::closing::host_visit_ended(&error, permitted, CONTROL_FAILED.load(Relaxed)) {
                         // The next pass runs end_visit before accepting another command.
@@ -979,9 +996,13 @@ extern "C" fn worker(_: *mut libc::c_void) {
             log_only(&format!("station reliable_peak_charge={reliable_peak_charge} reliable_refusals={reliable_refusals} observed={observed} proxy_tx_queued={} proxy_rx={} heap_allocations={other} rust_heap_peak_bytes={peak}",counts[0],counts[1]));
             event_log::append(&format!("ldn first {observed}"));
         });
-        std::thread::sleep(Duration::from_millis(
-            crate::outbox::forward_period_ms(session.is_some() || attempt.is_some(), editor.forwarding()),
-        ));
+        // A pass that stopped reading the room socket with datagrams still queued comes back
+        // after the shortest sleep instead of its usual period: the worker still yields the
+        // core, and the queue is not left to fill.
+        let behind = session.as_mut().is_some_and(Session::behind);
+        std::thread::sleep(Duration::from_millis(if behind { 1 } else {
+            crate::outbox::forward_period_ms(session.is_some() || attempt.is_some(), editor.forwarding())
+        }));
     }
 }
 

@@ -85,27 +85,55 @@ pub enum Read<T> {
     Skip,
 }
 
-/// The most datagrams one `drain` passes over.
-pub const DRAIN: usize = 16;
+/// The most datagrams one worker pass reads from the room socket, delivered or not.
+pub const DRAIN: usize = 32;
 
-/// Reads until a datagram is for the caller, the socket is empty or `DRAIN` datagrams were
-/// passed over.
+/// What one worker pass may still read from the room socket.
+///
+/// The budget belongs to the pass, not to one call: the transport calls again after every
+/// delivered datagram, and it does not count a datagram too large for its buffer against
+/// its own limit. Every datagram read counts, so no mix of traffic holds the worker.
+pub struct Budget {
+    left: usize,
+    spent: bool,
+}
+
+impl Default for Budget {
+    fn default() -> Self { Self { left: DRAIN, spent: false } }
+}
+
+impl Budget {
+    /// Starts the next pass.
+    pub fn refill(&mut self) { *self = Self::default(); }
+
+    /// The pass stopped reading with datagrams possibly still queued: the caller should come
+    /// back sooner than its usual period.
+    pub fn spent(&self) -> bool { self.spent }
+}
+
+/// Reads until a datagram is for the caller, the socket is empty or the pass's budget is spent.
 ///
 /// The transport stops reading a socket for this pass as soon as a read returns nothing. A
 /// datagram that is not for it must therefore not end the read: everything queued behind it
 /// would wait for the next pass, and a stream of such datagrams would starve the room. The
-/// bound keeps one pass short when nothing but such datagrams arrives.
-pub fn drain<T>(mut read: impl FnMut() -> io::Result<Option<Read<T>>>) -> io::Result<Option<T>> {
-    for _ in 0..DRAIN {
+/// budget keeps one pass short when little but such datagrams arrives. `None` means the
+/// socket is empty, or that the budget is spent, which `Budget::spent` reports.
+pub fn drain<T>(budget: &mut Budget, mut read: impl FnMut() -> io::Result<Option<Read<T>>>) -> io::Result<Option<T>> {
+    loop {
+        if budget.left == 0 {
+            budget.spent = true;
+            return Ok(None);
+        }
         match read()? {
             None => return Ok(None),
-            Some(Read::Deliver(datagram)) => return Ok(Some(datagram)),
-            Some(Read::Skip) => (),
+            Some(Read::Deliver(datagram)) => {
+                budget.left -= 1;
+                return Ok(Some(datagram));
+            }
+            Some(Read::Skip) => budget.left -= 1,
         }
     }
-    Ok(None)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,23 +191,54 @@ mod tests {
     #[test]
     fn a_read_passes_over_datagrams_that_are_not_for_the_caller_up_to_a_bound() {
         // Three strangers' datagrams ahead of a member's: the member's is delivered now.
+        let mut budget = Budget::default();
         let mut queue = vec![Read::Deliver(7), Read::Skip, Read::Skip, Read::Skip];
-        assert_eq!(drain(|| Ok(queue.pop())).unwrap(), Some(7));
-        assert!(queue.is_empty());
-        // An empty socket ends the read at once.
+        assert_eq!(drain(&mut budget, || Ok(queue.pop())).unwrap(), Some(7));
+        assert!(queue.is_empty() && !budget.spent());
+        // An empty socket ends the read at once, and is not a spent budget.
         let mut reads = 0;
-        assert_eq!(drain::<u8>(|| { reads += 1; Ok(None) }).unwrap(), None);
-        assert_eq!(reads, 1);
-        // Nothing but strangers: the read gives up after the bound and leaves the rest queued.
+        assert_eq!(drain::<u8>(&mut budget, || { reads += 1; Ok(None) }).unwrap(), None);
+        assert!(reads == 1 && !budget.spent());
+        // Nothing but strangers: the pass stops after the bound, says so once, and reads
+        // nothing more until the next pass starts.
         let mut reads = 0;
-        assert_eq!(drain::<u8>(|| { reads += 1; Ok(Some(Read::Skip)) }).unwrap(), None);
+        assert_eq!(drain::<u8>(&mut budget, || { reads += 1; Ok(Some(Read::Skip)) }).unwrap(), None);
+        assert_eq!(drain::<u8>(&mut budget, || { reads += 1; Ok(Some(Read::Skip)) }).unwrap(), None);
         assert_eq!(reads, DRAIN);
-        // The datagram after the last one passed over is still read by the next call.
+        assert!(budget.spent());
+        budget.refill();
+        assert!(!budget.spent());
+        // The datagram behind the last one passed over is delivered by the next pass.
         let mut queue: Vec<Read<u8>> = std::iter::once(Read::Deliver(9)).chain((0..DRAIN).map(|_| Read::Skip)).collect();
-        assert_eq!(drain(|| Ok(queue.pop())).unwrap(), None);
-        assert_eq!(drain(|| Ok(queue.pop())).unwrap(), Some(9));
+        assert_eq!(drain(&mut budget, || Ok(queue.pop())).unwrap(), None);
+        assert!(budget.spent());
+        budget.refill();
+        assert_eq!(drain(&mut budget, || Ok(queue.pop())).unwrap(), Some(9));
         // A socket error is the caller's.
-        let failed = drain::<u8>(|| Err(io::ErrorKind::NotConnected.into()));
+        let failed = drain::<u8>(&mut budget, || Err(io::ErrorKind::NotConnected.into()));
         assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[test]
+    fn the_budget_is_shared_by_every_read_of_one_pass() {
+        // Thirty-three members' datagrams: thirty-two are delivered, the last waits a pass.
+        let mut budget = Budget::default();
+        let mut queue: Vec<Read<u8>> = (0..=DRAIN as u8).rev().map(Read::Deliver).collect();
+        let mut delivered = Vec::new();
+        while let Some(datagram) = drain(&mut budget, || Ok(queue.pop())).unwrap() { delivered.push(datagram); }
+        assert_eq!(delivered, (0..DRAIN as u8).collect::<Vec<_>>());
+        assert!(budget.spent() && queue.len() == 1);
+        budget.refill();
+        assert_eq!(drain(&mut budget, || Ok(queue.pop())).unwrap(), Some(DRAIN as u8));
+        assert_eq!(drain(&mut budget, || Ok(queue.pop())).unwrap(), None);
+        assert!(!budget.spent(), "the socket ran empty inside the budget");
+        // Members' datagrams between strangers' do not renew the allowance.
+        budget.refill();
+        let mut queue: Vec<Read<u8>> = (0..DRAIN).flat_map(|n| [Read::Deliver(n as u8), Read::Skip]).collect();
+        let mut delivered = 0;
+        while drain(&mut budget, || Ok(queue.pop())).unwrap().is_some() { delivered += 1; }
+        assert_eq!(delivered, DRAIN / 2);
+        assert!(budget.spent() && queue.len() == DRAIN);
+        assert_eq!(DRAIN, 32);
     }
 }

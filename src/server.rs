@@ -150,7 +150,20 @@ pub struct Server<S: Socket> {
     seats: RoomSeats,
     access: Access<S::Address>,
     pending: Vec<(PeerID, Instant)>,
+    pending_limit: usize,
     pub delivery: Delivery,
+}
+
+/// How many connections may be waiting for their Join at once.
+///
+/// A room with a shared password takes connections from anybody, so few may wait. In a room
+/// by code only an address that proved the code reaches the transport at all, and every free
+/// seat can be granted in the same moment: each of those guests must be able to connect.
+fn pending_limit<A>(access: &Access<A>, seats: RoomSeats) -> usize {
+    match access {
+        Access::Shared(_) => PENDING_LIMIT,
+        Access::Granted(_) => PENDING_LIMIT.max(usize::from(seats.get()) - 1),
+    }
 }
 impl<S: Socket> Server<S> {
     pub fn new(socket: S, port: u16, password: &str, nick: &str) -> Result<Self, &'static str> {
@@ -165,10 +178,11 @@ impl<S: Socket> Server<S> {
     }
     fn open(socket: S, port: u16, access: Access<S::Address>, nick: &str, seats: RoomSeats) -> Result<Self, &'static str> {
         let start = Instant::now();
+        let pending_limit = pending_limit(&access, seats);
         let host = Host::new(
             socket,
             HostSettings {
-                peer_limit: usize::from(seats.get()) - 1 + PENDING_LIMIT,
+                peer_limit: usize::from(seats.get()) - 1 + pending_limit,
                 channel_limit: 1,
                 time: Box::new(move || start.elapsed()),
                 ..Default::default()
@@ -179,7 +193,8 @@ impl<S: Socket> Server<S> {
             profile:Default::default(),
             budget:Default::default(),
             host,
-            pending: Vec::with_capacity(PENDING_LIMIT),
+            pending: Vec::with_capacity(pending_limit),
+            pending_limit,
             delivery: Delivery::default(),
             port, seats, access,
             members: vec![Member {
@@ -462,7 +477,7 @@ impl<S: Socket> Server<S> {
                 None => break,
                 Some(Event::Connect {peer,..}) => {
                     let id=peer.id();
-                    if self.pending.len()<PENDING_LIMIT {
+                    if self.pending.len()<self.pending_limit {
                         self.pending.push((id,Instant::now()+ADMISSION_TIME));
                     } else {
                         self.delivery.rejected+=1;
@@ -625,6 +640,16 @@ mod tests {
         let mut shared = Server::new(UdpSocket::bind("127.0.0.1:0").unwrap(), 24873, "pw", "Host").unwrap();
         assert!(!shared.grant(first, b"pw", now) && !shared.granted(&first));
         assert!(same_secret(b"abc", b"abc") && !same_secret(b"abc", b"abd") && !same_secret(b"abc", b"abcd") && same_secret(b"", b""));
+    }
+
+    #[test]
+    fn a_room_by_code_lets_every_free_seat_connect_at_once() {
+        let shared = Access::<()>::Shared(Vec::new());
+        let granted = Access::<()>::Granted(Vec::new());
+        assert_eq!(pending_limit(&shared, RoomSeats::MAX), 2);
+        assert_eq!(pending_limit(&granted, RoomSeats::BY_CODE), 3, "three guests beside the host");
+        assert_eq!(pending_limit(&granted, RoomSeats::MAX), 7);
+        assert_eq!(pending_limit(&granted, RoomSeats::new(2).unwrap()), 2);
     }
 
     #[test]
