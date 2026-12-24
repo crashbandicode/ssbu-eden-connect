@@ -120,7 +120,7 @@ impl Hub {
     /// queue does not take the message, is sent away: `send` with no message does that.
     /// Its seat's release then gives the others a corrected roster.
     fn tell(seat: &mut Seat, message: &mut [u8; 1 + CONTROL_FRAME], send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool, seal: impl FnOnce(&mut MemberControl, &mut [u8]) -> Option<usize>) -> bool {
-        let told = match seal(&mut *seat.control, &mut message[1..]) {
+        let told = match seal(&mut seat.control, &mut message[1..]) {
             Some(n) => send(&seat.member, Some(&message[..1 + n])),
             None => {
                 send(&seat.member, None);
@@ -394,33 +394,45 @@ impl Pairs {
     }
 
     /// A frame of the host's control channel: the roster, the map of room addresses, or an
-    /// introduction. A roster takes the links to members that left with it. `challenge` is
-    /// fresh entropy for a new link's route proof.
-    pub(crate) fn control(&mut self, frame: &[u8], now: u64, challenge: &mut dyn FnMut() -> Option<[u8; 16]>) {
+    /// introduction. A roster takes the links to members that left with it. `own` is the
+    /// room address the host gave this guest when it joined, and `challenge` is fresh
+    /// entropy for a new link's route proof. An error ends the visit: the host and the
+    /// other guests go on as if this guest had what the frame gave it, and nothing sent
+    /// again would change that.
+    pub(crate) fn control(&mut self, frame: &[u8], own: Ipv4Addr, now: u64, challenge: &mut dyn FnMut() -> Option<[u8; 16]>) -> Result<(), &'static str> {
         if let Some(roster) = self.control.open_roster(frame) {
             self.links.retain(|link| roster.members().contains(&link.member));
             self.roster = Some(roster);
             self.watch();
-            return;
+            return Ok(());
         }
         if let Some(map) = self.control.open_addresses(frame) {
-            let Some(roster) = self.roster else { return };
+            let Some(roster) = self.roster else { return Ok(()) };
             self.map.clear();
             self.map.extend(roster.members().iter().copied().zip(map.addresses));
+            // Before any packet is taken under it: a map that gives this guest another
+            // address than the host did at the join is not used at all.
+            if self.own() != Some(own) {
+                self.map.clear();
+                for link in &mut self.links { link.address = None; }
+                return Err("protocol_error");
+            }
             for link in &mut self.links { link.address = address_of(&self.map, &link.member); }
-            return;
+            return Ok(());
         }
-        let Some(introduction) = self.control.open_introduction(frame, now) else { return };
+        let Some(introduction) = self.control.open_introduction(frame, now) else { return Ok(()) };
         let (identity, candidates) = (introduction.identity(), *introduction.candidates());
         let own = self.control.grant().member;
         let member = identity.members[usize::from(identity.members[0] == own)];
-        let Some(session) = challenge().and_then(|challenge| introduction.into_session(now, challenge)) else { return };
+        // The host introduces a pair once and the other guest has its end by now.
+        let Some(session) = challenge().and_then(|challenge| introduction.into_session(now, challenge)) else { return Err("link_setup") };
         self.links.retain(|link| link.member != member);
         if self.links.len() < LINKS {
             let address = address_of(&self.map, &member);
             self.links.push(Link { member, address, session, candidates, probe_at: now, waiting: None, delivered: 0, direct: false, ended: false });
         }
         self.watch();
+        Ok(())
     }
 
     /// A frame another member sent through the host: that member's identity as the host
@@ -493,15 +505,10 @@ impl Pairs {
         })
     }
 
-    /// Once per worker pass, after the pass's datagrams, with the room address the room
-    /// gave this guest: routes are probed, received packets are acknowledged, and a link
-    /// whose oldest direct packet waited too long goes back to the host.
-    pub(crate) fn tick(&mut self, own: Ipv4Addr, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
-        // A map that gives this guest another address than the room did is not used.
-        if self.own().is_some_and(|mapped| mapped != own) {
-            self.map.clear();
-            for link in &mut self.links { link.address = None; }
-        }
+    /// Once per worker pass, after the pass's datagrams: routes are probed, received
+    /// packets are acknowledged, and a link whose oldest direct packet waited too long
+    /// goes back to the host.
+    pub(crate) fn tick(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
         let Self { links, frame, .. } = self;
         for link in links.iter_mut() {
             if !link.ended && now >= link.probe_at && link.candidates.iter().any(Option::is_some) {
@@ -583,6 +590,10 @@ mod tests {
         mute: Option<(Id, usize)>,
         /// The members the host sent away.
         retired: Vec<Id>,
+        /// A member that gets no entropy for a link.
+        dry: Option<Id>,
+        /// The members whose visit a control frame ended, and why.
+        ended: Vec<(Id, &'static str)>,
     }
 
     fn fill(seed: &mut u32, bytes: &mut [u8]) {
@@ -602,7 +613,7 @@ mod tests {
             let host = Host::with_capacity(0, &mut crypto, 4).unwrap();
             let mut room = Self {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
-                reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(),
+                reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, ended: Vec::new(),
             };
             for number in 1..=guests { room.join(number); }
             room
@@ -675,8 +686,13 @@ mod tests {
             self.retired.extend(retired);
             for (to, message) in messages {
                 assert_eq!(message[0], CONTROL_MESSAGE);
-                let (now, member) = (self.now, self.members.iter_mut().find(|member| member.id == to).unwrap());
-                member.pairs.control(&message[1..], now, &mut || { let mut challenge = [0; 16]; fill(&mut seed, &mut challenge); Some(challenge) });
+                let (now, dry, member) = (self.now, self.dry == Some(to), self.members.iter_mut().find(|member| member.id == to).unwrap());
+                let done = member.pairs.control(&message[1..], member.room, now, &mut || {
+                    let mut challenge = [0; 16];
+                    fill(&mut seed, &mut challenge);
+                    (!dry).then_some(challenge)
+                });
+                if let Err(reason) = done { self.ended.push((to, reason)); }
             }
             self.seed = seed;
             done
@@ -731,7 +747,7 @@ mod tests {
         /// One member's worker pass. Whether it had nothing to send.
         fn turn(&mut self, index: usize) -> bool {
             let (now, member, mut sent) = (self.now, &mut self.members[index], Vec::new());
-            member.pairs.tick(member.room, now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+            member.pairs.tick(now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
             let quiet = sent.is_empty();
             self.deliver(index, sent);
             quiet
@@ -739,7 +755,9 @@ mod tests {
 
         /// Every member's worker pass at this moment. Whether none had anything to send.
         fn pass(&mut self) -> bool {
-            (0..self.members.len()).fold(true, |quiet, index| self.turn(index) && quiet)
+            let mut quiet = true;
+            for index in 0..self.members.len() { quiet &= self.turn(index); }
+            quiet
         }
 
         /// Worker passes until nobody has anything left to send.
@@ -866,6 +884,33 @@ mod tests {
         assert!(room.sealed(0, 1, &forged).is_none() && room.sealed(0, 1, &stray).is_none() && room.sealed(0, 1, &everybody).is_none());
         assert_eq!(room.members[1].got.len(), got);
         assert_eq!(room.sealed(0, 1, &there), Some(there));
+    }
+
+    #[test]
+    fn a_guest_that_cannot_set_its_end_of_a_link_up_ends_its_visit() {
+        let mut room = Room::of(1);
+        let dry = room.members[0].id;
+        room.dry = Some(dry);
+        // The host made the introduction, once, and the new guest has its end of the link.
+        assert_eq!(room.join(2), Announced { rosters: 2, introductions: 1, failed: 0 });
+        assert_eq!(room.links(), [(0, 0), (1, 0)]);
+        assert_eq!(room.ended, [(dry, "link_setup")]);
+    }
+
+    #[test]
+    fn a_map_that_gives_a_guest_another_address_than_its_join_did_is_not_used() {
+        let mut room = Room::of(2);
+        room.reach = false;
+        // The next map names the room's broadcast address for the second member.
+        let (wronged, everybody) = (room.members[1].id, Ipv4Addr::new(10, 0, 0, 255));
+        room.hub.seats.iter_mut().find(|seat| seat.member == wronged).unwrap().room = everybody;
+        room.join(3);
+        assert_eq!(room.ended, [(wronged, "protocol_error")]);
+        // Nothing a member seals on that pass reaches its room: not under the map's
+        // address, which the room would take for a packet to everybody, nor under its own.
+        let (to_all, to_it) = (room.addressed(0, everybody, b"to the map's address"), room.packet(0, 1, b"to its own"));
+        assert!(room.sealed(0, 1, &to_all).is_none() && room.sealed(0, 1, &to_it).is_none());
+        assert!(room.members[1].got.is_empty());
     }
 
     /// Two members whose candidates reach each other: the route is proved and offered.

@@ -166,12 +166,13 @@ impl GuestLinks {
 }
 
 impl crate::client::Links for GuestLinks {
-    fn control(&mut self, frame: &[u8]) {
-        self.pairs.control(frame, now_ms(), &mut || {
+    fn control(&mut self, own: Ipv4Addr, frame: &[u8]) -> Result<(), &'static str> {
+        let done = self.pairs.control(frame, own, now_ms(), &mut || {
             let mut challenge = [0; 16];
             entropy(&mut challenge).ok().map(|()| challenge)
         });
         self.note();
+        done
     }
 
     fn relayed(&mut self, body: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> {
@@ -186,9 +187,9 @@ impl crate::client::Links for GuestLinks {
         pairs.route(wire, now_ms(), &mut carry)
     }
 
-    fn service(&mut self, own: Ipv4Addr, send: &mut dyn FnMut(&[u8]) -> bool) {
+    fn service(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) {
         let Self { pairs, socket, visit, message, .. } = self;
-        pairs.tick(own, now_ms(), &mut Self::carry(socket, *visit, message, send));
+        pairs.tick(now_ms(), &mut Self::carry(socket, *visit, message, send));
         self.note();
     }
 

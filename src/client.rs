@@ -19,16 +19,17 @@ pub type Prove = Box<dyn FnOnce(&[u8; model::CHALLENGE], &[u8]) -> Option<[u8; m
 /// its own carries their packets past the host. Room worker only, like the client that
 /// holds them. `send` queues one message for the host on the reliable room channel.
 pub trait Links {
-    /// A frame of the host's sealed control channel to this guest.
-    fn control(&mut self, frame: &[u8]);
+    /// A frame of the host's sealed control channel to this guest, which has the room
+    /// address `own`. An error ends the visit with that reason.
+    fn control(&mut self, own: Ipv4Addr, frame: &[u8]) -> Result<(), &'static str>;
     /// What the host forwarded from another guest: that guest's identity and its frame.
     /// The room packet the frame carried, if it carried one.
     fn relayed(&mut self, body: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]>;
     /// A room packet this guest sends. None when no link takes it; otherwise whether it
     /// was sent.
     fn route(&mut self, wire: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool>;
-    /// Once per worker pass, with this guest's room address.
-    fn service(&mut self, own: Ipv4Addr, send: &mut dyn FnMut(&[u8]) -> bool);
+    /// Once per worker pass.
+    fn service(&mut self, send: &mut dyn FnMut(&[u8]) -> bool);
     /// The next room packet that reached this guest straight from another on this pass.
     fn direct(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]>;
 }
@@ -141,9 +142,12 @@ impl<S: Socket> Client<S> {
                 // A room by code: the host's sealed word to this guest, or another guest's
                 // sealed frame that the host forwarded. A guest without links passes it over.
                 Ok(Some(Event::Receive{channel_id:0,packet,peer})) if matches!(self.state,State::Joined(_)) && matches!(packet.data().first(),Some(&(model::CONTROL_MESSAGE|model::PAIR_MESSAGE))) => {
-                    let Some(links)=self.links.as_mut() else {continue};
+                    let (State::Joined(own),Some(links))=(self.state,self.links.as_mut()) else {continue};
                     let (kind,body)=(packet.data()[0],&packet.data()[1..]);
-                    if kind==model::CONTROL_MESSAGE {links.control(body);continue;}
+                    if kind==model::CONTROL_MESSAGE {
+                        if let Err(reason)=links.control(own,body) {self.state=State::End(reason);break;}
+                        continue;
+                    }
                     let (budget,mut unsent)=(&self.budget,false);
                     let carried=links.relayed(body,&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent});
                     let handed=match carried {Some(wire) if !unsent=>hand_on(budget,peer,wire,&running,&mut on_room),_=>Ok(true)};
@@ -177,13 +181,13 @@ impl<S: Socket> Client<S> {
         // A room by code: the room packets that reached this guest straight from another,
         // then the links' own turn. Everything this pass read is taken first, so that an
         // acknowledgement among it counts before a link's wait for one is judged.
-        if let (true,State::Joined(own),Some(links),Some(peer))=(running(),self.state,self.links.as_mut(),self.host.peers_mut().next()) {
+        if let (true,State::Joined(_),Some(links),Some(peer))=(running(),self.state,self.links.as_mut(),self.host.peers_mut().next()) {
             let (budget,mut unsent,mut end)=(&self.budget,false,None);
             while end.is_none() && !unsent {
                 let Some(wire)=links.direct(&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent}) else {break};
                 match hand_on(budget,peer,wire,&running,&mut on_room) {Ok(true)=>(),Ok(false)=>break,Err(reason)=>end=Some(reason)}
             }
-            if end.is_none() && !unsent {links.service(own,&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent});}
+            if end.is_none() && !unsent {links.service(&mut |message| {let sent=queue(budget,peer,message);unsent|=!sent;sent});}
             if let Some(reason)=end.or(unsent.then_some("send_failed")) {self.state=State::End(reason);}
         }
         if self.since.elapsed()>=Duration::from_secs(5) {self.state=self.state.deadline();}
