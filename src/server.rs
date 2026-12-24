@@ -239,6 +239,13 @@ pub struct Server<S: Socket> {
     pub delivery: Delivery,
 }
 
+/// A retired room's peers schedule no new ENet PING: its final-write filter never sends
+/// one, and one never acknowledged would end the member at ENet's timeout. A ping queued
+/// before is left out and counted there.
+fn quiet<S: Socket>(host: &mut Host<S>) {
+    for peer in host.peers_mut() { peer.set_ping_interval(u32::MAX); }
+}
+
 /// How many connections may be waiting for their Join at once.
 ///
 /// A room with a shared password takes connections from anybody, so few may wait. In a room
@@ -280,7 +287,10 @@ impl<S: Socket> Server<S> {
     /// to the host is heard and the host's to a member is sent; no connection is taken,
     /// no join, no game packet, no Local Wireless message, no frame between two members
     /// and no roster is read, forwarded or sent. There is no way back.
-    pub fn retire(&mut self) { self.retiring = true; }
+    pub fn retire(&mut self) {
+        self.retiring = true;
+        quiet(&mut self.host);
+    }
     /// Whether a retiring room passes over a member's message of this kind unread. A
     /// frame between two members is sealed between them: the host cannot tell a vote of
     /// the hand-over from a game packet, so none is forwarded and each is counted. Two
@@ -1110,7 +1120,63 @@ mod tests {
         }
         assert_eq!(server.delivery.failures, failures + 1);
     }
-    /// Today's behaviour, fixed here so that a change to it shows: a retiring host does
+    #[test]
+    fn a_retired_rooms_peers_send_no_ping_in_the_hand_overs_twenty_seconds() {
+        use std::{collections::VecDeque, net::{Ipv4Addr, SocketAddrV4}, sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, Mutex}};
+        type Queue = Arc<Mutex<VecDeque<(SocketAddrV4, Vec<u8>)>>>;
+        /// One end of an in-memory link; what this end sends is kept in `sent`.
+        struct End { at: SocketAddrV4, to: Queue, from: Queue, sent: Queue }
+        impl Socket for End {
+            type Address = SocketAddrV4;
+            type Error = std::io::Error;
+            fn send(&mut self, _: SocketAddrV4, bytes: &[u8]) -> Result<usize, Self::Error> {
+                self.to.lock().unwrap().push_back((self.at, bytes.to_vec()));
+                self.sent.lock().unwrap().push_back((self.at, bytes.to_vec()));
+                Ok(bytes.len())
+            }
+            fn receive(&mut self, buffer: &mut [u8; rusty_enet::MTU_MAX]) -> Result<Option<(SocketAddrV4, rusty_enet::PacketReceived)>, Self::Error> {
+                let Some((from, bytes)) = self.from.lock().unwrap().pop_front() else { return Ok(None) };
+                buffer[..bytes.len()].copy_from_slice(&bytes);
+                Ok(Some((from, rusty_enet::PacketReceived::Complete(bytes.len()))))
+            }
+        }
+        /// Whether a datagram holds a PING command (ENet command 5).
+        fn pings(bytes: &[u8]) -> bool {
+            let mut at = if bytes[0] & 0x80 != 0 { 4 } else { 2 };
+            while at < bytes.len() {
+                let command = bytes[at] & 15;
+                if command == 5 { return true; }
+                at += match command { 1 | 4 => 8, 2 => 48, 3 => 44, 6 => 6 + usize::from(u16::from_be_bytes([bytes[at + 4], bytes[at + 5]])), _ => return false };
+            }
+            false
+        }
+        for retired in [false, true] {
+            let clock = Arc::new(AtomicU64::new(0));
+            let (to_host, to_guest, sent) = (Queue::default(), Queue::default(), Queue::default());
+            let (host_at, guest_at) = (SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1), SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2));
+            let settings = |clock: &Arc<AtomicU64>| { let clock = clock.clone(); HostSettings { peer_limit: 2, channel_limit: 1, time: Box::new(move || Duration::from_millis(clock.load(Relaxed))), ..Default::default() } };
+            let mut host = Host::new(End { at: host_at, to: to_guest.clone(), from: to_host.clone(), sent: sent.clone() }, settings(&clock)).unwrap();
+            let mut guest = Host::new(End { at: guest_at, to: to_host.clone(), from: to_guest.clone(), sent: Queue::default() }, settings(&clock)).unwrap();
+            guest.connect(host_at, 1, 0).unwrap();
+            for _ in 0..20 {
+                while host.service().unwrap().is_some() {}
+                while guest.service().unwrap().is_some() {}
+                clock.fetch_add(10, Relaxed);
+            }
+            assert_eq!(host.peers_mut().filter(|peer| peer.connected()).count(), 1);
+            if retired { quiet(&mut host); }
+            sent.lock().unwrap().clear();
+            // The guest stays silent, as a member whose ENet heard nothing it must answer:
+            // only the host could ping. Twenty seconds in 100 ms passes.
+            for _ in 0..200 {
+                clock.fetch_add(100, Relaxed);
+                while host.service().unwrap().is_some() {}
+                to_host.lock().unwrap().clear();
+            }
+            let pinged = sent.lock().unwrap().iter().any(|(_, bytes)| pings(bytes));
+            assert_eq!(pinged, !retired, "retired={retired}");
+        }
+    }    /// Today's behaviour, fixed here so that a change to it shows: a retiring host does
     /// not forward a frame between two members, vote or not, and counts each one.
     #[test]
     fn a_retiring_room_forwards_no_frame_between_two_members_and_counts_each() {
