@@ -227,6 +227,12 @@ impl Inbox {
     /// names a pair of this guest and the pass has room for it.
     pub(crate) fn offer(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
         let pair = if datagram.starts_with(b"EDMP\x01") {
+            // A proved NAT mapping may differ from the introduction, but a probe
+            // must not solicit a reply to a source excluded as a route candidate.
+            let ip = from.ip();
+            if from.port() == 0 || ip.is_unspecified() || ip.is_loopback() || ip.is_link_local() || ip.octets()[0] >= 224 {
+                return true;
+            }
             (datagram.len() == PROBE_LEN).then(|| &datagram[24..40])
         } else if datagram.starts_with(b"EDMT\x01") {
             (PAIR_OVERHEAD + 1..=PAIR_FRAME).contains(&datagram.len()).then(|| &datagram[8..24])
@@ -1165,6 +1171,31 @@ mod tests {
         assert_eq!(room.members[1].got.last(), Some(&kept));
         // A new guest in the freed seat is introduced to both.
         assert_eq!(room.join(4), Announced { rosters: 3, introductions: 2, failed: 0 });
+    }
+
+    #[test]
+    fn probes_may_change_ports_but_their_sources_must_be_usable_candidates() {
+        let mut room = Room::of(2);
+        let a = usize::from(room.members[0].id > room.members[1].id);
+        let probe = room.members[a].pairs.links[0].session.probe(room.now).unwrap();
+        let pairs = &mut room.members[1 - a].pairs;
+        let inbox = pairs.inbox();
+        for ip in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(169, 254, 1, 2), Ipv4Addr::new(224, 0, 0, 1), Ipv4Addr::new(240, 0, 0, 1)] {
+            assert!(inbox.offer(SocketAddrV4::new(ip, 9), &probe));
+            assert!(pairs.direct(room.now, &mut |_, _| panic!("no reply to an invalid source")).is_none());
+        }
+        let mut mapped = room.members[a].socket;
+        mapped.set_port(0);
+        assert!(inbox.offer(mapped, &probe) && inbox.take().is_none());
+        mapped.set_port(9);
+        assert!(inbox.offer(mapped, &probe));
+        let mut answered = false;
+        let _ = room.members[1 - a].pairs.direct(room.now, &mut |path, _| {
+            answered = matches!(path, Path::Direct(to) if to == mapped);
+            true
+        });
+        assert!(answered);
     }
 
     #[test]
