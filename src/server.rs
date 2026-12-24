@@ -420,7 +420,9 @@ impl<S: Socket> Server<S> {
         let (ip, step) = if preferred == [255; 4] || (quarantined && reservation(preferred).is_none()) {
             let (step, ip) = (1..=POOL)
                 .map(|step| (step, pool_address(net, (self.cursor + step) % POOL)))
-                .find(|&(_, ip)| !occupied(ip) && reservation(ip).is_none())?;
+                // A prior preferred grant need not have advanced the cursor.
+                // Do not hand that same quarantined preference back via the fallback.
+                .find(|&(_, ip)| ip != preferred && !occupied(ip) && reservation(ip).is_none())?;
             (ip, Some(step))
         } else if let Some(owner) = reservation(preferred) {
             // The authenticated snapshot is authoritative even outside the local pool.
@@ -1087,15 +1089,39 @@ mod tests {
         assert_eq!(shared.seat(PeerID(0)), None);
     }
 
+    struct Quiet;
+    impl Socket for Quiet {
+        type Address = std::net::SocketAddr;
+        type Error = std::io::Error;
+        fn send(&mut self, _: Self::Address, bytes: &[u8]) -> Result<usize, Self::Error> { Ok(bytes.len()) }
+        fn receive(&mut self, _: &mut [u8; rusty_enet::MTU_MAX]) -> Result<Option<(Self::Address, rusty_enet::PacketReceived)>, Self::Error> { Ok(None) }
+    }
+
+    #[test]
+    fn a_freed_preference_at_the_next_cursor_position_is_not_reissued_by_the_fallback() {
+        let mut server = Server::by_code(Quiet, 24872, "Host", RoomSeats::MAX).unwrap();
+        let here = std::net::SocketAddr::from(([127, 0, 0, 1], 5000));
+        let old = pool_address(HOST_IP, server.cursor + 1);
+        let next = pool_address(HOST_IP, server.cursor + 2);
+        let mut held = Held { seats: vec![(7, here), (8, here)], ..Held::default() };
+        for (peer, seat, nick, expected) in [(PeerID(0), 7, "First", old), (PeerID(1), 8, "Second", next)] {
+            let challenge = [seat as u8; CHALLENGE];
+            let Access::Granted(table) = &mut server.access else { unreachable!() };
+            table.push(Attach { peer, seat, challenge });
+            let mut prefix = signed(nick);
+            let at = 4 + nick.len();
+            prefix[at..at + 4].copy_from_slice(&old);
+            let mut join = join_request(nick, &Held::proof(seat, &challenge, &prefix));
+            join[1..1 + prefix.len()].copy_from_slice(&prefix);
+            assert_eq!(server.admit_from(peer, Some(&here), &join[1..], &mut held), Some(Ok(expected)));
+            if seat == 7 { assert_eq!(server.unseat(peer), Some(old)); }
+        }
+        assert!(server.send_room(&message(HOST_IP, old, false)));
+        assert_eq!((server.delivery.unknown_dst, server.delivery.failures), (1, 0));
+    }
+
     #[test]
     fn a_reserved_address_outside_the_local_pool_belongs_only_to_its_snapshot_seat() {
-        struct Quiet;
-        impl Socket for Quiet {
-            type Address = std::net::SocketAddr;
-            type Error = std::io::Error;
-            fn send(&mut self, _: Self::Address, bytes: &[u8]) -> Result<usize, Self::Error> { Ok(bytes.len()) }
-            fn receive(&mut self, _: &mut [u8; rusty_enet::MTU_MAX]) -> Result<Option<(Self::Address, rusty_enet::PacketReceived)>, Self::Error> { Ok(None) }
-        }
         let mut server = Server::handed_over(Quiet, 24872, "Taker", RoomSeats::MAX, [10, 13, 0, 2]).unwrap();
         let peer = PeerID(0);
         let here = std::net::SocketAddr::from(([127, 0, 0, 1], 5000));
