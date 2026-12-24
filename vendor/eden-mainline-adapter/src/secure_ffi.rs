@@ -1,6 +1,8 @@
+mod certification;
 mod multi_authority;
 mod multi_authority_control;
 mod multi_pair;
+mod private_transfer;
 
 use std::{
     ffi::c_void,
@@ -392,9 +394,19 @@ pub unsafe extern "C" fn eden_room_m1_open_host(
     config: *const MultiHostConfig, seeds: *const Endpoint, count: u32, utc: u64, now: u64,
     out: *mut *mut c_void,
 ) -> u32 {
+    unsafe { eden_room_m3b_open_host(config, seeds, count, utc, now, 0, out) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_open_host(
+    config: *const MultiHostConfig, seeds: *const Endpoint, count: u32, utc: u64, now: u64,
+    transfer_policy: u32, out: *mut *mut c_void,
+) -> u32 {
     let (Some(config), Some(out)) = (unsafe { config.as_ref() }, unsafe { out.as_mut() })
     else { return INVALID; };
     *out = ptr::null_mut();
+    let Some(policy) = u8::try_from(transfer_policy).ok().and_then(crate::secure::TransferPolicy::decode)
+    else { return INVALID; };
     if count as usize > MAX_CONTACTS || (count != 0 && seeds.is_null()) {
         return INVALID;
     }
@@ -406,7 +418,9 @@ pub unsafe extern "C" fn eden_room_m1_open_host(
         };
         let mut fill = random(entropy, config.common.entropy_context);
         let Ok(code) = RoomCode::generate(&mut fill) else { return IO_ERROR; };
-        let Ok(room) = SecureRendezvous::new_host(dht, config.capacity as u8, code, lan, utc, now, &mut fill)
+        let Ok(room) = SecureRendezvous::new_host_with_policy(
+            dht, (config.capacity as u8, policy), code, lan, utc, now, &mut fill,
+        )
         else { return IO_ERROR; };
         *out = multi_host_handle(room, ingress, entropy, config);
         OK

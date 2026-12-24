@@ -10,6 +10,27 @@ const TAG: usize = HEADER + 3;
 const ATTACH_MS: u16 = 5_000;
 const GRANT: u8 = 1;
 const FULL: u8 = 2;
+const GRANT_CAPABILITIES: u16 = 3;
+const PRIVATE_TRANSFER: u16 = 4;
+
+/// Immutable authorization rule for the lifetime of one room.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TransferPolicy {
+    #[default]
+    Strict = 0,
+    PrivateVoluntary = 1,
+}
+
+impl TransferPolicy {
+    pub(crate) fn decode(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Strict),
+            1 => Some(Self::PrivateVoluntary),
+            _ => None,
+        }
+    }
+}
 
 pub(crate) type FlightHash = [u8; 32];
 
@@ -30,6 +51,7 @@ pub struct Grant {
     pub coordinator_generation: u64,
     pub roster_generation: u64,
     pub capacity: u8,
+    pub transfer_policy: TransferPolicy,
 }
 
 pub(crate) enum Decision {
@@ -71,7 +93,9 @@ pub(crate) fn seal(
     let mut data = [0; GRANT_BYTES];
     data[..5].copy_from_slice(b"EDMC\x06");
     data[5] = if full { FULL } else { GRANT };
-    data[6..8].copy_from_slice(&3u16.to_be_bytes());
+    let capabilities = GRANT_CAPABILITIES
+        | if grant.transfer_policy == TransferPolicy::PrivateVoluntary { PRIVATE_TRANSFER } else { 0 };
+    data[6..8].copy_from_slice(&capabilities.to_be_bytes());
     data[8..24].copy_from_slice(&grant.room);
     data[24..32].copy_from_slice(&grant.coordinator_generation.to_be_bytes());
     data[32..40].copy_from_slice(&grant.roster_generation.to_be_bytes());
@@ -90,8 +114,9 @@ pub(crate) fn open(
     wire: &[u8], exporter: &[u8; 32], flight: &FlightHash, expected_capacity: u8,
 ) -> Option<Decision> {
     let wire: &[u8; GRANT_BYTES] = wire.try_into().ok()?;
+    let capabilities = u16::from_be_bytes(wire[6..8].try_into().ok()?);
     if &wire[..5] != b"EDMC\x06"
-        || wire[6..8] != 3u16.to_be_bytes()
+        || capabilities & !PRIVATE_TRANSFER != GRANT_CAPABILITIES
         || wire[56..64] != 1u64.to_be_bytes()
         || !(2..=8).contains(&expected_capacity)
         || wire[64] != expected_capacity
@@ -117,6 +142,11 @@ pub(crate) fn open(
         coordinator_generation,
         roster_generation: u64::from_be_bytes(wire[32..40].try_into().ok()?),
         capacity: expected_capacity,
+        transfer_policy: if capabilities & PRIVATE_TRANSFER == 0 {
+            TransferPolicy::Strict
+        } else {
+            TransferPolicy::PrivateVoluntary
+        },
     };
     Some(Decision::Grant(grant, attach(exporter, flight, wire)))
 }
@@ -161,6 +191,7 @@ mod tests {
         let grant = Grant {
             room: [0x51; 16], member: [0x52; 16],
             coordinator_generation: 1, roster_generation: 9, capacity: 8,
+            transfer_policy: TransferPolicy::Strict,
         };
         let (wire, host) = seal(grant, &exporter, &flight);
         assert_eq!(flight, [0x66, 0x83, 0x58, 0x04, 0x36, 0x30, 0x59, 0xb5, 0x70, 0xb1, 0xb6, 0x4a, 0x07, 0xcc, 0x11, 0x1d, 0x67, 0x85, 0xd2, 0x0e, 0x21, 0xa0, 0x7a, 0x77, 0xb5, 0xe2, 0x7c, 0xe5, 0x73, 0x1e, 0xe5, 0x69]);

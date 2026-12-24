@@ -1,6 +1,7 @@
 //! Shared room-code, bounded discovery epoch and direct authentication.
 pub mod authority;
 pub mod authority_control;
+pub mod certification;
 mod admission;
 mod control;
 pub(crate) mod clock;
@@ -27,7 +28,7 @@ mod wire;
 pub(crate) mod routing;
 
 pub use admission::Availability;
-pub use control::{AttachProof, Grant, GRANT_BYTES, JOIN_FIELDS_MAX};
+pub use control::{AttachProof, Grant, GRANT_BYTES, JOIN_FIELDS_MAX, TransferPolicy};
 pub use crypto::{Entropy, HandshakeError};
 pub use driver::{preferred_lan_port, CodeDisplay, Handoff, HostDerivation, HostDerived, HostReopen, LanConfig, Progress, SecureRendezvous};
 pub use guest::Guest;

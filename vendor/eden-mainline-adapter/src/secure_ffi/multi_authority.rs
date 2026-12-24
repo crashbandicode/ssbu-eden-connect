@@ -365,7 +365,7 @@ pub unsafe extern "C" fn eden_room_m3_lease_vote(
     OK
 }
 
-unsafe fn decode_ballots(input: *const [u8; BALLOT_BYTES], count: usize) -> Option<Vec<Ballot>> {
+pub(super) unsafe fn decode_ballots(input: *const [u8; BALLOT_BYTES], count: usize) -> Option<Vec<Ballot>> {
     if input.is_null() || !(1..=8).contains(&count) {
         return None;
     }
@@ -675,7 +675,7 @@ pub struct PlannedInput {
 }
 
 impl PlannedInput {
-    unsafe fn plan(&self) -> Option<PlannedHandover<'_>> {
+    pub(super) unsafe fn plan(&self) -> Option<PlannedHandover<'_>> {
         Some(PlannedHandover {
             predecessor: unsafe { self.predecessor.as_ref() }?,
             survivors: unsafe { self.survivors.as_ref() }?,

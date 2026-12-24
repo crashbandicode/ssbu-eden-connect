@@ -132,8 +132,11 @@ pub struct Host {
     seats: Option<Seats>,
     room_id: [u8; 16],
     coordinator_generation: u64,
+    transfer_policy: super::TransferPolicy,
     roster_generation: u64,
     active_members: Option<Arc<Mutex<ActiveMembers>>>,
+    // Only a restored certificate, never a roster proposed during a freeze.
+    restored_cohort: Option<(u64, [u8; 32])>,
     monotonic_ms: u64,
     hello_credit: u64,
     duplicate_join_groups: u32,
@@ -182,8 +185,10 @@ impl Host {
             seats,
             room_id,
             coordinator_generation: 1,
+            transfer_policy: super::TransferPolicy::Strict,
             roster_generation: 0,
             active_members: None,
+            restored_cohort: None,
             monotonic_ms: now_ms,
             hello_credit: HELLO_BURST,
             duplicate_join_groups: 0,
@@ -534,6 +539,7 @@ impl Host {
                 room: self.room_id,
                 member,
                 coordinator_generation: self.coordinator_generation,
+                transfer_policy: self.transfer_policy,
                 roster_generation: self.roster_generation,
                 capacity: seats.counts().capacity,
             };
@@ -689,11 +695,61 @@ impl Host {
         Some(seat)
     }
 
+    pub(super) fn certification_scope(&self) -> Option<(u64, [[u8; 16]; 8])> {
+        let live = match &self.active_members {
+            Some(members) => members.try_lock().ok()?.certification_live(),
+            None => [[0; 16]; 8],
+        };
+        self.persistent().then_some((self.roster_generation, live))
+    }
+
+    /// Reserve generation one for the creator's authenticated electorate.
+    /// A previously issued attachment must keep its original generation.
+    pub(super) fn certification_genesis_room(&self) -> Option<[u8; 16]> {
+        let counts = self.seats.as_ref()?.counts();
+        if self.coordinator_generation != 1 || self.roster_generation != 0
+            || self.active_members.is_some()
+            || counts.members != 1 || counts.reserved != 0 || counts.attaching != 0
+        {
+            return None;
+        }
+        Some(self.room_id)
+    }
+
+    pub(super) fn certified_successor(&self) -> Option<([u8; 32], [u8; 32])> {
+        let (generation, digest) = self.restored_cohort?;
+        let current = self.unarmed_cohort()?;
+        (generation == self.roster_generation && current.0 == digest).then_some(current)
+    }
+
+    pub(super) fn start_certification_generation(&mut self) {
+        debug_assert_eq!(self.roster_generation, 0);
+        self.roster_generation = 1;
+    }
+
+    pub(super) fn certification_roster(
+        &self, chair: &super::authority::Voter,
+    ) -> Option<super::authority::AuthorityRoster> {
+        if !self.persistent() || chair.room() != self.room_id {
+            return None;
+        }
+        let identity = chair.identity();
+        match &self.active_members {
+            Some(members) => members.try_lock().ok()?.certification_roster(
+                self.room_id, self.roster_generation, identity,
+            ),
+            None => super::authority::AuthorityRoster::new(
+                self.room_id, self.roster_generation, &[identity],
+            ),
+        }
+    }
+
     pub(super) fn room_id(&self) -> [u8; 16] {
         self.room_id
     }
 
     pub(super) fn seed_cohort(&mut self, cohort: [u8; 32], key: [u8; 32]) {
+        self.restored_cohort = Some((self.roster_generation, cohort));
         let mut members = self.active_members.as_ref().expect("restored members")
             .lock().unwrap_or_else(|error| error.into_inner());
         members.coordinator_key = Some(key);
@@ -748,6 +804,14 @@ impl Host {
 
     pub(super) fn coordinator_member(&self) -> Option<[u8; 16]> {
         self.active_members.as_ref()?.try_lock().ok()?.coordinator()
+    }
+
+    pub(super) fn transfer_policy(&self) -> super::TransferPolicy {
+        self.transfer_policy
+    }
+
+    pub(super) fn set_transfer_policy(&mut self, policy: super::TransferPolicy) {
+        self.transfer_policy = policy;
     }
 
     pub(super) fn coordinator_generation(&self) -> u64 {

@@ -31,6 +31,7 @@ const VOTER_ROSTER_KIND: u8 = 6;
 const AUTHORITY_KIND: u8 = 7;
 const SHADOW_READY_KIND: u8 = 8;
 const PLANNED_VOTER_ROSTER_KIND: u8 = 10;
+const CERTIFICATION_KIND: u8 = 11;
 const ATTEMPT_BYTES: usize = 32;
 const VOTER_ROSTER_BYTES: usize = 8 + 8 * 32;
 pub const VOTER_KEY_FRAME_LEN: usize = 32 + CONTROL_OVERHEAD;
@@ -118,6 +119,33 @@ impl ActiveMembers {
         }
     }
 
+    pub(super) fn certification_live(&self) -> [[u8; 16]; 8] {
+        let mut live = [[0; 16]; 8];
+        for (entry, (_, member)) in live.iter_mut().zip(self.guests.iter().flatten()) {
+            *entry = *member;
+        }
+        live
+    }
+
+    pub(super) fn certification_roster(
+        &self, room: [u8; 16], generation: u64, chair: VoterIdentity,
+    ) -> Option<AuthorityRoster> {
+        if self.fenced || self.coordinator.is_some_and(|old| old != chair.member)
+            || self.coordinator_key.is_some_and(|key| key != chair.verification_key)
+        {
+            return None;
+        }
+        let mut voters = [chair; 8];
+        let mut count = 1;
+        for (_, member) in self.guests.iter().flatten() {
+            let key = self.registrations.iter().flatten().find(|key| key.member == *member)?;
+            voters[count] = *key;
+            count += 1;
+        }
+        voters[..count].sort_unstable_by_key(|key| key.member);
+        AuthorityRoster::new(room, generation, &voters[..count])
+    }
+
     fn matches(&self, roster: Roster, seat: SeatId, member: [u8; 16]) -> bool {
         self.generation == roster.generation
             && self.coordinator.is_none_or(|id| id == roster.coordinator)
@@ -146,6 +174,7 @@ pub struct MemberControl {
     voter_key_sent: bool,
     voter_roster_seen: bool,
     planned_attempt: Option<[u8; 32]>,
+    private_window: Option<Box<([u8; 32], u64)>>,
     former_chair_transfer: Option<[u8; 32]>,
     cohort: Option<[u8; 32]>,
     latest_snapshot: Option<Arc<()>>,
@@ -187,6 +216,7 @@ impl MemberControl {
             voter_key_sent: false,
             voter_roster_seen: false,
             planned_attempt: None,
+            private_window: None,
             former_chair_transfer: None,
             cohort: None,
             latest_snapshot: None,
@@ -518,7 +548,9 @@ impl MemberControl {
     pub fn seal_authority_message(&mut self, payload: &[u8], output: &mut [u8]) -> Option<usize> {
         let (local, _) = self.authority_members()?;
         let message = Message::decode(payload)?;
-        if !message.matches_sender(self.grant.room, local, self.side == MemberSide::Coordinator) {
+        if message.kind() == super::authority_control::TRANSITION_INSTALLED
+            || !message.matches_sender(self.grant.room, local, self.side == MemberSide::Coordinator)
+        {
             return None;
         }
         self.seal(AUTHORITY_KIND, payload, output)
@@ -591,7 +623,8 @@ impl MemberControl {
         let plaintext = output.get_mut(..len)?;
         let sequence = self.open(frame, AUTHORITY_KIND, plaintext)?;
         if !Message::decode(plaintext).is_some_and(|message| {
-            expected.is_none_or(|kind| kind == message.kind())
+            message.kind() != super::authority_control::TRANSITION_INSTALLED
+                && expected.is_none_or(|kind| kind == message.kind())
                 && message.matches_sender(self.grant.room, remote, self.side == MemberSide::Member)
         }) {
             plaintext.zeroize();
@@ -599,6 +632,112 @@ impl MemberControl {
         }
         self.rx = sequence;
         Some((remote, len))
+    }
+
+    pub(super) fn certification_host_member(&self) -> Option<[u8;16]> {
+        (self.side == MemberSide::Coordinator).then_some(self.authority_members()?.1)
+    }
+
+    pub(super) fn certification_bound_member(&self, seat: SeatId) -> Option<[u8;16]> {
+        let (bound, owner) = self.authority.as_ref()?;
+        (self.side == MemberSide::Coordinator && *bound == seat && owner.strong_count() != 0)
+            .then_some(self.grant.member)
+    }
+
+    pub(super) fn certification_departure_member(&self, seat: SeatId) -> Option<[u8;16]> {
+        let member = self.certification_host_member()?;
+        (self.certification_bound_member(seat) == Some(member)).then_some(member)
+    }
+
+    pub(super) fn seal_certification_host(
+        &mut self, payload: &[u8], departure: Option<&super::certification::DepartureVote>, output: &mut [u8],
+    ) -> Option<usize> {
+        use super::authority_control::{PRIOR_COHORT, TRANSITION_CERTIFICATE, TRANSITION_PROPOSAL};
+        let message = Message::decode(payload)?;
+        if self.side != MemberSide::Coordinator || !(matches!(message.kind(), PRIOR_COHORT | TRANSITION_PROPOSAL)
+            || departure.is_none() && message.kind() == TRANSITION_CERTIFICATE)
+        {
+            return None;
+        }
+        self.seal(CERTIFICATION_KIND, payload, output)
+    }
+
+    pub(super) fn accept_certification_host(
+        &mut self, frame: &[u8], departure: Option<&super::certification::DepartureVote>, output: &mut [u8],
+        accept: impl FnOnce(Message<'_>) -> bool,
+    ) -> Option<()> {
+        use super::authority_control::{TRANSITION_INSTALLED, TRANSITION_VOTE};
+        if self.side != MemberSide::Coordinator {
+            return None;
+        }
+        let (member, permit_ack) = match departure {
+            None => (self.certification_host_member()?, true),
+            Some(token) => (self.certification_bound_member(token.seat)?, false),
+        };
+        let len = frame.len().checked_sub(CONTROL_OVERHEAD)?;
+        if len > AUTHORITY_MESSAGE_MAX {
+            return None;
+        }
+        let plain = output.get_mut(..len)?;
+        let sequence = self.open(frame, CERTIFICATION_KIND, plain)?;
+        let message = Message::decode(plain)?;
+        if !(message.kind() == TRANSITION_VOTE || permit_ack && message.kind() == TRANSITION_INSTALLED)
+            || !message.matches_sender(self.grant.room, member, false) || !accept(message)
+        {
+            return None;
+        }
+        self.rx = sequence;
+        Some(())
+    }
+
+    /// One member-side certification receive on its authenticated chair
+    /// channel. Leave handling permits a vote but never installs authority.
+    pub fn receive_certification(
+        &mut self, state: &mut super::certification::CertificationMember, voter: &mut Voter,
+        leaving: bool, now: u64, frame: &[u8], scratch: &mut [u8],
+    ) -> bool {
+        use super::authority_control::{PRIOR_COHORT, TRANSITION_CERTIFICATE, TRANSITION_PROPOSAL};
+        let Some(roster) = self.roster else { return false; };
+        if self.side != MemberSide::Member || self.grant.room != voter.room()
+            || self.grant.member != voter.identity().member
+        {
+            return false;
+        }
+        let Some(len) = frame.len().checked_sub(CONTROL_OVERHEAD).filter(|len| *len <= AUTHORITY_MESSAGE_MAX) else {
+            return false;
+        };
+        let Some(plain) = scratch.get_mut(..len) else { return false; };
+        let Some(sequence) = self.open(frame, CERTIFICATION_KIND, plain) else { return false; };
+        let Some(message) = Message::decode(plain) else { return false; };
+        if !matches!(message.kind(), PRIOR_COHORT | TRANSITION_PROPOSAL | TRANSITION_CERTIFICATE)
+            || !message.matches_sender(self.grant.room, roster.coordinator(), true)
+            || !state.read(message, &roster, leaving, voter, now)
+        {
+            return false;
+        }
+        self.rx = sequence;
+        true
+    }
+
+    pub fn send_certification(
+        &mut self, state: &mut super::certification::CertificationMember, output: &mut [u8],
+        plaintext: &mut [u8], scratch: &mut [u8], submit: impl FnOnce(&[u8]) -> bool,
+    ) -> bool {
+        if self.side != MemberSide::Member {
+            return false;
+        }
+        let Some(len) = state.response(plaintext, scratch) else { return false; };
+        let Some((local, _)) = self.authority_members() else { return false; };
+        let plaintext = &plaintext[..len];
+        if !Message::decode(plaintext).is_some_and(|msg| msg.matches_sender(self.grant.room, local, false)) {
+            return false;
+        }
+        let Some(len) = self.seal(CERTIFICATION_KIND, plaintext, output) else { return false; };
+        if !submit(&output[..len]) {
+            return false;
+        }
+        state.response_dispatched();
+        true
     }
 
     fn authority_members(&self) -> Option<([u8; 16], [u8; 16])> {
@@ -686,6 +825,16 @@ impl MemberControl {
     }
 
     pub fn open_migration(&mut self, frame: &[u8]) -> Option<MigrationState> {
+        self.open_migration_inner(frame, None)
+    }
+
+    /// A private snapshot must have a local monotonic receive time. An
+    /// authenticated resend of the same attempt cannot move that deadline.
+    pub fn open_migration_at(&mut self, frame: &[u8], now: u64) -> Option<MigrationState> {
+        self.open_migration_inner(frame, Some(now))
+    }
+
+    fn open_migration_inner(&mut self, frame: &[u8], now: Option<u64>) -> Option<MigrationState> {
         if self.side != MemberSide::Member || frame.len() != SNAPSHOT_BYTES + CONTROL_OVERHEAD {
             return None;
         }
@@ -696,7 +845,21 @@ impl MemberControl {
             return None;
         }
         if snapshot.planned_only() {
-            snapshot.bind_planned_attempt(self.planned_attempt?);
+            let attempt = self.planned_attempt?;
+            snapshot.bind_planned_attempt(attempt);
+            if snapshot.private_transfer() {
+                let now = now?;
+                let first_seen = self.private_window.as_deref().filter(|(old, _)| *old == attempt)
+                    .map_or(now, |(_, first_seen)| *first_seen);
+                let until = first_seen.checked_add(super::driver::PLANNED_TRANSFER_MS)?;
+                if now < first_seen || now >= until {
+                    return None;
+                }
+                snapshot.bind_private_window(first_seen, until);
+                if self.private_window.as_deref().is_none_or(|(old, _)| *old != attempt) {
+                    self.private_window = Some(Box::new((attempt, first_seen)));
+                }
+            }
         }
         let current = Arc::new(());
         snapshot.bind_cohort(self.cohort?, Arc::downgrade(&current));
@@ -717,6 +880,7 @@ impl MemberControl {
         room == self.grant.room && term == self.grant.coordinator_generation
             && generation == roster.generation()
             && snapshot.capacity() == self.grant.capacity
+            && snapshot.transfer_policy() == self.grant.transfer_policy
             && snapshot.members().iter().flatten().map(|route| (route.member, route.virtual_ip))
                 .eq(roster.members().iter().copied().zip(addresses.addresses))
     }
@@ -1068,6 +1232,7 @@ mod tests {
             coordinator_generation: 1,
             roster_generation: 2,
             capacity: 8,
+            transfer_policy: Default::default(),
         }
     }
 
@@ -1079,6 +1244,115 @@ mod tests {
         let active = Arc::new(Mutex::new(active));
         hub.bind(SeatId::from_raw(hub.grant.member[0].into()).unwrap(), &active);
         active
+    }
+
+    #[test]
+    fn proactive_certification_concurrent_admission_and_graceful_departure_at_four_and_eight() {
+        use crate::secure::certification::{Certification, CertificationMember};
+
+        let voter = |id| Voter::new([1; 16], [id; 16], &mut |out: &mut [u8]| {
+            out.fill(id);
+            Ok(())
+        }).unwrap();
+        for capacity in [4, 8] {
+            let mut chair = voter(2);
+            let mut state = Certification::new(
+                AuthorityRoster::new([1; 16], 3, &[chair.identity()]).unwrap(), &mut chair,
+            ).unwrap();
+            let active = Arc::new(Mutex::new(ActiveMembers::default()));
+            let mut peers = Vec::new();
+            for id in 3..2 + capacity {
+                let mut grant = grant(id);
+                grant.capacity = capacity;
+                let seat = SeatId::from_raw(id.into()).unwrap();
+                let mut hub = MemberControl::new(grant, &[id; 32], MemberSide::Coordinator);
+                let guest = MemberControl::new(grant, &[id; 32], MemberSide::Member);
+                active.lock().unwrap().add(seat, [id; 16], 4);
+                hub.bind(seat, &active);
+                peers.push((hub, guest, voter(id), CertificationMember::default(), seat));
+            }
+            let mut frame = [0; 545];
+            let mut plaintext = [0; 512];
+            let mut scratch = [0; 512];
+            for generation in 4..=5 {
+                let count = usize::from(capacity) - usize::from(generation == 5);
+                let live_members = &peers[..count - 1];
+                if generation == 5 {
+                    let leaving = peers.last().unwrap().4;
+                    assert!(peers.last().unwrap().0.certification_departure_member(leaving).is_some());
+                    active.lock().unwrap().remove(leaving, generation);
+                }
+                let mut map = [[0; 16]; 8];
+                map[0] = [2; 16];
+                for (entry, (_, _, voter, _, _)) in map[1..].iter_mut().zip(live_members) {
+                    *entry = voter.identity().member;
+                }
+                let live = Roster::new(generation, [2; 16], map).unwrap();
+                for (hub, guest, voter, _, _) in &mut peers[..count - 1] {
+                    let len = hub.seal_roster(live, &mut frame).unwrap();
+                    assert!(guest.open_roster(&frame[..len]).is_some_and(|view| view.generation() == generation));
+                    if generation == 4 {
+                        let len = guest.seal_voter_key(voter, &mut frame).unwrap();
+                        assert!(hub.open_voter_key(&frame[..len]).is_some());
+                    }
+                }
+                let mut bytes = 0;
+                let mut frames = 0;
+                let mut max_frame = 0;
+                let now = generation * 100;
+                let mut departure = (generation == 5).then(|| {
+                    let (hub, _, voter, _, seat) = peers.last().unwrap();
+                    assert!(hub.certification_host_member().is_none());
+                    state.departure(voter.identity().member, *seat, now).unwrap()
+                });
+                let next = active.lock().unwrap().certification_roster([1; 16], generation, chair.identity()).unwrap();
+                state.observe(generation, map);
+                assert!(state.can_start());
+                assert!(state.start(next, &chair));
+                assert!(!state.can_start() && state.certified().is_none());
+                for _ in 0..5 {
+                    for (hub, guest, voter, reply, _) in &mut peers {
+                        let leaving = generation == 5 && usize::from(guest.grant.member[0] - 2) == count;
+                        let token = if leaving { departure.as_mut() } else { None };
+                        let member = voter.identity().member;
+                        if let Some((len, slot, stage)) = state.next_message(member, &mut plaintext, &mut scratch) {
+                            let len = hub.seal_certification_host(&plaintext[..len], token.as_deref(), &mut frame).unwrap();
+                            assert!(guest.receive_certification(reply, voter, leaving, now, &frame[..len], &mut scratch));
+                            state.dispatched(slot, stage);
+                            if let Some(token) = token {
+                                state.bind_departure(token);
+                            }
+                            bytes += len;
+                            frames += 1;
+                            max_frame = max_frame.max(len);
+                        }
+                        let token = if leaving { departure.as_ref() } else { None };
+                        let mut submitted = 0;
+                        if guest.send_certification(reply, &mut frame, &mut plaintext, &mut scratch, |wire| {
+                            submitted = wire.len();
+                            true
+                        }) {
+                            use crate::secure::authority_control::{TRANSITION_INSTALLED, TRANSITION_VOTE};
+                            assert!(hub.accept_certification_host(&frame[..submitted], token, &mut scratch, |message| {
+                                match message.kind() {
+                                    TRANSITION_VOTE => state.record_vote(member, message.body()),
+                                    TRANSITION_INSTALLED => state.certified().is_some() || state.record_install(member, message.body()),
+                                    _ => false,
+                                }
+                            }).is_some());
+                            bytes += submitted;
+                            frames += 1;
+                            max_frame = max_frame.max(submitted);
+                        }
+                    }
+                    state.install_local(&mut chair, now);
+                }
+                assert!(state.certified().is_some_and(|roster| roster.scope().1 == generation));
+                assert!(max_frame <= 545);
+                println!("R740 capacity={capacity} generation={generation} bytes={bytes} frames={frames} max_frame={max_frame}");
+            }
+        }
+
     }
 
     #[test]
@@ -1133,6 +1407,13 @@ mod tests {
         let (mut frame, mut output, mut msg) = ([0; 544], [0; 512], [0; 72]);
         let n = hub.seal_roster(roster, &mut frame).unwrap();
         guest.open_roster(&frame[..n]).unwrap();
+
+        // Certification acknowledgements are confined to EDMI 11.
+        let n = Message::encode(crate::secure::authority_control::TRANSITION_INSTALLED,
+            &[42; 32], &mut msg).unwrap();
+        assert!(guest.seal_authority_message(&msg[..n], &mut frame).is_none());
+        let len = guest.seal(AUTHORITY_KIND, &msg[..n], &mut frame).unwrap();
+        assert!(hub.open_authority_message(&frame[..len], &mut output).is_none());
 
         // Ready and Installed have the same length and outer EDMI kind.
         let n = Message::encode(PLANNED_READY, &[1; 64], &mut msg).unwrap();

@@ -2,7 +2,7 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-use super::authority::{AuthorityRoster, MemberId, Voter};
+use super::authority::{AuthorityRoster, Ballot, MemberId, Voter};
 use super::migration::MigrationState;
 
 pub const RETIREMENT_BYTES: usize = 144;
@@ -258,8 +258,39 @@ impl Preparation {
         &self.0
     }
 
+    /// Reference carried alongside the private-transfer ballots for this Prepare.
+    pub fn private_transfer_reference(&self) -> [u8; 32] {
+        PrivateApproval::reference(self)
+    }
+
     pub(super) fn sign(body: [u8; BODY_BYTES], voter: &Voter) -> Self {
         Self(sign(PREPARE_LABEL, body, voter))
+    }
+}
+
+/// Verified strict majority of the exact private successor electorate.
+/// This proof carries no lease or admission authority.
+pub(super) struct PrivateApproval([u8; 32]);
+
+impl PrivateApproval {
+    pub(super) fn reference(preparation: &Preparation) -> [u8; 32] {
+        Sha256::new().chain_update(b"multi/v6/private-voluntary-survivors")
+            .chain_update(preparation.as_bytes()).finalize().into()
+    }
+
+    pub(super) fn sign(preparation: &Preparation, voter: &Voter) -> Ballot {
+        voter.sign(&Self::reference(preparation))
+    }
+
+    pub(super) fn check(preparation: &Preparation, survivors: &AuthorityRoster, votes: &[Ballot])
+        -> Option<Self>
+    {
+        let reference = Self::reference(preparation);
+        (votes.len() <= 5 && survivors.has_quorum(&reference, votes)).then_some(Self(reference))
+    }
+
+    pub(super) fn digest(&self) -> [u8; 32] {
+        self.0
     }
 }
 

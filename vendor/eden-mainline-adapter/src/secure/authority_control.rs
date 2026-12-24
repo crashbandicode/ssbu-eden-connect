@@ -21,6 +21,9 @@ pub const PLANNED_PREPARE: u8 = 11;
 pub const PLANNED_READY: u8 = 12;
 pub const PLANNED_INSTALLED: u8 = 13;
 pub const PLANNED_RETIRE: u8 = 14;
+pub(super) const TRANSITION_INSTALLED: u8 = 15;
+pub const PRIVATE_TRANSFER_VOTE: u8 = 16;
+pub const PRIVATE_TRANSFER_CERTIFICATE: u8 = 17;
 const MAGIC: &[u8; 4] = b"EDAE";
 
 fn version(kind: u8) -> u8 {
@@ -79,15 +82,17 @@ impl<'a> Message<'a> {
         &self, room: [u8; 16], sender: MemberId, sender_is_coordinator: bool,
     ) -> bool {
         match self.kind {
-            PRIOR_COHORT => sender_is_coordinator,
+            PRIOR_COHORT | PRIVATE_TRANSFER_CERTIFICATE => sender_is_coordinator,
             PLANNED_PREPARE | PLANNED_RETIRE => sender_is_coordinator && self.body[..16] == room,
-            PLANNED_READY | PLANNED_INSTALLED => !sender_is_coordinator,
+            PLANNED_READY | PLANNED_INSTALLED | TRANSITION_INSTALLED => !sender_is_coordinator,
             REACHABILITY_COLLECTION => sender_is_coordinator
                 && super::reachability::Collection::decode(self.body).is_some_and(|scope| scope.room == room),
             REACHABILITY_REPORT => !sender_is_coordinator
                 && super::reachability::Report::decode(self.body).is_some_and(|report| report.room() == room),
             REQUEST => LeaseRequest::decode(self.body)
                 .is_some_and(|request| request.room == room && request.coordinator == sender),
+            PRIVATE_TRANSFER_VOTE => !sender_is_coordinator
+                && self.body[REFERENCE_BYTES..REFERENCE_BYTES + 16] == sender,
             LEASE_VOTE | TRANSITION_VOTE => {
                 self.body[REFERENCE_BYTES..REFERENCE_BYTES + 16] == sender
             }
@@ -103,17 +108,17 @@ pub fn lease_reference(request: &LeaseRequest) -> [u8; 32] {
 fn valid_body(kind: u8, body: &[u8]) -> bool {
     match kind {
         REQUEST => body.len() == LEASE_REQUEST_BYTES && LeaseRequest::decode(body).is_some(),
-        LEASE_VOTE | TRANSITION_VOTE => {
+        LEASE_VOTE | TRANSITION_VOTE | PRIVATE_TRANSFER_VOTE => {
             body.len() == REFERENCE_BYTES + BALLOT_BYTES
                 && body[REFERENCE_BYTES..REFERENCE_BYTES + 16] != [0; 16]
         }
-        LEASE_CERTIFICATE => certificate(body.get(REFERENCE_BYTES..)),
+        LEASE_CERTIFICATE | PRIVATE_TRANSFER_CERTIFICATE => certificate(body.get(REFERENCE_BYTES..)),
         TRANSITION_PROPOSAL | PRIOR_COHORT => cohort(body),
         TRANSITION_CERTIFICATE => {
             body.get(REFERENCE_BYTES).is_some_and(|cohort| *cohort <= 1)
                 && certificate(body.get(REFERENCE_BYTES + 1..))
         }
-        SUCCESSOR_ATTACHED => body.len() == REFERENCE_BYTES,
+        SUCCESSOR_ATTACHED | TRANSITION_INSTALLED => body.len() == REFERENCE_BYTES,
         REACHABILITY_COLLECTION => super::reachability::Collection::decode(body).is_some(),
         REACHABILITY_REPORT => super::reachability::Report::decode(body).is_some(),
         PLANNED_PREPARE => body.len() == super::planned_handover::PREPARE_MESSAGE_BYTES,
@@ -176,6 +181,22 @@ mod tests {
         assert!(Message::decode(&out[..len]).is_none());
         body[32..48].fill(0);
         assert!(Message::encode(LEASE_VOTE, &body, &mut out).is_none());
+    }
+
+    #[test]
+    fn private_vote_requires_the_sender_and_only_the_chair_relays_a_certificate() {
+        let mut output = [0; PAYLOAD_MAX];
+        let vote = [1; REFERENCE_BYTES + BALLOT_BYTES];
+        let len = Message::encode(PRIVATE_TRANSFER_VOTE, &vote, &mut output).unwrap();
+        let message = Message::decode(&output[..len]).unwrap();
+        assert!(message.matches_sender([2; 16], [1; 16], false));
+        assert!(!message.matches_sender([2; 16], [1; 16], true));
+        assert!(!message.matches_sender([2; 16], [2; 16], false));
+        let certificate = [1; REFERENCE_BYTES + 1 + BALLOT_BYTES];
+        let len = Message::encode(PRIVATE_TRANSFER_CERTIFICATE, &certificate, &mut output).unwrap();
+        let message = Message::decode(&output[..len]).unwrap();
+        assert!(!message.matches_sender([2; 16], [1; 16], false));
+        assert!(message.matches_sender([2; 16], [1; 16], true));
     }
 
     #[test]

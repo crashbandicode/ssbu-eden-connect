@@ -8,13 +8,13 @@ use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::RoomCode;
+use super::{RoomCode, TransferPolicy};
 use super::authority::{AuthorityRoster, Ballot, Lease, LeaseRequest, MemberId, Voter};
 use super::control::Grant;
 use super::member_control::{MemberControl, MemberSide};
 use super::pair_session::PairSession;
 use super::pairs::PairIdentity;
-use super::planned_handover::{PlannedHandover, Preparation, Retirement};
+use super::planned_handover::{PlannedHandover, Preparation, PrivateApproval, Retirement};
 
 pub const SNAPSHOT_BYTES: usize = 252;
 
@@ -41,6 +41,9 @@ pub struct MigrationState {
     cohort: Option<([u8; 32], Weak<()>)>,
     pub(super) planned_chair: Option<MemberId>,
     planned_only: bool,
+    transfer_policy: TransferPolicy,
+    private_transfer: bool,
+    private_window: Option<(u64, u64)>,
     planned_attempt: Option<[u8; 32]>,
     room: [u8; 16],
     term: u64,
@@ -137,10 +140,12 @@ pub struct Successor {
     pub(super) room: [u8; 16],
     pub(super) coordinator: MemberId,
     pub(super) capacity: u8,
+    pub(super) transfer_policy: TransferPolicy,
     pub(super) roster_generation: u64,
     pub(super) members: [Option<RestoredMember>; 7],
     pub(super) lease: Lease,
     pub(super) planned: Option<[u8; 32]>,
+    pub(super) private_deadline: Option<u64>,
     pub(super) invite: Option<MigrationInvite>,
     pub(super) sampled_utc_ms: u64,
     pub(super) sampled_monotonic_ms: u64,
@@ -214,6 +219,9 @@ impl MigrationState {
             cohort: None,
             planned_chair: None,
             planned_only: false,
+            transfer_policy: TransferPolicy::Strict,
+            private_transfer: false,
+            private_window: None,
             planned_attempt: None,
             room,
             term,
@@ -289,6 +297,31 @@ impl MigrationState {
         self.capacity
     }
 
+    pub(super) fn transfer_policy(&self) -> TransferPolicy {
+        self.transfer_policy
+    }
+
+    pub(super) fn set_transfer_policy(&mut self, policy: TransferPolicy) {
+        self.transfer_policy = policy;
+    }
+
+    pub(super) fn mark_private_transfer(&mut self) {
+        self.private_transfer = true;
+    }
+
+    /// Whether the authenticated snapshot is for a private exception attempt.
+    pub fn private_transfer(&self) -> bool {
+        self.private_transfer
+    }
+
+    pub(super) fn bind_private_window(&mut self, first_seen: u64, until: u64) {
+        self.private_window = Some((first_seen, until));
+    }
+
+    fn private_window_allows(&self, now: u64) -> bool {
+        !self.private_transfer || self.private_window.is_some_and(|(start, end)| start <= now && now < end)
+    }
+
     pub(super) fn restrict_to_planned(&mut self) {
         self.planned_only = true;
     }
@@ -310,6 +343,7 @@ impl MigrationState {
         out[..5].copy_from_slice(b"EDMS\x01");
         out[5] = self.capacity;
         out[6] = u8::from(self.planned_only);
+        out[7] = self.transfer_policy as u8 | (u8::from(self.private_transfer) << 1);
         out[8..24].copy_from_slice(&self.room);
         out[24..32].copy_from_slice(&self.term.to_be_bytes());
         out[32..40].copy_from_slice(&self.roster_generation.to_be_bytes());
@@ -337,7 +371,7 @@ impl MigrationState {
     }
 
     pub(crate) fn decode(bytes: &[u8; SNAPSHOT_BYTES]) -> Option<Self> {
-        if &bytes[..5] != b"EDMS\x01" || bytes[6] > 1 || bytes[7] != 0 || bytes[240..] != [0; 12] {
+        if &bytes[..5] != b"EDMS\x01" || bytes[6] > 1 || bytes[7] > 3 || bytes[240..] != [0; 12] {
             return None;
         }
         let word = |start| {
@@ -380,6 +414,13 @@ impl MigrationState {
             members,
         )?;
         snapshot.planned_only = bytes[6] == 1;
+        snapshot.transfer_policy = TransferPolicy::decode(bytes[7] & 1)?;
+        snapshot.private_transfer = bytes[7] & 2 != 0;
+        if snapshot.private_transfer && (!snapshot.planned_only
+            || snapshot.transfer_policy != TransferPolicy::PrivateVoluntary)
+        {
+            return None;
+        }
         Some(snapshot)
     }
 
@@ -399,6 +440,37 @@ impl MigrationState {
         };
         self.current() && *cohort == plan.predecessor.fingerprint()
             && plan.verifies_retired(self, chair, retirement)
+    }
+
+    /// A private ballot endorses one prepared transfer while the old chair
+    /// remains authoritative. It never edits the voter's installed roster.
+    pub fn vote_private_transfer(
+        &self, voter: &Voter, plan: &PlannedHandover<'_>, prepared: &Preparation, now: u64,
+    ) -> Option<Ballot> {
+        if !self.private_transfer || !self.private_window_allows(now)
+            || !self.verifies_preparation(plan, prepared)
+            || !voter.may_approve_private(plan.survivors, now)
+        {
+            return None;
+        }
+        Some(PrivateApproval::sign(prepared, voter))
+    }
+
+    /// Open the exact successor electorate only after the incumbent's
+    /// irrevocable retirement. The normal short lease is still required.
+    pub fn install_private_transfer(
+        &self, voter: &mut Voter, plan: &PlannedHandover<'_>,
+        (prepared, retired): (&Preparation, &Retirement), votes: &[Ballot], now: u64,
+    ) -> bool {
+        if !self.private_transfer || !self.private_window_allows(now) || self.adopted.load(Ordering::Acquire)
+            || !self.verifies_preparation(plan, prepared) || !self.verifies_planned(plan, retired)
+        {
+            return false;
+        }
+        let Some(approval) = PrivateApproval::check(prepared, plan.survivors, votes) else { return false; };
+        self.term.checked_add(1).is_some_and(|term| voter.install_retired_private(
+            plan.predecessor, plan.survivors, (term, plan.candidate, approval.digest()), now,
+        ))
     }
 
     pub(super) fn live_invite(&self, conservative_utc_ms: u64, grace_ms: u64) -> Option<MigrationInvite> {
@@ -497,6 +569,8 @@ impl MigrationState {
             || !self.verifies_preparation(plan, receipts.0) || !self.verifies_planned(plan, receipts.1)
             || certificate.0.coordinator != plan.candidate
             || certificate.0.term != self.term.checked_add(1)?
+            || !self.private_window_allows(now_ms)
+            || self.private_transfer && !voter.has_private_install(certificate.0.term, PrivateApproval::reference(receipts.0))
             || pair.identity() != staged.route.pair
         {
             return None;
@@ -525,6 +599,8 @@ impl MigrationState {
         if voter.identity().member != plan.candidate
             || !lease.owned_by(voter)
             || lease.predecessor != Some(plan.predecessor.fingerprint())
+            || !self.private_window_allows(clocks.0)
+            || self.private_transfer && !voter.has_private_install(self.term.checked_add(1)?, PrivateApproval::reference(receipts.0))
             || !self.verifies_preparation(plan, receipts.0) || !self.verifies_planned(plan, receipts.1)
         {
             return None;
@@ -586,6 +662,7 @@ impl MigrationState {
         Some(Grant {
             room: self.room,
             member,
+            transfer_policy: self.transfer_policy,
             coordinator_generation: term,
             // The coordinator sends the existing committed roster as the
             // first frame on the rekeyed control channel.
@@ -673,6 +750,8 @@ impl MigrationState {
         }
         if !self.claim() { return None; }
         Some(Successor {
+            transfer_policy: self.transfer_policy,
+            private_deadline: self.private_window.map(|(_, until)| until),
             current_snapshot: self.cohort.as_ref()?.1.clone(),
             room: self.room,
             coordinator: successor,

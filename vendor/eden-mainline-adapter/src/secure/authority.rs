@@ -27,6 +27,7 @@ pub struct VoterIdentity {
 
 /// Voters must receive the same committed roster via authenticated member
 /// control. Application occupants are not authority voters until this commit.
+#[derive(Clone)]
 pub struct AuthorityRoster {
     room: [u8; 16],
     generation: u64,
@@ -104,26 +105,28 @@ impl AuthorityRoster {
             .find(|(_, id)| id.member == member)
     }
 
-    fn has_quorum(&self, message: &[u8], votes: &[Ballot]) -> bool {
+    pub(super) fn has_quorum(&self, message: &[u8], votes: &[Ballot]) -> bool {
         if !(self.count / 2 + 1..=MAX_MEMBERS).contains(&votes.len()) {
             return false;
         }
         let mut signers = 0u8;
         for vote in votes {
-            let Some((position, voter)) = self.find(vote.member) else {
-                continue;
-            };
-            let Ok(key) = VerifyingKey::from_bytes(&voter.verification_key) else {
-                continue;
-            };
-            if key
-                .verify_strict(message, &Signature::from_bytes(&vote.signature))
-                .is_ok()
-            {
+            if let Some(position) = self.ballot_slot(message, vote) {
                 signers |= 1 << position;
             }
         }
         signers.count_ones() as usize > self.count / 2
+    }
+
+    fn ballot_slot(&self, message: &[u8], vote: &Ballot) -> Option<usize> {
+        let (position, voter) = self.find(vote.member)?;
+        let key = VerifyingKey::from_bytes(&voter.verification_key).ok()?;
+        key.verify_strict(message, &Signature::from_bytes(&vote.signature)).ok()?;
+        Some(position)
+    }
+
+    pub(super) fn majority(&self) -> usize {
+        self.count / 2 + 1
     }
 }
 
@@ -253,6 +256,7 @@ pub struct Voter {
     hold_until_ms: u64,
     last: Option<LeaseRequest>,
     transition: Option<[u8; 32]>,
+    private_install: Option<(u64, MemberId, [u8; 32])>,
     suspended: bool,
     tenure: Arc<Mutex<LocalGrant>>,
     pub(super) predecessor: Option<[u8; 32]>,
@@ -278,6 +282,7 @@ impl Voter {
             hold_until_ms: 0,
             last: None,
             transition: None,
+            private_install: None,
             suspended: false,
             tenure: Arc::default(),
             predecessor: None,
@@ -315,7 +320,15 @@ impl Voter {
     }
 
     pub(super) fn may_retire_unarmed(&self, roster: &AuthorityRoster, now: u64) -> bool {
-        self.roster == Some(roster.fingerprint()) && self.observe(now)
+        self.may_retire_with_pin(roster.fingerprint(), now)
+    }
+
+    pub(super) fn may_retire_with_pin(&self, fingerprint: [u8; 32], now: u64) -> bool {
+        self.roster == Some(fingerprint) && self.observe(now)
+    }
+
+    pub(super) fn may_approve_private(&self, next: &AuthorityRoster, now: u64) -> bool {
+        self.belongs(next) && self.hold_until_ms <= now && self.observe(now)
     }
 
     fn belongs(&self, roster: &AuthorityRoster) -> bool {
@@ -363,6 +376,7 @@ impl Voter {
             || self.roster != Some(roster.hash)
             || self.transition.is_some()
             || !request.matches(roster)
+            || !self.permits_candidate(request.term, request.coordinator)
         {
             return None;
         }
@@ -432,6 +446,45 @@ impl Voter {
         Some(self.sign(&bytes))
     }
 
+    /// The receipt, exact room/term and private certificate are validated by
+    /// MigrationState before this mutation. No pre-retirement ballot can reset
+    /// a voter's lease, old certificate or pending transition.
+    pub(super) fn has_private_install(&self, term: u64, reference: [u8; 32]) -> bool {
+        self.private_install.is_some_and(|(installed, _, digest)| (installed, digest) == (term, reference))
+    }
+
+    // Before the first takeover vote, last need not identify the new chair.
+    // Bind both local proposals and received requests to the signed choice.
+    fn permits_candidate(&self, term: u64, candidate: MemberId) -> bool {
+        self.private_install.is_none_or(|(installed, chosen, _)| {
+            term > installed || (term == installed && candidate == chosen)
+        })
+    }
+
+    pub(super) fn install_retired_private(
+        &mut self, previous: &AuthorityRoster, next: &AuthorityRoster,
+        (term, candidate, reference): (u64, MemberId, [u8; 32]), now: u64,
+    ) -> bool {
+        if !self.advance_clock(now) || !self.belongs(next) || !self.belongs(previous) || next.find(candidate).is_none() {
+            return false;
+        }
+        if let Some((installed_term, chosen, installed_reference)) = self.private_install {
+            if term <= installed_term {
+                return term == installed_term && candidate == chosen && reference == installed_reference
+                    && self.roster == Some(next.hash) && self.predecessor == Some(previous.hash);
+            }
+        }
+        if self.hold_until_ms > now || self.last.is_some_and(|last| last.term >= term) {
+            return false;
+        }
+        self.reset_grant();
+        self.predecessor = Some(previous.hash);
+        self.roster = Some(next.hash);
+        self.transition = None;
+        self.private_install = Some((term, candidate, reference));
+        true
+    }
+
     pub fn install_transition(&mut self, transition: JointRoster<'_>) -> bool {
         if self.suspended
             || !self.belongs(transition.next)
@@ -469,7 +522,8 @@ impl LeaseAttempt {
         now_ms: u64,
         entropy: &mut impl Entropy,
     ) -> Option<Self> {
-        if candidate.suspended || candidate.roster != Some(roster.hash)
+        if candidate.suspended || !candidate.permits_candidate(term, candidate.member)
+            || candidate.roster != Some(roster.hash)
             || candidate.transition.is_some() || !candidate.observe(now_ms)
             || candidate.last.is_some_and(|last| {
                 term < last.term || (term == last.term &&
@@ -647,6 +701,11 @@ impl<'a> RosterTransition<'a> {
         Sha256::digest(self.bytes()).into()
     }
 
+    pub(super) fn authenticates(&self, ballot: &Ballot, next: bool) -> bool {
+        let roster = if next { self.next } else { self.old };
+        roster.ballot_slot(&self.bytes(), ballot).is_some()
+    }
+
     pub fn commit(&self, old: &[Ballot], next: &[Ballot]) -> Option<JointRoster<'a>> {
         let bytes = self.bytes();
         if !self.old.has_quorum(&bytes, old) || !self.next.has_quorum(&bytes, next) {
@@ -681,6 +740,26 @@ mod tests {
 
     fn voter(number: u8) -> Voter {
         Voter::new([1; 16], [number; 16], &mut random(number + 10)).unwrap()
+    }
+
+    #[test]
+    fn private_term_rejects_an_alternate_before_the_first_lease_vote() {
+        let (mut chosen, mut other) = (voter(2), voter(3));
+        let keys = [chosen.identity(), other.identity()];
+        let old = AuthorityRoster::new([1; 16], 1, &keys).unwrap();
+        let next = AuthorityRoster::new([1; 16], 2, &keys).unwrap();
+        let pin = (2, chosen.identity().member, [7; 32]);
+        assert!(chosen.install_retired_private(&old, &next, pin, 1));
+        assert!(other.register(&next));
+        let alternate = LeaseAttempt::begin(&next, &other, 2, 1, 1, &mut random(5)).unwrap();
+        assert!(chosen.vote(&next, alternate.request(), 2).is_none());
+        assert!(other.install_retired_private(&old, &next, pin, 2));
+        assert!(LeaseAttempt::begin(&next, &other, 2, 1, 3, &mut random(6)).is_none());
+        assert!(other.vote(&next, alternate.request(), 3).is_none());
+        let valid = LeaseAttempt::begin(&next, &chosen, 2, 1, 4, &mut random(7)).unwrap();
+        let votes = [chosen.vote(&next, valid.request(), 5).unwrap(),
+                     other.vote(&next, valid.request(), 5).unwrap()];
+        assert!(valid.finish(&next, &votes, 6).is_some());
     }
 
     #[test]

@@ -164,7 +164,7 @@ pub(super) fn outbound_room_shape(bytes: &[u8]) -> bool {
     edp2_shape(bytes)
         || matches!(bytes, [b'E', b'D', b'P', b'3', 6, 1..=7, ..]
             if bytes.len() == EDEN_V3_PACKET_LEN)
-        || matches!(bytes, [b'E', b'D', b'M', b'C', 6, 1 | 2, 0, 3, ..]
+        || matches!(bytes, [b'E', b'D', b'M', b'C', 6, 1 | 2, 0, 3 | 7, ..]
             if bytes.len() == 99)
 }
 
@@ -190,6 +190,21 @@ pub(super) fn room_packet_shape(bytes: &[u8]) -> bool {
 pub(super) fn discovery_shape(bytes: &[u8]) -> bool {
     edp2_shape(bytes)
         || (bytes.starts_with(b"EDP3") && outbound_room_shape(bytes) && matches!(bytes[5], 1 | 7))
+}
+
+#[cfg(test)]
+#[test]
+fn current_admission_control_accepts_both_policies_without_broadcast() {
+    let mut data = [0u8; 99];
+    data[..5].copy_from_slice(b"EDMC\x06");
+    data[5] = 1;
+    for capabilities in [3, 7] {
+        data[7] = capabilities;
+        assert!(outbound_room_shape(&data) && room_packet_shape(&data));
+        assert!(!discovery_shape(&data));
+    }
+    data[7] = 11;
+    assert!(!room_packet_shape(&data));
 }
 
 #[cfg(test)]

@@ -172,6 +172,11 @@ typedef struct eden_room_m1_completed_work eden_room_m1_completed_work;
 
 uint32_t eden_room_m1_open_host(const eden_room_m1_host_config*, const eden_dht_endpoint*,
     uint32_t, uint64_t utc_seconds, uint64_t now_ms, eden_room_v3_handle**);
+/* Immutable room policy. The legacy factory selects STRICT. */
+#define EDEN_ROOM_TRANSFER_STRICT 0u
+#define EDEN_ROOM_TRANSFER_PRIVATE_VOLUNTARY 1u
+uint32_t eden_room_m3b_open_host(const eden_room_m1_host_config*, const eden_dht_endpoint*,
+    uint32_t, uint64_t utc_seconds, uint64_t now_ms, uint32_t transfer_policy, eden_room_v3_handle**);
 /* Queue protocol ingress before applying transport tuple gating. Packets in
    the caller buffer are borrowed only for the call. Forward only NOT_MINE
    datagrams to transport after an independent exact route check. */
@@ -333,6 +338,8 @@ uint32_t eden_room_m2_open_packet(eden_room_m2_pair*, const eden_dht_endpoint* d
 #define EDEN_ROOM_M3B_PLANNED_READY 12
 #define EDEN_ROOM_M3B_PLANNED_INSTALLED 13
 #define EDEN_ROOM_M3B_PLANNED_RETIRE 14
+#define EDEN_ROOM_M3B_PRIVATE_TRANSFER_VOTE 16
+#define EDEN_ROOM_M3B_PRIVATE_TRANSFER_CERTIFICATE 17
 uint32_t eden_room_m3_authority_encode(uint8_t kind, const uint8_t* body, size_t body_len,
                                      uint8_t output[512], size_t* written);
 uint8_t eden_room_m3_authority_kind(const uint8_t* frame, size_t len);
@@ -366,6 +373,42 @@ uint32_t eden_room_m3_seal_voter_key(eden_room_m2_control*, const eden_room_m3_v
     uint8_t out[EDEN_ROOM_M3_VOTER_KEY_LEN]);
 uint32_t eden_room_m3_open_voter_key(eden_room_m2_control*,
     const uint8_t frame[EDEN_ROOM_M3_VOTER_KEY_LEN], eden_room_m3_voter_info*);
+/* Proactive certification uses the existing reliable migration channel.
+   Keep one member state per admitted control. Use disjoint input/work storage.
+   submit copies the frame before returning success and must not re-enter.
+   The caller retries on spare capacity, and both control cursors remain ordered.
+   current returns an owned roster freed with eden_room_m3_roster_stop.
+   depart releases the seat even when it produces no token. Retain only the
+   original control for a returned token, then free both within five seconds. */
+typedef struct eden_room_m3b_cert_member eden_room_m3b_cert_member;
+typedef struct eden_room_m3b_cert_departure eden_room_m3b_cert_departure;
+typedef struct eden_room_m3b_cert_buffers {
+    uint8_t wire[544];
+    uint8_t plain[512];
+    uint8_t scratch[512];
+} eden_room_m3b_cert_buffers;
+typedef uint32_t (*eden_room_m3b_cert_submit)(void*, const uint8_t*, size_t);
+/* Before admitting anyone, read the creator room scope for the singleton
+   voter and generation-one roster. No room secret or network endpoint. */
+uint32_t eden_room_m3b_certify_genesis_room(eden_room_v3_handle*, uint8_t out[16]);
+uint32_t eden_room_m3b_certify_enable(eden_room_v3_handle*, eden_room_m3_voter*, const eden_room_m3_roster*);
+uint32_t eden_room_m3b_certify_poll(eden_room_v3_handle*, eden_room_m3_voter*, uint64_t now_ms);
+uint32_t eden_room_m3b_certify_current(const eden_room_v3_handle*, eden_room_m3_roster**);
+uint32_t eden_room_m3b_certify_depart(eden_room_v3_handle*, const eden_room_m2_control*, uint64_t seat,
+    uint64_t now_ms, eden_room_m3b_cert_departure**);
+void eden_room_m3b_certify_depart_stop(eden_room_m3b_cert_departure*);
+uint32_t eden_room_m3b_certify_host_send(eden_room_v3_handle*, eden_room_m2_control*,
+    eden_room_m3b_cert_departure*, uint64_t now_ms, eden_room_m3b_cert_buffers*,
+    eden_room_m3b_cert_submit, void*);
+uint32_t eden_room_m3b_certify_host_receive(eden_room_v3_handle*, eden_room_m2_control*,
+    const eden_room_m3b_cert_departure*, uint64_t now_ms, const uint8_t*, size_t, eden_room_m3b_cert_buffers*);
+eden_room_m3b_cert_member* eden_room_m3b_certify_member_open(void);
+void eden_room_m3b_certify_member_stop(eden_room_m3b_cert_member*);
+uint32_t eden_room_m3b_certify_member_send(eden_room_m2_control*, eden_room_m3b_cert_member*,
+    eden_room_m3b_cert_buffers*, eden_room_m3b_cert_submit, void*);
+uint32_t eden_room_m3b_certify_member_receive(eden_room_m2_control*, eden_room_m3b_cert_member*,
+    eden_room_m3_voter*, uint32_t leaving, uint64_t now_ms, const uint8_t*, size_t, eden_room_m3b_cert_buffers*);
+
 uint32_t eden_room_m3_roster_open(const uint8_t room[16], uint64_t generation,
     const eden_room_m3_voter_info*, size_t count, eden_room_m3_roster**);
 void eden_room_m3_roster_stop(eden_room_m3_roster*);
@@ -582,6 +625,33 @@ uint32_t eden_room_m3b_collection_start(const uint8_t collection[EDEN_ROOM_M3B_C
 uint32_t eden_room_m3b_collection_accept(eden_room_m3b_reports*, eden_room_m2_control*,
     const uint8_t* frame, size_t len);
 void eden_room_m3b_collection_stop(eden_room_m3b_reports*);
+/* New attempts are strict unless the private-at-creation policy is set and
+   a certified majority is unavailable. Freeze returns the collection nonce.
+   The returned predecessor roster is owned and freed by m3_roster_stop. */
+uint32_t eden_room_m3b_private_freeze(eden_room_v3_handle*, const eden_room_m3_voter*,
+    uint64_t now_ms, uint8_t nonce[16]);
+uint32_t eden_room_m3b_certified_predecessor(eden_room_v3_handle*, eden_room_m3_roster**);
+uint32_t eden_room_m3b_open_snapshot_at(eden_room_m2_control*,
+    const uint8_t frame[EDEN_ROOM_M3_SNAPSHOT_LEN], uint64_t now_ms, eden_room_m3_snapshot**);
+uint32_t eden_room_m3b_snapshot_is_private(const eden_room_m3_snapshot*);
+uint32_t eden_room_m3b_private_reference(const uint8_t prepare[144], uint8_t out[32]);
+uint32_t eden_room_m3b_private_vote(const eden_room_m3_snapshot*, const eden_room_m3_voter*,
+    const eden_room_m3b_plan*, const uint8_t prepare[144], uint64_t now_ms,
+    uint8_t out[EDEN_ROOM_M3_BALLOT_LEN]);
+uint32_t eden_room_m3b_private_vote_staying(eden_room_v3_handle*, const eden_room_m3_voter*,
+    const eden_room_m3b_plan*, uint64_t now_ms, uint8_t out[EDEN_ROOM_M3_BALLOT_LEN]);
+/* former is required for Stay and null for Leave. Carry the validated
+   successor ballots along the authenticated old control before adoption. */
+uint32_t eden_room_m3b_private_retire(eden_room_v3_handle*, const eden_room_m3_voter*,
+    const eden_room_m3b_plan*, const eden_room_m3b_installed*, const eden_room_m3b_shadow* former,
+    const uint8_t (*ballots)[EDEN_ROOM_M3_BALLOT_LEN], size_t count, uint64_t now_ms,
+    uint8_t retired[144]);
+uint32_t eden_room_m3b_private_install(const eden_room_m3_snapshot*, eden_room_m3_voter*,
+    const eden_room_m3b_plan*, const uint8_t prepare[144], const uint8_t retired[144],
+    const uint8_t (*ballots)[EDEN_ROOM_M3_BALLOT_LEN], size_t count, uint64_t now_ms);
+uint32_t eden_room_m3b_private_install_former(eden_room_v3_handle*, eden_room_m3_voter*,
+    const eden_room_m3b_plan*, const eden_room_m3b_shadow*, uint64_t now_ms);
+
 uint32_t eden_room_m3b_freeze_collection(eden_room_v3_handle*, const uint8_t nonce[16], uint64_t now_ms);
 /* Cancel by nonce before manifest_seal succeeds. Afterwards use cancel with the sealed manifest digest. */
 uint32_t eden_room_m3b_cancel_collection(eden_room_v3_handle*, const uint8_t nonce[16]);

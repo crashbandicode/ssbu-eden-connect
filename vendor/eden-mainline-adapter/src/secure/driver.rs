@@ -277,7 +277,13 @@ impl HostDerivation {
 
 /// Owns one invitation and its DHT generations on the bound socket.
 /// The calling worker owns clocks, entropy, rate-limited ticks and transport handoff.
-const PLANNED_TRANSFER_MS: u64 = 20_000;
+pub(super) const PLANNED_TRANSFER_MS: u64 = 20_000;
+
+struct PrivateFreeze {
+    prior: [u8; 32],
+    live: [u8; 32],
+    manifest_sealed: bool,
+}
 
 struct FrozenAdmission {
     manifest: [u8; 32],
@@ -286,11 +292,13 @@ struct FrozenAdmission {
     snapshot: Option<Box<super::migration::MigrationState>>,
     proof_life: std::sync::Arc<()>,
     prepared: Option<super::planned_handover::Preparation>,
+    private: Option<PrivateFreeze>,
 }
 
 struct StandbyAdmission {
     manifest: [u8; 32],
     snapshot: std::sync::Weak<()>,
+    private_deadline: Option<u64>,
     routes: [Option<StandbyRoute>; 7],
 }
 
@@ -306,6 +314,7 @@ struct RetiredAdmission {
     until: u64,
     former_chair: Option<std::sync::Arc<()>>,
     survivors: [u8; 32],
+    private_install: Option<([u8; 32], [u8; 32])>,
 }
 
 enum PlannedAdmission {
@@ -314,6 +323,9 @@ enum PlannedAdmission {
     Retired(Box<RetiredAdmission>),
     Standby(Box<StandbyAdmission>),
 }
+
+#[path = "driver/certification.rs"]
+mod certification;
 
 pub struct SecureRendezvous {
     dht: Rendezvous,
@@ -331,6 +343,7 @@ pub struct SecureRendezvous {
     admission_revision: u64,
     authority_lease: Option<Box<super::authority::Lease>>,
     authority_retired: bool,
+    certification: Option<Box<super::certification::Certification>>,
     planned_admission: PlannedAdmission,
     waiting_eligible: bool,
     reopen_on_waiting_edge: bool,
@@ -412,8 +425,20 @@ impl SecureRendezvous {
         now_ms: u64,
         entropy: &mut impl Entropy,
     ) -> io::Result<Box<Self>> {
-        Self::open(dht, (Side::Host, Some(capacity)), Some(code), lan, utc_seconds,
-            WorkerClock::new(now_ms), entropy)
+        Self::new_host_with_policy(dht, (capacity, super::TransferPolicy::Strict),
+            code, lan, utc_seconds, now_ms, entropy)
+    }
+
+    /// Choose the room's immutable planned-transfer policy at creation.
+    #[inline(never)]
+    pub fn new_host_with_policy(
+        dht: Rendezvous, (capacity, policy): (u8, super::TransferPolicy), code: RoomCode,
+        lan: Option<LanConfig>, utc_seconds: u64, now_ms: u64, entropy: &mut impl Entropy,
+    ) -> io::Result<Box<Self>> {
+        let mut room = Self::open(dht, (Side::Host, Some(capacity)), Some(code), lan, utc_seconds,
+            WorkerClock::new(now_ms), entropy)?;
+        room.host.as_mut().expect("persistent host").set_transfer_policy(policy);
+        Ok(room)
     }
 
     /// Build the successor away from gameplay service. The caller must lend
@@ -429,10 +454,12 @@ impl SecureRendezvous {
     ) -> io::Result<super::migration::RestoredHost> {
         let (now_mono, utc_ms) = clocks;
         let super::migration::Successor {
-            room, coordinator, capacity, roster_generation, members, lease, invite,
-            sampled_utc_ms, sampled_monotonic_ms, current_snapshot, planned,
+            room, coordinator, capacity, roster_generation, members, lease, invite, transfer_policy,
+            sampled_utc_ms, sampled_monotonic_ms, current_snapshot, planned, private_deadline,
         } = next;
-        if current_snapshot.strong_count() == 0 { return Err(io::ErrorKind::InvalidData.into()); }
+        if current_snapshot.strong_count() == 0 || private_deadline.is_some_and(|end| now_mono >= end) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let elapsed = now_mono.checked_sub(sampled_monotonic_ms)
             .ok_or(io::ErrorKind::InvalidInput)?;
         let utc_ms = if sampled_utc_ms == 0 || utc_ms == 0 { 0 }
@@ -466,6 +493,7 @@ impl SecureRendezvous {
             WorkerClock::new(now_mono), entropy)?;
         let host = next.host.as_mut().expect("persistent successor");
         host.restore(room, coordinator, roster_generation, now_mono, expires);
+        host.set_transfer_policy(transfer_policy);
         let mut seats = [const { None }; 7];
         for (slot, mut member) in seats.iter_mut().zip(members.into_iter().flatten()) {
             if !member.live() {
@@ -522,7 +550,7 @@ impl SecureRendezvous {
                 *slot = Some(StandbyRoute { seat: seat.seat, member, route });
             }
             next.planned_admission = PlannedAdmission::Standby(Box::new(StandbyAdmission {
-                manifest, snapshot: current_snapshot, routes,
+                manifest, snapshot: current_snapshot, routes, private_deadline,
             }));
             next.waiting_eligible = false;
             next.dht.0.set_publication_enabled(false);
@@ -621,9 +649,14 @@ impl SecureRendezvous {
         let mut snapshot = super::migration::MigrationState::new(
             (room, term, roster.generation()), occupancy.capacity, invite, members,
         )?;
+        snapshot.set_transfer_policy(host.transfer_policy());
         if planned_only {
             let PlannedAdmission::Frozen(frozen) = &self.planned_admission else { return None; };
             snapshot.restrict_to_planned();
+            if frozen.private.is_some() {
+                snapshot.mark_private_transfer();
+                snapshot.bind_private_window(now_ms, frozen.until);
+            }
             snapshot.bind_planned_attempt(frozen.attempt);
             snapshot.planned_chair = Some(roster.coordinator());
             snapshot.bind_cohort(host.unarmed_cohort()?.0, std::sync::Arc::downgrade(&frozen.proof_life));
@@ -686,6 +719,7 @@ impl SecureRendezvous {
             admission_revision: 1,
             authority_lease: None,
             authority_retired: false,
+            certification: None,
             planned_admission: PlannedAdmission::Serving,
             waiting_eligible: true,
             reopen_on_waiting_edge: false,
@@ -879,7 +913,9 @@ impl SecureRendezvous {
     /// Enable authority fencing for a persistent room or install a renewal.
     /// An expired room remains paused until its existing resume path succeeds.
     pub fn install_authority(&mut self, mut lease: super::authority::Lease, now_ms: u64) -> bool {
-        if self.authority_retired || matches!(self.planned_admission, PlannedAdmission::Standby(_)) {
+        if self.authority_retired || matches!(self.planned_admission, PlannedAdmission::Standby(_))
+            || matches!(&self.planned_admission, PlannedAdmission::Frozen(frozen) if frozen.private.is_some())
+        {
             return false;
         }
         let Some(host) = self.host.as_mut().filter(|host| host.persistent()) else { return false; };
@@ -901,6 +937,9 @@ impl SecureRendezvous {
 
     /// Call when the worker cannot prove continuity of its monotonic clock.
     pub fn suspend_authority(&mut self, now_ms: u64) {
+        if self.host.as_ref().is_some_and(|host| host.transfer_policy() == super::TransferPolicy::PrivateVoluntary) {
+            self.set_waiting_eligible(false, now_ms);
+        }
         if let Some(lease) = &mut self.authority_lease {
             lease.invalidate();
             self.pause_admission(now_ms);
@@ -947,9 +986,58 @@ impl SecureRendezvous {
         self.revoke_waiting(now, revision);
         self.planned_admission = PlannedAdmission::Frozen(Box::new(FrozenAdmission {
             manifest, attempt: manifest, until, snapshot: None,
-            proof_life: std::sync::Arc::new(()), prepared: None,
+            proof_life: std::sync::Arc::new(()), prepared: None, private: None,
         }));
         true
+    }
+
+    /// Freeze a single exceptional attempt. The adapter determines which
+    /// matching certified voters are still reachable through live membership
+    /// and eligible graceful departure. The caller cannot supply that count.
+    pub fn freeze_private_transfer(
+        &mut self, chair: &super::authority::Voter, now: u64, entropy: &mut impl Entropy,
+    ) -> Option<[u8; 16]> {
+        use sha2::{Digest, Sha256};
+
+        let now = self.sample().max(now);
+        let host = self.host.as_ref()?;
+        if host.transfer_policy() != super::TransferPolicy::PrivateVoluntary
+            || !self.certification_allowed()
+        {
+            return None;
+        }
+        let live = host.certification_roster(chair)?;
+        let prior = self.certification.as_ref()?.unavailable_predecessor(&live, now)?;
+        if !chair.may_retire_unarmed(prior, now) {
+            return None;
+        }
+        let private = PrivateFreeze { prior: prior.fingerprint(), live: live.fingerprint(), manifest_sealed: false };
+        let mut randomness = [0; 16];
+        entropy.fill(&mut randomness).ok()?;
+        let digest = Sha256::new().chain_update(b"multi/v6/private-freeze")
+            .chain_update(randomness).chain_update(host.room_id())
+            .chain_update(host.coordinator_generation().to_be_bytes())
+            .chain_update(self.admission_revision.to_be_bytes()).finalize();
+        let nonce = digest[..16].try_into().ok()?;
+        let anchor = super::planned_handover::Manifest::freeze_anchor(nonce);
+        if !self.freeze_planned(anchor, now) {
+            return None;
+        }
+        let PlannedAdmission::Frozen(frozen) = &mut self.planned_admission else { unreachable!() };
+        frozen.private = Some(private);
+        Some(nonce)
+    }
+
+    fn invalidate_private_attempt(&mut self) {
+        if let Some(lease) = self.authority_lease.as_mut().filter(|_| {
+            matches!(&self.planned_admission, PlannedAdmission::Standby(standby)
+                if standby.private_deadline.is_some())
+        }) {
+            lease.invalidate();
+        }
+        if matches!(&self.planned_admission, PlannedAdmission::Frozen(frozen) if frozen.private.is_some()) {
+            self.planned_admission = PlannedAdmission::Serving;
+        }
     }
 
     // Keep the worker's workspace on short scene edges. Explicit pause
@@ -1004,7 +1092,7 @@ impl SecureRendezvous {
     }
 
     fn may_sign_planned(
-        host: &Host, lease: Option<&super::authority::Lease>,
+        host: &Host, lease: Option<&super::authority::Lease>, private: Option<&PrivateFreeze>,
         snapshot: &super::migration::MigrationState, voter: &super::authority::Voter,
         plan: &super::planned_handover::PlannedHandover<'_>, now: u64,
     ) -> bool {
@@ -1018,8 +1106,13 @@ impl SecureRendezvous {
                 Some(lease) => !snapshot.planned_only()
                     && lease.owned_by(voter) && lease.valid_for(room, now) && lease.cohort() == cohort,
                 None => snapshot.planned_only()
-                    && voter.may_retire_unarmed(plan.predecessor, now)
-                    && host.unarmed_cohort() == Some((cohort, chair.verification_key)),
+                    && host.unarmed_cohort() == Some((cohort, chair.verification_key))
+                    && match private {
+                        Some(private) => snapshot.private_transfer() && private.manifest_sealed
+                            && cohort == private.live && voter.may_retire_with_pin(private.prior, now)
+                            && host.transfer_policy() == super::TransferPolicy::PrivateVoluntary,
+                        None => !snapshot.private_transfer() && voter.may_retire_unarmed(plan.predecessor, now),
+                    },
             }
     }
 
@@ -1033,7 +1126,7 @@ impl SecureRendezvous {
         let snapshot = frozen.snapshot.as_ref()?;
         if frozen.manifest != plan.manifest || now >= frozen.until
             || !Self::may_sign_planned(self.host.as_ref()?, self.authority_lease.as_deref(),
-                snapshot, voter, plan, now)
+                frozen.private.as_ref(), snapshot, voter, plan, now)
         {
             return None;
         }
@@ -1061,7 +1154,15 @@ impl SecureRendezvous {
         {
             return None;
         }
+        if let Some(private) = &frozen.private {
+            if private.prior != cohorts[0].fingerprint() || private.live != cohorts[1].fingerprint() {
+                return None;
+            }
+        }
         let manifest = Manifest::build(snapshot, cohorts, roster, graph, turn, nonce)?;
+        if let Some(private) = &mut frozen.private {
+            private.manifest_sealed = true;
+        }
         frozen.manifest = manifest.digest();
         Some(manifest)
     }
@@ -1101,7 +1202,7 @@ impl SecureRendezvous {
         &mut self, plan: &super::planned_handover::PlannedHandover<'_>,
         voter: &super::authority::Voter, now: u64, installed: &super::shadow_control::InstalledSurvivors,
     ) -> Option<&super::planned_handover::Retirement> {
-        self.commit_planned_retirement(plan, voter, now, Some((installed, None)))
+        self.commit_planned_retirement(plan, voter, now, Some((installed, None)), None)
     }
 
     /// As above, with the old coordinator's own authenticated installation
@@ -1111,7 +1212,7 @@ impl SecureRendezvous {
         voter: &super::authority::Voter, now: u64,
         installed: &super::shadow_control::InstalledSurvivors, former: &super::shadow_control::ShadowControl,
     ) -> Option<&super::planned_handover::Retirement> {
-        self.commit_planned_retirement(plan, voter, now, Some((installed, Some(former))))
+        self.commit_planned_retirement(plan, voter, now, Some((installed, Some(former))), None)
     }
 
     /// Retry only. Initial signing always requires retire_planned_ready,
@@ -1120,13 +1221,48 @@ impl SecureRendezvous {
         &mut self, plan: &super::planned_handover::PlannedHandover<'_>,
         voter: &super::authority::Voter, now: u64,
     ) -> Option<&super::planned_handover::Retirement> {
-        self.commit_planned_retirement(plan, voter, now, None)
+        self.commit_planned_retirement(plan, voter, now, None, None)
+    }
+
+    /// Vote on the current private attempt when the incumbent is staying as
+    /// a member. This vote neither retires the worker nor grants authority.
+    pub fn vote_private_staying(
+        &mut self, voter: &super::authority::Voter,
+        plan: &super::planned_handover::PlannedHandover<'_>, now: u64,
+    ) -> Option<super::authority::Ballot> {
+        let now = self.sample().max(now);
+        let PlannedAdmission::Frozen(frozen) = &self.planned_admission else { return None; };
+        let snapshot = frozen.snapshot.as_ref()?;
+        let prepared = frozen.prepared.as_ref()?;
+        if now >= frozen.until || frozen.manifest != plan.manifest
+            || plan.disposition(voter.identity().member)? != super::planned_handover::Disposition::Stay
+            || !voter.may_approve_private(plan.survivors, now)
+            || !Self::may_sign_planned(self.host.as_ref()?, self.authority_lease.as_deref(),
+                frozen.private.as_ref(), snapshot, voter, plan, now)
+            || !snapshot.private_transfer()
+        {
+            return None;
+        }
+        Some(super::planned_handover::PrivateApproval::sign(prepared, voter))
+    }
+
+    /// Same retirement fence as an ordinary planned transfer, with a strict
+    /// successor majority in place of the unavailable predecessor quorum.
+    pub fn retire_private_transfer(
+        &mut self, plan: &super::planned_handover::PlannedHandover<'_>,
+        voter: &super::authority::Voter, now: u64,
+        installed: &super::shadow_control::InstalledSurvivors,
+        former: Option<&super::shadow_control::ShadowControl>,
+        votes: &[super::authority::Ballot],
+    ) -> Option<&super::planned_handover::Retirement> {
+        self.commit_planned_retirement(plan, voter, now, Some((installed, former)), Some(votes))
     }
 
     fn commit_planned_retirement(
         &mut self, plan: &super::planned_handover::PlannedHandover<'_>,
         voter: &super::authority::Voter, now: u64,
         installed: Option<(&super::shadow_control::InstalledSurvivors, Option<&super::shadow_control::ShadowControl>)>,
+        private_votes: Option<&[super::authority::Ballot]>,
     ) -> Option<&super::planned_handover::Retirement> {
         let now = self.sample().max(now);
         if self.retired_control_until().is_some_and(|until| now >= until) {
@@ -1136,6 +1272,14 @@ impl SecureRendezvous {
             let PlannedAdmission::Frozen(frozen) = &self.planned_admission else { return None; };
             let snapshot = frozen.snapshot.as_ref()?;
             let prepared = frozen.prepared.as_ref()?;
+            let private_install = match private_votes {
+                Some(votes) if snapshot.private_transfer() => {
+                    let approval = super::planned_handover::PrivateApproval::check(prepared, plan.survivors, votes)?;
+                    Some((plan.predecessor.fingerprint(), approval.digest()))
+                }
+                None if !snapshot.private_transfer() => None,
+                _ => return None,
+            };
             let chair = voter.identity().member;
             let staying = plan.disposition(chair)? == super::planned_handover::Disposition::Stay;
             if !installed.is_some_and(|(installed, former)| {
@@ -1151,7 +1295,7 @@ impl SecureRendezvous {
             }
             if frozen.manifest != plan.manifest || now >= frozen.until
                 || !Self::may_sign_planned(self.host.as_ref()?, self.authority_lease.as_deref(),
-                    snapshot, voter, plan, now)
+                    frozen.private.as_ref(), snapshot, voter, plan, now)
             {
                 return None;
             }
@@ -1169,7 +1313,7 @@ impl SecureRendezvous {
             self.retire();
             self.planned_admission = PlannedAdmission::Retired(Box::new(RetiredAdmission {
                 manifest: plan.manifest, receipt: super::planned_handover::Retirement::sign(body, voter),
-                until, former_chair, survivors: plan.survivors.fingerprint(),
+                until, former_chair, survivors: plan.survivors.fingerprint(), private_install,
             }));
         }
         match &self.planned_admission {
@@ -1219,6 +1363,29 @@ impl SecureRendezvous {
         now < retired.until && retired.former_chair.is_some() && pairs.accept_local_retirement(&retired.receipt)
     }
 
+    /// The old chair can vote in the replacement term only after it has
+    /// retired and locked the exact installed standby route.
+    pub fn install_private_former_chair(
+        &mut self, voter: &mut super::authority::Voter,
+        plan: &super::planned_handover::PlannedHandover<'_>, now: u64,
+        staged: &super::shadow_control::ShadowControl,
+    ) -> bool {
+        let now = self.sample().max(now);
+        let PlannedAdmission::Retired(retired) = &self.planned_admission else { return false; };
+        let (Some(life), Some((previous, reference))) = (&retired.former_chair, retired.private_install)
+        else { return false; };
+        if now >= retired.until || plan.manifest != retired.manifest
+            || plan.predecessor.fingerprint() != previous || plan.survivors.fingerprint() != retired.survivors
+            || plan.candidate != retired.receipt.as_bytes()[64..80]
+            || staged.transfer != retired.receipt.as_bytes()[32..64] || !staged.belongs_to(life)
+            || !staged.installed_former_chair(voter.identity().member)
+        {
+            return false;
+        }
+        voter.install_retired_private(plan.predecessor, plan.survivors,
+            (staged.control.grant().coordinator_generation, plan.candidate, reference), now)
+    }
+
     /// Consume the old coordinator's one remaining follower attach. The old
     /// authority has already been fenced. Retry of Retire remains independent.
     pub fn follow_former_chair(
@@ -1239,6 +1406,7 @@ impl SecureRendezvous {
             || !staged.installed_former_chair(voter.identity().member)
             || grant.coordinator_generation != request.term || request.coordinator != plan.candidate
             || voter.predecessor != Some(plan.predecessor.fingerprint())
+            || retired.private_install.is_some_and(|(_, reference)| !voter.has_private_install(request.term, reference))
         {
             return None;
         }
@@ -1260,6 +1428,7 @@ impl SecureRendezvous {
         let Some(lease) = &self.authority_lease else { return false; };
         let phase = host.tick(now);
         if standby.manifest != manifest || standby.snapshot.strong_count() == 0
+            || standby.private_deadline.is_some_and(|end| now >= end)
             || phase == Availability::Closed
             || !host.coordinator_member().zip(host.roster_generation())
                 .is_some_and(|(member, generation)| lease.bound_to(member, generation))
@@ -1292,6 +1461,11 @@ impl SecureRendezvous {
             || self.authority_retired
         {
             return false;
+        }
+        // A freeze or standby has already cleared the permit. An explicit
+        // scene exit still has to cancel that attempt before the next dispatch.
+        if !eligible {
+            self.invalidate_private_attempt();
         }
         if self.waiting_eligible != eligible {
             if eligible {
@@ -1350,6 +1524,7 @@ impl SecureRendezvous {
     /// Call once per exit from the waiting scene, even if a previous
     /// resume is still allocating. Each exit invalidates that result.
     pub fn pause_admission(&mut self, now: u64) -> Option<u64> {
+        self.invalidate_private_attempt();
         let host = self.host.as_mut().filter(|host| host.persistent())?;
         self.admission_revision = self.admission_revision.checked_add(1)?;
         if !self.paused || self.reopening {
@@ -1478,13 +1653,20 @@ impl SecureRendezvous {
     }
 
     pub fn attached(&mut self, seat: super::SeatId, now: u64) -> bool {
-        self.admission_dispatch_allowed(now) && !self.paused
-            && self.host.as_mut().is_some_and(|host| host.commit_seat(seat, now))
+        let attached = self.admission_dispatch_allowed(now) && !self.paused
+            && self.host.as_mut().is_some_and(|host| host.commit_seat(seat, now));
+        if attached {
+            self.certification_changed();
+        }
+        attached
     }
 
     pub fn release(&mut self, seat: super::SeatId) -> bool {
         let released = self.host.as_mut().is_some_and(|host| host.release_seat(seat));
         self.reopen_on_waiting_edge |= released;
+        if released {
+            self.certification_changed();
+        }
         released
     }
 
