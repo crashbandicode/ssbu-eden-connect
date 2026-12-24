@@ -34,9 +34,9 @@ use std::{
 };
 use crate::helper::{Helper, Poll, Runner};
 use crate::model::MEMBER_ID;
-use crate::p2p::pairs::{Announced, Chair, Handover, Hub, Inbox, Pairs, Path as LinkPath, Role, PAIR_FRAME};
+use crate::p2p::pairs::{Announced, Chair, Handover, Hub, Inbox, Installed, Pairs, Path as LinkPath, Prepared as SignedPrepare, Role, PAIR_FRAME};
 use crate::p2p::handover::{Notice, Showing, SHOWN_MS};
-use eden_mainline_adapter::secure::{authority::Lease, member_control::MemberControl, migration::{RestoredHost, Successor}};
+use eden_mainline_adapter::secure::{authority::{AuthorityRoster, Lease, Voter}, member_control::{MemberControl, Roster}, migration::{RestoredHost, Successor}, authority_control::{Message, PLANNED_PREPARE}, planned_handover::{Manifest, PlannedHandover, Preparation, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES}, reachability::{Collection, Reachability}, shadow_control::InstalledSurvivors};
 
 /// What the room transport lets through on this socket.
 pub(super) enum Gate {
@@ -251,7 +251,7 @@ impl crate::client::Links for GuestLinks {
         let utc_ms = self.utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
         match self.pairs.succession(now, utc_ms) {
             Some(Role::Guest { to, .. }) => { self.followed = Some(0); Some(Moved::Follows(to)) }
-            Some(Role::Host(successor, proof)) => Some(Moved::Took(Box::new(Taking { successor, proof, member: self.pairs.member() }))),
+            Some(Role::Host { successor, note: proof, manifest, chair }) => Some(Moved::Took(Box::new(Taking { successor, proof, member: self.pairs.member(), manifest, chair }))),
             None => self.pairs.lapsed(now).map(Moved::Lost),
         }
     }
@@ -287,6 +287,10 @@ pub(super) struct Taking {
     successor: Box<Successor>,
     proof: Box<[u8]>,
     member: [u8; MEMBER_ID],
+    /// The planned transfer the room is activated for, once.
+    manifest: [u8; 32],
+    /// This guest's vote, for the room's own hand-over later.
+    chair: Option<Box<crate::p2p::authority::Elector>>,
 }
 
 /// The adapter's view of the room socket. It holds the socket only while the DHT node lives.
@@ -413,14 +417,48 @@ struct Leaving<'a> {
     utc_ms: u64,
 }
 
+/// The signed Prepare (EDAE 11: the manifest, then the receipt) and the collector of its
+/// Installed reports, boxed in this frame.
+#[inline(never)]
+fn prepared(manifest: &Manifest, plan: &PlannedHandover<'_>, receipt: &[u8; RETIREMENT_BYTES], installed: InstalledSurvivors) -> Option<Box<SignedPrepare>> {
+    let mut body = vec![0; PREPARE_MESSAGE_BYTES];
+    manifest.encode(&Preparation::from_bytes(*receipt), &mut body)?;
+    let mut message = vec![0; crate::p2p::authority::MESSAGE_MAX];
+    let n = Message::encode(PLANNED_PREPARE, &body, &mut message)?;
+    message.truncate(n);
+    let mut transfer = [0; 32];
+    transfer.copy_from_slice(&receipt[32..64]);
+    Some(Box::new(SignedPrepare { manifest: plan.manifest, candidate: plan.candidate, transfer, message, installed: Box::new(installed) }))
+}
+
 impl Chair for Leaving<'_> {
-    fn lease(&mut self, lease: Lease, now: u64) -> bool { self.room.install_authority(lease, now) }
+    fn freeze(&mut self, manifest: [u8; 32], now: u64) -> bool { self.room.freeze_planned(manifest, now) }
+
+    fn cancel(&mut self, manifest: [u8; 32]) -> bool { self.room.cancel_planned(manifest) }
+
+    fn roster(&mut self, control: &mut MemberControl, cohort: &AuthorityRoster, voter: &Voter, now: u64, out: &mut [u8]) -> Option<usize> {
+        self.room.seal_planned_voter_roster(control, cohort, voter, now, out)
+    }
 
     fn state(&mut self, control: &mut MemberControl, now: u64, out: &mut [u8]) -> Option<usize> {
         self.room.seal_live_migration(control, self.utc_ms, now, out)
     }
 
-    fn retire(&mut self, term: u64, now: u64) -> bool { self.room.retire_coordinator(term, now) }
+    // Out of line: the manifest, the receipt and the collector are built here, never on
+    // the room worker's frame; only the box comes back.
+    #[inline(never)]
+    fn prepare(&mut self, collection: Collection, cohorts: [&AuthorityRoster; 3], roster: &Roster, graph: Reachability, voter: &Voter, now: u64) -> Option<Box<SignedPrepare>> {
+        let manifest = self.room.seal_frozen_manifest(collection, cohorts, roster, graph, 0)?;
+        let plan = manifest.plan(cohorts[1], cohorts[2])?;
+        let receipt = *self.room.prepare_planned(&plan, voter, now)?.as_bytes();
+        let installed = self.room.planned_survivors(&plan, voter, now)?;
+        prepared(&manifest, &plan, &receipt, installed)
+    }
+
+    fn retire(&mut self, plan: &PlannedHandover<'_>, voter: &Voter, now: u64, installed: &dyn Installed) -> Option<[u8; RETIREMENT_BYTES]> {
+        let installed = installed.as_any().downcast_ref::<InstalledSurvivors>()?;
+        self.room.retire_planned_ready(plan, voter, now, installed).map(|retired| *retired.as_bytes())
+    }
 }
 
 // The adapter's own routing calls, behind the seam the host tests fake.
@@ -615,7 +653,7 @@ impl Attempt {
     /// the adapter restores from them. An error leaves everything as it was.
     #[inline(never)]
     pub(super) fn taken(socket: Arc<BoundUdp>, visit: NonZeroU64, taking: Box<Taking>, own: Ipv4Addr) -> Result<Box<Self>, &'static str> {
-        let Taking { successor, proof, member } = *taking;
+        let Taking { successor, proof, member, manifest, chair } = *taking;
         let now = now_ms();
         if !normal_io() || !local_scene::MODE.permits(Some(visit)) { return Err("visit"); }
         let lan = lan_of(&socket);
@@ -626,15 +664,20 @@ impl Attempt {
         let mut fill = entropy;
         let RestoredHost { driver: mut room, seats } = SecureRendezvous::new_successor(dht, *successor, lan, (now, utc_ms), &mut fill).map_err(|_| "restore")?;
         let capacity = room.occupancy(now).and_then(|s| crate::model::RoomSeats::new(s.capacity)).ok_or("capacity")?;
-        let (mut hub, mut held) = (Hub::taken(member, proof, now), [None; MAX]);
+        let (mut hub, mut held) = (Hub::taken(member, proof, chair, now), [None; MAX]);
+        let mut installed = Vec::with_capacity(MAX);
         for (slot, seat) in held.iter_mut().zip(seats.into_iter().flatten()) {
             let (id, route) = (seat.seat, seat.route);
             hub.kept(id.get(), route.endpoint, route.member.virtual_ip, route.control).ok_or("seat")?;
+            installed.push(id);
             *slot = Some((id, route.endpoint));
         }
-        // Nobody new: the room's lease is this console's for a few seconds only, and the
-        // adapter admits by the code under no other.
-        let paused = Some(room.pause_admission(now).ok_or("pause")?);
+        // The planned transfer is activated once, unarmed, with exactly the returning seats
+        // installed: from here the room admits under no lease, and only after a fresh
+        // positive observation of this console's own waiting visit (the stage 1 permit).
+        if !room.activate_planned(manifest, &installed, now) { return Err("activate"); }
+        hub.activated();
+        let paused = None;
         ingress.clear();
         let mut showing = Showing::default();
         showing.set(Notice::Hosting, now);
@@ -748,8 +791,10 @@ impl Attempt {
     fn hand_over(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> bool {
         if !self.host || self.stopped || self.leaving.is_some() || self.hub.restored() { return false; }
         let now = now_ms();
+        let utc_ms = self.utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
         let Some(room) = self.room.as_mut() else { return false };
-        let began = self.hub.hand_over(room.roster_generation(), now, &mut |bytes| entropy(bytes).is_ok(), send);
+        let generation = room.roster_generation();
+        let began = self.hub.hand_over(generation, now, &mut |bytes| entropy(bytes).is_ok(), &mut Leaving { room: &mut **room, utc_ms }, send);
         if began {
             // No new player from here, and none whose join is under way. The freeze takes the
             // permit too: no observation from before it grants again.
@@ -842,11 +887,22 @@ impl Attempt {
         let room = self.room.as_mut()?;
         // Without the wall clock no state can be sealed: the hand-over runs into its end.
         let utc_ms = self.utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
-        let at = self.hub.transfer(now, &mut |bytes| entropy(bytes).is_ok(), &mut Leaving { room: &mut **room, utc_ms }, send)?;
+        // The creator's visit ended before it retired: the attempt is cancelled with the
+        // current digest and the room serves on (after retirement this changes nothing).
+        if !local_scene::MODE.permits(Some(self.visit)) { self.hub.abandon(); }
+        let at = self.hub.transfer(now, &mut Leaving { room: &mut **room, utc_ms }, send)?;
         if at != last {
-            self.leaving = Some(at);
-            let state = match at { Handover::Running => "running", Handover::Done => "done", Handover::Failed => "failed" };
-            self.showing.set(match at { Handover::Running => Notice::Running, Handover::Done => Notice::Done, Handover::Failed => Notice::Failed }, now);
+            // A cancelled transfer gives the room back to its creator. Admission stays paused
+            // until a fresh positive waiting visit grants the permit again (`may_admit`); a
+            // leaving that waited on it ends as one whose hand-over did not happen.
+            self.leaving = if at == Handover::Cancelled && !self.exit { None } else { Some(at) };
+            if at == Handover::Cancelled {
+                // Observations made during the frozen attempt grant nothing.
+                self.permit.revoke(super::dashboard::tick());
+                self.eligible = false;
+            }
+            let state = match at { Handover::Running => "running", Handover::Done => "done", Handover::Failed => "failed", Handover::Cancelled => "cancelled" };
+            self.showing.set(match at { Handover::Running => Notice::Running, Handover::Done => Notice::Done, Handover::Failed => Notice::Failed, Handover::Cancelled => Notice::NotReady }, now);
             let stood = self.hub.stalled().map_or_else(String::new, |stood| format!(" at={stood}"));
             event(&format!("p2p handover state={state}{stood} ms={}", now.saturating_sub(self.accepted)));
         }

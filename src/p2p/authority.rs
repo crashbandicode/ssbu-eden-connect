@@ -108,9 +108,12 @@ impl Elector {
     /// This member's cohort, once it was told one.
     pub(crate) fn cohort(&self) -> Option<&AuthorityRoster> { self.cohort.as_ref() }
 
-    /// The first cohort this member is told. Later ones come only by a joint change.
+    /// The cohort of a planned transfer (an attempt's EDMI kind 10 roster): the first this
+    /// member is told, or exactly the one it already has, for a retry or the next hand-over.
+    /// A cohort registered here votes in planned transfers only. Any other cohort comes
+    /// only by a joint change.
     pub(crate) fn enroll(&mut self, cohort: AuthorityRoster) -> bool {
-        let enrolled = self.voter.register(&cohort);
+        let enrolled = self.voter.register_planned(&cohort);
         if enrolled { self.cohort = Some(cohort); }
         enrolled
     }

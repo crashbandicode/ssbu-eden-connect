@@ -40,6 +40,7 @@ pub(crate) fn exit(left: bool, guests: bool, waiting: bool, state: Option<Handov
             Some(Done) => Exit::Leave("done"),
             Some(Running) if now.saturating_sub(began) <= HAND_OVER_MS => Exit::Stay,
             Some(Running) => Exit::Leave("timeout"),
+            Some(Handover::Cancelled) => Exit::Leave("cancelled"),
             Some(Failed) | None => Exit::Leave("failed"),
         };
     }
@@ -81,6 +82,7 @@ pub(crate) fn retiring(state: Option<Handover>, began: u64, last: u64, now: u64,
         Some(Handover::Done) => Err("done"),
         Some(Handover::Running) if now.saturating_sub(began) <= HAND_OVER_MS => Ok(()),
         Some(Handover::Running) => Err("timeout"),
+        Some(Handover::Cancelled) => Err("cancelled"),
         Some(Handover::Failed) | None => Err("failed"),
     }
 }
