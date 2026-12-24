@@ -1902,12 +1902,23 @@ mod tests {
         reply[n - 1] ^= 1;
         let n = pairs.control.seal_authority_message(&reply[..n], &mut frame).unwrap();
         assert!(room.hub.heard(&spoiled, &frame[..n]));
-        room.told(others, false);
         room.now += 100;
-        // Every member answered; one answer is no vote. No lease, nothing asked of the
-        // driver, and the cohort is asked again.
+        // Two of three answered, the creator itself and this one, and this one is no vote:
+        // no lease, nothing asked of the driver, and the cohort is asked again.
+        let (mut seed, mut again, now) = (room.seed, Vec::new(), room.now);
+        let at = room.hub.transfer(now, &mut |bytes| { fill(&mut seed, bytes); true }, &mut driver, &mut |to, message| {
+            message.is_some_and(|message| { again.push((*to, message.to_vec())); true })
+        });
+        room.seed = seed;
+        assert_eq!(at, Some(Handover::Running));
+        assert!(driver.asked.is_empty() && again.len() == 2);
+        // The other member's answer to the first request comes too late to count for
+        // the second; both answer the second, and that is the lease. A damaged vote
+        // beside a majority of good ones would not have stood in its way.
+        room.told(others, false);
         assert_eq!(room.step(&mut driver, false), Some(Handover::Running));
         assert!(driver.asked.is_empty());
+        room.told(again, false);
         assert_eq!(room.step(&mut driver, false), Some(Handover::Running));
         assert_eq!(driver.asked, ["lease", "state", "state", "retire"]);
     }
