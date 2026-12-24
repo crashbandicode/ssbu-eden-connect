@@ -115,6 +115,18 @@ pub const CHALLENGE: usize = 16;
 pub const PROOF: usize = 32;
 /// The room message that carries the challenge: this byte, then the challenge.
 pub const CHALLENGE_MESSAGE: u8 = 0x19;
+/// The bytes of a member's identity in a room by code.
+pub const MEMBER_ID: usize = 16;
+/// The room message by which the host hands a member its protected room control (the
+/// roster, an introduction to another member): this byte, then the frame.
+pub const CONTROL_MESSAGE: u8 = 0x1a;
+/// The room message that carries a frame between two members by way of the host: this
+/// byte, a member identity, then the frame. A member names the destination; the host
+/// forwards the frame unread with the sender's identity in its place.
+pub const PAIR_MESSAGE: u8 = 0x1b;
+/// The largest frame two members exchange: 1,024 bytes of payload under a 32-byte header
+/// and a 16-byte tag.
+pub const PAIR_FRAME_MAX: usize = 32 + 1_024 + 16;
 
 /// The join request of a room by code. `prove` is handed the bytes a proof covers, the
 /// request from its nickname length to its version, and the proof it returns travels in the
@@ -212,6 +224,7 @@ mod tests {
         assert_eq!(&request[request.len() - 4..], &[0; 4], "an empty token");
         assert_eq!(proved_join("Guest", |_| None), None);
         assert_eq!((CHALLENGE, PROOF, CHALLENGE_MESSAGE), (16, 32, 25));
+        assert_eq!((MEMBER_ID, CONTROL_MESSAGE, PAIR_MESSAGE, PAIR_FRAME_MAX), (16, 26, 27, 1_072));
     }
     #[test] fn any_host_address_is_assigned_on_its_own_subnet() {
         // An Eden room may assign outside 192.168/16.

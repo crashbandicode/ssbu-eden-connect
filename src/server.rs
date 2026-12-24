@@ -7,7 +7,7 @@ use rusty_enet::{Event, Host, HostSettings, PeerID, Socket};
 use std::time::{Duration, Instant};
 
 pub const HOST_IP: Ip = [192, 168, 1, 1];
-use crate::model::{Occupancy, RoomSeats, CHALLENGE, CHALLENGE_MESSAGE, PROOF};
+use crate::model::{Occupancy, RoomSeats, CHALLENGE, CHALLENGE_MESSAGE, MEMBER_ID, PAIR_FRAME_MAX, PAIR_MESSAGE, PROOF};
 const PENDING_LIMIT: usize = 2;
 const ADMISSION_TIME: Duration = Duration::from_secs(5);
 /// How long a guest that proved a room's code keeps its seat before it has joined the room.
@@ -132,6 +132,9 @@ pub trait Seats<A> {
     fn attached(&mut self, seat: u64) -> bool;
     /// `seat` is free: its guest left, did not join or was turned away.
     fn release(&mut self, seat: u64);
+    /// The identity of the member in `seat`, by which other members address frames to it.
+    /// None when the admission gives members no identity.
+    fn member(&mut self, _seat: u64) -> Option<[u8; MEMBER_ID]> { None }
 }
 
 /// A room with a shared password holds no seats.
@@ -188,6 +191,8 @@ pub struct Server<S: Socket> {
     access: Access,
     /// Seats of a room by code that became free since the last pass told the admission.
     released: Vec<u64>,
+    /// The identity of each member of a room by code that has one, by connection.
+    identities: Vec<(PeerID, [u8; MEMBER_ID])>,
     pending: Vec<(PeerID, Instant)>,
     pending_limit: usize,
     pub delivery: Delivery,
@@ -235,6 +240,7 @@ impl<S: Socket> Server<S> {
             pending: Vec::with_capacity(pending_limit),
             pending_limit,
             released: Vec::new(),
+            identities: Vec::new(),
             delivery: Delivery::default(),
             port, seats, access,
             members: vec![Member {
@@ -319,6 +325,7 @@ impl<S: Socket> Server<S> {
     }
     /// A connection of a room by code is gone or was turned away: its seat is free.
     fn detach(&mut self, id: PeerID) {
+        self.identities.retain(|(peer, _)| *peer != id);
         if let Access::Granted(attaching) = &mut self.access {
             if let Some(index) = attaching.iter().position(|attach| attach.peer == id) {
                 self.released.push(attaching.swap_remove(index).seat);
@@ -475,6 +482,23 @@ impl<S: Socket> Server<S> {
         // Deliver the host's own copy even if another destination refused.
         if failed>0 && !local {None} else {Some(local)}
     }
+    /// A frame one member sends another by way of the host: where it goes, and the
+    /// message that carries it there. The body is the destination's identity and the frame.
+    /// The host does not read the frame. It names the sender itself, from the connection
+    /// the frame arrived on, so a member cannot speak under another's identity. None when
+    /// the sender or the destination is no member with an identity, when a member
+    /// addresses itself, or when the frame is empty or larger than any pair frame.
+    fn relayed(&self, source: PeerID, body: &[u8]) -> Option<(PeerID, Vec<u8>)> {
+        let (to, frame) = body.split_first_chunk::<MEMBER_ID>()?;
+        if frame.is_empty() || frame.len() > PAIR_FRAME_MAX { return None; }
+        let from = self.identities.iter().find(|(peer, _)| *peer == source)?.1;
+        let target = self.identities.iter().find(|(peer, member)| member == to && *peer != source)?.0;
+        let mut message = Vec::with_capacity(1 + MEMBER_ID + frame.len());
+        message.push(PAIR_MESSAGE);
+        message.extend_from_slice(&from);
+        message.extend_from_slice(frame);
+        Some((target, message))
+    }
     fn note(&mut self, note: RouteNote) {
         if self.delivery.noted < NOTES {
             self.delivery.noted += 1;
@@ -561,7 +585,12 @@ impl<S: Socket> Server<S> {
                                     self.delivery.rejected+=1;
                                     self.disconnect_pending(id);
                                 }
-                                Some(Ok(ip))=>{self.joined(id,ip);}
+                                Some(Ok(ip))=>{
+                                    if self.joined(id,ip) {
+                                        let member = self.seat(id).and_then(|seat| seats.member(seat));
+                                        if let Some(member) = member { self.identities.push((id, member)); }
+                                    }
+                                }
                                 Some(Err(rc))=>{
                                     self.delivery.refused+=1;
                                     self.delivery.refusal=rc;
@@ -581,6 +610,12 @@ impl<S: Socket> Server<S> {
                             }
                         }
                         4 => {self.delivery.rejected+=1;}
+                        PAIR_MESSAGE => {
+                            let sent = self.relayed(id, body).is_some_and(|(to, message)| {
+                                self.budget.packet(&message).is_some_and(|packet| self.host.peer_mut(to).send(0, &packet).is_ok())
+                            });
+                            if !sent { self.delivery.rejected+=1; }
+                        }
                         5 | 6 if self.route(Some(id), packet.data()) == Some(true) => {
                                 let mut out = [0; 15 + 0x480];
                                 if let Some(w) =
@@ -753,6 +788,31 @@ mod tests {
         assert_eq!(shared.seat(PeerID(0)), None);
     }
 
+    #[test]
+    fn a_frame_between_two_members_is_forwarded_unread_under_the_senders_own_identity() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut server = Server::by_code(sock, 24872, "Host", RoomSeats::new(4).unwrap()).unwrap();
+        let (a, b, c) = ([0xa0; MEMBER_ID], [0xb0; MEMBER_ID], [0xc0; MEMBER_ID]);
+        server.identities = vec![(PeerID(1), a), (PeerID(2), b)];
+        let message = |to: [u8; MEMBER_ID], frame: &[u8]| [&to[..], frame].concat();
+        let relayed = |server: &Server<UdpSocket>, source: usize, body: &[u8]| server.relayed(PeerID(source), body).map(|(to, sent)| (to.0, sent));
+        // A to B: B gets the frame as it was, behind A's identity.
+        assert_eq!(relayed(&server, 1, &message(b, b"sealed")), Some((2, [&[PAIR_MESSAGE][..], &a[..], b"sealed"].concat())));
+        // The identity a member writes is the destination only: naming itself, a stranger
+        // or nobody sends nothing, and so does a connection without an identity.
+        assert_eq!(relayed(&server, 1, &message(a, b"sealed")), None);
+        assert_eq!(relayed(&server, 1, &message(c, b"sealed")), None);
+        assert_eq!(relayed(&server, 3, &message(a, b"sealed")), None);
+        assert_eq!(relayed(&server, 1, &b[..]), None, "no frame");
+        assert_eq!(relayed(&server, 1, &b[..MEMBER_ID - 1]), None);
+        // The largest pair frame passes and one byte more does not.
+        assert!(relayed(&server, 1, &message(b, &[7; PAIR_FRAME_MAX])).is_some());
+        assert_eq!(relayed(&server, 1, &message(b, &[7; PAIR_FRAME_MAX + 1])), None);
+        // A member that left is no destination and no sender any more.
+        server.detach(PeerID(2));
+        assert_eq!(relayed(&server, 1, &message(b, b"sealed")), None);
+        assert_eq!(relayed(&server, 2, &message(a, b"sealed")), None);
+    }
     #[test]
     fn a_proof_is_sixty_four_lowercase_hexadecimal_characters() {
         let text: String = (0..PROOF as u8).map(|byte| format!("{:02x}", byte.wrapping_mul(9))).collect();
