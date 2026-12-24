@@ -157,6 +157,15 @@ pub(super) fn drain(rx:&mut Consumer<Action>,client:&mut Session,exit:&mut crate
             }
             continue;
         }
+        // The creator's leaving waits on its hand-over: the room that is being left takes
+        // no new native room. The ticket ends at once, as one that did not connect.
+        if exit.held() && matches!(action.data, Data::Create(..) | Data::Connect(..)) {
+            if let Some((id, _, ticket)) = action.request {
+                ticket.fail(action.epoch as u32, id, CONNECTION_FAILED);
+            }
+            event(&format!("control_action_ended import={} cause=handover", action.index));
+            continue;
+        }
         let mut created=None;
         let c=&mut l.service.worker.control;
         let rc=match action.data{

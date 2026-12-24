@@ -263,16 +263,19 @@ impl Udp {
     fn local_endpoint(&self) -> SocketAddrV4 { self.0.local_endpoint() }
     fn write(&self, to: SocketAddrV4, bytes: &[u8]) -> io::Result<usize> { self.0.write(to, bytes) }
     fn read(&self, wire: &mut [u8]) -> io::Result<Option<(SocketAddrV4,usize)>> {
-        if !(local_scene::MODE.permits(Some(self.1)) && (self.2.is_some() || normal_io()) || self.2.is_some() && local_scene::closing_window(self.1)) { return Err(io::ErrorKind::NotConnected.into()); }
+        if !(local_scene::MODE.permits(Some(self.1)) && (self.2.is_some() || normal_io()) || self.2.is_some() && local_scene::closing_window(self.1) || self.retiring()) { return Err(io::ErrorKind::NotConnected.into()); }
         self.0.read(wire)
     }
+    /// The socket of a creator's room that left Local Wireless while its hand-over runs,
+    /// within that hand-over's time: `handover::RETIRING_TRAFFIC`.
+    fn retiring(&self) -> bool { normal_io() && self.4.retiring(mode_provider::now_ms()) }
     /// One datagram of the room socket: for the room transport, or already dealt with here.
     fn receive_one(&mut self, buf: &mut [u8; MTU_MAX]) -> io::Result<Option<SocketRead<(SocketAddrV4, PacketReceived)>>> {
         let mut wire = [0u8; MTU_MAX + 1];
         let Some((from,n))=self.read(&mut wire)? else{return Ok(None);};
         // The scene ended between the read and here: the datagram is dropped, and the next
         // read reports the closed room.
-        if !local_scene::MODE.permits(Some(self.1)) { return Ok(Some(SocketRead::Skip)); }
+        if !local_scene::MODE.permits(Some(self.1)) && !self.retiring() { return Ok(Some(SocketRead::Skip)); }
         // A hosted room by code: discovery shares the socket, and its datagrams go to the
         // adapter, whoever sent them.
         if self.4.discovery(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
@@ -306,6 +309,8 @@ impl Socket for Udp {
             let Some(n)=closing.terminal(to,bytes,&mut terminal) else {return Ok(0);};
             &terminal[..n]
         } else if normal_io() && local_scene::MODE.permits(Some(self.1)) { bytes }
+        // A retiring room sends to the members it had, each at its own address.
+        else if self.retiring() && self.4.passes(to) { bytes }
         else { return Err(io::ErrorKind::NotConnected.into()); };
         self.write(to,bytes)
     }
@@ -619,6 +624,89 @@ fn room_turn(search: &mut p2p::Attempt, server: &mut crate::server::Server<Udp>)
     search.transfer(&mut |member, message| server.send_member(member, message));
 }
 
+/// A creator's room by code after the creator left Local Wireless while its hand-over runs.
+/// It is no session: the game it belonged to is retired like any room's, nothing of that
+/// game is read or written for it, and the worker gives it one turn per pass until its
+/// hand-over ends, for at most the hand-over's own twenty seconds.
+struct Retired {
+    server: crate::server::Server<Udp>,
+    search: Box<p2p::Attempt>,
+    /// Its last pass.
+    last: u64,
+}
+
+/// The visit of a room ended. True when it was a creator's room by code whose hand-over
+/// runs: the room is taken out of the session and kept for that hand-over alone. False for
+/// every other room, which ends as it always did.
+#[inline(never)]
+fn retire(retired: &mut Option<Box<Retired>>, session: &mut Option<Session>, attempt: &mut Option<Box<p2p::Attempt>>) -> bool {
+    let (state, began) = match (&*session, attempt.as_deref()) {
+        (Some(Session::Host(..)), Some(search)) => search.handing(),
+        _ => return false,
+    };
+    if !crate::p2p::handover::retires(state) || !normal_io() { return false; }
+    let Some(Session::Host(mut server, _)) = session.take() else { return false };
+    let Some(search) = attempt.take() else { return false };
+    server.retire();
+    server.socket_mut().4.retire(began);
+    // For this console the room by code is over: a new one starts from nothing.
+    crate::p2p::state::P2P.ended(crate::p2p::state::End::None);
+    let now = mode_provider::now_ms();
+    event(&format!("p2p handover retiring=1 members={} ms={}", server.member_count().saturating_sub(1), now.saturating_sub(began)));
+    *retired = Some(Box::new(Retired { server, search, last: now }));
+    true
+}
+
+/// One turn of a retiring room, or its end. `superseded`: this console has, looks for or
+/// asks for another room. The turn reads and answers the room's members for the hand-over
+/// and takes the hand-over one step; see `Server::retire` for what the room still carries.
+#[inline(never)]
+fn retired_turn(retired: &mut Option<Box<Retired>>, superseded: bool, routing: &mut Routing) {
+    let Some(room) = retired.as_deref_mut() else { return };
+    let now = mode_provider::now_ms();
+    let (state, began) = room.search.handing();
+    let mut end = crate::p2p::handover::retiring(state, began, room.last, now, superseded, normal_io()).err();
+    if end.is_none() {
+        room.last = now;
+        let Retired { server, search, .. } = room;
+        server.socket_mut().5.refill();
+        let seats: &mut dyn crate::server::Seats<SocketAddrV4> = &mut **search;
+        if server.tick(normal_io, |_: &[u8], _: &mut [u8]| None, |_| (), seats).is_err() {
+            end = Some("socket");
+        } else {
+            search.transfer(&mut |member, message| server.send_member(member, message));
+        }
+    }
+    if let Some(why) = end {
+        if let Some(mut room) = retired.take() { room.search.release(routing); }
+        event(&format!("p2p handover retired={why} ms={}", now.saturating_sub(began)));
+    }
+}
+
+/// The player left its native room and is at the Rooms List: the room it was in ends,
+/// except a room by code that its creator leaves with a guest inside. That one is handed
+/// over first, and the creator's leaving waits for the end of the hand-over. Some when the
+/// room ends now, with the hand-over's last text if its leaving waited on one.
+#[inline(never)]
+fn native_leave(exit: &mut crate::local_mode::NativeExit, session: &mut Option<Session>, attempt: &mut Option<Box<p2p::Attempt>>, admitted: bool, epoch: u64, official: bool) -> Option<Option<crate::p2p::handover::Notice>> {
+    let list = dashboard::list_tick();
+    if let (Some(Session::Host(server, _)), Some(search)) = (session.as_mut(), attempt.as_deref_mut()) {
+        let left = exit.left(admitted, epoch, list, official);
+        let guests = server.member_count() > 1;
+        let ended = search.exit(left, guests, &mut |member, message| server.send_member(member, message));
+        exit.hold(search.waiting());
+        let why = ended?;
+        exit.clear();
+        // Tells this Leave from the player's own in the log.
+        if why.is_empty() { event("leave cause=native_exit"); } else { event(&format!("leave cause=native_exit handover={why}")); }
+        return Some(if why.is_empty() || why == "not_ready" { None } else { search.ended() });
+    }
+    exit.hold(false);
+    if !exit.should_leave(admitted, epoch, list, official) { return None; }
+    event("leave cause=native_exit");
+    Some(None)
+}
+
 /// The status line of a room by code's host.
 #[inline(never)]
 fn host_status(search: Option<&mut p2p::Attempt>, room: model::Occupancy) -> Status {
@@ -878,6 +966,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let (writer, mut outbound) = crate::outbox::channel();
     let mut actions=game::actions::prepare();
     let mut native_exit=crate::local_mode::NativeExit::default();
+    let mut retired: Option<Box<Retired>> = None;
     if OUTBOX.set(writer).is_err() { return; }
     if let Err(reason) = shared_game_hooks() { event(reason); if reason != "unavailable: guard" { return; } }
     heap::arm();
@@ -908,14 +997,18 @@ extern "C" fn worker(_: *mut libc::c_void) {
     loop {
         mode_provider.service();
         // As the last pass left them: a room that ended there writes its routing snapshot now.
-        routing_end(&mut routing, session.is_some() || attempt.is_some());
+        routing_end(&mut routing, session.is_some() || attempt.is_some() || retired.is_some());
         if session.is_some() && !local_scene::active() {
             crate::p2p::cancel::CANCEL.disarm();
-            end_attempt(&mut attempt, &mut session, &mut routing);
-            session.take().unwrap().end_visit();
-            socket_error_summary();
+            // A creator's room whose hand-over runs is kept for it; every other room ends.
+            if !retire(&mut retired, &mut session, &mut attempt) {
+                end_attempt(&mut attempt, &mut session, &mut routing);
+                session.take().unwrap().end_visit();
+                socket_error_summary();
+            }
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt,&mut routing);
         }
+        retired_turn(&mut retired, session.is_some() || attempt.is_some() || editor::command_pending(), &mut routing);
         // A guest's search has no room yet: it ends with its visit.
         if session.is_none() && attempt.as_ref().is_some_and(|search| !local_scene::MODE.permits(Some(search.visit()))) {
             editor::release_native();
@@ -1201,10 +1294,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
         // The epoch is the last admitted room's until the next room is admitted, so a room
         // that is not in yet must not be asked with it.
         let admitted = session.as_ref().is_some_and(|room| matches!(room.state(), State::Joined(_)));
-        if native_exit.should_leave(admitted,epoch.into(),dashboard::list_tick(),official) {
-            // Tells this Leave from the player's own in the log.
-            event("leave cause=native_exit");
+        if let Some(kept) = native_leave(&mut native_exit, &mut session, &mut attempt, admitted, epoch.into(), official) {
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt,&mut routing);
+            // What the hand-over came to stays in the line of a creator whose leaving waited on it.
+            if let Some(notice) = kept { room_status::publish(Status::Handed(notice)); }
         }
         MARKS.drain(&mut seen, |_, verb, value| {
             let observed = verb.observation(value);

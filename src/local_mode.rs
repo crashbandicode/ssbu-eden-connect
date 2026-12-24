@@ -274,7 +274,7 @@ mod tests {
 /// room is known by the old epoch until it is admitted and would otherwise be left the
 /// moment it connects.
 #[derive(Default)]
-pub struct NativeExit(Option<(u64,u64)>);
+pub struct NativeExit(Option<(u64,u64)>,bool);
 impl NativeExit {
     pub fn observe(&mut self, epoch:u64, index:usize, previous:crate::ldn::State, tick:u64) {
         use crate::ldn::State::{Connected,Created};
@@ -282,6 +282,19 @@ impl NativeExit {
             self.0=Some((epoch,tick));
         }
     }
+    /// What `should_leave` would say, with nothing taken: a creator whose leaving waits on
+    /// a hand-over asks again on every pass.
+    pub fn left(&mut self,admitted:bool,epoch:u64,list_tick:u64,official:bool)->bool {
+        if !admitted { self.0=None; }
+        !official && self.0.is_some_and(|(id,at)|id==epoch && list_tick>at)
+    }
+    /// The exit was acted on.
+    pub fn clear(&mut self) { self.0=None; }
+    /// A creator's leaving waits on its hand-over, or no longer does.
+    pub fn hold(&mut self,waiting:bool) { self.1=waiting; }
+    /// While it waits, the room that is being left takes no new native room: a Create or a
+    /// Connect ends at once as one that did not connect.
+    pub fn held(&self)->bool { self.1 }
     /// `admitted`: a room is open and has been admitted, so `epoch` is its own.
     pub fn should_leave(&mut self,admitted:bool,epoch:u64,list_tick:u64,official:bool)->bool {
         if !admitted { self.0=None; return false; }
@@ -317,6 +330,29 @@ mod native_exit_tests {
         }
     }
     #[test]
+    fn a_waiting_creator_reads_its_exit_on_every_pass_and_a_guest_still_leaves_at_the_list() {
+        let mut exit=NativeExit::default();
+        assert!(!exit.left(true,5,9,false) && !exit.held());
+        exit.observe(5,26,Created,4);
+        // Not before the list was drawn, then as often as asked, and only for its own room.
+        assert!(!exit.left(true,5,4,false));
+        for _ in 0..3 { assert!(exit.left(true,5,5,false) && !exit.left(true,6,5,false) && !exit.left(true,5,5,true)); }
+        // A second native room left in the same room: the record is the newer one.
+        exit.observe(5,26,Created,9);
+        assert!(!exit.left(true,5,5,false) && exit.left(true,5,10,false));
+        exit.clear();
+        assert!(!exit.left(true,5,10,false) && !exit.should_leave(true,5,11,false));
+        // A room that is gone takes its record with it.
+        exit.observe(5,26,Created,12);
+        assert!(!exit.left(false,5,13,false) && !exit.left(true,5,13,false));
+        // The wait is the worker's to set and to end.
+        exit.hold(true); assert!(exit.held());
+        exit.hold(false); assert!(!exit.held());
+        // A member's own leaving is untouched: it leaves the room at the next list frame.
+        exit.observe(7,12,Connected,20);
+        assert!(!exit.should_leave(true,7,20,false));
+        assert!(exit.should_leave(true,7,21,false));
+    }    #[test]
     fn a_room_that_ended_before_the_next_list_frame_leaves_no_exit_for_the_next_room() {
         for (i,state) in [(12,Connected),(9,Connected),(1,Connected),(23,Created),(26,Created),(1,Created)] {
             // The native room was left in room 5 at frame 4; the room itself ended before

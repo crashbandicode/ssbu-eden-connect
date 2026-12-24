@@ -232,6 +232,8 @@ pub struct Server<S: Socket> {
     /// A room that was handed over: the room addresses of the members that stayed. Each
     /// is its member's to return to, and no new member is given one.
     reserved: Vec<(u64, Ip)>,
+    /// The creator left Local Wireless while it hands this room over: see `retire`.
+    retiring: bool,
     pub delivery: Delivery,
 }
 
@@ -271,6 +273,12 @@ impl<S: Socket> Server<S> {
     }
     /// The room address of this room's host.
     pub fn address(&self) -> Ip { self.members[0].ip }
+    /// The creator of this room by code left Local Wireless while it hands the room over.
+    /// From here the room carries the hand-over and nothing else: a member's sealed word
+    /// to the host is heard and the host's to a member is sent; no connection is taken,
+    /// no join, no game packet, no Local Wireless message, no frame between two members
+    /// and no roster is read, forwarded or sent. There is no way back.
+    pub fn retire(&mut self) { self.retiring = true; }
     fn open(socket: S, port: u16, access: Access, nick: &str, seats: RoomSeats) -> Result<Self, &'static str> {
         let start = Instant::now();
         let pending_limit = pending_limit(&access, seats);
@@ -294,6 +302,7 @@ impl<S: Socket> Server<S> {
             identities: Vec::new(),
             delivery: Delivery::default(),
             reserved: Vec::new(),
+            retiring: false,
             port, seats, access,
             members: vec![Member {
                 peer: None,
@@ -445,6 +454,7 @@ impl<S: Socket> Server<S> {
     }
 
     fn publish_roster(&mut self, skip: Option<PeerID>) {
+        if self.retiring { return; }
         let pkt=self.roster_packet();
         let mut delivered=0;
         let mut failed=0;
@@ -487,6 +497,7 @@ impl<S: Socket> Server<S> {
         }
     }
     fn route(&mut self, source: Option<PeerID>, wire: &[u8]) -> Option<bool> {
+        if self.retiring { return None; }
         let (from, to, broadcast) = match wire.first()? {
             5 => {
                 let (r, _) = Route::read_for(self.profile,wire)?;
@@ -579,6 +590,9 @@ impl<S: Socket> Server<S> {
     /// when the message was not queued.
     pub fn send_member(&mut self, member: &[u8; MEMBER_ID], message: Option<&[u8]>) -> bool {
         let Some(&(peer, _)) = self.identities.iter().find(|(_, held)| held == member) else { return false };
+        // A retiring room: only the hand-over's sealed word, and nobody is sent away for
+        // anything else that was not sent.
+        if self.retiring && message.is_some_and(|message| message.first() != Some(&CONTROL_MESSAGE)) { return false; }
         let sent = message.and_then(|message| self.budget.packet(message)).is_some_and(|packet| self.host.peer_mut(peer).send(0, &packet).is_ok());
         if !sent {
             self.delivery.failures += 1;
@@ -626,7 +640,7 @@ impl<S: Socket> Server<S> {
                     let (id, from) = (peer.id(), peer.address());
                     // A room by code answers a connection with its challenge, and only one
                     // from an address a seat is held for.
-                    let welcome = self.pending.len() < self.pending_limit && match &mut self.access {
+                    let welcome = !self.retiring && self.pending.len() < self.pending_limit && match &mut self.access {
                         Access::Shared(_) => true,
                         Access::Granted(attaching) => from.as_ref().and_then(|from| seats.challenge(from)).is_some_and(|(seat, challenge)| {
                             if !(Attach { peer: id, seat, challenge }).claim(attaching, &self.released) {
@@ -670,6 +684,8 @@ impl<S: Socket> Server<S> {
                         continue;
                     };
                     match kind {
+                        // A retiring room hears the hand-over only.
+                        _ if self.retiring && kind != CONTROL_MESSAGE => self.delivery.rejected += 1,
                         1 if self.pending.iter().any(|(p,_)|*p==id) => {
                             match self.admit_from(id,from.as_ref(),body,seats) {
                                 // The seat lapsed while the request was on its way.
@@ -1049,6 +1065,35 @@ mod tests {
         server.detach(PeerID(2));
         assert_eq!(relayed(&server, 1, &message(b, b"sealed")), None);
         assert_eq!(relayed(&server, 2, &message(a, b"sealed")), None);
+    }
+    #[test]
+    fn a_retiring_room_carries_the_hand_over_and_nothing_else() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut server = Server::by_code(sock, 24872, "Host", RoomSeats::new(4).unwrap()).unwrap();
+        let (a, b) = ([0xa0; MEMBER_ID], [0xb0; MEMBER_ID]);
+        server.identities = vec![(PeerID(1), a), (PeerID(2), b)];
+        let (host, guest) = (HOST_IP, [192, 168, 1, 2]);
+        // In the room's ordinary life the host's own Local Wireless message is routed.
+        assert!(server.send_room(&message(host, [255; 4], true)));
+        server.retire();
+        // From here no game packet and no Local Wireless message leaves or is forwarded,
+        // whoever it is from and whoever it is for.
+        assert!(!server.send_room(&message(host, [255; 4], true)));
+        assert!(!server.send_room(&message(host, guest, false)));
+        assert_eq!(server.route(Some(PeerID(1)), &message(guest, host, false)), None);
+        assert!(server.delivery.notes.is_empty() && server.delivery.spoofed == 0);
+        // No roster either.
+        server.publish_roster(None);
+        // The host's word to a member: the hand-over's sealed frame is still tried (no
+        // connection here, so it counts as one that could not be queued); anything else
+        // is not, and sends nobody away.
+        let failures = server.delivery.failures;
+        assert!(!server.send_member(&a, Some(&[CONTROL_MESSAGE, 1, 2, 3])));
+        assert_eq!(server.delivery.failures, failures + 1);
+        for other in [&[PAIR_MESSAGE, 1][..], &[5, 1], &[6, 1], &[2], &[]] {
+            assert!(!server.send_member(&b, Some(other)));
+        }
+        assert_eq!(server.delivery.failures, failures + 1);
     }
     #[test]
     fn a_proof_is_sixty_four_lowercase_hexadecimal_characters() {

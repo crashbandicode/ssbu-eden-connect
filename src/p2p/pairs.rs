@@ -56,7 +56,7 @@ const PACKET: u8 = 5;
 /// member that took the room. A member's vote for the creator's lease holds five seconds,
 /// and it votes the creator out only after that.
 #[cfg_attr(not(test), allow(dead_code))]
-const HAND_OVER_MS: u64 = 20_000;
+pub(crate) const HAND_OVER_MS: u64 = 20_000;
 /// The largest sealed authority message.
 const AUTHORITY_FRAME: usize = MESSAGE_MAX + CONTROL_OVERHEAD;
 /// The room's last state, sealed for one member.

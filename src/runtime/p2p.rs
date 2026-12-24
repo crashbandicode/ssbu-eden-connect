@@ -53,6 +53,10 @@ pub(super) enum Gate {
     /// address it proved the code from. Discovery traffic goes to the adapter's ingress
     /// queue, except while admission is paused: then it is dropped unread.
     Hub { members: Admitted, ingress: IngressQueue, paused: bool },
+    /// The host of a room by code that left Local Wireless while it hands the room over,
+    /// since `began`: only the members it had, each from and to its own address, and only
+    /// while the hand-over's time lasts. No discovery: nobody is admitted.
+    Retiring { members: Admitted, began: u64 },
 }
 
 impl Gate {
@@ -66,7 +70,7 @@ impl Gate {
     /// The peers that proved the code.
     pub(super) fn members(&mut self) -> Option<&mut Admitted> {
         match self {
-            Self::Members(members, _) | Self::Hub { members, .. } => Some(members),
+            Self::Members(members, _) | Self::Hub { members, .. } | Self::Retiring { members, .. } => Some(members),
             Self::Open | Self::Rendezvous => None,
         }
     }
@@ -81,8 +85,20 @@ impl Gate {
         match self {
             Self::Open => true,
             Self::Rendezvous => false,
-            Self::Members(members, _) | Self::Hub { members, .. } => members.passes(from),
+            Self::Members(members, _) | Self::Hub { members, .. } | Self::Retiring { members, .. } => members.passes(from),
         }
+    }
+
+    /// The host left Local Wireless while it hands the room over, which began at `began`.
+    pub(super) fn retire(&mut self, began: u64) {
+        if let Self::Members(members, _) | Self::Hub { members, .. } = self {
+            *self = Self::Retiring { members: std::mem::take(members), began };
+        }
+    }
+
+    /// Whether this is a retiring room's socket that may still be used at `now`.
+    pub(super) fn retiring(&self, now: u64) -> bool {
+        matches!(self, Self::Retiring { began, .. } if crate::p2p::handover::window(*began, now))
     }
 
     /// Whether `datagram` belongs to discovery and was handed to the adapter, which reads
@@ -523,6 +539,10 @@ pub(super) struct Attempt {
     capacity: crate::model::RoomSeats,
     /// What a hand-over put in this host's status line.
     showing: Showing,
+    /// When this creator's hand-over began.
+    began: u64,
+    /// The creator left its native room and its leaving waits on the hand-over.
+    exit: bool,
 }
 
 /// The LAN the room socket may broadcast on.
@@ -566,7 +586,7 @@ impl Attempt {
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
             ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
-            own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(),
+            own: crate::server::HOST_IP.into(), capacity: crate::model::RoomSeats::BY_CODE, showing: Showing::default(), began: 0, exit: false,
         }))
     }
 
@@ -606,7 +626,7 @@ impl Attempt {
             accepted: now, utc, next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub, stopped: false, leaving: None,
-            own, capacity, showing,
+            own, capacity, showing, began: 0, exit: false,
         }))
     }
 
@@ -717,6 +737,7 @@ impl Attempt {
             if self.paused.is_none() { self.paused = room.pause_admission(now); }
             if let Some(ingress) = &self.ingress { ingress.clear(); }
             self.leaving = Some(Handover::Running);
+            self.began = now;
             self.showing.set(Notice::Running, now);
         }
         event(&format!("p2p handover begun={} members={}", u8::from(began), self.held.iter().flatten().count()));
@@ -732,7 +753,52 @@ impl Attempt {
 
     pub(super) fn ask(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) {
         if self.leaving.is_some() || self.hub.restored() { return; }
-        if !self.hand_over(send) { self.showing.set(Notice::NotReady, now_ms()); }
+        if !self.begin("hold", send) { self.showing.set(Notice::NotReady, now_ms()); }
+    }
+
+    /// A hand-over begins, and the log says what asked for it.
+    fn begin(&mut self, trigger: &'static str, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> bool {
+        let began = self.hand_over(send);
+        if began { event(&format!("p2p handover trigger={trigger}")); }
+        began
+    }
+
+    /// Once per pass of the creator's room, after the room server's turn. `left`: the
+    /// creator left its native room and is at the Rooms List, where its room by code
+    /// ended until now; `guests`: somebody else is in the room. With a guest inside the
+    /// room is handed over instead, as by the hold, and the creator's leaving waits for
+    /// the end of that: None. Some when the room ends on this console now, with what the
+    /// hand-over came to: empty when there was none to wait for, `not_ready` when none
+    /// could begin. A second exit meanwhile is the same leaving.
+    #[inline(never)]
+    pub(super) fn exit(&mut self, left: bool, guests: bool, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> Option<&'static str> {
+        use crate::p2p::handover::{exit, Exit};
+        let eligible = guests && self.host && !self.stopped && !self.hub.restored();
+        match exit(left, eligible, self.exit, self.leaving, self.began, now_ms()) {
+            Exit::Stay => None,
+            Exit::Begin if self.leaving.is_some() => {
+                // The hold began it: one hand-over, and its time is not started again.
+                event("p2p handover trigger=native_exit running=1");
+                self.exit = true;
+                None
+            }
+            Exit::Begin => {
+                self.exit = self.begin("native_exit", send);
+                (!self.exit).then_some("not_ready")
+            }
+            Exit::Leave(why) => { self.exit = false; Some(why) }
+        }
+    }
+
+    /// The creator's leaving waits on its hand-over.
+    pub(super) fn waiting(&self) -> bool { self.exit }
+
+    /// This creator's hand-over, if one began, and when.
+    pub(super) fn handing(&self) -> (Option<Handover>, u64) { (self.leaving, self.began) }
+
+    /// What a creator that left keeps in its line of a hand-over that its leaving waited on.
+    pub(super) fn ended(&self) -> Option<Notice> {
+        self.leaving.map(|at| if at == Handover::Done { Notice::Done } else { Notice::Failed })
     }
 
     /// The status line of this host's room, which holds `room`.

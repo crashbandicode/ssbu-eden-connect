@@ -2,6 +2,7 @@
 //! shows, and the switch for what a retiring creator still sends. All of it is here, so
 //! that changing a button, a time or a wording is a change to this file alone.
 use crate::model::Occupancy;
+use crate::p2p::pairs::{Handover, HAND_OVER_MS};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// The Left Stick button in a pad's button word.
@@ -13,6 +14,76 @@ const GAP_MS: u64 = 250;
 /// How long a passing text stays before the room's usual line is back.
 pub const SHOWN_MS: u64 = 3_000;
 
+/// What the creator's leaving of its native room does to its room by code on one pass.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Exit {
+    /// Nothing: no native room was left, or a hand-over that this leaving waits on runs.
+    Stay,
+    /// This leaving waits on a hand-over from now: the one that runs, or one to start.
+    Begin,
+    /// The room ends on this console. What the hand-over came to, for the log; empty when
+    /// there was none.
+    Leave(&'static str),
+}
+
+/// The creator of a room by code left its native room. `left`: that exit is on record for
+/// this room and the Rooms List was drawn since, which is where a room without a hand-over
+/// ends. `guests`: the room has a guest and was not taken over. `waiting`: this leaving
+/// already waits on a hand-over. `state`: the hand-over of this room, if one began, by
+/// whatever started it, and `began` when. A leaving that waits ends with its hand-over or
+/// with the hand-over's own twenty seconds, which a second exit or the hold cannot start
+/// again; another native room left meanwhile changes nothing.
+pub(crate) fn exit(left: bool, guests: bool, waiting: bool, state: Option<Handover>, began: u64, now: u64) -> Exit {
+    use Handover::{Done, Failed, Running};
+    if waiting {
+        return match state {
+            Some(Done) => Exit::Leave("done"),
+            Some(Running) if now.saturating_sub(began) <= HAND_OVER_MS => Exit::Stay,
+            Some(Running) => Exit::Leave("timeout"),
+            Some(Failed) | None => Exit::Leave("failed"),
+        };
+    }
+    if !left { return Exit::Stay; }
+    match state {
+        // The hold started one and the creator backs out while it runs.
+        Some(Running) => Exit::Begin,
+        None if guests => Exit::Begin,
+        _ => Exit::Leave(""),
+    }
+}
+
+/// A creator that leaves Local Wireless while its hand-over runs keeps its room for the
+/// rest of the hand-over's twenty seconds, for the hand-over alone: ON. Scope: the
+/// retiring room, to and from its members' own addresses, the sealed control frames of
+/// the hand-over and the transport's own acknowledgements. Nobody is admitted, no game
+/// packet or Local Wireless message is read, forwarded or sent, and nothing of the game
+/// that was left is touched. It ends with the hand-over, at its deadline, and at once on a
+/// new room, on sleep or on leaving the game.
+pub const RETIRING_TRAFFIC: bool = true;
+
+/// Whether the socket of a retiring room whose hand-over began at `began` may be used at `now`.
+pub fn window(began: u64, now: u64) -> bool { RETIRING_TRAFFIC && now.saturating_sub(began) <= HAND_OVER_MS }
+
+/// Two passes of a retiring room further apart than this: the console slept between them.
+const RETIRING_GAP_MS: u64 = 2_000;
+
+/// Whether a room whose creator left Local Wireless is kept for its hand-over.
+pub(crate) fn retires(state: Option<Handover>) -> bool { RETIRING_TRAFFIC && state == Some(Handover::Running) }
+
+/// One pass of a retiring room: Ok to serve it, or why it ends now. `began`: when its
+/// hand-over began; `last`: its last pass; `superseded`: this console asks for, looks for
+/// or has another room; `io`: the worker may use the network at all.
+pub(crate) fn retiring(state: Option<Handover>, began: u64, last: u64, now: u64, superseded: bool, io: bool) -> Result<(), &'static str> {
+    if superseded { return Err("new_room"); }
+    if !io { return Err("io"); }
+    if now.saturating_sub(last) > RETIRING_GAP_MS { return Err("sleep"); }
+    match state {
+        Some(Handover::Done) => Err("done"),
+        Some(Handover::Running) if now.saturating_sub(began) <= HAND_OVER_MS => Ok(()),
+        Some(Handover::Running) => Err("timeout"),
+        Some(Handover::Failed) | None => Err("failed"),
+    }
+}
 /// What a hand-over shows in the room's status line.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Notice {
@@ -129,70 +200,41 @@ impl Default for Hold {
 
 pub static HOLD: Hold = Hold::new();
 
-/// What a retiring creator may still send its room's members once its part is over: OFF.
-/// With it off the creator's room sends nothing of the kind and the code that would is
-/// not reached. Scope when on, and only then: the retiring room, to its members' own
-/// addresses, control frames of the hand-over alone, for at most twenty seconds, ended at
-/// once by a new room, by sleep or by leaving the game.
-pub const RETIRING_TRAFFIC: bool = false;
-
-/// How long a retiring creator's room may still send.
-const RETIRING_MS: u64 = 20_000;
-
-/// What a datagram of a retiring creator's room is.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Clone, Copy)]
-pub enum Outgoing<'a> {
-    /// A room message, as queued for a member.
-    Room(&'a [u8]),
-    /// The transport's own acknowledgement or keep-alive: no payload of the room's.
-    Transport,
-}
-
-/// The whole of what a retiring creator's room may still send, for the room transport to
-/// ask before each datagram once the creator's part is over. Nothing asks it yet: what
-/// would carry such a datagram past the end of the creator's visit is not written, and
-/// with the switch off `begin` gives nothing to ask.
-#[cfg_attr(not(test), allow(dead_code))]
-pub struct Retiring {
-    until: u64,
-    members: [Option<std::net::SocketAddrV4>; 7],
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-impl Retiring {
-    /// At the end of the creator's part, for the members' own addresses. None with the
-    /// switch off.
-    pub fn begin(members: impl Iterator<Item = std::net::SocketAddrV4>, now: u64) -> Option<Self> {
-        Self::begin_if(RETIRING_TRAFFIC, members, now)
-    }
-
-    fn begin_if(on: bool, members: impl Iterator<Item = std::net::SocketAddrV4>, now: u64) -> Option<Self> {
-        if !on { return None; }
-        let mut kept = [None; 7];
-        for (slot, member) in kept.iter_mut().zip(members) { *slot = Some(member); }
-        Some(Self { until: now + RETIRING_MS, members: kept })
-    }
-
-    /// Whether `datagram` may go to `to` at `now`: only to a member's own address, only
-    /// within the twenty seconds, and only a sealed control frame of the room or the
-    /// transport's own acknowledgement or keep-alive. No room packet, no roster, no reply
-    /// to a join, nothing to anybody else.
-    pub fn permits(&self, to: std::net::SocketAddrV4, datagram: Outgoing<'_>, now: u64) -> bool {
-        now < self.until && self.members.contains(&Some(to)) && match datagram {
-            Outgoing::Room(message) => message.first() == Some(&crate::model::CONTROL_MESSAGE),
-            Outgoing::Transport => true,
-        }
-    }
-
-    /// A new room, sleep or leaving the game: over at once.
-    pub fn end(&mut self) { self.until = 0; }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_creators_leaving_starts_a_hand_over_and_waits_for_its_end_and_no_longer() {
+        use Handover::{Done, Failed, Running};
+        // No native room was left: nothing, whatever else is true.
+        assert_eq!(exit(false, true, false, None, 0, 0), Exit::Stay);
+        assert_eq!(exit(false, true, false, Some(Running), 0, 0), Exit::Stay);
+        // Left with a guest in the room: a hand-over starts.
+        assert_eq!(exit(true, true, false, None, 0, 100), Exit::Begin);
+        // Alone, or in a room that was taken over: as before, the room ends.
+        assert_eq!(exit(true, false, false, None, 0, 100), Exit::Leave(""));
+        // The hold's hand-over runs and the creator backs out: its leaving waits on that
+        // one, with the time that one has left.
+        assert_eq!(exit(true, true, false, Some(Running), 40, 100), Exit::Begin);
+        assert_eq!(exit(true, true, true, Some(Running), 40, 40 + HAND_OVER_MS), Exit::Stay);
+        assert_eq!(exit(true, true, true, Some(Running), 40, 41 + HAND_OVER_MS), Exit::Leave("timeout"));
+        // One that ended before the creator left is not waited on again.
+        assert_eq!(exit(true, true, false, Some(Done), 40, 100), Exit::Leave(""));
+        assert_eq!(exit(true, true, false, Some(Failed), 40, 100), Exit::Leave(""));
+        // Waiting: a second native room left (on record again or not yet at the list) and
+        // a guest that left meanwhile change nothing, and the deadline does not move.
+        for (left, guests) in [(true, true), (false, true), (true, false), (false, false)] {
+            assert_eq!(exit(left, guests, true, Some(Running), 100, 100 + HAND_OVER_MS), Exit::Stay);
+            assert_eq!(exit(left, guests, true, Some(Done), 100, 5_000), Exit::Leave("done"));
+            assert_eq!(exit(left, guests, true, Some(Failed), 100, 5_000), Exit::Leave("failed"));
+            // Its time is over, as after a sleep that the clock ran through.
+            assert_eq!(exit(left, guests, true, Some(Running), 100, 101 + HAND_OVER_MS), Exit::Leave("timeout"));
+            assert_eq!(exit(left, guests, true, Some(Running), 100, 3_600_000), Exit::Leave("timeout"));
+        }
+        // A hand-over that is gone without an end counts as one that did not finish.
+        assert_eq!(exit(true, true, true, None, 100, 200), Exit::Leave("failed"));
+    }
     #[test]
     fn a_press_cannot_move_between_rooms_or_across_the_first_guests_arrival() {
         let (hold, mut since) = (Hold::new(), None);
@@ -269,32 +311,27 @@ mod tests {
     }
 
     #[test]
-    fn a_retiring_creator_sends_nothing_with_the_switch_off_and_only_its_scope_with_it_on() {
-        let [first, second, other]: [std::net::SocketAddrV4; 3] = ["203.0.113.5:4000", "198.51.100.7:4000", "192.0.2.9:4000"].map(|a| a.parse().unwrap());
-        // Off in this build: there is nothing to ask, so nothing is sent.
-        const { assert!(!RETIRING_TRAFFIC) };
-        assert!(Retiring::begin([first, second].into_iter(), 1_000).is_none());
-        assert!(Retiring::begin_if(false, [first, second].into_iter(), 1_000).is_none());
-        // On: the members' own addresses, sealed control frames and the transport's own
-        // acknowledgements, for twenty seconds.
-        let mut retiring = Retiring::begin_if(true, [first, second].into_iter(), 1_000).unwrap();
-        let control = [crate::model::CONTROL_MESSAGE, 1, 2, 3];
-        assert!(retiring.permits(first, Outgoing::Room(&control), 1_000));
-        assert!(retiring.permits(second, Outgoing::Transport, 20_999));
-        // Not to anybody else, not a room packet, a roster, a forwarded pair frame or an
-        // empty message, and not after the twenty seconds.
-        assert!(!retiring.permits(other, Outgoing::Room(&control), 1_000));
-        assert!(!retiring.permits(other, Outgoing::Transport, 1_000));
-        for kind in [5, 6, 2, crate::model::PAIR_MESSAGE, crate::model::CHALLENGE_MESSAGE] {
-            assert!(!retiring.permits(first, Outgoing::Room(&[kind, 1, 2, 3]), 1_000), "{kind}");
-        }
-        assert!(!retiring.permits(first, Outgoing::Room(&[]), 1_000));
-        assert!(!retiring.permits(first, Outgoing::Room(&control), 21_000));
-        assert!(!retiring.permits(first, Outgoing::Transport, 21_000));
-        // A new room, sleep or leaving the game ends it at once.
-        assert!(retiring.permits(first, Outgoing::Transport, 2_000));
-        retiring.end();
-        assert!(!retiring.permits(first, Outgoing::Transport, 2_000));
-        assert!(!retiring.permits(first, Outgoing::Room(&control), 2_000));
+    fn a_retiring_room_is_kept_for_a_running_hand_over_alone_and_ends_at_once_on_everything_else() {
+        use Handover::{Done, Failed, Running};
+        const { assert!(RETIRING_TRAFFIC) };
+        // The socket's own bound: the hand-over's twenty seconds and not one millisecond more.
+        assert!(window(1_000, 1_000) && window(1_000, 1_000 + HAND_OVER_MS) && !window(1_000, 1_001 + HAND_OVER_MS));
+        // Only a hand-over that runs keeps the room past the creator's visit.
+        assert!(retires(Some(Running)));
+        assert!(!retires(None) && !retires(Some(Done)) && !retires(Some(Failed)));
+        // Served pass after pass until the hand-over's own deadline, and not past it.
+        assert_eq!(retiring(Some(Running), 1_000, 1_000, 1_010, false, true), Ok(()));
+        assert_eq!(retiring(Some(Running), 1_000, 20_990, 1_000 + HAND_OVER_MS, false, true), Ok(()));
+        assert_eq!(retiring(Some(Running), 1_000, 20_990, 1_001 + HAND_OVER_MS, false, true), Err("timeout"));
+        // Over with the hand-over, whichever way it went.
+        assert_eq!(retiring(Some(Done), 1_000, 5_000, 5_010, false, true), Err("done"));
+        assert_eq!(retiring(Some(Failed), 1_000, 5_000, 5_010, false, true), Err("failed"));
+        assert_eq!(retiring(None, 1_000, 5_000, 5_010, false, true), Err("failed"));
+        // A new room, leaving the game and sleep end it before anything else is looked at.
+        assert_eq!(retiring(Some(Running), 1_000, 5_000, 5_010, true, true), Err("new_room"));
+        assert_eq!(retiring(Some(Done), 1_000, 5_000, 5_010, true, false), Err("new_room"));
+        assert_eq!(retiring(Some(Running), 1_000, 5_000, 5_010, false, false), Err("io"));
+        assert_eq!(retiring(Some(Running), 1_000, 5_000, 5_000 + RETIRING_GAP_MS, false, true), Ok(()));
+        assert_eq!(retiring(Some(Running), 1_000, 5_000, 5_001 + RETIRING_GAP_MS, false, true), Err("sleep"));
     }
 }

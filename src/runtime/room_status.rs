@@ -25,6 +25,9 @@ pub(super) enum Status {
     /// A room by code during or after a hand-over: what the hand-over says, or the line of
     /// a host that took the room over, which shows no code. The flag is true on a host.
     Handover(Option<crate::p2p::handover::Notice>, Occupancy, bool),
+    /// The creator's leaving waited on its hand-over and the room is left: what the
+    /// hand-over came to stays in the line.
+    Handed(crate::p2p::handover::Notice),
 }
 
 static LINE: Mutex<(Status, [u8; 96], u64)> = Mutex::new((Status::Idle, [0; 96], 0));
@@ -68,6 +71,7 @@ fn text(value: Status) -> String {
         Status::ByCode(None, n, _) => format!("Room by code · connected · {n}"),
         Status::Handover(Some(notice), ..) => notice.text().into(),
         Status::Handover(None, n, _) => crate::p2p::handover::host_line(n),
+        Status::Handed(notice) => notice.text().into(),
         Status::Failed(reason) => match reason {
             // restriction: LW-SCOPE
             "unavailable: not in local wireless" => "Unavailable outside Local Wireless",
@@ -119,7 +123,7 @@ fn form_status(value: Status) {
         Status::Hosting(_, _, n, _) => (State::Hosting, Class::None, room(n)),
         Status::Regional(..) => (State::Online, Class::None, None),
         Status::Account(_) => (State::Account, Class::None, None),
-        Status::Left => (State::Left, Class::None, None),
+        Status::Left | Status::Handed(_) => (State::Left, Class::None, None),
         Status::Finding => (State::Connecting, Class::None, None),
         Status::ByCode(_, n, host) | Status::Handover(_, n, host) => (if host { State::Hosting } else { State::Joined }, Class::None, room(n)),
         Status::Failed(reason) => { let class = Class::of(reason); (class.state(), class, None) }
@@ -140,6 +144,7 @@ fn fixed_part(value: Status, text: &str) -> String {
         Status::ByCode(None, ..) => "Room by code".into(),
         Status::Handover(Some(notice), ..) => notice.fixed().into(),
         Status::Handover(None, ..) => "Room".into(),
+        Status::Handed(notice) => notice.fixed().into(),
         Status::Idle | Status::Pending | Status::Account(_) | Status::Left | Status::Failed(_) | Status::Finding => text.to_owned(),
     }
 }
