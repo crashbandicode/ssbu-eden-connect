@@ -183,6 +183,26 @@ impl MigrationState {
         })
     }
 
+    /// Model the binding produced by opening an authenticated snapshot in a
+    /// native debug fixture. Keep `live_channel` alive while testing adoption.
+    #[cfg(all(
+        feature = "host-test-fixtures",
+        debug_assertions,
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    pub fn bind_for_host_test(
+        mut self, cohort: &AuthorityRoster, live_channel: &Arc<()>,
+    ) -> Option<Self> {
+        if self.cohort.is_some()
+            || cohort.scope() != (self.room, self.roster_generation)
+            || !cohort.members().eq(self.members.iter().flatten().map(|route| route.member))
+        {
+            return None;
+        }
+        self.bind_cohort(cohort.fingerprint(), Arc::downgrade(live_channel));
+        Some(self)
+    }
+
     // Only an authenticated, current snapshot can authorize adoption. A
     // locally constructed or decoded snapshot alone conveys no authority.
     pub(super) fn bind_cohort(&mut self, hash: [u8; 32], live: Weak<()>) {
@@ -444,6 +464,40 @@ mod tests {
 
     fn fake_code(byte: u8) -> RoomCode {
         RoomCode::parse([byte; 8]).unwrap()
+    }
+
+    #[cfg(all(
+        feature = "host-test-fixtures",
+        debug_assertions,
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn host_fixture_binds_only_the_same_roster_and_tracks_its_channel() {
+        let room = [1; 16];
+        let voter = |n| Voter::new(room, [n; 16], &mut |bytes: &mut [u8]| {
+            bytes.fill(n);
+            Ok(())
+        }).unwrap().identity();
+        let votes = [voter(2), voter(3)];
+        let cohort = AuthorityRoster::new(room, 4, &votes).unwrap();
+        let wrong_generation = AuthorityRoster::new(room, 5, &votes).unwrap();
+        let wrong_member = AuthorityRoster::new(room, 4, &[votes[0], voter(4)]).unwrap();
+        let mut members = [None; 8];
+        for (slot, n) in members.iter_mut().zip(2..=3) {
+            *slot = Some(MemberRoute {
+                member: [n; 16], virtual_ip: Ipv4Addr::new(10, 0, 0, n),
+            });
+        }
+        let snapshot = || MigrationState::new((room, 1, 4), 4, None, members).unwrap();
+        let live = Arc::new(());
+        assert!(!snapshot().eligible(&cohort, None));
+        assert!(snapshot().bind_for_host_test(&wrong_generation, &live).is_none());
+        assert!(snapshot().bind_for_host_test(&wrong_member, &live).is_none());
+        let bound = snapshot().bind_for_host_test(&cohort, &live).unwrap();
+        assert!(bound.eligible(&cohort, None));
+        drop(live);
+        assert!(!bound.eligible(&cohort, None));
+        assert!(bound.bind_for_host_test(&cohort, &Arc::new(())).is_none());
     }
 
     #[test]

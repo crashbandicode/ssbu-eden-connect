@@ -38,6 +38,7 @@ pub mod mark {
     pub const LAN_SOLICIT_SENT: u32 = 32;
     pub const LAN_SOLICIT_REFUSED: u32 = 33;
     pub const LAN_SOLICIT_CHALLENGE: u32 = 34;
+    pub const DUPLICATE_JOIN_GROUP: u32 = 35;
 }
 
 const LIMIT: usize = 32;

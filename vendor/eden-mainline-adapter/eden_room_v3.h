@@ -51,6 +51,8 @@ typedef struct { uint32_t step, elapsed_ms; } eden_room_v3_mark;
 #define EDEN_ROOM_V3_MARK_LAN_SOLICIT_SENT UINT32_C(32)
 #define EDEN_ROOM_V3_MARK_LAN_SOLICIT_REFUSED UINT32_C(33)
 #define EDEN_ROOM_V3_MARK_LAN_SOLICIT_CHALLENGE UINT32_C(34)
+/* One mark per authenticated rejection for an attaching or active Join group. */
+#define EDEN_ROOM_V3_MARK_DUPLICATE_JOIN_GROUP UINT32_C(35)
 
 typedef struct eden_room_v3_handle eden_room_v3_handle;
 typedef uint32_t (*eden_room_v3_entropy)(void*, uint8_t*, size_t);

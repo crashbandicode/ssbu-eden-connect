@@ -1889,7 +1889,12 @@ impl SecureRendezvous {
         if let Some(host) = &mut self.host {
             let invites = Self::host_invites(self.rotation.as_deref(), &self.current, frame.context.epoch, window, now);
             let clock = &self.clock;
-            match host.receive_timed(source, bytes, invites, now, entropy, || clock.now()) {
+            let before = host.duplicate_join_groups();
+            let outcome = host.receive_timed(source, bytes, invites, now, entropy, || clock.now());
+            if host.duplicate_join_groups() != before {
+                self.marks.push(mark::DUPLICATE_JOIN_GROUP, now.max(clock.now()));
+            }
+            match outcome {
                 Ok(Some(reply)) => {
                     if frame.kind == Message::Hello {
                         self.marks.push(mark::PUNCH_RECEIVED, now);
@@ -2592,6 +2597,77 @@ mod tests {
         assert_eq!(guest.incompatible_frames(), 1);
         assert_eq!(guest.availability(0), Availability::Open);
         assert!(guest.take_handoff().is_none());
+    }
+
+    #[test]
+    fn duplicate_join_group_is_counted_only_after_confirmation() {
+        let time = 37_800;
+        let window = EpochWindow::at(time);
+        let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
+        for committed in [false, true] {
+            let dht = Rendezvous(crate::room::Room::new(bind, &[], false).unwrap());
+            let code = RoomCode::parse([b'1'; 8]).unwrap();
+            let mut room = SecureRendezvous::new_host(dht, 4, code, None, time, 0, &mut random).unwrap();
+            room.clock.fixed = Some(0);
+            room.dht.0.fixture_ack(room.routes.main.into(), room.generation);
+            room.tick(time, 0, &mut random).unwrap();
+            let host_route = room.bound();
+            // The first eight bytes identify the Join. Distinct suffixes
+            // establish distinct PAKE exchanges using that same Join group.
+            for (route, authenticated) in [(1, true), (2, false), (3, true)] {
+                let socket = UdpSocket::bind(bind).unwrap();
+                socket.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+                let peer = socket_addr(&socket);
+                let mut route_entropy = |out: &mut [u8]| {
+                    out[..8].fill(7);
+                    out[8..].fill(route);
+                    Ok(())
+                };
+                let mut guest = Guest::new(host_route, &room.current, 0, &mut route_entropy).unwrap();
+                for _ in 0..2 {
+                    let sent = *guest.outbound(0).unwrap();
+                    room.incoming(peer, &sent, window, 0, &mut random).unwrap();
+                    guest.receive(host_route, &packet(&socket), &room.current, 0, &mut random).unwrap();
+                }
+                let mut proof = *guest.outbound(0).unwrap();
+                guest.note_sent();
+                if !authenticated {
+                    proof[71] ^= 1;
+                }
+                room.incoming(peer, &proof, window, 0, &mut random).unwrap();
+                if route == 1 {
+                    guest.receive(host_route, &packet(&socket), &room.current, 0, &mut random).unwrap();
+                    let mut grant = [0; 256];
+                    let size = socket.recv(&mut grant).unwrap();
+                    guest.receive(host_route, &grant[..size], &room.current, 0, &mut random).unwrap();
+                    let session = guest.take_admitted().unwrap();
+                    if committed {
+                        let attachment = room.next_attachment().unwrap();
+                        let challenge = [8; 16];
+                        let fields = b"fixture join";
+                        let response = session.attach_proof(&challenge, fields).unwrap();
+                        assert!(room.verify_attach(attachment.seat, peer, 0, &challenge, fields, &response));
+                        assert!(room.attached(attachment.seat, 0));
+                    }
+                } else {
+                    socket.set_read_timeout(None).unwrap();
+                    socket.set_nonblocking(true).unwrap();
+                    let mut buf = [0; 256];
+                    assert_eq!(socket.recv(&mut buf).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                    // The consumed exchange cannot add another mark on replay.
+                    room.incoming(peer, &proof, window, 0, &mut random).unwrap();
+                }
+                let count = std::iter::from_fn(|| room.next_mark())
+                    .filter(|mark| mark.step == mark::DUPLICATE_JOIN_GROUP)
+                    .count();
+                assert_eq!(count, usize::from(route == 3));
+                assert_eq!(room.host.as_ref().unwrap().duplicate_join_groups(), u32::from(route == 3));
+            }
+            let occupancy = room.occupancy(0).unwrap();
+            assert_eq!(occupancy.members, if committed { 2 } else { 1 });
+            assert_eq!(occupancy.attaching, u8::from(!committed));
+            assert_eq!(occupancy.reserved, 0);
+        }
     }
 
     #[test]

@@ -136,6 +136,7 @@ pub struct Host {
     active_members: Option<Arc<Mutex<ActiveMembers>>>,
     monotonic_ms: u64,
     hello_credit: u64,
+    duplicate_join_groups: u32,
 }
 
 impl Host {
@@ -185,6 +186,7 @@ impl Host {
             active_members: None,
             monotonic_ms: now_ms,
             hello_credit: HELLO_BURST,
+            duplicate_join_groups: 0,
         })
     }
 
@@ -235,6 +237,10 @@ impl Host {
         }
         self.hello_credit -= HELLO_INTERVAL_MS;
         true
+    }
+
+    pub(super) fn duplicate_join_groups(&self) -> u32 {
+        self.duplicate_join_groups
     }
 
     pub(super) fn final_send_pending(&self) -> bool {
@@ -488,7 +494,12 @@ impl Host {
         let mut member_control = None;
         if let Some(seats) = &mut self.seats {
             let attempt_group = super::wire::join_group(id.context.guest);
-            if self.completed.len() == REPLAY_LIMIT || seats.has_confirmed_attempt(attempt_group) {
+            if seats.has_confirmed_attempt(attempt_group) {
+                self.duplicate_join_groups = self.duplicate_join_groups.saturating_add(1);
+                self.release_reservation(pending.seat);
+                return Ok(None);
+            }
+            if self.completed.len() == REPLAY_LIMIT {
                 self.release_reservation(pending.seat);
                 return Ok(None);
             }
