@@ -1244,6 +1244,126 @@ mod tests {
         exercise_recovery(true);
     }
 
+    // A scripted clock and channel allow replay at the exact reviewed scheduler.
+    // Record only a side label and a time; this fixture never opens a socket.
+    #[test]
+    fn r739_silent_recovery_cadence_and_heal() {
+        use std::collections::VecDeque;
+
+        const DIRECT_ONE_WAY_MS: u64 = 25;
+        const HUB_ONE_WAY_MS: u64 = 30;
+        const ROW_END_MS: u64 = 240_000;
+
+        let run = |heal_ms: u64, right_start_ms: u64, collect: bool| {
+            let (a, b, _live) = pair();
+            let mut peers = [a, b];
+            let addr = [
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7),
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8),
+            ];
+            let mut budget = [RecoverySends::new(), RecoverySends::new()];
+            let mut entropy = [|out: &mut [u8]| { out.fill(9); Ok(()) }; 2];
+            let mut wire = [0; 96];
+            let mut plain = [0; 64];
+            let mut flights: VecDeque<(u64, usize, RecoverySend)> = VecDeque::new();
+            let mut control: VecDeque<(u64, usize, Vec<u8>)> = VecDeque::new();
+            let mut trace = [Vec::new(), Vec::new()];
+            let mut offered = [false; 2];
+            let mut proved_at = None;
+            let len = peers[0].fallback(&mut wire).unwrap();
+            assert_eq!(peers[1].open(Transport::Hub, &wire[..len], &mut plain),
+                Some(PairPacket::Fallback));
+            for now in 0..=if collect { 120_000 } else { ROW_END_MS } {
+                while flights.front().is_some_and(|(at, ..)| *at == now) {
+                    let (_, dst, datagram) = flights.pop_front().unwrap();
+                    peers[dst].receive_direct_recovery(
+                        addr[1 - dst], &datagram.packet, now, &mut entropy[dst],
+                    );
+                }
+                while control.front().is_some_and(|(at, ..)| *at == now) {
+                    let (_, dst, frame) = control.pop_front().unwrap();
+                    match peers[dst].open(Transport::Hub, &frame, &mut plain) {
+                        Some(PairPacket::AcceptedOffer(offer)) => {
+                            let n = peers[dst].acknowledge_direct(offer, &mut wire).unwrap();
+                            control.push_back((now + HUB_ONE_WAY_MS, 1 - dst, wire[..n].to_vec()));
+                        }
+                        Some(PairPacket::DirectActive) => {}
+                        _ => offered[1 - dst] = false,
+                    }
+                }
+                for side in 0..2 {
+                    if side == 1 && now < right_start_ms {
+                        continue;
+                    }
+                    if let Some(send) = peers[side].poll_direct_recovery(
+                        &mut budget[side], Some(addr[1 - side]), now, &mut entropy[side],
+                    ) {
+                        if collect {
+                            trace[side].push(now);
+                        }
+                        if now >= heal_ms {
+                            flights.push_back((now + DIRECT_ONE_WAY_MS, 1 - side, send));
+                        }
+                    }
+                    if peers[side].transport.endpoint().is_none() {
+                        offered[side] = false;
+                    }
+                    if !offered[side] {
+                        if let Some(n) = peers[side].offer_direct(&mut wire) {
+                            offered[side] = true;
+                            control.push_back((now + HUB_ONE_WAY_MS, 1 - side, wire[..n].to_vec()));
+                        }
+                    }
+                }
+                if peers.iter().all(|peer| peer.transport.endpoint().is_some()) {
+                    proved_at.get_or_insert(now);
+                }
+                if peers.iter().all(|peer| peer.transport.both_direct()) {
+                    let (path, n) = peers[0].seal_data(b"after heal", &mut wire).unwrap();
+                    assert!(matches!(path, Transport::Direct(_)));
+                    assert_eq!(peers[1].open(Transport::Direct(addr[0]), &wire[..n], &mut plain),
+                        Some(PairPacket::Data(10)));
+                    return (trace, proved_at, Some(now));
+                }
+            }
+            (trace, proved_at, None)
+        };
+
+        for offset in [0, 400] {
+            let (trace, proof, resumed) = run(u64::MAX, offset, true);
+            assert_eq!(&trace[0][..5], &[1_000, 3_000, 7_000, 15_000, 31_000]);
+            assert_eq!(&trace[1][..5], &[1_000 + offset, 3_000 + offset,
+                7_000 + offset, 15_000 + offset, 31_000 + offset]);
+            for side in &trace {
+                assert_eq!(side.iter().take_while(|&&time| time < 60_000).count(), 5);
+            }
+            assert_eq!((proof, resumed), (None, None));
+            println!("R739 silent offset_ms={offset} left_ms={:?} right_ms={:?}", trace[0], trace[1]);
+
+            let mut successes = Vec::new();
+            let mut missing = 0;
+            for heal in (0..120_000).step_by(1_000) {
+                let (_, proof, resumed) = run(heal, offset, false);
+                if [2_000, 5_000, 12_000, 20_000, 50_000].contains(&heal) {
+                    println!("R741 cut offset_ms={offset} heal_ms={heal} proof_ms={:?} direct_ms={:?}",
+                        proof.map(|at| at - heal), resumed.map(|at| at - heal));
+                }
+                match resumed {
+                    Some(at) => successes.push((at - heal, proof.unwrap() - heal, heal)),
+                    None => missing += 1,
+                }
+            }
+            assert_eq!(missing, 0);
+            successes.sort_unstable();
+            let mid = successes[successes.len() / 2];
+            let slow = successes.last().unwrap();
+            println!(
+                "R739 healed offset_ms={offset} samples=120 missing={missing} best={:?} median={mid:?} worst={slow:?} tuple=(resume_ms,proof_ms,heal_at_ms)",
+                successes.first().unwrap(),
+            );
+        }
+    }
+
     fn exercise_recovery(change_term: bool) {
         let (mut a, mut b, _live) = pair();
         let address_a = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7);

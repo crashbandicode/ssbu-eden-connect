@@ -7,11 +7,17 @@ use sha2::{Digest, Sha256};
 use super::pairs::{Flight, PairIdentity, ProbeKey, RouteProof, PROBE_LEN, RECOVERY_MAGIC};
 use super::Entropy;
 
-const STEP_MS: [u64; 4] = [1_000, 2_000, 4_000, 8_000];
+const STEP_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 16_000];
 const WORKER_SPACING_MS: u64 = 200;
 const STEADY_WINDOW_MS: u64 = 60_000;
 const STEADY_SENDS: usize = 6;
 const ROUND_SENDS: u8 = 3;
+// At most three local openings overlap at 1/3/7/15/31 s. Keep one slot
+// for a matching authenticated peer opening without evicting a local proof.
+const PROOF_SLOTS: usize = 4;
+// All fast openings and their replies share this physical-send allowance.
+const FAST_SENDS: u8 = 12;
+const FAST_SPAN_MS: u64 = STEP_MS[1] + STEP_MS[2] + STEP_MS[3] + STEP_MS[4];
 const STABLE_MS: u64 = 30_000;
 const EVIDENCE_GAP_MS: u64 = 5_000;
 pub(super) const PROOF_WINDOW_MS: u64 = 10_000;
@@ -46,87 +52,93 @@ impl RecoverySends {
     }
 }
 
-/// A pair keeps these debits over a route change or a recovered fast phase.
-/// The six-send window stays in force even when a deferred round crosses into
-/// another minute. Fast and steady work share the room dispatch opportunity.
+/// Probe scheduling and physical send debits are separate from proof expiry.
 pub(super) struct Timing {
-    next_round_ms: u64,
+    first_probe_ms: u64,
+    next_probe_ms: u64,
     opened: u64,
-    fast_remaining: u8,
-    remaining: u8,
-    steady: bool,
+    fast_remaining: usize,
+    fast_sends: u8,
     sent_in_steady: [Option<u64>; STEADY_SENDS],
 }
 
 impl Timing {
     pub(super) fn new(now_ms: u64) -> Self {
+        let first_probe_ms = now_ms.saturating_add(STEP_MS[0]);
         Self {
-            next_round_ms: now_ms.saturating_add(STEP_MS[0]),
+            first_probe_ms,
+            next_probe_ms: first_probe_ms,
             opened: 0,
-            fast_remaining: STEP_MS.len() as u8,
-            remaining: 0,
-            steady: false,
+            fast_remaining: STEP_MS.len(),
+            fast_sends: FAST_SENDS,
             sent_in_steady: [None; STEADY_SENDS],
         }
     }
 
     pub(super) fn due(&self, now_ms: u64) -> bool {
-        now_ms >= self.next_round_ms && self.opened < u64::MAX
+        now_ms >= self.next_probe_ms && self.opened < u64::MAX
     }
 
-    fn can_stage(&self, now_ms: u64) -> bool {
-        self.opened < u64::MAX
-            && self.next_round_ms < now_ms.saturating_add(PROOF_WINDOW_MS)
+    fn fast_probe(&self) -> bool {
+        self.fast_remaining != 0
     }
 
-    pub(super) fn open(&mut self, scope: Scope, now_ms: u64) -> bool {
-        if !self.due(now_ms) {
-            return false;
-        }
+    fn fast_reply(&self, now_ms: u64) -> bool {
+        // In the absence of a usable local candidate, incoming replies
+        // still leave the fast phase after its nominal opening span.
+        self.fast_probe() && now_ms.saturating_sub(self.first_probe_ms) <= FAST_SPAN_MS
+    }
+
+    fn sent_probe(&mut self, scope: Scope, now_ms: u64) {
+        debug_assert!(self.due(now_ms));
         self.opened += 1;
-        self.steady = self.fast_remaining == 0;
         self.fast_remaining = self.fast_remaining.saturating_sub(1);
-        self.remaining = ROUND_SENDS;
-        let wait = if self.fast_remaining == 0 {
+        let delay = if self.fast_remaining == 0 {
             self.jitter(scope)
         } else {
-            STEP_MS[STEP_MS.len() - usize::from(self.fast_remaining)]
+            STEP_MS[STEP_MS.len() - self.fast_remaining]
         };
-        self.next_round_ms = now_ms.saturating_add(wait);
-        true
+        self.next_probe_ms = now_ms.saturating_add(delay);
     }
 
-    /// A failed or expired round makes the next opportunity relative to
-    /// termination, so overlapping timeouts cannot stack recovery work.
-    pub(super) fn ended(&mut self, scope: Scope, now_ms: u64) {
-        let wait = if self.fast_remaining == 0 {
-            self.jitter(scope)
+    fn credit(&self, fast: bool, now_ms: u64) -> bool {
+        now_ms >= self.first_probe_ms && if fast {
+            self.fast_sends != 0
         } else {
-            STEP_MS[STEP_MS.len() - usize::from(self.fast_remaining)]
-        };
-        self.remaining = 0;
-        self.next_round_ms = now_ms.saturating_add(wait);
+            self.sent_in_steady.iter().any(|slot| Self::expired_debit(*slot, now_ms))
+        }
     }
 
-    pub(super) fn charge(&mut self, room: &mut RecoverySends, now_ms: u64) -> bool {
-        if self.remaining == 0 || !room.available(now_ms) {
+    fn followup_credit(&self, fast: bool, now_ms: u64) -> bool {
+        // Leave at least one physical debit for each pending fast opening.
+        (!fast || usize::from(self.fast_sends) > self.fast_remaining)
+            && self.credit(fast, now_ms)
+    }
+
+    fn expired_debit(sent: Option<u64>, now_ms: u64) -> bool {
+        sent.is_none_or(|sent| now_ms.checked_sub(sent).is_some_and(|age| age >= STEADY_WINDOW_MS))
+    }
+
+    fn charge(&mut self, room: &mut RecoverySends, fast: bool, now_ms: u64) -> bool {
+        if !room.available(now_ms) || !self.credit(fast, now_ms) {
             return false;
         }
-        if self.steady {
-            let Some(slot) = self.sent_in_steady.iter_mut().find(|slot| {
-                slot.is_none_or(|sent| now_ms.checked_sub(sent).is_some_and(|age| age >= STEADY_WINDOW_MS))
-            }) else { return false; };
+        if fast {
+            self.fast_sends -= 1;
+        } else if let Some(slot) = self.sent_in_steady.iter_mut()
+            .find(|slot| Self::expired_debit(**slot, now_ms))
+        {
             *slot = Some(now_ms);
         }
         room.charge(now_ms);
-        self.remaining -= 1;
         true
     }
 
     pub(super) fn reset_fast(&mut self, now_ms: u64) {
-        self.fast_remaining = STEP_MS.len() as u8;
-        self.remaining = 0;
-        self.next_round_ms = now_ms.saturating_add(STEP_MS[0]);
+        self.fast_remaining = STEP_MS.len();
+        self.fast_sends = FAST_SENDS;
+        self.first_probe_ms = now_ms.saturating_add(STEP_MS[0]);
+        self.next_probe_ms = self.first_probe_ms;
     }
 
     fn jitter(&self, scope: Scope) -> u64 {
@@ -163,14 +175,15 @@ struct Attempt {
     proof: RouteProof,
     pending: Option<RecoverySend>,
     complete: bool,
-    admitted: bool,
+    fast: bool,
+    remaining: u8,
 }
 
 pub(super) struct DirectRecovery {
     timing: Timing,
     next_local: u64,
     last_remote: u64,
-    attempt: Option<Box<Attempt>>,
+    attempts: [Option<Box<Attempt>>; PROOF_SLOTS],
     scope: Option<(u64, u64)>,
     direct_evidence: Option<(u64, u64)>,
     stable: bool,
@@ -180,19 +193,21 @@ pub(super) struct DirectRecovery {
 impl DirectRecovery {
     pub fn new(now: u64) -> Self {
         Self {
-            timing: Timing::new(now), next_local: 1, last_remote: 0, attempt: None,
+            timing: Timing::new(now), next_local: 1, last_remote: 0, attempts: std::array::from_fn(|_| None),
             scope: None, direct_evidence: None, stable: false, restart: false,
         }
     }
 
     fn attempt(
-        round: u64, key: ProbeKey, now: u64, entropy: &mut impl Entropy,
+        round: u64, key: ProbeKey, now: u64, fast: bool, entropy: &mut impl Entropy,
     ) -> Option<Box<Attempt>> {
         let until = now.checked_add(PROOF_WINDOW_MS)?;
         let mut challenge = [0; 16];
         entropy.fill(&mut challenge).ok()?;
         let proof = RouteProof::new(key, challenge, until)?;
-        Some(Box::new(Attempt { round, until, proof, pending: None, complete: false, admitted: false }))
+        Some(Box::new(Attempt {
+            round, until, proof, pending: None, complete: false, fast, remaining: ROUND_SENDS,
+        }))
     }
 
     pub(super) fn expire(&mut self, scope: Scope, now: u64) -> bool {
@@ -201,28 +216,25 @@ impl DirectRecovery {
         if std::mem::take(&mut self.restart) {
             if self.stable {
                 self.timing.reset_fast(now);
-            } else {
-                self.timing.ended(scope, now);
             }
             self.stable = false;
         }
-        if self.attempt.as_ref().is_some_and(|attempt| changed || now >= attempt.until) {
-            if self.attempt.take().is_some_and(|attempt| attempt.admitted) {
-                self.timing.ended(scope, now);
+        let mut proved_route_expired = false;
+        for slot in &mut self.attempts {
+            if slot.as_ref().is_some_and(|attempt| changed || now >= attempt.until) {
+                proved_route_expired |= slot.take().is_some_and(|attempt| attempt.complete);
             }
-            return true;
         }
-        false
+        proved_route_expired
     }
 
     pub(super) fn proof(&self) -> Option<&RouteProof> {
-        self.attempt.as_ref().filter(|attempt| attempt.complete).map(|attempt| &attempt.proof)
+        self.attempts.iter().flatten().find(|attempt| attempt.complete).map(|attempt| &attempt.proof)
     }
 
-    /// Clear completed proof state without discarding the existing schedule or
-    /// the remote attempt watermark. The pair owns the installed route.
+    /// Clear proof state after ordered cutover. Preserve all send debits.
     pub(super) fn finish(&mut self) {
-        self.attempt = None;
+        self.attempts.fill_with(|| None);
     }
 
     pub(super) fn next(
@@ -230,83 +242,82 @@ impl DirectRecovery {
         room: &mut RecoverySends, now: u64, entropy: &mut impl Entropy,
     ) -> Option<RecoverySend> {
         self.expire(scope, now);
-        if !room.available(now) {
+        if !room.available(now) || self.proof().is_some() {
             return None;
         }
-        if self.attempt.is_none() {
-            if candidate.port() == 0 || !self.timing.due(now) {
-                return None;
+        // Reply to authenticated progress before starting an unrelated probe.
+        // An exhausted round cannot use another round's remaining credits.
+        for attempt in self.attempts.iter_mut().flatten() {
+            if attempt.remaining != 0 && attempt.pending.is_some()
+                && self.timing.followup_credit(attempt.fast, now)
+                && self.timing.charge(room, attempt.fast, now)
+            {
+                attempt.remaining -= 1;
+                attempt.complete = attempt.proof.route().is_some();
+                return attempt.pending.take();
             }
-            let round = self.next_local.checked_mul(2)?.checked_add(u64::from(scope.side))?;
-            let mut attempt = Self::attempt(
-                round, ProbeKey::recovery(scope.identity, scope.side, secret, scope.term, scope.roster, round),
-                now, entropy,
-            )?;
-            let packet = attempt.proof.probe(now)?;
-            attempt.pending = Some(RecoverySend { peer: candidate, packet });
-            self.next_local += 1;
-            self.attempt = Some(attempt);
         }
-        let attempt = self.attempt.as_mut()?;
-        attempt.pending.as_ref()?;
-        if !attempt.admitted {
-            if !self.timing.open(scope, now) {
-                return None;
-            }
-            attempt.admitted = true;
-        }
-        if !self.timing.charge(room, now) {
+        if candidate.port() == 0 || !self.timing.due(now) {
             return None;
         }
-        let send = attempt.pending.take();
-        if attempt.proof.route().is_some() {
-            attempt.complete = true;
+        let slot = self.attempts.iter_mut().find(|slot| slot.is_none())?;
+        let fast = self.timing.fast_probe();
+        if !self.timing.credit(fast, now) {
+            return None;
         }
-        send
+        let round = self.next_local.checked_mul(2)?.checked_add(u64::from(scope.side))?;
+        let key = ProbeKey::recovery(scope.identity, scope.side, secret, scope.term, scope.roster, round);
+        let mut attempt = Self::attempt(round, key, now, fast, entropy)?;
+        let packet = attempt.proof.probe(now)?;
+        if !self.timing.charge(room, fast, now) {
+            return None;
+        }
+        attempt.remaining -= 1;
+        self.timing.sent_probe(scope, now);
+        self.next_local += 1;
+        *slot = Some(attempt);
+        Some(RecoverySend { peer: candidate, packet })
     }
 
-    /// Authentication precedes allocating a candidate or adopting a new round.
-    /// A competing valid opening may select the canonical member's round but
-    /// can't replenish the current round's already-consumed send allowance.
+    /// Keep at most one peer-opened proof, which shares the pair's physical
+    /// debit with local proofs. Valid progress on a live round can be answered
+    /// immediately when the dispatcher has credit, independently of probe time.
     pub(super) fn receive(
         &mut self, scope: Scope, secret: &[u8; 32], from: SocketAddrV4,
         packet: &[u8], now: u64, entropy: &mut impl Entropy,
     ) -> Option<()> {
         self.expire(scope, now);
-        if !is_direct_recovery(packet) || from.port() == 0 {
+        if self.proof().is_some() || !is_direct_recovery(packet) || from.port() == 0 {
             return None;
         }
         let round = u64::from_be_bytes(packet[48..56].try_into().ok()?);
         if round < 2 {
             return None;
         }
-        if !self.attempt.as_ref().is_some_and(|attempt| attempt.round == round) {
-            let remote = 1 - scope.side;
-            if round % 2 != u64::from(remote) || round <= self.last_remote {
+        let slot = self.attempts.iter().position(|slot| {
+            slot.as_ref().is_some_and(|attempt| attempt.round == round)
+        });
+        let slot = if let Some(slot) = slot {
+            slot
+        } else {
+            let remote = u64::from(1 - scope.side);
+            if round % 2 != remote || round <= self.last_remote
+                || self.attempts.iter().flatten().any(|attempt| attempt.round % 2 == remote)
+            {
                 return None;
             }
-            match self.attempt.as_ref() {
-                Some(attempt) if attempt.complete || remote > scope.side
-                    || attempt.round % 2 != u64::from(scope.side) => return None,
-                None if !self.timing.can_stage(now) => return None,
-                _ => {}
-            }
+            let slot = self.attempts.iter_mut().position(|slot| slot.is_none())?;
             let key = ProbeKey::recovery(scope.identity, scope.side, secret, scope.term, scope.roster, round);
             if key.verify(packet)?.flight != Flight::Probe {
                 return None;
             }
-            let mut attempt = Self::attempt(round, key, now, entropy)?;
-            if let Some(previous) = self.attempt.as_ref() {
-                attempt.until = attempt.until.min(previous.until);
-                attempt.admitted = previous.admitted;
-            }
-            // Retain one authenticated early probe. Its reply waits for the
-            // already scheduled round and uses that round's ordinary debits.
+            let fast = self.timing.fast_reply(now);
+            self.attempts[slot] = Some(Self::attempt(round, key, now, fast, entropy)?);
             self.last_remote = round;
-            self.attempt = Some(attempt);
-        }
-        let attempt = self.attempt.as_mut()?;
-        if attempt.pending.is_some() || attempt.complete {
+            slot
+        };
+        let attempt = self.attempts[slot].as_mut()?;
+        if attempt.pending.is_some() {
             return None;
         }
         let action = attempt.proof.receive(from, packet, now)?;
@@ -324,7 +335,7 @@ impl DirectRecovery {
     }
 
     pub(super) fn fell_back(&mut self) {
-        self.attempt = None;
+        self.finish();
         self.direct_evidence = None;
         self.restart = true;
     }
@@ -403,7 +414,7 @@ mod tests {
         let mut invalid = probe.packet;
         invalid[PROBE_LEN - 1] ^= 1;
         assert!(right.receive(remote, &secret, left_addr, &invalid, 1_001, &mut right_entropy).is_none());
-        assert!(right.attempt.is_none());
+        assert!(right.attempts.iter().all(Option::is_none));
         assert!(right.receive(remote, &secret, left_addr, &probe.packet, 1_001, &mut right_entropy).is_some());
         assert!(right.next(remote, &secret, left_addr, &mut right_room, 1_399, &mut right_entropy).is_none());
         let answer = right.next(remote, &secret, left_addr, &mut right_room, 1_400, &mut right_entropy).unwrap();
@@ -418,24 +429,67 @@ mod tests {
     #[test]
     fn new_rounds_back_off_and_never_borrow_the_worker_slot() {
         let mut room = RecoverySends::new();
-        let mut left = Timing::new(0);
-        let mut right = Timing::new(0);
+        let mut timing = Timing::new(0);
         let scope = Scope { identity: identity(), side: 0, term: 4, roster: 5 };
-        assert!(!left.open(scope, 999));
-        for start in [1_000, 3_000, 7_000, 15_000] {
-            assert!(left.open(scope, start));
-            assert!(right.open(scope, start));
-            for offset in [0, 200, 400] {
-                assert!(left.charge(&mut room, start + offset));
-                assert!(!right.charge(&mut room, start + offset));
+        let mut sends = 0;
+        for start in [1_000, 3_000, 7_000, 15_000, 31_000] {
+            assert!(!timing.due(start - 1));
+            assert!(timing.due(start));
+            assert!(timing.charge(&mut room, true, start));
+            sends += 1;
+            timing.sent_probe(scope, start);
+            for offset in [200, 400] {
+                let now = start + offset;
+                if timing.followup_credit(true, now) {
+                    assert!(!timing.charge(&mut room, true, now - 1));
+                    assert!(timing.charge(&mut room, true, now));
+                    sends += 1;
+                }
             }
-            assert!(!left.charge(&mut room, start + 600));
-            assert!(right.charge(&mut room, start + 600));
         }
-        assert!(!left.due(44_999));
-        assert!(left.due(75_000));
-        left.reset_fast(100_000);
-        assert!(left.due(101_000));
+        // A saturated sequence retains all five opening opportunities and
+        // cannot spend more than the existing twelve physical fast debits.
+        assert_eq!(sends, 12);
+        assert!(!timing.charge(&mut room, true, 32_000));
+        assert!(!timing.due(60_999));
+        assert!(timing.due(91_000));
+        timing.reset_fast(100_000);
+        assert!(timing.due(101_000));
+    }
+
+    #[test]
+    fn late_answer_to_an_older_opening_survives_new_opening_but_not_new_term() {
+        use std::net::Ipv4Addr;
+
+        let scope = Scope { identity: identity(), side: 0, term: 4, roster: 5 };
+        let remote = Scope { side: 1, ..scope };
+        let next_term = Scope { term: 5, roster: 6, ..scope };
+        let a = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
+        let b = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2);
+        let secret = [9; 32];
+        let mut a_entropy = |bytes: &mut [u8]| { bytes.fill(10); Ok(()) };
+        let mut b_entropy = |bytes: &mut [u8]| { bytes.fill(11); Ok(()) };
+        let mut a_budget = RecoverySends::new();
+        let mut b_budget = RecoverySends::new();
+        let mut left = DirectRecovery::new(0);
+        let mut right = DirectRecovery::new(0);
+        let early = left.next(scope, &secret, b, &mut a_budget, 1_000, &mut a_entropy).unwrap();
+        let retry = left.next(scope, &secret, b, &mut a_budget, 3_000, &mut a_entropy).unwrap();
+        assert_ne!(&early.packet[48..56], &retry.packet[48..56]);
+
+        // The reply and following proof flights still use the first opening.
+        assert!(right.receive(remote, &secret, a, &early.packet, 6_500, &mut b_entropy).is_some());
+        let answer = right.next(remote, &secret, a, &mut b_budget, 6_500, &mut b_entropy).unwrap();
+        assert!(left.receive(scope, &secret, b, &answer.packet, 6_501, &mut a_entropy).is_some());
+        let confirm = left.next(scope, &secret, b, &mut a_budget, 6_501, &mut a_entropy).unwrap();
+        assert_eq!(&early.packet[48..56], &confirm.packet[48..56]);
+        assert!(right.receive(remote, &secret, a, &confirm.packet, 6_502, &mut b_entropy).is_some());
+        let confirmed = right.next(remote, &secret, a, &mut b_budget, 6_700, &mut b_entropy).unwrap();
+        assert!(left.receive(scope, &secret, b, &confirmed.packet, 6_701, &mut a_entropy).is_some());
+        assert!(left.proof().is_some());
+        assert!(left.expire(next_term, 6_702));
+        assert!(left.proof().is_none());
+        assert!(left.receive(next_term, &secret, b, &confirmed.packet, 6_703, &mut a_entropy).is_none());
     }
 
     #[test]
@@ -443,6 +497,7 @@ mod tests {
         let scope = Scope { identity: identity(), side: 0, term: 4, roster: 5 };
         let mut state = DirectRecovery::new(0);
         state.timing.fast_remaining = 0;
+        state.timing.next_probe_ms = 50_000;
         state.record_direct(100);
         state.record_direct(30_100);
         state.fell_back();
@@ -463,26 +518,16 @@ mod tests {
     fn rolling_steady_limit_meters_deferred_replies_and_refills() {
         let mut room = RecoverySends::new();
         let mut timing = Timing::new(0);
-        timing.fast_remaining = 0;
-        let scope = Scope { identity: identity(), side: 0, term: 4, roster: 5 };
         for start in [1_000, 35_000] {
-            // Put the round at a known due time to isolate the rolling debit
-            // from the independently bounded jitter.
-            timing.next_round_ms = start;
-            assert!(timing.open(scope, start));
             for offset in [0, 200, 400] {
-                assert!(timing.charge(&mut room, start + offset));
+                assert!(timing.charge(&mut room, false, start + offset));
             }
         }
-        timing.next_round_ms = 60_999;
-        assert!(timing.open(scope, 60_999));
-        assert!(!timing.charge(&mut room, 60_999));
-        assert!(timing.charge(&mut room, 61_000));
-        assert!(!timing.charge(&mut room, 61_199));
-        assert!(timing.charge(&mut room, 61_200));
-        timing.ended(scope, 61_201);
-        assert!(!timing.charge(&mut room, 61_400));
-        assert!(!timing.due(91_200));
-        assert!(timing.due(121_201));
+        assert!(!timing.charge(&mut room, false, 60_999));
+        assert!(timing.charge(&mut room, false, 61_000));
+        assert!(!timing.charge(&mut room, false, 61_199));
+        assert!(timing.charge(&mut room, false, 61_200));
+        assert!(!timing.charge(&mut room, false, 61_399));
+        assert!(timing.charge(&mut room, false, 61_400));
     }
 }
