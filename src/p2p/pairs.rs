@@ -346,6 +346,9 @@ impl Link {
                 }
                 None
             }
+            // A signed authority message from this member. Nothing reads one yet, and the
+            // frame alone gives its sender nothing.
+            PairPacket::Authority(_) => None,
         }
     }
 }
