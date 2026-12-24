@@ -7,6 +7,8 @@ pub(crate) mod code;
 pub(crate) mod admission;
 pub(crate) mod authority;
 pub(crate) mod gate;
+#[cfg(test)]
+mod joiners;
 pub(crate) mod pairs;
 pub(crate) mod routing_cache;
 pub(crate) mod state;
