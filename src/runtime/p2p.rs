@@ -521,7 +521,7 @@ impl Attempt {
             // An answer to an earlier room's job is dropped here.
             if std::mem::take(&mut self.job) {
                 match prepared {
-                    Some(Prepared::Keys(derived)) => if room.complete_host_derivation(derived).is_err() { event("p2p keys unavailable"); },
+                    Some(Prepared::Keys(derived)) => if room.complete_host_derivation(derived).is_err() { event("p2p keys error"); },
                     // Only the pause this workspace was prepared for takes it, and only while
                     // a code screen is still up. Otherwise it is dropped here.
                     Some(Prepared::Space(revision, Ok(space))) => if self.paused == Some(revision) && code_screen {
@@ -534,7 +534,7 @@ impl Attempt {
                     },
                     Some(Prepared::Space(_, Err(_))) | None => {
                         self.retry_at = now + RESUME_RETRY_MS;
-                        event("p2p keys unavailable");
+                        event("p2p keys error");
                     }
                     Some(Prepared::Reopened(derived)) => match room.finish_reopen(derived, utc, now, &mut fill) {
                         Ok(true) => {
@@ -542,7 +542,7 @@ impl Attempt {
                             event("p2p admission reopened");
                         }
                         Ok(false) => (),
-                        Err(_) => event("p2p keys unavailable"),
+                        Err(_) => event("p2p keys error"),
                     },
                 }
             }
@@ -581,7 +581,7 @@ impl Attempt {
         };
         match started {
             Some(true) => self.job = true,
-            Some(false) => event("p2p keys helper unavailable"),
+            Some(false) => event("p2p keys helper not started"),
             None => (),
         }
     }

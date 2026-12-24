@@ -4,7 +4,6 @@
 //! publish the code, the session key, the password, ids, nonces, addresses or ports.
 pub(crate) mod cancel;
 pub(crate) mod code;
-#[cfg(test)]
 pub(crate) mod admission;
 pub(crate) mod gate;
 pub(crate) mod routing_cache;

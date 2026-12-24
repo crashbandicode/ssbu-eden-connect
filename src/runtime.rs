@@ -476,7 +476,7 @@ fn follow_seats(search: &mut p2p::Attempt, server: &mut crate::server::Server<Ud
     let Some(members) = gate.members() else { return };
     members.retain(|peer| search.holds(peer));
     for peer in search.held() {
-        if !members.admit(peer) { event("p2p seat unavailable"); }
+        if !members.admit(peer) { event("p2p seat set full"); }
     }
 }
 
