@@ -81,7 +81,7 @@ impl Elector {
         let (_, votes) = votes.split_first()?;
         let mut ballots = [Ballot { member: [0; MEMBER_ID], signature: [0; 64] }; CERTIFICATE_VOTES];
         let mut count = 0;
-        for (slot, vote) in ballots.iter_mut().zip(votes.chunks_exact(BALLOT_BYTES)) {
+        for (slot, vote) in ballots.iter_mut().zip(votes.as_chunks::<BALLOT_BYTES>().0) {
             *slot = Ballot::decode(vote)?;
             count += 1;
         }
@@ -137,7 +137,7 @@ impl Candidacy {
         let mut body = [0; REFERENCE + 1 + CERTIFICATE_VOTES * BALLOT_BYTES];
         body[..REFERENCE].copy_from_slice(&lease_reference(&request));
         body[REFERENCE] = self.votes.len() as u8;
-        for (slot, vote) in body[REFERENCE + 1..].chunks_exact_mut(BALLOT_BYTES).zip(&self.votes) {
+        for (slot, vote) in body[REFERENCE + 1..].as_chunks_mut::<BALLOT_BYTES>().0.iter_mut().zip(&self.votes) {
             slot.copy_from_slice(&vote.encode());
         }
         let Self { attempt, votes } = *self;
@@ -165,8 +165,8 @@ mod tests {
     }
 
     /// The members 2, 3, … of one room, enrolled in the cohort of all of them.
-    fn cohort(members: u8) -> Vec<Box<Elector>> {
-        let mut electors: Vec<_> = (2..2 + members).map(|id| Elector::new(ROOM, [id; 16], &mut entropy(id)).unwrap()).collect();
+    fn cohort(members: u8) -> Vec<Elector> {
+        let mut electors: Vec<_> = (2..2 + members).map(|id| *Elector::new(ROOM, [id; 16], &mut entropy(id)).unwrap()).collect();
         let ids: Vec<_> = electors.iter().map(|elector| elector.identity()).collect();
         for elector in &mut electors {
             assert!(elector.enroll(AuthorityRoster::new(ROOM, 1, &ids).unwrap()));
