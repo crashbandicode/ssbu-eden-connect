@@ -51,7 +51,17 @@ pub fn open_successor(authorized: Successor, now: u64) -> Box<SecureRendezvous> 
     worker
 }
 
-pub(crate) fn publish_for_cohort_fixture(room: &mut SecureRendezvous, now: u64) {
+#[cfg(all(
+    test,
+    feature = "host-test-fixtures",
+    debug_assertions,
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub(crate) fn publish_for_leave_fixture(room: &mut SecureRendezvous, now: u64) {
+    publish_for_cohort_fixture(room, now);
+}
+
+pub(super) fn publish_for_cohort_fixture(room: &mut SecureRendezvous, now: u64) {
     let utc = (UTC + now) / 1_000;
     room.clock.fixed = Some(now);
     room.tick(utc, now, &mut entropy(50)).unwrap();

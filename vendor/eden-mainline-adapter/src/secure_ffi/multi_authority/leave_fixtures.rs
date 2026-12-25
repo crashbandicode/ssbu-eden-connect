@@ -18,7 +18,7 @@ use crate::secure::{
     pair_session::{PAIR_OVERHEAD, PairPacket},
     pairs::{PairIdentity, Transport},
     private_transfer_fixture::{
-        FIXTURE_UTC_MS as UTC, PrivateRoom, admission_dispatch_allowed, publish_for_cohort_fixture,
+        FIXTURE_UTC_MS as UTC, PrivateRoom, admission_dispatch_allowed, publish_for_leave_fixture,
     },
     recertification_fixture::{admit_voter, exchange_certification, sync_live_cohort},
 };
@@ -145,7 +145,7 @@ fn control_exchange(
 fn pair_exchange(
     send: &mut PairSession,
     recv: &mut PairSession,
-    source: SocketAddrV4,
+    [source, destination]: [SocketAddrV4; 2],
     kind: u8,
     body: &[u8],
 ) -> Vec<u8> {
@@ -165,6 +165,11 @@ fn pair_exchange(
         },
         OK
     );
+    // The ABI selects the carrier. A forced direct receive must never hide a hub result.
+    let sent = unsafe { result.assume_init_ref() }.leave_fixture_result();
+    assert_eq!(sent.0, 1);
+    assert_eq!(sent.1, PAIR_OVERHEAD + payload.len());
+    assert!(sent.2 == destination);
     let mut opened = [0; PAYLOAD_MAX];
     assert_eq!(
         unsafe {
@@ -172,7 +177,7 @@ fn pair_exchange(
                 recv,
                 &source.into(),
                 wire.as_ptr(),
-                PAIR_OVERHEAD + payload.len(),
+                sent.1,
                 opened.as_mut_ptr(),
                 opened.len(),
                 result.as_mut_ptr(),
@@ -180,8 +185,11 @@ fn pair_exchange(
         },
         OK
     );
+    let received = unsafe { result.assume_init_ref() }.leave_fixture_result();
+    assert_eq!(received.0, 6);
+    assert_eq!(received.1, payload.len());
     let message =
-        crate::secure::authority_control::Message::decode(&opened[..payload.len()]).unwrap();
+        crate::secure::authority_control::Message::decode(&opened[..received.1]).unwrap();
     assert_eq!(message.kind(), kind);
     message.body().to_vec()
 }
@@ -341,7 +349,7 @@ fn strict_leave_without_required_pair_proof_cancels_and_keeps_room() {
 
 fn strict_leave(prove_direct: bool) {
     let mut source = PrivateRoom::new(4, TransferPolicy::Strict);
-    publish_for_cohort_fixture(&mut source.worker, 0);
+    publish_for_leave_fixture(&mut source.worker, 0);
     let first = 100;
     let second = if cfg!(target_os = "linux") {
         120
@@ -613,6 +621,39 @@ fn strict_leave(prove_direct: bool) {
                 && old_host.room().seat_live(c.seat, now + 4)
         );
         assert_eq!(old_host.room().occupancy(now + 4).unwrap().members, 3);
+        // Exercise both controls with fresh sealed traffic. No collection is started on the worker.
+        let context_bytes = Collection { nonce: [25; 16], ..context }.encode();
+        for guest in [&mut b, &mut c] {
+            let opened = control_exchange(
+                &mut guest.host,
+                &mut guest.member,
+                REACHABILITY_COLLECTION,
+                &context_bytes,
+            );
+            assert!(opened == context_bytes);
+            let mut report = [0; REPORT_BYTES];
+            assert_eq!(
+                unsafe {
+                    eden_room_m3b_collect_report(
+                        &context_bytes,
+                        &roster_info,
+                        &guest.voter.identity().member,
+                        ptr::null(),
+                        0,
+                        now + 4,
+                        &mut report,
+                    )
+                },
+                OK
+            );
+            let response = control_exchange(
+                &mut guest.member,
+                &mut guest.host,
+                REACHABILITY_REPORT,
+                &report,
+            );
+            assert!(response == report);
+        }
         return;
     }
     prove_pair(&mut pairs, endpoints, now + 3);
@@ -814,7 +855,7 @@ fn strict_leave(prove_direct: bool) {
         },
         OK
     );
-    let offered = pair_exchange(b_pair, c_pair, endpoints[0], REQUEST, &request);
+    let offered = pair_exchange(b_pair, c_pair, endpoints, REQUEST, &request);
     let offered = offered
         .try_into()
         .unwrap_or_else(|_| panic!("unexpected request length"));
@@ -840,7 +881,7 @@ fn strict_leave(prove_direct: bool) {
     let vote = pair_exchange(
         c_pair,
         b_pair,
-        endpoints[1],
+        [endpoints[1], endpoints[0]],
         LEASE_VOTE,
         &ballot_ref_body(&lease_digest, &c_ballot),
     );
@@ -865,7 +906,7 @@ fn strict_leave(prove_direct: bool) {
     );
     assert!(attempt.is_null());
     let body = certificate_body(&lease_digest, None, &votes);
-    let certificate = pair_exchange(b_pair, c_pair, endpoints[0], LEASE_CERTIFICATE, &body);
+    let certificate = pair_exchange(b_pair, c_pair, endpoints, LEASE_CERTIFICATE, &body);
     let votes = read_certificate::<2>(&certificate, &lease_digest, None);
 
     let config = MultiHostConfig {
@@ -979,7 +1020,7 @@ fn strict_leave(prove_direct: bool) {
     assert!(!admission_dispatch_allowed(old_host.room(), now + 9));
     assert!(old_host.room().release(b.seat));
     assert!(old_host.room().release(c.seat));
-    drop((b, c, shadows));
+    drop((b, c, shadows, pair_life));
     assert_eq!(candidate.room().occupancy(now + 9).unwrap().members, 2);
     let payload = b"retained pair after old control release";
     let mut wire = [0; PAIR_OVERHEAD + 128];
