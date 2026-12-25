@@ -4410,8 +4410,10 @@ mod tests {
 
     /// A valid private Prepare on the survivor's real control. Keep an Installed
     /// report in the worker queue to exercise cancellation under backpressure.
+    /// The room comes back too: the creator's control seals only while the worker's
+    /// active-member table it points at is alive.
     #[cfg(debug_assertions)]
-    fn abort_survivor(retire: bool) -> (Pairs, Box<MemberControl>, u64) {
+    fn abort_survivor(retire: bool) -> (Pairs, Box<MemberControl>, u64, eden_mainline_adapter::secure::private_transfer_fixture::PrivateRoom) {
         let (mut room, mut visit, plan, now) = crate::p2p::private_rows::abort_fixture();
         let mut frame = [0; AUTHORITY_FRAME];
         let retirement = retire.then(|| {
@@ -4450,7 +4452,7 @@ mod tests {
             pairs.post(&mut |_, _| false);
             assert_eq!(pairs.outbox.len(), 1);
         }
-        (pairs, host, now)
+        (pairs, host, now, room)
     }
 
     #[cfg(debug_assertions)]
@@ -4464,7 +4466,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn aborted_attempt_discards_only_attempt_work() {
-        let (mut pairs, mut host, now) = abort_survivor(false);
+        let (mut pairs, mut host, now, _room) = abort_survivor(false);
         // A certification response behind Installed is unrelated and keeps its turn.
         let certificate = &b"EDMI\x01\x0bcert"[..];
         pairs.outbox.push_back(certificate.into());
@@ -4479,7 +4481,7 @@ mod tests {
     #[test]
     fn lost_abort_and_replacement_drop_the_same_attempt_work() {
         for replace in [false, true] {
-            let (mut pairs, _, now) = abort_survivor(false);
+            let (mut pairs, _, now, _room) = abort_survivor(false);
             if replace { pairs.begin(now + 1); }
             else { assert!(pairs.lapsed(now + HAND_OVER_MS + 1).is_none()); }
             assert_eq!(pairs.succession.is_some(), replace);
@@ -4491,7 +4493,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn real_retirement_survives_late_abort() {
-        let (mut pairs, mut host, now) = abort_survivor(true);
+        let (mut pairs, mut host, now, _room) = abort_survivor(true);
         deliver_abort(&mut pairs, &mut host, now);
         assert_eq!(pairs.declined(), Some("abort_retired"));
         let succession = pairs.succession.as_ref().unwrap();
