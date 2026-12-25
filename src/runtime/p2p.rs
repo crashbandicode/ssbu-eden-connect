@@ -57,12 +57,14 @@ pub(super) enum Gate {
     /// The host of a room by code. Every other member reaches the room transport from the
     /// address it proved the code from. Discovery traffic goes to the adapter's ingress
     /// queue, except while admission is paused: then it is dropped unread.
-    Hub { members: Box<Admitted>, ingress: IngressQueue, paused: bool, voters: Vec<(SocketAddrV4, std::time::Instant)> },
+    /// `relay`: the room's participant queue for relay envelopes (EDMR) from admitted
+    /// members (the staying chair, step S8b); None until then, and they are dropped.
+    Hub { members: Box<Admitted>, ingress: IngressQueue, paused: bool, voters: Vec<(SocketAddrV4, std::time::Instant)>, relay: Option<Inbox> },
     /// The host of a room by code that left Local Wireless while it hands the room over,
     /// since `began`: only the members it had, each from and to its own address, and only
     /// while the hand-over's time lasts. No discovery: nobody is admitted.
-    /// `dropped`: reliable ENet commands the final-write filter left out.
-    Retiring { members: Admitted, began: u64, dropped: u64 },
+    /// `dropped`: reliable ENet commands the final-write filter left out. `relay` as `Hub`'s.
+    Retiring { members: Admitted, began: u64, dropped: u64, relay: Option<Inbox> },
 }
 
 impl Gate {
@@ -102,8 +104,9 @@ impl Gate {
     /// The host left Local Wireless while it hands the room over, which began at `began`.
     pub(super) fn retire(&mut self, began: u64) {
         if !matches!(self, Self::Retiring { .. }) {
+            let relay = if let Self::Hub { relay, .. } = self { relay.take() } else { None };
             let Some(members) = self.members() else { return };
-            *self = Self::Retiring { members: std::mem::take(members), began, dropped: 0 };
+            *self = Self::Retiring { members: std::mem::take(members), began, dropped: 0, relay };
         }
     }
 
@@ -154,6 +157,24 @@ impl Gate {
         matches!(self, Self::Members(_, Some(inbox), _) if inbox.offer(from, datagram))
     }
 
+    /// Whether `datagram` is a relay envelope (EDMR) the gate dealt with: a room by code's
+    /// envelopes never reach the room transport. A host hands an admitted member's to the
+    /// room's participant queue when it has one; every other is dropped and passed over. A
+    /// guest's links took theirs already (`pair`). An ordinary room is left as it was.
+    pub(super) fn relay(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
+        // Every other datagram costs this one prefix compare.
+        if !crate::p2p::participant::envelope(datagram) { return false; }
+        let queue = match self {
+            Self::Hub { members, relay, .. } => relay.as_ref().filter(|_| members.passes(from)),
+            Self::Retiring { members, relay, .. } => relay.as_ref().filter(|_| members.passes(from)),
+            Self::Members(..) => None,
+            Self::Open | Self::Rendezvous | Self::Standby(_) => return false,
+        };
+        let Some(kept) = crate::p2p::participant::gate(from, datagram, queue) else { return false };
+        if !kept { PASSED_OVER.fetch_add(1, Relaxed); }
+        true
+    }
+
     /// Whether `datagram` is for this guest's standby host and was left in its queue
     /// (stage 3b). The host this guest proved the code to always keeps its own.
     pub(super) fn standby(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
@@ -202,13 +223,15 @@ struct GuestLinks {
     followed: Option<u64>,
     /// While this guest stages a hand-over with members that follow (stage 3b).
     standby: Option<StandbyHost<super::Udp>>,
+    /// The dropped relay envelope count last logged.
+    via: u32,
 }
 
 /// The links of a guest that the host gave a control channel, on the guest's room socket.
 pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate) -> Box<dyn crate::client::Links> {
     let pairs = Pairs::new(control);
     gate.link(pairs.inbox());
-    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None })
+    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None, via: 0 })
 }
 
 impl GuestLinks {
@@ -229,7 +252,8 @@ impl GuestLinks {
                 message.extend_from_slice(frame);
                 send(&message[..])
             }
-            LinkPath::Direct(to) => normal_io() && local_scene::MODE.permits(Some(visit)) && socket.write_unlogged(to, frame).is_ok_and(|n| n == frame.len()),
+            // A relay envelope goes out exactly as a direct frame does (participant relay).
+            LinkPath::Direct(to) | LinkPath::Via(to) => normal_io() && local_scene::MODE.permits(Some(visit)) && socket.write_unlogged(to, frame).is_ok_and(|n| n == frame.len()),
         }
     }
 
@@ -239,6 +263,12 @@ impl GuestLinks {
         if now != self.shown {
             self.shown = now;
             event(&format!("p2p links={} direct={}", now.0, now.1));
+        }
+        // Relay envelopes dropped: logged at 1, 2, 4, 8 ... so a flood writes few lines.
+        let dropped = self.pairs.relay_dropped();
+        if dropped >= self.via.saturating_mul(2).max(1) {
+            self.via = dropped;
+            event(&format!("p2p via dropped={dropped}"));
         }
     }
 }
@@ -276,6 +306,9 @@ impl crate::client::Links for GuestLinks {
         pairs.tick(now, &mut carry);
         // A room whose creator hands it over: this guest's votes, and its turn to ask.
         pairs.succeed(now, &mut |bytes| entropy(bytes).is_ok(), &mut carry);
+        // Participant relay, after gameplay, acknowledgements and hand-over work: a branch only
+        // while this guest has no participant state.
+        pairs.participate(now, &mut carry);
         drop(carry);
         self.note();
     }
@@ -910,7 +943,7 @@ impl Attempt {
         if self.gated || self.parting.is_some() { return None; }
         let ingress = self.ingress.clone()?;
         self.gated = true;
-        Some(Gate::Hub { members: Box::default(), ingress, paused: false, voters: Vec::new() })
+        Some(Gate::Hub { members: Box::default(), ingress, paused: false, voters: Vec::new(), relay: None })
     }
 
     /// The addresses of the guests that hold a seat.

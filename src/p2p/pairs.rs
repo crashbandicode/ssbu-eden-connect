@@ -32,11 +32,12 @@ use eden_mainline_adapter::secure::{
 use std::{
     collections::VecDeque,
     net::{Ipv4Addr, SocketAddrV4},
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicU32, Ordering::Relaxed}, Arc, Mutex},
 };
 use zeroize::Zeroizing;
 
 use crate::model::{CONTROL_MESSAGE, MEMBER_ID};
+use crate::p2p::participant::{self, Nonce, Participant, NONCES};
 use crate::p2p::authority::{half_of, kind, prior, prior_of, same, without, Candidacy, Change, Elector, MESSAGE_MAX};
 use crate::proxy::{Profile, Route};
 
@@ -371,11 +372,14 @@ pub(crate) struct Hub {
     /// Members that said they leave and may still give their vote on the change that
     /// takes them out (Ruling 754 step 4): each seat is free already. Five seconds at most.
     departed: Vec<Departed>,
+    /// The coordinator's part in participant relaying (DESIGN F): the allocation pool and
+    /// consent snapshot from step S3. None until then; the coordinator itself never relays.
+    participant: Option<Box<Participant>>,
 }
 
 impl Hub {
     pub(crate) fn new() -> Self {
-        Self { creator: None, announced: 0, committed: Vec::new(), seats: Vec::new(), introduced: Vec::new(), transfer: None, chair: None, cancelled: None, declined: None, majority_lost: 0, proof: None, taken: None, activated: false, departed: Vec::new() }
+        Self { creator: None, announced: 0, committed: Vec::new(), seats: Vec::new(), introduced: Vec::new(), transfer: None, chair: None, cancelled: None, declined: None, majority_lost: 0, proof: None, taken: None, activated: false, departed: Vec::new(), participant: None }
     }
 
     /// Why the last hand-over that the members were ready for began nothing, and how many
@@ -517,6 +521,10 @@ impl Hub {
         if let Some(voter) = seat.control.open_voter_key(frame) {
             seat.voter = Some(voter);
             return true;
+        }
+        // A relay intent (step S3), before the hand-over's early return below.
+        if let Some(party) = self.participant.as_deref_mut() {
+            if party.hub_heard(member, &mut seat.control, frame) { return true; }
         }
         // During a hand-over, the member's votes and the note of the member that took the
         // room. Each is its sender's own; none of them alone moves anything.
@@ -1259,19 +1267,47 @@ impl Hub {
 
 struct Queue {
     pairs: [Id; LINKS],
+    /// The grant nonces of the relay routes this member is an endpoint of (zero: none).
+    nonces: [Nonce; NONCES],
     held: VecDeque<(SocketAddrV4, Box<[u8]>)>,
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    /// Relay envelopes (EDMR) dropped: malformed, under no grant nonce of this member, or
+    /// past the pass's budget. Counted without the lock.
+    dropped: AtomicU32,
 }
 
 /// The pair datagrams a guest's room socket read, for its links to take on the same worker
 /// pass. The socket's gate fills it; it keeps only datagrams that name a pair this guest
-/// has, and no more than one pass reads.
+/// has, or a relay envelope under one of its grant nonces, and no more than one pass reads.
 #[derive(Clone)]
-pub(crate) struct Inbox(Arc<Mutex<Queue>>);
+pub(crate) struct Inbox(Arc<Shared>);
 
 impl Inbox {
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(Queue { pairs: [[0; MEMBER_ID]; LINKS], held: VecDeque::new() })))
+        let queue = Queue { pairs: [[0; MEMBER_ID]; LINKS], nonces: [[0; 16]; NONCES], held: VecDeque::new() };
+        Self(Arc::new(Shared { queue: Mutex::new(queue), dropped: AtomicU32::new(0) }))
     }
+
+    /// Whether the relay envelope `datagram` was kept for this member's participant: a
+    /// well-formed one under a grant nonce it holds, while the pass has room. Any other
+    /// envelope is dropped and counted. Never the room transport's either way.
+    pub(crate) fn offer_relay(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
+        let kept = participant::nonce_of(datagram).is_some_and(|nonce| {
+            // Only the room worker uses the queue; a lock it cannot take drops the datagram.
+            let Ok(mut queue) = self.0.queue.try_lock() else { return false };
+            let keep = queue.held.len() < HELD && queue.nonces.iter().any(|held| held == nonce);
+            if keep { queue.held.push_back((from, datagram.into())); }
+            keep
+        });
+        if !kept { self.0.dropped.fetch_add(1, Relaxed); }
+        kept
+    }
+
+    /// The relay envelopes dropped so far.
+    pub(crate) fn relay_dropped(&self) -> u32 { self.0.dropped.load(Relaxed) }
 
     /// Whether `datagram` is a pair's and not the room transport's. It is kept when it
     /// names a pair of this guest and the pass has room for it.
@@ -1287,21 +1323,26 @@ impl Inbox {
             (datagram.len() == PROBE_LEN).then(|| &datagram[24..40])
         } else if datagram.starts_with(b"EDMT\x02") {
             (PAIR_OVERHEAD + 1..=PAIR_FRAME).contains(&datagram.len()).then(|| &datagram[8..24])
+        } else if participant::envelope(datagram) {
+            // A relay envelope (EDMR): this member's participant's or nobody's.
+            self.offer_relay(from, datagram);
+            return true;
         } else {
             return false;
         };
         // Only the room worker uses the queue; a lock it cannot take drops the datagram.
-        let (Some(pair), Ok(mut queue)) = (pair, self.0.try_lock()) else { return true };
+        let (Some(pair), Ok(mut queue)) = (pair, self.0.queue.try_lock()) else { return true };
         if pair != [0; MEMBER_ID] && queue.held.len() < HELD && queue.pairs.iter().any(|known| known == pair) {
             queue.held.push_back((from, datagram.into()));
         }
         true
     }
 
-    fn watch(&self, pairs: [Id; LINKS]) {
-        if let Ok(mut queue) = self.0.try_lock() {
-            queue.pairs = pairs;
+    fn watch(&self, pairs: [Id; LINKS], nonces: [Nonce; NONCES]) {
+        if let Ok(mut queue) = self.0.queue.try_lock() {
+            (queue.pairs, queue.nonces) = (pairs, nonces);
             queue.held.retain(|(_, datagram)| {
+                if participant::envelope(datagram) { return nonces.iter().any(|known| *known != [0; 16] && known[..] == datagram[8..24]); }
                 let pair = if datagram.len() == PROBE_LEN && datagram.starts_with(b"EDMP") { &datagram[24..40] } else { &datagram[8..24] };
                 pairs.iter().any(|known| known == pair)
             });
@@ -1309,7 +1350,7 @@ impl Inbox {
     }
 
     fn take(&self) -> Option<(SocketAddrV4, Box<[u8]>)> {
-        self.0.try_lock().ok()?.held.pop_front()
+        self.0.queue.try_lock().ok()?.held.pop_front()
     }
 }
 
@@ -1321,6 +1362,10 @@ pub(crate) enum Path<'a> {
     Direct(SocketAddrV4),
     /// To the host itself, on this guest's sealed channel.
     Host,
+    /// A relay envelope, to the proved address of the member that relays it (participant
+    /// relay, steps S4/S5). The same socket write as `Direct`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Via(SocketAddrV4),
 }
 
 struct Link {
@@ -1530,6 +1575,9 @@ pub(crate) struct Pairs {
     /// The room socket's recovery send slots, shared by every link (Ruling 747): the
     /// adapter spaces and meters every recovery datagram this guest sends with it.
     recovery: RecoverySends,
+    /// This guest's part in participant relaying (DESIGN F). None until the consent
+    /// exchange (step S3) builds it; while None no pass does any relay work.
+    participant: Option<Box<Participant>>,
 }
 
 /// A guest's part in the joint change that moves the coordinator's certified electorate to
@@ -1805,11 +1853,14 @@ fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
 
 impl Pairs {
     pub(crate) fn new(control: Box<MemberControl>) -> Self {
-        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new() }
+        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new(), participant: None }
     }
 
     /// For the room socket's gate.
     pub(crate) fn inbox(&self) -> Inbox { self.inbox.clone() }
+
+    /// The relay envelopes this guest's inbox dropped so far.
+    pub(crate) fn relay_dropped(&self) -> u32 { self.inbox.relay_dropped() }
 
     /// This guest's identity in the room.
     pub(crate) fn member(&self) -> Id { self.control.grant().member }
@@ -1839,7 +1890,8 @@ impl Pairs {
     fn watch(&self) {
         let mut pairs = [[0; MEMBER_ID]; LINKS];
         for (slot, link) in pairs.iter_mut().zip(&self.links) { *slot = link.session.identity().pair; }
-        self.inbox.watch(pairs);
+        let nonces = self.participant.as_deref().map_or([[0; 16]; NONCES], Participant::nonces);
+        self.inbox.watch(pairs, nonces);
     }
 
     /// A frame of the host's control channel: the roster, the map of room addresses, or an
@@ -1909,7 +1961,11 @@ impl Pairs {
                 return Ok(());
             }
         }
-        let Some(introduction) = self.control.open_introduction(frame, now) else { return Ok(()) };
+        let Some(introduction) = self.control.open_introduction(frame, now) else {
+            // After every existing kind: relay consent and grant material (step S3).
+            if let Some(participant) = self.participant.as_deref_mut() { participant.control(&mut self.control, frame); }
+            return Ok(());
+        };
         let (identity, candidates) = (introduction.identity(), *introduction.candidates());
         let own = self.control.grant().member;
         let member = identity.members[usize::from(identity.members[0] == own)];
@@ -2607,7 +2663,7 @@ impl Pairs {
     /// room packet: that packet. None when the pass's datagrams are used up.
     pub(crate) fn direct(&mut self, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<&[u8]> {
         let (own, quiet) = (self.own(), self.recovery_held());
-        let Self { links, frame, inbox, packet, mail, .. } = self;
+        let Self { links, frame, inbox, packet, mail, participant: party, .. } = self;
         while let Some((from, datagram)) = inbox.take() {
             if is_direct_recovery(&datagram) {
                 // A recovery probe of a link on the host path: the adapter checks it and
@@ -2640,6 +2696,9 @@ impl Pairs {
                     }
                     break;
                 }
+            } else if participant::envelope(&datagram) {
+                // The inbox kept it under one of this guest's grant nonces; never a pair's.
+                if let Some(party) = party.as_deref_mut() { party.receive(from, &datagram); }
             } else if let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[8..24]) {
                 // With the time: the adapter counts direct packets as evidence of a route
                 // that holds, the only thing that restores the fast recovery probes.
@@ -2729,6 +2788,12 @@ impl Pairs {
         }
     }
 
+    /// After the pass's datagrams, acknowledgements and hand-over work, before recovery: the
+    /// participant relay's turn (steps S4/S5). Nothing while this guest has no participant.
+    pub(crate) fn participate(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        if let Some(party) = self.participant.as_deref_mut() { party.turn(now, send); }
+    }
+
     /// No recovery while a hand-over is under way, its frozen window and drain included,
     /// or once this guest said it leaves.
     fn recovery_held(&self) -> bool { self.pending() || self.leaving }
@@ -2773,7 +2838,8 @@ mod tests {
     fn wire_of(path: Path<'_>, frame: &[u8]) -> Wire {
         match path {
             Path::Hub(to) => Wire::Hub(*to, frame.to_vec()),
-            Path::Direct(to) => Wire::Direct(to, frame.to_vec()),
+            // A relay envelope is a datagram to an address like a direct one.
+            Path::Direct(to) | Path::Via(to) => Wire::Direct(to, frame.to_vec()),
             Path::Host => Wire::Host(frame.to_vec()),
         }
     }
@@ -3690,12 +3756,99 @@ mod tests {
         assert_eq!(room.links(), [(1, 0), (1, 0)]);
     }
 
+    /// Participant relay seams (plan step S1): a guest's relay envelope from `nonce`.
+    fn envelope(nonce: Nonce) -> Vec<u8> { participant::envelope_with(nonce, 40) }
+
+    fn stranger() -> SocketAddrV4 { SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 9), 40_000) }
+
+    #[test]
+    fn a_relay_envelope_under_an_unknown_nonce_is_dropped_and_counted() {
+        let inbox = Inbox::new();
+        // Every envelope is the seam's, well-formed or not: offer says so, and the gate
+        // then leaves it out of the room transport.
+        assert!(inbox.offer(stranger(), &envelope([7; 16])));
+        assert!(inbox.offer(stranger(), b"EDMR\x01short"));
+        assert!(inbox.offer(stranger(), &envelope([0; 16])));
+        assert!(inbox.take().is_none());
+        assert_eq!(inbox.relay_dropped(), 3);
+        // Under a watched grant nonce it is kept for the participant; another is not.
+        inbox.watch([[0; MEMBER_ID]; LINKS], [[7; 16], [0; 16]]);
+        assert!(inbox.offer(stranger(), &envelope([7; 16])));
+        assert!(inbox.offer(stranger(), &envelope([8; 16])));
+        assert_eq!(inbox.relay_dropped(), 4);
+        assert_eq!(inbox.take().map(|(_, datagram)| datagram.to_vec()), Some(envelope([7; 16])));
+        // A nonce no longer watched takes what is still held with it.
+        assert!(inbox.offer(stranger(), &envelope([7; 16])));
+        inbox.watch([[0; MEMBER_ID]; LINKS], [[0; 16]; NONCES]);
+        assert!(inbox.take().is_none());
+        // The room transport's own datagrams are still not the inbox's.
+        assert!(!inbox.offer(stranger(), &[0x80; 60]));
+        assert_eq!(participant::gate(stranger(), &envelope([8; 16]), Some(&inbox)), Some(false));
+        assert_eq!(participant::gate(stranger(), &[0x80; 60], Some(&inbox)), None);
+    }
+
+    #[test]
+    fn relay_envelopes_and_pair_datagrams_share_one_pass_of_thirty_two() {
+        let inbox = Inbox::new();
+        let pair = [5; MEMBER_ID];
+        let mut pairs = [[0; MEMBER_ID]; LINKS];
+        pairs[0] = pair;
+        inbox.watch(pairs, [[7; 16], [0; 16]]);
+        let mut data = vec![0; PAIR_OVERHEAD + 8];
+        data[..5].copy_from_slice(b"EDMT\x02");
+        data[8..24].copy_from_slice(&pair);
+        for _ in 0..20 { assert!(inbox.offer(stranger(), &data)); }
+        for _ in 0..20 { assert!(inbox.offer(stranger(), &envelope([7; 16]))); }
+        let mut held = 0;
+        while inbox.take().is_some() { held += 1; }
+        assert_eq!(held, HELD);
+        // The eight envelopes past the budget are counted, never queued.
+        assert_eq!(inbox.relay_dropped(), 8);
+    }
+
+    #[test]
+    fn the_direct_path_is_byte_for_byte_the_same_and_never_calls_into_a_participant() {
+        // Two identical rooms; in the second both guests hold participant state.
+        let (mut plain, mut party) = (direct(), direct());
+        for member in &mut party.members {
+            member.pairs.participant = Some(Participant::holding([7; 16]));
+            member.pairs.watch();
+        }
+        let before = participant::calls();
+        let mut seen: Vec<(Vec<(bool, Vec<u8>)>, Vec<Vec<u8>>)> = Vec::new();
+        for room in [&mut plain, &mut party] {
+            let (packet, now) = (room.packet(0, 1, b"direct and unchanged"), room.now);
+            let mut sent = Vec::new();
+            let routed = room.members[0].pairs.route(&packet, now, &mut |path, frame| {
+                sent.push((matches!(path, Path::Direct(_)), frame.to_vec()));
+                true
+            });
+            assert_eq!(routed, Some(true));
+            assert!(sent.iter().all(|(direct, _)| *direct), "the Direct arm only");
+            // The other guest reads them on the direct path.
+            let (from, member) = (room.members[0].socket, &mut room.members[1]);
+            for (_, frame) in &sent { assert!(member.pairs.inbox().offer(from, frame)); }
+            let mut got = Vec::new();
+            while let Some(packet) = member.pairs.direct(now, &mut noise, &mut |_, _| true) { got.push(packet.to_vec()); }
+            assert_eq!(got, [packet.clone()]);
+            room.members[0].pairs.tick(now, &mut |_, _| true);
+            seen.push((sent, got));
+        }
+        assert_eq!(participant::calls(), before, "no participant call on route, direct or tick");
+        assert_eq!(seen[0], seen[1], "the same bytes with or without participant state");
+        // The counter does count: an envelope under the held nonce reaches the participant.
+        let member = &mut party.members[1];
+        assert!(member.pairs.inbox().offer(stranger(), &envelope([7; 16])));
+        assert!(member.pairs.direct(party.now, &mut noise, &mut |_, _| true).is_none());
+        assert_eq!(participant::calls(), before + 1);
+    }
+
     #[test]
     fn a_datagram_the_socket_does_not_take_goes_through_the_host_at_once() {
         let mut room = direct();
         let (packet, now, mut sent) = (room.packet(0, 1, b"not on the wire"), room.now, Vec::new());
         let routed = room.members[0].pairs.route(&packet, now, &mut |path, frame| match path {
-            Path::Direct(_) | Path::Host => false,
+            Path::Direct(_) | Path::Via(_) | Path::Host => false,
             Path::Hub(_) => { sent.push(wire_of(path, frame)); true }
         });
         assert_eq!(routed, Some(true));
