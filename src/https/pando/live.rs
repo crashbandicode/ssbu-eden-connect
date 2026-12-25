@@ -3,7 +3,7 @@
 //!
 //! The jobs (`/api/me`, `/api/online-status`, `POST /api/game-token`) run on a plugin helper
 //! thread over the caller's verified-TLS transport; their result is published into
-//! [`Published`], tied to the provider generation it was made for. A hook reads it with two
+//! [`Published`], tied to the provider generation it was made for. A hook reads it with bounded
 //! atomic operations and no wait: a stale generation, an expired proof, a cleared cell or a
 //! publication racing the read all fail closed.
 use super::{envelope, game_token_answer, me_answer, online_status_answer, renew_after, Answer, Barred, Session};
@@ -97,12 +97,23 @@ impl Drop for Entry {
     fn drop(&mut self) { if let Some(bytes) = &mut self.envelope { crate::https::wipe(bytes); } }
 }
 
-/// One published envelope in two slots. The single writer (a plugin thread, serialized by the
-/// caller) fills the slot no reader holds and then switches `state` to it; a reader pins the
-/// current slot, re-reads `state`, and only then reads it. A slot is rewritten only once no
-/// reader holds it, so a reader never sees a slot change under it.
+// The low bits name the current slot, whether it is live, and a writer's
+// exclusive reservation. Clear revokes both the current entry and permission
+// to commit, without releasing the writer's slot while it is being filled.
+const LIVE: u64 = 2;
+const WRITING: u64 = 4;
+const COMMIT: u64 = 8;
+const CLAIM: u64 = WRITING | COMMIT;
+const STEP: u64 = 16;
+
+struct Pin<'a>(&'a AtomicUsize);
+impl Drop for Pin<'_> {
+    fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); }
+}
+
+/// A plugin worker writes the inactive slot. A hook pins and checks the active
+/// slot before reading and checks the publication again after copying.
 pub(crate) struct Published {
-    /// 0 = nothing published; else (sequence << 1) | slot.
     state: AtomicU64,
     slots: [Slot; 2],
 }
@@ -116,52 +127,49 @@ impl Published {
         const fn slot() -> Slot {
             Slot { readers: AtomicUsize::new(0), data: UnsafeCell::new(Entry { generation: 0, expires_at: 0, account: 0, envelope: None }) }
         }
-        Self { state: AtomicU64::new(0), slots: [slot(), slot()] }
+        Self { state: AtomicU64::new(1), slots: [slot(), slot()] }
     }
 
-    /// Publishes `envelope` for `generation` until `expires_at`. Writer side only: never from
-    /// a game hook. False (nothing changes) when the free slot stays held by a reader.
+    /// Plugin threads only. Never wait for another writer or a pinned slot.
     pub(crate) fn publish(&self, generation: u64, expires_at: u64, account: u64, envelope: &[u8]) -> bool {
-        let state = self.state.load(SeqCst);
-        let target = if state == 0 { 0 } else { (state as usize & 1) ^ 1 };
-        let slot = &self.slots[target];
-        let mut spins = 0;
-        while slot.readers.load(SeqCst) != 0 {
-            spins += 1;
-            if spins > 1000 { return false; }
-            std::thread::yield_now();
+        if generation == 0 || account == 0 || expires_at == 0 || envelope.is_empty() || envelope.contains(&0) {
+            return false;
         }
-        // SAFETY: the slot is not current and no reader holds it; a reader that pins it from
-        // now on sees `state` unchanged-from-its-load fail and lets go without reading.
-        let entry = unsafe { &mut *slot.data.get() };
-        *entry = Entry { generation, expires_at, account, envelope: Some(envelope.into()) };
-        let sequence = (state >> 1).wrapping_add(1).max(1);
-        self.state.store((sequence << 1) | target as u64, SeqCst);
-        true
+        let entry = Entry { generation, expires_at, account, envelope: Some(envelope.into()) };
+        let state = self.state.load(SeqCst);
+        if state & WRITING != 0 || self.state.compare_exchange(state, state | CLAIM, SeqCst, SeqCst).is_err() {
+            return false;
+        }
+        let target = (state & 1) ^ 1;
+        let slot = &self.slots[target as usize];
+        if slot.readers.load(SeqCst) == 0 {
+            // SAFETY: only the claiming writer can access the inactive, unpinned
+            // slot. A late pin from an old snapshot must recheck before reading.
+            unsafe { *slot.data.get() = entry; }
+            let next = (state & !(STEP - 1)).wrapping_add(STEP) | LIVE | target;
+            if self.state.compare_exchange(state | CLAIM, next, SeqCst, SeqCst).is_ok() { return true; }
+        }
+        self.state.fetch_and(!CLAIM, SeqCst);
+        false
     }
 
-    /// Retires the publication: every later read fails closed. Writer side.
-    pub(crate) fn clear(&self) { self.state.store(0, SeqCst); }
+    pub(crate) fn clear(&self) { self.state.fetch_and(!(LIVE | COMMIT), SeqCst); }
 
-    /// Lock-free read for a hook: `f(envelope, account)` only for the current publication of
-    /// `generation` before its expiry. No wait, no allocation.
+    /// Pure copy only: the caller must discard any bytes copied if this returns None.
     pub(crate) fn read<T>(&self, generation: u64, now: u64, f: impl FnOnce(&[u8], u64) -> T) -> Option<T> {
-        let state = self.state.load(SeqCst);
-        if state == 0 { return None; }
+        let current = || self.state.load(SeqCst) & !CLAIM;
+        let state = current();
+        if state & LIVE == 0 { return None; }
         let slot = &self.slots[state as usize & 1];
         slot.readers.fetch_add(1, SeqCst);
-        let result = if self.state.load(SeqCst) == state {
-            // SAFETY: pinned while current: the writer does not touch this slot.
-            let entry = unsafe { &*slot.data.get() };
-            match &entry.envelope {
-                Some(bytes) if entry.generation == generation && now < entry.expires_at => Some(f(bytes, entry.account)),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        slot.readers.fetch_sub(1, SeqCst);
-        result
+        let _pin = Pin(&slot.readers);
+        if current() != state { return None; }
+        // SAFETY: pinned while current. Even after replacement the writer cannot
+        // reuse this slot until the pin drops, including during unwinding.
+        let entry = unsafe { &*slot.data.get() };
+        if entry.generation != generation || now >= entry.expires_at { return None; }
+        let result = f(entry.envelope.as_deref()?, entry.account);
+        (current() == state).then_some(result)
     }
 }
 
@@ -288,6 +296,45 @@ mod tests {
         assert_eq!(cell.read(1, 0, |e, _| e.to_vec()), Some(b"b".to_vec()));
         cell.slots[0].readers.fetch_sub(1, SeqCst);
         assert!(cell.publish(1, 100, 1, b"c"));
+    }
+
+    #[test]
+    fn clear_revokes_an_inflight_writer_without_admitting_another() {
+        let cell = Published::new();
+        assert!(cell.publish(7, 100, 1, b"a"));
+        let before = cell.state.fetch_or(CLAIM, SeqCst);
+        assert!(!cell.publish(7, 100, 2, b"b"));
+        cell.clear();
+        assert_eq!(cell.state.load(SeqCst), (before & !LIVE) | WRITING);
+        assert!(!cell.publish(7, 100, 3, b"c"));
+        assert_eq!(cell.read(7, 0, |_, _| ()), None);
+    }
+
+    #[test]
+    fn replacing_during_copy_invalidates_the_result_and_pins_the_old_slot() {
+        let cell = Published::new();
+        assert!(cell.publish(7, 100, 1, b"a"));
+        let answer = cell.read(7, 0, |_, account| {
+            cell.clear();
+            assert!(cell.publish(7, 100, 2, b"b"));
+            assert!(!cell.publish(7, 100, 3, b"c"));
+            account
+        });
+        assert_eq!(answer, None);
+        assert_eq!(cell.read(7, 0, |_, a| a), Some(2));
+        assert!(cell.publish(7, 100, 3, b"c"));
+    }
+
+    #[test]
+    fn malformed_publications_cannot_supply_a_hook_copy() {
+        let cell = Published::new();
+        assert!(!cell.publish(0, 100, 1, b"a"));
+        assert!(!cell.publish(7, 100, 0, b"a"));
+        assert!(!cell.publish(7, 100, 1, b""));
+        assert!(!cell.publish(7, 100, 1, b"a\0b"));
+        let mut out = [0xff; 3];
+        assert_eq!(fill(&cell, 7, 0, &mut out), None);
+        assert_eq!(out, [0; 3]);
     }
 
     #[test]
