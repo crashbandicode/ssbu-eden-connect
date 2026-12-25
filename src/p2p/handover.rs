@@ -116,6 +116,7 @@ impl Notice {
             Self::NotReady => "Not ready to hand over · try again in a moment",
             Self::Hosting => "You host this room now",
             Self::NewHost => "Room has a new host",
+            // restriction: HANDOVER-KEPT
             Self::Kept => "This room can't take new players anymore. Create a new room to keep playing together.",
         }
     }
