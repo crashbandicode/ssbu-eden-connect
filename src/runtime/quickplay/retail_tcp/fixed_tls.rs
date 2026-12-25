@@ -1,6 +1,8 @@
 //! The retail SSL backend keeps ownership of its C++ context and connection.
 //! Only a running fixed-service WebSocket may import the visit CA or use its
 //! certificate name. Stock and mock requests keep their original SDK calls.
+//! A Pando visit's WebSocket keeps the stock context, name and handshake and changes only
+//! the verify options (`pando_worker`); its socket is tracked at connect.
 use super::{
     current_websocket, fixed_names, BoundService, InlineCtx, ServiceScope, RETAIL, WEBSOCKETS,
 };
@@ -125,6 +127,21 @@ fn fixed_worker() -> bool {
     current_websocket().is_some_and(|(key, _)| key.fixed())
 }
 
+/// The running WebSocket of the live Pando visit, on the station it pinned at start. Its
+/// connect reached only that station (`curl_connect`), so this TLS setup is that
+/// socket's. R774: certificate verification is cleared for these sockets only; every
+/// other TLS setup keeps the title's own options. Atomic reads only.
+fn pando_worker() -> bool {
+    let thread = thread();
+    let bound = fixed_names::pando_selected();
+    // The running work's key, when it is that visit's (a key holds service and generation).
+    let worker = WEBSOCKETS.current(thread).and_then(|(key, _)| {
+        bound.filter(|b| key.pando() && key.matches(ServiceScope::Private(*b)))
+    });
+    account::pando_clears_verification(bound.map(|b| b.key()), worker.map(|b| b.key()),
+        WEBSOCKETS.pinned_station(thread))
+}
+
 unsafe extern "C" fn reject_context(_: usize, _: *mut c_void, _: usize) -> u32 {
     CURL_CERT_ERROR
 }
@@ -245,23 +262,27 @@ unsafe extern "C" fn set_name(conn: *mut c_void, name: *const c_char, len: u32) 
 #[skyline::hook(offset = 0x267bc, inline)]
 unsafe fn default_verify(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-    if fixed_worker() {
+    if fixed_worker() || pando_worker() {
         ctx.registers[2].set_x(0);
     }
 }
 
+// The title's SetVerifyOption caller for all of its curl TLS. The fixed visit verifies
+// against its imported CA (mask 7); only a live Pando visit's own WebSocket clears it.
 #[skyline::hook(offset = 0x267f8, inline)]
 unsafe fn verify_mask(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     if fixed_worker() {
         ctx.registers[1].set_x(7);
+    } else if pando_worker() {
+        ctx.registers[1].set_x(0);
     }
 }
 
 #[skyline::hook(offset = 0x26814, inline)]
 unsafe fn resumption(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-    if fixed_worker() {
+    if fixed_worker() || pando_worker() {
         ctx.registers[1].set_x(0);
     }
 }

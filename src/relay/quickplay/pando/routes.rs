@@ -229,6 +229,18 @@ impl PandoRoutes {
         self.stream(owner, host, port)
     }
 
+    /// Whether the game's TLS setup on this thread may clear certificate verification: only
+    /// the running WebSocket (`worker`, its visit key) of the selected Pando visit
+    /// (`selected`), which owns this table, while the station it pinned at start is still
+    /// current (`AUTH_STREAM` with the auth route published, or the current Secure
+    /// generation). No visit, another service, another owner, no or a stale pin: false.
+    pub fn clears_verification(&self, selected: Option<u64>, worker: Option<u64>, pinned: Option<u32>) -> bool {
+        let (Some(owner), Some(pinned)) = (selected, pinned) else { return false };
+        if worker != Some(owner) || !self.owner_is(owner) { return false; }
+        if pinned == AUTH_STREAM { return self.auth(owner).is_some(); }
+        self.secure(owner).is_some_and(|station| station.generation == pinned)
+    }
+
     // No retries and no wrap. Only a successful writer touches the endpoint.
     fn begin_station(&self, old: u64, generation: u32) -> Option<u64> {
         if old & 1 != 0 { return None; }
@@ -713,5 +725,50 @@ mod tests {
             assert_eq!(routes.stream(OWNER, host, 4433), None, "{host}");
         }
         assert_eq!(routes.stream(OWNER, &peer(1).to_string(), 4433), None);
+    }
+
+    #[test]
+    fn only_this_visits_websocket_on_its_current_station_clears_verification() {
+        let routes = published();
+        let visit = Some(OWNER);
+        // The auth stream of this visit's own WebSocket.
+        assert!(routes.clears_verification(visit, visit, Some(AUTH_STREAM)));
+        // No Secure station yet: a Secure pin has nothing current to match.
+        assert!(!routes.clears_verification(visit, visit, Some(1)));
+        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
+        assert!(routes.clears_verification(visit, visit, Some(1)));
+        assert!(routes.clears_verification(visit, visit, Some(AUTH_STREAM)), "auth stays current");
+        // A repeated handoff (even to the same tuple) makes the old pin stale.
+        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(2));
+        assert!(!routes.clears_verification(visit, visit, Some(1)));
+        assert!(routes.clears_verification(visit, visit, Some(2)));
+        // A revoked station clears nothing for its Secure pin.
+        assert_eq!(routes.record_handoff(OWNER, SECURE, 0), None);
+        assert!(!routes.clears_verification(visit, visit, Some(2)));
+        assert!(!routes.clears_verification(visit, visit, Some(3)), "a pin never runs ahead");
+    }
+
+    #[test]
+    fn verification_stays_on_outside_a_live_pando_visit() {
+        let routes = published();
+        let visit = Some(OWNER);
+        let other = Some(OWNER + 1);
+        // Non-visit socket: no running WebSocket on this thread, or none pinned.
+        assert!(!routes.clears_verification(visit, None, Some(AUTH_STREAM)));
+        assert!(!routes.clears_verification(visit, visit, None));
+        // Another service selected (Nintendo, OpenSmash, EdenNso, closed): no Pando visit.
+        assert!(!routes.clears_verification(None, visit, Some(AUTH_STREAM)));
+        // Wrong owner: another visit's WebSocket, or a selection the table does not hold.
+        assert!(!routes.clears_verification(visit, other, Some(AUTH_STREAM)));
+        assert!(!routes.clears_verification(other, other, Some(AUTH_STREAM)));
+        // Owner 0 and the editing marker are never a visit.
+        assert!(!routes.clears_verification(Some(0), Some(0), Some(AUTH_STREAM)));
+        assert!(!routes.clears_verification(Some(EDITING), Some(EDITING), Some(AUTH_STREAM)));
+        // Withdrawn: the same visit clears nothing afterwards.
+        assert!(routes.clear(OWNER));
+        assert!(!routes.clears_verification(visit, visit, Some(AUTH_STREAM)));
+        // An empty table (owner 0) fails closed too.
+        let empty = PandoRoutes::new();
+        assert!(!empty.clears_verification(visit, visit, Some(AUTH_STREAM)));
     }
 }

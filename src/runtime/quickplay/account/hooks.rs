@@ -539,6 +539,14 @@ pub(in crate::runtime::quickplay) fn pando_stream_url(
     PROVIDER.routes.stream_url(bound.key(), url)
 }
 
+/// TLS setup on the running WebSocket: clear verification only for the selected Pando
+/// visit's own work while its pinned station is current. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_clears_verification(
+    selected: Option<u64>, worker: Option<u64>, pinned: Option<u32>,
+) -> bool {
+    PROVIDER.routes.clears_verification(selected, worker, pinned)
+}
+
 /// A Pando visit's entry publication: datagram scratch, routes, then envelope. A failure
 /// unwinds all three and is not retried. Returns when to renew and when the envelope
 /// expires (`now_seconds`). Editor thread only.
