@@ -101,6 +101,10 @@ pub enum Notice {
     Hosting,
     /// A member that follows the one that took it. Passing; its usual line follows.
     NewHost,
+    /// The creator that stayed in its native room, and every member that stays with it,
+    /// after a hand-over that nobody took: the room keeps its members and their links and
+    /// admits nobody new. Stays until the room ends.
+    Kept,
 }
 
 impl Notice {
@@ -112,6 +116,7 @@ impl Notice {
             Self::NotReady => "Not ready to hand over · try again in a moment",
             Self::Hosting => "You host this room now",
             Self::NewHost => "Room has a new host",
+            Self::Kept => "This room can't take new players anymore. Create a new room to keep playing together.",
         }
     }
 
@@ -141,6 +146,43 @@ impl Showing {
         self.0.map(|(notice, _)| notice)
     }
 }
+
+/// What the creator's line shows once its hand-over is `at`. `leaving`: the creator's own
+/// exit from its native room waits on it, so its room ends with it. A creator that stayed
+/// keeps the room for the members it has when nobody took it.
+pub(crate) fn creator_notice(at: Handover, leaving: bool) -> Notice {
+    match at {
+        Handover::Running => Notice::Running,
+        Handover::Done => Notice::Done,
+        Handover::Failed if leaving => Notice::Failed,
+        Handover::Failed => Notice::Kept,
+        Handover::Cancelled => Notice::NotReady,
+    }
+}
+
+/// A member's hand-over lapsed for `reason` (`Pairs::lapsed`). True when nobody was given
+/// the room (`state`, `change`, `split`, `votes`, `route`): the member stays where it is,
+/// with its existing links to the creator and to the others. When the creator is gone too
+/// those links end the visit, as in any room whose host left. False when the votes gave
+/// somebody the room and this member could neither take it (`restore`) nor follow it
+/// (`follow`), and for anything else: its visit ends as before.
+pub(crate) fn keeps(reason: &str) -> bool { matches!(reason, "state" | "change" | "split" | "votes" | "route") }
+
+/// The member side of a kept room, for its status line: when the lapsed hand-over began
+/// (`Pairs::began`, never zero here). A later room has no such hand-over and shows its
+/// usual line. The worker alone writes and reads it.
+pub struct Kept(AtomicU64);
+
+impl Kept {
+    /// This member keeps its room after the hand-over that began at `began`.
+    pub fn keep(&self, began: u64) { self.0.store(began.max(1), Relaxed); }
+
+    /// Whether the hand-over that began at `began` is the one this member's room was kept after.
+    pub fn after(&self, began: Option<u64>) -> bool { began.is_some_and(|began| self.0.load(Relaxed) == began.max(1)) }
+}
+
+/// The one the room worker keeps.
+pub static KEPT: Kept = Kept(AtomicU64::new(0));
 
 /// The creator's hold of the control. The game's frame samples the pad while the native
 /// waiting room is drawn and the room worker takes the request: atomics only, no lock, so
@@ -293,14 +335,14 @@ mod tests {
 
     #[test]
     fn every_text_of_a_hand_over_is_short_names_nobody_and_the_passing_ones_give_way() {
-        let all = [Notice::Running, Notice::Done, Notice::Failed, Notice::NotReady, Notice::Hosting, Notice::NewHost];
+        let all = [Notice::Running, Notice::Done, Notice::Failed, Notice::NotReady, Notice::Hosting, Notice::NewHost, Notice::Kept];
         for notice in all {
             // The status line holds 95 bytes.
             assert!(notice.text().len() < 96, "{notice:?}");
             assert!(!notice.text().bytes().any(|byte| byte.is_ascii_digit()), "{notice:?}");
             assert_eq!(notice.fixed(), notice.text());
         }
-        assert_eq!(all.map(Notice::passing), [false, false, false, true, true, true]);
+        assert_eq!(all.map(Notice::passing), [false, false, false, true, true, true, false]);
         assert_eq!(host_line(Occupancy { members: 3, capacity: 4 }), "Room · 3/4");
         let mut showing = Showing::default();
         assert_eq!(showing.at(0), None);
@@ -310,6 +352,48 @@ mod tests {
         assert_eq!(showing.at(u64::MAX - 1), Some(Notice::Running));
         showing.set(Notice::Done, 6_000);
         assert_eq!(showing.at(6_000), Some(Notice::Done));
+    }
+
+    #[test]
+    fn a_creator_that_stayed_keeps_its_room_after_a_hand_over_nobody_took_and_a_leaving_one_ends_it() {
+        use Handover::{Cancelled, Done, Failed, Running};
+        // The operator's final wording, whole, on the creator's line.
+        assert_eq!(Notice::Kept.text(), "This room can't take new players anymore. Create a new room to keep playing together.");
+        // Stayed in its native room: the room is kept, and the text stays (not passing).
+        assert_eq!(creator_notice(Failed, false), Notice::Kept);
+        let mut showing = Showing::default();
+        showing.set(creator_notice(Failed, false), 1_000);
+        assert_eq!(showing.at(u64::MAX - 1), Some(Notice::Kept));
+        // Admission stays stopped: the hand-over is not "none", so no new hold or hand-over
+        // and no permit (`may_admit` needs no hand-over on record); a later exit of the
+        // creator is a plain leave and the room ends, as a room whose host left.
+        assert_eq!(exit(true, true, false, Some(Failed), 1_000, 90_000), Exit::Leave(""));
+        assert_eq!(exit(false, true, false, Some(Failed), 1_000, 90_000), Exit::Stay);
+        // A creator whose leaving waited on it: truly closed, as before.
+        assert_eq!(creator_notice(Failed, true), Notice::Failed);
+        assert_eq!(exit(true, true, true, Some(Failed), 1_000, 5_000), Exit::Leave("failed"));
+        assert!(!retires(Some(Failed)));
+        assert_eq!(retiring(Some(Failed), 1_000, 5_000, 5_010, false, true), Err("failed"));
+        // The other states keep their texts.
+        for leaving in [false, true] {
+            assert_eq!([Running, Done, Cancelled].map(|at| creator_notice(at, leaving)), [Notice::Running, Notice::Done, Notice::NotReady]);
+        }
+    }
+
+    #[test]
+    fn a_member_stays_when_nobody_was_given_the_room_and_leaves_when_somebody_was() {
+        // Nobody was given the room: the member keeps its links and the room.
+        for reason in ["state", "change", "split", "votes", "route"] { assert!(keeps(reason), "{reason}"); }
+        // Somebody was given it and this member can neither take nor follow it: ends as before.
+        for reason in ["restore", "follow", "retain", ""] { assert!(!keeps(reason), "{reason}"); }
+        // The member's line shows the text for the hand-over it was kept after alone.
+        let kept = Kept(AtomicU64::new(0));
+        assert!(!kept.after(Some(5_000)) && !kept.after(None));
+        kept.keep(5_000);
+        assert!(kept.after(Some(5_000)));
+        // A later room (no hand-over) and a later hand-over show their usual lines.
+        assert!(!kept.after(None) && !kept.after(Some(9_000)));
+        assert_eq!(Notice::Kept.text(), creator_notice(Handover::Failed, false).text());
     }
 
     #[test]

@@ -641,7 +641,8 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
     let State::Joined(own) = client.state else { return None };
     let links = client.links.as_mut()?;
     let moved = links.moved()?;
-    let ms = links.began().map_or(0, |began| mode_provider::now_ms().saturating_sub(began));
+    let began = links.began();
+    let ms = began.map_or(0, |began| mode_provider::now_ms().saturating_sub(began));
     match moved {
         crate::client::Moved::Follows(peer) => {
             let (socket, visit) = (client.socket_mut().0.clone(), client.socket_mut().1);
@@ -688,11 +689,19 @@ fn moved(client: &mut Client<Udp>, to: &mut SocketAddrV4, nick: &str, attempt: &
                 None
             }
         },
-        // Neither the room nor a host to follow: this guest's visit ends, as in a room whose
-        // creator left.
+        // Neither the room nor a host to follow. When nobody was given the room, this member
+        // stays with its existing links (Joined, nothing replaced) and the room admits
+        // nobody; a creator that is gone ends the visit through those links, as in any room
+        // whose host left. When somebody was given it and this member can neither take nor
+        // follow it, its visit ends as before.
         crate::client::Moved::Lost(reason) => {
             event(&format!("p2p succession role=none reason={reason} ms={ms}"));
-            client.state = State::End("room_closed");
+            if crate::p2p::handover::keeps(reason) {
+                crate::p2p::handover::KEPT.keep(began.unwrap_or(0));
+                event("p2p handover room_kept=1 role=member admission=0");
+            } else {
+                client.state = State::End("room_closed");
+            }
             None
         }
     }
@@ -823,6 +832,8 @@ fn guest_status(client: &mut Client<Udp>) -> Status {
     match client.links.as_mut().and_then(|links| links.handing()) {
         Some(true) => Status::Handover(Some(Notice::NewHost), client.roster, false),
         Some(false) => Status::Handover(Some(Notice::Running), client.roster, false),
+        // A room kept after a hand-over that nobody took (see `moved`).
+        None if crate::p2p::handover::KEPT.after(client.links.as_ref().and_then(|links| links.began())) => Status::Handover(Some(Notice::Kept), client.roster, false),
         None => Status::ByCode(None, client.roster, false),
     }
 }
