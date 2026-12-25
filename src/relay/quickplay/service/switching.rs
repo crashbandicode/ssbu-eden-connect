@@ -130,17 +130,19 @@ pub(crate) enum Cause {
     NoTicket, NotSetUp, SaveMissing, SaveInvalid, OpenFailed, SaveRestoring, EdenNso, Records,
     ServiceClosed, OnlineClosing, Unavailable, Ownership, Busy, LeftMain, StillOpen,
     TimedOut, ParkTimedOut, OpenTimedOut, Resume, ModsDiffer, PandoNotSetUp, Redirected,
+    PandoUnreachable, PandoOpenFailed,
 }
 
 impl Cause {
-    pub(crate) const ALL: [Cause; 28] = [
+    pub(crate) const ALL: [Cause; 30] = [
         Cause::NoAccount, Cause::LoginFailed, Cause::Unreachable, Cause::SignInBusy,
         Cause::AccountStorage, Cause::SignInUnavailable, Cause::NoTicket, Cause::NotSetUp,
         Cause::SaveMissing, Cause::SaveInvalid, Cause::OpenFailed, Cause::SaveRestoring,
         Cause::EdenNso, Cause::Records, Cause::ServiceClosed, Cause::OnlineClosing,
         Cause::Unavailable, Cause::Ownership, Cause::Busy, Cause::LeftMain, Cause::StillOpen,
         Cause::TimedOut, Cause::ParkTimedOut, Cause::OpenTimedOut, Cause::Resume,
-        Cause::ModsDiffer, Cause::PandoNotSetUp, Cause::Redirected,
+        Cause::ModsDiffer, Cause::PandoNotSetUp, Cause::Redirected, Cause::PandoUnreachable,
+        Cause::PandoOpenFailed,
     ];
     /// Longest banner text of a cause, in bytes.
     #[cfg(test)]
@@ -183,6 +185,10 @@ impl Cause {
             Cause::PandoNotSetUp => crate::relay::quickplay::pando::text::NOT_SET_UP,
             // Pando stage P1: the emulator sends the retail path to Pando; Nintendo stays closed.
             Cause::Redirected => crate::relay::quickplay::pando::text::REDIRECTED,
+            // Pando visit: the routes were not found inside Pando, or its account jobs failed.
+            Cause::PandoUnreachable => crate::relay::quickplay::pando::text::UNREACHABLE,
+            // Pando visit: the private save or the visit's publication did not open.
+            Cause::PandoOpenFailed => crate::relay::quickplay::pando::text::OPEN_FAILED,
         }
     }
 
@@ -278,8 +284,10 @@ impl Cause {
 /// text that is a refusal under docs/RESTRICTIONS.md cites the same entry as
 /// the place that reports it.
 const _: () = assert!(Cause::ALL.len() < 32);
-pub(crate) const STATUS: [(&str, Cause); 30] = [
+pub(crate) const STATUS: [(&str, Cause); 32] = [
     (crate::relay::quickplay::pando::text::NOT_ACTIVE, Cause::PandoNotSetUp),
+    (crate::relay::quickplay::pando::text::UNREACHABLE, Cause::PandoUnreachable),
+    (crate::relay::quickplay::pando::text::OPEN_FAILED, Cause::PandoOpenFailed),
     ("Private save not set up for this service", Cause::NotSetUp),
     ("Sign in from Account first", Cause::NoAccount),
     ("Sign in first", Cause::LoginFailed),
@@ -950,6 +958,24 @@ mod tests {
         assert_eq!(Cause::Redirected.label(), text::REDIRECTED);
         assert!(matches!(Cause::PandoNotSetUp.banner(None), BannerMode::Cause(text::NOT_SET_UP)));
         for cause in Cause::ALL { assert!(cause.label().len() <= Cause::MAX_LABEL, "{cause:?}"); }
+    }
+
+    #[test]
+    fn pando_causes_map_to_pando_texts() {
+        use crate::relay::quickplay::pando::text;
+        for (cause, label) in [(Cause::PandoUnreachable, text::UNREACHABLE), (Cause::PandoOpenFailed, text::OPEN_FAILED)] {
+            assert_eq!(cause.label(), label);
+            assert_eq!(Cause::of(label), Some(cause));
+            assert!(matches!(cause.banner(None), BannerMode::Cause(l) if l == label));
+            // A built-in service keeps its fixed label, even on a file row.
+            assert!(matches!(cause.banner(Some("Row")), BannerMode::Cause(l) if l == label));
+            assert!((cause as u8) < 32);
+            assert_eq!(Cause::unpack(cause.pack(Some(2))), (Some(cause), Some(2)));
+            assert!(!label.to_ascii_lowercase().contains("refus"));
+        }
+        // OpenSmash's own causes keep their texts.
+        assert_eq!(Cause::Unreachable.label(), "OpenSmash unreachable");
+        assert_eq!(Cause::OpenFailed.label(), "OpenSmash open failed");
     }
 
     /// One L3 and every automatic move after it, on a seat where Pando's and OpenSmash's
