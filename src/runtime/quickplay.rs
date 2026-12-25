@@ -2,6 +2,7 @@
 mod account;
 mod eden_nso;
 pub(in crate::runtime) mod pando;
+mod pando_visit;
 pub(super) mod teardown;
 mod teardown_native;
 use teardown::{Phase, STATE as TEARDOWN};
@@ -104,15 +105,17 @@ pub(in crate::runtime) fn regional_account_visit() -> Option<crate::https::Visit
     Some(visit)
 }
 
-/// The key of the live `Entry::open_pando` attempt (C7 sets and clears it); 0 when none.
-static PANDO_ATTEMPT: AtomicU64 = AtomicU64::new(0);
+/// The key of the live `Entry::open_pando` attempt; 0 when none. Begun by the open, ended by a
+/// failed open or by the entry's retirement, before its withdrawal.
+static PANDO_ATTEMPT: crate::relay::quickplay::pando::visit::AttemptCell =
+    crate::relay::quickplay::pando::visit::AttemptCell::new();
 
 /// The Pando visit's account worker: the same admission-bit scheme as the regional visit,
 /// for the Pando route only, and only while an open attempt for the selected key is live.
 pub(in crate::runtime) fn pando_account_visit() -> Option<crate::https::Visit> {
     if !PRIVATE_BOOT.load(Ordering::Acquire) || destination() != Some(ServiceId::Pando) { return None; }
     let key = SELECTED.load(Ordering::Acquire);
-    if key == 0 || PANDO_ATTEMPT.load(Ordering::Acquire) != key
+    if !PANDO_ATTEMPT.is(key)
         || NativeProfile::from_key(key) != Some(NativeProfile::OpenSmash) { return None; }
     preparing_service(key)?;
     let OnlineMode::Internal(mut visit) = preparation_mode(key) else { return None };
@@ -378,6 +381,8 @@ enum Provider<P> {
     Relay(P),
     Companion(Option<Box<(crate::relay::quickplay::eden_nso::Admitted,
                           crate::relay::quickplay::eden_nso::seat::Seat)>>),
+    /// A Pando visit: its routes and fresh envelope, published once the private image attaches.
+    Pando(crate::relay::quickplay::pando::visit::Stage<Box<pando_visit::Prepared>>),
 }
 
 pub(super) struct Entry<P: EntryProvider = tcp_boundary::Relay> {
@@ -412,6 +417,20 @@ impl Entry {
         save_view::open(key, prepared.image)?;
         Ok(Self { bound, key, start, transport: None, forward: None, udp: None,
             provider: Provider::Companion(Some(Box::new((prepared.routes, prepared.seat)))), announced: false })
+    }
+
+    /// A Pando visit (stage P2). Unreachable until Pando's descriptor is private (C13):
+    /// `preparing_service` names no Pando bound before then. Editor thread only.
+    #[inline(never)]
+    pub(super) fn open_pando(generation: u32) -> Result<Self, crate::relay::quickplay::pando::visit::OpenFailure> {
+        use crate::relay::quickplay::pando::visit::{OpenFailure, Stage};
+        let key = NativeProfile::OpenSmash.key(generation);
+        let bound = preparing_service(key).filter(|b| b.service == ServiceId::Pando).ok_or(OpenFailure::Closed)?;
+        if HOOKS.get() != Some(&true) { return Err(OpenFailure::Closed); }
+        crate::relay::quickplay::private_image::visit::before_private_selection().map_err(|_| OpenFailure::Save)?;
+        let prepared = pando_visit::Prepared::open(bound, key)?;
+        Ok(Self { bound, key, start: Instant::now(), transport: None, forward: None, udp: None,
+            provider: Provider::Pando(Stage::Pending(prepared)), announced: false })
     }
 }
 
@@ -464,6 +483,11 @@ impl<P: EntryProvider> Entry<P> {
         self.transport.as_ref().and_then(|(lease, _)| lease.refusal())
     }
 
+    /// A Pando visit that ended before its publication finished: its open failed.
+    pub(super) fn pando_open_failed(&self) -> bool {
+        matches!(&self.provider, Provider::Pando(stage) if !stage.is_published())
+    }
+
     /// True while this visit forwards native datagrams.
     pub(super) fn forwarding(&self) -> bool { self.udp.is_some() }
 
@@ -487,6 +511,7 @@ impl<P: EntryProvider> Entry<P> {
                 }
                 return Ok(None);
             }
+            Provider::Pando(stage) => return pando_visit::service(bound, key, stage),
         };
         if self.transport.is_none() {
             if preparing_service(key) != Some(bound) {
@@ -573,6 +598,10 @@ impl<P: EntryProvider> Drop for Entry<P> {
         self.udp.take();
         self.transport.take();
         if matches!(self.provider, Provider::Companion(_)) { account::withdraw(self.bound); }
+        // The Pando account visit ends before the withdrawal clears its routes and envelope.
+        if matches!(self.provider, Provider::Pando(_)) {
+            crate::relay::quickplay::pando::visit::retire(&PANDO_ATTEMPT, self.key, || account::withdraw(self.bound));
+        }
         if P::PROFILE == NativeProfile::OpenSmash { save_view::retired(self.bound); }
         let _ = READY.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);
         let _ = SELECTED.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);

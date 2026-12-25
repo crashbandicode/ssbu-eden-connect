@@ -6,7 +6,7 @@
 //! atomics. Log lines name neither host, nor any address.
 use super::super::libc;
 use crate::helper::{Helper, Poll};
-use crate::relay::quickplay::pando::{self, Addresses, Redirect, RouteSet, Verdict};
+use crate::relay::quickplay::pando::{self, visit::Carried, Addresses, Redirect, RouteSet, Verdict};
 use std::{
     ffi::CStr,
     net::Ipv4Addr,
@@ -51,8 +51,21 @@ pub(in crate::runtime) fn redirect_active() -> bool { REDIRECT.active() }
 #[inline]
 pub(in crate::runtime) fn retail_open() -> bool { REDIRECT.retail_open(selected()) }
 
-/// The route moved off Nintendo's, or the player chose Nintendo: the Pando row is no longer selected.
-pub(super) fn deselect() { SELECTED.store(false, Release); }
+/// The route moved off Nintendo's, or the player chose Nintendo: the Pando row is no longer
+/// selected, and its verified routes are dropped.
+pub(super) fn deselect() {
+    SELECTED.store(false, Release);
+    CARRIED.lock().unwrap_or_else(PoisonError::into_inner).clear();
+}
+
+/// The routes the admitted selection verified, carried to the visit's open. Editor thread
+/// only; no hook takes this lock.
+static CARRIED: Mutex<Carried> = Mutex::new(Carried::new());
+
+/// The open takes the carried routes once (`Carried::take`). Editor thread only.
+pub(super) fn take_routes(now: u64) -> Option<RouteSet> {
+    CARRIED.lock().unwrap_or_else(PoisonError::into_inner).take(now)
+}
 
 fn lookup(name: &CStr) -> Addresses {
     let mut found = Addresses::default();
@@ -166,5 +179,9 @@ pub(super) fn select(limit: Duration, now: u64) -> Option<RouteSet> {
     if pando::visit_admits(REDIRECT.answer(serial), routes.is_some()) { routes } else { None }
 }
 
-/// Selects the Pando row once `select` admitted it and the switch finished.
-pub(super) fn choose() { SELECTED.store(true, Release); }
+/// Selects the Pando row once `select` admitted it and the switch finished, and carries the
+/// routes that admission verified to the visit's open.
+pub(super) fn choose(routes: RouteSet, now: u64) {
+    CARRIED.lock().unwrap_or_else(PoisonError::into_inner).put(routes, now);
+    SELECTED.store(true, Release);
+}

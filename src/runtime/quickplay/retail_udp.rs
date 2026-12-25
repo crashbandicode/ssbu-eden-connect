@@ -207,7 +207,9 @@ impl State {
 // borrow this scratch under the existing descriptor reservation lock.
 pub(super) fn prepare_fixed(bound: BoundService) -> io::Result<()> {
     let mut state = STATE.lock().map_err(|_| io::ErrorKind::Other)?;
-    if bound.service != ServiceId::EdenNso || state.fixed.is_some() || state.active.is_some() {
+    // A Pando visit's datagrams stay refused here until its own arm (C12): with_companion
+    // answers nothing for it.
+    if !matches!(bound.service, ServiceId::EdenNso | ServiceId::Pando) || state.fixed.is_some() || state.active.is_some() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     state.packet = Some(vec![0; BUFFER].into_boxed_slice());

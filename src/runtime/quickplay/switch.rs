@@ -277,9 +277,11 @@ impl Change {
     #[inline(never)]
     fn select_on_retail_route(id: u32, target: ServiceId) -> Result<Option<Self>, &'static str> {
         use super::pando;
-        // Outside the state lock: the check waits for its lookups.
-        let admitted = target != ServiceId::Pando
-            || pando::select(pando::SELECT_LIMIT, super::super::dashboard::tick()).is_some();
+        // Outside the state lock: the check waits for its lookups. Its routes go to the open.
+        let routes = if target == ServiceId::Pando {
+            pando::select(pando::SELECT_LIMIT, super::super::dashboard::tick())
+        } else { None };
+        let admitted = target != ServiceId::Pando || routes.is_some();
         let outcome = {
             let mut s = worker();
             if !s.working(id) {
@@ -291,7 +293,8 @@ impl Change {
             } else if !CLOCK.finish(super::super::dashboard::tick()) {
                 Err(CLOSED)
             } else {
-                if target == ServiceId::Pando { pando::choose() } else { pando::deselect() }
+                let tick = super::super::dashboard::tick();
+                match routes { Some(routes) => pando::choose(routes, tick), None => pando::deselect() }
                 s.phase = Phase::Idle;
                 Ok(None)
             }

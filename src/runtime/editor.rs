@@ -310,8 +310,15 @@ impl Editor {
                     return qp::Entry::open_companion(generation).inspect_err(log_open).map(Some)
                         .map_err(|_| "Eden NSO companion or private save unavailable");
                 }
-                // Pando (stage P1) never becomes a route; it runs on Nintendo's.
-                qp::ServiceId::Nintendo | qp::ServiceId::Pando => return Err("Private service selection closed"),
+                qp::ServiceId::Nintendo => return Err("Private service selection closed"),
+                // Unreachable until Pando's descriptor is private (C13): before then Pando runs on
+                // Nintendo's route and `preparing_service` never names it.
+                qp::ServiceId::Pando => {
+                    return qp::Entry::open_pando(generation).map(Some).map_err(|failure| {
+                        super::event(failure.line());
+                        failure.text()
+                    });
+                }
                 qp::ServiceId::OpenSmash => {
                     let game = qp::regional_game_visit(generation).ok_or("Quickplay selection closed")?;
                     if first {
@@ -419,9 +426,13 @@ impl Editor {
                     crate::net_state::TAPS.closed(error.kind());
                     let key = online.owner();
                     let refusal = online.refusal();
+                    let pando_open_failed = online.pando_open_failed();
                     self.online = None;
                     super::quickplay::teardown::retired(key);
-                    let message = if error.kind() == std::io::ErrorKind::InvalidData {
+                    let message = if pando_open_failed {
+                        // Its publication did not finish: the Pando open failed.
+                        crate::relay::quickplay::pando::text::OPEN_FAILED
+                    } else if error.kind() == std::io::ErrorKind::InvalidData {
                         "Private online records could not be verified"
                     } else if let Some(reason) = refusal {
                         // The server answered the admission with a refusal: say which.

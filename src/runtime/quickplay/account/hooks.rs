@@ -500,6 +500,20 @@ pub(in crate::runtime::quickplay) fn publish_pando(
     Ok(renew_at)
 }
 
+/// A Pando visit's entry publication: datagram scratch, routes, then envelope. A failure
+/// unwinds all three and is not retried. Editor thread only.
+pub(in crate::runtime::quickplay) fn publish_pando_visit(
+    bound: crate::relay::quickplay::service::BoundService, fresh: &crate::https::pando::live::Fresh,
+    routes: crate::relay::quickplay::pando::RouteSet,
+) -> io::Result<()> {
+    super::super::retail_udp::prepare_fixed(bound)?;
+    let (_, expires_at) = crate::https::pando::live::deadlines(super::now_seconds(), fresh.lifetime);
+    let result = PROVIDER.publish_pando_visit(bound, routes, fresh, expires_at,
+        || super::super::preparing_service(u64::from(bound.generation.get())) == Some(bound));
+    if result.is_err() { super::super::retail_udp::retire_fixed(bound); }
+    result
+}
+
 pub(in crate::runtime::quickplay) fn publish_companion(verified: Admitted, seat: Seat) -> io::Result<()> {
     let bound = verified.owner();
     super::super::retail_udp::prepare_fixed(bound)?;
@@ -527,7 +541,8 @@ pub(in crate::runtime::quickplay) fn withdraw(owner: impl Into<Owner>) {
     let owner = owner.into();
     PROVIDER.withdraw(owner);
     if let Owner::Service(bound) = owner {
-        if bound.service == crate::relay::quickplay::service::ServiceId::EdenNso {
+        use crate::relay::quickplay::service::ServiceId;
+        if matches!(bound.service, ServiceId::EdenNso | ServiceId::Pando) {
             super::super::retail_udp::retire_fixed(bound);
         }
     }
