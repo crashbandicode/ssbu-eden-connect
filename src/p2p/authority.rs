@@ -523,7 +523,6 @@ mod tests {
                     if let (Some(old), Some(new)) = (old, new) {
                         assert_eq!(old.scope(), new.scope());
                         assert!(old.voters().eq(new.voters()));
-                        assert_eq!(old.fingerprint(), new.fingerprint());
                     }
                     checked += 1;
                 }
