@@ -277,7 +277,7 @@ impl Change {
         use super::pando;
         // Outside the state lock: the check waits for its lookups.
         let admitted = target != ServiceId::Pando
-            || pando::select(pando::SELECT_LIMIT, super::super::dashboard::tick());
+            || pando::select(pando::SELECT_LIMIT, super::super::dashboard::tick()).is_some();
         let outcome = {
             let mut s = worker();
             if !s.working(id) {

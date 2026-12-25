@@ -72,6 +72,9 @@ impl Addresses {
 
     pub fn contains(&self, address: Ipv4Addr) -> bool { self.list.contains(&Some(address)) }
 
+    /// The first address the lookup returned, the one the SDK connects to first.
+    pub fn first(&self) -> Option<Ipv4Addr> { self.list[0] }
+
     fn iter(&self) -> impl Iterator<Item = Ipv4Addr> + '_ { self.list.iter().flatten().copied() }
 
     fn is_empty(&self) -> bool { self.list[0].is_none() }
@@ -100,6 +103,24 @@ pub struct VisitNames<'a> {
 pub fn names_inside(names: &VisitNames<'_>, pando: &Addresses) -> bool {
     usable(pando) && [names.auth, names.nat_primary, names.nat_secondary].into_iter()
         .all(|set| usable(set) && set.iter().all(|address| pando.contains(address)))
+}
+
+/// The addresses a Pando visit routes: the auth host and the two NAT hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteSet {
+    pub auth: Ipv4Addr,
+    /// Primary, then secondary NAT host. Unspecified means unknown, and the routes then admit nothing there.
+    pub nat: [Ipv4Addr; 2],
+}
+
+/// The routes of a visit, taken from the same answers `names_inside` admitted: the first
+/// address of each name. None unless every name stays inside Pando.
+pub fn visit_routes(names: &VisitNames<'_>, pando: &Addresses) -> Option<RouteSet> {
+    if !names_inside(names, pando) { return None; }
+    Some(RouteSet {
+        auth: names.auth.first()?,
+        nat: [names.nat_primary.first()?, names.nat_secondary.first().unwrap_or(Ipv4Addr::UNSPECIFIED)],
+    })
 }
 
 /// The class of the Secure station address the auth server hands the title. Only the class is
@@ -380,6 +401,38 @@ mod tests {
     }
 
     #[test]
+    fn visit_routes_none_when_any_name_outside() {
+        let pando = set(&[[203, 0, 113, 1], [203, 0, 113, 2]]);
+        let inside = set(&[[203, 0, 113, 2]]);
+        let mut incomplete = set(&[[203, 0, 113, 1]]);
+        incomplete.incomplete();
+        fn names<'a>(auth: &'a Addresses, nat_primary: &'a Addresses, nat_secondary: &'a Addresses) -> VisitNames<'a> {
+            VisitNames { auth, nat_primary, nat_secondary }
+        }
+        for bad in [set(&[[198, 51, 100, 9]]), set(&[[203, 0, 113, 1], [198, 51, 100, 9]]), Addresses::default(), incomplete] {
+            assert_eq!(visit_routes(&names(&bad, &inside, &inside), &pando), None, "auth");
+            assert_eq!(visit_routes(&names(&inside, &bad, &inside), &pando), None, "primary NAT");
+            assert_eq!(visit_routes(&names(&inside, &inside, &bad), &pando), None, "secondary NAT");
+        }
+        assert_eq!(visit_routes(&names(&inside, &inside, &inside), &Addresses::default()), None, "Pando unresolved");
+    }
+
+    #[test]
+    fn visit_routes_first_address_each() {
+        let pando = set(&[[203, 0, 113, 1], [203, 0, 113, 2], [203, 0, 113, 3]]);
+        let auth = set(&[[203, 0, 113, 3], [203, 0, 113, 1]]);
+        let primary = set(&[[203, 0, 113, 1], [203, 0, 113, 2]]);
+        let secondary = set(&[[203, 0, 113, 2]]);
+        let routes = visit_routes(&VisitNames { auth: &auth, nat_primary: &primary, nat_secondary: &secondary }, &pando);
+        assert_eq!(routes, Some(RouteSet {
+            auth: Ipv4Addr::new(203, 0, 113, 3),
+            nat: [Ipv4Addr::new(203, 0, 113, 1), Ipv4Addr::new(203, 0, 113, 2)],
+        }));
+        assert_eq!(Addresses::default().first(), None);
+        assert_eq!(auth.first(), Some(Ipv4Addr::new(203, 0, 113, 3)));
+    }
+
+    #[test]
     fn the_secure_station_is_logged_by_class_only() {
         for (address, class) in [
             ([203, 0, 113, 7], "public"), ([10, 0, 0, 2], "private"), ([192, 168, 1, 2], "private"),
@@ -420,8 +473,8 @@ mod tests {
         }
         assert_eq!(runtime.matches("getaddrinfo(").count(), 1);
         assert!(runtime.contains(r#"getaddrinfo(name.as_ptr().cast(), c"443""#));
-        // The selection admits a visit only through the names rule.
-        assert!(runtime.contains("pando::names_inside(") && runtime.contains("pando::visit_admits("));
+        // The selection admits a visit only through the names rule (`visit_routes` applies `names_inside`).
+        assert!(runtime.contains("pando::visit_routes(") && runtime.contains("pando::visit_admits("));
         for name in ["nncs1-lp1.n.n.srv.nintendo.net", "nncs2-lp1.n.n.srv.nintendo.net"] {
             assert_eq!(runtime.matches(name).count(), 1, "{name}");
         }

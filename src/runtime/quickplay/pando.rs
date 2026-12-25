@@ -6,11 +6,11 @@
 //! atomics. Log lines name neither host, nor any address.
 use super::super::libc;
 use crate::helper::{Helper, Poll};
-use crate::relay::quickplay::pando::{self, Addresses, Redirect, Verdict};
+use crate::relay::quickplay::pando::{self, Addresses, Redirect, RouteSet, Verdict};
 use std::{
     ffi::CStr,
     net::Ipv4Addr,
-    sync::{atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}}, Mutex, PoisonError, TryLockError},
+    sync::{atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}}, Mutex, PoisonError, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -24,11 +24,9 @@ const NAT_PRIMARY: &CStr = c"nncs1-lp1.n.n.srv.nintendo.net";
 const NAT_SECONDARY: &CStr = c"nncs2-lp1.n.n.srv.nintendo.net";
 
 static REDIRECT: Redirect = Redirect::new();
-/// The serial of the last check whose auth and both NAT names all stayed inside Pando.
-static INSIDE: AtomicU32 = AtomicU32::new(0);
 /// The Pando row is selected. The route stays Nintendo's: Pando runs the retail path.
 static SELECTED: AtomicBool = AtomicBool::new(false);
-static CHECK: Mutex<Helper<u32, ()>> = Mutex::new(Helper::new("ssc-pando-check", Some(32 * 1024), check));
+static CHECK: Mutex<Helper<u32, Option<RouteSet>>> =Mutex::new(Helper::new("ssc-pando-check", Some(32 * 1024), check));
 /// When the last check was handed out (`dashboard::tick`), and how many retries were made.
 static LAST_POST: AtomicU64 = AtomicU64::new(0);
 static RETRIES: AtomicU64 = AtomicU64::new(0);
@@ -85,8 +83,10 @@ fn lookup(name: &CStr) -> Addresses {
 }
 
 /// The helper's job: publish the verdict of check `serial`. Only the newest check can publish.
-fn check(serial: u32) {
+/// Its answer is the visit's routes, when the auth name and both NAT names stayed inside Pando.
+fn check(serial: u32) -> Option<RouteSet> {
     let retail = lookup(RETAIL);
+    let mut routes = None;
     let verdict = if retail == Addresses::default() {
         Verdict::Unknown
     } else {
@@ -96,15 +96,16 @@ fn check(serial: u32) {
         if verdict == Verdict::Active {
             let names = pando::VisitNames { auth: &retail, nat_primary: &lookup(NAT_PRIMARY),
                                             nat_secondary: &lookup(NAT_SECONDARY) };
-            if pando::names_inside(&names, &own) { INSIDE.store(serial, Release); }
+            routes = pando::visit_routes(&names, &own);
         }
         verdict
     };
     let _ = REDIRECT.publish(serial, verdict);
+    routes
 }
 
 /// Hand a new check to the helper. Plugin threads only; never waits.
-fn post(helper: &mut Helper<u32, ()>, now: u64) -> Option<u32> {
+fn post(helper: &mut Helper<u32, Option<RouteSet>>, now: u64) -> Option<u32> {
     if matches!(helper.take(), Poll::Busy) { return None; }
     let serial = REDIRECT.begin();
     LAST_POST.store(now.max(1), Relaxed);
@@ -140,9 +141,10 @@ pub(in crate::runtime) fn service(now: u64) {
 }
 
 /// The player chose the Pando row: a fresh check, waited for up to `limit` on the editor
-/// thread. True only when this check saw the redirect. Selects nothing itself (`choose`).
+/// thread. The visit's routes only when this check saw the redirect and every name inside
+/// Pando. Selects nothing itself (`choose`).
 #[inline(never)]
-pub(super) fn select(limit: Duration, now: u64) -> bool {
+pub(super) fn select(limit: Duration, now: u64) -> Option<RouteSet> {
     let until = Instant::now() + limit;
     let mut helper = CHECK.lock().unwrap_or_else(PoisonError::into_inner);
     // An earlier check still out (the boot one) is let finish first; its verdict never admits.
@@ -150,18 +152,18 @@ pub(super) fn select(limit: Duration, now: u64) -> bool {
         match post(&mut helper, now) {
             Some(serial) => break serial,
             None if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
-            None => return false,
+            None => return None,
         }
     };
-    loop {
+    let routes = loop {
         match helper.take() {
             Poll::Busy if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
-            Poll::Done(()) => break,
-            _ => return false,
+            Poll::Done(routes) => break routes,
+            _ => return None,
         }
-    }
-    // The lock is held throughout, so no later check can have replaced `INSIDE`.
-    pando::visit_admits(REDIRECT.answer(serial), INSIDE.load(Acquire) == serial)
+    };
+    // The lock is held throughout, so this answer is the job of `serial`, not of a later check.
+    if pando::visit_admits(REDIRECT.answer(serial), routes.is_some()) { routes } else { None }
 }
 
 /// Selects the Pando row once `select` admitted it and the switch finished.
