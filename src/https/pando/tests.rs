@@ -43,6 +43,17 @@ fn a_session_value_holds_only_format_origin_device_and_bearer() {
 }
 
 #[test]
+fn a_session_cannot_direct_account_credentials_elsewhere_or_print_them() {
+    let session = Session { origin: b"other.invalid", device: &DEVICE, bearer: BEARER_A };
+    assert_eq!(format!("{session:?}"), "Session([redacted])");
+    assert!(session.encode().is_err());
+    assert!(Session::parse(b"pando-session/2 other.invalid 0123456789abcdef0123456789abcdef fixture-bearer-aaaaaaaaaaaaaaaa").is_err());
+    assert!(me_request(&session).is_err());
+    assert!(online_status_request(&session).is_err());
+    assert!(game_token_request(&session).is_err());
+}
+
+#[test]
 fn the_pando_session_rotates_survives_a_restart_and_is_sealed() {
     let root = root("rotate");
     let mut s = Store::<store::Pando>::default();

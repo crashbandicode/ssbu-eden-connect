@@ -18,17 +18,17 @@ const BEARER: std::ops::RangeInclusive<usize> = 16..=2048;
 /// seat's device id the bearer was issued to (binding metadata, not secret) and the account
 /// access bearer. No cookie, password, OAuth code or verifier, game proof or
 /// account profile is ever part of it; the profile is fetched again with `/api/me`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Session<'a> {
     pub origin: &'a [u8],
     pub device: &'a [u8],
     pub bearer: &'a [u8],
 }
 
-fn host(name: &[u8]) -> bool {
-    (1..=253).contains(&name.len())
-        && name.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
-        && !name.starts_with(b".") && !name.starts_with(b"-")
+impl std::fmt::Debug for Session<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Session([redacted])")
+    }
 }
 
 /// SSC's own client name for Pando's API (`Accept` + `User-Agent` on every account request).
@@ -55,25 +55,34 @@ pub(crate) fn bearer(value: &[u8]) -> bool {
 }
 
 impl<'a> Session<'a> {
+    // The recorded origin verifies the binding. It never selects a destination.
+    fn account_host(&self) -> io::Result<&'static str> {
+        if self.origin != ORIGIN.as_bytes() || !device_id(self.device) || !bearer(self.bearer) {
+            return Err(invalid());
+        }
+        Ok(ORIGIN)
+    }
+
     /// Reads a saved value. Anything else than exactly the four fields is invalid.
     pub(crate) fn parse(value: &'a [u8]) -> io::Result<Self> {
         let mut fields = value.split(|b| *b == b' ');
         let (Some(SESSION_FORMAT), Some(origin), Some(device), Some(bearer_value), None) =
             (fields.next(), fields.next(), fields.next(), fields.next(), fields.next()) else { return Err(invalid()) };
-        if !host(origin) || !device_id(device) || !bearer(bearer_value) { return Err(invalid()); }
-        Ok(Self { origin, device, bearer: bearer_value })
+        let session = Self { origin, device, bearer: bearer_value };
+        session.account_host()?;
+        Ok(session)
     }
 
     /// The value to save.
     pub(crate) fn encode(&self) -> io::Result<Scratch> {
-        if !host(self.origin) || !device_id(self.device) || !bearer(self.bearer) { return Err(invalid()); }
+        self.account_host()?;
         Ok(Scratch::concat(&[SESSION_FORMAT, b" ", self.origin, b" ", self.device, b" ", self.bearer]))
     }
 }
 
 /// How long one sign-in attempt waits for the PC helper's import.
 pub(crate) const IMPORT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-/// The first field of the helper's import (`tools/pando-sign-in.py`).
+/// The first field of the helper's import (`tools/pando_sign_in.py`).
 const IMPORT_FORMAT: &[u8] = b"pando1";
 
 /// One sign-in attempt on this seat: the PC helper signs in in the operator's browser (PKCE,
@@ -129,13 +138,13 @@ const LIFETIME_LIMIT: u64 = 24 * 60 * 60;
 
 /// `GET /api/me`: the account behind the saved bearer.
 pub(crate) fn me_request(session: &Session) -> io::Result<Scratch> {
-    let host = std::str::from_utf8(session.origin).map_err(|_| invalid())?;
+    let host = session.account_host()?;
     super::request_with_auth(host, "/api/me", None, Some((None, Some(session.bearer))), Some(USER_AGENT))
 }
 
 /// `POST /api/game-token` for SSBU.
 pub(crate) fn game_token_request(session: &Session) -> io::Result<Scratch> {
-    let host = std::str::from_utf8(session.origin).map_err(|_| invalid())?;
+    let host = session.account_host()?;
     let body = Scratch::concat(&[br#"{"title_id":""#, TITLE_ID.as_bytes(), br#""}"#]);
     super::request_with_auth(host, "/api/game-token", Some(body.bytes()), Some((None, Some(session.bearer))), Some(USER_AGENT))
 }
@@ -158,7 +167,7 @@ fn answer<T>(response: &io::Result<super::Response>, parse: impl FnOnce(&[u8]) -
     }
 }
 
-/// The answer to `/api/me`: a JSON object with a nonzero account number (`pid`, or `id`).
+/// The answer to `/api/me`: a JSON object with a nonzero account number (`account.pid`).
 pub(crate) fn me_answer(response: &io::Result<super::Response>) -> Answer<()> {
     answer(response, |body| {
         let account = super::json::field(body, "account")?.ok_or_else(invalid)?;
@@ -169,7 +178,7 @@ pub(crate) fn me_answer(response: &io::Result<super::Response>) -> Answer<()> {
 
 /// `GET /api/online-status`: whether the account may play online now.
 pub(crate) fn online_status_request(session: &Session) -> io::Result<Scratch> {
-    let host = std::str::from_utf8(session.origin).map_err(|_| invalid())?;
+    let host = session.account_host()?;
     super::request_with_auth(host, "/api/online-status", None, Some((None, Some(session.bearer))), Some(USER_AGENT))
 }
 

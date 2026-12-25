@@ -201,7 +201,7 @@ pub(in crate::runtime) enum Fallback {
 impl Change {
     /// `opensmash_session`: the editor's OpenSmash account holds a session. Without one the
     /// OpenSmash row is passed through: its usual notice, then the cycle moves on by itself.
-    pub(in crate::runtime) fn begin(id: u32, opensmash_session: bool) -> Result<Option<Self>, &'static str> {
+    pub(in crate::runtime) fn begin(id: u32, opensmash_session: impl FnOnce() -> bool) -> Result<Option<Self>, &'static str> {
         if !worker().claim(id, editor::form_generation())
             || !local_scene::main_menu()
             || editor::pending_transition()
@@ -221,7 +221,9 @@ impl Change {
             if !s.working(id) { return Err(CLOSED); }
             s.next_service(from, enabled)
         };
-        if target == ServiceId::OpenSmash && !opensmash_session {
+        // This can load and recover a saved account. Only the OpenSmash row
+        // owns that store, and the switch guard has already been dropped.
+        if target == ServiceId::OpenSmash && !opensmash_session() {
             // Nothing is armed or parked: Online never opens on a row passed through.
             let mut s = worker();
             if !s.working(id) { return Err(CLOSED); }
