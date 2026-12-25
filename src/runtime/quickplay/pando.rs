@@ -1,5 +1,6 @@
-//! Pando stage P1 at runtime: which row is selected while the route is Nintendo's, and the
-//! redirect check. Rules and texts live in `relay::quickplay::pando`.
+//! Pando at runtime: the redirect check, which keeps Nintendo's row closed while the retail
+//! path is redirected, and admits a Pando visit (P2) with the routes it verified. Rules and
+//! texts live in `relay::quickplay::pando`.
 //!
 //! The check is SDK name lookups (two, and the two NAT names once the redirect is seen) on one helper thread kept for good, never on a game
 //! thread. SSC opens no connection to Pando or anywhere else here. Game hooks read only two
@@ -10,7 +11,7 @@ use crate::relay::quickplay::pando::{self, visit::Carried, Addresses, Redirect, 
 use std::{
     ffi::CStr,
     net::Ipv4Addr,
-    sync::{atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}}, Mutex, PoisonError, TryLockError},
+    sync::{atomic::{AtomicU64, Ordering::Relaxed}, Mutex, PoisonError, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -24,8 +25,6 @@ const NAT_PRIMARY: &CStr = c"nncs1-lp1.n.n.srv.nintendo.net";
 const NAT_SECONDARY: &CStr = c"nncs2-lp1.n.n.srv.nintendo.net";
 
 static REDIRECT: Redirect = Redirect::new();
-/// The Pando row is selected. The route stays Nintendo's: Pando runs the retail path.
-static SELECTED: AtomicBool = AtomicBool::new(false);
 static CHECK: Mutex<Helper<u32, Option<RouteSet>>> =Mutex::new(Helper::new("ssc-pando-check", Some(32 * 1024), check));
 /// When the last check was handed out (`dashboard::tick`), and how many retries were made.
 static LAST_POST: AtomicU64 = AtomicU64::new(0);
@@ -38,25 +37,15 @@ const MAX_RETRIES: u64 = 30;
 /// How long a selection waits for its own check.
 pub(super) const SELECT_LIMIT: Duration = Duration::from_secs(4);
 
-/// The Pando row is selected. Lock-free.
-#[inline]
-pub(in crate::runtime) fn selected() -> bool { SELECTED.load(Acquire) }
-
 /// The last check saw the redirect. Lock-free.
 #[inline]
 pub(in crate::runtime) fn redirect_active() -> bool { REDIRECT.active() }
 
-/// The retail path may open on the selected row (Nintendo's or Pando's). Lock-free; read by
-/// game hooks through `service_scope`.
+/// Nintendo's retail path may open: only on a finished check that found it not redirected.
+/// A redirected, pending or unknown path stays closed. Pando never runs the retail path; its
+/// visit is routed (P2). Lock-free; read by game hooks through `service_scope`.
 #[inline]
-pub(in crate::runtime) fn retail_open() -> bool { REDIRECT.retail_open(selected()) }
-
-/// The route moved off Nintendo's, or the player chose Nintendo: the Pando row is no longer
-/// selected, and its verified routes are dropped.
-pub(super) fn deselect() {
-    SELECTED.store(false, Release);
-    CARRIED.lock().unwrap_or_else(PoisonError::into_inner).clear();
-}
+pub(in crate::runtime) fn retail_open() -> bool { REDIRECT.retail_open(false) }
 
 /// The routes the admitted selection verified, carried to the visit's open. Editor thread
 /// only; no hook takes this lock.
@@ -179,9 +168,9 @@ pub(super) fn select(limit: Duration, now: u64) -> Option<RouteSet> {
     if pando::visit_admits(REDIRECT.answer(serial), routes.is_some()) { routes } else { None }
 }
 
-/// Selects the Pando row once `select` admitted it and the switch finished, and carries the
-/// routes that admission verified to the visit's open.
-pub(super) fn choose(routes: RouteSet, now: u64) {
-    CARRIED.lock().unwrap_or_else(PoisonError::into_inner).put(routes, now);
-    SELECTED.store(true, Release);
+/// Carries the routes a selection's check verified to the visit's open; a selection that
+/// verified none leaves nothing carried. Editor thread only.
+pub(super) fn carry(routes: Option<RouteSet>, now: u64) {
+    let mut carried = CARRIED.lock().unwrap_or_else(PoisonError::into_inner);
+    match routes { Some(routes) => carried.put(routes, now), None => carried.clear() }
 }

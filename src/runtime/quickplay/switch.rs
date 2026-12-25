@@ -214,8 +214,7 @@ impl Change {
             return Err("Previous Online visit has not retired");
         }
         let route = destination().ok_or("Previous private save has not retired")?;
-        // The Pando row runs on Nintendo's route; the cycle continues from the row itself.
-        let from = super::selected_row().unwrap_or(route);
+        let from = route;
         // Neutral list I/O runs outside the state lock, on the editor only.
         let enabled = crate::relay::quickplay::service::EnabledServices::load(SERVICE_LIST.as_ref());
         let target = {
@@ -240,14 +239,15 @@ impl Change {
             return Err(if target == ServiceId::Pando { crate::relay::quickplay::pando::text::SIGN_IN_FIRST }
                        else { "Sign in from Account first" });
         }
-        if route == ServiceId::Nintendo && matches!(target, ServiceId::Pando | ServiceId::Nintendo) {
-            return Self::select_on_retail_route(id, target);
-        }
         if target != from && target != ServiceId::Nintendo && !warm_preinstalled() {
             // The route has not moved yet, so name the service that was asked for.
             CAUSE.store(Cause::row_bits(file_row(Some(target))), Release);
             // restriction: INTERNAL-ONLINE
             return Err("Private Online unavailable");
+        }
+        // Pando's routes come only from its own fresh check, made before anything is parked.
+        if target == ServiceId::Pando && !Self::pando_admitted(id)? {
+            return Err(crate::relay::quickplay::pando::text::NOT_ACTIVE);
         }
         let mut s = worker();
         if !s.working(id) {
@@ -271,38 +271,26 @@ impl Change {
         Ok(Some(Self { id, target, old, retired: false }))
     }
 
-    /// Between the two rows that run on Nintendo's route (Pando stage P1): no park, and the
-    /// route stays. Pando is selected only when a fresh check made for this press sees the
-    /// emulator's redirect; otherwise the next press continues past it. Editor thread only.
+    /// Before the park, for the Pando row only: a fresh check made for this press must see the
+    /// emulator's redirect and every name inside Pando. Its routes are carried to the visit's
+    /// open; otherwise nothing is carried, nothing is parked, and the row is passed through
+    /// (its notice, then on by itself). Editor thread only.
     #[inline(never)]
-    fn select_on_retail_route(id: u32, target: ServiceId) -> Result<Option<Self>, &'static str> {
+    fn pando_admitted(id: u32) -> Result<bool, &'static str> {
         use super::pando;
-        // Outside the state lock: the check waits for its lookups. Its routes go to the open.
-        let routes = if target == ServiceId::Pando {
-            pando::select(pando::SELECT_LIMIT, super::super::dashboard::tick())
-        } else { None };
-        let admitted = target != ServiceId::Pando || routes.is_some();
-        let outcome = {
-            let mut s = worker();
-            if !s.working(id) {
-                Err(CLOSED)
-            } else if !admitted {
-                // Not set up, or an inconclusive check: cannot open. Its notice, then on by itself.
-                s.pass_through(ServiceId::Pando, super::super::dashboard::tick());
-                Err(crate::relay::quickplay::pando::text::NOT_ACTIVE)
-            } else if !CLOCK.finish(super::super::dashboard::tick()) {
-                Err(CLOSED)
-            } else {
-                let tick = super::super::dashboard::tick();
-                match routes { Some(routes) => pando::choose(routes, tick), None => pando::deselect() }
-                s.phase = Phase::Idle;
-                Ok(None)
-            }
-        };
-        if outcome.is_ok() && target == ServiceId::Pando {
-            super::super::event("Pando Online selected: redirect verified");
+        // Outside the state lock: the check waits for its lookups.
+        let routes = pando::select(pando::SELECT_LIMIT, super::super::dashboard::tick());
+        let admitted = routes.is_some();
+        pando::carry(routes, super::super::dashboard::tick());
+        let mut s = worker();
+        if !s.working(id) { return Err(CLOSED); }
+        if !admitted {
+            s.pass_through(ServiceId::Pando, super::super::dashboard::tick());
+            return Ok(false);
         }
-        outcome
+        drop(s);
+        super::super::event("Pando Online selected: redirect verified");
+        Ok(true)
     }
 
     /// The open of `generation` failed after the route moved to a private
@@ -380,7 +368,6 @@ impl Change {
                 return Err(CLOSED);
             }
             editor::close();
-            super::pando::deselect();
             PRIVATE_ROUTE.store(self.target as u8, Release);
             s.phase = Phase::Idle;
         } else {
@@ -390,8 +377,7 @@ impl Change {
             editor::close();
             let generation = editor::form_generation();
             OPENING.store(generation, Release);
-            // The route leaves Nintendo's: the Pando row, which runs on it, is no longer selected.
-            super::pando::deselect();
+            // The routes carried by a Pando selection stay for the open, which takes them once.
             let previous = PRIVATE_ROUTE.swap(self.target as u8, std::sync::atomic::Ordering::AcqRel);
             if !super::reserve_selection(crate::relay::quickplay::profile::NativeProfile::OpenSmash, generation) {
                 PRIVATE_ROUTE.store(previous, Release);

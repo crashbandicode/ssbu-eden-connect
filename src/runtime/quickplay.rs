@@ -63,18 +63,8 @@ pub(in crate::runtime) fn rating_write_line(seen: &mut u64) -> Option<String> {
 const INTERRUPTED: u8 = u8::MAX;
 static PRIVATE_ROUTE: AtomicU8 = AtomicU8::new(ServiceId::Nintendo as u8);
 
-/// The selected row, for `ssc.net/1`: the route's service, or Pando while its row is selected
-/// on Nintendo's route.
-pub(in crate::runtime) fn route_service() -> Option<ServiceId> { selected_row() }
-
-/// The row the player selected. Pando runs on Nintendo's route (stage P1), so only this,
-/// never the route itself, can name it.
-fn selected_row() -> Option<ServiceId> {
-    match destination() {
-        Some(ServiceId::Nintendo) if pando::selected() => Some(ServiceId::Pando),
-        route => route,
-    }
-}
+/// The selected row, for `ssc.net/1`: the route's service. A Pando visit has its own route.
+pub(in crate::runtime) fn route_service() -> Option<ServiceId> { destination() }
 
 fn destination() -> Option<ServiceId> {
     crate::relay::quickplay::service::SERVICES.get(PRIVATE_ROUTE.load(Ordering::Acquire) as usize)
@@ -147,8 +137,8 @@ pub(in crate::runtime) fn service_scope() -> ServiceScope {
             return ServiceScope::Private(bound);
         }
     }
-    // Pando and Nintendo both require a positive result for their own row.
-    // An unknown or pending lookup opens neither.
+    // Nintendo's row requires a finished check that found the retail path not redirected: a
+    // redirected, pending or unknown path stays closed. Pando never opens Stock (its own route).
     if destination() == Some(ServiceId::Nintendo) && !private_owner_present() && pando::retail_open()
         && park::owner().is_some_and(|b| b.service == ServiceId::Nintendo && park::allows(b)) {
         ServiceScope::Stock
@@ -199,12 +189,6 @@ pub(in crate::runtime) fn banner_mode() -> crate::dashboard_layout::BannerMode {
     }
     match destination() {
         None => BannerMode::RecoveryClosed,
-        // The Pando row (stage P1): its name while the redirect is seen; if the redirect went
-        // away, its cause, and the retail path stays closed.
-        Some(ServiceId::Nintendo) if pando::selected() => match service_scope() {
-            ServiceScope::Stock => BannerMode::Private(ServiceId::Pando.banner()),
-            _ => Cause::PandoNotSetUp.banner(None),
-        },
         // Nintendo's row while the emulator sends the retail path to Pando.
         Some(ServiceId::Nintendo) if pando::redirect_active() && !private_owner_present() =>
             Cause::Redirected.banner(None),
@@ -420,8 +404,7 @@ impl Entry {
             provider: Provider::Companion(Some(Box::new((prepared.routes, prepared.seat)))), announced: false })
     }
 
-    /// A Pando visit (stage P2). Unreachable until Pando's descriptor is private (C13):
-    /// `preparing_service` names no Pando bound before then. Editor thread only.
+    /// A Pando visit (stage P2), on Pando's own private route. Editor thread only.
     #[inline(never)]
     pub(super) fn open_pando(generation: u32) -> Result<Self, crate::relay::quickplay::pando::visit::OpenFailure> {
         use crate::relay::quickplay::pando::visit::{OpenFailure, Stage};

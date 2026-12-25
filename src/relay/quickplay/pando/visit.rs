@@ -391,6 +391,65 @@ mod tests {
         let entry = include_str!("../../../runtime/quickplay.rs");
         assert!(entry.contains("pando::visit::retire(&PANDO_ATTEMPT, self.key, || account::withdraw(self.bound))"));
         let switch = include_str!("../../../runtime/quickplay/switch.rs");
-        assert!(switch.contains("pando::choose(routes, tick)"), "the selection's routes are carried");
+        assert!(switch.contains("pando::carry(routes,"), "the selection's routes are carried");
+    }
+
+    /// C13 activation fence, read from the runtime sources (none of it runs on the host).
+    #[test]
+    fn the_activated_visit_keeps_each_service_on_its_own_servers() {
+        let switch = include_str!("../../../runtime/quickplay/switch.rs");
+        // The carry survives into the private scope: nothing clears it between the selection's
+        // check and the open, and the check runs before anything is parked.
+        assert!(!switch.contains("deselect") && !switch.contains("select_on_retail_route"));
+        let begin = &switch[switch.find("fn begin(").unwrap()..switch.find("fn pando_admitted(").unwrap()];
+        let check = begin.find("Self::pando_admitted(id)").expect("pre-park check");
+        assert!(check < begin.find("s.arm(").unwrap() && check < begin.find("park::owner()").unwrap());
+        // Signed out: the existing pass-through ("No Pando account") comes first, unchanged.
+        assert!(begin.find("ServiceId::Pando => pando_session()").unwrap() < check);
+        assert!(begin.find("pando::text::SIGN_IN_FIRST").unwrap() < check);
+        let admitted = &switch[switch.find("fn pando_admitted(").unwrap()..];
+        let admitted = &admitted[..admitted.find("\n    }\n").unwrap()];
+        assert!(admitted.contains("pando::carry(routes,") && admitted.contains("s.pass_through(ServiceId::Pando"));
+
+        let runtime = include_str!("../../../runtime/quickplay/pando.rs");
+        // Nintendo's row opens only on a finished, not-redirected check; there is no Pando row
+        // on Nintendo's route any more.
+        assert!(runtime.contains("fn retail_open() -> bool { REDIRECT.retail_open(false) }"));
+        for gone in ["SELECTED", "fn selected(", "fn choose(", "fn deselect("] {
+            assert!(!runtime.contains(gone), "{gone}");
+        }
+        let entry = include_str!("../../../runtime/quickplay.rs");
+        assert!(!entry.contains("pando::selected()"));
+        // Stock (Nintendo's servers) only on Nintendo's own route and only while not redirected:
+        // a Pando route is Private or Closed, never Stock.
+        let scope = &entry[entry.find("fn service_scope()").unwrap()..entry.find("fn native_scope()").unwrap()];
+        let stock = &scope[scope.find("if destination()").unwrap()..scope.find("ServiceScope::Stock").unwrap()];
+        assert!(stock.contains("destination() == Some(ServiceId::Nintendo)") && stock.contains("pando::retail_open()"));
+        assert_eq!(scope.matches("ServiceScope::Stock").count(), 1);
+
+        // Pando's routes have one writer, for a Pando bound only: under NSO or OpenSmash their
+        // owner stays 0 and every Pando hook arm refuses.
+        let account = include_str!("../../../runtime/quickplay/account/mod.rs");
+        assert_eq!(account.matches("self.routes.publish(").count(), 1);
+        let writer = &account[account.find("fn publish_pando_routes(").unwrap()..account.find("fn publish_pando_visit(").unwrap()];
+        assert!(writer.contains("if bound.service != ServiceId::Pando { return Err("));
+        assert!(writer.find("bound.service != ServiceId::Pando").unwrap() < writer.find("self.routes.publish(").unwrap());
+
+        // The live visit is a routed private visit, not Nintendo's native route.
+        let mode = include_str!("../../../runtime/mode_provider.rs");
+        assert!(mode.contains("Some(ServiceId::Nintendo) => Route::Native") && !mode.contains("ServiceId::Pando) => Route::Native"));
+    }
+
+    #[test]
+    fn a_visit_routes_owner_is_live_only_between_publish_and_clear() {
+        use super::super::routes::PandoRoutes;
+        let routes = PandoRoutes::new();
+        assert!(!routes.owner_is(7));
+        assert!(routes.publish(7, Ipv4Addr::new(203, 0, 113, 1), [Ipv4Addr::new(203, 0, 113, 2), Ipv4Addr::UNSPECIFIED]));
+        assert!(routes.owner_is(7) && !routes.owner_is(8) && !routes.owner_is(0));
+        let _ = routes.clear(8);
+        assert!(routes.owner_is(7), "another visit's withdrawal clears nothing");
+        let _ = routes.clear(7);
+        assert!(!routes.owner_is(7));
     }
 }

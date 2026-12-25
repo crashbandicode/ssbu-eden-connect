@@ -62,9 +62,9 @@ pub(crate) fn private_writer(service: ServiceId) -> Option<PrivateWriter> {
     match service {
         ServiceId::Internal | ServiceId::OpenSmash | ServiceId::File1 | ServiceId::File2
             | ServiceId::File3 | ServiceId::File4 => Some(PrivateWriter::OpenSmash),
-        ServiceId::EdenNso => Some(PrivateWriter::Companion),
-        // Pando (stage P1) runs the retail path the emulator redirects; SSC writes nothing.
-        ServiceId::Nintendo | ServiceId::Pando => None,
+        // A Pando visit (P2) keeps its private image as the companion does.
+        ServiceId::EdenNso | ServiceId::Pando => Some(PrivateWriter::Companion),
+        ServiceId::Nintendo => None,
     }
 }
 
@@ -194,14 +194,14 @@ pub const SERVICES: [Descriptor; 9] = [
     Descriptor { storage: storage!("opensmash"), journal: Journal::Legacy,
                  image_scope: ImageScope::Signed,
                  ..Descriptor::native(ServiceId::OpenSmash, "OpenSmash Online", "opensmash-official") },
-    // Stage P1: Eden only. The emulator redirects the retail path to Pando, so the row runs
-    // that path unchanged and opens only while the redirect is verified (`relay::quickplay::pando`).
-    // Its folder, journal tag and fingerprint byte are its own, so a Pando save can never open
-    // under another service; P1 writes none of them.
+    // Stage P2: a routed private visit. Its own route, opened only on a fresh check that sees
+    // the redirect and every name inside Pando (`relay::quickplay::pando`); hooks map only
+    // through the visit's routes. Its folder, journal tag and fingerprint byte are its own, so
+    // a Pando save can never open under another service.
     Descriptor { id: ServiceId::Pando, banner: super::pando::text::BANNER, token: "pando",
                  kind: ServiceKind::Stock, origin: Origin::BuiltIn, solo: false,
                  battle_arenas: false, rating: false, local_rooms: false,
-                 private: false, storage: storage!("pando"), solo_preferences: false,
+                 private: true, storage: storage!("pando"), solo_preferences: false,
                  journal: Journal::Tagged(3), fingerprint_tag: Some(3),
                  image_scope: ImageScope::None, fixture_settings: false },
     Descriptor::file(ServiceId::File1),
@@ -513,6 +513,7 @@ mod tests {
     fn private_writer_belongs_to_the_selected_service() {
         assert_eq!(private_writer(ServiceId::Nintendo), None);
         assert_eq!(private_writer(ServiceId::EdenNso), Some(PrivateWriter::Companion));
+        assert_eq!(private_writer(ServiceId::Pando), Some(PrivateWriter::Companion));
         for service in [ServiceId::Internal, ServiceId::OpenSmash, ServiceId::File1, ServiceId::File2,
                         ServiceId::File3, ServiceId::File4] {
             assert_eq!(private_writer(service), Some(PrivateWriter::OpenSmash));
@@ -588,7 +589,7 @@ mod tests {
     fn the_private_service_set_is_the_set_with_a_writer() {
         use ServiceId::*;
         for id in [Nintendo, EdenNso, Internal, OpenSmash, Pando, File1, File2, File3, File4] {
-            assert_eq!(private_writer(id).is_some(), !matches!(id, Nintendo | Pando), "{id:?}");
+            assert_eq!(private_writer(id).is_some(), id != Nintendo, "{id:?}");
             assert_eq!(id.descriptor().private, private_writer(id).is_some(), "{id:?}");
         }
     }
@@ -1101,11 +1102,12 @@ mod tests {
     // ---- Pando (stage P1) ----
 
     #[test]
-    fn pando_is_a_built_in_row_with_its_own_folder_tags_and_no_writer() {
+    fn pando_is_private_with_companion_writer() {
         let d = ServiceId::Pando.descriptor();
         assert_eq!((d.id, d.kind, d.origin), (ServiceId::Pando, ServiceKind::Stock, Origin::BuiltIn));
         assert_eq!((ServiceId::Pando.token(), ServiceId::Pando.banner()), ("pando", "Pando Online"));
-        assert!(!d.private && private_writer(ServiceId::Pando).is_none() && !ServiceId::Pando.opensmash_compatible());
+        assert!(d.private && private_writer(ServiceId::Pando) == Some(PrivateWriter::Companion));
+        assert!(!ServiceId::Pando.opensmash_compatible());
         assert!(!d.solo && !d.battle_arenas && !d.rating && !d.local_rooms && !d.solo_preferences && !d.fixture_settings);
         let storage = d.storage.as_ref().unwrap();
         assert_eq!(storage.folder, "sd:/ultimate/smash-switch-connect/pando");

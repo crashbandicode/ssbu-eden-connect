@@ -41,8 +41,8 @@ fn live(now_ms: u64) -> Live {
         service: service.map_or("none", ServiceId::token),
         route: match service {
             None => Route::None,
-            // Pando (stage P1) runs the retail path on Nintendo's route.
-            Some(ServiceId::Nintendo | ServiceId::Pando) => Route::Native,
+            // A Pando visit (P2) is routed and private, as the companion is.
+            Some(ServiceId::Nintendo) => Route::Native,
             Some(_) => Route::Relay,
         },
         park: park_state(),

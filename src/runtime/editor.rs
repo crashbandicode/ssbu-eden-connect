@@ -311,8 +311,7 @@ impl Editor {
                         .map_err(|_| "Eden NSO companion or private save unavailable");
                 }
                 qp::ServiceId::Nintendo => return Err("Private service selection closed"),
-                // Unreachable until Pando's descriptor is private (C13): before then Pando runs on
-                // Nintendo's route and `preparing_service` never names it.
+                // Pando's own route (P2): the open takes the routes its selection carried.
                 qp::ServiceId::Pando => {
                     return qp::Entry::open_pando(generation).map(Some).map_err(|failure| {
                         super::event(failure.line());

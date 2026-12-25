@@ -1,6 +1,6 @@
 //! Opening, publishing and renewing a Pando visit (stage P2, C7 and C8). Editor thread and
 //! one renewal helper thread only; never a game hook.
-//! Unreachable until Pando's descriptor is private (C13). The rules live in
+//! Reached through Pando's private route (C13). The rules live in
 //! `relay::quickplay::pando::visit`; no line here names a host, account or address.
 use super::{BoundService, ServiceId};
 use crate::helper::Runner;
