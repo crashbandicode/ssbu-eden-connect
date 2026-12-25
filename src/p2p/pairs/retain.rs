@@ -76,6 +76,10 @@ pub(crate) trait Keep {
     fn install(&mut self, session: &mut PairSession) -> bool;
     /// The member left the room: its pairs are revoked.
     fn remove(&mut self, member: Id);
+    /// The 32-byte delivery boundary of `pairs`, drained, that a leg's Ready and Installed
+    /// and a member's Installed report carry (Ruling 756: the adapter's
+    /// `RetainedPairs::shadow_boundary`). The caller has checked the inventory first.
+    fn boundary(&self, pairs: &[&PairSession]) -> Option<[u8; 32]>;
 }
 
 /// The adapter's retained set, with the one sealed drain frame each pair may have in flight.
@@ -123,25 +127,21 @@ impl Keep for Owner {
     fn install(&mut self, session: &mut PairSession) -> bool { session.install_handover(&mut self.retained) }
 
     fn remove(&mut self, member: Id) { self.retained.remove(member) }
+
+    fn boundary(&self, pairs: &[&PairSession]) -> Option<[u8; 32]> { self.retained.shadow_boundary(pairs) }
 }
 
-/// The 32-byte delivery boundary of `pairs`, drained for `transfer`, that a member's
-/// Installed and both ends of a leg carry. Ruling 751: the adapter defines it
-/// (`RetainedPairs::shadow_boundary` in p2p-dht-libs' next pin, ANSWER R751). Until that pin
-/// is ruled there is none, and nothing with a follower reports Installed: the creator
-/// cancels at its deadline with the room serving (the stage 2 fail-safe). The single seam
-/// for that value.
-pub(crate) fn boundary_of(_transfer: [u8; 32], _pairs: &[&PairSession]) -> Option<[u8; 32]> {
-    None
-}
-
-/// Whether the adapter defines `boundary_of` at all. False until the pin of Ruling 751: a
-/// hand-over with members that follow then starts no drain and pauses no pair; the pairs
-/// keep running and the creator cancels at its deadline with the room serving on.
+/// Whether a hand-over with members that follow stages at all. Off: it starts no drain and
+/// pauses no pair; the pairs keep running and the creator cancels at its deadline with the
+/// room serving on.
 pub(crate) const BOUNDED: bool = false;
 
-/// The boundary of the pairs a seam is asked about, for this member's transfer.
-pub(crate) type Boundary<'b> = &'b dyn Fn(&[&PairSession]) -> Option<[u8; 32]>;
+/// The most pairs one member keeps: the other seven of a room of eight.
+pub(crate) const MAX_PAIRS: usize = 7;
+
+/// The pair inventory a boundary call needs is not this stage's: the hand-over is declined.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Incomplete;
 
 /// One surviving pair of this member and where its drain frames go.
 struct Pair {
@@ -183,11 +183,23 @@ pub(crate) struct Stage {
     pub(crate) committed: bool,
     /// The adapter defines the boundary (`Witness::bounded`). Without it nothing starts.
     bounded: bool,
+    /// The pair inventory did not fit a boundary call: every pair went back to its old
+    /// term and nothing starts again (the hand-over is declined, the room kept).
+    declined: bool,
 }
 
 /// The live session of this member's link to `member`.
 fn session<'l>(links: &'l mut [Link], member: &Id) -> Option<&'l mut PairSession> {
     links.iter_mut().find(|link| link.member == *member).map(|link| &mut link.session)
+}
+
+/// The boundary of the leg to `member`: exactly their shared pair, present and drained.
+/// None while that pair drains; `Incomplete` when the leg has no such pair.
+fn leg_boundary(pairs: &[Pair], keep: &dyn Keep, links: &[Link], member: &Id) -> Result<Option<[u8; 32]>, Incomplete> {
+    let pair = pairs.iter().find(|pair| pair.member == *member && !pair.relayed).ok_or(Incomplete)?;
+    let live = links.iter().find(|link| link.member == *member).map(|link| &link.session).ok_or(Incomplete)?;
+    if !pair.began || !keep.drained(live) { return Ok(None); }
+    Ok(keep.boundary(&[live]))
 }
 
 fn slot(phase: ShadowPhase) -> usize {
@@ -200,7 +212,37 @@ impl Stage {
     pub(crate) fn new(transfer: [u8; 32], legs: Vec<(Id, Box<dyn Leg>)>, keep: Box<dyn Keep>, pairs: &[(Id, bool)], bounded: bool) -> Box<Self> {
         let legs = legs.into_iter().map(|(member, leg)| Staged { member, leg, ready: None, sent: false, installed: None, installed_sent: false, early: [None, None] }).collect();
         let pairs = pairs.iter().map(|&(member, relayed)| Pair { member, relayed, began: false, pending: None }).collect();
-        Box::new(Self { transfer, legs, keep, pairs, reported: false, retired: false, committed: false, bounded })
+        Box::new(Self { transfer, legs, keep, pairs, reported: false, retired: false, committed: false, bounded, declined: false })
+    }
+
+    /// The boundary of the leg to `member`; see `leg_boundary`.
+    pub(crate) fn leg_boundary(&self, links: &[Link], member: &Id) -> Result<Option<[u8; 32]>, Incomplete> {
+        leg_boundary(&self.pairs, &*self.keep, links, member)
+    }
+
+    /// The boundary of this member's Installed report: every pair it keeps, each present and
+    /// drained, at most `MAX_PAIRS`. The empty set only where nothing is staged at all: the
+    /// candidate that is the sole survivor (a member with a leg holds that leg's pair).
+    /// None while a pair drains; `Incomplete` for any other inventory.
+    pub(crate) fn report_boundary(&self, links: &[Link]) -> Result<Option<[u8; 32]>, Incomplete> {
+        if self.pairs.len() > MAX_PAIRS || (self.pairs.is_empty() && !self.legs.is_empty()) { return Err(Incomplete); }
+        if self.legs.iter().any(|staged| !self.pairs.iter().any(|pair| pair.member == staged.member)) { return Err(Incomplete); }
+        let mut all = Vec::with_capacity(self.pairs.len());
+        for pair in &self.pairs {
+            let live = links.iter().find(|link| link.member == pair.member).map(|link| &link.session).ok_or(Incomplete)?;
+            if !pair.began || !self.keep.drained(live) { return Ok(None); }
+            all.push(live);
+        }
+        Ok(self.keep.boundary(&all))
+    }
+
+    /// The inventory did not fit: before retirement every pair goes back to its old term,
+    /// no Installed is sent, and the creator cancels with the room serving. Once only.
+    pub(crate) fn decline(&mut self, links: &mut [Link]) -> bool {
+        if self.declined || self.retired || self.reported { return false; }
+        self.cancel(links);
+        self.declined = true;
+        true
     }
 
     pub(crate) fn transfer(&self) -> [u8; 32] { self.transfer }
@@ -210,10 +252,10 @@ impl Stage {
 
     /// Start on the first carrier turn in either direction. A reliable offer may
     /// arrive before our first send. No leg sends anything on a partial start. The one
-    /// place a drain begins: never without a defined boundary (Ruling 751), so until the
-    /// adapter has one no pair is paused.
+    /// place a drain begins: never without a defined boundary (Ruling 751), so without one
+    /// no pair is paused, and never again after the stage declined.
     pub(crate) fn start(&mut self, links: &mut [Link]) -> bool {
-        if self.retired || !self.bounded { return false; }
+        if self.retired || !self.bounded || self.declined { return false; }
         for pair in &mut self.pairs {
             if pair.began { continue; }
             if !session(links, &pair.member).is_some_and(|live| self.keep.begin(live)) {
@@ -229,8 +271,9 @@ impl Stage {
     /// leg whose pair has drained, the peer's early frames and this end's Ready, both with
     /// the leg's boundary (ANSWER R751: computed once drained, reused in Ready, Installed
     /// and the old control's report).
+    /// `Incomplete` (nothing more sent) when a leg has no pair of its own to bound it.
     #[inline(never)]
-    pub(crate) fn pump(&mut self, links: &mut [Link], boundary: Boundary<'_>, send: &mut dyn FnMut(Carrier<'_>, &[u8]) -> bool) {
+    pub(crate) fn pump(&mut self, links: &mut [Link], send: &mut dyn FnMut(Carrier<'_>, &[u8]) -> bool) -> Result<(), Incomplete> {
         let mut out = [0u8; CARRIED];
         for pair in &mut self.pairs {
             let Some(live) = session(links, &pair.member) else { continue };
@@ -246,7 +289,7 @@ impl Stage {
             }
         }
         for staged in &mut self.legs {
-            let Some(at) = session(links, &staged.member).and_then(|live| boundary(&[&*live])) else { continue };
+            let Some(at) = leg_boundary(&self.pairs, &*self.keep, links, &staged.member)? else { continue };
             for phase in [ShadowPhase::Ready, ShadowPhase::Installed] {
                 // Opened once with the boundary; a frame that does not open is dropped.
                 if let Some(frame) = staged.early[slot(phase)].take() { staged.leg.open(phase, at, &frame); }
@@ -262,6 +305,7 @@ impl Stage {
                 staged.ready = None;
             }
         }
+        Ok(())
     }
 
     /// A frame of the replacement carrier from `from` (a leg's peer or, relayed, a member
@@ -294,27 +338,22 @@ impl Stage {
     }
 
     /// Every leg saw Ready both ways and every pair drained: the member may report
-    /// Installed (with the adapter's boundary over all its pairs, `boundary_of`).
+    /// Installed (with the adapter's boundary over all its pairs, `report_boundary`).
     pub(crate) fn drained(&self, links: &mut [Link]) -> bool {
         self.legs.iter().all(|staged| staged.leg.confirmed(ShadowPhase::Ready))
             && self.pairs.iter().all(|pair| pair.began && session(links, &pair.member).is_some_and(|live| self.keep.drained(live)))
     }
 
-    /// This member's sessions of every pair it keeps, for the boundary of its report.
-    pub(crate) fn sessions<'l>(&self, links: &'l [Link]) -> Vec<&'l PairSession> {
-        links.iter().filter(|link| self.pairs.iter().any(|pair| pair.member == link.member)).map(|link| &link.session).collect()
-    }
-
     /// Installed on every leg, each sealed once with its leg's boundary and offered again
     /// as sealed. Whether every leg's carrier took it.
     #[inline(never)]
-    pub(crate) fn install(&mut self, links: &mut [Link], boundary: Boundary<'_>, send: &mut dyn FnMut(Carrier<'_>, &[u8]) -> bool) -> bool {
+    pub(crate) fn install(&mut self, links: &[Link], send: &mut dyn FnMut(Carrier<'_>, &[u8]) -> bool) -> Result<bool, Incomplete> {
         let mut out = [0u8; CARRIED];
         let mut all = true;
         for staged in self.legs.iter_mut().filter(|staged| !staged.installed_sent) {
             if staged.installed.is_none() {
                 out[0] = LEG_INSTALLED;
-                let sealed = session(links, &staged.member).and_then(|live| boundary(&[&*live]))
+                let sealed = leg_boundary(&self.pairs, &*self.keep, links, &staged.member)?
                     .and_then(|at| staged.leg.seal(ShadowPhase::Installed, at, &mut out[1..]));
                 let Some(n) = sealed else { all = false; continue };
                 staged.installed = Some(out[..1 + n].into());
@@ -325,7 +364,7 @@ impl Stage {
             }
             all &= staged.installed_sent;
         }
-        all
+        Ok(all)
     }
 
     /// Every leg confirmed Installed both ways.

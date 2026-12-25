@@ -42,7 +42,7 @@ type Id = [u8; MEMBER_ID];
 /// Stage 3b: replacement legs, pair drain and the retained set (Ruling 730 option (a)).
 mod retain;
 pub(crate) mod standby;
-use retain::{boundary_of, Keep, Leg, Owner, Stage, BOUNDED};
+use retain::{Keep, Leg, Owner, Stage, BOUNDED};
 pub(crate) use retain::Carrier;
 
 /// The other guests one guest can have a link to.
@@ -1313,6 +1313,9 @@ pub(crate) struct Pairs {
     /// The retained set of the last transfer this guest followed or took: the pairs it kept
     /// live under it until a later transfer installs its own (Ruling 730).
     retained: Option<Box<Stage>>,
+    /// Why this guest declined its part of a hand-over (its pair inventory did not fit a
+    /// boundary call, Ruling 756), until the log took it. The room is kept.
+    declined: Option<&'static str>,
 }
 
 /// A guest's part in the joint change that moves the coordinator's certified electorate to
@@ -1376,9 +1379,7 @@ pub(crate) trait Witness {
     fn shadow(&self, state: &MigrationState, plan: &Plan, member: Id, side: MemberSide, session: &mut PairSession) -> Option<Box<dyn Leg>>;
     /// This member's retained set for `plan`, with each surviving pair's drain.
     fn retained(&self, state: &MigrationState, plan: &Plan) -> Option<Box<dyn Keep>>;
-    /// The delivery boundary of `pairs` drained for `transfer` (Ruling 751).
-    fn boundary(&self, transfer: [u8; 32], pairs: &[&PairSession]) -> Option<[u8; 32]>;
-    /// Whether `boundary` is defined at all (Ruling 751): without it a stage never starts.
+    /// Whether the boundary (`Keep::boundary`) is defined at all: without it a stage never starts.
     fn bounded(&self) -> bool { BOUNDED }
     /// A member that follows: its control to the candidate from the lease certificate, over
     /// its installed leg to it.
@@ -1423,10 +1424,6 @@ impl Witness for Adapter {
     fn retained(&self, state: &MigrationState, plan: &Plan) -> Option<Box<dyn Keep>> {
         let set = RetainedPairs::prepare(state, &plan.handover(), &Preparation::from_bytes(plan.prepared))?;
         Some(Box::new(Owner::new(set)))
-    }
-
-    fn boundary(&self, transfer: [u8; 32], pairs: &[&PairSession]) -> Option<[u8; 32]> {
-        boundary_of(transfer, pairs)
     }
 
     #[inline(never)]
@@ -1539,7 +1536,7 @@ fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
 
 impl Pairs {
     pub(crate) fn new(control: Box<MemberControl>) -> Self {
-        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None }
+        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None }
     }
 
     /// For the room socket's gate.
@@ -1981,19 +1978,29 @@ impl Pairs {
     /// the creator's verified retirement: this guest's drain and legs on the replacement
     /// carrier; then, with every leg Ready both ways and every pair drained, Installed on
     /// each leg and on the old control to the creator, each with the adapter's boundary and
-    /// never without it (Ruling 751).
+    /// never without it (Ruling 751), asked for only over a complete inventory (Ruling 756).
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     #[inline(never)]
     pub(crate) fn carry(&mut self, send: &mut dyn FnMut(Carrier<'_>, &[u8]) -> bool) {
-        let Self { links, succession, witness, control, frame, outbox, .. } = self;
+        let Self { links, succession, control, frame, outbox, declined, .. } = self;
         let Some(stage) = succession.as_deref_mut().filter(|s| !s.retired).and_then(|s| s.stage.as_deref_mut()) else { return };
         if !stage.start(links) { return; }
         let transfer = stage.transfer();
-        let boundary = |pairs: &[&PairSession]| witness.boundary(transfer, pairs);
-        stage.pump(links, &boundary, send);
-        if stage.reported || !stage.drained(links) { return; }
-        let Some(all) = boundary(&stage.sessions(links)) else { return };
-        if !stage.install(links, &boundary, send) { return; }
+        // The boundary is asked for only over a complete inventory (Ruling 756); any other
+        // declines the hand-over before Installed, with the room kept.
+        let turn = stage.pump(links, send).and_then(|()| {
+            if stage.reported || !stage.drained(links) { return Ok(None); }
+            let Some(all) = stage.report_boundary(links)? else { return Ok(None) };
+            Ok(stage.install(links, send)?.then_some(all))
+        });
+        let all = match turn {
+            Ok(Some(all)) => all,
+            Ok(None) => return,
+            Err(_) => {
+                if stage.decline(links) { *declined = Some("inventory"); }
+                return;
+            }
+        };
         let mut report = [0; 8 + 64];
         let sealed = installed_report(transfer, all, &mut report).and_then(|n| control.seal_authority_message(&report[..n], &mut frame[..]));
         if let Some(n) = sealed {
@@ -2002,20 +2009,32 @@ impl Pairs {
         }
     }
 
+    /// Once: why this guest declined its part of a hand-over, for the log.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn declined(&mut self) -> Option<&'static str> { self.declined.take() }
+
     /// A frame of the replacement carrier from the member `from` (stage 3b). Whether this
     /// guest's stage took it.
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     #[inline(never)]
     pub(crate) fn standby(&mut self, from: &Id, frame: &[u8]) -> bool {
-        let Self { links, succession, witness, .. } = self;
+        let Self { links, succession, declined, .. } = self;
         let Some(succession) = succession.as_deref_mut().filter(|s| !s.settled) else { return false };
         let Some(stage) = succession.stage.as_deref_mut() else { return false };
         if frame.is_empty() || frame.len() > retain::CARRIED { return false; }
         let Some(index) = links.iter().position(|link| link.member == *from) else { return false };
         if !succession.retired && !stage.start(links) { return false; }
-        let session = &mut links[index].session;
-        let boundary = witness.boundary(stage.transfer(), &[session]);
-        stage.heard(from, frame, Some(session), boundary)
+        // A relayed drain frame's sender has no leg here: only a leg's peer is bounded.
+        let boundary = if stage.leg(from).is_some() {
+            match stage.leg_boundary(links, from) {
+                Ok(boundary) => boundary,
+                Err(_) => {
+                    if stage.decline(links) { *declined = Some("inventory"); }
+                    return false;
+                }
+            }
+        } else { None };
+        stage.heard(from, frame, Some(&mut links[index].session), boundary)
     }
 
     /// Once, when the room's new host has told this guest the roster on their channel:
@@ -3270,8 +3289,6 @@ mod tests {
 
         fn retained(&self, _: &MigrationState, _: &Plan) -> Option<Box<dyn Keep>> { None }
 
-        fn boundary(&self, _: [u8; 32], _: &[&PairSession]) -> Option<[u8; 32]> { None }
-
         fn follow(&self, elector: &mut Elector, state: &MigrationState, _: (&Plan, &[u8; RETIREMENT_BYTES]), (certificate, now): (&[u8], u64), pair: &mut PairSession, _: &dyn Leg) -> Option<Box<MemberControl>> {
             elector.follow(state, certificate, pair, now)
         }
@@ -3290,6 +3307,8 @@ mod tests {
         cancelled: Vec<[u8; 16]>,
         retired: usize,
         installed: usize,
+        /// Each boundary call's pairs, by pair id, in order.
+        asked: Vec<Vec<[u8; 16]>>,
     }
 
     /// A stand-in leg: Ready and Installed carry the phase and the boundary in the clear.
@@ -3326,6 +3345,9 @@ mod tests {
         kept: Arc<Mutex<Kept>>,
         /// Per pair: a frame sealed and not yet taken, one taken, one received.
         pairs: Vec<([u8; 16], bool, bool, bool)>,
+        transfer: [u8; 32],
+        /// A stand-in boundary at all.
+        boundary: bool,
     }
 
     impl FakeKeep {
@@ -3381,12 +3403,18 @@ mod tests {
             true
         }
         fn remove(&mut self, member: Id) { self.kept.lock().unwrap().removed.push(member); }
+        /// The transfer with each pair's id folded in, and the inventory it was asked over.
+        fn boundary(&self, pairs: &[&PairSession]) -> Option<[u8; 32]> {
+            self.kept.lock().unwrap().asked.push(pairs.iter().map(|pair| pair.identity().pair).collect());
+            let mut at = self.transfer;
+            for pair in pairs { for (byte, id) in at.iter_mut().zip(pair.identity().pair) { *byte ^= id; } }
+            at[31] |= 1;
+            self.boundary.then_some(at)
+        }
     }
 
     /// The stand-in checks with stage 3b's seams: stand-in legs and retained sets, and,
-    /// with `boundary`, a stand-in boundary (the transfer with each pair's id folded in).
-    /// The adapter's own boundary comes with its next pin (Ruling 751): the rows that need
-    /// one run on this stand-in until then.
+    /// with `boundary`, a stand-in boundary in each retained set (`FakeKeep::boundary`).
     struct Staged {
         kept: Arc<Mutex<Kept>>,
         boundary: bool,
@@ -3410,14 +3438,8 @@ mod tests {
         fn shadow(&self, _: &MigrationState, _: &Plan, member: Id, _: MemberSide, session: &mut PairSession) -> Option<Box<dyn Leg>> {
             (self.refuse != Some(member)).then(|| Box::new(FakeLeg { route: session.successor_route(), ..FakeLeg::default() }) as Box<dyn Leg>)
         }
-        fn retained(&self, _: &MigrationState, _: &Plan) -> Option<Box<dyn Keep>> {
-            Some(Box::new(FakeKeep { kept: self.kept.clone(), pairs: Vec::new() }))
-        }
-        fn boundary(&self, transfer: [u8; 32], pairs: &[&PairSession]) -> Option<[u8; 32]> {
-            let mut at = transfer;
-            for pair in pairs { for (byte, id) in at.iter_mut().zip(pair.identity().pair) { *byte ^= id; } }
-            at[31] |= 1;
-            self.boundary.then_some(at)
+        fn retained(&self, _: &MigrationState, plan: &Plan) -> Option<Box<dyn Keep>> {
+            Some(Box::new(FakeKeep { kept: self.kept.clone(), pairs: Vec::new(), transfer: plan.transfer(), boundary: self.boundary }))
         }
         fn bounded(&self) -> bool { self.bounded }
         fn follow(&self, elector: &mut Elector, state: &MigrationState, receipts: (&Plan, &[u8; RETIREMENT_BYTES]), certified: (&[u8], u64), pair: &mut PairSession, leg: &dyn Leg) -> Option<Box<MemberControl>> {
@@ -4730,6 +4752,63 @@ mod tests {
         assert!(room.hub.chair.is_some());
     }
 
+    /// A leg whose pair left the stage: its end makes no boundary call over that pair,
+    /// declines once, and the creator cancels at its deadline with every link kept.
+    fn a_leg_without_its_pair_declines(candidate_side: bool) {
+        let (mut room, kept) = Room::staged(3, true, None);
+        let mut driver = Driver::default();
+        let links = room.linked();
+        assert!(room.hand_over(&mut driver));
+        // The creator's first pass: the state and the Prepare, which makes every stage.
+        room.lead(&mut driver, &[]);
+        assert!(kept.lock().unwrap().began.is_empty());
+        let candidate = driver.candidate.unwrap();
+        let at_candidate = room.members.iter().position(|member| member.id == candidate).unwrap();
+        let follower = (0..3).find(|&index| index != at_candidate).unwrap();
+        let (decliner, gone) = if candidate_side { (at_candidate, follower) } else { (follower, at_candidate) };
+        let shared = room.members[decliner].pairs.links.iter().find(|link| link.member == room.members[gone].id).unwrap().session.identity().pair;
+        // Before any drain: the stage of `decliner` loses the pair of its leg to `gone`.
+        let stays: Vec<Id> = room.members.iter().map(|member| member.id).filter(|id| *id != room.members[gone].id).collect();
+        room.members[decliner].pairs.left(&stays);
+        let began = room.now;
+        let at = room.run(&mut driver, |room| room.hub.transfer.is_none());
+        assert_eq!(at, Some(Handover::Cancelled));
+        assert!(room.now > began + HAND_OVER_MS);
+        assert_eq!(driver.signed, 0);
+        assert_eq!(room.members[decliner].pairs.declined(), Some("inventory"));
+        assert_eq!(room.members[decliner].pairs.declined(), None);
+        assert!((0..3).filter(|&index| index != decliner).all(|index| room.members[index].pairs.declined().is_none()));
+        lapse_all(&mut room);
+        let kept = kept.lock().unwrap();
+        // No boundary was asked over the shared pair, by either end.
+        assert!(kept.asked.iter().all(|asked| !asked.contains(&shared)));
+        assert_eq!(in_order(kept.cancelled.clone()), in_order(kept.began.clone()));
+        assert_eq!((kept.retired, kept.installed), (0, 0));
+        // Nobody removed or ejected: every member keeps every link, the creator its room.
+        assert_eq!(room.linked(), links);
+        assert!(room.hub.chair.is_some());
+    }
+
+    #[test]
+    fn a_follower_whose_leg_has_no_pair_declines_without_a_boundary_call_and_the_room_is_kept() {
+        a_leg_without_its_pair_declines(false);
+    }
+
+    #[test]
+    fn a_candidate_whose_leg_has_no_pair_declines_without_a_boundary_call_and_the_room_is_kept() {
+        a_leg_without_its_pair_declines(true);
+    }
+
+    #[test]
+    fn a_sole_survivor_reports_installed_without_any_boundary_call() {
+        let (mut room, kept) = Room::staged(1, true, None);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        room.run(&mut driver, |room| room.succession(0).lease.is_some());
+        assert_eq!(driver.signed, 1);
+        assert!(kept.lock().unwrap().asked.is_empty());
+    }
+
     #[test]
     fn a_roster_without_a_member_revokes_its_pairs_in_the_staged_set() {
         let (mut room, kept) = Room::staged(3, false, None);
@@ -4846,8 +4925,6 @@ mod tests {
         assert_eq!(room.linked(), links);
     }
 
-    /// Waits for the adapter's boundary getter (Ruling 751): runs on the stand-in boundary
-    /// until that pin is ruled; the product reports no Installed with a follower before it.
     #[test]
     fn the_first_drain_can_arrive_before_the_receivers_first_worker_pass() {
         let (mut room, kept) = Room::staged(2, true, None);
@@ -4927,7 +5004,12 @@ mod tests {
             // needs the *old* pair identities on every member.
             assert_eq!((kept.retired, kept.installed), (3, 0));
             assert!(kept.cancelled.is_empty());
+            // Each boundary was asked over a complete inventory: a leg over its one shared
+            // pair, a member's Installed report over both of its pairs.
+            assert!(kept.asked.iter().all(|asked| (1..=2).contains(&asked.len())));
+            assert!(kept.asked.iter().filter(|asked| asked.len() == 2).count() >= 3);
         }
+        assert!(room.members.iter_mut().all(|member| member.pairs.declined().is_none()));
         let first = room.members.iter().position(|member| Some(member.id) == driver.candidate).unwrap();
         let taker = room.members[first].id;
         assert!(room.takes(first, true));

@@ -319,6 +319,8 @@ impl crate::client::Links for GuestLinks {
         let Some(host) = standby.as_mut() else { return };
         for (from, frame) in host.heard() { pairs.standby(&from, &frame); }
         pairs.carry(&mut |carrier, frame| host.send(carrier, frame));
+        // Its pairs went back to the old room, which serves on; the creator cancels.
+        if let Some(why) = pairs.declined() { event(&format!("p2p handover stage declined={why}")); }
     }
 
     fn standby_host(&mut self) -> Option<Box<dyn std::any::Any>> {
