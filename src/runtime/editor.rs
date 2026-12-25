@@ -166,7 +166,7 @@ impl Editor {
             self.account = account;
         }
     }
-    /// The card's relay consent, on the worker: one metadata probe, Off if it cannot be read.
+    /// The card's relay consent, on the worker: Off unless the empty flag opens for reading.
     fn read_relay_consent(&mut self) {
         self.relay_consent = relay_consent::stored(std::path::Path::new(crate::p2p::routing_cache::ROOT));
     }

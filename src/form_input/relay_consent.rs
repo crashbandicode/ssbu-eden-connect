@@ -10,32 +10,33 @@
 //! code reads the value.
 //!
 //! The two player-facing texts are the approved ones, word for word; SSC's wording is the
-//! reference for Eden's. The row's state suffix and the status line's placement are
-//! proposals until the operator rules (plan Q5/Q6), each a one-line change here.
+//! reference for Eden's. Ruling 803 approves the state suffix and passing status.
 use std::{fs, io, path::Path};
 
 /// The approved setting text, once.
 macro_rules! setting { () => { "Let other players in this room connect through me" } }
 
-/// The row with its state (proposal, plan Q5: the setting followed by `: On` / `: Off`).
+/// The row with its state (Ruling 803: the setting followed by `: On` / `: Off`).
 pub(crate) const ROW_ON: &str = concat!(setting!(), ": On");
 pub(crate) const ROW_OFF: &str = concat!(setting!(), ": Off");
 
-/// The persisted consent: present = On. Kept across boots (the 12-24 answer, plan Q5).
+/// The persisted consent: readable empty file = On. Kept across boots (the 12-24 answer, plan Q5).
 pub(crate) const FLAG: &str = "p2p-relay-on";
 
 pub(crate) const fn row(on: bool) -> &'static str { if on { ROW_ON } else { ROW_OFF } }
 
 /// What the card holds. Off unless the flag is a file that could be checked.
 pub(crate) fn stored(root: &Path) -> bool {
-    fs::metadata(root.join(FLAG)).is_ok_and(|meta| meta.is_file())
+    let path = root.join(FLAG);
+    fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+        && fs::File::open(path).is_ok()
 }
 
 /// Write `on` to the card: create the empty flag, or remove it.
 fn store(root: &Path, on: bool) -> io::Result<()> {
     let path = root.join(FLAG);
     if on {
-        fs::OpenOptions::new().create(true).truncate(true).write(true).open(&path).map(drop)
+        fs::OpenOptions::new().create_new(true).write(true).open(&path).map(drop)
     } else {
         crate::https::store::remove(&path)
     }
@@ -88,6 +89,18 @@ mod tests {
         fs::create_dir(root.join(FLAG)).unwrap();
         assert!(!stored(&root));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn invalid_flag_is_never_consent() {
+        let root = root("invalid");
+        let path = root.join(FLAG);
+        fs::write(&path, b"off").unwrap();
+        assert!(!stored(&root));
+        let (enabled, write) = toggle(&root);
+        assert!(!enabled && write.is_err());
+        assert_eq!(fs::read(path).unwrap(), b"off");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

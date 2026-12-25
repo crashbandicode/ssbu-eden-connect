@@ -29,8 +29,7 @@ pub(super) enum Status {
     /// hand-over came to stays in the line.
     Handed(crate::p2p::handover::Notice),
     /// A member of a room by code that relays for `u8` other players (approved text
-    /// "Relaying for N players"). A passing line like the hand-over notices (plan Q6
-    /// proposal): the forwarder that publishes it gives the room's usual line back.
+    /// "Relaying for N players"). A passing line like the hand-over notices (Ruling 803): the forwarder that publishes it gives the room's usual line back.
     #[expect(dead_code, reason = "published once the forwarder exists (plan M3b S5)")]
     Relaying(u8, Occupancy),
 }

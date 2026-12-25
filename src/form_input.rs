@@ -30,7 +30,7 @@ pub(crate) const PRIVATE_ACTIONS: [Action; 4] = [
 ];
 
 /// The Room by code page: create a room, type a code, join with it, and the relay consent
-/// row after Join (plan Q5 proposal: today's three rows keep their places).
+/// row after Join (Ruling 803: today's three rows keep their places).
 pub(crate) const CODE_ACTIONS: [Action; 4] = [Action::CodeCreate, Action::Code, Action::Submit, Action::RelayConsent];
 
 pub(crate) const ROOM_FIELDS: [Action; 5] = [Action::Address, Action::Port, Action::Password, Action::Players, Action::Submit];
