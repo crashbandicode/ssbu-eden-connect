@@ -236,7 +236,9 @@ impl Change {
             let mut s = worker();
             if !s.working(id) { return Err(CLOSED); }
             s.pass_through(target, super::super::dashboard::tick());
-            return Err("Sign in from Account first");
+            // The notice names the row passed through: "No Pando account" or "No OpenSmash account".
+            return Err(if target == ServiceId::Pando { crate::relay::quickplay::pando::text::SIGN_IN_FIRST }
+                       else { "Sign in from Account first" });
         }
         if route == ServiceId::Nintendo && matches!(target, ServiceId::Pando | ServiceId::Nintendo) {
             return Self::select_on_retail_route(id, target);

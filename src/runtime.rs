@@ -363,7 +363,8 @@ impl Socket for Udp {
 // from the install entry or SSC's own threads, never from a game hook or game thread, and only
 // for fixed classes and counts. A transition can emit several lines in one worker turn.
 // High-rate observations use counters. The same privacy rules apply to `log_only`.
-fn event(msg: &str) {
+// `https::store` reports its class-only reason lines here (editor and account helpers only).
+pub(crate) fn event(msg: &str) {
     skyline::logging::log(msg);
     event_log::append(msg);
 }

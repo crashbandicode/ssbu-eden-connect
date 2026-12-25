@@ -130,11 +130,11 @@ pub(crate) enum Cause {
     NoTicket, NotSetUp, SaveMissing, SaveInvalid, OpenFailed, SaveRestoring, EdenNso, Records,
     ServiceClosed, OnlineClosing, Unavailable, Ownership, Busy, LeftMain, StillOpen,
     TimedOut, ParkTimedOut, OpenTimedOut, Resume, ModsDiffer, PandoNotSetUp, Redirected,
-    PandoUnreachable, PandoOpenFailed,
+    PandoUnreachable, PandoOpenFailed, PandoNoAccount,
 }
 
 impl Cause {
-    pub(crate) const ALL: [Cause; 30] = [
+    pub(crate) const ALL: [Cause; 31] = [
         Cause::NoAccount, Cause::LoginFailed, Cause::Unreachable, Cause::SignInBusy,
         Cause::AccountStorage, Cause::SignInUnavailable, Cause::NoTicket, Cause::NotSetUp,
         Cause::SaveMissing, Cause::SaveInvalid, Cause::OpenFailed, Cause::SaveRestoring,
@@ -142,7 +142,7 @@ impl Cause {
         Cause::Unavailable, Cause::Ownership, Cause::Busy, Cause::LeftMain, Cause::StillOpen,
         Cause::TimedOut, Cause::ParkTimedOut, Cause::OpenTimedOut, Cause::Resume,
         Cause::ModsDiffer, Cause::PandoNotSetUp, Cause::Redirected, Cause::PandoUnreachable,
-        Cause::PandoOpenFailed,
+        Cause::PandoOpenFailed, Cause::PandoNoAccount,
     ];
     /// Longest banner text of a cause, in bytes.
     #[cfg(test)]
@@ -189,6 +189,8 @@ impl Cause {
             Cause::PandoUnreachable => crate::relay::quickplay::pando::text::UNREACHABLE,
             // Pando visit: the private save or the visit's publication did not open.
             Cause::PandoOpenFailed => crate::relay::quickplay::pando::text::OPEN_FAILED,
+            // The Pando row passed through: no saved (or this-boot) Pando session.
+            Cause::PandoNoAccount => crate::relay::quickplay::pando::text::NO_ACCOUNT,
         }
     }
 
@@ -284,8 +286,9 @@ impl Cause {
 /// text that is a refusal under docs/RESTRICTIONS.md cites the same entry as
 /// the place that reports it.
 const _: () = assert!(Cause::ALL.len() < 32);
-pub(crate) const STATUS: [(&str, Cause); 32] = [
+pub(crate) const STATUS: [(&str, Cause); 33] = [
     (crate::relay::quickplay::pando::text::NOT_ACTIVE, Cause::PandoNotSetUp),
+    (crate::relay::quickplay::pando::text::SIGN_IN_FIRST, Cause::PandoNoAccount),
     (crate::relay::quickplay::pando::text::UNREACHABLE, Cause::PandoUnreachable),
     (crate::relay::quickplay::pando::text::OPEN_FAILED, Cause::PandoOpenFailed),
     ("Private save not set up for this service", Cause::NotSetUp),
@@ -976,6 +979,27 @@ mod tests {
         // OpenSmash's own causes keep their texts.
         assert_eq!(Cause::Unreachable.label(), "OpenSmash unreachable");
         assert_eq!(Cause::OpenFailed.label(), "OpenSmash open failed");
+    }
+
+    /// The no-account notice names the row that was passed through: Pando's status text
+    /// shows "No Pando account", OpenSmash's keeps "No OpenSmash account".
+    #[test]
+    fn no_account_notice_follows_the_selected_service() {
+        use crate::relay::quickplay::pando::text;
+        let mut buffer = [0; crate::dashboard_layout::BANNER_BYTES];
+        let restored = Restored::new();
+        for (status, cause, label) in [
+            (text::SIGN_IN_FIRST, Cause::PandoNoAccount, "No Pando account"),
+            ("Sign in from Account first", Cause::NoAccount, "No OpenSmash account"),
+        ] {
+            assert_eq!(Cause::of(status), Some(cause));
+            assert_eq!(cause.label(), label);
+            assert_eq!(Cause::restored_banner(Some(cause), None, &restored, 9).text(&mut buffer), label);
+            assert_eq!(Cause::unpack(cause.pack(None)), (Some(cause), None));
+        }
+        assert_eq!(Cause::PandoNoAccount.label(), text::NO_ACCOUNT);
+        // Pando is a built-in row: a file row's name never replaces its text.
+        assert!(matches!(Cause::PandoNoAccount.banner(Some("Row")), BannerMode::Cause(l) if l == text::NO_ACCOUNT));
     }
 
     /// One L3 and every automatic move after it, on a seat where Pando's and OpenSmash's
