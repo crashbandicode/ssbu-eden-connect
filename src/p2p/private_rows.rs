@@ -171,3 +171,12 @@ fn with_the_certified_majority_reachable_a_private_room_takes_the_ordinary_path(
     // The ordinary planned freeze is what the worker takes instead.
     assert!({ room.set_time(now + 2); room.worker.freeze_planned([5; 32], now + 2) });
 }
+
+/// The rollback rows use the same admitted controls and verified Prepare as the installation row.
+pub(super) fn abort_fixture() -> (PrivateRoom, PrivateVisit, Box<Plan>, u64) {
+    let (mut room, [guest, _, _]) = majority_gone(TransferPolicy::PrivateVoluntary);
+    let now = PrivateRoom::AFTER_LAST_ADMISSION + 20;
+    let visit = frozen(&mut room, guest, now);
+    let plan = member_plan(&room, &visit);
+    (room, visit, plan, now)
+}

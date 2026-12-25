@@ -1945,6 +1945,15 @@ impl Pairs {
     #[inline(never)]
     fn end_attempt(&mut self) {
         let Some(succession) = self.succession.take() else { return };
+        if !succession.retired {
+            // Abort, expiry and replacement all invalidate the snapshot and anything
+            // still queued for this election. The old control accepts later sequence
+            // numbers. Keep its voter key and background certification (EDMI 5/11),
+            // the admitted links and all gameplay. Only EDMI 7 carries our attempt replies.
+            (self.state, self.snapshot) = (None, false);
+            self.mail.clear();
+            self.outbox.retain(|frame| !frame.starts_with(b"EDMI\x01\x07"));
+        }
         let Some(mut stage) = succession.stage else { return };
         if stage.committed { self.retained = Some(stage); } else if !succession.retired { stage.cancel(&mut self.links); }
     }
@@ -4265,7 +4274,7 @@ mod tests {
 
     /// The Abort cases of Ruling 780 on the real controls of `real_exchange`.
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Abort { Collection, Digest, Stale, NoAttempt, Retired, Lost }
+    enum Abort { Collection, Digest, Stale, NoPlan, NoAttempt, Retired, Lost }
 
     /// The guest holds the attempt (since 6) whose EDMI 10 named the anchor of `nonce`; the
     /// creator's hub gives it up on its cancel path (`Hub::transfer`), which sends the Abort
@@ -4340,6 +4349,10 @@ mod tests {
                 assert!(pairs.succession.as_deref().unwrap().plan.as_deref().is_some_and(|plan| plan.manifest == [0x6e; 32]));
                 assert_eq!(pairs.declined(), None);
             }
+            Abort::NoPlan => {
+                assert!(pairs.succession.as_ref().unwrap().plan.is_none());
+                assert_eq!(pairs.declined(), None);
+            }
             Abort::NoAttempt => {
                 assert!(pairs.succession.is_none());
                 assert_eq!(pairs.declined(), None);
@@ -4358,6 +4371,9 @@ mod tests {
     fn abort_with_a_stale_digest_leaves_the_attempt_intact() { real_exchange(false, false, Some(Abort::Stale)); }
 
     #[test]
+    fn digest_abort_without_a_plan_is_ignored() { real_exchange(false, false, Some(Abort::NoPlan)); }
+
+    #[test]
     fn abort_without_an_attempt_is_ignored() { real_exchange(false, false, Some(Abort::NoAttempt)); }
 
     #[test]
@@ -4365,6 +4381,97 @@ mod tests {
 
     #[test]
     fn a_lost_abort_still_ends_at_the_survivors_expiry() { real_exchange(false, false, Some(Abort::Lost)); }
+
+    /// A valid private Prepare on the survivor's real control. Keep an Installed
+    /// report in the worker queue to exercise cancellation under backpressure.
+    #[cfg(debug_assertions)]
+    fn abort_survivor(retire: bool) -> (Pairs, Box<MemberControl>, u64) {
+        let (mut room, mut visit, plan, now) = crate::p2p::private_rows::abort_fixture();
+        let mut frame = [0; AUTHORITY_FRAME];
+        let retirement = retire.then(|| {
+            visit.report_installed();
+            room.set_time(now + 1);
+            visit.retire(&mut room, now + 1).unwrap()
+        });
+        let (scope, _, generation) = visit.snapshot.scope();
+        let mut members = [[0; MEMBER_ID]; 8];
+        for (slot, v) in members.iter_mut().zip(visit.live.voters()) { *slot = v.member; }
+        let mut pairs = Pairs::new(visit.guest.member);
+        let mut host = visit.guest.host;
+        let mut elector = Elector::new(scope, plan.candidate, &mut |bytes| { bytes.fill(31); true }).unwrap();
+        *elector.voter_mut() = visit.guest.voter;
+        pairs.elector = Some(elector);
+        pairs.roster = Some(Roster::new(generation, room.voter.identity().member, members).unwrap());
+        pairs.begin(now);
+        pairs.state = Some(Box::new(visit.snapshot));
+        pairs.snapshot = true;
+        let transfer = plan.transfer();
+        let succession = pairs.succession.as_deref_mut().unwrap();
+        succession.private = Some(Box::new((visit.prior, visit.live)));
+        succession.plan = Some(plan);
+        if let Some(receipt) = retirement {
+            let mut message = [0; 8 + RETIREMENT_BYTES];
+            let n = Message::encode(PLANNED_RETIRE, receipt.as_bytes(), &mut message).unwrap();
+            let n = host.seal_authority_message(&message[..n], &mut frame).unwrap();
+            pairs.control(&frame[..n], HOST, now + 1, &mut |_| false, &mut |_, _| false).unwrap();
+            assert!(pairs.succession.as_ref().unwrap().retired);
+        } else {
+            let mut message = [0; 72];
+            let n = installed_report(transfer, transfer, &mut message).unwrap();
+            let n = pairs.control.seal_authority_message(&message[..n], &mut frame).unwrap();
+            pairs.outbox.push_back(frame[..n].into());
+            pairs.mail.push_back((members[0], Box::from(&b"old election"[..])));
+            pairs.post(&mut |_, _| false);
+            assert_eq!(pairs.outbox.len(), 1);
+        }
+        (pairs, host, now)
+    }
+
+    #[cfg(debug_assertions)]
+    fn deliver_abort(pairs: &mut Pairs, host: &mut MemberControl, now: u64) {
+        let digest = pairs.succession.as_ref().unwrap().plan.as_ref().unwrap().manifest;
+        let mut frame = [0; AUTHORITY_FRAME];
+        let n = abort_frame(host, &[19; 16], &digest, &mut frame).unwrap();
+        pairs.control(&frame[..n], HOST, now + 2, &mut |_| false, &mut |_, _| panic!("stale response")).unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn aborted_attempt_discards_only_attempt_work() {
+        let (mut pairs, mut host, now) = abort_survivor(false);
+        // A certification response behind Installed is unrelated and keeps its turn.
+        let certificate = &b"EDMI\x01\x0bcert"[..];
+        pairs.outbox.push_back(certificate.into());
+        deliver_abort(&mut pairs, &mut host, now);
+        assert_eq!(pairs.declined(), Some("aborted"));
+        assert!(pairs.succession.is_none() && pairs.state.is_none() && !pairs.snapshot);
+        assert!(pairs.mail.is_empty() && pairs.outbox.len() == 1);
+        assert_eq!(&*pairs.outbox[0], certificate);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn lost_abort_and_replacement_drop_the_same_attempt_work() {
+        for replace in [false, true] {
+            let (mut pairs, _, now) = abort_survivor(false);
+            if replace { pairs.begin(now + 1); }
+            else { assert!(pairs.lapsed(now + HAND_OVER_MS + 1).is_none()); }
+            assert_eq!(pairs.succession.is_some(), replace);
+            assert!(pairs.state.is_none() && !pairs.snapshot);
+            assert!(pairs.outbox.is_empty() && pairs.mail.is_empty());
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn real_retirement_survives_late_abort() {
+        let (mut pairs, mut host, now) = abort_survivor(true);
+        deliver_abort(&mut pairs, &mut host, now);
+        assert_eq!(pairs.declined(), Some("abort_retired"));
+        let succession = pairs.succession.as_ref().unwrap();
+        assert!(succession.retired && succession.retirement.is_some() && succession.plan.is_some());
+        assert!(pairs.snapshot && pairs.state.is_some());
+    }
 
     /// The tag follows the room's frozen digest; nothing is sealed without the attempt.
     #[test]
