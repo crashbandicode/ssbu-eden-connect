@@ -214,6 +214,10 @@ impl Default for Redirect {
 /// It never reads any other service's state.
 pub fn admits(answer: Option<Verdict>) -> bool { answer == Some(Verdict::Active) }
 
+/// Stage P2e at selection: the Pando visit opens on its own check's Active verdict only when
+/// that same check found the auth name and both NAT names inside Pando (`names_inside`).
+pub fn visit_admits(answer: Option<Verdict>, names_inside: bool) -> bool { admits(answer) && names_inside }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,6 +389,21 @@ mod tests {
     }
 
     #[test]
+    fn a_pando_visit_needs_the_redirect_and_every_name_inside() {
+        assert!(visit_admits(Some(Verdict::Active), true));
+        assert!(!visit_admits(Some(Verdict::Active), false), "a NAT name outside Pando");
+        for answer in [None, Some(Verdict::Inactive), Some(Verdict::Unknown)] {
+            assert!(!visit_admits(answer, true), "{answer:?}");
+        }
+        // The NAT names never close or open Nintendo's row: its verdict is the redirect alone.
+        let pando = set(&[[203, 0, 113, 1]]);
+        let r = Redirect::new();
+        let serial = r.begin();
+        assert!(r.publish(serial, classify(&set(&[[203, 0, 113, 1]]), &pando)));
+        assert!(!r.retail_open(false) && r.retail_open(true));
+    }
+
+    #[test]
     fn the_runtime_check_only_looks_names_up_and_logs_no_name_or_address() {
         let runtime = include_str!("../../runtime/quickplay/pando.rs");
         for call in ["socket(", "connect(", "sendto(", "send(", "event(", "format!"] {
@@ -392,6 +411,11 @@ mod tests {
         }
         assert_eq!(runtime.matches("getaddrinfo(").count(), 1);
         assert!(runtime.contains(r#"getaddrinfo(name.as_ptr().cast(), c"443""#));
+        // The selection admits a visit only through the names rule.
+        assert!(runtime.contains("pando::names_inside(") && runtime.contains("pando::visit_admits("));
+        for name in ["nncs1-lp1.n.n.srv.nintendo.net", "nncs2-lp1.n.n.srv.nintendo.net"] {
+            assert_eq!(runtime.matches(name).count(), 1, "{name}");
+        }
         let switch = include_str!("../../runtime/quickplay/switch.rs");
         let logged: Vec<_> = switch.lines().filter(|l| l.contains("event(") && l.contains("Pando")).collect();
         assert_eq!(logged.len(), 1);

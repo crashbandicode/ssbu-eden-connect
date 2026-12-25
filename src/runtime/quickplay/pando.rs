@@ -1,7 +1,7 @@
 //! Pando stage P1 at runtime: which row is selected while the route is Nintendo's, and the
 //! redirect check. Rules and texts live in `relay::quickplay::pando`.
 //!
-//! The check is two SDK name lookups on one helper thread kept for good, never on a game
+//! The check is SDK name lookups (two, and the two NAT names once the redirect is seen) on one helper thread kept for good, never on a game
 //! thread. SSC opens no connection to Pando or anywhere else here. Game hooks read only two
 //! atomics. Log lines name neither host, nor any address.
 use super::super::libc;
@@ -10,7 +10,7 @@ use crate::relay::quickplay::pando::{self, Addresses, Redirect, Verdict};
 use std::{
     ffi::CStr,
     net::Ipv4Addr,
-    sync::{atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}}, Mutex, PoisonError, TryLockError},
+    sync::{atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}}, Mutex, PoisonError, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -18,8 +18,14 @@ use std::{
 const RETAIL: &CStr = c"g23380901-lp1.s.n.srv.nintendo.net";
 /// Pando's own public name; the retail name must resolve only to its addresses.
 const PANDO: &CStr = c"pandoproject.net";
+/// The two retail NAT-check names the emulator redirects (public facts, PROTOCOL.md "NAT").
+/// A Pando visit opens only when both, and the auth name, stay inside Pando's addresses.
+const NAT_PRIMARY: &CStr = c"nncs1-lp1.n.n.srv.nintendo.net";
+const NAT_SECONDARY: &CStr = c"nncs2-lp1.n.n.srv.nintendo.net";
 
 static REDIRECT: Redirect = Redirect::new();
+/// The serial of the last check whose auth and both NAT names all stayed inside Pando.
+static INSIDE: AtomicU32 = AtomicU32::new(0);
 /// The Pando row is selected. The route stays Nintendo's: Pando runs the retail path.
 static SELECTED: AtomicBool = AtomicBool::new(false);
 static CHECK: Mutex<Helper<u32, ()>> = Mutex::new(Helper::new("ssc-pando-check", Some(32 * 1024), check));
@@ -84,7 +90,15 @@ fn check(serial: u32) {
     let verdict = if retail == Addresses::default() {
         Verdict::Unknown
     } else {
-        pando::classify(&retail, &lookup(PANDO))
+        let own = lookup(PANDO);
+        let verdict = pando::classify(&retail, &own);
+        // The NAT names matter only to a Pando visit; Nintendo's row keeps the verdict alone.
+        if verdict == Verdict::Active {
+            let names = pando::VisitNames { auth: &retail, nat_primary: &lookup(NAT_PRIMARY),
+                                            nat_secondary: &lookup(NAT_SECONDARY) };
+            if pando::names_inside(&names, &own) { INSIDE.store(serial, Release); }
+        }
+        verdict
     };
     let _ = REDIRECT.publish(serial, verdict);
 }
@@ -146,7 +160,8 @@ pub(super) fn select(limit: Duration, now: u64) -> bool {
             _ => return false,
         }
     }
-    pando::admits(REDIRECT.answer(serial))
+    // The lock is held throughout, so no later check can have replaced `INSIDE`.
+    pando::visit_admits(REDIRECT.answer(serial), INSIDE.load(Acquire) == serial)
 }
 
 /// Selects the Pando row once `select` admitted it and the switch finished.
