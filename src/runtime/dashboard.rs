@@ -238,6 +238,7 @@ unsafe fn draw(root:*mut Pane, nav:&Navigation)->bool {
             (Page::Code,2)=>"Create room",
             (Page::Code,3)=>if labels.has_password {"Room code  ••••••••"} else {"Room code\nnot set"},
             (Page::Code,4)=>"Join",
+            (Page::Code,5)=>crate::form_input::relay_consent::row(labels.relay_consent),
             (Page::Private,1)=>"OpenSmash",(Page::Private,2)=>"Join private host",(Page::Private,3)=>"Host for OpenSmash",(Page::Private,4)=>"Official rooms",
             (Page::SoloSettings,1)=>if labels.message.is_empty() {"Solo lobby settings"} else {labels.message},
             (Page::SoloSettings,2)=>labels.solo_service.map_or("Select service", |service| service.banner()),
@@ -423,7 +424,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
         stock=false;
         decided.write(-1);
         let first=usize::from(nav.page==Page::PrivateHost);
-        let last=match nav.page {Page::Menu=>4,Page::Code=>2,Page::Host|Page::Join=>4,Page::Account=>crate::form_input::ACCOUNT_ACTIONS.len()-1,Page::SoloSettings=>crate::form_input::SOLO_ACTIONS.len()-1,Page::Private=>crate::form_input::PRIVATE_ACTIONS.len()-1,Page::PrivateHost|Page::PrivateJoin=>2,Page::Official=>3,_=>3};
+        let last=match nav.page {Page::Menu=>4,Page::Code=>crate::form_input::CODE_ACTIONS.len()-1,Page::Host|Page::Join=>4,Page::Account=>crate::form_input::ACCOUNT_ACTIONS.len()-1,Page::SoloSettings=>crate::form_input::SOLO_ACTIONS.len()-1,Page::Private=>crate::form_input::PRIVATE_ACTIONS.len()-1,Page::PrivateHost|Page::PrivateJoin=>2,Page::Official=>3,_=>3};
         if edge&UP!=0 {nav.index=nav.index.saturating_sub(1).max(first);}
         if edge&DOWN!=0 {nav.index=(nav.index+1).min(last);}
         if nav.page==Page::Official && nav.index==0 && edge&(LEFT|RIGHT)!=0 {editor::request(Action::Region);} else if nav.page==Page::Host && nav.index==0 && edge&(LEFT|RIGHT)!=0 {

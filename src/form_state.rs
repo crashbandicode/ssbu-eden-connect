@@ -296,7 +296,7 @@ fn focus(page: u8, index: u8) -> &'static str {
     const HOST_ROOM: [&str; 5] = ["seats", "port", "password", "players", "submit"];
     const PRIVATE_ROOM: [&str; 3] = ["host", "port", "submit"];
     const MENU: [&str; 5] = ["join_room", "host_room", "opensmash", "account", "room_by_code"];
-    const CODE: [&str; 3] = ["create", "code", "submit"];
+    const CODE: [&str; 4] = ["create", "code", "submit", "relay_consent"];
     const PRIVATE: [&str; 4] = ["private_join", "private_host", "official", "solo"];
     const OFFICIAL: [&str; 4] = ["region", "password", "browser", "submit"];
     let rows: &[&str] = match page {
