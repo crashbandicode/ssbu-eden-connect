@@ -15,7 +15,7 @@
 //!
 //! Admitting is decided by a stricter permit (`Permit`, M3b): a positive observation, made
 //! by the frame hook in the coordinator's own visit, of its waiting room in the safe state or
-//! of the Rooms List in its stable phase, at most `FRESH` old. An unsafe draw of either screen
+//! of the Rooms List (its stable phase or the stock idle scan), at most `FRESH` old. An unsafe draw of either screen
 //! and the end of the visit revoke it at once; a freeze, a cancel, an activation or a
 //! discontinuity of the worker revoke it until a later observation. The worker samples it
 //! before each tick, when it takes a helper's answer and at each attach dispatch.
@@ -42,6 +42,66 @@ pub const FRESH: u64 = SECOND / 4;
 /// Two samples of the permit further apart than this are a discontinuity of the worker (the
 /// console slept, or the worker was held): nothing observed before it grants again.
 pub const DISCONTINUITY: u64 = SECOND;
+
+/// The Rooms List as the LocalTop dispatcher's top owner shows it to the list hook.
+///
+/// The LocalTop constructor registers its phases with these callbacks (offsets in main,
+/// 13.0.5; the Bridge's R749 constructor map): 4 is the stock idle scan, 5 the list, 7 Join.
+/// The dispatcher copies the running phase's callback into the owner at +8.
+pub const SCAN_CALLBACK: usize = 0x1855600;
+pub const LIST_CALLBACK: usize = 0x18557b0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoomsList {
+    /// Phase 5, waiting for input.
+    Stable,
+    /// Phase 4: after five seconds without input the game rescans for about a second and
+    /// returns to 5. Still the Rooms List: no match and no native room starts from it.
+    Scan,
+}
+
+/// Whether the owner's active callback is one of the two Rooms List phases. Read before the
+/// rest of the owner.
+pub fn rooms_list_callback(callback: usize) -> bool {
+    matches!(callback, LIST_CALLBACK | SCAN_CALLBACK)
+}
+
+/// The top owner's active callback and its (current, stack top) phases. Both phases must agree
+/// with the callback: a phase change on its way in or out reads as neither.
+pub fn rooms_list_top(callback: usize, top: (u32, u32)) -> Option<RoomsList> {
+    match (callback, top) {
+        (LIST_CALLBACK, (5, 5)) => Some(RoomsList::Stable),
+        (SCAN_CALLBACK, (4, 4)) => Some(RoomsList::Scan),
+        _ => None,
+    }
+}
+
+/// The list child: flag zero and (current, stack top) phase 2/2. Create a Room is phase 3; a
+/// selected room on its way to Join goes to 4 and sets the flag.
+pub fn rooms_list_child(flag: u32, child: (u32, u32)) -> bool { flag == 0 && child == (2, 2) }
+
+/// The list hook's word: the frame's tick on the Rooms List, with `SCAN_BIT` set during the
+/// idle scan; zero anywhere else.
+const SCAN_BIT: u64 = 1 << 63;
+
+pub fn list_word(tick: u64, list: Option<RoomsList>) -> u64 {
+    match list {
+        Some(RoomsList::Stable) => tick & !SCAN_BIT,
+        Some(RoomsList::Scan) => tick | SCAN_BIT,
+        None => 0,
+    }
+}
+
+/// The stable Rooms List only (phase 5): zero during the idle scan. The reading of every
+/// consumer other than the permit, unchanged by the scan.
+pub fn stable_tick(word: u64) -> u64 { if word & SCAN_BIT != 0 { 0 } else { word } }
+
+/// The Rooms List including its idle scan: the permit's reading.
+pub fn rooms_list_tick(word: u64) -> u64 { word & !SCAN_BIT }
+
+/// Whether a `local_top` draw at `now` observes the Rooms List: the list hook saw it within
+/// `FRESH`.
+pub fn list_positive(list: u64, now: u64) -> bool { list != 0 && now >= list && now - list <= FRESH }
 
 /// Observations are stored in units of 2,048 ticks (about 107 µs) in 44 bits, beside 20 bits
 /// of the visit they belong to.
@@ -259,6 +319,133 @@ mod tests {
         assert!(must_pause(false, true, &mut returned, 5));
         assert_eq!(returned, None);
         assert!(!must_pause(false, true, &mut returned, 6));
+    }
+
+    /// The list hook's chain: the callback first, then the top's phases, then the list child.
+    fn observe(callback: usize, top: (u32, u32), flag: u32, child: (u32, u32)) -> Option<RoomsList> {
+        if !rooms_list_callback(callback) { return None; }
+        rooms_list_top(callback, top).filter(|_| rooms_list_child(flag, child))
+    }
+
+    const JOIN_CALLBACK: usize = 0x1855ae0;
+    const FRAME: u64 = SECOND / 60;
+
+    #[test]
+    fn the_idle_scan_with_the_list_child_at_rest_is_the_rooms_list() {
+        assert_eq!(observe(SCAN_CALLBACK, (4, 4), 0, (2, 2)), Some(RoomsList::Scan));
+        assert_eq!(observe(LIST_CALLBACK, (5, 5), 0, (2, 2)), Some(RoomsList::Stable));
+    }
+
+    #[test]
+    fn anything_else_is_not_the_rooms_list() {
+        // The callback and both phases must agree.
+        for top in [(4, 5), (5, 4), (5, 5), (3, 3), (7, 7)] {
+            assert_eq!(observe(SCAN_CALLBACK, top, 0, (2, 2)), None, "scan callback, top {top:?}");
+        }
+        for top in [(4, 4), (4, 5), (5, 4), (5, 7), (7, 7)] {
+            assert_eq!(observe(LIST_CALLBACK, top, 0, (2, 2)), None, "list callback, top {top:?}");
+        }
+        // Join and foreign callbacks.
+        for callback in [JOIN_CALLBACK, 0, SCAN_CALLBACK + 8, LIST_CALLBACK - 8, 0x1855680] {
+            for top in [(4, 4), (5, 5), (7, 7)] {
+                assert_eq!(observe(callback, top, 0, (2, 2)), None, "callback {callback:#x}, top {top:?}");
+            }
+        }
+        // Create a Room (child 3), a selected room on its way to Join (child 4), a flag.
+        for top in [(LIST_CALLBACK, (5, 5)), (SCAN_CALLBACK, (4, 4))] {
+            for child in [(3, 3), (4, 4), (2, 3), (2, 4), (3, 2), (4, 2)] {
+                assert_eq!(observe(top.0, top.1, 0, child), None, "child {child:?}");
+            }
+            for flag in [1, 2, 7, u32::MAX] {
+                assert_eq!(observe(top.0, top.1, flag, (2, 2)), None, "flag {flag}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_permit_reads_the_scan_as_the_rooms_list() {
+        let at = 1_000 * SECOND;
+        let stable = list_word(at, Some(RoomsList::Stable));
+        let scan = list_word(at, Some(RoomsList::Scan));
+        assert_eq!((stable_tick(stable), rooms_list_tick(stable)), (at, at));
+        assert_eq!((stable_tick(scan), rooms_list_tick(scan)), (0, at), "other consumers read the scan as before");
+        assert_eq!((stable_tick(0), rooms_list_tick(0)), (0, 0));
+        assert_eq!(list_word(at, None), 0);
+    }
+
+    /// One frame: the list hook writes its word, then the `local_top` draw observes it.
+    fn frame(observation: &Observation, word: &mut u64, list: Option<RoomsList>, now: u64) -> bool {
+        *word = list_word(now, list);
+        let positive = list_positive(rooms_list_tick(*word), now);
+        if positive { observation.seen(VISIT, now); } else { observation.revoked(); }
+        positive
+    }
+
+    #[test]
+    fn a_scan_between_two_list_frames_keeps_the_permit() {
+        let (observation, mut permit, mut word) = (Observation::new(), Permit::default(), 0);
+        let mut now = 1_000 * SECOND;
+        let tops = [(LIST_CALLBACK, (5, 5)); 3].into_iter()
+            .chain([(SCAN_CALLBACK, (4, 4)); 60])
+            .chain([(LIST_CALLBACK, (5, 5)); 3]);
+        for (callback, top) in tops {
+            let list = observe(callback, top, 0, (2, 2));
+            assert!(frame(&observation, &mut word, list, now), "revoked at {top:?}");
+            assert!(permit.sample(observation.read(), VISIT, now + FRAME / 2));
+            assert_eq!(stable_tick(word) == 0, top == (4, 4));
+            now += FRAME;
+        }
+    }
+
+    #[test]
+    fn a_join_edge_revokes_the_permit_at_once() {
+        let (observation, mut permit, mut word) = (Observation::new(), Permit::default(), 0);
+        let at = 1_000 * SECOND;
+        assert!(frame(&observation, &mut word, observe(LIST_CALLBACK, (5, 5), 0, (2, 2)), at));
+        assert!(permit.sample(observation.read(), VISIT, at));
+        // The selected room's child leaves 2 for 4, then the top schedules and runs 7.
+        let edges = [(LIST_CALLBACK, (5, 5), 0, (2, 4)), (LIST_CALLBACK, (5, 5), 7, (4, 4)),
+            (LIST_CALLBACK, (5, 7), 7, (4, 4)), (JOIN_CALLBACK, (7, 7), 7, (4, 4))];
+        for (n, (callback, top, flag, child)) in edges.into_iter().enumerate() {
+            let now = at + (n as u64 + 1) * FRAME;
+            assert!(!frame(&observation, &mut word, observe(callback, top, flag, child), now));
+            assert_eq!(observation.read(), 0, "revoked on the frame itself");
+            assert!(!permit.sample(observation.read(), VISIT, now));
+        }
+    }
+
+    /// An idle creator on the Rooms List for 61 s: the stock scan starts 5 s after the last
+    /// input and recurs every 6.1 s for 1.0 s (ten scans, the last ending at 60.9 s). Returns
+    /// the number of eligible=0 transitions.
+    fn idle_lapses(read: fn(u64) -> u64) -> usize {
+        let (observation, mut permit) = (Observation::new(), Permit::default());
+        let start = 1_000 * SECOND;
+        let (period, length) = (6_100 * SECOND / 1_000, SECOND);
+        let (mut eligible, mut lapses) = (false, 0);
+        let mut now = start;
+        while now < start + 61 * SECOND {
+            let idle = now - start;
+            let scanning = idle >= 5 * SECOND && (idle - 5 * SECOND) % period < length;
+            let (callback, top) = if scanning { (SCAN_CALLBACK, (4, 4)) } else { (LIST_CALLBACK, (5, 5)) };
+            let word = list_word(now, observe(callback, top, 0, (2, 2)));
+            if list_positive(read(word), now) { observation.seen(VISIT, now); } else { observation.revoked(); }
+            // The worker samples twice between frames.
+            for at in [now + FRAME / 3, now + 2 * FRAME / 3] {
+                let granted = permit.sample(observation.read(), VISIT, at);
+                lapses += usize::from(eligible && !granted);
+                eligible = granted;
+            }
+            now += FRAME;
+        }
+        assert!(eligible);
+        lapses
+    }
+
+    #[test]
+    fn an_idle_creator_on_the_rooms_list_never_loses_the_permit_to_the_scan() {
+        assert_eq!(idle_lapses(rooms_list_tick), 0);
+        // The stable phase alone (the reading before the scan counted) lapses on each scan.
+        assert_eq!(idle_lapses(stable_tick), 10);
     }
 
     #[test]

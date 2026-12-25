@@ -498,8 +498,13 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     if stock {original!()(ctx);}
 }
 
+/// The list hook's word (`admission::list_word`): the tick of its last frame on the Rooms List,
+/// marked during the stock idle scan, zero elsewhere.
 static LIST_TICK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-pub(super) fn list_tick()->u64 { LIST_TICK.load(Ordering::Acquire) }
+/// The stable Rooms List (phase 5) only, zero during the idle scan.
+pub(super) fn list_tick()->u64 { crate::p2p::admission::stable_tick(LIST_TICK.load(Ordering::Acquire)) }
+/// The Rooms List including the idle scan: the admission permit's reading only.
+fn rooms_list_tick()->u64 { crate::p2p::admission::rooms_list_tick(LIST_TICK.load(Ordering::Acquire)) }
 pub(super) fn tick()->u64 {unsafe{skyline::nn::os::GetSystemTick() as u64}}
 
 /// The system tick of the last frame that drew the room's status line: in the plugin's
@@ -515,23 +520,29 @@ fn stamp_code_screen() { CODE_SCREEN.store(tick(), std::sync::atomic::Ordering::
 /// unsafe one. Unlike `CODE_SCREEN` it does not depend on a status line being printed.
 pub(super) static WAITING: crate::p2p::admission::Observation = crate::p2p::admission::Observation::new();
 
-// Same phase stack as the native bridge's room_list observer. The rooms list
-// uses phase 2, while Create a Room has phase 3 on this same layout.
-unsafe fn stable_phase(ctx:usize,depth:usize,stack:usize,current:usize,expected:u32)->bool {
+// Same phase stack as the native bridge's room_list observer: (current, stack top), none past
+// its depth. The rooms list uses phase 2, while Create a Room has phase 3 on this same layout.
+unsafe fn phases(ctx:usize,depth:usize,stack:usize,current:usize)->Option<(u32,u32)> {
     let n=((ctx+depth) as *const u32).read();
-    n<19 && ((ctx+current) as *const u32).read()==expected
-        && ((ctx+stack+4*n as usize) as *const u32).read()==expected
+    (n<19).then(|| (((ctx+current) as *const u32).read(), ((ctx+stack+4*n as usize) as *const u32).read()))
 }
 #[skyline::hook(offset=0x1859290,inline)]
 unsafe fn eden_connect_list_phase(ctx:&skyline::hooks::InlineCtx) {
+    use crate::p2p::admission as rooms;
     if !super::local_scene::active(){return;}
     let owner=ctx.registers[20].x() as usize;
     let base=getRegionAddress(Region::Text) as usize;
-    let ready=ptr(owner,0)==Some(owner) && ptr(owner,8)==Some(base+0x18557b0)
-        && ((owner+16) as *const usize).read()==0 && stable_phase(owner,0x134,0xe8,0x138,5)
-        && ptr(owner,0x158).and_then(|p|ptr(p,0x80)).is_some_and(|list|
-            ((list+0x1c4) as *const u32).read()==0 && stable_phase(list,0x124,0xd8,0x128,2));
-    LIST_TICK.store(if ready {tick()} else {0},Ordering::Release);
+    // The list phase (5) or the stock idle scan (4), each with its own callback, then the
+    // list child at rest; read in that order.
+    let list=(if ptr(owner,0)==Some(owner) {ptr(owner,8)} else {None})
+        .and_then(|callback|callback.checked_sub(base))
+        .filter(|&callback|rooms::rooms_list_callback(callback) && ((owner+16) as *const usize).read()==0)
+        .and_then(|callback|rooms::rooms_list_top(callback,phases(owner,0x134,0xe8,0x138)?))
+        .filter(|_|ptr(owner,0x158).and_then(|p|ptr(p,0x80)).is_some_and(|child| {
+            let flag=((child+0x1c4) as *const u32).read();
+            flag==0 && phases(child,0x124,0xd8,0x128).is_some_and(|phase|rooms::rooms_list_child(flag,phase))
+        }));
+    LIST_TICK.store(rooms::list_word(tick(),list),Ordering::Release);
 }
 
 // Inside the archive consumer, after saving LR but before using the copied archive.
@@ -614,11 +625,10 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
         _=>return,
     };
     // The permit to admit: positive only for the safe waiting room and for the Rooms List in
-    // its stable phase (its phase hook found it stable within `FRESH`), whatever the
-    // status line holds; any other draw of either takes it away at once.
+    // its stable phase or its stock idle scan (its phase hook found it within `FRESH`),
+    // whatever the status line holds; any other draw of either takes it away at once.
     let now=tick();
-    let list=list_tick();
-    let positive=if name==b"local_top" {list!=0 && now>=list && now-list<=crate::p2p::admission::FRESH} else {safe};
+    let positive=if name==b"local_top" {crate::p2p::admission::list_positive(rooms_list_tick(),now)} else {safe};
     if positive {WAITING.seen(visit.get(),now);} else {WAITING.revoked();}
     // The native waiting room: the creator's hold of the control that hands a room by code
     // over. The pad's state and atomics only; the room worker decides what a hold means.
