@@ -1050,7 +1050,7 @@ impl Attempt {
     /// `Failed`: no timely report. Show the kept text only on positive failure.
     /// A creator whose exit waited on the hand-over ends the room.
     #[inline(never)]
-    pub(super) fn transfer(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> Option<Handover> {
+    pub(super) fn transfer(&mut self, server: &mut crate::server::Server<super::Udp>) -> Option<Handover> {
         let last = self.leaving?;
         let now = now_ms();
         let room = self.room.as_mut()?;
@@ -1063,7 +1063,10 @@ impl Attempt {
             if private && self.hub.retirement().is_none() { room.set_waiting_eligible(false, now); }
             self.hub.abandon();
         }
-        let at = self.hub.transfer(now, &mut Leaving { room: &mut **room, utc_ms }, send)?;
+        // Share the live charge so Abort sees any frames this same pass queued.
+        let budget = server.budget.clone();
+        let at = self.hub.transfer(now, &mut Leaving { room: &mut **room, utc_ms }, &budget,
+            &mut |member, message| server.send_member(member, message))?;
         // A missing report alone leaves just the occupancy line. A candidate
         // may still tell this connection that it stayed after our clock ran out.
         let unknown = at == Handover::Failed && !self.exit && !self.hub.terminal();

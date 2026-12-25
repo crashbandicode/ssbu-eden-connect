@@ -923,7 +923,7 @@ impl Hub {
     /// one of those that stay voted. Then the room is the members' own, and the first of
     /// them that leases it says so.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn transfer(&mut self, now: u64, driver: &mut dyn Chair, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> Option<Handover> {
+    pub(crate) fn transfer(&mut self, now: u64, driver: &mut dyn Chair, budget: &crate::reliable::Budget, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> Option<Handover> {
         let transfer = self.transfer.as_deref_mut()?;
         if transfer.attached { return Some(Handover::Done); }
         if !transfer.failed {
@@ -936,7 +936,7 @@ impl Hub {
             // cohort stay for a later attempt on the same controls, with a new nonce.
             let (manifest, stood) = (transfer.manifest, Self::stood(transfer));
             // Every survivor hears it first (Ruling 780); the creator's own cancel follows.
-            Self::abort(&transfer.nonce, &transfer.manifest, &mut self.seats, send);
+            Self::abort(&transfer.nonce, &transfer.manifest, &mut self.seats, budget, send);
             driver.cancel(manifest);
             self.chair = self.transfer.take().map(|transfer| transfer.chair);
             self.cancelled = Some(stood);
@@ -976,11 +976,15 @@ impl Hub {
     /// at that member's own expiry. Before Retire only: the caller never gets here after it.
     /// How many were queued.
     #[inline(never)]
-    fn abort(nonce: &[u8; 16], manifest: &[u8; 32], seats: &mut [Seat], send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> usize {
-        let mut message = vec![0; 1 + AUTHORITY_FRAME];
+    fn abort(nonce: &[u8; 16], manifest: &[u8; 32], seats: &mut [Seat], budget: &crate::reliable::Budget, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> usize {
+        let mut message = [0; 1 + CONTROL_OVERHEAD + 8 + 1 + 32];
         message[0] = CONTROL_MESSAGE;
         let mut queued = 0;
         for seat in seats.iter_mut().filter(|seat| !seat.retired) {
+            // Only this worker adds charges. A full queue after sealing would
+            // disconnect a member for a best-effort notice. Leave it to expiry
+            // instead, without spending a sequence or bypassing the shared cap.
+            if !budget.fits(message.len()) { break; }
             let Some(n) = abort_frame(&mut seat.control, nonce, manifest, &mut message[1..]) else { continue };
             if send(&seat.member, Some(&message[..1 + n])) { queued += 1; }
         }
@@ -3936,7 +3940,7 @@ mod tests {
         /// members in `deaf`.
         fn lead(&mut self, driver: &mut Driver, deaf: &[Id]) -> Option<Handover> {
             let (mut messages, now) = (Vec::new(), self.now);
-            let at = self.hub.transfer(now, driver, &mut |to, message| {
+            let at = self.hub.transfer(now, driver, &crate::reliable::Budget::default(), &mut |to, message| {
                 message.is_some_and(|message| { messages.push((*to, message.to_vec())); true })
             });
             messages.retain(|(to, _)| !deaf.contains(to));
@@ -4274,7 +4278,7 @@ mod tests {
 
     /// The Abort cases of Ruling 780 on the real controls of `real_exchange`.
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Abort { Collection, Digest, Stale, NoPlan, NoAttempt, Retired, Lost }
+    enum Abort { Collection, Digest, Stale, NoPlan, NoAttempt, Retired, Lost, Full }
 
     /// The guest holds the attempt (since 6) whose EDMI 10 named the anchor of `nonce`; the
     /// creator's hub gives it up on its cancel path (`Hub::transfer`), which sends the Abort
@@ -4307,11 +4311,30 @@ mod tests {
         }));
         let mut driver = Driver::default();
         let mut sent = Vec::new();
-        let at = hub.transfer(7, &mut driver, &mut |to, message| {
+        let budget = crate::reliable::Budget::default();
+        // The same live charge the worker sees, held for this entire pass. Compare
+        // sequence numbers on either side to catch a seal even without a send.
+        let seq = |control: &mut MemberControl| {
+            let mut wire = [0; AUTHORITY_FRAME];
+            abort_frame(control, &nonce, &manifest, &mut wire).unwrap();
+            u64::from_be_bytes(wire[8..16].try_into().unwrap())
+        };
+        let full = (case == Abort::Full).then(|| {
+            let held = budget.packet(&vec![0; 1024 * 1024]).unwrap();
+            (held, seq(&mut hub.seats[0].control))
+        });
+        let at = hub.transfer(7, &mut driver, &budget, &mut |to, message| {
             assert_eq!(*to, guest);
             sent.push(message.unwrap().to_vec());
             true
         });
+        if let Some((_held, before)) = full {
+            assert_eq!(at, Some(Handover::Cancelled));
+            assert_eq!(driver.cancels, [manifest]);
+            assert!(sent.is_empty() && !hub.seats[0].retired);
+            assert_eq!(seq(&mut hub.seats[0].control), before + 1);
+            return;
+        }
         if case == Abort::Retired {
             // The creator never gives up a retired attempt: no Abort, no cancel.
             assert_eq!((at, sent.len(), driver.cancels.len()), (Some(Handover::Failed), 0, 0));
@@ -4357,7 +4380,7 @@ mod tests {
                 assert!(pairs.succession.is_none());
                 assert_eq!(pairs.declined(), None);
             }
-            Abort::Retired | Abort::Lost => unreachable!(),
+            Abort::Retired | Abort::Lost | Abort::Full => unreachable!(),
         }
     }
 
@@ -4378,6 +4401,9 @@ mod tests {
 
     #[test]
     fn abort_after_a_verified_retire_is_never_sent_and_is_ignored() { real_exchange(false, false, Some(Abort::Retired)); }
+
+    #[test]
+    fn a_full_reliable_budget_skips_abort_without_spending_control() { real_exchange(false, false, Some(Abort::Full)); }
 
     #[test]
     fn a_lost_abort_still_ends_at_the_survivors_expiry() { real_exchange(false, false, Some(Abort::Lost)); }
@@ -4854,7 +4880,7 @@ mod tests {
         // leaves. The other still needs both halves before the next change can succeed.
         let mut messages = Vec::new();
         let mut failures = 0;
-        let result = room.hub.transfer(room.now, &mut driver, &mut |to, message| {
+        let result = room.hub.transfer(room.now, &mut driver, &crate::reliable::Budget::default(), &mut |to, message| {
             if *to == gone { failures += 1; return false; }
             assert_eq!(*to, kept);
             messages.push((*to, message.unwrap().to_vec()));

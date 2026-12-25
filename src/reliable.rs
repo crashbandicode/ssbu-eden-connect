@@ -5,7 +5,8 @@ use std::sync::{Arc, atomic::{AtomicUsize, Ordering::Relaxed}};
 const LIMIT:usize=1024*1024;
 #[derive(Default)]
 struct Totals { live:AtomicUsize, peak:AtomicUsize, refused:AtomicUsize }
-#[derive(Default)]
+/// Clones observe the very same charges, including packets held by ENet.
+#[derive(Clone, Default)]
 pub struct Budget(Arc<Totals>);
 struct Retained { data:Box<[u8]>, totals:Arc<Totals>, charge:usize }
 impl AsRef<[u8]> for Retained {fn as_ref(&self)->&[u8]{&self.data}}

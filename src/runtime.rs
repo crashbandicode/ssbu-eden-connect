@@ -722,7 +722,7 @@ fn room_turn(search: &mut p2p::Attempt, server: &mut crate::server::Server<Udp>)
     if search.requested(server.member_count() > 1) {
         search.ask(&mut |member, message| server.send_member(member, message));
     }
-    search.transfer(&mut |member, message| server.send_member(member, message));
+    search.transfer(server);
 }
 
 /// A creator's room by code after the creator left Local Wireless while its hand-over runs.
@@ -778,7 +778,7 @@ fn retired_turn(retired: &mut Option<Box<Retired>>, superseded: bool, routing: &
             end = Some("socket");
         } else {
             keep_joined(server);
-            let state = search.transfer(&mut |member, message| server.send_member(member, message));
+            let state = search.transfer(server);
             // Do not keep the old transport for another turn after completion.
             end = crate::p2p::handover::retiring(state, began, now, mode_provider::now_ms(), false, normal_io()).err();
         }
