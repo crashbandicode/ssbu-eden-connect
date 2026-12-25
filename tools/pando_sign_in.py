@@ -68,24 +68,46 @@ def bearer_ok(value):
 def principal(account):
     if isinstance(account, dict):
         account = account.get("pid")
-    return isinstance(account, int) and not isinstance(account, bool) and account != 0
+    return isinstance(account, int) and not isinstance(account, bool) and 0 < account < 2**64
 
 
 def check_server(server):
-    url = urllib.parse.urlsplit(server)
-    if url.scheme == "https" and url.hostname:
+    if server.rstrip("/") == SERVER:
+        return SERVER
+    # The only alternate origin is an owned loopback fixture.
+    match = re.fullmatch(r"http://127[.]0[.]0[.]1:([0-9]{1,5})/?", server)
+    if match and 0 < int(match[1]) <= 65535:
         return server.rstrip("/")
-    # Plain HTTP only for an owned fixture on this machine.
-    if url.scheme == "http" and url.hostname and ipaddress.ip_address(url.hostname).is_loopback:
-        return server.rstrip("/")
-    raise Failed("the account server must be https")
+    raise Failed("use Pando's account server")
+
+
+def seat_url(target):
+    # Same private and link-local IPv4 scope as the Switch page. Loopback is for tests.
+    match = re.fullmatch(r"http://([0-9.]{7,15}):([0-9]{1,5})/([a-z]{8})", target)
+    if match and CODE.fullmatch(match[3]) and 0 < int(match[2]) <= 65535:
+        ip = ipaddress.IPv4Address(match[1])
+        if ip.is_loopback or ip.is_link_local or any(ip in ipaddress.IPv4Network(net)
+                                                    for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+            return urllib.parse.urlsplit(target)
+    raise Failed("use the address exactly as the Switch shows it")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def seat_request(request):
+    # A LAN import contains the bearer in clear. Never route it through a PC proxy.
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect).open(request, timeout=10)
 
 
 def seat_device_lan(target):
     """The seat's device id from its sign-in page (GET, same address)."""
+    seat_url(target)
     request = urllib.request.Request(target, method="GET", headers={"User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(request, timeout=10) as reply:
+        with seat_request(request) as reply:
             page = reply.read(16384)
     except (urllib.error.URLError, OSError):
         raise Failed("the Switch could not be reached; is its sign-in page still open?") from None
@@ -96,6 +118,9 @@ def seat_device_lan(target):
 
 
 class Callback(http.server.BaseHTTPRequestHandler):
+    # An idle browser preconnection cannot hold the callback loop open.
+    timeout = 1
+
     def do_GET(self):
         url = urllib.parse.urlsplit(self.path)
         if url.path != "/callback" or self.server.answer is not None:
@@ -103,7 +128,7 @@ class Callback(http.server.BaseHTTPRequestHandler):
             return
         query = urllib.parse.parse_qs(url.query)
         self.server.answer = {k: v[0] for k, v in query.items() if len(v) == 1}
-        body = "Signed in. Return to the terminal.".encode()
+        body = "Return to the terminal to check sign-in.".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -135,9 +160,11 @@ def browser_sign_in(server, client_id, open_url, limit):
                 raise Failed("no answer from the browser within five minutes")
             loopback.handle_request()
         answer = loopback.answer
+        if time.monotonic() >= until:
+            raise Failed("the browser answer arrived too late")
     finally:
         loopback.server_close()
-    if not hmac.compare_digest(answer.get("state", ""), state):
+    if not hmac.compare_digest(answer.get("state", "").encode(), state.encode()):
         raise Failed("the browser's answer is not for this sign-in")
     if "error" in answer or not answer.get("code"):
         raise Failed("sign-in was not completed")
@@ -145,6 +172,7 @@ def browser_sign_in(server, client_id, open_url, limit):
 
 
 def exchange(server, client_id, code, redirect, verifier, device):
+    server = check_server(server)
     form = urllib.parse.urlencode({
         "grant_type": "authorization_code", "code": code, "client_id": client_id,
         "redirect_uri": redirect, "code_verifier": verifier,
@@ -153,7 +181,7 @@ def exchange(server, client_id, code, redirect, verifier, device):
                                      headers={"Content-Type": "application/x-www-form-urlencoded",
                                               "Accept": "application/json", "User-Agent": USER_AGENT})
     try:
-        with urllib.request.urlopen(request, timeout=30) as reply:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as reply:
             if reply.status != 200:
                 raise Failed("the account server answered %d" % reply.status)
             body = json.loads(reply.read(65536))
@@ -168,15 +196,11 @@ def exchange(server, client_id, code, redirect, verifier, device):
 
 
 def deliver_lan(target, import_line):
-    url = urllib.parse.urlsplit(target)
-    if url.scheme != "http" or not url.hostname or url.query or url.fragment:
-        raise Failed("use the address exactly as the Switch shows it")
-    ipaddress.IPv4Address(url.hostname)
-    authority = url.netloc
+    authority = seat_url(target).netloc
     request = urllib.request.Request(target, data=b"result=" + import_line + b"\r\n", method="POST",
                                      headers={"Content-Type": "text/plain", "Origin": "http://" + authority})
     try:
-        with urllib.request.urlopen(request, timeout=10) as reply:
+        with seat_request(request) as reply:
             if reply.status != 200:
                 raise Failed("the Switch did not take the sign-in (%d)" % reply.status)
     except urllib.error.HTTPError as error:
@@ -185,13 +209,31 @@ def deliver_lan(target, import_line):
         raise Failed("the Switch could not be reached; is its sign-in page still open?") from None
 
 
-def deliver_file(folder, import_line):
+def waiting_seat(folder):
+    try:
+        code, device = (folder / "pando-sign-in-code").read_text("ascii").split()
+        return code, device
+    except (OSError, ValueError):
+        raise Failed("no Pando sign-in is waiting in Eden; choose Sign in to Pando there first") from None
+
+
+def deliver_file(folder, import_line, attempt):
+    if waiting_seat(folder) != attempt:
+        raise Failed("Eden is waiting for a different sign-in")
     staged = folder / "pando-sign-in-return.part"
-    with open(staged, "xb") as out:
-        out.write(import_line + b"\n")
-        out.flush()
-        os.fsync(out.fileno())
-    os.replace(staged, folder / "pando-sign-in-return")
+    # Only clean up a staging file that this process created exclusively.
+    out = open(staged, "xb", opener=lambda path, flags: os.open(path, flags, 0o600))
+    try:
+        with out:
+            out.write(import_line + b"\n")
+            out.flush()
+            os.fsync(out.fileno())
+        if waiting_seat(folder) != attempt:
+            raise Failed("Eden changed sign-in while the answer was being written")
+        os.replace(staged, folder / "pando-sign-in-return")
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
 
 
 def main(argv=None, open_url=webbrowser.open, limit=LIMIT):
@@ -208,26 +250,26 @@ def main(argv=None, open_url=webbrowser.open, limit=LIMIT):
             raise Failed("no Pando client id; pass --client-id")
         if args.eden:
             folder = pathlib.Path(args.eden) / HANDOFF
-            try:
-                code, device = (folder / "pando-sign-in-code").read_text("ascii").split()
-            except (OSError, ValueError):
-                raise Failed("no Pando sign-in is waiting in Eden; choose Sign in to Pando there first") from None
+            code, device = waiting_seat(folder)
         else:
-            code = urllib.parse.urlsplit(args.address).path.lstrip("/")
-            device = seat_device_lan(args.address) if CODE.fullmatch(code) else ""
+            code = seat_url(args.address).path[1:]
+            device = seat_device_lan(args.address)
         if not CODE.fullmatch(code) or not DEVICE.fullmatch(device):
             raise Failed("that is not a Pando sign-in address of the seat")
         auth, redirect, verifier = browser_sign_in(server, args.client_id, open_url, limit)
         token = exchange(server, args.client_id, auth, redirect, verifier, device)
         import_line = b"pando1:" + code.encode("ascii") + b":" + token.encode("ascii")
         if args.eden:
-            deliver_file(folder, import_line)
+            deliver_file(folder, import_line, (code, device))
         else:
             deliver_lan(args.address, import_line)
+    except (OSError, ValueError):
+        print("Pando sign-in did not finish. Check the seat address or SD folder.", file=sys.stderr)
+        return 1
     except Failed as failure:
         print("Pando sign-in did not finish: %s." % failure, file=sys.stderr)
         return 1
-    print("Signed in. The seat keeps this sign-in until you sign out.")
+    print("Answer sent. Check the seat for confirmation.")
     return 0
 
 

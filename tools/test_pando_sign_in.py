@@ -11,6 +11,8 @@ import importlib.util
 import io
 import json
 import pathlib
+import os
+from unittest import mock
 import tempfile
 import threading
 import unittest
@@ -160,6 +162,62 @@ class SignIn(unittest.TestCase):
             self.assertEqual(self.run_helper(["--eden", str(sdmc), "--server", server]), 0)
         self.assertEqual((folder / "pando-sign-in-return").read_bytes(), b"pando1:wxvtrpnm:" + TOKEN.encode() + b"\n")
         self.assertFalse((folder / "pando-sign-in-return.part").exists())
+
+    def test_destinations_are_checked_before_any_request(self):
+        with mock.patch.object(helper, "seat_device_lan") as read_page:
+            for target in ("file:///acdefhjk", "http://someone@127.0.0.1:7/acdefhjk",
+                           "http://example.invalid:7/acdefhjk", "http://127.0.0.1:7/acdefhjk?x",
+                           "http://192.0.2.1:7/acdefhjk", "http://127.0.0.1:0/acdefhjk"):
+                self.assertEqual(self.run_helper([target]), 1)
+            self.assertEqual(self.run_helper(["http://127.0.0.1:7/acdefhjk", "--server",
+                                              "https://other.invalid"]), 1)
+            read_page.assert_not_called()
+        for invalid in (0, -1, 2**64, True):
+            self.assertFalse(helper.principal({"pid": invalid}))
+
+    def test_the_lan_page_is_direct_and_redirects_are_not_followed(self):
+        class Redirect(Seat):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", self.server.destination)
+                self.end_headers()
+
+        with serve(Seat, received=[]) as seat:
+            target = "http://127.0.0.1:%d/acdefhjk" % seat.server_address[1]
+            with mock.patch.object(urllib.request, "getproxies", return_value={"http": "http://127.0.0.1:1"}), \
+                    mock.patch.object(urllib.request, "proxy_bypass", return_value=False):
+                self.assertEqual(helper.seat_device_lan(target), SEAT_DEVICE)
+                helper.deliver_lan(target, b"fixture")
+                self.assertEqual(seat.received, [b"result=fixture\r\n"])
+            with serve(Redirect, destination=target) as first:
+                with self.assertRaises(helper.Failed):
+                    helper.seat_device_lan("http://127.0.0.1:%d/acdefhjk" % first.server_address[1])
+
+    def test_no_stale_or_abandoned_eden_import(self):
+        folder = pathlib.Path(self.tmp.name)
+        attempt = ("wxvtrpnm", SEAT_DEVICE)
+        line = b"pando1:wxvtrpnm:" + TOKEN.encode()
+        code = folder / "pando-sign-in-code"
+        staged = folder / "pando-sign-in-return.part"
+        final = folder / "pando-sign-in-return"
+        code.write_text(" ".join(attempt))
+        with mock.patch.object(helper.os, "replace", side_effect=OSError):
+            with self.assertRaises(OSError):
+                helper.deliver_file(folder, line, attempt)
+        self.assertFalse(staged.exists() or final.exists())
+        code.write_text("acdefhjk " + SEAT_DEVICE)
+        with self.assertRaises(helper.Failed):
+            helper.deliver_file(folder, line, attempt)
+        self.assertFalse(staged.exists() or final.exists())
+        code.write_text(" ".join(attempt))
+        staged.write_bytes(b"other")
+        with self.assertRaises(FileExistsError):
+            helper.deliver_file(folder, line, attempt)
+        self.assertEqual(staged.read_bytes(), b"other")
+        staged.unlink()
+        helper.deliver_file(folder, line, attempt)
+        if os.name == "posix":
+            self.assertEqual(final.stat().st_mode & 0o077, 0)
 
     def test_a_foreign_state_a_denial_or_a_rejected_exchange_delivers_nothing(self):
         for over in [dict(state_override="someone-elses"), dict(deny=True), dict(reject=True)]:
