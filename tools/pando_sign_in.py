@@ -9,8 +9,9 @@ this helper receives the answer on a loopback address of this PC (PKCE S256,
 state checked, at most five minutes), exchanges it for the account's access
 bearer, and hands only that bearer to the seat: to the address the Switch
 shows, or into Eden's SD folder. The seat seals it and keeps it across
-restarts. Cookies stay in the browser; nothing is saved on this PC except a
-random install identifier (sent as the device id, as Pando's own client does).
+restarts. Cookies stay in the browser; nothing is saved on this PC. The seat's
+own device id (made once by the seat) is read from the seat and sent with the
+exchange, so the sign-in is bound to the seat, not to this PC.
 
 Standard library only. Written from fact documents (PROTOCOL.md); no code of
 any GPL or AGPL Pando client is used.
@@ -35,12 +36,14 @@ import urllib.request
 import webbrowser
 
 SERVER = "https://pandoproject.net"
-# Pando's public OAuth client id for loopback sign-in. Not yet filled in: pass
-# --client-id (or SSC_PANDO_CLIENT_ID) until it is.
-CLIENT_ID = ""
+# Pando's public desktop OAuth client id for loopback sign-in.
+CLIENT_ID = "oe_q7Lm2Vx9Tc4R"
+USER_AGENT = "SmashSwitchConnect-helper/1"
 DEVICE_NAME = "Smash Switch Connect"
 LIMIT = 5 * 60
 CODE = re.compile(r"[acdefhjkmnprtvwx]{8}")
+DEVICE = re.compile(r"[0-9a-f]{32}")
+DEVICE_ON_PAGE = re.compile(rb"pando-device=([0-9a-f]{32})")
 HANDOFF = pathlib.Path("ultimate", "smash-switch-connect", "operator")
 
 
@@ -64,7 +67,7 @@ def bearer_ok(value):
 
 def principal(account):
     if isinstance(account, dict):
-        account = account.get("pid", account.get("id"))
+        account = account.get("pid")
     return isinstance(account, int) and not isinstance(account, bool) and account != 0
 
 
@@ -78,18 +81,18 @@ def check_server(server):
     raise Failed("the account server must be https")
 
 
-def device_id(config):
-    path = pathlib.Path(config) / "pando-device-id"
+def seat_device_lan(target):
+    """The seat's device id from its sign-in page (GET, same address)."""
+    request = urllib.request.Request(target, method="GET", headers={"User-Agent": USER_AGENT})
     try:
-        value = path.read_text("ascii").strip()
-        if re.fullmatch(r"[0-9a-f]{32}", value):
-            return value
-    except OSError:
-        pass
-    value = secrets.token_hex(16)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(value + "\n", "ascii")
-    return value
+        with urllib.request.urlopen(request, timeout=10) as reply:
+            page = reply.read(16384)
+    except (urllib.error.URLError, OSError):
+        raise Failed("the Switch could not be reached; is its sign-in page still open?") from None
+    found = DEVICE_ON_PAGE.search(page)
+    if not found:
+        raise Failed("that is not a Pando sign-in address of the seat")
+    return found.group(1).decode("ascii")
 
 
 class Callback(http.server.BaseHTTPRequestHandler):
@@ -148,7 +151,7 @@ def exchange(server, client_id, code, redirect, verifier, device):
         "device_id": device, "device_name": DEVICE_NAME}).encode("ascii")
     request = urllib.request.Request(server + "/api/oauth/token", data=form, method="POST",
                                      headers={"Content-Type": "application/x-www-form-urlencoded",
-                                              "Accept": "application/json"})
+                                              "Accept": "application/json", "User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(request, timeout=30) as reply:
             if reply.status != 200:
@@ -198,8 +201,6 @@ def main(argv=None, open_url=webbrowser.open, limit=LIMIT):
     where.add_argument("--eden", metavar="SDMC", help="Eden's sdmc folder (the seat that is signing in)")
     parser.add_argument("--client-id", default=os.environ.get("SSC_PANDO_CLIENT_ID", CLIENT_ID))
     parser.add_argument("--server", default=SERVER, help=argparse.SUPPRESS)
-    parser.add_argument("--config", default=str(pathlib.Path.home() / ".config" / "smash-switch-connect"),
-                        help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
         server = check_server(args.server)
@@ -208,15 +209,16 @@ def main(argv=None, open_url=webbrowser.open, limit=LIMIT):
         if args.eden:
             folder = pathlib.Path(args.eden) / HANDOFF
             try:
-                code = (folder / "pando-sign-in-code").read_text("ascii").strip()
-            except OSError:
+                code, device = (folder / "pando-sign-in-code").read_text("ascii").split()
+            except (OSError, ValueError):
                 raise Failed("no Pando sign-in is waiting in Eden; choose Sign in to Pando there first") from None
         else:
             code = urllib.parse.urlsplit(args.address).path.lstrip("/")
-        if not CODE.fullmatch(code):
+            device = seat_device_lan(args.address) if CODE.fullmatch(code) else ""
+        if not CODE.fullmatch(code) or not DEVICE.fullmatch(device):
             raise Failed("that is not a Pando sign-in address of the seat")
         auth, redirect, verifier = browser_sign_in(server, args.client_id, open_url, limit)
-        token = exchange(server, args.client_id, auth, redirect, verifier, device_id(args.config))
+        token = exchange(server, args.client_id, auth, redirect, verifier, device)
         import_line = b"pando1:" + code.encode("ascii") + b":" + token.encode("ascii")
         if args.eden:
             deliver_file(folder, import_line)

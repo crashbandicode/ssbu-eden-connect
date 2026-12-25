@@ -10,16 +10,18 @@ use std::io;
 pub(crate) const ORIGIN: &str = "pandoproject.net";
 
 /// The first word of a saved session value; a new format gets a new word.
-const SESSION_FORMAT: &[u8] = b"pando-session/1";
+const SESSION_FORMAT: &[u8] = b"pando-session/2";
 /// The shortest and longest access bearer taken.
 const BEARER: std::ops::RangeInclusive<usize> = 16..=2048;
 
-/// The saved Pando account session: only the format, the account origin it was issued by and
-/// the account access bearer. No cookie, password, OAuth code or verifier, game proof or
+/// The saved Pando account session: only the format, the account origin it was issued by, the
+/// seat's device id the bearer was issued to (binding metadata, not secret) and the account
+/// access bearer. No cookie, password, OAuth code or verifier, game proof or
 /// account profile is ever part of it; the profile is fetched again with `/api/me`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Session<'a> {
     pub origin: &'a [u8],
+    pub device: &'a [u8],
     pub bearer: &'a [u8],
 }
 
@@ -29,25 +31,43 @@ fn host(name: &[u8]) -> bool {
         && !name.starts_with(b".") && !name.starts_with(b"-")
 }
 
+/// SSC's own client name for Pando's API (`Accept` + `User-Agent` on every account request).
+pub(crate) const USER_AGENT: &str = concat!("SmashSwitchConnect/", env!("CARGO_PKG_VERSION"));
+
+/// A seat's device id: 32 lowercase hex characters.
+pub(crate) fn device_id(value: &[u8]) -> bool {
+    value.len() == 32 && value.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
+/// A new device id from 16 random bytes; the seat makes it once and keeps it.
+pub(crate) fn new_device_id(random: &[u8; 16]) -> [u8; 32] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0; 32];
+    for (pair, byte) in out.as_chunks_mut::<2>().0.iter_mut().zip(random) {
+        *pair = [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]];
+    }
+    out
+}
+
 /// An access bearer as SSC accepts it: printable ASCII without spaces, bounded.
 pub(crate) fn bearer(value: &[u8]) -> bool {
     BEARER.contains(&value.len()) && value.iter().all(u8::is_ascii_graphic)
 }
 
 impl<'a> Session<'a> {
-    /// Reads a saved value. Anything else than exactly the three fields is invalid.
+    /// Reads a saved value. Anything else than exactly the four fields is invalid.
     pub(crate) fn parse(value: &'a [u8]) -> io::Result<Self> {
         let mut fields = value.split(|b| *b == b' ');
-        let (Some(SESSION_FORMAT), Some(origin), Some(bearer_value), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next()) else { return Err(invalid()) };
-        if !host(origin) || !bearer(bearer_value) { return Err(invalid()); }
-        Ok(Self { origin, bearer: bearer_value })
+        let (Some(SESSION_FORMAT), Some(origin), Some(device), Some(bearer_value), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next()) else { return Err(invalid()) };
+        if !host(origin) || !device_id(device) || !bearer(bearer_value) { return Err(invalid()); }
+        Ok(Self { origin, device, bearer: bearer_value })
     }
 
     /// The value to save.
     pub(crate) fn encode(&self) -> io::Result<Scratch> {
-        if !host(self.origin) || !bearer(self.bearer) { return Err(invalid()); }
-        Ok(Scratch::concat(&[SESSION_FORMAT, b" ", self.origin, b" ", self.bearer]))
+        if !host(self.origin) || !device_id(self.device) || !bearer(self.bearer) { return Err(invalid()); }
+        Ok(Scratch::concat(&[SESSION_FORMAT, b" ", self.origin, b" ", self.device, b" ", self.bearer]))
     }
 }
 
@@ -61,19 +81,23 @@ const IMPORT_FORMAT: &[u8] = b"pando1";
 /// through the LAN page or the emulator's handoff folder. `code` is this attempt's own random
 /// code, shown to the operator (LAN address) or written for the helper (emulator file), so an
 /// import made for another seat or attempt is not taken. One import is taken, within
-/// `IMPORT_LIMIT`.
+/// `IMPORT_LIMIT`. The seat's device id goes to the helper with the code (emulator file, or the
+/// LAN page) and is saved with the session it was used for.
 pub(crate) struct Import {
     code: [u8; 8],
+    device: [u8; 32],
     deadline: std::time::Instant,
     taken: bool,
 }
 
 impl Import {
-    pub(crate) fn new(code: [u8; 8], now: std::time::Instant) -> Self {
-        Self { code, deadline: now + IMPORT_LIMIT, taken: false }
+    pub(crate) fn new(code: [u8; 8], device: [u8; 32], now: std::time::Instant) -> Self {
+        Self { code, device, deadline: now + IMPORT_LIMIT, taken: false }
     }
 
     pub(crate) fn code(&self) -> &[u8; 8] { &self.code }
+
+    pub(crate) fn device(&self) -> &[u8; 32] { &self.device }
 
     pub(crate) fn deadline(&self) -> std::time::Instant { self.deadline }
 
@@ -87,7 +111,7 @@ impl Import {
         let (Some(IMPORT_FORMAT), Some(code), Some(bearer_value)) = (fields.next(), fields.next(), fields.next())
             else { return Err(invalid()) };
         if !super::same_target(code, &self.code) || !bearer(bearer_value) { return Err(invalid()); }
-        let value = Session { origin: ORIGIN.as_bytes(), bearer: bearer_value }.encode()?;
+        let value = Session { origin: ORIGIN.as_bytes(), device: &self.device, bearer: bearer_value }.encode()?;
         self.taken = true;
         Ok(value)
     }
@@ -106,14 +130,14 @@ const LIFETIME_LIMIT: u64 = 24 * 60 * 60;
 /// `GET /api/me`: the account behind the saved bearer.
 pub(crate) fn me_request(session: &Session) -> io::Result<Scratch> {
     let host = std::str::from_utf8(session.origin).map_err(|_| invalid())?;
-    super::request_with_auth(host, "/api/me", None, Some((None, Some(session.bearer))))
+    super::request_with_auth(host, "/api/me", None, Some((None, Some(session.bearer))), Some(USER_AGENT))
 }
 
 /// `POST /api/game-token` for SSBU.
 pub(crate) fn game_token_request(session: &Session) -> io::Result<Scratch> {
     let host = std::str::from_utf8(session.origin).map_err(|_| invalid())?;
     let body = Scratch::concat(&[br#"{"title_id":""#, TITLE_ID.as_bytes(), br#""}"#]);
-    super::request_with_auth(host, "/api/game-token", Some(body.bytes()), Some((None, Some(session.bearer))))
+    super::request_with_auth(host, "/api/game-token", Some(body.bytes()), Some((None, Some(session.bearer))), Some(USER_AGENT))
 }
 
 /// What one account answer means for the session.
@@ -137,8 +161,58 @@ fn answer<T>(response: &io::Result<super::Response>, parse: impl FnOnce(&[u8]) -
 /// The answer to `/api/me`: a JSON object with a nonzero account number (`pid`, or `id`).
 pub(crate) fn me_answer(response: &io::Result<super::Response>) -> Answer<()> {
     answer(response, |body| {
-        let pid = match super::json::field(body, "pid")? { Some(pid) => pid, None => super::json::field(body, "id")?.ok_or_else(invalid)? };
+        let account = super::json::field(body, "account")?.ok_or_else(invalid)?;
+        let pid = super::json::field(account.as_bytes(), "pid")?.ok_or_else(invalid)?;
         match pid.parse::<u64>() { Ok(n) if n != 0 => Ok(()), _ => Err(invalid()) }
+    })
+}
+
+/// `GET /api/online-status`: whether the account may play online now.
+pub(crate) fn online_status_request(session: &Session) -> io::Result<Scratch> {
+    let host = std::str::from_utf8(session.origin).map_err(|_| invalid())?;
+    super::request_with_auth(host, "/api/online-status", None, Some((None, Some(session.bearer))), Some(USER_AGENT))
+}
+
+/// Why the service does not let the account online, as a class only. The service's own
+/// `message` text is never kept or logged; the row shows SSC's text for the class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Barred {
+    Disabled,
+    EmailUnverified,
+    Other,
+}
+
+impl Barred {
+    fn of(code: Option<&str>, email_verified: Option<&str>) -> Self {
+        let code = code.and_then(|c| super::json::string(c.as_bytes()).ok());
+        match code.as_ref().map(Scratch::bytes) {
+            Some(b"account_disabled" | b"account_banned" | b"account_suspended") => Self::Disabled,
+            Some(b"email_unverified" | b"email_not_verified") => Self::EmailUnverified,
+            _ if email_verified == Some("false") => Self::EmailUnverified,
+            _ => Self::Other,
+        }
+    }
+    /// The class's log word (no service text).
+    pub(crate) fn word(self) -> &'static str {
+        match self { Self::Disabled => "disabled", Self::EmailUnverified => "email", Self::Other => "other" }
+    }
+}
+
+/// The answer to `/api/online-status`: `Ok(None)` = allowed, `Ok(Some(class))` = not allowed
+/// (`allow` false, or HTTP 403 with an `error` code).
+pub(crate) fn online_status_answer(response: &io::Result<super::Response>) -> Answer<Option<Barred>> {
+    if let Ok(r) = response {
+        if r.status == 403 {
+            let code = r.json_content.then(|| super::json::field(r.body.bytes(), "error").ok().flatten()).flatten();
+            return Answer::Ok(Some(Barred::of(code, None)));
+        }
+    }
+    answer(response, |body| {
+        match super::json::field(body, "allow")?.ok_or_else(invalid)? {
+            "true" => Ok(None),
+            "false" => Ok(Some(Barred::of(super::json::field(body, "reason")?, super::json::field(body, "email_verified")?))),
+            _ => Err(invalid()),
+        }
     })
 }
 

@@ -24,6 +24,7 @@ spec.loader.exec_module(helper)
 
 CLIENT = "fixture-client"
 TOKEN = "fixture-access-bearer-0123456789"
+SEAT_DEVICE = "0123456789abcdef00ff102030405060"
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
@@ -55,7 +56,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         ok = (self.path == "/api/oauth/token" and form.get("grant_type") == "authorization_code"
               and form.get("code") == "fixture-code" and form.get("client_id") == CLIENT
               and form.get("redirect_uri") == s.redirect and challenge == s.challenge and not s.reject
-              and len(form.get("device_id", "")) == 32 and form.get("device_name"))
+              and form.get("device_id") == SEAT_DEVICE and form.get("device_name")
+              and self.headers["User-Agent"] == helper.USER_AGENT)
         body = json.dumps({"access_token": TOKEN, "account": {"pid": 77, "username": "fixture"}} if ok else {"error": "invalid_grant"}).encode()
         self.send_response(200 if ok else 400)
         self.send_header("Content-Type", "application/json")
@@ -68,7 +70,16 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 
 
 class Seat(http.server.BaseHTTPRequestHandler):
-    """Stands in for the Switch's LAN sign-in page: one text/plain POST to its own path."""
+    """Stands in for the Switch's LAN sign-in page: its page (with the seat's device id) and one
+    text/plain POST to its own path."""
+
+    def do_GET(self):
+        ok = self.path == "/acdefhjk"
+        body = ("<a href='#pando-device=%s'>Sign in</a>" % SEAT_DEVICE).encode() if ok else b""
+        self.send_response(200 if ok else 404)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         s = self.server
@@ -109,7 +120,6 @@ def browser(url):
 class SignIn(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.config = self.tmp.name + "/config"
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -117,7 +127,7 @@ class SignIn(unittest.TestCase):
     def run_helper(self, args, open_url=browser, limit=20):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = helper.main(args + ["--client-id", CLIENT, "--config", self.config], open_url=open_url, limit=limit)
+            code = helper.main(args + ["--client-id", CLIENT], open_url=open_url, limit=limit)
         self.assertNotIn(TOKEN, out.getvalue() + err.getvalue(), "the bearer is never printed")
         return code
 
@@ -133,9 +143,7 @@ class SignIn(unittest.TestCase):
             self.assertEqual(self.run_helper([target, "--server", server]), 0)
             self.assertEqual(seat.received, [b"result=pando1:acdefhjk:" + TOKEN.encode() + b"\r\n"])
             self.assertEqual(account.form["device_name"], "Smash Switch Connect")
-            first = account.form["device_id"]
-            self.assertEqual(self.run_helper([target, "--server", server]), 0)
-            self.assertEqual(account.form["device_id"], first, "one install id")
+            self.assertEqual(account.form["device_id"], SEAT_DEVICE, "the seat's own device id")
 
     def test_eden_folder_gets_the_import_through_a_staged_rename(self):
         sdmc = pathlib.Path(self.tmp.name, "sdmc")
@@ -144,6 +152,9 @@ class SignIn(unittest.TestCase):
         self.assertEqual(self.run_helper(["--eden", str(sdmc), "--server", "http://127.0.0.1:9"]), 1,
                          "no code file: nothing is waiting")
         (folder / "pando-sign-in-code").write_text("wxvtrpnm")
+        self.assertEqual(self.run_helper(["--eden", str(sdmc), "--server", "http://127.0.0.1:9"]), 1,
+                         "a code file without the seat's device id is not taken")
+        (folder / "pando-sign-in-code").write_text("wxvtrpnm " + SEAT_DEVICE + "\n")
         with self.fixture() as account:
             server = "http://127.0.0.1:%d" % account.server_address[1]
             self.assertEqual(self.run_helper(["--eden", str(sdmc), "--server", server]), 0)
@@ -169,6 +180,7 @@ class SignIn(unittest.TestCase):
         self.assertEqual(self.run_helper(["http://127.0.0.1:1/acdefhjk", "--server", "http://192.0.2.1"]), 1)
         self.assertEqual(self.run_helper(["http://127.0.0.1:1/abcdefgh", "--server", "http://127.0.0.1:9"]), 1)
         self.assertEqual(helper.check_server("https://pandoproject.net/"), "https://pandoproject.net")
+        self.assertEqual(helper.CLIENT_ID, "oe_q7Lm2Vx9Tc4R")
 
 
 if __name__ == "__main__":

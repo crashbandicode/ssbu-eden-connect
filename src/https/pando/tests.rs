@@ -4,8 +4,9 @@ use std::fs;
 
 const BEARER_A: &[u8] = b"fixture-bearer-aaaaaaaaaaaaaaaa";
 const BEARER_B: &[u8] = b"fixture-bearer-bbbbbbbbbbbbbbbb";
+const DEVICE: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
 
-fn value(bearer: &[u8]) -> Scratch { Session { origin: ORIGIN.as_bytes(), bearer }.encode().unwrap() }
+fn value(bearer: &[u8]) -> Scratch { Session { origin: ORIGIN.as_bytes(), device: &DEVICE, bearer }.encode().unwrap() }
 
 fn root(name: &str) -> std::path::PathBuf {
     let root = std::env::temp_dir().join(format!("ssc-pando-{name}-{}", std::process::id()));
@@ -14,20 +15,23 @@ fn root(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn a_session_value_holds_only_format_origin_and_bearer() {
+fn a_session_value_holds_only_format_origin_device_and_bearer() {
     let saved = value(BEARER_A);
-    assert_eq!(saved.bytes(), b"pando-session/1 pandoproject.net fixture-bearer-aaaaaaaaaaaaaaaa");
+    assert_eq!(saved.bytes(), b"pando-session/2 pandoproject.net 0123456789abcdef0123456789abcdef fixture-bearer-aaaaaaaaaaaaaaaa");
     let read = Session::parse(saved.bytes()).unwrap();
-    assert_eq!((read.origin, read.bearer), (ORIGIN.as_bytes(), BEARER_A));
+    assert_eq!((read.origin, read.device, read.bearer), (ORIGIN.as_bytes(), &DEVICE[..], BEARER_A));
     for bad in [
         &b""[..],
-        b"pando-session/1 pandoproject.net",
-        b"pando-session/2 pandoproject.net fixture-bearer-aaaaaaaaaaaaaaaa",
-        b"pando-session/1 pandoproject.net fixture-bearer-aaaaaaaaaaaaaaaa extra",
-        b"pando-session/1  fixture-bearer-aaaaaaaaaaaaaaaa",
-        b"pando-session/1 pando/project fixture-bearer-aaaaaaaaaaaaaaaa",
-        b"pando-session/1 pandoproject.net short",
-        b"pando-session/1 pandoproject.net fixture-bearer\x7faaaaaaaaaaaaaaa",
+        b"pando-session/2 pandoproject.net 0123456789abcdef0123456789abcdef",
+        b"pando-session/1 pandoproject.net fixture-bearer-aaaaaaaaaaaaaaaa",
+        b"pando-session/3 pandoproject.net 0123456789abcdef0123456789abcdef fixture-bearer-aaaaaaaaaaaaaaaa",
+        b"pando-session/2 pandoproject.net 0123456789abcdef0123456789abcdef fixture-bearer-aaaaaaaaaaaaaaaa extra",
+        b"pando-session/2  0123456789abcdef0123456789abcdef fixture-bearer-aaaaaaaaaaaaaaaa",
+        b"pando-session/2 pando/project 0123456789abcdef0123456789abcdef fixture-bearer-aaaaaaaaaaaaaaaa",
+        b"pando-session/2 pandoproject.net 0123456789ABCDEF0123456789abcdef fixture-bearer-aaaaaaaaaaaaaaaa",
+        b"pando-session/2 pandoproject.net 0123456789abcdef0123456789abcde fixture-bearer-aaaaaaaaaaaaaaaa",
+        b"pando-session/2 pandoproject.net 0123456789abcdef0123456789abcdef short",
+        b"pando-session/2 pandoproject.net 0123456789abcdef0123456789abcdef fixture-bearer\x7faaaaaaaaaaaaaaa",
         // An OpenSmash refresh token is not a Pando session.
         b"opensmash-refresh-token-value",
     ] {
@@ -35,7 +39,7 @@ fn a_session_value_holds_only_format_origin_and_bearer() {
         assert!(store::Pando::check(bad).is_err());
     }
     let long = vec![b'a'; 2049];
-    assert!(Session { origin: ORIGIN.as_bytes(), bearer: &long }.encode().is_err());
+    assert!(Session { origin: ORIGIN.as_bytes(), device: &DEVICE, bearer: &long }.encode().is_err());
 }
 
 #[test]
@@ -116,7 +120,7 @@ fn one_providers_record_never_opens_as_the_others() {
 fn an_import_is_taken_once_only_for_its_own_code_and_only_within_five_minutes() {
     use std::time::{Duration, Instant};
     let start = Instant::now();
-    let mut attempt = Import::new(*b"acdefhjk", start);
+    let mut attempt = Import::new(*b"acdefhjk", DEVICE, start);
     assert_eq!(attempt.deadline(), start + Duration::from_secs(300));
     for bad in [
         &b"pando1:acdefhjm:fixture-bearer-aaaaaaaaaaaaaaaa"[..], // another attempt's code
@@ -133,7 +137,7 @@ fn an_import_is_taken_once_only_for_its_own_code_and_only_within_five_minutes() 
     assert_eq!(Session::parse(saved.bytes()).unwrap().bearer, b"fixture:bearer:aaaaaaaaaaaaaaaa");
     assert_eq!(attempt.take(b"pando1:acdefhjk:fixture-bearer-aaaaaaaaaaaaaaaa", start).err().map(|e| e.kind()).unwrap(),
                io::ErrorKind::AlreadyExists, "single use");
-    let mut late = Import::new(*b"acdefhjk", start);
+    let mut late = Import::new(*b"acdefhjk", DEVICE, start);
     assert_eq!(late.take(b"pando1:acdefhjk:fixture-bearer-aaaaaaaaaaaaaaaa", start + IMPORT_LIMIT).err().map(|e| e.kind()).unwrap(),
                io::ErrorKind::TimedOut);
 }
@@ -144,8 +148,9 @@ fn the_emulator_handoff_takes_the_helpers_file_once_and_saves_the_session() {
     let dir = root("handoff");
     let store_root = dir.join("pando");
     fs::create_dir_all(&dir).unwrap();
-    let mut attempt = Import::new(*b"wxvtrpnm", std::time::Instant::now());
-    fs::write(dir.join(PANDO_CODE), attempt.code()).unwrap();
+    let mut attempt = Import::new(*b"wxvtrpnm", DEVICE, std::time::Instant::now());
+    // What the seat writes for the helper: the code and the seat's device id.
+    fs::write(dir.join(PANDO_CODE), [&attempt.code()[..], b" ", attempt.device(), b"\n"].concat()).unwrap();
     assert!(handoff::consume_named(&dir, PANDO_RETURN).unwrap().is_none());
     // What the helper writes: the import and a line end.
     fs::write(dir.join(PANDO_RETURN), b"pando1:wxvtrpnm:fixture-bearer-aaaaaaaaaaaaaaaa\n").unwrap();
@@ -159,6 +164,7 @@ fn the_emulator_handoff_takes_the_helpers_file_once_and_saves_the_session() {
     assert!(!dir.join(PANDO_CODE).exists());
     let reloaded = Store::<store::Pando>::default().load(&store_root).unwrap().unwrap();
     assert_eq!(Session::parse(reloaded.bytes()).unwrap().bearer, BEARER_A);
+    assert_eq!(Session::parse(reloaded.bytes()).unwrap().device, &DEVICE[..], "the device id is kept with the session");
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -168,11 +174,14 @@ fn reply(status: u16, body: &str) -> io::Result<Response> {
 
 #[test]
 fn account_requests_carry_only_the_bearer_to_the_sessions_origin() {
-    let session = Session { origin: ORIGIN.as_bytes(), bearer: BEARER_A };
+    let session = Session { origin: ORIGIN.as_bytes(), device: &DEVICE, bearer: BEARER_A };
     let me = me_request(&session).unwrap();
-    assert_eq!(me.bytes(), b"GET /api/me HTTP/1.1\r\nHost: pandoproject.net\r\nConnection: close\r\nAccept-Encoding: identity\r\nAuthorization: Bearer fixture-bearer-aaaaaaaaaaaaaaaa\r\n\r\n");
+    assert_eq!(std::str::from_utf8(me.bytes()).unwrap(), format!("GET /api/me HTTP/1.1\r\nHost: pandoproject.net\r\nConnection: close\r\nAccept-Encoding: identity\r\nAccept: application/json\r\nUser-Agent: SmashSwitchConnect/{}\r\nAuthorization: Bearer fixture-bearer-aaaaaaaaaaaaaaaa\r\n\r\n", env!("CARGO_PKG_VERSION")));
+    let status = std::str::from_utf8(online_status_request(&session).unwrap().bytes()).unwrap().to_owned();
+    assert!(status.starts_with("GET /api/online-status HTTP/1.1\r\n") && status.contains("\r\nAccept: application/json\r\nUser-Agent: SmashSwitchConnect/"));
     let proof = std::str::from_utf8(game_token_request(&session).unwrap().bytes()).unwrap().to_owned();
     assert!(proof.starts_with("POST /api/game-token HTTP/1.1\r\nHost: pandoproject.net\r\n"));
+    assert!(proof.contains("\r\nAccept: application/json\r\nUser-Agent: SmashSwitchConnect/"));
     assert!(proof.ends_with("\r\n\r\n{\"title_id\":\"01006a800016e000\"}"));
     assert!(!proof.contains("apikey"));
     assert_eq!(TITLE_ID.len(), 16);
@@ -181,15 +190,17 @@ fn account_requests_carry_only_the_bearer_to_the_sessions_origin() {
 
 #[test]
 fn account_answers_sign_out_only_on_400_or_401() {
-    assert_eq!(me_answer(&reply(200, r#"{"pid":77,"username":"fixture"}"#)), Answer::Ok(()));
-    assert_eq!(me_answer(&reply(200, r#"{"id":5}"#)), Answer::Ok(()));
-    assert_eq!(me_answer(&reply(200, r#"{"pid":0}"#)), Answer::Failed);
-    assert_eq!(me_answer(&reply(200, r#"{"username":"x"}"#)), Answer::Failed);
+    assert_eq!(me_answer(&reply(200, r#"{"account":{"pid":77,"username":"fixture","verified":true}}"#)), Answer::Ok(()));
+    // The account number is inside `account`, never a top-level one.
+    assert_eq!(me_answer(&reply(200, r#"{"pid":77}"#)), Answer::Failed);
+    assert_eq!(me_answer(&reply(200, r#"{"account":{"id":5}}"#)), Answer::Failed);
+    assert_eq!(me_answer(&reply(200, r#"{"account":{"pid":0}}"#)), Answer::Failed);
+    assert_eq!(me_answer(&reply(200, r#"{"account":{"username":"x"}}"#)), Answer::Failed);
     assert_eq!(me_answer(&reply(400, "{}")), Answer::SignedOut);
     assert_eq!(me_answer(&reply(401, "{}")), Answer::SignedOut);
     for status in [403, 429, 500, 503] { assert_eq!(me_answer(&reply(status, "{}")), Answer::Failed); }
     assert_eq!(me_answer(&Err(io::ErrorKind::TimedOut.into())), Answer::Failed);
-    let mut not_json = reply(200, r#"{"pid":77}"#).unwrap();
+    let mut not_json = reply(200, r#"{"account":{"pid":77}}"#).unwrap();
     not_json.json_content = false;
     assert_eq!(me_answer(&Ok(not_json)), Answer::Failed);
 
@@ -216,4 +227,36 @@ fn a_proof_is_renewed_a_minute_early_never_sooner_than_30_s_or_after_it_expires(
     assert_eq!(snapshot.usable(3, 900), None, "expiry fails closed");
     assert_eq!(snapshot.usable(4, 10), None, "another provider generation");
     assert!(!snapshot.due(839) && snapshot.due(840));
+}
+
+#[test]
+fn online_status_gives_a_class_never_the_services_text() {
+    assert_eq!(online_status_answer(&reply(200, r#"{"allow":true,"reason":null,"message":null,"email_verified":true}"#)), Answer::Ok(None));
+    assert_eq!(online_status_answer(&reply(200, r#"{"allow":false,"reason":"email_unverified","message":"Verify your email","email_verified":false}"#)),
+               Answer::Ok(Some(Barred::EmailUnverified)));
+    assert_eq!(online_status_answer(&reply(200, r#"{"allow":false,"reason":"maintenance","message":"x","email_verified":true}"#)),
+               Answer::Ok(Some(Barred::Other)));
+    assert_eq!(online_status_answer(&reply(200, r#"{"allow":false,"reason":null,"message":"x","email_verified":false}"#)),
+               Answer::Ok(Some(Barred::EmailUnverified)));
+    assert_eq!(online_status_answer(&reply(403, r#"{"error":"account_disabled","message":"Your account is disabled"}"#)),
+               Answer::Ok(Some(Barred::Disabled)));
+    assert_eq!(online_status_answer(&reply(403, "")), Answer::Ok(Some(Barred::Other)));
+    assert_eq!(online_status_answer(&reply(401, "{}")), Answer::SignedOut);
+    for bad in [reply(200, r#"{"allow":"yes"}"#), reply(200, "{}"), reply(500, "{}"), Err(io::ErrorKind::TimedOut.into())] {
+        assert_eq!(online_status_answer(&bad), Answer::Failed);
+    }
+    for class in [Barred::Disabled, Barred::EmailUnverified, Barred::Other] {
+        assert!(!class.word().contains("refus") && class.word().len() < 12);
+    }
+}
+
+#[test]
+fn a_device_id_is_32_lowercase_hex() {
+    let made = new_device_id(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0, 0xff, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
+    assert_eq!(&made, b"0123456789abcdef00ff102030405060");
+    assert!(device_id(&made));
+    for bad in [&b""[..], b"0123456789ABCDEF00ff102030405060", b"0123456789abcdef00ff10203040506", b"0123456789abcdef00ff10203040506g"] {
+        assert!(!device_id(bad));
+    }
+    assert!(USER_AGENT.starts_with("SmashSwitchConnect/") && USER_AGENT.len() > 19);
 }
