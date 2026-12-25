@@ -263,15 +263,20 @@ impl Provider {
         Ok(())
     }
 
-    /// A Pando visit's entry publication: its routes, then its envelope. A failure unwinds
-    /// whatever of this visit was published (routes, envelope, fixture) and is not retried;
-    /// another visit's publication is left alone. Editor thread only.
+    /// The editor publishes routes, then the envelope, once. On failure, close account
+    /// admission before withdrawing this visit's publication, just as on normal retirement.
     pub(super) fn publish_pando_visit(&self, bound: BoundService, routes: crate::relay::quickplay::pando::RouteSet,
                                       fresh: &crate::https::pando::live::Fresh, expires_at: u64,
+                                      attempt: &crate::relay::quickplay::pando::visit::AttemptCell,
                                       current: impl Fn() -> bool) -> io::Result<()> {
-        let result = self.publish_pando_routes(bound, routes.auth, routes.nat, &current).and_then(|()|
-            self.publish_pando(bound, fresh.account, fresh.country, fresh.envelope.bytes(), expires_at, &current));
-        if result.is_err() { self.withdraw(Owner::Service(bound)); }
+        if bound.service != ServiceId::Pando { return Err(io::ErrorKind::InvalidInput.into()); }
+        let key = u64::from(bound.generation.get());
+        let live = || attempt.is(key) && current();
+        let result = self.publish_pando_routes(bound, routes.auth, routes.nat, live).and_then(|()|
+            self.publish_pando(bound, fresh.account, fresh.country, fresh.envelope.bytes(), expires_at, live));
+        if result.is_err() {
+            crate::relay::quickplay::pando::visit::retire(attempt, key, || self.withdraw(Owner::Service(bound)));
+        }
         result
     }
 
@@ -1069,7 +1074,7 @@ mod tests {
 
     #[test]
     fn a_pando_visit_publication_unwinds_on_error_and_is_tried_once() {
-        use crate::relay::quickplay::pando::RouteSet;
+        use crate::relay::quickplay::pando::{visit::{AttemptCell, retire}, RouteSet};
         use std::{cell::Cell, net::Ipv4Addr};
         const ROUTES: RouteSet = RouteSet { auth: Ipv4Addr::new(203, 0, 113, 10),
                                             nat: [Ipv4Addr::new(203, 0, 113, 11), Ipv4Addr::UNSPECIFIED] };
@@ -1079,30 +1084,43 @@ mod tests {
         // The envelope step fails after the routes were published: the routes are unwound,
         // each step's check ran once, and nothing was tried again.
         let provider = Provider::new();
+        let attempt = AttemptCell::new();
+        assert!(attempt.begin(5));
         let checks = Cell::new(0);
         let current = || { checks.set(checks.get() + 1); checks.get() == 1 };
-        assert_eq!(provider.publish_pando_visit(pando(5), ROUTES, &fresh, 100, current).unwrap_err().kind(),
+        assert_eq!(provider.publish_pando_visit(pando(5), ROUTES, &fresh, 100, &attempt, current).unwrap_err().kind(),
                    io::ErrorKind::Interrupted);
         assert_eq!(checks.get(), 2);
+        assert!(!attempt.is(5), "failure ends account admission before returning to the editor");
         assert!(!provider.routes.owner_is(pando(5).key()));
         assert!(provider.pando_login(live(pando(5)), 10).is_none());
         // Another visit's fixture refuses the envelope: only this visit's routes are unwound.
+        assert!(attempt.begin(5));
         provider.publish_pando(pando(4), 2, *b"CA", b"other", 100, || true).unwrap();
-        assert_eq!(provider.publish_pando_visit(pando(5), ROUTES, &fresh, 100, || true).unwrap_err().kind(),
+        assert_eq!(provider.publish_pando_visit(pando(5), ROUTES, &fresh, 100, &attempt, || true).unwrap_err().kind(),
                    io::ErrorKind::AlreadyExists);
+        assert!(!attempt.is(5), "failure ends account admission before returning to the editor");
         assert!(!provider.routes.owner_is(pando(5).key()));
         assert!(provider.pando_login(live(pando(4)), 10).is_some(), "the other visit stays");
         provider.withdraw(Owner::Service(pando(4)));
-        // The routes step fails: nothing is published.
-        assert_eq!(provider.publish_pando_visit(visit_bound(5), ROUTES, &fresh, 100, || true).unwrap_err().kind(),
+        // A mistaken non-Pando call must not withdraw that service's own fixture.
+        assert!(attempt.begin(6));
+        provider.publish(visit(5), Some(*b"CA\0\0"), |_, _, _| Ok(())).unwrap();
+        assert_eq!(provider.publish_pando_visit(visit_bound(5), ROUTES, &fresh, 100, &attempt, || true).unwrap_err().kind(),
                    io::ErrorKind::InvalidInput);
+        assert_eq!(provider.utility_country(visit(5)), Route::Fixture(*b"CA\0\0"));
+        provider.withdraw(visit(5));
         // Both steps: the routes and the envelope of this visit, with the country.
-        provider.publish_pando_visit(pando(6), ROUTES, &fresh, 100, || true).unwrap();
+        provider.publish_pando_visit(pando(6), ROUTES, &fresh, 100, &attempt, || true).unwrap();
+        // A stale publisher cannot close the next attempt or clear its publication.
+        assert_eq!(provider.publish_pando_visit(pando(5), ROUTES, &fresh, 100, &attempt, || true).unwrap_err().kind(),
+                   io::ErrorKind::Interrupted);
+        assert!(attempt.is(6));
         let key = pando(6).key();
         assert_eq!((provider.routes.auth(key), provider.routes.nat(key, 0)), (Some(ROUTES.auth), Some(ROUTES.nat[0])));
         assert_eq!(provider.pando_login(live(pando(6)), 10).unwrap().credentials(10), Some((1, &b"env\0"[..])));
         assert_eq!(provider.utility_country(Owner::Service(pando(6))), Route::Fixture(*b"US\0\0"));
-        provider.withdraw(Owner::Service(pando(6)));
+        retire(&attempt, 6, || provider.withdraw(Owner::Service(pando(6))));
         assert!(!provider.routes.owner_is(key) && provider.pando_login(live(pando(6)), 10).is_none());
     }
 

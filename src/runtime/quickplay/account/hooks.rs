@@ -520,6 +520,7 @@ pub(in crate::runtime::quickplay) fn publish_pando_visit(
     let (renew_at, expires_at) = fresh.deadlines_at(super::now_seconds())?;
     super::super::retail_udp::prepare_fixed(bound)?;
     let result = PROVIDER.publish_pando_visit(bound, routes, fresh, expires_at,
+        &super::super::PANDO_ATTEMPT,
         || super::super::preparing_service(u64::from(bound.generation.get())) == Some(bound));
     if result.is_err() { super::super::retail_udp::retire_fixed(bound); }
     result.map(|()| (renew_at, expires_at))
