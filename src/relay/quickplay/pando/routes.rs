@@ -12,9 +12,18 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::{AcqRel, Acquire, Release}};
 
 use super::StationClass;
+use crate::relay::quickplay::eden_nso::Conversion;
 
 /// The auth host's port; the table stores only its address.
 pub const AUTH_PORT: u16 = 443;
+
+/// Most peer literals one visit admits. A full table refuses; it never evicts.
+pub const MAX_PEERS: usize = 16;
+
+/// A peer slot: its address and the generation it was admitted in. 0 is a free slot.
+const fn peer_word(ip: Ipv4Addr, generation: u16) -> u64 {
+    ((ip.to_bits() as u64) << 32) | generation as u64
+}
 
 /// The Secure station the auth stream handed over, within one station generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +66,7 @@ pub struct PandoRoutes {
     nat: [AtomicU32; 2],
     secure: AtomicU64,
     class: AtomicU8,
+    peers: [AtomicU64; MAX_PEERS],
 }
 
 impl PandoRoutes {
@@ -67,6 +77,7 @@ impl PandoRoutes {
             nat: [AtomicU32::new(0), AtomicU32::new(0)],
             secure: AtomicU64::new(0),
             class: AtomicU8::new(0),
+            peers: [const { AtomicU64::new(0) }; MAX_PEERS],
         }
     }
 
@@ -105,6 +116,62 @@ impl PandoRoutes {
         for slot in &self.nat { slot.store(0, Release); }
         self.secure.store(0, Release);
         self.class.store(0, Release);
+        for slot in &self.peers { slot.store(0, Release); }
+    }
+
+    /// The `station_ip` hook, after the handoff: admits a peer literal of the current
+    /// generation into the first free slot. False when `owner` does not hold the table, before
+    /// the Secure station is known, for another generation, a non-unicast address, or when the
+    /// table is full.
+    pub fn admit_peer(&self, owner: u64, ip: Ipv4Addr, generation: u32) -> bool {
+        if StationClass::of(ip) == StationClass::Unusable { return false; }
+        let Some(secure) = self.secure(owner) else { return false };
+        if secure.generation != generation as u16 { return false; }
+        let word = peer_word(ip, secure.generation);
+        if self.peers.iter().any(|slot| slot.load(Acquire) == word) { return true; }
+        let Some(slot) = self.peers.iter().find(|slot| slot.compare_exchange(0, word, AcqRel, Acquire).is_ok()) else {
+            return false;
+        };
+        if self.secure(owner).is_none_or(|now| now.generation != secure.generation) {
+            // Cleared, replaced or moved to a new generation meanwhile: take the slot back.
+            let _ = slot.compare_exchange(word, 0, AcqRel, Acquire);
+            return false;
+        }
+        true
+    }
+
+    /// A datagram to or from `ip:port` belongs to this visit: a NAT address on any non-zero
+    /// port, or a peer admitted in the current generation.
+    pub fn admits_datagram(&self, owner: u64, ip: Ipv4Addr, port: u16) -> bool {
+        if port == 0 || ip.is_unspecified() { return false; }
+        self.read(owner, || {
+            let bits = ip.to_bits();
+            if self.nat.iter().any(|slot| slot.load(Acquire) == bits) { return Some(()); }
+            let secure = Secure::from_word(self.secure.load(Acquire))?;
+            let word = peer_word(ip, secure.generation);
+            self.peers.iter().any(|slot| slot.load(Acquire) == word).then_some(())
+        }).is_some()
+    }
+
+    /// The station literal hook: the auth, NAT and Secure addresses route; after the handoff,
+    /// any other unicast literal routes once admitted as a peer. Everything else is refused.
+    pub fn convert(&self, owner: u64, literal: Ipv4Addr) -> Conversion {
+        if literal.is_unspecified() { return Conversion::Refused; }
+        let bits = literal.to_bits();
+        let known = self.read(owner, || {
+            let secure = Secure::from_word(self.secure.load(Acquire));
+            let route = self.auth.load(Acquire) == bits
+                || self.nat.iter().any(|slot| slot.load(Acquire) == bits)
+                || secure.is_some_and(|s| s.ip == literal);
+            Some((route, secure))
+        });
+        match known {
+            Some((true, _)) => Conversion::Route(literal),
+            Some((false, Some(secure))) if self.admit_peer(owner, literal, u32::from(secure.generation)) => {
+                Conversion::Route(literal)
+            }
+            _ => Conversion::Refused,
+        }
     }
 
     /// The `secure_station` hook: records the Secure station once per generation, with its
@@ -254,5 +321,87 @@ mod tests {
         assert!(routes.publish(OWNER, AUTH, [NAT1, Ipv4Addr::UNSPECIFIED]));
         assert_eq!(routes.nat(OWNER, 0), Some(NAT1));
         assert_eq!(routes.nat(OWNER, 1), None);
+    }
+
+    fn peer(i: u8) -> Ipv4Addr { Ipv4Addr::new(198, 51, 100, i) }
+
+    #[test]
+    fn peer_refused_before_secure() {
+        let routes = published();
+        assert!(!routes.admit_peer(OWNER, peer(1), 3));
+        assert!(!routes.admits_datagram(OWNER, peer(1), 7000));
+        assert!(routes.record_secure(OWNER, SECURE, 4433, 3));
+        assert!(!routes.admit_peer(OWNER, peer(1), 4), "another generation");
+        assert!(!routes.admit_peer(OWNER + 1, peer(1), 3), "another owner");
+        assert!(!routes.admit_peer(OWNER, Ipv4Addr::BROADCAST, 3));
+        assert!(routes.admit_peer(OWNER, peer(1), 3));
+        assert!(routes.admit_peer(OWNER, peer(1), 3), "a repeat is the same slot");
+    }
+
+    #[test]
+    fn peer_table_full_refuses_17th() {
+        let routes = published();
+        assert!(routes.record_secure(OWNER, SECURE, 4433, 1));
+        for i in 1..=MAX_PEERS as u8 { assert!(routes.admit_peer(OWNER, peer(i), 1), "{i}"); }
+        assert!(!routes.admit_peer(OWNER, peer(17), 1));
+        assert_eq!(routes.convert(OWNER, peer(17)), Conversion::Refused);
+        // Nobody was evicted; an admitted peer still matches.
+        for i in 1..=MAX_PEERS as u8 { assert!(routes.admits_datagram(OWNER, peer(i), 7000), "{i}"); }
+        assert_eq!(routes.convert(OWNER, peer(1)), Conversion::Route(peer(1)));
+    }
+
+    #[test]
+    fn datagram_nat_any_port_peer_only_current_generation() {
+        let routes = published();
+        for port in [1, 10025, 10125, u16::MAX] {
+            assert!(routes.admits_datagram(OWNER, NAT1, port) && routes.admits_datagram(OWNER, NAT2, port));
+        }
+        assert!(!routes.admits_datagram(OWNER, NAT1, 0));
+        assert!(!routes.admits_datagram(OWNER + 1, NAT1, 10025));
+        assert!(routes.record_secure(OWNER, SECURE, 4433, 5));
+        assert!(routes.admit_peer(OWNER, peer(1), 5));
+        assert!(routes.admits_datagram(OWNER, peer(1), 7000));
+        assert!(!routes.admits_datagram(OWNER, peer(2), 7000), "never admitted");
+        assert!(!routes.admits_datagram(OWNER, AUTH, 7000) && !routes.admits_datagram(OWNER, SECURE, 4433));
+        // A new generation: the old peer no longer matches until admitted again.
+        assert!(routes.record_secure(OWNER, SECURE, 4433, 6));
+        assert!(!routes.admits_datagram(OWNER, peer(1), 7000));
+        assert!(routes.admit_peer(OWNER, peer(1), 6));
+        assert!(routes.admits_datagram(OWNER, peer(1), 7000));
+    }
+
+    #[test]
+    fn convert_refuses_unknown_before_handoff() {
+        let routes = PandoRoutes::new();
+        assert_eq!(routes.convert(OWNER, AUTH), Conversion::Refused, "no visit");
+        assert!(routes.publish(OWNER, AUTH, [NAT1, Ipv4Addr::UNSPECIFIED]));
+        assert_eq!(routes.convert(OWNER, AUTH), Conversion::Route(AUTH));
+        assert_eq!(routes.convert(OWNER, NAT1), Conversion::Route(NAT1));
+        assert_eq!(routes.convert(OWNER + 1, AUTH), Conversion::Refused);
+        for literal in [peer(1), SECURE, Ipv4Addr::UNSPECIFIED] {
+            assert_eq!(routes.convert(OWNER, literal), Conversion::Refused, "{literal}");
+        }
+        assert!(!routes.admits_datagram(OWNER, peer(1), 7000), "convert admitted nothing");
+        assert!(routes.record_secure(OWNER, SECURE, 4433, 2));
+        assert_eq!(routes.convert(OWNER, SECURE), Conversion::Route(SECURE));
+        assert_eq!(routes.convert(OWNER, peer(1)), Conversion::Route(peer(1)));
+        assert!(routes.admits_datagram(OWNER, peer(1), 7000));
+        assert_eq!(routes.convert(OWNER, Ipv4Addr::BROADCAST), Conversion::Refused);
+        assert_eq!(routes.convert(OWNER, Ipv4Addr::UNSPECIFIED), Conversion::Refused);
+    }
+
+    #[test]
+    fn clear_drops_peers() {
+        let routes = published();
+        assert!(routes.record_secure(OWNER, SECURE, 4433, 1));
+        assert!(routes.admit_peer(OWNER, peer(1), 1));
+        assert!(routes.clear(OWNER));
+        assert!(!routes.admits_datagram(OWNER, peer(1), 7000));
+        assert_eq!(routes.convert(OWNER, peer(1)), Conversion::Refused);
+        // The same generation in the next visit does not inherit the peer.
+        assert!(routes.publish(OWNER + 1, AUTH, [NAT1, NAT2]));
+        assert!(routes.record_secure(OWNER + 1, SECURE, 4433, 1));
+        assert!(!routes.admits_datagram(OWNER + 1, peer(1), 7000));
+        for i in 1..=MAX_PEERS as u8 { assert!(routes.admit_peer(OWNER + 1, peer(i), 1), "{i}: a free slot"); }
     }
 }
