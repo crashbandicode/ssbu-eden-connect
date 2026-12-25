@@ -480,12 +480,17 @@ mod tests {
         // Live login before the read; after the record; a late loss revokes what was recorded.
         let before = body.find("if pando_login() != Some(bound) { Err(StreamNote::SecureOwner) }").unwrap();
         assert!(before < body.find("station_cache(station)").unwrap());
+        let filled = body.find("if pando::filled_cache(cache).is_some()").unwrap();
+        let fallback = body.find("station_text(station)").unwrap();
+        assert!(filled < fallback && body[filled..fallback].contains("None } else {"));
+        assert!(body[fallback..].find("pando_login() != Some(bound)").unwrap()
+            < body[fallback..].find("account::pando_record_secure(").unwrap());
         let record = body.find("account::pando_record_secure(bound, ip, port)").unwrap();
         let after = body.find("recorded.is_some() && pando_login() == Some(bound) => form").unwrap();
         assert!(record < after);
         assert!(body[after..].contains("account::pando_record_secure(bound, Ipv4Addr::UNSPECIFIED, 0)"));
         // Either form goes through the one pure classifier; every outcome is counted once.
-        assert!(body.contains("crate::relay::quickplay::pando::secure_endpoint(cache, text)"));
+        assert!(body.contains("pando::secure_endpoint(cache, text)"));
         assert_eq!(body.matches("pando_station_note(").count(), 1);
         // The text read is bounded and in place: no lock, allocation, lookup or log text.
         for banned in ["lock(", "Vec", "String", "format!", "Box", "resolve", "event(", "CStr::from_ptr", "with_companion"] {

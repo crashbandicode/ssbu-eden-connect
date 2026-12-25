@@ -71,7 +71,8 @@ pub(super) fn pando_selected() -> Option<BoundService> {
 /// The login hooks must stand down as soon as retirement starts.
 pub(super) fn pando_login() -> Option<BoundService> {
     let bound = pando_selected()?;
-    super::super::PANDO_ATTEMPT.is(u64::from(bound.generation.get())).then_some(bound)
+    (super::super::PANDO_ATTEMPT.is(u64::from(bound.generation.get()))
+        && account::pando_login_live(bound)).then_some(bound)
 }
 
 /// The longest StationURL text the Pando Secure arm reads; a longer one is not parsed.
@@ -107,9 +108,13 @@ unsafe fn pando_secure_station(ctx: &InlineCtx, bound: BoundService) {
     let found = if pando_login() != Some(bound) { Err(StreamNote::SecureOwner) }
         else if station.is_null() { Err(StreamNote::SecureMissing) }
         else {
-            let (cache, text) = unsafe { (station_cache(station), station_text(station)) };
-            crate::relay::quickplay::pando::secure_endpoint(cache, text)
+            use crate::relay::quickplay::pando;
+            let cache = unsafe { station_cache(station) };
+            let text = if pando::filled_cache(cache).is_some() { None } else { unsafe { station_text(station) } };
+            pando::secure_endpoint(cache, text)
         };
+    // The text scan may have straddled expiry or retirement. Reject before publication.
+    let found = if pando_login() != Some(bound) { Err(StreamNote::SecureOwner) } else { found };
     // A failed handoff is a handoff too: it revokes the old Secure endpoint and its peer
     // admissions without touching auth or NAT.
     let (ip, port) = found.map_or((Ipv4Addr::UNSPECIFIED, 0), |(address, _)| (*address.ip(), address.port()));

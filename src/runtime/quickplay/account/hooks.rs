@@ -503,6 +503,14 @@ pub(in crate::runtime::quickplay) fn revoke_pando_login(bound: crate::relay::qui
     PROVIDER.revoke_pando_login(bound);
 }
 
+/// The attempt can outlive an expired or withdrawn login. Check the current
+/// publication without reading credentials or taking the fixture mutex.
+pub(in crate::runtime::quickplay) fn pando_login_live(
+    bound: crate::relay::quickplay::service::BoundService,
+) -> bool {
+    PROVIDER.pando_login(Scope::Internal(Owner::Service(bound)), super::now_seconds()).is_some()
+}
+
 /// The live Pando visit's Secure station, once its auth stream handed it over. Lock-free.
 pub(in crate::runtime::quickplay) fn pando_secure(
     bound: crate::relay::quickplay::service::BoundService,

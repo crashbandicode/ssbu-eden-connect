@@ -134,6 +134,12 @@ pub fn global_unicast(ip: Ipv4Addr) -> bool {
             | [198, 18..=19, ..] | [240..=255, ..])
 }
 
+/// A complete numeric cache is authoritative even if its address subsequently fails validation.
+/// Only an incomplete cache requires touching the native text pointer.
+pub fn filled_cache(cache: Option<(Ipv4Addr, u16)>) -> Option<(Ipv4Addr, u16)> {
+    cache.filter(|(ip, port)| !ip.is_unspecified() && *port != 0)
+}
+
 /// The Secure station at the game's Secure setup site (Main+0x23ef04, P2 C17), in whichever
 /// form the StationURL holds it there: its numeric cache (`cache`, address and port, used only
 /// when both are set), else its text (`text`, as the Auth role reads it at +0x60). Only a
@@ -149,7 +155,7 @@ pub fn secure_endpoint(
         if !global_unicast(ip) { return Err(N::SecureUnusable); }
         Ok((std::net::SocketAddrV4::new(ip, port), form))
     };
-    if let Some((ip, port)) = cache.filter(|(ip, port)| !ip.is_unspecified() && *port != 0) {
+    if let Some((ip, port)) = filled_cache(cache) {
         return checked(ip, port, N::SecureCache);
     }
     match text {
@@ -160,6 +166,17 @@ pub fn secure_endpoint(
         None if cache.is_some_and(|(ip, _)| !ip.is_unspecified()) => Err(N::SecurePortZero),
         None => Err(N::SecureMissing),
     }
+}
+
+// This class is a diagnostic only. An invalid dotted number must never
+// suggest that adding a DNS lookup would fix the handoff.
+fn station_name(address: &[u8]) -> bool {
+    let name = address.strip_suffix(b".").unwrap_or(address);
+    name.len() <= 253 && name.iter().any(u8::is_ascii_alphabetic)
+        && name.split(|&b| b == b'.').all(|label| {
+            (1..=63).contains(&label.len()) && !label.starts_with(b"-") && !label.ends_with(b"-")
+                && label.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        })
 }
 
 /// A StationURL text, `prudp:/` or `prudps:/` and then `;`-separated `key=value` fields in any
@@ -176,19 +193,17 @@ fn station_text(text: &[u8]) -> Result<(Ipv4Addr, u16), visit::StreamNote> {
         if slot.replace(&field[at + 1..]).is_some() { return Err(N::SecureMalformed); }
     }
     let address = address.filter(|address| !address.is_empty()).ok_or(N::SecureMissing)?;
-    let ip = match std::str::from_utf8(address).ok().and_then(|address| address.parse::<Ipv4Addr>().ok()) {
-        Some(ip) => ip,
-        None if address.iter().all(|&byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.') => {
-            return Err(N::SecureName);
-        }
-        None => return Err(N::SecureMalformed),
-    };
     let port = match port {
         None => 0,
         Some(port) if (1..=5).contains(&port.len()) && port.iter().all(u8::is_ascii_digit) => {
             std::str::from_utf8(port).ok().and_then(|port| port.parse::<u16>().ok()).ok_or(N::SecureMalformed)?
         }
         Some(_) => return Err(N::SecureMalformed),
+    };
+    let ip = match std::str::from_utf8(address).ok().and_then(|address| address.parse::<Ipv4Addr>().ok()) {
+        Some(ip) => ip,
+        None if station_name(address) => return Err(N::SecureName),
+        None => return Err(N::SecureMalformed),
     };
     Ok((ip, port))
 }
@@ -367,6 +382,7 @@ mod tests {
         let rechecked = arm.find("pando_login() != Some(bound)").unwrap();
         assert!(captured < mapped && mapped < rechecked && rechecked < arm.find("copy_nonoverlapping(").unwrap());
         assert!(names.contains("PANDO_ATTEMPT.is(u64::from(bound.generation.get()))"));
+        assert!(names.contains("account::pando_login_live(bound)"));
         assert!(include_str!("../../runtime/quickplay/retail_tcp.rs").contains("fixed_names::pando_login().is_some()"));
         let entry = include_str!("../../runtime/quickplay/pando_visit.rs");
         assert!(entry.find("STREAM_NOTES.snapshot()").unwrap() < entry.find("switch::publish_ready(").unwrap());
@@ -629,7 +645,12 @@ mod tests {
             (b"prudps:/port=60001", N::SecureMissing),
             (b"prudps:/address=;port=60001", N::SecureMissing),
             (b"prudps:/address=secure.example;port=60001", N::SecureName), // never looked up
-            (b"prudps:/address=203.0.114.07;port=60001", N::SecureName),
+            (b"prudps:/address=203.0.114.07;port=60001", N::SecureMalformed),
+            (b"prudps:/address=999.0.0.1;port=60001", N::SecureMalformed),
+            (b"prudps:/address=bad..name;port=60001", N::SecureMalformed),
+            (b"prudps:/address=-bad.example;port=1", N::SecureMalformed),
+            (b"prudps:/address=secure.example;port=65536", N::SecureMalformed),
+            (b"prudps:/address=secure.example.;port=443", N::SecureName),
             (b"prudps:/address=203.0.114.7", N::SecurePortZero),
             (b"prudps:/address=203.0.114.7;port=0", N::SecurePortZero),
         ] {
