@@ -16,9 +16,14 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Shortest time between the starts of two passes woken by an event: at most 2,000 such
-/// passes a second, whatever the game sends or the network delivers. A burst that is still
-/// arriving after the first wake is served by the next pass, at most this much later.
+/// passes a second, whatever the game sends or the network delivers.
 pub const FLOOR: Duration = Duration::from_micros(500);
+
+/// A timer pass can fall between two event passes. It neither consumes an
+/// event slot nor makes the next one available early.
+pub fn event_floor(previous: Option<Instant>, full: bool, start: Instant) -> Option<Instant> {
+    if full { previous.filter(|until| *until > start) } else { Some(start + FLOOR) }
+}
 
 /// The worker's sleep after a pass, as before this module: 1 ms when the pass stopped reading
 /// the room socket with datagrams still queued, else the forwarding period.
@@ -102,13 +107,13 @@ impl<S: Signal> Wake<S> {
             // Armed before the check: a sender either sees the flag and signals, or its
             // datagram is already visible here.
             self.armed.store(true, SeqCst);
-            if self.woken() {
-                self.armed.store(false, SeqCst);
-                return Woken::Event;
-            }
-            self.signal.wait(deadline - now);
+            if !self.woken() { self.signal.wait(deadline - now); }
             self.armed.store(false, SeqCst);
-            if self.woken() { return Woken::Event; }
+            // A lost signal leaves pending work at the timeout. The due full
+            // pass also serves it, without slipping a light pass in first.
+            if self.woken() {
+                return if Instant::now() >= deadline { Woken::Timeout } else { Woken::Event };
+            }
         }
     }
 }
@@ -393,7 +398,8 @@ mod tests {
         assert!(wake.signal.wake.set(Arc::downgrade(&wake)).is_ok());
         let start = Instant::now();
         let timeout = Duration::from_millis(50);
-        assert_eq!(wake.wait(start + timeout, None), Woken::Event);
+        assert_eq!(wake.wait(start + timeout, None), Woken::Timeout, "the full pass is due");
+        assert!(wake.woken(), "the full pass still has the pending work");
         let took = start.elapsed();
         assert!(took >= timeout && took < timeout + Duration::from_secs(1), "{took:?}");
         assert_eq!(wake.signal.lost.load(SeqCst), 1);
@@ -435,6 +441,18 @@ mod tests {
         let start = Instant::now();
         assert_eq!(wake.wait(start + Duration::from_secs(5), Some(start + FLOOR)), Woken::Event);
         assert!(start.elapsed() >= FLOOR);
+    }
+
+    #[test]
+    fn a_full_pass_between_events_keeps_the_floor() {
+        let event = Instant::now();
+        let floor = event_floor(None, false, event);
+        let timer = event + Duration::from_micros(100);
+        let through_timer = event_floor(floor, true, timer);
+        assert_eq!(through_timer, Some(event + FLOOR));
+        assert_eq!(event_floor(through_timer, true, timer + Duration::from_micros(50)), floor);
+        assert_eq!(event_floor(through_timer, true, event + FLOOR), None);
+        assert_eq!(event_floor(floor, false, event + FLOOR), Some(event + FLOOR + FLOOR));
     }
 
     #[test]

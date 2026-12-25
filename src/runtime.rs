@@ -1149,9 +1149,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
     // keeps its period. Any `continue` makes the next pass a full one.
     let mut light_next = false;
     let mut next_full = Instant::now();
+    let mut not_before = None;
     loop {
-        let full = !std::mem::take(&mut light_next);
-        let pass_start = Instant::now();
+        let full = !std::mem::take(&mut light_next) || !local_scene::active();
+        not_before = crate::wake::event_floor(not_before, full, Instant::now());
         wake.begin();
         if full {
         mode_provider.service();
@@ -1344,7 +1345,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 if taken == 32 { wake.more(); }
             }
             let (peak,reliable_refusals)=c.backlog();
-            if Instant::now()>=report_at || failure.is_some(){
+            if (full && Instant::now()>=report_at) || failure.is_some(){
                 report_at=Instant::now()+Duration::from_secs(10);
                 let (allocations,heap_peak)=heap::reading();
                 if let Session::Host(server,_) = c {
@@ -1506,7 +1507,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
         let period = Duration::from_millis(crate::wake::period_ms(behind, session.is_some() || attempt.is_some(), editor.forwarding()));
         let now = Instant::now();
         if full { next_full = now + period; } else if behind { next_full = next_full.min(now + period); }
-        light_next = wake.wait(next_full, (!full).then(|| pass_start + crate::wake::FLOOR)) == crate::wake::Woken::Event;
+        light_next = wake.wait(next_full, not_before) == crate::wake::Woken::Event;
     }
 }
 
