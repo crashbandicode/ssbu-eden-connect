@@ -183,6 +183,7 @@ impl Kept {
 }
 
 /// The one the room worker keeps.
+#[cfg_attr(not(target_os = "switch"), allow(dead_code))]
 pub static KEPT: Kept = Kept(AtomicU64::new(0));
 
 /// The creator's hold of the control. The game's frame samples the pad while the native
