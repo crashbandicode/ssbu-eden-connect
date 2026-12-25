@@ -91,15 +91,19 @@ Only the renewable OpenSmash credential is saved. Sign out removes it. If the co
 
 <details><summary>Room addresses (known limitation)</summary>
 
-Each player in a room by code gets a virtual address from the room's own block of 254. Pair, control and roster traffic is tied to the player itself, so it never reaches someone else. Game packets that travel through the room are addressed by address only. A player that leaves gives its address back, but the room hands that address out again only when its rolling pool has gone all the way round to it: in a room of four, that is after at least 250 further joins. Once an address is reused, a packet from the old holder that arrives very late could reach the new one. For private rooms this is an accepted bound (Ruling 768); it will be revisited if persistent public rooms are added.
+SSC normally assigns virtual addresses from a pool of 254. Each player's direct connection, room controls and place on the roster are tied to that player. The host forwards some game packets by destination address alone. If the room gives that address to another player, a late packet for the previous player can reach the new one.
+
+For example, in a four-player room where the host and two guests stay and the fourth place keeps changing, the normal rotation gives out 250 other addresses before it uses the same one again. That count starts when the address is assigned. The pool can already be close to that address when its player leaves. A new host starts its own rotation. We accept this limit for private rooms and will revisit it before supporting persistent public rooms.
 
 </details>
 
 <details><summary>Who a room trusts (private rooms)</summary>
 
-A room by code is a private room: the people in it shared the code. When its creator hands it over and the players who last confirmed the room can no longer all be reached, the creator may still hand it over with a majority of the players who stay. That gives less protection against a creator that has been tampered with: such a creator could misstate who is in the room or hand it to two players at once. This is a deliberate choice for private rooms (Ruling 746); a future ranked or public mode would keep the stricter rule. In this build rooms by code are created as private rooms, but the hand-over still uses only the stricter rule.
+In this build, a planned handover still needs a majority of the players who last confirmed the room. Rooms created by code now carry a separate policy for private rooms. Once the exception is enabled, a live host that chooses to hand over can use a majority of the players staying in the room only if the previous majority is unavailable. This does not let players replace a host that crashed.
 
-The guarantee that a room never ends up with two hosts that let players in assumes that every player runs an unmodified build: one copy of each room host and of each signing key, no console restored to an earlier saved state, and the room's clocks and deadlines respected. Lost, delayed, repeated or replayed network messages are covered; a dishonest player is not. Nobody outside the room gets a vote.
+The exception puts more trust in the outgoing host. A modified host could misrepresent who stayed or hand the room to two people. Ranked or public rooms would keep the stricter rule.
+
+The protection against two hosts admitting players at once assumes that each player runs an unmodified build, each host and signing key has only one active copy, and clocks and deadlines are respected. It covers lost, delayed, repeated and replayed messages. It does not cover restoring an earlier copy of the room or a player deliberately breaking the rules.
 
 </details>
 
