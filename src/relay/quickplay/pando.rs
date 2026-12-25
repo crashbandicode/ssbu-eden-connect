@@ -76,13 +76,53 @@ impl Addresses {
 }
 
 /// A partial overlap is ambiguous: the SDK could select either destination.
+///
+/// Only a redirect positively seen closes Nintendo's row. A complete retail answer that shares
+/// no address with Pando's is Inactive even when Pando's own name could not be resolved
+/// (empty, unusable or incomplete): an unresolvable Pando name shows no redirect.
 pub fn classify(retail: &Addresses, pando: &Addresses) -> Verdict {
-    let usable = |set: &Addresses| !set.is_empty() && !set.overflow
-        && set.iter().all(|a| !a.is_unspecified() && !a.is_loopback() && !a.is_broadcast() && !a.is_multicast());
-    if !usable(retail) || !usable(pando) { return Verdict::Unknown; }
-    if retail.iter().all(|address| pando.contains(address)) { return Verdict::Active; }
-    if retail.iter().any(|address| pando.contains(address)) { return Verdict::Unknown; }
-    Verdict::Inactive
+    if !usable(retail) { return Verdict::Unknown; }
+    if !retail.iter().any(|address| pando.contains(address)) { return Verdict::Inactive; }
+    if usable(pando) && retail.iter().all(|address| pando.contains(address)) { return Verdict::Active; }
+    Verdict::Unknown
+}
+
+/// The retail names a Pando visit routes, each as the SDK resolved it (emulator redirect applied).
+pub struct VisitNames<'a> {
+    pub auth: &'a Addresses,
+    pub nat_primary: &'a Addresses,
+    pub nat_secondary: &'a Addresses,
+}
+
+/// Stage P2e admission rule: the auth name and both NAT names resolve completely and only to
+/// Pando's own addresses, or the visit does not open. A NAT name that reaches anywhere else
+/// would carry the title's NAT check outside the visit.
+pub fn names_inside(names: &VisitNames<'_>, pando: &Addresses) -> bool {
+    usable(pando) && [names.auth, names.nat_primary, names.nat_secondary].into_iter()
+        .all(|set| usable(set) && set.iter().all(|address| pando.contains(address)))
+}
+
+/// The class of the Secure station address the auth server hands the title. Only the class is
+/// ever logged, never the address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StationClass { Public, Private, Loopback, Unusable }
+
+impl StationClass {
+    pub fn of(address: Ipv4Addr) -> Self {
+        if address.is_loopback() { Self::Loopback }
+        else if address.is_unspecified() || address.is_broadcast() || address.is_multicast() { Self::Unusable }
+        else if address.is_private() || address.is_link_local() { Self::Private }
+        else { Self::Public }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self { Self::Public => "public", Self::Private => "private", Self::Loopback => "loopback", Self::Unusable => "unusable" }
+    }
+}
+
+fn usable(set: &Addresses) -> bool {
+    !set.is_empty() && !set.overflow
+        && set.iter().all(|a| !a.is_unspecified() && !a.is_loopback() && !a.is_broadcast() && !a.is_multicast())
 }
 
 /// A complete, verified redirect.
@@ -267,9 +307,13 @@ mod tests {
         for sample in [&both, &bad, &empty, &tail, &full] {
             assert_eq!(classify(sample, &own), Verdict::Unknown);
         }
+        // Pando's own name unresolvable, unusable or incomplete: no redirect is seen, so the
+        // retail answer stands and Nintendo's row stays open.
         for peers in [&bad, &empty, &tail, &full] {
-            assert_eq!(classify(&other, peers), Verdict::Unknown);
+            assert_eq!(classify(&other, peers), Verdict::Inactive);
         }
+        // An incomplete Pando answer that does hold a retail address is still not trusted.
+        assert_eq!(classify(&set(&[[203, 0, 113, 1]]), &tail), Verdict::Unknown);
         assert_eq!(classify(&own, &own), Verdict::Active);
         assert_eq!(classify(&other, &own), Verdict::Inactive);
         let r = Redirect::new();
@@ -284,6 +328,53 @@ mod tests {
             assert_eq!(open(), [false, false]);
             assert!(r.publish(serial, verdict));
             assert_eq!(open(), rows);
+        }
+    }
+
+    #[test]
+    fn an_unresolvable_pando_name_never_closes_nintendo() {
+        let retail = set(&[[198, 51, 100, 1]]);
+        let r = Redirect::new();
+        let serial = r.begin();
+        assert!(r.publish(serial, classify(&retail, &Addresses::default())));
+        assert!(r.retail_open(false), "Nintendo's row opens");
+        assert!(!r.retail_open(true) && !admits(r.answer(serial)), "the Pando row does not");
+        // Only a positively seen redirect closes it.
+        let seen = r.begin();
+        assert!(r.publish(seen, classify(&retail, &retail)));
+        assert!(!r.retail_open(false) && r.retail_open(true));
+    }
+
+    #[test]
+    fn a_visit_opens_only_when_auth_and_both_nat_names_stay_inside_pando() {
+        let pando = set(&[[203, 0, 113, 1], [203, 0, 113, 2]]);
+        let inside = set(&[[203, 0, 113, 2]]);
+        let outside = set(&[[198, 51, 100, 9]]);
+        let mixed = set(&[[203, 0, 113, 1], [198, 51, 100, 9]]);
+        let empty = Addresses::default();
+        let names = |auth, nat_primary, nat_secondary| VisitNames { auth, nat_primary, nat_secondary };
+        assert!(names_inside(&names(&inside, &inside, &pando), &pando));
+        for bad in [&outside, &mixed, &empty] {
+            assert!(!names_inside(&names(bad, &inside, &inside), &pando), "auth");
+            assert!(!names_inside(&names(&inside, bad, &inside), &pando), "primary NAT");
+            assert!(!names_inside(&names(&inside, &inside, bad), &pando), "secondary NAT");
+        }
+        // Pando's own name unresolved: nothing is inside it.
+        assert!(!names_inside(&names(&inside, &inside, &inside), &empty));
+        let mut incomplete = set(&[[203, 0, 113, 1]]);
+        incomplete.incomplete();
+        assert!(!names_inside(&names(&inside, &inside, &inside), &incomplete));
+    }
+
+    #[test]
+    fn the_secure_station_is_logged_by_class_only() {
+        for (address, class) in [
+            ([203, 0, 113, 7], "public"), ([10, 0, 0, 2], "private"), ([192, 168, 1, 2], "private"),
+            ([127, 0, 0, 1], "loopback"), ([0, 0, 0, 0], "unusable"), ([224, 0, 0, 1], "unusable"),
+        ] {
+            let name = StationClass::of(Ipv4Addr::from(address)).name();
+            assert_eq!(name, class);
+            assert!(!name.bytes().any(|b| b.is_ascii_digit()), "no address digits");
         }
     }
 
