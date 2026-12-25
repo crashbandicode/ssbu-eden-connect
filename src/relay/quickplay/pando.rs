@@ -120,12 +120,77 @@ pub fn classify(retail: &Addresses, pando: &Addresses) -> Verdict {
 /// Require global unicast for every DNS record used to admit a Pando visit.
 /// The Secure station's logging class alone also includes special-use networks.
 fn public(set: &Addresses) -> bool {
-    usable(set) && set.iter().all(|ip| {
-        !ip.is_private() && !ip.is_link_local() && !ip.is_documentation()
-            && !matches!(ip.octets(),
-                [0, ..] | [100, 64..=127, ..] | [192, 0, 0, 0..=8 | 11..=255]
-                | [198, 18..=19, ..] | [240..=255, ..])
-    })
+    usable(set) && set.iter().all(global_unicast)
+}
+
+/// One address of `public`: global unicast only (no unspecified, loopback, broadcast,
+/// multicast, private, link-local, documentation, shared, benchmark or reserved address).
+/// The Secure station the game hands over must pass it too (P2 C17).
+pub fn global_unicast(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified() && !ip.is_loopback() && !ip.is_broadcast() && !ip.is_multicast()
+        && !ip.is_private() && !ip.is_link_local() && !ip.is_documentation()
+        && !matches!(ip.octets(),
+            [0, ..] | [100, 64..=127, ..] | [192, 0, 0, 0..=8 | 11..=255]
+            | [198, 18..=19, ..] | [240..=255, ..])
+}
+
+/// The Secure station at the game's Secure setup site (Main+0x23ef04, P2 C17), in whichever
+/// form the StationURL holds it there: its numeric cache (`cache`, address and port, used only
+/// when both are set), else its text (`text`, as the Auth role reads it at +0x60). Only a
+/// global-unicast IPv4 literal on a non-zero port is an endpoint, with the form it came from
+/// (`SecureCache` or `SecureText`); anything else is the class of the miss. A name is never
+/// looked up: it is the `SecureName` class.
+pub fn secure_endpoint(
+    cache: Option<(Ipv4Addr, u16)>, text: Option<&[u8]>,
+) -> Result<(std::net::SocketAddrV4, visit::StreamNote), visit::StreamNote> {
+    use visit::StreamNote as N;
+    let checked = |ip: Ipv4Addr, port: u16, form| {
+        if port == 0 { return Err(N::SecurePortZero); }
+        if !global_unicast(ip) { return Err(N::SecureUnusable); }
+        Ok((std::net::SocketAddrV4::new(ip, port), form))
+    };
+    if let Some((ip, port)) = cache.filter(|(ip, port)| !ip.is_unspecified() && *port != 0) {
+        return checked(ip, port, N::SecureCache);
+    }
+    match text {
+        Some(text) => {
+            let (ip, port) = station_text(text)?;
+            checked(ip, port, N::SecureText)
+        }
+        None if cache.is_some_and(|(ip, _)| !ip.is_unspecified()) => Err(N::SecurePortZero),
+        None => Err(N::SecureMissing),
+    }
+}
+
+/// A StationURL text, `prudp:/` or `prudps:/` and then `;`-separated `key=value` fields in any
+/// order: the `address` and `port` fields, each at most once. No `port` is port 0.
+fn station_text(text: &[u8]) -> Result<(Ipv4Addr, u16), visit::StreamNote> {
+    use visit::StreamNote as N;
+    let fields = text.strip_prefix(b"prudps:/".as_slice())
+        .or_else(|| text.strip_prefix(b"prudp:/".as_slice()))
+        .ok_or(N::SecureMalformed)?;
+    let (mut address, mut port) = (None, None);
+    for field in fields.split(|&byte| byte == b';').filter(|field| !field.is_empty()) {
+        let at = field.iter().position(|&byte| byte == b'=').ok_or(N::SecureMalformed)?;
+        let slot = match &field[..at] { b"address" => &mut address, b"port" => &mut port, _ => continue };
+        if slot.replace(&field[at + 1..]).is_some() { return Err(N::SecureMalformed); }
+    }
+    let address = address.filter(|address| !address.is_empty()).ok_or(N::SecureMissing)?;
+    let ip = match std::str::from_utf8(address).ok().and_then(|address| address.parse::<Ipv4Addr>().ok()) {
+        Some(ip) => ip,
+        None if address.iter().all(|&byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.') => {
+            return Err(N::SecureName);
+        }
+        None => return Err(N::SecureMalformed),
+    };
+    let port = match port {
+        None => 0,
+        Some(port) if (1..=5).contains(&port.len()) && port.iter().all(u8::is_ascii_digit) => {
+            std::str::from_utf8(port).ok().and_then(|port| port.parse::<u16>().ok()).ok_or(N::SecureMalformed)?
+        }
+        Some(_) => return Err(N::SecureMalformed),
+    };
+    Ok((ip, port))
 }
 
 /// The game's resolver shows a redirect outside Pando's set: an answer that is neither empty
@@ -523,6 +588,64 @@ mod tests {
             for address in [routes.auth, routes.nat[0]] { assert!(pando.contains(address) && !retail_only(&retail, &pando, address)); }
         }
         fn retail_only(retail: &Addresses, pando: &Addresses, address: Ipv4Addr) -> bool { retail.contains(address) && !pando.contains(address) }
+    }
+
+    /// P2 C17: every form the game's Secure StationURL can take at Main+0x23ef04, and every class.
+    #[test]
+    fn the_secure_endpoint_comes_from_the_numeric_cache_or_the_station_text() {
+        use std::net::SocketAddrV4;
+        use visit::StreamNote as N;
+        let ip = Ipv4Addr::new(203, 0, 114, 7);
+        let at = |port| SocketAddrV4::new(ip, port);
+        let text = b"prudps:/address=203.0.114.7;port=60001;CID=1;PID=2;sid=1;stream=10;type=2".as_slice();
+        // The numeric cache, when both its address and port are set, is used as before.
+        assert_eq!(secure_endpoint(Some((ip, 60001)), None), Ok((at(60001), N::SecureCache)));
+        assert_eq!(secure_endpoint(Some((ip, 60001)), Some(b"prudps:/address=203.0.114.9;port=1")),
+                   Ok((at(60001), N::SecureCache)), "a filled cache wins");
+        // An empty cache (no object, zero address, or zero port) reads the text instead.
+        for cache in [None, Some((Ipv4Addr::UNSPECIFIED, 0)), Some((Ipv4Addr::UNSPECIFIED, 60001)), Some((ip, 0))] {
+            assert_eq!(secure_endpoint(cache, Some(text)), Ok((at(60001), N::SecureText)), "{cache:?}");
+        }
+        for text in [b"prudp:/address=203.0.114.7;port=60001".as_slice(),
+                     b"prudps:/port=60001;sid=1;address=203.0.114.7;", // any order, trailing ;
+                     b"prudp:/address=203.0.114.7;port=60001;stream=10;sid=1;type=2;Uri=wss://a/b=c"] {
+            assert_eq!(secure_endpoint(None, Some(text)), Ok((at(60001), N::SecureText)));
+        }
+        // Classes of a miss.
+        assert_eq!(secure_endpoint(None, None), Err(N::SecureMissing));
+        assert_eq!(secure_endpoint(Some((Ipv4Addr::UNSPECIFIED, 0)), None), Err(N::SecureMissing));
+        assert_eq!(secure_endpoint(Some((ip, 0)), None), Err(N::SecurePortZero));
+        for (text, class) in [
+            (b"".as_slice(), N::SecureMalformed),                         // empty or past the bound
+            (b"address=203.0.114.7;port=1", N::SecureMalformed),          // no scheme
+            (b"udp:/address=203.0.114.7;port=1", N::SecureMalformed),
+            (b"prudps:/address=203.0.114.7;port=1;address=203.0.114.8", N::SecureMalformed),
+            (b"prudps:/address=203.0.114.7;port=1;port=2", N::SecureMalformed),
+            (b"prudps:/address=203.0.114.7;port", N::SecureMalformed),
+            (b"prudps:/address=203.0.114.7;port=65536", N::SecureMalformed),
+            (b"prudps:/address=203.0.114.7;port=+1", N::SecureMalformed),
+            (b"prudps:/address=203.0.114.7;port=123456", N::SecureMalformed),
+            (b"prudps:/address=203.0.114.7 ;port=1", N::SecureMalformed),
+            (b"prudps:/port=60001", N::SecureMissing),
+            (b"prudps:/address=;port=60001", N::SecureMissing),
+            (b"prudps:/address=secure.example;port=60001", N::SecureName), // never looked up
+            (b"prudps:/address=203.0.114.07;port=60001", N::SecureName),
+            (b"prudps:/address=203.0.114.7", N::SecurePortZero),
+            (b"prudps:/address=203.0.114.7;port=0", N::SecurePortZero),
+        ] {
+            assert_eq!(secure_endpoint(None, Some(text)), Err(class), "{}", String::from_utf8_lossy(text));
+        }
+        // Global unicast only (as C14b's routes), in either form.
+        for bad in [[10, 0, 0, 1], [192, 168, 1, 2], [172, 16, 0, 1], [127, 0, 0, 1], [169, 254, 1, 1], [100, 64, 0, 1],
+                    [192, 0, 2, 1], [198, 51, 100, 1], [203, 0, 113, 1], [198, 18, 0, 1], [224, 0, 0, 1],
+                    [240, 0, 0, 1], [255, 255, 255, 255], [0, 1, 2, 3]] {
+            let bad = Ipv4Addr::from(bad);
+            assert!(!global_unicast(bad), "{bad}");
+            assert_eq!(secure_endpoint(Some((bad, 60001)), None), Err(N::SecureUnusable), "{bad}");
+            let text = format!("prudps:/address={bad};port=60001");
+            assert_eq!(secure_endpoint(None, Some(text.as_bytes())), Err(N::SecureUnusable), "{bad}");
+        }
+        assert!(global_unicast(ip));
     }
 
     #[test]

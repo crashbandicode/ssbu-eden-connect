@@ -171,8 +171,24 @@ pub enum StreamNote {
     /// route (P2 C16), or got another name and kept the declined conversion.
     StationAuth,
     StationName,
-    /// The WebSocket started on the visit's auth route, or on the current Secure station.
+    /// The WebSocket started on the visit's auth route.
     Auth,
+    /// The `secure_station` hook recorded the Secure station from the StationURL's numeric
+    /// cache, or from its text (P2 C17).
+    SecureCache,
+    SecureText,
+    /// The `secure_station` hook recorded nothing (the previous station is revoked): no station
+    /// or address; text that is not a StationURL; an address that is a name (never looked up);
+    /// port 0 or none; not global unicast; or no live login of this visit, or the table declined.
+    SecureMissing,
+    SecureMalformed,
+    SecureName,
+    SecurePortZero,
+    SecureUnusable,
+    SecureOwner,
+    /// The station parser got a literal this visit's table does not route (P2 C17).
+    StationLiteral,
+    /// The WebSocket started on the current Secure station.
     Secure,
     /// Not this visit's own scheduled work (no live owner, permit or schedule).
     Owner,
@@ -190,8 +206,10 @@ pub enum StreamNote {
 
 impl StreamNote {
     pub const ALL: [Self; NOTE_CLASSES] = [Self::NameMapped, Self::StationAuth, Self::StationName, Self::Auth,
-                                Self::Secure, Self::Owner, Self::Url, Self::Name, Self::Route, Self::Station,
-                                Self::Connect];
+                                Self::SecureCache, Self::SecureText, Self::SecureMissing, Self::SecureMalformed,
+                                Self::SecureName, Self::SecurePortZero, Self::SecureUnusable, Self::SecureOwner,
+                                Self::StationLiteral, Self::Secure, Self::Owner, Self::Url, Self::Name,
+                                Self::Route, Self::Station, Self::Connect];
 
     pub const fn line(self) -> &'static str {
         match self {
@@ -199,6 +217,15 @@ impl StreamNote {
             Self::StationAuth => "pando station route=auth",
             Self::StationName => "pando station ended reason=name",
             Self::Auth => "pando stream route=auth",
+            Self::SecureCache => "pando secure handoff form=cache",
+            Self::SecureText => "pando secure handoff form=text",
+            Self::SecureMissing => "pando secure handoff ended reason=missing",
+            Self::SecureMalformed => "pando secure handoff ended reason=malformed",
+            Self::SecureName => "pando secure handoff ended reason=name",
+            Self::SecurePortZero => "pando secure handoff ended reason=port_zero",
+            Self::SecureUnusable => "pando secure handoff ended reason=unusable",
+            Self::SecureOwner => "pando secure handoff ended reason=owner",
+            Self::StationLiteral => "pando station ended reason=literal",
             Self::Secure => "pando stream route=secure",
             Self::Owner => "pando stream ended reason=owner",
             Self::Url => "pando stream ended reason=url",
@@ -211,7 +238,7 @@ impl StreamNote {
 }
 
 /// How many `StreamNote` classes there are.
-pub const NOTE_CLASSES: usize = 11;
+pub const NOTE_CLASSES: usize = 20;
 
 /// One counter per `StreamNote`. Game hooks add one (one relaxed atomic add: no lock, no
 /// allocation, no wait); the editor compares with what it already wrote.
@@ -402,6 +429,58 @@ mod tests {
             assert!(!line.to_ascii_lowercase().contains("refus") && !line.bytes().any(|b| b.is_ascii_digit()), "{line}");
             assert!(!line.contains('.') && !line.contains(':'), "no name or address: {line}");
         }
+    }
+
+    /// P2 C17: the Secure handoff's classes come after the auth stream and before the Secure
+    /// stream, so one row names the sub-step even when the login still stops.
+    #[test]
+    fn each_secure_handoff_class_has_its_own_line_between_the_auth_and_secure_streams() {
+        let notes = StreamNotes::new();
+        let mut shown = notes.snapshot();
+        let mut lines = Vec::new();
+        for note in [StreamNote::Secure, StreamNote::StationLiteral, StreamNote::SecureOwner, StreamNote::SecureUnusable,
+                     StreamNote::SecurePortZero, StreamNote::SecureName, StreamNote::SecureMalformed,
+                     StreamNote::SecureMissing, StreamNote::SecureText, StreamNote::SecureCache, StreamNote::Auth] {
+            notes.note(note);
+        }
+        notes.report(&mut shown, |l| lines.push(l));
+        assert_eq!(lines, ["pando stream route=auth", "pando secure handoff form=cache", "pando secure handoff form=text",
+                           "pando secure handoff ended reason=missing", "pando secure handoff ended reason=malformed",
+                           "pando secure handoff ended reason=name", "pando secure handoff ended reason=port_zero",
+                           "pando secure handoff ended reason=unusable", "pando secure handoff ended reason=owner",
+                           "pando station ended reason=literal", "pando stream route=secure"]);
+    }
+
+    /// P2 C17, read from the Switch-only hook source: the Pando Secure arm.
+    #[test]
+    fn the_secure_arm_reads_either_form_only_inside_a_live_login_and_counts_each_class() {
+        let names = include_str!("../../../runtime/quickplay/retail_tcp/fixed_names.rs");
+        let start = names.find("unsafe fn station_cache(").unwrap();
+        let arm = &names[start..names.find("static STATION_GENERATION").unwrap()];
+        let body = &arm[arm.find("unsafe fn pando_secure_station(").unwrap()..];
+        // Live login before the read; after the record; a late loss revokes what was recorded.
+        let before = body.find("if pando_login() != Some(bound) { Err(StreamNote::SecureOwner) }").unwrap();
+        assert!(before < body.find("station_cache(station)").unwrap());
+        let record = body.find("account::pando_record_secure(bound, ip, port)").unwrap();
+        let after = body.find("recorded.is_some() && pando_login() == Some(bound) => form").unwrap();
+        assert!(record < after);
+        assert!(body[after..].contains("account::pando_record_secure(bound, Ipv4Addr::UNSPECIFIED, 0)"));
+        // Either form goes through the one pure classifier; every outcome is counted once.
+        assert!(body.contains("crate::relay::quickplay::pando::secure_endpoint(cache, text)"));
+        assert_eq!(body.matches("pando_station_note(").count(), 1);
+        // The text read is bounded and in place: no lock, allocation, lookup or log text.
+        for banned in ["lock(", "Vec", "String", "format!", "Box", "resolve", "event(", "CStr::from_ptr", "with_companion"] {
+            assert!(!arm.contains(banned), "{banned}");
+        }
+        assert!(arm.contains("(0..STATION_TEXT_MAX).find("));
+        // EdenNso keeps its own Secure handoff unchanged; Pando goes only to its arm.
+        let hook = &names[names.find("unsafe fn secure_station(").unwrap()..names.find("fn pando_station_note(").unwrap()];
+        assert!(hook.contains("if let Some(bound) = pando_selected() { return unsafe { pando_secure_station(ctx, bound) }; }"));
+        assert!(hook.contains("station_handoff(ctx, crate::relay::quickplay::eden_nso::Role::Secure)"));
+        // A literal the table does not route is counted at the station parser.
+        let parser = &names[names.find("unsafe fn station_ip(").unwrap()..names.find("// Both callers of the numeric parser").unwrap()];
+        let literal = &parser[parser.find("account::pando_convert(visit, ip)").unwrap()..parser.find("// A name (P2 C16)").unwrap()];
+        assert!(literal.contains("StreamNote::StationLiteral"));
     }
 
     /// P2 C16, read from the Switch-only hook source: the NEX DNS check's name arm.

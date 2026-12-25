@@ -333,6 +333,30 @@ mod tests {
     const NAT2: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 12);
     const SECURE: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 20);
 
+    /// P2 C17: a Secure station taken from the StationURL text is the same station as one from
+    /// the numeric cache: its literal routes, its WebSocket maps, and a failed later handoff
+    /// revokes it. Only this visit's owner records it.
+    #[test]
+    fn a_secure_station_from_the_station_text_routes_like_one_from_the_cache() {
+        use super::super::{secure_endpoint, visit::StreamNote};
+        let station = Ipv4Addr::new(203, 0, 114, 20);
+        let routes = PandoRoutes::new();
+        assert!(routes.publish(OWNER, AUTH, [NAT1, Ipv4Addr::UNSPECIFIED]));
+        let (address, form) = secure_endpoint(None, Some(b"prudps:/address=203.0.114.20;port=60001;sid=1")).unwrap();
+        assert_eq!(form, StreamNote::SecureText);
+        assert_eq!(routes.record_handoff(OWNER + 1, *address.ip(), address.port()), None, "another visit");
+        assert_eq!(routes.record_handoff(OWNER, *address.ip(), address.port()), Some(1));
+        assert_eq!(routes.convert(OWNER, station), Conversion::Route(station));
+        assert_eq!(routes.stream(OWNER, "203.0.114.20", 60001), Some(Stream { address, station: 1 }));
+        assert_eq!(routes.stream(OWNER, "203.0.114.20", 60002), None, "only its port");
+        // A later handoff with no usable station records nothing and revokes this one.
+        let missed = secure_endpoint(None, Some(b"prudps:/address=secure.example;port=60001")).unwrap_err();
+        assert_eq!(missed, StreamNote::SecureName);
+        assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::UNSPECIFIED, 0), None);
+        assert_eq!(routes.stream(OWNER, "203.0.114.20", 60001), None);
+        assert_eq!(routes.convert(OWNER, Ipv4Addr::new(203, 0, 114, 21)), Conversion::Refused, "no station, no peers");
+    }
+
     trait Endpoints {
         fn stream_ip(&self, owner: u64, host: &str, port: u16) -> Option<Ipv4Addr>;
         fn url_address(&self, owner: u64, url: &str) -> Option<SocketAddrV4>;

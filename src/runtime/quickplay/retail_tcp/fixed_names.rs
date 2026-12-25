@@ -74,21 +74,55 @@ pub(super) fn pando_login() -> Option<BoundService> {
     super::super::PANDO_ATTEMPT.is(u64::from(bound.generation.get())).then_some(bound)
 }
 
+/// The longest StationURL text the Pando Secure arm reads; a longer one is not parsed.
+const STATION_TEXT_MAX: usize = 512;
+
+/// The StationURL's numeric cache (+8: address +12, big-endian port +10), when it exists.
+unsafe fn station_cache(station: *const u8) -> Option<(Ipv4Addr, u16)> {
+    let addr = unsafe { station.add(8).cast::<*const u8>().read() };
+    if addr.is_null() { return None; }
+    let ip = unsafe { addr.add(12).cast::<[u8; 4]>().read_unaligned() };
+    let port = unsafe { addr.add(10).cast::<[u8; 2]>().read_unaligned() };
+    Some((ip.into(), u16::from_be_bytes(port)))
+}
+
+/// The StationURL's text (+0x60, as the Auth role reads it), read in place up to its NUL or
+/// the bound; past the bound it is empty, so it never parses. No copy, lock or allocation.
+unsafe fn station_text<'a>(station: *const u8) -> Option<&'a [u8]> {
+    let text = unsafe { station.add(0x60).cast::<*const u8>().read() };
+    if text.is_null() { return None; }
+    let len = (0..STATION_TEXT_MAX).find(|&at| unsafe { text.add(at).read() } == 0);
+    Some(len.map_or(&[][..], |len| unsafe { std::slice::from_raw_parts(text, len) }))
+}
+
 /// The Pando arm of `secure_station`: the handed-over endpoint becomes the visit's next
-/// station generation. Nothing is logged here; the editor pass logs the class.
+/// station generation. P2 C17: the numeric cache when it is filled, else the StationURL text
+/// (the game's numeric cache can still be empty here, as at the Auth handoff), only while this
+/// visit's login is live (checked before the read and after the record), and only a
+/// global-unicast IPv4 literal on a non-zero port; a name is never looked up. Each outcome is
+/// counted by class (one relaxed add); the editor pass writes the lines.
 unsafe fn pando_secure_station(ctx: &InlineCtx, bound: BoundService) {
+    use crate::relay::quickplay::pando::visit::StreamNote;
     let station = ctx.registers[2].x() as *const u8;
-    let addr = if station.is_null() { std::ptr::null() } else {
-        unsafe { station.add(8).cast::<*const u8>().read() }
+    let found = if pando_login() != Some(bound) { Err(StreamNote::SecureOwner) }
+        else if station.is_null() { Err(StreamNote::SecureMissing) }
+        else {
+            let (cache, text) = unsafe { (station_cache(station), station_text(station)) };
+            crate::relay::quickplay::pando::secure_endpoint(cache, text)
+        };
+    // A failed handoff is a handoff too: it revokes the old Secure endpoint and its peer
+    // admissions without touching auth or NAT.
+    let (ip, port) = found.map_or((Ipv4Addr::UNSPECIFIED, 0), |(address, _)| (*address.ip(), address.port()));
+    let recorded = account::pando_record_secure(bound, ip, port);
+    let note = match found {
+        Ok((_, form)) if recorded.is_some() && pando_login() == Some(bound) => form,
+        Ok(_) => {
+            let _ = account::pando_record_secure(bound, Ipv4Addr::UNSPECIFIED, 0);
+            StreamNote::SecureOwner
+        }
+        Err(note) => note,
     };
-    // A missing station is a failed handoff too. Revoke the old Secure
-    // endpoint and its peer admissions without touching auth or NAT.
-    let (ip, port) = if addr.is_null() { ([0; 4], [0; 2]) } else {
-        let ip = unsafe { addr.add(12).cast::<[u8; 4]>().read_unaligned() };
-        let port = unsafe { addr.add(10).cast::<[u8; 2]>().read_unaligned() };
-        (ip, port)
-    };
-    let _ = account::pando_record_secure(bound, ip.into(), u16::from_be_bytes(port));
+    pando_station_note(note);
 }
 
 static STATION_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -193,6 +227,7 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
         if let Some(ip) = native {
             if !matches!(account::pando_convert(visit, ip), Conversion::Route(_)) {
                 ctx.registers[0].set_x(0);
+                pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationLiteral);
             }
             return;
         }
