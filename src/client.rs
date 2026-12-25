@@ -86,6 +86,8 @@ pub trait Links {
     fn route(&mut self, wire: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool>;
     /// Once per worker pass.
     fn service(&mut self, send: &mut dyn FnMut(&[u8]) -> bool);
+    /// Only after the worker has served admission, gameplay and Leave.
+    fn recover(&mut self, _send: &mut dyn FnMut(&[u8]) -> bool) {}
     /// The next room packet that reached this guest straight from another on this pass.
     fn direct(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]>;
     /// A room that was handed over: once its new host's roster came, this guest's sealed
@@ -512,6 +514,19 @@ impl<S: Socket> Client<S> {
         }
         if self.since.elapsed()>=Duration::from_secs(5) {self.state=self.state.deadline();}
     }
+    /// A spent worker batch gives recovery no turn. A link that proves its route
+    /// can queue an acknowledgement and an offer. Leave room for both on every
+    /// link before polling, so recovery cannot exhaust the reliable queue.
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn recover(&mut self, spare: bool) {
+        if !spare || !matches!(self.state, State::Joined(_)) { return; }
+        let (Some(links), Some(peer)) = (self.links.as_mut(), self.host.peers_mut().next()) else { return };
+        let (budget, mut unsent) = (&self.budget, false);
+        let envelope = 1 + model::MEMBER_ID + model::PAIR_FRAME_MAX;
+        if !budget.fits(2 * envelope * usize::from(links.capacity())) { return; }
+        links.recover(&mut |message| offer(budget, peer, message, &mut unsent));
+        if unsent { self.state = State::End("send_failed"); }
+    }
     /// A guest that took its room over, once that room is installed here: its links' note
     /// goes to the creator, and the connection closes behind it. The transport closes a
     /// connection that way only when the host has acknowledged everything queued before,
@@ -634,6 +649,7 @@ impl<S: Socket> Client<S> {
     struct Kept(std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>, u8);
     impl Links for Kept {
         fn capacity(&self) -> u8 { self.1 }
+        fn recover(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) { self.0.borrow_mut().push(Vec::new()); }
         fn control(&mut self, _: Ipv4Addr, frame: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
             self.0.borrow_mut().push(frame.to_vec());
             Ok(())
@@ -642,6 +658,24 @@ impl<S: Socket> Client<S> {
         fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
         fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
         fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+    }
+
+    #[test]
+    fn recovery_needs_a_joined_guest_and_a_spare_pass() {
+        let (_, mut guest) = admitted_with(&[], &[], &[]);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        guest.links = Some(Box::new(Kept(seen.clone(), 4)));
+        guest.tick();
+        assert!(seen.borrow().is_empty());
+        guest.recover(false);
+        assert!(seen.borrow().is_empty());
+        let joined = guest.state;
+        guest.state = State::Admitting;
+        guest.recover(true);
+        assert!(seen.borrow().is_empty());
+        guest.state = joined;
+        guest.recover(true);
+        assert_eq!(seen.borrow().len(), 1);
     }
 
     /// A guest admitted by an in-memory host that sends `before` on the control channel

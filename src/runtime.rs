@@ -1186,6 +1186,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 }
             } else { room_error("generation_exhausted"); local_scene::clear(); session=None; }
         }
+        let mut recovery_turn = false;
         if let Some(c) = &mut session {
             let prev = if std::mem::take(&mut new_host) { State::Connecting } else { c.state() };
             if !matches!(prev, State::Joined(_)) {
@@ -1289,13 +1290,17 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     failure = Some("p2p_cancelled");
                 }
             }
+            // Never borrow an admission or return pass. A full outbound batch
+            // leaves the next gameplay packet ahead of any recovery probe.
+            recovery_turn = by_code && !returning && matches!(prev, State::Joined(_)) && matches!(c, Session::Guest(..));
             if crate::closing::normal_service(failure,CONTROL_FAILED.load(Relaxed)) && matches!(c.state(), State::Joined(_)) && in_network()
             {
                 let before = counts[0];
+                let mut full_batch = true;
                 for _ in 0..32 {
                     let Some(next) = outbound.next_unless(epoch.into(),generation(),
                         |route| matches!(c, Session::Guest(client, _) if client.links.as_ref().is_some_and(|links| links.holds(route))),
-                        |r,p|if private{crate::relay::data(r,p,&mut encoded)}else{r.encode_for(profile,p,&mut encoded)}) else { break };
+                        |r,p|if private{crate::relay::data(r,p,&mut encoded)}else{r.encode_for(profile,p,&mut encoded)}) else { full_batch = false; break };
                     let Some(n) = next else {losses[3]+=1;continue};
                     if let Session::Private(p) = c { encoded[2] = p.room.version(); }
                     let queued = c.send_room(&encoded[..n]);
@@ -1307,6 +1312,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     }
                 }
                 if failure.is_none() && counts[0] != before { c.flush(); }
+                recovery_turn &= !full_batch;
             }
             let (peak,reliable_refusals)=c.backlog();
             if Instant::now()>=report_at || failure.is_some(){
@@ -1457,6 +1463,12 @@ extern "C" fn worker(_: *mut libc::c_void) {
         // after the shortest sleep instead of its usual period: the worker still yields the
         // core, and the queue is not left to fill.
         let behind = session.as_mut().is_some_and(Session::behind);
+        // GuestLinks::service runs inside tick_room, before the gameplay drain.
+        // Poll the same socket only if the room survived the native Leave check.
+        if let Some(Session::Guest(client, _)) = session.as_mut() {
+            let spare = recovery_turn && !behind && normal_io() && local_scene::MODE.permits(Some(client.socket_mut().1));
+            client.recover(spare);
+        }
         std::thread::sleep(Duration::from_millis(if behind { 1 } else {
             crate::outbox::forward_period_ms(session.is_some() || attempt.is_some(), editor.forwarding())
         }));

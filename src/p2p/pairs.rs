@@ -2603,10 +2603,10 @@ impl Pairs {
                 // answers on the link's next recovery slot. None while a hand-over holds it.
                 let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[24..40]).filter(|_| !quiet) else { continue };
                 let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
-                if link.session.receive_direct_recovery(from, &datagram, now, &mut fill) {
-                    link.reoffer(&mut packet[..], own, now, &mut frame[..], send);
-                }
+                // Poll and reoffer only after the worker has drained its game packets.
+                link.session.receive_direct_recovery(from, &datagram, now, &mut fill);
             } else if datagram.len() == PROBE_LEN && datagram.starts_with(b"EDMP") {
+                if quiet { continue; }
                 for link in links.iter_mut() {
                     let Some(action) = link.session.receive_probe(from, &datagram, now) else { continue };
                     if let Some(reply) = action.reply { send(Path::Direct(from), &reply[..]); }
@@ -2687,9 +2687,10 @@ impl Pairs {
     /// goes back to the host.
     pub(crate) fn tick(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
         self.flush_control(true, send);
+        let quiet = self.recovery_held();
         let Self { links, frame, .. } = self;
         for link in links.iter_mut() {
-            if !link.ended && now >= link.probe_at && link.candidates.iter().any(Option::is_some) {
+            if !quiet && !link.ended && now >= link.probe_at && link.candidates.iter().any(Option::is_some) {
                 if let Some(probe) = link.session.probe(now) {
                     for candidate in link.candidates.iter().flatten() { send(Path::Direct(*candidate), &probe[..]); }
                 }
@@ -2725,7 +2726,7 @@ impl Pairs {
     /// the socket does not take is not sent again: the adapter counted its slot. A route
     /// proved again is offered to the member over the host.
     pub(crate) fn recover(&mut self, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
-        if self.recovery_held() { return; }
+        if self.recovery_held() || !self.outbox.is_empty() { return; }
         let own = self.own();
         let Self { links, frame, packet, recovery, .. } = self;
         let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
@@ -3356,6 +3357,36 @@ mod tests {
     /// The moments member `index` sent a recovery probe, from `from` on, relative to `from`.
     fn probes_of(room: &Room, index: usize, from: u64) -> Vec<u64> {
         room.recoveries.iter().filter(|&&(at, member)| member == index && at >= from).map(|&(at, _)| at - from).collect()
+    }
+
+    #[test]
+    fn a_pending_hand_over_or_leave_stops_initial_probes_too() {
+        let mut room = Room::of(2);
+        let now = room.now;
+        let pairs = &mut room.members[0].pairs;
+        pairs.succession = Some(Box::new(Succession { since: now, ..Default::default() }));
+        let mut sent = Vec::new();
+        pairs.tick(now, &mut |path, bytes| { sent.push(wire_of(path, bytes)); true });
+        assert!(!sent.iter().any(|wire| matches!(wire, Wire::Direct(..))));
+        pairs.succession = None;
+        pairs.tick(now, &mut |path, bytes| { sent.push(wire_of(path, bytes)); true });
+        assert!(sent.iter().any(|wire| matches!(wire, Wire::Direct(..))));
+        pairs.leave();
+        pairs.tick(now + PROBE_EVERY_MS, &mut |path, _| { assert!(!matches!(path, Path::Direct(_))); true });
+    }
+
+    #[test]
+    fn recovery_waits_for_member_control_and_stops_at_leave() {
+        let (mut room, at) = lost(2);
+        let pairs = &mut room.members[0].pairs;
+        pairs.outbox.push_back(STAYED.into());
+        pairs.recover(at + 1_000, &mut noise, &mut |_, _| panic!("control still waiting"));
+        pairs.flush_control(true, &mut |_, _| true);
+        let mut probes = 0;
+        pairs.recover(at + 1_000, &mut noise, &mut |_, wire| { probes += usize::from(is_direct_recovery(wire)); true });
+        assert_eq!(probes, 1);
+        pairs.leave();
+        pairs.recover(at + 3_000, &mut noise, &mut |_, _| panic!("already left"));
     }
 
     #[test]
