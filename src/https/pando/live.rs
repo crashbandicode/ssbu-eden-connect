@@ -111,15 +111,32 @@ impl Drop for Pin<'_> {
     fn drop(&mut self) { self.0.fetch_sub(1, SeqCst); }
 }
 
-/// A plugin worker writes the inactive slot. A hook pins and checks the active
-/// slot before reading and checks the publication again after copying.
+/// A native login borrows the worker's NUL-terminated bytes until its synchronous
+/// copy returns. Withdrawal revokes the proof but cannot recycle a pinned slot.
+pub(crate) struct Login<'a> {
+    owner: &'a Published,
+    state: u64,
+    entry: &'a Entry,
+    _pin: Pin<'a>,
+}
+
+impl Login<'_> {
+    /// Recheck at the argument hook too. The scheduler can cross a renewal,
+    /// expiry or withdrawal between preparing a login and reading its arguments.
+    pub(crate) fn credentials(&self, now: u64) -> Option<(u64, &[u8])> {
+        if now >= self.entry.expires_at || self.owner.current() != self.state { return None; }
+        Some((self.entry.account, self.entry.envelope.as_deref()?))
+    }
+}
+
+/// A plugin worker writes the inactive slot. Hooks pin only the current slot.
 pub(crate) struct Published {
     state: AtomicU64,
     slots: [Slot; 2],
 }
 
 // The slots' data are written only while unpinned and not current, and read only while
-// pinned and current (see `publish` / `read`).
+// pinned and current (see `publish` / `login`).
 unsafe impl Sync for Published {}
 
 impl Published {
@@ -132,10 +149,15 @@ impl Published {
 
     /// Plugin threads only. Never wait for another writer or a pinned slot.
     pub(crate) fn publish(&self, generation: u64, expires_at: u64, account: u64, envelope: &[u8]) -> bool {
-        if generation == 0 || account == 0 || expires_at == 0 || envelope.is_empty() || envelope.contains(&0) {
+        if generation == 0 || account == 0 || expires_at == 0 || envelope.is_empty()
+            || envelope.len() > envelope::ENVELOPE_LIMIT || envelope.contains(&0) {
             return false;
         }
-        let entry = Entry { generation, expires_at, account, envelope: Some(envelope.into()) };
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(envelope.len() + 1).is_err() { return false; }
+        bytes.extend_from_slice(envelope);
+        bytes.push(0);
+        let entry = Entry { generation, expires_at, account, envelope: Some(bytes.into_boxed_slice()) };
         let state = self.state.load(SeqCst);
         if state & WRITING != 0 || self.state.compare_exchange(state, state | CLAIM, SeqCst, SeqCst).is_err() {
             return false;
@@ -155,21 +177,28 @@ impl Published {
 
     pub(crate) fn clear(&self) { self.state.fetch_and(!(LIVE | COMMIT), SeqCst); }
 
-    /// Pure copy only: the caller must discard any bytes copied if this returns None.
-    pub(crate) fn read<T>(&self, generation: u64, now: u64, f: impl FnOnce(&[u8], u64) -> T) -> Option<T> {
-        let current = || self.state.load(SeqCst) & !CLAIM;
-        let state = current();
+    fn current(&self) -> u64 { self.state.load(SeqCst) & !CLAIM }
+
+    pub(crate) fn login(&self, generation: u64, now: u64) -> Option<Login<'_>> {
+        let state = self.current();
         if state & LIVE == 0 { return None; }
         let slot = &self.slots[state as usize & 1];
         slot.readers.fetch_add(1, SeqCst);
-        let _pin = Pin(&slot.readers);
-        if current() != state { return None; }
+        let pin = Pin(&slot.readers);
+        if self.current() != state { return None; }
         // SAFETY: pinned while current. Even after replacement the writer cannot
         // reuse this slot until the pin drops, including during unwinding.
         let entry = unsafe { &*slot.data.get() };
         if entry.generation != generation || now >= entry.expires_at { return None; }
-        let result = f(entry.envelope.as_deref()?, entry.account);
-        (current() == state).then_some(result)
+        Some(Login { owner: self, state, entry, _pin: pin })
+    }
+
+    /// Pure copy only. Discard any bytes copied if the publication changed.
+    pub(crate) fn read<T>(&self, generation: u64, now: u64, f: impl FnOnce(&[u8], u64) -> T) -> Option<T> {
+        let login = self.login(generation, now)?;
+        let (account, token) = login.credentials(now)?;
+        let result = f(token.strip_suffix(&[0])?, account);
+        (self.current() == login.state).then_some(result)
     }
 }
 
@@ -177,7 +206,7 @@ impl Default for Published {
     fn default() -> Self { Self::new() }
 }
 
-/// The hook's copy (part 3): the envelope and its NUL into `out`, the rest zero-filled.
+/// Copy the envelope and its NUL into caller-provided storage, the rest zero-filled.
 /// Returns the envelope's full length and the account, or None (fail closed) when nothing
 /// usable is published or `out` cannot hold it whole.
 pub(crate) fn fill(published: &Published, generation: u64, now: u64, out: &mut [u8]) -> Option<(usize, u64)> {
@@ -332,6 +361,7 @@ mod tests {
         assert!(!cell.publish(7, 100, 0, b"a"));
         assert!(!cell.publish(7, 100, 1, b""));
         assert!(!cell.publish(7, 100, 1, b"a\0b"));
+        assert!(!cell.publish(7, 100, 1, &vec![b'a'; envelope::ENVELOPE_LIMIT + 1]));
         let mut out = [0xff; 3];
         assert_eq!(fill(&cell, 7, 0, &mut out), None);
         assert_eq!(out, [0; 3]);

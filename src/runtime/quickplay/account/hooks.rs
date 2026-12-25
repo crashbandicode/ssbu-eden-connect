@@ -163,20 +163,13 @@ struct LoginInputs {
     id: u64,
     cache: [u8; CACHE_CAPACITY],
     companion: Option<std::sync::Arc<Seat>>,
-    /// A live Pando visit's envelope and NUL, on the heap (it does not fit `cache`).
-    envelope: Option<Box<[u8]>>,
-}
-
-impl LoginInputs {
-    fn token(&self) -> *const u8 {
-        self.envelope.as_deref().map_or(self.cache.as_ptr(), <[u8]>::as_ptr)
-    }
+    /// PROVIDER is static. Only this synchronous call holds the slot pinned.
+    envelope: Option<crate::https::pando::live::Login<'static>>,
 }
 
 impl Drop for LoginInputs {
     fn drop(&mut self) {
         crate::https::wipe(&mut self.cache);
-        if let Some(envelope) = &mut self.envelope { crate::https::wipe(envelope); }
         unsafe { std::ptr::write_volatile(&mut self.id, 0) };
     }
 }
@@ -253,8 +246,9 @@ unsafe fn login_account(job: *mut u8) -> u32 {
         };
         id
     } else if matches!(current, Owner::Service(bound) if bound.service == crate::relay::quickplay::service::ServiceId::Pando) {
-        let envelope = inputs.envelope.insert(vec![0; super::PANDO_LOGIN_CAPACITY].into_boxed_slice());
-        let Route::Fixture(id) = PROVIDER.pando_login(live, super::now_seconds(), envelope) else {
+        let now = super::now_seconds();
+        inputs.envelope = PROVIDER.pando_login(live, now);
+        let Some((id, _)) = inputs.envelope.as_ref().and_then(|login| login.credentials(now)) else {
             return LOGIN_FAILED;
         };
         id
@@ -285,7 +279,10 @@ unsafe fn login_arguments(ctx: &mut InlineCtx) {
                 let token = match (&inputs.companion, current) {
                     (Some(seat), Owner::Service(bound)) => seat.native_login(bound)
                         .map(|(_, token)| token.as_ptr().cast::<u8>()),
-                    (None, _) => Some(inputs.token()),
+                    (None, Owner::Service(bound)) if bound.service == crate::relay::quickplay::service::ServiceId::Pando =>
+                        inputs.envelope.as_ref().and_then(|login| login.credentials(super::now_seconds()))
+                            .filter(|(id, _)| *id == inputs.id).map(|(_, bytes)| bytes.as_ptr()),
+                    (None, _) => Some(inputs.cache.as_ptr()),
                     _ => None,
                 };
                 if let Some(token) = token {

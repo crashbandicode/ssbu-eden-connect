@@ -147,13 +147,9 @@ impl Drop for Companion {
 enum Cache {
     Relay([u8; CACHE_CAPACITY]),
     Companion(Arc<Companion>),
-    /// A Pando visit: the envelope does not fit the cache. It lives in `Provider::pando`,
-    /// bound to this visit's generation and expiry; only `pando_login` copies it out.
+    /// A Pando login pins the envelope in `Provider::pando` for its generation.
     Pando,
 }
-
-/// The Pando envelope's largest size, plus its NUL: what a login copy allocates on the heap.
-pub(super) const PANDO_LOGIN_CAPACITY: usize = crate::https::pando::envelope::ENVELOPE_LIMIT + 1;
 
 /// Seconds of the system tick: the one clock both the Pando publisher and the hooks read.
 #[cfg(target_os = "switch")]
@@ -249,17 +245,12 @@ impl Provider {
         Ok(())
     }
 
-    /// The login copy for a live Pando visit: the envelope and its NUL into `out` (a heap
-    /// buffer of `PANDO_LOGIN_CAPACITY`), never truncated; Closed when nothing current is
-    /// published for this visit's generation.
-    pub(super) fn pando_login(&self, scope: AccountScope, now: u64, out: &mut [u8]) -> Route<u64> {
-        let Scope::Internal(Owner::Service(bound)) = scope else { return Route::Closed };
-        if bound.service != ServiceId::Pando { return Route::Closed; }
-        self.access(scope, |fixture| match fixture.cache {
-            Cache::Pando => crate::https::pando::live::fill(&self.pando, u64::from(bound.generation.get()), now, out)
-                .map_or(Route::Closed, |(_, account)| Route::Fixture(account)),
-            _ => Route::Closed,
-        })
+    /// Only publish_pando writes this cell, and only after verifying the visit.
+    /// Neither native call needs the fixture mutex or the heap allocator.
+    fn pando_login(&self, scope: AccountScope, now: u64) -> Option<crate::https::pando::live::Login<'_>> {
+        let Scope::Internal(Owner::Service(bound)) = scope else { return None };
+        if bound.service != ServiceId::Pando { return None; }
+        self.pando.login(u64::from(bound.generation.get()), now)
     }
 
     fn store(&self, visit: Owner) -> Option<&Mutex<Option<Fixture>>> {
@@ -383,11 +374,11 @@ impl Provider {
             if matches!(visit, Owner::Service(bound) if bound.service == ServiceId::EdenNso) {
                 *self.station.lock().unwrap_or_else(|error| error.into_inner()) = None;
             }
+            // An old worker can finish after the next visit has published.
+            if matches!(visit, Owner::Service(bound) if bound.service == ServiceId::Pando) {
+                self.pando.clear();
+            }
             *current = None;
-        }
-        // Retired before the next provider: every later Pando read fails closed.
-        if matches!(visit, Owner::Service(bound) if bound.service == ServiceId::Pando) {
-            self.pando.clear();
         }
     }
 
@@ -862,31 +853,36 @@ mod tests {
     }
 
     #[test]
-    fn a_live_pando_visit_copies_its_whole_envelope_for_its_generation_only() {
+    fn a_live_pando_visit_lends_its_whole_envelope_for_its_generation_only() {
         let provider = Provider::new();
         let bound = pando(5);
-        let envelope = vec![b'e'; 1800];
+        let envelope = vec![b'e'; crate::https::pando::envelope::ENVELOPE_LIMIT];
         assert!(envelope.len() >= CACHE_CAPACITY, "the envelope never fits the cache");
         provider.publish_pando(bound, 0x1234, &envelope, 100, || true).unwrap();
         let live = Scope::Internal(Owner::Service(bound));
-        let mut out = vec![0xa5; PANDO_LOGIN_CAPACITY];
-        assert_eq!(provider.pando_login(live, 10, &mut out), Route::Fixture(0x1234));
-        assert_eq!(&out[..envelope.len()], &envelope[..]);
-        assert!(out[envelope.len()..].iter().all(|&b| b == 0), "NUL and zero-filled");
+        {
+            let _busy = provider.fixture.lock().unwrap();
+            let login = provider.pando_login(live, 10).unwrap();
+            let (account, bytes) = login.credentials(10).unwrap();
+            assert_eq!(account, 0x1234);
+            assert_eq!(bytes.strip_suffix(&[0]), Some(envelope.as_slice()));
+            assert!(login.credentials(100).is_none(), "expired at argument use");
+        }
         // The 63 B cache path never serves it, truncated or otherwise.
         let mut cache = [0; CACHE_CAPACITY];
         assert_eq!(provider.load_outputs(live, &mut cache, &mut 0), Route::Closed);
         // Availability and the account id ride on the same fixture.
         assert_eq!(provider.availability(live, &mut false), Route::Fixture(()));
         // Another generation, another service, an expired proof: closed.
-        assert_eq!(provider.pando_login(Scope::Internal(Owner::Service(pando(6))), 10, &mut out), Route::Closed);
-        assert_eq!(provider.pando_login(Scope::Internal(visit(5)), 10, &mut out), Route::Closed);
-        assert_eq!(provider.pando_login(live, 100, &mut out), Route::Closed);
+        assert!(provider.pando_login(Scope::Internal(Owner::Service(pando(6))), 10).is_none());
+        assert!(provider.pando_login(Scope::Internal(visit(5)), 10).is_none());
+        assert!(provider.pando_login(live, 100).is_none());
         for scope in [Scope::Stock, Scope::Closed] {
-            assert_eq!(provider.pando_login(scope, 10, &mut out), Route::Closed);
+            assert!(provider.pando_login(scope, 10).is_none());
         }
-        // Too small a buffer never gets a truncated copy.
-        assert_eq!(provider.pando_login(live, 10, &mut [0; 64]), Route::Closed);
+        let mut small = [0xa5; 64];
+        assert_eq!(crate::https::pando::live::fill(&provider.pando, 5, 10, &mut small), None);
+        assert_eq!(small, [0; 64]);
     }
 
     #[test]
@@ -901,17 +897,47 @@ mod tests {
         provider.publish_pando(bound, 1, b"env", 100, || true).unwrap();
         // Renewal for the same visit replaces the envelope.
         provider.publish_pando(bound, 1, b"renewed", 200, || true).unwrap();
-        let mut out = vec![0; PANDO_LOGIN_CAPACITY];
-        assert_eq!(provider.pando_login(live, 150, &mut out), Route::Fixture(1));
-        assert_eq!(&out[..8], b"renewed\0");
+        let login = provider.pando_login(live, 150).unwrap();
+        assert_eq!(login.credentials(150), Some((1, &b"renewed\0"[..])));
         // Another visit cannot publish over it.
         assert_eq!(provider.publish_pando(pando(6), 1, b"x", 100, || true).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         provider.withdraw(Owner::Service(bound));
-        assert_eq!(provider.pando_login(live, 150, &mut out), Route::Closed);
+        assert!(login.credentials(150).is_none());
+        assert!(provider.pando_login(live, 150).is_none());
         assert_eq!(provider.availability(live, &mut false), Route::Closed);
         // Even with a fixture back for this visit, the retired envelope stays unreadable.
         *provider.fixture.lock().unwrap() = Some(Fixture { visit: Owner::Service(bound), cache: Cache::Pando, length: 0, id: 1, country: None });
-        assert_eq!(provider.pando_login(live, 150, &mut out), Route::Closed);
+        assert!(provider.pando_login(live, 150).is_none());
+    }
+
+    #[test]
+    fn a_late_pando_withdrawal_cannot_revoke_the_next_login() {
+        let provider = Provider::new();
+        let old = Owner::Service(pando(5));
+        provider.publish_pando(pando(5), 1, b"old", 100, || true).unwrap();
+        provider.withdraw(old);
+        provider.publish_pando(pando(6), 2, b"new", 200, || true).unwrap();
+        provider.withdraw(old);
+        let live = Scope::Internal(Owner::Service(pando(6)));
+        let login = provider.pando_login(live, 150).unwrap();
+        assert_eq!(login.credentials(150), Some((2, &b"new\0"[..])));
+    }
+
+    #[test]
+    fn renewal_revokes_the_old_arguments_but_pins_storage_until_native_return() {
+        let provider = Provider::new();
+        let bound = pando(5);
+        let live = Scope::Internal(Owner::Service(bound));
+        provider.publish_pando(bound, 1, b"first", 100, || true).unwrap();
+        let login = provider.pando_login(live, 10).unwrap();
+        let (_, borrowed) = login.credentials(10).unwrap();
+        provider.publish_pando(bound, 1, b"second", 110, || true).unwrap();
+        assert!(login.credentials(11).is_none());
+        assert_eq!(provider.publish_pando(bound, 1, b"third", 120, || true).unwrap_err().kind(),
+                   io::ErrorKind::WouldBlock);
+        assert_eq!(borrowed, b"first\0");
+        drop(login);
+        provider.publish_pando(bound, 1, b"third", 120, || true).unwrap();
     }
 
     fn visit_bound(generation: u32) -> BoundService {
