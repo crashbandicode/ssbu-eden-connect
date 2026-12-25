@@ -5,6 +5,7 @@ pub(super) mod fixed_names;
 mod fixed_tls;
 mod park_io;
 use fixed_tls::Resource;
+use crate::relay::quickplay::pando::visit::StreamNote;
 
 pub(super) fn fixed_drained(bound: BoundService) -> bool {
     WEBSOCKETS.drained(bound) && fixed_tls::drained(bound)
@@ -89,9 +90,16 @@ unsafe extern "C" {
 #[skyline::hook(offset=0x2492c8, inline)]
 unsafe fn use_auth_url(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-    if mock_service() || fixed_names::selected().is_some() {
+    // A Pando visit too (P2 C15): its WebSocket routes accept only the https URL of the auth
+    // name, which the fixed visit's form gives; x4 stays the game's own URL (no mock URL).
+    if mock_service() || fixed_names::selected().is_some() || fixed_names::pando_selected().is_some() {
         ctx.registers[5].set_x(0);
     }
+}
+
+/// The class of SSC's answer to the game's WebSocket under a Pando visit; one relaxed add.
+fn pando_note(note: crate::relay::quickplay::pando::visit::StreamNote) {
+    crate::relay::quickplay::pando::visit::STREAM_NOTES.note(note);
 }
 
 // The facade copies x4 into the login work object's native URL string at
@@ -141,17 +149,24 @@ unsafe fn station_address(ctx: &mut InlineCtx) {
 #[skyline::hook(offset=0x224430, inline)]
 unsafe fn schedule_websocket(ctx: &mut InlineCtx) {
     ctx.registers[8].set_x(reject_websocket as *const () as u64);
-    let Some(bound) = live_owner() else { return };
-    let Ok(_permit) = park::permit(bound) else { return };
+    if !unsafe { schedule_owned(ctx) } && fixed_names::pando_selected().is_some() {
+        pando_note(crate::relay::quickplay::pando::visit::StreamNote::Owner);
+    }
+}
+
+unsafe fn schedule_owned(ctx: &mut InlineCtx) -> bool {
+    let Some(bound) = live_owner() else { return false };
+    let Ok(_permit) = park::permit(bound) else { return false };
     let object = ctx.registers[20].x() as usize;
-    if object == 0 { return; }
+    if object == 0 { return false; }
     let client = unsafe { ((object + 0x58) as *const usize).read() };
-    if !park_io::prepare_client(client, bound) { return; }
+    if !park_io::prepare_client(client, bound) { return false; }
     if !WEBSOCKETS.schedule(object, bound, client) {
         park_io::finish_run(client);
-        return;
+        return false;
     }
     ctx.registers[8].set_x(run_websocket as *const () as u64);
+    true
 }
 
 // The stock start result is false if it could not launch the runnable.
@@ -190,15 +205,21 @@ unsafe extern "C" fn run_websocket(object: *mut u8) {
         || {
             if let Some((owner, _)) = current_websocket().filter(|(key, _)| key.routed()) {
                 let allowed = fixed_names::selected().or_else(fixed_names::pando_selected).is_some_and(|bound| {
-                    owner.matches(ServiceScope::Private(bound))
-                        && unsafe { fixed_stream(bound, object, None) }.is_some()
+                    if !owner.matches(ServiceScope::Private(bound)) {
+                        if bound.service == super::ServiceId::Pando { pando_note(StreamNote::Owner); }
+                        return false;
+                    }
+                    unsafe { fixed_stream(bound, object, None) }.is_some()
                 });
                 if !allowed { unsafe { reject_websocket(object) }; return; }
             }
             let original = unsafe { std::mem::transmute::<usize, WsRun>(retail.base + WS_RUN) };
             unsafe { original(object) };
         }, park_io::finish_run);
-    if !ran { unsafe { reject_websocket(object) }; }
+    if !ran {
+        if fixed_names::pando_selected().is_some() { pando_note(StreamNote::Owner); }
+        unsafe { reject_websocket(object) };
+    }
 }
 
 // WS_RUN reads this exact CURLOPT_URL immediately before perform. For the
@@ -209,28 +230,44 @@ unsafe fn fixed_stream(
     let pando = bound.service == super::ServiceId::Pando;
     if !pando && !fixed_names::current_station(bound) { return None; }
     let url = unsafe { object.add(0x20).cast::<*const std::ffi::c_char>().read() };
-    if url.is_null() { return None; }
-    let text = unsafe { std::ffi::CStr::from_ptr(url) }.to_str().ok()?;
+    let text = if url.is_null() { None } else { unsafe { std::ffi::CStr::from_ptr(url) }.to_str().ok() };
     if pando {
-        // Only this visit's own scheduled Pando work, and only the auth route or the
-        // current Secure station, read lock-free; the route address is the destination.
-        let thread = unsafe { nn::os::GetCurrentThread() } as usize;
-        let owned = WEBSOCKETS.current(thread)
-            .is_some_and(|(key, _)| key.pando() && key.matches(ServiceScope::Private(bound)));
-        if !owned { return None; }
-        let stream = super::account::pando_stream_url(bound, text)?;
-        // Run start pins the station; the connect needs the same station generation (a
-        // repeated handoff to the same tuple is a new one) and the URL's exact endpoint.
-        return match target {
-            None => WEBSOCKETS.pin_station(thread, stream.station).then_some(stream.address),
-            Some(requested) => stream.pinned(WEBSOCKETS.pinned_station(thread)).filter(|address| *address == requested),
-        };
+        // Each answer is counted by class for the editor's `pando stream` line (P2 C15).
+        let answer = unsafe { pando_stream(bound, text, target) };
+        pando_note(match answer {
+            Ok((_, station)) if station == crate::relay::quickplay::pando::routes::AUTH_STREAM => StreamNote::Auth,
+            Ok(_) => StreamNote::Secure,
+            Err(note) => note,
+        });
+        return answer.ok().map(|(address, _)| address);
     }
+    let text = text?;
     super::account::with_companion(bound, |visit| {
         let guest = visit.stream_url(bound, text)?;
         if target.is_some_and(|requested| requested != guest) { return None; }
         visit.station_listener(bound, guest)
     })
+}
+
+/// The Pando arm of `fixed_stream`: the destination and the station generation, or the class
+/// of the miss. Only this visit's own scheduled Pando work, and only the auth route or the
+/// current Secure station, read lock-free; the route address is the destination.
+unsafe fn pando_stream(
+    bound: BoundService, text: Option<&str>, target: Option<SocketAddrV4>,
+) -> Result<(SocketAddrV4, u32), StreamNote> {
+    let thread = unsafe { nn::os::GetCurrentThread() } as usize;
+    let owned = WEBSOCKETS.current(thread)
+        .is_some_and(|(key, _)| key.pando() && key.matches(ServiceScope::Private(bound)));
+    if !owned { return Err(StreamNote::Owner); }
+    let stream = super::account::pando_stream_check(bound, text.ok_or(StreamNote::Url)?)?;
+    // Run start pins the station; the connect needs the same station generation (a
+    // repeated handoff to the same tuple is a new one) and the URL's exact endpoint.
+    match target {
+        None => WEBSOCKETS.pin_station(thread, stream.station).then_some((stream.address, stream.station))
+            .ok_or(StreamNote::Station),
+        Some(requested) => stream.pinned(WEBSOCKETS.pinned_station(thread)).filter(|address| *address == requested)
+            .map(|address| (address, stream.station)).ok_or(StreamNote::Connect),
+    }
 }
 
 fn current_websocket() -> Option<(websockets::ServiceKey, usize)> {

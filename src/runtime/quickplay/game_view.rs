@@ -128,6 +128,7 @@ unsafe extern "C" fn show_code(code: u64, caller: usize) {
     let Some(retail) = RETAIL.get() else { return };
     let (category, number) = ((code as u32).min(0xffff), ((code >> 32) as u32).min(0xffff));
     LEAVES.note(LeaveSource::Applet, category << 16 | number, 0, offset(retail, caller));
+    super::teardown_native::note_entry_error();
     unsafe { (retail.show_code)(code) }
 }
 
@@ -139,6 +140,7 @@ unsafe extern "C" fn show_result_entry() {
 unsafe extern "C" fn show_result(result: u32, caller: usize) {
     let Some(retail) = RETAIL.get() else { return };
     LEAVES.note(LeaveSource::AppletResult, result, 0, offset(retail, caller));
+    super::teardown_native::note_entry_error();
     unsafe { (retail.show_result)(result) }
 }
 

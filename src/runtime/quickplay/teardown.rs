@@ -420,6 +420,18 @@ pub(super) fn ended_at_main(key: u32, online_clear: bool, main_menu: bool, nativ
     online_clear && main_menu && native == u64::from(key) && ready == 0 && selected == 0 && save_waits
 }
 
+// The visit's entry ended on the title's own error before any Secure session of it existed
+// (P2 C15: the Online press raised the error applet, its OK brought the title back to Main).
+// No Back can be recorded (the setter edge needs the Secure observation) and the lease was
+// never lost, so neither witness above holds and L3 was dropped without a word. The visit
+// is whole at settled Main (native, readiness and selection are still its own); the error
+// was raised while it held native with nothing attached. The same Requested owner is
+// recorded, so L3 starts the park it would after a Back. Every private service alike.
+pub(super) fn entry_failed_at_main(key: u32, online_clear: bool, owner_at_main: bool, secure: bool,
+                                   entry_error: u32) -> bool {
+    key != 0 && online_clear && owner_at_main && !secure && entry_error == key
+}
+
 #[cfg(target_os = "switch")]
 mod active {
     use super::{Phase::*, Transition};
@@ -480,7 +492,9 @@ mod active {
             // L3 starts the park it names; the park keeps every one of its own witnesses.
             || super::ended_at_main(key, teardown_native::at_main(), local_scene::main_menu(),
                 NATIVE.load(Acquire), READY.load(Acquire), SELECTED.load(Acquire),
-                save_view::returning() && save_view::can_resume_park()))
+                save_view::returning() && save_view::can_resume_park())
+            || super::entry_failed_at_main(key, teardown_native::at_main(), old_at_main(key),
+                teardown_native::owns_secure_session(u64::from(key)), teardown_native::entry_error()))
     }
 
     // Retire only this private visit. A newer admission or a Failed owner
@@ -1086,6 +1100,43 @@ mod tests {
                 key, online_clear, main_menu, native, ready, selected, save_waits)));
             assert!(!change.busy());
         }
+    }
+
+    // P2 C15: the Online press raised the error applet before any Secure session (Eden row
+    // online-applet: 2056-2306, OK, back at Main); native, readiness and selection still the visit's.
+    #[test]
+    fn return_l3_after_an_entry_error_before_any_secure_session_records_the_owner_for_the_park() {
+        let at_main = super::owner_at_main(7, true, 7, 7, 7);
+        // Before C15 neither witness held here, and L3 was dropped without a word.
+        let before = |key| super::returned_to_main(true, false, at_main)
+            || super::ended_at_main(key, true, true, 7, 7, 7, true);
+        assert!(!Transition::new().switchable(7, before));
+        let change = Transition::new();
+        assert!(change.switchable(7, |key| before(key) || super::entry_failed_at_main(key, true, at_main, false, 7)));
+        assert_eq!(change.owner(Requested), Some(7));
+        assert!(!change.draining());
+        // Each witness is needed: still in Online, not the owner at Main, a Secure session
+        // (the Back path covers that), no error, or another visit's error.
+        let cases = [(false, true, false, 7), (true, false, false, 7), (true, true, true, 7), (true, true, false, 0),
+                     (true, true, false, 8)];
+        for (online_clear, owner_at_main, secure, error) in cases {
+            let change = Transition::new();
+            assert!(!change.switchable(7, |key| super::entry_failed_at_main(key, online_clear, owner_at_main, secure, error)));
+            assert!(!change.busy());
+        }
+        assert!(!super::entry_failed_at_main(0, true, true, false, 0), "no visit");
+        // A readiness or selection already withdrawn is the ended case, not this one.
+        assert!(!super::owner_at_main(7, true, 7, 0, 0));
+        // The gate and the hooks read the same witnesses (source scan; none of them runs on the host).
+        let gate = include_str!("teardown.rs");
+        assert!(gate.contains("|| super::entry_failed_at_main(key, teardown_native::at_main(), old_at_main(key),\n                teardown_native::owns_secure_session(u64::from(key)), teardown_native::entry_error()))"));
+        let native = include_str!("teardown_native.rs");
+        let note = &native[native.find("fn note_entry_error()").unwrap()..native.find("fn entry_error()").unwrap()];
+        assert!(note.contains("owns_secure_session(owner)") && !note.contains("lock") && !note.contains("event("));
+        let resume = &native[native.find("fn forget(").unwrap()..native.find("static ENTRY_ERROR").unwrap()];
+        assert_eq!(resume.matches("ENTRY_ERROR.compare_exchange(key, 0").count(), 2, "forget and re-entry clear it");
+        let view = include_str!("game_view.rs");
+        assert_eq!(view.matches("super::teardown_native::note_entry_error();").count(), 2, "both error applet imports");
     }
 
     #[test]

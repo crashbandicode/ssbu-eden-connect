@@ -149,7 +149,7 @@ fn valid_name(name: &str) -> bool {
 
 /// The only NSD substitution in the explicit fixture is one "-%." region
 /// marker. Compare against an exact provisioned name without allocating in a hook.
-fn matches_name(query: &str, configured: &str) -> bool {
+pub(crate) fn matches_name(query: &str, configured: &str) -> bool {
     let query = dns_name(query);
     let configured = dns_name(configured);
     if let Some((prefix, suffix)) = query.split_once("-%.") {

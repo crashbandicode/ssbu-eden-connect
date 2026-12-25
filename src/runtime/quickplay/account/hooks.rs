@@ -546,11 +546,12 @@ pub(in crate::runtime::quickplay) fn pando_stream(
     PROVIDER.routes.stream(bound.key(), host, port)
 }
 
-/// The visit's WebSocket URL: the auth route or the current Secure station. Lock-free.
-pub(in crate::runtime::quickplay) fn pando_stream_url(
+/// The visit's WebSocket URL: the auth route or the current Secure station, else the class of
+/// the miss for the `pando stream` line. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_stream_check(
     bound: crate::relay::quickplay::service::BoundService, url: &str,
-) -> Option<crate::relay::quickplay::pando::routes::Stream> {
-    PROVIDER.routes.stream_url(bound.key(), url)
+) -> Result<crate::relay::quickplay::pando::routes::Stream, crate::relay::quickplay::pando::visit::StreamNote> {
+    PROVIDER.routes.stream_check(bound.key(), url)
 }
 
 /// TLS setup on the running WebSocket: clear verification only for the selected Pando

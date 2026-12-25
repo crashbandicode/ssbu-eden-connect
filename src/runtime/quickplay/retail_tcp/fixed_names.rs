@@ -13,8 +13,21 @@ type ResolveFqdn = unsafe extern "C" fn(*mut u8, *const u8) -> u32;
 static ORIGINAL_NSD: OnceLock<ResolveFqdn> = OnceLock::new();
 
 unsafe extern "C" fn nsd(out: *mut u8, input: *const u8) -> u32 {
-    if !crate::runtime::quickplay::private_selected_this_boot() || super::super::destination() != Some(ServiceId::EdenNso) {
-        return ORIGINAL_NSD.get().map_or(NSD_MISS, |original| unsafe { original(out, input) });
+    let original = || ORIGINAL_NSD.get().map_or(NSD_MISS, |original| unsafe { original(out, input) });
+    if !crate::runtime::quickplay::private_selected_this_boot() { return original(); }
+    match super::super::destination() {
+        Some(ServiceId::EdenNso) => {}
+        // A live Pando visit: its auth name's environment pattern gets the auth name, as the
+        // console's nsd answers it (P2 C15). Every other name goes to nsd unchanged.
+        Some(ServiceId::Pando) if pando_selected().is_some() && !out.is_null() && !input.is_null() => {
+            let mut mapped = [0u8; 256];
+            let query = unsafe { std::slice::from_raw_parts(input, 256) };
+            if !crate::relay::quickplay::pando::auth_fqdn(query, &mut mapped) { return original(); }
+            unsafe { std::ptr::copy_nonoverlapping(mapped.as_ptr(), out, mapped.len()) };
+            crate::relay::quickplay::pando::visit::STREAM_NOTES.note(crate::relay::quickplay::pando::visit::StreamNote::NameMapped);
+            return 0;
+        }
+        _ => return original(),
     }
     if out.is_null() { return NSD_MISS; }
     if input.is_null() { return nsd_miss(unsafe { &mut *out.cast::<[u8; 256]>() }); }

@@ -213,6 +213,9 @@ pub(super) fn prepare_fixed(bound: BoundService) -> io::Result<()> {
     }
     state.packet = Some(vec![0; BUFFER].into_boxed_slice());
     state.fixed = Some(bound);
+    // A Pando visit records the game's error paths as a relay visit does (P2 C15): its
+    // `net leave why=...` lines; disarmed in `retire_fixed`.
+    if bound.service == ServiceId::Pando { crate::net_state::LEAVES.arm(true); }
     Ok(())
 }
 
@@ -221,6 +224,7 @@ pub(super) fn retire_fixed(bound: BoundService) {
     if state.fixed == Some(bound) {
         state.fixed = None;
         state.packet = None;
+        if bound.service == ServiceId::Pando { crate::net_state::LEAVES.arm(false); }
     }
 }
 

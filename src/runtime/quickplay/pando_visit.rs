@@ -5,7 +5,7 @@
 use super::{BoundService, ServiceId};
 use crate::helper::Runner;
 use crate::https::pando::live::{Fresh, Outcome};
-use crate::relay::quickplay::pando::{visit::{secure_line, Jobs, OpenFailure, Renewal, Stage}, RouteSet, StationClass};
+use crate::relay::quickplay::pando::{visit::{secure_line, Jobs, OpenFailure, Renewal, Stage, STREAM_NOTES}, RouteSet, StationClass};
 use std::{io, sync::{Mutex, MutexGuard, PoisonError}};
 
 /// What the open verified, kept until the private image attaches.
@@ -64,13 +64,14 @@ pub(super) fn service(bound: BoundService, key: u64, stage: &mut Stage<Box<Prepa
     if super::preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
     super::switch::publish_ready(key)?;
     stage.published();
-    *live() = Some(Live { key, renewal: Renewal::new(renew_at, expires_at) });
+    *live() = Some(Live { key, renewal: Renewal::new(renew_at, expires_at), streams: STREAM_NOTES.snapshot() });
     crate::runtime::event(Jobs::Ok.line());
     Ok(Some(bound.service))
 }
 
-/// The live visit's renewal. Editor thread only; no hook takes this lock.
-struct Live { key: u64, renewal: Renewal }
+/// The live visit's renewal, and the `pando stream` classes it already wrote (P2 C15). Editor
+/// thread only; no hook takes this lock (the hooks only count, in `STREAM_NOTES`).
+struct Live { key: u64, renewal: Renewal, streams: [u32; 9] }
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 /// The renewal's account jobs, on one helper thread kept for good; the answer names its key.
 static JOBS: Mutex<Runner<(u64, Outcome)>> = Mutex::new(Runner::new());
@@ -91,6 +92,8 @@ fn renew(bound: BoundService, key: u64) {
             crate::runtime::event(secure_line(StationClass::of(station.ip)));
         }
     }
+    // How SSC answered the game's WebSockets since the last pass: one line per class.
+    STREAM_NOTES.report(&mut visit.streams, |line| crate::runtime::event(line));
     let mut jobs = jobs();
     if jobs.is_finished() {
         // An answer for an earlier visit is dropped.

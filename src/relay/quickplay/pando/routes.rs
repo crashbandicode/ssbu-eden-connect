@@ -231,8 +231,21 @@ impl PandoRoutes {
 
     /// The visit's WebSocket URL (`https://host[:port]/…`), as `stream`.
     pub fn stream_url(&self, owner: u64, url: &str) -> Option<Stream> {
-        let (host, port) = crate::relay::quickplay::eden_nso::https_authority(url)?;
-        self.stream(owner, host, port)
+        self.stream_check(owner, url).ok()
+    }
+
+    /// `stream_url` with the class of a miss, for the `pando stream` line: not an https URL
+    /// (`Url`); a host that is neither the auth name on `AUTH_PORT` nor an IPv4 literal
+    /// (`Name`); the auth name with no auth route (`Route`); a literal that is not the current
+    /// Secure station on its port (`Station`).
+    pub fn stream_check(&self, owner: u64, url: &str) -> Result<Stream, super::visit::StreamNote> {
+        use super::visit::StreamNote;
+        let (host, port) = crate::relay::quickplay::eden_nso::https_authority(url).ok_or(StreamNote::Url)?;
+        if port == AUTH_PORT && host.as_bytes() == super::AUTH_NAME.to_bytes() {
+            return self.stream(owner, host, port).ok_or(StreamNote::Route);
+        }
+        if host.parse::<Ipv4Addr>().is_err() { return Err(StreamNote::Name); }
+        self.stream(owner, host, port).ok_or(StreamNote::Station)
     }
 
     /// Whether the game's TLS setup on this thread may clear certificate verification: only
@@ -726,6 +739,33 @@ mod tests {
         assert_eq!(routes.url_address(OWNER + 1, &auth), None);
         assert!(routes.clear(OWNER));
         assert_eq!(routes.url_address(OWNER, &auth), None);
+    }
+
+    #[test]
+    fn a_stream_miss_names_its_class_and_a_hit_is_unchanged() {
+        use super::super::visit::StreamNote;
+        let name = super::super::AUTH_NAME.to_str().unwrap();
+        let auth = format!("https://{name}/v1/login");
+        // Eden's nsd stub left the environment marker in: not the auth name.
+        let unmapped = "https://g23380901-%.s.n.srv.nintendo.net/v1/login";
+        assert_eq!(PandoRoutes::new().stream_check(OWNER, &auth), Err(StreamNote::Route), "no visit");
+        let routes = published();
+        assert_eq!(routes.stream_check(OWNER, &auth), Ok(Stream { address: SocketAddrV4::new(AUTH, AUTH_PORT), station: AUTH_STREAM }));
+        assert_eq!(routes.stream_check(OWNER + 1, &auth), Err(StreamNote::Route));
+        for (url, class) in [
+            (unmapped, StreamNote::Name),
+            (&format!("http://{name}/"), StreamNote::Url),
+            (&format!("wss://{name}/"), StreamNote::Url),
+            ("", StreamNote::Url),
+            (&format!("https://{name}:80/"), StreamNote::Name),
+            ("https://pandoproject.net/", StreamNote::Name),
+            ("https://203.0.113.20:4433/", StreamNote::Station),
+        ] {
+            assert_eq!(routes.stream_check(OWNER, url), Err(class), "{url}");
+            assert_eq!(routes.stream_url(OWNER, url), None, "{url}");
+        }
+        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
+        assert_eq!(routes.stream_check(OWNER, "https://203.0.113.20:4433/").map(|s| s.station), Ok(1));
     }
 
     #[test]

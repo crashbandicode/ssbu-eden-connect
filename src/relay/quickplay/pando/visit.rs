@@ -161,6 +161,83 @@ pub const fn secure_line(class: super::StationClass) -> &'static str {
     }
 }
 
+/// How SSC answered the game's login and Secure WebSockets under a Pando visit, by class only
+/// (P2 C15). The hooks count; the editor writes one line for each class that moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamNote {
+    /// The nsd arm gave the game the auth name for its environment pattern.
+    NameMapped,
+    /// The WebSocket started on the visit's auth route, or on the current Secure station.
+    Auth,
+    Secure,
+    /// Not this visit's own scheduled work (no live owner, permit or schedule).
+    Owner,
+    /// Not an https URL.
+    Url,
+    /// Neither the auth name on its port nor an IPv4 literal.
+    Name,
+    /// The auth name, with no auth route published.
+    Route,
+    /// A literal that is not the current Secure station on its port, or a stale pin.
+    Station,
+    /// cURL's connect target was not the URL's route.
+    Connect,
+}
+
+impl StreamNote {
+    pub const ALL: [Self; 9] = [Self::NameMapped, Self::Auth, Self::Secure, Self::Owner, Self::Url,
+                                Self::Name, Self::Route, Self::Station, Self::Connect];
+
+    pub const fn line(self) -> &'static str {
+        match self {
+            Self::NameMapped => "pando login name mapped",
+            Self::Auth => "pando stream route=auth",
+            Self::Secure => "pando stream route=secure",
+            Self::Owner => "pando stream ended reason=owner",
+            Self::Url => "pando stream ended reason=url",
+            Self::Name => "pando stream ended reason=name",
+            Self::Route => "pando stream ended reason=route",
+            Self::Station => "pando stream ended reason=station",
+            Self::Connect => "pando stream ended reason=connect",
+        }
+    }
+}
+
+/// One counter per `StreamNote`. Game hooks add one (one relaxed atomic add: no lock, no
+/// allocation, no wait); the editor compares with what it already wrote.
+pub struct StreamNotes([std::sync::atomic::AtomicU32; 9]);
+
+impl StreamNotes {
+    pub const fn new() -> Self { Self([const { std::sync::atomic::AtomicU32::new(0) }; 9]) }
+
+    /// Game hook.
+    #[inline]
+    pub fn note(&self, note: StreamNote) {
+        self.0[note as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The counts now; a new visit starts from here, so an earlier visit's notes stay unwritten.
+    pub fn snapshot(&self) -> [u32; 9] {
+        std::array::from_fn(|i| self.0[i].load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Editor: each class that moved since `shown`, in `ALL` order, once.
+    pub fn report(&self, shown: &mut [u32; 9], mut line: impl FnMut(&'static str)) {
+        let now = self.snapshot();
+        for note in StreamNote::ALL {
+            if now[note as usize] != shown[note as usize] { line(note.line()); }
+        }
+        *shown = now;
+    }
+}
+
+impl Default for StreamNotes {
+    fn default() -> Self { Self::new() }
+}
+
+/// The live counters (P2 C15).
+pub static STREAM_NOTES: StreamNotes = StreamNotes::new();
+
 /// One live visit's renewal: when it runs next, and which lines it still owes.
 #[derive(Debug)]
 pub struct Renewal {
@@ -274,6 +351,36 @@ mod tests {
         for jobs in [Jobs::Ok, Jobs::SignedOut, Jobs::Barred, Jobs::Failed] {
             let line = jobs.line();
             assert!(!line.to_ascii_lowercase().contains("refus") && !line.bytes().any(|b| b.is_ascii_digit()), "{line}");
+        }
+    }
+
+    #[test]
+    fn stream_notes_are_written_once_per_class_that_moved_and_by_class_only() {
+        let notes = StreamNotes::new();
+        let mut shown = notes.snapshot();
+        let mut lines = Vec::new();
+        notes.report(&mut shown, |l| lines.push(l));
+        assert!(lines.is_empty(), "nothing moved");
+        notes.note(StreamNote::Name);
+        notes.note(StreamNote::NameMapped);
+        notes.note(StreamNote::Name);
+        notes.report(&mut shown, |l| lines.push(l));
+        assert_eq!(lines, ["pando login name mapped", "pando stream ended reason=name"]);
+        lines.clear();
+        notes.report(&mut shown, |l| lines.push(l));
+        assert!(lines.is_empty(), "written once");
+        // A new visit starts from the counts at its publication.
+        notes.note(StreamNote::Owner);
+        let mut fresh = notes.snapshot();
+        notes.note(StreamNote::Auth);
+        notes.report(&mut fresh, |l| lines.push(l));
+        assert_eq!(lines, ["pando stream route=auth"]);
+        for (index, note) in StreamNote::ALL.into_iter().enumerate() {
+            assert_eq!(note as usize, index);
+            let line = note.line();
+            assert!(line.starts_with("pando "), "{line}");
+            assert!(!line.to_ascii_lowercase().contains("refus") && !line.bytes().any(|b| b.is_ascii_digit()), "{line}");
+            assert!(!line.contains('.') && !line.contains(':'), "no name or address: {line}");
         }
     }
 

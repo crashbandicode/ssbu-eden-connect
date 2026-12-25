@@ -45,10 +45,29 @@ pub(super) fn old_idle(key: u32) -> bool {
 
 pub(super) fn forget(key: u32) {
     OBSERVATION.update(key, |_| Some(0));
+    let _ = ENTRY_ERROR.compare_exchange(key, 0, AcqRel, Acquire);
 }
 
 pub(super) fn resume_secure(key: u32) {
     OBSERVATION.resume_secure(key);
+    // The same visit enters Online again: an earlier entry's error no longer stands.
+    let _ = ENTRY_ERROR.compare_exchange(key, 0, AcqRel, Acquire);
+}
+
+// The visit that held native when the title raised its error applet before any Secure
+// session of it existed (P2 C15): its entry ended on the title's own error, e.g. a login
+// that never started. Written by the two error applet imports; read by the L3 gate.
+static ENTRY_ERROR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Game hook (the error applet imports): two loads, at most one store. No lock or allocation.
+pub(super) fn note_entry_error() {
+    let owner = super::NATIVE.load(Acquire);
+    if owner == 0 || owns_secure_session(owner) || !super::private_selected_this_boot() { return; }
+    if let Ok(key) = u32::try_from(owner) { ENTRY_ERROR.store(key, Release); }
+}
+
+pub(super) fn entry_error() -> u32 {
+    ENTRY_ERROR.load(Acquire)
 }
 
 fn observed_generation(observation: u64) -> u32 {
