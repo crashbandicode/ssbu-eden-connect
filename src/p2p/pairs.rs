@@ -1479,6 +1479,8 @@ struct Succession {
     asking: Option<(Box<Candidacy>, u64)>,
     /// This guest's lease of the room: it is the one that takes it.
     lease: Option<Lease>,
+    /// Sealed on the old term, released to followers only after local install.
+    invitations: Vec<(Id, Transport, Box<[u8]>)>,
     /// The member that took the room with this guest's vote, and its certificate.
     host: Option<(Id, Box<[u8]>)>,
     /// This guest's part is over: it took the room, follows the member that did, or
@@ -1951,6 +1953,14 @@ impl Pairs {
     /// the members that follow. Whether the host's queue took it; once.
     pub(crate) fn report(&mut self, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
         let Some(succession) = self.succession.as_mut().filter(|succession| succession.report) else { return false };
+        // A follower that verifies the lease gives up its old connection.
+        // Only an installed server may invite it to do so. As for Link::say,
+        // offer the same sealed bytes via the old hub on a direct send error.
+        for (member, path, frame) in succession.invitations.drain(..) {
+            if !matches!(path, Transport::Direct(to) if send(Path::Direct(to), &frame)) {
+                send(Path::Hub(&member), &frame);
+            }
+        }
         let sealed = succession.attached.as_deref().and_then(|note| self.control.seal_authority_message(note, &mut self.frame[..]));
         let Some(n) = sealed else { return false };
         // A sealed frame is used up: one the queue does not take is not offered again.
@@ -2086,6 +2096,7 @@ impl Pairs {
         s.kept = true;
         s.settled = true;
         s.report = false;
+        s.invitations.clear();
         s.attached = None;
         self.outbox.clear();
         self.mail.clear();
@@ -2194,7 +2205,14 @@ impl Pairs {
             // A vote that does not verify gives no lease: asked again on the next pass.
             let Some((lease, n)) = asking.close(elector, now, &mut message) else { return };
             succession.lease = Some(lease);
-            for link in links.iter_mut().filter(|link| elector.votes_with(&link.member)) { link.say(&message[..n], &mut frame[..], send); }
+            for link in links.iter_mut().filter(|link| elector.votes_with(&link.member)) {
+                if succession.stage.is_none() {
+                    link.say(&message[..n], &mut frame[..], send);
+                } else if let Some((path, len)) = link.session.seal_authority(&message[..n], &mut frame[..]) {
+                    // One per follower, while the old pair identity is still valid.
+                    succession.invitations.push((link.member, path, frame[..len].into()));
+                }
+            }
         }
     }
 
@@ -5191,11 +5209,16 @@ mod tests {
         assert!(room.hand_over(&mut driver));
         room.run(&mut driver, |room| (0..2).any(|i| room.succession(i).lease.is_some()));
         let first = (0..2).find(|&i| room.succession(i).lease.is_some()).unwrap();
+        // The follower cannot abandon its old room on a lease alone.
+        room.step(&mut driver, &[]);
+        assert!(room.succession(1 - first).host.is_none());
+        assert_eq!(room.succession(first).invitations.len(), 1);
         let route = Route::read(&room.packet(first, 1 - first, b"waiting")).unwrap().0;
         let pairs = &mut room.members[first].pairs;
         assert!(matches!(pairs.succession(room.now, 1_000_000), Some(Role::Host { .. })));
         // The Switch caller fails in Attempt::taken, before it owns the server.
         assert!(pairs.keep_room() && pairs.kept());
+        assert!(pairs.succession.as_ref().unwrap().invitations.is_empty());
         assert!(!pairs.report(&mut |_, _| panic!("false completion")));
         assert!(!pairs.holds(route));
         assert!(pairs.succession(room.now + 1, 0).is_none());
