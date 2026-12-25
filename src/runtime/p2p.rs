@@ -1098,7 +1098,7 @@ impl Attempt {
         // Sample after setup, immediately before the adapter starts its own clock.
         let origin = now_ms();
         let room = if self.host {
-            SecureRendezvous::new_host(dht, crate::model::RoomSeats::BY_CODE.get(), code, self.lan, utc, origin, &mut fill)
+            SecureRendezvous::new_host_with_policy(dht, (crate::model::RoomSeats::BY_CODE.get(), crate::p2p::transfer_policy::BY_CODE), code, self.lan, utc, origin, &mut fill)
         } else {
             // A guest joins only a host that grants it a seat: before its first tick.
             SecureRendezvous::new(dht, Side::Guest, code, self.lan, utc, origin, &mut fill).map(|mut room| { room.require_grant(); room })
