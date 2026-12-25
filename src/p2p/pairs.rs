@@ -3815,7 +3815,9 @@ mod tests {
             member.pairs.watch();
         }
         let before = participant::calls();
-        let mut seen: Vec<(Vec<(bool, Vec<u8>)>, Vec<Vec<u8>>)> = Vec::new();
+        // What was sent (on the Direct arm?) and what the other guest read.
+        type Seen = (Vec<(bool, Vec<u8>)>, Vec<Vec<u8>>);
+        let mut seen: Vec<Seen> = Vec::new();
         for room in [&mut plain, &mut party] {
             let (packet, now) = (room.packet(0, 1, b"direct and unchanged"), room.now);
             let mut sent = Vec::new();
@@ -3830,7 +3832,7 @@ mod tests {
             for (_, frame) in &sent { assert!(member.pairs.inbox().offer(from, frame)); }
             let mut got = Vec::new();
             while let Some(packet) = member.pairs.direct(now, &mut noise, &mut |_, _| true) { got.push(packet.to_vec()); }
-            assert_eq!(got, [packet.clone()]);
+            assert_eq!(got, std::slice::from_ref(&packet));
             room.members[0].pairs.tick(now, &mut |_, _| true);
             seen.push((sent, got));
         }
@@ -3841,6 +3843,13 @@ mod tests {
         assert!(member.pairs.inbox().offer(stranger(), &envelope([7; 16])));
         assert!(member.pairs.direct(party.now, &mut noise, &mut |_, _| true).is_none());
         assert_eq!(participant::calls(), before + 1);
+        // The pass's relay turn: a call with participant state, none without it.
+        member.pairs.participate(party.now, &mut |_, _| true);
+        plain.members[1].pairs.participate(plain.now, &mut |_, _| true);
+        assert_eq!(participant::calls(), before + 2);
+        assert_eq!((party.members[1].pairs.relay_dropped(), plain.members[1].pairs.relay_dropped()), (0, 0));
+        // A relay envelope leaves like a direct datagram (the room's carry writes both alike).
+        assert!(matches!(wire_of(Path::Via(stranger()), b"EDMR"), Wire::Direct(to, _) if to == stranger()));
     }
 
     #[test]
