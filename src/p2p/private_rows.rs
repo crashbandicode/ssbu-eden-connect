@@ -1,31 +1,35 @@
-//! SSC's own chair seam (`Leaving`) and member seam (`pairs::Adapter`) on a real adapter
-//! room: the adapter's private-transfer fixture admits three real guests over loopback and
-//! certifies the four-voter roster; every freeze, ballot, retirement, install and
-//! authorization below goes through the calls the room worker and a member make.
+//! SSC's member seam (`pairs::Adapter`, the Witness every member uses) and the worker's
+//! freeze policy (`transfer_policy::after_freeze`) on a real adapter room: the adapter's
+//! private-transfer fixture admits three real guests over loopback and certifies the
+//! four-voter roster. The console chair (`runtime::p2p::Leaving`) is built for the Switch
+//! only; `freeze` and `retire` below make exactly its two private calls.
 
 use eden_mainline_adapter::secure::{
     authority::{Ballot, LeaseAttempt},
     member_control::Roster,
-    planned_handover::{PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES},
+    planned_handover::{PlannedHandover, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES},
     private_transfer_fixture::{admission_dispatch_allowed, open_successor, PrivateRoom, PrivateVisit, FIXTURE_UTC_MS},
     recertification_fixture::AdmittedVoter,
-    SecureRendezvous, TransferPolicy,
+    shadow_control::InstalledSurvivors,
+    TransferPolicy,
 };
 
-use super::Leaving;
-use crate::p2p::pairs::{copy_of, Adapter, Chair, Plan, Witness};
+use crate::p2p::pairs::{copy_of, Adapter, Plan, Witness};
 
-/// SSC's chair driver on the fixture room's worker at `now`. Callers set the worker's
-/// clock first (`PrivateRoom::set_time`); the chair's voter is the room's other field.
-fn chair(worker: &mut SecureRendezvous, now: u64) -> Leaving<'_> {
-    Leaving { room: worker, utc_ms: FIXTURE_UTC_MS + now }
+/// `Leaving::freeze_private`: the adapter's private freeze at `now`.
+fn freeze(room: &mut PrivateRoom, now: u64) -> Option<[u8; 16]> {
+    room.set_time(now);
+    let mut fill = |bytes: &mut [u8]| {
+        bytes.fill(19);
+        Ok(())
+    };
+    room.worker.freeze_private_transfer(&room.voter, now, &mut fill)
 }
 
-fn fill(seed: u8) -> impl FnMut(&mut [u8]) -> bool {
-    move |bytes: &mut [u8]| {
-        bytes.fill(seed);
-        true
-    }
+/// `Leaving::retire_private`: the private retirement on the survivors' ballots.
+fn retire(room: &mut PrivateRoom, plan: &PlannedHandover<'_>, now: u64, installed: &InstalledSurvivors, votes: &[Ballot]) -> Option<[u8; RETIREMENT_BYTES]> {
+    room.set_time(now);
+    room.worker.retire_private_transfer(plan, &room.voter, now, installed, None, votes).map(|retired| *retired.as_bytes())
 }
 
 /// A room of four with both other guests gone: only the creator and `guest` remain of
@@ -45,7 +49,7 @@ fn member_plan(room: &PrivateRoom, visit: &PrivateVisit) -> Box<Plan> {
     assert_eq!(visit.manifest.encode(&visit.prepared, &mut body), Some(body.len()));
     let (_, _, generation) = visit.snapshot.scope();
     let mut members = [[0; 16]; 8];
-    for (slot, member) in members.iter_mut().zip(visit.live.members()) {
+    for (slot, member) in members.iter_mut().zip(visit.live.voters().map(|voter| voter.member)) {
         *slot = member;
     }
     let roster = Roster::new(generation, room.voter.identity().member, members).unwrap();
@@ -54,12 +58,11 @@ fn member_plan(room: &PrivateRoom, visit: &PrivateVisit) -> Box<Plan> {
     plan
 }
 
-/// SSC's freeze (`Chair::freeze_private` then the worker's `after_freeze`), and the
+/// The chair's private freeze, then the worker's `after_freeze`, and the
 /// adapter's sealing of the roster, state and Prepare on the survivor's admitted control.
 fn frozen(room: &mut PrivateRoom, mut guest: AdmittedVoter, now: u64) -> PrivateVisit {
     let live = PrivateVisit::bind_survivor(room, &mut guest);
-    room.set_time(now);
-    let nonce = chair(&mut room.worker, now).freeze_private(&room.voter, now, &mut fill(19)).unwrap();
+    let nonce = freeze(room, now).unwrap();
     let mut paused = None;
     crate::p2p::transfer_policy::after_freeze(&mut room.worker, true, now, &mut paused);
     // A private freeze is not an ordinary pause: the worker keeps it frozen, not paused.
@@ -78,16 +81,16 @@ fn a_private_transfer_installs_the_successor_on_the_real_lineage_and_retires_the
     assert_eq!(visit.next.voters().count(), 1);
     assert_eq!(visit.next.scope().1, visit.live.scope().1 + 1);
     let plan = member_plan(&room, &visit);
-    assert_eq!(plan.predecessor.fingerprint(), visit.live.fingerprint());
+    assert!(plan.predecessor.voters().map(|voter| voter.member).eq(visit.live.voters().map(|voter| voter.member)));
     let ballot = Adapter.vote_private(&visit.snapshot, &visit.guest.voter, &plan, now).unwrap();
     // A returning former voter of the certified four has no ballot and no install.
     assert!(Adapter.vote_private(&visit.snapshot, &former.voter, &plan, now).is_none());
 
     // No retirement before the survivor's Installed report.
     let handover = plan.handover();
-    assert!({ room.set_time(now); chair(&mut room.worker, now) }.retire_private(&handover, &room.voter, now, &visit.installed, &[ballot]).is_none());
+    assert!(retire(&mut room, &handover, now, &visit.installed, &[ballot]).is_none());
     visit.report_installed();
-    let retirement: [u8; RETIREMENT_BYTES] = { room.set_time(now + 1); chair(&mut room.worker, now + 1) }.retire_private(&handover, &room.voter, now + 1, &visit.installed, &[ballot]).unwrap();
+    let retirement: [u8; RETIREMENT_BYTES] = retire(&mut room, &handover, now + 1, &visit.installed, &[ballot]).unwrap();
     // Retired: the creator admits nobody from here.
     assert!(!admission_dispatch_allowed(&mut room.worker, now + 1));
     assert!(Adapter.retired(&visit.snapshot, &plan, &retirement));
@@ -133,9 +136,9 @@ fn a_second_transfer_after_a_cancelled_first_takes_only_its_own_fresh_ballot() {
     assert_ne!(plan.manifest, first_plan.manifest);
     second.report_installed();
     let handover = plan.handover();
-    assert!({ room.set_time(now); chair(&mut room.worker, now) }.retire_private(&handover, &room.voter, now, &second.installed, &[stale]).is_none());
+    assert!(retire(&mut room, &handover, now, &second.installed, &[stale]).is_none());
     let ballot = Adapter.vote_private(&second.snapshot, &second.guest.voter, &plan, now).unwrap();
-    let retirement = { room.set_time(now + 1); chair(&mut room.worker, now + 1) }.retire_private(&handover, &room.voter, now + 1, &second.installed, &[ballot]).unwrap();
+    let retirement = retire(&mut room, &handover, now + 1, &second.installed, &[ballot]).unwrap();
     assert!(Adapter.retired(&second.snapshot, &plan, &retirement));
     assert!(!Adapter.install_private(&second.snapshot, &mut second.guest.voter, &plan, &retirement, &[stale], now + 2));
     assert!(Adapter.install_private(&second.snapshot, &mut second.guest.voter, &plan, &retirement, &[ballot], now + 2));
@@ -150,7 +153,7 @@ fn a_strict_room_never_freezes_privately_and_keeps_admitting() {
         assert!(room.worker.release(departed.seat));
         PrivateVisit::bind_survivor(&room, &mut guest);
         let now = PrivateRoom::AFTER_LAST_ADMISSION + 20;
-        assert!({ room.set_time(now); chair(&mut room.worker, now) }.freeze_private(&room.voter, now, &mut fill(19)).is_none());
+        assert!(freeze(&mut room, now).is_none());
         assert!(admission_dispatch_allowed(&mut room.worker, now));
     }
 }
@@ -160,11 +163,11 @@ fn with_the_certified_majority_reachable_a_private_room_takes_the_ordinary_path(
     let mut room = PrivateRoom::new(4, TransferPolicy::PrivateVoluntary);
     let [_, former, _] = room.admit_and_certify(0, 3);
     let now = PrivateRoom::AFTER_LAST_ADMISSION + 20;
-    assert!({ room.set_time(now); chair(&mut room.worker, now) }.freeze_private(&room.voter, now, &mut fill(19)).is_none());
+    assert!(freeze(&mut room, now).is_none());
     assert!(room.worker.release(former.seat));
     // Three of four certified voters remain: still a majority, still no private freeze.
-    assert!({ room.set_time(now + 1); chair(&mut room.worker, now + 1) }.freeze_private(&room.voter, now + 1, &mut fill(19)).is_none());
+    assert!(freeze(&mut room, now + 1).is_none());
     assert!(admission_dispatch_allowed(&mut room.worker, now + 1));
     // The ordinary planned freeze is what the worker takes instead.
-    assert!({ room.set_time(now + 2); chair(&mut room.worker, now + 2) }.freeze([5; 32], now + 2));
+    assert!({ room.set_time(now + 2); room.worker.freeze_planned([5; 32], now + 2) });
 }

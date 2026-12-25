@@ -12,6 +12,9 @@ pub(crate) mod lan_online;
 #[cfg(test)]
 mod joiners;
 pub(crate) mod pairs;
+// The member seam on the adapter's real private-transfer fixture (host debug tests).
+#[cfg(all(test, debug_assertions))]
+mod private_rows;
 pub(crate) mod routing_cache;
 pub(crate) mod state;
 pub(crate) mod transfer_policy;
