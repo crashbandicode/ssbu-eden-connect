@@ -19,10 +19,15 @@ unsafe extern "C" fn nsd(out: *mut u8, input: *const u8) -> u32 {
         Some(ServiceId::EdenNso) => {}
         // A live Pando visit: its auth name's environment pattern gets the auth name, as the
         // console's nsd answers it (P2 C15). Every other name goes to nsd unchanged.
-        Some(ServiceId::Pando) if pando_selected().is_some() && !out.is_null() && !input.is_null() => {
+        Some(ServiceId::Pando) if !out.is_null() && !input.is_null() => {
+            let Some(bound) = pando_login() else { return original() };
             let mut mapped = [0u8; 256];
             let query = unsafe { std::slice::from_raw_parts(input, 256) };
-            if !crate::relay::quickplay::pando::auth_fqdn(query, &mut mapped) { return original(); }
+            if !crate::relay::quickplay::pando::auth_fqdn(query, &mut mapped)
+                || pando_login() != Some(bound)
+            {
+                return original();
+            }
             unsafe { std::ptr::copy_nonoverlapping(mapped.as_ptr(), out, mapped.len()) };
             crate::relay::quickplay::pando::visit::STREAM_NOTES.note(crate::relay::quickplay::pando::visit::StreamNote::NameMapped);
             return 0;
@@ -60,6 +65,13 @@ pub(super) fn pando_selected() -> Option<BoundService> {
         ServiceScope::Private(bound) if bound.service == ServiceId::Pando => Some(bound),
         _ => None,
     }
+}
+
+/// The attempt ends before withdrawal clears the routes and readiness.
+/// The login hooks must stand down as soon as retirement starts.
+pub(super) fn pando_login() -> Option<BoundService> {
+    let bound = pando_selected()?;
+    super::super::PANDO_ATTEMPT.is(u64::from(bound.generation.get())).then_some(bound)
 }
 
 /// The Pando arm of `secure_station`: the handed-over endpoint becomes the visit's next

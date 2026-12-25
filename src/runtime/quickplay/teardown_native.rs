@@ -59,11 +59,16 @@ pub(super) fn resume_secure(key: u32) {
 // that never started. Written by the two error applet imports; read by the L3 gate.
 static ENTRY_ERROR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Game hook (the error applet imports): two loads, at most one store. No lock or allocation.
-pub(super) fn note_entry_error() {
-    let owner = super::NATIVE.load(Acquire);
-    if owner == 0 || owns_secure_session(owner) || !super::private_selected_this_boot() { return; }
-    if let Ok(key) = u32::try_from(owner) { ENTRY_ERROR.store(key, Release); }
+/// Call the original once. Publish only after it returns to the same private owner.
+pub(super) fn show_entry_error(show: impl FnOnce()) {
+    let current = || {
+        let owner = super::NATIVE.load(Acquire);
+        if owner == 0 || owns_secure_session(owner) || !super::private_selected_this_boot() { return 0; }
+        u32::try_from(owner).unwrap_or(0)
+    };
+    if let Some(key) = teardown::completed_entry_error(current, show) {
+        ENTRY_ERROR.store(key, Release);
+    }
 }
 
 pub(super) fn entry_error() -> u32 {

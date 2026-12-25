@@ -62,9 +62,11 @@ pub(super) fn service(bound: BoundService, key: u64, stage: &mut Stage<Box<Prepa
     let (renew_at, expires_at) = super::account::publish_pando_visit(bound, &prepared.fresh, prepared.routes)?;
     // From here a failure leaves the visit published; the entry's retirement withdraws it.
     if super::preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
+    // Take the baseline before a title callback can report this visit's first lookup.
+    let streams = STREAM_NOTES.snapshot();
     super::switch::publish_ready(key)?;
     stage.published();
-    *live() = Some(Live { key, renewal: Renewal::new(renew_at, expires_at), streams: STREAM_NOTES.snapshot() });
+    *live() = Some(Live { key, renewal: Renewal::new(renew_at, expires_at), streams });
     crate::runtime::event(Jobs::Ok.line());
     Ok(Some(bound.service))
 }

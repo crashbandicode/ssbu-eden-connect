@@ -92,7 +92,7 @@ unsafe fn use_auth_url(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
     // A Pando visit too (P2 C15): its WebSocket routes accept only the https URL of the auth
     // name, which the fixed visit's form gives; x4 stays the game's own URL (no mock URL).
-    if mock_service() || fixed_names::selected().is_some() || fixed_names::pando_selected().is_some() {
+    if mock_service() || fixed_names::selected().is_some() || fixed_names::pando_login().is_some() {
         ctx.registers[5].set_x(0);
     }
 }

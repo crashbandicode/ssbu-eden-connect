@@ -420,6 +420,14 @@ pub(super) fn ended_at_main(key: u32, online_clear: bool, main_menu: bool, nativ
     online_clear && main_menu && native == u64::from(key) && ready == 0 && selected == 0 && save_waits
 }
 
+// Only a returned applet can witness a failure. Never credit a new owner with
+// an older entry's error, even when the owner was absent on the way in.
+pub(super) fn completed_entry_error(current: impl Fn() -> u32, show: impl FnOnce()) -> Option<u32> {
+    let key = current();
+    show();
+    (key != 0 && current() == key).then_some(key)
+}
+
 // The visit's entry ended on the title's own error before any Secure session of it existed
 // (P2 C15: the Online press raised the error applet, its OK brought the title back to Main).
 // No Back can be recorded (the setter edge needs the Secure observation) and the lease was
@@ -1131,12 +1139,29 @@ mod tests {
         let gate = include_str!("teardown.rs");
         assert!(gate.contains("|| super::entry_failed_at_main(key, teardown_native::at_main(), old_at_main(key),\n                teardown_native::owns_secure_session(u64::from(key)), teardown_native::entry_error()))"));
         let native = include_str!("teardown_native.rs");
-        let note = &native[native.find("fn note_entry_error()").unwrap()..native.find("fn entry_error()").unwrap()];
+        let note = &native[native.find("fn show_entry_error(").unwrap()..native.find("fn entry_error()").unwrap()];
         assert!(note.contains("owns_secure_session(owner)") && !note.contains("lock") && !note.contains("event("));
         let resume = &native[native.find("fn forget(").unwrap()..native.find("static ENTRY_ERROR").unwrap()];
         assert_eq!(resume.matches("ENTRY_ERROR.compare_exchange(key, 0").count(), 2, "forget and re-entry clear it");
         let view = include_str!("game_view.rs");
-        assert_eq!(view.matches("super::teardown_native::note_entry_error();").count(), 2, "both error applet imports");
+        assert_eq!(view.matches("super::teardown_native::show_entry_error(||").count(), 2, "both error applet imports");
+    }
+
+    #[test]
+    fn the_applet_must_return_to_the_same_pre_secure_entry() {
+        use std::cell::Cell;
+        for (before, after, expected) in [
+            (7, 7, Some(7)), (0, 7, None), (7, 0, None), (7, 8, None), (0, 0, None),
+        ] {
+            let current = Cell::new(before);
+            let calls = Cell::new(0);
+            let result = super::completed_entry_error(|| current.get(), || {
+                calls.set(calls.get() + 1);
+                current.set(after);
+            });
+            assert_eq!(calls.get(), 1);
+            assert_eq!(result, expected);
+        }
     }
 
     #[test]

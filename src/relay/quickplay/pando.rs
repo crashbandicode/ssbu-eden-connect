@@ -24,15 +24,16 @@ pub const AUTH_NAME: &CStr = c"g23380901-lp1.s.n.srv.nintendo.net";
 /// The nsd arm of a live Pando visit (P2 C15). The game asks nsd for its auth name with the
 /// environment marker (`-%.`); the console's nsd answers `-lp1.`, but an emulator without its
 /// own NSO configuration (Eden 72a001b, `nso_lan.cpp` ResolveServiceName) gives the marker
-/// back unchanged, and no WebSocket route then matches. For that one pattern (or the auth name
-/// itself) write `AUTH_NAME` into the SDK's 256-byte output and answer true; anything else is
+/// back unchanged, and no WebSocket route then matches. Only for that pattern,
+/// write `AUTH_NAME` into the SDK's 256-byte output and answer true; anything else is
 /// false and goes to nsd as before. A name only: what it connects to is still decided by the
 /// visit's routes. No lock, no allocation.
 pub fn auth_fqdn(query: &[u8], out: &mut [u8; 256]) -> bool {
     let Ok(query) = CStr::from_bytes_until_nul(query) else { return false };
     let Ok(query) = query.to_str() else { return false };
     let Ok(name) = AUTH_NAME.to_str() else { return false };
-    if !crate::relay::quickplay::eden_nso::matches_name(query, name) { return false; }
+    // The shared matcher also accepts literal names. Leave those to the SDK.
+    if !query.contains("-%.") || !crate::relay::quickplay::eden_nso::matches_name(query, name) { return false; }
     let name = AUTH_NAME.to_bytes_with_nul();
     out.fill(0);
     out[..name.len()].copy_from_slice(name);
@@ -275,19 +276,35 @@ mod tests {
     fn nsd_gives_the_auth_name_only_for_its_environment_pattern() {
         let mut out = [0xaau8; 256];
         let query = |text: &str| { let mut q = [0u8; 256]; q[..text.len()].copy_from_slice(text.as_bytes()); q };
-        for asked in ["g23380901-%.s.n.srv.nintendo.net", "g23380901-lp1.s.n.srv.nintendo.net", "G23380901-%.S.N.SRV.NINTENDO.NET"] {
+        for asked in ["g23380901-%.s.n.srv.nintendo.net", "G23380901-%.S.N.SRV.NINTENDO.NET"] {
             out.fill(0xaa);
             assert!(auth_fqdn(&query(asked), &mut out), "{asked}");
             assert_eq!(CStr::from_bytes_until_nul(&out).unwrap(), AUTH_NAME);
             assert!(out[AUTH_NAME.to_bytes().len()..].iter().all(|&b| b == 0), "the rest is cleared");
         }
-        for other in ["nncs1-%.n.n.srv.nintendo.net", "g23380901-%.n.n.srv.nintendo.net", "g23380902-%.s.n.srv.nintendo.net",
+        // Even the already-resolved spelling must preserve the SDK result and output.
+        for other in [AUTH_NAME.to_str().unwrap(), "G23380901-LP1.S.N.SRV.NINTENDO.NET.",
+                      "nncs1-%.n.n.srv.nintendo.net", "g23380901-%.n.n.srv.nintendo.net", "g23380902-%.s.n.srv.nintendo.net",
                       "g23380901-dd1.s.n.srv.nintendo.net", "pandoproject.net", "", "accounts.nintendo.com"] {
             out.fill(0xaa);
             assert!(!auth_fqdn(&query(other), &mut out), "{other}");
             assert!(out.iter().all(|&b| b == 0xaa), "untouched: {other}");
         }
         assert!(!auth_fqdn(&[b'g'; 256], &mut out), "no terminator");
+    }
+
+    #[test]
+    fn only_one_live_attempt_can_supply_the_login_name() {
+        let names = include_str!("../../runtime/quickplay/retail_tcp/fixed_names.rs");
+        let arm = &names[names.find("Some(ServiceId::Pando) if !out").unwrap()..names.find("_ => return original(),").unwrap()];
+        let captured = arm.find("let Some(bound) = pando_login()").unwrap();
+        let mapped = arm.find("auth_fqdn(").unwrap();
+        let rechecked = arm.find("pando_login() != Some(bound)").unwrap();
+        assert!(captured < mapped && mapped < rechecked && rechecked < arm.find("copy_nonoverlapping(").unwrap());
+        assert!(names.contains("PANDO_ATTEMPT.is(u64::from(bound.generation.get()))"));
+        assert!(include_str!("../../runtime/quickplay/retail_tcp.rs").contains("fixed_names::pando_login().is_some()"));
+        let entry = include_str!("../../runtime/quickplay/pando_visit.rs");
+        assert!(entry.find("STREAM_NOTES.snapshot()").unwrap() < entry.find("switch::publish_ready(").unwrap());
     }
 
     fn set(addresses: &[[u8; 4]]) -> Addresses {
