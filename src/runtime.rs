@@ -1153,9 +1153,9 @@ extern "C" fn worker(_: *mut libc::c_void) {
     loop {
         // The floor follows what woke the pass, not its kind: an event pass made full by a
         // lost scene still counts against the 500 us floor.
-        let event = std::mem::take(&mut light_next);
-        let full = !event || !local_scene::active();
-        not_before = crate::wake::event_floor(not_before, event, Instant::now());
+        let by_event = std::mem::take(&mut light_next);
+        let full = !by_event || !local_scene::active();
+        not_before = crate::wake::event_floor(not_before, by_event, Instant::now());
         wake.begin();
         if full {
         mode_provider.service();
