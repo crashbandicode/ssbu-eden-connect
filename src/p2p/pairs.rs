@@ -26,7 +26,7 @@ use eden_mainline_adapter::secure::{
     shadow_control::{installed_report, InstalledSurvivors, ShadowControl},
     authority_control::{Message, LEASE_CERTIFICATE, LEASE_VOTE, PLANNED_ABORT, PLANNED_PREPARE, PLANNED_RETIRE, PRIOR_COHORT, PRIVATE_TRANSFER_CERTIFICATE, PRIVATE_TRANSFER_VOTE, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE, TRANSITION_PROPOSAL, TRANSITION_VOTE},
     migration::{MigrationState, Successor, SNAPSHOT_BYTES},
-    pairs::{PairIdentity, Transport, PROBE_LEN},
+    pairs::{Flight, PairIdentity, Transport, PROBE_LEN},
     recovery::{is_direct_recovery, RecoverySends},
 };
 use std::{
@@ -1380,6 +1380,17 @@ impl Link {
     /// This guest's packets for the member go through the host.
     fn on_host(&self) -> bool { self.ended && !self.direct }
 
+    /// The adapter completes a recovery proof by accepting Confirmed or by
+    /// handing us its own Confirmed to send. Only those two paths call here.
+    /// Keep the proved peer for standby even when no game packet follows. The
+    /// two directions must cut over on this proof, never on an expired one.
+    fn proof_flight(&mut self, peer: SocketAddrV4, flight: u8) {
+        if flight == Flight::Confirmed as u8 {
+            self.route = Some(peer);
+            (self.direct, self.inbound) = (false, false);
+        }
+    }
+
     /// A link that recovers is direct again once both directions are: the member's
     /// packets may come straight and this guest's go straight.
     fn recovered(&mut self) {
@@ -2604,7 +2615,9 @@ impl Pairs {
                 let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[24..40]).filter(|_| !quiet) else { continue };
                 let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
                 // Poll and reoffer only after the worker has drained its game packets.
-                link.session.receive_direct_recovery(from, &datagram, now, &mut fill);
+                if link.session.receive_direct_recovery(from, &datagram, now, &mut fill) {
+                    link.proof_flight(from, datagram[5]);
+                }
             } else if datagram.len() == PROBE_LEN && datagram.starts_with(b"EDMP") {
                 if quiet { continue; }
                 for link in links.iter_mut() {
@@ -2731,7 +2744,9 @@ impl Pairs {
         let Self { links, frame, packet, recovery, .. } = self;
         let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
         for link in links.iter_mut().filter(|link| link.ended) {
-            if let Some(probe) = link.session.poll_direct_recovery(recovery, link.route, now, &mut fill) {
+            // The adapter owns the last endpoint that completed cutover.
+            if let Some(probe) = link.session.poll_direct_recovery(recovery, None, now, &mut fill) {
+                link.proof_flight(probe.peer, probe.packet[5]);
                 send(Path::Direct(probe.peer), &probe.packet[..]);
             }
             link.reoffer(&mut packet[..], own, now, &mut frame[..], send);
@@ -3476,6 +3491,23 @@ mod tests {
         assert!(room.send(0, &packet));
         room.settle();
         assert_eq!((room.members[1].got.last(), room.forwarded), (Some(&packet), forwarded));
+    }
+
+    #[test]
+    fn an_idle_pair_keeps_the_reproved_port_for_a_hand_over() {
+        // Either member may be the one whose mapping changed. No game data
+        // or delivery ACK on the new route is needed before a transfer.
+        for changed in 0..2 {
+            let (mut room, at) = lost(2);
+            room.members[changed].socket.set_port(5000);
+            room.reach = true;
+            run_until(&mut room, at + 8_000);
+            assert_eq!(room.links(), [(1, 1), (1, 1)]);
+            for (member, peer) in [(0, 1), (1, 0)] {
+                let link = &room.members[member].pairs.links[0];
+                assert_eq!(link.route, Some(room.members[peer].socket));
+            }
+        }
     }
 
     #[test]
