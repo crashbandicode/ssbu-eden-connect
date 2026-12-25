@@ -1627,3 +1627,7 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
         }
     }
 }
+
+// SSC's chair and member seams on the adapter's real private-transfer fixture (host debug tests).
+#[cfg(all(test, debug_assertions, not(target_os = "switch")))]
+mod private_rows;
