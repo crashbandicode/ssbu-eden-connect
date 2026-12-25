@@ -282,7 +282,7 @@ struct Transfer {
     change: Option<Box<Change>>,
     /// The creator gave its own vote for the change.
     voted: bool,
-    /// The members were sent both halves of the change's certificate.
+    /// The joint or private certificate was issued. A member can now have taken the room.
     certified: bool,
     attached: bool,
     failed: bool,
@@ -544,12 +544,13 @@ impl Hub {
                     _ => false,
                 }
             }
-            // Only after the change is certified (the private certificate sent), and only
-            // from a member that stays.
+            // Only the candidate named by this certified Prepare can report success.
+            // A late report changes no authority and cannot reopen admission.
             Some(SUCCESSOR_ATTACHED) => {
-                let stays = !transfer.failed && match transfer.private.as_deref() {
-                    Some(private) => private.certified && private.next.voters().any(|voter| voter.member == *member),
-                    None => transfer.certified && transfer.change.as_ref().is_some_and(|change| change.next().voters().any(|voter| voter.member == *member)),
+                let candidate = transfer.prepared.as_ref().is_some_and(|p| p.candidate == *member);
+                let stays = candidate && transfer.certified && match transfer.private.as_deref() {
+                    Some(private) => private.next.voters().any(|voter| voter.member == *member),
+                    None => transfer.change.as_ref().is_some_and(|change| change.next().voters().any(|voter| voter.member == *member)),
                 };
                 transfer.attached |= stays;
                 stays
@@ -1064,7 +1065,7 @@ impl Hub {
     /// electorate from the certificate itself. False when the hand-over cannot go on.
     #[inline(never)]
     fn retire_private(transfer: &mut Transfer, seats: &mut [Seat], now: u64, driver: &mut dyn Chair, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
-        let Transfer { private, prepared, retirement, chair, manifest, reports, .. } = transfer;
+        let Transfer { private, prepared, retirement, chair, manifest, reports, certified, .. } = transfer;
         let (Some(private), Some(prepared)) = (private.as_deref_mut(), prepared.as_deref()) else { return false };
         if retirement.is_some() || *reports < private.next.voters().count() || !private.approved() { return true; }
         let reference = prepared.reference;
@@ -1080,8 +1081,12 @@ impl Hub {
         *retirement = Some(Box::new(retired));
         let mut wire = [0; 8 + RETIREMENT_BYTES];
         let Some(retire) = Message::encode(PLANNED_RETIRE, &retired, &mut wire) else { return false };
-        private.certified = Self::say(seats, &wire[..retire], send) && Self::say(seats, &certificate[..n], send);
-        private.certified
+        if !Self::say(seats, &wire[..retire], send) { return false; }
+        // As on the joint path, a follower can disconnect after the candidate
+        // got the certificate. Losing that seat no longer cancels the hand-over.
+        *certified = true;
+        private.certified = true;
+        Self::say(seats, &certificate[..n], send)
     }
 
     /// The joint change of the electorate, before any state of the attempt (Ruling 737): the
@@ -4840,6 +4845,24 @@ mod tests {
         assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Done));
         assert!(!room.hand_over(&mut driver));
         assert_eq!(driver.private_asked, 1);
+    }
+
+    #[test]
+    fn a_private_certificate_keeps_the_retirement_fence_across_a_late_completion() {
+        let (mut room, mut driver) = majority_lost_room(true);
+        assert!(room.hand_over(&mut driver));
+        room.run(&mut driver, |room| room.succession(0).lease.is_some());
+        assert!(room.hub.transfer.as_ref().unwrap().certified);
+        let pairs = &mut room.members[0].pairs;
+        assert!(matches!(pairs.succession(room.now, 1_000_000), Some(Role::Host { .. })));
+        let mut sent = Vec::new();
+        assert!(pairs.report(&mut |path, frame| { sent.push(wire_of(path, frame)); true }));
+        room.now += HAND_OVER_MS + 1;
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Failed));
+        room.deliver(0, sent);
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Done));
+        assert!(driver.retired && driver.cancels.is_empty());
+        assert!(!room.hand_over(&mut driver));
     }
 
     #[test]

@@ -37,7 +37,7 @@ pub(super) struct Private {
     pub(super) next: AuthorityRoster,
     /// One ballot per survivor at most, as each sent it on its own control.
     pub(super) ballots: Vec<Ballot>,
-    /// The Retire and the certificate went to every survivor.
+    /// The creator issued the private certificate. Delivery is not yet known.
     pub(super) certified: bool,
 }
 
