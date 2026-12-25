@@ -461,15 +461,8 @@ fn resolve(name: &CStr, port: u16) -> Vec<SocketAddrV4> {
     seeds
 }
 
-/// The console's address and netmask, when the SDK of this boot has the call and the adapter
-/// accepts them as a LAN. Worker only.
-fn subnet() -> Option<LanConfig> {
-    let (own, mask) = ip_config()?;
-    LanConfig::new(own, mask)
-}
-
-/// The console's address and netmask from NIFM, when they match the primary address.
-fn ip_config() -> Option<(Ipv4Addr, Ipv4Addr)> {
+/// One NIFM sample for LAN discovery and the diagnostic. Never log its contents.
+fn ip_config() -> Option<[Ipv4Addr; 5]> {
     let own = room_status::lan_address()?;
     let address = super::dashboard_asset::symbol(c"_ZN2nn4nifm22GetCurrentIpConfigInfoEP7in_addrS2_S2_S2_S2_")?;
     let read = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut u32, *mut u32, *mut u32, *mut u32, *mut u32) -> u32>(address) };
@@ -477,7 +470,7 @@ fn ip_config() -> Option<(Ipv4Addr, Ipv4Addr)> {
     let [ip, mask, gateway, first, second] = &mut words;
     if unsafe { read(ip, mask, gateway, first, second) } != 0 { return None; }
     if Ipv4Addr::from(words[0].to_ne_bytes()) != own { return None; }
-    Some((own, Ipv4Addr::from(words[1].to_ne_bytes())))
+    Some(words.map(|word| Ipv4Addr::from(word.to_ne_bytes())))
 }
 
 /// UTC seconds for the adapter's hourly salt: read from the system clock at most once a
@@ -673,6 +666,8 @@ pub(super) struct Attempt {
     /// A guest's typed code until the worker opens the room; a host draws its own there.
     typed: Option<Code>,
     lan: Option<LanConfig>,
+    /// The guest broadcast to observe, only for the automatic LAN Online profile.
+    watch: Option<Ipv4Addr>,
     port: &'static str,
     /// Built on the first worker pass, never in `start`: the keys and the 4 MiB workspace.
     room: Option<Box<SecureRendezvous>>,
@@ -739,12 +734,13 @@ pub(super) struct Attempt {
 }
 
 /// The LAN the room socket may broadcast on.
-fn lan_of(socket: &BoundUdp) -> Option<LanConfig> {
+fn lan_of(socket: &BoundUdp) -> (Option<LanConfig>, Option<Ipv4Addr>) {
     let on: i32 = 1;
     let broadcast = unsafe {
         libc::setsockopt(socket.0, libc::SOL_SOCKET, libc::SO_BROADCAST, (&on as *const i32).cast(), size_of::<i32>() as _)
     } == 0;
-    subnet().filter(|_| broadcast)
+    let Some(config) = ip_config().filter(|_| broadcast) else { return (None, None) };
+    (LanConfig::new(config[0], config[1]), crate::p2p::lan_online::watched(config))
 }
 
 /// The counts as the tail of a log line.
@@ -771,11 +767,11 @@ impl Attempt {
             Ok(socket) => (socket, "lan"),
             Err(_) => (BoundUdp::bind_socket(0).map_err(|_| fail(End::Socket))?, "os"),
         };
-        let lan = lan_of(&socket);
+        let (lan, watch) = lan_of(&socket);
         // For this console's draws only: see `entropy::bound`.
         crate::entropy::bound(socket.bound_address().map_or(0, |bound| bound.port()));
         Ok(Box::new(Self {
-            visit, socket: Arc::new(socket), host, typed: code, lan, port, room: None,
+            visit, socket: Arc::new(socket), host, typed: code, lan, watch, port, room: None,
             accepted, utc: Utc::default(), next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::default(), cache: Cache::Off, worked: false, answered: false,
             ingress: None, gated: false, parting: None, eligible_since: None, held: [None; MAX], paused: None, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub: Hub::new(), stopped: false, leaving: None,
@@ -795,7 +791,7 @@ impl Attempt {
         let Taking { successor, proof, member, manifest, chair } = *taking;
         let now = now_ms();
         if !normal_io() || !local_scene::MODE.permits(Some(visit)) { return Err("visit"); }
-        let lan = lan_of(&socket);
+        let (lan, _) = lan_of(&socket);
         let mut utc = Utc::default();
         // Without the wall clock the room's code is not carried over; the room is.
         let utc_ms = utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
@@ -824,7 +820,7 @@ impl Attempt {
         let mut showing = Showing::default();
         showing.set(Notice::Hosting, now);
         Ok(Box::new(Self {
-            visit, socket, host: true, typed: None, lan, port: "kept", room: Some(room),
+            visit, socket, host: true, typed: None, lan, watch: None, port: "kept", room: Some(room),
             accepted: now, utc, next_seed: 0, seeded: false, exhausted: false,
             view: View::new(), screen: Shown::Refreshing, phase: None, marks: Marks::since(now, now), cache: Cache::Off, worked: false, answered: false,
             ingress: Some(ingress), gated: false, parting: None, eligible_since: None, held, paused, returned: None, retry_at: 0, job: false, reopen: false, closed: false, hub, stopped: false, leaving: None,
@@ -1090,8 +1086,7 @@ impl Attempt {
     #[inline(never)]
     fn open(&mut self, now: u64) -> Result<(), End> {
         let utc = self.utc.at(now).ok_or(End::Stopped)?;
-        let watch = self.lan.and_then(|_| ip_config()).and_then(|(own, mask)| crate::p2p::lan_online::watched(own, mask));
-        let shim = Shim(self.socket.clone(), self.visit, watch);
+        let shim = Shim(self.socket.clone(), self.visit, self.watch);
         // A host's room transport is the socket's only reader and feeds the adapter's queue;
         // a guest's adapter reads the socket itself until it hands it on.
         let dht = if self.host {

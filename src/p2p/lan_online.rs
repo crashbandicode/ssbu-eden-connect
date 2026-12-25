@@ -1,10 +1,7 @@
-//! Eden's automatic LAN Online transport, told apart exactly (Rulings 761 and 772). With it
-//! active, Eden's NIFM hands the console a virtual address with a /16 mask, and Eden's own
-//! LAN Online backend turns away the room's directed broadcast in that /16 with its
-//! network-unreachable error (101) before any host socket is used (R755-CAUSE). A room by
-//! code then never finds anybody. Only that exact pair, on this visit's own room socket,
-//! changes the room's ending; a DHT that does not answer for any other reason keeps its
-//! usual text. Nothing here changes what is sent or when.
+//! The LAN Online notice is for a failed guest search (R761/R772). The host OS can
+//! return network-unreachable for a directed broadcast too. Match Eden's automatic
+//! NIFM profile before observing that error on this attempt's own room socket.
+//! Nothing here changes the LAN supplied to the adapter or what the worker sends.
 use crate::p2p::state::End;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU64;
@@ -13,10 +10,19 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// The error Eden's LAN Online backend gives a destination it does not route.
 pub(crate) const UNREACHABLE: i32 = 101;
 
-/// The directed broadcast to watch: only with the /16 mask Eden gives in that mode.
+/// Eden 72a001bb: NIFM GetCurrentIpConfigInfo returns the automatic transport's
+/// two service resolvers only on that backend. Its guest range has no gateway.
+/// An ordinary interface can have the same mask, even the same network number.
 #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
-pub(crate) fn watched(own: Ipv4Addr, mask: Ipv4Addr) -> Option<Ipv4Addr> {
-    (mask == Ipv4Addr::new(255, 255, 0, 0)).then(|| Ipv4Addr::from(u32::from(own) | 0xffff))
+pub(crate) fn watched([own, mask, gateway, first, second]: [Ipv4Addr; 5]) -> Option<Ipv4Addr> {
+    let [10, 253, a, b] = own.octets() else { return None };
+    if matches!([a, b], [0, 0] | [255, 255])
+        || mask != Ipv4Addr::new(255, 255, 0, 0) || !gateway.is_unspecified()
+        || first != Ipv4Addr::new(10, 254, 0, 1) || second != Ipv4Addr::new(10, 254, 0, 2)
+    {
+        return None;
+    }
+    Some(Ipv4Addr::new(10, 253, 255, 255))
 }
 
 /// Whether a failed send is the signature: to the watched broadcast, with that error.
@@ -43,18 +49,38 @@ pub(crate) fn ending(end: End, visit: NonZeroU64) -> End {
 mod tests {
     use super::*;
 
+    const AUTOMATIC: [Ipv4Addr; 5] = [
+        Ipv4Addr::new(10, 253, 7, 9), Ipv4Addr::new(255, 255, 0, 0), Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::new(10, 254, 0, 1), Ipv4Addr::new(10, 254, 0, 2),
+    ];
+    const BROADCAST: Ipv4Addr = Ipv4Addr::new(10, 253, 255, 255);
+
     #[test]
-    fn only_the_slash_16_broadcast_with_error_101_on_this_visit_names_lan_online() {
-        let own = Ipv4Addr::new(10, 13, 7, 9);
-        let watch = watched(own, Ipv4Addr::new(255, 255, 0, 0));
-        assert_eq!(watch, Some(Ipv4Addr::new(10, 13, 255, 255)));
-        // An ordinary /24 LAN is never watched.
-        assert_eq!(watched(own, Ipv4Addr::new(255, 255, 255, 0)), None);
-        assert!(signature(watch, Ipv4Addr::new(10, 13, 255, 255), Some(101)));
-        // Another error, another destination, or no LAN: not the signature.
-        assert!(!signature(watch, Ipv4Addr::new(10, 13, 255, 255), Some(111)));
-        assert!(!signature(watch, Ipv4Addr::new(67, 215, 246, 10), Some(101)));
-        assert!(!signature(None, Ipv4Addr::new(10, 13, 255, 255), Some(101)));
+    fn ordinary_directed_broadcast_errors_do_not_name_lan_online() {
+        let ordinary = [
+            Ipv4Addr::new(10, 13, 7, 9), AUTOMATIC[1], Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8),
+        ];
+        assert!(!signature(watched(ordinary), Ipv4Addr::new(10, 13, 255, 255), Some(101)));
+        for (field, value) in [
+            (0, ordinary[0]), (0, Ipv4Addr::new(10, 253, 0, 0)), (0, BROADCAST),
+            (1, Ipv4Addr::new(255, 255, 255, 0)), (2, Ipv4Addr::new(10, 253, 0, 1)),
+            (3, ordinary[3]), (4, ordinary[4]),
+        ] {
+            let mut other = AUTOMATIC;
+            other[field] = value;
+            assert_eq!(watched(other), None);
+        }
+    }
+
+    #[test]
+    fn only_the_automatic_broadcast_with_error_101_on_this_visit_names_lan_online() {
+        let watch = watched(AUTOMATIC);
+        assert_eq!(watch, Some(BROADCAST));
+        assert!(signature(watch, BROADCAST, Some(101)));
+        assert!(!signature(watch, BROADCAST, Some(111)));
+        assert!(!signature(watch, AUTOMATIC[0], Some(101)));
+        assert!(!signature(None, BROADCAST, Some(101)));
         let (this, other) = (NonZeroU64::new(7).unwrap(), NonZeroU64::new(8).unwrap());
         assert_eq!(ending(End::DhtUnreachable, this), End::DhtUnreachable);
         seen(this);
