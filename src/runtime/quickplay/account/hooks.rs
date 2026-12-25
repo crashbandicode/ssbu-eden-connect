@@ -524,6 +524,14 @@ pub(in crate::runtime::quickplay) fn pando_convert(
     PROVIDER.routes.convert(bound.key(), literal)
 }
 
+/// `station_ip` hook, NEX DNS check: the exact auth name is this visit's auth route address
+/// (P2 C16); any other name is None. Lock-free, no allocation.
+pub(in crate::runtime::quickplay) fn pando_station_name(
+    bound: crate::relay::quickplay::service::BoundService, host: &[u8],
+) -> Option<std::net::Ipv4Addr> {
+    PROVIDER.routes.station_name(bound.key(), host)
+}
+
 /// Fixed UDP send/recv: a NAT address or a peer of the current station, unchanged. Lock-free.
 pub(in crate::runtime::quickplay) fn pando_datagram(
     bound: crate::relay::quickplay::service::BoundService, address: std::net::SocketAddrV4,

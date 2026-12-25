@@ -140,6 +140,33 @@ unsafe fn secure_station(ctx: &mut InlineCtx) {
     unsafe { station_handoff(ctx, crate::relay::quickplay::eden_nso::Role::Secure) };
 }
 
+fn pando_station_note(note: crate::relay::quickplay::pando::visit::StreamNote) {
+    crate::relay::quickplay::pando::visit::STREAM_NOTES.note(note);
+}
+
+/// The longest host the Pando station arm compares; the auth name is shorter.
+const STATION_NAME_MAX: usize = 64;
+
+/// `station_ip`'s Pando name arm: the visit's auth route address for the exact auth name,
+/// while this visit's login is live (the same check as the nsd arm, before and after the
+/// read, so retirement, a park, L3 or a new generation in between hands out nothing).
+/// Reads the caller's live C string byte by byte up to its NUL or the bound, onto the
+/// stack: no lock, allocation or wait.
+unsafe fn pando_auth_station(visit: BoundService, host: usize) -> Option<Ipv4Addr> {
+    if host == 0 || pando_login() != Some(visit) { return None; }
+    let mut name = [0u8; STATION_NAME_MAX];
+    let mut len = 0;
+    loop {
+        let byte = unsafe { (host as *const u8).add(len).read() };
+        if byte == 0 { break; }
+        if len == name.len() { return None; }
+        name[len] = byte;
+        len += 1;
+    }
+    let ip = account::pando_station_name(visit, &name[..len])?;
+    (pando_login() == Some(visit)).then_some(ip)
+}
+
 #[skyline::hook(offset = 0x1bed38, inline)]
 unsafe fn station_ip(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
@@ -162,9 +189,28 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
         .then(|| Ipv4Addr::from((ctx.registers[8].x() as u32).to_ne_bytes()));
     if let Some(visit) = pando {
         // A Pando visit routes only literals its table admits (auth, NAT, Secure, then
-        // peers of the current station); a name or any other literal stops the parser.
-        if !native.is_some_and(|ip| matches!(account::pando_convert(visit, ip), Conversion::Route(_))) {
-            ctx.registers[0].set_x(0);
+        // peers of the current station); any other literal stops the parser.
+        if let Some(ip) = native {
+            if !matches!(account::pando_convert(visit, ip), Conversion::Route(_)) {
+                ctx.registers[0].set_x(0);
+            }
+            return;
+        }
+        // A name (P2 C16). The NEX DNS check passes the auth name nsd gave this login; as
+        // EdenNso does here, it becomes the visit's own auth route, so the game never
+        // falls back to GetAddrInfo (whose fence answers 8 -> 2306-0520). Only that exact
+        // name, only while this login is live, and only from this visit's routes; any
+        // other name keeps the declined conversion and the resolver fence.
+        match unsafe { pando_auth_station(visit, host) } {
+            Some(ip) => {
+                ctx.registers[8].set_x(u64::from(u32::from_ne_bytes(ip.octets())));
+                ctx.registers[0].set_x(1);
+                pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationAuth);
+            }
+            None => {
+                ctx.registers[0].set_x(0);
+                pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationName);
+            }
         }
         return;
     }

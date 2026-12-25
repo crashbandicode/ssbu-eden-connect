@@ -73,7 +73,7 @@ pub(super) fn service(bound: BoundService, key: u64, stage: &mut Stage<Box<Prepa
 
 /// The live visit's renewal, and the `pando stream` classes it already wrote (P2 C15). Editor
 /// thread only; no hook takes this lock (the hooks only count, in `STREAM_NOTES`).
-struct Live { key: u64, renewal: Renewal, streams: [u32; 9] }
+struct Live { key: u64, renewal: Renewal, streams: [u32; crate::relay::quickplay::pando::visit::NOTE_CLASSES] }
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 /// The renewal's account jobs, on one helper thread kept for good; the answer names its key.
 static JOBS: Mutex<Runner<(u64, Outcome)>> = Mutex::new(Runner::new());

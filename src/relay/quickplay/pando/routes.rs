@@ -229,6 +229,14 @@ impl PandoRoutes {
             .map(|station| Stream { address: SocketAddrV4::new(station.ip, port), station: station.generation })
     }
 
+    /// The NEX DNS check's station parser (P2 C16): the exact auth name (no case folding, no
+    /// root dot) is the auth route's address, as long as this visit owns the table. Any other
+    /// name, or no auth route, is None, and the game keeps its declined conversion.
+    pub fn station_name(&self, owner: u64, host: &[u8]) -> Option<Ipv4Addr> {
+        if host != super::AUTH_NAME.to_bytes() { return None; }
+        self.auth(owner)
+    }
+
     /// The visit's WebSocket URL (`https://host[:port]/…`), as `stream`.
     pub fn stream_url(&self, owner: u64, url: &str) -> Option<Stream> {
         self.stream_check(owner, url).ok()
@@ -519,6 +527,34 @@ mod tests {
         assert!(routes.admits_datagram(OWNER, peer(1), 7000));
         assert_eq!(routes.convert(OWNER, Ipv4Addr::BROADCAST), Conversion::Refused);
         assert_eq!(routes.convert(OWNER, Ipv4Addr::UNSPECIFIED), Conversion::Refused);
+    }
+
+    #[test]
+    fn the_station_parser_maps_only_the_exact_auth_name_of_the_owning_visit() {
+        let name = super::super::AUTH_NAME.to_bytes();
+        let routes = PandoRoutes::new();
+        assert_eq!(routes.station_name(OWNER, name), None, "no visit");
+        assert!(routes.publish(OWNER, AUTH, [NAT1, NAT2]));
+        assert_eq!(routes.station_name(OWNER, name), Some(AUTH));
+        // Another or a stale generation's key, then a withdrawn and a republished table.
+        assert_eq!(routes.station_name(OWNER + 1, name), None);
+        assert_eq!(routes.station_name(0, name), None);
+        let upper = name.to_ascii_uppercase();
+        let dotted = [name, &b"."[..]].concat();
+        let short = &name[..name.len() - 1];
+        let nul = super::super::AUTH_NAME.to_bytes_with_nul();
+        let others: [&[u8]; 9] = [&upper, &dotted, short, nul, b"", b"g23380901-%.s.n.srv.nintendo.net",
+                                  b"pandoproject.net", b"nncs1-lp1.n.n.srv.nintendo.net", b"203.0.113.10"];
+        for other in others {
+            assert_eq!(routes.station_name(OWNER, other), None, "{:?}", String::from_utf8_lossy(other));
+        }
+        assert!(routes.record_secure(OWNER, SECURE, 4433, 1));
+        assert_eq!(routes.station_name(OWNER, name), Some(AUTH), "a Secure handoff keeps the auth route");
+        assert!(routes.clear(OWNER));
+        assert_eq!(routes.station_name(OWNER, name), None, "withdrawn: no stale route");
+        assert!(routes.publish(OWNER + 1, NAT2, [NAT1, NAT2]));
+        assert_eq!(routes.station_name(OWNER, name), None, "the old visit gets nothing of the new one");
+        assert_eq!(routes.station_name(OWNER + 1, name), Some(NAT2), "only the new visit's own auth route");
     }
 
     #[test]

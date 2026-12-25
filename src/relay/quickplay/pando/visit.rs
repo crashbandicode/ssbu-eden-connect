@@ -167,6 +167,10 @@ pub const fn secure_line(class: super::StationClass) -> &'static str {
 pub enum StreamNote {
     /// The nsd arm gave the game the auth name for its environment pattern.
     NameMapped,
+    /// The NEX DNS check's station parser got the auth name and SSC gave it the visit's auth
+    /// route (P2 C16), or got another name and kept the declined conversion.
+    StationAuth,
+    StationName,
     /// The WebSocket started on the visit's auth route, or on the current Secure station.
     Auth,
     Secure,
@@ -185,12 +189,15 @@ pub enum StreamNote {
 }
 
 impl StreamNote {
-    pub const ALL: [Self; 9] = [Self::NameMapped, Self::Auth, Self::Secure, Self::Owner, Self::Url,
-                                Self::Name, Self::Route, Self::Station, Self::Connect];
+    pub const ALL: [Self; NOTE_CLASSES] = [Self::NameMapped, Self::StationAuth, Self::StationName, Self::Auth,
+                                Self::Secure, Self::Owner, Self::Url, Self::Name, Self::Route, Self::Station,
+                                Self::Connect];
 
     pub const fn line(self) -> &'static str {
         match self {
             Self::NameMapped => "pando login name mapped",
+            Self::StationAuth => "pando station route=auth",
+            Self::StationName => "pando station ended reason=name",
             Self::Auth => "pando stream route=auth",
             Self::Secure => "pando stream route=secure",
             Self::Owner => "pando stream ended reason=owner",
@@ -203,12 +210,15 @@ impl StreamNote {
     }
 }
 
+/// How many `StreamNote` classes there are.
+pub const NOTE_CLASSES: usize = 11;
+
 /// One counter per `StreamNote`. Game hooks add one (one relaxed atomic add: no lock, no
 /// allocation, no wait); the editor compares with what it already wrote.
-pub struct StreamNotes([std::sync::atomic::AtomicU32; 9]);
+pub struct StreamNotes([std::sync::atomic::AtomicU32; NOTE_CLASSES]);
 
 impl StreamNotes {
-    pub const fn new() -> Self { Self([const { std::sync::atomic::AtomicU32::new(0) }; 9]) }
+    pub const fn new() -> Self { Self([const { std::sync::atomic::AtomicU32::new(0) }; NOTE_CLASSES]) }
 
     /// Game hook.
     #[inline]
@@ -217,12 +227,12 @@ impl StreamNotes {
     }
 
     /// The counts now; a new visit starts from here, so an earlier visit's notes stay unwritten.
-    pub fn snapshot(&self) -> [u32; 9] {
+    pub fn snapshot(&self) -> [u32; NOTE_CLASSES] {
         std::array::from_fn(|i| self.0[i].load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Editor: each class that moved since `shown`, in `ALL` order, once.
-    pub fn report(&self, shown: &mut [u32; 9], mut line: impl FnMut(&'static str)) {
+    pub fn report(&self, shown: &mut [u32; NOTE_CLASSES], mut line: impl FnMut(&'static str)) {
         let now = self.snapshot();
         for note in StreamNote::ALL {
             if now[note as usize] != shown[note as usize] { line(note.line()); }
@@ -375,6 +385,16 @@ mod tests {
         notes.note(StreamNote::Auth);
         notes.report(&mut fresh, |l| lines.push(l));
         assert_eq!(lines, ["pando stream route=auth"]);
+        // P2 C16: the station parser's classes come between the nsd and the WebSocket lines.
+        lines.clear();
+        notes.note(StreamNote::Auth);
+        notes.note(StreamNote::StationName);
+        notes.note(StreamNote::StationAuth);
+        notes.note(StreamNote::NameMapped);
+        notes.report(&mut fresh, |l| lines.push(l));
+        assert_eq!(lines, ["pando login name mapped", "pando station route=auth",
+                           "pando station ended reason=name", "pando stream route=auth"]);
+        assert_eq!(StreamNote::ALL.len(), NOTE_CLASSES);
         for (index, note) in StreamNote::ALL.into_iter().enumerate() {
             assert_eq!(note as usize, index);
             let line = note.line();
@@ -382,6 +402,33 @@ mod tests {
             assert!(!line.to_ascii_lowercase().contains("refus") && !line.bytes().any(|b| b.is_ascii_digit()), "{line}");
             assert!(!line.contains('.') && !line.contains(':'), "no name or address: {line}");
         }
+    }
+
+    /// P2 C16, read from the Switch-only hook source: the NEX DNS check's name arm.
+    #[test]
+    fn the_station_parser_gives_only_a_live_login_its_auth_route_and_keeps_the_resolver_fence() {
+        let names = include_str!("../../../runtime/quickplay/retail_tcp/fixed_names.rs");
+        let arm = &names[names.find("unsafe fn pando_auth_station(").unwrap()..];
+        let arm = &arm[..arm.find("\n}\n").unwrap()];
+        // The live login (Pando selected AND this generation's attempt) before and after the read.
+        assert_eq!(arm.matches("pando_login() != Some(visit)").count(), 1);
+        assert!(arm.find("pando_login() != Some(visit)").unwrap() < arm.find("pando_station_name(").unwrap());
+        assert!(arm.contains("(pando_login() == Some(visit)).then_some(ip)"));
+        // Bounded stack copy; no lock, allocation, lookup or log text on the game thread.
+        for banned in ["lock(", "Vec", "String", "format!", "Box", "resolve", "event(", "CStr::from_ptr"] {
+            assert!(!arm.contains(banned), "{banned}");
+        }
+        let hook = &names[names.find("unsafe fn station_ip(").unwrap()..names.find("// Both callers of the numeric parser").unwrap()];
+        let pando = &hook[hook.find("if let Some(visit) = pando {").unwrap()..];
+        // A literal still goes only through the table; a name only through the auth-name arm.
+        assert!(pando.find("account::pando_convert(visit, ip)").unwrap() < pando.find("pando_auth_station(visit, host)").unwrap());
+        assert!(pando.contains("StreamNote::StationAuth") && pando.contains("StreamNote::StationName"));
+        // The resolver fence is unchanged: only Stock may look a name up; a private scope gets 8.
+        let tcp = include_str!("../../../runtime/quickplay/retail_tcp.rs");
+        let resolve = &tcp[tcp.find("unsafe extern \"C\" fn resolve(").unwrap()..tcp.find("unsafe extern \"C\" fn curl_resolve(").unwrap()];
+        assert!(resolve.contains("if matches!(service_scope(), ServiceScope::Stock) {"));
+        assert!(resolve.contains("8 // EAI_NONAME"));
+        assert!(!resolve.contains("Pando") && !resolve.contains("pando"));
     }
 
     const ROUTES: RouteSet = RouteSet { auth: Ipv4Addr::new(203, 0, 113, 1),
