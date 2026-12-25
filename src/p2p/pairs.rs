@@ -1066,10 +1066,11 @@ impl Hub {
         let (Some(live), Some(next)) = (live, next) else { return false };
         let votes = private.votes();
         let plan = PlannedHandover { predecessor: &live, survivors: &next, candidate: prepared.candidate, manifest: *manifest };
-        // A declined retirement left the creator unfenced: the caller cancels.
-        let Some(retired) = driver.retire_private(&plan, chair.voter(), now, &*prepared.installed, votes) else { return false };
+        // Form the certificate before the irreversible call. Once the adapter retires,
+        // mark the fence before any operation that can fail, including a queue submission.
         let mut certificate = vec![0; private::CERTIFICATE_MESSAGE];
         let Some(n) = private::certificate(&reference, votes, &mut certificate) else { return false };
+        let Some(retired) = driver.retire_private(&plan, chair.voter(), now, &*prepared.installed, votes) else { return false };
         *retirement = Some(Box::new(retired));
         let mut wire = [0; 8 + RETIREMENT_BYTES];
         let Some(retire) = Message::encode(PLANNED_RETIRE, &retired, &mut wire) else { return false };
@@ -1941,7 +1942,7 @@ impl Pairs {
                         .and_then(|n| self.control.seal_authority_message(&vote[..n], &mut self.frame[..]));
                     match sealed {
                         Some(n) => self.outbox.push_back(self.frame[..n].into()),
-                        None => self.declined = Some("ballot"),
+                        None => { self.declined = Some("ballot"); return; }
                     }
                 }
                 // A survivor reports Installed (EDAE 13) on its old control once its
@@ -2589,7 +2590,9 @@ mod tests {
         }
 
         /// One more guest proves the code, joins, and the host announces the change.
-        fn join(&mut self, number: u8) -> Announced {
+        fn join(&mut self, number: u8) -> Announced { self.join_with_voter(number, None) }
+
+        fn join_with_voter(&mut self, number: u8, seed_for_vote: Option<[u8; 32]>) -> Announced {
             let mut seed = self.seed;
             let mut crypto = |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) };
             let mut workspace = Workspace::allocate().unwrap();
@@ -2621,7 +2624,11 @@ mod tests {
             let address = Ipv4Addr::new(10, 0, 0, 1 + number);
             let id = self.hub.seated(seat.get(), socket, address, self.host.take_seat_control(seat, 0).unwrap()).unwrap();
             self.seats.push(seat.get());
-            self.members.push(Member { id, socket, room: address, pairs: Pairs::new(admitted.take_member_control().unwrap()), got: Vec::new() });
+            let mut pairs = Pairs::new(admitted.take_member_control().unwrap());
+            if let Some(seed) = seed_for_vote {
+                pairs.elector = Elector::new(pairs.control.grant().room, id, &mut |bytes| { bytes.copy_from_slice(&seed); true });
+            }
+            self.members.push(Member { id, socket, room: address, pairs, got: Vec::new() });
             self.announce()
         }
 
@@ -3325,11 +3332,12 @@ mod tests {
         votes: Vec<Id>,
     }
 
-    /// The stand-in ballot of `member` for the private transfer `reference`.
+    // The new survivor in majority_lost_room registers this synthetic voter's real key.
+    const PRIVATE_TEST_SEED: [u8; 32] = [0xb4; 32];
+
     fn stand_in_ballot(member: Id, reference: &[u8; 32]) -> Ballot {
-        let mut signature = [0x16; 64];
-        signature[..32].copy_from_slice(reference);
-        signature[32..48].copy_from_slice(&member);
+        use ed25519_dalek::{Signer, SigningKey};
+        let signature = SigningKey::from_bytes(&PRIVATE_TEST_SEED).sign(reference).to_bytes();
         Ballot { member, signature }
     }
 
@@ -4733,7 +4741,7 @@ mod tests {
         // The background change B alone cannot certify; D's voter stays out of it (the
         // stand-in private install registers a voter with no open transition only).
         assert!(!room.recertify(&mut driver));
-        room.join(9);
+        room.join_with_voter(9, Some(PRIVATE_TEST_SEED));
         room.settle();
         room.certification_pass(&mut driver, None);
         assert!(driver.current_certification().is_none());

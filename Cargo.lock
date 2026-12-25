@@ -837,6 +837,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 name = "smash-switch-connect"
 version = "0.2.6"
 dependencies = [
+ "ed25519-dalek",
  "eden-mainline-adapter",
  "rusty_enet",
  "ruzstd",

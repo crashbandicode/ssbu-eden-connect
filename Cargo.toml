@@ -23,6 +23,7 @@ ruzstd = "=0.9.1"
 skyline = "=0.6.0"
 eden-mainline-adapter = { path = "vendor/eden-mainline-adapter" }
 # The adapter takes a pair's secret in this wrapper.
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
 zeroize = { version = "=1.9.0", default-features = false }
 
 # The host tests use the adapter's own routing types (R645).
@@ -31,6 +32,7 @@ zeroize = { version = "=1.9.0", default-features = false }
 # builds only, and the console build has no such call.
 eden-mainline-adapter = { path = "vendor/eden-mainline-adapter", features = ["host-test-fixtures"] }
 # The adapter takes a pair's secret in this wrapper.
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
 zeroize = { version = "=1.9.0", default-features = false }
 
 [profile.dev]

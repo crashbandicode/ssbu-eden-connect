@@ -43,13 +43,15 @@ pub(super) struct Private {
 
 impl Private {
     /// A survivor's ballot (EDAE 16) on its own control for the prepared transfer
-    /// `reference`: counted once, and only before the certificate. The adapter verifies the
-    /// signatures when it retires; a ballot that does not verify gives no retirement.
+    /// `reference`: counted once, and only before the certificate. Check even the ballots
+    /// outside the minimum majority the adapter will see. An invalid ballot must not use
+    /// the sender's slot or stand in for its approval.
     pub(super) fn ballot(&mut self, reference: &[u8; REFERENCE], from: &Id, message: &[u8]) -> bool {
-        if self.certified || self.ballots.iter().any(|ballot| ballot.member == *from) || !self.next.voters().any(|voter| voter.member == *from) {
-            return false;
-        }
+        if self.certified || self.ballots.iter().any(|ballot| ballot.member == *from) { return false; }
         let Some(ballot) = ballot_of(reference, message).filter(|ballot| ballot.member == *from) else { return false };
+        let Some(voter) = self.next.voters().find(|voter| voter.member == *from) else { return false };
+        let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&voter.verification_key) else { return false };
+        if key.verify_strict(reference, &ed25519_dalek::Signature::from_bytes(&ballot.signature)).is_err() { return false; }
         self.ballots.push(ballot);
         true
     }
@@ -132,7 +134,33 @@ mod tests {
         AuthorityRoster::new([7; 16], generation, &voters).unwrap()
     }
 
-    fn ballot(member: u8) -> Ballot { Ballot { member: [member; 16], signature: [member; 64] } }
+    fn signed(member: u8, reference: &[u8; 32]) -> Ballot {
+        use ed25519_dalek::{Signer, SigningKey};
+        let signature = SigningKey::from_bytes(&[member; 32]).sign(reference).to_bytes();
+        Ballot { member: [member; 16], signature }
+    }
+
+    fn ballot(member: u8) -> Ballot { signed(member, &[9; 32]) }
+
+    #[test]
+    fn the_third_survivor_must_sign_this_prepare_even_when_only_two_votes_go_on_the_wire() {
+        let mut attempt = private();
+        attempt.live = cohort(3, &[1, 4, 5, 6]);
+        attempt.next = cohort(4, &[4, 5, 6]);
+        let reference = [9; 32];
+        let mut out = [0; VOTE_MESSAGE];
+        for member in [4, 5] {
+            let n = vote(&reference, &ballot(member), &mut out).unwrap();
+            assert!(attempt.ballot(&reference, &[member; 16], &out[..n]));
+        }
+        let n = vote(&reference, &signed(6, &[8; 32]), &mut out).unwrap();
+        assert!(!attempt.ballot(&reference, &[6; 16], &out[..n]));
+        assert!(!attempt.approved());
+        let n = vote(&reference, &ballot(6), &mut out).unwrap();
+        assert!(attempt.ballot(&reference, &[6; 16], &out[..n]));
+        assert!(attempt.approved());
+        assert_eq!(attempt.votes().len(), 2);
+    }
 
     fn private() -> Private {
         Private { prior: cohort(2, &[1, 2, 3]), live: cohort(3, &[1, 4, 5]), next: cohort(4, &[4, 5]), ballots: Vec::new(), certified: false }
