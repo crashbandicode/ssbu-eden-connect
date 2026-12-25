@@ -10,8 +10,10 @@ pub(super) use pando_account::{account as pando_account, page as pando_page, set
 static BUSY: AtomicBool=AtomicBool::new(false);
 
 fn current() -> Option<Visit> {
-    match (super::local_scene::account_visit(), super::quickplay::regional_account_visit()) {
-        (Some(visit), None) | (None, Some(visit)) => Some(visit),
+    // Exactly one visit may be current; two at once give none.
+    match (super::local_scene::account_visit(), super::quickplay::regional_account_visit(),
+           super::quickplay::pando_account_visit()) {
+        (Some(visit), None, None) | (None, Some(visit), None) | (None, None, Some(visit)) => Some(visit),
         _ => None,
     }
 }

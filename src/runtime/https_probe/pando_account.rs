@@ -237,12 +237,7 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], sa
     saved.lock().unwrap().rotated(Path::new(ROOT), generation, value.bytes())?;
     // Part 2: the account jobs once, inside this visit, so the first run shows the whole chain.
     let session = pando::Session::parse(value.bytes())?;
-    let mut random = [0u8; 64];
-    crate::entropy::fill(&mut random)?;
-    let chunk = |i: usize| -> [u8; 16] { random[i * 16..(i + 1) * 16].try_into().unwrap() };
-    let seeds = pando::envelope::Random { sub: chunk(0), jti: chunk(1), di: chunk(2), did: chunk(3) };
-    https::wipe(&mut random);
-    let outcome = pando::live::refresh(&session, unix_seconds()?, None, &seeds, |q| request(visit, serial, q));
+    let outcome = refresh(&session, visit, serial)?;
     use pando::live::Outcome;
     let (line, result) = match outcome {
         Outcome::Fresh(_) => ("pando account jobs ok", Ok(())),
@@ -261,6 +256,29 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], sa
     };
     crate::runtime::event(line);
     result
+}
+
+/// The account jobs once for `session`, every request inside `visit` (and `serial`).
+fn refresh(session: &pando::Session<'_>, visit: https::Visit, serial: u64) -> io::Result<pando::live::Outcome> {
+    let mut random = [0u8; 64];
+    crate::entropy::fill(&mut random)?;
+    let chunk = |i: usize| -> [u8; 16] { random[i * 16..(i + 1) * 16].try_into().unwrap() };
+    let seeds = pando::envelope::Random { sub: chunk(0), jti: chunk(1), di: chunk(2), did: chunk(3) };
+    https::wipe(&mut random);
+    Ok(pando::live::refresh(session, unix_seconds()?, None, &seeds, |q| request(visit, serial, q)))
+}
+
+/// The account jobs for a Pando visit (`quickplay::pando_account_visit`) from the saved
+/// session. Plugin worker only. No saved session, or no clock or random source, is Failed:
+/// the session stays and nothing is published.
+pub(in crate::runtime) fn visit_refresh(visit: https::Visit, serial: u64) -> pando::live::Outcome {
+    let saved = account().saved.clone();
+    let value = match saved.lock().unwrap().load(Path::new(ROOT)) {
+        Ok(Some(value)) => value,
+        _ => return pando::live::Outcome::Failed,
+    };
+    let Ok(session) = pando::Session::parse(value.bytes()) else { return pando::live::Outcome::Failed };
+    refresh(&session, visit, serial).unwrap_or(pando::live::Outcome::Failed)
 }
 
 const API: &std::ffi::CStr = c"pandoproject.net";

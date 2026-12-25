@@ -632,6 +632,30 @@ fn verified_companion_scopes_the_existing_journal_by_seat() {
     assert!(a.check(Some(retry)).is_err());
 }
 
+#[test]
+fn binding_pando_scope_differs_by_pid_and_from_companion() {
+    use crate::relay::quickplay::eden_nso::tests::admitted_fixture;
+    use std::num::NonZeroU32;
+    let auth = Ipv4Addr::new(203, 0, 113, 10);
+    let bound = service(ServiceId::Pando, 3);
+    let a = Binding::pando(bound, 77, auth, [1; 8]).unwrap();
+    let retry = Binding::pando(bound, 77, auth, [2; 8]).unwrap();
+    let other = Binding::pando(bound, 78, auth, [1; 8]).unwrap();
+    assert_eq!(a.scope, retry.scope, "the same account keeps its image across attempts");
+    assert_ne!(a.scope, other.scope);
+    assert!(a.check(Some(retry)).is_err(), "an attempt is its own");
+    assert_eq!(a.endpoint, std::net::SocketAddrV4::new(auth, 443));
+    let companion = Binding::companion(&admitted_fixture(service(ServiceId::EdenNso, 3)), NonZeroU32::MIN, [1; 8]).unwrap();
+    assert_ne!(a.scope, companion.scope);
+    for refused in [
+        Binding::pando(service(ServiceId::EdenNso, 3), 77, auth, [1; 8]),
+        Binding::pando(bound, 0, auth, [1; 8]),
+        Binding::pando(bound, 77, Ipv4Addr::UNSPECIFIED, [1; 8]),
+    ] {
+        assert!(refused.is_err());
+    }
+}
+
 
 #[test]
 fn builtin_services_keep_their_image_roots_and_journal_forms() {

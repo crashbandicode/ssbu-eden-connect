@@ -103,6 +103,22 @@ pub(in crate::runtime) fn regional_account_visit() -> Option<crate::https::Visit
     visit.admission = std::num::NonZeroU64::new((1u64 << 63) | key)?;
     Some(visit)
 }
+
+/// The key of the live `Entry::open_pando` attempt (C7 sets and clears it); 0 when none.
+static PANDO_ATTEMPT: AtomicU64 = AtomicU64::new(0);
+
+/// The Pando visit's account worker: the same admission-bit scheme as the regional visit,
+/// for the Pando route only, and only while an open attempt for the selected key is live.
+pub(in crate::runtime) fn pando_account_visit() -> Option<crate::https::Visit> {
+    if !PRIVATE_BOOT.load(Ordering::Acquire) || destination() != Some(ServiceId::Pando) { return None; }
+    let key = SELECTED.load(Ordering::Acquire);
+    if key == 0 || PANDO_ATTEMPT.load(Ordering::Acquire) != key
+        || NativeProfile::from_key(key) != Some(NativeProfile::OpenSmash) { return None; }
+    preparing_service(key)?;
+    let OnlineMode::Internal(mut visit) = preparation_mode(key) else { return None };
+    visit.admission = std::num::NonZeroU64::new((1u64 << 63) | key)?;
+    Some(visit)
+}
 static NATIVE: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicU64 = AtomicU64::new(0);
 static HOOKS: OnceLock<bool> = OnceLock::new();
