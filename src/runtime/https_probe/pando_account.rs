@@ -269,7 +269,8 @@ fn refresh(session: &pando::Session<'_>, visit: https::Visit, serial: u64) -> io
     let chunk = |i: usize| -> [u8; 16] { random[i * 16..(i + 1) * 16].try_into().unwrap() };
     let seeds = pando::envelope::Random { sub: chunk(0), jti: chunk(1), di: chunk(2), did: chunk(3) };
     https::wipe(&mut random);
-    Ok(pando::live::refresh(session, unix_seconds()?, None, &seeds, |q| request(visit, serial, q)))
+    Ok(pando::live::refresh(session, unix_seconds()?, None, &seeds,
+        super::super::quickplay::pando_seconds, |q| request(visit, serial, q)))
 }
 
 /// The account jobs for a Pando visit (`quickplay::pando_account_visit`) from the saved

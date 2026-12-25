@@ -488,12 +488,11 @@ pub(in crate::runtime::quickplay) fn publish(
     })
 }
 
-/// Publishes or renews a live Pando visit's envelope for `lifetime` seconds from now. Returns
-/// when to renew and when it expires, on the same clock (`now_seconds`). Plugin threads only.
+/// Renew the live envelope with the time left on this proof. Plugin threads only.
 pub(in crate::runtime::quickplay) fn publish_pando(
     bound: crate::relay::quickplay::service::BoundService, fresh: &crate::https::pando::live::Fresh,
 ) -> io::Result<(u64, u64)> {
-    let (renew_at, expires_at) = crate::https::pando::live::deadlines(super::now_seconds(), fresh.lifetime);
+    let (renew_at, expires_at) = fresh.deadlines_at(super::now_seconds())?;
     PROVIDER.publish_pando(bound, fresh.account, fresh.country, fresh.envelope.bytes(), expires_at,
         || super::super::preparing_service(u64::from(bound.generation.get())) == Some(bound))?;
     Ok((renew_at, expires_at))
@@ -518,8 +517,8 @@ pub(in crate::runtime::quickplay) fn publish_pando_visit(
     bound: crate::relay::quickplay::service::BoundService, fresh: &crate::https::pando::live::Fresh,
     routes: crate::relay::quickplay::pando::RouteSet,
 ) -> io::Result<(u64, u64)> {
+    let (renew_at, expires_at) = fresh.deadlines_at(super::now_seconds())?;
     super::super::retail_udp::prepare_fixed(bound)?;
-    let (renew_at, expires_at) = crate::https::pando::live::deadlines(super::now_seconds(), fresh.lifetime);
     let result = PROVIDER.publish_pando_visit(bound, routes, fresh, expires_at,
         || super::super::preparing_service(u64::from(bound.generation.get())) == Some(bound));
     if result.is_err() { super::super::retail_udp::retire_fixed(bound); }

@@ -153,7 +153,7 @@ enum Cache {
 
 /// Seconds of the system tick: the one clock both the Pando publisher and the hooks read.
 #[cfg(target_os = "switch")]
-pub(super) fn now_seconds() -> u64 {
+pub(in crate::runtime) fn now_seconds() -> u64 {
     (unsafe { skyline::nn::os::GetSystemTick() } as u64) / 19_200_000
 }
 
@@ -1073,7 +1073,7 @@ mod tests {
         use std::{cell::Cell, net::Ipv4Addr};
         const ROUTES: RouteSet = RouteSet { auth: Ipv4Addr::new(203, 0, 113, 10),
                                             nat: [Ipv4Addr::new(203, 0, 113, 11), Ipv4Addr::UNSPECIFIED] };
-        let fresh = crate::https::pando::live::Fresh { account: 1, country: *b"US",
+        let fresh = crate::https::pando::live::Fresh { account: 1, country: *b"US", requested_at: 0,
             envelope: crate::https::Scratch::concat(&[&b"env"[..]]), lifetime: 3600 };
         let live = |bound: BoundService| Scope::Internal(Owner::Service(bound));
         // The envelope step fails after the routes were published: the routes are unwound,

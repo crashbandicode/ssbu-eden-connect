@@ -32,14 +32,26 @@ pub(crate) struct Fresh {
     /// The account's country from `/api/me`: two uppercase ASCII letters.
     pub country: [u8; 2],
     pub envelope: Scratch,
+    /// Reader-clock seconds just before the proof request, before any handoff delay.
+    pub requested_at: u64,
     /// The proof's lifetime in seconds, as issued.
     pub lifetime: u64,
+}
+
+impl Fresh {
+    /// Waiting for the editor or the save image consumes lifetime. Never restart
+    /// the issuer's clock when publishing an answer from the helper.
+    pub(crate) fn deadlines_at(&self, now: u64) -> io::Result<(u64, u64)> {
+        let (renew, expiry) = deadlines(self.requested_at, self.lifetime);
+        if now < self.requested_at || now >= expiry { return Err(io::ErrorKind::TimedOut.into()); }
+        Ok((renew, expiry))
+    }
 }
 
 impl PartialEq for Fresh {
     fn eq(&self, other: &Self) -> bool {
         self.account == other.account && self.country == other.country && self.lifetime == other.lifetime
-            && self.envelope.bytes() == other.envelope.bytes()
+            && self.requested_at == other.requested_at && self.envelope.bytes() == other.envelope.bytes()
     }
 }
 impl Eq for Fresh {}
@@ -63,6 +75,7 @@ pub(crate) fn refresh(
     now_unix: i64,
     version: Option<&str>,
     random: &envelope::Random,
+    proof_clock: impl Fn() -> u64,
     mut send: impl FnMut(&Scratch) -> io::Result<Response>,
 ) -> Outcome {
     let mut run = || -> Result<Fresh, Outcome> {
@@ -73,9 +86,10 @@ pub(crate) fn refresh(
         if let Some(class) = step(online_status_answer(&send(&request(super::online_status_request(session))?)))? {
             return Err(Outcome::Barred(class));
         }
+        let requested_at = proof_clock();
         let proof = step(game_token_answer(&send(&request(super::game_token_request(session))?)))?;
         let envelope = envelope::build(proof.token.bytes(), now_unix, version, random).map_err(|_| Outcome::Failed)?;
-        Ok(Fresh { account, country, envelope, lifetime: proof.lifetime })
+        Ok(Fresh { account, country, envelope, requested_at, lifetime: proof.lifetime })
     };
     run().map_or_else(|outcome| outcome, Outcome::Fresh)
 }
@@ -266,7 +280,7 @@ mod tests {
     #[test]
     fn the_three_jobs_run_in_order_and_build_the_envelope() {
         let (send, calls) = fixture(ok_answers());
-        let Outcome::Fresh(fresh) = refresh(&session(), 1_700_000_000, Some("13.0.5"), &RANDOM, send) else { panic!() };
+        let Outcome::Fresh(fresh) = refresh(&session(), 1_700_000_000, Some("13.0.5"), &RANDOM, || 0, send) else { panic!() };
         assert_eq!((fresh.account, fresh.country, fresh.lifetime, calls.get()), (77, *b"CA", 3600, 3));
         assert_eq!(fresh.envelope.bytes().iter().filter(|b| **b == b'.').count(), 2);
         assert_eq!(format!("{fresh:?}"), "Fresh(3600 s)", "no envelope or account in Debug");
@@ -277,20 +291,20 @@ mod tests {
         for (index, status) in [(0, 401), (1, 400), (2, 401)] {
             let mut answers = ok_answers();
             answers[index] = reply(status, "{}");
-            assert_eq!(refresh(&session(), 1, None, &RANDOM, fixture(answers).0), Outcome::SignedOut);
+            assert_eq!(refresh(&session(), 1, None, &RANDOM, || 0, fixture(answers).0), Outcome::SignedOut);
         }
         let mut answers = ok_answers();
         answers[1] = reply(200, r#"{"allow":false,"reason":"account_disabled"}"#);
         let (send, calls) = fixture(answers);
-        assert_eq!(refresh(&session(), 1, None, &RANDOM, send), Outcome::Barred(Barred::Disabled));
+        assert_eq!(refresh(&session(), 1, None, &RANDOM, || 0, send), Outcome::Barred(Barred::Disabled));
         assert_eq!(calls.get(), 2, "no game proof for a barred account");
         let mut answers = ok_answers();
         answers[2] = Err(io::ErrorKind::TimedOut.into());
-        assert_eq!(refresh(&session(), 1, None, &RANDOM, fixture(answers).0), Outcome::Failed);
+        assert_eq!(refresh(&session(), 1, None, &RANDOM, || 0, fixture(answers).0), Outcome::Failed);
         let mut answers = ok_answers();
         answers[0] = reply(503, "{}");
         let (send, calls) = fixture(answers);
-        assert_eq!(refresh(&session(), 1, None, &RANDOM, send), Outcome::Failed);
+        assert_eq!(refresh(&session(), 1, None, &RANDOM, || 0, send), Outcome::Failed);
         assert_eq!(calls.get(), 1);
     }
 
@@ -300,9 +314,23 @@ mod tests {
             let mut answers = ok_answers();
             answers[0] = reply(200, body);
             let (send, calls) = fixture(answers);
-            assert_eq!(refresh(&session(), 1, None, &RANDOM, send), Outcome::Failed);
+            assert_eq!(refresh(&session(), 1, None, &RANDOM, || 0, send), Outcome::Failed);
             assert_eq!(calls.get(), 1, "no further job without a country");
         }
+    }
+
+    #[test]
+    fn waiting_for_the_editor_never_extends_a_game_proof() {
+        let (send, calls) = fixture(ok_answers());
+        let clock = || {
+            assert_eq!(calls.get(), 2, "stamp the proof request after the account checks");
+            100
+        };
+        let Outcome::Fresh(fresh) = refresh(&session(), 1, None, &RANDOM, clock, send) else { panic!() };
+        assert_eq!(fresh.deadlines_at(99).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(fresh.deadlines_at(125).unwrap(), (3640, 3700));
+        assert_eq!(fresh.deadlines_at(3699).unwrap(), (3640, 3700));
+        assert_eq!(fresh.deadlines_at(3700).unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
