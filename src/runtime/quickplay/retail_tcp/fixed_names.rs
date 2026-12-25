@@ -250,9 +250,11 @@ unsafe fn curl_owner_ip(ctx: &mut InlineCtx, output_below_fp: usize) {
     use crate::relay::quickplay::pando::visit::StreamNote;
     let Ok(port) = u16::try_from(ctx.registers[19].x() as u32) else { return stop(StreamNote::Station) };
     let host = ctx.registers[20].x() as usize;
-    if host == 0 { return; }
+    if host == 0 { return stop(StreamNote::Station); }
     // The caller has already passed this live native C string to the parser.
-    let Some(text) = unsafe { CStr::from_ptr(host as *const _) }.to_str().ok() else { return };
+    let Some(text) = unsafe { CStr::from_ptr(host as *const _) }.to_str().ok() else {
+        return stop(StreamNote::Station);
+    };
     // A Pando visit maps only its auth name, or its Secure literal on the recorded port
     // while that is still the station this WebSocket pinned at its start; lock-free.
     let ip = if pando.is_some() {

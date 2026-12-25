@@ -313,12 +313,9 @@ unsafe extern "C" fn connect_entry() {
 // scheduled by the game at title startup, must not resolve a retail host.
 unsafe extern "C" fn resolve(node: *const i8, service: *const i8, hints: *const std::ffi::c_void,
     result: *mut *mut std::ffi::c_void) -> i32 {
-    if matches!(service_scope(), ServiceScope::Stock) {
-        let _permit = live_owner().and_then(|owner| park::permit(owner).ok());
+    if let Some(_stock) = REGISTRY.stock_resolver(service_scope) {
         if let Some(retail) = RETAIL.get() {
-            if _permit.is_some() {
-                return unsafe { (retail.resolve)(node, service, hints, result) };
-            }
+            return unsafe { (retail.resolve)(node, service, hints, result) };
         }
     }
     if !result.is_null() { unsafe { result.write(std::ptr::null_mut()) }; }
@@ -330,7 +327,7 @@ unsafe extern "C" fn resolve(node: *const i8, service: *const i8, hints: *const 
 unsafe extern "C" fn curl_resolve(
     node: *const i8, options: *mut c_void, result: *mut c_void,
 ) -> *mut c_void {
-    if matches!(service_scope(), ServiceScope::Stock) {
+    if let Some(_stock) = REGISTRY.stock_resolver(service_scope) {
         if let Some(retail) = RETAIL.get() {
             match websocket_client() {
                 Ok(None) => return unsafe { (retail.curl_resolve)(node, options, result) },

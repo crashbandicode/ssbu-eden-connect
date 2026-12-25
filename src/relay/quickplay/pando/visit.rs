@@ -426,7 +426,12 @@ mod tests {
         // The resolver fence is unchanged: only Stock may look a name up; a private scope gets 8.
         let tcp = include_str!("../../../runtime/quickplay/retail_tcp.rs");
         let resolve = &tcp[tcp.find("unsafe extern \"C\" fn resolve(").unwrap()..tcp.find("unsafe extern \"C\" fn curl_resolve(").unwrap()];
-        assert!(resolve.contains("if matches!(service_scope(), ServiceScope::Stock) {"));
+        let curl = &tcp[tcp.find("unsafe extern \"C\" fn curl_resolve(").unwrap()..tcp.find("fn mock_service(").unwrap()];
+        for (body, call) in [(resolve, "(retail.resolve)"), (curl, "(retail.curl_resolve)")] {
+            let pin = body.find("if let Some(_stock) = REGISTRY.stock_resolver(service_scope) {").unwrap();
+            assert!(pin < body.find(call).unwrap());
+            assert!(!body.contains("live_owner()"));
+        }
         assert!(resolve.contains("8 // EAI_NONAME"));
         assert!(!resolve.contains("Pando") && !resolve.contains("pando"));
     }
@@ -439,7 +444,9 @@ mod tests {
         // Not counted before the owner check: other curl work is not this visit's stream.
         assert!(parser.find("if !owner { return; }").unwrap() < parser.find("let stop =").unwrap());
         assert!(parser.contains("let stop = |note| if pando.is_some() { pando_station_note(note) };"));
-        assert_eq!(parser.matches("return stop(StreamNote::Station)").count(), 2);
+        let owned = &parser[parser.find("let stop =").unwrap()..];
+        assert_eq!(owned.matches("return stop(StreamNote::Station)").count(), 4);
+        assert!(!owned.contains("return;") && !owned.contains("return }"));
         let tcp = include_str!("../../../runtime/quickplay/retail_tcp.rs");
         let connect = &tcp[tcp.find("unsafe extern \"C\" fn curl_connect(").unwrap()..tcp.find("unsafe fn redirect(").unwrap()];
         let arm = &connect[connect.find("ServiceId::EdenNso | super::ServiceId::Pando) {").unwrap()..];

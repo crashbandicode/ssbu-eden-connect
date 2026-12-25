@@ -1,5 +1,5 @@
 //! Boot-local attribution for park. A ticket names the object incarnation, not just its SDK number.
-use super::quickplay::service::{BoundService, SERVICES};
+use super::quickplay::service::{BoundService, ServiceScope, SERVICES};
 use std::{
     num::NonZeroU32,
     sync::{
@@ -654,6 +654,16 @@ impl Registry {
             Error::Sealed
         }
     }
+
+    /// Pin Nintendo before sampling the retail redirect verdict. A later private
+    /// generation must never supply the permit for an earlier Stock decision.
+    pub(crate) fn stock_resolver(&self, scope: impl FnOnce() -> ServiceScope) -> Option<IoPermit<'_>> {
+        use super::quickplay::service::ServiceId;
+        let owner = self.owner().filter(|b| b.service == ServiceId::Nintendo)?;
+        let permit = self.io_owner(owner).ok()?;
+        (scope() == ServiceScope::Stock).then_some(permit)
+    }
+
     pub(crate) fn io_owner(&self, owner: ParkOwner) -> Result<IoPermit<'_>, Error> {
         let expected = owner.key();
         let before = self.owner.load(SeqCst);
@@ -1225,6 +1235,31 @@ mod tests {
         assert_ne!(live, old);
         assert!(r.io(old).is_err());
         assert!(r.io(live).is_ok());
+    }
+
+    #[test]
+    fn stock_resolver_cannot_borrow_the_next_visits_permit() {
+        let r = Registry::new();
+        let stock = visit(ServiceId::Nintendo, 1);
+        let private = visit(ServiceId::Pando, 1);
+        r.activate(stock).unwrap();
+        assert!(r.stock_resolver(|| ServiceScope::Closed).is_none());
+        // The call must already own the generation when it observes Stock.
+        let permit = r.stock_resolver(|| {
+            assert_eq!(r.inventory(stock), Err(Error::Busy));
+            ServiceScope::Stock
+        }).unwrap();
+        assert_eq!(r.seal(stock), Err(Error::Busy));
+        assert!(r.stock_resolver(|| ServiceScope::Stock).is_none());
+        drop(permit);
+        r.seal(stock).unwrap();
+        r.retire(stock).unwrap();
+        r.activate(private).unwrap();
+        // A stale Stock answer and a perfectly live private permit used to suffice.
+        assert!(r.io_owner(private).is_ok());
+        assert!(r.stock_resolver(|| ServiceScope::Stock).is_none());
+        assert!(r.stock_resolver(|| ServiceScope::Private(private)).is_none());
+        r.seal(private).unwrap();
     }
 
     #[test]
