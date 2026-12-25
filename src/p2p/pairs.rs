@@ -7,7 +7,9 @@
 //! forwards those unread, and they try to prove a route straight to each other. Once both
 //! proved it, packets travel that route; a packet the other end does not acknowledge goes
 //! through the host again, the very same sealed bytes, in order, and the link stays on the
-//! host from then on.
+//! host until the route is proved again. The adapter paces that recovery (Ruling 747:
+//! probes 1, 3, 7, 15 and 31 s after the loss, then one every 30 to 60 s, within its
+//! room send limits); a proved route takes the packets back by the same ordered cutover.
 //!
 //! The adapter owns the keys, the proof, the sequence numbers and the acknowledgement.
 //! This module decides when to probe, when to give a route up, and what is sent where.
@@ -25,6 +27,7 @@ use eden_mainline_adapter::secure::{
     authority_control::{Message, LEASE_CERTIFICATE, LEASE_VOTE, PLANNED_ABORT, PLANNED_PREPARE, PLANNED_RETIRE, PRIOR_COHORT, PRIVATE_TRANSFER_CERTIFICATE, PRIVATE_TRANSFER_VOTE, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE, TRANSITION_PROPOSAL, TRANSITION_VOTE},
     migration::{MigrationState, Successor, SNAPSHOT_BYTES},
     pairs::{PairIdentity, Transport, PROBE_LEN},
+    recovery::{is_direct_recovery, RecoverySends},
 };
 use std::{
     collections::VecDeque,
@@ -1273,7 +1276,8 @@ impl Inbox {
     /// Whether `datagram` is a pair's and not the room transport's. It is kept when it
     /// names a pair of this guest and the pass has room for it.
     pub(crate) fn offer(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
-        let pair = if datagram.starts_with(b"EDMP\x01") {
+        // A route probe (1) or a recovery probe (2): the pair is at the same place in both.
+        let pair = if datagram.starts_with(b"EDMP\x01") || datagram.starts_with(b"EDMP\x02") {
             // A proved NAT mapping may differ from the introduction, but a probe
             // must not solicit a reply to a source excluded as a route candidate.
             let ip = from.ip();
@@ -1336,7 +1340,11 @@ struct Link {
     delivered: u64,
     /// This guest's packets go straight to the member.
     direct: bool,
-    /// The direct route was given up. The link stays on the host path.
+    /// The member's packets may come straight to this guest: this end acknowledged its
+    /// offer. Only read while the link recovers.
+    inbound: bool,
+    /// The direct route was given up. The link stays on the host path until the route is
+    /// proved again and both directions have moved back to it.
     ended: bool,
     /// The member's mutually proved endpoint, also observed on opened direct
     /// packets. An idle member need not send game data before a hand-over.
@@ -1355,17 +1363,49 @@ impl Link {
         true
     }
 
-    /// Back to the host path for good, and the member is told to do the same. False when
-    /// the host's queue did not take all of it.
+    /// Back to the host path, and the member is told to do the same, until the route is
+    /// proved again. A link that recovers falls back the same way once its packets go
+    /// straight again in either direction. False when the host's queue did not take all of it.
     fn fall_back(&mut self, frame: &mut [u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
-        if !self.ended {
+        if !self.ended || self.direct || self.inbound {
             self.early_offer = None;
-            (self.ended, self.direct, self.waiting) = (true, false, None);
+            (self.ended, self.direct, self.inbound, self.waiting) = (true, false, false, None);
             if let Some(n) = self.session.fallback(frame) {
                 if !send(Path::Hub(&self.member), &frame[..n]) { return false; }
             }
         }
         self.flush(send)
+    }
+
+    /// This guest's packets for the member go through the host.
+    fn on_host(&self) -> bool { self.ended && !self.direct }
+
+    /// A link that recovers is direct again once both directions are: the member's
+    /// packets may come straight and this guest's go straight.
+    fn recovered(&mut self) {
+        if self.ended && self.direct && self.inbound {
+            (self.ended, self.waiting) = (false, None);
+        }
+    }
+
+    /// After this end proved the route again: a member's offer that came first is
+    /// answered now, and this end makes its own offer when the adapter allows one.
+    fn reoffer(&mut self, packet: &mut [u8], own: Option<Ipv4Addr>, now: u64, frame: &mut [u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        // An offer the adapter cannot take yet (this end's proof is not complete) is kept.
+        if let Some(early) = self.early_offer {
+            match self.session.open(Transport::Hub, &early, packet) {
+                Some(opened @ PairPacket::AcceptedOffer(_)) => {
+                    self.early_offer = None;
+                    self.opened(opened, packet, own, now, frame, send);
+                    return;
+                }
+                Some(_) => self.early_offer = None,
+                None => (),
+            }
+        }
+        if let Some(n) = self.session.offer_direct(frame) {
+            send(Path::Hub(&self.member), &frame[..n]);
+        }
     }
 
     /// A signed authority message for this member: straight to it where the route is
@@ -1391,6 +1431,7 @@ impl Link {
             }
             PairPacket::AcceptedOffer(offer) => {
                 if let Some(n) = self.session.acknowledge_direct(offer, frame) {
+                    self.inbound = true;
                     send(Path::Hub(&self.member), &frame[..n]);
                 }
                 // The member offered, so it has proved the route: this end's own offer
@@ -1398,15 +1439,17 @@ impl Link {
                 if let Some(n) = self.session.offer_direct(frame) {
                     send(Path::Hub(&self.member), &frame[..n]);
                 }
+                self.recovered();
                 None
             }
             PairPacket::DirectActive => {
                 self.direct = true;
+                self.recovered();
                 None
             }
             PairPacket::Fallback => {
                 self.early_offer = None;
-                (self.ended, self.direct, self.waiting) = (true, false, None);
+                (self.ended, self.direct, self.inbound, self.waiting) = (true, false, false, None);
                 self.flush(send);
                 None
             }
@@ -1415,7 +1458,7 @@ impl Link {
             PairPacket::DeliveryAcknowledged(delivered) => {
                 if delivered > self.delivered {
                     self.delivered = delivered;
-                    self.waiting = (!self.ended && self.session.awaiting_delivery()).then_some(now);
+                    self.waiting = (!self.on_host() && self.session.awaiting_delivery()).then_some(now);
                 }
                 None
             }
@@ -1473,6 +1516,9 @@ pub(crate) struct Pairs {
     /// Why this guest declined its part of a hand-over (its pair inventory did not fit a
     /// boundary call, Ruling 756), until the log took it. The room is kept.
     declined: Option<&'static str>,
+    /// The room socket's recovery send slots, shared by every link (Ruling 747): the
+    /// adapter spaces and meters every recovery datagram this guest sends with it.
+    recovery: RecoverySends,
 }
 
 /// A guest's part in the joint change that moves the coordinator's certified electorate to
@@ -1748,7 +1794,7 @@ fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
 
 impl Pairs {
     pub(crate) fn new(control: Box<MemberControl>) -> Self {
-        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None }
+        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new() }
     }
 
     /// For the room socket's gate.
@@ -1771,7 +1817,7 @@ impl Pairs {
 
     /// The links this guest has, and how many of them send straight to the member.
     pub(crate) fn links(&self) -> (usize, usize) {
-        (self.links.len(), self.links.iter().filter(|link| link.direct).count())
+        (self.links.len(), self.links.iter().filter(|link| link.direct && !link.ended).count())
     }
 
     /// This guest's own room address in the host's map.
@@ -1862,7 +1908,7 @@ impl Pairs {
         self.links.retain(|link| link.member != member);
         if self.links.len() < LINKS {
             let address = address_of(&self.map, &member);
-            self.links.push(Link { member, address, session, early_offer: None, candidates, probe_at: now, waiting: None, delivered: 0, direct: false, ended: false, route: None });
+            self.links.push(Link { member, address, session, early_offer: None, candidates, probe_at: now, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None });
         }
         self.watch();
         Ok(())
@@ -2528,8 +2574,9 @@ impl Pairs {
         let link = links.iter_mut().find(|link| link.member == *member)?;
         let Some(opened) = link.session.open(Transport::Hub, sealed, &mut packet[..]) else {
             // EDMT v2 Offer (two u64s). These public fields only select what to
-            // retain for this link. Proof and acceptance both stay in the adapter.
-            if !link.ended && !link.direct && sealed.starts_with(b"EDMT\x02\x02")
+            // retain for this link. Proof and acceptance both stay in the adapter. A link
+            // that recovers keeps one too: the member may prove the route first again.
+            if !link.direct && sealed.starts_with(b"EDMT\x02\x02")
                 && sealed.get(8..24) == Some(&link.session.identity().pair[..])
                 && sealed.len() == PAIR_OVERHEAD + 16
             {
@@ -2547,11 +2594,19 @@ impl Pairs {
 
     /// The pair datagrams the socket read on this pass, up to the first that carried a
     /// room packet: that packet. None when the pass's datagrams are used up.
-    pub(crate) fn direct(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<&[u8]> {
-        let own = self.own();
+    pub(crate) fn direct(&mut self, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<&[u8]> {
+        let (own, quiet) = (self.own(), self.recovery_held());
         let Self { links, frame, inbox, packet, mail, .. } = self;
         while let Some((from, datagram)) = inbox.take() {
-            if datagram.len() == PROBE_LEN && datagram.starts_with(b"EDMP") {
+            if is_direct_recovery(&datagram) {
+                // A recovery probe of a link on the host path: the adapter checks it and
+                // answers on the link's next recovery slot. None while a hand-over holds it.
+                let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[24..40]).filter(|_| !quiet) else { continue };
+                let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
+                if link.session.receive_direct_recovery(from, &datagram, now, &mut fill) {
+                    link.reoffer(&mut packet[..], own, now, &mut frame[..], send);
+                }
+            } else if datagram.len() == PROBE_LEN && datagram.starts_with(b"EDMP") {
                 for link in links.iter_mut() {
                     let Some(action) = link.session.receive_probe(from, &datagram, now) else { continue };
                     if let Some(reply) = action.reply { send(Path::Direct(from), &reply[..]); }
@@ -2573,7 +2628,9 @@ impl Pairs {
                     break;
                 }
             } else if let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[8..24]) {
-                let opened = link.session.open(Transport::Direct(from), &datagram, &mut packet[..]);
+                // With the time: the adapter counts direct packets as evidence of a route
+                // that holds, the only thing that restores the fast recovery probes.
+                let opened = link.session.open_at(Transport::Direct(from), &datagram, &mut packet[..], now);
                 if opened.is_some() { link.route = Some(from); }
                 if let Some(PairPacket::Authority(n)) = &opened {
                     if mail.len() < MAIL { mail.push_back((link.member, packet[..*n].into())); }
@@ -2649,12 +2706,34 @@ impl Pairs {
             }
             // The drain owns delivery progress until install or cancellation.
             // Keep acknowledging old data, but a delayed ACK cannot revoke its route.
-            if link.ended || !link.session.awaiting_delivery()
+            if link.on_host() || !link.session.awaiting_delivery()
                 || self.succession.as_deref().and_then(|s| s.stage.as_deref()).is_some_and(|stage| stage.draining(&link.member)) {
                 link.waiting = None;
             } else if now.saturating_sub(*link.waiting.get_or_insert(now)) >= ACK_WAIT_MS && !link.fall_back(&mut frame[..], send) {
                 return;
             }
+        }
+    }
+
+    /// No recovery while a hand-over is under way, its frozen window and drain included,
+    /// or once this guest said it leaves.
+    fn recovery_held(&self) -> bool { self.pending() || self.leaving }
+
+    /// Last in the worker pass, after the room's packets, their acknowledgements and the
+    /// hand-over's own work: each link on the host path may send one recovery probe when
+    /// the adapter's schedule and the room's recovery slots allow it (Ruling 747). A probe
+    /// the socket does not take is not sent again: the adapter counted its slot. A route
+    /// proved again is offered to the member over the host.
+    pub(crate) fn recover(&mut self, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        if self.recovery_held() { return; }
+        let own = self.own();
+        let Self { links, frame, packet, recovery, .. } = self;
+        let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
+        for link in links.iter_mut().filter(|link| link.ended) {
+            if let Some(probe) = link.session.poll_direct_recovery(recovery, link.route, now, &mut fill) {
+                send(Path::Direct(probe.peer), &probe.packet[..]);
+            }
+            link.reoffer(&mut packet[..], own, now, &mut frame[..], send);
         }
     }
 }
@@ -2729,6 +2808,21 @@ mod tests {
         /// A member whose announced control frames are held back, not delivered: for a
         /// frame that arrives late.
         held: Option<(Id, Vec<Vec<u8>>)>,
+        /// The recovery probes the members' passes sent: when, and which member.
+        recoveries: Vec<(u64, usize)>,
+        /// The socket takes no recovery probe.
+        refuse_recovery: bool,
+    }
+
+    /// Entropy for a test's recovery probes: never the same bytes twice in a thread.
+    fn noise(bytes: &mut [u8]) -> bool {
+        thread_local!(static SEED: std::cell::Cell<u32> = const { std::cell::Cell::new(77_000) });
+        SEED.with(|seed| {
+            let mut next = seed.get();
+            fill(&mut next, bytes);
+            seed.set(next);
+        });
+        true
     }
 
     fn fill(seed: &mut u32, bytes: &mut [u8]) {
@@ -2749,6 +2843,7 @@ mod tests {
             let mut room = Self {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
                 reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(), live: None, held: None,
+                recoveries: Vec::new(), refuse_recovery: false,
             };
             for number in 1..=guests { room.join(number); }
             assert!(room.members.iter().all(|member| member.pairs.capacity() == 4));
@@ -2880,7 +2975,7 @@ mod tests {
                         self.direct += 1;
                         let (now, member) = (self.now, &mut self.members[index]);
                         assert!(member.pairs.inbox().offer(socket, &frame));
-                        while let Some(got) = member.pairs.direct(now, &mut |path, frame| { replies.push(wire_of(path, frame)); true }).map(<[u8]>::to_vec) {
+                        while let Some(got) = member.pairs.direct(now, &mut noise, &mut |path, frame| { replies.push(wire_of(path, frame)); true }).map(<[u8]>::to_vec) {
                             member.got.push(got);
                         }
                         next.push((index, replies));
@@ -2905,6 +3000,18 @@ mod tests {
                 sent.push(wire_of(path, frame));
                 true
             });
+            let (refuse, mut probes) = (self.refuse_recovery, 0);
+            member.pairs.recover(now, &mut noise, &mut |path, frame| {
+                if is_direct_recovery(frame) {
+                    probes += 1;
+                    if refuse { return false; }
+                } else if deaf && matches!(path, Path::Host) {
+                    return false;
+                }
+                sent.push(wire_of(path, frame));
+                true
+            });
+            self.recoveries.extend(std::iter::repeat_n((now, index), probes));
             let quiet = sent.is_empty();
             self.deliver(index, sent);
             quiet
@@ -3215,6 +3322,218 @@ mod tests {
         assert_eq!((room.members[1].got.last(), room.members[0].got.as_slice(), room.direct), (Some(&there), &[back][..], direct));
     }
 
+    /// The step of the recovery tests' worker passes.
+    const STEP_MS: u64 = 50;
+
+    /// A room of `guests`, every link direct, then every member's direct route lost at
+    /// once: member 0 sends to each other member, nothing arrives, and its wait ends.
+    /// Returns the room and the moment the routes were given up.
+    fn lost(guests: u8) -> (Room, u64) {
+        let mut room = Room::of(guests);
+        room.settle();
+        let all = usize::from(guests) - 1;
+        assert!(room.links().iter().all(|&links| links == (all, all)));
+        room.reach = false;
+        for to in 1..usize::from(guests) {
+            let packet = room.packet(0, to, b"lost");
+            assert!(room.send(0, &packet));
+        }
+        room.now += ACK_WAIT_MS;
+        let at = room.now;
+        room.pass();
+        assert_eq!(room.members[0].pairs.links(), (all, 0));
+        (room, at)
+    }
+
+    /// Worker passes every STEP_MS until `until`.
+    fn run_until(room: &mut Room, until: u64) {
+        while room.now + STEP_MS <= until {
+            room.now += STEP_MS;
+            room.pass();
+        }
+    }
+
+    /// The moments member `index` sent a recovery probe, from `from` on, relative to `from`.
+    fn probes_of(room: &Room, index: usize, from: u64) -> Vec<u64> {
+        room.recoveries.iter().filter(|&&(at, member)| member == index && at >= from).map(|&(at, _)| at - from).collect()
+    }
+
+    #[test]
+    fn recovery_probes_follow_the_frozen_schedule_and_never_run_out() {
+        let (mut room, at) = lost(2);
+        // Half an hour of passes with the direct route still blocked.
+        run_until(&mut room, at + 30 * 60_000);
+        for member in 0..2 {
+            let probes = probes_of(&room, member, at);
+            // Ruling 747: 1, 3, 7, 15 and 31 s after the loss.
+            assert_eq!(&probes[..5], &[1_000, 3_000, 7_000, 15_000, 31_000], "member {member}");
+            assert_eq!(probes.iter().filter(|&&probe| probe < 60_000).count(), 5);
+            // Then one every 30 to 60 s, jittered (the passes' step on top), without end.
+            let gaps: Vec<u64> = probes.windows(2).skip(4).map(|pair| pair[1] - pair[0]).collect();
+            assert!(gaps.len() >= 29, "member {member}: {} slow probes", gaps.len());
+            assert!(gaps.iter().all(|gap| (30_000..60_000 + STEP_MS).contains(gap)), "member {member}: {gaps:?}");
+            assert!(gaps.iter().any(|&gap| gap != gaps[0]), "the gaps are jittered");
+            assert!(at + 30 * 60_000 - (at + probes.last().unwrap()) < 60_000 + STEP_MS);
+        }
+        // The host path never stopped carrying.
+        let packet = room.packet(0, 1, b"still here");
+        assert!(room.send(0, &packet));
+        assert_eq!(room.members[1].got.last(), Some(&packet));
+        assert_eq!(room.links(), [(1, 0), (1, 0)]);
+    }
+
+    #[test]
+    fn recovery_sends_share_the_room_spacing_and_a_refused_one_is_not_queued() {
+        let (mut room, at) = lost(3);
+        room.refuse_recovery = true;
+        run_until(&mut room, at + 32_000);
+        // Two lost links, one room: never two recovery probes within 200 ms, each link
+        // its five fast probes, and no refused probe sent again.
+        let probes = probes_of(&room, 0, at);
+        assert_eq!(probes.len(), 10, "{probes:?}");
+        assert!(probes.windows(2).all(|pair| pair[1] - pair[0] >= 200), "{probes:?}");
+        assert_eq!(room.links()[0], (2, 0));
+    }
+
+    #[test]
+    fn a_failed_probe_leaves_the_host_path_carrying() {
+        let (mut room, at) = lost(2);
+        let mut packets = Vec::new();
+        for step in 1..=40u8 {
+            run_until(&mut room, at + u64::from(step) * 1_000);
+            let packet = room.packet(0, 1, &[step]);
+            assert!(room.send(0, &packet));
+            packets.push(packet);
+        }
+        // Every probe went unanswered; every packet came through the host, in order.
+        assert_eq!(probes_of(&room, 0, at).len(), 5);
+        assert_eq!(&room.members[1].got[1..], &packets[..]);
+        assert_eq!(room.links(), [(1, 0), (1, 0)]);
+    }
+
+    /// Runs passes until both members are direct again, sending a packet each way every
+    /// 100 ms. The moment it happened, and the packets each sent.
+    fn heal(room: &mut Room, until: u64) -> (u64, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let (mut there, mut back, mut n) = (Vec::new(), Vec::new(), 0u16);
+        while room.now < until {
+            let next = room.now + 2 * STEP_MS;
+            run_until(room, next);
+            n += 1;
+            let (a, b) = (room.packet(0, 1, &n.to_be_bytes()), room.packet(1, 0, &n.to_be_bytes()));
+            assert!(room.send(0, &a) && room.send(1, &b));
+            there.push(a);
+            back.push(b);
+            if room.links() == [(1, 1), (1, 1)] { return (room.now, there, back); }
+        }
+        panic!("the route did not come back");
+    }
+
+    #[test]
+    fn a_recovered_route_carries_packets_again_in_order() {
+        let (mut room, at) = lost(2);
+        let (got_there, got_back) = (room.members[1].got.len(), room.members[0].got.len());
+        run_until(&mut room, at + 1_500);
+        room.reach = true;
+        // The probe at 3 s proves the route again; both ends move back by the cutover.
+        let (healed, there, back) = heal(&mut room, at + 4_000);
+        assert!((at + 3_000..at + 4_000).contains(&healed), "{}", healed - at);
+        // Nothing sent through the host or straight was lost, doubled or reordered.
+        assert_eq!(&room.members[1].got[got_there..], &there[..]);
+        assert_eq!(&room.members[0].got[got_back..], &back[..]);
+        // And from now on packets go straight, not through the host.
+        let (forwarded, packet) = (room.forwarded, room.packet(0, 1, b"straight"));
+        assert!(room.send(0, &packet));
+        room.settle();
+        assert_eq!((room.members[1].got.last(), room.forwarded), (Some(&packet), forwarded));
+    }
+
+    #[test]
+    fn losing_the_route_again_after_recovery_falls_back_and_probes_again() {
+        let (mut room, at) = lost(2);
+        run_until(&mut room, at + 1_500);
+        room.reach = true;
+        let (healed, ..) = heal(&mut room, at + 4_000);
+        // Lost again a second later: the host path takes over at once, and probing goes on.
+        run_until(&mut room, healed + 1_000);
+        room.reach = false;
+        let packet = room.packet(0, 1, b"again");
+        assert!(room.send(0, &packet));
+        room.now += ACK_WAIT_MS;
+        room.pass();
+        assert_eq!(room.links(), [(1, 0), (1, 0)]);
+        assert_eq!(room.members[1].got.last(), Some(&packet));
+        let again = room.now;
+        run_until(&mut room, again + 60_000);
+        assert!(!probes_of(&room, 0, again).is_empty());
+        // Back once the route is.
+        room.reach = true;
+        let until = room.now + 61_000;
+        heal(&mut room, until);
+    }
+
+    #[test]
+    fn only_sustained_direct_traffic_rearms_the_fast_probes() {
+        for sustained in [false, true] {
+            let (mut room, at) = lost(2);
+            run_until(&mut room, at + 1_500);
+            room.reach = true;
+            let (healed, ..) = heal(&mut room, at + 4_000);
+            // Direct packets every second, for 31 s or for 5 s.
+            let held = if sustained { 31_000 } else { 5_000 };
+            while room.now < healed + held {
+                let next = room.now + 1_000;
+                run_until(&mut room, next);
+                let packet = room.packet(0, 1, b"tick");
+                assert!(room.send(0, &packet));
+            }
+            room.reach = false;
+            let packet = room.packet(0, 1, b"lost");
+            assert!(room.send(0, &packet));
+            room.now += ACK_WAIT_MS;
+            let again = room.now;
+            room.pass();
+            assert_eq!(room.links(), [(1, 0), (1, 0)]);
+            run_until(&mut room, again + 40_000);
+            let probes = probes_of(&room, 0, again);
+            if sustained {
+                // The backoff was reset: the fast probes start over.
+                assert_eq!(&probes[..5], &[1_000, 3_000, 7_000, 15_000, 31_000]);
+            } else {
+                // Not long enough: the schedule goes on where it was, no fast restart.
+                assert!(probes.first().is_none_or(|&first| first != 1_000), "{probes:?}");
+                assert!(probes.len() < 5, "{probes:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_waits_while_a_hand_over_is_pending_and_resumes_after() {
+        let (mut room, at) = lost(2);
+        room.reach = true;
+        // The creator hands the room over: member 0's part is not over for 40 s.
+        room.members[0].pairs.succession = Some(Box::new(Succession { since: at, ..Default::default() }));
+        run_until(&mut room, at + 40_000);
+        assert!(probes_of(&room, 0, at).is_empty());
+        // Member 1 probed, but member 0 answered nothing: still on the host path.
+        assert!(!probes_of(&room, 1, at).is_empty());
+        assert_eq!(room.links(), [(1, 0), (1, 0)]);
+        // Over: the probe that was due goes out on the next pass, and the route comes back.
+        room.members[0].pairs.succession = None;
+        let resumed = room.now;
+        heal(&mut room, resumed + 61_000);
+        assert!(probes_of(&room, 0, resumed).first().is_some_and(|&first| first <= STEP_MS));
+    }
+
+    #[test]
+    fn a_member_that_left_takes_its_recovery_schedule_with_it() {
+        let (mut room, at) = lost(3);
+        room.leave(2);
+        assert_eq!(room.members[0].pairs.links(), (1, 0));
+        run_until(&mut room, at + 32_000);
+        // Only the remaining link probes: its five fast probes, nothing for the member gone.
+        assert_eq!(probes_of(&room, 0, at), [1_000, 3_000, 7_000, 15_000, 31_000]);
+    }
+
     #[test]
     fn an_acknowledgement_read_on_the_pass_the_wait_ends_keeps_the_route() {
         let mut room = direct();
@@ -3422,7 +3741,7 @@ mod tests {
         for ip in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST,
             Ipv4Addr::new(169, 254, 1, 2), Ipv4Addr::new(224, 0, 0, 1), Ipv4Addr::new(240, 0, 0, 1)] {
             assert!(inbox.offer(SocketAddrV4::new(ip, 9), &probe));
-            assert!(pairs.direct(room.now, &mut |_, _| panic!("no reply to an invalid source")).is_none());
+            assert!(pairs.direct(room.now, &mut noise, &mut |_, _| panic!("no reply to an invalid source")).is_none());
         }
         let mut mapped = room.members[a].socket;
         mapped.set_port(0);
@@ -3430,7 +3749,7 @@ mod tests {
         mapped.set_port(9);
         assert!(inbox.offer(mapped, &probe));
         let mut answered = false;
-        let _ = room.members[1 - a].pairs.direct(room.now, &mut |path, _| {
+        let _ = room.members[1 - a].pairs.direct(room.now, &mut noise, &mut |path, _| {
             answered = matches!(path, Path::Direct(to) if to == mapped);
             true
         });

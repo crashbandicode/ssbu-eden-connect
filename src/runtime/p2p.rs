@@ -276,6 +276,8 @@ impl crate::client::Links for GuestLinks {
         pairs.tick(now, &mut carry);
         // A room whose creator hands it over: this guest's votes, and its turn to ask.
         pairs.succeed(now, &mut |bytes| entropy(bytes).is_ok(), &mut carry);
+        // Lowest in the pass: a lost route's recovery probe, in the room's spare slot.
+        pairs.recover(now, &mut |bytes| entropy(bytes).is_ok(), &mut carry);
         drop(carry);
         self.note();
     }
@@ -358,7 +360,7 @@ impl crate::client::Links for GuestLinks {
     fn direct(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> {
         let Self { pairs, socket, visit, message, .. } = self;
         let mut carry = Self::carry(socket, *visit, message, send);
-        pairs.direct(now_ms(), &mut carry)
+        pairs.direct(now_ms(), &mut |bytes| entropy(bytes).is_ok(), &mut carry)
     }
 }
 
