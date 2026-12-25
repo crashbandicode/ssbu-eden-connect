@@ -24,7 +24,7 @@ use eden_mainline_adapter::secure::{
     member_control::MemberControl,
     migration::MigrationState,
     pair_session::PairSession,
-    planned_handover::{PlannedHandover, Preparation, Retirement},
+    planned_handover::{Disposition, PlannedHandover, Preparation, Retirement},
     shadow_control::ShadowControl,
 };
 use std::io;
@@ -119,16 +119,10 @@ pub(crate) fn prior_of(room: [u8; 16], message: &[u8]) -> Option<AuthorityRoster
 
 /// `cohort` without `gone`, one generation on: what a hand-over by `gone` leads to. None
 /// when `gone` is not in the cohort or nobody else is.
+/// The adapter's own derivation (Ruling 786), the one Eden uses: the same voter order, the
+/// same generation, the same None.
 pub(crate) fn without(cohort: &AuthorityRoster, gone: &Id) -> Option<AuthorityRoster> {
-    let (room, generation) = cohort.scope();
-    let mut stay = [cohort.voters().next()?; 8];
-    let mut count = 0;
-    for voter in cohort.voters().filter(|voter| voter.member != *gone) {
-        stay[count] = voter;
-        count += 1;
-    }
-    if count == cohort.voters().count() { return None; }
-    AuthorityRoster::new(room, generation.checked_add(1)?, &stay[..count])
+    Disposition::Leave.survivor_roster(cohort, *gone)
 }
 
 fn filling(entropy:&mut dyn FnMut(&mut [u8]) -> bool) -> impl FnMut(&mut [u8]) -> io::Result<()> + '_ {
@@ -496,6 +490,46 @@ mod tests {
         let mut reply = [0; MESSAGE_MAX];
         let voter = to.identity().member;
         to.answer(from, request, now, &mut reply).is_some_and(|n| candidacy.vote(&voter, &reply[..n]))
+    }
+
+    /// SSC's own derivation before Ruling 786, kept here as the reference.
+    fn without_before(cohort: &AuthorityRoster, gone: &Id) -> Option<AuthorityRoster> {
+        let (room, generation) = cohort.scope();
+        let mut stay = [cohort.voters().next()?; 8];
+        let mut count = 0;
+        for voter in cohort.voters().filter(|voter| voter.member != *gone) {
+            stay[count] = voter;
+            count += 1;
+        }
+        if count == cohort.voters().count() { return None; }
+        AuthorityRoster::new(room, generation.checked_add(1)?, &stay[..count])
+    }
+
+    /// The adapter's Leave survivors (Ruling 786) and SSC's derivation give the same roster
+    /// (scope, voters, order) or both none: every size 1 to 8, each member gone, an outsider
+    /// gone, and the last generation.
+    #[test]
+    fn the_adapters_leave_survivors_are_ssc_s_own_derivation() {
+        let mut checked = 0;
+        for size in 1..=8u8 {
+            // The adapter keeps a roster in member order; gaps between the ids.
+            let ids: Vec<_> = (0..size).map(|i| *Elector::new(ROOM, [2 + i * 3; 16], &mut entropy(i)).unwrap()).map(|elector| elector.identity()).collect();
+            for generation in [1, 7, u64::MAX] {
+                let Some(cohort) = AuthorityRoster::new(ROOM, generation, &ids) else { continue };
+                let gone: Vec<Id> = ids.iter().map(|id| id.member).chain([[0xee; 16]]).collect();
+                for gone in &gone {
+                    let (old, new) = (without_before(&cohort, gone), without(&cohort, gone));
+                    assert_eq!(old.is_some(), new.is_some(), "size {size} generation {generation}");
+                    if let (Some(old), Some(new)) = (old, new) {
+                        assert_eq!(old.scope(), new.scope());
+                        assert!(old.voters().eq(new.voters()));
+                        assert_eq!(old.fingerprint(), new.fingerprint());
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 8 * 2);
     }
 
     #[test]

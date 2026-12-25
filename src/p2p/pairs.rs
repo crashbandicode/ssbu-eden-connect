@@ -22,7 +22,7 @@ use eden_mainline_adapter::secure::{
     reachability::{Collection, Reachability},
     pair_handover::RetainedPairs,
     shadow_control::{installed_report, InstalledSurvivors, ShadowControl},
-    authority_control::{Message, LEASE_CERTIFICATE, LEASE_VOTE, PLANNED_PREPARE, PLANNED_RETIRE, PRIOR_COHORT, PRIVATE_TRANSFER_CERTIFICATE, PRIVATE_TRANSFER_VOTE, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE, TRANSITION_PROPOSAL, TRANSITION_VOTE},
+    authority_control::{Message, LEASE_CERTIFICATE, LEASE_VOTE, PLANNED_ABORT, PLANNED_PREPARE, PLANNED_RETIRE, PRIOR_COHORT, PRIVATE_TRANSFER_CERTIFICATE, PRIVATE_TRANSFER_VOTE, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE, TRANSITION_PROPOSAL, TRANSITION_VOTE},
     migration::{MigrationState, Successor, SNAPSHOT_BYTES},
     pairs::{PairIdentity, Transport, PROBE_LEN},
 };
@@ -935,6 +935,8 @@ impl Hub {
             // Prepare and Installed reports go with it; the chair and its registered
             // cohort stay for a later attempt on the same controls, with a new nonce.
             let (manifest, stood) = (transfer.manifest, Self::stood(transfer));
+            // Every survivor hears it first (Ruling 780); the creator's own cancel follows.
+            Self::abort(&transfer.nonce, &transfer.manifest, &mut self.seats, send);
             driver.cancel(manifest);
             self.chair = self.transfer.take().map(|transfer| transfer.chair);
             self.cancelled = Some(stood);
@@ -966,6 +968,23 @@ impl Hub {
         let eligible = transfer.roster.members().iter().take(count).enumerate().filter(|(_, member)| **member != creator).fold(0u8, |mask, (index, _)| mask | 1 << index);
         let graph = Reachability::new(&transfer.roster, [0; 8], eligible)?;
         driver.prepare(collection, [prior, cohort, &survivors], (&transfer.roster, graph), transfer.chair.voter(), now, &mut transfer.manifest)
+    }
+
+    /// The authenticated Abort (EDAE 18, Ruling 780) of the frozen attempt, on the old
+    /// control of every member still served, before the creator cancels it: best effort, one
+    /// try per member in the queue that carries the attempt's other messages. A lost one ends
+    /// at that member's own expiry. Before Retire only: the caller never gets here after it.
+    /// How many were queued.
+    #[inline(never)]
+    fn abort(nonce: &[u8; 16], manifest: &[u8; 32], seats: &mut [Seat], send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> usize {
+        let mut message = vec![0; 1 + AUTHORITY_FRAME];
+        message[0] = CONTROL_MESSAGE;
+        let mut queued = 0;
+        for seat in seats.iter_mut().filter(|seat| !seat.retired) {
+            let Some(n) = abort_frame(&mut seat.control, nonce, manifest, &mut message[1..]) else { continue };
+            if send(&seat.member, Some(&message[..1 + n])) { queued += 1; }
+        }
+        queued
     }
 
     fn stood(transfer: &Transfer) -> &'static str {
@@ -1680,6 +1699,33 @@ pub(crate) enum Role {
     Guest { host: Id, to: SocketAddrV4 },
 }
 
+/// The Abort (EDAE 18) of a frozen attempt, sealed on one member's old control: tag 0 and
+/// the collection nonce while the room is frozen for the nonce's anchor, tag 1 and the
+/// manifest digest once the seal replaced it. None unless the control carries that attempt.
+fn abort_frame(control: &mut MemberControl, nonce: &[u8; 16], manifest: &[u8; 32], out: &mut [u8]) -> Option<usize> {
+    let mut body = [0; 1 + 32];
+    let len = if *manifest == Manifest::freeze_anchor(*nonce) {
+        body[1..17].copy_from_slice(nonce);
+        17
+    } else {
+        body[0] = 1;
+        body[1..].copy_from_slice(manifest);
+        33
+    };
+    let mut message = [0; 8 + 1 + 32];
+    let n = Message::encode(PLANNED_ABORT, &body[..len], &mut message)?;
+    control.seal_authority_message(&message[..n], out)
+}
+
+/// The manifest digest of a held plan against an Abort's, in time that does not depend on
+/// where they differ.
+fn same_digest(held: &[u8; 32], named: &[u8]) -> bool {
+    if named.len() != held.len() { return false; }
+    let mut difference = 0;
+    for (&a, &b) in held.iter().zip(named) { difference |= std::hint::black_box(a ^ b); }
+    difference == 0
+}
+
 /// The same cohort again: the adapter's roster is not Clone.
 pub(crate) fn copy_of(cohort: &AuthorityRoster) -> Option<AuthorityRoster> {
     let (room, generation) = cohort.scope();
@@ -1959,7 +2005,24 @@ impl Pairs {
         let (Some(elector), Some(succession), Some(roster)) = (self.elector.as_mut(), self.succession.as_mut(), self.roster) else { return };
         let creator = roster.coordinator();
         let body = Message::decode(message).map(|message| message.body());
+        let mut aborted = false;
         match (kind(message), body) {
+            // The creator gave this attempt up before its Retire (Ruling 780): the same
+            // rollback as this guest's own expiry, at once. Tag 0 names the collection nonce,
+            // which the adapter already matched to this control's attempt; tag 1 names the
+            // manifest of the plan held. After a verified Retire, or for another manifest or
+            // none held, the attempt stays as it is.
+            (Some(PLANNED_ABORT), Some(body)) => {
+                if succession.retired {
+                    self.declined = Some("abort_retired");
+                    return;
+                }
+                aborted = match body {
+                    [0, ..] => true,
+                    [1, digest @ ..] => succession.plan.as_deref().is_some_and(|plan| same_digest(&plan.manifest, digest)),
+                    _ => false,
+                };
+            }
             // The creator's signed commitment, checked against the state it sealed for
             // this guest after the attempt's roster: once per attempt.
             (Some(PLANNED_PREPARE), Some(body)) if succession.plan.is_none() && !succession.retired => {
@@ -2052,6 +2115,10 @@ impl Pairs {
                 succession.halves = [None, None];
             }
             _ => {}
+        }
+        if aborted {
+            self.end_attempt();
+            self.declined = Some("aborted");
         }
     }
 
@@ -3997,20 +4064,20 @@ mod tests {
     /// datagrams stay in memory. The member side is the same Pairs as on the console.
     #[test]
     fn real_certification_reaches_the_member_and_the_next_planned_roster() {
-        real_exchange(false, false);
+        real_exchange(false, false, None);
     }
 
     #[test]
     fn departing_member_votes_on_the_old_control_after_its_seat_is_free() {
-        real_exchange(true, false);
+        real_exchange(true, false, None);
     }
 
     #[test]
     fn private_freeze_survives_the_worker_gate_but_not_a_scene_exit() {
-        real_exchange(false, true);
+        real_exchange(false, true, None);
     }
 
-    fn real_exchange(depart: bool, private: bool) {
+    fn real_exchange(depart: bool, private: bool, abort: Option<Abort>) {
         type Queries = Arc<Mutex<Vec<(SocketAddrV4, Vec<u8>)>>>;
         #[derive(Debug)]
         struct Capture(Arc<Mutex<VecDeque<Vec<u8>>>>, Queries);
@@ -4187,10 +4254,127 @@ mod tests {
             assert_eq!(room.current_certification().unwrap().scope(), (scope, 3));
             return;
         }
-        assert!(room.freeze_planned([5; 32], 6));
+        const NONCE: [u8; 16] = [0x4e; 16];
+        let anchor = if abort.is_some() { Manifest::freeze_anchor(NONCE) } else { [5; 32] };
+        assert!(room.freeze_planned(anchor, 6));
         let n = room.seal_planned_voter_roster(control, &live, &chair, 6, &mut wire).unwrap();
         pairs.control(&wire[..n], own, 6, &mut random, &mut |_, _| true).unwrap();
         assert!(pairs.succession.is_some());
+        if let Some(case) = abort { real_abort(case, &mut hub, &mut pairs, &live, own, NONCE, &mut random); }
+    }
+
+    /// The Abort cases of Ruling 780 on the real controls of `real_exchange`.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Abort { Collection, Digest, Stale, NoAttempt, Retired, Lost }
+
+    /// The guest holds the attempt (since 6) whose EDMI 10 named the anchor of `nonce`; the
+    /// creator's hub gives it up on its cancel path (`Hub::transfer`), which sends the Abort
+    /// on the guest's old control. `Digest`, `Stale` and `Retired` give the guest a verified
+    /// plan first (its Prepare is the adapter's, proven in its own fixtures).
+    fn real_abort(case: Abort, hub: &mut Hub, pairs: &mut Pairs, live: &AuthorityRoster, own: Ipv4Addr, nonce: [u8; 16], random: &mut dyn FnMut(&mut [u8]) -> bool) {
+        const DIGEST: [u8; 32] = [0x6d; 32];
+        let creator = hub.creator.unwrap();
+        let guest = pairs.control.grant().member;
+        let anchor = Manifest::freeze_anchor(nonce);
+        let manifest = if case == Abort::Collection || case == Abort::Lost || case == Abort::NoAttempt { anchor } else { DIGEST };
+        if matches!(case, Abort::Digest | Abort::Stale | Abort::Retired) {
+            let held = if case == Abort::Stale { [0x6e; 32] } else { DIGEST };
+            let succession = pairs.succession.as_deref_mut().unwrap();
+            succession.plan = Some(Box::new(Plan {
+                manifest: held, candidate: guest, prepared: [0; PREPARATION_BYTES],
+                predecessor: copy_of(live).unwrap(), survivors: without(live, &creator).unwrap(),
+            }));
+            succession.retired = case == Abort::Retired;
+        }
+        if case == Abort::NoAttempt { pairs.end_attempt(); }
+        let mut members = [[0; MEMBER_ID]; 8];
+        (members[0], members[1]) = (creator.min(guest), creator.max(guest));
+        let (generation, room) = (live.scope().1, live.scope().0);
+        hub.transfer = Some(Box::new(Transfer {
+            chair: Elector::new(room, creator, random).unwrap(), term: 1, since: 6, manifest, nonce,
+            roster: Roster::new(generation, creator, members).unwrap(), joint: None, joint_voted: false, private: None,
+            prepared: None, reports: 0, retirement: (case == Abort::Retired).then(|| Box::new([0; RETIREMENT_BYTES])), change: None,
+            voted: false, certified: false, attached: false, stayed: false, failed: true,
+        }));
+        let mut driver = Driver::default();
+        let mut sent = Vec::new();
+        let at = hub.transfer(7, &mut driver, &mut |to, message| {
+            assert_eq!(*to, guest);
+            sent.push(message.unwrap().to_vec());
+            true
+        });
+        if case == Abort::Retired {
+            // The creator never gives up a retired attempt: no Abort, no cancel.
+            assert_eq!((at, sent.len(), driver.cancels.len()), (Some(Handover::Failed), 0, 0));
+            // Both tags anyway, authenticated on the same old control: the guest keeps it all.
+            let mut frame = vec![0; 1 + AUTHORITY_FRAME];
+            for named in [anchor, DIGEST] {
+                let n = abort_frame(&mut hub.seats[0].control, &nonce, &named, &mut frame).unwrap();
+                pairs.control(&frame[..n], own, 7, random, &mut |_, _| true).unwrap();
+                let succession = pairs.succession.as_deref().unwrap();
+                assert!(succession.retired && succession.plan.is_some());
+                assert_eq!(pairs.declined(), Some("abort_retired"));
+            }
+            return;
+        }
+        assert_eq!((at, sent.len(), driver.cancels.as_slice()), (Some(Handover::Cancelled), 1, [manifest].as_slice()));
+        // Tag 0 and the nonce before the seal; tag 1 and the digest after it. Sealed: 57 and 73.
+        assert_eq!(sent[0].len(), 1 + if manifest == anchor { 57 } else { 73 });
+        if case == Abort::Lost {
+            // Never delivered: the guest's own expiry still ends the attempt, at 20 s.
+            assert_eq!(pairs.lapsed(6 + HAND_OVER_MS), None);
+            assert!(pairs.succession.is_some());
+            assert_eq!(pairs.lapsed(6 + HAND_OVER_MS + 1), None);
+            assert!(pairs.succession.is_none());
+            return;
+        }
+        pairs.control(&sent[0][1..], own, 7, random, &mut |_, _| true).unwrap();
+        match case {
+            // Rolled back at once, long before the guest's own expiry.
+            Abort::Collection | Abort::Digest => {
+                assert!(pairs.succession.is_none());
+                assert_eq!(pairs.declined(), Some("aborted"));
+            }
+            // Another manifest: the attempt and its plan stay; nothing rolled back.
+            Abort::Stale => {
+                assert!(pairs.succession.as_deref().unwrap().plan.as_deref().is_some_and(|plan| plan.manifest == [0x6e; 32]));
+                assert_eq!(pairs.declined(), None);
+            }
+            Abort::NoAttempt => {
+                assert!(pairs.succession.is_none());
+                assert_eq!(pairs.declined(), None);
+            }
+            Abort::Retired | Abort::Lost => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn abort_during_collection_rolls_the_survivor_back_at_once() { real_exchange(false, false, Some(Abort::Collection)); }
+
+    #[test]
+    fn abort_with_the_attempts_digest_rolls_the_survivor_back() { real_exchange(false, false, Some(Abort::Digest)); }
+
+    #[test]
+    fn abort_with_a_stale_digest_leaves_the_attempt_intact() { real_exchange(false, false, Some(Abort::Stale)); }
+
+    #[test]
+    fn abort_without_an_attempt_is_ignored() { real_exchange(false, false, Some(Abort::NoAttempt)); }
+
+    #[test]
+    fn abort_after_a_verified_retire_is_never_sent_and_is_ignored() { real_exchange(false, false, Some(Abort::Retired)); }
+
+    #[test]
+    fn a_lost_abort_still_ends_at_the_survivors_expiry() { real_exchange(false, false, Some(Abort::Lost)); }
+
+    /// The tag follows the room's frozen digest; nothing is sealed without the attempt.
+    #[test]
+    fn same_digest_compares_whole_digests_only() {
+        assert!(same_digest(&[3; 32], &[3; 32]));
+        let mut last = [3; 32];
+        last[31] = 4;
+        assert!(!same_digest(&[3; 32], &last));
+        assert!(!same_digest(&[3; 32], &[3; 31]));
+        assert!(!same_digest(&[3; 32], &[3; 33]));
     }
 
     /// A room socket that nothing is sent on and nothing arrives at.
