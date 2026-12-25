@@ -188,6 +188,9 @@ pub enum StreamNote {
     SecureOwner,
     /// The station parser got a literal this visit's table does not route (P2 C17).
     StationLiteral,
+    /// The station parser kept the native conversion of a global-unicast literal during the
+    /// live login (P2 C17); not a route.
+    StationKept,
     /// The WebSocket started on the current Secure station.
     Secure,
     /// Not this visit's own scheduled work (no live owner, permit or schedule).
@@ -202,14 +205,24 @@ pub enum StreamNote {
     Station,
     /// cURL's connect target was not the URL's route.
     Connect,
+    /// curl's parser got this visit's current endpoint, but the running WebSocket pinned
+    /// another station (or none) at its start (P2 C17).
+    Pin,
+    /// Pia's NAT name lookup: the primary or secondary NAT name got its route; a NAT name with
+    /// no route (the secondary until D2 is ruled); any other name (P2 C17).
+    NatPrimary,
+    NatSecondary,
+    NatRoute,
+    NatName,
 }
 
 impl StreamNote {
     pub const ALL: [Self; NOTE_CLASSES] = [Self::NameMapped, Self::StationAuth, Self::StationName, Self::Auth,
                                 Self::SecureCache, Self::SecureText, Self::SecureMissing, Self::SecureMalformed,
                                 Self::SecureName, Self::SecurePortZero, Self::SecureUnusable, Self::SecureOwner,
-                                Self::StationLiteral, Self::Secure, Self::Owner, Self::Url, Self::Name,
-                                Self::Route, Self::Station, Self::Connect];
+                                Self::StationLiteral, Self::StationKept, Self::Secure, Self::Owner, Self::Url,
+                                Self::Name, Self::Route, Self::Station, Self::Connect, Self::Pin,
+                                Self::NatPrimary, Self::NatSecondary, Self::NatRoute, Self::NatName];
 
     pub const fn line(self) -> &'static str {
         match self {
@@ -226,6 +239,7 @@ impl StreamNote {
             Self::SecureUnusable => "pando secure handoff ended reason=unusable",
             Self::SecureOwner => "pando secure handoff ended reason=owner",
             Self::StationLiteral => "pando station ended reason=literal",
+            Self::StationKept => "pando station kept literal",
             Self::Secure => "pando stream route=secure",
             Self::Owner => "pando stream ended reason=owner",
             Self::Url => "pando stream ended reason=url",
@@ -233,12 +247,17 @@ impl StreamNote {
             Self::Route => "pando stream ended reason=route",
             Self::Station => "pando stream ended reason=station",
             Self::Connect => "pando stream ended reason=connect",
+            Self::Pin => "pando stream ended reason=pin",
+            Self::NatPrimary => "pando nat route=primary",
+            Self::NatSecondary => "pando nat route=secondary",
+            Self::NatRoute => "pando nat ended reason=route",
+            Self::NatName => "pando nat ended reason=name",
         }
     }
 }
 
 /// How many `StreamNote` classes there are.
-pub const NOTE_CLASSES: usize = 20;
+pub const NOTE_CLASSES: usize = 26;
 
 /// One counter per `StreamNote`. Game hooks add one (one relaxed atomic add: no lock, no
 /// allocation, no wait); the editor compares with what it already wrote.
@@ -481,6 +500,39 @@ mod tests {
         let parser = &names[names.find("unsafe fn station_ip(").unwrap()..names.find("// Both callers of the numeric parser").unwrap()];
         let literal = &parser[parser.find("account::pando_convert(visit, ip)").unwrap()..parser.find("// A name (P2 C16)").unwrap()];
         assert!(literal.contains("StreamNote::StationLiteral"));
+        // A literal the table does not route keeps its native conversion only when it is global
+        // unicast and this visit's login is live; it is never added to the table there.
+        let kept = literal.find("if crate::relay::quickplay::pando::global_unicast(ip) && pando_login() == Some(visit) {").unwrap();
+        assert!(kept < literal.find("StreamNote::StationKept").unwrap());
+        assert!(literal[kept..].find("} else {").unwrap() < literal.find("ctx.registers[0].set_x(0);").unwrap());
+        assert!(!literal.contains("admit_peer") && !literal.contains("record_"));
+        // curl's parser names a stale pin separately from an unknown endpoint.
+        let curl = &names[names.find("unsafe fn curl_owner_ip(").unwrap()..names.find("unsafe fn curl_parent_ip(").unwrap()];
+        assert!(curl.contains("None => return stop(StreamNote::Pin),"));
+        // Pia's NAT lookup counts each answer and still looks nothing up.
+        let udp = include_str!("../../../runtime/quickplay/retail_udp.rs");
+        let nat = &udp[udp.find("ServiceScope::Private(bound) if bound.service == ServiceId::Pando => {").unwrap()..];
+        let nat = &nat[..nat.find("        _ => match origin {").unwrap()];
+        for class in ["StreamNote::NatPrimary", "StreamNote::NatSecondary", "StreamNote::NatRoute", "StreamNote::NatName"] {
+            assert!(nat.contains(class), "{class}");
+        }
+        assert!(!nat.contains("resolve") && !nat.contains("CStr"));
+    }
+
+    /// P2 C17: the later classes keep their order after the Secure stream.
+    #[test]
+    fn the_pin_and_nat_classes_follow_the_stream_lines() {
+        let notes = StreamNotes::new();
+        let mut shown = notes.snapshot();
+        let mut lines = Vec::new();
+        for note in [StreamNote::NatName, StreamNote::NatRoute, StreamNote::NatSecondary, StreamNote::NatPrimary,
+                     StreamNote::Pin, StreamNote::Secure, StreamNote::StationKept] {
+            notes.note(note);
+        }
+        notes.report(&mut shown, |l| lines.push(l));
+        assert_eq!(lines, ["pando station kept literal", "pando stream route=secure", "pando stream ended reason=pin",
+                           "pando nat route=primary", "pando nat route=secondary", "pando nat ended reason=route",
+                           "pando nat ended reason=name"]);
     }
 
     /// P2 C16, read from the Switch-only hook source: the NEX DNS check's name arm.

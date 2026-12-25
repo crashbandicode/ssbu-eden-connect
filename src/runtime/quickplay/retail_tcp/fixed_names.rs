@@ -226,8 +226,17 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
         // peers of the current station); any other literal stops the parser.
         if let Some(ip) = native {
             if !matches!(account::pando_convert(visit, ip), Conversion::Route(_)) {
-                ctx.registers[0].set_x(0);
-                pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationLiteral);
+                // P2 C17: the login's own StationURLs (the Secure station before its handoff
+                // records it) are parsed here too. A global-unicast literal during this visit's
+                // live login keeps the native conversion, as EdenNso keeps every literal; it is
+                // not a route: the WebSocket, curl and datagram gates still admit only what the
+                // table holds. Anything else stops the parser.
+                if crate::relay::quickplay::pando::global_unicast(ip) && pando_login() == Some(visit) {
+                    pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationKept);
+                } else {
+                    ctx.registers[0].set_x(0);
+                    pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationLiteral);
+                }
             }
             return;
         }
@@ -292,8 +301,15 @@ unsafe fn curl_owner_ip(ctx: &mut InlineCtx, output_below_fp: usize) {
     };
     // A Pando visit maps only its auth name, or its Secure literal on the recorded port
     // while that is still the station this WebSocket pinned at its start; lock-free.
+    // P2 C17: the current station under a stale or other pin is its own class (`Pin`).
     let ip = if pando.is_some() {
-        account::pando_stream(bound, text, port).and_then(|stream| stream.pinned(pinned_station())).map(|a| *a.ip())
+        match account::pando_stream(bound, text, port) {
+            Some(stream) => match stream.pinned(pinned_station()) {
+                Some(address) => Some(*address.ip()),
+                None => return stop(StreamNote::Pin),
+            },
+            None => None,
+        }
     } else {
         account::with_companion(bound, |visit| visit.curl_owner_ip(bound, owner, current_station(bound), text, port))
     };

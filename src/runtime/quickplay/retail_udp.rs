@@ -903,11 +903,20 @@ unsafe extern "C" fn sdk_resolve(
         }
         // Pando: the two qualified NAT literals only, from the visit's table; an unknown
         // address (0) or any other name fails, and nothing is looked up.
-        ServiceScope::Private(bound) if bound.service == ServiceId::Pando => match origin {
-            Some(PRIMARY_NAT_NAME) => super::account::pando_nat(bound, 0),
-            Some(ALTERNATE_NAT_NAME) => super::account::pando_nat(bound, 1),
-            _ => return 8,
-        },
+        // P2 C17: each answer is counted by class (one relaxed add).
+        ServiceScope::Private(bound) if bound.service == ServiceId::Pando => {
+            use crate::relay::quickplay::pando::visit::{StreamNote, STREAM_NOTES};
+            let (address, mapped) = match origin {
+                Some(PRIMARY_NAT_NAME) => (super::account::pando_nat(bound, 0), StreamNote::NatPrimary),
+                Some(ALTERNATE_NAT_NAME) => (super::account::pando_nat(bound, 1), StreamNote::NatSecondary),
+                _ => {
+                    STREAM_NOTES.note(StreamNote::NatName);
+                    return 8;
+                }
+            };
+            STREAM_NOTES.note(if address.is_some() { mapped } else { StreamNote::NatRoute });
+            address
+        }
         _ => match origin {
             Some(PRIMARY_NAT_NAME) => Some(crate::relay::quickplay::GAME_SERVICE),
             Some(ALTERNATE_NAT_NAME) => Some(Ipv4Addr::new(10, 13, 255, 254)),
