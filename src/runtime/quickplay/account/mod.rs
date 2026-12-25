@@ -516,7 +516,8 @@ mod hooks;
 mod stock;
 #[cfg(target_os = "switch")]
 pub(super) use hooks::{convert_station, with_companion, install, publish, publish_companion, publish_pando,
-    publish_pando_visit, pando_secure, revoke_pando_login, warm, withdraw};
+    publish_pando_visit, pando_convert, pando_owner_ip, pando_record_secure, pando_secure, revoke_pando_login, warm,
+    withdraw};
 
 #[cfg(test)]
 mod tests {

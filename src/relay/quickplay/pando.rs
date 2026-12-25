@@ -11,8 +11,13 @@
 pub mod routes;
 pub mod visit;
 
+use std::ffi::CStr;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering::{AcqRel, Acquire}};
+
+/// The retail Online auth name the emulator redirects (a public fact of Pando's setup): the
+/// selection checks it, and a live visit's WebSocket maps it to the visit's auth route.
+pub const AUTH_NAME: &CStr = c"g23380901-lp1.s.n.srv.nintendo.net";
 
 /// Every on-screen text of the Pando row, in one place. All are proposals awaiting the
 /// operator's approval (DESIGN.md, "On-screen texts"); P1 shows the first, fourth and eighth,

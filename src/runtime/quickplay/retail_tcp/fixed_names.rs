@@ -41,6 +41,26 @@ pub(super) fn selected() -> Option<BoundService> {
     }
 }
 
+/// The live Pando visit. Its arms read only `PandoRoutes` atomics: no lock, no allocation.
+pub(super) fn pando_selected() -> Option<BoundService> {
+    match service_scope() {
+        ServiceScope::Private(bound) if bound.service == ServiceId::Pando => Some(bound),
+        _ => None,
+    }
+}
+
+/// The Pando arm of `secure_station`: the handed-over endpoint becomes the visit's next
+/// station generation. Nothing is logged here; the editor pass logs the class.
+unsafe fn pando_secure_station(ctx: &InlineCtx, bound: BoundService) {
+    let station = ctx.registers[2].x() as *const u8;
+    if station.is_null() { return; }
+    let addr = unsafe { station.add(8).cast::<*const u8>().read() };
+    if addr.is_null() { return; }
+    let ip = unsafe { addr.add(12).cast::<[u8; 4]>().read_unaligned() };
+    let port = unsafe { addr.add(10).cast::<[u8; 2]>().read_unaligned() };
+    let _ = account::pando_record_secure(bound, ip.into(), u16::from_be_bytes(port));
+}
+
 static STATION_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub(super) fn current_station(bound: BoundService) -> bool {
@@ -86,13 +106,15 @@ unsafe fn auth_station(ctx: &mut InlineCtx) {
 #[skyline::hook(offset = 0x23ef04, inline)]
 unsafe fn secure_station(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
+    if let Some(bound) = pando_selected() { return unsafe { pando_secure_station(ctx, bound) }; }
     unsafe { station_handoff(ctx, crate::relay::quickplay::eden_nso::Role::Secure) };
 }
 
 #[skyline::hook(offset = 0x1bed38, inline)]
 unsafe fn station_ip(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-    let Some(bound) = selected() else { return };
+    let pando = pando_selected();
+    let Some(bound) = selected().or(pando) else { return };
     // The original stored its conversion result in w8 and tests w0 here.
     // The existing GetAddrInfo fence also rejects an unsuccessful conversion.
     // Main+1f4c78 passes this image literal directly for its internal station
@@ -108,6 +130,14 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
     // address only when the native conversion returned 1.
     let native = (ctx.registers[0].x() as u32 == 1)
         .then(|| Ipv4Addr::from((ctx.registers[8].x() as u32).to_ne_bytes()));
+    if let Some(visit) = pando {
+        // A Pando visit routes only literals its table admits (auth, NAT, Secure, then
+        // peers of the current station); a name or any other literal stops the parser.
+        if !native.is_some_and(|ip| matches!(account::pando_convert(visit, ip), Conversion::Route(_))) {
+            ctx.registers[0].set_x(0);
+        }
+        return;
+    }
     // The caller has already passed this live native C string to its numeric
     // parser. The lookup never retains its storage.
     let text = if host == 0 { None } else { unsafe { CStr::from_ptr(host as *const _) }.to_str().ok() };
@@ -131,19 +161,23 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
 // published station tuple of its current visit generation.
 unsafe fn curl_owner_ip(ctx: &mut InlineCtx, output_below_fp: usize) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-    let Some(bound) = selected() else { return };
+    let pando = pando_selected();
+    let Some(bound) = pando.or_else(selected) else { return };
     ctx.registers[0].set_x(0);
-    let owner = current_websocket()
-        .is_some_and(|(key, _)| key.fixed() && key.matches(ServiceScope::Private(bound)));
+    let owner = current_websocket().is_some_and(|(key, _)| {
+        (if pando.is_some() { key.pando() } else { key.fixed() }) && key.matches(ServiceScope::Private(bound))
+    });
     if !owner { return; }
     let Ok(port) = u16::try_from(ctx.registers[19].x() as u32) else { return };
     let host = ctx.registers[20].x() as usize;
     if host == 0 { return; }
     // The caller has already passed this live native C string to the parser.
     let Some(text) = unsafe { CStr::from_ptr(host as *const _) }.to_str().ok() else { return };
-    let Some(ip) = account::with_companion(bound, |visit| {
-        visit.curl_owner_ip(bound, owner, current_station(bound), text, port)
-    }) else { return };
+    // A Pando visit maps only its auth name, lock-free; nothing else resolves.
+    let ip = if pando.is_some() { account::pando_owner_ip(bound, text, port) } else {
+        account::with_companion(bound, |visit| visit.curl_owner_ip(bound, owner, current_station(bound), text, port))
+    };
+    let Some(ip) = ip else { return };
     let target = (ctx.registers[29].x() as *mut u8).wrapping_sub(output_below_fp);
     unsafe { target.cast::<[u8; 4]>().write_unaligned(ip.octets()) };
     ctx.registers[0].set_x(1);

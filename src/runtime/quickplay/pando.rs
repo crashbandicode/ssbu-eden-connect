@@ -15,7 +15,7 @@ use std::{
 };
 
 /// The retail Online name the emulator redirects (a public fact of Pando's setup).
-const RETAIL: &CStr = c"g23380901-lp1.s.n.srv.nintendo.net";
+const RETAIL: &CStr = pando::AUTH_NAME;
 /// Pando's own public name; the retail name must resolve only to its addresses.
 const PANDO: &CStr = c"pandoproject.net";
 /// The two retail NAT-check names the emulator redirects (public facts, PROTOCOL.md "NAT").

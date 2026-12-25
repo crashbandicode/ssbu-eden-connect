@@ -171,6 +171,21 @@ impl PandoRoutes {
         self.finish_station(owner, next, ip, port)
     }
 
+    /// The `secure_station` hook: each handoff of this visit is the next station generation
+    /// (the first is 1). Gives the generation it recorded; None while another write is in
+    /// flight, at the last generation, or for an unusable endpoint. Never waits.
+    pub fn record_handoff(&self, owner: u64, ip: Ipv4Addr, port: u16) -> Option<u32> {
+        let generation = ((self.revision.load(Acquire) >> 32) as u32).checked_add(1)?;
+        self.record_secure(owner, ip, port, generation).then_some(generation)
+    }
+
+    /// The curl numeric parser on this visit's own WebSocket: only the auth name on
+    /// `AUTH_PORT` maps, to the published auth address. Anything else gets no address.
+    pub fn owner_ip(&self, owner: u64, host: &str, port: u16) -> Option<Ipv4Addr> {
+        if port != AUTH_PORT || host.as_bytes() != super::AUTH_NAME.to_bytes() { return None; }
+        self.auth(owner)
+    }
+
     // No retries and no wrap. Only a successful writer touches the endpoint.
     fn begin_station(&self, old: u64, generation: u32) -> Option<u64> {
         if old & 1 != 0 { return None; }
@@ -492,5 +507,56 @@ mod tests {
             assert!(!routes.admit_peer(OWNER, peer(17), generation));
             for i in 1..=MAX_PEERS as u8 { assert!(routes.admits_datagram(OWNER, peer(i), 7000)); }
         }
+    }
+
+    #[test]
+    fn each_handoff_is_the_next_generation_of_its_visit_only() {
+        let routes = PandoRoutes::new();
+        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), None, "no visit");
+        assert!(routes.publish(OWNER, AUTH, [NAT1, NAT2]));
+        assert_eq!(routes.record_handoff(OWNER + 1, SECURE, 4433), None, "another visit");
+        assert_eq!(routes.record_handoff(OWNER, SECURE, 0), None);
+        assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::BROADCAST, 4433), None);
+        assert_eq!(routes.secure(OWNER), None, "a failed handoff leaves nothing");
+        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
+        // A later handoff replaces the station; the earlier generation's peers expire.
+        assert!(routes.admit_peer(OWNER, peer(1), 1));
+        let other = Ipv4Addr::new(192, 168, 0, 2);
+        assert_eq!(routes.record_handoff(OWNER, other, 9000), Some(2));
+        assert_eq!(routes.secure(OWNER), Some(Secure { ip: other, port: 9000, generation: 2 }));
+        assert!(!routes.admits_datagram(OWNER, peer(1), 7000));
+        // The next visit counts from 1 again and inherits nothing.
+        assert!(routes.clear(OWNER));
+        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), None, "a cleared visit");
+        assert!(routes.publish(OWNER + 1, AUTH, [NAT1, NAT2]));
+        assert_eq!(routes.secure(OWNER + 1), None);
+        assert_eq!(routes.record_handoff(OWNER + 1, SECURE, 4433), Some(1));
+    }
+
+    #[test]
+    fn the_last_handoff_generation_fails_closed_without_wrapping() {
+        let routes = published();
+        assert!(routes.record_secure(OWNER, SECURE, 4433, u32::MAX));
+        assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::new(192, 168, 0, 2), 9000), None);
+        assert_eq!(routes.secure(OWNER), Some(Secure { ip: SECURE, port: 4433, generation: u32::MAX }));
+    }
+
+    #[test]
+    fn only_the_auth_name_on_its_port_maps_to_the_auth_route() {
+        let name = super::super::AUTH_NAME.to_str().unwrap();
+        assert_eq!(PandoRoutes::new().owner_ip(OWNER, name, AUTH_PORT), None, "no visit");
+        let routes = published();
+        assert_eq!(routes.owner_ip(OWNER, name, AUTH_PORT), Some(AUTH));
+        assert_eq!(routes.owner_ip(OWNER + 1, name, AUTH_PORT), None);
+        assert_eq!(routes.owner_ip(OWNER, name, 80), None);
+        assert!(routes.record_secure(OWNER, SECURE, 4433, 1));
+        for other in ["nncs1-lp1.n.n.srv.nintendo.net", "pandoproject.net", "203.0.113.10", "203.0.113.20",
+            "G23380901-LP1.S.N.SRV.NINTENDO.NET", "g23380901-lp1.s.n.srv.nintendo.net.", ""]
+        {
+            assert_eq!(routes.owner_ip(OWNER, other, AUTH_PORT), None, "{other}");
+            assert_eq!(routes.owner_ip(OWNER, other, 4433), None, "{other}");
+        }
+        assert!(routes.clear(OWNER));
+        assert_eq!(routes.owner_ip(OWNER, name, AUTH_PORT), None);
     }
 }

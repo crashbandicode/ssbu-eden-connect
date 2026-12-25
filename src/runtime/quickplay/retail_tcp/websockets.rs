@@ -14,6 +14,11 @@ impl ServiceKey {
         self.0 >> 32 == crate::relay::quickplay::service::ServiceId::EdenNso as u64
     }
 
+    /// The work belongs to a Pando visit.
+    pub(super) fn pando(self) -> bool {
+        self.0 >> 32 == ServiceId::Pando as u64
+    }
+
     pub(super) fn matches(self, scope: ServiceScope) -> bool {
         matches!(scope, ServiceScope::Private(bound) if self == Self::new(bound))
     }
@@ -270,6 +275,19 @@ mod tests {
         assert!(jobs.schedule(8, next, 80));
         assert!(!jobs.run(8, 10, 80, |key| key.live(ServiceScope::Stock, Some(old)),
             || panic!("worker ran with a stale owner")));
+    }
+
+    #[test]
+    fn a_pando_key_is_neither_fixed_nor_any_other_service() {
+        let visit = bound(ServiceId::Pando, 3);
+        let key = ServiceKey::new(visit);
+        assert!(key.pando() && !key.fixed());
+        assert!(key.matches(ServiceScope::Private(visit)));
+        assert!(!key.matches(ServiceScope::Private(bound(ServiceId::Pando, 4))));
+        for other in [ServiceId::Nintendo, ServiceId::EdenNso, ServiceId::OpenSmash, ServiceId::Internal] {
+            assert!(!ServiceKey::new(bound(other, 3)).pando(), "{other:?}");
+            assert!(!key.matches(ServiceScope::Private(bound(other, 3))), "{other:?}");
+        }
     }
 
 }

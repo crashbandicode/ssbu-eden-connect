@@ -510,6 +510,27 @@ pub(in crate::runtime::quickplay) fn pando_secure(
     PROVIDER.routes.secure(bound.key())
 }
 
+/// `secure_station` hook: record this visit's next Secure station. Lock-free, no allocation.
+pub(in crate::runtime::quickplay) fn pando_record_secure(
+    bound: crate::relay::quickplay::service::BoundService, ip: std::net::Ipv4Addr, port: u16,
+) -> Option<u32> {
+    PROVIDER.routes.record_handoff(bound.key(), ip, port)
+}
+
+/// `station_ip` hook: a converted literal routes only through this visit's table. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_convert(
+    bound: crate::relay::quickplay::service::BoundService, literal: std::net::Ipv4Addr,
+) -> crate::relay::quickplay::eden_nso::Conversion {
+    PROVIDER.routes.convert(bound.key(), literal)
+}
+
+/// curl numeric parser on the visit's own WebSocket: the auth name only. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_owner_ip(
+    bound: crate::relay::quickplay::service::BoundService, host: &str, port: u16,
+) -> Option<std::net::Ipv4Addr> {
+    PROVIDER.routes.owner_ip(bound.key(), host, port)
+}
+
 /// A Pando visit's entry publication: datagram scratch, routes, then envelope. A failure
 /// unwinds all three and is not retried. Returns when to renew and when the envelope
 /// expires (`now_seconds`). Editor thread only.
