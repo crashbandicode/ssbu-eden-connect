@@ -151,6 +151,7 @@ impl PandoAccount {
         let fail = |this: &mut Self, message| { BUSY.store(false, Ordering::Release); this.message = Some(message); };
         let device = match seat_device() { Ok(d) => d, Err(_) => return fail(self, text::STATUS_STORAGE) };
         let mut seed = [0; 4];
+        // restriction: PANDO-SIGN-IN
         if crate::entropy::fill(&mut seed).is_err() { return fail(self, "Random source unavailable"); }
         let path = https::lan_page::short_path(&seed);
         https::wipe(&mut seed);
@@ -250,6 +251,7 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], sa
             saved.refused(Path::new(ROOT), generation)?;
             ("pando account jobs signed_out", Err(io::ErrorKind::PermissionDenied.into()))
         }
+        // restriction: PANDO-ACCOUNT
         Outcome::Barred(class) => (match class.word() {
             "disabled" => "pando account jobs barred=disabled",
             "email" => "pando account jobs barred=email",

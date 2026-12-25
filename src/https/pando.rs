@@ -203,6 +203,7 @@ impl Barred {
         }
     }
     /// The class's log word (no service text).
+    // restriction: PANDO-ACCOUNT
     pub(crate) fn word(self) -> &'static str {
         match self { Self::Disabled => "disabled", Self::EmailUnverified => "email", Self::Other => "other" }
     }
