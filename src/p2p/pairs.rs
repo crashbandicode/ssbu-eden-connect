@@ -5029,6 +5029,72 @@ mod tests {
     }
 
     #[test]
+    fn with_the_boundary_on_the_retiring_window_closes_at_once_when_the_hand_over_completes() {
+        use crate::p2p::handover::retiring;
+        // The product's own checks stage a hand-over with members that follow.
+        assert!(Adapter.bounded() && Checks.bounded());
+        let (mut room, _kept) = Room::staged(3, true, None);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        let began = room.now;
+        room.run(&mut driver, |room| (0..3).any(|index| room.succession(index).lease.is_some()));
+        let first = room.members.iter().position(|member| Some(member.id) == driver.candidate).unwrap();
+        assert!(room.takes(first, true));
+        // Up to here the creator's retiring room is served; on completion it ends that pass.
+        assert_eq!(retiring(Some(Handover::Running), began, room.now, room.now, false, true), Ok(()));
+        let at = room.step(&mut driver, &[]);
+        assert_eq!(at, Some(Handover::Done));
+        assert!(room.now - began < HAND_OVER_MS);
+        assert_eq!(retiring(at, began, room.now, room.now, false, true), Err("done"));
+    }
+
+    #[test]
+    fn with_the_boundary_on_a_hand_over_that_never_installs_ends_its_window_at_twenty_seconds() {
+        use crate::p2p::handover::retiring;
+        // Every stage runs and drains, but no boundary is had: nobody reports Installed.
+        let (mut room, kept) = Room::staged(3, false, None);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        let began = room.now;
+        let at = room.run(&mut driver, |room| room.hub.transfer.is_none());
+        assert_eq!(at, Some(Handover::Cancelled));
+        assert!(room.now > began + HAND_OVER_MS && room.now <= began + HAND_OVER_MS + 1_000);
+        assert!(!kept.lock().unwrap().began.is_empty());
+        assert_eq!(driver.signed, 0);
+        // A retiring room is served to the deadline and not a pass beyond it.
+        let deadline = began + HAND_OVER_MS;
+        assert_eq!(retiring(Some(Handover::Running), began, deadline - 100, deadline, false, true), Ok(()));
+        assert_eq!(retiring(Some(Handover::Running), began, deadline, deadline + 100, false, true), Err("timeout"));
+    }
+
+    #[test]
+    fn with_the_boundary_on_a_cancel_before_retire_leaves_the_old_room_carrying_traffic_both_ways() {
+        let (mut room, kept) = Room::staged(3, false, None);
+        let mut driver = Driver::default();
+        let links = room.linked();
+        assert!(room.hand_over(&mut driver));
+        for _ in 0..5 { room.step(&mut driver, &[]); }
+        assert_eq!(kept.lock().unwrap().began.len(), 6);
+        room.hub.abandon();
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Cancelled));
+        assert_eq!(driver.signed, 0);
+        lapse_all(&mut room);
+        {
+            let kept = kept.lock().unwrap();
+            assert_eq!(in_order(kept.cancelled.clone()), in_order(kept.began.clone()));
+            assert_eq!((kept.retired, kept.installed), (0, 0));
+        }
+        assert_eq!(room.linked(), links);
+        // Every pair of members carries room packets again, in both directions.
+        for (a, b) in [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)] {
+            let packet = room.packet(a, b, b"after the cancel");
+            let got = room.members[b].got.len();
+            assert!(room.send(a, &packet));
+            assert_eq!(room.members[b].got[got..], [packet]);
+        }
+    }
+
+    #[test]
     fn a_declined_retirement_cancels_and_nothing_is_signed() {
         let mut room = Room::planned(1);
         let mut driver = Driver { decline: true, ..Driver::default() };

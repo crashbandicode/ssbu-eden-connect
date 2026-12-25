@@ -131,10 +131,12 @@ impl Keep for Owner {
     fn boundary(&self, pairs: &[&PairSession]) -> Option<[u8; 32]> { self.retained.shadow_boundary(pairs) }
 }
 
-/// Whether a hand-over with members that follow stages at all. Off: it starts no drain and
-/// pauses no pair; the pairs keep running and the creator cancels at its deadline with the
-/// room serving on.
-pub(crate) const BOUNDED: bool = false;
+/// Whether a hand-over with members that follow stages at all: ON (Ruling 756, on the
+/// adapter's boundary). Each member that follows drains its pairs and installs its legs, so
+/// the creator's retiring window (Ruling 717) can end at the hand-over's completion; without
+/// it the window only ever ended at the deadline. Off would start no drain and pause no
+/// pair, and the creator would cancel at its deadline with the room serving on.
+pub(crate) const BOUNDED: bool = true;
 
 /// The most pairs one member keeps: the other seven of a room of eight.
 pub(crate) const MAX_PAIRS: usize = 7;
