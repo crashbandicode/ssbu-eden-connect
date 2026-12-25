@@ -89,6 +89,20 @@ Only the renewable OpenSmash credential is saved. Sign out removes it. If the co
 
 </details>
 
+<details><summary>Room addresses (known limitation)</summary>
+
+Each player in a room by code gets a virtual address from the room's own block of 254. Pair, control and roster traffic is tied to the player itself, so it never reaches someone else. Game packets that travel through the room are addressed by address only. A player that leaves gives its address back, but the room hands that address out again only when its rolling pool has gone all the way round to it: in a room of four, that is after at least 250 further joins. Once an address is reused, a packet from the old holder that arrives very late could reach the new one. For private rooms this is an accepted bound (Ruling 768); it will be revisited if persistent public rooms are added.
+
+</details>
+
+<details><summary>Who a room trusts (private rooms)</summary>
+
+A room by code is a private room: the people in it shared the code. When its creator hands it over and the players who last confirmed the room can no longer all be reached, the creator may still hand it over with a majority of the players who stay. That gives less protection against a creator that has been tampered with: such a creator could misstate who is in the room or hand it to two players at once. This is a deliberate choice for private rooms (Ruling 746); a future ranked or public mode would keep the stricter rule. In this build rooms by code are created as private rooms, but the hand-over still uses only the stricter rule.
+
+The guarantee that a room never ends up with two hosts that let players in assumes that every player runs an unmodified build: one copy of each room host and of each signing key, no console restored to an earlier saved state, and the room's clocks and deadlines respected. Lost, delayed, repeated or replayed network messages are covered; a dishonest player is not. Nobody outside the room gets a vote.
+
+</details>
+
 ## Topologies covered
 
 Rooms by code in v0.2.6, run on December 23, 2026. Each row says what was run and how it went. Each count is for room joins. “Eden” means a build with room codes unless marked upstream. The [test results](VALIDATION.md) identify the builds. Rows marked *library* used the room connection code without the game.
