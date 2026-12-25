@@ -53,11 +53,16 @@ pub(super) fn pando_selected() -> Option<BoundService> {
 /// station generation. Nothing is logged here; the editor pass logs the class.
 unsafe fn pando_secure_station(ctx: &InlineCtx, bound: BoundService) {
     let station = ctx.registers[2].x() as *const u8;
-    if station.is_null() { return; }
-    let addr = unsafe { station.add(8).cast::<*const u8>().read() };
-    if addr.is_null() { return; }
-    let ip = unsafe { addr.add(12).cast::<[u8; 4]>().read_unaligned() };
-    let port = unsafe { addr.add(10).cast::<[u8; 2]>().read_unaligned() };
+    let addr = if station.is_null() { std::ptr::null() } else {
+        unsafe { station.add(8).cast::<*const u8>().read() }
+    };
+    // A missing station is a failed handoff too. Revoke the old Secure
+    // endpoint and its peer admissions without touching auth or NAT.
+    let (ip, port) = if addr.is_null() { ([0; 4], [0; 2]) } else {
+        let ip = unsafe { addr.add(12).cast::<[u8; 4]>().read_unaligned() };
+        let port = unsafe { addr.add(10).cast::<[u8; 2]>().read_unaligned() };
+        (ip, port)
+    };
     let _ = account::pando_record_secure(bound, ip.into(), u16::from_be_bytes(port));
 }
 

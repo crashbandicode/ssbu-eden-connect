@@ -109,7 +109,7 @@ impl PandoRoutes {
         if StationClass::of(ip) == StationClass::Unusable || generation == 0 { return false; }
         self.read(owner, || {
             let revision = self.revision.load(Acquire);
-            if revision & 1 != 0 || (revision >> 32) as u32 != generation { return None; }
+            if revision & 1 != 0 || (revision >> 32) as u32 != generation || self.secure.load(Acquire) == 0 { return None; }
             let word = peer_word(ip, revision);
             let (slot, seen) = self.peers.iter().find_map(|slot| {
                 let seen = slot.load(Acquire);
@@ -174,9 +174,20 @@ impl PandoRoutes {
     /// The `secure_station` hook: each handoff of this visit is the next station generation
     /// (the first is 1). Gives the generation it recorded; None while another write is in
     /// flight, at the last generation, or for an unusable endpoint. Never waits.
+    /// A bad replacement ends the previous station. Advance the peer revision
+    /// and keep the generation high-water mark so late peer inserts stay stale.
     pub fn record_handoff(&self, owner: u64, ip: Ipv4Addr, port: u16) -> Option<u32> {
-        let generation = ((self.revision.load(Acquire) >> 32) as u32).checked_add(1)?;
-        self.record_secure(owner, ip, port, generation).then_some(generation)
+        let old = self.revision.load(Acquire);
+        if !self.owner_is(owner) { return None; }
+        let previous = (old >> 32) as u32;
+        let generation = previous.checked_add(1)
+            .filter(|_| port != 0 && StationClass::of(ip) != StationClass::Unusable);
+        let next = self.begin_station(old, generation.unwrap_or(previous))?;
+        let Some(generation) = generation else {
+            self.finish_station(owner, next, Ipv4Addr::UNSPECIFIED, 0);
+            return None;
+        };
+        self.finish_station(owner, next, ip, port).then_some(generation)
     }
 
     /// The curl numeric parser on this visit's own WebSocket: the auth name on `AUTH_PORT`
@@ -543,11 +554,37 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_replacement_revokes_the_station_and_its_peers_only() {
+        for (ip, port) in [(Ipv4Addr::UNSPECIFIED, 0), (SECURE, 0), (Ipv4Addr::BROADCAST, 4433)] {
+            let routes = published();
+            assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
+            assert!(routes.admit_peer(OWNER, peer(1), 1));
+            assert_eq!(routes.record_handoff(OWNER + 1, ip, port), None);
+            assert!(routes.secure(OWNER).is_some());
+            assert!(routes.admits_datagram(OWNER, peer(1), 7000));
+
+            assert_eq!(routes.record_handoff(OWNER, ip, port), None);
+            assert_eq!(routes.secure(OWNER), None);
+            assert_eq!(routes.class(OWNER), None);
+            assert!(!routes.admits_datagram(OWNER, peer(1), 7000));
+            assert!(!routes.admit_peer(OWNER, peer(2), 1));
+            assert_eq!(routes.convert(OWNER, peer(3)), Conversion::Refused);
+            assert_eq!(routes.auth(OWNER), Some(AUTH));
+            assert!(routes.admits_datagram(OWNER, NAT1, 7000));
+
+            assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(2));
+            assert!(!routes.admit_peer(OWNER, peer(2), 1));
+            assert!(!routes.admits_datagram(OWNER, peer(1), 7000));
+            assert!(routes.admit_peer(OWNER, peer(2), 2));
+        }
+    }
+
+    #[test]
     fn the_last_handoff_generation_fails_closed_without_wrapping() {
         let routes = published();
         assert!(routes.record_secure(OWNER, SECURE, 4433, u32::MAX));
         assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::new(192, 168, 0, 2), 9000), None);
-        assert_eq!(routes.secure(OWNER), Some(Secure { ip: SECURE, port: 4433, generation: u32::MAX }));
+        assert_eq!(routes.secure(OWNER), None);
     }
 
     #[test]
