@@ -431,6 +431,26 @@ mod tests {
         assert!(!resolve.contains("Pando") && !resolve.contains("pando"));
     }
 
+    /// Every stop on the visit's own WebSocket at curl's parser and connect names its class.
+    #[test]
+    fn each_pando_stream_stop_at_curl_parser_and_connect_is_counted() {
+        let names = include_str!("../../../runtime/quickplay/retail_tcp/fixed_names.rs");
+        let parser = &names[names.find("unsafe fn curl_owner_ip(").unwrap()..names.find("unsafe fn curl_parent_ip(").unwrap()];
+        // Not counted before the owner check: other curl work is not this visit's stream.
+        assert!(parser.find("if !owner { return; }").unwrap() < parser.find("let stop =").unwrap());
+        assert!(parser.contains("let stop = |note| if pando.is_some() { pando_station_note(note) };"));
+        assert_eq!(parser.matches("return stop(StreamNote::Station)").count(), 2);
+        let tcp = include_str!("../../../runtime/quickplay/retail_tcp.rs");
+        let connect = &tcp[tcp.find("unsafe extern \"C\" fn curl_connect(").unwrap()..tcp.find("unsafe fn redirect(").unwrap()];
+        let arm = &connect[connect.find("ServiceId::EdenNso | super::ServiceId::Pando) {").unwrap()..];
+        let arm = &arm[..arm.find("let native = super::super::native(dest);").unwrap()];
+        assert!(arm.contains("if bound.service == super::ServiceId::Pando { pando_note(StreamNote::Connect); }"));
+        // Each early stop goes through `stop`; only `fixed_stream`, which counts itself, does not.
+        assert_eq!(arm.matches("return stop(").count(), 5);
+        assert_eq!(arm.matches("return fail(").count(), 1);
+        assert!(arm.contains("fixed_stream(bound, object as *mut u8, Some(target)) }) else { return fail(13) }"));
+    }
+
     const ROUTES: RouteSet = RouteSet { auth: Ipv4Addr::new(203, 0, 113, 1),
                                         nat: [Ipv4Addr::new(203, 0, 113, 2), Ipv4Addr::UNSPECIFIED] };
 

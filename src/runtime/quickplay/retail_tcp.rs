@@ -429,18 +429,24 @@ unsafe extern "C" fn curl_connect(
     }
     // A Pando visit connects only to its own routes, as the fixed visit does to its listeners.
     if matches!(bound.service, super::ServiceId::EdenNso | super::ServiceId::Pando) {
+        // Under Pando every stop here is counted for the `pando stream ended` line (P2 C16);
+        // `fixed_stream` counts its own class.
+        let stop = |code| {
+            if bound.service == super::ServiceId::Pando { pando_note(StreamNote::Connect); }
+            fail(code)
+        };
         if address.is_null() || length as usize != size_of::<libc::sockaddr_in>() {
-            return fail(13);
+            return stop(13);
         }
         let requested = unsafe { address.read_unaligned() };
-        if i32::from(requested.sin_family) != libc::AF_INET { return fail(13); }
+        if i32::from(requested.sin_family) != libc::AF_INET { return stop(13); }
         let target = SocketAddrV4::new(requested.sin_addr.s_addr.to_ne_bytes().into(),
             u16::from_be(requested.sin_port));
         let thread = unsafe { nn::os::GetCurrentThread() } as usize;
-        let Some(object) = WEBSOCKETS.object(thread) else { return fail(107) };
+        let Some(object) = WEBSOCKETS.object(thread) else { return stop(107) };
         let Some(dest) = (unsafe { fixed_stream(bound, object as *mut u8, Some(target)) }) else { return fail(13) };
-        if super::TEARDOWN.draining() || service_scope() != ServiceScope::Private(bound) { return fail(107); }
-        if !fixed_tls::track(bound, client, Resource::Socket(fd)) { return fail(107); }
+        if super::TEARDOWN.draining() || service_scope() != ServiceScope::Private(bound) { return stop(107); }
+        if !fixed_tls::track(bound, client, Resource::Socket(fd)) { return stop(107); }
         let native = super::super::native(dest);
         return unsafe { (retail.curl_connect)(fd, &native, length) };
     }

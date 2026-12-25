@@ -244,7 +244,11 @@ unsafe fn curl_owner_ip(ctx: &mut InlineCtx, output_below_fp: usize) {
         (if pando.is_some() { key.pando() } else { key.fixed() }) && key.matches(ServiceScope::Private(bound))
     });
     if !owner { return; }
-    let Ok(port) = u16::try_from(ctx.registers[19].x() as u32) else { return };
+    // Under Pando a stop on the visit's own WebSocket is counted for the `pando stream ended`
+    // line (P2 C16). Other curl work is not this visit's stream and is not counted.
+    let stop = |note| if pando.is_some() { pando_station_note(note) };
+    use crate::relay::quickplay::pando::visit::StreamNote;
+    let Ok(port) = u16::try_from(ctx.registers[19].x() as u32) else { return stop(StreamNote::Station) };
     let host = ctx.registers[20].x() as usize;
     if host == 0 { return; }
     // The caller has already passed this live native C string to the parser.
@@ -256,7 +260,7 @@ unsafe fn curl_owner_ip(ctx: &mut InlineCtx, output_below_fp: usize) {
     } else {
         account::with_companion(bound, |visit| visit.curl_owner_ip(bound, owner, current_station(bound), text, port))
     };
-    let Some(ip) = ip else { return };
+    let Some(ip) = ip else { return stop(StreamNote::Station) };
     let target = (ctx.registers[29].x() as *mut u8).wrapping_sub(output_below_fp);
     unsafe { target.cast::<[u8; 4]>().write_unaligned(ip.octets()) };
     ctx.registers[0].set_x(1);
