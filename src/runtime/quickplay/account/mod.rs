@@ -275,6 +275,16 @@ impl Provider {
         result
     }
 
+    /// Editor only. A terminal renewal stops new logins immediately, but the live
+    /// visit keeps its routes and country. A pinned native copy can still finish.
+    pub(super) fn revoke_pando_login(&self, bound: BoundService) {
+        if bound.service != ServiceId::Pando { return; }
+        let current = self.fixture.lock().unwrap_or_else(|error| error.into_inner());
+        if current.as_ref().is_some_and(|fixture| fixture.visit == Owner::Service(bound)) {
+            self.pando.clear();
+        }
+    }
+
     /// Only publish_pando writes this cell, and only after verifying the visit.
     /// Neither native call needs the fixture mutex or the heap allocator.
     fn pando_login(&self, scope: AccountScope, now: u64) -> Option<crate::https::pando::live::Login<'_>> {
@@ -501,7 +511,7 @@ mod hooks;
 mod stock;
 #[cfg(target_os = "switch")]
 pub(super) use hooks::{convert_station, with_companion, install, publish, publish_companion, publish_pando,
-    publish_pando_visit, pando_secure, warm, withdraw};
+    publish_pando_visit, pando_secure, revoke_pando_login, warm, withdraw};
 
 #[cfg(test)]
 mod tests {
@@ -992,6 +1002,33 @@ mod tests {
         assert_eq!(provider.utility_country(live), Route::Fixture(*b"CA\0\0"), "renewal carries its own");
         provider.withdraw(live);
         assert_eq!(provider.utility_country(live), Route::Closed);
+    }
+
+    #[test]
+    fn ending_renewal_revokes_only_the_matching_login_before_expiry() {
+        use crate::relay::quickplay::pando::visit::{Jobs, Renewal};
+        use std::net::Ipv4Addr;
+        for reason in [Jobs::SignedOut, Jobs::Barred] {
+            let provider = Provider::new();
+            let bound = pando(5);
+            let scope = Scope::Internal(Owner::Service(bound));
+            let mut renewal = Renewal::new(40, 100);
+            provider.publish_pando_routes(bound, Ipv4Addr::new(203, 0, 113, 10),
+                [Ipv4Addr::new(203, 0, 113, 11), Ipv4Addr::UNSPECIFIED], || true).unwrap();
+            provider.publish_pando(bound, 1, *b"US", b"env", 100, || true).unwrap();
+            let pending = provider.pando_login(scope, 40).unwrap();
+            let (_, borrowed) = pending.credentials(40).unwrap();
+            provider.revoke_pando_login(pando(4));
+            provider.revoke_pando_login(visit_bound(5));
+            assert!(pending.credentials(41).is_some());
+            assert_eq!(renewal.ended(reason, || provider.revoke_pando_login(bound)), Some(reason.line()));
+            assert!(renewal.stopped());
+            assert!(provider.pando_login(scope, 42).is_none());
+            assert!(pending.credentials(42).is_none());
+            assert_eq!(borrowed, b"env\0");
+            assert!(provider.routes.owner_is(bound.key()));
+            assert_eq!(provider.utility_country(Owner::Service(bound)), Route::Fixture(*b"US\0\0"));
+        }
     }
 
     #[test]

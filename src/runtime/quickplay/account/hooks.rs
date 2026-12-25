@@ -499,6 +499,11 @@ pub(in crate::runtime::quickplay) fn publish_pando(
     Ok((renew_at, expires_at))
 }
 
+/// Editor pass only, after the service signed out or barred this visit.
+pub(in crate::runtime::quickplay) fn revoke_pando_login(bound: crate::relay::quickplay::service::BoundService) {
+    PROVIDER.revoke_pando_login(bound);
+}
+
 /// The live Pando visit's Secure station, once its auth stream handed it over. Lock-free.
 pub(in crate::runtime::quickplay) fn pando_secure(
     bound: crate::relay::quickplay::service::BoundService,

@@ -95,13 +95,14 @@ fn renew(bound: BoundService, key: u64) {
     if jobs.is_finished() {
         // An answer for an earlier visit is dropped.
         if let Some((_, outcome)) = jobs.join().filter(|(owner, _)| *owner == key) {
+            let revoke = || super::account::revoke_pando_login(bound);
             let line = match outcome {
                 Outcome::Fresh(fresh) => match super::account::publish_pando(bound, &fresh) {
                     Ok((renew_at, expires_at)) => visit.renewal.renewed(renew_at, expires_at),
                     Err(_) => visit.renewal.failed(now),
                 },
-                Outcome::SignedOut => visit.renewal.ended(Jobs::SignedOut),
-                Outcome::Barred(_) => visit.renewal.ended(Jobs::Barred),
+                Outcome::SignedOut => visit.renewal.ended(Jobs::SignedOut, revoke),
+                Outcome::Barred(_) => visit.renewal.ended(Jobs::Barred, revoke),
                 Outcome::Failed => visit.renewal.failed(now),
             };
             if let Some(line) = line { crate::runtime::event(line); }

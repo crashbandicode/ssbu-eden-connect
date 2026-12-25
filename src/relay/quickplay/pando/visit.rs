@@ -191,9 +191,10 @@ impl Renewal {
         self.note(Jobs::Ok)
     }
 
-    /// Signed out or barred: no more renewals; the visit stays and fails closed at its next
-    /// login once the envelope expires (D4).
-    pub fn ended(&mut self, jobs: Jobs) -> Option<&'static str> {
+    /// Signed out or barred. Keep the visit, but fail the next login even if the
+    /// previously published proof has time left (D4).
+    pub fn ended(&mut self, jobs: Jobs, revoke: impl FnOnce()) -> Option<&'static str> {
+        revoke();
         self.stopped = true;
         self.note(jobs)
     }
@@ -253,10 +254,10 @@ mod tests {
         assert_eq!(r.renewed(300, 400), Some("pando visit jobs ok"));
         assert!(!r.due(299) && r.due(300));
         assert_eq!(r.renewed(500, 600), None);
-        assert_eq!(r.ended(Jobs::SignedOut), Some("pando visit jobs signed_out"));
+        assert_eq!(r.ended(Jobs::SignedOut, || {}), Some("pando visit jobs signed_out"));
         assert!(r.stopped() && !r.due(500), "signed out: no more renewals");
         let mut barred = Renewal::new(100, 200);
-        assert_eq!(barred.ended(Jobs::Barred), Some("pando visit jobs barred"));
+        assert_eq!(barred.ended(Jobs::Barred, || {}), Some("pando visit jobs barred"));
         assert!(!barred.due(150));
     }
 
