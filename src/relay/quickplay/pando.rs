@@ -1,10 +1,12 @@
 //! Pando, stage P1 (Eden only): the row's texts, the redirect verdict and the fence rules.
 //!
 //! On an emulator that sends the retail Online path to Pando, the Nintendo row and the Pando
-//! row reach the same servers, and SSC cannot choose between them. So the redirect decides:
-//! a verified redirect allows only Pando. Complete, disjoint answers allow only Nintendo.
-//! A pending, mixed or inconclusive lookup allows neither. This guards row selection.
-//! The emulator still owns the actual retail connection. SSC opens none here.
+//! row reach the same servers. So the redirect verdict gates Nintendo: complete, disjoint
+//! answers open Nintendo's row; a redirect, a pending, mixed or inconclusive lookup keeps it
+//! closed. Pando always routes itself (C14a, provisional): its visit's routes come only from
+//! SSC's own complete, public answer for Pando's host, never from the game's resolver, and a
+//! game resolver that shows a redirect outside that set keeps the visit closed. SSC opens no
+//! connection here.
 //!
 //! Written from public facts only. No code, structure or comment of any
 //! GPL or AGPL Pando client is used.
@@ -96,19 +98,18 @@ pub fn classify(retail: &Addresses, pando: &Addresses) -> Verdict {
     Verdict::Inactive
 }
 
-/// The retail names a Pando visit routes, each as the SDK resolved it (emulator redirect applied).
-pub struct VisitNames<'a> {
-    pub auth: &'a Addresses,
-    pub nat_primary: &'a Addresses,
-    pub nat_secondary: &'a Addresses,
+/// Pando's own answer can carry a visit: complete, at most `MAX_ADDRESSES`, and every address
+/// public. An empty, private, loopback or otherwise unusable address, or a mix, carries none.
+fn public(pando: &Addresses) -> bool {
+    usable(pando) && pando.iter().all(|address| StationClass::of(address) == StationClass::Public)
 }
 
-/// Stage P2e admission rule: the auth name and both NAT names resolve completely and only to
-/// Pando's own addresses, or the visit does not open. A NAT name that reaches anywhere else
-/// would carry the title's NAT check outside the visit.
-pub fn names_inside(names: &VisitNames<'_>, pando: &Addresses) -> bool {
-    usable(pando) && [names.auth, names.nat_primary, names.nat_secondary].into_iter()
-        .all(|set| usable(set) && set.iter().all(|address| pando.contains(address)))
+/// The game's resolver shows a redirect outside Pando's set: an answer that is neither empty
+/// (no redirect seen), wholly inside Pando's set (an emulator redirect to Pando) nor complete
+/// and wholly outside it (the retail servers). A mixed, sinkholed, unusable or incomplete
+/// answer keeps the visit closed. The retail answer never becomes a route.
+fn redirected_elsewhere(retail: &Addresses, pando: &Addresses) -> bool {
+    *retail != Addresses::default() && classify(retail, pando) == Verdict::Unknown
 }
 
 /// The addresses a Pando visit routes: the auth host and the two NAT hosts.
@@ -119,14 +120,15 @@ pub struct RouteSet {
     pub nat: [Ipv4Addr; 2],
 }
 
-/// The routes of a visit, taken from the same answers `names_inside` admitted: the first
-/// address of each name. None unless every name stays inside Pando.
-pub fn visit_routes(names: &VisitNames<'_>, pando: &Addresses) -> Option<RouteSet> {
-    if !names_inside(names, pando) { return None; }
-    Some(RouteSet {
-        auth: names.auth.first()?,
-        nat: [names.nat_primary.first()?, names.nat_secondary.first().unwrap_or(Ipv4Addr::UNSPECIFIED)],
-    })
+/// C14a (provisional, operator ruling pending): the routes of a visit, built only from SSC's
+/// own answer for Pando's host. Auth and the primary NAT host are its first address (the one
+/// the SDK connects to first). The secondary NAT host stays unspecified, so the routes admit
+/// nothing there, until D2 rules where it comes from. None when Pando's answer is not
+/// `public`, or when `retail` (the game's resolver) shows a redirect outside Pando's set.
+pub fn visit_routes(retail: &Addresses, pando: &Addresses) -> Option<RouteSet> {
+    if !public(pando) || redirected_elsewhere(retail, pando) { return None; }
+    let auth = pando.first()?;
+    Some(RouteSet { auth, nat: [auth, Ipv4Addr::UNSPECIFIED] })
 }
 
 /// The class of the Secure station address the auth server hands the title. Only the class is
@@ -237,13 +239,10 @@ impl Default for Redirect {
     fn default() -> Self { Self::new() }
 }
 
-/// Pando's admission: only the verdict of the check made for this selection, and only Active.
-/// It never reads any other service's state.
-pub fn admits(answer: Option<Verdict>) -> bool { answer == Some(Verdict::Active) }
-
-/// Stage P2e at selection: the Pando visit opens on its own check's Active verdict only when
-/// that same check found the auth name and both NAT names inside Pando (`names_inside`).
-pub fn visit_admits(answer: Option<Verdict>, names_inside: bool) -> bool { admits(answer) && names_inside }
+/// Pando's admission at selection (C14a): the check made for this selection has finished (its
+/// own answer, of any verdict) and built routes (`visit_routes`). The verdict itself gates
+/// only Nintendo's row. It never reads any other service's state.
+pub fn visit_admits(answer: Option<Verdict>, routes: bool) -> bool { answer.is_some() && routes }
 
 #[cfg(test)]
 mod tests {
@@ -293,16 +292,16 @@ mod tests {
         assert!(!r.publish(old, Verdict::Active), "older check");
         assert!(!r.active());
         assert_eq!(r.answer(old), None);
-        assert!(!admits(r.answer(new)), "still out");
+        assert!(!visit_admits(r.answer(new), true), "still out");
         assert!(r.publish(new, Verdict::Inactive));
-        assert!(!admits(r.answer(new)));
+        assert_eq!(r.answer(new), Some(Verdict::Inactive));
         assert!(!r.publish(new, Verdict::Active), "published once");
         assert!(!r.publish(old, Verdict::Active));
         assert!(!r.active());
         let third = r.begin();
         assert!(r.publish(third, Verdict::Active));
-        assert!(admits(r.answer(third)) && r.active());
-        assert!(!admits(r.answer(new)), "an answer belongs to its own check");
+        assert!(visit_admits(r.answer(third), true) && r.active());
+        assert!(!visit_admits(r.answer(new), true), "an answer belongs to its own check");
     }
 
     #[test]
@@ -377,7 +376,7 @@ mod tests {
             assert!(r.publish(serial, classify(&retail, &provider)));
             assert!(r.unknown());
             assert!(!r.retail_open(false) && !r.retail_open(true));
-            assert!(!visit_admits(r.answer(serial), true));
+            assert_eq!(visit_routes(&retail, &provider), None);
         }
 
         let complete = r.begin();
@@ -386,56 +385,63 @@ mod tests {
     }
 
     #[test]
-    fn a_visit_opens_only_when_auth_and_both_nat_names_stay_inside_pando() {
+    fn routes_are_built_without_any_game_resolver_redirect() {
         let pando = set(&[[203, 0, 113, 1], [203, 0, 113, 2]]);
-        let inside = set(&[[203, 0, 113, 2]]);
-        let outside = set(&[[198, 51, 100, 9]]);
-        let mixed = set(&[[203, 0, 113, 1], [198, 51, 100, 9]]);
-        let empty = Addresses::default();
-        let names = |auth, nat_primary, nat_secondary| VisitNames { auth, nat_primary, nat_secondary };
-        assert!(names_inside(&names(&inside, &inside, &pando), &pando));
-        for bad in [&outside, &mixed, &empty] {
-            assert!(!names_inside(&names(bad, &inside, &inside), &pando), "auth");
-            assert!(!names_inside(&names(&inside, bad, &inside), &pando), "primary NAT");
-            assert!(!names_inside(&names(&inside, &inside, bad), &pando), "secondary NAT");
+        let expected = Some(RouteSet { auth: Ipv4Addr::new(203, 0, 113, 1), nat: [Ipv4Addr::new(203, 0, 113, 1), Ipv4Addr::UNSPECIFIED] });
+        // The game's resolver answered nothing (Eden refuses Nintendo's names), answered the
+        // retail servers (no redirect, hardware), or redirected to Pando (eden-nx): the same routes.
+        for retail in [Addresses::default(), set(&[[198, 51, 100, 9]]), set(&[[203, 0, 113, 2]])] {
+            assert_eq!(visit_routes(&retail, &pando), expected, "{retail:?}");
         }
-        // Pando's own name unresolved: nothing is inside it.
-        assert!(!names_inside(&names(&inside, &inside, &inside), &empty));
-        let mut incomplete = set(&[[203, 0, 113, 1]]);
-        incomplete.incomplete();
-        assert!(!names_inside(&names(&inside, &inside, &inside), &incomplete));
+        // The routes are always Pando's own: none of the retail answer is ever taken.
+        let routes = visit_routes(&set(&[[203, 0, 113, 2]]), &pando).unwrap();
+        assert!(pando.contains(routes.auth) && pando.contains(routes.nat[0]) && routes.nat[1].is_unspecified());
     }
 
     #[test]
-    fn visit_routes_none_when_any_name_outside() {
-        let pando = set(&[[203, 0, 113, 1], [203, 0, 113, 2]]);
-        let inside = set(&[[203, 0, 113, 2]]);
+    fn routes_fail_closed_on_an_empty_private_loopback_or_mixed_pando_answer() {
         let mut incomplete = set(&[[203, 0, 113, 1]]);
         incomplete.incomplete();
-        fn names<'a>(auth: &'a Addresses, nat_primary: &'a Addresses, nat_secondary: &'a Addresses) -> VisitNames<'a> {
-            VisitNames { auth, nat_primary, nat_secondary }
+        let full = set(&(1..=MAX_ADDRESSES as u8 + 1).map(|i| [203, 0, 113, i]).collect::<Vec<_>>());
+        for pando in [
+            Addresses::default(), incomplete, full,
+            set(&[[10, 0, 0, 2]]), set(&[[192, 168, 1, 2]]), set(&[[169, 254, 0, 1]]),
+            set(&[[127, 0, 0, 1]]), set(&[[0, 0, 0, 0]]), set(&[[255, 255, 255, 255]]), set(&[[224, 0, 0, 1]]),
+            set(&[[203, 0, 113, 1], [10, 0, 0, 2]]), set(&[[203, 0, 113, 1], [127, 0, 0, 1]]),
+        ] {
+            for retail in [Addresses::default(), set(&[[198, 51, 100, 9]])] {
+                assert_eq!(visit_routes(&retail, &pando), None, "{pando:?}");
+            }
         }
-        for bad in [set(&[[198, 51, 100, 9]]), set(&[[203, 0, 113, 1], [198, 51, 100, 9]]), Addresses::default(), incomplete] {
-            assert_eq!(visit_routes(&names(&bad, &inside, &inside), &pando), None, "auth");
-            assert_eq!(visit_routes(&names(&inside, &bad, &inside), &pando), None, "primary NAT");
-            assert_eq!(visit_routes(&names(&inside, &inside, &bad), &pando), None, "secondary NAT");
-        }
-        assert_eq!(visit_routes(&names(&inside, &inside, &inside), &Addresses::default()), None, "Pando unresolved");
     }
 
     #[test]
-    fn visit_routes_first_address_each() {
-        let pando = set(&[[203, 0, 113, 1], [203, 0, 113, 2], [203, 0, 113, 3]]);
-        let auth = set(&[[203, 0, 113, 3], [203, 0, 113, 1]]);
-        let primary = set(&[[203, 0, 113, 1], [203, 0, 113, 2]]);
-        let secondary = set(&[[203, 0, 113, 2]]);
-        let routes = visit_routes(&VisitNames { auth: &auth, nat_primary: &primary, nat_secondary: &secondary }, &pando);
-        assert_eq!(routes, Some(RouteSet {
+    fn a_game_resolver_redirected_outside_pando_does_not_widen_routes() {
+        let pando = set(&[[203, 0, 113, 1]]);
+        let mut incomplete = set(&[[203, 0, 113, 1]]);
+        incomplete.incomplete();
+        // Mixed (part Pando, part elsewhere), sinkholed, unusable or incomplete: closed.
+        for retail in [set(&[[203, 0, 113, 1], [198, 51, 100, 9]]), set(&[[127, 0, 0, 1]]), set(&[[0, 0, 0, 0]]), incomplete] {
+            assert_eq!(visit_routes(&retail, &pando), None, "{retail:?}");
+        }
+        // Whatever the game's resolver says, a route is never an address outside Pando's set.
+        for retail in [set(&[[198, 51, 100, 9]]), set(&[[203, 0, 113, 1]]), Addresses::default()] {
+            let routes = visit_routes(&retail, &pando).unwrap();
+            for address in [routes.auth, routes.nat[0]] { assert!(pando.contains(address) && !retail_only(&retail, &pando, address)); }
+        }
+        fn retail_only(retail: &Addresses, pando: &Addresses, address: Ipv4Addr) -> bool { retail.contains(address) && !pando.contains(address) }
+    }
+
+    #[test]
+    fn visit_routes_take_pandos_first_address_and_leave_the_secondary_nat_undecided() {
+        let pando = set(&[[203, 0, 113, 3], [203, 0, 113, 1], [203, 0, 113, 2]]);
+        assert_eq!(visit_routes(&Addresses::default(), &pando), Some(RouteSet {
             auth: Ipv4Addr::new(203, 0, 113, 3),
-            nat: [Ipv4Addr::new(203, 0, 113, 1), Ipv4Addr::new(203, 0, 113, 2)],
+            // D2 open: no second address is guessed; nncs2 is refused until it is ruled.
+            nat: [Ipv4Addr::new(203, 0, 113, 3), Ipv4Addr::UNSPECIFIED],
         }));
         assert_eq!(Addresses::default().first(), None);
-        assert_eq!(auth.first(), Some(Ipv4Addr::new(203, 0, 113, 3)));
+        assert_eq!(pando.first(), Some(Ipv4Addr::new(203, 0, 113, 3)));
     }
 
     #[test]
@@ -451,24 +457,46 @@ mod tests {
     }
 
     #[test]
-    fn admission_takes_only_an_active_verdict_of_its_own_check() {
-        assert!(admits(Some(Verdict::Active)));
-        for answer in [None, Some(Verdict::Inactive), Some(Verdict::Unknown)] { assert!(!admits(answer)); }
+    fn a_pando_visit_needs_its_own_finished_check_and_pandos_own_routes() {
+        // Any finished verdict of this selection's own check admits when routes were built:
+        // the redirect no longer decides Pando.
+        for answer in [Some(Verdict::Active), Some(Verdict::Inactive), Some(Verdict::Unknown)] {
+            assert!(visit_admits(answer, true), "{answer:?}");
+            assert!(!visit_admits(answer, false), "{answer:?}: no routes");
+        }
+        // Still out, or a later check began: never.
+        assert!(!visit_admits(None, true));
+        let r = Redirect::new();
+        let old = r.begin();
+        let new = r.begin();
+        assert!(r.publish(new, Verdict::Unknown));
+        assert!(!visit_admits(r.answer(old), true), "an answer belongs to its own check");
     }
 
     #[test]
-    fn a_pando_visit_needs_the_redirect_and_every_name_inside() {
-        assert!(visit_admits(Some(Verdict::Active), true));
-        assert!(!visit_admits(Some(Verdict::Active), false), "a NAT name outside Pando");
-        for answer in [None, Some(Verdict::Inactive), Some(Verdict::Unknown)] {
-            assert!(!visit_admits(answer, true), "{answer:?}");
-        }
-        // The NAT names never close or open Nintendo's row: its verdict is the redirect alone.
+    fn nintendos_row_keeps_the_redirect_verdict_unchanged() {
+        // C13 and C14a give Nintendo the same answer for the same lookups, whether or not
+        // Pando's routes could be built: only a finished, complete, disjoint check opens it.
         let pando = set(&[[203, 0, 113, 1]]);
         let r = Redirect::new();
+        for (retail, open) in [
+            (set(&[[198, 51, 100, 1]]), true),          // not redirected
+            (set(&[[203, 0, 113, 1]]), false),          // redirected to Pando
+            (set(&[[203, 0, 113, 1], [198, 51, 100, 1]]), false), // mixed
+            (set(&[[127, 0, 0, 1]]), false),            // sinkholed
+        ] {
+            let serial = r.begin();
+            assert!(!r.retail_open(false), "pending");
+            assert!(r.publish(serial, classify(&retail, &pando)));
+            assert_eq!(r.retail_open(false), open, "{retail:?}");
+            // Building Pando's routes reads the verdict of nothing and changes nothing.
+            let _ = visit_routes(&retail, &pando);
+            assert_eq!(r.retail_open(false), open, "{retail:?}");
+        }
+        // No answer from the game's resolver (Eden): Unknown, Nintendo closed, yet Pando routes.
         let serial = r.begin();
-        assert!(r.publish(serial, classify(&set(&[[203, 0, 113, 1]]), &pando)));
-        assert!(!r.retail_open(false) && r.retail_open(true));
+        assert!(r.publish(serial, Verdict::Unknown));
+        assert!(!r.retail_open(false) && visit_routes(&Addresses::default(), &pando).is_some());
     }
 
     #[test]
@@ -479,11 +507,14 @@ mod tests {
         }
         assert_eq!(runtime.matches("getaddrinfo(").count(), 1);
         assert!(runtime.contains(r#"getaddrinfo(name.as_ptr().cast(), c"443""#));
-        // The selection admits a visit only through the names rule (`visit_routes` applies `names_inside`).
-        assert!(runtime.contains("pando::visit_routes(") && runtime.contains("pando::visit_admits("));
-        for name in ["nncs1-lp1.n.n.srv.nintendo.net", "nncs2-lp1.n.n.srv.nintendo.net"] {
-            assert_eq!(runtime.matches(name).count(), 1, "{name}");
+        // C14a: the selection admits a visit only through Pando's own routes (`visit_routes`), and
+        // the game's NAT names are never looked up: no resolver answer can become a NAT route.
+        assert!(runtime.contains("pando::visit_routes(&retail, &own)") && runtime.contains("pando::visit_admits("));
+        for name in ["nncs1-lp1.n.n.srv.nintendo.net", "nncs2-lp1.n.n.srv.nintendo.net", "lookup(NAT"] {
+            assert!(!runtime.contains(name), "{name}");
         }
+        assert_eq!(runtime.matches("lookup(PANDO)").count(), 1);
+        assert_eq!(runtime.matches("lookup(RETAIL)").count(), 1);
         let switch = include_str!("../../runtime/quickplay/switch.rs");
         let logged: Vec<_> = switch.lines().filter(|l| l.contains("event(") && l.contains("Pando")).collect();
         assert_eq!(logged.len(), 1);

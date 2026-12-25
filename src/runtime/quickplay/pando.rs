@@ -1,10 +1,12 @@
 //! Pando at runtime: the redirect check, which keeps Nintendo's row closed while the retail
-//! path is redirected, and admits a Pando visit (P2) with the routes it verified. Rules and
-//! texts live in `relay::quickplay::pando`.
+//! path is redirected, and (C14a, provisional) admits a Pando visit with routes built from
+//! SSC's own answer for Pando's host, with no emulator or user redirect. Rules and texts live
+//! in `relay::quickplay::pando`.
 //!
-//! The check is SDK name lookups (two, and the two NAT names once the redirect is seen) on one helper thread kept for good, never on a game
-//! thread. SSC opens no connection to Pando or anywhere else here. Game hooks read only two
-//! atomics. Log lines name neither host, nor any address.
+//! The check is at most two SDK name lookups (the retail auth name; Pando's own name when the
+//! retail name answered or a selection asked) on one helper thread kept for good, never on a
+//! game thread. SSC opens no connection to Pando or anywhere else here. Game hooks read only
+//! two atomics. Log lines name neither host, nor any address.
 use super::super::libc;
 use crate::helper::{Helper, Poll};
 use crate::relay::quickplay::pando::{self, visit::Carried, Addresses, Redirect, RouteSet, Verdict};
@@ -17,15 +19,14 @@ use std::{
 
 /// The retail Online name the emulator redirects (a public fact of Pando's setup).
 const RETAIL: &CStr = pando::AUTH_NAME;
-/// Pando's own public name; the retail name must resolve only to its addresses.
+/// Pando's own public name: the redirect verdict compares the retail answer with its
+/// addresses, and a Pando visit's routes are built from them alone.
 const PANDO: &CStr = c"pandoproject.net";
-/// The two retail NAT-check names the emulator redirects (public facts, PROTOCOL.md "NAT").
-/// A Pando visit opens only when both, and the auth name, stay inside Pando's addresses.
-const NAT_PRIMARY: &CStr = c"nncs1-lp1.n.n.srv.nintendo.net";
-const NAT_SECONDARY: &CStr = c"nncs2-lp1.n.n.srv.nintendo.net";
 
 static REDIRECT: Redirect = Redirect::new();
-static CHECK: Mutex<Helper<u32, Option<RouteSet>>> =Mutex::new(Helper::new("ssc-pando-check", Some(32 * 1024), check));
+/// A check's serial, and whether a Pando selection asked for it (only then are routes built).
+type Job = (u32, bool);
+static CHECK: Mutex<Helper<Job, Option<RouteSet>>> =Mutex::new(Helper::new("ssc-pando-check", Some(32 * 1024), check));
 /// When the last check was handed out (`dashboard::tick`), and how many retries were made.
 static LAST_POST: AtomicU64 = AtomicU64::new(0);
 static RETRIES: AtomicU64 = AtomicU64::new(0);
@@ -84,34 +85,25 @@ fn lookup(name: &CStr) -> Addresses {
     found
 }
 
-/// The helper's job: publish the verdict of check `serial`. Only the newest check can publish.
-/// Its answer is the visit's routes, when the auth name and both NAT names stayed inside Pando.
-fn check(serial: u32) -> Option<RouteSet> {
+/// The helper's job: publish the verdict of check `serial` (Nintendo's row, unchanged from
+/// C13). Only the newest check can publish. For a Pando selection its answer is the visit's
+/// routes, built from SSC's own answer for Pando's host (`visit_routes`, C14a).
+fn check((serial, visit): Job) -> Option<RouteSet> {
     let retail = lookup(RETAIL);
-    let mut routes = None;
-    let verdict = if retail == Addresses::default() {
-        Verdict::Unknown
-    } else {
-        let own = lookup(PANDO);
-        let verdict = pando::classify(&retail, &own);
-        // The NAT names matter only to a Pando visit; Nintendo's row keeps the verdict alone.
-        if verdict == Verdict::Active {
-            let names = pando::VisitNames { auth: &retail, nat_primary: &lookup(NAT_PRIMARY),
-                                            nat_secondary: &lookup(NAT_SECONDARY) };
-            routes = pando::visit_routes(&names, &own);
-        }
-        verdict
-    };
+    let answered = retail != Addresses::default();
+    // Pando's name is looked up only where C13 did (a retail answer to compare) or for a selection.
+    let own = if answered || visit { lookup(PANDO) } else { Addresses::default() };
+    let verdict = if answered { pando::classify(&retail, &own) } else { Verdict::Unknown };
     let _ = REDIRECT.publish(serial, verdict);
-    routes
+    if visit { pando::visit_routes(&retail, &own) } else { None }
 }
 
 /// Hand a new check to the helper. Plugin threads only; never waits.
-fn post(helper: &mut Helper<u32, Option<RouteSet>>, now: u64) -> Option<u32> {
+fn post(helper: &mut Helper<Job, Option<RouteSet>>, now: u64, visit: bool) -> Option<u32> {
     if matches!(helper.take(), Poll::Busy) { return None; }
     let serial = REDIRECT.begin();
     LAST_POST.store(now.max(1), Relaxed);
-    if !helper.post(serial) {
+    if !helper.post((serial, visit)) {
         // No job will answer. Count this as a finished unknown attempt, so
         // the selection fails now and the editor keeps its normal retry cap.
         let _ = REDIRECT.publish(serial, Verdict::Unknown);
@@ -123,7 +115,7 @@ fn post(helper: &mut Helper<u32, Option<RouteSet>>, now: u64) -> Option<u32> {
 /// emulator sends it to Pando.
 pub(super) fn boot(now: u64) {
     let mut helper = CHECK.lock().unwrap_or_else(PoisonError::into_inner);
-    let _ = post(&mut helper, now);
+    let _ = post(&mut helper, now, false);
 }
 
 /// Editor pass: while nothing definite is known (the network was not up at boot), check
@@ -139,19 +131,19 @@ pub(in crate::runtime) fn service(now: u64) {
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
         Err(TryLockError::WouldBlock) => return,
     };
-    if post(&mut helper, now).is_some() { RETRIES.fetch_add(1, Relaxed); }
+    if post(&mut helper, now, false).is_some() { RETRIES.fetch_add(1, Relaxed); }
 }
 
 /// The player chose the Pando row: a fresh check, waited for up to `limit` on the editor
-/// thread. The visit's routes only when this check saw the redirect and every name inside
-/// Pando. Selects nothing itself (`choose`).
+/// thread. The visit's routes only when this check finished and built them from Pando's own
+/// answer (no emulator redirect needed). Selects nothing itself.
 #[inline(never)]
 pub(super) fn select(limit: Duration, now: u64) -> Option<RouteSet> {
     let until = Instant::now() + limit;
     let mut helper = CHECK.lock().unwrap_or_else(PoisonError::into_inner);
-    // An earlier check still out (the boot one) is let finish first; its verdict never admits.
+    // An earlier check still out (the boot one) is let finish first; its answer never admits.
     let serial = loop {
-        match post(&mut helper, now) {
+        match post(&mut helper, now, true) {
             Some(serial) => break serial,
             None if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
             None => return None,
@@ -168,8 +160,8 @@ pub(super) fn select(limit: Duration, now: u64) -> Option<RouteSet> {
     if pando::visit_admits(REDIRECT.answer(serial), routes.is_some()) { routes } else { None }
 }
 
-/// Carries the routes a selection's check verified to the visit's open; a selection that
-/// verified none leaves nothing carried. Editor thread only.
+/// Carries the routes a selection's check built to the visit's open; a selection that built
+/// none leaves nothing carried. Editor thread only.
 pub(super) fn carry(routes: Option<RouteSet>, now: u64) {
     let mut carried = CARRIED.lock().unwrap_or_else(PoisonError::into_inner);
     match routes { Some(routes) => carried.put(routes, now), None => carried.clear() }

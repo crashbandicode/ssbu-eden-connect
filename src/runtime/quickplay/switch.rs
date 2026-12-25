@@ -271,8 +271,8 @@ impl Change {
         Ok(Some(Self { id, target, old, retired: false }))
     }
 
-    /// Before the park, for the Pando row only: a fresh check made for this press must see the
-    /// emulator's redirect and every name inside Pando. Its routes are carried to the visit's
+    /// Before the park, for the Pando row only: a fresh check made for this press must build
+    /// the visit's routes from Pando's own answer (C14a). Its routes are carried to the visit's
     /// open; otherwise nothing is carried, nothing is parked, and the row is passed through
     /// (its notice, then on by itself). Editor thread only.
     #[inline(never)]
@@ -289,7 +289,7 @@ impl Change {
             return Ok(false);
         }
         drop(s);
-        super::super::event("Pando Online selected: redirect verified");
+        super::super::event("Pando Online selected: own routes");
         Ok(true)
     }
 

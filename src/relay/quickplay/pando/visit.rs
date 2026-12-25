@@ -415,6 +415,16 @@ mod tests {
         // Nintendo's row opens only on a finished, not-redirected check; there is no Pando row
         // on Nintendo's route any more.
         assert!(runtime.contains("fn retail_open() -> bool { REDIRECT.retail_open(false) }"));
+        // C14a (provisional): Pando routes itself. The selection's routes come from SSC's own
+        // answer for Pando's host only, the redirect verdict is published for Nintendo exactly as
+        // before, and only a selection's check builds routes.
+        let check = &runtime[runtime.find("fn check(").unwrap()..runtime.find("fn post(").unwrap()];
+        assert!(check.contains("let verdict = if answered { pando::classify(&retail, &own) } else { Verdict::Unknown };"));
+        assert!(check.contains("REDIRECT.publish(serial, verdict)"));
+        assert!(check.contains("if visit { pando::visit_routes(&retail, &own) } else { None }"));
+        assert!(!runtime.contains("Verdict::Active"), "the redirect no longer admits Pando");
+        assert_eq!(runtime.matches("post(&mut helper, now, true)").count(), 1, "only the selection builds routes");
+        assert!(runtime.contains("pando::visit_admits(REDIRECT.answer(serial), routes.is_some())"));
         for gone in ["SELECTED", "fn selected(", "fn choose(", "fn deselect("] {
             assert!(!runtime.contains(gone), "{gone}");
         }
@@ -438,6 +448,9 @@ mod tests {
         // The live visit is a routed private visit, not Nintendo's native route.
         let mode = include_str!("../../../runtime/mode_provider.rs");
         assert!(mode.contains("Some(ServiceId::Nintendo) => Route::Native") && !mode.contains("ServiceId::Pando) => Route::Native"));
+
+        // A failed selection reuses the existing cause and text ("Pando not set up").
+        assert!(switch.contains("if target == ServiceId::Pando && !Self::pando_admitted(id)? {\n            return Err(crate::relay::quickplay::pando::text::NOT_ACTIVE);"));
     }
 
     #[test]
