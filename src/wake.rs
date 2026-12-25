@@ -20,9 +20,10 @@ use std::time::{Duration, Instant};
 pub const FLOOR: Duration = Duration::from_micros(500);
 
 /// A timer pass can fall between two event passes. It neither consumes an
-/// event slot nor makes the next one available early.
-pub fn event_floor(previous: Option<Instant>, full: bool, start: Instant) -> Option<Instant> {
-    if full { previous.filter(|until| *until > start) } else { Some(start + FLOOR) }
+/// event slot nor makes the next one available early. `event` is what woke the pass, not
+/// whether it runs in full: an event pass that runs in full still takes a slot.
+pub fn event_floor(previous: Option<Instant>, event: bool, start: Instant) -> Option<Instant> {
+    if event { Some(start + FLOOR) } else { previous.filter(|until| *until > start) }
 }
 
 /// The worker's sleep after a pass, as before this module: 1 ms when the pass stopped reading
@@ -446,13 +447,22 @@ mod tests {
     #[test]
     fn a_full_pass_between_events_keeps_the_floor() {
         let event = Instant::now();
-        let floor = event_floor(None, false, event);
+        let floor = event_floor(None, true, event);
         let timer = event + Duration::from_micros(100);
-        let through_timer = event_floor(floor, true, timer);
+        let through_timer = event_floor(floor, false, timer);
         assert_eq!(through_timer, Some(event + FLOOR));
-        assert_eq!(event_floor(through_timer, true, timer + Duration::from_micros(50)), floor);
-        assert_eq!(event_floor(through_timer, true, event + FLOOR), None);
-        assert_eq!(event_floor(floor, false, event + FLOOR), Some(event + FLOOR + FLOOR));
+        assert_eq!(event_floor(through_timer, false, timer + Duration::from_micros(50)), floor);
+        assert_eq!(event_floor(through_timer, false, event + FLOOR), None);
+        assert_eq!(event_floor(floor, true, event + FLOOR), Some(event + FLOOR + FLOOR));
+    }
+
+    #[test]
+    fn an_event_pass_run_in_full_still_takes_the_floor() {
+        // A lost scene turns an event pass into a full one; the floor still follows the event.
+        let start = Instant::now();
+        assert_eq!(event_floor(None, true, start), Some(start + FLOOR));
+        let later = start + Duration::from_micros(200);
+        assert_eq!(event_floor(Some(start + FLOOR), true, later), Some(later + FLOOR));
     }
 
     #[test]
