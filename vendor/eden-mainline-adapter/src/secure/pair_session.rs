@@ -1184,6 +1184,8 @@ mod tests {
         let other_prepare = Preparation::sign(other_plan.retirement_body(&snapshot, &chair).unwrap(), &chair);
         let other_owner = RetainedPairs::prepare(&snapshot, &other_plan, &other_prepare).unwrap();
         assert!(other_owner.shadow_boundary(&[&a]).is_none());
+        assert!(!a.cancel_handover(&other_owner));
+        assert!(a.handover_drained());
         let mut shadow_wire = [0; SHADOW_FRAME_BYTES];
         assert!(!shadow_a.confirmed(ShadowPhase::Ready));
         assert!(shadow_a.seal(ShadowPhase::Installed, [8; 32], &mut shadow_wire).is_none());
@@ -1254,6 +1256,10 @@ mod tests {
         assert!(!a.install_handover(&mut owner_a));
         assert!(owner_a.accept_retirement(&snapshot, &plan, &retire));
         assert!(owner_b.accept_retirement(&follower_snapshot, &plan, &retire));
+        // Even the exact retired owner cannot reopen either drain on an Abort.
+        assert!(!a.cancel_handover(&owner_a));
+        assert!(!b.cancel_handover(&owner_b));
+        assert!(a.handover_drained() && b.handover_drained());
         assert!(a.install_handover(&mut owner_a));
         assert!(owner_a.shadow_boundary(&[&a]).is_none());
         assert!(!a.handover_pending());

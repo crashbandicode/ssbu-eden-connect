@@ -11,7 +11,7 @@ use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::authority::{AuthorityRoster, MemberId, Voter, VoterIdentity};
-use super::authority_control::{Message, PAYLOAD_MAX as AUTHORITY_MESSAGE_MAX};
+use super::authority_control::{Message, PAYLOAD_MAX as AUTHORITY_MESSAGE_MAX, PLANNED_ABORT};
 use super::control::Grant;
 use super::migration::{MigrationState, SNAPSHOT_BYTES};
 use super::pair_session::PairSession;
@@ -731,6 +731,7 @@ impl MemberControl {
         let message = Message::decode(payload)?;
         if message.kind() == super::authority_control::TRANSITION_INSTALLED
             || !message.matches_sender(self.grant.room, local, self.side == MemberSide::Coordinator)
+            || !self.accepts_abort_reference(&message)
         {
             return None;
         }
@@ -807,12 +808,28 @@ impl MemberControl {
             message.kind() != super::authority_control::TRANSITION_INSTALLED
                 && expected.is_none_or(|kind| kind == message.kind())
                 && message.matches_sender(self.grant.room, remote, self.side == MemberSide::Member)
+                && self.accepts_abort_reference(&message)
         }) {
             plaintext.zeroize();
             return None;
         }
         self.rx = sequence;
         Some((remote, len))
+    }
+
+    fn accepts_abort_reference(&self, message: &Message<'_>) -> bool {
+        if message.kind() != PLANNED_ABORT {
+            return true;
+        }
+        let Some(attempt) = self.planned_attempt else { return false };
+        match message.body() {
+            [0, nonce @ ..] => <[u8; 16]>::try_from(nonce).is_ok_and(|nonce| {
+                super::planned_handover::Manifest::freeze_anchor(nonce) == attempt
+            }),
+            // The caller owns the verified manifest and knows whether it has accepted Retire.
+            [1, ..] => true,
+            _ => false,
+        }
     }
 
     pub(super) fn certification_host_member(&self) -> Option<[u8;16]> {
@@ -2030,6 +2047,71 @@ mod tests {
         active.lock().unwrap().remove(SeatId::from_raw(3).unwrap(), 5);
         assert!(hub.open_authority_message(&frame[..sealed], &mut plaintext).is_none());
         assert!(hub.seal_authority_message(&message[..len], &mut frame).is_none());
+    }
+
+    #[test]
+    fn planned_abort_on_admitted_control_rejects_wrong_direction_replay_and_replaced_nonce() {
+        use super::super::planned_handover::Manifest;
+
+        let mut hub = MemberControl::new(grant(3), &[6; 32], MemberSide::Coordinator);
+        let _active = bind(&mut hub, &[3]);
+        let mut guest = MemberControl::new(grant(3), &[6; 32], MemberSide::Member);
+        let voter = |member| Voter::new([1; 16], [member; 16], &mut |out: &mut [u8]| {
+            out.fill(member);
+            Ok(())
+        }).unwrap();
+        let chair = voter(2);
+        let member = voter(3);
+        let mut members = [[0; 16]; 8];
+        members[..2].copy_from_slice(&[[2; 16], [3; 16]]);
+        let roster = Roster::new(4, [2; 16], members).unwrap();
+        let cohort = AuthorityRoster::new([1; 16], 4, &[chair.identity(), member.identity()]).unwrap();
+        let (mut frame, mut plain, mut message) = ([0; 544], [0; 512], [0; 512]);
+        let len = hub.seal_roster(roster, &mut frame).unwrap();
+        guest.open_roster(&frame[..len]).unwrap();
+        let len = guest.seal_voter_key(&member, &mut frame).unwrap();
+        hub.open_voter_key(&frame[..len]).unwrap();
+
+        let mut nonce = [7; 17];
+        nonce[0] = 0;
+        let first = Manifest::freeze_anchor([7; 16]);
+        let next = Manifest::freeze_anchor([8; 16]);
+        let len = Message::encode(PLANNED_ABORT, &nonce, &mut message).unwrap();
+        assert!(hub.seal_authority_message(&message[..len], &mut frame).is_none());
+        let opened = hub.seal_voter_roster_for(&cohort, &chair, &mut frame, Some(first)).unwrap();
+        guest.open_voter_roster(&member, &frame[..opened]).unwrap();
+        assert!(guest.seal_authority_message(&message[..len], &mut frame).is_none());
+        let sealed = guest.seal(AUTHORITY_KIND, &message[..len], &mut frame).unwrap();
+        let before = hub.rx;
+        assert!(hub.open_authority_message(&frame[..sealed], &mut plain).is_none());
+        assert_eq!(hub.rx, before);
+
+        let sealed = hub.seal_authority_message(&message[..len], &mut frame).unwrap();
+        assert_eq!(sealed, 57);
+        assert_eq!(guest.open_authority_message(&frame[..sealed], &mut plain), Some(len));
+        assert_eq!(&plain[..len], &message[..len]);
+        assert!(guest.open_authority_message(&frame[..sealed], &mut plain).is_none());
+
+        let opened = hub.seal_voter_roster_for(&cohort, &chair, &mut frame, Some(next)).unwrap();
+        guest.open_voter_roster(&member, &frame[..opened]).unwrap();
+        assert!(hub.seal_authority_message(&message[..len], &mut frame).is_none());
+        // Authenticate the stale nonce under a fresh sequence to isolate the attempt check.
+        let sealed = hub.seal(AUTHORITY_KIND, &message[..len], &mut frame).unwrap();
+        let before = guest.rx;
+        assert!(guest.open_authority_message(&frame[..sealed], &mut plain).is_none());
+        assert_eq!(guest.rx, before);
+        nonce[1..].fill(8);
+        let len = Message::encode(PLANNED_ABORT, &nonce, &mut message).unwrap();
+        let sealed = hub.seal_authority_message(&message[..len], &mut frame).unwrap();
+        assert_eq!(guest.open_authority_message(&frame[..sealed], &mut plain), Some(len));
+
+        let mut manifest = [9; 33];
+        manifest[0] = 1;
+        let len = Message::encode(PLANNED_ABORT, &manifest, &mut message).unwrap();
+        let sealed = hub.seal_authority_message(&message[..len], &mut frame).unwrap();
+        assert_eq!(sealed, 73);
+        assert_eq!(guest.open_authority_message(&frame[..sealed], &mut plain), Some(len));
+        assert_eq!(Message::decode(&plain[..len]).unwrap().body(), &manifest);
     }
 
     #[test]

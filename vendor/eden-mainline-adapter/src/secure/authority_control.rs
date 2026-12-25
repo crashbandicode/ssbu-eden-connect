@@ -24,6 +24,7 @@ pub const PLANNED_RETIRE: u8 = 14;
 pub(super) const TRANSITION_INSTALLED: u8 = 15;
 pub const PRIVATE_TRANSFER_VOTE: u8 = 16;
 pub const PRIVATE_TRANSFER_CERTIFICATE: u8 = 17;
+pub const PLANNED_ABORT: u8 = 18;
 const MAGIC: &[u8; 4] = b"EDAE";
 
 fn version(kind: u8) -> u8 {
@@ -82,7 +83,7 @@ impl<'a> Message<'a> {
         &self, room: [u8; 16], sender: MemberId, sender_is_coordinator: bool,
     ) -> bool {
         match self.kind {
-            PRIOR_COHORT | PRIVATE_TRANSFER_CERTIFICATE => sender_is_coordinator,
+            PRIOR_COHORT | PRIVATE_TRANSFER_CERTIFICATE | PLANNED_ABORT => sender_is_coordinator,
             PLANNED_PREPARE | PLANNED_RETIRE => sender_is_coordinator && self.body[..16] == room,
             PLANNED_READY | PLANNED_INSTALLED | TRANSITION_INSTALLED => !sender_is_coordinator,
             REACHABILITY_COLLECTION => sender_is_coordinator
@@ -124,6 +125,11 @@ fn valid_body(kind: u8, body: &[u8]) -> bool {
         PLANNED_PREPARE => body.len() == super::planned_handover::PREPARE_MESSAGE_BYTES,
         PLANNED_READY | PLANNED_INSTALLED => body.len() == 2 * REFERENCE_BYTES,
         PLANNED_RETIRE => body.len() == super::planned_handover::RETIREMENT_BYTES,
+        PLANNED_ABORT => match body {
+            [0, nonce @ ..] => nonce.len() == 16 && nonce != [0; 16],
+            [1, digest @ ..] => digest.len() == REFERENCE_BYTES && digest != [0; REFERENCE_BYTES],
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -229,6 +235,32 @@ mod tests {
         assert!(Message::encode(TRANSITION_CERTIFICATE, &certificate, &mut output).is_none());
         proposal[8] = 9;
         assert!(Message::encode(TRANSITION_PROPOSAL, &proposal, &mut output).is_none());
+    }
+
+    #[test]
+    fn planned_abort_is_v2_and_accepts_only_exact_nonzero_references() {
+        let mut wire = [0; PAYLOAD_MAX];
+        let mut collection = [2; 17];
+        collection[0] = 0;
+        let manifest = [1; 33];
+        for body in [collection.as_slice(), manifest.as_slice()] {
+            let len = Message::encode(PLANNED_ABORT, body, &mut wire).unwrap();
+            assert_eq!(&wire[..HEADER_BYTES], b"EDAE\x02\x12\0\0");
+            let message = Message::decode(&wire[..len]).unwrap();
+            assert_eq!(message.kind(), PLANNED_ABORT);
+            assert_eq!(message.body(), body);
+            assert!(message.matches_sender([1; 16], [2; 16], true));
+            assert!(!message.matches_sender([1; 16], [3; 16], false));
+            assert!(Message::decode(&wire[..len - 1]).is_none());
+            assert!(Message::decode(&wire[..len + 1]).is_none());
+            wire[4] = 1;
+            assert!(Message::decode(&wire[..len]).is_none());
+        }
+        assert!(Message::encode(PLANNED_ABORT, &[0; 17], &mut wire).is_none());
+        let mut zero_manifest = [0; 33];
+        zero_manifest[0] = 1;
+        assert!(Message::encode(PLANNED_ABORT, &zero_manifest, &mut wire).is_none());
+        assert!(Message::encode(PLANNED_ABORT, &[2; 33], &mut wire).is_none());
     }
 
     #[test]

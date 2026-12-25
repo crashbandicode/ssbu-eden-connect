@@ -1,6 +1,9 @@
 mod certification;
 mod multi_authority;
 mod multi_authority_control;
+
+#[cfg(test)]
+pub(crate) use multi_authority::check_planned_survivors_roster;
 mod multi_pair;
 mod multi_relay;
 mod private_transfer;

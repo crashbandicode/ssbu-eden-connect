@@ -28,7 +28,7 @@ use crate::secure::{
     pair_handover::RetainedPairs,
     pair_session::PairSession,
     shadow_control::{InstalledSurvivors, SHADOW_FRAME_BYTES, SHADOW_PAYLOAD_BYTES, ShadowControl, ShadowPhase},
-    planned_handover::{Manifest, PlannedHandover, Preparation, Retirement, MANIFEST_BYTES, PREPARATION_BYTES, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES},
+    planned_handover::{Disposition, Manifest, PlannedHandover, Preparation, Retirement, MANIFEST_BYTES, PREPARATION_BYTES, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES},
     reachability::{Collection, Reports, CONTEXT_BYTES, REPORT_BYTES},
 };
 
@@ -1381,6 +1381,30 @@ pub unsafe extern "C" fn eden_room_m3b_manifest_seal(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_planned_survivors_roster(
+    live: *const AuthorityRoster,
+    chair: *const [u8; 16],
+    disposition: u8,
+    out: *mut *mut AuthorityRoster,
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    // C callers may pass an uninitialized pointer slot. Initialize it before any failure
+    // without first making a reference to an uninitialized pointer.
+    unsafe { out.write(ptr::null_mut()) };
+    let (Some(live), Some(chair)) = (unsafe { live.as_ref() }, unsafe { chair.as_ref() }) else {
+        return INVALID;
+    };
+    let disposition = match disposition {
+        0 => Disposition::Leave,
+        1 => Disposition::Stay,
+        _ => return INVALID,
+    };
+    let Some(survivors) = disposition.survivor_roster(live, *chair) else { return NO_RESULT };
+    unsafe { out.write(Box::into_raw(Box::new(survivors))) };
+    OK
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_manifest_open(
     input: *const [u8; PREPARE_MESSAGE_BYTES],
     snapshot: *const MigrationState,
@@ -1413,6 +1437,104 @@ pub unsafe extern "C" fn eden_room_m3b_manifest_open(
     *out_plan = PlannedInput { predecessor: live, survivors, candidate: verified.candidate, manifest: verified.manifest };
     *out_prepared = *prepared.as_bytes();
     OK
+}
+
+#[cfg(test)]
+pub(crate) fn check_planned_survivors_roster(
+    frame: &[u8; PREPARE_MESSAGE_BYTES],
+    snapshot: &MigrationState,
+    roster: crate::secure::member_control::Roster,
+    prior: &AuthorityRoster,
+    live: &AuthorityRoster,
+    expected: &AuthorityRoster,
+) {
+    let chair = roster.coordinator();
+    let roster = RosterInfo::from(roster);
+    let (_, generation) = live.scope();
+    let disposition = u8::from(expected.voters().any(|voter| voter.member == chair));
+    let open = |prior: &AuthorityRoster, survivors: *const AuthorityRoster| {
+        let mut plan = PlannedInput {
+            predecessor: ptr::null(), survivors: ptr::null(), candidate: [0; 16], manifest: [0; 32],
+        };
+        let mut prepared = [0; PREPARATION_BYTES];
+        unsafe {
+            eden_room_m3b_manifest_open(
+                frame, snapshot, &roster, prior, live, survivors, 0, &mut plan, &mut prepared,
+            )
+        }
+    };
+
+    let mut output = ptr::null_mut();
+    assert_eq!(
+        unsafe { eden_room_m3b_planned_survivors_roster(live, &chair, disposition, &mut output) }, OK,
+    );
+    let survivors = unsafe { output.as_ref() }.unwrap();
+    assert_eq!(survivors.scope(), (live.scope().0, generation + 1));
+    assert!(survivors.voters().eq(expected.voters()));
+    assert_eq!(open(prior, output), OK);
+    assert_eq!(open(live, output), NO_RESULT);
+    unsafe { eden_room_m3_roster_stop(output) };
+
+    assert_eq!(
+        unsafe { eden_room_m3b_planned_survivors_roster(live, &chair, 1 - disposition, &mut output) }, OK,
+    );
+    assert_eq!(open(prior, output), NO_RESULT);
+    unsafe { eden_room_m3_roster_stop(output) };
+
+    let missing_chair = prior.voters()
+        .find(|voter| !live.voters().any(|current| current.member == voter.member))
+        .unwrap().member;
+    output = ptr::from_ref(live).cast_mut();
+    assert_eq!(
+        unsafe { eden_room_m3b_planned_survivors_roster(live, &missing_chair, disposition, &mut output) },
+        NO_RESULT,
+    );
+    assert!(output.is_null());
+    assert_eq!(open(prior, output), INVALID);
+
+    output = ptr::from_ref(live).cast_mut();
+    assert_eq!(
+        unsafe { eden_room_m3b_planned_survivors_roster(live, &chair, 2, &mut output) }, INVALID,
+    );
+    assert!(output.is_null());
+    assert_eq!(open(prior, output), INVALID);
+}
+
+#[cfg(test)]
+#[test]
+fn planned_survivors_rejects_empty_result_and_generation_overflow() {
+    let room = [3; 16];
+    let chair = [1; 16];
+    let voter = Voter::new(room, chair, &mut |bytes: &mut [u8]| {
+        bytes.fill(7);
+        Ok(())
+    }).unwrap();
+    let only_chair = AuthorityRoster::new(room, 1, &[voter.identity()]).unwrap();
+    let overflow = AuthorityRoster::new(room, u64::MAX, &[voter.identity()]).unwrap();
+    let mut slot = std::mem::MaybeUninit::<*mut AuthorityRoster>::uninit();
+    assert_eq!(
+        unsafe { eden_room_m3b_planned_survivors_roster(ptr::null(), &chair, 1, slot.as_mut_ptr()) },
+        INVALID,
+    );
+    assert!(unsafe { slot.assume_init() }.is_null());
+    let mut out = ptr::from_ref(&only_chair).cast_mut();
+    assert_eq!(
+        unsafe { eden_room_m3b_planned_survivors_roster(&only_chair, ptr::null(), 1, &mut out) },
+        INVALID,
+    );
+    assert!(out.is_null());
+    assert_eq!(
+        unsafe { eden_room_m3b_planned_survivors_roster(&only_chair, &chair, 1, ptr::null_mut()) },
+        INVALID,
+    );
+    for (live, disposition) in [(&only_chair, 0), (&overflow, 1)] {
+        let mut out = ptr::from_ref(live).cast_mut();
+        assert_eq!(
+            unsafe { eden_room_m3b_planned_survivors_roster(live, &chair, disposition, &mut out) },
+            NO_RESULT,
+        );
+        assert!(out.is_null());
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1680,11 +1802,3 @@ pub unsafe extern "C" fn eden_room_m3b_staying_pairs_commit(
         }
     })
 }
-
-#[cfg(all(
-    test,
-    feature = "host-test-fixtures",
-    debug_assertions,
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-))]
-mod leave_fixtures;

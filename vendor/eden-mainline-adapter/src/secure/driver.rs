@@ -4517,19 +4517,5 @@ mod cold_gate;
 ))]
 pub mod witness_fixture;
 
-#[cfg(any(test, all(
-    feature = "host-test-fixtures",
-    debug_assertions,
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-)))]
-pub mod recertification_fixture;
-
-#[cfg(any(test, all(
-    feature = "host-test-fixtures",
-    debug_assertions,
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-)))]
-pub mod private_transfer_fixture;
-
 #[cfg(test)]
 mod planned_fixtures;

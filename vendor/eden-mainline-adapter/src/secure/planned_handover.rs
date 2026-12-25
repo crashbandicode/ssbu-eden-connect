@@ -21,6 +21,21 @@ pub enum Disposition {
 }
 
 impl Disposition {
+    /// Derive the next electorate from the authenticated live voter order.
+    pub fn survivor_roster(self, live: &AuthorityRoster, chair: MemberId) -> Option<AuthorityRoster> {
+        let (room, generation) = live.scope();
+        let next_generation = generation.checked_add(1)?;
+        let mut ordered = [live.find(chair)?.1; 8];
+        let mut count = 0;
+        for voter in live.voters() {
+            if self == Self::Stay || voter.member != chair {
+                ordered[count] = voter;
+                count += 1;
+            }
+        }
+        AuthorityRoster::new(room, next_generation, &ordered[..count])
+    }
+
     fn for_rosters(predecessor: &AuthorityRoster, next: &AuthorityRoster, chair: MemberId) -> Option<Self> {
         let stays = next.find(chair).is_some();
         if predecessor.find(chair).is_none()

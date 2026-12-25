@@ -319,7 +319,7 @@ uint32_t eden_room_m2_open_packet(eden_room_m2_pair*, const eden_dht_endpoint* d
    eden_room_m2_open_packet result kind 6 is authenticated authority data.
    Authenticated delivery of an authority message does not make it a valid vote. */
 #define EDEN_ROOM_M3_AUTHORITY_PAYLOAD_MAX 512
-/* EDAE uses v1 for kinds 1-8 and v2 for 9-14 inside authenticated carriers.
+/* EDAE uses v1 for kinds 1-8 and v2 for 9-18 inside authenticated carriers.
  * Encode inputs/output must not alias. Kind returns zero for invalid input.
  * A valid shape does not prove a signature or grant authority. */
 #define EDEN_ROOM_M3_AUTHORITY_HEADER 8
@@ -340,6 +340,10 @@ uint32_t eden_room_m2_open_packet(eden_room_m2_pair*, const eden_dht_endpoint* d
 #define EDEN_ROOM_M3B_PLANNED_RETIRE 14
 #define EDEN_ROOM_M3B_PRIVATE_TRANSFER_VOTE 16
 #define EDEN_ROOM_M3B_PRIVATE_TRANSFER_CERTIFICATE 17
+/* Old coordinator to survivor via EDMI 7. Body is tag 0 and a 16-byte collection
+ * nonce, or tag 1 and a 32-byte manifest digest. Apply only to a matching current
+ * attempt before verified Retire. */
+#define EDEN_ROOM_M3B_PLANNED_ABORT 18
 uint32_t eden_room_m3_authority_encode(uint8_t kind, const uint8_t* body, size_t body_len,
                                      uint8_t output[512], size_t* written);
 uint8_t eden_room_m3_authority_kind(const uint8_t* frame, size_t len);
@@ -796,6 +800,12 @@ uint32_t eden_room_m3b_cancel_collection(eden_room_v3_handle*, const uint8_t non
 uint32_t eden_room_m3b_manifest_seal(eden_room_v3_handle*, const eden_room_m3b_reports*,
     const eden_room_m3_roster* prior, const eden_room_m3_roster* live, const eden_room_m3_roster* survivors,
     uint8_t eligible, size_t turn, uint8_t out[EDEN_ROOM_M3B_MANIFEST_LEN], eden_room_m3b_plan*);
+/* Derive the next roster from the authenticated live roster: disposition 0
+   removes chair (Leave), 1 retains chair (Stay). The result keeps live voter
+   order at generation + 1. On success free it with eden_room_m3_roster_stop;
+   any failure clears a supplied output. Verify it with manifest_open before use. */
+uint32_t eden_room_m3b_planned_survivors_roster(const eden_room_m3_roster* live,
+    const uint8_t chair[16], uint8_t disposition, eden_room_m3_roster** out);
 uint32_t eden_room_m3b_manifest_open(const uint8_t frame[EDEN_ROOM_M3B_PREPARE_MESSAGE_LEN],
     const eden_room_m3_snapshot*, const eden_room_m2_roster_info*, const eden_room_m3_roster* prior,
     const eden_room_m3_roster* live, const eden_room_m3_roster* survivors, size_t turn,
