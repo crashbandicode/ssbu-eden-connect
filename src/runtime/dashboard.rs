@@ -499,12 +499,11 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
 }
 
 /// The list hook's word (`admission::list_word`): the tick of its last frame on the Rooms List,
-/// marked during the stock idle scan, zero elsewhere.
+/// marked during the stock idle scan and its edges (and a rebuild), zero elsewhere. Only the
+/// permit (`eden_connect_status_frame`) reads the marked frames as the Rooms List.
 static LIST_TICK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 /// The stable Rooms List (phase 5) only, zero during the idle scan.
 pub(super) fn list_tick()->u64 { crate::p2p::admission::stable_tick(LIST_TICK.load(Ordering::Acquire)) }
-/// The Rooms List including the idle scan: the admission permit's reading only.
-fn rooms_list_tick()->u64 { crate::p2p::admission::rooms_list_tick(LIST_TICK.load(Ordering::Acquire)) }
 pub(super) fn tick()->u64 {unsafe{skyline::nn::os::GetSystemTick() as u64}}
 
 /// The system tick of the last frame that drew the room's status line: in the plugin's
@@ -532,17 +531,23 @@ unsafe fn eden_connect_list_phase(ctx:&skyline::hooks::InlineCtx) {
     if !super::local_scene::active(){return;}
     let owner=ctx.registers[20].x() as usize;
     let base=getRegionAddress(Region::Text) as usize;
-    // The list phase (5) or the stock idle scan (4), each with its own callback, then the
-    // list child at rest; read in that order.
+    let now=tick();
+    // The previous frame's word: a rebuild counts only after a frame on the Rooms List.
+    let listed=rooms::list_positive(rooms::rooms_list_tick(LIST_TICK.load(Ordering::Acquire)),now);
+    // The list phase (5) or the stock idle scan (4) by their own callbacks, then the owner's
+    // phases and the list child; read in that order (admission::rooms_list).
     let list=(if ptr(owner,0)==Some(owner) {ptr(owner,8)} else {None})
         .and_then(|callback|callback.checked_sub(base))
         .filter(|&callback|rooms::rooms_list_callback(callback) && ((owner+16) as *const usize).read()==0)
-        .and_then(|callback|rooms::rooms_list_top(callback,phases(owner,0x134,0xe8,0x138)?))
-        .filter(|_|ptr(owner,0x158).and_then(|p|ptr(p,0x80)).is_some_and(|child| {
-            let flag=((child+0x1c4) as *const u32).read();
-            flag==0 && phases(child,0x124,0xd8,0x128).is_some_and(|phase|rooms::rooms_list_child(flag,phase))
-        }));
-    LIST_TICK.store(rooms::list_word(tick(),list),Ordering::Release);
+        .and_then(|callback| {
+            let top=phases(owner,0x134,0xe8,0x138)?;
+            let child=ptr(owner,0x158).and_then(|p|ptr(p,0x80))?;
+            let read=|at:usize,offset:usize|((at+offset) as *const u32).read();
+            rooms::rooms_list(&rooms::ListFrame{callback,top,depth:read(owner,0x134),previous:read(owner,0x140),
+                selections:(read(owner,0x168) as i32,read(child,0x160) as i32),flag:read(child,0x1c4),
+                child_depth:read(child,0x124),child:phases(child,0x124,0xd8,0x128)?},listed)
+        });
+    LIST_TICK.store(rooms::list_word(now,list),Ordering::Release);
 }
 
 // Inside the archive consumer, after saving LR but before using the copied archive.
@@ -625,10 +630,13 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
         _=>return,
     };
     // The permit to admit: positive only for the safe waiting room and for the Rooms List in
-    // its stable phase or its stock idle scan (its phase hook found it within `FRESH`),
-    // whatever the status line holds; any other draw of either takes it away at once.
+    // its stable phase, its stock idle scan or the refresh ending it (its phase hook found it
+    // within `FRESH`; the refresh only while this visit's observation already holds), whatever
+    // the status line holds; any other draw of either takes it away at once.
     let now=tick();
-    let positive=if name==b"local_top" {crate::p2p::admission::list_positive(rooms_list_tick(),now)} else {safe};
+    let positive=if name==b"local_top" {
+        crate::p2p::admission::list_observed(LIST_TICK.load(Ordering::Acquire),now,WAITING.holds(visit.get(),now))
+    } else {safe};
     if positive {WAITING.seen(visit.get(),now);} else {WAITING.revoked();}
     // The native waiting room: the creator's hold of the control that hands a room by code
     // over. The pad's state and atomics only; the room worker decides what a hold means.
