@@ -2,6 +2,10 @@ use std::net::UdpSocket;
 use std::sync::Arc;
 
 use super::*;
+use super::private_transfer_fixture::{
+    PrivateRoom, PrivateVisit, deliver_prior_cohort, publish_for_cohort_fixture,
+};
+use super::recertification_fixture::{AdmittedVoter, CertificationReceipt, exchange_certification, sync_live_cohort};
 use crate::secure::{
     authority::{AuthorityRoster, Lease, LeaseAttempt, RosterTransition, Voter},
     member_control::{MemberControl, MemberSide, Roster},
@@ -1012,126 +1016,8 @@ fn staying_chair_relay_fixture(failure: Option<StayRelayFailure>) {
     assert!(a_pair.stage_relay_data(payload).is_none());
 }
 
-struct AdmittedVoter {
-    _socket: UdpSocket,
-    seat: super::super::SeatId,
-    host: Box<MemberControl>,
-    member: Box<MemberControl>,
-    voter: Voter,
-    certification: crate::secure::certification::CertificationMember,
-}
-
-fn publish_for_cohort_fixture(room: &mut SecureRendezvous, now: u64) {
-    let utc = (UTC + now) / 1_000;
-    room.clock.fixed = Some(now);
-    room.tick(utc, now, &mut entropy(50)).unwrap();
-    if room.automatic_reopen_due(now) {
-        let reopen = room.begin_reopen(utc, now, &mut entropy(51)).unwrap().unwrap();
-        assert!(room.finish_reopen(reopen.run(), utc, now, &mut entropy(52)).unwrap());
-    }
-    room.dht.0.fixture_ack(room.routes.main.into(), room.generation);
-    room.tick(utc, now, &mut entropy(53)).unwrap();
-    assert!(room.admission_dispatch_allowed(now));
-    assert!(!room.paused);
-    assert!(room.authority_lease.is_none());
-}
-
 fn admit_voter(room: &mut SecureRendezvous, now: u64, label: u8) -> AdmittedVoter {
-    let source = if cfg!(target_os = "linux") {
-        // Separate loopback sources exercise the room-wide burst without
-        // intentionally exhausting one source's admission credit.
-        let mut octets = Ipv4Addr::LOCALHOST.octets();
-        octets[3] = label;
-        Ipv4Addr::from(octets)
-    } else {
-        Ipv4Addr::LOCALHOST
-    };
-    let socket = UdpSocket::bind((source, 0)).unwrap();
-    socket.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
-    let std::net::SocketAddr::V4(peer) = socket.local_addr().unwrap() else { unreachable!() };
-    let route = room.bound();
-    let window = EpochWindow::at((UTC + now) / 1_000);
-    let mut guest = Guest::new(route, &room.current, now, &mut entropy(label + 64)).unwrap();
-    let mut wire = [0; 256];
-    for _ in 0..2 {
-        let sent = *guest.outbound(now).unwrap();
-        room.incoming(peer, &sent, window, now, &mut entropy(label)).unwrap();
-        let len = socket.recv(&mut wire).unwrap();
-        guest.receive(route, &wire[..len], &room.current, now, &mut entropy(label + 64)).unwrap();
-    }
-    let proof = *guest.outbound(now).unwrap();
-    guest.note_sent();
-    room.incoming(peer, &proof, window, now, &mut entropy(label)).unwrap();
-    for flight in 0..2 {
-        let len = socket.recv(&mut wire).unwrap_or_else(|error| {
-            panic!("guest fixture label {label}, time {now}, confirm flight {flight}: {error}")
-        });
-        guest.receive(route, &wire[..len], &room.current, now, &mut entropy(label + 64)).unwrap();
-    }
-    let mut admitted = guest.take_admitted().unwrap();
-    let attach = room.next_attachment().unwrap();
-    let challenge = [7; 16];
-    let fields = b"cohort fixture attach";
-    let proof = admitted.attach_proof(&challenge, fields).unwrap();
-    assert!(room.verify_attach(attach.seat, peer, now, &challenge, fields, &proof));
-    assert!(room.attached(attach.seat, now));
-    let member = admitted.take_member_control().unwrap();
-    let grant = member.grant();
-    let voter = Voter::new(grant.room, grant.member, &mut entropy(label + 96)).unwrap();
-    let host = room.take_seat_control(attach.seat, now).unwrap();
-    AdmittedVoter { _socket: socket, seat: attach.seat, host, member, voter, certification: Default::default() }
-}
-
-fn sync_live_cohort(
-    room: &SecureRendezvous, chair: &Voter, guests: &mut [&mut AdmittedVoter],
-) -> AuthorityRoster {
-    use crate::secure::member_control::RosterAddresses;
-    let mut keys = vec![chair.identity()];
-    keys.extend(guests.iter().map(|guest| guest.voter.identity()));
-    keys.sort_by_key(|key| key.member);
-    let generation = room.roster_generation().unwrap();
-    let room_id = room.host.as_ref().unwrap().room_id();
-    if guests.is_empty() {
-        return AuthorityRoster::new(room_id, generation.max(1), &keys).unwrap();
-    }
-    let mut members = [[0; 16]; 8];
-    let mut addresses = [Ipv4Addr::UNSPECIFIED; 8];
-    for (index, ((member, ip), key)) in members.iter_mut().zip(&mut addresses).zip(&keys).enumerate() {
-        *member = key.member;
-        *ip = fixture_addr(index as u8 + 1);
-    }
-    let roster = Roster::new(generation, chair.identity().member, members).unwrap();
-    let map = RosterAddresses { generation, addresses };
-    let mut wire = [0; 544];
-    for guest in guests {
-        let len = guest.host.seal_roster(roster, &mut wire).unwrap();
-        assert_eq!(guest.member.open_roster(&wire[..len]), Some(roster));
-        let len = guest.host.seal_addresses(map, &mut wire).unwrap();
-        assert_eq!(guest.member.open_addresses(&wire[..len]), Some(map));
-        if let Some(len) = guest.member.seal_voter_key(&guest.voter, &mut wire) {
-            assert!(guest.host.open_voter_key(&wire[..len]) == Some(guest.voter.identity()));
-        }
-    }
-    AuthorityRoster::new(room_id, generation, &keys).unwrap()
-}
-
-fn deliver_prior_cohort(guest: &mut AdmittedVoter, prior: &AuthorityRoster) {
-    use crate::secure::authority_control::{Message, PAYLOAD_MAX, PRIOR_COHORT};
-    let mut body = prior.scope().1.to_be_bytes().to_vec();
-    body.push(prior.voters().count() as u8);
-    for key in prior.voters() {
-        body.extend_from_slice(&key.member);
-        body.extend_from_slice(&key.verification_key);
-    }
-    let mut message = [0; PAYLOAD_MAX];
-    let len = Message::encode(PRIOR_COHORT, &body, &mut message).unwrap();
-    let mut wire = [0; 544];
-    let sealed = guest.host.seal_authority_message(&message[..len], &mut wire).unwrap();
-    let mut decoded = [0; PAYLOAD_MAX];
-    assert_eq!(guest.member.open_authority_message(&wire[..sealed], &mut decoded), Some(len));
-    let opened = Message::decode(&decoded[..len]).unwrap();
-    assert_eq!(opened.kind(), PRIOR_COHORT);
-    assert_eq!(opened.body(), &body);
+    super::recertification_fixture::admit_voter(room, (UTC + now, now), label)
 }
 
 fn certify_live_cohort(
@@ -1176,92 +1062,6 @@ fn certify_live_cohort(
     live
 }
 
-
-#[derive(Default)]
-struct CertificationReceipt {
-    frames: usize,
-    bytes: usize,
-    peak_frame: usize,
-}
-
-impl CertificationReceipt {
-    fn count(&mut self, frame: &[u8]) {
-        self.frames += 1;
-        self.bytes += frame.len();
-        self.peak_frame = self.peak_frame.max(frame.len());
-    }
-}
-
-fn exchange_certification(
-    room: &mut SecureRendezvous, chair: &mut Voter, guests: &mut [&mut AdmittedVoter],
-    mut leaving: Option<(&mut AdmittedVoter, super::super::certification::DepartureVote)>,
-    now: u64,
-) -> CertificationReceipt {
-    let mut receipt = CertificationReceipt::default();
-    let mut blocked = false;
-    for step in 0..12 {
-        if room.current_certification().is_some() {
-            assert!(blocked);
-            return receipt;
-        }
-        room.poll_certification(chair, now + step);
-        for (guest, mut departure) in guests.iter_mut().map(|g| (&mut **g, None))
-            .chain(leaving.iter_mut().map(|(g, d)| (&mut **g, Some(d))))
-        {
-            let mut wire = [0; 544];
-            let mut plain = [0; 504];
-            let mut scratch = [0; 504];
-            let mut accepted = 0;
-            let sent = room.send_certification(
-                &mut guest.host, departure.as_deref_mut(), now + step, &mut wire, &mut plain,
-                &mut scratch, |frame| {
-                    if !blocked {
-                        blocked = true;
-                        return false;
-                    }
-                    receipt.count(frame);
-                    accepted = frame.len();
-                    true
-                },
-            );
-            if sent {
-                // Planned authority and proactive certification share the
-                // channel but trying the other parser cannot spend sequence.
-                assert!(guest.member.open_authority_message(&wire[..accepted], &mut scratch).is_none());
-                assert!(guest.member.receive_certification(
-                    &mut guest.certification, &mut guest.voter, departure.is_some(), now + step,
-                    &wire[..accepted], &mut scratch,
-                ));
-                assert!(!guest.member.receive_certification(
-                    &mut guest.certification, &mut guest.voter, departure.is_some(), now + step,
-                    &wire[..accepted], &mut scratch,
-                ));
-            }
-            let sent = guest.member.send_certification(
-                &mut guest.certification, &mut wire, &mut plain, &mut scratch,
-                |frame| {
-                    receipt.count(frame);
-                    accepted = frame.len();
-                    true
-                },
-            );
-            if sent {
-                assert!(guest.host.open_authority_message(&wire[..accepted], &mut scratch).is_none());
-                // A late response from a non-quorum voter can arrive
-                // after the chair already installed the exact certificate.
-                // The required votes and installs are checked by convergence
-                // to the expected roster, while no response may replay.
-                room.receive_certification(
-                    &mut guest.host, departure.as_deref(), now + step, &wire[..accepted], &mut scratch,
-                );
-                assert!(!room.receive_certification(
-                    &mut guest.host, departure.as_deref(), now + step, &wire[..accepted], &mut scratch,
-                ));
-            }
-        }
-    }
-    panic!("cohort did not converge after all reliable controls were serviced")
-}
 
 #[test]
 fn cancelled_unarmed_proposal_is_not_a_restored_certificate() {
@@ -1491,120 +1291,7 @@ fn proactive_certification_survives_repeat_planned_transfer_through_real_admissi
     assert!(third.admission_dispatch_allowed(now));
 }
 
-struct PrivateRoom {
-    worker: Box<SecureRendezvous>,
-    voter: Voter,
-}
-
-impl PrivateRoom {
-    fn new(policy: super::super::TransferPolicy) -> Self {
-        let code = RoomCode::parse([b'1'; 8]).unwrap();
-        let mut worker = SecureRendezvous::new_host_with_policy(
-            dht(), (4, policy), code, None, UTC / 1_000, 0, &mut entropy(11),
-        ).unwrap();
-        worker.clock.fixed = Some(0);
-        let room = worker.certification_genesis_room().unwrap();
-        let mut voter = Voter::new(room, [2; 16], &mut entropy(2)).unwrap();
-        let genesis = AuthorityRoster::new(room, 1, &[voter.identity()]).unwrap();
-        assert!(worker.enable_certification(&mut voter, genesis));
-        Self { worker, voter }
-    }
-
-    const AFTER_LAST_ADMISSION: u64 = if cfg!(target_os = "linux") { 160 } else { 20_120 };
-
-    fn admit_and_certify(&mut self, now: u64, label: u8) -> [AdmittedVoter; 3] {
-        publish_for_cohort_fixture(&mut self.worker, now);
-        let spacing = if cfg!(target_os = "linux") { 20 } else { 10_000 };
-        let mut a = admit_voter(&mut self.worker, now + 100, label);
-        let mut b = admit_voter(&mut self.worker, now + 100 + spacing, label + 1);
-        let mut c = admit_voter(&mut self.worker, now + 100 + 2 * spacing, label + 2);
-        sync_live_cohort(&self.worker, &self.voter, &mut [&mut a, &mut b, &mut c]);
-        exchange_certification(&mut self.worker, &mut self.voter, &mut [&mut a, &mut b, &mut c], None, now + 101 + 2 * spacing);
-        assert_eq!(self.worker.current_certification().unwrap().voters().count(), 4);
-        [a, b, c]
-    }
-
-    fn freeze(&mut self, now: u64) -> Option<[u8; 16]> {
-        self.worker.clock.fixed = Some(now);
-        self.worker.freeze_private_transfer(&self.voter, now, &mut entropy(19))
-    }
-}
-
-struct PrivateVisit {
-    guest: AdmittedVoter,
-    snapshot: MigrationState,
-    live: AuthorityRoster,
-    next: AuthorityRoster,
-    manifest: super::super::planned_handover::Manifest,
-    prepared: super::super::planned_handover::Preparation,
-    installed: super::super::shadow_control::InstalledSurvivors,
-    ballot: super::super::authority::Ballot,
-}
-
 impl PrivateVisit {
-    fn prepare(source: &mut PrivateRoom, mut guest: AdmittedVoter, stay: bool, now: u64) -> Self {
-        use super::super::planned_handover::{Manifest, Preparation, PREPARE_MESSAGE_BYTES};
-        use super::super::reachability::{Collection, Reachability};
-        let live = if guest.member.migration_binding().is_some_and(|(roster, _)| {
-            source.worker.roster_generation() == Some(roster.generation())
-        }) {
-            source.worker.host.as_ref().unwrap().certification_roster(&source.voter).unwrap()
-        } else {
-            sync_live_cohort(&source.worker, &source.voter, &mut [&mut guest])
-        };
-        let prior = source.worker.certified_predecessor().unwrap().clone();
-        assert_eq!(prior.voters().count(), 4);
-        deliver_prior_cohort(&mut guest, &prior);
-        let nonce = source.freeze(now).unwrap();
-        let mut wire = [0; 544];
-        let len = source.worker.seal_planned_voter_roster(
-            &mut guest.host, &live, &source.voter, now, &mut wire,
-        ).unwrap();
-        assert_eq!(guest.member.open_voter_roster(&guest.voter, &wire[..len]).unwrap().fingerprint(), live.fingerprint());
-        let len = source.worker.seal_live_migration(&mut guest.host, UTC + now, now, &mut wire).unwrap();
-        assert!(guest.member.open_migration(&wire[..len]).is_none());
-        let snapshot = guest.member.open_migration_at(&wire[..len], now).unwrap();
-        assert!(snapshot.private_transfer());
-        assert!(guest.member.open_migration_at(&wire[..len], now + 1).is_none());
-        let (room, term, roster_generation) = snapshot.scope();
-        let survivors = live.voters().filter(|voter| stay || voter.member != source.voter.identity().member);
-        let next = AuthorityRoster::new(room, roster_generation + 1, &survivors.collect::<Vec<_>>()).unwrap();
-        let mut members = [[0; 16]; 8];
-        for (slot, member) in members.iter_mut().zip(live.members()) {
-            *slot = member;
-        }
-        let candidate = members.iter().position(|member| *member == guest.voter.identity().member).unwrap();
-        let roster = Roster::new(roster_generation, source.voter.identity().member, members).unwrap();
-        let graph = Reachability::new(&roster, [0; 8], 1 << candidate).unwrap();
-        let collection = Collection { room, term, roster_generation, nonce };
-        let cohorts = [&prior, &live, &next];
-        let manifest = source.worker.seal_frozen_manifest(collection, cohorts, &roster, graph, 0).unwrap();
-        let plan = manifest.plan(&live, &next).unwrap();
-        let prepared = Preparation::from_bytes(*source.worker.prepare_planned(&plan, &source.voter, now).unwrap().as_bytes());
-        let mut payload = [0; PREPARE_MESSAGE_BYTES];
-        assert_eq!(manifest.encode(&prepared, &mut payload), Some(payload.len()));
-        assert!(Manifest::verify(&payload, &snapshot, cohorts, &roster, 0).is_some());
-        let installed = source.worker.planned_survivors(&plan, &source.voter, now).unwrap();
-        let ballot = snapshot.vote_private_transfer(&guest.voter, &plan, &prepared, now).unwrap();
-        Self { guest, snapshot, live, next, manifest, prepared, installed, ballot }
-    }
-
-    fn report_installed(&mut self) {
-        let mut report = [0; 72];
-        let boundary = self.prepared.as_bytes()[32..64].try_into().unwrap();
-        let len = super::super::shadow_control::installed_report(boundary, boundary, &mut report).unwrap();
-        let mut frame = [0; 544];
-        let len = self.guest.member.seal_authority_message(&report[..len], &mut frame).unwrap();
-        assert!(self.guest.host.accept_installed_survivor(&frame[..len], &mut self.installed, &mut [0; 72]));
-        assert!(!self.guest.host.accept_installed_survivor(&frame[..len], &mut self.installed, &mut [0; 72]));
-    }
-
-    fn retire(&self, source: &mut PrivateRoom, now: u64) -> Option<Retirement> {
-        let plan = self.manifest.plan(&self.live, &self.next).unwrap();
-        source.worker.retire_private_transfer(&plan, &source.voter, now, &self.installed, None, &[self.ballot])
-            .map(|receipt| Retirement::from_bytes(*receipt.as_bytes()))
-    }
-
     fn take_over(&mut self, retired: &Retirement, now: u64) -> Box<SecureRendezvous> {
         let plan = self.manifest.plan(&self.live, &self.next).unwrap();
         let proof = (&self.prepared, retired);
@@ -1613,8 +1300,7 @@ impl PrivateVisit {
         let ready = self.snapshot.authorize_planned(
             next_lease, &self.guest.voter, &plan, proof, (now + 3, UTC + now + 3), &[],
         ).unwrap();
-        let mut target = SecureRendezvous::new_successor(dht(), ready, None, (now + 3, UTC + now + 3), &mut entropy(55)).unwrap().driver;
-        target.clock.fixed = Some(now + 3);
+        let mut target = super::private_transfer_fixture::open_successor(ready, now + 3);
         assert!(!target.admission_dispatch_allowed(now + 3));
         target
     }
@@ -1624,7 +1310,7 @@ impl PrivateVisit {
 fn private_transfer_declines_for_strict_policy_and_available_certified_majority() {
     use super::super::TransferPolicy::{PrivateVoluntary, Strict};
     for policy in [Strict, PrivateVoluntary] {
-        let mut source = PrivateRoom::new(policy);
+        let mut source = PrivateRoom::new(4, policy);
         let [mut guest, graceful, abrupt] = source.admit_and_certify(0, 3);
         let old = source.worker.current_certification().unwrap().clone();
         let now = PrivateRoom::AFTER_LAST_ADMISSION;
@@ -1641,7 +1327,7 @@ fn private_transfer_declines_for_strict_policy_and_available_certified_majority(
 #[test]
 fn private_transfer_repeats_a_to_b_to_c_to_rejoining_a_after_real_admissions() {
     use super::super::TransferPolicy::PrivateVoluntary;
-    let mut host = PrivateRoom::new(PrivateVoluntary);
+    let mut host = PrivateRoom::new(4, PrivateVoluntary);
     let original_chair = host.voter.identity().member;
     let mut retired_workers = Vec::new();
     for (stage, (now, label)) in [(0, 3), (610_000, 6), (1_220_000, 9)].into_iter().enumerate() {
@@ -1699,7 +1385,7 @@ fn private_transfer_faults_respect_the_retirement_fence_and_attempt_lifetime() {
     enum Fault { SceneBefore, EdgeBefore, SuspendBefore, LoseControl, LateReceipt, SceneAfter, EdgeAfter, SuspendAfter, Restart }
     for fault in [Fault::SceneBefore, Fault::EdgeBefore, Fault::SuspendBefore, Fault::LoseControl, Fault::LateReceipt,
         Fault::SceneAfter, Fault::EdgeAfter, Fault::SuspendAfter, Fault::Restart] {
-        let mut host = PrivateRoom::new(PrivateVoluntary);
+        let mut host = PrivateRoom::new(4, PrivateVoluntary);
         let [guest, first, second] = host.admit_and_certify(0, 3);
         let now = PrivateRoom::AFTER_LAST_ADMISSION;
         assert!(host.worker.release(first.seat) && host.worker.release(second.seat));
@@ -1775,7 +1461,7 @@ fn private_transfer_faults_respect_the_retirement_fence_and_attempt_lifetime() {
 #[test]
 fn private_staying_requires_both_votes_and_the_reproved_chair_route() {
     use super::super::{TransferPolicy::PrivateVoluntary, shadow_control::{SHADOW_FRAME_BYTES, ShadowPhase}};
-    let mut source = PrivateRoom::new(PrivateVoluntary);
+    let mut source = PrivateRoom::new(4, PrivateVoluntary);
     let [guest, lost_one, lost_two] = source.admit_and_certify(0, 3);
     assert!(source.worker.release(lost_one.seat) && source.worker.release(lost_two.seat));
     let now = PrivateRoom::AFTER_LAST_ADMISSION;
