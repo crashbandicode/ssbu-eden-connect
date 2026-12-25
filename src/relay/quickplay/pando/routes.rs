@@ -123,6 +123,9 @@ impl PandoRoutes {
         for slot in &self.peers { slot.store(0, Release); }
     }
 
+    /// Only a peer supplied by this visit's service may be admitted. The shared
+    /// StationURL parser cannot establish that provenance. The first-menu build
+    /// has no authenticated peer-list source and leaves these slots empty.
     /// Admit once into the first expired or unused slot. No current peer can be
     /// displaced. A simultaneous insert can win the slot. Never spin in the hook.
     pub fn admit_peer(&self, owner: u64, ip: Ipv4Addr, generation: u32) -> bool {
@@ -145,18 +148,22 @@ impl PandoRoutes {
         }).is_some()
     }
 
-    /// A datagram to or from `ip:port` belongs to this visit: a NAT address on any non-zero
-    /// port, or a peer admitted in the current generation.
+    // Called inside an owner-checked read. A replacement or a failed Secure
+    // handoff changes the revision, so both parsing and UDP lose old peers.
+    fn current_peer(&self, ip: Ipv4Addr) -> bool {
+        let revision = self.revision.load(Acquire);
+        if revision & 1 != 0 || revision >> 32 == 0 || self.secure.load(Acquire) == 0 { return false; }
+        let word = peer_word(ip, revision);
+        self.peers.iter().any(|slot| slot.load(Acquire) == word)
+            && self.revision.load(Acquire) == revision
+    }
+
+    /// A datagram belongs to a NAT address or a peer admitted in the current generation.
     pub fn admits_datagram(&self, owner: u64, ip: Ipv4Addr, port: u16) -> bool {
         if port == 0 || ip.is_unspecified() { return false; }
         self.read(owner, || {
-            let bits = ip.to_bits();
-            if self.nat.iter().any(|slot| slot.load(Acquire) == bits) { return Some(()); }
-            let revision = self.revision.load(Acquire);
-            if revision & 1 != 0 || revision >> 32 == 0 { return None; }
-            let word = peer_word(ip, revision);
-            (self.peers.iter().any(|slot| slot.load(Acquire) == word)
-                && self.revision.load(Acquire) == revision).then_some(())
+            (self.nat.iter().any(|slot| slot.load(Acquire) == ip.to_bits())
+                || self.current_peer(ip)).then_some(())
         }).is_some()
     }
 
@@ -166,25 +173,17 @@ impl PandoRoutes {
         self.admits_datagram(owner, *address.ip(), address.port()).then_some(address)
     }
 
-    /// The station literal hook: the auth, NAT and Secure addresses route; after the handoff,
-    /// any other unicast literal routes once admitted as a peer. Everything else is refused.
+    /// Parsing a literal can recognize a route, never grant one. In particular,
+    /// parsing the same address again after Secure proves nothing about its origin.
     pub fn convert(&self, owner: u64, literal: Ipv4Addr) -> Conversion {
         if literal.is_unspecified() { return Conversion::Refused; }
         let bits = literal.to_bits();
-        let known = self.read(owner, || {
-            let secure = self.station();
-            let route = self.auth.load(Acquire) == bits
+        self.read(owner, || {
+            (self.auth.load(Acquire) == bits
                 || self.nat.iter().any(|slot| slot.load(Acquire) == bits)
-                || secure.is_some_and(|s| s.ip == literal);
-            Some((route, secure))
-        });
-        match known {
-            Some((true, _)) => Conversion::Route(literal),
-            Some((false, Some(secure))) if self.admit_peer(owner, literal, secure.generation) => {
-                Conversion::Route(literal)
-            }
-            _ => Conversion::Refused,
-        }
+                || self.station().is_some_and(|s| s.ip == literal)
+                || self.current_peer(literal)).then_some(Conversion::Route(literal))
+        }).unwrap_or(Conversion::Refused)
     }
 
     /// Sample the revision before the owner. A later publish changes both, even
@@ -519,11 +518,15 @@ mod tests {
         for owner in [0, EDITING, OWNER + 1] { assert_eq!(routes.datagram(owner, at(NAT1, 10025)), None); }
         assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
         assert_eq!(routes.datagram(OWNER, at(SECURE, 4433)), None, "Secure is stream-only");
+        assert_eq!(routes.convert(OWNER, peer(1)), Conversion::Refused);
+        assert!(routes.admit_peer(OWNER, peer(1), 1));
         assert_eq!(routes.convert(OWNER, peer(1)), Conversion::Route(peer(1)));
         assert_eq!(routes.datagram(OWNER, at(peer(1), 7000)), Some(at(peer(1), 7000)));
         // A repeated handoff ends the peer's station; a revoked one routes no peer at all.
         assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(2));
         assert_eq!(routes.datagram(OWNER, at(peer(1), 7000)), None, "stale station");
+        assert_eq!(routes.convert(OWNER, peer(1)), Conversion::Refused);
+        assert!(routes.admit_peer(OWNER, peer(1), 2));
         assert_eq!(routes.convert(OWNER, peer(1)), Conversion::Route(peer(1)));
         assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::BROADCAST, 4433), None);
         assert_eq!(routes.datagram(OWNER, at(peer(1), 7000)), None, "revoked station");
@@ -531,6 +534,35 @@ mod tests {
         assert_eq!(routes.datagram(OWNER, at(NAT1, 10025)), Some(at(NAT1, 10025)), "NAT outlives a station");
         assert!(routes.clear(OWNER));
         assert_eq!(routes.datagram(OWNER, at(NAT1, 10025)), None, "withdrawn visit");
+    }
+
+    #[test]
+    fn reparsing_a_kept_literal_never_makes_it_a_network_destination() {
+        let routes = published();
+        let literal = Ipv4Addr::new(203, 0, 114, 42);
+        assert!(super::super::global_unicast(literal));
+        let target = SocketAddrV4::new(literal, 7000);
+        let check = |owner| {
+            assert_eq!(routes.convert(owner, literal), Conversion::Refused);
+            assert_eq!(routes.stream(owner, "203.0.114.42", 7000), None);
+            assert_eq!(routes.datagram(owner, target), None);
+        };
+        check(OWNER);
+        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
+        check(OWNER);
+        check(OWNER);
+        assert_eq!(routes.record_handoff(OWNER, literal, 4433), Some(2));
+        assert_eq!(routes.convert(OWNER, literal), Conversion::Route(literal));
+        assert!(routes.stream(OWNER, "203.0.114.42", 4433).is_some());
+        assert_eq!(routes.stream(OWNER, "203.0.114.42", 7000), None);
+        assert_eq!(routes.datagram(OWNER, target), None);
+        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(3));
+        check(OWNER);
+        assert!(routes.clear(OWNER));
+        assert!(routes.publish(OWNER + 1, AUTH, [NAT1, NAT2]));
+        assert_eq!(routes.record_handoff(OWNER + 1, SECURE, 4433), Some(1));
+        check(OWNER);
+        check(OWNER + 1);
     }
 
     #[test]
@@ -547,6 +579,8 @@ mod tests {
         assert!(!routes.admits_datagram(OWNER, peer(1), 7000), "convert admitted nothing");
         assert!(routes.record_secure(OWNER, SECURE, 4433, 2));
         assert_eq!(routes.convert(OWNER, SECURE), Conversion::Route(SECURE));
+        assert_eq!(routes.convert(OWNER, peer(1)), Conversion::Refused);
+        assert!(routes.admit_peer(OWNER, peer(1), 2));
         assert_eq!(routes.convert(OWNER, peer(1)), Conversion::Route(peer(1)));
         assert!(routes.admits_datagram(OWNER, peer(1), 7000));
         assert_eq!(routes.convert(OWNER, Ipv4Addr::BROADCAST), Conversion::Refused);

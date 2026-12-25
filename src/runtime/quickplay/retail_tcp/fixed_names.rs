@@ -227,8 +227,8 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
     let native = (ctx.registers[0].x() as u32 == 1)
         .then(|| Ipv4Addr::from((ctx.registers[8].x() as u32).to_ne_bytes()));
     if let Some(visit) = pando {
-        // A Pando visit routes only literals its table admits (auth, NAT, Secure, then
-        // peers of the current station); any other literal stops the parser.
+        // The table only recognizes admitted routes. Keeping another literal
+        // for native parsing below cannot enroll it as a peer.
         if let Some(ip) = native {
             if !matches!(account::pando_convert(visit, ip), Conversion::Route(_)) {
                 // P2 C17: the login's own StationURLs (the Secure station before its handoff
