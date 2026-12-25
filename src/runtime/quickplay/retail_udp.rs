@@ -207,8 +207,7 @@ impl State {
 // borrow this scratch under the existing descriptor reservation lock.
 pub(super) fn prepare_fixed(bound: BoundService) -> io::Result<()> {
     let mut state = STATE.lock().map_err(|_| io::ErrorKind::Other)?;
-    // A Pando visit's datagrams stay refused here until its own arm (C12): with_companion
-    // answers nothing for it.
+    // Pando's fixed datagrams route only through its own route table (send/recv_guest).
     if !matches!(bound.service, ServiceId::EdenNso | ServiceId::Pando) || state.fixed.is_some() || state.active.is_some() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
@@ -443,11 +442,16 @@ unsafe fn send_guest(
     };
     if owner.serial == 0 {
         let Some(bound) = state.fixed_owner(owner.visit) else { return refuse(107) };
-        return super::account::with_companion(bound, |v| {
-            let target = v.datagram(bound, to, false)?;
+        let send_to = |target: SocketAddrV4| {
             let dest = super::super::native(target);
-            Some(unsafe { send(fd, data, n, flags | DONTWAIT, &dest, len) })
-        }).unwrap_or_else(|| refuse(13));
+            unsafe { send(fd, data, n, flags | DONTWAIT, &dest, len) }
+        };
+        // Pando: only its lock-free route table answers; nothing is translated or looked up.
+        if bound.service == ServiceId::Pando {
+            return super::account::pando_datagram(bound, to).map_or_else(|| refuse(13), send_to);
+        }
+        return super::account::with_companion(bound, |v| v.datagram(bound, to, false).map(send_to))
+            .unwrap_or_else(|| refuse(13));
     }
     let Some(active) = state.active(owner.visit, scope) else {
         return refuse(107);
@@ -550,8 +554,12 @@ unsafe fn recv_guest(
     let Some(raw) = packet.get(..n as usize) else { return fail(11) };
     let (from, payload) = if let Some(bound) = fixed {
         if super::TEARDOWN.draining() { return fail(107); }
-        let Some(from) = super::account::with_companion(bound, |v| v.datagram(bound, source, true))
-            else { return fail(11) };
+        let from = if bound.service == ServiceId::Pando {
+            super::account::pando_datagram(bound, source)
+        } else {
+            super::account::with_companion(bound, |v| v.datagram(bound, source, true))
+        };
+        let Some(from) = from else { return fail(11) };
         (from, raw)
     } else {
         let Some((serial, from, payload)) = unpack(raw) else { return fail(11) };
@@ -889,6 +897,13 @@ unsafe extern "C" fn sdk_resolve(
             let Ok(name) = unsafe { CStr::from_ptr(node) }.to_str() else { return 8 };
             super::account::with_companion(bound, |visit| visit.resolve_role(bound, role, name))
         }
+        // Pando: the two qualified NAT literals only, from the visit's table; an unknown
+        // address (0) or any other name fails, and nothing is looked up.
+        ServiceScope::Private(bound) if bound.service == ServiceId::Pando => match origin {
+            Some(PRIMARY_NAT_NAME) => super::account::pando_nat(bound, 0),
+            Some(ALTERNATE_NAT_NAME) => super::account::pando_nat(bound, 1),
+            _ => return 8,
+        },
         _ => match origin {
             Some(PRIMARY_NAT_NAME) => Some(crate::relay::quickplay::GAME_SERVICE),
             Some(ALTERNATE_NAT_NAME) => Some(Ipv4Addr::new(10, 13, 255, 254)),

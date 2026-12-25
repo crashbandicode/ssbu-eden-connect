@@ -160,6 +160,12 @@ impl PandoRoutes {
         }).is_some()
     }
 
+    /// The fixed datagram path, both directions: the address itself while `admits_datagram`
+    /// holds (no translation, no name), else None. Auth and Secure are stream-only.
+    pub fn datagram(&self, owner: u64, address: SocketAddrV4) -> Option<SocketAddrV4> {
+        self.admits_datagram(owner, *address.ip(), address.port()).then_some(address)
+    }
+
     /// The station literal hook: the auth, NAT and Secure addresses route; after the handoff,
     /// any other unicast literal routes once admitted as a peer. Everything else is refused.
     pub fn convert(&self, owner: u64, literal: Ipv4Addr) -> Conversion {
@@ -453,6 +459,33 @@ mod tests {
         assert!(!routes.admits_datagram(OWNER, peer(1), 7000));
         assert!(routes.admit_peer(OWNER, peer(1), 6));
         assert!(routes.admits_datagram(OWNER, peer(1), 7000));
+    }
+
+    #[test]
+    fn a_datagram_reaches_only_this_visits_nat_or_current_peers_unchanged() {
+        let at = |ip, port| SocketAddrV4::new(ip, port);
+        let routes = PandoRoutes::new();
+        assert_eq!(routes.datagram(OWNER, at(NAT1, 10025)), None, "no visit");
+        assert!(routes.publish(OWNER, AUTH, [NAT1, Ipv4Addr::UNSPECIFIED]));
+        assert_eq!(routes.datagram(OWNER, at(NAT1, 10025)), Some(at(NAT1, 10025)));
+        for (ip, port) in [(NAT1, 0), (Ipv4Addr::UNSPECIFIED, 10025), (AUTH, 443), (peer(1), 7000)] {
+            assert_eq!(routes.datagram(OWNER, at(ip, port)), None, "{ip}:{port}");
+        }
+        for owner in [0, EDITING, OWNER + 1] { assert_eq!(routes.datagram(owner, at(NAT1, 10025)), None); }
+        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
+        assert_eq!(routes.datagram(OWNER, at(SECURE, 4433)), None, "Secure is stream-only");
+        assert_eq!(routes.convert(OWNER, peer(1)), Conversion::Route(peer(1)));
+        assert_eq!(routes.datagram(OWNER, at(peer(1), 7000)), Some(at(peer(1), 7000)));
+        // A repeated handoff ends the peer's station; a revoked one routes no peer at all.
+        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(2));
+        assert_eq!(routes.datagram(OWNER, at(peer(1), 7000)), None, "stale station");
+        assert_eq!(routes.convert(OWNER, peer(1)), Conversion::Route(peer(1)));
+        assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::BROADCAST, 4433), None);
+        assert_eq!(routes.datagram(OWNER, at(peer(1), 7000)), None, "revoked station");
+        assert_eq!(routes.convert(OWNER, peer(2)), Conversion::Refused);
+        assert_eq!(routes.datagram(OWNER, at(NAT1, 10025)), Some(at(NAT1, 10025)), "NAT outlives a station");
+        assert!(routes.clear(OWNER));
+        assert_eq!(routes.datagram(OWNER, at(NAT1, 10025)), None, "withdrawn visit");
     }
 
     #[test]

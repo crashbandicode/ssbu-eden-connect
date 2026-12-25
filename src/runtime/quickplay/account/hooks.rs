@@ -524,6 +524,20 @@ pub(in crate::runtime::quickplay) fn pando_convert(
     PROVIDER.routes.convert(bound.key(), literal)
 }
 
+/// Fixed UDP send/recv: a NAT address or a peer of the current station, unchanged. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_datagram(
+    bound: crate::relay::quickplay::service::BoundService, address: std::net::SocketAddrV4,
+) -> Option<std::net::SocketAddrV4> {
+    PROVIDER.routes.datagram(bound.key(), address)
+}
+
+/// Pia's NAT name lookup: NAT address `index` (0 primary, 1 secondary); unknown is None. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_nat(
+    bound: crate::relay::quickplay::service::BoundService, index: usize,
+) -> Option<std::net::Ipv4Addr> {
+    PROVIDER.routes.nat(bound.key(), index)
+}
+
 /// curl numeric parser on the visit's own WebSocket: the auth name or the current Secure
 /// literal on its recorded port, with its station. Lock-free.
 pub(in crate::runtime::quickplay) fn pando_stream(

@@ -155,7 +155,7 @@ pub(in crate::runtime) fn inventory(
 pub(in crate::runtime) fn drained(old: BoundService) -> bool {
     inventory(old).is_some_and(|i| i.sends_sealed && i.sockets == 0 && i.tls == 0 && i.clients == 0)
         && super::retail_tcp::transport_workers_drained(old)
-        && (old.service != ServiceId::EdenNso
+        && (!matches!(old.service, ServiceId::EdenNso | ServiceId::Pando)
             || super::retail_tcp::fixed_drained(old) && super::retail_udp::fixed_drained(old))
 }
 
