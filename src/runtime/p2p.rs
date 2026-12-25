@@ -154,10 +154,12 @@ impl Gate {
     pub(super) fn pair_or_relay(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
         let queue = match self {
             Self::Members(_, Some(inbox), _) => return inbox.offer(from, datagram),
+            Self::Open | Self::Rendezvous | Self::Standby(_) => return false,
+            // Every other datagram costs this one prefix compare, before any member lookup.
+            _ if !crate::p2p::participant::envelope(datagram) => return false,
             Self::Hub { members, relay, .. } => relay.as_ref().filter(|_| members.passes(from)),
             Self::Retiring { members, relay, .. } => relay.as_ref().filter(|_| members.passes(from)),
             Self::Members(_, None, _) => None,
-            Self::Open | Self::Rendezvous | Self::Standby(_) => return false,
         };
         let Some(kept) = crate::p2p::participant::gate(from, datagram, queue) else { return false };
         if !kept { PASSED_OVER.fetch_add(1, Relaxed); }
