@@ -277,6 +277,7 @@ impl Snapshot {
 }
 
 pub(crate) mod envelope;
+pub(crate) mod live;
 
 #[cfg(test)]
 mod tests;
