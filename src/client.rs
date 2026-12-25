@@ -96,6 +96,10 @@ pub trait Links {
     /// When the room's creator told this guest that it hands the room over, on the
     /// worker's clock.
     fn began(&self) -> Option<u64> { None }
+    /// Remained on this connection after verified retirement.
+    fn kept(&self) -> bool { false }
+    /// Local installation failed before a new server took ownership.
+    fn keep_room(&mut self) -> bool { false }
     /// For this guest's status line. Some(false) while its room's creator hands the room
     /// over; Some(true) for a moment once this guest follows the room's new host.
     fn handing(&mut self) -> Option<bool> { None }

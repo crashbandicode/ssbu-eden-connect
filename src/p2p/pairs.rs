@@ -208,8 +208,8 @@ pub(crate) enum Handover {
     Running,
     /// A member that stays has the room. The creator's part is over.
     Done,
-    /// The creator retired and nobody took the room in time. The room ends as a room
-    /// whose creator left.
+    /// The creator retired without confirmation in time. This alone does not
+    /// establish whether the successor installed the room.
     Failed,
     /// Given up before the creator retired: the room goes on under its creator.
     Cancelled,
@@ -246,6 +246,10 @@ pub(crate) struct Prepared {
     /// the signed receipt.
     pub(crate) reference: [u8; 32],
 }
+
+/// One advisory on the old room control channel, like the leave notice
+/// but never a leave, vote or receipt. No transfer data goes on the wire.
+const STAYED: &[u8] = b"K";
 
 /// The creator's side of a hand-over. On the heap: none of it is on the worker's frame.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -285,6 +289,8 @@ struct Transfer {
     /// The joint or private certificate was issued. A member can now have taken the room.
     certified: bool,
     attached: bool,
+    /// Display hint only, from the candidate on its existing room connection.
+    stayed: bool,
     failed: bool,
 }
 
@@ -512,6 +518,14 @@ impl Hub {
         // During a hand-over, the member's votes and the note of the member that took the
         // room. Each is its sender's own; none of them alone moves anything.
         let Some(transfer) = self.transfer.as_deref_mut() else { return false };
+        // This connection can have only one retirement. The advisory changes
+        // no authority or timer, and can never override a sealed completion.
+        let candidate = transfer.prepared.as_ref().is_some_and(|p| p.candidate == *member);
+        if frame == STAYED {
+            if !candidate || transfer.retirement.is_none() || transfer.attached { return false; }
+            transfer.stayed = true;
+            return true;
+        }
         let mut plain = vec![0; MESSAGE_MAX];
         // The typed collector first: an Installed report spends the control's receive
         // sequence only there, and any other frame is left whole for the handler below.
@@ -547,7 +561,6 @@ impl Hub {
             // Only the candidate named by this certified Prepare can report success.
             // A late report changes no authority and cannot reopen admission.
             Some(SUCCESSOR_ATTACHED) => {
-                let candidate = transfer.prepared.as_ref().is_some_and(|p| p.candidate == *member);
                 let stays = candidate && transfer.certified && match transfer.private.as_deref() {
                     Some(private) => private.next.voters().any(|voter| voter.member == *member),
                     None => transfer.change.as_ref().is_some_and(|change| change.next().voters().any(|voter| voter.member == *member)),
@@ -824,7 +837,7 @@ impl Hub {
         let private = private.map(|(_, private)| private);
         let mut transfer = Box::new(Transfer {
             chair, term: grant.coordinator_generation, since: now, manifest, nonce, roster, joint, joint_voted: false, private, prepared: None, reports: 0, retirement: None,
-            change: None, voted: false, certified: false, attached: false, failed: false,
+            change: None, voted: false, certified: false, attached: false, stayed: false, failed: false,
         });
         // For a joint change or a private transfer, the certified electorate (EDAE 8) first:
         // a member that has none of it can vote the change the roster below asks for, and
@@ -961,6 +974,15 @@ impl Hub {
             return if private.certified { "taker" } else if transfer.prepared.is_none() { "prepare" } else if reported && !private.approved() { "ballots" } else { "installed" };
         }
         if transfer.joint.is_some() { "certify" } else if transfer.certified { "taker" } else if transfer.change.is_some() { "change" } else if transfer.prepared.is_some() { "installed" } else { "prepare" }
+    }
+
+    /// Before the change certificate there can be no taker. Afterwards only
+    /// the candidate knows whether its installation failed. Silence, including
+    /// loss of its completion report, is not evidence of that failure.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn terminal(&self) -> bool {
+        self.transfer.as_deref().is_some_and(|t| t.failed && t.retirement.is_some()
+            && !t.attached && (!t.certified || t.stayed))
     }
 
     /// Where a hand-over that failed or was cancelled stood, for the log: before the
@@ -1611,11 +1633,15 @@ struct Succession {
     asking: Option<(Box<Candidacy>, u64)>,
     /// This guest's lease of the room: it is the one that takes it.
     lease: Option<Lease>,
+    /// Sealed on the old term, released to followers only after local install.
+    invitations: Vec<(Id, Transport, Box<[u8]>)>,
     /// The member that took the room with this guest's vote, and its certificate.
     host: Option<(Id, Box<[u8]>)>,
     /// This guest's part is over: it took the room, follows the member that did, or
     /// could do neither.
     settled: bool,
+    /// A terminal loss on the old connection. No more authority work in this visit.
+    kept: bool,
     /// When the creator told this guest the cohort. A hand-over has twenty seconds from here.
     since: u64,
     /// The first member that asked for the room once the creator was out, this guest
@@ -1687,6 +1713,9 @@ impl Pairs {
     /// The creator hands the room over and this guest's part in that is not over.
     pub(crate) fn pending(&self) -> bool { self.succession.as_ref().is_some_and(|succession| !succession.settled) }
 
+    /// This guest stayed in its original room after verified retirement.
+    pub(crate) fn kept(&self) -> bool { self.succession.as_deref().is_some_and(|s| s.kept) }
+
     /// When the creator told this guest that it hands the room over.
     pub(crate) fn began(&self) -> Option<u64> { self.succession.as_ref().map(|succession| succession.since) }
 
@@ -1713,6 +1742,8 @@ impl Pairs {
     /// other guests go on as if this guest had what the frame gave it, and nothing sent
     /// again would change that.
     pub(crate) fn control(&mut self, frame: &[u8], own: Ipv4Addr, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Result<(), &'static str> {
+        // A retired creator cannot issue another electorate, roster or introduction.
+        if self.kept() { return Ok(()); }
         // A guest that leaves reads the host's certification exchange and nothing else.
         if self.leaving {
             if !self.answered { self.background_certification(frame, now); }
@@ -1816,7 +1847,7 @@ impl Pairs {
     pub(crate) fn leave(&mut self) -> bool {
         self.leaving = true;
         self.outbox.clear();
-        self.elector.is_some()
+        self.elector.is_some() && !self.kept()
     }
 
     /// A guest that leaves: its answer is sealed and the host's queue took all of it.
@@ -2033,6 +2064,12 @@ impl Pairs {
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline(never)]
     pub(crate) fn succeed(&mut self, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        // Service runs before moved/lapsed on the worker. Do not cast a
+        // final vote on the first pass after the original attempt expired.
+        if self.succession.as_deref().is_some_and(|s| s.kept || now.saturating_sub(s.since) > HAND_OVER_MS) {
+            self.mail.clear();
+            return;
+        }
         self.recertify(now);
         self.elect(now, entropy, send);
         self.post(send);
@@ -2051,7 +2088,8 @@ impl Pairs {
         let (elector, succession, state) = (held.as_mut()?, succession.as_mut()?, state.as_ref()?);
         // Installed on the replacement transport can trail the certificate on the
         // old one. Keep the result until every leg confirms or the attempt lapses.
-        if succession.settled || succession.stage.as_deref().is_some_and(|stage| !stage.confirmed()) { return None; }
+        if succession.settled || now.saturating_sub(succession.since) > HAND_OVER_MS
+            || succession.stage.as_deref().is_some_and(|stage| !stage.confirmed()) { return None; }
         if let Some(lease) = succession.lease.take() {
             (succession.settled, succession.lost) = (true, Some("restore"));
             // Only the manifest's candidate, after the creator's verified retirement.
@@ -2118,6 +2156,14 @@ impl Pairs {
     /// the members that follow. Whether the host's queue took it; once.
     pub(crate) fn report(&mut self, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
         let Some(succession) = self.succession.as_mut().filter(|succession| succession.report) else { return false };
+        // A follower that verifies the lease gives up its old connection.
+        // Only an installed server may invite it to do so. As for Link::say,
+        // offer the same sealed bytes via the old hub on a direct send error.
+        for (member, path, frame) in succession.invitations.drain(..) {
+            if !matches!(path, Transport::Direct(to) if send(Path::Direct(to), &frame)) {
+                send(Path::Hub(&member), &frame);
+            }
+        }
         let sealed = succession.attached.as_deref().and_then(|note| self.control.seal_authority_message(note, &mut self.frame[..]));
         let Some(n) = sealed else { return false };
         // A sealed frame is used up: one the queue does not take is not offered again.
@@ -2243,26 +2289,46 @@ impl Pairs {
         Some(self.frame[..n].into())
     }
 
-    /// Once, when twenty seconds after the creator began this guest neither has the room
-    /// nor follows the member that has: why, for the log. The guest's visit ends on it, as
-    /// in a room whose creator left. `state`: the room's last state never came. `change`:
-    /// the creator was never taken out of the cohort. `split`: more than one member asked
-    /// for the room in the one term. `votes`: one asked and got no majority. `route`:
-    /// nobody asked, for want of a proved route to every other member. At once, when the
-    /// adapter did not let this guest do what the votes gave it: `restore` the room, or
-    /// `follow` the member that took it.
+    /// A local failure after verified Retire cannot give the creator its authority
+    /// back. Keep the live room connection and finish only the drained data links.
+    /// Never use this to roll back an already installed successor or a new control.
+    #[inline(never)]
+    pub(crate) fn keep_room(&mut self) -> bool {
+        let Some(s) = self.succession.as_deref_mut().filter(|s| s.retired && !s.owed) else { return false };
+        if s.kept { return true; }
+        s.kept = true;
+        s.settled = true;
+        s.report = false;
+        s.invitations.clear();
+        s.attached = None;
+        self.outbox.clear();
+        self.mail.clear();
+        if s.plan.as_deref().is_some_and(|plan| plan.candidate == self.control.grant().member) {
+            self.outbox.push_back(STAYED.into());
+        }
+        if let Some(stage) = s.stage.as_deref_mut() {
+            stage.keep_data(&mut self.links);
+            self.watch();
+        }
+        true
+    }
+
+    /// Once, why the attempt ended here. Only a verified retirement can leave
+    /// this guest in a kept room. A pre-retirement timeout cancels normally.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn lapsed(&mut self, now: u64) -> Option<&'static str> {
         let succession = self.succession.as_mut()?;
-        if let Some(lost) = succession.lost.take() { return Some(lost); }
+        if let Some(lost) = succession.lost.take() {
+            self.keep_room();
+            return Some(lost);
+        }
         if succession.settled || now.saturating_sub(succession.since) <= HAND_OVER_MS { return None; }
         if !succession.retired {
             // The creator never retired: it cancelled, and this guest stays its member.
             self.end_attempt();
             return None;
         }
-        succession.settled = true;
-        Some(if !self.snapshot {
+        let reason = if !self.snapshot {
             "state"
         } else if succession.installed.is_none() {
             "change"
@@ -2272,7 +2338,9 @@ impl Pairs {
             "votes"
         } else {
             "route"
-        })
+        };
+        self.keep_room();
+        Some(reason)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2343,7 +2411,14 @@ impl Pairs {
             // A vote that does not verify gives no lease: asked again on the next pass.
             let Some((lease, n)) = asking.close(elector, now, &mut message) else { return };
             succession.lease = Some(lease);
-            for link in links.iter_mut().filter(|link| elector.votes_with(&link.member)) { link.say(&message[..n], &mut frame[..], send); }
+            for link in links.iter_mut().filter(|link| elector.votes_with(&link.member)) {
+                if succession.stage.is_none() {
+                    link.say(&message[..n], &mut frame[..], send);
+                } else if let Some((path, len)) = link.session.seal_authority(&message[..n], &mut frame[..]) {
+                    // One per follower, while the old pair identity is still valid.
+                    succession.invitations.push((link.member, path, frame[..len].into()));
+                }
+            }
         }
     }
 
@@ -5149,6 +5224,7 @@ mod tests {
         let at = room.run(&mut driver, |room| room.now > began + HAND_OVER_MS);
         assert_eq!(at, Some(Handover::Failed));
         assert!(driver.cancels.is_empty() && driver.retired);
+        assert!(!room.hub.terminal(), "a lost report alone cannot prove failure");
         room.hub.abandon();
         assert_eq!(room.step(&mut driver, &[]), Some(Handover::Failed));
         assert!(driver.cancels.is_empty());
@@ -5565,6 +5641,110 @@ mod tests {
         let deadline = began + HAND_OVER_MS;
         assert_eq!(retiring(Some(Handover::Running), began, deadline - 100, deadline, false, true), Ok(()));
         assert_eq!(retiring(Some(Handover::Running), began, deadline, deadline + 100, false, true), Err("timeout"));
+    }
+
+    #[test]
+    fn a_retired_room_with_no_change_keeps_its_data_paths_without_another_election() {
+        let (mut room, kept) = Room::staged(3, true, None);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        room.run(&mut driver, |room| room.succession(0).retired);
+        assert!(driver.retired);
+        let route = Route::read(&room.packet(0, 1, b"waiting")).unwrap().0;
+        assert!(room.members[0].pairs.holds(route));
+        // Withhold the change certificate. No creator may be restored and
+        // none of these members can take the room on a later pass.
+        room.now += HAND_OVER_MS + 1;
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Failed));
+        assert!(room.hub.terminal(), "the change was never certified");
+        assert_eq!(room.announce(), Announced::default());
+        for member in &mut room.members {
+            let pairs = &mut member.pairs;
+            assert_eq!(pairs.lapsed(room.now), Some("change"));
+            assert!(pairs.kept() && !pairs.pending());
+            assert_eq!(pairs.lapsed(room.now + 1), None);
+            assert!(pairs.succession(room.now + 1, 0).is_none());
+            assert!(pairs.staging().is_none());
+            pairs.succeed(room.now + 2, &mut |_| panic!("new election"), &mut |_, _| panic!("late vote"));
+        }
+        assert!(!room.members[0].pairs.holds(route));
+        assert_eq!(kept.lock().unwrap().installed, 6);
+        assert!(kept.lock().unwrap().cancelled.is_empty());
+        for (a, b) in [(0, 1), (1, 0), (2, 1), (1, 2), (0, 2), (2, 0)] {
+            let packet = room.packet(a, b, b"still playing");
+            assert!(room.send(a, &packet));
+            assert_eq!(room.members[b].got.last(), Some(&packet));
+        }
+        assert!(driver.cancels.is_empty());
+    }
+
+    #[test]
+    fn a_failed_local_install_never_reports_or_retries_and_does_not_freeze_the_data_queue() {
+        let (mut room, kept) = Room::staged(2, true, None);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        room.run(&mut driver, |room| (0..2).any(|i| room.succession(i).lease.is_some()));
+        let first = (0..2).find(|&i| room.succession(i).lease.is_some()).unwrap();
+        // The follower cannot abandon its old room on a lease alone.
+        room.step(&mut driver, &[]);
+        assert!(room.succession(1 - first).host.is_none());
+        assert_eq!(room.succession(first).invitations.len(), 1);
+        let route = Route::read(&room.packet(first, 1 - first, b"waiting")).unwrap().0;
+        let pairs = &mut room.members[first].pairs;
+        assert!(matches!(pairs.succession(room.now, 1_000_000), Some(Role::Host { .. })));
+        // The Switch caller fails in Attempt::taken, before it owns the server.
+        assert!(pairs.keep_room() && pairs.kept());
+        assert!(pairs.succession.as_ref().unwrap().invitations.is_empty());
+        assert!(!pairs.report(&mut |_, _| panic!("false completion")));
+        assert!(!pairs.holds(route));
+        assert!(pairs.succession(room.now + 1, 0).is_none());
+        assert_eq!(kept.lock().unwrap().installed, 1);
+        room.now += HAND_OVER_MS + 1;
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Failed));
+        assert!(!room.hub.terminal());
+        assert!(!room.hub.heard(&room.members[1 - first].id, STAYED));
+        assert!(!room.hub.terminal());
+        room.turn(first);
+        assert!(room.hub.terminal());
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Failed));
+        assert!(driver.retired && driver.cancels.is_empty());
+    }
+
+    #[test]
+    fn a_late_lease_cannot_move_a_member_on_the_worker_pass_that_notices_expiry() {
+        let mut room = Room::planned(1);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        room.run(&mut driver, |room| room.succession(0).lease.is_some());
+        let now = room.succession(0).since + HAND_OVER_MS + 1;
+        let pairs = &mut room.members[0].pairs;
+        pairs.succeed(now, &mut |_| panic!("late election"), &mut |_, _| panic!("late vote"));
+        assert!(pairs.succession(now, 1_000_000).is_none());
+        assert!(pairs.succession.as_ref().unwrap().lease.is_some());
+        assert_eq!(pairs.lapsed(now), Some("votes"));
+        assert!(pairs.kept() && !pairs.pending());
+    }
+
+    #[test]
+    fn a_late_sealed_completion_corrects_only_the_old_display() {
+        let mut room = Room::planned(1);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        let member = room.members[0].id;
+        assert!(!room.hub.heard(&member, STAYED));
+        room.run(&mut driver, |room| room.succession(0).lease.is_some());
+        let pairs = &mut room.members[0].pairs;
+        assert!(matches!(pairs.succession(room.now, 1_000_000), Some(Role::Host { .. })));
+        let mut sent = Vec::new();
+        assert!(pairs.report(&mut |path, frame| { sent.push(wire_of(path, frame)); true }));
+        room.now += HAND_OVER_MS + 1;
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Failed));
+        assert!(!room.hub.terminal());
+        room.deliver(0, sent);
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Done));
+        assert!(!room.hub.heard(&member, STAYED));
+        assert!(!room.hub.terminal() && driver.retired && driver.cancels.is_empty());
+        assert!(!room.hand_over(&mut driver));
     }
 
     #[test]

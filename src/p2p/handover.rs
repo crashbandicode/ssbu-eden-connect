@@ -101,6 +101,10 @@ pub enum Notice {
     Hosting,
     /// A member that follows the one that took it. Passing; its usual line follows.
     NewHost,
+    /// The creator that stayed in its native room, and every member that stays with it,
+    /// after a hand-over that nobody took: the room keeps its members and their links and
+    /// admits nobody new. Stays until the room ends.
+    Kept,
 }
 
 impl Notice {
@@ -112,6 +116,8 @@ impl Notice {
             Self::NotReady => "Not ready to hand over · try again in a moment",
             Self::Hosting => "You host this room now",
             Self::NewHost => "Room has a new host",
+            // restriction: HANDOVER-KEPT
+            Self::Kept => "This room can't take new players anymore. Create a new room to keep playing together.",
         }
     }
 
@@ -139,6 +145,19 @@ impl Showing {
     pub fn at(&mut self, now: u64) -> Option<Notice> {
         if self.0.is_some_and(|(_, until)| now >= until) { self.0 = None; }
         self.0.map(|(notice, _)| notice)
+    }
+}
+
+/// What the creator's line shows once its hand-over is `at`. `leaving`: the creator's own
+/// exit from its native room waits on it, so its room ends with it. A creator that stayed
+/// keeps the room for the members it has when nobody took it.
+pub(crate) fn creator_notice(at: Handover, leaving: bool) -> Notice {
+    match at {
+        Handover::Running => Notice::Running,
+        Handover::Done => Notice::Done,
+        Handover::Failed if leaving => Notice::Failed,
+        Handover::Failed => Notice::Kept,
+        Handover::Cancelled => Notice::NotReady,
     }
 }
 
@@ -293,14 +312,14 @@ mod tests {
 
     #[test]
     fn every_text_of_a_hand_over_is_short_names_nobody_and_the_passing_ones_give_way() {
-        let all = [Notice::Running, Notice::Done, Notice::Failed, Notice::NotReady, Notice::Hosting, Notice::NewHost];
+        let all = [Notice::Running, Notice::Done, Notice::Failed, Notice::NotReady, Notice::Hosting, Notice::NewHost, Notice::Kept];
         for notice in all {
             // The status line holds 95 bytes.
             assert!(notice.text().len() < 96, "{notice:?}");
             assert!(!notice.text().bytes().any(|byte| byte.is_ascii_digit()), "{notice:?}");
             assert_eq!(notice.fixed(), notice.text());
         }
-        assert_eq!(all.map(Notice::passing), [false, false, false, true, true, true]);
+        assert_eq!(all.map(Notice::passing), [false, false, false, true, true, true, false]);
         assert_eq!(host_line(Occupancy { members: 3, capacity: 4 }), "Room · 3/4");
         let mut showing = Showing::default();
         assert_eq!(showing.at(0), None);
@@ -310,6 +329,32 @@ mod tests {
         assert_eq!(showing.at(u64::MAX - 1), Some(Notice::Running));
         showing.set(Notice::Done, 6_000);
         assert_eq!(showing.at(6_000), Some(Notice::Done));
+    }
+
+    #[test]
+    fn a_creator_that_stayed_keeps_its_room_after_a_hand_over_nobody_took_and_a_leaving_one_ends_it() {
+        use Handover::{Cancelled, Done, Failed, Running};
+        // The operator's final wording, whole, on the creator's line.
+        assert_eq!(Notice::Kept.text(), "This room can't take new players anymore. Create a new room to keep playing together.");
+        // Stayed in its native room: the room is kept, and the text stays (not passing).
+        assert_eq!(creator_notice(Failed, false), Notice::Kept);
+        let mut showing = Showing::default();
+        showing.set(creator_notice(Failed, false), 1_000);
+        assert_eq!(showing.at(u64::MAX - 1), Some(Notice::Kept));
+        // Admission stays stopped: the hand-over is not "none", so no new hold or hand-over
+        // and no permit (`may_admit` needs no hand-over on record); a later exit of the
+        // creator is a plain leave and the room ends, as a room whose host left.
+        assert_eq!(exit(true, true, false, Some(Failed), 1_000, 90_000), Exit::Leave(""));
+        assert_eq!(exit(false, true, false, Some(Failed), 1_000, 90_000), Exit::Stay);
+        // A creator whose leaving waited on it: truly closed, as before.
+        assert_eq!(creator_notice(Failed, true), Notice::Failed);
+        assert_eq!(exit(true, true, true, Some(Failed), 1_000, 5_000), Exit::Leave("failed"));
+        assert!(!retires(Some(Failed)));
+        assert_eq!(retiring(Some(Failed), 1_000, 5_000, 5_010, false, true), Err("failed"));
+        // The other states keep their texts.
+        for leaving in [false, true] {
+            assert_eq!([Running, Done, Cancelled].map(|at| creator_notice(at, leaving)), [Notice::Running, Notice::Done, Notice::NotReady]);
+        }
     }
 
     #[test]

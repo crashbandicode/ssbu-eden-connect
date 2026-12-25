@@ -400,16 +400,27 @@ impl Stage {
         self.retired
     }
 
-    /// Only after authorize_staged / follow_staged have checked the old term. From
-    /// here on a failure ends the visit, never rolls back into a retired room.
-    pub(crate) fn commit(&mut self, links: &mut [Link]) -> bool {
+    /// Only after authorize_staged / follow_staged have checked the old term.
+    pub(crate) fn commit(&mut self, links: &mut Vec<Link>) -> bool {
         if !self.retired || self.committed || !self.confirmed() { return false; }
-        let mut all = true;
-        for pair in &self.pairs {
-            all &= session(links, &pair.member).is_some_and(|live| self.keep.install(live));
-        }
-        self.committed = all;
-        all
+        if self.pairs.iter().any(|pair| !pair.began || !links.iter().any(|link| link.member == pair.member)) { return false; }
+        let before = links.len();
+        self.keep_data(links);
+        links.len() == before
+    }
+
+    /// No controller will be installed here. The signed Retire already required
+    /// every survivor's Installed over the complete drain. Finish that data boundary
+    /// even if a final shadow confirmation was lost. This never activates a leg.
+    /// A pair the adapter cannot keep uses the normal no-link room route. Never
+    /// leave a dead drain at the head of the game's one outbound queue.
+    pub(crate) fn keep_data(&mut self, links: &mut Vec<Link>) {
+        if self.committed { return; }
+        links.retain_mut(|link| {
+            if !self.pairs.iter().any(|pair| pair.member == link.member && pair.began) { return true; }
+            self.retired && self.keep.install(&mut link.session)
+        });
+        self.committed = true;
     }
 
     /// The attempt was cancelled before retirement: every pair that began stays in its old

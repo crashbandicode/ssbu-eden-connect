@@ -295,6 +295,8 @@ impl crate::client::Links for GuestLinks {
     }
 
     fn began(&self) -> Option<u64> { self.pairs.began() }
+    fn kept(&self) -> bool { self.pairs.kept() }
+    fn keep_room(&mut self) -> bool { self.pairs.keep_room() }
 
     fn staging(&self) -> Option<Vec<SocketAddrV4>> { self.pairs.staging() }
 
@@ -1038,14 +1040,15 @@ impl Attempt {
     pub(super) fn status(&mut self, room: crate::model::Occupancy) -> room_status::Status {
         match self.showing.at(now_ms()) {
             Some(notice) => room_status::Status::Handover(Some(notice), room, true),
-            None if self.hub.restored() => room_status::Status::Handover(None, room, true),
+            None if self.frozen() => room_status::Status::Handover(None, room, true),
             None => room_status::Status::ByCode(self.on_screen(), room, true),
         }
     }
 
     /// One pass of the creator's hand-over, after the room server's turn. None while there
     /// is none. `Done`: a member that stays has the room and this creator's part is over.
-    /// `Failed`: nobody took it; the room ends as a room whose creator left.
+    /// `Failed`: no timely report. Show the kept text only on positive failure.
+    /// A creator whose exit waited on the hand-over ends the room.
     #[inline(never)]
     pub(super) fn transfer(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) -> Option<Handover> {
         let last = self.leaving?;
@@ -1061,7 +1064,11 @@ impl Attempt {
             self.hub.abandon();
         }
         let at = self.hub.transfer(now, &mut Leaving { room: &mut **room, utc_ms }, send)?;
-        if at != last {
+        // A missing report alone leaves just the occupancy line. A candidate
+        // may still tell this connection that it stayed after our clock ran out.
+        let unknown = at == Handover::Failed && !self.exit && !self.hub.terminal();
+        let learned = at == Handover::Failed && !unknown && self.showing.at(now).is_none();
+        if at != last || learned {
             // A cancelled transfer gives the room back to its creator. Admission stays paused
             // until a fresh positive waiting visit grants the permit again (`may_admit`); a
             // leaving that waited on it ends as one whose hand-over did not happen.
@@ -1074,9 +1081,14 @@ impl Attempt {
                 if private { self.paused = room.pause_admission(now); }
             }
             let state = match at { Handover::Running => "running", Handover::Done => "done", Handover::Failed => "failed", Handover::Cancelled => "cancelled" };
-            self.showing.set(match at { Handover::Running => Notice::Running, Handover::Done => Notice::Done, Handover::Failed => Notice::Failed, Handover::Cancelled => Notice::NotReady }, now);
+            // Nobody took the room of a creator that stayed: it keeps its members and their
+            // links and admits nobody (`may_admit` holds no permit while `leaving` is set).
+            let notice = (!unknown).then(|| crate::p2p::handover::creator_notice(at, self.exit));
+            if let Some(notice) = notice { self.showing.set(notice, now); } else { self.showing = Showing::default(); }
+            let state = if unknown { "unconfirmed" } else { state };
             let stood = self.hub.stalled().map_or_else(String::new, |stood| format!(" at={stood}"));
             event(&format!("p2p handover state={state}{stood} ms={}", now.saturating_sub(self.accepted)));
+            if notice == Some(Notice::Kept) { event("p2p handover room_kept=1 role=creator admission=0"); }
         }
         Some(at)
     }
@@ -1555,6 +1567,7 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
 
     fn attached(&mut self, seat: u64) -> bool {
         // A member that stayed is in the adapter's roster already.
+        if self.leaving.is_some() { return false; }
         if self.hub.keeps(seat).is_some() {
             return self.hub.accepting_returns(now_ms())
                 && SeatId::from_raw(seat).zip(self.room.as_mut()).is_some_and(|(seat, room)| room.seat_live(seat, now_ms()))
@@ -1571,7 +1584,7 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
     }
 
     fn returned(&mut self, seat: u64, address: &SocketAddrV4, frame: &[u8]) -> bool {
-        self.hub.accepting_returns(now_ms()) && self.held.iter().flatten().any(|(held, peer)| held.get() == seat && peer == address) && self.hub.returning(seat, frame)
+        self.leaving.is_none() && self.hub.accepting_returns(now_ms()) && self.held.iter().flatten().any(|(held, peer)| held.get() == seat && peer == address) && self.hub.returning(seat, frame)
     }
 
     fn greeting(&mut self, seat: u64) -> Option<[Box<[u8]>; 2]> {
