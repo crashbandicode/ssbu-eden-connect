@@ -1329,7 +1329,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                 editor::release_native();
                                 match c {
                                     Session::OfficialEntry { .. }=>unreachable!(),
-                                    Session::AccountVisit {file} => editor.trial.start(false, *file),
+                                    Session::AccountVisit {file} => if https_probe::pando_page() { https_probe::pando_account().start() } else { editor.trial.start(false, *file) },
                                     Session::Private(p)=>{
                                         if p.room.region().is_some(){event("official relay admitted");}
                                         else if let Some(to)=p.room.server(){remember(|last|last.private_join=Some(to));event("private relay joined");}
@@ -1391,7 +1391,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if failure.is_none() && matches!(state,State::Joined(_)) {
                 if let Some(fixed) = room_status::store(match c {
                     Session::OfficialEntry { .. }=>unreachable!(),
-                    Session::AccountVisit { .. } => Status::Account(editor.trial.message()),
+                    Session::AccountVisit { .. } => Status::Account(if https_probe::pando_page() { https_probe::pando_account().message() } else { editor.trial.message() }),
                     Session::Private(p)=>if let Some(connection)=p.room.region() {
                         Status::Regional(connection.server_name(),connection.members())
                     } else { match p.room.server(){

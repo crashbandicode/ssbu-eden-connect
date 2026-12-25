@@ -5,6 +5,8 @@ pub(in crate::runtime) mod sdk;
 mod trial;
 mod regional;
 pub(super) use trial::Trial;
+mod pando_account;
+pub(super) use pando_account::{account as pando_account, page as pando_page, set_page as set_pando_page};
 static BUSY: AtomicBool=AtomicBool::new(false);
 
 fn current() -> Option<Visit> {

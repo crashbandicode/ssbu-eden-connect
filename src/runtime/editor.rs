@@ -404,6 +404,7 @@ impl Editor {
         super::quickplay::save_view::seed();
         super::quickplay::pando::service(super::dashboard::tick());
         self.trial.service(scratch);
+        super::https_probe::pando_account().service();
         if let Some(generation) = self.preparing_region { self.open_quickplay(generation, false); }
         if let Some(online) = &mut self.online {
             match online.service(scratch) {
@@ -622,11 +623,14 @@ impl Editor {
                 SUBMITTED.store(visit,Ordering::Release);
             }
             n if n==Action::AccountForm as u8 => {
+                // Account again on the open page switches it between OpenSmash and Pando.
+                let pando = self.editing_account && !super::https_probe::pando_page();
+                super::https_probe::set_pando_page(pando);
                 self.official=None; self.code=None;
                 erase(&mut self.password);
                 self.editing_account=true;
                 self.initialize_account();
-                self.account_note = self.trial.account_status();
+                self.account_note = if pando { super::https_probe::pando_account().account_status() } else { self.trial.account_status() };
                 self.publish(self.account_note);
             }
             n if self.editing_account && n==Action::SignIn as u8 => {
@@ -635,7 +639,7 @@ impl Editor {
                 SUBMITTED.store(visit,Ordering::Release);
             }
             n if n==Action::SignOut as u8 && self.editing_account => {
-                self.account_note = self.trial.sign_out();
+                self.account_note = if super::https_probe::pando_page() { super::https_probe::pando_account().sign_out() } else { self.trial.sign_out() };
                 erase(&mut self.account.password);
                 self.publish(self.account_note);
             }

@@ -201,7 +201,7 @@ fn account_requests_carry_only_the_bearer_to_the_sessions_origin() {
 
 #[test]
 fn account_answers_sign_out_only_on_400_or_401() {
-    assert_eq!(me_answer(&reply(200, r#"{"account":{"pid":77,"username":"fixture","verified":true}}"#)), Answer::Ok(()));
+    assert_eq!(me_answer(&reply(200, r#"{"account":{"pid":77,"username":"fixture","verified":true}}"#)), Answer::Ok(77));
     // The account number is inside `account`, never a top-level one.
     assert_eq!(me_answer(&reply(200, r#"{"pid":77}"#)), Answer::Failed);
     assert_eq!(me_answer(&reply(200, r#"{"account":{"id":5}}"#)), Answer::Failed);

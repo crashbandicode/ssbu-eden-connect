@@ -167,12 +167,13 @@ fn answer<T>(response: &io::Result<super::Response>, parse: impl FnOnce(&[u8]) -
     }
 }
 
-/// The answer to `/api/me`: a JSON object with a nonzero account number (`account.pid`).
-pub(crate) fn me_answer(response: &io::Result<super::Response>) -> Answer<()> {
+/// The answer to `/api/me`: the nonzero account number `account.pid`, the account id the
+/// native login carries (never logged).
+pub(crate) fn me_answer(response: &io::Result<super::Response>) -> Answer<u64> {
     answer(response, |body| {
         let account = super::json::field(body, "account")?.ok_or_else(invalid)?;
         let pid = super::json::field(account.as_bytes(), "pid")?.ok_or_else(invalid)?;
-        match pid.parse::<u64>() { Ok(n) if n != 0 => Ok(()), _ => Err(invalid()) }
+        match pid.parse::<u64>() { Ok(n) if n != 0 => Ok(n), _ => Err(invalid()) }
     })
 }
 
