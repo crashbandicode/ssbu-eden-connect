@@ -9,7 +9,7 @@
 //! Nothing owns this table yet: until a visit publishes, the owner stays 0 and every reader
 //! answers None.
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering::{AcqRel, Acquire, Release}};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Release}};
 
 use super::StationClass;
 use crate::relay::quickplay::eden_nso::Conversion;
@@ -17,12 +17,16 @@ use crate::relay::quickplay::eden_nso::Conversion;
 /// The auth host's port; the table stores only its address.
 pub const AUTH_PORT: u16 = 443;
 
-/// Most peer literals one visit admits. A full table refuses; it never evicts.
+/// Most peer literals one live station generation admits. A full table refuses; it never evicts.
 pub const MAX_PEERS: usize = 16;
 
-/// A peer slot: its address and the generation it was admitted in. 0 is a free slot.
-const fn peer_word(ip: Ipv4Addr, generation: u16) -> u64 {
-    ((ip.to_bits() as u64) << 32) | generation as u64
+// No BoundService key has all bits set. Neither this marker nor zero is a live owner.
+const EDITING: u64 = u64::MAX;
+
+// The low half of the revision is unique across stations AND visits. Keep it even
+// in empty generations so a delayed insert cannot match a later visit's first station.
+const fn peer_word(ip: Ipv4Addr, revision: u64) -> u64 {
+    ((ip.to_bits() as u64) << 32) | (revision as u32 as u64)
 }
 
 /// The Secure station the auth stream handed over, within one station generation.
@@ -30,33 +34,7 @@ const fn peer_word(ip: Ipv4Addr, generation: u16) -> u64 {
 pub struct Secure {
     pub ip: Ipv4Addr,
     pub port: u16,
-    /// The low 16 bits of the station generation it was recorded in.
-    pub generation: u16,
-}
-
-impl Secure {
-    const fn word(self) -> u64 {
-        ((self.ip.to_bits() as u64) << 32) | ((self.port as u64) << 16) | self.generation as u64
-    }
-
-    const fn from_word(word: u64) -> Option<Self> {
-        if word == 0 { return None; }
-        Some(Self { ip: Ipv4Addr::from_bits((word >> 32) as u32), port: (word >> 16) as u16, generation: word as u16 })
-    }
-}
-
-const fn class_code(class: StationClass) -> u8 {
-    match class { StationClass::Public => 1, StationClass::Private => 2, StationClass::Loopback => 3, StationClass::Unusable => 4 }
-}
-
-const fn class_of_code(code: u8) -> Option<StationClass> {
-    match code {
-        1 => Some(StationClass::Public),
-        2 => Some(StationClass::Private),
-        3 => Some(StationClass::Loopback),
-        4 => Some(StationClass::Unusable),
-        _ => None,
-    }
+    pub generation: u32,
 }
 
 /// One visit's routes. `owner` is the visit's `BoundService` key; 0 means no visit.
@@ -65,7 +43,8 @@ pub struct PandoRoutes {
     auth: AtomicU32,
     nat: [AtomicU32; 2],
     secure: AtomicU64,
-    class: AtomicU8,
+    // Full station generation above a non-repeating sequence. Odd during a write.
+    revision: AtomicU64,
     peers: [AtomicU64; MAX_PEERS],
 }
 
@@ -76,13 +55,13 @@ impl PandoRoutes {
             auth: AtomicU32::new(0),
             nat: [AtomicU32::new(0), AtomicU32::new(0)],
             secure: AtomicU64::new(0),
-            class: AtomicU8::new(0),
+            revision: AtomicU64::new(0),
             peers: [const { AtomicU64::new(0) }; MAX_PEERS],
         }
     }
 
     /// The visit `owner` holds the table now.
-    pub fn owner_is(&self, owner: u64) -> bool { owner != 0 && self.owner.load(Acquire) == owner }
+    pub fn owner_is(&self, owner: u64) -> bool { owner != 0 && owner != EDITING && self.owner.load(Acquire) == owner }
 
     /// `read` runs between two loads of the owner; a change in between, or no owner, gives None.
     fn read<T>(&self, owner: u64, read: impl FnOnce() -> Option<T>) -> Option<T> {
@@ -91,23 +70,29 @@ impl PandoRoutes {
         self.owner_is(owner).then_some(value).flatten()
     }
 
-    /// Editor thread, at visit entry: the fields first, the owner last. False, and nothing
-    /// changes, for owner 0, an unspecified auth address, or while another visit holds the table.
-    /// A NAT address of 0 stays unknown, and readers refuse it.
+    /// Only a vacant table can be published. Take a new revision even for an empty
+    /// station. An earlier hook paused before its CAS can no longer win it. If it
+    /// already won, fail closed until it finishes, without waiting on the game.
     pub fn publish(&self, owner: u64, auth: Ipv4Addr, nat: [Ipv4Addr; 2]) -> bool {
-        if owner == 0 || auth.is_unspecified() || self.owner.load(Acquire) != 0 { return false; }
+        if owner == 0 || owner == EDITING || auth.is_unspecified()
+            || self.owner.compare_exchange(0, EDITING, AcqRel, Acquire).is_err() { return false; }
+        let Some(next) = self.begin_station(self.revision.load(Acquire), 0) else {
+            self.owner.store(0, Release);
+            return false;
+        };
         self.zero_fields();
         self.auth.store(auth.to_bits(), Release);
         for (slot, address) in self.nat.iter().zip(nat) { slot.store(address.to_bits(), Release); }
+        self.revision.store(next, Release);
         self.owner.store(owner, Release);
         true
     }
 
-    /// At withdraw: the owner goes to 0 first, so every reader refuses from then on; then the
-    /// rest is zeroed. False, and nothing changes, unless `owner` holds the table.
+    /// Withdraw the owner first. Keep publishers out until the last field is clear.
     pub fn clear(&self, owner: u64) -> bool {
-        if owner == 0 || self.owner.compare_exchange(owner, 0, AcqRel, Acquire).is_err() { return false; }
+        if owner == 0 || owner == EDITING || self.owner.compare_exchange(owner, EDITING, AcqRel, Acquire).is_err() { return false; }
         self.zero_fields();
+        self.owner.store(0, Release);
         true
     }
 
@@ -115,29 +100,29 @@ impl PandoRoutes {
         self.auth.store(0, Release);
         for slot in &self.nat { slot.store(0, Release); }
         self.secure.store(0, Release);
-        self.class.store(0, Release);
         for slot in &self.peers { slot.store(0, Release); }
     }
 
-    /// The `station_ip` hook, after the handoff: admits a peer literal of the current
-    /// generation into the first free slot. False when `owner` does not hold the table, before
-    /// the Secure station is known, for another generation, a non-unicast address, or when the
-    /// table is full.
+    /// Admit once into the first expired or unused slot. No current peer can be
+    /// displaced. A simultaneous insert can win the slot. Never spin in the hook.
     pub fn admit_peer(&self, owner: u64, ip: Ipv4Addr, generation: u32) -> bool {
-        if StationClass::of(ip) == StationClass::Unusable { return false; }
-        let Some(secure) = self.secure(owner) else { return false };
-        if secure.generation != generation as u16 { return false; }
-        let word = peer_word(ip, secure.generation);
-        if self.peers.iter().any(|slot| slot.load(Acquire) == word) { return true; }
-        let Some(slot) = self.peers.iter().find(|slot| slot.compare_exchange(0, word, AcqRel, Acquire).is_ok()) else {
-            return false;
-        };
-        if self.secure(owner).is_none_or(|now| now.generation != secure.generation) {
-            // Cleared, replaced or moved to a new generation meanwhile: take the slot back.
-            let _ = slot.compare_exchange(word, 0, AcqRel, Acquire);
-            return false;
-        }
-        true
+        if StationClass::of(ip) == StationClass::Unusable || generation == 0 { return false; }
+        self.read(owner, || {
+            let revision = self.revision.load(Acquire);
+            if revision & 1 != 0 || (revision >> 32) as u32 != generation { return None; }
+            let word = peer_word(ip, revision);
+            let (slot, seen) = self.peers.iter().find_map(|slot| {
+                let seen = slot.load(Acquire);
+                (seen == word || seen as u32 != revision as u32).then_some((slot, seen))
+            })?;
+            if seen != word {
+                // Check after loading the slot. Even if we are suspended here,
+                // a newer insert changes the expected word and cannot be erased.
+                if self.revision.load(Acquire) != revision || !self.owner_is(owner) { return None; }
+                if slot.compare_exchange(seen, word, AcqRel, Acquire).is_err_and(|other| other != word) { return None; }
+            }
+            (self.revision.load(Acquire) == revision).then_some(())
+        }).is_some()
     }
 
     /// A datagram to or from `ip:port` belongs to this visit: a NAT address on any non-zero
@@ -147,9 +132,11 @@ impl PandoRoutes {
         self.read(owner, || {
             let bits = ip.to_bits();
             if self.nat.iter().any(|slot| slot.load(Acquire) == bits) { return Some(()); }
-            let secure = Secure::from_word(self.secure.load(Acquire))?;
-            let word = peer_word(ip, secure.generation);
-            self.peers.iter().any(|slot| slot.load(Acquire) == word).then_some(())
+            let revision = self.revision.load(Acquire);
+            if revision & 1 != 0 || revision >> 32 == 0 { return None; }
+            let word = peer_word(ip, revision);
+            (self.peers.iter().any(|slot| slot.load(Acquire) == word)
+                && self.revision.load(Acquire) == revision).then_some(())
         }).is_some()
     }
 
@@ -159,7 +146,7 @@ impl PandoRoutes {
         if literal.is_unspecified() { return Conversion::Refused; }
         let bits = literal.to_bits();
         let known = self.read(owner, || {
-            let secure = Secure::from_word(self.secure.load(Acquire));
+            let secure = self.station();
             let route = self.auth.load(Acquire) == bits
                 || self.nat.iter().any(|slot| slot.load(Acquire) == bits)
                 || secure.is_some_and(|s| s.ip == literal);
@@ -167,31 +154,45 @@ impl PandoRoutes {
         });
         match known {
             Some((true, _)) => Conversion::Route(literal),
-            Some((false, Some(secure))) if self.admit_peer(owner, literal, u32::from(secure.generation)) => {
+            Some((false, Some(secure))) if self.admit_peer(owner, literal, secure.generation) => {
                 Conversion::Route(literal)
             }
             _ => Conversion::Refused,
         }
     }
 
-    /// The `secure_station` hook: records the Secure station once per generation, with its
-    /// class. False when `owner` does not hold the table, for a port of 0 or a non-unicast
-    /// address, or when this generation already recorded one.
+    /// Sample the revision before the owner. A later publish changes both, even
+    /// when the next owner uses exactly the same address and station generation.
     pub fn record_secure(&self, owner: u64, ip: Ipv4Addr, port: u16, generation: u32) -> bool {
-        let class = StationClass::of(ip);
-        if port == 0 || class == StationClass::Unusable || !self.owner_is(owner) { return false; }
-        let secure = Secure { ip, port, generation: generation as u16 };
-        let word = secure.word();
-        let current = self.secure.load(Acquire);
-        if Secure::from_word(current).is_some_and(|old| old.generation == secure.generation) { return false; }
-        if self.secure.compare_exchange(current, word, AcqRel, Acquire).is_err() { return false; }
-        self.class.store(class_code(class), Release);
-        if !self.owner_is(owner) {
-            // Cleared or replaced meanwhile: take back what this call wrote.
-            let _ = self.secure.compare_exchange(word, 0, AcqRel, Acquire);
-            return false;
-        }
-        true
+        let old = self.revision.load(Acquire);
+        if port == 0 || StationClass::of(ip) == StationClass::Unusable
+            || generation <= (old >> 32) as u32 || !self.owner_is(owner) { return false; }
+        let Some(next) = self.begin_station(old, generation) else { return false };
+        self.finish_station(owner, next, ip, port)
+    }
+
+    // No retries and no wrap. Only a successful writer touches the endpoint.
+    fn begin_station(&self, old: u64, generation: u32) -> Option<u64> {
+        if old & 1 != 0 { return None; }
+        let sequence = (old as u32).checked_add(2)?;
+        let next = (u64::from(generation) << 32) | u64::from(sequence);
+        self.revision.compare_exchange(old, next - 1, AcqRel, Acquire).ok().map(|_| next)
+    }
+
+    fn finish_station(&self, owner: u64, next: u64, ip: Ipv4Addr, port: u16) -> bool {
+        let endpoint = (u64::from(ip.to_bits()) << 32) | u64::from(port);
+        self.secure.store(endpoint, Release);
+        self.revision.store(next, Release);
+        self.owner_is(owner)
+    }
+
+    fn station(&self) -> Option<Secure> {
+        let revision = self.revision.load(Acquire);
+        let generation = (revision >> 32) as u32;
+        if revision & 1 != 0 || generation == 0 { return None; }
+        let word = self.secure.load(Acquire);
+        if word == 0 || self.revision.load(Acquire) != revision { return None; }
+        Some(Secure { ip: Ipv4Addr::from_bits((word >> 32) as u32), port: word as u16, generation })
     }
 
     /// The auth host's address (port `AUTH_PORT`).
@@ -207,12 +208,12 @@ impl PandoRoutes {
 
     /// The Secure station of the current generation, once the auth stream handed it over.
     pub fn secure(&self, owner: u64) -> Option<Secure> {
-        self.read(owner, || Secure::from_word(self.secure.load(Acquire)))
+        self.read(owner, || self.station())
     }
 
     /// The class of the recorded Secure station, for the visit's one class log line.
     pub fn class(&self, owner: u64) -> Option<StationClass> {
-        self.read(owner, || class_of_code(self.class.load(Acquire)))
+        self.secure(owner).map(|station| StationClass::of(station.ip))
     }
 
     fn address(slot: &AtomicU32) -> Option<Ipv4Addr> {
@@ -295,7 +296,7 @@ mod tests {
     #[test]
     fn secure_records_once_per_generation() {
         let routes = published();
-        assert!(routes.record_secure(OWNER, SECURE, 4433, 0x1_0005));
+        assert!(routes.record_secure(OWNER, SECURE, 4433, 5));
         let first = Secure { ip: SECURE, port: 4433, generation: 5 };
         assert_eq!(routes.secure(OWNER), Some(first));
         assert_eq!(routes.class(OWNER), Some(StationClass::Public));
@@ -403,5 +404,93 @@ mod tests {
         assert!(routes.record_secure(OWNER + 1, SECURE, 4433, 1));
         assert!(!routes.admits_datagram(OWNER + 1, peer(1), 7000));
         for i in 1..=MAX_PEERS as u8 { assert!(routes.admit_peer(OWNER + 1, peer(i), 1), "{i}: a free slot"); }
+    }
+
+    #[test]
+    fn a_read_straddling_withdraw_and_republish_returns_nothing() {
+        let routes = published();
+        let value = routes.read(OWNER, || {
+            assert!(routes.clear(OWNER));
+            assert!(routes.publish(OWNER + 1, NAT1, [NAT1, NAT2]));
+            PandoRoutes::address(&routes.auth)
+        });
+        assert_eq!(value, None);
+        assert_eq!(routes.auth(OWNER + 1), Some(NAT1));
+    }
+
+    #[test]
+    fn old_station_writer_cannot_publish_into_a_new_visit() {
+        let routes = published();
+        // The hook saw this revision and owner, then stopped just before its CAS.
+        let old = routes.revision.load(Acquire);
+        assert!(routes.owner_is(OWNER));
+        assert!(routes.clear(OWNER));
+        assert!(routes.publish(OWNER + 1, AUTH, [NAT1, NAT2]));
+        assert_eq!(routes.begin_station(old, 7), None);
+        assert_eq!(routes.secure(OWNER + 1), None);
+        assert_eq!(routes.class(OWNER + 1), None);
+        assert_eq!(routes.convert(OWNER + 1, peer(1)), Conversion::Refused);
+    }
+
+    #[test]
+    fn withdraw_during_station_publication_never_exposes_a_partial_route() {
+        let routes = published();
+        assert!(routes.record_secure(OWNER, SECURE, 4433, 1));
+        assert!(routes.admit_peer(OWNER, peer(1), 1));
+        // Stop the second hook after its CAS. No station or peers until it finishes.
+        let next = routes.begin_station(routes.revision.load(Acquire), 2).unwrap();
+        assert_eq!(routes.secure(OWNER), None);
+        assert_eq!(routes.class(OWNER), None);
+        assert!(!routes.admits_datagram(OWNER, peer(1), 7000));
+        assert!(routes.clear(OWNER));
+        assert!(!routes.publish(OWNER + 1, AUTH, [NAT1, NAT2]));
+        assert!(!routes.finish_station(OWNER, next, peer(2), 4433));
+        assert!(routes.publish(OWNER + 1, AUTH, [NAT1, NAT2]));
+        assert_eq!(routes.secure(OWNER + 1), None);
+        assert_eq!(routes.class(OWNER + 1), None);
+    }
+
+    #[test]
+    fn late_and_truncated_generations_cannot_restore_a_peer() {
+        let routes = published();
+        assert!(!routes.record_secure(OWNER, SECURE, 4433, 0));
+        assert!(routes.record_secure(OWNER, SECURE, 4433, 5));
+        assert!(routes.admit_peer(OWNER, peer(1), 5));
+        assert!(!routes.admit_peer(OWNER, peer(2), 0x1_0005));
+        assert!(routes.record_secure(OWNER, SECURE, 4433, 0x1_0005));
+        assert!(!routes.admits_datagram(OWNER, peer(1), 7000));
+        assert!(!routes.record_secure(OWNER, peer(3), 4433, 5));
+        assert_eq!(routes.secure(OWNER).unwrap().generation, 0x1_0005);
+        assert!(!routes.admit_peer(OWNER, peer(1), 5));
+    }
+
+    #[test]
+    fn a_delayed_peer_insert_never_crosses_visits() {
+        let routes = published();
+        assert!(routes.record_secure(OWNER, SECURE, 4433, 1));
+        let old = routes.revision.load(Acquire);
+        // Resume a CAS on a still-empty slot after a new visit got the same station.
+        assert!(routes.clear(OWNER));
+        assert!(routes.publish(OWNER + 1, AUTH, [NAT1, NAT2]));
+        assert!(routes.record_secure(OWNER + 1, SECURE, 4433, 1));
+        assert_eq!(routes.peers[0].compare_exchange(0, peer_word(peer(1), old), AcqRel, Acquire), Ok(0));
+        assert!(!routes.admits_datagram(OWNER + 1, peer(1), 7000));
+        assert!(routes.admit_peer(OWNER + 1, peer(2), 1));
+        assert!(routes.admits_datagram(OWNER + 1, peer(2), 7000));
+        assert!(!routes.admits_datagram(OWNER + 1, peer(1), 7000));
+    }
+
+    #[test]
+    fn a_new_generation_has_all_sixteen_slots_again() {
+        let routes = published();
+        for generation in 1..=3 {
+            assert!(routes.record_secure(OWNER, SECURE, 4433, generation));
+            for i in 1..=MAX_PEERS as u8 {
+                assert!(!routes.admits_datagram(OWNER, peer(i), 7000));
+                assert!(routes.admit_peer(OWNER, peer(i), generation));
+            }
+            assert!(!routes.admit_peer(OWNER, peer(17), generation));
+            for i in 1..=MAX_PEERS as u8 { assert!(routes.admits_datagram(OWNER, peer(i), 7000)); }
+        }
     }
 }
