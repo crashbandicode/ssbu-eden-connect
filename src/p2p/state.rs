@@ -25,8 +25,8 @@ const STATE_NAMES: [&str; 7] = ["idle", "deriving", "dht", "waiting", "punching"
 const ROLE_NAMES: [&str; 3] = ["none", "host", "guest"];
 /// Why an attempt ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum End { None, CodeExpired, NoRoom, NoDirectPath, DhtUnreachable, Socket, Memory, Cancelled, Stopped, Unverified, Full, UpdateNeeded }
-const END_NAMES: [&str; 12] = ["none", "code_expired", "no_room", "no_direct_path", "dht_unreachable", "socket", "memory", "cancelled", "stopped", "unverified", "room_full", "update_needed"];
+pub enum End { None, CodeExpired, NoRoom, NoDirectPath, DhtUnreachable, Socket, Memory, Cancelled, Stopped, Unverified, Full, UpdateNeeded, LanOnline }
+const END_NAMES: [&str; 13] = ["none", "code_expired", "no_room", "no_direct_path", "dht_unreachable", "socket", "memory", "cancelled", "stopped", "unverified", "room_full", "update_needed", "lan_online"];
 
 impl End {
     /// The worker's failure token; `room_status` turns it into the text on screen.
@@ -43,6 +43,7 @@ impl End {
             Self::Unverified => "p2p_unverified",
             Self::Full => "p2p_room_full",
             Self::UpdateNeeded => "p2p_update_needed",
+            Self::LanOnline => "p2p_lan_online",
         }
     }
 }
@@ -703,12 +704,12 @@ mod tests {
 
     #[test]
     fn every_failure_has_its_own_token_and_no_token_says_refused() {
-        let ends = [End::CodeExpired, End::NoRoom, End::NoDirectPath, End::DhtUnreachable, End::Socket, End::Memory, End::Cancelled, End::Stopped, End::Unverified, End::Full, End::UpdateNeeded];
+        let ends = [End::CodeExpired, End::NoRoom, End::NoDirectPath, End::DhtUnreachable, End::Socket, End::Memory, End::Cancelled, End::Stopped, End::Unverified, End::Full, End::UpdateNeeded, End::LanOnline];
         for (at, end) in ends.iter().enumerate() {
             assert!(!end.token().contains("refus"));
             assert!(ends[..at].iter().all(|other| other.token() != end.token()));
         }
-        assert_eq!((STATE_NAMES.len(), END_NAMES.len()), (State::Failed as usize + 1, End::UpdateNeeded as usize + 1));
+        assert_eq!((STATE_NAMES.len(), END_NAMES.len()), (State::Failed as usize + 1, End::LanOnline as usize + 1));
         assert!(END_NAMES.iter().all(|name| !name.contains("refus")));
         assert_eq!((NAME, SCHEMA_ID, VERSION), (&b"ssc.p2p"[..], 19, 3));
     }
@@ -737,6 +738,10 @@ mod tests {
         assert_eq!(unverified, "Could not connect. Check code, version and network.");
         assert!(unverified.len() < 96);
         assert_eq!(shown(End::DhtUnreachable.token()), "Could not reach the DHT");
+        // Ruling 772: Eden keeps its LAN Online transport for the whole Eden session.
+        let lan_online = shown(End::LanOnline.token());
+        assert_eq!(lan_online, "LAN Online is on. Turn it off in Eden's settings and restart Eden to use a room code.");
+        assert!(lan_online.len() < 96);
         assert_eq!(shown("version_mismatch"), "Room version mismatch");
     }
 }

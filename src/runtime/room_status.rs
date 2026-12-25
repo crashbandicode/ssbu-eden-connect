@@ -100,6 +100,8 @@ fn text(value: Status) -> String {
             // A record under the code and no answer from a host: a wrong code, or a right one between networks that pass nothing.
             "p2p_unverified" => "Could not connect. Check code, version and network.",
             "p2p_dht_unreachable" => "Could not reach the DHT",
+            // Rulings 761/772: only on the exact signature in p2p::lan_online.
+            "p2p_lan_online" => "LAN Online is on. Turn it off in Eden's settings and restart Eden to use a room code.",
             // restriction: ROOM-ADMISSION
             "p2p_room_full" => "Room full",
             // restriction: CODE-ROOM-VERSION

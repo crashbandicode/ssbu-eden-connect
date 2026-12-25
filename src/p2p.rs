@@ -8,6 +8,7 @@ pub(crate) mod admission;
 pub(crate) mod authority;
 pub(crate) mod gate;
 pub(crate) mod handover;
+pub(crate) mod lan_online;
 #[cfg(test)]
 mod joiners;
 pub(crate) mod pairs;

@@ -374,7 +374,8 @@ pub(super) struct Taking {
 }
 
 /// The adapter's view of the room socket. It holds the socket only while the DHT node lives.
-struct Shim(Arc<BoundUdp>, NonZeroU64);
+/// The room socket of one visit, and the broadcast that tells LAN Online apart (p2p::lan_online).
+struct Shim(Arc<BoundUdp>, NonZeroU64, Option<Ipv4Addr>);
 
 impl std::fmt::Debug for Shim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("room socket") }
@@ -395,7 +396,10 @@ impl DatagramSocket for Shim {
     fn send_to(&mut self, bytes: &[u8], to: SocketAddrV4) -> io::Result<()> {
         self.permitted()?;
         // Zero bytes is a nonblocking socket that took nothing: unsent.
-        match self.0.write_unlogged(to, bytes)? {
+        let written = self.0.write_unlogged(to, bytes).inspect_err(|error| {
+            if crate::p2p::lan_online::signature(self.2, *to.ip(), error.raw_os_error()) { crate::p2p::lan_online::seen(self.1); }
+        })?;
+        match written {
             n if n == bytes.len() => Ok(()),
             _ => Err(io::ErrorKind::WouldBlock.into()),
         }
@@ -460,6 +464,12 @@ fn resolve(name: &CStr, port: u16) -> Vec<SocketAddrV4> {
 /// The console's address and netmask, when the SDK of this boot has the call and the adapter
 /// accepts them as a LAN. Worker only.
 fn subnet() -> Option<LanConfig> {
+    let (own, mask) = ip_config()?;
+    LanConfig::new(own, mask)
+}
+
+/// The console's address and netmask from NIFM, when they match the primary address.
+fn ip_config() -> Option<(Ipv4Addr, Ipv4Addr)> {
     let own = room_status::lan_address()?;
     let address = super::dashboard_asset::symbol(c"_ZN2nn4nifm22GetCurrentIpConfigInfoEP7in_addrS2_S2_S2_S2_")?;
     let read = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*mut u32, *mut u32, *mut u32, *mut u32, *mut u32) -> u32>(address) };
@@ -467,7 +477,7 @@ fn subnet() -> Option<LanConfig> {
     let [ip, mask, gateway, first, second] = &mut words;
     if unsafe { read(ip, mask, gateway, first, second) } != 0 { return None; }
     if Ipv4Addr::from(words[0].to_ne_bytes()) != own { return None; }
-    LanConfig::new(own, Ipv4Addr::from(words[1].to_ne_bytes()))
+    Some((own, Ipv4Addr::from(words[1].to_ne_bytes())))
 }
 
 /// UTC seconds for the adapter's hourly salt: read from the system clock at most once a
@@ -789,7 +799,7 @@ impl Attempt {
         let mut utc = Utc::default();
         // Without the wall clock the room's code is not carried over; the room is.
         let utc_ms = utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
-        let (dht, ingress) = Rendezvous::with_ingress(Shim(socket.clone(), visit), &[], lan.is_some()).map_err(|_| "socket")?;
+        let (dht, ingress) = Rendezvous::with_ingress(Shim(socket.clone(), visit, None), &[], lan.is_some()).map_err(|_| "socket")?;
         let mut fill = entropy;
         let RestoredHost { driver: mut room, seats } = SecureRendezvous::new_successor(dht, *successor, lan, (now, utc_ms), &mut fill).map_err(|_| "restore")?;
         let capacity = room.occupancy(now).and_then(|s| crate::model::RoomSeats::new(s.capacity)).ok_or("capacity")?;
@@ -1080,7 +1090,8 @@ impl Attempt {
     #[inline(never)]
     fn open(&mut self, now: u64) -> Result<(), End> {
         let utc = self.utc.at(now).ok_or(End::Stopped)?;
-        let shim = Shim(self.socket.clone(), self.visit);
+        let watch = self.lan.and_then(|_| ip_config()).and_then(|(own, mask)| crate::p2p::lan_online::watched(own, mask));
+        let shim = Shim(self.socket.clone(), self.visit, watch);
         // A host's room transport is the socket's only reader and feeds the adapter's queue;
         // a guest's adapter reads the socket itself until it hands it on.
         let dht = if self.host {
@@ -1465,14 +1476,14 @@ impl Attempt {
             return Ok(Some(Box::new(Connected { peer, seat: handoff.authenticated })));
         }
         if let Some(end) = state::ended(false, availability, false, progress.peer_record_seen, self.answered, self.worked) {
-            return Err(state::guest_end(end, room.guest_full(), room.incompatible_frames()));
+            return Err(crate::p2p::lan_online::ending(state::guest_end(end, room.guest_full(), room.incompatible_frames()), self.visit));
         }
         // The last empty DNS result can coincide with a reply. Let this tick take its
         // handoff first, then use what the DHT showed and the cache activity together (a token
         // or a peer record counts like an ACK, for the rest of the attempt).
         if self.exhausted && state::unreachable(self.seeded, self.lan.is_some(),
             self.worked, progress.cache_bootstrap_active) {
-            return Err(End::DhtUnreachable);
+            return Err(crate::p2p::lan_online::ending(End::DhtUnreachable, self.visit));
         }
         let phase = State::of(false, &self.view);
         P2P.progress(phase);
