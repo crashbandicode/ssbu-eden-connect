@@ -11,6 +11,7 @@ pub mod server;
 pub mod proxy;
 pub mod datagram;
 pub mod outbox;
+pub mod wake;
 pub mod imports;
 pub mod completion;
 pub mod station;

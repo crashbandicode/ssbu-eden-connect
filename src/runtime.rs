@@ -1093,6 +1093,17 @@ fn in_network()->bool {
     let state=game::actions::state(game::visit());
     state==crate::ldn::State::Connected as u32 || state==crate::ldn::State::Created as u32
 }
+/// The room socket the readiness waiter may watch: a joined room whose transport reads it on
+/// every pass. Anything else: none (-1).
+#[inline(never)]
+fn room_fd(session: &mut Option<Session>) -> i32 {
+    let Some(room) = session else { return -1 };
+    if matches!(room, Session::OfficialEntry { .. } | Session::AccountVisit { .. }) || !matches!(room.state(), State::Joined(_)) { return -1; }
+    let socket = room.socket();
+    if socket.2.is_some() || matches!(socket.4, p2p::Gate::Rendezvous) { return -1; }
+    socket.0.0
+}
+fn udp_received() -> u64 { UDP_RECEIVED.load(Relaxed) }
 extern "C" fn worker(_: *mut libc::c_void) {
     heap::identify_worker();
 
@@ -1103,6 +1114,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut actions=game::actions::prepare();
     let mut native_exit=crate::local_mode::NativeExit::default();
     let mut retired: Option<Box<Retired>> = None;
+    // Before the hook can see the outbox: the hook wakes the worker through it.
+    let (wake, watching) = crate::wake::horizon::install(udp_received);
     if OUTBOX.set(writer).is_err() { return; }
     if let Err(reason) = shared_game_hooks() { event(reason); if reason != "unavailable: guard" { return; } }
     heap::arm();
@@ -1131,7 +1144,16 @@ extern "C" fn worker(_: *mut libc::c_void) {
     let mut idle_report=None;
     let mut previous_pass = mode_provider::now_ms();
     let mut mode_provider=mode_provider::Provider::default();
+    if !watching { event("room wake waiter not started"); }
+    // A pass woken by an event serves only the room socket and the outbox; the full pass
+    // keeps its period. Any `continue` makes the next pass a full one.
+    let mut light_next = false;
+    let mut next_full = Instant::now();
     loop {
+        let full = !std::mem::take(&mut light_next);
+        let pass_start = Instant::now();
+        wake.begin();
+        if full {
         mode_provider.service();
         // Include a suspend across the transition from the live to the retired room.
         let last = std::mem::replace(&mut previous_pass, mode_provider::now_ms());
@@ -1154,6 +1176,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             dispatch(Command::Leave,Profile::Eden,&mut session,&nick,&mut new_host,&mut attempt,&mut routing);
         }
         editor.service(&mut scratch, |cmd,profile| dispatch(cmd,profile,&mut session,&nick,&mut new_host,&mut attempt,&mut routing));
+        }
         // Refill only a socket already owned by ENet at the start of the pass.
         // A guest handing off below has already given the adapter this pass's reads.
         match &mut session {
@@ -1162,7 +1185,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
             _ => (),
         }
         // A room by code: the search runs on this worker until it ends or hands the socket on.
-        let p2p_failure = search_room(&mut attempt, &mut session, &nick, &mut bootstrap, &mut routing, &mut keys);
+        let p2p_failure = if full { search_room(&mut attempt, &mut session, &nick, &mut bootstrap, &mut routing, &mut keys) } else { None };
+        if full {
         flush_socket_errors();
         if let Some(line) = quickplay::rating_write_line(&mut rating_seen) { event(&line); }
         if session.is_none(){
@@ -1186,6 +1210,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 }
             } else { room_error("generation_exhausted"); local_scene::clear(); session=None; }
         }
+        }
         let mut recovery_turn = false;
         if let Some(c) = &mut session {
             let prev = if std::mem::take(&mut new_host) { State::Connecting } else { c.state() };
@@ -1202,7 +1227,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             let mut cancelled = held_guest && crate::p2p::cancel::CANCEL.requested();
             if cancelled { failure = Some("p2p_cancelled"); }
             else if returning && (ADMISSION.epoch()!=epoch || ADMISSION.assigned().is_none()) { failure=Some("control_error"); }
-            else if let Err(e)=game::service(c,&mut actions,&mut native_exit){failure=Some(e);}
+            else if let Err(e)=if full {game::service(c,&mut actions,&mut native_exit)} else {Ok(())} {failure=Some(e);}
             if matches!(prev,State::Joined(_)) && ADMISSION.epoch()==0{failure=Some("control_error");}
             let private=matches!(c,Session::Private(_));
             let hosting=matches!(c,Session::Host(..));
@@ -1262,7 +1287,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         let mut none = ();
                         let seats: &mut dyn crate::server::Seats<SocketAddrV4> = match attempt.as_deref_mut() { Some(search) => search, None => &mut none };
                         let served = server.tick(normal_io, receive, game::lost, seats);
-                        if let Some(search) = attempt.as_deref_mut() { room_turn(search, server); }
+                        if let Some(search) = attempt.as_deref_mut().filter(|_| full) { room_turn(search, server); }
                         served
                     }
                 } {
@@ -1297,10 +1322,12 @@ extern "C" fn worker(_: *mut libc::c_void) {
             {
                 let before = counts[0];
                 let mut full_batch = true;
+                let mut taken = 0;
                 for _ in 0..32 {
                     let Some(next) = outbound.next_unless(epoch.into(),generation(),
                         |route| matches!(c, Session::Guest(client, _) if client.links.as_ref().is_some_and(|links| links.holds(route))),
                         |r,p|if private{crate::relay::data(r,p,&mut encoded)}else{r.encode_for(profile,p,&mut encoded)}) else { full_batch = false; break };
+                    taken += 1;
                     let Some(n) = next else {losses[3]+=1;continue};
                     if let Session::Private(p) = c { encoded[2] = p.room.version(); }
                     let queued = c.send_room(&encoded[..n]);
@@ -1313,6 +1340,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 }
                 if failure.is_none() && counts[0] != before { c.flush(); }
                 recovery_turn &= !full_batch;
+                // The batch bound left frames queued: the next pass comes after the floor.
+                if taken == 32 { wake.more(); }
             }
             let (peak,reliable_refusals)=c.backlog();
             if Instant::now()>=report_at || failure.is_some(){
@@ -1404,7 +1433,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 room_log.service(&room,mode_provider::now_ms(),event);
             }
             if !local_scene::active() { continue; }
-            if failure.is_none() && matches!(state,State::Joined(_)) {
+            if full && failure.is_none() && matches!(state,State::Joined(_)) {
                 if let Some(fixed) = room_status::store(match c {
                     Session::OfficialEntry { .. }=>unreachable!(),
                     Session::AccountVisit { .. } => Status::Account(editor.trial.message()),
@@ -1443,6 +1472,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 socket_error_summary();
             }
         }
+        if full {
         let official = matches!(&session, Some(Session::Private(p)) if p.room.is_official());
         // The epoch is the last admitted room's until the next room is admitted, so a room
         // that is not in yet must not be asked with it.
@@ -1459,19 +1489,24 @@ extern "C" fn worker(_: *mut libc::c_void) {
             log_only(&format!("station reliable_peak_charge={reliable_peak_charge} reliable_refusals={reliable_refusals} observed={observed} proxy_tx_queued={} proxy_rx={} heap_allocations={other} rust_heap_peak_bytes={peak}",counts[0],counts[1]));
             event_log::append(&format!("ldn first {observed}"));
         });
+        }
         // A pass that stopped reading the room socket with datagrams still queued comes back
-        // after the shortest sleep instead of its usual period: the worker still yields the
+        // after the shortest wait instead of its usual period: the worker still yields the
         // core, and the queue is not left to fill.
         let behind = session.as_mut().is_some_and(Session::behind);
         // GuestLinks::service runs inside tick_room, before the gameplay drain.
         // Poll the same socket only if the room survived the native Leave check.
+        // Only a full pass probes, so recovery keeps the cadence of the sleep the wait replaced.
         if let Some(Session::Guest(client, _)) = session.as_mut() {
-            let spare = recovery_turn && !behind && normal_io() && local_scene::MODE.permits(Some(client.socket_mut().1));
+            let spare = full && recovery_turn && !behind && normal_io() && local_scene::MODE.permits(Some(client.socket_mut().1));
             client.recover(spare);
         }
-        std::thread::sleep(Duration::from_millis(if behind { 1 } else {
-            crate::outbox::forward_period_ms(session.is_some() || attempt.is_some(), editor.forwarding())
-        }));
+        wake.rx.finished(room_fd(&mut session), full);
+        // Without an event this waits exactly as long as the sleep it replaces.
+        let period = Duration::from_millis(crate::wake::period_ms(behind, session.is_some() || attempt.is_some(), editor.forwarding()));
+        let now = Instant::now();
+        if full { next_full = now + period; } else if behind { next_full = next_full.min(now + period); }
+        light_next = wake.wait(next_full, (!full).then(|| pass_start + crate::wake::FLOOR)) == crate::wake::Woken::Event;
     }
 }
 

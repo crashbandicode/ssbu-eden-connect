@@ -193,6 +193,8 @@ unsafe fn send(t: Tag, epoch: u64, get: &impl Fn(usize) -> usize) -> usize {
         broadcast: bound & BROADCAST != 0 && crate::model::directed_broadcast(ip,to.ip().octets(),relay),
     };
     if outbox.send(t, route, data) {
+        // Atomics, and one non-blocking signal only when the worker waits.
+        crate::wake::horizon::sent();
         n
     } else {
         MARKS.mark(epoch, Verb::SendOutboxFull);
