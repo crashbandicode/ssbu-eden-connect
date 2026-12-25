@@ -262,6 +262,8 @@ impl crate::client::Links for GuestLinks {
         pairs.relayed(body, now_ms(), &mut carry)
     }
 
+    fn holds(&self, route: crate::proxy::Route) -> bool { self.pairs.holds(route) }
+
     fn route(&mut self, wire: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> {
         let Self { pairs, socket, visit, message, .. } = self;
         let mut carry = Self::carry(socket, *visit, message, send);
@@ -316,9 +318,10 @@ impl crate::client::Links for GuestLinks {
     #[inline(never)]
     fn standby_turn(&mut self) {
         let Self { pairs, standby, .. } = self;
-        let Some(host) = standby.as_mut() else { return };
-        for (from, frame) in host.heard() { pairs.standby(&from, &frame); }
-        pairs.carry(&mut |carrier, frame| host.send(carrier, frame));
+        if let Some(host) = standby.as_mut() {
+            for (from, frame) in host.heard() { pairs.standby(&from, &frame); }
+            pairs.carry(&mut |carrier, frame| host.send(carrier, frame));
+        }
         // Its pairs went back to the old room, which serves on; the creator cancels.
         if let Some(why) = pairs.declined() { event(&format!("p2p handover stage declined={why}")); }
     }

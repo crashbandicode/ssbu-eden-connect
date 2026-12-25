@@ -67,17 +67,18 @@ impl Reader{
         self.next_with(epoch,generation,|r,p|r.encode_for(profile,p,wire))
     }
     pub fn next_with(&mut self,epoch:u64,generation:u64,encode:impl FnOnce(Route,&[u8])->Option<usize>)->Option<Option<usize>>{
-        for pool in self.pools.iter() {
-            if let Some(index)=pool.frames.iter().position(|s|s.sequence.load(Ordering::Acquire)==self.next){
-                let slot=&pool.frames[index];
-                let f=unsafe{(*slot.frame.get()).take().unwrap()};
-                let bytes=unsafe{&*pool.buffers[index].get()};
-                let result=if (f.tag.session,f.tag.generation)==(epoch,generation){encode(f.route,&bytes[..f.len])}else{None};
-                slot.sequence.store(0,Ordering::Relaxed);pool.release(index);self.next+=1;
-                return Some(result);
-            }
-        }
-        None
+        self.next_unless(epoch,generation,|_|false,encode)
+    }
+    /// A planned hand-over can pause a pair without costing its place in
+    /// this FIFO. The tag is checked on every pass, including the retry.
+    pub fn next_unless(&mut self,epoch:u64,generation:u64,hold:impl FnOnce(Route)->bool,encode:impl FnOnce(Route,&[u8])->Option<usize>)->Option<Option<usize>>{
+        let mut encoded = None;
+        let outcome = self.offer(epoch, generation, |route, payload| {
+            if hold(route) { return Offer::Retry; }
+            encoded = encode(route, payload);
+            if encoded.is_some() { Offer::Delivered } else { Offer::Refused(Refusal::Pack) }
+        })?;
+        (outcome != Offer::Retry).then_some(encoded)
     }
     /// Offer the next frame without giving it up on a transient refusal.
     /// The frame is consumed unless `deliver` answers [`Offer::Retry`] or [`Offer::Busy`]; a frame

@@ -247,6 +247,11 @@ impl Stage {
         true
     }
 
+    /// Only a begun drain blocks new data. Cancel clears began, install changes terms.
+    pub(crate) fn draining(&self, member: &Id) -> bool {
+        !self.committed && self.pairs.iter().any(|pair| pair.began && pair.member == *member)
+    }
+
     pub(crate) fn transfer(&self) -> [u8; 32] { self.transfer }
 
     /// Whether this stage may start at all: only where the adapter defines the boundary.

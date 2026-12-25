@@ -1794,8 +1794,7 @@ impl Pairs {
                 // stays in has no leg to make and no retained pair to drain: its boundary is
                 // the signed Prepare's transfer digest (p2p-dht-libs ANSWER 16:58:19Z).
                 // A member that follows, or a candidate with members to follow it, sends
-                // none until it has a drained shadow leg (stage 3b), so the creator never
-                // retires such a room and cancels at its deadline with the room serving.
+                // none until it has drained the retained pairs and staged every required leg.
                 let own = elector.identity().member;
                 if plan.candidate == own && plan.survivors.voters().count() == 1 {
                     let mut report = [0; 8 + 64];
@@ -1806,7 +1805,14 @@ impl Pairs {
                 // With members that follow: this member's legs and its pairs' drain, all or
                 // nothing. Without them it reports nothing and the creator cancels.
                 if plan.survivors.voters().count() > 1 && self.witness.bounded() {
-                    succession.stage = staged(self.witness.as_ref(), state, &plan, own, &creator, &mut self.links);
+                    // The creator starts only after introducing every pair. Check
+                    // against its signed cohort, not just the links that arrived:
+                    // a follower can have its leg but lack another follower's pair.
+                    if plan.survivors.voters().any(|v| v.member != own && !self.links.iter().any(|l| l.member == v.member)) {
+                        self.declined = Some("inventory");
+                    } else {
+                        succession.stage = staged(self.witness.as_ref(), state, &plan, own, &creator, &mut self.links);
+                    }
                 }
                 succession.plan = Some(plan);
             }
@@ -1967,8 +1973,14 @@ impl Pairs {
     /// product this is the new host's roster after the retained set was committed.)
     #[inline(never)]
     fn left(&mut self, members: &[Id]) {
-        let Self { links, succession, retained, .. } = self;
-        let staged = succession.as_deref_mut().and_then(|succession| succession.stage.as_deref_mut());
+        let Self { links, succession, retained, declined, .. } = self;
+        let mut staged = succession.as_deref_mut().and_then(|succession| succession.stage.as_deref_mut());
+        // Cancel the original inventory before revoking a live pair. A
+        // follower-follower pair has no leg whose absence could catch this.
+        if links.iter().any(|link| !members.contains(&link.member))
+            && staged.as_deref_mut().is_some_and(|stage| stage.decline(links)) {
+            *declined = Some("inventory");
+        }
         for stage in staged.into_iter().chain(retained.as_deref_mut()) {
             for link in links.iter().filter(|link| !members.contains(&link.member)) { stage.removed(link.member); }
         }
@@ -2241,6 +2253,16 @@ impl Pairs {
         None
     }
 
+    /// Check before taking a proxy datagram. During a drain the adapter deliberately
+    /// blocks new data. Falling back would revoke the leg's proved route, and trying
+    /// to seal anyway would end the visit. The worker keeps servicing the carrier.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn holds(&self, route: Route) -> bool {
+        if route.broadcast { return false; }
+        let Some(stage) = self.succession.as_deref().and_then(|s| s.stage.as_deref()) else { return false };
+        self.links.iter().any(|link| link.address == Some(*route.to.ip()) && stage.draining(&link.member))
+    }
+
     /// A room packet this guest sends. None only when it is no link's: it is not a room
     /// packet for one other guest that has a link. The packet then goes to the host as it
     /// is; one too large for a pair frame does too, once everything the link sent before
@@ -2292,7 +2314,10 @@ impl Pairs {
                 };
                 if !direct && !send(Path::Hub(&link.member), &frame[..n]) { return; }
             }
-            if link.ended || !link.session.awaiting_delivery() {
+            // The drain owns delivery progress until install or cancellation.
+            // Keep acknowledging old data, but a delayed ACK cannot revoke its route.
+            if link.ended || !link.session.awaiting_delivery()
+                || self.succession.as_deref().and_then(|s| s.stage.as_deref()).is_some_and(|stage| stage.draining(&link.member)) {
                 link.waiting = None;
             } else if now.saturating_sub(*link.waiting.get_or_insert(now)) >= ACK_WAIT_MS && !link.fall_back(&mut frame[..], send) {
                 return;
@@ -4800,6 +4825,35 @@ mod tests {
     }
 
     #[test]
+    fn a_follower_never_reports_a_short_inventory_even_with_its_candidate_leg() {
+        for lost_before_prepare in [true, false] {
+            let (mut room, _) = Room::staged(3, true, None);
+            let mut driver = Driver::default();
+            assert!(room.hand_over(&mut driver));
+            let roster = room.members[0].pairs.roster.unwrap();
+            let candidate = *roster.members().iter().find(|id| **id != roster.coordinator()).unwrap();
+            let mut followers = room.members.iter().filter(|m| m.id != candidate);
+            let (a, b) = (followers.next().unwrap().id, followers.next().unwrap().id);
+            if !lost_before_prepare {
+                room.lead(&mut driver, &[]);
+                room.standby_pass(None);
+            }
+            let pairs = &mut room.members.iter_mut().find(|m| m.id == a).unwrap().pairs;
+            if !lost_before_prepare { pairs.left(&[a, candidate]); }
+            pairs.links.retain(|link| link.member != b);
+            assert_eq!(pairs.links[0].member, candidate);
+            let at = room.run(&mut driver, |room| room.hub.transfer.is_none());
+            assert_eq!(driver.candidate, Some(candidate));
+            assert_eq!(at, Some(Handover::Cancelled));
+            assert_eq!(driver.signed, 0);
+            let pairs = &mut room.members.iter_mut().find(|m| m.id == a).unwrap().pairs;
+            assert_eq!(pairs.declined(), Some("inventory"));
+            assert_eq!(pairs.declined(), None);
+            assert!(!pairs.succession.as_ref().unwrap().stage.as_ref().is_some_and(|s| s.reported));
+        }
+    }
+
+    #[test]
     fn a_sole_survivor_reports_installed_without_any_boundary_call() {
         let (mut room, kept) = Room::staged(1, true, None);
         let mut driver = Driver::default();
@@ -5065,6 +5119,53 @@ mod tests {
         let deadline = began + HAND_OVER_MS;
         assert_eq!(retiring(Some(Handover::Running), began, deadline - 100, deadline, false, true), Ok(()));
         assert_eq!(retiring(Some(Handover::Running), began, deadline, deadline + 100, false, true), Err("timeout"));
+    }
+
+    #[test]
+    fn a_drain_holds_the_guest_datagram_in_the_worker_fifo_until_cancel() {
+        let (mut room, _) = Room::staged(2, false, None);
+        let mut driver = Driver::default();
+        let packets = [room.packet(0, 1, b"first"), room.packet(0, 1, b"second")];
+        let route = Route::read(&packets[0]).unwrap().0;
+        let (writer, mut reader) = crate::outbox::channel();
+        let tag = crate::datagram::Plane::default().open(1, 2).unwrap();
+        assert!(room.hand_over(&mut driver));
+        room.step(&mut driver, &[]);
+        assert!(!room.members[0].pairs.holds(Route { broadcast: true, ..route }));
+        assert!(writer.send(tag, route, b"first"));
+        assert!(writer.send(tag, route, b"second"));
+        for _ in 0..2 {
+            assert_eq!(reader.next_unless(tag.session, tag.generation,
+                |r| room.members[0].pairs.holds(r), |_, _| panic!("draining")), None);
+        }
+        room.hub.abandon();
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Cancelled));
+        lapse_all(&mut room);
+        let mut wire = [0; 128];
+        for packet in &packets {
+            let n = reader.next_unless(tag.session, tag.generation,
+                |r| room.members[0].pairs.holds(r), |r, bytes| r.encode(bytes, &mut wire)).unwrap().unwrap();
+            assert_eq!(&wire[..n], packet.as_slice());
+            assert!(room.send(0, &wire[..n]));
+        }
+        assert_eq!(room.members[1].got, packets);
+    }
+
+    #[test]
+    fn a_late_delivery_ack_during_drain_does_not_revoke_the_prepared_route() {
+        let (mut room, _) = Room::staged(2, true, None);
+        let mut driver = Driver::default();
+        let packet = room.packet(0, 1, b"waiting for ack");
+        assert!(room.send(0, &packet));
+        assert!(room.members[0].pairs.links[0].session.awaiting_delivery());
+        assert!(room.hand_over(&mut driver));
+        room.step(&mut driver, &[]);
+        room.now += ACK_WAIT_MS + 1;
+        room.turn(0);
+        assert!(room.members[0].pairs.links[0].session.successor_route().is_some());
+        room.turn(1);
+        assert!(!room.members[0].pairs.links[0].session.awaiting_delivery());
+        assert_eq!(room.links(), [(1, 1), (1, 1)]);
     }
 
     #[test]

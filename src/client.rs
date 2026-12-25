@@ -79,6 +79,8 @@ pub trait Links {
     /// What the host forwarded from another guest: that guest's identity and its frame.
     /// The room packet the frame carried, if it carried one.
     fn relayed(&mut self, body: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]>;
+    /// Leave a proxy datagram in the worker's FIFO while its pair changes terms.
+    fn holds(&self, _route: crate::proxy::Route) -> bool { false }
     /// A room packet this guest sends. None when no link takes it; otherwise whether it
     /// was sent.
     fn route(&mut self, wire: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool>;

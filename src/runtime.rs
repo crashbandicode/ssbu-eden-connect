@@ -1283,7 +1283,9 @@ extern "C" fn worker(_: *mut libc::c_void) {
             {
                 let before = counts[0];
                 for _ in 0..32 {
-                    let Some(next) = outbound.next_with(epoch.into(),generation(),|r,p|if private{crate::relay::data(r,p,&mut encoded)}else{r.encode_for(profile,p,&mut encoded)}) else { break };
+                    let Some(next) = outbound.next_unless(epoch.into(),generation(),
+                        |route| matches!(c, Session::Guest(client, _) if client.links.as_ref().is_some_and(|links| links.holds(route))),
+                        |r,p|if private{crate::relay::data(r,p,&mut encoded)}else{r.encode_for(profile,p,&mut encoded)}) else { break };
                     let Some(n) = next else {losses[3]+=1;continue};
                     if let Session::Private(p) = c { encoded[2] = p.room.version(); }
                     let queued = c.send_room(&encoded[..n]);
