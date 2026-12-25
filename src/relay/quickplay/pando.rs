@@ -8,6 +8,8 @@
 //!
 //! Written from public facts only. No code, structure or comment of any
 //! GPL or AGPL Pando client is used.
+pub mod routes;
+
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering::{AcqRel, Acquire}};
 
