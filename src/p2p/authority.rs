@@ -117,7 +117,21 @@ pub(crate) fn prior_of(room: [u8; 16], message: &[u8]) -> Option<AuthorityRoster
     AuthorityRoster::new(room, u64::from_be_bytes(*generation), identities.get(..chunks.len())?)
 }
 
-fn filling(entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> impl FnMut(&mut [u8]) -> io::Result<()> + '_ {
+/// `cohort` without `gone`, one generation on: what a hand-over by `gone` leads to. None
+/// when `gone` is not in the cohort or nobody else is.
+pub(crate) fn without(cohort: &AuthorityRoster, gone: &Id) -> Option<AuthorityRoster> {
+    let (room, generation) = cohort.scope();
+    let mut stay = [cohort.voters().next()?; 8];
+    let mut count = 0;
+    for voter in cohort.voters().filter(|voter| voter.member != *gone) {
+        stay[count] = voter;
+        count += 1;
+    }
+    if count == cohort.voters().count() { return None; }
+    AuthorityRoster::new(room, generation.checked_add(1)?, &stay[..count])
+}
+
+fn filling(entropy:&mut dyn FnMut(&mut [u8]) -> bool) -> impl FnMut(&mut [u8]) -> io::Result<()> + '_ {
     move |bytes| if entropy(bytes) { Ok(()) } else { Err(io::ErrorKind::Other.into()) }
 }
 
@@ -203,18 +217,7 @@ impl Elector {
 
     /// This member's cohort without `gone`, one generation on: what a hand-over by `gone`
     /// leads to. None when `gone` is not in the cohort or nobody else is.
-    pub(crate) fn without(&self, gone: &Id) -> Option<AuthorityRoster> {
-        let cohort = self.cohort.as_ref()?;
-        let (room, generation) = cohort.scope();
-        let mut stay = [self.voter.identity(); 8];
-        let mut count = 0;
-        for voter in cohort.voters().filter(|voter| voter.member != *gone) {
-            stay[count] = voter;
-            count += 1;
-        }
-        if count == cohort.voters().count() { return None; }
-        AuthorityRoster::new(room, generation.checked_add(1)?, &stay[..count])
-    }
+    pub(crate) fn without(&self, gone: &Id) -> Option<AuthorityRoster> { without(self.cohort.as_ref()?, gone) }
 
     /// Whether `member` has a vote in this member's cohort.
     pub(crate) fn votes_with(&self, member: &Id) -> bool {

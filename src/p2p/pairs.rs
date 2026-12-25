@@ -16,13 +16,13 @@
 use eden_mainline_adapter::secure::{
     member_control::{Introduction, MemberControl, MemberSide, Roster, RosterAddresses, CONTROL_OVERHEAD, PAIR_CANDIDATES_MAX},
     pair_session::{PairPacket, PairSession, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
-    authority::{AuthorityRoster, Lease, RosterTransition, Voter, VoterIdentity},
+    authority::{AuthorityRoster, Ballot, Lease, RosterTransition, Voter, VoterIdentity},
     certification::{CertificationMember, DepartureVote},
     planned_handover::{Manifest, PlannedHandover, Preparation, Retirement, PREPARATION_BYTES, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES},
     reachability::{Collection, Reachability},
     pair_handover::RetainedPairs,
     shadow_control::{installed_report, InstalledSurvivors, ShadowControl},
-    authority_control::{Message, LEASE_CERTIFICATE, LEASE_VOTE, PLANNED_PREPARE, PLANNED_RETIRE, PRIOR_COHORT, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE, TRANSITION_PROPOSAL, TRANSITION_VOTE},
+    authority_control::{Message, LEASE_CERTIFICATE, LEASE_VOTE, PLANNED_PREPARE, PLANNED_RETIRE, PRIOR_COHORT, PRIVATE_TRANSFER_CERTIFICATE, PRIVATE_TRANSFER_VOTE, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE, TRANSITION_PROPOSAL, TRANSITION_VOTE},
     migration::{MigrationState, Successor, SNAPSHOT_BYTES},
     pairs::{PairIdentity, Transport, PROBE_LEN},
 };
@@ -34,7 +34,7 @@ use std::{
 use zeroize::Zeroizing;
 
 use crate::model::{CONTROL_MESSAGE, MEMBER_ID};
-use crate::p2p::authority::{half_of, kind, prior, prior_of, same, Candidacy, Change, Elector, MESSAGE_MAX};
+use crate::p2p::authority::{half_of, kind, prior, prior_of, same, without, Candidacy, Change, Elector, MESSAGE_MAX};
 use crate::proxy::{Profile, Route};
 
 type Id = [u8; MEMBER_ID];
@@ -42,6 +42,9 @@ type Id = [u8; MEMBER_ID];
 /// Stage 3b: replacement legs, pair drain and the retained set (Ruling 730 option (a)).
 mod retain;
 pub(crate) mod standby;
+/// Ruling 754's exception: the private voluntary transfer.
+mod private;
+use private::Private;
 use retain::{Keep, Leg, Owner, Stage, BOUNDED};
 pub(crate) use retain::Carrier;
 
@@ -107,6 +110,17 @@ pub(crate) trait Chair {
     /// `retire_planned_ready`, which checks the exact authenticated Installed set itself.
     /// The same receipt again on a later call.
     fn retire(&mut self, plan: &PlannedHandover<'_>, voter: &Voter, now: u64, installed: &dyn Installed) -> Option<[u8; RETIREMENT_BYTES]>;
+
+    // The private voluntary transfer (Ruling 754's exception): the adapter's
+    // `freeze_private_transfer` and `retire_private_transfer`. Strict by default: a room
+    // without them declines a lost majority as before.
+
+    /// The room freezes for a private transfer by its live coordinator `voter`: the
+    /// attempt's collection nonce. None unless the room's policy is private-voluntary and
+    /// the adapter finds the certified electorate's majority unavailable.
+    fn freeze_private(&mut self, _voter: &Voter, _now: u64, _entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> Option<[u8; 16]> { None }
+    /// As `retire`, against a strict majority of the survivors' `votes` (by member).
+    fn retire_private(&mut self, _plan: &PlannedHandover<'_>, _voter: &Voter, _now: u64, _installed: &dyn Installed, _votes: &[Ballot]) -> Option<[u8; RETIREMENT_BYTES]> { None }
 
     // Background certification of the live electorate (Ruling 754): the adapter's
     // `certification_genesis_room`, `enable_certification`, `poll_certification`,
@@ -228,6 +242,9 @@ pub(crate) struct Prepared {
     /// The EDAE 11 authority message: manifest, then the signed receipt.
     pub(crate) message: Vec<u8>,
     pub(crate) installed: Box<dyn Installed>,
+    /// What a survivor's ballot of a private transfer names: the adapter's reference over
+    /// the signed receipt.
+    pub(crate) reference: [u8; 32],
 }
 
 /// The creator's side of a hand-over. On the heap: none of it is on the worker's frame.
@@ -252,6 +269,9 @@ struct Transfer {
     joint: Option<Box<Change>>,
     /// The chair gave its own vote for that change.
     joint_voted: bool,
+    /// A private transfer (Ruling 754's exception) instead of a joint change: the
+    /// certified electorate stays the chair's, the survivors approve.
+    private: Option<Box<Private>>,
     /// The creator's signed Prepare, once the state was sealed for every member.
     prepared: Option<Box<Prepared>>,
     /// Installed reports accepted for it: one per survivor at most.
@@ -515,9 +535,22 @@ impl Hub {
                     None => change.as_mut().is_some_and(|change| change.vote(chair, member, message)),
                 }
             }
-            // Only after the change is certified, and only from a member that stays.
+            // A survivor's approval of the private transfer: before the retirement, for the
+            // signed Prepare only, its own and once.
+            Some(PRIVATE_TRANSFER_VOTE) => {
+                let Transfer { private, prepared, retirement, failed, .. } = transfer;
+                match (private.as_deref_mut(), prepared.as_deref()) {
+                    (Some(private), Some(prepared)) if !*failed && retirement.is_none() => private.ballot(&prepared.reference, member, message),
+                    _ => false,
+                }
+            }
+            // Only after the change is certified (the private certificate sent), and only
+            // from a member that stays.
             Some(SUCCESSOR_ATTACHED) => {
-                let stays = !transfer.failed && transfer.certified && transfer.change.as_ref().is_some_and(|change| change.next().voters().any(|voter| voter.member == *member));
+                let stays = !transfer.failed && match transfer.private.as_deref() {
+                    Some(private) => private.certified && private.next.voters().any(|voter| voter.member == *member),
+                    None => transfer.certified && transfer.change.as_ref().is_some_and(|change| change.next().voters().any(|voter| voter.member == *member)),
+                };
                 transfer.attached |= stays;
                 stays
             }
@@ -722,17 +755,23 @@ impl Hub {
         // first one (an unarmed creator) is registered for planned transfers only. A cohort
         // that changed since is never registered: the attempt moves the electorate to it by
         // a joint change before anything else.
+        let mut private = None;
         let joint = match chair.cohort() {
             Some(certified) if certifying || !same(certified, &cohort) => {
                 // Both majorities are needed. When at most half of the certified electorate
-                // remains, its majority cannot be had: declined before anything is frozen, counted,
-                // and the room serves on (Ruling 738 item 2; no exception is built).
-                let kept = certified.voters().filter(|voter| voters[..count].contains(voter)).count();
-                if kept * 2 <= certified.voters().count() {
-                    (self.declined, self.majority_lost) = (Some("majority_lost"), self.majority_lost.saturating_add(1));
-                    self.chair = Some(chair);
-                    return false;
-                }
+                // remains, its majority cannot be had: declined before anything is frozen,
+                // counted, and the room serves on (Ruling 738 item 2). The one exception is a
+                // private room's voluntary transfer (Ruling 754), which the adapter freezes
+                // only for its policy; the chair is not enrolled in the live cohort.
+                if private::majority_lost(certified, &cohort) {
+                    private = Self::private(&chair, certified, &cohort, creator, now, entropy, driver);
+                    if private.is_none() {
+                        (self.declined, self.majority_lost) = (Some("majority_lost"), self.majority_lost.saturating_add(1));
+                        self.chair = Some(chair);
+                        return false;
+                    }
+                    None
+                } else {
                 // Do not start a competing joint change over an adapter draft. A
                 // room without proactive certification keeps the planned joint path.
                 if certifying {
@@ -747,6 +786,7 @@ impl Hub {
                     return false;
                 };
                 Some(Change::to(next))
+                }
             }
             _ => {
                 if !copy_of(&cohort).is_some_and(|copy| chair.enroll(copy)) {
@@ -765,25 +805,36 @@ impl Hub {
         for (slot, seat) in members[1..].iter_mut().zip(&self.seats) { *slot = seat.member; }
         members[..count].sort_unstable();
         let roster = Roster::new(generation, creator, members);
-        let drawn = entropy(&mut nonce) && nonce != [0; 16];
+        // Admission stops at the socket owner before anybody is told anything. The adapter
+        // froze a private transfer itself, with its own nonce.
+        let frozen = match &private {
+            Some((drawn, _)) => {
+                nonce = *drawn;
+                roster.is_some()
+            }
+            None => entropy(&mut nonce) && nonce != [0; 16] && roster.is_some() && driver.freeze(Manifest::freeze_anchor(nonce), now),
+        };
         let manifest = Manifest::freeze_anchor(nonce);
-        // Admission stops at the socket owner before anybody is told anything.
-        let (true, Some(roster)) = (drawn && roster.is_some() && driver.freeze(manifest, now), roster) else {
+        let (true, Some(roster)) = (frozen, roster) else {
+            if private.is_some() { driver.cancel(manifest); }
             self.chair = Some(chair);
             return false;
         };
+        let private = private.map(|(_, private)| private);
         let mut transfer = Box::new(Transfer {
-            chair, term: grant.coordinator_generation, since: now, manifest, nonce, roster, joint, joint_voted: false, prepared: None, reports: 0, retirement: None,
+            chair, term: grant.coordinator_generation, since: now, manifest, nonce, roster, joint, joint_voted: false, private, prepared: None, reports: 0, retirement: None,
             change: None, voted: false, certified: false, attached: false, failed: false,
         });
-        // For a joint change, the certified electorate (EDAE 8) first, so that a member that
-        // has none of it can vote the change the roster below asks for.
+        // For a joint change or a private transfer, the certified electorate (EDAE 8) first:
+        // a member that has none of it can vote the change the roster below asks for, and
+        // a member of a private transfer sees for itself that its majority is gone.
+        let recertified = transfer.joint.is_some() || transfer.private.is_some();
         let mut electorate = vec![0; MESSAGE_MAX];
-        let electorate = match (&transfer.joint, transfer.chair.cohort()) {
-            (Some(_), Some(certified)) => prior(certified, &mut electorate).map(|n| { electorate.truncate(n); electorate }),
+        let electorate = match transfer.chair.cohort() {
+            Some(certified) if recertified => prior(certified, &mut electorate).map(|n| { electorate.truncate(n); electorate }),
             _ => None,
         };
-        if transfer.joint.is_some() && electorate.is_none() {
+        if recertified && electorate.is_none() {
             driver.cancel(manifest);
             self.chair = Some(transfer.chair);
             return false;
@@ -830,6 +881,20 @@ impl Hub {
         true
     }
 
+    /// A private transfer by the live coordinator (Ruling 754's exception): the adapter's
+    /// freeze and nonce, with the certified, live and surviving cohorts. None leaves the
+    /// room as it was: the adapter froze nothing.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn private(chair: &Elector, certified: &AuthorityRoster, cohort: &AuthorityRoster, creator: Id, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, driver: &mut dyn Chair) -> Option<([u8; 16], Box<Private>)> {
+        let (prior, live, next) = (copy_of(certified)?, copy_of(cohort)?, without(cohort, &creator)?);
+        let nonce = driver.freeze_private(chair.voter(), now, entropy)?;
+        Some((nonce, Box::new(Private { prior, live, next, ballots: Vec::new(), certified: false })))
+    }
+
+    /// Whether the hand-over under way is a private transfer.
+    pub(crate) fn private_transfer(&self) -> bool { self.transfer.as_deref().is_some_and(|transfer| transfer.private.is_some()) }
+
     /// Once per worker pass while the creator hands over. In this order, and each step
     /// only after the one before it: the creator's lease from a majority of the cohort;
     /// the lease's certificate and the room's last state for every member; the creator's
@@ -867,8 +932,12 @@ impl Hub {
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline(never)]
     fn prepare(transfer: &mut Transfer, now: u64, driver: &mut dyn Chair) -> Option<Box<Prepared>> {
-        let survivors = transfer.chair.without(&transfer.chair.identity().member)?;
-        let cohort = transfer.chair.cohort()?;
+        // A private transfer: the certified electorate, the live cohort it froze, and the
+        // live cohort without the creator. Otherwise the chair's cohort is the live one.
+        let (prior, cohort, survivors) = match transfer.private.as_deref() {
+            Some(private) => (&private.prior, &private.live, copy_of(&private.next)?),
+            None => (transfer.chair.cohort()?, transfer.chair.cohort()?, transfer.chair.without(&transfer.chair.identity().member)?),
+        };
         let (room, roster_generation) = cohort.scope();
         let collection = Collection { room, term: transfer.term, roster_generation, nonce: transfer.nonce };
         let creator = transfer.roster.coordinator();
@@ -876,10 +945,14 @@ impl Hub {
         let count = cohort.voters().count();
         let eligible = transfer.roster.members().iter().take(count).enumerate().filter(|(_, member)| **member != creator).fold(0u8, |mask, (index, _)| mask | 1 << index);
         let graph = Reachability::new(&transfer.roster, [0; 8], eligible)?;
-        driver.prepare(collection, [cohort, cohort, &survivors], (&transfer.roster, graph), transfer.chair.voter(), now, &mut transfer.manifest)
+        driver.prepare(collection, [prior, cohort, &survivors], (&transfer.roster, graph), transfer.chair.voter(), now, &mut transfer.manifest)
     }
 
     fn stood(transfer: &Transfer) -> &'static str {
+        if let Some(private) = transfer.private.as_deref() {
+            let reported = transfer.reports >= private.next.voters().count();
+            return if private.certified { "taker" } else if transfer.prepared.is_none() { "prepare" } else if reported && !private.approved() { "ballots" } else { "installed" };
+        }
         if transfer.joint.is_some() { "certify" } else if transfer.certified { "taker" } else if transfer.change.is_some() { "change" } else if transfer.prepared.is_some() { "installed" } else { "prepare" }
     }
 
@@ -938,6 +1011,7 @@ impl Hub {
             transfer.prepared = Some(prepared);
             return told;
         }
+        if transfer.private.is_some() { return Self::retire_private(transfer, seats, now, driver, send); }
         if transfer.retirement.is_none() {
             let Some(prepared) = transfer.prepared.as_deref() else { return true };
             // No retirement without every survivor's Installed report: one each, counted
@@ -975,6 +1049,32 @@ impl Hub {
             }
         }
         true
+    }
+
+    /// A private transfer once its Prepare went out: no retirement without every survivor's
+    /// Installed report and ballot; then the retirement against a strict majority of the
+    /// ballots, the cached Retire (EDAE 14) and the certificate (EDAE 17) to every survivor.
+    /// No change of the electorate follows: each survivor installs the exact successor
+    /// electorate from the certificate itself. False when the hand-over cannot go on.
+    #[inline(never)]
+    fn retire_private(transfer: &mut Transfer, seats: &mut [Seat], now: u64, driver: &mut dyn Chair, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
+        let Transfer { private, prepared, retirement, chair, manifest, reports, .. } = transfer;
+        let (Some(private), Some(prepared)) = (private.as_deref_mut(), prepared.as_deref()) else { return false };
+        if retirement.is_some() || *reports < private.next.voters().count() || !private.approved() { return true; }
+        let reference = prepared.reference;
+        let (live, next) = (copy_of(&private.live), copy_of(&private.next));
+        let (Some(live), Some(next)) = (live, next) else { return false };
+        let votes = private.votes();
+        let plan = PlannedHandover { predecessor: &live, survivors: &next, candidate: prepared.candidate, manifest: *manifest };
+        // A declined retirement left the creator unfenced: the caller cancels.
+        let Some(retired) = driver.retire_private(&plan, chair.voter(), now, &*prepared.installed, votes) else { return false };
+        let mut certificate = vec![0; private::CERTIFICATE_MESSAGE];
+        let Some(n) = private::certificate(&reference, votes, &mut certificate) else { return false };
+        *retirement = Some(Box::new(retired));
+        let mut wire = [0; 8 + RETIREMENT_BYTES];
+        let Some(retire) = Message::encode(PLANNED_RETIRE, &retired, &mut wire) else { return false };
+        private.certified = Self::say(seats, &wire[..retire], send) && Self::say(seats, &certificate[..n], send);
+        private.certified
     }
 
     /// The joint change of the electorate, before any state of the attempt (Ruling 737): the
@@ -1365,7 +1465,16 @@ impl Plan {
 pub(crate) trait Witness {
     /// The creator's Prepare (EDAE 11 body): the plan, when it is the creator's signed
     /// commitment to exactly this member's state, cohort and roster.
-    fn prepare(&self, state: &MigrationState, body: &[u8], cohort: &AuthorityRoster, survivors: AuthorityRoster, roster: &Roster) -> Option<Box<Plan>>;
+    /// `cohorts` are the electorate certified last and the live cohort the attempt froze:
+    /// the same cohort twice unless the transfer is private.
+    fn prepare(&self, state: &MigrationState, body: &[u8], cohorts: [&AuthorityRoster; 2], survivors: AuthorityRoster, roster: &Roster) -> Option<Box<Plan>>;
+    /// This survivor's ballot for the private transfer `plan`: the adapter's
+    /// `vote_private_transfer`. None by default, and in any room not private-voluntary.
+    fn vote_private(&self, _state: &MigrationState, _voter: &Voter, _plan: &Plan, _now: u64) -> Option<Ballot> { None }
+    /// The exact successor electorate of the private transfer `plan` into `voter`, from
+    /// the verified retirement and the survivors' certificate: the adapter's
+    /// `install_private_transfer`. False by default.
+    fn install_private(&self, _state: &MigrationState, _voter: &mut Voter, _plan: &Plan, _retirement: &[u8; RETIREMENT_BYTES], _ballots: &[Ballot], _now: u64) -> bool { false }
     /// The creator's Retire (EDAE 14 body) for `plan`: true only for its own retirement of
     /// exactly that plan.
     fn retired(&self, state: &MigrationState, plan: &Plan, body: &[u8]) -> bool;
@@ -1391,12 +1500,23 @@ pub(crate) struct Adapter;
 
 impl Witness for Adapter {
     #[inline(never)]
-    fn prepare(&self, state: &MigrationState, body: &[u8], cohort: &AuthorityRoster, survivors: AuthorityRoster, roster: &Roster) -> Option<Box<Plan>> {
+    fn prepare(&self, state: &MigrationState, body: &[u8], [prior, cohort]: [&AuthorityRoster; 2], survivors: AuthorityRoster, roster: &Roster) -> Option<Box<Plan>> {
         let input: &[u8; PREPARE_MESSAGE_BYTES] = body.try_into().ok()?;
         // No collection reports reach the members' side; the creator seals turn 0.
-        let (manifest, prepared) = Manifest::verify(input, state, [cohort, cohort, &survivors], roster, 0)?;
+        let (manifest, prepared) = Manifest::verify(input, state, [prior, cohort, &survivors], roster, 0)?;
         let (digest, candidate) = manifest.plan(cohort, &survivors).map(|plan| (plan.manifest, plan.candidate))?;
         Some(Box::new(Plan { manifest: digest, candidate, prepared: *prepared.as_bytes(), predecessor: copy_of(cohort)?, survivors }))
+    }
+
+    #[inline(never)]
+    fn vote_private(&self, state: &MigrationState, voter: &Voter, plan: &Plan, now: u64) -> Option<Ballot> {
+        state.vote_private_transfer(voter, &plan.handover(), &Preparation::from_bytes(plan.prepared), now)
+    }
+
+    #[inline(never)]
+    fn install_private(&self, state: &MigrationState, voter: &mut Voter, plan: &Plan, retirement: &[u8; RETIREMENT_BYTES], ballots: &[Ballot], now: u64) -> bool {
+        let receipts = (&Preparation::from_bytes(plan.prepared), &Retirement::from_bytes(*retirement));
+        state.install_private_transfer(voter, &plan.handover(), receipts, ballots, now)
     }
 
     #[inline(never)]
@@ -1503,6 +1623,10 @@ struct Succession {
     lost: Option<&'static str>,
     /// This guest's legs and pairs' drain for a plan with members that follow (stage 3b).
     stage: Option<Box<Stage>>,
+    /// A private transfer (Ruling 754's exception): the electorate the coordinator
+    /// certified last, whose majority is gone, and the live cohort of the attempt. This
+    /// guest casts no joint-change vote and registers no cohort; it approves the Prepare.
+    private: Option<Box<(AuthorityRoster, AuthorityRoster)>>,
 }
 
 /// What a guest becomes when its room's creator has handed the room over.
@@ -1618,7 +1742,7 @@ impl Pairs {
             self.attempt(cohort, now);
             return Ok(());
         }
-        if let Some(state) = self.control.open_migration(frame) {
+        if let Some(state) = self.control.open_migration_at(frame, now) {
             (self.state, self.snapshot) = (Some(Box::new(state)), true);
             return Ok(());
         }
@@ -1702,6 +1826,16 @@ impl Pairs {
     /// change from that electorate to `cohort` (Ruling 737), and the attempt is its own only
     /// once it installed the certified change.
     fn attempt(&mut self, cohort: AuthorityRoster, now: u64) {
+        // At most half of that electorate is in `cohort`: no joint change can be certified.
+        // Only a private transfer can follow (the adapter refuses its ballot in any other
+        // room): no vote, no registration, and the attempt begins at once.
+        let lost = self.joint.as_deref().filter(|joint| joint.next.is_none() && !same(&joint.prior, &cohort) && private::majority_lost(&joint.prior, &cohort));
+        if let Some(prior) = lost.and_then(|joint| copy_of(&joint.prior)) {
+            self.joint = None;
+            self.begin(now);
+            if let Some(succession) = self.succession.as_deref_mut() { succession.private = Some(Box::new((prior, cohort))); }
+            return;
+        }
         if let Some(joint) = self.joint.as_deref_mut().filter(|joint| joint.next.is_none() && !same(&joint.prior, &cohort)) {
             joint.next = Some(cohort);
             // An earlier attempt's state and plan are void as for any new attempt.
@@ -1786,9 +1920,30 @@ impl Pairs {
             // The creator's signed commitment, checked against the state it sealed for
             // this guest after the attempt's roster: once per attempt.
             (Some(PLANNED_PREPARE), Some(body)) if succession.plan.is_none() && !succession.retired => {
-                let (Some(state), Some(cohort)) = (self.state.as_deref(), elector.cohort()) else { return };
-                let Some(survivors) = elector.without(&creator) else { return };
-                let Some(plan) = self.witness.prepare(state, body, cohort, survivors, &roster) else { return };
+                let Some(state) = self.state.as_deref() else { return };
+                // A private transfer: the certified electorate and the live cohort, which
+                // stays without the creator. Otherwise this guest's registered cohort.
+                let (cohorts, survivors) = match succession.private.as_deref() {
+                    Some((prior, live)) => ([prior, live], without(live, &creator)),
+                    None => {
+                        let Some(cohort) = elector.cohort() else { return };
+                        ([cohort, cohort], elector.without(&creator))
+                    }
+                };
+                let Some(survivors) = survivors else { return };
+                let Some(plan) = self.witness.prepare(state, body, cohorts, survivors, &roster) else { return };
+                // A survivor of a private transfer approves exactly this Prepare (EDAE 16),
+                // ahead of its Installed report on the same ordered control.
+                if succession.private.is_some() {
+                    let mut vote = [0; private::VOTE_MESSAGE];
+                    let ballot = self.witness.vote_private(state, elector.voter(), &plan, now);
+                    let sealed = ballot.and_then(|ballot| private::vote(&private::reference(&plan.prepared), &ballot, &mut vote))
+                        .and_then(|n| self.control.seal_authority_message(&vote[..n], &mut self.frame[..]));
+                    match sealed {
+                        Some(n) => self.outbox.push_back(self.frame[..n].into()),
+                        None => self.declined = Some("ballot"),
+                    }
+                }
                 // A survivor reports Installed (EDAE 13) on its old control once its
                 // replacement legs are ready. The candidate of a room that nobody else
                 // stays in has no leg to make and no retained pair to drain: its boundary is
@@ -1832,10 +1987,21 @@ impl Pairs {
             }
             // Only after its verified retirement, and only with the room's last state in
             // hand: without it nobody that stays could take the room.
-            (Some(TRANSITION_PROPOSAL), _) if succession.retired && self.snapshot && succession.next.is_none() && succession.installed.is_none() => {
+            (Some(TRANSITION_PROPOSAL), _) if succession.retired && self.snapshot && succession.next.is_none() && succession.installed.is_none() && succession.private.is_none() => {
                 succession.next = elector.proposed(&creator, message);
             }
-            (Some(TRANSITION_CERTIFICATE), _) if succession.installed.is_none() => {
+            // The survivors' approval of a private transfer, after its verified retirement:
+            // the exact successor electorate, installed once. Before the Retire, for another
+            // Prepare, or again: nothing.
+            (Some(PRIVATE_TRANSFER_CERTIFICATE), _) if succession.private.is_some() && succession.retired && succession.installed.is_none() => {
+                let (Some(state), Some(plan), Some(retirement)) = (self.state.as_deref(), succession.plan.as_deref(), succession.retirement.as_deref()) else { return };
+                let Some((ballots, count)) = private::certificate_of(&private::reference(&plan.prepared), message) else { return };
+                if !self.witness.install_private(state, elector.voter_mut(), plan, retirement, &ballots[..count], now) { return; }
+                let Some(next) = copy_of(&plan.survivors) else { return };
+                elector.adopt(next);
+                succession.installed = Some(now);
+            }
+            (Some(TRANSITION_CERTIFICATE), _) if succession.installed.is_none() && succession.private.is_none() => {
                 if let Some(new) = half_of(message) { succession.halves[usize::from(new)] = Some(message.into()); }
                 let [Some(old), Some(new)] = &succession.halves else { return };
                 let Some(next) = succession.next.take() else { return };
@@ -3150,6 +3316,21 @@ mod tests {
         sealed: Option<[u8; 32]>,
         /// The adapter's background certification, as the rows need it (see Recert).
         cert: Option<Box<Recert>>,
+        /// The room's policy is private-voluntary: the adapter freezes a private transfer.
+        private: bool,
+        /// How often a private freeze was asked (outside `asked`: a strict room asks it
+        /// and declines with nothing else asked).
+        private_asked: usize,
+        /// The ballots of the private retirement, as given.
+        votes: Vec<Id>,
+    }
+
+    /// The stand-in ballot of `member` for the private transfer `reference`.
+    fn stand_in_ballot(member: Id, reference: &[u8; 32]) -> Ballot {
+        let mut signature = [0x16; 64];
+        signature[..32].copy_from_slice(reference);
+        signature[32..48].copy_from_slice(&member);
+        Ballot { member, signature }
     }
 
     /// The stand-in receipt: the room and the transfer digest in their places, `mark`
@@ -3173,6 +3354,9 @@ mod tests {
     impl Installed for Reports {
         fn accept(&mut self, control: &mut MemberControl, frame: &[u8], workspace: &mut [u8]) -> bool {
             let member = control.grant().member;
+            // The real collector leaves a frame of another kind unopened. The stand-in tells
+            // a private ballot (the one other kind before retirement) by its length.
+            if frame.len() >= private::VOTE_MESSAGE + CONTROL_OVERHEAD { return false; }
             let Some(n) = control.open_authority_message(frame, workspace) else { return false };
             let Some(message) = Message::decode(&workspace[..n]).filter(|message| message.kind() == PLANNED_INSTALLED) else { return false };
             let body = message.body();
@@ -3271,7 +3455,29 @@ mod tests {
             let n = Message::encode(PLANNED_PREPARE, &body, &mut message)?;
             message.truncate(n);
             let survivors = cohorts[2].voters().map(|voter| voter.member).collect();
-            Some(Box::new(Prepared { candidate, transfer, message, installed: Box::new(Reports { transfer, survivors, seen: Vec::new() }) }))
+            // The members' stand-in Prepare receipt (`Checks::prepare`) is what ballots name.
+            let reference = private::reference(&receipt(collection.room, transfer, PREPARED));
+            Some(Box::new(Prepared { candidate, transfer, message, installed: Box::new(Reports { transfer, survivors, seen: Vec::new() }), reference }))
+        }
+
+        fn freeze_private(&mut self, _: &Voter, _: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> Option<[u8; 16]> {
+            self.private_asked += 1;
+            let mut nonce = [0; 16];
+            if !self.private || self.retired || self.frozen.is_some() || !entropy(&mut nonce) { return None; }
+            self.frozen = Some(Manifest::freeze_anchor(nonce));
+            Some(nonce)
+        }
+
+        fn retire_private(&mut self, plan: &PlannedHandover<'_>, _: &Voter, _: u64, installed: &dyn Installed, votes: &[Ballot]) -> Option<[u8; RETIREMENT_BYTES]> {
+            self.asked.push("retire");
+            let reports = installed.as_any().downcast_ref::<Reports>()?;
+            let complete = plan.survivors.voters().all(|voter| reports.seen.contains(&voter.member));
+            let majority = votes.len() * 2 > plan.survivors.voters().count() && votes.iter().all(|ballot| plan.survivors.voters().any(|voter| voter.member == ballot.member));
+            if std::mem::take(&mut self.decline) || !self.private || !complete || !majority || self.frozen != Some(plan.manifest) { return None; }
+            self.votes = votes.iter().map(|ballot| ballot.member).collect();
+            self.signed += 1;
+            self.retired = true;
+            Some(receipt(plan.predecessor.scope().0, reports.transfer, RETIRED))
         }
 
         fn retire(&mut self, plan: &PlannedHandover<'_>, _: &Voter, _: u64, installed: &dyn Installed) -> Option<[u8; RETIREMENT_BYTES]> {
@@ -3291,7 +3497,7 @@ mod tests {
     struct Checks;
 
     impl Witness for Checks {
-        fn prepare(&self, _: &MigrationState, body: &[u8], cohort: &AuthorityRoster, survivors: AuthorityRoster, _: &Roster) -> Option<Box<Plan>> {
+        fn prepare(&self, _: &MigrationState, body: &[u8], [_, cohort]: [&AuthorityRoster; 2], survivors: AuthorityRoster, _: &Roster) -> Option<Box<Plan>> {
             if body.len() != PREPARE_MESSAGE_BYTES || body[..16] != cohort.scope().0 || body[96..].iter().any(|byte| *byte != 0) { return None; }
             let manifest: [u8; 32] = body[16..48].try_into().ok()?;
             let candidate: Id = body[48..64].try_into().ok()?;
@@ -3302,6 +3508,23 @@ mod tests {
 
         fn retired(&self, _: &MigrationState, plan: &Plan, body: &[u8]) -> bool {
             body == receipt(plan.predecessor.scope().0, plan.transfer(), RETIRED)
+        }
+
+        /// The stand-in ballot: this survivor's, marked with the Prepare's reference.
+        fn vote_private(&self, _: &MigrationState, voter: &Voter, plan: &Plan, _: u64) -> Option<Ballot> {
+            let member = voter.identity().member;
+            plan.survivors.voters().any(|voter| voter.member == member).then(|| stand_in_ballot(member, &private::reference(&plan.prepared)))
+        }
+
+        /// The adapter's check as a stand-in: a strict majority of distinct survivors'
+        /// ballots for this Prepare. The successor electorate is registered as the voter's
+        /// own (the stand-in for the adapter's private install; a fresh voter only).
+        fn install_private(&self, _: &MigrationState, voter: &mut Voter, plan: &Plan, retirement: &[u8; RETIREMENT_BYTES], ballots: &[Ballot], _: u64) -> bool {
+            let reference = private::reference(&plan.prepared);
+            let survivors = plan.survivors.voters().count();
+            let valid = ballots.iter().all(|ballot| plan.survivors.voters().any(|voter| voter.member == ballot.member) && ballot.signature == stand_in_ballot(ballot.member, &reference).signature)
+                && ballots.windows(2).all(|pair| pair[0].member < pair[1].member);
+            *retirement == receipt(plan.predecessor.scope().0, plan.transfer(), RETIRED) && valid && ballots.len() * 2 > survivors && voter.register_planned(&plan.survivors)
         }
 
         fn authorize(&self, state: &MigrationState, lease: Lease, voter: &Voter, (plan, _): (&Plan, &[u8; RETIREMENT_BYTES]), clocks: (u64, u64), _: &[&dyn Leg]) -> Option<Successor> {
@@ -3450,8 +3673,8 @@ mod tests {
     }
 
     impl Witness for Staged {
-        fn prepare(&self, state: &MigrationState, body: &[u8], cohort: &AuthorityRoster, survivors: AuthorityRoster, roster: &Roster) -> Option<Box<Plan>> {
-            Checks.prepare(state, body, cohort, survivors, roster)
+        fn prepare(&self, state: &MigrationState, body: &[u8], cohorts: [&AuthorityRoster; 2], survivors: AuthorityRoster, roster: &Roster) -> Option<Box<Plan>> {
+            Checks.prepare(state, body, cohorts, survivors, roster)
         }
         fn retired(&self, state: &MigrationState, plan: &Plan, body: &[u8]) -> bool { Checks.retired(state, plan, body) }
         fn authorize(&self, state: &MigrationState, lease: Lease, voter: &Voter, receipts: (&Plan, &[u8; RETIREMENT_BYTES]), clocks: (u64, u64), legs: &[&dyn Leg]) -> Option<Successor> {
@@ -3475,8 +3698,8 @@ mod tests {
 
     /// The room's last state as its creator seals it for a member: the cohort that hands
     /// over, the creator in it, each at its room address, bound to the creator's channel.
-    fn last_state(pairs: &Pairs, rooms: &[(Id, Ipv4Addr)], live: &Arc<()>) -> Box<MigrationState> {
-        let (grant, cohort) = (pairs.control.grant(), pairs.elector.as_ref().unwrap().cohort().unwrap());
+    fn last_state(pairs: &Pairs, rooms: &[(Id, Ipv4Addr)], live: &Arc<()>, frozen: Option<&AuthorityRoster>) -> Box<MigrationState> {
+        let (grant, cohort) = (pairs.control.grant(), frozen.or(pairs.elector.as_ref().and_then(|elector| elector.cohort())).unwrap());
         let mut members = [None; 8];
         for (slot, member) in members.iter_mut().zip(cohort.voters().map(|voter| voter.member)) {
             *slot = Some(MemberRoute { member, virtual_ip: address_of(rooms, &member).unwrap_or(HOST) });
@@ -3502,15 +3725,23 @@ mod tests {
                 let Some(from) = self.members.iter().position(|member| member.id == to) else { continue };
                 let rooms: Vec<_> = self.members.iter().map(|member| (member.id, member.room)).collect();
                 if message[1..] == ROSTER {
-                    // The attempt's live cohort: the joint change's, or the chair's own.
-                    let cohort = self.hub.transfer.as_ref().and_then(|transfer| transfer.joint.as_ref().map(|joint| joint.next()).or(transfer.chair.cohort())).and_then(copy_of).unwrap();
+                    // The attempt's live cohort: the private transfer's, the joint change's, or
+                    // the chair's own.
+                    let cohort = self.hub.transfer.as_ref().and_then(|transfer| {
+                        transfer.private.as_ref().map(|private| &private.live).or(transfer.joint.as_ref().map(|joint| joint.next())).or(transfer.chair.cohort())
+                    }).and_then(copy_of).unwrap();
                     self.members[from].pairs.attempt(cohort, now);
                     continue;
                 }
+                // Any other state is over the member's own registered cohort. The stand-in
+                // state of a private transfer is over its survivors: the stand-in install
+                // cannot pin the lineage (live cohort to survivors) the adapter's private
+                // install gives the voter, which the real state checks at authorization.
+                let frozen = self.hub.transfer.as_ref().and_then(|transfer| transfer.private.as_ref()).and_then(|private| copy_of(&private.next));
                 let member = &mut self.members[from];
                 if message[1..] == STATE {
                     member.pairs.snapshot = true;
-                    if let Some(live) = &self.live { member.pairs.state = Some(last_state(&member.pairs, &rooms, live)); }
+                    if let Some(live) = &self.live { member.pairs.state = Some(last_state(&member.pairs, &rooms, live, frozen.as_ref())); }
                     continue;
                 }
                 let mut sent = Vec::new();
@@ -4488,6 +4719,161 @@ mod tests {
         assert_eq!(room.electorate(), electorate);
         assert_eq!(room.hub.seats.len(), 1);
         assert!(room.hub.seats.iter().all(|seat| !seat.retired));
+    }
+
+    /// B's room after C and E left together and D joined (the row above): B, C and E are
+    /// certified, B and D are live, and the certified majority is gone. `private`: the
+    /// room's policy is private-voluntary.
+    fn majority_lost_room(private: bool) -> (Room, Driver) {
+        let mut room = certified_three_then_cancelled();
+        let mut driver = room.certifying();
+        driver.private = private;
+        room.leave(1);
+        room.leave(0);
+        // The background change B alone cannot certify; D's voter stays out of it (the
+        // stand-in private install registers a voter with no open transition only).
+        assert!(!room.recertify(&mut driver));
+        room.join(9);
+        room.settle();
+        room.certification_pass(&mut driver, None);
+        assert!(driver.current_certification().is_none());
+        for member in &mut room.members { member.pairs.witness = Box::new(Checks); }
+        (room, driver)
+    }
+
+    /// The stand-in EDAE 17 of `member` for the plan member `index` verified.
+    fn private_certificate(room: &Room, index: usize) -> Vec<u8> {
+        let plan = room.succession(index).plan.as_deref().unwrap();
+        let reference = private::reference(&plan.prepared);
+        let mut out = vec![0; private::CERTIFICATE_MESSAGE];
+        let n = private::certificate(&reference, &[stand_in_ballot(room.members[index].id, &reference)], &mut out).unwrap();
+        out.truncate(n);
+        out
+    }
+
+    #[test]
+    fn a_private_room_hands_over_by_its_live_coordinator_when_the_certified_majority_is_gone() {
+        let (mut room, mut driver) = majority_lost_room(true);
+        let (electorate, d) = (room.electorate(), room.members[0].id);
+        // Only the live coordinator, for the roster generation it announced last.
+        let (now, mut seed) = (room.now, room.seed);
+        assert!(!room.hub.hand_over(Some(room.generation + 1), now, &mut |bytes| { fill(&mut seed, bytes); true }, &mut driver, &mut |_, _| true));
+        assert_eq!(driver.private_asked, 0);
+        assert!(room.hand_over(&mut driver));
+        assert!(room.hub.private_transfer());
+        assert_eq!((room.hub.declined(), driver.private_asked), ((None, 0), 1));
+        // The adapter froze the room itself; no joint change, and the chair was not enrolled
+        // in the live cohort: its electorate is the certified one.
+        assert_eq!(driver.asked, ["roster"]);
+        assert!(room.hub.transfer.as_ref().unwrap().joint.is_none());
+        assert_eq!(room.electorate(), electorate);
+        // D saw for itself that the certified majority is gone: no joint vote, no cohort
+        // registered, and the attempt is its own at once.
+        let member = &room.members[0].pairs;
+        assert!(member.joint.is_none() && member.elector.as_ref().unwrap().cohort().is_none());
+        assert!(room.succession(0).private.is_some());
+        // State and Prepare; D's ballot and Installed report; then the retirement against
+        // D's ballot, the Retire and the certificate.
+        assert_eq!(room.step(&mut driver, &[]), Some(Handover::Running));
+        assert_eq!(driver.asked[1..], ["state", "prepare"]);
+        // A certificate before the verified Retire installs nothing.
+        let early = private_certificate(&room, 0);
+        let now = room.now;
+        room.members[0].pairs.host_said(&early, now);
+        assert!(room.succession(0).installed.is_none());
+        let transfer = room.hub.transfer.as_deref().unwrap();
+        assert_eq!((transfer.reports, transfer.private.as_ref().unwrap().ballots.len()), (1, 1), "ballot and report");
+        assert_eq!(room.step(&mut driver, &[]), Some(Handover::Running));
+        assert_eq!((driver.signed, room.succession(0).retired), (1, true), "retired");
+        assert!(room.succession(0).installed.is_some(), "installed");
+        room.run(&mut driver, |room| room.succession(0).lease.is_some());
+        assert!(room.succession(0).lease.is_some(), "lease");
+        assert_eq!(driver.asked[3..], ["retire"]);
+        assert_eq!((driver.votes.clone(), driver.signed), (vec![d], 1));
+        let installed = room.succession(0).installed;
+        assert!(installed.is_some() && room.succession(0).next.is_none() && !room.succession(0).voted);
+        assert_eq!(room.members[0].pairs.elector.as_ref().unwrap().members().collect::<Vec<_>>(), [d]);
+        // The same certificate again changes nothing.
+        let again = private_certificate(&room, 0);
+        let now = room.now + 1;
+        room.members[0].pairs.host_said(&again, now);
+        assert_eq!(room.succession(0).installed, installed);
+        // D took the room and said so; the creator's part is over, and it begins nothing.
+        assert!(room.takes(0, true));
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Done));
+        assert!(!room.hand_over(&mut driver));
+        assert_eq!(driver.private_asked, 1);
+    }
+
+    #[test]
+    fn a_strict_room_with_the_certified_majority_gone_still_declines_exactly_as_before() {
+        let (mut room, mut driver) = majority_lost_room(false);
+        assert!(!room.hand_over(&mut driver));
+        assert_eq!(room.hub.declined(), (Some("majority_lost"), 1));
+        // The adapter was asked and froze nothing; nothing else was asked or sent.
+        assert_eq!(driver.private_asked, 1);
+        assert!(driver.asked.is_empty() && driver.frozen.is_none() && room.hub.transfer.is_none() && !room.hub.private_transfer());
+        assert!(room.members[0].pairs.succession.is_none() && room.members[0].pairs.joint.is_none());
+        assert!(!room.hand_over(&mut driver));
+        assert_eq!(room.hub.declined(), (Some("majority_lost"), 2));
+    }
+
+    #[test]
+    fn a_private_room_with_its_certified_majority_present_takes_the_ordinary_joint_path() {
+        let mut room = certified_three_then_cancelled();
+        let mut driver = room.certifying();
+        driver.private = true;
+        room.leave(1);
+        assert!(room.hand_over(&mut driver));
+        assert_eq!(driver.private_asked, 0);
+        assert_eq!(driver.asked, ["freeze", "roster"]);
+        assert!(room.hub.transfer.as_ref().unwrap().joint.is_some() && !room.hub.private_transfer());
+        assert!(room.members[0].pairs.joint.as_ref().is_some_and(|joint| joint.voted));
+        assert!(room.members[0].pairs.succession.is_none());
+    }
+
+    #[test]
+    fn a_failed_private_retirement_cancels_and_a_retry_yields_one_coordinator() {
+        let (mut room, mut driver) = majority_lost_room(true);
+        let electorate = room.electorate();
+        driver.decline = true;
+        assert!(room.hand_over(&mut driver));
+        let at = room.run(&mut driver, |room| room.hub.transfer.is_none());
+        // Not retired: the creator serves on under its certified electorate; nobody took
+        // the room or installed anything.
+        assert_eq!(at, Some(Handover::Cancelled));
+        assert_eq!((driver.signed, driver.frozen, room.electorate()), (0, None, electorate));
+        assert!(room.succession(0).installed.is_none() && room.succession(0).lease.is_none() && !room.succession(0).retired);
+        // A retry is a fresh private attempt; the first attempt's state is void.
+        assert!(room.hand_over(&mut driver));
+        assert_eq!(driver.private_asked, 2);
+        assert!(room.succession(0).plan.is_none());
+        room.run(&mut driver, |room| room.succession(0).lease.is_some());
+        assert!(room.takes(0, true));
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Done));
+        assert_eq!(driver.signed, 1);
+    }
+
+    #[test]
+    fn the_retirement_fence_holds_on_the_private_path_and_no_member_takes_the_room_without_it() {
+        let (mut room, mut driver) = majority_lost_room(true);
+        let d = room.members[0].id;
+        assert!(room.hand_over(&mut driver));
+        // D hears the attempt but neither the Retire nor the certificate.
+        assert_eq!(room.step(&mut driver, &[]), Some(Handover::Running));
+        assert_eq!(room.step(&mut driver, &[d]), Some(Handover::Running));
+        assert!(driver.retired && room.hub.retirement().is_some());
+        let at = room.run(&mut driver, |room| room.hub.transfer.as_ref().is_some_and(|transfer| transfer.failed));
+        // Retired, nobody took the room: it fails and is never cancelled back to the creator.
+        assert_eq!(at, Some(Handover::Failed));
+        room.hub.abandon();
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Failed));
+        assert!(driver.cancels.is_empty() && driver.frozen.is_some());
+        assert!(!room.hand_over(&mut driver));
+        // With no verified retirement and no certificate, D installs nothing and asks for no
+        // lease: no member takes a private room without its coordinator's retirement.
+        assert!(!room.succession(0).retired && room.succession(0).installed.is_none());
+        assert!(room.succession(0).lease.is_none() && room.succession(0).asking.is_none());
     }
 
     #[test]

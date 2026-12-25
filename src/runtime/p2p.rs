@@ -36,7 +36,7 @@ use crate::helper::{Helper, Poll, Runner};
 use crate::model::MEMBER_ID;
 use crate::p2p::pairs::{standby::StandbyHost, Announced, Chair, Departure, Handover, Hub, Inbox, Installed, Pairs, Path as LinkPath, Prepared as SignedPrepare, Role, PAIR_FRAME};
 use crate::p2p::handover::{Notice, Showing, SHOWN_MS};
-use eden_mainline_adapter::secure::{authority::{AuthorityRoster, Lease, Voter}, member_control::{MemberControl, Roster}, migration::{RestoredHost, Successor}, authority_control::{Message, PLANNED_PREPARE}, planned_handover::{Manifest, PlannedHandover, Preparation, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES}, reachability::{Collection, Reachability}, shadow_control::InstalledSurvivors};
+use eden_mainline_adapter::secure::{authority::{AuthorityRoster, Ballot, Lease, Voter}, member_control::{MemberControl, Roster}, migration::{RestoredHost, Successor}, authority_control::{Message, PLANNED_PREPARE}, planned_handover::{Manifest, PlannedHandover, Preparation, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES}, reachability::{Collection, Reachability}, shadow_control::InstalledSurvivors};
 
 /// What the room transport lets through on this socket.
 pub(super) enum Gate {
@@ -505,13 +505,15 @@ struct Leaving<'a> {
 #[inline(never)]
 fn prepared(manifest: &Manifest, plan: &PlannedHandover<'_>, receipt: &[u8; RETIREMENT_BYTES], installed: InstalledSurvivors) -> Option<Box<SignedPrepare>> {
     let mut body = vec![0; PREPARE_MESSAGE_BYTES];
-    manifest.encode(&Preparation::from_bytes(*receipt), &mut body)?;
+    let preparation = Preparation::from_bytes(*receipt);
+    manifest.encode(&preparation, &mut body)?;
+    let reference = preparation.private_transfer_reference();
     let mut message = vec![0; crate::p2p::authority::MESSAGE_MAX];
     let n = Message::encode(PLANNED_PREPARE, &body, &mut message)?;
     message.truncate(n);
     let mut transfer = [0; 32];
     transfer.copy_from_slice(&receipt[32..64]);
-    Some(Box::new(SignedPrepare { candidate: plan.candidate, transfer, message, installed: Box::new(installed) }))
+    Some(Box::new(SignedPrepare { candidate: plan.candidate, transfer, message, installed: Box::new(installed), reference }))
 }
 
 impl Chair for Leaving<'_> {
@@ -543,6 +545,19 @@ impl Chair for Leaving<'_> {
     fn retire(&mut self, plan: &PlannedHandover<'_>, voter: &Voter, now: u64, installed: &dyn Installed) -> Option<[u8; RETIREMENT_BYTES]> {
         let installed = installed.as_any().downcast_ref::<InstalledSurvivors>()?;
         self.room.retire_planned_ready(plan, voter, now, installed).map(|retired| *retired.as_bytes())
+    }
+
+    // Ruling 754's exception: the adapter freezes and retires a private transfer only in a
+    // room by code with the private-voluntary policy and an unavailable certified majority.
+    #[inline(never)]
+    fn freeze_private(&mut self, voter: &Voter, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> Option<[u8; 16]> {
+        let mut fill = |bytes: &mut [u8]| if entropy(bytes) { Ok(()) } else { Err(std::io::Error::other("entropy")) };
+        self.room.freeze_private_transfer(voter, now, &mut fill)
+    }
+
+    fn retire_private(&mut self, plan: &PlannedHandover<'_>, voter: &Voter, now: u64, installed: &dyn Installed, votes: &[Ballot]) -> Option<[u8; RETIREMENT_BYTES]> {
+        let installed = installed.as_any().downcast_ref::<InstalledSurvivors>()?;
+        self.room.retire_private_transfer(plan, voter, now, installed, None, votes).map(|retired| *retired.as_bytes())
     }
 
     fn genesis(&self) -> Option<[u8; 16]> { self.room.certification_genesis_room() }
@@ -952,7 +967,9 @@ impl Attempt {
             (Some(reason), lost) if !began => format!(" declined={reason} majority_lost={lost}"),
             _ => String::new(),
         };
-        event(&format!("p2p handover begun={} members={}{declined}", u8::from(began), self.held.iter().flatten().count()));
+        // A private transfer by the live coordinator says so (Ruling 754's exception).
+        let path = if began && self.hub.private_transfer() { " path=private" } else { "" };
+        event(&format!("p2p handover begun={} members={}{declined}{path}", u8::from(began), self.held.iter().flatten().count()));
         began
     }
 
