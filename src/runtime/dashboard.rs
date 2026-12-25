@@ -502,6 +502,7 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
 /// marked during the stock idle scan and its edges (and a rebuild), zero elsewhere. Only the
 /// permit (`eden_connect_status_frame`) reads the marked frames as the Rooms List.
 static LIST_TICK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+pub(super) fn forget_scan() { crate::p2p::admission::forget_scan(&LIST_TICK); }
 /// The stable Rooms List (phase 5) only, zero during the idle scan.
 pub(super) fn list_tick()->u64 { crate::p2p::admission::stable_tick(LIST_TICK.load(Ordering::Acquire)) }
 pub(super) fn tick()->u64 {unsafe{skyline::nn::os::GetSystemTick() as u64}}
@@ -528,12 +529,12 @@ unsafe fn phases(ctx:usize,depth:usize,stack:usize,current:usize)->Option<(u32,u
 #[skyline::hook(offset=0x1859290,inline)]
 unsafe fn eden_connect_list_phase(ctx:&skyline::hooks::InlineCtx) {
     use crate::p2p::admission as rooms;
-    if !super::local_scene::active(){return;}
+    if !super::local_scene::active(){forget_scan();return;}
     let owner=ctx.registers[20].x() as usize;
     let base=getRegionAddress(Region::Text) as usize;
     let now=tick();
-    // The previous frame's word: a rebuild counts only after a frame on the Rooms List.
-    let listed=rooms::list_positive(rooms::rooms_list_tick(LIST_TICK.load(Ordering::Acquire)),now);
+    // Only a fresh scan or its landing can precede a periodic rebuild.
+    let listed=rooms::scan_precedes(LIST_TICK.load(Ordering::Acquire),now);
     // The list phase (5) or the stock idle scan (4) by their own callbacks, then the owner's
     // phases and the list child; read in that order (admission::rooms_list).
     let list=(if ptr(owner,0)==Some(owner) {ptr(owner,8)} else {None})
@@ -623,6 +624,8 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     let safe=match name {
         b"local_top"=>true,
         b"info_waiting"=>{
+            // A safe waiting-room draw can hold WAITING, but cannot continue a scan.
+            forget_scan();
             let base=getRegionAddress(Region::Text) as usize;
             ((base+0x53144d8) as *const u8).read()&1!=0 && ((base+0x52c51b0) as *const u8).read()==0x0d
                 && ((base+0x53050f0) as *const u32).read()==0x0201_0000

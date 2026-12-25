@@ -59,6 +59,7 @@ unsafe extern "C" fn enter(scene: usize, context: usize) {
         && unsafe{(scene as *const usize).read()}==base+TABLE {
         OFFICIAL_DEPARTURE.revoke();
         OWNER.store(scene,Release);
+        super::dashboard::forget_scan();
         MODE.enter();
         if let Some(visit) = MODE.visit() { super::editor::entered_local(visit); }
     }
@@ -73,6 +74,7 @@ unsafe extern "C" fn exit(scene: usize) {
         EXITING.store(visit.map_or(0,NonZeroU64::get),Release);
         if visit.is_some() { OFFICIAL_DEPARTURE.parent_exit(u64::from(super::ADMISSION.epoch())); }
         // Leaving Local Wireless ends the coordinator's permit to admit before the visit does.
+        super::dashboard::forget_scan();
         super::dashboard::WAITING.revoked();
         MODE.exit();
         super::game::release_scene();

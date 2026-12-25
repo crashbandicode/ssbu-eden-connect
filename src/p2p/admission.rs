@@ -71,7 +71,7 @@ pub fn rooms_list_callback(callback: usize) -> bool {
     matches!(callback, LIST_CALLBACK | SCAN_CALLBACK)
 }
 
-/// What the list hook reads at main+0x1859290, the LocalTop dispatcher's first load: the
+/// What the list hook reads at main+0x1859290, the first load from the LocalTop owner: the
 /// state the previous frame's callbacks left, before this frame's phase change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListFrame {
@@ -104,7 +104,7 @@ const CHILD_RESET: (u32, u32, (u32, u32)) = (0, 0, (u32::MAX, 2));
 /// root. Phase 7 (Join), the child in 3 (Create a Room) or 4 (a room selected), entry phases
 /// 0, 2 and 11, and the first scan after entry (previous 11) are not the Rooms List.
 ///
-/// `listed`: the previous frame was the Rooms List. A rebuild follows a listed scan; the reset
+/// `listed`: the previous frame was part of a Rooms List scan. The reset
 /// that the first load of the list can leave (5/5 after 4) looks the same, so it counts only
 /// as the continuation of a list already seen.
 pub fn rooms_list(frame: &ListFrame, listed: bool) -> Option<RoomsList> {
@@ -114,9 +114,11 @@ pub fn rooms_list(frame: &ListFrame, listed: bool) -> Option<RoomsList> {
     let (list, rebuild_after) = match (frame.callback, frame.top) {
         (LIST_CALLBACK, (5, 5)) => (RoomsList::Stable, Some(4)),
         // The five-second timer scheduled the scan; this frame's dispatch enters it.
-        (LIST_CALLBACK, (5, 4)) | (SCAN_CALLBACK, (4, 4)) => (RoomsList::Scan, None),
-        // The scan scheduled the list; this frame's dispatch returns to it.
-        (SCAN_CALLBACK, (4, 5)) => (RoomsList::Scan, Some(5)),
+        (LIST_CALLBACK, (5, 4)) => (RoomsList::Scan, None),
+        // Only a scan entered from the list is periodic. Entry comes from phase 11,
+        // even if the child has already installed phase 2 by the time we read it.
+        (SCAN_CALLBACK, (4, 4)) if frame.previous == 5 => (RoomsList::Scan, None),
+        (SCAN_CALLBACK, (4, 5)) if frame.previous == 5 => (RoomsList::Scan, Some(5)),
         _ => return None,
     };
     if at_rest {
@@ -148,6 +150,19 @@ pub fn stable_tick(word: u64) -> u64 { if word & SCAN_BIT != 0 { 0 } else { word
 
 /// The Rooms List including its idle scan: the permit's reading.
 pub fn rooms_list_tick(word: u64) -> u64 { word & !(SCAN_BIT | REBUILD_BIT) }
+
+/// A periodic reset follows a scan or its landing. A stable tick can also survive while
+/// the list hook is inactive, so it never establishes that a scan preceded a reset.
+pub fn scan_precedes(word: u64, now: u64) -> bool {
+    word & SCAN_BIT != 0 && list_positive(rooms_list_tick(word), now)
+}
+
+/// The scene thread is the only writer. Break the chain when leaving the list or
+/// changing visits. Marked words already read as zero for every stable-list reader.
+pub fn forget_scan(tick: &std::sync::atomic::AtomicU64) {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    if tick.load(Acquire) & SCAN_BIT != 0 { tick.store(0, Release); }
+}
 
 /// Whether the list hook's word is a rebuild.
 pub fn rebuild(word: u64) -> bool { word & REBUILD_BIT != 0 }
@@ -548,7 +563,7 @@ mod tests {
 
         /// Whether the worker held the permit at both samples after this frame.
         fn frame(&mut self, frame: &ListFrame) -> bool {
-            let listed = list_positive(rooms_list_tick(self.word), self.now);
+            let listed = scan_precedes(self.word, self.now);
             self.word = list_word(self.now, (self.read)(frame, listed));
             if list_observed(self.word, self.now, self.observation.holds(VISIT, self.now)) {
                 self.observation.seen(VISIT, self.now);
@@ -619,6 +634,12 @@ mod tests {
         for (callback, phase) in ENTRY_CALLBACKS {
             entry.extend([at_rest(callback, (phase, phase), 0), reset(callback, (phase, phase), 0)]);
         }
+        // The child alone cannot distinguish the initial scan from the timer scan.
+        for top in [(4, 4), (4, 5)] {
+            let initial = at_rest(SCAN_CALLBACK, top, 11);
+            assert_eq!(rooms_list(&initial, true), None);
+            entry.push(initial);
+        }
         entry.extend([reset(SCAN_CALLBACK, (4, 4), 11); 50]);
         entry.extend([reset(SCAN_CALLBACK, (4, 5), 11), reset(LIST_CALLBACK, (5, 5), 4), reset(LIST_CALLBACK, (5, 5), 4)]);
         let mut seat = Seat::new(rooms_list);
@@ -636,6 +657,39 @@ mod tests {
         let mut seat = Seat::new(rooms_list);
         seat.word = list_word(seat.now, Some(RoomsList::Scan));
         assert!(!seat.frame(&reset(SCAN_CALLBACK, (4, 5), 5)));
+    }
+
+    #[test]
+    fn a_rebuild_cannot_borrow_a_scan_from_another_visit_or_screen() {
+        use std::sync::atomic::{AtomicU64, Ordering::Acquire};
+        let mut seat = Seat::new(rooms_list);
+        let end = reset(SCAN_CALLBACK, (4, 5), 5);
+        let landing = reset(LIST_CALLBACK, (5, 5), 4);
+        // A stale list tick and a fresh waiting-room observation are independent.
+        // Neither a retained stable stamp nor an expired scan proves a periodic scan.
+        seat.word = list_word(seat.now, Some(RoomsList::Stable));
+        seat.observation.seen(VISIT, seat.now);
+        assert!(!seat.frame(&landing));
+        seat.word = list_word(seat.now - FRESH - 1, Some(RoomsList::Scan));
+        seat.observation.seen(VISIT, seat.now);
+        assert!(!seat.frame(&end));
+
+        for state in [RoomsList::Stable, RoomsList::Scan, RoomsList::Rebuild] {
+            let word = list_word(seat.now, Some(state));
+            let tick = AtomicU64::new(word);
+            // A scene boundary or a waiting-room draw breaks the scan chain, even
+            // if both screens were drawn within FRESH and the new room is safe.
+            forget_scan(&tick);
+            seat.word = tick.load(Acquire);
+            assert_eq!(stable_tick(seat.word), stable_tick(word));
+            seat.observation.seen(VISIT, seat.now);
+            assert!(!seat.frame(&landing));
+        }
+        // A previous visit's observation cannot sustain a current reset.
+        seat.word = list_word(seat.now, Some(RoomsList::Scan));
+        seat.observation.seen(VISIT - 2, seat.now);
+        assert!(!seat.frame(&end));
+        assert!(!seat.frame(&landing));
     }
 
     #[test]
