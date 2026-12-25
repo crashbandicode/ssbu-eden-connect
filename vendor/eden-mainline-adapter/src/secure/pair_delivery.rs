@@ -115,6 +115,10 @@ impl Delivery {
             .map(|frame| (frame.sequence, &*frame.bytes))
     }
 
+    pub(super) fn rewind_relay(&mut self) {
+        self.outstanding.iter_mut().for_each(|frame| frame.relayed = false);
+    }
+
     /// Call only after the exact frame entered the ordered reliable hub
     /// queue. It remains retained until authenticated peer acknowledgment.
     pub(super) fn relay_queued(&mut self, sequence: u64) -> bool {

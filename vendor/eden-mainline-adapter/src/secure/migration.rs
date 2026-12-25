@@ -64,6 +64,10 @@ pub struct VerifiedRoute {
     migration: Zeroizing<[u8; 32]>,
     pub(super) shadow_nonces: Arc<super::shadow_control::ShadowNonces>,
     pub(super) former_chair: Option<[u8; 32]>,
+    pub(super) relay: Option<super::relay::RouteBinding>,
+    pub(super) relay_live: Option<Weak<()>>,
+    pub(super) standby_allocation: Option<Weak<()>>,
+    pub(super) admitted_leg_until: Option<u64>,
 }
 
 impl VerifiedRoute {
@@ -72,11 +76,19 @@ impl VerifiedRoute {
         route_live: Weak<()>, migration: Zeroizing<[u8; 32]>,
         shadow_nonces: Arc<super::shadow_control::ShadowNonces>,
     ) -> Self {
-        Self { pair, local, endpoint, member_live, route_live, migration, shadow_nonces, former_chair: None }
+        Self { pair, local, endpoint, member_live, route_live, migration, shadow_nonces, former_chair: None, relay: None,
+            relay_live: None, standby_allocation: None, admitted_leg_until: None }
     }
 
     pub(super) fn live(&self) -> bool {
         self.member_live.strong_count() != 0 && self.route_live.strong_count() != 0
+            && self.relay_live.as_ref().is_none_or(|live| live.strong_count() != 0)
+            && self.standby_allocation.as_ref().is_none_or(|live| live.strong_count() != 0)
+    }
+
+    pub(super) fn matches_relay_lives(&self, path: &Arc<()>, leg: &Arc<()>) -> bool {
+        self.route_live.ptr_eq(&Arc::downgrade(path))
+            && self.relay_live.as_ref().is_some_and(|live| live.ptr_eq(&Arc::downgrade(leg)))
     }
 
     pub(super) fn member_control(
@@ -87,7 +99,11 @@ impl VerifiedRoute {
         } else {
             &b"multi/v6/member-migration/control"[..]
         };
-        self.control_in_domain(certificate, grant, side, domain)
+        let mut control = self.control_in_domain(certificate, grant, side, domain);
+        if let Some(relay) = self.relay.filter(|_| self.former_chair.is_some()) {
+            control.set_former_relay(relay);
+        }
+        control
     }
 
     pub(super) fn control_in_domain(
@@ -108,8 +124,7 @@ impl VerifiedRoute {
         local: MemberId,
         peer: MemberId,
     ) -> bool {
-        self.member_live.strong_count() != 0 && self.route_live.strong_count() != 0
-            && self.pair.room == room
+        self.live() && self.pair.room == room
             && self.pair.coordinator_generation == term
             && self.pair.roster_generation <= roster
             && self.pair.members[self.local] == local
@@ -120,14 +135,21 @@ impl VerifiedRoute {
 pub struct RestoredMember {
     pub member: MemberRoute,
     pub endpoint: SocketAddrV4,
+    pub relay: Option<super::relay::RouteBinding>,
     pub control: Box<MemberControl>,
     member_live: Weak<()>,
     route_live: Weak<()>,
+    relay_live: Option<Weak<()>>,
 }
 
 impl RestoredMember {
     pub(super) fn live(&self) -> bool {
         self.member_live.strong_count() != 0 && self.route_live.strong_count() != 0
+            && self.relay_live.as_ref().is_none_or(|live| live.strong_count() != 0)
+    }
+
+    pub(super) fn relay_lifetime(&self) -> Option<Weak<()>> {
+        self.relay_live.clone()
     }
 
     pub(super) fn lifetimes(&self) -> (Weak<()>, Weak<()>) {
@@ -565,6 +587,8 @@ impl MigrationState {
     ) -> Option<Box<MemberControl>> {
         if staged.side != MemberSide::Member || staged.member != voter.identity().member
             || staged.transfer != receipts.0.as_bytes()[32..64]
+            || staged.route.relay.is_some_and(|relay| relay.transfer != staged.transfer
+                || plan.survivors.find(relay.member).is_none())
             || !staged.confirmed(super::shadow_control::ShadowPhase::Installed)
             || !self.verifies_preparation(plan, receipts.0) || !self.verifies_planned(plan, receipts.1)
             || certificate.0.coordinator != plan.candidate
@@ -576,7 +600,7 @@ impl MigrationState {
             return None;
         }
         let context = active_context(receipts.1, certificate.0.digest());
-        self.follow_bound(voter, plan.survivors, certificate, pair, now_ms, context)
+        self.follow_bound(voter, plan.survivors, certificate, pair, (now_ms, context), Some(&staged.route))
     }
 
     /// Only the named successor of a verified irrevocable retirement may stage
@@ -605,6 +629,12 @@ impl MigrationState {
         {
             return None;
         }
+        if routes.iter().any(|route| route.relay.is_some_and(|relay| {
+            relay.transfer != receipts.0.as_bytes()[32..64]
+                || plan.survivors.find(relay.member).is_none()
+        })) {
+            return None;
+        }
         let context = active_context(receipts.1, lease.digest());
         let mut successor = self.authorize_bound(
             (lease, context), plan.survivors, plan.candidate, self.term.checked_add(1)?, clocks, routes,
@@ -614,6 +644,22 @@ impl MigrationState {
         successor.invite = self.live_invite(clocks.1, super::driver::GRACE_MS);
         successor.planned = Some(plan.manifest);
         Some(successor)
+    }
+
+    /// Check the locally accepted successor lease for an already verified
+    /// planned retirement. The relay can carry standby control before this.
+    pub(super) fn accepted_relay_lease_until(
+        &self, plan: &PlannedHandover<'_>, prepared: &Preparation, voter: &mut Voter,
+        (request, ballots): (LeaseRequest, &[Ballot]), now: u64,
+    ) -> Option<u64> {
+        if !self.private_window_allows(now) || !self.eligible(plan.survivors, voter.predecessor)
+            || request.term != self.term.checked_add(1)? || request.coordinator != plan.candidate
+            || self.private_transfer && !voter.has_private_install(request.term, PrivateApproval::reference(prepared))
+        {
+            return None;
+        }
+        voter.accept_certificate(plan.survivors, request, ballots, now)?;
+        Some(voter.hold_deadline())
     }
 
     /// Establish the follower control only after accepting a live quorum
@@ -629,13 +675,13 @@ impl MigrationState {
         if self.planned_only {
             return None;
         }
-        self.follow_bound(voter, voters, certificate, pair, now_ms, certificate.0.digest())
+        self.follow_bound(voter, voters, certificate, pair, (now_ms, certificate.0.digest()), None)
     }
 
     fn follow_bound(
         &self, voter: &mut Voter, voters: &AuthorityRoster,
         certificate: (LeaseRequest, &[Ballot]), pair: &mut PairSession,
-        now_ms: u64, context: [u8; 32],
+        (now_ms, context): (u64, [u8; 32]), ready_route: Option<&VerifiedRoute>,
     ) -> Option<Box<MemberControl>> {
         if !self.eligible(voters, voter.predecessor) {
             return None;
@@ -643,7 +689,7 @@ impl MigrationState {
         let (request, ballots) = certificate;
         let (coordinator, term, _) = voter.accept_certificate(voters, request, ballots, now_ms)?;
         let member = voter.identity().member;
-        let route = pair.successor_route()?;
+        let route = if let Some(route) = ready_route { route.clone() } else { pair.successor_route()? };
         if term <= self.term || coordinator == member
             || ![member, coordinator].into_iter().all(|id| {
                 self.members.iter().flatten().any(|entry| entry.member == id)
@@ -683,7 +729,7 @@ impl MigrationState {
         clocks: (u64, u64),
         routes: &[VerifiedRoute],
     ) -> Option<Successor> {
-        if self.planned_only || routes.iter().any(|route| route.former_chair.is_some()) {
+        if self.planned_only || routes.iter().any(|route| route.former_chair.is_some() || route.relay.is_some()) {
             return None;
         }
         let context = lease.digest();
@@ -725,13 +771,19 @@ impl MigrationState {
             if members[..filled]
                 .iter()
                 .flatten()
-                .any(|m| m.endpoint == route.endpoint)
+                .any(|m| match (m.relay, route.relay) {
+                    (None, None) => m.endpoint == route.endpoint,
+                    (Some(a), Some(b)) => a.nonce == b.nonce,
+                    _ => false,
+                })
             {
                 return None;
             }
             members[filled] = Some(RestoredMember {
                 member,
                 endpoint: route.endpoint,
+                relay: route.relay,
+                relay_live: route.relay_live.clone(),
                 member_live: route.member_live.clone(),
                 route_live: route.route_live.clone(),
                 control: route.member_control(

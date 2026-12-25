@@ -572,6 +572,135 @@ uint32_t eden_room_m3b_follow_staged(
     const uint8_t prepared[144], const uint8_t retired[144], const eden_room_m3b_shadow*,
     uint64_t now_ms, const uint8_t request[EDEN_ROOM_M3_LEASE_REQUEST_LEN],
     const uint8_t (*ballots)[EDEN_ROOM_M3_BALLOT_LEN], size_t count, eden_room_m2_control**);
+/* Optional one-hop participant relay. The room worker owns all handles and
+ * installs only consent opened on the current admitted control. Let the
+ * existing admission, control and gameplay queues dispatch first. Send
+ * endpoint frames once under the caller's existing room allowance. If the
+ * underlying carrier rejects a send, retain the immutable inner pair frame
+ * and do not commit it as queued. Every pointer except the optional standby
+ * must be valid for the call. Buffers and distinct pair handles must not alias.
+ */
+enum {
+    EDEN_ROOM_M3B_RELAY_INNER = 1080, EDEN_ROOM_M3B_RELAY_FRAME = 1144,
+    EDEN_ROOM_M3B_RELAY_INTENT = 49, EDEN_ROOM_M3B_RELAY_CONSENT = 57,
+    EDEN_ROOM_M3B_RELAY_GRANT = 304,
+    EDEN_ROOM_M3B_RELAY_PROOF = 1, EDEN_ROOM_M3B_RELAY_CONTROL = 2, EDEN_ROOM_M3B_RELAY_DATA = 3,
+};
+typedef struct eden_room_m3b_relay_pool eden_room_m3b_relay_pool;
+typedef struct eden_room_m3b_relay_consent eden_room_m3b_relay_consent;
+typedef struct eden_room_m3b_relay_path eden_room_m3b_relay_path;
+typedef struct eden_room_m3b_relay_forwarder eden_room_m3b_relay_forwarder;
+typedef struct eden_room_m3b_relay_standby eden_room_m3b_relay_standby;
+typedef struct eden_room_m3b_relay_promotion eden_room_m3b_relay_promotion;
+typedef struct {
+    uint8_t relay[16];
+    uint16_t leg_rtt_ms[2], spare_bytes_per_second;
+} eden_room_m3b_relay_option;
+typedef struct {
+    uint32_t slot;
+    uint64_t serial;
+} eden_room_m3b_relay_choice;
+typedef struct {
+    const eden_room_m2_roster_info* roster;
+    const eden_room_m3b_relay_consent* consent;
+} eden_room_m3b_relay_state;
+typedef struct {
+    eden_dht_endpoint endpoint;
+    uint32_t size, frame_class;
+} eden_room_m3b_relay_output;
+typedef uint32_t (*eden_room_m3b_relay_submit)(void*, eden_dht_endpoint, const uint8_t*, size_t);
+
+uint32_t eden_room_m3b_relay_frame(const uint8_t*, size_t);
+eden_room_m3b_relay_pool* eden_room_m3b_relay_pool_new(const eden_room_m2_roster_info*,
+    const uint8_t room[16], uint64_t term, uint8_t capacity);
+void eden_room_m3b_relay_pool_stop(eden_room_m3b_relay_pool*);
+uint32_t eden_room_m3b_relay_intent(eden_room_m2_control*, uint32_t permit, uint8_t out[49]);
+uint32_t eden_room_m3b_relay_pool_receive(eden_room_m3b_relay_pool*, eden_room_m2_control*,
+    const uint8_t intent[49], uint32_t* changed);
+uint32_t eden_room_m3b_relay_seal_consent(const eden_room_m3b_relay_pool*, eden_room_m2_control*,
+    uint8_t out[57]);
+eden_room_m3b_relay_consent* eden_room_m3b_relay_open_consent(eden_room_m2_control*,
+    const uint8_t consent[57]);
+void eden_room_m3b_relay_consent_stop(eden_room_m3b_relay_consent*);
+/* Options come only from two recent authenticated direct legs. One held
+   allocation per relay. Active and standby each have an independent serial.
+   Release only the removed path by serial. Cancel all pending paths with clear_standby.
+   A standby allocation is owned by the single frozen attempt, not a new seat. */
+uint32_t eden_room_m3b_relay_allocate(eden_room_m3b_relay_pool*, const uint8_t endpoints[2][16],
+    const eden_room_m3b_relay_option*, size_t count, const eden_room_m3b_relay_standby*,
+    eden_room_v3_entropy, void* entropy_context, eden_room_m3b_relay_choice*);
+uint32_t eden_room_m3b_relay_release(eden_room_m3b_relay_pool*, uint64_t serial);
+uint32_t eden_room_m3b_relay_grant(const eden_room_m3b_relay_pool*, eden_room_m2_control*,
+    uint8_t slot, uint32_t standby, uint8_t out[304]);
+eden_room_m3b_relay_path* eden_room_m3b_relay_path_new(eden_room_m2_pair*, eden_room_m2_control*,
+    const eden_room_m3b_relay_consent*, const uint8_t grant[304], const eden_room_m3b_relay_standby*,
+    uint64_t now, eden_room_v3_entropy, void* entropy_context);
+void eden_room_m3b_relay_path_stop(eden_room_m3b_relay_path*);
+uint32_t eden_room_m3b_relay_prove(eden_room_m3b_relay_path*, eden_room_m2_pair* leg,
+    const eden_room_m3b_relay_state*, uint64_t now, uint8_t frame[1144], eden_room_m3b_relay_output*);
+uint32_t eden_room_m3b_relay_receive_proof(eden_room_m3b_relay_path*, eden_room_m2_pair* leg,
+    const eden_room_m3b_relay_state*, eden_dht_endpoint source, const uint8_t*, size_t, uint64_t now,
+    uint8_t reply[1144], eden_room_m3b_relay_output*);
+uint32_t eden_room_m3b_relay_proved(const eden_room_m3b_relay_path*);
+/* Opened inner bytes still need the named end-to-end pair or control check. */
+uint32_t eden_room_m3b_relay_wrap(eden_room_m3b_relay_path*, const eden_room_m2_pair*,
+    eden_room_m2_pair* leg, const eden_room_m3b_relay_state*, uint32_t frame_class, const uint8_t*, size_t,
+    uint8_t frame[1144], eden_room_m3b_relay_output*);
+uint32_t eden_room_m3b_relay_open(eden_room_m3b_relay_path*, const eden_room_m2_pair*,
+    eden_room_m2_pair* leg, const eden_room_m3b_relay_state*, eden_dht_endpoint source,
+    const uint8_t*, size_t, uint8_t inner[1080], eden_room_m3b_relay_output*);
+/* Feed the sealed pair output through relay_peek and relay_queued as with
+   coordinator fallback. On loss, rewind the same retained frames. */
+uint32_t eden_room_m3b_relay_stage(eden_room_m2_pair*, const uint8_t*, size_t, uint64_t* sequence);
+void eden_room_m3b_relay_lost(eden_room_m2_pair*);
+eden_room_m3b_relay_forwarder* eden_room_m3b_relay_forwarder_new(const uint8_t member[16]);
+void eden_room_m3b_relay_forwarder_stop(eden_room_m3b_relay_forwarder*);
+void eden_room_m3b_relay_forwarder_consent(eden_room_m3b_relay_forwarder*, uint32_t permit);
+uint32_t eden_room_m3b_relay_forwarder_install(eden_room_m3b_relay_forwarder*, eden_room_m2_control*,
+    const eden_room_m3b_relay_consent*, const uint8_t grant[304], const eden_room_m3b_relay_standby*,
+    uint8_t ordered_members[2][16]);
+uint32_t eden_room_m3b_relay_forwarder_receive(eden_room_m3b_relay_forwarder*,
+    eden_room_m2_pair* leg_a, eden_room_m2_pair* leg_b, const eden_room_m3b_relay_state*,
+    eden_dht_endpoint source, const uint8_t*, size_t, uint32_t standby);
+/* The callback accepts one physical send only with room allowance. Return
+   1 on ownership transfer, 0 on backpressure. It must not re-enter the adapter.
+   Packet and byte ceilings include the accepted physical datagram. */
+uint32_t eden_room_m3b_relay_forwarder_dispatch(eden_room_m3b_relay_forwarder*,
+    eden_room_m2_pair* leg_a, eden_room_m2_pair* leg_b, const eden_room_m3b_relay_state*,
+    uint64_t now, uint8_t frame[1144], uint32_t standby, eden_room_m3b_relay_submit, void* context);
+
+/* Prepare on the live frozen host or on an authenticated recipient snapshot.
+   Cancel clears standby state and drops handles before admitting again.
+   Promotion consumes no seat and requires the local successor lease proof.
+   A relayed shadow carries a logical identity distinct from the direct seat
+   that shares the relay's physical tuple. Check the inner control as usual.
+ */
+uint32_t eden_room_m3b_relay_standby_new(eden_room_v3_handle*, const eden_room_m3_snapshot*,
+    const eden_room_m3b_plan*, const uint8_t prepared[144], uint64_t now, eden_room_m3b_relay_standby**);
+void eden_room_m3b_relay_standby_stop(eden_room_m3b_relay_standby*);
+void eden_room_m3b_relay_clear_standby(eden_room_m3b_relay_pool*, eden_room_m3b_relay_forwarder*);
+uint32_t eden_room_m3b_relay_shadow_prepare(const eden_room_m3_snapshot*, const eden_room_m3b_plan*,
+    const uint8_t prepared[144], const uint8_t member[16], uint32_t side, eden_room_m2_pair*,
+    eden_room_m2_pair* leg, const eden_room_m3b_relay_path*, const eden_room_m3b_relay_state*,
+    uint64_t now, eden_room_m3b_shadow**);
+uint32_t eden_room_m3b_relay_shadow_binding(const eden_room_m3b_shadow*,
+    uint8_t intermediary[16], uint8_t nonce[16]);
+eden_room_m3b_relay_promotion* eden_room_m3b_relay_promotion_new(const eden_room_m3_snapshot*,
+    const eden_room_m3b_plan*, const uint8_t prepared[144], const uint8_t retired[144],
+    eden_room_m3_voter*, const uint8_t lease[EDEN_ROOM_M3_LEASE_REQUEST_LEN],
+    const uint8_t (*ballots)[EDEN_ROOM_M3_BALLOT_LEN], size_t count, uint64_t now);
+void eden_room_m3b_relay_promotion_stop(eden_room_m3b_relay_promotion*);
+uint32_t eden_room_m3b_relay_promote_path(const eden_room_m3b_relay_promotion*,
+    eden_room_m3b_relay_path*, uint64_t now);
+uint32_t eden_room_m3b_relay_promote_forwarder(const eden_room_m3b_relay_promotion*,
+    eden_room_m3b_relay_forwarder*, uint64_t now);
+eden_room_m3b_relay_consent* eden_room_m3b_relay_carry_consent(const eden_room_m3b_relay_promotion*,
+    const eden_room_m3b_relay_state*, const eden_room_m2_roster_info* next, uint64_t now);
+uint32_t eden_room_m3b_relay_promote_pool(eden_room_m3b_relay_pool*, const eden_room_m3b_relay_promotion*,
+    const eden_room_m3b_relay_consent*, uint64_t now);
+uint32_t eden_room_m3b_relay_reserve_promoted(eden_room_m3b_relay_pool*, const eden_room_m3b_relay_promotion*,
+    const eden_room_m3b_relay_path*, uint64_t now);
+
 /* Stay only. Exactly one of the retiring host and the successor snapshot
    is non-NULL. Pass the existing admitted A-B control for that side.
    Send proof and reply frames on the room socket at the pair-proof cadence.

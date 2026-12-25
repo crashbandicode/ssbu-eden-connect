@@ -11,6 +11,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::authority_control::{Message, PAYLOAD_MAX, REACHABILITY_COLLECTION};
 use super::pair_delivery::Delivery;
 use super::pair_handover::{Drain, RetainedPairs, Transfer};
+use super::member_control::MemberControl;
 use super::pairs::{
     Cutover, PairIdentity, PairTransport, ProbeAction, ProbeKey, RouteProof, Transport,
 };
@@ -99,6 +100,9 @@ pub struct PairSession {
     last_direct_evidence_ms: Option<u64>,
     recovery: Option<Box<DirectRecovery>>,
     last_direct_endpoint: Option<SocketAddrV4>,
+    blocked_direct: bool,
+    relay_grant: (u64, u64, u64),
+    relay_standby: (u64, u64, u64),
     successor_route: Option<Arc<()>>,
     shadow_nonces: Option<Arc<super::shadow_control::ShadowNonces>>,
 }
@@ -173,6 +177,9 @@ impl PairSession {
             last_direct_evidence_ms: None,
             recovery: None,
             last_direct_endpoint: None,
+            blocked_direct: super::relay::blocks_direct(identity.members),
+            relay_grant: (0, 0, 0),
+            relay_standby: (0, 0, 0),
             successor_route: None,
             shadow_nonces: None,
         })
@@ -184,6 +191,25 @@ impl PairSession {
             roster_generation: self.live_roster,
             ..self.identity
         }
+    }
+
+    pub(super) fn relay_leg_live(&self) -> bool {
+        !self.direct_ended && self.peer.strong_count() != 0 && self.transport.both_direct()
+    }
+
+    /// The witness borrows the current direct leg. Relay forwarding cannot
+    /// keep a detached copy of a member's old peer tuple.
+    pub fn relay_leg(&mut self) -> Option<super::relay::DirectLeg<'_>> {
+        if !self.relay_leg_live() {
+            return None;
+        }
+        let endpoint = self.transport.endpoint()?;
+        self.successor_route.get_or_insert_with(Default::default);
+        Some(super::relay::DirectLeg::new(self, self.identity(), self.side, endpoint))
+    }
+
+    pub(super) fn relay_lifetime(&self) -> Option<Weak<()>> {
+        self.relay_leg_live().then(|| Arc::downgrade(self.successor_route.as_ref().expect("proved leg")))
     }
 
     /// The caller must retain this live session and its transport on the same
@@ -215,7 +241,7 @@ impl PairSession {
     }
 
     pub fn probe(&mut self, now_ms: u64) -> Option<[u8; super::pairs::PROBE_LEN]> {
-        if self.peer.strong_count() == 0 || self.direct_ended
+        if self.blocked_direct || self.peer.strong_count() == 0 || self.direct_ended
             || self.traffic_term != self.identity.coordinator_generation
         {
             return None;
@@ -229,7 +255,7 @@ impl PairSession {
         packet: &[u8],
         now_ms: u64,
     ) -> Option<ProbeAction> {
-        if self.peer.strong_count() == 0 || self.direct_ended
+        if self.blocked_direct || self.peer.strong_count() == 0 || self.direct_ended
             || self.traffic_term != self.identity.coordinator_generation
         {
             return None;
@@ -256,7 +282,8 @@ impl PairSession {
     }
 
     fn recovery_admitted(&self) -> bool {
-        self.direct_ended && self.peer.strong_count() != 0 && self.pending_term.is_none()
+        !self.blocked_direct && self.direct_ended && self.peer.strong_count() != 0
+            && self.pending_term.is_none()
     }
 
     fn expire_recovery(&mut self, scope: Scope, now_ms: u64) {
@@ -880,6 +907,117 @@ fn open(
     Some(())
 }
 
+
+impl PairSession {
+    pub fn open_relay_grant(
+        &mut self, control: &mut MemberControl, consent: super::relay::Consent,
+        frame: &[u8], now: u64, entropy: &mut impl Entropy,
+    ) -> Option<super::relay::EndpointPath> {
+        self.open_relay_allocation(control, consent, frame, None, now, entropy)
+    }
+
+    pub fn open_standby_relay(
+        &mut self, control: &mut MemberControl, consent: super::relay::Consent,
+        frame: &[u8], standby: &super::relay::Standby, now: u64, entropy: &mut impl Entropy,
+    ) -> Option<super::relay::EndpointPath> {
+        self.open_relay_allocation(control, consent, frame, Some(standby), now, entropy)
+    }
+
+    fn open_relay_allocation(
+        &mut self, control: &mut MemberControl, consent: super::relay::Consent,
+        frame: &[u8], standby: Option<&super::relay::Standby>, now: u64, entropy: &mut impl Entropy,
+    ) -> Option<super::relay::EndpointPath> {
+        let grant = control.grant();
+        if self.peer.strong_count() == 0
+            || grant.member != self.identity.members[usize::from(self.side)]
+            || grant.room != self.identity.room || grant.coordinator_generation != self.traffic_term
+        {
+            return None;
+        }
+        let (sequence, payload) = control.open_relay_material(frame)?;
+        let installed = if let Some(standby) = standby {
+            standby.open(control, consent, &payload)?
+        } else {
+            super::relay::Installed::decode(
+                &control.relay_roster()?, consent, grant.room, grant.coordinator_generation,
+                grant.member, &payload, None,
+            )?
+        };
+        let super::relay::Installed::Endpoint(carrier) = installed else { return None };
+        let path = super::relay::EndpointPath::start(carrier, self.identity(), &self.migration, now, entropy)?;
+        let stamp = path.stamp();
+        let target = if standby.is_some() { &mut self.relay_standby } else { &mut self.relay_grant };
+        if stamp <= *target {
+            return None;
+        }
+        *target = stamp;
+        control.commit_relay_material(sequence);
+        Some(path)
+    }
+
+    pub fn standby_relay_route(
+        &mut self, path: &super::relay::EndpointPath,
+        room: (&super::member_control::Roster, super::relay::Consent),
+        leg: super::relay::DirectLeg<'_>, now: u64,
+    ) -> Option<super::migration::VerifiedRoute> {
+        let identity = self.identity();
+        let local = usize::from(self.side);
+        let (binding, endpoint) = path.returning_leg(self, identity.members[local], room, leg, now)?;
+        let mut key = Zeroizing::new([0; 32]);
+        Hkdf::<Sha256>::new(Some(&binding.transfer), &self.migration[..])
+            .expand_multi_info(&[b"multi/v6/relay/migration", &binding.nonce], &mut key[..]).ok()?;
+        let mut route = super::migration::VerifiedRoute::new(
+            identity, local, endpoint, self.peer.clone(), Arc::downgrade(&path.lifetime), key,
+            self.shadow_nonces.get_or_insert_with(Default::default).clone(),
+        );
+        route.relay = Some(binding);
+        route.relay_live = Some(leg.lifetime()?);
+        Some(route)
+    }
+
+    /// Seal fallback data once and keep the immutable bytes in the existing
+    /// delivery window. A carrier change can retransmit the same inner frame.
+    pub fn stage_relay_data(&mut self, payload: &[u8]) -> Option<u64> {
+        if self.peer.strong_count() == 0 || self.pending_term.is_some()
+            || payload.is_empty() || payload.len() > PAIR_PAYLOAD_MAX
+            || self.transport.next_path()? != Transport::Hub || self.delivery.next_relay().is_some()
+        {
+            return None;
+        }
+        let mut frame = self.delivery.reserve_direct(payload.len() + PAIR_OVERHEAD).ok()?;
+        let (sequence, _) = self.transport.next_frame()?;
+        self.seal(&self.data.tx, [DATA, RETAINED], sequence, payload, &mut frame)?;
+        self.delivery.sent(sequence, Some(frame));
+        self.direct_ended = true;
+        Some(sequence)
+    }
+
+    #[inline(never)]
+    pub(super) fn new_former_relay(
+        identity: PairIdentity, local: [u8; 16], secret: &[u8; 32], stamp: (u64, u64, u64),
+        (now, peer): (u64, Weak<()>), entropy: &mut impl Entropy,
+    ) -> Option<Box<Self>> {
+        let duration = super::recovery::PROOF_WINDOW_MS;
+        let mut challenge = [0; 16];
+        entropy.fill(&mut challenge).ok()?;
+        let mut pair = Box::new(Self::new(identity, local, secret, challenge, now.checked_add(duration)?,
+            u32::try_from(duration).ok()?, peer)?);
+        pair.relay_grant = stamp;
+        pair.end_direct();
+        Some(pair)
+    }
+
+    pub(super) fn relay_grant_matches(&self, stamp: (u64, u64, u64)) -> bool {
+        self.peer.strong_count() != 0 && (self.relay_grant == stamp || self.relay_standby == stamp)
+    }
+
+    /// Reset only queue ownership. Authentication and the delivery watermark
+    /// survive so a new carrier can resend unacknowledged ciphertext.
+    pub fn relay_lost(&mut self) {
+        self.delivery.rewind_relay();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,6 +1050,7 @@ mod tests {
             member_control::MemberSide,
             migration::{MemberRoute, MigrationState},
             planned_handover::{PlannedHandover, Preparation, Retirement},
+            relay::Promotion,
             shadow_control::{SHADOW_FRAME_BYTES, ShadowPhase},
         };
 
@@ -1089,6 +1228,12 @@ mod tests {
         let lease = attempt.finish(&survivors, &votes, 112).unwrap();
         assert!(follower_snapshot.follow(&mut b_voter, &survivors, (request, &votes), &mut b, 112).is_none());
         let impostor = Retirement::from_bytes(*prepare.as_bytes());
+        assert!(Promotion::verify(&follower_snapshot, &plan, (&prepare, &impostor),
+            &mut b_voter, (request, &votes), 112).is_none());
+        assert!(Promotion::verify(&follower_snapshot, &plan, (&prepare, &retire),
+            &mut b_voter, (request, &votes[..1]), 112).is_none());
+        assert!(Promotion::verify(&follower_snapshot, &plan, (&prepare, &retire),
+            &mut b_voter, (request, &votes), 112).is_some());
         assert!(follower_snapshot.follow_staged(
             (&mut b_voter, &mut b), &plan, (&prepare, &impostor), (request, &votes), 112, &shadow_b,
         ).is_none());

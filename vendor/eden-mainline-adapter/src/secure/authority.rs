@@ -446,6 +446,10 @@ impl Voter {
         Some(self.sign(&bytes))
     }
 
+    pub(super) fn hold_deadline(&self) -> u64 {
+        self.hold_until_ms
+    }
+
     /// The receipt, exact room/term and private certificate are validated by
     /// MigrationState before this mutation. No pre-retirement ballot can reset
     /// a voter's lease, old certificate or pending transition.

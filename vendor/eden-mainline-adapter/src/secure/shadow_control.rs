@@ -54,6 +54,11 @@ impl ShadowControl {
             && self.confirmed(ShadowPhase::Installed)
     }
 
+    /// Logical relay routing key for the admitted replacement connection.
+    pub fn relay_binding(&self) -> Option<super::relay::RouteBinding> {
+        self.live().then_some(self.route.relay).flatten()
+    }
+
     fn live(&self) -> bool {
         self.snapshot.strong_count() != 0 && self.route.live()
     }

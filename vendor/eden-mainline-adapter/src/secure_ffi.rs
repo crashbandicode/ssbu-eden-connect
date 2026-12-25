@@ -2,6 +2,7 @@ mod certification;
 mod multi_authority;
 mod multi_authority_control;
 mod multi_pair;
+mod multi_relay;
 mod private_transfer;
 
 use std::{

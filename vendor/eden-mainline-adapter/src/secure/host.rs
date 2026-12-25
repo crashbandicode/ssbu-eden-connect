@@ -687,6 +687,20 @@ impl Host {
     pub(super) fn restore_active(
         &mut self, peer: SocketAddrV4, member: [u8; 16], control: &mut MemberControl,
     ) -> Option<super::SeatId> {
+        self.restore_member(Some(peer), member, control)
+    }
+
+    /// A verified relay carrier owns the route. The physical relay tuple
+    /// also belongs to its own admitted seat and cannot identify this one.
+    pub(super) fn restore_relayed(
+        &mut self, member: [u8; 16], control: &mut MemberControl,
+    ) -> Option<super::SeatId> {
+        self.restore_member(None, member, control)
+    }
+
+    fn restore_member(
+        &mut self, peer: Option<SocketAddrV4>, member: [u8; 16], control: &mut MemberControl,
+    ) -> Option<super::SeatId> {
         let members = self.active_members.as_ref()?;
         let seat = self.seats.as_mut()?.restore_active(peer)?;
         members.lock().unwrap_or_else(|error| error.into_inner())

@@ -1,0 +1,1830 @@
+//! One-hop carrier for already authenticated room members.
+
+use std::collections::VecDeque;
+
+use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit, Nonce, Tag};
+use hkdf::Hkdf;
+use sha2::Sha256;
+use zeroize::{Zeroize, Zeroizing};
+
+use super::authority::MemberId;
+use super::member_control::Roster;
+use super::pair_session::PairSession;
+
+/// Logical identity of a relayed returning seat. The physical UDP tuple
+/// remains the relay's and can also carry the relay's ordinary seat.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RouteBinding {
+    pub member: MemberId,
+    pub nonce: [u8; 16],
+    pub(super) transfer: [u8; 32],
+}
+
+pub const MAX_INNER: usize = 1_080;
+pub const MAX_FRAME: usize = 1_144;
+
+pub fn is_frame(frame: &[u8]) -> bool {
+    (HEADER + TAG + 1..=MAX_FRAME).contains(&frame.len()) && frame.starts_with(MAGIC)
+}
+
+const HEADER: usize = 48;
+const TAG: usize = 16;
+const MAGIC: &[u8; 5] = b"EDMR\x01";
+const FORWARD_LIMIT: u16 = 16 * 1024;
+const TICK_MS: u64 = 63;
+const TICKS: usize = 17;
+const MAX_QUEUE: usize = 7;
+const MAX_DIRECTION: usize = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameClass {
+    Proof = 1,
+    Control = 2,
+    Data = 3,
+}
+
+impl FrameClass {
+    fn decode(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Proof),
+            2 => Some(Self::Control),
+            3 => Some(Self::Data),
+            _ => None,
+        }
+    }
+
+    fn accepts(self, inner: &[u8]) -> bool {
+        if inner.is_empty() || inner.starts_with(b"EDMR") {
+            return false;
+        }
+        match self {
+            Self::Proof => inner.len() == super::pairs::PROBE_LEN && inner.starts_with(b"EDMP"),
+            Self::Control => inner.starts_with(b"EDMI\x01") || inner.starts_with(b"EDMT\x02") && inner.get(5).is_some_and(|&kind| kind != 1),
+            Self::Data => inner.starts_with(b"EDMT\x02\x01"),
+        }
+    }
+}
+
+/// A roster-indexed value carried only on authenticated member controls.
+/// Changing consent always advances the revision, including revoke/regrant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Consent {
+    room: [u8; 16],
+    term: u64,
+    roster: Option<Roster>,
+    pub(super) revision: u64,
+    pub(super) mask: u8,
+}
+
+impl Consent {
+    pub fn disabled() -> Self {
+        Self { room: [0; 16], term: 0, roster: None, revision: 0, mask: 0 }
+    }
+
+    pub(super) fn new(
+        roster: &Roster, room: [u8; 16], term: u64, revision: u64, mask: u8,
+    ) -> Option<Self> {
+        let valid = u8::MAX >> (8 - roster.members().len());
+        (room != [0; 16] && term != 0 && revision != 0 && mask & !valid == 0)
+            .then_some(Self { room, term, roster: Some(*roster), revision, mask })
+    }
+
+    pub(super) fn belongs_to(self, roster: &Roster, room: [u8; 16], term: u64) -> bool {
+        self.revision != 0 && self.room == room && self.term == term && self.roster.as_ref() == Some(roster)
+    }
+
+    pub fn allows(self, roster: &Roster, member: MemberId) -> bool {
+        self.roster.as_ref() == Some(roster) && self.revision != 0
+            && member != roster.coordinator() && roster.members().binary_search(&member).ok()
+                .is_some_and(|index| self.mask & (1 << index) != 0)
+    }
+}
+
+/// Information from recent, mutual authenticated legs. Costs are one-way
+/// scores and use existing traffic evidence. Collecting them sends no packets.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RouteOption {
+    pub relay: MemberId,
+    pub leg_rtt_ms: [u16; 2],
+    pub spare_bytes_per_second: u16,
+}
+
+/// Deterministic choice among already proved options. Live grant creation
+/// separately checks the relay's current consent and both leg incarnations.
+pub fn choose_relay(
+    roster: &Roster, consent: Consent, endpoints: [MemberId; 2], routes: &[RouteOption],
+) -> Option<MemberId> {
+    routes.iter().filter(|option| {
+        !endpoints.contains(&option.relay) && consent.allows(roster, option.relay)
+            && option.spare_bytes_per_second != 0
+    }).min_by_key(|option| {
+        (
+            u32::from(option.leg_rtt_ms[0]) + u32::from(option.leg_rtt_ms[1]),
+            std::cmp::Reverse(option.spare_bytes_per_second),
+            option.relay,
+        )
+    }).map(|option| option.relay)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Scope {
+    pub room: [u8; 16],
+    pub term: u64,
+    pub roster: u64,
+    pub serial: u64,
+    pub nonce: [u8; 16],
+    pub consent_revision: u64,
+    pub endpoints: [MemberId; 2],
+    pub relay: MemberId,
+    /// Zero on ordinary forwarding. The signed Prepare digest for standby.
+    pub transfer: [u8; 32],
+}
+
+impl Scope {
+    fn stamp(self) -> (u64, u64, u64) {
+        (self.term, self.roster, self.serial)
+    }
+
+    pub(super) fn matches(self, roster: &Roster, consent: Consent) -> bool {
+        self.room != [0; 16] && self.term > 0 && self.serial > 0 && self.nonce != [0; 16]
+            && self.roster == roster.generation() && self.consent_revision == consent.revision
+            && self.term.checked_sub(u64::from(self.transfer != [0; 32]))
+                .is_some_and(|term| consent.belongs_to(roster, self.room, term))
+            && self.endpoints[0] < self.endpoints[1]
+            && self.endpoints.iter().all(|id| roster.members().binary_search(id).is_ok())
+            && !self.endpoints.contains(&self.relay) && consent.allows(roster, self.relay)
+    }
+
+    fn key(self, secret: &[u8; 32], side: u8, hop: u8) -> Zeroizing<[u8; 32]> {
+        let mut key = Zeroizing::new([0; 32]);
+        Hkdf::<Sha256>::new(Some(&self.nonce), secret).expand_multi_info(
+            &[b"multi/v6/relay/grant", &self.room, &self.term.to_be_bytes(),
+              &self.roster.to_be_bytes(), &self.consent_revision.to_be_bytes(), &self.serial.to_be_bytes(),
+              &self.endpoints[0], &self.endpoints[1], &self.relay, &self.transfer, &[side, hop]],
+            &mut key[..],
+        ).expect("fixed relay key length");
+        key
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Header {
+    direction: u8,
+    hop: u8,
+    class: FrameClass,
+    sequence: u64,
+    size: usize,
+}
+
+impl Header {
+    fn parse(scope: Scope, wire: &[u8]) -> Option<Self> {
+        if !is_frame(wire) {
+            return None;
+        }
+        let size = usize::from(u16::from_be_bytes(wire[40..42].try_into().ok()?));
+        let sequence = u64::from_be_bytes(wire[32..40].try_into().ok()?);
+        if wire[5] > 3 || wire[7] != 0
+            || wire[8..24] != scope.nonce || wire[24..32] != scope.term.to_be_bytes()
+            || wire[42..48] != [0; 6] || size + HEADER + TAG != wire.len() || sequence == 0
+        {
+            return None;
+        }
+        Some(Self {
+            direction: wire[5] >> 1, hop: wire[5] & 1, class: FrameClass::decode(wire[6])?,
+            sequence, size,
+        })
+    }
+
+    fn encode(self, scope: Scope, out: &mut [u8]) {
+        out[..HEADER].fill(0);
+        out[..5].copy_from_slice(MAGIC);
+        out[5] = self.direction << 1 | self.hop;
+        out[6] = self.class as u8;
+        out[8..24].copy_from_slice(&scope.nonce);
+        out[24..32].copy_from_slice(&scope.term.to_be_bytes());
+        out[32..40].copy_from_slice(&self.sequence.to_be_bytes());
+        out[40..42].copy_from_slice(&(self.size as u16).to_be_bytes());
+    }
+
+    fn nonce(self) -> Nonce {
+        let mut nonce = Nonce::default();
+        nonce[4..].copy_from_slice(&self.sequence.to_be_bytes());
+        nonce
+    }
+}
+
+#[derive(Default)]
+struct Replay {
+    high: u64,
+    seen: u64,
+}
+
+impl Replay {
+    fn might_accept(&self, seq: u64) -> bool {
+        self.high.checked_sub(seq).is_none_or(|back| back < 64 && self.seen & (1 << back) == 0)
+    }
+
+    fn commit(&mut self, seq: u64) {
+        if let Some(back) = self.high.checked_sub(seq) {
+            self.seen |= 1 << back;
+        } else {
+            self.seen = self.seen.checked_shl((seq - self.high).min(64) as u32).unwrap_or(0) | 1;
+            self.high = seq;
+        }
+    }
+}
+
+fn open(header: Header, key: &[u8; 32], wire: &[u8], inner: &mut [u8]) -> Option<()> {
+    let (associated, rest) = wire.split_at(HEADER);
+    let (sealed, tag) = rest.split_at(header.size);
+    inner.copy_from_slice(sealed);
+    if ChaCha20Poly1305::new(key.into()).decrypt_inout_detached(
+        &header.nonce(), associated, inner.into(), &Tag::try_from(tag).ok()?,
+    ).is_err() {
+        inner.zeroize();
+        return None;
+    }
+    Some(())
+}
+
+fn seal(
+    header: Header, scope: Scope, key: &[u8; 32], len: usize, out: &mut [u8],
+) -> Option<usize> {
+    let (associated, rest) = out.get_mut(..len + HEADER + TAG)?.split_at_mut(HEADER);
+    header.encode(scope, associated);
+    let (inner, tag) = rest.split_at_mut(len);
+    let value = ChaCha20Poly1305::new(key.into()).encrypt_inout_detached(
+        &header.nonce(), associated, inner.into(),
+    ).ok()?;
+    tag.copy_from_slice(&value);
+    Some(len + HEADER + TAG)
+}
+
+pub(super) struct EndpointCarrier {
+    scope: Scope,
+    side: u8,
+    tx: u64,
+    rx: Replay,
+    send: Zeroizing<[u8; 32]>,
+    receive: Zeroizing<[u8; 32]>,
+}
+
+impl EndpointCarrier {
+    pub(super) fn fits_former(&self, local: MemberId, transfer: [u8; 32]) -> bool {
+        self.scope.term > 1 && self.scope.transfer == transfer
+            && self.scope.endpoints[usize::from(self.side)] == local
+    }
+
+    pub(super) fn wrap(&mut self, class: FrameClass, inner: &[u8], out: &mut [u8]) -> Option<usize> {
+        let size = inner.len();
+        if size > MAX_INNER || !class.accepts(inner) {
+            return None;
+        }
+        let sequence = self.tx.checked_add(1)?;
+        let header = Header { direction: self.side, hop: 1, class, sequence, size };
+        out.get_mut(HEADER..HEADER + size)?.copy_from_slice(inner);
+        let len = seal(header, self.scope, &self.send, size, out)?;
+        self.tx = sequence;
+        Some(len)
+    }
+
+    pub(super) fn unwrap(&mut self, class: FrameClass, wire: &[u8], output: &mut [u8]) -> Option<(FrameClass, usize)> {
+        let header = Header::parse(self.scope, wire)?;
+        if header.hop != 0 || header.direction == self.side || header.class != class
+            || !self.rx.might_accept(header.sequence)
+        {
+            return None;
+        }
+        let inner = output.get_mut(..header.size)?;
+        open(header, &self.receive, wire, inner)?;
+        if !header.class.accepts(inner) {
+            inner.zeroize();
+            return None;
+        }
+        self.rx.commit(header.sequence);
+        Some((header.class, header.size))
+    }
+}
+
+#[derive(Clone, Default)]
+struct Bytes {
+    rotations: [u16; TICKS],
+    latest: Option<u64>,
+}
+
+impl Bytes {
+    fn spend(&mut self, now_ms: u64, len: usize) -> bool {
+        let tick = now_ms / TICK_MS;
+        if let Some(last) = self.latest {
+            let Some(delta) = tick.checked_sub(last) else { return false };
+            if delta >= TICKS as u64 {
+                self.rotations.fill(0);
+            } else {
+                for advanced in 1..=delta {
+                    self.rotations[((last + advanced) % TICKS as u64) as usize] = 0;
+                }
+            }
+        }
+        self.latest = Some(tick);
+        if len + self.rotations.iter().map(|&bytes| usize::from(bytes)).sum::<usize>()
+            > usize::from(FORWARD_LIMIT)
+        {
+            return false;
+        }
+        self.rotations[(tick % TICKS as u64) as usize] += len as u16;
+        true
+    }
+}
+
+struct Queued {
+    scope: [u8; 16],
+    header: Header,
+    body: Box<[u8]>,
+}
+
+/// Old and standby grants share this queue and its byte window.
+#[derive(Default)]
+pub(super) struct Forwarding {
+    queue: VecDeque<Queued>,
+    bytes: Bytes,
+}
+
+pub(super) struct RelayCarrier {
+    scope: Scope,
+    rx: [Replay; 2],
+    tx: [u64; 2],
+    send: [Zeroizing<[u8; 32]>; 2],
+    receive: [Zeroizing<[u8; 32]>; 2],
+    promoted: Option<u64>,
+}
+
+impl Forwarding {
+    fn has_space(&self, direction: u8, class: FrameClass) -> bool {
+        // Reserve control space in either direction even when one endpoint
+        // produces all the data.
+        let reserved = usize::from(class == FrameClass::Data);
+        self.queue.len() < MAX_QUEUE - reserved && self.queue.iter().filter(|queued| {
+            queued.header.direction == direction
+        }).count() < MAX_DIRECTION - reserved
+    }
+
+    fn next(&self, scope: Scope, direction: Option<u8>) -> Option<usize> {
+        self.queue.iter().enumerate().filter(|(_, item)| {
+            item.scope == scope.nonce && direction.is_none_or(|side| side == item.header.direction)
+        }).min_by_key(|(_, item)| item.header.class == FrameClass::Data).map(|(index, _)| index)
+    }
+}
+
+impl RelayCarrier {
+    /// Call only after confirming that ingress is this member's current
+    /// authenticated direct leg. A failed queue operation consumes no sequence.
+    pub(super) fn receive(
+        &mut self, output: &mut Forwarding, member: MemberId, wire: &[u8],
+    ) -> Option<()> {
+        let header = Header::parse(self.scope, wire)?;
+        let side = usize::from(header.direction);
+        if header.hop != 1 || member != self.scope.endpoints[side]
+            || !self.rx[side].might_accept(header.sequence)
+            || !output.has_space(header.direction, header.class)
+            || self.scope.transfer != [0; 32] && self.promoted.is_none() && header.class == FrameClass::Data
+        {
+            return None;
+        }
+        let mut storage = vec![0; header.size].into_boxed_slice();
+        open(header, &self.receive[side], wire, &mut storage)?;
+        if !header.class.accepts(&storage) {
+            return None;
+        }
+        output.queue.push_back(Queued { scope: self.scope.nonce, header, body: storage });
+        self.rx[side].commit(header.sequence);
+        Some(())
+    }
+
+    /// The dispatcher spends the room allowance and offers one physical
+    /// send. Backpressure keeps the immutable inner frame in its queue.
+    fn dispatch(
+        &mut self, queue: &mut Forwarding, now_ms: u64, target: MemberId, out: &mut [u8],
+        submit: impl FnOnce(&[u8]) -> bool,
+    ) -> Option<usize> {
+        let side = self.scope.endpoints.iter().position(|&member| member == target)? ^ 1;
+        let item = queue.next(self.scope, Some(side as u8))?;
+        let queued = queue.queue.get(item)?;
+        let size = queued.header.size;
+        let frame_len = size + HEADER + TAG;
+        let mut budget = queue.bytes.clone();
+        if frame_len > out.len() || !budget.spend(now_ms, frame_len + 28) {
+            return None;
+        }
+        let sequence = self.tx[side].checked_add(1)?;
+        let header = Header { hop: 0, sequence, ..queued.header };
+        out[HEADER..HEADER + size].copy_from_slice(&queued.body);
+        let len = seal(header, self.scope, &self.send[side], size, out)?;
+        self.tx[side] = sequence;
+        if !submit(&out[..len]) {
+            return None;
+        }
+        queue.bytes = budget;
+        queue.queue.remove(item);
+        Some(len)
+    }
+
+    #[cfg(test)]
+    fn forward(
+        &mut self, queue: &mut Forwarding, now_ms: u64, target: MemberId, out: &mut [u8],
+    ) -> Option<usize> {
+        self.dispatch(queue, now_ms, target, out, |_| true)
+    }
+
+    pub(super) fn purge(self, queue: &mut Forwarding) {
+        queue.queue.retain(|item| item.scope != self.scope.nonce);
+    }
+}
+
+const SCOPE_BYTES: usize = 144;
+const KEY_BYTES: usize = 32;
+pub(super) const GRANT_PAYLOAD: usize = SCOPE_BYTES + 4 * KEY_BYTES;
+
+impl Scope {
+    fn encode(self, out: &mut [u8]) {
+        out[0..16].copy_from_slice(&self.room);
+        out[16..24].copy_from_slice(&self.term.to_be_bytes());
+        out[24..32].copy_from_slice(&self.roster.to_be_bytes());
+        out[32..48].copy_from_slice(&self.nonce);
+        out[48..56].copy_from_slice(&self.consent_revision.to_be_bytes());
+        out[56..72].copy_from_slice(&self.endpoints[0]);
+        out[72..88].copy_from_slice(&self.endpoints[1]);
+        out[88..104].copy_from_slice(&self.relay);
+        out[104..136].copy_from_slice(&self.transfer);
+        out[136..144].copy_from_slice(&self.serial.to_be_bytes());
+    }
+
+    fn decode(wire: &[u8]) -> Option<Self> {
+        Some(Self {
+            room: wire.get(0..16)?.try_into().ok()?,
+            term: u64::from_be_bytes(wire.get(16..24)?.try_into().ok()?),
+            roster: u64::from_be_bytes(wire.get(24..32)?.try_into().ok()?),
+            nonce: wire.get(32..48)?.try_into().ok()?,
+            consent_revision: u64::from_be_bytes(wire.get(48..56)?.try_into().ok()?),
+            endpoints: [wire.get(56..72)?.try_into().ok()?, wire.get(72..88)?.try_into().ok()?],
+            relay: wire.get(88..104)?.try_into().ok()?,
+            transfer: wire.get(104..136)?.try_into().ok()?,
+            serial: u64::from_be_bytes(wire.get(136..144)?.try_into().ok()?),
+        })
+    }
+
+    fn authorized(self, roster: &Roster, consent: Consent, promoted: Option<u64>) -> bool {
+        match promoted {
+            None => self.matches(roster, consent),
+            Some(generation) => roster.generation() == generation
+                && consent.belongs_to(roster, self.room, self.term)
+                && self.consent_revision == consent.revision
+                && !self.endpoints.contains(&self.relay) && consent.allows(roster, self.relay)
+                && self.endpoints.iter().all(|id| roster.members().binary_search(id).is_ok()),
+        }
+    }
+
+    /// Seal this material separately to each authenticated recipient.
+    /// An endpoint never receives the other endpoint's ingress key.
+    pub(super) fn material(
+        self, member: MemberId, secret: &[u8; 32], out: &mut [u8; GRANT_PAYLOAD],
+    ) -> Option<()> {
+        self.encode(out);
+        let keys = &mut out[SCOPE_BYTES..];
+        keys.fill(0);
+        if member == self.relay {
+            for side in [0, 1] {
+                for hop in [0, 1] {
+                    let key = self.key(secret, side, hop);
+                    let offset = (2 * usize::from(side) + usize::from(hop)) * KEY_BYTES;
+                    keys[offset..offset + KEY_BYTES].copy_from_slice(&key[..]);
+                }
+            }
+        } else {
+            let side = self.endpoints.iter().position(|&id| id == member)? as u8;
+            keys[..KEY_BYTES].copy_from_slice(&self.key(secret, side, 1)[..]);
+            keys[KEY_BYTES..2 * KEY_BYTES].copy_from_slice(&self.key(secret, side ^ 1, 0)[..]);
+        }
+        Some(())
+    }
+}
+
+/// Installed only from a typed, authenticated current roster control.
+pub(super) enum Installed {
+    Endpoint(Box<EndpointCarrier>),
+    Relay(Box<RelayCarrier>),
+}
+
+impl Installed {
+    pub(super) fn decode(
+        roster: &Roster, consent: Consent, room: [u8; 16], term: u64,
+        member: MemberId, wire: &[u8; GRANT_PAYLOAD], standby: Option<[u8; 32]>,
+    ) -> Option<Self> {
+        let scope = Scope::decode(wire)?;
+        if scope.room != room || !scope.matches(roster, consent) {
+            return None;
+        }
+        match standby {
+            Some(transfer) if scope.transfer == transfer && transfer != [0; 32]
+                && scope.term == term.checked_add(1)? => {}
+            None if scope.transfer == [0; 32] && scope.term == term => {}
+            _ => return None,
+        }
+        let key = |index: usize| -> Option<Zeroizing<[u8; KEY_BYTES]>> {
+            let start = SCOPE_BYTES + index * KEY_BYTES;
+            let value = wire.get(start..start + KEY_BYTES)?;
+            let value: [u8; KEY_BYTES] = value.try_into().ok()?;
+            (value != [0; KEY_BYTES]).then_some(Zeroizing::new(value))
+        };
+        if member == scope.relay {
+            Some(Self::Relay(Box::new(RelayCarrier {
+                scope, rx: std::array::from_fn(|_| Replay::default()), tx: [0; 2],
+                send: [key(0)?, key(2)?], receive: [key(1)?, key(3)?], promoted: None,
+            })))
+        } else {
+            let side = scope.endpoints.iter().position(|&id| id == member)? as u8;
+            if wire[SCOPE_BYTES + 2 * KEY_BYTES..] != [0; 2 * KEY_BYTES] {
+                return None;
+            }
+            Some(Self::Endpoint(Box::new(EndpointCarrier {
+                scope, side, tx: 0, rx: Replay::default(), send: key(0)?, receive: key(1)?,
+            })))
+        }
+    }
+}
+
+
+pub struct Intent {
+    member: MemberId,
+    room: [u8; 16],
+    term: u64,
+    generation: u64,
+    allowed: bool,
+}
+
+impl Intent {
+    pub(super) fn new(
+        member: MemberId, room: [u8; 16], term: u64, generation: u64, allowed: bool,
+    ) -> Self {
+        Self { member, room, term, generation, allowed }
+    }
+}
+
+use super::member_control::MemberControl;
+use super::Entropy;
+
+struct Allocation {
+    scope: Scope,
+    // Promoted routes already have their local carriers. Their slot lasts
+    // until the same route is removed, and its grant cannot be reissued.
+    secret: Option<Zeroizing<[u8; 32]>>,
+    chair_life: Option<std::sync::Arc<()>>,
+}
+
+/// Coordinator-only policy for one sealed roster. Product code keeps one
+/// instance for the room and obtains intents from its admitted member links.
+pub struct AllocationPool {
+    roster: Roster,
+    room: [u8; 16],
+    term: u64,
+    limit: usize,
+    consent: Consent,
+    allocations: [Option<Box<Allocation>>; 3],
+    standby: [Option<Box<Allocation>>; 3],
+    sequence: u64,
+}
+
+impl AllocationPool {
+    pub fn new(roster: Roster, room: [u8; 16], term: u64, capacity: u8) -> Option<Self> {
+        if !(4..=8).contains(&capacity)
+            || roster.members().len() > usize::from(capacity)
+            || room == [0; 16] || term == 0
+        {
+            return None;
+        }
+        Some(Self {
+            roster, room, term, limit: usize::from((capacity - 1) / 2),
+            consent: Consent::new(&roster, room, term, 1, 0)?,
+            allocations: [None, None, None], standby: [None, None, None], sequence: 0,
+        })
+    }
+
+    pub fn consent(&self) -> Consent {
+        self.consent
+    }
+
+    pub fn record_intent(&mut self, intent: Intent) -> Option<bool> {
+        let index = self.roster.members().binary_search(&intent.member).ok()?;
+        if (intent.room, intent.term, intent.generation) != (self.room, self.term, self.roster.generation())
+            || intent.member == self.roster.coordinator()
+        {
+            return None;
+        }
+        let bit = 1 << index;
+        let next = if intent.allowed { self.consent.mask | bit } else { self.consent.mask & !bit };
+        if next == self.consent.mask {
+            return Some(false);
+        }
+        self.consent.revision = self.consent.revision.checked_add(1)?;
+        self.consent.mask = next;
+        // A new consent snapshot fences old scopes. Send replacements only
+        // after peers have consumed the new authenticated roster consent.
+        self.allocations.fill_with(|| None);
+        self.standby.fill_with(|| None);
+        Some(true)
+    }
+
+    pub fn allocate(
+        &mut self, endpoints: [MemberId; 2], routes: &[RouteOption], entropy: &mut impl Entropy,
+    ) -> Option<u8> {
+        self.allocate_for(endpoints, routes, None, entropy)
+    }
+
+    pub fn allocate_standby(
+        &mut self, endpoints: [MemberId; 2], routes: &[RouteOption],
+        standby: &Standby, entropy: &mut impl Entropy,
+    ) -> Option<u8> {
+        if standby.room != self.room || standby.term != self.term.checked_add(1)?
+            || standby.roster != self.roster.generation()
+        {
+            return None;
+        }
+        self.allocate_for(endpoints, routes, Some(standby), entropy)
+    }
+
+    /// Initialize the new coordinator's first pool with the consent carried
+    /// through the verified transfer. Each promoted route reserves its old
+    /// allocation against this pool before the room resumes allocating.
+    pub fn install_promoted_consent(&mut self, consent: Consent, promotion: &Promotion, now: u64) -> bool {
+        if self.sequence != 0 || self.consent.revision != 1 || self.consent.mask != 0
+            || !promotion.current_for(self.roster.coordinator(), now)
+            || !promotion.matches_new(&self.roster) || self.room != promotion.standby.room
+            || !consent.belongs_to(&self.roster, self.room, self.term) || self.term != promotion.standby.term
+        {
+            return false;
+        }
+        self.consent = consent;
+        true
+    }
+
+    pub fn reserve_promoted(&mut self, path: &EndpointPath, promotion: &Promotion, now: u64) -> bool {
+        let scope = path.carrier.scope;
+        let local = scope.endpoints[usize::from(path.carrier.side)];
+        if self.roster.coordinator() != local || self.room != scope.room || self.term != scope.term
+            || path.promoted != Some(self.roster.generation()) || !promotion.permits(scope, local, now)
+            || !scope.authorized(&self.roster, self.consent, path.promoted)
+            || self.allocations.iter().chain(&self.standby).flatten().any(|item| {
+                item.scope.endpoints == scope.endpoints || item.scope.relay == scope.relay
+            })
+        {
+            return false;
+        }
+        let Some(slot) = (0..self.limit).find(|&index| {
+            self.allocations[index].is_none() && self.standby[index].is_none()
+        }) else { return false };
+        self.sequence = self.sequence.max(scope.serial);
+        self.allocations[slot] = Some(Box::new(Allocation { scope, secret: None, chair_life: None }));
+        true
+    }
+
+    pub fn clear_standby(&mut self) {
+        self.standby.fill_with(|| None);
+    }
+
+    fn allocate_for(
+        &mut self, mut endpoints: [MemberId; 2], routes: &[RouteOption],
+        standby: Option<&Standby>, entropy: &mut impl Entropy,
+    ) -> Option<u8> {
+        endpoints.sort_unstable();
+        let active = self.allocations.iter().position(|item| {
+            item.as_ref().is_some_and(|item| item.scope.endpoints == endpoints)
+        });
+        if active.is_some() && standby.is_none()
+            || self.standby.iter().flatten().any(|item| item.scope.endpoints == endpoints)
+            || routes.len() > 8
+        {
+            return None;
+        }
+        let slot = active.or_else(|| (0..self.limit).find(|&index| {
+            self.allocations[index].is_none() && self.standby[index].is_none()
+        }))?;
+        if self.standby[slot].is_some() {
+            return None;
+        }
+        let mut available = [RouteOption {
+            relay: [0; 16], leg_rtt_ms: [0; 2], spare_bytes_per_second: 0,
+        }; 8];
+        for (destination, route) in available.iter_mut().zip(routes) {
+            let busy = self.allocations.iter().chain(&self.standby).flatten().any(|item| {
+                item.scope.relay == route.relay && item.scope.endpoints != endpoints
+            });
+            if !busy && active.is_none_or(|index| {
+                self.allocations[index].as_ref().is_some_and(|item| item.scope.relay == route.relay)
+            }) {
+                *destination = *route;
+            }
+        }
+        let relay = choose_relay(&self.roster, self.consent, endpoints, &available)?;
+        let sequence = self.sequence.checked_add(1)?;
+        let mut random = Zeroizing::new([0; 32]);
+        entropy.fill(&mut random[..]).ok()?;
+        let hash = Hkdf::<Sha256>::new(Some(&self.room), &random[..]);
+        let mut nonce = [0; 16];
+        hash.expand_multi_info(
+            &[b"multi/v6/relay/route", &self.term.to_be_bytes(), &sequence.to_be_bytes()],
+            &mut nonce,
+        ).ok()?;
+        let scope = Scope {
+            room: self.room, term: standby.map_or(self.term, |next| next.term), roster: self.roster.generation(),
+            nonce, serial: sequence, consent_revision: self.consent.revision, endpoints, relay,
+            transfer: standby.map_or([0; 32], |next| next.transfer),
+        };
+        if !scope.matches(&self.roster, self.consent) || standby.is_some_and(|next| !next.permits(scope)) {
+            return None;
+        }
+        self.sequence = sequence;
+        let entries = if standby.is_some() { &mut self.standby } else { &mut self.allocations };
+        entries[slot] = Some(Box::new(Allocation { scope, secret: Some(random), chair_life: None }));
+        Some(slot as u8)
+    }
+
+    /// Read a same-term allocation identifier before distributing its
+    /// grants. Delayed teardown cannot free a replacement in that slot.
+    pub fn allocation_serial(&self, slot: u8) -> Option<u64> {
+        Some(self.allocations.get(usize::from(slot))?.as_ref()?.scope.serial)
+    }
+
+    pub fn standby_serial(&self, slot: u8) -> Option<u64> {
+        Some(self.standby.get(usize::from(slot))?.as_ref()?.scope.serial)
+    }
+
+    pub fn release(&mut self, serial: u64) -> bool {
+        let Some(slot) = self.allocations.iter_mut().chain(&mut self.standby).find(|item| {
+            item.as_ref().is_some_and(|item| item.scope.serial == serial)
+        }) else { return false };
+        *slot = None;
+        true
+    }
+
+    pub fn seal_grant(&self, slot: u8, control: &mut MemberControl, out: &mut [u8]) -> Option<usize> {
+        self.seal_allocation(self.allocations.get(usize::from(slot))?.as_deref()?, control, out)
+    }
+
+    pub fn seal_standby(&self, slot: u8, control: &mut MemberControl, out: &mut [u8]) -> Option<usize> {
+        self.seal_allocation(self.standby.get(usize::from(slot))?.as_deref()?, control, out)
+    }
+
+    /// The old chair is the issuer, so its copy never crosses a member
+    /// control. Both the local endpoint and its missing physical leg are
+    /// created once against the exact signed standby allocation.
+    #[inline(never)]
+    pub fn begin_staying_chair(
+        &mut self, serial: u64, standby: &Standby, chair: &mut super::former_chair::FormerChairProbe,
+        intermediary: &MemberControl, now: u64, entropy: &mut impl Entropy,
+    ) -> Option<(Box<EndpointPath>, Box<AdmittedRelayLeg>)> {
+        let allocation = self.standby.iter_mut().flatten().find(|item| item.scope.serial == serial)?;
+        let scope = allocation.scope;
+        let local = standby.staying.as_ref()?.chair;
+        if allocation.chair_life.is_some() || intermediary.relay_roster()? != self.roster || !standby.permits(scope)
+            || chair.local_member() != local || intermediary.grant().member != scope.relay
+            || !scope.matches(&self.roster, self.consent)
+        {
+            return None;
+        }
+        let leg = AdmittedRelayLeg::start(scope, standby, intermediary, now, entropy)?;
+        if leg.local != local {
+            return None;
+        }
+        let mut payload = Zeroizing::new([0; GRANT_PAYLOAD]);
+        scope.material(local, allocation.secret.as_ref()?, &mut payload)?;
+        let Installed::Endpoint(carrier) = Installed::decode(
+            &self.roster, self.consent, self.room, self.term, local, &payload, Some(standby.transfer),
+        )? else { return None };
+        let mut path = chair.start_relay(carrier, now, entropy)?;
+        let life = std::sync::Arc::new(());
+        path.former_allocation = Some(std::sync::Arc::downgrade(&life));
+        allocation.chair_life = Some(life);
+        Some((path, leg))
+    }
+
+    fn seal_allocation(&self, item: &Allocation, control: &mut MemberControl, out: &mut [u8]) -> Option<usize> {
+        let grant = control.grant();
+        if grant.room != self.room || grant.coordinator_generation != self.term
+            || control.relay_roster()? != self.roster
+        {
+            return None;
+        }
+        let mut payload = Zeroizing::new([0; GRANT_PAYLOAD]);
+        item.scope.material(grant.member, item.secret.as_ref()?, &mut payload)?;
+        control.seal_relay_material(&payload, out)
+    }
+}
+
+
+use super::pairs::{PairIdentity, ProbeKey, RouteProof, PROBE_LEN};
+
+/// One proof for an authenticated grant. Its route identity is the grant,
+/// independent of the relay's actual socket address.
+pub struct EndpointPath {
+    carrier: Box<EndpointCarrier>,
+    proof: Box<RouteProof<[u8; 16]>>,
+    until: u64,
+    pub(super) lifetime: std::sync::Arc<()>,
+    promoted: Option<u64>,
+    former_owner: Option<std::sync::Weak<()>>,
+    pub(super) former_allocation: Option<std::sync::Weak<()>>,
+    former_bound: bool,
+}
+
+impl EndpointPath {
+    pub(super) fn start(
+        carrier: Box<EndpointCarrier>, identity: PairIdentity, migration: &[u8; 32],
+        now: u64, entropy: &mut impl Entropy,
+    ) -> Option<Self> {
+        let scope = carrier.scope;
+        if scope.room != identity.room || scope.endpoints != identity.members
+            || scope.term < identity.coordinator_generation || scope.roster != identity.roster_generation
+        {
+            return None;
+        }
+        let mut binding = [0; SCOPE_BYTES];
+        scope.encode(&mut binding);
+        let mut key = Zeroizing::new([0; 32]);
+        Hkdf::<Sha256>::new(Some(&scope.nonce), migration).expand_multi_info(
+            &[b"multi/v6/relay/path-proof", &binding], &mut key[..],
+        ).ok()?;
+        let mut challenge = [0; 16];
+        entropy.fill(&mut challenge).ok()?;
+        let until = now.checked_add(super::recovery::PROOF_WINDOW_MS)?;
+        let lifetime = u32::try_from(super::recovery::PROOF_WINDOW_MS).ok()?;
+        let key = ProbeKey::new(identity, scope.endpoints[usize::from(carrier.side)], &key, lifetime)?;
+        let proof = Box::new(RouteProof::new(key, challenge, until)?);
+        Some(Self { carrier, proof, until, lifetime: std::sync::Arc::new(()), promoted: None,
+            former_owner: None, former_allocation: None, former_bound: false })
+    }
+
+    fn live_leg(&self, roster: &Roster, consent: Consent, leg: DirectLeg<'_>) -> bool {
+        let scope = self.carrier.scope;
+        (self.promoted.is_some() || self.former_allocation.as_ref().is_none_or(|live| live.strong_count() != 0))
+            && scope.authorized(roster, consent, self.promoted) && leg.remote == scope.relay
+            // The proved physical leg can keep its old pair keys while
+            // the logical relay grant and inner pair move to the new term.
+            && leg.fits(scope, scope.endpoints[usize::from(self.carrier.side)])
+    }
+
+    pub fn prove(
+        &mut self, (roster, consent): (&Roster, Consent), leg: DirectLeg<'_>, now: u64, out: &mut [u8],
+    ) -> Option<(SocketAddrV4, usize)> {
+        if !self.live_leg(roster, consent, leg) {
+            return None;
+        }
+        let proof = self.proof.probe(now)?;
+        Some((leg.endpoint, self.carrier.wrap(FrameClass::Proof, &proof, out)?))
+    }
+
+    /// Returns at most one sealed proof reply. The caller submits it on the
+    /// same admitted direct leg used for this grant.
+    pub fn open_proof(
+        &mut self, (roster, consent): (&Roster, Consent), leg: DirectLeg<'_>,
+        (source, frame): (SocketAddrV4, &[u8]), now: u64, out: &mut [u8],
+    ) -> Option<Option<usize>> {
+        if leg.endpoint != source || !self.live_leg(roster, consent, leg) || now >= self.until {
+            return None;
+        }
+        let mut proof = [0; PROBE_LEN];
+        let (class, len) = self.carrier.unwrap(FrameClass::Proof, frame, &mut proof)?;
+        if class != FrameClass::Proof || len != PROBE_LEN {
+            return None;
+        }
+        let action = self.proof.receive_carrier(self.carrier.scope.nonce, &proof, now)?;
+        if let Some(reply) = action.reply {
+            Some(Some(self.carrier.wrap(FrameClass::Proof, &reply, out)?))
+        } else {
+            Some(None)
+        }
+    }
+
+    pub fn proved(&self) -> bool {
+        self.proof.route().is_some()
+    }
+
+    pub fn relay(&self) -> MemberId {
+        self.carrier.scope.relay
+    }
+
+    pub(super) fn former_binding(
+        &self, (pair, transfer, owner): (PairIdentity, [u8; 32], std::sync::Weak<()>), leg: DirectLeg<'_>,
+        (roster, consent): (&Roster, Consent), now: u64,
+    ) -> Option<(RouteBinding, SocketAddrV4)> {
+        let scope = self.carrier.scope;
+        if self.former_bound || !self.former_owner.as_ref()?.ptr_eq(&owner) || now >= self.until || !self.proved() || scope.transfer != transfer
+            || scope.room != pair.room || scope.endpoints != pair.members
+            || scope.term != pair.coordinator_generation.checked_add(1)?
+            || scope.roster != pair.roster_generation || !self.live_leg(roster, consent, leg)
+        {
+            return None;
+        }
+        Some((RouteBinding { member: scope.relay, nonce: scope.nonce, transfer }, leg.endpoint))
+    }
+
+    pub(super) fn set_former_owner(&mut self, owner: std::sync::Weak<()>) {
+        self.former_owner = Some(owner);
+    }
+
+    pub(super) fn can_activate_former(
+        &self, leg: &AdmittedRelayLeg, staged: &super::shadow_control::ShadowControl, now: u64,
+    ) -> bool {
+        let scope = self.carrier.scope;
+        self.former_bound && self.promoted.is_none() && self.proved() && scope == leg.scope
+            && leg.direct_leg(now).is_some() && leg.local == staged.member && leg.chair == staged.member
+            && staged.route.matches_relay_lives(&self.lifetime, &leg.live)
+            && staged.relay_binding() == Some(RouteBinding {
+                member: scope.relay, nonce: scope.nonce, transfer: scope.transfer,
+            })
+    }
+
+    pub(super) fn activate_former(&mut self, leg: &mut AdmittedRelayLeg, generation: u64) {
+        self.promoted = Some(generation);
+        leg.promoted = true;
+    }
+
+    /// Create the active data plane once, from the newly attached member
+    /// control. Loss of that control also invalidates the traffic session.
+    pub fn former_pair(
+        &self, control: &mut MemberControl, now: u64, entropy: &mut impl Entropy,
+    ) -> Option<Box<PairSession>> {
+        if !self.former_bound {
+            return None;
+        }
+        let scope = self.carrier.scope;
+        let identity = PairIdentity { room: scope.room, pair: scope.nonce, coordinator_generation: scope.term,
+            roster_generation: self.promoted?, members: scope.endpoints };
+        control.former_relay_pair(RouteBinding {
+            member: scope.relay, nonce: scope.nonce, transfer: scope.transfer,
+        }, identity, scope.stamp(), now, entropy)
+    }
+
+    pub(super) fn bind_former(&mut self) {
+        self.former_bound = true;
+    }
+
+    /// The ordinary shadow or active decoder still verifies the inner
+    /// message. The carrier cannot confer admission or membership.
+    pub fn wrap_former_control(
+        &mut self, (roster, consent): (&Roster, Consent), leg: DirectLeg<'_>, inner: &[u8], out: &mut [u8],
+    ) -> Option<(SocketAddrV4, usize)> {
+        if !self.former_bound || !self.live_leg(roster, consent, leg) || !inner.starts_with(b"EDMI\x01") {
+            return None;
+        }
+        Some((leg.endpoint, self.carrier.wrap(FrameClass::Control, inner, out)?))
+    }
+
+    pub fn open_former_control(
+        &mut self, (roster, consent): (&Roster, Consent), leg: DirectLeg<'_>,
+        source: SocketAddrV4, wire: &[u8], out: &mut [u8],
+    ) -> Option<usize> {
+        if !self.former_bound || leg.endpoint != source || !self.live_leg(roster, consent, leg) {
+            return None;
+        }
+        let (_, size) = self.carrier.unwrap(FrameClass::Control, wire, out)?;
+        out[..size].starts_with(b"EDMI\x01").then_some(size)
+    }
+
+    pub(super) fn returning_leg(
+        &self, pair: &PairSession, local: MemberId, (roster, consent): (&Roster, Consent),
+        leg: DirectLeg<'_>, now: u64,
+    ) -> Option<(RouteBinding, SocketAddrV4)> {
+        let scope = self.carrier.scope;
+        let identity = pair.identity();
+        if now >= self.until || !self.proved() || scope.transfer == [0; 32]
+            || scope.term != identity.coordinator_generation.checked_add(1)?
+            || identity.members != scope.endpoints || identity.roster_generation != scope.roster
+            || !pair.relay_grant_matches(self.stamp()) || !scope.matches(roster, consent)
+            || self.relay() != leg.remote || !leg.fits(scope, local)
+        {
+            return None;
+        }
+        Some((RouteBinding { member: scope.relay, nonce: scope.nonce, transfer: scope.transfer }, leg.endpoint))
+    }
+}
+
+
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+fn direct_test_matches(value: &str, members: [MemberId; 2]) -> bool {
+    fn member(value: &str) -> Option<MemberId> {
+        if value.len() != 32 || !value.is_ascii() {
+            return None;
+        }
+        let mut bytes = [0; 16];
+        for (index, slot) in bytes.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(value.get(index * 2..index * 2 + 2)?, 16).ok()?;
+        }
+        (bytes != [0; 16]).then_some(bytes)
+    }
+
+    value.split_once(':').is_some_and(|(first, second)| {
+        let pair = [member(first), member(second)];
+        pair == [Some(members[0]), Some(members[1])] || pair == [Some(members[1]), Some(members[0])]
+    })
+}
+
+/// Desktop-only fixture input. Read at pair creation. Never logs the value.
+pub(super) fn blocks_direct(_members: [MemberId; 2]) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    {
+        std::env::var("EDEN_P2P_TEST_BLOCK_DIRECT_PAIR")
+            .is_ok_and(|value| direct_test_matches(&value, _members))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+
+use std::net::SocketAddrV4;
+
+#[derive(Clone, Copy)]
+pub struct DirectLeg<'a> {
+    proof: LegProof<'a>,
+    room: [u8; 16],
+    term: u64,
+    members: [MemberId; 2],
+    remote: MemberId,
+    endpoint: SocketAddrV4,
+}
+
+#[derive(Clone, Copy)]
+enum LegProof<'a> {
+    Pair(&'a PairSession),
+    Admission(&'a AdmittedRelayLeg),
+}
+
+impl<'a> DirectLeg<'a> {
+    pub(super) fn new(pair: &'a PairSession, identity: PairIdentity, local_side: u8, endpoint: SocketAddrV4) -> Self {
+        Self {
+            proof: LegProof::Pair(pair), room: identity.room, term: identity.coordinator_generation, members: identity.members,
+            remote: identity.members[usize::from(local_side ^ 1)], endpoint,
+        }
+    }
+
+    pub(super) fn admitted_until(self) -> Option<u64> {
+        match self.proof {
+            LegProof::Pair(_) => None,
+            LegProof::Admission(leg) => Some(leg.until),
+        }
+    }
+
+    pub(super) fn lifetime(self) -> Option<std::sync::Weak<()>> {
+        match self.proof {
+            LegProof::Pair(pair) => pair.relay_lifetime(),
+            LegProof::Admission(leg) => Some(std::sync::Arc::downgrade(&leg.live)),
+        }
+    }
+
+    fn fits(self, scope: Scope, local: MemberId) -> bool {
+        let proved = match self.proof {
+            LegProof::Pair(pair) => pair.relay_leg_live(),
+            LegProof::Admission(leg) => leg.scope == scope,
+        };
+        proved && self.room == scope.room
+            && (self.term == scope.term || scope.transfer != [0; 32] && self.term.checked_add(1) == Some(scope.term))
+            && self.members.contains(&local)
+            && (self.remote == scope.relay || scope.endpoints.contains(&self.remote))
+            && local != self.remote && self.endpoint.port() != 0
+    }
+}
+
+/// The old chair and intermediary prove this leg on their room sockets. A
+/// control channel or its source tuple alone does not qualify as a direct leg.
+pub struct AdmittedRelayLeg {
+    scope: Scope,
+    proof: Box<RouteProof>,
+    chair: MemberId,
+    local: MemberId,
+    live: std::sync::Arc<()>,
+    snapshot: std::sync::Weak<()>,
+    until: u64,
+    promoted: bool,
+}
+
+impl AdmittedRelayLeg {
+    #[inline(never)]
+    fn start(scope: Scope, standby: &Standby, control: &MemberControl, now: u64, entropy: &mut impl Entropy) -> Option<Box<Self>> {
+        let staying = standby.staying.as_ref()?;
+        let chair = staying.chair;
+        if !standby.permits(scope) || !scope.endpoints.contains(&chair) {
+            return None;
+        }
+        let term = scope.term.checked_sub(1)?;
+        let mut binding = [0; SCOPE_BYTES];
+        scope.encode(&mut binding);
+        let (side, secret) = control.former_relay_leg_key((scope.room, term, scope.roster), chair, scope.relay,
+            (staying.attempt, scope.transfer), &binding)?;
+        let local = match side {
+            super::member_control::MemberSide::Coordinator => chair,
+            super::member_control::MemberSide::Member => scope.relay,
+        };
+        let mut members = [chair, scope.relay];
+        members.sort_unstable();
+        let identity = PairIdentity { room: scope.room, pair: scope.nonce, coordinator_generation: term,
+            roster_generation: scope.roster, members };
+        let mut challenge = [0; 16];
+        entropy.fill(&mut challenge).ok()?;
+        let duration = super::recovery::PROOF_WINDOW_MS;
+        let until = now.checked_add(duration)?;
+        let key = ProbeKey::new(identity, local, &secret, u32::try_from(duration).ok()?)?;
+        Some(Box::new(Self { scope, proof: Box::new(RouteProof::new(key, challenge, until)?),
+            chair, local, live: std::sync::Arc::new(()), snapshot: standby.snapshot.clone(), until, promoted: false }))
+    }
+
+    pub fn probe(&mut self, now: u64) -> Option<[u8; PROBE_LEN]> {
+        (self.snapshot.strong_count() != 0 && !self.promoted).then_some(())?;
+        self.proof.probe(now)
+    }
+
+    pub fn receive(&mut self, source: SocketAddrV4, frame: &[u8], now: u64) -> Option<super::pairs::ProbeAction> {
+        (self.snapshot.strong_count() != 0 && !self.promoted).then_some(())?;
+        self.proof.receive(source, frame, now)
+    }
+
+    pub fn direct_leg(&self, now: u64) -> Option<DirectLeg<'_>> {
+        if !self.promoted && (now >= self.until || self.snapshot.strong_count() == 0) {
+            return None;
+        }
+        let remote = if self.local == self.chair { self.scope.relay } else { self.chair };
+        Some(DirectLeg { proof: LegProof::Admission(self), room: self.scope.room, term: self.scope.term.checked_sub(1)?,
+            members: [self.local, remote], remote, endpoint: self.proof.route()? })
+    }
+
+    pub fn promote(&mut self, authorization: &Promotion, now: u64) -> bool {
+        if self.promoted || self.direct_leg(now).is_none() || !authorization.permits(self.scope, self.local, now) {
+            return false;
+        }
+        self.promoted = true;
+        true
+    }
+}
+
+/// Transient forwarding state for the one consenting seat. The physical
+/// caller retains one room-wide byte/send budget outside this type and must
+/// submit every returned datagram at most once, after ordinary room work.
+pub struct RelayForwarder {
+    local: MemberId,
+    permitted: bool,
+    current: Option<Box<RelayCarrier>>,
+    standby: Option<Box<RelayCarrier>>,
+    forwarding: Forwarding,
+    last_grant: (u64, u64, u64),
+    last_standby: (u64, u64, u64),
+    last_admitted_leg: (u64, u64, u64),
+}
+
+impl RelayForwarder {
+    #[inline(never)]
+    pub fn new(local: MemberId) -> Box<Self> {
+        Box::new(Self {
+            local, permitted: false, current: None, standby: None,
+            forwarding: Forwarding::default(), last_grant: (0, 0, 0), last_standby: (0, 0, 0), last_admitted_leg: (0, 0, 0),
+        })
+    }
+
+    pub fn set_consent(&mut self, permit: bool) {
+        self.permitted = permit;
+        if !permit {
+            self.clear();
+        }
+    }
+
+    pub fn install(
+        &mut self, control: &mut MemberControl, consent: Consent, frame: &[u8],
+    ) -> Option<()> {
+        if !self.permitted {
+            return None;
+        }
+        let own = control.grant();
+        if own.member != self.local {
+            return None;
+        }
+        let (sequence, payload) = control.open_relay_material(frame)?;
+        let Installed::Relay(carrier) = Installed::decode(
+            &control.relay_roster()?, consent, own.room, own.coordinator_generation,
+            self.local, &payload, None,
+        )? else { return None };
+        let stamp = carrier.scope.stamp();
+        if stamp <= self.last_grant {
+            return None;
+        }
+        self.clear();
+        self.current = Some(carrier);
+        self.last_grant = stamp;
+        control.commit_relay_material(sequence);
+        Some(())
+    }
+
+    pub fn install_standby(
+        &mut self, control: &mut MemberControl, consent: Consent,
+        frame: &[u8], standby: &Standby,
+    ) -> Option<()> {
+        if !self.permitted || control.grant().member != self.local {
+            return None;
+        }
+        let (sequence, payload) = control.open_relay_material(frame)?;
+        let Installed::Relay(carrier) = standby.open(control, consent, &payload)? else { return None };
+        let stamp = carrier.scope.stamp();
+        if stamp <= self.last_standby || self.current.as_ref().is_some_and(|current| {
+            current.scope.endpoints != carrier.scope.endpoints
+        }) {
+            return None;
+        }
+        self.clear_standby();
+        self.standby = Some(carrier);
+        self.last_standby = stamp;
+        control.commit_relay_material(sequence);
+        Some(())
+    }
+
+    /// The relay derives its physical witness on the old chair's authenticated
+    /// member control, then proves the actual UDP endpoint independently.
+    pub fn begin_admitted_leg(
+        &mut self, control: &MemberControl, standby: &Standby, now: u64, entropy: &mut impl Entropy,
+    ) -> Option<Box<AdmittedRelayLeg>> {
+        let scope = self.standby.as_ref()?.scope;
+        if !self.permitted || scope.relay != self.local || scope.stamp() <= self.last_admitted_leg
+            || !control.owns_snapshot(&standby.snapshot)
+        {
+            return None;
+        }
+        let leg = AdmittedRelayLeg::start(scope, standby, control, now, entropy)?;
+        if leg.local != self.local {
+            return None;
+        }
+        self.last_admitted_leg = scope.stamp();
+        Some(leg)
+    }
+
+    /// Preserve the standby grant's authenticated session and wire counters.
+    /// The successor's independent lease and Installed checks still gate admission.
+    pub fn promote(&mut self, promotion: &Promotion, now: u64) -> bool {
+        if !self.permitted || self.standby.as_ref().is_none_or(|carrier| {
+            !promotion.permits(carrier.scope, self.local, now)
+        }) {
+            return false;
+        }
+        if let Some(current) = self.current.take() {
+            current.purge(&mut self.forwarding);
+        }
+        let mut carrier = self.standby.take().expect("checked standby");
+        carrier.promoted = Some(promotion.generation);
+        self.last_grant = carrier.scope.stamp();
+        self.current = Some(carrier);
+        true
+    }
+
+    pub fn forwarding_members(&self, standby: bool) -> Option<[MemberId; 2]> {
+        let state = if standby { &self.standby } else { &self.current };
+        Some(state.as_ref()?.scope.endpoints)
+    }
+
+    pub fn clear_standby(&mut self) {
+        if let Some(carrier) = self.standby.take() {
+            carrier.purge(&mut self.forwarding);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        if let Some(carrier) = self.current.take() {
+            carrier.purge(&mut self.forwarding);
+        }
+        self.clear_standby();
+    }
+
+    fn check(&mut self, roster: &Roster, consent: Consent, legs: [DirectLeg<'_>; 2], standby: bool) -> bool {
+        let state = if standby { &self.standby } else { &self.current };
+        let valid = state.as_ref().is_some_and(|carrier| {
+            let scope = carrier.scope;
+            self.permitted && scope.authorized(roster, consent, carrier.promoted)
+                && legs.iter().zip(scope.endpoints).all(|(leg, remote)| {
+                    leg.fits(scope, self.local) && leg.remote == remote
+                })
+        });
+        // A standby-only allocation is valid. Polling a missing or stale
+        // current grant must never purge the independent shadow exchange.
+        if valid {
+            return true;
+        }
+        if standby {
+            self.clear_standby();
+        } else if let Some(current) = self.current.take() {
+            current.purge(&mut self.forwarding);
+        }
+        false
+    }
+
+    pub fn receive(
+        &mut self, (roster, consent): (&Roster, Consent), legs: [DirectLeg<'_>; 2],
+        source: SocketAddrV4, wire: &[u8], standby: bool,
+    ) -> bool {
+        if !self.check(roster, consent, legs, standby) {
+            return false;
+        }
+        let [a, b] = legs;
+        let incoming = match (a.endpoint == source, b.endpoint == source) {
+            (true, false) => a,
+            (false, true) => b,
+            _ => return false,
+        };
+        let state = if standby { &mut self.standby } else { &mut self.current };
+        state.as_mut().is_some_and(|carrier| {
+            carrier.receive(&mut self.forwarding, incoming.remote, wire).is_some()
+        })
+    }
+
+    pub fn dispatch(
+        &mut self, (roster, consent): (&Roster, Consent), legs: [DirectLeg<'_>; 2],
+        now: u64, out: &mut [u8], standby: bool,
+        submit: impl FnOnce(SocketAddrV4, &[u8]) -> bool,
+    ) -> Option<usize> {
+        if !self.check(roster, consent, legs, standby) {
+            return None;
+        }
+        let state = if standby { &mut self.standby } else { &mut self.current };
+        let carrier = state.as_mut()?;
+        let first = self.forwarding.next(carrier.scope, None)?;
+        let direction = self.forwarding.queue.get(first)?.header.direction;
+        let leg = legs[usize::from(direction ^ 1)];
+        carrier.dispatch(&mut self.forwarding, now, leg.remote, out, |frame| submit(leg.endpoint, frame))
+    }
+}
+
+
+impl EndpointPath {
+    pub fn promote(&mut self, promotion: &Promotion, now: u64) -> bool {
+        let scope = self.carrier.scope;
+        let local = scope.endpoints[usize::from(self.carrier.side)];
+        if !self.proved() || self.promoted.is_some() || !promotion.permits(scope, local, now) {
+            return false;
+        }
+        self.promoted = Some(promotion.generation);
+        true
+    }
+
+    pub(super) fn stamp(&self) -> (u64, u64, u64) {
+        self.carrier.scope.stamp()
+    }
+
+    fn can_carry(
+        &self, pair: &PairSession, roster: &Roster, consent: Consent, leg: DirectLeg<'_>,
+    ) -> bool {
+        let scope = self.carrier.scope;
+        let identity = pair.identity();
+        self.proved() && pair.relay_grant_matches(self.stamp())
+            && identity.room == scope.room && identity.members == scope.endpoints
+            && (identity.coordinator_generation == scope.term
+                || scope.transfer != [0; 32] && identity.coordinator_generation.checked_add(1) == Some(scope.term))
+            && identity.roster_generation == self.promoted.unwrap_or(scope.roster)
+            && self.live_leg(roster, consent, leg)
+    }
+
+    /// Submit the resulting frame once, under both the existing room send
+    /// budget and the selected relay allocation. The inner frame is retained
+    /// unchanged by the pair when delivery has not yet been acknowledged.
+    pub fn wrap_frame(
+        &mut self, pair: &PairSession, (roster, consent): (&Roster, Consent),
+        leg: DirectLeg<'_>, class: FrameClass, inner: &[u8], out: &mut [u8],
+    ) -> Option<(SocketAddrV4, usize)> {
+        if class == FrameClass::Proof || class == FrameClass::Data && self.carrier.scope.transfer != [0; 32] && self.promoted.is_none()
+            || !self.can_carry(pair, roster, consent, leg)
+        {
+            return None;
+        }
+        let size = self.carrier.wrap(class, inner, out)?;
+        Some((leg.endpoint, size))
+    }
+
+    /// An authenticated outer hop only identifies the carrier. The caller
+    /// still verifies all inner payloads with the exact pair or member control.
+    pub fn open_frame(
+        &mut self, pair: &PairSession, (roster, consent): (&Roster, Consent),
+        leg: DirectLeg<'_>, source: SocketAddrV4, frame: &[u8], out: &mut [u8],
+    ) -> Option<(FrameClass, usize)> {
+        if leg.endpoint != source || !self.can_carry(pair, roster, consent, leg) {
+            return None;
+        }
+        let class = Header::parse(self.carrier.scope, frame)?.class;
+        if class == FrameClass::Proof || class == FrameClass::Data && self.carrier.scope.transfer != [0; 32] && self.promoted.is_none() {
+            return None;
+        }
+        self.carrier.unwrap(class, frame, out)
+    }
+}
+
+
+use super::migration::MigrationState;
+use super::planned_handover::{PlannedHandover, Preparation, Retirement};
+
+/// Permission to use an authenticated relay construction during preparation.
+/// It is specific to the signed transfer and each survivor in that transfer.
+pub struct Standby {
+    room: [u8; 16],
+    term: u64,
+    roster: u64,
+    transfer: [u8; 32],
+    successor: MemberId,
+    snapshot: std::sync::Weak<()>,
+    survivors: [Option<MemberId>; 8],
+    staying: Option<Box<StayingAuthority>>,
+}
+
+struct StayingAuthority {
+    chair: MemberId,
+    attempt: [u8; 32],
+}
+
+impl Standby {
+    pub fn verify(snapshot: &MigrationState, plan: &PlannedHandover<'_>, prepared: &Preparation) -> Option<Self> {
+        if !snapshot.verifies_preparation(plan, prepared) {
+            return None;
+        }
+        let (room, term, roster) = snapshot.scope();
+        let mut survivors = [None; 8];
+        for (slot, member) in survivors.iter_mut().zip(plan.survivors.members()) {
+            *slot = Some(member);
+        }
+        let chair = snapshot.planned_chair?;
+        let staying = match plan.disposition(chair)? {
+            super::planned_handover::Disposition::Stay => Some(Box::new(StayingAuthority {
+                chair, attempt: snapshot.planned_attempt()?,
+            })),
+            super::planned_handover::Disposition::Leave => None,
+        };
+        Some(Self {
+            room, term: term.checked_add(1)?, roster,
+            transfer: prepared.as_bytes()[32..64].try_into().ok()?,
+            successor: plan.candidate, snapshot: snapshot.lifetime()?, survivors,
+            staying,
+        })
+    }
+
+    fn permits(&self, scope: Scope) -> bool {
+        self.snapshot.strong_count() != 0 && scope.room == self.room
+            && scope.term == self.term && scope.roster == self.roster
+            && scope.transfer == self.transfer && scope.endpoints.contains(&self.successor)
+            && [scope.endpoints[0], scope.endpoints[1], scope.relay].into_iter()
+                .all(|member| self.survivors.contains(&Some(member)))
+    }
+
+    pub(super) fn open(
+        &self, control: &MemberControl, consent: Consent, payload: &[u8; GRANT_PAYLOAD],
+    ) -> Option<Installed> {
+        let own = control.grant();
+        let scope = Scope::decode(payload)?;
+        if !self.permits(scope) {
+            return None;
+        }
+        Installed::decode(&control.relay_roster()?, consent, own.room, own.coordinator_generation,
+            own.member, payload, Some(self.transfer))
+    }
+}
+
+/// The authenticated survivor carrier can carry the successor certificate
+/// after the retiring coordinator is unreachable. Verify it before promoting
+/// the carrier to carry new-term gameplay.
+pub struct Promotion {
+    standby: Standby,
+    generation: u64,
+    holder: MemberId,
+    snapshot: std::sync::Weak<()>,
+    verified_at: u64,
+    until: u64,
+}
+
+impl Promotion {
+    pub fn verify(
+        snapshot: &MigrationState, plan: &PlannedHandover<'_>,
+        (prepared, retired): (&Preparation, &Retirement),
+        voter: &mut super::authority::Voter,
+        certificate: (super::authority::LeaseRequest, &[super::authority::Ballot]),
+        now: u64,
+    ) -> Option<Self> {
+        let standby = Standby::verify(snapshot, plan, prepared)?;
+        if !snapshot.verifies_planned(plan, retired)
+            || retired.as_bytes()[32..64] != standby.transfer
+        {
+            return None;
+        }
+        let until = snapshot.accepted_relay_lease_until(plan, prepared, voter, certificate, now)?;
+        Some(Self {
+            standby, generation: plan.survivors.generation(), holder: voter.identity().member,
+            snapshot: snapshot.lifetime()?,
+            verified_at: now, until,
+        })
+    }
+
+    fn current_for(&self, local: MemberId, now: u64) -> bool {
+        self.holder == local && self.verified_at <= now && now < self.until
+            && self.snapshot.strong_count() != 0
+    }
+
+    fn permits(&self, scope: Scope, local: MemberId, now: u64) -> bool {
+        self.current_for(local, now) && self.standby.permits(scope)
+    }
+
+    fn matches_new(&self, roster: &Roster) -> bool {
+        roster.generation() == self.generation && roster.coordinator() == self.standby.successor
+            && self.standby.survivors.iter().flatten().copied().eq(roster.members().iter().copied())
+    }
+
+    /// Preserve an authenticated opt-in only for the same surviving
+    /// incarnation, even when its roster index moved. A local opt-out
+    /// still clears that participant's forwarding state immediately.
+    pub fn carry_consent(&self, previous: (&Roster, Consent), current: &Roster, now: u64) -> Option<Consent> {
+        let (old, consent) = previous;
+        if !self.current_for(self.holder, now) || !self.matches_new(current)
+            || old.generation() != self.standby.roster
+            || !consent.belongs_to(old, self.standby.room, self.standby.term.checked_sub(1)?)
+        {
+            return None;
+        }
+        let mut mask = 0;
+        for (index, &member) in current.members().iter().enumerate() {
+            if member != current.coordinator() && consent.allows(old, member) {
+                mask |= 1 << index;
+            }
+        }
+        Consent::new(current, self.standby.room, self.standby.term, consent.revision, mask)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: MemberId = [2; 16];
+    const B: MemberId = [3; 16];
+    const C: MemberId = [4; 16];
+
+    fn setup() -> (Roster, Scope, Consent) {
+        let roster = Roster::new(4, [1; 16], [[1; 16], A, B, C, [0; 16], [0; 16], [0; 16], [0; 16]]).unwrap();
+        let consent = Consent::new(&roster, [8; 16], 2, 6, 1 << 3).unwrap();
+        let scope = Scope {
+            room: [8; 16], term: 2, roster: 4, serial: 1, nonce: [9; 16], consent_revision: 6,
+            endpoints: [A, B], relay: C, transfer: [0; 32],
+        };
+        (roster, scope, consent)
+    }
+
+    fn install(
+        roster: &Roster, scope: Scope, consent: Consent, member: MemberId,
+    ) -> Installed {
+        let mut out = Zeroizing::new([0; GRANT_PAYLOAD]);
+        scope.material(member, &[7; 32], &mut out).unwrap();
+        Installed::decode(roster, consent, scope.room, scope.term, member, &out, None).unwrap()
+    }
+
+    #[test]
+    fn relay_grant_requires_current_consent_and_passes_only_one_hop() {
+        let (roster, scope, consent) = setup();
+        assert!(choose_relay(&roster, Consent::disabled(), scope.endpoints, &[]).is_none());
+        let options = &[
+            RouteOption { relay: A, leg_rtt_ms: [1, 2], spare_bytes_per_second: 99 },
+            RouteOption { relay: C, leg_rtt_ms: [30, 20], spare_bytes_per_second: 98 },
+        ];
+        assert_eq!(choose_relay(&roster, consent, scope.endpoints, options), Some(C));
+        let mut material = Zeroizing::new([0; GRANT_PAYLOAD]);
+        scope.material(A, &[7; 32], &mut material).unwrap();
+        assert!(Installed::decode(&roster, Consent::disabled(), scope.room, scope.term, A, &material, None).is_none());
+        let revoked = Consent::new(&roster, scope.room, scope.term, 7, 0).unwrap();
+        assert!(Installed::decode(&roster, revoked, scope.room, scope.term, A, &material, None).is_none());
+
+        let Installed::Endpoint(mut a) = install(&roster, scope, consent, A) else { panic!("endpoint") };
+        let Installed::Endpoint(mut b) = install(&roster, scope, consent, B) else { panic!("endpoint") };
+        let Installed::Relay(mut c) = install(&roster, scope, consent, C) else { panic!("relay") };
+        let mut queue = Forwarding::default();
+        let mut out = [0; MAX_FRAME];
+        let inner = b"EDMT\x02\x01opaque";
+        let len = a.wrap(FrameClass::Data, inner, &mut out).unwrap();
+        assert!(b.unwrap(FrameClass::Data, &out[..len], &mut [0; MAX_INNER]).is_none());
+        assert!(c.receive(&mut queue, B, &out[..len]).is_none());
+        let mut tampered = out;
+        tampered[HEADER] ^= 1;
+        assert!(c.receive(&mut queue, A, &tampered[..len]).is_none());
+        assert!(c.receive(&mut queue, A, &out[..len]).is_some());
+        assert!(c.receive(&mut queue, A, &out[..len]).is_none());
+        assert!(c.forward(&mut queue, 1, A, &mut out).is_none());
+        let len = c.forward(&mut queue, 1, B, &mut out).unwrap();
+        assert!(c.receive(&mut queue, A, &out[..len]).is_none());
+        assert!(a.wrap(FrameClass::Data, &out[..len], &mut [0; MAX_FRAME]).is_none());
+        let mut decoded = [0; MAX_INNER];
+        assert_eq!(b.unwrap(FrameClass::Data, &out[..len], &mut decoded), Some((FrameClass::Data, inner.len())));
+        assert_eq!(&decoded[..inner.len()], inner);
+        assert!(b.unwrap(FrameClass::Data, &out[..len], &mut decoded).is_none());
+    }
+
+    #[test]
+    fn relay_preserves_a_sealed_pair_frame_for_hub_fallback() {
+        use crate::secure::{pair_session::{PAIR_OVERHEAD, PairPacket}, pairs::Transport};
+
+        let (roster, scope, consent) = setup();
+        let Installed::Endpoint(mut a) = install(&roster, scope, consent, A) else { panic!("endpoint") };
+        let Installed::Endpoint(mut b) = install(&roster, scope, consent, B) else { panic!("endpoint") };
+        let Installed::Relay(mut c) = install(&roster, scope, consent, C) else { panic!("relay") };
+        let lifetime = std::sync::Arc::new(());
+        let identity = PairIdentity {
+            room: scope.room, pair: [1; 16], coordinator_generation: scope.term,
+            roster_generation: scope.roster, members: scope.endpoints,
+        };
+        let mut a_pair = PairSession::new(
+            identity, A, &[13; 32], [14; 16], 10_000, 10_000, std::sync::Arc::downgrade(&lifetime),
+        ).unwrap();
+        let mut b_pair = PairSession::new(
+            identity, B, &[13; 32], [15; 16], 10_000, 10_000, std::sync::Arc::downgrade(&lifetime),
+        ).unwrap();
+        let mut queue = Forwarding::default();
+        let mut outer = [0; MAX_FRAME];
+        let mut inner = [0; MAX_INNER];
+        let mut plaintext = [0; MAX_INNER];
+        let data = b"pair payload held through relay loss";
+        let sequence = a_pair.stage_relay_data(data).unwrap();
+        let (pending, frame) = a_pair.next_relay().unwrap();
+        assert_eq!(pending, sequence);
+        assert!(!frame.windows(data.len()).any(|window| window == data));
+        let bytes = a.wrap(FrameClass::Data, frame, &mut outer).unwrap();
+        assert!(a_pair.relay_queued(sequence));
+        assert!(c.receive(&mut queue, A, &outer[..bytes]).is_some());
+        let bytes = c.forward(&mut queue, 1, B, &mut outer).unwrap();
+        let (_, bytes) = b.unwrap(FrameClass::Data, &outer[..bytes], &mut inner).unwrap();
+        assert_eq!(
+            b_pair.open(Transport::Hub, &inner[..bytes], &mut plaintext),
+            Some(PairPacket::Data(data.len()))
+        );
+        assert_eq!(&plaintext[..data.len()], data);
+
+        // A lost relay acknowledgement changes the path, not the pair
+        // sequence. The peer deduplicates the unchanged in-flight frame.
+        assert!(a_pair.awaiting_delivery());
+        c.purge(&mut queue);
+        a_pair.relay_lost();
+        let (pending, retry) = a_pair.next_relay().unwrap();
+        assert_eq!(pending, sequence);
+        assert_eq!(retry, &inner[..bytes]);
+        assert!(b_pair.open(Transport::Hub, retry, &mut plaintext).is_none());
+        assert!(a_pair.relay_queued(sequence));
+        let mut ack = [0; PAIR_OVERHEAD + 8];
+        let (path, bytes) = b_pair.delivery_ack(&mut ack).unwrap();
+        assert_eq!(path, Transport::Hub);
+        assert_eq!(
+            a_pair.open(path, &ack[..bytes], &mut plaintext),
+            Some(PairPacket::DeliveryAcknowledged(sequence))
+        );
+        assert!(!a_pair.awaiting_delivery());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    fn desktop_direct_block_matches_only_the_selected_unordered_pair() {
+        let render = |member: MemberId| -> String {
+            member.iter().map(|byte| format!("{byte:02x}")).collect()
+        };
+        let selected = format!("{}:{}", render(A), render(B));
+        assert!(direct_test_matches(&selected, [A, B]));
+        assert!(direct_test_matches(&selected, [B, A]));
+        assert!(!direct_test_matches(&selected, [A, C]));
+        assert!(!direct_test_matches(&format!("{selected}:extra"), [A, B]));
+        assert!(!direct_test_matches("all", [A, B]));
+    }
+
+    #[test]
+    fn relay_promotion_is_local_current_and_lease_bounded() {
+        let (_, mut scope, _) = setup();
+        scope.transfer = [1; 32];
+        let live = std::sync::Arc::new(());
+        let promotion = Promotion {
+            standby: Standby {
+                room: scope.room, term: scope.term, roster: scope.roster, transfer: scope.transfer,
+                successor: A, snapshot: std::sync::Arc::downgrade(&live), survivors: [Some(A), Some(B), Some(C), None, None, None, None, None],
+                staying: None,
+            },
+            generation: 5, holder: C, snapshot: std::sync::Arc::downgrade(&live),
+            verified_at: 50, until: 90,
+        };
+        assert!(promotion.permits(scope, C, 50));
+        assert!(promotion.permits(scope, C, 89));
+        assert!(!promotion.permits(scope, C, 49));
+        assert!(!promotion.permits(scope, C, 90));
+        assert!(!promotion.permits(scope, A, 89));
+        assert!(!promotion.permits(Scope { transfer: [2; 32], ..scope }, C, 89));
+        drop(live);
+        assert!(!promotion.permits(scope, C, 89));
+    }
+
+    #[test]
+    fn promotion_remaps_consent_by_member_and_reserves_the_existing_room_slot() {
+        let (roster, mut scope, consent) = setup();
+        scope.term += 1;
+        scope.transfer = [1; 32];
+        let live = std::sync::Arc::new(());
+        let promotion = Promotion {
+            standby: Standby {
+                room: scope.room, term: scope.term, roster: scope.roster, transfer: scope.transfer,
+                successor: A, snapshot: std::sync::Arc::downgrade(&live), survivors: [Some(A), Some(B), Some(C), None, None, None, None, None],
+                staying: None,
+            },
+            generation: 5, holder: A, snapshot: std::sync::Arc::downgrade(&live),
+            verified_at: 50, until: 90,
+        };
+        let mut members = [[0; 16]; 8];
+        members[..3].copy_from_slice(&[A, B, C]);
+        let successor = Roster::new(5, A, members).unwrap();
+        let remapped = promotion.carry_consent((&roster, consent), &successor, 51).unwrap();
+        assert_eq!(remapped.mask, 1 << 2);
+        assert!(remapped.allows(&successor, C));
+        assert!(!remapped.allows(&successor, B));
+        assert!(!scope.authorized(&successor, consent, Some(5)));
+        assert!(scope.authorized(&successor, remapped, Some(5)));
+        assert!(promotion.carry_consent((&roster, consent), &successor, 90).is_none());
+        members[2] = [9; 16];
+        let wrong = Roster::new(5, A, members).unwrap();
+        assert!(promotion.carry_consent((&roster, consent), &wrong, 51).is_none());
+        // A caller-supplied roster must not reinterpret a consent bit as a
+        // different member, even if the numeric generation matches.
+        assert!(!remapped.allows(&wrong, [9; 16]));
+        assert!(!remapped.belongs_to(&wrong, scope.room, scope.term));
+
+        let mut payload = Zeroizing::new([0; GRANT_PAYLOAD]);
+        scope.material(A, &[7; 32], &mut payload).unwrap();
+        let Installed::Endpoint(carrier) = Installed::decode(
+            &roster, consent, scope.room, scope.term - 1, A, &payload, Some(scope.transfer),
+        ).unwrap() else { panic!("endpoint") };
+        let identity = PairIdentity {
+            room: scope.room, pair: [1; 16], coordinator_generation: scope.term - 1,
+            roster_generation: scope.roster, members: scope.endpoints,
+        };
+        let mut rand = |out: &mut [u8]| { out.fill(7); Ok(()) };
+        let mut path = EndpointPath::start(carrier, identity, &[2; 32], 50, &mut rand).unwrap();
+        assert!(!path.promote(&promotion, 51));
+        // The live network proof is tested separately. Exercise the pool
+        // reservation once the endpoint's authenticated route is installed.
+        path.promoted = Some(5);
+        let mut pool = AllocationPool::new(successor, scope.room, scope.term, 4).unwrap();
+        assert!(!pool.reserve_promoted(&path, &promotion, 51));
+        assert!(pool.install_promoted_consent(remapped, &promotion, 51));
+        assert!(pool.reserve_promoted(&path, &promotion, 51));
+        assert!(!pool.reserve_promoted(&path, &promotion, 51));
+        assert!(pool.allocations[0].as_ref().unwrap().secret.is_none());
+        let revoke = Intent::new(C, scope.room, scope.term, 5, false);
+        assert_eq!(pool.record_intent(revoke), Some(true));
+        assert!(!pool.consent().allows(&successor, C));
+        assert!(!pool.install_promoted_consent(remapped, &promotion, 51));
+        assert!(!pool.reserve_promoted(&path, &promotion, 51));
+    }
+
+    #[test]
+    fn queue_reserves_control_and_rate_cannot_be_reset_by_replacing_the_grant() {
+        let (roster, scope, consent) = setup();
+        let Installed::Endpoint(mut a) = install(&roster, scope, consent, A) else { panic!("endpoint") };
+        let Installed::Endpoint(mut b) = install(&roster, scope, consent, B) else { panic!("endpoint") };
+        let Installed::Relay(mut c) = install(&roster, scope, consent, C) else { panic!("relay") };
+        let mut queue = Forwarding::default();
+        let mut out = [0; MAX_FRAME];
+        let mut inner = [0; MAX_INNER];
+        inner[..6].copy_from_slice(b"EDMT\x02\x01");
+        let data = FrameClass::Data;
+        for idx in 0..7 {
+            let (sender, endpoint) = if idx % 2 == 0 { (A, &mut a) } else { (B, &mut b) };
+            let len = endpoint.wrap(data, &inner, &mut out).unwrap();
+            assert_eq!(c.receive(&mut queue, sender, &out[..len]).is_some(), idx < 6);
+        }
+        let control = FrameClass::Control;
+        let len = a.wrap(control, b"EDMI\x01opaque", &mut out).unwrap();
+        assert!(c.receive(&mut queue, A, &out[..len]).is_some());
+        assert_eq!(queue.queue.len(), MAX_QUEUE);
+        assert!(c.dispatch(&mut queue, 1, B, &mut out, |frame| {
+            assert_eq!(frame[6], FrameClass::Control as u8);
+            false
+        }).is_none());
+        assert_eq!(queue.queue.len(), MAX_QUEUE);
+        assert_eq!(queue.bytes.latest, None);
+        while c.forward(&mut queue, 1, A, &mut out).is_some() {}
+        while c.forward(&mut queue, 1, B, &mut out).is_some() {}
+        assert!(queue.queue.is_empty());
+
+        c.purge(&mut queue);
+        let mut used = 6 * (MAX_FRAME + 28) + len + 28;
+        let new = Scope { nonce: [10; 16], serial: 2, ..scope };
+        let Installed::Endpoint(mut a) = install(&roster, new, consent, A) else { panic!("endpoint") };
+        let Installed::Relay(mut c) = install(&roster, new, consent, C) else { panic!("relay") };
+        loop {
+            let len = a.wrap(data, &inner, &mut out).unwrap();
+            assert!(c.receive(&mut queue, A, &out[..len]).is_some());
+            if used + len + 28 > usize::from(FORWARD_LIMIT) {
+                assert!(c.forward(&mut queue, 1, B, &mut out).is_none());
+                break;
+            }
+            assert_eq!(c.forward(&mut queue, 1, B, &mut out), Some(len));
+            used += len + 28;
+        }
+        assert!(c.forward(&mut queue, 1_000, B, &mut out).is_none());
+        assert_eq!(c.forward(&mut queue, 1_071, B, &mut out), Some(MAX_FRAME));
+    }
+}

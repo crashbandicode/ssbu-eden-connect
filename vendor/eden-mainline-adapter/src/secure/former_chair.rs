@@ -10,6 +10,7 @@ use super::{
     migration::{MigrationState, VerifiedRoute},
     pairs::{PairIdentity, ProbeAction, ProbeKey, RouteProof, PROBE_LEN},
     planned_handover::{Disposition, PlannedHandover, Preparation},
+    relay::{Consent, DirectLeg, EndpointCarrier, EndpointPath, Installed, Standby},
     shadow_control::{ShadowControl, ShadowNonces},
 };
 
@@ -28,6 +29,7 @@ pub struct FormerChairProbe {
     nonces: Arc<ShadowNonces>,
     until: u64,
     shadowed: bool,
+    relay_started: bool,
 }
 
 impl FormerChairProbe {
@@ -67,12 +69,46 @@ impl FormerChairProbe {
         let proof = RouteProof::new(key, challenge, until)?;
         Some(Box::new(Self {
             pair, local, grant, side, transfer, secret, proof, snapshot: snapshot.lifetime()?,
-            route: Arc::new(()), nonces: Arc::default(), until, shadowed: false,
+            route: Arc::new(()), nonces: Arc::default(), until, shadowed: false, relay_started: false,
         }))
     }
 
     pub fn pair(&self) -> PairIdentity {
         self.pair
+    }
+
+    pub(super) fn local_member(&self) -> super::authority::MemberId {
+        self.pair.members[self.local]
+    }
+
+    pub(super) fn start_relay(
+        &mut self, carrier: Box<EndpointCarrier>, now: u64, entropy: &mut impl Entropy,
+    ) -> Option<Box<EndpointPath>> {
+        if self.relay_started || self.shadowed || now >= self.until || self.snapshot.strong_count() == 0
+            || !carrier.fits_former(self.local_member(), self.transfer)
+        {
+            return None;
+        }
+        let mut path = EndpointPath::start(carrier, self.pair, &self.secret, now, entropy)?;
+        path.set_former_owner(Arc::downgrade(&self.route));
+        self.relay_started = true;
+        Some(Box::new(path))
+    }
+
+    /// On the successor, consume only an authenticated allocation carried
+    /// over the same current connection as the planned snapshot.
+    pub fn open_relay(
+        &mut self, control: &mut MemberControl, consent: Consent, frame: &[u8],
+        standby: &Standby, now: u64, entropy: &mut impl Entropy,
+    ) -> Option<Box<EndpointPath>> {
+        if self.side != MemberSide::Coordinator || !control.owns_snapshot(&self.snapshot) {
+            return None;
+        }
+        let (sequence, payload) = control.open_relay_material(frame)?;
+        let Installed::Endpoint(carrier) = standby.open(control, consent, &payload)? else { return None };
+        let path = self.start_relay(carrier, now, entropy)?;
+        control.commit_relay_material(sequence);
+        Some(path)
     }
 
     pub fn endpoint(&self, now_ms: u64) -> Option<SocketAddrV4> {
@@ -100,17 +136,44 @@ impl FormerChairProbe {
         if self.shadowed || now_ms >= self.until || self.snapshot.strong_count() == 0 {
             return None;
         }
-        let mut route = VerifiedRoute::new(
+        let route = VerifiedRoute::new(
             self.pair, self.local, self.proof.route()?, self.snapshot.clone(),
             Arc::downgrade(&self.route), self.secret.clone(), self.nonces.clone(),
         );
+        Some(self.shadow_for(route))
+    }
+
+    pub fn shadow_relay(
+        &mut self, path: &mut EndpointPath, roster: &super::member_control::Roster,
+        consent: Consent, leg: DirectLeg<'_>, now: u64,
+    ) -> Option<Box<ShadowControl>> {
+        if self.shadowed || !self.relay_started || now >= self.until || self.snapshot.strong_count() == 0 {
+            return None;
+        }
+        let (binding, endpoint) = path.former_binding((self.pair, self.transfer, Arc::downgrade(&self.route)), leg, (roster, consent), now)?;
+        let mut secret = Zeroizing::new([0; 32]);
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(&binding.nonce), &self.secret[..])
+            .expand(b"multi/v6/former-chair/relay-control", &mut secret[..]).ok()?;
+        let mut route = VerifiedRoute::new(
+            self.pair, self.local, endpoint, self.snapshot.clone(),
+            Arc::downgrade(&path.lifetime), secret, self.nonces.clone(),
+        );
+        route.relay = Some(binding);
+        route.relay_live = Some(leg.lifetime()?);
+        route.standby_allocation = path.former_allocation.clone();
+        route.admitted_leg_until = leg.admitted_until();
+        path.bind_former();
+        Some(self.shadow_for(route))
+    }
+
+    fn shadow_for(&mut self, mut route: VerifiedRoute) -> Box<ShadowControl> {
         route.former_chair = Some(self.transfer);
         let control = route.control_in_domain(
             &self.transfer, self.grant, self.side, b"multi/v6/former-chair/standby",
         );
         self.shadowed = true;
-        Some(Box::new(ShadowControl::new(
+        Box::new(ShadowControl::new(
             route, control, self.side, self.grant.member, self.transfer, self.snapshot.clone(),
-        )))
+        ))
     }
 }

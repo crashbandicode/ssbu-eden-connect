@@ -306,6 +306,7 @@ struct StandbyRoute {
     seat: super::SeatId,
     member: std::sync::Weak<()>,
     route: std::sync::Weak<()>,
+    relay: Option<std::sync::Weak<()>>,
 }
 
 struct RetiredAdmission {
@@ -499,8 +500,11 @@ impl SecureRendezvous {
             if !member.live() {
                 return Err(io::ErrorKind::NotConnected.into());
             }
-            let seat = host.restore_active(member.endpoint, member.member.member, &mut member.control)
-                .ok_or(io::ErrorKind::InvalidData)?;
+            let seat = if member.relay.is_some() {
+                host.restore_relayed(member.member.member, &mut member.control)
+            } else {
+                host.restore_active(member.endpoint, member.member.member, &mut member.control)
+            }.ok_or(io::ErrorKind::InvalidData)?;
             *slot = Some(super::migration::RestoredSeat { seat, route: member });
         }
         host.seed_cohort(lease.cohort(), lease.chair.verification_key);
@@ -547,7 +551,7 @@ impl SecureRendezvous {
             let mut routes = [const { None }; 7];
             for (slot, seat) in routes.iter_mut().zip(seats.iter().flatten()) {
                 let (member, route) = seat.route.lifetimes();
-                *slot = Some(StandbyRoute { seat: seat.seat, member, route });
+                *slot = Some(StandbyRoute { seat: seat.seat, member, route, relay: seat.route.relay_lifetime() });
             }
             next.planned_admission = PlannedAdmission::Standby(Box::new(StandbyAdmission {
                 manifest, snapshot: current_snapshot, routes, private_deadline,
@@ -1175,6 +1179,19 @@ impl SecureRendezvous {
         Some(super::shadow_control::InstalledSurvivors::from_prepared(plan, prepared))
     }
 
+    /// Authorize standby allocation only for the host's signed, live freeze.
+    pub fn plan_relay_standby(
+        &mut self, plan: &super::planned_handover::PlannedHandover<'_>,
+        prepared: &super::planned_handover::Preparation, now: u64,
+    ) -> Option<super::relay::Standby> {
+        let now = self.sample().max(now);
+        let PlannedAdmission::Frozen(frozen) = &self.planned_admission else { return None; };
+        if now >= frozen.until || frozen.prepared.as_ref()?.as_bytes() != prepared.as_bytes() {
+            return None;
+        }
+        super::relay::Standby::verify(frozen.snapshot.as_ref()?, plan, prepared)
+    }
+
     /// Stage the old coordinator's replacement transport while the existing
     /// control is still live. The signed preparation binds both roles.
     pub fn begin_former_chair(
@@ -1284,9 +1301,13 @@ impl SecureRendezvous {
             let staying = plan.disposition(chair)? == super::planned_handover::Disposition::Stay;
             if !installed.is_some_and(|(installed, former)| {
                 if staying {
-                    former.is_some_and(|former| installed.verifies_with_chair(
-                        prepared, plan, former, chair, snapshot.scope(),
-                    ))
+                    // The physical witness may still be allocated after direct_leg
+                    // has expired. Never retire onto a carrier we cannot promote.
+                    former.is_some_and(|former| {
+                        (former.route.relay.is_none()
+                            || former.route.admitted_leg_until.is_some_and(|until| now < until))
+                            && installed.verifies_with_chair(prepared, plan, former, chair, snapshot.scope())
+                    })
                 } else {
                     former.is_none() && installed.verifies(prepared, plan)
                 }
@@ -1394,6 +1415,36 @@ impl SecureRendezvous {
         certificate: (super::authority::LeaseRequest, &[super::authority::Ballot]),
         now: u64, staged: &super::shadow_control::ShadowControl,
     ) -> Option<Box<super::member_control::MemberControl>> {
+        if staged.relay_binding().is_some() {
+            return None;
+        }
+        self.attach_former_chair(voter, plan, certificate, now, staged)
+    }
+
+    /// The former chair activates a proved one-hop carrier only together
+    /// with its own irrevocable retirement and the live successor quorum.
+    pub fn follow_former_chair_relay(
+        &mut self, voter: &mut super::authority::Voter,
+        plan: &super::planned_handover::PlannedHandover<'_>,
+        certificate: (super::authority::LeaseRequest, &[super::authority::Ballot]),
+        now: u64, staged: &super::shadow_control::ShadowControl,
+        (path, leg): (&mut super::relay::EndpointPath, &mut super::relay::AdmittedRelayLeg),
+    ) -> Option<Box<super::member_control::MemberControl>> {
+        let now = self.sample().max(now);
+        if !path.can_activate_former(leg, staged, now) {
+            return None;
+        }
+        let control = self.attach_former_chair(voter, plan, certificate, now, staged)?;
+        path.activate_former(leg, plan.survivors.generation());
+        Some(control)
+    }
+
+    fn attach_former_chair(
+        &mut self, voter: &mut super::authority::Voter,
+        plan: &super::planned_handover::PlannedHandover<'_>,
+        certificate: (super::authority::LeaseRequest, &[super::authority::Ballot]),
+        now: u64, staged: &super::shadow_control::ShadowControl,
+    ) -> Option<Box<super::member_control::MemberControl>> {
         let now = self.sample().max(now);
         let PlannedAdmission::Retired(retired) = &mut self.planned_admission else { return None; };
         let life = retired.former_chair.as_ref()?;
@@ -1437,6 +1488,7 @@ impl SecureRendezvous {
                 !installed.contains(&binding.seat) || !host.seat_live(binding.seat, now)
                     || binding.member.strong_count() == 0
                     || binding.route.strong_count() == 0
+                    || binding.relay.as_ref().is_some_and(|live| live.strong_count() == 0)
             })
             || !self.authority_allows(now)
         {

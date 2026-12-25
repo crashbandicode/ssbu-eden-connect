@@ -182,31 +182,31 @@ const MAX_PROBES: u8 = 12;
 const REPLIES_PER_ROUTE: u8 = 3;
 
 #[derive(Clone, Copy)]
-struct Attempt {
-    peer: SocketAddrV4,
+struct Attempt<L> {
+    peer: L,
     challenge: Nonce,
     answers_left: u8,
     confirmed_left: u8,
 }
 
-pub struct ProbeAction {
+pub struct ProbeAction<L = SocketAddrV4> {
     pub reply: Option<[u8; PROBE_LEN]>,
     /// Populated only on the transition to a mutually proved route.
-    pub established: Option<SocketAddrV4>,
+    pub established: Option<L>,
 }
 
 /// Worker-owned proof state. Candidate retries use the caller's bounded raw
 /// send scheduler. Valid packets can add at most four exact source tuples.
-pub struct RouteProof {
+pub struct RouteProof<L = SocketAddrV4> {
     key: ProbeKey,
     challenge: Nonce,
     deadline: u64,
-    routes: [Option<Attempt>; ROUTES],
+    routes: [Option<Attempt<L>>; ROUTES],
     probes_left: u8,
-    route: Option<SocketAddrV4>,
+    route: Option<L>,
 }
 
-impl RouteProof {
+impl<L: Copy + Eq> RouteProof<L> {
     pub fn new(key: ProbeKey, challenge: Nonce, deadline: u64) -> Option<Self> {
         if challenge == [0; 16] || deadline == 0 {
             return None;
@@ -230,14 +230,13 @@ impl RouteProof {
         self.key.encode(Flight::Probe, self.challenge, [0; 16])
     }
 
-    pub fn route(&self) -> Option<SocketAddrV4> {
+    pub fn route(&self) -> Option<L> {
         self.route
     }
 
-    /// The caller checks ingress scope and owns socket I/O. The arriving
-    /// source is recorded only after authenticating this pair incarnation.
-    pub fn receive(&mut self, from: SocketAddrV4, data: &[u8], now: u64) -> Option<ProbeAction> {
-        if now >= self.deadline || from.port() == 0 || self.route.is_some_and(|route| route != from)
+    /// The arriving carrier is recorded only after authenticating the proof.
+    pub(super) fn receive_carrier(&mut self, from: L, data: &[u8], now: u64) -> Option<ProbeAction<L>> {
+        if now >= self.deadline || self.route.is_some_and(|route| route != from)
         {
             return None;
         }
@@ -300,7 +299,7 @@ impl RouteProof {
         Some(ProbeAction { reply, established })
     }
 
-    fn record(&mut self, peer: SocketAddrV4, challenge: Nonce) -> Option<&mut Attempt> {
+    fn record(&mut self, peer: L, challenge: Nonce) -> Option<&mut Attempt<L>> {
         let index = if let Some(index) = self
             .routes
             .iter()
@@ -322,11 +321,22 @@ impl RouteProof {
             .filter(|row| row.challenge == challenge)
     }
 
-    fn exact(&mut self, peer: SocketAddrV4, challenge: Nonce) -> Option<&mut Attempt> {
+    fn exact(&mut self, peer: L, challenge: Nonce) -> Option<&mut Attempt<L>> {
         self.routes
             .iter_mut()
             .flatten()
             .find(|row| row.peer == peer && row.challenge == challenge)
+    }
+}
+
+
+impl RouteProof {
+    /// The caller checks ingress scope and owns socket I/O.
+    pub fn receive(&mut self, from: SocketAddrV4, data: &[u8], now: u64) -> Option<ProbeAction> {
+        if from.port() == 0 {
+            return None;
+        }
+        self.receive_carrier(from, data, now)
     }
 }
 
