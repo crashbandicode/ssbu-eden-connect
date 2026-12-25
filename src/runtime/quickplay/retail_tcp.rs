@@ -212,10 +212,19 @@ unsafe fn fixed_stream(
     if url.is_null() { return None; }
     let text = unsafe { std::ffi::CStr::from_ptr(url) }.to_str().ok()?;
     if pando {
-        // Only the auth route or the current Secure station, read lock-free; the route
-        // address itself is the destination.
+        // Only this visit's own scheduled Pando work, and only the auth route or the
+        // current Secure station, read lock-free; the route address is the destination.
+        let thread = unsafe { nn::os::GetCurrentThread() } as usize;
+        let owned = WEBSOCKETS.current(thread)
+            .is_some_and(|(key, _)| key.pando() && key.matches(ServiceScope::Private(bound)));
+        if !owned { return None; }
         let stream = super::account::pando_stream_url(bound, text)?;
-        return target.is_none_or(|requested| requested == stream).then_some(stream);
+        // Run start pins the station; the connect needs the same station generation (a
+        // repeated handoff to the same tuple is a new one) and the URL's exact endpoint.
+        return match target {
+            None => WEBSOCKETS.pin_station(thread, stream.station).then_some(stream.address),
+            Some(requested) => stream.pinned(WEBSOCKETS.pinned_station(thread)).filter(|address| *address == requested),
+        };
     }
     super::account::with_companion(bound, |visit| {
         let guest = visit.stream_url(bound, text)?;
@@ -227,6 +236,12 @@ unsafe fn fixed_stream(
 fn current_websocket() -> Option<(websockets::ServiceKey, usize)> {
     let thread = unsafe { nn::os::GetCurrentThread() } as usize;
     WEBSOCKETS.current(thread)
+}
+
+/// The stream station the running Pando work on this thread pinned at its start.
+fn pinned_station() -> Option<u32> {
+    let thread = unsafe { nn::os::GetCurrentThread() } as usize;
+    WEBSOCKETS.pinned_station(thread)
 }
 
 fn live_owner() -> Option<BoundService> {

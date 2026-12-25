@@ -525,17 +525,17 @@ pub(in crate::runtime::quickplay) fn pando_convert(
 }
 
 /// curl numeric parser on the visit's own WebSocket: the auth name or the current Secure
-/// literal on its port. Lock-free.
-pub(in crate::runtime::quickplay) fn pando_owner_ip(
+/// literal on its recorded port, with its station. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_stream(
     bound: crate::relay::quickplay::service::BoundService, host: &str, port: u16,
-) -> Option<std::net::Ipv4Addr> {
-    PROVIDER.routes.owner_ip(bound.key(), host, port)
+) -> Option<crate::relay::quickplay::pando::routes::Stream> {
+    PROVIDER.routes.stream(bound.key(), host, port)
 }
 
 /// The visit's WebSocket URL: the auth route or the current Secure station. Lock-free.
 pub(in crate::runtime::quickplay) fn pando_stream_url(
     bound: crate::relay::quickplay::service::BoundService, url: &str,
-) -> Option<std::net::SocketAddrV4> {
+) -> Option<crate::relay::quickplay::pando::routes::Stream> {
     PROVIDER.routes.stream_url(bound.key(), url)
 }
 

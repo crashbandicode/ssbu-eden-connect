@@ -1,6 +1,6 @@
 //! Resolve only the fixed visit's names in the native numeric parsers. curl
 //! and NEX keep ownership of their normal result objects and free paths.
-use super::{current_websocket, service_scope, BoundService, InlineCtx, ServiceScope};
+use super::{current_websocket, pinned_station, service_scope, BoundService, InlineCtx, ServiceScope};
 use crate::runtime::quickplay::{account, ServiceId};
 use skyline::hooks::{getRegionAddress, Region};
 use crate::relay::quickplay::eden_nso::{nsd_miss, Conversion, NSD_MISS};
@@ -178,8 +178,11 @@ unsafe fn curl_owner_ip(ctx: &mut InlineCtx, output_below_fp: usize) {
     if host == 0 { return; }
     // The caller has already passed this live native C string to the parser.
     let Some(text) = unsafe { CStr::from_ptr(host as *const _) }.to_str().ok() else { return };
-    // A Pando visit maps only its auth name and its current Secure literal, lock-free.
-    let ip = if pando.is_some() { account::pando_owner_ip(bound, text, port) } else {
+    // A Pando visit maps only its auth name, or its Secure literal on the recorded port
+    // while that is still the station this WebSocket pinned at its start; lock-free.
+    let ip = if pando.is_some() {
+        account::pando_stream(bound, text, port).and_then(|stream| stream.pinned(pinned_station())).map(|a| *a.ip())
+    } else {
         account::with_companion(bound, |visit| visit.curl_owner_ip(bound, owner, current_station(bound), text, port))
     };
     let Some(ip) = ip else { return };
