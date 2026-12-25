@@ -11,9 +11,44 @@
 //! which is the kernel call `svcSignalProcessWideKey`; the hook never touches the mutex that
 //! the worker waits with). A signal that lands between the worker's last check and the start
 //! of its wait is lost: the worker then wakes at its timeout, which is today's behaviour.
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::{Relaxed, SeqCst}};
-use std::sync::{Condvar, Mutex, PoisonError};
+//!
+//! The waiter's own wait is an SDK condition variable on the console (no std `Condvar`, so
+//! neither the 8-byte storage overrun nor the timed-wait deadline layout of this toolchain's
+//! std applies), the waiter is an `nn::os` thread at the worker's priority (no std thread
+//! object), and its `poll` timeout is only the bound on Leave, not a data poll.
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
+
+/// The waiter's lock and wait: checks under the lock, waits with a timeout, wakes all.
+pub trait Lot: Sync + Default {
+    /// Waits while `blocked()` holds (checked under the lock), at most `limit`.
+    fn wait_while(&self, limit: Duration, blocked: &dyn Fn() -> bool);
+    /// Wakes every waiter. Takes the lock briefly so a waiter between check and wait is not missed.
+    fn notify(&self);
+}
+
+/// Host stand-in (tests): std's mutex and condition variable.
+#[derive(Default)]
+pub struct StdLot { lock: std::sync::Mutex<()>, cv: std::sync::Condvar }
+impl Lot for StdLot {
+    fn wait_while(&self, limit: Duration, blocked: &dyn Fn() -> bool) {
+        let end = Instant::now() + limit;
+        let mut guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while blocked() {
+            let now = Instant::now();
+            if now >= end { break; }
+            guard = self.cv.wait_timeout(guard, end - now).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+    }
+    fn notify(&self) {
+        drop(self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        self.cv.notify_all();
+    }
+}
+#[cfg(target_os = "switch")]
+pub type DefaultLot = horizon::Kernel;
+#[cfg(not(target_os = "switch"))]
+pub type DefaultLot = StdLot;
 
 /// Shortest time between the starts of two passes woken by an event: at most 2,000 such
 /// passes a second, whatever the game sends or the network delivers.
@@ -49,23 +84,24 @@ pub enum Woken {
     Event,
 }
 
-pub struct Wake<S> {
+pub struct Wake<S, L = DefaultLot> {
     /// The worker is about to wait or waiting. Whoever clears it signals.
     armed: AtomicBool,
     /// The game queued a datagram since the current pass began.
     pending: AtomicBool,
     /// The room socket had data since the current pass began.
     ready: AtomicBool,
-    /// Signals given (counted, never logged per signal).
-    pub signals: AtomicU64,
-    pub rx: Rx,
+    pub rx: Rx<L>,
     signal: S,
 }
 
 impl<S: Signal> Wake<S> {
     pub fn new(signal: S) -> Self {
-        Self { armed: AtomicBool::new(false), pending: AtomicBool::new(false), ready: AtomicBool::new(false), signals: AtomicU64::new(0), rx: Rx::default(), signal }
+        Self { armed: AtomicBool::new(false), pending: AtomicBool::new(false), ready: AtomicBool::new(false), rx: Rx::default(), signal }
     }
+}
+
+impl<S: Signal, L: Lot> Wake<S, L> {
     /// Game thread, after a datagram was queued. Atomics only, and one signal when the
     /// worker waits. No lock, no allocation, no socket call, never waits.
     #[inline]
@@ -80,12 +116,11 @@ impl<S: Signal> Wake<S> {
     }
     /// Worker: the outbox drain stopped at its batch bound with frames left.
     pub fn more(&self) { self.pending.store(true, SeqCst); }
+    /// One signal, only when the worker waits; otherwise it is served when the worker next
+    /// checks.
     #[inline]
     fn poke(&self) {
-        if self.armed.swap(false, SeqCst) {
-            self.signals.fetch_add(1, Relaxed);
-            self.signal.signal();
-        }
+        if self.armed.swap(false, SeqCst) { self.signal.signal(); }
     }
     /// Worker, first thing in a pass: what woke it is served by this pass.
     pub fn begin(&self) {
@@ -121,7 +156,7 @@ impl<S: Signal> Wake<S> {
 
 /// What the worker and the readiness waiter share. Plugin threads only: the game never
 /// touches it.
-pub struct Rx {
+pub struct Rx<L = DefaultLot> {
     /// The room socket the waiter watches; negative while there is none.
     target: AtomicI32,
     /// Passes begun and passes finished.
@@ -129,19 +164,18 @@ pub struct Rx {
     done: AtomicU64,
     /// Full passes finished.
     full: AtomicU64,
-    /// The waiter waits on `cv` and wants to hear of every finished pass.
+    /// The waiter waits on `lot` and wants to hear of every finished pass.
     waiting: AtomicBool,
-    lock: Mutex<()>,
-    cv: Condvar,
+    lot: L,
 }
 
-impl Default for Rx {
+impl<L: Lot> Default for Rx<L> {
     fn default() -> Self {
-        Self { target: AtomicI32::new(-1), begun: AtomicU64::new(0), done: AtomicU64::new(0), full: AtomicU64::new(0), waiting: AtomicBool::new(false), lock: Mutex::new(()), cv: Condvar::new() }
+        Self { target: AtomicI32::new(-1), begun: AtomicU64::new(0), done: AtomicU64::new(0), full: AtomicU64::new(0), waiting: AtomicBool::new(false), lot: L::default() }
     }
 }
 
-impl Rx {
+impl<L: Lot> Rx<L> {
     /// Worker, after a pass: the socket to watch (negative: none) and that the pass ended.
     #[inline(never)]
     pub fn finished(&self, target: i32, full: bool) {
@@ -150,24 +184,14 @@ impl Rx {
         if full { self.full.fetch_add(1, SeqCst); }
         // The waiter holds the lock only to check and to start waiting, so this never waits
         // behind its poll.
-        if moved || self.waiting.load(SeqCst) {
-            drop(self.lock.lock().unwrap_or_else(PoisonError::into_inner));
-            self.cv.notify_all();
-        }
+        if moved || self.waiting.load(SeqCst) { self.lot.notify(); }
     }
     pub fn target(&self) -> i32 { self.target.load(SeqCst) }
     /// Waiter: blocks until `until` holds, the watched socket changes, or `limit` passes.
     pub fn park(&self, limit: Duration, until: impl Fn(&Self) -> bool) {
         let fd = self.target();
-        let end = Instant::now() + limit;
         self.waiting.store(true, SeqCst);
-        let mut guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        while !until(self) && self.target() == fd {
-            let now = Instant::now();
-            if now >= end { break; }
-            guard = self.cv.wait_timeout(guard, end - now).unwrap_or_else(PoisonError::into_inner).0;
-        }
-        drop(guard);
+        self.lot.wait_while(limit, &|| !until(self) && self.target() == fd);
         self.waiting.store(false, SeqCst);
     }
     /// The number of the pass now running (or the last one, between passes).
@@ -178,8 +202,10 @@ impl Rx {
 }
 
 /// How long the readiness waiter blocks in one `poll` before it looks at the target again.
-/// It also bounds how long it can watch a socket the worker has already given up.
-pub const POLL_MS: i32 = 50;
+/// Data ends the poll at once; this is only the bound on how long it can watch a socket the
+/// worker has given up (Leave, a new room) and the idle cost (4 returns a second, joined and
+/// silent).
+pub const POLL_MS: i32 = 250;
 /// The longest the waiter waits for the worker to serve one wake.
 pub const SERVE_LIMIT: Duration = Duration::from_millis(100);
 /// The longest the waiter parks before it looks again without being told.
@@ -202,7 +228,7 @@ pub enum Polled {
 
 /// One turn of the readiness waiter, after its `poll` (`received` counts the worker's socket
 /// reads). Never reads the socket.
-pub fn watch_turn<S: Signal>(wake: &Wake<S>, polled: Polled, received: &dyn Fn() -> u64) {
+pub fn watch_turn<S: Signal, L: Lot>(wake: &Wake<S, L>, polled: Polled, received: &dyn Fn() -> u64) {
     let rx = &wake.rx;
     match polled {
         Polled::Quiet => (),
@@ -232,11 +258,12 @@ pub fn watch_turn<S: Signal>(wake: &Wake<S>, polled: Polled, received: &dyn Fn()
 pub mod horizon {
     //! The console signal: an `nn::os` condition variable that only the worker waits on, with
     //! a mutex that only the worker takes.
-    use super::{Polled, Signal, Wake};
+    use super::{Lot, Polled, Signal, Wake};
     use skyline::{libc, nn};
     use std::cell::UnsafeCell;
+    use std::mem::MaybeUninit;
     use std::sync::atomic::{AtomicPtr, Ordering::Acquire, Ordering::Release};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Room for an SDK object (`ConditionVariableType` is 8 bytes and `MutexType` 32 in this
     /// SDK; nnsdk 0.6 does not give the first one its real size). They never move once set up.
@@ -251,6 +278,41 @@ pub mod horizon {
         fn empty() -> Self { Self { cv: Storage(UnsafeCell::new([0; 64])), mutex: Storage(UnsafeCell::new([0; 64])) } }
         fn cv(&self) -> *mut nn::os::ConditionVariableType { self.cv.0.get().cast() }
         fn mutex(&self) -> *mut nn::os::MutexType { self.mutex.0.get().cast() }
+        /// In place, once, where the object stays.
+        unsafe fn init(&self) {
+            unsafe {
+                nn::os::InitializeConditionVariable(self.cv());
+                nn::os::InitializeMutex(self.mutex(), false, 0);
+            }
+        }
+    }
+    impl Default for Kernel { fn default() -> Self { Self::empty() } }
+
+    fn span(d: Duration) -> nn::TimeSpan { nn::TimeSpan { nanoseconds: d.as_nanos().min(u128::from(u64::MAX)) as u64 } }
+
+    /// The waiter's lot: SDK mutex + condition variable, timeout as an SDK `TimeSpan`
+    /// (no timespec, no std condvar). Only plugin threads take this mutex: the waiter while it
+    /// checks/waits, the worker for a moment in `notify`.
+    impl Lot for Kernel {
+        fn wait_while(&self, limit: Duration, blocked: &dyn Fn() -> bool) {
+            let end = Instant::now() + limit;
+            unsafe {
+                nn::os::LockMutex(self.mutex());
+                while blocked() {
+                    let now = Instant::now();
+                    if now >= end { break; }
+                    nn::os::TimedWaitConditionVariable(self.cv(), self.mutex(), span(end - now));
+                }
+                nn::os::UnlockMutex(self.mutex());
+            }
+        }
+        fn notify(&self) {
+            unsafe {
+                nn::os::LockMutex(self.mutex());
+                nn::os::UnlockMutex(self.mutex());
+                nn::os::BroadcastConditionVariable(self.cv());
+            }
+        }
     }
 
     impl Signal for Kernel {
@@ -259,33 +321,52 @@ pub mod horizon {
         #[inline]
         fn signal(&self) { unsafe { nn::os::SignalConditionVariable(self.cv()) } }
         fn wait(&self, timeout: Duration) {
-            let span = nn::TimeSpan { nanoseconds: timeout.as_nanos().min(u128::from(u64::MAX)) as u64 };
             unsafe {
                 nn::os::LockMutex(self.mutex());
-                nn::os::TimedWaitConditionVariable(self.cv(), self.mutex(), span);
+                nn::os::TimedWaitConditionVariable(self.cv(), self.mutex(), span(timeout));
                 nn::os::UnlockMutex(self.mutex());
             }
         }
     }
 
     static WAKE: AtomicPtr<Wake<Kernel>> = AtomicPtr::new(std::ptr::null_mut());
+    static RECEIVED: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
     /// Worker start (once): sets up the wake and starts the readiness waiter. `false` when the
-    /// waiter could not start; the send wake works without it.
+    /// waiter could not start; the send wake works without it. The waiter is an `nn::os`
+    /// thread created like the worker (same priority, default core), with a 32 KiB heap stack
+    /// allocated once; no std thread object, so no std condvar anywhere on the wake path.
     pub fn install(received: fn() -> u64) -> (&'static Wake<Kernel>, bool) {
         let wake: &'static Wake<Kernel> = Box::leak(Box::new(Wake::new(Kernel::empty())));
         // In place, where they stay.
-        unsafe {
-            nn::os::InitializeConditionVariable(wake.signal.cv());
-            nn::os::InitializeMutex(wake.signal.mutex(), false, 0);
-        }
+        unsafe { wake.signal.init(); wake.rx.lot.init(); }
         WAKE.store((wake as *const Wake<Kernel>).cast_mut(), Release);
-        let started = std::thread::Builder::new()
-            .name("ssc-room-wake".into())
-            .stack_size(super::WATCH_STACK)
-            .spawn(move || watch(wake, received))
-            .is_ok();
+        RECEIVED.store(received as *mut (), Release);
+        let Ok(layout) = std::alloc::Layout::from_size_align(super::WATCH_STACK, 4096) else { return (wake, false) };
+        let stack = unsafe { std::alloc::alloc(layout) };
+        if stack.is_null() { return (wake, false); }
+        let thread: &'static mut MaybeUninit<nn::os::ThreadType> = Box::leak(Box::new(MaybeUninit::uninit()));
+        let started = unsafe {
+            let t = thread.as_mut_ptr();
+            let priority = nn::os::GetThreadPriority(nn::os::GetCurrentThread());
+            let ok = nn::os::CreateThread(t, watch_entry, std::ptr::null_mut(), stack.cast(), super::WATCH_STACK, priority) == 0;
+            if ok {
+                nn::os::SetThreadNamePointer(t, c"ssc-room-wake".as_ptr().cast());
+                nn::os::StartThread(t);
+            } else {
+                std::alloc::dealloc(stack, layout);
+            }
+            ok
+        };
         (wake, started)
+    }
+
+    extern "C" fn watch_entry(_: *mut libc::c_void) {
+        let (Some(wake), received) = (unsafe { WAKE.load(Acquire).as_ref() }, RECEIVED.load(Acquire)) else { return };
+        if received.is_null() { return; }
+        // SAFETY: stored from a `fn() -> u64` in `install` before the thread started.
+        let received: fn() -> u64 = unsafe { std::mem::transmute::<*mut (), fn() -> u64>(received) };
+        watch(wake, received);
     }
 
     /// Game thread (the send hook), after a datagram was queued: one atomic load, then
@@ -318,7 +399,7 @@ pub mod horizon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
 
     /// Counts signals; a signal ends no wait (as a signal lost before the wait began).
     #[derive(Default)]
@@ -357,7 +438,6 @@ mod tests {
         wake.sent();
         wake.readable();
         assert_eq!(wake.signal.signals.load(SeqCst), 1, "one signal per wait");
-        assert_eq!(wake.signals.load(SeqCst), 1);
         assert!(!wake.armed.load(SeqCst));
     }
 
@@ -432,7 +512,7 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "sent() waited on the lock");
         drop(held);
         sender.join().unwrap();
-        assert_eq!(wake.signals.load(SeqCst), 1);
+        assert!(!wake.armed.load(SeqCst), "the send cleared the flag and signalled");
     }
 
     #[test]
@@ -523,5 +603,28 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         wake.rx.finished(7, false);
         assert!(waiter.join().unwrap() < Duration::from_secs(5));
+    }
+
+    /// Leave: the pass that gave the room up ends with no target. A waiter held on the old
+    /// socket is let go by that pass, not by its own limit, and its next turn finds nothing
+    /// to poll, so the old socket is polled at most once more (one `POLL_MS`).
+    #[test]
+    fn leave_lets_a_waiter_held_on_the_old_socket_go_at_once() {
+        let wake = Arc::new(Wake::new(Lost::default()));
+        wake.rx.finished(3, true);
+        let (tx, rx) = mpsc::channel();
+        let waiter = { let wake = wake.clone(); std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            let start = Instant::now();
+            watch_turn(&wake, Polled::Failed, &|| 0);
+            (start.elapsed(), wake.rx.target())
+        }) };
+        rx.recv().unwrap();
+        while !wake.rx.waiting.load(SeqCst) { std::thread::yield_now(); }
+        wake.rx.finished(-1, false);
+        let (took, target) = waiter.join().unwrap();
+        assert!(took < SERVE_LIMIT, "{took:?}");
+        assert!(target < 0, "the next turn parks instead of polling");
+        assert!(!wake.ready.load(SeqCst), "the waiter never reported the old socket");
     }
 }
