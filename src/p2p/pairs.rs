@@ -1484,6 +1484,8 @@ struct Succession {
     /// This guest's part is over: it took the room, follows the member that did, or
     /// could do neither.
     settled: bool,
+    /// A terminal loss on the old connection. No more authority work in this visit.
+    kept: bool,
     /// When the creator told this guest the cohort. A hand-over has twenty seconds from here.
     since: u64,
     /// The first member that asked for the room once the creator was out, this guest
@@ -1551,6 +1553,9 @@ impl Pairs {
     /// The creator hands the room over and this guest's part in that is not over.
     pub(crate) fn pending(&self) -> bool { self.succession.as_ref().is_some_and(|succession| !succession.settled) }
 
+    /// This guest stayed in its original room after verified retirement.
+    pub(crate) fn kept(&self) -> bool { self.succession.as_deref().is_some_and(|s| s.kept) }
+
     /// When the creator told this guest that it hands the room over.
     pub(crate) fn began(&self) -> Option<u64> { self.succession.as_ref().map(|succession| succession.since) }
 
@@ -1577,6 +1582,8 @@ impl Pairs {
     /// other guests go on as if this guest had what the frame gave it, and nothing sent
     /// again would change that.
     pub(crate) fn control(&mut self, frame: &[u8], own: Ipv4Addr, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Result<(), &'static str> {
+        // A retired creator cannot issue another electorate, roster or introduction.
+        if self.kept() { return Ok(()); }
         // A guest that leaves reads the host's certification exchange and nothing else.
         if self.leaving {
             if !self.answered { self.background_certification(frame, now); }
@@ -1680,7 +1687,7 @@ impl Pairs {
     pub(crate) fn leave(&mut self) -> bool {
         self.leaving = true;
         self.outbox.clear();
-        self.elector.is_some()
+        self.elector.is_some() && !self.kept()
     }
 
     /// A guest that leaves: its answer is sealed and the host's queue took all of it.
@@ -1855,6 +1862,10 @@ impl Pairs {
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline(never)]
     pub(crate) fn succeed(&mut self, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        if self.kept() {
+            self.mail.clear();
+            return;
+        }
         self.recertify(now);
         self.elect(now, entropy, send);
         self.post(send);
@@ -2065,26 +2076,42 @@ impl Pairs {
         Some(self.frame[..n].into())
     }
 
-    /// Once, when twenty seconds after the creator began this guest neither has the room
-    /// nor follows the member that has: why, for the log. The guest's visit ends on it, as
-    /// in a room whose creator left. `state`: the room's last state never came. `change`:
-    /// the creator was never taken out of the cohort. `split`: more than one member asked
-    /// for the room in the one term. `votes`: one asked and got no majority. `route`:
-    /// nobody asked, for want of a proved route to every other member. At once, when the
-    /// adapter did not let this guest do what the votes gave it: `restore` the room, or
-    /// `follow` the member that took it.
+    /// A local failure after verified Retire cannot give the creator its authority
+    /// back. Keep the live room connection and finish only the drained data links.
+    /// Never use this to roll back an already installed successor or a new control.
+    #[inline(never)]
+    pub(crate) fn keep_room(&mut self) -> bool {
+        let Some(s) = self.succession.as_deref_mut().filter(|s| s.retired && !s.owed) else { return false };
+        if s.kept { return true; }
+        s.kept = true;
+        s.settled = true;
+        s.report = false;
+        s.attached = None;
+        self.outbox.clear();
+        self.mail.clear();
+        if let Some(stage) = s.stage.as_deref_mut() {
+            stage.keep_data(&mut self.links);
+            self.watch();
+        }
+        true
+    }
+
+    /// Once, why the attempt ended here. Only a verified retirement can leave
+    /// this guest in a kept room. A pre-retirement timeout cancels normally.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn lapsed(&mut self, now: u64) -> Option<&'static str> {
         let succession = self.succession.as_mut()?;
-        if let Some(lost) = succession.lost.take() { return Some(lost); }
+        if let Some(lost) = succession.lost.take() {
+            self.keep_room();
+            return Some(lost);
+        }
         if succession.settled || now.saturating_sub(succession.since) <= HAND_OVER_MS { return None; }
         if !succession.retired {
             // The creator never retired: it cancelled, and this guest stays its member.
             self.end_attempt();
             return None;
         }
-        succession.settled = true;
-        Some(if !self.snapshot {
+        let reason = if !self.snapshot {
             "state"
         } else if succession.installed.is_none() {
             "change"
@@ -2094,7 +2121,9 @@ impl Pairs {
             "votes"
         } else {
             "route"
-        })
+        };
+        self.keep_room();
+        Some(reason)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -5119,6 +5148,58 @@ mod tests {
         let deadline = began + HAND_OVER_MS;
         assert_eq!(retiring(Some(Handover::Running), began, deadline - 100, deadline, false, true), Ok(()));
         assert_eq!(retiring(Some(Handover::Running), began, deadline, deadline + 100, false, true), Err("timeout"));
+    }
+
+    #[test]
+    fn a_retired_room_with_no_change_keeps_its_data_paths_without_another_election() {
+        let (mut room, kept) = Room::staged(3, true, None);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        room.run(&mut driver, |room| room.succession(0).retired);
+        assert!(driver.retired);
+        let route = Route::read(&room.packet(0, 1, b"waiting")).unwrap().0;
+        assert!(room.members[0].pairs.holds(route));
+        // Withhold the change certificate. No creator may be restored and
+        // none of these members can take the room on a later pass.
+        room.now += HAND_OVER_MS + 1;
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Failed));
+        assert_eq!(room.announce(), Announced::default());
+        for member in &mut room.members {
+            let pairs = &mut member.pairs;
+            assert_eq!(pairs.lapsed(room.now), Some("change"));
+            assert!(pairs.kept() && !pairs.pending());
+            assert_eq!(pairs.lapsed(room.now + 1), None);
+            assert!(pairs.succession(room.now + 1, 0).is_none());
+            assert!(pairs.staging().is_none());
+            pairs.succeed(room.now + 2, &mut |_| panic!("new election"), &mut |_, _| panic!("late vote"));
+        }
+        assert!(!room.members[0].pairs.holds(route));
+        assert_eq!(kept.lock().unwrap().installed, 6);
+        assert!(kept.lock().unwrap().cancelled.is_empty());
+        for (a, b) in [(0, 1), (1, 0), (2, 1), (1, 2), (0, 2), (2, 0)] {
+            let packet = room.packet(a, b, b"still playing");
+            assert!(room.send(a, &packet));
+            assert_eq!(room.members[b].got.last(), Some(&packet));
+        }
+        assert!(driver.cancels.is_empty());
+    }
+
+    #[test]
+    fn a_failed_local_install_never_reports_or_retries_and_does_not_freeze_the_data_queue() {
+        let (mut room, kept) = Room::staged(2, true, None);
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        room.run(&mut driver, |room| (0..2).any(|i| room.succession(i).lease.is_some()));
+        let first = (0..2).find(|&i| room.succession(i).lease.is_some()).unwrap();
+        let route = Route::read(&room.packet(first, 1 - first, b"waiting")).unwrap().0;
+        let pairs = &mut room.members[first].pairs;
+        assert!(matches!(pairs.succession(room.now, 1_000_000), Some(Role::Host { .. })));
+        // The Switch caller fails in Attempt::taken, before it owns the server.
+        assert!(pairs.keep_room() && pairs.kept());
+        assert!(!pairs.report(&mut |_, _| panic!("false completion")));
+        assert!(!pairs.holds(route));
+        assert!(pairs.succession(room.now + 1, 0).is_none());
+        assert_eq!(kept.lock().unwrap().installed, 1);
     }
 
     #[test]
