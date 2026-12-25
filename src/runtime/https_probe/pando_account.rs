@@ -56,6 +56,7 @@ fn clear_files() -> io::Result<()> {
     let dir = Path::new(HANDOFF);
     https::store::remove(&dir.join(handoff::PANDO_CODE))
         .and(https::store::remove(&dir.join(handoff::PANDO_RETURN)))
+        .and(https::store::remove(&dir.join("pando-sign-in-return.part")))
 }
 
 /// The seat's device id: read from its file, or made once and kept (staged, synced, renamed).
@@ -119,6 +120,8 @@ impl PandoAccount {
     pub(in crate::runtime) fn service(&mut self) {
         if !self.job.is_finished() { return; }
         let result = self.job.join();
+        // Sign-out owns the status even if the helper finished just before it.
+        if self.message != Some(text::SIGNING_IN) { return; }
         let ok = matches!(result, Some(Ok(())));
         // Saved, but the account API could not be reached: the session stays.
         let unreachable = matches!(&result, Some(Err(e)) if e.kind() == io::ErrorKind::NotConnected);
@@ -132,8 +135,9 @@ impl PandoAccount {
     // Out of line: the worker loop's frame stays as it was.
     #[inline(never)]
     pub(in crate::runtime) fn start(&mut self) {
-        let Some(visit) = current() else { return };
-        if self.job.is_some() || BUSY.swap(true, Ordering::AcqRel) {
+        let Some(visit) = super::super::local_scene::account_visit().filter(|v| current() == Some(*v)) else { return };
+        if self.job.is_some() { return; }
+        if BUSY.swap(true, Ordering::AcqRel) {
             self.message = Some("Applet already active");
             return;
         }
@@ -148,7 +152,7 @@ impl PandoAccount {
         let serial = trial::serial();
         let started = self.job.start("ssc-pando-account", Some(64 * 1024), move || {
             let result = run(visit, serial, path, device, saved, generation);
-            let _ = clear_files();
+            let result = result.and(clear_files());
             BUSY.store(false, Ordering::Release);
             result
         });
@@ -194,7 +198,7 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], sa
     }) {
         Some((addr, listener)) => {
             let found = RefCell::new(None);
-            let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, text);
+            let set_line = |line: &str| super::super::room_status::lan_signin_line(visit, serial, text::SIGNING_IN, line);
             let result = https::lan_page::receive(
                 addr, listener, std::str::from_utf8(&path).unwrap(), link.bytes(),
                 || {
@@ -236,8 +240,7 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], sa
         Outcome::Fresh(_) => ("pando account jobs ok", Ok(())),
         Outcome::SignedOut => {
             let mut saved = saved.lock().unwrap();
-            let current = saved.generation();
-            saved.refused(Path::new(ROOT), current)?;
+            saved.refused(Path::new(ROOT), generation)?;
             ("pando account jobs signed_out", Err(io::ErrorKind::PermissionDenied.into()))
         }
         Outcome::Barred(class) => (match class.word() {

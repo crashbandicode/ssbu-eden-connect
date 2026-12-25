@@ -499,7 +499,7 @@ fn run(
         if !(lan.is_private() || lan.is_link_local()) {
             crate::net_state::widened(crate::net_state::Wide::Host);
         }
-        let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, text);
+        let set_line = |text: &str| super::super::room_status::lan_signin_line(visit, serial, LAN_MESSAGE, text);
         budget.check()?;
         // The outer Local Wireless parent also owns Waiting and gameplay.
         // Wait for a Rooms List frame from this attempt before opening a socket.

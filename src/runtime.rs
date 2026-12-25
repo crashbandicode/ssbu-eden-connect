@@ -378,7 +378,7 @@ fn log_status(text: &str) {
 }
 enum Session {
     OfficialEntry { region: crate::relay::official::Choice, code: String, stage: u8 },
-    AccountVisit { file: bool },
+    AccountVisit { file: bool, pando: bool },
     Private(Box<private::Private>),
     Guest(Client<Udp>,SocketAddrV4),
     Host(crate::server::Server<Udp>,u16),
@@ -990,7 +990,10 @@ fn dispatch(cmd: Command<'_>, profile: Profile, session: &mut Option<Session>, n
             let visit=match prepare(None,session) {Ok(v)=>v,Err(reason)=>{room_error(reason);return;}};
             local_scene::bind(visit);
             *new_host=true;
-            *session=Some(Session::AccountVisit {file});
+            // The explicit signin-file command belongs to OpenSmash. Pin
+            // the dashboard choice for the entire lifetime of this visit.
+            let pando = !file && https_probe::pando_page();
+            *session=Some(Session::AccountVisit {file, pando});
             return;
         }
         Command::CodeJoin(text) => {
@@ -1329,7 +1332,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                                 editor::release_native();
                                 match c {
                                     Session::OfficialEntry { .. }=>unreachable!(),
-                                    Session::AccountVisit {file} => if https_probe::pando_page() { https_probe::pando_account().start() } else { editor.trial.start(false, *file) },
+                                    Session::AccountVisit {file, pando} => if *pando { https_probe::pando_account().start() } else { editor.trial.start(false, *file) },
                                     Session::Private(p)=>{
                                         if p.room.region().is_some(){event("official relay admitted");}
                                         else if let Some(to)=p.room.server(){remember(|last|last.private_join=Some(to));event("private relay joined");}
@@ -1391,7 +1394,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             if failure.is_none() && matches!(state,State::Joined(_)) {
                 if let Some(fixed) = room_status::store(match c {
                     Session::OfficialEntry { .. }=>unreachable!(),
-                    Session::AccountVisit { .. } => Status::Account(if https_probe::pando_page() { https_probe::pando_account().message() } else { editor.trial.message() }),
+                    Session::AccountVisit {pando, ..} => Status::Account(if *pando { https_probe::pando_account().message() } else { editor.trial.message() }),
                     Session::Private(p)=>if let Some(connection)=p.room.region() {
                         Status::Regional(connection.server_name(),connection.members())
                     } else { match p.room.server(){

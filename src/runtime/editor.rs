@@ -164,6 +164,7 @@ impl Editor {
         self.set_labels(message);
     }
     fn set_labels(&self, message: &'static str) {
+        let open_account = self.editing_account && !super::https_probe::pando_page();
         let ip=self.ip.map(|ip|ip.to_string()).unwrap_or_default();
         let address=if self.hosting && !self.private {
             crate::form_input::host_seat_label(&ip, self.seats)
@@ -178,7 +179,7 @@ impl Editor {
             address,port:label(&self.port.to_string()),has_password:self.lobby_editor.as_ref().map_or(!self.password.is_empty(), solo::Draft::has_code),profile:self.profile,
             solo_private:self.lobby_editor.as_ref().is_some_and(|draft| draft.private),
             solo_service:self.lobby_editor.as_ref().map(|draft| draft.service),
-            email_set:self.editing_account && !self.account.email.is_empty(),account_password_set:self.editing_account && !self.account.password.is_empty(),region:self.lobby_editor.as_ref().and_then(|draft| draft.region_choice()).or(self.official).unwrap_or_default(),message,
+            email_set:open_account && !self.account.email.is_empty(),account_password_set:open_account && !self.account.password.is_empty(),region:self.lobby_editor.as_ref().and_then(|draft| draft.region_choice()).or(self.official).unwrap_or_default(),message,
         };
     }
     fn edit(&mut self, field: Field) {
@@ -623,7 +624,7 @@ impl Editor {
                 SUBMITTED.store(visit,Ordering::Release);
             }
             n if n==Action::AccountForm as u8 => {
-                // Account again on the open page switches it between OpenSmash and Pando.
+                // Back to the menu and Account again toggles OpenSmash / Pando.
                 let pando = self.editing_account && !super::https_probe::pando_page();
                 super::https_probe::set_pando_page(pando);
                 self.official=None; self.code=None;
@@ -639,10 +640,16 @@ impl Editor {
                 SUBMITTED.store(visit,Ordering::Release);
             }
             n if n==Action::SignOut as u8 && self.editing_account => {
-                self.account_note = if super::https_probe::pando_page() { super::https_probe::pando_account().sign_out() } else { self.trial.sign_out() };
-                erase(&mut self.account.password);
+                self.account_note = if super::https_probe::pando_page() {
+                    super::https_probe::pando_account().sign_out()
+                } else {
+                    erase(&mut self.account.password);
+                    self.trial.sign_out()
+                };
                 self.publish(self.account_note);
             }
+            n if self.editing_account && (n==Action::Email as u8 || n==Action::AccountPassword as u8)
+                && super::https_probe::pando_page() => self.publish("Pando uses the PC helper"),
             n if n==Action::Email as u8 && self.editing_account => self.edit(Field::Email),
             n if n==Action::AccountPassword as u8 && self.editing_account => self.edit(Field::AccountPassword),
             n if n==Action::FewerSeats as u8 || n==Action::MoreSeats as u8 => {
