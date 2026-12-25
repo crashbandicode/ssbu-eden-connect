@@ -6,7 +6,7 @@
 //! A pending, mixed or inconclusive lookup allows neither. This guards row selection.
 //! The emulator still owns the actual retail connection. SSC opens none here.
 //!
-//! Written from public facts only (two host names); no code, structure or comment of any
+//! Written from public facts only. No code, structure or comment of any
 //! GPL or AGPL Pando client is used.
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering::{AcqRel, Acquire}};
@@ -76,15 +76,13 @@ impl Addresses {
 }
 
 /// A partial overlap is ambiguous: the SDK could select either destination.
-///
-/// Only a redirect positively seen closes Nintendo's row. A complete retail answer that shares
-/// no address with Pando's is Inactive even when Pando's own name could not be resolved
-/// (empty, unusable or incomplete): an unresolvable Pando name shows no redirect.
+/// While the emulator controls the retail route, its redirect can still be active
+/// when the provider lookup fails. Only complete answers prove disjointness.
 pub fn classify(retail: &Addresses, pando: &Addresses) -> Verdict {
-    if !usable(retail) { return Verdict::Unknown; }
-    if !retail.iter().any(|address| pando.contains(address)) { return Verdict::Inactive; }
-    if usable(pando) && retail.iter().all(|address| pando.contains(address)) { return Verdict::Active; }
-    Verdict::Unknown
+    if !usable(retail) || !usable(pando) { return Verdict::Unknown; }
+    if retail.iter().all(|address| pando.contains(address)) { return Verdict::Active; }
+    if retail.iter().any(|address| pando.contains(address)) { return Verdict::Unknown; }
+    Verdict::Inactive
 }
 
 /// The retail names a Pando visit routes, each as the SDK resolved it (emulator redirect applied).
@@ -311,10 +309,9 @@ mod tests {
         for sample in [&both, &bad, &empty, &tail, &full] {
             assert_eq!(classify(sample, &own), Verdict::Unknown);
         }
-        // Pando's own name unresolvable, unusable or incomplete: no redirect is seen, so the
-        // retail answer stands and Nintendo's row stays open.
+        // A prefix alone cannot prove disjointness in either direction.
         for peers in [&bad, &empty, &tail, &full] {
-            assert_eq!(classify(&other, peers), Verdict::Inactive);
+            assert_eq!(classify(&other, peers), Verdict::Unknown);
         }
         // An incomplete Pando answer that does hold a retail address is still not trusted.
         assert_eq!(classify(&set(&[[203, 0, 113, 1]]), &tail), Verdict::Unknown);
@@ -336,17 +333,27 @@ mod tests {
     }
 
     #[test]
-    fn an_unresolvable_pando_name_never_closes_nintendo() {
+    fn a_missing_or_truncated_provider_lookup_cannot_reopen_redirected_retail_online() {
         let retail = set(&[[198, 51, 100, 1]]);
         let r = Redirect::new();
-        let serial = r.begin();
-        assert!(r.publish(serial, classify(&retail, &Addresses::default())));
-        assert!(r.retail_open(false), "Nintendo's row opens");
-        assert!(!r.retail_open(true) && !admits(r.answer(serial)), "the Pando row does not");
-        // Only a positively seen redirect closes it.
         let seen = r.begin();
         assert!(r.publish(seen, classify(&retail, &retail)));
         assert!(!r.retail_open(false) && r.retail_open(true));
+
+        // The ninth entry is the redirected address. The retained prefix is disjoint.
+        let mut truncated = set(&(1..=MAX_ADDRESSES as u8).map(|i| [203, 0, 113, i]).collect::<Vec<_>>());
+        truncated.push(Ipv4Addr::new(198, 51, 100, 1));
+        for provider in [truncated, Addresses::default()] {
+            let serial = r.begin();
+            assert!(r.publish(serial, classify(&retail, &provider)));
+            assert!(r.unknown());
+            assert!(!r.retail_open(false) && !r.retail_open(true));
+            assert!(!visit_admits(r.answer(serial), true));
+        }
+
+        let complete = r.begin();
+        assert!(r.publish(complete, classify(&retail, &set(&[[203, 0, 113, 1]]))));
+        assert!(r.retail_open(false) && !r.retail_open(true));
     }
 
     #[test]
