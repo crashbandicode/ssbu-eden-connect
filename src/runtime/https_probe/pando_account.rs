@@ -269,16 +269,24 @@ fn refresh(session: &pando::Session<'_>, visit: https::Visit, serial: u64) -> io
 }
 
 /// The account jobs for a Pando visit (`quickplay::pando_account_visit`) from the saved
-/// session. Plugin worker only. No saved session, or no clock or random source, is Failed:
-/// the session stays and nothing is published.
+/// session. Plugin threads only. No saved session, or no clock or random source, is Failed:
+/// the session stays and nothing is published. SignedOut clears the session the jobs ran
+/// with, as a sign-in's jobs do (a newer sign-in's session is kept).
 pub(in crate::runtime) fn visit_refresh(visit: https::Visit, serial: u64) -> pando::live::Outcome {
     let saved = account().saved.clone();
-    let value = match saved.lock().unwrap().load(Path::new(ROOT)) {
-        Ok(Some(value)) => value,
-        _ => return pando::live::Outcome::Failed,
+    let (value, generation) = {
+        let mut store = saved.lock().unwrap();
+        match store.load(Path::new(ROOT)) {
+            Ok(Some(value)) => (value, store.generation()),
+            _ => return pando::live::Outcome::Failed,
+        }
     };
     let Ok(session) = pando::Session::parse(value.bytes()) else { return pando::live::Outcome::Failed };
-    refresh(&session, visit, serial).unwrap_or(pando::live::Outcome::Failed)
+    let outcome = refresh(&session, visit, serial).unwrap_or(pando::live::Outcome::Failed);
+    if matches!(outcome, pando::live::Outcome::SignedOut) {
+        let _ = saved.lock().unwrap().refused(Path::new(ROOT), generation);
+    }
+    outcome
 }
 
 const API: &std::ffi::CStr = c"pandoproject.net";

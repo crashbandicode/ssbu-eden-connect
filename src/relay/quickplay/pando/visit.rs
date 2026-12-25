@@ -124,11 +124,157 @@ impl<T> Stage<T> {
     pub fn is_published(&self) -> bool { matches!(self, Self::Published) }
 }
 
+/// Seconds between renewal tries after a failed one, until the envelope expires (D4).
+pub const RETRY_SECONDS: u64 = 30;
+
+/// When the renewal runs next, in seconds of the system tick: at `renew_at`, or after a failed
+/// try, `RETRY_SECONDS` after it if that is later. None once the envelope expired: nothing is
+/// tried again, and the next login reads the expired slot and fails closed.
+pub fn next_wake(now: u64, renew_at: u64, expires_at: u64, last_failed: Option<u64>) -> Option<u64> {
+    if now >= expires_at { return None; }
+    Some(last_failed.map_or(renew_at, |at| renew_at.max(at.saturating_add(RETRY_SECONDS))))
+}
+
+/// The class of a renewal's account jobs, as logged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Jobs { Ok, SignedOut, Barred, Failed }
+
+impl Jobs {
+    pub const fn line(self) -> &'static str {
+        match self {
+            Self::Ok => "pando visit jobs ok",
+            Self::SignedOut => "pando visit jobs signed_out",
+            Self::Barred => "pando visit jobs barred",
+            Self::Failed => "pando visit jobs failed",
+        }
+    }
+}
+
+/// The one log line per generation naming the Secure station's class, never its address.
+pub const fn secure_line(class: super::StationClass) -> &'static str {
+    use super::StationClass::*;
+    match class {
+        Public => "pando secure station class=public",
+        Private => "pando secure station class=private",
+        Loopback => "pando secure station class=loopback",
+        Unusable => "pando secure station class=unusable",
+    }
+}
+
+/// One live visit's renewal: when it runs next, and which lines it still owes.
+#[derive(Debug)]
+pub struct Renewal {
+    renew_at: u64,
+    expires_at: u64,
+    last_failed: Option<u64>,
+    stopped: bool,
+    last: Jobs,
+    secure_logged: Option<u32>,
+}
+
+impl Renewal {
+    /// At publication, from the open's fresh envelope (its `ok` line is the caller's).
+    pub const fn new(renew_at: u64, expires_at: u64) -> Self {
+        Self { renew_at, expires_at, last_failed: None, stopped: false, last: Jobs::Ok, secure_logged: None }
+    }
+
+    /// A renewal should start now.
+    pub fn due(&self, now: u64) -> bool {
+        !self.stopped && next_wake(now, self.renew_at, self.expires_at, self.last_failed).is_some_and(|at| now >= at)
+    }
+
+    pub fn stopped(&self) -> bool { self.stopped }
+
+    /// A fresh envelope was published. The line, if the class changed.
+    pub fn renewed(&mut self, renew_at: u64, expires_at: u64) -> Option<&'static str> {
+        (self.renew_at, self.expires_at, self.last_failed) = (renew_at, expires_at, None);
+        self.note(Jobs::Ok)
+    }
+
+    /// Signed out or barred: no more renewals; the visit stays and fails closed at its next
+    /// login once the envelope expires (D4).
+    pub fn ended(&mut self, jobs: Jobs) -> Option<&'static str> {
+        self.stopped = true;
+        self.note(jobs)
+    }
+
+    /// The jobs failed, or their answer could not be published: again in `RETRY_SECONDS`.
+    pub fn failed(&mut self, now: u64) -> Option<&'static str> {
+        self.last_failed = Some(now);
+        self.note(Jobs::Failed)
+    }
+
+    /// True once for each Secure station generation: the caller logs its class then.
+    pub fn secure_unlogged(&mut self, generation: u32) -> bool {
+        if self.secure_logged == Some(generation) { return false; }
+        self.secure_logged = Some(generation);
+        true
+    }
+
+    fn note(&mut self, jobs: Jobs) -> Option<&'static str> {
+        (std::mem::replace(&mut self.last, jobs) != jobs).then_some(jobs.line())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::relay::quickplay::service::switching::Cause;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn next_wake_is_the_renewal_time_without_a_failure() {
+        assert_eq!(next_wake(10, 100, 200, None), Some(100));
+        assert_eq!(next_wake(150, 100, 200, None), Some(100), "overdue: now");
+    }
+
+    #[test]
+    fn next_wake_retries_thirty_seconds_after_a_failure() {
+        assert_eq!(next_wake(120, 100, 200, Some(110)), Some(140));
+        assert_eq!(next_wake(50, 100, 200, Some(20)), Some(100), "never before the renewal time");
+        assert_eq!(next_wake(120, 100, 200, Some(u64::MAX)), Some(u64::MAX), "no overflow");
+    }
+
+    #[test]
+    fn next_wake_stops_at_expiry() {
+        assert_eq!(next_wake(200, 100, 200, None), None);
+        assert_eq!(next_wake(250, 100, 200, Some(190)), None);
+        assert_eq!(next_wake(199, 100, 200, Some(190)), Some(220), "a retry past expiry is never reached");
+        assert!(!Renewal::new(100, 200).due(200));
+    }
+
+    #[test]
+    fn renewal_runs_when_due_and_logs_each_class_change_once() {
+        let mut r = Renewal::new(100, 200);
+        assert!(!r.due(99) && r.due(100));
+        assert_eq!(r.failed(100), Some("pando visit jobs failed"));
+        assert!(!r.due(129) && r.due(130));
+        assert_eq!(r.failed(130), None, "same class: no new line");
+        assert_eq!(r.renewed(300, 400), Some("pando visit jobs ok"));
+        assert!(!r.due(299) && r.due(300));
+        assert_eq!(r.renewed(500, 600), None);
+        assert_eq!(r.ended(Jobs::SignedOut), Some("pando visit jobs signed_out"));
+        assert!(r.stopped() && !r.due(500), "signed out: no more renewals");
+        let mut barred = Renewal::new(100, 200);
+        assert_eq!(barred.ended(Jobs::Barred), Some("pando visit jobs barred"));
+        assert!(!barred.due(150));
+    }
+
+    #[test]
+    fn the_secure_class_is_logged_once_per_generation_and_by_class_only() {
+        use super::super::StationClass;
+        let mut r = Renewal::new(100, 200);
+        assert!(r.secure_unlogged(3) && !r.secure_unlogged(3));
+        assert!(r.secure_unlogged(4));
+        for class in [StationClass::Public, StationClass::Private, StationClass::Loopback, StationClass::Unusable] {
+            let line = secure_line(class);
+            assert_eq!(line.strip_prefix("pando secure station class="), Some(class.name()));
+        }
+        for jobs in [Jobs::Ok, Jobs::SignedOut, Jobs::Barred, Jobs::Failed] {
+            let line = jobs.line();
+            assert!(!line.to_ascii_lowercase().contains("refus") && !line.bytes().any(|b| b.is_ascii_digit()), "{line}");
+        }
+    }
 
     const ROUTES: RouteSet = RouteSet { auth: Ipv4Addr::new(203, 0, 113, 1),
                                         nat: [Ipv4Addr::new(203, 0, 113, 2), Ipv4Addr::UNSPECIFIED] };
@@ -226,8 +372,12 @@ mod tests {
     #[test]
     fn the_runtime_open_uses_the_pando_account_visit_and_its_serial() {
         let open = include_str!("../../../runtime/quickplay/pando_visit.rs");
-        for call in ["format!", "event(", "socket(", "connect(", "sendto("] {
+        for call in ["format!", "socket(", "connect(", "sendto("] {
             assert!(!open.contains(call), "{call}");
+        }
+        // Only the fixed class lines are logged: no name, account or address can reach one.
+        for line in open.lines().filter(|l| l.contains("event(")) {
+            assert!(line.contains(".line())") || line.contains("secure_line(") || line.contains("event(line)"), "{line}");
         }
         // The serial is read before the visit: a sign-out in between ends the jobs.
         let serial = open.find("let serial = super::super::https_probe::trial_serial();").expect("serial");

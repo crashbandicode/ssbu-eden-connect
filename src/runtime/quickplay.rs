@@ -601,6 +601,7 @@ impl<P: EntryProvider> Drop for Entry<P> {
         // The Pando account visit ends before the withdrawal clears its routes and envelope.
         if matches!(self.provider, Provider::Pando(_)) {
             crate::relay::quickplay::pando::visit::retire(&PANDO_ATTEMPT, self.key, || account::withdraw(self.bound));
+            pando_visit::retired(self.key);
         }
         if P::PROFILE == NativeProfile::OpenSmash { save_view::retired(self.bound); }
         let _ = READY.compare_exchange(self.key, 0, Ordering::AcqRel, Ordering::Acquire);

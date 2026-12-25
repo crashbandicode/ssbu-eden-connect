@@ -1,10 +1,12 @@
-//! Opening and publishing a Pando visit (stage P2, C7). Editor thread only; never a game hook.
+//! Opening, publishing and renewing a Pando visit (stage P2, C7 and C8). Editor thread and
+//! one renewal helper thread only; never a game hook.
 //! Unreachable until Pando's descriptor is private (C13). The rules live in
 //! `relay::quickplay::pando::visit`; no line here names a host, account or address.
 use super::{BoundService, ServiceId};
+use crate::helper::Runner;
 use crate::https::pando::live::{Fresh, Outcome};
-use crate::relay::quickplay::pando::{visit::{OpenFailure, Stage}, RouteSet};
-use std::io;
+use crate::relay::quickplay::pando::{visit::{secure_line, Jobs, OpenFailure, Renewal, Stage}, RouteSet, StationClass};
+use std::{io, sync::{Mutex, MutexGuard, PoisonError}};
 
 /// What the open verified, kept until the private image attaches.
 pub(in crate::runtime) struct Prepared {
@@ -24,13 +26,17 @@ impl Prepared {
     }
 }
 
-fn open_in_attempt(bound: BoundService, key: u64, routes: RouteSet) -> Result<Box<Prepared>, OpenFailure> {
-    // The serial first: a sign-out after this read ends the jobs below.
+/// The account jobs inside the Pando account visit, for the open and for each renewal. The
+/// serial is read first: a sign-out after this read ends the jobs.
+fn account_jobs() -> Option<impl FnOnce() -> Outcome + Send + 'static> {
     let serial = super::super::https_probe::trial_serial();
-    let visit = super::pando_account_visit().ok_or(OpenFailure::Closed)?;
-    let Outcome::Fresh(fresh) = super::super::https_probe::pando_visit_refresh(visit, serial) else {
-        return Err(OpenFailure::Jobs);
-    };
+    let visit = super::pando_account_visit()?;
+    Some(move || super::super::https_probe::pando_visit_refresh(visit, serial))
+}
+
+fn open_in_attempt(bound: BoundService, key: u64, routes: RouteSet) -> Result<Box<Prepared>, OpenFailure> {
+    let jobs = account_jobs().ok_or(OpenFailure::Closed)?;
+    let Outcome::Fresh(fresh) = jobs() else { return Err(OpenFailure::Jobs) };
     if super::preparing_service(key) != Some(bound) { return Err(OpenFailure::Closed); }
     let mut attempt = [0; 8];
     crate::entropy::fill(&mut attempt).map_err(|_| OpenFailure::Save)?;
@@ -46,14 +52,72 @@ fn open_in_attempt(bound: BoundService, key: u64, routes: RouteSet) -> Result<Bo
 #[inline(never)]
 pub(super) fn service(bound: BoundService, key: u64, stage: &mut Stage<Box<Prepared>>) -> io::Result<Option<ServiceId>> {
     if super::preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
-    if stage.is_published() { return Ok(None); }
+    if stage.is_published() {
+        renew(bound, key);
+        return Ok(None);
+    }
     if !stage.pending() { return Err(io::ErrorKind::NotConnected.into()); }
     if !super::save_view::attached(bound)? { return Ok(None); }
     let prepared = stage.take().ok_or(io::ErrorKind::NotConnected)?;
-    super::account::publish_pando_visit(bound, &prepared.fresh, prepared.routes)?;
+    let (renew_at, expires_at) = super::account::publish_pando_visit(bound, &prepared.fresh, prepared.routes)?;
     // From here a failure leaves the visit published; the entry's retirement withdraws it.
     if super::preparing_service(key) != Some(bound) { return Err(io::ErrorKind::Interrupted.into()); }
     super::switch::publish_ready(key)?;
     stage.published();
+    *live() = Some(Live { key, renewal: Renewal::new(renew_at, expires_at) });
+    crate::runtime::event(Jobs::Ok.line());
     Ok(Some(bound.service))
+}
+
+/// The live visit's renewal. Editor thread only; no hook takes this lock.
+struct Live { key: u64, renewal: Renewal }
+static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+/// The renewal's account jobs, on one helper thread kept for good; the answer names its key.
+static JOBS: Mutex<Runner<(u64, Outcome)>> = Mutex::new(Runner::new());
+
+fn live() -> MutexGuard<'static, Option<Live>> { LIVE.lock().unwrap_or_else(PoisonError::into_inner) }
+fn jobs() -> MutexGuard<'static, Runner<(u64, Outcome)>> { JOBS.lock().unwrap_or_else(PoisonError::into_inner) }
+
+/// Editor pass while the visit is published: the Secure class line once per generation, a
+/// finished renewal's answer, and a new renewal when due (D4: signed out or barred stops it,
+/// a failure retries in 30 s until the envelope expires).
+#[inline(never)]
+fn renew(bound: BoundService, key: u64) {
+    let mut live = live();
+    let Some(visit) = live.as_mut().filter(|visit| visit.key == key) else { return };
+    let now = super::account::now_seconds();
+    if let Some(station) = super::account::pando_secure(bound) {
+        if visit.renewal.secure_unlogged(station.generation) {
+            crate::runtime::event(secure_line(StationClass::of(station.ip)));
+        }
+    }
+    let mut jobs = jobs();
+    if jobs.is_finished() {
+        // An answer for an earlier visit is dropped.
+        if let Some((_, outcome)) = jobs.join().filter(|(owner, _)| *owner == key) {
+            let line = match outcome {
+                Outcome::Fresh(fresh) => match super::account::publish_pando(bound, &fresh) {
+                    Ok((renew_at, expires_at)) => visit.renewal.renewed(renew_at, expires_at),
+                    Err(_) => visit.renewal.failed(now),
+                },
+                Outcome::SignedOut => visit.renewal.ended(Jobs::SignedOut),
+                Outcome::Barred(_) => visit.renewal.ended(Jobs::Barred),
+                Outcome::Failed => visit.renewal.failed(now),
+            };
+            if let Some(line) = line { crate::runtime::event(line); }
+        }
+    }
+    if jobs.is_none() && visit.renewal.due(now) {
+        let started = account_jobs().is_some_and(|run| jobs.start("ssc-pando-renew", Some(64 * 1024), move || (key, run())));
+        if !started {
+            if let Some(line) = visit.renewal.failed(now) { crate::runtime::event(line); }
+        }
+    }
+}
+
+/// The entry retired: its renewal ends. A renewal still out finishes inside the ended
+/// attempt, fails its visit check, and its answer is dropped.
+pub(super) fn retired(key: u64) {
+    let mut live = live();
+    if live.as_ref().is_some_and(|visit| visit.key == key) { *live = None; }
 }

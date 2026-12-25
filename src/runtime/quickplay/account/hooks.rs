@@ -489,29 +489,36 @@ pub(in crate::runtime::quickplay) fn publish(
 }
 
 /// Publishes or renews a live Pando visit's envelope for `lifetime` seconds from now. Returns
-/// when to renew, on the same clock (`now_seconds`). Plugin worker only.
+/// when to renew and when it expires, on the same clock (`now_seconds`). Plugin threads only.
 pub(in crate::runtime::quickplay) fn publish_pando(
-    bound: crate::relay::quickplay::service::BoundService, account: u64, country: [u8; 2], envelope: &[u8],
-    lifetime: u64,
-) -> io::Result<u64> {
-    let (renew_at, expires_at) = crate::https::pando::live::deadlines(super::now_seconds(), lifetime);
-    PROVIDER.publish_pando(bound, account, country, envelope, expires_at,
+    bound: crate::relay::quickplay::service::BoundService, fresh: &crate::https::pando::live::Fresh,
+) -> io::Result<(u64, u64)> {
+    let (renew_at, expires_at) = crate::https::pando::live::deadlines(super::now_seconds(), fresh.lifetime);
+    PROVIDER.publish_pando(bound, fresh.account, fresh.country, fresh.envelope.bytes(), expires_at,
         || super::super::preparing_service(u64::from(bound.generation.get())) == Some(bound))?;
-    Ok(renew_at)
+    Ok((renew_at, expires_at))
+}
+
+/// The live Pando visit's Secure station, once its auth stream handed it over. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_secure(
+    bound: crate::relay::quickplay::service::BoundService,
+) -> Option<crate::relay::quickplay::pando::routes::Secure> {
+    PROVIDER.routes.secure(bound.key())
 }
 
 /// A Pando visit's entry publication: datagram scratch, routes, then envelope. A failure
-/// unwinds all three and is not retried. Editor thread only.
+/// unwinds all three and is not retried. Returns when to renew and when the envelope
+/// expires (`now_seconds`). Editor thread only.
 pub(in crate::runtime::quickplay) fn publish_pando_visit(
     bound: crate::relay::quickplay::service::BoundService, fresh: &crate::https::pando::live::Fresh,
     routes: crate::relay::quickplay::pando::RouteSet,
-) -> io::Result<()> {
+) -> io::Result<(u64, u64)> {
     super::super::retail_udp::prepare_fixed(bound)?;
-    let (_, expires_at) = crate::https::pando::live::deadlines(super::now_seconds(), fresh.lifetime);
+    let (renew_at, expires_at) = crate::https::pando::live::deadlines(super::now_seconds(), fresh.lifetime);
     let result = PROVIDER.publish_pando_visit(bound, routes, fresh, expires_at,
         || super::super::preparing_service(u64::from(bound.generation.get())) == Some(bound));
     if result.is_err() { super::super::retail_udp::retire_fixed(bound); }
-    result
+    result.map(|()| (renew_at, expires_at))
 }
 
 pub(in crate::runtime::quickplay) fn publish_companion(verified: Admitted, seat: Seat) -> io::Result<()> {
