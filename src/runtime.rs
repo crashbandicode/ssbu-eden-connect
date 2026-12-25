@@ -290,10 +290,8 @@ impl Udp {
         // A hosted room by code: discovery shares the socket, and its datagrams go to the
         // adapter, whoever sent them.
         if self.4.discovery(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
-        // A guest of a room by code: the datagrams of its links to other guests are theirs.
-        if self.4.pair(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
-        // A room by code: a relay envelope (EDMR) is never the room transport's.
-        if self.4.relay(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
+        // Pair and relay frames share one classification before standby and ENet.
+        if self.4.pair_or_relay(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }
         // A hand-over with members that follow: the datagrams of this guest's replacement
         // legs are its standby host's, on the same pass and the same budget (stage 3b).
         if self.4.standby(from, &wire[..n.min(wire.len())]) { return Ok(Some(SocketRead::Skip)); }

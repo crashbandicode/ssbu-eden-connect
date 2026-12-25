@@ -149,25 +149,14 @@ impl Gate {
         if let Self::Members(_, links, _) = self { *links = Some(inbox); }
     }
 
-    /// Whether `datagram` is one of a guest's pairs and was left for its links. Another
-    /// guest sends these from an address that never proved the code to this guest; the
-    /// links check each one against its pair's own key, and no room transport datagram
-    /// starts like one.
-    pub(super) fn pair(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
-        matches!(self, Self::Members(_, Some(inbox), _) if inbox.offer(from, datagram))
-    }
-
-    /// Whether `datagram` is a relay envelope (EDMR) the gate dealt with: a room by code's
-    /// envelopes never reach the room transport. A host hands an admitted member's to the
-    /// room's participant queue when it has one; every other is dropped and passed over. A
-    /// guest's links took theirs already (`pair`). An ordinary room is left as it was.
-    pub(super) fn relay(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
-        // Every other datagram costs this one prefix compare.
-        if !crate::p2p::participant::envelope(datagram) { return false; }
+    /// Linked guests already classify EDMR in Inbox::offer (after EDMT and EDMP).
+    /// Never test a miss there again. The host admits only members to its relay queue.
+    pub(super) fn pair_or_relay(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
         let queue = match self {
+            Self::Members(_, Some(inbox), _) => return inbox.offer(from, datagram),
             Self::Hub { members, relay, .. } => relay.as_ref().filter(|_| members.passes(from)),
             Self::Retiring { members, relay, .. } => relay.as_ref().filter(|_| members.passes(from)),
-            Self::Members(..) => None,
+            Self::Members(_, None, _) => None,
             Self::Open | Self::Rendezvous | Self::Standby(_) => return false,
         };
         let Some(kept) = crate::p2p::participant::gate(from, datagram, queue) else { return false };
@@ -266,7 +255,7 @@ impl GuestLinks {
         }
         // Relay envelopes dropped: logged at 1, 2, 4, 8 ... so a flood writes few lines.
         let dropped = self.pairs.relay_dropped();
-        if dropped >= self.via.saturating_mul(2).max(1) {
+        if crate::p2p::participant::log_drop(self.via, dropped) {
             self.via = dropped;
             event(&format!("p2p via dropped={dropped}"));
         }

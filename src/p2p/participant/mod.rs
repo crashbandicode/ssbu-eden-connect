@@ -27,6 +27,12 @@ pub(crate) type Nonce = [u8; 16];
 /// one during a hand-over (DESIGN F: "keep current and standby grants distinct").
 pub(crate) const NONCES: usize = 2;
 
+/// At least double since the previous log, with a single final line at saturation.
+#[cfg(any(test, target_os = "switch"))]
+pub(crate) fn log_drop(previous: u32, dropped: u32) -> bool {
+    dropped > previous && dropped >= previous.saturating_mul(2)
+}
+
 /// The first bytes of a relay envelope. Any datagram that starts with them belongs to the
 /// relay seam and never to the room transport, whatever else it holds.
 const ENVELOPE: &[u8; 4] = b"EDMR";
@@ -207,6 +213,15 @@ mod tests {
     use std::net::Ipv4Addr;
 
     fn peer() -> SocketAddrV4 { SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 7), 40_000) }
+
+    #[test]
+    fn drop_log_stops_at_maximum() {
+        assert!(!log_drop(0, 0) && log_drop(0, 1));
+        assert!(!log_drop(2, 3) && log_drop(2, 4));
+        assert!(log_drop(1 << 31, u32::MAX));
+        assert!(!log_drop(u32::MAX, u32::MAX));
+        assert!(!log_drop(u32::MAX, 0));
+    }
 
     #[test]
     fn a_malformed_or_zero_nonce_envelope_has_no_grant() {

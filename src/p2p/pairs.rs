@@ -1342,7 +1342,11 @@ impl Inbox {
         if let Ok(mut queue) = self.0.queue.try_lock() {
             (queue.pairs, queue.nonces) = (pairs, nonces);
             queue.held.retain(|(_, datagram)| {
-                if participant::envelope(datagram) { return nonces.iter().any(|known| *known != [0; 16] && known[..] == datagram[8..24]); }
+                if participant::envelope(datagram) {
+                    let keep = nonces.iter().any(|known| *known != [0; 16] && known[..] == datagram[8..24]);
+                    if !keep { self.0.dropped.fetch_add(1, Relaxed); }
+                    return keep;
+                }
                 let pair = if datagram.len() == PROBE_LEN && datagram.starts_with(b"EDMP") { &datagram[24..40] } else { &datagram[8..24] };
                 pairs.iter().any(|known| known == pair)
             });
@@ -3781,6 +3785,7 @@ mod tests {
         assert!(inbox.offer(stranger(), &envelope([7; 16])));
         inbox.watch([[0; MEMBER_ID]; LINKS], [[0; 16]; NONCES]);
         assert!(inbox.take().is_none());
+        assert_eq!(inbox.relay_dropped(), 5, "revoked queued envelope counted once");
         // The room transport's own datagrams are still not the inbox's.
         assert!(!inbox.offer(stranger(), &[0x80; 60]));
         assert_eq!(participant::gate(stranger(), &envelope([8; 16]), Some(&inbox)), Some(false));
