@@ -758,6 +758,7 @@ impl Attempt {
     /// handshake state are built by `service` on this worker, outside this frame.
     pub(super) fn start(host: bool, code: Option<Code>, visit: NonZeroU64) -> Result<Box<Self>, End> {
         let accepted = now_ms();
+        crate::p2p::lan_online::begin();
         P2P.begin(host, accepted);
         let fail = |end: End| { P2P.ended(end); end };
         if !normal_io() || !local_scene::MODE.permits(Some(visit)) || (!host && crate::p2p::cancel::CANCEL.requested()) { return Err(fail(End::Cancelled)); }

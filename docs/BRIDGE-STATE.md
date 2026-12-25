@@ -247,7 +247,9 @@ Keys:
   `no_direct_path` (a host: no guest completed; a guest: the host answered and
   the exchange did not finish), `dht_unreachable`, `socket`, `memory`, `cancelled`,
   `stopped` (the adapter ended the attempt with an error), `unverified` (a guest
-  saw a record under its code and no host answered for it).
+  saw a record under its code and no host answered for it), `room_full`,
+  `update_needed`, or `lan_online` (a guest could not reach the DHT and Eden's
+  automatic LAN Online transport rejected its room broadcast).
 - `p2p.connect_ms`: milliseconds from accepting Create or Join to mutual
   confirmation, or `unknown`.
 

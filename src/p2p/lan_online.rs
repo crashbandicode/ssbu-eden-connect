@@ -38,6 +38,11 @@ static SEEN: AtomicU64 = AtomicU64::new(0);
 #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
 pub(crate) fn seen(visit: NonZeroU64) { SEEN.store(visit.get(), Relaxed); }
 
+/// The worker ends the preceding attempt before starting the next one. The
+/// outer Local Wireless visit can stay the same across several Join attempts.
+#[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+pub(crate) fn begin() { SEEN.store(0, Relaxed); }
+
 /// How a room of `visit` ends: an unanswered DHT is LAN Online only when this visit saw
 /// the signature.
 #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
@@ -88,5 +93,7 @@ mod tests {
         // A later visit, and any other ending, keep their own text.
         assert_eq!(ending(End::DhtUnreachable, other), End::DhtUnreachable);
         assert_eq!(ending(End::NoRoom, this), End::NoRoom);
+        begin();
+        assert_eq!(ending(End::DhtUnreachable, this), End::DhtUnreachable);
     }
 }
