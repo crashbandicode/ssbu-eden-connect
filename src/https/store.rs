@@ -13,6 +13,8 @@ use std::{
 /// Which provider's session a store holds: its key label and what a valid value is.
 pub(crate) trait Kind {
     const LABEL: &'static [u8];
+    /// A Pando import starts a new sign-in. OpenSmash refreshes continue the same sign-in.
+    const NEW_GENERATION_ON_SAVE: bool = false;
     /// The service word that starts this store's log lines.
     const NAME: &'static str;
     fn check(value: &[u8]) -> io::Result<()>;
@@ -34,6 +36,7 @@ impl Kind for OpenSmash {
 #[derive(Default)]
 pub(crate) struct Pando;
 impl Kind for Pando {
+    const NEW_GENERATION_ON_SAVE: bool = true;
     const LABEL: &'static [u8] = protection::PANDO_LABEL;
     const NAME: &'static str = "pando";
     fn check(value: &[u8]) -> io::Result<()> { super::pando::Session::parse(value).map(drop) }
@@ -242,6 +245,9 @@ impl<K: Kind> Store<K> {
             return Err(io::ErrorKind::Interrupted.into());
         }
         K::check(value)?;
+        // From this point load() can return the new record even if saving it to
+        // disk fails. A delayed rejection of the previous record must miss it.
+        if K::NEW_GENERATION_ON_SAVE { self.generation = self.generation.wrapping_add(1); }
         self.pending = Some(Scratch::concat(&[value]));
         if let Some(key) = Self::key(&mut self.binding).0 {
             save(root, key, value, K::check)?;

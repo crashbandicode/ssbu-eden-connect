@@ -70,10 +70,15 @@ fn the_pando_session_rotates_survives_a_restart_and_is_sealed() {
     fs::write(root.join("session.tmp"), b"partial").unwrap();
     assert_eq!(Store::<store::Pando>::default().load(&root).unwrap().unwrap().bytes(), value(BEARER_A).bytes());
     assert!(!root.join("session.tmp").exists() && !root.join("session.prev").exists());
-    s.rotated(&root, 0, value(BEARER_B).bytes()).unwrap();
+    // A new import can replace a sign-in without an intervening sign-out. A late
+    // renewal answer from the old bearer must not erase the new one.
+    let old = s.generation();
+    s.rotated(&root, old, value(BEARER_B).bytes()).unwrap();
+    assert_ne!(old, s.generation());
+    s.refused(&root, old).unwrap();
     assert_eq!(Store::<store::Pando>::default().load(&root).unwrap().unwrap().bytes(), value(BEARER_B).bytes());
     // An invalid value is never written, and the saved one stays.
-    assert!(s.rotated(&root, 0, b"not a session").is_err());
+    assert!(s.rotated(&root, s.generation(), b"not a session").is_err());
     assert_eq!(Store::<store::Pando>::default().load(&root).unwrap().unwrap().bytes(), value(BEARER_B).bytes());
     fs::remove_dir_all(root).unwrap();
 }

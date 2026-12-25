@@ -234,7 +234,11 @@ fn run(visit: https::Visit, serial: u64, mut path: [u8; 9], device: [u8; 32], sa
     };
     https::wipe(&mut path);
     budget.check()?;
-    saved.lock().unwrap().rotated(Path::new(ROOT), generation, value.bytes())?;
+    let generation = {
+        let mut store = saved.lock().unwrap();
+        store.rotated(Path::new(ROOT), generation, value.bytes())?;
+        store.generation()
+    };
     // Part 2: the account jobs once, inside this visit, so the first run shows the whole chain.
     let session = pando::Session::parse(value.bytes())?;
     let outcome = refresh(&session, visit, serial)?;
