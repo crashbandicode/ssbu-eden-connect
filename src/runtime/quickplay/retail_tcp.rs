@@ -111,7 +111,9 @@ unsafe fn auth_url(ctx: &mut InlineCtx) {
 #[skyline::hook(offset=0x1f3450, inline)]
 unsafe fn station_address(ctx: &mut InlineCtx) {
     if !crate::runtime::quickplay::private_selected_this_boot() { return; }
-    if matches!(service_scope(), ServiceScope::Stock) || fixed_names::selected().is_some() { return; }
+    // A fixed or Pando visit fences station literals in `station_ip` instead.
+    if matches!(service_scope(), ServiceScope::Stock) || fixed_names::selected().is_some()
+        || fixed_names::pando_selected().is_some() { return; }
     let ptr = ctx.registers[1].x() as *const u8;
     let mut field = [0u8; 15];
     let mut count = 0;
@@ -186,8 +188,8 @@ unsafe extern "C" fn run_websocket(object: *mut u8) {
             })
         },
         || {
-            if let Some((owner, _)) = current_websocket().filter(|(key, _)| key.fixed()) {
-                let allowed = fixed_names::selected().is_some_and(|bound| {
+            if let Some((owner, _)) = current_websocket().filter(|(key, _)| key.routed()) {
+                let allowed = fixed_names::selected().or_else(fixed_names::pando_selected).is_some_and(|bound| {
                     owner.matches(ServiceScope::Private(bound))
                         && unsafe { fixed_stream(bound, object, None) }.is_some()
                 });
@@ -204,10 +206,17 @@ unsafe extern "C" fn run_websocket(object: *mut u8) {
 unsafe fn fixed_stream(
     bound: BoundService, object: *mut u8, target: Option<SocketAddrV4>,
 ) -> Option<SocketAddrV4> {
-    if !fixed_names::current_station(bound) { return None; }
+    let pando = bound.service == super::ServiceId::Pando;
+    if !pando && !fixed_names::current_station(bound) { return None; }
     let url = unsafe { object.add(0x20).cast::<*const std::ffi::c_char>().read() };
     if url.is_null() { return None; }
     let text = unsafe { std::ffi::CStr::from_ptr(url) }.to_str().ok()?;
+    if pando {
+        // Only the auth route or the current Secure station, read lock-free; the route
+        // address itself is the destination.
+        let stream = super::account::pando_stream_url(bound, text)?;
+        return target.is_none_or(|requested| requested == stream).then_some(stream);
+    }
     super::account::with_companion(bound, |visit| {
         let guest = visit.stream_url(bound, text)?;
         if target.is_some_and(|requested| requested != guest) { return None; }
@@ -366,7 +375,8 @@ unsafe extern "C" fn curl_connect(
     if matches!(scope, ServiceScope::Stock) {
         return unsafe { (retail.curl_connect)(fd, address, length) };
     }
-    if bound.service == super::ServiceId::EdenNso {
+    // A Pando visit connects only to its own routes, as the fixed visit does to its listeners.
+    if matches!(bound.service, super::ServiceId::EdenNso | super::ServiceId::Pando) {
         if address.is_null() || length as usize != size_of::<libc::sockaddr_in>() {
             return fail(13);
         }

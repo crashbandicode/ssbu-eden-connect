@@ -173,7 +173,7 @@ unsafe fn curl_owner_ip(ctx: &mut InlineCtx, output_below_fp: usize) {
     if host == 0 { return; }
     // The caller has already passed this live native C string to the parser.
     let Some(text) = unsafe { CStr::from_ptr(host as *const _) }.to_str().ok() else { return };
-    // A Pando visit maps only its auth name, lock-free; nothing else resolves.
+    // A Pando visit maps only its auth name and its current Secure literal, lock-free.
     let ip = if pando.is_some() { account::pando_owner_ip(bound, text, port) } else {
         account::with_companion(bound, |visit| visit.curl_owner_ip(bound, owner, current_station(bound), text, port))
     };

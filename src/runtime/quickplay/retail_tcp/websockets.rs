@@ -19,6 +19,11 @@ impl ServiceKey {
         self.0 >> 32 == ServiceId::Pando as u64
     }
 
+    /// The work belongs to a visit whose streams go only to its own routes.
+    pub(super) fn routed(self) -> bool {
+        self.fixed() || self.pando()
+    }
+
     pub(super) fn matches(self, scope: ServiceScope) -> bool {
         matches!(scope, ServiceScope::Private(bound) if self == Self::new(bound))
     }
@@ -281,11 +286,13 @@ mod tests {
     fn a_pando_key_is_neither_fixed_nor_any_other_service() {
         let visit = bound(ServiceId::Pando, 3);
         let key = ServiceKey::new(visit);
-        assert!(key.pando() && !key.fixed());
+        assert!(key.pando() && !key.fixed() && key.routed());
+        assert!(ServiceKey::new(bound(ServiceId::EdenNso, 3)).routed());
         assert!(key.matches(ServiceScope::Private(visit)));
         assert!(!key.matches(ServiceScope::Private(bound(ServiceId::Pando, 4))));
         for other in [ServiceId::Nintendo, ServiceId::EdenNso, ServiceId::OpenSmash, ServiceId::Internal] {
             assert!(!ServiceKey::new(bound(other, 3)).pando(), "{other:?}");
+            assert_eq!(ServiceKey::new(bound(other, 3)).routed(), other == ServiceId::EdenNso, "{other:?}");
             assert!(!key.matches(ServiceScope::Private(bound(other, 3))), "{other:?}");
         }
     }

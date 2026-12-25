@@ -8,7 +8,7 @@
 //!
 //! Nothing owns this table yet: until a visit publishes, the owner stays 0 and every reader
 //! answers None.
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Release}};
 
 use super::StationClass;
@@ -179,11 +179,20 @@ impl PandoRoutes {
         self.record_secure(owner, ip, port, generation).then_some(generation)
     }
 
-    /// The curl numeric parser on this visit's own WebSocket: only the auth name on
-    /// `AUTH_PORT` maps, to the published auth address. Anything else gets no address.
+    /// The curl numeric parser on this visit's own WebSocket: the auth name on `AUTH_PORT`
+    /// maps to the published auth address, and the literal of the current generation's
+    /// Secure station on its own port maps to itself. Anything else gets no address.
     pub fn owner_ip(&self, owner: u64, host: &str, port: u16) -> Option<Ipv4Addr> {
-        if port != AUTH_PORT || host.as_bytes() != super::AUTH_NAME.to_bytes() { return None; }
-        self.auth(owner)
+        if port == AUTH_PORT && host.as_bytes() == super::AUTH_NAME.to_bytes() { return self.auth(owner); }
+        let literal = host.parse::<Ipv4Addr>().ok()?;
+        self.secure(owner).filter(|station| station.ip == literal && station.port == port).map(|station| station.ip)
+    }
+
+    /// The visit's WebSocket URL: the endpoint it may connect to, which is only the auth
+    /// route on `AUTH_PORT` or the current Secure station (`owner_ip`).
+    pub fn stream_url(&self, owner: u64, url: &str) -> Option<SocketAddrV4> {
+        let (host, port) = crate::relay::quickplay::eden_nso::https_authority(url)?;
+        self.owner_ip(owner, host, port).map(|ip| SocketAddrV4::new(ip, port))
     }
 
     // No retries and no wrap. Only a successful writer touches the endpoint.
@@ -550,7 +559,7 @@ mod tests {
         assert_eq!(routes.owner_ip(OWNER + 1, name, AUTH_PORT), None);
         assert_eq!(routes.owner_ip(OWNER, name, 80), None);
         assert!(routes.record_secure(OWNER, SECURE, 4433, 1));
-        for other in ["nncs1-lp1.n.n.srv.nintendo.net", "pandoproject.net", "203.0.113.10", "203.0.113.20",
+        for other in ["nncs1-lp1.n.n.srv.nintendo.net", "pandoproject.net", "203.0.113.10", "203.0.113.11",
             "G23380901-LP1.S.N.SRV.NINTENDO.NET", "g23380901-lp1.s.n.srv.nintendo.net.", ""]
         {
             assert_eq!(routes.owner_ip(OWNER, other, AUTH_PORT), None, "{other}");
@@ -558,5 +567,45 @@ mod tests {
         }
         assert!(routes.clear(OWNER));
         assert_eq!(routes.owner_ip(OWNER, name, AUTH_PORT), None);
+    }
+
+    #[test]
+    fn only_the_current_secure_literal_on_its_port_maps_to_itself() {
+        let routes = published();
+        assert_eq!(routes.owner_ip(OWNER, "203.0.113.20", 4433), None, "before the handoff");
+        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
+        assert_eq!(routes.owner_ip(OWNER, "203.0.113.20", 4433), Some(SECURE));
+        assert_eq!(routes.owner_ip(OWNER + 1, "203.0.113.20", 4433), None, "another visit");
+        for (host, port) in [("203.0.113.20", 4434), ("203.0.113.20", AUTH_PORT), ("203.0.113.21", 4433),
+            ("203.0.113.020", 4433), (" 203.0.113.20", 4433)]
+        {
+            assert_eq!(routes.owner_ip(OWNER, host, port), None, "{host}:{port}");
+        }
+        // A later handoff replaces it; the old literal no longer maps.
+        assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::new(192, 168, 0, 2), 9000), Some(2));
+        assert_eq!(routes.owner_ip(OWNER, "203.0.113.20", 4433), None);
+        assert_eq!(routes.owner_ip(OWNER, "192.168.0.2", 9000), Some(Ipv4Addr::new(192, 168, 0, 2)));
+        assert!(routes.clear(OWNER));
+        assert_eq!(routes.owner_ip(OWNER, "192.168.0.2", 9000), None);
+    }
+
+    #[test]
+    fn a_stream_url_connects_only_to_the_auth_route_or_the_current_secure_station() {
+        let routes = published();
+        let auth = format!("https://{}/v1/login", super::super::AUTH_NAME.to_str().unwrap());
+        assert_eq!(routes.stream_url(OWNER, &auth), Some(SocketAddrV4::new(AUTH, AUTH_PORT)));
+        let explicit = format!("https://{}:443?x", super::super::AUTH_NAME.to_str().unwrap());
+        assert_eq!(routes.stream_url(OWNER, &explicit), Some(SocketAddrV4::new(AUTH, AUTH_PORT)));
+        assert_eq!(routes.stream_url(OWNER, "https://203.0.113.20:4433/"), None, "before the handoff");
+        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
+        assert_eq!(routes.stream_url(OWNER, "https://203.0.113.20:4433/"), Some(SocketAddrV4::new(SECURE, 4433)));
+        for url in ["http://203.0.113.20:4433/", "https://203.0.113.20/", "https://203.0.113.20:x/",
+            "https://203.0.113.10/", "https://pandoproject.net/", "203.0.113.20:4433", ""]
+        {
+            assert_eq!(routes.stream_url(OWNER, url), None, "{url}");
+        }
+        assert_eq!(routes.stream_url(OWNER + 1, &auth), None);
+        assert!(routes.clear(OWNER));
+        assert_eq!(routes.stream_url(OWNER, &auth), None);
     }
 }
