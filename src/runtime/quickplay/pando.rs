@@ -68,8 +68,8 @@ fn lookup(name: &CStr) -> Addresses {
             return found;
         }
         let mut current = list;
-        // Bound the walk even for repeated addresses or a cycle.
-        for _ in 0..=pando::MAX_ADDRESSES {
+        // Count records before deduplication. A non-null tail after eight is incomplete.
+        for _ in 0..pando::MAX_ADDRESSES {
             let Some(entry) = current.as_ref() else { break };
             current = entry.ai_next;
             if entry.ai_family != libc::AF_INET || entry.ai_addr.is_null()
@@ -139,6 +139,9 @@ pub(in crate::runtime) fn service(now: u64) {
 /// answer (no emulator redirect needed). Selects nothing itself.
 #[inline(never)]
 pub(super) fn select(limit: Duration, now: u64) -> Option<RouteSet> {
+    // The common TCP installer can succeed without the fixed name and TLS hooks.
+    // Without those hooks the visit cannot map and pin its own WebSockets.
+    if !super::retail_tcp::fixed_names::available() { return None; }
     let until = Instant::now() + limit;
     let mut helper = CHECK.lock().unwrap_or_else(PoisonError::into_inner);
     // An earlier check still out (the boot one) is let finish first; its answer never admits.

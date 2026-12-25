@@ -98,10 +98,15 @@ pub fn classify(retail: &Addresses, pando: &Addresses) -> Verdict {
     Verdict::Inactive
 }
 
-/// Pando's own answer can carry a visit: complete, at most `MAX_ADDRESSES`, and every address
-/// public. An empty, private, loopback or otherwise unusable address, or a mix, carries none.
-fn public(pando: &Addresses) -> bool {
-    usable(pando) && pando.iter().all(|address| StationClass::of(address) == StationClass::Public)
+/// Require global unicast for every DNS record used to admit a Pando visit.
+/// The Secure station's logging class alone also includes special-use networks.
+fn public(set: &Addresses) -> bool {
+    usable(set) && set.iter().all(|ip| {
+        !ip.is_private() && !ip.is_link_local() && !ip.is_documentation()
+            && !matches!(ip.octets(),
+                [0, ..] | [100, 64..=127, ..] | [192, 0, 0, 0..=8 | 11..=255]
+                | [198, 18..=19, ..] | [240..=255, ..])
+    })
 }
 
 /// The game's resolver shows a redirect outside Pando's set: an answer that is neither empty
@@ -109,7 +114,7 @@ fn public(pando: &Addresses) -> bool {
 /// and wholly outside it (the retail servers). A mixed, sinkholed, unusable or incomplete
 /// answer keeps the visit closed. The retail answer never becomes a route.
 fn redirected_elsewhere(retail: &Addresses, pando: &Addresses) -> bool {
-    *retail != Addresses::default() && classify(retail, pando) == Verdict::Unknown
+    *retail != Addresses::default() && (!public(retail) || classify(retail, pando) == Verdict::Unknown)
 }
 
 /// The addresses a Pando visit routes: the auth host and the two NAT hosts.
@@ -362,15 +367,15 @@ mod tests {
 
     #[test]
     fn a_missing_or_truncated_provider_lookup_cannot_reopen_redirected_retail_online() {
-        let retail = set(&[[198, 51, 100, 1]]);
+        let retail = set(&[[198, 51, 101, 1]]);
         let r = Redirect::new();
         let seen = r.begin();
         assert!(r.publish(seen, classify(&retail, &retail)));
         assert!(!r.retail_open(false) && r.retail_open(true));
 
         // The ninth entry is the redirected address. The retained prefix is disjoint.
-        let mut truncated = set(&(1..=MAX_ADDRESSES as u8).map(|i| [203, 0, 113, i]).collect::<Vec<_>>());
-        truncated.push(Ipv4Addr::new(198, 51, 100, 1));
+        let mut truncated = set(&(1..=MAX_ADDRESSES as u8).map(|i| [203, 0, 114, i]).collect::<Vec<_>>());
+        truncated.push(Ipv4Addr::new(198, 51, 101, 1));
         for provider in [truncated, Addresses::default()] {
             let serial = r.begin();
             assert!(r.publish(serial, classify(&retail, &provider)));
@@ -380,52 +385,86 @@ mod tests {
         }
 
         let complete = r.begin();
-        assert!(r.publish(complete, classify(&retail, &set(&[[203, 0, 113, 1]]))));
+        assert!(r.publish(complete, classify(&retail, &set(&[[203, 0, 114, 1]]))));
         assert!(r.retail_open(false) && !r.retail_open(true));
     }
 
     #[test]
     fn routes_are_built_without_any_game_resolver_redirect() {
-        let pando = set(&[[203, 0, 113, 1], [203, 0, 113, 2]]);
-        let expected = Some(RouteSet { auth: Ipv4Addr::new(203, 0, 113, 1), nat: [Ipv4Addr::new(203, 0, 113, 1), Ipv4Addr::UNSPECIFIED] });
+        let pando = set(&[[203, 0, 114, 1], [203, 0, 114, 2]]);
+        let expected = Some(RouteSet { auth: Ipv4Addr::new(203, 0, 114, 1), nat: [Ipv4Addr::new(203, 0, 114, 1), Ipv4Addr::UNSPECIFIED] });
         // The game's resolver answered nothing (Eden refuses Nintendo's names), answered the
         // retail servers (no redirect, hardware), or redirected to Pando (eden-nx): the same routes.
-        for retail in [Addresses::default(), set(&[[198, 51, 100, 9]]), set(&[[203, 0, 113, 2]])] {
+        for retail in [Addresses::default(), set(&[[198, 51, 101, 9]]), set(&[[203, 0, 114, 2]])] {
             assert_eq!(visit_routes(&retail, &pando), expected, "{retail:?}");
         }
         // The routes are always Pando's own: none of the retail answer is ever taken.
-        let routes = visit_routes(&set(&[[203, 0, 113, 2]]), &pando).unwrap();
+        let routes = visit_routes(&set(&[[203, 0, 114, 2]]), &pando).unwrap();
         assert!(pando.contains(routes.auth) && pando.contains(routes.nat[0]) && routes.nat[1].is_unspecified());
     }
 
     #[test]
     fn routes_fail_closed_on_an_empty_private_loopback_or_mixed_pando_answer() {
-        let mut incomplete = set(&[[203, 0, 113, 1]]);
+        let mut incomplete = set(&[[203, 0, 114, 1]]);
         incomplete.incomplete();
-        let full = set(&(1..=MAX_ADDRESSES as u8 + 1).map(|i| [203, 0, 113, i]).collect::<Vec<_>>());
+        let full = set(&(1..=MAX_ADDRESSES as u8 + 1).map(|i| [203, 0, 114, i]).collect::<Vec<_>>());
         for pando in [
             Addresses::default(), incomplete, full,
             set(&[[10, 0, 0, 2]]), set(&[[192, 168, 1, 2]]), set(&[[169, 254, 0, 1]]),
             set(&[[127, 0, 0, 1]]), set(&[[0, 0, 0, 0]]), set(&[[255, 255, 255, 255]]), set(&[[224, 0, 0, 1]]),
-            set(&[[203, 0, 113, 1], [10, 0, 0, 2]]), set(&[[203, 0, 113, 1], [127, 0, 0, 1]]),
+            set(&[[203, 0, 114, 1], [10, 0, 0, 2]]), set(&[[203, 0, 114, 1], [127, 0, 0, 1]]),
         ] {
-            for retail in [Addresses::default(), set(&[[198, 51, 100, 9]])] {
+            for retail in [Addresses::default(), set(&[[198, 51, 101, 9]])] {
                 assert_eq!(visit_routes(&retail, &pando), None, "{pando:?}");
             }
         }
     }
 
     #[test]
+    fn a_non_public_record_blocks_selection_even_in_a_disjoint_retail_answer() {
+        // In-memory fixtures only. A complete public set must still succeed at the cap.
+        let provider = set(&(1..=MAX_ADDRESSES as u8).map(|n| [203, 0, 114, n]).collect::<Vec<_>>());
+        let outside = [198, 51, 101, 9];
+        assert!(visit_routes(&set(&[outside]), &provider).is_some());
+        for bad in [
+            [10, 1, 2, 3], [172, 16, 0, 1], [192, 168, 1, 2], [169, 254, 1, 2],
+            [0, 0, 0, 1], [100, 64, 0, 1], [100, 127, 0, 1], [192, 0, 0, 1],
+            [198, 18, 0, 1], [198, 19, 0, 1], [203, 0, 113, 1], [240, 0, 0, 1],
+        ] {
+            for answer in [set(&[bad]), set(&[outside, bad])] {
+                assert_eq!(visit_routes(&answer, &provider), None);
+                assert_eq!(visit_routes(&Addresses::default(), &answer), None);
+            }
+        }
+        let mut incomplete = Addresses::default();
+        incomplete.incomplete();
+        assert_eq!(visit_routes(&incomplete, &provider), None);
+        assert!(visit_routes(&Addresses::default(), &provider).is_some());
+    }
+
+    #[test]
+    fn the_sdk_caps_records_before_dedup_and_requires_the_station_hooks() {
+        let runtime = include_str!("../../runtime/quickplay/pando.rs");
+        let lookup = &runtime[runtime.find("fn lookup(").unwrap()..runtime.find("fn check(").unwrap()];
+        // Even if a duplicate left a free slot, any ninth record invalidates the prefix.
+        assert!(lookup.contains("for _ in 0..pando::MAX_ADDRESSES {"));
+        assert!(lookup.contains("if !current.is_null() { found.incomplete(); }"));
+        let select = &runtime[runtime.find("fn select(").unwrap()..runtime.find("fn carry(").unwrap()];
+        let ready = select.find("if !super::retail_tcp::fixed_names::available() { return None; }").unwrap();
+        assert!(ready < select.find("post(&mut helper, now, true)").unwrap());
+    }
+
+    #[test]
     fn a_game_resolver_redirected_outside_pando_does_not_widen_routes() {
-        let pando = set(&[[203, 0, 113, 1]]);
-        let mut incomplete = set(&[[203, 0, 113, 1]]);
+        let pando = set(&[[203, 0, 114, 1]]);
+        let mut incomplete = set(&[[203, 0, 114, 1]]);
         incomplete.incomplete();
         // Mixed (part Pando, part elsewhere), sinkholed, unusable or incomplete: closed.
-        for retail in [set(&[[203, 0, 113, 1], [198, 51, 100, 9]]), set(&[[127, 0, 0, 1]]), set(&[[0, 0, 0, 0]]), incomplete] {
+        for retail in [set(&[[203, 0, 114, 1], [198, 51, 101, 9]]), set(&[[127, 0, 0, 1]]), set(&[[0, 0, 0, 0]]), incomplete] {
             assert_eq!(visit_routes(&retail, &pando), None, "{retail:?}");
         }
         // Whatever the game's resolver says, a route is never an address outside Pando's set.
-        for retail in [set(&[[198, 51, 100, 9]]), set(&[[203, 0, 113, 1]]), Addresses::default()] {
+        for retail in [set(&[[198, 51, 101, 9]]), set(&[[203, 0, 114, 1]]), Addresses::default()] {
             let routes = visit_routes(&retail, &pando).unwrap();
             for address in [routes.auth, routes.nat[0]] { assert!(pando.contains(address) && !retail_only(&retail, &pando, address)); }
         }
@@ -434,14 +473,14 @@ mod tests {
 
     #[test]
     fn visit_routes_take_pandos_first_address_and_leave_the_secondary_nat_undecided() {
-        let pando = set(&[[203, 0, 113, 3], [203, 0, 113, 1], [203, 0, 113, 2]]);
+        let pando = set(&[[203, 0, 114, 3], [203, 0, 114, 1], [203, 0, 114, 2]]);
         assert_eq!(visit_routes(&Addresses::default(), &pando), Some(RouteSet {
-            auth: Ipv4Addr::new(203, 0, 113, 3),
+            auth: Ipv4Addr::new(203, 0, 114, 3),
             // D2 open: no second address is guessed; nncs2 is refused until it is ruled.
-            nat: [Ipv4Addr::new(203, 0, 113, 3), Ipv4Addr::UNSPECIFIED],
+            nat: [Ipv4Addr::new(203, 0, 114, 3), Ipv4Addr::UNSPECIFIED],
         }));
         assert_eq!(Addresses::default().first(), None);
-        assert_eq!(pando.first(), Some(Ipv4Addr::new(203, 0, 113, 3)));
+        assert_eq!(pando.first(), Some(Ipv4Addr::new(203, 0, 114, 3)));
     }
 
     #[test]
@@ -477,12 +516,12 @@ mod tests {
     fn nintendos_row_keeps_the_redirect_verdict_unchanged() {
         // C13 and C14a give Nintendo the same answer for the same lookups, whether or not
         // Pando's routes could be built: only a finished, complete, disjoint check opens it.
-        let pando = set(&[[203, 0, 113, 1]]);
+        let pando = set(&[[203, 0, 114, 1]]);
         let r = Redirect::new();
         for (retail, open) in [
-            (set(&[[198, 51, 100, 1]]), true),          // not redirected
-            (set(&[[203, 0, 113, 1]]), false),          // redirected to Pando
-            (set(&[[203, 0, 113, 1], [198, 51, 100, 1]]), false), // mixed
+            (set(&[[198, 51, 101, 1]]), true),          // not redirected
+            (set(&[[203, 0, 114, 1]]), false),          // redirected to Pando
+            (set(&[[203, 0, 114, 1], [198, 51, 101, 1]]), false), // mixed
             (set(&[[127, 0, 0, 1]]), false),            // sinkholed
         ] {
             let serial = r.begin();
