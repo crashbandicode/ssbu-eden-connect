@@ -491,10 +491,11 @@ pub(in crate::runtime::quickplay) fn publish(
 /// Publishes or renews a live Pando visit's envelope for `lifetime` seconds from now. Returns
 /// when to renew, on the same clock (`now_seconds`). Plugin worker only.
 pub(in crate::runtime::quickplay) fn publish_pando(
-    bound: crate::relay::quickplay::service::BoundService, account: u64, envelope: &[u8], lifetime: u64,
+    bound: crate::relay::quickplay::service::BoundService, account: u64, country: [u8; 2], envelope: &[u8],
+    lifetime: u64,
 ) -> io::Result<u64> {
     let (renew_at, expires_at) = crate::https::pando::live::deadlines(super::now_seconds(), lifetime);
-    PROVIDER.publish_pando(bound, account, envelope, expires_at,
+    PROVIDER.publish_pando(bound, account, country, envelope, expires_at,
         || super::super::preparing_service(u64::from(bound.generation.get())) == Some(bound))?;
     Ok(renew_at)
 }

@@ -168,13 +168,26 @@ fn answer<T>(response: &io::Result<super::Response>, parse: impl FnOnce(&[u8]) -
 }
 
 /// The answer to `/api/me`: the nonzero account number `account.pid`, the account id the
-/// native login carries (never logged).
-pub(crate) fn me_answer(response: &io::Result<super::Response>) -> Answer<u64> {
+/// native login carries (never logged), and `account.country` when it is two ASCII letters
+/// (uppercased); any other country is None.
+pub(crate) fn me_answer(response: &io::Result<super::Response>) -> Answer<(u64, Option<[u8; 2]>)> {
     answer(response, |body| {
         let account = super::json::field(body, "account")?.ok_or_else(invalid)?;
         let pid = super::json::field(account.as_bytes(), "pid")?.ok_or_else(invalid)?;
-        match pid.parse::<u64>() { Ok(n) if n != 0 => Ok(n), _ => Err(invalid()) }
+        let pid = match pid.parse::<u64>() { Ok(n) if n != 0 => n, _ => return Err(invalid()) };
+        let country = super::json::field(account.as_bytes(), "country")?
+            .and_then(|value| super::json::string(value.as_bytes()).ok())
+            .and_then(|code| country_code(code.bytes()));
+        Ok((pid, country))
     })
+}
+
+/// Two ASCII letters, uppercased; anything else is None.
+fn country_code(code: &[u8]) -> Option<[u8; 2]> {
+    match code {
+        [a, b] if a.is_ascii_alphabetic() && b.is_ascii_alphabetic() => Some([a.to_ascii_uppercase(), b.to_ascii_uppercase()]),
+        _ => None,
+    }
 }
 
 /// `GET /api/online-status`: whether the account may play online now.

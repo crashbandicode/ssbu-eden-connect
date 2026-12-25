@@ -29,6 +29,8 @@ pub(crate) enum Outcome {
 pub(crate) struct Fresh {
     /// The account number from `/api/me` (the native login's account id; never logged).
     pub account: u64,
+    /// The account's country from `/api/me`: two uppercase ASCII letters.
+    pub country: [u8; 2],
     pub envelope: Scratch,
     /// The proof's lifetime in seconds, as issued.
     pub lifetime: u64,
@@ -36,7 +38,8 @@ pub(crate) struct Fresh {
 
 impl PartialEq for Fresh {
     fn eq(&self, other: &Self) -> bool {
-        self.account == other.account && self.lifetime == other.lifetime && self.envelope.bytes() == other.envelope.bytes()
+        self.account == other.account && self.country == other.country && self.lifetime == other.lifetime
+            && self.envelope.bytes() == other.envelope.bytes()
     }
 }
 impl Eq for Fresh {}
@@ -64,13 +67,15 @@ pub(crate) fn refresh(
 ) -> Outcome {
     let mut run = || -> Result<Fresh, Outcome> {
         let request = |r: io::Result<Scratch>| r.map_err(|_| Outcome::Failed);
-        let account = step(me_answer(&send(&request(super::me_request(session))?)))?;
+        let (account, country) = step(me_answer(&send(&request(super::me_request(session))?)))?;
+        // No country, no visit: a default would publish a region the account never had.
+        let country = country.ok_or(Outcome::Failed)?;
         if let Some(class) = step(online_status_answer(&send(&request(super::online_status_request(session))?)))? {
             return Err(Outcome::Barred(class));
         }
         let proof = step(game_token_answer(&send(&request(super::game_token_request(session))?)))?;
         let envelope = envelope::build(proof.token.bytes(), now_unix, version, random).map_err(|_| Outcome::Failed)?;
-        Ok(Fresh { account, envelope, lifetime: proof.lifetime })
+        Ok(Fresh { account, country, envelope, lifetime: proof.lifetime })
     };
     run().map_or_else(|outcome| outcome, Outcome::Fresh)
 }
@@ -254,7 +259,7 @@ mod tests {
     }
 
     fn ok_answers() -> [io::Result<Response>; 3] {
-        [reply(200, r#"{"account":{"pid":77}}"#), reply(200, r#"{"allow":true}"#),
+        [reply(200, r#"{"account":{"pid":77,"country":"ca"}}"#), reply(200, r#"{"allow":true}"#),
          reply(200, r#"{"token":"proof-abc","expires_in":3600}"#)]
     }
 
@@ -262,7 +267,7 @@ mod tests {
     fn the_three_jobs_run_in_order_and_build_the_envelope() {
         let (send, calls) = fixture(ok_answers());
         let Outcome::Fresh(fresh) = refresh(&session(), 1_700_000_000, Some("13.0.5"), &RANDOM, send) else { panic!() };
-        assert_eq!((fresh.account, fresh.lifetime, calls.get()), (77, 3600, 3));
+        assert_eq!((fresh.account, fresh.country, fresh.lifetime, calls.get()), (77, *b"CA", 3600, 3));
         assert_eq!(fresh.envelope.bytes().iter().filter(|b| **b == b'.').count(), 2);
         assert_eq!(format!("{fresh:?}"), "Fresh(3600 s)", "no envelope or account in Debug");
     }
@@ -287,6 +292,17 @@ mod tests {
         let (send, calls) = fixture(answers);
         assert_eq!(refresh(&session(), 1, None, &RANDOM, send), Outcome::Failed);
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn an_account_without_a_usable_country_fails_before_the_proof() {
+        for body in [r#"{"account":{"pid":77}}"#, r#"{"account":{"pid":77,"country":"USA"}}"#] {
+            let mut answers = ok_answers();
+            answers[0] = reply(200, body);
+            let (send, calls) = fixture(answers);
+            assert_eq!(refresh(&session(), 1, None, &RANDOM, send), Outcome::Failed);
+            assert_eq!(calls.get(), 1, "no further job without a country");
+        }
     }
 
     #[test]

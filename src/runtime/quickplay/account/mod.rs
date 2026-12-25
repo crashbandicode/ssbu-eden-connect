@@ -211,6 +211,8 @@ pub(super) struct Provider {
     station: Mutex<Option<Arc<Companion>>>,
     /// The live Pando visit's envelope: written by its plugin worker, read lock-free.
     pando: crate::https::pando::live::Published,
+    /// The live Pando visit's addresses, keyed by its `BoundService` key, read lock-free.
+    routes: crate::relay::quickplay::pando::routes::PandoRoutes,
 }
 
 impl Provider {
@@ -220,6 +222,7 @@ impl Provider {
             arena_fixture: Mutex::new(None),
             station: Mutex::new(None),
             pando: crate::https::pando::live::Published::new(),
+            routes: crate::relay::quickplay::pando::routes::PandoRoutes::new(),
         }
     }
 
@@ -228,8 +231,9 @@ impl Provider {
     ///
     /// `account` becomes the native login's account id. ASSUMPTION (to confirm on the
     /// first run): the NEX login takes Pando's pid from `/api/me` as its account id.
-    pub(super) fn publish_pando(&self, bound: BoundService, account: u64, envelope: &[u8], expires_at: u64,
-                                current: impl Fn() -> bool) -> io::Result<()> {
+    /// `country` (two uppercase letters from `/api/me`) answers the title's utility country job.
+    pub(super) fn publish_pando(&self, bound: BoundService, account: u64, country: [u8; 2], envelope: &[u8],
+                                expires_at: u64, current: impl Fn() -> bool) -> io::Result<()> {
         if bound.service != ServiceId::Pando { return Err(io::ErrorKind::InvalidInput.into()); }
         let owner = Owner::Service(bound);
         let mut active = self.fixture.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
@@ -241,7 +245,21 @@ impl Provider {
         if !self.pando.publish(generation, expires_at, account, envelope) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        *active = Some(Fixture { visit: owner, cache: Cache::Pando, length: 0, id: account, country: None });
+        let [first, second] = country;
+        *active = Some(Fixture { visit: owner, cache: Cache::Pando, length: 0, id: account,
+            country: Some([first, second, 0, 0]) });
+        Ok(())
+    }
+
+    /// Publishes the Pando visit's auth and NAT addresses for the hooks. Editor thread, at
+    /// visit entry. `current` is checked under the publication lock, which withdrawal also
+    /// takes after clearing the routes, so a publication racing withdrawal cannot outlive it.
+    pub(super) fn publish_pando_routes(&self, bound: BoundService, auth: std::net::Ipv4Addr,
+                                       nat: [std::net::Ipv4Addr; 2], current: impl Fn() -> bool) -> io::Result<()> {
+        if bound.service != ServiceId::Pando { return Err(io::ErrorKind::InvalidInput.into()); }
+        let _active = self.fixture.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+        if !current() { return Err(io::ErrorKind::Interrupted.into()); }
+        if !self.routes.publish(bound.key(), auth, nat) { return Err(io::ErrorKind::AlreadyExists.into()); }
         Ok(())
     }
 
@@ -363,10 +381,19 @@ impl Provider {
     /// Only the relay owner withdraws, after invalidating admission. Wait for
     /// any callback copying the fixture so that close always finishes the wipe.
     pub(super) fn withdraw(&self, visit: Owner) {
+        // Pando: the routes' owner goes to 0 first, so every hook refuses from here on. A
+        // late withdrawal clears nothing of the next visit (the key differs).
+        let pando = match visit {
+            Owner::Service(bound) if bound.service == ServiceId::Pando => Some(bound.key()),
+            _ => None,
+        };
+        if let Some(key) = pando { self.routes.clear(key); }
         let Some(store) = self.store(visit) else {
             return;
         };
         let mut current = store.lock().unwrap_or_else(|error| error.into_inner());
+        // Again under the lock: a publication that was already past its check has now finished.
+        if let Some(key) = pando { self.routes.clear(key); }
         if current
             .as_ref()
             .is_some_and(|fixture| fixture.visit == visit)
@@ -858,7 +885,7 @@ mod tests {
         let bound = pando(5);
         let envelope = vec![b'e'; crate::https::pando::envelope::ENVELOPE_LIMIT];
         assert!(envelope.len() >= CACHE_CAPACITY, "the envelope never fits the cache");
-        provider.publish_pando(bound, 0x1234, &envelope, 100, || true).unwrap();
+        provider.publish_pando(bound, 0x1234, *b"CA", &envelope, 100, || true).unwrap();
         let live = Scope::Internal(Owner::Service(bound));
         {
             let _busy = provider.fixture.lock().unwrap();
@@ -890,17 +917,17 @@ mod tests {
         let provider = Provider::new();
         let bound = pando(5);
         let live = Scope::Internal(Owner::Service(bound));
-        assert_eq!(provider.publish_pando(bound, 1, b"env", 100, || false).unwrap_err().kind(), io::ErrorKind::Interrupted);
-        assert_eq!(provider.publish_pando(visit_bound(5), 1, b"env", 100, || true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(provider.publish_pando(bound, 1, *b"CA", b"env", 100, || false).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(provider.publish_pando(visit_bound(5), 1, *b"CA", b"env", 100, || true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         // The relay cache path never takes a Pando visit.
         assert!(provider.publish(Owner::Service(bound), None, |_, _, _| panic!("loaded")).is_err());
-        provider.publish_pando(bound, 1, b"env", 100, || true).unwrap();
+        provider.publish_pando(bound, 1, *b"CA", b"env", 100, || true).unwrap();
         // Renewal for the same visit replaces the envelope.
-        provider.publish_pando(bound, 1, b"renewed", 200, || true).unwrap();
+        provider.publish_pando(bound, 1, *b"CA", b"renewed", 200, || true).unwrap();
         let login = provider.pando_login(live, 150).unwrap();
         assert_eq!(login.credentials(150), Some((1, &b"renewed\0"[..])));
         // Another visit cannot publish over it.
-        assert_eq!(provider.publish_pando(pando(6), 1, b"x", 100, || true).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(provider.publish_pando(pando(6), 1, *b"CA", b"x", 100, || true).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         provider.withdraw(Owner::Service(bound));
         assert!(login.credentials(150).is_none());
         assert!(provider.pando_login(live, 150).is_none());
@@ -914,9 +941,9 @@ mod tests {
     fn a_late_pando_withdrawal_cannot_revoke_the_next_login() {
         let provider = Provider::new();
         let old = Owner::Service(pando(5));
-        provider.publish_pando(pando(5), 1, b"old", 100, || true).unwrap();
+        provider.publish_pando(pando(5), 1, *b"CA", b"old", 100, || true).unwrap();
         provider.withdraw(old);
-        provider.publish_pando(pando(6), 2, b"new", 200, || true).unwrap();
+        provider.publish_pando(pando(6), 2, *b"CA", b"new", 200, || true).unwrap();
         provider.withdraw(old);
         let live = Scope::Internal(Owner::Service(pando(6)));
         let login = provider.pando_login(live, 150).unwrap();
@@ -928,16 +955,66 @@ mod tests {
         let provider = Provider::new();
         let bound = pando(5);
         let live = Scope::Internal(Owner::Service(bound));
-        provider.publish_pando(bound, 1, b"first", 100, || true).unwrap();
+        provider.publish_pando(bound, 1, *b"CA", b"first", 100, || true).unwrap();
         let login = provider.pando_login(live, 10).unwrap();
         let (_, borrowed) = login.credentials(10).unwrap();
-        provider.publish_pando(bound, 1, b"second", 110, || true).unwrap();
+        provider.publish_pando(bound, 1, *b"CA", b"second", 110, || true).unwrap();
         assert!(login.credentials(11).is_none());
-        assert_eq!(provider.publish_pando(bound, 1, b"third", 120, || true).unwrap_err().kind(),
+        assert_eq!(provider.publish_pando(bound, 1, *b"CA", b"third", 120, || true).unwrap_err().kind(),
                    io::ErrorKind::WouldBlock);
         assert_eq!(borrowed, b"first\0");
         drop(login);
-        provider.publish_pando(bound, 1, b"third", 120, || true).unwrap();
+        provider.publish_pando(bound, 1, *b"CA", b"third", 120, || true).unwrap();
+    }
+
+    #[test]
+    fn pando_utility_country_is_published_country() {
+        let provider = Provider::new();
+        let live = Owner::Service(pando(5));
+        assert_eq!(provider.utility_country(live), Route::Closed, "nothing published");
+        provider.publish_pando(pando(5), 1, *b"JP", b"env", 100, || true).unwrap();
+        assert_eq!(provider.utility_country(live), Route::Fixture(*b"JP\0\0"));
+        assert_eq!(provider.utility_country(Owner::Service(pando(6))), Route::Closed);
+        provider.publish_pando(pando(5), 1, *b"CA", b"renewed", 200, || true).unwrap();
+        assert_eq!(provider.utility_country(live), Route::Fixture(*b"CA\0\0"), "renewal carries its own");
+        provider.withdraw(live);
+        assert_eq!(provider.utility_country(live), Route::Closed);
+    }
+
+    #[test]
+    fn withdraw_pando_clears_routes_and_envelope() {
+        use std::net::Ipv4Addr;
+        const AUTH: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
+        const NAT: [Ipv4Addr; 2] = [Ipv4Addr::new(203, 0, 113, 11), Ipv4Addr::UNSPECIFIED];
+        let provider = Provider::new();
+        let bound = pando(5);
+        let key = bound.key();
+        let live = Scope::Internal(Owner::Service(bound));
+        assert_eq!(provider.publish_pando_routes(bound, AUTH, NAT, || false).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(provider.publish_pando_routes(visit_bound(5), AUTH, NAT, || true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(provider.routes.auth(key), None);
+        provider.publish_pando_routes(bound, AUTH, NAT, || true).unwrap();
+        assert_eq!(provider.publish_pando_routes(pando(6), AUTH, NAT, || true).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        provider.publish_pando(bound, 1, *b"US", b"env", 100, || true).unwrap();
+        assert_eq!((provider.routes.auth(key), provider.routes.nat(key, 0), provider.routes.nat(key, 1)),
+                   (Some(AUTH), Some(NAT[0]), None));
+        assert!(provider.pando_login(live, 10).is_some());
+        // Another visit's (late) withdrawal touches neither.
+        provider.withdraw(Owner::Service(pando(4)));
+        provider.withdraw(Owner::Service(visit_bound(5)));
+        assert_eq!(provider.routes.auth(key), Some(AUTH));
+        assert!(provider.pando_login(live, 10).is_some());
+        provider.withdraw(Owner::Service(bound));
+        assert!(!provider.routes.owner_is(key));
+        assert_eq!((provider.routes.auth(key), provider.routes.nat(key, 0)), (None, None));
+        assert!(provider.pando_login(live, 10).is_none());
+        assert_eq!(provider.utility_country(Owner::Service(bound)), Route::Closed);
+        // Routes published without an envelope are withdrawn too, and the next visit can publish.
+        provider.publish_pando_routes(pando(6), AUTH, NAT, || true).unwrap();
+        provider.withdraw(Owner::Service(pando(6)));
+        assert!(!provider.routes.owner_is(pando(6).key()));
+        provider.publish_pando_routes(pando(7), AUTH, NAT, || true).unwrap();
+        assert!(provider.routes.owner_is(pando(7).key()));
     }
 
     fn visit_bound(generation: u32) -> BoundService {

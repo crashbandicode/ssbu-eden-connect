@@ -201,7 +201,7 @@ fn account_requests_carry_only_the_bearer_to_the_sessions_origin() {
 
 #[test]
 fn account_answers_sign_out_only_on_400_or_401() {
-    assert_eq!(me_answer(&reply(200, r#"{"account":{"pid":77,"username":"fixture","verified":true}}"#)), Answer::Ok(77));
+    assert_eq!(me_answer(&reply(200, r#"{"account":{"pid":77,"username":"fixture","verified":true}}"#)), Answer::Ok((77, None)));
     // The account number is inside `account`, never a top-level one.
     assert_eq!(me_answer(&reply(200, r#"{"pid":77}"#)), Answer::Failed);
     assert_eq!(me_answer(&reply(200, r#"{"account":{"id":5}}"#)), Answer::Failed);
@@ -224,6 +224,23 @@ fn account_answers_sign_out_only_on_400_or_401() {
         assert_eq!(game_token_answer(&reply(200, bad)), Answer::Failed, "{bad}");
     }
     assert_eq!(game_token_answer(&reply(401, "{}")), Answer::SignedOut);
+}
+
+#[test]
+fn me_answer_reads_country_uppercase() {
+    assert_eq!(me_answer(&reply(200, r#"{"account":{"pid":77,"country":"ca"}}"#)), Answer::Ok((77, Some(*b"CA"))));
+    assert_eq!(me_answer(&reply(200, r#"{"account":{"country":"Us","pid":78}}"#)), Answer::Ok((78, Some(*b"US"))));
+    assert_eq!(me_answer(&reply(200, r#"{"account":{"pid":79,"country":"JP"}}"#)), Answer::Ok((79, Some(*b"JP"))));
+}
+
+#[test]
+fn me_answer_rejects_bad_country() {
+    for country in [r#""""#, r#""U""#, r#""USA""#, r#""1A""#, r#""é1""#, "null", "12", r#"{"code":"US"}"#] {
+        let body = format!(r#"{{"account":{{"pid":77,"country":{country}}}}}"#);
+        assert_eq!(me_answer(&reply(200, &body)), Answer::Ok((77, None)), "{country}");
+    }
+    // A bad country never hides a bad account number.
+    assert_eq!(me_answer(&reply(200, r#"{"account":{"pid":0,"country":"US"}}"#)), Answer::Failed);
 }
 
 #[test]
