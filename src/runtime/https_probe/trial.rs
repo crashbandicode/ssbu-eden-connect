@@ -94,6 +94,10 @@ impl Trial {
             Err(_) => "Account storage error",
         }
     }
+    /// A saved (or this-boot) OpenSmash session exists. A storage error counts as none.
+    pub(in crate::runtime) fn has_session(&mut self) -> bool {
+        self.login.signed_in() || matches!(self.saved.lock().unwrap().load(Path::new(STORE)), Ok(Some(_)))
+    }
     pub(in crate::runtime) fn sign_out(&mut self) -> &'static str {
         self.leave_region();
         cancel_and_is_busy();

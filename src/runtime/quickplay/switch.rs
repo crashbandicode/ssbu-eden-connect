@@ -126,7 +126,15 @@ pub(in crate::runtime) fn banner() -> Option<BannerMode> {
     mode
 }
 
-pub(in crate::runtime) fn request() -> bool {
+pub(in crate::runtime) fn request() -> bool { start(false) }
+
+/// UI pass: after a passed-through row's notice was shown for `CAUSE_SHOWN`, the cycle moves
+/// on by itself, as if L3 was pressed. try_lock only; never waits.
+pub(in crate::runtime) fn auto_request() -> bool {
+    ui_state().is_some_and(|s| s.auto_due(super::super::dashboard::tick())) && start(true)
+}
+
+fn start(auto: bool) -> bool {
     if super::interrupted_boot()
         || !local_scene::main_menu()
         || editor::pending_transition()
@@ -136,7 +144,9 @@ pub(in crate::runtime) fn request() -> bool {
     }
     let Some(mut s) = ui_state() else { return false };
     observe(&mut s);
-    let Some(id) = s.start(editor::form_generation(), super::super::dashboard::tick(), &CLOCK) else {
+    let (form, tick) = (editor::form_generation(), super::super::dashboard::tick());
+    let started = if auto { s.start_auto(form, tick, &CLOCK) } else { s.start(form, tick, &CLOCK) };
+    let Some(id) = started else {
         return false;
     };
     if !editor::REQUEST.post(id, editor::Action::NextService) {
@@ -189,7 +199,9 @@ pub(in crate::runtime) enum Fallback {
 }
 
 impl Change {
-    pub(in crate::runtime) fn begin(id: u32) -> Result<Option<Self>, &'static str> {
+    /// `opensmash_session`: the editor's OpenSmash account holds a session. Without one the
+    /// OpenSmash row is passed through: its usual notice, then the cycle moves on by itself.
+    pub(in crate::runtime) fn begin(id: u32, opensmash_session: bool) -> Result<Option<Self>, &'static str> {
         if !worker().claim(id, editor::form_generation())
             || !local_scene::main_menu()
             || editor::pending_transition()
@@ -209,6 +221,13 @@ impl Change {
             if !s.working(id) { return Err(CLOSED); }
             s.next_service(from, enabled)
         };
+        if target == ServiceId::OpenSmash && !opensmash_session {
+            // Nothing is armed or parked: Online never opens on a row passed through.
+            let mut s = worker();
+            if !s.working(id) { return Err(CLOSED); }
+            s.pass_through(ServiceId::OpenSmash, super::super::dashboard::tick());
+            return Err("Sign in from Account first");
+        }
         if route == ServiceId::Nintendo && matches!(target, ServiceId::Pando | ServiceId::Nintendo) {
             return Self::select_on_retail_route(id, target);
         }
@@ -254,7 +273,8 @@ impl Change {
             if !s.working(id) {
                 Err(CLOSED)
             } else if !admitted {
-                s.after_fallback = Some(ServiceId::Pando);
+                // Not set up, or an inconclusive check: cannot open. Its notice, then on by itself.
+                s.pass_through(ServiceId::Pando, super::super::dashboard::tick());
                 Err(crate::relay::quickplay::pando::text::NOT_ACTIVE)
             } else if !CLOCK.finish(super::super::dashboard::tick()) {
                 Err(CLOSED)
