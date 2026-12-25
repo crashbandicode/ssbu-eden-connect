@@ -147,6 +147,18 @@ impl Drop for Companion {
 enum Cache {
     Relay([u8; CACHE_CAPACITY]),
     Companion(Arc<Companion>),
+    /// A Pando visit: the envelope does not fit the cache. It lives in `Provider::pando`,
+    /// bound to this visit's generation and expiry; only `pando_login` copies it out.
+    Pando,
+}
+
+/// The Pando envelope's largest size, plus its NUL: what a login copy allocates on the heap.
+pub(super) const PANDO_LOGIN_CAPACITY: usize = crate::https::pando::envelope::ENVELOPE_LIMIT + 1;
+
+/// Seconds of the system tick: the one clock both the Pando publisher and the hooks read.
+#[cfg(target_os = "switch")]
+pub(super) fn now_seconds() -> u64 {
+    (unsafe { skyline::nn::os::GetSystemTick() } as u64) / 19_200_000
 }
 
 struct Fixture {
@@ -201,6 +213,8 @@ pub(super) struct Provider {
     // fixture, sometimes across the peer's only station conversion.
     // Publication and withdrawal always take fixture before station.
     station: Mutex<Option<Arc<Companion>>>,
+    /// The live Pando visit's envelope: written by its plugin worker, read lock-free.
+    pando: crate::https::pando::live::Published,
 }
 
 impl Provider {
@@ -209,12 +223,49 @@ impl Provider {
             fixture: Mutex::new(None),
             arena_fixture: Mutex::new(None),
             station: Mutex::new(None),
+            pando: crate::https::pando::live::Published::new(),
         }
+    }
+
+    /// Publishes (or renews) the live Pando visit's envelope. Plugin worker only. `current`
+    /// is checked under the publication lock, as withdrawal takes the same lock.
+    ///
+    /// `account` becomes the native login's account id. ASSUMPTION (to confirm on the
+    /// first run): the NEX login takes Pando's pid from `/api/me` as its account id.
+    pub(super) fn publish_pando(&self, bound: BoundService, account: u64, envelope: &[u8], expires_at: u64,
+                                current: impl Fn() -> bool) -> io::Result<()> {
+        if bound.service != ServiceId::Pando { return Err(io::ErrorKind::InvalidInput.into()); }
+        let owner = Owner::Service(bound);
+        let mut active = self.fixture.try_lock().map_err(|_| io::ErrorKind::WouldBlock)?;
+        if !current() { return Err(io::ErrorKind::Interrupted.into()); }
+        if active.as_ref().is_some_and(|fixture| fixture.visit != owner) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let generation = u64::from(bound.generation.get());
+        if !self.pando.publish(generation, expires_at, account, envelope) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        *active = Some(Fixture { visit: owner, cache: Cache::Pando, length: 0, id: account, country: None });
+        Ok(())
+    }
+
+    /// The login copy for a live Pando visit: the envelope and its NUL into `out` (a heap
+    /// buffer of `PANDO_LOGIN_CAPACITY`), never truncated; Closed when nothing current is
+    /// published for this visit's generation.
+    pub(super) fn pando_login(&self, scope: AccountScope, now: u64, out: &mut [u8]) -> Route<u64> {
+        let Scope::Internal(Owner::Service(bound)) = scope else { return Route::Closed };
+        if bound.service != ServiceId::Pando { return Route::Closed; }
+        self.access(scope, |fixture| match fixture.cache {
+            Cache::Pando => crate::https::pando::live::fill(&self.pando, u64::from(bound.generation.get()), now, out)
+                .map_or(Route::Closed, |(_, account)| Route::Fixture(account)),
+            _ => Route::Closed,
+        })
     }
 
     fn store(&self, visit: Owner) -> Option<&Mutex<Option<Fixture>>> {
         match visit {
-            Owner::Service(bound) if bound.service.descriptor().private => Some(&self.fixture),
+            Owner::Service(bound) if bound.service.descriptor().private || bound.service == ServiceId::Pando
+                => Some(&self.fixture),
             Owner::Arena(raw) if NativeProfile::from_key(raw.admission.get()) == Some(NativeProfile::Arena) => Some(&self.arena_fixture),
             _ => None,
         }
@@ -228,7 +279,7 @@ impl Provider {
         country: Option<[u8; 4]>,
         fill: impl FnOnce(&mut [u8], &mut usize, &mut [u8; 8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        if matches!(visit, Owner::Service(bound) if bound.service == ServiceId::EdenNso) {
+        if matches!(visit, Owner::Service(bound) if matches!(bound.service, ServiceId::EdenNso | ServiceId::Pando)) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let store = self.store(visit).ok_or(io::ErrorKind::InvalidInput)?;
@@ -300,7 +351,7 @@ impl Provider {
         if bound.service != ServiceId::EdenNso { return None; }
         match self.access(scope, |fixture| match &fixture.cache {
             Cache::Companion(visit) => Route::Fixture(Arc::clone(&visit.seat)),
-            Cache::Relay(_) => Route::Closed,
+            Cache::Relay(_) | Cache::Pando => Route::Closed,
         }) {
             Route::Fixture(seat) => Some(seat),
             _ => None,
@@ -333,6 +384,10 @@ impl Provider {
                 *self.station.lock().unwrap_or_else(|error| error.into_inner()) = None;
             }
             *current = None;
+        }
+        // Retired before the next provider: every later Pando read fails closed.
+        if matches!(visit, Owner::Service(bound) if bound.service == ServiceId::Pando) {
+            self.pando.clear();
         }
     }
 
@@ -397,6 +452,8 @@ impl Provider {
                     *length = len;
                     return Route::Fixture(id);
                 }
+                // The envelope never fits the cache: `pando_login` only.
+                Cache::Pando => return Route::Closed,
             };
             let Some(dest) = output.get_mut(..=fixture.length) else {
                 return Route::Closed;
@@ -413,7 +470,7 @@ mod hooks;
 #[cfg(target_os = "switch")]
 mod stock;
 #[cfg(target_os = "switch")]
-pub(super) use hooks::{convert_station, with_companion, install, publish, publish_companion, warm, withdraw};
+pub(super) use hooks::{convert_station, with_companion, install, publish, publish_companion, publish_pando, warm, withdraw};
 
 #[cfg(test)]
 mod tests {
@@ -798,6 +855,68 @@ mod tests {
         assert_eq!((&cache, length), (b"room\0\xa5", 4));
         provider.withdraw(opensmash);
         assert_eq!(provider.utility_country(opensmash), Route::Closed);
+    }
+
+    fn pando(generation: u32) -> BoundService {
+        BoundService { service: ServiceId::Pando, generation: std::num::NonZeroU32::new(generation).unwrap() }
+    }
+
+    #[test]
+    fn a_live_pando_visit_copies_its_whole_envelope_for_its_generation_only() {
+        let provider = Provider::new();
+        let bound = pando(5);
+        let envelope = vec![b'e'; 1800];
+        assert!(envelope.len() >= CACHE_CAPACITY, "the envelope never fits the cache");
+        provider.publish_pando(bound, 0x1234, &envelope, 100, || true).unwrap();
+        let live = Scope::Internal(Owner::Service(bound));
+        let mut out = vec![0xa5; PANDO_LOGIN_CAPACITY];
+        assert_eq!(provider.pando_login(live, 10, &mut out), Route::Fixture(0x1234));
+        assert_eq!(&out[..envelope.len()], &envelope[..]);
+        assert!(out[envelope.len()..].iter().all(|&b| b == 0), "NUL and zero-filled");
+        // The 63 B cache path never serves it, truncated or otherwise.
+        let mut cache = [0; CACHE_CAPACITY];
+        assert_eq!(provider.load_outputs(live, &mut cache, &mut 0), Route::Closed);
+        // Availability and the account id ride on the same fixture.
+        assert_eq!(provider.availability(live, &mut false), Route::Fixture(()));
+        // Another generation, another service, an expired proof: closed.
+        assert_eq!(provider.pando_login(Scope::Internal(Owner::Service(pando(6))), 10, &mut out), Route::Closed);
+        assert_eq!(provider.pando_login(Scope::Internal(visit(5)), 10, &mut out), Route::Closed);
+        assert_eq!(provider.pando_login(live, 100, &mut out), Route::Closed);
+        for scope in [Scope::Stock, Scope::Closed] {
+            assert_eq!(provider.pando_login(scope, 10, &mut out), Route::Closed);
+        }
+        // Too small a buffer never gets a truncated copy.
+        assert_eq!(provider.pando_login(live, 10, &mut [0; 64]), Route::Closed);
+    }
+
+    #[test]
+    fn a_pando_publication_needs_its_current_visit_and_retires_with_it() {
+        let provider = Provider::new();
+        let bound = pando(5);
+        let live = Scope::Internal(Owner::Service(bound));
+        assert_eq!(provider.publish_pando(bound, 1, b"env", 100, || false).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(provider.publish_pando(visit_bound(5), 1, b"env", 100, || true).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        // The relay cache path never takes a Pando visit.
+        assert!(provider.publish(Owner::Service(bound), None, |_, _, _| panic!("loaded")).is_err());
+        provider.publish_pando(bound, 1, b"env", 100, || true).unwrap();
+        // Renewal for the same visit replaces the envelope.
+        provider.publish_pando(bound, 1, b"renewed", 200, || true).unwrap();
+        let mut out = vec![0; PANDO_LOGIN_CAPACITY];
+        assert_eq!(provider.pando_login(live, 150, &mut out), Route::Fixture(1));
+        assert_eq!(&out[..8], b"renewed\0");
+        // Another visit cannot publish over it.
+        assert_eq!(provider.publish_pando(pando(6), 1, b"x", 100, || true).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        provider.withdraw(Owner::Service(bound));
+        assert_eq!(provider.pando_login(live, 150, &mut out), Route::Closed);
+        assert_eq!(provider.availability(live, &mut false), Route::Closed);
+        // Even with a fixture back for this visit, the retired envelope stays unreadable.
+        *provider.fixture.lock().unwrap() = Some(Fixture { visit: Owner::Service(bound), cache: Cache::Pando, length: 0, id: 1, country: None });
+        assert_eq!(provider.pando_login(live, 150, &mut out), Route::Closed);
+    }
+
+    fn visit_bound(generation: u32) -> BoundService {
+        let Owner::Service(bound) = visit(generation) else { unreachable!() };
+        bound
     }
 }
 

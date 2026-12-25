@@ -267,12 +267,23 @@ impl RetailAccount {
             let mut length = 0;
             let string = unsafe { worker.add(0xe8).cast::<*mut c_void>().read() };
             let id = unsafe { worker.add(0xf0).cast::<*mut u64>().read() };
+            // A live Pando visit's envelope: on the heap, never in this frame.
+            let mut envelope: Option<Box<[u8]>> = None;
             if !string.is_null() && !id.is_null() {
                 let shared = provider.companion_seat(scope);
                 let inputs = match (&shared, scope) {
                     (Some(seat), Scope::Internal(Owner::Service(bound))) => seat
                         .native_login(bound)
                         .map(|(id, text)| (id, text.as_ptr())),
+                    (None, Scope::Internal(Owner::Service(bound)))
+                        if bound.service == crate::relay::quickplay::service::ServiceId::Pando =>
+                    {
+                        let buffer = envelope.insert(vec![0; super::PANDO_LOGIN_CAPACITY].into_boxed_slice());
+                        match provider.pando_login(scope, super::now_seconds(), buffer) {
+                            Route::Fixture(id) => Some((id, buffer.as_ptr().cast::<c_char>())),
+                            _ => None,
+                        }
+                    }
                     _ => match provider.load_outputs(scope, &mut cache, &mut length) {
                         Route::Fixture(id) => Some((id, cache.as_ptr().cast::<c_char>())),
                         _ => None,
@@ -290,6 +301,7 @@ impl RetailAccount {
                 }
             }
             crate::https::wipe(&mut cache);
+            if let Some(buffer) = &mut envelope { crate::https::wipe(buffer); }
         }
 
         let mut descriptor = [0u64; 3];

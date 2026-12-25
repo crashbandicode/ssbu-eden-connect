@@ -131,6 +131,8 @@ unsafe fn schedule_worker(ctx: &mut InlineCtx) {
     }
     let worker = ctx.registers[19].x() as usize;
     let expected = ctx.registers[8].x() as usize == retail.original_worker();
+    // Every internal visit, a live Pando visit included, goes to the fixture worker; for
+    // Pando, nex_worker copies the envelope published for that visit's generation.
     let callback: unsafe extern "C" fn(*mut u8) = match scope {
         Scope::Internal(visit)
             if expected && WORKERS.iter().any(|slot| slot.bind(worker, visit)) =>
@@ -161,11 +163,20 @@ struct LoginInputs {
     id: u64,
     cache: [u8; CACHE_CAPACITY],
     companion: Option<std::sync::Arc<Seat>>,
+    /// A live Pando visit's envelope and NUL, on the heap (it does not fit `cache`).
+    envelope: Option<Box<[u8]>>,
+}
+
+impl LoginInputs {
+    fn token(&self) -> *const u8 {
+        self.envelope.as_deref().map_or(self.cache.as_ptr(), <[u8]>::as_ptr)
+    }
 }
 
 impl Drop for LoginInputs {
     fn drop(&mut self) {
         crate::https::wipe(&mut self.cache);
+        if let Some(envelope) = &mut self.envelope { crate::https::wipe(envelope); }
         unsafe { std::ptr::write_volatile(&mut self.id, 0) };
     }
 }
@@ -233,10 +244,17 @@ unsafe fn login_account(job: *mut u8) -> u32 {
         id: 0,
         cache: [0; CACHE_CAPACITY],
         companion: PROVIDER.companion_seat(live),
+        envelope: None,
     };
     let mut length = 0;
     inputs.id = if let (Some(seat), Owner::Service(bound)) = (&inputs.companion, current) {
         let Some((id, _)) = seat.native_login(bound) else {
+            return LOGIN_FAILED;
+        };
+        id
+    } else if matches!(current, Owner::Service(bound) if bound.service == crate::relay::quickplay::service::ServiceId::Pando) {
+        let envelope = inputs.envelope.insert(vec![0; super::PANDO_LOGIN_CAPACITY].into_boxed_slice());
+        let Route::Fixture(id) = PROVIDER.pando_login(live, super::now_seconds(), envelope) else {
             return LOGIN_FAILED;
         };
         id
@@ -267,7 +285,7 @@ unsafe fn login_arguments(ctx: &mut InlineCtx) {
                 let token = match (&inputs.companion, current) {
                     (Some(seat), Owner::Service(bound)) => seat.native_login(bound)
                         .map(|(_, token)| token.as_ptr().cast::<u8>()),
-                    (None, _) => Some(inputs.cache.as_ptr()),
+                    (None, _) => Some(inputs.token()),
                     _ => None,
                 };
                 if let Some(token) = token {
@@ -471,6 +489,17 @@ pub(in crate::runtime::quickplay) fn publish(
         if !current() { return Err(io::ErrorKind::Interrupted.into()); }
         Ok(())
     })
+}
+
+/// Publishes or renews a live Pando visit's envelope for `lifetime` seconds from now. Returns
+/// when to renew, on the same clock (`now_seconds`). Plugin worker only.
+pub(in crate::runtime::quickplay) fn publish_pando(
+    bound: crate::relay::quickplay::service::BoundService, account: u64, envelope: &[u8], lifetime: u64,
+) -> io::Result<u64> {
+    let (renew_at, expires_at) = crate::https::pando::live::deadlines(super::now_seconds(), lifetime);
+    PROVIDER.publish_pando(bound, account, envelope, expires_at,
+        || super::super::preparing_service(u64::from(bound.generation.get())) == Some(bound))?;
+    Ok(renew_at)
 }
 
 pub(in crate::runtime::quickplay) fn publish_companion(verified: Admitted, seat: Seat) -> io::Result<()> {
