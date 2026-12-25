@@ -136,6 +136,7 @@ fn socket_error_summary() {
 impl Drop for BoundUdp {
     fn drop(&mut self) {
         if self.0 >= 0 {
+            crate::wake::horizon::before_close(self.0);
             let success = unsafe { close_udp(self.0) } == 0;
             if let Some(owner) = self.1.take() { owner.closed(success); }
             if !success { socket_failure("close", errno()); }
@@ -437,6 +438,7 @@ impl Session {
             |mut session| {
                 let socket=session.socket();
                 let fd=std::mem::replace(&mut std::sync::Arc::get_mut(&mut socket.0).expect("exclusive ENet socket").0,-1);
+                crate::wake::horizon::before_close(fd);
                 let rc=unsafe {close_udp(fd)};
                 let (acknowledged,unacknowledged)=socket.2.as_ref().unwrap().counts();
                 drop(session);

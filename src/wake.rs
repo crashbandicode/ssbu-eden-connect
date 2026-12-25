@@ -159,6 +159,8 @@ impl<S: Signal, L: Lot> Wake<S, L> {
 pub struct Rx<L = DefaultLot> {
     /// The room socket the waiter watches; negative while there is none.
     target: AtomicI32,
+    /// Descriptor claimed by the single poller. Never accessed by game hooks.
+    polling: AtomicI32,
     /// Passes begun and passes finished.
     begun: AtomicU64,
     done: AtomicU64,
@@ -171,7 +173,7 @@ pub struct Rx<L = DefaultLot> {
 
 impl<L: Lot> Default for Rx<L> {
     fn default() -> Self {
-        Self { target: AtomicI32::new(-1), begun: AtomicU64::new(0), done: AtomicU64::new(0), full: AtomicU64::new(0), waiting: AtomicBool::new(false), lot: L::default() }
+        Self { target: AtomicI32::new(-1), polling: AtomicI32::new(-1), begun: AtomicU64::new(0), done: AtomicU64::new(0), full: AtomicU64::new(0), waiting: AtomicBool::new(false), lot: L::default() }
     }
 }
 
@@ -187,6 +189,32 @@ impl<L: Lot> Rx<L> {
         if moved || self.waiting.load(SeqCst) { self.lot.notify(); }
     }
     pub fn target(&self) -> i32 { self.target.load(SeqCst) }
+    /// Single waiter only. Announce before rechecking: in the SeqCst order
+    /// either close sees this claim or we see the revocation and skip poll.
+    pub fn poll_once(&self, fd: i32, poll: impl FnOnce() -> Polled) -> Polled {
+        self.polling.store(fd, SeqCst);
+        let result = if fd >= 0 && self.target() == fd { poll() } else { Polled::Quiet };
+        self.polling.store(-1, SeqCst);
+        if self.target() != fd {
+            self.lot.notify();
+            Polled::Quiet
+        } else {
+            result
+        }
+    }
+    /// Socket owner before close, including when a pass has already retargeted.
+    /// Wait for at most the outstanding poll, never holding the lot across it.
+    /// A timeout alone is not proof that the waiter has returned from the SDK.
+    pub fn unwatch(&self, fd: i32) {
+        if fd < 0 { return; }
+        if self.target.compare_exchange(fd, -1, SeqCst, SeqCst).is_ok() {
+            self.lot.notify();
+        }
+        let outstanding = || self.polling.load(SeqCst) == fd;
+        while outstanding() {
+            self.lot.wait_while(Duration::from_millis(POLL_MS as u64), &outstanding);
+        }
+    }
     /// Waiter: blocks until `until` holds, the watched socket changes, or `limit` passes.
     pub fn park(&self, limit: Duration, until: impl Fn(&Self) -> bool) {
         let fd = self.target();
@@ -376,6 +404,11 @@ pub mod horizon {
         if let Some(wake) = unsafe { WAKE.load(Acquire).as_ref() } { wake.sent(); }
     }
 
+    /// Plugin socket owners only. Called before returning the descriptor to the OS.
+    pub fn before_close(fd: i32) {
+        if let Some(wake) = unsafe { WAKE.load(Acquire).as_ref() } { wake.rx.unwatch(fd); }
+    }
+
     /// The readiness waiter. It polls the room socket and never reads it; the worker stays
     /// the socket's only reader and ENet stays on one thread. It never ends.
     fn watch(wake: &'static Wake<Kernel>, received: fn() -> u64) {
@@ -386,11 +419,13 @@ pub mod horizon {
                 rx.park(super::PARK_LIMIT, |rx| rx.target() >= 0);
                 continue;
             }
-            let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-            let n = unsafe { libc::poll(&mut p, 1, super::POLL_MS) };
-            let polled = if n == 0 { Polled::Quiet }
+            let polled = rx.poll_once(fd, || {
+                let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                let n = unsafe { libc::poll(&mut p, 1, super::POLL_MS) };
+                if n == 0 { Polled::Quiet }
                 else if n > 0 && p.revents & libc::POLLIN != 0 { Polled::Readable }
-                else { Polled::Failed };
+                else { Polled::Failed }
+            });
             super::watch_turn(wake, polled, &received);
         }
     }
@@ -418,6 +453,44 @@ mod tests {
             let guard = self.lock.lock().unwrap();
             drop(self.cv.wait_timeout(guard, timeout).unwrap());
         }
+    }
+
+    #[test]
+    fn stale_sample_never_polls() {
+        let rx = Rx::<StdLot>::default();
+        rx.finished(3, true);
+        let old = rx.target();
+        rx.unwatch(old);
+        rx.finished(4, true);
+        assert_eq!(rx.poll_once(old, || panic!("stale poll")), Polled::Quiet);
+        assert_eq!(rx.poll_once(4, || Polled::Readable), Polled::Readable);
+        rx.unwatch(4);
+        rx.finished(old, true);
+        assert_eq!(rx.poll_once(old, || Polled::Readable), Polled::Readable);
+    }
+
+    #[test]
+    fn close_drains_one_claim() {
+        let rx = Arc::new(Rx::<StdLot>::default());
+        rx.finished(3, true);
+        let (entered, started) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let waiter = rx.clone();
+        let poll = std::thread::spawn(move || waiter.poll_once(3, || {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            Polled::Readable
+        }));
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        let owner = rx.clone();
+        let close = std::thread::spawn(move || owner.unwatch(3));
+        rx.lot.wait_while(Duration::from_secs(5), &|| rx.target() == 3);
+        assert_eq!(rx.target(), -1);
+        assert!(!close.is_finished());
+        release.send(()).unwrap();
+        assert_eq!(poll.join().unwrap(), Polled::Quiet);
+        close.join().unwrap();
+        assert_eq!(rx.polling.load(SeqCst), -1);
     }
 
     #[test]
