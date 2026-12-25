@@ -498,7 +498,8 @@ impl Editor {
         // checked separately, so a stale delivery cannot consume a later L3.
         if action == Action::NextService as u8 {
             use super::quickplay::switch;
-            match switch::Change::begin(generation, || self.trial.has_session()) {
+            match switch::Change::begin(generation, || self.trial.has_session(),
+                || super::https_probe::pando_account().has_session()) {
                 Ok(change) => self.switching = change,
                 Err(reason) => { if switch::reject(generation) { switch::note(reason); self.publish(reason); } }
             }

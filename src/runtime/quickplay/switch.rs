@@ -201,7 +201,9 @@ pub(in crate::runtime) enum Fallback {
 impl Change {
     /// `opensmash_session`: the editor's OpenSmash account holds a session. Without one the
     /// OpenSmash row is passed through: its usual notice, then the cycle moves on by itself.
-    pub(in crate::runtime) fn begin(id: u32, opensmash_session: impl FnOnce() -> bool) -> Result<Option<Self>, &'static str> {
+    /// `pando_session`: the same for the Pando account, read only when Pando is the target.
+    pub(in crate::runtime) fn begin(id: u32, opensmash_session: impl FnOnce() -> bool,
+                                    pando_session: impl FnOnce() -> bool) -> Result<Option<Self>, &'static str> {
         if !worker().claim(id, editor::form_generation())
             || !local_scene::main_menu()
             || editor::pending_transition()
@@ -221,13 +223,19 @@ impl Change {
             if !s.working(id) { return Err(CLOSED); }
             s.next_service(from, enabled)
         };
-        // This can load and recover a saved account. Only the OpenSmash row
-        // owns that store, and the switch guard has already been dropped.
-        if target == ServiceId::OpenSmash && !opensmash_session() {
-            // Nothing is armed or parked: Online never opens on a row passed through.
+        // This can load and recover a saved account. Each row reads only its own store,
+        // only when it is the target, and the switch guard has already been dropped.
+        let session = match target {
+            ServiceId::OpenSmash => opensmash_session(),
+            ServiceId::Pando => pando_session(),
+            _ => true,
+        };
+        if !session {
+            // Nothing is armed or parked: Online never opens on a row passed through. Its
+            // usual notice, then the cycle moves on by itself (R769), ending on Nintendo.
             let mut s = worker();
             if !s.working(id) { return Err(CLOSED); }
-            s.pass_through(ServiceId::OpenSmash, super::super::dashboard::tick());
+            s.pass_through(target, super::super::dashboard::tick());
             return Err("Sign in from Account first");
         }
         if route == ServiceId::Nintendo && matches!(target, ServiceId::Pando | ServiceId::Nintendo) {

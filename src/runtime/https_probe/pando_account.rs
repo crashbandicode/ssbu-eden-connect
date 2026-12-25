@@ -103,6 +103,13 @@ impl PandoAccount {
         }
     }
 
+    /// A saved (or this-boot) Pando session exists. A storage error counts as none.
+    // Out of line: the worker loop's frame stays as it was.
+    #[inline(never)]
+    pub(in crate::runtime) fn has_session(&mut self) -> bool {
+        matches!(self.saved.lock().unwrap().load(Path::new(ROOT)), Ok(Some(_)))
+    }
+
     // Out of line: the worker loop's frame stays as it was.
     #[inline(never)]
     pub(in crate::runtime) fn sign_out(&mut self) -> &'static str {
