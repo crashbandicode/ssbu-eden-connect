@@ -826,7 +826,12 @@ impl Attempt {
         // The planned transfer is activated once, unarmed, with exactly the returning seats
         // installed: from here the room admits under no lease, and only after a fresh
         // positive observation of this console's own waiting visit (the stage 1 permit).
-        if !room.activate_planned(manifest, &installed, now) { return Err("activate"); }
+        let activate_at = now_ms();
+        if !normal_io() || !local_scene::MODE.permits(Some(visit)) {
+            room.set_waiting_eligible(false, activate_at);
+            return Err("visit");
+        }
+        if !room.activate_planned(manifest, &installed, activate_at) { return Err("activate"); }
         hub.activated();
         // The exact cohort the members that stayed certified goes on being certified.
         let certified = hub.certify_successor(&mut Leaving { room: &mut *room, utc_ms });
@@ -880,7 +885,7 @@ impl Attempt {
     /// For the host's screen only: the code of the adapter's last snapshot with its seconds
     /// left, or the refreshing state. None while the room takes nobody: paused, or expired
     /// with guests inside.
-    pub(super) fn on_screen(&self) -> Option<Shown> { (self.paused.is_none() && !self.closed && !self.stopped && !self.hub.restored()).then_some(self.screen) }
+    pub(super) fn on_screen(&self) -> Option<Shown> { (!self.paused() && !self.closed && !self.stopped).then_some(self.screen) }
 
     /// Right after the worker stored the status line the game's frame draws from
     /// `on_screen()`: SSC's `p2p code_shown` mark when that line carries a new code.
@@ -909,7 +914,7 @@ impl Attempt {
     pub(super) fn occupied(&self) -> bool { self.host && (self.hub.restored() || self.held.iter().any(Option::is_some)) }
 
     /// Admission is paused.
-    pub(super) fn paused(&self) -> bool { self.paused.is_some() || self.hub.restored() }
+    pub(super) fn paused(&self) -> bool { self.paused.is_some() || self.frozen() }
 
     /// The search ended on an error and is not serviced again.
     pub(super) fn stopped(&self) -> bool { self.stopped }
@@ -953,9 +958,8 @@ impl Attempt {
             // No new player from here, and none whose join is under way. The freeze takes the
             // permit too: no observation from before it grants again.
             self.permit.revoke(super::dashboard::tick());
-            room.set_waiting_eligible(false, now);
             self.eligible = false;
-            if self.paused.is_none() { self.paused = room.pause_admission(now); }
+            crate::p2p::transfer_policy::after_freeze(room, self.hub.private_transfer(), now, &mut self.paused);
             if let Some(ingress) = &self.ingress { ingress.clear(); }
             self.leaving = Some(Handover::Running);
             self.began = now;
@@ -1051,7 +1055,11 @@ impl Attempt {
         let utc_ms = self.utc.at(now).map_or(0, |seconds| seconds.saturating_mul(1_000));
         // The creator's visit ended before it retired: the attempt is cancelled with the
         // current digest and the room serves on (after retirement this changes nothing).
-        if !local_scene::MODE.permits(Some(self.visit)) { self.hub.abandon(); }
+        let private = self.hub.private_transfer();
+        if !local_scene::MODE.permits(Some(self.visit)) {
+            if private && self.hub.retirement().is_none() { room.set_waiting_eligible(false, now); }
+            self.hub.abandon();
+        }
         let at = self.hub.transfer(now, &mut Leaving { room: &mut **room, utc_ms }, send)?;
         if at != last {
             // A cancelled transfer gives the room back to its creator. Admission stays paused
@@ -1062,6 +1070,8 @@ impl Attempt {
                 // Observations made during the frozen attempt grant nothing.
                 self.permit.revoke(super::dashboard::tick());
                 self.eligible = false;
+                // Refresh even an older pause. The freeze advanced its revision.
+                if private { self.paused = room.pause_admission(now); }
             }
             let state = match at { Handover::Running => "running", Handover::Done => "done", Handover::Failed => "failed", Handover::Cancelled => "cancelled" };
             self.showing.set(match at { Handover::Running => Notice::Running, Handover::Done => Notice::Done, Handover::Failed => Notice::Failed, Handover::Cancelled => Notice::NotReady }, now);
@@ -1079,7 +1089,16 @@ impl Attempt {
     #[inline(never)]
     fn may_admit(&mut self) -> bool {
         let Some(room) = self.room.as_mut().filter(|_| self.host) else { return false };
-        let observed = self.permit.sample(super::dashboard::WAITING.read(), self.visit.get(), super::dashboard::tick());
+        let word = super::dashboard::WAITING.read();
+        let tick = super::dashboard::tick();
+        // A real waiting-scene exit or worker discontinuity cancels the private
+        // freeze before dispatch, even though admission is already disabled.
+        if self.hub.private_pending() && (!local_scene::MODE.permits(Some(self.visit))
+            || !self.permit.same_scene(word, self.visit.get(), tick)) {
+            room.suspend_authority(now_ms());
+            self.hub.abandon();
+        }
+        let observed = self.permit.sample(word, self.visit.get(), tick);
         let wanted = observed && self.leaving.is_none() && !self.hub.restored() && !self.stopped;
         if wanted == self.eligible { return wanted; }
         let now = now_ms();
@@ -1464,7 +1483,7 @@ impl Attempt {
             self.closed = closed;
             self.screen = Shown::of(self.view.display);
             // The Bridge reads a code as present only while the status line shows one.
-            P2P.shown(if closed || self.paused.is_some() || self.hub.restored() { Shown::Refreshing } else { self.screen });
+            P2P.shown(if closed || self.paused() { Shown::Refreshing } else { self.screen });
             if let Some(end) = state::ended(true, availability, kept, progress.peer_record_seen, self.answered, self.worked) {
                 return Err(end);
             }

@@ -895,6 +895,12 @@ impl Hub {
     /// Whether the hand-over under way is a private transfer.
     pub(crate) fn private_transfer(&self) -> bool { self.transfer.as_deref().is_some_and(|transfer| transfer.private.is_some()) }
 
+    /// Only a live private freeze needs the scene-loss edge, once and before Retire.
+    #[cfg(target_os = "switch")]
+    pub(crate) fn private_pending(&self) -> bool {
+        self.transfer.as_deref().is_some_and(|t| t.private.is_some() && !t.failed && t.retirement.is_none())
+    }
+
     /// Once per worker pass while the creator hands over. In this order, and each step
     /// only after the one before it: the creator's lease from a majority of the cohort;
     /// the lease's certificate and the room's last state for every member; the creator's
@@ -3911,15 +3917,20 @@ mod tests {
     /// datagrams stay in memory. The member side is the same Pairs as on the console.
     #[test]
     fn real_certification_reaches_the_member_and_the_next_planned_roster() {
-        real_exchange(false);
+        real_exchange(false, false);
     }
 
     #[test]
     fn departing_member_votes_on_the_old_control_after_its_seat_is_free() {
-        real_exchange(true);
+        real_exchange(true, false);
     }
 
-    fn real_exchange(depart: bool) {
+    #[test]
+    fn private_freeze_survives_the_worker_gate_but_not_a_scene_exit() {
+        real_exchange(false, true);
+    }
+
+    fn real_exchange(depart: bool, private: bool) {
         type Queries = Arc<Mutex<Vec<(SocketAddrV4, Vec<u8>)>>>;
         #[derive(Debug)]
         struct Capture(Arc<Mutex<VecDeque<Vec<u8>>>>, Queries);
@@ -3944,7 +3955,8 @@ mod tests {
         let mut crypto = |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) };
         let code = RoomCode::parse([b'2'; 8]).unwrap();
         let invite = Workspace::allocate().unwrap().derive(&code, 24).unwrap();
-        let mut room = SecureRendezvous::new_host(dht, 4, code, None, UTC, 0, &mut crypto).unwrap();
+        let policy = if private { crate::p2p::transfer_policy::BY_CODE } else { Default::default() };
+        let mut room = SecureRendezvous::new_host_with_policy(dht, (4, policy), code, None, UTC, 0, &mut crypto).unwrap();
         let scope = room.certification_genesis_room().unwrap();
         let mut chair = Voter::new(scope, [1; 16], &mut crypto).unwrap();
         let creator = chair.identity().member;
@@ -4043,6 +4055,23 @@ mod tests {
         }
         let live = copy_of(room.current_certification().unwrap()).unwrap();
         assert_eq!(live.scope(), (scope, 2));
+        if private {
+            // Exercise the adapter boundary directly. Of the two real certified
+            // voters only the creator remains. No leave carrier holds a vote.
+            assert!(room.freeze_private_transfer(&chair, 6, &mut crypto).is_none());
+            assert!(room.release(seat));
+            let nonce = room.freeze_private_transfer(&chair, 7, &mut crypto).unwrap();
+            let mut paused = None;
+            crate::p2p::transfer_policy::after_freeze(&mut room, true, 7, &mut paused);
+            assert!(!room.set_waiting_eligible(true, 7));
+            assert!(room.cancel_planned(Manifest::freeze_anchor(nonce)));
+            assert!(room.set_waiting_eligible(true, 8));
+            let next = room.freeze_private_transfer(&chair, 9, &mut crypto).unwrap();
+            assert_ne!(next, nonce);
+            room.suspend_authority(10);
+            assert!(!room.cancel_planned(Manifest::freeze_anchor(next)));
+            return;
+        }
         if depart {
             assert!(pairs.leave());
             let mut token = room.release_for_certification(seat, control, 6).unwrap();

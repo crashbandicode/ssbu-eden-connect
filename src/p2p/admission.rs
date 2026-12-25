@@ -95,10 +95,21 @@ impl Permit {
             self.floor = self.floor.max(now).max(self.last);
         }
         self.last = self.last.max(now);
-        if word == 0 || word >> 44 != visit_tag(visit) { return false; }
+        Self::observation(word, visit, now).is_some_and(|at| at > self.floor)
+    }
+
+    fn observation(word: u64, visit: u64, now: u64) -> Option<u64> {
+        if word == 0 || word >> 44 != visit_tag(visit) { return None; }
         let at = (word & STAMP) << UNIT;
         let now_unit = (now >> UNIT) << UNIT;
-        at > self.floor && at <= now_unit && now_unit - at <= FRESH
+        (at <= now_unit && now_unit - at <= FRESH).then_some(at)
+    }
+
+    /// A freeze revokes admission, not the scene the player is still in.
+    /// Check the frame itself and the worker clock before sampling a new permit.
+    pub fn same_scene(&self, word: u64, visit: u64, now: u64) -> bool {
+        (self.last == 0 || (now >= self.last && now - self.last <= DISCONTINUITY))
+            && Self::observation(word, visit, now).is_some()
     }
 
     /// Forget every observation up to `now`: only a fresh one grants again.
@@ -119,6 +130,22 @@ pub fn must_pause(visible: bool, paused: bool, returned: &mut Option<u64>, now: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_revoked_permit_does_not_end_the_scene_but_a_gap_or_unsafe_frame_does() {
+        let (mut permit, scene) = (Permit::default(), Observation::new());
+        scene.seen(1, SECOND);
+        assert!(permit.sample(scene.read(), 1, SECOND));
+        permit.revoke(SECOND);
+        assert!(!permit.sample(scene.read(), 1, SECOND));
+        assert!(permit.same_scene(scene.read(), 1, SECOND));
+        assert!(!permit.same_scene(scene.read(), 2, SECOND));
+        assert!(!permit.same_scene(scene.read(), 1, SECOND + FRESH + 2048));
+        scene.seen(1, 3 * SECOND);
+        assert!(!permit.same_scene(scene.read(), 1, 3 * SECOND));
+        scene.revoked();
+        assert!(!permit.same_scene(scene.read(), 1, SECOND));
+    }
 
     #[test]
     fn admission_is_allowed_only_while_a_code_screen_was_drawn_in_the_last_two_seconds() {

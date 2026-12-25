@@ -15,6 +15,14 @@ use eden_mainline_adapter::secure::TransferPolicy;
 #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
 pub(crate) const BY_CODE: TransferPolicy = TransferPolicy::PrivateVoluntary;
 
+/// The adapter already revoked waiting and publication when it froze. For an
+/// ordinary transfer SSC also releases the workspace now. On a private freeze
+/// either a second revocation or a pause would invalidate the attempt itself.
+/// Hold that workspace until retirement, cancellation or a real scene loss.
+pub(crate) fn after_freeze(room: &mut eden_mainline_adapter::secure::SecureRendezvous, private: bool, now: u64, paused: &mut Option<u64>) {
+    if !private && paused.is_none() { *paused = room.pause_admission(now); }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
