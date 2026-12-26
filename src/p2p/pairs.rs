@@ -22,10 +22,10 @@ use eden_mainline_adapter::secure::{
     authority::{AuthorityRoster, Ballot, Lease, RosterTransition, Voter, VoterIdentity},
     certification::{CertificationMember, DepartureVote},
     planned_handover::{Manifest, PlannedHandover, Preparation, Retirement, PREPARATION_BYTES, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES},
-    reachability::{Collection, Reachability},
+    reachability::{Collection, Reachability, Reports, CONTEXT_BYTES, DIRECT_EVIDENCE_MS, REPORT_BYTES},
     pair_handover::RetainedPairs,
     shadow_control::{installed_report, InstalledSurvivors, ShadowControl},
-    authority_control::{Message, LEASE_CERTIFICATE, LEASE_VOTE, PLANNED_ABORT, PLANNED_PREPARE, PLANNED_RETIRE, PRIOR_COHORT, PRIVATE_TRANSFER_CERTIFICATE, PRIVATE_TRANSFER_VOTE, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE, TRANSITION_PROPOSAL, TRANSITION_VOTE},
+    authority_control::{Message, HEADER_BYTES as MESSAGE_HEADER, LEASE_CERTIFICATE, LEASE_VOTE, PLANNED_ABORT, PLANNED_PREPARE, PLANNED_RETIRE, PRIOR_COHORT, PRIVATE_TRANSFER_CERTIFICATE, PRIVATE_TRANSFER_VOTE, REACHABILITY_COLLECTION, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE, TRANSITION_PROPOSAL, TRANSITION_VOTE},
     migration::{MigrationState, Successor, SNAPSHOT_BYTES},
     pairs::{Flight, PairIdentity, Transport, PROBE_LEN},
     recovery::{is_direct_recovery, RecoverySends},
@@ -325,6 +325,20 @@ struct Transfer {
     /// pool made (None: no relayed pair of the candidate, or the core declined).
     standby_asked: bool,
     standby: Option<Box<participant::standby::Held>>,
+    /// Ruling 835: the attempt's reachability collection (EDAE 9 with the attempt's nonce),
+    /// asked of every survivor with the attempt's roster when two or more stay. None with one
+    /// survivor: it reaches every other survivor by definition.
+    reach: Option<Box<Reach>>,
+}
+
+/// The survivors' reports for the attempt's collection (Ruling 835): the core files each
+/// once, from its own member; `heard` counts them. `lost` are the pairs (by roster index,
+/// both bits) whose fallback the hub carried since it asked: a report filed before cannot
+/// revive that edge.
+struct Reach {
+    reports: Reports,
+    heard: usize,
+    lost: [u8; 8],
 }
 
 /// What one turn of the host's sealed control channels did.
@@ -566,10 +580,16 @@ impl Hub {
     /// The room server forwarded pair `frame` from member `from` to member `to` (step S6b):
     /// the coordinator's own observation of a pair on the hub. Nothing without relay state.
     pub(crate) fn carried(&mut self, from: &Id, to: &Id, frame: &[u8]) {
-        let Some(coordinator) = self.participant.as_deref_mut().and_then(|party| party.coordinator.as_deref_mut()) else { return };
+        let coordinator = self.participant.as_deref_mut().and_then(|party| party.coordinator.as_deref_mut());
+        // Ruling 835: a hand-over under way hears the pair's fallback too.
+        if coordinator.is_none() && self.transfer.is_none() { return; }
         let members = if from < to { (*from, *to) } else { (*to, *from) };
         let Some(pair) = self.introduced.iter_mut().find(|held| held.members == members) else { return };
-        if let Some(kind) = pair.observe(from, frame) { coordinator.carried(from, to, kind); }
+        let Some(kind) = pair.observe(from, frame) else { return };
+        if kind == allocate::PAIR_FALLBACK {
+            if let Some(transfer) = self.transfer.as_deref_mut() { Self::fell_back(transfer, from, to); }
+        }
+        if let Some(coordinator) = coordinator { coordinator.carried(from, to, kind); }
     }
 
     /// A frame a member sent the host on its sealed channel: its voting key, once. The
@@ -580,6 +600,17 @@ impl Hub {
         if let Some(voter) = seat.control.open_voter_key(frame) {
             seat.voter = Some(voter);
             return true;
+        }
+        // Ruling 835: a survivor's report for the attempt's collection, before the relay pool
+        // looks: the core checks the kind before it spends the control's sequence, so any
+        // other frame is left whole. Only until the Prepare.
+        let open = self.transfer.as_deref_mut().filter(|transfer| !transfer.failed && transfer.prepared.is_none()).and_then(|transfer| transfer.reach.as_deref_mut());
+        if let Some(reach) = open.filter(|_| frame.len() == allocate::REACH_FRAME) {
+            let mut plain = [0; MESSAGE_HEADER + REPORT_BYTES];
+            if seat.control.accept_reachability_report(frame, &mut reach.reports, &mut plain) {
+                reach.heard += 1;
+                return true;
+            }
         }
         // A relay intent (step S3), before the hand-over's early return below.
         if let Some(party) = self.participant.as_deref_mut() {
@@ -907,7 +938,7 @@ impl Hub {
         let private = private.map(|(_, private)| private);
         let mut transfer = Box::new(Transfer {
             chair, term: grant.coordinator_generation, since: now, manifest, nonce, roster, joint, joint_voted: false, private, prepared: None, reports: 0, retirement: None,
-            change: None, voted: false, certified: false, attached: false, stayed: false, failed: false, standby_asked: false, standby: None,
+            change: None, voted: false, certified: false, attached: false, stayed: false, failed: false, standby_asked: false, standby: None, reach: None,
         });
         // For a joint change or a private transfer, the certified electorate (EDAE 8) first:
         // a member that has none of it can vote the change the roster below asks for, and
@@ -960,6 +991,15 @@ impl Hub {
                     break;
                 }
             }
+        }
+        // Ruling 835: with two or more survivors, the attempt's reachability collection
+        // (EDAE 9, the attempt's nonce) on each control, behind its roster. A member answers
+        // with the core's report from its own pairs' direct evidence; the Prepare waits for
+        // every survivor's report.
+        if !transfer.failed && count > 2 {
+            let collection = Collection { room: grant.room, term: transfer.term, roster_generation: generation, nonce };
+            transfer.reach = Reports::new(collection, roster).map(|reports| Box::new(Reach { reports, heard: 0, lost: [0; 8] }));
+            if transfer.reach.is_none() || !Self::ask_reach(&mut self.seats, collection, &mut message, send) { transfer.failed = true; }
         }
         self.transfer = Some(transfer);
         true
@@ -1026,13 +1066,12 @@ impl Hub {
 
     /// The attempt's Prepare from the driver: its collection; the prior certified, live and
     /// surviving cohorts (no cohort was certified before this one, so the live cohort
-    /// stands for the prior); and the graph. No member reported a direct edge to the
-    /// creator (reports are the survivors' side), and a missing report weighs nothing, so
-    /// the graph has no edge and every survivor is eligible: the first in roster order is
-    /// the candidate.
+    /// stands for the prior); and `graph`, the survivors' demonstrated direct edges with
+    /// only the universally reachable survivors eligible (Ruling 835, `reachable`). The
+    /// creator's own links play no part: it leaves.
     #[cfg_attr(not(test), allow(dead_code))]
     #[inline(never)]
-    fn prepare(transfer: &mut Transfer, now: u64, driver: &mut dyn Chair) -> Option<Box<Prepared>> {
+    fn prepare(transfer: &mut Transfer, graph: Reachability, now: u64, driver: &mut dyn Chair) -> Option<Box<Prepared>> {
         // A private transfer: the certified electorate, the live cohort it froze, and the
         // live cohort without the creator. Otherwise the chair's cohort is the live one.
         let (prior, cohort, survivors) = match transfer.private.as_deref() {
@@ -1041,11 +1080,6 @@ impl Hub {
         };
         let (room, roster_generation) = cohort.scope();
         let collection = Collection { room, term: transfer.term, roster_generation, nonce: transfer.nonce };
-        let creator = transfer.roster.coordinator();
-        // Only the roster's own places: unused places are zero and carry no bit.
-        let count = cohort.voters().count();
-        let eligible = transfer.roster.members().iter().take(count).enumerate().filter(|(_, member)| **member != creator).fold(0u8, |mask, (index, _)| mask | 1 << index);
-        let graph = Reachability::new(&transfer.roster, [0; 8], eligible)?;
         driver.prepare(collection, [prior, cohort, &survivors], (&transfer.roster, graph), transfer.chair.voter(), now, &mut transfer.manifest)
     }
 
@@ -1068,6 +1102,65 @@ impl Hub {
             if send(&seat.member, Some(&message[..1 + n])) { queued += 1; }
         }
         queued
+    }
+
+    /// Ruling 835: the attempt's reachability collection (the core's EDAE 9) on every
+    /// member's control, once, in the ordered channel behind its roster. False when a member
+    /// could not be told: it was sent away and the attempt is cancelled.
+    #[inline(never)]
+    fn ask_reach(seats: &mut [Seat], collection: Collection, message: &mut [u8], send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
+        let mut wire = [0; MESSAGE_HEADER + CONTEXT_BYTES];
+        let Some(n) = Message::encode(REACHABILITY_COLLECTION, &collection.encode(), &mut wire) else { return false };
+        message[0] = CONTROL_MESSAGE;
+        for seat in seats.iter_mut() {
+            let sealed = seat.control.seal_authority_message(&wire[..n], &mut message[1..]);
+            if !sealed.is_some_and(|size| send(&seat.member, Some(&message[..1 + size]))) {
+                seat.retired = true;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Ruling 835: the attempt's graph from the survivors' reports, once every survivor's is
+    /// in. Only the survivors with a demonstrated direct edge to every other survivor are
+    /// eligible; the core names the first of them in roster order (all have the same degree).
+    /// Err when none qualifies, or the evidence is absent or older than the core's direct
+    /// evidence window (DIRECT_EVIDENCE_MS since the collection was asked): the attempt is
+    /// cancelled. Ok(None) while reports are still due within that window. With one
+    /// survivor there is nothing to demonstrate.
+    #[inline(never)]
+    fn reachable(transfer: &Transfer, now: u64) -> Result<Option<Reachability>, ()> {
+        let roster = &transfer.roster;
+        let members = roster.members();
+        let chair = members.binary_search(&roster.coordinator()).map_err(|_| ())?;
+        let survivors = (0..members.len()).filter(|index| *index != chair).fold(0u8, |mask, index| mask | 1 << index);
+        let Some(reach) = transfer.reach.as_deref() else {
+            return if survivors.count_ones() == 1 { Reachability::new(roster, [0; 8], survivors).map(Some).ok_or(()) } else { Err(()) };
+        };
+        if now.saturating_sub(transfer.since) > DIRECT_EVIDENCE_MS { return Err(()); }
+        if reach.heard < survivors.count_ones() as usize { return Ok(None); }
+        let (mut rows, _) = reach.reports.graph(survivors).ok_or(())?.fields();
+        for (row, lost) in rows.iter_mut().zip(reach.lost) { *row &= !lost; }
+        let universal = (0..members.len()).filter(|&index| survivors & (1 << index) != 0 && (rows[index] | 1 << index) & survivors == survivors).fold(0u8, |mask, index| mask | 1 << index);
+        if universal == 0 { return Err(()); }
+        Reachability::new(roster, rows, universal).map(Some).ok_or(())
+    }
+
+    /// Ruling 835: the hub carried a pair's fallback during the attempt. Before the Prepare
+    /// the edge is lost for the attempt's graph; after it and before the Retire, a lost pair
+    /// of the named candidate means it no longer qualifies: the attempt is cancelled.
+    fn fell_back(transfer: &mut Transfer, from: &Id, to: &Id) {
+        if transfer.failed || transfer.retirement.is_some() { return; }
+        match transfer.prepared.as_deref() {
+            None => {
+                let members = transfer.roster.members();
+                let (Ok(a), Ok(b), Some(reach)) = (members.binary_search(from), members.binary_search(to), transfer.reach.as_deref_mut()) else { return };
+                reach.lost[a] |= 1 << b;
+                reach.lost[b] |= 1 << a;
+            }
+            Some(prepared) => transfer.failed = prepared.candidate == *from || prepared.candidate == *to,
+        }
     }
 
     /// Step S8a, once the Prepare was told and before Retire: the standby relay grant for the
@@ -1170,6 +1263,14 @@ impl Hub {
         if transfer.joint.is_some() { return Self::certify(transfer, seats, now, send); }
         let mut message = vec![0; MESSAGE_MAX];
         if transfer.prepared.is_none() {
+            // Ruling 835: the candidate only by demonstrated reachability. Wait for every
+            // survivor's report within the core's evidence window; none qualifies, or the
+            // evidence is absent or stale: cancelled, the room as it was.
+            let graph = match Self::reachable(transfer, now) {
+                Ok(Some(graph)) => graph,
+                Ok(None) => return true,
+                Err(()) => return false,
+            };
             // Every member has the attempt's roster (sent when the hand-over began, in the
             // same ordered channel ahead of this): the room's last state for each, then the
             // signed Prepare over it.
@@ -1184,7 +1285,7 @@ impl Hub {
             }
             // The manifest and the signed commitment over the state just sealed, sent to
             // every survivor on its own control (EDAE 11).
-            let Some(prepared) = Self::prepare(transfer, now, driver) else { return false };
+            let Some(prepared) = Self::prepare(transfer, graph, now, driver) else { return false };
             let told = Self::say(seats, &prepared.message, send);
             transfer.prepared = Some(prepared);
             return told;
@@ -2567,9 +2668,12 @@ impl Pairs {
                 if allocate::collection(message) {
                     // The coordinator's reachability collection (step S6c): this member's
                     // report from its own pairs' direct evidence, in order behind anything
-                    // older for the host. Nothing while a hand-over runs.
+                    // older for the host. Nothing while a hand-over runs, except the attempt's
+                    // own collection (Ruling 835): the creator asks no other once it sent the
+                    // attempt's roster, so a collection between that roster and its Prepare is it.
                     let voting = self.joint.as_deref().is_some_and(|joint| now.saturating_sub(joint.since) <= HAND_OVER_MS);
-                    if !self.handing_over() && !voting {
+                    let attempt = self.succession.as_deref().is_some_and(|s| s.plan.is_none() && !s.retired && !s.kept);
+                    if attempt || (!self.handing_over() && !voting) {
                         if let (Some(roster), Some(party)) = (self.roster, self.participant.as_deref_mut()) {
                             let mut evidence = self.links.iter().filter_map(|link| link.session.direct_evidence());
                             if let Some(n) = allocate::answer(&mut self.control, &roster, message, &mut evidence, now, &mut self.frame[..]) {
@@ -5347,6 +5451,9 @@ mod tests {
     /// R828 ACK-path trace: the per-link counters and lines on real rooms.
     mod ack_counters;
 
+    /// Ruling 835: the successor by demonstrated reachability, and the safe cancel.
+    mod successor;
+
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.
     /// (No SSC caller installs a standby grant before plan step S8a, so the slots are set as
@@ -6072,6 +6179,8 @@ mod tests {
     #[derive(Default)]
     struct Driver {
         asked: Vec<&'static str>,
+        /// The graph the hub gave the Prepare (Ruling 835): rows and eligible survivors.
+        graph: Option<([u8; 8], u8)>,
         /// The digest the room is frozen for, until it was cancelled.
         frozen: Option<[u8; 32]>,
         /// What each cancel named.
@@ -6206,8 +6315,9 @@ mod tests {
             Some(STATE.len())
         }
 
-        fn prepare(&mut self, collection: Collection, cohorts: [&AuthorityRoster; 3], (roster, _): (&Roster, Reachability), _: &Voter, _: u64, cancel: &mut [u8; 32]) -> Option<Box<Prepared>> {
+        fn prepare(&mut self, collection: Collection, cohorts: [&AuthorityRoster; 3], (roster, graph): (&Roster, Reachability), _: &Voter, _: u64, cancel: &mut [u8; 32]) -> Option<Box<Prepared>> {
             self.asked.push("prepare");
+            self.graph = Some(graph.fields());
             if self.frozen != Some(Manifest::freeze_anchor(collection.nonce)) { return None; }
             // The sealed manifest: another digest than the anchor, as the adapter's is.
             let mut manifest = Manifest::freeze_anchor(collection.nonce);
@@ -6215,7 +6325,8 @@ mod tests {
             (self.frozen, self.sealed) = (Some(manifest), Some(manifest));
             *cancel = manifest;
             if std::mem::take(&mut self.decline_prepare) { return None; }
-            let candidate = *roster.members().iter().find(|member| **member != roster.coordinator())?;
+            // The adapter's manifest names the core's candidate of the graph (turn 0).
+            let candidate = roster.members()[graph.candidate(0)?];
             self.candidate = Some(candidate);
             let mut transfer = manifest;
             transfer[1] ^= 0xff;
@@ -6908,7 +7019,7 @@ mod tests {
             chair: Elector::new(room, creator, random).unwrap(), term: 1, since: 6, manifest, nonce,
             roster: Roster::new(generation, creator, members).unwrap(), joint: None, joint_voted: false, private: None,
             prepared: None, reports: 0, retirement: (case == Abort::Retired).then(|| Box::new([0; RETIREMENT_BYTES])), change: None,
-            voted: false, certified: false, attached: false, stayed: false, failed: true, standby_asked: false, standby: None,
+            voted: false, certified: false, attached: false, stayed: false, failed: true, standby_asked: false, standby: None, reach: None,
         }));
         let mut driver = Driver::default();
         let mut sent = Vec::new();

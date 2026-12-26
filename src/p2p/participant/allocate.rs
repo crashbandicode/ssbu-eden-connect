@@ -86,7 +86,7 @@ pub(crate) const STEADY_WINDOW_MS: u64 = 60_000;
 const PAIR: &[u8; 5] = b"EDMT\x02";
 const PAIR_DATA: u8 = 1;
 const PAIR_ACCEPT: u8 = 3;
-const PAIR_FALLBACK: u8 = 4;
+pub(crate) const PAIR_FALLBACK: u8 = 4;
 
 /// The member-control header of an authority message (EDMI 7). The core opens it.
 const AUTHORITY: &[u8; 6] = b"EDMI\x01\x07";
