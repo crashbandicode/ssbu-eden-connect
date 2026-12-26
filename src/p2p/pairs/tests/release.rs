@@ -22,7 +22,7 @@ fn index(room: &Room, at: usize) -> usize {
 /// C's legs to B and D proved; the B–D pair stranded when `stranded`.
 fn evidence(room: &mut Room, stranded: bool) {
     let mut evidence = Evidence::default();
-    let mut set = |rows: &mut [u8; 8], (a, b): (usize, usize)| { rows[a] |= 1 << b; rows[b] |= 1 << a; };
+    let set = |rows: &mut [u8; 8], (a, b): (usize, usize)| { rows[a] |= 1 << b; rows[b] |= 1 << a; };
     let (b, c, d) = (index(room, B), index(room, C), index(room, D));
     set(&mut evidence.proved, (c, b));
     set(&mut evidence.proved, (c, d));
@@ -54,7 +54,7 @@ fn pump(room: &mut Room) -> Vec<Wire> {
     for _ in 0..8 {
         for at in [B, D] {
             let (_, taken) = room.relay_turn(at, true);
-            releases.extend(taken.iter().filter(|wire| release_frame(wire)).map(|wire| wire_of_copy(wire)));
+            releases.extend(taken.iter().filter(|wire| release_frame(wire)).map(wire_of_copy));
             room.deliver(at, taken);
         }
         let (now, mut sent) = (room.now, Vec::new());
