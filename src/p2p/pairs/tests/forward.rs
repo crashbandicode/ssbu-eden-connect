@@ -262,6 +262,25 @@ fn the_byte_window_and_queue_hold_and_the_relays_own_packets_are_not_delayed() {
 }
 
 #[test]
+fn a_changed_far_leg_discards_old_transit_before_the_first_spare_pass() {
+    let mut relayed = Relayed::new();
+    let wire = relayed.wrap(0, FrameClass::Data, &inner(64, 1));
+    let source = relayed.socket(ENDS[0]);
+    let inbox = relayed.room.members[RELAY].pairs.inbox();
+    // Model the previous pass's watch. The source is still right. Only the
+    // other endpoint has moved to the live address already proved in the room.
+    inbox.relay_from([Some((relayed.paths[0].grant_nonce(), [Some(source), Some(stranger())])), None]);
+    let before = relayed.dropped();
+    assert!(inbox.offer_relay(source, &wire));
+    assert!(relayed.turn().is_empty());
+    assert_eq!(relayed.dropped(), before + 1);
+    // Neither admission nor replay state consumed the discarded ciphertext.
+    let sent = relayed.through(ENDS[0], &wire);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(relayed.open(1, &sent[0].1), Some((FrameClass::Data, inner(64, 1))));
+}
+
+#[test]
 fn a_full_transit_inbox_yields_to_the_relays_own_input() {
     let mut relayed = Relayed::new();
     let source = relayed.socket(ENDS[0]);

@@ -2078,12 +2078,16 @@ impl Pairs {
         let mut pairs = [[0; MEMBER_ID]; LINKS];
         for (slot, link) in pairs.iter_mut().zip(&self.links) { *slot = link.session.identity().pair; }
         let nonces = self.participant.as_deref().map_or([[0; 16]; NONCES], Participant::nonces);
-        // Each forwarding grant's nonce (current and standby, step S5), with the proved
-        // addresses of that grant's own endpoints.
-        let slots = self.participant.as_deref().map_or([None; 2], Participant::forwarded);
-        let address = |member: Id| self.links.iter().find(|link| link.member == member).and_then(|link| link.route);
-        self.inbox.relay_from(slots.map(|slot| slot.map(|(nonce, members)| (nonce, members.map(&address)))));
+        Self::watch_forwarded(&self.inbox, &self.links, self.participant.as_deref());
         self.inbox.watch(pairs, nonces);
+    }
+
+    /// Each forwarding grant watches only its own endpoints. This never touches
+    /// the local gameplay queue or changes which endpoint grants we hold.
+    fn watch_forwarded(inbox: &Inbox, links: &[Link], party: Option<&Participant>) {
+        let slots = party.map_or([None; 2], Participant::forwarded);
+        let address = |member: Id| links.iter().find(|link| link.member == member).and_then(|link| link.route);
+        inbox.relay_from(slots.map(|slot| slot.map(|(nonce, members)| (nonce, members.map(&address)))));
     }
 
     /// A frame of the host's control channel: the roster, the map of room addresses, or an
@@ -3188,11 +3192,14 @@ impl Pairs {
     fn read_transit(&mut self) {
         let Some(party) = self.participant.as_deref_mut() else { return };
         if party.forwarding().is_none() { return; }
+        // A proof may have moved one leg since the last spare pass. Invalidate
+        // queued transit before the core sees even the unchanged leg's frames.
+        Self::watch_forwarded(&self.inbox, &self.links, Some(party));
         let mut legs = LinkLegs { links: &mut self.links, roster: self.roster };
         while let Some((from, datagram)) = self.inbox.transit() {
             if !party.forward(&mut legs, from, &datagram) { self.inbox.missed(); }
         }
-        if party.forwarding().is_none() { self.watch(); }
+        if party.forwarding().is_none() { self.inbox.relay_from([None; 2]); }
     }
 
     #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
@@ -3202,7 +3209,8 @@ impl Pairs {
         let Some(party) = self.participant.as_deref_mut() else { return };
         if party.forwarding().is_none() { return; }
         party.relay_turn(&mut LinkLegs { links: &mut self.links, roster: self.roster }, now, send);
-        self.watch();
+        // Dispatch itself can revoke a stale grant. Keep the remaining slot.
+        Self::watch_forwarded(&self.inbox, &self.links, Some(party));
     }
 
     /// This guest's own relay setting (the S2 row; S3 calls this on the worker). Off ends its
