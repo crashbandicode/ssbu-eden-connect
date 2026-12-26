@@ -32,7 +32,10 @@ const TAG: usize = 16;
 const MAGIC: &[u8; 5] = b"EDMR\x01";
 pub(super) const FORWARD_LIMIT: u16 = 16 * 1024;
 
+mod assignment;
 pub(super) mod feedback;
+use assignment::MAX_STANDBY_ALLOCATIONS;
+pub use assignment::{StandbyAssignment, StandbyLeg};
 pub use feedback::{FeedbackStats, RELAY_RELEASE_BYTES, RELAY_RELEASE_KIND, ROUTE_REPORT_BYTES,
     ROUTE_REPORT_KIND, ReleaseKey, ReleaseReceipt};
 use feedback::Feedback;
@@ -594,8 +597,8 @@ pub struct AllocationPool {
     term: u64,
     limit: usize,
     consent: Consent,
-    allocations: [Option<Box<Allocation>>; 3],
-    standby: [Option<Box<Allocation>>; 3],
+    allocations: [Option<Box<Allocation>>; MAX_STANDBY_ALLOCATIONS],
+    standby: [Option<Box<Allocation>>; MAX_STANDBY_ALLOCATIONS],
     sequence: u64,
     feedback: Option<Box<Feedback>>,
 }
@@ -611,7 +614,8 @@ impl AllocationPool {
         Some(Self {
             roster, room, term, limit: usize::from((capacity - 1) / 2),
             consent: Consent::new(&roster, room, term, 1, 0)?,
-            allocations: [None, None, None], standby: [None, None, None], sequence: 0, feedback: None,
+            allocations: std::array::from_fn(|_| None), standby: std::array::from_fn(|_| None),
+            sequence: 0, feedback: None,
         })
     }
 
@@ -701,6 +705,24 @@ impl AllocationPool {
         self.standby.fill_with(|| None);
     }
 
+    fn active_slot(&self, endpoints: [MemberId; 2]) -> Option<usize> {
+        self.allocations.iter().position(|item| {
+            item.as_ref().is_some_and(|item| item.scope.endpoints == endpoints)
+        })
+    }
+
+    fn free_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.limit).filter(|&slot| self.allocations[slot].is_none() && self.standby[slot].is_none())
+    }
+
+    fn relay_available(&self, endpoints: [MemberId; 2], active: Option<usize>, relay: MemberId) -> bool {
+        !self.allocations.iter().chain(&self.standby).flatten().any(|item| {
+            item.scope.relay == relay && item.scope.endpoints != endpoints
+        }) && active.is_none_or(|slot| {
+            self.allocations[slot].as_ref().is_some_and(|item| item.scope.relay == relay)
+        })
+    }
+
     fn allocate_for(
         &mut self, mut endpoints: [MemberId; 2], routes: &[RouteOption],
         standby: Option<&Standby>, reported_at: Option<u64>, entropy: &mut impl Entropy,
@@ -712,18 +734,14 @@ impl AllocationPool {
             return None;
         }
         endpoints.sort_unstable();
-        let active = self.allocations.iter().position(|item| {
-            item.as_ref().is_some_and(|item| item.scope.endpoints == endpoints)
-        });
+        let active = self.active_slot(endpoints);
         if active.is_some() && standby.is_none()
             || self.standby.iter().flatten().any(|item| item.scope.endpoints == endpoints)
             || routes.len() > 8
         {
             return None;
         }
-        let slot = active.or_else(|| (0..self.limit).find(|&index| {
-            self.allocations[index].is_none() && self.standby[index].is_none()
-        }))?;
+        let slot = active.or_else(|| self.free_slots().next())?;
         if self.standby[slot].is_some() {
             return None;
         }
@@ -731,12 +749,7 @@ impl AllocationPool {
             relay: [0; 16], leg_rtt_ms: [0; 2], spare_bytes_per_second: 0,
         }; 8];
         for (destination, route) in available.iter_mut().zip(routes) {
-            let busy = self.allocations.iter().chain(&self.standby).flatten().any(|item| {
-                item.scope.relay == route.relay && item.scope.endpoints != endpoints
-            });
-            if !busy && active.is_none_or(|index| {
-                self.allocations[index].as_ref().is_some_and(|item| item.scope.relay == route.relay)
-            }) {
+            if self.relay_available(endpoints, active, route.relay) {
                 *destination = *route;
             }
         }
@@ -868,12 +881,16 @@ impl EndpointPath {
         now: u64, entropy: &mut impl Entropy,
     ) -> Option<Self> {
         let scope = carrier.scope;
-        // A new ordinary grant uses the current roster and consent. The
-        // pair proof keeps the identity from the existing introduction.
+        // Control admission has already authenticated current membership.
+        // With an earlier introduction, only the immediate successor's
+        // signed standby scope can rebind the pair. The proof keeps the
+        // existing incarnation and binds the nonce and complete grant scope.
         let generations_match = if scope.transfer == [0; 32] {
             scope.term == identity.coordinator_generation && identity.roster_generation <= scope.roster
         } else {
-            scope.term >= identity.coordinator_generation && scope.roster == identity.roster_generation
+            (scope.term >= identity.coordinator_generation && scope.roster == identity.roster_generation)
+                || (identity.roster_generation < scope.roster
+                    && identity.coordinator_generation.checked_add(1) == Some(scope.term))
         };
         if scope.room != identity.room || scope.endpoints != identity.members || !generations_match
         {
@@ -1036,7 +1053,7 @@ impl EndpointPath {
         let identity = pair.identity();
         if now >= self.until || !self.proved() || scope.transfer == [0; 32]
             || scope.term != identity.coordinator_generation.checked_add(1)?
-            || identity.members != scope.endpoints || identity.roster_generation != scope.roster
+            || identity != self.proof.identity()
             || !pair.relay_grant_matches(self.stamp()) || !scope.matches(roster, consent)
             || self.relay() != leg.remote || !leg.fits(scope, local)
         {
@@ -1430,11 +1447,15 @@ impl EndpointPath {
             // Reuse the exact incarnation already authenticated by the
             // proof. The live roster check below still revokes stale grants.
             identity == self.proof.identity()
-        } else {
+        } else if let Some(generation) = self.promoted {
             identity.room == scope.room && identity.members == scope.endpoints
                 && (identity.coordinator_generation == scope.term
                     || identity.coordinator_generation.checked_add(1) == Some(scope.term))
-                && identity.roster_generation == self.promoted.unwrap_or(scope.roster)
+                && identity.roster_generation == generation
+                && (self.proof.identity().roster_generation == scope.roster
+                    || identity.pair == self.proof.identity().pair)
+        } else {
+            identity == self.proof.identity()
         };
         matches_pair && self.live_leg(roster, consent, leg)
     }

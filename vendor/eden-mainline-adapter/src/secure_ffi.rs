@@ -3,7 +3,7 @@ mod multi_authority;
 mod multi_authority_control;
 
 #[cfg(test)]
-pub(crate) use multi_authority::{check_collection_graph, check_planned_survivors_roster};
+pub(crate) use multi_authority::{check_collection_graph, check_direct_leave_qualifier, check_planned_survivors_roster};
 mod multi_pair;
 mod multi_relay;
 mod private_transfer;

@@ -1,7 +1,7 @@
 //! Authenticated reports are collected once for one frozen roster.
 use sha2::{Digest, Sha256};
 
-use super::authority::MemberId;
+use super::authority::{AuthorityRoster, MemberId};
 use super::member_control::Roster;
 use super::pairs::PairIdentity;
 
@@ -181,6 +181,35 @@ impl Reports {
         self.context
     }
 
+    /// The first candidate can take over a Leave only if the collection
+    /// proved a mutual direct edge to every other survivor. Ineligible
+    /// candidates still need a route. Stay proves the former chair separately.
+    ///
+    /// Use the exact next Leave roster and the same eligibility mask as
+    /// manifest sealing at turn zero. If this returns None, cancel the
+    /// collection before sealing. This is a preflight on sampled evidence;
+    /// route and installation checks still apply to the transfer.
+    pub fn direct_leave_qualifier(&self, survivors: &AuthorityRoster, eligible: u8) -> Option<MemberId> {
+        let graph = self.leave_graph(survivors, eligible)?;
+        let candidate = graph.candidate(0)?;
+        let chair = self.roster.coordinator();
+        let members = self.roster.members();
+        members.iter().enumerate().all(|(index, &member)| {
+            member == chair || index == candidate || graph.rows[candidate] & (1 << index) != 0
+        }).then_some(members[candidate])
+    }
+
+    pub(super) fn leave_graph(&self, survivors: &AuthorityRoster, eligible: u8) -> Option<Reachability> {
+        let (room, generation) = survivors.scope();
+        let members = self.roster.members().iter().copied();
+        if room != self.context.room || generation != self.context.roster_generation.checked_add(1)?
+            || !survivors.members().eq(members.filter(|member| *member != self.roster.coordinator()))
+        {
+            return None;
+        }
+        self.graph(eligible)
+    }
+
     pub fn graph(&self, eligible: u8) -> Option<Reachability> {
         let mut rows = [0; MAX_MEMBERS];
         for (a, report) in self.reports.iter().enumerate() {
@@ -250,6 +279,59 @@ mod tests {
     use super::*;
     #[cfg(not(target_os = "switch"))]
     use crate::secure_ffi::check_collection_graph;
+
+    #[test]
+    fn leave_requires_every_survivor_and_preserves_turn_zero_order() {
+        use super::super::authority::Voter;
+        use super::super::planned_handover::Disposition;
+        const IDS: [MemberId; 8] = [[1; 16], [2; 16], [3; 16], [4; 16], [5; 16], [0; 16], [0; 16], [0; 16]];
+        let chair = IDS[2];
+        let roster = Roster::new(5, chair, IDS).unwrap();
+        let context = Collection { room: [6; 16], term: 8, roster_generation: 5, nonce: [7; 16] };
+        let voters: Vec<_> = roster.members().iter().map(|&member| {
+            Voter::new(context.room, member, &mut |buf: &mut [u8]| {
+                buf.fill(member[0]);
+                Ok(())
+            }).unwrap().identity()
+        }).collect();
+        let live = AuthorityRoster::new(context.room, 5, &voters).unwrap();
+        let survivors = Disposition::Leave.survivor_roster(&live, chair).unwrap();
+        let stay = Disposition::Stay.survivor_roster(&live, chair).unwrap();
+
+        // A-B-C-D path and then a ring. The first two labels are the lowest
+        // roster entries. The chair occupies a different index.
+        let path = [(0, 1), (1, 3), (3, 4)];
+        let ring = [path[0], path[1], path[2], (4, 0)];
+        for (edges, eligible, expected) in [
+            (&path[..], 0b1_1011, None),
+            (&ring[..], 0b1_1011, None),
+            (&[ring[0], ring[1], ring[2], ring[3], (0, 3)][..], 0b1_1011, Some(IDS[0])),
+            (&[ring[0], ring[1], ring[2], ring[3], (0, 3)][..], 0b1000, Some(IDS[3])),
+            (&[ring[0], ring[1], ring[2], ring[3], (0, 3)][..], 0b0010, None),
+        ] {
+            let mut reports = Reports::new(context, roster).unwrap();
+            for (index, &member) in roster.members().iter().enumerate().filter(|(_, member)| **member != chair) {
+                let evidence = edges.iter().enumerate().filter(|(_, edge)| edge.0 == index || edge.1 == index)
+                    .map(|(pair, &(a, b))| DirectEvidence::new(PairIdentity {
+                        room: context.room, pair: [1 + pair as u8; 16],
+                        coordinator_generation: context.term, roster_generation: roster.generation(),
+                        members: [IDS[a], IDS[b]],
+                    }, context.term, 2_000));
+                let report = context.report(&roster, member, 2_001, evidence).unwrap();
+                assert!(reports.insert(member, report));
+            }
+            assert_eq!(reports.direct_leave_qualifier(&survivors, eligible), expected);
+            if let Some(winner) = expected {
+                assert_eq!(roster.members()[reports.graph(eligible).unwrap().candidate(0).unwrap()], winner);
+            }
+            assert_eq!(reports.direct_leave_qualifier(&live, eligible), None);
+            assert_eq!(reports.direct_leave_qualifier(&stay, eligible), None);
+            let wrong = AuthorityRoster::new(context.room, 6, &[voters[0], voters[1], voters[3]]).unwrap();
+            assert_eq!(reports.direct_leave_qualifier(&wrong, eligible), None);
+            #[cfg(not(target_os = "switch"))]
+            crate::secure_ffi::check_direct_leave_qualifier(&reports, &survivors, eligible, expected);
+        }
+    }
 
     #[test]
     fn match_both_incarnations_and_ignore_stale_missing_and_replayed_edges() {

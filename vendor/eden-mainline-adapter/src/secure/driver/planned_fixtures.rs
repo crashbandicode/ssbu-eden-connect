@@ -80,6 +80,51 @@ fn unarmed_frozen_chair_retires_before_successor_without_an_extra_vote_hold() {
 }
 
 #[test]
+fn no_direct_qualifier_cancels_the_collection_and_preserves_live_seats() {
+    use crate::secure::{
+        authority_control::{Message, REACHABILITY_REPORT},
+        planned_handover::{Disposition, Manifest},
+        reachability::{Collection, REPORT_BYTES, Reports},
+    };
+    let mut room = PrivateRoom::new(super::super::TransferPolicy::Strict);
+    let [mut a, mut b, mut c] = room.admit_and_certify(0, 3);
+    let live = room.worker.current_certification().unwrap().clone();
+    let chair = room.voter.identity().member;
+    let (roster, _) = a.member.migration_binding().unwrap();
+    let (id, generation) = live.scope();
+    let term = a.member.grant().coordinator_generation;
+    let survivors = Disposition::Leave.survivor_roster(&live, chair).unwrap();
+    let collection = Collection { room: id, term, roster_generation: generation, nonce: [9; 16] };
+    let mut reports = Reports::new(collection, roster).unwrap();
+    for guest in [&mut a, &mut b, &mut c] {
+        let member = guest.voter.identity().member;
+        let report = collection.report(&roster, member, PrivateRoom::AFTER_LAST_ADMISSION, []).unwrap();
+        let mut payload = [0; REPORT_BYTES];
+        report.encode(&mut payload).unwrap();
+        let mut message = [0; 256];
+        let len = Message::encode(REACHABILITY_REPORT, &payload, &mut message).unwrap();
+        let mut sealed = [0; 256];
+        let len = guest.member.seal_authority_message(&message[..len], &mut sealed).unwrap();
+        assert!(guest.host.accept_reachability_report(&sealed[..len], &mut reports, &mut message));
+    }
+    let now = PrivateRoom::AFTER_LAST_ADMISSION + 1;
+    let before = room.worker.occupancy(now).unwrap();
+    let anchor = Manifest::freeze_anchor(collection.nonce);
+    assert!(room.worker.freeze_planned(anchor, now));
+    assert!(!room.worker.admission_dispatch_allowed(now));
+    let eligible = roster.members().iter().enumerate().fold(0, |mask, (index, &member)| {
+        mask | if member == chair { 0 } else { 1 << index }
+    });
+    assert_eq!(reports.direct_leave_qualifier(&survivors, eligible), None);
+    assert!(room.worker.cancel_planned(anchor));
+    assert!(room.worker.set_waiting_eligible(true, now));
+    assert!(room.worker.admission_dispatch_allowed(now));
+    assert_eq!(room.worker.occupancy(now).unwrap().members, before.members);
+    assert_eq!(room.worker.current_certification().unwrap().fingerprint(), live.fingerprint());
+    assert!(!room.worker.cancel_planned(anchor));
+}
+
+#[test]
 fn planned_retirement_faults_leave_at_most_one_admitting_coordinator() {
     for fault in [
         PlannedFault::WithdrawBeforeRetire,

@@ -5,10 +5,12 @@ use std::{ffi::c_void, ptr, slice};
 use super::{Endpoint, INVALID, NO_RESULT, OK, RandomFill, random};
 use super::multi_pair::RosterInfo;
 use crate::secure::{
+    authority::AuthorityRoster,
     member_control::{MemberControl, RELAY_CONSENT_BYTES, RELAY_GRANT_BYTES, RELAY_INTENT_BYTES},
+    reachability::Reports,
     pair_session::PairSession,
     relay::{self, AllocationPool, Consent, EndpointPath, FrameClass, MAX_FRAME, MAX_INNER,
-        RelayForwarder, RouteOption, Standby, FeedbackStats, RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES, ReleaseReceipt},
+        RelayForwarder, RouteOption, Standby, StandbyAssignment, FeedbackStats, RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES, ReleaseReceipt},
 };
 
 fn result(value: bool) -> u32 {
@@ -120,6 +122,23 @@ pub unsafe extern "C" fn eden_room_m3b_relay_allocate(
     };
     let Some(serial) = serial else { return NO_RESULT; };
     *out = RelayChoice { slot: u32::from(slot), serial };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_preflight_leave(
+    pool: *const AllocationPool, reports: *const Reports, survivors: *const AuthorityRoster,
+    eligible: u8, now: u64, out: *mut StandbyAssignment,
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write(StandbyAssignment::default()) };
+    let (Some(pool), Some(reports), Some(survivors)) = (
+        unsafe { pool.as_ref() }, unsafe { reports.as_ref() }, unsafe { survivors.as_ref() },
+    ) else { return INVALID; };
+    let Some(assignment) = pool.preflight_leave_standby(reports, survivors, eligible, now) else {
+        return NO_RESULT;
+    };
+    unsafe { out.write(assignment) };
     OK
 }
 

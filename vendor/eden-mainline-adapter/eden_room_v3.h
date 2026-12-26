@@ -833,6 +833,29 @@ uint32_t eden_room_m3b_collection_accept(eden_room_m3b_reports*, eden_room_m2_co
    The collection can be opened and read in ordinary room life. Replace it
    when its room, term or roster changes. A nonnull out is zeroed on failure. */
 uint32_t eden_room_m3b_collection_graph(const eden_room_m3b_reports*, uint8_t eligible, uint8_t out[8]);
+/* Turn-zero Leave preflight on the authenticated collection. Pass the exact
+   next Leave roster and the eligibility mask used for manifest sealing.
+   All survivors need a proved edge to the candidate, including ineligible
+   voters. On NO_RESULT cancel by collection nonce before sealing. A valid
+   output is zeroed on failure. Stay has a separate former-chair proof. */
+uint32_t eden_room_m3b_direct_leave_qualifier(const eden_room_m3b_reports*,
+    const eden_room_m3_roster* survivors, uint8_t eligible, uint8_t candidate[16]);
+/* Read-only preflight for the exact Leave roster. A successful result with
+   zero legs is fully direct. For each returned leg, submit its intermediary
+   as the sole route option to eden_room_m3b_relay_allocate_reported.
+   The signed standby grants and authenticated live proofs are still required before Retire.
+   On any failure the result is zeroed. */
+#define EDEN_ROOM_M3B_STANDBY_ASSIGNMENT_MAX 3
+typedef struct eden_room_m3b_standby_leg {
+    uint8_t follower[16], intermediary[16];
+} eden_room_m3b_standby_leg;
+typedef struct eden_room_m3b_standby_assignment {
+    uint8_t candidate[16], count;
+    eden_room_m3b_standby_leg legs[EDEN_ROOM_M3B_STANDBY_ASSIGNMENT_MAX];
+} eden_room_m3b_standby_assignment;
+uint32_t eden_room_m3b_relay_preflight_leave(const eden_room_m3b_relay_pool*,
+    const eden_room_m3b_reports*, const eden_room_m3_roster* survivors,
+    uint8_t eligible, uint64_t now_ms, eden_room_m3b_standby_assignment* out);
 void eden_room_m3b_collection_stop(eden_room_m3b_reports*);
 /* New attempts are strict unless the private-at-creation policy is set and
    a certified majority is unavailable. Freeze returns the collection nonce.

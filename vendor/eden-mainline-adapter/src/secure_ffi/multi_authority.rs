@@ -1327,6 +1327,20 @@ pub unsafe extern "C" fn eden_room_m3b_collection_graph(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_direct_leave_qualifier(
+    reports: *const Reports, survivors: *const AuthorityRoster, eligible: u8, out: *mut [u8; 16],
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write([0; 16]) };
+    let (Some(reports), Some(survivors)) = (unsafe { (reports.as_ref(), survivors.as_ref()) }) else {
+        return INVALID;
+    };
+    let Some(candidate) = reports.direct_leave_qualifier(survivors, eligible) else { return NO_RESULT; };
+    unsafe { out.write(candidate) };
+    OK
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_collection_stop(reports: *mut Reports) {
     if !reports.is_null() {
         drop(unsafe { Box::from_raw(reports) });
@@ -1457,6 +1471,20 @@ pub(crate) fn check_collection_graph(reports: &Reports, eligible: u8, expected: 
     let rc = unsafe { eden_room_m3b_collection_graph(reports, eligible, out.as_mut_ptr()) };
     assert_eq!(rc, if expected.is_some() { OK } else { NO_RESULT });
     assert_eq!(unsafe { out.assume_init() }, expected.unwrap_or([0; 8]));
+}
+
+#[cfg(test)]
+pub(crate) fn check_direct_leave_qualifier(
+    reports: &Reports, survivors: &AuthorityRoster, eligible: u8, expected: Option<[u8; 16]>,
+) {
+    let mut out = std::mem::MaybeUninit::uninit();
+    let rc = unsafe { eden_room_m3b_direct_leave_qualifier(reports, survivors, eligible, out.as_mut_ptr()) };
+    assert_eq!(rc, if expected.is_some() { OK } else { NO_RESULT });
+    assert_eq!(unsafe { out.assume_init() }, expected.unwrap_or([0; 16]));
+
+    let mut out = [0xff; 16];
+    assert_eq!(unsafe { eden_room_m3b_direct_leave_qualifier(ptr::null(), survivors, eligible, &mut out) }, INVALID);
+    assert_eq!(out, [0; 16]);
 }
 
 #[cfg(test)]

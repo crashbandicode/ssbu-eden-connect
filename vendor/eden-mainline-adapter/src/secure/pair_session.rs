@@ -1479,7 +1479,7 @@ mod tests {
             .open(Transport::Direct(a_actual), &changed[..len], &mut plain)
             .is_none());
         assert_eq!(
-            b.open(Transport::Direct(a_actual), &sealed[..len], &mut plain),
+            b.open_at(Transport::Direct(a_actual), &sealed[..len], &mut plain, 6),
             Some(PairPacket::Data(9))
         );
         assert_eq!(&plain[..9], b"one frame");
@@ -1491,8 +1491,9 @@ mod tests {
         let mut invalid_ack = ack;
         invalid_ack[HEADER] ^= 1;
         assert!(a.open(Transport::Direct(b_actual), &invalid_ack[..ack_size], &mut plain).is_none());
-        assert_eq!(a.open(Transport::Direct(b_actual), &ack[..ack_size], &mut plain),
+        assert_eq!(a.open_at(Transport::Direct(b_actual), &ack[..ack_size], &mut plain, 7),
             Some(PairPacket::DeliveryAcknowledged(1)));
+        assert!(a.direct_evidence().is_some() && b.direct_evidence().is_some());
         assert!(!a.awaiting_delivery());
 
         assert!(a.fallback(&mut []).is_none());
@@ -1506,6 +1507,7 @@ mod tests {
             b.open(Transport::Hub, &switch[..fallback], &mut plain),
             Some(PairPacket::Fallback)
         );
+        assert!(a.direct_evidence().is_none() && b.direct_evidence().is_none());
         assert!(b.open(Transport::Hub, &sealed[..len], &mut plain).is_none());
         assert!(a.send_blocked());
         let (seq, lost) = a.next_relay().unwrap();

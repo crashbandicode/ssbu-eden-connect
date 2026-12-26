@@ -244,22 +244,31 @@ impl AllocationPool {
         let members = self.roster.members();
         let left = members.binary_search(&endpoints[0]).ok()?;
         let right = members.binary_search(&endpoints[1]).ok()?;
-        candidates.iter().filter(|route| {
-            !endpoints.contains(&route.relay) && self.consent.allows(&self.roster, route.relay)
-        }).min_by_key(|route| {
-            // A steady, independently live route keeps its last report. The
-            // consent revision fences cached rows and withdrawn legs go to zero.
-            let report = self.feedback.as_ref().and_then(|state| {
-                let index = members.binary_search(&route.relay).ok()?;
-                let (received, row) = state.sources[index].report?;
-                (now >= received && row.revision == self.consent.revision
-                    && row.spare != 0 && row.rtt[left] != 0 && row.rtt[right] != 0).then_some(row)
-            });
-            match report {
-                Some(row) => (0, u32::from(row.rtt[left]) + u32::from(row.rtt[right]), Reverse(row.spare), route.relay),
-                None => (1, 0, Reverse(0), route.relay),
-            }
-        }).map(|route| route.relay)
+        candidates.iter().filter_map(|route| {
+            let relay = members.binary_search(&route.relay).ok()?;
+            (!endpoints.contains(&route.relay) && self.consent.allows(&self.roster, route.relay))
+                .then(|| (self.reported_rank([left, right], relay, now), route.relay))
+        }).min_by_key(|(rank, _)| *rank).map(|(_, relay)| relay)
+    }
+
+    pub(super) fn reported_rank(
+        &self, [left, right]: [usize; 2], relay: usize, now: u64,
+    ) -> (u8, u32, Reverse<u16>, MemberId) {
+        let member = self.roster.members()[relay];
+        let report = self.feedback.as_ref().and_then(|state| {
+            let source = &state.sources[relay];
+            let (received, row) = source.report?;
+            let row = source.pending_report
+                .filter(|_| now >= received.saturating_add(MIN_INTERVAL_MS))
+                .unwrap_or(row);
+            // This read uses the same effective row allocation would promote.
+            (now >= received && row.revision == self.consent.revision
+                && row.spare != 0 && row.rtt[left] != 0 && row.rtt[right] != 0).then_some(row)
+        });
+        match report {
+            Some(row) => (0, u32::from(row.rtt[left]) + u32::from(row.rtt[right]), Reverse(row.spare), member),
+            None => (1, 0, Reverse(0), member),
+        }
     }
 
     /// Retire the exact grant from this pool and allow a notice to each admitted
@@ -624,6 +633,132 @@ mod tests {
             roster_generation: pool.roster.generation(), members: ENDPOINTS,
         };
         EndpointPath::start(carrier, identity, &[4; 32], 0, &mut entropy).unwrap()
+    }
+
+
+    #[test]
+    fn older_pair_proves_only_its_current_standby_attempt_after_a_join() {
+        use crate::secure::{
+            member_control::{RELAY_GRANT_BYTES, RosterAddresses},
+            pair_session::{PairPacket, PairSession},
+            pairs::Transport,
+            relay::{FrameClass, MAX_FRAME, Standby},
+        };
+        use std::net::{Ipv4Addr, SocketAddrV4};
+
+        let (prior, mut controls, active) = fixture(6);
+        let original = prior.roster.generation();
+        let [candidate, follower, intermediary, other] = controls.as_mut_slice() else { panic!("fixture seats") };
+        let live = Arc::new(());
+        let make_pair = |members: [MemberId; 2], incarnation: u8, generation| {
+            let id = PairIdentity { room: ROOM, pair: [incarnation; 16], coordinator_generation: 1,
+                roster_generation: generation, members };
+            members.map(|member| PairSession::new(id, member, &[incarnation; 32], member,
+                1_000, 1_000, Arc::downgrade(&live)).unwrap())
+        };
+        let [mut sender, mut receiver] = make_pair(ENDPOINTS, 7, original);
+        let [mut sender_leg, mut relay_sender] = make_pair([A, C], 8, original);
+        let [mut receiver_leg, mut relay_receiver] = make_pair([B, C], 9, original);
+        let [from, to, via] = [1, 2, 3].map(|label| SocketAddrV4::new(Ipv4Addr::LOCALHOST, label));
+        let prove_direct = |left: &mut PairSession, right: &mut PairSession, left_addr, right_addr| {
+            let probe = left.probe(1).unwrap();
+            let answer = right.receive_probe(left_addr, &probe, 2).unwrap().reply.unwrap();
+            let confirm = left.receive_probe(right_addr, &answer, 3).unwrap().reply.unwrap();
+            let done = right.receive_probe(left_addr, &confirm, 4).unwrap().reply.unwrap();
+            left.receive_probe(right_addr, &done, 5).unwrap();
+            let cutover = |left: &mut PairSession, right: &mut PairSession| {
+                let mut wire = [0; 128];
+                let mut plain = [0; 64];
+                let n = left.offer_direct(&mut wire).unwrap();
+                let Some(PairPacket::AcceptedOffer(offer)) =
+                    right.open(Transport::Hub, &wire[..n], &mut plain) else { panic!("cutover offer") };
+                let n = right.acknowledge_direct(offer, &mut wire).unwrap();
+                assert_eq!(left.open(Transport::Hub, &wire[..n], &mut plain), Some(PairPacket::DirectActive));
+            };
+            cutover(left, right);
+            cutover(right, left);
+        };
+        prove_direct(&mut sender_leg, &mut relay_sender, from, via);
+        prove_direct(&mut receiver_leg, &mut relay_receiver, to, via);
+
+        const JOINED: MemberId = [6; 16];
+        let generation = original + 1;
+        active.lock().unwrap().add(seat(JOINED), JOINED, generation);
+        let roster = Roster::new(generation, CHAIR, [CHAIR, A, B, C, D, JOINED, [0; 16], [0; 16]]).unwrap();
+        for control in [&mut *candidate, &mut *follower, &mut *intermediary, &mut *other] {
+            synchronize(&mut control.hub, &mut control.guest, roster);
+        }
+        let mut pool = AllocationPool::new(roster, ROOM, 1, 6).unwrap();
+        permit(&mut pool, intermediary, true);
+        let sender_consent = consent(&pool, candidate);
+        let receiver_consent = consent(&pool, follower);
+        let forward_consent = consent(&pool, intermediary);
+
+        let standby = Standby { room: ROOM, term: 2, roster: generation, transfer: [13; 32], successor: A,
+            snapshot: Arc::downgrade(&live), survivors: [Some(A), Some(B), Some(C), Some(D), Some(JOINED), None, None, None],
+            staying: None };
+        let wrong_attempt = Standby { room: ROOM, term: 2, roster: generation, transfer: [14; 32], successor: A,
+            snapshot: Arc::downgrade(&live), survivors: standby.survivors, staying: None };
+        let slot = pool.allocate_standby(ENDPOINTS, &routes()[..1], &standby, &mut entropy).unwrap();
+        let mut grant = [0; RELAY_GRANT_BYTES];
+        pool.seal_standby(slot, &mut candidate.hub, &mut grant).unwrap();
+        assert!(sender.open_standby_relay(&mut candidate.guest, sender_consent, &grant, &wrong_attempt, 10, &mut entropy).is_none());
+        let mut sender_path = sender.open_standby_relay(&mut candidate.guest, sender_consent, &grant, &standby, 10, &mut entropy).unwrap();
+        assert!(sender.open_standby_relay(&mut candidate.guest, sender_consent, &grant, &standby, 10, &mut entropy).is_none());
+        pool.seal_standby(slot, &mut follower.hub, &mut grant).unwrap();
+        let [_, mut future] = make_pair(ENDPOINTS, 7, generation + 1);
+        assert!(future.open_standby_relay(&mut follower.guest, receiver_consent, &grant, &standby, 10, &mut entropy).is_none());
+        let mut receiver_path = receiver.open_standby_relay(&mut follower.guest, receiver_consent, &grant, &standby, 10, &mut entropy).unwrap();
+        pool.seal_standby(slot, &mut intermediary.hub, &mut grant).unwrap();
+        let mut forwarder = RelayForwarder::new(C);
+        forwarder.set_consent(true);
+        forwarder.install_standby(&mut intermediary.guest, forward_consent, &grant, &standby).unwrap();
+
+        let mut out = [0; MAX_FRAME];
+        let mut relayed = [0; MAX_FRAME];
+        let mut scratch = [0; MAX_FRAME];
+        let (_, mut size) = sender_path.prove((&roster, sender_consent), sender_leg.relay_leg().unwrap(), 11, &mut out).unwrap();
+        let mut physical_sends = 0;
+        for flight in 0..4 {
+            let (source, destination, path, consent, leg) = if flight % 2 == 0 {
+                (from, to, &mut receiver_path, receiver_consent, receiver_leg.relay_leg().unwrap())
+            } else {
+                (to, from, &mut sender_path, sender_consent, sender_leg.relay_leg().unwrap())
+            };
+            let legs = [relay_sender.relay_leg().unwrap(), relay_receiver.relay_leg().unwrap()];
+            assert!(forwarder.receive((&roster, forward_consent), legs, source, &out[..size], true));
+            physical_sends += 1;
+            let n = forwarder.dispatch((&roster, forward_consent), legs, 11, &mut scratch, true, |endpoint, bytes| {
+                assert_eq!(endpoint, destination);
+                relayed[..bytes.len()].copy_from_slice(bytes);
+                physical_sends += 1;
+                true
+            }).unwrap();
+            let reply = path.open_proof((&roster, consent), leg, (via, &relayed[..n]), 11, &mut out).unwrap();
+            if flight < 3 { size = reply.unwrap(); } else { assert!(reply.is_none()); }
+        }
+        assert_eq!(physical_sends, 8);
+        assert_eq!(sender.identity().roster_generation, original);
+        assert!(sender.standby_relay_route(&sender_path, (&roster, sender_consent), sender_leg.relay_leg().unwrap(), 12).is_some());
+        assert!(receiver.standby_relay_route(&receiver_path, (&roster, receiver_consent), receiver_leg.relay_leg().unwrap(), 12).is_some());
+        assert!(sender_path.wrap_frame(&sender, (&roster, sender_consent), sender_leg.relay_leg().unwrap(),
+            FrameClass::Data, b"EDMT\x02\x01", &mut out).is_none());
+
+        // A replacement can hold the same virtual and physical coordinates.
+        // The old control and this path are still scoped to B's incarnation.
+        const REPLACEMENT: MemberId = [7; 16];
+        let replaced = Roster::new(generation + 1, CHAIR, [CHAIR, A, C, D, JOINED, REPLACEMENT, [0; 16], [0; 16]]).unwrap();
+        let shared = Ipv4Addr::new(10, 0, 0, 8);
+        let mut old_ips = [Ipv4Addr::UNSPECIFIED; 8];
+        let mut next_ips = old_ips;
+        old_ips[2] = shared;
+        next_ips[5] = shared;
+        let old_addresses = RosterAddresses { generation, addresses: old_ips };
+        let next_addresses = RosterAddresses { generation: generation + 1, addresses: next_ips };
+        assert_eq!(old_addresses.addresses[2], next_addresses.addresses[5]);
+        assert!(sender.standby_relay_route(&sender_path, (&replaced, sender_consent), sender_leg.relay_leg().unwrap(), 12).is_none());
+        assert!(sender_leg.fallback(&mut scratch).is_some());
+        assert!(sender_leg.relay_leg().is_none());
     }
 
     #[test]
