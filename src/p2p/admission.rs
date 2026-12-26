@@ -63,6 +63,10 @@ pub fn on_screen<C: AdmissionClock>(drawn: u64, now: u64) -> bool {
     drawn != 0 && now >= drawn && now - drawn <= C::LINGER
 }
 
+/// Whether a code screen of the game's scene `S` is on screen now: its last stamp, then its
+/// clock, read in that order.
+pub fn code_screen_up<S: AdmissionScene>() -> bool { on_screen::<S>(S::code_screen(), S::now()) }
+
 /// Observations are stored in units of 2,048 ticks (about 107 µs on a 19.2 MHz clock) in 44
 /// bits, beside 20 bits of the visit they belong to.
 const UNIT: u32 = 11;
@@ -168,6 +172,17 @@ mod tests {
     type Observation = super::Observation<Ticks>;
     type Permit = super::Permit<Ticks>;
     fn on_screen(drawn: u64, now: u64) -> bool { super::on_screen::<Ticks>(drawn, now) }
+
+    // The scene as a game integration gives it to the room worker: its frame's stamps.
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static NOW: AtomicU64 = AtomicU64::new(0);
+    static DRAWN: AtomicU64 = AtomicU64::new(0);
+    static SCENE: Observation = Observation::new();
+    impl AdmissionScene for Ticks {
+        fn now() -> u64 { NOW.load(Relaxed) }
+        fn observation() -> u64 { SCENE.read() }
+        fn code_screen() -> u64 { DRAWN.load(Relaxed) }
+    }
 
     #[test]
     fn a_revoked_permit_does_not_end_the_scene_but_a_gap_or_unsafe_frame_does() {
@@ -324,5 +339,16 @@ mod tests {
         // Back in the waiting room the next frame stamps again.
         let back = last + 8 * 60 * SECOND;
         assert!(on_screen(back, back + SECOND / 30));
+        // The same, read through the scene the room worker asks; its permit as well.
+        DRAWN.store(last, Relaxed);
+        SCENE.seen(VISIT, last);
+        NOW.store(last + 3 * SECOND, Relaxed);
+        assert!(!code_screen_up::<Ticks>());
+        assert!(!Permit::default().sample(Ticks::observation(), VISIT, Ticks::now()));
+        DRAWN.store(back, Relaxed);
+        SCENE.seen(VISIT, back);
+        NOW.store(back + SECOND / 30, Relaxed);
+        assert!(code_screen_up::<Ticks>());
+        assert!(Permit::default().sample(Ticks::observation(), VISIT, Ticks::now()));
     }
 }
