@@ -1,6 +1,6 @@
 # Smash Switch Connect
 
-**v0.2.6.** New: Eden rooms by code. One player creates a room and reads out an eight-character code, the other types it; no address, port or forwarding. We tested the plugin on Switch and in Eden on Linux and Android. We also tested room connections between Linux and Windows; see [Topologies covered](#topologies-covered). Choose where Smash Ultimate goes online: press **L3** with **Online** highlighted (GameCube controller: hold **X + Y**) to switch between Nintendo and OpenSmash Online. Each private service keeps its own save and rating; your Nintendo save is not written. Local Wireless still hosts and joins Eden and OpenSmash v0.5.9 rooms. The Online tile, Quickplay and Battle Arenas clips are from a Nintendo Switch on OpenSmash Online; the other captures are from Eden. [Hardware and Eden results](VALIDATION.md).
+**v0.2.7.** A maintenance release: it fixes a memory error that could cause rare random crashes ([changelog](CHANGELOG.md)). Features are as in v0.2.6, which added Eden rooms by code. One player creates a room and reads out an eight-character code, the other types it; no address, port or forwarding. We tested the plugin on Switch and in Eden on Linux and Android. We also tested room connections between Linux and Windows; see [Topologies covered](#topologies-covered). Choose where Smash Ultimate goes online: press **L3** with **Online** highlighted (GameCube controller: hold **X + Y**) to switch between Nintendo and OpenSmash Online. Each private service keeps its own save and rating; your Nintendo save is not written. Local Wireless still hosts and joins Eden and OpenSmash v0.5.9 rooms. The Online tile, Quickplay and Battle Arenas clips are from a Nintendo Switch on OpenSmash Online; the other captures are from Eden. [Hardware and Eden results](VALIDATION.md).
 
 | Online tile | Switch capture |
 | --- | --- |
@@ -50,7 +50,7 @@ For an **Eden-compatible room** on OpenSmash for Windows, open **Settings → Ad
 
 Both routes use Smash’s normal request and approval. When both fighters are ready, the host presses **L+R**. Use the game’s room exit to leave. Ordinary Local Wireless and Nintendo online play keep their native connections.
 
-**Unsupported in v0.2.6**
+**Unsupported in v0.2.7**
 
 - Battle Arenas on the private services: joining through the arena list is validated on the mock and on official OpenSmash, with a match to Results. Joining by Arena ID is not validated.
 - Idle seats: the game disconnects a seat that sends no input for inactivity. CPU Pilot v0.2.8 can drive a PC (OpenSmash) seat as well as the Switch.
