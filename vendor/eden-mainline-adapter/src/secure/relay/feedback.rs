@@ -130,17 +130,26 @@ pub struct ReleaseReceipt {
     term: u64,
     roster: u64,
     participants: [MemberId; 3],
-    requester: MemberId,
     notified: u8,
 }
 
 impl ReleaseReceipt {
+    fn new(pool: &AllocationPool, scope: Scope, requester: Option<MemberId>) -> Self {
+        let participants = [scope.endpoints[0], scope.endpoints[1], scope.relay];
+        let notified = requester.and_then(|member| participants.iter().position(|id| *id == member))
+            .map_or(0, |index| 1 << index);
+        Self {
+            key: ReleaseKey::from_scope(scope), room: pool.room, term: pool.term, roster: pool.roster.generation(),
+            participants, notified,
+        }
+    }
+
     /// Seal once per affected control and keep the same bytes until queued.
     pub fn seal_notice(&mut self, control: &mut MemberControl, out: &mut [u8]) -> Option<usize> {
         let channel = control.relay_feedback_scope(MemberSide::Coordinator)?;
         let bit = 1 << self.participants.iter().position(|member| *member == channel.member)?;
         if (channel.room, channel.term, channel.roster.generation()) != (self.room, self.term, self.roster)
-            || channel.member == self.requester || self.notified & bit != 0
+            || self.notified & bit != 0
         {
             return None;
         }
@@ -253,6 +262,19 @@ impl AllocationPool {
         }).map(|route| route.relay)
     }
 
+    /// Retire the exact grant from this pool and allow a notice to each admitted
+    /// participant. Pass the issuing pool's scope and its allocation serial.
+    /// Queue the notices in control order before issuing a replacement grant.
+    pub fn release_with_notice(
+        &mut self, room: [u8; 16], term: u64, roster_generation: u64, serial: u64,
+    ) -> Option<ReleaseReceipt> {
+        if (room, term, roster_generation) != (self.room, self.term, self.roster.generation()) {
+            return None;
+        }
+        let scope = self.take_allocation(|scope| scope.serial == serial)?;
+        Some(ReleaseReceipt::new(self, scope, None))
+    }
+
     pub fn accept_release(&mut self, control: &mut MemberControl, frame: &[u8], now: u64) -> Option<ReleaseReceipt> {
         let receipt = self.take_release(control, frame, now);
         if receipt.is_none() {
@@ -278,16 +300,10 @@ impl AllocationPool {
             return None;
         }
         window.spend(now);
-        let slot = self.allocations.iter_mut().chain(&mut self.standby).find(|item| {
-            item.as_ref().is_some_and(|allocation| {
-                key.matches(allocation.scope) && (allocation.scope.relay == member || allocation.scope.endpoints.contains(&member))
-            })
+        let scope = self.take_allocation(|scope| {
+            key.matches(*scope) && (scope.relay == member || scope.endpoints.contains(&member))
         })?;
-        let scope = slot.take()?.scope;
-        Some(ReleaseReceipt {
-            key, room: self.room, term: self.term, roster: self.roster.generation(),
-            participants: [scope.endpoints[0], scope.endpoints[1], scope.relay], requester: member, notified: 0,
-        })
+        Some(ReleaseReceipt::new(self, scope, Some(member)))
     }
 }
 
@@ -847,6 +863,52 @@ mod tests {
     }
 
     #[test]
+    fn coordinator_release_notifies_all_participants_and_spares_replacements() {
+        let (mut pool, mut peers, _active) = fixture(6);
+        let [a, b, c, other] = peers.as_mut_slice() else { panic!("wrong fixture capacity") };
+        permit(&mut pool, c, true);
+        permit(&mut pool, other, true);
+        let (slot, scope, mut relay) = grant(&mut pool, c);
+        let paths = [endpoint(&pool, scope, A), endpoint(&pool, scope, B)];
+        let sibling_slot = pool.allocate_reported([A, C], &routes()[1..], None, 0, &mut entropy).unwrap();
+        let sibling = pool.allocation_serial(sibling_slot).unwrap();
+
+        assert!(pool.release_with_notice([9; 16], 1, 4, scope.serial).is_none());
+        assert!(pool.release_with_notice(ROOM, 2, 4, scope.serial).is_none());
+        assert!(pool.release_with_notice(ROOM, 1, 3, scope.serial).is_none());
+        assert_eq!(pool.allocation_serial(slot), Some(scope.serial));
+
+        let mut receipt = pool.release_with_notice(ROOM, 1, 4, scope.serial).unwrap();
+        assert!(pool.allocation_serial(slot).is_none());
+        assert!(pool.release_with_notice(ROOM, 1, 4, scope.serial).is_none());
+        let (reused_slot, replacement, _) = grant(&mut pool, c);
+        assert_eq!(reused_slot, slot);
+        assert_ne!(scope.serial, replacement.serial);
+        let next = endpoint(&pool, replacement, A);
+        assert!(pool.release_with_notice(ROOM, 1, 4, scope.serial).is_none());
+        assert_eq!(pool.allocation_serial(slot), Some(replacement.serial));
+        assert_eq!(pool.allocation_serial(sibling_slot), Some(sibling));
+
+        let mut wire = [0; RELAY_RELEASE_BYTES];
+        assert!(receipt.seal_notice(&mut other.hub, &mut wire).is_none());
+        assert!(receipt.seal_notice(&mut a.hub, &mut wire[..RELAY_RELEASE_BYTES - 1]).is_none());
+        for (peer, path) in [a, b].into_iter().zip(paths) {
+            assert_eq!(receipt.seal_notice(&mut peer.hub, &mut wire), Some(RELAY_RELEASE_BYTES));
+            assert_eq!(&wire[..6], b"EDMI\x01\x10");
+            let key = peer.guest.open_relay_release_notice(&wire).unwrap();
+            assert!(path.matches_release(key));
+            assert!(!next.matches_release(key));
+            assert!(peer.guest.open_relay_release_notice(&wire).is_none());
+            assert!(receipt.seal_notice(&mut peer.hub, &mut wire).is_none());
+        }
+        assert_eq!(receipt.seal_notice(&mut c.hub, &mut wire), Some(RELAY_RELEASE_BYTES));
+        let key = c.guest.open_relay_release_notice(&wire).unwrap();
+        assert!(relay.apply_release(key));
+        assert!(relay.forwarding_members(false).is_none());
+        assert!(receipt.seal_notice(&mut c.hub, &mut wire).is_none());
+    }
+
+    #[test]
     fn release_cannot_free_a_replacement_in_a_new_roster() {
         let (mut old, mut peers, active) = fixture(6);
         permit(&mut old, &mut peers[2], true);
@@ -863,7 +925,10 @@ mod tests {
         permit(&mut pool, &mut peers[2], true);
         let (slot, current, _) = grant(&mut pool, &mut peers[2]);
         assert_eq!(scope.serial, current.serial);
+        assert!(pool.release_with_notice(ROOM, 1, 4, scope.serial).is_none());
         assert!(pool.accept_release(&mut peers[0].hub, &wire, 0).is_none());
+        let mut receipt = old.release_with_notice(ROOM, 1, 4, scope.serial).unwrap();
+        assert!(receipt.seal_notice(&mut peers[0].hub, &mut wire).is_none());
         assert_eq!(pool.allocation_serial(slot), Some(current.serial));
         assert_eq!(pool.feedback_stats().release_unapplied, 1);
     }

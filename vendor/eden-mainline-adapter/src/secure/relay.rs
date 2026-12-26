@@ -777,12 +777,19 @@ impl AllocationPool {
         Some(self.standby.get(usize::from(slot))?.as_ref()?.scope.serial)
     }
 
+    /// Drop an allocation locally. Use release_with_notice for grants
+    /// already distributed to admitted members.
     pub fn release(&mut self, serial: u64) -> bool {
-        let Some(slot) = self.allocations.iter_mut().chain(&mut self.standby).find(|item| {
-            item.as_ref().is_some_and(|item| item.scope.serial == serial)
-        }) else { return false };
-        *slot = None;
-        true
+        self.take_allocation(|scope| scope.serial == serial).is_some()
+    }
+
+    fn take_allocation(&mut self, matches: impl Fn(&Scope) -> bool) -> Option<Scope> {
+        self.allocations.iter_mut().chain(&mut self.standby).find_map(|item| {
+            if !item.as_ref().is_some_and(|item| matches(&item.scope)) {
+                return None;
+            }
+            item.take().map(|item| item.scope)
+        })
     }
 
     pub fn seal_grant(&self, slot: u8, control: &mut MemberControl, out: &mut [u8]) -> Option<usize> {

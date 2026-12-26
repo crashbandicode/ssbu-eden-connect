@@ -668,6 +668,13 @@ uint32_t eden_room_m3b_relay_forwarder_release_seal(const eden_room_m3b_relay_fo
    grant participants. Free the receipt after sealing their notices. */
 uint32_t eden_room_m3b_relay_release_accept(eden_room_m3b_relay_pool*, eden_room_m2_control*,
     const uint8_t release[EDEN_ROOM_M3B_RELAY_RELEASE], uint64_t now, eden_room_m3b_relay_release_receipt** out);
+/* Use the issuing pool's room, term and roster generation with its serial.
+   On success, seal one notice for each admitted grant participant and queue
+   the notices in control order before a replacement grant. Free the receipt
+   with eden_room_m3b_relay_release_receipt_stop. A stale or repeated release
+   returns NO_RESULT. A nonnull output slot is cleared on failure. */
+uint32_t eden_room_m3b_relay_release_with_notice(eden_room_m3b_relay_pool*, const uint8_t room[16],
+    uint64_t term, uint64_t roster_generation, uint64_t serial, eden_room_m3b_relay_release_receipt** out);
 uint32_t eden_room_m3b_relay_release_notice_seal(eden_room_m3b_relay_release_receipt*, eden_room_m2_control*,
     uint8_t out[EDEN_ROOM_M3B_RELAY_RELEASE]);
 /* Pass up to six live endpoint paths (current and standby) and an optional

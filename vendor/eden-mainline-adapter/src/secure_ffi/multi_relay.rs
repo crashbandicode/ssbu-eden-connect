@@ -211,6 +211,23 @@ pub unsafe extern "C" fn eden_room_m3b_relay_release_accept(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_release_with_notice(
+    pool: *mut AllocationPool, room: *const [u8; 16], term: u64, roster_generation: u64,
+    serial: u64, out: *mut *mut ReleaseReceipt,
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write(ptr::null_mut()) };
+    let (Some(pool), Some(room)) = (unsafe { pool.as_mut() }, unsafe { room.as_ref() }) else {
+        return INVALID;
+    };
+    let Some(receipt) = pool.release_with_notice(*room, term, roster_generation, serial) else {
+        return NO_RESULT;
+    };
+    unsafe { out.write(Box::into_raw(Box::new(receipt))) };
+    OK
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_relay_release_notice_seal(
     receipt: *mut ReleaseReceipt, control: *mut MemberControl, out: *mut [u8; RELAY_RELEASE_BYTES],
 ) -> u32 {
