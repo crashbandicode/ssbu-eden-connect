@@ -6,7 +6,8 @@
 //! vendored core (`secure::relay::RelayForwarder`) does every check: the grant, the room
 //! roster and consent, both legs live and proved, the sender is the endpoint it names, hop 1
 //! only (an envelope the core already forwarded is never taken again), the replay window, the
-//! queue (7, at most 4 per direction, one control entry kept free in each) and the byte window
+//! queue (7 total, at most 4 per direction, at most 3 data per direction; six data
+//! leave one shared control/proof place) and the byte window
 //! (16 KiB per 17 x 63 ms). The relay opens only the outer hop: the inner frame stays sealed
 //! end to end under the pair's keys, which the relay never holds, and goes out unchanged.
 //!

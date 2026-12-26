@@ -284,6 +284,44 @@ fn a_full_transit_inbox_yields_to_the_relays_own_input() {
 }
 
 #[test]
+fn saturated_directions_share_the_last_control_slot_and_retry_in_order() {
+    let mut relayed = Relayed::new();
+    let before = relayed.dropped();
+    for n in 0..3 {
+        for (side, from) in ENDS.into_iter().enumerate() {
+            let wire = relayed.wrap(side, FrameClass::Data, &inner(64, n));
+            relayed.offer(from, &wire);
+        }
+    }
+    let control = b"EDMI sealed member control";
+    let first = relayed.wrap(0, FrameClass::Control, control);
+    let second = relayed.wrap(1, FrameClass::Control, control);
+    relayed.offer(ENDS[0], &first);
+    assert_eq!(relayed.dropped(), before);
+    relayed.offer(ENDS[1], &second);
+    assert_eq!(relayed.dropped(), before + 1);
+    // A busy socket cannot discard the head. The next turn serves control first.
+    let now = relayed.room.now;
+    let mut refused = 0;
+    relayed.room.members[RELAY].pairs.forward_transit(now, &mut |_, _| {
+        refused += 1;
+        false
+    });
+    assert_eq!(refused, 1);
+    let sent = relayed.turn();
+    assert_eq!(sent.len(), PER_PASS);
+    assert_eq!(relayed.open(1, &sent[0].1), Some((FrameClass::Control, control.to_vec())));
+    assert_eq!(relayed.open(1, &sent[1].1), Some((FrameClass::Data, inner(64, 0))));
+    // A full queue did not commit the rejected envelope's replay sequence.
+    relayed.offer(ENDS[1], &second);
+    let sent = relayed.turn();
+    assert_eq!(sent.len(), PER_PASS);
+    assert_eq!(relayed.open(0, &sent[0].1), Some((FrameClass::Control, control.to_vec())));
+    assert_eq!(relayed.open(0, &sent[1].1), Some((FrameClass::Data, inner(64, 0))));
+    assert_eq!(relayed.dropped(), before + 1);
+}
+
+#[test]
 fn setting_off_stops_forwarding_at_once_even_with_envelopes_queued() {
     let mut relayed = Relayed::new();
     let wire = relayed.wrap(0, FrameClass::Data, &inner(64, 7));
