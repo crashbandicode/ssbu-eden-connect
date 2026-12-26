@@ -6754,6 +6754,7 @@ mod tests {
         let succession = pairs.succession.as_deref().unwrap();
         let plan = succession.plan.as_deref().unwrap();
         assert!(succession.retired && succession.retirement.is_some());
+        let manifest = plan.manifest;
         // Each member that follows over its direct link's proved route (3b: its drained leg).
         let routes: Vec<_> = pairs.links.iter_mut().filter_map(|link| link.session.successor_route()).collect();
         assert_eq!(routes.len(), 2);
@@ -6764,15 +6765,16 @@ mod tests {
         let (note, chair): (Box<[u8]>, _) = (note[..n].into(), pairs.elector.take());
         let mut seed = room.seed;
         let mut crypto = |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) };
-        let restored = SecureRendezvous::new_successor(Rendezvous::new(Quiet, &[]).unwrap(), successor, None, (now, 0), &mut crypto).unwrap();
+        let mut restored = SecureRendezvous::new_successor(Rendezvous::new(Quiet, &[]).unwrap(), successor, None, (now, 0), &mut crypto).unwrap();
         // The successor's own room: a seat for each member that stayed, at the address it
         // is reached at, under the room address it had, with the channel its note opens.
         let own = room.members[first].room;
         drop(room.members.remove(first));
         let mut hub = Hub::taken(taker, note, chair, now);
         assert!(hub.restored());
-        let mut seats = Vec::new();
+        let (mut seats, mut installed) = (Vec::new(), Vec::new());
         for seat in restored.seats.into_iter().flatten() {
+            installed.push(seat.seat);
             let (id, control) = (seat.route.member.member, seat.route.control);
             let member = room.members.iter().find(|member| member.id == id).unwrap();
             assert_eq!((seat.route.endpoint, seat.route.member.virtual_ip), (member.socket, member.room));
@@ -6827,7 +6829,9 @@ mod tests {
         // consent pool from its first roster, nobody consenting; nothing of the creator's
         // pool is carried. Each member that followed and sent its note says its own row once
         // on the new control: the On row its intent, a row that went Off during the hand-over
-        // nothing, so it is not in the successor's consent.
+        // nothing, so it is not in the successor's consent. The adapter opens an intent only
+        // on the activated room's live authority (as `Attempt::taken` activates it).
+        assert!(restored.driver.activate_planned(manifest, &installed, now), "the adapter activates the planned transfer");
         hub.announce(&crate::reliable::Budget::default(), generation, own, &mut |_| true, &mut |_, _| true);
         let pool = |hub: &Hub| hub.participant.as_deref().and_then(|party| party.coordinator.as_deref()).map(|c| c.pool().consent());
         let roster = room.members[0].pairs.roster.unwrap();
@@ -6844,6 +6848,7 @@ mod tests {
         assert_eq!(intents.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0], "the On row once, the Off row nothing");
         let Wire::Host(frame) = &intents[0][0] else { unreachable!() };
         assert!(hub.heard(&ids[0], frame));
+        assert_eq!(hub.participant.as_deref().and_then(|party| party.coordinator.as_deref()).map(|c| c.ignored), Some(0), "the intent counted");
         let consent = pool(&hub).unwrap();
         assert!(consent.allows(&roster, ids[0]) && !consent.allows(&roster, ids[1]));
         // Said once in this generation.
