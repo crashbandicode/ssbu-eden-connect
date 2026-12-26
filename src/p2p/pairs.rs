@@ -331,6 +331,10 @@ struct Transfer {
     reach: Option<Box<Reach>>,
 }
 
+// One row per bit in the core graph mask. The live roster below determines
+// membership and eligibility, independently of the product seat limit.
+type EdgeRows = [u8; u8::BITS as usize];
+
 /// The survivors' reports for the attempt's collection (Ruling 835): the core files each
 /// once, from its own member; `heard` counts them. `lost` are the pairs (by roster index,
 /// both bits) whose fallback the hub carried since it asked: a report filed before cannot
@@ -338,7 +342,7 @@ struct Transfer {
 struct Reach {
     reports: Reports,
     heard: usize,
-    lost: [u8; 8],
+    lost: EdgeRows,
     /// When it was asked: the evidence window runs from here.
     asked: u64,
 }
@@ -1113,7 +1117,7 @@ impl Hub {
         let Some(room) = seats.first().map(|seat| seat.control.grant().room) else { return false };
         let collection = Collection { room, term: transfer.term, roster_generation: transfer.roster.generation(), nonce: transfer.nonce };
         let Some(reports) = Reports::new(collection, transfer.roster) else { return false };
-        transfer.reach = Some(Box::new(Reach { reports, heard: 0, lost: [0; 8], asked: now }));
+        transfer.reach = Some(Box::new(Reach { reports, heard: 0, lost: EdgeRows::default(), asked: now }));
         let mut wire = [0; MESSAGE_HEADER + CONTEXT_BYTES];
         let Some(n) = Message::encode(REACHABILITY_COLLECTION, &collection.encode(), &mut wire) else { return false };
         let mut message = [0; 1 + allocate::COLLECTION_FRAME];
@@ -1142,7 +1146,7 @@ impl Hub {
         let chair = members.binary_search(&roster.coordinator()).map_err(|_| ())?;
         let survivors = (0..members.len()).filter(|index| *index != chair).fold(0u8, |mask, index| mask | 1 << index);
         let Some(reach) = transfer.reach.as_deref() else {
-            return if survivors.count_ones() == 1 { Reachability::new(roster, [0; 8], survivors).map(Some).ok_or(()) } else { Err(()) };
+            return if survivors.count_ones() == 1 { Reachability::new(roster, EdgeRows::default(), survivors).map(Some).ok_or(()) } else { Err(()) };
         };
         if now.saturating_sub(reach.asked) > DIRECT_EVIDENCE_MS { return Err(()); }
         if reach.heard < survivors.count_ones() as usize { return Ok(None); }
@@ -1267,7 +1271,6 @@ impl Hub {
     #[inline(never)]
     fn advance(transfer: &mut Transfer, seats: &mut [Seat], now: u64, driver: &mut dyn Chair, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
         if transfer.joint.is_some() { return Self::certify(transfer, seats, now, send); }
-        let mut message = vec![0; MESSAGE_MAX];
         if transfer.prepared.is_none() {
             // Ruling 835: the candidate only by demonstrated reachability. Wait for every
             // survivor's report within the core's evidence window; none qualifies, or the
@@ -1299,6 +1302,7 @@ impl Hub {
             return told;
         }
         if transfer.private.is_some() { return Self::retire_private(transfer, seats, now, driver, send); }
+        let mut message = vec![0; MESSAGE_MAX];
         if transfer.retirement.is_none() {
             let Some(prepared) = transfer.prepared.as_deref() else { return true };
             // No retirement without every survivor's Installed report: one each, counted
@@ -6200,7 +6204,7 @@ mod tests {
     struct Driver {
         asked: Vec<&'static str>,
         /// The graph the hub gave the Prepare (Ruling 835): rows and eligible survivors.
-        graph: Option<([u8; 8], u8)>,
+        graph: Option<(EdgeRows, u8)>,
         /// The digest the room is frozen for, until it was cancelled.
         frozen: Option<[u8; 32]>,
         /// What each cancel named.
