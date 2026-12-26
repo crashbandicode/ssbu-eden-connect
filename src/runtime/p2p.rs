@@ -218,9 +218,22 @@ struct GuestLinks {
     via: u32,
 }
 
+/// Eden test seats only: the seat's file names the member whose direct path it drops. One
+/// line when it does; no address in it.
+#[cfg(feature = "test-block-direct")]
+fn block_direct(mut pairs: Pairs) -> Pairs {
+    let peer = crate::p2p::test_block::peer();
+    if peer.is_some() { event("p2p test-block-direct active"); }
+    pairs.block_direct(peer);
+    pairs
+}
+
 /// The links of a guest that the host gave a control channel, on the guest's room socket.
 pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate) -> Box<dyn crate::client::Links> {
     let pairs = Pairs::new(control);
+    // Eden test seats only (feature `test-block-direct`, Ruling 799).
+    #[cfg(feature = "test-block-direct")]
+    let pairs = block_direct(pairs);
     gate.link(pairs.inbox());
     Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None, via: 0 })
 }

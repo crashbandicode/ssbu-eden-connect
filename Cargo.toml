@@ -14,6 +14,9 @@ crate-type = ["cdylib"]
 [features]
 default = []
 diag = []
+# Test seats only (Ruling 799): drops the direct datagrams of one named pair. Never in a
+# release or card build; the gate proves the release NRO has none of it.
+test-block-direct = []
 
 [dependencies]
 rusty_enet = "=0.4.0"

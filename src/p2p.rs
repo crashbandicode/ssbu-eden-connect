@@ -13,6 +13,9 @@ pub(crate) mod lan_online;
 mod joiners;
 pub(crate) mod pairs;
 pub(crate) mod participant;
+// Eden test seats only (feature `test-block-direct`, Ruling 799); absent from every release build.
+#[cfg(feature = "test-block-direct")]
+pub(crate) mod test_block;
 // The member seam on the adapter's real private-transfer fixture (host debug tests).
 #[cfg(all(test, debug_assertions))]
 mod private_rows;

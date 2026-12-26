@@ -12,6 +12,7 @@
 //! Log lines start `p2p via`; they carry counts only.
 
 pub(crate) mod endpoint;
+pub(crate) mod forward;
 
 use std::net::SocketAddrV4;
 
@@ -20,6 +21,8 @@ use eden_mainline_adapter::secure::{
     pair_session::PairSession,
     relay::{self, Consent, FrameClass},
 };
+
+pub(crate) use forward::{Forward, Legs};
 
 use crate::model::MEMBER_ID;
 use crate::p2p::pairs::{Inbox, Path};
@@ -89,24 +92,69 @@ pub(crate) trait Carrier {
     fn invalidate(&mut self);
 }
 
-/// This member's part in participant relaying: the carriers it is an endpoint of, and (from
-/// step S5) the forwarder when its consent is On. On the heap; `None` in `Pairs` and `Hub`
-/// until step S3 builds it.
+/// This member's part in participant relaying: the carriers it is an endpoint of (step S4),
+/// and the forwarder from the first time its relay setting is On (step S5). On the heap;
+/// `None` in `Pairs` and `Hub` until step S3 builds it.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Participant {
     /// Slot 0: the current grant; slot 1: a hand-over's standby grant (step S8).
     carriers: [Option<Box<ParticipantCarrier>>; NONCES],
     /// The room's relay consent as the host last told it (step S3 keeps it current).
     consent: Consent,
+    forward: Option<Box<Forward>>,
 }
 
 impl Default for Participant {
-    fn default() -> Self { Self { carriers: [None, None], consent: Consent::disabled() } }
+    fn default() -> Self { Self { carriers: [None, None], consent: Consent::disabled(), forward: None } }
 }
 
 impl Participant {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new() -> Box<Self> { Box::default() }
+
+    /// The member's own relay setting (steps S2/S3 call this from the setting, on the worker).
+    /// On builds the forwarder the first time; Off clears its grants and queue at once.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_relay(&mut self, local: Id, on: bool) {
+        match self.forward.as_deref_mut() {
+            Some(forward) => forward.permit(on),
+            None if on => {
+                // A forwarder built after the snapshot starts from the room's current consent.
+                let mut forward = Forward::new(local);
+                if self.consent != Consent::disabled() { forward.room_consent(self.consent); }
+                self.forward = Some(forward);
+            }
+            None => {}
+        }
+    }
+
+    /// The two members this one forwards for; None while it forwards for nobody. The inbox
+    /// keeps envelopes from their proved addresses: the core gives a relay no grant nonce to
+    /// watch, and takes an envelope only from the endpoint's own leg anyway.
+    pub(crate) fn forwarding(&self) -> Option<[Id; 2]> { self.forward.as_deref().and_then(Forward::members) }
+
+    /// How many players this member relays for (0 or 2): `Status::Relaying(N)`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn relaying(&self) -> u8 { self.forward.as_deref().map_or(0, Forward::relaying) }
+
+    /// This member leaves: forwarding ends at once.
+    pub(crate) fn stop(&mut self) {
+        if let Some(forward) = self.forward.as_deref_mut() { forward.stop(); }
+    }
+
+    /// An envelope no carrier of this member took: the forwarder's, if it holds a grant whose
+    /// endpoint sent it. Whether it was queued. A frame a carrier opened as an endpoint never
+    /// comes here, so a relay never forwards what it unwrapped.
+    #[inline(never)]
+    pub(crate) fn forward(&mut self, links: &mut dyn Legs, from: SocketAddrV4, datagram: &[u8]) -> bool {
+        self.forward.as_deref_mut().is_some_and(|forward| forward.receive(links, from, datagram))
+    }
+
+    /// After `turn`, before recovery: the forwarder's queued envelopes go on. How many were sent.
+    #[inline(never)]
+    pub(crate) fn relay_turn(&mut self, links: &mut dyn Legs, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> usize {
+        self.forward.as_deref_mut().map_or(0, |forward| forward.turn(links, now, send))
+    }
 
     /// The grant nonces this member's inbox keeps envelopes for. Zero where it has none.
     pub(crate) fn nonces(&self) -> [Nonce; NONCES] {
@@ -117,9 +165,13 @@ impl Participant {
         nonces
     }
 
-    /// The room's consent snapshot (EDMI 13), once opened (step S3).
+    /// The room's consent snapshot (EDMI 13), once opened (step S3 calls this): the routes
+    /// this member is an endpoint of (S4) and its forwarder (S5) both use it.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn consented(&mut self, consent: Consent) { self.consent = consent; }
+    pub(crate) fn consented(&mut self, consent: Consent) {
+        self.consent = consent;
+        if let Some(forward) = self.forward.as_deref_mut() { forward.room_consent(consent); }
+    }
 
     pub(crate) fn consent(&self) -> Consent { self.consent }
 
@@ -175,9 +227,10 @@ impl Participant {
     /// A host control frame no existing kind opened and no route took: consent snapshot
     /// (EDMI 13) or the forwarder's grant material (EDMI 14), steps S3/S5. Whether it was one.
     #[inline(never)]
-    pub(crate) fn control(&mut self, _control: &mut MemberControl, _frame: &[u8]) -> bool {
+    pub(crate) fn control(&mut self, control: &mut MemberControl, frame: &[u8]) -> bool {
         called();
-        false
+        // Grant material that names this member as the relay (step S5).
+        self.forward.as_deref_mut().is_some_and(|forward| forward.install(control, frame))
     }
 
     /// The host: a frame a member sent on its sealed channel that is not its voting key, read
