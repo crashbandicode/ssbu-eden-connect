@@ -50,6 +50,9 @@ pub(crate) struct ParticipantCarrier {
     /// The far endpoint of the relayed pair.
     member: Id,
     path: Option<Box<EndpointPath>>,
+    /// A local loss stops all relay use immediately. Keep only the core capability
+    /// to release the grant when older controls and the release window permit.
+    pub(crate) release_only: bool,
     /// Envelopes are built here, up to the core's outer bound.
     out: Option<Box<[u8; MAX_FRAME]>>,
     /// The newest delivery acknowledgement for the far endpoint, for this pass's turn.
@@ -63,6 +66,7 @@ pub(crate) struct ParticipantCarrier {
 impl ParticipantCarrier {
     /// The far endpoint and the relay of the route held: None without a grant.
     pub(crate) fn route(&self) -> Option<(Id, Id)> {
+        if self.release_only { return None; }
         self.path.as_deref().map(|path| (self.member, path.relay()))
     }
 
@@ -92,6 +96,10 @@ impl ParticipantCarrier {
     /// (term, roster, serial, nonce). An older grant's never does.
     pub(crate) fn released(&self, key: ReleaseKey) -> bool {
         self.path.as_deref().is_some_and(|path| path.matches_release(key))
+    }
+
+    pub(crate) fn withdraw(&mut self) {
+        *self = Self { path: self.path.take(), release_only: true, rejected: self.rejected, ..Self::default() };
     }
 
     /// The proof answer `open` left in the buffer, this long.

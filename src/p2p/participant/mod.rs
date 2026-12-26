@@ -218,6 +218,11 @@ impl Participant {
         self.forward.as_deref_mut().is_some_and(|forward| forward.release(key))
     }
 
+    /// No traffic can use this retired carrier, even if the leg recovers.
+    pub(crate) fn withdrawn(&mut self, slot: usize) -> Option<&mut ParticipantCarrier> {
+        self.carriers.get_mut(slot)?.as_deref_mut().filter(|carrier| carrier.release_only)
+    }
+
     /// The slot whose route holds exactly the grant `key` names (step S7).
     pub(crate) fn released_slot(&self, key: relay::ReleaseKey) -> Option<usize> {
         self.carriers.iter().position(|carrier| carrier.as_deref().is_some_and(|carrier| carrier.released(key)))

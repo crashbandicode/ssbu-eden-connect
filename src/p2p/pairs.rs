@@ -1744,7 +1744,7 @@ fn ends<'l>(links: &'l mut [Link], far: &Id, relay: &Id) -> Option<(&'l mut Link
 fn relay_lost(party: &mut Participant, slot: usize, pair: Option<&mut Link>, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
     let ack = party.carrier(slot).and_then(|carrier| {
         let ack = carrier.take_ack();
-        carrier.invalidate();
+        carrier.withdraw();
         ack
     });
     if let Some(link) = pair {
@@ -1764,7 +1764,11 @@ fn released_route(party: &mut Participant, slot: usize, pair: Option<&mut Link>,
     party.released = party.released.saturating_add(1);
     let link = match pair {
         Some(link) if !link.on_host() => link,
-        pair => return relay_lost(party, slot, pair, send),
+        pair => {
+            relay_lost(party, slot, pair, send);
+            if let Some(carrier) = party.withdrawn(slot) { carrier.invalidate(); }
+            return;
+        }
     };
     let Some(carrier) = party.carrier(slot) else { return };
     if carrier.waiting.take().is_some() { link.session.relay_lost(); }
@@ -1777,8 +1781,12 @@ fn released_route(party: &mut Participant, slot: usize, pair: Option<&mut Link>,
 /// core dropped every grant of the old pool with it. Each pair goes back to the host at once.
 fn drop_routes(party: &mut Participant, links: &mut [Link], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
     for slot in 0..NONCES {
-        let Some((far, _)) = party.carrier(slot).and_then(|carrier| carrier.route()) else { continue };
-        relay_lost(party, slot, links.iter_mut().find(|link| link.member == far), send);
+        if let Some((far, _)) = party.carrier(slot).and_then(|carrier| carrier.route()) {
+            relay_lost(party, slot, links.iter_mut().find(|link| link.member == far), send);
+        }
+        if let Some(carrier) = party.withdrawn(slot) {
+            carrier.invalidate();
+        }
     }
 }
 
@@ -3299,12 +3307,19 @@ impl Pairs {
     #[inline(never)]
     fn release(party: &mut Participant, slot: usize, control: &mut MemberControl, links: &mut [Link], held: bool, outbox: &mut VecDeque<Box<[u8]>>, now: u64, scratch: &mut [u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
         if held || !outbox.is_empty() { return false; }
+        if let Some(carrier) = party.withdrawn(slot) {
+            let Some(n) = carrier.seal_release(control, now, scratch) else { return false };
+            if !send(Path::Host, &scratch[..n]) { outbox.push_back(scratch[..n].into()); }
+            carrier.invalidate();
+            party.released = party.released.saturating_add(1);
+            return true;
+        }
         let Some((far, relay)) = party.carrier(slot).and_then(|carrier| carrier.route()) else { return false };
         // Without the pair's link (its member left) the roster drops the route.
-        let Some(ended) = links.iter().find(|link| link.member == far).map(|pair| pair.ended) else { return false };
+        let Some(direct) = links.iter().find(|link| link.member == far).map(|pair| !pair.ended && pair.direct && pair.inbound) else { return false };
         // The same leg check as the route's own turn.
         let leg = links.iter_mut().find(|link| link.member == relay).is_some_and(|leg| leg.session.relay_leg().is_some());
-        if ended && leg { return false; }
+        if !direct && leg { return false; }
         let Some(n) = party.carrier(slot).and_then(|carrier| carrier.seal_release(control, now, scratch)) else { return false };
         if !send(Path::Host, &scratch[..n]) { outbox.push_back(scratch[..n].into()); }
         released_route(party, slot, links.iter_mut().find(|link| link.member == far), send);

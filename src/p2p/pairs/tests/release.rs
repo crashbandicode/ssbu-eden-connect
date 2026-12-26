@@ -256,3 +256,25 @@ fn a_release_of_the_wrong_length_is_consumed_and_never_opened() {
     assert_eq!((room.coordinator().routes().released, room.coordinator().routes().unreleased), (0, 2));
     assert_eq!(granted(&room), 1, "the grant holds");
 }
+
+#[test]
+fn losing_a_leg_behind_an_older_control_stops_now_and_releases_in_order() {
+    let mut room = relayed();
+    let relay = room.members[C].id;
+    let pairs = &mut room.members[B].pairs;
+    let leg = pairs.links.iter_mut().find(|link| link.member == relay).unwrap();
+    assert!(leg.fall_back(&mut [0; PAIR_FRAME], &mut |_, _| true));
+    // Model an occupied head, drained separately before the next worker pass.
+    pairs.outbox.push_back(vec![0].into_boxed_slice());
+    let (_, taken) = room.relay_turn(B, true);
+    assert!(!taken.iter().any(release_frame));
+    assert_eq!(nonce(&room, B), [0; 16]);
+    assert_eq!(released(&room, B), 0);
+    room.members[B].pairs.outbox.pop_front().unwrap();
+    let (_, taken) = room.relay_turn(B, true);
+    assert_eq!(taken.iter().filter(|wire| release_frame(wire)).count(), 1);
+    room.deliver(B, taken);
+    assert_eq!(room.coordinator().routes().released, 1);
+    assert_eq!(released(&room, B), 1);
+    assert!(!room.relay_turn(B, true).1.iter().any(release_frame));
+}
