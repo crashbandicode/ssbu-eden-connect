@@ -18,10 +18,22 @@ const REPLAY_LIMIT: usize = 22;
 const HELLO_INTERVAL_MS: u64 = 31;
 const HELLO_BURST: u64 = HELLO_INTERVAL_MS * 32;
 
+#[cold]
+fn log_full_seats(counts: SeatCounts, same_group: usize) {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "p2p room_full cap={} members={} attaching={} reserved={} same_group={}",
+        counts.capacity, counts.members, counts.attaching, counts.reserved, same_group,
+    );
+}
+
 struct Attempt {
     id: Identity,
     serial: u64,
     seat: Option<SeatId>,
+    shared_hold: bool,
+    already_confirmed: bool,
     guest_share: [u8; 65],
     response: Packet,
     duplicate_replies: u8,
@@ -430,17 +442,27 @@ impl Host {
             cookie_slot.saturating_add(2).saturating_mul(COOKIE_SLOT_MS),
         ));
         let deadline = now.saturating_add(CONFIRM_MS).min(invite.until);
-        let seat = self.seats.as_mut().and_then(|seats| seats.reserve(deadline, now));
-        let result = start_host(invite.keys, id.context, guest_share, entropy);
-        if result.is_err() {
-            self.release_reservation(seat);
-        }
-        let (host_share, output) = result?;
+        let (host_share, output) = start_host(invite.keys, id.context, guest_share, entropy)?;
+        let group = super::wire::join_group(id.context.guest);
+        // Each route spends a trial. Remember why a route got no seat:
+        // a shared hold, an existing winner, or no capacity at all.
+        let already_confirmed = self.seats.as_ref()
+            .is_some_and(|seats| seats.has_confirmed_attempt(group));
+        let shared_hold = self.pending.iter().any(|attempt| {
+            attempt.seat.is_some() && super::wire::join_group(attempt.id.context.guest) == group
+        });
+        let seat = if shared_hold || already_confirmed {
+            None
+        } else {
+            self.seats.as_mut().and_then(|seats| seats.reserve(deadline, now))
+        };
         let response = id.context.packet(Message::HostShare, &host_share);
         self.pending.push(Attempt {
             id,
             serial: invite.serial,
             seat,
+            shared_hold,
+            already_confirmed,
             guest_share: guest_share.try_into().expect("fixed share length"),
             response,
             duplicate_replies: 5,
@@ -497,19 +519,50 @@ impl Host {
         let mut decision = None;
         let mut attach = None;
         let mut member_control = None;
+        let mut seat = pending.seat;
         if let Some(seats) = &mut self.seats {
             let attempt_group = super::wire::join_group(id.context.guest);
+            // A late sibling of a winner cannot take a subsequent visit's
+            // reservation if the winner left while this proof was in flight.
+            if pending.already_confirmed {
+                self.duplicate_join_groups = self.duplicate_join_groups.saturating_add(1);
+                return Ok(None);
+            }
+            seat = seat.filter(|id| seats.contains(*id));
+            let mut same_group = 0;
+            self.pending.retain(|attempt| {
+                if super::wire::join_group(attempt.id.context.guest) != attempt_group {
+                    return true;
+                }
+                same_group += 1;
+                if let Some(sibling) = attempt.seat.filter(|id| seats.contains(*id)) {
+                    if seat.is_none() {
+                        seat = Some(sibling);
+                    } else {
+                        seats.release(sibling);
+                    }
+                }
+                false
+            });
             if seats.has_confirmed_attempt(attempt_group) {
                 self.duplicate_join_groups = self.duplicate_join_groups.saturating_add(1);
-                self.release_reservation(pending.seat);
+                self.release_reservation(seat);
                 return Ok(None);
             }
             if self.completed.len() == REPLAY_LIMIT {
-                self.release_reservation(pending.seat);
+                self.release_reservation(seat);
                 return Ok(None);
             }
+            // The owner could have expired, retired or failed its proof
+            // before this sibling confirmed. Never extend that hold. Only
+            // a route which shared one may claim an actually vacant seat
+            // now, under its own still-live deadline. Never take an
+            // unrelated vacancy for a group that had no reservation.
+            if seat.is_none() && pending.shared_hold {
+                seat = seats.reserve(pending.deadline, now);
+            }
             let mut member = [0; 16];
-            if let Some(seat) = pending.seat {
+            if let Some(seat) = seat {
                 let next_id = nonce(entropy);
                 if !matches!(&next_id, Ok(id) if id != &[0; 16]) {
                     seats.release(seat);
@@ -520,15 +573,8 @@ impl Host {
                     seats.release(seat);
                     return Ok(None);
                 }
-                self.pending.retain(|attempt| {
-                    if super::wire::join_group(attempt.id.context.guest) != attempt_group {
-                        return true;
-                    }
-                    if let Some(sibling) = attempt.seat {
-                        seats.release(sibling);
-                    }
-                    false
-                });
+            } else {
+                log_full_seats(seats.counts(), same_group);
             }
             let flight = control::flight_hash(
                 &id.context.aad(&invite.keys.v3_authentication_id()),
@@ -568,7 +614,7 @@ impl Host {
             id,
             replay,
             key: Some(key),
-            seat: pending.seat,
+            seat,
             decision,
             attach,
             proof_used: false,
@@ -911,3 +957,6 @@ impl Host {
         released
     }
 }
+
+#[cfg(test)]
+mod seat_fixture;
