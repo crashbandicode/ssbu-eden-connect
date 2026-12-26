@@ -1572,12 +1572,13 @@ fn relay_flush(party: &mut Participant, slot: usize, roster: &Roster, (pair, leg
             return false;
         };
         if !send(Path::Via(to), wire) {
+            carrier.waiting = None;
             pair.session.relay_lost();
             pair.flush(send);
             return true;
         }
         pair.session.relay_queued(sequence);
-        if carrier.waiting.is_none() { carrier.waiting = Some(now); }
+        carrier.waiting.get_or_insert((now, pair.delivered));
     }
     if let Some((n, ack)) = carrier.take_ack() {
         let ends = participant::Ends { pair: &pair.session, leg: &mut leg.session, roster, consent };
@@ -2030,8 +2031,23 @@ impl Pairs {
             // After every existing kind: relay consent and grant material (step S3).
             if let Some(party) = self.participant.as_deref_mut() {
                 // Grant material for one of this guest's pairs (step S4), else the rest.
+                let old = party.carrier(0).and_then(|c| Some((c.route()?.0, c.waiting.is_some(), c.clone_ack())));
                 let granted = self.links.iter_mut().any(|link| party.grant(&link.member, &mut link.session, &mut self.control, frame, now, entropy));
-                if !granted { party.control(&mut self.control, frame); }
+                if granted {
+                    // Replacement is atomic only after the new material authenticates.
+                    if let Some((link, pending, ack)) = old.and_then(|(far, pending, ack)| {
+                        self.links.iter_mut().find(|link| link.member == far).map(|link| (link, pending, ack))
+                    }) {
+                        if pending {
+                            link.session.relay_lost();
+                            link.flush(send);
+                        }
+                        if let Some((n, bytes)) = ack { send(Path::Hub(&link.member), &bytes[..n]); }
+                    }
+                    self.watch();
+                } else {
+                    party.control(&mut self.control, frame);
+                }
             }
             return Ok(());
         };
@@ -2806,13 +2822,16 @@ impl Pairs {
         if wire.first() != Some(&PACKET) { return None; }
         let (route, _) = Route::read_for(Profile::Eden, wire)?;
         if route.broadcast { return None; }
-        let Self { links, frame, participant: party, roster, .. } = self;
-        let index = links.iter().position(|link| link.address == Some(*route.to.ip()))?;
+        let index = self.links.iter().position(|link| link.address == Some(*route.to.ip()))?;
         // A link on the host path whose pair holds a proved relay route (step S4). A link
         // on its direct route never takes this branch.
-        if links[index].on_host() {
-            if let Some(sent) = Self::via(party.as_deref_mut(), roster.as_ref(), links, index, wire, now, send) { return Some(sent); }
+        if self.links[index].on_host() {
+            let before = self.participant.as_deref().map(Participant::nonces);
+            let routed = Self::via(self.participant.as_deref_mut(), self.roster.as_ref(), &mut self.links, index, wire, now, send);
+            if before != self.participant.as_deref().map(Participant::nonces) { self.watch(); }
+            if routed.is_some() { return routed; }
         }
+        let Self { links, frame, .. } = self;
         let link = &mut links[index];
         if wire.len() > PAIR_PAYLOAD_MAX {
             if link.session.awaiting_delivery() && !link.fall_back(&mut frame[..], send) { return Some(false); }
@@ -2838,13 +2857,18 @@ impl Pairs {
     #[inline(never)]
     fn via(party: Option<&mut Participant>, roster: Option<&Roster>, links: &mut [Link], index: usize, wire: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<bool> {
         let (party, roster) = (party?, roster?);
-        if wire.len() > PAIR_PAYLOAD_MAX { return None; }
         let slot = party.carrying(&links[index].member)?;
         let (far, relay) = party.carrier(slot)?.route()?;
-        let (pair, leg) = ends(links, &far, &relay)?;
-        // Data the pair cannot stage (its window is full, or an earlier frame waits) stays
-        // on the host path: the hub is beneath the relay.
-        pair.session.stage_relay_data(wire)?;
+        let Some((pair, leg)) = ends(links, &far, &relay) else {
+            relay_lost(party, slot, links.get_mut(index), send);
+            return None;
+        };
+        if pair.session.stage_relay_data(wire).is_none() {
+            // The next hub packet is not retained. Put the entire missing prefix
+            // onto that same ordered channel before it can overtake a lost copy.
+            if party.carrier(slot)?.waiting.take().is_some() { pair.session.relay_lost(); }
+            return if pair.flush(send) { None } else { Some(false) };
+        }
         relay_flush(party, slot, roster, (pair, leg), now, send);
         Some(true)
     }
@@ -2863,6 +2887,10 @@ impl Pairs {
                 }
                 link.probe_at = now + PROBE_EVERY_MS;
             }
+            // A full reliable queue can leave a fallback prefix pending even
+            // after its carrier disappeared. Retry it before any newer data.
+            let on_host = link.on_host();
+            if on_host && link.session.next_relay().is_some() && !link.flush(send) { return; }
             if let Some((path, n)) = link.session.delivery_ack(&mut frame[..]) {
                 // The acknowledgement is sealed once. One the direct route did not take
                 // goes through the host, which takes it as it is.
@@ -2876,7 +2904,7 @@ impl Pairs {
             }
             // The drain owns delivery progress until install or cancellation.
             // Keep acknowledging old data, but a delayed ACK cannot revoke its route.
-            if link.on_host() || !link.session.awaiting_delivery()
+            if on_host || !link.session.awaiting_delivery()
                 || self.succession.as_deref().and_then(|s| s.stage.as_deref()).is_some_and(|stage| stage.draining(&link.member)) {
                 link.waiting = None;
             } else if now.saturating_sub(*link.waiting.get_or_insert(now)) >= ACK_WAIT_MS && !link.fall_back(&mut frame[..], send) {
@@ -2917,12 +2945,17 @@ impl Pairs {
             if let Some((to, wire)) = carrier.prove(ends, now) { send(Path::Via(to), wire); }
             return;
         }
-        if !pair.session.awaiting_delivery() {
+        if !pair.on_host() || !pair.session.awaiting_delivery() {
             carrier.waiting = None;
-        } else if carrier.waiting.is_some_and(|since| now.saturating_sub(since) >= ACK_WAIT_MS) {
-            carrier.waiting = None;
-            pair.session.relay_lost();
-            pair.flush(send);
+        } else if let Some((since, prefix)) = carrier.waiting {
+            // Only a newly authenticated contiguous prefix resets the wait.
+            if pair.delivered > prefix {
+                carrier.waiting = Some((now, pair.delivered));
+            } else if now.saturating_sub(since) >= ACK_WAIT_MS {
+                carrier.waiting = None;
+                pair.session.relay_lost();
+                if !pair.flush(send) { return; }
+            }
         }
         relay_flush(party, slot, roster, (pair, leg), now, send);
     }
@@ -2957,7 +2990,10 @@ impl Pairs {
             }
             Opened::Proof => None,
             Opened::Frame(n) => {
-                let opened = pair.session.open(Transport::Hub, &frame[..n], packet)?;
+                let Some(opened) = pair.session.open(Transport::Hub, &frame[..n], packet) else {
+                    carrier.rejected = carrier.rejected.saturating_add(1);
+                    return None;
+                };
                 if let PairPacket::Authority(n) = &opened {
                     if mail.len() < MAIL { mail.push_back((pair.member, packet[..*n].into())); }
                     return None;
@@ -4283,6 +4319,47 @@ mod tests {
         // A room packet past the pair frame goes to the host as it is, never to the relay.
         let (routed, sent) = relayed.send(B, D, &vec![0x42; PAIR_PAYLOAD_MAX + 1]);
         assert_eq!((routed, envelopes(&sent).len()), (None, 0));
+    }
+
+    #[test]
+    fn a_full_participant_window_flushes_the_prefix_before_the_ninth_packet() {
+        let mut relayed = Relayed::new(hub_pair());
+        relayed.prove();
+        let mut expected = Vec::new();
+        for i in 0..9 {
+            expected.push(relayed.room.packet(B, D, &[i]));
+            let (routed, sent) = relayed.send(B, D, &[i]);
+            assert_eq!(routed, Some(true));
+            if i < 8 {
+                assert_eq!(envelopes(&sent).len(), 1);
+                // Lose every relay copy, including the very first frame.
+            } else {
+                assert_eq!(hub_frames(&sent), 9);
+                relayed.room.deliver(B, sent);
+            }
+        }
+        assert_eq!(relayed.room.members[D].got, expected);
+    }
+
+    #[test]
+    fn an_advancing_relay_ack_restarts_the_silence_interval() {
+        let mut relayed = Relayed::new(hub_pair());
+        relayed.prove();
+        let (_, first) = relayed.send(B, D, b"one");
+        relayed.carry(B, first);
+        let (_, lost) = relayed.send(B, D, b"two");
+        assert_eq!(envelopes(&lost).len(), 1);
+        relayed.room.now += ACK_WAIT_MS - 1;
+        let ack = relayed.turn(D);
+        relayed.carry(D, ack);
+        assert_eq!(hub_frames(&relayed.turn(B)), 0);
+        relayed.room.now += ACK_WAIT_MS - 1;
+        assert_eq!(hub_frames(&relayed.turn(B)), 0);
+        relayed.room.now += 1;
+        let replay = relayed.turn(B);
+        assert_eq!(hub_frames(&replay), 1);
+        relayed.room.deliver(B, replay);
+        assert_eq!(relayed.room.members[D].got.len(), 2);
     }
 
     #[test]

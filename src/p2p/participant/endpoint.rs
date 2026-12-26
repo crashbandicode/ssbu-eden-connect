@@ -54,8 +54,8 @@ pub(crate) struct ParticipantCarrier {
     out: Option<Box<[u8; MAX_FRAME]>>,
     /// The newest delivery acknowledgement for the far endpoint, for this pass's turn.
     ack: Option<(usize, [u8; ACK_FRAME])>,
-    /// Since when the oldest frame sent through the relay waits for an acknowledgement.
-    pub(crate) waiting: Option<u64>,
+    /// Start of the current no-progress interval and the acknowledged prefix at that point.
+    pub(crate) waiting: Option<(u64, u64)>,
     /// Envelopes under this nonce that did not open: tampered, replayed, out of scope.
     pub(crate) rejected: u32,
 }
@@ -76,6 +76,8 @@ impl ParticipantCarrier {
         self.ack = Some((frame.len(), held));
         true
     }
+
+    pub(crate) fn clone_ack(&self) -> Option<(usize, [u8; ACK_FRAME])> { self.ack }
 
     pub(crate) fn take_ack(&mut self) -> Option<(usize, [u8; ACK_FRAME])> { self.ack.take() }
 
@@ -116,7 +118,7 @@ impl Carrier for ParticipantCarrier {
         // The nonce is learnt from the first proof this end sends (the core keeps the scope).
         // Straight onto the heap: no 1,144-byte frame on the worker's stack.
         let out = vec![0u8; MAX_FRAME].into_boxed_slice().try_into().ok();
-        *self = Self { member: *member, path: Some(Box::new(path)), out, ..Self::default() };
+        *self = Self { member: *member, path: Some(Box::new(path)), out, rejected: self.rejected, ..Self::default() };
         true
     }
 
