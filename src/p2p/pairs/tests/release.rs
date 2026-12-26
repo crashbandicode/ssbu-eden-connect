@@ -278,3 +278,145 @@ fn losing_a_leg_behind_an_older_control_stops_now_and_releases_in_order() {
     assert_eq!(released(&room, B), 1);
     assert!(!room.relay_turn(B, true).1.iter().any(release_frame));
 }
+
+/// C's leg to D is no longer proved; B–D is still stranded (the coordinator's evidence
+/// changed under a grant its members hold).
+fn lose_leg(room: &mut Room) {
+    let mut evidence = Evidence::default();
+    let set = |rows: &mut [u8; 8], (a, b): (usize, usize)| { rows[a] |= 1 << b; rows[b] |= 1 << a; };
+    let (b, c, d) = (index(room, B), index(room, C), index(room, D));
+    set(&mut evidence.proved, (c, b));
+    set(&mut evidence.stranded, (b, d));
+    coordinator_mut(room).evidence(evidence);
+}
+
+/// A coordinator pass under a full reliable budget: nothing may reach a member's queue.
+fn announce_full(room: &mut Room) {
+    let budget = crate::reliable::Budget::default();
+    let full = budget.packet(&vec![0; 1024 * 1024]).unwrap();
+    assert!(!budget.fits(1 + RELAY_RELEASE_BYTES));
+    let generation = room.generation;
+    room.hub.announce(&budget, Some(generation), HOST, &mut |_| true, &mut |_, _| panic!("a full queue must not reach send_member"));
+    drop(full);
+    assert!(room.hub.seats.iter().all(|seat| !seat.retired));
+}
+
+/// A held host control message that is a release notice (EDMI 16, exact 72 bytes).
+fn notice(message: &[u8]) -> bool {
+    message.len() == 1 + RELAY_RELEASE_BYTES && message[1..].starts_with(participant::RELEASE)
+}
+
+#[test]
+fn a_coordinator_drop_on_changed_evidence_tells_all_three_and_frees_the_relay() {
+    let mut room = relayed();
+    let first = *room.coordinator().granted().next().unwrap();
+    lose_leg(&mut room);
+    room.announce();
+    assert_eq!(granted(&room), 0);
+    assert_eq!(room.coordinator().pool().allocation_serial(first.slot), None, "the issuing pool freed the slot");
+    assert_eq!((room.coordinator().routes().released, room.coordinator().routes().unreleased), (1, 0));
+    // Both endpoints and the relay were told: no route, no forwarding grant, slot free.
+    assert_eq!((nonce(&room, B), nonce(&room, D)), ([0; 16], [0; 16]));
+    assert_eq!(room.members[C].pairs.relaying(), 0);
+    assert!(room.members[C].pairs.participant.as_deref().unwrap().forwarded().iter().all(Option::is_none), "the forwarder slot is free");
+    assert_eq!([B, C, D].map(|at| released(&room, at)), [1, 1, 1]);
+    // Nobody releases it again, and the pair is carried by the host beneath.
+    assert!(pump(&mut room).is_empty());
+    assert_eq!(room.coordinator().routes().unreleased, 0);
+    let forwarded = room.forwarded;
+    let packet = room.packet(B, D, b"host after the coordinator's release");
+    assert!(room.send(B, &packet));
+    assert_eq!((room.members[D].got.last(), room.forwarded), (Some(&packet), forwarded + 1));
+    assert!(room.retired.is_empty() && room.ended.is_empty());
+}
+
+#[test]
+fn the_coordinators_notice_precedes_a_replacement_grant() {
+    let mut room = relayed();
+    let old = nonce(&room, B);
+    lose_leg(&mut room);
+    // The release is applied in the pool, but no notice fits: nothing is sealed, every grant waits.
+    announce_full(&mut room);
+    assert_eq!(granted(&room), 0);
+    assert_eq!(nonce(&room, B), old, "B is not told yet");
+    // The legs are proved again before the next pass: the freed slot is granted again.
+    evidence(&mut room, true);
+    room.held = Some((room.members[C].id, Vec::new()));
+    room.announce();
+    assert_eq!(room.coordinator().routes().grants, 2);
+    // B and D: the old grant let go first (it matched), then the new one taken.
+    assert_eq!([B, D].map(|at| released(&room, at)), [1, 1]);
+    assert!(nonce(&room, B) != [0; 16] && nonce(&room, B) != old && nonce(&room, B) == nonce(&room, D));
+    // C's ordered control: the notice, then the new grant.
+    let (_, held) = room.held.take().unwrap();
+    assert_eq!(held.len(), 2);
+    assert!(notice(&held[0]) && held[1].len() == 1 + RELAY_GRANT_BYTES);
+    hand(&mut room, C, &held[0]);
+    assert_eq!((room.members[C].pairs.relaying(), released(&room, C)), (0, 1));
+    hand(&mut room, C, &held[1]);
+    assert_eq!(room.members[C].pairs.relaying(), 2);
+    let forwarding = room.members[C].pairs.participant.as_deref().unwrap().forwarded()[0].map(|(nonce, _)| nonce);
+    assert_eq!(forwarding, Some(nonce(&room, B)), "C forwards the new grant");
+}
+
+#[test]
+fn a_coordinator_notice_waits_out_a_full_queue_and_is_sealed_once() {
+    let mut room = relayed();
+    lose_leg(&mut room);
+    announce_full(&mut room);
+    announce_full(&mut room);
+    assert_eq!(room.coordinator().routes().released, 1, "released once in the pool");
+    room.held = Some((room.members[C].id, Vec::new()));
+    for _ in 0..3 { room.announce(); }
+    assert_eq!([B, D].map(|at| released(&room, at)), [1, 1]);
+    let (_, held) = room.held.take().unwrap();
+    assert_eq!(held.iter().filter(|message| notice(message)).count(), 1, "sealed once, after the queue had room");
+    assert_eq!(held.len(), 1);
+    hand(&mut room, C, &held[0]);
+    assert_eq!((room.members[C].pairs.relaying(), released(&room, C)), (0, 1));
+    assert!(room.retired.is_empty() && room.ended.is_empty());
+}
+
+#[test]
+fn a_release_after_the_coordinators_own_and_a_repeated_notice_change_nothing() {
+    let mut room = relayed();
+    lose_leg(&mut room);
+    // B's notice is held; meanwhile B's end comes back direct both ways and B releases too.
+    room.held = Some((room.members[B].id, Vec::new()));
+    room.announce();
+    assert_eq!(room.coordinator().routes().released, 1);
+    let d = room.members[D].id;
+    let link = room.members[B].pairs.links.iter_mut().find(|link| link.member == d).unwrap();
+    (link.ended, link.direct, link.inbound) = (false, true, true);
+    let (_, taken) = room.relay_turn(B, true);
+    assert_eq!(taken.iter().filter(|wire| release_frame(wire)).count(), 1);
+    room.deliver(B, taken);
+    // The stale release frees nothing and tells nobody.
+    assert_eq!((room.coordinator().routes().released, room.coordinator().routes().unreleased), (1, 1));
+    let (_, held) = room.held.take().unwrap();
+    assert_eq!(held.iter().filter(|message| notice(message)).count(), 1);
+    room.held = Some((room.members[C].id, Vec::new()));
+    room.announce();
+    assert!(room.held.take().unwrap().1.is_empty(), "no further notice");
+    // B's own release already let the route go: the late notice names nothing B holds.
+    assert_eq!(released(&room, B), 1);
+    for message in &held { hand(&mut room, B, message); }
+    assert_eq!(released(&room, B), 1);
+    for message in held.iter().filter(|message| notice(message)) { hand(&mut room, B, message); }
+    assert_eq!(released(&room, B), 1, "a repeated notice is not opened again");
+}
+
+#[test]
+fn a_replaced_pool_drops_its_pending_notices() {
+    let mut room = relayed();
+    lose_leg(&mut room);
+    announce_full(&mut room);
+    assert_eq!(room.coordinator().routes().released, 1);
+    // B leaves before the notices fit: a new roster, a new pool, nothing pending in it.
+    room.held = Some((room.members[C].id, Vec::new()));
+    room.leave(B);
+    for _ in 0..2 { room.announce(); }
+    assert_eq!(room.coordinator().routes().released, 0);
+    let (_, held) = room.held.take().unwrap();
+    assert!(!held.is_empty() && held.iter().all(|message| !notice(message)), "the old pool's notices are gone");
+}

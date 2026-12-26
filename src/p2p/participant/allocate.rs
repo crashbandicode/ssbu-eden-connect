@@ -21,9 +21,13 @@
 //! Step S7: an endpoint whose pair is direct both ways again releases the grant (EDMI 16,
 //! 72 bytes) on its control. The core frees the slot for that exact grant only, and its
 //! receipt seals the same release once for each of the grant's other two members, which
-//! the coordinator tells on their controls before any new grant. A consent change or a
-//! roster change drops every grant in the core already; the members drop theirs with the
-//! snapshot or the roster they are told.
+//! the coordinator tells on their controls before any new grant. When the coordinator
+//! itself drops a grant a member holds (changed evidence, a lost proved leg, a member no
+//! longer current), the issuing pool's `release_with_notice` frees the slot and its receipt
+//! seals the same notice once for each of the grant's three members, told the same way. A
+//! consent change or a roster change drops every grant in the core already; the members
+//! drop theirs with the snapshot or the roster they are told. A replaced pool's notices go
+//! with it.
 //!
 //! Where the coordinator learns which pairs lack a direct path and which legs are proved
 //! is the `Evidence` seam below. The core keeps the reports' rows to itself (it ranks, the
@@ -191,11 +195,13 @@ impl Evidence {
 /// One allocation the coordinator made: its pool slot and serial (read before any grant
 /// went out), its pair, the candidates the core chose among, the relay once its grant was
 /// sealed (the core names it only by sealing its material for it), and which of the three
-/// were told (bit 0, 1: endpoints; bit 2: relay).
+/// were told (bit 0, 1: endpoints; bit 2: relay). `issued` is the issuing pool's scope (room,
+/// term, roster generation) captured with the serial: a coordinator release names exactly it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Granted {
     pub(crate) slot: u8,
     pub(crate) serial: u64,
+    pub(crate) issued: ([u8; 16], u64, u64),
     pub(crate) endpoints: [Id; 2],
     pub(crate) candidates: [Option<Id>; MEMBERS],
     pub(crate) relay: Option<Id>,
@@ -235,8 +241,9 @@ pub(crate) struct Routes {
     /// early, malformed, a member of no such grant). The core counts its own reasons too.
     pub(crate) released: u32,
     pub(crate) unreleased: u32,
-    /// The core's receipt of each applied release, with how many of the grant's other two
-    /// members are still to be told (EDMI 16 notice), until both were.
+    /// The core's receipt of each applied release, with how many of the grant's members are
+    /// still to be told (EDMI 16 notice): the other two after a member's release, all three
+    /// after the coordinator's own.
     notices: [Option<(ReleaseReceipt, u8)>; 3],
     /// Releases that found every notice place taken: its two members were not told.
     pub(crate) untold: u32,
@@ -486,7 +493,21 @@ impl consent::Coordinator {
                 None => granted.candidates.iter().flatten().all(qualified),
             };
             if live && legs && granted.endpoints.iter().all(|id| seated.contains(id)) { continue; }
-            if live { self.pool.release(granted.serial); }
+            if live && granted.told != 0 {
+                // A grant a member holds: the issuing pool's own release, and the core's
+                // notice to each of its three members, told in control order before any
+                // replacement grant (`relay_grants`). With every notice place taken it stays
+                // allocated until the next pass: no member keeps a grant the pool let go.
+                let Some(place) = self.routes.notices.iter().position(Option::is_none) else { continue };
+                let (room, term, generation) = granted.issued;
+                if let Some(receipt) = self.pool.release_with_notice(room, term, generation, granted.serial) {
+                    self.routes.notices[place] = Some((receipt, 3));
+                    self.routes.released = self.routes.released.saturating_add(1);
+                }
+            } else if live {
+                // Never sent to anyone: dropped in the pool alone.
+                self.pool.release(granted.serial);
+            }
             *entry = None;
         }
         if !anyone(&roster, consent) { return 0; }
@@ -520,7 +541,8 @@ impl consent::Coordinator {
                     if let Some(serial) = self.pool.allocation_serial(slot) { self.pool.release(serial); }
                     continue;
                 };
-                self.routes.granted[free] = Some(Granted { slot, serial, endpoints: [*first, *second], candidates, relay: None, told: 0 });
+                let issued = (self.routes.room, self.routes.term, roster.generation());
+                self.routes.granted[free] = Some(Granted { slot, serial, issued, endpoints: [*first, *second], candidates, relay: None, told: 0 });
                 self.routes.grants = self.routes.grants.saturating_add(1);
                 made += 1;
             }

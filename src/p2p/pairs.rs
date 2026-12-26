@@ -1358,9 +1358,18 @@ impl Hub {
                 message
             })
         }
-        // Step S7: the releases the pool applied, told to the grant's other two members
-        // first, so on each ordered control a release comes before any newer grant. A notice
-        // that does not fit holds every grant back to the next pass.
+        let (mut seated, mut count) = ([[0; MEMBER_ID]; LINKS], 0);
+        for seat in seats.iter().filter(|seat| current(seat)) {
+            seated[count] = seat.member;
+            count += 1;
+        }
+        // Selection first: a grant it drops that a member holds is released in the pool and
+        // leaves a notice for all three of its members (the coordinator's own release).
+        coordinator.select(&seated[..count], entropy);
+        // Step S7: the releases the pool applied (a member's, told to the grant's other two;
+        // the coordinator's, told to all three), sealed before any grant of this pass, so on
+        // each ordered control a release comes before any newer grant. A notice that does not
+        // fit is not sealed: it holds every grant back to the next pass and is sealed once then.
         for at in 0..coordinator.notices() {
             for seat in seats.iter_mut().filter(|seat| !seat.retired && !seat.away) {
                 if !coordinator.notice_pending(at) { break; }
@@ -1371,12 +1380,6 @@ impl Hub {
                 if !send(&seat.member, Some(&message[..1 + n])) { seat.retired = true; }
             }
         }
-        let (mut seated, mut count) = ([[0; MEMBER_ID]; LINKS], 0);
-        for seat in seats.iter().filter(|seat| current(seat)) {
-            seated[count] = seat.member;
-            count += 1;
-        }
-        coordinator.select(&seated[..count], entropy);
         for at in 0..coordinator.allocations() {
             for (member, bit) in coordinator.untold(at).into_iter().flatten() {
                 let Some(seat) = seats.iter_mut().find(|seat| seat.member == member && current(seat)) else { continue };
