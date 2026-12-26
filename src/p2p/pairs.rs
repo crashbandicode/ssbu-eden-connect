@@ -339,6 +339,8 @@ struct Reach {
     reports: Reports,
     heard: usize,
     lost: [u8; 8],
+    /// When it was asked: the evidence window runs from here.
+    asked: u64,
 }
 
 /// What one turn of the host's sealed control channels did.
@@ -992,15 +994,10 @@ impl Hub {
                 }
             }
         }
-        // Ruling 835: with two or more survivors, the attempt's reachability collection
-        // (EDAE 9, the attempt's nonce) on each control, behind its roster. A member answers
-        // with the core's report from its own pairs' direct evidence; the Prepare waits for
-        // every survivor's report.
-        if !transfer.failed && count > 2 {
-            let collection = Collection { room: grant.room, term: transfer.term, roster_generation: generation, nonce };
-            transfer.reach = Reports::new(collection, roster).map(|reports| Box::new(Reach { reports, heard: 0, lost: [0; 8] }));
-            if transfer.reach.is_none() || !Self::ask_reach(&mut self.seats, collection, &mut message, send) { transfer.failed = true; }
-        }
+        // Ruling 835: the attempt's reachability collection behind each roster, unless a joint
+        // change comes first (its members begin the attempt only with its certificate; asked
+        // then, by `advance`).
+        if !transfer.failed && transfer.joint.is_none() && !Self::ask_reach(&mut transfer, &mut self.seats, now, send) { transfer.failed = true; }
         self.transfer = Some(transfer);
         true
     }
@@ -1104,13 +1101,22 @@ impl Hub {
         queued
     }
 
-    /// Ruling 835: the attempt's reachability collection (the core's EDAE 9) on every
-    /// member's control, once, in the ordered channel behind its roster. False when a member
-    /// could not be told: it was sent away and the attempt is cancelled.
+    /// Ruling 835: with two or more survivors, the attempt's reachability collection (the
+    /// core's EDAE 9 with the attempt's nonce) on every member's control, once, in the
+    /// ordered channel behind what the attempt already told it. A member answers with the
+    /// core's report from its own pairs' direct evidence; the Prepare waits for every
+    /// survivor's. With one survivor nothing is asked. False when a member could not be told
+    /// (it was sent away) or the core opens no collection: the attempt is cancelled.
     #[inline(never)]
-    fn ask_reach(seats: &mut [Seat], collection: Collection, message: &mut [u8], send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
+    fn ask_reach(transfer: &mut Transfer, seats: &mut [Seat], now: u64, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
+        if transfer.roster.members().len() <= 2 { return true; }
+        let Some(room) = seats.first().map(|seat| seat.control.grant().room) else { return false };
+        let collection = Collection { room, term: transfer.term, roster_generation: transfer.roster.generation(), nonce: transfer.nonce };
+        let Some(reports) = Reports::new(collection, transfer.roster) else { return false };
+        transfer.reach = Some(Box::new(Reach { reports, heard: 0, lost: [0; 8], asked: now }));
         let mut wire = [0; MESSAGE_HEADER + CONTEXT_BYTES];
         let Some(n) = Message::encode(REACHABILITY_COLLECTION, &collection.encode(), &mut wire) else { return false };
+        let mut message = [0; 1 + allocate::COLLECTION_FRAME];
         message[0] = CONTROL_MESSAGE;
         for seat in seats.iter_mut() {
             let sealed = seat.control.seal_authority_message(&wire[..n], &mut message[1..]);
@@ -1138,7 +1144,7 @@ impl Hub {
         let Some(reach) = transfer.reach.as_deref() else {
             return if survivors.count_ones() == 1 { Reachability::new(roster, [0; 8], survivors).map(Some).ok_or(()) } else { Err(()) };
         };
-        if now.saturating_sub(transfer.since) > DIRECT_EVIDENCE_MS { return Err(()); }
+        if now.saturating_sub(reach.asked) > DIRECT_EVIDENCE_MS { return Err(()); }
         if reach.heard < survivors.count_ones() as usize { return Ok(None); }
         let (mut rows, _) = reach.reports.graph(survivors).ok_or(())?.fields();
         for (row, lost) in rows.iter_mut().zip(reach.lost) { *row &= !lost; }
@@ -1265,7 +1271,9 @@ impl Hub {
         if transfer.prepared.is_none() {
             // Ruling 835: the candidate only by demonstrated reachability. Wait for every
             // survivor's report within the core's evidence window; none qualifies, or the
-            // evidence is absent or stale: cancelled, the room as it was.
+            // evidence is absent or stale: cancelled, the room as it was. After a joint change
+            // the collection is asked here, once its members began the attempt.
+            if transfer.reach.is_none() && transfer.roster.members().len() > 2 { return Self::ask_reach(transfer, seats, now, send); }
             let graph = match Self::reachable(transfer, now) {
                 Ok(Some(graph)) => graph,
                 Ok(None) => return true,
@@ -4303,6 +4311,18 @@ mod tests {
                 self.now += 1;
             }
             panic!("the room did not settle");
+        }
+
+        /// One room packet each way on every pair, then a pass: the game's own traffic, which
+        /// keeps each pair's direct evidence inside the core's window (Ruling 835).
+        fn chatter(&mut self) {
+            for from in 0..self.members.len() {
+                for to in (0..self.members.len()).filter(|to| *to != from) {
+                    let packet = self.packet(from, to, b"chatter");
+                    self.send(from, &packet);
+                }
+            }
+            self.pass();
         }
 
         /// A room packet from the member at `from` to the member at `to`.
@@ -8560,7 +8580,9 @@ mod tests {
             assert_eq!((kept.retired, kept.installed), (0, 0));
         }
         assert_eq!(room.linked(), links);
-        // The next attempt begins every pair again from its old term.
+        // The next attempt begins every pair again from its old term. The room was idle past
+        // the core's evidence window: the game's traffic first (Ruling 835).
+        room.chatter();
         assert!(room.hand_over(&mut driver));
         room.step(&mut driver, &[]);
         assert_eq!(kept.lock().unwrap().began.len(), 12);
