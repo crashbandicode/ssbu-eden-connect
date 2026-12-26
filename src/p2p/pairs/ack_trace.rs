@@ -5,8 +5,7 @@
 
 use std::fmt::Write as _;
 
-/// A counts line is written at most this often per link while its counts move, and with
-/// every ACK-wait line.
+/// A counts line is written at most this often per link while its counts move.
 pub(super) const ACK_TRACE_MS: u64 = 5_000;
 
 /// The plain-header kind of a pair data frame (core `pair_session.rs` DATA).
@@ -72,8 +71,8 @@ pub(super) struct AckTrace {
     out: Option<(u64, u64)>,
     /// When the last direct frame from the member opened.
     in_at: Option<u64>,
-    /// The highest data sequence this end saw open in order, on any path, and its term.
-    received: (u64, [u8; 8]),
+    /// The highest data sequence this end saw open in order, on any path. Handover retains it.
+    received: u64,
     /// The wait that ended on this pass, for the next line.
     pub(super) wait: Option<AckWait>,
     shown: AckCounts,
@@ -84,8 +83,6 @@ pub(super) fn bump(count: &mut u32) { *count = count.wrapping_add(1); }
 
 fn sequence(frame: &[u8]) -> Option<u64> { frame.get(24..32)?.try_into().ok().map(u64::from_be_bytes) }
 
-fn term(frame: &[u8]) -> Option<[u8; 8]> { frame.get(32..40)?.try_into().ok() }
-
 impl AckTrace {
     /// A data frame the socket took for the direct route.
     pub(super) fn wrote(&mut self, frame: &[u8], now: u64) {
@@ -95,8 +92,8 @@ impl AckTrace {
 
     /// A data frame of this link opened in order, on any path.
     pub(super) fn received(&mut self, frame: &[u8]) {
-        if let (Some(sequence), Some(term)) = (sequence(frame), term(frame)) {
-            self.received = (sequence, term);
+        if let Some(sequence) = sequence(frame) {
+            self.received = sequence;
         }
     }
 
@@ -110,9 +107,9 @@ impl AckTrace {
             self.received(datagram);
             return;
         }
-        let (Some(sequence), Some(term)) = (sequence(datagram), term(datagram)) else { return };
-        // Another term starts its sequences afresh.
-        let through = if term == self.received.1 { self.received.0 } else { 0 };
+        let Some(sequence) = sequence(datagram) else { return };
+        // PairSession switches keys but keeps the ordered delivery sequence.
+        let through = self.received;
         if sequence <= through {
             bump(&mut self.counts.open_dup);
         } else if sequence > through.saturating_add(1) {
@@ -137,13 +134,13 @@ impl AckTrace {
     }
 
     /// The lines due for this link (`index` in this guest's link list): its ACK-wait line,
-    /// and its counts when they moved, with a wait line or ACK_TRACE_MS after the last.
+    /// and its counts when they moved, at least ACK_TRACE_MS after the last.
     pub(super) fn lines(&mut self, index: usize, inbox: (u32, u32), now: u64, line: &mut dyn FnMut(&str)) {
         let wait = self.wait.take();
         if let Some(wait) = &wait { line(&wait_line(index, wait)); }
         let mut counts = self.counts;
         (counts.inbox_busy, counts.inbox_full) = inbox;
-        if counts != self.shown && (wait.is_some() || now >= self.next_ms) {
+        if counts != self.shown && now >= self.next_ms {
             (self.shown, self.next_ms) = (counts, now.saturating_add(ACK_TRACE_MS));
             line(&counts_line(index, &counts));
         }
@@ -203,23 +200,23 @@ mod tests {
     }
 
     #[test]
-    fn direct_data_is_classified_against_the_highest_in_order_sequence_of_its_term() {
+    fn direct_data_is_classified_against_the_highest_in_order_sequence_across_terms() {
         let mut trace = AckTrace::default();
         trace.direct(&frame(DATA, 1, 7), true, true, 10);
         trace.received(&frame(DATA, 2, 7));
         trace.direct(&frame(DATA, 2, 7), false, false, 11);
         trace.direct(&frame(DATA, 5, 7), false, false, 12);
         trace.direct(&frame(DATA, 3, 7), false, false, 13);
-        // A new term starts over; a non-data frame only marks the time.
+        // A new term retains the watermark; a non-data frame only marks the time.
         trace.direct(&frame(DATA, 2, 8), false, false, 14);
         trace.direct(&frame(5, 9, 7), false, true, 15);
         let c = trace.counts;
-        assert_eq!((c.open_new, c.open_dup, c.open_gap, c.open_other), (1, 1, 2, 1));
+        assert_eq!((c.open_new, c.open_dup, c.open_gap, c.open_other), (1, 2, 1, 1));
         assert_eq!(trace.in_at, Some(15));
     }
 
     #[test]
-    fn counts_lines_are_rate_bounded_and_come_with_every_wait_line() {
+    fn counts_lines_stay_rate_bounded_even_on_wait_lines() {
         let mut trace = AckTrace::default();
         let mut lines = Vec::new();
         trace.wrote(&frame(DATA, 1, 1), 1_000);
@@ -229,11 +226,15 @@ mod tests {
         assert_eq!(lines.len(), 1);
         trace.waited(false, 0, 1_000, 1_250);
         trace.lines(0, (0, 1), 1_250, &mut |text| lines.push(text.to_owned()));
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 2);
         assert!(lines[1].starts_with("p2p links ack_wait link=0 at=hedge sent=2 acked=0 out_ms=150 in_ms=none newer_out=1 age_ms=250"), "{}", lines[1]);
+        trace.lines(0, (0, 1), 5_999, &mut |text| lines.push(text.to_owned()));
+        assert_eq!(lines.len(), 2);
+        trace.lines(0, (0, 1), 6_000, &mut |text| lines.push(text.to_owned()));
+        assert_eq!(lines.len(), 3);
         assert!(lines[2].ends_with("inbox_busy=0 inbox_full=1 hedges=1 fallbacks=0"), "{}", lines[2]);
         // Nothing moved: no line.
-        trace.lines(0, (0, 1), 9_000, &mut |text| lines.push(text.to_owned()));
+        trace.lines(0, (0, 1), 11_000, &mut |text| lines.push(text.to_owned()));
         assert_eq!(lines.len(), 3);
     }
 }
