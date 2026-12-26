@@ -653,7 +653,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
     if let Err(reason) = shared_game_hooks() { event(reason); if reason != "unavailable: guard" { return; } }
     heap::arm();
     let (other, peak)=heap::reading();
-    event(&format!("smash-switch-connect/0.2.6 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
+    event(&format!("smash-switch-connect/0.2.7 result=installed rev={} heap_allocations={other} rust_heap_peak_bytes={peak}",env!("EDEN_CONNECT_REV")));
     let mut new_host=false;
     let mut attempt: Option<Box<p2p::Attempt>> = None;
     let mut resolver = public_address::Resolver::default();
