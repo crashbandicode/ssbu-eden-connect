@@ -30,7 +30,6 @@ pub(super) enum Status {
     Handed(crate::p2p::handover::Notice),
     /// A member of a room by code that relays for `u8` other players (approved text
     /// "Relaying for N players"). A passing line like the hand-over notices (Ruling 803): the forwarder that publishes it gives the room's usual line back.
-    #[expect(dead_code, reason = "published once the forwarder exists (plan M3b S5)")]
     Relaying(u8, Occupancy),
 }
 
@@ -40,8 +39,13 @@ pub(super) fn prepare_line() { drop(LINE.lock().unwrap()); }
 pub(super) fn publish(value: Status) {
     if let Some(fixed) = store(value) {
         super::log_status(&fixed);
-        if let Status::Relaying(players, _) = value { super::event(&relay_consent::status_event(players)); }
+        relaying_event(value);
     }
+}
+
+/// A stored `Relaying` line's count-only events.log line (`p2p via relaying=N`).
+pub(super) fn relaying_event(value: Status) {
+    if let Status::Relaying(players, _) = value { super::event(&relay_consent::status_event(players)); }
 }
 
 /// Return the fixed text of a changed line separately so its caller can stamp the

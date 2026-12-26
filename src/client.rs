@@ -107,6 +107,8 @@ pub trait Links {
     /// For this guest's status line. Some(false) while its room's creator hands the room
     /// over; Some(true) for a moment once this guest follows the room's new host.
     fn handing(&mut self) -> Option<bool> { None }
+    /// For this guest's status line: how many players it relays for (0 or 2).
+    fn relaying(&self) -> u8 { 0 }
     /// A guest that took its room over and has installed it: its sealed note for the
     /// creator, on the channel it still has to it. Whether the host's queue took it; once.
     fn report(&mut self, _send: &mut dyn FnMut(&[u8]) -> bool) -> bool { false }

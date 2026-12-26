@@ -835,7 +835,11 @@ fn guest_status(client: &mut Client<Udp>) -> Status {
         Some(false) => Status::Handover(Some(Notice::Running), client.roster, false),
         // A room kept after a hand-over that nobody took (see `moved`).
         None if client.links.as_ref().is_some_and(|links| links.kept()) => Status::Handover(Some(Notice::Kept), client.roster, false),
-        None => Status::ByCode(None, client.roster, false),
+        // While this guest forwards for two others (step S5); the usual line once it stops.
+        None => match client.links.as_ref().map_or(0, |links| links.relaying()) {
+            0 => Status::ByCode(None, client.roster, false),
+            players => Status::Relaying(players, client.roster),
+        },
     }
 }
 
@@ -1440,7 +1444,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
             }
             if !local_scene::active() { continue; }
             if full && failure.is_none() && matches!(state,State::Joined(_)) {
-                if let Some(fixed) = room_status::store(match c {
+                let status = match c {
                     Session::OfficialEntry { .. }=>unreachable!(),
                     Session::AccountVisit { .. } => Status::Account(editor.trial.message()),
                     Session::Private(p)=>if let Some(connection)=p.room.region() {
@@ -1462,9 +1466,11 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         let address = socket.3.as_ref().map_or(public_address::Address::Unavailable, |p| p.address);
                         Status::Hosting(address,*port,occupancy,profile)
                     }
-                }) {
+                };
+                if let Some(fixed) = room_status::store(status) {
                     if by_code && hosting { if let Some(search) = attempt.as_mut() { search.line_stored(); } }
                     log_status(&fixed);
+                    room_status::relaying_event(status);
                 }
             }
             if let Some(reason)=failure { editor::release_native(); room_status::publish(Status::Failed(reason)); }

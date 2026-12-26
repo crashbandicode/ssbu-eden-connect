@@ -2845,7 +2845,7 @@ impl Pairs {
         let (own, quiet) = (self.own(), self.recovery_held());
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
-        let Self { links, frame, inbox, packet, mail, participant: party, .. } = self;
+        let Self { links, frame, inbox, packet, mail, participant: party, roster, .. } = self;
         while let Some((from, datagram)) = inbox.take() {
             // Test seats only: the named member's probes and direct pair datagrams are dropped
             // as a lossy network would; relay envelopes are not.

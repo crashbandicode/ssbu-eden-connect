@@ -72,7 +72,7 @@ impl Relayed {
         // The relay member's setting is On and it holds the room's consent.
         let mut party = Participant::new();
         party.set_relay(room.members[RELAY].id, true);
-        party.relay_consent(consent[RELAY]);
+        party.consented(consent[RELAY]);
         room.members[RELAY].pairs.participant = Some(party);
         let now = room.now;
         let paths = [0, 1].map(|end| {

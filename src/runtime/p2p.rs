@@ -346,6 +346,7 @@ impl crate::client::Links for GuestLinks {
 
     fn began(&self) -> Option<u64> { self.pairs.began() }
     fn kept(&self) -> bool { self.pairs.kept() }
+    fn relaying(&self) -> u8 { self.pairs.relaying() }
     fn keep_room(&mut self) -> bool { self.pairs.keep_room() }
 
     fn staging(&self) -> Option<Vec<SocketAddrV4>> { self.pairs.staging() }
