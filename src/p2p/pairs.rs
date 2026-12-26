@@ -1705,14 +1705,11 @@ impl Link {
         self.sent.push_back(frame.into());
     }
 
-    /// Once fallback has enabled next_relay, credit only exact ciphertext already
-    /// accepted on the ordered hub. A full window can force this in the hedge pass.
+    /// The hold ends with the fallback: the timeouts and the copies start over. The
+    /// fallback resends every unacknowledged frame, hedged ones included: the member
+    /// may have acknowledged a hedge copy only on the dead direct leg, and the resend
+    /// through the host is what brings that acknowledgement back on the host path.
     fn finish_hold(&mut self) {
-        for kept in &self.sent {
-            let Some((sequence, frame)) = self.session.next_relay() else { break };
-            if sequence > self.hedged || frame != kept.as_ref() { break; }
-            if !self.session.relay_queued(sequence) { break; }
-        }
         self.sent.clear();
         (self.strikes, self.hedged) = (0, 0);
     }
@@ -4819,7 +4816,7 @@ mod tests {
         room.now = sent + 2 * ACK_WAIT_MS;
         room.pass();
         assert_eq!(room.links(), [(1, 0), (1, 0)]);
-        // The hedge already carried the prefix. The member took each frame once.
+        // The fall-back resent the same frames through the host; the member took each once.
         assert_eq!(room.members[1].got, packets);
         let after = room.packet(0, 1, b"after");
         assert!(room.send(0, &after));
@@ -4950,7 +4947,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ninth_frame_after_a_hedge_does_not_copy_the_prefix_again() {
+    fn a_ninth_frame_after_a_hedge_resends_the_window_at_most_once() {
         let mut room = direct();
         room.reach = false;
         let packets: Vec<_> = (0..=DIRECT_WINDOW).map(|n| room.packet(0, 1, &[n as u8])).collect();
@@ -4959,7 +4956,9 @@ mod tests {
         room.turn(0);
         let before = room.forwarded;
         assert!(room.send(0, &packets[DIRECT_WINDOW]));
-        assert_eq!(room.forwarded - before, 2); // fallback control and new data
+        // Fallback control, at most one resend of the window (the ACK of a hedge copy may
+        // have been lost on the direct leg), and the new data; the member takes each once.
+        assert!(room.forwarded - before <= DIRECT_WINDOW + 2, "{}", room.forwarded - before);
         assert_eq!(room.members[1].got, packets);
     }
 
