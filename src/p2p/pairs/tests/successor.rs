@@ -201,3 +201,30 @@ fn a_link_that_falls_back_during_the_attempt_names_no_wrong_candidate_and_cancel
     assert!(room.hub.transfer.is_none() && room.hub.retirement().is_none());
     assert!(room.hub.seats.iter().all(|seat| !seat.retired));
 }
+
+/// R835: both reports are in when the unproved link expires. No fallback
+/// during the attempt and no qualified successor from host-only traffic.
+#[test]
+fn first_proof_expiry_during_selection_cannot_make_a_never_direct_pair_eligible() {
+    let mut room = Room::of(2);
+    room.reach = false;
+    room.settle();
+    for member in &mut room.members { member.pairs.witness = Box::new(Checks); }
+    let deadline = room.members.iter().map(|member| member.pairs.links[0].proof_until).min().unwrap();
+    room.now = deadline - 1;
+    let mut driver = Driver::default();
+    assert!(room.hand_over(&mut driver));
+    assert_eq!(room.hub.transfer.as_deref().unwrap().reach.as_deref().unwrap().heard, 2);
+    room.now = deadline;
+    room.pass();
+    for member in &room.members {
+        assert!(member.pairs.pending());
+        let link = &member.pairs.links[0];
+        assert!(link.route.is_none() && !link.ended);
+    }
+    cancelled_at_once(&mut room, &mut driver);
+    let packet = room.packet(0, 1, b"still hosted");
+    assert!(room.send(0, &packet));
+    room.pass();
+    assert_eq!(room.members[1].got, [packet]);
+}
