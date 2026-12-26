@@ -826,6 +826,13 @@ uint32_t eden_room_m3b_collection_start(const uint8_t collection[EDEN_ROOM_M3B_C
     const eden_room_m2_roster_info*, eden_room_m3b_reports**);
 uint32_t eden_room_m3b_collection_accept(eden_room_m3b_reports*, eden_room_m2_control*,
     const uint8_t* frame, size_t len);
+/* Read the mutual graph of this collection. Row i, bit j means both
+   seats reported the same direct pair incarnation. Indices follow the
+   collection's roster. Eligible selects candidate seats and must include
+   at least one non-coordinator seat, with no coordinator or unused bits.
+   The collection can be opened and read in ordinary room life. Replace it
+   when its room, term or roster changes. A nonnull out is zeroed on failure. */
+uint32_t eden_room_m3b_collection_graph(const eden_room_m3b_reports*, uint8_t eligible, uint8_t out[8]);
 void eden_room_m3b_collection_stop(eden_room_m3b_reports*);
 /* New attempts are strict unless the private-at-creation policy is set and
    a certified majority is unavailable. Freeze returns the collection nonce.

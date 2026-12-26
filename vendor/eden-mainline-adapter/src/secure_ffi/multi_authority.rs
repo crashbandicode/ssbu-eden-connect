@@ -1315,6 +1315,18 @@ pub unsafe extern "C" fn eden_room_m3b_collection_accept(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_collection_graph(
+    reports: *const Reports, eligible: u8, out: *mut [u8; 8],
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write([0; 8]) };
+    let Some(reports) = (unsafe { reports.as_ref() }) else { return INVALID; };
+    let Some(graph) = reports.graph(eligible) else { return NO_RESULT; };
+    unsafe { out.write(graph.fields().0) };
+    OK
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_collection_stop(reports: *mut Reports) {
     if !reports.is_null() {
         drop(unsafe { Box::from_raw(reports) });
@@ -1437,6 +1449,14 @@ pub unsafe extern "C" fn eden_room_m3b_manifest_open(
     *out_plan = PlannedInput { predecessor: live, survivors, candidate: verified.candidate, manifest: verified.manifest };
     *out_prepared = *prepared.as_bytes();
     OK
+}
+
+#[cfg(test)]
+pub(crate) fn check_collection_graph(reports: &Reports, eligible: u8, expected: Option<[u8; 8]>) {
+    let mut out = std::mem::MaybeUninit::uninit();
+    let rc = unsafe { eden_room_m3b_collection_graph(reports, eligible, out.as_mut_ptr()) };
+    assert_eq!(rc, if expected.is_some() { OK } else { NO_RESULT });
+    assert_eq!(unsafe { out.assume_init() }, expected.unwrap_or([0; 8]));
 }
 
 #[cfg(test)]

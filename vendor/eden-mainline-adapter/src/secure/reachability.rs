@@ -248,6 +248,8 @@ impl Reachability {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_os = "switch"))]
+    use crate::secure_ffi::check_collection_graph;
 
     #[test]
     fn match_both_incarnations_and_ignore_stale_missing_and_replayed_edges() {
@@ -271,6 +273,11 @@ mod tests {
         assert!(!reports.insert([3; 16], r));
         assert!(reports.insert([2; 16], r));
         assert!(!reports.insert([2; 16], r));
+        #[cfg(not(target_os = "switch"))]
+        check_collection_graph(&reports, 0b1_1110, Some([0; 8]));
+        let mut next = Reports::new(Collection { nonce: [19; 16], ..context }, roster).unwrap();
+        assert!(!next.insert([2; 16], r));
+        assert_eq!(next.graph(0b1_1110).unwrap().fields().0, [0; 8]);
         for (member, evidence) in [
             (3, &[good_two, good_three, stale][..]), (4, &[good_three, other]), (5, &[stale]),
         ] {
@@ -278,7 +285,15 @@ mod tests {
             assert!(reports.insert([member; 16], report));
         }
         let graph = reports.graph(0b1_1110).unwrap();
-        assert_eq!(graph.fields().0, [0, 4, 10, 4, 0, 0, 0, 0]);
+        let rows = [0, 4, 10, 4, 0, 0, 0, 0];
+        assert_eq!(graph.fields().0, rows);
+        #[cfg(not(target_os = "switch"))]
+        {
+            check_collection_graph(&reports, 0b1_1110, Some(rows));
+            check_collection_graph(&reports, 0b10, Some(rows));
+            check_collection_graph(&reports, 1, None);
+            check_collection_graph(&next, 0b1_1110, Some([0; 8]));
+        }
         assert_eq!((0..5).map(|turn| graph.candidate(turn)).collect::<Vec<_>>(),
             vec![Some(2), Some(1), Some(3), Some(4), None]);
         assert!(reports.graph(1).is_none());
