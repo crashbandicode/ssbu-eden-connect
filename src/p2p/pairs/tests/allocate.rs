@@ -125,22 +125,27 @@ fn reports_follow_the_core_pacing_and_a_superseded_one_counts() {
     room.announce();
     coordinator_mut(&mut room).at(10_000);
     // Each member reports once the room's snapshot names a consenting member.
-    for at in 0..3 {
+    for at in 0..2 {
         let (_, taken) = room.relay_turn(at, true);
         assert!(taken.len() == 1 && report(&taken[0]), "one 74-byte kind-15 frame");
         room.deliver(at, taken);
         // Unchanged: the core seals nothing more.
         assert!(room.relay_turn(at, true).0.is_empty());
     }
-    assert_eq!(room.coordinator().routes().reports, 3);
-    // The relay's own row Off: its intent, and a report with zero spare (a change), at once.
+    // A real cross-channel race: guest 2's first measurement is in flight
+    // while guest 0 withdraws. Only the former can legitimately be stale.
+    let (_, delayed) = room.relay_turn(2, true);
+    assert!(delayed.len() == 1 && report(&delayed[0]));
+    assert_eq!(room.coordinator().routes().reports, 2);
     room.now += 2_000;
     room.members[0].pairs.relay_consent(false);
     let (_, taken) = room.relay_turn(0, true);
-    assert_eq!(taken.iter().filter(|wire| report(wire)).count(), 1);
+    assert!(taken.len() == 1 && intent(&taken[0]));
     coordinator_mut(&mut room).at(12_000);
     room.deliver(0, taken);
-    // The withdrawal moved the consent revision first: the superseded report is not taken.
+    // No superseded report was sealed on the withdrawing channel.
+    assert_eq!(room.coordinator().routes().unreported, 0);
+    room.deliver(2, delayed);
     assert_eq!(room.coordinator().routes().unreported, 1);
 }
 
@@ -214,4 +219,52 @@ fn a_later_unrelated_join_does_not_stop_relaying_an_older_pair() {
     assert_eq!(room.announce().grants, 3);
     assert!(holds(&room, 0) && holds(&room, 1));
     assert_eq!(room.members[2].pairs.relaying(), 2);
+}
+
+#[test]
+fn a_report_refused_by_the_host_queue_keeps_its_exact_bytes_until_accepted() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    room.announce();
+    let (offered, taken) = room.relay_turn(1, false);
+    assert!(offered.len() == 1 && taken.is_empty());
+    assert!(room.relay_turn(1, true).0.is_empty(), "no second seal");
+    let mut queued = Vec::new();
+    room.members[1].pairs.post(&mut |path, bytes| {
+        assert_eq!(bytes, offered[0].as_slice());
+        queued.push(wire_of(path, bytes));
+        true
+    });
+    assert!(queued.len() == 1 && report(&queued[0]));
+    room.deliver(1, queued);
+    assert_eq!(room.coordinator().routes().reports, 1);
+    assert!(room.relay_turn(1, true).0.is_empty());
+}
+
+#[test]
+fn an_unsent_report_does_not_cross_a_consent_revision() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    room.announce();
+    assert_eq!(room.relay_turn(1, false).0.len(), 1);
+    assert_eq!(room.members[1].pairs.outbox.len(), 1);
+    row(&mut room, 0, false);
+    room.announce();
+    assert!(room.members[1].pairs.outbox.is_empty());
+    assert!(room.relay_turn(1, true).0.is_empty());
+}
+
+#[test]
+fn a_retired_grantee_cannot_keep_a_live_pool_slot() {
+    for at in 0..3 {
+        let mut room = relayed();
+        assert_eq!(room.announce().grants, 3);
+        let id = room.members[at].id;
+        room.hub.seats.iter_mut().find(|seat| seat.member == id).unwrap().retired = true;
+        assert_eq!(room.announce().grants, 0);
+        assert!(granted(&room).is_empty());
+        assert_eq!(room.coordinator().pool().allocation_serial(0), None);
+    }
 }

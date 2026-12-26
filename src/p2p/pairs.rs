@@ -2152,6 +2152,7 @@ impl Pairs {
             // belongs to one roster only.
             let member = self.member();
             let party = self.participant.get_or_insert_with(Participant::new);
+            allocate::discard_report(&mut self.outbox);
             party.member.roster();
             // The row was On before this member had any relay state: its forwarder (S5).
             if self.relay_on { party.set_relay(member, true); }
@@ -2184,6 +2185,7 @@ impl Pairs {
         // The creator hands the room over: the cohort, the creator and every member with
         // its key. Until this frame a guest has a key and no vote.
         if let Some(cohort) = self.elector.as_ref().and_then(|elector| self.control.open_voter_roster(elector.voter(), frame)) {
+            allocate::discard_report(&mut self.outbox);
             self.attempt(cohort, now);
             return Ok(());
         }
@@ -2209,6 +2211,7 @@ impl Pairs {
             if let Some(party) = self.participant.as_deref_mut() {
                 // Grant material for one of this guest's pairs (step S4), else the rest.
                 let old = party.carrier(0).and_then(|c| Some((c.route()?.0, c.waiting.is_some(), c.clone_ack())));
+                let snapshot = party.member.consent();
                 let granted = self.links.iter_mut().any(|link| party.grant(&link.member, &mut link.session, &mut self.control, frame, now, entropy));
                 if granted {
                     // Replacement is atomic only after the new material authenticates.
@@ -2223,6 +2226,7 @@ impl Pairs {
                     }
                     self.watch();
                 } else if party.control(&mut self.control, frame) {
+                    if party.member.consent() != snapshot { allocate::discard_report(&mut self.outbox); }
                     // Grant material naming this member as the relay (step S5): a grant taken
                     // changes what the inbox keeps.
                     self.watch();
@@ -2375,6 +2379,7 @@ impl Pairs {
         match kind(message) {
             Some(PRIOR_COHORT) => {
                 let room = self.control.grant().room;
+                allocate::discard_report(&mut self.outbox);
                 self.joint = prior_of(room, message).map(|prior| Box::new(Joint { since: now, prior, next: None, voted: false, halves: [None, None] }));
                 true
             }
@@ -3143,7 +3148,11 @@ impl Pairs {
         // each pair, nothing measured here. Nothing in an all-Off room.
         if let Some(roster) = roster.as_ref() {
             let mut legs = links.iter().map(|link| (link.member, link.session.relay_leg_rtt_ms()));
-            allocate::report(control, roster, party.member.consent(), &mut legs, *relay_on, fence, now, &mut frame[..], send);
+            if let Some(n) = allocate::report(control, roster, party.member.consent(), &mut legs, *relay_on, fence, now, &mut frame[..]) {
+                // The core marks the measurement reported at seal time. Keep
+                // exactly this head on backpressure; unchanged rows never reseal.
+                if !send(Path::Host, &frame[..n]) { outbox.push_back(frame[..n].into()); }
+            }
         }
         let before = party.nonces();
         if let Some(roster) = roster.as_ref() {
@@ -3280,7 +3289,10 @@ impl Pairs {
     /// and ends this guest's forwarding and what its inbox keeps for it at once (S5).
     #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) fn relay_consent(&mut self, on: bool) {
-        if std::mem::replace(&mut self.relay_on, on) != on { self.set_relay(on); }
+        if std::mem::replace(&mut self.relay_on, on) != on {
+            allocate::discard_report(&mut self.outbox);
+            self.set_relay(on);
+        }
     }
 
     /// No recovery while a hand-over is under way, its frozen window and drain included,
@@ -4343,10 +4355,8 @@ mod tests {
         // Off: one explicit withdrawal of what the coordinator took.
         room.members[0].pairs.relay_consent(false);
         let (offered, taken) = room.relay_turn(0, true);
-        // Step S6: the snapshot names a consenting member, so the member's first route
-        // report (EDMI 15, zero spare with its row Off) follows the withdrawal.
-        assert!(offered.len() == 2 && intent(&taken[0]));
-        assert!(matches!(&taken[1], Wire::Host(frame) if frame.len() == eden_mainline_adapter::secure::relay::ROUTE_REPORT_BYTES && frame.starts_with(b"EDMI\x01\x0f")));
+        // The old revision would already be stale behind this withdrawal.
+        assert!(offered.len() == 1 && intent(&taken[0]));
         assert!(room.relay_turn(0, true).0.is_empty());
         room.deliver(0, taken);
         assert!(!room.pooled(0));

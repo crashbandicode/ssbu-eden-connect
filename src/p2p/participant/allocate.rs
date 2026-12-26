@@ -20,8 +20,8 @@
 //!
 //! Where the coordinator learns which pairs lack a direct path and which legs are proved
 //! is the `Evidence` seam below. The core keeps the reports' rows to itself (it ranks, the
-//! caller qualifies), and nothing else on the SSC coordinator sees member-to-member legs:
-//! until an approved source fills it, the seam is empty and every pair stays on the hub.
+//! caller qualifies). R812 requires independent reachability and hub-fallback observations.
+//! Until S6b fills that seam, every stranded pair stays on the hub.
 use std::time::Instant;
 
 use eden_mainline_adapter::secure::{
@@ -30,7 +30,12 @@ use eden_mainline_adapter::secure::{
 };
 
 use super::{consent, Id};
-use crate::p2p::pairs::Path;
+
+/// A refused report can only be the head: we sealed it on an empty outbox.
+/// No unsent measurement crosses a roster, consent or hand-over boundary.
+pub(crate) fn discard_report(outbox: &mut std::collections::VecDeque<Box<[u8]>>) {
+    if outbox.front().is_some_and(|frame| frame.starts_with(REPORT)) { outbox.pop_front(); }
+}
 
 /// The member-control header of a route report. The core opens the frame; this only routes.
 const REPORT: &[u8; 6] = b"EDMI\x01\x0f";
@@ -46,28 +51,30 @@ pub(crate) fn anyone(roster: &Roster, consent: Consent) -> bool {
 
 /// A member's pass: the route report the core says is due, if any. `legs` are this
 /// member's pairs: each other member and its pair's `relay_leg_rtt_ms`. `relay_on` is this
-/// member's own row (Off reports zero spare at once, before the room's next snapshot).
-/// Whether the sink took one.
+/// member's own row (Off reports zero spare under the matching snapshot).
+/// Return the length of one sealed report. The caller owns its reliable handoff.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn report(control: &mut MemberControl, roster: &Roster, consent: Option<Consent>, legs: &mut dyn Iterator<Item = (Id, u16)>, relay_on: bool, fence: consent::Fence, now: u64, scratch: &mut [u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
-    if fence.held || fence.queued { return false; }
-    let Some(consent) = consent.filter(|consent| anyone(roster, *consent)) else { return false };
+pub(crate) fn report(control: &mut MemberControl, roster: &Roster, consent: Option<Consent>, legs: &mut dyn Iterator<Item = (Id, u16)>, relay_on: bool, fence: consent::Fence, now: u64, scratch: &mut [u8]) -> Option<usize> {
+    if fence.held || fence.queued { return None; }
+    let consent = consent.filter(|consent| anyone(roster, *consent))?;
     let own = control.grant().member;
+    // Our intent precedes this report on the same channel. Wait for the
+    // corresponding snapshot instead of spending a slot on a stale revision.
+    if relay_on != consent.allows(roster, own) { return None; }
     let mut rtt = [0; MEMBERS];
     for (member, ms) in legs {
         if member == own { continue; }
         if let Ok(index) = roster.members().binary_search(&member) { rtt[index] = ms; }
     }
-    let spare = if relay_on && consent.allows(roster, own) { u16::MAX } else { 0 };
+    let spare = if relay_on { u16::MAX } else { 0 };
     // The core declines an unchanged or early report: nothing is sealed then.
-    let Some(n) = control.seal_route_report(consent, rtt, spare, now, scratch).filter(|n| *n == ROUTE_REPORT_BYTES) else { return false };
-    send(Path::Host, &scratch[..n])
+    control.seal_route_report(consent, rtt, spare, now, scratch).filter(|n| *n == ROUTE_REPORT_BYTES)
 }
 
 /// What the coordinator knows of the members' direct legs, by roster index: `proved[i]` bit
 /// `j` when the leg between members `i` and `j` is independently proved live; `stranded[i]`
-/// bit `j` when their pair's recovery found no direct path. Only `Evidence::set` fills it.
+/// bit `j` for observed hub fallback. Only `Coordinator::evidence` fills it.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct Evidence {
     pub(crate) proved: [u8; MEMBERS],
@@ -162,7 +169,7 @@ impl consent::Coordinator {
             let live = self.pool.allocation_serial(granted.slot) == Some(granted.serial);
             let ends = (index(&granted.endpoints[0]), index(&granted.endpoints[1]));
             let qualified = |relay: &Id| match (ends, index(relay)) {
-                ((Some(a), Some(b)), Some(c)) => evidence.proved(a, c) && evidence.proved(b, c) && consent.allows(&roster, *relay),
+                ((Some(a), Some(b)), Some(c)) => seated.contains(relay) && evidence.proved(a, c) && evidence.proved(b, c) && consent.allows(&roster, *relay),
                 _ => false,
             };
             // Before its grant is sealed the relay is one of the candidates: all must still hold.
@@ -170,7 +177,7 @@ impl consent::Coordinator {
                 Some(relay) => qualified(&relay),
                 None => granted.candidates.iter().flatten().all(qualified),
             };
-            if live && legs { continue; }
+            if live && legs && granted.endpoints.iter().all(|id| seated.contains(id)) { continue; }
             if live { self.pool.release(granted.serial); }
             *entry = None;
         }
@@ -181,7 +188,9 @@ impl consent::Coordinator {
         for (a, first) in members.iter().enumerate() {
             for (b, second) in members.iter().enumerate().skip(a + 1) {
                 if [first, second].iter().any(|id| **id == roster.coordinator() || !seated.contains(id)) || !evidence.stranded(a, b) { continue; }
-                if self.routes.granted.iter().flatten().any(|g| g.endpoints == [*first, *second]) { continue; }
+                // Each SSC endpoint has one current carrier. Its other slot is
+                // standby, not a second current route for an overlapping pair.
+                if self.routes.granted.iter().flatten().any(|g| g.endpoints.contains(first) || g.endpoints.contains(second)) { continue; }
                 let mut options = [RouteOption { relay: [0; 16], leg_rtt_ms: [0; 2], spare_bytes_per_second: 0 }; MEMBERS];
                 let mut candidates = [None; MEMBERS];
                 let mut count = 0;
