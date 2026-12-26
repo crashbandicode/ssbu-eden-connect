@@ -160,6 +160,30 @@ fn an_idle_room_with_direct_paths_hands_over_by_the_ask_where_standing_evidence_
     assert_eq!(room.checks, 12);
 }
 
+/// A lost follower edge leaves a universal candidate. Even with a worker
+/// turn of transit the two incomplete rows must arrive before the chair ages
+/// the collection. The old hold waited until every proved edge expired.
+#[test]
+fn a_lost_follower_edge_does_not_hide_the_universal_candidate() {
+    let mut room = idle_room(&[]);
+    let (a, b) = (room.members[0].socket, room.members[1].socket);
+    room.apart.extend([(a, b), (b, a)]);
+    let mut stand = Driver::default();
+    let began = room.now;
+    assert!(lead(&mut room, &mut stand, true, true, None).began);
+    assert_eq!(until_decided(&mut room, &mut stand, true), Some(Handover::Running));
+    assert!(stand.asked.contains(&"prepare"));
+    assert!(room.now - began < DIRECT_EVIDENCE_MS);
+    let roster = room.members[0].pairs.roster.unwrap();
+    let place = |i: usize| roster.members().binary_search(&room.members[i].id).unwrap();
+    let (rows, eligible) = stand.graph.unwrap();
+    assert_eq!(eligible, 1 << place(2));
+    assert_eq!(rows[place(2)], (1 << place(0)) | (1 << place(1)));
+    assert_eq!(rows[place(0)], 1 << place(2));
+    assert_eq!(rows[place(1)], 1 << place(2));
+    assert!(room.checks <= 12);
+}
+
 /// A survivor truly blocked from both others (its direct datagrams lost both ways after the
 /// pairs proved direct): its checks are lost, no survivor reaches every other, and the
 /// attempt cancels before any Prepare or Retire with `at=reachability`. Still at most 4 check

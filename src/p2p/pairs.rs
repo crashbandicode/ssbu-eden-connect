@@ -2520,11 +2520,24 @@ struct Succession {
     asked: Option<Box<Asked>>,
 }
 
-/// The core's on-demand ask (EDAE 19) and whether this guest's report for its collection
-/// waits until no check of its own still waits for an echo.
+/// The core's on-demand ask (EDAE 19), its local start and whether a report
+/// is waiting for echoes or the filing cutoff.
 struct Asked {
     ask: HandoverAsk,
+    opened: u64,
     owed: bool,
+}
+
+impl Asked {
+    // The chair started its evidence window before the ask reached us. Reserve
+    // one existing SSC probe interval for transit and filing. A missing echo
+    // between two followers must not hide both their edges to the candidate.
+    // This only bounds waiting for evidence. The core still ages each proof
+    // and the chair still rejects late collections at its original deadline.
+    fn waiting(&self, links: &[Link], now: u64) -> bool {
+        now.saturating_sub(self.opened) < DIRECT_EVIDENCE_MS.saturating_sub(PROBE_EVERY_MS)
+            && links.iter().any(|link| link.session.handover_reachability_pending(&self.ask, now))
+    }
 }
 
 impl Succession {
@@ -2775,7 +2788,7 @@ impl Pairs {
                             let waits = attempt && self.succession.as_deref_mut().and_then(|s| s.asked.as_deref_mut())
                                 .filter(|asked| asked.ask.collection() == collection)
                                 .is_some_and(|asked| {
-                                    asked.owed = links.iter().any(|link| link.session.handover_reachability_pending(&asked.ask, now));
+                                    asked.owed = asked.waiting(links, now);
                                     asked.owed
                                 });
                             if !waits { self.file_reach(collection, now); }
@@ -2972,10 +2985,11 @@ impl Pairs {
     #[inline(never)]
     fn asked(&mut self, ask: HandoverAsk, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) {
         let Self { links, succession, .. } = self;
-        let Some(s) = succession.as_deref_mut().filter(|s| s.plan.is_none() && !s.retired && !s.kept) else { return };
+        let Some(s) = succession.as_deref_mut().filter(|s| s.plan.is_none() && !s.retired && !s.kept
+            && now.saturating_sub(s.since) <= HAND_OVER_MS) else { return };
         let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
         for link in links.iter_mut() { link.session.arm_handover_reachability(&ask, now, &mut fill); }
-        s.asked = Some(Box::new(Asked { ask, owed: false }));
+        s.asked = Some(Box::new(Asked { ask, opened: now, owed: false }));
     }
 
     /// The report (EDAE 10) for `collection` into the outbox: the core's sample of every
@@ -2991,12 +3005,12 @@ impl Pairs {
 
     /// R846, on the worker pass: each check's one challenge or echo on the room's shared
     /// recovery slots, then the report once no check still waits (an echo, or the ask's
-    /// expiry). A Prepare, Retire or kept room ends the collection and drops the ask. With no
+    /// reporting cutoff). A Prepare, Retire or kept room ends the collection and drops the ask. With no
     /// ask, nothing.
     #[inline(never)]
     fn check_reach(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
         let Some(s) = self.succession.as_deref_mut().filter(|s| s.asked.is_some()) else { return };
-        if s.plan.is_some() || s.retired || s.kept {
+        if s.plan.is_some() || s.retired || s.kept || now.saturating_sub(s.since) > HAND_OVER_MS {
             s.asked = None;
             return;
         }
@@ -3012,7 +3026,7 @@ impl Pairs {
                 send(Path::Direct(check.peer), &check.packet[..]);
             }
         }
-        if !asked.owed || links.iter().any(|link| link.session.handover_reachability_pending(&asked.ask, now)) { return; }
+        if !asked.owed || asked.waiting(links, now) { return; }
         asked.owed = false;
         let collection = asked.ask.collection();
         self.file_reach(collection, now);
@@ -3103,6 +3117,7 @@ impl Pairs {
                 };
                 let Some(survivors) = survivors else { return };
                 let Some(plan) = self.witness.prepare(state, body, cohorts, survivors, &roster) else { return };
+                succession.asked = None;
                 // A survivor of a private transfer approves exactly this Prepare (EDAE 16),
                 // ahead of its Installed report on the same ordered control.
                 if succession.private.is_some() {
@@ -3629,10 +3644,12 @@ impl Pairs {
             // R846: a check of the creator's on-demand ask, only while this guest holds one and
             // only on its pair's existing proved tuple (the core checks the sender). Taken even
             // while the hand-over holds recovery: the collection is that hand-over's.
-            if datagram.len() == PROBE_LEN && succession.as_deref().is_some_and(|s| s.asked.is_some())
-                && links.iter_mut().find(|link| link.session.identity().pair == datagram[24..40])
-                    .is_some_and(|link| link.session.receive_handover_reachability(from, &datagram, now))
-            {
+            if datagram.len() == PROBE_LEN && datagram.starts_with(b"EDMP\x03") {
+                if succession.as_deref().is_some_and(|s| s.asked.is_some() && now.saturating_sub(s.since) <= HAND_OVER_MS) {
+                    if let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[24..40]) {
+                        link.session.receive_handover_reachability(from, &datagram, now);
+                    }
+                }
                 continue;
             }
             if is_direct_recovery(&datagram) {
