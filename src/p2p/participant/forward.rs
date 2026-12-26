@@ -85,6 +85,9 @@ impl Forward {
         self.relay.install_standby(control, consent, frame, standby).is_some()
     }
 
+    /// Drop only the abandoned transfer's grant and its queued transit.
+    pub(crate) fn clear_standby(&mut self) { self.relay.clear_standby(); }
+
     /// The two members this one forwards for, current grant first; None while it holds none.
     pub(crate) fn members(&self) -> Option<[Id; 2]> {
         self.relay.forwarding_members(false).or_else(|| self.relay.forwarding_members(true))

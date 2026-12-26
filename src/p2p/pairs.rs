@@ -1818,6 +1818,9 @@ fn relay_lost(party: &mut Participant, slot: usize, pair: Option<&mut Link>, sen
         carrier.withdraw();
         ack
     });
+    // The standby owns no gameplay prefix or ACK. Losing its leg must
+    // never rewind a packet already handed to the active carrier.
+    if slot != 0 { return; }
     if let Some(link) = pair {
         link.session.relay_lost();
         link.flush(send);
@@ -2584,6 +2587,10 @@ impl Pairs {
             (self.state, self.snapshot) = (None, false);
             self.mail.clear();
             self.outbox.retain(|frame| !frame.starts_with(b"EDMI\x01\x07"));
+            if let Some(party) = self.participant.as_deref_mut() {
+                party.clear_standby();
+                self.watch();
+            }
         }
         let Some(mut stage) = succession.stage else { return };
         if stage.committed { self.retained = Some(stage); } else if !succession.retired { stage.cancel(&mut self.links); }
@@ -3017,10 +3024,11 @@ impl Pairs {
         if s.plan.as_deref().is_some_and(|plan| plan.candidate == self.control.grant().member) {
             self.outbox.push_back(STAYED.into());
         }
-        if let Some(stage) = s.stage.as_deref_mut() {
-            stage.keep_data(&mut self.links);
-            self.watch();
-        }
+        if let Some(stage) = s.stage.as_deref_mut() { stage.keep_data(&mut self.links); }
+        // No promotion follows this local failure. The retired coordinator
+        // stays fenced and only the existing gameplay routes carry on.
+        if let Some(party) = self.participant.as_deref_mut() { party.clear_standby(); }
+        self.watch();
         true
     }
 
@@ -3465,6 +3473,9 @@ impl Pairs {
             }
             return;
         }
+        // A proved standby is for shadow traffic, never a second copy of
+        // the active pair's delivery machinery.
+        if slot != 0 { return; }
         if !pair.on_host() || !pair.session.awaiting_delivery() {
             // Frames handed to the relay and not yet acknowledged stay the pair's oldest: a
             // pair that leaves the host path with them must resend them on its next fallback,
@@ -3509,6 +3520,12 @@ impl Pairs {
                 None
             }
             Opened::Proof => None,
+            // A standby envelope must never be treated as ordinary pair traffic,
+            // even when its sender labelled the inner datagram as control.
+            Opened::Frame(_) if slot != 0 => {
+                carrier.rejected = carrier.rejected.saturating_add(1);
+                None
+            }
             Opened::Frame(n) => {
                 let Some(opened) = pair.session.open(Transport::Hub, &frame[..n], packet) else {
                     carrier.rejected = carrier.rejected.saturating_add(1);

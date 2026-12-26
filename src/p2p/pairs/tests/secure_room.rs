@@ -361,3 +361,46 @@ fn the_secure_room_grants_a_real_standby_beside_the_active_route() {
     }
     assert!(through_c(&mut room, b"beside the standby"), "the active grant carries on");
 }
+
+#[test]
+fn expiry_without_a_notice_forgets_only_the_standby_on_all_three() {
+    let (mut room, attempt) = prepared_room();
+    let current = [B, C, D].map(|at| current_nonce(&room, at));
+    let (_held, frames) = standby_frames(&mut room, &attempt);
+    for (at, frame) in &frames { hand_frame(&mut room, *at, frame); }
+    assert!([B, C, D].iter().all(|&at| standby_nonce(&room, at).is_some()));
+    // No Abort or EDMI 16. Expire the local attempts, without advancing
+    // the rest of the fixture's network clock past the active ACK window.
+    for at in [B, C, D] {
+        let pairs = &mut room.members[at].pairs;
+        let expiry = pairs.succession.as_ref().unwrap().since + HAND_OVER_MS + 1;
+        assert!(pairs.lapsed(expiry).is_none());
+        assert!(pairs.succession.is_none());
+    }
+    assert!([B, C, D].iter().all(|&at| standby_nonce(&room, at).is_none()));
+    assert_eq!([B, C, D].map(|at| current_nonce(&room, at)), current);
+    assert!(through_c(&mut room, b"current after local expiry"));
+}
+
+#[test]
+fn a_proved_standby_never_substitutes_for_a_missing_gameplay_carrier() {
+    let (mut room, attempt) = prepared_room();
+    let (_held, frames) = standby_frames(&mut room, &attempt);
+    for (at, frame) in &frames { hand_frame(&mut room, *at, frame); }
+    room.pass();
+    pump(&mut room);
+    room.now += PROBE_EVERY_MS;
+    pump(&mut room);
+    assert!(standby_proved(&mut room, B));
+    let far = room.members[D].id;
+    let party = room.members[B].pairs.participant.as_deref_mut().unwrap();
+    assert_eq!(party.carrying(&far), Some(0));
+    participant::Carrier::invalidate(party.carrier(0).unwrap());
+    assert_eq!(party.carrying(&far), None);
+    let before = room.forwarded;
+    let packet = room.packet(B, D, b"host while awaiting promotion");
+    assert!(room.send(B, &packet));
+    assert_eq!(room.forwarded, before + 1);
+    assert_eq!(room.members[D].got.last(), Some(&packet));
+    assert!(standby_proved(&mut room, B));
+}

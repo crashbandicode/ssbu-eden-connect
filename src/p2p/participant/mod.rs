@@ -248,11 +248,18 @@ impl Participant {
         self.carriers.iter().position(|carrier| carrier.as_deref().is_some_and(|carrier| carrier.released(key)))
     }
 
-    /// The slot whose proved route carries the pair with `member`.
+    /// Abort, supersession or local expiry is enough. A release notice can be
+    /// delayed behind other controls or never arrive.
+    pub(crate) fn clear_standby(&mut self) {
+        self.carriers[1] = None;
+        if let Some(forward) = self.forward.as_deref_mut() { forward.clear_standby(); }
+    }
+
+    /// Only slot zero carries gameplay and delivery acknowledgements. Promotion
+    /// must move the verified route there before making it available to the pair.
     pub(crate) fn carrying(&self, member: &Id) -> Option<usize> {
-        self.carriers.iter().position(|carrier| carrier.as_deref().is_some_and(|carrier| {
-            carrier.proved() && carrier.route().is_some_and(|(far, _)| far == *member)
-        }))
+        let carrier = self.carriers[0].as_deref()?;
+        (carrier.proved() && carrier.route()?.0 == *member).then_some(0)
     }
 
     /// The slot whose route takes envelopes under the nonce of `datagram`.
