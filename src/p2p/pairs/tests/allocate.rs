@@ -175,8 +175,12 @@ fn consent_withdrawal_frees_the_slot_and_the_pair_falls_to_the_hub() {
     room.announce();
     assert!(granted(&room).is_empty(), "the core dropped the allocation with the consent change");
     assert_eq!(room.announce().grants, 0);
-    // On again: a new grant under the new revision.
+    // On again: the evidence went with the old consent (S6b), so nothing until it is
+    // observed again; then a new grant under the new revision.
     row(&mut room, 0, true);
+    assert_eq!(room.coordinator().routes().evidence, Evidence::default());
+    assert_eq!(room.announce().grants, 0);
+    evidence(&mut room, &[(0, 1), (0, 2)], &[(1, 2)]);
     assert_eq!(room.announce().grants, 3);
 }
 
@@ -390,17 +394,18 @@ fn evidence_is_dropped_when_the_pair_returns_to_direct() {
 
 #[test]
 fn evidence_is_dropped_on_roster_change() {
-    let mut room = Room::of(3);
+    // Two guests, their pair on the hub; a third joins (capacity 4 holds three guests).
+    let mut room = Room::of(2);
     room.settle();
-    row(&mut room, 0, true);
-    fall(&mut room, 1, 2);
-    prove(&mut room, &[(0, 1), (0, 2)]);
-    room.join(4);
+    fall(&mut room, 0, 1);
+    prove(&mut room, &[(0, 1)]);
+    assert!(stranded(&room, 0, 1));
+    room.join(3);
     assert_eq!(room.coordinator().routes().evidence, Evidence::default(), "a new roster's pool");
-    assert!(fallen(&room, 1, 2), "a pair still on the hub stays fallen");
-    let packet = room.packet(1, 2, b"again");
-    assert!(room.send(1, &packet));
-    assert!(stranded(&room, 1, 2));
+    assert!(fallen(&room, 0, 1), "a pair still on the hub stays fallen");
+    let packet = room.packet(0, 1, b"again");
+    assert!(room.send(0, &packet));
+    assert!(stranded(&room, 0, 1));
 }
 
 #[test]
