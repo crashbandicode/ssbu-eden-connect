@@ -3650,10 +3650,10 @@ mod tests {
     fn the_host_tells_every_member_the_roster_and_introduces_each_pair_once() {
         let mut room = Room::of(0);
         // One guest: a roster and its map, nobody to introduce.
-        assert_eq!(room.join(1), Announced { rosters: 1, introductions: 0, failed: 0 });
-        assert_eq!(room.join(2), Announced { rosters: 2, introductions: 1, failed: 0 });
+        assert_eq!(room.join(1), Announced { rosters: 1, introductions: 0, failed: 0, grants: 0 });
+        assert_eq!(room.join(2), Announced { rosters: 2, introductions: 1, failed: 0, grants: 0 });
         // The third guest meets the two; their own link is not made again.
-        assert_eq!(room.join(3), Announced { rosters: 3, introductions: 2, failed: 0 });
+        assert_eq!(room.join(3), Announced { rosters: 3, introductions: 2, failed: 0, grants: 0 });
         assert_eq!(room.links().iter().map(|links| links.0).collect::<Vec<_>>(), [2, 2, 2]);
         // Every member has every other's room address from the host, and its own.
         for member in &room.members {
@@ -3673,12 +3673,12 @@ mod tests {
         // not its introduction to the third.
         let muted = room.members[1].id;
         room.mute = Some((muted, 2));
-        assert_eq!(room.join(3), Announced { rosters: 3, introductions: 1, failed: 1 });
+        assert_eq!(room.join(3), Announced { rosters: 3, introductions: 1, failed: 1, grants: 0 });
         assert_eq!(room.retired, [muted]);
         // It is passed over from here on.
         assert_eq!(room.announce(), Announced::default());
         // Its seat's release tells the two others who is left; their link stays.
-        assert_eq!(room.leave(1), Announced { rosters: 2, introductions: 0, failed: 0 });
+        assert_eq!(room.leave(1), Announced { rosters: 2, introductions: 0, failed: 0, grants: 0 });
         assert_eq!(room.links().iter().map(|links| links.0).collect::<Vec<_>>(), [1, 1]);
         let kept = room.packet(0, 1, b"still here");
         assert!(room.send(0, &kept));
@@ -3688,7 +3688,7 @@ mod tests {
         let mut room = Room::of(2);
         let muted = room.members[0].id;
         room.mute = Some((muted, 0));
-        assert_eq!(room.join(3), Announced { rosters: 2, introductions: 1, failed: 1 });
+        assert_eq!(room.join(3), Announced { rosters: 2, introductions: 1, failed: 1, grants: 0 });
         assert_eq!(room.retired, [muted]);
         assert_eq!(room.links().iter().map(|links| links.0).collect::<Vec<_>>(), [1, 2, 1]);
     }
@@ -3733,7 +3733,7 @@ mod tests {
         let keys: Vec<_> = room.hub.seats.iter().map(|seat| seat.voter.unwrap()).collect();
         assert!(keys.iter().all(|key| room.members.iter().any(|member| member.id == key.member)));
         // A later roster brings no second key, and a member cannot register for another.
-        assert_eq!(room.leave(2), Announced { rosters: 2, introductions: 0, failed: 0 });
+        assert_eq!(room.leave(2), Announced { rosters: 2, introductions: 0, failed: 0, grants: 0 });
         assert_eq!(room.hub.enrolled(), 2);
         let first = room.members[0].id;
         let mut frame = [0; PAIR_FRAME];
@@ -3776,7 +3776,7 @@ mod tests {
         let dry = room.members[0].id;
         room.dry = Some(dry);
         // The host made the introduction, once, and the new guest has its end of the link.
-        assert_eq!(room.join(2), Announced { rosters: 2, introductions: 1, failed: 0 });
+        assert_eq!(room.join(2), Announced { rosters: 2, introductions: 1, failed: 0, grants: 0 });
         assert_eq!(room.links(), [(0, 0), (1, 0)]);
         assert_eq!(room.ended, [(dry, "link_setup")]);
     }
@@ -5015,7 +5015,7 @@ mod tests {
         assert!(room.send(0, &gone));
         let (left, from) = (room.members[2].id, room.members[2].socket);
         let pair = room.members[0].pairs.links.iter().find(|link| link.member == left).unwrap().session.identity().pair;
-        assert_eq!(room.leave(2), Announced { rosters: 2, introductions: 0, failed: 0 });
+        assert_eq!(room.leave(2), Announced { rosters: 2, introductions: 0, failed: 0, grants: 0 });
         assert_eq!(room.links(), [(1, 1), (1, 1)]);
         // No link takes a packet for the member that left, and the socket keeps no
         // datagram of the pair it had with it.
@@ -5030,7 +5030,7 @@ mod tests {
         assert!(room.send(0, &kept));
         assert_eq!(room.members[1].got.last(), Some(&kept));
         // A new guest in the freed seat is introduced to both.
-        assert_eq!(room.join(4), Announced { rosters: 3, introductions: 2, failed: 0 });
+        assert_eq!(room.join(4), Announced { rosters: 3, introductions: 2, failed: 0, grants: 0 });
     }
 
     /// Address reuse between guests (Ruling 734 item 4, Ruling 736 item 3), the worst case:
@@ -5062,7 +5062,7 @@ mod tests {
         room.leave(1);
         let (_, late) = room.held.take().unwrap();
         assert_eq!(late.len(), 2);
-        assert_eq!(room.join(2), Announced { rosters: 2, introductions: 1, failed: 0 });
+        assert_eq!(room.join(2), Announced { rosters: 2, introductions: 1, failed: 0, grants: 0 });
         room.settle();
         let new = room.members[1].id;
         assert!(new != old && room.members[1].room == address && room.members[1].socket == socket);
