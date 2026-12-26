@@ -355,3 +355,27 @@ fn a_pair_that_is_only_slow_to_prove_is_never_marked() {
     drain(&mut room, &mut traffic);
     intact(&room, &traffic);
 }
+
+#[test]
+fn expiry_waits_for_cancellation_and_never_fires_on_leave() {
+    let mut room = Room::secure_apart(2, &[(0, 1)]);
+    let now = link(&room, 0, 1).proof_until.max(link(&room, 1, 0).proof_until);
+    let mut sent = 0;
+    let mut take = |path: Path<'_>, _: &[u8]| {
+        sent += usize::from(matches!(path, Path::Hub(_)));
+        true
+    };
+    let pairs = &mut room.members[0].pairs;
+    pairs.begin(now);
+    pairs.tick(now, &mut take);
+    assert!(!pairs.links[0].ended);
+    pairs.end_attempt();
+    pairs.tick(now, &mut take);
+    assert!(pairs.links[0].ended);
+    pairs.tick(now, &mut take);
+    let leaving = &mut room.members[1].pairs;
+    let _ = leaving.leave();
+    leaving.tick(now, &mut take);
+    assert!(!leaving.links[0].ended);
+    assert_eq!(sent, 1);
+}

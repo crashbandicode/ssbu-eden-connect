@@ -3362,7 +3362,7 @@ impl Pairs {
     /// The pair datagrams the socket read on this pass, up to the first that carried a
     /// room packet: that packet. None when the pass's datagrams are used up.
     pub(crate) fn direct(&mut self, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<&[u8]> {
-        let (own, quiet) = (self.own(), self.recovery_held());
+        let (own, quiet) = (self.own(), self.recovery_held(now));
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
         let Self { links, frame, inbox, packet, mail, participant: party, roster, succession, declined, .. } = self;
@@ -3518,7 +3518,7 @@ impl Pairs {
     /// goes back to the host.
     pub(crate) fn tick(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
         self.flush_control(true, send);
-        let quiet = self.recovery_held();
+        let quiet = self.recovery_held(now);
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
         let Self { links, frame, participant: party, .. } = self;
@@ -3881,7 +3881,13 @@ impl Pairs {
 
     /// No recovery while a hand-over is under way, its frozen window and drain included,
     /// or once this guest said it leaves.
-    fn recovery_held(&self) -> bool { self.pending() || self.leaving }
+    fn recovery_held(&self, now: u64) -> bool {
+        // A joint vote starts before begin(), and its queue may already be empty.
+        // Bound an abandoned vote exactly as for participant consent. A follower
+        // also waits until it has handed back its note on the replacement control.
+        self.leaving || self.pending() || self.succession.as_deref().is_some_and(|s| s.owed)
+            || self.joint.as_deref().is_some_and(|joint| now.saturating_sub(joint.since) <= HAND_OVER_MS)
+    }
 
     /// Last in the worker pass, after the room's packets, their acknowledgements and the
     /// hand-over's own work: each link on the host path may send one recovery probe when
@@ -3889,7 +3895,7 @@ impl Pairs {
     /// the socket does not take is not sent again: the adapter counted its slot. A route
     /// proved again is offered to the member over the host.
     pub(crate) fn recover(&mut self, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
-        if self.recovery_held() || !self.outbox.is_empty() { return; }
+        if self.recovery_held(now) || !self.outbox.is_empty() { return; }
         let own = self.own();
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
@@ -7468,6 +7474,9 @@ mod tests {
         let deadline = joint.since + HAND_OVER_MS;
         // No other outgoing frame or succession can mask a missing joint fence.
         pairs.outbox.clear();
+        assert!(pairs.recovery_held(second.now));
+        assert!(pairs.recovery_held(deadline));
+        assert!(!pairs.recovery_held(deadline + 1));
         pairs.relay_consent(true);
         assert!(second.relay_turn(0, true).0.is_empty());
         second.now = deadline;
