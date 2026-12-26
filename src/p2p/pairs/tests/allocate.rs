@@ -268,3 +268,165 @@ fn a_retired_grantee_cannot_keep_a_live_pool_slot() {
         assert_eq!(room.coordinator().pool().allocation_serial(0), None);
     }
 }
+
+// Step S6b (Ruling 812): "stranded" is the hub's own observation of a pair's game data
+// after the pair's fallback, carried through the harness exactly where the room server
+// calls `Seats::carried`. "Proved" has no SSC source (no reachability collection runs);
+// these tests set it through the seam as a collection would.
+
+/// Member `from` sends `to` a room packet while no direct datagram arrives: its wait ends
+/// and the pair falls back to the hub, the unacknowledged packet carried after the fallback.
+fn fall(room: &mut Room, from: usize, to: usize) {
+    room.reach = false;
+    let packet = room.packet(from, to, b"lost");
+    assert!(room.send(from, &packet));
+    room.now += ACK_WAIT_MS;
+    room.pass();
+}
+
+fn rows_hold(rows: &[u8; 8], room: &Room, a: usize, b: usize) -> bool {
+    let (i, j) = (index(room, a), index(room, b));
+    rows[i] & (1 << j) != 0 && rows[j] & (1 << i) != 0
+}
+
+fn stranded(room: &Room, a: usize, b: usize) -> bool { rows_hold(&room.coordinator().routes().evidence.stranded, room, a, b) }
+fn fallen(room: &Room, a: usize, b: usize) -> bool { rows_hold(&room.coordinator().routes().fallen, room, a, b) }
+
+/// A collection's proved legs through the seam; what the hub observed is kept.
+fn prove(room: &mut Room, legs: &[(usize, usize)]) {
+    let mut evidence = room.coordinator().routes().evidence;
+    for &(a, b) in legs {
+        let (i, j) = (index(room, a), index(room, b));
+        evidence.proved[i] |= 1 << j;
+        evidence.proved[j] |= 1 << i;
+    }
+    coordinator_mut(room).evidence(evidence);
+}
+
+#[test]
+fn a_pair_the_hub_carries_after_its_fallback_with_proved_legs_is_granted() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    assert!(!stranded(&room, 1, 2));
+    fall(&mut room, 1, 2);
+    assert!(fallen(&room, 1, 2) && stranded(&room, 1, 2), "the hub carried 1-2 game data after the fallback");
+    assert!(!stranded(&room, 0, 1) && !stranded(&room, 0, 2));
+    // Stranded alone grants nothing: no leg is proved.
+    assert_eq!(room.announce().grants, 0);
+    prove(&mut room, &[(0, 1), (0, 2)]);
+    assert_eq!(room.announce().grants, 3);
+    assert_eq!(granted(&room)[0].relay, Some(room.members[0].id));
+}
+
+#[test]
+fn a_direct_pair_with_zero_rtt_rows_gets_no_relay() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    room.announce();
+    coordinator_mut(&mut room).at(10_000);
+    // Every member reports; nobody has a sampled leg, so every RTT row is zero.
+    for at in 0..3 {
+        let (_, taken) = room.relay_turn(at, true);
+        room.deliver(at, taken);
+    }
+    assert!(room.coordinator().routes().reports > 0);
+    prove(&mut room, &[(0, 1), (0, 2), (1, 2)]);
+    let packet = room.packet(1, 2, b"direct");
+    let forwarded = room.forwarded;
+    assert!(room.send(1, &packet));
+    assert_eq!(room.forwarded, forwarded, "the pair is direct");
+    assert_eq!(room.coordinator().routes().evidence.stranded, [0; 8]);
+    assert_eq!(room.announce().grants, 0);
+    assert!(granted(&room).is_empty());
+}
+
+#[test]
+fn a_member_whose_leg_is_not_in_the_collection_is_never_chosen() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    fall(&mut room, 1, 2);
+    prove(&mut room, &[(0, 1)]);
+    assert_eq!(room.announce().grants, 0);
+    assert!(granted(&room).is_empty() && room.coordinator().routes().hub > 0, "1-2 stays on the hub");
+}
+
+#[test]
+fn evidence_is_dropped_on_consent_change_and_observed_again() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    fall(&mut room, 1, 2);
+    prove(&mut room, &[(0, 1), (0, 2)]);
+    // Another member's row: the pool's consent changes.
+    row(&mut room, 1, true);
+    assert_eq!(room.coordinator().routes().evidence, Evidence::default());
+    assert!(fallen(&room, 1, 2), "the pair is still on the hub");
+    assert_eq!(room.announce().grants, 0);
+    // Its next game data carried on the hub strands it again; the legs need new proof.
+    let packet = room.packet(1, 2, b"again");
+    assert!(room.send(1, &packet));
+    assert!(stranded(&room, 1, 2));
+    assert_eq!(room.announce().grants, 0);
+}
+
+#[test]
+fn evidence_is_dropped_when_the_pair_returns_to_direct() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    fall(&mut room, 1, 2);
+    assert!(stranded(&room, 1, 2));
+    let at = room.now;
+    room.reach = true;
+    run_until(&mut room, at + 8_000);
+    assert_eq!(room.links()[1], (2, 2), "1-2 direct again");
+    assert!(!stranded(&room, 1, 2) && !fallen(&room, 1, 2));
+    prove(&mut room, &[(0, 1), (0, 2)]);
+    assert_eq!(room.announce().grants, 0);
+}
+
+#[test]
+fn evidence_is_dropped_on_roster_change() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    fall(&mut room, 1, 2);
+    prove(&mut room, &[(0, 1), (0, 2)]);
+    room.join(4);
+    assert_eq!(room.coordinator().routes().evidence, Evidence::default(), "a new roster's pool");
+    assert!(fallen(&room, 1, 2), "a pair still on the hub stays fallen");
+    let packet = room.packet(1, 2, b"again");
+    assert!(room.send(1, &packet));
+    assert!(stranded(&room, 1, 2));
+}
+
+#[test]
+fn a_leg_that_falls_back_is_no_longer_proved_and_its_grant_is_released() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    fall(&mut room, 1, 2);
+    prove(&mut room, &[(0, 1), (0, 2)]);
+    assert_eq!(room.announce().grants, 3);
+    // The relay's leg to 2 is lost: its fallback ends that leg's proof.
+    fall(&mut room, 0, 2);
+    assert!(!rows_hold(&room.coordinator().routes().evidence.proved, &room, 0, 2));
+    room.announce();
+    assert!(granted(&room).is_empty());
+    assert_eq!(room.coordinator().pool().allocation_serial(0), None);
+}
+
+#[test]
+fn an_all_off_room_with_a_hub_carried_pair_stays_inert() {
+    let mut room = Room::of(3);
+    room.settle();
+    fall(&mut room, 1, 2);
+    prove(&mut room, &[(0, 1), (0, 2)]);
+    for at in 0..3 { assert!(room.relay_turn(at, true).0.is_empty()); }
+    assert_eq!(room.announce().grants, 0);
+    assert!(granted(&room).is_empty());
+    assert_eq!((room.coordinator().routes().reports, room.coordinator().routes().grants), (0, 0));
+}

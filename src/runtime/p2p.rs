@@ -1667,6 +1667,10 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
         self.hub.heard(member, frame);
     }
 
+    fn carried(&mut self, from: &[u8; MEMBER_ID], to: &[u8; MEMBER_ID], frame: &[u8]) {
+        self.hub.carried(from, to, frame);
+    }
+
     fn departure_vote(&mut self, member: &[u8; MEMBER_ID], frame: &[u8]) {
         if let Some(room) = self.room.as_mut() {
             self.hub.departure_vote(member, frame, now_ms(), &mut Leaving { room: &mut **room, utc_ms: 0 });

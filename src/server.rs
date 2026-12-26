@@ -140,6 +140,9 @@ pub trait Seats<A> {
     fn member(&mut self, _seat: u64, _room: Ip) -> Sealed { Sealed::Unused }
     /// A frame that the member with this identity sent the host on its sealed channel.
     fn heard(&mut self, _member: &[u8; MEMBER_ID], _frame: &[u8]) {}
+    /// This host forwarded pair `frame` from the member `from` to the member `to`. The host
+    /// does not open it.
+    fn carried(&mut self, _from: &[u8; MEMBER_ID], _to: &[u8; MEMBER_ID], _frame: &[u8]) {}
     /// Only the old control can vote. Never fall back to current-member handling.
     fn departure_vote(&mut self, _member: &[u8; MEMBER_ID], _frame: &[u8]) {}
     /// Drop the old control even when certification has settled or is paused.
@@ -991,6 +994,9 @@ impl<S: Socket> Server<S> {
                                 if !self.budget.packet(&message).is_some_and(|packet| self.host.peer_mut(to).send(0, &packet).is_ok()) {
                                     self.delivery.failures += 1;
                                     self.host.peer_mut(to).disconnect_later(0);
+                                } else if let (Some((from, frame)), Some(dest)) = (message[1..].split_first_chunk::<MEMBER_ID>(), body.first_chunk::<MEMBER_ID>()) {
+                                    // The coordinator's own observation of this pair on the hub.
+                                    seats.carried(from, dest, frame);
                                 }
                             }
                             None => self.delivery.rejected += 1,

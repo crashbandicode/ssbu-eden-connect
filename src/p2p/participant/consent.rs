@@ -126,7 +126,11 @@ impl Coordinator {
             .and_then(|intent| self.pool.record_intent(intent));
         match counted {
             None => self.ignored = self.ignored.saturating_add(1),
-            Some(changed) => self.changed |= changed,
+            Some(changed) => {
+                // Selection evidence is scoped to the consent it was taken under (S6b).
+                if changed { self.consent_changed(); }
+                self.changed |= changed;
+            }
         }
         true
     }

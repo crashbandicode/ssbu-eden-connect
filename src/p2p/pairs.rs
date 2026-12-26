@@ -520,6 +520,12 @@ impl Hub {
         Some(member)
     }
 
+    /// The room server forwarded pair `frame` from member `from` to member `to` (step S6b):
+    /// the coordinator's own observation of a pair on the hub. Nothing without relay state.
+    pub(crate) fn carried(&mut self, from: &Id, to: &Id, frame: &[u8]) {
+        if let Some(coordinator) = self.participant.as_deref_mut().and_then(|party| party.coordinator.as_deref_mut()) { coordinator.carried(from, to, frame); }
+    }
+
     /// A frame a member sent the host on its sealed channel: its voting key, once. The
     /// adapter takes it only from the member's own committed seat. Off the admission path:
     /// nothing waits for it.
@@ -1232,8 +1238,11 @@ impl Hub {
             // keeps none here: consent carried through a hand-over is step S8c.
             if self.taken.is_none() {
                 let grant = self.seats[0].control.grant();
-                let pool = consent::Coordinator::new(roster, grant.room, grant.coordinator_generation, grant.capacity);
-                self.participant.get_or_insert_with(Participant::new).coordinator = pool;
+                let mut pool = consent::Coordinator::new(roster, grant.room, grant.coordinator_generation, grant.capacity);
+                let party = self.participant.get_or_insert_with(Participant::new);
+                // Pairs still on the hub stay fallen; no selection evidence crosses (S6b).
+                if let (Some(pool), Some(old)) = (pool.as_deref_mut(), party.coordinator.as_deref()) { pool.keep_fallen(old); }
+                party.coordinator = pool;
             }
             // A returning member has no ENet identity until its Join. Its CONNECT
             // greeting, not a regular worker turn, must seal the first roster.
@@ -3544,6 +3553,8 @@ mod tests {
                     Wire::Hub(to, frame) => {
                         self.forwarded += 1;
                         let Some(index) = self.members.iter().position(|member| member.id == to) else { continue };
+                        // As the room server does once it forwarded the frame (S6b).
+                        self.hub.carried(&id, &to, &frame);
                         let (now, member) = (self.now, &mut self.members[index]);
                         let body = [&id[..], &frame[..]].concat();
                         let got = member.pairs.relayed(&body, now, &mut |path, frame| { replies.push(wire_of(path, frame)); true }).map(<[u8]>::to_vec);

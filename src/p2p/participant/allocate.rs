@@ -21,7 +21,15 @@
 //! Where the coordinator learns which pairs lack a direct path and which legs are proved
 //! is the `Evidence` seam below. The core keeps the reports' rows to itself (it ranks, the
 //! caller qualifies). R812 requires independent reachability and hub-fallback observations.
-//! Until S6b fills that seam, every stranded pair stays on the hub.
+//!
+//! Stranded (S6b, Ruling 812 (i)): the coordinator itself carries the pair's game data on
+//! the hub after the pair's fallback (`Coordinator::carried`, from the room server's
+//! forwarding of an authenticated member's frame). The pair frame's kind is read from its
+//! plain header only; nothing is opened, counted or timed. A fallback also ends the proof
+//! of that pair's own leg; an accept (one end lets direct packets in again) ends the
+//! pair's fallback. Proved legs (Ruling 812 (ii)) have no SSC source yet: SSC runs no
+//! reachability collection (its successor graph is empty), so `proved` stays empty in the
+//! product and every stranded pair stays on the hub.
 use std::time::Instant;
 
 use eden_mainline_adapter::secure::{
@@ -42,6 +50,13 @@ const REPORT: &[u8; 6] = b"EDMI\x01\x0f";
 
 /// The most members a roster holds (the core's report has one RTT per roster index).
 const MEMBERS: usize = 8;
+
+/// The plain header of a current pair frame and the pair kinds the hub can see in it
+/// (core `pair_session.rs`: `CURRENT`, `DATA`, `ACCEPT`, `FALLBACK`). Wire values, read only.
+const PAIR: &[u8; 5] = b"EDMT\x02";
+const PAIR_DATA: u8 = 1;
+const PAIR_ACCEPT: u8 = 3;
+const PAIR_FALLBACK: u8 = 4;
 
 /// Whether some member of `roster` may relay under `consent`. An all-Off room: no report,
 /// no grant.
@@ -85,6 +100,9 @@ impl Evidence {
     fn bit(rows: &[u8; MEMBERS], a: usize, b: usize) -> bool { rows[a] & (1 << b) != 0 && rows[b] & (1 << a) != 0 }
     fn proved(&self, a: usize, b: usize) -> bool { Self::bit(&self.proved, a, b) }
     fn stranded(&self, a: usize, b: usize) -> bool { Self::bit(&self.stranded, a, b) && !self.proved(a, b) }
+    fn set(rows: &mut [u8; MEMBERS], a: usize, b: usize, on: bool) {
+        if on { rows[a] |= 1 << b; rows[b] |= 1 << a; } else { rows[a] &= !(1 << b); rows[b] &= !(1 << a); }
+    }
 }
 
 /// One allocation the coordinator made: its pool slot and serial (read before any grant
@@ -106,6 +124,9 @@ pub(crate) const RELAY_BIT: u8 = 0b100;
 /// The coordinator's S6 state beside its pool (on the heap inside `consent::Coordinator`).
 pub(crate) struct Routes {
     pub(crate) evidence: Evidence,
+    /// Pairs whose fallback the hub carried and whose return it has not (by roster index,
+    /// both bits). Pair state, not evidence: it only says which hub-carried data counts.
+    pub(crate) fallen: [u8; MEMBERS],
     pub(crate) granted: [Option<Granted>; 3],
     clock: Instant,
     #[cfg(test)]
@@ -120,7 +141,7 @@ pub(crate) struct Routes {
 
 impl Default for Routes {
     fn default() -> Self {
-        Self { evidence: Evidence::default(), granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None, reports: 0, unreported: 0, hub: 0, grants: 0 }
+        Self { evidence: Evidence::default(), fallen: [0; MEMBERS], granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None, reports: 0, unreported: 0, hub: 0, grants: 0 }
     }
 }
 
@@ -147,6 +168,47 @@ impl consent::Coordinator {
     /// The evidence seam: what an approved source says of the members' legs.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn evidence(&mut self, evidence: Evidence) { self.routes.evidence = evidence; }
+
+    /// The room server carried pair `frame` from authenticated member `from` to member `to`
+    /// on the hub (Ruling 812 (i)). A fallback marks the pair fallen and ends its own leg's
+    /// proof; game data carried while it is fallen strands it; an accept ends both (the
+    /// pair is returning to direct, and a later loss sends a new fallback). Anything else,
+    /// or a member outside this roster, changes nothing. Worker thread, no allocation.
+    #[inline(never)]
+    pub(crate) fn carried(&mut self, from: &Id, to: &Id, frame: &[u8]) {
+        let Some(kind) = frame.strip_prefix(PAIR).and_then(<[u8]>::first) else { return };
+        let members = self.roster.members();
+        let (Ok(a), Ok(b)) = (members.binary_search(from), members.binary_search(to)) else { return };
+        if a == b { return; }
+        let routes = &mut self.routes;
+        match *kind {
+            PAIR_FALLBACK => {
+                Evidence::set(&mut routes.fallen, a, b, true);
+                Evidence::set(&mut routes.evidence.proved, a, b, false);
+            }
+            PAIR_DATA if Evidence::bit(&routes.fallen, a, b) => Evidence::set(&mut routes.evidence.stranded, a, b, true),
+            PAIR_ACCEPT => {
+                Evidence::set(&mut routes.fallen, a, b, false);
+                Evidence::set(&mut routes.evidence.stranded, a, b, false);
+            }
+            _ => (),
+        }
+    }
+
+    /// A new roster's pool keeps the fallen pairs of `old` whose members it still holds;
+    /// no evidence crosses (their next hub-carried data strands them again).
+    pub(crate) fn keep_fallen(&mut self, old: &consent::Coordinator) {
+        let (before, now) = (old.roster.members(), self.roster.members());
+        for (a, first) in before.iter().enumerate() {
+            for (b, second) in before.iter().enumerate().skip(a + 1) {
+                if !Evidence::bit(&old.routes.fallen, a, b) { continue; }
+                if let (Ok(x), Ok(y)) = (now.binary_search(first), now.binary_search(second)) { Evidence::set(&mut self.routes.fallen, x, y, true); }
+            }
+        }
+    }
+
+    /// The pool's consent changed: no evidence outlives it.
+    pub(crate) fn consent_changed(&mut self) { self.routes.evidence = Evidence::default(); }
 
     /// The allocations this coordinator holds.
     #[cfg_attr(not(test), allow(dead_code))]
