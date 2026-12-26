@@ -6,8 +6,7 @@
 //! racing `clear` or a later visit gets nothing rather than a mix. No reader locks, waits or
 //! allocates, so all of them are safe inside native callbacks.
 //!
-//! Nothing owns this table yet: until a visit publishes, the owner stays 0 and every reader
-//! answers None.
+//! Until a visit publishes, the owner stays 0 and no route is usable.
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Release}};
 
@@ -16,6 +15,11 @@ use crate::relay::quickplay::eden_nso::Conversion;
 
 /// The auth host's port; the table stores only its address.
 pub const AUTH_PORT: u16 = 443;
+
+/// The sole candidate for the Eden Secure experiment. This is the native Secure
+/// port (tcp_boundary::Service::Secure), not a discovery mechanism. An unknown
+/// reply port ends this handoff. Never substitute a port or try another listener.
+pub(super) const SECURE_PORT: u16 = 60001;
 
 /// Most peer literals one live station generation admits. A full table refuses; it never evicts.
 pub const MAX_PEERS: usize = 16;
@@ -46,8 +50,8 @@ pub struct Secure {
 /// destination is the visit's auth route address (P2 C18).
 const MAPPED: u64 = 1 << 16;
 
-/// A local Secure literal (private, loopback or link-local): the server's own name for itself
-/// behind its NAT, as OpenSmash's virtual service address is. Only such a literal is mapped.
+/// A private, loopback or link-local literal may name a server behind NAT.
+/// This class alone does not authorize a destination.
 pub fn local(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip.is_loopback() || ip.is_link_local()
 }
@@ -177,6 +181,11 @@ impl PandoRoutes {
     pub fn admits_datagram(&self, owner: u64, ip: Ipv4Addr, port: u16) -> bool {
         if port == 0 || ip.is_unspecified() { return false; }
         self.read(owner, || {
+            // Primary NAT aliases Auth in option B. The stream ports stay closed
+            // to UDP even between handoffs, on both send and receive.
+            if matches!(port, AUTH_PORT | SECURE_PORT) && self.auth.load(Acquire) == ip.to_bits() {
+                return None;
+            }
             (self.nat.iter().any(|slot| slot.load(Acquire) == ip.to_bits())
                 || self.current_peer(ip)).then_some(())
         }).is_some()
@@ -203,7 +212,8 @@ impl PandoRoutes {
 
     /// Sample the revision before the owner. A later publish changes both, even
     /// when the next owner uses exactly the same address and station generation.
-    pub fn record_secure(&self, owner: u64, ip: Ipv4Addr, port: u16, generation: u32) -> bool {
+    #[cfg(test)]
+    fn record_secure(&self, owner: u64, ip: Ipv4Addr, port: u16, generation: u32) -> bool {
         let old = self.revision.load(Acquire);
         if port == 0 || StationClass::of(ip) == StationClass::Unusable
             || generation <= (old >> 32) as u32 || !self.owner_is(owner) { return false; }
@@ -211,6 +221,7 @@ impl PandoRoutes {
         self.finish_station(owner, next, ip, port, false)
     }
 
+    /// A literal may request the visit host's Secure service only.
     /// The `secure_station` hook: each handoff of this visit is the next station generation
     /// (the first is 1). Gives the generation it recorded; None while another write is in
     /// flight, at the last generation, or for an unusable endpoint. Never waits.
@@ -220,11 +231,10 @@ impl PandoRoutes {
         self.record(owner, ip, port, false)
     }
 
-    /// P2 C18: a handoff whose literal is `local` (the server's own address behind its NAT).
-    /// The station keeps the game's literal and port, and its destination is this visit's
-    /// published auth route address, read inside this owner-checked write: never an address
-    /// from the reply, never a name. No auth route, or a literal that is not local: the
-    /// handoff fails like an unusable one (the previous station is revoked).
+    /// A local handoff may use only the native Secure listener at the pinned address.
+    /// Keep the game's literal and port for comparison. The destination comes
+    /// from the visit's published Auth field under the same owner. A bad
+    /// replacement revokes the old station without rewriting the Auth field.
     pub fn record_mapped_handoff(&self, owner: u64, guest: Ipv4Addr, port: u16) -> Option<u32> {
         self.record(owner, guest, port, true)
     }
@@ -233,8 +243,12 @@ impl PandoRoutes {
         let old = self.revision.load(Acquire);
         if !self.owner_is(owner) { return None; }
         let previous = (old >> 32) as u32;
-        let usable = if mapped { local(ip) && self.auth.load(Acquire) != 0 } else { StationClass::of(ip) != StationClass::Unusable };
-        let generation = previous.checked_add(1).filter(|_| port != 0 && usable);
+        // Treat the handoff as a request for the fixed Secure service. A
+        // different public literal must not bypass the local mapping rule.
+        let auth = self.auth.load(Acquire);
+        let usable = port == SECURE_PORT && auth != 0
+            && if mapped { local(ip) } else { !local(ip) && ip.to_bits() == auth };
+        let generation = previous.checked_add(1).filter(|_| usable);
         let next = self.begin_station(old, generation.unwrap_or(previous))?;
         let Some(generation) = generation else {
             self.finish_station(owner, next, Ipv4Addr::UNSPECIFIED, 0, false);
@@ -385,7 +399,7 @@ mod tests {
         use super::super::{secure_endpoint, visit::StreamNote};
         let station = Ipv4Addr::new(203, 0, 114, 20);
         let routes = PandoRoutes::new();
-        assert!(routes.publish(OWNER, AUTH, [NAT1, Ipv4Addr::UNSPECIFIED]));
+        assert!(routes.publish(OWNER, station, [NAT1, Ipv4Addr::UNSPECIFIED]));
         let (address, form, handoff) = secure_endpoint(None, Some(b"prudps:/address=203.0.114.20;port=60001;sid=1")).unwrap();
         assert_eq!((form, handoff), (StreamNote::SecureText, super::super::Handoff::Direct));
         assert_eq!(routes.record_handoff(OWNER + 1, *address.ip(), address.port()), None, "another visit");
@@ -459,15 +473,71 @@ mod tests {
         let routes = PandoRoutes::new();
         assert!(routes.publish(OWNER, AUTH, [NAT1, NAT2]));
         for guest in [Ipv4Addr::new(192, 168, 1, 2), Ipv4Addr::new(172, 16, 0, 1), Ipv4Addr::LOCALHOST, Ipv4Addr::new(169, 254, 1, 1)] {
-            let generation = routes.record_mapped_handoff(OWNER, guest, 5000).unwrap();
+            let generation = routes.record_mapped_handoff(OWNER, guest, 60001).unwrap();
             let station = routes.secure(OWNER).unwrap();
-            assert_eq!((station.ip, station.guest, station.port, station.generation), (AUTH, guest, 5000, generation));
+            assert_eq!((station.ip, station.guest, station.port, station.generation), (AUTH, guest, 60001, generation));
             assert_ne!(station.ip, guest);
         }
         // A direct (global) handoff afterwards is unmapped again.
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(5));
-        assert_eq!(routes.secure(OWNER), Some(Secure { ip: SECURE, guest: SECURE, port: 4433, generation: 5 }));
-        assert_eq!(routes.stream(OWNER, "203.0.113.20", 4433).map(|s| s.address), Some(SocketAddrV4::new(SECURE, 4433)));
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(5));
+        assert_eq!(routes.secure(OWNER), Some(Secure { ip: AUTH, guest: AUTH, port: 60001, generation: 5 }));
+        assert_eq!(routes.stream(OWNER, "203.0.113.10", 60001).map(|s| s.address), Some(SocketAddrV4::new(AUTH, 60001)));
+    }
+
+    #[test]
+    fn the_reply_cannot_select_another_listener_on_the_visit_host() {
+        let routes = PandoRoutes::new();
+        // Option B publishes the same host for Auth and primary NAT.
+        let host = Ipv4Addr::new(203, 0, 114, 20);
+        let guest = Ipv4Addr::new(10, 0, 5, 7);
+        assert!(routes.publish(OWNER, host, [host, Ipv4Addr::UNSPECIFIED]));
+        let mut generation = 0;
+        for port in [0, 1, 22, 80, AUTH_PORT, 5000, 60000, 60002, u16::MAX] {
+            generation += 1;
+            assert_eq!(routes.record_mapped_handoff(OWNER, guest, 60001), Some(generation));
+            assert_eq!(routes.record_mapped_handoff(OWNER, guest, port), None);
+            assert_eq!(routes.secure(OWNER), None);
+            assert_eq!(routes.stream(OWNER, "10.0.5.7", port), None);
+            assert!(!routes.clears_verification(Some(OWNER), Some(OWNER), Some(generation)));
+            // A direct literal must not bypass the mapped port policy.
+            assert_eq!(routes.record_handoff(OWNER, host, port), None);
+            assert_eq!(routes.auth(OWNER), Some(host));
+        }
+        assert_eq!(routes.record_mapped_handoff(OWNER, host, 60001), None);
+        assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::new(203, 0, 114, 21), 60001), None);
+        assert_eq!(routes.record_handoff(OWNER, guest, 60001), None);
+        assert_eq!(routes.record_handoff(OWNER, host, 60001), Some(generation + 1));
+        let old = generation + 1;
+        assert_eq!(routes.record_mapped_handoff(OWNER, guest, 60001), Some(old + 1));
+        let mapped = routes.stream_url(OWNER, "https://10.0.5.7:60001/").unwrap();
+        assert_eq!(mapped.pinned(Some(old)), None);
+        assert_eq!(mapped.pinned(Some(old + 1)), Some(SocketAddrV4::new(host, 60001)));
+        assert!(routes.clear(OWNER));
+        let next = Ipv4Addr::new(203, 0, 114, 21);
+        assert!(routes.publish(OWNER + 1, next, [next, Ipv4Addr::UNSPECIFIED]));
+        assert_eq!(routes.record_mapped_handoff(OWNER, guest, 60001), None);
+        assert_eq!(routes.record_handoff(OWNER + 1, host, 60001), None);
+        assert_eq!(routes.record_mapped_handoff(OWNER + 1, guest, 60001), Some(1));
+        assert_eq!(routes.secure(OWNER + 1).unwrap().ip, next);
+    }
+
+    #[test]
+    fn primary_nat_and_auth_sharing_an_address_does_not_open_stream_ports_to_udp() {
+        let routes = PandoRoutes::new();
+        let guest = Ipv4Addr::LOCALHOST;
+        assert!(routes.publish(OWNER, AUTH, [AUTH, Ipv4Addr::UNSPECIFIED]));
+        let check = || {
+            assert!(!routes.admits_datagram(OWNER, AUTH, AUTH_PORT));
+            assert!(!routes.admits_datagram(OWNER, AUTH, 60001));
+            assert!(!routes.admits_datagram(OWNER, guest, 60001));
+            assert!(routes.admits_datagram(OWNER, AUTH, 10025));
+        };
+        check();
+        assert_eq!(routes.record_mapped_handoff(OWNER, guest, 60001), Some(1));
+        check();
+        assert!(routes.declined_secure(OWNER, SocketAddrV4::new(AUTH, 60001)));
+        assert_eq!(routes.record_mapped_handoff(OWNER, guest, AUTH_PORT), None);
+        check();
     }
 
     trait Endpoints {
@@ -630,14 +700,14 @@ mod tests {
             assert_eq!(routes.datagram(OWNER, at(ip, port)), None, "{ip}:{port}");
         }
         for owner in [0, EDITING, OWNER + 1] { assert_eq!(routes.datagram(owner, at(NAT1, 10025)), None); }
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
-        assert_eq!(routes.datagram(OWNER, at(SECURE, 4433)), None, "Secure is stream-only");
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(1));
+        assert_eq!(routes.datagram(OWNER, at(AUTH, 60001)), None, "Secure is stream-only");
         assert_eq!(routes.convert(OWNER, peer(1)), Conversion::Refused);
         assert!(routes.admit_peer(OWNER, peer(1), 1));
         assert_eq!(routes.convert(OWNER, peer(1)), Conversion::Route(peer(1)));
         assert_eq!(routes.datagram(OWNER, at(peer(1), 7000)), Some(at(peer(1), 7000)));
         // A repeated handoff ends the peer's station; a revoked one routes no peer at all.
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(2));
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(2));
         assert_eq!(routes.datagram(OWNER, at(peer(1), 7000)), None, "stale station");
         assert_eq!(routes.convert(OWNER, peer(1)), Conversion::Refused);
         assert!(routes.admit_peer(OWNER, peer(1), 2));
@@ -662,19 +732,17 @@ mod tests {
             assert_eq!(routes.datagram(owner, target), None);
         };
         check(OWNER);
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(1));
         check(OWNER);
         check(OWNER);
-        assert_eq!(routes.record_handoff(OWNER, literal, 4433), Some(2));
-        assert_eq!(routes.convert(OWNER, literal), Conversion::Route(literal));
-        assert!(routes.stream(OWNER, "203.0.114.42", 4433).is_some());
-        assert_eq!(routes.stream(OWNER, "203.0.114.42", 7000), None);
-        assert_eq!(routes.datagram(OWNER, target), None);
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(3));
+        assert_eq!(routes.record_handoff(OWNER, literal, 60001), None);
+        check(OWNER);
+        assert_eq!(routes.stream(OWNER, "203.0.114.42", 60001), None);
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(2));
         check(OWNER);
         assert!(routes.clear(OWNER));
         assert!(routes.publish(OWNER + 1, AUTH, [NAT1, NAT2]));
-        assert_eq!(routes.record_handoff(OWNER + 1, SECURE, 4433), Some(1));
+        assert_eq!(routes.record_handoff(OWNER + 1, AUTH, 60001), Some(1));
         check(OWNER);
         check(OWNER + 1);
     }
@@ -835,32 +903,32 @@ mod tests {
     #[test]
     fn each_handoff_is_the_next_generation_of_its_visit_only() {
         let routes = PandoRoutes::new();
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), None, "no visit");
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), None, "no visit");
         assert!(routes.publish(OWNER, AUTH, [NAT1, NAT2]));
-        assert_eq!(routes.record_handoff(OWNER + 1, SECURE, 4433), None, "another visit");
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 0), None);
+        assert_eq!(routes.record_handoff(OWNER + 1, AUTH, 60001), None, "another visit");
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 0), None);
         assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::BROADCAST, 4433), None);
         assert_eq!(routes.secure(OWNER), None, "a failed handoff leaves nothing");
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(1));
         // A later handoff replaces the station; the earlier generation's peers expire.
         assert!(routes.admit_peer(OWNER, peer(1), 1));
         let other = Ipv4Addr::new(192, 168, 0, 2);
-        assert_eq!(routes.record_handoff(OWNER, other, 9000), Some(2));
-        assert_eq!(routes.secure(OWNER), Some(Secure { ip: other, guest: other, port: 9000, generation: 2 }));
+        assert_eq!(routes.record_mapped_handoff(OWNER, other, 60001), Some(2));
+        assert_eq!(routes.secure(OWNER), Some(Secure { ip: AUTH, guest: other, port: 60001, generation: 2 }));
         assert!(!routes.admits_datagram(OWNER, peer(1), 7000));
         // The next visit counts from 1 again and inherits nothing.
         assert!(routes.clear(OWNER));
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), None, "a cleared visit");
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), None, "a cleared visit");
         assert!(routes.publish(OWNER + 1, AUTH, [NAT1, NAT2]));
         assert_eq!(routes.secure(OWNER + 1), None);
-        assert_eq!(routes.record_handoff(OWNER + 1, SECURE, 4433), Some(1));
+        assert_eq!(routes.record_handoff(OWNER + 1, AUTH, 60001), Some(1));
     }
 
     #[test]
     fn a_bad_replacement_revokes_the_station_and_its_peers_only() {
-        for (ip, port) in [(Ipv4Addr::UNSPECIFIED, 0), (SECURE, 0), (Ipv4Addr::BROADCAST, 4433)] {
+        for (ip, port) in [(Ipv4Addr::UNSPECIFIED, 0), (AUTH, 0), (Ipv4Addr::BROADCAST, 4433)] {
             let routes = published();
-            assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
+            assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(1));
             assert!(routes.admit_peer(OWNER, peer(1), 1));
             assert_eq!(routes.record_handoff(OWNER + 1, ip, port), None);
             assert!(routes.secure(OWNER).is_some());
@@ -875,7 +943,7 @@ mod tests {
             assert_eq!(routes.auth(OWNER), Some(AUTH));
             assert!(routes.admits_datagram(OWNER, NAT1, 7000));
 
-            assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(2));
+            assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(2));
             assert!(!routes.admit_peer(OWNER, peer(2), 1));
             assert!(!routes.admits_datagram(OWNER, peer(1), 7000));
             assert!(routes.admit_peer(OWNER, peer(2), 2));
@@ -886,7 +954,7 @@ mod tests {
     fn the_last_handoff_generation_fails_closed_without_wrapping() {
         let routes = published();
         assert!(routes.record_secure(OWNER, SECURE, 4433, u32::MAX));
-        assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::new(192, 168, 0, 2), 9000), None);
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), None);
         assert_eq!(routes.secure(OWNER), None);
     }
 
@@ -912,21 +980,21 @@ mod tests {
     #[test]
     fn only_the_current_secure_literal_on_its_port_maps_to_itself() {
         let routes = published();
-        assert_eq!(routes.stream_ip(OWNER, "203.0.113.20", 4433), None, "before the handoff");
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
-        assert_eq!(routes.stream_ip(OWNER, "203.0.113.20", 4433), Some(SECURE));
-        assert_eq!(routes.stream_ip(OWNER + 1, "203.0.113.20", 4433), None, "another visit");
-        for (host, port) in [("203.0.113.20", 4434), ("203.0.113.20", AUTH_PORT), ("203.0.113.21", 4433),
-            ("203.0.113.020", 4433), (" 203.0.113.20", 4433)]
+        assert_eq!(routes.stream_ip(OWNER, "203.0.113.10", 60001), None, "before the handoff");
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(1));
+        assert_eq!(routes.stream_ip(OWNER, "203.0.113.10", 60001), Some(AUTH));
+        assert_eq!(routes.stream_ip(OWNER + 1, "203.0.113.10", 60001), None, "another visit");
+        for (host, port) in [("203.0.113.10", 4434), ("203.0.113.10", AUTH_PORT), ("203.0.113.21", 60001),
+            ("203.0.113.010", 60001), (" 203.0.113.10", 60001)]
         {
             assert_eq!(routes.stream_ip(OWNER, host, port), None, "{host}:{port}");
         }
         // A later handoff replaces it; the old literal no longer maps.
-        assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::new(192, 168, 0, 2), 9000), Some(2));
-        assert_eq!(routes.stream_ip(OWNER, "203.0.113.20", 4433), None);
-        assert_eq!(routes.stream_ip(OWNER, "192.168.0.2", 9000), Some(Ipv4Addr::new(192, 168, 0, 2)));
+        assert_eq!(routes.record_mapped_handoff(OWNER, Ipv4Addr::new(192, 168, 0, 2), 60001), Some(2));
+        assert_eq!(routes.stream_ip(OWNER, "203.0.113.10", 60001), None);
+        assert_eq!(routes.stream_ip(OWNER, "192.168.0.2", 60001), Some(AUTH));
         assert!(routes.clear(OWNER));
-        assert_eq!(routes.stream_ip(OWNER, "192.168.0.2", 9000), None);
+        assert_eq!(routes.stream_ip(OWNER, "192.168.0.2", 60001), None);
     }
 
     #[test]
@@ -936,11 +1004,11 @@ mod tests {
         assert_eq!(routes.url_address(OWNER, &auth), Some(SocketAddrV4::new(AUTH, AUTH_PORT)));
         let explicit = format!("https://{}:443?x", super::super::AUTH_NAME.to_str().unwrap());
         assert_eq!(routes.url_address(OWNER, &explicit), Some(SocketAddrV4::new(AUTH, AUTH_PORT)));
-        assert_eq!(routes.url_address(OWNER, "https://203.0.113.20:4433/"), None, "before the handoff");
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
-        assert_eq!(routes.url_address(OWNER, "https://203.0.113.20:4433/"), Some(SocketAddrV4::new(SECURE, 4433)));
-        for url in ["http://203.0.113.20:4433/", "https://203.0.113.20/", "https://203.0.113.20:x/",
-            "https://203.0.113.10/", "https://pandoproject.net/", "203.0.113.20:4433", ""]
+        assert_eq!(routes.url_address(OWNER, "https://203.0.113.10:60001/"), None, "before the handoff");
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(1));
+        assert_eq!(routes.url_address(OWNER, "https://203.0.113.10:60001/"), Some(SocketAddrV4::new(AUTH, 60001)));
+        for url in ["http://203.0.113.10:60001/", "https://203.0.113.10/", "https://203.0.113.10:x/",
+            "https://203.0.113.21/", "https://pandoproject.net/", "203.0.113.10:60001", ""]
         {
             assert_eq!(routes.url_address(OWNER, url), None, "{url}");
         }
@@ -967,26 +1035,26 @@ mod tests {
             ("", StreamNote::Url),
             (&format!("https://{name}:80/"), StreamNote::Name),
             ("https://pandoproject.net/", StreamNote::Name),
-            ("https://203.0.113.20:4433/", StreamNote::Station),
+            ("https://203.0.113.10:60001/", StreamNote::Station),
         ] {
             assert_eq!(routes.stream_check(OWNER, url), Err(class), "{url}");
             assert_eq!(routes.stream_url(OWNER, url), None, "{url}");
         }
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
-        assert_eq!(routes.stream_check(OWNER, "https://203.0.113.20:4433/").map(|s| s.station), Ok(1));
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(1));
+        assert_eq!(routes.stream_check(OWNER, "https://203.0.113.10:60001/").map(|s| s.station), Ok(1));
     }
 
     #[test]
     fn a_secure_stream_holds_only_the_generation_its_websocket_pinned() {
         let routes = published();
-        let url = "https://203.0.113.20:4433/";
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
+        let url = "https://203.0.113.10:60001/";
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(1));
         // Run start pins the station its URL names.
         let start = routes.stream_url(OWNER, url).unwrap();
-        assert_eq!(start, Stream { address: SocketAddrV4::new(SECURE, 4433), station: 1 });
+        assert_eq!(start, Stream { address: SocketAddrV4::new(AUTH, 60001), station: 1 });
         let pinned = Some(start.station);
         // Parse and connect in the same generation pass.
-        assert_eq!(routes.stream(OWNER, "203.0.113.20", 4433).unwrap().pinned(pinned), Some(start.address));
+        assert_eq!(routes.stream(OWNER, "203.0.113.10", 60001).unwrap().pinned(pinned), Some(start.address));
         assert_eq!(routes.stream_url(OWNER, url).unwrap().pinned(None), None, "nothing pinned");
         // The auth role never satisfies a Secure pin, nor the reverse.
         let auth = routes.stream(OWNER, super::super::AUTH_NAME.to_str().unwrap(), AUTH_PORT).unwrap();
@@ -994,18 +1062,18 @@ mod tests {
         assert_eq!(auth.pinned(pinned), None);
         assert_eq!(start.pinned(Some(AUTH_STREAM)), None);
         // A repeat handoff to the same tuple is a new station: the pinned stream ends.
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(2));
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(2));
         assert_eq!(routes.stream_url(OWNER, url).unwrap().pinned(pinned), None);
         // A revoked station gives no stream at all.
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 0), None);
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 0), None);
         assert_eq!(routes.stream_url(OWNER, url), None);
-        // NAT, peers and the auth address never stand in for the Secure literal.
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(3));
+        // NAT, peers and other literals never stand in for the Secure literal.
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(3));
         assert!(routes.admit_peer(OWNER, peer(1), 3));
-        for host in ["203.0.113.11", "203.0.113.10", "10.0.0.1"] {
-            assert_eq!(routes.stream(OWNER, host, 4433), None, "{host}");
+        for host in ["203.0.113.11", "203.0.113.20", "10.0.0.1"] {
+            assert_eq!(routes.stream(OWNER, host, 60001), None, "{host}");
         }
-        assert_eq!(routes.stream(OWNER, &peer(1).to_string(), 4433), None);
+        assert_eq!(routes.stream(OWNER, &peer(1).to_string(), 60001), None);
     }
 
     #[test]
@@ -1016,15 +1084,15 @@ mod tests {
         assert!(routes.clears_verification(visit, visit, Some(AUTH_STREAM)));
         // No Secure station yet: a Secure pin has nothing current to match.
         assert!(!routes.clears_verification(visit, visit, Some(1)));
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(1));
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(1));
         assert!(routes.clears_verification(visit, visit, Some(1)));
         assert!(routes.clears_verification(visit, visit, Some(AUTH_STREAM)), "auth stays current");
         // A repeated handoff (even to the same tuple) makes the old pin stale.
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(2));
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(2));
         assert!(!routes.clears_verification(visit, visit, Some(1)));
         assert!(routes.clears_verification(visit, visit, Some(2)));
         // A revoked station clears nothing for its Secure pin.
-        assert_eq!(routes.record_handoff(OWNER, SECURE, 0), None);
+        assert_eq!(routes.record_handoff(OWNER, AUTH, 0), None);
         assert!(!routes.clears_verification(visit, visit, Some(2)));
         assert!(!routes.clears_verification(visit, visit, Some(3)), "a pin never runs ahead");
     }

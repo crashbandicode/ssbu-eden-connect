@@ -187,6 +187,8 @@ pub enum StreamNote {
     SecureMalformed,
     SecureName,
     SecurePortZero,
+    /// A non-zero port other than the sole Secure listener for the Eden experiment.
+    SecurePort,
     SecureUnusable,
     SecureOwner,
     /// The station parser got a literal this visit's table does not route (P2 C17).
@@ -233,7 +235,7 @@ pub enum StreamNote {
 impl StreamNote {
     pub const ALL: [Self; NOTE_CLASSES] = [Self::NameMapped, Self::StationAuth, Self::StationName, Self::Auth,
                                 Self::SecureCache, Self::SecureText, Self::SecureMapped, Self::SecureMissing,
-                                Self::SecureMalformed, Self::SecureName, Self::SecurePortZero, Self::SecureUnusable,
+                                Self::SecureMalformed, Self::SecureName, Self::SecurePortZero, Self::SecurePort, Self::SecureUnusable,
                                 Self::SecureOwner, Self::StationLiteral, Self::StationKept, Self::StationKeptLocal,
                                 Self::Secure, Self::Owner, Self::Url, Self::Name, Self::Route, Self::Station,
                                 Self::Connect, Self::Pin, Self::TcpSecure, Self::TcpOther,
@@ -253,6 +255,7 @@ impl StreamNote {
             Self::SecureMalformed => "pando secure handoff ended reason=malformed",
             Self::SecureName => "pando secure handoff ended reason=name",
             Self::SecurePortZero => "pando secure handoff ended reason=port_zero",
+            Self::SecurePort => "pando secure handoff ended reason=port",
             Self::SecureUnusable => "pando secure handoff ended reason=unusable",
             Self::SecureOwner => "pando secure handoff ended reason=owner",
             Self::StationLiteral => "pando station ended reason=literal",
@@ -279,7 +282,7 @@ impl StreamNote {
 }
 
 /// How many `StreamNote` classes there are.
-pub const NOTE_CLASSES: usize = 32;
+pub const NOTE_CLASSES: usize = 33;
 
 /// One counter per `StreamNote`. Game hooks add one (one relaxed atomic add: no lock, no
 /// allocation, no wait); the editor compares with what it already wrote.
@@ -480,7 +483,7 @@ mod tests {
         let mut shown = notes.snapshot();
         let mut lines = Vec::new();
         for note in [StreamNote::Secure, StreamNote::StationLiteral, StreamNote::SecureOwner, StreamNote::SecureUnusable,
-                     StreamNote::SecurePortZero, StreamNote::SecureName, StreamNote::SecureMalformed,
+                     StreamNote::SecurePort, StreamNote::SecurePortZero, StreamNote::SecureName, StreamNote::SecureMalformed,
                      StreamNote::SecureMissing, StreamNote::SecureText, StreamNote::SecureCache, StreamNote::Auth] {
             notes.note(note);
         }
@@ -488,7 +491,7 @@ mod tests {
         assert_eq!(lines, ["pando stream route=auth", "pando secure handoff form=cache", "pando secure handoff form=text",
                            "pando secure handoff ended reason=missing", "pando secure handoff ended reason=malformed",
                            "pando secure handoff ended reason=name", "pando secure handoff ended reason=port_zero",
-                           "pando secure handoff ended reason=unusable", "pando secure handoff ended reason=owner",
+                           "pando secure handoff ended reason=port", "pando secure handoff ended reason=unusable", "pando secure handoff ended reason=owner",
                            "pando station ended reason=literal", "pando stream route=secure"]);
     }
 

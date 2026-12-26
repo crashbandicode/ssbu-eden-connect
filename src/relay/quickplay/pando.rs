@@ -147,17 +147,16 @@ pub fn filled_cache(cache: Option<(Ipv4Addr, u16)>) -> Option<(Ipv4Addr, u16)> {
 /// (`SecureCache` or `SecureText`); anything else is the class of the miss. A name is never
 /// looked up: it is the `SecureName` class.
 ///
-/// P2 C18: a `local` literal (private, loopback or link-local) on a non-zero port is an
-/// endpoint too, marked `Mapped`: the server named itself by its address behind its NAT, as
-/// OpenSmash's virtual service address 10.13.0.1 does. The route table then sends that
-/// station's streams to the visit's own auth route address; this function never picks an
-/// address.
+/// A local literal on the native Secure port can request a mapping. Its
+/// meaning behind NAT remains a hypothesis. The table checks the request
+/// against the visit and never takes a transport destination from the reply.
 pub fn secure_endpoint(
     cache: Option<(Ipv4Addr, u16)>, text: Option<&[u8]>,
 ) -> Result<(std::net::SocketAddrV4, visit::StreamNote, Handoff), visit::StreamNote> {
     use visit::StreamNote as N;
     let checked = |ip: Ipv4Addr, port: u16, form| {
         if port == 0 { return Err(N::SecurePortZero); }
+        if port != routes::SECURE_PORT { return Err(N::SecurePort); }
         let handoff = if global_unicast(ip) { Handoff::Direct }
             else if routes::local(ip) { Handoff::Mapped }
             else { return Err(N::SecureUnusable) };
@@ -179,7 +178,7 @@ pub fn secure_endpoint(
 /// How a usable Secure handoff is recorded (P2 C18).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handoff {
-    /// A global-unicast literal: the station's streams go to it.
+    /// A public literal must also equal the address pinned at visit entry.
     Direct,
     /// A local literal: the station keeps it as the game's literal, and its streams go to the
     /// visit's auth route address (`PandoRoutes::record_mapped_handoff`).
@@ -685,6 +684,15 @@ mod tests {
             let text = format!("prudps:/address={local};port=60001;CID=1;PID=2;sid=1;stream=10;type=2");
             assert_eq!(secure_endpoint(None, Some(text.as_bytes())), Ok((at, N::SecureText, Handoff::Mapped)));
             assert_eq!(secure_endpoint(None, Some(format!("prudps:/address={local}").as_bytes())), Err(N::SecurePortZero));
+        }
+        // A complete cache never falls back to text to bypass the listener check.
+        for wrong in [1, 22, 443, 5000, 60000, 60002, u16::MAX] {
+            for literal in [Ipv4Addr::LOCALHOST, ip] {
+                let cached = Some((literal, wrong));
+                assert_eq!(secure_endpoint(cached, Some(text)), Err(N::SecurePort));
+                let station = format!("prudps:/address={literal};port={wrong}");
+                assert_eq!(secure_endpoint(None, Some(station.as_bytes())), Err(N::SecurePort));
+            }
         }
         // Anything else that is not global unicast (as C14b's routes) stays unusable, in either form.
         for bad in [[100, 64, 0, 1],
