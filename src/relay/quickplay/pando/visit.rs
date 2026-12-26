@@ -177,6 +177,9 @@ pub enum StreamNote {
     /// cache, or from its text (P2 C17).
     SecureCache,
     SecureText,
+    /// P2 C18: that station's literal was local, so its streams go to the visit's auth route
+    /// address on the handed-over port (counted together with its form).
+    SecureMapped,
     /// The `secure_station` hook recorded nothing (the previous station is revoked): no station
     /// or address; text that is not a StationURL; an address that is a name (never looked up);
     /// port 0 or none; not global unicast; or no live login of this visit, or the table declined.
@@ -191,6 +194,9 @@ pub enum StreamNote {
     /// The station parser kept the native conversion of a global-unicast literal during the
     /// live login (P2 C17); not a route.
     StationKept,
+    /// P2 C18: the same for a local unicast literal (as EdenNso keeps every literal; the
+    /// Register reply carries the seat's own local station). Not a route.
+    StationKeptLocal,
     /// The WebSocket started on the current Secure station.
     Secure,
     /// Not this visit's own scheduled work (no live owner, permit or schedule).
@@ -208,21 +214,31 @@ pub enum StreamNote {
     /// curl's parser got this visit's current endpoint, but the running WebSocket pinned
     /// another station (or none) at its start (P2 C17).
     Pin,
+    /// P2 C18: the game's native TCP connect (Main+0x1bdbcc) under the visit stops; its target
+    /// is the current Secure station's literal on its port, or anything else.
+    TcpSecure,
+    TcpOther,
     /// Pia's NAT name lookup: the primary or secondary NAT name got its route; a NAT name with
     /// no route (the secondary until D2 is ruled); any other name (P2 C17).
     NatPrimary,
     NatSecondary,
     NatRoute,
     NatName,
+    /// P2 C18: a fixed datagram the table declined (sendto EACCES, recvfrom dropped): to or
+    /// from the Secure station (stream-only), or a peer (no Pando peer gameplay yet).
+    DatagramSecure,
+    DatagramPeer,
 }
 
 impl StreamNote {
     pub const ALL: [Self; NOTE_CLASSES] = [Self::NameMapped, Self::StationAuth, Self::StationName, Self::Auth,
-                                Self::SecureCache, Self::SecureText, Self::SecureMissing, Self::SecureMalformed,
-                                Self::SecureName, Self::SecurePortZero, Self::SecureUnusable, Self::SecureOwner,
-                                Self::StationLiteral, Self::StationKept, Self::Secure, Self::Owner, Self::Url,
-                                Self::Name, Self::Route, Self::Station, Self::Connect, Self::Pin,
-                                Self::NatPrimary, Self::NatSecondary, Self::NatRoute, Self::NatName];
+                                Self::SecureCache, Self::SecureText, Self::SecureMapped, Self::SecureMissing,
+                                Self::SecureMalformed, Self::SecureName, Self::SecurePortZero, Self::SecureUnusable,
+                                Self::SecureOwner, Self::StationLiteral, Self::StationKept, Self::StationKeptLocal,
+                                Self::Secure, Self::Owner, Self::Url, Self::Name, Self::Route, Self::Station,
+                                Self::Connect, Self::Pin, Self::TcpSecure, Self::TcpOther,
+                                Self::NatPrimary, Self::NatSecondary, Self::NatRoute, Self::NatName,
+                                Self::DatagramSecure, Self::DatagramPeer];
 
     pub const fn line(self) -> &'static str {
         match self {
@@ -232,6 +248,7 @@ impl StreamNote {
             Self::Auth => "pando stream route=auth",
             Self::SecureCache => "pando secure handoff form=cache",
             Self::SecureText => "pando secure handoff form=text",
+            Self::SecureMapped => "pando secure handoff form=mapped",
             Self::SecureMissing => "pando secure handoff ended reason=missing",
             Self::SecureMalformed => "pando secure handoff ended reason=malformed",
             Self::SecureName => "pando secure handoff ended reason=name",
@@ -240,6 +257,7 @@ impl StreamNote {
             Self::SecureOwner => "pando secure handoff ended reason=owner",
             Self::StationLiteral => "pando station ended reason=literal",
             Self::StationKept => "pando station kept literal",
+            Self::StationKeptLocal => "pando station kept local",
             Self::Secure => "pando stream route=secure",
             Self::Owner => "pando stream ended reason=owner",
             Self::Url => "pando stream ended reason=url",
@@ -248,16 +266,20 @@ impl StreamNote {
             Self::Station => "pando stream ended reason=station",
             Self::Connect => "pando stream ended reason=connect",
             Self::Pin => "pando stream ended reason=pin",
+            Self::TcpSecure => "pando tcp ended reason=secure",
+            Self::TcpOther => "pando tcp ended reason=other",
             Self::NatPrimary => "pando nat route=primary",
             Self::NatSecondary => "pando nat route=secondary",
             Self::NatRoute => "pando nat ended reason=route",
             Self::NatName => "pando nat ended reason=name",
+            Self::DatagramSecure => "pando datagram ended reason=secure",
+            Self::DatagramPeer => "pando datagram ended reason=peer",
         }
     }
 }
 
 /// How many `StreamNote` classes there are.
-pub const NOTE_CLASSES: usize = 26;
+pub const NOTE_CLASSES: usize = 32;
 
 /// One counter per `StreamNote`. Game hooks add one (one relaxed atomic add: no lock, no
 /// allocation, no wait); the editor compares with what it already wrote.
@@ -491,7 +513,13 @@ mod tests {
         assert!(body[after..].contains("account::pando_record_secure(bound, Ipv4Addr::UNSPECIFIED, 0)"));
         // Either form goes through the one pure classifier; every outcome is counted once.
         assert!(body.contains("pando::secure_endpoint(cache, text)"));
-        assert_eq!(body.matches("pando_station_note(").count(), 1);
+        assert_eq!(body.matches("pando_station_note(").count(), 2);
+        // P2 C18: a local literal records through the mapped arm only, with the game's own
+        // literal and port (the table supplies the destination); `form=mapped` is counted only
+        // with a recorded form, never with the owner class.
+        assert!(body.contains("let recorded = if mapped { account::pando_record_mapped_secure(bound, ip, port) }"));
+        assert!(body.contains("if mapped && note != StreamNote::SecureOwner { pando_station_note(StreamNote::SecureMapped); }"));
+        assert!(!body.contains("pando_secure(") && !body.contains(".auth("), "the hook never picks an address");
         // The text read is bounded and in place: no lock, allocation, lookup or log text.
         for banned in ["lock(", "Vec", "String", "format!", "Box", "resolve", "event(", "CStr::from_ptr", "with_companion"] {
             assert!(!arm.contains(banned), "{banned}");
@@ -511,6 +539,10 @@ mod tests {
         assert!(kept < literal.find("StreamNote::StationKept").unwrap());
         assert!(literal[kept..].find("} else {").unwrap() < literal.find("ctx.registers[0].set_x(0);").unwrap());
         assert!(!literal.contains("admit_peer") && !literal.contains("record_"));
+        // P2 C18: a local unicast literal is kept too, during the live login only, counted apart.
+        let local = literal.find("} else if crate::relay::quickplay::pando::routes::local(ip) && pando_login() == Some(visit) {").unwrap();
+        assert!(kept < local && local < literal.find("StreamNote::StationKeptLocal").unwrap());
+        assert!(literal.find("StreamNote::StationKeptLocal").unwrap() < literal.find("ctx.registers[0].set_x(0);").unwrap());
         // curl's parser names a stale pin separately from an unknown endpoint.
         let curl = &names[names.find("unsafe fn curl_owner_ip(").unwrap()..names.find("unsafe fn curl_parent_ip(").unwrap()];
         assert!(curl.contains("None => return stop(StreamNote::Pin),"));
@@ -538,6 +570,47 @@ mod tests {
         assert_eq!(lines, ["pando station kept literal", "pando stream route=secure", "pando stream ended reason=pin",
                            "pando nat route=primary", "pando nat route=secondary", "pando nat ended reason=route",
                            "pando nat ended reason=name"]);
+    }
+
+    /// P2 C18: the mapped handoff, the local literal, the native TCP stop and the declined
+    /// datagram each have their own line, in path order.
+    #[test]
+    fn the_mapped_secure_and_later_stops_have_their_own_lines_in_path_order() {
+        let notes = StreamNotes::new();
+        let mut shown = notes.snapshot();
+        let mut lines = Vec::new();
+        for note in [StreamNote::DatagramPeer, StreamNote::DatagramSecure, StreamNote::NatPrimary, StreamNote::TcpOther,
+                     StreamNote::TcpSecure, StreamNote::Secure, StreamNote::StationKeptLocal, StreamNote::SecureMapped,
+                     StreamNote::SecureText, StreamNote::Auth] {
+            notes.note(note);
+        }
+        notes.report(&mut shown, |l| lines.push(l));
+        assert_eq!(lines, ["pando stream route=auth", "pando secure handoff form=text", "pando secure handoff form=mapped",
+                           "pando station kept local", "pando stream route=secure", "pando tcp ended reason=secure",
+                           "pando tcp ended reason=other", "pando nat route=primary", "pando datagram ended reason=secure",
+                           "pando datagram ended reason=peer"]);
+    }
+
+    /// P2 C18, read from the Switch-only hook sources: the peer stop and the native TCP stop are
+    /// counted and still open nothing.
+    #[test]
+    fn declined_datagrams_and_native_tcp_are_counted_and_stay_closed() {
+        let udp = include_str!("../../../runtime/quickplay/retail_udp.rs");
+        let send = &udp[udp.find("if bound.service == ServiceId::Pando {\n            return super::account::pando_datagram(bound, to)").unwrap()..];
+        let send = &send[..send.find("}, send_to);").unwrap()];
+        assert!(send.contains("pando_declined(bound, to);\n                refuse(13)"));
+        assert!(udp.contains("if from.is_none() { pando_declined(bound, source); }"));
+        let declined = &udp[udp.find("fn pando_declined(").unwrap()..udp.find("pub(super) fn prepare_fixed(").unwrap()];
+        assert!(declined.contains("StreamNote::DatagramSecure") && declined.contains("StreamNote::DatagramPeer"));
+        for banned in ["lock(", "Vec", "String", "format!", "Box", "admit_peer", "send", "record_"] {
+            assert!(!declined.contains(banned), "{banned}");
+        }
+        let tcp = include_str!("../../../runtime/quickplay/retail_tcp.rs");
+        let owned = &tcp[tcp.find("unsafe fn connect_owned(").unwrap()..tcp.find("unsafe extern \"C\" fn curl_connect(").unwrap()];
+        let arm = &owned[owned.find("ServiceScope::Private(bound) if bound.service == super::ServiceId::Pando => {").unwrap()..];
+        let arm = &arm[..arm.find("fail(13)\n").unwrap()];
+        assert!(arm.contains("StreamNote::TcpSecure") && arm.contains("StreamNote::TcpOther"));
+        assert!(!arm.contains("retail.connect") && !arm.contains("redirect("), "nothing is opened");
     }
 
     /// P2 C16, read from the Switch-only hook source: the NEX DNS check's name arm.

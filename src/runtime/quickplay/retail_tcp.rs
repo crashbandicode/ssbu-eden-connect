@@ -391,6 +391,18 @@ unsafe fn connect_owned(retail: &Retail, scope: ServiceScope, ticket: Ticket, fd
     let Ok(_permit) = REGISTRY.io(ticket) else { return fail(107) };
     match scope {
         ServiceScope::Stock => unsafe { (retail.connect)(fd, address, length) },
+        // P2 C18: a Pando visit has no native PRUDP-TCP route (its streams are WebSockets, as
+        // OpenSmash's Secure stream is); the stop is counted by class and nothing is opened.
+        ServiceScope::Private(bound) if bound.service == super::ServiceId::Pando => {
+            let target = (!address.is_null() && length as usize == size_of::<libc::sockaddr_in>())
+                .then(|| unsafe { address.read_unaligned() })
+                .filter(|a| i32::from(a.sin_family) == libc::AF_INET)
+                .map(|a| SocketAddrV4::new(a.sin_addr.s_addr.to_ne_bytes().into(), u16::from_be(a.sin_port)));
+            pando_note(if target.is_some_and(|t| super::account::pando_secure_target(bound, t)) {
+                StreamNote::TcpSecure
+            } else { StreamNote::TcpOther });
+            fail(13)
+        }
         ServiceScope::Private(bound) => unsafe { redirect(retail.connect, get_errno, bound, fd, address, length, None) },
         ServiceScope::Closed => fail(107),
     }

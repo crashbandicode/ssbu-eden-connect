@@ -117,10 +117,14 @@ unsafe fn pando_secure_station(ctx: &InlineCtx, bound: BoundService) {
     let found = if pando_login() != Some(bound) { Err(StreamNote::SecureOwner) } else { found };
     // A failed handoff is a handoff too: it revokes the old Secure endpoint and its peer
     // admissions without touching auth or NAT.
-    let (ip, port) = found.map_or((Ipv4Addr::UNSPECIFIED, 0), |(address, _)| (*address.ip(), address.port()));
-    let recorded = account::pando_record_secure(bound, ip, port);
+    let (ip, port) = found.map_or((Ipv4Addr::UNSPECIFIED, 0), |(address, _, _)| (*address.ip(), address.port()));
+    // P2 C18: a local literal keeps the game's literal and port; the table sends its streams to
+    // the auth route address it already holds for this visit (never an address from the reply).
+    let mapped = matches!(found, Ok((_, _, crate::relay::quickplay::pando::Handoff::Mapped)));
+    let recorded = if mapped { account::pando_record_mapped_secure(bound, ip, port) }
+        else { account::pando_record_secure(bound, ip, port) };
     let note = match found {
-        Ok((_, form)) if recorded.is_some() && pando_login() == Some(bound) => form,
+        Ok((_, form, _)) if recorded.is_some() && pando_login() == Some(bound) => form,
         Ok(_) => {
             let _ = account::pando_record_secure(bound, Ipv4Addr::UNSPECIFIED, 0);
             StreamNote::SecureOwner
@@ -128,6 +132,7 @@ unsafe fn pando_secure_station(ctx: &InlineCtx, bound: BoundService) {
         Err(note) => note,
     };
     pando_station_note(note);
+    if mapped && note != StreamNote::SecureOwner { pando_station_note(StreamNote::SecureMapped); }
 }
 
 static STATION_GENERATION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -236,8 +241,14 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
                 // live login keeps the native conversion, as EdenNso keeps every literal; it is
                 // not a route: the WebSocket, curl and datagram gates still admit only what the
                 // table holds. Anything else stops the parser.
+                // P2 C18: a local unicast literal is kept the same way (counted apart). The
+                // Secure Register reply carries the seat's own local station; EdenNso stopped
+                // with 2618-0201 when its parser was stopped there (72872e8, operator decision
+                // 2026-12-18). A kept literal opens nothing.
                 if crate::relay::quickplay::pando::global_unicast(ip) && pando_login() == Some(visit) {
                     pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationKept);
+                } else if crate::relay::quickplay::pando::routes::local(ip) && pando_login() == Some(visit) {
+                    pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationKeptLocal);
                 } else {
                     ctx.registers[0].set_x(0);
                     pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationLiteral);

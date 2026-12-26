@@ -525,6 +525,28 @@ pub(in crate::runtime::quickplay) fn pando_record_secure(
     PROVIDER.routes.record_handoff(bound.key(), ip, port)
 }
 
+/// `secure_station` hook, P2 C18: a local Secure literal; the table maps its streams to this
+/// visit's own auth route address. Lock-free, no allocation.
+pub(in crate::runtime::quickplay) fn pando_record_mapped_secure(
+    bound: crate::relay::quickplay::service::BoundService, guest: std::net::Ipv4Addr, port: u16,
+) -> Option<u32> {
+    PROVIDER.routes.record_mapped_handoff(bound.key(), guest, port)
+}
+
+/// A declined fixed datagram's class (P2 C18): the Secure station's tuple, else a peer. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_declined_secure(
+    bound: crate::relay::quickplay::service::BoundService, address: std::net::SocketAddrV4,
+) -> bool {
+    PROVIDER.routes.declined_secure(bound.key(), address)
+}
+
+/// The native TCP connect's class (P2 C18): the Secure station's literal and port. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_secure_target(
+    bound: crate::relay::quickplay::service::BoundService, target: std::net::SocketAddrV4,
+) -> bool {
+    PROVIDER.routes.secure_target(bound.key(), target)
+}
+
 /// `station_ip` hook: a converted literal routes only through this visit's table. Lock-free.
 pub(in crate::runtime::quickplay) fn pando_convert(
     bound: crate::relay::quickplay::service::BoundService, literal: std::net::Ipv4Addr,

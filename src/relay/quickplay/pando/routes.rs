@@ -32,9 +32,24 @@ const fn peer_word(ip: Ipv4Addr, revision: u64) -> u64 {
 /// The Secure station the auth stream handed over, within one station generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Secure {
+    /// Where the station's streams go: the handed-over address, or for a mapped station the
+    /// visit's published auth route address (P2 C18).
     pub ip: Ipv4Addr,
+    /// The literal the game holds in the StationURL and puts in the Secure URL. Equal to `ip`
+    /// unless the station is mapped.
+    pub guest: Ipv4Addr,
     pub port: u16,
     pub generation: u32,
+}
+
+/// Bit 16 of the Secure word: the handed-over literal was a local address, and the station's
+/// destination is the visit's auth route address (P2 C18).
+const MAPPED: u64 = 1 << 16;
+
+/// A local Secure literal (private, loopback or link-local): the server's own name for itself
+/// behind its NAT, as OpenSmash's virtual service address is. Only such a literal is mapped.
+pub fn local(ip: Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_loopback() || ip.is_link_local()
 }
 
 /// The station of the auth route's stream; Secure generations start at 1.
@@ -181,7 +196,7 @@ impl PandoRoutes {
         self.read(owner, || {
             (self.auth.load(Acquire) == bits
                 || self.nat.iter().any(|slot| slot.load(Acquire) == bits)
-                || self.station().is_some_and(|s| s.ip == literal)
+                || self.station().is_some_and(|s| s.ip == literal || s.guest == literal)
                 || self.current_peer(literal)).then_some(Conversion::Route(literal))
         }).unwrap_or(Conversion::Refused)
     }
@@ -193,7 +208,7 @@ impl PandoRoutes {
         if port == 0 || StationClass::of(ip) == StationClass::Unusable
             || generation <= (old >> 32) as u32 || !self.owner_is(owner) { return false; }
         let Some(next) = self.begin_station(old, generation) else { return false };
-        self.finish_station(owner, next, ip, port)
+        self.finish_station(owner, next, ip, port, false)
     }
 
     /// The `secure_station` hook: each handoff of this visit is the next station generation
@@ -202,30 +217,51 @@ impl PandoRoutes {
     /// A bad replacement ends the previous station. Advance the peer revision
     /// and keep the generation high-water mark so late peer inserts stay stale.
     pub fn record_handoff(&self, owner: u64, ip: Ipv4Addr, port: u16) -> Option<u32> {
+        self.record(owner, ip, port, false)
+    }
+
+    /// P2 C18: a handoff whose literal is `local` (the server's own address behind its NAT).
+    /// The station keeps the game's literal and port, and its destination is this visit's
+    /// published auth route address, read inside this owner-checked write: never an address
+    /// from the reply, never a name. No auth route, or a literal that is not local: the
+    /// handoff fails like an unusable one (the previous station is revoked).
+    pub fn record_mapped_handoff(&self, owner: u64, guest: Ipv4Addr, port: u16) -> Option<u32> {
+        self.record(owner, guest, port, true)
+    }
+
+    fn record(&self, owner: u64, ip: Ipv4Addr, port: u16, mapped: bool) -> Option<u32> {
         let old = self.revision.load(Acquire);
         if !self.owner_is(owner) { return None; }
         let previous = (old >> 32) as u32;
-        let generation = previous.checked_add(1)
-            .filter(|_| port != 0 && StationClass::of(ip) != StationClass::Unusable);
+        let usable = if mapped { local(ip) && self.auth.load(Acquire) != 0 } else { StationClass::of(ip) != StationClass::Unusable };
+        let generation = previous.checked_add(1).filter(|_| port != 0 && usable);
         let next = self.begin_station(old, generation.unwrap_or(previous))?;
         let Some(generation) = generation else {
-            self.finish_station(owner, next, Ipv4Addr::UNSPECIFIED, 0);
+            self.finish_station(owner, next, Ipv4Addr::UNSPECIFIED, 0, false);
             return None;
         };
-        self.finish_station(owner, next, ip, port).then_some(generation)
+        self.finish_station(owner, next, ip, port, mapped).then_some(generation)
     }
 
     /// A WebSocket host and port of this visit: the exact auth name on `AUTH_PORT` is the
-    /// auth route, and only the IPv4 literal of the recorded Secure station on its recorded
-    /// port is that station, with its generation. No other name, literal or address set
-    /// (NAT, peers, the auth address) stands in; anything else is None.
+    /// auth route, and only the IPv4 literal the game holds for the recorded Secure station
+    /// (`guest`) on its recorded port is that station, with its generation; its destination
+    /// is the station's `ip`. No other name, literal or address set (NAT, peers, the auth
+    /// address) stands in; anything else is None.
     pub fn stream(&self, owner: u64, host: &str, port: u16) -> Option<Stream> {
         if port == AUTH_PORT && host.as_bytes() == super::AUTH_NAME.to_bytes() {
             return self.auth(owner).map(|ip| Stream { address: SocketAddrV4::new(ip, port), station: AUTH_STREAM });
         }
         let literal = host.parse::<Ipv4Addr>().ok()?;
-        self.secure(owner).filter(|station| station.ip == literal && station.port == port)
+        self.secure(owner).filter(|station| station.guest == literal && station.port == port)
             .map(|station| Stream { address: SocketAddrV4::new(station.ip, port), station: station.generation })
+    }
+
+    /// A datagram the table declined (P2 C18 class only): to or from the current Secure
+    /// station's literal or destination on its port (Secure is stream-only), else a peer.
+    pub fn declined_secure(&self, owner: u64, address: SocketAddrV4) -> bool {
+        self.secure(owner).is_some_and(|station| station.port == address.port()
+            && (station.guest == *address.ip() || station.ip == *address.ip()))
     }
 
     /// The NEX DNS check's station parser (P2 C16): the exact auth name (no case folding, no
@@ -275,20 +311,29 @@ impl PandoRoutes {
         self.revision.compare_exchange(old, next - 1, AcqRel, Acquire).ok().map(|_| next)
     }
 
-    fn finish_station(&self, owner: u64, next: u64, ip: Ipv4Addr, port: u16) -> bool {
-        let endpoint = (u64::from(ip.to_bits()) << 32) | u64::from(port);
+    fn finish_station(&self, owner: u64, next: u64, ip: Ipv4Addr, port: u16, mapped: bool) -> bool {
+        let endpoint = (u64::from(ip.to_bits()) << 32) | if mapped { MAPPED } else { 0 } | u64::from(port);
         self.secure.store(endpoint, Release);
         self.revision.store(next, Release);
         self.owner_is(owner)
     }
 
+    // Callers hold an owner-checked read; the auth route is fixed for the owner's lifetime.
     fn station(&self) -> Option<Secure> {
         let revision = self.revision.load(Acquire);
         let generation = (revision >> 32) as u32;
         if revision & 1 != 0 || generation == 0 { return None; }
         let word = self.secure.load(Acquire);
         if word == 0 || self.revision.load(Acquire) != revision { return None; }
-        Some(Secure { ip: Ipv4Addr::from_bits((word >> 32) as u32), port: word as u16, generation })
+        let guest = Ipv4Addr::from_bits((word >> 32) as u32);
+        let ip = if word & MAPPED != 0 { Self::address(&self.auth)? } else { guest };
+        Some(Secure { ip, guest, port: word as u16, generation })
+    }
+
+    /// The native TCP connect of the live visit (P2 C18 class only): the target is the current
+    /// Secure station's literal on its port. Nothing is opened from this answer.
+    pub fn secure_target(&self, owner: u64, target: SocketAddrV4) -> bool {
+        self.secure(owner).is_some_and(|station| station.guest == *target.ip() && station.port == target.port())
     }
 
     /// The auth host's address (port `AUTH_PORT`).
@@ -341,8 +386,8 @@ mod tests {
         let station = Ipv4Addr::new(203, 0, 114, 20);
         let routes = PandoRoutes::new();
         assert!(routes.publish(OWNER, AUTH, [NAT1, Ipv4Addr::UNSPECIFIED]));
-        let (address, form) = secure_endpoint(None, Some(b"prudps:/address=203.0.114.20;port=60001;sid=1")).unwrap();
-        assert_eq!(form, StreamNote::SecureText);
+        let (address, form, handoff) = secure_endpoint(None, Some(b"prudps:/address=203.0.114.20;port=60001;sid=1")).unwrap();
+        assert_eq!((form, handoff), (StreamNote::SecureText, super::super::Handoff::Direct));
         assert_eq!(routes.record_handoff(OWNER + 1, *address.ip(), address.port()), None, "another visit");
         assert_eq!(routes.record_handoff(OWNER, *address.ip(), address.port()), Some(1));
         assert_eq!(routes.convert(OWNER, station), Conversion::Route(station));
@@ -354,6 +399,75 @@ mod tests {
         assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::UNSPECIFIED, 0), None);
         assert_eq!(routes.stream(OWNER, "203.0.114.20", 60001), None);
         assert_eq!(routes.convert(OWNER, Ipv4Addr::new(203, 0, 114, 21)), Conversion::Refused, "no station, no peers");
+    }
+
+    /// P2 C18: a local Secure literal (C17b's row) is a mapped station. The game keeps its
+    /// literal and port; the WebSocket URL with that literal maps to the visit's own published
+    /// auth address on the handed-over port, pinned to the station generation; the literal
+    /// converts (read-only) and never becomes a datagram destination; NAT, peers and other
+    /// literals or ports stay as they were.
+    #[test]
+    fn a_local_secure_literal_maps_only_to_the_visits_own_auth_address() {
+        use super::super::{secure_endpoint, visit::StreamNote, Handoff};
+        let routes = PandoRoutes::new();
+        let guest = Ipv4Addr::new(10, 0, 5, 7);
+        let (address, form, handoff) = secure_endpoint(None, Some(b"prudps:/address=10.0.5.7;port=60001;CID=1;PID=2;sid=1;stream=10;type=2")).unwrap();
+        assert_eq!((address, form, handoff), (SocketAddrV4::new(guest, 60001), StreamNote::SecureText, Handoff::Mapped));
+        // No visit: nothing recorded.
+        assert_eq!(routes.record_mapped_handoff(OWNER, guest, 60001), None);
+        assert!(routes.publish(OWNER, AUTH, [NAT1, Ipv4Addr::UNSPECIFIED]));
+        assert_eq!(routes.record_mapped_handoff(OWNER + 1, guest, 60001), None, "another visit");
+        assert_eq!(routes.record_mapped_handoff(OWNER, guest, 60001), Some(1));
+        assert_eq!(routes.secure(OWNER), Some(Secure { ip: AUTH, guest, port: 60001, generation: 1 }));
+        assert_eq!(routes.class(OWNER), Some(StationClass::Public), "the destination's class");
+        // The URL the game builds from the station holds the literal; the destination is AUTH.
+        let secure = Stream { address: SocketAddrV4::new(AUTH, 60001), station: 1 };
+        assert_eq!(routes.stream(OWNER, "10.0.5.7", 60001), Some(secure));
+        assert_eq!(routes.stream_url(OWNER, "https://10.0.5.7:60001/"), Some(secure));
+        assert_eq!(secure.pinned(Some(1)), Some(SocketAddrV4::new(AUTH, 60001)));
+        assert_eq!(secure.pinned(Some(AUTH_STREAM)), None, "the auth run's pin does not carry over");
+        assert_eq!(routes.stream(OWNER, "10.0.5.7", 60002), None, "only its port");
+        assert_eq!(routes.stream(OWNER, "10.0.5.8", 60001), None, "only its literal");
+        assert_eq!(routes.stream(OWNER, "203.0.113.10", 60001), None, "the auth address is not a URL host for Secure");
+        assert!(routes.clears_verification(Some(OWNER), Some(OWNER), Some(1)), "the existing pin rule, unchanged");
+        // The parser recognizes the literal; it is never a datagram destination.
+        assert_eq!(routes.convert(OWNER, guest), Conversion::Route(guest));
+        assert_eq!(routes.convert(OWNER, Ipv4Addr::new(10, 0, 5, 8)), Conversion::Refused);
+        assert_eq!(routes.datagram(OWNER, SocketAddrV4::new(guest, 60001)), None);
+        assert!(!routes.admits_datagram(OWNER, guest, 60001));
+        assert!(routes.declined_secure(OWNER, SocketAddrV4::new(guest, 60001)));
+        assert!(!routes.declined_secure(OWNER, SocketAddrV4::new(Ipv4Addr::new(203, 0, 114, 9), 3000)), "a peer");
+        assert!(routes.secure_target(OWNER, SocketAddrV4::new(guest, 60001)));
+        assert!(!routes.secure_target(OWNER, SocketAddrV4::new(AUTH, 60001)));
+        // Only a local literal maps; a global or unusable literal, or port 0, does not.
+        for (bad, port) in [(Ipv4Addr::new(203, 0, 114, 7), 60001), (Ipv4Addr::new(100, 64, 0, 1), 60001),
+                            (Ipv4Addr::UNSPECIFIED, 60001), (guest, 0)] {
+            assert_eq!(routes.record_mapped_handoff(OWNER, bad, port), None, "{bad}:{port}");
+            assert_eq!(routes.secure(OWNER), None, "a failed handoff revokes the station");
+            assert!(routes.record_mapped_handoff(OWNER, guest, 60001).is_some());
+        }
+        // Withdrawal clears the mapping with everything else.
+        assert!(routes.clear(OWNER));
+        assert_eq!(routes.stream(OWNER, "10.0.5.7", 60001), None);
+        assert!(!routes.secure_target(OWNER, SocketAddrV4::new(guest, 60001)));
+    }
+
+    /// P2 C18: a mapped station needs a published auth address; the destination is read from the
+    /// table each time and is never an address from the reply.
+    #[test]
+    fn a_mapped_station_never_takes_its_destination_from_the_reply() {
+        let routes = PandoRoutes::new();
+        assert!(routes.publish(OWNER, AUTH, [NAT1, NAT2]));
+        for guest in [Ipv4Addr::new(192, 168, 1, 2), Ipv4Addr::new(172, 16, 0, 1), Ipv4Addr::LOCALHOST, Ipv4Addr::new(169, 254, 1, 1)] {
+            let generation = routes.record_mapped_handoff(OWNER, guest, 5000).unwrap();
+            let station = routes.secure(OWNER).unwrap();
+            assert_eq!((station.ip, station.guest, station.port, station.generation), (AUTH, guest, 5000, generation));
+            assert_ne!(station.ip, guest);
+        }
+        // A direct (global) handoff afterwards is unmapped again.
+        assert_eq!(routes.record_handoff(OWNER, SECURE, 4433), Some(5));
+        assert_eq!(routes.secure(OWNER), Some(Secure { ip: SECURE, guest: SECURE, port: 4433, generation: 5 }));
+        assert_eq!(routes.stream(OWNER, "203.0.113.20", 4433).map(|s| s.address), Some(SocketAddrV4::new(SECURE, 4433)));
     }
 
     trait Endpoints {
@@ -431,7 +545,7 @@ mod tests {
     fn secure_records_once_per_generation() {
         let routes = published();
         assert!(routes.record_secure(OWNER, SECURE, 4433, 5));
-        let first = Secure { ip: SECURE, port: 4433, generation: 5 };
+        let first = Secure { ip: SECURE, guest: SECURE, port: 4433, generation: 5 };
         assert_eq!(routes.secure(OWNER), Some(first));
         assert_eq!(routes.class(OWNER), Some(StationClass::Public));
         // The same generation keeps its first answer.
@@ -439,7 +553,7 @@ mod tests {
         assert_eq!(routes.secure(OWNER), Some(first));
         // A new generation replaces it, with its class.
         assert!(routes.record_secure(OWNER, Ipv4Addr::new(192, 168, 0, 2), 9000, 6));
-        assert_eq!(routes.secure(OWNER), Some(Secure { ip: Ipv4Addr::new(192, 168, 0, 2), port: 9000, generation: 6 }));
+        assert_eq!(routes.secure(OWNER), Some(Secure { ip: Ipv4Addr::new(192, 168, 0, 2), guest: Ipv4Addr::new(192, 168, 0, 2), port: 9000, generation: 6 }));
         assert_eq!(routes.class(OWNER), Some(StationClass::Private));
         // Wrong owner, port 0 or a non-unicast address never records.
         assert!(!routes.record_secure(OWNER + 1, SECURE, 4433, 9));
@@ -732,7 +846,7 @@ mod tests {
         assert!(routes.admit_peer(OWNER, peer(1), 1));
         let other = Ipv4Addr::new(192, 168, 0, 2);
         assert_eq!(routes.record_handoff(OWNER, other, 9000), Some(2));
-        assert_eq!(routes.secure(OWNER), Some(Secure { ip: other, port: 9000, generation: 2 }));
+        assert_eq!(routes.secure(OWNER), Some(Secure { ip: other, guest: other, port: 9000, generation: 2 }));
         assert!(!routes.admits_datagram(OWNER, peer(1), 7000));
         // The next visit counts from 1 again and inherits nothing.
         assert!(routes.clear(OWNER));
