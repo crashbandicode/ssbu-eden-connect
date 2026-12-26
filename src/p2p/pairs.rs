@@ -1077,9 +1077,10 @@ impl Hub {
     fn prepare(transfer: &mut Transfer, graph: Reachability, now: u64, driver: &mut dyn Chair) -> Option<Box<Prepared>> {
         // A private transfer: the certified electorate, the live cohort it froze, and the
         // live cohort without the creator. Otherwise the chair's cohort is the live one.
-        let (prior, cohort, survivors) = match transfer.private.as_deref() {
-            Some(private) => (&private.prior, &private.live, copy_of(&private.next)?),
-            None => (transfer.chair.cohort()?, transfer.chair.cohort()?, transfer.chair.without(&transfer.chair.identity().member)?),
+        let survivors = Self::next_cohort(transfer)?;
+        let (prior, cohort) = match transfer.private.as_deref() {
+            Some(private) => (&private.prior, &private.live),
+            None => (transfer.chair.cohort()?, transfer.chair.cohort()?),
         };
         let (room, roster_generation) = cohort.scope();
         let collection = Collection { room, term: transfer.term, roster_generation, nonce: transfer.nonce };
@@ -1135,12 +1136,15 @@ impl Hub {
     }
 
     /// Ruling 835: the attempt's graph from the survivors' reports, once every survivor's is
-    /// in. Only the survivors with a demonstrated direct edge to every other survivor are
-    /// eligible; the core names the first of them in roster order (all have the same degree).
-    /// Err when none qualifies, or the evidence is absent or older than the core's direct
-    /// evidence window (DIRECT_EVIDENCE_MS since the collection was asked): the attempt is
-    /// cancelled. Ok(None) while reports are still due within that window. With one
-    /// survivor there is nothing to demonstrate.
+    /// in. The successor is the shared core's direct Leave qualifier: the first survivor in
+    /// roster order with a demonstrated direct edge to every other survivor. Three checks stay
+    /// here, outside the core: the evidence's age, edges lost after a report was filed (a
+    /// survivor that lost one is not eligible), and (in `fell_back`) the candidate's pair lost
+    /// before Retire. The sealed graph keeps every universally reachable survivor eligible for
+    /// later turns; its first candidate is the qualifier's. Err when none qualifies, or the
+    /// evidence is absent or older than the core's direct evidence window (DIRECT_EVIDENCE_MS
+    /// since the collection was asked): the attempt is cancelled. Ok(None) while reports are
+    /// still due within that window. With one survivor there is nothing to demonstrate.
     #[inline(never)]
     fn reachable(transfer: &Transfer, now: u64) -> Result<Option<Reachability>, ()> {
         let roster = &transfer.roster;
@@ -1152,11 +1156,25 @@ impl Hub {
         };
         if now.saturating_sub(reach.asked) > DIRECT_EVIDENCE_MS { return Err(()); }
         if reach.heard < survivors.count_ones() as usize { return Ok(None); }
+        let lost = (0..members.len()).filter(|&index| reach.lost[index] & survivors & !(1 << index) != 0).fold(0u8, |mask, index| mask | 1 << index);
+        let next = Self::next_cohort(transfer).ok_or(())?;
+        let successor = reach.reports.direct_leave_qualifier(&next, survivors & !lost).ok_or(())?;
         let (mut rows, _) = reach.reports.graph(survivors).ok_or(())?.fields();
         for (row, lost) in rows.iter_mut().zip(reach.lost) { *row &= !lost; }
         let universal = (0..members.len()).filter(|&index| survivors & (1 << index) != 0 && (rows[index] | 1 << index) & survivors == survivors).fold(0u8, |mask, index| mask | 1 << index);
-        if universal == 0 { return Err(()); }
-        Reachability::new(roster, rows, universal).map(Some).ok_or(())
+        let graph = Reachability::new(roster, rows, universal).ok_or(())?;
+        // The same member by construction; never seal a graph that names another.
+        if graph.candidate(0).map(|index| members[index]) != Some(successor) { return Err(()); }
+        Ok(Some(graph))
+    }
+
+    /// The survivors' next cohort: a private transfer's live cohort without the creator,
+    /// otherwise the chair's cohort without the chair.
+    fn next_cohort(transfer: &Transfer) -> Option<AuthorityRoster> {
+        match transfer.private.as_deref() {
+            Some(private) => copy_of(&private.next),
+            None => transfer.chair.without(&transfer.chair.identity().member),
+        }
     }
 
     /// Ruling 835: the hub carried a pair's fallback during the attempt. Before the Prepare
@@ -1192,10 +1210,7 @@ impl Hub {
         let current = |seat: &Seat| !seat.retired && !seat.away && seat.consent == Some(consent);
         if !transfer.standby_asked {
             transfer.standby_asked = true;
-            let survivors = match transfer.private.as_deref() {
-                Some(private) => copy_of(&private.next),
-                None => transfer.chair.without(&transfer.chair.identity().member),
-            };
+            let survivors = Self::next_cohort(transfer);
             let predecessor = match transfer.private.as_deref() {
                 Some(private) => copy_of(&private.live),
                 None => transfer.chair.cohort().and_then(copy_of),

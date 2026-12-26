@@ -98,6 +98,27 @@ fn a_roster_first_survivor_that_does_not_reach_every_survivor_is_passed_over_and
     }
 }
 
+/// The named successor is the shared core's direct Leave qualifier over the attempt's own
+/// reports and next cohort, with every survivor eligible: the same member in a full mesh
+/// and when the roster-first survivor misses an edge.
+#[test]
+fn the_named_successor_is_the_shared_cores_direct_leave_qualifier() {
+    for severed in [false, true] {
+        let mut room = Room::planned(3);
+        let order = in_roster_order(&room);
+        if severed { sever(&mut room, order[0], order[1]); }
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Running));
+        let transfer = room.hub.transfer.as_deref().unwrap();
+        let next = Hub::next_cohort(transfer).unwrap();
+        let survivors = mask(&room, &order);
+        let shared = transfer.reach.as_deref().unwrap().reports.direct_leave_qualifier(&next, survivors);
+        assert_eq!(shared, Some(room.members[order[if severed { 2 } else { 0 }]].id));
+        assert_eq!(driver.candidate, shared, "severed {severed}");
+    }
+}
+
 /// (c) No survivor reaches every other (a disconnected topology: with at most three
 /// survivors a connected one always has such a member). Four seats: the second reaches
 /// nobody directly. Three seats: the two survivors do not reach each other. Cancelled on the
