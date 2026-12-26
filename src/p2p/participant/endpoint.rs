@@ -110,7 +110,7 @@ impl ParticipantCarrier {
 impl Carrier for ParticipantCarrier {
     fn nonce(&self) -> Nonce { self.nonce }
 
-    fn grant(&mut self, member: &Id, pair: &mut PairSession, control: &mut MemberControl, consent: Consent, material: &[u8], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
+    fn grant(&mut self, member: &Id, (pair, control): (&mut PairSession, &mut MemberControl), consent: Consent, material: &[u8], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
         let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
         let Some(path) = pair.open_relay_grant(control, consent, material, now, &mut fill) else { return false };
         // The nonce is learnt from the first proof this end sends (the core keeps the scope).

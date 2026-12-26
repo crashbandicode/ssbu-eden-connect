@@ -79,7 +79,7 @@ pub(crate) trait Carrier {
     fn nonce(&self) -> Nonce;
     /// Grant material (EDMI 14) for this member's pair with `member`: the core opens and
     /// checks it against the room's consent. Whether the carrier holds it now.
-    fn grant(&mut self, member: &Id, pair: &mut PairSession, control: &mut MemberControl, consent: Consent, material: &[u8], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool;
+    fn grant(&mut self, member: &Id, ends: (&mut PairSession, &mut MemberControl), consent: Consent, material: &[u8], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool;
     /// The next path proof due: where it goes, and the envelope.
     fn prove(&mut self, ends: Ends<'_>, now: u64) -> Option<(SocketAddrV4, &[u8])>;
     /// One end-to-end sealed inner frame, wrapped for the relay: where it goes, and the
@@ -129,7 +129,7 @@ impl Participant {
     pub(crate) fn grant(&mut self, member: &Id, pair: &mut PairSession, control: &mut MemberControl, material: &[u8], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
         let consent = self.consent;
         let carrier = self.carriers[0].get_or_insert_with(Box::default);
-        carrier.grant(member, pair, control, consent, material, now, entropy)
+        carrier.grant(member, (pair, control), consent, material, now, entropy)
     }
 
     /// The carrier in `slot`, when it holds a route.

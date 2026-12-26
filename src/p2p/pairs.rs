@@ -4219,7 +4219,7 @@ mod tests {
         let envelope = envelopes(&sent).remove(0);
         assert!(!envelope.windows(17).any(|bytes| bytes == b"through the relay"));
         assert_eq!(hub_frames(&relayed.carry(B, sent).into_iter().map(|(_, wire)| wire).collect::<Vec<_>>()), 0);
-        assert_eq!(relayed.room.members[D].got, [packet.clone()]);
+        assert_eq!(relayed.room.members[D].got, std::slice::from_ref(&packet));
         // D's acknowledgement goes back through the relay too, on its turn.
         let sent = relayed.turn(D);
         assert_eq!(hub_frames(&sent), 0);
@@ -4301,7 +4301,7 @@ mod tests {
         assert!(envelopes(&sent).is_empty(), "the route is gone");
         assert!(hub_frames(&sent) >= 1, "the unacknowledged frame goes through the host, as sealed");
         relayed.room.deliver(B, sent);
-        assert_eq!(relayed.room.members[D].got, [packet.clone()]);
+        assert_eq!(relayed.room.members[D].got, std::slice::from_ref(&packet));
         // The relay's copy arriving late is not delivered again (the delivery watermark).
         let forwarded = relayed.hop(B, &late[0]);
         for (to, frame) in forwarded { relayed.arrive(to, &frame); }
