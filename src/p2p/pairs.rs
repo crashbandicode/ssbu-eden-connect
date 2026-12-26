@@ -3105,6 +3105,17 @@ impl Pairs {
         }
     }
 
+    /// This guest's own relay setting (the S2 row; S3 calls this on the worker). Off ends its
+    /// forwarding and what its inbox keeps for it at once.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_relay(&mut self, on: bool) {
+        let member = self.member();
+        if let Some(party) = self.participant.as_deref_mut() {
+            party.set_relay(member, on);
+            self.watch();
+        }
+    }
+
     /// How many players this guest relays for (0 or 2): the room line's "Relaying for N
     /// players" (`room_status::Status::Relaying`, step S2) reads it on the worker.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -4081,6 +4092,9 @@ mod tests {
     fn envelope(nonce: Nonce) -> Vec<u8> { participant::envelope_with(nonce, 40) }
 
     fn stranger() -> SocketAddrV4 { SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 9), 40_000) }
+
+    /// Step S5: the forwarder on real rooms, and the test-only direct block.
+    mod forward;
 
     #[test]
     fn a_relay_envelope_under_an_unknown_nonce_is_dropped_and_counted() {
