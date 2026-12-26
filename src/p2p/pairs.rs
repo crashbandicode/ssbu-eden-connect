@@ -59,9 +59,10 @@ const LINKS: usize = 7;
 const PROVE_MS: u32 = 12_000;
 /// The time between two probes of one link. The adapter allows twelve per introduction.
 const PROBE_EVERY_MS: u64 = 500;
-/// How long the oldest packet sent on a direct route may wait while the member
-/// acknowledges nothing new, before the link goes back to the host. A direct route answers
-/// within a frame or two; the host path is slower than that, never lost.
+/// Maximum interval without cumulative ACK progress while data is outstanding.
+/// Direct falls back. Relay use of this shared value is pending operator approval
+/// (R807). A slow two-leg round trip can trigger an ordered hub copy of the
+/// retained prefix. It does not revoke the relay or restart direct recovery.
 const ACK_WAIT_MS: u64 = 250;
 /// The pair datagrams one worker pass keeps for the links: the socket's read budget.
 const HELD: usize = 32;
