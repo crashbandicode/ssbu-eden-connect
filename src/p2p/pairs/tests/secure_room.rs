@@ -281,7 +281,10 @@ fn a_standby_grant_is_installed_beside_the_active_route_on_all_three() {
     assert!([B, C, D].iter().all(|&at| standby_nonce(&room, at) == Some(standby)));
     assert!(through_c(&mut room, b"after the duplicate"));
     // Once the pair's probe is due, the standby path proves through C on both ends while
-    // gameplay each way stays on the active grant.
+    // gameplay each way stays on the active grant. The acknowledgements so far go back first
+    // (each member's worker pass, then the relay turns), as they would before that much time.
+    room.pass();
+    pump(&mut room);
     room.now += PROBE_EVERY_MS;
     assert!(through_c(&mut room, b"while the standby proves"));
     assert!([B, D].iter().all(|&at| standby_proved(&mut room, at)), "slot 1 proved through C");
