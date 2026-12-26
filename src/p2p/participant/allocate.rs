@@ -279,6 +279,11 @@ impl Routes {
 }
 
 impl consent::Coordinator {
+    /// A greeting and a later announcement of the same roster share one pool.
+    pub(crate) fn covers(&self, roster: &Roster, room: Id, term: u64) -> bool {
+        self.roster == *roster && self.routes.room == room && self.routes.term == term
+    }
+
     /// A frame a member sent on its own control: a route report (EDMI 15), or not. Whether
     /// it was one, taken or not. Exact length before the core opens it.
     pub(crate) fn heard_report(&mut self, control: &mut MemberControl, frame: &[u8]) -> bool {

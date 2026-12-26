@@ -474,7 +474,24 @@ impl Hub {
         let first = message[..1 + n].into();
         let n = held.control.seal_addresses(map, &mut message[1..])?;
         held.greeted = generation;
+        // CONNECT, Join and the first intent can all precede the next full worker pass.
+        self.ensure_pool(roster);
         Some([first, message[..1 + n].into()])
+    }
+
+    /// One empty pool per live scope. A follower greeted before a roster change
+    /// can force a catch-up announcement after others already sent their intent.
+    /// That reannouncement must not erase their rows or restart the revision.
+    fn ensure_pool(&mut self, roster: Roster) {
+        if self.restored() { return; }
+        let Some(seat) = self.seats.first() else { return };
+        let grant = seat.control.grant();
+        let party = self.participant.get_or_insert_with(Participant::new);
+        if party.coordinator.as_deref().is_some_and(|old| old.covers(&roster, grant.room, grant.coordinator_generation)) { return; }
+        let mut pool = consent::Coordinator::new(roster, grant.room, grant.coordinator_generation, grant.capacity);
+        // Pairs still on the hub stay fallen; no selection evidence crosses (S6b).
+        if let (Some(pool), Some(old)) = (pool.as_deref_mut(), party.coordinator.as_deref()) { pool.keep_fallen(old); }
+        party.coordinator = pool;
     }
 
     /// A sealed frame from the connection that came from the address of a member that
@@ -1304,21 +1321,7 @@ impl Hub {
             };
             let Some((roster, map)) = Self::told(&self.seats, generation, creator, own) else { return done };
             self.announced = generation;
-            // Participant relay (step S3): one consent pool per roster generation, nobody
-            // consenting until a member's intent says so. A room handed over to this host
-            // by a planned transfer the adapter activated takes its consent the same way from
-            // its first roster on (step S8c): each member that followed says its own row again
-            // on this host's control, so a row that went Off during the hand-over is not in
-            // it. Nothing is carried over from the creator's pool; a room only restored (not
-            // activated) keeps none.
-            if self.taken.is_none() || self.activated {
-                let grant = self.seats[0].control.grant();
-                let mut pool = consent::Coordinator::new(roster, grant.room, grant.coordinator_generation, grant.capacity);
-                let party = self.participant.get_or_insert_with(Participant::new);
-                // Pairs still on the hub stay fallen; no selection evidence crosses (S6b).
-                if let (Some(pool), Some(old)) = (pool.as_deref_mut(), party.coordinator.as_deref()) { pool.keep_fallen(old); }
-                party.coordinator = pool;
-            }
+            self.ensure_pool(roster);
             // A returning member has no ENet identity until its Join. Its CONNECT
             // greeting, not a regular worker turn, must seal the first roster.
             for seat in self.seats.iter_mut().filter(|seat| !seat.retired && !seat.away && seat.greeted != generation) {
@@ -4856,6 +4859,50 @@ mod tests {
         room.deliver(0, vec![Wire::Host(copy), Wire::Host(malformed)]);
         assert_eq!(room.coordinator().ignored, 3);
         assert!(room.pooled(0));
+    }
+
+    #[test]
+    fn returning_intent_survives_the_full_pass_and_an_older_greeting_catching_up() {
+        // Use live admitted controls for the pool. Model two returning seats after
+        // the note checks, one greeted before a departure and one greeted after it.
+        let mut room = Room::of(3);
+        room.settle();
+        room.hub.taken = Some(room.now);
+        room.hub.activated();
+        for seat in &mut room.hub.seats[..2] {
+            seat.kept = true;
+            seat.away = true;
+            seat.proved = true;
+        }
+        let gone = room.seats.pop().unwrap();
+        assert!(room.host.release_seat(SeatId::from_raw(gone).unwrap()));
+        room.hub.released(gone);
+        room.members.pop().unwrap();
+        room.generation += 1;
+
+        // No full announce pass yet. The new greeting must already have a pool
+        // that takes this generation's one authenticated On intent.
+        let greeting = room.hub.greet(room.seats[0], Some(room.generation), HOST).unwrap();
+        let member = &mut room.members[0];
+        for frame in greeting {
+            member.pairs.control(&frame[1..], member.room, room.now, &mut noise, &mut |_, _| true).unwrap();
+        }
+        assert!(room.hub.rejoined(room.seats[0]));
+        member.pairs.relay_consent(true);
+        let (_, sent) = room.relay_turn(0, true);
+        assert_eq!(sent.iter().filter(|wire| intent(wire)).count(), 1);
+        room.deliver(0, sent);
+        assert!(room.pooled(0));
+        let snapshot = room.coordinator().pool().consent();
+        room.announce();
+        assert_eq!(room.snapshot_of(0, 0), Some(true));
+
+        // The other Join is late. Catch it up without resetting that same pool.
+        assert!(room.hub.rejoined(room.seats[1]));
+        assert_eq!(room.hub.announced, 0);
+        room.announce();
+        assert!(room.coordinator().pool().consent() == snapshot);
+        assert_eq!(room.snapshot_of(1, 0), Some(true));
     }
 
     #[test]
