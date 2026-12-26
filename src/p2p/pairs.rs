@@ -256,7 +256,9 @@ pub(crate) struct Prepared {
     /// What a survivor's ballot of a private transfer names: the adapter's reference over
     /// the signed receipt.
     pub(crate) reference: [u8; 32],
-    /// The signed preparation receipt itself (step S8a: the standby is bound to it).
+    /// The signed preparation receipt itself (step S8a: the standby is bound to it). Read
+    /// by the console's driver only; the host tests' driver grants no standby.
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
     pub(crate) preparation: [u8; PREPARATION_BYTES],
 }
 
