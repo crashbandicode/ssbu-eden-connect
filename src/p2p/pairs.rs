@@ -2947,7 +2947,10 @@ impl Pairs {
             return;
         }
         if !pair.on_host() || !pair.session.awaiting_delivery() {
-            carrier.waiting = None;
+            // Frames handed to the relay and not yet acknowledged stay the pair's oldest: a
+            // pair that leaves the host path with them must resend them on its next fallback,
+            // before anything newer, so they are no longer counted as handed on.
+            if carrier.waiting.take().is_some() { pair.session.relay_lost(); }
         } else if let Some((since, prefix)) = carrier.waiting {
             // Only a newly authenticated contiguous prefix resets the wait.
             if pair.delivered > prefix {
@@ -4218,6 +4221,15 @@ mod tests {
             self.room.members[index].pairs.participant.as_deref_mut().and_then(|party| party.carrier(0)).is_some_and(|carrier| carrier.proved())
         }
 
+        /// D acknowledges the packet that moved the pair to the host (`hub_pair`): B's
+        /// delivery window toward D starts empty.
+        fn acknowledged(&mut self) {
+            let ack = self.turn(D);
+            for (from, wire) in self.carry(D, ack) { self.room.deliver(from, vec![wire]); }
+            let d = self.room.members[D].id;
+            assert!(self.room.members[B].pairs.links.iter().any(|link| link.member == d && !link.session.awaiting_delivery()));
+        }
+
         /// The member at `from` sends `payload` to the member at `to`: what it sent.
         fn send(&mut self, from: usize, to: usize, payload: &[u8]) -> (Option<bool>, Vec<Wire>) {
             let (packet, now, mut sent) = (self.room.packet(from, to, payload), self.room.now, Vec::new());
@@ -4326,6 +4338,7 @@ mod tests {
     fn a_full_participant_window_flushes_the_prefix_before_the_ninth_packet() {
         let mut relayed = Relayed::new(hub_pair());
         relayed.prove();
+        relayed.acknowledged();
         let mut expected = Vec::new();
         for i in 0..9 {
             expected.push(relayed.room.packet(B, D, &[i]));
@@ -4361,6 +4374,32 @@ mod tests {
         assert_eq!(hub_frames(&replay), 1);
         relayed.room.deliver(B, replay);
         assert_eq!(relayed.room.members[D].got.len(), 2);
+    }
+
+    #[test]
+    fn a_pair_that_leaves_the_host_path_keeps_its_unacknowledged_relay_frames_for_the_next_fallback() {
+        let mut relayed = Relayed::new(hub_pair());
+        relayed.prove();
+        relayed.acknowledged();
+        let d = relayed.room.members[D].id;
+        let expected = relayed.room.packet(B, D, b"lost on the relay");
+        let (_, lost) = relayed.send(B, D, b"lost on the relay");
+        assert_eq!(envelopes(&lost).len(), 1);
+        // The member says its packets go straight again (DirectActive): the pair leaves the
+        // host path with the relay's copy unacknowledged. What this pass sends is lost too.
+        let direct = |relayed: &mut Relayed, on: bool| {
+            relayed.room.members[B].pairs.links.iter_mut().find(|link| link.member == d).unwrap().direct = on;
+        };
+        direct(&mut relayed, true);
+        drop(relayed.turn(B));
+        // The direct route fails before any acknowledgement: back on the host path, the
+        // frame the relay lost still goes through the host once the wait runs out.
+        direct(&mut relayed, false);
+        relayed.room.now += ACK_WAIT_MS;
+        let replay = relayed.turn(B);
+        assert_eq!(hub_frames(&replay), 1);
+        relayed.room.deliver(B, replay);
+        assert_eq!(relayed.room.members[D].got, [expected]);
     }
 
     #[test]
