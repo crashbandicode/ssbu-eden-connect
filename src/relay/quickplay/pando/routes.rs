@@ -782,7 +782,7 @@ mod tests {
         assert!(!routes.admits_datagram(OWNER, peer(1), 7000));
         assert!(routes.clear(OWNER));
         assert!(!routes.publish(OWNER + 1, AUTH, [NAT1, NAT2]));
-        assert!(!routes.finish_station(OWNER, next, peer(2), 4433));
+        assert!(!routes.finish_station(OWNER, next, peer(2), 4433, false));
         assert!(routes.publish(OWNER + 1, AUTH, [NAT1, NAT2]));
         assert_eq!(routes.secure(OWNER + 1), None);
         assert_eq!(routes.class(OWNER + 1), None);
