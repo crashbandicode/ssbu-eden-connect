@@ -38,7 +38,7 @@ use crate::p2p::pairs::{standby::StandbyHost, Announced, Chair, Departure, Hando
 use crate::p2p::handover::{Notice, Showing, SHOWN_MS};
 use crate::p2p::admission::AdmissionScene;
 use super::dashboard::Scene;
-use eden_mainline_adapter::secure::{authority::{AuthorityRoster, Ballot, Lease, Voter}, member_control::{MemberControl, Roster}, migration::{RestoredHost, Successor}, authority_control::{Message, PLANNED_PREPARE}, planned_handover::{Manifest, PlannedHandover, Preparation, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES}, reachability::{Collection, Reachability}, shadow_control::InstalledSurvivors};
+use eden_mainline_adapter::secure::{authority::{AuthorityRoster, Ballot, Lease, Voter}, member_control::{MemberControl, Roster}, migration::{RestoredHost, Successor}, authority_control::{Message, PLANNED_PREPARE}, planned_handover::{Manifest, PlannedHandover, Preparation, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES}, reachability::{Collection, Reachability}, shadow_control::InstalledSurvivors, RoomFullObservation};
 
 /// What the room transport lets through on this socket.
 pub(super) enum Gate {
@@ -595,6 +595,10 @@ impl Chair for Leaving<'_> {
 
     fn state(&mut self, control: &mut MemberControl, now: u64, out: &mut [u8]) -> Option<usize> {
         self.room.seal_live_migration(control, self.utc_ms, now, out)
+    }
+
+    fn reach_ask(&mut self, control: &mut MemberControl, collection: Collection, now: u64, out: &mut [u8]) -> Option<usize> {
+        self.room.seal_handover_reachability(control, collection, now, out)
     }
 
     // Out of line: the manifest, the receipt and the collector are built here, never on
@@ -1497,6 +1501,20 @@ impl Attempt {
         }
     }
 
+    /// Ruling 860: the adapter's authenticated FULL decisions, drained to empty after every
+    /// tick on the room worker: one count-only line each (seat occupancy at the decision), or
+    /// how many the adapter's bounded queue dropped. No member or room identity.
+    #[inline(never)]
+    fn room_full(room: &mut SecureRendezvous) {
+        while let Some(seen) = room.next_room_full() {
+            match seen {
+                RoomFullObservation::Counts(full) => event(&format!("p2p room full capacity={} members={} attaching={} reserved={} same_group={}",
+                    full.capacity, full.members, full.attaching, full.reserved, full.same_group)),
+                RoomFullObservation::Overflow(dropped) => event(&format!("p2p room full overflow={dropped}")),
+            }
+        }
+    }
+
     /// One adapter tick in its own frame, then the snapshot SSC shows, counts and marks.
     #[inline(never)]
     fn tick(&mut self, utc: u64, now: u64, routing: &mut Routing) -> Result<Option<Box<Connected>>, End> {
@@ -1507,6 +1525,7 @@ impl Attempt {
         // draining marks to the card, never at the tick's earlier input time.
         let elapsed = now_ms().saturating_sub(self.accepted);
         Self::marks(room, &mut self.marks, &mut self.worked, &mut self.answered);
+        Self::room_full(room);
         let progress = room.progress();
         self.worked |= progress.first_ack_ms.is_some() || progress.peer_record_seen;
         // A handoff that became ready on a tick that also ended the room wins over the

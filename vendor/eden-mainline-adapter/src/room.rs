@@ -8,7 +8,7 @@ pub const MAX_CONTACTS: usize = 64;
 const MAX_TARGETS: usize = 16;
 const MAX_CANDIDATES: usize = 64;
 const MAX_EVENTS: usize = 64;
-const MAX_RAW_EVENTS: usize = 8;
+pub(crate) const MAX_RAW_EVENTS: usize = 8;
 const RX_DATAGRAMS_PER_TICK: usize = 32;
 const ADVISORY_SLOTS: usize = 2;
 // One GetPeers reply can produce OBSERVED, PEERS and TOKEN.

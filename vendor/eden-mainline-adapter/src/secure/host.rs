@@ -3,10 +3,12 @@ use std::{io, net::SocketAddrV4};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
+use super::roster_limits::MAX_ROOM_MEMBERS;
 use super::admission::{Admission, Availability, CONFIRM_MS, PENDING_LIMIT};
 use super::control::{self, AttachProof, Grant, GRANT_BYTES};
 use super::crypto::{confirm, cookie, nonce, start_host, Entropy, HandshakeError};
 use super::keys::EpochSecret;
+use super::marks::RoomFullCounts;
 use super::member_control::{ActiveMembers, MemberControl, MemberSide};
 use std::sync::{Arc, Mutex};
 use super::seats::{SeatCounts, SeatId, Seats};
@@ -17,16 +19,6 @@ const COOKIE_SLOT_MS: u64 = 5_000;
 const REPLAY_LIMIT: usize = 22;
 const HELLO_INTERVAL_MS: u64 = 31;
 const HELLO_BURST: u64 = HELLO_INTERVAL_MS * 32;
-
-#[cold]
-fn log_full_seats(counts: SeatCounts, same_group: usize) {
-    use std::io::Write;
-    let _ = writeln!(
-        std::io::stderr().lock(),
-        "p2p room_full cap={} members={} attaching={} reserved={} same_group={}",
-        counts.capacity, counts.members, counts.attaching, counts.reserved, same_group,
-    );
-}
 
 struct Attempt {
     id: Identity,
@@ -152,6 +144,7 @@ pub struct Host {
     monotonic_ms: u64,
     hello_credit: u64,
     duplicate_join_groups: u32,
+    room_full: Option<RoomFullCounts>,
 }
 
 impl Host {
@@ -204,6 +197,7 @@ impl Host {
             monotonic_ms: now_ms,
             hello_credit: HELLO_BURST,
             duplicate_join_groups: 0,
+            room_full: None,
         })
     }
 
@@ -343,6 +337,7 @@ impl Host {
         entropy: &mut impl Entropy,
         clock: impl FnOnce() -> u64,
     ) -> Result<Option<Packet>, HandshakeError> {
+        self.room_full = None;
         let phase = self.tick(now_ms);
         let now = self.monotonic_ms;
         if let Some(reply) = self.completed.iter_mut()
@@ -574,7 +569,10 @@ impl Host {
                     return Ok(None);
                 }
             } else {
-                log_full_seats(seats.counts(), same_group);
+                let SeatCounts { capacity, members, attaching, reserved } = seats.counts();
+                self.room_full = Some(RoomFullCounts {
+                    capacity, members, attaching, reserved, same_group,
+                });
             }
             let flight = control::flight_hash(
                 &id.context.aad(&invite.keys.v3_authentication_id()),
@@ -755,10 +753,10 @@ impl Host {
         Some(seat)
     }
 
-    pub(super) fn certification_scope(&self) -> Option<(u64, [[u8; 16]; 8])> {
+    pub(super) fn certification_scope(&self) -> Option<(u64, [[u8; 16]; MAX_ROOM_MEMBERS])> {
         let live = match &self.active_members {
             Some(members) => members.try_lock().ok()?.certification_live(),
-            None => [[0; 16]; 8],
+            None => [[0; 16]; MAX_ROOM_MEMBERS],
         };
         self.persistent().then_some((self.roster_generation, live))
     }
@@ -904,6 +902,10 @@ impl Host {
     pub fn seat_live(&mut self, seat: SeatId, now: u64) -> bool {
         self.tick(now);
         self.seats.as_ref().is_some_and(|seats| seats.contains(seat))
+    }
+
+    pub(super) fn take_room_full(&mut self) -> Option<RoomFullCounts> {
+        self.room_full.take()
     }
 
     pub fn occupancy(&mut self, now: u64) -> Option<SeatCounts> {

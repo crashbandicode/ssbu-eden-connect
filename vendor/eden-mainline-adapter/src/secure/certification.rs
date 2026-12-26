@@ -1,13 +1,12 @@
 //! Joint electorate certification independent of room admission.
 use super::{
     member_control::{MemberControl, Roster},
+    roster_limits::MAX_ROOM_MEMBERS,
     SeatId,
     authority::{AuthorityRoster, BALLOT_BYTES, Ballot, MemberId, RosterTransition, Voter, VoterIdentity},
     authority_control::{Message, PRIOR_COHORT, TRANSITION_CERTIFICATE,
         TRANSITION_INSTALLED, TRANSITION_PROPOSAL, TRANSITION_VOTE},
 };
-
-const MAX_VOTERS: usize = 8;
 
 struct Ballots {
     entries: Vec<Ballot>,
@@ -40,7 +39,7 @@ struct Draft {
     old_votes: Ballots,
     next_votes: Ballots,
     installed: u8,
-    stage: [u8; 2 * MAX_VOTERS],
+    stage: [u8; 2 * MAX_ROOM_MEMBERS],
     local_installed: bool,
 }
 
@@ -51,8 +50,8 @@ pub(super) struct Certification {
     certified: Box<AuthorityRoster>,
     draft: Option<Box<Draft>>,
     needed: u64,
-    live: [MemberId; MAX_VOTERS],
-    old_vote_carriers: [(MemberId, u64); MAX_VOTERS],
+    live: [MemberId; MAX_ROOM_MEMBERS],
+    old_vote_carriers: [(MemberId, u64); MAX_ROOM_MEMBERS],
     carrier_overflow_until: u64,
 }
 
@@ -62,10 +61,10 @@ impl Certification {
             return None;
         }
         let needed = certified.scope().1;
-        Some(Self { chair: chair.identity().member, certified: Box::new(certified), draft: None, needed, live: [[0; 16]; MAX_VOTERS], old_vote_carriers: [([0; 16], 0); MAX_VOTERS], carrier_overflow_until: 0 })
+        Some(Self { chair: chair.identity().member, certified: Box::new(certified), draft: None, needed, live: [[0; 16]; MAX_ROOM_MEMBERS], old_vote_carriers: [([0; 16], 0); MAX_ROOM_MEMBERS], carrier_overflow_until: 0 })
     }
 
-    pub(super) fn observe(&mut self, generation: u64, live: [MemberId; MAX_VOTERS]) {
+    pub(super) fn observe(&mut self, generation: u64, live: [MemberId; MAX_ROOM_MEMBERS]) {
         if generation >= self.needed {
             if generation > self.needed && self.draft.as_ref().is_some_and(|draft| {
                 !draft.local_installed && draft.stage.iter().all(|stage| *stage < 2)
@@ -162,7 +161,7 @@ impl Certification {
         let next_votes = Ballots::new(&next);
         self.draft = Some(Box::new(Draft {
             next, reference, old_votes, next_votes, installed: 0,
-            stage: [0; 2 * MAX_VOTERS], local_installed: false,
+            stage: [0; 2 * MAX_ROOM_MEMBERS], local_installed: false,
         }));
         true
     }
@@ -173,7 +172,7 @@ impl Certification {
 
     pub(super) fn record_departure_vote(&mut self, token: &DepartureVote, body: &[u8]) -> bool {
         let Some(index) = Self::slot_in(&self.certified, token.member) else { return false; };
-        let slot = index + MAX_VOTERS;
+        let slot = index + MAX_ROOM_MEMBERS;
         let Some(draft) = self.draft.as_ref() else { return false; };
         // Cursor 2 means we submitted both records on the leaver's
         // control. Consume exactly one valid reply, even if re-enveloped.
@@ -267,7 +266,7 @@ impl Certification {
     ) -> Option<(usize, usize, u8)> {
         let draft = self.draft.as_ref()?;
         let current = Self::slot_in(&draft.next, peer);
-        let slot = current.or_else(|| Self::slot_in(&self.certified, peer).map(|slot| slot + MAX_VOTERS))?;
+        let slot = current.or_else(|| Self::slot_in(&self.certified, peer).map(|slot| slot + MAX_ROOM_MEMBERS))?;
         let stage = draft.stage[slot];
         let len = match stage {
             0 => encode_cohort(PRIOR_COHORT, &self.certified, output, workspace)?,
@@ -454,7 +453,7 @@ impl CertificationMember {
 }
 
 fn decode_cohort(room: [u8; 16], body: &[u8]) -> Option<AuthorityRoster> {
-    let mut rows = [VoterIdentity { member: [0; 16], verification_key: [0; 32] }; MAX_VOTERS];
+    let mut rows = [VoterIdentity { member: [0; 16], verification_key: [0; 32] }; MAX_ROOM_MEMBERS];
     let count = usize::from(body[8]);
     for (row, record) in rows.iter_mut().zip(body[9..].as_chunks::<48>().0) {
         row.member = record[..16].try_into().ok()?;
@@ -472,6 +471,30 @@ mod tests {
             out.fill(id);
             Ok(())
         }).unwrap()
+    }
+
+    #[test]
+    fn legacy_cohort_frames_use_only_the_occupied_rows() {
+        for (count, size) in [(4usize, 209usize), (8, 401)] {
+            let voters: Vec<_> = (1..=count as u8).map(|id| voter(id).identity()).collect();
+            let roster = AuthorityRoster::new([1; 16], 19, &voters).unwrap();
+            for (kind, byte) in [(TRANSITION_PROPOSAL, 4), (PRIOR_COHORT, 8)] {
+                let mut expected = [0; 401];
+                expected[..5].copy_from_slice(b"EDAE\x01");
+                expected[5] = byte;
+                expected[15] = 19;
+                expected[16] = count as u8;
+                for (i, identity) in voters.iter().enumerate() {
+                    let start = 17 + 48 * i;
+                    expected[start..start + 16].fill(i as u8 + 1);
+                    expected[start + 16..start + 48].copy_from_slice(&identity.verification_key);
+                }
+                let mut out = [0xff; 401];
+                let mut work = [0xff; 393];
+                assert_eq!(encode_cohort(kind, &roster, &mut out, &mut work), Some(size));
+                assert_eq!(&out[..size], &expected[..size]);
+            }
+        }
     }
 
     #[test]
@@ -493,7 +516,7 @@ mod tests {
         body[..32].copy_from_slice(&draft.reference);
         body[32..].copy_from_slice(&ballot.encode());
         assert!(!state.record_departure_vote(&token, &body));
-        let slot = MAX_VOTERS + Certification::slot_in(&state.certified, member).unwrap();
+        let slot = MAX_ROOM_MEMBERS + Certification::slot_in(&state.certified, member).unwrap();
         state.dispatched(slot, 0);
         state.bind_departure(&mut token);
         assert!(!state.record_departure_vote(&token, &body));

@@ -14,6 +14,7 @@ use super::{
 use crate::secure::{
     SecureRendezvous,
     former_chair::FormerChairProbe,
+    roster_limits::{MAX_ROOM_MEMBERS, MAX_ROOM_PEERS},
     pairs::PROBE_LEN,
     authority::{
         AuthorityRoster, BALLOT_BYTES, Ballot, LEASE_REQUEST_BYTES, Lease, LeaseAttempt,
@@ -29,7 +30,7 @@ use crate::secure::{
     pair_session::PairSession,
     shadow_control::{InstalledSurvivors, SHADOW_FRAME_BYTES, SHADOW_PAYLOAD_BYTES, ShadowControl, ShadowPhase},
     planned_handover::{Disposition, Manifest, PlannedHandover, Preparation, Retirement, MANIFEST_BYTES, PREPARATION_BYTES, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES},
-    reachability::{Collection, Reports, CONTEXT_BYTES, REPORT_BYTES},
+    reachability::{Collection, HandoverAsk, Reports, CONTEXT_BYTES, REPORT_BYTES},
 };
 
 const SNAPSHOT_FRAME_LEN: usize = SNAPSHOT_BYTES + CONTROL_OVERHEAD;
@@ -146,7 +147,7 @@ pub unsafe extern "C" fn eden_room_m3_roster_open(
         return INVALID;
     };
     *output = ptr::null_mut();
-    if ordered.is_null() || !(1..=8).contains(&count) {
+    if ordered.is_null() || !(1..=MAX_ROOM_MEMBERS).contains(&count) {
         return INVALID;
     }
     let ordered = unsafe { slice::from_raw_parts(ordered, count) };
@@ -366,7 +367,7 @@ pub unsafe extern "C" fn eden_room_m3_lease_vote(
 }
 
 pub(super) unsafe fn decode_ballots(input: *const [u8; BALLOT_BYTES], count: usize) -> Option<Vec<Ballot>> {
-    if input.is_null() || !(1..=8).contains(&count) {
+    if input.is_null() || !(1..=MAX_ROOM_MEMBERS).contains(&count) {
         return None;
     }
     unsafe { slice::from_raw_parts(input, count) }
@@ -660,7 +661,7 @@ pub unsafe extern "C" fn eden_room_m3_open_successor(
     now_ms: u64,
     pairs: *const *mut PairSession,
     count: usize,
-    routes: *mut [RestoredRouteInfo; 7],
+    routes: *mut [RestoredRouteInfo; MAX_ROOM_PEERS],
     output: *mut *mut c_void,
 ) -> u32 {
     unsafe { open_successor(config, seeds, seed_count, snapshot, voter, roster, lease, term, utc_ms, now_ms, pairs, count, routes, output, None) }
@@ -708,7 +709,7 @@ pub unsafe extern "C" fn eden_room_m3b_open_successor(
     now_ms: u64,
     pairs: *const *mut PairSession,
     count: usize,
-    routes: *mut [RestoredRouteInfo; 7],
+    routes: *mut [RestoredRouteInfo; MAX_ROOM_PEERS],
     output: *mut *mut c_void,
 ) -> u32 {
     let (Some(plan), Some(prepared), Some(retired)) = (
@@ -737,7 +738,7 @@ unsafe fn open_successor(
     now_ms: u64,
     pairs: *const *mut PairSession,
     count: usize,
-    routes: *mut [RestoredRouteInfo; 7],
+    routes: *mut [RestoredRouteInfo; MAX_ROOM_PEERS],
     output: *mut *mut c_void,
     planned: Option<PlannedProofs<'_>>,
 ) -> u32 {
@@ -765,7 +766,7 @@ unsafe fn open_successor(
     if config.capacity != u32::from(snapshot.capacity())
         || seed_count > MAX_CONTACTS
         || seed_count != 0 && seeds.is_null()
-        || count > 7
+        || count > MAX_ROOM_PEERS
         || count != 0 && pairs.is_null()
         || lease.is_null()
     {
@@ -910,7 +911,7 @@ pub unsafe extern "C" fn eden_room_m3b_activate(
     host: *mut c_void, manifest: *const [u8; 32], installed: *const u64, count: usize, now_ms: u64,
 ) -> u32 {
     let Some(&manifest) = (unsafe { manifest.as_ref() }) else { return INVALID; };
-    if count > 7 || (count != 0 && installed.is_null()) {
+    if count > MAX_ROOM_PEERS || (count != 0 && installed.is_null()) {
         return INVALID;
     }
     let installed = if count == 0 { &[] } else { unsafe { slice::from_raw_parts(installed, count) } };
@@ -1246,6 +1247,53 @@ pub unsafe extern "C" fn eden_room_m3b_shadow_stop(shadow: *mut ShadowControl) {
     }
 }
 
+const HANDOVER_ASK_BYTES: usize = CONTROL_OVERHEAD + AUTHORITY_HEADER_BYTES + CONTEXT_BYTES;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_handover_ask_seal(
+    host: *mut c_void, control: *mut MemberControl, collection: *const [u8; CONTEXT_BYTES],
+    now: u64, out: *mut [u8; HANDOVER_ASK_BYTES],
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write([0; HANDOVER_ASK_BYTES]) };
+    let (Some(control), Some(collection)) = (
+        unsafe { control.as_mut() },
+        unsafe { collection.as_ref().and_then(|wire| Collection::decode(wire)) },
+    ) else { return INVALID };
+    call(host, |handle| {
+        if handle.room.as_mut().and_then(|room| room.seal_handover_reachability(
+            control, collection, now, unsafe { &mut *out },
+        )).is_some() { OK } else { NO_RESULT }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_handover_ask_open(
+    control: *mut MemberControl, wire: *const u8, len: usize, now: u64,
+    collection: *mut [u8; CONTEXT_BYTES], out: *mut *mut HandoverAsk,
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write(ptr::null_mut()) };
+    if collection.is_null() { return INVALID; }
+    unsafe { collection.write([0; CONTEXT_BYTES]) };
+    let Some(control) = (unsafe { control.as_mut() }) else { return INVALID };
+    if wire.is_null() || len != HANDOVER_ASK_BYTES { return INVALID; }
+    let wire = unsafe { slice::from_raw_parts(wire, len) };
+    let Some(ask) = control.open_handover_reachability(wire, now) else { return NO_RESULT };
+    unsafe {
+        collection.write(ask.collection().encode());
+        out.write(Box::into_raw(Box::new(ask)));
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_handover_ask_stop(ask: *mut HandoverAsk) {
+    if !ask.is_null() {
+        drop(unsafe { Box::from_raw(ask) });
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_collect_report(
     collection: *const [u8; CONTEXT_BYTES],
@@ -1256,7 +1304,7 @@ pub unsafe extern "C" fn eden_room_m3b_collect_report(
     now: u64,
     out: *mut [u8; REPORT_BYTES],
 ) -> u32 {
-    if count > 7 || count != 0 && pairs.is_null() {
+    if count > MAX_ROOM_PEERS || count != 0 && pairs.is_null() {
         return INVALID;
     }
     let (Some(collection), Some(roster), Some(member), Some(out)) = (
@@ -1268,8 +1316,8 @@ pub unsafe extern "C" fn eden_room_m3b_collect_report(
         return INVALID;
     };
     let pairs = if count == 0 { &[] } else { unsafe { slice::from_raw_parts(pairs, count) } };
-    let evidence = pairs.iter().filter_map(|&pair| unsafe { pair.as_ref() }.and_then(PairSession::direct_evidence));
-    if collection.report(&roster, *member, now, evidence).and_then(|report| report.encode(out)).is_some() {
+    let pairs = pairs.iter().filter_map(|&pair| unsafe { pair.as_ref() });
+    if collection.report_from_pairs(&roster, *member, now, pairs).and_then(|report| report.encode(out)).is_some() {
         OK
     } else {
         NO_RESULT
@@ -1316,10 +1364,10 @@ pub unsafe extern "C" fn eden_room_m3b_collection_accept(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_collection_graph(
-    reports: *const Reports, eligible: u8, out: *mut [u8; 8],
+    reports: *const Reports, eligible: u8, out: *mut [u8; MAX_ROOM_MEMBERS],
 ) -> u32 {
     if out.is_null() { return INVALID; }
-    unsafe { out.write([0; 8]) };
+    unsafe { out.write([0; MAX_ROOM_MEMBERS]) };
     let Some(reports) = (unsafe { reports.as_ref() }) else { return INVALID; };
     let Some(graph) = reports.graph(eligible) else { return NO_RESULT; };
     unsafe { out.write(graph.fields().0) };
@@ -1601,10 +1649,10 @@ pub unsafe extern "C" fn eden_room_m3b_open_staged_successor(
     now_ms: u64,
     shadows: *const *const ShadowControl,
     count: usize,
-    routes: *mut [RestoredRouteInfo; 7],
+    routes: *mut [RestoredRouteInfo; MAX_ROOM_PEERS],
     output: *mut *mut c_void,
 ) -> u32 {
-    if count > 7 || count != 0 && shadows.is_null() {
+    if count > MAX_ROOM_PEERS || count != 0 && shadows.is_null() {
         return INVALID;
     }
     let (Some(plan), Some(prepared), Some(retired)) = (

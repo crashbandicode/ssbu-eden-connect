@@ -55,8 +55,8 @@ use std::time::Instant;
 use eden_mainline_adapter::secure::{
     authority_control::{Message, HEADER_BYTES as MESSAGE_HEADER, REACHABILITY_COLLECTION, REACHABILITY_REPORT},
     member_control::{MemberControl, Roster, CONTROL_OVERHEAD, RELAY_GRANT_BYTES},
-    pair_session::PAIR_OVERHEAD,
-    reachability::{Collection, DirectEvidence, Reports, CONTEXT_BYTES, REPORT_BYTES},
+    pair_session::{PairSession, PAIR_OVERHEAD},
+    reachability::{Collection, Reports, CONTEXT_BYTES, REPORT_BYTES},
     relay::{Consent, ReleaseReceipt, RouteOption, RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES},
     wire_view::{self, FrameView, MemberKind, PairKind},
 };
@@ -97,13 +97,13 @@ pub(crate) const COLLECTION_FRAME: usize = CONTROL_OVERHEAD + MESSAGE_HEADER + C
 pub(crate) const REACH_FRAME: usize = CONTROL_OVERHEAD + MESSAGE_HEADER + REPORT_BYTES;
 
 /// A member's answer to the coordinator's reachability collection (Ruling 814): the core's
-/// report from this member's own pairs' direct evidence, sealed on its control (exact
-/// length). None when `message` is no collection, or the core builds no report for this
-/// roster (another generation, or not a member of it).
+/// report from this member's own pairs' evidence for exactly `collection` (their direct
+/// evidence, or an on-demand check's proof for that collection only, R846), sealed on its
+/// control (exact length). None when the core builds no report for this roster (another
+/// generation, or not a member of it).
 #[inline(never)]
-pub(crate) fn answer(control: &mut MemberControl, roster: &Roster, message: &[u8], evidence: &mut dyn Iterator<Item = DirectEvidence>, now: u64, out: &mut [u8]) -> Option<usize> {
-    let collection = Message::decode(message).filter(|message| message.kind() == REACHABILITY_COLLECTION).and_then(|message| Collection::decode(message.body()))?;
-    let report = collection.report(roster, control.grant().member, now, evidence)?;
+pub(crate) fn answer(control: &mut MemberControl, roster: &Roster, collection: Collection, pairs: &mut dyn Iterator<Item = &PairSession>, now: u64, out: &mut [u8]) -> Option<usize> {
+    let report = collection.report_from_pairs(roster, control.grant().member, now, pairs)?;
     let mut body = [0; REPORT_BYTES];
     report.encode(&mut body)?;
     let mut wire = [0; MESSAGE_HEADER + REPORT_BYTES];
@@ -114,6 +114,11 @@ pub(crate) fn answer(control: &mut MemberControl, roster: &Roster, message: &[u8
 /// Whether `message` (an opened authority message) is a reachability collection.
 pub(crate) fn collection(message: &[u8]) -> bool {
     Message::decode(message).is_some_and(|message| message.kind() == REACHABILITY_COLLECTION)
+}
+
+/// The collection `message` (an opened authority message) asks for, if it is one.
+pub(crate) fn asked(message: &[u8]) -> Option<Collection> {
+    Message::decode(message).filter(|message| message.kind() == REACHABILITY_COLLECTION).and_then(|message| Collection::decode(message.body()))
 }
 
 /// Only the endpoints can authenticate the encrypted body. Bind advisory observations

@@ -4,6 +4,7 @@
 //! never grants a vote, a lease, or a roster change.
 
 use super::authority::{BALLOT_BYTES, LEASE_REQUEST_BYTES, LeaseRequest, MemberId};
+use super::roster_limits::{MAX_CERTIFICATE_VOTES, MAX_ROOM_MEMBERS};
 
 pub const HEADER_BYTES: usize = 8;
 pub const PAYLOAD_MAX: usize = 512;
@@ -25,6 +26,7 @@ pub(super) const TRANSITION_INSTALLED: u8 = 15;
 pub const PRIVATE_TRANSFER_VOTE: u8 = 16;
 pub const PRIVATE_TRANSFER_CERTIFICATE: u8 = 17;
 pub const PLANNED_ABORT: u8 = 18;
+pub const PLANNED_REACHABILITY_COLLECTION: u8 = 19;
 const MAGIC: &[u8; 4] = b"EDAE";
 
 fn version(kind: u8) -> u8 {
@@ -32,8 +34,6 @@ fn version(kind: u8) -> u8 {
 }
 const REFERENCE_BYTES: usize = 32;
 const VOTER_BYTES: usize = 48;
-const MAX_VOTERS: usize = 8;
-const MAX_CERTIFICATE_VOTES: usize = MAX_VOTERS / 2 + 1;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Message<'a> {
@@ -91,7 +91,7 @@ impl<'a> Message<'a> {
             PRIOR_COHORT | PRIVATE_TRANSFER_CERTIFICATE | PLANNED_ABORT => sender_is_coordinator,
             PLANNED_PREPARE | PLANNED_RETIRE => sender_is_coordinator && self.body[..16] == room,
             PLANNED_READY | PLANNED_INSTALLED | TRANSITION_INSTALLED => !sender_is_coordinator,
-            REACHABILITY_COLLECTION => sender_is_coordinator
+            REACHABILITY_COLLECTION | PLANNED_REACHABILITY_COLLECTION => sender_is_coordinator
                 && super::reachability::Collection::decode(self.body).is_some_and(|scope| scope.room == room),
             REACHABILITY_REPORT => !sender_is_coordinator
                 && super::reachability::Report::decode(self.body).is_some_and(|report| report.room() == room),
@@ -125,7 +125,7 @@ fn valid_body(kind: u8, body: &[u8]) -> bool {
                 && certificate(body.get(REFERENCE_BYTES + 1..))
         }
         SUCCESSOR_ATTACHED | TRANSITION_INSTALLED => body.len() == REFERENCE_BYTES,
-        REACHABILITY_COLLECTION => super::reachability::Collection::decode(body).is_some(),
+        REACHABILITY_COLLECTION | PLANNED_REACHABILITY_COLLECTION => super::reachability::Collection::decode(body).is_some(),
         REACHABILITY_REPORT => super::reachability::Report::decode(body).is_some(),
         PLANNED_PREPARE => body.len() == super::planned_handover::PREPARE_MESSAGE_BYTES,
         PLANNED_READY | PLANNED_INSTALLED => body.len() == 2 * REFERENCE_BYTES,
@@ -155,7 +155,7 @@ fn cohort(body: &[u8]) -> bool {
     };
     let count = usize::from(count);
     body[..8] != [0; 8]
-        && (1..=MAX_VOTERS).contains(&count)
+        && (1..=MAX_ROOM_MEMBERS).contains(&count)
         && voters.len() == count * VOTER_BYTES
         && ordered_members(voters, VOTER_BYTES)
 }
@@ -213,16 +213,18 @@ mod tests {
     #[test]
     fn joint_halves_and_proposed_voter_list_are_bounded() {
         let mut output = [0; PAYLOAD_MAX];
-        let mut proposal = [0; 9 + MAX_VOTERS * VOTER_BYTES];
+        let mut proposal = [0; 9 + MAX_ROOM_MEMBERS * VOTER_BYTES];
         proposal[7] = 4;
-        proposal[8] = MAX_VOTERS as u8;
+        proposal[8] = MAX_ROOM_MEMBERS as u8;
         for (index, row) in proposal[9..].as_chunks_mut::<VOTER_BYTES>().0.iter_mut().enumerate() {
             row[0] = index as u8 + 1;
         }
         assert_eq!(
             Message::encode(TRANSITION_PROPOSAL, &proposal, &mut output),
-            Some(HEADER_BYTES + proposal.len())
+            Some(401)
         );
+        assert_eq!(&output[..8], b"EDAE\x01\x04\0\0");
+        assert_eq!(&output[8..401], &proposal);
         let mut certificate = [0; REFERENCE_BYTES + 2 + MAX_CERTIFICATE_VOTES * BALLOT_BYTES];
         certificate[REFERENCE_BYTES] = 1;
         certificate[REFERENCE_BYTES + 1] = 5;
@@ -233,6 +235,8 @@ mod tests {
             Message::encode(TRANSITION_CERTIFICATE, &certificate, &mut output),
             Some(442)
         );
+        assert_eq!(&output[..8], b"EDAE\x01\x06\0\0");
+        assert_eq!(&output[8..442], &certificate);
         certificate[114] = 1;
         assert!(Message::encode(TRANSITION_CERTIFICATE, &certificate, &mut output).is_none());
         certificate[114] = 2;

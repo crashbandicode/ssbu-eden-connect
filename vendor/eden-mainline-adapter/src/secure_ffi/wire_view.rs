@@ -33,6 +33,11 @@ pub unsafe extern "C" fn eden_room_wire_view(
             (fields.family, fields.kind) = match frame {
                 FrameView::Probe(kind) => (1, kind as u8),
                 FrameView::Recovery(kind) => (2, kind as u8),
+                FrameView::HandoverReachability { flight, pair, term } => {
+                    fields.pair = *pair;
+                    fields.term = term;
+                    (7, flight as u8)
+                }
                 FrameView::Pair(pair) => {
                     fields.pair = *pair.pair;
                     fields.sequence = pair.sequence;

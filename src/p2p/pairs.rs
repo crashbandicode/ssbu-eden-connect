@@ -22,13 +22,14 @@ use eden_mainline_adapter::secure::{
     authority::{AuthorityRoster, Ballot, Lease, RosterTransition, Voter, VoterIdentity},
     certification::{CertificationMember, DepartureVote},
     planned_handover::{Manifest, PlannedHandover, Preparation, Retirement, PREPARATION_BYTES, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES},
-    reachability::{Collection, Reachability, Reports, CONTEXT_BYTES, DIRECT_EVIDENCE_MS, REPORT_BYTES},
+    reachability::{Collection, HandoverAsk, Reachability, Reports, CONTEXT_BYTES, DIRECT_EVIDENCE_MS, REPORT_BYTES},
     pair_handover::RetainedPairs,
     shadow_control::{installed_report, InstalledSurvivors, ShadowControl},
     authority_control::{Message, HEADER_BYTES as MESSAGE_HEADER, LEASE_CERTIFICATE, LEASE_VOTE, PLANNED_ABORT, PLANNED_PREPARE, PLANNED_RETIRE, PRIOR_COHORT, PRIVATE_TRANSFER_CERTIFICATE, PRIVATE_TRANSFER_VOTE, REACHABILITY_COLLECTION, REQUEST, SUCCESSOR_ATTACHED, TRANSITION_CERTIFICATE, TRANSITION_PROPOSAL, TRANSITION_VOTE},
     migration::{MigrationState, Successor, SNAPSHOT_BYTES},
     pairs::{Flight, PairIdentity, Transport, PROBE_LEN},
     recovery::{is_direct_recovery, RecoverySends},
+    timing::TimingConfig,
     relay::FrameClass,
     wire_view::{self, FrameView, MemberKind, PairKind},
 };
@@ -60,10 +61,19 @@ pub(crate) use retain::Carrier;
 
 /// The other guests one guest can have a link to.
 const LINKS: usize = 7;
+/// SSC's existing pair setup profile, selected through the core's whole-profile check
+/// (Ruling 855): 500 ms between probes, 12 s per introduction. A crossed or changed pair is
+/// no profile, and the build stops here.
+const TIMING: TimingConfig = match TimingConfig::new(500, 12_000) {
+    Some(profile) => profile,
+    None => panic!("SSC setup timing is not a core profile"),
+};
 /// How long two introduced guests may take to prove a route. The adapter's upper bound.
-const PROVE_MS: u32 = 12_000;
+const PROVE_MS: u32 = TIMING.introduction_lifetime_ms();
 /// The time between two probes of one link. The adapter allows twelve per introduction.
-const PROBE_EVERY_MS: u64 = 500;
+const PROBE_EVERY_MS: u64 = TIMING.probe_interval_ms() as u64;
+// The values the profile replaced, unchanged.
+const _: () = assert!(PROVE_MS == 12_000 && PROBE_EVERY_MS == 500);
 /// Maximum interval without cumulative ACK progress while data is outstanding.
 /// Direct falls back. Relay use of this shared value is pending operator approval
 /// (R807). A slow two-leg round trip can trigger an ordered hub copy of the
@@ -144,6 +154,11 @@ pub(crate) trait Chair {
     /// `plan` and `prepared`: the adapter's `plan_relay_standby`. A room without it grants
     /// no standby.
     fn relay_standby(&mut self, _plan: &PlannedHandover<'_>, _prepared: &Prepared, _now: u64) -> Option<Standby> { None }
+    /// R846: the on-demand reachability ask (EDAE 19) of the frozen attempt's `collection`,
+    /// sealed for the member of `control` on its admitted control: the adapter's
+    /// `seal_handover_reachability`. None leaves that member's report on its standing direct
+    /// evidence, as before.
+    fn reach_ask(&mut self, _control: &mut MemberControl, _collection: Collection, _now: u64, _out: &mut [u8]) -> Option<usize> { None }
 
     // The private voluntary transfer (Ruling 754's exception): the adapter's
     // `freeze_private_transfer` and `retire_private_transfer`. Strict by default: a room
@@ -1012,7 +1027,7 @@ impl Hub {
         // Ruling 835: the attempt's reachability collection behind each roster, unless a joint
         // change comes first (its members begin the attempt only with its certificate; asked
         // then, by `advance`).
-        if !transfer.failed && transfer.joint.is_none() && !Self::ask_reach(&mut transfer, &mut self.seats, now, send) { transfer.failed = true; }
+        if !transfer.failed && transfer.joint.is_none() && !Self::ask_reach(&mut transfer, &mut self.seats, now, driver, send) { transfer.failed = true; }
         self.transfer = Some(transfer);
         true
     }
@@ -1123,8 +1138,12 @@ impl Hub {
     /// core's report from its own pairs' direct evidence; the Prepare waits for every
     /// survivor's. With one survivor nothing is asked. False when a member could not be told
     /// (it was sent away) or the core opens no collection: the attempt is cancelled.
+    /// R846: ahead of the collection, on the same control, the core's on-demand ask (EDAE 19)
+    /// when the adapter seals it for this frozen attempt: each member then proves its existing
+    /// direct legs once for this collection instead of offering evidence that an idle room let
+    /// age. Without it the member reports its standing evidence, as before.
     #[inline(never)]
-    fn ask_reach(transfer: &mut Transfer, seats: &mut [Seat], now: u64, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
+    fn ask_reach(transfer: &mut Transfer, seats: &mut [Seat], now: u64, driver: &mut dyn Chair, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> bool {
         if transfer.roster.members().len() <= 2 { return true; }
         let Some(room) = seats.first().map(|seat| seat.control.grant().room) else { return false };
         let collection = Collection { room, term: transfer.term, roster_generation: transfer.roster.generation(), nonce: transfer.nonce };
@@ -1135,6 +1154,12 @@ impl Hub {
         let mut message = [0; 1 + allocate::COLLECTION_FRAME];
         message[0] = CONTROL_MESSAGE;
         for seat in seats.iter_mut() {
+            if let Some(size) = driver.reach_ask(&mut seat.control, collection, now, &mut message[1..]) {
+                if !send(&seat.member, Some(&message[..1 + size])) {
+                    seat.retired = true;
+                    return false;
+                }
+            }
             let sealed = seat.control.seal_authority_message(&wire[..n], &mut message[1..]);
             if !sealed.is_some_and(|size| send(&seat.member, Some(&message[..1 + size]))) {
                 seat.retired = true;
@@ -1307,7 +1332,7 @@ impl Hub {
             // survivor's report within the core's evidence window; none qualifies, or the
             // evidence is absent or stale: cancelled, the room as it was. After a joint change
             // the collection is asked here, once its members began the attempt.
-            if transfer.reach.is_none() && transfer.roster.members().len() > 2 { return Self::ask_reach(transfer, seats, now, send); }
+            if transfer.reach.is_none() && transfer.roster.members().len() > 2 { return Self::ask_reach(transfer, seats, now, driver, send); }
             let graph = match Self::reachable(transfer, now) {
                 Ok(Some(graph)) => graph,
                 Ok(None) => return true,
@@ -1731,8 +1756,9 @@ impl Inbox {
     /// Whether `datagram` is a pair's and not the room transport's. It is kept when it
     /// names a pair of this guest and the pass has room for it.
     pub(crate) fn offer(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
-        // A route probe (1) or a recovery probe (2): the pair is at the same place in both.
-        let pair = if datagram.starts_with(b"EDMP\x01") || datagram.starts_with(b"EDMP\x02") {
+        // A route probe (1), a recovery probe (2) or an on-demand check (3, R846): the pair is
+        // at the same place in all three.
+        let pair = if datagram.starts_with(b"EDMP\x01") || datagram.starts_with(b"EDMP\x02") || datagram.starts_with(b"EDMP\x03") {
             // A proved NAT mapping may differ from the introduction, but a probe
             // must not solicit a reply to a source excluded as a route candidate.
             let ip = from.ip();
@@ -2488,6 +2514,30 @@ struct Succession {
     /// certified last, whose majority is gone, and the live cohort of the attempt. This
     /// guest casts no joint-change vote and registers no cohort; it approves the Prepare.
     private: Option<Box<(AuthorityRoster, AuthorityRoster)>>,
+    /// R846: the creator's on-demand ask for this attempt's collection, opened on this guest's
+    /// admitted control. Dropped with the attempt (abort, expiry, replacement) and at its
+    /// Prepare or Retire; dropping it disarms every check it armed.
+    asked: Option<Box<Asked>>,
+}
+
+/// The core's on-demand ask (EDAE 19), its local start and whether a report
+/// is waiting for echoes or the filing cutoff.
+struct Asked {
+    ask: HandoverAsk,
+    opened: u64,
+    owed: bool,
+}
+
+impl Asked {
+    // The chair started its evidence window before the ask reached us. Reserve
+    // one existing SSC probe interval for transit and filing. A missing echo
+    // between two followers must not hide both their edges to the candidate.
+    // This only bounds waiting for evidence. The core still ages each proof
+    // and the chair still rejects late collections at its original deadline.
+    fn waiting(&self, links: &[Link], now: u64) -> bool {
+        now.saturating_sub(self.opened) < DIRECT_EVIDENCE_MS.saturating_sub(PROBE_EVERY_MS)
+            && links.iter().any(|link| link.session.handover_reachability_pending(&self.ask, now))
+    }
 }
 
 impl Succession {
@@ -2710,6 +2760,14 @@ impl Pairs {
             self.post(send);
             return Ok(());
         }
+        // R846: the creator's on-demand ask (EDAE 19). The core opens it only from the admitted
+        // incumbent, bound to this control's accepted freeze anchor, and once per nonce.
+        if self.succession.is_some() {
+            if let Some(ask) = self.control.open_handover_reachability(frame, now) {
+                self.asked(ask, now, entropy);
+                return Ok(());
+            }
+        }
         if self.succession.is_some() || self.elector.is_some() || self.participant.is_some() {
             let mut plain = vec![0; MESSAGE_MAX];
             if let Some(n) = self.control.open_authority_message(frame, &mut plain) {
@@ -2723,11 +2781,17 @@ impl Pairs {
                     let voting = self.joint.as_deref().is_some_and(|joint| now.saturating_sub(joint.since) <= HAND_OVER_MS);
                     let attempt = self.succession.as_deref().is_some_and(|s| s.plan.is_none() && !s.retired && !s.kept);
                     if attempt || (!self.handing_over() && !voting) {
-                        if let (Some(roster), Some(party)) = (self.roster, self.participant.as_deref_mut()) {
-                            let mut evidence = self.links.iter().filter_map(|link| link.session.direct_evidence());
-                            if let Some(n) = allocate::answer(&mut self.control, &roster, message, &mut evidence, now, &mut self.frame[..]) {
-                                party.member.queue_reach(&mut self.outbox, &self.frame[..n]);
-                            }
+                        if let Some(collection) = allocate::asked(message) {
+                            // R846: the attempt's own collection waits while a check of its ask
+                            // still waits for an echo; `check_reach` files it then.
+                            let links = &self.links;
+                            let waits = attempt && self.succession.as_deref_mut().and_then(|s| s.asked.as_deref_mut())
+                                .filter(|asked| asked.ask.collection() == collection)
+                                .is_some_and(|asked| {
+                                    asked.owed = asked.waiting(links, now);
+                                    asked.owed
+                                });
+                            if !waits { self.file_reach(collection, now); }
                         }
                     }
                 } else if (self.succession.is_some() || self.elector.is_some()) && !self.recertifying(message, now) && self.succession.is_some() { self.host_said(message, now); }
@@ -2914,6 +2978,61 @@ impl Pairs {
         self.succession = Some(Box::new(Succession { since: now, ..Default::default() }));
     }
 
+    /// R846: the creator's on-demand ask for the live attempt's collection arms a check on
+    /// each of this guest's pairs that holds a proved direct tuple (the core decides which,
+    /// and whether its evidence is fresh enough to need none). Outside the live attempt (a
+    /// Prepare verified, retired, kept) the ask is dropped at once: nothing is armed.
+    #[inline(never)]
+    fn asked(&mut self, ask: HandoverAsk, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) {
+        let Self { links, succession, .. } = self;
+        let Some(s) = succession.as_deref_mut().filter(|s| s.plan.is_none() && !s.retired && !s.kept
+            && now.saturating_sub(s.since) <= HAND_OVER_MS) else { return };
+        let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
+        for link in links.iter_mut() { link.session.arm_handover_reachability(&ask, now, &mut fill); }
+        s.asked = Some(Box::new(Asked { ask, opened: now, owed: false }));
+    }
+
+    /// The report (EDAE 10) for `collection` into the outbox: the core's sample of every
+    /// pair's evidence for exactly that collection (a check's proof counts only there).
+    #[inline(never)]
+    fn file_reach(&mut self, collection: Collection, now: u64) {
+        let (Some(roster), Some(party)) = (self.roster, self.participant.as_deref_mut()) else { return };
+        let mut pairs = self.links.iter().map(|link| &link.session);
+        if let Some(n) = allocate::answer(&mut self.control, &roster, collection, &mut pairs, now, &mut self.frame[..]) {
+            party.member.queue_reach(&mut self.outbox, &self.frame[..n]);
+        }
+    }
+
+    /// R846, on the worker pass: each check's one challenge or echo on the room's shared
+    /// recovery slots, then the report once no check still waits (an echo, or the ask's
+    /// reporting cutoff). A Prepare, Retire or kept room ends the collection and drops the ask. With no
+    /// ask, nothing.
+    #[inline(never)]
+    fn check_reach(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        let Some(s) = self.succession.as_deref_mut().filter(|s| s.asked.is_some()) else { return };
+        if s.plan.is_some() || s.retired || s.kept || now.saturating_sub(s.since) > HAND_OVER_MS {
+            s.asked = None;
+            return;
+        }
+        #[cfg(feature = "test-block-direct")]
+        let peer = self.blocked;
+        let Self { links, recovery, succession, .. } = self;
+        let Some(asked) = succession.as_deref_mut().and_then(|s| s.asked.as_deref_mut()) else { return };
+        for link in links.iter_mut() {
+            // Test seats only: the dropped pair's check is not sent.
+            #[cfg(feature = "test-block-direct")]
+            if link.blocked(peer) { continue; }
+            if let Some(check) = link.session.poll_handover_reachability(recovery, now) {
+                send(Path::Direct(check.peer), &check.packet[..]);
+            }
+        }
+        if !asked.owed || asked.waiting(links, now) { return; }
+        asked.owed = false;
+        let collection = asked.ask.collection();
+        self.file_reach(collection, now);
+        self.post(send);
+    }
+
     /// This guest's vote for the joint change, into its outbox for the coordinator: once,
     /// tried on each pass until its voter gives it (a lease vote of its own still holding).
     #[inline(never)]
@@ -2998,6 +3117,7 @@ impl Pairs {
                 };
                 let Some(survivors) = survivors else { return };
                 let Some(plan) = self.witness.prepare(state, body, cohorts, survivors, &roster) else { return };
+                succession.asked = None;
                 // A survivor of a private transfer approves exactly this Prepare (EDAE 16),
                 // ahead of its Installed report on the same ordered control.
                 if succession.private.is_some() {
@@ -3521,6 +3641,17 @@ impl Pairs {
             // as a lossy network would; relay envelopes are not.
             #[cfg(feature = "test-block-direct")]
             if blocked_datagram(peer, links, &datagram) { continue; }
+            // R846: a check of the creator's on-demand ask, only while this guest holds one and
+            // only on its pair's existing proved tuple (the core checks the sender). Taken even
+            // while the hand-over holds recovery: the collection is that hand-over's.
+            if datagram.len() == PROBE_LEN && datagram.starts_with(b"EDMP\x03") {
+                if succession.as_deref().is_some_and(|s| s.asked.is_some() && now.saturating_sub(s.since) <= HAND_OVER_MS) {
+                    if let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[24..40]) {
+                        link.session.receive_handover_reachability(from, &datagram, now);
+                    }
+                }
+                continue;
+            }
             if is_direct_recovery(&datagram) {
                 // A recovery probe of a link on the host path: the adapter checks it and
                 // answers on the link's next recovery slot. None while a hand-over holds it.
@@ -4045,6 +4176,8 @@ impl Pairs {
     /// the socket does not take is not sent again: the adapter counted its slot. A route
     /// proved again is offered to the member over the host.
     pub(crate) fn recover(&mut self, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        // R846: a hand-over holds recovery, never the checks of its own collection.
+        self.check_reach(now, send);
         if self.recovery_held(now) || !self.outbox.is_empty() { return; }
         let own = self.own();
         #[cfg(feature = "test-block-direct")]
@@ -4148,6 +4281,8 @@ mod tests {
         /// Step S8a: the real SecureRendezvous host that admitted and certified the members
         /// (`tests/secure_room.rs`); None in a room of the plain host.
         secure: Option<Box<secure_room::Secure>>,
+        /// R846: the on-demand check datagrams the members sent, carried or lost.
+        checks: usize,
     }
 
     /// Entropy for a test's recovery probes: never the same bytes twice in a thread.
@@ -4179,7 +4314,7 @@ mod tests {
             let mut room = Self {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
                 reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(), live: None, held: None,
-                recoveries: Vec::new(), refuse_recovery: false, apart: Vec::new(), secure: None,
+                recoveries: Vec::new(), refuse_recovery: false, apart: Vec::new(), secure: None, checks: 0,
             };
             for number in 1..=guests { room.join(number); }
             assert!(room.members.iter().all(|member| member.pairs.capacity() == 4));
@@ -4301,6 +4436,8 @@ mod tests {
                         next.push((index, replies));
                     }
                     Wire::Direct(to, frame) => {
+                        // The core's check datagram: its probe length and reachability magic.
+                        if frame.len() == PROBE_LEN && frame.starts_with(b"EDMP\x03") { self.checks += 1; }
                         let Some(index) = self.members.iter().position(|member| member.socket == to).filter(|_| self.reach && !self.apart.contains(&(socket, to))) else { continue };
                         if let Some(skip) = self.skip {
                             self.skip = skip.checked_sub(1);
@@ -5534,6 +5671,9 @@ mod tests {
 
     /// Ruling 835: the successor by demonstrated reachability, and the safe cancel.
     mod successor;
+
+    /// R846: the on-demand reachability ask on the real secure room.
+    mod on_demand;
 
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.

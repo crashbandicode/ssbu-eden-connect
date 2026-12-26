@@ -2,6 +2,7 @@ use std::io;
 use std::net::SocketAddrV4;
 use std::num::NonZeroU64;
 
+use super::roster_limits::{MAX_ROOM_CAPACITY, MIN_ROOM_CAPACITY};
 use super::wire::{join_group, JoinGroup, Nonce};
 
 /// An opaque reservation or membership handle issued by one host instance.
@@ -50,7 +51,7 @@ pub(super) struct Seats {
 
 impl Seats {
     pub(super) fn new(capacity: u8) -> io::Result<Self> {
-        if !(2..=8).contains(&capacity) {
+        if !(MIN_ROOM_CAPACITY..=MAX_ROOM_CAPACITY).contains(&capacity) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut guests = Vec::new();

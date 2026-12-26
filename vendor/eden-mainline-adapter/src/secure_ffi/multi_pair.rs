@@ -8,6 +8,7 @@ use super::{call, random, Endpoint, INVALID, NO_RESULT, OK, RandomFill};
 const RELAY_REQUIRED: u32 = 7;
 const HANDOVER_PENDING: u32 = 8;
 use crate::secure::{
+    roster_limits::MAX_ROOM_MEMBERS,
     member_control::{
         Introduction, MemberControl, Roster, RosterAddresses, ROSTER_ADDRESSES_FRAME_LEN,
     },
@@ -15,6 +16,7 @@ use crate::secure::{
     pair_session::{PairPacket, PairSession, AUTHORITY_PAYLOAD_MAX, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     pairs::{Cutover, PairIdentity, Transport, PROBE_LEN},
     recovery::{RecoverySends, is_direct_recovery},
+    reachability::HandoverAsk,
     SeatId,
 };
 
@@ -31,7 +33,7 @@ pub struct MemberInfo {
 pub struct RosterInfo {
     generation: u64,
     coordinator: [u8; 16],
-    members: [[u8; 16]; 8],
+    members: [[u8; 16]; MAX_ROOM_MEMBERS],
 }
 
 impl RosterInfo {
@@ -42,7 +44,7 @@ impl RosterInfo {
 
 impl From<Roster> for RosterInfo {
     fn from(roster: Roster) -> Self {
-        let mut members = [[0; 16]; 8];
+        let mut members = [[0; 16]; MAX_ROOM_MEMBERS];
         members[..roster.members().len()].copy_from_slice(roster.members());
         Self {
             generation: roster.generation(),
@@ -55,7 +57,7 @@ impl From<Roster> for RosterInfo {
 #[repr(C)]
 pub struct RosterAddressesInfo {
     generation: u64,
-    addrs: [[u8; 4]; 8],
+    addrs: [[u8; 4]; MAX_ROOM_MEMBERS],
 }
 
 #[repr(C)]
@@ -841,6 +843,53 @@ pub unsafe extern "C" fn eden_room_m3b_recovery_receive(
     } else {
         NO_RESULT
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_handover_check_arm(
+    pair: *mut PairSession, ask: *const HandoverAsk,
+    now: u64, entropy: Option<RandomFill>, context: *mut c_void,
+) -> u32 {
+    let (Some(pair), Some(ask), Some(entropy)) = (
+        unsafe { pair.as_mut() }, unsafe { ask.as_ref() }, entropy,
+    ) else { return INVALID };
+    if pair.arm_handover_reachability(ask, now, &mut random(entropy, context)) { OK } else { NO_RESULT }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_handover_check_poll(
+    pair: *mut PairSession, room: *mut RecoverySends, now: u64,
+    endpoint: *mut Endpoint, out: *mut [u8; PROBE_LEN],
+) -> u32 {
+    let (Some(pair), Some(room)) = (unsafe { pair.as_mut() }, unsafe { room.as_mut() }) else { return INVALID };
+    if endpoint.is_null() || out.is_null() { return INVALID; }
+    let Some(send) = pair.poll_handover_reachability(room, now) else { return NO_RESULT };
+    unsafe {
+        endpoint.write(send.peer.into());
+        out.write(send.packet);
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_handover_check_receive(
+    pair: *mut PairSession, from: Endpoint, wire: *const u8, len: usize, now: u64,
+) -> u32 {
+    let Some(pair) = (unsafe { pair.as_mut() }) else { return INVALID };
+    if wire.is_null() || len != PROBE_LEN { return INVALID; }
+    if pair.receive_handover_reachability(from.into(), unsafe { slice::from_raw_parts(wire, len) }, now) {
+        OK
+    } else {
+        NO_RESULT
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_handover_check_pending(
+    pair: *const PairSession, ask: *const HandoverAsk, now: u64,
+) -> u32 {
+    let (Some(pair), Some(ask)) = (unsafe { pair.as_ref() }, unsafe { ask.as_ref() }) else { return INVALID };
+    if pair.handover_reachability_pending(ask, now) { OK } else { NO_RESULT }
 }
 
 #[cfg(all(

@@ -22,6 +22,12 @@ extern "C" {
 /* Elapsed ms from open's now_ms. Drain after every tick through termination.
    NO_RESULT means empty. OVERFLOW invalidates the timing row. */
 typedef struct { uint32_t step, elapsed_ms; } eden_room_v3_mark;
+/* With dropped == 0, this is a snapshot from an authenticated FULL decision.
+   Otherwise dropped counts missed records and the occupancy fields are zero. */
+typedef struct {
+    uint32_t dropped;
+    uint8_t capacity, members, attaching, reserved, same_group, reserved_padding[3];
+} eden_room_v3_room_full;
 #define EDEN_ROOM_V3_MARK_OVERFLOW UINT32_C(0)
 #define EDEN_ROOM_V3_MARK_DERIVE UINT32_C(1)
 #define EDEN_ROOM_V3_MARK_PUBLISHED UINT32_C(2)
@@ -105,6 +111,9 @@ uint32_t eden_room_v3_open(const eden_room_v3_config*, const eden_dht_endpoint*,
     const uint8_t (*code_in)[8], uint8_t (*code_out)[8], uint64_t utc_seconds,
     uint64_t now_ms, eden_room_v3_handle**);
 uint32_t eden_room_v3_next_mark(eden_room_v3_handle*, eden_room_v3_mark*);
+/* Drain after each tick. NO_RESULT means empty. Log the copied record
+   after releasing caller locks. Non-null output is cleared on error. */
+uint32_t eden_room_v3_next_room_full(eden_room_v3_handle*, eden_room_v3_room_full*);
 /* Read a local snapshot after tick. Only CURRENT carries a code and countdown. */
 uint32_t eden_room_v3_display(eden_room_v3_handle*, eden_room_v3_display_state*);
 /* Read the port after binding, or exchange current numeric routing contacts. */
@@ -814,7 +823,30 @@ uint32_t eden_room_m3b_recovery_poll(eden_room_m2_pair*, eden_room_m3b_recovery*
 uint32_t eden_room_m3b_recovery_receive(eden_room_m2_pair*, eden_dht_endpoint,
     const uint8_t frame[EDEN_ROOM_M2_PROBE_BYTES], uint64_t now_ms, eden_room_v3_entropy, void* entropy_context);
 
+typedef struct eden_room_m3b_handover_ask eden_room_m3b_handover_ask;
 #define EDEN_ROOM_M3B_COLLECTION_LEN 48
+#define EDEN_ROOM_M3B_HANDOVER_ASK_BYTES 88
+/* Send once after the matching EDMI 10 on each ordered old control. Open before the
+ * general authority handler. Keep the ask until the collection ends so a
+ * fresh member can answer a stale peer after filing its own report. Stop on
+ * matching Abort, on completion, or before retiring the admitted control. */
+uint32_t eden_room_m3b_handover_ask_seal(eden_room_v3_handle*, eden_room_m2_control*,
+    const uint8_t collection[EDEN_ROOM_M3B_COLLECTION_LEN], uint64_t now_ms,
+    uint8_t out[EDEN_ROOM_M3B_HANDOVER_ASK_BYTES]);
+uint32_t eden_room_m3b_handover_ask_open(eden_room_m2_control*, const uint8_t* frame, size_t len,
+    uint64_t now_ms, uint8_t collection[EDEN_ROOM_M3B_COLLECTION_LEN], eden_room_m3b_handover_ask**);
+void eden_room_m3b_handover_ask_stop(eden_room_m3b_handover_ask*);
+uint32_t eden_room_m3b_handover_check_arm(eden_room_m2_pair*, const eden_room_m3b_handover_ask*,
+    uint64_t now_ms, eden_room_v3_entropy, void* entropy_context);
+/* Use the same room recovery allowance and spare socket dispatch slots.
+ * Attempt the returned datagram once. Receive only authenticates and queues. */
+uint32_t eden_room_m3b_handover_check_poll(eden_room_m2_pair*, eden_room_m3b_recovery*, uint64_t now_ms,
+    eden_dht_endpoint*, uint8_t out[EDEN_ROOM_M2_PROBE_BYTES]);
+uint32_t eden_room_m3b_handover_check_receive(eden_room_m2_pair*, eden_dht_endpoint,
+    const uint8_t* frame, size_t len, uint64_t now_ms);
+/* OK means this checked leg is still waiting for an echo. */
+uint32_t eden_room_m3b_handover_check_pending(const eden_room_m2_pair*,
+    const eden_room_m3b_handover_ask*, uint64_t now_ms);
 #define EDEN_ROOM_M3B_REPORT_LEN 184
 #define EDEN_ROOM_M3B_MANIFEST_LEN 258
 #define EDEN_ROOM_M3B_PREPARE_MESSAGE_LEN (EDEN_ROOM_M3B_MANIFEST_LEN + 144)
@@ -944,6 +976,7 @@ uint32_t eden_room_m3b_open_successor(
 #define EDEN_ROOM_WIRE_MEMBER 4u
 #define EDEN_ROOM_WIRE_AUTHORITY 5u
 #define EDEN_ROOM_WIRE_RELAY 6u
+#define EDEN_ROOM_WIRE_HANDOVER_REACHABILITY 7u
 #define EDEN_ROOM_WIRE_PROBE_PROBE 1u
 #define EDEN_ROOM_WIRE_PROBE_ANSWER 2u
 #define EDEN_ROOM_WIRE_PROBE_CONFIRM 3u
@@ -990,6 +1023,7 @@ uint32_t eden_room_m3b_open_successor(
 #define EDEN_ROOM_WIRE_AUTHORITY_PRIVATE_TRANSFER_VOTE 16u
 #define EDEN_ROOM_WIRE_AUTHORITY_PRIVATE_TRANSFER_CERTIFICATE 17u
 #define EDEN_ROOM_WIRE_AUTHORITY_PLANNED_ABORT 18u
+#define EDEN_ROOM_WIRE_AUTHORITY_PLANNED_REACHABILITY_COLLECTION 19u
 #define EDEN_ROOM_WIRE_RELAY_PROOF 1u
 #define EDEN_ROOM_WIRE_RELAY_CONTROL 2u
 #define EDEN_ROOM_WIRE_RELAY_DATA 3u
@@ -1002,6 +1036,21 @@ typedef struct {
 
 /* Inspect untrusted framing. On failure a non-null output is cleared. */
 uint32_t eden_room_wire_view(const uint8_t* wire, size_t wire_len, eden_room_wire_fields*);
+
+/* Pair setup policy and fixed caller windows, expressed in milliseconds
+   except for ack_strikes and direct_window (counts). */
+typedef struct {
+    uint32_t probe_interval_ms, introduction_lifetime_ms;
+    uint32_t ack_wait_ms, ack_strikes, direct_window;
+    uint32_t successor_turn_ms, successor_ask_again_ms;
+    uint32_t planned_transfer_ms, steady_window_ms;
+} eden_room_timing;
+
+/* Pass the complete existing profile (200, 10000) or (500, 12000).
+   Do not use output unless the return status is success. On invalid input,
+   a non-null output is cleared. This function does not configure core timers. */
+uint32_t eden_room_timing_config(uint32_t probe_interval_ms, uint32_t introduction_lifetime_ms,
+                                eden_room_timing* out);
 
 #ifdef __cplusplus
 }

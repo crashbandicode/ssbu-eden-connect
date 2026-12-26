@@ -16,6 +16,7 @@ pub mod migration;
 pub mod planned_handover;
 pub mod reachability;
 pub mod recovery;
+pub(crate) mod roster_limits;
 pub mod relay;
 pub mod shadow_control;
 mod pair_delivery;
@@ -27,6 +28,7 @@ mod code;
 mod keys;
 mod wire;
 pub mod wire_view;
+pub mod timing;
 pub(crate) mod routing;
 
 pub use admission::Availability;
@@ -59,9 +61,9 @@ pub use keys::{
 pub use code::RoomCode;
 #[cfg(not(target_os = "switch"))]
 pub(crate) use keys::room_password;
-pub use marks::{mark, StepMark};
+pub use marks::{mark, RoomFullCounts, RoomFullObservation, StepMark};
 pub use seats::{SeatCounts, SeatId};
 #[cfg(not(target_os = "switch"))]
-pub(crate) use marks::Marks;
+pub(crate) use marks::Observer;
 pub use routing::{RoutingStart, ROUTING_CACHE_MAX};
 pub use wire::{Packet, PACKET_LEN};

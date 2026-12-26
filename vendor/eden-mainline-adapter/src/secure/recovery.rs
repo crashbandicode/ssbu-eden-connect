@@ -59,6 +59,7 @@ pub(super) struct Timing {
     opened: u64,
     steps_remaining: usize,
     fast_sends: u8,
+    handover_debit_until: u64,
     // A stable spell can be shorter than a debit window. Never reset these on restart.
     fast_available_at: [u64; FAST_SENDS as usize],
     sent_in_steady: [Option<u64>; STEADY_SENDS],
@@ -73,6 +74,7 @@ impl Timing {
             opened: 0,
             steps_remaining: STEP_MS.len(),
             fast_sends: FAST_SENDS,
+            handover_debit_until: 0,
             fast_available_at: [0; FAST_SENDS as usize],
             sent_in_steady: [None; STEADY_SENDS],
         }
@@ -112,8 +114,18 @@ impl Timing {
 
     fn followup_credit(&self, fast: bool, now_ms: u64) -> bool {
         // Leave at least one physical debit for each pending fast opening.
-        (!fast || usize::from(self.fast_sends) > self.steps_remaining)
-            && self.credit(fast, now_ms)
+        if !self.credit(fast, now_ms) || (fast && usize::from(self.fast_sends) <= self.steps_remaining) {
+            return false;
+        }
+        // A stable restart resets phase credit but not the physical slots
+        // spent by a collection. Count both pools an opening can draw on.
+        if now_ms < self.handover_debit_until && self.fast_probe() {
+            let fast_free = self.fast_available_at.iter().filter(|&&at| now_ms >= at).count();
+            let steady_free = self.sent_in_steady.iter()
+                .filter(|slot| Self::expired_debit(**slot, now_ms)).count();
+            return fast_free + steady_free > self.steps_remaining;
+        }
+        true
     }
 
     fn expired_debit(sent: Option<u64>, now_ms: u64) -> bool {
@@ -136,6 +148,22 @@ impl Timing {
         {
             *slot = Some(now_ms);
         }
+        room.charge(now_ms);
+        true
+    }
+
+    fn charge_handover_proof(&mut self, room: &mut RecoverySends, now_ms: u64) -> bool {
+        // Use the existing rolling fast pool. Keep one slot per fallback
+        // opening and leave the steady pool and next fallback deadline alone.
+        if !room.available(now_ms)
+            || self.fast_available_at.iter().filter(|&&at| now_ms >= at).count() <= STEP_MS.len()
+        {
+            return false;
+        }
+        let slot = self.fast_available_at.iter_mut()
+            .find(|at| now_ms >= **at).expect("available fast debit");
+        *slot = now_ms.saturating_add(STEADY_WINDOW_MS);
+        self.handover_debit_until = *slot;
         room.charge(now_ms);
         true
     }
@@ -211,6 +239,16 @@ impl DirectRecovery {
             timing: Timing::new(now), next_local: 1, last_remote: 0, attempts: std::array::from_fn(|_| None),
             scope: None, direct_evidence: None, stable: false, restart: false,
         }
+    }
+
+    pub(super) fn for_proved_route(now_ms: u64) -> Self {
+        // A direct pair which has never recovered still gets the ordinary
+        // first fallback schedule when this state is materialized early.
+        Self { stable: true, ..Self::new(now_ms) }
+    }
+
+    pub(super) fn charge_handover_proof(&mut self, room: &mut RecoverySends, now_ms: u64) -> bool {
+        self.timing.charge_handover_proof(room, now_ms)
     }
 
     fn attempt(
@@ -674,6 +712,59 @@ mod tests {
                 assert!(minute.clone().count() <= usize::from(FAST_SENDS) + STEADY_SENDS);
                 assert!(minute.filter(|&&sent| sent > proved_at[0]).count() <= STEADY_SENDS);
             }
+        }
+    }
+
+    #[test]
+    fn handover_checks_share_fast_debits_without_taking_fallback_openings() {
+        let mut room = RecoverySends::new();
+        let mut timing = Timing::new(0);
+        let now = 10_000;
+        assert!(timing.charge_handover_proof(&mut room, now));
+        assert!(!timing.charge_handover_proof(&mut room, now + WORKER_SPACING_MS - 1));
+        for index in 1..FAST_SENDS as usize - STEP_MS.len() {
+            assert!(timing.charge_handover_proof(&mut room, now + index as u64 * WORKER_SPACING_MS));
+        }
+        assert!(!timing.charge_handover_proof(&mut room, now + 2_000));
+        assert_eq!(timing.next_probe_ms, STEP_MS[0]);
+        assert_eq!(timing.fast_sends, FAST_SENDS);
+        assert_eq!(timing.sent_in_steady, [None; STEADY_SENDS]);
+        let fallback = now + 3_000;
+        for index in 0..STEP_MS.len() + STEADY_SENDS {
+            assert!(timing.charge(&mut room, true, fallback + index as u64 * WORKER_SPACING_MS));
+        }
+        assert!(!timing.charge(&mut room, true, fallback + 3_000));
+        assert!(!timing.charge_handover_proof(&mut room, now + STEADY_WINDOW_MS - 1));
+    }
+
+    #[test]
+    fn replies_cannot_borrow_the_openings_after_a_collection() {
+        let scope = Scope { identity: identity(), side: 0, term: 4, roster: 5 };
+        for spent in 0..=STEADY_SENDS {
+            let mut room = RecoverySends::new();
+            let mut timing = Timing::new(0);
+            for index in 0..spent {
+                assert!(timing.charge(&mut room, false, 1_000 + index as u64 * WORKER_SPACING_MS));
+            }
+            for index in 0..usize::from(FAST_SENDS) - STEP_MS.len() {
+                assert!(timing.charge_handover_proof(&mut room, 4_000 + index as u64 * WORKER_SPACING_MS));
+            }
+            timing.restart_fast(6_000, true);
+            let mut now = 6_000;
+            let mut replies = 0;
+            for step in STEP_MS {
+                now += step;
+                assert!(timing.due(now));
+                assert!(timing.charge(&mut room, true, now));
+                timing.sent_probe(scope, now);
+                for offset in [WORKER_SPACING_MS, WORKER_SPACING_MS * 2] {
+                    if timing.followup_credit(true, now + offset) {
+                        assert!(timing.charge(&mut room, true, now + offset));
+                        replies += 1;
+                    }
+                }
+            }
+            assert_eq!(replies, STEADY_SENDS - spent);
         }
     }
 

@@ -6,12 +6,12 @@ use zeroize::Zeroizing;
 use std::sync::{Arc, Mutex, Weak};
 
 use super::crypto::Entropy;
+use super::roster_limits::MAX_ROOM_MEMBERS;
 
 /// The requester starts measuring before transmitting. Voters hold their
 /// reservation from receipt, longer than the requester's usable interval.
 const USE_MS: u64 = 4_000;
 const HOLD_MS: u64 = 5_000;
-const MAX_MEMBERS: usize = 8;
 const LEASE_LABEL: &[u8] = b"multi/v5/authority/lease";
 const ROSTER_LABEL: &[u8] = b"multi/v5/authority/roster";
 
@@ -31,14 +31,14 @@ pub struct VoterIdentity {
 pub struct AuthorityRoster {
     room: [u8; 16],
     generation: u64,
-    members: [Option<VoterIdentity>; MAX_MEMBERS],
+    members: [Option<VoterIdentity>; MAX_ROOM_MEMBERS],
     hash: [u8; 32],
     count: usize,
 }
 
 impl AuthorityRoster {
     pub fn new(room: [u8; 16], generation: u64, ordered: &[VoterIdentity]) -> Option<Self> {
-        if room == [0; 16] || generation == 0 || !(1..=MAX_MEMBERS).contains(&ordered.len()) {
+        if room == [0; 16] || generation == 0 || !(1..=MAX_ROOM_MEMBERS).contains(&ordered.len()) {
             return None;
         }
         let mut digest = Sha256::new();
@@ -46,7 +46,7 @@ impl AuthorityRoster {
         digest.update(room);
         digest.update(generation.to_be_bytes());
         digest.update([ordered.len() as u8]);
-        let mut members = [None; MAX_MEMBERS];
+        let mut members = [None; MAX_ROOM_MEMBERS];
         for (index, voter) in ordered.iter().enumerate() {
             let key = VerifyingKey::from_bytes(&voter.verification_key).ok()?;
             if key.is_weak()
@@ -106,7 +106,7 @@ impl AuthorityRoster {
     }
 
     pub(super) fn has_quorum(&self, message: &[u8], votes: &[Ballot]) -> bool {
-        if !(self.count / 2 + 1..=MAX_MEMBERS).contains(&votes.len()) {
+        if !(self.count / 2 + 1..=MAX_ROOM_MEMBERS).contains(&votes.len()) {
             return false;
         }
         let mut signers = 0u8;

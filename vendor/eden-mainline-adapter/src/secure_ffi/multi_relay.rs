@@ -8,6 +8,7 @@ use crate::secure::{
     authority::AuthorityRoster,
     member_control::{MemberControl, RELAY_CONSENT_BYTES, RELAY_GRANT_BYTES, RELAY_INTENT_BYTES},
     reachability::Reports,
+    roster_limits::MAX_ROOM_MEMBERS,
     pair_session::PairSession,
     relay::{self, AllocationPool, Consent, EndpointPath, FrameClass, MAX_FRAME, MAX_INNER,
         RelayForwarder, RouteOption, Standby, StandbyAssignment, FeedbackStats, RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES, ReleaseReceipt},
@@ -106,7 +107,7 @@ pub unsafe extern "C" fn eden_room_m3b_relay_allocate(
     let (Some(pool), Some(members), Some(entropy), Some(out)) = (
         unsafe { pool.as_mut() }, unsafe { members.as_ref() }, entropy, unsafe { out.as_mut() },
     ) else { return INVALID; };
-    if count == 0 || count > 8 || options.is_null() { return INVALID; }
+    if count == 0 || count > MAX_ROOM_MEMBERS || options.is_null() { return INVALID; }
     let options = unsafe { slice::from_raw_parts(options, count) };
     let mut entropy = random(entropy, context);
     let slot = if let Some(standby) = unsafe { standby.as_ref() } {
@@ -151,7 +152,7 @@ pub unsafe extern "C" fn eden_room_m3b_relay_allocate_reported(
     let (Some(pool), Some(members), Some(entropy)) = (
         unsafe { pool.as_mut() }, unsafe { members.as_ref() }, entropy,
     ) else { return INVALID; };
-    if count == 0 || count > 8 || options.is_null() || out.is_null() { return INVALID; }
+    if count == 0 || count > MAX_ROOM_MEMBERS || options.is_null() || out.is_null() { return INVALID; }
     let options = unsafe { slice::from_raw_parts(options, count) };
     let standby = unsafe { standby.as_ref() };
     let Some(slot) = pool.allocate_reported(*members, options, standby, now, &mut random(entropy, context))
@@ -164,7 +165,7 @@ pub unsafe extern "C" fn eden_room_m3b_relay_allocate_reported(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_relay_report_seal(
-    control: *mut MemberControl, consent: *const Consent, rtt_ms: *const [u16; 8],
+    control: *mut MemberControl, consent: *const Consent, rtt_ms: *const [u16; MAX_ROOM_MEMBERS],
     spare: u16, now: u64, out: *mut [u8; ROUTE_REPORT_BYTES],
 ) -> u32 {
     let (Some(control), Some(consent), Some(rtt)) = (

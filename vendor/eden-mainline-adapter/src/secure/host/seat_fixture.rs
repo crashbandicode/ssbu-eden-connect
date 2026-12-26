@@ -198,6 +198,11 @@ fn a_surviving_sibling_cannot_use_another_groups_reservation() {
     let decision = host.control_reply(sibling.source, &reply).unwrap();
     sibling.guest.receive(INCUMBENT, decision, &keys, now, &mut entropy).unwrap();
     assert!(sibling.guest.full());
+    assert_eq!(host.take_room_full(), Some(RoomFullCounts {
+        capacity: 2, members: 1, attaching: 0, reserved: 1, same_group: 0,
+    }));
+    host.receive(sibling.source, &confirm, &keys, now, &mut entropy).unwrap();
+    assert_eq!(host.take_room_full(), None);
     counts(&mut host, 2, 1, 1, now);
     admit(&mut host, &keys, &mut entropy, unrelated, now + 1);
     counts(&mut host, 2, 2, 0, now + 1);

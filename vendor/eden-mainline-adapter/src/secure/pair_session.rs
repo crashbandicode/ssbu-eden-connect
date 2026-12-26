@@ -17,6 +17,7 @@ use super::pairs::{
 };
 
 use super::recovery::{DirectRecovery, RecoverySend, RecoverySends, Scope};
+use super::reachability::{Collection, DIRECT_EVIDENCE_MS, DirectEvidence, HandoverAsk, proof::Check};
 use super::Entropy;
 
 const HEADER: usize = 40;
@@ -100,6 +101,7 @@ pub struct PairSession {
     direct_rtt_ms: u16,
     last_direct_evidence_ms: Option<u64>,
     recovery: Option<Box<DirectRecovery>>,
+    handover_check: Option<Box<Check>>,
     last_direct_endpoint: Option<SocketAddrV4>,
     blocked_direct: bool,
     relay_grant: (u64, u64, u64),
@@ -178,6 +180,7 @@ impl PairSession {
             direct_rtt_ms: 0,
             last_direct_evidence_ms: None,
             recovery: None,
+            handover_check: None,
             last_direct_endpoint: None,
             blocked_direct: super::relay::blocks_direct(identity.members),
             relay_grant: (0, 0, 0),
@@ -280,6 +283,79 @@ impl PairSession {
             self.direct_rtt_ms = self.proof.measured_rtt_ms(now_ms);
         }
         result
+    }
+
+    /// Arm an exact direct leg for an authenticated planned collection. A
+    /// fresh endpoint can echo the other side's challenge without initiating
+    /// traffic of its own. This does not affect the data transport or its RTT.
+    #[inline(never)]
+    pub fn arm_handover_reachability(
+        &mut self, ask: &HandoverAsk,
+        now_ms: u64, entropy: &mut impl Entropy,
+    ) -> bool {
+        if !self.relay_leg_live() || self.blocked_direct || self.pending_term.is_some()
+            || !ask.authorizes(self.identity(), self.side, now_ms)
+            || self.handover_check.as_ref().is_some_and(|check| check.collection() == ask.collection())
+        {
+            return false;
+        }
+        let Some(endpoint) = self.transport.endpoint() else { return false };
+        let stale = self.last_direct_evidence_ms.and_then(|at| now_ms.checked_sub(at))
+            .is_none_or(|age| age > DIRECT_EVIDENCE_MS);
+        let Some(check) = Check::new(ask, self.identity, self.side, &self.migration, endpoint, stale, entropy)
+        else { return false };
+        self.handover_check = Some(Box::new(check));
+        true
+    }
+
+    fn accepts_handover_check(&self, from: SocketAddrV4, now_ms: u64) -> bool {
+        self.relay_leg_live() && !self.blocked_direct && self.pending_term.is_none()
+            && self.transport.endpoint() == Some(from)
+            && self.handover_check.as_ref().is_some_and(|check| {
+                check.accepts(self.traffic_term, self.live_roster, from, now_ms)
+            })
+    }
+
+    /// Consume a challenge or echo only on the existing proved direct tuple.
+    /// An unsolicited packet never opens state and a duplicate never sends.
+    pub fn receive_handover_reachability(&mut self, from: SocketAddrV4, wire: &[u8], now_ms: u64) -> bool {
+        if !self.accepts_handover_check(from, now_ms) {
+            return false;
+        }
+        self.handover_check.as_mut().is_some_and(|check| check.receive(wire, now_ms))
+    }
+
+    /// Poll behind gameplay and admission and use the same physical room
+    /// allowance as direct recovery. Attempt the returned datagram once.
+    pub fn poll_handover_reachability(&mut self, room: &mut RecoverySends, now_ms: u64) -> Option<RecoverySend> {
+        let endpoint = self.transport.endpoint()?;
+        if !self.accepts_handover_check(endpoint, now_ms) {
+            return None;
+        }
+        let check = self.handover_check.as_mut()?;
+        if !check.pending() || !room.available(now_ms) {
+            return None;
+        }
+        let recovery = self.recovery.get_or_insert_with(|| Box::new(DirectRecovery::for_proved_route(now_ms)));
+        recovery.charge_handover_proof(room, now_ms).then(|| check.send()).flatten()
+    }
+
+    /// A survivor can file its report when no checked pair is still waiting
+    /// for an echo. Keep the ask live to answer peers until collection end.
+    pub fn handover_reachability_pending(&self, ask: &HandoverAsk, now_ms: u64) -> bool {
+        self.transport.endpoint().is_some_and(|endpoint| self.accepts_handover_check(endpoint, now_ms))
+            && self.handover_check.as_ref().is_some_and(|check| {
+                check.collection() == ask.collection() && check.awaiting_observation()
+            })
+    }
+
+    pub(super) fn evidence_for_collection(&self, collection: Collection, now_ms: u64) -> Option<DirectEvidence> {
+        let checked = self.transport.endpoint().filter(|&endpoint| self.accepts_handover_check(endpoint, now_ms))
+            .and(self.handover_check.as_ref())
+            .filter(|check| check.collection() == collection)
+            .and_then(|check| check.observed_ms());
+        checked.map(|observed| DirectEvidence::new(self.identity, self.traffic_term, observed))
+            .or_else(|| self.direct_evidence())
     }
 
     fn recovery_scope(&self) -> Scope {
@@ -836,6 +912,9 @@ impl PairSession {
     }
 
     fn end_direct(&mut self) {
+        if let Some(check) = self.handover_check.as_mut() {
+            check.revoke();
+        }
         if let Some(recovery) = self.recovery.as_mut().filter(|_| {
             !self.direct_ended || self.transport.endpoint().is_some()
         }) {
@@ -1057,6 +1136,92 @@ mod tests {
         )
     }
 
+
+    #[test]
+    fn planned_reachability_uses_zero_two_or_four_disciplined_sends() {
+        use super::super::member_control::Roster;
+        let left = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7);
+        let right = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8);
+        let different_tuple = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+        let now = 7_000;
+        let chair = [4; 16];
+        for stale in [[false, false], [false, true], [true, false], [true, true]] {
+            let (mut a, mut b, live) = pair();
+            let probe = a.probe(1).unwrap();
+            let answer = b.receive_probe(left, &probe, 2).unwrap().reply.unwrap();
+            let confirm = a.receive_probe(right, &answer, 3).unwrap().reply.unwrap();
+            let confirmed = b.receive_probe(left, &confirm, 4).unwrap().reply.unwrap();
+            assert!(a.receive_probe(right, &confirmed, 5).unwrap().established.is_some());
+            let (mut wire, mut plain) = ([0; 96], [0; 64]);
+            install_direct_for_rtt(&mut a, &mut b, &mut wire, &mut plain);
+            install_direct_for_rtt(&mut b, &mut a, &mut wire, &mut plain);
+            let baseline_rtt = [a.relay_leg_rtt_ms(), b.relay_leg_rtt_ms()];
+
+            // The introduction can predate the latest authenticated roster.
+            let id = a.identity();
+            let collection = Collection {
+                room: id.room, term: id.coordinator_generation,
+                roster_generation: id.roster_generation + 1, nonce: [17; 16],
+            };
+            let mut ids = [[0; 16]; 8];
+            ids[..3].copy_from_slice(&[chair, id.members[0], id.members[1]]);
+            let roster = Roster::new(collection.roster_generation, chair, ids).unwrap();
+            let a_ask = HandoverAsk::new(collection, id.members[0], &roster, now, Arc::downgrade(&live)).unwrap();
+            let b_ask = HandoverAsk::new(collection, id.members[1], &roster, now, Arc::downgrade(&live)).unwrap();
+            let mut a_budget = RecoverySends::new();
+            let mut b_budget = RecoverySends::new();
+            assert!(a.poll_handover_reachability(&mut a_budget, now).is_none());
+            if !stale[0] { a.last_direct_evidence_ms = Some(now - 1); }
+            if !stale[1] { b.last_direct_evidence_ms = Some(now - 1); }
+            let entropy = &mut |out: &mut [u8]| { out.fill(18); Ok(()) };
+            assert!(!a.arm_handover_reachability(&b_ask, now, entropy));
+            assert!(a.arm_handover_reachability(&a_ask, now, entropy));
+            assert!(b.arm_handover_reachability(&b_ask, now, entropy));
+            assert!(!a.arm_handover_reachability(&a_ask, now, entropy));
+            let mut sent = 0;
+            let (mut last_a, mut last_b) = (None, None);
+            assert_eq!(a.handover_reachability_pending(&a_ask, now), stale[0]);
+            assert_eq!(b.handover_reachability_pending(&b_ask, now), stale[1]);
+            for tick in [now, now + 1, now + 200, now + 400, now + 600] {
+                let mut deliver = |sender: &mut PairSession, receiver: &mut PairSession,
+                                   budget: &mut RecoverySends, last: &mut Option<u64>, from, to| {
+                    if let Some(send) = sender.poll_handover_reachability(budget, tick) {
+                        assert!(last.is_none_or(|previous| tick >= previous + 200));
+                        *last = Some(tick);
+                        assert_eq!(send.peer, to);
+                        assert!(!receiver.receive_handover_reachability(different_tuple, &send.packet, tick));
+                        assert!(receiver.receive_handover_reachability(from, &send.packet, tick));
+                        assert!(!receiver.receive_handover_reachability(from, &send.packet, tick));
+                        sent += 1;
+                    }
+                };
+                deliver(&mut a, &mut b, &mut a_budget, &mut last_a, left, right);
+                deliver(&mut b, &mut a, &mut b_budget, &mut last_b, right, left);
+            }
+            assert_eq!(sent, 2 * usize::from(stale[0]) + 2 * usize::from(stale[1]));
+            assert!(!a.handover_reachability_pending(&a_ask, now + 600));
+            assert!(!b.handover_reachability_pending(&b_ask, now + 600));
+            let mut reports = super::super::reachability::Reports::new(collection, roster).unwrap();
+            for (id, pair) in id.members.into_iter().zip([&a, &b]) {
+                let report = collection.report_from_pairs(&roster, id, now + 600, [pair]).unwrap();
+                assert!(reports.insert(id, report));
+            }
+            assert_eq!(reports.graph(0b110).unwrap().fields().0[..3], [0, 4, 2]);
+            assert_eq!([a.relay_leg_rtt_ms(), b.relay_leg_rtt_ms()], baseline_rtt);
+            let unrelated = Collection { nonce: [19; 16], ..collection };
+            if stale[0] {
+                let mut other = super::super::reachability::Reports::new(unrelated, roster).unwrap();
+                for (id, pair) in id.members.into_iter().zip([&a, &b]) {
+                    let report = unrelated.report_from_pairs(&roster, id, now + 600, [pair]).unwrap();
+                    assert!(other.insert(id, report));
+                }
+                assert_eq!(other.graph(0b110).unwrap().fields().0, [0; 8]);
+            }
+            drop(a_ask);
+            assert!(!a.accepts_handover_check(right, now + 600));
+            assert!(!b.accepts_handover_check(left, now + DIRECT_EVIDENCE_MS));
+        }
+    }
 
     #[test]
     fn report_turnaround_comes_from_an_unambiguous_proof_for_the_live_tuple() {

@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 
 use super::authority::{AuthorityRoster, Ballot, MemberId, Voter};
 use super::migration::MigrationState;
+use super::roster_limits::{MAX_CERTIFICATE_VOTES, MAX_ROOM_MEMBERS};
 
 pub const RETIREMENT_BYTES: usize = 144;
 const BODY_BYTES: usize = 80;
@@ -25,7 +26,7 @@ impl Disposition {
     pub fn survivor_roster(self, live: &AuthorityRoster, chair: MemberId) -> Option<AuthorityRoster> {
         let (room, generation) = live.scope();
         let next_generation = generation.checked_add(1)?;
-        let mut ordered = [live.find(chair)?.1; 8];
+        let mut ordered = [live.find(chair)?.1; MAX_ROOM_MEMBERS];
         let mut count = 0;
         for voter in live.voters() {
             if self == Self::Stay || voter.member != chair {
@@ -134,7 +135,11 @@ impl PlannedHandover<'_> {
 
 /// Fixed public part of the sealed Prepare message. The exact snapshot
 /// (which can contain an invite) stays on the encrypted member controls.
-const NONCE_END: usize = 257;
+const GRAPH_START: usize = 216;
+const ELIGIBLE_OFFSET: usize = GRAPH_START + MAX_ROOM_MEMBERS;
+const CANDIDATE_START: usize = ELIGIBLE_OFFSET + 1;
+const NONCE_START: usize = CANDIDATE_START + 16;
+const NONCE_END: usize = NONCE_START + 16;
 pub const MANIFEST_BYTES: usize = NONCE_END + 1;
 pub const PREPARE_MESSAGE_BYTES: usize = MANIFEST_BYTES + PREPARATION_BYTES;
 
@@ -199,16 +204,16 @@ impl Manifest {
         ]) {
             dst.copy_from_slice(&value.to_be_bytes());
         }
-        for (dst, hash) in bytes[56..216].as_chunks_mut::<32>().0.iter_mut().zip([
+        for (dst, hash) in bytes[56..GRAPH_START].as_chunks_mut::<32>().0.iter_mut().zip([
             prior.fingerprint(), live.fingerprint(), survivors.fingerprint(),
             map.finalize().into(), protected.finalize().into(),
         ]) {
             dst.copy_from_slice(&hash);
         }
-        bytes[216..224].copy_from_slice(&rows);
-        bytes[224] = eligible;
-        bytes[225..241].copy_from_slice(&candidate);
-        bytes[241..NONCE_END].copy_from_slice(&nonce);
+        bytes[GRAPH_START..ELIGIBLE_OFFSET].copy_from_slice(&rows);
+        bytes[ELIGIBLE_OFFSET] = eligible;
+        bytes[CANDIDATE_START..NONCE_START].copy_from_slice(&candidate);
+        bytes[NONCE_START..NONCE_END].copy_from_slice(&nonce);
         bytes[NONCE_END] = disposition as u8;
         Some(Self(bytes))
     }
@@ -224,7 +229,7 @@ impl Manifest {
         Some(PlannedHandover {
             predecessor,
             survivors,
-            candidate: self.0[225..241].try_into().ok()?,
+            candidate: self.0[CANDIDATE_START..NONCE_START].try_into().ok()?,
             manifest: self.digest(),
         })
     }
@@ -243,9 +248,9 @@ impl Manifest {
         roster: &super::member_control::Roster,
         turn: usize,
     ) -> Option<(Self, Preparation)> {
-        let rows = input[216..224].try_into().ok()?;
-        let graph = super::reachability::Reachability::new(roster, rows, input[224])?;
-        let nonce = input[241..NONCE_END].try_into().ok()?;
+        let rows = input[GRAPH_START..ELIGIBLE_OFFSET].try_into().ok()?;
+        let graph = super::reachability::Reachability::new(roster, rows, input[ELIGIBLE_OFFSET])?;
+        let nonce = input[NONCE_START..NONCE_END].try_into().ok()?;
         let manifest = Self::build(snapshot, cohorts, roster, graph, turn, nonce)?;
         let prepared = manifest.match_preparation(input)?;
         snapshot.verifies_preparation(&manifest.plan(cohorts[1], cohorts[2])?, &prepared)
@@ -301,7 +306,7 @@ impl PrivateApproval {
         -> Option<Self>
     {
         let reference = Self::reference(preparation);
-        (votes.len() <= 5 && survivors.has_quorum(&reference, votes)).then_some(Self(reference))
+        (votes.len() <= MAX_CERTIFICATE_VOTES && survivors.has_quorum(&reference, votes)).then_some(Self(reference))
     }
 
     pub(super) fn digest(&self) -> [u8; 32] {

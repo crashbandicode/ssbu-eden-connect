@@ -2,11 +2,12 @@ use super::AllocationPool;
 use crate::secure::{
     authority::{AuthorityRoster, MemberId},
     reachability::Reports,
+    roster_limits::{MAX_ROOM_MEMBERS, MAX_ROOM_PEERS},
 };
 
-/// At most one relay for every two seats beyond the coordinator, constrained
-/// by the existing roster mask width. The live pool may allow fewer.
-pub const MAX_STANDBY_ALLOCATIONS: usize = (u8::BITS as usize - 1) / 2;
+/// At most one relay for every two seats beyond the coordinator.
+/// The live pool may allow fewer.
+pub const MAX_STANDBY_ALLOCATIONS: usize = MAX_ROOM_PEERS / 2;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -49,7 +50,7 @@ impl AllocationPool {
         let (rows, _) = graph.fields();
         let members = self.roster.members();
         let mut assignment = StandbyAssignment { candidate: members[candidate], ..Default::default() };
-        let mut choices = [[u8::MAX; u8::BITS as usize]; MAX_STANDBY_ALLOCATIONS];
+        let mut choices = [[u8::MAX; MAX_ROOM_MEMBERS]; MAX_STANDBY_ALLOCATIONS];
         let mut free = self.free_slots().count();
 
         for (follower, &member) in members.iter().enumerate() {
@@ -104,7 +105,7 @@ impl AllocationPool {
 
 // Try the highest-ranked options first without spending a relay that is
 // required by a later leg. The existing allocation ceiling bounds recursion.
-fn match_legs(choices: &[[u8; u8::BITS as usize]], selected: &mut [u8], used: u8) -> bool {
+fn match_legs(choices: &[[u8; MAX_ROOM_MEMBERS]], selected: &mut [u8], used: u8) -> bool {
     let Some((row, rest)) = choices.split_first() else { return true; };
     for &relay in row.iter().take_while(|&&relay| relay != u8::MAX) {
         let bit = 1 << relay;
