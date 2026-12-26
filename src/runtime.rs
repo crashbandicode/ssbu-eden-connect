@@ -43,6 +43,9 @@ use std::{
 
 const DIR: &str = "sd:/ultimate/smash-switch-connect";
 const LAST: &str = "sd:/ultimate/smash-switch-connect/last-host.txt";
+/// SSC's folder on the card, where `events.log` is: the room networking's routing cache and
+/// relay consent live in it (`p2p::routing_cache` takes it from here as its `root`).
+const P2P_ROOT: &str = "sd:/ultimate/smash-switch-connect";
 pub(crate) static ADMISSION: crate::session_record::Store = crate::session_record::Store::new();
 static BOOK:crate::socket_book::Book=crate::socket_book::Book::new();
 static OUTBOX:std::sync::OnceLock<crate::outbox::Writer>=std::sync::OnceLock::new();
@@ -595,7 +598,7 @@ fn end_attempt(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
 // most once a minute for the process. Worker only; its own frame.
 #[inline(never)]
 fn routing_end(routing: &mut Routing, busy: bool) {
-    if let Some(line) = routing.service(busy, Path::new(crate::p2p::routing_cache::ROOT), mode_provider::now_ms()) { event(&line.to_string()); }
+    if let Some(line) = routing.service(busy, Path::new(P2P_ROOT), mode_provider::now_ms()) { event(&line.to_string()); }
 }
 
 /// A guest took its room over: the room is installed on this console first, on the socket

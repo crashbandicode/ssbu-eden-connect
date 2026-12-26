@@ -203,7 +203,7 @@ pub(crate) mod tests {
         let [a, c] = [1, 3].map(|port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
         let [wa, wc]: [Wire; 2] = wires(&[(a, &[c]), (c, &[a])]).try_into().ok().unwrap();
         let seats = crate::model::RoomSeats::BY_CODE;
-        let mut candidate = crate::server::Server::standby(wc, 1).unwrap();
+        let mut candidate = crate::server::Server::standby_for(wc, 1, crate::model::RoomSeats::BY_CODE).unwrap();
         let mut follower = StandbyHost::new(wa, false, vec![(C, c)], seats).unwrap();
         for _ in 0..16 {
             assert!(follower.heard().is_empty());

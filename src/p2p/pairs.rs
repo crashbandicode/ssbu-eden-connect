@@ -42,7 +42,9 @@ use zeroize::Zeroizing;
 use crate::model::{CONTROL_MESSAGE, MEMBER_ID};
 use crate::p2p::participant::{self, allocate::{self, RELAY_BIT}, consent, Carrier as _, Nonce, Opened, Participant, NONCES};
 use crate::p2p::authority::{half_of, kind, prior, prior_of, same, without, Candidacy, Change, Elector, MESSAGE_MAX};
-use crate::proxy::{Profile, Route};
+use crate::p2p::addressing::Addressing;
+use crate::game_integration::RoomAddressing;
+use crate::proxy::Route;
 
 type Id = [u8; MEMBER_ID];
 
@@ -1987,7 +1989,7 @@ impl Link {
         match packet {
             PairPacket::Data(n) => {
                 let wire = out.get(..n).filter(|wire| wire.first() == Some(&PACKET))?;
-                let (route, _) = Route::read_for(Profile::Eden, wire)?;
+                let route = RoomAddressing::endpoints(wire)?;
                 (!route.broadcast && self.address == Some(*route.from.ip()) && own == Some(*route.to.ip())).then_some(n)
             }
             PairPacket::AcceptedOffer(offer) => {
@@ -3597,7 +3599,7 @@ impl Pairs {
     /// it was sent. A frame the host's queue did not take is never passed by a newer one.
     pub(crate) fn route(&mut self, wire: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<bool> {
         if wire.first() != Some(&PACKET) { return None; }
-        let (route, _) = Route::read_for(Profile::Eden, wire)?;
+        let route = RoomAddressing::endpoints(wire)?;
         if route.broadcast { return None; }
         let index = self.links.iter().position(|link| link.address == Some(*route.to.ip()))?;
         // A link on the host path whose pair holds a proved relay route (step S4). A link
@@ -4392,7 +4394,7 @@ mod tests {
         fn addressed(&self, from: usize, to: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
             let route = Route { from: SocketAddrV4::new(self.members[from].room, 30_000), to: SocketAddrV4::new(to, 30_000), broadcast: false };
             let mut wire = [0; 2048];
-            let n = route.encode_for(Profile::Eden, payload, &mut wire).unwrap();
+            let n = route.encode(payload, &mut wire).unwrap();
             wire[..n].to_vec()
         }
 
@@ -4482,7 +4484,7 @@ mod tests {
         // one to an address no guest has, and a message that is no room packet.
         let all = Route { from: SocketAddrV4::new(room.members[0].room, 1), to: SocketAddrV4::new(Ipv4Addr::BROADCAST, 1), broadcast: true };
         let mut wire = [0; 64];
-        let n = all.encode_for(Profile::Eden, b"all", &mut wire).unwrap();
+        let n = all.encode(b"all", &mut wire).unwrap();
         let large = room.packet(0, 1, &[7; PAIR_PAYLOAD_MAX]);
         let elsewhere = room.addressed(0, Ipv4Addr::new(10, 0, 0, 99), b"nobody");
         for stays in [&large[..], &wire[..n], &elsewhere[..], &[6, 1, 2][..]] {

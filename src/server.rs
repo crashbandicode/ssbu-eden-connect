@@ -343,13 +343,9 @@ impl<S: Socket> Server<S> {
     /// legs' peers sent. No discovery, no admission and no seats: `tick` is never called on
     /// it, only `tick_standby`, and a connection is the whole join. Its transport is sized
     /// and channelled for the room by code it may be promoted to (`promoted`, Ruling 758).
-    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
-    pub fn standby(socket: S, followers: usize) -> Result<Self, &'static str> {
-        Self::standby_for(socket, followers, RoomSeats::BY_CODE)
-    }
-
-    // An Eden-created room can be larger than an SSC-created one. Size the
-    // existing transport for its grant before a single follower connects.
+    /// An Eden-created room can be larger than an SSC-created one, so the transport is sized
+    /// for the grant's `seats` before a single follower connects.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     pub(crate) fn standby_for(socket: S, followers: usize, seats: RoomSeats) -> Result<Self, &'static str> {
         let start = Instant::now();
         let room_peers = usize::from(seats.get()) - 1 + pending_limit(&Access::Granted(Vec::new()), seats);
@@ -1222,6 +1218,7 @@ mod tests {
     /// loopback. The host's exchange of its vote is `[1]` from the host, `[2]` back.
     struct Voting { voted: bool, leaves: bool, heard: Vec<Vec<u8>> }
     impl crate::client::Links for Voting {
+        fn capacity(&self) -> u8 { RoomSeats::BY_CODE.get() }
         fn control(&mut self, _: std::net::Ipv4Addr, frame: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
             self.heard.push(frame.to_vec());
             if frame == [1] { self.voted = send(&[CONTROL_MESSAGE, 2]); }
@@ -1714,6 +1711,7 @@ mod tests {
         /// Links that keep each control frame the host sent, and send one of their own once.
         struct Kept(Rc<RefCell<Vec<Vec<u8>>>>, bool);
         impl Links for Kept {
+            fn capacity(&self) -> u8 { RoomSeats::BY_CODE.get() }
             fn control(&mut self, _: Ipv4Addr, frame: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
                 self.0.borrow_mut().push(frame.to_vec());
                 Ok(())
@@ -2127,6 +2125,7 @@ mod tests {
         /// The links of a member that stays: its note says that it follows, once.
         struct Stays(u8);
         impl Links for Stays {
+            fn capacity(&self) -> u8 { RoomSeats::BY_CODE.get() }
             // As in Pairs::control, emit the key only after roster and map. The
             // server rejects the note unless the key arrived on admission first.
             fn control(&mut self, _: Ipv4Addr, frame: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
@@ -2182,7 +2181,7 @@ mod tests {
         /// A standby pair: the candidate's server on `candidate_wire` and the follower's
         /// client to it at `candidate_at`, connected.
         fn standing(candidate_wire: Wire, follower_wire: Wire, candidate_at: SocketAddrV4) -> (Server<Wire>, Client<Wire>) {
-            let (mut candidate, mut follower) = (Server::standby(candidate_wire, 1).unwrap(), Client::standby(follower_wire, candidate_at).unwrap());
+            let (mut candidate, mut follower) = (Server::standby_for(candidate_wire, 1, RoomSeats::BY_CODE).unwrap(), Client::standby_for(follower_wire, candidate_at, RoomSeats::BY_CODE).unwrap());
             for _ in 0..16 { follower.tick_standby(&mut |_| ()); candidate.tick_standby(&mut |_, _| ()); }
             assert_eq!(follower.state, State::Admitting);
             (candidate, follower)
@@ -2254,9 +2253,9 @@ mod tests {
         fn a_follower_that_cannot_promote_returns_over_a_new_connection_and_the_room_stays() {
             let (sa, sb, c) = (at(21), at(22), at(23));
             let [wsa, wsb, wc]: [Wire; 3] = wires(&[(sa, &[c][..]), (sb, &[c][..]), (c, &[sa, sb][..])]).try_into().ok().unwrap();
-            let (mut candidate, mut follower) = (Server::standby(wc, 2).unwrap(), Client::standby(wsa, c).unwrap());
+            let (mut candidate, mut follower) = (Server::standby_for(wc, 2, RoomSeats::BY_CODE).unwrap(), Client::standby_for(wsa, c, RoomSeats::BY_CODE).unwrap());
             // The second follower's standby transport never connected.
-            let mut unconnected = Client::standby(wsb.clone(), c).unwrap();
+            let mut unconnected = Client::standby_for(wsb.clone(), c, RoomSeats::BY_CODE).unwrap();
             for _ in 0..16 { follower.tick_standby(&mut |_| ()); candidate.tick_standby(&mut |_, _| ()); }
             let mut room = candidate.promoted(24872, "Taker", SEATS, [192, 168, 1, 3]).unwrap();
             let mut held = Held { require_key: true, seats: vec![(7, sa), (8, sb)], returning: vec![(7, [192, 168, 1, 2]), (8, [192, 168, 1, 4])], ..Held::default() };

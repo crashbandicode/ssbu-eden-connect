@@ -1,5 +1,6 @@
 //! The DHT routing contacts the room adapter exports: SSC only stores them.
-//! One plugin-private file on the SD card, read once per room after it opens and replaced at
+//! One plugin-private file in the folder the caller names (`runtime::P2P_ROOT` on the
+//! Switch: SSC's folder on the SD card), read once per room after it opens and replaced at
 //! most once a minute at a room's end, both on the plugin worker; never from a game hook.
 //!
 //! On by default. A file `p2p-routing-off` beside it turns the store off: the
@@ -28,8 +29,7 @@ pub(crate) trait RoutingAdapter {
     fn routing_export(&mut self, out: &mut [u8], utc_seconds: u64) -> io::Result<Option<usize>>;
 }
 
-/// SSC's folder on the card, where `events.log` is.
-pub(crate) const ROOT: &str = "sd:/ultimate/smash-switch-connect";
+// The folder the files live in is the caller's: every call takes it as `root`.
 const LIVE: &str = "p2p-routing.bin";
 const TMP: &str = "p2p-routing.tmp";
 const PREV: &str = "p2p-routing.prev";
@@ -616,7 +616,7 @@ mod tests {
                 assert!(len.parse::<usize>().is_ok() && !text.contains("refus") && !text.contains('.') && !text.contains(':'));
             }
         }
-        assert_eq!(Path::new(ROOT).join(LIVE), Path::new("sd:/ultimate/smash-switch-connect/p2p-routing.bin"));
+        assert_eq!(root.join(LIVE), root.join("p2p-routing.bin"));
         let _ = fs::remove_dir_all(&root);
     }
 }
