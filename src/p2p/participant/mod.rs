@@ -24,7 +24,7 @@ use std::net::SocketAddrV4;
 use eden_mainline_adapter::secure::{
     member_control::MemberControl,
     pair_session::PairSession,
-    relay::{self, Consent, FrameClass},
+    relay::{self, Consent, FrameClass, Standby},
 };
 
 pub(crate) use forward::{Forward, Legs};
@@ -206,6 +206,25 @@ impl Participant {
         let consent = self.consent;
         let carrier = self.carriers[0].get_or_insert_with(Box::default);
         carrier.grant(member, (pair, control), consent, material, now, entropy)
+    }
+
+    /// Step S8a: a hand-over's standby grant for the pair with `member`, under the signed
+    /// transfer's `standby`: into the standby carrier (slot 1); the current one is untouched.
+    /// Whether this member is an endpoint of it. A standby the core declines leaves slot 1
+    /// as it was.
+    #[inline(never)]
+    pub(crate) fn grant_standby(&mut self, member: &Id, pair: &mut PairSession, control: &mut MemberControl, grant: (&[u8], &Standby), now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
+        let consent = self.consent;
+        let mut carrier = self.carriers[1].take().unwrap_or_default();
+        let held = carrier.standby(member, (pair, control), consent, grant, now, entropy);
+        if held || carrier.route().is_some() { self.carriers[1] = Some(carrier); }
+        held
+    }
+
+    /// Step S8a: a hand-over's standby grant naming this member as the relay, under the
+    /// signed transfer's `standby`: the forwarder's standby slot; its current grant stays.
+    pub(crate) fn install_standby(&mut self, control: &mut MemberControl, frame: &[u8], standby: &Standby) -> bool {
+        self.forward.as_deref_mut().is_some_and(|forward| forward.install_standby(control, frame, standby))
     }
 
     /// The carrier in `slot`, when it holds a route.

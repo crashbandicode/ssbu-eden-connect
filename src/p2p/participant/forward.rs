@@ -25,7 +25,7 @@ use std::net::SocketAddrV4;
 
 use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster},
-    relay::{Consent, DirectLeg, RelayForwarder, ReleaseKey, MAX_FRAME},
+    relay::{Consent, DirectLeg, RelayForwarder, ReleaseKey, Standby, MAX_FRAME},
 };
 
 use crate::model::MEMBER_ID;
@@ -76,6 +76,13 @@ impl Forward {
     pub(crate) fn install(&mut self, control: &mut MemberControl, frame: &[u8]) -> bool {
         let Some(consent) = self.consent else { return false };
         self.relay.install(control, consent, frame).is_some()
+    }
+
+    /// Step S8a: a hand-over's standby grant naming this member as the relay, under the signed
+    /// transfer's `standby`: the core's `install_standby`, which keeps the current grant.
+    pub(crate) fn install_standby(&mut self, control: &mut MemberControl, frame: &[u8], standby: &Standby) -> bool {
+        let Some(consent) = self.consent else { return false };
+        self.relay.install_standby(control, consent, frame, standby).is_some()
     }
 
     /// The two members this one forwards for, current grant first; None while it holds none.

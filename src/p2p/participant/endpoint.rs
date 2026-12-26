@@ -14,7 +14,7 @@ use std::net::SocketAddrV4;
 use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster},
     pair_session::{PairSession, PAIR_OVERHEAD},
-    relay::{Consent, EndpointPath, FrameClass, ReleaseKey, MAX_FRAME, RELAY_RELEASE_BYTES},
+    relay::{Consent, EndpointPath, FrameClass, ReleaseKey, Standby, MAX_FRAME, RELAY_RELEASE_BYTES},
 };
 
 use super::{carriable, Carrier, Id, Nonce};
@@ -141,6 +141,27 @@ impl ParticipantCarrier {
     /// `Promotion` (the core's planned fixtures are its own).
     #[cfg(test)]
     pub(crate) fn mark_promoted(&mut self, generation: u64) { self.promoted = Some(generation); }
+
+    /// The route of a grant the core opened, from now on.
+    fn hold(&mut self, member: &Id, path: EndpointPath) {
+        // The installed grant's routing hint (Ruling 808): the inbox keeps envelopes under it
+        // from install on, before any proof. It authenticates nothing: every envelope still
+        // opens only through the core's checks on the proved leg.
+        let nonce = path.grant_nonce();
+        // Straight onto the heap: no 1,144-byte frame on the worker's stack.
+        let out = vec![0u8; MAX_FRAME].into_boxed_slice().try_into().ok();
+        *self = Self { nonce, member: *member, path: Some(Box::new(path)), out, rejected: self.rejected, ..Self::default() };
+    }
+
+    /// Step S8a: a hand-over's standby grant (EDMI 14 for the next term) for this member's
+    /// pair with `member`: the core's `open_standby_relay` under the signed transfer's
+    /// `standby`. Whether this carrier holds it now; declined, it stays as it was.
+    pub(crate) fn standby(&mut self, member: &Id, (pair, control): (&mut PairSession, &mut MemberControl), consent: Consent, (material, standby): (&[u8], &Standby), now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
+        let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
+        let Some(path) = pair.open_standby_relay(control, consent, material, standby, now, &mut fill) else { return false };
+        self.hold(member, path);
+        true
+    }
 }
 
 impl Carrier for ParticipantCarrier {
@@ -149,13 +170,7 @@ impl Carrier for ParticipantCarrier {
     fn grant(&mut self, member: &Id, (pair, control): (&mut PairSession, &mut MemberControl), consent: Consent, material: &[u8], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
         let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
         let Some(path) = pair.open_relay_grant(control, consent, material, now, &mut fill) else { return false };
-        // The installed grant's routing hint (Ruling 808): the inbox keeps envelopes under it
-        // from install on, before any proof. It authenticates nothing: every envelope still
-        // opens only through the core's checks on the proved leg.
-        let nonce = path.grant_nonce();
-        // Straight onto the heap: no 1,144-byte frame on the worker's stack.
-        let out = vec![0u8; MAX_FRAME].into_boxed_slice().try_into().ok();
-        *self = Self { nonce, member: *member, path: Some(Box::new(path)), out, rejected: self.rejected, ..Self::default() };
+        self.hold(member, path);
         true
     }
 

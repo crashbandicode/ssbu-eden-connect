@@ -1826,6 +1826,21 @@ fn relay_lost(party: &mut Participant, slot: usize, pair: Option<&mut Link>, sen
     }
 }
 
+/// Step S8a: grant material (EDMI 14) that no current opener took. A hand-over's standby
+/// grant (next term, the signed transfer's digest) opens only under the core's `Standby`,
+/// which this member verifies from its own state and the attempt's plan and Prepare. An
+/// endpoint takes it into the standby carrier, the relay into its forwarder's standby slot;
+/// the current route stays as it is. The core's typed openers reject a current grant, a
+/// stale one or another pair's without any change. Whether either took it.
+#[inline(never)]
+fn standby_grant(party: &mut Participant, links: &mut [Link], control: &mut MemberControl, (state, succession): (Option<&MigrationState>, Option<&Succession>), frame: &[u8], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
+    if frame.len() != RELAY_GRANT_BYTES { return false; }
+    let (Some(state), Some(plan)) = (state, succession.and_then(|succession| succession.plan.as_deref())) else { return false };
+    let Some(standby) = Standby::verify(state, &plan.handover(), &Preparation::from_bytes(plan.prepared)) else { return false };
+    links.iter_mut().any(|link| party.grant_standby(&link.member, &mut link.session, control, (frame, &standby), now, entropy))
+        || party.install_standby(control, frame, &standby)
+}
+
 /// The route in `slot` ends by a release (step S7), sent or told. A pair on the host path
 /// loses it as a lost route (the host beneath it takes over, nothing lost or doubled); a pair
 /// already direct both ways keeps going straight: what it handed the relay and has no
@@ -1833,6 +1848,12 @@ fn relay_lost(party: &mut Participant, slot: usize, pair: Option<&mut Link>, sen
 /// host path (step S4).
 fn released_route(party: &mut Participant, slot: usize, pair: Option<&mut Link>, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
     party.released = party.released.saturating_add(1);
+    // A standby route (slot 1, step S8a) carries no gameplay before its promotion: only it
+    // goes; the pair and its current route are not touched.
+    if slot != 0 {
+        if let Some(carrier) = party.carrier(slot) { carrier.invalidate(); }
+        return;
+    }
     let link = match pair {
         Some(link) if !link.on_host() => link,
         pair => {
@@ -2444,6 +2465,9 @@ impl Pairs {
                     }
                     // Grant material naming this member as the relay (step S5): a grant taken
                     // changes what the inbox keeps.
+                    self.watch();
+                } else if standby_grant(party, &mut self.links, &mut self.control, (self.state.as_deref(), self.succession.as_deref()), frame, now, entropy) {
+                    // A standby grant (step S8a): its nonce is watched beside the current one.
                     self.watch();
                 }
             }
