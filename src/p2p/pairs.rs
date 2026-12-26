@@ -1203,7 +1203,7 @@ impl Hub {
     /// the map of room addresses; every two members that have no link yet are introduced.
     /// `send` queues one message for one member on the room's reliable channel, in the
     /// order given, and sends that member away when it cannot, or when it is given none.
-    pub(crate) fn announce(&mut self, generation: Option<u64>, own: Ipv4Addr, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> Announced {
+    pub(crate) fn announce(&mut self, budget: &crate::reliable::Budget, generation: Option<u64>, own: Ipv4Addr, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> Announced {
         let mut done = Announced::default();
         // The cohort of a hand-over is the room's last roster under this creator.
         if self.transfer.is_some() { return done; }
@@ -1241,16 +1241,6 @@ impl Hub {
                 if told { seat.greeted = generation; done.rosters += 1; } else { done.failed += 1; }
             }
         }
-        // The room's relay consent, to every member told this roster, once per change. Like
-        // every control message, on the room's reliable channel and its allowance.
-        if let Some(snapshot) = self.participant.as_deref().and_then(|party| party.coordinator.as_deref()?.snapshot()) {
-            for seat in self.seats.iter_mut().filter(|seat| !seat.retired && !seat.away && seat.greeted == generation && seat.consent != Some(snapshot)) {
-                // A control that seals no snapshot now (fenced, or its roster is not the
-                // live one) is not sent away for it: tried again on the next pass.
-                let Some(n) = seat.control.seal_relay_consent(snapshot, &mut message[1..]).filter(|n| *n == RELAY_CONSENT_BYTES) else { continue };
-                if send(&seat.member, Some(&message[..1 + n])) { seat.consent = Some(snapshot); } else { seat.retired = true; }
-            }
-        }
         for first in 0..self.seats.len() {
             for second in first + 1..self.seats.len() {
                 let (low, high) = if self.seats[first].member < self.seats[second].member { (first, second) } else { (second, first) };
@@ -1282,6 +1272,20 @@ impl Hub {
                     both = Self::tell(&mut self.seats[to], &mut message, send, |control, out| control.seal_introduction(&introduction?, out));
                 }
                 if both { done.introductions += 1; } else { done.failed += 1; }
+            }
+        }
+        // The room's relay consent, to every member told this roster, once per change. Like
+        // every control message, on the room's reliable channel and its allowance.
+        if let Some(snapshot) = self.participant.as_deref().and_then(|party| party.coordinator.as_deref()?.snapshot()) {
+            for seat in self.seats.iter_mut().filter(|seat| !seat.retired && !seat.away && seat.greeted == generation && seat.consent != Some(snapshot)) {
+                // Optional work comes after introductions. Preflight each charge before
+                // sealing: send_member disconnects on budget failure. The worker is the
+                // only producer, and the next pass rechecks the latest snapshot.
+                if !budget.fits(1 + RELAY_CONSENT_BYTES) { break; }
+                // A control that seals no snapshot now (fenced, or its roster is not the
+                // live one) is not sent away for it: tried again on the next pass.
+                let Some(n) = seat.control.seal_relay_consent(snapshot, &mut message[1..]).filter(|n| *n == RELAY_CONSENT_BYTES) else { continue };
+                if send(&seat.member, Some(&message[..1 + n])) { seat.consent = Some(snapshot); } else { seat.retired = true; }
             }
         }
         done
@@ -1746,6 +1750,8 @@ pub(crate) struct Pairs {
 /// A guest's part in the joint change that moves the coordinator's certified electorate to
 /// the room's live cohort before a planned transfer (Ruling 737). On the heap.
 struct Joint {
+    /// First authenticated prior cohort. An abandoned vote cannot hold consent forever.
+    since: u64,
     /// The electorate the coordinator certified last (EDAE 8).
     prior: AuthorityRoster,
     /// The live cohort the attempt's roster named, once it came.
@@ -2325,7 +2331,7 @@ impl Pairs {
         match kind(message) {
             Some(PRIOR_COHORT) => {
                 let room = self.control.grant().room;
-                self.joint = prior_of(room, message).map(|prior| Box::new(Joint { prior, next: None, voted: false, halves: [None, None] }));
+                self.joint = prior_of(room, message).map(|prior| Box::new(Joint { since: now, prior, next: None, voted: false, halves: [None, None] }));
                 true
             }
             Some(TRANSITION_CERTIFICATE) if self.joint.as_ref().is_some_and(|joint| joint.next.is_some()) => {
@@ -3079,12 +3085,15 @@ impl Pairs {
     /// participant relay's turn: the consent intent due (step S3), then carrying and
     /// forwarding (steps S4/S5). Nothing while this guest has no participant.
     pub(crate) fn participate(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        // EDAE 8 starts the joint vote before a Succession exists. Its vote can
+        // already have left the outbox while the certificate is still outstanding.
+        let voting = self.joint.as_deref().is_some_and(|joint| now.saturating_sub(joint.since) <= HAND_OVER_MS);
         let Self { participant, control, frame, roster, leaving, succession, outbox, relay_on, links, .. } = self;
         let Some(party) = participant.as_deref_mut() else { return };
         // Nothing about consent while this guest leaves or its creator hands the room over
         // (from the attempt's start, through a follow or a return to the new host: consent
         // on a successor's control is step S8c). An older sealed frame goes first.
-        let fence = consent::Fence { held: *leaving || succession.is_some(), queued: !outbox.is_empty() };
+        let fence = consent::Fence { held: *leaving || voting || succession.is_some(), queued: !outbox.is_empty() };
         party.member.turn(control, roster.map(|roster| roster.generation()), *relay_on, fence, &mut frame[..], send);
         let before = party.nonces();
         if let Some(roster) = roster.as_ref() {
@@ -3418,7 +3427,7 @@ mod tests {
 
         fn announce(&mut self) -> Announced {
             let (mut seed, mut messages, mut mute, mut retired) = (self.seed, Vec::new(), self.mute, Vec::new());
-            let done = self.hub.announce(Some(self.generation), HOST, &mut |bytes| { fill(&mut seed, bytes); true }, &mut |to, message| {
+            let done = self.hub.announce(&crate::reliable::Budget::default(), Some(self.generation), HOST, &mut |bytes| { fill(&mut seed, bytes); true }, &mut |to, message| {
                 let taken = match &mut mute {
                     Some((member, left)) if *member == *to => {
                         let taken = *left > 0;
@@ -4237,6 +4246,25 @@ mod tests {
         // Nobody consents and nobody is told a snapshot.
         assert_eq!(room.announce(), Announced::default());
         assert!((0..3).all(|index| !room.pooled(index) && room.snapshot_of(index, index).is_none()));
+    }
+
+    #[test]
+    fn a_full_reliable_budget_defers_a_snapshot_without_retiring_any_member() {
+        let mut room = Room::of(2);
+        room.settle();
+        room.members[0].pairs.relay_consent(true);
+        let (_, taken) = room.relay_turn(0, true);
+        room.deliver(0, taken);
+        assert!(room.pooled(0));
+        let budget = crate::reliable::Budget::default();
+        let full = budget.packet(&vec![0; 1024 * 1024]).unwrap();
+        assert!(!budget.fits(1 + RELAY_CONSENT_BYTES));
+        room.hub.announce(&budget, Some(room.generation), HOST, &mut |_| true,
+            &mut |_, _| panic!("a full queue must not reach send_member"));
+        assert!(room.hub.seats.iter().all(|seat| !seat.retired && seat.consent.is_none()));
+        drop(full);
+        room.announce();
+        assert!((0..2).all(|i| room.snapshot_of(i, 0) == Some(true)));
     }
 
     #[test]
@@ -5772,7 +5800,7 @@ mod tests {
         let id = hub.seated(seat.get(), PEER, own, room.take_seat_control(seat, 0).unwrap()).unwrap();
         let mut messages = Vec::new();
         let mut random = |bytes: &mut [u8]| crypto(bytes).is_ok();
-        hub.announce(room.roster_generation(), HOST, &mut random, &mut |_, data| {
+        hub.announce(&crate::reliable::Budget::default(), room.roster_generation(), HOST, &mut random, &mut |_, data| {
             messages.push(data.unwrap().to_vec());
             true
         });
@@ -6404,6 +6432,27 @@ mod tests {
     fn sorted(mut members: Vec<Id>) -> Vec<Id> {
         members.sort_unstable();
         members
+    }
+
+    #[test]
+    fn consent_waits_for_the_joint_vote_even_after_the_outbox_drains() {
+        let mut first = Room::planned(1);
+        let chair = first.handed_to_first(&mut Driver::default());
+        let mut second = first.next(0, chair, 1);
+        assert!(second.hand_over(&mut Driver::default()));
+        let pairs = &mut second.members[0].pairs;
+        let joint = pairs.joint.as_deref().unwrap();
+        assert!(joint.voted && pairs.succession.is_none());
+        let deadline = joint.since + HAND_OVER_MS;
+        // No other outgoing frame or succession can mask a missing joint fence.
+        pairs.outbox.clear();
+        pairs.relay_consent(true);
+        assert!(second.relay_turn(0, true).0.is_empty());
+        second.now = deadline;
+        assert!(second.relay_turn(0, true).0.is_empty());
+        second.now += 1;
+        let (_, taken) = second.relay_turn(0, true);
+        assert!(taken.len() == 1 && intent(&taken[0]));
     }
 
     #[test]

@@ -979,7 +979,7 @@ impl Attempt {
     /// no link yet are introduced. `send` queues one message for one member on the
     /// reliable room channel, and sends away a member it cannot queue for or is given no
     /// message for.
-    pub(super) fn announce(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) {
+    pub(super) fn announce(&mut self, budget: &crate::reliable::Budget, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) {
         // A room that was handed over to this host: a member that stayed and did not come
         // back within its twenty seconds has no seat any more.
         let (now, mut gone) = (now_ms(), 0);
@@ -989,7 +989,7 @@ impl Attempt {
         }
         if gone != 0 { event(&format!("p2p succession released={gone}")); }
         let generation = self.room.as_ref().and_then(|room| room.roster_generation());
-        let done = self.hub.announce(generation, self.own, &mut |bytes| entropy(bytes).is_ok(), send);
+        let done = self.hub.announce(budget, generation, self.own, &mut |bytes| entropy(bytes).is_ok(), send);
         if done != Announced::default() {
             event(&format!("p2p roster members={} introduced={} unsent={}", done.rosters, done.introductions, done.failed));
         }
