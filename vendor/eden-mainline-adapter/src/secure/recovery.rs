@@ -57,8 +57,10 @@ pub(super) struct Timing {
     first_probe_ms: u64,
     next_probe_ms: u64,
     opened: u64,
-    fast_remaining: usize,
+    steps_remaining: usize,
     fast_sends: u8,
+    // A stable spell can be shorter than a debit window. Never reset these on restart.
+    fast_available_at: [u64; FAST_SENDS as usize],
     sent_in_steady: [Option<u64>; STEADY_SENDS],
 }
 
@@ -69,8 +71,9 @@ impl Timing {
             first_probe_ms,
             next_probe_ms: first_probe_ms,
             opened: 0,
-            fast_remaining: STEP_MS.len(),
+            steps_remaining: STEP_MS.len(),
             fast_sends: FAST_SENDS,
+            fast_available_at: [0; FAST_SENDS as usize],
             sent_in_steady: [None; STEADY_SENDS],
         }
     }
@@ -80,7 +83,7 @@ impl Timing {
     }
 
     fn fast_probe(&self) -> bool {
-        self.fast_remaining != 0
+        self.steps_remaining != 0 && self.fast_sends != 0
     }
 
     fn fast_reply(&self, now_ms: u64) -> bool {
@@ -92,26 +95,24 @@ impl Timing {
     fn sent_probe(&mut self, scope: Scope, now_ms: u64) {
         debug_assert!(self.due(now_ms));
         self.opened += 1;
-        self.fast_remaining = self.fast_remaining.saturating_sub(1);
-        let delay = if self.fast_remaining == 0 {
+        self.steps_remaining = self.steps_remaining.saturating_sub(1);
+        let delay = if self.steps_remaining == 0 {
             self.jitter(scope)
         } else {
-            STEP_MS[STEP_MS.len() - self.fast_remaining]
+            STEP_MS[STEP_MS.len() - self.steps_remaining]
         };
         self.next_probe_ms = now_ms.saturating_add(delay);
     }
 
     fn credit(&self, fast: bool, now_ms: u64) -> bool {
-        now_ms >= self.first_probe_ms && if fast {
-            self.fast_sends != 0
-        } else {
-            self.sent_in_steady.iter().any(|slot| Self::expired_debit(*slot, now_ms))
-        }
+        now_ms >= self.first_probe_ms && (!fast || self.fast_sends != 0)
+            && ((fast && self.fast_available_at.iter().any(|&at| now_ms >= at))
+                || self.sent_in_steady.iter().any(|slot| Self::expired_debit(*slot, now_ms)))
     }
 
     fn followup_credit(&self, fast: bool, now_ms: u64) -> bool {
         // Leave at least one physical debit for each pending fast opening.
-        (!fast || usize::from(self.fast_sends) > self.fast_remaining)
+        (!fast || usize::from(self.fast_sends) > self.steps_remaining)
             && self.credit(fast, now_ms)
     }
 
@@ -123,8 +124,13 @@ impl Timing {
         if !room.available(now_ms) || !self.credit(fast, now_ms) {
             return false;
         }
+        // Preserve the phase cap and opening reservations even when a renewed
+        // fast phase must use steady credit to finish an exchange.
         if fast {
             self.fast_sends -= 1;
+        }
+        if let Some(slot) = self.fast_available_at.iter_mut().find(|at| fast && now_ms >= **at) {
+            *slot = now_ms.saturating_add(STEADY_WINDOW_MS);
         } else if let Some(slot) = self.sent_in_steady.iter_mut()
             .find(|slot| Self::expired_debit(**slot, now_ms))
         {
@@ -134,10 +140,18 @@ impl Timing {
         true
     }
 
-    pub(super) fn reset_fast(&mut self, now_ms: u64) {
-        self.fast_remaining = STEP_MS.len();
-        self.fast_sends = FAST_SENDS;
-        self.first_probe_ms = now_ms.saturating_add(STEP_MS[0]);
+    fn restart_fast(&mut self, now_ms: u64, stable: bool) {
+        let first = now_ms.saturating_add(STEP_MS[0]);
+        self.steps_remaining = STEP_MS.len();
+        if stable {
+            self.fast_sends = FAST_SENDS;
+            self.first_probe_ms = first;
+        } else {
+            // A short direct spell restarts the cadence without pulling
+            // forward a send or spending another burst on the same flap.
+            self.fast_sends = 0;
+            self.first_probe_ms = first.max(self.next_probe_ms);
+        }
         self.next_probe_ms = self.first_probe_ms;
     }
 
@@ -215,10 +229,7 @@ impl DirectRecovery {
         let context = (scope.term, scope.roster);
         let changed = self.scope.replace(context).is_some_and(|previous| previous != context);
         if std::mem::take(&mut self.restart) {
-            if self.stable {
-                self.timing.reset_fast(now);
-            }
-            self.stable = false;
+            self.timing.restart_fast(now, std::mem::take(&mut self.stable));
         }
         let mut proved_route_expired = false;
         for slot in &mut self.attempts {
@@ -465,7 +476,7 @@ mod tests {
         assert!(!timing.charge(&mut room, true, 32_000));
         assert!(!timing.due(60_999));
         assert!(timing.due(91_000));
-        timing.reset_fast(100_000);
+        timing.restart_fast(100_000, true);
         assert!(timing.due(101_000));
     }
 
@@ -505,25 +516,165 @@ mod tests {
     }
 
     #[test]
-    fn only_sustained_evidence_rearms_fast_recovery_and_keeps_debits() {
+    fn short_direct_spell_restarts_cadence_but_keeps_deadline_and_steady_debits() {
         let scope = Scope { identity: identity(), side: 0, term: 4, roster: 5 };
         let mut state = DirectRecovery::new(0);
-        state.timing.fast_remaining = 0;
+        state.timing.steps_remaining = 0;
         state.timing.next_probe_ms = 50_000;
+        state.timing.sent_in_steady[0] = Some(29_999);
         state.record_direct(100);
         state.record_direct(30_100);
         state.fell_back();
         state.expire(scope, 30_101);
-        assert!(!state.timing.due(31_101));
+        assert!(!state.timing.due(49_999));
+        assert!(state.timing.due(50_000));
+        assert!(!state.timing.credit(false, 49_999));
+        assert!(!state.timing.fast_probe());
+        assert_eq!(state.timing.sent_in_steady[0], Some(29_999));
+        state.timing.sent_probe(scope, 50_000);
+        assert!(!state.timing.due(51_999));
+        assert!(state.timing.due(52_000));
+    }
+
+    #[test]
+    fn sustained_direct_evidence_earns_fast_debits_for_the_next_fallback() {
+        let scope = Scope { identity: identity(), side: 0, term: 4, roster: 5 };
+        let mut state = DirectRecovery::new(0);
+        state.timing.steps_remaining = 0;
+        state.timing.fast_sends = 0;
+        state.timing.next_probe_ms = 120_000;
+        state.timing.sent_in_steady[0] = Some(69_999);
         for i in 0..=6 {
             state.record_direct(70_000 + i * 5_000);
         }
-        state.timing.sent_in_steady[0] = Some(69_999);
         state.fell_back();
         state.expire(scope, 100_001);
         assert!(!state.timing.due(101_000));
         assert!(state.timing.due(101_001));
+        assert!(state.timing.fast_probe());
+        assert_eq!(state.timing.fast_sends, FAST_SENDS);
         assert_eq!(state.timing.sent_in_steady[0], Some(69_999));
+    }
+
+    #[test]
+    fn stable_restart_cannot_spend_two_bursts_in_one_minute() {
+        use std::net::Ipv4Addr;
+
+        let scope = Scope { identity: identity(), side: 0, term: 4, roster: 5 };
+        let addresses = [1, 2].map(|port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        let secret = [9; 32];
+        let mut entropy = |out: &mut [u8]| { out.fill(10); Ok(()) };
+        let mut peers = [DirectRecovery::new(0), DirectRecovery::new(0)];
+        let mut budgets = [RecoverySends::new(), RecoverySends::new()];
+        let mut sent = [0usize; 2];
+
+        // Cross probes and replies, drop the third flights, then change roster.
+        // Skip the right side's third send at 7 s so it can finish the
+        // unilateral proof at 15 s without borrowing a reserved opening.
+        for (generation, start) in [1_000, 3_000, 7_000, 15_000, 47_000, 49_000, 53_000].into_iter().enumerate() {
+            let scopes = [0, 1].map(|side| Scope { side, roster: scope.roster + generation as u64, ..scope });
+            let success = start == 15_000;
+            let flights = if success { 4 } else { 3 };
+            for flight in 0..flights {
+                let now = start + flight * WORKER_SPACING_MS;
+                let mut packets = [None; 2];
+                for side in 0..2 {
+                    if (success && side != flight as usize % 2)
+                        || (start == 7_000 && flight == 2 && side == 1)
+                    {
+                        continue;
+                    }
+                    packets[side] = peers[side].next(scopes[side], &secret, addresses[1 - side],
+                        &mut budgets[side], now, &mut entropy);
+                    sent[side] += usize::from(packets[side].is_some());
+                }
+                if success || flight < 2 {
+                    for (side, packet) in packets.into_iter().enumerate() {
+                        if let Some(send) = packet {
+                            peers[1 - side].receive(scopes[1 - side], &secret, addresses[side],
+                                &send.packet, now + 1, &mut entropy).unwrap();
+                        }
+                    }
+                }
+            }
+            if success {
+                assert_eq!(sent, [11, 10]);
+                for (peer, current) in peers.iter_mut().zip(scopes) {
+                    assert!(peer.proof().is_some());
+                    peer.finish();
+                    for i in 0..=STABLE_MS / EVIDENCE_GAP_MS {
+                        peer.record_direct(16_000 + i * EVIDENCE_GAP_MS);
+                    }
+                    peer.fell_back();
+                    peer.expire(current, 46_000);
+                }
+            }
+            assert!(peers.iter().all(|peer| peer.proof().is_none()));
+        }
+        assert_eq!(sent, [usize::from(FAST_SENDS) + STEADY_SENDS; 2]);
+        for peer in peers {
+            assert!(!peer.timing.credit(true, 60_999));
+            assert!(peer.timing.credit(true, 61_000));
+        }
+    }
+
+    #[test]
+    fn immediate_refallback_restarts_fast_steps_inside_the_rolling_steady_budget() {
+        use std::collections::VecDeque;
+        use std::net::Ipv4Addr;
+
+        let scope = Scope { identity: identity(), side: 0, term: 4, roster: 5 };
+        let scopes = [scope, Scope { side: 1, ..scope }];
+        let addresses = [1, 2].map(|port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        let no_candidate = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+        let secret = [9; 32];
+        let mut entropy = |out: &mut [u8]| { out.fill(10); Ok(()) };
+        let mut recovery = [DirectRecovery::new(0), DirectRecovery::new(0)];
+        let mut budgets = [RecoverySends::new(), RecoverySends::new()];
+        let mut in_flight: VecDeque<(u64, usize, RecoverySend)> = VecDeque::new();
+        let mut sends = [Vec::new(), Vec::new()];
+        let mut proved_at = Vec::new();
+
+        for now in (0..240_000).step_by(10) {
+            while in_flight.front().is_some_and(|(at, _, _)| *at == now) {
+                let (_, receiver, send) = in_flight.pop_front().unwrap();
+                recovery[receiver].receive(
+                    scopes[receiver], &secret, addresses[1 - receiver], &send.packet, now, &mut entropy,
+                );
+            }
+            for (side, candidate) in [addresses[1], no_candidate].into_iter().enumerate() {
+                if let Some(send) = recovery[side].next(
+                    scopes[side], &secret, candidate, &mut budgets[side], now, &mut entropy,
+                ) {
+                    sends[side].push(now);
+                    // The first recovery succeeds. After immediate failure,
+                    // the opening at 3 s is still blackholed.
+                    if !(1_240..4_000).contains(&now) {
+                        in_flight.push_back((now + 20, 1 - side, send));
+                    }
+                }
+            }
+            if recovery.iter().all(|state| state.proof().is_some()) {
+                proved_at.push(now);
+                // No direct evidence accumulates between these recoveries.
+                recovery.iter_mut().for_each(DirectRecovery::fell_back);
+            }
+        }
+
+        // One healthy recovery finishes on the first fast opening. After
+        // the flap, the old 3 s deadline holds, then the restarted 2 s gap
+        // reaches the healed route at 5 s rather than the old 7 s opening.
+        assert_eq!(&sends[0][..4], &[1_000, 1_200, 3_000, 5_000]);
+        assert_eq!(&proved_at[..2], &[1_240, 5_240]);
+        assert!(proved_at.len() > 4);
+        for trace in sends {
+            assert!(trace.windows(2).all(|gap| gap[1] - gap[0] >= WORKER_SPACING_MS));
+            for (i, &at) in trace.iter().enumerate() {
+                let minute = trace[i..].iter().take_while(|&&sent| sent < at + STEADY_WINDOW_MS);
+                assert!(minute.clone().count() <= usize::from(FAST_SENDS) + STEADY_SENDS);
+                assert!(minute.filter(|&&sent| sent > proved_at[0]).count() <= STEADY_SENDS);
+            }
+        }
     }
 
     #[test]
