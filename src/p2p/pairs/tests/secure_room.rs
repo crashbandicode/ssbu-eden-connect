@@ -186,15 +186,17 @@ fn prepared_room() -> (Room, Attempt) {
     let nonce = [0x5a; 16];
     assert!(worker.freeze_planned(Manifest::freeze_anchor(nonce), now));
     let mut wire = vec![0; AUTHORITY_FRAME];
-    let mut frames = Vec::new();
-    for member in &room.members {
-        let control = &mut room.hub.seats.iter_mut().find(|seat| seat.member == member.id).unwrap().control;
-        let n = worker.seal_planned_voter_roster(control, &live, chair, now, &mut wire).unwrap();
-        let mut sealed = vec![wire[..n].to_vec()];
-        let n = worker.seal_live_migration(control, UTC * 1000 + now, now, &mut wire).unwrap();
-        sealed.push(wire[..n].to_vec());
-        frames.push(sealed);
+    // Every voter roster before any state: the host seals no roster once a state exists.
+    let mut frames: Vec<Vec<Vec<u8>>> = vec![Vec::new(); room.members.len()];
+    for seal_state in [false, true] {
+        for (member, sealed) in room.members.iter().zip(&mut frames) {
+            let control = &mut room.hub.seats.iter_mut().find(|seat| seat.member == member.id).unwrap().control;
+            let n = if seal_state { worker.seal_live_migration(control, UTC * 1000 + now, now, &mut wire) } else { worker.seal_planned_voter_roster(control, &live, chair, now, &mut wire) };
+            sealed.push(wire[..n.unwrap()].to_vec());
+        }
     }
+    // The chair's own registration of the attempt's cohort; already held is as good.
+    let _ = chair.register_planned(&live);
     let grant = room.hub.seats[0].control.grant();
     let collection = Collection { room: grant.room, term: grant.coordinator_generation, roster_generation: roster.generation(), nonce };
     let graph = Reachability::new(&roster, [0; 8], 1 << b_index).unwrap();
@@ -220,6 +222,98 @@ fn prepared_room() -> (Room, Attempt) {
     }
     let attempt = Attempt { manifest, live, survivors, preparation };
     (room, attempt)
+}
+
+/// A host control frame for the member at `at`, and everything sent in answer.
+fn hand_frame(room: &mut Room, at: usize, frame: &[u8]) {
+    let (now, seed, member, mut sent) = (room.now, &mut room.seed, &mut room.members[at], Vec::new());
+    member.pairs.control(frame, member.room, now, &mut |bytes| { fill(seed, bytes); true }, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).unwrap();
+    room.deliver(at, sent);
+}
+
+/// The creator's standby grant for B–D through C (the core's own grant), sealed on the
+/// controls of B, D and C in that order; not yet delivered.
+fn standby_frames(room: &mut Room, attempt: &Attempt) -> (Box<participant::standby::Held>, Vec<(usize, Vec<u8>)>) {
+    let standby = attempt.standby(room).expect("the host's permission");
+    let ids: Vec<Id> = room.members.iter().map(|member| member.id).collect();
+    let held = coordinator_mut(room).allocate_standby(standby, &ids[B], &ids, &mut noise).expect("a standby grant");
+    let mut frames = Vec::new();
+    for at in [B, D, C] {
+        let mut out = vec![0; RELAY_GRANT_BYTES];
+        let control = &mut room.hub.seats.iter_mut().find(|seat| seat.member == ids[at]).unwrap().control;
+        let n = room.hub.participant.as_deref().unwrap().coordinator.as_deref().unwrap().seal_standby(&held, control, &mut out).unwrap();
+        frames.push((at, out[..n].to_vec()));
+    }
+    (held, frames)
+}
+
+/// The standby nonce the member at `at` holds as an endpoint (slot 1), or as the relay.
+fn standby_nonce(room: &Room, at: usize) -> Option<Nonce> {
+    let party = room.members[at].pairs.participant.as_deref()?;
+    if at == C { return party.forwarded()[1].map(|(nonce, _)| nonce); }
+    Some(party.nonces()[1]).filter(|nonce| *nonce != [0; 16])
+}
+
+/// The current grant's nonce at `at` (slot 0 as an endpoint, the current slot as the relay).
+fn current_nonce(room: &Room, at: usize) -> Option<Nonce> {
+    let party = room.members[at].pairs.participant.as_deref()?;
+    if at == C { return party.forwarded()[0].map(|(nonce, _)| nonce); }
+    Some(party.nonces()[0]).filter(|nonce| *nonce != [0; 16])
+}
+
+/// Part B: each member builds the standby from its own state and plan and installs it in
+/// slot 1 (B, D) and the forwarder's standby slot (C); slot 0 keeps carrying. The same grant
+/// again changes nothing.
+#[test]
+fn a_standby_grant_is_installed_beside_the_active_route_on_all_three() {
+    let (mut room, attempt) = prepared_room();
+    let current: Vec<_> = [B, C, D].iter().map(|&at| current_nonce(&room, at)).collect();
+    let (_held, frames) = standby_frames(&mut room, &attempt);
+    for (at, frame) in &frames { hand_frame(&mut room, *at, frame); }
+    let standby = standby_nonce(&room, B).expect("B's standby carrier");
+    assert_eq!(standby_nonce(&room, D), Some(standby));
+    assert_eq!(standby_nonce(&room, C), Some(standby), "the relay's standby slot");
+    assert_eq!([B, C, D].iter().map(|&at| current_nonce(&room, at)).collect::<Vec<_>>(), current, "slot 0 untouched");
+    assert!(current[0].is_some_and(|nonce| nonce != standby));
+    assert!(through_c(&mut room, b"beside the standby"), "the active grant carries on");
+    // The same grant again: nothing changes.
+    for (at, frame) in &frames { hand_frame(&mut room, *at, frame); }
+    assert!([B, C, D].iter().all(|&at| standby_nonce(&room, at) == Some(standby)));
+    assert!(through_c(&mut room, b"after the duplicate"));
+}
+
+/// Part B: a standby the core no longer permits is not installed: the relay's row went Off
+/// (a new consent snapshot) between the grant and its arrival.
+#[test]
+fn a_standby_through_a_relay_that_stopped_consenting_is_not_installed() {
+    let (mut room, attempt) = prepared_room();
+    let (_held, frames) = standby_frames(&mut room, &attempt);
+    room.members[C].pairs.relay_consent(false);
+    let (_, taken) = room.relay_turn(C, true);
+    room.deliver(C, taken);
+    room.announce();
+    for (at, frame) in &frames { hand_frame(&mut room, *at, frame); }
+    assert!([B, C, D].iter().all(|&at| standby_nonce(&room, at).is_none()));
+}
+
+/// Part B with part 4: the cancel's release notice reaches all three, slot 1 is cleared on
+/// both endpoints and the relay, and the active grant keeps carrying.
+#[test]
+fn a_cancelled_standby_is_cleared_on_all_three_and_the_active_route_carries_on() {
+    let (mut room, attempt) = prepared_room();
+    let current: Vec<_> = [B, C, D].iter().map(|&at| current_nonce(&room, at)).collect();
+    let (held, frames) = standby_frames(&mut room, &attempt);
+    for (at, frame) in &frames { hand_frame(&mut room, *at, frame); }
+    let mut held = held;
+    for bit in [1, 2, participant::allocate::RELAY_BIT] { held.told(bit); }
+    let before: Vec<u32> = room.members.iter().map(|member| member.pairs.released()).collect();
+    assert!(coordinator_mut(&mut room).cancel_standby(&held));
+    room.announce();
+    assert!([B, C, D].iter().all(|&at| standby_nonce(&room, at).is_none()), "slot 1 cleared everywhere");
+    let after: Vec<u32> = room.members.iter().map(|member| member.pairs.released()).collect();
+    assert!(before.iter().zip(&after).all(|(before, after)| after - before == 1), "one notice each: {before:?} -> {after:?}");
+    assert_eq!([B, C, D].iter().map(|&at| current_nonce(&room, at)).collect::<Vec<_>>(), current);
+    assert!(through_c(&mut room, b"after the cancel"));
 }
 
 /// Part A: the host's real `Standby` is for the scope of the room's own pool. The creator's
