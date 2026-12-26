@@ -352,7 +352,7 @@ pub(crate) struct Hub {
     seats: Vec<Seat>,
     /// The pairs that hold an introduction. A pair is introduced once; a later roster
     /// leaves its link as it is.
-    introduced: Vec<(Id, Id)>,
+    introduced: Vec<allocate::ObservedPair>,
     /// The hand-over this room's creator began. A room has one, and no roster after it.
     transfer: Option<Box<Transfer>>,
     /// The creator's vote between attempts: kept from a cancelled attempt (its cohort is
@@ -523,7 +523,10 @@ impl Hub {
     /// The room server forwarded pair `frame` from member `from` to member `to` (step S6b):
     /// the coordinator's own observation of a pair on the hub. Nothing without relay state.
     pub(crate) fn carried(&mut self, from: &Id, to: &Id, frame: &[u8]) {
-        if let Some(coordinator) = self.participant.as_deref_mut().and_then(|party| party.coordinator.as_deref_mut()) { coordinator.carried(from, to, frame); }
+        let Some(coordinator) = self.participant.as_deref_mut().and_then(|party| party.coordinator.as_deref_mut()) else { return };
+        let members = if from < to { (*from, *to) } else { (*to, *from) };
+        let Some(pair) = self.introduced.iter_mut().find(|held| held.members == members) else { return };
+        if let Some(kind) = pair.observe(from, frame) { coordinator.carried(from, to, kind); }
     }
 
     /// A frame a member sent the host on its sealed channel: its voting key, once. The
@@ -667,7 +670,7 @@ impl Hub {
         let seat = self.seats[index].seat;
         let departure = driver.release_for_certification(seat, &self.seats[index].control, now);
         let Seat { control, .. } = self.seats.swap_remove(index);
-        self.introduced.retain(|(first, second)| first != member && second != member);
+        self.introduced.retain(|held| held.members.0 != *member && held.members.1 != *member);
         self.released(seat);
         let Some(departure) = departure.filter(|_| self.transfer.is_none() && self.departed.len() < LINKS) else { return Some((seat, false)) };
         self.departed.push(Departed { member: *member, control, departure, until: now.saturating_add(LINGER_MS) });
@@ -720,7 +723,7 @@ impl Hub {
         self.committed.retain(|held| *held != seat);
         if let Some(index) = self.seats.iter().position(|held| held.seat == seat) {
             let gone = self.seats.swap_remove(index).member;
-            self.introduced.retain(|(first, second)| *first != gone && *second != gone);
+            self.introduced.retain(|held| held.members.0 != gone && held.members.1 != gone);
         }
     }
 
@@ -1256,12 +1259,11 @@ impl Hub {
             for second in first + 1..self.seats.len() {
                 let (low, high) = if self.seats[first].member < self.seats[second].member { (first, second) } else { (second, first) };
                 let pair = (self.seats[low].member, self.seats[high].member);
-                if [first, second].iter().any(|at| self.seats[*at].retired || self.seats[*at].away) || self.introduced.contains(&pair) { continue; }
+                if [first, second].iter().any(|at| self.seats[*at].retired || self.seats[*at].away) || self.introduced.iter().any(|held| held.members == pair) { continue; }
                 let grant = self.seats[low].control.grant();
                 let (mut id, mut secret) = ([0; MEMBER_ID], Zeroizing::new([0; 32]));
                 // Tried again on the next pass.
                 if !entropy(&mut id) || !entropy(&mut secret[..]) { continue; }
-                self.introduced.push(pair);
                 let identity = PairIdentity {
                     room: grant.room,
                     pair: id,
@@ -1282,7 +1284,10 @@ impl Hub {
                         .or_else(|| Introduction::new(identity, secret.clone(), PROVE_MS, [None; PAIR_CANDIDATES_MAX]));
                     both = Self::tell(&mut self.seats[to], &mut message, send, |control, out| control.seal_introduction(&introduction?, out));
                 }
-                if both { done.introductions += 1; } else { done.failed += 1; }
+                if both {
+                    self.introduced.push(allocate::ObservedPair::new(pair, id, identity.coordinator_generation));
+                    done.introductions += 1;
+                } else { done.failed += 1; }
             }
         }
         // The room's relay consent, to every member told this roster, once per change. Like

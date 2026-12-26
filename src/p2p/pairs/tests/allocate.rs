@@ -435,3 +435,40 @@ fn an_all_off_room_with_a_hub_carried_pair_stays_inert() {
     assert!(granted(&room).is_empty());
     assert_eq!((room.coordinator().routes().reports, room.coordinator().routes().grants), (0, 0));
 }
+
+#[test]
+fn only_fresh_hub_frames_for_this_introduction_change_evidence() {
+    let mut room = Room::of(3);
+    room.settle();
+    let (from, to) = (room.members[1].id, room.members[2].id);
+    let link = room.members[1].pairs.links.iter_mut().find(|link| link.member == to).unwrap();
+    let mut bytes = [0; PAIR_FRAME];
+    let n = link.session.fallback(&mut bytes).unwrap();
+    let fallback = bytes[..n].to_vec();
+    let (_, n) = link.session.seal_data(b"game", &mut bytes).unwrap();
+    let data = &bytes[..n];
+    room.hub.carried(&from, &to, &fallback[..6]);
+    room.hub.carried(&from, &to, &fallback[..fallback.len() - 1]);
+    room.hub.carried(&to, &from, &fallback);
+    room.hub.carried(&from, &room.members[0].id, &fallback);
+    for index in [6, 7, 8, 32] {
+        let mut bad = fallback.clone();
+        bad[index] ^= 1;
+        room.hub.carried(&from, &to, &bad);
+    }
+    let mut zero = fallback.clone();
+    zero[24..32].fill(0);
+    room.hub.carried(&from, &to, &zero);
+    assert!(!fallen(&room, 1, 2) && !fallen(&room, 1, 0));
+    room.hub.carried(&from, &to, &fallback);
+    room.hub.carried(&from, &to, &data[..6]);
+    assert!(fallen(&room, 1, 2) && !stranded(&room, 1, 2));
+    room.hub.carried(&from, &to, data);
+    assert!(stranded(&room, 1, 2));
+    coordinator_mut(&mut room).consent_changed();
+    prove(&mut room, &[(1, 2)]);
+    room.hub.carried(&from, &to, &fallback);
+    room.hub.carried(&from, &to, data);
+    assert!(rows_hold(&room.coordinator().routes().evidence.proved, &room, 1, 2));
+    assert!(!stranded(&room, 1, 2));
+}

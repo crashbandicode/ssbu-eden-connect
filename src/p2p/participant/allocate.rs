@@ -34,6 +34,7 @@ use std::time::Instant;
 
 use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster, RELAY_GRANT_BYTES},
+    pair_session::{PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     relay::{Consent, RouteOption, ROUTE_REPORT_BYTES},
 };
 
@@ -57,6 +58,41 @@ const PAIR: &[u8; 5] = b"EDMT\x02";
 const PAIR_DATA: u8 = 1;
 const PAIR_ACCEPT: u8 = 3;
 const PAIR_FALLBACK: u8 = 4;
+
+/// Only the endpoints can authenticate the encrypted body. Bind advisory observations
+/// to the introduction and the ordered hub stream, never to a bare type prefix.
+/// Keep both watermarks across consent changes and unrelated roster updates.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ObservedPair {
+    pub(crate) members: (Id, Id),
+    pair: Id,
+    term: u64,
+    controls: [u64; 2],
+    data: [u64; 2],
+}
+
+impl ObservedPair {
+    pub(crate) fn new(members: (Id, Id), pair: Id, term: u64) -> Self {
+        Self { members, pair, term, controls: [0; 2], data: [0; 2] }
+    }
+
+    pub(crate) fn observe(&mut self, from: &Id, frame: &[u8]) -> Option<u8> {
+        let side = usize::from(*from == self.members.1);
+        if !(PAIR_OVERHEAD + 1..=PAIR_OVERHEAD + PAIR_PAYLOAD_MAX).contains(&frame.len())
+            || !frame.starts_with(PAIR) || usize::from(frame[6]) != side
+            || frame[8..24] != self.pair || frame[32..40] != self.term.to_be_bytes()
+        { return None; }
+        let last = match frame[5] {
+            PAIR_DATA if frame[7] <= 1 => &mut self.data[side],
+            2 | PAIR_ACCEPT | PAIR_FALLBACK if frame[7] == 0 && frame.len() == PAIR_OVERHEAD + 16 => &mut self.controls[side],
+            _ => return None,
+        };
+        let sequence = u64::from_be_bytes(frame[24..32].try_into().ok()?);
+        if sequence <= *last { return None; }
+        *last = sequence;
+        Some(frame[5])
+    }
+}
 
 /// Whether some member of `roster` may relay under `consent`. An all-Off room: no report,
 /// no grant.
@@ -169,19 +205,18 @@ impl consent::Coordinator {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn evidence(&mut self, evidence: Evidence) { self.routes.evidence = evidence; }
 
-    /// The room server carried pair `frame` from authenticated member `from` to member `to`
+    /// The room server carried a checked pair frame from authenticated member `from` to member `to`
     /// on the hub (Ruling 812 (i)). A fallback marks the pair fallen and ends its own leg's
     /// proof; game data carried while it is fallen strands it; an accept ends both (the
     /// pair is returning to direct, and a later loss sends a new fallback). Anything else,
     /// or a member outside this roster, changes nothing. Worker thread, no allocation.
     #[inline(never)]
-    pub(crate) fn carried(&mut self, from: &Id, to: &Id, frame: &[u8]) {
-        let Some(kind) = frame.strip_prefix(PAIR).and_then(<[u8]>::first) else { return };
+    pub(crate) fn carried(&mut self, from: &Id, to: &Id, kind: u8) {
         let members = self.roster.members();
         let (Ok(a), Ok(b)) = (members.binary_search(from), members.binary_search(to)) else { return };
         if a == b { return; }
         let routes = &mut self.routes;
-        match *kind {
+        match kind {
             PAIR_FALLBACK => {
                 Evidence::set(&mut routes.fallen, a, b, true);
                 Evidence::set(&mut routes.evidence.proved, a, b, false);
