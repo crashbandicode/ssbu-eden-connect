@@ -1,0 +1,259 @@
+//! Participant relay, plan step S6: route reports, relay selection, allocation and grants
+//! (Rulings 801/804/806/807/808), with the shared core's seal, open and choice only. No
+//! framing, figure, limit or timer of our own.
+//!
+//! Member: once its room snapshot names at least one consenting member, it tells the
+//! coordinator its ROUTE REPORT (EDMI 15, 74 bytes): per roster member the core's frozen
+//! direct-proof turnaround of its pair (`relay_leg_rtt_ms`, 0 without a live leg) and its
+//! spare forwarding capacity (the core clamps it; 0 while its own row is Off). The core
+//! decides when one is due (2 s minimum interval, 5 ms / 1 KiB/s change thresholds, no
+//! refresh and no age-out); this only offers the pass. An all-Off room reports nothing.
+//!
+//! Coordinator: the core keeps each member's last report in the pool (`accept_route_report`).
+//! For a pair that has no direct path, the candidates are the consenting members other
+//! than the two endpoints whose direct legs to both endpoints are independently proved;
+//! the core's `allocate_reported` ranks them (reported, then RTT sum, then spare, then roster
+//! order) and allocates the room's one slot. The coordinator reads the allocation's serial
+//! before it distributes the grant (EDMI 14) to the relay and both endpoints on their
+//! admitted controls. No candidate, or no free slot: the pair stays on the creator hub as
+//! today. Step S7 adds the return to direct and the release notice (EDMI 16).
+//!
+//! Where the coordinator learns which pairs lack a direct path and which legs are proved
+//! is the `Evidence` seam below. The core keeps the reports' rows to itself (it ranks, the
+//! caller qualifies), and nothing else on the SSC coordinator sees member-to-member legs:
+//! until an approved source fills it, the seam is empty and every pair stays on the hub.
+use std::time::Instant;
+
+use eden_mainline_adapter::secure::{
+    member_control::{MemberControl, Roster, RELAY_GRANT_BYTES},
+    relay::{Consent, RouteOption, ROUTE_REPORT_BYTES},
+};
+
+use super::{consent, Id};
+use crate::p2p::pairs::Path;
+
+/// The member-control header of a route report. The core opens the frame; this only routes.
+const REPORT: &[u8; 6] = b"EDMI\x01\x0f";
+
+/// The most members a roster holds (the core's report has one RTT per roster index).
+const MEMBERS: usize = 8;
+
+/// Whether some member of `roster` may relay under `consent`. An all-Off room: no report,
+/// no grant.
+pub(crate) fn anyone(roster: &Roster, consent: Consent) -> bool {
+    roster.members().iter().any(|member| consent.allows(roster, *member))
+}
+
+/// A member's pass: the route report the core says is due, if any. `legs` are this
+/// member's pairs: each other member and its pair's `relay_leg_rtt_ms`. `relay_on` is this
+/// member's own row (Off reports zero spare at once, before the room's next snapshot).
+/// Whether the sink took one.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn report(control: &mut MemberControl, roster: &Roster, consent: Option<Consent>, legs: &mut dyn Iterator<Item = (Id, u16)>, relay_on: bool, fence: consent::Fence, now: u64, scratch: &mut [u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
+    if fence.held || fence.queued { return false; }
+    let Some(consent) = consent.filter(|consent| anyone(roster, *consent)) else { return false };
+    let own = control.grant().member;
+    let mut rtt = [0; MEMBERS];
+    for (member, ms) in legs {
+        if member == own { continue; }
+        if let Ok(index) = roster.members().binary_search(&member) { rtt[index] = ms; }
+    }
+    let spare = if relay_on && consent.allows(roster, own) { u16::MAX } else { 0 };
+    // The core declines an unchanged or early report: nothing is sealed then.
+    let Some(n) = control.seal_route_report(consent, rtt, spare, now, scratch).filter(|n| *n == ROUTE_REPORT_BYTES) else { return false };
+    send(Path::Host, &scratch[..n])
+}
+
+/// What the coordinator knows of the members' direct legs, by roster index: `proved[i]` bit
+/// `j` when the leg between members `i` and `j` is independently proved live; `stranded[i]`
+/// bit `j` when their pair's recovery found no direct path. Only `Evidence::set` fills it.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Evidence {
+    pub(crate) proved: [u8; MEMBERS],
+    pub(crate) stranded: [u8; MEMBERS],
+}
+
+impl Evidence {
+    fn bit(rows: &[u8; MEMBERS], a: usize, b: usize) -> bool { rows[a] & (1 << b) != 0 && rows[b] & (1 << a) != 0 }
+    fn proved(&self, a: usize, b: usize) -> bool { Self::bit(&self.proved, a, b) }
+    fn stranded(&self, a: usize, b: usize) -> bool { Self::bit(&self.stranded, a, b) && !self.proved(a, b) }
+}
+
+/// One allocation the coordinator made: its pool slot and serial (read before any grant
+/// went out), its pair, the candidates the core chose among, the relay once its grant was
+/// sealed (the core names it only by sealing its material for it), and which of the three
+/// were told (bit 0, 1: endpoints; bit 2: relay).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Granted {
+    pub(crate) slot: u8,
+    pub(crate) serial: u64,
+    pub(crate) endpoints: [Id; 2],
+    pub(crate) candidates: [Option<Id>; MEMBERS],
+    pub(crate) relay: Option<Id>,
+    pub(crate) told: u8,
+}
+
+pub(crate) const RELAY_BIT: u8 = 0b100;
+
+/// The coordinator's S6 state beside its pool (on the heap inside `consent::Coordinator`).
+pub(crate) struct Routes {
+    pub(crate) evidence: Evidence,
+    pub(crate) granted: [Option<Granted>; 3],
+    clock: Instant,
+    #[cfg(test)]
+    pub(crate) fixed: Option<u64>,
+    /// Reports the pool took, and report frames it did not (early, stale, malformed).
+    pub(crate) reports: u32,
+    pub(crate) unreported: u32,
+    /// Pairs left on the hub for want of a candidate or a free slot, and grants made.
+    pub(crate) hub: u32,
+    pub(crate) grants: u32,
+}
+
+impl Default for Routes {
+    fn default() -> Self {
+        Self { evidence: Evidence::default(), granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None, reports: 0, unreported: 0, hub: 0, grants: 0 }
+    }
+}
+
+impl Routes {
+    /// Monotonic milliseconds for the pool's report pacing (one clock per roster's pool).
+    pub(crate) fn now(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(now) = self.fixed { return now; }
+        u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+impl consent::Coordinator {
+    /// A frame a member sent on its own control: a route report (EDMI 15), or not. Whether
+    /// it was one, taken or not. Exact length before the core opens it.
+    pub(crate) fn heard_report(&mut self, control: &mut MemberControl, frame: &[u8]) -> bool {
+        if !frame.starts_with(REPORT) { return false; }
+        let now = self.routes.now();
+        let taken = frame.len() == ROUTE_REPORT_BYTES && self.pool.accept_route_report(control, frame, now);
+        if taken { self.routes.reports = self.routes.reports.saturating_add(1); } else { self.routes.unreported = self.routes.unreported.saturating_add(1); }
+        true
+    }
+
+    /// The evidence seam: what an approved source says of the members' legs.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn evidence(&mut self, evidence: Evidence) { self.routes.evidence = evidence; }
+
+    /// The allocations this coordinator holds.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn granted(&self) -> impl Iterator<Item = &Granted> { self.routes.granted.iter().flatten() }
+
+    /// One pass's selection, on the pool of the latest roster and consent: drops what the
+    /// core or the evidence no longer holds (consent change, lost leg: the slot is free
+    /// again), then allocates for each stranded pair of `seated` members (the coordinator's
+    /// admitted, current seats) without one. Never an endpoint, never the coordinator, never
+    /// a non-consenting or half-proved member. How many allocations it made.
+    #[inline(never)]
+    pub(crate) fn select(&mut self, seated: &[Id], entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> u32 {
+        let roster = self.roster;
+        let consent = self.pool.consent();
+        let members = roster.members();
+        let index = |id: &Id| members.binary_search(id).ok();
+        let evidence = self.routes.evidence;
+        for entry in self.routes.granted.iter_mut() {
+            let Some(granted) = *entry else { continue };
+            let live = self.pool.allocation_serial(granted.slot) == Some(granted.serial);
+            let ends = (index(&granted.endpoints[0]), index(&granted.endpoints[1]));
+            let qualified = |relay: &Id| match (ends, index(relay)) {
+                ((Some(a), Some(b)), Some(c)) => evidence.proved(a, c) && evidence.proved(b, c) && consent.allows(&roster, *relay),
+                _ => false,
+            };
+            // Before its grant is sealed the relay is one of the candidates: all must still hold.
+            let legs = match granted.relay {
+                Some(relay) => qualified(&relay),
+                None => granted.candidates.iter().flatten().all(qualified),
+            };
+            if live && legs { continue; }
+            if live { self.pool.release(granted.serial); }
+            *entry = None;
+        }
+        if !anyone(&roster, consent) { return 0; }
+        let now = self.routes.now();
+        let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
+        let mut made = 0;
+        for (a, first) in members.iter().enumerate() {
+            for (b, second) in members.iter().enumerate().skip(a + 1) {
+                if [first, second].iter().any(|id| **id == roster.coordinator() || !seated.contains(id)) || !evidence.stranded(a, b) { continue; }
+                if self.routes.granted.iter().flatten().any(|g| g.endpoints == [*first, *second]) { continue; }
+                let mut options = [RouteOption { relay: [0; 16], leg_rtt_ms: [0; 2], spare_bytes_per_second: 0 }; MEMBERS];
+                let mut candidates = [None; MEMBERS];
+                let mut count = 0;
+                for (c, relay) in members.iter().enumerate() {
+                    if c == a || c == b || *relay == roster.coordinator() || !seated.contains(relay) || !consent.allows(&roster, *relay) || !evidence.proved(a, c) || !evidence.proved(b, c) { continue; }
+                    // Ranking comes from the relay's own report in the pool, not from here.
+                    options[count].relay = *relay;
+                    candidates[count] = Some(*relay);
+                    count += 1;
+                }
+                let chosen = (count > 0).then(|| self.pool.allocate_reported([*first, *second], &options[..count], None, now, &mut fill)).flatten();
+                let Some(slot) = chosen else {
+                    // The pair stays on the creator hub, exactly as without relaying.
+                    self.routes.hub = self.routes.hub.saturating_add(1);
+                    continue;
+                };
+                // The serial is read before any grant goes out.
+                let (Some(serial), Some(free)) = (self.pool.allocation_serial(slot), self.routes.granted.iter().position(Option::is_none)) else {
+                    if let Some(serial) = self.pool.allocation_serial(slot) { self.pool.release(serial); }
+                    continue;
+                };
+                self.routes.granted[free] = Some(Granted { slot, serial, endpoints: [*first, *second], candidates, relay: None, told: 0 });
+                self.routes.grants = self.routes.grants.saturating_add(1);
+                made += 1;
+            }
+        }
+        made
+    }
+
+    /// The members allocation `at` still has to tell, with their bits: each endpoint, then
+    /// (until its grant is sealed) every candidate as the possible relay.
+    pub(crate) fn untold(&self, at: usize) -> [Option<(Id, u8)>; 2 + MEMBERS] {
+        let mut out = [None; 2 + MEMBERS];
+        let Some(granted) = self.routes.granted.get(at).copied().flatten() else { return out };
+        for (end, slot) in out.iter_mut().take(2).enumerate() {
+            let bit = 1 << end;
+            if granted.told & bit == 0 { *slot = Some((granted.endpoints[end], bit)); }
+        }
+        if granted.told & RELAY_BIT == 0 {
+            let relays = granted.relay.map_or(granted.candidates, |relay| { let mut one = [None; MEMBERS]; one[0] = Some(relay); one });
+            for (slot, relay) in out[2..].iter_mut().zip(relays) { *slot = relay.map(|relay| (relay, RELAY_BIT)); }
+        }
+        out
+    }
+
+    /// Seal allocation `at`'s grant for `control` (exact length). None: not now, or the
+    /// control's member is no party of it (the core seals no material for it, and the
+    /// control's sequence is not spent). A relay-bit seal that succeeds names the relay.
+    pub(crate) fn seal_grant(&mut self, at: usize, bit: u8, control: &mut MemberControl, out: &mut [u8]) -> Option<usize> {
+        let granted = self.routes.granted.get_mut(at)?.as_mut()?;
+        if self.pool.allocation_serial(granted.slot) != Some(granted.serial) { return None; }
+        let member = control.grant().member;
+        if bit != RELAY_BIT && granted.endpoints.contains(&member) || bit == RELAY_BIT && !granted.endpoints.contains(&member) {
+            let n = self.pool.seal_grant(granted.slot, control, out).filter(|n| *n == RELAY_GRANT_BYTES)?;
+            if bit == RELAY_BIT { granted.relay = Some(member); }
+            return Some(n);
+        }
+        None
+    }
+
+    /// The member with `bit` of allocation `at` was told its grant.
+    pub(crate) fn told(&mut self, at: usize, bit: u8) {
+        if let Some(granted) = self.routes.granted.get_mut(at).and_then(Option::as_mut) { granted.told |= bit; }
+    }
+
+    /// The allocation slots in use (at most the pool's own three).
+    pub(crate) fn allocations(&self) -> usize { self.routes.granted.len() }
+}
+
+#[cfg(test)]
+impl consent::Coordinator {
+    pub(crate) fn routes(&self) -> &Routes { &self.routes }
+    /// Fix the pool clock at `now` (report pacing is the core's, on this clock).
+    pub(crate) fn at(&mut self, now: u64) { self.routes.fixed = Some(now); }
+}

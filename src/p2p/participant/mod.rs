@@ -4,13 +4,15 @@
 //! core (`secure::relay`) does every check and every seal.
 //!
 //! Plan steps S1 (seams), S3 (the consent exchange, `consent.rs`), S4 (the endpoint path,
-//! `endpoint.rs`) and S5 (the forwarder, `forward.rs`). Step S3 builds a `Participant` on a
+//! `endpoint.rs`), S5 (the forwarder, `forward.rs`) and S6 (route reports, selection,
+//! allocation and grants, `allocate.rs`). Step S3 builds a `Participant` on a
 //! member at its first roster and on the coordinator at each roster generation. The direct
 //! send and receive paths do no work here for a link on its direct route.
 //!
 //! Not `crate::relay`: that is the NEX relay (OpenSmash / Pando).
 //! Log lines start `p2p via`; they carry counts only.
 
+pub(crate) mod allocate;
 pub(crate) mod consent;
 pub(crate) mod endpoint;
 pub(crate) mod forward;
@@ -256,7 +258,8 @@ impl Participant {
     #[inline(never)]
     pub(crate) fn hub_heard(&mut self, _member: &Id, control: &mut MemberControl, frame: &[u8]) -> bool {
         called();
-        self.coordinator.as_deref_mut().is_some_and(|coordinator| coordinator.heard(control, frame))
+        // A relay intent (EDMI 12, step S3) or a route report (EDMI 15, step S6).
+        self.coordinator.as_deref_mut().is_some_and(|coordinator| coordinator.heard(control, frame) || coordinator.heard_report(control, frame))
     }
 
     /// Every carrier drops its route (step S7 calls this on a roster or consent change).

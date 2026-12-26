@@ -98,7 +98,11 @@ impl Member {
 
 /// The coordinator's side: the core's pool for the current roster generation. On the heap.
 pub(crate) struct Coordinator {
-    pool: AllocationPool,
+    pub(super) pool: AllocationPool,
+    /// The roster the pool is for (the core keeps its own copy private).
+    pub(super) roster: Roster,
+    /// Route reports, selection and the grants made (step S6, `allocate.rs`).
+    pub(super) routes: super::allocate::Routes,
     /// Intent frames that did not count: another roster generation, a member the pool's
     /// roster does not hold, a malformed or replayed frame, or the coordinator itself.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -110,7 +114,7 @@ pub(crate) struct Coordinator {
 impl Coordinator {
     /// The pool for `roster`; None when the core takes no pool for it (capacity, room).
     pub(crate) fn new(roster: Roster, room: [u8; 16], term: u64, capacity: u8) -> Option<Box<Self>> {
-        Some(Box::new(Self { pool: AllocationPool::new(roster, room, term, capacity)?, ignored: 0, changed: false }))
+        Some(Box::new(Self { pool: AllocationPool::new(roster, room, term, capacity)?, roster, routes: Default::default(), ignored: 0, changed: false }))
     }
 
     /// A frame a member sent on its own sealed control: a relay intent (EDMI 12), or not.

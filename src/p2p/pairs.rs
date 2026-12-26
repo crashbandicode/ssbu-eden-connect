@@ -16,7 +16,7 @@
 //! Nothing here may log an identity, an address or a key.
 
 use eden_mainline_adapter::secure::{
-    member_control::{Introduction, MemberControl, MemberSide, Roster, RosterAddresses, CONTROL_OVERHEAD, PAIR_CANDIDATES_MAX, RELAY_CONSENT_BYTES},
+    member_control::{Introduction, MemberControl, MemberSide, Roster, RosterAddresses, CONTROL_OVERHEAD, PAIR_CANDIDATES_MAX, RELAY_CONSENT_BYTES, RELAY_GRANT_BYTES},
     relay::Consent,
     pair_session::{PairPacket, PairSession, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     authority::{AuthorityRoster, Ballot, Lease, RosterTransition, Voter, VoterIdentity},
@@ -39,7 +39,7 @@ use std::{
 use zeroize::Zeroizing;
 
 use crate::model::{CONTROL_MESSAGE, MEMBER_ID};
-use crate::p2p::participant::{self, consent, Carrier as _, Nonce, Opened, Participant, NONCES};
+use crate::p2p::participant::{self, allocate::{self, RELAY_BIT}, consent, Carrier as _, Nonce, Opened, Participant, NONCES};
 use crate::p2p::authority::{half_of, kind, prior, prior_of, same, without, Candidacy, Change, Elector, MESSAGE_MAX};
 use crate::proxy::{Profile, Route};
 
@@ -310,6 +310,8 @@ pub(crate) struct Announced {
     pub(crate) introductions: u8,
     /// Members that could not be told and leave the room.
     pub(crate) failed: u8,
+    /// Relay grants (EDMI 14) told to an endpoint or a relay (participant relay, step S6).
+    pub(crate) grants: u8,
 }
 
 struct Seat {
@@ -1288,7 +1290,45 @@ impl Hub {
                 if send(&seat.member, Some(&message[..1 + n])) { seat.consent = Some(snapshot); } else { seat.retired = true; }
             }
         }
+        // Participant relay (step S6): selection on the latest roster and consent, then each
+        // grant to its two endpoints and its relay, on their controls after the snapshot.
+        if let Some(coordinator) = self.participant.as_deref_mut().and_then(|party| party.coordinator.as_deref_mut()) {
+            done.grants = u8::try_from(Self::relay_grants(&mut self.seats, coordinator, budget, entropy, send)).unwrap_or(u8::MAX);
+        }
         done
+    }
+
+    /// The coordinator's relay pass (step S6). Only members that hold the pool's current
+    /// snapshot take part, so a grant never reaches a member ahead of the consent it is
+    /// scoped to. A grant is charged to the room's reliable allowance like every control and
+    /// waits for the next pass when it does not fit. How many grants went out.
+    #[inline(never)]
+    fn relay_grants(seats: &mut [Seat], coordinator: &mut consent::Coordinator, budget: &crate::reliable::Budget, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> u32 {
+        let consent = coordinator.pool().consent();
+        let current = |seat: &Seat| !seat.retired && !seat.away && seat.consent == Some(consent);
+        let (mut seated, mut count) = ([[0; MEMBER_ID]; LINKS], 0);
+        for seat in seats.iter().filter(|seat| current(seat)) {
+            seated[count] = seat.member;
+            count += 1;
+        }
+        coordinator.select(&seated[..count], entropy);
+        let (mut message, mut told) = (None::<Box<[u8]>>, 0);
+        for at in 0..coordinator.allocations() {
+            for (member, bit) in coordinator.untold(at).into_iter().flatten() {
+                let Some(seat) = seats.iter_mut().find(|seat| seat.member == member && current(seat)) else { continue };
+                if !budget.fits(1 + RELAY_GRANT_BYTES) { return told; }
+                let message = message.get_or_insert_with(|| {
+                    let mut message = vec![0; 1 + RELAY_GRANT_BYTES].into_boxed_slice();
+                    message[0] = CONTROL_MESSAGE;
+                    message
+                });
+                // A candidate the core did not choose gets nothing, and its control is not spent.
+                let Some(n) = coordinator.seal_grant(at, bit, &mut seat.control, &mut message[1..]) else { continue };
+                if send(&seat.member, Some(&message[..1 + n])) { coordinator.told(at, bit); told += 1; } else { seat.retired = true; }
+                if bit == RELAY_BIT { break; }
+            }
+        }
+        told
     }
 }
 
@@ -3099,6 +3139,12 @@ impl Pairs {
         // on a successor's control is step S8c). An older sealed frame goes first.
         let fence = consent::Fence { held: *leaving || voting || succession.is_some(), queued: !outbox.is_empty() };
         party.member.turn(control, roster.map(|roster| roster.generation()), *relay_on, fence, &mut frame[..], send);
+        // The route report the core says is due (step S6): only the core's frozen leg RTT of
+        // each pair, nothing measured here. Nothing in an all-Off room.
+        if let Some(roster) = roster.as_ref() {
+            let mut legs = links.iter().map(|link| (link.member, link.session.relay_leg_rtt_ms()));
+            allocate::report(control, roster, party.member.consent(), &mut legs, *relay_on, fence, now, &mut frame[..], send);
+        }
         let before = party.nonces();
         if let Some(roster) = roster.as_ref() {
             for slot in 0..NONCES { Self::relay_turn(party, slot, roster, links, now, send); }
@@ -4382,6 +4428,9 @@ mod tests {
 
     /// Step S5: the forwarder on real rooms, and the test-only direct block.
     mod forward;
+
+    /// Step S6: route reports, selection, allocation and grants on real rooms.
+    mod allocate;
 
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.
