@@ -329,6 +329,8 @@ struct Transfer {
     /// asked of every survivor with the attempt's roster when two or more stay. None with one
     /// survivor: it reaches every other survivor by definition.
     reach: Option<Box<Reach>>,
+    /// Distinguish missing or lost direct evidence from a manifest or install failure.
+    reach_failed: bool,
 }
 
 // One row per bit in the core graph mask. The live roster below determines
@@ -944,7 +946,7 @@ impl Hub {
         let private = private.map(|(_, private)| private);
         let mut transfer = Box::new(Transfer {
             chair, term: grant.coordinator_generation, since: now, manifest, nonce, roster, joint, joint_voted: false, private, prepared: None, reports: 0, retirement: None,
-            change: None, voted: false, certified: false, attached: false, stayed: false, failed: false, standby_asked: false, standby: None, reach: None,
+            change: None, voted: false, certified: false, attached: false, stayed: false, failed: false, standby_asked: false, standby: None, reach: None, reach_failed: false,
         });
         // For a joint change or a private transfer, the certified electorate (EDAE 8) first:
         // a member that has none of it can vote the change the roster below asks for, and
@@ -1169,7 +1171,11 @@ impl Hub {
                 reach.lost[a] |= 1 << b;
                 reach.lost[b] |= 1 << a;
             }
-            Some(prepared) => transfer.failed = prepared.candidate == *from || prepared.candidate == *to,
+            Some(prepared) if prepared.candidate == *from || prepared.candidate == *to => {
+                transfer.reach_failed = true;
+                transfer.failed = true;
+            }
+            Some(_) => {}
         }
     }
 
@@ -1221,6 +1227,7 @@ impl Hub {
     }
 
     fn stood(transfer: &Transfer) -> &'static str {
+        if transfer.reach_failed { return "reachability"; }
         if let Some(private) = transfer.private.as_deref() {
             let reported = transfer.reports >= private.next.voters().count();
             return if private.certified { "taker" } else if transfer.prepared.is_none() { "prepare" } else if reported && !private.approved() { "ballots" } else { "installed" };
@@ -1280,7 +1287,10 @@ impl Hub {
             let graph = match Self::reachable(transfer, now) {
                 Ok(Some(graph)) => graph,
                 Ok(None) => return true,
-                Err(()) => return false,
+                Err(()) => {
+                    transfer.reach_failed = true;
+                    return false;
+                }
             };
             // Every member has the attempt's roster (sent when the hand-over began, in the
             // same ordered channel ahead of this): the room's last state for each, then the
@@ -7043,7 +7053,7 @@ mod tests {
             chair: Elector::new(room, creator, random).unwrap(), term: 1, since: 6, manifest, nonce,
             roster: Roster::new(generation, creator, members).unwrap(), joint: None, joint_voted: false, private: None,
             prepared: None, reports: 0, retirement: (case == Abort::Retired).then(|| Box::new([0; RETIREMENT_BYTES])), change: None,
-            voted: false, certified: false, attached: false, stayed: false, failed: true, standby_asked: false, standby: None, reach: None,
+            voted: false, certified: false, attached: false, stayed: false, failed: true, standby_asked: false, standby: None, reach: None, reach_failed: false,
         }));
         let mut driver = Driver::default();
         let mut sent = Vec::new();

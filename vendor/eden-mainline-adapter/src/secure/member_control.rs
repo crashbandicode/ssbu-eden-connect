@@ -884,9 +884,17 @@ impl MemberControl {
             return false;
         }
         let kind = super::authority_control::REACHABILITY_REPORT;
-        let Some((voter, len)) = self.open_authority(frame, workspace, Some(kind)) else { return false };
-        super::reachability::Report::decode(&workspace[super::authority_control::HEADER_BYTES..len])
-            .is_some_and(|report| reports.insert(voter, report))
+        // A transfer and a relay collection share this kind and control. Commit
+        // only after the authenticated report matched its collection and voter.
+        let Some((voter, len, sequence)) = self.inspect_authority(frame, workspace, Some(kind)) else { return false };
+        let filed = super::reachability::Report::decode(&workspace[super::authority_control::HEADER_BYTES..len])
+            .is_some_and(|report| reports.insert(voter, report));
+        if filed {
+            self.rx = sequence;
+        } else {
+            workspace[..len].zeroize();
+        }
+        filed
     }
 
     pub fn open_authority_message(&mut self, frame: &[u8], output: &mut [u8]) -> Option<usize> {
@@ -898,6 +906,14 @@ impl MemberControl {
     fn open_authority(
         &mut self, frame: &[u8], output: &mut [u8], expected: Option<u8>,
     ) -> Option<([u8; 16], usize)> {
+        let (remote, len, sequence) = self.inspect_authority(frame, output, expected)?;
+        self.rx = sequence;
+        Some((remote, len))
+    }
+
+    fn inspect_authority(
+        &self, frame: &[u8], output: &mut [u8], expected: Option<u8>,
+    ) -> Option<([u8; 16], usize, u64)> {
         let (_, remote) = self.authority_members()?;
         let len = frame.len().checked_sub(CONTROL_OVERHEAD)?;
         if len > AUTHORITY_MESSAGE_MAX {
@@ -914,8 +930,7 @@ impl MemberControl {
             plaintext.zeroize();
             return None;
         }
-        self.rx = sequence;
-        Some((remote, len))
+        Some((remote, len, sequence))
     }
 
     fn accepts_abort_reference(&self, message: &Message<'_>) -> bool {
@@ -2105,6 +2120,20 @@ mod tests {
         let len = guest.seal_authority_message(&msg[..n], &mut frame).unwrap();
         assert!(!hub.accept_reachability_report(&frame[..len], &mut reports, &mut output));
         assert!(hub.accept_installed_survivor(&frame[..len], &mut installed, &mut output));
+        assert!(hub.open_authority_message(&frame[..len], &mut output).is_none());
+
+        // A late relay report reaches the transfer collector first. Same
+        // roster and typed channel, different nonce. Only its pool spends it.
+        let relay = Collection { nonce: [2; 16], ..reports.collection() };
+        let mut pool = Reports::new(relay, roster).unwrap();
+        let mut payload = [0; crate::secure::reachability::REPORT_BYTES];
+        relay.report(&roster, [3; 16], 0, []).unwrap().encode(&mut payload).unwrap();
+        let n = Message::encode(crate::secure::authority_control::REACHABILITY_REPORT,
+            &payload, &mut output).unwrap();
+        let len = guest.seal_authority_message(&output[..n], &mut frame).unwrap();
+        assert!(!hub.accept_reachability_report(&frame[..len], &mut reports, &mut output));
+        assert!(hub.accept_reachability_report(&frame[..len], &mut pool, &mut output));
+        assert!(!hub.accept_reachability_report(&frame[..len], &mut pool, &mut output));
         assert!(hub.open_authority_message(&frame[..len], &mut output).is_none());
     }
 

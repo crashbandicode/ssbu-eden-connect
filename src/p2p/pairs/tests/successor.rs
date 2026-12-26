@@ -50,7 +50,7 @@ fn cancelled_at_once(room: &mut Room, driver: &mut Driver) {
     assert_eq!(driver.cancels, [anchor]);
     assert!(driver.frozen.is_none() && !driver.retired && driver.signed == 0);
     assert!(room.hub.transfer.is_none() && room.hub.retirement().is_none());
-    assert_eq!(room.hub.stalled(), Some("prepare"));
+    assert_eq!(room.hub.stalled(), Some("reachability"));
     assert!(room.hub.seats.iter().all(|seat| !seat.retired), "nobody sent away");
 }
 
@@ -175,6 +175,7 @@ fn a_link_that_falls_back_during_the_attempt_names_no_wrong_candidate_and_cancel
     sever(&mut room, order[0], order[1]);
     assert_eq!(room.lead(&mut driver, &[]), Some(Handover::Cancelled));
     assert_eq!((driver.signed, driver.retired), (0, false));
+    assert_eq!(room.hub.stalled(), Some("reachability"));
     assert_eq!(driver.cancels.len(), 1);
     assert!(room.hub.transfer.is_none() && room.hub.retirement().is_none());
     assert!(room.hub.seats.iter().all(|seat| !seat.retired));
