@@ -1678,6 +1678,9 @@ struct Link {
     early_offer: Option<[u8; PAIR_OVERHEAD + 16]>,
     candidates: [Option<SocketAddrV4>; PAIR_CANDIDATES_MAX],
     probe_at: u64,
+    /// The first proof's deadline: the introduction's own (`ReceivedIntroduction::until_ms`,
+    /// PROVE_MS after it arrived). From then on the core takes no first-flight datagram.
+    proof_until: u64,
     /// Since when the oldest packet sent directly has waited while the member
     /// acknowledged nothing new.
     waiting: Option<u64>,
@@ -2634,7 +2637,7 @@ impl Pairs {
             }
             return Ok(());
         };
-        let (identity, candidates) = (introduction.identity(), *introduction.candidates());
+        let (identity, candidates, proof_until) = (introduction.identity(), *introduction.candidates(), introduction.until_ms());
         let own = self.control.grant().member;
         let member = identity.members[usize::from(identity.members[0] == own)];
         // The host introduces a pair once and the other guest has its end by now.
@@ -2643,7 +2646,7 @@ impl Pairs {
         self.links.retain(|link| link.member != member);
         if self.links.len() < LINKS {
             let address = address_of(&self.map, &member);
-            self.links.push(Link { member, address, session, early_offer: None, candidates, probe_at: now, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, trace: AckTrace::default() });
+            self.links.push(Link { member, address, session, early_offer: None, candidates, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, trace: AckTrace::default() });
         }
         self.watch();
         Ok(())
@@ -3531,6 +3534,14 @@ impl Pairs {
                 }
                 link.probe_at = now + PROBE_EVERY_MS;
             }
+            // Ruling 835 (never-direct pairs): a link whose first proof never completed by
+            // its deadline can no longer complete it (the core takes no first-flight datagram
+            // from then on). It gives the direct route up the way a route that failed does:
+            // the same FALLBACK on the host path, which the creator's hub observes, so the pair
+            // can be collected and relayed like a fallen pair, and the adapter's recovery
+            // schedule (`recover`) keeps trying the direct path. A proof that completed in
+            // time never comes here.
+            if !quiet && !link.ended && link.route.is_none() && now >= link.proof_until && !link.fall_back(&mut frame[..], send) { return; }
             // A full reliable queue can leave a fallback prefix pending even
             // after its carrier disappeared. Retry it before any newer data.
             let on_host = link.on_host();
@@ -3888,8 +3899,11 @@ impl Pairs {
             // Test seats only: no recovery probe to the dropped pair.
             #[cfg(feature = "test-block-direct")]
             if link.blocked(peer) { continue; }
-            // The adapter owns the last endpoint that completed cutover.
-            if let Some(probe) = link.session.poll_direct_recovery(recovery, None, now, &mut fill) {
+            // The adapter owns the last endpoint that completed cutover. A link that never
+            // proved a route has none: its openings go to the introduction's candidate, as its
+            // first flight did (Ruling 835).
+            let candidate = if link.route.is_none() { link.candidates.iter().flatten().next().copied() } else { None };
+            if let Some(probe) = link.session.poll_direct_recovery(recovery, candidate, now, &mut fill) {
                 link.proof_flight(probe.peer, probe.packet[5]);
                 send(Path::Direct(probe.peer), &probe.packet[..]);
             }
@@ -5346,6 +5360,9 @@ mod tests {
 
     /// R828 ACK-path trace: the per-link counters and lines on real rooms.
     mod ack_counters;
+
+    /// Ruling 835: a guest pair that was never direct is relayed like a fallen pair.
+    mod never_direct;
 
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.

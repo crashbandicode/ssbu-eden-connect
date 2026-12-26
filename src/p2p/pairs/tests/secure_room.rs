@@ -60,7 +60,11 @@ impl Attempt {
 
 impl Room {
     /// Three guests admitted, attached and certified by a real SecureRendezvous host.
-    fn secure() -> Self {
+    fn secure() -> Self { Self::secure_apart(3, &[]) }
+
+    /// `guests` guests (members 0..) as `secure`, with the direct datagrams of each listed
+    /// pair of members lost both ways from before the first introduction (Ruling 835 rows).
+    pub(super) fn secure_apart(guests: u8, apart: &[(usize, usize)]) -> Self {
         let sent: Sent = Arc::default();
         let seed_addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 4_002);
         let referral = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 3), 4_003);
@@ -101,8 +105,11 @@ impl Room {
         assert!(worker.progress().first_close_ack_ms.is_some());
         let mut room = Room::of(0);
         room.hub.creator = Some(chair.identity().member);
+        // The guests' sockets as each is seated below.
+        let socket = |at: usize| SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1 + at as u8), 4001 + at as u16);
+        room.apart.extend(apart.iter().flat_map(|&(a, b)| [(socket(a), socket(b)), (socket(b), socket(a))]));
         let route = worker.bound();
-        for number in 1..=3u8 {
+        for number in 1..=guests {
             // Each guest from its own source, its joins spaced as the adapter's fixture does.
             let (peer, now) = (SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 10 + number), 4_010 + u16::from(number)), 20 * u64::from(number));
             let mut guest = Guest::new(route, &invite, now, &mut crypto).unwrap();
@@ -134,7 +141,7 @@ impl Room {
             room.members.push(Member { id, socket, room: address, pairs: Pairs::new(admitted.take_member_control().unwrap()), got: Vec::new() });
             room.announce();
         }
-        assert_eq!(room.hub.enrolled(), 3);
+        assert_eq!(room.hub.enrolled(), usize::from(guests));
         // The host's own background certification of the four voters, on each seat's control.
         let (mut wire, mut plain, mut scratch) = (vec![0; AUTHORITY_FRAME], vec![0; AUTHORITY_FRAME], vec![0; AUTHORITY_FRAME]);
         for _ in 0..40 {
@@ -164,9 +171,9 @@ impl Room {
                 room.deliver(at, rest);
             }
             room.now += 1;
-            if worker.current_certification().is_some_and(|live| live.voters().count() == 4) { break; }
+            if worker.current_certification().is_some_and(|live| live.voters().count() == usize::from(guests) + 1) { break; }
         }
-        assert_eq!(worker.current_certification().map(|live| live.voters().count()), Some(4));
+        assert_eq!(worker.current_certification().map(|live| live.voters().count()), Some(usize::from(guests) + 1));
         room.secure = Some(Box::new(Secure { worker, chair }));
         room
     }
