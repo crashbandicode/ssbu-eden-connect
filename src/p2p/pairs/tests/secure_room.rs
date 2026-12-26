@@ -36,8 +36,8 @@ const UTC: u64 = 24 * 3600 + 900;
 
 /// The real host of a `Room::secure` and its creator's voter.
 pub(super) struct Secure {
-    worker: Box<SecureRendezvous>,
-    chair: Voter,
+    pub(super) worker: Box<SecureRendezvous>,
+    pub(super) chair: Voter,
 }
 
 /// A frozen, prepared hand-over of the room to B, the creator leaving.
