@@ -577,7 +577,7 @@ fn prepared(manifest: &Manifest, plan: &PlannedHandover<'_>, receipt: &[u8; RETI
     message.truncate(n);
     let mut transfer = [0; 32];
     transfer.copy_from_slice(&receipt[32..64]);
-    Some(Box::new(SignedPrepare { candidate: plan.candidate, transfer, message, installed: Box::new(installed), reference }))
+    Some(Box::new(SignedPrepare { candidate: plan.candidate, transfer, message, installed: Box::new(installed), reference, preparation: *receipt }))
 }
 
 impl Chair for Leaving<'_> {
@@ -609,6 +609,10 @@ impl Chair for Leaving<'_> {
     fn retire(&mut self, plan: &PlannedHandover<'_>, voter: &Voter, now: u64, installed: &dyn Installed) -> Option<[u8; RETIREMENT_BYTES]> {
         let installed = installed.as_any().downcast_ref::<InstalledSurvivors>()?;
         self.room.retire_planned_ready(plan, voter, now, installed).map(|retired| *retired.as_bytes())
+    }
+
+    fn relay_standby(&mut self, plan: &PlannedHandover<'_>, prepared: &SignedPrepare, now: u64) -> Option<eden_mainline_adapter::secure::relay::Standby> {
+        self.room.plan_relay_standby(plan, &Preparation::from_bytes(prepared.preparation), now)
     }
 
     // Ruling 754's exception: the adapter freezes and retires a private transfer only in a
@@ -1128,7 +1132,7 @@ impl Attempt {
         // Share the live charge so Abort sees any frames this same pass queued.
         let budget = server.budget.clone();
         let at = self.hub.transfer(now, &mut Leaving { room: &mut **room, utc_ms }, &budget,
-            &mut |member, message| server.send_member(member, message))?;
+            &mut |bytes| entropy(bytes).is_ok(), &mut |member, message| server.send_member(member, message))?;
         // A missing report alone leaves just the occupancy line. A candidate
         // may still tell this connection that it stayed after our clock ran out.
         let unknown = at == Handover::Failed && !self.exit && !self.hub.terminal();

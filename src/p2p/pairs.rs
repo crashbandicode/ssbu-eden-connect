@@ -17,7 +17,7 @@
 
 use eden_mainline_adapter::secure::{
     member_control::{Introduction, MemberControl, MemberSide, Roster, RosterAddresses, CONTROL_OVERHEAD, PAIR_CANDIDATES_MAX, RELAY_CONSENT_BYTES, RELAY_GRANT_BYTES},
-    relay::{Consent, RELAY_RELEASE_BYTES},
+    relay::{Consent, Standby, RELAY_RELEASE_BYTES},
     pair_session::{PairPacket, PairSession, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     authority::{AuthorityRoster, Ballot, Lease, RosterTransition, Voter, VoterIdentity},
     certification::{CertificationMember, DepartureVote},
@@ -117,6 +117,10 @@ pub(crate) trait Chair {
     /// `retire_planned_ready`, which checks the exact authenticated Installed set itself.
     /// The same receipt again on a later call.
     fn retire(&mut self, plan: &PlannedHandover<'_>, voter: &Voter, now: u64, installed: &dyn Installed) -> Option<[u8; RETIREMENT_BYTES]>;
+    /// Step S8a: the permission for standby relay grants of the signed, live freeze of
+    /// `plan` and `prepared`: the adapter's `plan_relay_standby`. A room without it grants
+    /// no standby.
+    fn relay_standby(&mut self, _plan: &PlannedHandover<'_>, _prepared: &Prepared, _now: u64) -> Option<Standby> { None }
 
     // The private voluntary transfer (Ruling 754's exception): the adapter's
     // `freeze_private_transfer` and `retire_private_transfer`. Strict by default: a room
@@ -252,6 +256,8 @@ pub(crate) struct Prepared {
     /// What a survivor's ballot of a private transfer names: the adapter's reference over
     /// the signed receipt.
     pub(crate) reference: [u8; 32],
+    /// The signed preparation receipt itself (step S8a: the standby is bound to it).
+    pub(crate) preparation: [u8; PREPARATION_BYTES],
 }
 
 /// One advisory on the old room control channel, like the leave notice
@@ -299,6 +305,10 @@ struct Transfer {
     /// Display hint only, from the candidate on its existing room connection.
     stayed: bool,
     failed: bool,
+    /// Step S8a: the standby relay grant asked for once after the Prepare, and the one the
+    /// pool made (None: no relayed pair of the candidate, or the core declined).
+    standby_asked: bool,
+    standby: Option<Box<participant::standby::Held>>,
 }
 
 /// What one turn of the host's sealed control channels did.
@@ -864,7 +874,7 @@ impl Hub {
         let private = private.map(|(_, private)| private);
         let mut transfer = Box::new(Transfer {
             chair, term: grant.coordinator_generation, since: now, manifest, nonce, roster, joint, joint_voted: false, private, prepared: None, reports: 0, retirement: None,
-            change: None, voted: false, certified: false, attached: false, stayed: false, failed: false,
+            change: None, voted: false, certified: false, attached: false, stayed: false, failed: false, standby_asked: false, standby: None,
         });
         // For a joint change or a private transfer, the certified electorate (EDAE 8) first:
         // a member that has none of it can vote the change the roster below asks for, and
@@ -950,11 +960,15 @@ impl Hub {
     /// one of those that stay voted. Then the room is the members' own, and the first of
     /// them that leases it says so.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn transfer(&mut self, now: u64, driver: &mut dyn Chair, budget: &crate::reliable::Budget, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> Option<Handover> {
+    pub(crate) fn transfer(&mut self, now: u64, driver: &mut dyn Chair, budget: &crate::reliable::Budget, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> Option<Handover> {
         let transfer = self.transfer.as_deref_mut()?;
         if transfer.attached { return Some(Handover::Done); }
+        let coordinator = self.participant.as_deref_mut().and_then(|party| party.coordinator.as_deref_mut());
         if !transfer.failed {
             transfer.failed = now.saturating_sub(transfer.since) > HAND_OVER_MS || !Self::advance(transfer, &mut self.seats, now, driver, send);
+            if !transfer.failed {
+                if let Some(coordinator) = coordinator { Self::standby(transfer, coordinator, &mut self.seats, now, driver, budget, entropy, send); }
+            }
         }
         if transfer.failed && transfer.retirement.is_none() {
             // Not retired: the creator takes its room back and serves it, with the current
@@ -964,6 +978,11 @@ impl Hub {
             let (manifest, stood) = (transfer.manifest, Self::stood(transfer));
             // Every survivor hears it first (Ruling 780); the creator's own cancel follows.
             Self::abort(&transfer.nonce, &transfer.manifest, &mut self.seats, budget, send);
+            // Step S8a: the standby grant goes alone, its notice to its three members on the
+            // relay pass after the attempt (step S7's path); the active grant carries on.
+            if let Some(held) = transfer.standby.take() {
+                if let Some(coordinator) = self.participant.as_deref_mut().and_then(|party| party.coordinator.as_deref_mut()) { coordinator.cancel_standby(&held); }
+            }
             driver.cancel(manifest);
             self.chair = self.transfer.take().map(|transfer| transfer.chair);
             self.cancelled = Some(stood);
@@ -1016,6 +1035,53 @@ impl Hub {
             if send(&seat.member, Some(&message[..1 + n])) { queued += 1; }
         }
         queued
+    }
+
+    /// Step S8a, once the Prepare was told and before Retire: the standby relay grant for the
+    /// candidate's relayed pair (asked for once; the adapter checks the signed, live freeze),
+    /// then each of its three members told on its control, like a grant, to members that
+    /// hold the pool's current snapshot and as the allowance fits. How many were told.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn standby(transfer: &mut Transfer, coordinator: &mut consent::Coordinator, seats: &mut [Seat], now: u64, driver: &mut dyn Chair, budget: &crate::reliable::Budget, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> u32 {
+        let Some(prepared) = transfer.prepared.as_deref() else { return 0 };
+        if transfer.retirement.is_some() { return 0; }
+        let consent = coordinator.pool().consent();
+        let current = |seat: &Seat| !seat.retired && !seat.away && seat.consent == Some(consent);
+        if !transfer.standby_asked {
+            transfer.standby_asked = true;
+            let survivors = match transfer.private.as_deref() {
+                Some(private) => copy_of(&private.next),
+                None => transfer.chair.without(&transfer.chair.identity().member),
+            };
+            let predecessor = match transfer.private.as_deref() {
+                Some(private) => copy_of(&private.live),
+                None => transfer.chair.cohort().and_then(copy_of),
+            };
+            let (Some(survivors), Some(predecessor)) = (survivors, predecessor) else { return 0 };
+            let plan = PlannedHandover { predecessor: &predecessor, survivors: &survivors, candidate: prepared.candidate, manifest: transfer.manifest };
+            let Some(standby) = driver.relay_standby(&plan, prepared, now) else { return 0 };
+            let (mut seated, mut count) = ([[0; MEMBER_ID]; LINKS], 0);
+            for seat in seats.iter().filter(|seat| current(seat)) {
+                seated[count] = seat.member;
+                count += 1;
+            }
+            transfer.standby = coordinator.allocate_standby(standby, &prepared.candidate, &seated[..count], entropy);
+        }
+        let Some(held) = transfer.standby.as_deref_mut() else { return 0 };
+        let (mut message, mut told) = (None::<Box<[u8]>>, 0);
+        for (member, bit) in held.untold().into_iter().flatten() {
+            let Some(seat) = seats.iter_mut().find(|seat| seat.member == member && current(seat)) else { continue };
+            if !budget.fits(1 + RELAY_GRANT_BYTES) { break; }
+            let message = message.get_or_insert_with(|| {
+                let mut message = vec![0; 1 + RELAY_GRANT_BYTES].into_boxed_slice();
+                message[0] = CONTROL_MESSAGE;
+                message
+            });
+            let Some(n) = coordinator.seal_standby(held, &mut seat.control, &mut message[1..]) else { continue };
+            if send(&seat.member, Some(&message[..1 + n])) { held.told(bit); told += 1; } else { seat.retired = true; }
+        }
+        told
     }
 
     fn stood(transfer: &Transfer) -> &'static str {
@@ -5520,7 +5586,7 @@ mod tests {
             let survivors = cohorts[2].voters().map(|voter| voter.member).collect();
             // The members' stand-in Prepare receipt (`Checks::prepare`) is what ballots name.
             let reference = private::reference(&receipt(collection.room, transfer, PREPARED));
-            Some(Box::new(Prepared { candidate, transfer, message, installed: Box::new(Reports { transfer, survivors, seen: Vec::new() }), reference }))
+            Some(Box::new(Prepared { candidate, transfer, message, installed: Box::new(Reports { transfer, survivors, seen: Vec::new() }), reference, preparation: [0; PREPARATION_BYTES] }))
         }
 
         fn freeze_private(&mut self, _: &Voter, _: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> Option<[u8; 16]> {
@@ -5829,7 +5895,7 @@ mod tests {
         /// members in `deaf`.
         fn lead(&mut self, driver: &mut Driver, deaf: &[Id]) -> Option<Handover> {
             let (mut messages, now) = (Vec::new(), self.now);
-            let at = self.hub.transfer(now, driver, &crate::reliable::Budget::default(), &mut |to, message| {
+            let at = self.hub.transfer(now, driver, &crate::reliable::Budget::default(), &mut |_| true, &mut |to, message| {
                 message.is_some_and(|message| { messages.push((*to, message.to_vec())); true })
             });
             messages.retain(|(to, _)| !deaf.contains(to));
@@ -6196,7 +6262,7 @@ mod tests {
             chair: Elector::new(room, creator, random).unwrap(), term: 1, since: 6, manifest, nonce,
             roster: Roster::new(generation, creator, members).unwrap(), joint: None, joint_voted: false, private: None,
             prepared: None, reports: 0, retirement: (case == Abort::Retired).then(|| Box::new([0; RETIREMENT_BYTES])), change: None,
-            voted: false, certified: false, attached: false, stayed: false, failed: true,
+            voted: false, certified: false, attached: false, stayed: false, failed: true, standby_asked: false, standby: None,
         }));
         let mut driver = Driver::default();
         let mut sent = Vec::new();
@@ -6212,7 +6278,7 @@ mod tests {
             let held = budget.packet(&vec![0; 1024 * 1024]).unwrap();
             (held, seq(&mut hub.seats[0].control))
         });
-        let at = hub.transfer(7, &mut driver, &budget, &mut |to, message| {
+        let at = hub.transfer(7, &mut driver, &budget, &mut |_| true, &mut |to, message| {
             assert_eq!(*to, guest);
             sent.push(message.unwrap().to_vec());
             true
@@ -6792,7 +6858,7 @@ mod tests {
         // leaves. The other still needs both halves before the next change can succeed.
         let mut messages = Vec::new();
         let mut failures = 0;
-        let result = room.hub.transfer(room.now, &mut driver, &crate::reliable::Budget::default(), &mut |to, message| {
+        let result = room.hub.transfer(room.now, &mut driver, &crate::reliable::Budget::default(), &mut |_| true, &mut |to, message| {
             if *to == gone { failures += 1; return false; }
             assert_eq!(*to, kept);
             messages.push((*to, message.unwrap().to_vec()));

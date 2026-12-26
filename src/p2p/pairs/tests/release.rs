@@ -490,3 +490,22 @@ fn a_consent_change_drops_even_a_promoted_route() {
     assert!(!through_c(&mut room, b"on the host"));
 }
 
+/// Step S8a, the adapter giving no standby permission (the host-test driver has no signed
+/// freeze; the core's `plan_relay_standby` fixtures are its own): a hand-over of the relayed
+/// room grants no standby, its cancel releases nothing, and B-D keeps its active route
+/// through C. Members are deaf to the attempt, so nobody reports and the attempt is cancelled.
+#[test]
+fn a_hand_over_without_standby_permission_grants_none_and_its_cancel_keeps_the_route() {
+    let mut room = relayed();
+    let mut driver = Driver::default();
+    let deaf = [B, C, D].map(|at| room.members[at].id);
+    assert!(room.hand_over(&mut driver));
+    assert_eq!(room.lead(&mut driver, &deaf), Some(Handover::Running));
+    assert_eq!(room.lead(&mut driver, &deaf), Some(Handover::Running));
+    assert!(room.hub.transfer.as_deref().is_some_and(|transfer| transfer.prepared.is_some() && transfer.standby_asked && transfer.standby.is_none()));
+    room.now += HAND_OVER_MS + 1;
+    assert_eq!(room.lead(&mut driver, &deaf), Some(Handover::Cancelled));
+    assert_eq!((room.coordinator().routes().released, granted(&room)), (0, 1));
+    assert!(room.coordinator().pool().standby_serial(0).is_none());
+    assert!(through_c(&mut room, b"after the attempt"));
+}

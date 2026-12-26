@@ -17,6 +17,7 @@ pub(crate) mod allocate;
 pub(crate) mod consent;
 pub(crate) mod endpoint;
 pub(crate) mod forward;
+pub(crate) mod standby;
 
 use std::net::SocketAddrV4;
 

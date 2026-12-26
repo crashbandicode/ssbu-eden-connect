@@ -244,7 +244,7 @@ pub(crate) struct Routes {
     /// The core's receipt of each applied release, with how many of the grant's members are
     /// still to be told (EDMI 16 notice): the other two after a member's release, all three
     /// after the coordinator's own.
-    notices: [Option<(ReleaseReceipt, u8)>; 3],
+    pub(super) notices: [Option<(ReleaseReceipt, u8)>; 3],
     /// Releases that found every notice place taken: its two members were not told.
     pub(crate) untold: u32,
 }
