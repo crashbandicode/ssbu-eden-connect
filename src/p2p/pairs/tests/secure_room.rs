@@ -452,6 +452,10 @@ fn the_relayed_pairs_shadow_leg_completes_through_c_with_nothing_via_the_host() 
     let forwarded = room.forwarded;
     let (to_d, to_b) = (room.packet(B, D, b"in flight to D"), room.packet(D, B, b"in flight to B"));
     assert!(room.send(B, &to_d) && room.send(D, &to_b));
+    // Delivered through C, then the acknowledgements come back, before any time passes.
+    pump(&mut room);
+    room.pass();
+    pump(&mut room);
     for _ in 0..16 {
         interval(&mut room);
         if ready_and_drained(&room, B, D) && ready_and_drained(&room, D, B) { break; }

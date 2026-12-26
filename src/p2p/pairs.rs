@@ -2115,7 +2115,7 @@ impl Witness for Adapter {
     }
 
     #[inline(never)]
-    fn shadow_via(&self, state: &MigrationState, plan: &Plan, member: Id, side: MemberSide, mut via: StandbyEnds<'_>) -> Option<Box<dyn Leg>> {
+    fn shadow_via(&self, state: &MigrationState, plan: &Plan, member: Id, side: MemberSide, via: StandbyEnds<'_>) -> Option<Box<dyn Leg>> {
         // The core checks the path itself: proved, unexpired, the next term of this pair,
         // this transfer, the member's live snapshot allowing the relay, the leg to the relay live.
         let route = via.pair.standby_relay_route(via.path, (via.roster, via.consent), via.leg.relay_leg()?, via.now)?;
@@ -2148,6 +2148,10 @@ pub(crate) struct StandbyEnds<'a> {
     consent: Consent,
     now: u64,
 }
+
+/// What a relay envelope may hand on, besides the pair: the mail for authority messages,
+/// and this guest's hand-over and its declined note for a stage frame (step S8a).
+type Inbound<'a> = (&'a mut VecDeque<(Id, Box<[u8]>)>, &'a mut Option<Box<Succession>>, &'a mut Option<&'static str>);
 
 /// A member's stage for `plan` (stage 3b): the candidate makes a leg to each member that
 /// follows, a follower its one leg to the candidate, each on the proved route of their pair;
@@ -3613,7 +3617,7 @@ impl Pairs {
     /// route of this guest are the forwarder's (step S5).
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn relay_in(party: &mut Participant, roster: Option<&Roster>, links: &mut [Link], (from, datagram): (SocketAddrV4, &[u8]), (frame, packet): (&mut [u8], &mut [u8]), (mail, succession, declined): (&mut VecDeque<(Id, Box<[u8]>)>, &mut Option<Box<Succession>>, &mut Option<&'static str>), (own, now): (Option<Ipv4Addr>, u64), send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<usize> {
+    fn relay_in(party: &mut Participant, roster: Option<&Roster>, links: &mut [Link], (from, datagram): (SocketAddrV4, &[u8]), (frame, packet): (&mut [u8], &mut [u8]), (mail, succession, declined): Inbound<'_>, (own, now): (Option<Ipv4Addr>, u64), send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<usize> {
         let slot = party.addressed(datagram)?;
         let consent = party.consent();
         let carrier = party.carrier(slot)?;
