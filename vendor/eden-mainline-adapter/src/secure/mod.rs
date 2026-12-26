@@ -26,6 +26,7 @@ mod seats;
 mod code;
 mod keys;
 mod wire;
+pub mod wire_view;
 pub(crate) mod routing;
 
 pub use admission::Availability;

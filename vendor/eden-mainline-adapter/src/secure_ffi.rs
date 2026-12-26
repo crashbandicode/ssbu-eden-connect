@@ -7,6 +7,7 @@ pub(crate) use multi_authority::{check_collection_graph, check_direct_leave_qual
 mod multi_pair;
 mod multi_relay;
 mod private_transfer;
+mod wire_view;
 
 use std::{
     ffi::c_void,

@@ -52,7 +52,7 @@ pub enum FrameClass {
 }
 
 impl FrameClass {
-    fn decode(value: u8) -> Option<Self> {
+    pub(super) fn decode(value: u8) -> Option<Self> {
         match value {
             1 => Some(Self::Proof),
             2 => Some(Self::Control),

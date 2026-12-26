@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 pub const PROBE_LEN: usize = 120;
 const HEADER_LEN: usize = 88;
-const PROBE_MAGIC: &[u8; 5] = b"EDMP\x01";
+pub(super) const PROBE_MAGIC: &[u8; 5] = b"EDMP\x01";
 pub(super) const RECOVERY_MAGIC: &[u8; 5] = b"EDMP\x02";
 type Member = [u8; 16];
 type Nonce = [u8; 16];

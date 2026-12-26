@@ -21,19 +21,20 @@ use super::relay::feedback::{MIN_INTERVAL_MS, ReleaseWindow, RouteReport, RELAY_
 
 const HEADER_BYTES: usize = 16;
 const TAG_BYTES: usize = 16;
+pub(super) const CONTROL_MAGIC: &[u8; 5] = b"EDMI\x01";
 const INTRO_BYTES: usize = 140;
-const INTRO_KIND: u8 = 1;
-const ROSTER_KIND: u8 = 2;
-const MIGRATION_KIND: u8 = 3;
-const ADDRESSES_KIND: u8 = 4;
+pub(super) const INTRO_KIND: u8 = 1;
+pub(super) const ROSTER_KIND: u8 = 2;
+pub(super) const MIGRATION_KIND: u8 = 3;
+pub(super) const ADDRESSES_KIND: u8 = 4;
 const ADDRESSES_BYTES: usize = 8 + 8 * 4;
 pub const ROSTER_ADDRESSES_FRAME_LEN: usize = ADDRESSES_BYTES + CONTROL_OVERHEAD;
-const VOTER_KEY_KIND: u8 = 5;
-const VOTER_ROSTER_KIND: u8 = 6;
-const AUTHORITY_KIND: u8 = 7;
-const SHADOW_READY_KIND: u8 = 8;
-const PLANNED_VOTER_ROSTER_KIND: u8 = 10;
-const CERTIFICATION_KIND: u8 = 11;
+pub(super) const VOTER_KEY_KIND: u8 = 5;
+pub(super) const VOTER_ROSTER_KIND: u8 = 6;
+pub(super) const AUTHORITY_KIND: u8 = 7;
+pub(super) const SHADOW_READY_KIND: u8 = 8;
+pub(super) const PLANNED_VOTER_ROSTER_KIND: u8 = 10;
+pub(super) const CERTIFICATION_KIND: u8 = 11;
 const ATTEMPT_BYTES: usize = 32;
 const VOTER_ROSTER_BYTES: usize = 8 + 8 * 32;
 pub const VOTER_KEY_FRAME_LEN: usize = 32 + CONTROL_OVERHEAD;
@@ -166,9 +167,9 @@ pub const RELAY_CONSENT_BYTES: usize = 25 + CONTROL_OVERHEAD;
 pub const RELAY_GRANT_BYTES: usize = super::relay::GRANT_PAYLOAD + CONTROL_OVERHEAD;
 // Relay frames share the member-control sequence with recertification
 // but must be opened by their own typed handlers.
-const RELAY_INTENT_KIND: u8 = 12;
-const RELAY_CONSENT_KIND: u8 = 13;
-const RELAY_ROUTE_KIND: u8 = 14;
+pub(super) const RELAY_INTENT_KIND: u8 = 12;
+pub(super) const RELAY_CONSENT_KIND: u8 = 13;
+pub(super) const RELAY_ROUTE_KIND: u8 = 14;
 
 pub(super) struct RelayControlScope {
     pub room: [u8; 16],
@@ -1215,7 +1216,7 @@ impl MemberControl {
         }
         let sequence = self.tx.checked_add(1)?;
         let (header, tail) = output.split_at_mut(HEADER_BYTES);
-        header[..5].copy_from_slice(b"EDMI\x01");
+        header[..5].copy_from_slice(CONTROL_MAGIC);
         header[5] = kind;
         header[6] = self.side.direction();
         header[7] = 0;
@@ -1235,7 +1236,7 @@ impl MemberControl {
             return None;
         }
         let (header, tail) = frame.split_at(HEADER_BYTES);
-        if &header[..5] != b"EDMI\x01"
+        if &header[..5] != CONTROL_MAGIC
             || header[5] != kind
             || header[6] != (self.side.direction() ^ 1)
             || header[7] != 0

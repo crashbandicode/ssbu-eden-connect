@@ -9,7 +9,7 @@ use super::Entropy;
 
 const STEP_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 16_000];
 const WORKER_SPACING_MS: u64 = 200;
-const STEADY_WINDOW_MS: u64 = 60_000;
+pub(super) const STEADY_WINDOW_MS: u64 = 60_000;
 const STEADY_SENDS: usize = 6;
 const ROUND_SENDS: u8 = 3;
 // At most three local openings overlap at 1/3/7/15/31 s. Keep one slot

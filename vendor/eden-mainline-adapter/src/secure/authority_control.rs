@@ -41,16 +41,21 @@ pub struct Message<'a> {
     body: &'a [u8],
 }
 
+/// Framing only. The scoped decoder must still validate the body and sender.
+pub(super) fn header_kind(wire: &[u8]) -> Option<u8> {
+    if !(HEADER_BYTES..=PAYLOAD_MAX).contains(&wire.len())
+        || &wire[..4] != MAGIC
+        || wire[4] != version(wire[5])
+        || wire[6..8] != [0; 2]
+    {
+        return None;
+    }
+    Some(wire[5])
+}
+
 impl<'a> Message<'a> {
     pub fn decode(wire: &'a [u8]) -> Option<Self> {
-        if !(HEADER_BYTES..=PAYLOAD_MAX).contains(&wire.len())
-            || &wire[..4] != MAGIC
-            || wire[4] != version(wire[5])
-            || wire[6..8] != [0; 2]
-        {
-            return None;
-        }
-        let kind = wire[5];
+        let kind = header_kind(wire)?;
         let body = &wire[HEADER_BYTES..];
         valid_body(kind, body).then_some(Self { kind, body })
     }
