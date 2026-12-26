@@ -30,6 +30,7 @@ use eden_mainline_adapter::secure::{
     pairs::{Flight, PairIdentity, Transport, PROBE_LEN},
     recovery::{is_direct_recovery, RecoverySends},
     relay::FrameClass,
+    wire_view::{self, FrameView, MemberKind, PairKind},
 };
 use std::{
     collections::VecDeque,
@@ -76,9 +77,11 @@ const ACK_WAIT_MS: u64 = 250;
 /// per timeout of at most DIRECT_WINDOW frames, one hedge per return to direct, and the
 /// return itself stays with the adapter's recovery schedule.
 const ACK_STRIKES: u8 = 2;
-/// The adapter's direct window (pair_delivery DIRECT_WINDOW): `send_blocked` never lets a
-/// link have more frames out straight and unacknowledged.
-const DIRECT_WINDOW: usize = 8;
+/// The adapter's direct window (`secure::wire_view::DIRECT_WINDOW`): `send_blocked` never
+/// lets a link have more frames out straight and unacknowledged.
+const DIRECT_WINDOW: usize = wire_view::DIRECT_WINDOW;
+// Refactor R2: the core's values equal the literals they replaced.
+const _: () = assert!(DIRECT_WINDOW == 8 && HAND_OVER_MS == 20_000);
 /// The pair datagrams one worker pass keeps for the links: the socket's read budget.
 const HELD: usize = 32;
 /// The largest control frame: a roster.
@@ -89,11 +92,17 @@ pub(crate) const PAIR_FRAME: usize = PAIR_OVERHEAD + PAIR_PAYLOAD_MAX;
 const PACKET: u8 = 5;
 /// How long a hand-over may take, from the cohort's first message to the note of the
 /// member that took the room. A member's vote for the creator's lease holds five seconds,
-/// and it votes the creator out only after that.
+/// and it votes the creator out only after that. The core's planned-transfer window
+/// (`secure::wire_view::PLANNED_TRANSFER_MS`): a member accepts a planned transfer only that
+/// long. SSC's succession and joint-vote windows use the same figure (unchanged).
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const HAND_OVER_MS: u64 = 20_000;
+pub(crate) const HAND_OVER_MS: u64 = wire_view::PLANNED_TRANSFER_MS;
 /// The largest sealed authority message.
 const AUTHORITY_FRAME: usize = MESSAGE_MAX + CONTROL_OVERHEAD;
+/// The member-control headers of an authority message (EDMI 7) and of a certification
+/// frame (EDMI 11). Routing hints only; the member control opens the frame.
+const AUTHORITY_HEADER: &[u8; 6] = &participant::member_header(MemberKind::Authority);
+const CERTIFICATION: &[u8; 6] = &participant::member_header(MemberKind::Certification);
 /// The room's last state, sealed for one member.
 #[cfg_attr(not(test), allow(dead_code))]
 const STATE_FRAME: usize = SNAPSHOT_BYTES + CONTROL_OVERHEAD;
@@ -1846,9 +1855,9 @@ struct Link {
     trace: AckTrace,
 }
 
-/// The sequence of a sealed pair frame (the bytes after the pair ID).
+/// The sequence of a pair frame this end sealed, from the core's clear-header view.
 fn sequence_of(frame: &[u8]) -> u64 {
-    frame.get(24..32).and_then(|bytes| bytes.try_into().ok()).map_or(0, u64::from_be_bytes)
+    match wire_view::classify(frame) { Some(FrameView::Pair(view)) => view.sequence, _ => 0 }
 }
 
 impl Link {
@@ -2888,7 +2897,7 @@ impl Pairs {
             // the admitted links and all gameplay. Only EDMI 7 carries our attempt replies.
             (self.state, self.snapshot) = (None, false);
             self.mail.clear();
-            self.outbox.retain(|frame| !frame.starts_with(b"EDMI\x01\x07"));
+            self.outbox.retain(|frame| !frame.starts_with(AUTHORITY_HEADER));
             if let Some(party) = self.participant.as_deref_mut() {
                 party.clear_standby();
                 self.watch();
@@ -3466,7 +3475,7 @@ impl Pairs {
     /// retains the sealed frame and everything after it, in sequence order.
     fn flush_control(&mut self, mut certification: bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
         while let Some(frame) = self.outbox.front() {
-            if frame.starts_with(b"EDMI\x01\x0b") && !std::mem::take(&mut certification) { break; }
+            if frame.starts_with(CERTIFICATION) && !std::mem::take(&mut certification) { break; }
             if !send(Path::Host, frame) { break; }
             self.outbox.pop_front();
         }
@@ -3483,9 +3492,9 @@ impl Pairs {
             // EDMT v2 Offer (two u64s). These public fields only select what to
             // retain for this link. Proof and acceptance both stay in the adapter. A link
             // that recovers keeps one too: the member may prove the route first again.
-            if !link.direct && sealed.starts_with(b"EDMT\x02\x02")
-                && sealed.get(8..24) == Some(&link.session.identity().pair[..])
-                && sealed.len() == PAIR_OVERHEAD + 16
+            if !link.direct && sealed.len() == PAIR_OVERHEAD + 16
+                && matches!(wire_view::classify(sealed), Some(FrameView::Pair(view))
+                    if view.kind == PairKind::Offer && *view.pair == link.session.identity().pair)
             {
                 link.early_offer = sealed.try_into().ok();
             }

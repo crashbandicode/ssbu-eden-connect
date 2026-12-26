@@ -8,8 +8,8 @@ use std::fmt::Write as _;
 /// A counts line is written at most this often per link while its counts move.
 pub(super) const ACK_TRACE_MS: u64 = 5_000;
 
-/// The plain-header kind of a pair data frame (core `pair_session.rs` DATA).
-const DATA: u8 = 1;
+/// The plain-header kind of a pair data frame (`secure::wire_view::PairKind::Data`).
+const DATA: u8 = eden_mainline_adapter::secure::wire_view::PairKind::Data as u8;
 
 /// What one link counted since it was made. Printed in this field order.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

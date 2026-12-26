@@ -55,12 +55,13 @@ use std::time::Instant;
 use eden_mainline_adapter::secure::{
     authority_control::{Message, HEADER_BYTES as MESSAGE_HEADER, REACHABILITY_COLLECTION, REACHABILITY_REPORT},
     member_control::{MemberControl, Roster, CONTROL_OVERHEAD, RELAY_GRANT_BYTES},
-    pair_session::{PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
+    pair_session::PAIR_OVERHEAD,
     reachability::{Collection, DirectEvidence, Reports, CONTEXT_BYTES, REPORT_BYTES},
     relay::{Consent, ReleaseReceipt, RouteOption, RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES},
+    wire_view::{self, FrameView, MemberKind, PairKind},
 };
 
-use super::RELEASE;
+use super::{member_header, RELEASE};
 
 use super::{consent, Id};
 
@@ -71,25 +72,24 @@ pub(crate) fn discard_report(outbox: &mut std::collections::VecDeque<Box<[u8]>>)
 }
 
 /// The member-control header of a route report. The core opens the frame; this only routes.
-const REPORT: &[u8; 6] = b"EDMI\x01\x0f";
+const REPORT: &[u8; 6] = &member_header(MemberKind::RouteReport);
 
 /// The most members a roster holds (the core's report has one RTT per roster index).
 const MEMBERS: usize = 8;
 
-/// The core's steady recovery window (vendor `secure/recovery.rs` STEADY_WINDOW_MS, private
-/// there): the same figure, not a new one. It paces re-collection for a stranded pair whose
-/// traffic resumed (Ruling 828 item 6).
-pub(crate) const STEADY_WINDOW_MS: u64 = 60_000;
+/// The core's steady recovery window (`secure::wire_view::STEADY_WINDOW_MS`): the same
+/// figure, not a new one. It paces re-collection for a stranded pair whose traffic resumed
+/// (Ruling 828 item 6).
+pub(crate) const STEADY_WINDOW_MS: u64 = wire_view::STEADY_WINDOW_MS;
 
-/// The plain header of a current pair frame and the pair kinds the hub can see in it
-/// (core `pair_session.rs`: `CURRENT`, `DATA`, `ACCEPT`, `FALLBACK`). Wire values, read only.
-const PAIR: &[u8; 5] = b"EDMT\x02";
-const PAIR_DATA: u8 = 1;
-const PAIR_ACCEPT: u8 = 3;
-pub(crate) const PAIR_FALLBACK: u8 = 4;
+/// The pair kinds the hub can see in a current pair frame's clear header
+/// (`secure::wire_view::PairKind`). Wire values, read only.
+const PAIR_DATA: u8 = PairKind::Data as u8;
+const PAIR_ACCEPT: u8 = PairKind::Accept as u8;
+pub(crate) const PAIR_FALLBACK: u8 = PairKind::Fallback as u8;
 
 /// The member-control header of an authority message (EDMI 7). The core opens it.
-const AUTHORITY: &[u8; 6] = b"EDMI\x01\x07";
+const AUTHORITY: &[u8; 6] = &member_header(MemberKind::Authority);
 
 /// A sealed collection (EDAE 9) and a sealed report (EDAE 10) on a member control: exact
 /// lengths from the core's own sizes.
@@ -135,19 +135,17 @@ impl ObservedPair {
 
     pub(crate) fn observe(&mut self, from: &Id, frame: &[u8]) -> Option<u8> {
         let side = usize::from(*from == self.members.1);
-        if !(PAIR_OVERHEAD + 1..=PAIR_OVERHEAD + PAIR_PAYLOAD_MAX).contains(&frame.len())
-            || !frame.starts_with(PAIR) || usize::from(frame[6]) != side
-            || frame[8..24] != self.pair || frame[32..40] != self.term.to_be_bytes()
-        { return None; }
-        let last = match frame[5] {
-            PAIR_DATA if frame[7] <= 1 => &mut self.data[side],
-            2 | PAIR_ACCEPT | PAIR_FALLBACK if frame[7] == 0 && frame.len() == PAIR_OVERHEAD + 16 => &mut self.controls[side],
+        // The core's clear-header view: prefix, length bounds, kind, pair, sequence, term.
+        let Some(FrameView::Pair(view)) = wire_view::classify(frame) else { return None };
+        if usize::from(frame[6]) != side || *view.pair != self.pair || view.term != self.term { return None; }
+        let last = match view.kind {
+            PairKind::Data if frame[7] <= 1 => &mut self.data[side],
+            PairKind::Offer | PairKind::Accept | PairKind::Fallback if frame[7] == 0 && frame.len() == PAIR_OVERHEAD + 16 => &mut self.controls[side],
             _ => return None,
         };
-        let sequence = u64::from_be_bytes(frame[24..32].try_into().ok()?);
-        if sequence <= *last { return None; }
-        *last = sequence;
-        Some(frame[5])
+        if view.sequence <= *last { return None; }
+        *last = view.sequence;
+        Some(view.kind as u8)
     }
 }
 

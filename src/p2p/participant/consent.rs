@@ -18,14 +18,16 @@
 use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster, CONTROL_OVERHEAD, RELAY_CONSENT_BYTES, RELAY_INTENT_BYTES},
     relay::{AllocationPool, Consent},
+    wire_view::MemberKind,
 };
 
 use crate::p2p::pairs::Path;
+use super::member_header;
 
 /// The member-control header of a relay intent and of a consent snapshot: magic, version,
 /// kind. The core opens the frame; this only routes it to the right opener.
-const INTENT: &[u8; 6] = b"EDMI\x01\x0c";
-const SNAPSHOT: &[u8; 6] = b"EDMI\x01\x0d";
+const INTENT: &[u8; 6] = &member_header(MemberKind::RelayIntent);
+const SNAPSHOT: &[u8; 6] = &member_header(MemberKind::RelayConsent);
 
 /// A member's side of the exchange. On the heap inside its `Participant`.
 #[derive(Default)]

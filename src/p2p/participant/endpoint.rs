@@ -13,14 +13,17 @@ use std::net::SocketAddrV4;
 
 use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster},
-    pair_session::{PairSession, PAIR_OVERHEAD},
+    pair_session::PairSession,
     relay::{Consent, EndpointPath, FrameClass, ReleaseKey, Standby, MAX_FRAME, RELAY_RELEASE_BYTES},
+    wire_view,
 };
 
 use super::{carriable, Carrier, Id, Nonce};
 
-/// A pair's sealed delivery acknowledgement: the pair header and tag around one u64.
-pub(crate) const ACK_FRAME: usize = PAIR_OVERHEAD + 8;
+/// A pair's sealed delivery acknowledgement: the pair header and tag around one u64. The
+/// core names this length for its drain frames (`wire_view::DRAIN_FRAME_BYTES` =
+/// `PAIR_OVERHEAD` + the core's acknowledgement body).
+pub(crate) const ACK_FRAME: usize = wire_view::DRAIN_FRAME_BYTES;
 
 /// One relay route's two links on this member: the relayed pair's session, and the
 /// session of this member's direct link to the relay (the leg).

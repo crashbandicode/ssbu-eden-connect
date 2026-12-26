@@ -25,6 +25,7 @@ use eden_mainline_adapter::secure::{
     member_control::MemberControl,
     pair_session::PairSession,
     relay::{self, Consent, FrameClass, Standby},
+    wire_view::MemberKind,
 };
 
 pub(crate) use forward::{Forward, Legs};
@@ -122,10 +123,19 @@ impl Default for Participant {
     }
 }
 
+/// The clear member-control header (EDMI v1) of a frame of `kind`. The kind byte is the
+/// core's (`secure::wire_view::MemberKind`); the five-byte magic is private in the core and
+/// spelled here. A routing hint only: the core opens the frame before anything is trusted.
+pub(crate) const fn member_header(kind: MemberKind) -> [u8; 6] {
+    let mut header = *b"EDMI\x01\0";
+    header[5] = kind as u8;
+    header
+}
+
 /// The member-control header of a release (EDMI 16, step S7): an endpoint's to the
 /// coordinator, and the coordinator's notice to the grant's other two members. The core
 /// opens it; this only routes.
-pub(crate) const RELEASE: &[u8; 6] = b"EDMI\x01\x10";
+pub(crate) const RELEASE: &[u8; 6] = &member_header(MemberKind::RelayRelease);
 
 impl Participant {
     pub(crate) fn new() -> Box<Self> { Box::default() }
@@ -374,6 +384,34 @@ pub(crate) fn envelope_with(nonce: Nonce, inner: usize) -> Vec<u8> {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    /// Refactor R2: every value SSC now takes from the core's wire view equals the literal
+    /// it replaced. No wire byte, length or timer changed.
+    #[test]
+    fn the_core_wire_view_values_equal_the_literals_they_replaced() {
+        use crate::p2p::pairs::HAND_OVER_MS;
+        assert_eq!(RELEASE, b"EDMI\x01\x10");
+        assert_eq!(member_header(MemberKind::RelayIntent), *b"EDMI\x01\x0c");
+        assert_eq!(member_header(MemberKind::RelayConsent), *b"EDMI\x01\x0d");
+        assert_eq!(member_header(MemberKind::RouteReport), *b"EDMI\x01\x0f");
+        assert_eq!(member_header(MemberKind::Authority), *b"EDMI\x01\x07");
+        assert_eq!(member_header(MemberKind::Certification), *b"EDMI\x01\x0b");
+        assert_eq!(allocate::STEADY_WINDOW_MS, 60_000);
+        assert_eq!(allocate::PAIR_FALLBACK, 4);
+        assert_eq!(HAND_OVER_MS, 20_000);
+        assert_eq!(endpoint::ACK_FRAME, eden_mainline_adapter::secure::pair_session::PAIR_OVERHEAD + 8);
+        // The pre-R2 reads: kind at byte 5, pair at 8..24, sequence at 24..32, term at 32..40.
+        for kind in 1..=4u8 {
+            let mut frame = [0u8; 72];
+            frame[..6].copy_from_slice(&[b'E', b'D', b'M', b'T', 2, kind]);
+            frame[8..24].fill(0x2a);
+            frame[24..32].copy_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
+            frame[32..40].copy_from_slice(&9u64.to_be_bytes());
+            let view = eden_mainline_adapter::secure::wire_view::classify(&frame);
+            assert!(matches!(view, Some(eden_mainline_adapter::secure::wire_view::FrameView::Pair(p))
+                if p.kind as u8 == kind && *p.pair == [0x2a; 16] && p.sequence == 0x0102_0304_0506_0708 && p.term == 9), "{kind}");
+        }
+    }
 
     fn peer() -> SocketAddrV4 { SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 7), 40_000) }
 

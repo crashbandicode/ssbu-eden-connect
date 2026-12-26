@@ -14,9 +14,10 @@
 use eden_mainline_adapter::secure::{
     migration::MigrationState,
     pair_handover::RetainedPairs,
-    pair_session::{HandoverFrame, PairSession, PAIR_OVERHEAD},
+    pair_session::{HandoverFrame, PairSession},
     planned_handover::{PlannedHandover, Retirement, RETIREMENT_BYTES},
     shadow_control::{ShadowControl, ShadowPhase, SHADOW_FRAME_BYTES},
+    wire_view,
 };
 
 use super::{Id, Link};
@@ -25,10 +26,14 @@ use super::{Id, Link};
 pub(crate) const LEG_READY: u8 = 1;
 pub(crate) const LEG_INSTALLED: u8 = 2;
 pub(crate) const DRAIN: u8 = 3;
-/// A pair's sealed drain offer or acknowledgement: EDMT v2 header, 8-byte boundary, tag.
-pub(crate) const DRAIN_FRAME: usize = PAIR_OVERHEAD + 8;
-/// The largest frame `Stage` hands its carrier.
-pub(crate) const CARRIED: usize = 1 + if SHADOW_FRAME_BYTES > DRAIN_FRAME { SHADOW_FRAME_BYTES } else { DRAIN_FRAME };
+/// A pair's sealed drain offer or acknowledgement: EDMT v2 header, 8-byte boundary, tag
+/// (`secure::wire_view::DRAIN_FRAME_BYTES`).
+pub(crate) const DRAIN_FRAME: usize = wire_view::DRAIN_FRAME_BYTES;
+/// The largest frame `Stage` hands its carrier: the kind byte, then a drain or a shadow
+/// frame (`secure::wire_view::CARRIED_FRAME_BYTES`).
+pub(crate) const CARRIED: usize = wire_view::CARRIED_FRAME_BYTES;
+// Refactor R2: equal to the replaced `PAIR_OVERHEAD + 8` and `1 + max(shadow, drain)`.
+const _: () = assert!(DRAIN_FRAME == wire_view::PAIR_OVERHEAD + 8 && CARRIED == 1 + SHADOW_FRAME_BYTES && SHADOW_FRAME_BYTES > DRAIN_FRAME);
 
 /// Where a frame of the hand-over goes. `Leg(member)`: on this member's replacement leg
 /// to `member` (a follower's leg to the candidate, or the candidate's leg to a follower).
