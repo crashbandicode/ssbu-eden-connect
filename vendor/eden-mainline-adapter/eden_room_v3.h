@@ -644,6 +644,12 @@ typedef struct eden_room_m3b_relay_release_receipt eden_room_m3b_relay_release_r
 typedef struct {
     uint64_t report_throttled, release_unapplied, release_throttled;
 } eden_room_m3b_relay_feedback_counts;
+/* Direct proof turnaround for the live pair, or zero if absent (including NULL).
+   Read in the report pass. Includes peer processing and proof dispatch.
+   Frozen at proof time, even over a long match. Data and ACKs do not
+   refresh it. Fallback clears it. A new proof can replace it after both
+   recovery cutovers. Ambiguous samples are zero, same-tick samples one. */
+uint16_t eden_room_m3b_relay_leg_rtt_ms(const eden_room_m2_pair*);
 /* RTTs are in authenticated roster order. Own and unused entries are zero.
    Use zero spare immediately on local withdrawal, even before the new consent
    snapshot arrives. Keep sealed frames in control order across backpressure. */

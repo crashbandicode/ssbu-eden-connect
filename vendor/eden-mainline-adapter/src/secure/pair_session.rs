@@ -97,6 +97,7 @@ pub struct PairSession {
     control_sent: u64,
     control_seen: u64,
     direct_ended: bool,
+    direct_rtt_ms: u16,
     last_direct_evidence_ms: Option<u64>,
     recovery: Option<Box<DirectRecovery>>,
     last_direct_endpoint: Option<SocketAddrV4>,
@@ -174,6 +175,7 @@ impl PairSession {
             control_sent: 0,
             control_seen: 0,
             direct_ended: false,
+            direct_rtt_ms: 0,
             last_direct_evidence_ms: None,
             recovery: None,
             last_direct_endpoint: None,
@@ -195,6 +197,15 @@ impl PairSession {
 
     pub(super) fn relay_leg_live(&self) -> bool {
         !self.direct_ended && self.peer.strong_count() != 0 && self.transport.both_direct()
+    }
+
+    /// Last unambiguous direct proof turnaround for the current live leg.
+    /// Includes peer control processing and dispatch. Zero means absent.
+    /// Fixed for the leg, however long the match. Gameplay and ACKs do
+    /// not refresh it. Fallback clears it until recovery proves a new
+    /// leg and both cutovers finish. Same-tick samples round up to one.
+    pub fn relay_leg_rtt_ms(&self) -> u16 {
+        if self.relay_leg_live() { self.direct_rtt_ms } else { 0 }
     }
 
     /// The witness borrows the current direct leg. Relay forwarding cannot
@@ -266,6 +277,7 @@ impl PairSession {
         {
             self.last_direct_evidence_ms = Some(now_ms);
             self.last_direct_endpoint = self.transport.endpoint();
+            self.direct_rtt_ms = self.proof.measured_rtt_ms(now_ms);
         }
         result
     }
@@ -816,6 +828,8 @@ impl PairSession {
             self.direct_ended = false;
             self.last_direct_endpoint = self.transport.endpoint();
             if let Some(recovery) = self.recovery.as_mut() {
+                self.direct_rtt_ms = self.last_direct_endpoint
+                    .map_or(0, |peer| recovery.measured_rtt_ms(peer));
                 recovery.finish();
             }
         }
@@ -828,6 +842,7 @@ impl PairSession {
             recovery.fell_back();
         }
         self.direct_ended = true;
+        self.direct_rtt_ms = 0;
         self.last_direct_evidence_ms = None;
         self.successor_route = None;
         self.transport.route_failed();
@@ -1042,6 +1057,69 @@ mod tests {
         )
     }
 
+
+    #[test]
+    fn report_turnaround_comes_from_an_unambiguous_proof_for_the_live_tuple() {
+        let address_a = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7);
+        let address_b = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8);
+        let wrong = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9);
+        for duplicate in [false, true] {
+            let (mut a, mut b, _live) = pair();
+            let probe = a.probe(1).unwrap();
+            let mut answer = b.receive_probe(address_a, &probe, 3).unwrap().reply.unwrap();
+            if duplicate {
+                answer = b.receive_probe(address_a, &probe, 4).unwrap().reply.unwrap();
+            }
+            let confirm = a.receive_probe(address_b, &answer, 8).unwrap().reply.unwrap();
+            assert!(b.receive_probe(wrong, &confirm, 9).is_none());
+            let confirmed = b.receive_probe(address_a, &confirm, 21).unwrap().reply.unwrap();
+            assert!(a.receive_probe(wrong, &confirmed, 22).is_none());
+            assert!(a.receive_probe(address_b, &confirmed, 34).unwrap().established.is_some());
+            assert_eq!(a.relay_leg_rtt_ms(), 0);
+            assert_eq!(b.relay_leg_rtt_ms(), 0);
+
+            let mut wire = [0; 96];
+            let mut plain = [0; 64];
+            install_direct_for_rtt(&mut a, &mut b, &mut wire, &mut plain);
+            assert_eq!(a.relay_leg_rtt_ms(), 0);
+            install_direct_for_rtt(&mut b, &mut a, &mut wire, &mut plain);
+            assert_eq!(a.relay_leg_rtt_ms(), 26);
+            assert_eq!(b.relay_leg_rtt_ms(), if duplicate { 0 } else { 18 });
+
+            let n = a.fallback(&mut wire).unwrap();
+            assert_eq!(b.open(Transport::Hub, &wire[..n], &mut plain), Some(PairPacket::Fallback));
+            assert_eq!(a.relay_leg_rtt_ms(), 0);
+            assert_eq!(b.relay_leg_rtt_ms(), 0);
+        }
+    }
+
+    #[test]
+    fn duplicate_echo_across_candidates_cannot_time_either_dispatch() {
+        let (mut a, mut b, _live) = pair();
+        let first = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7);
+        let second = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8);
+        let probe = a.probe(1).unwrap();
+        let answer = b.receive_probe(first, &probe, 2).unwrap().reply.unwrap();
+        assert_eq!(b.receive_probe(second, &probe, 3).unwrap().reply, Some(answer));
+        let confirm = a.receive_probe(first, &answer, 4).unwrap().reply.unwrap();
+        assert_eq!(a.receive_probe(second, &answer, 5).unwrap().reply, Some(confirm));
+        let done = b.receive_probe(first, &confirm, 6).unwrap().reply.unwrap();
+        assert!(a.receive_probe(first, &done, 7).unwrap().established.is_some());
+        let mut wire = [0; 96];
+        let mut plain = [0; 64];
+        install_direct_for_rtt(&mut a, &mut b, &mut wire, &mut plain);
+        install_direct_for_rtt(&mut b, &mut a, &mut wire, &mut plain);
+        assert!(a.relay_leg_live() && b.relay_leg_live());
+        assert_eq!((a.relay_leg_rtt_ms(), b.relay_leg_rtt_ms()), (0, 0));
+    }
+
+    fn install_direct_for_rtt(local: &mut PairSession, other: &mut PairSession, wire: &mut [u8], plain: &mut [u8]) {
+        let n = local.offer_direct(wire).unwrap();
+        let PairPacket::AcceptedOffer(offer) = other.open(Transport::Hub, &wire[..n], plain).unwrap()
+        else { panic!("proved route rejected"); };
+        let n = other.acknowledge_direct(offer, wire).unwrap();
+        assert_eq!(local.open(Transport::Hub, &wire[..n], plain), Some(PairPacket::DirectActive));
+    }
 
     #[test]
     fn signed_handover_keeps_delivery_and_room_owned_liveness() {
@@ -1666,6 +1744,10 @@ mod tests {
         assert!(!a.direct_ended && !b.direct_ended);
         assert_eq!(a.last_direct_endpoint, Some(address_b));
         assert_eq!(b.last_direct_endpoint, Some(address_a));
+        // A's Confirm was credited at 6200 and returned at 6201.
+        // B's Answer was credited at 6000 and the Confirm arrived at 6200.
+        assert_eq!(a.relay_leg_rtt_ms(), 1);
+        assert_eq!(b.relay_leg_rtt_ms(), 200);
         let (path, length) = a.seal_data(b"direct", &mut wire).unwrap();
         assert_eq!(path, Transport::Direct(address_b));
         assert_eq!(b.open(Transport::Direct(address_a), &wire[..length], &mut plain), Some(PairPacket::Data(6)));

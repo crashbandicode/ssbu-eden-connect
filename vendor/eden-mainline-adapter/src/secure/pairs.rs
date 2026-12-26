@@ -187,6 +187,7 @@ struct Attempt<L> {
     challenge: Nonce,
     answers_left: u8,
     confirmed_left: u8,
+    rtt_start: u16,
 }
 
 pub struct ProbeAction<L = SocketAddrV4> {
@@ -313,6 +314,7 @@ impl<L: Copy + Eq> RouteProof<L> {
                 challenge,
                 answers_left: REPLIES_PER_ROUTE,
                 confirmed_left: REPLIES_PER_ROUTE,
+                rtt_start: 0,
             });
             index
         };
@@ -336,7 +338,44 @@ impl RouteProof {
         if from.port() == 0 {
             return None;
         }
-        self.receive_carrier(from, data, now)
+        let action = self.receive_carrier(from, data, now)?;
+        if let Some(reply) = &action.reply {
+            self.note_direct_dispatch(from, reply, now);
+        }
+        Some(action)
+    }
+
+    pub(super) fn note_direct_dispatch(&mut self, to: SocketAddrV4, packet: &[u8; PROBE_LEN], now: u64) {
+        let Some(row) = self.routes.iter_mut().flatten().find(|row| row.peer == to) else { return };
+        let remaining = match packet[5] {
+            flight if flight == Flight::Answer as u8 => row.answers_left,
+            flight if flight == Flight::Confirm as u8 => row.confirmed_left,
+            _ => return,
+        };
+        // Retransmissions repeat the same echo. Keep evidence only if the
+        // authenticated next flight identifies one unambiguous dispatch.
+        row.rtt_start = if remaining == REPLIES_PER_ROUTE - 1 {
+            u16::try_from(self.deadline.saturating_sub(now)).unwrap_or(0)
+        } else {
+            0
+        };
+    }
+
+    pub(super) fn measured_rtt_ms(&self, now: u64) -> u16 {
+        let Some(route) = self.route else { return 0 };
+        let Some(row) = self.routes.iter().flatten().find(|row| row.peer == route) else { return 0 };
+        // A peer can have two candidate tuples. The same challenge pair
+        // produces identical echoes on both. A return on either tuple cannot
+        // tell which dispatch it answered, even if each was sent only once.
+        if self.routes.iter().flatten().any(|other| {
+            other.peer != route && other.challenge == row.challenge
+                && (if self.key.side == 0 { other.confirmed_left } else { other.answers_left }) < REPLIES_PER_ROUTE
+        }) {
+            return 0;
+        }
+        let Some(remaining) = self.deadline.checked_sub(now).filter(|&ms| ms != 0) else { return 0 };
+        u64::from(row.rtt_start).checked_sub(remaining)
+            .map_or(0, |elapsed| (elapsed as u16).max(1))
     }
 }
 

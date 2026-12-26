@@ -420,6 +420,80 @@ mod tests {
     }
 
     #[test]
+    fn loopback_proof_times_alone_choose_the_reported_relay() {
+        use crate::secure::{pair_session::{PairPacket, PairSession}, pairs::Transport};
+        use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+
+        // Real loopback datagrams with deterministic worker timestamps. Do
+        // not make route ordering depend on the test machine's load.
+        let bind = || {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            socket.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            socket
+        };
+        let left = bind();
+        let right = bind();
+        let flight = |tx: &UdpSocket, rx: &UdpSocket, bytes: &[u8]| {
+            assert_eq!(tx.send_to(bytes, rx.local_addr().unwrap()).unwrap(), bytes.len());
+            let mut wire = [0; 256];
+            let (n, from) = rx.recv_from(&mut wire).unwrap();
+            assert_eq!(from, tx.local_addr().unwrap());
+            let SocketAddr::V4(peer) = from else { unreachable!() };
+            (peer, wire[..n].to_vec())
+        };
+        let measure = |endpoint: MemberId, relay: MemberId, delay: u64| {
+            let live = Arc::new(());
+            let id = PairIdentity {
+                room: ROOM, pair: [endpoint[0] + relay[0] * 8; 16],
+                coordinator_generation: 1, roster_generation: 4, members: [endpoint, relay],
+            };
+            let make = |member, nonce| PairSession::new(
+                id, member, &[7; 32], [nonce; 16], 1_000, 1_000, Arc::downgrade(&live),
+            ).unwrap();
+            let mut a = make(endpoint, 8);
+            let mut b = make(relay, 9);
+            let (src, probe) = flight(&left, &right, &a.probe(1).unwrap());
+            let answer = b.receive_probe(src, &probe, 2).unwrap().reply.unwrap();
+            let (dst, answer) = flight(&right, &left, &answer);
+            let confirm = a.receive_probe(dst, &answer, 3).unwrap().reply.unwrap();
+            let (src, confirm) = flight(&left, &right, &confirm);
+            let done = b.receive_probe(src, &confirm, 2 + delay).unwrap().reply.unwrap();
+            let (dst, done) = flight(&right, &left, &done);
+            assert!(a.receive_probe(dst, &done, 3 + delay).unwrap().established.is_some());
+            let cutover = |sender: &mut PairSession, receiver: &mut PairSession| {
+                let mut wire = [0; 96];
+                let mut plain = [0; 64];
+                let n = sender.offer_direct(&mut wire).unwrap();
+                let Some(PairPacket::AcceptedOffer(offer)) =
+                    receiver.open(Transport::Hub, &wire[..n], &mut plain) else { panic!() };
+                let n = receiver.acknowledge_direct(offer, &mut wire).unwrap();
+                assert_eq!(sender.open(Transport::Hub, &wire[..n], &mut plain), Some(PairPacket::DirectActive));
+            };
+            cutover(&mut a, &mut b);
+            cutover(&mut b, &mut a);
+            let sample = b.relay_leg_rtt_ms();
+            assert_eq!(u64::from(sample), delay);
+            sample
+        };
+        let (mut pool, mut peers, _active) = fixture(6);
+        permit(&mut pool, &mut peers[2], true);
+        permit(&mut pool, &mut peers[3], true);
+        let options = [C, D].map(|relay| RouteOption {
+            relay, leg_rtt_ms: [0; 2], spare_bytes_per_second: 0,
+        });
+        assert_eq!(selected(&mut pool, &options, 0), C);
+        for (peer, (candidate, ms)) in peers[2..4].iter_mut().zip([(C, 45), (D, 20)]) {
+            let snapshot = consent(&pool, peer);
+            let legs = rtt(measure(A, candidate, ms), measure(B, candidate, 25));
+            let mut wire = [0; ROUTE_REPORT_BYTES];
+            let n = peer.guest.seal_route_report(snapshot, legs, 2_048, 0, &mut wire).unwrap();
+            let (_, report) = flight(&right, &left, &wire[..n]);
+            assert!(pool.accept_route_report(&mut peer.hub, &report, 0));
+        }
+        assert_eq!(selected(&mut pool, &options, 60_000), D);
+    }
+
+    #[test]
     fn report_rtt_ranks_after_a_steady_minute_without_refresh() {
         let (mut pool, mut peers, _active) = fixture(6);
         permit(&mut pool, &mut peers[2], true);

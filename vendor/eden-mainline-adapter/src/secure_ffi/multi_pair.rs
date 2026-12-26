@@ -598,6 +598,11 @@ pub unsafe extern "C" fn eden_room_m2_open_packet(
     unsafe { open_pair_packet(pointer, direct, input, len, out, capacity, result, PairReceive::Current(None)) }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_leg_rtt_ms(pair: *const PairSession) -> u16 {
+    unsafe { pair.as_ref() }.map_or(0, PairSession::relay_leg_rtt_ms)
+}
+
 /* Use the authenticated packet's worker clock for reachability evidence. */
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_open_pair_packet(

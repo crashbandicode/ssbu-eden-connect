@@ -174,6 +174,7 @@ struct Attempt {
     until: u64,
     proof: RouteProof,
     pending: Option<RecoverySend>,
+    measured_rtt_ms: u16,
     complete: bool,
     fast: bool,
     remaining: u8,
@@ -206,7 +207,7 @@ impl DirectRecovery {
         entropy.fill(&mut challenge).ok()?;
         let proof = RouteProof::new(key, challenge, until)?;
         Some(Box::new(Attempt {
-            round, until, proof, pending: None, complete: false, fast, remaining: ROUND_SENDS,
+            round, until, proof, pending: None, measured_rtt_ms: 0, complete: false, fast, remaining: ROUND_SENDS,
         }))
     }
 
@@ -232,6 +233,12 @@ impl DirectRecovery {
         self.attempts.iter().flatten().find(|attempt| attempt.complete).map(|attempt| &attempt.proof)
     }
 
+    pub(super) fn measured_rtt_ms(&self, endpoint: SocketAddrV4) -> u16 {
+        self.attempts.iter().flatten()
+            .find(|attempt| attempt.complete && attempt.proof.route() == Some(endpoint))
+            .map_or(0, |attempt| attempt.measured_rtt_ms)
+    }
+
     /// Clear proof state after ordered cutover. Preserve all send debits.
     pub(super) fn finish(&mut self) {
         self.attempts.fill_with(|| None);
@@ -254,7 +261,9 @@ impl DirectRecovery {
             {
                 attempt.remaining -= 1;
                 attempt.complete = attempt.proof.route().is_some();
-                return attempt.pending.take();
+                let send = attempt.pending.take()?;
+                attempt.proof.note_direct_dispatch(send.peer, &send.packet, now);
+                return Some(send);
             }
         }
         if candidate.port() == 0 || !self.timing.due(now) {
@@ -320,7 +329,10 @@ impl DirectRecovery {
         if attempt.pending.is_some() {
             return None;
         }
-        let action = attempt.proof.receive(from, packet, now)?;
+        let action = attempt.proof.receive_carrier(from, packet, now)?;
+        if action.established.is_some() {
+            attempt.measured_rtt_ms = attempt.proof.measured_rtt_ms(now);
+        }
         attempt.pending = action.reply.map(|packet| RecoverySend { peer: from, packet });
         attempt.complete = action.established.is_some() && attempt.pending.is_none();
         Some(())
