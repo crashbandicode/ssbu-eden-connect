@@ -16,7 +16,7 @@ use super::{event, local_scene, mode_provider::now_ms, normal_io, room_status, B
 use crate::p2p::{
     code::Code,
     gate::{Admitted, Standby, MAX},
-    routing_cache::{Cache, Routing, RoutingAdapter, RoutingStart, ROOT},
+    routing_cache::{Cache, Routing, RoutingAdapter, RoutingStart},
     state::{self, End, Marks, Shown, State, Step, Tally, View, P2P},
 };
 use eden_mainline_adapter::{
@@ -1293,7 +1293,7 @@ impl Attempt {
     #[inline(never)]
     fn start_routing(&mut self, routing: &mut Routing, now: u64) {
         let (Some(room), Some(utc)) = (self.room.as_mut(), self.utc.at(now)) else { return };
-        let (cache, line) = routing.start(Path::new(ROOT), &mut **room, utc);
+        let (cache, line) = routing.start(Path::new(super::P2P_ROOT), &mut **room, utc);
         self.cache = cache;
         if let Some(line) = line { event(&line.to_string()); }
     }

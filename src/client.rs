@@ -72,7 +72,7 @@ pub type Prove = Box<dyn FnOnce(&[u8; model::CHALLENGE], &[u8]) -> Option<[u8; m
 /// holds them. `send` queues one message for the host on the reliable room channel.
 pub trait Links {
     /// Capacity from the authenticated grant. Kept across a return with the member links.
-    fn capacity(&self) -> u8 { model::RoomSeats::BY_CODE.get() }
+    fn capacity(&self) -> u8;
     /// A frame of the host's sealed control channel to this guest, which has the room
     /// address `own`. An error ends the visit with that reason.
     fn control(&mut self, own: Ipv4Addr, frame: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str>;
@@ -286,11 +286,8 @@ impl<S: Socket> Client<S> {
         }
     }
     /// A standby transport to a hand-over's candidate at `addr` (stage 3b), on a socket that
-    /// reads only what its room transport's gate left for it.
-    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
-    pub fn standby(sock: S, addr: S::Address) -> Result<Self,&'static str> {
-        Self::standby_for(sock, addr, model::RoomSeats::BY_CODE)
-    }
+    /// reads only what its room transport's gate left for it, sized for the grant's `seats`.
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
     pub(crate) fn standby_for(sock: S, addr: S::Address, seats: model::RoomSeats) -> Result<Self,&'static str> {
         let mut client = Self::open(sock, addr, Join::Standby)?;
         client.roster.capacity = u32::from(seats.get());
@@ -648,6 +645,7 @@ impl<S: Socket> Client<S> {
     /// Links whose only word is the note of a guest that took its room over.
     struct Note(bool);
     impl Links for Note {
+        fn capacity(&self) -> u8 { model::RoomSeats::BY_CODE.get() }
         fn control(&mut self, _: Ipv4Addr, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> { Ok(()) }
         fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
         fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }

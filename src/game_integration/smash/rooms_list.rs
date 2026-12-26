@@ -112,6 +112,13 @@ pub fn stable_tick(word: u64) -> u64 { if word & SCAN_BIT != 0 { 0 } else { word
 /// The Rooms List including its idle scan: the permit's reading.
 pub fn rooms_list_tick(word: u64) -> u64 { word & !(SCAN_BIT | REBUILD_BIT) }
 
+/// The v3 lobby browser's reading, the permit's (`list_observed`) on the worker's side: the
+/// Rooms List with its idle scan and edges; a rebuild only while `held`, the browser already
+/// saw a list frame on this visit. The browser stays open across the game's scan.
+pub fn browser_tick(word: u64, held: bool) -> u64 {
+    if rebuild(word) && !held { 0 } else { rooms_list_tick(word) }
+}
+
 /// A periodic reset follows a scan or its landing. A stable tick can also survive while
 /// the list hook is inactive, so it never establishes that a scan preceded a reset.
 pub fn scan_precedes(word: u64, now: u64) -> bool {
@@ -285,6 +292,46 @@ mod tests {
         assert!(list_observed(rebuilt, at, true));
         assert!(!list_observed(rebuilt, at + FRESH + 1, true), "FRESH unchanged");
         assert!(!list_observed(0, at, true));
+        // The browser reads as the permit does, its own held in place of the observation's.
+        for word in [stable, scan] {
+            assert_eq!((browser_tick(word, false), browser_tick(word, true)), (at, at));
+        }
+        assert_eq!((browser_tick(rebuilt, false), browser_tick(rebuilt, true)), (0, at));
+        assert_eq!(browser_tick(0, true), 0);
+    }
+
+    /// The v3 lobby browser (`runtime::v3_lobby::Controls::service`) on one Rooms List visit,
+    /// frame by frame: the list hook writes its word, the worker reads it with `read` (held =
+    /// a list frame already read on this visit) and closes the browser on a zero. Returns the
+    /// closes after the browser was opened on the first frame.
+    fn browser_closes(read: fn(u64, bool) -> u64, frames: &[ListFrame]) -> usize {
+        let (mut word, mut seen, mut closes, mut now) = (0, 0, 0, 1_000 * SECOND);
+        for frame in frames {
+            word = list_word(now, rooms_list(frame, scan_precedes(word, now)));
+            let tick = read(word, seen != 0);
+            closes += usize::from(seen != 0 && tick == 0);
+            seen = tick;
+            now += FRAME;
+        }
+        closes
+    }
+
+    #[test]
+    fn an_open_lobby_browser_stays_open_across_the_idle_scan() {
+        for rebuilt in [true, false] {
+            let schedule = idle_schedule(61, rebuilt);
+            assert_eq!(browser_closes(browser_tick, &schedule), 0, "rebuilt {rebuilt}");
+            // a8f1cc2: the browser read `stable_tick` and closed at every one of the 10 scans.
+            assert_eq!(browser_closes(|word, _| stable_tick(word), &schedule), 10, "rebuilt {rebuilt}");
+        }
+        // Leaving the list (Join) still closes it at once, scan or not.
+        for last in [at_rest(LIST_CALLBACK, (5, 5), 4), at_rest(SCAN_CALLBACK, (4, 4), 5)] {
+            let frames = [last, last, at_rest(JOIN_CALLBACK, (7, 7), 5)];
+            assert_eq!(browser_closes(browser_tick, &frames), 1, "{last:?}");
+        }
+        // A rebuild the browser has not seen a list frame before does not open it.
+        let word = list_word(1_000 * SECOND, Some(RoomsList::Rebuild));
+        assert_eq!(browser_tick(word, false), 0);
     }
 
     /// One creator seat, frame by frame: the list hook reads its frame and writes its word,

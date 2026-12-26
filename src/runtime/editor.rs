@@ -168,7 +168,7 @@ impl Editor {
     }
     /// The card's relay consent, on the worker: Off unless the empty flag opens for reading.
     fn read_relay_consent(&mut self) {
-        self.relay_consent = relay_consent::stored(std::path::Path::new(crate::p2p::routing_cache::ROOT));
+        self.relay_consent = relay_consent::stored(std::path::Path::new(super::P2P_ROOT));
     }
     /// The relay consent row's value, for the room this worker runs (step S3).
     pub(super) fn relay_consent(&self) -> bool { self.relay_consent }
@@ -628,7 +628,7 @@ impl Editor {
             }
             n if n==Action::Code as u8 && self.code.is_some() => self.edit(Field::Code),
             n if n==Action::RelayConsent as u8 && self.code.is_some() => {
-                let (on, written) = relay_consent::toggle(std::path::Path::new(crate::p2p::routing_cache::ROOT));
+                let (on, written) = relay_consent::toggle(std::path::Path::new(super::P2P_ROOT));
                 self.relay_consent = on;
                 super::event(if written.is_ok() { relay_consent::consent_event(on) } else { relay_consent::WRITE_FAILED });
                 self.publish("");

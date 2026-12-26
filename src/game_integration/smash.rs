@@ -1,6 +1,7 @@
 //! Super Smash Bros. Ultimate 13.0.5 on the Switch: the Local Wireless screens on which the
 //! host of a room by code may admit, and the control that hands such a room over.
-use crate::p2p::admission::AdmissionClock;
+use crate::p2p::{addressing::Addressing, admission::AdmissionClock};
+use crate::proxy::{Profile, Route};
 
 pub(crate) mod handover_input;
 pub(crate) mod rooms_list;
@@ -15,6 +16,14 @@ pub const SECOND: u64 = 19_200_000;
 pub(crate) enum Smash {}
 
 impl AdmissionClock for Smash { const SECOND: u64 = SECOND; }
+
+/// A room by code carries the game's Local Wireless packets in Eden's LDN proxy dialect.
+impl Addressing for Smash {
+    #[inline]
+    fn endpoints(wire: &[u8]) -> Option<Route> {
+        Route::read_for(Profile::Eden, wire).map(|(route, _)| route)
+    }
+}
 
 // The figures every room has admitted with: two seconds of linger, a quarter second fresh,
 // one second to a discontinuity.

@@ -143,7 +143,8 @@ impl Controls {
         visit: NonZeroU64,
         now: u64,
     ) -> Option<Scratch> {
-        let frame = dashboard::list_tick();
+        // The Rooms List including the game's idle scan: the browser stays open across it.
+        let frame = dashboard::browser_tick(self.frame != 0);
         if frame == 0 || !c.admitted() {
             self.held = None;
             self.frame = 0;

@@ -501,11 +501,15 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
 
 /// The list hook's word (`rooms_list::list_word`): the tick of its last frame on the Rooms List,
 /// marked during the stock idle scan and its edges (and a rebuild), zero elsewhere. Only the
-/// permit (`eden_connect_status_frame`) reads the marked frames as the Rooms List.
+/// permit (`eden_connect_status_frame`) and the v3 lobby browser (`browser_tick` and its line
+/// on that draw) read the marked frames as the Rooms List.
 static LIST_TICK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 pub(super) fn forget_scan() { crate::game_integration::smash::rooms_list::forget_scan(&LIST_TICK); }
 /// The stable Rooms List (phase 5) only, zero during the idle scan.
 pub(super) fn list_tick()->u64 { crate::game_integration::smash::rooms_list::stable_tick(LIST_TICK.load(Ordering::Acquire)) }
+/// The v3 lobby browser's reading (`rooms_list::browser_tick`): the Rooms List with its idle
+/// scan, a rebuild only while `held`.
+pub(super) fn browser_tick(held:bool)->u64 { crate::game_integration::smash::rooms_list::browser_tick(LIST_TICK.load(Ordering::Acquire),held) }
 pub(super) fn tick()->u64 {unsafe{skyline::nn::os::GetSystemTick() as u64}}
 
 /// The system tick of the last frame that drew the room's status line: in the plugin's
@@ -662,7 +666,9 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     }
     let Some(pane)=find((*layout).root_pane,STATUS_NAME) else{return;};
     if name==b"info_waiting" && !safe {show(pane,false);return;}
-    let overlay = (name==b"local_top" && list_tick()!=0).then(super::v3_lobby::line).flatten();
+    // The browser's line on the same reading as the permit, so the idle scan does not swap it
+    // for the room's status line.
+    let overlay = (name==b"local_top" && positive).then(super::v3_lobby::line).flatten();
     let Some(line)=overlay.or_else(super::room_status::line) else{return;};
     let n=line.iter().position(|b|*b==0).unwrap_or(line.len());
     let text=std::str::from_utf8(&line[..n]).unwrap_or("");
