@@ -49,7 +49,7 @@ fn direct_both_ways(room: &Room, at: usize, far: usize) -> bool {
 
 /// The endpoints' relay turns and the relay's forwarding turn, a few rounds: everything they
 /// send is carried (envelopes to C wait for its forwarding turn). The release frames sent.
-fn pump(room: &mut Room) -> Vec<Wire> {
+pub(super) fn pump(room: &mut Room) -> Vec<Wire> {
     let mut releases = Vec::new();
     for _ in 0..8 {
         for at in [B, D] {

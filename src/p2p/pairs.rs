@@ -3453,8 +3453,16 @@ impl Pairs {
         if leg.session.relay_leg().is_none() { return relay_lost(party, slot, Some(pair), send); }
         let Some(carrier) = party.carrier(slot) else { return };
         if !carrier.proved() {
+            // A standby path (slot 1, step S8a) proves beside a route that carries: the relay
+            // holds both grants' envelopes in one queue, so a proof every pass from both ends
+            // (and the answers to each) fills it and the carrying route's gameplay finds no
+            // room. Its proof keeps the pair's own route-probe cadence instead.
+            if slot != 0 && now < pair.probe_at { return; }
             let ends = participant::Ends { pair: &pair.session, leg: &mut leg.session, roster, consent };
-            if let Some((to, wire)) = carrier.prove(ends, now) { send(Path::Via(to), wire); }
+            if let Some((to, wire)) = carrier.prove(ends, now) {
+                send(Path::Via(to), wire);
+                if slot != 0 { pair.probe_at = now + PROBE_EVERY_MS; }
+            }
             return;
         }
         if !pair.on_host() || !pair.session.awaiting_delivery() {

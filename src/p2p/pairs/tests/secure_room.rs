@@ -9,7 +9,7 @@
 //! the creator's real `Standby`, `attempt.plan()` / `attempt.preparation` for a member's
 //! `Standby::verify`. Every member already holds the attempt's state and plan.
 
-use super::release::{coordinator_mut, index, relay_through_c, through_c};
+use super::release::{coordinator_mut, index, pump, relay_through_c, through_c};
 use super::*;
 use eden_mainline_adapter::secure::{
     member_control::RELAY_GRANT_BYTES,
@@ -280,20 +280,42 @@ fn a_standby_grant_is_installed_beside_the_active_route_on_all_three() {
     for (at, frame) in &frames { hand_frame(&mut room, *at, frame); }
     assert!([B, C, D].iter().all(|&at| standby_nonce(&room, at) == Some(standby)));
     assert!(through_c(&mut room, b"after the duplicate"));
+    // Once the pair's probe is due, the standby path proves through C on both ends while
+    // gameplay each way stays on the active grant.
+    room.now += PROBE_EVERY_MS;
+    assert!(through_c(&mut room, b"while the standby proves"));
+    assert!([B, D].iter().all(|&at| standby_proved(&mut room, at)), "slot 1 proved through C");
+    assert_eq!([B, C, D].iter().map(|&at| current_nonce(&room, at)).collect::<Vec<_>>(), current);
 }
 
-/// Part B: a standby the core no longer permits is not installed: the relay's row went Off
-/// (a new consent snapshot) between the grant and its arrival.
+/// Whether the standby carrier (slot 1) of the endpoint at `at` is proved.
+fn standby_proved(room: &mut Room, at: usize) -> bool {
+    room.members[at].pairs.participant.as_deref_mut().and_then(|party| party.carrier(1)).is_some_and(|carrier| carrier.proved())
+}
+
+/// Part B: the relay's row goes Off between the grant and its arrival. While a hand-over is
+/// under way a member's consent intent waits (consent on the successor's control is step
+/// S8c), so no new snapshot reaches anyone: B and D still hold the current authenticated
+/// snapshot, which allows C, and the core opens their standby against it (`Installed::decode`
+/// matches the scope to the member's own snapshot). C, its forwarder Off, installs nothing,
+/// so the standby path never proves and carries nothing.
 #[test]
-fn a_standby_through_a_relay_that_stopped_consenting_is_not_installed() {
+fn a_standby_through_a_relay_that_stopped_consenting_is_not_installed_on_the_relay_and_never_proves() {
     let (mut room, attempt) = prepared_room();
     let (_held, frames) = standby_frames(&mut room, &attempt);
+    let snapshot = room.members[B].pairs.participant.as_deref().unwrap().consent();
     room.members[C].pairs.relay_consent(false);
-    let (_, taken) = room.relay_turn(C, true);
+    let (offered, taken) = room.relay_turn(C, true);
+    assert!(offered.is_empty(), "the intent waits for the hand-over");
     room.deliver(C, taken);
     room.announce();
+    assert!([B, D].iter().all(|&at| room.members[at].pairs.participant.as_deref().unwrap().consent() == snapshot));
     for (at, frame) in &frames { hand_frame(&mut room, *at, frame); }
-    assert!([B, C, D].iter().all(|&at| standby_nonce(&room, at).is_none()));
+    assert_eq!(standby_nonce(&room, C), None, "the relay holds no standby");
+    assert!(standby_nonce(&room, B).is_some() && standby_nonce(&room, B) == standby_nonce(&room, D));
+    room.now += PROBE_EVERY_MS;
+    pump(&mut room);
+    assert!([B, D].iter().all(|&at| !standby_proved(&mut room, at)), "no standby path without the relay");
 }
 
 /// Part B with part 4: the cancel's release notice reaches all three, slot 1 is cleared on
