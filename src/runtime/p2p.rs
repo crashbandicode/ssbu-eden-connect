@@ -36,6 +36,8 @@ use crate::helper::{Helper, Poll, Runner};
 use crate::model::MEMBER_ID;
 use crate::p2p::pairs::{standby::StandbyHost, Announced, Chair, Departure, Handover, Hub, Inbox, Installed, Pairs, Path as LinkPath, Prepared as SignedPrepare, Role, PAIR_FRAME};
 use crate::p2p::handover::{Notice, Showing, SHOWN_MS};
+use crate::p2p::admission::AdmissionScene;
+use super::dashboard::Scene;
 use eden_mainline_adapter::secure::{authority::{AuthorityRoster, Ballot, Lease, Voter}, member_control::{MemberControl, Roster}, migration::{RestoredHost, Successor}, authority_control::{Message, PLANNED_PREPARE}, planned_handover::{Manifest, PlannedHandover, Preparation, PREPARE_MESSAGE_BYTES, RETIREMENT_BYTES}, reachability::{Collection, Reachability}, shadow_control::InstalledSurvivors};
 
 /// What the room transport lets through on this socket.
@@ -810,7 +812,7 @@ pub(super) struct Attempt {
     /// The creator left its native room and its leaving waits on the hand-over.
     exit: bool,
     /// The coordinator's permit to admit, from the frame hook's positive observations.
-    permit: crate::p2p::admission::Permit,
+    permit: crate::p2p::admission::Permit<super::dashboard::Scene>,
     /// What the adapter was last told of that permit (its own starting value is true).
     eligible: bool,
     /// A guest held a seat in this room at some point: when it empties after its code
@@ -1027,7 +1029,7 @@ impl Attempt {
         if began {
             // No new player from here, and none whose join is under way. The freeze takes the
             // permit too: no observation from before it grants again.
-            self.permit.revoke(super::dashboard::tick());
+            self.permit.revoke(Scene::now());
             self.eligible = false;
             crate::p2p::transfer_policy::after_freeze(room, self.hub.private_transfer(), now, &mut self.paused);
             if let Some(ingress) = &self.ingress { ingress.clear(); }
@@ -1051,7 +1053,7 @@ impl Attempt {
     /// A room that is being handed over, was handed over or was taken over does nothing
     /// with it. A room that cannot be handed over right now says so for a moment.
     pub(super) fn requested(&mut self, has_guest: bool) -> bool {
-        crate::p2p::handover::HOLD.request(has_guest && !self.frozen(), &mut self.eligible_since, now_ms())
+        crate::game_integration::smash::handover_input::HOLD.request(has_guest && !self.frozen(), &mut self.eligible_since, now_ms())
     }
 
     pub(super) fn ask(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) {
@@ -1146,7 +1148,7 @@ impl Attempt {
             self.leaving = if at == Handover::Cancelled && !self.exit { None } else { Some(at) };
             if at == Handover::Cancelled {
                 // Observations made during the frozen attempt grant nothing.
-                self.permit.revoke(super::dashboard::tick());
+                self.permit.revoke(Scene::now());
                 self.eligible = false;
                 // Refresh even an older pause. The freeze advanced its revision.
                 if private { self.paused = room.pause_admission(now); }
@@ -1172,8 +1174,8 @@ impl Attempt {
     #[inline(never)]
     fn may_admit(&mut self) -> bool {
         let Some(room) = self.room.as_mut().filter(|_| self.host) else { return false };
-        let word = super::dashboard::WAITING.read();
-        let tick = super::dashboard::tick();
+        let word = Scene::observation();
+        let tick = Scene::now();
         // A real waiting-scene exit or worker discontinuity cancels the private
         // freeze before dispatch, even though admission is already disabled.
         if self.hub.private_pending() && (!local_scene::MODE.permits(Some(self.visit))

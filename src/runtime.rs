@@ -904,7 +904,8 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
         return None;
     };
     // A host takes players only while a screen that shows its code is up.
-    let code_screen = crate::p2p::admission::on_screen(dashboard::CODE_SCREEN.load(Relaxed), dashboard::tick());
+    use crate::p2p::admission::{on_screen, AdmissionScene};
+    let code_screen = on_screen::<dashboard::Scene>(dashboard::Scene::code_screen(), dashboard::Scene::now());
     // Sample before the search turn and again before handing its socket to ENet.
     let guest = session.is_none();
     let cancelled = || guest && crate::p2p::cancel::CANCEL.requested();

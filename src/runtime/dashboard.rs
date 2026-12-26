@@ -499,13 +499,13 @@ unsafe fn eden_connect_dashboard_frame(ctx:usize) {
     if stock {original!()(ctx);}
 }
 
-/// The list hook's word (`admission::list_word`): the tick of its last frame on the Rooms List,
+/// The list hook's word (`rooms_list::list_word`): the tick of its last frame on the Rooms List,
 /// marked during the stock idle scan and its edges (and a rebuild), zero elsewhere. Only the
 /// permit (`eden_connect_status_frame`) reads the marked frames as the Rooms List.
 static LIST_TICK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-pub(super) fn forget_scan() { crate::p2p::admission::forget_scan(&LIST_TICK); }
+pub(super) fn forget_scan() { crate::game_integration::smash::rooms_list::forget_scan(&LIST_TICK); }
 /// The stable Rooms List (phase 5) only, zero during the idle scan.
-pub(super) fn list_tick()->u64 { crate::p2p::admission::stable_tick(LIST_TICK.load(Ordering::Acquire)) }
+pub(super) fn list_tick()->u64 { crate::game_integration::smash::rooms_list::stable_tick(LIST_TICK.load(Ordering::Acquire)) }
 pub(super) fn tick()->u64 {unsafe{skyline::nn::os::GetSystemTick() as u64}}
 
 /// The system tick of the last frame that drew the room's status line: in the plugin's
@@ -519,7 +519,20 @@ fn stamp_code_screen() { CODE_SCREEN.store(tick(), std::sync::atomic::Ordering::
 /// The coordinator's permit to admit (`p2p::admission::Permit`): the last positive
 /// observation of a safe waiting room or a stable Rooms List in this visit, zero after an
 /// unsafe one. Unlike `CODE_SCREEN` it does not depend on a status line being printed.
-pub(super) static WAITING: crate::p2p::admission::Observation = crate::p2p::admission::Observation::new();
+pub(super) static WAITING: crate::p2p::admission::Observation<Scene> = crate::p2p::admission::Observation::new();
+
+/// The game's admission scene as the room worker asks it (`p2p::admission::AdmissionScene`):
+/// the frame hooks above write, the worker loads. Plain loads, statically dispatched.
+pub(super) type Scene = crate::game_integration::smash::Smash;
+
+impl crate::p2p::admission::AdmissionScene for Scene {
+    #[inline]
+    fn now() -> u64 { tick() }
+    #[inline]
+    fn observation() -> u64 { WAITING.read() }
+    #[inline]
+    fn code_screen() -> u64 { CODE_SCREEN.load(std::sync::atomic::Ordering::Relaxed) }
+}
 
 // Same phase stack as the native bridge's room_list observer: (current, stack top), none past
 // its depth. The rooms list uses phase 2, while Create a Room has phase 3 on this same layout.
@@ -529,7 +542,7 @@ unsafe fn phases(ctx:usize,depth:usize,stack:usize,current:usize)->Option<(u32,u
 }
 #[skyline::hook(offset=0x1859290,inline)]
 unsafe fn eden_connect_list_phase(ctx:&skyline::hooks::InlineCtx) {
-    use crate::p2p::admission as rooms;
+    use crate::game_integration::smash::rooms_list as rooms;
     if !super::local_scene::active(){forget_scan();return;}
     let owner=ctx.registers[20].x() as usize;
     let base=getRegionAddress(Region::Text) as usize;
@@ -537,7 +550,7 @@ unsafe fn eden_connect_list_phase(ctx:&skyline::hooks::InlineCtx) {
     // Only a fresh scan or its landing can precede a periodic rebuild.
     let listed=rooms::scan_precedes(LIST_TICK.load(Ordering::Acquire),now);
     // The list phase (5) or the stock idle scan (4) by their own callbacks, then the owner's
-    // phases and the list child; read in that order (admission::rooms_list).
+    // phases and the list child; read in that order (rooms_list::rooms_list).
     let list=(if ptr(owner,0)==Some(owner) {ptr(owner,8)} else {None})
         .and_then(|callback|callback.checked_sub(base))
         .filter(|&callback|rooms::rooms_list_callback(callback) && ((owner+16) as *const usize).read()==0)
@@ -639,13 +652,13 @@ unsafe fn eden_connect_status_frame(ctx:&skyline::hooks::InlineCtx) {
     // the status line holds; any other draw of either takes it away at once.
     let now=tick();
     let positive=if name==b"local_top" {
-        crate::p2p::admission::list_observed(LIST_TICK.load(Ordering::Acquire),now,WAITING.holds(visit.get(),now))
+        crate::game_integration::smash::rooms_list::list_observed(LIST_TICK.load(Ordering::Acquire),now,WAITING.holds(visit.get(),now))
     } else {safe};
     if positive {WAITING.seen(visit.get(),now);} else {WAITING.revoked();}
     // The native waiting room: the creator's hold of the control that hands a room by code
     // over. The pad's state and atomics only; the room worker decides what a hold means.
     if name==b"info_waiting" {
-        crate::p2p::handover::HOLD.sample(safe && buttons() & crate::p2p::handover::BUTTON != 0, super::mode_provider::now_ms());
+        crate::game_integration::smash::handover_input::HOLD.sample(safe && buttons() & crate::game_integration::smash::handover_input::BUTTON != 0, super::mode_provider::now_ms());
     }
     let Some(pane)=find((*layout).root_pane,STATUS_NAME) else{return;};
     if name==b"info_waiting" && !safe {show(pane,false);return;}
