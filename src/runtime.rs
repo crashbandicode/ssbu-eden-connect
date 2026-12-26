@@ -1355,7 +1355,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                 // The batch bound left frames queued: the next pass comes after the floor.
                 if taken == 32 { wake.more(); }
             }
-            let (peak,reliable_refusals)=c.backlog();
+            let (peak,reliable_declined)=c.backlog();
             if (full && Instant::now()>=report_at) || failure.is_some(){
                 report_at=Instant::now()+Duration::from_secs(10);
                 let (allocations,heap_peak)=heap::reading();
@@ -1363,10 +1363,10 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     let d=&server.delivery;
                     log_only(&format!("host_delivery failures={} partial={} expired={} rejected={}", d.failures,d.partial,d.expired,d.rejected));
                 }
-                let invalid=game::invalid_records();let retired=game::actions::purged();let pool_refusals=OUTBOX.get().unwrap().refused.load(std::sync::atomic::Ordering::Relaxed);let publication_retries=ADMISSION.exhausted.load(std::sync::atomic::Ordering::Relaxed);
-                log_only(&format!("metrics rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_refusals={reliable_refusals} pre_network={} rejected={} ingress_full={} outbound_stale={} ingress_purged={} invalid_ldn={invalid} outbox_refusals={pool_refusals} retired_actions={retired} publication_exhausted={publication_retries}",losses[0],losses[1],losses[2],losses[3],ingress.purged));
+                let invalid=game::invalid_records();let retired=game::actions::purged();let pool_declined=OUTBOX.get().unwrap().refused.load(std::sync::atomic::Ordering::Relaxed);let publication_retries=ADMISSION.exhausted.load(std::sync::atomic::Ordering::Relaxed);
+                log_only(&format!("metrics rust_heap_peak_bytes={heap_peak} heap_allocations={allocations} reliable_peak_charge={peak} reliable_declined={reliable_declined} pre_network={} rejected={} ingress_full={} outbound_stale={} ingress_purged={} invalid_ldn={invalid} outbox_declined={pool_declined} retired_actions={retired} publication_exhausted={publication_retries}",losses[0],losses[1],losses[2],losses[3],ingress.purged));
             }
-            if failure.is_some() {event(&format!("room_failure reliable_peak_charge={peak} reliable_refusals={reliable_refusals}"));}
+            if failure.is_some() {event(&format!("room_failure reliable_peak_charge={peak} reliable_declined={reliable_declined}"));}
             let state=failure.map_or_else(||c.state(),State::End);
             if state != prev {
                 match state {
@@ -1499,8 +1499,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
         MARKS.drain(&mut seen, |_, verb, value| {
             let observed = verb.observation(value);
             let (other, peak) = heap::reading();
-            let (reliable_peak_charge,reliable_refusals)=session.as_ref().map_or((0,0),Session::backlog);
-            log_only(&format!("station reliable_peak_charge={reliable_peak_charge} reliable_refusals={reliable_refusals} observed={observed} proxy_tx_queued={} proxy_rx={} heap_allocations={other} rust_heap_peak_bytes={peak}",counts[0],counts[1]));
+            let (reliable_peak_charge,reliable_declined)=session.as_ref().map_or((0,0),Session::backlog);
+            log_only(&format!("station reliable_peak_charge={reliable_peak_charge} reliable_declined={reliable_declined} observed={observed} proxy_tx_queued={} proxy_rx={} heap_allocations={other} rust_heap_peak_bytes={peak}",counts[0],counts[1]));
             event_log::append(&format!("ldn first {observed}"));
         });
         }

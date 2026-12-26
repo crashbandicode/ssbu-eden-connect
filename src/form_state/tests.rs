@@ -21,7 +21,7 @@ fn the_block_at_its_defaults_is_the_fixed_prefix_then_each_key_once() {
         "form.host.set=unknown", "form.host.len=unknown", "form.host.valid=unknown",
         "form.port.set=unknown", "form.port.len=unknown", "form.port.valid=unknown",
         "form.password.set=unknown", "form.password.len=unknown", "form.password.valid=unknown",
-        "form.state=idle", "form.state.gen=0", "form.refused.class=none", "form.room.members=unknown",
+        "form.state=idle", "form.state.gen=0", "form.declined.class=none", "form.room.members=unknown",
         "form.kbd.count=0", "form.kbd.field=none", "form.kbd.last=none",
     ];
     assert_eq!(block(&Taps::new().snapshot()), expected.join("\n") + "\n");
@@ -81,12 +81,12 @@ fn status_generation_counts_only_changes_and_refusals_are_classed() {
     let c = Class::of("wrong_password");
     t.status(c.state(), c, None);
     let text = block(&t.snapshot());
-    assert_eq!(value(&text, "form.state"), "refused");
-    assert_eq!(value(&text, "form.refused.class"), "auth");
+    assert_eq!(value(&text, "form.state"), "declined");
+    assert_eq!(value(&text, "form.declined.class"), "auth");
     assert_eq!(value(&text, "form.state.gen"), "2");
     for (reason, class, state) in [
-        ("room_full", "full", "refused"), ("version_mismatch", "version", "refused"),
-        ("banned", "host", "refused"), ("name_collision", "name", "refused"),
+        ("room_full", "full", "declined"), ("version_mismatch", "version", "declined"),
+        ("banned", "host", "declined"), ("name_collision", "name", "declined"),
         ("unreachable", "unreachable", "failed"), ("admission_timeout", "timeout", "failed"),
         ("room_closed", "closed", "failed"), ("unavailable: guard", "scope", "failed"),
         ("anything else", "other", "failed"),
@@ -94,7 +94,7 @@ fn status_generation_counts_only_changes_and_refusals_are_classed() {
         let c = Class::of(reason);
         t.status(c.state(), c, None);
         let text = block(&t.snapshot());
-        assert_eq!((value(&text, "form.refused.class").as_str(), value(&text, "form.state").as_str()), (class, state));
+        assert_eq!((value(&text, "form.declined.class").as_str(), value(&text, "form.state").as_str()), (class, state));
     }
 }
 
@@ -142,7 +142,7 @@ fn the_documented_values_are_the_encoded_ones() {
     let set = |names: &[&str]| names.iter().map(|s| (*s).to_owned()).collect::<BTreeSet<_>>();
     assert_eq!(listed("form.page"), set(&PAGE_NAMES));
     assert_eq!(listed("form.state"), set(&STATE_NAMES));
-    assert_eq!(listed("form.refused.class"), set(&CLASS_NAMES));
+    assert_eq!(listed("form.declined.class"), set(&CLASS_NAMES));
     assert_eq!(listed("form.kbd.field"), set(&TYPED_NAMES));
     assert_eq!(listed("form.kbd.last"), set(&OUTCOME_NAMES));
     let mut foci = BTreeSet::new();

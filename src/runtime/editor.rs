@@ -435,7 +435,7 @@ impl Editor {
                         "Private online records could not be verified"
                     } else if let Some(reason) = refusal {
                         // The server answered the admission with a refusal: say which.
-                        super::event(&format!("visit_refused reason={reason}"));
+                        super::event(&format!("visit_declined reason={reason}"));
                         crate::relay::official::refusal_message(reason, "OpenSmash Online closed")
                     } else { "OpenSmash Online closed" };
                     let cause = crate::relay::quickplay::service::switching::Cause::of(message);

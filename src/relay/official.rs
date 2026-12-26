@@ -816,7 +816,7 @@ mod directory_tests {
 
     #[test]
     fn only_mod_mismatch_changes_the_refusal_message() {
-        for fallback in ["join_refused", "Official lobby refused admission"] {
+        for fallback in ["join_declined", "Official lobby refused admission"] {
             for reason in 0..=u8::MAX {
                 assert_eq!(super::refusal_message(reason, fallback),
                     if reason == 6 { "Mods don't match this server" } else { fallback });

@@ -181,11 +181,11 @@ Keys:
   - Dispatch clears the room password facts when the editor erases it.
   - On the Solo page `password` is the solo code: `set` only, `len=0`.
 - `form.state`: the room connection, from the worker's status line (list
-  below). `refused` means the host or room answered no; `failed` means there
+  below). `declined` means the host or room answered no; `failed` means there
   was no usable answer.
-- `form.state.gen`: goes up by one on every change of state, refusal class
+- `form.state.gen`: goes up by one on every change of state, declined class
   or member count. Changes to private text alone do not advance it.
-- `form.refused.class`: why the last connection ended (list below); `none`
+- `form.declined.class`: why the last connection ended (list below); `none`
   otherwise.
 - `form.room.members`: `n/capacity` while joined or hosting, else `unknown`.
 - `form.kbd.count` counts keyboard workers started since boot, including an
@@ -270,8 +270,8 @@ cause: none unknown no_account login_failed unreachable sign_in_busy account_sto
 kind: none other interrupted invalid_input invalid_data timed_out would_block write_zero connection_reset connection_aborted not_connected broken_pipe unexpected_eof permission_denied not_found connection_refused addr_not_available already_exists unsupported
 form.page: unknown none button menu join host private private_host private_join official account returning departing solo code
 form.focus: none other button join_room host_room opensmash account room_by_code host seats port password players submit private_join private_host official solo region browser create code relay_consent
-form.state: idle pending connecting joined hosting online account left refused failed
-form.refused.class: none auth full version host name unreachable timeout closed scope other
+form.state: idle pending connecting joined hosting online account left declined failed
+form.declined.class: none auth full version host name unreachable timeout closed scope other
 form.kbd.field: none host port password email account_password code
 form.kbd.last: none ok rejected cancel fail
 ```

@@ -206,7 +206,7 @@ impl Room {
     ) -> Result<bool, &'static str> {
         match &mut self.role {
             Role::Official(connection) => {
-                connection.receive(from, w, now).map_err(|reason| super::official::refusal_message(reason, "join_refused"))?;
+                connection.receive(from, w, now).map_err(|reason| super::official::refusal_message(reason, "join_declined"))?;
                 if let Some(ip) = connection.assigned() {
                     self.state = State::Joined(ip);
                 }
@@ -241,7 +241,7 @@ impl Room {
                         self.state = State::End(match w[12] {
                             1 => "room_full",
                             2 | 3 | 6 => "version_mismatch",
-                            _ => "join_refused",
+                            _ => "join_declined",
                         })
                     }
                     Some(7) => {

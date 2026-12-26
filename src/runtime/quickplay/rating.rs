@@ -392,7 +392,7 @@ impl WriteOutcome {
             let native = if word >> 32 & 1 == 1 { "accepted" } else { "declined" };
             format!("rating_write sent writer={writer} apply={apply} native={native}")
         } else {
-            format!("rating_write refused reason={reason} writer={writer} apply={apply}")
+            format!("rating_write declined reason={reason} writer={writer} apply={apply}")
         };
         if more != 0 {
             line.push_str(&format!(" earlier_unlogged={more}"));
@@ -464,7 +464,7 @@ mod tests {
         assert_eq!(outcome.line(&mut seen), None);
         outcome.record(true, Writer::Private, Refusal::Owner, false);
         assert_eq!(outcome.line(&mut seen).as_deref(),
-            Some("rating_write refused reason=owner writer=private apply=yes"));
+            Some("rating_write declined reason=owner writer=private apply=yes"));
         assert_eq!(outcome.line(&mut seen), None);
         // A pre-match write and the scored one, both sent as the game made them.
         outcome.record(false, Writer::Private, Refusal::Sent, true);

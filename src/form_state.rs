@@ -125,7 +125,7 @@ impl Facts {
 pub enum State { Idle, Pending, Connecting, Joined, Hosting, Online, Account, Left, Refused, Failed }
 
 const STATE_NAMES: [&str; 10] =
-    ["idle", "pending", "connecting", "joined", "hosting", "online", "account", "left", "refused", "failed"];
+    ["idle", "pending", "connecting", "joined", "hosting", "online", "account", "left", "declined", "failed"];
 
 /// Why a connection ended, by class. A refusal is a host or room answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,7 +354,7 @@ pub fn encode(out: &mut [u8], rev: u64, s: &Snapshot) -> Option<usize> {
     facts(&mut buf, "host", s.host);
     facts(&mut buf, "port", s.port);
     facts(&mut buf, "password", s.password);
-    let _ = writeln!(buf, "form.state={}\nform.state.gen={}\nform.refused.class={}",
+    let _ = writeln!(buf, "form.state={}\nform.state.gen={}\nform.declined.class={}",
                      name(&STATE_NAMES, s.state), s.state_gen, name(&CLASS_NAMES, s.class));
     let _ = match s.members {
         Some((n, cap)) => writeln!(buf, "form.room.members={n}/{cap}"),
