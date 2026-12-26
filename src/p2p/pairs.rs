@@ -28,6 +28,7 @@ use eden_mainline_adapter::secure::{
     migration::{MigrationState, Successor, SNAPSHOT_BYTES},
     pairs::{Flight, PairIdentity, Transport, PROBE_LEN},
     recovery::{is_direct_recovery, RecoverySends},
+    relay::FrameClass,
 };
 use std::{
     collections::VecDeque,
@@ -37,7 +38,7 @@ use std::{
 use zeroize::Zeroizing;
 
 use crate::model::{CONTROL_MESSAGE, MEMBER_ID};
-use crate::p2p::participant::{self, Nonce, Participant, NONCES};
+use crate::p2p::participant::{self, Carrier, Nonce, Opened, Participant, NONCES};
 use crate::p2p::authority::{half_of, kind, prior, prior_of, same, without, Candidacy, Change, Elector, MESSAGE_MAX};
 use crate::proxy::{Profile, Route};
 
@@ -1529,6 +1530,63 @@ impl Link {
     }
 }
 
+/// The link of a relayed pair (with `far`) and this guest's link to its relay, both
+/// borrowed (participant relay, step S4). None when either is gone or they are the same.
+fn ends<'l>(links: &'l mut [Link], far: &Id, relay: &Id) -> Option<(&'l mut Link, &'l mut Link)> {
+    let pair = links.iter().position(|link| link.member == *far)?;
+    let leg = links.iter().position(|link| link.member == *relay)?;
+    if pair == leg { return None; }
+    let (low, high) = links.split_at_mut(pair.max(leg));
+    let (first, second) = (&mut low[pair.min(leg)], &mut high[0]);
+    Some(if pair < leg { (first, second) } else { (second, first) })
+}
+
+/// The route in `slot` is gone (leg lost, path no longer valid): its carrier drops it, and
+/// what the pair sent through it and has no acknowledgement for goes through the host
+/// now, as it was sealed. The member's watermark drops what already arrived.
+fn relay_lost(party: &mut Participant, slot: usize, pair: Option<&mut Link>, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+    let ack = party.carrier(slot).and_then(|carrier| {
+        let ack = carrier.take_ack();
+        carrier.invalidate();
+        ack
+    });
+    if let Some(link) = pair {
+        link.session.relay_lost();
+        link.flush(send);
+        // An acknowledgement held for the relay goes through the host instead.
+        if let Some((n, ack)) = ack { send(Path::Hub(&link.member), &ack[..n]); }
+    }
+}
+
+/// The frames the pair with the route in `slot` has sealed for the host path and not yet
+/// handed on, through the relay, oldest first; then the acknowledgement held for it. A
+/// frame the route does not take ends the route; one the socket does not take goes
+/// through the host at once. False when the route ended.
+fn relay_flush(party: &mut Participant, slot: usize, roster: &Roster, (pair, leg): (&mut Link, &mut Link), now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
+    let consent = party.consent();
+    let Some(carrier) = party.carrier(slot) else { return false };
+    while let Some((sequence, inner)) = pair.session.next_relay() {
+        let ends = participant::Ends { pair: &pair.session, leg: &mut leg.session, roster, consent };
+        let Some((to, wire)) = carrier.queue(ends, FrameClass::Data, inner) else {
+            relay_lost(party, slot, Some(pair), send);
+            return false;
+        };
+        if !send(Path::Via(to), wire) {
+            pair.session.relay_lost();
+            pair.flush(send);
+            return true;
+        }
+        pair.session.relay_queued(sequence);
+        if carrier.waiting.is_none() { carrier.waiting = Some(now); }
+    }
+    if let Some((n, ack)) = carrier.take_ack() {
+        let ends = participant::Ends { pair: &pair.session, leg: &mut leg.session, roster, consent };
+        let carried = carrier.queue(ends, FrameClass::Control, &ack[..n]).is_some_and(|(to, wire)| send(Path::Via(to), wire));
+        if !carried { send(Path::Hub(&pair.member), &ack[..n]); }
+    }
+    true
+}
+
 /// A guest's side: its control channel from the host and its links to the other guests.
 pub(crate) struct Pairs {
     control: Box<MemberControl>,
@@ -1864,7 +1922,10 @@ impl Pairs {
     pub(crate) fn inbox(&self) -> Inbox { self.inbox.clone() }
 
     /// The relay envelopes this guest's inbox dropped so far.
-    pub(crate) fn relay_dropped(&self) -> u32 { self.inbox.relay_dropped() }
+    /// Relay envelopes dropped: by the inbox, and those a route's carrier could not open.
+    pub(crate) fn relay_dropped(&self) -> u32 {
+        self.inbox.relay_dropped().saturating_add(self.participant.as_deref().map_or(0, Participant::rejected))
+    }
 
     /// This guest's identity in the room.
     pub(crate) fn member(&self) -> Id { self.control.grant().member }
@@ -1967,7 +2028,11 @@ impl Pairs {
         }
         let Some(introduction) = self.control.open_introduction(frame, now) else {
             // After every existing kind: relay consent and grant material (step S3).
-            if let Some(participant) = self.participant.as_deref_mut() { participant.control(&mut self.control, frame); }
+            if let Some(party) = self.participant.as_deref_mut() {
+                // Grant material for one of this guest's pairs (step S4), else the rest.
+                let granted = self.links.iter_mut().any(|link| party.grant(&link.member, &mut link.session, &mut self.control, frame, now, entropy));
+                if !granted { party.control(&mut self.control, frame); }
+            }
             return Ok(());
         };
         let (identity, candidates) = (introduction.identity(), *introduction.candidates());
@@ -2667,7 +2732,7 @@ impl Pairs {
     /// room packet: that packet. None when the pass's datagrams are used up.
     pub(crate) fn direct(&mut self, now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<&[u8]> {
         let (own, quiet) = (self.own(), self.recovery_held());
-        let Self { links, frame, inbox, packet, mail, participant: party, .. } = self;
+        let Self { links, frame, inbox, packet, mail, participant: party, roster, .. } = self;
         while let Some((from, datagram)) = inbox.take() {
             if is_direct_recovery(&datagram) {
                 // A recovery probe of a link on the host path: the adapter checks it and
@@ -2702,7 +2767,10 @@ impl Pairs {
                 }
             } else if participant::envelope(&datagram) {
                 // The inbox kept it under one of this guest's grant nonces; never a pair's.
-                if let Some(party) = party.as_deref_mut() { party.receive(from, &datagram); }
+                let Some(party) = party.as_deref_mut() else { continue };
+                if let Some(n) = Self::relay_in(party, roster.as_ref(), links, (from, &datagram), (&mut frame[..], &mut packet[..]), mail, (own, now), send) {
+                    return Some(&packet[..n]);
+                }
             } else if let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[8..24]) {
                 // With the time: the adapter counts direct packets as evidence of a route
                 // that holds, the only thing that restores the fast recovery probes.
@@ -2738,8 +2806,14 @@ impl Pairs {
         if wire.first() != Some(&PACKET) { return None; }
         let (route, _) = Route::read_for(Profile::Eden, wire)?;
         if route.broadcast { return None; }
-        let Self { links, frame, .. } = self;
-        let link = links.iter_mut().find(|link| link.address == Some(*route.to.ip()))?;
+        let Self { links, frame, participant: party, roster, .. } = self;
+        let index = links.iter().position(|link| link.address == Some(*route.to.ip()))?;
+        // A link on the host path whose pair holds a proved relay route (step S4). A link
+        // on its direct route never takes this branch.
+        if links[index].on_host() {
+            if let Some(sent) = Self::via(party.as_deref_mut(), roster.as_ref(), links, index, wire, now, send) { return Some(sent); }
+        }
+        let link = &mut links[index];
         if wire.len() > PAIR_PAYLOAD_MAX {
             if link.session.awaiting_delivery() && !link.fall_back(&mut frame[..], send) { return Some(false); }
             return None;
@@ -2758,13 +2832,30 @@ impl Pairs {
         })
     }
 
+    /// A room packet for the link at `index`, on the host path: sealed once and kept by the
+    /// pair until acknowledged, then through the relay when the pair holds a proved route
+    /// (step S4). None leaves the packet to the host path as before.
+    #[inline(never)]
+    fn via(party: Option<&mut Participant>, roster: Option<&Roster>, links: &mut [Link], index: usize, wire: &[u8], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<bool> {
+        let (party, roster) = (party?, roster?);
+        if wire.len() > PAIR_PAYLOAD_MAX { return None; }
+        let slot = party.carrying(&links[index].member)?;
+        let (far, relay) = party.carrier(slot)?.route()?;
+        let (pair, leg) = ends(links, &far, &relay)?;
+        // Data the pair cannot stage (its window is full, or an earlier frame waits) stays
+        // on the host path: the hub is beneath the relay.
+        pair.session.stage_relay_data(wire)?;
+        relay_flush(party, slot, roster, (pair, leg), now, send);
+        Some(true)
+    }
+
     /// Once per worker pass, after the pass's datagrams: routes are probed, received
     /// packets are acknowledged, and a link whose oldest direct packet waited too long
     /// goes back to the host.
     pub(crate) fn tick(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
         self.flush_control(true, send);
         let quiet = self.recovery_held();
-        let Self { links, frame, .. } = self;
+        let Self { links, frame, participant: party, .. } = self;
         for link in links.iter_mut() {
             if !quiet && !link.ended && now >= link.probe_at && link.candidates.iter().any(Option::is_some) {
                 if let Some(probe) = link.session.probe(now) {
@@ -2779,7 +2870,9 @@ impl Pairs {
                     Transport::Direct(to) => send(Path::Direct(to), &frame[..n]),
                     Transport::Hub => false,
                 };
-                if !direct && !send(Path::Hub(&link.member), &frame[..n]) { return; }
+                // On the host path, a pair with a proved relay route has it carried on the
+                // relay's turn this pass (step S4).
+                if !direct && !Self::hold_ack(party.as_deref_mut(), &link.member, &frame[..n]) && !send(Path::Hub(&link.member), &frame[..n]) { return; }
             }
             // The drain owns delivery progress until install or cancellation.
             // Keep acknowledging old data, but a delayed ACK cannot revoke its route.
@@ -2795,7 +2888,83 @@ impl Pairs {
     /// After the pass's datagrams, acknowledgements and hand-over work, before recovery: the
     /// participant relay's turn (steps S4/S5). Nothing while this guest has no participant.
     pub(crate) fn participate(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
-        if let Some(party) = self.participant.as_deref_mut() { party.turn(now, send); }
+        let Some(party) = self.participant.as_deref_mut() else { return };
+        let before = party.nonces();
+        if let Some(roster) = self.roster.as_ref() {
+            for slot in 0..NONCES { Self::relay_turn(party, slot, roster, &mut self.links, now, send); }
+        }
+        party.turn(now, send);
+        // A route's nonce is known from its first proof: the inbox keeps its envelopes from then.
+        if party.nonces() != before { self.watch(); }
+    }
+
+    /// One relay route's part of the pass (step S4): while unproved, its path proof when
+    /// one is due; once proved, the pair's frames for the host path and the acknowledgement
+    /// held for it, through the relay. A lost leg, or frames the relay left unacknowledged
+    /// for as long as a direct route gets, puts them on the host path in this same pass.
+    #[inline(never)]
+    fn relay_turn(party: &mut Participant, slot: usize, roster: &Roster, links: &mut [Link], now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        let consent = party.consent();
+        let Some((far, relay)) = party.carrier(slot).and_then(|carrier| carrier.route()) else { return };
+        let Some((pair, leg)) = ends(links, &far, &relay) else {
+            let pair = links.iter_mut().find(|link| link.member == far);
+            return relay_lost(party, slot, pair, send);
+        };
+        if leg.session.relay_leg().is_none() { return relay_lost(party, slot, Some(pair), send); }
+        let Some(carrier) = party.carrier(slot) else { return };
+        if !carrier.proved() {
+            let ends = participant::Ends { pair: &pair.session, leg: &mut leg.session, roster, consent };
+            if let Some((to, wire)) = carrier.prove(ends, now) { send(Path::Via(to), wire); }
+            return;
+        }
+        if !pair.session.awaiting_delivery() {
+            carrier.waiting = None;
+        } else if carrier.waiting.is_some_and(|since| now.saturating_sub(since) >= ACK_WAIT_MS) {
+            carrier.waiting = None;
+            pair.session.relay_lost();
+            pair.flush(send);
+        }
+        relay_flush(party, slot, roster, (pair, leg), now, send);
+    }
+
+    /// A sealed acknowledgement for `member` on the host path, held for the relay's turn
+    /// when the pair holds a proved route. Whether it was held.
+    fn hold_ack(party: Option<&mut Participant>, member: &Id, frame: &[u8]) -> bool {
+        let Some(party) = party else { return false };
+        party.carrying(member).and_then(|slot| party.carrier(slot)).is_some_and(|carrier| carrier.hold_ack(frame))
+    }
+
+    /// An envelope under one of this guest's route nonces (step S4): a path proof (its
+    /// answer goes back through the relay), or a pair frame the pair opens as one from the
+    /// host. The length of the room packet it carried, in `packet`. Envelopes under no
+    /// route of this guest are the forwarder's (step S5).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn relay_in(party: &mut Participant, roster: Option<&Roster>, links: &mut [Link], (from, datagram): (SocketAddrV4, &[u8]), (frame, packet): (&mut [u8], &mut [u8]), mail: &mut VecDeque<(Id, Box<[u8]>)>, (own, now): (Option<Ipv4Addr>, u64), send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<usize> {
+        let Some(slot) = party.addressed(datagram) else {
+            party.receive(from, datagram);
+            return None;
+        };
+        let consent = party.consent();
+        let carrier = party.carrier(slot)?;
+        let (far, relay) = carrier.route()?;
+        let (roster, (pair, leg)) = (roster?, ends(links, &far, &relay)?);
+        let ends = participant::Ends { pair: &pair.session, leg: &mut leg.session, roster, consent };
+        match carrier.open(ends, now, from, datagram, frame)? {
+            Opened::Reply(to, n) => {
+                if let Some(reply) = carrier.reply(n) { send(Path::Via(to), reply); }
+                None
+            }
+            Opened::Proof => None,
+            Opened::Frame(n) => {
+                let opened = pair.session.open(Transport::Hub, &frame[..n], packet)?;
+                if let PairPacket::Authority(n) = &opened {
+                    if mail.len() < MAIL { mail.push_back((pair.member, packet[..*n].into())); }
+                    return None;
+                }
+                pair.opened(opened, packet, own, now, frame, send)
+            }
+        }
     }
 
     /// No recovery while a hand-over is under way, its frozen window and drain included,
@@ -3855,6 +4024,334 @@ mod tests {
         assert_eq!((party.members[1].pairs.relay_dropped(), plain.members[1].pairs.relay_dropped()), (0, 0));
         // A relay envelope leaves like a direct datagram (the room's carry writes both alike).
         assert!(matches!(wire_of(Path::Via(stranger()), b"EDMR"), Wire::Direct(to, _) if to == stranger()));
+    }
+
+    /// Participant relay, step S4: members 0 (B) and 2 (D) whose direct route is given up,
+    /// and member 1 (C) relaying for them with the core's own forwarder as the pass-through
+    /// fixture (the product forwarder is step S5). Consent and grants come from the core's
+    /// pool through the host's real sealed seat channels; B's and D's grants arrive through
+    /// `Pairs::control` as any host control frame does.
+    struct Relayed {
+        room: Room,
+        forwarder: Box<relay::RelayForwarder>,
+        roster: Roster,
+        consent: relay::Consent,
+        /// The relay's two legs, in the grant's endpoint order.
+        endpoints: [Id; 2],
+    }
+
+    use eden_mainline_adapter::secure::relay;
+    const B: usize = 0;
+    const C: usize = 1;
+    const D: usize = 2;
+
+    /// Three settled members, then B's link to D gives its direct route up (the socket
+    /// takes nothing for it): both ends go to the host path. The packet that did it is
+    /// delivered through the host.
+    fn hub_pair() -> Room {
+        let mut room = Room::of(3);
+        room.settle();
+        assert!(room.members.iter().all(|member| member.pairs.links.iter().all(|link| !link.ended)));
+        let d_room = room.members[D].room;
+        let (packet, now, mut sent) = (room.addressed(B, d_room, b"direct given up"), room.now, Vec::new());
+        assert_eq!(room.members[B].pairs.route(&packet, now, &mut |path, frame| match path {
+            Path::Direct(_) | Path::Via(_) | Path::Host => false,
+            Path::Hub(_) => { sent.push(wire_of(path, frame)); true }
+        }), Some(true));
+        room.deliver(B, sent);
+        assert_eq!(room.members[D].got, [packet]);
+        room.members[D].got.clear();
+        let (b, d) = (room.members[B].id, room.members[D].id);
+        assert!(room.members[B].pairs.links.iter().any(|link| link.member == d && link.on_host()));
+        assert!(room.members[D].pairs.links.iter().any(|link| link.member == b && link.on_host()));
+        room
+    }
+
+    fn seat_control<'r>(room: &'r mut Room, member: &Id) -> &'r mut MemberControl {
+        &mut room.hub.seats.iter_mut().find(|seat| seat.member == *member).unwrap().control
+    }
+
+    impl Relayed {
+        fn new(mut room: Room) -> Self {
+            let mut wire = vec![0; 1024];
+            let roster = room.members[B].pairs.roster.unwrap();
+            let grant = room.members[B].pairs.control.grant();
+            let mut pool = relay::AllocationPool::new(roster, grant.room, grant.coordinator_generation, 4).unwrap();
+            let [b, c, d] = [B, C, D].map(|index| room.members[index].id);
+            // C consents (EDMI 12 on its sealed channel); every member opens the snapshot (13).
+            let n = room.members[C].pairs.control.seal_relay_intent(true, &mut wire).unwrap();
+            let intent = seat_control(&mut room, &c).open_relay_intent(&wire[..n]).unwrap();
+            assert_eq!(pool.record_intent(intent), Some(true));
+            let mut consents = Vec::new();
+            for index in [B, C, D] {
+                let id = room.members[index].id;
+                let n = seat_control(&mut room, &id).seal_relay_consent(pool.consent(), &mut wire).unwrap();
+                consents.push(room.members[index].pairs.control.open_relay_consent(&wire[..n]).unwrap());
+            }
+            let options = [relay::RouteOption { relay: c, leg_rtt_ms: [5, 5], spare_bytes_per_second: 16_000 }];
+            let mut seed = 5u32;
+            let slot = pool.allocate([b, d], &options, &mut |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) }).unwrap();
+            // B and D: the grant arrives as a host control frame (EDMI 14).
+            for (index, consent) in [(B, consents[0]), (D, consents[2])] {
+                let id = room.members[index].id;
+                let n = pool.seal_grant(slot, seat_control(&mut room, &id), &mut wire).unwrap();
+                let (own, now, member) = (room.members[index].room, room.now, &mut room.members[index]);
+                let mut party = Participant::new();
+                party.consented(consent);
+                member.pairs.participant = Some(party);
+                assert_eq!(member.pairs.control(&wire[..n], own, now, &mut noise, &mut |_, _| panic!("a grant sends nothing")), Ok(()));
+                let far = if index == B { d } else { b };
+                let party = member.pairs.participant.as_deref_mut().unwrap();
+                assert_eq!(party.carrier(0).and_then(|carrier| carrier.route()), Some((far, c)));
+            }
+            // C: the pass-through fixture takes its own copy.
+            let n = pool.seal_grant(slot, seat_control(&mut room, &c), &mut wire).unwrap();
+            let mut forwarder = relay::RelayForwarder::new(c);
+            forwarder.set_consent(true);
+            assert!(forwarder.install(&mut room.members[C].pairs.control, consents[1], &wire[..n]).is_some());
+            let mut endpoints = [b, d];
+            endpoints.sort_unstable();
+            Self { room, forwarder, roster, consent: consents[1], endpoints }
+        }
+
+        fn index_of(&self, socket: SocketAddrV4) -> usize { self.room.members.iter().position(|member| member.socket == socket).unwrap() }
+
+        /// The relay's hop: what reached C from `from` (envelopes to C's socket) is
+        /// forwarded; None when the forwarder did not take it. Every forwarded envelope.
+        fn hop(&mut self, from: usize, envelope: &[u8]) -> Vec<(usize, Vec<u8>)> {
+            let (source, now) = (self.room.members[from].socket, self.room.now);
+            let (roster, consent, [e0, e1]) = (self.roster, self.consent, self.endpoints);
+            let (first, second) = ends(&mut self.room.members[C].pairs.links, &e0, &e1).unwrap();
+            let legs = [first.session.relay_leg().unwrap(), second.session.relay_leg().unwrap()];
+            if !self.forwarder.receive((&roster, consent), legs, source, envelope, false) { return Vec::new(); }
+            let (mut scratch, mut out) = (vec![0; relay::MAX_FRAME], Vec::new());
+            while self.forwarder.dispatch((&roster, consent), legs, now, &mut scratch, false, |to, frame| { out.push((to, frame.to_vec())); true }).is_some() {}
+            out.into_iter().map(|(to, frame)| (self.index_of(to), frame)).collect()
+        }
+
+        /// An envelope from C at the member `to`: its inbox, then its pass's datagrams.
+        /// What it sent in answer.
+        fn arrive(&mut self, to: usize, envelope: &[u8]) -> Vec<Wire> {
+            let (c, now, mut sent) = (self.room.members[C].socket, self.room.now, Vec::new());
+            let member = &mut self.room.members[to];
+            assert!(member.pairs.inbox().offer(c, envelope));
+            while let Some(got) = member.pairs.direct(now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).map(<[u8]>::to_vec) {
+                member.got.push(got);
+            }
+            sent
+        }
+
+        /// What `from` sent: envelopes to C go through the relay to their endpoint (and
+        /// what that sends back, until nothing is left); the rest is counted and returned.
+        fn carry(&mut self, from: usize, sent: Vec<Wire>) -> Vec<(usize, Wire)> {
+            let c = self.room.members[C].socket;
+            let (mut work, mut other) = (VecDeque::from([(from, sent)]), Vec::new());
+            while let Some((from, sent)) = work.pop_front() {
+                for wire in sent {
+                    match wire {
+                        Wire::Direct(to, frame) if to == c && frame.starts_with(b"EDMR") => {
+                            assert!(frame.starts_with(b"EDMR\x01") && frame.len() <= relay::MAX_FRAME);
+                            for (to, frame) in self.hop(from, &frame) { work.push_back((to, self.arrive(to, &frame))); }
+                        }
+                        wire => other.push((from, wire)),
+                    }
+                }
+            }
+            other
+        }
+
+        /// Both endpoints' relay turns until their paths are proved.
+        fn prove(&mut self) {
+            for _ in 0..8 {
+                // Both turns first: each end watches its nonce from its first proof on.
+                let mut turns = Vec::new();
+                for index in [D, B] {
+                    let (now, mut sent) = (self.room.now, Vec::new());
+                    self.room.members[index].pairs.participate(now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+                    turns.push((index, sent));
+                }
+                for (index, sent) in turns { assert!(self.carry(index, sent).is_empty(), "proofs go through the relay only"); }
+                if [B, D].iter().all(|&index| self.proved(index)) { return; }
+                self.room.now += 1;
+            }
+            panic!("the relay path was not proved");
+        }
+
+        fn proved(&mut self, index: usize) -> bool {
+            self.room.members[index].pairs.participant.as_deref_mut().and_then(|party| party.carrier(0)).is_some_and(|carrier| carrier.proved())
+        }
+
+        /// The member at `from` sends `payload` to the member at `to`: what it sent.
+        fn send(&mut self, from: usize, to: usize, payload: &[u8]) -> (Option<bool>, Vec<Wire>) {
+            let (packet, now, mut sent) = (self.room.packet(from, to, payload), self.room.now, Vec::new());
+            let routed = self.room.members[from].pairs.route(&packet, now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+            (routed, sent)
+        }
+
+        /// One pass of tick and relay turn at the member at `index`: what was sent.
+        fn turn(&mut self, index: usize) -> Vec<Wire> {
+            let (now, mut sent) = (self.room.now, Vec::new());
+            let member = &mut self.room.members[index];
+            member.pairs.tick(now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+            member.pairs.participate(now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+            sent
+        }
+    }
+
+    fn envelopes(sent: &[Wire]) -> Vec<Vec<u8>> {
+        sent.iter().filter_map(|wire| match wire { Wire::Direct(_, frame) if frame.starts_with(b"EDMR") => Some(frame.clone()), _ => None }).collect()
+    }
+
+    fn hub_frames(sent: &[Wire]) -> usize { sent.iter().filter(|wire| matches!(wire, Wire::Hub(..))).count() }
+
+    #[test]
+    fn a_relayed_pair_carries_sealed_frames_end_to_end_through_the_relay_and_not_the_host() {
+        let mut relayed = Relayed::new(hub_pair());
+        relayed.prove();
+        // Both nonces are watched now; the host saw nothing of the proof.
+        for index in [B, D] { assert_ne!(relayed.room.members[index].pairs.participant.as_deref().unwrap().nonces()[0], [0; 16]); }
+        let dropped = [B, D].map(|index| relayed.room.members[index].pairs.relay_dropped());
+        let packet = relayed.room.packet(B, D, b"through the relay");
+        let (routed, sent) = relayed.send(B, D, b"through the relay");
+        assert_eq!(routed, Some(true));
+        assert_eq!((hub_frames(&sent), envelopes(&sent).len()), (0, 1), "the relay, not the host");
+        // The relay reads only the pair's sealed frame: the room packet is not in its clear.
+        let envelope = envelopes(&sent).remove(0);
+        assert!(!envelope.windows(17).any(|bytes| bytes == b"through the relay"));
+        assert_eq!(hub_frames(&relayed.carry(B, sent).into_iter().map(|(_, wire)| wire).collect::<Vec<_>>()), 0);
+        assert_eq!(relayed.room.members[D].got, [packet.clone()]);
+        // D's acknowledgement goes back through the relay too, on its turn.
+        let sent = relayed.turn(D);
+        assert_eq!(hub_frames(&sent), 0);
+        assert_eq!(hub_frames(&relayed.carry(D, sent).into_iter().map(|(_, wire)| wire).collect::<Vec<_>>()), 0);
+        let d = relayed.room.members[D].id;
+        assert!(!relayed.room.members[B].pairs.links.iter().find(|link| link.member == d).unwrap().session.awaiting_delivery());
+        // The other way as well.
+        let (routed, sent) = relayed.send(D, B, b"and back");
+        assert_eq!((routed, hub_frames(&sent)), (Some(true), 0));
+        assert_eq!(hub_frames(&relayed.carry(D, sent).into_iter().map(|(_, wire)| wire).collect::<Vec<_>>()), 0);
+        assert_eq!(relayed.room.members[B].got, [relayed.room.packet(D, B, b"and back")]);
+        assert_eq!([B, D].map(|index| relayed.room.members[index].pairs.relay_dropped()), dropped, "nothing dropped on the way");
+    }
+
+    #[test]
+    fn replayed_tampered_out_of_scope_or_foreign_envelopes_are_dropped_and_counted() {
+        let mut relayed = Relayed::new(hub_pair());
+        relayed.prove();
+        let (_, sent) = relayed.send(B, D, b"once only");
+        let forwarded = relayed.hop(B, &envelopes(&sent)[0]);
+        let ((to, envelope), dropped) = (forwarded[0].clone(), relayed.room.members[D].pairs.relay_dropped());
+        assert_eq!(to, D);
+        relayed.arrive(D, &envelope);
+        assert_eq!(relayed.room.members[D].got.len(), 1);
+        // The same envelope again: the core's replay window.
+        relayed.arrive(D, &envelope);
+        // One bit changed: the tag no longer holds.
+        let mut tampered = envelope.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        relayed.arrive(D, &tampered);
+        // Another term under the same nonce: out of the grant's scope.
+        let mut term = envelope.clone();
+        term[31] ^= 1;
+        relayed.arrive(D, &term);
+        // Another grant's nonce: the inbox keeps none of it.
+        let mut foreign = envelope.clone();
+        foreign[8] ^= 1;
+        relayed.arrive(D, &foreign);
+        assert_eq!(relayed.room.members[D].got.len(), 1, "nothing delivered twice or forged");
+        assert_eq!(relayed.room.members[D].pairs.relay_dropped(), dropped + 4);
+        // An envelope sent straight from B (not from the relay's proved address) opens nothing.
+        let n = relayed.room.members[D].pairs.relay_dropped();
+        let (b, member) = (relayed.room.members[B].socket, &mut relayed.room.members[D]);
+        assert!(member.pairs.inbox().offer(b, &envelope));
+        assert!(member.pairs.direct(relayed.room.now, &mut noise, &mut |_, _| true).is_none());
+        assert_eq!(relayed.room.members[D].pairs.relay_dropped(), n + 1);
+    }
+
+    #[test]
+    fn an_oversize_frame_is_refused_locally_and_a_large_packet_stays_on_the_host_path() {
+        let mut relayed = Relayed::new(hub_pair());
+        relayed.prove();
+        let (roster, d) = (relayed.roster, relayed.room.members[D].id);
+        let c = relayed.room.members[C].id;
+        let pairs = &mut relayed.room.members[B].pairs;
+        let consent = pairs.participant.as_deref().unwrap().consent();
+        let (pair, leg) = ends(&mut pairs.links, &d, &c).unwrap();
+        let carrier = pairs.participant.as_deref_mut().unwrap().carrier(0).unwrap();
+        let ends = participant::Ends { pair: &pair.session, leg: &mut leg.session, roster: &roster, consent };
+        assert!(carrier.queue(ends, FrameClass::Data, &vec![0x41; relay::MAX_INNER + 1]).is_none());
+        // A room packet past the pair frame goes to the host as it is, never to the relay.
+        let (routed, sent) = relayed.send(B, D, &vec![0x42; PAIR_PAYLOAD_MAX + 1]);
+        assert_eq!((routed, envelopes(&sent).len()), (None, 0));
+    }
+
+    #[test]
+    fn a_lost_leg_puts_the_pair_back_on_the_host_without_loss_or_duplicate() {
+        let mut relayed = Relayed::new(hub_pair());
+        relayed.prove();
+        let packet = relayed.room.packet(B, D, b"lost on the relay");
+        let (_, sent) = relayed.send(B, D, b"lost on the relay");
+        // The relay never forwards it; then B's leg to C gives its direct route up.
+        let late = envelopes(&sent);
+        let c = relayed.room.members[C].id;
+        let mut frame = [0; PAIR_FRAME];
+        let link = relayed.room.members[B].pairs.links.iter_mut().find(|link| link.member == c).unwrap();
+        assert!(link.session.fallback(&mut frame).is_some());
+        let sent = relayed.turn(B);
+        assert!(envelopes(&sent).is_empty(), "the route is gone");
+        assert!(hub_frames(&sent) >= 1, "the unacknowledged frame goes through the host, as sealed");
+        relayed.room.deliver(B, sent);
+        assert_eq!(relayed.room.members[D].got, [packet.clone()]);
+        // The relay's copy arriving late is not delivered again (the delivery watermark).
+        let forwarded = relayed.hop(B, &late[0]);
+        for (to, frame) in forwarded { relayed.arrive(to, &frame); }
+        assert_eq!(relayed.room.members[D].got, [packet]);
+        // B has no route any more: its next packet to D goes through the host.
+        let (_, sent) = relayed.send(B, D, b"host again");
+        assert_eq!((envelopes(&sent).len(), hub_frames(&sent)), (0, 1));
+    }
+
+    #[test]
+    fn the_relay_is_chosen_only_with_a_proved_grant_and_the_direct_route_down() {
+        // Direct route down, no grant: the host path.
+        let mut room = hub_pair();
+        let (packet, now, mut sent) = (room.packet(B, D, b"no grant"), room.now, Vec::new());
+        assert_eq!(room.members[B].pairs.route(&packet, now, &mut |path, frame| { sent.push(wire_of(path, frame)); true }), Some(true));
+        assert_eq!((hub_frames(&sent), envelopes(&sent).len()), (1, 0));
+        // A grant whose path is not proved yet: still the host path.
+        let mut relayed = Relayed::new(room);
+        let (_, sent) = relayed.send(B, D, b"not proved");
+        assert_eq!((hub_frames(&sent), envelopes(&sent).len()), (1, 0));
+        relayed.prove();
+        // Proved and the direct route down: the relay.
+        let (_, sent) = relayed.send(B, D, b"proved");
+        assert_eq!((hub_frames(&sent), envelopes(&sent).len()), (0, 1));
+        // A pair on its direct route (B and C) never uses it, grant or not.
+        let (_, sent) = relayed.send(B, C, b"direct");
+        assert!(matches!(&sent[..], [Wire::Direct(to, frame)] if *to == relayed.room.members[C].socket && frame.starts_with(b"EDMT")));
+    }
+
+    #[test]
+    fn a_direct_pair_sends_the_same_bytes_and_calls_nothing_while_another_pair_is_relayed() {
+        // Two identical rooms; in the second B and D hold a proved relay route through C.
+        let (mut plain, mut relayed) = (hub_pair(), Relayed::new(hub_pair()));
+        relayed.prove();
+        let before = participant::calls();
+        let mut seen = Vec::new();
+        for room in [&mut plain, &mut relayed.room] {
+            let (packet, now) = (room.packet(B, C, b"the direct pair"), room.now);
+            let mut sent = Vec::new();
+            assert_eq!(room.members[B].pairs.route(&packet, now, &mut |path, frame| { sent.push((matches!(path, Path::Direct(_)), frame.to_vec())); true }), Some(true));
+            assert!(sent.iter().all(|(direct, _)| *direct), "the Direct arm only");
+            let (from, member) = (room.members[B].socket, &mut room.members[C]);
+            for (_, frame) in &sent { assert!(member.pairs.inbox().offer(from, frame)); }
+            let mut got = Vec::new();
+            while let Some(packet) = member.pairs.direct(now, &mut noise, &mut |_, _| true) { got.push(packet.to_vec()); }
+            assert_eq!(got, std::slice::from_ref(&packet));
+            seen.push((sent, got));
+        }
+        assert_eq!(participant::calls(), before, "no participant call on the direct pair's route or receive");
+        assert_eq!(seen[0], seen[1], "the same bytes with or without a relayed pair beside it");
     }
 
     #[test]

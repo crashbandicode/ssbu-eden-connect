@@ -3,22 +3,29 @@
 //! route failed. One intermediary only; the relay never holds a pair key; the vendored
 //! core (`secure::relay`) does every check and every seal.
 //!
-//! Plan step S1 (seams). This file holds the hooks the pair links and the room's host call,
-//! and the carrier interface. Nothing here is live yet: no member builds a `Participant`
-//! until the consent exchange (S3) does, so every hook is behind an `Option` that is `None`.
-//! With no participant state the direct send and receive paths do no work here at all.
+//! Plan step S1 (seams) and S4 (the endpoint path, `endpoint.rs`). Nothing here is live
+//! until the consent exchange (S3) builds a `Participant`: every hook is behind an
+//! `Option` that is `None`. With no participant state the direct send and receive paths do
+//! no work here at all, and with one they still do none for a link on its direct route.
 //!
 //! Not `crate::relay`: that is the NEX relay (OpenSmash / Pando).
 //! Log lines start `p2p via`; they carry counts only.
 
+pub(crate) mod endpoint;
+
 use std::net::SocketAddrV4;
 
-use eden_mainline_adapter::secure::{member_control::MemberControl, relay::{self, FrameClass}};
+use eden_mainline_adapter::secure::{
+    member_control::MemberControl,
+    pair_session::PairSession,
+    relay::{self, Consent, FrameClass},
+};
 
 use crate::model::MEMBER_ID;
 use crate::p2p::pairs::{Inbox, Path};
+pub(crate) use endpoint::{Ends, Opened, ParticipantCarrier};
 
-type Id = [u8; MEMBER_ID];
+pub(crate) type Id = [u8; MEMBER_ID];
 
 /// A grant's route nonce: bytes 8..24 of every EDMR envelope under that grant.
 pub(crate) type Nonce = [u8; 16];
@@ -58,7 +65,6 @@ pub(crate) fn gate(from: SocketAddrV4, datagram: &[u8], queue: Option<&Inbox>) -
 
 /// Whether `inner` may go inside an envelope at all: one hop only (an envelope is never
 /// carried inside another; the core rejects that too), and not past the core's inner bound.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn carriable(inner: &[u8]) -> bool {
     !inner.is_empty() && inner.len() <= relay::MAX_INNER && !envelope(inner)
 }
@@ -66,54 +72,36 @@ pub(crate) fn carriable(inner: &[u8]) -> bool {
 /// The carrier interface (DESIGN F :329): accepts a validated grant, proves the path,
 /// queues one bounded sealed frame, and invalidates a route. The release implementation
 /// (`ParticipantCarrier`) only accepts consenting current room members; a future,
-/// separately approved provider could implement the same four operations. None exists.
-#[cfg_attr(not(test), allow(dead_code))]
+/// separately approved provider could implement the same operations. None exists.
 pub(crate) trait Carrier {
-    /// The nonce this carrier's envelopes carry; zero while it holds no grant.
+    /// The nonce this carrier's envelopes carry; zero while it holds no grant or has not
+    /// sent its first proof.
     fn nonce(&self) -> Nonce;
-    /// A grant the core already opened and checked (step S4: `open_relay_grant`). Whether
-    /// the carrier holds it now.
-    fn grant(&mut self, material: &[u8], now: u64) -> bool;
-    /// The next path proof due: where it goes, and its length in `out` (step S4).
-    fn prove(&mut self, now: u64, out: &mut [u8]) -> Option<(SocketAddrV4, usize)>;
-    /// One end-to-end sealed inner frame, wrapped for the relay: where it goes, and its
-    /// length in `out`. None leaves the frame where it was (the hub path keeps it).
-    fn queue(&mut self, class: FrameClass, inner: &[u8], out: &mut [u8]) -> Option<(SocketAddrV4, usize)>;
+    /// Grant material (EDMI 14) for this member's pair with `member`: the core opens and
+    /// checks it against the room's consent. Whether the carrier holds it now.
+    fn grant(&mut self, member: &Id, pair: &mut PairSession, control: &mut MemberControl, consent: Consent, material: &[u8], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool;
+    /// The next path proof due: where it goes, and the envelope.
+    fn prove(&mut self, ends: Ends<'_>, now: u64) -> Option<(SocketAddrV4, &[u8])>;
+    /// One end-to-end sealed inner frame, wrapped for the relay: where it goes, and the
+    /// envelope. None leaves the frame where it was (the hub path keeps it).
+    fn queue(&mut self, ends: Ends<'_>, class: FrameClass, inner: &[u8]) -> Option<(SocketAddrV4, &[u8])>;
     /// The route is gone (leg lost, consent revoked, member left, term fenced).
     fn invalidate(&mut self);
-}
-
-/// A route through one consenting member of this room, over the core's `EndpointPath`
-/// (step S4 fills it in). Today it holds no grant and carries nothing.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Default)]
-pub(crate) struct ParticipantCarrier {
-    nonce: Nonce,
-}
-
-impl Carrier for ParticipantCarrier {
-    fn nonce(&self) -> Nonce { self.nonce }
-
-    fn grant(&mut self, _material: &[u8], _now: u64) -> bool { false }
-
-    fn prove(&mut self, _now: u64, _out: &mut [u8]) -> Option<(SocketAddrV4, usize)> { None }
-
-    fn queue(&mut self, _class: FrameClass, inner: &[u8], _out: &mut [u8]) -> Option<(SocketAddrV4, usize)> {
-        if !carriable(inner) || self.nonce == [0; 16] { return None; }
-        // Step S4: the grant's `EndpointPath::wrap_frame` over the live leg to the relay.
-        None
-    }
-
-    fn invalidate(&mut self) { self.nonce = [0; 16]; }
 }
 
 /// This member's part in participant relaying: the carriers it is an endpoint of, and (from
 /// step S5) the forwarder when its consent is On. On the heap; `None` in `Pairs` and `Hub`
 /// until step S3 builds it.
 #[cfg_attr(not(test), allow(dead_code))]
-#[derive(Default)]
 pub(crate) struct Participant {
-    carriers: [Option<Box<dyn Carrier>>; NONCES],
+    /// Slot 0: the current grant; slot 1: a hand-over's standby grant (step S8).
+    carriers: [Option<Box<ParticipantCarrier>>; NONCES],
+    /// The room's relay consent as the host last told it (step S3 keeps it current).
+    consent: Consent,
+}
+
+impl Default for Participant {
+    fn default() -> Self { Self { carriers: [None, None], consent: Consent::disabled() } }
 }
 
 impl Participant {
@@ -129,8 +117,48 @@ impl Participant {
         nonces
     }
 
-    /// A relay envelope the inbox kept for one of this member's grant nonces, on the worker
-    /// pass that read it. Whether a carrier or the forwarder took it (steps S4, S5).
+    /// The room's consent snapshot (EDMI 13), once opened (step S3).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn consented(&mut self, consent: Consent) { self.consent = consent; }
+
+    pub(crate) fn consent(&self) -> Consent { self.consent }
+
+    /// Grant material for the pair with `member` (step S4). Whether this member is an
+    /// endpoint of it: the current carrier then holds the route.
+    #[inline(never)]
+    pub(crate) fn grant(&mut self, member: &Id, pair: &mut PairSession, control: &mut MemberControl, material: &[u8], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
+        let consent = self.consent;
+        let carrier = self.carriers[0].get_or_insert_with(Box::default);
+        carrier.grant(member, pair, control, consent, material, now, entropy)
+    }
+
+    /// The carrier in `slot`, when it holds a route.
+    pub(crate) fn carrier(&mut self, slot: usize) -> Option<&mut ParticipantCarrier> {
+        self.carriers.get_mut(slot)?.as_deref_mut().filter(|carrier| carrier.route().is_some())
+    }
+
+    /// The slot whose proved route carries the pair with `member`.
+    pub(crate) fn carrying(&self, member: &Id) -> Option<usize> {
+        self.carriers.iter().position(|carrier| carrier.as_deref().is_some_and(|carrier| {
+            carrier.proved() && carrier.route().is_some_and(|(far, _)| far == *member)
+        }))
+    }
+
+    /// The slot whose route takes envelopes under the nonce of `datagram`.
+    pub(crate) fn addressed(&self, datagram: &[u8]) -> Option<usize> {
+        let nonce = datagram.get(8..24)?;
+        self.carriers.iter().position(|carrier| carrier.as_deref().is_some_and(|carrier| {
+            carrier.route().is_some() && carrier.nonce() != [0; 16] && carrier.nonce()[..] == *nonce
+        }))
+    }
+
+    /// Envelopes the routes' carriers could not open, so far.
+    pub(crate) fn rejected(&self) -> u32 {
+        self.carriers.iter().flatten().fold(0, |sum, carrier| sum.saturating_add(carrier.rejected))
+    }
+
+    /// A relay envelope the inbox kept for one of this member's grant nonces that no route
+    /// of its own takes, on the worker pass that read it: the forwarder's (step S5).
     #[inline(never)]
     pub(crate) fn receive(&mut self, _from: SocketAddrV4, _datagram: &[u8]) -> bool {
         called();
@@ -138,14 +166,14 @@ impl Participant {
     }
 
     /// Once per worker pass, after gameplay, acknowledgements and hand-over work and before
-    /// recovery: proofs due and the forwarder's dispatch (steps S4, S5).
+    /// recovery: the forwarder's dispatch (step S5). The routes' own turn runs just before.
     #[inline(never)]
     pub(crate) fn turn(&mut self, _now: u64, _send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
         called();
     }
 
-    /// A host control frame no existing kind opened: consent snapshot (EDMI 13) or grant
-    /// material (EDMI 14), step S3. Whether it was one.
+    /// A host control frame no existing kind opened and no route took: consent snapshot
+    /// (EDMI 13) or the forwarder's grant material (EDMI 14), steps S3/S5. Whether it was one.
     #[inline(never)]
     pub(crate) fn control(&mut self, _control: &mut MemberControl, _frame: &[u8]) -> bool {
         called();
@@ -185,10 +213,10 @@ pub(crate) fn calls() -> u32 { CALLS.with(std::cell::Cell::get) }
 
 #[cfg(test)]
 impl Participant {
-    /// A participant whose first carrier holds `nonce` (the grant itself arrives in S4).
+    /// A participant whose first carrier has the nonce `nonce` and no route.
     pub(crate) fn holding(nonce: Nonce) -> Box<Self> {
         let mut participant = Self::new();
-        participant.carriers[0] = Some(Box::new(ParticipantCarrier { nonce }));
+        participant.carriers[0] = Some(Box::new(ParticipantCarrier::holding(nonce)));
         participant
     }
 }
@@ -243,17 +271,13 @@ mod tests {
     }
 
     #[test]
-    fn a_nested_envelope_is_never_carried() {
-        let mut carrier = ParticipantCarrier { nonce: [7; 16] };
-        let mut out = [0; relay::MAX_FRAME];
-        // Seams only: no grant is taken and no proof is due before step S4.
-        assert!(!carrier.grant(&[], 0) && carrier.prove(0, &mut out).is_none());
-        let nested = envelope_with([9; 16], 40);
-        assert_eq!(carrier.queue(FrameClass::Data, &nested, &mut out), None);
-        assert_eq!(carrier.queue(FrameClass::Control, &nested, &mut out), None);
-        assert_eq!(carrier.queue(FrameClass::Data, &vec![0x41; relay::MAX_INNER + 1], &mut out), None);
-        assert!(!carriable(&nested) && !carriable(b"EDMRx") && !carriable(&[]));
+    fn a_nested_or_oversize_frame_is_never_carried() {
+        assert!(!carriable(&envelope_with([9; 16], 40)) && !carriable(b"EDMRx") && !carriable(&[]));
+        assert!(!carriable(&vec![0x41; relay::MAX_INNER + 1]));
         assert!(carriable(b"EDMT\x02\x01 sealed pair frame") && carriable(&[0x41; relay::MAX_INNER]));
+        // A carrier without a grant holds no route, carries nothing and has no proof due.
+        let mut carrier = ParticipantCarrier::holding([7; 16]);
+        assert!(carrier.route().is_none() && !carrier.proved() && !carrier.hold_ack(&[0; 8]));
         carrier.invalidate();
         assert_eq!(carrier.nonce(), [0; 16]);
     }
@@ -262,6 +286,9 @@ mod tests {
     fn a_participant_watches_its_carriers_nonces_and_forgets_them_on_invalidate() {
         let mut participant = Participant::holding([7; 16]);
         assert_eq!(participant.nonces(), [[7; 16], [0; 16]]);
+        // A nonce without a route is no route's: the forwarder's (step S5).
+        assert!(participant.addressed(&envelope_with([7; 16], 40)).is_none());
+        assert!(participant.carrier(0).is_none() && participant.carrying(&[1; MEMBER_ID]).is_none());
         participant.invalidate();
         assert_eq!(participant.nonces(), [[0; 16]; NONCES]);
         assert_eq!(Participant::new().nonces(), [[0; 16]; NONCES]);

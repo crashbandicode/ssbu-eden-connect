@@ -1,0 +1,138 @@
+//! Plan step S4: the endpoint side of a relayed pair. A member that holds a grant for one
+//! of its pairs proves the path through the named relay, then carries the pair's frames
+//! through it: the pair seals each frame end to end as it always does (the relay never
+//! holds a pair key); the core's `EndpointPath` wraps that sealed frame for the one hop to
+//! the relay, and opens what the relay forwards. Wire, limits and checks are the core's.
+//!
+//! Path choice: a link goes through the relay only while it is on the host path (its
+//! direct route was given up) and this route is proved; the creator's hub stays beneath
+//! it. The direct path never comes here. Return to direct is the existing recovery
+//! (step S7 adds the release of the grant).
+
+use std::net::SocketAddrV4;
+
+use eden_mainline_adapter::secure::{
+    member_control::{MemberControl, Roster},
+    pair_session::{PairSession, PAIR_OVERHEAD},
+    relay::{Consent, EndpointPath, FrameClass, MAX_FRAME},
+};
+
+use super::{carriable, Carrier, Id, Nonce};
+
+/// A pair's sealed delivery acknowledgement: the pair header and tag around one u64.
+pub(crate) const ACK_FRAME: usize = PAIR_OVERHEAD + 8;
+
+/// One relay route's two links on this member: the relayed pair's session, and the
+/// session of this member's direct link to the relay (the leg).
+pub(crate) struct Ends<'a> {
+    pub(crate) pair: &'a PairSession,
+    pub(crate) leg: &'a mut PairSession,
+    pub(crate) roster: &'a Roster,
+    pub(crate) consent: Consent,
+}
+
+/// What an envelope from the relay was.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Opened {
+    /// A path proof; its answer (in the carrier's buffer, this long) goes back to the relay.
+    Reply(SocketAddrV4, usize),
+    /// A path proof that needs no answer.
+    Proof,
+    /// A pair frame, now in `out` at this length, for the pair to open as from the host.
+    Frame(usize),
+}
+
+/// A route through one consenting member of this room, over the core's `EndpointPath`.
+/// Heap only: made when the grant arrives.
+#[derive(Default)]
+pub(crate) struct ParticipantCarrier {
+    nonce: Nonce,
+    /// The far endpoint of the relayed pair.
+    member: Id,
+    path: Option<Box<EndpointPath>>,
+    /// Envelopes are built here, up to the core's outer bound.
+    out: Option<Box<[u8; MAX_FRAME]>>,
+    /// The newest delivery acknowledgement for the far endpoint, for this pass's turn.
+    ack: Option<(usize, [u8; ACK_FRAME])>,
+    /// Since when the oldest frame sent through the relay waits for an acknowledgement.
+    pub(crate) waiting: Option<u64>,
+    /// Envelopes under this nonce that did not open: tampered, replayed, out of scope.
+    pub(crate) rejected: u32,
+}
+
+impl ParticipantCarrier {
+    /// The far endpoint and the relay of the route held: None without a grant.
+    pub(crate) fn route(&self) -> Option<(Id, Id)> {
+        self.path.as_deref().map(|path| (self.member, path.relay()))
+    }
+
+    pub(crate) fn proved(&self) -> bool { self.path.as_deref().is_some_and(EndpointPath::proved) }
+
+    /// Keeps the newest acknowledgement for the far endpoint while the route is proved.
+    pub(crate) fn hold_ack(&mut self, frame: &[u8]) -> bool {
+        if !self.proved() || frame.len() > ACK_FRAME { return false; }
+        let mut held = [0; ACK_FRAME];
+        held[..frame.len()].copy_from_slice(frame);
+        self.ack = Some((frame.len(), held));
+        true
+    }
+
+    pub(crate) fn take_ack(&mut self) -> Option<(usize, [u8; ACK_FRAME])> { self.ack.take() }
+
+    /// The proof answer `open` left in the buffer, this long.
+    pub(crate) fn reply(&self, n: usize) -> Option<&[u8]> { self.out.as_deref()?.get(..n) }
+
+    /// An envelope from the relay under this carrier's nonce.
+    pub(crate) fn open(&mut self, ends: Ends<'_>, now: u64, from: SocketAddrV4, datagram: &[u8], out: &mut [u8]) -> Option<Opened> {
+        let opened = self.open_inner(ends, now, from, datagram, out);
+        if opened.is_none() { self.rejected = self.rejected.saturating_add(1); }
+        opened
+    }
+
+    fn open_inner(&mut self, ends: Ends<'_>, now: u64, from: SocketAddrV4, datagram: &[u8], out: &mut [u8]) -> Option<Opened> {
+        let (path, buffer) = (self.path.as_deref_mut()?, self.out.as_deref_mut()?);
+        let room = (ends.roster, ends.consent);
+        let leg = ends.leg.relay_leg()?;
+        if datagram.get(6) == Some(&(FrameClass::Proof as u8)) {
+            return match path.open_proof(room, leg, (from, datagram), now, buffer)? {
+                Some(n) => Some(Opened::Reply(from, n)),
+                None => Some(Opened::Proof),
+            };
+        }
+        let (_, n) = path.open_frame(ends.pair, room, leg, from, datagram, out)?;
+        Some(Opened::Frame(n))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holding(nonce: Nonce) -> Self { Self { nonce, ..Self::default() } }
+}
+
+impl Carrier for ParticipantCarrier {
+    fn nonce(&self) -> Nonce { self.nonce }
+
+    fn grant(&mut self, member: &Id, pair: &mut PairSession, control: &mut MemberControl, consent: Consent, material: &[u8], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
+        let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
+        let Some(path) = pair.open_relay_grant(control, consent, material, now, &mut fill) else { return false };
+        // The nonce is learnt from the first proof this end sends (the core keeps the scope).
+        // Straight onto the heap: no 1,144-byte frame on the worker's stack.
+        let out = vec![0u8; MAX_FRAME].into_boxed_slice().try_into().ok();
+        *self = Self { member: *member, path: Some(Box::new(path)), out, ..Self::default() };
+        true
+    }
+
+    fn prove(&mut self, ends: Ends<'_>, now: u64) -> Option<(SocketAddrV4, &[u8])> {
+        let (path, buffer) = (self.path.as_deref_mut()?, self.out.as_deref_mut()?);
+        let (to, n) = path.prove((ends.roster, ends.consent), ends.leg.relay_leg()?, now, buffer)?;
+        if self.nonce == [0; 16] { self.nonce.copy_from_slice(&buffer[8..24]); }
+        Some((to, &buffer[..n]))
+    }
+
+    fn queue(&mut self, ends: Ends<'_>, class: FrameClass, inner: &[u8]) -> Option<(SocketAddrV4, &[u8])> {
+        if !carriable(inner) { return None; }
+        let (path, buffer) = (self.path.as_deref_mut()?, self.out.as_deref_mut()?);
+        let (to, n) = path.wrap_frame(ends.pair, (ends.roster, ends.consent), ends.leg.relay_leg()?, class, inner, buffer)?;
+        Some((to, &buffer[..n]))
+    }
+
+    fn invalidate(&mut self) { *self = Self { rejected: self.rejected, ..Self::default() }; }
+}
