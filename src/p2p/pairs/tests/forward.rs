@@ -386,6 +386,35 @@ fn the_relay_watches_its_grants_nonce_from_its_endpoints_and_forgets_it_on_withd
     assert_eq!(relayed.dropped(), before + 1);
 }
 
+/// The join of S3 with S5: the console's row (handed over by the worker) builds the
+/// forwarder, the consent snapshot opened on the member control (EDMI 13) reaches it, and the
+/// grant (EDMI 14) then installs; the row Off ends it at once.
+#[test]
+fn the_row_and_the_opened_snapshot_reach_the_forwarder_through_the_member_controls() {
+    let mut room = Room::of(3);
+    room.settle();
+    let roster = room.members[RELAY].pairs.roster.unwrap();
+    let grant = room.members[RELAY].pairs.control.grant();
+    let mut pool = AllocationPool::new(roster, grant.room, grant.coordinator_generation, 4).unwrap();
+    let mut wire = [0; 1024];
+    let n = room.members[RELAY].pairs.control.seal_relay_intent(true, &mut wire).unwrap();
+    let intent = seat(&mut room, RELAY).open_relay_intent(&wire[..n]).unwrap();
+    assert_eq!(pool.record_intent(intent), Some(true));
+    room.members[RELAY].pairs.relay_consent(true);
+    let (own, now) = (room.members[RELAY].room, room.now);
+    let n = seat(&mut room, RELAY).seal_relay_consent(pool.consent(), &mut wire).unwrap();
+    room.members[RELAY].pairs.control(&wire[..n], own, now, &mut noise, &mut |_, _| true).unwrap();
+    let ends = ENDS.map(|at| room.members[at].id);
+    let options = [RouteOption { relay: room.members[RELAY].id, leg_rtt_ms: [8, 9], spare_bytes_per_second: 16_000 }];
+    let slot = pool.allocate(ends, &options, &mut random).unwrap();
+    let n = pool.seal_grant(slot, seat(&mut room, RELAY), &mut wire).unwrap();
+    room.members[RELAY].pairs.control(&wire[..n], own, now, &mut noise, &mut |_, _| true).unwrap();
+    assert_eq!(room.members[RELAY].pairs.relaying(), 2, "installed with the snapshot S3 opened");
+    room.members[RELAY].pairs.relay_consent(false);
+    assert_eq!(room.members[RELAY].pairs.relaying(), 0);
+    assert_eq!(room.members[RELAY].pairs.participant.as_deref().unwrap().forwarded(), [None, None]);
+}
+
 #[test]
 fn the_relay_leaving_stops_forwarding_at_once() {
     let mut relayed = Relayed::new();
