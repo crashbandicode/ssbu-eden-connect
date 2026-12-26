@@ -184,3 +184,61 @@ fn a_consent_change_drops_the_proof_and_closes_the_collection() {
     assert!(room.coordinator().routes().asking().is_none());
     assert_eq!(room.coordinator().routes().evidence.proved, [0; 8]);
 }
+
+#[test]
+fn a_late_third_report_cannot_reprove_a_leg_lost_during_collection() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    room.held = Some((room.members[2].id, Vec::new()));
+    fall(&mut room, 1, 2);
+    room.announce();
+    assert_eq!(counts(&room), (1, 3, 2));
+    assert!(proved(&room, 0, 1));
+    fall(&mut room, 0, 1);
+    assert!(!proved(&room, 0, 1));
+    // Before the next pass replaces the collection, an unrelated reply
+    // rebuilds the cumulative graph including the old mutual edge.
+    release_held(&mut room);
+    assert_eq!(counts(&room), (1, 3, 3));
+    assert!(!proved(&room, 0, 1));
+    assert!(proved(&room, 0, 2));
+    assert_eq!(room.announce().grants, 0);
+}
+
+#[test]
+fn a_deferred_snapshot_does_not_spend_the_stranded_observation() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    fall(&mut room, 1, 2);
+    let budget = crate::reliable::Budget::default();
+    let full = budget.packet(&vec![0; 1024 * 1024]).unwrap();
+    room.hub.announce(&budget, Some(room.generation), HOST, &mut |_| true,
+        &mut |_, _| panic!("nothing fits while full"));
+    assert_eq!(counts(&room), (0, 0, 0));
+    drop(full);
+    room.announce();
+    assert_eq!(counts(&room), (1, 3, 3));
+    assert_eq!(room.announce().grants, 3);
+}
+
+#[test]
+fn blocked_members_queue_only_the_latest_collection_answer() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    room.deaf = true;
+    fall(&mut room, 1, 2);
+    room.announce();
+    assert_eq!(counts(&room), (1, 3, 0));
+    fall(&mut room, 0, 2);
+    room.announce();
+    assert_eq!(counts(&room), (2, 6, 0));
+    for member in &room.members {
+        assert_eq!(member.pairs.outbox.iter().filter(|frame| frame.len() == REACH_FRAME).count(), 1);
+    }
+    room.deaf = false;
+    room.pass();
+    assert_eq!(counts(&room), (2, 6, 3));
+}

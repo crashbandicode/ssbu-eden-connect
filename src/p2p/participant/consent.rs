@@ -16,7 +16,7 @@
 //! when nothing earlier is waiting in the member's outbox, so the coordinator's control
 //! never sees it ahead of an older frame.
 use eden_mainline_adapter::secure::{
-    member_control::{MemberControl, Roster, RELAY_CONSENT_BYTES, RELAY_INTENT_BYTES},
+    member_control::{MemberControl, Roster, CONTROL_OVERHEAD, RELAY_CONSENT_BYTES, RELAY_INTENT_BYTES},
     relay::{AllocationPool, Consent},
 };
 
@@ -34,6 +34,9 @@ pub(crate) struct Member {
     said: Option<(u64, bool)>,
     /// The coordinator's snapshot for this member's current roster, once one came.
     consent: Option<Consent>,
+    /// Identifies just the most recently sealed reachability response in the
+    /// ordered outbox. The prefix includes this control's unique send sequence.
+    reach: Option<[u8; CONTROL_OVERHEAD]>,
     /// Intents the sink took (for the trace and the tests).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) sent: u32,
@@ -49,6 +52,20 @@ pub(crate) struct Fence {
 }
 
 impl Member {
+    pub(crate) fn discard_reach(&mut self, outbox: &mut std::collections::VecDeque<Box<[u8]>>) {
+        if let Some(prefix) = self.reach.take() {
+            outbox.retain(|frame| !frame.starts_with(&prefix));
+        }
+    }
+
+    /// Only the newest collection can still accept a report. A blocked sink
+    /// must not grow the queue by one answer for each superseded collection.
+    pub(crate) fn queue_reach(&mut self, outbox: &mut std::collections::VecDeque<Box<[u8]>>, frame: &[u8]) {
+        self.discard_reach(outbox);
+        self.reach = frame.get(..CONTROL_OVERHEAD).and_then(|prefix| prefix.try_into().ok());
+        outbox.push_back(frame.into());
+    }
+
     /// What this member should say now for `generation` with the row `on`: None, or the
     /// permit. A permit On is said once per generation; a withdrawal only when this
     /// generation's coordinator took an On from it. With the row Off and no On said,
@@ -89,7 +106,7 @@ impl Member {
 
     /// The control this was said on is gone (left, or replaced by a new host's): nothing
     /// said on it counts any more.
-    pub(crate) fn clear(&mut self) { (self.said, self.consent) = (None, None); }
+    pub(crate) fn clear(&mut self) { (self.said, self.consent, self.reach) = (None, None, None); }
 
     /// The coordinator's last snapshot for the current roster (step S5 reads it).
     #[cfg_attr(not(test), allow(dead_code))]

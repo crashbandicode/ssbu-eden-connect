@@ -247,6 +247,9 @@ pub(crate) struct Routes {
 pub(crate) struct Asking {
     reports: Reports,
     asked: u8,
+    // Reports::graph returns the entire collection, including rows filed before
+    // a fallback. No later row in that collection may revive the lost edge.
+    invalidated: [u8; MEMBERS],
 }
 
 impl Routes {
@@ -337,6 +340,9 @@ impl consent::Coordinator {
             PAIR_FALLBACK => {
                 Evidence::set(&mut routes.fallen, a, b, true);
                 Evidence::set(&mut routes.evidence.proved, a, b, false);
+                if let Some(asking) = routes.asking.as_deref_mut() {
+                    Evidence::set(&mut asking.invalidated, a, b, true);
+                }
             }
             PAIR_DATA if Evidence::bit(&routes.fallen, a, b) => {
                 // A new observation of a pair without a direct path asks for a collection (S6c).
@@ -388,13 +394,20 @@ impl consent::Coordinator {
     /// scope, if one is open.
     #[inline(never)]
     pub(crate) fn collect(&mut self, seated: &[Id], entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> Option<Collection> {
-        if std::mem::take(&mut self.routes.wanted) && self.needed(seated) {
+        if self.routes.wanted {
+            if !self.needed(seated) {
+                // A full reliable budget can defer the consent snapshot. Do not
+                // lose the sole observation while eligible seats wait for it.
+                self.routes.wanted = self.needed(self.roster.members());
+                return self.routes.asking();
+            }
             let mut nonce = [0; 16];
             let collection = Collection { room: self.routes.room, term: self.routes.term, roster_generation: self.roster.generation(), nonce };
             // No entropy now: asked again on the next pass.
-            if !entropy(&mut nonce) { self.routes.wanted = true; return self.routes.asking(); }
+            if !entropy(&mut nonce) { return self.routes.asking(); }
             if let Some(reports) = Reports::new(Collection { nonce, ..collection }, self.roster) {
-                self.routes.asking = Some(Box::new(Asking { reports, asked: 0 }));
+                self.routes.asking = Some(Box::new(Asking { reports, asked: 0, invalidated: [0; MEMBERS] }));
+                self.routes.wanted = false;
                 self.routes.collections = self.routes.collections.saturating_add(1);
             }
         }
@@ -436,7 +449,9 @@ impl consent::Coordinator {
         let chair = members.binary_search(&self.roster.coordinator()).unwrap_or(MEMBERS);
         let eligible = (0..members.len()).filter(|index| *index != chair).fold(0u8, |mask, index| mask | 1 << index);
         if let Some(graph) = asking.reports.graph(eligible) {
-            for (row, edges) in self.routes.evidence.proved.iter_mut().zip(graph.fields().0) { *row |= edges; }
+            for ((row, edges), lost) in self.routes.evidence.proved.iter_mut().zip(graph.fields().0).zip(asking.invalidated) {
+                *row |= edges & !lost;
+            }
         }
         true
     }

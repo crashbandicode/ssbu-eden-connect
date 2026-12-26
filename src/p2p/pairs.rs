@@ -2251,6 +2251,7 @@ impl Pairs {
             // A grant is the old roster's pool's (step S7): every route goes now, to the host
             // beneath it, whoever left (a relay that departed included).
             drop_routes(party, &mut self.links, send);
+            party.member.discard_reach(&mut self.outbox);
             party.member.roster();
             // The row was On before this member had any relay state: its forwarder (S5).
             if self.relay_on { party.set_relay(member, true); }
@@ -2284,6 +2285,7 @@ impl Pairs {
         // its key. Until this frame a guest has a key and no vote.
         if let Some(cohort) = self.elector.as_ref().and_then(|elector| self.control.open_voter_roster(elector.voter(), frame)) {
             allocate::discard_report(&mut self.outbox);
+            if let Some(party) = self.participant.as_deref_mut() { party.member.discard_reach(&mut self.outbox); }
             self.attempt(cohort, now);
             return Ok(());
         }
@@ -2303,10 +2305,13 @@ impl Pairs {
                     // The coordinator's reachability collection (step S6c): this member's
                     // report from its own pairs' direct evidence, in order behind anything
                     // older for the host. Nothing while a hand-over runs.
-                    if self.succession.is_none() {
-                        if let Some(roster) = self.roster {
+                    let voting = self.joint.as_deref().is_some_and(|joint| now.saturating_sub(joint.since) <= HAND_OVER_MS);
+                    if self.succession.is_none() && !voting {
+                        if let (Some(roster), Some(party)) = (self.roster, self.participant.as_deref_mut()) {
                             let mut evidence = self.links.iter().filter_map(|link| link.session.direct_evidence());
-                            if let Some(n) = allocate::answer(&mut self.control, &roster, message, &mut evidence, now, &mut self.frame[..]) { self.outbox.push_back(self.frame[..n].into()); }
+                            if let Some(n) = allocate::answer(&mut self.control, &roster, message, &mut evidence, now, &mut self.frame[..]) {
+                                party.member.queue_reach(&mut self.outbox, &self.frame[..n]);
+                            }
                         }
                     }
                 } else if (self.succession.is_some() || self.elector.is_some()) && !self.recertifying(message, now) && self.succession.is_some() { self.host_said(message, now); }
@@ -2351,6 +2356,7 @@ impl Pairs {
                 } else if party.control(&mut self.control, frame) {
                     if party.member.consent() != snapshot {
                         allocate::discard_report(&mut self.outbox);
+                        party.member.discard_reach(&mut self.outbox);
                         // A new consent snapshot (a member's row Off or On): the core dropped
                         // every grant with it (step S7). Each relayed pair is on the host now.
                         drop_routes(party, &mut self.links, send);
@@ -2508,6 +2514,7 @@ impl Pairs {
             Some(PRIOR_COHORT) => {
                 let room = self.control.grant().room;
                 allocate::discard_report(&mut self.outbox);
+                if let Some(party) = self.participant.as_deref_mut() { party.member.discard_reach(&mut self.outbox); }
                 self.joint = prior_of(room, message).map(|prior| Box::new(Joint { since: now, prior, next: None, voted: false, halves: [None, None] }));
                 true
             }
