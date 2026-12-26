@@ -588,6 +588,8 @@ enum {
     EDEN_ROOM_M3B_RELAY_INNER = 1080, EDEN_ROOM_M3B_RELAY_FRAME = 1144,
     EDEN_ROOM_M3B_RELAY_INTENT = 49, EDEN_ROOM_M3B_RELAY_CONSENT = 57,
     EDEN_ROOM_M3B_RELAY_GRANT = 304,
+    EDEN_ROOM_M3B_ROUTE_REPORT_KIND = 15, EDEN_ROOM_M3B_RELAY_RELEASE_KIND = 16,
+    EDEN_ROOM_M3B_ROUTE_REPORT = 74, EDEN_ROOM_M3B_RELAY_RELEASE = 72,
     EDEN_ROOM_M3B_RELAY_PROOF = 1, EDEN_ROOM_M3B_RELAY_CONTROL = 2, EDEN_ROOM_M3B_RELAY_DATA = 3,
 };
 typedef struct eden_room_m3b_relay_pool eden_room_m3b_relay_pool;
@@ -633,6 +635,44 @@ void eden_room_m3b_relay_consent_stop(eden_room_m3b_relay_consent*);
 uint32_t eden_room_m3b_relay_allocate(eden_room_m3b_relay_pool*, const uint8_t endpoints[2][16],
     const eden_room_m3b_relay_option*, size_t count, const eden_room_m3b_relay_standby*,
     eden_room_v3_entropy, void* entropy_context, eden_room_m3b_relay_choice*);
+/* Use current authenticated reachability options. Metrics come from admitted
+   reports and the other fields of the options are ignored for reported ranking. */
+uint32_t eden_room_m3b_relay_allocate_reported(eden_room_m3b_relay_pool*, const uint8_t endpoints[2][16],
+    const eden_room_m3b_relay_option*, size_t count, const eden_room_m3b_relay_standby*, uint64_t now,
+    eden_room_v3_entropy, void* entropy_context, eden_room_m3b_relay_choice*);
+typedef struct eden_room_m3b_relay_release_receipt eden_room_m3b_relay_release_receipt;
+typedef struct {
+    uint64_t report_throttled, release_unapplied, release_throttled;
+} eden_room_m3b_relay_feedback_counts;
+/* RTTs are in authenticated roster order. Own and unused entries are zero.
+   Use zero spare immediately on local withdrawal, even before the new consent
+   snapshot arrives. Keep sealed frames in control order across backpressure. */
+uint32_t eden_room_m3b_relay_report_seal(eden_room_m2_control*, const eden_room_m3b_relay_consent*,
+    const uint16_t rtt_ms[8], uint16_t spare_bytes_per_second, uint64_t now,
+    uint8_t out[EDEN_ROOM_M3B_ROUTE_REPORT]);
+/* A report delivered before the receive interval opens returns NO_RESULT.
+   The most recent authenticated row is retained until the next ranking slot. */
+uint32_t eden_room_m3b_relay_report_accept(eden_room_m3b_relay_pool*, eden_room_m2_control*,
+    const uint8_t report[EDEN_ROOM_M3B_ROUTE_REPORT], uint64_t now);
+uint32_t eden_room_m3b_relay_path_release_seal(const eden_room_m3b_relay_path*, eden_room_m2_control*,
+    uint64_t now, uint8_t out[EDEN_ROOM_M3B_RELAY_RELEASE]);
+uint32_t eden_room_m3b_relay_forwarder_release_seal(const eden_room_m3b_relay_forwarder*, eden_room_m2_control*,
+    uint32_t standby, uint64_t now, uint8_t out[EDEN_ROOM_M3B_RELAY_RELEASE]);
+/* A successful accept frees the exact grant. Fan out once to the other live
+   grant participants. Free the receipt after sealing their notices. */
+uint32_t eden_room_m3b_relay_release_accept(eden_room_m3b_relay_pool*, eden_room_m2_control*,
+    const uint8_t release[EDEN_ROOM_M3B_RELAY_RELEASE], uint64_t now, eden_room_m3b_relay_release_receipt** out);
+uint32_t eden_room_m3b_relay_release_notice_seal(eden_room_m3b_relay_release_receipt*, eden_room_m2_control*,
+    uint8_t out[EDEN_ROOM_M3B_RELAY_RELEASE]);
+/* Pass up to six live endpoint paths (current and standby) and an optional
+   forwarder. For each set bit 0–5 drop the matching indexed endpoint path
+   and run its pair route-loss handling. Bit 8 reports that the core cleared
+   the matching forwarder grant and its queue. With no match this is a no-op. */
+uint32_t eden_room_m3b_relay_release_notice_open(eden_room_m2_control*,
+    const uint8_t notice[EDEN_ROOM_M3B_RELAY_RELEASE], const eden_room_m3b_relay_path* const* paths,
+    size_t count, eden_room_m3b_relay_forwarder*, uint32_t* matched_paths);
+void eden_room_m3b_relay_release_receipt_stop(eden_room_m3b_relay_release_receipt*);
+uint32_t eden_room_m3b_relay_feedback_stats(const eden_room_m3b_relay_pool*, eden_room_m3b_relay_feedback_counts*);
 uint32_t eden_room_m3b_relay_release(eden_room_m3b_relay_pool*, uint64_t serial);
 uint32_t eden_room_m3b_relay_grant(const eden_room_m3b_relay_pool*, eden_room_m2_control*,
     uint8_t slot, uint32_t standby, uint8_t out[304]);

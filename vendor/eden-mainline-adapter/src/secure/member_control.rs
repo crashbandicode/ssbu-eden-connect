@@ -16,6 +16,8 @@ use super::control::Grant;
 use super::migration::{MigrationState, SNAPSHOT_BYTES};
 use super::pair_session::PairSession;
 use super::pairs::PairIdentity;
+use super::relay::{Consent, ReleaseKey, Scope, RELAY_RELEASE_KIND, ROUTE_REPORT_KIND};
+use super::relay::feedback::{MIN_INTERVAL_MS, ReleaseWindow, RouteReport, RELAY_RELEASE_BODY};
 
 const HEADER_BYTES: usize = 16;
 const TAG_BYTES: usize = 16;
@@ -168,7 +170,104 @@ const RELAY_INTENT_KIND: u8 = 12;
 const RELAY_CONSENT_KIND: u8 = 13;
 const RELAY_ROUTE_KIND: u8 = 14;
 
+pub(super) struct RelayControlScope {
+    pub room: [u8; 16],
+    pub term: u64,
+    pub roster: Roster,
+    pub member: MemberId,
+}
+
+#[derive(Default)]
+struct RelayFeedbackTx {
+    report: Option<(u64, RouteReport)>,
+    releases: ReleaseWindow,
+}
+
 impl MemberControl {
+    pub(super) fn relay_feedback_scope(&self, side: MemberSide) -> Option<RelayControlScope> {
+        let roster = self.roster?;
+        if self.side != side || side == MemberSide::Coordinator && !self.is_current_relay_roster(roster) {
+            return None;
+        }
+        let (local, remote) = self.authority_members()?;
+        let member = if side == MemberSide::Member { local } else { remote };
+        (member != roster.coordinator()).then_some(RelayControlScope {
+            room: self.grant.room,
+            term: self.grant.coordinator_generation,
+            roster,
+            member,
+        })
+    }
+
+    pub(super) fn seal_relay_feedback(&mut self, kind: u8, body: &[u8], out: &mut [u8]) -> Option<usize> {
+        self.seal(kind, body, out)
+    }
+
+    pub(super) fn open_relay_feedback<const N: usize>(&mut self, frame: &[u8], kind: u8) -> Option<[u8; N]> {
+        let mut body = [0; N];
+        let sequence = self.open(frame, kind, &mut body)?;
+        // Consumed authenticated messages share the ordered EDMI sequence even
+        // when local policy subsequently declines the report or release.
+        self.rx = sequence;
+        Some(body)
+    }
+
+    /// Samples come from existing direct traffic. Keep the sealed bytes across
+    /// backpressure and queue them in order with other member controls.
+    pub fn seal_route_report(
+        &mut self, consent: Consent, rtt_ms: [u16; 8], spare: u16, now: u64, out: &mut [u8],
+    ) -> Option<usize> {
+        let channel = self.relay_feedback_scope(MemberSide::Member)?;
+        if !consent.belongs_to(&channel.roster, channel.room, channel.term) {
+            return None;
+        }
+        let members = channel.roster.members();
+        let own = members.binary_search(&channel.member).ok()?;
+        let spare = if consent.allows(&channel.roster, channel.member) {
+            spare.min(super::relay::FORWARD_LIMIT)
+        } else {
+            0
+        };
+        let report = RouteReport {
+            term: channel.term, roster: channel.roster.generation(), revision: consent.revision,
+            spare, rtt: rtt_ms,
+        };
+        if !report.valid_legs(own, members.len()) {
+            return None;
+        }
+        if self.relay_feedback_tx.as_ref().and_then(|state| state.report).is_some_and(|(last, previous)| {
+            now < last.saturating_add(MIN_INTERVAL_MS) || !report.changed(previous)
+        }) {
+            return None;
+        }
+        let len = self.seal_relay_feedback(ROUTE_REPORT_KIND, &report.encode(), out)?;
+        self.relay_feedback_tx.get_or_insert_default().report = Some((now, report));
+        Some(len)
+    }
+
+    pub(super) fn seal_relay_release(
+        &mut self, scope: Scope, local: MemberId, promoted: Option<u64>, now: u64, out: &mut [u8],
+    ) -> Option<usize> {
+        let channel = self.relay_feedback_scope(MemberSide::Member)?;
+        let generation = channel.roster.generation();
+        let current = scope.term == channel.term && (scope.roster == generation || promoted == Some(generation));
+        let standby = scope.transfer != [0; 32] && Some(scope.term) == channel.term.checked_add(1)
+            && scope.roster == generation;
+        if (scope.room, local) != (channel.room, channel.member) || !(current || standby)
+            || self.relay_feedback_tx.as_ref().is_some_and(|state| !state.releases.available(now))
+        {
+            return None;
+        }
+        let len = self.seal_relay_feedback(RELAY_RELEASE_KIND, &ReleaseKey::from_scope(scope).encode(), out)?;
+        self.relay_feedback_tx.get_or_insert_default().releases.spend(now);
+        Some(len)
+    }
+
+    pub fn open_relay_release_notice(&mut self, frame: &[u8]) -> Option<ReleaseKey> {
+        self.relay_feedback_scope(MemberSide::Member)?;
+        self.open_relay_feedback::<RELAY_RELEASE_BODY>(frame, RELAY_RELEASE_KIND).map(ReleaseKey::decode)
+    }
+
     pub fn seal_relay_intent(&mut self, permit: bool, out: &mut [u8]) -> Option<usize> {
         if self.side != MemberSide::Member || self.authority_members().is_none() {
             return None;
@@ -289,6 +388,7 @@ pub struct MemberControl {
     private_window: Option<Box<([u8; 32], u64)>>,
     former_chair_transfer: Option<[u8; 32]>,
     former_relay: Option<Box<FormerRelayTraffic>>,
+    relay_feedback_tx: Option<Box<RelayFeedbackTx>>,
     cohort: Option<[u8; 32]>,
     latest_snapshot: Option<Arc<()>>,
     adopted: Arc<std::sync::atomic::AtomicBool>,
@@ -337,6 +437,7 @@ impl MemberControl {
             private_window: None,
             former_chair_transfer: None,
             former_relay: None,
+            relay_feedback_tx: None,
             cohort: None,
             latest_snapshot: None,
             adopted: Arc::default(),

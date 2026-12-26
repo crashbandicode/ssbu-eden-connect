@@ -8,7 +8,7 @@ use crate::secure::{
     member_control::{MemberControl, RELAY_CONSENT_BYTES, RELAY_GRANT_BYTES, RELAY_INTENT_BYTES},
     pair_session::PairSession,
     relay::{self, AllocationPool, Consent, EndpointPath, FrameClass, MAX_FRAME, MAX_INNER,
-        RelayForwarder, RouteOption, Standby},
+        RelayForwarder, RouteOption, Standby, FeedbackStats, RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES, ReleaseReceipt},
 };
 
 fn result(value: bool) -> u32 {
@@ -120,6 +120,146 @@ pub unsafe extern "C" fn eden_room_m3b_relay_allocate(
     };
     let Some(serial) = serial else { return NO_RESULT; };
     *out = RelayChoice { slot: u32::from(slot), serial };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_allocate_reported(
+    pool: *mut AllocationPool, members: *const [[u8; 16]; 2],
+    options: *const RouteOption, count: usize, standby: *const Standby, now: u64,
+    entropy: Option<RandomFill>, context: *mut c_void, out: *mut RelayChoice,
+) -> u32 {
+    let (Some(pool), Some(members), Some(entropy)) = (
+        unsafe { pool.as_mut() }, unsafe { members.as_ref() }, entropy,
+    ) else { return INVALID; };
+    if count == 0 || count > 8 || options.is_null() || out.is_null() { return INVALID; }
+    let options = unsafe { slice::from_raw_parts(options, count) };
+    let standby = unsafe { standby.as_ref() };
+    let Some(slot) = pool.allocate_reported(*members, options, standby, now, &mut random(entropy, context))
+        else { return NO_RESULT; };
+    let serial = if standby.is_some() { pool.standby_serial(slot) } else { pool.allocation_serial(slot) };
+    let Some(serial) = serial else { return NO_RESULT; };
+    unsafe { out.write(RelayChoice { slot: u32::from(slot), serial }) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_report_seal(
+    control: *mut MemberControl, consent: *const Consent, rtt_ms: *const [u16; 8],
+    spare: u16, now: u64, out: *mut [u8; ROUTE_REPORT_BYTES],
+) -> u32 {
+    let (Some(control), Some(consent), Some(rtt)) = (
+        unsafe { control.as_mut() }, unsafe { consent.as_ref() }, unsafe { rtt_ms.as_ref() },
+    ) else { return INVALID; };
+    if out.is_null() { return INVALID; }
+    let mut frame = [0; ROUTE_REPORT_BYTES];
+    if control.seal_route_report(*consent, *rtt, spare, now, &mut frame).is_none() { return NO_RESULT; }
+    unsafe { out.write(frame) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_report_accept(
+    pool: *mut AllocationPool, control: *mut MemberControl, frame: *const [u8; ROUTE_REPORT_BYTES], now: u64,
+) -> u32 {
+    let (Some(pool), Some(control), Some(frame)) = (
+        unsafe { pool.as_mut() }, unsafe { control.as_mut() }, unsafe { frame.as_ref() },
+    ) else { return INVALID; };
+    result(pool.accept_route_report(control, frame, now))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_path_release_seal(
+    path: *const EndpointPath, control: *mut MemberControl, now: u64, out: *mut [u8; RELAY_RELEASE_BYTES],
+) -> u32 {
+    let (Some(path), Some(control)) = (unsafe { path.as_ref() }, unsafe { control.as_mut() })
+        else { return INVALID; };
+    if out.is_null() { return INVALID; }
+    let mut frame = [0; RELAY_RELEASE_BYTES];
+    if path.seal_release(control, now, &mut frame).is_none() { return NO_RESULT; }
+    unsafe { out.write(frame) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_release_seal(
+    relay: *const RelayForwarder, control: *mut MemberControl, standby: u32, now: u64,
+    out: *mut [u8; RELAY_RELEASE_BYTES],
+) -> u32 {
+    let (Some(relay), Some(control)) = (unsafe { relay.as_ref() }, unsafe { control.as_mut() })
+        else { return INVALID; };
+    if out.is_null() || standby > 1 { return INVALID; }
+    let mut frame = [0; RELAY_RELEASE_BYTES];
+    if relay.seal_release(control, standby == 1, now, &mut frame).is_none() { return NO_RESULT; }
+    unsafe { out.write(frame) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_release_accept(
+    pool: *mut AllocationPool, control: *mut MemberControl, frame: *const [u8; RELAY_RELEASE_BYTES],
+    now: u64, out: *mut *mut ReleaseReceipt,
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    unsafe { out.write(ptr::null_mut()) };
+    let (Some(pool), Some(control), Some(frame)) = (
+        unsafe { pool.as_mut() }, unsafe { control.as_mut() }, unsafe { frame.as_ref() },
+    ) else { return INVALID; };
+    let Some(receipt) = pool.accept_release(control, frame, now) else { return NO_RESULT; };
+    unsafe { out.write(Box::into_raw(Box::new(receipt))) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_release_notice_seal(
+    receipt: *mut ReleaseReceipt, control: *mut MemberControl, out: *mut [u8; RELAY_RELEASE_BYTES],
+) -> u32 {
+    let (Some(receipt), Some(control)) = (unsafe { receipt.as_mut() }, unsafe { control.as_mut() })
+        else { return INVALID; };
+    if out.is_null() { return INVALID; }
+    let mut frame = [0; RELAY_RELEASE_BYTES];
+    if receipt.seal_notice(control, &mut frame).is_none() { return NO_RESULT; }
+    unsafe { out.write(frame) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_release_notice_open(
+    control: *mut MemberControl, frame: *const [u8; RELAY_RELEASE_BYTES],
+    paths: *const *const EndpointPath, count: usize, relay: *mut RelayForwarder, matched_paths: *mut u32,
+) -> u32 {
+    if matched_paths.is_null() { return INVALID; }
+    unsafe { matched_paths.write(0) };
+    if count > 6 || (count != 0 && paths.is_null()) { return INVALID; }
+    let (Some(control), Some(frame)) = (unsafe { control.as_mut() }, unsafe { frame.as_ref() })
+        else { return INVALID; };
+    let Some(released) = control.open_relay_release_notice(frame) else { return NO_RESULT; };
+    let paths = if count == 0 { &[] } else { unsafe { slice::from_raw_parts(paths, count) } };
+    let mut matched = 0;
+    for (index, &path) in paths.iter().enumerate() {
+        if unsafe { path.as_ref() }.is_some_and(|path| path.matches_release(released)) {
+            matched |= 1 << index;
+        }
+    }
+    if unsafe { relay.as_mut() }.is_some_and(|relay| relay.apply_release(released)) {
+        matched |= 1 << 8;
+    }
+    unsafe { matched_paths.write(matched) };
+    OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_release_receipt_stop(receipt: *mut ReleaseReceipt) {
+    if !receipt.is_null() { drop(unsafe { Box::from_raw(receipt) }); }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_feedback_stats(
+    pool: *const AllocationPool, out: *mut FeedbackStats,
+) -> u32 {
+    let Some(pool) = (unsafe { pool.as_ref() }) else { return INVALID; };
+    if out.is_null() { return INVALID; }
+    unsafe { out.write(pool.feedback_stats()) };
     OK
 }
 

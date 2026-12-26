@@ -30,7 +30,12 @@ pub fn is_frame(frame: &[u8]) -> bool {
 const HEADER: usize = 48;
 const TAG: usize = 16;
 const MAGIC: &[u8; 5] = b"EDMR\x01";
-const FORWARD_LIMIT: u16 = 16 * 1024;
+pub(super) const FORWARD_LIMIT: u16 = 16 * 1024;
+
+pub(super) mod feedback;
+pub use feedback::{FeedbackStats, RELAY_RELEASE_BYTES, RELAY_RELEASE_KIND, ROUTE_REPORT_BYTES,
+    ROUTE_REPORT_KIND, ReleaseKey, ReleaseReceipt};
+use feedback::Feedback;
 const TICK_MS: u64 = 63;
 const TICKS: usize = 17;
 const MAX_QUEUE: usize = 7;
@@ -592,6 +597,7 @@ pub struct AllocationPool {
     allocations: [Option<Box<Allocation>>; 3],
     standby: [Option<Box<Allocation>>; 3],
     sequence: u64,
+    feedback: Option<Box<Feedback>>,
 }
 
 impl AllocationPool {
@@ -605,7 +611,7 @@ impl AllocationPool {
         Some(Self {
             roster, room, term, limit: usize::from((capacity - 1) / 2),
             consent: Consent::new(&roster, room, term, 1, 0)?,
-            allocations: [None, None, None], standby: [None, None, None], sequence: 0,
+            allocations: [None, None, None], standby: [None, None, None], sequence: 0, feedback: None,
         })
     }
 
@@ -637,19 +643,23 @@ impl AllocationPool {
     pub fn allocate(
         &mut self, endpoints: [MemberId; 2], routes: &[RouteOption], entropy: &mut impl Entropy,
     ) -> Option<u8> {
-        self.allocate_for(endpoints, routes, None, entropy)
+        self.allocate_for(endpoints, routes, None, None, entropy)
     }
 
     pub fn allocate_standby(
         &mut self, endpoints: [MemberId; 2], routes: &[RouteOption],
         standby: &Standby, entropy: &mut impl Entropy,
     ) -> Option<u8> {
-        if standby.room != self.room || standby.term != self.term.checked_add(1)?
-            || standby.roster != self.roster.generation()
-        {
-            return None;
-        }
-        self.allocate_for(endpoints, routes, Some(standby), entropy)
+        self.allocate_for(endpoints, routes, Some(standby), None, entropy)
+    }
+
+    /// Routes are independently proved reachability options. Only the report
+    /// received on a candidate's admitted control supplies ranking metrics.
+    pub fn allocate_reported(
+        &mut self, endpoints: [MemberId; 2], routes: &[RouteOption],
+        standby: Option<&Standby>, now: u64, entropy: &mut impl Entropy,
+    ) -> Option<u8> {
+        self.allocate_for(endpoints, routes, standby, Some(now), entropy)
     }
 
     /// Initialize the new coordinator's first pool with the consent carried
@@ -693,8 +703,14 @@ impl AllocationPool {
 
     fn allocate_for(
         &mut self, mut endpoints: [MemberId; 2], routes: &[RouteOption],
-        standby: Option<&Standby>, entropy: &mut impl Entropy,
+        standby: Option<&Standby>, reported_at: Option<u64>, entropy: &mut impl Entropy,
     ) -> Option<u8> {
+        if standby.is_some_and(|next| {
+            next.room != self.room || Some(next.term) != self.term.checked_add(1)
+                || next.roster != self.roster.generation()
+        }) {
+            return None;
+        }
         endpoints.sort_unstable();
         let active = self.allocations.iter().position(|item| {
             item.as_ref().is_some_and(|item| item.scope.endpoints == endpoints)
@@ -724,7 +740,10 @@ impl AllocationPool {
                 *destination = *route;
             }
         }
-        let relay = choose_relay(&self.roster, self.consent, endpoints, &available)?;
+        let relay = match reported_at {
+            Some(now) => self.choose_reported(endpoints, &available, now),
+            None => choose_relay(&self.roster, self.consent, endpoints, &available),
+        }?;
         let sequence = self.sequence.checked_add(1)?;
         let mut random = Zeroizing::new([0; 32]);
         entropy.fill(&mut random[..]).ok()?;
