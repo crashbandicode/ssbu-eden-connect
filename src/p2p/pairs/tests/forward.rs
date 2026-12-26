@@ -352,6 +352,40 @@ fn a_roster_change_or_an_endpoint_leaving_stops_forwarding_without_any_notice() 
     assert_eq!(relayed.dropped(), before + 1, "the inbox no longer keeps them");
 }
 
+/// Ruling 808: the relay's inbox keeps a transit envelope only under the installed grant's
+/// nonce (`RelayForwarder::grant_nonce`) and from one of that grant's endpoints; withdrawal
+/// clears the slot. The nonce routes only: the core still checks every envelope it is handed.
+#[test]
+fn the_relay_watches_its_grants_nonce_from_its_endpoints_and_forgets_it_on_withdrawal() {
+    let mut relayed = Relayed::new();
+    let nonce = relayed.paths[0].grant_nonce();
+    assert_eq!(nonce, relayed.paths[1].grant_nonce());
+    let ends = ENDS.map(|at| relayed.room.members[at].id);
+    let [current, standby] = relayed.room.members[RELAY].pairs.participant.as_deref().unwrap().forwarded();
+    let (watched, members) = current.expect("the installed grant is watched");
+    assert_eq!(watched, nonce);
+    assert!(members == ends || members == [ends[1], ends[0]]);
+    assert!(standby.is_none());
+    let (source, before) = (relayed.socket(ENDS[0]), relayed.dropped());
+    // From an endpoint under another nonce, or under the nonce from anywhere else: dropped.
+    let mut other = relayed.wrap(0, FrameClass::Data, &inner(64, 1));
+    other[8] ^= 1;
+    assert!(relayed.room.members[RELAY].pairs.inbox().offer(source, &other));
+    let wire = relayed.wrap(0, FrameClass::Data, &inner(64, 2));
+    assert!(relayed.room.members[RELAY].pairs.inbox().offer(stranger(), &wire));
+    assert_eq!(relayed.dropped(), before + 2);
+    // The real one is forwarded as before.
+    let sent = relayed.through(ENDS[0], &wire);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(relayed.open(1, &sent[0].1), Some((FrameClass::Data, inner(64, 2))));
+    // Withdrawal: both slots clear at once and the inbox keeps nothing more for them.
+    relayed.room.members[RELAY].pairs.set_relay(false);
+    assert_eq!(relayed.room.members[RELAY].pairs.participant.as_deref().unwrap().forwarded(), [None, None]);
+    let (wire, before) = (relayed.wrap(0, FrameClass::Data, &inner(64, 3)), relayed.dropped());
+    assert!(relayed.room.members[RELAY].pairs.inbox().offer(source, &wire));
+    assert_eq!(relayed.dropped(), before + 1);
+}
+
 #[test]
 fn the_relay_leaving_stops_forwarding_at_once() {
     let mut relayed = Relayed::new();

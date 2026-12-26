@@ -1271,12 +1271,16 @@ struct Queue {
     pairs: [Id; LINKS],
     /// The grant nonces of the relay routes this member is an endpoint of (zero: none).
     nonces: [Nonce; NONCES],
-    /// While this member forwards for two others: their proved addresses (step S5).
-    sources: [Option<SocketAddrV4>; 2],
+    /// While this member forwards for two others (step S5): each installed forwarding grant
+    /// (current, standby), its nonce and the proved addresses of its two endpoints.
+    forwarded: Forwarded,
     /// Source-only candidates. Shared HELD bound, always displaced by our own packets.
     transit: VecDeque<(SocketAddrV4, Box<[u8]>)>,
     held: VecDeque<(SocketAddrV4, Box<[u8]>)>,
 }
+
+/// Per forwarding grant slot (current, standby): its nonce and its endpoints' proved addresses.
+type Forwarded = [Option<(Nonce, [Option<SocketAddrV4>; 2])>; 2];
 
 struct Shared {
     queue: Mutex<Queue>,
@@ -1293,14 +1297,15 @@ pub(crate) struct Inbox(Arc<Shared>);
 
 impl Inbox {
     fn new() -> Self {
-        let queue = Queue { pairs: [[0; MEMBER_ID]; LINKS], nonces: [[0; 16]; NONCES], sources: [None; 2], transit: VecDeque::new(), held: VecDeque::new() };
+        let queue = Queue { pairs: [[0; MEMBER_ID]; LINKS], nonces: [[0; 16]; NONCES], forwarded: [None; 2], transit: VecDeque::new(), held: VecDeque::new() };
         Self(Arc::new(Shared { queue: Mutex::new(queue), dropped: AtomicU32::new(0) }))
     }
 
     /// Whether the relay envelope `datagram` was kept for this member's participant: a
-    /// well-formed one under a grant nonce it holds, or from a member it forwards for, while
-    /// the pass has room. Any other envelope is dropped and counted. Never the room
-    /// transport's either way.
+    /// well-formed one under a grant nonce it is an endpoint of, or under a forwarding grant's
+    /// nonce from one of that grant's two endpoints, while the pass has room. Any other
+    /// envelope is dropped and counted. Never the room transport's either way. A nonce only
+    /// routes: the core authenticates every envelope it is handed.
     pub(crate) fn offer_relay(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
         let kept = participant::nonce_of(datagram).is_some_and(|nonce| {
             // Only the room worker uses the queue; a lock it cannot take drops the datagram.
@@ -1308,7 +1313,8 @@ impl Inbox {
             if queue.nonces.iter().any(|held| held == nonce) {
                 return self.keep_own(&mut queue, from, datagram);
             }
-            if !queue.sources.contains(&Some(from)) || queue.held.len() + queue.transit.len() >= HELD {
+            let transit = queue.forwarded.iter().flatten().any(|(grant, sources)| grant[..] == *nonce && sources.contains(&Some(from)));
+            if !transit || queue.held.len() + queue.transit.len() >= HELD {
                 return false;
             }
             queue.transit.push_back((from, datagram.into()));
@@ -1335,14 +1341,15 @@ impl Inbox {
     /// A kept envelope that neither a carrier nor the forwarder took: counted with the others.
     fn missed(&self) { self.0.dropped.fetch_add(1, Relaxed); }
 
-    /// The proved addresses of the two members this member forwards for; None when it forwards
-    /// for nobody. Envelopes from anywhere else need a grant nonce of its own.
-    fn relay_from(&self, sources: [Option<SocketAddrV4>; 2]) {
+    /// The forwarding grants this member holds (current, standby): each one's nonce and its
+    /// endpoints' proved addresses; None for a slot without a grant. A change (install,
+    /// withdrawal, promotion, a new address) drops the transit lane, counted.
+    fn relay_from(&self, forwarded: Forwarded) {
         if let Ok(mut queue) = self.0.queue.try_lock() {
-            if queue.sources != sources {
+            if queue.forwarded != forwarded {
                 self.0.dropped.fetch_add(queue.transit.len() as u32, Relaxed);
                 queue.transit.clear();
-                queue.sources = sources;
+                queue.forwarded = forwarded;
             }
         }
     }
@@ -2041,10 +2048,11 @@ impl Pairs {
         let mut pairs = [[0; MEMBER_ID]; LINKS];
         for (slot, link) in pairs.iter_mut().zip(&self.links) { *slot = link.session.identity().pair; }
         let nonces = self.participant.as_deref().map_or([[0; 16]; NONCES], Participant::nonces);
-        // The members this one forwards for, at their proved addresses (step S5).
-        let forwarding = self.participant.as_deref().and_then(Participant::forwarding);
-        let sources = forwarding.map_or([None; 2], |members| members.map(|member| self.links.iter().find(|link| link.member == member).and_then(|link| link.route)));
-        self.inbox.relay_from(sources);
+        // Each forwarding grant's nonce (current and standby, step S5), with the proved
+        // addresses of that grant's own endpoints.
+        let slots = self.participant.as_deref().map_or([None; 2], Participant::forwarded);
+        let address = |member: Id| self.links.iter().find(|link| link.member == member).and_then(|link| link.route);
+        self.inbox.relay_from(slots.map(|slot| slot.map(|(nonce, members)| (nonce, members.map(&address)))));
         self.inbox.watch(pairs, nonces);
     }
 
@@ -3043,7 +3051,7 @@ impl Pairs {
         party.turn(now, send);
         // Endpoint work only (step S4); what this guest forwards for others waits for
         // `forward_transit` after the gameplay drain (step S5).
-        // A route's nonce is known from its first proof: the inbox keeps its envelopes from then.
+        // A route the turn dropped (leg lost, path invalid) takes its nonce out of the inbox.
         if party.nonces() != before { self.watch(); }
     }
 
@@ -4137,6 +4145,39 @@ mod tests {
     /// Step S5: the forwarder on real rooms, and the test-only direct block.
     mod forward;
 
+    /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
+    /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.
+    /// (No SSC caller installs a standby grant before plan step S8a, so the slots are set as
+    /// `Pairs::watch` derives them from `RelayForwarder::grant_nonce(false/true)`.)
+    #[test]
+    fn both_forwarding_slots_are_watched_by_nonce_and_endpoints_and_follow_promotion_and_withdrawal() {
+        let at = |last: u8| SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, last), 40_000);
+        let (x, y, z) = (at(1), at(2), at(3));
+        let (current, standby) = ([5; 16], [6; 16]);
+        let inbox = Inbox::new();
+        inbox.relay_from([Some((current, [Some(x), Some(y)])), Some((standby, [Some(x), Some(z)]))]);
+        assert!(inbox.offer_relay(y, &envelope(current)), "current grant, its endpoint");
+        assert!(inbox.offer_relay(z, &envelope(standby)), "standby grant registered before any envelope");
+        assert!(!inbox.offer_relay(z, &envelope(current)), "an endpoint of the other grant only");
+        assert!(!inbox.offer_relay(y, &envelope(standby)));
+        assert!(!inbox.offer_relay(x, &envelope([7; 16])), "an endpoint's address alone keeps nothing");
+        assert!(!inbox.offer_relay(stranger(), &envelope(current)), "a nonce alone keeps nothing");
+        assert_eq!(inbox.relay_dropped(), 4);
+        assert!(inbox.take().is_none(), "transit never enters the own lane");
+        // Promotion: the standby grant is now current, the old current grant is gone. What the
+        // transit lane held under the old slots is dropped and counted.
+        inbox.relay_from([Some((standby, [Some(x), Some(z)])), None]);
+        assert_eq!(inbox.relay_dropped(), 6);
+        assert!(inbox.transit().is_none());
+        assert!(inbox.offer_relay(z, &envelope(standby)));
+        assert!(!inbox.offer_relay(y, &envelope(current)));
+        // Withdrawal: both slots clear; nothing more is kept and the lane is emptied.
+        inbox.relay_from([None, None]);
+        assert_eq!(inbox.relay_dropped(), 8);
+        assert!(!inbox.offer_relay(z, &envelope(standby)));
+        assert!(inbox.transit().is_none() && inbox.take().is_none());
+    }
+
     #[test]
     fn a_relay_envelope_under_an_unknown_nonce_is_dropped_and_counted() {
         let inbox = Inbox::new();
@@ -4367,7 +4408,7 @@ mod tests {
         /// Both endpoints' relay turns until their paths are proved.
         fn prove(&mut self) {
             for _ in 0..8 {
-                // Both turns first: each end watches its nonce from its first proof on.
+                // Both turns first (each end watches its nonce from install on).
                 let mut turns = Vec::new();
                 for index in [D, B] {
                     let (now, mut sent) = (self.room.now, Vec::new());
@@ -4416,6 +4457,32 @@ mod tests {
     }
 
     fn hub_frames(sent: &[Wire]) -> usize { sent.iter().filter(|wire| matches!(wire, Wire::Hub(..))).count() }
+
+    /// Ruling 808: an endpoint watches its grant's nonce from install on, so the far end's
+    /// first proof is answered even when it arrives before this end sent any.
+    #[test]
+    fn an_endpoint_watches_its_grant_nonce_from_install_before_its_first_proof() {
+        let mut relayed = Relayed::new(hub_pair());
+        let nonce = |relayed: &Relayed, index: usize| relayed.room.members[index].pairs.participant.as_deref().unwrap().nonces()[0];
+        assert_ne!(nonce(&relayed, B), [0; 16], "registered at install");
+        assert_eq!(nonce(&relayed, B), nonce(&relayed, D), "one grant, one nonce");
+        let dropped = relayed.room.members[B].pairs.relay_dropped();
+        // Only D turns: its first proof reaches B, which has sent nothing yet.
+        let (now, mut sent) = (relayed.room.now, Vec::new());
+        relayed.room.members[D].pairs.participate(now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+        let proofs = envelopes(&sent);
+        assert_eq!(proofs.len(), 1);
+        let forwarded = relayed.hop(D, &proofs[0]);
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(forwarded[0].0, B);
+        let answer = relayed.arrive(B, &forwarded[0].1);
+        assert_eq!(envelopes(&answer).len(), 1, "B answers through the relay");
+        assert_eq!(relayed.room.members[B].pairs.relay_dropped(), dropped, "nothing dropped for an unknown nonce");
+        // The answer goes on through the relay as before; proving does not change the nonce.
+        let before = nonce(&relayed, B);
+        assert!(relayed.carry(B, answer).is_empty(), "proof flights go through the relay only");
+        assert_eq!(nonce(&relayed, B), before);
+    }
 
     #[test]
     fn a_relayed_pair_carries_sealed_frames_end_to_end_through_the_relay_and_not_the_host() {

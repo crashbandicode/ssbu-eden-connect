@@ -115,17 +115,19 @@ impl Carrier for ParticipantCarrier {
     fn grant(&mut self, member: &Id, (pair, control): (&mut PairSession, &mut MemberControl), consent: Consent, material: &[u8], now: u64, entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> bool {
         let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
         let Some(path) = pair.open_relay_grant(control, consent, material, now, &mut fill) else { return false };
-        // The nonce is learnt from the first proof this end sends (the core keeps the scope).
+        // The installed grant's routing hint (Ruling 808): the inbox keeps envelopes under it
+        // from install on, before any proof. It authenticates nothing: every envelope still
+        // opens only through the core's checks on the proved leg.
+        let nonce = path.grant_nonce();
         // Straight onto the heap: no 1,144-byte frame on the worker's stack.
         let out = vec![0u8; MAX_FRAME].into_boxed_slice().try_into().ok();
-        *self = Self { member: *member, path: Some(Box::new(path)), out, rejected: self.rejected, ..Self::default() };
+        *self = Self { nonce, member: *member, path: Some(Box::new(path)), out, rejected: self.rejected, ..Self::default() };
         true
     }
 
     fn prove(&mut self, ends: Ends<'_>, now: u64) -> Option<(SocketAddrV4, &[u8])> {
         let (path, buffer) = (self.path.as_deref_mut()?, self.out.as_deref_mut()?);
         let (to, n) = path.prove((ends.roster, ends.consent), ends.leg.relay_leg()?, now, buffer)?;
-        if self.nonce == [0; 16] { self.nonce.copy_from_slice(&buffer[8..24]); }
         Some((to, &buffer[..n]))
     }
 

@@ -77,8 +77,8 @@ pub(crate) fn carriable(inner: &[u8]) -> bool {
 /// (`ParticipantCarrier`) only accepts consenting current room members; a future,
 /// separately approved provider could implement the same operations. None exists.
 pub(crate) trait Carrier {
-    /// The nonce this carrier's envelopes carry; zero while it holds no grant or has not
-    /// sent its first proof.
+    /// The nonce this carrier's envelopes carry, from the grant's install on (a routing hint
+    /// only); zero while it holds no grant.
     fn nonce(&self) -> Nonce;
     /// Grant material (EDMI 14) for this member's pair with `member`: the core opens and
     /// checks it against the room's consent. Whether the carrier holds it now.
@@ -128,10 +128,16 @@ impl Participant {
         }
     }
 
-    /// The two members this one forwards for; None while it forwards for nobody. The inbox
-    /// keeps envelopes from their proved addresses: the core gives a relay no grant nonce to
-    /// watch, and takes an envelope only from the endpoint's own leg anyway.
+    /// The two members this one forwards for; None while it forwards for nobody.
     pub(crate) fn forwarding(&self) -> Option<[Id; 2]> { self.forward.as_deref().and_then(Forward::members) }
+
+    /// Each installed forwarding grant (current, then standby): its nonce and its two
+    /// endpoints. The inbox keeps a transit envelope only under one of these nonces and from
+    /// one of that grant's own endpoints (Ruling 808). A routing hint only: the core still
+    /// checks roster, consent, live legs, sender, hop, replay and window on every envelope.
+    pub(crate) fn forwarded(&self) -> [Option<(Nonce, [Id; 2])>; 2] {
+        self.forward.as_deref().map_or([None; 2], Forward::slots)
+    }
 
     /// How many players this member relays for (0 or 2): `Status::Relaying(N)`.
     #[cfg_attr(not(test), allow(dead_code))]

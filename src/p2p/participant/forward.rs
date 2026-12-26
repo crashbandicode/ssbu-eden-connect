@@ -83,6 +83,11 @@ impl Forward {
         self.relay.forwarding_members(false).or_else(|| self.relay.forwarding_members(true))
     }
 
+    /// The installed grants, current then standby: the core's routing nonce and endpoints.
+    pub(crate) fn slots(&self) -> [Option<([u8; 16], [Id; 2])>; 2] {
+        [false, true].map(|standby| self.relay.grant_nonce(standby).zip(self.relay.forwarding_members(standby)))
+    }
+
     /// How many players this member relays for: the status line's N (0 or 2).
     pub(crate) fn relaying(&self) -> u8 { if self.members().is_some() { 2 } else { 0 } }
 
