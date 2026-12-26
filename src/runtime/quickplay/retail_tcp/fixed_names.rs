@@ -125,9 +125,13 @@ unsafe fn pando_secure_station(ctx: &InlineCtx, bound: BoundService) {
         else { account::pando_record_secure(bound, ip, port) };
     let note = match found {
         Ok((_, form, _)) if recorded.is_some() && pando_login() == Some(bound) => form,
-        Ok(_) => {
+        Ok((_, _, handoff)) => {
             let _ = account::pando_record_secure(bound, Ipv4Addr::UNSPECIFIED, 0);
-            StreamNote::SecureOwner
+            // A public literal that is not the visit's pinned host has its own class, so a
+            // row does not read it as a lost login. A comparison only; it picks nothing.
+            let elsewhere = handoff == crate::relay::quickplay::pando::Handoff::Direct
+                && pando_login() == Some(bound) && !account::pando_is_visit_host(bound, ip);
+            if elsewhere { StreamNote::SecureHost } else { StreamNote::SecureOwner }
         }
         Err(note) => note,
     };

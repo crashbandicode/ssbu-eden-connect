@@ -533,6 +533,13 @@ pub(in crate::runtime::quickplay) fn pando_record_mapped_secure(
     PROVIDER.routes.record_mapped_handoff(bound.key(), guest, port)
 }
 
+/// `secure_station` hook, class only: is `ip` this visit's pinned auth host? Lock-free.
+pub(in crate::runtime::quickplay) fn pando_is_visit_host(
+    bound: crate::relay::quickplay::service::BoundService, ip: std::net::Ipv4Addr,
+) -> bool {
+    PROVIDER.routes.auth(bound.key()) == Some(ip)
+}
+
 /// A declined fixed datagram's class (P2 C18): the Secure station's tuple, else a peer. Lock-free.
 pub(in crate::runtime::quickplay) fn pando_declined_secure(
     bound: crate::relay::quickplay::service::BoundService, address: std::net::SocketAddrV4,

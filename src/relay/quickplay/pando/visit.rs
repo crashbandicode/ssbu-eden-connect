@@ -189,6 +189,8 @@ pub enum StreamNote {
     SecurePortZero,
     /// A non-zero port other than the sole Secure listener for the Eden experiment.
     SecurePort,
+    /// A public literal on that port that is not the visit's pinned auth host.
+    SecureHost,
     SecureUnusable,
     SecureOwner,
     /// The station parser got a literal this visit's table does not route (P2 C17).
@@ -235,7 +237,7 @@ pub enum StreamNote {
 impl StreamNote {
     pub const ALL: [Self; NOTE_CLASSES] = [Self::NameMapped, Self::StationAuth, Self::StationName, Self::Auth,
                                 Self::SecureCache, Self::SecureText, Self::SecureMapped, Self::SecureMissing,
-                                Self::SecureMalformed, Self::SecureName, Self::SecurePortZero, Self::SecurePort, Self::SecureUnusable,
+                                Self::SecureMalformed, Self::SecureName, Self::SecurePortZero, Self::SecurePort, Self::SecureHost, Self::SecureUnusable,
                                 Self::SecureOwner, Self::StationLiteral, Self::StationKept, Self::StationKeptLocal,
                                 Self::Secure, Self::Owner, Self::Url, Self::Name, Self::Route, Self::Station,
                                 Self::Connect, Self::Pin, Self::TcpSecure, Self::TcpOther,
@@ -256,6 +258,7 @@ impl StreamNote {
             Self::SecureName => "pando secure handoff ended reason=name",
             Self::SecurePortZero => "pando secure handoff ended reason=port_zero",
             Self::SecurePort => "pando secure handoff ended reason=port",
+            Self::SecureHost => "pando secure handoff ended reason=host",
             Self::SecureUnusable => "pando secure handoff ended reason=unusable",
             Self::SecureOwner => "pando secure handoff ended reason=owner",
             Self::StationLiteral => "pando station ended reason=literal",
@@ -282,7 +285,7 @@ impl StreamNote {
 }
 
 /// How many `StreamNote` classes there are.
-pub const NOTE_CLASSES: usize = 33;
+pub const NOTE_CLASSES: usize = 34;
 
 /// One counter per `StreamNote`. Game hooks add one (one relaxed atomic add: no lock, no
 /// allocation, no wait); the editor compares with what it already wrote.
@@ -483,7 +486,7 @@ mod tests {
         let mut shown = notes.snapshot();
         let mut lines = Vec::new();
         for note in [StreamNote::Secure, StreamNote::StationLiteral, StreamNote::SecureOwner, StreamNote::SecureUnusable,
-                     StreamNote::SecurePort, StreamNote::SecurePortZero, StreamNote::SecureName, StreamNote::SecureMalformed,
+                     StreamNote::SecureHost, StreamNote::SecurePort, StreamNote::SecurePortZero, StreamNote::SecureName, StreamNote::SecureMalformed,
                      StreamNote::SecureMissing, StreamNote::SecureText, StreamNote::SecureCache, StreamNote::Auth] {
             notes.note(note);
         }
@@ -491,7 +494,8 @@ mod tests {
         assert_eq!(lines, ["pando stream route=auth", "pando secure handoff form=cache", "pando secure handoff form=text",
                            "pando secure handoff ended reason=missing", "pando secure handoff ended reason=malformed",
                            "pando secure handoff ended reason=name", "pando secure handoff ended reason=port_zero",
-                           "pando secure handoff ended reason=port", "pando secure handoff ended reason=unusable", "pando secure handoff ended reason=owner",
+                           "pando secure handoff ended reason=port", "pando secure handoff ended reason=host",
+                           "pando secure handoff ended reason=unusable", "pando secure handoff ended reason=owner",
                            "pando station ended reason=literal", "pando stream route=secure"]);
     }
 
@@ -523,6 +527,13 @@ mod tests {
         assert!(body.contains("let recorded = if mapped { account::pando_record_mapped_secure(bound, ip, port) }"));
         assert!(body.contains("if mapped && note != StreamNote::SecureOwner { pando_station_note(StreamNote::SecureMapped); }"));
         assert!(!body.contains("pando_secure(") && !body.contains(".auth("), "the hook never picks an address");
+        // A direct literal the table declined while the login is live and that is not the
+        // pinned host has its own class; the comparison comes after the revoke.
+        let declined = body.find("let _ = account::pando_record_secure(bound, Ipv4Addr::UNSPECIFIED, 0);").unwrap();
+        let host = body.find("!account::pando_is_visit_host(bound, ip)").unwrap();
+        assert!(declined < host);
+        assert!(body.contains("handoff == crate::relay::quickplay::pando::Handoff::Direct"));
+        assert!(body.contains("if elsewhere { StreamNote::SecureHost } else { StreamNote::SecureOwner }"));
         // The text read is bounded and in place: no lock, allocation, lookup or log text.
         for banned in ["lock(", "Vec", "String", "format!", "Box", "resolve", "event(", "CStr::from_ptr", "with_companion"] {
             assert!(!arm.contains(banned), "{banned}");
