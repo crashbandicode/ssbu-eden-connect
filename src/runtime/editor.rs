@@ -170,6 +170,8 @@ impl Editor {
     fn read_relay_consent(&mut self) {
         self.relay_consent = relay_consent::stored(std::path::Path::new(crate::p2p::routing_cache::ROOT));
     }
+    /// The relay consent row's value, for the room this worker runs (step S3).
+    pub(super) fn relay_consent(&self) -> bool { self.relay_consent }
     fn publish(&self, message: &'static str) {
         super::log_status(message);
         self.set_labels(message);

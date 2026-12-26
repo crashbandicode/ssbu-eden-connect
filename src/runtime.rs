@@ -1281,6 +1281,8 @@ extern "C" fn worker(_: *mut libc::c_void) {
                     }
                 }
                 Session::Guest(client,to)=>{
+                    // The consent row and this guest's links live on this worker thread.
+                    if let Some(links) = client.links.as_mut() { links.relay_consent(editor.relay_consent()); }
                     client.tick_room(normal_io, receive);
                     let ending = match client.state { State::End(reason) => Some(reason), _ => None };
                     let permitted = local_scene::MODE.permits(Some(client.socket_mut().1));

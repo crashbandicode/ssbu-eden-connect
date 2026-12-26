@@ -321,6 +321,8 @@ impl crate::client::Links for GuestLinks {
         pairs.forward_transit(now_ms(), &mut Self::carry(socket, *visit, message, &mut |_| false));
     }
 
+    fn relay_consent(&mut self, on: bool) { self.pairs.relay_consent(on); }
+
     fn recover(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) {
         let Self { pairs, socket, visit, message, .. } = self;
         {

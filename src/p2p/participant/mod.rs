@@ -3,14 +3,15 @@
 //! route failed. One intermediary only; the relay never holds a pair key; the vendored
 //! core (`secure::relay`) does every check and every seal.
 //!
-//! Plan step S1 (seams) and S4 (the endpoint path, `endpoint.rs`). Nothing here is live
-//! until the consent exchange (S3) builds a `Participant`: every hook is behind an
-//! `Option` that is `None`. With no participant state the direct send and receive paths do
-//! no work here at all, and with one they still do none for a link on its direct route.
+//! Plan steps S1 (seams), S3 (the consent exchange, `consent.rs`), S4 (the endpoint path,
+//! `endpoint.rs`) and S5 (the forwarder, `forward.rs`). Step S3 builds a `Participant` on a
+//! member at its first roster and on the coordinator at each roster generation. The direct
+//! send and receive paths do no work here for a link on its direct route.
 //!
 //! Not `crate::relay`: that is the NEX relay (OpenSmash / Pando).
 //! Log lines start `p2p via`; they carry counts only.
 
+pub(crate) mod consent;
 pub(crate) mod endpoint;
 pub(crate) mod forward;
 
@@ -95,21 +96,26 @@ pub(crate) trait Carrier {
 /// This member's part in participant relaying: the carriers it is an endpoint of (step S4),
 /// and the forwarder from the first time its relay setting is On (step S5). On the heap;
 /// `None` in `Pairs` and `Hub` until step S3 builds it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Participant {
     /// Slot 0: the current grant; slot 1: a hand-over's standby grant (step S8).
     carriers: [Option<Box<ParticipantCarrier>>; NONCES],
-    /// The room's relay consent as the host last told it (step S3 keeps it current).
+    /// The room's relay consent as the host last told it: the snapshot the consent exchange
+    /// (S3) opened, for the routes (S4) and the forwarder (S5).
     consent: Consent,
     forward: Option<Box<Forward>>,
+    /// A member's side of the consent exchange (step S3).
+    pub(crate) member: consent::Member,
+    /// The coordinator's pool for the current roster (step S3); None on a member.
+    pub(crate) coordinator: Option<Box<consent::Coordinator>>,
 }
 
 impl Default for Participant {
-    fn default() -> Self { Self { carriers: [None, None], consent: Consent::disabled(), forward: None } }
+    fn default() -> Self {
+        Self { carriers: [None, None], consent: Consent::disabled(), forward: None, member: consent::Member::default(), coordinator: None }
+    }
 }
 
 impl Participant {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new() -> Box<Self> { Box::default() }
 
     /// The member's own relay setting (steps S2/S3 call this from the setting, on the worker).
@@ -230,21 +236,27 @@ impl Participant {
         called();
     }
 
-    /// A host control frame no existing kind opened and no route took: consent snapshot
-    /// (EDMI 13) or the forwarder's grant material (EDMI 14), steps S3/S5. Whether it was one.
+    /// A host control frame no existing kind opened and no route took: the room's consent
+    /// snapshot (EDMI 13, step S3), which the routes and the forwarder then use, or the
+    /// forwarder's grant material (EDMI 14, step S5). Whether it was one.
     #[inline(never)]
     pub(crate) fn control(&mut self, control: &mut MemberControl, frame: &[u8]) -> bool {
         called();
+        if self.member.heard(control, frame) {
+            if let Some(consent) = self.member.consent() { self.consented(consent); }
+            return true;
+        }
         // Grant material that names this member as the relay (step S5).
         self.forward.as_deref_mut().is_some_and(|forward| forward.install(control, frame))
     }
 
     /// The host: a frame a member sent on its sealed channel that is not its voting key, read
-    /// before any hand-over's messages: a relay intent (EDMI 12), step S3. Whether it was one.
+    /// before any hand-over's messages: a relay intent (EDMI 12, step S3). Whether it was one.
+    /// The member is the seat's own: the core opens the intent under that seat's control.
     #[inline(never)]
-    pub(crate) fn hub_heard(&mut self, _member: &Id, _control: &mut MemberControl, _frame: &[u8]) -> bool {
+    pub(crate) fn hub_heard(&mut self, _member: &Id, control: &mut MemberControl, frame: &[u8]) -> bool {
         called();
-        false
+        self.coordinator.as_deref_mut().is_some_and(|coordinator| coordinator.heard(control, frame))
     }
 
     /// Every carrier drops its route (step S7 calls this on a roster or consent change).

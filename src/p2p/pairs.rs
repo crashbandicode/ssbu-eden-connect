@@ -16,7 +16,8 @@
 //! Nothing here may log an identity, an address or a key.
 
 use eden_mainline_adapter::secure::{
-    member_control::{Introduction, MemberControl, MemberSide, Roster, RosterAddresses, CONTROL_OVERHEAD, PAIR_CANDIDATES_MAX},
+    member_control::{Introduction, MemberControl, MemberSide, Roster, RosterAddresses, CONTROL_OVERHEAD, PAIR_CANDIDATES_MAX, RELAY_CONSENT_BYTES},
+    relay::Consent,
     pair_session::{PairPacket, PairSession, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     authority::{AuthorityRoster, Ballot, Lease, RosterTransition, Voter, VoterIdentity},
     certification::{CertificationMember, DepartureVote},
@@ -38,7 +39,7 @@ use std::{
 use zeroize::Zeroizing;
 
 use crate::model::{CONTROL_MESSAGE, MEMBER_ID};
-use crate::p2p::participant::{self, Carrier as _, Nonce, Opened, Participant, NONCES};
+use crate::p2p::participant::{self, consent, Carrier as _, Nonce, Opened, Participant, NONCES};
 use crate::p2p::authority::{half_of, kind, prior, prior_of, same, without, Candidacy, Change, Elector, MESSAGE_MAX};
 use crate::proxy::{Profile, Route};
 
@@ -333,6 +334,8 @@ struct Seat {
     proved: bool,
     /// Do not spend a roster twice when CONNECT and Join land on different turns.
     greeted: u64,
+    /// The relay consent snapshot this member was last told (participant relay, step S3).
+    consent: Option<Consent>,
 }
 
 /// The host's side: one control channel per guest that joined the room.
@@ -511,7 +514,7 @@ impl Hub {
     pub(crate) fn seated(&mut self, seat: u64, address: SocketAddrV4, room: Ipv4Addr, control: Box<MemberControl>) -> Option<Id> {
         if self.seats.len() == LINKS || self.seats.iter().any(|held| held.seat == seat) { return None; }
         let member = control.grant().member;
-        self.seats.push(Seat { seat, member, address, room, control, retired: false, voter: None, away: false, kept: false, proved: false, greeted: 0 });
+        self.seats.push(Seat { seat, member, address, room, control, retired: false, voter: None, away: false, kept: false, proved: false, greeted: 0, consent: None });
         Some(member)
     }
 
@@ -1222,12 +1225,30 @@ impl Hub {
             };
             let Some((roster, map)) = Self::told(&self.seats, generation, creator, own) else { return done };
             self.announced = generation;
+            // Participant relay (step S3): one consent pool per roster generation, nobody
+            // consenting until a member's intent says so. A room handed over to this host
+            // keeps none here: consent carried through a hand-over is step S8c.
+            if self.taken.is_none() {
+                let grant = self.seats[0].control.grant();
+                let pool = consent::Coordinator::new(roster, grant.room, grant.coordinator_generation, grant.capacity);
+                self.participant.get_or_insert_with(Participant::new).coordinator = pool;
+            }
             // A returning member has no ENet identity until its Join. Its CONNECT
             // greeting, not a regular worker turn, must seal the first roster.
             for seat in self.seats.iter_mut().filter(|seat| !seat.retired && !seat.away && seat.greeted != generation) {
                 let told = Self::tell(seat, &mut message, send, |control, out| control.seal_roster(roster, out))
                     && Self::tell(seat, &mut message, send, |control, out| control.seal_addresses(map, out));
                 if told { seat.greeted = generation; done.rosters += 1; } else { done.failed += 1; }
+            }
+        }
+        // The room's relay consent, to every member told this roster, once per change. Like
+        // every control message, on the room's reliable channel and its allowance.
+        if let Some(snapshot) = self.participant.as_deref().and_then(|party| party.coordinator.as_deref()?.snapshot()) {
+            for seat in self.seats.iter_mut().filter(|seat| !seat.retired && !seat.away && seat.greeted == generation && seat.consent != Some(snapshot)) {
+                // A control that seals no snapshot now (fenced, or its roster is not the
+                // live one) is not sent away for it: tried again on the next pass.
+                let Some(n) = seat.control.seal_relay_consent(snapshot, &mut message[1..]).filter(|n| *n == RELAY_CONSENT_BYTES) else { continue };
+                if send(&seat.member, Some(&message[..1 + n])) { seat.consent = Some(snapshot); } else { seat.retired = true; }
             }
         }
         for first in 0..self.seats.len() {
@@ -1713,6 +1734,9 @@ pub(crate) struct Pairs {
     /// This guest's part in participant relaying (DESIGN F). None until the consent
     /// exchange (step S3) builds it; while None no pass does any relay work.
     participant: Option<Box<Participant>>,
+    /// This console's relay consent row (step S2), handed over by the room worker that owns
+    /// both the row and this guest on every pass: no other thread reads or writes it.
+    relay_on: bool,
     /// Test seats only (feature `test-block-direct`, Ruling 799): the room address of the
     /// member whose direct path this guest drops.
     #[cfg(feature = "test-block-direct")]
@@ -2001,7 +2025,7 @@ fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
 
 impl Pairs {
     pub(crate) fn new(control: Box<MemberControl>) -> Self {
-        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new(), participant: None, #[cfg(feature = "test-block-direct")] blocked: None }
+        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new(), participant: None, relay_on: false, #[cfg(feature = "test-block-direct")] blocked: None }
     }
 
     /// Test seats only (feature `test-block-direct`): drop the direct path to the member at
@@ -2074,6 +2098,13 @@ impl Pairs {
             self.left(roster.members());
             self.links.retain(|link| roster.members().contains(&link.member));
             self.roster = Some(roster);
+            // A member of the room takes part in its relay consent (step S3); a snapshot
+            // belongs to one roster only.
+            let member = self.member();
+            let party = self.participant.get_or_insert_with(Participant::new);
+            party.member.roster();
+            // The row was On before this member had any relay state: its forwarder (S5).
+            if self.relay_on { party.set_relay(member, true); }
             self.watch();
             // A member of the room has a vote in it. The host is told the key once; a
             // guest that cannot make one stays, without a vote.
@@ -2193,8 +2224,10 @@ impl Pairs {
     pub(crate) fn leave(&mut self) -> bool {
         self.leaving = true;
         self.outbox.clear();
-        // Forwarding for others ends at once, whatever the host hears (step S5).
+        // Nothing more about consent (step S3); forwarding for others ends at once, whatever
+        // the host hears (step S5).
         if let Some(party) = self.participant.as_deref_mut() {
+            party.member.clear();
             party.stop();
             self.watch();
         }
@@ -2527,6 +2560,8 @@ impl Pairs {
         // The links its retained set adopted live on under the next term (Ruling 730).
         if !kept { links.clear(); }
         outbox.clear();
+        // Relay consent said on the creator's control does not carry to the new one.
+        if let Some(party) = self.participant.as_deref_mut() { party.member.clear(); }
         self.watch();
         Some(Role::Guest { host, to })
     }
@@ -3041,12 +3076,19 @@ impl Pairs {
     }
 
     /// After the pass's datagrams, acknowledgements and hand-over work, before recovery: the
-    /// participant relay's turn (steps S4/S5). Nothing while this guest has no participant.
+    /// participant relay's turn: the consent intent due (step S3), then carrying and
+    /// forwarding (steps S4/S5). Nothing while this guest has no participant.
     pub(crate) fn participate(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
-        let Some(party) = self.participant.as_deref_mut() else { return };
+        let Self { participant, control, frame, roster, leaving, succession, outbox, relay_on, links, .. } = self;
+        let Some(party) = participant.as_deref_mut() else { return };
+        // Nothing about consent while this guest leaves or its creator hands the room over
+        // (from the attempt's start, through a follow or a return to the new host: consent
+        // on a successor's control is step S8c). An older sealed frame goes first.
+        let fence = consent::Fence { held: *leaving || succession.is_some(), queued: !outbox.is_empty() };
+        party.member.turn(control, roster.map(|roster| roster.generation()), *relay_on, fence, &mut frame[..], send);
         let before = party.nonces();
-        if let Some(roster) = self.roster.as_ref() {
-            for slot in 0..NONCES { Self::relay_turn(party, slot, roster, &mut self.links, now, send); }
+        if let Some(roster) = roster.as_ref() {
+            for slot in 0..NONCES { Self::relay_turn(party, slot, roster, links, now, send); }
         }
         party.turn(now, send);
         // Endpoint work only (step S4); what this guest forwards for others waits for
@@ -3169,6 +3211,14 @@ impl Pairs {
     /// players" (`room_status::Status::Relaying`, step S2) reads it on the worker.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn relaying(&self) -> u8 { self.participant.as_deref().map_or(0, Participant::relaying) }
+
+    /// This console's relay consent row, from the room worker on each pass (step S2's
+    /// value). Off withdraws on the next pass what this generation's coordinator took (S3),
+    /// and ends this guest's forwarding and what its inbox keeps for it at once (S5).
+    #[cfg_attr(not(target_os = "switch"), allow(dead_code))]
+    pub(crate) fn relay_consent(&mut self, on: bool) {
+        if std::mem::replace(&mut self.relay_on, on) != on { self.set_relay(on); }
+    }
 
     /// No recovery while a hand-over is under way, its frozen window and drain included,
     /// or once this guest said it leaves.
@@ -4137,6 +4187,158 @@ mod tests {
         assert_eq!(room.links(), [(1, 0), (1, 0)]);
     }
 
+    /// Participant relay consent (plan step S3): one member's relay turn; `sink` says
+    /// whether the host's queue takes a frame. What it offered, and what was taken.
+    impl Room {
+        fn relay_turn(&mut self, index: usize, sink: bool) -> (Vec<Vec<u8>>, Vec<Wire>) {
+            let (now, member) = (self.now, &mut self.members[index]);
+            let (mut offered, mut taken) = (Vec::new(), Vec::new());
+            member.pairs.participate(now, &mut |path, frame| {
+                offered.push(frame.to_vec());
+                if sink { taken.push(wire_of(path, frame)); }
+                sink
+            });
+            (offered, taken)
+        }
+
+        fn coordinator(&self) -> &consent::Coordinator {
+            self.hub.participant.as_deref().and_then(|party| party.coordinator.as_deref()).unwrap()
+        }
+
+        /// The coordinator's pool allows the member at `index` to relay.
+        fn pooled(&self, index: usize) -> bool {
+            let roster = self.members[index].pairs.roster.unwrap();
+            self.coordinator().pool().consent().allows(&roster, self.members[index].id)
+        }
+
+        /// The snapshot the member at `index` holds allows the member at `of` to relay.
+        fn snapshot_of(&self, index: usize, of: usize) -> Option<bool> {
+            let pairs = &self.members[index].pairs;
+            let consent = pairs.participant.as_deref()?.member.consent()?;
+            Some(consent.allows(&pairs.roster?, self.members[of].id))
+        }
+    }
+
+    fn intent(wire: &Wire) -> bool {
+        matches!(wire, Wire::Host(frame) if frame.len() == eden_mainline_adapter::secure::member_control::RELAY_INTENT_BYTES && frame.starts_with(b"EDMI\x01\x0c"))
+    }
+
+    #[test]
+    fn relay_consent_is_off_by_default_and_sends_nothing() {
+        let mut room = Room::of(3);
+        room.settle();
+        // Every member took part from its first roster, and the coordinator holds a pool.
+        assert!(room.members.iter().all(|member| member.pairs.participant.is_some()));
+        assert!(room.hub.participant.as_deref().is_some_and(|party| party.coordinator.is_some()));
+        for _ in 0..3 {
+            for index in 0..3 { assert_eq!(room.relay_turn(index, true).0, Vec::<Vec<u8>>::new()); }
+            room.now += 1_000;
+        }
+        // Nobody consents and nobody is told a snapshot.
+        assert_eq!(room.announce(), Announced::default());
+        assert!((0..3).all(|index| !room.pooled(index) && room.snapshot_of(index, index).is_none()));
+    }
+
+    #[test]
+    fn an_on_row_says_one_intent_and_off_one_withdrawal() {
+        let mut room = Room::of(3);
+        room.settle();
+        room.members[0].pairs.relay_consent(true);
+        let (offered, taken) = room.relay_turn(0, true);
+        assert_eq!(offered.len(), 1);
+        assert!(taken.len() == 1 && intent(&taken[0]), "one 49-byte kind-12 frame on the member control");
+        // Said once: nothing more in this generation.
+        assert!(room.relay_turn(0, true).0.is_empty());
+        room.deliver(0, taken);
+        assert!(room.pooled(0) && !room.pooled(1));
+        // Every member is told the room's snapshot once.
+        room.announce();
+        assert!((0..3).all(|index| room.snapshot_of(index, 0) == Some(true) && room.snapshot_of(index, 1) == Some(false)));
+        assert!(room.hub.seats.iter().all(|seat| seat.consent.is_some()));
+        // The coordinator never consents for itself.
+        let roster = room.members[0].pairs.roster.unwrap();
+        assert!(!room.coordinator().pool().consent().allows(&roster, roster.coordinator()));
+        // Off: one explicit withdrawal of what the coordinator took.
+        room.members[0].pairs.relay_consent(false);
+        let (offered, taken) = room.relay_turn(0, true);
+        assert!(offered.len() == 1 && intent(&taken[0]));
+        assert!(room.relay_turn(0, true).0.is_empty());
+        room.deliver(0, taken);
+        assert!(!room.pooled(0));
+        room.announce();
+        assert!((0..3).all(|index| room.snapshot_of(index, 0) == Some(false)));
+        assert_eq!(room.coordinator().ignored, 0);
+    }
+
+    #[test]
+    fn an_intent_the_sink_did_not_take_is_decided_again_and_a_revoked_one_never_goes_out() {
+        let mut room = Room::of(2);
+        room.settle();
+        room.members[0].pairs.relay_consent(true);
+        // The host's queue is full: offered, not taken, not counted as said.
+        assert_eq!(room.relay_turn(0, false).0.len(), 1);
+        assert_eq!(room.members[0].pairs.participant.as_deref().unwrap().member.sent, 0);
+        // Revoked before the next pass: nothing goes out, now or later.
+        room.members[0].pairs.relay_consent(false);
+        for _ in 0..3 { assert!(room.relay_turn(0, true).0.is_empty()); }
+        assert!(!room.pooled(0));
+        // On again, and the queue takes it: one intent, freshly sealed, and it counts.
+        room.members[0].pairs.relay_consent(true);
+        let (offered, taken) = room.relay_turn(0, true);
+        assert_eq!(offered.len(), 1);
+        room.deliver(0, taken);
+        assert!(room.pooled(0) && room.coordinator().ignored == 0);
+    }
+
+    #[test]
+    fn the_coordinator_counts_stale_replayed_and_malformed_intents_and_a_new_roster_is_told_once_more() {
+        let mut room = Room::of(2);
+        room.settle();
+        room.members[0].pairs.relay_consent(true);
+        let (_, stale) = room.relay_turn(0, true);
+        let copy = match &stale[0] { Wire::Host(frame) => frame.clone(), _ => unreachable!() };
+        // A third member joins before the intent arrives: it names the old generation.
+        room.join(3);
+        room.deliver(0, stale);
+        assert!(!room.pooled(0));
+        assert_eq!(room.coordinator().ignored, 1);
+        // The new roster: said once more under it, and counted.
+        let (offered, taken) = room.relay_turn(0, true);
+        assert_eq!(offered.len(), 1);
+        room.deliver(0, taken);
+        assert!(room.pooled(0) && room.relay_turn(0, true).0.is_empty());
+        // The stale frame again and a malformed one: ignored, counted.
+        let mut malformed = copy.clone();
+        malformed.pop();
+        room.deliver(0, vec![Wire::Host(copy), Wire::Host(malformed)]);
+        assert_eq!(room.coordinator().ignored, 3);
+        assert!(room.pooled(0));
+    }
+
+    #[test]
+    fn nothing_about_consent_is_sent_while_handing_over_queued_or_leaving() {
+        let mut room = Room::of(2);
+        room.settle();
+        room.members[0].pairs.relay_consent(true);
+        // The creator hands the room over (or this guest follows a new host): held.
+        let now = room.now;
+        room.members[0].pairs.succession = Some(Box::new(Succession { since: now, ..Default::default() }));
+        assert!(room.relay_turn(0, true).0.is_empty());
+        room.members[0].pairs.succession = None;
+        // Something older for the host still waits: it goes first.
+        room.members[0].pairs.outbox.push_back(STAYED.into());
+        assert!(room.relay_turn(0, true).0.is_empty());
+        room.members[0].pairs.outbox.clear();
+        // Taken once, then the guest leaves: nothing more, not even a withdrawal.
+        let (_, taken) = room.relay_turn(0, true);
+        assert_eq!(taken.len(), 1);
+        room.members[0].pairs.leave();
+        room.members[0].pairs.relay_consent(false);
+        assert!(room.relay_turn(0, true).0.is_empty());
+        room.members[0].pairs.relay_consent(true);
+        assert!(room.relay_turn(0, true).0.is_empty());
+    }
+
     /// Participant relay seams (plan step S1): a guest's relay envelope from `nonce`.
     fn envelope(nonce: Nonce) -> Vec<u8> { participant::envelope_with(nonce, 40) }
 
@@ -4228,6 +4430,9 @@ mod tests {
     fn the_direct_path_is_byte_for_byte_the_same_and_never_calls_into_a_participant() {
         // Two identical rooms; in the second both guests hold participant state.
         let (mut plain, mut party) = (direct(), direct());
+        // Since step S3 every member holds participant state from its first roster: the
+        // first room drops it, so the comparison is still with and without.
+        for member in &mut plain.members { member.pairs.participant = None; }
         for member in &mut party.members {
             member.pairs.participant = Some(Participant::holding([7; 16]));
             member.pairs.watch();

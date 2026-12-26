@@ -88,6 +88,9 @@ pub trait Links {
     fn service(&mut self, send: &mut dyn FnMut(&[u8]) -> bool);
     /// Transit traffic only. No reliable room queue or game-thread callback.
     fn forward_transit(&mut self) {}
+    /// This console's relay consent row, from the room worker that owns it (participant
+    /// relay, step S3).
+    fn relay_consent(&mut self, _on: bool) {}
     /// Only after the worker has served admission, gameplay and Leave.
     fn recover(&mut self, _send: &mut dyn FnMut(&[u8]) -> bool) {}
     /// The next room packet that reached this guest straight from another on this pass.
