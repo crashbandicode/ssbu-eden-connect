@@ -284,7 +284,7 @@ fn fall(room: &mut Room, from: usize, to: usize) {
     room.reach = false;
     let packet = room.packet(from, to, b"lost");
     assert!(room.send(from, &packet));
-    // Two timeouts (candidate pair-direct-hold): a copy through the host, then back. The
+    // Two timeouts (pair-direct-hold): a copy through the host, then back. The
     // hub saw the copy before the fallback, so the resent frame is no new observation: the
     // next packet, through the hub after the fallback, is.
     room.now += ACK_WAIT_MS;

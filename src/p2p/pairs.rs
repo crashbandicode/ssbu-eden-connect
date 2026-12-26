@@ -65,11 +65,13 @@ const PROBE_EVERY_MS: u64 = 500;
 /// (R807). A slow two-leg round trip can trigger an ordered hub copy of the
 /// retained prefix. It does not revoke the relay or restart direct recovery.
 const ACK_WAIT_MS: u64 = 250;
-/// CANDIDATE awaiting the operator (pair-direct-hold), not adopted: the ACK_WAIT_MS
+/// Approved by the operator 2026-12-26 (Ruling 828, pair-direct-hold): the ACK_WAIT_MS
 /// timeouts in a row, with no evidence that the direct route carries, that give a direct
 /// link up. Each earlier one sends the unacknowledged frames through the host as well and
 /// keeps the route; a frame acknowledged that went only straight, or a repeated
-/// acknowledgement, starts the count again.
+/// acknowledgement, starts the count again. Bound (Ruling 828 condition): one host copy
+/// per timeout of at most DIRECT_WINDOW frames, one hedge per return to direct, and the
+/// return itself stays with the adapter's recovery schedule.
 const ACK_STRIKES: u8 = 2;
 /// The adapter's direct window (pair_delivery DIRECT_WINDOW): `send_blocked` never lets a
 /// link have more frames out straight and unacknowledged.
@@ -1679,7 +1681,7 @@ struct Link {
     /// The member's mutually proved endpoint, also observed on opened direct
     /// packets. An idle member need not send game data before a hand-over.
     route: Option<SocketAddrV4>,
-    /// Candidate (pair-direct-hold): this end's copies of the frames sent straight and not
+    /// Pair-direct-hold (Ruling 828): this end's copies of the frames sent straight and not
     /// acknowledged, oldest first, as sealed. The adapter keeps its own for a fall-back.
     sent: VecDeque<Box<[u8]>>,
     /// ACK timeouts since the last evidence that the direct route carries.
@@ -3510,7 +3512,7 @@ impl Pairs {
                 || self.succession.as_deref().and_then(|s| s.stage.as_deref()).is_some_and(|stage| stage.draining(&link.member)) {
                 link.waiting = None;
             } else if now.saturating_sub(*link.waiting.get_or_insert(now)) >= ACK_WAIT_MS {
-                // Candidate (pair-direct-hold): the last timeout of ACK_STRIKES gives the
+                // Pair-direct-hold (Ruling 828): the last timeout of ACK_STRIKES gives the
                 // route up as before; an earlier one copies through the host and keeps it.
                 if link.strikes.saturating_add(1) < ACK_STRIKES {
                     link.hedge(now, send);
@@ -3915,6 +3917,8 @@ mod tests {
         recoveries: Vec<(u64, usize)>,
         /// The socket takes no recovery probe.
         refuse_recovery: bool,
+        /// Direct datagrams from the first socket to the second are lost (one way each).
+        apart: Vec<(SocketAddrV4, SocketAddrV4)>,
         /// Step S8a: the real SecureRendezvous host that admitted and certified the members
         /// (`tests/secure_room.rs`); None in a room of the plain host.
         secure: Option<Box<secure_room::Secure>>,
@@ -3949,7 +3953,7 @@ mod tests {
             let mut room = Self {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
                 reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(), live: None, held: None,
-                recoveries: Vec::new(), refuse_recovery: false, secure: None,
+                recoveries: Vec::new(), refuse_recovery: false, apart: Vec::new(), secure: None,
             };
             for number in 1..=guests { room.join(number); }
             assert!(room.members.iter().all(|member| member.pairs.capacity() == 4));
@@ -4071,7 +4075,7 @@ mod tests {
                         next.push((index, replies));
                     }
                     Wire::Direct(to, frame) => {
-                        let Some(index) = self.members.iter().position(|member| member.socket == to).filter(|_| self.reach) else { continue };
+                        let Some(index) = self.members.iter().position(|member| member.socket == to).filter(|_| self.reach && !self.apart.contains(&(socket, to))) else { continue };
                         if let Some(skip) = self.skip {
                             self.skip = skip.checked_sub(1);
                             if skip == 0 { continue; }
@@ -4423,7 +4427,7 @@ mod tests {
         room.now += ACK_WAIT_MS;
         room.settle();
         assert_eq!(room.members[1].got, packets);
-        // Candidate (pair-direct-hold): the first timeout copied the five through the host
+        // Pair-direct-hold: the first timeout copied the five through the host
         // and kept the route; the next packets go straight both ways.
         assert_eq!(room.links(), [(1, 1), (1, 1)]);
         let (forwarded, there, back) = (room.forwarded, room.packet(0, 1, &[9]), room.packet(1, 0, &[8]));
@@ -4447,7 +4451,7 @@ mod tests {
             let packet = room.packet(0, to, b"lost");
             assert!(room.send(0, &packet));
         }
-        // Candidate (pair-direct-hold): the first timeout copies through the host and
+        // Pair-direct-hold: the first timeout copies through the host and
         // keeps the routes; the second, with no direct evidence, gives them up.
         room.now += ACK_WAIT_MS;
         room.pass();
@@ -4619,7 +4623,7 @@ mod tests {
         room.reach = false;
         let packet = room.packet(0, 1, b"again");
         assert!(room.send(0, &packet));
-        // Two timeouts (candidate pair-direct-hold): a copy through the host, then back.
+        // Two timeouts (pair-direct-hold): a copy through the host, then back.
         room.now += ACK_WAIT_MS;
         room.pass();
         room.now += ACK_WAIT_MS;
@@ -4653,7 +4657,7 @@ mod tests {
             room.reach = false;
             let packet = room.packet(0, 1, b"lost");
             assert!(room.send(0, &packet));
-            // Two timeouts (candidate pair-direct-hold): a copy through the host, then back.
+            // Two timeouts (pair-direct-hold): a copy through the host, then back.
             room.now += ACK_WAIT_MS;
             room.pass();
             room.now += ACK_WAIT_MS;
@@ -4733,12 +4737,12 @@ mod tests {
         room.now = sent + ACK_WAIT_MS;
         room.pass();
         assert_eq!(room.members[1].got, packets);
-        // Candidate (pair-direct-hold): the wait ended once, so both went through the host
+        // Pair-direct-hold: the wait ended once, so both went through the host
         // as well and the route stays.
         assert_eq!(room.links(), [(1, 1), (1, 1)]);
     }
 
-    /// Candidate pair-direct-hold, test 1: one late acknowledgement. The frame goes through
+    /// Pair-direct-hold, test 1: one late acknowledgement. The frame goes through
     /// the host as well, the route stays, the member takes it once, and the next packet goes
     /// straight again without any recovery round.
     #[test]
@@ -4774,7 +4778,7 @@ mod tests {
         assert_eq!(room.recoveries.len(), recoveries);
     }
 
-    /// Candidate pair-direct-hold, tests 2 to 4: a dead direct route. The first timeout
+    /// Pair-direct-hold, tests 2 to 4: a dead direct route. The first timeout
     /// copies through the host, the second, with no direct evidence between, falls back as
     /// before: within two waits, nothing lost and nothing taken twice.
     #[test]
@@ -4807,7 +4811,7 @@ mod tests {
         assert_eq!(room.members[1].got.last(), Some(&after));
     }
 
-    /// Candidate pair-direct-hold: what counts as evidence that the direct route carries.
+    /// Pair-direct-hold: what counts as evidence that the direct route carries.
     #[test]
     fn only_an_acknowledgement_past_the_copies_or_a_repeated_one_clears_the_strike() {
         let mut room = direct();
@@ -4827,6 +4831,126 @@ mod tests {
         // A frame that went only straight arrived.
         assert_eq!(ack(link, 4), 0);
     }
+
+    /// Ruling 828 condition (a): acknowledgements late over and over on a route that still
+    /// carries. Each timeout sends one copy of each unacknowledged frame through the host,
+    /// never more than the adapter's window, the route stays, and nothing probes.
+    #[test]
+    fn late_acknowledgements_over_and_over_copy_once_per_timeout_within_the_window() {
+        let mut room = direct();
+        let (recoveries, mut expected) = (room.recoveries.len(), Vec::new());
+        for round in 1..=2 * DIRECT_WINDOW {
+            // Up to a window of frames go straight and arrive; the member's acknowledgement is lost.
+            let unacknowledged = (round - 1) % DIRECT_WINDOW + 1;
+            for n in 0..unacknowledged {
+                let packet = room.packet(0, 1, &[round as u8, n as u8]);
+                assert!(room.send(0, &packet));
+                expected.push(packet);
+            }
+            room.lose = 1;
+            room.turn(1);
+            room.now += ACK_WAIT_MS;
+            let mut sent = Vec::new();
+            room.members[0].pairs.tick(room.now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+            let copies = sent.iter().filter(|wire| matches!(wire, Wire::Hub(..))).count();
+            assert_eq!(copies, unacknowledged, "round {round}");
+            assert!(copies <= DIRECT_WINDOW);
+            room.deliver(0, sent);
+            // The same moment again: no second copy.
+            let mut again = 0;
+            room.members[0].pairs.tick(room.now, &mut |path, _| { again += usize::from(matches!(path, Path::Hub(_))); true });
+            assert_eq!(again, 0, "round {round}");
+            assert_eq!(room.members[0].pairs.links[0].strikes, 1);
+            room.turn(1);
+            // The next packet goes straight and is acknowledged straight: the count starts over.
+            let packet = room.packet(0, 1, &[round as u8, 0xff]);
+            assert!(room.send(0, &packet));
+            expected.push(packet);
+            room.turn(1);
+            assert_eq!(room.members[0].pairs.links[0].strikes, 0, "round {round}");
+            assert_eq!(room.links(), [(1, 1), (1, 1)], "round {round}");
+        }
+        // Each packet arrived once and in order; the host's copies were dropped as repeats.
+        assert_eq!(room.members[1].got, expected);
+        assert_eq!(room.recoveries.len(), recoveries);
+    }
+
+    /// Ruling 828 condition (b): a dead outbound route (the way back still carries) is not
+    /// kept "direct" by the hedge. The first timeout copies, the second falls back, the link
+    /// changes route once, and with only one way open it never comes back or alternates.
+    #[test]
+    fn a_dead_outbound_route_falls_back_once_and_does_not_alternate() {
+        let mut room = direct();
+        room.apart.push((room.members[0].socket, room.members[1].socket));
+        let (start, mut changes, mut last) = (room.now, Vec::new(), room.links());
+        let (mut there, mut back, mut n) = (Vec::new(), Vec::new(), 0u16);
+        while room.now < start + 120_000 {
+            if (room.now - start).is_multiple_of(2 * STEP_MS) {
+                n += 1;
+                let (a, b) = (room.packet(0, 1, &n.to_be_bytes()), room.packet(1, 0, &n.to_be_bytes()));
+                assert!(room.send(0, &a) && room.send(1, &b));
+                there.push(a);
+                back.push(b);
+            }
+            room.now += STEP_MS;
+            room.pass();
+            let links = room.links();
+            if links != last { changes.push((room.now - start, links.clone())); last = links; }
+        }
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        let (at, links) = &changes[0];
+        assert_eq!(links, &[(1, 0), (1, 0)]);
+        // Not on the first timeout; by the second.
+        assert!((2 * ACK_WAIT_MS..=2 * ACK_WAIT_MS + 2 * STEP_MS).contains(at), "{at}");
+        // Nothing lost, doubled or reordered either way.
+        assert_eq!(room.members[1].got, there);
+        assert_eq!(room.members[0].got, back);
+    }
+
+    /// Ruling 828 conditions (b) and (c): a route that flaps. Each loss is one hedge, then a
+    /// normal fallback on the second timeout; each return waits for the recovery schedule
+    /// (an opening after the fall), and the openings stay inside the adapter's budget:
+    /// the fast sends, then the steady sends per steady window (vendor recovery.rs). The
+    /// steady debits can hold a return back; it still comes within two steady windows.
+    #[test]
+    fn a_flapping_route_returns_only_on_the_recovery_schedule() {
+        const FAST_SENDS: usize = 12;
+        const STEADY_SENDS: usize = 6;
+        let steady = crate::p2p::participant::allocate::STEADY_WINDOW_MS;
+        let (mut room, at) = lost(2);
+        let (mut fall, mut gaps, mut n) = (at, Vec::new(), 0u16);
+        for cycle in 0..6 {
+            room.reach = true;
+            let until = room.now + 2 * steady + 1_000;
+            let healed = loop {
+                assert!(room.now < until, "cycle {cycle}: no return within two steady windows; earlier returns after {gaps:?} ms");
+                let next = room.now + 2 * STEP_MS;
+                run_until(&mut room, next);
+                n += 1;
+                let (a, b) = (room.packet(0, 1, &n.to_be_bytes()), room.packet(1, 0, &n.to_be_bytes()));
+                assert!(room.send(0, &a) && room.send(1, &b));
+                if room.links() == [(1, 1), (1, 1)] { break room.now; }
+            };
+            gaps.push(healed - fall);
+            let opened = probes_of(&room, 0, fall).into_iter().chain(probes_of(&room, 1, fall)).filter(|&probe| fall + probe <= healed).count();
+            assert!(opened > 0, "cycle {cycle}: a return without a recovery opening");
+            room.reach = false;
+            let packet = room.packet(0, 1, b"flap");
+            assert!(room.send(0, &packet));
+            room.now += ACK_WAIT_MS;
+            room.pass();
+            assert_eq!(room.links(), [(1, 1), (1, 1)], "cycle {cycle}: one timeout keeps the route");
+            room.now += ACK_WAIT_MS;
+            room.pass();
+            assert_eq!(room.links(), [(1, 0), (1, 0)], "cycle {cycle}");
+            assert_eq!(room.members[1].got.last(), Some(&packet));
+            fall = room.now;
+        }
+        let span = usize::try_from((room.now - at).div_ceil(steady)).unwrap();
+        for member in 0..2 {
+            let openings = probes_of(&room, member, at).len();
+            assert!(openings <= FAST_SENDS + STEADY_SENDS * span, "member {member}: {openings} openings in {span} windows; returns after {gaps:?} ms");
+        }    }
 
     #[test]
     fn eight_unacknowledged_packets_send_the_ninth_and_all_before_it_through_the_host() {

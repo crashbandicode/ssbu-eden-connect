@@ -43,7 +43,9 @@
 //! Proved (S6c, Ruling 814): the core's own reachability collection (EDAE 9) and report
 //! (EDAE 10) on the admitted controls (EDMI 7). Each NEW stranded observation asks for one
 //! collection (a newer one replaces the open one), only when some stranded pair of current
-//! seats has a consenting candidate. A member answers with the core's report built from
+//! seats has a consenting candidate. A stranded pair the hub still carries, without a grant,
+//! asks again when its traffic resumes once the last collection is a steady window old (Ruling
+//! 828 item 6: the candidates' legs may have been idle then; no keepalive). A member answers with the core's report built from
 //! its own pairs' direct evidence; the coordinator files each report through the core and
 //! adds the core's mutual-edge graph to `proved`. A proved leg goes with its own hub
 //! fallback, and with the pool (roster, term) or its consent. Charged to the room's
@@ -73,6 +75,11 @@ const REPORT: &[u8; 6] = b"EDMI\x01\x0f";
 
 /// The most members a roster holds (the core's report has one RTT per roster index).
 const MEMBERS: usize = 8;
+
+/// The core's steady recovery window (vendor `secure/recovery.rs` STEADY_WINDOW_MS, private
+/// there): the same figure, not a new one. It paces re-collection for a stranded pair whose
+/// traffic resumed (Ruling 828 item 6).
+pub(crate) const STEADY_WINDOW_MS: u64 = 60_000;
 
 /// The plain header of a current pair frame and the pair kinds the hub can see in it
 /// (core `pair_session.rs`: `CURRENT`, `DATA`, `ACCEPT`, `FALLBACK`). Wire values, read only.
@@ -231,6 +238,8 @@ pub(crate) struct Routes {
     term: u64,
     /// A new stranded observation since the last pass: a collection is due (S6c).
     wanted: bool,
+    /// When the last collection opened, on this pool's clock (Ruling 828 item 6).
+    opened: Option<u64>,
     /// The open collection; a newer one replaces it.
     asking: Option<Box<Asking>>,
     /// Collections opened, members asked, and reports the core filed for the open one.
@@ -263,7 +272,7 @@ impl Routes {
     pub(crate) fn new(room: [u8; 16], term: u64) -> Self {
         Self {
             evidence: Evidence::default(), fallen: [0; MEMBERS], granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None,
-            reports: 0, unreported: 0, hub: 0, grants: 0, room, term, wanted: false, asking: None, collections: 0, asked: 0, reached: 0,
+            reports: 0, unreported: 0, hub: 0, grants: 0, room, term, wanted: false, opened: None, asking: None, collections: 0, asked: 0, reached: 0,
             released: 0, unreleased: 0, notices: [None, None, None], untold: 0,
         }
     }
@@ -358,7 +367,16 @@ impl consent::Coordinator {
             }
             PAIR_DATA if Evidence::bit(&routes.fallen, a, b) => {
                 // A new observation of a pair without a direct path asks for a collection (S6c).
-                routes.wanted |= !Evidence::bit(&routes.evidence.stranded, a, b);
+                let new = !Evidence::bit(&routes.evidence.stranded, a, b);
+                // Idle rooms (Ruling 828 item 6, no keepalive): the candidates' legs may have
+                // been quiet past the core's evidence window when the last collection asked.
+                // A pair still stranded, still carried here and without a grant asks again
+                // when its traffic resumes, once that collection is a steady window old: at
+                // most one more collection per STEADY_WINDOW_MS for the pool, none while idle.
+                let again = !new && routes.evidence.stranded(a, b)
+                    && routes.opened.is_some_and(|at| routes.now().saturating_sub(at) >= STEADY_WINDOW_MS)
+                    && !routes.granted.iter().flatten().any(|granted| granted.endpoints.contains(from) || granted.endpoints.contains(to));
+                routes.wanted |= new || again;
                 Evidence::set(&mut routes.evidence.stranded, a, b, true);
             }
             PAIR_ACCEPT => {
@@ -419,7 +437,7 @@ impl consent::Coordinator {
             if !entropy(&mut nonce) { return self.routes.asking(); }
             if let Some(reports) = Reports::new(Collection { nonce, ..collection }, self.roster) {
                 self.routes.asking = Some(Box::new(Asking { reports, asked: 0, invalidated: [0; MEMBERS] }));
-                self.routes.wanted = false;
+                (self.routes.wanted, self.routes.opened) = (false, Some(self.routes.now()));
                 self.routes.collections = self.routes.collections.saturating_add(1);
             }
         }

@@ -28,7 +28,7 @@ fn fall(room: &mut Room, from: usize, to: usize) {
     room.reach = false;
     let packet = room.packet(from, to, b"lost");
     assert!(room.send(from, &packet));
-    // Two timeouts (candidate pair-direct-hold): a copy through the host, then back. The
+    // Two timeouts (pair-direct-hold): a copy through the host, then back. The
     // hub saw the copy before the fallback, so the resent frame is no new observation: the
     // next packet, through the hub after the fallback, is.
     room.now += ACK_WAIT_MS;
@@ -248,4 +248,73 @@ fn blocked_members_queue_only_the_latest_collection_answer() {
     room.deaf = false;
     room.pass();
     assert_eq!(counts(&room), (2, 6, 3));
+}
+
+/// Ruling 828 item 6 (idle rooms, no keepalive). The pair falls back while its candidate's
+/// legs have been quiet past the core's evidence window, so the collection proves nothing.
+/// An idle room asks nothing more. When traffic resumes, the stranded pair's next hub data
+/// asks again once the last collection is a steady window old (never sooner), and the pair
+/// gets its relay.
+#[test]
+fn an_idle_stranded_pair_is_collected_again_when_its_traffic_resumes() {
+    use crate::p2p::participant::allocate::STEADY_WINDOW_MS;
+    use eden_mainline_adapter::secure::reachability::DIRECT_EVIDENCE_MS;
+    use super::release::coordinator_mut;
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    coordinator_mut(&mut room).at(0);
+    // Every leg idle past the evidence window; then 1-2 loses its direct path both ways.
+    room.now += DIRECT_EVIDENCE_MS + 1_000;
+    let (one, two) = (room.members[1].socket, room.members[2].socket);
+    room.apart.extend([(one, two), (two, one)]);
+    let pair = |room: &mut Room, payload: &[u8]| {
+        let packet = room.packet(1, 2, payload);
+        assert!(room.send(1, &packet));
+    };
+    pair(&mut room, b"lost");
+    room.now += ACK_WAIT_MS;
+    room.pass();
+    room.now += ACK_WAIT_MS;
+    room.pass();
+    pair(&mut room, b"after");
+    room.announce();
+    assert_eq!(counts(&room).0, 1);
+    assert!(!proved(&room, 0, 1) && !proved(&room, 0, 2), "the candidate's legs were idle");
+    assert_eq!(room.announce().grants, 0);
+    assert!(granted(&room).is_empty());
+    // Traffic on every leg, then the pair's own data on the hub.
+    let resume = |room: &mut Room, n: u8| {
+        for (from, to) in [(0, 1), (1, 0), (0, 2), (2, 0)] {
+            let packet = room.packet(from, to, &[n]);
+            assert!(room.send(from, &packet));
+        }
+        room.pass();
+        let packet = room.packet(1, 2, &[n]);
+        assert!(room.send(1, &packet));
+    };
+    // Resumed before the last collection is a steady window old: nothing yet.
+    coordinator_mut(&mut room).at(STEADY_WINDOW_MS - 1);
+    resume(&mut room, 1);
+    room.announce();
+    assert_eq!(counts(&room).0, 1, "at most one collection per steady window");
+    // Idle again, long past the window: no traffic, no collection.
+    room.now += DIRECT_EVIDENCE_MS + 1_000;
+    coordinator_mut(&mut room).at(3 * STEADY_WINDOW_MS);
+    room.announce();
+    room.announce();
+    assert_eq!(counts(&room).0, 1, "an idle room asks nothing");
+    // Traffic resumes: the pair's next hub data asks again; the candidate is proved.
+    resume(&mut room, 2);
+    room.announce();
+    assert_eq!(counts(&room).0, 2);
+    assert!(proved(&room, 0, 1) && proved(&room, 0, 2) && !proved(&room, 1, 2));
+    assert_eq!(room.announce().grants, 3);
+    let made = granted(&room);
+    assert_eq!((made.len(), made[0].relay), (1, Some(room.members[0].id)));
+    // A granted pair asks nothing more, whatever its traffic.
+    coordinator_mut(&mut room).at(5 * STEADY_WINDOW_MS);
+    resume(&mut room, 3);
+    room.announce();
+    assert_eq!(counts(&room).0, 2);
 }
