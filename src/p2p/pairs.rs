@@ -38,7 +38,7 @@ use std::{
 use zeroize::Zeroizing;
 
 use crate::model::{CONTROL_MESSAGE, MEMBER_ID};
-use crate::p2p::participant::{self, Carrier, Nonce, Opened, Participant, NONCES};
+use crate::p2p::participant::{self, Carrier as _, Nonce, Opened, Participant, NONCES};
 use crate::p2p::authority::{half_of, kind, prior, prior_of, same, without, Candidacy, Change, Elector, MESSAGE_MAX};
 use crate::proxy::{Profile, Route};
 
