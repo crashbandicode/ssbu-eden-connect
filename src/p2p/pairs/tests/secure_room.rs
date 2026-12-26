@@ -404,3 +404,106 @@ fn a_proved_standby_never_substitutes_for_a_missing_gameplay_carrier() {
     assert_eq!(room.members[D].got.last(), Some(&packet));
     assert!(standby_proved(&mut room, B));
 }
+
+/// Part 3 setup: the standby grant installed on B, D and C and its path proved through C on
+/// both ends, gameplay each way on the active grant meanwhile (as in the install test).
+fn proved_standby(room: &mut Room, attempt: &Attempt) {
+    let (_held, frames) = standby_frames(room, attempt);
+    for (at, frame) in &frames { hand_frame(room, *at, frame); }
+    room.pass();
+    pump(room);
+    room.now += PROBE_EVERY_MS;
+    assert!(through_c(room, b"while the standby proves"));
+    assert!([B, D].iter().all(|&at| standby_proved(room, at)), "slot 1 proved through C");
+}
+
+/// The stage of the member at `at`, if it has one.
+fn stage_of(room: &Room, at: usize) -> Option<&Stage> {
+    room.members[at].pairs.succession.as_deref()?.stage.as_deref()
+}
+
+/// The member at `at`: its shadow leg to the member at `far` saw Ready both ways, and their
+/// pair drained at this end.
+fn ready_and_drained(room: &Room, at: usize, far: usize) -> bool {
+    let far = room.members[far].id;
+    let leg = stage_of(room, at).and_then(|stage| stage.leg(&far)).is_some_and(|leg| leg.confirmed(ShadowPhase::Ready));
+    leg && room.members[at].pairs.links.iter().any(|link| link.member == far && link.session.handover_drained())
+}
+
+/// One probe interval: every member's worker pass (acknowledgements back on the active
+/// grant), the relay turns and C's forwarding, then the clock.
+fn interval(room: &mut Room) {
+    room.pass();
+    pump(room);
+    room.now += PROBE_EVERY_MS;
+}
+
+/// Part 3: once the B–D standby path has proved, B (the candidate) and D (it follows) make
+/// their shadow leg on it, and the leg's Ready and their pair's drain go through C as bare
+/// Control frames, one per leg per probe interval. Gameplay sent both ways just before the
+/// drain began is delivered through C on the active grant and drained across; nothing goes
+/// via the host. (During a drain the core holds the pair's new data by design.)
+#[test]
+fn the_relayed_pairs_shadow_leg_completes_through_c_with_nothing_via_the_host() {
+    let (mut room, attempt) = prepared_room();
+    assert!([B, D].iter().all(|&at| stage_of(&room, at).is_none()), "no direct route for the B–D leg at the Prepare");
+    let current: Vec<_> = [B, C, D].iter().map(|&at| current_nonce(&room, at)).collect();
+    proved_standby(&mut room, &attempt);
+    let forwarded = room.forwarded;
+    let (to_d, to_b) = (room.packet(B, D, b"in flight to D"), room.packet(D, B, b"in flight to B"));
+    assert!(room.send(B, &to_d) && room.send(D, &to_b));
+    for _ in 0..16 {
+        interval(&mut room);
+        if ready_and_drained(&room, B, D) && ready_and_drained(&room, D, B) { break; }
+    }
+    assert!(ready_and_drained(&room, B, D) && ready_and_drained(&room, D, B), "the shadow exchange completed through C");
+    assert_eq!(room.members[D].got.last(), Some(&to_d));
+    assert_eq!(room.members[B].got.last(), Some(&to_b));
+    assert_eq!(room.forwarded, forwarded, "nothing via the host");
+    assert!([B, D].iter().all(|&at| standby_proved(&mut room, at)));
+    assert_eq!([B, C, D].iter().map(|&at| current_nonce(&room, at)).collect::<Vec<_>>(), current, "slot 0 untouched");
+}
+
+/// Part 3 with the creator's Abort after the relayed leg began: every stage goes back to the
+/// old term, the standby is forgotten, and the active grant carries both ways again.
+#[test]
+fn a_cancelled_hand_over_over_the_standby_path_leaves_the_active_route_carrying() {
+    let (mut room, attempt) = prepared_room();
+    let current: Vec<_> = [B, C, D].iter().map(|&at| current_nonce(&room, at)).collect();
+    proved_standby(&mut room, &attempt);
+    for _ in 0..3 { interval(&mut room); }
+    let far = room.members[D].id;
+    assert!(stage_of(&room, B).is_some_and(|stage| stage.draining(&far)), "the relayed pair began");
+    let digest = room.members[B].pairs.succession.as_deref().unwrap().plan.as_deref().unwrap().manifest;
+    for at in [B, C, D] {
+        let id = room.members[at].id;
+        let mut out = vec![0; AUTHORITY_FRAME];
+        let control = &mut room.hub.seats.iter_mut().find(|seat| seat.member == id).unwrap().control;
+        let n = abort_frame(control, &[0x5a; 16], &digest, &mut out).expect("the creator's Abort");
+        hand_frame(&mut room, at, &out[..n]);
+    }
+    assert!([B, C, D].iter().all(|&at| stage_of(&room, at).is_none()), "every stage cancelled");
+    assert!([B, C, D].iter().all(|&at| standby_nonce(&room, at).is_none()), "the standby forgotten");
+    assert_eq!([B, C, D].iter().map(|&at| current_nonce(&room, at)).collect::<Vec<_>>(), current);
+    room.pass();
+    pump(&mut room);
+    assert!(through_c(&mut room, b"after the cancel"), "the active grant carries, nothing via the host");
+}
+
+/// Part 3: a standby path that never proved (its relay's row went Off during the hand-over,
+/// session 73) is never used: B and D make no leg on it and send nothing there.
+#[test]
+fn an_unproved_standby_is_never_used_for_the_shadow_leg() {
+    let (mut room, attempt) = prepared_room();
+    let (_held, frames) = standby_frames(&mut room, &attempt);
+    room.members[C].pairs.relay_consent(false);
+    let (_, taken) = room.relay_turn(C, true);
+    room.deliver(C, taken);
+    room.announce();
+    for (at, frame) in &frames { hand_frame(&mut room, *at, frame); }
+    assert!(standby_nonce(&room, B).is_some() && standby_nonce(&room, D).is_some());
+    for _ in 0..6 { interval(&mut room); }
+    assert!([B, D].iter().all(|&at| !standby_proved(&mut room, at)));
+    assert!([B, D].iter().all(|&at| stage_of(&room, at).is_none()), "no leg on an unproved path");
+    assert!([B, D].iter().all(|&at| !room.members[at].pairs.succession.as_deref().unwrap().restaged));
+}

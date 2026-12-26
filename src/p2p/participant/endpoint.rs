@@ -77,6 +77,10 @@ impl ParticipantCarrier {
 
     pub(crate) fn proved(&self) -> bool { self.path.as_deref().is_some_and(EndpointPath::proved) }
 
+    /// The route's path once proved and not withdrawn, for a hand-over's leg on it (step S8a).
+    pub(crate) fn proved_path(&self) -> Option<&EndpointPath> {
+        self.path.as_deref().filter(|path| !self.release_only && path.proved())
+    }
     /// Keeps the newest acknowledgement for the far endpoint while the route is proved.
     pub(crate) fn hold_ack(&mut self, frame: &[u8]) -> bool {
         if !self.proved() || frame.len() > ACK_FRAME { return false; }

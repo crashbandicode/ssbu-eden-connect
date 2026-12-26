@@ -248,6 +248,13 @@ impl Participant {
         self.carriers.iter().position(|carrier| carrier.as_deref().is_some_and(|carrier| carrier.released(key)))
     }
 
+    /// The proved standby path (slot 1, step S8a) of the pair with `member`: a hand-over's leg
+    /// may be made on it. Never an unproved or withdrawn one.
+    pub(crate) fn standby_path(&self, member: &Id) -> Option<&relay::EndpointPath> {
+        let carrier = self.carriers[1].as_deref()?;
+        (carrier.route()?.0 == *member).then(|| carrier.proved_path()).flatten()
+    }
+
     /// Abort, supersession or local expiry is enough. A release notice can be
     /// delayed behind other controls or never arrive.
     pub(crate) fn clear_standby(&mut self) {

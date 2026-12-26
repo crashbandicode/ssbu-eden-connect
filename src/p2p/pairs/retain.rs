@@ -33,12 +33,20 @@ pub(crate) const CARRIED: usize = 1 + if SHADOW_FRAME_BYTES > DRAIN_FRAME { SHAD
 /// Where a frame of the hand-over goes. `Leg(member)`: on this member's replacement leg
 /// to `member` (a follower's leg to the candidate, or the candidate's leg to a follower).
 /// `Relay(member)`: through the candidate's standby hub to `member`, for a pair of two
-/// members that both follow.
+/// members that both follow. `Via(member)` (step S8a): on this member's proved standby
+/// relay path to `member` (the participant carrier's slot 1, through a consenting member),
+/// for a leg and its pair whose direct route was given up. Only the guest itself sends
+/// there (`Pairs::via_turn`); the standby host takes none.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Carrier<'a> {
     Leg(&'a Id),
     Relay(&'a Id),
+    Via(&'a Id),
 }
+
+/// A bare frame on the standby relay path carries no tag byte: a drain frame and a shadow
+/// frame differ by length, so the kind is re-derived from it.
+const _: () = assert!(DRAIN_FRAME != SHADOW_FRAME_BYTES);
 
 /// One replacement leg: the adapter's `ShadowControl`.
 pub(crate) trait Leg {
@@ -150,6 +158,8 @@ struct Pair {
     member: Id,
     /// Through the candidate's standby hub (a pair of two followers) rather than on a leg.
     relayed: bool,
+    /// On this member's standby relay path (`Carrier::Via`): the pair of a leg that has one.
+    via: bool,
     began: bool,
     /// A sealed frame the carrier did not take: offered again as it is, never resealed.
     pending: Option<Box<[u8]>>,
@@ -160,6 +170,8 @@ struct Pair {
 struct Staged {
     member: Id,
     leg: Box<dyn Leg>,
+    /// Made on the standby relay path (`Carrier::Via`), not on a direct route.
+    via: bool,
     ready: Option<Box<[u8]>>,
     sent: bool,
     installed: Option<Box<[u8]>>,
@@ -210,10 +222,13 @@ fn slot(phase: ShadowPhase) -> usize {
 
 impl Stage {
     /// `legs`: the legs this member proved. `pairs`: the other members it keeps a link to,
-    /// each with whether its drain goes through the candidate's standby hub.
-    pub(crate) fn new(transfer: [u8; 32], legs: Vec<(Id, Box<dyn Leg>)>, keep: Box<dyn Keep>, pairs: &[(Id, bool)], bounded: bool) -> Box<Self> {
-        let legs = legs.into_iter().map(|(member, leg)| Staged { member, leg, ready: None, sent: false, installed: None, installed_sent: false, early: [None, None] }).collect();
-        let pairs = pairs.iter().map(|&(member, relayed)| Pair { member, relayed, began: false, pending: None }).collect();
+    /// each with whether its drain goes through the candidate's standby hub. A leg made on
+    /// the standby relay path (`true` beside it) carries its own frames and its pair's drain
+    /// there (`Carrier::Via`).
+    pub(crate) fn new(transfer: [u8; 32], legs: Vec<(Id, Box<dyn Leg>, bool)>, keep: Box<dyn Keep>, pairs: &[(Id, bool)], bounded: bool) -> Box<Self> {
+        let via = |member: &Id| legs.iter().any(|(leg, _, via)| *via && leg == member);
+        let pairs = pairs.iter().map(|&(member, relayed)| Pair { member, relayed, via: via(&member), began: false, pending: None }).collect();
+        let legs = legs.into_iter().map(|(member, leg, via)| Staged { member, leg, via, ready: None, sent: false, installed: None, installed_sent: false, early: [None, None] }).collect();
         Box::new(Self { transfer, legs, keep, pairs, reported: false, retired: false, committed: false, bounded, declined: false })
     }
 
@@ -289,7 +304,7 @@ impl Stage {
                 let Some(n) = self.keep.frame(live, &mut out[1..]) else { continue };
                 pair.pending = Some(out[..1 + n].into());
             }
-            let to = if pair.relayed { Carrier::Relay(&pair.member) } else { Carrier::Leg(&pair.member) };
+            let to = if pair.via { Carrier::Via(&pair.member) } else if pair.relayed { Carrier::Relay(&pair.member) } else { Carrier::Leg(&pair.member) };
             if pair.pending.as_deref().is_some_and(|frame| send(to, frame)) {
                 self.keep.queued(live);
                 pair.pending = None;
@@ -307,7 +322,8 @@ impl Stage {
                 let Some(n) = staged.leg.seal(ShadowPhase::Ready, at, &mut out[1..]) else { continue };
                 staged.ready = Some(out[..1 + n].into());
             }
-            if staged.ready.as_deref().is_some_and(|frame| send(Carrier::Leg(&staged.member), frame)) {
+            let to = if staged.via { Carrier::Via(&staged.member) } else { Carrier::Leg(&staged.member) };
+            if staged.ready.as_deref().is_some_and(|frame| send(to, frame)) {
                 staged.sent = staged.leg.queued(ShadowPhase::Ready);
                 staged.ready = None;
             }
@@ -365,7 +381,8 @@ impl Stage {
                 let Some(n) = sealed else { all = false; continue };
                 staged.installed = Some(out[..1 + n].into());
             }
-            if staged.installed.as_deref().is_some_and(|frame| send(Carrier::Leg(&staged.member), frame)) {
+            let to = if staged.via { Carrier::Via(&staged.member) } else { Carrier::Leg(&staged.member) };
+            if staged.installed.as_deref().is_some_and(|frame| send(to, frame)) {
                 staged.installed_sent = staged.leg.queued(ShadowPhase::Installed);
                 staged.installed = None;
             }
@@ -384,10 +401,77 @@ impl Stage {
         self.legs.iter().find(|staged| staged.member == *member).map(|staged| staged.leg.as_ref())
     }
 
-    /// The members this member's legs reach: whom its standby host hears.
+    /// The members this member's direct legs reach: whom its standby host hears. A leg on
+    /// the standby relay path is not the standby host's.
     pub(crate) fn peers(&self) -> impl Iterator<Item = &Id> {
-        self.legs.iter().map(|staged| &staged.member)
+        self.legs.iter().filter(|staged| !staged.via).map(|staged| &staged.member)
     }
+
+    /// The members this member's legs on the standby relay path reach (`Carrier::Via`).
+    pub(crate) fn via_peers(&self) -> impl Iterator<Item = &Id> {
+        self.legs.iter().filter(|staged| staged.via).map(|staged| &staged.member)
+    }
+
+    /// The next sealed frame for `member` that waits for the standby relay path, bare (no
+    /// tag byte), copied into `out`: the pair's drain first, then the leg's Ready, then its
+    /// Installed. `via_sent` records that the path took exactly this frame.
+    pub(crate) fn via_next(&self, member: &Id, out: &mut [u8]) -> Option<usize> {
+        let frame = self.via_frame(member)?.get(1..)?;
+        out.get_mut(..frame.len())?.copy_from_slice(frame);
+        Some(frame.len())
+    }
+
+    fn via_frame(&self, member: &Id) -> Option<&[u8]> {
+        let pair = self.pairs.iter().find(|pair| pair.via && pair.member == *member).and_then(|pair| pair.pending.as_deref());
+        let staged = self.legs.iter().find(|staged| staged.via && staged.member == *member);
+        pair.or_else(|| staged.and_then(|staged| staged.ready.as_deref().or(staged.installed.as_deref())))
+    }
+
+    /// The frame `via_next` gave went out on the standby relay path: used up as the other
+    /// carriers' frames are when taken.
+    pub(crate) fn via_sent(&mut self, links: &mut [Link], member: &Id) {
+        if let Some(pair) = self.pairs.iter_mut().find(|pair| pair.via && pair.member == *member && pair.pending.is_some()) {
+            if let Some(live) = session(links, member) { self.keep.queued(live); }
+            pair.pending = None;
+            return;
+        }
+        let Some(staged) = self.legs.iter_mut().find(|staged| staged.via && staged.member == *member) else { return };
+        if staged.ready.take().is_some() {
+            staged.sent = staged.leg.queued(ShadowPhase::Ready);
+        } else if staged.installed.take().is_some() {
+            staged.installed_sent = staged.leg.queued(ShadowPhase::Installed);
+        }
+    }
+
+    /// A bare frame from `from` on the standby relay path: its kind re-derived from its
+    /// length (a drain frame, else a shadow frame) and, for a shadow frame, by trial: the
+    /// leg opens only the one phase it is waiting for, and the other is refused before any
+    /// change. Before this end knows the leg's boundary only Ready can come (the peer seals
+    /// Installed only once both Readys are confirmed). Whether this stage took it.
+    pub(crate) fn heard_via(&mut self, from: &Id, frame: &[u8], session: Option<&mut PairSession>, boundary: Option<[u8; 32]>) -> bool {
+        let mut tagged = [0u8; CARRIED];
+        let Some(body) = tagged.get_mut(1..1 + frame.len()) else { return false };
+        body.copy_from_slice(frame);
+        if !self.legs.iter().any(|staged| staged.via && staged.member == *from) { return false; }
+        match frame.len() {
+            DRAIN_FRAME => {
+                tagged[0] = DRAIN;
+                self.heard(from, &tagged[..1 + frame.len()], session, boundary)
+            }
+            SHADOW_FRAME_BYTES => {
+                let Some(at) = boundary else {
+                    tagged[0] = LEG_READY;
+                    return self.heard(from, &tagged[..1 + frame.len()], session, None);
+                };
+                let Some(staged) = self.legs.iter_mut().find(|staged| staged.member == *from) else { return false };
+                staged.leg.open(ShadowPhase::Ready, at, frame) || staged.leg.open(ShadowPhase::Installed, at, frame)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether any leg is on the standby relay path.
+    pub(crate) fn has_via(&self) -> bool { self.legs.iter().any(|staged| staged.via) }
 
     /// The legs, for the successor's `authorize_staged`.
     pub(crate) fn legs(&self) -> Vec<&dyn Leg> {

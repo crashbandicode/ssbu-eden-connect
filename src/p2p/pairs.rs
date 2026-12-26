@@ -17,7 +17,7 @@
 
 use eden_mainline_adapter::secure::{
     member_control::{Introduction, MemberControl, MemberSide, Roster, RosterAddresses, CONTROL_OVERHEAD, PAIR_CANDIDATES_MAX, RELAY_CONSENT_BYTES, RELAY_GRANT_BYTES},
-    relay::{Consent, Standby, RELAY_RELEASE_BYTES},
+    relay::{Consent, EndpointPath, Standby, RELAY_RELEASE_BYTES},
     pair_session::{PairPacket, PairSession, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     authority::{AuthorityRoster, Ballot, Lease, RosterTransition, Voter, VoterIdentity},
     certification::{CertificationMember, DepartureVote},
@@ -2056,6 +2056,10 @@ pub(crate) trait Witness {
     /// a follower's own (`member` itself, `MemberSide::Member`) to the candidate, or the
     /// candidate's to the follower `member` (`MemberSide::Coordinator`).
     fn shadow(&self, state: &MigrationState, plan: &Plan, member: Id, side: MemberSide, session: &mut PairSession) -> Option<Box<dyn Leg>>;
+    /// As `shadow`, on a pair whose direct route was given up (step S8a): the leg on its
+    /// proved standby relay path, `ends` being the pair's session and this member's session to
+    /// the relay. None without such a path, as in the host tests' own witnesses.
+    fn shadow_via(&self, _state: &MigrationState, _plan: &Plan, _member: Id, _side: MemberSide, _ends: StandbyEnds<'_>) -> Option<Box<dyn Leg>> { None }
     /// This member's retained set for `plan`, with each surviving pair's drain.
     fn retained(&self, state: &MigrationState, plan: &Plan) -> Option<Box<dyn Keep>>;
     /// Whether the boundary (`Keep::boundary`) is defined at all: without it a stage never starts.
@@ -2111,6 +2115,15 @@ impl Witness for Adapter {
     }
 
     #[inline(never)]
+    fn shadow_via(&self, state: &MigrationState, plan: &Plan, member: Id, side: MemberSide, mut via: StandbyEnds<'_>) -> Option<Box<dyn Leg>> {
+        // The core checks the path itself: proved, unexpired, the next term of this pair,
+        // this transfer, the member's live snapshot allowing the relay, the leg to the relay live.
+        let route = via.pair.standby_relay_route(via.path, (via.roster, via.consent), via.leg.relay_leg()?, via.now)?;
+        let leg = state.prepare_shadow(&plan.handover(), &Preparation::from_bytes(plan.prepared), member, side, route)?;
+        Some(Box::new(leg))
+    }
+
+    #[inline(never)]
     fn retained(&self, state: &MigrationState, plan: &Plan) -> Option<Box<dyn Keep>> {
         let set = RetainedPairs::prepare(state, &plan.handover(), &Preparation::from_bytes(plan.prepared))?;
         Some(Box::new(Owner::new(set)))
@@ -2124,26 +2137,47 @@ impl Witness for Adapter {
     }
 }
 
+/// The two links of a pair whose leg goes on its proved standby relay path (step S8a): the
+/// pair's session and this member's session to the relay, with that path and what the core
+/// checks it against (this member's roster and live consent snapshot, the time).
+pub(crate) struct StandbyEnds<'a> {
+    pair: &'a mut PairSession,
+    leg: &'a mut PairSession,
+    path: &'a EndpointPath,
+    roster: &'a Roster,
+    consent: Consent,
+    now: u64,
+}
+
 /// A member's stage for `plan` (stage 3b): the candidate makes a leg to each member that
 /// follows, a follower its one leg to the candidate, each on the proved route of their pair;
 /// every pair with another member that stays drains, a pair of two followers through the
 /// candidate's standby hub. None unless every leg and the retained set could be made.
+/// Step S8a: a leg whose pair gave its direct route up is made on the pair's proved standby
+/// relay path instead (`standby`: this guest's participant and roster, and the time), never on
+/// an unproved one.
 #[inline(never)]
-fn staged(witness: &dyn Witness, state: &MigrationState, plan: &Plan, own: Id, creator: &Id, links: &mut [Link]) -> Option<Box<Stage>> {
+fn staged(witness: &dyn Witness, state: &MigrationState, plan: &Plan, own: Id, creator: &Id, links: &mut [Link], standby: Option<(&Participant, &Roster, u64)>) -> Option<Box<Stage>> {
     let keep = witness.retained(state, plan)?;
     let candidate = plan.candidate == own;
     let (mut legs, mut pairs) = (Vec::new(), Vec::new());
-    for link in links.iter_mut().filter(|link| link.member != *creator && plan.survivors.voters().any(|voter| voter.member == link.member)) {
-        let peer = link.member;
-        if candidate {
-            legs.push((peer, witness.shadow(state, plan, peer, MemberSide::Coordinator, &mut link.session)?));
-        } else if peer == plan.candidate {
-            legs.push((peer, witness.shadow(state, plan, own, MemberSide::Member, &mut link.session)?));
-        }
+    let peers: Vec<Id> = links.iter().map(|link| link.member).filter(|peer| peer != creator && plan.survivors.voters().any(|voter| voter.member == *peer)).collect();
+    for peer in peers {
         pairs.push((peer, !candidate && peer != plan.candidate));
+        let (member, side) = if candidate { (peer, MemberSide::Coordinator) } else if peer == plan.candidate { (own, MemberSide::Member) } else { continue };
+        let session = &mut links.iter_mut().find(|link| link.member == peer)?.session;
+        if let Some(leg) = witness.shadow(state, plan, member, side, session) {
+            legs.push((peer, leg, false));
+            continue;
+        }
+        let (party, roster, now) = standby?;
+        let path = party.standby_path(&peer)?;
+        let (pair, leg) = ends(links, &peer, &path.relay())?;
+        let ends = StandbyEnds { pair: &mut pair.session, leg: &mut leg.session, path, roster, consent: party.consent(), now };
+        legs.push((peer, witness.shadow_via(state, plan, member, side, ends)?, true));
     }
     let needed = if candidate { plan.survivors.voters().count() - 1 } else { 1 };
-    (legs.len() == needed).then(|| Stage::new(plan.transfer(), legs, keep, &pairs, witness.bounded()))
+    (legs.len() == needed).then(move || Stage::new(plan.transfer(), legs, keep, &pairs, witness.bounded()))
 }
 
 /// A guest's part in a hand-over, from the cohort the creator told it.
@@ -2151,6 +2185,8 @@ fn staged(witness: &dyn Witness, state: &MigrationState, plan: &Plan, own: Id, c
 struct Succession {
     /// The creator's signed Prepare, as this guest verified it.
     plan: Option<Box<Plan>>,
+    /// Step S8a: the stage was tried once more on a proved standby relay path (`restage`).
+    restaged: bool,
     /// The cohort without the creator, as the creator proposed it.
     next: Option<AuthorityRoster>,
     /// The creator's Retire of exactly that plan, verified: it is fenced for good. Without
@@ -2721,7 +2757,8 @@ impl Pairs {
                     if plan.survivors.voters().any(|v| v.member != own && !self.links.iter().any(|l| l.member == v.member)) {
                         self.declined = Some("inventory");
                     } else {
-                        succession.stage = staged(self.witness.as_ref(), state, &plan, own, &creator, &mut self.links);
+                        let standby = self.participant.as_deref().map(|party| (party, &roster, now));
+                        succession.stage = staged(self.witness.as_ref(), state, &plan, own, &creator, &mut self.links, standby);
                     }
                 }
                 succession.plan = Some(plan);
@@ -2973,6 +3010,15 @@ impl Pairs {
     #[inline(never)]
     pub(crate) fn standby(&mut self, from: &Id, frame: &[u8]) -> bool {
         let Self { links, succession, declined, .. } = self;
+        staged_heard(links, succession, declined, from, frame, false)
+    }
+}
+
+/// A frame of the replacement carrier from the member `from` (stage 3b): tagged from the
+/// standby host, or bare (`bare`) from the standby relay path (step S8a), whose kind the stage
+/// re-derives. Whether this guest's stage took it.
+#[inline(never)]
+fn staged_heard(links: &mut [Link], succession: &mut Option<Box<Succession>>, declined: &mut Option<&'static str>, from: &Id, frame: &[u8], bare: bool) -> bool {
         let Some(succession) = succession.as_deref_mut().filter(|s| !s.settled) else { return false };
         let Some(stage) = succession.stage.as_deref_mut() else { return false };
         if frame.is_empty() || frame.len() > retain::CARRIED { return false; }
@@ -2988,9 +3034,11 @@ impl Pairs {
                 }
             }
         } else { None };
-        stage.heard(from, frame, Some(&mut links[index].session), boundary)
-    }
+        let session = Some(&mut links[index].session);
+        if bare { stage.heard_via(from, frame, session, boundary) } else { stage.heard(from, frame, session, boundary) }
+}
 
+impl Pairs {
     /// Once, when the room's new host has told this guest the roster on their channel:
     /// this guest's sealed note that it follows it. The new host takes the guest for its
     /// member on this note and on nothing before it. The adapter seals nothing of the
@@ -3191,7 +3239,7 @@ impl Pairs {
         let (own, quiet) = (self.own(), self.recovery_held());
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
-        let Self { links, frame, inbox, packet, mail, participant: party, roster, .. } = self;
+        let Self { links, frame, inbox, packet, mail, participant: party, roster, succession, declined, .. } = self;
         while let Some((from, datagram)) = inbox.take() {
             // Test seats only: the named member's probes and direct pair datagrams are dropped
             // as a lossy network would; relay envelopes are not.
@@ -3233,7 +3281,7 @@ impl Pairs {
                 // transit; transit waits in its own lane for `forward_transit` (step S5).
                 let Some(party) = party.as_deref_mut() else { inbox.missed(); continue };
                 if party.addressed(&datagram).is_some() {
-                    if let Some(n) = Self::relay_in(party, roster.as_ref(), links, (from, &datagram), (&mut frame[..], &mut packet[..]), mail, (own, now), send) {
+                    if let Some(n) = Self::relay_in(party, roster.as_ref(), links, (from, &datagram), (&mut frame[..], &mut packet[..]), (mail, succession, declined), (own, now), send) {
                         return Some(&packet[..n]);
                     }
                 } else if !party.receive(from, &datagram) {
@@ -3414,6 +3462,64 @@ impl Pairs {
         // `forward_transit` after the gameplay drain (step S5).
         // A route the turn dropped (leg lost, path invalid) takes its nonce out of the inbox.
         if party.nonces() != before { self.watch(); }
+        self.via_turn(now, send);
+    }
+
+    /// Step S8a, once per pass after the relay turns: a hand-over this guest could not stage
+    /// at its Prepare because a leg's pair had given its direct route up is staged once that
+    /// pair's standby relay path has proved (`restage`); then the stage's frames for such a
+    /// leg and its pair's drain go on that path as bare Control frames, one per leg at the
+    /// pair's own route-probe cadence: the relay keeps the standby's envelopes in the same
+    /// queue as the route that carries gameplay, so nothing goes there every pass.
+    #[inline(never)]
+    fn via_turn(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        self.restage(now);
+        let open = self.succession.as_deref().filter(|s| !s.settled && !s.retired).and_then(|s| s.stage.as_deref());
+        let Some(stage) = open.filter(|stage| stage.has_via()) else { return };
+        // Nothing before a leg's turn on its path is due: the stage starts (and its drain holds
+        // the pair's new data) on that turn, not on the pass the path proved.
+        if !stage.via_peers().any(|peer| self.links.iter().any(|link| link.member == *peer && now >= link.probe_at)) { return; }
+        // Seals what is due; the standby host, where there is one, takes its own frames.
+        self.carry(&mut |_, _| false);
+        let Self { links, succession, participant, roster, .. } = self;
+        let (Some(party), Some(roster)) = (participant.as_deref_mut(), roster.as_ref()) else { return };
+        let Some(stage) = succession.as_deref_mut().and_then(|s| s.stage.as_deref_mut()) else { return };
+        let consent = party.consent();
+        let peers: Vec<Id> = stage.via_peers().copied().collect();
+        let mut bare = [0u8; retain::CARRIED];
+        for peer in peers {
+            let Some(carrier) = party.carrier(1) else { return };
+            let Some((far, relay)) = carrier.route().filter(|(far, _)| *far == peer) else { continue };
+            if !carrier.proved() { continue; }
+            let Some((pair, leg)) = ends(links, &far, &relay) else { continue };
+            if now < pair.probe_at { continue; }
+            let Some(n) = stage.via_next(&peer, &mut bare) else { continue };
+            let ends = participant::Ends { pair: &pair.session, leg: &mut leg.session, roster, consent };
+            // The core checks the path on every frame: proved, the snapshot still allowing
+            // the relay, both legs live. One it refuses stays sealed for the next turn.
+            let Some((to, wire)) = carrier.queue(ends, FrameClass::Control, &bare[..n]) else { continue };
+            if !send(Path::Via(to), wire) { continue; }
+            pair.probe_at = now + PROBE_EVERY_MS;
+            stage.via_sent(links, &peer);
+        }
+    }
+
+    /// Step S8a: the stage `staged` could not make at the Prepare (a leg's pair had no direct
+    /// route), tried once more when a standby relay path of this guest has proved. Only
+    /// before the Retire, and only over the inventory the Prepare already allowed.
+    #[inline(never)]
+    fn restage(&mut self, now: u64) {
+        let own = self.member();
+        let Self { links, succession, participant, roster, state, witness, .. } = self;
+        let (Some(s), Some(party), Some(roster), Some(state)) = (succession.as_deref_mut(), participant.as_deref(), roster.as_ref(), state.as_deref()) else { return };
+        if s.settled || s.retired || s.restaged || s.stage.is_some() { return; }
+        let Some(plan) = s.plan.as_deref() else { return };
+        if plan.survivors.voters().count() < 2 || !witness.bounded() { return; }
+        if plan.survivors.voters().any(|v| v.member != own && !links.iter().any(|l| l.member == v.member)) { return; }
+        if !links.iter().any(|link| party.standby_path(&link.member).is_some()) { return; }
+        s.restaged = true;
+        let creator = roster.coordinator();
+        s.stage = staged(&**witness, state, plan, own, &creator, links, Some((party, roster, now)));
     }
 
     /// Step S7: the release of the route in `slot` (EDMI 16) when its pair no longer needs it:
@@ -3507,14 +3613,22 @@ impl Pairs {
     /// route of this guest are the forwarder's (step S5).
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn relay_in(party: &mut Participant, roster: Option<&Roster>, links: &mut [Link], (from, datagram): (SocketAddrV4, &[u8]), (frame, packet): (&mut [u8], &mut [u8]), mail: &mut VecDeque<(Id, Box<[u8]>)>, (own, now): (Option<Ipv4Addr>, u64), send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<usize> {
+    fn relay_in(party: &mut Participant, roster: Option<&Roster>, links: &mut [Link], (from, datagram): (SocketAddrV4, &[u8]), (frame, packet): (&mut [u8], &mut [u8]), (mail, succession, declined): (&mut VecDeque<(Id, Box<[u8]>)>, &mut Option<Box<Succession>>, &mut Option<&'static str>), (own, now): (Option<Ipv4Addr>, u64), send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<usize> {
         let slot = party.addressed(datagram)?;
         let consent = party.consent();
         let carrier = party.carrier(slot)?;
         let (far, relay) = carrier.route()?;
         let (roster, (pair, leg)) = (roster?, ends(links, &far, &relay)?);
         let ends = participant::Ends { pair: &pair.session, leg: &mut leg.session, roster, consent };
-        match carrier.open(ends, now, from, datagram, frame)? {
+        let opened = carrier.open(ends, now, from, datagram, frame)?;
+        // Step S8a: what the standby path opened is a hand-over's bare shadow or drain frame,
+        // authenticated by the core on the proved path, for this guest's stage only. Never ordinary pair
+        // traffic: one the stage does not take is rejected, as by the guard below.
+        if let (Opened::Frame(n), true) = (&opened, slot != 0) {
+            if !staged_heard(links, succession, declined, &far, &frame[..*n], true) { carrier.rejected = carrier.rejected.saturating_add(1); }
+            return None;
+        }
+        match opened {
             Opened::Reply(to, n) => {
                 if let Some(reply) = carrier.reply(n) { send(Path::Via(to), reply); }
                 None
@@ -5995,7 +6109,7 @@ mod tests {
                         *offered += 1;
                         if *offered % 2 == 1 { return false; }
                     }
-                    let (Carrier::Leg(to) | Carrier::Relay(to)) = to;
+                    let (Carrier::Leg(to) | Carrier::Relay(to) | Carrier::Via(to)) = to;
                     frames.push((from, *to, frame.to_vec()));
                     true
                 });
