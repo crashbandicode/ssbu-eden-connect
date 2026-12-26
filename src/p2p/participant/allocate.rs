@@ -27,14 +27,23 @@
 //! forwarding of an authenticated member's frame). The pair frame's kind is read from its
 //! plain header only; nothing is opened, counted or timed. A fallback also ends the proof
 //! of that pair's own leg; an accept (one end lets direct packets in again) ends the
-//! pair's fallback. Proved legs (Ruling 812 (ii)) have no SSC source yet: SSC runs no
-//! reachability collection (its successor graph is empty), so `proved` stays empty in the
-//! product and every stranded pair stays on the hub.
+//! pair's fallback.
+//!
+//! Proved (S6c, Ruling 814): the core's own reachability collection (EDAE 9) and report
+//! (EDAE 10) on the admitted controls (EDMI 7). Each NEW stranded observation asks for one
+//! collection (a newer one replaces the open one), only when some stranded pair of current
+//! seats has a consenting candidate. A member answers with the core's report built from
+//! its own pairs' direct evidence; the coordinator files each report through the core and
+//! adds the core's mutual-edge graph to `proved`. A proved leg goes with its own hub
+//! fallback, and with the pool (roster, term) or its consent. Charged to the room's
+//! reliable allowance like every control; no figure, timer or framing of our own.
 use std::time::Instant;
 
 use eden_mainline_adapter::secure::{
-    member_control::{MemberControl, Roster, RELAY_GRANT_BYTES},
+    authority_control::{Message, HEADER_BYTES as MESSAGE_HEADER, REACHABILITY_COLLECTION, REACHABILITY_REPORT},
+    member_control::{MemberControl, Roster, CONTROL_OVERHEAD, RELAY_GRANT_BYTES},
     pair_session::{PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
+    reachability::{Collection, DirectEvidence, Reports, CONTEXT_BYTES, REPORT_BYTES},
     relay::{Consent, RouteOption, ROUTE_REPORT_BYTES},
 };
 
@@ -58,6 +67,34 @@ const PAIR: &[u8; 5] = b"EDMT\x02";
 const PAIR_DATA: u8 = 1;
 const PAIR_ACCEPT: u8 = 3;
 const PAIR_FALLBACK: u8 = 4;
+
+/// The member-control header of an authority message (EDMI 7). The core opens it.
+const AUTHORITY: &[u8; 6] = b"EDMI\x01\x07";
+
+/// A sealed collection (EDAE 9) and a sealed report (EDAE 10) on a member control: exact
+/// lengths from the core's own sizes.
+pub(crate) const COLLECTION_FRAME: usize = CONTROL_OVERHEAD + MESSAGE_HEADER + CONTEXT_BYTES;
+pub(crate) const REACH_FRAME: usize = CONTROL_OVERHEAD + MESSAGE_HEADER + REPORT_BYTES;
+
+/// A member's answer to the coordinator's reachability collection (Ruling 814): the core's
+/// report from this member's own pairs' direct evidence, sealed on its control (exact
+/// length). None when `message` is no collection, or the core builds no report for this
+/// roster (another generation, or not a member of it).
+#[inline(never)]
+pub(crate) fn answer(control: &mut MemberControl, roster: &Roster, message: &[u8], evidence: &mut dyn Iterator<Item = DirectEvidence>, now: u64, out: &mut [u8]) -> Option<usize> {
+    let collection = Message::decode(message).filter(|message| message.kind() == REACHABILITY_COLLECTION).and_then(|message| Collection::decode(message.body()))?;
+    let report = collection.report(roster, control.grant().member, now, evidence)?;
+    let mut body = [0; REPORT_BYTES];
+    report.encode(&mut body)?;
+    let mut wire = [0; MESSAGE_HEADER + REPORT_BYTES];
+    let n = Message::encode(REACHABILITY_REPORT, &body, &mut wire)?;
+    control.seal_authority_message(&wire[..n], out).filter(|n| *n == REACH_FRAME)
+}
+
+/// Whether `message` (an opened authority message) is a reachability collection.
+pub(crate) fn collection(message: &[u8]) -> bool {
+    Message::decode(message).is_some_and(|message| message.kind() == REACHABILITY_COLLECTION)
+}
 
 /// Only the endpoints can authenticate the encrypted body. Bind advisory observations
 /// to the introduction and the ordered hub stream, never to a bare type prefix.
@@ -125,7 +162,8 @@ pub(crate) fn report(control: &mut MemberControl, roster: &Roster, consent: Opti
 
 /// What the coordinator knows of the members' direct legs, by roster index: `proved[i]` bit
 /// `j` when the leg between members `i` and `j` is independently proved live; `stranded[i]`
-/// bit `j` for observed hub fallback. Only `Coordinator::evidence` fills it.
+/// bit `j` for observed hub fallback. The hub's observations (`carried`) and the core's
+/// reachability graph (`heard_reach`) fill it; tests of selection alone set it directly.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct Evidence {
     pub(crate) proved: [u8; MEMBERS],
@@ -173,15 +211,36 @@ pub(crate) struct Routes {
     /// Pairs left on the hub for want of a candidate or a free slot, and grants made.
     pub(crate) hub: u32,
     pub(crate) grants: u32,
+    /// The pool's room and term: a collection's scope (S6c).
+    room: [u8; 16],
+    term: u64,
+    /// A new stranded observation since the last pass: a collection is due (S6c).
+    wanted: bool,
+    /// The open collection; a newer one replaces it.
+    asking: Option<Box<Asking>>,
+    /// Collections opened, members asked, and reports the core filed for the open one.
+    pub(crate) collections: u32,
+    pub(crate) asked: u32,
+    pub(crate) reached: u32,
 }
 
-impl Default for Routes {
-    fn default() -> Self {
-        Self { evidence: Evidence::default(), fallen: [0; MEMBERS], granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None, reports: 0, unreported: 0, hub: 0, grants: 0 }
-    }
+/// The open reachability collection (Ruling 814): the core's reports for it, and which
+/// members (by roster index) were asked.
+pub(crate) struct Asking {
+    reports: Reports,
+    asked: u8,
 }
 
 impl Routes {
+    pub(crate) fn new(room: [u8; 16], term: u64) -> Self {
+        Self {
+            evidence: Evidence::default(), fallen: [0; MEMBERS], granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None,
+            reports: 0, unreported: 0, hub: 0, grants: 0, room, term, wanted: false, asking: None, collections: 0, asked: 0, reached: 0,
+        }
+    }
+
+    /// The open collection's scope, if one is open.
+    pub(crate) fn asking(&self) -> Option<Collection> { self.asking.as_deref().map(|asking| asking.reports.collection()) }
     /// Monotonic milliseconds for the pool's report pacing (one clock per roster's pool).
     pub(crate) fn now(&self) -> u64 {
         #[cfg(test)]
@@ -221,7 +280,11 @@ impl consent::Coordinator {
                 Evidence::set(&mut routes.fallen, a, b, true);
                 Evidence::set(&mut routes.evidence.proved, a, b, false);
             }
-            PAIR_DATA if Evidence::bit(&routes.fallen, a, b) => Evidence::set(&mut routes.evidence.stranded, a, b, true),
+            PAIR_DATA if Evidence::bit(&routes.fallen, a, b) => {
+                // A new observation of a pair without a direct path asks for a collection (S6c).
+                routes.wanted |= !Evidence::bit(&routes.evidence.stranded, a, b);
+                Evidence::set(&mut routes.evidence.stranded, a, b, true);
+            }
             PAIR_ACCEPT => {
                 Evidence::set(&mut routes.fallen, a, b, false);
                 Evidence::set(&mut routes.evidence.stranded, a, b, false);
@@ -242,8 +305,83 @@ impl consent::Coordinator {
         }
     }
 
-    /// The pool's consent changed: no evidence outlives it.
-    pub(crate) fn consent_changed(&mut self) { self.routes.evidence = Evidence::default(); }
+    /// The pool's consent changed: no evidence outlives it, nor the collection it was asked
+    /// under (the next stranded observation asks again).
+    pub(crate) fn consent_changed(&mut self) {
+        self.routes.evidence = Evidence::default();
+        (self.routes.wanted, self.routes.asking) = (false, None);
+    }
+
+    /// Whether some stranded pair of `seated` members (never the coordinator) has a
+    /// consenting candidate: a seated member other than its endpoints and the coordinator.
+    fn needed(&self, seated: &[Id]) -> bool {
+        let (roster, consent) = (self.roster, self.pool.consent());
+        let members = roster.members();
+        let fit = |id: &Id| *id != roster.coordinator() && seated.contains(id);
+        members.iter().enumerate().any(|(a, first)| members.iter().enumerate().skip(a + 1).any(|(b, second)| {
+            fit(first) && fit(second) && self.routes.evidence.stranded(a, b)
+                && members.iter().enumerate().any(|(c, relay)| c != a && c != b && fit(relay) && consent.allows(&roster, *relay))
+        }))
+    }
+
+    /// The pass's collection (Ruling 814): after a new stranded observation, a new one with a
+    /// fresh nonce replaces the open one, but only when a stranded pair of `seated` members
+    /// has a consenting candidate (an all-Off room asks nothing). The open collection's
+    /// scope, if one is open.
+    #[inline(never)]
+    pub(crate) fn collect(&mut self, seated: &[Id], entropy: &mut dyn FnMut(&mut [u8]) -> bool) -> Option<Collection> {
+        if std::mem::take(&mut self.routes.wanted) && self.needed(seated) {
+            let mut nonce = [0; 16];
+            let collection = Collection { room: self.routes.room, term: self.routes.term, roster_generation: self.roster.generation(), nonce };
+            // No entropy now: asked again on the next pass.
+            if !entropy(&mut nonce) { self.routes.wanted = true; return self.routes.asking(); }
+            if let Some(reports) = Reports::new(Collection { nonce, ..collection }, self.roster) {
+                self.routes.asking = Some(Box::new(Asking { reports, asked: 0 }));
+                self.routes.collections = self.routes.collections.saturating_add(1);
+            }
+        }
+        self.routes.asking()
+    }
+
+    /// Seal the open collection for `control`'s member, once per collection (exact length).
+    /// None: no collection, already asked, not in this roster, or the control seals none now.
+    pub(crate) fn seal_collection(&mut self, control: &mut MemberControl, out: &mut [u8]) -> Option<usize> {
+        let asking = self.routes.asking.as_deref()?;
+        let index = self.roster.members().binary_search(&control.grant().member).ok()?;
+        if asking.asked & (1 << index) != 0 { return None; }
+        let mut wire = [0; MESSAGE_HEADER + CONTEXT_BYTES];
+        let n = Message::encode(REACHABILITY_COLLECTION, &asking.reports.collection().encode(), &mut wire)?;
+        control.seal_authority_message(&wire[..n], out).filter(|n| *n == COLLECTION_FRAME)
+    }
+
+    /// The member `id` was asked the open collection (its frame is spent, sent or not).
+    pub(crate) fn asked(&mut self, id: &Id) {
+        let (Some(asking), Ok(index)) = (self.routes.asking.as_deref_mut(), self.roster.members().binary_search(id)) else { return };
+        asking.asked |= 1 << index;
+        self.routes.asked = self.routes.asked.saturating_add(1);
+    }
+
+    /// A frame a member sent on its own control: its report for the open collection (EDAE
+    /// 10 on EDMI 7), or not. Exact length before the core opens it; the core checks the
+    /// kind before it spends the control's sequence, so any other authority message is left
+    /// whole for the hand-over's handlers. A report the core files adds the core's graph of
+    /// mutual direct edges to the proved legs. Whether the core filed it. Worker thread.
+    #[inline(never)]
+    pub(crate) fn heard_reach(&mut self, control: &mut MemberControl, frame: &[u8]) -> bool {
+        if frame.len() != REACH_FRAME || !frame.starts_with(AUTHORITY) { return false; }
+        let Some(asking) = self.routes.asking.as_deref_mut() else { return false };
+        let mut plain = [0; MESSAGE_HEADER + REPORT_BYTES];
+        if !control.accept_reachability_report(frame, &mut asking.reports, &mut plain) { return false; }
+        self.routes.reached = self.routes.reached.saturating_add(1);
+        // Every roster place but the coordinator's is eligible: the graph has every member's row.
+        let members = self.roster.members();
+        let chair = members.binary_search(&self.roster.coordinator()).unwrap_or(MEMBERS);
+        let eligible = (0..members.len()).filter(|index| *index != chair).fold(0u8, |mask, index| mask | 1 << index);
+        if let Some(graph) = asking.reports.graph(eligible) {
+            for (row, edges) in self.routes.evidence.proved.iter_mut().zip(graph.fields().0) { *row |= edges; }
+        }
+        true
+    }
 
     /// The allocations this coordinator holds.
     #[cfg_attr(not(test), allow(dead_code))]

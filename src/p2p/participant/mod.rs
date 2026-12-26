@@ -258,8 +258,9 @@ impl Participant {
     #[inline(never)]
     pub(crate) fn hub_heard(&mut self, _member: &Id, control: &mut MemberControl, frame: &[u8]) -> bool {
         called();
-        // A relay intent (EDMI 12, step S3) or a route report (EDMI 15, step S6).
-        self.coordinator.as_deref_mut().is_some_and(|coordinator| coordinator.heard(control, frame) || coordinator.heard_report(control, frame))
+        // A relay intent (EDMI 12, step S3), a route report (EDMI 15, step S6) or a
+        // reachability report for the open collection (EDAE 10 on EDMI 7, step S6c).
+        self.coordinator.as_deref_mut().is_some_and(|coordinator| coordinator.heard(control, frame) || coordinator.heard_report(control, frame) || coordinator.heard_reach(control, frame))
     }
 
     /// Every carrier drops its route (step S7 calls this on a roster or consent change).

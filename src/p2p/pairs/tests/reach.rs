@@ -1,0 +1,186 @@
+//! Step S6c host tests (Ruling 814): proved legs from the core's reachability collection,
+//! end to end on real rooms. The hub's own observation strands a pair, the coordinator asks
+//! the members on their controls, each answers with the core's report from its own pairs'
+//! direct evidence, and the core's graph proves the legs. No seam sets the proved masks.
+
+use super::*;
+use crate::p2p::participant::allocate::REACH_FRAME;
+
+fn row(room: &mut Room, at: usize, on: bool) {
+    room.members[at].pairs.relay_consent(on);
+    let (_, taken) = room.relay_turn(at, true);
+    room.deliver(at, taken);
+}
+
+fn index(room: &Room, at: usize) -> usize {
+    room.members[0].pairs.roster.unwrap().members().binary_search(&room.members[at].id).unwrap()
+}
+
+fn proved(room: &Room, a: usize, b: usize) -> bool {
+    let rows = room.coordinator().routes().evidence.proved;
+    let (i, j) = (index(room, a), index(room, b));
+    rows[i] & (1 << j) != 0 && rows[j] & (1 << i) != 0
+}
+
+/// Member `from` sends `to` a room packet while no direct datagram arrives: the pair falls
+/// back and the hub carries its data after the fallback (a new stranded observation).
+fn fall(room: &mut Room, from: usize, to: usize) {
+    room.reach = false;
+    let packet = room.packet(from, to, b"lost");
+    assert!(room.send(from, &packet));
+    room.now += ACK_WAIT_MS;
+    room.pass();
+}
+
+/// (collections opened, members asked, reports the core filed).
+fn counts(room: &Room) -> (u32, u32, u32) {
+    let routes = room.coordinator().routes();
+    (routes.collections, routes.asked, routes.reached)
+}
+
+fn granted(room: &Room) -> Vec<crate::p2p::participant::allocate::Granted> { room.coordinator().granted().copied().collect() }
+
+/// Delivers the held control messages of the held member, one at a time, in order; after
+/// each, the reports the core filed so far.
+fn release_held(room: &mut Room) -> Vec<u32> {
+    let (to, held) = room.held.take().unwrap();
+    let at = room.members.iter().position(|member| member.id == to).unwrap();
+    let mut filed = Vec::new();
+    for message in held {
+        let (now, member, mut sent) = (room.now, &mut room.members[at], Vec::new());
+        member.pairs.control(&message[1..], member.room, now, &mut noise, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).unwrap();
+        room.deliver(at, sent);
+        filed.push(room.coordinator().routes().reached);
+    }
+    filed
+}
+
+#[test]
+fn a_stranded_pair_with_a_consenting_third_member_proved_both_ways_is_granted() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    fall(&mut room, 1, 2);
+    assert_eq!(counts(&room), (0, 0, 0), "nothing before the coordinator's pass");
+    // The pass asks every current member once; each answers on its control.
+    assert_eq!(room.announce().grants, 0);
+    assert_eq!(counts(&room), (1, 3, 3));
+    assert!(proved(&room, 0, 1) && proved(&room, 0, 2), "the core's mutual edges");
+    assert!(!proved(&room, 1, 2), "the fallen pair's own leg has no direct evidence");
+    // Asked once per collection: the next pass sends no collection again.
+    assert_eq!(room.announce().grants, 3, "both endpoints and the relay are told");
+    assert_eq!(counts(&room), (1, 3, 3));
+    let made = granted(&room);
+    assert_eq!((made.len(), made[0].relay), (1, Some(room.members[0].id)));
+    assert_eq!(room.members[0].pairs.relaying(), 2);
+}
+
+#[test]
+fn a_member_with_one_leg_not_direct_is_never_chosen() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    // 0's own leg to 2 falls back first, then 1-2.
+    fall(&mut room, 0, 2);
+    fall(&mut room, 1, 2);
+    room.announce();
+    assert_eq!(counts(&room).0, 1);
+    assert!(proved(&room, 0, 1) && !proved(&room, 0, 2));
+    assert_eq!(room.announce().grants, 0);
+    assert!(granted(&room).is_empty() && room.coordinator().routes().hub > 0, "1-2 stays on the hub");
+}
+
+#[test]
+fn no_consenting_candidate_sends_no_collection() {
+    // All Off.
+    let mut room = Room::of(3);
+    room.settle();
+    fall(&mut room, 1, 2);
+    for _ in 0..3 {
+        assert_eq!(room.announce().grants, 0);
+        for at in 0..3 { assert!(room.relay_turn(at, true).0.is_empty()); }
+        room.now += 2_500;
+    }
+    assert_eq!(counts(&room), (0, 0, 0));
+    assert!(room.coordinator().routes().asking().is_none());
+    assert!(room.members.iter().all(|member| member.pairs.outbox.iter().all(|frame| frame.len() != REACH_FRAME)));
+    // The only consenting member is an endpoint of the stranded pair: no candidate.
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 1, true);
+    fall(&mut room, 1, 2);
+    room.announce();
+    room.announce();
+    assert_eq!(counts(&room), (0, 0, 0));
+    assert!(granted(&room).is_empty());
+}
+
+#[test]
+fn a_second_stranded_pair_replaces_the_open_collection_and_a_stale_report_is_ignored() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    // Member 2's control messages are held: it answers late.
+    room.held = Some((room.members[2].id, Vec::new()));
+    fall(&mut room, 1, 2);
+    room.announce();
+    let first = room.coordinator().routes().asking().unwrap();
+    assert_eq!(counts(&room), (1, 3, 2));
+    // A second new observation: a new collection with a new nonce replaces the first.
+    fall(&mut room, 0, 2);
+    room.announce();
+    let second = room.coordinator().routes().asking().unwrap();
+    assert_ne!(first.nonce, second.nonce);
+    assert_eq!((first.roster_generation, first.term), (second.roster_generation, second.term));
+    assert_eq!(counts(&room), (2, 6, 4));
+    // Member 2's report for the first collection is not filed; its report for the second is.
+    // Held: the consent snapshot, the first collection, the second.
+    assert_eq!(release_held(&mut room), [4, 4, 5], "the stale report is not filed");
+}
+
+#[test]
+fn a_report_from_an_earlier_roster_is_ignored() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    room.held = Some((room.members[1].id, Vec::new()));
+    fall(&mut room, 1, 2);
+    room.announce();
+    assert_eq!(counts(&room), (1, 3, 2));
+    // Member 2 leaves: a new roster, a new pool, no open collection and no proof.
+    room.leave(2);
+    assert!(room.coordinator().routes().asking().is_none());
+    // Member 1 answers the old collection under the old roster first.
+    let filed = release_held(&mut room);
+    assert!(filed.iter().all(|filed| *filed == 0));
+    assert_eq!(room.coordinator().routes().evidence.proved, [0; 8]);
+}
+
+#[test]
+fn a_proved_leg_that_falls_back_is_dropped_and_releases_the_grant() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    fall(&mut room, 1, 2);
+    room.announce();
+    assert_eq!(room.announce().grants, 3);
+    // The relay's leg to 2 falls back on the hub: that leg's proof ends.
+    fall(&mut room, 0, 2);
+    assert!(!proved(&room, 0, 2) && proved(&room, 0, 1));
+    room.announce();
+    assert!(granted(&room).is_empty());
+    assert_eq!(room.coordinator().pool().allocation_serial(0), None);
+}
+
+#[test]
+fn a_consent_change_drops_the_proof_and_closes_the_collection() {
+    let mut room = Room::of(3);
+    room.settle();
+    row(&mut room, 0, true);
+    fall(&mut room, 1, 2);
+    room.announce();
+    assert!(proved(&room, 0, 1));
+    row(&mut room, 1, true);
+    assert!(room.coordinator().routes().asking().is_none());
+    assert_eq!(room.coordinator().routes().evidence.proved, [0; 8]);
+}

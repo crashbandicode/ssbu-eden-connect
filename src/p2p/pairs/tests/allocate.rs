@@ -275,7 +275,7 @@ fn a_retired_grantee_cannot_keep_a_live_pool_slot() {
 
 // Step S6b (Ruling 812): "stranded" is the hub's own observation of a pair's game data
 // after the pair's fallback, carried through the harness exactly where the room server
-// calls `Seats::carried`. "Proved" has no SSC source (no reachability collection runs);
+// calls `Seats::carried`. "Proved" end to end is in tests/reach.rs (S6c);
 // these tests set it through the seam as a collection would.
 
 /// Member `from` sends `to` a room packet while no direct datagram arrives: its wait ends

@@ -1307,9 +1307,38 @@ impl Hub {
         // Participant relay (step S6): selection on the latest roster and consent, then each
         // grant to its two endpoints and its relay, on their controls after the snapshot.
         if let Some(coordinator) = self.participant.as_deref_mut().and_then(|party| party.coordinator.as_deref_mut()) {
+            // The reachability collection a new stranded observation asked for (step S6c).
+            Self::reach(&mut self.seats, coordinator, budget, entropy, send);
             done.grants = u8::try_from(Self::relay_grants(&mut self.seats, coordinator, budget, entropy, send)).unwrap_or(u8::MAX);
         }
         done
+    }
+
+    /// The coordinator's reachability collection (step S6c, Ruling 814): the core's collection
+    /// (EDAE 9) on each current member's control, once per collection. Only members that hold
+    /// the pool's current snapshot are asked, as for grants. Charged to the room's reliable
+    /// allowance like every control; what does not fit waits for the next pass. How many
+    /// members were asked.
+    #[inline(never)]
+    fn reach(seats: &mut [Seat], coordinator: &mut consent::Coordinator, budget: &crate::reliable::Budget, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> u32 {
+        let consent = coordinator.pool().consent();
+        let current = |seat: &Seat| !seat.retired && !seat.away && seat.consent == Some(consent);
+        let (mut seated, mut count) = ([[0; MEMBER_ID]; LINKS], 0);
+        for seat in seats.iter().filter(|seat| current(seat)) {
+            seated[count] = seat.member;
+            count += 1;
+        }
+        if coordinator.collect(&seated[..count], entropy).is_none() { return 0; }
+        let (mut message, mut asked) = ([0; 1 + allocate::COLLECTION_FRAME], 0);
+        message[0] = CONTROL_MESSAGE;
+        for seat in seats.iter_mut().filter(|seat| current(seat)) {
+            if !budget.fits(1 + allocate::COLLECTION_FRAME) { break; }
+            let Some(n) = coordinator.seal_collection(&mut seat.control, &mut message[1..]) else { continue };
+            if !send(&seat.member, Some(&message[..1 + n])) { seat.retired = true; }
+            coordinator.asked(&seat.member);
+            asked += 1;
+        }
+        asked
     }
 
     /// The coordinator's relay pass (step S6). Only members that hold the pool's current
@@ -2211,11 +2240,21 @@ impl Pairs {
             self.post(send);
             return Ok(());
         }
-        if self.succession.is_some() || self.elector.is_some() {
+        if self.succession.is_some() || self.elector.is_some() || self.participant.is_some() {
             let mut plain = vec![0; MESSAGE_MAX];
             if let Some(n) = self.control.open_authority_message(frame, &mut plain) {
                 let message = &plain[..n];
-                if !self.recertifying(message, now) && self.succession.is_some() { self.host_said(message, now); }
+                if allocate::collection(message) {
+                    // The coordinator's reachability collection (step S6c): this member's
+                    // report from its own pairs' direct evidence, in order behind anything
+                    // older for the host. Nothing while a hand-over runs.
+                    if self.succession.is_none() {
+                        if let Some(roster) = self.roster {
+                            let mut evidence = self.links.iter().filter_map(|link| link.session.direct_evidence());
+                            if let Some(n) = allocate::answer(&mut self.control, &roster, message, &mut evidence, now, &mut self.frame[..]) { self.outbox.push_back(self.frame[..n].into()); }
+                        }
+                    }
+                } else if (self.succession.is_some() || self.elector.is_some()) && !self.recertifying(message, now) && self.succession.is_some() { self.host_said(message, now); }
                 self.post(send);
                 return Ok(());
             }
@@ -4460,6 +4499,9 @@ mod tests {
 
     /// Step S6: route reports, selection, allocation and grants on real rooms.
     mod allocate;
+
+    /// Step S6c (Ruling 814): proved legs from the core's reachability collection.
+    mod reach;
 
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.

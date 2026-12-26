@@ -114,7 +114,7 @@ pub(crate) struct Coordinator {
 impl Coordinator {
     /// The pool for `roster`; None when the core takes no pool for it (capacity, room).
     pub(crate) fn new(roster: Roster, room: [u8; 16], term: u64, capacity: u8) -> Option<Box<Self>> {
-        Some(Box::new(Self { pool: AllocationPool::new(roster, room, term, capacity)?, roster, routes: Default::default(), ignored: 0, changed: false }))
+        Some(Box::new(Self { pool: AllocationPool::new(roster, room, term, capacity)?, roster, routes: super::allocate::Routes::new(room, term), ignored: 0, changed: false }))
     }
 
     /// A frame a member sent on its own sealed control: a relay intent (EDMI 12), or not.
