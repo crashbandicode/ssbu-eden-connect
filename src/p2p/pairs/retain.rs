@@ -416,6 +416,7 @@ impl Stage {
     /// tag byte), copied into `out`: the pair's drain first, then the leg's Ready, then its
     /// Installed. `via_sent` records that the path took exactly this frame.
     pub(crate) fn via_next(&self, member: &Id, out: &mut [u8]) -> Option<usize> {
+        if self.declined || self.retired { return None; }
         let frame = self.via_frame(member)?.get(1..)?;
         out.get_mut(..frame.len())?.copy_from_slice(frame);
         Some(frame.len())
@@ -441,6 +442,12 @@ impl Stage {
         } else if staged.installed.take().is_some() {
             staged.installed_sent = staged.leg.queued(ShadowPhase::Installed);
         }
+    }
+
+    /// Reject a frame on the wrong carrier before starting any pair's drain.
+    pub(crate) fn accepts_carrier(&self, from: &Id, bytes: usize, bare: bool) -> bool {
+        !self.declined && self.via_peers().any(|member| member == from) == bare
+            && (!bare || matches!(bytes, DRAIN_FRAME | SHADOW_FRAME_BYTES))
     }
 
     /// A bare frame from `from` on the standby relay path: its kind re-derived from its

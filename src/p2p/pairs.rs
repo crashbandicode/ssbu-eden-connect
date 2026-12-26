@@ -3025,7 +3025,7 @@ impl Pairs {
 fn staged_heard(links: &mut [Link], succession: &mut Option<Box<Succession>>, declined: &mut Option<&'static str>, from: &Id, frame: &[u8], bare: bool) -> bool {
         let Some(succession) = succession.as_deref_mut().filter(|s| !s.settled) else { return false };
         let Some(stage) = succession.stage.as_deref_mut() else { return false };
-        if frame.is_empty() || frame.len() > retain::CARRIED { return false; }
+        if frame.is_empty() || frame.len() > retain::CARRIED || !stage.accepts_carrier(from, frame.len(), bare) { return false; }
         let Some(index) = links.iter().position(|link| link.member == *from) else { return false };
         if !succession.retired && !stage.start(links) { return false; }
         // A relayed drain frame's sender has no leg here: only a leg's peer is bounded.
@@ -3477,8 +3477,10 @@ impl Pairs {
     /// queue as the route that carries gameplay, so nothing goes there every pass.
     #[inline(never)]
     fn via_turn(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        let Some(s) = self.succession.as_deref() else { return };
+        if s.settled || s.retired || now.saturating_sub(s.since) > HAND_OVER_MS { return; }
         self.restage(now);
-        let open = self.succession.as_deref().filter(|s| !s.settled && !s.retired).and_then(|s| s.stage.as_deref());
+        let open = self.succession.as_deref().and_then(|s| s.stage.as_deref());
         let Some(stage) = open.filter(|stage| stage.has_via()) else { return };
         // Nothing before a leg's turn on its path is due: the stage starts (and its drain holds
         // the pair's new data) on that turn, not on the pass the path proved.
@@ -3501,9 +3503,10 @@ impl Pairs {
             let ends = participant::Ends { pair: &pair.session, leg: &mut leg.session, roster, consent };
             // The core checks the path on every frame: proved, the snapshot still allowing
             // the relay, both legs live. One it refuses stays sealed for the next turn.
+            // Spend the turn even under backpressure. Only acceptance consumes the inner frame.
+            pair.probe_at = now + PROBE_EVERY_MS;
             let Some((to, wire)) = carrier.queue(ends, FrameClass::Control, &bare[..n]) else { continue };
             if !send(Path::Via(to), wire) { continue; }
-            pair.probe_at = now + PROBE_EVERY_MS;
             stage.via_sent(links, &peer);
         }
     }

@@ -438,6 +438,38 @@ fn interval(room: &mut Room) {
     room.now += PROBE_EVERY_MS;
 }
 
+#[test]
+fn standby_backpressure_spends_the_turn_but_keeps_the_sealed_drain() {
+    let (mut room, attempt) = prepared_room();
+    proved_standby(&mut room, &attempt);
+    let far = room.members[D].id;
+    let now = room.now + PROBE_EVERY_MS;
+    let pairs = &mut room.members[B].pairs;
+    pairs.restage(now);
+    let stage = |pairs: &Pairs| pairs.succession.as_deref().unwrap().stage.as_deref().unwrap().draining(&far);
+    assert!(!stage(pairs));
+    assert!(!pairs.standby(&far, &[retain::DRAIN]));
+    assert!(!staged_heard(&mut pairs.links, &mut pairs.succession, &mut pairs.declined, &far, &[0], true));
+    assert!(!stage(pairs), "wrong carrier or invalid length started a drain");
+
+    let mut offers = 0;
+    pairs.via_turn(now, &mut |_, _| { offers += 1; false });
+    assert_eq!(offers, 1);
+    let pending = |pairs: &Pairs| {
+        let mut bytes = [0; retain::CARRIED];
+        let n = pairs.succession.as_deref().unwrap().stage.as_deref().unwrap().via_next(&far, &mut bytes)?;
+        Some(bytes[..n].to_vec())
+    };
+    let first = pending(pairs).unwrap();
+    for at in [now, now + PROBE_EVERY_MS - 1] {
+        pairs.via_turn(at, &mut |_, _| panic!("retried before the next probe interval"));
+    }
+    assert_eq!(pending(pairs), Some(first));
+    pairs.via_turn(now + PROBE_EVERY_MS, &mut |_, _| { offers += 1; true });
+    assert_eq!(offers, 2);
+    assert!(pending(pairs).is_none());
+}
+
 /// Part 3: once the B–D standby path has proved, B (the candidate) and D (it follows) make
 /// their shadow leg on it, and the leg's Ready and their pair's drain go through C as bare
 /// Control frames, one per leg per probe interval. Gameplay sent both ways just before the
