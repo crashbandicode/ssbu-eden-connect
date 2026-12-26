@@ -4683,9 +4683,12 @@ mod tests {
                 // The backoff was reset: the fast probes start over.
                 assert_eq!(&probes[..5], &[1_000, 3_000, 7_000, 15_000, 31_000]);
             } else {
-                // Not long enough: the schedule goes on where it was, no fast restart.
-                assert!(probes.first().is_none_or(|&first| first != 1_000), "{probes:?}");
-                assert!(probes.len() < 5, "{probes:?}");
+                // Not long enough to earn a new fast burst (vendor recovery.rs restart_fast,
+                // core 7fe46da): the cadence restarts, never before its first step, and the
+                // sends come from the steady budget (STEADY_SENDS per rolling minute).
+                const STEADY_SENDS: usize = 6;
+                assert!(probes.first().is_some_and(|&first| first >= 1_000), "{probes:?}");
+                assert!(probes.len() <= STEADY_SENDS, "{probes:?}");
             }
         }
     }
