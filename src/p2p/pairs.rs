@@ -1273,6 +1273,8 @@ struct Queue {
     nonces: [Nonce; NONCES],
     /// While this member forwards for two others: their proved addresses (step S5).
     sources: [Option<SocketAddrV4>; 2],
+    /// Source-only candidates. Shared HELD bound, always displaced by our own packets.
+    transit: VecDeque<(SocketAddrV4, Box<[u8]>)>,
     held: VecDeque<(SocketAddrV4, Box<[u8]>)>,
 }
 
@@ -1291,7 +1293,7 @@ pub(crate) struct Inbox(Arc<Shared>);
 
 impl Inbox {
     fn new() -> Self {
-        let queue = Queue { pairs: [[0; MEMBER_ID]; LINKS], nonces: [[0; 16]; NONCES], sources: [None; 2], held: VecDeque::new() };
+        let queue = Queue { pairs: [[0; MEMBER_ID]; LINKS], nonces: [[0; 16]; NONCES], sources: [None; 2], transit: VecDeque::new(), held: VecDeque::new() };
         Self(Arc::new(Shared { queue: Mutex::new(queue), dropped: AtomicU32::new(0) }))
     }
 
@@ -1303,12 +1305,31 @@ impl Inbox {
         let kept = participant::nonce_of(datagram).is_some_and(|nonce| {
             // Only the room worker uses the queue; a lock it cannot take drops the datagram.
             let Ok(mut queue) = self.0.queue.try_lock() else { return false };
-            let keep = queue.held.len() < HELD && (queue.nonces.iter().any(|held| held == nonce) || queue.sources.contains(&Some(from)));
-            if keep { queue.held.push_back((from, datagram.into())); }
-            keep
+            if queue.nonces.iter().any(|held| held == nonce) {
+                return self.keep_own(&mut queue, from, datagram);
+            }
+            if !queue.sources.contains(&Some(from)) || queue.held.len() + queue.transit.len() >= HELD {
+                return false;
+            }
+            queue.transit.push_back((from, datagram.into()));
+            true
         });
         if !kept { self.0.dropped.fetch_add(1, Relaxed); }
         kept
+    }
+
+    fn keep_own(&self, queue: &mut Queue, from: SocketAddrV4, datagram: &[u8]) -> bool {
+        if queue.held.len() >= HELD { return false; }
+        if queue.held.len() + queue.transit.len() >= HELD {
+            let _ = queue.transit.pop_back();
+            self.missed();
+        }
+        queue.held.push_back((from, datagram.into()));
+        true
+    }
+
+    fn transit(&self) -> Option<(SocketAddrV4, Box<[u8]>)> {
+        self.0.queue.try_lock().ok()?.transit.pop_front()
     }
 
     /// A kept envelope that neither a carrier nor the forwarder took: counted with the others.
@@ -1317,7 +1338,13 @@ impl Inbox {
     /// The proved addresses of the two members this member forwards for; None when it forwards
     /// for nobody. Envelopes from anywhere else need a grant nonce of its own.
     fn relay_from(&self, sources: [Option<SocketAddrV4>; 2]) {
-        if let Ok(mut queue) = self.0.queue.try_lock() { queue.sources = sources; }
+        if let Ok(mut queue) = self.0.queue.try_lock() {
+            if queue.sources != sources {
+                self.0.dropped.fetch_add(queue.transit.len() as u32, Relaxed);
+                queue.transit.clear();
+                queue.sources = sources;
+            }
+        }
     }
 
     /// The relay envelopes dropped so far.
@@ -1346,8 +1373,8 @@ impl Inbox {
         };
         // Only the room worker uses the queue; a lock it cannot take drops the datagram.
         let (Some(pair), Ok(mut queue)) = (pair, self.0.queue.try_lock()) else { return true };
-        if pair != [0; MEMBER_ID] && queue.held.len() < HELD && queue.pairs.iter().any(|known| known == pair) {
-            queue.held.push_back((from, datagram.into()));
+        if pair != [0; MEMBER_ID] && queue.pairs.iter().any(|known| known == pair) {
+            self.keep_own(&mut queue, from, datagram);
         }
         true
     }
@@ -1355,11 +1382,9 @@ impl Inbox {
     fn watch(&self, pairs: [Id; LINKS], nonces: [Nonce; NONCES]) {
         if let Ok(mut queue) = self.0.queue.try_lock() {
             (queue.pairs, queue.nonces) = (pairs, nonces);
-            let Queue { held, sources, .. } = &mut *queue;
-            held.retain(|(from, datagram)| {
+            queue.held.retain(|(_, datagram)| {
                 if participant::envelope(datagram) {
-                    // Kept under a watched nonce, or from a member this one forwards for (S5).
-                    let keep = sources.contains(&Some(*from)) || nonces.iter().any(|known| *known != [0; 16] && known[..] == datagram[8..24]);
+                    let keep = nonces.iter().any(|known| *known != [0; 16] && known[..] == datagram[8..24]);
                     if !keep { self.0.dropped.fetch_add(1, Relaxed); }
                     return keep;
                 }
@@ -2820,7 +2845,7 @@ impl Pairs {
         let (own, quiet) = (self.own(), self.recovery_held());
         #[cfg(feature = "test-block-direct")]
         let peer = self.blocked;
-        let Self { links, frame, inbox, packet, mail, participant: party, roster, .. } = self;
+        let Self { links, frame, inbox, packet, mail, participant: party, .. } = self;
         while let Some((from, datagram)) = inbox.take() {
             // Test seats only: the named member's probes and direct pair datagrams are dropped
             // as a lossy network would; relay envelopes are not.
@@ -2858,15 +2883,14 @@ impl Pairs {
                     break;
                 }
             } else if participant::envelope(&datagram) {
-                // The inbox kept it under one of this guest's grant nonces, or from a member it
-                // forwards for; never a pair's. A route of its own first (step S4): what it opens
-                // as an endpoint is never forwarded. One nobody takes is counted.
-                let Some(party) = party.as_deref_mut() else { continue };
+                // Local nonce: endpoint only (step S4). A rejected frame is never tried as
+                // transit; transit waits in its own lane for `forward_transit` (step S5).
+                let Some(party) = party.as_deref_mut() else { inbox.missed(); continue };
                 if party.addressed(&datagram).is_some() {
                     if let Some(n) = Self::relay_in(party, roster.as_ref(), links, (from, &datagram), (&mut frame[..], &mut packet[..]), mail, (own, now), send) {
                         return Some(&packet[..n]);
                     }
-                } else if !party.receive(from, &datagram) && !party.forward(&mut LinkLegs { links, roster: *roster }, from, &datagram) {
+                } else if !party.receive(from, &datagram) {
                     inbox.missed();
                 }
             } else if let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[8..24]) {
@@ -3017,12 +3041,10 @@ impl Pairs {
             for slot in 0..NONCES { Self::relay_turn(party, slot, roster, &mut self.links, now, send); }
         }
         party.turn(now, send);
-        // Step S5: what this guest forwards for others, after its own work. The core checks the
-        // grant on every turn, so one that no longer holds ends here, and the inbox with it.
-        let forwarding = party.forwarding();
-        party.relay_turn(&mut LinkLegs { links: &mut self.links, roster: self.roster }, now, send);
+        // Endpoint work only (step S4); what this guest forwards for others waits for
+        // `forward_transit` after the gameplay drain (step S5).
         // A route's nonce is known from its first proof: the inbox keeps its envelopes from then.
-        if party.nonces() != before || forwarding.is_some() || party.forwarding().is_some() { self.watch(); }
+        if party.nonces() != before { self.watch(); }
     }
 
     /// One relay route's part of the pass (step S4): while unproved, its path proof when
@@ -3076,10 +3098,7 @@ impl Pairs {
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn relay_in(party: &mut Participant, roster: Option<&Roster>, links: &mut [Link], (from, datagram): (SocketAddrV4, &[u8]), (frame, packet): (&mut [u8], &mut [u8]), mail: &mut VecDeque<(Id, Box<[u8]>)>, (own, now): (Option<Ipv4Addr>, u64), send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> Option<usize> {
-        let Some(slot) = party.addressed(datagram) else {
-            party.receive(from, datagram);
-            return None;
-        };
+        let slot = party.addressed(datagram)?;
         let consent = party.consent();
         let carrier = party.carrier(slot)?;
         let (far, relay) = carrier.route()?;
@@ -3103,6 +3122,28 @@ impl Pairs {
                 pair.opened(opened, packet, own, now, frame, send)
             }
         }
+    }
+
+    /// Defer even outer authentication of source-only traffic until after
+    /// the local player's gameplay, ACKs and hand-over work.
+    fn read_transit(&mut self) {
+        let Some(party) = self.participant.as_deref_mut() else { return };
+        if party.forwarding().is_none() { return; }
+        let mut legs = LinkLegs { links: &mut self.links, roster: self.roster };
+        while let Some((from, datagram)) = self.inbox.transit() {
+            if !party.forward(&mut legs, from, &datagram) { self.inbox.missed(); }
+        }
+        if party.forwarding().is_none() { self.watch(); }
+    }
+
+    #[cfg_attr(not(any(test, target_os = "switch")), allow(dead_code))]
+    pub(crate) fn forward_transit(&mut self, now: u64, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+        if self.leaving { return; }
+        self.read_transit();
+        let Some(party) = self.participant.as_deref_mut() else { return };
+        if party.forwarding().is_none() { return; }
+        party.relay_turn(&mut LinkLegs { links: &mut self.links, roster: self.roster }, now, send);
+        self.watch();
     }
 
     /// This guest's own relay setting (the S2 row; S3 calls this on the worker). Off ends its

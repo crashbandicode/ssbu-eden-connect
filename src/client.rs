@@ -86,6 +86,8 @@ pub trait Links {
     fn route(&mut self, wire: &[u8], send: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool>;
     /// Once per worker pass.
     fn service(&mut self, send: &mut dyn FnMut(&[u8]) -> bool);
+    /// Transit traffic only. No reliable room queue or game-thread callback.
+    fn forward_transit(&mut self) {}
     /// Only after the worker has served admission, gameplay and Leave.
     fn recover(&mut self, _send: &mut dyn FnMut(&[u8]) -> bool) {}
     /// The next room packet that reached this guest straight from another on this pass.
@@ -514,6 +516,12 @@ impl<S: Socket> Client<S> {
         }
         if self.since.elapsed()>=Duration::from_secs(5) {self.state=self.state.deadline();}
     }
+    #[cfg(any(test, target_os = "switch"))]
+    pub(crate) fn forward_transit(&mut self) {
+        if !matches!(self.state, State::Joined(_)) { return; }
+        if let Some(links) = self.links.as_mut() { links.forward_transit(); }
+    }
+
     /// A spent worker batch gives recovery no turn. A link that proves its route
     /// can queue an acknowledgement and an offer. Leave room for both on every
     /// link before polling, so recovery cannot exhaust the reliable queue.
@@ -649,6 +657,7 @@ impl<S: Socket> Client<S> {
     struct Kept(std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>, u8);
     impl Links for Kept {
         fn capacity(&self) -> u8 { self.1 }
+        fn forward_transit(&mut self) { self.0.borrow_mut().push(vec![1]); }
         fn recover(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) { self.0.borrow_mut().push(Vec::new()); }
         fn control(&mut self, _: Ipv4Addr, frame: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
             self.0.borrow_mut().push(frame.to_vec());
@@ -658,6 +667,22 @@ impl<S: Socket> Client<S> {
         fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
         fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
         fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+    }
+
+    #[test]
+    fn transit_waits_for_the_post_gameplay_turn_and_a_joined_visit() {
+        let (_, mut guest) = admitted_with(&[], &[], &[]);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        guest.links = Some(Box::new(Kept(seen.clone(), 4)));
+        guest.tick();
+        let joined = guest.state;
+        guest.state = State::Admitting;
+        guest.forward_transit();
+        assert!(seen.borrow().is_empty());
+        guest.state = joined;
+        guest.forward_transit();
+        guest.recover(true);
+        assert_eq!(&*seen.borrow(), &[vec![1], Vec::new()]);
     }
 
     #[test]

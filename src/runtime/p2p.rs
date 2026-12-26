@@ -310,11 +310,15 @@ impl crate::client::Links for GuestLinks {
         pairs.tick(now, &mut carry);
         // A room whose creator hands it over: this guest's votes, and its turn to ask.
         pairs.succeed(now, &mut |bytes| entropy(bytes).is_ok(), &mut carry);
-        // Participant relay, after gameplay, acknowledgements and hand-over work: a branch only
-        // while this guest has no participant state.
+        // Endpoint work only. Transit traffic waits for the gameplay drain.
         pairs.participate(now, &mut carry);
         drop(carry);
         self.note();
+    }
+
+    fn forward_transit(&mut self) {
+        let Self { pairs, socket, visit, message, .. } = self;
+        pairs.forward_transit(now_ms(), &mut Self::carry(socket, *visit, message, &mut |_| false));
     }
 
     fn recover(&mut self, send: &mut dyn FnMut(&[u8]) -> bool) {

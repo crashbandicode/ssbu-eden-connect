@@ -145,13 +145,15 @@ impl Relayed {
         let mut early = 0;
         assert!(relay.direct(now, &mut noise, &mut |_, _| { early += 1; true }).is_none());
         assert_eq!(early, 0, "nothing is sent while the pass reads");
+        // Model the post-gameplay admission phase separately from dispatch.
+        relay.read_transit();
     }
 
     /// The relay's turn: the relay datagrams it sent (anything else fails the test).
     fn turn(&mut self) -> Vec<(SocketAddrV4, Vec<u8>)> {
         let now = self.room.now;
         let mut sent = Vec::new();
-        self.room.members[RELAY].pairs.participate(now, &mut |path, frame| match path {
+        self.room.members[RELAY].pairs.forward_transit(now, &mut |path, frame| match path {
             Path::Via(to) => { sent.push((to, frame.to_vec())); true }
             _ => panic!("the forwarder sends relay datagrams only"),
         });
@@ -257,6 +259,28 @@ fn the_byte_window_and_queue_hold_and_the_relays_own_packets_are_not_delayed() {
     // A full window later forwarding resumes.
     relayed.room.now += 17 * 63;
     assert!(!relayed.turn().is_empty());
+}
+
+#[test]
+fn a_full_transit_inbox_yields_to_the_relays_own_input() {
+    let mut relayed = Relayed::new();
+    let source = relayed.socket(ENDS[0]);
+    let forged = participant::envelope_with([9; 16], 40);
+    let inbox = relayed.room.members[RELAY].pairs.inbox();
+    for _ in 0..HELD { assert!(inbox.offer_relay(source, &forged)); }
+    let packet = relayed.room.packet(ENDS[0], RELAY, b"own input");
+    let now = relayed.room.now;
+    let routed = relayed.room.members[ENDS[0]].pairs.route(&packet, now, &mut |path, frame| {
+        assert!(matches!(path, Path::Direct(_)));
+        inbox.offer(source, frame)
+    });
+    assert_eq!(routed, Some(true));
+    let before = relayed.dropped();
+    let got = relayed.room.members[RELAY].pairs.direct(now, &mut noise, &mut |_, _| true);
+    assert_eq!(got, Some(&packet[..]));
+    assert_eq!(relayed.dropped(), before, "source-only traffic still deferred");
+    assert!(relayed.turn().is_empty());
+    assert_eq!(relayed.dropped(), before + HELD as u32 - 1);
 }
 
 #[test]

@@ -1504,8 +1504,11 @@ extern "C" fn worker(_: *mut libc::c_void) {
         // Poll the same socket only if the room survived the native Leave check.
         // Only a full pass probes, so recovery keeps the cadence of the sleep the wait replaced.
         if let Some(Session::Guest(client, _)) = session.as_mut() {
-            let spare = full && recovery_turn && !behind && normal_io() && local_scene::MODE.permits(Some(client.socket_mut().1));
-            client.recover(spare);
+            // Forward only after this pass's own inputs, sends, hand-over and
+            // Leave. A spent batch or socket backlog gets the next turn first.
+            let spare = recovery_turn && !behind && normal_io() && local_scene::MODE.permits(Some(client.socket_mut().1));
+            if spare { client.forward_transit(); }
+            client.recover(full && spare && normal_io());
         }
         wake.rx.finished(room_fd(&mut session), full);
         // Without an event this waits exactly as long as the sleep it replaces.
