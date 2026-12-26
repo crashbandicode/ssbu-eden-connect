@@ -15,8 +15,12 @@ pub(crate) struct WorkerClock {
 
 impl WorkerClock {
     pub(crate) fn new(base: u64) -> Self {
+        Self::new_at(base, Instant::now())
+    }
+
+    fn new_at(base: u64, anchor: Instant) -> Self {
         Self {
-            anchor: Instant::now(),
+            anchor,
             base,
             #[cfg(any(test, all(
                 feature = "host-test-fixtures",
@@ -32,6 +36,10 @@ impl WorkerClock {
     }
 
     pub(super) fn now(&self) -> u64 {
+        self.now_with(Instant::now)
+    }
+
+    fn now_with(&self, sample: impl FnOnce() -> Instant) -> u64 {
         #[cfg(any(test, all(
             feature = "host-test-fixtures",
             debug_assertions,
@@ -40,17 +48,73 @@ impl WorkerClock {
         if let Some(value) = self.fixed {
             return value.max(self.base);
         }
-        self.base.saturating_add(
-            self.anchor.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-        )
+        let elapsed = sample().saturating_duration_since(self.anchor);
+        self.base
+            .saturating_add(elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
     }
 
     pub(super) fn observe(&mut self, supplied: u64) -> u64 {
-        let measured = self.now();
+        self.observe_with(supplied, Instant::now)
+    }
+
+    fn observe_with(&mut self, supplied: u64, mut sample: impl FnMut() -> Instant) -> u64 {
+        let measured = self.now_with(&mut sample);
         if supplied > measured {
-            self.anchor = Instant::now();
+            // The new base starts at the fresh sample taken on adoption.
+            self.anchor = sample();
             self.base = supplied;
         }
         supplied.max(measured)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn measured_time_keeps_fractional_elapsed_across_observations() {
+        let anchor = Instant::now();
+        let mut clock = WorkerClock::new_at(100, anchor);
+        let first = anchor + Duration::from_micros(750);
+        let second = anchor + Duration::from_micros(1_250);
+
+        assert_eq!(clock.observe_with(100, || first), 100);
+        assert_eq!(clock.observe_with(99, || second), 101);
+        assert_eq!(clock.base_ms(), 100);
+    }
+
+    #[test]
+    fn ahead_caller_reanchors_at_the_second_native_sample() {
+        let anchor = Instant::now();
+        let mut clock = WorkerClock::new_at(100, anchor);
+        let first = anchor + Duration::from_micros(500);
+        let second = anchor + Duration::from_micros(1_250);
+        let mut samples = [first, second].into_iter();
+
+        assert_eq!(clock.observe_with(150, || samples.next().unwrap()), 150);
+        assert_eq!(samples.next(), None);
+        assert_eq!(clock.now_with(|| anchor + Duration::from_millis(2)), 150);
+        assert_eq!(clock.now_with(|| second + Duration::from_millis(1)), 151);
+    }
+
+    #[test]
+    fn elapsed_time_saturates_and_fixed_time_skips_native_reads() {
+        let earlier = Instant::now();
+        let anchor = earlier + Duration::from_millis(1);
+        let mut clock = WorkerClock::new_at(u64::MAX - 1, anchor);
+
+        assert_eq!(clock.now_with(|| earlier), u64::MAX - 1);
+        assert_eq!(clock.now_with(|| anchor + Duration::from_millis(2)), u64::MAX);
+
+        clock.fixed = Some(0);
+        assert_eq!(
+            clock.observe_with(u64::MAX - 1, || panic!("unexpected native clock read")),
+            u64::MAX - 1,
+        );
+        let mut samples = [anchor].into_iter();
+        assert_eq!(clock.observe_with(u64::MAX, || samples.next().unwrap()), u64::MAX);
+        assert_eq!(samples.next(), None);
     }
 }

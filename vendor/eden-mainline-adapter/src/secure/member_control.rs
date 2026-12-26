@@ -3,6 +3,7 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::{Arc, Mutex, Weak};
 
+use super::roster_limits::{MAX_ROOM_MEMBERS, MAX_ROOM_PEERS};
 use super::seats::SeatId;
 
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit, Nonce, Tag};
@@ -27,7 +28,7 @@ pub(super) const INTRO_KIND: u8 = 1;
 pub(super) const ROSTER_KIND: u8 = 2;
 pub(super) const MIGRATION_KIND: u8 = 3;
 pub(super) const ADDRESSES_KIND: u8 = 4;
-const ADDRESSES_BYTES: usize = 8 + 8 * 4;
+const ADDRESSES_BYTES: usize = 8 + MAX_ROOM_MEMBERS * 4;
 pub const ROSTER_ADDRESSES_FRAME_LEN: usize = ADDRESSES_BYTES + CONTROL_OVERHEAD;
 pub(super) const VOTER_KEY_KIND: u8 = 5;
 pub(super) const VOTER_ROSTER_KIND: u8 = 6;
@@ -36,11 +37,11 @@ pub(super) const SHADOW_READY_KIND: u8 = 8;
 pub(super) const PLANNED_VOTER_ROSTER_KIND: u8 = 10;
 pub(super) const CERTIFICATION_KIND: u8 = 11;
 const ATTEMPT_BYTES: usize = 32;
-const VOTER_ROSTER_BYTES: usize = 8 + 8 * 32;
+const VOTER_ROSTER_BYTES: usize = 8 + MAX_ROOM_MEMBERS * 32;
 pub const VOTER_KEY_FRAME_LEN: usize = 32 + CONTROL_OVERHEAD;
 pub const VOTER_ROSTER_FRAME_LEN: usize = VOTER_ROSTER_BYTES + CONTROL_OVERHEAD;
 pub const PLANNED_VOTER_ROSTER_FRAME_LEN: usize = VOTER_ROSTER_FRAME_LEN + ATTEMPT_BYTES;
-const ROSTER_BYTES: usize = 8 + 16 + 8 * 16;
+const ROSTER_BYTES: usize = 8 + 16 + MAX_ROOM_MEMBERS * 16;
 pub(super) const MAX_LIFETIME_MS: u32 = 12_000;
 pub const CONTROL_OVERHEAD: usize = HEADER_BYTES + TAG_BYTES;
 pub const CONTROL_PAYLOAD_MAX: usize = 1_024;
@@ -71,8 +72,8 @@ pub(super) struct ActiveMembers {
     pub(super) cohort: Option<[u8; 32]>,
     pub(super) fenced: bool,
     pub(super) coordinator_key: Option<[u8; 32]>,
-    registrations: [Option<VoterIdentity>; 7],
-    guests: [Option<(SeatId, [u8; 16])>; 7],
+    registrations: [Option<VoterIdentity>; MAX_ROOM_PEERS],
+    guests: [Option<(SeatId, [u8; 16])>; MAX_ROOM_PEERS],
 }
 
 impl ActiveMembers {
@@ -122,8 +123,8 @@ impl ActiveMembers {
         }
     }
 
-    pub(super) fn certification_live(&self) -> [[u8; 16]; 8] {
-        let mut live = [[0; 16]; 8];
+    pub(super) fn certification_live(&self) -> [[u8; 16]; MAX_ROOM_MEMBERS] {
+        let mut live = [[0; 16]; MAX_ROOM_MEMBERS];
         for (entry, (_, member)) in live.iter_mut().zip(self.guests.iter().flatten()) {
             *entry = *member;
         }
@@ -138,7 +139,7 @@ impl ActiveMembers {
         {
             return None;
         }
-        let mut voters = [chair; 8];
+        let mut voters = [chair; MAX_ROOM_MEMBERS];
         let mut count = 1;
         for (_, member) in self.guests.iter().flatten() {
             let key = self.registrations.iter().flatten().find(|key| key.member == *member)?;
@@ -216,7 +217,8 @@ impl MemberControl {
     /// Samples come from existing direct traffic. Keep the sealed bytes across
     /// backpressure and queue them in order with other member controls.
     pub fn seal_route_report(
-        &mut self, consent: Consent, rtt_ms: [u16; 8], spare: u16, now: u64, out: &mut [u8],
+        &mut self, consent: Consent, rtt_ms: [u16; MAX_ROOM_MEMBERS],
+        spare: u16, now: u64, out: &mut [u8],
     ) -> Option<usize> {
         let channel = self.relay_feedback_scope(MemberSide::Member)?;
         if !consent.belongs_to(&channel.roster, channel.room, channel.term) {
@@ -386,6 +388,7 @@ pub struct MemberControl {
     voter_key_sent: bool,
     voter_roster_seen: bool,
     planned_attempt: Option<[u8; 32]>,
+    reachability_ask: Option<Box<ReachabilityAuthority>>,
     private_window: Option<Box<([u8; 32], u64)>>,
     former_chair_transfer: Option<[u8; 32]>,
     former_relay: Option<Box<FormerRelayTraffic>>,
@@ -393,11 +396,16 @@ pub struct MemberControl {
     cohort: Option<[u8; 32]>,
     latest_snapshot: Option<Arc<()>>,
     adopted: Arc<std::sync::atomic::AtomicBool>,
-    introduced: [[u8; 16]; 7],
+    introduced: [[u8; 16]; MAX_ROOM_PEERS],
     generation: Option<Arc<()>>,
     // Ownership stays with the authenticated connection. A removed member
     // can never regain an old lease, including on re-entry with the same ID.
-    peers: [Option<PeerLease>; 7],
+    peers: [Option<PeerLease>; MAX_ROOM_PEERS],
+}
+
+struct ReachabilityAuthority {
+    nonce: [u8; 16],
+    live: Arc<()>,
 }
 
 struct FormerRelayTraffic {
@@ -435,6 +443,7 @@ impl MemberControl {
             voter_key_sent: false,
             voter_roster_seen: false,
             planned_attempt: None,
+            reachability_ask: None,
             private_window: None,
             former_chair_transfer: None,
             former_relay: None,
@@ -442,7 +451,7 @@ impl MemberControl {
             cohort: None,
             latest_snapshot: None,
             adopted: Arc::default(),
-            introduced: [[0; 16]; 7],
+            introduced: [[0; 16]; MAX_ROOM_PEERS],
             generation: None,
             peers: std::array::from_fn(|_| None),
         }
@@ -583,7 +592,7 @@ impl MemberControl {
         self.former_chair_transfer = None;
         self.cohort = None;
         self.latest_snapshot = None;
-        self.introduced = [[0; 16]; 7];
+        self.introduced = [[0; 16]; MAX_ROOM_PEERS];
         Some(len)
     }
 
@@ -599,6 +608,7 @@ impl MemberControl {
         }
         self.rx = sequence;
         self.generation = Some(Arc::new(()));
+        self.reachability_ask = None;
         for slot in &mut self.peers {
             if slot.as_ref().is_some_and(|(id, _)| !roster.contains(*id)) {
                 *slot = None;
@@ -611,7 +621,7 @@ impl MemberControl {
         self.former_chair_transfer = None;
         self.cohort = None;
         self.latest_snapshot = None;
-        self.introduced = [[0; 16]; 7];
+        self.introduced = [[0; 16]; MAX_ROOM_PEERS];
         Some(roster)
     }
 
@@ -794,7 +804,7 @@ impl MemberControl {
         {
             return None;
         }
-        let mut identities = [voter.identity(); 8];
+        let mut identities = [voter.identity(); MAX_ROOM_MEMBERS];
         for ((id, member), key) in identities.iter_mut().zip(roster.members()).zip(keys) {
             *id = VoterIdentity { member: *member, verification_key: *key };
         }
@@ -808,6 +818,7 @@ impl MemberControl {
         self.rx = sequence;
         if let Some(digest) = attempt {
             self.planned_attempt = Some(digest);
+            self.reachability_ask = None;
             self.latest_snapshot = None;
         } else {
             self.voter_roster_seen = true;
@@ -831,7 +842,8 @@ impl MemberControl {
     pub fn seal_authority_message(&mut self, payload: &[u8], output: &mut [u8]) -> Option<usize> {
         let (local, _) = self.authority_members()?;
         let message = Message::decode(payload)?;
-        if message.kind() == super::authority_control::TRANSITION_INSTALLED
+        if matches!(message.kind(), super::authority_control::TRANSITION_INSTALLED
+            | super::authority_control::PLANNED_REACHABILITY_COLLECTION)
             || !message.matches_sender(self.grant.room, local, self.side == MemberSide::Coordinator)
             || !self.accepts_abort_reference(&message)
         {
@@ -898,6 +910,55 @@ impl MemberControl {
         filed
     }
 
+    pub(super) fn seal_handover_reachability(
+        &mut self, scope: super::reachability::Collection, chair: [u8; 16], out: &mut [u8],
+    ) -> Option<usize> {
+        let kind = super::authority_control::PLANNED_REACHABILITY_COLLECTION;
+        let (local, _) = self.authority_members()?;
+        if self.side != MemberSide::Coordinator || chair != local
+            || self.planned_attempt != Some(super::planned_handover::Manifest::freeze_anchor(scope.nonce))
+            || self.grant.room != scope.room || self.grant.coordinator_generation != scope.term
+            || self.roster?.generation() != scope.roster_generation
+        {
+            return None;
+        }
+        let mut message = [0; super::reachability::CONTEXT_BYTES + super::authority_control::HEADER_BYTES];
+        let len = Message::encode(kind, &scope.encode(), &mut message)?;
+        self.seal(AUTHORITY_KIND, &message[..len], out)
+    }
+
+    /// Only a live admitted incumbent can arm an on-demand collection. A
+    /// probe or an ordinary reachability ask is never sufficient to arm it.
+    #[inline(never)]
+    pub fn open_handover_reachability(
+        &mut self, frame: &[u8], now_ms: u64,
+    ) -> Option<super::reachability::HandoverAsk> {
+        use super::reachability::{CONTEXT_BYTES, Collection, HandoverAsk};
+        use super::authority_control::{HEADER_BYTES, PLANNED_REACHABILITY_COLLECTION};
+        if self.side != MemberSide::Member {
+            return None;
+        }
+        let mut plain = [0; CONTEXT_BYTES + HEADER_BYTES];
+        let (incumbent, len, sequence) = self.inspect_authority(
+            frame, &mut plain, Some(PLANNED_REACHABILITY_COLLECTION),
+        )?;
+        let scope = Collection::decode(&plain[HEADER_BYTES..len])?;
+        let roster = self.roster?;
+        if scope.term != self.grant.coordinator_generation || scope.roster_generation != roster.generation()
+            || incumbent != roster.coordinator()
+            || self.planned_attempt != Some(super::planned_handover::Manifest::freeze_anchor(scope.nonce))
+            || self.reachability_ask.as_ref().is_some_and(|old| old.nonce == scope.nonce)
+        {
+            return None;
+        }
+        let authority = Box::new(ReachabilityAuthority { nonce: scope.nonce, live: Arc::new(()) });
+        let ask = HandoverAsk::new(scope, self.grant.member, &roster, now_ms,
+            Arc::downgrade(&authority.live))?;
+        self.reachability_ask = Some(authority);
+        self.rx = sequence;
+        Some(ask)
+    }
+
     pub fn open_authority_message(&mut self, frame: &[u8], output: &mut [u8]) -> Option<usize> {
         self.open_authority(frame, output, None).map(|(_, len)| len)
     }
@@ -908,6 +969,17 @@ impl MemberControl {
         &mut self, frame: &[u8], output: &mut [u8], expected: Option<u8>,
     ) -> Option<([u8; 16], usize)> {
         let (remote, len, sequence) = self.inspect_authority(frame, output, expected)?;
+        // A nonce Abort has already matched this EDMI 10. Revoke even a
+        // retained ask and keep the nonce spent until a new attempt. Digest
+        // Abort still requires the caller to match its verified manifest.
+        if len == super::authority_control::HEADER_BYTES + 17
+            && Message::decode(&output[..len]).is_some_and(|message| {
+                message.kind() == PLANNED_ABORT && message.body().first() == Some(&0)
+            })
+        {
+            let nonce = output[super::authority_control::HEADER_BYTES + 1..len].try_into().ok()?;
+            self.reachability_ask = Some(Box::new(ReachabilityAuthority { nonce, live: Arc::new(()) }));
+        }
         self.rx = sequence;
         Some((remote, len))
     }
@@ -924,7 +996,10 @@ impl MemberControl {
         let sequence = self.open(frame, AUTHORITY_KIND, plaintext)?;
         if !Message::decode(plaintext).is_some_and(|message| {
             message.kind() != super::authority_control::TRANSITION_INSTALLED
-                && expected.is_none_or(|kind| kind == message.kind())
+                && expected.map_or(
+                    message.kind() != super::authority_control::PLANNED_REACHABILITY_COLLECTION,
+                    |kind| kind == message.kind(),
+                )
                 && message.matches_sender(self.grant.room, remote, self.side == MemberSide::Member)
                 && self.accepts_abort_reference(&message)
         }) {
@@ -1273,11 +1348,11 @@ fn packet_nonce(sequence: u64) -> Nonce {
 pub struct Roster {
     generation: u64,
     coordinator: [u8; 16],
-    members: [[u8; 16]; 8],
+    members: [[u8; 16]; MAX_ROOM_MEMBERS],
 }
 
 impl Roster {
-    pub fn new(generation: u64, coordinator: [u8; 16], members: [[u8; 16]; 8]) -> Option<Self> {
+    pub fn new(generation: u64, coordinator: [u8; 16], members: [[u8; 16]; MAX_ROOM_MEMBERS]) -> Option<Self> {
         let roster = Self {
             generation,
             coordinator,
@@ -1329,7 +1404,7 @@ impl Roster {
     }
 
     fn decode(data: &[u8; ROSTER_BYTES]) -> Option<Self> {
-        let mut members = [[0; 16]; 8];
+        let mut members = [[0; 16]; MAX_ROOM_MEMBERS];
         for (slot, member) in data[24..].as_chunks::<16>().0.iter().zip(&mut members) {
             member.copy_from_slice(slot);
         }
@@ -1346,7 +1421,7 @@ impl Roster {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RosterAddresses {
     pub generation: u64,
-    pub addresses: [Ipv4Addr; 8],
+    pub addresses: [Ipv4Addr; MAX_ROOM_MEMBERS],
 }
 
 impl RosterAddresses {
@@ -1539,6 +1614,100 @@ impl ReceivedIntroduction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_roster_and_address_bodies_keep_eight_wire_slots() {
+        for count in [4, 8] {
+            let members = std::array::from_fn(|index| {
+                if index < count { [index as u8 + 1; 16] } else { [0; 16] }
+            });
+            let roster = Roster::new(19, [1; 16], members).unwrap();
+            let mut roster_bytes = [0; 152];
+            roster_bytes[7] = 19;
+            roster_bytes[8..24].fill(1);
+
+            let mut addresses = [Ipv4Addr::UNSPECIFIED; 8];
+            let mut address_bytes = [0; 40];
+            address_bytes[7] = 19;
+            for (index, address) in addresses[..count].iter_mut().enumerate() {
+                let member = index as u8 + 1;
+                let roster_offset = 24 + 16 * index;
+                roster_bytes[roster_offset..roster_offset + 16].fill(member);
+                let ip = [192, 0, 2, member];
+                *address = Ipv4Addr::from(ip);
+                let address_offset = 8 + 4 * index;
+                address_bytes[address_offset..address_offset + 4].copy_from_slice(&ip);
+            }
+            assert_eq!(roster.encode(), roster_bytes);
+            let map = RosterAddresses { generation: 19, addresses };
+            assert_eq!(map.encode(), address_bytes);
+        }
+    }
+
+    // Independent ChaCha20-Poly1305 vectors. Fix the test sending key to
+    // isolate the complete EDMI framing from the unrelated grant KDF.
+    #[test]
+    fn legacy_sealed_roster_and_map_bytes() {
+        let frames: [[u8; 256]; 2] = [
+            [
+                0x45, 0x44, 0x4d, 0x49, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+                0xa2, 0x65, 0xce, 0xe4, 0xd8, 0x5f, 0x11, 0xa1, 0xea, 0x46, 0xca, 0xd6, 0x44, 0x19, 0x68, 0xa3,
+                0x7f, 0x0b, 0xef, 0x8a, 0x6d, 0x06, 0x2b, 0xca, 0x86, 0x5c, 0x43, 0xa1, 0xcf, 0xaf, 0x8d, 0xf5,
+                0x23, 0x20, 0xb2, 0x10, 0x63, 0xdd, 0x22, 0xfc, 0x3c, 0x5c, 0x34, 0x1b, 0x6e, 0xf1, 0x52, 0xf7,
+                0xaa, 0x7d, 0x07, 0x73, 0x16, 0x96, 0x40, 0x18, 0x73, 0x3f, 0xc0, 0xcd, 0x1b, 0x9d, 0xc0, 0x3b,
+                0x82, 0xdf, 0xa7, 0x79, 0xe0, 0x54, 0x15, 0x18, 0x54, 0x7b, 0xc6, 0xf0, 0x66, 0x08, 0x3e, 0xfc,
+                0x1c, 0x7e, 0xbb, 0x50, 0x39, 0xea, 0x25, 0x91, 0x8d, 0x97, 0xbc, 0xb8, 0xf0, 0x0c, 0xce, 0x5c,
+                0x89, 0x68, 0xe9, 0x42, 0x2e, 0x2f, 0xaf, 0xaa, 0x0d, 0xc6, 0x99, 0x83, 0x5a, 0x82, 0x5d, 0xa1,
+                0x50, 0x9b, 0x00, 0x09, 0x00, 0x97, 0x36, 0xd2, 0x2f, 0x76, 0x3e, 0x31, 0x70, 0x62, 0x4c, 0xc5,
+                0x2a, 0x09, 0x58, 0x46, 0x26, 0xfb, 0xfe, 0xad, 0xe6, 0x1a, 0x01, 0x8e, 0xc2, 0x0f, 0x0e, 0x04,
+                0x7f, 0x2b, 0x31, 0x0d, 0x2c, 0xf2, 0x22, 0xd9, 0x71, 0xec, 0x58, 0x6f, 0x87, 0xf4, 0xa1, 0xf9,
+                0x7a, 0xb9, 0x86, 0xd6, 0x68, 0x57, 0x4c, 0x21, 0x45, 0x44, 0x4d, 0x49, 0x01, 0x04, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x9b, 0x39, 0x7c, 0x93, 0x30, 0x26, 0xcb, 0xc5,
+                0xd7, 0x61, 0xb7, 0x2b, 0x0a, 0xd8, 0xdb, 0x08, 0xff, 0x22, 0x51, 0xbf, 0x76, 0xba, 0x78, 0x8e,
+                0xac, 0xaf, 0x8a, 0xf1, 0x4f, 0xf9, 0x87, 0x43, 0xc2, 0x0e, 0xe1, 0x54, 0x7e, 0x3a, 0xd3, 0x90,
+                0x6d, 0x5b, 0x64, 0x45, 0xe5, 0xd4, 0x5c, 0xfa, 0x43, 0x58, 0x35, 0x81, 0xca, 0xeb, 0xa5, 0x42,
+            ],
+            [
+                0x45, 0x44, 0x4d, 0x49, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+                0x76, 0xfe, 0xd0, 0xe4, 0xca, 0x81, 0x83, 0x6a, 0x7e, 0xa6, 0x91, 0x9b, 0x81, 0xee, 0xd5, 0xca,
+                0x87, 0xab, 0x53, 0xf1, 0x80, 0xe6, 0x26, 0xd1, 0x18, 0xdd, 0xa0, 0x8b, 0x70, 0x1e, 0xd8, 0x00,
+                0x41, 0x5e, 0xa6, 0x86, 0x2d, 0x16, 0x65, 0x5e, 0x9d, 0x08, 0xde, 0x1c, 0x17, 0x86, 0xb4, 0x0f,
+                0x40, 0x9c, 0xc2, 0x4e, 0xb4, 0x3e, 0xc4, 0x28, 0x4a, 0x3c, 0x35, 0x71, 0xfc, 0x83, 0xb0, 0x1f,
+                0x71, 0x7f, 0xe4, 0xb3, 0x51, 0x00, 0xcb, 0x91, 0xe5, 0x9a, 0xde, 0x82, 0xfb, 0x2a, 0xd3, 0xaf,
+                0x5c, 0x18, 0xc7, 0xa6, 0xde, 0x4e, 0xd8, 0x18, 0x74, 0x79, 0xd9, 0xa2, 0xb1, 0xa4, 0xe0, 0x35,
+                0x83, 0x86, 0x1b, 0x2a, 0x0d, 0x49, 0x47, 0xaa, 0x37, 0x6b, 0xe3, 0x1d, 0x49, 0x80, 0x2b, 0xd5,
+                0xf6, 0x68, 0xc3, 0x80, 0x24, 0x95, 0xd3, 0xc5, 0x3f, 0x7b, 0xed, 0x12, 0xfd, 0x78, 0x31, 0xe2,
+                0xe9, 0x83, 0xa1, 0x75, 0x97, 0xd0, 0x8e, 0x38, 0x50, 0xf6, 0xda, 0x06, 0xed, 0x94, 0x07, 0x94,
+                0x7f, 0xed, 0x4a, 0x9b, 0x58, 0x3f, 0x94, 0x57, 0xe2, 0x4c, 0x58, 0xbc, 0x14, 0x4b, 0xe2, 0xfd,
+                0xf3, 0x6c, 0x48, 0x52, 0x42, 0xc7, 0xd4, 0x35, 0x45, 0x44, 0x4d, 0x49, 0x01, 0x04, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x56, 0x6f, 0x6d, 0x67, 0x33, 0xe4, 0xd8, 0x75,
+                0x36, 0xc9, 0xee, 0x7c, 0x97, 0xec, 0x2a, 0x7b, 0x75, 0xf1, 0x42, 0x58, 0x26, 0x31, 0x76, 0x2d,
+                0xd0, 0xda, 0xd2, 0x7c, 0x0c, 0x8d, 0x49, 0x36, 0xda, 0xbb, 0x46, 0x5f, 0xe7, 0x06, 0x97, 0xce,
+                0x25, 0x0e, 0xa2, 0xd5, 0x1b, 0x84, 0x31, 0xf0, 0x38, 0x27, 0x64, 0xff, 0x71, 0x8d, 0x5a, 0x2b,
+            ],
+        ];
+        for (count, expected) in [4u8, 8].into_iter().zip(frames) {
+            let mut credential = grant(2);
+            credential.capacity = count;
+            let mut hub = MemberControl::new(credential, &[6; 32], MemberSide::Coordinator);
+            hub.send.fill(count);
+            let guests: Vec<_> = (2..=count).collect();
+            let _active = bind(&mut hub, &guests);
+            let mut members = [[0; 16]; 8];
+            let mut addresses = [Ipv4Addr::UNSPECIFIED; 8];
+            for id in 1..=count {
+                let index = usize::from(id - 1);
+                members[index].fill(id);
+                addresses[index] = Ipv4Addr::new(192, 0, 2, id);
+            }
+            let roster = Roster::new(4, [1; 16], members).unwrap();
+            let map = RosterAddresses { generation: 4, addresses };
+            let mut out = [0xff; 256];
+            assert_eq!(hub.seal_roster(roster, &mut out[..184]), Some(184));
+            assert_eq!(hub.seal_addresses(map, &mut out[184..]), Some(72));
+            assert_eq!(out, expected);
+        }
+    }
 
     fn grant(member: u8) -> Grant {
         Grant {
@@ -2071,6 +2240,71 @@ mod tests {
         assert!(hub.seal_introduction(&intro, &mut frame).is_none());
         let forged = Roster::new(5, [2; 16], members).unwrap();
         assert!(hub.seal_roster(forged, &mut frame).is_none());
+    }
+
+    #[test]
+    fn planned_probe_ask_is_typed_authenticated_and_single_use() {
+        use crate::secure::{
+            authority_control::{PLANNED_REACHABILITY_COLLECTION, REACHABILITY_COLLECTION},
+            reachability::Collection,
+        };
+        let mut hub = MemberControl::new(grant(3), &[6; 32], MemberSide::Coordinator);
+        let _active = bind(&mut hub, &[3]);
+        let mut guest = MemberControl::new(grant(3), &[6; 32], MemberSide::Member);
+        let mut ids = [[0; 16]; 8];
+        ids[..2].copy_from_slice(&[[2; 16], [3; 16]]);
+        let mut frame = [0; 256];
+        let len = hub.seal_roster(Roster::new(4, [2; 16], ids).unwrap(), &mut frame).unwrap();
+        guest.open_roster(&frame[..len]).unwrap();
+        let scope = Collection { room: [1; 16], term: 1, roster_generation: 4, nonce: [7; 16] };
+        let mut plain = [0; 56];
+        let n = Message::encode(REACHABILITY_COLLECTION, &scope.encode(), &mut plain).unwrap();
+        let len = hub.seal_authority_message(&plain[..n], &mut frame).unwrap();
+        assert!(guest.open_handover_reachability(&frame[..len], 5).is_none());
+        assert_eq!(guest.open_authority_message(&frame[..len], &mut plain), Some(n));
+
+        let n = Message::encode(PLANNED_REACHABILITY_COLLECTION, &scope.encode(), &mut plain).unwrap();
+        assert!(hub.seal_authority_message(&plain[..n], &mut frame).is_none());
+        assert!(hub.seal_handover_reachability(scope, [2; 16], &mut frame).is_none());
+        let voter = |member| Voter::new([1; 16], [member; 16], &mut |out: &mut [u8]| {
+            out.fill(member);
+            Ok(())
+        }).unwrap();
+        let chair = voter(2);
+        let member = voter(3);
+        let cohort = AuthorityRoster::new([1; 16], 4, &[chair.identity(), member.identity()]).unwrap();
+        let mut cohort_wire = [0; 544];
+        let len = guest.seal_voter_key(&member, &mut cohort_wire).unwrap();
+        hub.open_voter_key(&cohort_wire[..len]).unwrap();
+        let anchor = super::super::planned_handover::Manifest::freeze_anchor(scope.nonce);
+        let len = hub.seal_voter_roster_for(&cohort, &chair, &mut cohort_wire, Some(anchor)).unwrap();
+        guest.open_voter_roster(&member, &cohort_wire[..len]).unwrap();
+        let wrong_nonce = Collection { nonce: [8; 16], ..scope };
+        assert!(hub.seal_handover_reachability(wrong_nonce, [2; 16], &mut frame).is_none());
+        let n = Message::encode(PLANNED_REACHABILITY_COLLECTION, &wrong_nonce.encode(), &mut plain).unwrap();
+        let len = hub.seal(AUTHORITY_KIND, &plain[..n], &mut frame).unwrap();
+        let before = guest.rx;
+        assert!(guest.open_handover_reachability(&frame[..len], 5).is_none());
+        assert_eq!(guest.rx, before);
+        let wrong = Collection { term: scope.term + 1, ..scope };
+        assert!(hub.seal_handover_reachability(wrong, [2; 16], &mut frame).is_none());
+        let len = hub.seal_handover_reachability(scope, [2; 16], &mut frame).unwrap();
+        assert_eq!(len, 88);
+        assert!(guest.open_authority_message(&frame[..len], &mut plain).is_none());
+        frame[len - 1] ^= 1;
+        assert!(guest.open_handover_reachability(&frame[..len], 5).is_none());
+        frame[len - 1] ^= 1;
+        assert_eq!(guest.open_handover_reachability(&frame[..len], 5).unwrap().collection(), scope);
+        assert!(guest.open_handover_reachability(&frame[..len], 6).is_none());
+        let len = hub.seal_handover_reachability(scope, [2; 16], &mut frame).unwrap();
+        assert!(guest.open_handover_reachability(&frame[..len], 7).is_none());
+        let lease = Arc::downgrade(&guest.reachability_ask.as_ref().unwrap().live);
+        let mut abort = [7; 17];
+        abort[0] = 0;
+        let n = Message::encode(PLANNED_ABORT, &abort, &mut plain).unwrap();
+        let len = hub.seal_authority_message(&plain[..n], &mut frame).unwrap();
+        guest.open_authority_message(&frame[..len], &mut plain).unwrap();
+        assert!(lease.upgrade().is_none());
     }
 
     #[test]

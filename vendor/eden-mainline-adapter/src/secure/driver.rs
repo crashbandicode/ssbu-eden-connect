@@ -7,7 +7,8 @@ use std::{
 use super::{
     clock::WorkerClock,
     guest::ProbeSend,
-    marks::{mark, Marks, StepMark},
+    marks::{mark, Observer, RoomFullObservation, StepMark},
+    roster_limits::{MAX_ROOM_MEMBERS, MAX_ROOM_PEERS},
     host::Invite,
     wire::{Context, Frame, Message, CURRENT, PREVIOUS},
     Authenticated, Availability, ConfirmationReplay, Entropy, EpochSecret, EpochWindow, Guest,
@@ -299,7 +300,7 @@ struct StandbyAdmission {
     manifest: [u8; 32],
     snapshot: std::sync::Weak<()>,
     private_deadline: Option<u64>,
-    routes: [Option<StandbyRoute>; 7],
+    routes: [Option<StandbyRoute>; MAX_ROOM_PEERS],
 }
 
 struct StandbyRoute {
@@ -367,7 +368,7 @@ pub struct SecureRendezvous {
     provisional_used: bool,
     queued: VecDeque<(Route, u64)>,
     selected: Option<Route>,
-    pub(crate) marks: Marks,
+    pub(crate) observer: Observer,
     progress: Progress,
     handoff: Option<Handoff>,
     next_lan_ready: u64,
@@ -495,7 +496,7 @@ impl SecureRendezvous {
         let host = next.host.as_mut().expect("persistent successor");
         host.restore(room, coordinator, roster_generation, now_mono, expires);
         host.set_transfer_policy(transfer_policy);
-        let mut seats = [const { None }; 7];
+        let mut seats = [const { None }; MAX_ROOM_PEERS];
         for (slot, mut member) in seats.iter_mut().zip(members.into_iter().flatten()) {
             if !member.live() {
                 return Err(io::ErrorKind::NotConnected.into());
@@ -548,7 +549,7 @@ impl SecureRendezvous {
                 .restore(room, coordinator, roster_generation, finished, finished);
         }
         if let Some(manifest) = planned {
-            let mut routes = [const { None }; 7];
+            let mut routes = [const { None }; MAX_ROOM_PEERS];
             for (slot, seat) in routes.iter_mut().zip(seats.iter().flatten()) {
                 let (member, route) = seat.route.lifetimes();
                 *slot = Some(StandbyRoute { seat: seat.seat, member, route, relay: seat.route.relay_lifetime() });
@@ -573,7 +574,7 @@ impl SecureRendezvous {
         output: &mut [u8],
     ) -> Option<usize> {
         let (roster, mapping) = control.migration_binding()?;
-        let mut members = [None; 8];
+        let mut members = [None; MAX_ROOM_MEMBERS];
         for ((slot, member), virtual_ip) in members.iter_mut().zip(roster.members()).zip(mapping.addresses) {
             *slot = Some(super::migration::MemberRoute { member: *member, virtual_ip });
         }
@@ -603,7 +604,7 @@ impl SecureRendezvous {
     pub fn migration_snapshot(
         &mut self,
         roster: &super::member_control::Roster,
-        members: [Option<super::migration::MemberRoute>; 8],
+        members: [Option<super::migration::MemberRoute>; MAX_ROOM_MEMBERS],
         utc_ms: u64,
         now_ms: u64,
     ) -> Option<super::migration::MigrationState> {
@@ -683,11 +684,11 @@ impl SecureRendezvous {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let epoch = EpochWindow::at(utc_seconds).current;
-        let mut marks = Marks::new(now_ms)?;
+        let mut observer = Observer::new(now_ms)?;
         let (workspace, current) = if let Some(code) = &code {
             let mut workspace = Workspace::allocate()?;
             let current = workspace.derive(code, epoch)?;
-            marks.push(mark::DERIVE, clock.now());
+            observer.push(mark::DERIVE, clock.now());
             (Some(workspace), current)
         } else {
             (None, EpochSecret::inactive())
@@ -746,7 +747,7 @@ impl SecureRendezvous {
             provisional_used: false,
             queued,
             selected: None,
-            marks,
+            observer,
             progress: Progress::default(),
             handoff: None,
             next_lan_ready: now_ms,
@@ -787,7 +788,12 @@ impl SecureRendezvous {
     /// Drain on the worker after construction and each tick, including termination.
     /// An OVERFLOW record means this attempt has incomplete evidence.
     pub fn next_mark(&mut self) -> Option<StepMark> {
-        self.marks.pop()
+        self.observer.pop()
+    }
+
+    /// Drain after each tick. Log the copied values outside the room worker's locks.
+    pub fn next_room_full(&mut self) -> Option<RoomFullObservation> {
+        self.observer.pop_room_full()
     }
 
     pub fn code_display(&self) -> CodeDisplay<'_> {
@@ -993,6 +999,26 @@ impl SecureRendezvous {
             proof_life: std::sync::Arc::new(()), prepared: None, private: None,
         }));
         true
+    }
+
+    /// Seal the probe-authorizing ask while the corresponding planned
+    /// collection is frozen. Ordinary reachability collection never arms it.
+    pub fn seal_handover_reachability(
+        &mut self, control: &mut super::member_control::MemberControl,
+        scope: super::reachability::Collection, now_ms: u64, out: &mut [u8],
+    ) -> Option<usize> {
+        let now_ms = self.sample().max(now_ms);
+        let host = self.host.as_ref()?;
+        let PlannedAdmission::Frozen(frozen) = &self.planned_admission else { return None };
+        if self.authority_retired || now_ms >= frozen.until || frozen.prepared.is_some()
+            || !host.owns_control(control)
+            || frozen.attempt != super::planned_handover::Manifest::freeze_anchor(scope.nonce)
+            || scope.room != host.room_id() || scope.term != host.coordinator_generation()
+            || Some(scope.roster_generation) != host.roster_generation()
+        {
+            return None;
+        }
+        control.seal_handover_reachability(scope, host.coordinator_member()?, out)
     }
 
     /// Freeze a single exceptional attempt. The adapter determines which
@@ -1822,15 +1848,15 @@ impl SecureRendezvous {
         if self.advertised {
             let (token, announced) = self.dht.0.publication_steps(self.routes.main.into(), self.generation);
             if token {
-                self.marks.push(mark::MAIN_TOKEN, now);
+                self.observer.push(mark::MAIN_TOKEN, now);
             }
             if announced {
-                self.marks.push(mark::MAIN_ANNOUNCE, now);
+                self.observer.push(mark::MAIN_ANNOUNCE, now);
             }
             let elapsed = now - self.started;
             if self.progress.first_ack_ms.is_none() && self.publications().acks > 0 {
                 self.progress.first_ack_ms = Some(elapsed);
-                self.marks.push(mark::MAIN_ACK, now);
+                self.observer.push(mark::MAIN_ACK, now);
             }
             if self.progress.first_close_ack_ms.is_none()
                 && self
@@ -1839,7 +1865,7 @@ impl SecureRendezvous {
                     .publication_close_acked(self.routes.main.into(), self.generation)
             {
                 self.progress.first_close_ack_ms = Some(elapsed);
-                self.marks.push(mark::PUBLISHED, now);
+                self.observer.push(mark::PUBLISHED, now);
             }
         }
         while let Some(event) = self.dht.next_event() {
@@ -1859,7 +1885,7 @@ impl SecureRendezvous {
                 _ => {}
             }
             if !had_peer && self.progress.peer_record_seen {
-                self.marks.push(mark::PEER_SEEN, now);
+                self.observer.push(mark::PEER_SEEN, now);
             }
         }
         if !self.advertised {
@@ -2172,7 +2198,7 @@ impl SecureRendezvous {
         let epoch = self.stage_epoch(rotation, keys, false)?;
         rotation.prepared = Some(Prepared { code, serial: rotation.next_serial, epoch, ack_marked: false });
         let prepared_at = self.sample();
-        self.marks.push(mark::NEXT_PREPARED, prepared_at);
+        self.observer.push(mark::NEXT_PREPARED, prepared_at);
         Ok(())
     }
 
@@ -2223,7 +2249,7 @@ impl SecureRendezvous {
                     next.epoch.routes.main.into(), next.epoch.generation,
                 )
             {
-                self.marks.push(mark::NEXT_ACK, now);
+                self.observer.push(mark::NEXT_ACK, now);
                 next.ack_marked = true;
             }
         }
@@ -2232,13 +2258,13 @@ impl SecureRendezvous {
                 && self.dht.0.publication_close_acked(self.routes.main.into(), self.generation);
             if rotation.display_until.is_none() && visible {
                 rotation.display_until = Some(now.saturating_add(DISPLAY_MS));
-                self.marks.push(mark::READY, now);
+                self.observer.push(mark::READY, now);
             } else if rotation.display_until.is_some() {
                 // Replacing a live publication after a mapping or epoch
                 // change hides the code until the new close ACK. Preserve
                 // its original deadline and mark each loss of visibility.
                 if !visible && !rotation.refresh_marked {
-                    self.marks.push(mark::REFRESHING, now);
+                    self.observer.push(mark::REFRESHING, now);
                 }
                 rotation.refresh_marked = !visible;
             }
@@ -2251,7 +2277,7 @@ impl SecureRendezvous {
         });
         if !ready {
             if !rotation.refresh_marked {
-                self.marks.push(mark::REFRESHING, now);
+                self.observer.push(mark::REFRESHING, now);
                 rotation.refresh_marked = true;
             }
             return Ok(());
@@ -2284,7 +2310,7 @@ impl SecureRendezvous {
         rotation.serial = prepared.serial;
         rotation.display_until = Some(now.saturating_add(DISPLAY_MS));
         rotation.refresh_marked = false;
-        self.marks.push(mark::NEXT_READY, now);
+        self.observer.push(mark::NEXT_READY, now);
         rotation.preview_wait_until = None;
         rotation.display_ended = false;
         Ok(())
@@ -2704,13 +2730,16 @@ impl SecureRendezvous {
             let clock = &self.clock;
             let before = host.duplicate_join_groups();
             let outcome = host.receive_timed(source, bytes, invites, now, entropy, || clock.now());
+            if let Some(counts) = host.take_room_full() {
+                self.observer.push_room_full(counts);
+            }
             if host.duplicate_join_groups() != before {
-                self.marks.push(mark::DUPLICATE_JOIN_GROUP, now.max(clock.now()));
+                self.observer.push(mark::DUPLICATE_JOIN_GROUP, now.max(clock.now()));
             }
             match outcome {
                 Ok(Some(reply)) => {
                     if frame.kind == Message::Hello {
-                        self.marks.push(mark::PUNCH_RECEIVED, now);
+                        self.observer.push(mark::PUNCH_RECEIVED, now);
                         let after_ready = self.candidates.iter().any(|candidate| {
                             candidate.ready_sent && candidate.route.endpoint == source
                                 && candidate.route.epoch == frame.context.epoch
@@ -2721,18 +2750,18 @@ impl SecureRendezvous {
                         } else {
                             mark::HELLO_DIRECT
                         };
-                        self.marks.hello_received(step, now);
+                        self.observer.hello_received(step, now);
                     }
                     if self.dht.send_raw(source, &reply).is_ok() {
                         let now = now.max(self.clock.now());
-                        self.marks.push(mark::PUNCH_SENT, now);
+                        self.observer.push(mark::PUNCH_SENT, now);
                         if frame.kind == Message::Hello {
-                            self.marks.push(mark::CHALLENGE_SENT, now);
+                            self.observer.push(mark::CHALLENGE_SENT, now);
                         }
                         if let Some((authenticated, final_reply)) =
                             host.confirm_sent(source, &reply, now)
                         {
-                            self.marks.push(mark::CONFIRMED, now);
+                            self.observer.push(mark::CONFIRMED, now);
                             self.handoff = Some(Handoff {
                                 authenticated,
                                 final_reply: Some(final_reply),
@@ -2769,13 +2798,13 @@ impl SecureRendezvous {
             return Ok(());
         }
         if frame.kind == Message::Ready {
-            self.marks.push(mark::READY_RECEIVED, now);
+            self.observer.push(mark::READY_RECEIVED, now);
             if let Some(candidate) = self.candidates.iter_mut().find(|candidate| candidate.route == route) {
                 if candidate.ready_retry == ReadyRetry::Unused
                     && candidate.guest.as_mut().is_some_and(|guest| guest.advance_hello_retry(now))
                 {
                     candidate.ready_retry = ReadyRetry::Pending;
-                    self.marks.push(mark::HELLO_RETRY_ADVANCED, now);
+                    self.observer.push(mark::HELLO_RETRY_ADVANCED, now);
                 }
             } else {
                 self.offer_tagged(source, route.epoch, room_tag, now);
@@ -2816,9 +2845,9 @@ impl SecureRendezvous {
                         original.follow_challenge(source, &frame, keys, now, entropy)
                     }.map_err(entropy_error)?;
                     let Some(guest) = guest else { continue; };
-                    self.marks.push(mark::PUNCH_RECEIVED, now);
+                    self.observer.push(mark::PUNCH_RECEIVED, now);
                     if !guest.waiting_for_challenge() {
-                        self.marks.push(mark::CHALLENGE_RECEIVED, now);
+                        self.observer.push(mark::CHALLENGE_RECEIVED, now);
                     }
                     self.provisional_used = true;
                     self.lan_solicit = None;
@@ -2835,7 +2864,7 @@ impl SecureRendezvous {
                         ready_retry: ReadyRetry::Used,
                     });
                     if from_solicit {
-                        self.marks.push(mark::LAN_SOLICIT_CHALLENGE, now);
+                        self.observer.push(mark::LAN_SOLICIT_CHALLENGE, now);
                     }
                     break;
                 }
@@ -2868,8 +2897,8 @@ impl SecureRendezvous {
         if awaiting && !guest.waiting_for_challenge() && !guest.finished() {
             self.lan_solicit = None;
             self.lan_solicit_available = false;
-            self.marks.push(mark::PUNCH_RECEIVED, now);
-            self.marks.push(mark::CHALLENGE_RECEIVED, now);
+            self.observer.push(mark::PUNCH_RECEIVED, now);
+            self.observer.push(mark::CHALLENGE_RECEIVED, now);
         }
         let admitted = guest.take_admitted();
         let full = guest.full();
@@ -2914,7 +2943,7 @@ impl SecureRendezvous {
             if self.grant_required && authenticated.grant().is_none() {
                 return;
             }
-            self.marks.push(mark::CONFIRMED, self.monotonic);
+            self.observer.push(mark::CONFIRMED, self.monotonic);
             self.handoff = Some(Handoff { authenticated, final_reply: None });
             self.retire();
         } else if full {
@@ -3092,21 +3121,21 @@ impl SecureRendezvous {
                 match guest.transmit(now, |packet| self.dht.send_raw(endpoint, packet)) {
                     Some(ProbeSend::Sent) => {
                         let sent = self.clock.now();
-                        self.marks.push(mark::PUNCH_SENT, sent);
+                        self.observer.push(mark::PUNCH_SENT, sent);
                         if hello {
-                            self.marks.push(mark::HELLO_SENT, sent);
+                            self.observer.push(mark::HELLO_SENT, sent);
                         }
                         if advanced {
                             candidate.ready_retry = ReadyRetry::Used;
-                            self.marks.push(mark::HELLO_RETRY_SENT, sent);
+                            self.observer.push(mark::HELLO_RETRY_SENT, sent);
                         }
                     }
                     Some(ProbeSend::Deferred) if advanced => {
-                        self.marks.push(mark::HELLO_RETRY_DEFERRED, now);
+                        self.observer.push(mark::HELLO_RETRY_DEFERRED, now);
                     }
                     Some(ProbeSend::Refused) if advanced => {
                         candidate.ready_retry = ReadyRetry::Used;
-                        self.marks.push(mark::HELLO_RETRY_REFUSED, now);
+                        self.observer.push(mark::HELLO_RETRY_REFUSED, now);
                     }
                     _ => {}
                 }
@@ -3149,12 +3178,12 @@ impl SecureRendezvous {
         match guest.transmit(now, |packet| self.dht.send_raw(destination, packet)) {
             Some(ProbeSend::Sent) => {
                 let sent = self.clock.now();
-                self.marks.push(mark::PUNCH_SENT, sent);
-                self.marks.push(mark::HELLO_SENT, sent);
-                self.marks.push(mark::LAN_SOLICIT_SENT, sent);
+                self.observer.push(mark::PUNCH_SENT, sent);
+                self.observer.push(mark::HELLO_SENT, sent);
+                self.observer.push(mark::LAN_SOLICIT_SENT, sent);
             }
             Some(ProbeSend::Refused) => {
-                self.marks.push(mark::LAN_SOLICIT_REFUSED, self.clock.now());
+                self.observer.push(mark::LAN_SOLICIT_REFUSED, self.clock.now());
             }
             _ => {}
         }
@@ -3180,8 +3209,8 @@ impl SecureRendezvous {
                 if self.dht.send_raw(candidate.route.endpoint, &hint).is_ok() {
                     candidate.ready_sent = true;
                     let sent = self.clock.now();
-                    self.marks.push(mark::PUNCH_SENT, sent);
-                    self.marks.push(mark::READY_SENT, sent);
+                    self.observer.push(mark::PUNCH_SENT, sent);
+                    self.observer.push(mark::READY_SENT, sent);
                 }
             }
         }

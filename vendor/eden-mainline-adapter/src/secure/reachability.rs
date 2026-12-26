@@ -4,10 +4,13 @@ use sha2::{Digest, Sha256};
 use super::authority::{AuthorityRoster, MemberId};
 use super::member_control::Roster;
 use super::pairs::PairIdentity;
+use super::roster_limits::MAX_ROOM_MEMBERS;
 
-pub const REPORT_BYTES: usize = 184;
+pub(crate) mod proof;
+pub use proof::HandoverAsk;
+
+pub const REPORT_BYTES: usize = 56 + MAX_ROOM_MEMBERS * 16;
 pub const CONTEXT_BYTES: usize = 48;
-const MAX_MEMBERS: usize = 8;
 pub const DIRECT_EVIDENCE_MS: u64 = 5_000;
 
 /// Only PairSession can issue a report edge from its evidence on a direct path.
@@ -54,6 +57,17 @@ impl Collection {
             && result.roster_generation != 0 && result.nonce != [0; 16]).then_some(result)
     }
 
+    /// Sample current pair evidence for this collection. A temporary proof
+    /// contributes only to the exact authenticated collection that opened it.
+    pub fn report_from_pairs<'a>(
+        self, roster: &Roster, local: MemberId, now_ms: u64,
+        pairs: impl IntoIterator<Item = &'a super::pair_session::PairSession>,
+    ) -> Option<Report> {
+        self.report(roster, local, now_ms, pairs.into_iter().filter_map(|pair| {
+            pair.evidence_for_collection(self, now_ms)
+        }))
+    }
+
     pub fn report(
         self, roster: &Roster, local: MemberId, now_ms: u64,
         evidence: impl IntoIterator<Item = DirectEvidence>,
@@ -62,7 +76,7 @@ impl Collection {
         if self.roster_generation != roster.generation() || Collection::decode(&self.encode()).is_none() {
             return None;
         }
-        let mut result = Report { context: self, sender: local as u8, edges: [[0; 16]; MAX_MEMBERS] };
+        let mut result = Report { context: self, sender: local as u8, edges: [[0; 16]; MAX_ROOM_MEMBERS] };
         for edge in evidence {
             let id = edge.identity;
             if id.room != self.room || edge.term != self.term
@@ -102,7 +116,7 @@ impl Collection {
 pub struct Report {
     context: Collection,
     sender: u8,
-    edges: [[u8; 16]; MAX_MEMBERS],
+    edges: [[u8; 16]; MAX_ROOM_MEMBERS],
 }
 
 impl Report {
@@ -122,7 +136,7 @@ impl Report {
     }
 
     pub(super) fn decode(wire: &[u8]) -> Option<Self> {
-        if wire.len() != REPORT_BYTES || wire[CONTEXT_BYTES] as usize >= MAX_MEMBERS
+        if wire.len() != REPORT_BYTES || wire[CONTEXT_BYTES] as usize >= MAX_ROOM_MEMBERS
             || wire[CONTEXT_BYTES + 1..56] != [0; 7]
         {
             return None;
@@ -130,7 +144,7 @@ impl Report {
         let mut result = Self {
             context: Collection::decode(&wire[..CONTEXT_BYTES])?,
             sender: wire[CONTEXT_BYTES],
-            edges: [[0; 16]; MAX_MEMBERS],
+            edges: [[0; 16]; MAX_ROOM_MEMBERS],
         };
         for (dst, edge) in result.edges.iter_mut().zip(wire[56..].as_chunks::<16>().0) {
             dst.copy_from_slice(edge);
@@ -211,7 +225,7 @@ impl Reports {
     }
 
     pub fn graph(&self, eligible: u8) -> Option<Reachability> {
-        let mut rows = [0; MAX_MEMBERS];
+        let mut rows = [0; MAX_ROOM_MEMBERS];
         for (a, report) in self.reports.iter().enumerate() {
             let Some(report) = report else { continue };
             for (b, peer) in self.reports.iter().enumerate().skip(a + 1) {
@@ -229,15 +243,15 @@ impl Reports {
 /// Only the sealed graph affects candidate preference. A graph conveys no vote.
 #[derive(Clone, Copy)]
 pub struct Reachability {
-    rows: [u8; MAX_MEMBERS],
+    rows: [u8; MAX_ROOM_MEMBERS],
     eligible: u8,
 }
 
 impl Reachability {
-    pub fn new(roster: &Roster, rows: [u8; MAX_MEMBERS], eligible: u8) -> Option<Self> {
+    pub fn new(roster: &Roster, rows: [u8; MAX_ROOM_MEMBERS], eligible: u8) -> Option<Self> {
         let members = roster.members();
         let chair = members.binary_search(&roster.coordinator()).ok()?;
-        let valid = (u8::MAX >> (MAX_MEMBERS - members.len())) & !(1 << chair);
+        let valid = (u8::MAX >> (MAX_ROOM_MEMBERS - members.len())) & !(1 << chair);
         if eligible == 0 || eligible & !valid != 0 {
             return None;
         }
@@ -254,17 +268,17 @@ impl Reachability {
         Some(Self { rows, eligible })
     }
 
-    pub fn fields(self) -> ([u8; MAX_MEMBERS], u8) {
+    pub fn fields(self) -> ([u8; MAX_ROOM_MEMBERS], u8) {
         (self.rows, self.eligible)
     }
 
     /// Index in the sealed roster of the candidate at this turn.
     pub fn candidate(self, place: usize) -> Option<usize> {
         let mut remaining = self.eligible;
-        for turn in 0..=place.min(MAX_MEMBERS) {
-            let index = (0..MAX_MEMBERS)
+        for turn in 0..=place.min(MAX_ROOM_MEMBERS) {
+            let index = (0..MAX_ROOM_MEMBERS)
                 .filter(|index| remaining & (1 << index) != 0)
-                .max_by_key(|&index| (self.rows[index].count_ones(), MAX_MEMBERS - index))?;
+                .max_by_key(|&index| (self.rows[index].count_ones(), MAX_ROOM_MEMBERS - index))?;
             if turn == place {
                 return Some(index);
             }

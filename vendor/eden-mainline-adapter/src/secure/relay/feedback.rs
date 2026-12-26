@@ -4,10 +4,11 @@ use std::cmp::Reverse;
 
 use super::{AllocationPool, EndpointPath, FORWARD_LIMIT, MemberControl, MemberId, RelayForwarder, RouteOption, Scope};
 use crate::secure::member_control::{CONTROL_OVERHEAD, MemberSide};
+use crate::secure::roster_limits::MAX_ROOM_MEMBERS;
 
 pub const ROUTE_REPORT_KIND: u8 = 15;
 pub const RELAY_RELEASE_KIND: u8 = 16;
-pub(in crate::secure) const ROUTE_REPORT_BODY: usize = 42;
+pub(in crate::secure) const ROUTE_REPORT_BODY: usize = 26 + 2 * MAX_ROOM_MEMBERS;
 pub(in crate::secure) const RELAY_RELEASE_BODY: usize = 40;
 pub const ROUTE_REPORT_BYTES: usize = ROUTE_REPORT_BODY + CONTROL_OVERHEAD;
 pub const RELAY_RELEASE_BYTES: usize = RELAY_RELEASE_BODY + CONTROL_OVERHEAD;
@@ -20,7 +21,7 @@ pub(in crate::secure) struct RouteReport {
     pub roster: u64,
     pub revision: u64,
     pub spare: u16,
-    pub rtt: [u16; 8],
+    pub rtt: [u16; MAX_ROOM_MEMBERS],
 }
 
 impl RouteReport {
@@ -38,7 +39,7 @@ impl RouteReport {
     }
 
     pub fn decode(body: [u8; ROUTE_REPORT_BODY]) -> Self {
-        let mut rtt = [0; 8];
+        let mut rtt = [0; MAX_ROOM_MEMBERS];
         let (slots, _) = body[26..].as_chunks::<2>();
         for (rtt, &slot) in rtt.iter_mut().zip(slots) {
             *rtt = u16::from_be_bytes(slot);
@@ -187,7 +188,7 @@ impl Source {
 
 #[derive(Default)]
 pub(super) struct Feedback {
-    sources: [Source; 8],
+    sources: [Source; MAX_ROOM_MEMBERS],
     stats: FeedbackStats,
 }
 

@@ -10,6 +10,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::authority::MemberId;
 use super::member_control::Roster;
 use super::pair_session::PairSession;
+use super::roster_limits::{MAX_ROOM_CAPACITY, MAX_ROOM_MEMBERS};
 
 /// Logical identity of a relayed returning seat. The physical UDP tuple
 /// remains the relay's and can also carry the relay's ordinary seat.
@@ -66,7 +67,8 @@ impl FrameClass {
             return false;
         }
         match self {
-            Self::Proof => inner.len() == super::pairs::PROBE_LEN && inner.starts_with(b"EDMP"),
+            Self::Proof => inner.len() == super::pairs::PROBE_LEN && inner.starts_with(b"EDMP")
+                && !inner.starts_with(super::pairs::REACHABILITY_MAGIC),
             Self::Control => inner.starts_with(b"EDMI\x01") || inner.starts_with(b"EDMT\x02") && inner.get(5).is_some_and(|&kind| kind != 1),
             Self::Data => inner.starts_with(b"EDMT\x02\x01"),
         }
@@ -92,7 +94,7 @@ impl Consent {
     pub(super) fn new(
         roster: &Roster, room: [u8; 16], term: u64, revision: u64, mask: u8,
     ) -> Option<Self> {
-        let valid = u8::MAX >> (8 - roster.members().len());
+        let valid = u8::MAX >> (MAX_ROOM_MEMBERS - roster.members().len());
         (room != [0; 16] && term != 0 && revision != 0 && mask & !valid == 0)
             .then_some(Self { room, term, roster: Some(*roster), revision, mask })
     }
@@ -605,7 +607,7 @@ pub struct AllocationPool {
 
 impl AllocationPool {
     pub fn new(roster: Roster, room: [u8; 16], term: u64, capacity: u8) -> Option<Self> {
-        if !(4..=8).contains(&capacity)
+        if !(4..=MAX_ROOM_CAPACITY).contains(&capacity)
             || roster.members().len() > usize::from(capacity)
             || room == [0; 16] || term == 0
         {
@@ -737,7 +739,7 @@ impl AllocationPool {
         let active = self.active_slot(endpoints);
         if active.is_some() && standby.is_none()
             || self.standby.iter().flatten().any(|item| item.scope.endpoints == endpoints)
-            || routes.len() > 8
+            || routes.len() > MAX_ROOM_MEMBERS
         {
             return None;
         }
@@ -747,7 +749,7 @@ impl AllocationPool {
         }
         let mut available = [RouteOption {
             relay: [0; 16], leg_rtt_ms: [0; 2], spare_bytes_per_second: 0,
-        }; 8];
+        }; MAX_ROOM_MEMBERS];
         for (destination, route) in available.iter_mut().zip(routes) {
             if self.relay_available(endpoints, active, route.relay) {
                 *destination = *route;
@@ -1506,7 +1508,7 @@ pub struct Standby {
     transfer: [u8; 32],
     successor: MemberId,
     snapshot: std::sync::Weak<()>,
-    survivors: [Option<MemberId>; 8],
+    survivors: [Option<MemberId>; MAX_ROOM_MEMBERS],
     staying: Option<Box<StayingAuthority>>,
 }
 
@@ -1521,7 +1523,7 @@ impl Standby {
             return None;
         }
         let (room, term, roster) = snapshot.scope();
-        let mut survivors = [None; 8];
+        let mut survivors = [None; MAX_ROOM_MEMBERS];
         for (slot, member) in survivors.iter_mut().zip(plan.survivors.members()) {
             *slot = Some(member);
         }

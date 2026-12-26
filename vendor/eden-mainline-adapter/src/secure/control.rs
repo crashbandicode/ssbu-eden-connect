@@ -3,6 +3,8 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use super::roster_limits::{MAX_ROOM_CAPACITY, MIN_ROOM_CAPACITY};
+
 pub const GRANT_BYTES: usize = 99;
 pub const JOIN_FIELDS_MAX: usize = 512;
 const HEADER: usize = 64;
@@ -118,7 +120,7 @@ pub(crate) fn open(
     if &wire[..5] != b"EDMC\x06"
         || capabilities & !PRIVATE_TRANSFER != GRANT_CAPABILITIES
         || wire[56..64] != 1u64.to_be_bytes()
-        || !(2..=8).contains(&expected_capacity)
+        || !(MIN_ROOM_CAPACITY..=MAX_ROOM_CAPACITY).contains(&expected_capacity)
         || wire[64] != expected_capacity
     {
         return None;

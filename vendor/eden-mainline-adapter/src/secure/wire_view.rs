@@ -121,6 +121,7 @@ pub enum AuthorityKind {
     PrivateTransferVote = authority_control::PRIVATE_TRANSFER_VOTE,
     PrivateTransferCertificate = authority_control::PRIVATE_TRANSFER_CERTIFICATE,
     PlannedAbort = authority_control::PLANNED_ABORT,
+    PlannedReachabilityCollection = authority_control::PLANNED_REACHABILITY_COLLECTION,
 }
 
 impl AuthorityKind {
@@ -146,6 +147,7 @@ impl AuthorityKind {
                 Some(Self::PrivateTransferCertificate)
             }
             authority_control::PLANNED_ABORT => Some(Self::PlannedAbort),
+            authority_control::PLANNED_REACHABILITY_COLLECTION => Some(Self::PlannedReachabilityCollection),
             _ => None,
         }
     }
@@ -164,6 +166,7 @@ pub struct PairFrame<'a> {
 pub enum FrameView<'a> {
     Probe(Flight),
     Recovery(Flight),
+    HandoverReachability { flight: Flight, pair: &'a [u8; 16], term: u64 },
     Pair(PairFrame<'a>),
     Member(MemberKind),
     Authority(AuthorityKind),
@@ -189,6 +192,18 @@ pub fn classify(wire: &[u8]) -> Option<FrameView<'_>> {
             } else {
                 Some(FrameView::Recovery(flight))
             }
+        }
+        pairs::REACHABILITY_MAGIC if wire.len() == PROBE_LEN => {
+            let flight = match kind {
+                n if n == Flight::Probe as u8 => Flight::Probe,
+                n if n == Flight::Answer as u8 => Flight::Answer,
+                _ => return None,
+            };
+            Some(FrameView::HandoverReachability {
+                flight,
+                pair: wire[24..40].try_into().ok()?,
+                term: u64::from_be_bytes(wire[40..48].try_into().ok()?),
+            })
         }
         pair::CURRENT
             if (PAIR_OVERHEAD + 1..=PAIR_OVERHEAD + PAIR_PAYLOAD_MAX).contains(&wire.len()) =>

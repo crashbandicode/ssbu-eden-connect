@@ -1,0 +1,209 @@
+use std::net::Ipv4Addr;
+
+use super::super::wire::{join_group, JoinGroup, Nonce, CURRENT};
+use super::super::{Guest, RoomCode, Workspace};
+use super::*;
+
+const INCUMBENT: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 10_000);
+
+struct Visit {
+    source: SocketAddrV4,
+    guest: Guest,
+    nonce: Nonce,
+}
+
+fn outbound(guest: &mut Guest, now: u64) -> Packet {
+    let packet = *guest.outbound(now).expect("guest flight");
+    guest.note_sent();
+    packet
+}
+
+fn offer(
+    host: &mut Host,
+    keys: &EpochSecret,
+    entropy: &mut impl Entropy,
+    route: u8,
+    group: JoinGroup,
+    now: u64,
+) -> Visit {
+    let source = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, route), 10_001);
+    let mut guest = Guest::for_attempt(INCUMBENT, keys, CURRENT, now, group, entropy).unwrap();
+    let hello = outbound(&mut guest, now);
+    let nonce = Frame::parse(&hello).unwrap().context.guest;
+    let challenge = host.receive(source, &hello, keys, now, entropy).unwrap().unwrap();
+    guest.receive(INCUMBENT, &challenge, keys, now, entropy).unwrap();
+    let share = outbound(&mut guest, now);
+    let reply = host.receive(source, &share, keys, now, entropy).unwrap().unwrap();
+    guest.receive(INCUMBENT, &reply, keys, now, entropy).unwrap();
+    assert_eq!(join_group(nonce), group);
+    Visit { source, guest, nonce }
+}
+
+fn admit(
+    host: &mut Host,
+    keys: &EpochSecret,
+    entropy: &mut impl Entropy,
+    mut visit: Visit,
+    now: u64,
+) -> SeatId {
+    let confirm = outbound(&mut visit.guest, now);
+    let reply = host.receive(visit.source, &confirm, keys, now, entropy)
+        .unwrap()
+        .expect("HostConfirm for the confirming route");
+    visit.guest.receive(INCUMBENT, &reply, keys, now, entropy).unwrap();
+    let decision = host.control_reply(visit.source, &reply).expect("seat decision");
+    visit.guest.receive(INCUMBENT, decision, keys, now, entropy).unwrap();
+    let admitted = visit.guest.take_admitted().expect("authenticated seat Grant");
+    let (seat, _) = host.take_confirmed_seat(visit.source, &reply).expect("attaching seat");
+    let challenge = [1; 16];
+    let join_fields = b"seat reservation fixture";
+    let proof = admitted.attach_proof(&challenge, join_fields).unwrap();
+    assert!(host.verify_attach(seat, visit.source, now, &challenge, join_fields, &proof));
+    assert!(host.commit_seat(seat, now));
+    seat
+}
+
+fn counts(host: &mut Host, capacity: u8, members: u8, reserved: u8, now: u64) {
+    assert_eq!(host.occupancy(now), Some(SeatCounts { capacity, members, reserved, attaching: 0 }));
+}
+
+#[test]
+fn second_route_claims_the_last_seat_reserved_by_its_join_group() {
+    let code = RoomCode::parse([b'1'; 8]).unwrap();
+    let keys = Workspace::allocate().unwrap().derive(&code, 10).unwrap();
+
+    for capacity in [4, 8] {
+        let mut seed = 0u8;
+        let mut entropy = |bytes: &mut [u8]| {
+            seed = seed.wrapping_add(1);
+            bytes.fill(seed);
+            Ok(())
+        };
+        let mut host = Host::with_capacity(0, &mut entropy, capacity).unwrap();
+        let mut filler = None;
+        for route in 2..capacity {
+            let now = u64::from(route) * 1_000;
+            let visit = offer(&mut host, &keys, &mut entropy, route, [route; 8], now);
+            filler = Some(admit(&mut host, &keys, &mut entropy, visit, now));
+        }
+
+        let now = 8_000;
+        counts(&mut host, capacity, capacity - 1, 0, now);
+        let group = [80; 8];
+        let mut original = offer(&mut host, &keys, &mut entropy, 10, group, now);
+        counts(&mut host, capacity, capacity - 1, 1, now);
+        let sibling = offer(&mut host, &keys, &mut entropy, 11, group, now + 1);
+        assert!(original.source != sibling.source && original.nonce != sibling.nonce);
+        counts(&mut host, capacity, capacity - 1, 1, now + 1);
+
+        admit(&mut host, &keys, &mut entropy, sibling, now + 2);
+        counts(&mut host, capacity, capacity, 0, now + 2);
+
+        let confirm = outbound(&mut original.guest, now + 3);
+        assert!(host.receive(original.source, &confirm, &keys, now + 3, &mut entropy).unwrap().is_none());
+        counts(&mut host, capacity, capacity, 0, now + 3);
+
+        assert!(host.release_seat(filler.unwrap()));
+        let mut late = offer(&mut host, &keys, &mut entropy, 12, group, now + 4);
+        counts(&mut host, capacity, capacity - 1, 0, now + 4);
+        let confirm = outbound(&mut late.guest, now + 5);
+        assert!(host.receive(late.source, &confirm, &keys, now + 5, &mut entropy).unwrap().is_none());
+        counts(&mut host, capacity, capacity - 1, 0, now + 5);
+
+        let fresh = offer(&mut host, &keys, &mut entropy, 13, [81; 8], now + 6);
+        counts(&mut host, capacity, capacity - 1, 1, now + 6);
+        admit(&mut host, &keys, &mut entropy, fresh, now + 7);
+        counts(&mut host, capacity, capacity, 0, now + 7);
+    }
+}
+
+#[test]
+fn a_live_sibling_can_use_a_vacancy_after_the_owner_expires_or_fails() {
+    let code = RoomCode::parse([b'1'; 8]).unwrap();
+    let keys = Workspace::allocate().unwrap().derive(&code, 10).unwrap();
+    for capacity in [4, 8] {
+        for expired in [false, true] {
+            let mut seed = 0u8;
+            let mut entropy = |bytes: &mut [u8]| {
+                seed = seed.wrapping_add(1);
+                bytes.fill(seed);
+                Ok(())
+            };
+            let mut host = Host::with_capacity(0, &mut entropy, capacity).unwrap();
+            let group = [80; 8];
+            let mut first = offer(&mut host, &keys, &mut entropy, 10, group, 0);
+            let other = offer(&mut host, &keys, &mut entropy, 11, group, 100);
+            counts(&mut host, capacity, 1, 1, 100);
+            let now = if expired {
+                CONFIRM_MS
+            } else {
+                let mut invalid = outbound(&mut first.guest, 101);
+                invalid[71] ^= 1;
+                assert!(matches!(
+                    host.receive(first.source, &invalid, &keys, 101, &mut entropy),
+                    Err(HandshakeError::InvalidProof)
+                ));
+                102
+            };
+            counts(&mut host, capacity, 1, 0, now);
+            admit(&mut host, &keys, &mut entropy, other, now);
+            counts(&mut host, capacity, 2, 0, now);
+        }
+    }
+}
+
+#[test]
+fn a_late_sibling_cannot_take_a_new_hold_after_the_winner_leaves() {
+    let code = RoomCode::parse([b'1'; 8]).unwrap();
+    let keys = Workspace::allocate().unwrap().derive(&code, 10).unwrap();
+    let mut seed = 0u8;
+    let mut entropy = |bytes: &mut [u8]| {
+        seed = seed.wrapping_add(1);
+        bytes.fill(seed);
+        Ok(())
+    };
+    let mut host = Host::with_capacity(0, &mut entropy, 2).unwrap();
+    let group = [80; 8];
+    let first = offer(&mut host, &keys, &mut entropy, 10, group, 0);
+    let winner = admit(&mut host, &keys, &mut entropy, first, 1);
+    let mut late = offer(&mut host, &keys, &mut entropy, 11, group, 2);
+    assert!(host.release_seat(winner));
+    let next = offer(&mut host, &keys, &mut entropy, 12, group, 3);
+    let confirm = outbound(&mut late.guest, 4);
+    assert!(host.receive(late.source, &confirm, &keys, 4, &mut entropy).unwrap().is_none());
+    counts(&mut host, 2, 1, 1, 4);
+    admit(&mut host, &keys, &mut entropy, next, 5);
+    counts(&mut host, 2, 2, 0, 5);
+}
+
+#[test]
+fn a_surviving_sibling_cannot_use_another_groups_reservation() {
+    let code = RoomCode::parse([b'1'; 8]).unwrap();
+    let keys = Workspace::allocate().unwrap().derive(&code, 10).unwrap();
+    let mut seed = 0u8;
+    let mut entropy = |bytes: &mut [u8]| {
+        seed = seed.wrapping_add(1);
+        bytes.fill(seed);
+        Ok(())
+    };
+    let mut host = Host::with_capacity(0, &mut entropy, 2).unwrap();
+    let group = [80; 8];
+    let _owner = offer(&mut host, &keys, &mut entropy, 10, group, 0);
+    let mut sibling = offer(&mut host, &keys, &mut entropy, 11, group, 100);
+    let unrelated = offer(&mut host, &keys, &mut entropy, 12, [81; 8], CONFIRM_MS);
+    let now = CONFIRM_MS + 1;
+    let confirm = outbound(&mut sibling.guest, now);
+    let reply = host.receive(sibling.source, &confirm, &keys, now, &mut entropy).unwrap().unwrap();
+    sibling.guest.receive(INCUMBENT, &reply, &keys, now, &mut entropy).unwrap();
+    let decision = host.control_reply(sibling.source, &reply).unwrap();
+    sibling.guest.receive(INCUMBENT, decision, &keys, now, &mut entropy).unwrap();
+    assert!(sibling.guest.full());
+    assert_eq!(host.take_room_full(), Some(RoomFullCounts {
+        capacity: 2, members: 1, attaching: 0, reserved: 1, same_group: 0,
+    }));
+    host.receive(sibling.source, &confirm, &keys, now, &mut entropy).unwrap();
+    assert_eq!(host.take_room_full(), None);
+    counts(&mut host, 2, 1, 1, now);
+    admit(&mut host, &keys, &mut entropy, unrelated, now + 1);
+    counts(&mut host, 2, 2, 0, now + 1);
+}

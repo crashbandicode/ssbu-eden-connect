@@ -125,6 +125,46 @@ fn no_direct_qualifier_cancels_the_collection_and_preserves_live_seats() {
 }
 
 #[test]
+fn only_the_live_frozen_collection_can_authorize_direct_proof() {
+    use crate::secure::{planned_handover::Manifest, reachability::Collection};
+
+    let mut room = PrivateRoom::new(super::super::TransferPolicy::Strict);
+    let [mut guest, _other, _third] = room.admit_and_certify(0, 3);
+    let (room_id, roster_generation) = room.worker.current_certification().unwrap().scope();
+    let scope = Collection {
+        room: room_id,
+        term: guest.member.grant().coordinator_generation,
+        roster_generation,
+        nonce: [9; 16],
+    };
+    let now = PrivateRoom::AFTER_LAST_ADMISSION + 1;
+    let mut frame = [0; 88];
+    assert!(room.worker.seal_handover_reachability(&mut guest.host, scope, now, &mut frame).is_none());
+
+    let anchor = Manifest::freeze_anchor(scope.nonce);
+    assert!(room.worker.freeze_planned(anchor, now));
+    assert!(room.worker.seal_handover_reachability(&mut guest.host, scope, now, &mut frame).is_none());
+    let live = room.worker.current_certification().unwrap().clone();
+    let mut cohort_wire = [0; 544];
+    let len = room.worker.seal_planned_voter_roster(
+        &mut guest.host, &live, &room.voter, now, &mut cohort_wire,
+    ).unwrap();
+    guest.member.open_voter_roster(&guest.voter, &cohort_wire[..len]).unwrap();
+    let wrong = Collection { nonce: [1; 16], ..scope };
+    assert!(room.worker.seal_handover_reachability(&mut guest.host, wrong, now, &mut frame).is_none());
+    let len = room.worker.seal_handover_reachability(&mut guest.host, scope, now, &mut frame).unwrap();
+    assert_eq!(guest.member.open_handover_reachability(&frame[..len], now).unwrap().collection(), scope);
+
+    assert!(room.worker.cancel_planned(anchor));
+    assert!(room.worker.seal_handover_reachability(&mut guest.host, scope, now, &mut frame).is_none());
+    let next = Manifest::freeze_anchor(wrong.nonce);
+    assert!(room.worker.freeze_planned(next, now));
+    assert!(room.worker.seal_handover_reachability(
+        &mut guest.host, wrong, now + PLANNED_TRANSFER_MS, &mut frame,
+    ).is_none());
+}
+
+#[test]
 fn planned_retirement_faults_leave_at_most_one_admitting_coordinator() {
     for fault in [
         PlannedFault::WithdrawBeforeRetire,

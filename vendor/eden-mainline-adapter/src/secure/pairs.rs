@@ -10,6 +10,7 @@ pub const PROBE_LEN: usize = 120;
 const HEADER_LEN: usize = 88;
 pub(super) const PROBE_MAGIC: &[u8; 5] = b"EDMP\x01";
 pub(super) const RECOVERY_MAGIC: &[u8; 5] = b"EDMP\x02";
+pub(super) const REACHABILITY_MAGIC: &[u8; 5] = b"EDMP\x03";
 type Member = [u8; 16];
 type Nonce = [u8; 16];
 type Tag = Hmac<Sha256>;
@@ -48,7 +49,13 @@ pub struct ProbeKey {
     identity: PairIdentity,
     side: u8,
     direction: Zeroizing<[[u8; 32]; 2]>,
-    recovery: Option<(u64, u64)>,
+    context: ProbeContext,
+}
+
+enum ProbeContext {
+    Setup,
+    Recovery { term: u64, round: u64 },
+    Reachability { term: u64, nonce_prefix: u64 },
 }
 
 impl ProbeKey {
@@ -88,7 +95,7 @@ impl ProbeKey {
             identity,
             side,
             direction,
-            recovery: None,
+            context: ProbeContext::Setup,
         })
     }
 
@@ -105,14 +112,32 @@ impl ProbeKey {
                 &term.to_be_bytes(), &roster.to_be_bytes(), &round.to_be_bytes(), &[index as u8],
             ], output).expect("fixed recovery key length");
         }
-        Self { identity, side, direction, recovery: Some((term, round)) }
+        Self { identity, side, direction, context: ProbeContext::Recovery { term, round } }
+    }
+
+    pub(super) fn reachability(
+        identity: PairIdentity, side: u8, secret: &[u8; 32],
+        collection: super::reachability::Collection,
+    ) -> Self {
+        let kdf = hkdf::Hkdf::<Sha256>::new(Some(&identity.room), secret);
+        let mut direction = Zeroizing::new([[0; 32]; 2]);
+        for (index, output) in direction.iter_mut().enumerate() {
+            kdf.expand_multi_info(&[
+                b"multi/v6/pair/handover-reachability-proof", &identity.pair,
+                &identity.members[0], &identity.members[1], &collection.encode(), &[index as u8],
+            ], output).expect("fixed reachability key length");
+        }
+        let nonce_prefix = u64::from_be_bytes(collection.nonce[..8].try_into().expect("fixed nonce"));
+        let context = ProbeContext::Reachability { term: collection.term, nonce_prefix };
+        Self { identity, side, direction, context }
     }
 
     fn header(&self, side: u8, flight: Flight, challenge: Nonce, echo: Nonce) -> [u8; HEADER_LEN] {
         let mut out = [0; HEADER_LEN];
-        let (magic, term, context) = match self.recovery {
-            Some((term, round)) => (RECOVERY_MAGIC, term, round),
-            None => (PROBE_MAGIC, self.identity.coordinator_generation, self.identity.roster_generation),
+        let (magic, term, context) = match self.context {
+            ProbeContext::Setup => (PROBE_MAGIC, self.identity.coordinator_generation, self.identity.roster_generation),
+            ProbeContext::Recovery { term, round } => (RECOVERY_MAGIC, term, round),
+            ProbeContext::Reachability { term, nonce_prefix } => (REACHABILITY_MAGIC, term, nonce_prefix),
         };
         out[..5].copy_from_slice(magic);
         out[5] = flight as u8;

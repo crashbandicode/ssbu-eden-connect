@@ -345,7 +345,7 @@ fn verified_same_join_on_two_routes_retains_only_the_winner() {
         guest.receive(addr(1), &reply, &invite, 0, &mut crypto).unwrap();
         guest
     });
-    assert_eq!(host.occupancy(0).unwrap().reserved, 2);
+    assert_eq!(host.occupancy(0).unwrap().reserved, 1);
 
     let valid = *guests[0].outbound(0).unwrap();
     let losing = *guests[1].outbound(0).unwrap();

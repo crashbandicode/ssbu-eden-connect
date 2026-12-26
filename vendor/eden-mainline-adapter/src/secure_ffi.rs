@@ -8,6 +8,7 @@ mod multi_pair;
 mod multi_relay;
 mod private_transfer;
 mod wire_view;
+mod timing;
 
 use std::{
     ffi::c_void,
@@ -25,6 +26,7 @@ use crate::{
     secure::{
         Authenticated, Availability, CodeDisplay, ConfirmationReplay, HostDerivation, HostDerived, HostReopen, LanConfig, RoomCode, RoutingStart,
         SecureRendezvous, SeatId, Side, JOIN_FIELDS_MAX, PACKET_LEN, ROUTING_CACHE_MAX,
+        roster_limits::{MAX_ROOM_CAPACITY, MIN_ROOM_CAPACITY},
     },
     DatagramSocket, IngressQueue, Rendezvous,
 };
@@ -79,8 +81,16 @@ pub struct SecureHandoff {
     pub can_replay: u32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+pub struct SecureRoomFull {
+    pub dropped: u32,
+    pub counts: crate::secure::RoomFullCounts,
+    pub reserved_padding: [u8; 3],
+}
+
 struct Handle {
-    retired_marks: crate::secure::Marks,
+    retired_observer: crate::secure::Observer,
     room: Option<Box<SecureRendezvous>>,
     replay: Option<ConfirmationReplay>,
     entropy: RandomFill,
@@ -268,7 +278,7 @@ pub unsafe extern "C" fn eden_room_v3_open(
             room.require_grant();
         }
         let handle = Box::new(Handle {
-            retired_marks: crate::secure::Marks::default(),
+            retired_observer: crate::secure::Observer::default(),
             room: Some(room),
             replay: None,
             entropy,
@@ -357,7 +367,8 @@ fn multi_host_transport(
     let common = &config.common;
     if config.version != 1 || config.size as usize != std::mem::size_of::<MultiHostConfig>()
         || common.version != VERSION || common.size as usize != std::mem::size_of::<SecureConfig>()
-        || common.host != 1 || common.use_lan > 1 || !(2..=8).contains(&config.capacity)
+        || common.host != 1 || common.use_lan > 1
+        || !(u32::from(MIN_ROOM_CAPACITY)..=u32::from(MAX_ROOM_CAPACITY)).contains(&config.capacity)
     {
         return Err(INVALID);
     }
@@ -383,7 +394,7 @@ fn multi_host_handle(
     config: &MultiHostConfig,
 ) -> *mut c_void {
     Box::into_raw(Box::new(Handle {
-        retired_marks: crate::secure::Marks::default(),
+        retired_observer: crate::secure::Observer::default(),
         room: Some(room),
         replay: None,
         entropy,
@@ -547,7 +558,7 @@ pub unsafe extern "C" fn eden_room_m1_take_guest(
         let Some(grant) = handoff.authenticated.grant() else { return NO_RESULT; };
         let info = MultiGuest { binding: room.bound().into(), peer: handoff.authenticated.peer.into(),
             capacity: grant.capacity.into() };
-        handle.retired_marks = std::mem::take(&mut room.marks);
+        handle.retired_observer = std::mem::take(&mut room.observer);
         let Some(socket) = handle.room.take().and_then(|room| room.into_native_socket()) else {
             return IO_ERROR;
         };
@@ -789,10 +800,41 @@ pub unsafe extern "C" fn eden_room_v3_next_mark(
     call(handle, |handle| {
         let mark = match handle.room.as_mut() {
             Some(room) => room.next_mark(),
-            None => handle.retired_marks.pop(),
+            None => handle.retired_observer.pop(),
         };
         let Some(mark) = mark else { return NO_RESULT; };
         unsafe { out.write(mark) };
+        OK
+    })
+}
+
+/// # Safety
+/// A non-null output must point to writable storage. The handle must be null or
+/// live and accessed exclusively by its owning worker.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_v3_next_room_full(
+    handle: *mut c_void,
+    out: *mut SecureRoomFull,
+) -> u32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write(SecureRoomFull::default()) };
+    call(handle, |handle| {
+        let observation = match handle.room.as_mut() {
+            Some(room) => room.next_room_full(),
+            None => handle.retired_observer.pop_room_full(),
+        };
+        let record = match observation {
+            Some(crate::secure::RoomFullObservation::Counts(counts)) => {
+                SecureRoomFull { counts, ..Default::default() }
+            },
+            Some(crate::secure::RoomFullObservation::Overflow(dropped)) => {
+                SecureRoomFull { dropped, ..Default::default() }
+            },
+            None => return NO_RESULT,
+        };
+        unsafe { out.write(record) };
         OK
     })
 }
@@ -816,7 +858,7 @@ pub unsafe extern "C" fn eden_room_v3_take_socket(
         let binding = room.bound().into();
         let peer = handoff.authenticated.peer.into();
         handle.replay = handoff.final_reply;
-        handle.retired_marks = std::mem::take(&mut room.marks);
+        handle.retired_observer = std::mem::take(&mut room.observer);
         let socket = handle.room.take()
             .expect("live room just supplied its handoff")
             .into_native_socket()

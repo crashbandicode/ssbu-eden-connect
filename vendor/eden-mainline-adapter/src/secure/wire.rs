@@ -1,3 +1,5 @@
+use super::roster_limits::{MAX_ROOM_CAPACITY, MIN_ROOM_CAPACITY};
+
 /// All v3 datagrams have the same bounded size, including the stateless cookie reply.
 pub const PACKET_LEN: usize = mainline::EDEN_V3_PACKET_LEN;
 pub type Packet = [u8; PACKET_LEN];
@@ -18,7 +20,8 @@ pub(super) const CAPABILITIES: u32 = 1 << 8;
 
 pub(super) fn capacity(offer: u32) -> Option<u8> {
     let count = ((offer >> 16) & 15) as u8;
-    (offer & 0xfff0_ff00 == CAPABILITIES && (2..=8).contains(&count)).then_some(count)
+    (offer & 0xfff0_ff00 == CAPABILITIES
+        && (MIN_ROOM_CAPACITY..=MAX_ROOM_CAPACITY).contains(&count)).then_some(count)
 }
 const BODY: usize = 71;
 pub(super) const CURRENT: u8 = 0;

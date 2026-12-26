@@ -15,8 +15,10 @@ use super::member_control::{MemberControl, MemberSide};
 use super::pair_session::PairSession;
 use super::pairs::PairIdentity;
 use super::planned_handover::{PlannedHandover, Preparation, PrivateApproval, Retirement};
+use super::roster_limits::{MAX_ROOM_CAPACITY, MAX_ROOM_MEMBERS, MAX_ROOM_PEERS, MIN_ROOM_CAPACITY};
 
-pub const SNAPSHOT_BYTES: usize = 252;
+const MEMBER_ROUTES_END: usize = 80 + MAX_ROOM_MEMBERS * 20;
+pub const SNAPSHOT_BYTES: usize = MEMBER_ROUTES_END + 12;
 
 // Both endpoints verify the exact signed retirement and the elected lease
 // before using this binding. Preserve the lease-only path for legacy restores.
@@ -50,7 +52,7 @@ pub struct MigrationState {
     roster_generation: u64,
     capacity: u8,
     invite: Option<MigrationInvite>,
-    members: [Option<MemberRoute>; 8],
+    members: [Option<MemberRoute>; MAX_ROOM_MEMBERS],
 }
 
 /// Created by the adapter from one proved pair on its current socket.
@@ -164,7 +166,7 @@ pub struct Successor {
     pub(super) capacity: u8,
     pub(super) transfer_policy: TransferPolicy,
     pub(super) roster_generation: u64,
-    pub(super) members: [Option<RestoredMember>; 7],
+    pub(super) members: [Option<RestoredMember>; MAX_ROOM_PEERS],
     pub(super) lease: Lease,
     pub(super) planned: Option<[u8; 32]>,
     pub(super) private_deadline: Option<u64>,
@@ -180,7 +182,7 @@ pub struct RestoredSeat {
 
 pub struct RestoredHost {
     pub driver: Box<super::SecureRendezvous>,
-    pub seats: [Option<RestoredSeat>; 7],
+    pub seats: [Option<RestoredSeat>; MAX_ROOM_PEERS],
 }
 
 pub struct MigrationInvite {
@@ -195,7 +197,7 @@ impl MigrationState {
         scope: ([u8; 16], u64, u64),
         capacity: u8,
         invite: Option<MigrationInvite>,
-        members: [Option<MemberRoute>; 8],
+        members: [Option<MemberRoute>; MAX_ROOM_MEMBERS],
     ) -> Option<Self> {
         let (room, term, roster_generation) = scope;
         let count = members
@@ -205,7 +207,7 @@ impl MigrationState {
         if room == [0; 16]
             || term == 0
             || roster_generation == 0
-            || !(2..=8).contains(&capacity)
+            || !(MIN_ROOM_CAPACITY..=MAX_ROOM_CAPACITY).contains(&capacity)
             || count == 0
             || count > usize::from(capacity)
             || members[count..].iter().any(Option::is_some)
@@ -311,7 +313,7 @@ impl MigrationState {
         (self.room, self.term, self.roster_generation)
     }
 
-    pub fn members(&self) -> &[Option<MemberRoute>; 8] {
+    pub fn members(&self) -> &[Option<MemberRoute>; MAX_ROOM_MEMBERS] {
         &self.members
     }
 
@@ -378,7 +380,7 @@ impl MigrationState {
                 out[72..80].copy_from_slice(&until.to_be_bytes());
             }
         }
-        for (slot, member) in out[80..240]
+        for (slot, member) in out[80..MEMBER_ROUTES_END]
             .as_chunks_mut::<20>()
             .0
             .iter_mut()
@@ -393,7 +395,9 @@ impl MigrationState {
     }
 
     pub(crate) fn decode(bytes: &[u8; SNAPSHOT_BYTES]) -> Option<Self> {
-        if &bytes[..5] != b"EDMS\x01" || bytes[6] > 1 || bytes[7] > 3 || bytes[240..] != [0; 12] {
+        if &bytes[..5] != b"EDMS\x01" || bytes[6] > 1 || bytes[7] > 3
+            || bytes[MEMBER_ROUTES_END..] != [0; 12]
+        {
             return None;
         }
         let word = |start| {
@@ -420,8 +424,8 @@ impl MigrationState {
                 previous,
             })
         };
-        let mut members = [None; 8];
-        for (slot, member) in bytes[80..240].as_chunks::<20>().0.iter().zip(&mut members) {
+        let mut members = [None; MAX_ROOM_MEMBERS];
+        for (slot, member) in bytes[80..MEMBER_ROUTES_END].as_chunks::<20>().0.iter().zip(&mut members) {
             if *slot != [0; 20] {
                 *member = Some(MemberRoute {
                     member: slot[..16].try_into().ok()?,
@@ -567,7 +571,7 @@ impl MigrationState {
         use super::shadow_control::ShadowPhase;
 
         let transfer: &[u8; 32] = receipts.0.as_bytes()[32..64].try_into().ok()?;
-        if staged.len() > 7 || staged.iter().enumerate().any(|(index, control)| {
+        if staged.len() > MAX_ROOM_PEERS || staged.iter().enumerate().any(|(index, control)| {
             control.side != MemberSide::Coordinator || control.transfer != *transfer
                 || (self.planned_chair == Some(control.member))
                     != (control.route.former_chair.as_ref() == Some(transfer))
@@ -744,11 +748,11 @@ impl MigrationState {
         if term <= self.term
             || !lease.permits(voters, successor, term, now_monotonic_ms)
             || !self.eligible(voters, lease.predecessor)
-            || routes.len() > 7
+            || routes.len() > MAX_ROOM_PEERS
         {
             return None;
         }
-        let mut members: [Option<RestoredMember>; 7] = std::array::from_fn(|_| None);
+        let mut members: [Option<RestoredMember>; MAX_ROOM_PEERS] = std::array::from_fn(|_| None);
         let mut filled = 0;
         for voter in voters.members() {
             let member = *self
@@ -862,6 +866,32 @@ mod tests {
     }
 
     #[test]
+    fn full_rosters_keep_the_legacy_snapshot_offsets() {
+        for capacity in [4u8, 8] {
+            let mut routes = [None; 8];
+            let mut expected = [0u8; 252];
+            expected[..5].copy_from_slice(b"EDMS\x01");
+            expected[5] = capacity;
+            expected[8..24].fill(1);
+            expected[31] = 2;
+            expected[39] = 3;
+            for (index, route) in routes[..usize::from(capacity)].iter_mut().enumerate() {
+                let id = index as u8 + 1;
+                *route = Some(MemberRoute {
+                    member: [id; 16],
+                    virtual_ip: Ipv4Addr::new(192, 0, 2, id),
+                });
+                let start = 80 + 20 * index;
+                expected[start..start + 16].fill(id);
+                expected[start + 16..start + 20].copy_from_slice(&[192, 0, 2, id]);
+            }
+            let snapshot = MigrationState::new(([1; 16], 2, 3), capacity, None, routes).unwrap();
+            assert_eq!(&*snapshot.encode(), &expected);
+            assert_eq!(&*MigrationState::decode(&expected).unwrap().encode(), &expected);
+        }
+    }
+
+    #[test]
     fn snapshot_encodes_original_deadlines_and_rejects_bad_rosters() {
         let mut members = [None; 8];
         members[0] = Some(MemberRoute {
@@ -893,7 +923,16 @@ mod tests {
         assert_eq!(invite_state.previous.unwrap().1, 70);
         let paused = MigrationState::new(([1; 16], 2, 3), 4, None, members).unwrap();
         let mut paused_wire = paused.encode();
-        assert_eq!(paused_wire[40..80], [0; 40]);
+        let mut golden = [0; 252];
+        golden[..8].copy_from_slice(b"EDMS\x01\x04\0\0");
+        golden[8..24].fill(1);
+        golden[31] = 2;
+        golden[39] = 3;
+        golden[80..96].fill(2);
+        golden[96..100].copy_from_slice(&[10, 0, 0, 10]);
+        golden[100..116].fill(3);
+        golden[116..120].copy_from_slice(&[10, 0, 0, 11]);
+        assert_eq!(&*paused_wire, &golden);
         let parsed = MigrationState::decode(&paused_wire).unwrap();
         assert_eq!(parsed.scope(), ([1; 16], 2, 3));
         assert!(parsed.invite.is_none() && parsed.members == members);

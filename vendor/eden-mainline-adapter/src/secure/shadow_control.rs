@@ -6,6 +6,7 @@ use super::authority_control::{Message, PLANNED_INSTALLED};
 use super::member_control::{MemberControl, MemberSide};
 use super::migration::{MigrationState, VerifiedRoute};
 use super::planned_handover::{PlannedHandover, Preparation};
+use super::roster_limits::MAX_ROOM_MEMBERS;
 
 #[derive(Default)]
 pub(super) struct ShadowNonces {
@@ -122,7 +123,7 @@ impl ShadowControl {
 /// including the new coordinator, reported its replacement leg ready.
 pub struct InstalledSurvivors {
     transfer: [u8; 32],
-    names: [Option<MemberId>; 8],
+    names: [Option<MemberId>; MAX_ROOM_MEMBERS],
     seen: u8,
     all: u8,
 }
@@ -138,7 +139,7 @@ impl InstalledSurvivors {
     }
 
     pub(super) fn from_prepared(plan: &PlannedHandover<'_>, prepared: &Preparation) -> Self {
-        let mut names = [None; 8];
+        let mut names = [None; MAX_ROOM_MEMBERS];
         let mut all = 0;
         for (index, voter) in plan.survivors.voters().enumerate() {
             names[index] = Some(voter.member);

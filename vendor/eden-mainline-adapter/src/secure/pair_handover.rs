@@ -8,9 +8,10 @@ use super::migration::MigrationState;
 use super::pair_session::PairSession;
 use super::pairs::PairIdentity;
 use super::planned_handover::{PlannedHandover, Preparation, Retirement};
+use super::roster_limits::{MAX_ROOM_MEMBERS, MAX_ROOM_PEERS};
 
-const MAX_PAIRS: usize = 28;
-pub(crate) const MAX_SHADOW_PAIRS: usize = 7;
+const MAX_PAIRS: usize = MAX_ROOM_MEMBERS * MAX_ROOM_PEERS / 2;
+pub(crate) const MAX_SHADOW_PAIRS: usize = MAX_ROOM_PEERS;
 
 /// Identifies the same signed transfer on the retiring and successor controls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,7 +31,7 @@ struct Link {
 /// the owner or removing either member revokes the adopted links.
 pub struct RetainedPairs {
     transfer: Transfer,
-    survivors: [Option<MemberId>; 8],
+    survivors: [Option<MemberId>; MAX_ROOM_MEMBERS],
     links: Vec<Link>,
     boundary_life: Weak<()>,
     chair_stays: bool,
@@ -46,7 +47,7 @@ impl RetainedPairs {
             return None;
         }
         let (room, old_term, _) = snapshot.scope();
-        let mut survivors = [None; 8];
+        let mut survivors = [None; MAX_ROOM_MEMBERS];
         for (slot, voter) in survivors.iter_mut().zip(plan.survivors.voters()) {
             *slot = Some(voter.member);
         }
