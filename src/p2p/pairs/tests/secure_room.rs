@@ -297,8 +297,8 @@ fn standby_proved(room: &mut Room, at: usize) -> bool {
 }
 
 /// Part B: the relay's row goes Off between the grant and its arrival. While a hand-over is
-/// under way a member's consent intent waits (consent on the successor's control is step
-/// S8c), so no new snapshot reaches anyone: B and D still hold the current authenticated
+/// under way a member's consent intent waits (it is said again on the successor's control
+/// only once this member followed it, step S8c), so no new snapshot reaches anyone: B and D still hold the current authenticated
 /// snapshot, which allows C, and the core opens their standby against it (`Installed::decode`
 /// matches the scope to the member's own snapshot). C, its forwarder Off, installs nothing,
 /// so the standby path never proves and carries nothing.
@@ -524,6 +524,42 @@ fn a_cancelled_hand_over_over_the_standby_path_leaves_the_active_route_carrying(
     room.pass();
     pump(&mut room);
     assert!(through_c(&mut room, b"after the cancel"), "the active grant carries, nothing via the host");
+}
+
+/// The open design gap (session 74 item 2), kept safe and not closed by S8c: D reaches the
+/// candidate B only through C, so D has no standby host, and its pair with C (two members that
+/// follow, drained through the candidate's standby hub) has no carrier. D's relayed leg to B
+/// completes, its stage never confirms, so it never reports Installed. At the attempt's end
+/// (each member's own expiry here; the creator's deadline cancel is not driven by this
+/// fixture) every stage cancels, the standby goes and the active grant carries on: the room
+/// is kept, nobody follows and nothing is promoted.
+#[test]
+fn a_follower_reaching_the_candidate_only_through_the_relay_never_confirms_and_the_room_is_kept() {
+    let (mut room, attempt) = prepared_room();
+    let current = [B, C, D].map(|at| current_nonce(&room, at));
+    proved_standby(&mut room, &attempt);
+    for _ in 0..16 {
+        interval(&mut room);
+        if ready_and_drained(&room, B, D) && ready_and_drained(&room, D, B) { break; }
+    }
+    assert!(ready_and_drained(&room, B, D) && ready_and_drained(&room, D, B), "the relayed leg completed");
+    for _ in 0..8 { interval(&mut room); }
+    let c = room.members[C].id;
+    let stage = stage_of(&room, D).expect("D's stage");
+    assert_eq!(stage.peers().count(), 0, "no standby host for D");
+    assert!(!stage.confirmed(), "D never confirms");
+    assert!(!room.members[D].pairs.links.iter().any(|link| link.member == c && link.session.handover_drained()), "D–C has no carrier");
+    for at in [B, C, D] {
+        let pairs = &mut room.members[at].pairs;
+        let expiry = pairs.succession.as_ref().unwrap().since + HAND_OVER_MS + 1;
+        assert!(pairs.lapsed(expiry).is_none());
+        assert!(pairs.succession.is_none());
+    }
+    assert!([B, C, D].iter().all(|&at| standby_nonce(&room, at).is_none()), "the standby forgotten");
+    assert_eq!([B, C, D].map(|at| current_nonce(&room, at)), current);
+    room.pass();
+    pump(&mut room);
+    assert!(through_c(&mut room, b"the room kept"), "the active grant carries, nothing via the host");
 }
 
 /// Part 3: a standby path that never proved (its relay's row went Off during the hand-over,

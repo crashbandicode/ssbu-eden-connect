@@ -63,8 +63,10 @@ pub(crate) struct ParticipantCarrier {
     pub(crate) rejected: u32,
     /// The successor roster generation the core promoted this route's standby grant into
     /// (a verified hand-over): such a route belongs to that roster, not the old pool. None for
-    /// a grant of the roster it was issued in. Step S8c sets it where it calls the core's
-    /// `EndpointPath::promote` (with the plan's survivor generation); until then always None.
+    /// a grant of the roster it was issued in. Set only where the core's `EndpointPath::promote`
+    /// is called (with the plan's survivor generation). Not called yet: in a room of four a
+    /// standby always names the candidate, whose relayed follower has no carrier for its other
+    /// drain (the open Via-follower gap), so no hand-over with one retires. Always None.
     promoted: Option<u64>,
 }
 

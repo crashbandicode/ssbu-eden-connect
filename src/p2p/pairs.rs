@@ -1306,8 +1306,12 @@ impl Hub {
             self.announced = generation;
             // Participant relay (step S3): one consent pool per roster generation, nobody
             // consenting until a member's intent says so. A room handed over to this host
-            // keeps none here: consent carried through a hand-over is step S8c.
-            if self.taken.is_none() {
+            // by a planned transfer the adapter activated takes its consent the same way from
+            // its first roster on (step S8c): each member that followed says its own row again
+            // on this host's control, so a row that went Off during the hand-over is not in
+            // it. Nothing is carried over from the creator's pool; a room only restored (not
+            // activated) keeps none.
+            if self.taken.is_none() || self.activated {
                 let grant = self.seats[0].control.grant();
                 let mut pool = consent::Coordinator::new(roster, grant.room, grant.coordinator_generation, grant.capacity);
                 let party = self.participant.get_or_insert_with(Participant::new);
@@ -2243,6 +2247,16 @@ struct Succession {
     private: Option<Box<(AuthorityRoster, AuthorityRoster)>>,
 }
 
+impl Succession {
+    /// Step S8c: after the creator's verified Retire this guest followed the member that took
+    /// the room, over the control that member's certificate gave it, and its note that it
+    /// follows has gone to it. Not for the member that took the room, one that could do
+    /// neither, or a kept room.
+    fn followed(&self) -> bool {
+        self.retired && self.settled && !self.owed && !self.kept && self.lost.is_none() && self.lease.is_none() && self.attached.is_none()
+    }
+}
+
 /// What a guest becomes when its room's creator has handed the room over.
 #[allow(dead_code)]
 pub(crate) enum Role {
@@ -2339,6 +2353,11 @@ impl Pairs {
 
     /// This guest stayed in its original room after verified retirement.
     pub(crate) fn kept(&self) -> bool { self.succession.as_deref().is_some_and(|s| s.kept) }
+
+    /// A hand-over holds this guest's relay consent and reachability answers (step S8c):
+    /// from the attempt's start until it followed the member that took the room and its
+    /// note went to it. A kept room (a local failure after the Retire) stays held.
+    fn handing_over(&self) -> bool { self.succession.as_deref().is_some_and(|s| !s.followed()) }
 
     /// When the creator told this guest that it hands the room over.
     pub(crate) fn began(&self) -> Option<u64> { self.succession.as_ref().map(|succession| succession.since) }
@@ -2451,7 +2470,7 @@ impl Pairs {
                     // report from its own pairs' direct evidence, in order behind anything
                     // older for the host. Nothing while a hand-over runs.
                     let voting = self.joint.as_deref().is_some_and(|joint| now.saturating_sub(joint.since) <= HAND_OVER_MS);
-                    if self.succession.is_none() && !voting {
+                    if !self.handing_over() && !voting {
                         if let (Some(roster), Some(party)) = (self.roster, self.participant.as_deref_mut()) {
                             let mut evidence = self.links.iter().filter_map(|link| link.session.direct_evidence());
                             if let Some(n) = allocate::answer(&mut self.control, &roster, message, &mut evidence, now, &mut self.frame[..]) {
@@ -3437,12 +3456,14 @@ impl Pairs {
         // EDAE 8 starts the joint vote before a Succession exists. Its vote can
         // already have left the outbox while the certificate is still outstanding.
         let voting = self.joint.as_deref().is_some_and(|joint| now.saturating_sub(joint.since) <= HAND_OVER_MS);
-        let Self { participant, control, frame, roster, leaving, succession, outbox, relay_on, links, .. } = self;
+        let handing_over = self.handing_over();
+        let Self { participant, control, frame, roster, leaving, outbox, relay_on, links, .. } = self;
         let Some(party) = participant.as_deref_mut() else { return };
         // Nothing about consent while this guest leaves or its creator hands the room over
-        // (from the attempt's start, through a follow or a return to the new host: consent
-        // on a successor's control is step S8c). An older sealed frame goes first.
-        let fence = consent::Fence { held: *leaving || voting || succession.is_some(), queued: !outbox.is_empty() };
+        // (from the attempt's start, through a follow, until this guest's note reached the new
+        // host: step S8c moves consent onto that host's control there, never before; a kept
+        // room's retired creator is never told again). An older sealed frame goes first.
+        let fence = consent::Fence { held: *leaving || voting || handing_over, queued: !outbox.is_empty() };
         party.member.turn(control, roster.map(|roster| roster.generation()), *relay_on, fence, &mut frame[..], send);
         // The route report the core says is due (step S6): only the core's frozen leg RTT of
         // each pair, nothing measured here. Nothing in an all-Off room.
@@ -6780,6 +6801,11 @@ mod tests {
             let join = |room: Ipv4Addr| [&4u32.to_be_bytes()[..], b"Nick", &room.octets()[..], &1u32.to_be_bytes()[..]].concat();
             assert_eq!(hub.keeps(seat), Some((id, member.room)));
             assert_eq!(hub.rejoins(seat, &join(member.room)), Some(false));
+            // Step S8c: an On row says nothing on the new control before the note went.
+            member.pairs.relay_consent(true);
+            let mut said = Vec::new();
+            member.pairs.participate(now, &mut |path, frame| { said.push(wire_of(path, frame)); true });
+            assert!(!said.iter().any(intent) && member.pairs.handing_over(), "no consent before the note");
             let note = member.pairs.returned().unwrap();
             assert!(member.pairs.returned().is_none());
             assert!(!hub.returning(seat + 1, &note));
@@ -6797,6 +6823,33 @@ mod tests {
         // must still get polled, even on its last (ACK or timeout) pass.
         assert!(hub.hold_socket(true));
         assert!(!hub.hold_socket(false));
+        // Step S8c: consent moves onto the successor's control. The activated room keeps a
+        // consent pool from its first roster, nobody consenting; nothing of the creator's
+        // pool is carried. Each member that followed and sent its note says its own row once
+        // on the new control: the On row its intent, a row that went Off during the hand-over
+        // nothing, so it is not in the successor's consent.
+        hub.announce(&crate::reliable::Budget::default(), generation, own, &mut |_| true, &mut |_, _| true);
+        let pool = |hub: &Hub| hub.participant.as_deref().and_then(|party| party.coordinator.as_deref()).map(|c| c.pool().consent());
+        let roster = room.members[0].pairs.roster.unwrap();
+        let ids = [room.members[0].id, room.members[1].id];
+        assert!(pool(&hub).is_some_and(|consent| ids.iter().all(|id| !consent.allows(&roster, *id))), "the successor's own pool, nobody consenting");
+        room.members[1].pairs.relay_consent(false);
+        let mut intents = Vec::new();
+        for member in &mut room.members {
+            assert!(!member.pairs.handing_over(), "followed and its note sent");
+            let mut said = Vec::new();
+            member.pairs.participate(now, &mut |path, frame| { said.push(wire_of(path, frame)); true });
+            intents.push(said.into_iter().filter(intent).collect::<Vec<_>>());
+        }
+        assert_eq!(intents.iter().map(Vec::len).collect::<Vec<_>>(), [1, 0], "the On row once, the Off row nothing");
+        let Wire::Host(frame) = &intents[0][0] else { unreachable!() };
+        assert!(hub.heard(&ids[0], frame));
+        let consent = pool(&hub).unwrap();
+        assert!(consent.allows(&roster, ids[0]) && !consent.allows(&roster, ids[1]));
+        // Said once in this generation.
+        let mut again = Vec::new();
+        room.members[0].pairs.participate(now, &mut |path, frame| { again.push(wire_of(path, frame)); true });
+        assert!(!again.iter().any(intent));
     }
 
     #[test]
@@ -8168,8 +8221,11 @@ mod tests {
         let route = Route::read(&room.packet(first, 1 - first, b"waiting")).unwrap().0;
         let pairs = &mut room.members[first].pairs;
         assert!(matches!(pairs.succession(room.now, 1_000_000), Some(Role::Host { .. })));
+        assert!(pairs.handing_over(), "the member that took the room says no consent as a guest");
         // The Switch caller fails in Attempt::taken, before it owns the server.
         assert!(pairs.keep_room() && pairs.kept());
+        // Step S8c: a kept room's retired creator is never told consent again.
+        assert!(pairs.handing_over());
         assert!(pairs.succession.as_ref().unwrap().invitations.is_empty());
         assert!(!pairs.report(&mut |_, _| panic!("false completion")));
         assert!(!pairs.holds(route));
