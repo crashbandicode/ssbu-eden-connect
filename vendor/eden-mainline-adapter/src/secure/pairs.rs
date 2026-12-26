@@ -222,6 +222,10 @@ impl<L: Copy + Eq> RouteProof<L> {
         })
     }
 
+    pub(super) fn identity(&self) -> PairIdentity {
+        self.key.identity
+    }
+
     /// Both members may open NAT mappings by sending this bounded first flight.
     pub fn probe(&mut self, now: u64) -> Option<[u8; PROBE_LEN]> {
         if now >= self.deadline || self.route.is_some() || self.probes_left == 0 {

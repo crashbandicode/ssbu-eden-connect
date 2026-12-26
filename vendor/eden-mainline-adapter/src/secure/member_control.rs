@@ -1641,6 +1641,9 @@ mod tests {
         assert!(relay.install(&mut c_control, c_consent, &wire[..len]).is_none());
         relay.set_consent(true);
         assert!(relay.install(&mut c_control, c_consent, &wire[..len]).is_some());
+        let current_nonce = a_path.grant_nonce();
+        assert!(current_nonce != [0; 16] && b_path.grant_nonce() == current_nonce);
+        assert!(relay.grant_nonce(false) == Some(current_nonce) && relay.grant_nonce(true).is_none());
 
         let mut outbound = [0; MAX_FRAME];
         let mut forwarded = [0; MAX_FRAME];
@@ -1776,6 +1779,9 @@ mod tests {
         relay.set_consent(true);
         relay.clear();
         assert!(relay.install_standby(&mut c_control, c_consent, &wire[..len], &standby).is_some());
+        let standby_nonce = a_standby.grant_nonce();
+        assert!(standby_nonce != current_nonce && b_standby.grant_nonce() == standby_nonce);
+        assert!(relay.grant_nonce(false).is_none() && relay.grant_nonce(true) == Some(standby_nonce));
         let (_, mut size) = a_standby.prove((&roster, a_consent), a_c.relay_leg().unwrap(), 21, &mut outbound).unwrap();
         for step in 0..4 {
             let (source, target) = if step % 2 == 0 { (a, b) } else { (b, a) };
@@ -1894,6 +1900,8 @@ mod tests {
         assert!(a_pair.install_handover(&mut a_owner) && b_pair.install_handover(&mut b_owner));
         assert!(a_standby.promote(&a_promotion, 112) && b_standby.promote(&b_promotion, 112));
         assert!(relay.promote(&c_promotion, 112));
+        assert!(relay.grant_nonce(false) == Some(standby_nonce) && relay.grant_nonce(true).is_none());
+        assert!(a_standby.grant_nonce() == standby_nonce && b_standby.grant_nonce() == standby_nonce);
         members[..4].copy_from_slice(&[a_id, b_id, c_id, [0; 16]]);
         let new_roster = Roster::new(5, a_id, members).unwrap();
         let next_consent = a_promotion.carry_consent((&roster, a_consent), &new_roster, 112).unwrap();

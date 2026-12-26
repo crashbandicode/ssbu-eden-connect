@@ -306,6 +306,17 @@ pub unsafe extern "C" fn eden_room_m3b_relay_path_stop(path: *mut EndpointPath) 
     if !path.is_null() { drop(unsafe { Box::from_raw(path) }); }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_path_nonce(
+    path: *const EndpointPath, out: *mut [u8; 16],
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    let path = unsafe { path.as_ref() };
+    let nonce = path.map_or([0; 16], EndpointPath::grant_nonce);
+    unsafe { out.write(nonce) };
+    if path.is_some() { OK } else { INVALID }
+}
+
 #[repr(C)]
 pub struct RelayState {
     roster: *const RosterInfo,
@@ -438,6 +449,20 @@ pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_new(member: *const [u8; 1
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_stop(relay: *mut RelayForwarder) {
     if !relay.is_null() { drop(unsafe { Box::from_raw(relay) }); }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eden_room_m3b_relay_forwarder_nonce(
+    relay: *const RelayForwarder, standby: u32, out: *mut [u8; 16],
+) -> u32 {
+    if out.is_null() { return INVALID; }
+    let Some(relay) = (unsafe { relay.as_ref() }).filter(|_| standby <= 1) else {
+        unsafe { out.write([0; 16]) };
+        return INVALID;
+    };
+    let nonce = relay.grant_nonce(standby != 0);
+    unsafe { out.write(nonce.unwrap_or([0; 16])) };
+    result(nonce.is_some())
 }
 
 #[unsafe(no_mangle)]

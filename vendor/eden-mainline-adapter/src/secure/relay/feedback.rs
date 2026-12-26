@@ -611,6 +611,206 @@ mod tests {
     }
 
     #[test]
+    fn current_relay_grant_keeps_only_the_live_pair_incarnation_across_rosters() {
+        use crate::secure::{
+            member_control::{RELAY_GRANT_BYTES, RosterAddresses},
+            pair_session::{PairPacket, PairSession}, pairs::Transport,
+            relay::{FrameClass, MAX_FRAME, MAX_INNER},
+        };
+        use std::net::{Ipv4Addr, SocketAddrV4};
+
+        let (mut original, mut peers, active) = fixture(6);
+        let [a, b, c, d] = peers.as_mut_slice() else { panic!("wrong fixture capacity") };
+        let live = Arc::new(());
+        let original_generation = original.roster.generation();
+        let make = |members: [MemberId; 2], incarnation: u8, generation| {
+            let identity = PairIdentity {
+                room: ROOM, pair: [incarnation; 16], coordinator_generation: 1,
+                roster_generation: generation, members,
+            };
+            [0, 1].map(|side| PairSession::new(
+                identity, members[side], &[incarnation; 32], [side as u8 + 1; 16],
+                1_000, 1_000, Arc::downgrade(&live),
+            ).unwrap())
+        };
+        let [a_addr, b_addr, c_addr] = [1, 2, 3].map(|n|
+            SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, n), 20_000));
+        let prove_direct = |a: &mut PairSession, b: &mut PairSession, a_addr, b_addr| {
+            let probe = a.probe(1).unwrap();
+            let answer = b.receive_probe(a_addr, &probe, 2).unwrap().reply.unwrap();
+            let confirm = a.receive_probe(b_addr, &answer, 3).unwrap().reply.unwrap();
+            let done = b.receive_probe(a_addr, &confirm, 4).unwrap().reply.unwrap();
+            a.receive_probe(b_addr, &done, 5).unwrap();
+            let cutover = |a: &mut PairSession, b: &mut PairSession| {
+                let mut wire = [0; 128];
+                let mut plain = [0; 64];
+                let n = a.offer_direct(&mut wire).unwrap();
+                let Some(PairPacket::AcceptedOffer(offer)) =
+                    b.open(Transport::Hub, &wire[..n], &mut plain) else { panic!("cutover offer") };
+                let n = b.acknowledge_direct(offer, &mut wire).unwrap();
+                assert_eq!(a.open(Transport::Hub, &wire[..n], &mut plain), Some(PairPacket::DirectActive));
+            };
+            cutover(a, b);
+            cutover(b, a);
+        };
+        let [mut a_pair, mut b_pair] = make(ENDPOINTS, 7, original_generation);
+        let [mut a_c, mut c_a] = make([A, C], 8, original_generation);
+        let [mut b_c, mut c_b] = make([B, C], 9, original_generation);
+        prove_direct(&mut a_pair, &mut b_pair, a_addr, b_addr);
+        prove_direct(&mut a_c, &mut c_a, a_addr, c_addr);
+        prove_direct(&mut b_c, &mut c_b, b_addr, c_addr);
+        let old_identity = a_pair.identity();
+        let mut wire = [0; RELAY_GRANT_BYTES];
+        let mut game = [0; 128];
+        let mut plain = [0; 128];
+        let (transport, in_flight) = a_pair.seal_data(b"before roster", &mut game).unwrap();
+        assert_eq!(transport, Transport::Direct(b_addr));
+
+        permit(&mut original, c, true);
+        let old_slot = original.allocate(ENDPOINTS, &routes(), &mut entropy).unwrap();
+        let original_consent = consent(&original, a);
+        let mut old_grant = [0; RELAY_GRANT_BYTES];
+        original.seal_grant(old_slot, &mut a.hub, &mut old_grant).unwrap();
+        let mut old_path = a_pair.open_relay_grant(&mut a.guest, original_consent, &old_grant, 6, &mut entropy).unwrap();
+
+        const JOINED: MemberId = [6; 16];
+        const REPLACEMENT: MemberId = [7; 16];
+        active.lock().unwrap().add(seat(JOINED), JOINED, 5);
+        let roster = Roster::new(5, CHAIR, [CHAIR, A, B, C, D, JOINED, [0; 16], [0; 16]]).unwrap();
+        for control in [&mut *a, &mut *b, &mut *c, &mut *d] {
+            synchronize(&mut control.hub, &mut control.guest, roster);
+        }
+        assert!(a_pair.identity() == old_identity);
+        assert_eq!(b_pair.open(Transport::Direct(a_addr), &game[..in_flight], &mut plain),
+            Some(PairPacket::Data(b"before roster".len())));
+        let (transport, n) = a_pair.seal_data(b"after roster", &mut game).unwrap();
+        assert_eq!(transport, Transport::Direct(b_addr));
+        assert_eq!(b_pair.open(Transport::Direct(a_addr), &game[..n], &mut plain),
+            Some(PairPacket::Data(b"after roster".len())));
+
+        let mut pool = AllocationPool::new(roster, ROOM, 1, 6).unwrap();
+        permit(&mut pool, c, true);
+        let a_consent = consent(&pool, a);
+        let b_consent = consent(&pool, b);
+        let c_consent = consent(&pool, c);
+        let mut outbound = [0; MAX_FRAME];
+        assert!(old_path.prove((&roster, a_consent), a_c.relay_leg().unwrap(), 7, &mut outbound).is_none());
+        assert!(a_pair.open_relay_grant(&mut a.guest, a_consent, &old_grant, 7, &mut entropy).is_none());
+        assert!(original.seal_grant(old_slot, &mut a.hub, &mut wire).is_none());
+
+        let n = a_pair.fallback(&mut game).unwrap();
+        assert_eq!(b_pair.open(Transport::Hub, &game[..n], &mut plain), Some(PairPacket::Fallback));
+        let slot = pool.allocate(ENDPOINTS, &routes(), &mut entropy).unwrap();
+        pool.seal_grant(slot, &mut a.hub, &mut wire).unwrap();
+        let mut a_path = a_pair.open_relay_grant(&mut a.guest, a_consent, &wire, 8, &mut entropy).unwrap();
+        assert!(a_pair.open_relay_grant(&mut a.guest, a_consent, &wire, 8, &mut entropy).is_none());
+        pool.seal_grant(slot, &mut b.hub, &mut wire).unwrap();
+        for wrong in [
+            PairIdentity { room: [42; 16], ..old_identity },
+            PairIdentity { coordinator_generation: 2, ..old_identity },
+            PairIdentity { roster_generation: 6, ..old_identity },
+            PairIdentity { members: [B, C], ..old_identity },
+        ] {
+            let mut wrong = PairSession::new(wrong, B, &[7; 32], [10; 16], 1_000, 1_000, Arc::downgrade(&live)).unwrap();
+            assert!(wrong.open_relay_grant(&mut b.guest, b_consent, &wire, 8, &mut entropy).is_none());
+        }
+        let mut b_path = b_pair.open_relay_grant(&mut b.guest, b_consent, &wire, 8, &mut entropy).unwrap();
+        pool.seal_grant(slot, &mut c.hub, &mut wire).unwrap();
+        let mut relay = RelayForwarder::new(C);
+        relay.set_consent(true);
+        relay.install(&mut c.guest, c_consent, &wire).unwrap();
+
+        let mut forwarded = [0; MAX_FRAME];
+        let mut scratch = [0; MAX_FRAME];
+        let (_, mut len) = a_path.prove((&roster, a_consent), a_c.relay_leg().unwrap(), 9, &mut outbound).unwrap();
+        for step in 0..4 {
+            let (source, target, path, leg, snapshot) = if step % 2 == 0 {
+                (a_addr, b_addr, &mut b_path, &mut b_c, b_consent)
+            } else {
+                (b_addr, a_addr, &mut a_path, &mut a_c, a_consent)
+            };
+            let legs = [c_a.relay_leg().unwrap(), c_b.relay_leg().unwrap()];
+            assert!(relay.receive((&roster, c_consent), legs, source, &outbound[..len], false));
+            let n = relay.dispatch((&roster, c_consent), legs, 10 + step, &mut scratch, false, |to, frame| {
+                assert_eq!(to, target);
+                forwarded[..frame.len()].copy_from_slice(frame);
+                true
+            }).unwrap();
+            let reply = path.open_proof((&roster, snapshot), leg.relay_leg().unwrap(),
+                (c_addr, &forwarded[..n]), 10 + step, &mut outbound).unwrap();
+            if step == 3 { assert!(reply.is_none()); } else { len = reply.unwrap(); }
+        }
+        assert!(a_path.proved() && b_path.proved());
+        pool.seal_grant(slot, &mut b.hub, &mut wire).unwrap();
+        let [_, mut other_pair] = make(ENDPOINTS, 11, original_generation);
+        other_pair.open_relay_grant(&mut b.guest, b_consent, &wire, 14, &mut entropy).unwrap();
+        assert!(other_pair.relay_grant_matches(b_path.stamp()));
+        assert!(!b_path.can_carry(&other_pair, &roster, b_consent, b_c.relay_leg().unwrap()));
+
+        b_pair.stage_relay_data(b"surviving pair").unwrap();
+        let (_, sealed) = b_pair.next_relay().unwrap();
+        let (_, len) = b_path.wrap_frame(&b_pair, (&roster, b_consent), b_c.relay_leg().unwrap(),
+            FrameClass::Data, sealed, &mut outbound).unwrap();
+        let legs = [c_a.relay_leg().unwrap(), c_b.relay_leg().unwrap()];
+        assert!(relay.receive((&roster, c_consent), legs, b_addr, &outbound[..len], false));
+        let n = relay.dispatch((&roster, c_consent), legs, 15, &mut scratch, false, |to, frame| {
+            assert_eq!(to, a_addr);
+            forwarded[..frame.len()].copy_from_slice(frame);
+            true
+        }).unwrap();
+        let mut inner = [0; MAX_INNER];
+        let (class, len) = a_path.open_frame(&a_pair, (&roster, a_consent), a_c.relay_leg().unwrap(),
+            c_addr, &forwarded[..n], &mut inner).unwrap();
+        assert_eq!(class, FrameClass::Data);
+        assert_eq!(a_pair.open(Transport::Hub, &inner[..len], &mut plain), Some(PairPacket::Data(b"surviving pair".len())));
+        assert!(plain[..b"surviving pair".len()] == *b"surviving pair");
+
+        permit(&mut pool, c, false);
+        let revoked = consent(&pool, a);
+        assert!(!a_path.can_carry(&a_pair, &roster, revoked, a_c.relay_leg().unwrap()));
+
+        let addresses = |control: &mut Controls, roster: Roster| {
+            let mut addresses = [Ipv4Addr::UNSPECIFIED; 8];
+            for (address, id) in addresses.iter_mut().zip(roster.members()) {
+                let slot = if *id == REPLACEMENT { B[0] } else { id[0] };
+                *address = Ipv4Addr::new(10, 0, 0, slot);
+            }
+            let mut wire = [0; 256];
+            let n = control.hub.seal_addresses(RosterAddresses { generation: roster.generation(), addresses }, &mut wire).unwrap();
+            control.guest.open_addresses(&wire[..n]).unwrap().addresses
+        };
+        let old_addresses = addresses(a, roster);
+        active.lock().unwrap().remove(seat(B), 6);
+        let departed = Roster::new(6, CHAIR, [CHAIR, A, C, D, JOINED, [0; 16], [0; 16], [0; 16]]).unwrap();
+        synchronize(&mut a.hub, &mut a.guest, departed);
+        synchronize(&mut c.hub, &mut c.guest, departed);
+        let mut without_b = AllocationPool::new(departed, ROOM, 1, 6).unwrap();
+        permit(&mut without_b, c, true);
+        let departed_consent = consent(&without_b, a);
+        assert!(without_b.allocate(ENDPOINTS, &routes(), &mut entropy).is_none());
+        assert!(!a_path.can_carry(&a_pair, &departed, departed_consent, a_c.relay_leg().unwrap()));
+
+        active.lock().unwrap().add(seat(REPLACEMENT), REPLACEMENT, 7);
+        let recycled = Roster::new(7, CHAIR, [CHAIR, A, C, D, JOINED, REPLACEMENT, [0; 16], [0; 16]]).unwrap();
+        synchronize(&mut a.hub, &mut a.guest, recycled);
+        synchronize(&mut c.hub, &mut c.guest, recycled);
+        let reused_addresses = addresses(a, recycled);
+        assert!(old_addresses[2] == reused_addresses[5]);
+        let mut replacement_pool = AllocationPool::new(recycled, ROOM, 1, 6).unwrap();
+        permit(&mut replacement_pool, c, true);
+        let replacement_consent = consent(&replacement_pool, a);
+        assert!(replacement_pool.allocate(ENDPOINTS, &routes(), &mut entropy).is_none());
+        assert!(!a_path.can_carry(&a_pair, &recycled, replacement_consent, a_c.relay_leg().unwrap()));
+        assert!(a_path.open_frame(&a_pair, (&recycled, replacement_consent), a_c.relay_leg().unwrap(),
+            c_addr, &forwarded[..n], &mut inner).is_none());
+        let slot = replacement_pool.allocate([A, REPLACEMENT], &routes(), &mut entropy).unwrap();
+        replacement_pool.seal_grant(slot, &mut a.hub, &mut wire).unwrap();
+        assert!(a_pair.open_relay_grant(&mut a.guest, replacement_consent, &wire, 16, &mut entropy).is_none());
+        let [mut new_pair, _] = make([A, REPLACEMENT], 12, recycled.generation());
+        assert!(new_pair.open_relay_grant(&mut a.guest, replacement_consent, &wire, 16, &mut entropy).is_some());
+    }
+
+    #[test]
     fn release_frees_one_slot_sends_exact_notices_and_ignores_duplicate() {
         let (mut pool, mut peers, _active) = fixture(4);
         let [a, b, c] = peers.as_mut_slice() else { panic!("wrong fixture capacity") };

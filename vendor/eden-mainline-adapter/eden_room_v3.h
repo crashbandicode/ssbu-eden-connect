@@ -686,6 +686,9 @@ eden_room_m3b_relay_path* eden_room_m3b_relay_path_new(eden_room_m2_pair*, eden_
     const eden_room_m3b_relay_consent*, const uint8_t grant[304], const eden_room_m3b_relay_standby*,
     uint64_t now, eden_room_v3_entropy, void* entropy_context);
 void eden_room_m3b_relay_path_stop(eden_room_m3b_relay_path*);
+/* Copy the installed EDMR nonce as a routing hint, available before proof.
+ * A valid 16-byte output is zeroed on failure. The receiver still verifies the frame. */
+uint32_t eden_room_m3b_relay_path_nonce(const eden_room_m3b_relay_path*, uint8_t out[16]);
 uint32_t eden_room_m3b_relay_prove(eden_room_m3b_relay_path*, eden_room_m2_pair* leg,
     const eden_room_m3b_relay_state*, uint64_t now, uint8_t frame[1144], eden_room_m3b_relay_output*);
 uint32_t eden_room_m3b_relay_receive_proof(eden_room_m3b_relay_path*, eden_room_m2_pair* leg,
@@ -705,6 +708,10 @@ uint32_t eden_room_m3b_relay_stage(eden_room_m2_pair*, const uint8_t*, size_t, u
 void eden_room_m3b_relay_lost(eden_room_m2_pair*);
 eden_room_m3b_relay_forwarder* eden_room_m3b_relay_forwarder_new(const uint8_t member[16]);
 void eden_room_m3b_relay_forwarder_stop(eden_room_m3b_relay_forwarder*);
+/* Copy the installed EDMR nonce for the current (0) or standby (1) grant.
+ * An empty slot has no result. A valid output is zeroed on failure. */
+uint32_t eden_room_m3b_relay_forwarder_nonce(const eden_room_m3b_relay_forwarder*,
+    uint32_t standby, uint8_t out[16]);
 void eden_room_m3b_relay_forwarder_consent(eden_room_m3b_relay_forwarder*, uint32_t permit);
 uint32_t eden_room_m3b_relay_forwarder_install(eden_room_m3b_relay_forwarder*, eden_room_m2_control*,
     const eden_room_m3b_relay_consent*, const uint8_t grant[304], const eden_room_m3b_relay_standby*,

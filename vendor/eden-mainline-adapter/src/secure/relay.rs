@@ -861,8 +861,14 @@ impl EndpointPath {
         now: u64, entropy: &mut impl Entropy,
     ) -> Option<Self> {
         let scope = carrier.scope;
-        if scope.room != identity.room || scope.endpoints != identity.members
-            || scope.term < identity.coordinator_generation || scope.roster != identity.roster_generation
+        // A new ordinary grant uses the current roster and consent. The
+        // pair proof keeps the identity from the existing introduction.
+        let generations_match = if scope.transfer == [0; 32] {
+            scope.term == identity.coordinator_generation && identity.roster_generation <= scope.roster
+        } else {
+            scope.term >= identity.coordinator_generation && scope.roster == identity.roster_generation
+        };
+        if scope.room != identity.room || scope.endpoints != identity.members || !generations_match
         {
             return None;
         }
@@ -929,6 +935,12 @@ impl EndpointPath {
 
     pub fn relay(&self) -> MemberId {
         self.carrier.scope.relay
+    }
+
+    /// EDMR routing hint for this installed path, available before path proof.
+    /// Only opening the frame on a proved leg authenticates it.
+    pub fn grant_nonce(&self) -> [u8; 16] {
+        self.carrier.scope.nonce
     }
 
     pub(super) fn former_binding(
@@ -1305,6 +1317,13 @@ impl RelayForwarder {
         Some(state.as_ref()?.scope.endpoints)
     }
 
+    /// EDMR routing hint for the installed current or standby grant.
+    /// Forwarding still checks the current consent, proved legs and frame.
+    pub fn grant_nonce(&self, standby: bool) -> Option<[u8; 16]> {
+        let state = if standby { &self.standby } else { &self.current };
+        Some(state.as_ref()?.scope.nonce)
+    }
+
     pub fn clear_standby(&mut self) {
         if let Some(carrier) = self.standby.take() {
             carrier.purge(&mut self.forwarding);
@@ -1395,14 +1414,22 @@ impl EndpointPath {
     fn can_carry(
         &self, pair: &PairSession, roster: &Roster, consent: Consent, leg: DirectLeg<'_>,
     ) -> bool {
+        if !self.proved() || !pair.relay_grant_matches(self.stamp()) {
+            return false;
+        }
         let scope = self.carrier.scope;
         let identity = pair.identity();
-        self.proved() && pair.relay_grant_matches(self.stamp())
-            && identity.room == scope.room && identity.members == scope.endpoints
-            && (identity.coordinator_generation == scope.term
-                || scope.transfer != [0; 32] && identity.coordinator_generation.checked_add(1) == Some(scope.term))
-            && identity.roster_generation == self.promoted.unwrap_or(scope.roster)
-            && self.live_leg(roster, consent, leg)
+        let matches_pair = if scope.transfer == [0; 32] {
+            // Reuse the exact incarnation already authenticated by the
+            // proof. The live roster check below still revokes stale grants.
+            identity == self.proof.identity()
+        } else {
+            identity.room == scope.room && identity.members == scope.endpoints
+                && (identity.coordinator_generation == scope.term
+                    || identity.coordinator_generation.checked_add(1) == Some(scope.term))
+                && identity.roster_generation == self.promoted.unwrap_or(scope.roster)
+        };
+        matches_pair && self.live_leg(roster, consent, leg)
     }
 
     /// Submit the resulting frame once, under both the existing room send
