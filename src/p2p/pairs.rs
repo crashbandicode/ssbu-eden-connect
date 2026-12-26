@@ -4654,13 +4654,13 @@ mod tests {
 
     #[test]
     fn only_sustained_direct_traffic_rearms_the_fast_probes() {
-        for sustained in [false, true] {
+        for held in [1_000, 5_000, 31_000] {
             let (mut room, at) = lost(2);
             run_until(&mut room, at + 1_500);
             room.reach = true;
             let (healed, ..) = heal(&mut room, at + 4_000);
-            // Direct packets every second, for 31 s or for 5 s.
-            let held = if sustained { 31_000 } else { 5_000 };
+            // Short spells on either side of the previous opening deadline,
+            // then a spell long enough to earn a fresh fast phase.
             while room.now < healed + held {
                 let next = room.now + 1_000;
                 run_until(&mut room, next);
@@ -4679,17 +4679,12 @@ mod tests {
             assert_eq!(room.links(), [(1, 0), (1, 0)]);
             run_until(&mut room, again + 40_000);
             let probes = probes_of(&room, 0, again);
-            if sustained {
-                // The backoff was reset: the fast probes start over.
-                assert_eq!(&probes[..5], &[1_000, 3_000, 7_000, 15_000, 31_000]);
-            } else {
-                // Not long enough to earn a new fast burst (vendor recovery.rs restart_fast,
-                // core 7fe46da): the cadence restarts, never before its first step, and the
-                // sends come from the steady budget (STEADY_SENDS per rolling minute).
-                const STEADY_SENDS: usize = 6;
-                assert!(probes.first().is_some_and(|&first| first >= 1_000), "{probes:?}");
-                assert!(probes.len() <= STEADY_SENDS, "{probes:?}");
-            }
+            // Member 0 opened at 3 s, so its next opening was due at 7 s.
+            // Short spells keep that floor and spend steady debits. No peer
+            // replies here, so all five openings fit even in the steady budget.
+            let first = if held == 31_000 { 1_000 } else { (at + 7_000).max(again + 1_000) - again };
+            assert_eq!(probes, [first, first + 2_000, first + 6_000, first + 14_000, first + 30_000],
+                "direct spell {held} ms");
         }
     }
 
@@ -4961,7 +4956,8 @@ mod tests {
         assert!(room.send(0, &packets[DIRECT_WINDOW]));
         // Fallback control, at most one resend of the window (the ACK of a hedge copy may
         // have been lost on the direct leg), and the new data; the member takes each once.
-        assert!(room.forwarded - before <= DIRECT_WINDOW + 2, "{}", room.forwarded - before);
+        // No ACK could arrive in this row. Zero resends would strand the prefix.
+        assert_eq!(room.forwarded - before, DIRECT_WINDOW + 2);
         assert_eq!(room.members[1].got, packets);
     }
 
