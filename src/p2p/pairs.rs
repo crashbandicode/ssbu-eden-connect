@@ -1705,8 +1705,14 @@ impl Link {
         self.sent.push_back(frame.into());
     }
 
-    /// The count of timeouts and the copies start over.
-    fn unstrike(&mut self) {
+    /// Once fallback has enabled next_relay, credit only exact ciphertext already
+    /// accepted on the ordered hub. A full window can force this in the hedge pass.
+    fn finish_hold(&mut self) {
+        for kept in &self.sent {
+            let Some((sequence, frame)) = self.session.next_relay() else { break };
+            if sequence > self.hedged || frame != kept.as_ref() { break; }
+            if !self.session.relay_queued(sequence) { break; }
+        }
         self.sent.clear();
         (self.strikes, self.hedged) = (0, 0);
     }
@@ -1741,11 +1747,12 @@ impl Link {
     /// proved again. A link that recovers falls back the same way once its packets go
     /// straight again in either direction. False when the host's queue did not take all of it.
     fn fall_back(&mut self, frame: &mut [u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
-        self.unstrike();
         if !self.ended || self.direct || self.inbound {
             self.early_offer = None;
             (self.ended, self.direct, self.inbound, self.waiting) = (true, false, false, None);
-            if let Some(n) = self.session.fallback(frame) {
+            let fallback = self.session.fallback(frame);
+            self.finish_hold();
+            if let Some(n) = fallback {
                 if !send(Path::Hub(&self.member), &frame[..n]) { return false; }
             }
         }
@@ -1774,8 +1781,9 @@ impl Link {
     /// packets may come straight and this guest's go straight.
     fn recovered(&mut self) {
         if self.ended && self.direct && self.inbound {
-            (self.ended, self.waiting) = (false, None);
-            self.unstrike();
+            // The outgoing direction may have started sending before the peer's
+            // offer arrived. Do not discard those frames or restart their deadline.
+            self.ended = false;
         }
     }
 
@@ -1840,7 +1848,7 @@ impl Link {
             }
             PairPacket::Fallback => {
                 self.early_offer = None;
-                self.unstrike();
+                self.finish_hold();
                 (self.ended, self.direct, self.inbound, self.waiting) = (true, false, false, None);
                 self.flush(send);
                 None
@@ -1854,11 +1862,16 @@ impl Link {
                     // A frame that went only straight arrived: the direct route carries. One
                     // a timeout also put on the host path proves nothing about it.
                     if delivered > self.hedged { self.strikes = 0; }
-                    self.waiting = (!self.on_host() && self.session.awaiting_delivery()).then_some(now);
-                } else if delivered == self.delivered {
+                    // An ACK covering only the hedge cannot postpone the second
+                    // strike, even when it temporarily empties the window.
+                    if self.strikes == 0 {
+                        self.waiting = (!self.on_host() && self.session.awaiting_delivery()).then_some(now);
+                    }
+                } else if delivered == self.delivered && delivered == self.hedged && self.strikes != 0 {
                     // A repeat: the member had a frame twice, or one across a gap. The host
                     // carries each copy once and in order, so one of them came straight.
                     self.strikes = 0;
+                    if !self.session.awaiting_delivery() { self.waiting = None; }
                 }
                 None
             }
@@ -3508,14 +3521,17 @@ impl Pairs {
             }
             // The drain owns delivery progress until install or cancellation.
             // Keep acknowledging old data, but a delayed ACK cannot revoke its route.
-            if on_host || !link.session.awaiting_delivery()
+            if on_host || (link.strikes == 0 && !link.session.awaiting_delivery())
                 || self.succession.as_deref().and_then(|s| s.stage.as_deref()).is_some_and(|stage| stage.draining(&link.member)) {
                 link.waiting = None;
             } else if now.saturating_sub(*link.waiting.get_or_insert(now)) >= ACK_WAIT_MS {
                 // Pair-direct-hold (Ruling 828): the last timeout of ACK_STRIKES gives the
                 // route up as before; an earlier one copies through the host and keeps it.
-                if link.strikes.saturating_add(1) < ACK_STRIKES {
-                    link.hedge(now, send);
+                // Anchor the second timeout to the first deadline, not the
+                // worker pass that noticed it. Never send a late catch-up hedge.
+                let deadline = link.waiting.unwrap_or(now).saturating_add(ACK_WAIT_MS);
+                if link.strikes.saturating_add(1) < ACK_STRIKES && now.saturating_sub(deadline) < ACK_WAIT_MS {
+                    link.hedge(deadline, send);
                 } else if !link.fall_back(&mut frame[..], send) {
                     return;
                 }
@@ -4765,7 +4781,7 @@ mod tests {
         // The copy is acknowledged; that alone does not show the direct route carries.
         room.turn(1);
         assert_eq!(room.members[0].pairs.links[0].strikes, 1);
-        assert!(room.members[0].pairs.links[0].waiting.is_none());
+        assert_eq!(room.members[0].pairs.links[0].waiting, Some(room.now));
         // The next packet goes straight, is acknowledged straight, and the count starts over.
         let (forwarded, carried) = (room.forwarded, room.direct);
         assert!(room.send(0, &second));
@@ -4803,7 +4819,7 @@ mod tests {
         room.now = sent + 2 * ACK_WAIT_MS;
         room.pass();
         assert_eq!(room.links(), [(1, 0), (1, 0)]);
-        // The fall-back resent the same frames through the host; the member took each once.
+        // The hedge already carried the prefix. The member took each frame once.
         assert_eq!(room.members[1].got, packets);
         let after = room.packet(0, 1, b"after");
         assert!(room.send(0, &after));
@@ -4905,6 +4921,46 @@ mod tests {
         // Nothing lost, doubled or reordered either way.
         assert_eq!(room.members[1].got, there);
         assert_eq!(room.members[0].got, back);
+    }
+
+    #[test]
+    fn a_hedge_ack_cannot_extend_the_second_deadline_even_if_traffic_stops() {
+        for more in [false, true] {
+            let mut room = direct();
+            room.apart.push((room.members[0].socket, room.members[1].socket));
+            let start = room.now;
+            let first = room.packet(0, 1, b"one way");
+            assert!(room.send(0, &first));
+            room.now = start + ACK_WAIT_MS + 1;
+            room.turn(0);
+            assert_eq!(room.members[1].got, [first]);
+            if more {
+                let next = room.packet(0, 1, b"still down");
+                assert!(room.send(0, &next));
+            }
+            room.now = start + 2 * ACK_WAIT_MS - 1;
+            room.turn(1);
+            room.turn(0);
+            assert_eq!(room.links(), [(1, 1), (1, 1)]);
+            room.now += 1;
+            room.turn(0);
+            assert_eq!(room.links(), [(1, 0), (1, 0)]);
+            assert_eq!(room.members[1].got.len(), 1 + usize::from(more));
+        }
+    }
+
+    #[test]
+    fn a_ninth_frame_after_a_hedge_does_not_copy_the_prefix_again() {
+        let mut room = direct();
+        room.reach = false;
+        let packets: Vec<_> = (0..=DIRECT_WINDOW).map(|n| room.packet(0, 1, &[n as u8])).collect();
+        for packet in &packets[..DIRECT_WINDOW] { assert!(room.send(0, packet)); }
+        room.now += ACK_WAIT_MS;
+        room.turn(0);
+        let before = room.forwarded;
+        assert!(room.send(0, &packets[DIRECT_WINDOW]));
+        assert_eq!(room.forwarded - before, 2); // fallback control and new data
+        assert_eq!(room.members[1].got, packets);
     }
 
     /// Ruling 828 conditions (b) and (c): a route that flaps. Each loss is one hedge, then a
