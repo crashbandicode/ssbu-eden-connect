@@ -1782,9 +1782,18 @@ fn released_route(party: &mut Participant, slot: usize, pair: Option<&mut Link>,
 
 /// Every route this guest holds ends with its roster or the room's consent (step S7): the
 /// core dropped every grant of the old pool with it. Each pair goes back to the host at once.
-fn drop_routes(party: &mut Participant, links: &mut [Link], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+/// One exception, at a new roster (`kept`) only (step S8a, for S8c): a route the core
+/// promoted into exactly that roster's generation by a verified hand-over, with its far end
+/// and its relay both still members, is that roster's, not the old pool's; it carries on (the
+/// core's release rule takes the same promoted generation). A consent change drops it too.
+fn drop_routes(party: &mut Participant, links: &mut [Link], kept: Option<&Roster>, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
     for slot in 0..NONCES {
-        if let Some((far, _)) = party.carrier(slot).and_then(|carrier| carrier.route()) {
+        if let Some((far, relay)) = party.carrier(slot).and_then(|carrier| carrier.route()) {
+            let promoted = party.carrier(slot).and_then(|carrier| carrier.promoted());
+            let carries_on = kept.is_some_and(|roster| {
+                promoted == Some(roster.generation()) && [far, relay].iter().all(|member| roster.members().contains(member))
+            });
+            if carries_on { continue; }
             relay_lost(party, slot, links.iter_mut().find(|link| link.member == far), send);
         }
         if let Some(carrier) = party.withdrawn(slot) {
@@ -2252,8 +2261,9 @@ impl Pairs {
             let party = self.participant.get_or_insert_with(Participant::new);
             allocate::discard_report(&mut self.outbox);
             // A grant is the old roster's pool's (step S7): every route goes now, to the host
-            // beneath it, whoever left (a relay that departed included).
-            drop_routes(party, &mut self.links, send);
+            // beneath it, whoever left (a relay that departed included). Only a route promoted
+            // into exactly this roster by a verified hand-over carries on (step S8a).
+            drop_routes(party, &mut self.links, Some(&roster), send);
             party.member.discard_reach(&mut self.outbox);
             party.member.roster();
             // The row was On before this member had any relay state: its forwarder (S5).
@@ -2362,7 +2372,7 @@ impl Pairs {
                         party.member.discard_reach(&mut self.outbox);
                         // A new consent snapshot (a member's row Off or On): the core dropped
                         // every grant with it (step S7). Each relayed pair is on the host now.
-                        drop_routes(party, &mut self.links, send);
+                        drop_routes(party, &mut self.links, None, send);
                     }
                     // Grant material naming this member as the relay (step S5): a grant taken
                     // changes what the inbox keeps.

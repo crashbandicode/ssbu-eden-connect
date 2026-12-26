@@ -420,3 +420,73 @@ fn a_replaced_pool_drops_its_pending_notices() {
     let (_, held) = room.held.take().unwrap();
     assert!(!held.is_empty() && held.iter().all(|message| !notice(message)), "the old pool's notices are gone");
 }
+
+/// Step S8a's promotion exception (`drop_routes`), on the real relayed room. Host tests have
+/// no verified `Promotion` (the core's planned fixtures are its own), so the marker the
+/// product's `promote` records after the core promoted the grant is set directly.
+fn mark(room: &mut Room, at: usize, generation: u64) {
+    room.members[at].pairs.participant.as_deref_mut().unwrap().carrier(0).unwrap().mark_promoted(generation);
+}
+
+/// `drop_routes` at the member `at` as a roster (`kept`) or a consent change (None) runs it.
+fn drop_at(room: &mut Room, at: usize, kept: Option<Roster>) {
+    let mut sent = Vec::new();
+    let pairs = &mut room.members[at].pairs;
+    let party = pairs.participant.as_deref_mut().unwrap();
+    drop_routes(party, &mut pairs.links, kept.as_ref(), &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+    room.deliver(at, sent);
+}
+
+/// A packet each way between B and D; whether every one went through C (none via the host).
+fn through_c(room: &mut Room, text: &[u8]) -> bool {
+    let forwarded = room.forwarded;
+    for (from, to) in [(B, D), (D, B)] {
+        let packet = room.packet(from, to, text);
+        assert!(room.send(from, &packet));
+        pump(room);
+        assert_eq!(room.members[to].got.last(), Some(&packet), "delivered once, no gap");
+    }
+    room.forwarded == forwarded
+}
+
+#[test]
+fn a_route_promoted_into_the_new_roster_carries_on_through_it() {
+    let mut room = relayed();
+    let roster = room.members[B].pairs.roster.unwrap();
+    let before = nonce(&room, B);
+    for at in [B, D] {
+        mark(&mut room, at, roster.generation());
+        drop_at(&mut room, at, Some(roster));
+    }
+    // The route is the new roster's: same grant, still proved, and gameplay keeps going
+    // through C with nothing through the host and nothing released.
+    assert_eq!((nonce(&room, B), nonce(&room, D)), (before, before));
+    assert!(room.members[B].pairs.participant.as_deref_mut().unwrap().carrier(0).unwrap().proved());
+    assert!(through_c(&mut room, b"across the hand-over"));
+    assert_eq!((released(&room, B), released(&room, D)), (0, 0));
+}
+
+#[test]
+fn an_unpromoted_route_or_one_of_another_generation_drops_at_a_roster() {
+    let mut room = relayed();
+    let roster = room.members[B].pairs.roster.unwrap();
+    // B's grant was promoted into another generation, D's was not promoted at all: both go
+    // to the host at once (S7's rule), and the pair still gets every packet.
+    mark(&mut room, B, roster.generation() + 1);
+    for at in [B, D] { drop_at(&mut room, at, Some(roster)); }
+    assert_eq!((nonce(&room, B), nonce(&room, D)), ([0; 16], [0; 16]));
+    assert!(!through_c(&mut room, b"on the host"));
+}
+
+#[test]
+fn a_consent_change_drops_even_a_promoted_route() {
+    let mut room = relayed();
+    let roster = room.members[B].pairs.roster.unwrap();
+    for at in [B, D] {
+        mark(&mut room, at, roster.generation());
+        drop_at(&mut room, at, None);
+    }
+    assert_eq!((nonce(&room, B), nonce(&room, D)), ([0; 16], [0; 16]));
+    assert!(!through_c(&mut room, b"on the host"));
+}
+

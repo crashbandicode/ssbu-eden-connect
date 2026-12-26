@@ -14,7 +14,7 @@ use std::net::SocketAddrV4;
 use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster},
     pair_session::{PairSession, PAIR_OVERHEAD},
-    relay::{Consent, EndpointPath, FrameClass, ReleaseKey, MAX_FRAME, RELAY_RELEASE_BYTES},
+    relay::{Consent, EndpointPath, FrameClass, Promotion, ReleaseKey, MAX_FRAME, RELAY_RELEASE_BYTES},
 };
 
 use super::{carriable, Carrier, Id, Nonce};
@@ -61,6 +61,10 @@ pub(crate) struct ParticipantCarrier {
     pub(crate) waiting: Option<(u64, u64)>,
     /// Envelopes under this nonce that did not open: tampered, replayed, out of scope.
     pub(crate) rejected: u32,
+    /// The successor roster generation the core promoted this route's standby grant into
+    /// (a verified hand-over, step S8c): such a route belongs to that roster, not the old
+    /// pool. None for a grant of the roster it was issued in.
+    promoted: Option<u64>,
 }
 
 impl ParticipantCarrier {
@@ -98,6 +102,19 @@ impl ParticipantCarrier {
         self.path.as_deref().is_some_and(|path| path.matches_release(key))
     }
 
+    /// See `promoted`: the roster generation this route was promoted into.
+    pub(crate) fn promoted(&self) -> Option<u64> { self.promoted }
+
+    /// A verified promotion (step S8c calls this): the core lets this route's standby grant
+    /// carry the successor roster `generation` (the plan's survivor roster, the same one the
+    /// core's `Promotion` names). Whether the core promoted it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn promote(&mut self, promotion: &Promotion, generation: u64, now: u64) -> bool {
+        let promoted = !self.release_only && self.path.as_deref_mut().is_some_and(|path| path.promote(promotion, now));
+        if promoted { self.promoted = Some(generation); }
+        promoted
+    }
+
     pub(crate) fn withdraw(&mut self) {
         *self = Self { path: self.path.take(), release_only: true, rejected: self.rejected, ..Self::default() };
     }
@@ -128,6 +145,11 @@ impl ParticipantCarrier {
 
     #[cfg(test)]
     pub(crate) fn holding(nonce: Nonce) -> Self { Self { nonce, ..Self::default() } }
+
+    /// What `promote` records once the core promoted the grant; host tests have no verified
+    /// `Promotion` (the core's planned fixtures are its own).
+    #[cfg(test)]
+    pub(crate) fn mark_promoted(&mut self, generation: u64) { self.promoted = Some(generation); }
 }
 
 impl Carrier for ParticipantCarrier {
