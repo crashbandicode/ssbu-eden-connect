@@ -283,6 +283,8 @@ impl GuestLinks {
             self.released = released;
             event(&format!("p2p via released={released}"));
         }
+        // R828 ACK-path trace: each link's ACK-wait lines and rate-bounded counts.
+        self.pairs.ack_trace(now_ms(), &mut |line| event(line));
     }
 }
 

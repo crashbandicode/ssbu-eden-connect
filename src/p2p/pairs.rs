@@ -50,6 +50,9 @@ mod retain;
 pub(crate) mod standby;
 /// Ruling 754's exception: the private voluntary transfer.
 mod private;
+/// R828 ACK-path trace: counters and lines only, read by no decision.
+mod ack_trace;
+use ack_trace::{bump, AckTrace};
 use private::Private;
 use retain::{Keep, Leg, Owner, Stage, BOUNDED};
 pub(crate) use retain::Carrier;
@@ -1501,6 +1504,10 @@ struct Shared {
     /// Relay envelopes (EDMR) dropped: malformed, under no grant nonce of this member, or
     /// past the pass's budget. Counted without the lock.
     dropped: AtomicU32,
+    /// R828 trace: pair datagrams dropped because the lock was taken, or because the pass
+    /// already held HELD. Counted as `dropped` is; read by no decision.
+    busy: AtomicU32,
+    full: AtomicU32,
 }
 
 /// The pair datagrams a guest's room socket read, for its links to take on the same worker
@@ -1512,7 +1519,7 @@ pub(crate) struct Inbox(Arc<Shared>);
 impl Inbox {
     fn new() -> Self {
         let queue = Queue { pairs: [[0; MEMBER_ID]; LINKS], nonces: [[0; 16]; NONCES], forwarded: [None; 2], transit: VecDeque::new(), held: VecDeque::new() };
-        Self(Arc::new(Shared { queue: Mutex::new(queue), dropped: AtomicU32::new(0) }))
+        Self(Arc::new(Shared { queue: Mutex::new(queue), dropped: AtomicU32::new(0), busy: AtomicU32::new(0), full: AtomicU32::new(0) }))
     }
 
     /// Whether the relay envelope `datagram` was kept for this member's participant: a
@@ -1571,6 +1578,9 @@ impl Inbox {
     /// The relay envelopes dropped so far.
     pub(crate) fn relay_dropped(&self) -> u32 { self.0.dropped.load(Relaxed) }
 
+    /// R828 trace: pair datagrams dropped for a taken lock, and for a full pass.
+    fn drops(&self) -> (u32, u32) { (self.0.busy.load(Relaxed), self.0.full.load(Relaxed)) }
+
     /// Whether `datagram` is a pair's and not the room transport's. It is kept when it
     /// names a pair of this guest and the pass has room for it.
     pub(crate) fn offer(&self, from: SocketAddrV4, datagram: &[u8]) -> bool {
@@ -1593,9 +1603,12 @@ impl Inbox {
             return false;
         };
         // Only the room worker uses the queue; a lock it cannot take drops the datagram.
-        let (Some(pair), Ok(mut queue)) = (pair, self.0.queue.try_lock()) else { return true };
-        if pair != [0; MEMBER_ID] && queue.pairs.iter().any(|known| known == pair) {
-            self.keep_own(&mut queue, from, datagram);
+        let lock = self.0.queue.try_lock();
+        let Some(pair) = pair else { return true };
+        // R828 trace: the two drops are counted, nothing else changes.
+        let Ok(mut queue) = lock else { self.0.busy.fetch_add(1, Relaxed); return true };
+        if pair != [0; MEMBER_ID] && queue.pairs.iter().any(|known| known == pair) && !self.keep_own(&mut queue, from, datagram) {
+            self.0.full.fetch_add(1, Relaxed);
         }
         true
     }
@@ -1688,6 +1701,8 @@ struct Link {
     strikes: u8,
     /// The newest frame a timeout put on the host path as well.
     hedged: u64,
+    /// R828 ACK-path trace: written here, read by no decision.
+    trace: AckTrace,
 }
 
 /// The sequence of a sealed pair frame (the bytes after the pair ID).
@@ -1853,6 +1868,7 @@ impl Link {
             // Only an acknowledgement of something new restarts the wait. One that repeats
             // the last says a later packet arrived and an earlier one did not.
             PairPacket::DeliveryAcknowledged(delivered) => {
+                bump(if delivered > self.delivered { &mut self.trace.counts.ack_in_adv } else { &mut self.trace.counts.ack_in_same });
                 if delivered > self.delivered {
                     self.delivered = delivered;
                     while self.sent.front().is_some_and(|kept| sequence_of(kept) <= delivered) { self.sent.pop_front(); }
@@ -2413,6 +2429,12 @@ impl Pairs {
     /// For the room socket's gate.
     pub(crate) fn inbox(&self) -> Inbox { self.inbox.clone() }
 
+    /// R828 ACK-path trace: each link's due lines (see `ack_trace`). Worker only.
+    pub(crate) fn ack_trace(&mut self, now: u64, line: &mut dyn FnMut(&str)) {
+        let inbox = self.inbox.drops();
+        for (index, link) in self.links.iter_mut().enumerate() { link.trace.lines(index, inbox, now, line); }
+    }
+
     /// The relay envelopes this guest's inbox dropped so far.
     /// Relay envelopes dropped: by the inbox, and those a route's carrier could not open.
     pub(crate) fn relay_dropped(&self) -> u32 {
@@ -2621,7 +2643,7 @@ impl Pairs {
         self.links.retain(|link| link.member != member);
         if self.links.len() < LINKS {
             let address = address_of(&self.map, &member);
-            self.links.push(Link { member, address, session, early_offer: None, candidates, probe_at: now, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0 });
+            self.links.push(Link { member, address, session, early_offer: None, candidates, probe_at: now, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, trace: AckTrace::default() });
         }
         self.watch();
         Ok(())
@@ -3329,6 +3351,7 @@ impl Pairs {
             if mail.len() < MAIL { mail.push_back((*member, packet[..*n].into())); }
             return None;
         }
+        if matches!(opened, PairPacket::Data(_)) { link.trace.received(sealed); }
         let n = link.opened(opened, &packet[..], own, now, &mut frame[..], send)?;
         Some(&packet[..n])
     }
@@ -3392,6 +3415,7 @@ impl Pairs {
                 // that holds, the only thing that restores the fast recovery probes.
                 let opened = link.session.open_at(Transport::Direct(from), &datagram, &mut packet[..], now);
                 if opened.is_some() { link.route = Some(from); }
+                link.trace.direct(&datagram, matches!(opened, Some(PairPacket::Data(_))), opened.is_some(), now);
                 if let Some(PairPacket::Authority(n)) = &opened {
                     if mail.len() < MAIL { mail.push_back((link.member, packet[..*n].into())); }
                     continue;
@@ -3453,7 +3477,13 @@ impl Pairs {
                 if link.blocked(peer) { return Some(link.fall_back(&mut frame[..], send)); }
                 // The link keeps the frame until it is acknowledged. One the socket did
                 // not take goes through the host at once, and the link with it.
-                send(Path::Direct(to), &frame[..n]) || link.fall_back(&mut frame[..], send)
+                // R828 trace: the same send, then the same fall-back when it was not taken.
+                if send(Path::Direct(to), &frame[..n]) {
+                    link.trace.wrote(&frame[..n], now);
+                    true
+                } else {
+                    link.fall_back(&mut frame[..], send)
+                }
             }
         })
     }
@@ -3513,8 +3543,17 @@ impl Pairs {
                     Transport::Hub => false,
                 };
                 // On the host path, a pair with a proved relay route has it carried on the
-                // relay's turn this pass (step S4).
-                if !direct && !Self::hold_ack(party.as_deref_mut(), &link.member, &frame[..n]) && !send(Path::Hub(&link.member), &frame[..n]) { return; }
+                // relay's turn this pass (step S4). R828 trace: the same calls in the same
+                // order, each outcome counted.
+                if direct {
+                    bump(&mut link.trace.counts.ack_out_direct);
+                } else if Self::hold_ack(party.as_deref_mut(), &link.member, &frame[..n]) {
+                    bump(&mut link.trace.counts.ack_out_relay);
+                } else if send(Path::Hub(&link.member), &frame[..n]) {
+                    bump(&mut link.trace.counts.ack_out_hub);
+                } else {
+                    return;
+                }
             }
             // The drain owns delivery progress until install or cancellation.
             // Keep acknowledging old data, but a delayed ACK cannot revoke its route.
@@ -3527,7 +3566,10 @@ impl Pairs {
                 // Anchor the second timeout to the first deadline, not the
                 // worker pass that noticed it. Never send a late catch-up hedge.
                 let deadline = link.waiting.unwrap_or(now).saturating_add(ACK_WAIT_MS);
-                if link.strikes.saturating_add(1) < ACK_STRIKES && now.saturating_sub(deadline) < ACK_WAIT_MS {
+                let hedge = link.strikes.saturating_add(1) < ACK_STRIKES && now.saturating_sub(deadline) < ACK_WAIT_MS;
+                // R828 trace: what the wait looked like, before the hedge or fallback acts.
+                link.trace.waited(!hedge, link.delivered, link.waiting.unwrap_or(now), now);
+                if hedge {
                     link.hedge(deadline, send);
                 } else if !link.fall_back(&mut frame[..], send) {
                     return;
@@ -3764,6 +3806,7 @@ impl Pairs {
                     if mail.len() < MAIL { mail.push_back((pair.member, packet[..*n].into())); }
                     return None;
                 }
+                if matches!(opened, PairPacket::Data(_)) { pair.trace.received(&frame[..n]); }
                 pair.opened(opened, packet, own, now, frame, send)
             }
         }
@@ -5300,6 +5343,9 @@ mod tests {
     /// Step S8a: a four-seat SecureRendezvous room whose B–D pair is relayed through C, for
     /// standby grants under a real freeze and Prepare.
     mod secure_room;
+
+    /// R828 ACK-path trace: the per-link counters and lines on real rooms.
+    mod ack_counters;
 
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.

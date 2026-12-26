@@ -1,0 +1,239 @@
+//! R828 ACK-path trace (diagnostic only): per pair link, cumulative counts of the direct data
+//! frames and delivery ACKs this guest wrote and opened, and one line at each ACK-timer hedge
+//! or fallback. Room worker only. Counts, sequence numbers and milliseconds: no address, port,
+//! member id or name. Nothing here is read by any decision; the link only writes to it.
+
+use std::fmt::Write as _;
+
+/// A counts line is written at most this often per link while its counts move, and with
+/// every ACK-wait line.
+pub(super) const ACK_TRACE_MS: u64 = 5_000;
+
+/// The plain-header kind of a pair data frame (core `pair_session.rs` DATA).
+const DATA: u8 = 1;
+
+/// What one link counted since it was made. Printed in this field order.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AckCounts {
+    /// Data frames written straight to the member (the socket took them).
+    pub(crate) data_out: u32,
+    /// Direct data frames from the member that opened in order.
+    pub(crate) open_new: u32,
+    /// Direct data frames at or below what this end already had (a repeat).
+    pub(crate) open_dup: u32,
+    /// Direct data frames past a missing one (not handed on).
+    pub(crate) open_gap: u32,
+    /// Direct data-kind frames of this pair that did not open, next in order.
+    pub(crate) open_other: u32,
+    /// Delivery ACKs written straight.
+    pub(crate) ack_out_direct: u32,
+    /// Delivery ACKs given to the host's queue.
+    pub(crate) ack_out_hub: u32,
+    /// Delivery ACKs held for the pair's relay route.
+    pub(crate) ack_out_relay: u32,
+    /// Delivery ACKs opened that moved this end's delivered watermark.
+    pub(crate) ack_in_adv: u32,
+    /// Delivery ACKs opened that did not.
+    pub(crate) ack_in_same: u32,
+    /// Pair datagrams the socket's gate dropped because the queue lock was taken. Whole
+    /// guest (the inbox is shared by its links), the same value on each link's line.
+    pub(crate) inbox_busy: u32,
+    /// Pair datagrams the gate dropped because the pass already held HELD. Whole guest.
+    pub(crate) inbox_full: u32,
+    /// ACK-timer hedges (copies through the host, route kept).
+    pub(crate) hedges: u32,
+    /// ACK-timer fallbacks (route given up).
+    pub(crate) fallbacks: u32,
+}
+
+/// The moment an ACK wait ended on a link: a hedge or a fallback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AckWait {
+    pub(crate) fallback: bool,
+    /// The sequence of the last data frame written straight on this link (0: none yet).
+    pub(crate) sent: u64,
+    /// The last sequence the member acknowledged.
+    pub(crate) acked: u64,
+    /// Since the last data frame was written straight on this link; None: never.
+    pub(crate) out_ms: Option<u64>,
+    /// Since the last direct frame from the member opened; None: never.
+    pub(crate) in_ms: Option<u64>,
+    /// A data frame was written straight after the wait began.
+    pub(crate) newer_out: bool,
+    /// How long the wait had lasted.
+    pub(crate) age_ms: u64,
+}
+
+/// A link's trace state. Plain integers owned by the worker.
+#[derive(Debug, Default)]
+pub(super) struct AckTrace {
+    pub(super) counts: AckCounts,
+    /// Last direct data frame written: its sequence and when.
+    out: Option<(u64, u64)>,
+    /// When the last direct frame from the member opened.
+    in_at: Option<u64>,
+    /// The highest data sequence this end saw open in order, on any path, and its term.
+    received: (u64, [u8; 8]),
+    /// The wait that ended on this pass, for the next line.
+    pub(super) wait: Option<AckWait>,
+    shown: AckCounts,
+    next_ms: u64,
+}
+
+pub(super) fn bump(count: &mut u32) { *count = count.wrapping_add(1); }
+
+fn sequence(frame: &[u8]) -> Option<u64> { frame.get(24..32)?.try_into().ok().map(u64::from_be_bytes) }
+
+fn term(frame: &[u8]) -> Option<[u8; 8]> { frame.get(32..40)?.try_into().ok() }
+
+impl AckTrace {
+    /// A data frame the socket took for the direct route.
+    pub(super) fn wrote(&mut self, frame: &[u8], now: u64) {
+        bump(&mut self.counts.data_out);
+        self.out = Some((sequence(frame).unwrap_or(0), now));
+    }
+
+    /// A data frame of this link opened in order, on any path.
+    pub(super) fn received(&mut self, frame: &[u8]) {
+        if let (Some(sequence), Some(term)) = (sequence(frame), term(frame)) {
+            self.received = (sequence, term);
+        }
+    }
+
+    /// A direct datagram of this link was tried; `data` whether it opened as data, `any`
+    /// whether it opened at all.
+    pub(super) fn direct(&mut self, datagram: &[u8], data: bool, any: bool, now: u64) {
+        if any { self.in_at = Some(now); }
+        if datagram.get(5) != Some(&DATA) { return; }
+        if data {
+            bump(&mut self.counts.open_new);
+            self.received(datagram);
+            return;
+        }
+        let (Some(sequence), Some(term)) = (sequence(datagram), term(datagram)) else { return };
+        // Another term starts its sequences afresh.
+        let through = if term == self.received.1 { self.received.0 } else { 0 };
+        if sequence <= through {
+            bump(&mut self.counts.open_dup);
+        } else if sequence > through.saturating_add(1) {
+            bump(&mut self.counts.open_gap);
+        } else {
+            bump(&mut self.counts.open_other);
+        }
+    }
+
+    /// An ACK-timer hedge or fallback at `now`, of a wait that began at `since`.
+    pub(super) fn waited(&mut self, fallback: bool, acked: u64, since: u64, now: u64) {
+        bump(if fallback { &mut self.counts.fallbacks } else { &mut self.counts.hedges });
+        self.wait = Some(AckWait {
+            fallback,
+            sent: self.out.map_or(0, |(sequence, _)| sequence),
+            acked,
+            out_ms: self.out.map(|(_, at)| now.saturating_sub(at)),
+            in_ms: self.in_at.map(|at| now.saturating_sub(at)),
+            newer_out: self.out.is_some_and(|(_, at)| at > since),
+            age_ms: now.saturating_sub(since),
+        });
+    }
+
+    /// The lines due for this link (`index` in this guest's link list): its ACK-wait line,
+    /// and its counts when they moved, with a wait line or ACK_TRACE_MS after the last.
+    pub(super) fn lines(&mut self, index: usize, inbox: (u32, u32), now: u64, line: &mut dyn FnMut(&str)) {
+        let wait = self.wait.take();
+        if let Some(wait) = &wait { line(&wait_line(index, wait)); }
+        let mut counts = self.counts;
+        (counts.inbox_busy, counts.inbox_full) = inbox;
+        if counts != self.shown && (wait.is_some() || now >= self.next_ms) {
+            (self.shown, self.next_ms) = (counts, now.saturating_add(ACK_TRACE_MS));
+            line(&counts_line(index, &counts));
+        }
+    }
+}
+
+/// `p2p links ack link=<i> data_out=.. open_new=.. open_dup=.. open_gap=.. open_other=..
+/// ack_out_direct=.. ack_out_hub=.. ack_out_relay=.. ack_in_adv=.. ack_in_same=..
+/// inbox_busy=.. inbox_full=.. hedges=.. fallbacks=..`, cumulative.
+pub(crate) fn counts_line(index: usize, c: &AckCounts) -> String {
+    let mut text = format!("p2p links ack link={index}");
+    let fields: [(&str, u32); 14] = [
+        ("data_out", c.data_out), ("open_new", c.open_new), ("open_dup", c.open_dup),
+        ("open_gap", c.open_gap), ("open_other", c.open_other),
+        ("ack_out_direct", c.ack_out_direct), ("ack_out_hub", c.ack_out_hub),
+        ("ack_out_relay", c.ack_out_relay), ("ack_in_adv", c.ack_in_adv),
+        ("ack_in_same", c.ack_in_same), ("inbox_busy", c.inbox_busy),
+        ("inbox_full", c.inbox_full), ("hedges", c.hedges), ("fallbacks", c.fallbacks),
+    ];
+    for (name, value) in fields { let _ = write!(text, " {name}={value}"); }
+    text
+}
+
+/// `p2p links ack_wait link=<i> at=hedge|fallback sent=<seq> acked=<seq> out_ms=<ms|none>
+/// in_ms=<ms|none> newer_out=0|1 age_ms=<ms>`.
+pub(crate) fn wait_line(index: usize, w: &AckWait) -> String {
+    let ms = |value: Option<u64>| value.map_or_else(|| "none".to_owned(), |ms| ms.to_string());
+    format!(
+        "p2p links ack_wait link={index} at={} sent={} acked={} out_ms={} in_ms={} newer_out={} age_ms={}",
+        if w.fallback { "fallback" } else { "hedge" }, w.sent, w.acked, ms(w.out_ms), ms(w.in_ms),
+        u8::from(w.newer_out), w.age_ms,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(kind: u8, sequence: u64, term: u64) -> Vec<u8> {
+        let mut frame = vec![0; 48];
+        frame[..5].copy_from_slice(b"EDMT\x02");
+        frame[5] = kind;
+        frame[24..32].copy_from_slice(&sequence.to_be_bytes());
+        frame[32..40].copy_from_slice(&term.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn the_lines_have_the_documented_fields_in_order_and_no_identity() {
+        let counts = AckCounts { data_out: 1, open_new: 2, open_dup: 3, open_gap: 4, open_other: 5, ack_out_direct: 6, ack_out_hub: 7, ack_out_relay: 8, ack_in_adv: 9, ack_in_same: 10, inbox_busy: 11, inbox_full: 12, hedges: 13, fallbacks: 14 };
+        assert_eq!(counts_line(0, &counts), "p2p links ack link=0 data_out=1 open_new=2 open_dup=3 open_gap=4 open_other=5 ack_out_direct=6 ack_out_hub=7 ack_out_relay=8 ack_in_adv=9 ack_in_same=10 inbox_busy=11 inbox_full=12 hedges=13 fallbacks=14");
+        let wait = AckWait { fallback: false, sent: 41, acked: 39, out_ms: Some(12), in_ms: None, newer_out: true, age_ms: 251 };
+        assert_eq!(wait_line(1, &wait), "p2p links ack_wait link=1 at=hedge sent=41 acked=39 out_ms=12 in_ms=none newer_out=1 age_ms=251");
+        let fallback = AckWait { fallback: true, newer_out: false, in_ms: Some(0), ..wait };
+        assert_eq!(wait_line(0, &fallback), "p2p links ack_wait link=0 at=fallback sent=41 acked=39 out_ms=12 in_ms=0 newer_out=0 age_ms=251");
+        for text in [counts_line(0, &counts), wait_line(1, &wait)] { assert!(!text.contains("refus")); }
+    }
+
+    #[test]
+    fn direct_data_is_classified_against_the_highest_in_order_sequence_of_its_term() {
+        let mut trace = AckTrace::default();
+        trace.direct(&frame(DATA, 1, 7), true, true, 10);
+        trace.received(&frame(DATA, 2, 7));
+        trace.direct(&frame(DATA, 2, 7), false, false, 11);
+        trace.direct(&frame(DATA, 5, 7), false, false, 12);
+        trace.direct(&frame(DATA, 3, 7), false, false, 13);
+        // A new term starts over; a non-data frame only marks the time.
+        trace.direct(&frame(DATA, 2, 8), false, false, 14);
+        trace.direct(&frame(5, 9, 7), false, true, 15);
+        let c = trace.counts;
+        assert_eq!((c.open_new, c.open_dup, c.open_gap, c.open_other), (1, 1, 2, 1));
+        assert_eq!(trace.in_at, Some(15));
+    }
+
+    #[test]
+    fn counts_lines_are_rate_bounded_and_come_with_every_wait_line() {
+        let mut trace = AckTrace::default();
+        let mut lines = Vec::new();
+        trace.wrote(&frame(DATA, 1, 1), 1_000);
+        trace.lines(0, (0, 0), 1_000, &mut |text| lines.push(text.to_owned()));
+        trace.wrote(&frame(DATA, 2, 1), 1_100);
+        trace.lines(0, (0, 0), 1_100, &mut |text| lines.push(text.to_owned()));
+        assert_eq!(lines.len(), 1);
+        trace.waited(false, 0, 1_000, 1_250);
+        trace.lines(0, (0, 1), 1_250, &mut |text| lines.push(text.to_owned()));
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].starts_with("p2p links ack_wait link=0 at=hedge sent=2 acked=0 out_ms=150 in_ms=none newer_out=1 age_ms=250"), "{}", lines[1]);
+        assert!(lines[2].ends_with("inbox_busy=0 inbox_full=1 hedges=1 fallbacks=0"), "{}", lines[2]);
+        // Nothing moved: no line.
+        trace.lines(0, (0, 1), 9_000, &mut |text| lines.push(text.to_owned()));
+        assert_eq!(lines.len(), 3);
+    }
+}
