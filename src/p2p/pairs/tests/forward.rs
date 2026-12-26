@@ -265,7 +265,9 @@ fn the_byte_window_and_queue_hold_and_the_relays_own_packets_are_not_delayed() {
 fn a_full_transit_inbox_yields_to_the_relays_own_input() {
     let mut relayed = Relayed::new();
     let source = relayed.socket(ENDS[0]);
-    let forged = participant::envelope_with([9; 16], 40);
+    // Under the grant's nonce (the inbox keeps transit only under it, Ruling 808); forged
+    // all the same, so the core drops every one.
+    let forged = participant::envelope_with(relayed.paths[0].grant_nonce(), 40);
     let inbox = relayed.room.members[RELAY].pairs.inbox();
     for _ in 0..HELD { assert!(inbox.offer_relay(source, &forged)); }
     let packet = relayed.room.packet(ENDS[0], RELAY, b"own input");
