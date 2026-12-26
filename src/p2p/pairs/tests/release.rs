@@ -11,11 +11,11 @@
 use super::*;
 use crate::p2p::participant::allocate::Evidence;
 
-fn coordinator_mut(room: &mut Room) -> &mut consent::Coordinator {
+pub(super) fn coordinator_mut(room: &mut Room) -> &mut consent::Coordinator {
     room.hub.participant.as_deref_mut().and_then(|party| party.coordinator.as_deref_mut()).unwrap()
 }
 
-fn index(room: &Room, at: usize) -> usize {
+pub(super) fn index(room: &Room, at: usize) -> usize {
     room.members[0].pairs.roster.unwrap().members().binary_search(&room.members[at].id).unwrap()
 }
 
@@ -75,8 +75,10 @@ fn wire_of_copy(wire: &Wire) -> Wire {
 
 /// B–D on the host path; C's row On; the room's coordinator grants B–D through C, and both
 /// ends prove the path through the product forwarder.
-fn relayed() -> Room {
-    let mut room = hub_pair();
+fn relayed() -> Room { relay_through_c(hub_pair()) }
+
+/// As `relayed`, from a room whose B–D pair is already on the host path.
+pub(super) fn relay_through_c(mut room: Room) -> Room {
     room.members[C].pairs.relay_consent(true);
     let (_, taken) = room.relay_turn(C, true);
     room.deliver(C, taken);
@@ -438,7 +440,7 @@ fn drop_at(room: &mut Room, at: usize, kept: Option<Roster>) {
 }
 
 /// A packet each way between B and D; whether every one went through C (none via the host).
-fn through_c(room: &mut Room, text: &[u8]) -> bool {
+pub(super) fn through_c(room: &mut Room, text: &[u8]) -> bool {
     let forwarded = room.forwarded;
     for (from, to) in [(B, D), (D, B)] {
         let packet = room.packet(from, to, text);

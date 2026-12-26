@@ -1,0 +1,244 @@
+//! Plan step S8a test room: four seats of a real SecureRendezvous host (the creator and three
+//! guests admitted through its own handshake, attached, and certified by its own background
+//! certification), the product Hub on the host's seat controls and the product Pairs on the
+//! guests' admitted controls. The B–D pair is relayed through C by the room's own coordinator
+//! pool (`release::relay_through_c`). A planned hand-over is then frozen and prepared by the
+//! same host, so the `Standby` it gives is for exactly the scope of that pool: no fake.
+//!
+//! Use: `let (mut room, mut attempt) = prepared_room();` then `attempt.standby(&mut room)` for
+//! the creator's real `Standby`, `attempt.plan()` / `attempt.preparation` for a member's
+//! `Standby::verify`. Every member already holds the attempt's state and plan.
+
+use super::release::{coordinator_mut, index, relay_through_c, through_c};
+use super::*;
+use eden_mainline_adapter::secure::{
+    member_control::RELAY_GRANT_BYTES,
+    planned_handover::{Preparation, PREPARE_MESSAGE_BYTES},
+    reachability::{Collection, Reachability},
+    relay::Standby,
+};
+
+type Sent = Arc<Mutex<Vec<(SocketAddrV4, Vec<u8>)>>>;
+
+#[derive(Debug)]
+struct Capture(Sent);
+
+impl DatagramSocket for Capture {
+    fn local_addr(&self) -> io::Result<SocketAddrV4> { Quiet.local_addr() }
+    fn send_to(&mut self, bytes: &[u8], to: SocketAddrV4) -> io::Result<()> {
+        self.0.lock().unwrap().push((to, bytes.to_vec()));
+        Ok(())
+    }
+    fn recv_from(&mut self, _: &mut [u8]) -> io::Result<Option<(SocketAddrV4, usize)>> { Ok(None) }
+}
+
+const UTC: u64 = 24 * 3600 + 900;
+
+/// The real host of a `Room::secure` and its creator's voter.
+pub(super) struct Secure {
+    worker: Box<SecureRendezvous>,
+    chair: Voter,
+}
+
+/// A frozen, prepared hand-over of the room to B, the creator leaving.
+pub(super) struct Attempt {
+    manifest: Manifest,
+    live: AuthorityRoster,
+    survivors: AuthorityRoster,
+    pub(super) preparation: Preparation,
+}
+
+impl Attempt {
+    pub(super) fn plan(&self) -> PlannedHandover<'_> { self.manifest.plan(&self.live, &self.survivors).unwrap() }
+
+    /// The creator's permission: the host's own `plan_relay_standby`.
+    pub(super) fn standby(&self, room: &mut Room) -> Option<Standby> {
+        let now = room.now;
+        room.secure.as_deref_mut().unwrap().worker.plan_relay_standby(&self.plan(), &self.preparation, now)
+    }
+}
+
+impl Room {
+    /// Three guests admitted, attached and certified by a real SecureRendezvous host.
+    fn secure() -> Self {
+        let sent: Sent = Arc::default();
+        let seed_addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 4_002);
+        let referral = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 3), 4_003);
+        let (dht, ingress) = Rendezvous::with_ingress(Capture(sent.clone()), &[seed_addr], true).unwrap();
+        let mut seed = 0;
+        let mut crypto = |bytes: &mut [u8]| -> io::Result<()> { fill(&mut seed, bytes); Ok(()) };
+        let code = RoomCode::parse([b'2'; 8]).unwrap();
+        let invite = Workspace::allocate().unwrap().derive(&code, 24).unwrap();
+        let mut worker = SecureRendezvous::new_host_with_policy(dht, (4, Default::default()), code, None, UTC, 0, &mut crypto).unwrap();
+        let scope = worker.certification_genesis_room().unwrap();
+        let mut chair = Voter::new(scope, [1; 16], &mut crypto).unwrap();
+        let genesis = AuthorityRoster::new(scope, 1, &[chair.identity()]).unwrap();
+        assert!(worker.enable_certification(&mut chair, genesis));
+        // In-memory DHT seed and one referred responder, as in `real_exchange`.
+        for _ in 0..12 {
+            worker.tick(UTC, 0, &mut crypto).unwrap();
+            if worker.progress().first_close_ack_ms.is_some() { break; }
+            let queries = std::mem::take(&mut *sent.lock().unwrap());
+            for (to, packet) in queries {
+                let at = packet.windows(5).rposition(|w| w == b"1:t4:").unwrap() + 5;
+                let mut reply = b"d1:rd2:id20:".to_vec();
+                reply.extend([if to == seed_addr { 2 } else { 3 }; 20]);
+                if packet.windows(9).any(|w| w == b"get_peers") {
+                    if to == seed_addr {
+                        reply.extend(b"5:nodes26:");
+                        reply.extend([3; 20]);
+                        reply.extend(referral.ip().octets());
+                        reply.extend(referral.port().to_be_bytes());
+                    } else { reply.extend(b"5:nodes0:"); }
+                    reply.extend(b"5:token1:x");
+                }
+                reply.extend(b"e1:t4:");
+                reply.extend(&packet[at..at + 4]);
+                reply.extend(b"1:y1:re");
+                ingress.ingest(to, &reply);
+            }
+        }
+        assert!(worker.progress().first_close_ack_ms.is_some());
+        let mut room = Room::of(0);
+        room.hub.creator = Some(chair.identity().member);
+        let route = worker.bound();
+        for number in 1..=3u8 {
+            // Each guest from its own source, its joins spaced as the adapter's fixture does.
+            let (peer, now) = (SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 10 + number), 4_010 + u16::from(number)), 20 * u64::from(number));
+            let mut guest = Guest::new(route, &invite, now, &mut crypto).unwrap();
+            for flight in 0..3 {
+                let packet = *guest.outbound(now).unwrap();
+                if flight == 2 { guest.note_sent(); }
+                ingress.ingest(peer, &packet);
+                worker.tick(UTC, now, &mut crypto).unwrap();
+                let replies: Vec<_> = {
+                    let mut all = sent.lock().unwrap();
+                    let mine = all.iter().filter(|(to, _)| *to == peer).map(|(_, bytes)| bytes.clone()).collect();
+                    all.retain(|(to, _)| *to != peer);
+                    mine
+                };
+                assert!(!replies.is_empty(), "handshake reply");
+                for reply in replies { guest.receive(route, &reply, &invite, now, &mut crypto).unwrap(); }
+            }
+            let mut admitted = guest.take_admitted().unwrap();
+            let seat = worker.next_attachment().unwrap().seat;
+            let proof = admitted.attach_proof(&[3; 16], b"join").unwrap();
+            assert!(worker.verify_attach(seat, peer, now, &[3; 16], b"join", &proof));
+            assert!(worker.attached(seat, now));
+            room.generation = worker.roster_generation().unwrap();
+            room.hub.committed(seat.get());
+            let socket = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, number), 4000 + u16::from(number));
+            let address = Ipv4Addr::new(10, 0, 0, 1 + number);
+            let id = room.hub.seated(seat.get(), socket, address, worker.take_seat_control(seat, now).unwrap()).unwrap();
+            room.seats.push(seat.get());
+            room.members.push(Member { id, socket, room: address, pairs: Pairs::new(admitted.take_member_control().unwrap()), got: Vec::new() });
+            room.announce();
+        }
+        assert_eq!(room.hub.enrolled(), 3);
+        // The host's own background certification of the four voters, on each seat's control.
+        let (mut wire, mut plain, mut scratch) = (vec![0; AUTHORITY_FRAME], vec![0; AUTHORITY_FRAME], vec![0; AUTHORITY_FRAME]);
+        for _ in 0..40 {
+            let now = room.now;
+            worker.poll_certification(&mut chair, now);
+            for at in 0..room.members.len() {
+                let id = room.members[at].id;
+                let (seed, hub, member) = (&mut room.seed, &mut room.hub, &mut room.members[at]);
+                let control = &mut hub.seats.iter_mut().find(|seat| seat.member == id).unwrap().control;
+                let mut queued = Vec::new();
+                worker.send_certification(control, None, now, &mut wire, &mut plain, &mut scratch, |frame| {
+                    queued.push(frame.to_vec());
+                    true
+                });
+                let mut sent = Vec::new();
+                for frame in queued {
+                    member.pairs.control(&frame, member.room, now, &mut |bytes| { fill(seed, bytes); true }, &mut |path, frame| { sent.push(wire_of(path, frame)); true }).unwrap();
+                }
+                member.pairs.tick(now, &mut |path, frame| { sent.push(wire_of(path, frame)); true });
+                let mut rest = Vec::new();
+                for wire_frame in sent {
+                    match wire_frame {
+                        Wire::Host(frame) if frame.starts_with(b"EDMI\x01\x0b") => { worker.receive_certification(control, None, now, &frame, &mut scratch); }
+                        other => rest.push(other),
+                    }
+                }
+                room.deliver(at, rest);
+            }
+            room.now += 1;
+            if worker.current_certification().is_some_and(|live| live.voters().count() == 4) { break; }
+        }
+        assert_eq!(worker.current_certification().map(|live| live.voters().count()), Some(4));
+        room.secure = Some(Box::new(Secure { worker, chair }));
+        room
+    }
+}
+
+/// The secure room with B–D relayed through C and a planned hand-over to B frozen and
+/// prepared by the host: every member holds the attempt's voter roster, state and Prepare.
+fn prepared_room() -> (Room, Attempt) {
+    let mut room = relay_through_c(give_up_direct(Room::secure()));
+    let now = room.now;
+    let b_index = index(&room, B);
+    let roster = room.members[B].pairs.roster.unwrap();
+    let Secure { worker, chair } = room.secure.as_deref_mut().unwrap();
+    let live = copy_of(worker.current_certification().unwrap()).unwrap();
+    let creator = chair.identity().member;
+    let survivors = crate::p2p::authority::without(&live, &creator).unwrap();
+    let nonce = [0x5a; 16];
+    assert!(worker.freeze_planned(Manifest::freeze_anchor(nonce), now));
+    let mut wire = vec![0; AUTHORITY_FRAME];
+    let mut frames = Vec::new();
+    for member in &room.members {
+        let control = &mut room.hub.seats.iter_mut().find(|seat| seat.member == member.id).unwrap().control;
+        let n = worker.seal_planned_voter_roster(control, &live, chair, now, &mut wire).unwrap();
+        let mut sealed = vec![wire[..n].to_vec()];
+        let n = worker.seal_live_migration(control, UTC * 1000 + now, now, &mut wire).unwrap();
+        sealed.push(wire[..n].to_vec());
+        frames.push(sealed);
+    }
+    let grant = room.hub.seats[0].control.grant();
+    let collection = Collection { room: grant.room, term: grant.coordinator_generation, roster_generation: roster.generation(), nonce };
+    let graph = Reachability::new(&roster, [0; 8], 1 << b_index).unwrap();
+    let manifest = worker.seal_frozen_manifest(collection, [&live, &live, &survivors], &roster, graph, 0).unwrap();
+    let plan = manifest.plan(&live, &survivors).unwrap();
+    assert_eq!(plan.candidate, room.members[B].id);
+    let preparation = Preparation::from_bytes(*worker.prepare_planned(&plan, chair, now).unwrap().as_bytes());
+    let mut body = vec![0; PREPARE_MESSAGE_BYTES];
+    manifest.encode(&preparation, &mut body).unwrap();
+    let mut message = vec![0; crate::p2p::authority::MESSAGE_MAX];
+    let n = Message::encode(PLANNED_PREPARE, &body, &mut message).unwrap();
+    for (at, mut sealed) in frames.into_iter().enumerate() {
+        let id = room.members[at].id;
+        let control = &mut room.hub.seats.iter_mut().find(|seat| seat.member == id).unwrap().control;
+        let size = control.seal_authority_message(&message[..n], &mut wire).unwrap();
+        sealed.push(wire[..size].to_vec());
+        let (seed, member) = (&mut room.seed, &mut room.members[at]);
+        for frame in sealed {
+            // What the members answer (Installed and the like) is the hand-over's, not here.
+            member.pairs.control(&frame, member.room, now, &mut |bytes| { fill(seed, bytes); true }, &mut |_, _| true).unwrap();
+        }
+        assert!(member.pairs.succession.as_ref().is_some_and(|succession| succession.plan.is_some()), "member {at} holds the plan");
+    }
+    let attempt = Attempt { manifest, live, survivors, preparation };
+    (room, attempt)
+}
+
+/// Part A: the host's real `Standby` is for the scope of the room's own pool. The creator's
+/// coordinator grants B–D a standby through C beside the active grant, sealed for all three,
+/// and each member verifies the same permission from its own state and plan.
+#[test]
+fn the_secure_room_grants_a_real_standby_beside_the_active_route() {
+    let (mut room, attempt) = prepared_room();
+    let standby = attempt.standby(&mut room).expect("the host's permission");
+    let ids: Vec<Id> = room.members.iter().map(|member| member.id).collect();
+    for member in &room.members {
+        let state = member.pairs.state.as_deref().expect("the attempt's state");
+        assert!(Standby::verify(state, &attempt.plan(), &attempt.preparation).is_some());
+    }
+    let held = coordinator_mut(&mut room).allocate_standby(standby, &ids[B], &ids, &mut noise).expect("a standby grant");
+    let mut out = vec![0; RELAY_GRANT_BYTES];
+    for id in ids {
+        let control = &mut room.hub.seats.iter_mut().find(|seat| seat.member == id).unwrap().control;
+        assert_eq!(room.hub.participant.as_deref().unwrap().coordinator.as_deref().unwrap().seal_standby(&held, control, &mut out), Some(RELAY_GRANT_BYTES));
+    }
+    assert!(through_c(&mut room, b"beside the standby"), "the active grant carries on");
+}

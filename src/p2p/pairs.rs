@@ -3652,6 +3652,9 @@ mod tests {
         recoveries: Vec<(u64, usize)>,
         /// The socket takes no recovery probe.
         refuse_recovery: bool,
+        /// Step S8a: the real SecureRendezvous host that admitted and certified the members
+        /// (`tests/secure_room.rs`); None in a room of the plain host.
+        secure: Option<Box<secure_room::Secure>>,
     }
 
     /// Entropy for a test's recovery probes: never the same bytes twice in a thread.
@@ -3683,7 +3686,7 @@ mod tests {
             let mut room = Self {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
                 reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(), live: None, held: None,
-                recoveries: Vec::new(), refuse_recovery: false,
+                recoveries: Vec::new(), refuse_recovery: false, secure: None,
             };
             for number in 1..=guests { room.join(number); }
             assert!(room.members.iter().all(|member| member.pairs.capacity() == 4));
@@ -4705,6 +4708,10 @@ mod tests {
     /// Step S7: return to direct, departure, consent Off and the release (EDMI 16).
     mod release;
 
+    /// Step S8a: a four-seat SecureRendezvous room whose B–D pair is relayed through C, for
+    /// standby grants under a real freeze and Prepare.
+    mod secure_room;
+
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.
     /// (No SSC caller installs a standby grant before plan step S8a, so the slots are set as
@@ -4856,8 +4863,10 @@ mod tests {
     /// Three settled members, then B's link to D gives its direct route up (the socket
     /// takes nothing for it): both ends go to the host path. The packet that did it is
     /// delivered through the host.
-    fn hub_pair() -> Room {
-        let mut room = Room::of(3);
+    fn hub_pair() -> Room { give_up_direct(Room::of(3)) }
+
+    /// As `hub_pair`, in a room of three members already joined.
+    fn give_up_direct(mut room: Room) -> Room {
         room.settle();
         assert!(room.members.iter().all(|member| member.pairs.links.iter().all(|link| !link.ended)));
         let d_room = room.members[D].room;
