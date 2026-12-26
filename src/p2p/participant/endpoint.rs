@@ -6,15 +6,15 @@
 //!
 //! Path choice: a link goes through the relay only while it is on the host path (its
 //! direct route was given up) and this route is proved; the creator's hub stays beneath
-//! it. The direct path never comes here. Return to direct is the existing recovery
-//! (step S7 adds the release of the grant).
+//! it. The direct path never comes here. Return to direct is the existing recovery; once
+//! the pair is direct both ways again, step S7 releases the grant (EDMI 16).
 
 use std::net::SocketAddrV4;
 
 use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster},
     pair_session::{PairSession, PAIR_OVERHEAD},
-    relay::{Consent, EndpointPath, FrameClass, MAX_FRAME},
+    relay::{Consent, EndpointPath, FrameClass, ReleaseKey, MAX_FRAME, RELAY_RELEASE_BYTES},
 };
 
 use super::{carriable, Carrier, Id, Nonce};
@@ -80,6 +80,19 @@ impl ParticipantCarrier {
     pub(crate) fn clone_ack(&self) -> Option<(usize, [u8; ACK_FRAME])> { self.ack }
 
     pub(crate) fn take_ack(&mut self) -> Option<(usize, [u8; ACK_FRAME])> { self.ack.take() }
+
+    /// This route's release (EDMI 16, step S7) for the coordinator, sealed by the core on
+    /// this member's control: exact length, or None when the core declines (no route, stale
+    /// scope, its release window spent).
+    pub(crate) fn seal_release(&self, control: &mut MemberControl, now: u64, out: &mut [u8]) -> Option<usize> {
+        self.path.as_deref()?.seal_release(control, now, out).filter(|n| *n == RELAY_RELEASE_BYTES)
+    }
+
+    /// Whether a release the coordinator told this member names exactly this route's grant
+    /// (term, roster, serial, nonce). An older grant's never does.
+    pub(crate) fn released(&self, key: ReleaseKey) -> bool {
+        self.path.as_deref().is_some_and(|path| path.matches_release(key))
+    }
 
     /// The proof answer `open` left in the buffer, this long.
     pub(crate) fn reply(&self, n: usize) -> Option<&[u8]> { self.out.as_deref()?.get(..n) }

@@ -17,7 +17,7 @@
 
 use eden_mainline_adapter::secure::{
     member_control::{Introduction, MemberControl, MemberSide, Roster, RosterAddresses, CONTROL_OVERHEAD, PAIR_CANDIDATES_MAX, RELAY_CONSENT_BYTES, RELAY_GRANT_BYTES},
-    relay::Consent,
+    relay::{Consent, RELAY_RELEASE_BYTES},
     pair_session::{PairPacket, PairSession, PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     authority::{AuthorityRoster, Ballot, Lease, RosterTransition, Voter, VoterIdentity},
     certification::{CertificationMember, DepartureVote},
@@ -1349,22 +1349,39 @@ impl Hub {
     fn relay_grants(seats: &mut [Seat], coordinator: &mut consent::Coordinator, budget: &crate::reliable::Budget, entropy: &mut dyn FnMut(&mut [u8]) -> bool, send: &mut dyn FnMut(&Id, Option<&[u8]>) -> bool) -> u32 {
         let consent = coordinator.pool().consent();
         let current = |seat: &Seat| !seat.retired && !seat.away && seat.consent == Some(consent);
+        let (mut message, mut told) = (None::<Box<[u8]>>, 0);
+        // One heap buffer for notices and grants (a grant is the larger).
+        fn buffer(message: &mut Option<Box<[u8]>>) -> &mut [u8] {
+            message.get_or_insert_with(|| {
+                let mut message = vec![0; 1 + RELAY_GRANT_BYTES].into_boxed_slice();
+                message[0] = CONTROL_MESSAGE;
+                message
+            })
+        }
+        // Step S7: the releases the pool applied, told to the grant's other two members
+        // first, so on each ordered control a release comes before any newer grant. A notice
+        // that does not fit holds every grant back to the next pass.
+        for at in 0..coordinator.notices() {
+            for seat in seats.iter_mut().filter(|seat| !seat.retired && !seat.away) {
+                if !coordinator.notice_pending(at) { break; }
+                if !budget.fits(1 + RELAY_RELEASE_BYTES) { return told; }
+                let message = buffer(&mut message);
+                // A member of no such grant, or one told already: nothing sealed or spent.
+                let Some(n) = coordinator.seal_notice(at, &mut seat.control, &mut message[1..]) else { continue };
+                if !send(&seat.member, Some(&message[..1 + n])) { seat.retired = true; }
+            }
+        }
         let (mut seated, mut count) = ([[0; MEMBER_ID]; LINKS], 0);
         for seat in seats.iter().filter(|seat| current(seat)) {
             seated[count] = seat.member;
             count += 1;
         }
         coordinator.select(&seated[..count], entropy);
-        let (mut message, mut told) = (None::<Box<[u8]>>, 0);
         for at in 0..coordinator.allocations() {
             for (member, bit) in coordinator.untold(at).into_iter().flatten() {
                 let Some(seat) = seats.iter_mut().find(|seat| seat.member == member && current(seat)) else { continue };
                 if !budget.fits(1 + RELAY_GRANT_BYTES) { return told; }
-                let message = message.get_or_insert_with(|| {
-                    let mut message = vec![0; 1 + RELAY_GRANT_BYTES].into_boxed_slice();
-                    message[0] = CONTROL_MESSAGE;
-                    message
-                });
+                let message = buffer(&mut message);
                 // A candidate the core did not choose gets nothing, and its control is not spent.
                 let Some(n) = coordinator.seal_grant(at, bit, &mut seat.control, &mut message[1..]) else { continue };
                 if send(&seat.member, Some(&message[..1 + n])) { coordinator.told(at, bit); told += 1; } else { seat.retired = true; }
@@ -1735,6 +1752,33 @@ fn relay_lost(party: &mut Participant, slot: usize, pair: Option<&mut Link>, sen
         link.flush(send);
         // An acknowledgement held for the relay goes through the host instead.
         if let Some((n, ack)) = ack { send(Path::Hub(&link.member), &ack[..n]); }
+    }
+}
+
+/// The route in `slot` ends by a release (step S7), sent or told. A pair on the host path
+/// loses it as a lost route (the host beneath it takes over, nothing lost or doubled); a pair
+/// already direct both ways keeps going straight: what it handed the relay and has no
+/// acknowledgement for becomes its oldest again, for its next fallback, as on leaving the
+/// host path (step S4).
+fn released_route(party: &mut Participant, slot: usize, pair: Option<&mut Link>, send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+    party.released = party.released.saturating_add(1);
+    let link = match pair {
+        Some(link) if !link.on_host() => link,
+        pair => return relay_lost(party, slot, pair, send),
+    };
+    let Some(carrier) = party.carrier(slot) else { return };
+    if carrier.waiting.take().is_some() { link.session.relay_lost(); }
+    let ack = carrier.take_ack();
+    carrier.invalidate();
+    if let Some((n, ack)) = ack { send(Path::Hub(&link.member), &ack[..n]); }
+}
+
+/// Every route this guest holds ends with its roster or the room's consent (step S7): the
+/// core dropped every grant of the old pool with it. Each pair goes back to the host at once.
+fn drop_routes(party: &mut Participant, links: &mut [Link], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) {
+    for slot in 0..NONCES {
+        let Some((far, _)) = party.carrier(slot).and_then(|carrier| carrier.route()) else { continue };
+        relay_lost(party, slot, links.iter_mut().find(|link| link.member == far), send);
     }
 }
 
@@ -2196,6 +2240,9 @@ impl Pairs {
             let member = self.member();
             let party = self.participant.get_or_insert_with(Participant::new);
             allocate::discard_report(&mut self.outbox);
+            // A grant is the old roster's pool's (step S7): every route goes now, to the host
+            // beneath it, whoever left (a relay that departed included).
+            drop_routes(party, &mut self.links, send);
             party.member.roster();
             // The row was On before this member had any relay state: its forwarder (S5).
             if self.relay_on { party.set_relay(member, true); }
@@ -2262,6 +2309,21 @@ impl Pairs {
         let Some(introduction) = self.control.open_introduction(frame, now) else {
             // After every existing kind: relay consent and grant material (steps S3, S4, S5).
             if let Some(party) = self.participant.as_deref_mut() {
+                // A release the coordinator tells (EDMI 16, step S7): the route or forwarding
+                // grant it names exactly ends here; an older grant's release changes nothing.
+                if frame.starts_with(participant::RELEASE) {
+                    let key = (frame.len() == RELAY_RELEASE_BYTES).then(|| self.control.open_relay_release_notice(frame)).flatten();
+                    if let Some(key) = key {
+                        if party.release_forwarding(key) { party.released = party.released.saturating_add(1); }
+                        if let Some(slot) = party.released_slot(key) {
+                            let far = party.carrier(slot).and_then(|carrier| carrier.route()).map(|(far, _)| far);
+                            let pair = self.links.iter_mut().find(|link| Some(link.member) == far);
+                            released_route(party, slot, pair, send);
+                        }
+                        self.watch();
+                    }
+                    return Ok(());
+                }
                 // Grant material for one of this guest's pairs (step S4), else the rest.
                 let old = party.carrier(0).and_then(|c| Some((c.route()?.0, c.waiting.is_some(), c.clone_ack())));
                 let snapshot = party.member.consent();
@@ -2279,7 +2341,12 @@ impl Pairs {
                     }
                     self.watch();
                 } else if party.control(&mut self.control, frame) {
-                    if party.member.consent() != snapshot { allocate::discard_report(&mut self.outbox); }
+                    if party.member.consent() != snapshot {
+                        allocate::discard_report(&mut self.outbox);
+                        // A new consent snapshot (a member's row Off or On): the core dropped
+                        // every grant with it (step S7). Each relayed pair is on the host now.
+                        drop_routes(party, &mut self.links, send);
+                    }
                     // Grant material naming this member as the relay (step S5): a grant taken
                     // changes what the inbox keeps.
                     self.watch();
@@ -3208,6 +3275,9 @@ impl Pairs {
             }
         }
         let before = party.nonces();
+        // Step S7: a route whose pair is direct both ways again, or whose leg to the relay
+        // was lost, is released to the coordinator first, then dropped here.
+        for slot in 0..NONCES { Self::release(party, slot, control, links, fence.held, outbox, now, &mut frame[..], send); }
         if let Some(roster) = roster.as_ref() {
             for slot in 0..NONCES { Self::relay_turn(party, slot, roster, links, now, send); }
         }
@@ -3216,6 +3286,29 @@ impl Pairs {
         // `forward_transit` after the gameplay drain (step S5).
         // A route the turn dropped (leg lost, path invalid) takes its nonce out of the inbox.
         if party.nonces() != before { self.watch(); }
+    }
+
+    /// Step S7: the release of the route in `slot` (EDMI 16) when its pair no longer needs it:
+    /// the pair is direct both ways again (recovery proved it and both ends cut over, so the
+    /// direct path already carries: make before break), or this end's leg to the relay is
+    /// gone. Sealed only on an empty outbox, so the coordinator reads it in order; a frame
+    /// the host's queue does not take stays at the head of the outbox, sealed once, never
+    /// sealed again. The route is then dropped here; the coordinator tells the other two.
+    /// Whether one was sealed.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn release(party: &mut Participant, slot: usize, control: &mut MemberControl, links: &mut [Link], held: bool, outbox: &mut VecDeque<Box<[u8]>>, now: u64, scratch: &mut [u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
+        if held || !outbox.is_empty() { return false; }
+        let Some((far, relay)) = party.carrier(slot).and_then(|carrier| carrier.route()) else { return false };
+        // Without the pair's link (its member left) the roster drops the route.
+        let Some(ended) = links.iter().find(|link| link.member == far).map(|pair| pair.ended) else { return false };
+        // The same leg check as the route's own turn.
+        let leg = links.iter_mut().find(|link| link.member == relay).is_some_and(|leg| leg.session.relay_leg().is_some());
+        if ended && leg { return false; }
+        let Some(n) = party.carrier(slot).and_then(|carrier| carrier.seal_release(control, now, scratch)) else { return false };
+        if !send(Path::Host, &scratch[..n]) { outbox.push_back(scratch[..n].into()); }
+        released_route(party, slot, links.iter_mut().find(|link| link.member == far), send);
+        true
     }
 
     /// One relay route's part of the pass (step S4): while unproved, its path proof when
@@ -3336,6 +3429,9 @@ impl Pairs {
     /// players" (`room_status::Status::Relaying`, step S2) reads it on the worker.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn relaying(&self) -> u8 { self.participant.as_deref().map_or(0, Participant::relaying) }
+
+    /// Relay grants this guest let go so far (step S7): released by it, or told released.
+    pub(crate) fn released(&self) -> u32 { self.participant.as_deref().map_or(0, |party| party.released) }
 
     /// This console's relay consent row, from the room worker on each pass (step S2's
     /// value). Off withdraws on the next pass what this generation's coordinator took (S3),
@@ -4502,6 +4598,9 @@ mod tests {
 
     /// Step S6c (Ruling 814): proved legs from the core's reachability collection.
     mod reach;
+
+    /// Step S7: return to direct, departure, consent Off and the release (EDMI 16).
+    mod release;
 
     /// Ruling 808: both forwarding grant slots are watched, each by its own nonce and only from
     /// its own endpoints; a promotion moves the standby slot to current, a withdrawal clears.

@@ -5,7 +5,8 @@
 //!
 //! Plan steps S1 (seams), S3 (the consent exchange, `consent.rs`), S4 (the endpoint path,
 //! `endpoint.rs`), S5 (the forwarder, `forward.rs`) and S6 (route reports, selection,
-//! allocation and grants, `allocate.rs`). Step S3 builds a `Participant` on a
+//! allocation and grants, `allocate.rs`) and S7 (return to direct and the release, EDMI 16,
+//! in `allocate.rs` and the guest's pass). Step S3 builds a `Participant` on a
 //! member at its first roster and on the coordinator at each roster generation. The direct
 //! send and receive paths do no work here for a link on its direct route.
 //!
@@ -109,13 +110,21 @@ pub(crate) struct Participant {
     pub(crate) member: consent::Member,
     /// The coordinator's pool for the current roster (step S3); None on a member.
     pub(crate) coordinator: Option<Box<consent::Coordinator>>,
+    /// Grants this member let go by a release (step S7): one it sent, or one the coordinator
+    /// told it that named a grant it held. For the count-only `p2p via released=N` line.
+    pub(crate) released: u32,
 }
 
 impl Default for Participant {
     fn default() -> Self {
-        Self { carriers: [None, None], consent: Consent::disabled(), forward: None, member: consent::Member::default(), coordinator: None }
+        Self { carriers: [None, None], consent: Consent::disabled(), forward: None, member: consent::Member::default(), coordinator: None, released: 0 }
     }
 }
+
+/// The member-control header of a release (EDMI 16, step S7): an endpoint's to the
+/// coordinator, and the coordinator's notice to the grant's other two members. The core
+/// opens it; this only routes.
+pub(crate) const RELEASE: &[u8; 6] = b"EDMI\x01\x10";
 
 impl Participant {
     pub(crate) fn new() -> Box<Self> { Box::default() }
@@ -203,6 +212,17 @@ impl Participant {
         self.carriers.get_mut(slot)?.as_deref_mut().filter(|carrier| carrier.route().is_some())
     }
 
+    /// A release the coordinator told this member (step S7): the forwarder drops the grant
+    /// it names, if it holds it. Whether it did.
+    pub(crate) fn release_forwarding(&mut self, key: relay::ReleaseKey) -> bool {
+        self.forward.as_deref_mut().is_some_and(|forward| forward.release(key))
+    }
+
+    /// The slot whose route holds exactly the grant `key` names (step S7).
+    pub(crate) fn released_slot(&self, key: relay::ReleaseKey) -> Option<usize> {
+        self.carriers.iter().position(|carrier| carrier.as_deref().is_some_and(|carrier| carrier.released(key)))
+    }
+
     /// The slot whose proved route carries the pair with `member`.
     pub(crate) fn carrying(&self, member: &Id) -> Option<usize> {
         self.carriers.iter().position(|carrier| carrier.as_deref().is_some_and(|carrier| {
@@ -258,13 +278,14 @@ impl Participant {
     #[inline(never)]
     pub(crate) fn hub_heard(&mut self, _member: &Id, control: &mut MemberControl, frame: &[u8]) -> bool {
         called();
-        // A relay intent (EDMI 12, step S3), a route report (EDMI 15, step S6) or a
-        // reachability report for the open collection (EDAE 10 on EDMI 7, step S6c).
-        self.coordinator.as_deref_mut().is_some_and(|coordinator| coordinator.heard(control, frame) || coordinator.heard_report(control, frame) || coordinator.heard_reach(control, frame))
+        // A relay intent (EDMI 12, step S3), a route report (EDMI 15, step S6), a release
+        // (EDMI 16, step S7) or a reachability report for the open collection (EDAE 10 on
+        // EDMI 7, step S6c).
+        self.coordinator.as_deref_mut().is_some_and(|coordinator| coordinator.heard(control, frame) || coordinator.heard_report(control, frame) || coordinator.heard_release(control, frame) || coordinator.heard_reach(control, frame))
     }
 
-    /// Every carrier drops its route (step S7 calls this on a roster or consent change).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Every carrier drops its route (a test helper; the guest drops each route with its link).
+    #[cfg(test)]
     pub(crate) fn invalidate(&mut self) {
         for carrier in self.carriers.iter_mut().flatten() { carrier.invalidate(); }
     }

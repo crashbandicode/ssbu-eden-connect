@@ -16,7 +16,14 @@
 //! order) and allocates the room's one slot. The coordinator reads the allocation's serial
 //! before it distributes the grant (EDMI 14) to the relay and both endpoints on their
 //! admitted controls. No candidate, or no free slot: the pair stays on the creator hub as
-//! today. Step S7 adds the return to direct and the release notice (EDMI 16).
+//! today.
+//!
+//! Step S7: an endpoint whose pair is direct both ways again releases the grant (EDMI 16,
+//! 72 bytes) on its control. The core frees the slot for that exact grant only, and its
+//! receipt seals the same release once for each of the grant's other two members, which
+//! the coordinator tells on their controls before any new grant. A consent change or a
+//! roster change drops every grant in the core already; the members drop theirs with the
+//! snapshot or the roster they are told.
 //!
 //! Where the coordinator learns which pairs lack a direct path and which legs are proved
 //! is the `Evidence` seam below. The core keeps the reports' rows to itself (it ranks, the
@@ -44,8 +51,10 @@ use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster, CONTROL_OVERHEAD, RELAY_GRANT_BYTES},
     pair_session::{PAIR_OVERHEAD, PAIR_PAYLOAD_MAX},
     reachability::{Collection, DirectEvidence, Reports, CONTEXT_BYTES, REPORT_BYTES},
-    relay::{Consent, RouteOption, ROUTE_REPORT_BYTES},
+    relay::{Consent, ReleaseReceipt, RouteOption, RELAY_RELEASE_BYTES, ROUTE_REPORT_BYTES},
 };
+
+use super::RELEASE;
 
 use super::{consent, Id};
 
@@ -222,6 +231,15 @@ pub(crate) struct Routes {
     pub(crate) collections: u32,
     pub(crate) asked: u32,
     pub(crate) reached: u32,
+    /// Step S7: releases the pool applied, and release frames it did not (duplicate, stale,
+    /// early, malformed, a member of no such grant). The core counts its own reasons too.
+    pub(crate) released: u32,
+    pub(crate) unreleased: u32,
+    /// The core's receipt of each applied release, with how many of the grant's other two
+    /// members are still to be told (EDMI 16 notice), until both were.
+    notices: [Option<(ReleaseReceipt, u8)>; 3],
+    /// Releases that found every notice place taken: its two members were not told.
+    pub(crate) untold: u32,
 }
 
 /// The open reachability collection (Ruling 814): the core's reports for it, and which
@@ -236,6 +254,7 @@ impl Routes {
         Self {
             evidence: Evidence::default(), fallen: [0; MEMBERS], granted: [None; 3], clock: Instant::now(), #[cfg(test)] fixed: None,
             reports: 0, unreported: 0, hub: 0, grants: 0, room, term, wanted: false, asking: None, collections: 0, asked: 0, reached: 0,
+            released: 0, unreleased: 0, notices: [None, None, None], untold: 0,
         }
     }
 
@@ -258,6 +277,45 @@ impl consent::Coordinator {
         let taken = frame.len() == ROUTE_REPORT_BYTES && self.pool.accept_route_report(control, frame, now);
         if taken { self.routes.reports = self.routes.reports.saturating_add(1); } else { self.routes.unreported = self.routes.unreported.saturating_add(1); }
         true
+    }
+
+    /// A frame a member sent on its own control: a release (EDMI 16, step S7), or not.
+    /// Whether it was one, applied or not. Exact length before the core opens it. The core
+    /// frees the slot only for the exact current grant (term, roster, serial, nonce) and
+    /// only from one of its three members; a second release of it finds nothing.
+    pub(crate) fn heard_release(&mut self, control: &mut MemberControl, frame: &[u8]) -> bool {
+        if !frame.starts_with(RELEASE) { return false; }
+        let now = self.routes.now();
+        let receipt = (frame.len() == RELAY_RELEASE_BYTES).then(|| self.pool.accept_release(control, frame, now)).flatten();
+        let Some(receipt) = receipt else {
+            self.routes.unreleased = self.routes.unreleased.saturating_add(1);
+            return true;
+        };
+        self.routes.released = self.routes.released.saturating_add(1);
+        // The grant's entry goes on the next selection (its serial is no longer live).
+        match self.routes.notices.iter_mut().find(|place| place.is_none()) {
+            Some(place) => *place = Some((receipt, 2)),
+            None => self.routes.untold = self.routes.untold.saturating_add(1),
+        }
+        true
+    }
+
+    /// Release notices still to tell: their places.
+    pub(crate) fn notices(&self) -> usize { self.routes.notices.len() }
+
+    /// Whether notice `at` has a member left to tell.
+    pub(crate) fn notice_pending(&self, at: usize) -> bool { self.routes.notices.get(at).is_some_and(Option::is_some) }
+
+    /// Seal notice `at` for `control` (exact length). None when the control's member is not
+    /// one of the grant's other two members, or was told already: the core seals nothing and
+    /// spends nothing then.
+    pub(crate) fn seal_notice(&mut self, at: usize, control: &mut MemberControl, out: &mut [u8]) -> Option<usize> {
+        let place = self.routes.notices.get_mut(at)?;
+        let (receipt, left) = place.as_mut()?;
+        let n = receipt.seal_notice(control, out).filter(|n| *n == RELAY_RELEASE_BYTES)?;
+        *left -= 1;
+        if *left == 0 { *place = None; }
+        Some(n)
     }
 
     /// The evidence seam: what an approved source says of the members' legs.

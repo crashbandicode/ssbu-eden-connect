@@ -25,7 +25,7 @@ use std::net::SocketAddrV4;
 
 use eden_mainline_adapter::secure::{
     member_control::{MemberControl, Roster},
-    relay::{Consent, DirectLeg, RelayForwarder, MAX_FRAME},
+    relay::{Consent, DirectLeg, RelayForwarder, ReleaseKey, MAX_FRAME},
 };
 
 use crate::model::MEMBER_ID;
@@ -90,6 +90,11 @@ impl Forward {
 
     /// How many players this member relays for: the status line's N (0 or 2).
     pub(crate) fn relaying(&self) -> u8 { if self.members().is_some() { 2 } else { 0 } }
+
+    /// A release the coordinator told this member (EDMI 16, step S7): the grant it names
+    /// exactly, current or standby, ends with its queue. Whether one did; an older grant's
+    /// release changes nothing.
+    pub(crate) fn release(&mut self, key: ReleaseKey) -> bool { self.relay.apply_release(key) }
 
     /// Clears every grant and queued envelope (this member leaves).
     pub(crate) fn stop(&mut self) { self.relay.clear(); }

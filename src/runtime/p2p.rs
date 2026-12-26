@@ -216,6 +216,8 @@ struct GuestLinks {
     standby: Option<StandbyHost<super::Udp>>,
     /// The dropped relay envelope count last logged.
     via: u32,
+    /// The released relay grant count last logged (step S7).
+    released: u32,
 }
 
 /// Eden test seats only: the seat's file names the member whose direct path it drops. One
@@ -235,7 +237,7 @@ pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: N
     #[cfg(feature = "test-block-direct")]
     let pairs = block_direct(pairs);
     gate.link(pairs.inbox());
-    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None, via: 0 })
+    Box::new(GuestLinks { pairs, socket, visit, message: Vec::with_capacity(1 + MEMBER_ID + PAIR_FRAME), shown: (0, 0), utc: Utc::default(), followed: None, standby: None, via: 0, released: 0 })
 }
 
 impl GuestLinks {
@@ -273,6 +275,13 @@ impl GuestLinks {
         if crate::p2p::participant::log_drop(self.via, dropped) {
             self.via = dropped;
             event(&format!("p2p via dropped={dropped}"));
+        }
+        // Relay grants let go (step S7): one count-only line per change. The core's release
+        // window bounds how often this member sends one.
+        let released = self.pairs.released();
+        if released != self.released {
+            self.released = released;
+            event(&format!("p2p via released={released}"));
         }
     }
 }
