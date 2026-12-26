@@ -4343,7 +4343,10 @@ mod tests {
         // Off: one explicit withdrawal of what the coordinator took.
         room.members[0].pairs.relay_consent(false);
         let (offered, taken) = room.relay_turn(0, true);
-        assert!(offered.len() == 1 && intent(&taken[0]));
+        // Step S6: the snapshot names a consenting member, so the member's first route
+        // report (EDMI 15, zero spare with its row Off) follows the withdrawal.
+        assert!(offered.len() == 2 && intent(&taken[0]));
+        assert!(matches!(&taken[1], Wire::Host(frame) if frame.len() == eden_mainline_adapter::secure::relay::ROUTE_REPORT_BYTES && frame.starts_with(b"EDMI\x01\x0f")));
         assert!(room.relay_turn(0, true).0.is_empty());
         room.deliver(0, taken);
         assert!(!room.pooled(0));
