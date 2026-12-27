@@ -770,22 +770,28 @@ mod tests {
         assert_eq!(routes.datagram_check(OWNER, at(NAT1, 10025)), Err(DatagramMiss::Visit));
     }
 
-    /// The retail (Nintendo) preflight answer stays out of the visit in both directions.
     #[test]
-    fn the_retail_preflight_answer_stays_out_of_the_visit() {
+    fn a_game_datagram_sharing_a_service_address_stays_on_its_own_transport() {
+        use super::super::{visit_routes, Addresses, AUTH_NAME};
+        let retail_ip = Ipv4Addr::new(198, 51, 101, 9);
+        let pinned_ip = Ipv4Addr::new(203, 0, 114, 20);
+        let mut retail = Addresses::default();
+        retail.push(retail_ip);
+        let mut pando = Addresses::default();
+        pando.push(pinned_ip);
         let routes = PandoRoutes::new();
-        let nintendo = Ipv4Addr::new(198, 51, 101, 9);
-        let mut retail_only = [None; super::super::MAX_ADDRESSES];
-        retail_only[0] = Some(nintendo);
-        assert!(routes.publish_visit(OWNER, super::super::RouteSet { auth: AUTH, nat: [NAT1, NAT2], retail_only }));
-        assert_eq!(routes.datagram_check(OWNER, SocketAddrV4::new(nintendo, 10025)), Err(DatagramMiss::Retail));
-        assert_eq!(routes.record_handoff(OWNER, AUTH, 60001), Some(1));
-        assert_eq!(routes.datagram_check(OWNER, SocketAddrV4::new(nintendo, 7000)), Err(DatagramMiss::Retail));
-        assert!(routes.datagram(OWNER, SocketAddrV4::new(peer(1), 7000)).is_some());
-        // Withdrawal clears the exclusion with everything else; the next visit starts without it.
+        assert!(routes.publish_visit(OWNER, visit_routes(&retail, &pando).unwrap()));
+        let alias = SocketAddrV4::new(Ipv4Addr::new(10, 0, 5, 7), 60002);
+        let game = SocketAddrV4::new(retail_ip, 7000);
+        let generation = routes.record_mapped_handoff(OWNER, *alias.ip(), alias.port()).unwrap();
+        assert_eq!(routes.station_name(OWNER, AUTH_NAME.to_bytes()), Some(pinned_ip));
+        assert_eq!(routes.nat(OWNER, 1), Some(pinned_ip));
+        assert_eq!(routes.stream_url(OWNER, "https://10.0.5.7:60002/").unwrap().pinned(Some(generation)),
+                   Some(SocketAddrV4::new(pinned_ip, alias.port())));
+        assert_eq!(routes.stream(OWNER, "198.51.101.9", 7000), None);
+        assert_eq!([routes.datagram(OWNER, game), routes.datagram(OWNER, alias)], [Some(game), Some(alias)]);
         assert!(routes.clear(OWNER));
-        assert!(routes.publish(OWNER + 1, AUTH, [NAT1, NAT2]));
-        assert!(routes.datagram(OWNER + 1, SocketAddrV4::new(nintendo, 7000)).is_some());
+        assert_eq!([routes.datagram(OWNER, game), routes.datagram(OWNER, alias)], [None, None]);
     }
 
     #[test]
