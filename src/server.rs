@@ -2535,7 +2535,7 @@ mod tests {
     fn a_guests_addressed_broadcast_copy_reaches_exactly_the_member_it_names() {
         let mut server = Server::new(UdpSocket::bind("127.0.0.1:0").unwrap(), 24872, "pw", "Host").unwrap();
         let (a, b, c) = ([192, 168, 1, 2], [192, 168, 1, 3], [192, 168, 1, 4]);
-        for (peer, nick, ip) in [(PeerID(0), "A", a), (PeerID(1), "B", b), (PeerID(2), "C", c)] {
+        for (peer, nick, ip) in [(PeerID(0), "Alpha", a), (PeerID(1), "Bravo", b), (PeerID(2), "Charlie", c)] {
             assert_eq!(server.admit(peer, &join_request(nick, "pw")[1..]), Some(Ok(ip)));
         }
         let profile = server.profile;
