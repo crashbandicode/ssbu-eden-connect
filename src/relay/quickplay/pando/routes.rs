@@ -305,25 +305,20 @@ impl PandoRoutes {
         self.finish_station(owner, next, Ipv4Addr::UNSPECIFIED, 0, false)
     }
 
-    /// A WebSocket host and port of this visit: the exact auth name on `AUTH_PORT` is the
-    /// auth route, and only the IPv4 literal the game holds for the recorded Secure station
-    /// (`guest`) on its recorded port is that station, with its generation; its destination
-    /// is the station's `ip`. No other name, literal or address set (NAT, peers, the auth
-    /// address) stands in; anything else is None.
+    /// The auth URL uses the auth route. A Secure URL reaches the recorded station on its
+    /// handed-over port, by its literal or by a service name mapped to the pinned host.
     pub fn stream(&self, owner: u64, host: &str, port: u16) -> Option<Stream> {
         if port == AUTH_PORT && host.as_bytes() == super::AUTH_NAME.to_bytes() {
             return self.auth(owner).map(|ip| Stream { address: SocketAddrV4::new(ip, port), station: AUTH_STREAM });
         }
-        let literal = host.parse::<Ipv4Addr>().ok()?;
+        let literal = host.parse::<Ipv4Addr>().ok().or_else(|| self.station_name(owner, host.as_bytes()))?;
         self.secure(owner).filter(|station| station.guest == literal && station.port == port)
             .map(|station| Stream { address: SocketAddrV4::new(station.ip, port), station: station.generation })
     }
 
-    /// The NEX DNS check's station parser (P2 C16): the exact auth name (no case folding, no
-    /// root dot) is the auth route's address, as long as this visit owns the table. Any other
-    /// name, or no auth route, is None, and the game keeps its declined conversion.
+    /// Resolve a Nintendo station name from the owning visit's pinned route. No DNS lookup.
     pub fn station_name(&self, owner: u64, host: &[u8]) -> Option<Ipv4Addr> {
-        if host != super::AUTH_NAME.to_bytes() { return None; }
+        if !super::service_name(host) { return None; }
         self.auth(owner)
     }
 
@@ -342,7 +337,7 @@ impl PandoRoutes {
         if port == AUTH_PORT && host.as_bytes() == super::AUTH_NAME.to_bytes() {
             return self.stream(owner, host, port).ok_or(StreamNote::Route);
         }
-        if host.parse::<Ipv4Addr>().is_err() { return Err(StreamNote::Name); }
+        if host.parse::<Ipv4Addr>().is_err() && !super::service_name(host.as_bytes()) { return Err(StreamNote::Name); }
         self.stream(owner, host, port).ok_or(StreamNote::Station)
     }
 
@@ -446,7 +441,7 @@ mod tests {
         let station = Ipv4Addr::new(203, 0, 114, 20);
         let routes = PandoRoutes::new();
         assert!(routes.publish(OWNER, station, [NAT1, Ipv4Addr::UNSPECIFIED]));
-        let (address, form, handoff) = secure_endpoint(None, Some(b"prudps:/address=203.0.114.20;port=60001;sid=1")).unwrap();
+        let (address, form, handoff) = secure_endpoint(None, Some(b"prudps:/address=203.0.114.20;port=60001;sid=1"), |_| None).unwrap();
         assert_eq!((form, handoff), (StreamNote::SecureText, super::super::Handoff::Direct));
         assert_eq!(routes.record_handoff(OWNER + 1, *address.ip(), address.port()), None, "another visit");
         assert_eq!(routes.record_handoff(OWNER, *address.ip(), address.port()), Some(1));
@@ -454,7 +449,7 @@ mod tests {
         assert_eq!(routes.stream(OWNER, "203.0.114.20", 60001), Some(Stream { address, station: 1 }));
         assert_eq!(routes.stream(OWNER, "203.0.114.20", 60002), None, "only its port");
         // A later handoff with no usable station records nothing and revokes this one.
-        let missed = secure_endpoint(None, Some(b"prudps:/address=secure.example;port=60001")).unwrap_err();
+        let missed = secure_endpoint(None, Some(b"prudps:/address=secure.example;port=60001"), |_| None).unwrap_err();
         assert_eq!(missed, StreamNote::SecureName);
         assert_eq!(routes.record_handoff(OWNER, Ipv4Addr::UNSPECIFIED, 0), None);
         assert_eq!(routes.stream(OWNER, "203.0.114.20", 60001), None);
@@ -471,7 +466,7 @@ mod tests {
         use super::super::{secure_endpoint, visit::StreamNote, Handoff};
         let routes = PandoRoutes::new();
         let guest = Ipv4Addr::new(10, 0, 5, 7);
-        let (address, form, handoff) = secure_endpoint(None, Some(b"prudps:/address=10.0.5.7;port=60001;CID=1;PID=2;sid=1;stream=10;type=2")).unwrap();
+        let (address, form, handoff) = secure_endpoint(None, Some(b"prudps:/address=10.0.5.7;port=60001;CID=1;PID=2;sid=1;stream=10;type=2"), |_| None).unwrap();
         assert_eq!((address, form, handoff), (SocketAddrV4::new(guest, 60001), StreamNote::SecureText, Handoff::Mapped));
         // No visit: nothing recorded.
         assert_eq!(routes.record_mapped_handoff(OWNER, guest, 60001), None);
@@ -842,6 +837,9 @@ mod tests {
         assert!(routes.publish(OWNER, AUTH, [NAT1, NAT2]));
         let generation = routes.record_handoff(OWNER, AUTH, 12345).unwrap();
         for name in ["s.nintendo.net", "nintendo.com", "s.nintendowifi.net", "s.nintendo.co.jp"] {
+            let text = format!("prudps:/address={name};port=12345");
+            let (endpoint, _, _) = super::super::secure_endpoint(None, Some(text.as_bytes()), |host| routes.station_name(OWNER, host)).unwrap();
+            assert_eq!(endpoint, SocketAddrV4::new(AUTH, 12345));
             assert_eq!(routes.station_name(OWNER, name.as_bytes()), Some(AUTH));
             let stream = routes.stream(OWNER, name, 12345).unwrap();
             assert_eq!(stream.address, SocketAddrV4::new(AUTH, 12345));
@@ -855,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn the_station_parser_maps_only_the_exact_auth_name_of_the_owning_visit() {
+    fn the_station_parser_uses_the_owning_visits_pinned_address() {
         let name = super::super::AUTH_NAME.to_bytes();
         let routes = PandoRoutes::new();
         assert_eq!(routes.station_name(OWNER, name), None, "no visit");
@@ -869,7 +867,7 @@ mod tests {
         let short = &name[..name.len() - 1];
         let nul = super::super::AUTH_NAME.to_bytes_with_nul();
         let others: [&[u8]; 9] = [&upper, &dotted, short, nul, b"", b"g23380901-%.s.n.srv.nintendo.net",
-                                  b"pandoproject.net", b"nncs1-lp1.n.n.srv.nintendo.net", b"203.0.113.10"];
+                                  b"pandoproject.net", b"nintendo.net.example", b"203.0.113.10"];
         for other in others {
             assert_eq!(routes.station_name(OWNER, other), None, "{:?}", String::from_utf8_lossy(other));
         }

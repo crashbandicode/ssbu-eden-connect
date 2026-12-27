@@ -119,8 +119,9 @@ pub fn rewrite(input: &[u8], ip: Ipv4Addr, port: &dyn Fn(u16) -> Option<u16>,
     while let Some(found) = body[search..].windows(MARKER.len()).position(|w| w == MARKER) {
         let marker = search + found;
         search = marker + MARKER.len();
-        if marker < 2 { continue; }
+        if marker < cursor + 2 { continue; }
         let string = usize::from(u16_le(body, marker - 2)?);
+        if string < MARKER.len() { continue; }
         let Some(station) = body.get(marker..marker + string) else { continue };
         search = marker + string;
         if !needs_external(station) { continue; }

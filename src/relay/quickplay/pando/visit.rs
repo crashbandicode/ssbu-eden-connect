@@ -562,7 +562,7 @@ mod tests {
         assert!(record < after);
         assert!(body[after..].contains("account::pando_revoke_handoff(bound, generation)"));
         // Either form goes through the one pure classifier; every outcome is counted once.
-        assert!(body.contains("pando::secure_endpoint(cache, text)"));
+        assert!(body.contains("pando::secure_endpoint(cache, text, |name| account::pando_station_name(bound, name))"));
         assert_eq!(body.matches("pando_station_note(").count(), 2);
         // P2 C18: a local literal records through the mapped arm only, with the game's own
         // literal and port (the table supplies the destination); `form=mapped` is counted only

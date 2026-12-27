@@ -554,8 +554,7 @@ pub(in crate::runtime::quickplay) fn pando_convert(
     PROVIDER.routes.convert(bound.key(), literal)
 }
 
-/// `station_ip` hook, NEX DNS check: the exact auth name is this visit's auth route address
-/// (P2 C16); any other name is None. Lock-free, no allocation.
+/// Map a Nintendo station name to the owning visit's pinned host without a DNS lookup.
 pub(in crate::runtime::quickplay) fn pando_station_name(
     bound: crate::relay::quickplay::service::BoundService, host: &[u8],
 ) -> Option<std::net::Ipv4Addr> {

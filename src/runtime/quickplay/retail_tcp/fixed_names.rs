@@ -111,7 +111,7 @@ unsafe fn pando_secure_station(ctx: &InlineCtx, bound: BoundService) {
             use crate::relay::quickplay::pando;
             let cache = unsafe { station_cache(station) };
             let text = if pando::filled_cache(cache).is_some() { None } else { unsafe { station_text(station) } };
-            pando::secure_endpoint(cache, text)
+            pando::secure_endpoint(cache, text, |name| account::pando_station_name(bound, name))
         };
     // The text scan may have straddled expiry or retirement. Reject before publication.
     let found = if pando_login() != Some(bound) { Err(StreamNote::SecureOwner) } else { found };
@@ -194,9 +194,9 @@ fn pando_station_note(note: crate::relay::quickplay::pando::visit::StreamNote) {
 }
 
 /// The longest host the Pando station arm compares; the auth name is shorter.
-const STATION_NAME_MAX: usize = 64;
+const STATION_NAME_MAX: usize = 253;
 
-/// `station_ip`'s Pando name arm: the visit's auth route address for the exact auth name,
+/// `station_ip`'s Pando name arm: the visit's auth route address for a Nintendo service name,
 /// while this visit's login is live (the same check as the nsd arm, before and after the
 /// read, so retirement, a park, L3 or a new generation in between hands out nothing).
 /// Reads the caller's live C string byte by byte up to its NUL or the bound, onto the
@@ -251,8 +251,8 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
         }
         // A name (P2 C16). The NEX DNS check passes the auth name nsd gave this login; as
         // EdenNso does here, it becomes the visit's own auth route, so the game never
-        // falls back to GetAddrInfo (whose fence answers 8 -> 2306-0520). Only that exact
-        // name, only while this login is live, and only from this visit's routes; any
+        // falls back to GetAddrInfo (whose fence answers 8 -> 2306-0520). Only a reference service
+        // name, while this login is live, and only from this visit's routes; any
         // other name keeps the declined conversion and the resolver fence.
         match unsafe { pando_auth_station(visit, host) } {
             Some(ip) => {

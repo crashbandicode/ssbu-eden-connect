@@ -188,9 +188,15 @@ pub(super) unsafe fn pando_write(call: Write, conn: *mut c_void, data: *const c_
     let mut out = [0u8; station_rewrite::HEADER_MAX + station_rewrite::PAYLOAD_MAX];
     let written = station_rewrite::rewrite(input, external, &|local| account::pando_external_port(bound, local), &mut out)?;
     let rc = unsafe { call(conn, out.as_ptr().cast(), count, written as u32) };
-    if rc == 0 { unsafe { count.write(len) }; }
+    if rc != 0 { return Some(rc); }
+    // A prefix of the rebuilt frame has no corresponding offset in the title's input.
+    if unsafe { count.read() } != written as u32 {
+        unsafe { count.write(0) };
+        return Some(SSL_ERROR);
+    }
+    unsafe { count.write(len) };
     STREAM_NOTES.note(StreamNote::NatStation);
-    Some(rc)
+    Some(0)
 }
 
 unsafe extern "C" fn reject_context(_: usize, _: *mut c_void, _: usize) -> u32 {
