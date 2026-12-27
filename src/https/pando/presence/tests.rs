@@ -42,42 +42,111 @@ fn a_200_is_taken_whatever_its_body_and_400_or_401_sign_out() {
 }
 
 #[test]
-fn eden_if_either_fact_says_emulator_switch_only_if_both_say_console() {
+fn eden_if_any_fact_says_emulator_switch_only_if_all_three_say_console() {
     use Fact::*;
-    assert_eq!(detect(Emulator, Emulator), Detected::Eden);
-    assert_eq!(detect(Emulator, Console), Detected::Eden, "one fact covers our Eden");
-    assert_eq!(detect(Console, Emulator), Detected::Eden, "the other covers eden-nx");
-    assert_eq!(detect(Emulator, Unknown), Detected::Eden);
-    assert_eq!(detect(Unknown, Emulator), Detected::Eden);
-    assert_eq!(detect(Console, Console), Detected::Switch);
-    for (a, b) in [(Console, Unknown), (Unknown, Console), (Unknown, Unknown)] {
-        assert_eq!(detect(a, b), Detected::NotDetected, "{a:?} {b:?}");
+    let all = [Emulator, Console, Unknown];
+    for a in all { for b in all { for c in all {
+        let expected = if [a, b, c].contains(&Emulator) { Detected::Eden }
+            else if [a, b, c] == [Console; 3] { Detected::Switch } else { Detected::Unknown };
+        assert_eq!(detect([a, b, c]), expected, "{a:?} {b:?} {c:?}");
+    }}}
+    // The cases the facts were chosen for.
+    assert_eq!(detect([Emulator, Console, Emulator]), Detected::Eden, "our Eden");
+    assert_eq!(detect([Console, Console, Emulator]), Detected::Eden, "our Eden with the auth name in its NSO-LAN list");
+    assert_eq!(detect([Console, Emulator, Emulator]), Detected::Eden, "eden-nx");
+    assert_eq!(detect([Console, Console, Console]), Detected::Switch, "a console");
+    assert_eq!(detect([Console, Console, Unknown]), Detected::Unknown, "a console slid into Eden's window");
+    assert_eq!(Verdicts([Console, Emulator, Unknown]).line(), "pando presence facts A=console B=emulator C=unknown auto=eden");
+    assert_eq!(Verdicts([Console; 3]).line(), "pando presence facts A=console B=console C=console auto=switch");
+    assert_eq!(Verdicts([Unknown; 3]).line(), "pando presence facts A=unknown B=unknown C=unknown auto=not_detected");
+}
+
+fn fqdn(name: &[u8]) -> [u8; 256] {
+    let mut out = [0u8; 256];
+    out[..name.len()].copy_from_slice(name);
+    out
+}
+
+#[test]
+fn fact_a_reads_nsds_own_answer_to_the_environment_marker() {
+    assert_eq!(fact_a(Some(&fqdn(b"g23380901-lp1.s.n.srv.nintendo.net"))), Fact::Console);
+    assert_eq!(fact_a(Some(&fqdn(NSD_QUERY.to_bytes()))), Fact::Emulator);
+    for other in [&b""[..], b"g23380901-dd1.s.n.srv.nintendo.net", b"g23380901-lp1.s.n.srv.nintendo.net.", b"pandoproject.net"] {
+        assert_eq!(fact_a(Some(&fqdn(other))), Fact::Unknown, "{other:?}");
     }
+    assert_eq!(fact_a(Some(&[b'g'; 256])), Fact::Unknown, "no terminator");
+    assert_eq!(fact_a(None), Fact::Unknown, "nsd refused");
+}
+
+#[test]
+fn fact_b_is_mesospheres_answer_and_only_invalid_enum_value_says_emulator() {
+    assert_eq!((MESOSPHERE_META, INVALID_ENUM_VALUE), (65000, 1 | (120 << 9)));
+    assert_eq!(fact_b(Ok(0)), Fact::Console);
+    assert_eq!(fact_b(Ok(0x1234_5678)), Fact::Console);
+    assert_eq!(fact_b(Err(INVALID_ENUM_VALUE)), Fact::Emulator);
+    for other in [0xE401, 0xF201, 0xFA01, 1] { assert_eq!(fact_b(Err(other)), Fact::Unknown, "{other:#x}"); }
+}
+
+#[test]
+fn fact_c_is_edens_fixed_window_against_a_2_mib_slide() {
+    const ASLR: u64 = 0x800_0000;
+    // Both Edens: 0x8000_0000 + (random << 12) & 0xff_f000, also with a direct-map base.
+    for base in [0, 0x40_0000_0000u64] {
+        for offset in [0x1000u64, 0x12_3000, 0xff_f000] {
+            assert_eq!(fact_c(base + 0x8000_0000 + offset, base + ASLR), Fact::Emulator, "{base:#x} {offset:#x}");
+        }
+        // An offset that happens to be 2 MiB aligned says nothing.
+        for offset in [0, 0x20_0000, 0xe0_0000] {
+            assert_eq!(fact_c(base + 0x8000_0000 + offset, base + ASLR), Fact::Unknown, "{offset:#x}");
+        }
+    }
+    // A console: any multiple of 2 MiB over the region.
+    for slide in [0u64, 1, 2, 0x3bf, 0x3c8, 100_000] {
+        assert_eq!(fact_c(ASLR + slide * (2 << 20), ASLR), Fact::Console, "{slide}");
+    }
+    // A console slid into Eden's window says nothing; so does anything else.
+    assert_eq!(fact_c(ASLR + 0x3c0 * (2 << 20), ASLR), Fact::Unknown);
+    assert_eq!(fact_c(ASLR + 0x7900_1000, ASLR), Fact::Unknown);
+    assert_eq!(fact_c(ASLR - 0x1000, ASLR), Fact::Unknown, "below the region");
+}
+
+#[test]
+fn the_walk_finds_the_first_module_and_stops_on_anything_unexpected() {
+    // Free, then rtld (text, rodata, data), then main's text at 0x8010_5000.
+    let map = [(0u64, 0x8010_0000u64, 0u32), (0x8010_0000, 0x3000, 3), (0x8010_3000, 0x1000, 4), (0x8010_4000, 0x1000, 4)];
+    let query = |at: u64| map.iter().copied().find(|(base, size, _)| at >= *base && at < base + size);
+    assert_eq!(first_code_start(0x8010_5000, query), Some(0x8010_0000));
+    assert_eq!(first_code_start(0x8010_5000, |_| None), None, "a step that cannot be read");
+    assert_eq!(first_code_start(0x8010_5000, |at| Some((at & !0xfff, 0x10, 3))), None, "a mapping that does not end here");
+    let mut steps = 0;
+    assert_eq!(first_code_start(0x1_0000_0000, |at| { steps += 1; Some((at + 1 - 0x1000, 0x1000, 3)) }), None, "bounded");
+    assert_eq!(steps, 64);
+    assert_eq!(first_code_start(0x1000, |_| Some((0, 0x1000, 3))), Some(0), "the bottom of the space");
 }
 
 #[test]
 fn the_players_choice_wins_and_auto_without_a_detection_reports_nothing() {
-    for detected in [Detected::Eden, Detected::Switch, Detected::NotDetected] {
+    for detected in [Detected::Eden, Detected::Switch, Detected::Unknown] {
         assert_eq!(platform(Choice::Eden, detected), Some(Platform::Eden));
         assert_eq!(platform(Choice::Switch, detected), Some(Platform::Switch));
     }
     assert_eq!(platform(Choice::Auto, Detected::Eden), Some(Platform::Eden));
     assert_eq!(platform(Choice::Auto, Detected::Switch), Some(Platform::Switch));
-    assert_eq!(platform(Choice::Auto, Detected::NotDetected), None);
+    assert_eq!(platform(Choice::Auto, Detected::Unknown), None);
     assert_eq!(row(Choice::Auto, Detected::Eden), "Shown on Pando as: Auto (Eden)");
-    assert_eq!(row(Choice::Auto, Detected::NotDetected), "Shown on Pando as: Auto (not detected)");
+    assert_eq!(row(Choice::Auto, Detected::Unknown), "Shown on Pando as: Auto (not detected)");
     assert_eq!(row(Choice::Eden, Detected::Switch), "Shown on Pando as: Eden");
     assert_eq!(row(Choice::Switch, Detected::Eden), "Shown on Pando as: Switch");
     // Before anything is read or found: Auto, not detected, nothing reported. No test writes
     // the shared one.
-    assert_eq!((SHOWN.choice(), SHOWN.detected(), SHOWN.platform()), (Choice::Auto, Detected::NotDetected, None));
+    assert_eq!((SHOWN.choice(), SHOWN.detected(), SHOWN.platform()), (Choice::Auto, Detected::Unknown, None));
     let shown = Shown::new();
-    assert_eq!((shown.choice(), shown.detected(), shown.platform()), (Choice::Auto, Detected::NotDetected, None));
+    assert_eq!((shown.choice(), shown.detected(), shown.platform()), (Choice::Auto, Detected::Unknown, None));
     shown.set_detected(Detected::Switch);
     assert_eq!(shown.platform(), Some(Platform::Switch));
     shown.set_choice(Choice::Eden);
     assert_eq!((shown.platform(), shown.row()), (Some(Platform::Eden), "Shown on Pando as: Eden"));
-    for text in [row(Choice::Auto, Detected::NotDetected), row(Choice::Eden, Detected::Eden)] {
+    for text in [row(Choice::Auto, Detected::Unknown), row(Choice::Eden, Detected::Eden)] {
         assert!(!text.to_ascii_lowercase().contains("refus"));
     }
 }

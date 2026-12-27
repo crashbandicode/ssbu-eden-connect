@@ -4,7 +4,7 @@
 //! `relay::quickplay::pando::visit`; no line here names a host, account or address.
 use super::{BoundService, ServiceId};
 use crate::helper::Runner;
-use crate::https::pando::{counts::{Counts, Poll}, live::{Fresh, Outcome}, presence::{Report, Schedule, SHOWN}, Answer};
+use crate::https::pando::{counts::{Counts, Poll}, live::{Fresh, Outcome}, presence::{detect, Fact, Report, Schedule, Verdicts, SHOWN}, Answer};
 use crate::relay::quickplay::pando::{visit::{secure_line, Jobs, OpenFailure, Renewal, Stage, STREAM_NOTES}, RouteSet, StationClass};
 use std::{io, sync::{Mutex, MutexGuard, PoisonError}};
 
@@ -79,7 +79,9 @@ pub(super) fn service(bound: BoundService, key: u64, stage: &mut Stage<Box<Prepa
 struct Live { key: u64, renewal: Renewal, streams: [u32; crate::relay::quickplay::pando::visit::NOTE_CLASSES], counts: Poll, presence: Schedule }
 /// One job of the visit's helper: a renewal of the account jobs, a presence report, or Pando's
 /// public counts.
-enum Job { Renewal(Outcome), Presence(Report, Answer<()>), Counts(Option<Counts>) }
+enum Job { Renewal(Outcome), Facts([Fact; 3]), Presence(Report, Answer<()>), Counts(Option<Counts>) }
+/// Ruling 1000: the three facts are read once per boot, at the first Pando arrival.
+static FACTS_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 /// The renewal's account jobs and the counts request, on one helper thread kept for good; the
 /// answer names its key.
@@ -106,7 +108,12 @@ fn renew(bound: BoundService, key: u64) {
     let mut jobs = jobs();
     if jobs.is_finished() {
         // An answer for an earlier visit is dropped.
-        match jobs.join().filter(|(owner, _)| *owner == key) {
+        // The facts belong to the boot, not the visit: they are taken whichever visit read them.
+        let finished = jobs.join().map(|(owner, job)| match job {
+            Job::Facts(facts) => (key, Job::Facts(facts)),
+            job => (owner, job),
+        });
+        match finished.filter(|(owner, _)| *owner == key) {
             // Ruling 987 C: an answer that could not be read changes nothing; the shown numbers
             // age out after 90 s.
             Some((_, Job::Counts(counts))) => {
@@ -126,7 +133,15 @@ fn renew(bound: BoundService, key: u64) {
             if let Some(line) = line { crate::runtime::event(line); }
             }
             // Ruling 994 A: the class of the report and of its answer only.
-            Some((_, Job::Presence(report, answer))) => crate::runtime::event(presence_line(report, &answer)),
+            Some((_, Job::Presence(report, answer))) => {
+                let line = presence_line(report, &answer);
+                crate::runtime::event(line);
+            }
+            // Ruling 1000: the verdicts only; Auto follows them from the next pass.
+            Some((_, Job::Facts(facts))) => {
+                SHOWN.set_detected(detect(facts));
+                crate::runtime::event(&Verdicts(facts).line());
+            }
             None => {}
         }
     }
@@ -135,6 +150,12 @@ fn renew(bound: BoundService, key: u64) {
         if !started {
             if let Some(line) = visit.renewal.failed(now) { crate::runtime::event(line); }
         }
+    }
+    // Ruling 1000: the facts once, before the first report (nsd is up once Pando has arrived).
+    if jobs.is_none() && !FACTS_READ.swap(true, std::sync::atomic::Ordering::AcqRel)
+        && !jobs.start("ssc-pando-renew", Some(64 * 1024), move || (key, Job::Facts(super::platform_facts::read())))
+    {
+        FACTS_READ.store(false, std::sync::atomic::Ordering::Release);
     }
     // Ruling 994 A: where the player is shown, on arrival, on a change and every 60 s; status 0
     // once when a park or switch begins. Best effort: it waits for no job and holds no switch.

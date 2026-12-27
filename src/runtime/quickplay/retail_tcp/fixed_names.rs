@@ -52,6 +52,19 @@ unsafe extern "C" fn nsd(out: *mut u8, input: *const u8) -> u32 {
     0
 }
 
+/// nsd's own answer to the presence detection's query (Ruling 1000, fact A), through the SDK
+/// function the game's import was taken from, so SSC's arms above never answer it. Helper
+/// thread only. None when the SDK function was not qualified or nsd refused.
+pub(in crate::runtime) fn sdk_resolve(query: &CStr) -> Option<[u8; 256]> {
+    let original = ORIGINAL_NSD.get()?;
+    let bytes = query.to_bytes_with_nul();
+    if bytes.len() > 256 { return None; }
+    let mut input = [0u8; 256];
+    input[..bytes.len()].copy_from_slice(bytes);
+    let mut out = [0u8; 256];
+    (unsafe { original(out.as_mut_ptr(), input.as_ptr()) } == 0).then_some(out)
+}
+
 pub(super) fn selected() -> Option<BoundService> {
     match service_scope() {
         ServiceScope::Private(bound) if bound.service == ServiceId::EdenNso => Some(bound),

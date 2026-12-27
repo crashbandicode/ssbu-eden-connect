@@ -4,6 +4,7 @@ pub(in crate::runtime) use account::now_seconds as pando_seconds;
 mod eden_nso;
 pub(in crate::runtime) mod pando;
 mod pando_visit;
+mod platform_facts;
 pub(super) mod teardown;
 mod teardown_native;
 mod nat_pair;

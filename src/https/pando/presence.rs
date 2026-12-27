@@ -4,9 +4,9 @@
 //! after two minutes, and status 0 on leaving. The ID's spelling is what the site reads as the
 //! platform (19 paired reads, Ruling 990 C): capital = Eden, small = Switch.
 //!
-//! Where SSC runs comes from two read-only facts (Ruling 996 E): Eden if either says emulator,
-//! Switch only if both say console, otherwise not detected; nothing is reported then until the
-//! player chooses. The player's choice (Auto, Eden, Switch) is a small file in SSC's card folder
+//! Where SSC runs comes from three read-only facts (Ruling 1000): Eden if any says emulator,
+//! Switch only if all three say console, otherwise not detected; nothing is reported then
+//! until the player chooses. The player's choice (Auto, Eden, Switch) is a small file in SSC's card folder
 //! and wins over the detection.
 use super::{Answer, Session, USER_AGENT};
 use crate::https::Scratch;
@@ -64,15 +64,97 @@ pub(crate) enum Fact { Emulator, Console, Unknown }
 
 /// What Auto found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Detected { NotDetected = 0, Eden = 1, Switch = 2 }
+pub(crate) enum Detected { Unknown = 0, Eden = 1, Switch = 2 }
 
-/// Ruling 996 E: Eden if either fact says emulator, Switch only if both say console.
-pub(crate) const fn detect(first: Fact, second: Fact) -> Detected {
-    match (first, second) {
-        (Fact::Emulator, _) | (_, Fact::Emulator) => Detected::Eden,
-        (Fact::Console, Fact::Console) => Detected::Switch,
-        _ => Detected::NotDetected,
+impl Fact {
+    const fn word(self) -> &'static str {
+        match self { Self::Emulator => "emulator", Self::Console => "console", Self::Unknown => "unknown" }
     }
+}
+
+/// Ruling 1000: Eden if any fact says emulator, Switch only if all three say console.
+pub(crate) fn detect(facts: [Fact; 3]) -> Detected {
+    if facts.contains(&Fact::Emulator) { Detected::Eden }
+    else if facts == [Fact::Console; 3] { Detected::Switch }
+    else { Detected::Unknown }
+}
+
+/// The three verdicts, A, B and C.
+pub(crate) struct Verdicts(pub [Fact; 3]);
+
+impl Verdicts {
+    /// The events.log line of the detection: the verdict per fact and the result, never a value.
+    pub(crate) fn line(&self) -> String {
+        let facts = self.0;
+        let found = match detect(facts) { Detected::Eden => "eden", Detected::Switch => "switch", Detected::Unknown => "not_detected" };
+        format!("pando presence facts A={} B={} C={} auto={found}", facts[0].word(), facts[1].word(), facts[2].word())
+    }
+}
+
+/// Fact A: the name nsd gives for the game's auth name with its environment marker, read
+/// through the SDK itself (not the game's import, which SSC answers while Pando is selected).
+/// The console's nsd answers `-lp1.`; our Eden gives the marker back unless its NSO-LAN list
+/// names the host (`nso_lan.cpp` ResolveServiceName); eden-nx answers `lp1` (`nsd.cpp`).
+pub(crate) const NSD_QUERY: &std::ffi::CStr = c"g23380901-%.s.n.srv.nintendo.net";
+
+pub(crate) fn fact_a(answer: Option<&[u8; 256]>) -> Fact {
+    let Some(name) = answer.and_then(|out| std::ffi::CStr::from_bytes_until_nul(out).ok()) else { return Fact::Unknown };
+    let name = name.to_bytes();
+    if name == b"g23380901-lp1.s.n.srv.nintendo.net" { Fact::Console }
+    else if name == NSD_QUERY.to_bytes() { Fact::Emulator }
+    else { Fact::Unknown }
+}
+
+/// Fact B: `svcGetInfo(65000, 0)`, Mesosphere's kernel version. Atmosphere and our Eden answer
+/// it; eden-nx has no such case and returns InvalidEnumValue. Any other error says nothing.
+pub(crate) const MESOSPHERE_META: u32 = 65000;
+/// The kernel's InvalidEnumValue (module 1, description 120).
+pub(crate) const INVALID_ENUM_VALUE: u32 = 0xF001;
+
+pub(crate) const fn fact_b(answer: Result<u64, u32>) -> Fact {
+    match answer {
+        Ok(_) => Fact::Console,
+        Err(INVALID_ENUM_VALUE) => Fact::Emulator,
+        Err(_) => Fact::Unknown,
+    }
+}
+
+/// Fact C: where the first code module starts, from the start of the ASLR region. Both Edens
+/// put a 39-bit program's code at 0x8000_0000 + a page-aligned offset under 16 MiB, past a
+/// region that starts at 0x800_0000 (both shifted alike by the direct-map base on a native
+/// CPU); a console's loader slides it by a random multiple of 2 MiB over the whole region.
+pub(crate) const EDEN_CODE: std::ops::Range<u64> = 0x7800_0000..0x7900_0000;
+const SLIDE_UNIT: u64 = 2 << 20;
+
+pub(crate) const fn fact_c(code_start: u64, aslr_start: u64) -> Fact {
+    let Some(distance) = code_start.checked_sub(aslr_start) else { return Fact::Unknown };
+    let eden = distance >= EDEN_CODE.start && distance < EDEN_CODE.end;
+    let slid = distance % SLIDE_UNIT == 0;
+    match (eden, slid) {
+        (true, false) => Fact::Emulator,
+        (false, true) => Fact::Console,
+        _ => Fact::Unknown,
+    }
+}
+
+/// Memory states of a module's mappings (`svc::MemoryState` Code and CodeData).
+const CODE_STATES: [u32; 2] = [0x03, 0x04];
+/// The most mappings walked back; a module has three or four.
+const WALK_LIMIT: usize = 64;
+
+/// The start of the first of the contiguous code mappings that end at `from` (the main
+/// module's text), one `query` (base, size, state) per step, bounded. None if a step cannot
+/// be read, or the walk does not end within the bound.
+pub(crate) fn first_code_start(from: u64, mut query: impl FnMut(u64) -> Option<(u64, u64, u32)>) -> Option<u64> {
+    let mut start = from;
+    for _ in 0..WALK_LIMIT {
+        let Some(before) = start.checked_sub(1) else { return Some(start) };
+        let (base, size, state) = query(before)?;
+        if base.checked_add(size) != Some(start) || base >= start { return None; }
+        if !CODE_STATES.contains(&state) { return Some(start); }
+        start = base;
+    }
+    None
 }
 
 /// The player's choice on the menu row.
@@ -90,7 +172,7 @@ pub(crate) const fn platform(choice: Choice, detected: Detected) -> Option<Platf
     match (choice, detected) {
         (Choice::Eden, _) | (Choice::Auto, Detected::Eden) => Some(Platform::Eden),
         (Choice::Switch, _) | (Choice::Auto, Detected::Switch) => Some(Platform::Switch),
-        (Choice::Auto, Detected::NotDetected) => None,
+        (Choice::Auto, Detected::Unknown) => None,
     }
 }
 
@@ -99,7 +181,7 @@ pub(crate) const fn row(choice: Choice, detected: Detected) -> &'static str {
     match (choice, detected) {
         (Choice::Auto, Detected::Eden) => "Shown on Pando as: Auto (Eden)",
         (Choice::Auto, Detected::Switch) => "Shown on Pando as: Auto (Switch)",
-        (Choice::Auto, Detected::NotDetected) => "Shown on Pando as: Auto (not detected)",
+        (Choice::Auto, Detected::Unknown) => "Shown on Pando as: Auto (not detected)",
         (Choice::Eden, _) => "Shown on Pando as: Eden",
         (Choice::Switch, _) => "Shown on Pando as: Switch",
     }
@@ -152,7 +234,7 @@ impl Shown {
     }
 
     pub(crate) fn detected(&self) -> Detected {
-        match self.detected.load(Acquire) { 1 => Detected::Eden, 2 => Detected::Switch, _ => Detected::NotDetected }
+        match self.detected.load(Acquire) { 1 => Detected::Eden, 2 => Detected::Switch, _ => Detected::Unknown }
     }
 
     pub(crate) fn platform(&self) -> Option<Platform> { platform(self.choice(), self.detected()) }
