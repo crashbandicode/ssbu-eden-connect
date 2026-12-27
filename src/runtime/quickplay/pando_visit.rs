@@ -4,7 +4,7 @@
 //! `relay::quickplay::pando::visit`; no line here names a host, account or address.
 use super::{BoundService, ServiceId};
 use crate::helper::Runner;
-use crate::https::pando::live::{Fresh, Outcome};
+use crate::https::pando::{counts::{Counts, Poll}, live::{Fresh, Outcome}, presence::{detect, Delivery, Fact, Report, Schedule, Verdicts, SHOWN}, Answer};
 use crate::relay::quickplay::pando::{visit::{secure_line, Jobs, OpenFailure, Renewal, Stage, STREAM_NOTES}, RouteSet, StationClass};
 use std::{io, sync::{Mutex, MutexGuard, PoisonError}};
 
@@ -66,20 +66,29 @@ pub(super) fn service(bound: BoundService, key: u64, stage: &mut Stage<Box<Prepa
     let streams = STREAM_NOTES.snapshot();
     super::switch::publish_ready(key)?;
     stage.published();
-    *live() = Some(Live { key, renewal: Renewal::new(renew_at, expires_at), streams });
+    // Arrival: the first counts request goes out on the next pass at Main or our menu, and the
+    // first presence report as soon as the helper is free (the saved choice is read here).
+    SHOWN.set_choice(crate::https::pando::presence::stored(std::path::Path::new(super::super::P2P_ROOT)));
+    *live() = Some(Live { key, renewal: Renewal::new(renew_at, expires_at), streams, counts: Poll::new(), presence: Schedule::new() });
     crate::runtime::event(Jobs::Ok.line());
     Ok(Some(bound.service))
 }
 
 /// The live visit's renewal, and the `pando stream` classes it already wrote (P2 C15). Editor
 /// thread only; no hook takes this lock (the hooks only count, in `STREAM_NOTES`).
-struct Live { key: u64, renewal: Renewal, streams: [u32; crate::relay::quickplay::pando::visit::NOTE_CLASSES] }
+struct Live { key: u64, renewal: Renewal, streams: [u32; crate::relay::quickplay::pando::visit::NOTE_CLASSES], counts: Poll, presence: Schedule }
+/// One job of the visit's helper: a renewal of the account jobs, a presence report, or Pando's
+/// public counts.
+enum Job { Renewal(Outcome), Facts([Fact; 3]), Presence(Report, Answer<()>), Counts(Option<Counts>) }
+/// Ruling 1000: the three facts are read once per boot, at the first Pando arrival.
+static FACTS_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LIVE: Mutex<Option<Live>> = Mutex::new(None);
-/// The renewal's account jobs, on one helper thread kept for good; the answer names its key.
-static JOBS: Mutex<Runner<(u64, Outcome)>> = Mutex::new(Runner::new());
+/// The renewal's account jobs and the counts request, on one helper thread kept for good; the
+/// answer names its key.
+static JOBS: Mutex<Runner<(u64, Job)>> = Mutex::new(Runner::new());
 
 fn live() -> MutexGuard<'static, Option<Live>> { LIVE.lock().unwrap_or_else(PoisonError::into_inner) }
-fn jobs() -> MutexGuard<'static, Runner<(u64, Outcome)>> { JOBS.lock().unwrap_or_else(PoisonError::into_inner) }
+fn jobs() -> MutexGuard<'static, Runner<(u64, Job)>> { JOBS.lock().unwrap_or_else(PoisonError::into_inner) }
 
 /// Editor pass while the visit is published: the Secure class line once per generation, a
 /// finished renewal's answer, and a new renewal when due (D4: signed out or barred stops it,
@@ -96,10 +105,23 @@ fn renew(bound: BoundService, key: u64) {
     }
     // How SSC answered the game's WebSockets since the last pass: one line per class.
     STREAM_NOTES.report(&mut visit.streams, |line| crate::runtime::event(line));
+    // Ruling 996 D: from the request to park on, no counts request starts and no answer is shown.
+    let parking = super::teardown::park_phase_number() != 0;
     let mut jobs = jobs();
     if jobs.is_finished() {
         // An answer for an earlier visit is dropped.
-        if let Some((_, outcome)) = jobs.join().filter(|(owner, _)| *owner == key) {
+        // The facts belong to the boot, not the visit: they are taken whichever visit read them.
+        let finished = jobs.join().map(|(owner, job)| match job {
+            Job::Facts(facts) => (key, Job::Facts(facts)),
+            job => (owner, job),
+        });
+        match finished.filter(|(owner, _)| *owner == key) {
+            // Ruling 987 C: an answer that could not be read changes nothing; the shown numbers
+            // age out after 90 s.
+            Some((_, Job::Counts(counts))) => {
+                if let Some(counts) = counts.filter(|_| !parking) { crate::net_state::TAPS.pando_counts(counts, crate::runtime::mode_provider::now_ms()); }
+            }
+            Some((_, Job::Renewal(outcome))) => {
             let revoke = || super::account::revoke_pando_login(bound);
             let line = match outcome {
                 Outcome::Fresh(fresh) => match super::account::publish_pando(bound, &fresh) {
@@ -111,13 +133,76 @@ fn renew(bound: BoundService, key: u64) {
                 Outcome::Failed => visit.renewal.failed(now),
             };
             if let Some(line) = line { crate::runtime::event(line); }
+            }
+            // Ruling 994 A: the class of the report and of its answer only.
+            Some((_, Job::Presence(report, answer))) => {
+                // Ruling 1003 D2: only a report the site took counts as sent; any other is due
+                // again after 30 s.
+                let delivery = if matches!(answer, Answer::Ok(())) { Delivery::Sent } else { Delivery::Failed };
+                visit.presence.outcome(now, report, delivery);
+                let line = presence_line(report, &answer);
+                crate::runtime::event(line);
+            }
+            // Ruling 1000: the verdicts only; Auto follows them from the next pass.
+            Some((_, Job::Facts(facts))) => {
+                SHOWN.set_detected(detect(facts));
+                crate::runtime::event(&Verdicts(facts).line());
+            }
+            None => {}
         }
     }
     if jobs.is_none() && visit.renewal.due(now) {
-        let started = account_jobs().is_some_and(|run| jobs.start("ssc-pando-renew", Some(64 * 1024), move || (key, run())));
+        let started = account_jobs().is_some_and(|run| jobs.start("ssc-pando-renew", Some(64 * 1024), move || (key, Job::Renewal(run()))));
         if !started {
             if let Some(line) = visit.renewal.failed(now) { crate::runtime::event(line); }
         }
+    }
+    // Ruling 1000: the facts once, before the first report (nsd is up once Pando has arrived).
+    if jobs.is_none() && !FACTS_READ.swap(true, std::sync::atomic::Ordering::AcqRel)
+        && !jobs.start("ssc-pando-renew", Some(64 * 1024), move || (key, Job::Facts(super::platform_facts::read())))
+    {
+        FACTS_READ.store(false, std::sync::atomic::Ordering::Release);
+    }
+    // Ruling 994 A: where the player is shown, on arrival, on a change and every 60 s; status 0
+    // when nothing is to be shown any more. It holds no park and no switch: from the request to
+    // park on no report starts (one could not finish before the seal without holding it; the
+    // site forgets a report by itself), and a report goes to the address this visit pinned for
+    // the origin, so nothing is looked up. The game's own teardown after an Online session is
+    // not a leaving.
+    if jobs.is_none() && !parking {
+        if let Some(report) = visit.presence.due(now, SHOWN.platform(), false) {
+            let serial = super::super::https_probe::trial_serial();
+            let started = if let (Some(account), Some(host)) = (super::pando_account_visit(), super::account::pando_auth(bound)) {
+                jobs.start("ssc-pando-renew", Some(64 * 1024), move || {
+                    (key, Job::Presence(report, super::super::https_probe::pando_visit_presence(account, serial, report, host)))
+                })
+            } else { false };
+            // A report that could not start never went out: due again after 30 s.
+            if !started { visit.presence.outcome(now, report, Delivery::NotStarted); }
+        }
+    }
+    // Ruling 987 C: Pando's counts, only at Main or in our menu (never searching, in an arena,
+    // at character select or in a match): on arrival, then every 30 s. Anonymous, inside this visit.
+    // The request goes to the address this visit pinned for the origin: nothing is looked up.
+    if jobs.is_none() && visit.counts.due(now, crate::runtime::local_scene::main_menu(), parking) {
+        let serial = super::super::https_probe::trial_serial();
+        if let (Some(account), Some(host)) = (super::pando_account_visit(), super::account::pando_auth(bound)) {
+            jobs.start("ssc-pando-renew", Some(64 * 1024), move || {
+                (key, Job::Counts(super::super::https_probe::pando_visit_counts(account, serial, host)))
+            });
+        }
+    }
+}
+
+/// The events.log line of one presence report: its kind and the answer's class, nothing else.
+fn presence_line(report: Report, answer: &Answer<()>) -> &'static str {
+    match (report, answer) {
+        (Report::Playing(_), Answer::Ok(())) => "pando presence shown ok",
+        (Report::Playing(_), Answer::SignedOut) => "pando presence shown signed_out",
+        (Report::Playing(_), Answer::Failed) => "pando presence shown failed",
+        (Report::Offline, Answer::Ok(())) => "pando presence offline ok",
+        (Report::Offline, Answer::SignedOut) => "pando presence offline signed_out",
+        (Report::Offline, Answer::Failed) => "pando presence offline failed",
     }
 }
 
@@ -126,4 +211,6 @@ fn renew(bound: BoundService, key: u64) {
 pub(super) fn retired(key: u64) {
     let mut live = live();
     if live.as_ref().is_some_and(|visit| visit.key == key) { *live = None; }
+    // Ruling 987 C: parking or switching withdraws Pando's counts; an answer still out is dropped.
+    crate::net_state::TAPS.withdraw_pando();
 }

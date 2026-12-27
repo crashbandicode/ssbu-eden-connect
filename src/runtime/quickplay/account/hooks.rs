@@ -600,6 +600,13 @@ pub(in crate::runtime::quickplay) fn pando_external_port(
     PROVIDER.routes.external_port(bound.key(), local)
 }
 
+/// The address this visit pinned for Pando's account origin at its selection. Lock-free.
+pub(in crate::runtime::quickplay) fn pando_auth(
+    bound: crate::relay::quickplay::service::BoundService,
+) -> Option<std::net::Ipv4Addr> {
+    PROVIDER.routes.auth(bound.key())
+}
+
 /// Pia's NAT name lookup: NAT address `index` (0 primary, 1 secondary); unknown is None. Lock-free.
 pub(in crate::runtime::quickplay) fn pando_nat(
     bound: crate::relay::quickplay::service::BoundService, index: usize,

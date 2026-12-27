@@ -532,11 +532,25 @@ impl Editor {
         if generation!=visit {
             REQUEST.finished(generation); return;
         }
-        if super::quickplay::private_owner_present()
-            && action != Action::OpenSmashMenu as u8 && action != Action::InternalOnline as u8 {
+        use crate::form_input::Route;
+        let routed = crate::form_input::route(action, super::https_probe::pando_page(), super::quickplay::private_owner_present());
+        // A route that opens no keyboard ends the request here, so a field-kind row frees the page.
+        if routed.finishes_now() { REQUEST.finished(generation); }
+        match routed {
             // The private visit owns this editor through terminal cleanup.
-            REQUEST.finished(generation);
-            return;
+            Route::Owned => return,
+            // Ruling 994 A4: on Pando's page the fourth row is "Shown on Pando as". A press writes
+            // the next choice; the visit's helper reports it on its next pass.
+            Route::PandoShownAs => {
+                use crate::https::pando::presence;
+                let (choice, written) = presence::step(std::path::Path::new(super::P2P_ROOT));
+                presence::SHOWN.set_choice(choice);
+                if written.is_err() { super::event("pando presence choice write=error"); }
+                self.publish(presence::SHOWN.row());
+                return;
+            }
+            Route::PandoHelperNote => { self.publish("Pando uses the PC helper"); return; }
+            Route::Editor => {}
         }
         match action {
             n if n == Action::SoloSettings as u8 || n == Action::SoloService as u8 => {
@@ -660,6 +674,10 @@ impl Editor {
                 // Back to the menu and Account again toggles OpenSmash / Pando.
                 let pando = self.editing_account && !super::https_probe::pando_page();
                 super::https_probe::set_pando_page(pando);
+                if pando {
+                    use crate::https::pando::presence;
+                    presence::SHOWN.set_choice(presence::stored(std::path::Path::new(super::P2P_ROOT)));
+                }
                 self.official=None; self.code=None;
                 erase(&mut self.password);
                 self.editing_account=true;
@@ -681,8 +699,6 @@ impl Editor {
                 };
                 self.publish(self.account_note);
             }
-            n if self.editing_account && (n==Action::Email as u8 || n==Action::AccountPassword as u8)
-                && super::https_probe::pando_page() => self.publish("Pando uses the PC helper"),
             n if n==Action::Email as u8 && self.editing_account => self.edit(Field::Email),
             n if n==Action::AccountPassword as u8 && self.editing_account => self.edit(Field::AccountPassword),
             n if n==Action::FewerSeats as u8 || n==Action::MoreSeats as u8 => {

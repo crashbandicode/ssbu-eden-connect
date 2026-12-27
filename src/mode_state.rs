@@ -10,8 +10,8 @@ use core::{
 };
 
 use crate::{
-    dashboard_layout::{count_text, BannerMode, BANNER_BYTES},
-    net_state::{AutoRegion, Online, Turn},
+    dashboard_layout::{count_text, pando_card_text, BannerMode, BANNER_BYTES},
+    net_state::{AutoRegion, Online, PandoCounts, Turn},
     relay::quickplay::service::{
         switching::Cause,
         BUILT_IN_ROWS, FILE_ROWS, SERVICES,
@@ -187,6 +187,10 @@ impl core::fmt::Display for Quoted<'_> {
 
 const CODE_BITS: u32 = 16;
 const CODE_MASK: u64 = (1 << CODE_BITS) - 1;
+/// In a recorded text without the relay's presence bit: Pando's counts were painted, and with
+/// the second bit their split (Eden in bits 15–29, Switch in 0–14), else the total in 0–14.
+const PANDO_TEXT: u64 = 1 << 31;
+const PANDO_SPLIT_TEXT: u64 = 1 << 30;
 
 /// One painted observation: a paint sequence number and its millisecond time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -198,6 +202,8 @@ pub struct Painted {
     pub count: Option<Online>,
     /// The region Auto chose, when it was the text painted.
     pub auto: Option<AutoRegion>,
+    /// Pando's counts, when they were the text painted: the total, or with `true` the split.
+    pub pando: Option<(crate::net_state::PandoCounts, bool)>,
 }
 
 /// Written by the UI pass, read by the worker: three atomics, no lock.
@@ -233,6 +239,11 @@ impl Recorder {
             Turn::Label => 0,
             Turn::Region(region) => u64::from(region.code()),
             Turn::Count(c) => 1 << 32 | u64::from(c.seats) << 16 | u64::from(c.rooms),
+            // Bit 32 clear: bit 31 marks Pando's text, bit 30 its split, then 15-bit counts.
+            Turn::Pando(c, split) => match c.split.filter(|_| split) {
+                Some((eden, switch)) => PANDO_TEXT | PANDO_SPLIT_TEXT | u64::from(eden & 0x7fff) << 15 | u64::from(switch & 0x7fff),
+                None => PANDO_TEXT | u64::from(c.total & 0x7fff),
+            },
         };
         self.count.store((stamp << 33) | text, Ordering::Release);
         self.stamped_mode.store(stamp, Ordering::Release);
@@ -256,7 +267,16 @@ impl Recorder {
             // Only a service's own banner alternates with the counts and the region.
             count: (counted && matches!(shown, Shown::Private(_)))
                 .then_some(Online { seats: (count >> 16) as u16, rooms: count as u16 }),
-            auto: AutoRegion::from_code(count as u8).filter(|_| !counted && matches!(shown, Shown::Private(_))),
+            auto: AutoRegion::from_code(count as u8)
+                .filter(|_| !counted && count & PANDO_TEXT == 0 && matches!(shown, Shown::Private(_))),
+            pando: (!counted && count & PANDO_TEXT != 0 && matches!(shown, Shown::Private(_))).then(|| {
+                let (eden, switch) = (((count >> 15) & 0x7fff) as u16, (count & 0x7fff) as u16);
+                if count & PANDO_SPLIT_TEXT != 0 {
+                    (PandoCounts { total: eden + switch, split: Some((eden, switch)) }, true)
+                } else {
+                    (PandoCounts { total: switch, split: None }, false)
+                }
+            }),
         }))
     }
 }
@@ -329,10 +349,11 @@ fn encode_in(rows: &[Row], out: &mut [u8; MAX_PAYLOAD], rev: u64, painted: Optio
                      painted.map_or(0, |p| p.sequence), if live { "yes" } else { "no" });
     // The label is exactly the text the UI pass painted; `Quoted` keeps it inside its quotes.
     let mut text = [0; BANNER_BYTES];
-    let (service, label) = match (shown, painted.and_then(|p| p.count), painted.and_then(|p| p.auto)) {
-        (Some(shown), Some(count), _) => (shown.service(rows), count_text(count, &mut text)),
-        (Some(shown), None, Some(region)) => (shown.service(rows), region.banner()),
-        (Some(shown), None, None) => (shown.service(rows), shown.text(rows, &mut text)),
+    let (service, label) = match (shown, painted.and_then(|p| p.count), painted.and_then(|p| p.auto), painted.and_then(|p| p.pando)) {
+        (Some(shown), Some(count), ..) => (shown.service(rows), count_text(count, &mut text)),
+        (Some(shown), None, Some(region), _) => (shown.service(rows), region.banner()),
+        (Some(shown), None, None, Some((counts, split))) => (shown.service(rows), pando_card_text(counts, split, &mut text)),
+        (Some(shown), None, None, None) => (shown.service(rows), shown.text(rows, &mut text)),
         (None, ..) => ("unknown", ""),
     };
     let _ = writeln!(buf, "mode={focus}\nservice={service}\nlabel=\"{}\"\nregion.auto={}", Quoted(label),
@@ -341,7 +362,7 @@ fn encode_in(rows: &[Row], out: &mut [u8; MAX_PAYLOAD], rev: u64, painted: Optio
 }
 
 /// Observation, freshness, painted counts, then the painted region and Auto's newest region.
-type Published = (u64, bool, Option<Online>, [Option<AutoRegion>; 2]);
+type Published = (u64, bool, Option<Online>, [Option<AutoRegion>; 2], Option<(PandoCounts, bool)>);
 
 /// Publish when the observation, its freshness, the painted turn or Auto's region changed,
 /// at most every `INTERVAL_MS`.
@@ -370,7 +391,7 @@ impl Cadence {
         let live = active(painted, now_ms);
         let shown = painted.filter(|_| live).map(|p| p.shown);
         (painted.map_or(0, |p| p.sequence), live, painted.and_then(|p| p.count),
-         [painted.and_then(|p| p.auto), visible_pick(shown, pick)])
+         [painted.and_then(|p| p.auto), visible_pick(shown, pick)], painted.and_then(|p| p.pando))
     }
 }
 

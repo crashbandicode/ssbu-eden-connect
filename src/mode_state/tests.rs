@@ -8,7 +8,7 @@ fn text(rev: u64, painted: Option<Painted>, now: u64) -> String {
 }
 
 fn painted(shown: Shown, at_ms: u64) -> Option<Painted> {
-    Some(Painted { sequence: 7, at_ms, shown, count: None, auto: None })
+    Some(Painted { sequence: 7, at_ms, shown, count: None, auto: None, pando: None })
 }
 
 /// A table with file rows of every shape, so no test reads the process-wide boot table.
@@ -36,7 +36,7 @@ fn painter_text(mode: BannerMode) -> String {
 
 fn encoded(rows: &[Row], shown: Shown) -> String {
     let mut out = [0u8; MAX_PAYLOAD];
-    let at = Some(Painted { sequence: 7, at_ms: 0, shown, count: None, auto: None });
+    let at = Some(Painted { sequence: 7, at_ms: 0, shown, count: None, auto: None, pando: None });
     let len = encode_in(rows, &mut out, 3, at, 0, None).unwrap();
     String::from_utf8(out[..len].to_vec()).unwrap()
 }
@@ -186,7 +186,7 @@ fn a_banner_that_cannot_be_traced_records_nothing() {
     assert_eq!(recorder.read().unwrap(), None);
     recorder.record(Some(Shown::Pending), 12);
     recorder.record(Shown::from_banner_in(&rows, &BannerMode::Private("Somewhere Else")), 99);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 12, shown: Shown::Pending, count: None, auto: None }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 12, shown: Shown::Pending, count: None, auto: None, pando: None }));
 }
 
 #[test]
@@ -276,7 +276,7 @@ fn nintendo_is_published_by_mode_and_service_with_no_banner_text() {
     recorder.record(Some(shown), 10);
     recorder.record(Shown::from_banner_in(&rows, &BannerMode::Private("Mock OpenSmash Online")), 20);
     recorder.record(Some(shown), 30);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 3, at_ms: 30, shown: Shown::Nintendo, count: None, auto: None }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 3, at_ms: 30, shown: Shown::Nintendo, count: None, auto: None, pando: None }));
 }
 
 #[test]
@@ -297,16 +297,16 @@ fn the_recorder_advances_only_when_the_painted_mode_changes() {
     assert_eq!(recorder.read().unwrap(), None);
     recorder.record(Some(Shown::Nintendo), 10);
     recorder.record(Some(Shown::Nintendo), 26);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 26, shown: Shown::Nintendo, count: None, auto: None }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 26, shown: Shown::Nintendo, count: None, auto: None, pando: None }));
     recorder.record(Some(Shown::Pending), 42);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending, count: None, auto: None }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending, count: None, auto: None, pando: None }));
     // Stop a writer between its timestamp and sequence stores.
     let saved = recorder.stamped_mode.swap((500 << CODE_BITS) | 1, Ordering::Release);
     assert!(recorder.read().is_err());
     recorder.stamped_mode.store(saved, Ordering::Release);
     // An unrecognised banner leaves the last observation to go stale.
     recorder.record(None, 500);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending, count: None, auto: None }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 42, shown: Shown::Pending, count: None, auto: None, pando: None }));
 }
 
 #[test]
@@ -322,7 +322,7 @@ fn the_cadence_publishes_on_change_and_retries_a_dropped_publish() {
     // Going stale is a change, and so is a new observation.
     assert!(cadence.due(first, 4 * INTERVAL_MS, None));
     cadence.published(first, 4 * INTERVAL_MS, None);
-    let next = Some(Painted { sequence: 8, at_ms: 5 * INTERVAL_MS, shown: Shown::Refused, count: None, auto: None });
+    let next = Some(Painted { sequence: 8, at_ms: 5 * INTERVAL_MS, shown: Shown::Refused, count: None, auto: None, pando: None });
     assert!(cadence.due(next, 5 * INTERVAL_MS, None));
 }
 
@@ -340,7 +340,7 @@ fn a_relay_banner_alternates_with_the_counts_and_the_label_is_the_painted_text()
         assert_eq!(count_text(online, &mut buffer), shown);
         assert!(shown.len() <= BANNER_BYTES);
         // The block carries that text under the service's own mode and token.
-        let at = Some(Painted { sequence: 7, at_ms: 0, shown: Shown::Private(3), count: Some(online), auto: None });
+        let at = Some(Painted { sequence: 7, at_ms: 0, shown: Shown::Private(3), count: Some(online), auto: None, pando: None });
         let mut out = [0u8; MAX_PAYLOAD];
         let len = encode_in(&rows, &mut out, 3, at, 0, None).unwrap();
         let text = String::from_utf8(out[..len].to_vec()).unwrap();
@@ -352,14 +352,14 @@ fn a_relay_banner_alternates_with_the_counts_and_the_label_is_the_painted_text()
     recorder.record_text(Some(Shown::Private(3)), 10, Turn::Label);
     recorder.record_text(Some(Shown::Private(3)), 20, Turn::Count(count(12, 3)));
     assert_eq!(recorder.read().unwrap(),
-               Some(Painted { sequence: 1, at_ms: 20, shown: Shown::Private(3), count: Some(count(12, 3)), auto: None }));
+               Some(Painted { sequence: 1, at_ms: 20, shown: Shown::Private(3), count: Some(count(12, 3)), auto: None, pando: None }));
     recorder.record_text(Some(Shown::Private(3)), 30, Turn::Label);
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 30, shown: Shown::Private(3), count: None, auto: None }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 1, at_ms: 30, shown: Shown::Private(3), count: None, auto: None, pando: None }));
     recorder.record_text(Some(Shown::Nintendo), 40, Turn::Count(count(12, 3)));
-    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 40, shown: Shown::Nintendo, count: None, auto: None }));
+    assert_eq!(recorder.read().unwrap(), Some(Painted { sequence: 2, at_ms: 40, shown: Shown::Nintendo, count: None, auto: None, pando: None }));
     // A change of the painted counts is published like a change of the mode.
     let mut cadence = Cadence::default();
-    let base = Painted { sequence: 1, at_ms: 0, shown: Shown::Private(3), count: None, auto: None };
+    let base = Painted { sequence: 1, at_ms: 0, shown: Shown::Private(3), count: None, auto: None, pando: None };
     let plain = Some(base);
     let counted = Some(Painted { count: Some(count(12, 3)), ..base });
     assert!(cadence.due(plain, 0, None));
@@ -405,14 +405,14 @@ fn every_payload_fits_its_buffer() {
     let longest = SERVICES.len() as u8;
     let long_name = table("abcdefghijklmnopqrstuvwx");
     for code in 0..=u16::MAX {
-        let painted = Shown::from_code(code).map(|shown| Painted { sequence: u64::MAX >> CODE_BITS, at_ms: 0, shown, count: None, auto: None });
+        let painted = Shown::from_code(code).map(|shown| Painted { sequence: u64::MAX >> CODE_BITS, at_ms: 0, shown, count: None, auto: None, pando: None });
         let mut out = [0u8; MAX_PAYLOAD];
         assert!(encode(&mut out, u64::MAX, painted, 0, AutoRegion::new(1)).is_some(), "code {code:#x} ({longest})");
         // The longest labels: every cause on the longest token, and a 21-byte banner.
         assert!(encode_in(&long_name, &mut out, u64::MAX, painted, 0, AutoRegion::new(1)).is_some(), "code {code:#x}");
     }
     let mut out = [0u8; MAX_PAYLOAD];
-    let widest = Some(Painted { sequence: u64::MAX >> CODE_BITS, at_ms: 0, shown: Shown::RestartForSwitch, count: None, auto: None });
+    let widest = Some(Painted { sequence: u64::MAX >> CODE_BITS, at_ms: 0, shown: Shown::RestartForSwitch, count: None, auto: None, pando: None });
     let len = encode(&mut out, u64::MAX, widest, 0, AutoRegion::new(1)).unwrap();
     assert!(len <= MAX_PAYLOAD);
 }
@@ -425,7 +425,7 @@ fn the_block_names_autos_region_and_the_label_is_the_painted_region() {
         let len = encode_in(&rows, &mut out, 3, Some(painted), 0, pick).unwrap();
         String::from_utf8(out[..len].to_vec()).unwrap()
     };
-    let base = Painted { sequence: 7, at_ms: 0, shown: Shown::Private(3), count: None, auto: None };
+    let base = Painted { sequence: 7, at_ms: 0, shown: Shown::Private(3), count: None, auto: None, pando: None };
     for (index, class, banner) in [(0, "eu", "Auto: Europe"), (1, "na-east", "Auto: NA East"), (2, "sa", "Auto: South America")] {
         let region = AutoRegion::new(index);
         // The key holds the pick on every turn; the label is the region only on its own turn.
@@ -512,4 +512,63 @@ fn registration_requires_the_exact_bridge_contract() {
     let api = Api { header: header(), register: Some(register), publish: Some(publish), event: None };
     assert!(Registered::register(&api, NAME, SCHEMA_ID, VERSION).is_none());
     assert_eq!(REGISTERED.load(Ordering::Relaxed), 1);
+}
+
+// Ruling 987 C: Pando's counts on the card and our menu, drafts "33 online" / "27 Eden, 6 Switch"
+// and "33 playing now: 27 on Eden, 6 on Switch".
+#[test]
+fn pandos_card_and_menu_texts_are_the_drafts_and_fall_back_to_the_total() {
+    use crate::dashboard_layout::{pando_card_text, pando_menu_text, MENU_LINE_BYTES};
+    use crate::net_state::PandoCounts;
+    let split = |total, eden, switch| PandoCounts { total, split: Some((eden, switch)) };
+    let alone = |total| PandoCounts { total, split: None };
+    let mut card = [0; BANNER_BYTES];
+    let mut menu = [0; MENU_LINE_BYTES];
+    for (counts, total, divided, line) in [
+        (split(33, 27, 6), "33 online", "27 Eden, 6 Switch", "33 playing now: 27 on Eden, 6 on Switch"),
+        (split(0, 0, 0), "0 online", "0 Eden, 0 Switch", "0 playing now: 0 on Eden, 0 on Switch"),
+        (split(1100, 1000, 100), "1100 online", "1000 Eden, 100 Switch", "1100 playing now: 1000 on Eden, 100 on Switch"),
+        // The split does not fit the banner: the total stands in for it.
+        (split(32767, 20000, 12767), "32767 online", "32767 online", "32767 playing now: 20000 on Eden, 12767 on Switch"),
+        // No split known: the total in both turns and on the menu.
+        (alone(6), "6 online", "6 online", "6 playing now"),
+    ] {
+        assert_eq!(pando_card_text(counts, false, &mut card), total);
+        assert_eq!(pando_card_text(counts, true, &mut card), divided);
+        assert!(total.len() <= BANNER_BYTES && divided.len() <= BANNER_BYTES);
+        assert_eq!(pando_menu_text(counts, &mut menu), line);
+    }
+}
+
+#[test]
+fn a_pando_turn_is_recorded_and_published_as_the_painted_text() {
+    use crate::net_state::PandoCounts;
+    let rows = table("lab");
+    let counts = PandoCounts { total: 33, split: Some((27, 6)) };
+    let recorder = Recorder::new();
+    recorder.record_text(Some(Shown::Private(3)), 10, Turn::Pando(counts, true));
+    let painted = recorder.read().unwrap().unwrap();
+    assert_eq!((painted.count, painted.auto, painted.pando), (None, None, Some((counts, true))));
+    recorder.record_text(Some(Shown::Private(3)), 20, Turn::Pando(counts, false));
+    // The total's turn keeps only the total it painted.
+    assert_eq!(recorder.read().unwrap().unwrap().pando, Some((PandoCounts { total: 33, split: None }, false)));
+    recorder.record_text(Some(Shown::Private(3)), 30, Turn::Label);
+    assert_eq!(recorder.read().unwrap().unwrap().pando, None);
+    // Nothing beside Nintendo's own Online.
+    recorder.record_text(Some(Shown::Nintendo), 40, Turn::Pando(counts, true));
+    assert_eq!(recorder.read().unwrap().unwrap().pando, None);
+    // The block's label is the painted text, under the service's own token.
+    for (split, label) in [(true, "27 Eden, 6 Switch"), (false, "33 online")] {
+        let at = Some(Painted { sequence: 7, at_ms: 0, shown: Shown::Private(3), count: None, auto: None, pando: Some((counts, split)) });
+        let mut out = [0u8; MAX_PAYLOAD];
+        let len = encode_in(&rows, &mut out, 3, at, 0, None).unwrap();
+        let text = String::from_utf8(out[..len].to_vec()).unwrap();
+        assert!(text.ends_with(&format!("\nmode=private\nservice=opensmash-official\nlabel=\"{label}\"\nregion.auto=none\n")), "{text}");
+    }
+    // A new Pando turn is a change the publisher sends.
+    let base = Painted { sequence: 1, at_ms: 0, shown: Shown::Private(3), count: None, auto: None, pando: None };
+    let mut cadence = Cadence::default();
+    assert!(cadence.due(Some(base), 0, None));
+    cadence.published(Some(base), 0, None);
+    assert!(cadence.due(Some(Painted { pando: Some((counts, false)), ..base }), INTERVAL_MS, None));
 }
