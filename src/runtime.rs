@@ -969,14 +969,19 @@ fn search_room(attempt: &mut Option<Box<p2p::Attempt>>, session: &mut Option<Ses
             let (socket, visit) = (search.socket(), search.visit());
             *attempt = None;
             let p2p::Connected { peer, mut seat } = *done;
-            // The host's sealed channel to this guest, for the links to the other guests.
+            let Some((report, local)) = p2p::local_report(&mut seat, &socket) else {
+                crate::p2p::state::P2P.ended(crate::p2p::state::End::Socket);
+                room_error("p2p_socket"); local_scene::clear();
+                return None;
+            };
+            // Transfer the channel after sealing the report, so its sequence carries on.
             let (control, linked) = (seat.take_member_control(), socket.clone());
             match session {
                 Some(_) => (),
-                None => match Client::by_code(Udp(socket, visit, None, None, p2p::Gate::host(peer), crate::p2p::gate::Budget::handed_off()), peer, nick, Box::new(move |challenge, join| seat.attach_proof(challenge, join))) {
+                None => match Client::by_code_with_report(Udp(socket, visit, None, None, p2p::Gate::host(peer), crate::p2p::gate::Budget::handed_off()), peer, nick, Box::new(move |challenge, join| seat.attach_proof(challenge, join)), report) {
                     Ok(mut guest) => {
                         guest.profile = Profile::Eden;
-                        if let Some(control) = control { guest.links = Some(p2p::links(control, linked, visit, &mut guest.socket_mut().4)); }
+                        if let Some(control) = control { guest.links = Some(p2p::links(control, linked, visit, &mut guest.socket_mut().4, local)); }
                         *session = Some(Session::Guest(guest, peer));
                     }
                     Err(reason) => {

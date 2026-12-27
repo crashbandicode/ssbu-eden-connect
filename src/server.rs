@@ -5,6 +5,7 @@ use crate::{
 };
 use rusty_enet::{Event, Host, HostSettings, PeerID, Socket};
 use crate::client::{ClientSocket, Leg};
+use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
 
 pub const HOST_IP: Ip = [192, 168, 1, 1];
@@ -136,6 +137,11 @@ pub trait Seats<A> {
     /// Whether `proof` answers `challenge` for `seat` over `join`, the Join's bytes from its
     /// nickname length to its version.
     fn verify(&mut self, seat: u64, address: &A, challenge: &[u8; CHALLENGE], join: &[u8], proof: &[u8; PROOF]) -> bool;
+    /// A code-room Join may carry one negotiated endpoint report. An old admission
+    /// implementation accepts only the original Join.
+    fn verify_report(&mut self, seat: u64, address: &A, challenge: &[u8; CHALLENGE], (join, report): (&[u8], &[u8]), proof: &[u8; PROOF]) -> Option<Option<SocketAddrV4>> {
+        (report.is_empty() && self.verify(seat, address, challenge, join, proof)).then_some(None)
+    }
     /// The guest of `seat` is a member now. False when the seat is no longer held.
     fn attached(&mut self, seat: u64) -> bool;
     /// `seat` is free: its guest left, did not join or was turned away.
@@ -143,6 +149,9 @@ pub trait Seats<A> {
     /// The guest of `seat` joined and was given the room address `room`: its identity, by
     /// which other members address frames to it.
     fn member(&mut self, _seat: u64, _room: Ip) -> Sealed { Sealed::Unused }
+    fn member_with_report(&mut self, seat: u64, room: Ip, _report: Option<SocketAddrV4>) -> Sealed {
+        self.member(seat, room)
+    }
     /// A frame that the member with this identity sent the host on its sealed channel.
     fn heard(&mut self, _member: &[u8; MEMBER_ID], _frame: &[u8]) {}
     /// This host forwarded pair `frame` from the member `from` to the member `to`. The host
@@ -548,8 +557,13 @@ impl<S: Socket> Server<S> {
     }
     #[cfg(test)]
     fn admit(&mut self, peer: PeerID, body: &[u8]) -> Option<Result<Ip, u8>> { self.admit_from(peer, None, body, &mut ()) }
-    /// `from` is the transport address the request came from, when the transport knows it.
+    #[cfg(test)]
     fn admit_from(&mut self, peer: PeerID, from: Option<&S::Address>, body: &[u8], seats: &mut dyn Seats<S::Address>) -> Option<Result<Ip, u8>> {
+        self.admit_with_report(peer, from, body, seats).map(|result| result.map(|(ip, _)| ip))
+    }
+
+    /// The authenticated report stays on this dispatch until the guest actually joins.
+    fn admit_with_report(&mut self, peer: PeerID, from: Option<&S::Address>, body: &[u8], seats: &mut dyn Seats<S::Address>) -> Option<Result<(Ip, Option<SocketAddrV4>), u8>> {
         if body.len()>MAX_JOIN_BYTES {return None;}
         let mut f = Fields(body);
         let nick = f.string()?;
@@ -559,9 +573,12 @@ impl<S: Socket> Server<S> {
         let signed = &body[..body.len() - f.0.len()];
         let password = f.string()?;
         let extra = f.string()?;
-        if !f.0.is_empty() || (matches!(self.access, Access::Granted(_)) && !extra.is_empty()) {
-            return None;
-        }
+        let report = f.0;
+        let allowed = match self.access {
+            Access::Granted(_) => extra.is_empty() && matches!(report.len(), 0 | crate::model::LOCAL_REPORT_BYTES),
+            Access::Shared(_) => report.is_empty(),
+        };
+        if !allowed { return None; }
         if self.members.len() >= usize::from(self.seats.get()) {
             return Some(Err(13));
         }
@@ -615,9 +632,13 @@ impl<S: Socket> Server<S> {
         if version != 1 {
             return Some(Err(10));
         }
-        if attach.is_some_and(|(seat, from, challenge, proof)| !seats.verify(seat, from, &challenge, signed, &proof)) {
-            return Some(Err(11));
-        }
+        let local = match attach {
+            Some((seat, from, challenge, proof)) => {
+                let Some(local) = seats.verify_report(seat, from, &challenge, (signed, report), &proof) else { return Some(Err(11)); };
+                local
+            }
+            None => None,
+        };
         if let Some(step) = step {
             self.cursor = pool_index(net, ip).unwrap_or(self.cursor);
             // The cursor went `step` addresses round the pool: those it reached are free again.
@@ -633,7 +654,7 @@ impl<S: Socket> Server<S> {
             ip,
             game: vec![0; 16],
         });
-        Some(Ok(ip))
+        Some(Ok((ip, local)))
     }
     /// The seat a connection of a room by code attaches to.
     fn seat(&self, id: PeerID) -> Option<u64> {
@@ -1070,7 +1091,7 @@ impl<S: Socket> Server<S> {
                         _ if { let admitting = self.pending.iter().any(|(p,_)|*p==id); self.passed_over(channel_id, kind, admitting) } => (),
                         1 if self.pending.iter().any(|(p,_)|*p==id) => {
                             self.standing.retain(|p| *p != id);
-                            match self.admit_from(id,from.as_ref(),body,seats) {
+                            match self.admit_with_report(id,from.as_ref(),body,seats) {
                                 // The seat lapsed while the request was on its way.
                                 Some(Ok(_)) if self.seat(id).is_some_and(|seat| !seats.attached(seat)) => {
                                     self.unseat(id);
@@ -1078,9 +1099,9 @@ impl<S: Socket> Server<S> {
                                     self.disconnect_pending(id);
                                     self.turned(Turned::SeatLapsed);
                                 }
-                                Some(Ok(ip))=>{
+                                Some(Ok((ip, report)))=>{
                                     if self.joined(id,ip) {
-                                        match self.seat(id).map(|seat| seats.member(seat, ip)) {
+                                        match self.seat(id).map(|seat| seats.member_with_report(seat, ip, report)) {
                                             Some(Sealed::Member(member)) => self.identities.push((id, member)),
                                             Some(Sealed::Lost) => {
                                                 self.delivery.failures += 1;
@@ -1496,6 +1517,26 @@ mod tests {
     fn signed(nick: &str) -> Vec<u8> {
         let request = join_request(nick, "");
         request[1..request.len() - 8].to_vec()
+    }
+
+    #[test]
+    fn sh1_report_reaches_only_the_negotiated_admission_with_exact_wire_length() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let from = sock.local_addr().unwrap();
+        let mut server = Server::by_code(sock, 0, "Host", RoomSeats::BY_CODE).unwrap();
+        let mut held = Held { seats: vec![(7, from)], ..Held::default() };
+        let challenge = [0xa1; CHALLENGE];
+        let Access::Granted(attaching) = &mut server.access else { panic!("a room by code") };
+        attaching.push(Attach { peer: PeerID(0), seat: 7, challenge });
+        let mut join = crate::model::proved_join_with_report("Guest0", &[0x48; crate::model::LOCAL_REPORT_BYTES], |covered| {
+            super::proof(Held::<std::net::SocketAddr>::proof(7, &challenge, covered).as_bytes())
+        }).unwrap();
+        // A legacy admission cannot silently strip a purported report. A short report
+        // also never reaches the attachment proof verifier.
+        assert!(matches!(server.admit_with_report(PeerID(0), Some(&from), &join[1..], &mut held), Some(Err(11))));
+        join.pop();
+        assert!(server.admit_with_report(PeerID(0), Some(&from), &join[1..], &mut held).is_none());
+        assert_eq!(held.verified, 0);
     }
 
     #[test]

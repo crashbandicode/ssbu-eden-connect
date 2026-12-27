@@ -240,7 +240,7 @@ enum Join {
     /// A room with a shared password: sent as soon as the transport connects.
     Password(Vec<u8>),
     /// A room by code: built when the host's challenge arrives.
-    Proof(String, Prove),
+    Proof(String, Prove, Option<Box<[u8]>>),
     Confirm(model::Membership, Option<Ipv4Addr>),
     /// A room that was handed over, joined again by a member of it: the nickname, the
     /// room address it had, and whether the host's challenge has come. The new host speaks
@@ -271,7 +271,11 @@ impl<S: Socket> Client<S> {
     }
     /// Joins a room by code: the host challenges the connection and `prove` answers.
     pub fn by_code(sock: S, addr: S::Address, nick: &str, prove: Prove) -> Result<Self,&'static str> {
-        Self::open(sock, addr, Join::Proof(nick.into(), prove))
+        Self::by_code_with_report(sock, addr, nick, prove, None)
+    }
+
+    pub fn by_code_with_report(sock: S, addr: S::Address, nick: &str, prove: Prove, report: Option<Box<[u8]>>) -> Result<Self,&'static str> {
+        Self::open(sock, addr, Join::Proof(nick.into(), prove, report))
     }
     /// Returns to a room whose creator handed it over to the member at `addr`. `own` is the
     /// room address this guest keeps. The caller gives the client this guest's links, whose
@@ -432,8 +436,8 @@ impl<S: Socket> Client<S> {
                 Ok(Some(Event::Receive{channel_id:0,packet,peer})) if self.state==State::Connecting && packet.data().first()==Some(&model::CHALLENGE_MESSAGE) => {
                     // One challenge per connection: a second one finds no proof to give.
                     let join=<&[u8;model::CHALLENGE]>::try_from(&packet.data()[1..]).ok().zip(self.join.take()).and_then(|(challenge,join)| match join {
-                        Join::Proof(nick,prove)=>{
-                            let request = model::proved_join(&nick,|covered| prove(challenge,covered))?;
+                        Join::Proof(nick, prove, report)=>{
+                            let request = model::proved_join_with_report(&nick, report.as_deref().unwrap_or_default(), |covered| prove(challenge, covered))?;
                             self.join = Some(Join::Confirm(model::Membership::new(nick), None));
                             Some(request)
                         }

@@ -163,19 +163,35 @@ pub const fn early_control_packets(seats: RoomSeats) -> usize {
 /// header and a 16-byte tag (1,080 bytes; the payload limit is unchanged).
 pub const PAIR_FRAME_MAX: usize = 40 + 1_024 + 16;
 
+/// The fixed sealed EDMI endpoint report after a code Join's empty token.
+pub(crate) const LOCAL_REPORT_BYTES: usize = 38;
+#[cfg(any(test, target_os = "switch"))]
+const _: () = assert!(LOCAL_REPORT_BYTES == eden_mainline_adapter::secure::local_pair::LOCAL_ENDPOINT_REPORT_BYTES);
+
 /// The join request of a room by code. `prove` is handed the bytes a proof covers, the
 /// request from its nickname length to its version, and the proof it returns travels in the
 /// password field as 64 lowercase hexadecimal characters. A room server can therefore check
 /// exactly the bytes it parsed, and an Eden room server reads an ordinary join request.
 pub fn proved_join(nick: &str, prove: impl FnOnce(&[u8]) -> Option<[u8; PROOF]>) -> Option<Vec<u8>> {
+    proved_join_with_report(nick, &[], prove)
+}
+
+/// A negotiated report follows the original, still-empty token field. The proof
+/// covers the old prefix followed by the entire sealed report.
+pub fn proved_join_with_report(nick: &str, report: &[u8], prove: impl FnOnce(&[u8]) -> Option<[u8; PROOF]>) -> Option<Vec<u8>> {
     let mut request = join_request(nick, "");
     // Replace the empty password in place. The last length word stays zero.
     let start = request.len() - 8;
-    let proof = prove(&request[1..start])?;
+    let proof = if report.is_empty() {
+        prove(&request[1..start])?
+    } else {
+        prove(&[&request[1..start], report].concat())?
+    };
     let size = 2 * PROOF;
     request.resize(request.len() + size, 0);
     request[start..start + 4].copy_from_slice(&(size as u32).to_be_bytes());
     crate::https::login::hex_state(&proof, &mut request[start + 4..start + 4 + size]);
+    request.extend_from_slice(report);
     Some(request)
 }
 /// The Join of a member that returns to its room after the room was handed over. It asks
@@ -288,6 +304,19 @@ mod tests {
     #[test] fn join_wire_order() {
         assert_eq!(join_request("Name", "AB"), b"\x01\0\0\0\x04Name\xff\xff\xff\xff\0\0\0\x01\0\0\0\x02AB\0\0\0\0");
     }
+    #[test]
+    fn sh1_join_appends_the_report_after_the_empty_token_and_authenticates_it() {
+        let report = [0x48; LOCAL_REPORT_BYTES];
+        let mut old_fields = Vec::new();
+        let old = proved_join("Guest", |fields| { old_fields.extend_from_slice(fields); Some([0xa5; PROOF]) }).unwrap();
+        let extended = proved_join_with_report("Guest", &report, |fields| {
+            assert_eq!(fields, [&old_fields[..], &report[..]].concat());
+            Some([0xa5; PROOF])
+        }).unwrap();
+        assert_eq!(extended, [old.as_slice(), &report].concat());
+        assert_eq!(proved_join_with_report("Guest", &[], |_| Some([0xa5; PROOF])), Some(old));
+    }
+
     #[test] fn command_preserves_password() {
         let Some(Command::Join(a,p))=command("join 127.0.0.1 24872  a b  \r\n") else {panic!()};
         assert_eq!(a.port(),24872); assert_eq!(p," a b  "); assert!(command("leave\nleave").is_none());

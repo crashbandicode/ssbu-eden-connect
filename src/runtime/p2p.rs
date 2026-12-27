@@ -233,8 +233,9 @@ fn block_direct(mut pairs: Pairs) -> Pairs {
 }
 
 /// The links of a guest that the host gave a control channel, on the guest's room socket.
-pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate) -> Box<dyn crate::client::Links> {
-    let pairs = Pairs::new(control);
+pub(super) fn links(control: Box<MemberControl>, socket: Arc<BoundUdp>, visit: NonZeroU64, gate: &mut Gate, local: Option<crate::p2p::local_pair::Interface>) -> Box<dyn crate::client::Links> {
+    let mut pairs = Pairs::new(control);
+    pairs.set_local_interface(local);
     // Eden test seats only (feature `test-block-direct`, Ruling 799).
     #[cfg(feature = "test-block-direct")]
     let pairs = block_direct(pairs);
@@ -539,6 +540,24 @@ fn ip_config() -> Option<[Ipv4Addr; 5]> {
     if unsafe { read(ip, mask, gateway, first, second) } != 0 { return None; }
     if Ipv4Addr::from(words[0].to_ne_bytes()) != own { return None; }
     Some(words.map(|word| Ipv4Addr::from(word.to_ne_bytes())))
+}
+
+// Keep negotiation off until both product callers and their topology rows are accepted.
+const LOCAL_ENDPOINT_REPORTS: bool = false;
+
+fn local_interface() -> Option<[Ipv4Addr; 3]> {
+    Some(*ip_config()?.first_chunk()?)
+}
+
+fn report_interface(socket: &BoundUdp) -> Option<(crate::p2p::local_pair::Interface, SocketAddrV4)> {
+    let interface = crate::p2p::local_pair::Interface::new(local_interface)?;
+    Some((interface, interface.endpoint(socket.bound_address().ok()?.port())?))
+}
+
+pub(super) fn local_report(seat: &mut Authenticated, socket: &BoundUdp) -> Option<(Option<Box<[u8]>>, Option<crate::p2p::local_pair::Interface>)> {
+    if !seat.expects_local_endpoint_report() { return Some((None, None)); }
+    let (interface, endpoint) = report_interface(socket)?;
+    Some((Some(Box::new(seat.seal_local_endpoint(endpoint)?)), Some(interface)))
 }
 
 /// UTC seconds for the adapter's hourly salt: read from the system clock at most once a
@@ -1238,7 +1257,12 @@ impl Attempt {
             // A guest joins only a host that grants it a seat: before its first tick.
             SecureRendezvous::new(dht, Side::Guest, code, self.lan, utc, origin, &mut fill).map(|mut room| { room.require_grant(); room })
         };
-        self.room = Some(room.map_err(|error| end_of(&error))?);
+        let mut room = room.map_err(|error| end_of(&error))?;
+        // A creator outside the LAN can still broker a pair's two reports.
+        if LOCAL_ENDPOINT_REPORTS && (self.host || (self.lan.is_some() && report_interface(&self.socket).is_some())) {
+            room.enable_local_endpoint_reports();
+        }
+        self.room = Some(room);
         self.marks = Marks::since(self.accepted, origin);
         if self.host { self.certify_genesis(); }
         Ok(())
@@ -1648,16 +1672,25 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
     }
 
     fn verify(&mut self, seat: u64, address: &SocketAddrV4, challenge: &[u8; crate::model::CHALLENGE], join: &[u8], proof: &[u8; crate::model::PROOF]) -> bool {
+        self.verify_report(seat, address, challenge, (join, &[]), proof).is_some()
+    }
+
+    fn verify_report(&mut self, seat: u64, address: &SocketAddrV4, challenge: &[u8; crate::model::CHALLENGE], (join, report): (&[u8], &[u8]), proof: &[u8; crate::model::PROOF]) -> Option<Option<SocketAddrV4>> {
         // The seat of a member that stayed in a room that was handed over: it proved
         // itself on its kept channel, and its Join is for the room address it had.
-        if self.leaving.is_some() { return false; }
-        if let Some(back) = self.hub.rejoins(seat, join) { return back && self.hub.accepting_returns(now_ms()); }
-        // A new member: the permit is checked again at this dispatch.
-        if !self.may_admit() { return false; }
-        match (SeatId::from_raw(seat), self.room.as_mut()) {
-            (Some(seat), Some(room)) => room.verify_attach(seat, *address, now_ms(), challenge, join, proof),
-            _ => false,
+        if self.leaving.is_some() { return None; }
+        if let Some(back) = self.hub.rejoins(seat, join) {
+            return (report.is_empty() && back && self.hub.accepting_returns(now_ms())).then_some(None);
         }
+        // A new member: the permit is checked again at this dispatch.
+        if !self.may_admit() { return None; }
+        let (seat, room) = (SeatId::from_raw(seat)?, self.room.as_mut()?);
+        if report.is_empty() {
+            return room.verify_attach(seat, *address, now_ms(), challenge, join, proof).then_some(None);
+        }
+        if !LOCAL_ENDPOINT_REPORTS { return None; }
+        let covered = [join, report].concat();
+        room.verify_attach_with_local_endpoint(seat, *address, now_ms(), challenge, (&covered, report.len()), proof)
     }
 
     fn attached(&mut self, seat: u64) -> bool {
@@ -1687,13 +1720,13 @@ impl crate::server::Seats<SocketAddrV4> for Attempt {
         self.hub.greet(seat, generation, self.own)
     }
 
-    fn member(&mut self, seat: u64, room: [u8; 4]) -> crate::server::Sealed {
+    fn member_with_report(&mut self, seat: u64, room: [u8; 4], report: Option<SocketAddrV4>) -> crate::server::Sealed {
         // A member that stayed: this host has its channel since it took the room.
         if let Some((member, _)) = self.hub.keeps(seat) { return crate::server::Sealed::Member(member); }
         let member = SeatId::from_raw(seat).and_then(|id| {
             let address = self.held.iter().flatten().find(|(held, _)| *held == id)?.1;
             let control = self.room.as_mut()?.take_seat_control(id, now_ms())?;
-            self.hub.seated(seat, address, room.into(), control)
+            self.hub.seated_with_report(seat, address, room.into(), control, report)
         });
         member.map_or(crate::server::Sealed::Lost, crate::server::Sealed::Member)
     }

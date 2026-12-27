@@ -10,6 +10,7 @@ pub(crate) mod authority;
 pub(crate) mod gate;
 pub(crate) mod handover;
 pub(crate) mod lan_online;
+pub(crate) mod local_pair;
 #[cfg(test)]
 mod joiners;
 pub(crate) mod pairs;

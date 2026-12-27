@@ -401,6 +401,8 @@ struct Seat {
     member: Id,
     /// Where the host's room transport hears this member.
     address: SocketAddrV4,
+    /// The sealed endpoint report belongs to this admission alone.
+    local: Option<SocketAddrV4>,
     /// Its address in the room.
     room: Ipv4Addr,
     control: Box<MemberControl>,
@@ -625,9 +627,13 @@ impl Hub {
     /// The member in `seat` joined the room from `address` and was given the room address
     /// `room`; `control` is its channel.
     pub(crate) fn seated(&mut self, seat: u64, address: SocketAddrV4, room: Ipv4Addr, control: Box<MemberControl>) -> Option<Id> {
+        self.seated_with_report(seat, address, room, control, None)
+    }
+
+    pub(crate) fn seated_with_report(&mut self, seat: u64, address: SocketAddrV4, room: Ipv4Addr, control: Box<MemberControl>, local: Option<SocketAddrV4>) -> Option<Id> {
         if self.seats.len() == LINKS || self.seats.iter().any(|held| held.seat == seat) { return None; }
         let member = control.grant().member;
-        self.seats.push(Seat { seat, member, address, room, control, retired: false, voter: None, away: false, kept: false, proved: false, greeted: 0, return_greeting: None, consent: None });
+        self.seats.push(Seat { seat, member, address, local, room, control, retired: false, voter: None, away: false, kept: false, proved: false, greeted: 0, return_greeting: None, consent: None });
         Some(member)
     }
 
@@ -1560,7 +1566,11 @@ impl Hub {
                 for (to, other) in [(low, high), (high, low)] {
                     if !both { break; }
                     let mut candidates = [None; PAIR_CANDIDATES_MAX];
-                    candidates[0] = Some(self.seats[other].address);
+                    let (ours, theirs) = (&self.seats[to], &self.seats[other]);
+                    candidates[0] = Some(theirs.address);
+                    candidates[1] = ours.local.zip(theirs.local).and_then(|(mine, peer)| {
+                        eden_mainline_adapter::secure::local_pair::candidate(ours.address, theirs.address, mine, peer)
+                    });
                     // An address the adapter does not take as a candidate: the two keep
                     // their link on the host path.
                     let introduction = Introduction::new(identity, secret.clone(), PROVE_MS, candidates)
@@ -1845,6 +1855,7 @@ impl participant::Legs for LinkLegs<'_> {
         let (low, high) = self.links.split_at_mut(i.max(j));
         let (lower, higher) = (&mut low[i.min(j)], &mut high[0]);
         let (a, b) = if i < j { (lower, higher) } else { (higher, lower) };
+        if [&*a, &*b].iter().any(|link| link.route.is_some_and(|to| !link.permits(to, false))) { return None; }
         Some([a.session.relay_leg()?, b.session.relay_leg()?])
     }
 }
@@ -1873,6 +1884,7 @@ struct Link {
     early_offer: Option<[u8; PAIR_OVERHEAD + 16]>,
     offer_after_install: bool,
     candidates: [Option<SocketAddrV4>; PAIR_CANDIDATES_MAX],
+    local: Option<super::local_pair::Hint>,
     probe_at: u64,
     /// The first proof's deadline: the introduction's own (`ReceivedIntroduction::until_ms`,
     /// PROVE_MS after it arrived). From then on the core takes no first-flight datagram.
@@ -1910,6 +1922,14 @@ fn sequence_of(frame: &[u8]) -> u64 {
 }
 
 impl Link {
+    fn permits(&self, to: SocketAddrV4, recovering: bool) -> bool {
+        self.local.as_ref().is_none_or(|hint| hint.permits(to, recovering))
+    }
+
+    fn send_direct(&self, to: SocketAddrV4, frame: &[u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
+        self.permits(to, false) && send(Path::Direct(to), frame)
+    }
+
     /// A data frame that goes straight: copied until the member acknowledges it. Only
     /// frames of the current traffic term are kept.
     fn keep_sent(&mut self, frame: &[u8]) {
@@ -2023,7 +2043,7 @@ impl Link {
     fn say(&mut self, payload: &[u8], frame: &mut [u8], send: &mut dyn FnMut(Path<'_>, &[u8]) -> bool) -> bool {
         let Some((path, n)) = self.session.seal_authority(payload, frame) else { return false };
         match path {
-            Transport::Direct(to) => send(Path::Direct(to), &frame[..n]) || send(Path::Hub(&self.member), &frame[..n]),
+            Transport::Direct(to) => self.send_direct(to, &frame[..n], send) || send(Path::Hub(&self.member), &frame[..n]),
             Transport::Hub => send(Path::Hub(&self.member), &frame[..n]),
         }
     }
@@ -2211,7 +2231,7 @@ fn relay_flush(party: &mut Participant, slot: usize, roster: &Roster, (pair, leg
             relay_lost(party, slot, Some(pair), send);
             return false;
         };
-        if !send(Path::Via(to), wire) {
+        if !leg.permits(to, false) || !send(Path::Via(to), wire) {
             carrier.waiting = None;
             pair.session.relay_lost();
             pair.flush(send);
@@ -2222,7 +2242,7 @@ fn relay_flush(party: &mut Participant, slot: usize, roster: &Roster, (pair, leg
     }
     if let Some((n, ack)) = carrier.take_ack() {
         let ends = participant::Ends { pair: &pair.session, leg: &mut leg.session, roster, consent };
-        let carried = carrier.queue(ends, FrameClass::Control, &ack[..n]).is_some_and(|(to, wire)| send(Path::Via(to), wire));
+        let carried = carrier.queue(ends, FrameClass::Control, &ack[..n]).is_some_and(|(to, wire)| leg.permits(to, false) && send(Path::Via(to), wire));
         if !carried { send(Path::Hub(&pair.member), &ack[..n]); }
     }
     true
@@ -2278,6 +2298,7 @@ pub(crate) struct Pairs {
     /// The room socket's recovery send slots, shared by every link (Ruling 747): the
     /// adapter spaces and meters every recovery datagram this guest sends with it.
     recovery: RecoverySends,
+    local: Option<super::local_pair::Interface>,
     /// This guest's part in participant relaying (DESIGN F). None until the consent
     /// exchange (step S3) builds it; while None no pass does any relay work.
     participant: Option<Box<Participant>>,
@@ -2648,7 +2669,7 @@ fn address_of(map: &[(Id, Ipv4Addr)], member: &Id) -> Option<Ipv4Addr> {
 
 impl Pairs {
     pub(crate) fn new(control: Box<MemberControl>) -> Self {
-        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new(), participant: None, relay_on: false, #[cfg(feature = "test-block-direct")] blocked: None }
+        Self { control, roster: None, map: Vec::new(), links: Vec::new(), elector: None, certification: Box::default(), leaving: false, answered: false, outbox: VecDeque::new(), inbox: Inbox::new(), frame: Box::new([0; PAIR_FRAME]), packet: Box::new([0; PAIR_PAYLOAD_MAX]), state: None, snapshot: false, succession: None, mail: VecDeque::new(), witness: Box::new(Adapter), joint: None, retained: None, declined: None, recovery: RecoverySends::new(), local: None, participant: None, relay_on: false, #[cfg(feature = "test-block-direct")] blocked: None }
     }
 
     /// Test seats only (feature `test-block-direct`): drop the direct path to the member at
@@ -2658,6 +2679,10 @@ impl Pairs {
     pub(crate) fn block_direct(&mut self, peer: Option<Ipv4Addr>) { self.blocked = peer; }
 
     /// For the room socket's gate.
+    pub(crate) fn set_local_interface(&mut self, local: Option<super::local_pair::Interface>) {
+        self.local = local;
+    }
+
     pub(crate) fn inbox(&self) -> Inbox { self.inbox.clone() }
 
     /// R828 ACK-path trace: each link's due lines (see `ack_trace`). Worker only.
@@ -2882,7 +2907,9 @@ impl Pairs {
             }
             return Ok(());
         };
-        let (identity, candidates, proof_until) = (introduction.identity(), *introduction.candidates(), introduction.until_ms());
+        let (identity, mut candidates, proof_until) = (introduction.identity(), *introduction.candidates(), introduction.until_ms());
+        let local = self.local.zip(candidates[1].take().filter(|candidate| Some(*candidate) != candidates[0]))
+            .map(|(interface, endpoint)| super::local_pair::Hint::new(interface, endpoint));
         let own = self.control.grant().member;
         let member = identity.members[usize::from(identity.members[0] == own)];
         // The host introduces a pair once and the other guest has its end by now.
@@ -2891,7 +2918,7 @@ impl Pairs {
         self.links.retain(|link| link.member != member);
         if self.links.len() < LINKS {
             let address = address_of(&self.map, &member);
-            self.links.push(Link { member, address, session, early_offer: None, offer_after_install: false, candidates, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, trace: AckTrace::default() });
+            self.links.push(Link { member, address, session, early_offer: None, offer_after_install: false, candidates, local, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, trace: AckTrace::default() });
         }
         self.watch();
         Ok(())
@@ -3054,7 +3081,7 @@ impl Pairs {
             #[cfg(feature = "test-block-direct")]
             if link.blocked(peer) { continue; }
             if let Some(check) = link.session.poll_handover_reachability(recovery, now) {
-                send(Path::Direct(check.peer), &check.packet[..]);
+                link.send_direct(check.peer, &check.packet[..], send);
             }
         }
         if !asked.owed || asked.waiting(links, now) { return; }
@@ -3341,7 +3368,7 @@ impl Pairs {
         // Only an installed server may invite it to do so. As for Link::say,
         // offer the same sealed bytes via the old hub on a direct send error.
         for (member, path, frame) in succession.invitations.drain(..) {
-            if !matches!(path, Transport::Direct(to) if send(Path::Direct(to), &frame)) {
+            if !matches!(path, Transport::Direct(to) if self.links.iter().find(|link| link.member == member).is_none_or(|link| link.permits(to, false)) && send(Path::Direct(to), &frame)) {
                 send(Path::Hub(&member), &frame);
             }
         }
@@ -3677,7 +3704,7 @@ impl Pairs {
             // while the hand-over holds recovery: the collection is that hand-over's.
             if datagram.len() == PROBE_LEN && datagram.starts_with(b"EDMP\x03") {
                 if succession.as_deref().is_some_and(|s| s.asked.is_some() && now.saturating_sub(s.since) <= HAND_OVER_MS) {
-                    if let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[24..40]) {
+                    if let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[24..40] && link.permits(from, false)) {
                         link.session.receive_handover_reachability(from, &datagram, now);
                     }
                 }
@@ -3686,7 +3713,7 @@ impl Pairs {
             if is_direct_recovery(&datagram) {
                 // A recovery probe of a link on the host path: the adapter checks it and
                 // answers on the link's next recovery slot. None while a hand-over holds it.
-                let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[24..40]).filter(|_| !quiet) else { continue };
+                let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[24..40]).filter(|link| !quiet && link.permits(from, true)) else { continue };
                 let mut fill = |bytes: &mut [u8]| -> std::io::Result<()> { if entropy(bytes) { Ok(()) } else { Err(std::io::ErrorKind::Other.into()) } };
                 // Poll and reoffer only after the worker has drained its game packets.
                 if link.session.receive_direct_recovery(from, &datagram, now, &mut fill) {
@@ -3695,10 +3722,14 @@ impl Pairs {
             } else if datagram.len() == PROBE_LEN && datagram.starts_with(b"EDMP") {
                 if quiet { continue; }
                 for link in links.iter_mut() {
+                    if !link.permits(from, false) { continue; }
                     let Some(action) = link.session.receive_probe(from, &datagram, now) else { continue };
-                    if let Some(reply) = action.reply { send(Path::Direct(from), &reply[..]); }
+                    if let Some(reply) = action.reply { link.send_direct(from, &reply[..], send); }
                     let Some(endpoint) = action.established else { break };
-                link.route = Some(endpoint);
+                    if let Some(hint) = link.local.as_mut().filter(|hint| hint.endpoint == endpoint) {
+                        hint.proved = true;
+                    }
+                    link.route = Some(endpoint);
                     let offered = link.early_offer.take().and_then(|early| link.session.open(Transport::Hub, &early, &mut packet[..]));
                     if let Some(opened @ PairPacket::AcceptedOffer(_)) = offered {
                         link.opened(opened, &packet[..], own, now, &mut frame[..], send);
@@ -3728,6 +3759,7 @@ impl Pairs {
             } else if let Some(link) = links.iter_mut().find(|link| link.session.identity().pair == datagram[8..24]) {
                 // With the time: the adapter counts direct packets as evidence of a route
                 // that holds, the only thing that restores the fast recovery probes.
+                if !link.permits(from, false) { continue; }
                 let opened = link.session.open_at(Transport::Direct(from), &datagram, &mut packet[..], now);
                 if opened.is_some() { link.route = Some(from); }
                 link.trace.direct(&datagram, matches!(opened, Some(PairPacket::Data(_))), opened.is_some(), now);
@@ -3793,7 +3825,7 @@ impl Pairs {
                 // The link keeps the frame until it is acknowledged. One the socket did
                 // not take goes through the host at once, and the link with it.
                 // R828 trace: the same send, then the same fall-back when it was not taken.
-                if send(Path::Direct(to), &frame[..n]) {
+                if link.send_direct(to, &frame[..n], send) {
                     link.trace.wrote(&frame[..n], now);
                     true
                 } else {
@@ -3835,13 +3867,15 @@ impl Pairs {
         let peer = self.blocked;
         let Self { links, frame, participant: party, .. } = self;
         for link in links.iter_mut() {
-            if !quiet && !link.ended && now >= link.probe_at && link.candidates.iter().any(Option::is_some) {
+            if !quiet && !link.ended && now >= link.probe_at && (link.candidates.iter().any(Option::is_some) || link.local.as_ref().is_some_and(|hint| hint.permits(hint.endpoint, false))) {
                 if let Some(probe) = link.session.probe(now) {
-                    for candidate in link.candidates.iter().flatten() {
+                    for candidate in link.candidates[..1].iter().flatten().copied()
+                        .chain(link.local.as_ref().map(|hint| hint.endpoint))
+                        .chain(link.candidates[2..].iter().flatten().copied()) {
                         // Test seats only: no route probe to the dropped pair.
                         #[cfg(feature = "test-block-direct")]
                         if link.blocked(peer) { break; }
-                        send(Path::Direct(*candidate), &probe[..]);
+                        link.send_direct(candidate, &probe[..], send);
                     }
                 }
                 link.probe_at = now + PROBE_EVERY_MS;
@@ -3862,7 +3896,7 @@ impl Pairs {
                 // The acknowledgement is sealed once. One the direct route did not take
                 // goes through the host, which takes it as it is.
                 let direct = match path {
-                    Transport::Direct(to) => send(Path::Direct(to), &frame[..n]),
+                    Transport::Direct(to) => link.send_direct(to, &frame[..n], send),
                     Transport::Hub => false,
                 };
                 // On the host path, a pair with a proved relay route has it carried on the
@@ -3979,7 +4013,7 @@ impl Pairs {
             // Spend the turn even under backpressure. Only acceptance consumes the inner frame.
             pair.probe_at = now + PROBE_EVERY_MS;
             let Some((to, wire)) = carrier.queue(ends, FrameClass::Control, &bare[..n]) else { continue };
-            if !send(Path::Via(to), wire) { continue; }
+            if !leg.permits(to, false) || !send(Path::Via(to), wire) { continue; }
             stage.via_sent(links, &peer);
         }
     }
@@ -4054,7 +4088,7 @@ impl Pairs {
             if slot != 0 && now < pair.probe_at { return; }
             let ends = participant::Ends { pair: &pair.session, leg: &mut leg.session, roster, consent };
             if let Some((to, wire)) = carrier.prove(ends, now) {
-                send(Path::Via(to), wire);
+                if leg.permits(to, false) { send(Path::Via(to), wire); }
                 if slot != 0 { pair.probe_at = now + PROBE_EVERY_MS; }
             }
             return;
@@ -4110,7 +4144,7 @@ impl Pairs {
         }
         match opened {
             Opened::Reply(to, n) => {
-                if let Some(reply) = carrier.reply(n) { send(Path::Via(to), reply); }
+                if let Some(reply) = carrier.reply(n).filter(|_| leg.permits(to, false)) { send(Path::Via(to), reply); }
                 None
             }
             Opened::Proof => None,
@@ -4222,10 +4256,15 @@ impl Pairs {
             // The adapter owns the last endpoint that completed cutover. A link that never
             // proved a route has none: its openings go to the introduction's candidate, as its
             // first flight did (Ruling 835).
-            let candidate = if link.route.is_none() { link.candidates.iter().flatten().next().copied() } else { None };
+            let candidate = match link.route {
+                Some(route) if link.permits(route, true) => None,
+                _ => link.candidates[0],
+            };
             if let Some(probe) = link.session.poll_direct_recovery(recovery, candidate, now, &mut fill) {
-                link.proof_flight(probe.peer, probe.packet[5]);
-                send(Path::Direct(probe.peer), &probe.packet[..]);
+                if link.permits(probe.peer, true) {
+                    link.proof_flight(probe.peer, probe.packet[5]);
+                    link.send_direct(probe.peer, &probe.packet[..], send);
+                }
             }
             link.reoffer(&mut packet[..], own, now, &mut frame[..], send);
         }
@@ -4304,7 +4343,7 @@ mod tests {
         /// frame that arrives late.
         held: Option<(Id, Vec<Vec<u8>>)>,
         /// Observed and socket tuples for each guest in the SH1 network model.
-        topology: Option<[(SocketAddrV4, SocketAddrV4); 2]>,
+        topology: Option<[(SocketAddrV4, SocketAddrV4, Option<SocketAddrV4>); 2]>,
         /// The recovery probes the members' passes sent: when, and which member.
         recoveries: Vec<(u64, usize)>,
         /// The socket takes no recovery probe.
@@ -4386,11 +4425,14 @@ mod tests {
             self.generation += 1;
             self.hub.committed(seat.get());
             let socket = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, number), 4000 + u16::from(number));
-            let (observed, socket) = self.topology.map_or((socket, socket), |tuples| tuples[usize::from(number - 1)]);
+            let (observed, socket, local) = self.topology.map_or((socket, socket, None), |tuples| tuples[usize::from(number - 1)]);
             let address = Ipv4Addr::new(10, 0, 0, 1 + number);
-            let id = self.hub.seated(seat.get(), observed, address, self.host.take_seat_control(seat, 0).unwrap()).unwrap();
+            let id = self.hub.seated_with_report(seat.get(), observed, address, self.host.take_seat_control(seat, 0).unwrap(), local).unwrap();
             self.seats.push(seat.get());
             let mut pairs = Pairs::new(admitted.take_member_control().unwrap());
+            if let Some(scope) = local.and_then(|_| super::super::local_pair::Interface::new(if number == 1 { sh1_a } else { sh1_b })) {
+                pairs.set_local_interface(Some(scope));
+            }
             if let Some(seed) = seed_for_vote {
                 pairs.elector = Elector::new(pairs.control.grant().room, id, &mut |bytes| { bytes.copy_from_slice(&seed); true });
             }
@@ -4750,6 +4792,77 @@ mod tests {
         room
     }
 
+    fn sh1_a() -> Option<[Ipv4Addr; 3]> {
+        Some([Ipv4Addr::new(192, 168, 42, 2), Ipv4Addr::new(255, 255, 255, 0), Ipv4Addr::new(192, 168, 42, 1)])
+    }
+
+    fn sh1_b() -> Option<[Ipv4Addr; 3]> {
+        sh1_a().map(|mut scope| { scope[0] = Ipv4Addr::new(192, 168, 42, 3); scope })
+    }
+
+    #[test]
+    fn sh1_other_topologies_keep_the_existing_path_class() {
+        let local = [SocketAddrV4::new(sh1_a().unwrap()[0], 4101), SocketAddrV4::new(sh1_b().unwrap()[0], 4102)];
+        let home = SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 10), 8101);
+        let wan = SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 11), 8102);
+        let equal = SocketAddrV4::new(*home.ip(), wan.port());
+        let rows = [
+            ("all on LAN", local, local, false, true),
+            ("VPN and home", [home, wan], [home, wan], false, true),
+            ("S21 Wi-Fi", local, local, false, true),
+            ("S21 mobile", [wan, home], [wan, home], false, true),
+            ("namespace EIF", [home, wan], [home, wan], false, true),
+            ("namespace ADF", [home, wan], [home, wan], false, true),
+            ("namespace APDF fixed", [home, wan], [home, wan], false, true),
+            ("namespace APDF random", [home, wan], [home, wan], true, false),
+            ("equal exit with overlapping isolated subnets", [home, equal], local, true, false),
+            ("never direct", [home, wan], [home, wan], true, false),
+        ];
+        for (name, observed, wire, blocked, direct) in rows {
+            for report in [false, true] {
+                let mut room = Room::of(0);
+                room.topology = Some(std::array::from_fn(|n| (observed[n], wire[n], report.then_some(local[n]))));
+                if blocked { room.apart.extend([(wire[0], wire[1]), (wire[1], wire[0])]); }
+                room.join(1);
+                room.join(2);
+                room.settle();
+                let route = room.members[0].pairs.links[0].route;
+                assert!(room.links() == [(1, usize::from(direct)), (1, usize::from(direct))], "{name}");
+                assert!(route == direct.then_some(observed[1]), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn sh1_unproved_hint_stays_out_of_recovery() {
+        let a = SocketAddrV4::new(sh1_a().unwrap()[0], 4101);
+        let b = SocketAddrV4::new(sh1_b().unwrap()[0], 4102);
+        let home = Ipv4Addr::new(93, 184, 216, 10);
+        let public = [SocketAddrV4::new(home, 8101), SocketAddrV4::new(home, 8102)];
+        let mut room = Room::of(0);
+        room.topology = Some([(public[0], a, Some(a)), (public[1], b, Some(b))]);
+        room.apart.extend([(a, b), (b, a)]);
+        room.join(1);
+        room.join(2);
+        room.settle();
+        room.now += PROVE_MS + 1;
+        room.settle();
+        assert_eq!(room.links(), [(1, 0), (1, 0)]);
+        let mut sent = 0;
+        for (from, member) in room.members.iter_mut().enumerate() {
+            for dt in [1_000, 3_000, 7_000] {
+                member.pairs.recover(room.now + dt, &mut noise, &mut |path, frame| {
+                    if is_direct_recovery(frame) {
+                        assert!(matches!(path, Path::Direct(to) if to == public[1 - from]));
+                        sent += 1;
+                    }
+                    true
+                });
+            }
+        }
+        assert!(sent > 0);
+    }
+
     /// In-memory topology: the occupied local tuples are reachable, while traffic to the
     /// public tuples does not loop back through this router.
     #[test]
@@ -4758,7 +4871,7 @@ mod tests {
         let a = SocketAddrV4::new(Ipv4Addr::new(192, 168, 42, 2), 4101);
         let b = SocketAddrV4::new(Ipv4Addr::new(192, 168, 42, 3), 4102);
         let mut room = Room::of(0);
-        room.topology = Some([(SocketAddrV4::new(home, 8101), a), (SocketAddrV4::new(home, 8102), b)]);
+        room.topology = Some([(SocketAddrV4::new(home, 8101), a, Some(a)), (SocketAddrV4::new(home, 8102), b, Some(b))]);
         room.join(1);
         room.join(2);
         room.settle();
