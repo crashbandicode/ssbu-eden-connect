@@ -540,26 +540,11 @@ pub(in crate::runtime::quickplay) fn pando_revoke_handoff(
     PROVIDER.routes.revoke_handoff(bound.key(), generation);
 }
 
-/// A declined fixed datagram's class (P2 C18): the Secure station's tuple, else a peer. Lock-free.
-pub(in crate::runtime::quickplay) fn pando_declined_secure(
-    bound: crate::relay::quickplay::service::BoundService, address: std::net::SocketAddrV4,
-) -> bool {
-    PROVIDER.routes.declined_secure(bound.key(), address)
-}
-
 /// The native TCP connect's class (P2 C18): the Secure station's literal and port. Lock-free.
 pub(in crate::runtime::quickplay) fn pando_secure_target(
     bound: crate::relay::quickplay::service::BoundService, target: std::net::SocketAddrV4,
 ) -> bool {
     PROVIDER.routes.secure_target(bound.key(), target)
-}
-
-/// `station_ip` hook, P2 C20: a literal the game kept during this visit's live login becomes a
-/// peer of the current Secure station generation. Lock-free, no allocation.
-pub(in crate::runtime::quickplay) fn pando_admit_peer(
-    bound: crate::relay::quickplay::service::BoundService, literal: std::net::Ipv4Addr, generation: Option<u32>,
-) -> crate::relay::quickplay::pando::visit::StreamNote {
-    PROVIDER.routes.peer_from_station(bound.key(), literal, generation)
 }
 
 /// `station_ip` hook: a converted literal routes only through this visit's table. Lock-free.
@@ -577,11 +562,12 @@ pub(in crate::runtime::quickplay) fn pando_station_name(
     PROVIDER.routes.station_name(bound.key(), host)
 }
 
-/// Fixed UDP send/recv: a NAT address or a peer of the current station, unchanged. Lock-free.
+/// Fixed UDP send/recv (P2 C21): the game's own datagram, unchanged, or the class that keeps a
+/// service's data at its own service. Lock-free.
 pub(in crate::runtime::quickplay) fn pando_datagram(
     bound: crate::relay::quickplay::service::BoundService, address: std::net::SocketAddrV4,
-) -> Option<std::net::SocketAddrV4> {
-    PROVIDER.routes.datagram(bound.key(), address)
+) -> Result<std::net::SocketAddrV4, crate::relay::quickplay::pando::routes::DatagramMiss> {
+    PROVIDER.routes.datagram_check(bound.key(), address)
 }
 
 /// Pia's NAT name lookup: NAT address `index` (0 primary, 1 secondary); unknown is None. Lock-free.

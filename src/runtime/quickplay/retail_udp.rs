@@ -205,13 +205,13 @@ impl State {
 
 // Allocation belongs to the editor-side visit publication. Native hooks only
 // borrow this scratch under the existing descriptor reservation lock.
-/// P2 C18: a fixed datagram a Pando visit's table declined, counted by class only (one relaxed
-/// add): the Secure station's tuple (stream-only), else a peer. Peer UDP stays closed until a
-/// verified peer source exists; this only makes that stop visible.
-fn pando_declined(bound: BoundService, address: SocketAddrV4) {
+/// P2 C21: a Pando visit's fixed datagram, counted by class only (one relaxed add). The game's own
+/// datagram passes unchanged; only what keeps a service's data at its own service is declined.
+fn pando_datagram(bound: BoundService, address: SocketAddrV4) -> Option<SocketAddrV4> {
     use crate::relay::quickplay::pando::visit::{StreamNote, STREAM_NOTES};
-    STREAM_NOTES.note(if super::account::pando_declined_secure(bound, address) { StreamNote::DatagramSecure }
-        else { StreamNote::DatagramPeer });
+    let checked = super::account::pando_datagram(bound, address);
+    STREAM_NOTES.note(checked.map_or_else(StreamNote::datagram_miss, |_| StreamNote::DatagramGame));
+    checked.ok()
 }
 
 pub(super) fn prepare_fixed(bound: BoundService) -> io::Result<()> {
@@ -459,12 +459,10 @@ unsafe fn send_guest(
             let dest = super::super::native(target);
             unsafe { send(fd, data, n, flags | DONTWAIT, &dest, len) }
         };
-        // Pando: only its lock-free route table answers; nothing is translated or looked up.
+        // Pando: the lock-free table passes the game's own datagram unchanged (P2 C21); nothing
+        // is translated or looked up.
         if bound.service == ServiceId::Pando {
-            return super::account::pando_datagram(bound, to).map_or_else(|| {
-                pando_declined(bound, to);
-                refuse(13)
-            }, send_to);
+            return pando_datagram(bound, to).map_or_else(|| refuse(13), send_to);
         }
         return super::account::with_companion(bound, |v| v.datagram(bound, to, false).map(send_to))
             .unwrap_or_else(|| refuse(13));
@@ -571,9 +569,7 @@ unsafe fn recv_guest(
     let (from, payload) = if let Some(bound) = fixed {
         if super::TEARDOWN.draining() { return fail(107); }
         let from = if bound.service == ServiceId::Pando {
-            let from = super::account::pando_datagram(bound, source);
-            if from.is_none() { pando_declined(bound, source); }
-            from
+            pando_datagram(bound, source)
         } else {
             super::account::with_companion(bound, |v| v.datagram(bound, source, true))
         };

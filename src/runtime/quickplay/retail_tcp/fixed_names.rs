@@ -242,16 +242,13 @@ unsafe fn station_ip(ctx: &mut InlineCtx) {
         .then(|| Ipv4Addr::from((ctx.registers[8].x() as u32).to_ne_bytes()));
     if let Some(visit) = pando {
         if let Some(ip) = native {
-            // Snapshot the station at parse time. A delayed callback cannot move a
-            // literal across a handoff or turn a pre-station literal into a peer.
-            let generation = account::pando_secure(visit).map(|s| s.generation);
+            // P2 C21: a literal the game keeps during the live login keeps its native
+            // conversion; it is the game's own address, not a route and not a gate.
             if !matches!(account::pando_convert(visit, ip), Conversion::Route(_)) {
                 if crate::relay::quickplay::pando::global_unicast(ip) && pando_login() == Some(visit) {
                     pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationKept);
-                    pando_station_note(account::pando_admit_peer(visit, ip, generation));
                 } else if crate::relay::quickplay::pando::routes::local(ip) && pando_login() == Some(visit) {
                     pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationKeptLocal);
-                    pando_station_note(account::pando_admit_peer(visit, ip, generation));
                 } else {
                     ctx.registers[0].set_x(0);
                     pando_station_note(crate::relay::quickplay::pando::visit::StreamNote::StationLiteral);

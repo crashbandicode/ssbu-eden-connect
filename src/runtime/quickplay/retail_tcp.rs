@@ -393,6 +393,9 @@ unsafe fn connect_owned(retail: &Retail, scope: ServiceScope, ticket: Ticket, fd
         ServiceScope::Stock => unsafe { (retail.connect)(fd, address, length) },
         // P2 C18: a Pando visit has no native PRUDP-TCP route (its streams are WebSockets, as
         // OpenSmash's Secure stream is); the stop is counted by class and nothing is opened.
+        // P2 C21: kept because this call site is NEX's own service transport, never the game's
+        // peer traffic (Pia is UDP): a native connect would carry Pando's login/session data
+        // outside the pinned WebSocket (C19), e.g. to a mapped station's local literal.
         ServiceScope::Private(bound) if bound.service == super::ServiceId::Pando => {
             let target = (!address.is_null() && length as usize == size_of::<libc::sockaddr_in>())
                 .then(|| unsafe { address.read_unaligned() })

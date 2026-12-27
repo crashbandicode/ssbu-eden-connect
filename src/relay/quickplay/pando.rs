@@ -242,7 +242,7 @@ pub struct RouteSet {
     pub auth: Ipv4Addr,
     /// Primary, then secondary NAT host. Unspecified means unknown, and the routes then admit nothing there.
     pub nat: [Ipv4Addr; 2],
-    // Retail-only answers exclude peers. They never supply a destination.
+    // Retail-only answers are never a datagram destination of the visit (Nintendo stays out).
     retail_only: [Option<Ipv4Addr>; MAX_ADDRESSES],
 }
 
@@ -778,7 +778,8 @@ mod tests {
             assert_eq!(routes.stream_url(OWNER, &url), Some(Stream { address: SocketAddrV4::new(host, port), station: generation }));
             assert_eq!(routes.convert(OWNER, literal), crate::relay::quickplay::eden_nso::Conversion::Route(literal));
             assert!(!routes.clears_verification(Some(OWNER), Some(OWNER), Some(generation)), "verification stays on");
-            assert_eq!(routes.datagram(OWNER, SocketAddrV4::new(host, port)), None, "Secure stays stream-only");
+            // P2 C21: the pinned host is Pando's own; only the mapped literal on its port is declined.
+            assert!(routes.datagram(OWNER, SocketAddrV4::new(host, port)).is_some());
             assert_eq!(routes.datagram(OWNER, SocketAddrV4::new(literal, port)), None);
             // The literal never becomes a direct destination.
             assert_eq!(routes.record_handoff(OWNER, literal, port), None);

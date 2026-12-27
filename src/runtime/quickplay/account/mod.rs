@@ -287,8 +287,6 @@ impl Provider {
         let current = self.fixture.lock().unwrap_or_else(|error| error.into_inner());
         if current.as_ref().is_some_and(|fixture| fixture.visit == Owner::Service(bound)) {
             self.pando.clear();
-            // P2 C20: peer admission ends with the login; the routes and station stay.
-            let _ = self.routes.revoke_peers(bound.key());
         }
     }
 
@@ -518,7 +516,7 @@ mod hooks;
 mod stock;
 #[cfg(target_os = "switch")]
 pub(super) use hooks::{convert_station, with_companion, install, publish, publish_companion, publish_pando,
-    publish_pando_visit, pando_admit_peer, pando_revoke_handoff, pando_clears_verification, pando_convert, pando_datagram, pando_login_live, pando_nat, pando_record_secure, pando_record_mapped_secure, pando_declined_secure, pando_secure_target, pando_secure, pando_station_name, pando_stream, pando_stream_check, revoke_pando_login, warm,
+    publish_pando_visit, pando_revoke_handoff, pando_clears_verification, pando_convert, pando_datagram, pando_login_live, pando_nat, pando_record_secure, pando_record_mapped_secure, pando_secure_target, pando_secure, pando_station_name, pando_stream, pando_stream_check, revoke_pando_login, warm,
     withdraw};
 
 #[cfg(test)]
@@ -1077,9 +1075,12 @@ mod tests {
         assert!(provider.routes.owner_is(pando(7).key()));
     }
 
+    /// P2 C21 (operator 2026-12-27): the fence keeps each service's data at its own service; the
+    /// game's own datagrams pass. Nintendo's preflight answer stays out of a Pando visit, and a
+    /// withdrawn (parked or switched) visit passes nothing.
     #[test]
-    fn a_carried_retail_answer_is_never_a_peer_of_the_visit() {
-        use crate::relay::quickplay::pando::{Addresses, visit_routes, visit::{AttemptCell, StreamNote}};
+    fn the_games_datagrams_pass_while_nintendo_and_a_parked_visit_stay_out() {
+        use crate::relay::quickplay::pando::{Addresses, visit_routes, routes::DatagramMiss, visit::AttemptCell};
         use std::net::{Ipv4Addr, SocketAddrV4};
 
         let mut retail = Addresses::default();
@@ -1089,6 +1090,7 @@ mod tests {
         let host = Ipv4Addr::new(203, 0, 114, 1);
         own.push(host);
         let routes = visit_routes(&retail, &own).unwrap();
+        assert!(!retail_ips.contains(&routes.auth) && routes.nat.iter().all(|ip| !retail_ips.contains(ip)));
         let provider = Provider::new();
         let attempt = AttemptCell::new();
         let visit = pando(5);
@@ -1097,16 +1099,28 @@ mod tests {
         let fresh = crate::https::pando::live::Fresh { account: 1, country: *b"US", requested_at: 0,
             envelope: crate::https::Scratch::concat(&[&b"env"[..]]), lifetime: 3600 };
         provider.publish_pando_visit(visit, routes, &fresh, 100, &attempt, || true).unwrap();
+        // The retail (Nintendo) answer never passes, before or after a Secure handoff.
+        for ip in retail_ips {
+            assert_eq!(provider.routes.datagram_check(key, SocketAddrV4::new(ip, 4000)), Err(DatagramMiss::Retail));
+        }
         assert!(provider.routes.record_mapped_handoff(key, Ipv4Addr::LOCALHOST, 60002).is_some());
         for ip in retail_ips {
-            assert_eq!(provider.routes.peer_from_station(key, ip, Some(1)), StreamNote::PeerTable);
-            assert_eq!(provider.routes.datagram(key, SocketAddrV4::new(ip, 4000)), None);
+            assert_eq!(provider.routes.datagram_check(key, SocketAddrV4::new(ip, 4000)), Err(DatagramMiss::Retail));
         }
-        let opponent = Ipv4Addr::new(198, 51, 101, 11);
-        assert_eq!(provider.routes.peer_from_station(key, opponent, Some(1)), StreamNote::PeerAdmitted);
-        assert!(provider.routes.datagram(key, SocketAddrV4::new(opponent, 4000)).is_some());
+        // Opponents pass both ways with no admission, any number of them, before and after
+        // a second Secure handoff in the same visit.
+        let opponent = |i: u8| SocketAddrV4::new(Ipv4Addr::new(198, 51, 102, i), 4000 + u16::from(i));
+        for i in 1..=64 { assert_eq!(provider.routes.datagram(key, opponent(i)), Some(opponent(i))); }
+        assert!(provider.routes.record_mapped_handoff(key, Ipv4Addr::LOCALHOST, 60002).is_some());
+        for i in 1..=64 { assert_eq!(provider.routes.datagram(key, opponent(i)), Some(opponent(i))); }
+        // Sign-out does not cut the game's own traffic; parking (withdrawal) closes everything.
+        provider.revoke_pando_login(visit);
+        assert_eq!(provider.routes.datagram(key, opponent(1)), Some(opponent(1)));
+        provider.withdraw(Owner::Service(visit));
+        assert_eq!(provider.routes.datagram_check(key, opponent(1)), Err(DatagramMiss::Visit));
+        // A Nintendo selection publishes no Pando table: no Pando key passes anything.
+        assert_eq!(provider.routes.datagram_check(pando(6).key(), opponent(1)), Err(DatagramMiss::Visit));
     }
-
     #[test]
     fn a_pando_visit_publication_unwinds_on_error_and_is_tried_once() {
         use crate::relay::quickplay::pando::{visit::{AttemptCell, retire}, RouteSet};

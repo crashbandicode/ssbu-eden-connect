@@ -214,12 +214,6 @@ pub enum StreamNote {
     /// P2 C18: the same for a local unicast literal (as EdenNso keeps every literal; the
     /// Register reply carries the seat's own local station). Not a route.
     StationKeptLocal,
-    /// P2 C20: that kept literal became a peer of the current Secure station; or it did not,
-    /// because no Secure station is current, or because it is one of the table's own addresses
-    /// or the table is full or changed meanwhile.
-    PeerAdmitted,
-    PeerStation,
-    PeerTable,
     /// The WebSocket started on the current Secure station.
     Secure,
     /// Not this visit's own scheduled work (no live owner, permit or schedule).
@@ -247,10 +241,15 @@ pub enum StreamNote {
     NatSecondary,
     NatRoute,
     NatName,
-    /// P2 C18: a fixed datagram the table declined (sendto EACCES, recvfrom dropped): to or
-    /// from the Secure station (stream-only), or a peer (no Pando peer gameplay yet).
+    /// P2 C21: a fixed datagram of the game's own passed unchanged (counted, never gated).
+    DatagramGame,
+    /// A fixed datagram the table declined (sendto EACCES, recvfrom dropped), by
+    /// `routes::DatagramMiss`: a mapped Secure station's literal on its port; the retail
+    /// (Nintendo) preflight answer; no visit (parked or switched); port 0 or unspecified.
     DatagramSecure,
-    DatagramPeer,
+    DatagramRetail,
+    DatagramVisit,
+    DatagramAddress,
 }
 
 impl StreamNote {
@@ -260,11 +259,10 @@ impl StreamNote {
                                 Self::SecureAuthPort, Self::SecureClass, Self::SecureAuthRoute, Self::SecureBusy,
                                 Self::SecureExhausted, Self::SecureVisit, Self::SecureHost, Self::SecureUnusable,
                                 Self::SecureOwner, Self::StationLiteral, Self::StationKept, Self::StationKeptLocal,
-                                Self::PeerAdmitted, Self::PeerStation, Self::PeerTable,
                                 Self::Secure, Self::Owner, Self::Url, Self::Name, Self::Route, Self::Station,
                                 Self::Connect, Self::Pin, Self::TcpSecure, Self::TcpOther,
                                 Self::NatPrimary, Self::NatSecondary, Self::NatRoute, Self::NatName,
-                                Self::DatagramSecure, Self::DatagramPeer];
+                                Self::DatagramGame, Self::DatagramSecure, Self::DatagramRetail, Self::DatagramVisit, Self::DatagramAddress];
 
     pub const fn line(self) -> &'static str {
         match self {
@@ -292,9 +290,6 @@ impl StreamNote {
             Self::StationLiteral => "pando station ended reason=literal",
             Self::StationKept => "pando station kept literal",
             Self::StationKeptLocal => "pando station kept local",
-            Self::PeerAdmitted => "pando peer admitted",
-            Self::PeerStation => "pando peer ended reason=station",
-            Self::PeerTable => "pando peer ended reason=table",
             Self::Secure => "pando stream route=secure",
             Self::Owner => "pando stream ended reason=owner",
             Self::Url => "pando stream ended reason=url",
@@ -310,7 +305,10 @@ impl StreamNote {
             Self::NatRoute => "pando nat ended reason=route",
             Self::NatName => "pando nat ended reason=name",
             Self::DatagramSecure => "pando datagram ended reason=secure",
-            Self::DatagramPeer => "pando datagram ended reason=peer",
+            Self::DatagramGame => "pando datagram route=game",
+            Self::DatagramRetail => "pando datagram ended reason=retail",
+            Self::DatagramVisit => "pando datagram ended reason=visit",
+            Self::DatagramAddress => "pando datagram ended reason=address",
         }
     }
 }
@@ -328,6 +326,17 @@ impl StreamNote {
             M::Host => Self::SecureHost,
             M::Busy => Self::SecureBusy,
             M::Exhausted => Self::SecureExhausted,
+        }
+    }
+
+    /// The class of a fixed datagram the table declined (P2 C21).
+    pub const fn datagram_miss(miss: super::routes::DatagramMiss) -> Self {
+        use super::routes::DatagramMiss as M;
+        match miss {
+            M::Visit => Self::DatagramVisit,
+            M::Address => Self::DatagramAddress,
+            M::Retail => Self::DatagramRetail,
+            M::Secure => Self::DatagramSecure,
         }
     }
 }
@@ -603,7 +612,6 @@ mod tests {
         assert!(hook.contains("station_handoff(ctx, crate::relay::quickplay::eden_nso::Role::Secure)"));
         // A literal the table does not route is counted at the station parser.
         let parser = &names[names.find("unsafe fn station_ip(").unwrap()..names.find("// Both callers of the numeric parser").unwrap()];
-        assert!(parser.find("account::pando_secure(visit)").unwrap() < parser.find("account::pando_convert(visit, ip)").unwrap());
         let literal = &parser[parser.find("account::pando_convert(visit, ip)").unwrap()..parser.find("// A name (P2 C16)").unwrap()];
         assert!(literal.contains("StreamNote::StationLiteral"));
         // A literal the table does not route keeps its native conversion only when it is global
@@ -612,13 +620,8 @@ mod tests {
         assert!(kept < literal.find("StreamNote::StationKept").unwrap());
         assert!(literal[kept..].find("} else {").unwrap() < literal.find("ctx.registers[0].set_x(0);").unwrap());
         assert!(!literal.contains("record_"));
-        // P2 C20: only a kept literal (live login) is offered as a peer, once per kept class;
-        // a stopped literal and a name never are.
-        assert_eq!(literal.matches("account::pando_admit_peer(visit, ip, generation)").count(), 2);
-        let stopped = literal.find("StreamNote::StationLiteral").unwrap();
-        assert!(literal.rfind("account::pando_admit_peer(").unwrap() < stopped);
-        let name = &parser[parser.find("// A name (P2 C16)").unwrap()..];
-        assert!(!name.contains("admit_peer"));
+        // P2 C21: a kept literal is the game's own; nothing admits or gates it.
+        assert!(!parser.contains("admit_peer") && !parser.contains("account::pando_secure(visit)"));
         // P2 C18: a local unicast literal is kept too, during the live login only, counted apart.
         let local = literal.find("} else if crate::relay::quickplay::pando::routes::local(ip) && pando_login() == Some(visit) {").unwrap();
         assert!(kept < local && local < literal.find("StreamNote::StationKeptLocal").unwrap());
@@ -659,7 +662,7 @@ mod tests {
         let notes = StreamNotes::new();
         let mut shown = notes.snapshot();
         let mut lines = Vec::new();
-        for note in [StreamNote::DatagramPeer, StreamNote::DatagramSecure, StreamNote::NatPrimary, StreamNote::TcpOther,
+        for note in [StreamNote::DatagramAddress, StreamNote::DatagramVisit, StreamNote::DatagramRetail, StreamNote::DatagramSecure, StreamNote::DatagramGame, StreamNote::NatPrimary, StreamNote::TcpOther,
                      StreamNote::TcpSecure, StreamNote::Secure, StreamNote::StationKeptLocal, StreamNote::SecurePortReply,
                      StreamNote::SecureMapped, StreamNote::SecureText, StreamNote::Auth] {
             notes.note(note);
@@ -667,21 +670,21 @@ mod tests {
         notes.report(&mut shown, |l| lines.push(l));
         assert_eq!(lines, ["pando stream route=auth", "pando secure handoff form=text", "pando secure handoff form=mapped",
                            "pando secure handoff port=reply", "pando station kept local", "pando stream route=secure", "pando tcp ended reason=secure",
-                           "pando tcp ended reason=other", "pando nat route=primary", "pando datagram ended reason=secure",
-                           "pando datagram ended reason=peer"]);
+                           "pando tcp ended reason=other", "pando nat route=primary", "pando datagram route=game",
+                           "pando datagram ended reason=secure", "pando datagram ended reason=retail",
+                           "pando datagram ended reason=visit", "pando datagram ended reason=address"]);
     }
 
-    /// P2 C18, read from the Switch-only hook sources: the peer stop and the native TCP stop are
-    /// counted and still open nothing.
+    /// P2 C21, read from the Switch-only hook sources: both datagram directions go through the one
+    /// counted check (the game's own passes, a miss is counted by class); the native TCP stop
+    /// (NEX's service transport) is counted and opens nothing.
     #[test]
-    fn declined_datagrams_and_native_tcp_are_counted_and_stay_closed() {
+    fn datagrams_are_counted_and_native_tcp_stays_closed() {
         let udp = include_str!("../../../runtime/quickplay/retail_udp.rs");
-        let send = &udp[udp.find("if bound.service == ServiceId::Pando {\n            return super::account::pando_datagram(bound, to)").unwrap()..];
-        let send = &send[..send.find("}, send_to);").unwrap()];
-        assert!(send.contains("pando_declined(bound, to);\n                refuse(13)"));
-        assert!(udp.contains("if from.is_none() { pando_declined(bound, source); }"));
-        let declined = &udp[udp.find("fn pando_declined(").unwrap()..udp.find("pub(super) fn prepare_fixed(").unwrap()];
-        assert!(declined.contains("StreamNote::DatagramSecure") && declined.contains("StreamNote::DatagramPeer"));
+        assert!(udp.contains("return pando_datagram(bound, to).map_or_else(|| refuse(13), send_to);"));
+        assert!(udp.contains("            pando_datagram(bound, source)\n"));
+        let declined = &udp[udp.find("fn pando_datagram(").unwrap()..udp.find("pub(super) fn prepare_fixed(").unwrap()];
+        assert!(declined.contains("StreamNote::datagram_miss") && declined.contains("StreamNote::DatagramGame"));
         for banned in ["lock(", "Vec", "String", "format!", "Box", "admit_peer", "send", "record_"] {
             assert!(!declined.contains(banned), "{banned}");
         }
