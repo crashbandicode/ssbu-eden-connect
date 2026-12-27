@@ -7,6 +7,12 @@ use crate::p2p::pairs::{Handover, HAND_OVER_MS};
 /// How long a passing text stays before the room's usual line is back.
 pub const SHOWN_MS: u64 = 3_000;
 
+/// Whether the creator of a room by code starts a hand-over, by leaving its native room
+/// with a guest inside or by the hold: OFF (operator decision 2026-12-27). Its leaving ends
+/// the room for every member, with the closed-room text, as a room whose host left; the
+/// hold does nothing. A member still follows a hand-over that another coordinator starts.
+pub const CREATOR_HANDS_OVER: bool = false;
+
 /// What the creator's leaving of its native room does to its room by code on one pass.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Exit {
@@ -21,7 +27,8 @@ pub enum Exit {
 
 /// The creator of a room by code left its native room. `left`: that exit is on record for
 /// this room and the Rooms List was drawn since, which is where a room without a hand-over
-/// ends. `guests`: the room has a guest and was not taken over. `waiting`: this leaving
+/// ends. `guests`: the room has a guest and was not taken over; with `CREATOR_HANDS_OVER`
+/// off it ends all the same. `waiting`: this leaving
 /// already waits on a hand-over. `state`: the hand-over of this room, if one began, by
 /// whatever started it, and `began` when. A leaving that waits ends with its hand-over or
 /// with the hand-over's own twenty seconds, which a second exit or the hold cannot start
@@ -41,7 +48,7 @@ pub(crate) fn exit(left: bool, guests: bool, waiting: bool, state: Option<Handov
     match state {
         // The hold started one and the creator backs out while it runs.
         Some(Running) => Exit::Begin,
-        None if guests => Exit::Begin,
+        None if guests && CREATOR_HANDS_OVER => Exit::Begin,
         _ => Exit::Leave(""),
     }
 }
@@ -164,8 +171,9 @@ mod tests {
         // No native room was left: nothing, whatever else is true.
         assert_eq!(exit(false, true, false, None, 0, 0), Exit::Stay);
         assert_eq!(exit(false, true, false, Some(Running), 0, 0), Exit::Stay);
-        // Left with a guest in the room: a hand-over starts.
-        assert_eq!(exit(true, true, false, None, 0, 100), Exit::Begin);
+        // Left with a guest in the room: the room ends, no hand-over starts (2026-12-27).
+        const { assert!(!CREATOR_HANDS_OVER) };
+        assert_eq!(exit(true, true, false, None, 0, 100), Exit::Leave(""));
         // Alone, or in a room that was taken over: as before, the room ends.
         assert_eq!(exit(true, false, false, None, 0, 100), Exit::Leave(""));
         // The hold's hand-over runs and the creator backs out: its leaving waits on that

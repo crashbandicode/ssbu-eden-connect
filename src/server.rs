@@ -1816,6 +1816,160 @@ mod tests {
         }
         assert_eq!(heard, [(CONTROL_CHANNEL, vec![CONTROL_MESSAGE, 7]), (0, vec![6, 1]), (0, vec![6, 2])]);
     }
+    /// A guest's links that only count the member control frames they hear.
+    struct Counted(std::rc::Rc<std::cell::Cell<usize>>);
+    impl crate::client::Links for Counted {
+        fn capacity(&self) -> u8 { RoomSeats::BY_CODE.get() }
+        fn control(&mut self, _: std::net::Ipv4Addr, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), &'static str> {
+            self.0.set(self.0.get() + 1);
+            Ok(())
+        }
+        fn relayed(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+        fn route(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8]) -> bool) -> Option<bool> { None }
+        fn service(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) {}
+        fn direct(&mut self, _: &mut dyn FnMut(&[u8]) -> bool) -> Option<&[u8]> { None }
+    }
+
+    /// A full room by code over loopback: its host and one guest per other seat, joined,
+    /// with the host's game as the native host and each guest's game as its station.
+    struct Full {
+        server: Server<UdpSocket>,
+        held: Held,
+        guests: Vec<crate::client::Client<UdpSocket>>,
+        heard: Vec<std::rc::Rc<std::cell::Cell<usize>>>,
+        host_game: crate::ldn::Control,
+        stations: Vec<crate::ldn::Control>,
+    }
+
+    impl Full {
+        fn new() -> Self {
+            use crate::client::{Client, State};
+            use crate::ldn::Control;
+            let seats = RoomSeats::BY_CODE;
+            let mut server = Server::by_code(UdpSocket::bind("127.0.0.1:0").unwrap(), 24872, "Host", seats).unwrap();
+            let to = server.socket_mut().local_addr().unwrap();
+            let sockets: Vec<UdpSocket> = (1..seats.get()).map(|_| UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
+            let mut held = Held { seats: sockets.iter().enumerate().map(|(i, s)| (7 + i as u64, s.local_addr().unwrap())).collect(), ..Held::default() };
+            let mut heard = Vec::new();
+            let mut guests: Vec<Client<UdpSocket>> = sockets.into_iter().enumerate().map(|(i, socket)| {
+                let seat = 7 + i as u64;
+                let prove: crate::client::Prove = Box::new(move |challenge: &[u8; CHALLENGE], covered: &[u8]| super::proof(Held::<std::net::SocketAddr>::proof(seat, challenge, covered).as_bytes()));
+                let mut guest = Client::by_code(socket, to, &format!("Guest{i}"), prove).unwrap();
+                let count = std::rc::Rc::new(std::cell::Cell::new(0));
+                guest.links = Some(Box::new(Counted(count.clone())));
+                heard.push(count);
+                guest
+            }).collect();
+            for _ in 0..400 {
+                for guest in &mut guests { guest.tick_room(|| true, |_, _| None); }
+                server.tick(|| true, |_, _| None, |_| (), &mut held).unwrap();
+                if guests.iter().all(|guest| matches!(guest.state, State::Joined(_))) { break; }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(server.member_count(), usize::from(seats.get()));
+            // The host's game hosts the native room; each guest's game joined it.
+            let mut host_game = Control::new(server.address());
+            host_game.initialize();
+            host_game.open_ap().unwrap();
+            let mut config = [0; 32];
+            config[18] = seats.get();
+            host_game.create_from_config(&config, &[0; 68], &[0; 48], [1; 16]).unwrap();
+            let now = std::time::Instant::now();
+            let mut stations = guests.iter().map(|guest| {
+                let State::Joined(own) = guest.state else { unreachable!() };
+                let mut station = Control::new(own.octets());
+                station.initialize();
+                station.open_station().unwrap();
+                host_game.host_request(&station.begin_connect(now, host_game.network().unwrap(), &[0; 48], 1).unwrap());
+                station
+            }).collect::<Vec<_>>();
+            host_game.host_updates(|message| {
+                let station = stations.iter_mut().find(|station| station.ip() == message.destination).unwrap();
+                station.station_update(now, &message).unwrap();
+            });
+            assert!(stations.iter().all(|station| station.state() == crate::ldn::State::Connected));
+            Self { server, held, guests, heard, host_game, stations }
+        }
+
+        /// One pass of the host and of every guest. Each LDN message a guest's room
+        /// delivers goes to its station, and is counted when it is a Destroy.
+        fn pass(&mut self, destroys: &mut [usize]) {
+            self.server.tick(|| true, |_, _| None, |_| (), &mut self.held).unwrap();
+            for (index, guest) in self.guests.iter_mut().enumerate() {
+                let station = &mut self.stations[index];
+                guest.tick_room(|| true, |wire, _| {
+                    let message = crate::ldn::Message::read(wire)?;
+                    if message.body == crate::ldn::Body::Destroy { destroys[index] += 1; }
+                    let _ = station.station_update(std::time::Instant::now(), &message);
+                    None
+                });
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Operator decision 2026-12-27: the creator of a full room by code that leaves its
+    /// native room ends the room for every member, and starts no hand-over. Its game's
+    /// Destroy reaches each member's game once, and each member ends with the closed-room
+    /// reply; no member hears a member control frame (a hand-over's Prepare is one).
+    #[test]
+    fn a_creator_that_leaves_ends_its_full_room_for_every_member_with_one_destroy_each() {
+        use crate::client::State;
+        use crate::p2p::handover::{exit, Exit};
+        let mut full = Full::new();
+        let members = full.guests.len();
+        // The creator left its native room with guests inside: the room ends, no hand-over.
+        assert_eq!(exit(true, true, false, None, 0, 100), Exit::Leave(""));
+        // Its game destroys the native room first: one Destroy per station, over the room.
+        full.host_game.destroy().unwrap();
+        let mut wires = Vec::new();
+        full.host_game.host_updates(|message| {
+            let mut buffer = [0; 15 + 0x480];
+            let size = message.write(&mut buffer).unwrap();
+            wires.push(buffer[..size].to_vec());
+        });
+        assert_eq!(wires.len(), members);
+        for wire in &wires { assert!(full.server.send_room(wire)); }
+        // Told once: nothing more for the game to send.
+        full.host_game.host_updates(|_| panic!("a second update"));
+        let mut destroys = vec![0; members];
+        for _ in 0..400 {
+            full.pass(&mut destroys);
+            if destroys.iter().all(|&count| count == 1) { break; }
+        }
+        assert_eq!(destroys, vec![1; members]);
+        assert!(full.stations.iter().all(|station| station.state() == crate::ldn::State::Station));
+        // Then the room by code ends as a room whose host left: every member is told so.
+        full.server.close();
+        for _ in 0..400 {
+            full.pass(&mut destroys);
+            if full.guests.iter().all(|guest| matches!(guest.state, State::End(_))) { break; }
+        }
+        assert!(full.guests.iter().all(|guest| guest.state == State::End("room_closed")));
+        assert_eq!(destroys, vec![1; members]);
+        assert!(full.heard.iter().all(|heard| heard.get() == 0));
+    }
+
+    /// A member that leaves a full room by code does not end it for the others.
+    #[test]
+    fn a_member_that_leaves_a_full_room_leaves_it_open_for_the_others() {
+        use crate::client::State;
+        let mut full = Full::new();
+        let members = full.guests.len();
+        full.guests[0].start_disconnect();
+        let mut destroys = vec![0; members];
+        for _ in 0..400 {
+            full.pass(&mut destroys);
+            if full.server.member_count() == members { break; }
+        }
+        assert_eq!(full.server.member_count(), members);
+        // The others stay, for a while after.
+        for _ in 0..50 { full.pass(&mut destroys); }
+        assert!(full.guests[1..].iter().all(|guest| matches!(guest.state, State::Joined(_))));
+        assert_eq!(destroys, vec![0; members]);
+        assert!(full.heard.iter().all(|heard| heard.get() == 0));
+    }
+
     #[test]
     fn a_proof_is_sixty_four_lowercase_hexadecimal_characters() {
         let text: String = (0..PROOF as u8).map(|byte| format!("{:02x}", byte.wrapping_mul(9))).collect();

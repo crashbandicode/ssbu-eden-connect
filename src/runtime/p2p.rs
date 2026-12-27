@@ -1057,7 +1057,9 @@ impl Attempt {
     /// A room that is being handed over, was handed over or was taken over does nothing
     /// with it. A room that cannot be handed over right now says so for a moment.
     pub(super) fn requested(&mut self, has_guest: bool) -> bool {
-        crate::game_integration::smash::handover_input::HOLD.request(has_guest && !self.frozen(), &mut self.eligible_since, now_ms())
+        // A press is taken and dropped while the creator starts no hand-over.
+        let eligible = crate::p2p::handover::CREATOR_HANDS_OVER && has_guest && !self.frozen();
+        crate::game_integration::smash::handover_input::HOLD.request(eligible, &mut self.eligible_since, now_ms())
     }
 
     pub(super) fn ask(&mut self, send: &mut dyn FnMut(&[u8; MEMBER_ID], Option<&[u8]>) -> bool) {
