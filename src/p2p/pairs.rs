@@ -4303,6 +4303,8 @@ mod tests {
         /// A member whose announced control frames are held back, not delivered: for a
         /// frame that arrives late.
         held: Option<(Id, Vec<Vec<u8>>)>,
+        /// Observed and socket tuples for each guest in the SH1 network model.
+        topology: Option<[(SocketAddrV4, SocketAddrV4); 2]>,
         /// The recovery probes the members' passes sent: when, and which member.
         recoveries: Vec<(u64, usize)>,
         /// The socket takes no recovery probe.
@@ -4345,7 +4347,7 @@ mod tests {
             let mut room = Self {
                 host, hub: Hub::new(), generation: 0, seats: Vec::new(), members: Vec::new(), seed: 1_000, now: 1_000,
                 reach: true, lose: 0, skip: None, direct: 0, forwarded: 0, mute: None, retired: Vec::new(), dry: None, deaf: false, ended: Vec::new(), live: None, held: None,
-                recoveries: Vec::new(), refuse_recovery: false, apart: Vec::new(), secure: None, checks: 0,
+                topology: None, recoveries: Vec::new(), refuse_recovery: false, apart: Vec::new(), secure: None, checks: 0,
             };
             for number in 1..=guests { room.join(number); }
             assert!(room.members.iter().all(|member| member.pairs.capacity() == 4));
@@ -4384,8 +4386,9 @@ mod tests {
             self.generation += 1;
             self.hub.committed(seat.get());
             let socket = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, number), 4000 + u16::from(number));
+            let (observed, socket) = self.topology.map_or((socket, socket), |tuples| tuples[usize::from(number - 1)]);
             let address = Ipv4Addr::new(10, 0, 0, 1 + number);
-            let id = self.hub.seated(seat.get(), socket, address, self.host.take_seat_control(seat, 0).unwrap()).unwrap();
+            let id = self.hub.seated(seat.get(), observed, address, self.host.take_seat_control(seat, 0).unwrap()).unwrap();
             self.seats.push(seat.get());
             let mut pairs = Pairs::new(admitted.take_member_control().unwrap());
             if let Some(seed) = seed_for_vote {
@@ -4745,6 +4748,23 @@ mod tests {
         room.settle();
         assert_eq!(room.links(), [(1, 1), (1, 1)]);
         room
+    }
+
+    /// In-memory topology: the occupied local tuples are reachable, while traffic to the
+    /// public tuples does not loop back through this router.
+    #[test]
+    fn sh1_same_router_without_hairpin_uses_mutually_proved_local_route() {
+        let home = Ipv4Addr::new(93, 184, 216, 10);
+        let a = SocketAddrV4::new(Ipv4Addr::new(192, 168, 42, 2), 4101);
+        let b = SocketAddrV4::new(Ipv4Addr::new(192, 168, 42, 3), 4102);
+        let mut room = Room::of(0);
+        room.topology = Some([(SocketAddrV4::new(home, 8101), a), (SocketAddrV4::new(home, 8102), b)]);
+        room.join(1);
+        room.join(2);
+        room.settle();
+        assert!(room.links() == [(1, 1), (1, 1)], "non-hairpin router must go direct");
+        assert!(room.members[0].pairs.links[0].route == Some(b));
+        assert!(room.members[1].pairs.links[0].route == Some(a));
     }
 
     fn early_offer(corrupt: bool) -> (Room, usize) {
