@@ -857,6 +857,21 @@ mod tests {
         assert_ne!(routes.nat[0], routes.nat[1], "one address for both NAT names fails Pia's NAT start");
     }
 
+    /// Ruling 946 B (red first): no Pando path hands a NAT name to the game's own lookup. With
+    /// one Pando address the secondary is SSC's made-up `NAT_ALIAS`, which never leaves the
+    /// console: the datagram path carries it to Pando's own NAT server.
+    #[test]
+    fn no_pando_nat_name_reaches_the_games_own_lookup() {
+        let udp = include_str!("../../runtime/quickplay/retail_udp.rs");
+        let arm = &udp[udp.find("ServiceScope::Private(bound) if bound.service == ServiceId::Pando => {").unwrap()..];
+        let arm = &arm[..arm.find("        _ => match origin {").unwrap()];
+        assert!(!arm.contains("resolve"), "the Pando arm never calls a resolver");
+        assert!(!udp.contains("NatSecondaryNative") && !udp.contains("NatAnswer::Native"));
+        let one = visit_routes(&Addresses::default(), &set(&[[203, 0, 114, 3]])).unwrap();
+        assert_eq!(one.nat, [Ipv4Addr::new(203, 0, 114, 3), NAT_ALIAS]);
+        assert_eq!(NAT_ALIAS.octets()[..3], [192, 0, 2], "TEST-NET-1 (RFC 5737): never routed");
+    }
+
     /// Ruling 944 B: only the secondary name may fall back to the game's own lookup; the
     /// primary keeps Pando's route, and any other name is still refused.
     #[test]
