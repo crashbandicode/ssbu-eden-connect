@@ -250,6 +250,11 @@ fn indices(mask: u32) -> impl Iterator<Item = usize> {
 }
 
 impl IoPermit<'_> {
+    /// The visit this permit was issued to: the owner of the pinned object.
+    pub(crate) fn owner(&self) -> ParkOwner {
+        self.owner
+    }
+
     /// This permit pins the exact registered connection through the native call.
     pub(crate) fn tls_certificate(&self, connection: usize) -> Option<&AtomicU8> {
         let ticket = self.ticket?;
@@ -1124,6 +1129,18 @@ mod tests {
         assert_ne!(fresh.serial(), last.serial());
         assert!(matches!(registry.setup(last), Err(Error::Stale)));
         assert_eq!(registry.setup(fresh).unwrap().tls_certificate(SLOTS).unwrap().load(SeqCst), 0);
+    }
+
+    /// The Pando station rewrite decides by the owner of the TLS write's own permit
+    /// (`park_io.rs` `ssl_write`), so the permit must name the visit that owns its connection.
+    #[test]
+    fn an_io_permit_names_the_visit_that_owns_its_connection() {
+        let registry = Registry::new();
+        let owner = visit(ServiceId::Pando, 3);
+        registry.activate(owner).unwrap();
+        let connection = registry.register(owner, Handle::TlsConnection(7)).unwrap();
+        assert_eq!(registry.setup(connection).unwrap().owner(), owner);
+        assert_eq!(registry.io_owner(owner).unwrap().owner(), owner);
     }
 
     #[test]
