@@ -105,6 +105,16 @@ impl Route {
         ))
     }
 
+    /// Ruling 1002 C1/C5: a valid packet of `profile`'s dialect gets the destination address
+    /// `to` (its port kept) and the broadcast flag `broadcast`, in place. False, and nothing
+    /// changed, for anything else.
+    pub fn readdress_for(profile: Profile, wire: &mut [u8], to: std::net::Ipv4Addr, broadcast: bool) -> bool {
+        if Self::read_for(profile, wire).is_none() { return false; }
+        wire[9..13].copy_from_slice(&to.octets());
+        wire[16] = broadcast.into();
+        true
+    }
+
     pub fn encode(self, payload: &[u8], out: &mut [u8]) -> Option<usize> {
         self.encode_for(Profile::Eden, payload, out)
     }

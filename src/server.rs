@@ -2526,6 +2526,37 @@ mod tests {
         assert_eq!((alone.delivery.subnet_broadcast, alone.delivery.failures), (1, 0));
     }
 
+    /// Ruling 1002 C1: a guest's addressed copy of its game broadcast is an ordinary game
+    /// packet to the creator. One named to the creator's own address reaches the creator's
+    /// game and nobody else; one named to another member goes to that member only; the flagged
+    /// broadcast still goes to everybody. (The members here have no connected transport, so a
+    /// forward shows as exactly one failed send per member it went to.)
+    #[test]
+    fn a_guests_addressed_broadcast_copy_reaches_exactly_the_member_it_names() {
+        let mut server = Server::new(UdpSocket::bind("127.0.0.1:0").unwrap(), 24872, "pw", "Host").unwrap();
+        let (a, b, c) = ([192, 168, 1, 2], [192, 168, 1, 3], [192, 168, 1, 4]);
+        for (peer, nick, ip) in [(PeerID(0), "A", a), (PeerID(1), "B", b), (PeerID(2), "C", c)] {
+            assert_eq!(server.admit(peer, &join_request(nick, "pw")[1..]), Some(Ok(ip)));
+        }
+        let profile = server.profile;
+        let game = |to: Ip, broadcast: bool| {
+            let route = crate::proxy::Route { from: std::net::SocketAddrV4::new(a.into(), 30_000), to: std::net::SocketAddrV4::new(to.into(), 30_000), broadcast };
+            let mut wire = [0; 64];
+            let n = route.encode_for(profile, b"frame", &mut wire).unwrap();
+            wire[..n].to_vec()
+        };
+        // The creator's copy: delivered to its own game, sent to no member.
+        assert_eq!(server.route(Some(PeerID(0)), &game(HOST_IP, false)), Some(true));
+        assert_eq!((server.delivery.failures, server.delivery.partial, server.delivery.unknown_dst), (0, 0, 0));
+        // B's copy: to B alone, not to the creator's game (None: not local), not to C.
+        assert_eq!(server.route(Some(PeerID(0)), &game(b, false)), None);
+        assert_eq!((server.delivery.failures, server.delivery.partial), (1, 0));
+        // The flagged broadcast, as before: the creator's game and both other members.
+        assert_eq!(server.route(Some(PeerID(0)), &game([255; 4], true)), Some(true));
+        assert_eq!((server.delivery.failures, server.delivery.partial), (3, 1));
+        assert_eq!(server.delivery.spoofed, 0);
+    }
+
     /// Ruling 758: a hand-over's standby transports promoted in place to the room, over the
     /// standby seam (the real ENet client and server, the room's standby queues as the wire).
     mod promotion {

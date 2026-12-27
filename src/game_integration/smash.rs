@@ -23,6 +23,10 @@ impl Addressing for Smash {
     fn endpoints(wire: &[u8]) -> Option<Route> {
         Route::read_for(Profile::Eden, wire).map(|(route, _)| route)
     }
+    #[inline]
+    fn readdress(wire: &mut [u8], to: std::net::Ipv4Addr, broadcast: bool) -> bool {
+        Route::readdress_for(Profile::Eden, wire, to, broadcast)
+    }
 }
 
 // The figures every room has admitted with: two seconds of linger, a quarter second fresh,

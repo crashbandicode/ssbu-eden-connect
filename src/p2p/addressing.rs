@@ -10,4 +10,8 @@ pub(crate) trait Addressing {
     /// The endpoints of a room packet: from, to and whether it is a broadcast. None for a
     /// datagram that is no room packet of this title's dialect.
     fn endpoints(wire: &[u8]) -> Option<Route>;
+    /// Ruling 1002: the room packet `wire` with the destination address `to` and the
+    /// broadcast flag `broadcast`, rewritten in place. False, and nothing changed, for a
+    /// datagram that is no room packet of this title's dialect.
+    fn readdress(wire: &mut [u8], to: std::net::Ipv4Addr, broadcast: bool) -> bool;
 }

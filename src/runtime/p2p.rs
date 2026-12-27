@@ -261,6 +261,8 @@ impl GuestLinks {
                 message.extend_from_slice(frame);
                 send(&message[..])
             }
+            // A room packet goes to the host as it is, on the room data channel.
+            LinkPath::Room => send(frame),
             // A relay envelope goes out exactly as a direct frame does (participant relay).
             LinkPath::Direct(to) | LinkPath::Via(to) => normal_io() && local_scene::MODE.permits(Some(visit)) && socket.write_unlogged(to, frame).is_ok_and(|n| n == frame.len()),
         }
