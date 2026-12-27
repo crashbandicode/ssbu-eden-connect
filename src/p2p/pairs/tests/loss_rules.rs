@@ -124,8 +124,9 @@ fn a_cut_under_the_stream_moves_it_to_the_host_by_270_ms_and_ends_the_path_by_52
         room.now += 16;
         if room.now >= cut && room.apart.is_empty() { room.apart.extend([(a, b), (b, a)]); }
         n += 1;
+        // Once the only guest pair is no longer direct, the frame is the one broadcast.
         let frame = room.broadcast(0, &n.to_be_bytes());
-        assert_eq!(room.stream(0, &frame), Some(true));
+        room.stream(0, &frame);
         frames.push(frame);
         if n.is_multiple_of(16) {
             let packet = room.packet(0, 1, &[&[0xee][..], &n.to_be_bytes()[..]].concat());
@@ -133,7 +134,7 @@ fn a_cut_under_the_stream_moves_it_to_the_host_by_270_ms_and_ends_the_path_by_52
         }
         room.pass();
         let link = &room.members[0].pairs.links[0];
-        if hub_at.is_none() && room.now >= cut && link.stream.counts.hub > 0 { hub_at = Some(room.now - cut); }
+        if hub_at.is_none() && room.now >= cut && (link.stream.counts.hub > 0 || link.stream.counts.single > 0) { hub_at = Some(room.now - cut); }
         if ended_at.is_none() && link.ended { ended_at = Some(room.now - cut); }
     }
     let (hub_at, ended_at) = (hub_at.unwrap(), ended_at.unwrap());

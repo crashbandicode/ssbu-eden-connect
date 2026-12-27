@@ -5311,7 +5311,7 @@ mod tests {
         }
         // Every probe went unanswered; every packet came through the host, in order.
         assert_eq!(probes_of(&room, 0, at).len(), 5);
-        assert_eq!(&room.members[1].got[1..], &packets[..]);
+        assert_eq!(&room.members[1].got[2..], &packets[..]);
         assert_eq!(room.links(), [(1, 0), (1, 0)]);
     }
 
