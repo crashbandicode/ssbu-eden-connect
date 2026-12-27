@@ -50,6 +50,7 @@ pub(crate) struct Ticket {
     owner: ParkOwner,
     handle: Handle,
     serial: u32,
+    parent: u32,
     index: u8,
 }
 
@@ -210,13 +211,21 @@ pub(crate) struct GameClose<'a> {
     registry: &'a Registry,
     owner: ParkOwner,
     permit: Option<ClosePermit<'a>>,
+    index: usize,
+    serial: u32,
 }
 
 impl GameClose<'_> {
     /// A failed native close leaves an object this registry cannot account for.
     pub(crate) fn finish(self, success: bool) {
-        if let Some(permit) = self.permit { permit.finish(success); }
         if !success { self.registry.uncertain(self.owner); }
+        if let Some(permit) = self.permit {
+            permit.finish(success);
+        } else if success {
+            // Only the native return, never the request, can let a park drain.
+            self.registry.finished[self.index].fetch_max(self.serial, SeqCst);
+            self.registry.pending.fetch_or(1 << self.index, SeqCst);
+        }
     }
 }
 
@@ -252,15 +261,17 @@ impl ClosePermit<'_> {
         self.ticket
     }
     pub(crate) fn finish(mut self, success: bool) {
-        self.registry.status[self.ticket.index as usize]
-            .store(if success { CLOSED } else { self.previous }, SeqCst);
-        self.completed = true;
+        if success {
+            self.registry.status[self.ticket.index as usize].store(CLOSED, SeqCst);
+            self.completed = true;
+        }
     }
 }
 
 impl Drop for ClosePermit<'_> {
     fn drop(&mut self) {
         if !self.completed {
+            self.registry.serials[self.ticket.index as usize].store(self.ticket.serial, SeqCst);
             self.registry.status[self.ticket.index as usize].store(self.previous, SeqCst);
         }
     }
@@ -357,6 +368,8 @@ impl Registry {
     pub(crate) fn finished(&self, ticket: Ticket) {
         debug_assert!(!matches!(ticket.handle, Handle::Fd(_)));
         let i = usize::from(ticket.index);
+        // A late completion must not clear a replacement's claim.
+        let _ = self.claim_close(i, ticket.serial);
         self.finished[i].fetch_max(ticket.serial, SeqCst);
         self.pending.fetch_or(1 << i, SeqCst);
     }
@@ -364,10 +377,17 @@ impl Registry {
     // The game has given this incarnation up: nothing new is admitted on it
     // from now on, and it stays counted until its admitted uses have returned.
     // Lock-free, so a busy table never keeps the game's close from being made.
-    fn retire_incarnation(&self, i: usize, serial: u32) {
+    fn retire_incarnation(&self, i: usize, serial: u32) -> Result<(), Error> {
+        self.claim_close(i, serial)?;
         self.retired[i].fetch_max(serial, SeqCst);
-        self.finished[i].fetch_max(serial, SeqCst);
-        self.pending.fetch_or(1 << i, SeqCst);
+        Ok(())
+    }
+
+    // Shared by the ticket and mirror paths. A delayed reader cannot close a
+    // replacement or compete with a close already inside the native layer.
+    fn claim_close(&self, i: usize, serial: u32) -> Result<(), Error> {
+        self.serials[i].compare_exchange(serial, 0, SeqCst, SeqCst)
+            .map(|_| ()).map_err(|_| Error::Stale)
     }
 
     /// Whether the game has closed or destroyed this ticket's incarnation.
@@ -515,6 +535,7 @@ impl Registry {
             owner,
             handle: e.handle,
             serial: e.serial,
+            parent: e.parent,
             index: i as u8,
         }
     }
@@ -826,7 +847,7 @@ impl Registry {
     }
 
     /// The game's own close or destroy of a tracked object. Another thread's
-    /// I/O on it, an abort or close under way, or a momentarily held table
+    /// I/O on it, an abort under way, or a momentarily held table
     /// never keeps the native call from being made: the incarnation is
     /// retired for new use first and settles once its admitted uses return.
     pub(crate) fn close_by_game(
@@ -834,15 +855,19 @@ impl Registry {
         ticket: Ticket,
         parent: Option<Ticket>,
     ) -> Result<GameClose<'_>, Error> {
+        if parent.is_some_and(|p| p.owner != ticket.owner || p.serial != ticket.parent) {
+            return Err(Error::Stale);
+        }
+        let index = usize::from(ticket.index);
         let permit = match self.reserve_close(ticket, parent) {
             Ok(permit) => Some(permit),
             Err(Error::Busy) => {
-                self.retire_incarnation(usize::from(ticket.index), ticket.serial);
+                self.retire_incarnation(index, ticket.serial)?;
                 None
             }
             Err(refused) => return Err(refused),
         };
-        Ok(GameClose { registry: self, owner: ticket.owner, permit })
+        Ok(GameClose { registry: self, owner: ticket.owner, permit, index, serial: ticket.serial })
     }
 
     /// `close_by_game` for a caller that has only the incarnation's serial,
@@ -850,8 +875,8 @@ impl Registry {
     pub(crate) fn close_serial_by_game(&self, serial: u32) -> Option<GameClose<'_>> {
         let owner = self.owner()?;
         let i = self.serials.iter().position(|s| serial != 0 && s.load(SeqCst) == serial)?;
-        self.retire_incarnation(i, serial);
-        Some(GameClose { registry: self, owner, permit: None })
+        self.retire_incarnation(i, serial).ok()?;
+        Some(GameClose { registry: self, owner, permit: None, index: i, serial })
     }
 
     fn reserve_close(
@@ -873,6 +898,7 @@ impl Registry {
         {
             return Err(Error::Busy);
         }
+        self.claim_close(i, ticket.serial)?;
         self.status[i].store(CLOSING, SeqCst);
         Ok(ClosePermit {
             registry: self,
@@ -954,7 +980,7 @@ impl Registry {
                     }
                 }
             }
-            if mask != 0 {
+            if mask & (1 << i) != 0 {
                 for j in indices(mask) {
                     self.status[j].store(ABORTING, SeqCst);
                 }

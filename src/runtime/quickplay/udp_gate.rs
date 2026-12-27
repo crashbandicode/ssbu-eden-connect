@@ -164,7 +164,10 @@ pub(super) fn device_close<'a>(
         Some(None) => Err(missing),
         Some(Some(ticket)) => registry
             .close_by_game(ticket, None)
-            .map_err(|_| Kept { reason: 2, errno: 11, fault: Some(ticket.owner()) }),
+            .map_err(|err| Kept {
+                reason: 2, errno: 11,
+                fault: (err != crate::relay::park_transport::Error::Stale).then_some(ticket.owner()),
+            }),
     }
 }
 

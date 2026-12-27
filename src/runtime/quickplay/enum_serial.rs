@@ -117,8 +117,13 @@ impl DeviceSerials {
     }
 
     pub(super) fn lookup(&self, native: usize, fd: i32) -> Lookup {
+        let mut miss = Lookup::Absent;
         for slot in &self.slots {
-            let Some((slot_native, word)) = slot.read() else { return Lookup::Busy };
+            let Some((slot_native, word)) = slot.read() else {
+                // A writer on another row cannot hide an exact live match.
+                miss = Lookup::Busy;
+                continue;
+            };
             if slot_native == 0 { continue; }
             let slot_fd = (word >> 32) as u32 as i32;
             let serial = word as u32;
@@ -131,7 +136,7 @@ impl DeviceSerials {
             }
             if slot_native == native { return Lookup::Mismatch; }
         }
-        Lookup::Absent
+        miss
     }
 }
 
