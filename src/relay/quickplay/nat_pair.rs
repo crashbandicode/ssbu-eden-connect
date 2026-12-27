@@ -173,6 +173,24 @@ mod tests {
         }
     }
 
+    /// Ruling 959: a Nintendo NAT-name lookup still blocked in DNS when the player leaves Online
+    /// would store its answer (0xba8c8 writes into a zero address) after the reset. Every retail
+    /// lookup of the NAT names therefore holds Nintendo's registry permit across the call, so the
+    /// park cannot seal, and the reset cannot run, until it returned. A sealed owner refuses.
+    #[test]
+    fn a_retail_nat_lookup_holds_nintendos_permit_across_the_call() {
+        let udp = include_str!("../../runtime/quickplay/retail_udp.rs");
+        let body = &udp[udp.find("unsafe extern \"C\" fn sdk_resolve(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let calls: Vec<_> = body.match_indices("(retail.resolve)(").map(|(at, _)| at).collect();
+        assert_eq!(calls.len(), 2, "one unselected-boot call and one Stock call");
+        let unselected = body.find("let _stock = match super::park::owner() {").expect("the unselected boot pins its owner");
+        assert!(body[unselected..calls[0]].contains("Err(_) => return 8"), "a sealed owner refuses");
+        let stock = body.find("if let Some(_stock) = crate::relay::park_transport::REGISTRY.stock_resolver(super::service_scope) {")
+            .expect("the Stock lookup holds Nintendo's permit");
+        assert!(unselected < calls[0] && stock < calls[1] && calls[0] < stock);
+    }
+
     #[test]
     fn the_reset_runs_once_the_old_owner_is_retired_and_before_the_new_route() {
         let switch = include_str!("../../runtime/quickplay/switch.rs");
