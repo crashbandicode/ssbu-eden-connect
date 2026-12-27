@@ -2134,18 +2134,17 @@ impl Link {
     /// Ruling 1002 C5/C6: a stream frame from this member opened from `datagram` into
     /// `packet`, `n` bytes of it a room packet (0: feedback only, nothing for the room). The
     /// length of the room packet to hand on: one from the room address the host's map gives
-    /// this member, to this guest's own address and no other, unflagged as it was sent. It is
-    /// flagged again for the room, so that only a socket with the broadcast option takes it,
-    /// as it takes the hub's broadcast.
-    fn streamed(&mut self, datagram: &[u8], packet: &mut [u8], n: usize, own: Option<Ipv4Addr>) -> Option<usize> {
+    /// this member, to this guest's own address and no other, unflagged as it was sent. The
+    /// room takes it as any addressed packet: the socket's broadcast option is not applied
+    /// to a copy on either route (Ruling 1004 C).
+    fn streamed(&mut self, datagram: &[u8], packet: &[u8], n: usize, own: Option<Ipv4Addr>) -> Option<usize> {
         let StreamTrace { counts, top, .. } = &mut self.stream;
         if let Some(sequence) = datagram.get(24..32).and_then(|bytes| bytes.try_into().ok()).map(u64::from_be_bytes) {
             counts.opened(top, sequence, false);
         }
-        let wire = packet.get_mut(..n).filter(|wire| wire.first() == Some(&PACKET))?;
+        let wire = packet.get(..n).filter(|wire| wire.first() == Some(&PACKET))?;
         let route = RoomAddressing::endpoints(wire)?;
         (!route.broadcast && self.address == Some(*route.from.ip()) && own == Some(*route.to.ip())).then_some(())?;
-        RoomAddressing::readdress(wire, *route.to.ip(), true).then_some(())?;
         bump(&mut self.stream.counts.received);
         Some(n)
     }
@@ -3801,7 +3800,7 @@ impl Pairs {
                 link.trace.direct(&datagram, matches!(opened, Some(PairPacket::Data(_))), opened.is_some(), now);
                 // Ruling 1002 C5: a stream copy is handed on like a hub packet, on this pass.
                 if let Some(PairPacket::Stream(n)) = opened {
-                    if let Some(n) = link.streamed(&datagram, &mut packet[..], n, own) { return Some(&packet[..n]); }
+                    if let Some(n) = link.streamed(&datagram, &packet[..], n, own) { return Some(&packet[..n]); }
                     continue;
                 }
                 if let Some(PairPacket::Authority(n)) = &opened {

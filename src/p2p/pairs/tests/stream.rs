@@ -30,10 +30,10 @@ fn counts(room: &Room, at: usize, to: usize) -> StreamCounts {
 }
 
 /// Each recipient: the member at `at` (or the creator) got the broadcast once, under its own
-/// address; `stream` whether it came on the stream lane (flagged again for the room).
-fn once(room: &Room, sent: &[u8], to: Option<usize>, stream: bool) {
+/// address and unflagged on either route (Ruling 1004 C). The links' counts tell the routes.
+fn once(room: &Room, sent: &[u8], to: Option<usize>) {
     let own = to.map_or(HOST, |at| room.members[at].room);
-    assert_eq!(arrivals(room, to, sent), [(own, stream)], "recipient {to:?}");
+    assert_eq!(arrivals(room, to, sent), [(own, false)], "recipient {to:?}");
 }
 
 /// Three guests, every pair direct (B 0, C 1, D 2), the creator at HOST.
@@ -51,10 +51,10 @@ fn a_guests_broadcast_reaches_each_member_once_straight_and_the_creator_once_thr
     let sent = room.broadcast(0, b"frame 1");
     // Red on a4d0dc96: the links left the broadcast to the host (None).
     assert_eq!(room.stream(0, &sent), Some(true));
-    once(&room, &sent, Some(1), true);
-    once(&room, &sent, Some(2), true);
+    once(&room, &sent, Some(1));
+    once(&room, &sent, Some(2));
     // The creator's copy: an ordinary addressed room packet, its own address, unflagged.
-    once(&room, &sent, None, false);
+    once(&room, &sent, None);
     assert_eq!(room.forwarded, forwarded, "no pair frame through the host");
     for to in [1, 2] {
         let c = counts(&room, 0, to);
@@ -76,9 +76,9 @@ fn a_mixed_room_sends_straight_where_the_pair_is_direct_and_through_the_host_els
     for n in 0..5u8 {
         let sent = room.broadcast(0, &[b'f', n]);
         assert_eq!(room.stream(0, &sent), Some(true));
-        once(&room, &sent, Some(1), true);
-        once(&room, &sent, Some(2), false);
-        once(&room, &sent, None, false);
+        once(&room, &sent, Some(1));
+        once(&room, &sent, Some(2));
+        once(&room, &sent, None);
     }
     assert_eq!((counts(&room, 0, 1).sent, counts(&room, 0, 1).hub), (5, 0));
     assert_eq!((counts(&room, 0, 2).sent, counts(&room, 0, 2).hub), (0, 5));
@@ -95,9 +95,9 @@ fn a_granted_relay_never_carries_a_stream_copy() {
     assert!(!out.iter().any(|wire| matches!(wire, Wire::Direct(_, frame) if participant::envelope(frame))), "no relay envelope");
     assert_eq!(out.iter().filter(|wire| matches!(wire, Wire::Room(_))).count(), 2, "D's copy and the creator's");
     room.deliver(B, out);
-    once(&room, &sent, Some(C), true);
-    once(&room, &sent, Some(D), false);
-    once(&room, &sent, None, false);
+    once(&room, &sent, Some(C));
+    once(&room, &sent, Some(D));
+    once(&room, &sent, None);
     assert_eq!(room.forwarded, carried, "no pair frame through the host either");
 }
 
@@ -171,16 +171,17 @@ fn a_pair_that_stalls_in_the_middle_of_the_stream_falls_back_and_no_frame_arrive
     assert_eq!(link.stalls, 1, "the core's stall reading sent B–C back to the host once");
     let fallen = room.members[0].pairs.links.iter().find(|link| link.member == room.members[1].id).unwrap();
     assert!(fallen.on_host());
-    // C got every frame at most once; the first three straight, the last ones through the
-    // host. The creator and D got every frame exactly once.
+    // C got every frame at most once; the first three (straight) and the last ten (through
+    // the host, once the core held or the pair fell back) exactly once. The creator and D got every frame exactly once.
     for sent in &frames {
         assert!(arrivals(&room, Some(1), sent).len() <= 1);
-        once(&room, sent, Some(2), true);
-        once(&room, sent, None, false);
+        once(&room, sent, Some(2));
+        once(&room, sent, None);
     }
-    for sent in &frames[..3] { once(&room, sent, Some(1), true); }
-    for sent in &frames[30..] { once(&room, sent, Some(1), false); }
+    for sent in &frames[..3] { once(&room, sent, Some(1)); }
+    for sent in &frames[30..] { once(&room, sent, Some(1)); }
     assert_eq!(link.sent + link.hub, 40);
+    assert!(link.sent >= 3 && link.hub >= 10, "{link:?}");
 }
 
 #[test]
@@ -211,8 +212,8 @@ fn a_stream_copy_is_handed_to_the_room_only_from_its_member_and_to_this_guest() 
         assert_eq!(got.is_some(), delivered);
         if let Some(got) = got {
             let (route, _) = read(&got);
-            // Flagged again for the room: only a socket with the broadcast option takes it.
-            assert_eq!((*route.to.ip(), route.broadcast), (c_room, true));
+            // As sent: addressed to this guest, unflagged (Ruling 1004 C).
+            assert_eq!((*route.to.ip(), route.broadcast), (c_room, false));
         }
     }
     assert_eq!(counts(&room, 1, 0).received, 1);
