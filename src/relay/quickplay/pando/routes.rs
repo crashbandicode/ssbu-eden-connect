@@ -185,9 +185,15 @@ impl PandoRoutes {
             // Primary NAT aliases Auth in option B. The stream ports stay closed
             // to UDP even between handoffs, on both send and receive; a reply's
             // Secure port (P2 C19) is closed while its station is current.
-            if self.auth.load(Acquire) == ip.to_bits() && (matches!(port, AUTH_PORT | SECURE_PORT)
-                || self.station().is_some_and(|station| station.port == port)) {
-                return None;
+            if self.auth.load(Acquire) == ip.to_bits() {
+                // A station write makes its port uncertain. Do not admit it through NAT.
+                let revision = self.revision.load(Acquire);
+                let station_port = self.secure.load(Acquire) as u16;
+                if revision & 1 != 0 || self.revision.load(Acquire) != revision
+                    || matches!(port, AUTH_PORT | SECURE_PORT) || port == station_port
+                {
+                    return None;
+                }
             }
             (self.nat.iter().any(|slot| slot.load(Acquire) == ip.to_bits())
                 || self.current_peer(ip)).then_some(())
@@ -314,12 +320,13 @@ impl PandoRoutes {
     /// the running WebSocket (`worker`, its visit key) of the selected Pando visit
     /// (`selected`), which owns this table, while the station it pinned at start is still
     /// current (`AUTH_STREAM` with the auth route published, or the current Secure
-    /// generation). No visit, another service, another owner, no or a stale pin: false.
+    /// generation on the native Secure port). Reply-selected listeners keep normal
+    /// certificate verification even when their destination matches the visit address.
     pub fn clears_verification(&self, selected: Option<u64>, worker: Option<u64>, pinned: Option<u32>) -> bool {
         let (Some(owner), Some(pinned)) = (selected, pinned) else { return false };
         if worker != Some(owner) || !self.owner_is(owner) { return false; }
         if pinned == AUTH_STREAM { return self.auth(owner).is_some(); }
-        self.secure(owner).is_some_and(|station| station.generation == pinned)
+        self.secure(owner).is_some_and(|station| station.generation == pinned && station.port == SECURE_PORT)
     }
 
     // No retries and no wrap. Only a successful writer touches the endpoint.
