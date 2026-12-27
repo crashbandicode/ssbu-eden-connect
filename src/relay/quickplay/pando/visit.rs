@@ -243,6 +243,8 @@ pub enum StreamNote {
     NatStationFrame,
     NatStationExternal,
     NatStationNone,
+    /// Ruling 949 C: every static frame buffer was in use, so the frame went unchanged.
+    NatStationBusy,
     /// P2 C21: a fixed datagram of the game's own passed unchanged (counted, never gated).
     DatagramGame,
     /// The owner has changed or the socket endpoint is unusable.
@@ -261,7 +263,7 @@ impl StreamNote {
                                 Self::Connect, Self::Pin, Self::TlsKey, Self::TlsKeyMismatch,
                                 Self::TcpSecure, Self::TcpOther,
                                 Self::NatPrimary, Self::NatSecondary, Self::NatRoute, Self::NatName, Self::NatStation,
-                                Self::NatStationFrame, Self::NatStationExternal, Self::NatStationNone,
+                                Self::NatStationFrame, Self::NatStationExternal, Self::NatStationNone, Self::NatStationBusy,
                                 Self::DatagramGame, Self::DatagramVisit, Self::DatagramAddress];
 
     pub const fn line(self) -> &'static str {
@@ -304,6 +306,7 @@ impl StreamNote {
             Self::NatStationFrame => "pando nat station ended reason=frame",
             Self::NatStationExternal => "pando nat station ended reason=external",
             Self::NatStationNone => "pando nat station ended reason=none",
+            Self::NatStationBusy => "pando nat station ended reason=busy",
             Self::DatagramGame => "pando datagram route=game",
             Self::DatagramVisit => "pando datagram ended reason=visit",
             Self::DatagramAddress => "pando datagram ended reason=address",
@@ -335,7 +338,7 @@ impl StreamNote {
 }
 
 /// How many `StreamNote` classes there are.
-pub const NOTE_CLASSES: usize = 41;
+pub const NOTE_CLASSES: usize = 42;
 
 /// One counter per `StreamNote`. Game hooks add one (one relaxed atomic add: no lock, no
 /// allocation, no wait); the editor compares with what it already wrote.

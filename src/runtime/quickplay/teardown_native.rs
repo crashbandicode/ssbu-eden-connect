@@ -34,6 +34,11 @@ pub(super) fn park_sample(id: u32) -> u32 {
     PARK_SAMPLE.get(id).unwrap_or(0)
 }
 
+/// Main's text base once `install` checked every fixed window, including the kept NAT pair's.
+pub(super) fn verified_base() -> Option<usize> {
+    Some(BASE.load(Acquire)).filter(|base| *base != 0)
+}
+
 pub(super) fn at_main() -> bool {
     let base = BASE.load(Acquire);
     base != 0 && unsafe { field::<u8>(base, ONLINE) == 0 }
@@ -277,6 +282,7 @@ fn install_once() -> bool {
             }) == expected
         })
     }) || unsafe { field::<usize>(base, MESH_GOT) } != base + MESH_SLOT
+        || !nat_pair_slots(base)
     {
         return false;
     }
@@ -287,6 +293,14 @@ fn install_once() -> bool {
         ssc_secure_attach
     );
     true
+}
+
+/// F1: the GOT slots of the kept NAT server pair and of the NAT checker name the objects that
+/// `nat_pair` clears at a change of service.
+fn nat_pair_slots(base: usize) -> bool {
+    use crate::relay::quickplay::nat_pair::{CHECKER, CHECKER_GOT, KEPT, KEPT_GOT};
+    unsafe { field::<usize>(base, CHECKER_GOT) == base + CHECKER }
+        && KEPT_GOT.iter().zip(KEPT).all(|(&got, kept)| unsafe { field::<usize>(base, got) } == base + kept)
 }
 
 const WINDOWS: &[(u32, u32)] = &[
@@ -311,4 +325,12 @@ const WINDOWS: &[(u32, u32)] = &[
     (0x1680fb0, 0xa190634a),
     (0x1680fd0, 0x9d878308), // NetSystem worker and active clear
     (0x190270, 0x33b15888),
+    // F1, the kept NAT server pair (`nat_pair`): the NAT step's queue test and its fill, the
+    // lookups that skip a set address, the two static objects, the checker and its queue member.
+    (0xc4e70, 0xc5ffeba8),
+    (0xc4f40, 0x38973652),
+    (0xc5bac, 0xb0d26e2a),
+    (0xc2bc4, 0x714bb04e),
+    (0xc2cc8, 0x335e0274),
+    (0xc74c0, 0xeb758990),
 ];

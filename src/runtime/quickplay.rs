@@ -6,6 +6,7 @@ pub(in crate::runtime) mod pando;
 mod pando_visit;
 pub(super) mod teardown;
 mod teardown_native;
+mod nat_pair;
 use teardown::{Phase, STATE as TEARDOWN};
 pub(in crate::runtime) mod switch;
 mod lease;

@@ -191,8 +191,9 @@ impl PandoRoutes {
     /// (Ruling 946 B: with the made-up secondary every reply comes from Pando's own server.)
     pub fn observe_nat(&self, owner: u64, from: Ipv4Addr, local: u16, external: SocketAddrV4) -> bool {
         let from = from.to_bits();
-        if from == 0 || external.ip().is_unspecified() || !self.owner_is(owner)
-            || !self.nat.iter().any(|slot| slot.load(Acquire) == from) { return false; }
+        // The alias never leaves the console, so nothing real answers from it.
+        if from == 0 || from == super::NAT_ALIAS.to_bits() || external.ip().is_unspecified()
+            || !self.owner_is(owner) || !self.nat.iter().any(|slot| slot.load(Acquire) == from) { return false; }
         self.external.store(OBSERVED | u64::from(external.ip().to_bits()), Release);
         let pair = u32::from(local) << 16 | u32::from(external.port());
         if local != 0 && external.port() != 0 {

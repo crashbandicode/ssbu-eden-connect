@@ -54,9 +54,17 @@ pub enum Reset {
 /// Editor thread, right after the old owner was retired. `quiet`: the park is complete, teardown
 /// is not busy, no native entry, ready or selected visit, and the scene is the main menu.
 pub fn on_change(memory: &mut impl Memory, base: usize, old: ServiceId, target: ServiceId, quiet: bool) -> Reset {
-    // RED: not written yet.
-    let _ = (memory, base, old, target, quiet, ENTRIES, QUEUE_COUNT, ADDRESS, ADDRESS_LEN, PORT);
-    Reset::Unchanged
+    if old == target { return Reset::Unchanged; }
+    for kept in KEPT {
+        memory.zero(base + kept + ADDRESS, ADDRESS_LEN);
+        memory.zero(base + kept + PORT, 2);
+    }
+    if !quiet { return Reset::Held; }
+    let checker = memory.pointer(base + CHECKER);
+    let entries = if checker == 0 { 0 } else { memory.pointer(checker + ENTRIES) };
+    if entries == 0 { return Reset::NoQueue; }
+    memory.zero(entries + QUEUE_COUNT, 4);
+    Reset::Queue
 }
 
 #[cfg(test)]
@@ -154,7 +162,7 @@ mod tests {
         }
         // Every condition of `quiet` is evaluated at that very place.
         let call = &advance[advance[..reset].rfind("let quiet").expect("quiet is computed at the call")..reset];
-        for check in ["teardown::park_complete(self.id)", "NATIVE.load(Acquire) == 0", "READY.load(Acquire) == 0",
+        for check in ["teardown::park_left(self.id)","NATIVE.load(Acquire) == 0", "READY.load(Acquire) == 0",
                       "SELECTED.load(Acquire) == 0", "!TEARDOWN.busy()", "local_scene::main_menu()"] {
             assert!(call.contains(check), "{check}");
         }

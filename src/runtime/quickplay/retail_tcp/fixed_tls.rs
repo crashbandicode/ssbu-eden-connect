@@ -169,12 +169,16 @@ unsafe fn pando_handshake(conn: *mut c_void, size: *mut u32, count: *mut u32, st
 
 pub(super) type Write = unsafe extern "C" fn(*mut c_void, *const c_void, *mut u32, u32) -> u32;
 
+/// The station rewrite's frame buffers (Ruling 949 C), off every sender's stack.
+static STATION_POOL: crate::relay::quickplay::pando::station_rewrite::Pool =
+    crate::relay::quickplay::pando::station_rewrite::Pool::new();
+
 /// P2 C22, reference row 8 (eden-nx `ssl/online_nat_rewrite.cpp`): on a connection owned by the
 /// selected Pando visit, once the visit's NAT check observed the external address, an outgoing
 /// frame whose private `natf` station needs it is sent rewritten (`station_rewrite`); success
 /// reports the title's own length, as the reference does. Anything else is None: the caller sends
 /// the title's bytes unchanged. Each outcome of a station-carrying frame is counted by class.
-/// Stack buffers only; no lock, no log text.
+/// Buffers from the static `STATION_POOL` only; no lock, no log text.
 ///
 /// ADDENDUM 16:59Z: data frames leave through the WebSocket object's send (Main+0x223d90 →
 /// curl_easy_send 0x223e3c / 0x223ecc) on whichever NEX thread sends, after the WebSocket run
@@ -189,8 +193,14 @@ pub(super) unsafe fn pando_write(call: Write, conn: *mut c_void, data: *const c_
     if owner != Some(bound) { return None; }
     let external = account::pando_external(bound);
     let input = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len as usize) };
-    let mut out = [0u8; station_rewrite::HEADER_MAX + station_rewrite::PAYLOAD_MAX];
-    let written = match station_rewrite::rewrite(input, external, &|local| account::pando_external_port(bound, local), &mut out) {
+    // Ruling 949 C: the frame buffers come from the static pool, never this thread's stack.
+    if !station_rewrite::binary_frame(input) { return None; }
+    let Some(mut claim) = STATION_POOL.claim() else {
+        STREAM_NOTES.note(StreamNote::NatStationBusy);
+        return None;
+    };
+    let buffers = claim.buffers();
+    let written = match station_rewrite::rewrite(input, external, &|local| account::pando_external_port(bound, local), buffers) {
         Ok(written) => written,
         Err(skip) => {
             if let Some(note) = match skip {
@@ -202,7 +212,7 @@ pub(super) unsafe fn pando_write(call: Write, conn: *mut c_void, data: *const c_
             return None;
         }
     };
-    let rc = unsafe { call(conn, out.as_ptr().cast(), count, written as u32) };
+    let rc = unsafe { call(conn, buffers.out.as_ptr().cast(), count, written as u32) };
     if rc != 0 { return Some(rc); }
     // A prefix of the rebuilt frame has no corresponding offset in the title's input.
     if unsafe { count.read() } != written as u32 {

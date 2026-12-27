@@ -91,13 +91,86 @@ pub enum Skip {
     NoStation,
 }
 
-/// The rewritten frame in `out` and its length; `Err` leaves the frame as the title wrote it.
+/// The two frame buffers of one rewrite: the unmasked payload and the rebuilt frame.
+pub struct Buffers {
+    pub out: [u8; HEADER_MAX + PAYLOAD_MAX],
+    payload: [u8; PAYLOAD_MAX],
+}
+
+impl Buffers {
+    pub const fn new() -> Self { Self { out: [0; HEADER_MAX + PAYLOAD_MAX], payload: [0; PAYLOAD_MAX] } }
+}
+
+impl Default for Buffers {
+    fn default() -> Self { Self::new() }
+}
+
+/// Ruling 949 C: the frame buffers are static, so the NEX sending thread's stack carries none of
+/// them. Senders at once: a Pando visit has one NEX WebSocket connection, whose sends are one at
+/// a time; its other connections (HTTPS) never reach a claim, since only a binary WebSocket frame
+/// does (`binary_frame`). Four slots leave three spare for any overlap. A claim is a single
+/// atomic swap per slot, given back on drop: no lock, no allocation, no waiting.
+pub const SLOTS: usize = 4;
+
+pub struct Pool {
+    claimed: [std::sync::atomic::AtomicBool; SLOTS],
+    cells: [std::cell::UnsafeCell<Buffers>; SLOTS],
+}
+
+// A cell is reached only through the claim that owns its flag.
+unsafe impl Sync for Pool {}
+
+pub struct Claim<'a> {
+    pool: &'a Pool,
+    index: usize,
+}
+
+impl Pool {
+    pub const fn new() -> Self {
+        Self {
+            claimed: [const { std::sync::atomic::AtomicBool::new(false) }; SLOTS],
+            cells: [const { std::cell::UnsafeCell::new(Buffers::new()) }; SLOTS],
+        }
+    }
+
+    /// A free slot, or None when all four are in use (the frame is then sent unchanged).
+    pub fn claim(&self) -> Option<Claim<'_>> {
+        use std::sync::atomic::Ordering::Acquire;
+        let index = (0..SLOTS).find(|&index| !self.claimed[index].swap(true, Acquire))?;
+        Some(Claim { pool: self, index })
+    }
+}
+
+impl Default for Pool {
+    fn default() -> Self { Self::new() }
+}
+
+impl Claim<'_> {
+    pub fn buffers(&mut self) -> &mut Buffers {
+        // The claim flag gives this caller the cell until it drops.
+        unsafe { &mut *self.pool.cells[self.index].get() }
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.pool.claimed[self.index].store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// A final binary WebSocket frame, the only input `rewrite` can change: checked before a claim.
+pub fn binary_frame(input: &[u8]) -> bool {
+    input.first().is_some_and(|&first| first & 0x80 != 0 && first & 0x0f == 0x2)
+}
+
+/// The rewritten frame in `buffers.out` and its length; `Err` leaves the frame as the title wrote it.
 pub fn rewrite(input: &[u8], ip: Option<Ipv4Addr>, port: &dyn Fn(u16) -> Option<u16>,
-               out: &mut [u8; HEADER_MAX + PAYLOAD_MAX]) -> Result<usize, Skip> {
+               buffers: &mut Buffers) -> Result<usize, Skip> {
     use Skip::{NoExternal, NoStation, NotOneFrame, Other};
+    let Buffers { out, payload: scratch } = buffers;
     // WebSocket: one final binary frame, exactly this buffer.
+    if !binary_frame(input) { return Err(Other); }
     let (&first, rest) = input.split_first().ok_or(Other)?;
-    if first & 0x80 == 0 || first & 0x0f != 0x2 { return Err(Other); }
     let (&second, mut rest) = rest.split_first().ok_or(NotOneFrame)?;
     let masked = second & 0x80 != 0;
     let payload_len = match second & 0x7f {
@@ -116,8 +189,7 @@ pub fn rewrite(input: &[u8], ip: Option<Ipv4Addr>, port: &dyn Fn(u16) -> Option<
     } else { [0; 4] };
     if rest.len() != payload_len { return Err(NotOneFrame); }
     if payload_len > PAYLOAD_MAX { return Err(Other); }
-    let mut payload = [0u8; PAYLOAD_MAX];
-    let payload = &mut payload[..payload_len];
+    let payload = &mut scratch[..payload_len];
     for (i, (p, b)) in payload.iter_mut().zip(rest).enumerate() { *p = b ^ mask[i % 4]; }
     // PRUDP-Lite DATA packet.
     if payload.len() < 12 || payload[0] != 0x80 { return Err(Other); }
@@ -260,13 +332,28 @@ mod tests {
     }
 
     fn run(input: &[u8], port: &dyn Fn(u16) -> Option<u16>) -> Option<Vec<u8>> {
-        let mut out = [0u8; HEADER_MAX + PAYLOAD_MAX];
-        rewrite(input, Some(EXTERNAL), port, &mut out).ok().map(|n| out[..n].to_vec())
+        let mut buffers = Box::new(Buffers::new());
+        rewrite(input, Some(EXTERNAL), port, &mut buffers).ok().map(|n| buffers.out[..n].to_vec())
     }
 
     fn skip(input: &[u8], ip: Option<Ipv4Addr>) -> Result<usize, Skip> {
-        let mut out = [0u8; HEADER_MAX + PAYLOAD_MAX];
-        rewrite(input, ip, &|_| None, &mut out)
+        rewrite(input, ip, &|_| None, &mut Box::new(Buffers::new()))
+    }
+
+    /// Ruling 949 C: four static slots, each one sender's until it is given back.
+    #[test]
+    fn the_pool_gives_each_sender_its_own_slot_and_takes_it_back() {
+        let pool = Box::new(Pool::new());
+        let mut claims: Vec<_> = (0..SLOTS).map(|_| pool.claim().expect("a free slot")).collect();
+        let indices: std::collections::BTreeSet<_> = claims.iter().map(|c| c.index).collect();
+        assert_eq!(indices.len(), SLOTS);
+        assert!(pool.claim().is_none(), "all four in use");
+        claims[0].buffers().out[0] = 7;
+        drop(claims.remove(0));
+        let mut again = pool.claim().expect("the slot given back");
+        assert_eq!(again.buffers().out[0], 7, "the same static cell");
+        // Only a binary WebSocket frame takes a slot; HTTPS text and control frames never do.
+        assert!(binary_frame(&[0x82, 0x00]) && !binary_frame(b"POST /") && !binary_frame(&[0x89, 0x00]) && !binary_frame(&[]));
     }
 
     /// Each outcome of a frame has its class, so one boot shows which case a frame took:

@@ -478,6 +478,11 @@ mod active {
     pub(in crate::runtime::quickplay) fn park_complete(id: u32) -> bool {
         PARK.owner(Drained) == Some(id) || PARK.owner(DrainedWithWorker) == Some(id)
     }
+    /// The park of `id` was drained and then claimed idle (`claim_idle`): the old native
+    /// manager is gone and no visit's transport is left.
+    pub(in crate::runtime::quickplay) fn park_left(id: u32) -> bool {
+        PARK.owner(Left) == Some(id)
+    }
     pub(in crate::runtime::quickplay) fn claim_idle(id: u32) -> bool {
         PARK.claim_park_idle(id, super::super::park::unopened_native)
     }
