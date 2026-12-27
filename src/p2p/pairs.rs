@@ -9044,9 +9044,9 @@ mod tests {
 
     #[test]
     fn retained_pair_offers_once_on_first_peer_data_after_install() {
-        // The stage double doesn't rotate keys. Give it the state core 9895ffa leaves
-        // after discarding an unanswered OFFER: a proved path, only B -> A active.
-        let mut room = Room::of(2);
+        // Start with neither direction active, then prove the path and switch only B to A.
+        let mut room = Room::secure_apart(2, &[(0, 1)]);
+        room.apart.clear();
         let a = usize::from(room.members[0].id > room.members[1].id);
         let b = 1 - a;
         let probe = room.members[a].pairs.links[0].session.probe(room.now).unwrap();
@@ -9068,25 +9068,7 @@ mod tests {
         link.inbound = true;
         room.deliver(a, vec![Wire::Hub(room.members[b].id, offer[..n].to_vec())]);
 
-        room.live = Some(Arc::new(()));
-        room.settle();
-        let kept = Arc::new(Mutex::new(Kept::default()));
-        for member in &mut room.members {
-            member.pairs.witness = Box::new(Staged { kept: kept.clone(), boundary: true, refuse: None, bounded: true });
-        }
-        let mut driver = Driver::default();
-        assert!(room.hand_over(&mut driver));
-        room.run(&mut driver, |room| (0..2).any(|i| room.succession(i).lease.is_some()));
-        let host = (0..2).find(|&i| room.succession(i).lease.is_some()).unwrap();
-        assert!(room.takes(host, true));
-        let guest = 1 - host;
-        room.run(&mut driver, |room| room.succession(guest).host.is_some());
-        let pairs = &mut room.members[guest].pairs;
-        let map = pairs.map.clone();
-        assert!(matches!(pairs.succession(room.now, 0), Some(Role::Guest { .. })));
-        // The test hub carries on with the same two members and addresses.
-        pairs.map = map;
-        assert_eq!(kept.lock().unwrap().installed, 2);
+        secure_room::install_direct_pair(&mut room);
         assert_eq!(room.members[a].pairs.links(), (1, 0));
         assert_eq!(room.members[b].pairs.links(), (1, 1));
         let forwarded = room.forwarded;

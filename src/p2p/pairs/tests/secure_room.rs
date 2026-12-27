@@ -13,7 +13,7 @@ use super::release::{coordinator_mut, index, pump, relay_through_c, through_c};
 use super::*;
 use eden_mainline_adapter::secure::{
     member_control::RELAY_GRANT_BYTES,
-    planned_handover::{Preparation, PREPARE_MESSAGE_BYTES},
+    planned_handover::{Preparation, Retirement, PREPARE_MESSAGE_BYTES},
     reachability::{Collection, Reachability},
     relay::Standby,
 };
@@ -183,9 +183,15 @@ impl Room {
 /// prepared by the host: every member holds the attempt's voter roster, state and Prepare.
 fn prepared_room() -> (Room, Attempt) {
     let mut room = relay_through_c(give_up_direct(Room::secure()));
-    let now = room.now;
-    let b_index = index(&room, B);
     let roster = room.members[B].pairs.roster.unwrap();
+    let graph = Reachability::new(&roster, [0; 8], 1 << index(&room, B)).unwrap();
+    let attempt = prepare_room(&mut room, roster, graph);
+    assert_eq!(attempt.plan().candidate, room.members[B].id);
+    (room, attempt)
+}
+
+fn prepare_room(room: &mut Room, roster: Roster, graph: Reachability) -> Attempt {
+    let now = room.now;
     let Secure { worker, chair } = room.secure.as_deref_mut().unwrap();
     let live = copy_of(worker.current_certification().unwrap()).unwrap();
     let creator = chair.identity().member;
@@ -206,10 +212,8 @@ fn prepared_room() -> (Room, Attempt) {
     let _ = chair.register_planned(&live);
     let grant = room.hub.seats[0].control.grant();
     let collection = Collection { room: grant.room, term: grant.coordinator_generation, roster_generation: roster.generation(), nonce };
-    let graph = Reachability::new(&roster, [0; 8], 1 << b_index).unwrap();
     let manifest = worker.seal_frozen_manifest(collection, [&live, &live, &survivors], &roster, graph, 0).unwrap();
     let plan = manifest.plan(&live, &survivors).unwrap();
-    assert_eq!(plan.candidate, room.members[B].id);
     let preparation = Preparation::from_bytes(*worker.prepare_planned(&plan, chair, now).unwrap().as_bytes());
     let mut body = vec![0; PREPARE_MESSAGE_BYTES];
     manifest.encode(&preparation, &mut body).unwrap();
@@ -227,8 +231,77 @@ fn prepared_room() -> (Room, Attempt) {
         }
         assert!(member.pairs.succession.as_ref().is_some_and(|succession| succession.plan.is_some()), "member {at} holds the plan");
     }
-    let attempt = Attempt { manifest, live, survivors, preparation };
-    (room, attempt)
+    Attempt { manifest, live, survivors, preparation }
+}
+
+/// Install the retained link on both ends and replace the follower's old control.
+pub(super) fn install_direct_pair(room: &mut Room) {
+    let roster = room.members[0].pairs.roster.unwrap();
+    let (a, b) = (index(room, 0), index(room, 1));
+    let mut edges = [0; 8];
+    edges[a] = 1 << b;
+    edges[b] = 1 << a;
+    let graph = Reachability::new(&roster, edges, (1 << a) | (1 << b)).unwrap();
+    let attempt = prepare_room(room, roster, graph);
+    let plan = attempt.plan();
+    let host = room.members.iter().position(|member| member.id == plan.candidate).unwrap();
+    let follower = 1 - host;
+
+    let mut plain = vec![0; AUTHORITY_FRAME];
+    let mut wire = vec![0; AUTHORITY_FRAME];
+    let Secure { worker, chair } = room.secure.as_deref_mut().unwrap();
+    let mut installed = worker.planned_survivors(&plan, chair, room.now).unwrap();
+    for _ in 0..12 {
+        room.standby_pass(None);
+        if room.members.iter().all(|member| member.pairs.succession.as_deref().unwrap().stage.as_deref().unwrap().confirmed()) { break; }
+        room.now += 1;
+    }
+    for at in [host, follower] {
+        let frames = room.succeed(at);
+        let id = room.members[at].id;
+        let control = &mut room.hub.seats.iter_mut().find(|seat| seat.member == id).unwrap().control;
+        assert!(frames.iter().any(|frame| matches!(frame, Wire::Host(frame)
+            if control.accept_installed_survivor(frame, &mut installed, &mut plain))));
+    }
+    let Secure { worker, chair } = room.secure.as_deref_mut().unwrap();
+    let retirement = Retirement::from_bytes(*worker.retire_planned_ready(&plan, chair, room.now, &installed).unwrap().as_bytes());
+    let n = Message::encode(PLANNED_RETIRE, retirement.as_bytes(), &mut plain).unwrap();
+    for at in [host, follower] {
+        let id = room.members[at].id;
+        let control = &mut room.hub.seats.iter_mut().find(|seat| seat.member == id).unwrap().control;
+        let size = control.seal_authority_message(&plain[..n], &mut wire).unwrap();
+        hand_frame(room, at, &wire[..size]);
+        assert!(room.succession(at).retired);
+    }
+
+    // The old and new electorates both have a majority in these two ballots.
+    let transition = RosterTransition::new(&attempt.live, &attempt.survivors).unwrap();
+    let votes = room.members.iter_mut().map(|member| {
+        member.pairs.elector.as_deref_mut().unwrap().voter_mut().vote_transition(&transition, room.now).unwrap()
+    }).collect::<Vec<_>>();
+    let joint = transition.commit(&votes, &votes).unwrap();
+    for member in &mut room.members {
+        let elector = member.pairs.elector.as_deref_mut().unwrap();
+        assert!(elector.voter_mut().install_transition(joint));
+        elector.adopt(copy_of(&attempt.survivors).unwrap());
+        member.pairs.succession.as_deref_mut().unwrap().installed = Some(room.now);
+    }
+    for at in [host, follower, host] {
+        let sent = room.succeed(at);
+        room.deliver(at, sent);
+    }
+    let utc_ms = UTC * 1000 + room.now;
+    assert!(matches!(room.members[host].pairs.succession(room.now, utc_ms), Some(Role::Host { .. })));
+    let mut sent = Vec::new();
+    assert!(room.members[host].pairs.report(&mut |path, frame| { sent.push(wire_of(path, frame)); true }));
+    room.deliver(host, sent);
+    let sent = room.succeed(follower);
+    room.deliver(follower, sent);
+    let pairs = &mut room.members[follower].pairs;
+    let map = pairs.map.clone();
+    assert!(matches!(pairs.succession(room.now, utc_ms), Some(Role::Guest { .. })));
+    // The test transport keeps the same game addresses.
+    pairs.map = map;
 }
 
 /// A host control frame for the member at `at`, and everything sent in answer.
