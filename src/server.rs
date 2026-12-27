@@ -808,7 +808,10 @@ impl<S: Socket> Server<S> {
         self.pending.retain(|(p, _)| *p != old);
         self.identities.retain(|(p, _)| *p != old);
         if let Access::Granted(attaching) = &mut self.access { attaching.retain(|attach| attach.peer != old); }
-        self.host.peer_mut(old).disconnect_now(0);
+        // Let go without a word: a disconnect sent to that address reaches the member's new
+        // connection, whose transport reads the same address and may carry the same peer and
+        // session ids, and would close it. The old end times out by itself.
+        self.host.peer_mut(old).reset();
         self.turned(Turned::Superseded);
     }
     fn turned(&mut self, class: Turned) { self.delivery.turned[class as usize] += 1; }
