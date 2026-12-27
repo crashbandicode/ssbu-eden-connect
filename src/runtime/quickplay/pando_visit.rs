@@ -160,14 +160,17 @@ fn renew(bound: BoundService, key: u64) {
         FACTS_READ.store(false, std::sync::atomic::Ordering::Release);
     }
     // Ruling 994 A: where the player is shown, on arrival, on a change and every 60 s; status 0
-    // once when a park or switch begins. Best effort: it waits for no job and holds no switch.
-    if jobs.is_none() {
-        let leaving = super::TEARDOWN.busy();
-        if let Some(report) = visit.presence.due(now, SHOWN.platform(), leaving) {
+    // when nothing is to be shown any more. It holds no park and no switch: from the request to
+    // park on no report starts (one could not finish before the seal without holding it; the
+    // site forgets a report by itself), and a report goes to the address this visit pinned for
+    // the origin, so nothing is looked up. The game's own teardown after an Online session is
+    // not a leaving.
+    if jobs.is_none() && !parking {
+        if let Some(report) = visit.presence.due(now, SHOWN.platform(), false) {
             let serial = super::super::https_probe::trial_serial();
-            if let Some(account) = super::pando_account_visit() {
+            if let (Some(account), Some(host)) = (super::pando_account_visit(), super::account::pando_auth(bound)) {
                 jobs.start("ssc-pando-renew", Some(64 * 1024), move || {
-                    (key, Job::Presence(report, super::super::https_probe::pando_visit_presence(account, serial, report)))
+                    (key, Job::Presence(report, super::super::https_probe::pando_visit_presence(account, serial, report, host)))
                 });
             }
         }

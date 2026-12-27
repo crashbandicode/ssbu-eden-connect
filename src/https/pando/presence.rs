@@ -1,7 +1,9 @@
 //! What SSC tells Pando about where it runs (Ruling 994 A, P6): `POST /api/presence` with the
 //! signed-in session, the way Pando's own emulator reports a game (status 2, the game's ID and
 //! name, empty detail, no `app_field`), again every 60 s because the site forgets a report
-//! after two minutes, and status 0 on leaving. The ID's spelling is what the site reads as the
+//! after two minutes, and status 0 when nothing is to be shown any more. At a park or a switch
+//! nothing is sent: a report started then could not finish before the seal without holding the
+//! park, and the site forgets by itself. The ID's spelling is what the site reads as the
 //! platform (19 paired reads, Ruling 990 C): capital = Eden, small = Switch.
 //!
 //! Where SSC runs comes from three read-only facts (Ruling 1000): Eden if any says emulator,
@@ -254,7 +256,8 @@ pub(crate) struct Schedule { sent: Option<Platform>, next_at: u64 }
 impl Schedule {
     pub(crate) const fn new() -> Self { Self { sent: None, next_at: 0 } }
 
-    /// The report due now, if any. `wanted` is `Shown::platform`; `leaving` a park, a switch
+    /// The report due now, if any. `wanted` is `Shown::platform`. The visit passes `leaving`
+    /// false and starts no report during a park (`pando_visit::renew`); `leaving` is a park, a switch
     /// or a sign-out under way.
     pub(crate) fn due(&mut self, now: u64, wanted: Option<Platform>, leaving: bool) -> Option<Report> {
         match (leaving, wanted) {
