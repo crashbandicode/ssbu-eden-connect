@@ -1049,7 +1049,8 @@ mod tests {
             (&format!("http://{name}/"), StreamNote::Url),
             (&format!("wss://{name}/"), StreamNote::Url),
             ("", StreamNote::Url),
-            (&format!("https://{name}:80/"), StreamNote::Name),
+            // A Nintendo service name off the auth port is a Secure station lookup (C22 rv2).
+            (&format!("https://{name}:80/"), StreamNote::Station),
             ("https://pandoproject.net/", StreamNote::Name),
             ("https://203.0.113.10:60001/", StreamNote::Station),
         ] {
