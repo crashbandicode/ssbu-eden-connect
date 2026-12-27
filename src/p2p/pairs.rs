@@ -7564,8 +7564,10 @@ mod tests {
         assert_eq!(hub.absent(now + HAND_OVER_MS), None);
         assert_eq!(hub.absent(now + HAND_OVER_MS + 1), Some(seats[0].0));
         for (seat, id) in seats {
-            let greeting = hub.greet(seat, generation, own).unwrap();
-            assert!(hub.greet(seat, generation, own).is_none());
+            // The first connection stayed silent. Only the replacement receives the frames.
+            let first = hub.greet(seat, generation, own).unwrap();
+            let greeting = hub.greet(seat, generation, own).expect("replacement gets the return greeting");
+            assert_eq!(greeting, first);
             let member = room.members.iter_mut().find(|member| member.id == id).unwrap();
             let mut answers = Vec::new();
             for message in greeting.iter() {
