@@ -81,7 +81,6 @@ pub(super) fn drained(bound: BoundService) -> bool {
 type Destroy = unsafe extern "C" fn(*mut c_void) -> u32;
 pub(super) unsafe fn destroy(call: Destroy, pointer: *mut c_void, resource: Resource) -> u32 {
     let Ok(ticket) = begin_close(resource) else { return SSL_ERROR };
-    if let Resource::Connection(connection) = resource { sdk::forget_certificate(connection); }
     let result = unsafe { call(pointer) };
     finish_close(ticket, result == 0);
     result
@@ -155,10 +154,10 @@ fn pando_websocket() -> bool {
 /// (one relaxed add); no lock, no log text. P2 C23: the certificate may arrive on an earlier
 /// non-blocking call than the one that succeeds; the verdict is the connection's, written once
 /// when the handshake ends. A handshake that never delivered a certificate also fails (no line).
-unsafe fn pando_handshake(conn: *mut c_void, size: *mut u32, count: *mut u32) -> u32 {
+unsafe fn pando_handshake(conn: *mut c_void, size: *mut u32, count: *mut u32, state: &AtomicU8) -> u32 {
     use crate::relay::quickplay::pando::{key_pin, visit::{StreamNote, STREAM_NOTES}};
     let (rc, verdict) = unsafe {
-        sdk::retail_checked_handshake(conn, size, count, &|der| key_pin::key_pinned(der, crate::https::store::digest))
+        sdk::retail_checked_handshake(conn, size, count, state, &|der| key_pin::key_pinned(der, crate::https::store::digest))
     };
     match verdict {
         Some(true) => STREAM_NOTES.note(StreamNote::TlsKey),
@@ -342,9 +341,11 @@ unsafe fn resumption(ctx: &mut InlineCtx) {
     }
 }
 
-pub(super) unsafe fn handshake(original: Handshake, conn: *mut c_void, size: *mut u32, count: *mut u32) -> u32 {
+pub(super) unsafe fn handshake(original: Handshake, conn: *mut c_void, size: *mut u32, count: *mut u32,
+    certificate: Option<&AtomicU8>) -> u32 {
     if crate::runtime::quickplay::private_selected_this_boot() && pando_websocket() {
-        return unsafe { pando_handshake(conn, size, count) };
+        let Some(state) = certificate else { return SSL_ERROR };
+        return unsafe { pando_handshake(conn, size, count, state) };
     }
     if !crate::runtime::quickplay::private_selected_this_boot() || !fixed_worker() && fixed_names::selected().is_none() {
         return unsafe { original(conn, size, count) };
@@ -353,7 +354,8 @@ pub(super) unsafe fn handshake(original: Handshake, conn: *mut c_void, size: *mu
     if !WEBSOCKETS.owns_connection(thread(), conn as usize) { return SSL_ERROR; }
     let Some(pin) = account::with_companion(client.bound, |v| v.leaf_digest(client.bound, client.peer))
         else { return SSL_ERROR };
-    unsafe { sdk::retail_pinned_handshake(conn, size, count, &pin) }
+    let Some(state) = certificate else { return SSL_ERROR };
+    unsafe { sdk::retail_pinned_handshake(conn, size, count, state, &pin) }
 }
 
 #[skyline::hook(offset = 0x26670, inline)]

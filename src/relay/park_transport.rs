@@ -153,6 +153,8 @@ pub(crate) struct Registry {
     in_flight: AtomicU64,
     managed_sockets: AtomicUsize,
     refs: [AtomicU32; SLOTS],
+    // Certificate retry state belongs to the same incarnation as its native TLS handle.
+    certificates: [AtomicU8; SLOTS],
     finished: [AtomicU32; SLOTS],
     pending: AtomicU32,
     status: [AtomicU8; SLOTS],
@@ -217,6 +219,15 @@ fn indices(mask: u32) -> impl Iterator<Item = usize> {
     })
 }
 
+impl IoPermit<'_> {
+    /// This permit pins the exact registered connection through the native call.
+    pub(crate) fn tls_certificate(&self, connection: usize) -> Option<&AtomicU8> {
+        let ticket = self.ticket?;
+        (ticket.handle == Handle::TlsConnection(connection))
+            .then(|| &self.registry.certificates[usize::from(ticket.index)])
+    }
+}
+
 impl Drop for IoPermit<'_> {
     fn drop(&mut self) {
         for i in indices(self.mask) {
@@ -231,6 +242,9 @@ impl ClosePermit<'_> {
         self.ticket
     }
     pub(crate) fn finish(mut self, success: bool) {
+        if success {
+            self.registry.certificates[usize::from(self.ticket.index)].store(0, SeqCst);
+        }
         self.registry.status[self.ticket.index as usize]
             .store(if success { CLOSED } else { self.previous }, SeqCst);
         self.completed = true;
@@ -299,6 +313,7 @@ impl Registry {
             in_flight: AtomicU64::new(0),
             managed_sockets: AtomicUsize::new(0),
             refs: [const { AtomicU32::new(0) }; SLOTS],
+            certificates: [const { AtomicU8::new(0) }; SLOTS],
             finished: [const { AtomicU32::new(0) }; SLOTS],
             pending: AtomicU32::new(0),
             status: [const { AtomicU8::new(CLOSED) }; SLOTS],
@@ -516,6 +531,7 @@ impl Registry {
         };
         let serial = s.serial.checked_add(1).ok_or(Error::Full)?;
         s.serial = serial;
+        self.certificates[index].store(0, SeqCst);
         s.entries[index] = Entry {
             handle,
             serial,
@@ -960,6 +976,33 @@ mod tests {
     }
     fn close(r: &Registry, t: Ticket) {
         r.begin_close(t).unwrap().finish(true);
+    }
+
+    #[test]
+    fn certificate_state_belongs_to_one_live_tls_incarnation() {
+        let registry = Registry::new();
+        let owner = visit(ServiceId::EdenNso, 1);
+        registry.activate(owner).unwrap();
+        let tickets: Vec<_> = (1..=SLOTS).map(|address|
+            registry.register(owner, Handle::TlsConnection(address)).unwrap()).collect();
+        let last = tickets[SLOTS - 1];
+        {
+            let permit = registry.setup(last).unwrap();
+            assert!(permit.tls_certificate(1).is_none());
+            permit.tls_certificate(SLOTS).unwrap().store(2, SeqCst);
+            assert!(matches!(registry.begin_close(last), Err(Error::Busy)));
+        }
+        for (index, &ticket) in tickets[..SLOTS - 1].iter().enumerate() {
+            let permit = registry.setup(ticket).unwrap();
+            assert_eq!(permit.tls_certificate(index + 1).unwrap().load(SeqCst), 0);
+        }
+        registry.begin_close(last).unwrap().finish(false);
+        assert_eq!(registry.setup(last).unwrap().tls_certificate(SLOTS).unwrap().load(SeqCst), 2);
+        close(&registry, last);
+        let fresh = registry.register(owner, Handle::TlsConnection(SLOTS)).unwrap();
+        assert_ne!(fresh.serial(), last.serial());
+        assert!(matches!(registry.setup(last), Err(Error::Stale)));
+        assert_eq!(registry.setup(fresh).unwrap().tls_certificate(SLOTS).unwrap().load(SeqCst), 0);
     }
 
     #[test]

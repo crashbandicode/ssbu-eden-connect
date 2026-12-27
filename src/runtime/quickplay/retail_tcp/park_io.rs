@@ -581,11 +581,12 @@ unsafe extern "C" fn handshake(
     caller: usize,
 ) -> u32 {
     let call: Handshake = unsafe { std::mem::transmute(original(Site::Handshake)) };
-    let _permit = match tls_io(conn as usize, caller, &[0x26670]) {
+    let permit = match tls_io(conn as usize, caller, &[0x26670]) {
         Ok(permit) => permit,
         Err(refused) => return refused.native_tls_result(),
     };
-    unsafe { fixed_tls::handshake(call, conn, size, count) }
+    let certificate = permit.as_ref().and_then(|p| p.tls_certificate(conn as usize));
+    unsafe { fixed_tls::handshake(call, conn, size, count, certificate) }
 }
 
 unsafe extern "C" fn ssl_read(

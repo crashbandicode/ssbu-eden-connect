@@ -90,11 +90,10 @@ pub const WOULD_BLOCK: u32 = 0x1987b;
 /// chain (header, entries, data), because on a console in non-blocking mode the buffer "will be
 /// only filled in once" and the call that returns success "will generally be empty" (libnx
 /// `ssl.h:551`), so the filling call need not be the one that reports. The caller clears the
-/// buffer's head before a connection's first call, so content found later is this handshake's.
+/// entire output before each call, including when the title provides a different buffer.
 pub fn delivered(buffer: &[u8], size: u32, count: u32) -> Option<&[u8]> {
-    if size > 0 && count > 0 {
-        if let Some(reported) = buffer.get(..size as usize) { return Some(reported); }
-    }
+    let buffer = if size == 0 { buffer } else { buffer.get(..size as usize)? };
+    if size > 0 && count > 0 { return Some(buffer); }
     let word = |at: usize| buffer.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
     if buffer.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default())) == Some(CHAIN_MAGIC) {
         let count = word(8)?;
@@ -109,6 +108,15 @@ pub fn delivered(buffer: &[u8], size: u32, count: u32) -> Option<&[u8]> {
     match element(buffer)? { (0x30, whole, _) => Some(whole), _ => None }
 }
 
+/// Classify the native output. Malformed or truncated output is a failed observation.
+pub fn observation(buffer: &[u8], size: u32, count: u32, check: &dyn Fn(&[u8]) -> bool) -> Option<bool> {
+    match delivered(buffer, size, count) {
+        Some(bytes) => Some(check(bytes)),
+        None if size == 0 && buffer.iter().all(|byte| *byte == 0) => None,
+        None => Some(false),
+    }
+}
+
 /// What a connection's handshake calls delivered so far.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seen { Nothing, Matched, Other }
@@ -116,6 +124,19 @@ pub enum Seen { Nothing, Matched, Other }
 impl Seen {
     pub const fn code(self) -> u8 { match self { Self::Nothing => 0, Self::Matched => 1, Self::Other => 2 } }
     pub const fn from_code(code: u8) -> Self { match code { 1 => Self::Matched, 2 => Self::Other, _ => Self::Nothing } }
+}
+
+/// The I/O permit excludes Destroy and reuse of this connection slot until the call returns.
+/// Overlapping retries on the same live connection leave its native buffer and verdict alone.
+pub fn with_verdict<T>(state: &std::sync::atomic::AtomicU8, call: impl FnOnce(&mut Seen) -> T) -> Option<T> {
+    use std::sync::atomic::Ordering::{AcqRel, Release};
+    const IN_CALL: u8 = u8::MAX;
+    let previous = state.swap(IN_CALL, AcqRel);
+    if previous == IN_CALL { return None; }
+    let mut seen = Seen::from_code(previous);
+    let result = call(&mut seen);
+    state.store(seen.code(), Release);
+    Some(result)
 }
 
 /// One handshake call's outcome.
@@ -200,7 +221,7 @@ mod tests {
         let hook = &tls[tls.find("pub(super) unsafe fn handshake(").unwrap()..tls.find("#[skyline::hook(offset = 0x26670").unwrap()];
         let pando = hook.find("if crate::runtime::quickplay::private_selected_this_boot() && pando_websocket() {").unwrap();
         assert!(pando < hook.find("unsafe { original(conn, size, count) }").unwrap());
-        assert!(pando < hook.find("sdk::retail_pinned_handshake(conn, size, count, &pin)").unwrap());
+        assert!(pando < hook.find("sdk::retail_pinned_handshake(conn, size, count, state, &pin)").unwrap());
         let body = &tls[tls.find("unsafe fn pando_handshake(").unwrap()..tls.find("unsafe extern \"C\" fn reject_context(").unwrap()];
         assert!(body.contains("sdk::retail_checked_handshake(conn, size, count,") && body.contains("key_pin::key_pinned(der, crate::https::store::digest)"));
         for banned in ["lock(", "Vec", "String", "format!", "event("] { assert!(!body.contains(banned), "{banned}"); }
@@ -248,15 +269,40 @@ mod tests {
         let mut cut = wrapped.clone();
         cut.truncate(wrapped.len() - 1);
         assert_eq!(delivered(&cut, 0, 0), None, "a truncated chain delivers nothing");
-        // A reported size past the buffer (Eden's truncated write) falls back to the content.
+        // A reported size past the buffer means the record was truncated.
         assert_eq!(delivered(&leaf_der[..100], 900, 1), None);
+    }
+
+    #[test]
+    fn a_retry_distinguishes_an_empty_output_from_a_malformed_certificate() {
+        let der = bytes(LEAF);
+        let check = |record: &[u8]| record == der;
+        assert_eq!(observation(&der, 0, 0, &check), Some(true));
+        assert_eq!(observation(&der, der.len() as u32 + 1, 1, &check), Some(false));
+        assert_eq!(observation(&der, 2, 0, &check), Some(false));
+        assert_eq!(observation(&[0xff], 0, 0, &check), Some(false));
+        for count in [0, 1] {
+            assert_eq!(observation(&[0; 32], 0, count, &check), None);
+        }
+    }
+
+    #[test]
+    fn overlapping_handshake_calls_leave_the_active_verdict_untouched() {
+        use std::sync::atomic::AtomicU8;
+        let state = AtomicU8::new(Seen::Nothing.code());
+        with_verdict(&state, |seen| {
+            assert!(with_verdict(&state, |_| panic!("overlapping native call")).is_none());
+            *seen = Seen::Other;
+        }).unwrap();
+        let result = with_verdict(&state, |seen| step(*seen, 0, Some(true)));
+        assert_eq!(result, Some(Step::Succeeded(Some(false))));
     }
 
     /// The handshake calls of one connection, as `checked_handshake` folds them.
     fn run(calls: &[(u32, &[u8], u32, u32)], pin: &[u8; 32]) -> Vec<Step> {
         let mut seen = Seen::Nothing;
         calls.iter().map(|&(rc, buffer, size, count)| {
-            let checked = delivered(buffer, size, count).map(|der| key_matches(der, D, pin));
+            let checked = observation(buffer, size, count, &|der| key_matches(der, D, pin));
             let step = step(seen, rc, checked);
             if let Step::Pending(next) = step { seen = next; } else { seen = Seen::Nothing; }
             step
