@@ -521,23 +521,16 @@ pub(in crate::runtime::quickplay) fn pando_secure(
 /// `secure_station` hook: record this visit's next Secure station. Lock-free, no allocation.
 pub(in crate::runtime::quickplay) fn pando_record_secure(
     bound: crate::relay::quickplay::service::BoundService, ip: std::net::Ipv4Addr, port: u16,
-) -> Option<u32> {
-    PROVIDER.routes.record_handoff(bound.key(), ip, port)
+) -> Result<u32, crate::relay::quickplay::pando::routes::HandoffMiss> {
+    PROVIDER.routes.record_handoff_checked(bound.key(), ip, port)
 }
 
 /// `secure_station` hook, P2 C18: a local Secure literal; the table maps its streams to this
 /// visit's own auth route address. Lock-free, no allocation.
 pub(in crate::runtime::quickplay) fn pando_record_mapped_secure(
     bound: crate::relay::quickplay::service::BoundService, guest: std::net::Ipv4Addr, port: u16,
-) -> Option<u32> {
-    PROVIDER.routes.record_mapped_handoff(bound.key(), guest, port)
-}
-
-/// `secure_station` hook, class only: is `ip` this visit's pinned auth host? Lock-free.
-pub(in crate::runtime::quickplay) fn pando_is_visit_host(
-    bound: crate::relay::quickplay::service::BoundService, ip: std::net::Ipv4Addr,
-) -> bool {
-    PROVIDER.routes.auth(bound.key()) == Some(ip)
+) -> Result<u32, crate::relay::quickplay::pando::routes::HandoffMiss> {
+    PROVIDER.routes.record_mapped_handoff_checked(bound.key(), guest, port)
 }
 
 /// A declined fixed datagram's class (P2 C18): the Secure station's tuple, else a peer. Lock-free.

@@ -123,22 +123,19 @@ unsafe fn pando_secure_station(ctx: &InlineCtx, bound: BoundService) {
     let mapped = matches!(found, Ok((_, _, crate::relay::quickplay::pando::Handoff::Mapped)));
     let recorded = if mapped { account::pando_record_mapped_secure(bound, ip, port) }
         else { account::pando_record_secure(bound, ip, port) };
-    let note = match found {
-        Ok((_, form, _)) if recorded.is_some() && pando_login() == Some(bound) => form,
-        Ok((_, _, handoff)) => {
+    // P2 C20b: every table check that closes the handoff has its own counted class.
+    let note = match (found, recorded) {
+        (Ok((_, form, _)), Ok(_)) if pando_login() == Some(bound) => form,
+        (Ok(_), recorded) => {
+            // A late login loss revokes what was recorded; a miss revokes again (a no-op unless
+            // the table was busy). The class names the check, or the lost login.
             let _ = account::pando_record_secure(bound, Ipv4Addr::UNSPECIFIED, 0);
-            // A public literal that is not the visit's pinned host has its own class, so a
-            // row does not read it as a lost login. A comparison only; it picks nothing.
-            // P2 C19: with the reply's own port it keeps the existing `port` class, as does
-            // the auth port, which the table never takes for Secure.
-            let live = pando_login() == Some(bound);
-            let elsewhere = handoff == crate::relay::quickplay::pando::Handoff::Direct
-                && live && !account::pando_is_visit_host(bound, ip);
-            let native = port == crate::relay::quickplay::pando::routes::SECURE_PORT;
-            if elsewhere && native { StreamNote::SecureHost }
-            else if live && !native { StreamNote::SecurePort } else { StreamNote::SecureOwner }
+            match recorded {
+                Err(miss) if pando_login() == Some(bound) => StreamNote::handoff_miss(miss),
+                _ => StreamNote::SecureOwner,
+            }
         }
-        Err(note) => note,
+        (Err(note), _) => note,
     };
     // Only a recorded form is a taken station; every other note is a close.
     let taken = matches!(note, StreamNote::SecureCache | StreamNote::SecureText);

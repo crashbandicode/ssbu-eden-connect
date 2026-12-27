@@ -191,12 +191,20 @@ pub enum StreamNote {
     SecureMalformed,
     SecureName,
     SecurePortZero,
-    /// P2 C19: a non-zero port other than the native Secure port on a station that is not the
-    /// visit's pinned host (or the auth port, which Secure never takes).
-    SecurePort,
-    /// A public literal on the native Secure port that is not the visit's pinned auth host.
+    /// P2 C20b: C19's single `port` class is split by the table check that closed the
+    /// handoff (`routes::HandoffMiss`): the auth port; a mapped request whose literal is
+    /// global or the auth address; no auth route; another station write in flight; no
+    /// generation left; the table not this visit's.
+    SecureAuthPort,
+    SecureClass,
+    SecureAuthRoute,
+    SecureBusy,
+    SecureExhausted,
+    SecureVisit,
+    /// A public literal, on any port, that is not the visit's pinned auth host.
     SecureHost,
     SecureUnusable,
+    /// No live login of this visit, before the read or after the record.
     SecureOwner,
     /// The station parser got a literal this visit's table does not route (P2 C17).
     StationLiteral,
@@ -242,7 +250,9 @@ pub enum StreamNote {
 impl StreamNote {
     pub const ALL: [Self; NOTE_CLASSES] = [Self::NameMapped, Self::StationAuth, Self::StationName, Self::Auth,
                                 Self::SecureCache, Self::SecureText, Self::SecureMapped, Self::SecurePortReply,
-                                Self::SecureMissing, Self::SecureMalformed, Self::SecureName, Self::SecurePortZero, Self::SecurePort, Self::SecureHost, Self::SecureUnusable,
+                                Self::SecureMissing, Self::SecureMalformed, Self::SecureName, Self::SecurePortZero,
+                                Self::SecureAuthPort, Self::SecureClass, Self::SecureAuthRoute, Self::SecureBusy,
+                                Self::SecureExhausted, Self::SecureVisit, Self::SecureHost, Self::SecureUnusable,
                                 Self::SecureOwner, Self::StationLiteral, Self::StationKept, Self::StationKeptLocal,
                                 Self::Secure, Self::Owner, Self::Url, Self::Name, Self::Route, Self::Station,
                                 Self::Connect, Self::Pin, Self::TcpSecure, Self::TcpOther,
@@ -263,7 +273,12 @@ impl StreamNote {
             Self::SecureMalformed => "pando secure handoff ended reason=malformed",
             Self::SecureName => "pando secure handoff ended reason=name",
             Self::SecurePortZero => "pando secure handoff ended reason=port_zero",
-            Self::SecurePort => "pando secure handoff ended reason=port",
+            Self::SecureAuthPort => "pando secure handoff ended reason=auth_port",
+            Self::SecureClass => "pando secure handoff ended reason=class",
+            Self::SecureAuthRoute => "pando secure handoff ended reason=auth_route",
+            Self::SecureBusy => "pando secure handoff ended reason=busy",
+            Self::SecureExhausted => "pando secure handoff ended reason=exhausted",
+            Self::SecureVisit => "pando secure handoff ended reason=visit",
             Self::SecureHost => "pando secure handoff ended reason=host",
             Self::SecureUnusable => "pando secure handoff ended reason=unusable",
             Self::SecureOwner => "pando secure handoff ended reason=owner",
@@ -290,8 +305,25 @@ impl StreamNote {
     }
 }
 
+impl StreamNote {
+    /// The class of a Secure handoff the table did not record (P2 C20b).
+    pub const fn handoff_miss(miss: super::routes::HandoffMiss) -> Self {
+        use super::routes::HandoffMiss as M;
+        match miss {
+            M::Visit => Self::SecureVisit,
+            M::AuthRoute => Self::SecureAuthRoute,
+            M::PortZero => Self::SecurePortZero,
+            M::AuthPort => Self::SecureAuthPort,
+            M::Class => Self::SecureClass,
+            M::Host => Self::SecureHost,
+            M::Busy => Self::SecureBusy,
+            M::Exhausted => Self::SecureExhausted,
+        }
+    }
+}
+
 /// How many `StreamNote` classes there are.
-pub const NOTE_CLASSES: usize = 35;
+pub const NOTE_CLASSES: usize = 40;
 
 /// One counter per `StreamNote`. Game hooks add one (one relaxed atomic add: no lock, no
 /// allocation, no wait); the editor compares with what it already wrote.
@@ -492,7 +524,9 @@ mod tests {
         let mut shown = notes.snapshot();
         let mut lines = Vec::new();
         for note in [StreamNote::Secure, StreamNote::StationLiteral, StreamNote::SecureOwner, StreamNote::SecureUnusable,
-                     StreamNote::SecureHost, StreamNote::SecurePort, StreamNote::SecurePortZero, StreamNote::SecureName, StreamNote::SecureMalformed,
+                     StreamNote::SecureHost, StreamNote::SecureVisit, StreamNote::SecureExhausted, StreamNote::SecureBusy,
+                     StreamNote::SecureAuthRoute, StreamNote::SecureClass, StreamNote::SecureAuthPort,
+                     StreamNote::SecurePortZero, StreamNote::SecureName, StreamNote::SecureMalformed,
                      StreamNote::SecureMissing, StreamNote::SecureText, StreamNote::SecureCache, StreamNote::Auth] {
             notes.note(note);
         }
@@ -500,7 +534,10 @@ mod tests {
         assert_eq!(lines, ["pando stream route=auth", "pando secure handoff form=cache", "pando secure handoff form=text",
                            "pando secure handoff ended reason=missing", "pando secure handoff ended reason=malformed",
                            "pando secure handoff ended reason=name", "pando secure handoff ended reason=port_zero",
-                           "pando secure handoff ended reason=port", "pando secure handoff ended reason=host",
+                           "pando secure handoff ended reason=auth_port", "pando secure handoff ended reason=class",
+                           "pando secure handoff ended reason=auth_route", "pando secure handoff ended reason=busy",
+                           "pando secure handoff ended reason=exhausted", "pando secure handoff ended reason=visit",
+                           "pando secure handoff ended reason=host",
                            "pando secure handoff ended reason=unusable", "pando secure handoff ended reason=owner",
                            "pando station ended reason=literal", "pando stream route=secure"]);
     }
@@ -521,7 +558,7 @@ mod tests {
         assert!(body[fallback..].find("pando_login() != Some(bound)").unwrap()
             < body[fallback..].find("account::pando_record_secure(").unwrap());
         let record = body.find("account::pando_record_secure(bound, ip, port)").unwrap();
-        let after = body.find("recorded.is_some() && pando_login() == Some(bound) => form").unwrap();
+        let after = body.find("(Ok((_, form, _)), Ok(_)) if pando_login() == Some(bound) => form,").unwrap();
         assert!(record < after);
         assert!(body[after..].contains("account::pando_record_secure(bound, Ipv4Addr::UNSPECIFIED, 0)"));
         // Either form goes through the one pure classifier; every outcome is counted once.
@@ -536,14 +573,13 @@ mod tests {
         // P2 C19: `port=reply` only with a taken station whose port is not the native one.
         assert!(body.contains("if taken && port != crate::relay::quickplay::pando::routes::SECURE_PORT {\n        pando_station_note(StreamNote::SecurePortReply);"));
         assert!(!body.contains("pando_secure(") && !body.contains(".auth("), "the hook never picks an address");
-        // A direct literal the table declined while the login is live and that is not the
-        // pinned host has its own class; the comparison comes after the revoke.
+        // P2 C20b: a declined handoff takes the class of the table check that closed it while
+        // the login is live, else the lost login; the class comes after the revoke.
         let declined = body.find("let _ = account::pando_record_secure(bound, Ipv4Addr::UNSPECIFIED, 0);").unwrap();
-        let host = body.find("!account::pando_is_visit_host(bound, ip)").unwrap();
-        assert!(declined < host);
-        assert!(body.contains("handoff == crate::relay::quickplay::pando::Handoff::Direct"));
-        assert!(body.contains("if elsewhere && native { StreamNote::SecureHost }"));
-        assert!(body.contains("else if live && !native { StreamNote::SecurePort } else { StreamNote::SecureOwner }"));
+        let class = body.find("Err(miss) if pando_login() == Some(bound) => StreamNote::handoff_miss(miss),").unwrap();
+        assert!(declined < class);
+        assert!(body.contains("_ => StreamNote::SecureOwner,"));
+        assert!(!body.contains("pando_is_visit_host") && !body.contains("SecurePort }"));
         // The text read is bounded and in place: no lock, allocation, lookup or log text.
         for banned in ["lock(", "Vec", "String", "format!", "Box", "resolve", "event(", "CStr::from_ptr", "with_companion"] {
             assert!(!arm.contains(banned), "{banned}");

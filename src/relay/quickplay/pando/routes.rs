@@ -62,6 +62,28 @@ pub fn local(ip: Ipv4Addr) -> bool {
     !super::global_unicast(ip) && StationClass::of(ip) != StationClass::Unusable
 }
 
+/// Why the table did not record a Secure handoff (P2 C20b): each check has its own class, so
+/// one traced row names the check that closed it. Every miss but `Visit` and `Busy` also
+/// revokes the previous station.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandoffMiss {
+    /// The table is not this visit's (no owner, another visit, or withdrawn meanwhile).
+    Visit,
+    /// No auth address is published for the visit.
+    AuthRoute,
+    PortZero,
+    /// The auth port is never a Secure port.
+    AuthPort,
+    /// A mapped request whose literal is global unicast, or is the auth address itself.
+    Class,
+    /// A direct literal that is not the visit's pinned host.
+    Host,
+    /// Another station write is in flight; nothing is changed.
+    Busy,
+    /// No later generation or revision is left.
+    Exhausted,
+}
+
 /// The station of the auth route's stream; Secure generations start at 1.
 pub const AUTH_STREAM: u32 = 0;
 
@@ -242,7 +264,17 @@ impl PandoRoutes {
     /// A bad replacement ends the previous station. Advance the peer revision
     /// and keep the generation high-water mark so late peer inserts stay stale.
     pub fn record_handoff(&self, owner: u64, ip: Ipv4Addr, port: u16) -> Option<u32> {
+        self.record(owner, ip, port, false).ok()
+    }
+
+    /// `record_handoff` with the class of a miss, for the hook's counted line (P2 C20b).
+    pub fn record_handoff_checked(&self, owner: u64, ip: Ipv4Addr, port: u16) -> Result<u32, HandoffMiss> {
         self.record(owner, ip, port, false)
+    }
+
+    /// `record_mapped_handoff` with the class of a miss (P2 C20b).
+    pub fn record_mapped_handoff_checked(&self, owner: u64, guest: Ipv4Addr, port: u16) -> Result<u32, HandoffMiss> {
+        self.record(owner, guest, port, true)
     }
 
     /// A local handoff may use only the pinned address, on the reply's port (P2 C19).
@@ -250,27 +282,33 @@ impl PandoRoutes {
     /// from the visit's published Auth field under the same owner. A bad
     /// replacement revokes the old station without rewriting the Auth field.
     pub fn record_mapped_handoff(&self, owner: u64, guest: Ipv4Addr, port: u16) -> Option<u32> {
-        self.record(owner, guest, port, true)
+        self.record(owner, guest, port, true).ok()
     }
 
-    fn record(&self, owner: u64, ip: Ipv4Addr, port: u16, mapped: bool) -> Option<u32> {
+    fn record(&self, owner: u64, ip: Ipv4Addr, port: u16, mapped: bool) -> Result<u32, HandoffMiss> {
         let old = self.revision.load(Acquire);
-        if !self.owner_is(owner) { return None; }
+        if !self.owner_is(owner) { return Err(HandoffMiss::Visit); }
         let previous = (old >> 32) as u32;
         // Treat the handoff as a request for the visit host's Secure service. A
         // different public literal must not bypass the local mapping rule. P2 C19:
         // both arms send only to the pinned host, so the reply's non-zero port is
         // taken there; the auth port is never a Secure port.
         let auth = self.auth.load(Acquire);
-        let usable = port != 0 && port != AUTH_PORT && auth != 0
-            && if mapped { local(ip) && ip.to_bits() != auth } else { ip.to_bits() == auth };
-        let generation = previous.checked_add(1).filter(|_| usable);
-        let next = self.begin_station(old, generation.unwrap_or(previous))?;
-        let Some(generation) = generation else {
+        let miss = if auth == 0 { Some(HandoffMiss::AuthRoute) }
+            else if port == 0 { Some(HandoffMiss::PortZero) }
+            else if port == AUTH_PORT { Some(HandoffMiss::AuthPort) }
+            else if mapped && !(local(ip) && ip.to_bits() != auth) { Some(HandoffMiss::Class) }
+            else if !mapped && ip.to_bits() != auth { Some(HandoffMiss::Host) }
+            else if previous.checked_add(1).is_none() { Some(HandoffMiss::Exhausted) }
+            else { None };
+        let generation = if miss.is_some() { previous } else { previous + 1 };
+        let next = self.begin_station(old, generation).ok_or(
+            if old & 1 == 0 && (old as u32).checked_add(2).is_none() { HandoffMiss::Exhausted } else { HandoffMiss::Busy })?;
+        if let Some(miss) = miss {
             self.finish_station(owner, next, Ipv4Addr::UNSPECIFIED, 0, false);
-            return None;
-        };
-        self.finish_station(owner, next, ip, port, mapped).then_some(generation)
+            return Err(miss);
+        }
+        if self.finish_station(owner, next, ip, port, mapped) { Ok(generation) } else { Err(HandoffMiss::Visit) }
     }
 
     /// A WebSocket host and port of this visit: the exact auth name on `AUTH_PORT` is the
@@ -1187,5 +1225,61 @@ mod tests {
         // An empty table (owner 0) fails closed too.
         let empty = PandoRoutes::new();
         assert!(!empty.clears_verification(visit, visit, Some(AUTH_STREAM)));
+    }
+
+    /// P2 C20b: every check that closes a Secure handoff gives its own class, and every class but
+    /// `Visit` and `Busy` revokes the previous station. Nothing here carries an address.
+    #[test]
+    fn each_table_check_that_closes_a_secure_handoff_has_its_own_class() {
+        let routes = PandoRoutes::new();
+        let host = Ipv4Addr::new(203, 0, 114, 20);
+        let guest = Ipv4Addr::new(10, 0, 5, 7);
+        assert_eq!(routes.record_mapped_handoff_checked(OWNER, guest, 60002), Err(HandoffMiss::Visit), "no visit");
+        assert!(routes.publish(OWNER, host, [host, Ipv4Addr::UNSPECIFIED]));
+        assert_eq!(routes.record_mapped_handoff_checked(OWNER + 1, guest, 60002), Err(HandoffMiss::Visit));
+        let mut generation = 0;
+        let mut take = |routes: &PandoRoutes| {
+            generation += 1;
+            assert_eq!(routes.record_mapped_handoff_checked(OWNER, guest, 60002), Ok(generation));
+        };
+        for (mapped, ip, port, miss) in [
+            (true, guest, 0, HandoffMiss::PortZero),
+            (true, guest, AUTH_PORT, HandoffMiss::AuthPort),
+            (true, Ipv4Addr::new(203, 0, 114, 21), 60002, HandoffMiss::Class),
+            (true, host, 60002, HandoffMiss::Class),
+            (true, Ipv4Addr::new(224, 0, 0, 1), 60002, HandoffMiss::Class),
+            (false, Ipv4Addr::new(203, 0, 114, 21), 60002, HandoffMiss::Host),
+            (false, Ipv4Addr::new(203, 0, 114, 21), SECURE_PORT, HandoffMiss::Host),
+            (false, guest, 60002, HandoffMiss::Host),
+        ] {
+            take(&routes);
+            let got = if mapped { routes.record_mapped_handoff_checked(OWNER, ip, port) }
+                else { routes.record_handoff_checked(OWNER, ip, port) };
+            assert_eq!(got, Err(miss), "{mapped} {ip}:{port}");
+            assert_eq!(routes.secure(OWNER), None, "{miss:?} revokes");
+        }
+        // A write in flight: nothing changes and the class is Busy.
+        take(&routes);
+        let held = routes.begin_station(routes.revision.load(Acquire), generation + 1).unwrap();
+        assert_eq!(routes.record_mapped_handoff_checked(OWNER, guest, 60002), Err(HandoffMiss::Busy));
+        assert!(routes.finish_station(OWNER, held, guest, 60002, true));
+        // No auth route: a table whose auth field was never set (only reachable mid-clear).
+        assert!(routes.clear(OWNER));
+        let bare = PandoRoutes::new();
+        bare.owner.store(OWNER, Release);
+        assert_eq!(bare.record_mapped_handoff_checked(OWNER, guest, 60002), Err(HandoffMiss::AuthRoute));
+        // The last generation is never passed.
+        let last = PandoRoutes::new();
+        assert!(last.publish(OWNER, host, [host, Ipv4Addr::UNSPECIFIED]));
+        last.revision.store((u64::from(u32::MAX) << 32) | 2, Release);
+        assert_eq!(last.record_handoff_checked(OWNER, host, SECURE_PORT), Err(HandoffMiss::Exhausted));
+        // Every class has its own line, none with a digit, a dot or a colon.
+        let lines: Vec<_> = [HandoffMiss::Visit, HandoffMiss::AuthRoute, HandoffMiss::PortZero, HandoffMiss::AuthPort,
+            HandoffMiss::Class, HandoffMiss::Host, HandoffMiss::Busy, HandoffMiss::Exhausted]
+            .map(|miss| super::super::visit::StreamNote::handoff_miss(miss).line()).into();
+        for (i, line) in lines.iter().enumerate() {
+            assert!(!lines[..i].contains(line), "{line}");
+            assert!(!line.bytes().any(|b| b.is_ascii_digit()) && !line.contains('.') && !line.contains(':'));
+        }
     }
 }
