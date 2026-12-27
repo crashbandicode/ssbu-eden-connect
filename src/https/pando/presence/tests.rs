@@ -235,11 +235,13 @@ fn the_ini_override_is_pando_platform_and_anything_else_is_auto() {
         assert_eq!(read(&format!("[pando]\nplatform = {value}\n")), Some(place), "{value}");
         assert_eq!(read(&format!("[pando]\r\nplatform={value}\r\n")), Some(place), "CRLF, no spaces");
         assert_eq!(read(&format!("  [ PANDO ]  \n  Platform   =   {value}   \n")), Some(place), "spaces and case of names");
+        assert_eq!(read(&format!("[pando]\nplatform = {}\n", value.to_ascii_uppercase())), Some(place), "case of the value");
+        assert_eq!(read(&format!("[Pando]\nPLATFORM = {}{}\n", value[..1].to_ascii_uppercase(), &value[1..])), Some(place), "mixed case");
         assert_eq!(read(&format!("; note\n# note\n[other]\nplatform = switch\n[pando]\nplatform = {value}\n[last]\nplatform = switch\n")), Some(place), "other sections");
         assert_eq!(read(&format!("platform = {value}\n")), None, "outside [pando]");
         assert_eq!(read(&format!("[other]\nplatform = {value}\n")), None, "another section");
     }
-    for junk in ["[pando]\nplatform = auto\n", "[pando]\nplatform = eden\n", "[pando]\nplatform = Switch\n", "[pando]\nplatform\n",
+    for junk in ["[pando]\nplatform = auto\n", "[pando]\nplatform = eden\n", "[pando]\nplatform = Switchy\n", "[pando]\nplatform\n",
                  "[pando]\nplatform = \n", "[pando\nplatform = switch\n", "[pando]\nplatforms = switch\n"] {
         assert_eq!(read(junk), None, "{junk:?}");
     }

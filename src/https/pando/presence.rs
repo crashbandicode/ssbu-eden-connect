@@ -210,7 +210,7 @@ const INI_LIMIT: usize = 4096;
 
 /// `[pando] platform` from the file's text: a place, or None for auto. Anything unreadable or
 /// unknown is auto. Lines may end in CR; spaces around names and values do not count; `;` and
-/// `#` start a comment line; section and key names are compared without case.
+/// `#` start a comment line; section and key names and the value are compared without case.
 pub(crate) fn platform_override(text: &[u8]) -> Option<Place> {
     let text = std::str::from_utf8(text).ok()?;
     // An editor's byte-order mark before the first line is not part of it.
@@ -225,12 +225,9 @@ pub(crate) fn platform_override(text: &[u8]) -> Option<Place> {
         }
         let Some((key, value)) = line.split_once('=') else { continue };
         if !in_pando || !key.trim().eq_ignore_ascii_case("platform") { continue; }
-        return match value.trim() {
-            "switch" => Some(Place::Switch),
-            "eden_desktop" => Some(Place::EdenDesktop),
-            "eden_android" => Some(Place::EdenAndroid),
-            _ => None,
-        };
+        let value = value.trim();
+        return [Place::Switch, Place::EdenDesktop, Place::EdenAndroid].into_iter()
+            .find(|place| value.eq_ignore_ascii_case(place.word()));
     }
     None
 }
