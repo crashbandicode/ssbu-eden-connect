@@ -816,6 +816,16 @@ mod tests {
         assert_eq!(pando.first(), Some(Ipv4Addr::new(203, 0, 114, 3)));
     }
 
+    /// Ruling 944 B (red first): Pia's two-server NAT start (Main+0xc64e0 → 0xcb4b0) needs a
+    /// secondary NAT server at a DIFFERENT address; one address for both gives 0x10c08
+    /// (2618-0006) before any socket. With one Pando address the two answers must differ.
+    #[test]
+    fn with_one_pando_address_the_two_nat_answers_differ() {
+        let one = set(&[[203, 0, 114, 3]]);
+        let routes = visit_routes(&Addresses::default(), &one).unwrap();
+        assert_ne!(routes.nat[0], routes.nat[1], "one address for both NAT names fails Pia's NAT start");
+    }
+
     #[test]
     fn the_secure_station_is_logged_by_class_only() {
         for (address, class) in [
