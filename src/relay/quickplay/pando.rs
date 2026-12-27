@@ -273,7 +273,7 @@ impl RouteSet {
 /// secondary at a DIFFERENT address than the primary; the same address for both ends the start
 /// with 0x10c08 (2618-0006) before any socket opens. With a single Pando address the secondary
 /// is SSC's made-up `NAT_ALIAS`: it never leaves the console, because the visit's datagram
-/// path carries it to Pando's own NAT server (`PandoRoutes::outbound`/`inbound`), as the
+/// path carries it to Pando's own NAT server on send (`PandoRoutes::outbound_check`), as the
 /// OpenSmash arm carries its second address to its one service. No NAT name ever goes to the
 /// game's own lookup (operator 2026-12-27: nothing of the NAT check goes to Nintendo).
 pub fn visit_routes(retail: &Addresses, pando: &Addresses) -> Option<RouteSet> {
