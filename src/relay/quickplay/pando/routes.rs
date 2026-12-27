@@ -1298,17 +1298,18 @@ mod tests {
         for i in 3..=MAX_PEERS as u8 { assert_eq!(routes.peer_from_station(OWNER, Ipv4Addr::new(198, 51, 102, i)), N::PeerAdmitted); }
         assert_eq!(routes.peer_from_station(OWNER, Ipv4Addr::new(198, 51, 102, 200)), N::PeerTable);
         assert!(routes.datagram(OWNER, at(foe, 3000)).is_some(), "no eviction");
-        // Sign-out: peers end, the station and its pin stay.
-        assert!(routes.revoke_peers(OWNER));
-        assert_eq!(routes.datagram(OWNER, at(foe, 3000)), None);
-        assert_eq!(routes.secure(OWNER).map(|s| s.generation), Some(generation));
-        assert!(routes.stream_url(OWNER, "https://10.0.5.7:60002/").is_some_and(|s| s.pinned(Some(generation)).is_some()));
         // A new handoff starts empty too; a re-admission belongs to the new generation only.
-        assert_eq!(routes.peer_from_station(OWNER, foe), N::PeerAdmitted);
         let next = routes.record_mapped_handoff(OWNER, guest, 60002).unwrap();
         assert_ne!(next, generation);
         assert_eq!(routes.datagram(OWNER, at(foe, 3000)), None);
         assert_eq!(routes.peer_from_station(OWNER, foe), N::PeerAdmitted);
+        // Sign-out: peers end, the station and its pin stay.
+        assert!(routes.revoke_peers(OWNER));
+        assert_eq!(routes.datagram(OWNER, at(foe, 3000)), None);
+        assert_eq!(routes.secure(OWNER).map(|s| s.generation), Some(next));
+        assert_eq!(routes.peer_from_station(OWNER, foe), N::PeerTable, "delayed parser after sign-out");
+        assert_eq!(routes.datagram(OWNER, at(foe, 3000)), None);
+        assert!(routes.stream_url(OWNER, "https://10.0.5.7:60002/").is_some_and(|s| s.pinned(Some(next)).is_some()));
         // Withdrawal (close, service switch, scene revocation) ends everything; the next visit,
         // or a Nintendo selection that publishes no Pando table, sees nothing.
         assert!(routes.clear(OWNER));
@@ -1365,6 +1366,13 @@ mod tests {
         assert!(last.publish(OWNER, host, [host, Ipv4Addr::UNSPECIFIED]));
         last.revision.store((u64::from(u32::MAX) << 32) | 2, Release);
         assert_eq!(last.record_handoff_checked(OWNER, host, SECURE_PORT), Err(HandoffMiss::Exhausted));
+        // Exhaustion of the low revision word also ends any existing station.
+        let exhausted = PandoRoutes::new();
+        assert!(exhausted.publish(OWNER, host, [host; 2]));
+        assert!(exhausted.record_mapped_handoff(OWNER, guest, 60002).is_some());
+        exhausted.revision.store((1u64 << 32) | u64::from(u32::MAX - 1), Release);
+        assert_eq!(exhausted.record_handoff_checked(OWNER, host, 60002), Err(HandoffMiss::Exhausted));
+        assert_eq!(exhausted.secure(OWNER), None);
         // Every class has its own line, none with a digit, a dot or a colon.
         let lines: Vec<_> = [HandoffMiss::Visit, HandoffMiss::AuthRoute, HandoffMiss::PortZero, HandoffMiss::AuthPort,
             HandoffMiss::Class, HandoffMiss::Host, HandoffMiss::Busy, HandoffMiss::Exhausted]

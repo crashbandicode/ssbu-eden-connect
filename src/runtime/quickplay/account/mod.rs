@@ -1076,6 +1076,36 @@ mod tests {
     }
 
     #[test]
+    fn a_carried_retail_answer_is_never_a_peer_of_the_visit() {
+        use crate::relay::quickplay::pando::{Addresses, visit_routes, visit::{AttemptCell, StreamNote}};
+        use std::net::{Ipv4Addr, SocketAddrV4};
+
+        let mut retail = Addresses::default();
+        let mut own = Addresses::default();
+        let retail_ips = [Ipv4Addr::new(198, 51, 101, 9), Ipv4Addr::new(198, 51, 101, 10)];
+        for ip in retail_ips { retail.push(ip); }
+        let host = Ipv4Addr::new(203, 0, 114, 1);
+        own.push(host);
+        let routes = visit_routes(&retail, &own).unwrap();
+        let provider = Provider::new();
+        let attempt = AttemptCell::new();
+        let visit = pando(5);
+        let key = visit.key();
+        assert!(attempt.begin(5));
+        let fresh = crate::https::pando::live::Fresh { account: 1, country: *b"US", requested_at: 0,
+            envelope: crate::https::Scratch::concat(&[&b"env"[..]]), lifetime: 3600 };
+        provider.publish_pando_visit(visit, routes, &fresh, 100, &attempt, || true).unwrap();
+        assert!(provider.routes.record_mapped_handoff(key, Ipv4Addr::LOCALHOST, 60002).is_some());
+        for ip in retail_ips {
+            assert_eq!(provider.routes.peer_from_station(key, ip), StreamNote::PeerTable);
+            assert_eq!(provider.routes.datagram(key, SocketAddrV4::new(ip, 4000)), None);
+        }
+        let opponent = Ipv4Addr::new(198, 51, 101, 11);
+        assert_eq!(provider.routes.peer_from_station(key, opponent), StreamNote::PeerAdmitted);
+        assert!(provider.routes.datagram(key, SocketAddrV4::new(opponent, 4000)).is_some());
+    }
+
+    #[test]
     fn a_pando_visit_publication_unwinds_on_error_and_is_tried_once() {
         use crate::relay::quickplay::pando::{visit::{AttemptCell, retire}, RouteSet};
         use std::{cell::Cell, net::Ipv4Addr};
