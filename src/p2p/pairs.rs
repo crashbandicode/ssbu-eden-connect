@@ -1871,6 +1871,7 @@ struct Link {
     /// One opaque hub offer can arrive before the last proof datagram. It grants
     /// nothing until the adapter opens it again on the proved route.
     early_offer: Option<[u8; PAIR_OVERHEAD + 16]>,
+    offer_after_install: bool,
     candidates: [Option<SocketAddrV4>; PAIR_CANDIDATES_MAX],
     probe_at: u64,
     /// The first proof's deadline: the introduction's own (`ReceivedIntroduction::until_ms`,
@@ -2036,7 +2037,15 @@ impl Link {
             PairPacket::Data(n) => {
                 let wire = out.get(..n).filter(|wire| wire.first() == Some(&PACKET))?;
                 let route = RoomAddressing::endpoints(wire)?;
-                (!route.broadcast && self.address == Some(*route.from.ip()) && own == Some(*route.to.ip())).then_some(n)
+                (!route.broadcast && self.address == Some(*route.from.ip()) && own == Some(*route.to.ip())).then_some(())?;
+                // The old ACCEPT may have been in flight at install. Data proves the peer
+                // installed too. The core excludes a pending or already active cutover.
+                if std::mem::take(&mut self.offer_after_install) && self.route.is_some() && !self.ended && !self.direct {
+                    if let Some(n) = self.session.offer_direct(frame) {
+                        send(Path::Hub(&self.member), &frame[..n]);
+                    }
+                }
+                Some(n)
             }
             PairPacket::AcceptedOffer(offer) => {
                 if let Some(n) = self.session.acknowledge_direct(offer, frame) {
@@ -2882,7 +2891,7 @@ impl Pairs {
         self.links.retain(|link| link.member != member);
         if self.links.len() < LINKS {
             let address = address_of(&self.map, &member);
-            self.links.push(Link { member, address, session, early_offer: None, candidates, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, trace: AckTrace::default() });
+            self.links.push(Link { member, address, session, early_offer: None, offer_after_install: false, candidates, probe_at: now, proof_until, waiting: None, delivered: 0, direct: false, inbound: false, ended: false, route: None, sent: VecDeque::new(), strikes: 0, hedged: 0, trace: AckTrace::default() });
         }
         self.watch();
         Ok(())
@@ -8898,6 +8907,62 @@ mod tests {
         assert!(room.members[first].pairs.standby(&from, &frame));
         assert!(room.takes(first, true));
         assert_eq!(kept.lock().unwrap().installed, 1);
+    }
+
+    #[test]
+    fn retained_pair_offers_once_on_first_peer_data_after_install() {
+        // The stage double doesn't rotate keys. Give it the state core 9895ffa leaves
+        // after discarding an unanswered OFFER: a proved path, only B -> A active.
+        let mut room = Room::of(2);
+        let a = usize::from(room.members[0].id > room.members[1].id);
+        let b = 1 - a;
+        let probe = room.members[a].pairs.links[0].session.probe(room.now).unwrap();
+        let mut flight = vec![Wire::Direct(room.members[b].socket, probe.to_vec())];
+        for from in [a, b, a] {
+            flight = room.carry(from, flight).pop().unwrap().1;
+        }
+        let Wire::Direct(_, confirmed) = flight.pop().unwrap() else { panic!("expected confirmation") };
+        let source = room.members[b].socket;
+        let mut offer = [0; PAIR_FRAME];
+        let n = room.members[b].pairs.links[0].session.offer_direct(&mut offer).unwrap();
+        let link = &mut room.members[a].pairs.links[0];
+        link.route = link.session.receive_probe(source, &confirmed, room.now).unwrap().established;
+        assert_eq!(link.route, Some(source));
+        let mut plain = [0; PAIR_FRAME];
+        let Some(PairPacket::AcceptedOffer(cut)) = link.session.open(Transport::Hub, &offer[..n], &mut plain)
+            else { panic!("expected offer") };
+        let n = link.session.acknowledge_direct(cut, &mut offer).unwrap();
+        link.inbound = true;
+        room.deliver(a, vec![Wire::Hub(room.members[b].id, offer[..n].to_vec())]);
+
+        room.live = Some(Arc::new(()));
+        room.settle();
+        let kept = Arc::new(Mutex::new(Kept::default()));
+        for member in &mut room.members {
+            member.pairs.witness = Box::new(Staged { kept: kept.clone(), boundary: true, refuse: None, bounded: true });
+        }
+        let mut driver = Driver::default();
+        assert!(room.hand_over(&mut driver));
+        room.run(&mut driver, |room| (0..2).any(|i| room.succession(i).lease.is_some()));
+        let host = (0..2).find(|&i| room.succession(i).lease.is_some()).unwrap();
+        assert!(room.takes(host, true));
+        let guest = 1 - host;
+        room.run(&mut driver, |room| room.succession(guest).host.is_some());
+        let pairs = &mut room.members[guest].pairs;
+        let map = pairs.map.clone();
+        assert!(matches!(pairs.succession(room.now, 0), Some(Role::Guest { .. })));
+        // The test hub carries on with the same two members and addresses.
+        pairs.map = map;
+        assert_eq!(kept.lock().unwrap().installed, 2);
+        assert_eq!(room.members[a].pairs.links(), (1, 0));
+        assert_eq!(room.members[b].pairs.links(), (1, 1));
+        let forwarded = room.forwarded;
+        let data = room.packet(b, a, b"after install");
+        assert!(room.send(b, &data));
+        assert_eq!(room.links(), [(1, 1), (1, 1)]);
+        assert!(room.send(b, &data));
+        assert_eq!(room.forwarded - forwarded, 2); // one OFFER and its ACCEPT
+        assert_eq!(room.members[a].got, [data.clone(), data]);
     }
 
     #[test]

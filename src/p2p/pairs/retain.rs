@@ -514,7 +514,9 @@ impl Stage {
         if self.committed { return; }
         links.retain_mut(|link| {
             if !self.pairs.iter().any(|pair| pair.member == link.member && pair.began) { return true; }
-            self.retired && self.keep.install(&mut link.session)
+            let installed = self.retired && self.keep.install(&mut link.session);
+            link.offer_after_install = installed && link.route.is_some() && !link.ended && !link.direct;
+            installed
         });
         self.committed = true;
     }
