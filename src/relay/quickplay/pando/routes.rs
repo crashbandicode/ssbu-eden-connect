@@ -112,6 +112,8 @@ pub struct PandoRoutes {
     // to `MAPPINGS` (local port << 16 | external port) pairs. Cleared with the visit.
     external: AtomicU64,
     mappings: [AtomicU32; MAPPINGS],
+    // The next mapping to overwrite when no slot is free (oldest first). Cleared with the visit.
+    oldest: AtomicU32,
 }
 
 /// How many local-port mappings a visit keeps (Pia binds few sockets).
@@ -128,6 +130,7 @@ impl PandoRoutes {
             revision: AtomicU64::new(0),
             external: AtomicU64::new(0),
             mappings: [const { AtomicU32::new(0) }; MAPPINGS],
+            oldest: AtomicU32::new(0),
         }
     }
 
@@ -180,6 +183,7 @@ impl PandoRoutes {
         self.secure.store(0, Release);
         self.external.store(0, Release);
         for slot in &self.mappings { slot.store(0, Release); }
+        self.oldest.store(0, Release);
     }
 
     /// P2 C22 (reference row 8): a NAT-check reply from one of this visit's NAT addresses names
@@ -194,7 +198,13 @@ impl PandoRoutes {
         if local != 0 && external.port() != 0 {
             let same = self.mappings.iter().find(|slot| (slot.load(Acquire) >> 16) as u16 == local);
             let free = || self.mappings.iter().find(|slot| slot.compare_exchange(0, pair, AcqRel, Acquire).is_ok());
-            match same { Some(slot) => slot.store(pair, Release), None => { free(); } }
+            // ADDENDUM 16:59Z: each NAT start probes from a new local port; with neither the same
+            // port nor a free slot the oldest mapping gives way, so the newest is always kept.
+            let oldest = || {
+                let index = self.oldest.fetch_add(1, AcqRel) as usize % MAPPINGS;
+                self.mappings[index].store(pair, Release);
+            };
+            match same { Some(slot) => slot.store(pair, Release), None => { if free().is_none() { oldest(); } } }
         }
         self.owner_is(owner)
     }

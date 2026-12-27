@@ -77,45 +77,97 @@ fn substitute(station: &[u8], ip: Ipv4Addr, port: &dyn Fn(u16) -> Option<u16>, o
     Some(len)
 }
 
-/// The rewritten frame in `out` and its length; None leaves the frame as the title wrote it.
-pub fn rewrite(input: &[u8], ip: Ipv4Addr, port: &dyn Fn(u16) -> Option<u16>,
-               out: &mut [u8; HEADER_MAX + PAYLOAD_MAX]) -> Option<usize> {
+/// Why a frame was left as the title wrote it (counted per class by the write hook).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skip {
+    /// Not a station-carrying request: another opcode, protocol, method or a response (silent).
+    Other,
+    /// The buffer is not exactly one frame (a partial or merged buffer after a would-block),
+    /// sent unchanged as in the reference.
+    NotOneFrame,
+    /// A station needs the external address, but the visit's NAT check has not observed it yet.
+    NoExternal,
+    /// A station-carrying request with no private `natf` station to fix.
+    NoStation,
+}
+
+/// The rewritten frame in `out` and its length; `Err` leaves the frame as the title wrote it.
+pub fn rewrite(input: &[u8], ip: Option<Ipv4Addr>, port: &dyn Fn(u16) -> Option<u16>,
+               out: &mut [u8; HEADER_MAX + PAYLOAD_MAX]) -> Result<usize, Skip> {
+    use Skip::{NoExternal, NoStation, NotOneFrame, Other};
     // WebSocket: one final binary frame, exactly this buffer.
-    let (&first, rest) = input.split_first()?;
-    if first & 0x80 == 0 || first & 0x0f != 0x2 { return None; }
-    let (&second, mut rest) = rest.split_first()?;
+    let (&first, rest) = input.split_first().ok_or(Other)?;
+    if first & 0x80 == 0 || first & 0x0f != 0x2 { return Err(Other); }
+    let (&second, mut rest) = rest.split_first().ok_or(NotOneFrame)?;
     let masked = second & 0x80 != 0;
     let payload_len = match second & 0x7f {
-        126 => { let len = u16::from_be_bytes(rest.get(..2)?.try_into().ok()?); rest = &rest[2..]; usize::from(len) }
-        127 => return None,
+        126 => {
+            let len = u16::from_be_bytes(rest.get(..2).ok_or(NotOneFrame)?.try_into().map_err(|_| NotOneFrame)?);
+            rest = &rest[2..];
+            usize::from(len)
+        }
+        127 => return Err(Other),
         len => usize::from(len),
     };
-    let mask: [u8; 4] = if masked { let m = rest.get(..4)?.try_into().ok()?; rest = &rest[4..]; m } else { [0; 4] };
-    if rest.len() != payload_len || payload_len > PAYLOAD_MAX { return None; }
+    let mask: [u8; 4] = if masked {
+        let m = rest.get(..4).ok_or(NotOneFrame)?.try_into().map_err(|_| NotOneFrame)?;
+        rest = &rest[4..];
+        m
+    } else { [0; 4] };
+    if rest.len() != payload_len { return Err(NotOneFrame); }
+    if payload_len > PAYLOAD_MAX { return Err(Other); }
     let mut payload = [0u8; PAYLOAD_MAX];
     let payload = &mut payload[..payload_len];
     for (i, (p, b)) in payload.iter_mut().zip(rest).enumerate() { *p = b ^ mask[i % 4]; }
     // PRUDP-Lite DATA packet.
-    if payload.len() < 12 || payload[0] != 0x80 { return None; }
+    if payload.len() < 12 || payload[0] != 0x80 { return Err(Other); }
     let options = usize::from(payload[1]);
-    let size = usize::from(u16_le(payload, 2)?);
-    if payload.len() != 12 + options + size || u16_le(payload, 8)? & 0xf != 2 { return None; }
+    let size = usize::from(u16_le(payload, 2).ok_or(Other)?);
+    if u16_le(payload, 8).ok_or(Other)? & 0xf != 2 { return Err(Other); }
+    if payload.len() != 12 + options + size { return Err(NotOneFrame); }
     let start = 12 + options;
     // RMC request of the two protocols and methods.
     let rmc = &payload[start..];
-    if rmc.len() < 13 || u32_le(rmc, 0)? as usize != rmc.len() - 4 || rmc[4] & 0x80 == 0 { return None; }
-    let method = u32_le(rmc, 9)?;
+    if rmc.len() < 13 || u32_le(rmc, 0).ok_or(Other)? as usize != rmc.len() - 4 || rmc[4] & 0x80 == 0 { return Err(Other); }
+    let method = u32_le(rmc, 9).ok_or(Other)?;
     match rmc[4] & 0x7f {
         SECURE_CONNECTION if matches!(method, 0x1 | 0x7) => {}
         MATCHMAKE_EXTENSION if matches!(method, 0x26..=0x28) => {}
-        _ => return None,
+        _ => return Err(Other),
     }
     let body = &rmc[13..];
+    // A station that needs the external address before the NAT check observed it.
+    let Some(ip) = ip else {
+        let mut search = 0;
+        while let Some(found) = body[search..].windows(MARKER.len()).position(|w| w == MARKER) {
+            let marker = search + found;
+            search = marker + MARKER.len();
+            let Some(string) = marker.checked_sub(2).and_then(|at| u16_le(body, at)) else { continue };
+            if let Some(station) = body.get(marker..marker + usize::from(string)) {
+                if needs_external(station) { return Err(NoExternal); }
+            }
+        }
+        return Err(NoStation);
+    };
+    let mut changed = false;
+    let rebuilt = rebuild(out, payload, start, options, body, first, masked, mask, ip, port, &mut changed);
+    match rebuilt {
+        Some(written) => Ok(written),
+        None if !changed => Err(NoStation),
+        None => Err(Other),
+    }
+}
+
+/// The rebuild half of `rewrite` (the frame is known to be one station-carrying request).
+#[allow(clippy::too_many_arguments)]
+fn rebuild(out: &mut [u8; HEADER_MAX + PAYLOAD_MAX], payload: &[u8], start: usize, options: usize, body: &[u8],
+           first: u8, masked: bool, mask: [u8; 4], ip: Ipv4Addr, port: &dyn Fn(u16) -> Option<u16>,
+           changed: &mut bool) -> Option<usize> {
     // Rebuild into `out` after the largest header; move it down once the header is known.
     let built = &mut out[HEADER_MAX..];
     let mut len = 0;
     put(built, &mut len, &payload[..start + 13])?;
-    let (mut cursor, mut search, mut changed) = (0, 0, false);
+    let (mut cursor, mut search) = (0, 0);
     while let Some(found) = body[search..].windows(MARKER.len()).position(|w| w == MARKER) {
         let marker = search + found;
         search = marker + MARKER.len();
@@ -131,9 +183,9 @@ pub fn rewrite(input: &[u8], ip: Ipv4Addr, port: &dyn Fn(u16) -> Option<u16>,
         built[at..at + 2].copy_from_slice(&u16::try_from(written).ok()?.to_le_bytes());
         len += 2 + written;
         cursor = marker + string;
-        changed = true;
+        *changed = true;
     }
-    if !changed { return None; }
+    if !*changed { return None; }
     put(built, &mut len, &body[cursor..])?;
     let new_payload = len;
     let rmc_len = u32::try_from(new_payload - start - 4).ok()?;
@@ -209,7 +261,28 @@ mod tests {
 
     fn run(input: &[u8], port: &dyn Fn(u16) -> Option<u16>) -> Option<Vec<u8>> {
         let mut out = [0u8; HEADER_MAX + PAYLOAD_MAX];
-        rewrite(input, EXTERNAL, port, &mut out).map(|n| out[..n].to_vec())
+        rewrite(input, Some(EXTERNAL), port, &mut out).ok().map(|n| out[..n].to_vec())
+    }
+
+    fn skip(input: &[u8], ip: Option<Ipv4Addr>) -> Result<usize, Skip> {
+        let mut out = [0u8; HEADER_MAX + PAYLOAD_MAX];
+        rewrite(input, ip, &|_| None, &mut out)
+    }
+
+    /// Each outcome of a frame has its class, so one boot shows which case a frame took:
+    /// rewritten, not exactly one frame (partial or merged buffer), no external address yet,
+    /// or no private station; anything else is silent.
+    #[test]
+    fn each_rewrite_outcome_has_its_class() {
+        let local = frame(0x0b, 1, &register(&[LOCAL]), Some([9, 8, 7, 6]));
+        assert!(skip(&local, Some(EXTERNAL)).is_ok());
+        assert_eq!(skip(&local, None), Err(Skip::NoExternal));
+        assert_eq!(skip(&frame(0x0b, 1, &register(&[PUBLIC]), None), Some(EXTERNAL)), Err(Skip::NoStation));
+        assert_eq!(skip(&frame(0x0b, 1, &register(&[PUBLIC]), None), None), Err(Skip::NoStation));
+        assert_eq!(skip(&local[..local.len() - 1], Some(EXTERNAL)), Err(Skip::NotOneFrame), "partial");
+        assert_eq!(skip(&[local.clone(), local.clone()].concat(), Some(EXTERNAL)), Err(Skip::NotOneFrame), "merged");
+        assert_eq!(skip(&frame(0x0b, 2, &register(&[LOCAL]), None), Some(EXTERNAL)), Err(Skip::Other));
+        assert_eq!(skip(&[0x89, 0x00], Some(EXTERNAL)), Err(Skip::Other), "ping");
     }
 
     const LOCAL: &str = "prudp:/address=192.168.1.20;port=50001;natf=1;natm=1;pmp=0;sid=15;type=3;upnp=0";

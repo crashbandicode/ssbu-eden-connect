@@ -169,21 +169,39 @@ unsafe fn pando_handshake(conn: *mut c_void, size: *mut u32, count: *mut u32, st
 
 pub(super) type Write = unsafe extern "C" fn(*mut c_void, *const c_void, *mut u32, u32) -> u32;
 
-/// P2 C22, reference row 8 (eden-nx `ssl/online_nat_rewrite.cpp`): on a running Pando
-/// WebSocket, once the visit's NAT check observed the external address, an outgoing frame whose
-/// private `natf` station needs it is sent rewritten (`station_rewrite`); success reports the
-/// title's own length, as the reference does. Anything else is None: the caller sends the
-/// title's bytes unchanged. Stack buffers only; no lock, no log text.
-pub(super) unsafe fn pando_write(call: Write, conn: *mut c_void, data: *const c_void, count: *mut u32, len: u32)
-    -> Option<u32> {
-    use crate::relay::quickplay::pando::{station_rewrite, visit::{StreamNote, STREAM_NOTES}};
-    if !crate::runtime::quickplay::private_selected_this_boot() || !pando_websocket()
-        || data.is_null() || count.is_null() { return None; }
+/// P2 C22, reference row 8 (eden-nx `ssl/online_nat_rewrite.cpp`): on a connection owned by the
+/// selected Pando visit, once the visit's NAT check observed the external address, an outgoing
+/// frame whose private `natf` station needs it is sent rewritten (`station_rewrite`); success
+/// reports the title's own length, as the reference does. Anything else is None: the caller sends
+/// the title's bytes unchanged. Each outcome of a station-carrying frame is counted by class.
+/// Stack buffers only; no lock, no log text.
+///
+/// ADDENDUM 16:59Z: data frames leave through the WebSocket object's send (Main+0x223d90 →
+/// curl_easy_send 0x223e3c / 0x223ecc) on whichever NEX thread sends, after the WebSocket run
+/// returned. So the decision is `owner`, the connection owner from the write's own registry
+/// permit, never the thread. A partial or merged buffer (after a would-block) is sent unchanged,
+/// as in the reference.
+pub(super) unsafe fn pando_write(call: Write, conn: *mut c_void, data: *const c_void, count: *mut u32, len: u32,
+    owner: Option<crate::relay::quickplay::service::BoundService>) -> Option<u32> {
+    use crate::relay::quickplay::pando::{station_rewrite::{self, Skip}, visit::{StreamNote, STREAM_NOTES}};
+    if !crate::runtime::quickplay::private_selected_this_boot() || data.is_null() || count.is_null() { return None; }
     let bound = fixed_names::pando_selected()?;
-    let external = account::pando_external(bound)?;
+    if owner != Some(bound) { return None; }
+    let external = account::pando_external(bound);
     let input = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len as usize) };
     let mut out = [0u8; station_rewrite::HEADER_MAX + station_rewrite::PAYLOAD_MAX];
-    let written = station_rewrite::rewrite(input, external, &|local| account::pando_external_port(bound, local), &mut out)?;
+    let written = match station_rewrite::rewrite(input, external, &|local| account::pando_external_port(bound, local), &mut out) {
+        Ok(written) => written,
+        Err(skip) => {
+            if let Some(note) = match skip {
+                Skip::Other => None,
+                Skip::NotOneFrame => Some(StreamNote::NatStationFrame),
+                Skip::NoExternal => Some(StreamNote::NatStationExternal),
+                Skip::NoStation => Some(StreamNote::NatStationNone),
+            } { STREAM_NOTES.note(note); }
+            return None;
+        }
+    };
     let rc = unsafe { call(conn, out.as_ptr().cast(), count, written as u32) };
     if rc != 0 { return Some(rc); }
     // A prefix of the rebuilt frame has no corresponding offset in the title's input.
