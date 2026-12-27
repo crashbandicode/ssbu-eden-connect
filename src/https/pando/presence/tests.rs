@@ -12,16 +12,25 @@ fn body(report: Report) -> String { text(report).split("\r\n\r\n").nth(1).unwrap
 
 #[test]
 fn a_report_is_one_signed_in_post_with_the_platforms_spelling_and_no_app_field() {
-    let eden = text(Report::Playing(Platform::Eden));
+    let eden = text(Report::Playing(Place::EdenDesktop));
     assert!(eden.starts_with("POST /api/presence HTTP/1.1\r\nHost: pandoproject.net\r\n"), "{eden}");
     assert!(eden.contains("\r\nAuthorization: Bearer fixture-bearer-aaaaaaaaaaaaaaaa\r\n"), "{eden}");
-    assert!(eden.contains(&format!("\r\nUser-Agent: SmashSwitchConnect/{}\r\n", env!("CARGO_PKG_VERSION"))), "{eden}");
-    assert_eq!(body(Report::Playing(Platform::Eden)),
-               r#"{"status":2,"detail":"","title_id":"01006A800016E000","game":"Super Smash Bros. Ultimate"}"#);
-    assert_eq!(body(Report::Playing(Platform::Switch)),
-               r#"{"status":2,"detail":"","title_id":"01006a800016e000","game":"Super Smash Bros. Ultimate"}"#);
+    // Ruling 1015 A: the place goes out as the ID's spelling (Eden for both Eden kinds) and in
+    // the report's User-Agent; status 0 carries SSC's plain name.
+    let version = env!("CARGO_PKG_VERSION");
+    for (place, title, agent) in [
+        (Place::EdenDesktop, "01006A800016E000", format!("SmashSwitchConnect/{version} (Eden; desktop)")),
+        (Place::EdenAndroid, "01006A800016E000", format!("SmashSwitchConnect/{version} (Eden; Android)")),
+        (Place::Switch, "01006a800016e000", format!("SmashSwitchConnect/{version} (Nintendo Switch)")),
+    ] {
+        let report = Report::Playing(place);
+        assert_eq!(body(report), format!(r#"{{"status":2,"detail":"","title_id":"{title}","game":"Super Smash Bros. Ultimate"}}"#));
+        assert!(text(report).contains(&format!("\r\nUser-Agent: {agent}\r\n")), "{place:?}");
+        assert_eq!(place.user_agent(), agent);
+    }
+    assert!(text(Report::Offline).contains(&format!("\r\nUser-Agent: SmashSwitchConnect/{version}\r\n")));
     assert_eq!(body(Report::Offline), r#"{"status":0,"detail":""}"#);
-    for report in [Report::Playing(Platform::Eden), Report::Playing(Platform::Switch), Report::Offline] {
+    for report in [Report::Playing(Place::EdenDesktop), Report::Playing(Place::EdenAndroid), Report::Playing(Place::Switch), Report::Offline] {
         let lower = text(report).to_ascii_lowercase();
         for absent in ["app_field", "cookie", "device", "account"] { assert!(!lower.contains(absent), "{absent}: {lower}"); }
     }
@@ -60,9 +69,8 @@ fn eden_if_any_fact_says_emulator_otherwise_switch() {
     assert_eq!(Verdicts([Console, Emulator, Unknown]).line(), "pando presence facts A=console B=emulator C=unknown auto=eden");
     assert_eq!(Verdicts([Console; 3]).line(), "pando presence facts A=console B=console C=console auto=switch");
     assert_eq!(Verdicts([Unknown; 3]).line(), "pando presence facts A=unknown B=unknown C=unknown auto=switch");
-    // Until the facts are read: "not detected", and Auto reports nothing.
-    let shown = Shown::new();
-    assert_eq!((shown.detected(), shown.platform(), shown.row()), (Detected::Unknown, None, "Shown on Pando as: Auto (not detected)"));
+    // Until the place is read nothing is reported.
+    assert_eq!(Shown::new().place(), None);
 }
 
 fn fqdn(name: &[u8]) -> [u8; 256] {
@@ -129,52 +137,58 @@ fn the_walk_finds_the_first_module_and_stops_on_anything_unexpected() {
 }
 
 #[test]
-fn the_players_choice_wins_and_auto_without_a_detection_reports_nothing() {
-    for detected in [Detected::Eden, Detected::Switch, Detected::Unknown] {
-        assert_eq!(platform(Choice::Eden, detected), Some(Platform::Eden));
-        assert_eq!(platform(Choice::Switch, detected), Some(Platform::Switch));
+fn the_place_is_switch_eden_desktop_or_eden_android_and_d_is_read_only_for_eden() {
+    use Fact::*;
+    // D is read only once A to C say Eden: the console never runs the instruction for this.
+    for facts in [[Console; 3], [Unknown; 3], [Console, Console, Unknown]] {
+        assert_eq!(place(facts, || panic!("D read on a console")), Place::Switch, "{facts:?}");
     }
-    assert_eq!(platform(Choice::Auto, Detected::Eden), Some(Platform::Eden));
-    assert_eq!(platform(Choice::Auto, Detected::Switch), Some(Platform::Switch));
-    assert_eq!(platform(Choice::Auto, Detected::Unknown), None);
-    assert_eq!(row(Choice::Auto, Detected::Eden), "Shown on Pando as: Auto (Eden)");
-    assert_eq!(row(Choice::Auto, Detected::Unknown), "Shown on Pando as: Auto (not detected)");
-    assert_eq!(row(Choice::Eden, Detected::Switch), "Shown on Pando as: Eden");
-    assert_eq!(row(Choice::Switch, Detected::Eden), "Shown on Pando as: Switch");
-    // Before anything is read or found: Auto, not detected, nothing reported. No test writes
-    // the shared one.
-    assert_eq!((SHOWN.choice(), SHOWN.detected(), SHOWN.platform()), (Choice::Auto, Detected::Unknown, None));
+    // Eden's translating CPU answers the constant; anything else is the native CPU (Android).
+    for facts in [[Emulator, Console, Emulator], [Console, Emulator, Emulator], [Console, Console, Emulator]] {
+        assert_eq!(place(facts, || EDEN_CTR), Place::EdenDesktop, "{facts:?}");
+        for host in [0x8444_8004u64, 0xb444_c004, 0x9444_c004, 0, u64::MAX] {
+            assert_eq!(place(facts, || host), Place::EdenAndroid, "{facts:?} {host:#x}");
+        }
+    }
+    assert_eq!(EDEN_CTR, 0x8444_c004);
+    for (place, platform, word) in [(Place::Switch, Platform::Switch, "switch"), (Place::EdenDesktop, Platform::Eden, "eden_desktop"), (Place::EdenAndroid, Platform::Eden, "eden_android")] {
+        assert_eq!((place.platform(), place.word()), (platform, word));
+    }
+    // The shared place: unknown until set, and a new visit clears it.
+    assert_eq!(SHOWN.place(), None, "no test writes the shared one");
     let shown = Shown::new();
-    assert_eq!((shown.choice(), shown.detected(), shown.platform()), (Choice::Auto, Detected::Unknown, None));
-    shown.set_detected(Detected::Switch);
-    assert_eq!(shown.platform(), Some(Platform::Switch));
-    shown.set_choice(Choice::Eden);
-    assert_eq!((shown.platform(), shown.row()), (Some(Platform::Eden), "Shown on Pando as: Eden"));
-    for text in [row(Choice::Auto, Detected::Unknown), row(Choice::Eden, Detected::Eden)] {
-        assert!(!text.to_ascii_lowercase().contains("refus"));
+    assert_eq!(shown.place(), None);
+    for (place, by_ini) in [(Place::EdenAndroid, false), (Place::Switch, true), (Place::EdenDesktop, true)] {
+        shown.set(place, by_ini);
+        assert_eq!(shown.place(), Some(place));
     }
+    shown.clear();
+    assert_eq!(shown.place(), None);
+    // The events.log line names the result and the source, never a value.
+    assert_eq!(place_line(Place::EdenDesktop, false), "pando presence place=eden_desktop by=facts");
+    assert_eq!(place_line(Place::Switch, true), "pando presence place=switch by=ini");
+    assert_eq!(place_line(Place::EdenAndroid, true), "pando presence place=eden_android by=ini");
 }
-
 #[test]
 fn one_report_per_60_s_a_change_at_once_and_status_0_only_after_a_report() {
-    let eden = Some(Platform::Eden);
+    let eden = Some(Place::EdenDesktop);
     let mut schedule = Schedule::new();
     assert_eq!(schedule.due(100, None, false), None, "nothing to show, nothing sent");
     assert_eq!(schedule.due(100, None, true), None, "leaving before any report sends nothing");
-    assert_eq!(schedule.due(100, eden, false), Some(Report::Playing(Platform::Eden)));
-    schedule.outcome(100, Report::Playing(Platform::Eden), Delivery::Sent);
+    assert_eq!(schedule.due(100, eden, false), Some(Report::Playing(Place::EdenDesktop)));
+    schedule.outcome(100, Report::Playing(Place::EdenDesktop), Delivery::Sent);
     assert_eq!(schedule.due(100, eden, false), None);
     assert_eq!(schedule.due(159, eden, false), None);
-    assert_eq!(schedule.due(160, eden, false), Some(Report::Playing(Platform::Eden)), "every 60 s");
-    schedule.outcome(160, Report::Playing(Platform::Eden), Delivery::Sent);
-    assert_eq!(schedule.due(170, Some(Platform::Switch), false), Some(Report::Playing(Platform::Switch)), "a change at once");
-    schedule.outcome(170, Report::Playing(Platform::Switch), Delivery::Sent);
-    assert_eq!(schedule.due(171, Some(Platform::Switch), false), None);
+    assert_eq!(schedule.due(160, eden, false), Some(Report::Playing(Place::EdenDesktop)), "every 60 s");
+    schedule.outcome(160, Report::Playing(Place::EdenDesktop), Delivery::Sent);
+    assert_eq!(schedule.due(170, Some(Place::Switch), false), Some(Report::Playing(Place::Switch)), "a change at once");
+    schedule.outcome(170, Report::Playing(Place::Switch), Delivery::Sent);
+    assert_eq!(schedule.due(171, Some(Place::Switch), false), None);
     assert_eq!(schedule.due(172, None, false), Some(Report::Offline), "back to Auto, not detected");
     schedule.outcome(172, Report::Offline, Delivery::Sent);
     assert_eq!(schedule.due(173, None, false), None);
-    assert_eq!(schedule.due(174, eden, false), Some(Report::Playing(Platform::Eden)));
-    schedule.outcome(174, Report::Playing(Platform::Eden), Delivery::Sent);
+    assert_eq!(schedule.due(174, eden, false), Some(Report::Playing(Place::EdenDesktop)));
+    schedule.outcome(174, Report::Playing(Place::EdenDesktop), Delivery::Sent);
     assert_eq!(schedule.due(175, eden, true), Some(Report::Offline), "leaving");
     schedule.outcome(175, Report::Offline, Delivery::Sent);
     assert_eq!(schedule.due(176, eden, true), None, "status 0 once");
@@ -182,57 +196,77 @@ fn one_report_per_60_s_a_change_at_once_and_status_0_only_after_a_report() {
 
 #[test]
 fn a_report_that_failed_or_never_started_is_due_again_after_30_s_and_never_counts_as_sent() {
-    let eden = Some(Platform::Eden);
+    let eden = Some(Place::EdenDesktop);
     for miss in [Delivery::Failed, Delivery::NotStarted] {
         let mut schedule = Schedule::new();
-        assert_eq!(schedule.due(100, eden, false), Some(Report::Playing(Platform::Eden)));
-        schedule.outcome(100, Report::Playing(Platform::Eden), miss);
+        assert_eq!(schedule.due(100, eden, false), Some(Report::Playing(Place::EdenDesktop)));
+        schedule.outcome(100, Report::Playing(Place::EdenDesktop), miss);
         assert_eq!(schedule.due(101, eden, false), None, "{miss:?}: not on every pass");
         assert_eq!(schedule.due(129, eden, false), None, "{miss:?}");
-        assert_eq!(schedule.due(130, eden, false), Some(Report::Playing(Platform::Eden)), "{miss:?}: again after 30 s, not 60");
+        assert_eq!(schedule.due(130, eden, false), Some(Report::Playing(Place::EdenDesktop)), "{miss:?}: again after 30 s, not 60");
         // It never went out: nothing to take back, so no status 0.
         assert_eq!(schedule.due(130, None, false), None, "{miss:?}: never counted as sent");
         assert_eq!(schedule.due(130, eden, true), None, "{miss:?}: no status 0 when leaving");
         // Once it is sent, the next is due after 60 s.
-        schedule.outcome(130, Report::Playing(Platform::Eden), Delivery::Sent);
+        schedule.outcome(130, Report::Playing(Place::EdenDesktop), Delivery::Sent);
         assert_eq!(schedule.due(189, eden, false), None);
-        assert_eq!(schedule.due(190, eden, false), Some(Report::Playing(Platform::Eden)));
+        assert_eq!(schedule.due(190, eden, false), Some(Report::Playing(Place::EdenDesktop)));
         // A periodic report that fails keeps the platform shown (the site still holds the last
         // one) and is due again after 30 s.
-        schedule.outcome(190, Report::Playing(Platform::Eden), miss);
+        schedule.outcome(190, Report::Playing(Place::EdenDesktop), miss);
         assert_eq!(schedule.due(219, eden, false), None);
-        assert_eq!(schedule.due(220, eden, false), Some(Report::Playing(Platform::Eden)));
+        assert_eq!(schedule.due(220, eden, false), Some(Report::Playing(Place::EdenDesktop)));
         // A change is still reported at once (R994 A4): the wait holds only the report that missed.
         assert_eq!(schedule.due(200, None, false), Some(Report::Offline), "still shown: status 0 is owed");
         // A status 0 that failed is due again after 30 s too.
         schedule.outcome(200, Report::Offline, miss);
         assert_eq!(schedule.due(229, None, false), None);
         assert_eq!(schedule.due(230, None, false), Some(Report::Offline));
-        assert_eq!(schedule.due(210, Some(Platform::Switch), false), Some(Report::Playing(Platform::Switch)), "a change at once");
+        assert_eq!(schedule.due(210, Some(Place::Switch), false), Some(Report::Playing(Place::Switch)), "a change at once");
     }
 }
 
 #[test]
-fn the_choice_is_saved_as_a_word_and_anything_else_is_auto() {
-    let root = std::env::temp_dir().join(format!("ssc-pando-shown-as-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
-    assert_eq!(stored(&root), Choice::Auto);
-    for expected in [Choice::Eden, Choice::Switch, Choice::Auto, Choice::Eden] {
-        let (choice, written) = step(&root);
-        written.unwrap();
-        assert_eq!(choice, expected);
+fn the_ini_override_is_pando_platform_and_anything_else_is_auto() {
+    let read = |text: &str| platform_override(text.as_bytes());
+    assert_eq!(read(""), None, "empty");
+    assert_eq!(read(INI_DEFAULT), None, "the default is auto");
+    for (value, place) in [("switch", Place::Switch), ("eden_desktop", Place::EdenDesktop), ("eden_android", Place::EdenAndroid)] {
+        assert_eq!(read(&format!("[pando]\nplatform = {value}\n")), Some(place), "{value}");
+        assert_eq!(read(&format!("[pando]\r\nplatform={value}\r\n")), Some(place), "CRLF, no spaces");
+        assert_eq!(read(&format!("  [ PANDO ]  \n  Platform   =   {value}   \n")), Some(place), "spaces and case of names");
+        assert_eq!(read(&format!("; note\n# note\n[other]\nplatform = switch\n[pando]\nplatform = {value}\n[last]\nplatform = switch\n")), Some(place), "other sections");
+        assert_eq!(read(&format!("platform = {value}\n")), None, "outside [pando]");
+        assert_eq!(read(&format!("[other]\nplatform = {value}\n")), None, "another section");
     }
-    assert_eq!(fs::read(root.join(FILE)).unwrap(), b"eden");
-    for junk in [&b"EDEN"[..], b"console", b"", b"switch-ish"] {
-        fs::write(root.join(FILE), junk).unwrap();
-        assert_eq!(stored(&root), Choice::Auto, "{junk:?}");
+    for junk in ["[pando]\nplatform = auto\n", "[pando]\nplatform = eden\n", "[pando]\nplatform = Switch\n", "[pando]\nplatform\n",
+                 "[pando]\nplatform = \n", "[pando\nplatform = switch\n", "[pando]\nplatforms = switch\n"] {
+        assert_eq!(read(junk), None, "{junk:?}");
     }
-    fs::write(root.join(FILE), b"switch\r\n").unwrap();
-    assert_eq!(stored(&root), Choice::Switch);
-    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(platform_override(b"[pando]\nplatform = switch\xff\n"), None, "not text");
 }
 
+#[test]
+fn a_missing_ini_is_written_once_an_existing_one_never_and_a_change_is_read_at_the_next_visit() {
+    let root = std::env::temp_dir().join(format!("ssc-pando-ini-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join(INI);
+    assert_eq!(read_override(&root), None, "missing: auto");
+    assert_eq!(fs::read_to_string(&path).unwrap(), INI_DEFAULT, "written with the default");
+    assert_eq!(INI_DEFAULT.lines().filter(|line| line.starts_with(';')).count(), 1, "one comment line");
+    // The player changes it; the next visit reads the change, and nothing rewrites the file.
+    fs::write(&path, "[pando]\r\nplatform = eden_android\r\n").unwrap();
+    assert_eq!(read_override(&root), Some(Place::EdenAndroid));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "[pando]\r\nplatform = eden_android\r\n");
+    fs::write(&path, "[pando]\nplatform = what\n").unwrap();
+    assert_eq!(read_override(&root), None);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "[pando]\nplatform = what\n", "unknown: auto, the file stays");
+    // A file too long to read whole is unreadable: auto.
+    fs::write(&path, format!("[pando]\nplatform = switch\n;{}\n", "x".repeat(5000))).unwrap();
+    assert_eq!(read_override(&root), None);
+    fs::remove_dir_all(&root).unwrap();
+}
 /// The Switch-only sources this module's rules run in.
 const VISIT_RS: &str = include_str!("../../../runtime/quickplay/pando_visit.rs");
 const ACCOUNT_RS: &str = include_str!("../../../runtime/https_probe/pando_account.rs");
@@ -256,7 +290,7 @@ fn a_report_holds_no_park_and_a_return_from_online_is_no_leaving() {
     assert!(report.contains("request_pinned(visit, serial, host, &q)") && !report.contains("resolve"));
     let renew = between(VISIT_RS, "fn renew(", "pub(super) fn retired(");
     assert!(renew.contains("if jobs.is_none() && !parking {"), "no report starts during a park");
-    assert!(renew.contains("visit.presence.due(now, SHOWN.platform(), false)"));
+    assert!(renew.contains("visit.presence.due(now, SHOWN.place(), false)"));
     assert!(!renew.contains("TEARDOWN.busy()"), "the teardown after an Online session is not a park");
     assert!(renew.contains("(super::pando_account_visit(), super::account::pando_auth(bound))"));
 }
@@ -318,14 +352,14 @@ fn nothing_is_sent_while_another_service_is_selected_or_without_a_sign_in() {
     assert!(!report_is_guarded(VISIT_RS, ACCOUNT_RS, quickplay, &outliving), "after the visit");
     // And in the request itself: another origin's session is refused before anything is built.
     let other = Session { origin: b"example.net", device: DEVICE, bearer: BEARER };
-    for report in [Report::Playing(Platform::Eden), Report::Offline] { assert!(request(&other, report).is_err()); }
+    for report in [Report::Playing(Place::EdenDesktop), Report::Offline] { assert!(request(&other, report).is_err()); }
 }
 /// Ruling 1003 D2 in the Switch-only visit: what `Schedule::outcome` is told. Only an answer
 /// the site took (a 200) is recorded as sent; every other answer, and a report whose job could
 /// not start, is recorded as missed, so it is due again after `RETRY_S` and not on every pass.
 fn outcome_is_recorded(visit_rs: &str) -> bool {
     let renew = between(visit_rs, "fn renew(", "pub(super) fn retired(");
-    let answered = between(renew, "Some((_, Job::Presence(report, answer))) => {", "Some((_, Job::Facts(");
+    let answered = between(renew, "Some((_, Job::Presence(report, answer))) => {", "Some((_, Job::Place(");
     let started = between(renew, "visit.presence.due(", "visit.counts.due(");
     answered.contains("let delivery = if matches!(answer, Answer::Ok(())) { Delivery::Sent } else { Delivery::Failed };")
         && answered.contains("visit.presence.outcome(now, report, delivery);")

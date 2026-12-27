@@ -539,16 +539,6 @@ impl Editor {
         match routed {
             // The private visit owns this editor through terminal cleanup.
             Route::Owned => return,
-            // Ruling 994 A4: on Pando's page the fourth row is "Shown on Pando as". A press writes
-            // the next choice; the visit's helper reports it on its next pass.
-            Route::PandoShownAs => {
-                use crate::https::pando::presence;
-                let (choice, written) = presence::step(std::path::Path::new(super::P2P_ROOT));
-                presence::SHOWN.set_choice(choice);
-                if written.is_err() { super::event("pando presence choice write=error"); }
-                self.publish(presence::SHOWN.row());
-                return;
-            }
             Route::PandoHelperNote => { self.publish("Pando uses the PC helper"); return; }
             Route::Editor => {}
         }
@@ -674,10 +664,6 @@ impl Editor {
                 // Back to the menu and Account again toggles OpenSmash / Pando.
                 let pando = self.editing_account && !super::https_probe::pando_page();
                 super::https_probe::set_pando_page(pando);
-                if pando {
-                    use crate::https::pando::presence;
-                    presence::SHOWN.set_choice(presence::stored(std::path::Path::new(super::P2P_ROOT)));
-                }
                 self.official=None; self.code=None;
                 erase(&mut self.password);
                 self.editing_account=true;

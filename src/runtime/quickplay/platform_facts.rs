@@ -1,4 +1,4 @@
-//! The three read-only facts behind "Shown on Pando as: Auto" (Ruling 1000). Read once, on the
+//! The read-only facts behind where Pando is told SSC runs (Rulings 1000, 1015 A). Read once, on the
 //! Pando visit's helper thread, never on a game thread. The verdicts are in
 //! `https::pando::presence`; no value read here is kept, logged or sent.
 use crate::https::pando::presence::{fact_a, fact_b, fact_c, first_code_start, Fact, MESOSPHERE_META, NSD_QUERY};
@@ -37,8 +37,22 @@ fn query_memory(address: u64) -> Option<(u64, u64, u32)> {
     (rc as u32 == 0).then_some((info.base, info.size, info.state & 0xff))
 }
 
+/// Fact D (Ruling 1015 A): `ctr_el0`, one instruction, no service call.
+fn ctr_el0() -> u64 {
+    let value: u64;
+    // SAFETY: CTR_EL0 is readable at EL0 on the console and in both Eden CPUs.
+    unsafe { core::arch::asm!("mrs {}, ctr_el0", out(reg) value, options(nomem, nostack, preserves_flags)); }
+    value
+}
+
+/// A, B and C, and the place they give (D read only when they say Eden).
+pub(super) fn read_place() -> ([Fact; 3], crate::https::pando::presence::Place) {
+    let facts = read();
+    (facts, crate::https::pando::presence::place(facts, ctr_el0))
+}
+
 /// A, B and C, each a verdict only.
-pub(super) fn read() -> [Fact; 3] {
+fn read() -> [Fact; 3] {
     let a = fact_a(super::retail_tcp::fixed_names::sdk_resolve(NSD_QUERY).as_ref());
     let b = fact_b(get_info(MESOSPHERE_META, 0, 0));
     let main = unsafe { skyline::hooks::getRegionAddress(skyline::hooks::Region::Text) } as u64;

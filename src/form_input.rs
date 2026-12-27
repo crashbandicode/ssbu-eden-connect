@@ -105,9 +105,7 @@ impl FormRequests {
 /// Where the editor sends a request it took from the queue (after the stale-generation check).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
-    /// Pando's "Shown on Pando as" row: the next choice. No keyboard opens.
-    PandoShownAs,
-    /// Pando's Password row: "Pando uses the PC helper". No keyboard opens.
+    /// Pando's Email and Password rows: "Pando uses the PC helper". No keyboard opens.
     PandoHelperNote,
     /// A private visit owns the editor through its terminal cleanup: dropped.
     Owned,
@@ -123,15 +121,12 @@ impl Route {
 }
 
 /// The route of `action` on the page now shown, while a private visit does or does not own the
-/// editor. "Shown on Pando as" comes first: it only writes SSC's own choice file and two
-/// atomics, so it works while Pando's visit is live, which is when its report is sent
-/// (Ruling 994 A4). Every other request keeps the visit's ownership.
+/// editor.
 pub(crate) fn route(action: u8, pando_page: bool, private_owner: bool) -> Route {
-    if pando_page && action == Action::Email as u8 { return Route::PandoShownAs; }
     if private_owner && action != Action::OpenSmashMenu as u8 && action != Action::InternalOnline as u8 {
         return Route::Owned;
     }
-    if pando_page && action == Action::AccountPassword as u8 { return Route::PandoHelperNote; }
+    if pando_page && (action == Action::Email as u8 || action == Action::AccountPassword as u8) { return Route::PandoHelperNote; }
     Route::Editor
 }
 
@@ -156,49 +151,19 @@ mod tests {
         Some(route)
     }
 
-    /// The seat's finding on fc803f2: on Pando's page, during a live Pando visit (which owns
-    /// the editor), A on "Shown on Pando as" did nothing three times. Each press must reach the
-    /// row, step the choice Auto -> Eden -> Switch -> Auto with the label following, and leave
-    /// the page's input free for the next press.
+    /// Pando's Email and Password rows show the helper note and open no keyboard, so they must
+    /// not keep the queue: each press is taken and the page's input is free again.
     #[test]
-    fn the_shown_as_row_steps_on_every_press_during_a_live_pando_visit() {
-        use crate::https::pando::presence::{step, stored, Choice, Detected, Shown};
-        assert!(account_action(4) == Action::Email, "the row's action");
-        let root = std::env::temp_dir().join(format!("ssc-shown-as-row-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let shown = Shown::new();
-        shown.set_detected(Detected::Eden);
-        assert_eq!(shown.row(), "Shown on Pando as: Auto (Eden)");
-        for private_owner in [true, false] {
-            let q = FormRequests::new();
-            for (press_no, (choice, label)) in [
-                (Choice::Eden, "Shown on Pando as: Eden"),
-                (Choice::Switch, "Shown on Pando as: Switch"),
-                (Choice::Auto, "Shown on Pando as: Auto (Eden)"),
-            ].into_iter().enumerate() {
-                let route = press(&q, 7, 4, true, private_owner);
-                assert_eq!(route, Some(Route::PandoShownAs), "press {press_no}, owner {private_owner}");
-                let (stepped, written) = step(&root);
-                written.unwrap();
-                shown.set_choice(stepped);
-                assert_eq!((stepped, shown.row()), (choice, label));
-                assert!(!q.keyboard_owns_input(0), "the page's input is free again");
-            }
-        }
-        // The choice is on the card: a restart reads it back.
-        step(&root).1.unwrap();
-        assert_eq!(stored(&root), Choice::Eden);
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// The other row on Pando's page with the same fault: Password shows the helper note and
-    /// opens no keyboard, so it must not keep the queue either.
-    #[test]
-    fn pandos_password_row_shows_the_note_and_frees_the_page_every_time() {
+    fn pandos_email_and_password_rows_show_the_note_and_free_the_page_every_time() {
+        assert!(account_action(4) == Action::Email && account_action(5) == Action::AccountPassword);
         let q = FormRequests::new();
-        for _ in 0..3 {
-            assert_eq!(press(&q, 7, 5, true, false), Some(Route::PandoHelperNote));
+        for row in [4, 5, 4, 5, 4, 5] {
+            assert_eq!(press(&q, 7, row, true, false), Some(Route::PandoHelperNote), "row {row}");
+            assert!(!q.keyboard_owns_input(0));
+        }
+        // While Pando's visit owns the editor both are dropped, and the page stays free too.
+        for row in [4, 5] {
+            assert_eq!(press(&q, 7, row, true, true), Some(Route::Owned), "row {row}");
             assert!(!q.keyboard_owns_input(0));
         }
         // OpenSmash's page is unchanged: its fields still open the keyboard, and a live private
