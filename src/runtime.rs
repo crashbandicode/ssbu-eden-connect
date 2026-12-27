@@ -1473,7 +1473,7 @@ extern "C" fn worker(_: *mut libc::c_void) {
                         room.role="host";room.members=server.member_count() as u32;
                         let d=&mut server.delivery;
                         room.host=[d.failures,d.partial,d.expired,d.rejected,d.subnet_broadcast,d.limited_broadcast,d.unknown_dst,d.spoofed];
-                        room.left=d.left;room.left_code=d.left_code;room.refused=d.refused;room.refusal=d.refusal;
+                        room.left=d.left;room.left_code=d.left_code;room.refused=d.refused;room.refusal=d.refusal;room.turned=d.turned;
                         // The first datagrams of this room that were not plainly routed, one line each.
                         for note in d.notes.drain(..) { event(&note.line()); }
                     }

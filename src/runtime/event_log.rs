@@ -221,6 +221,9 @@ pub(super) struct RoomCounts {
     pub refusal: u8,
     /// The transport's code when the host disconnected this guest.
     pub end_code: Option<u32>,
+    /// Connections and frames a hosted room turned away or let go, by class
+    /// (`server::TURNED_NAMES` order).
+    pub turned: [u64; crate::server::TURNED],
 }
 
 struct OpenRoom {
@@ -316,6 +319,12 @@ impl RoomLog {
                 _ => "other",
             };
             line(&format!("room join declined n={} reason={reason}", now.refused.wrapping_sub(then.refused)));
+        }
+        // Each connection or frame the host turned away or let go, by class alone (C15).
+        for ((name, now_n), then_n) in crate::server::TURNED_NAMES.iter().zip(now.turned).zip(then.turned) {
+            if now_n != then_n {
+                line(&format!("room connection turned class={name} n={}", now_n.wrapping_sub(then_n)));
+            }
         }
         for (slot, name) in KIND_NAMES.iter().enumerate() {
             if then.kinds[slot] == open.base.kinds[slot] && now.kinds[slot] != open.base.kinds[slot] {
@@ -533,6 +542,24 @@ mod tests {
         let mut lines = Vec::new();
         log.service(counts, now_ms, |line| lines.push(line.to_owned()));
         lines
+    }
+
+    #[test]
+    fn a_hosted_room_names_each_connection_it_turned_away_by_class_only() {
+        use crate::server::Turned;
+        let mut log = RoomLog::default();
+        let start = RoomCounts { role: "host", epoch: 1, members: 1, ..Default::default() };
+        room_lines(&mut log, &start, 0);
+        let mut now = start;
+        now.turned[Turned::SeatClaimed as usize] = 1;
+        now.turned[Turned::Expired as usize] = 2;
+        let lines = room_lines(&mut log, &now, 100);
+        assert_eq!(lines, ["room connection turned class=seat_claimed n=1", "room connection turned class=expired n=2"]);
+        // Only what changed since the last pass, and never a word that names a refusal.
+        assert!(room_lines(&mut log, &now, 200).is_empty());
+        now.turned[Turned::Superseded as usize] = 1;
+        assert_eq!(room_lines(&mut log, &now, 300), ["room connection turned class=superseded n=1"]);
+        assert!(crate::server::TURNED_NAMES.iter().all(|name| !name.contains("refus")));
     }
 
     #[test]

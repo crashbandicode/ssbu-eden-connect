@@ -49,6 +49,8 @@ pub struct Delivery {
     pub unknown_dst: u64,
     /// Datagrams whose sender address is not the sending member's.
     pub spoofed: u64,
+    /// Connections and frames turned away or let go, by `Turned` class.
+    pub turned: [u64; TURNED],
     /// The first `NOTES` datagrams of this room that were not plainly routed, for the log.
     pub notes: Vec<RouteNote>,
     noted: usize,
@@ -249,6 +251,10 @@ pub struct Server<S: Socket> {
     /// only (Ruling 754 step 4).
     lingering: Vec<(PeerID, [u8; MEMBER_ID], Instant)>,
     pending: Vec<(PeerID, Instant)>,
+    /// A promoted room's standby connections that have not yet taken an admission step.
+    /// A member may return over a new connection from the same proved address instead
+    /// (Eden does, and an SSC follower that cannot promote does): that one replaces it.
+    standing: Vec<PeerID>,
     pending_limit: usize,
     /// A room that was handed over: the room addresses of the members that stayed. Each
     /// is its member's to return to, and no new member is given one.
@@ -290,23 +296,62 @@ fn quiet<S: Socket>(host: &mut Host<S>) {
 /// seat is held for. Whether the connection holds that seat now and its queue took the
 /// challenge. Its own frame.
 #[inline(never)]
-fn challenge<S: Socket>(budget: &crate::reliable::Budget, attaching: &mut Vec<Attach>, released: &[u64], peer: &mut rusty_enet::Peer<S>, seats: &mut dyn Seats<S::Address>) -> bool {
+fn challenge<S: Socket>(budget: &crate::reliable::Budget, attaching: &mut Vec<Attach>, released: &[u64], peer: &mut rusty_enet::Peer<S>, seats: &mut dyn Seats<S::Address>) -> Result<(), Turned> {
     let (id, from) = (peer.id(), peer.address());
-    from.as_ref().and_then(|from| seats.challenge(from)).is_some_and(|(seat, challenge)| {
-        if !(Attach { peer: id, seat, challenge }).claim(attaching, released) {
-            return false;
-        }
-        let mut message = [CHALLENGE_MESSAGE; 1 + CHALLENGE];
-        message[1..].copy_from_slice(&challenge);
-        // A room that was handed over: its host's first sealed word to a member that
-        // stayed goes right behind the challenge, on the admission channel 0 like its
-        // answer, the member's note.
-        budget.packet(&message).is_some_and(|packet| peer.send(0, &packet).is_ok())
-            && seats.greeting(seat).is_none_or(|greeting| greeting.iter().all(|message| {
-                budget.packet(message).is_some_and(|packet| peer.send(0, &packet).is_ok())
-            }))
-    })
+    let (seat, challenge) = from.as_ref().and_then(|from| seats.challenge(from)).ok_or(Turned::NoSeat)?;
+    if !(Attach { peer: id, seat, challenge }).claim(attaching, released) {
+        return Err(Turned::SeatClaimed);
+    }
+    let mut message = [CHALLENGE_MESSAGE; 1 + CHALLENGE];
+    message[1..].copy_from_slice(&challenge);
+    // A room that was handed over: its host's first sealed word to a member that
+    // stayed goes right behind the challenge, on the admission channel 0 like its
+    // answer, the member's note.
+    let sent = budget.packet(&message).is_some_and(|packet| peer.send(0, &packet).is_ok())
+        && seats.greeting(seat).is_none_or(|greeting| greeting.iter().all(|message| {
+            budget.packet(message).is_some_and(|packet| peer.send(0, &packet).is_ok())
+        }));
+    if sent { Ok(()) } else { Err(Turned::Unsent) }
 }
+
+/// Why the host turned a connection or one of its frames away, or let it go, by class
+/// only: never an address, port, id or name (C15). In `TURNED_NAMES` order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turned {
+    /// A connection from an address no live seat is held for.
+    NoSeat,
+    /// A second connection for a seat that another connection already claims.
+    SeatClaimed,
+    /// The challenge or greeting could not be queued.
+    Unsent,
+    /// A connection while the room was retiring or its admission queue was full.
+    Closed,
+    /// A frame on a channel its kind does not use, or one a retiring room does not hear.
+    Channel,
+    /// A sealed frame from a connection that has no challenged seat, or that did not open.
+    Unchallenged,
+    /// A Join that could not be read.
+    JoinMalformed,
+    /// A Join whose seat lapsed on its way.
+    SeatLapsed,
+    /// Game information that could not be read.
+    Metadata,
+    /// A frame between two members that could not be forwarded.
+    Pair,
+    /// A leaving note the admission did not know.
+    Leaving,
+    /// A connection that did not join within the admission time.
+    Expired,
+    /// A standby connection replaced by the same member's new connection.
+    Superseded,
+}
+
+/// The log's word for each `Turned` class.
+pub const TURNED_NAMES: [&str; TURNED] = [
+    "no_seat", "seat_claimed", "unsent", "closed", "channel", "unchallenged", "join_malformed",
+    "seat_lapsed", "metadata", "pair", "leaving", "expired", "superseded",
+];
+pub const TURNED: usize = 13;
 
 /// How many connections may be waiting for their Join at once.
 ///
@@ -378,7 +423,7 @@ impl<S: Socket> Server<S> {
         let deadline = Instant::now() + ADMISSION_TIME;
         let standing: Vec<PeerID> = self.host.peers_mut().filter(|peer| peer.connected()).map(|peer| peer.id()).collect();
         for id in standing {
-            if self.pending.len() < self.pending_limit { self.pending.push((id, deadline)); } else { self.host.peer_mut(id).disconnect_now(0); }
+            if self.pending.len() < self.pending_limit { self.pending.push((id, deadline)); self.standing.push(id); } else { self.host.peer_mut(id).disconnect_now(0); }
         }
         Some(self)
     }
@@ -392,7 +437,8 @@ impl<S: Socket> Server<S> {
         for &(id, _) in &self.pending {
             if attaching.iter().any(|attach| attach.peer == id) { continue; }
             let peer = self.host.peer_mut(id);
-            challenge(&self.budget, attaching, &self.released, peer, seats);
+            // Not yet held is not turned away: it is tried again next pass until it expires.
+            let _ = challenge(&self.budget, attaching, &self.released, peer, seats);
         }
     }
     /// A standby server's pass (stage 3b): each frame a connected follower sent on the
@@ -445,11 +491,13 @@ impl<S: Socket> Server<S> {
         let migration = kind == CONTROL_MESSAGE && !admitting;
         if channel != if migration { CONTROL_CHANNEL } else { 0 } {
             self.delivery.rejected += 1;
+            self.turned(Turned::Channel);
             return true;
         }
         if !self.retiring || migration { return false; }
         if kind == PAIR_MESSAGE { self.unforwarded += 1; }
         self.delivery.rejected += 1;
+        self.turned(Turned::Channel);
         true
     }
     /// How many frames between two members a retiring room did not forward.
@@ -476,6 +524,7 @@ impl<S: Socket> Server<S> {
             budget:Default::default(),
             host,
             pending: Vec::with_capacity(pending_limit),
+            standing: Vec::new(),
             pending_limit,
             released: Vec::new(),
             identities: Vec::new(),
@@ -614,8 +663,12 @@ impl<S: Socket> Server<S> {
             return;
         }
         let waiting = self.pending.iter().any(|(peer, _)| *peer == id);
-        if !self.seat(id).zip(from).is_some_and(|(seat, from)| waiting && seats.returned(seat, from, body)) {
+        if self.seat(id).zip(from).is_some_and(|(seat, from)| waiting && seats.returned(seat, from, body)) {
+            // An admission step: this connection is the returning member's now.
+            self.standing.retain(|p| *p != id);
+        } else {
             self.delivery.rejected += 1;
+            self.turned(Turned::Unchallenged);
         }
     }
     /// A member is gone: its place in the room is free, and so is its seat.
@@ -677,6 +730,7 @@ impl<S: Socket> Server<S> {
     }
     fn remove_peer(&mut self, id: PeerID) -> Option<Ip> {
         self.pending.retain(|(p,_)| *p != id);
+        self.standing.retain(|p| *p != id);
         self.lingering.retain(|(peer, ..)| *peer != id);
         self.unseat(id)
     }
@@ -737,14 +791,32 @@ impl<S: Socket> Server<S> {
 
     fn disconnect_pending(&mut self,id:PeerID) {
         self.pending.retain(|(p,_)|*p!=id);
+        self.standing.retain(|p|*p!=id);
         self.detach(id);
         self.host.peer_mut(id).disconnect_now(0);
     }
 
+    /// A new connection `id` from the address of a promoted standby connection that took no
+    /// admission step: the member returns over the new one (C15). The standing one goes,
+    /// and its claim on the seat with it, without releasing the seat: the new connection
+    /// is challenged for it as usual and proves itself the same way.
+    fn supersede_standing(&mut self, id: PeerID, from: Option<&S::Address>) {
+        use rusty_enet::Address as _;
+        let Some(from) = from else { return };
+        let Some(old) = self.standing.iter().copied().find(|old| *old != id && self.host.peer(*old).address().is_some_and(|at| at.same(from))) else { return };
+        self.standing.retain(|p| *p != old);
+        self.pending.retain(|(p, _)| *p != old);
+        self.identities.retain(|(p, _)| *p != old);
+        if let Access::Granted(attaching) = &mut self.access { attaching.retain(|attach| attach.peer != old); }
+        self.host.peer_mut(old).disconnect_now(0);
+        self.turned(Turned::Superseded);
+    }
+    fn turned(&mut self, class: Turned) { self.delivery.turned[class as usize] += 1; }
     fn expire(&mut self,now:Instant) {
         while let Some(&(id,_))=self.pending.iter().find(|(_,at)|now>=*at) {
             self.disconnect_pending(id);
             self.delivery.expired+=1;
+            self.turned(Turned::Expired);
         }
         // A member that left and did not vote in time: its connection is let go.
         while let Some(index)=self.lingering.iter().position(|(.., until)|now>=*until) {
@@ -951,19 +1023,23 @@ impl<S: Socket> Server<S> {
             match self.host.service()? {
                 None => break,
                 Some(Event::Connect {peer,..}) => {
-                    let id = peer.id();
+                    let (id, from) = (peer.id(), peer.address());
+                    self.supersede_standing(id, from.as_ref());
+                    let peer = self.host.peer_mut(id);
                     // A room by code answers a connection with its challenge, and only one
                     // from an address a seat is held for.
-                    let welcome = !self.retiring && self.pending.len() < self.pending_limit && match &mut self.access {
-                        Access::Shared(_) => true,
+                    let welcome = if self.retiring || self.pending.len() >= self.pending_limit { Err(Turned::Closed) } else { match &mut self.access {
+                        Access::Shared(_) => Ok(()),
                         Access::Granted(attaching) => challenge(&self.budget, attaching, &self.released, peer, seats),
-                    };
-                    if welcome {
-                        self.pending.push((id,Instant::now()+ADMISSION_TIME));
-                    } else {
-                        self.delivery.rejected+=1;
-                        peer.disconnect_now(0);
-                        self.detach(id);
+                    } };
+                    match welcome {
+                        Ok(()) => self.pending.push((id,Instant::now()+ADMISSION_TIME)),
+                        Err(class) => {
+                            self.delivery.rejected+=1;
+                            peer.disconnect_now(0);
+                            self.detach(id);
+                            self.turned(class);
+                        }
                     }
                 }
                 Some(Event::Disconnect { peer, data }) => {
@@ -989,12 +1065,14 @@ impl<S: Socket> Server<S> {
                         // A retiring room hears the hand-over only.
                         _ if { let admitting = self.pending.iter().any(|(p,_)|*p==id); self.passed_over(channel_id, kind, admitting) } => (),
                         1 if self.pending.iter().any(|(p,_)|*p==id) => {
+                            self.standing.retain(|p| *p != id);
                             match self.admit_from(id,from.as_ref(),body,seats) {
                                 // The seat lapsed while the request was on its way.
                                 Some(Ok(_)) if self.seat(id).is_some_and(|seat| !seats.attached(seat)) => {
                                     self.unseat(id);
                                     self.delivery.rejected+=1;
                                     self.disconnect_pending(id);
+                                    self.turned(Turned::SeatLapsed);
                                 }
                                 Some(Ok(ip))=>{
                                     if self.joined(id,ip) {
@@ -1017,7 +1095,7 @@ impl<S: Socket> Server<S> {
                                         self.host.peer_mut(id).disconnect_later(0);
                                     } else {self.delivery.failures+=1;self.disconnect_pending(id);}
                                 }
-                                None=>{self.delivery.rejected+=1;self.disconnect_pending(id);}
+                                None=>{self.delivery.rejected+=1;self.disconnect_pending(id);self.turned(Turned::JoinMalformed);}
                             }
                         }
                         4 if valid_metadata(body) => {
@@ -1026,11 +1104,11 @@ impl<S: Socket> Server<S> {
                                 self.publish_roster(None);
                             }
                         }
-                        4 => {self.delivery.rejected+=1;}
+                        4 => {self.delivery.rejected+=1;self.turned(Turned::Metadata);}
                         // A member's own sealed word to the host, or that of a member
                         // returning to a room that was handed over.
                         // A member that says it leaves: out of the room at once.
-                        CONTROL_MESSAGE if body == &LEAVING[1..] => if !self.depart(id, seats, lost) { self.delivery.rejected += 1; },
+                        CONTROL_MESSAGE if body == &LEAVING[1..] => if !self.depart(id, seats, lost) { self.delivery.rejected += 1; self.turned(Turned::Leaving); },
                         CONTROL_MESSAGE => self.sealed(id, from.as_ref(), body, seats),
                         PAIR_MESSAGE => match self.relayed(id, body) {
                             Some((to, message)) => {
@@ -1047,7 +1125,7 @@ impl<S: Socket> Server<S> {
                                     seats.carried(from, dest, frame);
                                 }
                             }
-                            None => self.delivery.rejected += 1,
+                            None => { self.delivery.rejected += 1; self.turned(Turned::Pair); }
                         },
                         5 | 6 if self.route(Some(id), packet.data()) == Some(true) => {
                                 let mut out = [0; 15 + 0x480];
@@ -2570,6 +2648,56 @@ mod tests {
             assert_eq!(room.occupancy().to_string(), "3/4");
             assert_eq!((held.keyed.len(), held.proved.len(), room.delivery.rejected), (2, 2, 0));
             assert!(turns[0] < turns[1]);
+        }
+
+        /// C15 (r880): the member's standby connection is up and is promoted and challenged,
+        /// but the member returns over a new connection from the same proved address, as
+        /// Eden does (and an SSC follower that cannot promote). The new connection replaces
+        /// the silent standby one and takes the kept seat; nothing is turned away.
+        #[test]
+        fn a_return_over_a_new_connection_from_the_standby_address_replaces_the_silent_standby_connection() {
+            let (sa, c) = (at(21), at(23));
+            let [wsa, wc]: [Wire; 2] = wires(&[(sa, &[c][..]), (c, &[sa][..])]).try_into().ok().unwrap();
+            let (candidate, standby) = standing(wc, wsa.clone(), c);
+            let mut room = candidate.promoted(24872, "Taker", SEATS, [192, 168, 1, 3]).unwrap();
+            let mut held = Held { require_key: true, seats: vec![(7, sa)], returning: vec![(7, [192, 168, 1, 2])], ..Held::default() };
+            // The standing connection is challenged for the kept seat and stays silent.
+            turn(&mut room, &mut held, &mut [], &mut Count::default(), false);
+            let mut returning = Client::returning(wsa, c, "Guest0", Ipv4Addr::new(192, 168, 1, 2)).unwrap();
+            returning.links = Some(Box::new(Stays(0)));
+            for _ in 0..32 {
+                turn(&mut room, &mut held, &mut [&mut returning], &mut Count::default(), true);
+                if matches!(returning.state, State::Joined(_) | State::End(_)) { break; }
+            }
+            assert_eq!(returning.state, State::Joined(Ipv4Addr::new(192, 168, 1, 2)));
+            assert_eq!(room.occupancy().to_string(), "2/4");
+            assert_eq!((held.keyed.as_slice(), held.proved.as_slice()), (&[7][..], &[7][..]));
+            let turned = room.delivery.turned;
+            assert_eq!((turned[Turned::Superseded as usize], turned[Turned::SeatClaimed as usize], room.delivery.rejected), (1, 0, 0));
+            drop(standby);
+        }
+
+        /// A standby connection that took an admission step is the member's: a second
+        /// connection from its address is turned away as before, by class.
+        #[test]
+        fn a_standby_connection_that_answered_is_not_replaced() {
+            let (sa, c) = (at(21), at(23));
+            let [wsa, wc]: [Wire; 2] = wires(&[(sa, &[c][..]), (c, &[sa][..])]).try_into().ok().unwrap();
+            let (candidate, mut follower) = standing(wc, wsa.clone(), c);
+            let mut room = candidate.promoted(24872, "Taker", SEATS, [192, 168, 1, 3]).unwrap();
+            let mut held = Held { require_key: true, seats: vec![(7, sa)], returning: vec![(7, [192, 168, 1, 2])], ..Held::default() };
+            assert!(follower.promote(c, "Guest0", Ipv4Addr::new(192, 168, 1, 2)));
+            follower.links = Some(Box::new(Stays(0)));
+            for _ in 0..32 {
+                turn(&mut room, &mut held, &mut [&mut follower], &mut Count::default(), true);
+                if matches!(follower.state, State::Joined(_) | State::End(_)) { break; }
+            }
+            assert_eq!(follower.state, State::Joined(Ipv4Addr::new(192, 168, 1, 2)));
+            let mut second = Client::returning(wsa, c, "Guest9", Ipv4Addr::new(192, 168, 1, 2)).unwrap();
+            for _ in 0..8 { turn(&mut room, &mut held, &mut [&mut second], &mut Count::default(), false); }
+            assert!(!matches!(second.state, State::Joined(_)));
+            assert_eq!(room.occupancy().to_string(), "2/4");
+            assert_eq!(room.delivery.turned[Turned::Superseded as usize], 0);
         }
 
         #[test]
