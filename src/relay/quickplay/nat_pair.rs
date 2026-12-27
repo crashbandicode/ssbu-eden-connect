@@ -182,8 +182,11 @@ mod tests {
         let udp = include_str!("../../runtime/quickplay/retail_udp.rs");
         let body = &udp[udp.find("unsafe extern \"C\" fn sdk_resolve(").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
-        let calls: Vec<_> = body.match_indices("(retail.resolve)(").map(|(at, _)| at).collect();
+        // The title's own name goes to DNS here; the third call resolves a numeric answer only
+        // (AI_NUMERICHOST) and never blocks.
+        let calls: Vec<_> = body.match_indices("(retail.resolve)(node, service, hints, result)").map(|(at, _)| at).collect();
         assert_eq!(calls.len(), 2, "one unselected-boot call and one Stock call");
+        assert!(body.contains("flags.write(flags.read() | AI_NUMERICHOST);"));
         let unselected = body.find("let _stock = match super::park::owner() {").expect("the unselected boot pins its owner");
         assert!(body[unselected..calls[0]].contains("Err(_) => return 8"), "a sealed owner refuses");
         let stock = body.find("if let Some(_stock) = crate::relay::park_transport::REGISTRY.stock_resolver(super::service_scope) {")
